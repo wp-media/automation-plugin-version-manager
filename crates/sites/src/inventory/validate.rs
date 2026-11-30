@@ -9,7 +9,9 @@ use std::collections::HashSet;
 
 use serde_json::{Map, Value};
 
-use super::model::{Defaults, Document, Group, Owner, Record, RunAs, Server, Site, SshSettings};
+use super::model::{
+    Defaults, Document, Group, Owner, Record, RunAs, Server, Site, SshSettings, WpUser,
+};
 use crate::allowlist::{self, Rule};
 use crate::problem::{FirstSeen, Problem, Scope, quoted};
 
@@ -211,7 +213,7 @@ fn site(record: &Site, scope: &mut Scope<'_>, servers: &HashSet<&str>) {
 }
 
 /// Rules for how apvm works on a site: the WP-CLI command, the identity,
-/// the directories and the timeout.
+/// the directories, the timeout and the WordPress user.
 fn site_execution(record: &Site, scope: &mut Scope<'_>) {
     if let Some(argv) = &record.wp_cli {
         allowlist::wp_cli(argv, scope);
@@ -228,6 +230,15 @@ fn site_execution(record: &Site, scope: &mut Scope<'_>) {
     if let Some(secs) = record.command_timeout_secs {
         let verdict = allowlist::seconds(secs, COMMAND_TIMEOUT_MAX_SECS);
         scope.check("command_timeout_secs", verdict);
+    }
+    scope.check_opt("wp_user", record.wp_user.as_ref(), wp_user_rule);
+}
+
+/// Rule for `wp_user`: `false` always passes; a name follows the allowlist.
+fn wp_user_rule(wp_user: &WpUser) -> Rule {
+    match wp_user {
+        WpUser::None => Ok(()),
+        WpUser::Named(name) => allowlist::wp_user(name),
     }
 }
 
@@ -400,6 +411,7 @@ mod tests {
             allow_root: Some(false),
             remote_tmp_dir: Some("/var/tmp".into()),
             command_timeout_secs: Some(900),
+            wp_user: Some(WpUser::Named("ops@example.com".into())),
             notes: Some("note".into()),
             ..Site::new("shop", "eu-1", "/var/www/shop/public")
         };
@@ -670,6 +682,7 @@ mod tests {
             allow_root: Some(false),
             remote_tmp_dir: Some("/tmp/my dir".into()),
             command_timeout_secs: Some(0),
+            wp_user: Some(WpUser::Named("-admin".into())),
             notes: Some("\u{202e}".into()),
         };
         assert_eq!(
@@ -689,6 +702,7 @@ mod tests {
                 "plugins_dir",
                 "remote_tmp_dir",
                 "command_timeout_secs",
+                "wp_user",
                 "notes",
             ]
         );
@@ -706,6 +720,51 @@ mod tests {
         assert_eq!(
             check(COMMAND_TIMEOUT_MAX_SECS + 1),
             ["command_timeout_secs: must be between 1 and 86400 seconds"]
+        );
+    }
+
+    #[test]
+    fn wp_user_is_false_or_an_allowed_name() {
+        let check = |wp_user: WpUser| {
+            let mut site = Site::new("s", "eu-1", "/p");
+            site.wp_user = Some(wp_user);
+            site_problems(&site)
+        };
+        let named = |name: &str| check(WpUser::Named(name.into()));
+        assert!(check(WpUser::None).is_empty());
+        for ok in ["admin", "7", "false", "ops@example.com", "José Ñ"] {
+            assert!(named(ok).is_empty(), "{ok}");
+        }
+        assert!(named(&"a".repeat(100)).is_empty());
+        assert_eq!(
+            named(&"a".repeat(101)),
+            ["wp_user: must be at most 100 characters"]
+        );
+        assert_eq!(named(""), ["wp_user: must not be empty (omit it instead)"]);
+        assert_eq!(named("-1"), ["wp_user: must not start with '-'"]);
+        assert_eq!(
+            named("admin "),
+            ["wp_user: must not start or end with whitespace"]
+        );
+        assert_eq!(
+            named("ad\u{feff}min"),
+            [
+                "wp_user: contains U+FEFF; control and invisible formatting characters are not allowed"
+            ]
+        );
+    }
+
+    #[test]
+    fn wp_user_problems_are_located_in_the_document() {
+        let mut doc = valid();
+        doc.sites[1].wp_user = Some(WpUser::Named("\u{2028}".into()));
+        doc.sites[0].wp_user = Some(WpUser::None);
+        assert_eq!(
+            texts(document(&doc)),
+            [
+                "sites[1].wp_user: contains U+2028; control and invisible formatting characters are \
+              not allowed"
+            ]
         );
     }
 

@@ -350,6 +350,8 @@ fn refused_site() -> Site {
         allow_root: None,
         remote_tmp_dir: Some("/tmp/a b".into()),
         command_timeout_secs: Some(0),
+        // No flag sets it yet (`--wp-user`, plan P4.6).
+        wp_user: None,
         notes: Some(String::new()),
     }
 }
