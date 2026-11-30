@@ -541,12 +541,17 @@ action and one `Verify` predicate each, with `guards`), notes and warnings.
   must-use plugin or drop-in `unmanaged_plugin`; what a plan still needs is
   `SitePlan::pending_reads` (`requires`, `regular`). Callers read it and plan
   again until `BatchPlan::is_complete()`; `bind` refuses an incomplete plan.
-- **Families (D19):** nothing is blocked because of a sibling. A requested
-  activation switches an active conflicting sibling off (pass 1; an
-  install's switch right before its activation), or keeps it with
-  `--keep-siblings`; siblings activated together on request need
-  `--keep-siblings` (`variant_conflict`), as do different sources of one
-  slug.
+- **Families (D19):** nothing is blocked because of a sibling without a
+  flag to allow it. A requested activation switches an active conflicting
+  sibling off (in pass 1 when the activation is its item's first step,
+  else right before it: install, reinstall, `reset --activate`), or keeps
+  it with `--keep-siblings`. Siblings wanted active together (activated,
+  or already active and staying so) with one activated on request need
+  `--keep-siblings` (`variant_conflict`); different sources of one slug
+  are `variant_conflict`. A failed pass-1 deactivation blocks the family
+  members' uninstall routines (uninstall, reset, reinstall) in that batch,
+  never a `delete`. Shared-data notes state what BackWPup's own guard will
+  do, from the steps that will run.
 - **Order:** pass-1 deactivations (dependents first), removals, installs,
   activations in `Requires Plugins` order (a cycle is `dependency_cycle`).
 - **Typestate:** only `BatchPlan<Bound>` (from `bind(built packages)`,
@@ -701,8 +706,9 @@ cargo test -p apvm-sites
   on synthetic ones (truncated, unknown status, wrong types, extra or
   duplicate fields, large lists);
 - the planner: verb × status and `--if-installed` tables, family rules
-  (switch, `--keep-siblings`, restore, conflicts counting only items that
-  activate, undetermined siblings), site gates, ordering and guards,
+  (switch placement, `--keep-siblings`, restore, conflicts counting
+  activations and targets already active, undetermined siblings,
+  shared-data notes), site gates, ordering and guards,
   dependency cycles and warnings, selections, the plan-again loop over
   pending reads, binding by slug and variant; `version_compare` against a
   table of PHP 8.4's own answers.
