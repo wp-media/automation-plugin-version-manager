@@ -427,24 +427,27 @@ fn site_test_probes_the_site_end_to_end() {
     );
     let plugins = format!("{}/wp-content/plugins", lab.text("site"));
     assert!(
-        text.contains(&format!("  plugins dir  {plugins} (")),
+        text.contains(&format!("  plugins dir     {plugins} (")),
         "{text}"
     );
     assert!(
         text.contains(&format!(
-            "  runs as      the login user (uid {})\n",
+            "  runs as         the login user (uid {})\n",
             id("-u")
         )),
         "{text}"
     );
-    assert!(text.contains("  WP-CLI       2.12.0 ("), "{text}");
+    assert!(text.contains("  WP-CLI          2.12.0 ("), "{text}");
     assert!(
-        text.contains("  WordPress    7.1.3, PHP 8.4.26, single site\n"),
+        text.contains("  WordPress       7.1.3, PHP 8.4.26, single site\n"),
         "{text}"
     );
-    assert!(text.contains("  site URL     http://lab.test\n"), "{text}");
     assert!(
-        text.contains("  writable     plugins dir yes, upgrade dir "),
+        text.contains("  site URL        http://lab.test\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  writable        plugins dir yes, upgrade dir "),
         "{text}"
     );
 
@@ -526,6 +529,99 @@ fn site_test_reports_probe_failures_with_their_remedies() {
             .contains("NOPASSWD"),
         "{error}"
     );
+}
+
+#[test]
+fn site_test_shows_the_wordpress_user_picked_configured_none_or_missing() {
+    let Some(lab) = Lab::new() else { return };
+    // `site`: admin (#1) and ops (#7) may act on plugins; `nouser`: nobody.
+    fs::write(lab.path("site/.fake-wp/users"), "1 admin 1\n7 ops 1\n").expect("users");
+    lab.wordpress("nouser");
+    fs::write(lab.path("nouser/.fake-wp/users"), "1 editor 0\n").expect("users");
+    let with = |id: &str, root: &str, wp_user: &str| {
+        lab.site_json(id, root).replace(
+            " \"command_timeout_secs\"",
+            &format!(" \"wp_user\": {wp_user}, \"command_timeout_secs\""),
+        )
+    };
+    let sites = [
+        lab.site_json("picked", "site"),
+        with("configured", "site", r#""ops""#),
+        with("off", "site", "false"),
+        lab.site_json("missing", "nouser"),
+        with("ghost", "site", r#""ghost""#),
+    ]
+    .join(", ");
+    lab.write_inventory("", &sites);
+
+    let out = lab.run(&["site", "test", "--all-sites"]);
+    assert_exit(&out, 1);
+    let text = stdout(&out);
+    for shown in [
+        "  WordPress user  admin (#1, picked)\n",
+        "  WordPress user  ops (#7, wp_user)\n",
+        "  WordPress user  none (wp_user: false)\n",
+        "  WordPress user  none\n",
+        "  warn  no WordPress user may act on plugins",
+        "    name a WordPress administrator (a super admin on multisite): apvm site edit missing \
+         --wp-user <LOGIN|EMAIL|ID>\n",
+        "  ✗ wp_user_invalid: the site's wp_user 'ghost' is not a WordPress user of the site",
+        "    or let apvm pick one on every run: apvm site edit ghost --unset wp-user\n",
+    ] {
+        assert!(text.contains(shown), "{shown}: {text}");
+    }
+    assert!(
+        text.ends_with("\n4 of 5 sites ready; 1 failed.\n"),
+        "a missing user is a warning: {text}"
+    );
+    // The configured user ran step W as `--user=ops`; the others without.
+    let log = fs::read_to_string(lab.path("site/.fake-wp/log")).expect("fake-wp log");
+    assert!(log.contains("user: ops\n"), "{log}");
+    assert!(log.contains("user: none\n"), "{log}");
+
+    let out = lab.run(&[
+        "site",
+        "test",
+        "picked",
+        "configured",
+        "off",
+        "missing",
+        "--json",
+    ]);
+    assert_exit(&out, 0);
+    let doc = json(&out);
+    let users: Vec<&serde_json::Value> = doc["sites"]
+        .as_array()
+        .expect("sites")
+        .iter()
+        .map(|site| &site["probe"]["wp_user"])
+        .collect();
+    assert_eq!(
+        users,
+        [
+            &serde_json::json!({"id": 1, "login": "admin", "source": "picked"}),
+            &serde_json::json!({"id": 7, "login": "ops", "source": "configured"}),
+            &serde_json::Value::Null,
+            &serde_json::Value::Null,
+        ]
+    );
+    // Only `missing` warns (the lab may add a code-less checksum warning).
+    let missing: Vec<bool> = doc["sites"]
+        .as_array()
+        .expect("sites")
+        .iter()
+        .map(|site| {
+            site["probe"]["warnings"]
+                .as_array()
+                .expect("warnings")
+                .iter()
+                .any(|warning| warning["code"] == "wp_user_missing")
+        })
+        .collect();
+    assert_eq!(missing, [false, false, false, true]);
+    let out = lab.run(&["site", "test", "ghost", "--json"]);
+    assert_exit(&out, 1);
+    assert_eq!(json(&out)["sites"][0]["error"]["code"], "wp_user_invalid");
 }
 
 #[test]

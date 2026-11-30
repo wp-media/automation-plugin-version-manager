@@ -490,6 +490,74 @@ fn identity_refusals_name_what_to_change() {
 }
 
 #[test]
+fn an_invalid_wp_user_names_another_or_the_pick() {
+    let srv = server(|_| {});
+    let error = Error::Probe(Box::new(ProbeFailure::WpUserInvalid {
+        user: "ghost".into(),
+        reason: apvm_sites::wp::probe::WpUserRefusal::Unknown { message: None },
+    }));
+    assert_eq!(error.code(), Code::WpUserInvalid);
+    assert_eq!(
+        for_site(&error, &srv),
+        [
+            "name a WordPress administrator (a super admin on multisite): apvm site edit shop \
+             --wp-user <LOGIN|EMAIL|ID>",
+            "or let apvm pick one on every run: apvm site edit shop --unset wp-user",
+        ]
+    );
+    let adding = remedies(
+        &error,
+        &context(
+            &srv,
+            Subject::Site {
+                id: "shop",
+                adding: true,
+            },
+        ),
+    );
+    assert_eq!(
+        adding,
+        [
+            "name a WordPress administrator (a super admin on multisite): pass --wp-user \
+             <LOGIN|EMAIL|ID>",
+            "or let apvm pick one on every run: leave --wp-user out",
+        ]
+    );
+}
+
+#[test]
+fn a_missing_wp_user_is_named_or_turned_off_with_site_edit() {
+    let srv = server(|_| {});
+    let expected = [
+        "name a WordPress administrator (a super admin on multisite): apvm site edit shop \
+         --wp-user <LOGIN|EMAIL|ID>",
+        "or run plugin changes without a WordPress user: apvm site edit shop --no-wp-user",
+    ];
+    // A lifecycle command's refusal (the session's error).
+    let error = Error::WpUserMissing {
+        site: "shop".into(),
+        command: "plugin activate",
+    };
+    assert_eq!(for_site(&error, &srv), expected);
+    // `site test`'s warning; `site add` saved the site, so it is edited.
+    let code = Some(Code::WpUserMissing.as_str());
+    for adding in [false, true] {
+        let subject = Subject::Site { id: "shop", adding };
+        assert_eq!(
+            warning_remedies(code, &context(&srv, subject)),
+            expected,
+            "adding: {adding}"
+        );
+    }
+    let site = Subject::Site {
+        id: "shop",
+        adding: false,
+    };
+    assert!(warning_remedies(Some("plugins_dir_not_writable"), &context(&srv, site)).is_empty());
+    assert!(warning_remedies(None, &context(&srv, site)).is_empty());
+}
+
+#[test]
 fn refused_settings_get_one_remedy_each() {
     let srv = server(|_| {});
     let problems = vec![
