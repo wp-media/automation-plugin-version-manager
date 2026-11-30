@@ -77,10 +77,15 @@ const STAGING_RANDOM_CHARS: usize = 10;
 ///   another account put there in between). Anything else goes back with
 ///   `mv -T` (never into a directory or through a link at the name; BSD
 ///   `mv` has no `-T`, so it stays) or stays, with a message.
-/// - An old quarantine's children go through the same steps (never moved
-///   whole, so quarantines never nest), then it is `rmdir`ed; so is this
-///   sweep's. A quarantine is never removed whole: one that is not empty
-///   stays, with a message.
+/// - An old quarantine is drained from inside: entered with `cd -P`, only
+///   if `pwd -P` is `<tmp>/<its name>` (a link swapped in for it, as
+///   another account can in a sticky `/tmp` once an overlapping sweep
+///   removed it, is never followed) and `.` is still the identity's
+///   directory; its children (`find . -mindepth 1 -maxdepth 1`) go through
+///   the same steps as `./<name>` (never moved whole, so quarantines never
+///   nest); then the sweep returns to `<tmp>` (checked again, or exit 1)
+///   and `rmdir`s it; so is this sweep's. A quarantine is never removed
+///   whole: one that is not empty, or not drained, stays, with a message.
 ///
 /// An entry or old quarantine that vanished (such as one an overlapping
 /// sweep removed) is skipped silently; another account's is left alone.
@@ -129,15 +134,38 @@ reap() {
   mine "$1" || return 0
   k=$((k + 1))
   if ! mv -- "$1" "$q/$k" 2>/dev/null; then
-    ! mine "$1" || { printf "apvm: cannot move %s\n" "$1" >&2; r=1; }
+    ! mine "$1" || { printf "apvm: cannot move %s%s\n" "$v" "${1#./}" >&2; r=1; }
     return 0
   fi
   if mine "$q/$k"; then
     rm -rf -- "$q/$k" || r=1
   elif [ -e "$1" ] || [ -h "$1" ] || ! mv -T -- "$q/$k" "$1" 2>/dev/null; then
-    printf "apvm: left %s in %s\n" "$1" "$q" >&2
+    printf "apvm: left %s%s in %s\n" "$v" "${1#./}" "$q" >&2
     r=1
   fi
+}
+drain() {
+  if ! cd -P -- "$1" 2>/dev/null; then
+    gone "$1" || { printf "apvm: cannot list %s\n" "$1" >&2; r=1; }
+    return 1
+  fi
+  b=0
+  e=$(pwd -P) || e=
+  if [ "$e" = "$p/${1##*/}" ] && mine .; then
+    if c=$(find . -mindepth 1 -maxdepth 1 2>/dev/null); then
+      v=$1/
+      for d in $c; do
+        reap "$d"
+      done
+      v=
+    else
+      printf "apvm: cannot list %s\n" "$1" >&2
+      r=1
+      b=1
+    fi
+  fi
+  cd -P -- "$p" 2>/dev/null && [ "$(pwd -P)" = "$p" ] || { printf "apvm: cannot return to %s\n" "$p" >&2; exit 1; }
+  return "$b"
 }
 here() {
   l=$(ls -ldn .) || exit 74
@@ -191,6 +219,7 @@ case $a in
     fi
     r=0
     k=0
+    v=
     l=$(find "$t/" -mindepth 1 -maxdepth 1 -type d -name "apvm.[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9]" -mmin +1440) || r=1
     o=$(find "$t/" -mindepth 1 -maxdepth 1 -type d -name "apvm-q.[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9]" -mmin +1440) || r=1
     [ -n "$l$o" ] || exit "$r"
@@ -200,13 +229,7 @@ case $a in
     done
     for z in $o; do
       mine "$z" || continue
-      c=$(find "$z/" -mindepth 1 -maxdepth 1 2>/dev/null) || {
-        gone "$z" || { printf "apvm: cannot list %s\n" "$z" >&2; r=1; }
-        continue
-      }
-      for d in $c; do
-        reap "$d"
-      done
+      drain "$z" || continue
       rmdir -- "$z" 2>/dev/null || gone "$z" || { printf "apvm: left %s\n" "$z" >&2; r=1; }
     done
     rmdir -- "$q" 2>/dev/null || { printf "apvm: left %s\n" "$q" >&2; r=1; }
@@ -1312,6 +1335,15 @@ mod guard_tests {
             .success()
     }
 
+    /// Whether `perl` runs here (it stands in for `mv -T` where `mv` has
+    /// no `-T`).
+    fn has_perl() -> bool {
+        std::process::Command::new("perl")
+            .args(["-e", "1"])
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
     /// A `mv` that runs `then` (shell text) right after it moved a path
     /// holding `marker` into a quarantine, or, with `before_back`, right
     /// before it moves one back out.
@@ -1432,8 +1464,9 @@ mod guard_tests {
             std::fs::create_dir_all(old.join(child).join("x")).unwrap();
         }
         age(&old);
-        // A child another account owns stays, and so does its quarantine.
-        let out = sweep_with(&tmp, &foreign_ls("*/apvm-q.OLDQUARAN1/2*"));
+        // A child another account owns stays, and so does its quarantine
+        // (children are named relative to the entered quarantine).
+        let out = sweep_with(&tmp, &foreign_ls("*' ./2'"));
         assert_eq!(out.status.code(), Some(1), "{out:?}");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
@@ -1496,14 +1529,15 @@ mod guard_tests {
     fn old_quarantines_another_sweep_removed_are_no_failure() {
         // Each shim stands for an overlapping sweep in the same `tmp` that
         // removes the old quarantine `apvm-q.OLDQUARAN1` at one point of
-        // this one: before its children are listed (`find` fails), or
-        // after (`rmdir` fails). Neither is reported as left.
-        let removed_before = "find() { case \"$1\" in */apvm-q.OLDQ*/) command rmdir \"${1%/}\" ;; esac; \
-             command find \"$@\"; }";
+        // this one: before it is entered (`cd` fails), or after its
+        // children are listed from inside it (`rmdir` fails). Neither is
+        // reported as left. Each leaves `fired` next to `tmp` to prove it ran.
+        let removed_before = "cd() { case \"$*\" in *apvm-q.OLDQ*) command rmdir \"$3\" && \
+             : >\"${t%/*}/fired\" ;; esac; command cd \"$@\"; }";
         let removed_after = "find() { command find \"$@\" || return; \
-             case \"$1\" in */apvm-q.OLDQ*/) command rmdir \"${1%/}\" ;; esac; }";
+             case \"$1\" in .) command rmdir \"$(pwd -P)\" && : >\"${t%/*}/fired\" ;; esac; }";
         for shim in [removed_before, removed_after] {
-            let (_root, tmp) = with_old(&[]);
+            let (root, tmp) = with_old(&[]);
             let old = tmp.join("apvm-q.OLDQUARAN1");
             std::fs::create_dir(&old).unwrap();
             age(&old);
@@ -1511,14 +1545,14 @@ mod guard_tests {
             assert!(out.status.success(), "{shim}: {out:?}");
             assert!(out.stderr.is_empty(), "{shim}: {out:?}");
             assert!(names(&tmp).is_empty(), "{shim}: {:?}", names(&tmp));
+            assert!(root.path().join("fired").exists(), "{shim}: never ran");
         }
         // One that is still there when `find` fails stays a failure.
         let (_root, tmp) = with_old(&[]);
         let old = tmp.join("apvm-q.OLDQUARAN1");
         std::fs::create_dir(&old).unwrap();
         age(&old);
-        let broken =
-            "find() { case \"$1\" in */apvm-q.OLDQ*/) return 1 ;; esac; command find \"$@\"; }";
+        let broken = "find() { case \"$1\" in .) return 1 ;; esac; command find \"$@\"; }";
         let out = sweep_with(&tmp, broken);
         assert_eq!(out.status.code(), Some(1), "{out:?}");
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -1530,17 +1564,77 @@ mod guard_tests {
     }
 
     #[test]
+    fn an_old_quarantine_swapped_for_a_link_is_never_followed() {
+        // Right after the ownership check, another account puts a link to a
+        // directory of identity-owned entries (`wp-content/plugins`) in
+        // place of the old quarantine, as it can in a sticky `/tmp` once an
+        // overlapping sweep removed it. The shim makes that swap
+        // deterministic: it runs in `ls` right after the check's listing.
+        let (root, tmp) = with_old(&[]);
+        let old = tmp.join("apvm-q.OLDQUARAN1");
+        std::fs::create_dir(&old).unwrap();
+        age(&old);
+        let victim = root.path().join("victim");
+        std::fs::create_dir_all(victim.join("precious")).unwrap();
+        let swap = format!(
+            "ls() {{ command ls \"$@\" || return; case \"$*\" in *apvm-q.OLDQUARAN1) \
+             [ -h '{old}' ] || {{ command rmdir '{old}' && command ln -s '{victim}' '{old}'; }} ;; \
+             esac; }}",
+            old = text(&old),
+            victim = text(&victim),
+        );
+        let out = sweep_with(&tmp, &swap);
+        assert_eq!(
+            names(&victim),
+            ["precious"],
+            "the link's target is untouched"
+        );
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(&format!("apvm: left {}", text(&old))),
+            "{stderr}"
+        );
+        let meta = std::fs::symlink_metadata(&old).unwrap();
+        assert!(meta.file_type().is_symlink(), "the link stays");
+        assert_eq!(quarantines(&tmp), ["apvm-q.OLDQUARAN1"], "no new one left");
+        // Swapped for another account's directory instead: entered, but
+        // its owner is checked again from inside, so its entries stay.
+        let (_root, tmp) = with_old(&[]);
+        let old = tmp.join("apvm-q.OLDQUARAN1");
+        std::fs::create_dir_all(old.join("1")).unwrap();
+        age(&old);
+        let foreign_inside = "ls() { case \"$*:$(pwd -P)\" in *' .:'*/apvm-q.OLDQUARAN1) \
+             command ls \"$@\" | awk '{ $3 = 99999; print }' ;; *) command ls \"$@\" ;; esac; }";
+        let out = sweep_with(&tmp, foreign_inside);
+        assert_eq!(names(&old), ["1"], "its entries stay");
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(&format!("apvm: left {}", text(&old))),
+            "{stderr}"
+        );
+        assert_eq!(quarantines(&tmp), ["apvm-q.OLDQUARAN1"], "no new one left");
+    }
+
+    #[test]
     fn a_name_taken_again_by_an_empty_dir_is_never_replaced() {
         // Another account's entry was moved in, then the name is taken by
         // an empty directory, which `rename(2)` (GNU or busybox `mv -T`)
         // would silently replace. Where `mv` has no `-T` (BSD), `mv -T` is
-        // emulated as the bare `rename(2)` GNU makes, so the test proves
-        // the existence check before the move back on every platform.
+        // emulated as the bare `rename(2)` GNU makes (with `perl`), so the
+        // test proves the existence check before the move back on every
+        // platform. With neither, a missing `perl` would look like a refused
+        // move back and prove nothing, so the test fails instead.
         let (_root, tmp) = with_old(&["apvm.SWAPPED001"]);
         let name = text(&tmp).to_string() + "/apvm.SWAPPED001";
         let rename = if mv_has_t() {
             "command mv \"$@\""
         } else {
+            assert!(
+                has_perl(),
+                "neither `mv -T` nor `perl` here: cannot emulate `rename(2)`"
+            );
             "shift 2; perl -e 'rename($ARGV[0], $ARGV[1]) or exit 1' -- \"$@\""
         };
         let shims = format!(
