@@ -1,6 +1,6 @@
 # Fork PR builds and local-repository builds
 
-Status: **planned** (2026-11-10; revised after adversarial audit, §8) · Target: **3.3.1** (Track A, bug fix) and **3.4.0** (Track B, feature; shares 3.4.0 with [site-deployment](site-deployment.md)) · Author: Sandy Figueroa
+Status: **approved, not implemented** (2026-11-30; decisions D1–D11 accepted, §8) · Target: **3.4.0**, both tracks, released together with [site-deployment](site-deployment.md) · Author: Sandy Figueroa
 
 ---
 
@@ -12,8 +12,8 @@ Status: **planned** (2026-11-10; revised after adversarial audit, §8) · Target
 | **Fix (Track A)** | Build every PR from GitHub's `refs/pull/<N>/head`, which exists on the base repo for every PR (fork or not, open, closed or merged), pinned to the PR's head SHA and checked after checkout. No new option; `apvm build wp-rocket pr:9172` just works. |
 | **Feature (Track B)** | `apvm build <PLUGIN> <GIT_REF> [OUTPUT] --repo <DIR> [--uncommitted]`: build from a local clone. `GIT_REF` is resolved in that clone (`HEAD`, a branch, a tag, a SHA, `origin/x`). `--uncommitted` adds staged, unstaged and untracked (not ignored) changes on top of `HEAD`. The user's repo is only read; the build runs in a temp clone. Local builds are never cached. NAPI: `repoPath`, `includeUncommitted`. |
 | **Deps** | None new. Rust 1.97 / edition 2024, existing workspace crates (tokio 1, tempfile 3, clap 4, octocrab 0.54, napi 3.14.2). System `git` (tested on 2.56). |
-| **Fork safety** | Building runs the repo's npm/composer scripts on your machine. Registry repos are trusted; a **fork PR** asks `[y/N]` first (default No), showing the fork and commit. Approval is tied to that exact commit. Non-interactive: refuse unless `--trust-fork`. NAPI rejects with `ForkNotApproved` unless `approvedForkCommit`/`trustFork` is set. GitHub tokens are removed from the environment of fork builds. |
-| **Phases** | A: P1.1, P1.2 → P1.3 (trust gate) → P1.4, P1.5 → P1.6 (checkout fix) → P1.7 (release 3.3.1). B: P2.1, P2.2, P2.3 (parallel) → P2.4 → P2.5 → P2.6, P2.7 (parallel) → P3 (release 3.4.0). P1.x and P2.1–P2.3 can run in parallel; P2.4 starts after P1.6 (both edit `run_clone_build`). |
+| **Trust gate** | Building runs the repo's npm/composer scripts on your machine. Registry repos are trusted. A **fork PR** (§3.1), or a **`--repo` clone whose `origin` is not the registry repo or whose built branch tracks `refs/pull/N/head`** (§4.1), asks `[y/N]` first (default No). Approval covers one run and that exact commit; nothing is stored (D11). Non-interactive: refuse unless `--trust-fork`. NAPI rejects with `ForkNotApproved` / `LocalRepoNotTrusted` unless `approvedForkCommit`/`trustFork` is set. GitHub tokens are removed from the environment of untrusted builds. |
+| **Phases** | A: P1.1, P1.2 → P1.3 (trust gate) → P1.4, P1.5 → P1.6 (checkout fix). B: P2.1 → P2.2, P2.3, P2.3A (local trust check) → P2.4 → P2.5, P2.6 → P2.7 → P3 (release 3.4.0: both tracks + site-deployment). P1.x and P2.1–P2.3 can run in parallel; P2.3A needs P1.3; P2.4 starts after P1.6 (both edit `run_clone_build`). |
 
 ---
 
@@ -35,6 +35,9 @@ Status: **planned** (2026-11-10; revised after adversarial audit, §8) · Target
 | V13 | `git rev-parse --is-bare-repository --show-toplevel` exits 128 in a bare repo; `--is-bare-repository --is-inside-work-tree` exits 0 and prints `true`/`false`. | ran |
 | V14 | Build commands run as `sh -c <cmd>` (`cmd /C` on Windows) in the repo dir with apvm's full environment; nothing is removed (`build/runner.rs` `run`; no `.env*` calls in `build/`). A repo's `composer`/`npm` scripts therefore run as the user and see e.g. an exported `GITHUB_TOKEN`. Not reachable for forks today only because fork PRs fail (V2). | read |
 | V15 | The CLI already has two identical y/N helpers (`confirm` + `is_yes`/`is_affirmative` in `commands/cache.rs` and `commands/uninstall.rs`; only `y`/`yes` mean yes) and injects the answer in tests (`Console::ask`). | read |
+| V16 | `gh pr checkout` of a **fork** PR (imagify #1177) keeps `origin` = `wp-media/imagify-plugin`, creates a branch with `branch.<b>.remote=origin`, `branch.<b>.merge=refs/pull/1177/head`, and its commit is on no `refs/remotes/origin/*`. A **same-repo** PR (#1358) tracks `refs/heads/<branch>`. So `origin` alone can't detect a fork checkout; `merge=refs/pull/*` can (when made by `gh`). | ran (`gh` + git 2.56.1, 2026-11-30) |
+| V17 | `git config --get remote.origin.url` exits 1 when `origin` is missing; `git ls-remote --get-url origin` applies `url.<base>.insteadOf` without contacting the remote, but echoes `origin` back when the remote is missing (so check existence with `config` first). | ran |
+| V18 | `Project` (`projects/registry.rs`) has `owner` and `repo` (GitHub) plus `repo_url`: enough to compare a normalized `origin` URL against. | read |
 | V10 | `RefSource` is converted totally into `apvm_storage::BuildSource` (DB `kind` column); an unknown `kind` is read back as a corrupt row. Adding a `RefSource` variant therefore touches storage and older binaries. | read `storage/src/types.rs` |
 
 ---
@@ -50,8 +53,10 @@ Status: **planned** (2026-11-10; revised after adversarial audit, §8) · Target
 | D5 | Local builds report the ref as `Branch`/`Tag`/`Commit` (existing `RefSource`) plus a new `BuildOutput::local: Option<LocalOrigin>`. | No new `RefSource` variant → no storage impact (V10). | `RefSource::Local` (storage kind, old-binary compat). |
 | D6 | `--uncommitted` only on top of `HEAD`: `GIT_REF` must resolve to the repo's `HEAD` commit, else error. | The working-tree diff is relative to `HEAD`; applying it to another commit is guesswork. | Apply to any ref (conflicts, misleading results). |
 | D7 | The user's repo is **read-only** to apvm: only plumbing that never writes: `rev-parse`, `diff-index`, `ls-files`, `cat-file`, `clone` (source side), all with `GIT_OPTIONAL_LOCKS=0`. Never porcelain `diff`/`status` (they refresh the index, V7). | A build tool must never touch a dev's checkout or index. | Building in place / `git worktree add` (writes to the user's repo). |
-| D8 | Ship Track A as **3.3.1** before Track B. | It is a correctness bug (V3). It does add `--trust-fork` and two NAPI options; strict SemVer would call that a minor release (**your call**, see §9). | Bundle into 3.4.0 (delays the fix). |
+| D8 | Ship **both tracks in 3.4.0**, together with site-deployment (your decision, 2026-11-30). Track A still lands first on `develop`. | Track A adds `--trust-fork` and NAPI options (a minor release under SemVer); one coordinated release. | Track A alone as 3.3.1 (faster, but a feature in a patch). |
 | D9 | **Fork PRs need explicit approval** before anything runs; registry repos (incl. same-repo PRs) are trusted. Approval = full commit SHA, so a push after the prompt is never built unapproved. Gate lives in core, so CLI, NAPI, build and warm can't bypass it. | Build scripts run with the user's permissions (V14). | Prompt only in the CLI (NAPI/warm would bypass it); approve by PR number (a later push would ride on an old approval). |
+| D10 | **`--repo` builds ask too** when `origin` is missing or isn't the registry repo, or when the built commit is the tip of a local branch tracking `refs/pull/N/head` (§4.1). Same approval type, flag (`--trust-fork`) and token stripping as D9. Everything else (own commits, `--uncommitted`) builds without asking. | Catches clones of forks/other copies and `gh pr checkout` of fork PRs (V16) without nagging on the main use case: your own work. Only `origin` counts: fork clones usually also have `upstream` = the registry repo. | No check (old plan); "any remote matches" (toothless for forks); "commit must be on origin" (asks for every unpushed commit); a separate `--trust-repo` flag (two flags for one idea). |
+| D11 | **No stored approvals**, for forks or local repos: every run asks again (or uses `--trust-fork`). | A saved "trust this folder/remote/PR" would silently approve whatever lands there later, which is what the gate exists to catch; it would also add a security-sensitive file to protect. Untrusted builds are rare (org clones are trusted; BackWPup disallows forks). | Persisted trust list (later option, §7). |
 
 ---
 
@@ -69,7 +74,7 @@ PR:  fetch +refs/pull/N/head:refs/apvm/pull/N   (private namespace: refs/remotes
 - **Model** (`github/models.rs`): `PullRequest` gains `head_label: Option<String>` (`owner:branch`) and `is_cross_repository: bool`, computed from repo **ids** (`head.repo.id` ≠ `base.repo.id`; names are case-sensitive and change on renames). `head.repo` or `base.repo` missing (deleted fork; both are `Option` in octocrab) → cross-repo.
 - **Display**: `ResolvedRef::from_pull_request` keeps `git_ref = head_branch` for same-repo PRs; for cross-repo PRs `git_ref = head_label` (fallback `head_branch`). `detailed_description()` → `PR #1177 (fork: mauroTabsSpaces:develop)` vs `PR #9187 (branch: enhancement/…)`. `branch_label` (storage `branch` metadata) follows `git_ref`. `git_ref` is no longer used to check out a PR (doc comment updated).
 - **Cache**: unchanged keys (commit + version). The fast path already keys on `head_sha` (V2/V3 logs); post-checkout, the verified HEAD equals it, so the stored commit is now always right.
-- **Old cache rows:** a same-name fork PR built before the fix may be stored under the base branch's commit with source "PR #N". Lookups key on commit, so it is never served for the PR; mention it in the 3.3.1 notes (`apvm cache clean --project <p>` removes it).
+- **Old cache rows:** a same-name fork PR built before the fix may be stored under the base branch's commit with source "PR #N". Lookups key on commit, so it is never served for the PR; mention it in the 3.4.0 notes (`apvm cache clean --project <p>` removes it).
 - **Private repos** (BackWPup): same fetch through the token-aware path; forking is disabled there (`allow_forking: false`) but deleted-branch PRs benefit.
 
 ### 3.1 Fork trust gate
@@ -94,7 +99,7 @@ Build it? [y/N]
 
 - Checked before the cache, for build and `--warm-cache` alike (a cache hit of an earlier approved build still asks: simple and predictable).
 - Fail closed: unknown fork status, non-interactive stdin, or a PR that moved after approval → no build.
-- **Local builds (`--repo`) are not gated:** the user chose the folder, and apvm can't reliably tell whether its code came from a fork (e.g. after `gh pr checkout`). The `--repo` docs and help say that building runs that folder's scripts.
+- Local builds (`--repo`) use the same approval with their own trigger: §4.1.
 
 ## 4. Track B design — `--repo <DIR>`
 
@@ -102,6 +107,7 @@ Build it? [y/N]
 validate request (project, platform, version, --uncommitted needs --repo, --repo excludes warm)
 LocalRepo::open(dir)            → absolute work-tree root (rev-parse, two calls: V13)
 LocalRepo::resolve(git_ref)     → LocalRef { source: Branch|Tag|Commit, sha }
+LocalRepo::trust(project, sha)  → Trusted | Untrusted(reason) → ensure_local_approved (§4.1; nothing cloned or run before)
 [--uncommitted] check sha == HEAD; LocalRepo::snapshot() → Overlay { patch, untracked }
 BuildWorkspace::with_repo_name(name, <root as UTF-8>, project.repo, token=None) → clone (V6); clone dir named after the REGISTRY repo, never the user's dir (V11)
 checkout --detach <sha>; verify HEAD
@@ -132,6 +138,29 @@ All lookups: `git rev-parse --verify --quiet <fully-qualified-ref>^{commit}`.
 
 **Partial/blobless user clones**: checkout in the temp clone can fail for missing blobs → map to `Error::LocalRepo` with "repository is a partial clone; run `git fetch --refetch` or use a full clone".
 
+### 4.1 Local trust check (D10)
+
+Run after `resolve`, before `snapshot`/clone. All reads are plumbing with `GIT_OPTIONAL_LOCKS=0` (D7).
+
+| Check | How | Untrusted reason |
+|---|---|---|
+| `origin` exists | `git config --get remote.origin.url` (exit 1 → missing, V17) | `NoOrigin` |
+| `origin` is the registry repo | `git ls-remote --get-url origin` (applies `insteadOf`, V17) → `parse_repo_url` → `(host, owner, repo)` compared **case-insensitively** with `github.com` + `project.owner` + `project.repo` (V18). Unparseable URL → untrusted (fail closed). | `ForeignOrigin { url }` |
+| Not a fork PR checkout | `git for-each-ref --format='%(refname:short)%00%(objectname)' refs/heads` + `git config --get-regexp '^branch\..*\.merge$'`: any local branch whose tip == built SHA and whose `merge` is `refs/pull/<N>/head` (V16) | `PullRequestCheckout { branch, pr: N }` |
+
+- **`parse_repo_url`** (pure): accepts `https://[user@]host[:port]/owner/repo[.git][/]`, `ssh://[user@]host[:port]/owner/repo[.git]`, `git://host/owner/repo[.git]`, scp-style `[user@]host:owner/repo[.git]`; rejects local paths, `file://`, extra path segments, empty parts.
+- **Approval:** reuses `ForkApproval` (P1.3). `Commit(sha)` must equal the built SHA; with `--uncommitted` it still binds `HEAD` (the edits are the user's own). `Deny` + untrusted → `Error::LocalRepoNotTrusted { path, origin: Option<String>, reason, commit }`. Approved untrusted builds run without `GITHUB_TOKEN`/`GH_TOKEN` (as D9).
+- **CLI prompt** (stderr, default No), e.g.:
+  ```
+  ⚠  /home/me/src/wp-rocket is not a clone of wp-media/wp-rocket (origin: https://github.com/jay23606/wp-rocket).
+     Building it runs that code's npm/composer scripts on this machine, with your
+     permissions (files, SSH keys, tokens). Continue only if you trust this code.
+     Commit: c45bc8f
+  Build it? [y/N]
+  ```
+  `PullRequestCheckout` says "branch 'x' was checked out from PR #N, which may come from a fork"; `NoOrigin` says "has no 'origin' remote".
+- **Known gaps (documented in help/skill, not a security boundary):** fork code fetched by hand without tracking (`git fetch origin pull/N/head:x`), merged into another branch, or an older commit of a PR branch is not detected. A renamed/transferred GitHub repo with an old `origin` URL asks once per run (false positive, safe).
+
 **Errors**: reuse `Error::Git` for git failures; add one variant `Error::LocalRepo { path: PathBuf, reason: String }` for validation (not a dir, not a git work tree, bare repo, non-UTF-8 path, identity mismatch, `--uncommitted` ref ≠ HEAD, partial clone). The napi crate's `core_error_status` (`crates/napi/src/error.rs`) matches every core error exhaustively, so the variant and its `Status::InvalidArg` mapping land together (P2.1). `crates/core/src/error.rs` has no generic invalid-input variant today (`RepositoryNotFound(PathBuf)` exists but means "no repo" only — reuse it for that case).
 
 ---
@@ -160,11 +189,12 @@ Effort: XS < 1 h · S ≈ half day · M ≈ 1 day · L ≈ 2–3 days. Every pha
 - **Goal:** core refuses to build or warm a fork PR unless the caller approved it (§3.1). Lands **before** P1.6, so fork code can never run on `develop` without the gate.
 - **How:** `ForkApproval { Deny (default), Commit(String), Any }` on `BuildRequest` and `WarmRequest` (chainable setter `.fork_approval(..)`). Pure fn `ensure_fork_approved(resolved: &ResolvedRef, approval: &ForkApproval) -> Result<()>`, called in `BuildCommand::execute` right after `ReferenceResolved` is reported and before the cache fast path (so build and warm share it). New errors `Error::ForkNotApproved { pr, head_repo, head_label, commit }` and `Error::ForkApprovalStale { pr, approved, current }`, plus their `Status` arms in napi `core_error_status` (exhaustive match). `Commit(sha)` matches the full resolved SHA only; `head_sha` unknown + `Commit(_)` → stale (can't bind the approval). Fork builds also run with `GITHUB_TOKEN` and `GH_TOKEN` removed from the build commands' environment (`BuildRunner::without_env`), because `runner.rs` passes apvm's whole environment to `sh -c` today (V14).
 - **Edge cases:** same-repo PR → no gate; deleted fork / unknown repo ids → fork (P1.2 fails closed); `Any` → never asks; branch/tag/commit refs → no gate (they're on the trusted repo).
+- **Reuse:** `ForkApproval` and `without_env` are also used by local builds (P2.3A, D10); name/document them for "code not from the registry repo", not PRs only.
 - **Tests:** table test of `ensure_fork_approved` (same-repo × each approval, fork × Deny/Commit(match)/Commit(other)/Commit(short prefix)/Any, fork with no head SHA); runner test proving `GITHUB_TOKEN`/`GH_TOKEN` aren't visible to a command (`sh -c 'test -z "$GITHUB_TOKEN"'`) when stripped and are visible when not; napi status mapping tests.
 - **Docs (same change):** `crates/core/README.md` (`ForkApproval`, errors).
 
 #### P1.4 — CLI y/N prompt · S · easy · Depends: P1.3 · Parallel: P1.5
-- **Goal:** `apvm build`/`--warm-cache` of a fork PR asks before building (§3.1 message); new flag `--trust-fork` skips the question (scripts/CI).
+- **Goal:** `apvm build`/`--warm-cache` of a fork PR asks before building (§3.1 message); new flag `--trust-fork` skips the question (scripts/CI). Help text covers both uses: "build code that doesn't come from the registry repository (fork PRs; `--repo` clones of another origin) without asking". Keep the prompt/approve/retry flow in one function that P2.5 extends with the local error.
 - **How:** run with `Deny`; on `ForkNotApproved` stop the spinner, print the warning, ask, and on **y** re-run with `Commit(sha)` without reprinting the header. Stdin not a terminal → no prompt, fail with "PR #N is from a fork; re-run with --trust-fork to build it" (exit ≠ 0). On `ForkApprovalStale` → error "PR #N changed since you approved it (abc1234 → def5678); run the command again". Move the two duplicated `confirm`/`is_yes` helpers (`commands/cache.rs`, `commands/uninstall.rs`) into one `crates/cli/src/prompt.rs` and reuse it (behavior unchanged; existing tests move with it).
 - **Tests:** prompt text unit test; injected-answer tests (y / yes / n / empty / EOF → only y and yes build); non-TTY path; `--trust-fork` → no prompt; clap: `--trust-fork` accepted with `--warm-cache`.
 - **Docs (same change):** `SKILL.md` (flag, prompt, non-interactive error in "Common error patterns"), `crates/cli/README.md`.
@@ -183,11 +213,6 @@ Effort: XS < 1 h · S ≈ half day · M ≈ 1 day · L ≈ 2–3 days. Every pha
 - **Tests:** unit tests of `checkout_pull_request` **and of the `checkout_resolved` PR arm** (constructed `ResolvedRef`; `execute` can't be tested hermetically because `BuildCommand` holds a concrete `GitHubClient`) against a `file://` remote: (a) fork-like PR whose ref points at a commit on no branch; (b) PR whose head branch name equals an origin branch (`develop`) → builds the PR commit, not origin's (regression for V3); (c) `head_sha` absent from remote (force-pushed) → same-repo PR: fetched tip + one `Warning`; **fork PR: error** (the approval is bound to that SHA; never build an unapproved commit); (d) `head_sha = None` (defensive; octocrab's `sha` is required) → fetched tip, no warning; (e) `verify_head` mismatch → error.
 - **Docs (same change):** `SKILL.md` + `references/git-refs.md` PR row ("forks, closed and merged PRs supported; built from `refs/pull/N/head`"), `crates/cli/README.md`.
 - **Done:** tests green; manual, with isolated `HOME`/`APVM_CACHE_DIR`: `apvm build wp-rocket pr:9172 <tmp>` succeeds and `Reference:`/commit = `c45bc8f`; `apvm build wp-rocket pr:9187 <tmp>` (deleted branch) succeeds; one same-repo open PR still builds; `apvm build imagify pr:1177` checks out `a219de9` (debug log `Checked out … at commit a219de9`; the build itself may fail upstream — see memory note on imagify#1289).
-
-#### P1.7 — Release 3.3.1 · XS · easy · Depends: P1.6
-- **Goal:** version bump to 3.3.1 per the established checklist (Cargo.toml, Cargo.lock workspace crates, package.json, package-lock.json root fields, SKILL.md version line; the skill version test enforces it).
-- **Release notes** (hand-written, no co-author) must say: fork / deleted-branch PRs now build; `resolvedRef.gitRef` is `owner:branch` for fork PRs; old mislabeled cache rows (§3).
-- **Done:** validation suite + `npm test` green.
 
 ### Track B — local repository builds
 
@@ -208,27 +233,36 @@ Effort: XS < 1 h · S ≈ half day · M ≈ 1 day · L ≈ 2–3 days. Every pha
 - **How:** §4. Keep path validation (`safe_relative(path) -> Option<&Path>`) and stats as pure functions. All git calls with `GIT_OPTIONAL_LOCKS=0`.
 - **Tests:** modified, staged, deleted, renamed, mode change (Unix), binary file, untracked file in a new nested dir, ignored file excluded, untracked symlink skipped + warning, untracked nested git repo skipped + warning, `diff.noprefix=true` in an isolated `GIT_CONFIG_GLOBAL` still applies, clean tree → empty overlay; **source repo untouched**: `.git/index` bytes and mtime and `git status --porcelain` identical before/after `snapshot()`, including after `touch` on a tracked file (the case porcelain `git diff` would rewrite).
 
-#### P2.4 — Core pipeline · L · medium-hard · Depends: P1.6, P2.1–P2.3
-- **Goal:** `LocalSource { repo_dir: PathBuf, uncommitted: bool }`; `BuildRequest::local(Option<LocalSource>)` (new field defaulting to `None`); `BuildOutput::local: Option<LocalOrigin { repo_dir, uncommitted }>` (set `None` in every existing `commands::BuildOutput` literal); `Builder::identity_files` (+ BackWPup override); `BuildWorkspace::with_repo_name(namespace, source, repo_name, token)` (V11; `new` delegates to it with the URL-derived name); new `crates/core/src/commands/local_build.rs` with `run_local_build` per §4; `BuildCommand::execute` dispatches to it right after step 1's checks when `request.local.is_some()` (skips the private-repo token check, early resolve, fast path, store).
+#### P2.3A — Local trust check (core) · M · medium · Depends: P1.3, P2.1, P2.2 · Parallel: P2.3
+- **Goal:** §4.1: `LocalRepo::trust(&self, project: &Project, sha: &str) -> Result<LocalTrust>` (`LocalTrust::{Trusted, Untrusted(UntrustedReason)}`, reasons `NoOrigin`, `ForeignOrigin { url }`, `PullRequestCheckout { branch, pr }`) and `ensure_local_approved(trust, sha, approval: &ForkApproval) -> Result<()>`. New `Error::LocalRepoNotTrusted { path, origin, reason, commit }` + its napi `core_error_status` arm (exhaustive match). Not wired into a build yet (P2.4).
+- **How:** keep the decisions pure and git-free: `parse_repo_url(url) -> Option<RepoId { host, owner, repo }>` (lowercased), `origin_matches(origin: Option<&RepoId>, project) -> bool`, `pr_checkout_for(sha, branches: &[(name, tip)], merges: &[(name, merge_ref)]) -> Option<(branch, pr)>`; one thin async fn does the three git reads (§4.1 table). Branch names in `branch.<name>.merge` keys may contain dots: parse the key by stripping the `branch.` prefix and `.merge` suffix, not by splitting on `.`. `refs/pull/<N>/head` with non-numeric or zero N → ignored (not a PR checkout).
+- **Edge cases:** origin URL with `insteadOf` alias (V17); `origin` missing; `origin` = local path / `file://` → untrusted; mixed case owner/repo → trusted; `.git` suffix and trailing `/` → trusted; extra path segments (`github.com/wp-media/wp-rocket/extra`) → untrusted; other host (`gitlab.com/wp-media/wp-rocket`) → untrusted; any git read failing → error (fail closed, never "trusted").
+- **Tests:** table tests of `parse_repo_url` (each accepted/rejected form), `origin_matches`, `pr_checkout_for` (tip match, tip mismatch, same-repo `refs/heads/x` merge, dotted branch name, invalid PR number), `ensure_local_approved` (Trusted × each approval; Untrusted × Deny/Commit(match)/Commit(other)/Any); scratch-repo tests of `trust()` reproducing V16 with plain git (`git config branch.x.merge refs/pull/7/head`), an `insteadOf` alias in an isolated `GIT_CONFIG_GLOBAL`, no origin; **source untouched** (as P2.3).
+- **Docs (same change):** `crates/core/README.md` (error, trust check).
+
+#### P2.4 — Core pipeline · L · medium-hard · Depends: P1.6, P2.1–P2.3A
+- **Goal:** `LocalSource { repo_dir: PathBuf, uncommitted: bool }`; the trust check (P2.3A) runs right after `resolve`, using `BuildRequest`'s existing `fork_approval` (P1.3); untrusted-but-approved builds strip the tokens; `BuildRequest::local(Option<LocalSource>)` (new field defaulting to `None`); `BuildOutput::local: Option<LocalOrigin { repo_dir, uncommitted }>` (set `None` in every existing `commands::BuildOutput` literal); `Builder::identity_files` (+ BackWPup override); `BuildWorkspace::with_repo_name(namespace, source, repo_name, token)` (V11; `new` delegates to it with the URL-derived name); new `crates/core/src/commands/local_build.rs` with `run_local_build` per §4; `BuildCommand::execute` dispatches to it right after step 1's checks when `request.local.is_some()` (skips the private-repo token check, early resolve, fast path, store).
 - **How:** `commands/build.rs` is 3.4k lines — do **not** grow it. Move the pieces both paths need (`resolve_version`, the version-override + `execute_build` + collect block of `run_clone_build`) into a `pub(crate)` helper `build_checked_out(…)` that `run_clone_build` and `run_local_build` both call. Behavior of `run_clone_build` must stay identical (its tests are the proof).
 - **Docs:** `crates/core/README.md` (`BuildRequest`/`BuildOutput` sections). Adding public fields to these non-`#[non_exhaustive]` structs breaks external struct literals (3.4.0 is a minor bump; note it in release notes); fix the literal in `crates/napi/src/types.rs` tests.
 - **Warm:** `Apvm::warm_cache` has no `local` field (`WarmRequest` unchanged), so the conflict only exists in front ends; core asserts nothing extra.
-- **Tests:** new `crates/core/tests/local_build_e2e.rs` (`#![cfg(unix)]`, same `SourceBuilder` style as `build_e2e.rs`, artifact bytes reveal what was built): build `HEAD`, a branch, a tag, a SHA; `--uncommitted` includes an edit + untracked file; `--uncommitted` with a non-HEAD ref → error before cloning; identity mismatch → error; output dir gets the artifact; **cache untouched** (`APVM_CACHE_DIR` temp: no build rows/files after); **source untouched** (as P2.3); progress timeline order; private-project registry entry with no token still builds locally; a source dir named `my repo;x` builds (clone dir uses the registry name). Cross-platform unit tests (not `cfg(unix)`) for `with_repo_name` with a Windows-style source path, so Windows CI covers the naming. Existing `build_e2e.rs` / unit tests unchanged and green.
+- **Tests:** new `crates/core/tests/local_build_e2e.rs` (`#![cfg(unix)]`, same `SourceBuilder` style as `build_e2e.rs`, artifact bytes reveal what was built): build `HEAD`, a branch, a tag, a SHA; `--uncommitted` includes an edit + untracked file; `--uncommitted` with a non-HEAD ref → error before cloning; identity mismatch → error; untrusted origin + `Deny` → `LocalRepoNotTrusted` **before cloning** (no temp clone, no build command run), + `Commit(sha)`/`Any` → builds with tokens stripped; trusted origin → no approval needed; output dir gets the artifact; **cache untouched** (`APVM_CACHE_DIR` temp: no build rows/files after); **source untouched** (as P2.3); progress timeline order; private-project registry entry with no token still builds locally; a source dir named `my repo;x` builds (clone dir uses the registry name). Cross-platform unit tests (not `cfg(unix)`) for `with_repo_name` with a Windows-style source path, so Windows CI covers the naming. Existing `build_e2e.rs` / unit tests unchanged and green.
 
-#### P2.5 — CLI `--repo` / `--uncommitted` · S · easy · Depends: P2.4
-- **Goal:** `BuildArgs { repo: Option<PathBuf>, uncommitted: bool }` — `#[arg(long, value_name = "DIR", conflicts_with = "warm_cache")]`, `#[arg(long, requires = "repo")]`. Relative `--repo` resolved against the CWD. Help text: a "Local repository" section in `after_long_help` with examples. Output: `Reference: branch 'feature-x' @ abc1234 (local: /path[, + uncommitted changes])`; the `Source:`/cache summary says "not cached (local build)".
-- **Tests (`crates/cli/tests/cli_commands.rs`, hermetic):** clap conflicts (`--uncommitted` without `--repo`; `--repo` + `--warm-cache`); non-repo dir → exit ≠ 0 with message; a full local build needs a registered project — if the CLI cannot register a test project, cover the display helpers with unit tests in `commands/build.rs` and rely on P2.4 for the pipeline.
+#### P2.5 — CLI `--repo` / `--uncommitted` · S · easy · Depends: P2.4, P1.4
+- **Goal:** `BuildArgs { repo: Option<PathBuf>, uncommitted: bool }` — `#[arg(long, value_name = "DIR", conflicts_with = "warm_cache")]`, `#[arg(long, requires = "repo")]`. Relative `--repo` resolved against the CWD. Help text: a "Local repository" section in `after_long_help` with examples and the §4.1 trust rule + known gaps. Output: `Reference: branch 'feature-x' @ abc1234 (local: /path[, + uncommitted changes])`; the `Source:`/cache summary says "not cached (local build)". `LocalRepoNotTrusted` goes through P1.4's prompt flow with the §4.1 message; non-TTY → "…is not a clone of <owner/repo>; re-run with --trust-fork to build it"; `--trust-fork` → no prompt.
+- **Tests (`crates/cli/tests/cli_commands.rs`, hermetic):** clap conflicts (`--uncommitted` without `--repo`; `--repo` + `--warm-cache`); non-repo dir → exit ≠ 0 with message; prompt text per reason (unit); non-TTY untrusted repo → exit ≠ 0 naming `--trust-fork`; a full local build needs a registered project — if the CLI cannot register a test project, cover the display helpers with unit tests in `commands/build.rs` and rely on P2.4 for the pipeline.
 - **Docs (same change, required by `CLAUDE.md`):** `crates/cli/README.md`, `SKILL.md` (build section, flags list, error patterns), `references/git-refs.md` (local ref table).
 
 #### P2.6 — NAPI · S · easy · Depends: P2.4 · Parallel: P2.5
-- **Goal:** `BuildOptions { repo_path: Option<String>, include_uncommitted: Option<bool> }` (`repoPath` is **checked** to be absolute → else `InvalidArg` — `outputDir` is only documented as absolute, so this is new validation; `includeUncommitted` without `repoPath` → `InvalidArg`); `JsBuildOutput.local: Option<JsLocalOrigin { repoPath, uncommitted }>`. `WarmOptions` unchanged.
-- **Tests:** Rust unit tests for option mapping/validation in `types.rs`; Node `__tests__/apvm.test.ts`: relative path, `includeUncommitted` alone, non-repo dir → reject with `InvalidArg`/message (no real plugin build needed). `crates/napi/README.md` updated. Do not hand-edit or commit generated `index.d.ts`/`index.js`/`.node`.
+- **Goal:** `BuildOptions { repo_path: Option<String>, include_uncommitted: Option<bool> }` (`repoPath` is **checked** to be absolute → else `InvalidArg` — `outputDir` is only documented as absolute, so this is new validation; `includeUncommitted` without `repoPath` → `InvalidArg`); `JsBuildOutput.local: Option<JsLocalOrigin { repoPath, uncommitted }>`. `WarmOptions` unchanged. Untrusted repo → reject with `err.code === 'LocalRepoNotTrusted'` and `err.repoPath`, `err.origin` (`null` if missing), `err.reason` (`'noOrigin' | 'foreignOrigin' | 'pullRequestCheckout'`), `err.commit`; approve with the existing `approvedForkCommit` / `trustFork` (P1.5).
+- **Tests:** Rust unit tests for option mapping/validation and the error's properties in `types.rs`/`error.rs`; Node `__tests__/apvm.test.ts`: relative path, `includeUncommitted` alone, non-repo dir → reject with `InvalidArg`/message; a temp repo with no `origin` → rejects `LocalRepoNotTrusted` before any build (no real plugin build needed). `crates/napi/README.md` updated. Do not hand-edit or commit generated `index.d.ts`/`index.js`/`.node`.
 
 #### P2.7 — Manual acceptance · XS · easy · Depends: P2.5
-- With isolated `HOME`/`APVM_CACHE_DIR`: `gh pr checkout 9172` in a wp-rocket clone → `apvm build wp-rocket HEAD <tmp> --repo <clone>` builds `c45bc8f`; edit a file → `--uncommitted` zip contains the edit; the clone's `git status` is unchanged by apvm; cache dir has no new builds.
+- With isolated `HOME`/`APVM_CACHE_DIR`, in a `wp-media/wp-rocket` clone: `apvm build wp-rocket HEAD <tmp> --repo <clone>` on `develop` builds with no prompt; `gh pr checkout 9172` → same command asks (`PullRequestCheckout`), **n** builds nothing, **y** builds `c45bc8f`; edit a file → `--uncommitted` zip contains the edit; `git remote set-url origin https://github.com/jay23606/wp-rocket` → asks (`ForeignOrigin`), then restore it; the clone's `git status` is unchanged by apvm; cache dir has no new builds.
 
-#### P3 — Release 3.4.0 · XS · easy · Depends: P2.5–P2.7 (+ coordinate with site-deployment, which also targets 3.4.0)
-- Version bump checklist as P1.7; release notes.
+#### P3 — Release 3.4.0 · XS · easy · Depends: P1.6, P2.5–P2.7 (+ site-deployment, released together)
+- **Goal:** version bump per the established checklist (Cargo.toml, Cargo.lock workspace crates, package.json, package-lock.json root fields, SKILL.md version line; the skill version test enforces it).
+- **Release notes** (hand-written, no co-author) must say: fork / deleted-branch PRs now build (fork PRs ask first; `--trust-fork`, NAPI `approvedForkCommit`/`trustFork`, `ForkNotApproved`); `resolvedRef.gitRef` is `owner:branch` for fork PRs; old mislabeled cache rows (§3); `--repo`/`--uncommitted` and when they ask (§4.1); new public fields on `BuildRequest`/`BuildOutput` (P2.4).
+- **Done:** validation suite + `npm test` green.
 
 ---
 
@@ -247,7 +281,10 @@ Effort: XS < 1 h · S ≈ half day · M ≈ 1 day · L ≈ 2–3 days. Every pha
 | Windows paths | `std::path::absolute` (no `\\?\`), UTF-8 requirement, registry-named clone dir; cross-platform unit tests for naming; NAPI Windows CI runs the Node validation tests. A full local build is only e2e-tested on Unix — P2.7 adds one manual Windows run if a Windows machine is available, else release notes say "Windows: lightly tested". |
 | Silent misuse (`--repo` of another plugin) | `identity_files` check after checkout. |
 | `commands/build.rs` grows further | Local pipeline in its own module; shared post-checkout helper extracted (P2.4). |
-| Version-collision with site-deployment 3.4.0 | P3 is coordinated; Track A ships independently as 3.3.1. |
+| Untrusted code in a `--repo` clone builds without asking | §4.1 check (D10), fail closed on unparseable URLs and git errors. Heuristic, not a boundary: hand-fetched/merged fork code isn't detected — help, skill and README say so. |
+| False prompts on legit clones (alias remotes, renamed repos) | `insteadOf` applied (V17), case-insensitive compare, `.git`/`/` tolerated; `--trust-fork` for scripts; a persisted trust list stays a later option (§7). |
+| Release coupling with site-deployment (both in 3.4.0, D8) | Each phase lands on `develop` independently and keeps it releasable; P3 is the only joint step. |
+| Merge conflicts with `feat/site-deployment`, which already changes `git/repository.rs`, `git/remote.rs`, `build/runner.rs` and adds `git/command.rs` (~210 lines, 2026-11-30) | Before P1.1/P1.3/P2.1, check whether site-deployment has merged to `develop`; if so, build on its `git/command.rs` instead of adding parallel git helpers; if not, merge `develop` into it after each Track A phase touching those files. |
 
 ## 7. Out of scope / later
 
@@ -255,6 +292,7 @@ Effort: XS < 1 h · S ≈ half day · M ≈ 1 day · L ≈ 2–3 days. Every pha
 - Building from an arbitrary remote URL / fork remote (`--remote`), now unnecessary for PRs.
 - Submodules (not used by any registered project; remote builds don't init them either).
 - Local builds in the site-deployment `build → install` flow (can reuse `LocalSource` later).
+- Persisted trust (`trusted-remotes` config key) if the §4.1 prompt proves annoying (rejected for now, D11).
 
 ## 8. Audit log (2026-11-10)
 
@@ -262,6 +300,4 @@ Adversarial audit; every finding re-verified before fixing. Fixed in this revisi
 
 Revision 2026-11-23 (your review): added the fork trust gate (D9, §3.1, P1.3–P1.5); old P1.3/P1.4 renumbered to P1.6/P1.7; fork PRs whose approved SHA is gone now error instead of falling back to the current head.
 
-## 9. Open questions
-
-- **Version for Track A:** keep 3.3.1 (fast fix) or 3.4.0 (SemVer, since it adds `--trust-fork` and NAPI options)? 3.4.0 is already planned for site-deployment.
+Revision 2026-11-30 (your review): D1–D9 accepted; both tracks ship in 3.4.0 with site-deployment (D8; old P1.7 release phase folded into P3); `--repo` trust check added (D10, D11, §4.1, P2.3A; V16–V18 verified with `gh pr checkout` on imagify #1177/#1358); site-deployment overlap risk added. No open questions remain.
