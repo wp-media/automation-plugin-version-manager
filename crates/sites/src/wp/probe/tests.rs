@@ -1172,6 +1172,26 @@ async fn a_configured_wp_user_runs_step_w_as_that_user() {
 }
 
 #[tokio::test]
+async fn a_login_that_breaks_the_rule_keeps_the_user_by_id() {
+    // A zero-width character written straight into the database: the
+    // probe still succeeds, with or without a user, and the user is #1.
+    let odd = r#"{"current":0,"current_login":null,"current_eligible":false,"pick":1,"pick_login":"a\u200bb"}"#;
+    let (result, _) = run(&site(|_| {}), user_replies(odd)).await;
+    let user = result.unwrap().wp_user.unwrap();
+    assert_eq!((user.id.get(), user.login), (1, None));
+    let off = site(|site| site.wp_user = Some(WpUser::None));
+    let (result, _) = run(&off, user_replies(odd)).await;
+    assert_eq!(result.unwrap().wp_user, None);
+    let configured = r#"{"current":1,"current_login":"a\u200bb","current_eligible":true,"pick":1,"pick_login":"a\u200bb"}"#;
+    let (result, _) = run(&site(named("1")), user_replies(configured)).await;
+    let user = result.unwrap().wp_user.unwrap();
+    assert_eq!(
+        (user.id.get(), user.login, user.source),
+        (1, None, WpUserSource::Configured)
+    );
+}
+
+#[tokio::test]
 async fn wp_user_false_means_no_user_and_no_warning() {
     let site = site(|site| site.wp_user = Some(WpUser::None));
     // Even with nobody eligible.

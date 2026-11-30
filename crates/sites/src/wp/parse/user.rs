@@ -20,7 +20,9 @@ pub struct WpUserRef {
     pub id: NonZeroU64,
     /// Its login: at most 60 characters, no control or invisible
     /// formatting character. `None` when PHP could not encode it (not
-    /// valid UTF-8): show it as `#<id>`.
+    /// valid UTF-8) or it breaks that rule (WordPress sanitizes logins, but
+    /// the database can hold anything): show it as `#<id>`. The ID is what
+    /// apvm passes, so the login is only ever displayed.
     pub login: Option<String>,
 }
 
@@ -92,9 +94,9 @@ fn nullable_id<'de, D: Deserializer<'de>>(
     Option::<u64>::deserialize(deserializer)
 }
 
-/// Check the raw object: logins pass the login rule, a `null` ID has no
-/// login, the pick is never 0, and without a current user (0) there is no
-/// current login and nothing eligible.
+/// Check the raw object: a `null` ID has no login, the pick is never 0,
+/// and without a current user (0) there is no current login and nothing
+/// eligible. A login that breaks the login rule is dropped, not refused.
 ///
 /// # Arguments
 ///
@@ -120,7 +122,9 @@ pub(super) fn wp_user_from_raw(raw: RawWpUser) -> std::result::Result<WpUserFact
     })
 }
 
-/// One user from its ID and login.
+/// One user from its ID and login; a login that breaks [`login_rule`]
+/// becomes `None` (shown as `#<id>`), so one odd row in the database
+/// never fails the whole probe.
 ///
 /// # Arguments
 ///
@@ -141,9 +145,7 @@ fn user_ref(
         _ if login.is_some() => return Err(invalid_field(field, "has a login but no user")),
         _ => return Ok(None),
     };
-    if let Some(Err(reason)) = login.as_deref().map(login_rule) {
-        return Err(invalid_field(field, format!("has a login that {reason}")));
-    }
+    let login = login.filter(|login| login_rule(login).is_ok());
     Ok(Some(WpUserRef { id, login }))
 }
 
