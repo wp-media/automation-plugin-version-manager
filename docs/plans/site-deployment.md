@@ -979,7 +979,7 @@ Created ──► Uploading(package-n) ──► Verified(package-n) ──► �
 | Space | `df -Pk`: free tmp ≥ zip size; free `WP_CONTENT_DIR` ≥ 2 × uncompressed size (extract + copy fallback), else `insufficient_space` before uploading |
 | Data flow | local zip → staging → `wp plugin install <staging>/package-n.zip` → WordPress unzips into `wp-content/upgrade/package-n/` → moves to `wp-content/plugins/<slug>/` |
 | Cleanup | `rm -rf -- <dir>` as the identity, only if `<dir>` matches `^<remote_tmp_dir>/apvm\.[A-Za-z0-9]{10}$` and was created by this run. A dropped or cancelled run, or a create that fails after `mktemp` ran (output cut, connection lost), leaves the dir to the 24 h sweep |
-| Stale sweep | On creation: remove `apvm.*` dirs in `remote_tmp_dir` owned by the identity and older than 24 h (left by killed runs), by exact name pattern; ownership compared as the numeric uid `ls -ldn` shows (busybox `find` has no `-uid`, and `-user N` reads a user named N first) |
+| Stale sweep | On creation: remove `apvm.*` dirs in `remote_tmp_dir` owned by the identity and older than 24 h (left by killed runs), by exact name pattern; ownership compared as the numeric uid `ls -ldn` shows (busybox `find` has no `-uid`, and `-user N` reads a user named N first). Check-then-`rm` of a name could remove what another account put there in between (overlapping sweeps, re-audit), so each match is first `mv`ed into the sweep's own `mktemp -d` quarantine (a staging name, so a crashed sweep's leftover is swept later; `rename` never follows a link and, in a sticky dir, fails unless the identity owns the entry), re-checked there, and only a dir owned by exactly the uid is `rm -rf`ed; anything else goes back under its name (or stays, with a warning, if the name was taken), and the quarantine is `rmdir`ed. Vanished entries are skipped silently |
 | Scope | One staging dir per site run, holding all of that site's packages; per-server reuse is enhancement E3 |
 
 ### 6.7 Install pipeline
@@ -1360,7 +1360,7 @@ Threats:
 | `wp run`: argv-only, every global parameter refused in every form and position except the allowed overrides (no `--exec`/`--require`), refused commands, read-only allowlist, confirmation / `allowWrites`, identity-run, lock | T1, T7 |
 | Hermetic WP-CLI: no user config, no packages, code-loading environment variables removed with `env -u` (§6.1); the identity is derived from the plugins dir's `stat`, never from WordPress's own report (§6.2) | T1, T4 |
 | Zip rules (§6.10) | T2 |
-| Staging only in a `remote_tmp_dir` no other account can change, checked as the identity right before `mktemp` (§6.6); remote SHA-256 by the tool's absolute path | T2 |
+| Staging only in a `remote_tmp_dir` no other account can change, checked as the identity right before `mktemp` (§6.6); the stale sweep removes only what it moved into its own private dir and re-checked there; remote SHA-256 by the tool's absolute path | T2 |
 | `sudo -n` only; no shell parsing data under sudo or runuser (`env` + the WP-CLI argv; the probe's walk is constant code with positional data); root commands are a closed enum (`stat`; `chown -R -P -h --from=…`, opt-in per site, with the §6.8 preconditions); root never deletes; `chgrp` without root first; `mirror` and `check` → zero root | T3 |
 | Nonce framing, output caps, strict parsers, `escape_debug`; `ssh_*` classes only when ssh exits 255 (remote stderr shares the stream) | T4 |
 | No stored secrets; inventory and logs `0600`; no secrets in argv | T5 |
