@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use crate::error::Code;
 use crate::package::PluginPackage;
 use crate::problem::quoted;
+use crate::wp::probe::SiteProbe;
 use crate::wp::{
     ActivationScope, DeactivateMode, InstallMode, PluginList, PluginStatus, SiteFacts, Slug,
 };
@@ -245,16 +246,37 @@ pub struct PlanFacts {
     pub php_version: String,
     /// WordPress's version, for `Requires at least`.
     pub wp_version: String,
+    /// No WordPress user may act on plugins and the site does not opt out
+    /// (`wp_user_missing`, plan §6.16): lifecycle items are blocked.
+    pub wp_user_missing: bool,
 }
 
 impl From<&SiteFacts> for PlanFacts {
-    /// The planner's subset of the probe's facts.
+    /// The planner's subset of the probe's facts, with a WordPress user
+    /// assumed ([`PlanFacts::of`] knows whether there is one).
     fn from(facts: &SiteFacts) -> Self {
         Self {
             multisite: facts.multisite,
             disallow_file_mods: facts.disallow_file_mods,
             php_version: facts.php_version.clone(),
             wp_version: facts.wp_version.clone(),
+            wp_user_missing: false,
+        }
+    }
+}
+
+impl PlanFacts {
+    /// The planner's facts from a whole probe: its site facts, and whether
+    /// lifecycle commands lack a WordPress user (none resolved, and the
+    /// site's `wp_user` is not `false`).
+    ///
+    /// # Arguments
+    ///
+    /// * `probe` - The site's probe
+    pub fn of(probe: &SiteProbe) -> Self {
+        Self {
+            wp_user_missing: probe.wp_user.is_none() && !probe.wp_user_off(),
+            ..Self::from(&probe.facts)
         }
     }
 }
@@ -448,6 +470,9 @@ pub enum BlockReason {
     MultisiteUnsupported,
     /// `--network` on a site that is not a multisite.
     NetworkOnSingleSite,
+    /// The item runs WP-CLI lifecycle commands, and no WordPress user may
+    /// act on plugins (plan §6.16).
+    WpUserMissing,
     /// The plugins it activates require each other in a cycle (or require
     /// a plugin in one).
     DependencyCycle {
@@ -468,6 +493,7 @@ impl BlockReason {
             Self::FileModsDisallowed => Code::FileModsDisallowed,
             Self::MultisiteUnsupported => Code::MultisiteUnsupported,
             Self::NetworkOnSingleSite => Code::InvalidInput,
+            Self::WpUserMissing => Code::WpUserMissing,
             Self::DependencyCycle { .. } => Code::DependencyCycle,
         }
     }
@@ -494,6 +520,7 @@ impl std::fmt::Display for BlockReason {
             Self::FileModsDisallowed => f.write_str("the site sets DISALLOW_FILE_MODS"),
             Self::MultisiteUnsupported => f.write_str("changes on a multisite are not supported"),
             Self::NetworkOnSingleSite => f.write_str("network activation needs a multisite"),
+            Self::WpUserMissing => f.write_str("no WordPress user may act on plugins"),
             Self::DependencyCycle { members } => {
                 write!(
                     f,
@@ -774,6 +801,21 @@ impl Action {
                 | Self::Uninstall { .. }
                 | Self::Reset { .. }
                 | Self::Delete { .. }
+        )
+    }
+
+    /// Whether it runs a WP-CLI command that acts as the WordPress user
+    /// (`--user=<ID>`, plan §6.16): every lifecycle command; never the
+    /// ownership step or the boot check.
+    pub fn needs_wp_user(&self) -> bool {
+        matches!(
+            self,
+            Self::Deactivate { .. }
+                | Self::Uninstall { .. }
+                | Self::Reset { .. }
+                | Self::Delete { .. }
+                | Self::Install { .. }
+                | Self::Activate { .. }
         )
     }
 

@@ -1,0 +1,325 @@
+//! [`SiteManager`] over fake sites: preflight failures, the planning loop
+//! with its pending reads, and applying across sites with honest reports.
+
+use std::sync::Arc;
+
+use super::*;
+use crate::error::Error;
+use crate::inventory::{Server, Site};
+use crate::ops::apply::tests::{FakeSite, activate, hints, item, named, result};
+use crate::ops::report::Outcome;
+use crate::progress::NullReporter;
+use crate::remote::fake::Reply;
+use crate::wp::probe::tests::{Host, happy};
+
+/// Transports to fake sites, by server id.
+struct Fakes(HashMap<String, Arc<FakeSite>>);
+
+impl Transports for Fakes {
+    fn transport(&self, server: &ResolvedServer) -> Arc<dyn Transport> {
+        let fake = self.0.get(&server.id).cloned().unwrap_or_default();
+        fake as Arc<dyn Transport>
+    }
+}
+
+/// An inventory with one site per id, each on its own server, all at
+/// `/var/www/single` (the probe fixtures' site).
+///
+/// # Arguments
+///
+/// * `ids` - The site ids
+fn inventory(ids: &[&str]) -> Inventory {
+    let mut inventory = Inventory::new();
+    for id in ids {
+        let server = format!("srv-{id}");
+        inventory
+            .add_server(Server::new(&server, "203.0.113.1"))
+            .unwrap();
+        let mut site = Site::new(*id, &server, "/var/www/single");
+        site.url = Some("http://single.test".into());
+        inventory.add_site(site).unwrap();
+    }
+    inventory
+}
+
+/// `probes` happy probes in a row.
+///
+/// # Arguments
+///
+/// * `probes` - How many
+fn probes(probes: usize) -> Vec<Reply> {
+    (0..probes).flat_map(|_| happy(&Host::deploy())).collect()
+}
+
+/// A failed probe: the connection cannot be made.
+fn unreachable() -> Vec<Reply> {
+    vec![Reply::Fails(Box::new(|| Error::Timeout {
+        after: std::time::Duration::from_secs(10),
+        started: false,
+    }))]
+}
+
+/// A manager of `sites` (`(id, fake)`), 2 jobs.
+///
+/// # Arguments
+///
+/// * `sites` - The sites and their fakes
+fn manager(sites: &[(&str, &Arc<FakeSite>)]) -> SiteManager {
+    let ids: Vec<&str> = sites.iter().map(|(id, _)| *id).collect();
+    let fakes = sites
+        .iter()
+        .map(|(id, fake)| (format!("srv-{id}"), Arc::clone(fake)))
+        .collect();
+    SiteManager::with_transports(
+        inventory(&ids),
+        hints(),
+        Box::new(Fakes(fakes)),
+        NonZeroUsize::MIN.saturating_add(1),
+    )
+}
+
+/// Every site of the inventory.
+fn all() -> Targets {
+    Targets {
+        all_sites: true,
+        ..Targets::default()
+    }
+}
+
+#[tokio::test]
+async fn an_unreachable_site_fails_its_preflight_and_the_others_are_planned() {
+    let one = Arc::new(FakeSite::new(&[("akismet", "active")], probes(1)));
+    let two = Arc::new(FakeSite::new(&[], unreachable()));
+    let sites = manager(&[("one", &one), ("two", &two)]);
+    let request = OperationRequest::Deactivate {
+        plugins: named(&["akismet"]),
+        no_load: false,
+    };
+    let batch = sites
+        .plan(request, PlanOptions::default(), &all(), &NullReporter)
+        .await
+        .unwrap();
+    assert!(batch.is_complete());
+    assert_eq!(batch.sites().len(), 1);
+    assert_eq!(batch.sites()[0].site, "one");
+    assert_eq!(batch.failed().len(), 1);
+    assert_eq!(batch.failed()[0].site, "two");
+    assert_eq!(batch.failed()[0].error.code, Code::Timeout);
+    // The plan read akismet's `Requires Plugins` before it was complete.
+    assert_eq!(one.ops(), ["list", "requires akismet"]);
+    // Applying it reports the failed site too: not ok.
+    let bound = batch.bind(Vec::new()).unwrap();
+    one.with(|state| state.probes.extend(probes(1)));
+    let report = sites.apply(bound, &NullReporter).await;
+    assert_eq!(report.sites.len(), 2);
+    assert_eq!(result(&report.sites[0], "akismet"), (Outcome::Done, None));
+    assert_eq!(report.sites[1].site, "two");
+    assert_eq!(
+        report.sites[1].error.as_ref().map(|e| e.code),
+        Some(Code::Timeout)
+    );
+    assert!(!report.ok());
+    assert_eq!(one.status("akismet"), "inactive");
+}
+
+#[tokio::test]
+async fn a_failed_pending_read_drops_its_site_and_leaves_the_others_plans_unchanged() {
+    let rows = [("akismet", "inactive")];
+    for regular in [false, true] {
+        // `two` needs a read that fails: `Requires Plugins`, or
+        // `REGULAR_PLUGINS` (a must-use `akismet.php` may hide akismet).
+        let one = Arc::new(FakeSite::new(&rows, probes(1)));
+        let two_rows: &[(&str, &str)] = if regular {
+            &[("akismet", "must-use")]
+        } else {
+            &rows
+        };
+        let two = Arc::new(FakeSite::new(two_rows, probes(1)));
+        two.with(|state| {
+            state.requires_fail = !regular;
+            state.regular_fails = regular;
+        });
+        let sites = manager(&[("one", &one), ("two", &two)]);
+        let batch = sites
+            .plan(
+                activate(&["akismet"]),
+                PlanOptions::default(),
+                &all(),
+                &NullReporter,
+            )
+            .await
+            .unwrap();
+        assert!(batch.is_complete());
+        let failed: Vec<(&str, Code)> = batch
+            .failed()
+            .iter()
+            .map(|f| (f.site.as_str(), f.error.code))
+            .collect();
+        let code = if regular {
+            Code::SshConnectionLost
+        } else {
+            Code::WpCommandFailed
+        };
+        assert_eq!(failed, [("two", code)], "regular: {regular}");
+        // `one` alone plans the same.
+        let alone = Arc::new(FakeSite::new(&rows, probes(1)));
+        let only = manager(&[("one", &alone)]);
+        let alone_plan = only
+            .plan(
+                activate(&["akismet"]),
+                PlanOptions::default(),
+                &all(),
+                &NullReporter,
+            )
+            .await
+            .unwrap();
+        assert_eq!(batch.sites(), alone_plan.sites());
+        assert_eq!(
+            batch.sites()[0].items[0].disposition,
+            crate::ops::model::Disposition::Act
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_regular_read_resolves_a_shadowed_plugin_before_planning_again() {
+    let two = Arc::new(FakeSite::new(&[("akismet", "must-use")], probes(1)));
+    let sites = manager(&[("two", &two)]);
+    let batch = sites
+        .plan(
+            activate(&["akismet"]),
+            PlanOptions::default(),
+            &all(),
+            &NullReporter,
+        )
+        .await
+        .unwrap();
+    assert!(batch.failed().is_empty());
+    assert_eq!(two.ops(), ["list", "regular"]);
+    // Only the must-use plugin, no regular one: never changed by apvm.
+    let item = &batch.sites()[0].items[0];
+    assert_eq!(
+        item.disposition,
+        crate::ops::model::Disposition::Blocked(crate::ops::model::BlockReason::Unmanaged(
+            crate::wp::PluginStatus::MustUse
+        ))
+    );
+}
+
+#[tokio::test]
+async fn apply_reports_every_site_and_a_failed_probe_blocks_its_items() {
+    let rows = [("akismet", "inactive"), ("backwpup", "active")];
+    let one = Arc::new(FakeSite::new(&rows, probes(1)));
+    let two = Arc::new(FakeSite::new(&rows, probes(1)));
+    let three = Arc::new(FakeSite::new(&rows, probes(1)));
+    let sites = manager(&[("one", &one), ("two", &two), ("three", &three)]);
+    let request = activate(&["akismet"]);
+    let batch = sites
+        .plan(request, PlanOptions::default(), &all(), &NullReporter)
+        .await
+        .unwrap();
+    let planned: Vec<String> = batch.sites().iter().map(|s| s.site.clone()).collect();
+    assert_eq!(planned.len(), 3, "{:?}", batch.failed());
+    // `one` is probed again; `two` cannot be; `three` changed since: drift.
+    one.with(|state| state.probes.extend(probes(1)));
+    two.with(|state| state.probes.extend(unreachable()));
+    three.with(|state| {
+        state.probes.extend(probes(1));
+        state.plugins[0].1 = "active".into();
+    });
+    let report = sites
+        .apply(batch.bind(Vec::new()).unwrap(), &NullReporter)
+        .await;
+    let ids: Vec<&str> = report.sites.iter().map(|s| s.site.as_str()).collect();
+    // Plan order, the site that failed at apply in its place.
+    assert_eq!(ids, planned);
+    let by_id = |id: &str| report.sites.iter().find(|s| s.site == id).unwrap();
+    assert_eq!(result(by_id("one"), "akismet"), (Outcome::Done, None));
+    let two_report = by_id("two");
+    assert_eq!(
+        two_report.error.as_ref().map(|e| e.code),
+        Some(Code::Timeout)
+    );
+    assert_eq!(
+        result(two_report, "akismet"),
+        (Outcome::Blocked, Some(Code::Timeout))
+    );
+    assert_eq!(
+        result(by_id("three"), "akismet"),
+        (Outcome::Blocked, Some(Code::StateDrifted))
+    );
+    assert!(!report.ok());
+    assert!(!report.files_changed());
+    assert_eq!(item(by_id("one"), "akismet").outcome, Outcome::Done);
+    assert_eq!(one.status("akismet"), "active");
+}
+
+#[tokio::test]
+async fn sites_without_steps_are_not_contacted_at_apply() {
+    let one = Arc::new(FakeSite::new(&[("akismet", "active")], probes(1)));
+    let sites = manager(&[("one", &one)]);
+    let batch = sites
+        .plan(
+            activate(&["akismet"]),
+            PlanOptions::default(),
+            &all(),
+            &NullReporter,
+        )
+        .await
+        .unwrap();
+    let before = one.ops();
+    let report = sites
+        .apply(batch.bind(Vec::new()).unwrap(), &NullReporter)
+        .await;
+    assert_eq!(result(&report.sites[0], "akismet"), (Outcome::NoOp, None));
+    assert!(report.ok());
+    assert_eq!(one.ops(), before, "no command at apply");
+}
+
+#[tokio::test]
+async fn bad_targets_and_requests_are_errors() {
+    let one = Arc::new(FakeSite::new(&[], Vec::new()));
+    let sites = manager(&[("one", &one)]);
+    let targets = Targets {
+        sites: vec!["nope".into()],
+        ..Targets::default()
+    };
+    let error = sites
+        .plan(
+            activate(&["akismet"]),
+            PlanOptions::default(),
+            &targets,
+            &NullReporter,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::InvalidInput);
+    let error = sites
+        .plan(activate(&[]), PlanOptions::default(), &all(), &NullReporter)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::InvalidInput);
+    assert!(one.ops().is_empty());
+}
+
+#[test]
+fn plan_and_apply_futures_are_send() {
+    fn send<T: Send>(_: &T) {}
+    let sites = manager(&[]);
+    let targets = all();
+    let plan = sites.plan(
+        activate(&["a"]),
+        PlanOptions::default(),
+        &targets,
+        &NullReporter,
+    );
+    send(&plan);
+    drop(plan);
+    let bound = crate::ops::plan::plan(activate(&["a"]), PlanOptions::default(), &hints(), &[])
+        .unwrap()
+        .bind(Vec::new())
+        .unwrap();
+    let apply = sites.apply(bound, &NullReporter);
+    send(&apply);
+    let _ = format!("{sites:?}");
+}
