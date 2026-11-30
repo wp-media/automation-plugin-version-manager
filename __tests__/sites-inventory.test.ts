@@ -618,6 +618,8 @@ describe('editing', () => {
       [{ id: 'x', host: 'h', ssh: { port: 22.5 } }, 'got 22.5'],
       [{ id: 'x', host: 'h', ssh: { port: -1 } }, 'got -1'],
       [{ id: 'x', host: 'h', ssh: { port: Number.NaN } }, 'got NaN'],
+      [{ id: 'x', host: 'h', ssh: { port: Infinity } }, 'got Infinity'],
+      [{ id: 'x', host: 'h', ssh: { port: -Infinity } }, 'got -Infinity'],
       [{ id: 'x', host: 'h', ssh: { multiplex: 'yes' } }, '`ssh.multiplex` must be a boolean, got a string'],
       [{ id: 'x', host: 'h', ssh: [] }, 'upsertServer() `ssh` must be an object, got an array'],
       [{ id: 'x', host: 'h', ssh: 'bastion' }, 'upsertServer() `ssh` must be an object, got a string'],
@@ -840,6 +842,8 @@ describe('wpUser', () => {
     const cases: Array<[unknown, string]> = [
       [true, `${expected} true`],
       [7, `${expected} the number 7; quote it: "7"`],
+      [2 ** 32, `${expected} the number 4294967296; quote it: "4294967296"`],
+      [Infinity, `${expected} the number Infinity`],
       [7.5, `${expected} the number 7.5`],
       [['admin'], `${expected} an object`],
       [{ login: 'admin' }, `${expected} an object`],

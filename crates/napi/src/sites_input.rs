@@ -576,7 +576,8 @@ fn string_argument(value: Unknown<'_>, what: &str, name: &str) -> Result<String,
 pub enum WpUserRefusal {
     /// A boolean: `false` is accepted, `true` refused.
     Flag(bool),
-    /// A number: refused, a whole one with the hint to quote it.
+    /// A number: refused, a whole one (up to `Number.MAX_SAFE_INTEGER`) with
+    /// the hint to quote it.
     Number(f64),
     /// Any other type: refused.
     Other(ValueType),
@@ -591,8 +592,9 @@ pub enum WpUserRefusal {
 ///
 /// # Errors
 ///
-/// A message for `true`, a number (a whole one from 0 to `u32::MAX` adds
-/// `; quote it: "7"`, as `inventory.json` does) or any other type.
+/// A message for `true`, a number (a whole one from 0 to
+/// `Number.MAX_SAFE_INTEGER` adds `; quote it: "7"`, as `inventory.json`
+/// does) or any other type.
 pub fn wp_user_from_refusal(
     value: WpUserRefusal,
     what: &str,
@@ -602,9 +604,9 @@ pub fn wp_user_from_refusal(
     match value {
         WpUserRefusal::Flag(false) => Ok(WpUser::None),
         WpUserRefusal::Flag(true) => Err(format!("{expected}, got true")),
-        WpUserRefusal::Number(number) => Err(match whole_number(number, u32::MAX) {
+        WpUserRefusal::Number(number) => Err(match safe_whole_number(number) {
             Some(id) => format!("{expected}, got the number {id}; quote it: \"{id}\""),
-            None => format!("{expected}, got the number {number}"),
+            None => format!("{expected}, got the number {}", js_number(number)),
         }),
         WpUserRefusal::Other(kind) => Err(wrong_type(what, label, WP_USER_EXPECTED, kind)),
     }
@@ -745,8 +747,33 @@ pub fn whole_number(value: f64, max: u32) -> Option<u32> {
     Some(value as u32)
 }
 
+/// JavaScript's `Number.MAX_SAFE_INTEGER` (2^53 − 1): every whole number
+/// up to it is exact in a JS number.
+const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+
+/// `value` as a whole number from 0 to `Number.MAX_SAFE_INTEGER`, or `None`
+/// (fractional, negative, larger, `NaN`, infinite). `-0` is 0.
+pub fn safe_whole_number(value: f64) -> Option<u64> {
+    if !value.is_finite() || value.fract() != 0.0 || value < 0.0 || value > MAX_SAFE_INTEGER {
+        return None;
+    }
+    // Exact: a whole number within 0..=2^53 - 1.
+    Some(value as u64)
+}
+
+/// `value` as JS spells the non-finite ones (`Infinity`, `-Infinity`,
+/// `NaN`) in messages; finite ones as Rust prints them.
+pub fn js_number(value: f64) -> String {
+    match value {
+        f64::INFINITY => "Infinity".to_string(),
+        f64::NEG_INFINITY => "-Infinity".to_string(),
+        _ => value.to_string(),
+    }
+}
+
 /// The message for a number that is not a whole number from 0 to `max`.
 fn not_whole(what: &str, label: &str, value: f64, max: u32) -> String {
+    let value = js_number(value);
     format!("{what}: `{label}` must be a whole number from 0 to {max}, got {value}")
 }
 
@@ -917,7 +944,27 @@ mod tests {
             wp_user(WpUserRefusal::Number(0.0)),
             Err(format!("{WP_USER_ERR}the number 0; quote it: \"0\""))
         );
-        for (number, shown) in [(7.5, "7.5"), (-1.0, "-1"), (f64::NAN, "NaN")] {
+        // Beyond u32: any whole number a JS number holds exactly.
+        assert_eq!(
+            wp_user(WpUserRefusal::Number(4_294_967_296.0)),
+            Err(format!(
+                "{WP_USER_ERR}the number 4294967296; quote it: \"4294967296\""
+            ))
+        );
+        assert_eq!(
+            wp_user(WpUserRefusal::Number(MAX_SAFE_INTEGER)),
+            Err(format!(
+                "{WP_USER_ERR}the number 9007199254740991; quote it: \"9007199254740991\""
+            ))
+        );
+        for (number, shown) in [
+            (7.5, "7.5"),
+            (-1.0, "-1"),
+            (f64::NAN, "NaN"),
+            (f64::INFINITY, "Infinity"),
+            (f64::NEG_INFINITY, "-Infinity"),
+            (MAX_SAFE_INTEGER + 1.0, "9007199254740992"),
+        ] {
             assert_eq!(
                 wp_user(WpUserRefusal::Number(number)),
                 Err(format!("{WP_USER_ERR}the number {shown}")),
@@ -938,6 +985,33 @@ mod tests {
                 Err(format!("{WP_USER_ERR}{name}"))
             );
         }
+    }
+
+    #[test]
+    fn safe_whole_numbers_reach_max_safe_integer_only() {
+        assert_eq!(safe_whole_number(0.0), Some(0));
+        assert_eq!(safe_whole_number(-0.0), Some(0));
+        assert_eq!(safe_whole_number(4_294_967_296.0), Some(1 << 32));
+        assert_eq!(safe_whole_number(MAX_SAFE_INTEGER), Some((1 << 53) - 1));
+        for value in [
+            MAX_SAFE_INTEGER + 1.0,
+            1.5,
+            -1.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            assert_eq!(safe_whole_number(value), None, "{value}");
+        }
+    }
+
+    #[test]
+    fn non_finite_numbers_are_spelled_as_in_javascript() {
+        assert_eq!(js_number(f64::INFINITY), "Infinity");
+        assert_eq!(js_number(f64::NEG_INFINITY), "-Infinity");
+        assert_eq!(js_number(f64::NAN), "NaN");
+        assert_eq!(js_number(22.5), "22.5");
+        assert_eq!(js_number(-1.0), "-1");
     }
 
     #[test]
@@ -972,6 +1046,14 @@ mod tests {
         assert_eq!(
             not_whole("upsertServer()", "ssh.port", 70000.0, MAX_PORT),
             "upsertServer(): `ssh.port` must be a whole number from 0 to 65535, got 70000"
+        );
+        assert_eq!(
+            not_whole("x", "ssh.port", f64::INFINITY, MAX_PORT),
+            "x: `ssh.port` must be a whole number from 0 to 65535, got Infinity"
+        );
+        assert_eq!(
+            not_whole("x", "ssh.port", f64::NEG_INFINITY, MAX_PORT),
+            "x: `ssh.port` must be a whole number from 0 to 65535, got -Infinity"
         );
         assert_eq!(
             not_whole("x", "commandTimeoutSecs", 1.5, u32::MAX),
