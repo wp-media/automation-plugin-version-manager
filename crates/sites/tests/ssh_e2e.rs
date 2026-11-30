@@ -34,8 +34,8 @@ use std::time::Duration;
 
 use apvm_sites::remote::{
     Exit, FileMode, HostKeyPolicy, Identity, Multiplexing, NoMultiplexing, Nonce, Payload, Request,
-    Script, SshFailureKind, SshOptions, SshTransport, Transport, UploadScript, WpCli, classify,
-    host_key_notices,
+    Script, SshFailureKind, SshOptions, SshTransport, StagedZip, Transport, UploadScript, WpCli,
+    classify, host_key_notices,
 };
 use apvm_sites::{Defaults, Inventory, Server, SshSettings};
 
@@ -469,10 +469,10 @@ async fn an_upload_reaches_the_server_byte_for_byte() {
             HostKeyPolicy::Strict,
         )
         .await;
-    // `harness.sh reset` removes /tmp/apvm-e2e-*.
-    let destination = format!("/tmp/apvm-e2e-ssh-upload-{}", std::process::id());
+    let zip = staged_zip(&ssh, "upload").await;
+    let destination = zip.path();
     let bytes: Vec<u8> = (0..=255u8).cycle().take(1_000_000).collect();
-    let script = UploadScript::tee(Nonce::random(), &Identity::Login, &destination).unwrap();
+    let script = UploadScript::tee(Nonce::random(), &Identity::Login, &zip);
     let upload = Request::upload(script, Payload::Bytes(Arc::from(bytes.clone())), TIMEOUT);
     let done = ssh.execute(&upload).await.unwrap();
     assert!(
@@ -823,9 +823,10 @@ async fn an_ssh_config_cannot_take_the_session_away() {
         .unwrap();
     assert_eq!(done.payload(), Ok(&b"slept"[..]), "{:?}", done.stderr());
     // An upload's stdin arrives whole.
-    let destination = format!("/tmp/apvm-e2e-ssh-session-{}", std::process::id());
+    let zip = staged_zip(&direct, "session").await;
+    let destination = zip.path();
     let bytes: Vec<u8> = (0..=255u8).cycle().take(100_000).collect();
-    let script = UploadScript::tee(Nonce::random(), &Identity::Login, &destination).unwrap();
+    let script = UploadScript::tee(Nonce::random(), &Identity::Login, &zip);
     let upload = Request::upload(script, Payload::Bytes(Arc::from(bytes)), TIMEOUT);
     let done = direct.execute(&upload).await.unwrap();
     assert!(done.exit().success(), "{:?}", done.stderr());
@@ -974,6 +975,25 @@ fn php(code: &str, timeout: Duration) -> Request {
     Request::script(Script::wp(Nonce::random(), &Identity::Login, &wp), timeout)
 }
 
+/// The first package of a staging directory the login user creates (with
+/// PHP's `mkdir`) under `/tmp/apvm-e2e-ssh-<label>-<pid>`, which `harness.sh
+/// reset` removes: [`UploadScript::tee`] writes only to such a path.
+///
+/// # Arguments
+///
+/// * `transport` - The login user's transport
+/// * `label` - What the test calls its upload
+async fn staged_zip(transport: &SshTransport, label: &str) -> StagedZip {
+    let tmp = format!("/tmp/apvm-e2e-ssh-{label}-{}", std::process::id());
+    let zip = StagedZip::new(&tmp, "apvm.e2eUpload0", 1).unwrap();
+    let mkdir = php(
+        &format!("var_export(mkdir('{}', 0700, true));", zip.dir()),
+        TIMEOUT,
+    );
+    assert_eq!(payload_of(transport, &mkdir).await, "true");
+    zip
+}
+
 /// The payload of `request` on `transport`, which must succeed.
 ///
 /// # Arguments
@@ -1047,9 +1067,10 @@ async fn calls_share_one_connection_whose_master_is_live_after_the_first() {
     // Later calls ride the same connection: a script, then an upload read
     // back.
     assert_eq!(payload_of(&ssh, &ssh_connection()).await, first);
-    let destination = format!("/tmp/apvm-e2e-ssh-mux-upload-{}", std::process::id());
+    let zip = staged_zip(&ssh, "mux-upload").await;
+    let destination = zip.path();
     let bytes: Vec<u8> = (0..=255u8).cycle().take(1_000_000).collect();
-    let script = UploadScript::tee(Nonce::random(), &Identity::Login, &destination).unwrap();
+    let script = UploadScript::tee(Nonce::random(), &Identity::Login, &zip);
     let upload = Request::upload(script, Payload::Bytes(Arc::from(bytes)), TIMEOUT);
     let done = ssh.execute(&upload).await.unwrap();
     assert!(done.exit().success(), "{:?}", done.stderr());

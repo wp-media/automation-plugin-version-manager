@@ -7,14 +7,17 @@
 //!   applied.
 //! - [`runner`]: the same work on many sites, a bounded number at once.
 //! - [`list`]: which plugins each site has, with variants (`wp list`).
+//! - [`staging`]: the run's private staging directory on a site, and the
+//!   verified upload of plugin zips into it (plan §6.6).
 //!
-//! The planner is pure: no I/O, no async, no transport; [`list`] and
-//! [`runner`] do the I/O.
+//! The planner is pure: no I/O, no async, no transport; [`list`],
+//! [`runner`] and [`staging`] do the I/O.
 
 pub mod list;
 pub mod model;
 mod order;
 pub mod plan;
 pub mod runner;
+pub mod staging;
 mod variants;
 mod version;
