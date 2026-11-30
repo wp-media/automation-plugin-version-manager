@@ -81,7 +81,7 @@ pub use crate::remote::StagedZip;
 pub use command::{ActivationScope, CommandKind, DeactivateMode, InstallMode, WpCommand, WpSite};
 pub use parse::{
     BootCheck, CommandOutput, Notices, OutputDefect, Parsed, RequiresPlugins, SiteFacts,
-    WpCliVersion,
+    WpCliVersion, WpUserFacts, WpUserRef,
 };
-pub use probe::{ProbeFailure, ProbeWarning, SiteProbe};
+pub use probe::{ProbeFailure, ProbeWarning, ResolvedWpUser, SiteProbe, WpUserSource};
 pub use state::{Lookup, PluginList, PluginRow, PluginStatus, Resolved, Slug};

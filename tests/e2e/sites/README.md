@@ -35,7 +35,7 @@ tests/e2e/sites/harness.sh down      # discard everything
 | `harness.sh ssh USER [CMD]` | SSH as a harness user (aliases `apvm-e2e-<user>` in `.state/ssh_config`). |
 | `harness.sh reset [SITE…]` | Restores sites (default: all), files and database, to their post-install snapshot in ≈ 0.3 s. Also restores the shared state checks may touch (see below). |
 | `harness.sh logs` | Container logs, including sshd's. |
-| `verify.sh [-v] [GROUP…]` | Runs the checks of `harness sudo perms shells wpcli family ssh`. Writes `report.md` and `ssh-stderr/*.txt` to the results dir. Exits 1 if any check fails. |
+| `verify.sh [-v] [GROUP…]` | Runs the checks of `harness sudo perms shells wpcli wpuser family ssh`. Writes `report.md` and `ssh-stderr/*.txt` to the results dir. Exits 1 if any check fails. |
 
 **What a reset restores:**
 - each site's files (owners and modes included) and database;
