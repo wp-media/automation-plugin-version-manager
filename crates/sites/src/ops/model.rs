@@ -535,7 +535,9 @@ pub enum Disposition {
 #[non_exhaustive]
 pub enum PlanNote {
     /// This active sibling is deactivated first (a switch; needs
-    /// confirmation).
+    /// confirmation). Not undone: if the switch is done and the activation
+    /// or its boot check then fails, the sibling stays off and the plugin
+    /// is not active (plan §6.9).
     Switch {
         /// The sibling.
         sibling: Slug,
