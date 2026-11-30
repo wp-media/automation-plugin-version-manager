@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use super::*;
 use crate::error::Code;
+use crate::remote::Exit;
 
 /// 2026-10-09T10:22:31.123Z.
 fn sample_time() -> SystemTime {
@@ -193,7 +194,7 @@ fn every_event_has_its_lines() {
 fn a_command_logs_its_exit_and_output_line_by_line() {
     let command = CommandEvent::new(
         "wp plugin list",
-        1,
+        Exit::Status(1),
         b"[]\n",
         b"Warning: one\r\nError: two\n",
         Duration::from_millis(42),
@@ -207,7 +208,7 @@ fn a_command_logs_its_exit_and_output_line_by_line() {
         describe(&event),
         [
             "shop: $ wp plugin list",
-            "shop: exit 1 after 42 ms",
+            "shop: exit status 1, after 42 ms",
             "shop: stdout| []",
             "shop: stdout cut",
             "shop: stderr| Warning: one",
@@ -217,8 +218,39 @@ fn a_command_logs_its_exit_and_output_line_by_line() {
 }
 
 #[test]
+fn calls_that_did_not_end_with_a_status_say_how_they_ended() {
+    let line = |exit: Exit| {
+        let command = CommandEvent::new("wp cli version", exit, b"", b"", Duration::from_secs(2));
+        describe(&SiteEvent::Command {
+            site: "shop".into(),
+            command,
+        })[1]
+            .clone()
+    };
+    assert_eq!(
+        line(Exit::TransportFailed),
+        "shop: the transport failed (exit 255), after 2000 ms"
+    );
+    assert_eq!(
+        line(Exit::Killed { signal: Some(9) }),
+        "shop: killed by signal 9, after 2000 ms"
+    );
+    assert_eq!(line(Exit::TimedOut), "shop: timed out, after 2000 ms");
+    assert_eq!(
+        line(Exit::Status(254)),
+        "shop: exit status 254, after 2000 ms"
+    );
+}
+
+#[test]
 fn remote_text_is_escaped_in_the_log() {
-    let command = CommandEvent::new("wp \u{1b}[2J", 0, b"a\x1b[31mred\x07", b"", Duration::ZERO);
+    let command = CommandEvent::new(
+        "wp \u{1b}[2J",
+        Exit::Status(0),
+        b"a\x1b[31mred\x07",
+        b"",
+        Duration::ZERO,
+    );
     let lines = describe(&SiteEvent::Command {
         site: "shop".into(),
         command,
@@ -297,6 +329,47 @@ fn an_existing_directory_keeps_its_mode() {
             & 0o777;
         assert_eq!(mode, 0o750);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn log_directories_others_control_are_refused() {
+    assert!(log_dir_rule(501, 0o40700, 501).is_ok());
+    assert!(log_dir_rule(501, 0o40755, 501).is_ok());
+    assert!(log_dir_rule(501, 0o41777, 501).is_ok(), "sticky");
+    assert_eq!(
+        log_dir_rule(0, 0o40755, 501),
+        Err("belongs to user 0, not to this user (501)".to_string())
+    );
+    assert_eq!(
+        log_dir_rule(502, 0o40700, 501),
+        Err("belongs to user 502, not to this user (501)".to_string())
+    );
+    for mode in [0o40775, 0o40757, 0o40777] {
+        let why = log_dir_rule(501, mode, 501).expect_err("writable by others");
+        assert!(why.contains("without the sticky bit"), "{mode:o}: {why}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_group_writable_log_directory_is_refused_before_anything_is_written() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().join("logs");
+    fs::create_dir(&dir).expect("logs");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o775)).expect("chmod");
+    let error =
+        LogFileReporter::create_at(&dir, "list", sample_time(), fixed_clock).expect_err("refused");
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert!(
+        error.to_string().starts_with("run log directory '"),
+        "{error}"
+    );
+    assert!(names(&dir).is_empty());
+    // Sticky, like /tmp: accepted.
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o1777)).expect("chmod");
+    assert!(LogFileReporter::create_at(&dir, "list", sample_time(), fixed_clock).is_ok());
 }
 
 #[test]

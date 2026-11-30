@@ -43,7 +43,7 @@ use super::remote;
 use super::remote::render::{SiteResult, sites_json, sites_text};
 use super::remote::{LocalFuture, Remote, SshRemote, host_keys, save_anyway, writable};
 use apvm_sites::inventory::io;
-use apvm_sites::ops::runner::{MAX_JOBS, fan_out};
+use apvm_sites::ops::runner::{self, MAX_JOBS, fan_out};
 use apvm_sites::{EntityKind, Inventory, OwnershipPolicy, Site, SiteRemoval, Targets};
 use clap::{ArgGroup, Args, Subcommand};
 use fields::{Field, Scope, Setting};
@@ -225,7 +225,8 @@ struct TestArgs {
     jobs: NonZeroUsize,
 }
 
-/// Read `-j`: a whole number from 1 to [`MAX_JOBS`].
+/// Read `-j`: a whole number from 1 to [`MAX_JOBS`] (the runner's rule,
+/// [`runner::jobs`]).
 ///
 /// # Arguments
 ///
@@ -235,9 +236,9 @@ struct TestArgs {
 ///
 /// A message clap shows when it is not one.
 fn jobs_parser(text: &str) -> Result<NonZeroUsize, String> {
-    text.parse::<NonZeroUsize>()
+    text.parse::<usize>()
         .ok()
-        .filter(|jobs| jobs.get() <= MAX_JOBS)
+        .and_then(|jobs| runner::jobs(jobs).ok())
         .ok_or_else(|| format!("must be a whole number from 1 to {MAX_JOBS}"))
 }
 

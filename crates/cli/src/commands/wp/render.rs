@@ -19,7 +19,7 @@ use std::io::Write;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
-use apvm_sites::{SiteEvent, SiteOutcome, SiteReporter};
+use apvm_sites::{SiteEvent, SiteOutcome, SiteReporter, printable};
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 
 /// How progress is shown.
@@ -156,7 +156,7 @@ pub fn site_status(event: &SiteEvent) -> Option<(String, String)> {
         SiteEvent::SiteFinished { site, outcome } => (site, finished_text(outcome)),
         _ => return None,
     };
-    Some((terminal_safe(site), terminal_safe(&text)))
+    Some((printable(site), printable(&text)))
 }
 
 /// How a finished site's line ends.
@@ -185,37 +185,20 @@ fn span(duration: Duration) -> String {
     }
 }
 
-/// `text` with control characters escaped (`\u{1b}`), so nothing it holds
-/// can drive the terminal.
-///
-/// # Arguments
-///
-/// * `text` - Text that may come from elsewhere
-fn terminal_safe(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        if c.is_control() {
-            out.extend(c.escape_unicode());
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
 /// The live display: a total bar and one spinner per running site.
 struct Live {
     /// The block on the terminal.
     multi: MultiProgress,
-    /// `[bar] 2/5 sites, 1 failed`.
-    total: ProgressBar,
     /// What the display tracks.
     state: Mutex<LiveState>,
 }
 
-/// The mutable part of [`Live`].
+/// The mutable part of [`Live`]: one run's, replaced whole when the next
+/// run starts.
 #[derive(Default)]
 struct LiveState {
+    /// `[bar] 2/5 sites, 1 failed`, once a run started.
+    total: Option<ProgressBar>,
     /// The spinner of each running site, by id.
     running: HashMap<String, ProgressBar>,
     /// Sites whose work failed.
@@ -240,11 +223,8 @@ impl Live {
     ///
     /// * `target` - Where it draws (stderr, or hidden in tests)
     fn new(target: ProgressDrawTarget) -> Self {
-        let multi = MultiProgress::with_draw_target(target);
-        let total = ProgressBar::new(0).with_style(style(TOTAL_TEMPLATE));
         Self {
-            multi,
-            total,
+            multi: MultiProgress::with_draw_target(target),
             state: Mutex::new(LiveState::default()),
         }
     }
@@ -259,10 +239,17 @@ impl Live {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         match event {
             SiteEvent::RunStarted { sites } => {
-                state.width = sites.iter().map(|id| id.chars().count()).max().unwrap_or(0);
-                self.total
-                    .set_length(u64::try_from(sites.len()).unwrap_or(u64::MAX));
-                self.multi.add(self.total.clone());
+                // A renderer may serve several runs: nothing of the last
+                // one carries over.
+                self.clear(&mut state);
+                let length = u64::try_from(sites.len()).unwrap_or(u64::MAX);
+                let total = ProgressBar::new(length).with_style(style(TOTAL_TEMPLATE));
+                *state = LiveState {
+                    total: Some(self.multi.add(total)),
+                    running: HashMap::new(),
+                    failed: 0,
+                    width: sites.iter().map(|id| id.chars().count()).max().unwrap_or(0),
+                };
             }
             SiteEvent::SiteStarted { site } => {
                 let bar = self.site_bar(site, state.width);
@@ -275,18 +262,15 @@ impl Live {
                 }
                 if !matches!(outcome, SiteOutcome::Done) {
                     state.failed += 1;
-                    self.total.set_message(format!(", {} failed", state.failed));
                 }
-                self.total.inc(1);
-            }
-            SiteEvent::RunFinished { .. } => {
-                for (_, bar) in state.running.drain() {
-                    bar.finish_and_clear();
+                if let Some(total) = &state.total {
+                    if state.failed > 0 {
+                        total.set_message(format!(", {} failed", state.failed));
+                    }
+                    total.inc(1);
                 }
-                self.total.finish_and_clear();
-                // Best effort: the report follows anyway.
-                let _ = self.multi.clear();
             }
+            SiteEvent::RunFinished { .. } => self.clear(&mut state),
             SiteEvent::SiteStep { site, .. } | SiteEvent::SiteRetrying { site, .. } => {
                 if let (Some(bar), Some((_, text))) = (state.running.get(site), site_status(event))
                 {
@@ -295,6 +279,24 @@ impl Live {
             }
             _ => {}
         }
+    }
+
+    /// Remove every bar of the current run and clear the block.
+    ///
+    /// # Arguments
+    ///
+    /// * `state` - The display's state (locked)
+    fn clear(&self, state: &mut LiveState) {
+        for (_, bar) in state.running.drain() {
+            bar.finish_and_clear();
+            self.multi.remove(&bar);
+        }
+        if let Some(total) = &state.total {
+            total.finish_and_clear();
+            self.multi.remove(total);
+        }
+        // Best effort: the report follows anyway.
+        let _ = self.multi.clear();
     }
 
     /// A running site's spinner, added to the block.
@@ -307,7 +309,7 @@ impl Live {
         let bar = self.multi.add(
             ProgressBar::new_spinner()
                 .with_style(style(SITE_TEMPLATE).tick_chars(TICKS))
-                .with_prefix(format!("{:<width$}", terminal_safe(site)))
+                .with_prefix(format!("{:<width$}", printable(site)))
                 .with_message("started"),
         );
         if !bar.is_hidden() {
@@ -495,8 +497,8 @@ mod tests {
                 "ssh_timeout; trying again in 1 s (attempt 2 of 3)"
             );
         }
-        assert_eq!(display.total.length(), Some(2));
-        assert_eq!(display.total.position(), 0);
+        assert_eq!(total(display).length(), Some(2));
+        assert_eq!(total(display).position(), 0);
 
         renderer.report(&events[5]); // a warning changes nothing
         renderer.report(&events[6]); // shop done
@@ -508,16 +510,78 @@ mod tests {
             );
             assert_eq!(state.failed, 0);
         }
-        assert_eq!(display.total.position(), 1);
-        assert_eq!(display.total.message(), "");
+        assert_eq!(total(display).position(), 1);
+        assert_eq!(total(display).message(), "");
 
         renderer.report(&events[7]); // blog failed
-        assert_eq!(display.total.position(), 2);
-        assert_eq!(display.total.message(), ", 1 failed");
+        assert_eq!(total(display).position(), 2);
+        assert_eq!(total(display).message(), ", 1 failed");
 
+        let last = total(display);
         renderer.report(&events[8]);
         assert!(display.state.lock().expect("state").running.is_empty());
-        assert!(display.total.is_finished());
+        assert!(last.is_finished());
+    }
+
+    /// The total bar of the current run.
+    fn total(display: &Live) -> ProgressBar {
+        display
+            .state
+            .lock()
+            .expect("state")
+            .total
+            .clone()
+            .expect("a run started")
+    }
+
+    #[test]
+    fn live_mode_starts_each_run_afresh() {
+        let renderer =
+            ProgressRenderer::new(Mode::Live, ProgressDrawTarget::hidden(), Box::new(|_| {}));
+        for event in run_events() {
+            renderer.report(&event);
+        }
+        // A second run of one site, which fails.
+        renderer.report(&SiteEvent::RunStarted {
+            sites: vec!["x".into()],
+        });
+        let display = live(&renderer);
+        let second = total(display);
+        assert!(!second.is_finished());
+        assert_eq!((second.position(), second.length()), (0, Some(1)));
+        assert_eq!(second.message(), "");
+        {
+            let state = display.state.lock().expect("state");
+            assert_eq!((state.failed, state.width), (0, 1));
+            assert!(state.running.is_empty());
+        }
+        renderer.report(&SiteEvent::SiteStarted { site: "x".into() });
+        renderer.report(&SiteEvent::SiteFinished {
+            site: "x".into(),
+            outcome: SiteOutcome::Failed {
+                code: Code::SshTimeout,
+                message: "timed out".into(),
+            },
+        });
+        assert_eq!((second.position(), second.length()), (1, Some(1)));
+        assert_eq!(second.message(), ", 1 failed");
+    }
+
+    #[test]
+    fn a_run_started_while_another_runs_drops_its_bars() {
+        let renderer =
+            ProgressRenderer::new(Mode::Live, ProgressDrawTarget::hidden(), Box::new(|_| {}));
+        let events = run_events();
+        for event in &events[..3] {
+            renderer.report(event);
+        }
+        let display = live(&renderer);
+        let first = total(display);
+        let shop = display.state.lock().expect("state").running["shop"].clone();
+        renderer.report(&events[0]);
+        assert!(first.is_finished());
+        assert!(shop.is_finished());
+        assert!(display.state.lock().expect("state").running.is_empty());
     }
 
     #[test]

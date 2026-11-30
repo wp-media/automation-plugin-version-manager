@@ -195,7 +195,8 @@ fn check_operation(operation: &str) -> io::Result<()> {
 }
 
 /// Create `dir` and its missing parents (`0700` on Unix; existing ones are
-/// left as they are).
+/// left as they are), then check that `dir` keeps the logs private
+/// ([`check_dir`]).
 ///
 /// # Arguments
 ///
@@ -203,13 +204,74 @@ fn check_operation(operation: &str) -> io::Result<()> {
 ///
 /// # Errors
 ///
-/// The error creating one.
+/// The error creating one; [`io::ErrorKind::PermissionDenied`] for a
+/// directory others control.
 fn private_dir(dir: &Path) -> io::Result<()> {
     let mut builder = DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(dir)
+    builder.create(dir)?;
+    check_dir(dir)
+}
+
+/// Refuse a log directory (links followed) that is not this user's, or
+/// that its group or others may write without the sticky bit: they could
+/// replace or read the logs (the SSH control directory's rule for its
+/// ancestors, plus ownership).
+///
+/// # Arguments
+///
+/// * `dir` - The existing log directory
+///
+/// # Errors
+///
+/// [`io::ErrorKind::PermissionDenied`] saying why; the error reading it.
+#[cfg(unix)]
+fn check_dir(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = fs::metadata(dir)?;
+    let me = rustix::process::geteuid().as_raw();
+    log_dir_rule(metadata.uid(), metadata.mode(), me).map_err(|why| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "run log directory {}: {why}",
+                crate::problem::quoted_path(&dir.to_string_lossy())
+            ),
+        )
+    })
+}
+
+/// No ownership check outside Unix: directories there follow their
+/// parent's access rules.
+///
+/// # Arguments
+///
+/// * `_dir` - The existing log directory
+#[cfg(not(unix))]
+fn check_dir(_dir: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// Whether a log directory with this owner and mode is safe for user
+/// `me`: `me`'s, and not writable by its group or others unless sticky.
+///
+/// # Arguments
+///
+/// * `owner` - Its owner
+/// * `mode` - Its mode bits
+/// * `me` - This process's effective user
+///
+/// # Errors
+///
+/// Why not, as a clause after the directory.
+#[cfg(unix)]
+fn log_dir_rule(owner: u32, mode: u32, me: u32) -> Result<(), String> {
+    if owner != me {
+        return Err(format!("belongs to user {owner}, not to this user ({me})"));
+    }
+    crate::remote::shared_dir_rule(owner, mode, me)
 }
 
 /// Create the run's file: `<stem>.log`, or `<stem>-<n>.log` when a run that
@@ -479,8 +541,8 @@ fn describe_command(site: &str, command: &CommandEvent) -> Vec<String> {
     let mut lines = vec![
         format!("{site}: $ {}", printable(&command.command)),
         format!(
-            "{site}: exit {} after {} ms",
-            command.exit_code,
+            "{site}: {}, after {} ms",
+            command.exit,
             command.elapsed.as_millis()
         ),
     ];
