@@ -12,7 +12,8 @@
 use std::fmt;
 use std::str::FromStr;
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::de::{self, Unexpected, Visitor};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// The inventory format version this build reads and writes.
 pub const INVENTORY_VERSION: u32 = 1;
@@ -244,6 +245,10 @@ pub struct Site {
     /// default).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command_timeout_secs: Option<u32>,
+    /// The WordPress user WP-CLI acts as on lifecycle commands (unset: an
+    /// administrator apvm picks on every run, plan §6.16).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wp_user: Option<WpUser>,
     /// Free-form notes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
@@ -272,6 +277,7 @@ impl Site {
             allow_root: None,
             remote_tmp_dir: None,
             command_timeout_secs: None,
+            wp_user: None,
             notes: None,
         }
     }
@@ -517,6 +523,83 @@ impl TryFrom<String> for OwnershipPolicy {
     }
 }
 
+/// The WordPress user WP-CLI acts as on a site (`--user`, plan §6.16), when
+/// the site sets one. Written as JSON `false` ([`WpUser::None`]) or a string
+/// ([`WpUser::Named`]); the string `"false"` is a login like any other.
+/// `true`, numbers, lists and objects are refused when read, a number with
+/// the hint to quote it (`7` → `"7"`). The name itself is checked by
+/// validation (plan §7), so a document reports every problem at once.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum WpUser {
+    /// No user, on purpose: WP-CLI runs without `--user`.
+    None,
+    /// A login, email or numeric ID, as WP-CLI's `--user` takes it.
+    Named(String),
+}
+
+/// What a `wp_user` value must be, for type errors.
+const WP_USER_EXPECTED: &str = "false or a WordPress login, email or ID as a string";
+
+impl Serialize for WpUser {
+    /// `false`, or the name as a string.
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::None => serializer.serialize_bool(false),
+            Self::Named(name) => serializer.serialize_str(name),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for WpUser {
+    /// Read `false` or a string (see [`WpUser`]).
+    ///
+    /// # Errors
+    ///
+    /// Any other JSON value; a non-negative integer with the hint to quote
+    /// it.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(WpUserVisitor)
+    }
+}
+
+/// The serde visitor of [`WpUser`]: accepts `false` and strings only.
+struct WpUserVisitor;
+
+impl Visitor<'_> for WpUserVisitor {
+    type Value = WpUser;
+
+    /// The expected value, for serde's type errors.
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(WP_USER_EXPECTED)
+    }
+
+    /// `false` is [`WpUser::None`]; `true` means nothing and is refused.
+    fn visit_bool<E: de::Error>(self, value: bool) -> Result<WpUser, E> {
+        if value {
+            return Err(E::invalid_value(Unexpected::Bool(true), &self));
+        }
+        Ok(WpUser::None)
+    }
+
+    /// A numeric ID written as a JSON number: refused with the quoted form,
+    /// since WP-CLI's `--user` takes text and a number is not a login.
+    fn visit_u64<E: de::Error>(self, value: u64) -> Result<WpUser, E> {
+        Err(E::custom(format_args!(
+            "invalid type: integer `{value}`, expected {WP_USER_EXPECTED}; quote it: \"{value}\""
+        )))
+    }
+
+    /// A borrowed string names a user.
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<WpUser, E> {
+        Ok(WpUser::Named(value.to_string()))
+    }
+
+    /// An owned string names a user.
+    fn visit_string<E: de::Error>(self, value: String) -> Result<WpUser, E> {
+        Ok(WpUser::Named(value))
+    }
+}
+
 /// The inventory document, as stored. Field order is the saved order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, expecting = "an inventory object")]
@@ -577,6 +660,7 @@ mod tests {
             allow_root: Some(false),
             remote_tmp_dir: Some("/var/tmp".into()),
             command_timeout_secs: Some(600),
+            wp_user: Some(WpUser::Named("admin".into())),
             notes: Some("ftpuser:www-data".into()),
         }
     }
@@ -688,6 +772,78 @@ mod tests {
         }
     }
 
+    /// The site `{"id":"s","server":"e","path":"/p","wp_user":<value>}`.
+    fn site_with_wp_user(value: &str) -> String {
+        format!(r#"{{"id":"s","server":"e","path":"/p","wp_user":{value}}}"#)
+    }
+
+    #[test]
+    fn wp_user_round_trips_false_and_strings() {
+        let cases = [
+            ("false", WpUser::None),
+            (r#""admin""#, WpUser::Named("admin".into())),
+            (
+                r#""ops@example.com""#,
+                WpUser::Named("ops@example.com".into()),
+            ),
+            (r#""7""#, WpUser::Named("7".into())),
+            // Only JSON `false` means none: the string is a login.
+            (r#""false""#, WpUser::Named("false".into())),
+            (r#""José Ñ""#, WpUser::Named("José Ñ".into())),
+        ];
+        for (json, expected) in cases {
+            assert_eq!(serde_json::to_string(&expected).unwrap(), json);
+            assert_eq!(serde_json::from_str::<WpUser>(json).unwrap(), expected);
+            let site: Site = serde_json::from_str(&site_with_wp_user(json)).unwrap();
+            assert_eq!(site.wp_user.as_ref(), Some(&expected));
+            let written = serde_json::to_string(&site).unwrap();
+            assert!(
+                written.ends_with(&format!(",\"wp_user\":{json}}}")),
+                "{written}"
+            );
+            assert_eq!(serde_json::from_str::<Site>(&written).unwrap(), site);
+        }
+        // Unset: omitted when written, and `null` reads as unset.
+        let unset = Site::new("s", "e", "/p");
+        assert!(!serde_json::to_string(&unset).unwrap().contains("wp_user"));
+        let null: Site = serde_json::from_str(&site_with_wp_user("null")).unwrap();
+        assert_eq!(null, unset);
+    }
+
+    #[test]
+    fn wp_user_refuses_true_numbers_lists_and_objects() {
+        let expected = "expected false or a WordPress login, email or ID as a string";
+        let cases = [
+            ("true", "invalid value: boolean `true`"),
+            ("7", "invalid type: integer `7`"),
+            ("0", "invalid type: integer `0`"),
+            ("-7", "invalid type: integer `-7`"),
+            ("7.5", "invalid type: floating point `7.5`"),
+            (r#"["admin"]"#, "invalid type: sequence"),
+            (r#"{"login":"admin"}"#, "invalid type: map"),
+        ];
+        for (json, reason) in cases {
+            for message in [
+                refusal::<WpUser>(json),
+                refusal::<Site>(&site_with_wp_user(json)),
+            ] {
+                assert!(message.contains(reason), "{json}: {message}");
+                assert!(message.contains(expected), "{json}: {message}");
+            }
+        }
+        // A whole number gets the quoted form to write instead; others do not.
+        assert!(refusal::<WpUser>("7").contains(r#"; quote it: "7""#));
+        assert!(
+            refusal::<WpUser>("18446744073709551615")
+                .contains(r#"quote it: "18446744073709551615""#)
+        );
+        for json in ["true", "-7", "7.5", "[]", "{}"] {
+            assert!(!refusal::<WpUser>(json).contains("quote it"), "{json}");
+        }
+        // `null` is "unset" only as an optional field, never a value.
+        assert!(refusal::<WpUser>("null").contains("invalid type: null"));
+    }
+
     #[test]
     fn records_round_trip_through_json() {
         let site = full_site();
@@ -696,6 +852,7 @@ mod tests {
         assert!(json.contains("\"owner\":\"ftpuser:www-data\""), "{json}");
         assert!(json.contains("\"run_as\":\"login\""), "{json}");
         assert!(json.contains("\"ownership\":\"mirror-root\""), "{json}");
+        assert!(json.contains("\"wp_user\":\"admin\""), "{json}");
 
         let server = Server {
             ssh: full_ssh(),
@@ -737,7 +894,7 @@ mod tests {
             r#"{"id":"s","server":"e","path":"/p","name":null,"url":null,"wp_cli":null,
                 "run_as":null,"owner":null,"ownership":null,"plugins_dir":null,
                 "allow_root":null,"remote_tmp_dir":null,"command_timeout_secs":null,
-                "notes":null}"#,
+                "wp_user":null,"notes":null}"#,
         )
         .unwrap();
         assert_eq!(site, Site::new("s", "e", "/p"));
