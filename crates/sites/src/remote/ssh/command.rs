@@ -18,6 +18,16 @@ use super::SSH_ENV;
 /// The most output kept from one of these commands, per stream.
 const KEPT: usize = 64 * 1024;
 
+/// How long a command that reads the user's whole ssh_config may take
+/// (`-G`, `-O stop`): it opens no connection, but ssh first evaluates every
+/// `Match exec` (verified on 10.5p1: `Match exec "sleep 2"` makes both take
+/// over 2 s). A tight bound misfires on a slow but valid configuration on a
+/// busy machine, silently turning sharing off for a while (`-G`) or leaving
+/// a stalled master running (`-O stop`); 10 s leaves the 4 s configuration
+/// of the end-to-end tests a wide margin, as `DEFAULTS_TIMEOUT`
+/// does for `-F none -G`.
+pub(super) const CONFIG_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// The ssh commands around one call.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Commands<'a> {
@@ -279,11 +289,13 @@ mod tests {
     async fn a_command_killed_for_its_time_keeps_what_it_printed() {
         let mut command = apvm_process::command("sh");
         command
-            .args(["-c", "printf 'notice\\r\\n' >&2; sleep 30"])
+            .args(["-c", "printf 'notice\\r\\n' >&2; sleep 3600"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let finished = run(command, Duration::from_millis(500)).await;
+        // Long enough for `sh` to print on a busy machine (500 ms was not),
+        // and the command outlives it.
+        let finished = run(command, Duration::from_secs(5)).await;
         assert!(!finished.stopped);
         assert_eq!(finished.status, None);
         assert_eq!(finished.stderr, b"notice\r\n");
