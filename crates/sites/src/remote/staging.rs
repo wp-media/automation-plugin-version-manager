@@ -34,7 +34,11 @@ const STAGING_PREFIX: &str = "apvm.";
 const STAGING_RANDOM_CHARS: usize = 10;
 /// The check run, as the identity, before the stale sweep and before
 /// `mktemp` (P8.1 audit): a staging directory is only private while no
-/// other account can rename it or an entry on its path. One `sh` process
+/// other account can rename it or an entry on its path. It first refuses
+/// to run as another uid than the identity's (`$1` against `id -u`: exit
+/// 71). Root and the identity are one trust domain: anything running as
+/// the identity can already write the staging directory and the plugin
+/// files, so only other accounts are kept out. One `sh` process
 /// enters the site's `remote_tmp_dir` one component at a time from `/`
 /// (`cd -P`, the same queue as the probe's walk, [`super::inspect`]), and
 /// refuses (exit 73) any directory it enters that is owned by neither root
@@ -44,17 +48,24 @@ const STAGING_RANDOM_CHARS: usize = 10;
 /// checked the same way. Modes and owners are read with `ls -ldn` (POSIX;
 /// GNU, busybox and BSD agree on the first and third fields). A component
 /// that lands elsewhere than its name says: exit 72; more than 40 links:
-/// 75; one that cannot be entered: 70; `ls` or `readlink` failing: 74.
+/// 75; one that cannot be entered: 70; `id`, `ls` or `readlink` failing:
+/// 74. Mode bits only: POSIX/NFSv4 or macOS (`chmod +a`) ACLs that let
+/// others write are not seen (§10).
 ///
-/// Then it `exec`s the action (`$3`): `mktemp -d <tmp>/apvm.XXXXXXXXXX`
+/// Then it runs the action (`$3`): `exec mktemp -d <tmp>/apvm.XXXXXXXXXX`
 /// (a new `0700` directory owned by the identity), or the stale sweep:
 /// `find <tmp>/ -mindepth 1 -maxdepth 1 -type d -name '<prefix + 10 ×
-/// [A-Za-z0-9]>' -uid <uid> -mmin +1440 -exec rm -rf -- {} +` (the trailing
+/// [A-Za-z0-9]>' -mmin +1440`, then `rm -rf --` of each one `ls -ldn`
+/// shows owned by exactly the uid (busybox `find` has no `-uid`, and
+/// `-user N` reads a user *named* N first; the names have no whitespace,
+/// so the list splits safely; any failure: exit 1) (the trailing
 /// `/` makes `find` enter a `tmp` that is a symbolic link; `-type d` never
 /// matches a link, and `find` follows none below the start). Parameters:
 /// the identity's uid, `remote_tmp_dir`, the action. The text is constant
 /// (no `'`); data reach it only as positional parameters (§10).
 const GUARD: &str = r#"'u=$1 t=$2 a=$3
+i=$(id -u) || exit 74
+[ "$i" = "$u" ] || { printf "apvm: running as uid %s, not %s\n" "$i" "$u" >&2; exit 71; }
 set -f
 n=0
 own() {
@@ -114,7 +125,16 @@ while [ "$#" -gt 0 ]; do
 done
 case $a in
   mktemp) exec mktemp -d "$t/apvm.XXXXXXXXXX" ;;
-  sweep) exec find "$t/" -mindepth 1 -maxdepth 1 -type d -name "apvm.[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9]" -uid "$u" -mmin +1440 -exec rm -rf -- "{}" + ;;
+  sweep)
+    r=0
+    l=$(find "$t/" -mindepth 1 -maxdepth 1 -type d -name "apvm.[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9]" -mmin +1440) || r=1
+    for d in $l; do
+      o=$(ls -ldn -- "$d") || { r=1; continue; }
+      set -- $o
+      [ "$3" = "$u" ] || continue
+      rm -rf -- "$d" || r=1
+    done
+    exit "$r" ;;
 esac
 exit 64'"#;
 /// The [`GUARD`]'s exit status when it refused the temporary directory.
@@ -807,9 +827,11 @@ mod tests {
             "[A-Za-z0-9]".repeat(STAGING_RANDOM_CHARS)
         );
         assert!(GUARD.contains(&format!(
-            "exec find \"$t/\" -mindepth 1 -maxdepth 1 -type d -name \"{glob}\" \
-             -uid \"$u\" -mmin +1440 -exec rm -rf -- \"{{}}\" + ;;"
+            "l=$(find \"$t/\" -mindepth 1 -maxdepth 1 -type d -name \"{glob}\" -mmin +1440)"
         )));
+        // Only directories whose owner is exactly the uid (numeric `ls -n`,
+        // never a name lookup) are removed.
+        assert!(GUARD.contains("[ \"$3\" = \"$u\" ] || continue\n      rm -rf -- \"$d\""));
         assert!(is_staging_name(&format!(
             "{STAGING_PREFIX}{}",
             "a".repeat(STAGING_RANDOM_CHARS)
@@ -1042,10 +1064,12 @@ mod guard_tests {
             assert!(names(&tmp).is_empty(), "{mode:o}");
         }
         chmod(&tmp, 0o700);
-        // Owned by an account that is neither root nor the identity.
-        if uid != 0 {
-            assert_refused(&make(&tmp, uid + 1).await, "is owned by another account");
-        }
+        // Run as another uid than the identity's: refused before any
+        // check (directories owned by another account: the E2E test).
+        let other = make(&tmp, uid.wrapping_add(1)).await;
+        assert_eq!(other.status, 71, "{other:?}");
+        assert!(other.stderr_has("apvm: running as uid "), "{other:?}");
+        assert!(names(&tmp).is_empty());
         // A directory that does not exist is not a refusal.
         let missing = make(&root.path().join("missing"), uid).await;
         assert_eq!(missing.status, 70, "{missing:?}");
@@ -1072,6 +1096,16 @@ mod guard_tests {
         let to_open = root.path().join("to-open");
         symlink("open", &to_open).unwrap();
         assert_refused(&make(&to_open, uid).await, "which is not sticky");
+        // `..` in a target moves to the physical parent, checked again:
+        // `safe/l -> ../open` reaches the unsafe `open`, and
+        // `safe/sub/l -> ../../safe` comes back to `safe`.
+        symlink("../open", safe.join("l")).unwrap();
+        assert_refused(&make(&safe.join("l"), uid).await, "which is not sticky");
+        std::fs::create_dir(safe.join("sub")).unwrap();
+        symlink("../../safe", safe.join("sub/l")).unwrap();
+        let back = make(&safe.join("sub/l"), uid).await;
+        assert!(back.success(), "{back:?}");
+        assert_eq!(names(&safe).len(), 4, "made in safe: {:?}", names(&safe));
         // A link loop ends.
         symlink("loop-b", root.path().join("loop-a")).unwrap();
         symlink("loop-a", root.path().join("loop-b")).unwrap();
