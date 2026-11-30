@@ -40,7 +40,7 @@ use crate::inventory::ResolvedSite;
 use crate::problem::{Problem, quoted};
 use crate::remote::call::{call, framed_stdout};
 use crate::remote::{Exit, Identity, Nonce, Script, Transport};
-use crate::wp::parse::{self, CommandOutput, Notices};
+use crate::wp::parse::{self, CommandOutput, Notices, Parsed};
 use crate::wp::probe::{self, SiteProbe};
 use crate::wp::{
     ActivationScope, CommandKind, DeactivateMode, PluginList, Resolved, Slug, WpCommand, WpSite,
@@ -234,9 +234,7 @@ impl<'t> Session<'t> {
     /// [`Session::run`]'s errors; [`Error::WpOutput`] when the output
     /// cannot be read with certainty.
     pub async fn plugin_list(&self) -> Result<SitePlugins> {
-        let run = self.run(&WpCommand::plugin_list()).await?;
-        let parsed = parse::plugin_list(&run.output())?;
-        Ok(self.bind(parsed.value, parsed.notices))
+        self.read_plugins(Read::List).await?.1
     }
 
     /// The site's regular plugins as `get_plugins()` sees them, none hidden
@@ -248,9 +246,35 @@ impl<'t> Session<'t> {
     ///
     /// As [`Session::plugin_list`].
     pub async fn regular_plugins(&self) -> Result<SitePlugins> {
-        let run = self.run(&WpCommand::regular_plugins()).await?;
-        let parsed = parse::regular_plugins(&run.output())?;
-        Ok(self.bind(parsed.value, parsed.notices))
+        self.read_plugins(Read::Regular).await?.1
+    }
+
+    /// Read the site's plugins (`plugin list` or `REGULAR_PLUGINS`), with
+    /// the run itself, for callers that report every command (the
+    /// executor, plan §6.4).
+    ///
+    /// # Arguments
+    ///
+    /// * `read` - Which read
+    ///
+    /// # Returns
+    ///
+    /// The run, and the list bound to this session or the parser's error.
+    ///
+    /// # Errors
+    ///
+    /// [`Session::run`]'s errors (the command did not run to its end).
+    pub(crate) async fn read_plugins(
+        &self,
+        read: Read,
+    ) -> Result<(CommandRun, Result<SitePlugins>)> {
+        let (command, parser): (_, ListParser) = match read {
+            Read::List => (WpCommand::plugin_list(), parse::plugin_list),
+            Read::Regular => (WpCommand::regular_plugins(), parse::regular_plugins),
+        };
+        let run = self.run(&command).await?;
+        let plugins = parser(&run.output()).map(|parsed| self.bind(parsed.value, parsed.notices));
+        Ok((run, plugins))
     }
 
     /// The plugin `target` names, when this session read it.
@@ -294,6 +318,18 @@ impl<'t> Session<'t> {
             notices,
         }
     }
+}
+
+/// A parser of a plugin read's output.
+type ListParser = fn(&CommandOutput<'_>) -> Result<Parsed<PluginList>>;
+
+/// Which plugin read [`Session::read_plugins`] runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Read {
+    /// `plugin list`.
+    List,
+    /// `REGULAR_PLUGINS`.
+    Regular,
 }
 
 /// The WordPress user a command of `kind` acts as (plan §6.16): the

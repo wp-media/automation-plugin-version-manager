@@ -131,6 +131,7 @@ fn facts() -> PlanFacts {
         disallow_file_mods: false,
         php_version: "8.4.26".into(),
         wp_version: "6.9".into(),
+        wp_user_missing: false,
     }
 }
 

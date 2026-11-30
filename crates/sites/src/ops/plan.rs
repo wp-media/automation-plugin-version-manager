@@ -7,7 +7,8 @@
 //! 1. two sources of one slug (`variant_conflict`);
 //! 2. site gates: `--network` on a single site (every item, `invalid_input`),
 //!    multisite (`multisite_unsupported`), `DISALLOW_FILE_MODS`
-//!    (`file_mods_disallowed`);
+//!    (`file_mods_disallowed`), no WordPress user for lifecycle commands
+//!    (`wp_user_missing`, plan §6.16);
 //! 3. siblings that conflict when active, wanted active in one request
 //!    without `--keep-siblings` (activated, or already active and staying
 //!    so), at least one activated on request (`variant_conflict`);
@@ -61,6 +62,7 @@ use super::model::{
     Step, Undetermined, VariantConflict, Verify,
 };
 use super::order::{self, DepInfo};
+use super::report::SiteFailure;
 use super::{variants, version};
 use crate::error::{Error, Result};
 use crate::hints::PluginHints;
@@ -136,6 +138,9 @@ pub struct BatchPlan<S> {
     hints: PluginHints,
     /// What each site's plan was finished from, to finish it again at bind.
     drafts: Vec<SiteDraft>,
+    /// The targeted sites that failed their preflight (plan §4.4), so have
+    /// no plan, in target order.
+    failed: Vec<SiteFailure>,
     /// Bound or not.
     state: PhantomData<S>,
 }
@@ -161,6 +166,13 @@ impl<S> BatchPlan<S> {
         &self.warnings
     }
 
+    /// The targeted sites that failed their preflight (unreachable, a
+    /// failed probe or read): they have no plan, and the run's report
+    /// counts them as failed.
+    pub fn failed(&self) -> &[SiteFailure] {
+        &self.failed
+    }
+
     /// Whether any site's plan changes it (otherwise nothing needs a
     /// confirmation, a lock or an apply).
     pub fn mutates(&self) -> bool {
@@ -178,6 +190,16 @@ impl BatchPlan<Unbound> {
     /// The build sources that wait for their package.
     pub fn pending(&self) -> impl Iterator<Item = &PlannedSource> {
         self.sources.iter().filter(|source| source.is_pending())
+    }
+
+    /// The same plan, recording the sites that failed their preflight.
+    ///
+    /// # Arguments
+    ///
+    /// * `failed` - The sites, in target order
+    pub(crate) fn with_failed(mut self, failed: Vec<SiteFailure>) -> Self {
+        self.failed = failed;
+        self
     }
 
     /// Bind the built packages to the build sources (plan D18): each
@@ -221,6 +243,7 @@ impl BatchPlan<Unbound> {
             warnings: self.warnings,
             hints: self.hints,
             drafts: self.drafts,
+            failed: self.failed,
             state: PhantomData,
         })
     }
@@ -290,6 +313,7 @@ pub fn plan(
         warnings: check.warnings,
         hints: hints.clone(),
         drafts,
+        failed: Vec::new(),
         state: PhantomData,
     })
 }
@@ -1551,7 +1575,8 @@ fn block_sibling_conflicts(batch: &Batch<'_>, items: &mut [ItemDraft]) {
 /// Block items the site does not allow: every item when `--network` is
 /// asked on a single site (an input error, whatever the item's state, plan
 /// §6.11); any change on a multisite (until P10); file changes under
-/// `DISALLOW_FILE_MODS` without `--allow-file-mods`.
+/// `DISALLOW_FILE_MODS` without `--allow-file-mods`; WP-CLI lifecycle
+/// commands without a WordPress user (an ownership check runs).
 ///
 /// # Arguments
 ///
@@ -1572,6 +1597,8 @@ fn apply_gates(batch: &Batch<'_>, facts: &PlanFacts, items: &mut [ItemDraft]) {
             Some(BlockReason::MultisiteUnsupported)
         } else if file_mods && any(Action::changes_files) {
             Some(BlockReason::FileModsDisallowed)
+        } else if facts.wp_user_missing && any(Action::needs_wp_user) {
+            Some(BlockReason::WpUserMissing)
         } else {
             None
         };

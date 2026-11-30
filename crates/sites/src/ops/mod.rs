@@ -6,12 +6,19 @@
 //!   [`BatchPlan`](plan::BatchPlan) typestate: only a bound plan can be
 //!   applied.
 //! - [`runner`]: the same work on many sites, a bounded number at once.
+//! - [`report`]: what an applied plan did (honest outcomes, plan §4.5).
+//! - [`verify`]: the executor's predicates (plan §6.4); `apply` (crate
+//!   private): the executor, behind [`SiteManager::apply`](crate::SiteManager::apply).
 //!
-//! The planner is pure: no I/O, no async, no transport.
+//! The planner and the predicates are pure: no I/O, no async, no
+//! transport.
 
+pub(crate) mod apply;
 pub mod model;
 mod order;
 pub mod plan;
+pub mod report;
 pub mod runner;
 mod variants;
+pub mod verify;
 mod version;

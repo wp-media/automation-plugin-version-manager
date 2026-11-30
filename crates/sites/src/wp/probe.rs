@@ -812,6 +812,6 @@ fn defect_text(error: &Error) -> String {
 }
 
 #[cfg(all(test, unix))]
-mod hermetic;
+pub(crate) mod hermetic;
 #[cfg(test)]
 pub(crate) mod tests;

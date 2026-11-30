@@ -1,0 +1,483 @@
+//! The executor's predicates (plan §6.4): what a site's plugin list says
+//! about one plugin ([`Observed`]), the state a step must leave
+//! (`expect_after`) and the state it must find (its precondition,
+//! `expect_before`: the read that verified the previous step is the
+//! next step's precondition, so a mismatch is `state_drifted`).
+//!
+//! Pure: no I/O. The ownership check (`Verify::Owned`) and the boot check
+//! (`Verify::Boots`) are not plugin-list predicates; the executor runs
+//! them itself.
+
+use crate::ops::model::{Action, Undetermined, Verify};
+use crate::package::PluginPackage;
+use crate::problem::quoted;
+use crate::wp::{ActivationScope, InstallMode, Lookup, PluginStatus};
+
+/// One plugin as a site's list shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Observed {
+    /// Not installed.
+    Absent,
+    /// Exactly one row matches.
+    Installed {
+        /// Its status.
+        status: PluginStatus,
+        /// Its `Version` header.
+        version: Option<String>,
+        /// Its main file (raw text from the site: escape it before showing it).
+        file: String,
+    },
+    /// The list cannot tell (never read as absent, plan §9).
+    Undetermined(Undetermined),
+}
+
+impl Observed {
+    /// What a lookup in a site's list says.
+    ///
+    /// # Arguments
+    ///
+    /// * `lookup` - The plugin's lookup ([`PluginList::find`](crate::wp::PluginList::find),
+    ///   or [`find_regular`](crate::wp::PluginList::find_regular) on a
+    ///   `REGULAR_PLUGINS` read)
+    pub(crate) fn of(lookup: &Lookup<'_>) -> Self {
+        match lookup {
+            Lookup::Absent => Self::Absent,
+            Lookup::Found(row) => Self::Installed {
+                status: row.status().clone(),
+                version: row.version().map(str::to_string),
+                file: row.file().to_string(),
+            },
+            Lookup::Ambiguous(_) => Self::Undetermined(Undetermined::Ambiguous),
+            Lookup::Shadowed { .. } => Self::Undetermined(Undetermined::Shadowed),
+            Lookup::Unreadable { .. } => Self::Undetermined(Undetermined::Unreadable),
+        }
+    }
+}
+
+impl std::fmt::Display for Observed {
+    /// What was seen, in words (site text escaped).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Absent => f.write_str("not installed"),
+            Self::Installed {
+                status,
+                version,
+                file,
+            } => {
+                write!(f, "{status} ({}", quoted(file))?;
+                match version {
+                    Some(version) => write!(f, ", version {})", quoted(version)),
+                    None => f.write_str(", no version)"),
+                }
+            }
+            Self::Undetermined(why) => write!(f, "undetermined: {why}"),
+        }
+    }
+}
+
+/// A state a plugin must be in, before or after a step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Expect {
+    /// Not installed.
+    Absent,
+    /// Installed and inactive.
+    Inactive,
+    /// Active in this scope.
+    Active(ActivationScope),
+    /// Active in any scope (before a boot check).
+    AnyActive,
+    /// Installed as a regular plugin, in any status.
+    AnyRegular,
+    /// Installed from a package: its main file and version, active in this
+    /// scope or inactive (`None`).
+    Package {
+        /// Active in this scope, or inactive.
+        scope: Option<ActivationScope>,
+        /// The package's main file (`slug/main.php`).
+        file: String,
+        /// The package's `Version` header.
+        version: Option<String>,
+    },
+}
+
+impl Expect {
+    /// Whether `observed` is this state. An undetermined plugin is never
+    /// any state.
+    ///
+    /// # Arguments
+    ///
+    /// * `observed` - What the list shows
+    pub(crate) fn holds(&self, observed: &Observed) -> bool {
+        let Observed::Installed {
+            status,
+            version,
+            file,
+        } = observed
+        else {
+            return matches!((self, observed), (Self::Absent, Observed::Absent));
+        };
+        match self {
+            Self::Absent => false,
+            Self::Inactive => *status == PluginStatus::Inactive,
+            Self::Active(scope) => ActivationScope::of(status) == Some(*scope),
+            Self::AnyActive => ActivationScope::of(status).is_some(),
+            Self::AnyRegular => status.is_regular(),
+            Self::Package {
+                scope,
+                file: want_file,
+                version: want_version,
+            } => {
+                let status_ok = match scope {
+                    Some(scope) => ActivationScope::of(status) == Some(*scope),
+                    None => *status == PluginStatus::Inactive,
+                };
+                status_ok && file == want_file && version == want_version
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for Expect {
+    /// The state, as messages say it.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Absent => "not installed",
+            Self::Inactive => "inactive",
+            Self::Active(ActivationScope::Site) => "active",
+            Self::Active(ActivationScope::Network) => "network-active",
+            Self::AnyActive => "active",
+            Self::AnyRegular => "installed",
+            Self::Package { scope: None, .. } => "installed from the package, inactive",
+            Self::Package { scope: Some(_), .. } => "installed from the package, active",
+        })
+    }
+}
+
+/// The state step `action` must find (plan §6.4 drift): the read that
+/// verified the previous step, or the apply's first read, must show it.
+///
+/// # Arguments
+///
+/// * `action` - The step's action
+/// * `verify` - The step's predicate (for `install --force`: the scope it
+///   keeps)
+pub(crate) fn expect_before(action: &Action, verify: Verify) -> Expect {
+    match action {
+        Action::Deactivate { scope, .. } => Expect::Active(*scope),
+        Action::Activate { .. }
+        | Action::Uninstall { .. }
+        | Action::Reset { .. }
+        | Action::Delete { .. } => Expect::Inactive,
+        Action::Own { .. } => Expect::AnyRegular,
+        Action::HealthCheck { .. } => Expect::AnyActive,
+        Action::Install {
+            mode: InstallMode::Fresh,
+            ..
+        } => Expect::Absent,
+        Action::Install {
+            mode: InstallMode::Replace,
+            ..
+        } => match verify {
+            Verify::Installed(Some(scope)) => Expect::Active(scope),
+            _ => Expect::Inactive,
+        },
+    }
+}
+
+/// The state a step must leave, when a plugin list can show it.
+///
+/// # Arguments
+///
+/// * `verify` - The step's predicate
+/// * `package` - The package an install step installs
+///
+/// # Returns
+///
+/// `None` for `Owned` and `Boots` (not plugin-list predicates) and for an
+/// install predicate without its package (never guessed).
+pub(crate) fn expect_after(verify: Verify, package: Option<&PluginPackage>) -> Option<Expect> {
+    match verify {
+        Verify::Inactive => Some(Expect::Inactive),
+        Verify::Absent => Some(Expect::Absent),
+        Verify::Active(scope) => Some(Expect::Active(scope)),
+        Verify::Installed(scope) => package.map(|package| Expect::Package {
+            scope,
+            file: package.main_file().to_string(),
+            version: package.headers().version.clone(),
+        }),
+        Verify::Owned | Verify::Boots => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ops::model::Cause;
+    use crate::wp::{CommandOutput, DeactivateMode, Slug, parse};
+
+    /// A slug.
+    fn slug(text: &str) -> Slug {
+        Slug::new(text).unwrap()
+    }
+
+    /// What a list holding `a/a.php` with `status` (version `1.0`) shows
+    /// for `a`; `None` for an empty list.
+    fn seen(status: Option<&str>) -> Observed {
+        let json = status.map_or_else(
+            || "[]".to_string(),
+            |status| {
+                format!(
+                    r#"[{{"name":"a","status":"{status}","version":"1.0","file":"a/a.php","title":"A"}}]"#
+                )
+            },
+        );
+        let list = parse::plugin_list(&CommandOutput::new(0, json.as_bytes(), b""))
+            .unwrap()
+            .value;
+        Observed::of(&list.find(&slug("a")))
+    }
+
+    #[test]
+    fn lookups_become_observations_and_never_read_as_absent() {
+        assert_eq!(seen(None), Observed::Absent);
+        assert_eq!(
+            seen(Some("active")),
+            Observed::Installed {
+                status: PluginStatus::Active,
+                version: Some("1.0".into()),
+                file: "a/a.php".into(),
+            }
+        );
+        // A must-use `a.php` may hide a regular `a`.
+        let json = r#"[{"name":"a","status":"must-use","version":"","file":"a.php","title":"A"}]"#;
+        let list = parse::plugin_list(&CommandOutput::new(0, json.as_bytes(), b""))
+            .unwrap()
+            .value;
+        assert_eq!(
+            Observed::of(&list.find(&slug("a"))),
+            Observed::Undetermined(Undetermined::Shadowed)
+        );
+        assert_eq!(
+            Observed::of(&Lookup::Unreadable { count: 1 }),
+            Observed::Undetermined(Undetermined::Unreadable)
+        );
+        assert_eq!(
+            Observed::of(&Lookup::Ambiguous(Vec::new())),
+            Observed::Undetermined(Undetermined::Ambiguous)
+        );
+    }
+
+    #[test]
+    fn observations_are_described_with_site_text_escaped() {
+        assert_eq!(Observed::Absent.to_string(), "not installed");
+        let installed = Observed::Installed {
+            status: PluginStatus::Inactive,
+            version: Some("1\u{1b}".into()),
+            file: "a/a.php".into(),
+        };
+        assert_eq!(
+            installed.to_string(),
+            "inactive ('a/a.php', version '1\\u{1b}')"
+        );
+        let unversioned = Observed::Installed {
+            status: PluginStatus::Active,
+            version: None,
+            file: "a/a.php".into(),
+        };
+        assert_eq!(unversioned.to_string(), "active ('a/a.php', no version)");
+        assert_eq!(
+            Observed::Undetermined(Undetermined::Ambiguous).to_string(),
+            "undetermined: several plugins match the slug"
+        );
+    }
+
+    #[test]
+    fn each_state_holds_exactly_for_its_statuses() {
+        let package = |scope| Expect::Package {
+            scope,
+            file: "a/a.php".into(),
+            version: Some("1.0".into()),
+        };
+        let site = Some(ActivationScope::Site);
+        let network = Some(ActivationScope::Network);
+        // (state, [absent, inactive, active, active-network, must-use, undetermined])
+        let table: [(Expect, [bool; 6]); 9] = [
+            (Expect::Absent, [true, false, false, false, false, false]),
+            (Expect::Inactive, [false, true, false, false, false, false]),
+            (
+                Expect::Active(ActivationScope::Site),
+                [false, false, true, false, false, false],
+            ),
+            (
+                Expect::Active(ActivationScope::Network),
+                [false, false, false, true, false, false],
+            ),
+            (Expect::AnyActive, [false, false, true, true, false, false]),
+            (Expect::AnyRegular, [false, true, true, true, false, false]),
+            (package(None), [false, true, false, false, false, false]),
+            (package(site), [false, false, true, false, false, false]),
+            (package(network), [false, false, false, true, false, false]),
+        ];
+        let observed = [
+            seen(None),
+            seen(Some("inactive")),
+            seen(Some("active")),
+            seen(Some("active-network")),
+            // A must-use row as a list never shows it for a slug (it
+            // shadows): the state alone must not match.
+            Observed::Installed {
+                status: PluginStatus::MustUse,
+                version: Some("1.0".into()),
+                file: "a/a.php".into(),
+            },
+            Observed::Undetermined(Undetermined::Ambiguous),
+        ];
+        for (expect, row) in table {
+            for (observed, want) in observed.iter().zip(row) {
+                assert_eq!(expect.holds(observed), want, "{expect:?} on {observed:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_installed_package_must_match_its_file_and_version() {
+        let inactive = seen(Some("inactive"));
+        let expect = |file: &str, version: Option<&str>| Expect::Package {
+            scope: None,
+            file: file.into(),
+            version: version.map(str::to_string),
+        };
+        assert!(expect("a/a.php", Some("1.0")).holds(&inactive));
+        assert!(!expect("a/other.php", Some("1.0")).holds(&inactive));
+        assert!(!expect("a/a.php", Some("1.1")).holds(&inactive));
+        assert!(!expect("a/a.php", None).holds(&inactive));
+    }
+
+    #[test]
+    fn each_action_has_its_precondition() {
+        let a = slug("a");
+        let site = ActivationScope::Site;
+        let cases = [
+            (
+                Action::Deactivate {
+                    slug: a.clone(),
+                    scope: ActivationScope::Network,
+                    mode: DeactivateMode::Load,
+                    cause: Cause::Requested,
+                },
+                Verify::Inactive,
+                Expect::Active(ActivationScope::Network),
+            ),
+            (
+                Action::Activate {
+                    slug: a.clone(),
+                    scope: site,
+                    cause: Cause::Requested,
+                },
+                Verify::Active(site),
+                Expect::Inactive,
+            ),
+            (
+                Action::Uninstall { slug: a.clone() },
+                Verify::Absent,
+                Expect::Inactive,
+            ),
+            (
+                Action::Reset { slug: a.clone() },
+                Verify::Inactive,
+                Expect::Inactive,
+            ),
+            (
+                Action::Delete { slug: a.clone() },
+                Verify::Absent,
+                Expect::Inactive,
+            ),
+            (
+                Action::Own {
+                    slug: a.clone(),
+                    check: crate::ops::model::OwnCheck::OwnerGroup,
+                    repair: true,
+                },
+                Verify::Owned,
+                Expect::AnyRegular,
+            ),
+            (
+                Action::HealthCheck { slug: a.clone() },
+                Verify::Boots,
+                Expect::AnyActive,
+            ),
+            (
+                Action::Install {
+                    slug: a.clone(),
+                    source: 0,
+                    mode: InstallMode::Fresh,
+                },
+                Verify::Installed(None),
+                Expect::Absent,
+            ),
+            (
+                Action::Install {
+                    slug: a.clone(),
+                    source: 0,
+                    mode: InstallMode::Replace,
+                },
+                Verify::Installed(Some(site)),
+                Expect::Active(site),
+            ),
+            (
+                Action::Install {
+                    slug: a,
+                    source: 0,
+                    mode: InstallMode::Replace,
+                },
+                Verify::Installed(None),
+                Expect::Inactive,
+            ),
+        ];
+        for (action, verify, want) in cases {
+            assert_eq!(expect_before(&action, verify), want, "{action:?}");
+        }
+    }
+
+    #[test]
+    fn list_predicates_map_and_others_are_not_list_predicates() {
+        let site = ActivationScope::Site;
+        assert_eq!(expect_after(Verify::Inactive, None), Some(Expect::Inactive));
+        assert_eq!(expect_after(Verify::Absent, None), Some(Expect::Absent));
+        assert_eq!(
+            expect_after(Verify::Active(site), None),
+            Some(Expect::Active(site))
+        );
+        assert_eq!(expect_after(Verify::Owned, None), None);
+        assert_eq!(expect_after(Verify::Boots, None), None);
+        // An install predicate needs its package: never guessed.
+        assert_eq!(expect_after(Verify::Installed(None), None), None);
+    }
+
+    #[test]
+    fn an_install_predicate_takes_the_packages_main_file_and_version() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.zip");
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        writer
+            .start_file("a/a.php", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer
+            .write_all(b"<?php\n/*\n * Plugin Name: A\n * Version: 2.0\n */\n")
+            .unwrap();
+        std::fs::write(&path, writer.finish().unwrap().into_inner()).unwrap();
+        let hints = crate::PluginHints::new(Vec::new()).unwrap();
+        let package = PluginPackage::inspect(&path, &hints).unwrap();
+        let site = Some(ActivationScope::Site);
+        assert_eq!(
+            expect_after(Verify::Installed(site), Some(&package)),
+            Some(Expect::Package {
+                scope: site,
+                file: "a/a.php".into(),
+                version: Some("2.0".into()),
+            })
+        );
+    }
+}
