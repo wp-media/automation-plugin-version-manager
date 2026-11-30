@@ -699,6 +699,36 @@ fn unavailable_items_are_blocked_without_steps_and_stay_so_when_bound() {
     assert!(bound.sites()[0].steps.is_empty());
 }
 
+#[test]
+fn a_no_load_deactivation_warns_when_its_wp_cli_name_is_shared() {
+    // `hello.php` and `hello/x.php` are both `hello` to WP-CLI, so
+    // `--skip-plugins=hello` skips both.
+    let input = site(&[
+        ("hello.php", "active"),
+        ("hello/x.php", "inactive"),
+        ("a/a.php", "active"),
+    ]);
+    let no_load = |names: &[&str]| OperationRequest::Deactivate {
+        plugins: named(names),
+        no_load: true,
+    };
+    let plan = plan_on(no_load(&["hello.php", "a"]), input.clone());
+    assert_eq!(disposition(&plan, "hello.php"), &Disposition::Act);
+    assert_eq!(
+        plan.warnings,
+        [PlanWarning::NoLoadSkipsOthers {
+            slug: slug("hello.php"),
+            name: slug("hello"),
+            files: vec!["'hello/x.php'".into()],
+        }]
+    );
+    // Loading the plugin skips nothing; an unshared name warns nothing.
+    let loaded = plan_on(deactivate_req(named(&["hello.php"])), input.clone());
+    assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+    let alone = plan_on(no_load(&["a"]), input);
+    assert!(alone.warnings.is_empty(), "{:?}", alone.warnings);
+}
+
 // ---- must-use plugins, drop-ins, undetermined lookups ----
 
 #[test]
