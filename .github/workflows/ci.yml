@@ -213,7 +213,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Lint harness scripts
-        run: shellcheck -x tests/e2e/sites/*.sh tests/e2e/sites/lib/*.sh tests/e2e/sites/checks/*.sh tests/e2e/sites/target/*.sh tests/e2e/sites/qa/*.sh tests/support/fake-remote/fake-ssh tests/support/fake-remote/fake-sudo tests/support/fake-remote/fake-wp
+        run: shellcheck -x tests/e2e/sites/*.sh tests/e2e/sites/lib/*.sh tests/e2e/sites/checks/*.sh tests/e2e/sites/target/*.sh tests/e2e/sites/qa/*.sh tests/e2e/sites/qa/tests/*.sh tests/support/fake-remote/fake-ssh tests/support/fake-remote/fake-sudo tests/support/fake-remote/fake-wp
       - uses: dtolnay/rust-toolchain@stable
       # Built before the harness starts, so a compile error fails fast.
       - name: Build the SSH transport, probe, staging and CLI E2E tests
@@ -285,6 +285,49 @@ jobs:
         if: always()
         run: tests/e2e/sites/harness.sh down
 
+  # The QA mirror (plan P13.3): a Docker copy of the shared QA site, checked
+  # against the committed baseline (qa/facts.txt), never against QA itself, so
+  # QA moving on never turns CI red. The helper plugin is left out (no
+  # BACKWPUP_HELPER_REPO here; facts.ignore's if-absent lines cover it).
+  # Estimate (not measured): image build 4-6 min, cargo build 3-5 min, checks
+  # about 1 min.
+  e2e-qa-mirror:
+    name: E2E QA mirror
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      # Built before the mirror starts, so a compile error fails fast.
+      - name: Build apvm
+        run: cargo build -p apvm --locked
+      - name: Start the QA mirror
+        run: tests/e2e/sites/harness.sh up --qa
+      # Self-check fixtures, the contract diff, apvm's `site test`, WP-CLI
+      # output with plugins loaded, the mirror's reset.
+      - name: Verify the QA mirror
+        run: APVM_BIN="$PWD/target/debug/apvm" tests/e2e/sites/verify.sh --qa
+        env:
+          # Outside the repo's dot-dirs: upload-artifact skips hidden paths.
+          APVM_E2E_RESULTS_DIR: ${{ runner.temp }}/e2e-qa-results
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-qa-results
+          path: ${{ runner.temp }}/e2e-qa-results
+          if-no-files-found: warn
+      - name: Mirror logs
+        if: failure()
+        run: tests/e2e/sites/harness.sh logs
+      - name: Stop the mirror
+        if: always()
+        run: tests/e2e/sites/harness.sh down
+
   commit-artifacts:
     name: Commit Artifacts
     if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
@@ -316,7 +359,7 @@ jobs:
   ci:
     name: CI
     if: always()
-    needs: [check, build-napi, test, e2e-sites, commit-artifacts]
+    needs: [check, build-napi, test, e2e-sites, e2e-qa-mirror, commit-artifacts]
     runs-on: ubuntu-22.04
     timeout-minutes: 5
     steps:
@@ -326,6 +369,7 @@ jobs:
           needs.build-napi.result != 'success' ||
           needs.test.result != 'success' ||
           needs.e2e-sites.result != 'success' ||
+          needs.e2e-qa-mirror.result != 'success' ||
           (needs.commit-artifacts.result != 'success' &&
            needs.commit-artifacts.result != 'skipped')
         run: exit 1
