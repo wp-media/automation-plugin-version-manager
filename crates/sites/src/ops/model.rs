@@ -283,17 +283,17 @@ pub struct SiteInput {
     pub facts: PlanFacts,
     /// `plugin list`.
     pub plugins: PluginList,
-    /// `REGULAR_PLUGINS`, read when a lookup in [`SiteInput::plugins`] is
-    /// [`Lookup::Shadowed`](crate::wp::Lookup::Shadowed); without it such a
-    /// plugin is undetermined ([`Undetermined::Shadowed`]).
+    /// `REGULAR_PLUGINS`, read when a plan asks for it
+    /// ([`PendingReads::regular`]); without it a plugin a must-use plugin or
+    /// drop-in may hide is undetermined ([`Undetermined::Shadowed`]).
     pub regular: Option<PluginList>,
     /// The variant of each installed slug that has variants (marker
     /// detection, P5.2); a slug missing here has no variant shown.
     pub variants: BTreeMap<Slug, SiteVariant>,
     /// `Requires Plugins` of installed plugins (by the slug apvm names them
-    /// with), read for those the plan activates or deactivates
-    /// ([`SitePlan::dependency_reads`]); a slug missing here requires
-    /// nothing.
+    /// with), read for those a plan asks for ([`PendingReads::requires`]):
+    /// a slug here was read (an empty list requires nothing); a slug
+    /// missing here was not read, so the plan asks for it.
     pub requires: BTreeMap<Slug, Vec<Slug>>,
 }
 
@@ -369,6 +369,15 @@ pub enum Undetermined {
     Unreadable,
     /// It is listed, but apvm cannot name it in a command.
     Unnameable,
+    /// It would be activated next to a sibling that conflicts when active,
+    /// and whether that sibling is active (to switch it off) cannot be
+    /// told.
+    Sibling {
+        /// The sibling.
+        sibling: Slug,
+        /// Why its state cannot be told.
+        why: Box<Undetermined>,
+    },
 }
 
 impl std::fmt::Display for Undetermined {
@@ -382,6 +391,11 @@ impl std::fmt::Display for Undetermined {
                 f.write_str("a plugin whose file name is not valid UTF-8 may match the slug")
             }
             Self::Unnameable => f.write_str("apvm cannot name it in a WP-CLI command"),
+            Self::Sibling { sibling, why } => write!(
+                f,
+                "cannot tell whether sibling {} is active to switch it off ({why})",
+                quoted(sibling.as_str())
+            ),
         }
     }
 }
@@ -535,7 +549,8 @@ pub enum PlanNote {
         /// The sibling.
         sibling: Slug,
     },
-    /// The install replaces one variant with another.
+    /// The install replaces one variant with another ("pro-de 5.7.6 →
+    /// pro-en 5.7.7").
     VariantReplaced {
         /// The variant on the site.
         from: SiteVariant,
@@ -543,6 +558,8 @@ pub enum PlanNote {
         from_version: Option<String>,
         /// The variant installed.
         to: String,
+        /// The package's version (a build's once bound).
+        to_version: Option<String>,
     },
 }
 
@@ -620,12 +637,15 @@ pub enum PlanWarning {
 pub enum Cause {
     /// The plugin is the item's target (or pass 1 of its removal).
     Requested,
-    /// An active sibling is switched off for the item's activation.
+    /// An active sibling is switched off for the item's activation: in pass
+    /// 1, or for an install right before its activation (plan §6.7), so a
+    /// failed install leaves the sibling active.
     Switch,
     /// Pass 1 of a reinstall.
     Reinstall,
     /// It was active before a reinstall or reset, so it is activated again
-    /// (no switch: it was active next to its siblings before).
+    /// (no switch: it was active next to its siblings before). A reset of
+    /// an inactive plugin with `--activate` is `Requested`.
     Restore,
 }
 
@@ -774,7 +794,8 @@ pub enum Phase {
     Remove,
     /// Installs and their ownership checks.
     Install,
-    /// Activations in `Requires Plugins` order, each with its health check.
+    /// Activations in `Requires Plugins` order, each with its health check;
+    /// an install's switch runs right before its activation.
     Activate,
     /// `apvm wp ownership`.
     Ownership,
@@ -848,6 +869,33 @@ pub struct SitePlan {
     pub steps: Vec<Step>,
     /// What the user should know about the site.
     pub warnings: Vec<PlanWarning>,
+    /// What the planner still needs to read from the site.
+    pub pending_reads: PendingReads,
+}
+
+/// What a plan still needs from a site before it can be trusted (plan §9:
+/// never guessed). The caller reads these, adds them to the
+/// [`SiteInput`], and plans again until every site's set is empty
+/// ([`BatchPlan::is_complete`](super::plan::BatchPlan::is_complete); each
+/// pass only adds reads, so this ends); `bind` refuses an incomplete plan.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PendingReads {
+    /// Installed plugins the plan activates, or deactivates in pass 1, whose
+    /// `Requires Plugins` is not in [`SiteInput::requires`] (`plugin get
+    /// <slug> --fields=name,requires_plugins`), in slug order.
+    pub requires: Vec<Slug>,
+    /// `REGULAR_PLUGINS` ([`SiteInput::regular`]): a plugin, or the sibling
+    /// an activation may switch off, may be hidden by a must-use plugin or
+    /// drop-in.
+    pub regular: bool,
+}
+
+impl PendingReads {
+    /// Whether nothing is left to read.
+    pub fn is_empty(&self) -> bool {
+        self.requires.is_empty() && !self.regular
+    }
 }
 
 impl SitePlan {
@@ -858,28 +906,6 @@ impl SitePlan {
     /// * `item` - An index into [`SitePlan::items`]
     pub fn steps_of(&self, item: usize) -> impl Iterator<Item = &Step> {
         self.steps.iter().filter(move |step| step.item == item)
-    }
-
-    /// The installed plugins whose `Requires Plugins` the order depends on:
-    /// those the plan activates or deactivates. A caller that read none
-    /// ([`SiteInput::requires`]) reads these and plans again.
-    pub fn dependency_reads(&self) -> Vec<&Slug> {
-        let mut slugs: Vec<&Slug> = self
-            .steps
-            .iter()
-            .filter(|step| match &step.action {
-                Action::Deactivate { .. } => true,
-                Action::Activate { .. } => self
-                    .items
-                    .get(step.item)
-                    .is_some_and(|item| item.source.is_none()),
-                _ => false,
-            })
-            .map(|step| step.action.slug())
-            .collect();
-        slugs.sort();
-        slugs.dedup();
-        slugs
     }
 
     /// Whether any step changes the site (a plan without one needs no

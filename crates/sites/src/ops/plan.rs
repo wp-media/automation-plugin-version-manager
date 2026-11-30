@@ -4,19 +4,25 @@
 //! Per site and plugin, the observed status picks the steps (plan §6.3's
 //! table and §6.7's `--if-installed` table); then, in order:
 //!
-//! 1. request-level conflicts: two sources of one slug, siblings activated
-//!    together without `--keep-siblings` (`variant_conflict`);
-//! 2. site gates: multisite (`multisite_unsupported`), `--network` on a
-//!    single site, `DISALLOW_FILE_MODS` (`file_mods_disallowed`);
-//! 3. family rules: switch an active conflicting sibling off first (unless
-//!    `--keep-siblings`), notes on shared data and replaced variants;
-//! 4. order (`ops/order.rs`): deactivations, removals, installs,
+//! 1. two sources of one slug (`variant_conflict`);
+//! 2. site gates: `--network` on a single site (every item, `invalid_input`),
+//!    multisite (`multisite_unsupported`), `DISALLOW_FILE_MODS`
+//!    (`file_mods_disallowed`);
+//! 3. siblings that conflict when active, activated in one request without
+//!    `--keep-siblings`, at least one on request (`variant_conflict`);
+//! 4. family rules: a requested activation switches an active conflicting
+//!    sibling off (unless `--keep-siblings`): in pass 1, or for an install
+//!    right before its activation (plan §6.7); notes on shared data and
+//!    replaced variants;
+//! 5. order (`ops/order.rs`): deactivations, removals, installs,
 //!    activations in dependency order (a cycle blocks its plugins), with
 //!    pass-2 steps guarded by the family's pass-1 steps.
 //!
 //! What a plugin looks like on a site is never guessed: a lookup that is
 //! not a unique regular plugin ([`Lookup`]) blocks it as `undetermined`, a
-//! must-use plugin or drop-in as `unmanaged_plugin`.
+//! must-use plugin or drop-in as `unmanaged_plugin`, and a switch whose
+//! sibling's state is undetermined blocks its item. Missing reads are
+//! [`SitePlan::pending_reads`]: the caller reads them and plans again.
 //!
 //! A [`BatchPlan<Unbound>`] may wait for builds (plan D18); only
 //! [`BatchPlan::bind`] makes the [`BatchPlan<Bound>`] that can be applied:
@@ -48,9 +54,9 @@ use std::marker::PhantomData;
 
 use super::model::{
     Action, Activation, BlockReason, Cause, Disposition, IfInstalled, Installed, Now,
-    OperationKind, OperationRequest, OwnCheck, PackageSource, Phase, PlanFacts, PlanItem, PlanNote,
-    PlanOptions, PlanWarning, PluginSelection, SiteInput, SitePlan, SkipReason, Step, Undetermined,
-    VariantConflict, Verify,
+    OperationKind, OperationRequest, OwnCheck, PackageSource, PendingReads, Phase, PlanFacts,
+    PlanItem, PlanNote, PlanOptions, PlanWarning, PluginSelection, SiteInput, SitePlan, SkipReason,
+    Step, Undetermined, VariantConflict, Verify,
 };
 use super::order::{self, DepInfo};
 use super::{variants, version};
@@ -158,6 +164,12 @@ impl<S> BatchPlan<S> {
     pub fn mutates(&self) -> bool {
         self.sites.iter().any(SitePlan::mutates)
     }
+
+    /// Whether every site's plan has all it needs
+    /// ([`SitePlan::pending_reads`] empty); only a complete plan binds.
+    pub fn is_complete(&self) -> bool {
+        self.sites.iter().all(|site| site.pending_reads.is_empty())
+    }
 }
 
 impl BatchPlan<Unbound> {
@@ -180,10 +192,15 @@ impl BatchPlan<Unbound> {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidInput`] naming every package that matches no pending
-    /// source or has another variant, and every source left without one.
+    /// [`Error::InvalidInput`] naming every site with pending reads (the
+    /// plan is not complete: read them and plan again), every package that
+    /// matches no pending source of its slug and variant, and every source
+    /// left without one.
     pub fn bind(mut self, built: Vec<PluginPackage>) -> Result<BatchPlan<Bound>> {
-        let problems = fill_sources(&mut self.sources, built);
+        let mut problems = incomplete_sites(&self.sites);
+        if problems.is_empty() {
+            problems = fill_sources(&mut self.sources, built);
+        }
         if !problems.is_empty() {
             return Err(Error::InvalidInput {
                 subject: "built packages".into(),
@@ -192,7 +209,7 @@ impl BatchPlan<Unbound> {
         }
         let mut sites = Vec::with_capacity(self.drafts.len());
         for draft in &mut self.drafts {
-            refresh_source_deps(draft, &self.sources);
+            refresh_sources(draft, &self.sources);
             sites.push(finish(draft, &self.sources, &self.hints));
         }
         Ok(BatchPlan {
@@ -333,8 +350,9 @@ enum Verb {
 
 impl Op {
     /// Whether an activation of a conflicting sibling keeps the others
-    /// active: `Some(keep_siblings)` for verbs that activate on request,
-    /// `None` for those that only restore an earlier activation.
+    /// active: `Some(keep_siblings)` for verbs that may activate on request
+    /// (`reset --activate` has no `--keep-siblings`: it switches), `None`
+    /// for those that never activate on request.
     fn keep_siblings(&self) -> Option<bool> {
         match self {
             Self::Install(install) => install.activate.map(|a| a.keep_siblings),
@@ -342,7 +360,23 @@ impl Op {
                 verb: Verb::Activate { activation, .. },
                 ..
             } => Some(activation.keep_siblings),
+            Self::Lifecycle {
+                verb: Verb::Reset { reactivate: true },
+                ..
+            } => Some(false),
             Self::Lifecycle { .. } => None,
+        }
+    }
+
+    /// Whether the request asks for network activation (`--network`).
+    fn network(&self) -> bool {
+        match self {
+            Self::Install(install) => install.activate.is_some_and(|a| a.network),
+            Self::Lifecycle {
+                verb: Verb::Activate { activation, .. },
+                ..
+            } => activation.network,
+            Self::Lifecycle { .. } => false,
         }
     }
 }
@@ -378,6 +412,8 @@ struct SiteDraft {
     deps: BTreeMap<Slug, DepInfo>,
     /// The dependency slugs of the site's active plugins.
     active_provides: BTreeSet<Slug>,
+    /// What the plan still needs to read.
+    pending_reads: PendingReads,
 }
 
 /// One item while it is planned.
@@ -396,9 +432,18 @@ impl ItemDraft {
     ///
     /// * `reason` - Why
     fn block(&mut self, reason: BlockReason) {
-        if matches!(self.item.disposition, Disposition::Blocked(_)) {
-            return;
+        if !matches!(self.item.disposition, Disposition::Blocked(_)) {
+            self.block_over(reason);
         }
+    }
+
+    /// Block the item for `reason`, replacing any earlier disposition (an
+    /// input error outranks what the site reports).
+    ///
+    /// # Arguments
+    ///
+    /// * `reason` - Why
+    fn block_over(&mut self, reason: BlockReason) {
         self.item.disposition = Disposition::Blocked(reason);
         self.steps.clear();
         self.item
@@ -417,6 +462,41 @@ impl ItemDraft {
             Action::Activate { slug, cause, .. } => Some((slug, cause)),
             _ => None,
         })
+    }
+
+    /// Switch `sibling` off for this item's activation (plan §6.9): an
+    /// install's switch runs right before the activation, after the
+    /// install, its check and its ownership step (plan §6.7), so a failed
+    /// install leaves the sibling active; any other item's runs in pass 1.
+    ///
+    /// # Arguments
+    ///
+    /// * `sibling` - The active sibling
+    /// * `scope` - Where it is active
+    fn add_switch(&mut self, sibling: Slug, scope: ActivationScope) {
+        let (_, action, verify) = deactivate(&sibling, scope, DeactivateMode::Load, Cause::Switch);
+        let activation = self
+            .steps
+            .iter()
+            .position(|(_, action, _)| matches!(action, Action::Activate { .. }));
+        match (self.item.source, activation) {
+            (Some(_), Some(at)) => self.steps.insert(at, (Phase::Activate, action, verify)),
+            _ => self.steps.insert(0, (Phase::Deactivate, action, verify)),
+        }
+        self.item.notes.push(PlanNote::Switch { sibling });
+    }
+
+    /// Whether it is blocked because a must-use plugin or drop-in may hide
+    /// it or the sibling it would switch off.
+    fn is_shadowed(&self) -> bool {
+        let Disposition::Blocked(BlockReason::Undetermined(why)) = &self.item.disposition else {
+            return false;
+        };
+        match why {
+            Undetermined::Shadowed => true,
+            Undetermined::Sibling { why, .. } => **why == Undetermined::Shadowed,
+            _ => false,
+        }
     }
 }
 
@@ -619,10 +699,12 @@ fn draft_site(batch: &Batch<'_>, input: &SiteInput) -> SiteDraft {
             (items, warnings)
         }
     };
-    block_conflicts(batch, &mut items);
+    block_source_conflicts(batch, &mut items);
     apply_gates(batch, &input.facts, &mut items);
+    block_sibling_conflicts(batch, &mut items);
     add_switches(batch, input, &mut items);
     add_shared_data_notes(batch, input, &mut items);
+    let regular = input.regular.is_none() && items.iter().any(ItemDraft::is_shadowed);
     let steps: Vec<Step> = items
         .iter()
         .enumerate()
@@ -633,6 +715,10 @@ fn draft_site(batch: &Batch<'_>, input: &SiteInput) -> SiteDraft {
         })
         .collect();
     let deps = dependencies(batch.sources, input, &items, &steps);
+    let pending_reads = PendingReads {
+        requires: missing_requires(input, &items, &steps),
+        regular,
+    };
     SiteDraft {
         site: input.site.clone(),
         items: items.into_iter().map(|draft| draft.item).collect(),
@@ -641,7 +727,32 @@ fn draft_site(batch: &Batch<'_>, input: &SiteInput) -> SiteDraft {
         facts: input.facts.clone(),
         deps,
         active_provides: active_provides(&input.plugins),
+        pending_reads,
     }
+}
+
+/// The installed plugins whose `Requires Plugins` orders the steps (those
+/// activated, and those deactivated in pass 1) and that the site's input
+/// lacks; a package's come from its headers.
+///
+/// # Arguments
+///
+/// * `input` - What the site reports
+/// * `items` - The site's items
+/// * `steps` - The site's steps
+fn missing_requires(input: &SiteInput, items: &[ItemDraft], steps: &[Step]) -> Vec<Slug> {
+    let installs = |item: usize| items.get(item).is_some_and(|i| i.item.source.is_some());
+    let slugs: BTreeSet<&Slug> = steps
+        .iter()
+        .filter(|step| match &step.action {
+            Action::Deactivate { .. } => step.phase == Phase::Deactivate,
+            Action::Activate { .. } => !installs(step.item),
+            _ => false,
+        })
+        .map(|step| step.action.slug())
+        .filter(|slug| !input.requires.contains_key(*slug))
+        .collect();
+    slugs.into_iter().cloned().collect()
 }
 
 /// The plugins a lifecycle selection names on a site, and what the user
@@ -953,8 +1064,9 @@ fn installed_lifecycle(verb: Verb, slug: &Slug, active: Option<ActivationScope>)
 }
 
 /// The steps of a reset: pass 1 if active, `uninstall --skip-delete`, and
-/// with `--activate` an activation in the scope it had (site when it was
-/// inactive). The activation never switches a sibling: it restores.
+/// with `--activate` an activation: in the scope it had, restoring it (no
+/// switch) when it was active; else a site activation on request (it may
+/// switch a sibling off, plan §6.9).
 ///
 /// # Arguments
 ///
@@ -976,8 +1088,11 @@ fn reset(
         Verify::Inactive,
     ));
     if reactivate {
-        let scope = active.unwrap_or(ActivationScope::Site);
-        steps.extend(activate(slug, scope, Cause::Restore, true));
+        let (scope, cause) = match active {
+            Some(scope) => (scope, Cause::Restore),
+            None => (ActivationScope::Site, Cause::Requested),
+        };
+        steps.extend(activate(slug, scope, cause, true));
     }
     steps
 }
@@ -1044,6 +1159,7 @@ fn install_item(
             installed.variant.as_ref(),
             installed.version.as_deref(),
             source.variant(),
+            package_version(source),
         );
         item.item.notes.extend(note);
     }
@@ -1242,25 +1358,45 @@ fn own(slug: &Slug, check: OwnCheck, repair: bool, phase: Phase) -> (Phase, Acti
     (phase, action, Verify::Owned)
 }
 
-/// Block the request-level conflicts: sources of one slug, and siblings
-/// that conflict when active activated together without
-/// `--keep-siblings`.
+/// Block the sources that install one slug together (`variant_conflict`).
 ///
 /// # Arguments
 ///
 /// * `batch` - The batch-wide inputs
 /// * `items` - The site's items
-fn block_conflicts(batch: &Batch<'_>, items: &mut [ItemDraft]) {
+fn block_source_conflicts(batch: &Batch<'_>, items: &mut [ItemDraft]) {
     for (index, conflict) in batch.source_conflicts {
         if let Some(item) = items.get_mut(*index) {
             item.block(BlockReason::VariantConflict(conflict.clone()));
         }
     }
+}
+
+/// Block siblings that conflict when active and would be activated in one
+/// request without `--keep-siblings` (plan §6.9), counting only items that
+/// still act; a lone requested activation gets the switch instead.
+///
+/// # Arguments
+///
+/// * `batch` - The batch-wide inputs
+/// * `items` - The site's items
+fn block_sibling_conflicts(batch: &Batch<'_>, items: &mut [ItemDraft]) {
     if batch.op.keep_siblings() != Some(false) {
         return;
     }
-    let targets: Vec<&Slug> = items.iter().map(|item| &item.item.slug).collect();
-    let conflicts = variants::sibling_conflicts(batch.hints, &targets);
+    let activating: Vec<variants::Activating<'_>> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.acts())
+        .filter_map(|(index, item)| {
+            item.activation().map(|(slug, cause)| variants::Activating {
+                item: index,
+                slug,
+                requested: *cause == Cause::Requested,
+            })
+        })
+        .collect();
+    let conflicts = variants::sibling_conflicts(batch.hints, &activating);
     for (index, conflict) in conflicts {
         if let Some(item) = items.get_mut(index) {
             item.block(BlockReason::VariantConflict(conflict));
@@ -1268,8 +1404,9 @@ fn block_conflicts(batch: &Batch<'_>, items: &mut [ItemDraft]) {
     }
 }
 
-/// Block items the site does not allow: any change on a multisite (until
-/// P10), `--network` on a single site, file changes under
+/// Block items the site does not allow: every item when `--network` is
+/// asked on a single site (an input error, whatever the item's state, plan
+/// §6.11); any change on a multisite (until P10); file changes under
 /// `DISALLOW_FILE_MODS` without `--allow-file-mods`.
 ///
 /// # Arguments
@@ -1278,25 +1415,18 @@ fn block_conflicts(batch: &Batch<'_>, items: &mut [ItemDraft]) {
 /// * `facts` - The site's facts
 /// * `items` - The site's items
 fn apply_gates(batch: &Batch<'_>, facts: &PlanFacts, items: &mut [ItemDraft]) {
+    if batch.op.network() && !facts.multisite {
+        for item in items.iter_mut() {
+            item.block_over(BlockReason::NetworkOnSingleSite);
+        }
+        return;
+    }
+    let file_mods = facts.disallow_file_mods && !batch.options.allow_file_mods;
     for item in items.iter_mut().filter(|item| item.acts()) {
-        let any = |test: &dyn Fn(&Action) -> bool| item.steps.iter().any(|(_, a, _)| test(a));
-        let network = any(&|a| {
-            matches!(
-                a,
-                Action::Activate {
-                    scope: ActivationScope::Network,
-                    ..
-                }
-            )
-        });
-        let reason = if facts.multisite && any(&Action::mutates) {
+        let any = |test: fn(&Action) -> bool| item.steps.iter().any(|(_, a, _)| test(a));
+        let reason = if facts.multisite && any(Action::mutates) {
             Some(BlockReason::MultisiteUnsupported)
-        } else if !facts.multisite && network {
-            Some(BlockReason::NetworkOnSingleSite)
-        } else if facts.disallow_file_mods
-            && !batch.options.allow_file_mods
-            && any(&Action::changes_files)
-        {
+        } else if file_mods && any(Action::changes_files) {
             Some(BlockReason::FileModsDisallowed)
         } else {
             None
@@ -1309,7 +1439,9 @@ fn apply_gates(batch: &Batch<'_>, facts: &PlanFacts, items: &mut [ItemDraft]) {
 
 /// Switch active conflicting siblings off before a requested activation
 /// (plan §6.9), or note that they stay active (`--keep-siblings`, or an
-/// activation that restores an earlier state).
+/// activation that restores an earlier state). A switch whose sibling's
+/// state cannot be told blocks its item (`undetermined`): it is never
+/// guessed.
 ///
 /// # Arguments
 ///
@@ -1319,29 +1451,60 @@ fn apply_gates(batch: &Batch<'_>, facts: &PlanFacts, items: &mut [ItemDraft]) {
 fn add_switches(batch: &Batch<'_>, input: &SiteInput, items: &mut [ItemDraft]) {
     let keep = batch.op.keep_siblings();
     for item in items.iter_mut().filter(|item| item.acts()) {
-        let Some((slug, cause)) = item.activation() else {
+        let Some((slug, requested)) = item
+            .activation()
+            .map(|(slug, cause)| (slug.clone(), *cause == Cause::Requested))
+        else {
             continue;
         };
-        let switch = *cause == Cause::Requested && keep == Some(false);
-        for sibling in variants::conflicting_siblings(batch.hints, slug) {
-            let Observation::Regular(row) = observe(input, &sibling) else {
-                continue;
-            };
-            let Some(scope) = ActivationScope::of(row.status()) else {
-                continue;
-            };
-            if switch {
-                item.steps.insert(
-                    0,
-                    deactivate(&sibling, scope, DeactivateMode::Load, Cause::Switch),
-                );
-                item.item.notes.push(PlanNote::Switch { sibling });
-            } else {
-                item.item
-                    .notes
-                    .push(PlanNote::SiblingStaysActive { sibling });
+        let switch = requested && keep == Some(false);
+        for sibling in variants::conflicting_siblings(batch.hints, &slug) {
+            match sibling_state(input, &sibling) {
+                SiblingState::Inactive => {}
+                SiblingState::Active(scope) if switch => item.add_switch(sibling, scope),
+                SiblingState::Active(_) => {
+                    let note = PlanNote::SiblingStaysActive { sibling };
+                    item.item.notes.push(note);
+                }
+                SiblingState::Undetermined(why) if switch => {
+                    let why = Box::new(why);
+                    item.block(BlockReason::Undetermined(Undetermined::Sibling {
+                        sibling,
+                        why,
+                    }));
+                    break;
+                }
+                // Nothing to switch: only the note is unknown.
+                SiblingState::Undetermined(_) => {}
             }
         }
+    }
+}
+
+/// Whether a sibling an activation may switch off is active.
+enum SiblingState {
+    /// Not installed, inactive, or not a regular plugin (nothing to switch).
+    Inactive,
+    /// Active in this scope.
+    Active(ActivationScope),
+    /// The site's report cannot tell.
+    Undetermined(Undetermined),
+}
+
+/// The state of `sibling` on the site.
+///
+/// # Arguments
+///
+/// * `input` - What the site reports
+/// * `sibling` - The sibling
+fn sibling_state(input: &SiteInput, sibling: &Slug) -> SiblingState {
+    match observe(input, sibling) {
+        Observation::Regular(row) => match ActivationScope::of(row.status()) {
+            Some(scope) => SiblingState::Active(scope),
+            None => SiblingState::Inactive,
+        },
+        Observation::Undetermined(why) => SiblingState::Undetermined(why),
+        Observation::Absent | Observation::Unmanaged(_) => SiblingState::Inactive,
     }
 }
 
@@ -1354,11 +1517,15 @@ fn add_switches(batch: &Batch<'_>, input: &SiteInput, items: &mut [ItemDraft]) {
 /// * `input` - What the site reports
 /// * `items` - The site's items
 fn add_shared_data_notes(batch: &Batch<'_>, input: &SiteInput, items: &mut [ItemDraft]) {
+    // Only pass-1 deactivations precede the removals; an install's switch
+    // runs after its own uninstall.
     let deactivated: BTreeSet<Slug> = items
         .iter()
         .filter(|item| item.acts())
         .flat_map(|item| item.steps.iter())
-        .filter(|(_, action, _)| matches!(action, Action::Deactivate { .. }))
+        .filter(|(phase, action, _)| {
+            *phase == Phase::Deactivate && matches!(action, Action::Deactivate { .. })
+        })
         .map(|(_, action, _)| action.slug().clone())
         .collect();
     for item in items.iter_mut().filter(|item| item.acts()) {
@@ -1492,6 +1659,7 @@ fn finish(draft: &SiteDraft, sources: &[PlannedSource], hints: &PluginHints) -> 
         items,
         steps: sequenced.steps,
         warnings,
+        pending_reads: draft.pending_reads.clone(),
     }
 }
 
@@ -1524,7 +1692,7 @@ fn requirement_warnings(
         if let Some(required) = headers
             .requires_php
             .as_deref()
-            .filter(|r| version::is_below(&facts.php_version, r))
+            .filter(|r| version::php_below(&facts.php_version, r))
         {
             warnings.push(PlanWarning::RequiresPhp {
                 slug: item.slug.clone(),
@@ -1535,7 +1703,7 @@ fn requirement_warnings(
         if let Some(required) = headers
             .requires_wp
             .as_deref()
-            .filter(|r| version::is_below(&facts.wp_version, r))
+            .filter(|r| version::wp_below(&facts.wp_version, r))
         {
             warnings.push(PlanWarning::RequiresWordPress {
                 slug: item.slug.clone(),
@@ -1547,25 +1715,32 @@ fn requirement_warnings(
     warnings
 }
 
-/// Activated plugins that require a plugin neither active on the site nor
-/// activated in this batch.
+/// Activated plugins that require a plugin that is neither active after the
+/// batch's deactivations (switches included) nor activated in it.
 ///
 /// # Arguments
 ///
 /// * `steps` - The ordered steps
 /// * `draft` - The site's draft
 fn dependency_warnings(steps: &[Step], draft: &SiteDraft) -> Vec<PlanWarning> {
-    let activated: Vec<&Slug> = steps
-        .iter()
-        .filter(|step| matches!(step.action, Action::Activate { .. }))
-        .map(|step| step.action.slug())
-        .collect();
-    let mut provided = draft.active_provides.clone();
-    provided.extend(
-        activated
+    let of_kind = |activate: bool| -> Vec<&Slug> {
+        steps
             .iter()
-            .filter_map(|slug| draft.deps.get(*slug).and_then(|d| d.provides.clone())),
-    );
+            .filter(|step| match step.action {
+                Action::Activate { .. } => activate,
+                Action::Deactivate { .. } => !activate,
+                _ => false,
+            })
+            .map(|step| step.action.slug())
+            .collect()
+    };
+    let (activated, deactivated) = (of_kind(true), of_kind(false));
+    let provides = |slug: &&Slug| draft.deps.get(*slug).and_then(|d| d.provides.clone());
+    let mut provided = draft.active_provides.clone();
+    for gone in deactivated.iter().filter_map(provides) {
+        provided.remove(&gone);
+    }
+    provided.extend(activated.iter().filter_map(provides));
     let mut warnings = Vec::new();
     for slug in activated {
         let requires = draft
@@ -1583,7 +1758,26 @@ fn dependency_warnings(steps: &[Step], draft: &SiteDraft) -> Vec<PlanWarning> {
     warnings
 }
 
-/// Give each pending build source its built package.
+/// The problems of a plan that is not complete: one per site with pending
+/// reads.
+///
+/// # Arguments
+///
+/// * `sites` - The plans
+fn incomplete_sites(sites: &[SitePlan]) -> Vec<Problem> {
+    sites
+        .iter()
+        .filter(|site| !site.pending_reads.is_empty())
+        .map(|site| {
+            let message = "the plan has pending reads: read them and plan again";
+            Problem::new(format!("site {}", quoted(&site.site)), message)
+        })
+        .collect()
+}
+
+/// Give each pending build source its built package: the first free one of
+/// the package's slug and declared variant (a package matching a source's
+/// slug only is reported as the wrong variant).
 ///
 /// # Arguments
 ///
@@ -1598,29 +1792,33 @@ fn fill_sources(sources: &mut [PlannedSource], built: Vec<PluginPackage>) -> Vec
     let mut fills: Vec<(usize, PluginPackage)> = Vec::new();
     for (index, package) in built.into_iter().enumerate() {
         let location = format!("packages[{index}]");
-        let waits_for = |slot: &usize| {
-            let free = !fills.iter().any(|(taken, _)| taken == slot);
-            free && sources
-                .get(*slot)
-                .is_some_and(|s| s.is_pending() && s.slug().as_str() == package.slug())
+        let free = |slot: usize| {
+            !fills.iter().any(|(taken, _)| *taken == slot)
+                && sources
+                    .get(slot)
+                    .is_some_and(|s| s.is_pending() && s.slug().as_str() == package.slug())
         };
-        let slot = (0..sources.len()).find(waits_for);
-        let Some(slot) = slot else {
-            let message = format!(
-                "{} matches no source waiting for a build",
-                quoted(package.slug())
-            );
-            problems.push(Problem::new(location, message));
-            continue;
+        let fits = |slot: &usize| {
+            free(*slot)
+                && sources
+                    .get(*slot)
+                    .is_some_and(|s| variant_mismatch(s, &package).is_none())
         };
-        if let Some(message) = sources
-            .get(slot)
-            .and_then(|source| variant_mismatch(source, &package))
-        {
-            problems.push(Problem::new(location, message));
+        if let Some(slot) = (0..sources.len()).find(fits) {
+            fills.push((slot, package));
             continue;
         }
-        fills.push((slot, package));
+        let message = (0..sources.len())
+            .find(|slot| free(*slot))
+            .and_then(|slot| sources.get(slot))
+            .and_then(|source| variant_mismatch(source, &package))
+            .unwrap_or_else(|| {
+                format!(
+                    "{} matches no source waiting for a build",
+                    quoted(package.slug())
+                )
+            });
+        problems.push(Problem::new(location, message));
     }
     for (index, source) in sources.iter().enumerate() {
         if source.is_pending() && !fills.iter().any(|(slot, _)| *slot == index) {
@@ -1657,19 +1855,36 @@ fn variant_mismatch(source: &PlannedSource, package: &PluginPackage) -> Option<S
     }
 }
 
-/// Update a draft's dependency info for the sources bound since it was
-/// made (a package's `Requires Plugins`).
+/// Update a draft for the sources bound since it was made: each package's
+/// `Requires Plugins`, and the version a replaced variant becomes.
 ///
 /// # Arguments
 ///
 /// * `draft` - The site's draft
 /// * `sources` - The batch's sources, bound
-fn refresh_source_deps(draft: &mut SiteDraft, sources: &[PlannedSource]) {
-    for item in &draft.items {
-        if let Some(source) = item.source.and_then(|index| sources.get(index)) {
-            draft.deps.insert(item.slug.clone(), source_deps(source));
+fn refresh_sources(draft: &mut SiteDraft, sources: &[PlannedSource]) {
+    for item in &mut draft.items {
+        let Some(source) = item.source.and_then(|index| sources.get(index)) else {
+            continue;
+        };
+        draft.deps.insert(item.slug.clone(), source_deps(source));
+        for note in &mut item.notes {
+            if let PlanNote::VariantReplaced { to_version, .. } = note {
+                *to_version = package_version(source).map(str::to_string);
+            }
         }
     }
+}
+
+/// A source's package version (`Version` header), once known.
+///
+/// # Arguments
+///
+/// * `source` - The source
+fn package_version(source: &PlannedSource) -> Option<&str> {
+    source
+        .package()
+        .and_then(|package| package.headers().version.as_deref())
 }
 
 #[cfg(test)]
