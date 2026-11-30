@@ -6,7 +6,9 @@
 //!
 //! 1. its item already ended → skipped;
 //! 2. a guard (a family member's pass-1 deactivation) did not end done →
-//!    the item is `blocked` (plan §6.3 failure propagation);
+//!    the item is `blocked` with the guard's code, even when its own
+//!    earlier steps ran (plan §6.3 failure propagation: its remaining
+//!    steps were not attempted, and none of them failed);
 //! 3. its precondition ([`expect_before`]) against the last read → else
 //!    `state_drifted` (the read that verified step *i* is step *i+1*'s
 //!    precondition);
@@ -616,14 +618,18 @@ impl<'a, 't> Executor<'a, 't> {
         files_changed: &mut bool,
         started: bool,
     ) -> (Verdict, bool) {
-        let stop = |code, message| {
+        let end = |outcome, code, message| {
             (
-                Verdict::Ended(Box::new(Ending::new(stop_outcome(started), code, message))),
+                Verdict::Ended(Box::new(Ending::new(outcome, code, message))),
                 false,
             )
         };
+        let stop = |code, message| end(stop_outcome(started), code, message);
+        let blocked = |code, message| end(Outcome::Blocked, code, message);
         if let Some((code, message)) = guard_block(step, self.plan, ends) {
-            return stop(code, message);
+            // Not attempted, whatever the item's earlier steps did: its
+            // remaining steps never ran, and none of them failed.
+            return blocked(code, message);
         }
         let slug = step.action.slug();
         let observed = match self.observe(snapshot, slug).await {
