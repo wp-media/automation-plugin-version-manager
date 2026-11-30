@@ -32,12 +32,15 @@
 //! an activation that then fails stays off; the item's report names it
 //! ([`ItemReport::switched_off`]).
 //!
-//! Not run by this build yet: the ownership step (P6.3: reported as
-//! [`ItemWarning::OwnershipNotChecked`]) and installs (P8.2: items with an
-//! install step are `blocked` before anything runs).
+//! Not run by this build yet: ownership checks (P6.3: one inside a
+//! removal is reported as [`ItemWarning::OwnershipNotChecked`]; an item
+//! that is nothing but checks, `apvm wp ownership`, is `blocked`) and
+//! installs (P8.2: `blocked`). [`SiteManager::plan`](crate::SiteManager::plan)
+//! blocks both at plan time; the executor blocks them again before
+//! anything runs ([`Unavailable`]).
 
 use crate::error::{Code, Error};
-use crate::ops::model::{Action, Cause, Disposition, PlanItem, SitePlan, Step};
+use crate::ops::model::{Action, Cause, Disposition, PlanItem, SitePlan, Step, Unavailable};
 use crate::ops::plan::PlannedSource;
 use crate::ops::report::{ItemReport, ItemWarning, Outcome, SiteError, SiteReport, StepFailure};
 use crate::ops::runner::Retries;
@@ -608,7 +611,7 @@ impl<'a, 't> Executor<'a, 't> {
     /// Run every step and report each item.
     pub(crate) async fn run(&self) -> SiteReport {
         let mut items: Vec<ItemRun> = self.plan.items.iter().map(|_| ItemRun::default()).collect();
-        self.block_installs(&mut items);
+        self.block_unavailable(&mut items);
         let mut ends: Vec<Option<StepEnd>> = vec![None; self.plan.steps.len()];
         let mut snapshot: Option<Snapshot> = None;
         let mut files_changed = false;
@@ -655,19 +658,23 @@ impl<'a, 't> Executor<'a, 't> {
         }
     }
 
-    /// Items with an install step: `blocked` before anything runs (installs
-    /// come with P8.2's staging).
+    /// Items that need a step this build cannot run ([`Unavailable::of`]:
+    /// an install, or nothing but ownership checks): `blocked` before
+    /// anything runs. [`SiteManager::plan`](crate::SiteManager::plan)
+    /// blocks them already; this keeps a plan from elsewhere (the pure
+    /// planner) from running them.
     ///
     /// # Arguments
     ///
     /// * `items` - The items' runs
-    fn block_installs(&self, items: &mut [ItemRun]) {
-        for step in &self.plan.steps {
-            if let (Action::Install { .. }, Some(item)) = (&step.action, items.get_mut(step.item)) {
+    fn block_unavailable(&self, items: &mut [ItemRun]) {
+        for (index, item) in items.iter_mut().enumerate() {
+            let actions = self.plan.steps.iter().filter(|step| step.item == index);
+            if let Some(what) = Unavailable::of(actions.map(|step| &step.action)) {
                 item.ending = Some(Ending::new(
                     Outcome::Blocked,
                     Code::InvalidInput,
-                    "installing packages is not available in this build".into(),
+                    what.to_string(),
                 ));
             }
         }
@@ -765,11 +772,9 @@ impl<'a, 't> Executor<'a, 't> {
                 *snapshot = None;
                 (boot_verdict(index, self.boot().await), true)
             }
+            // Only inside a removal: a lone check is blocked up front.
             Action::Own { .. } => (Verdict::Done(vec![ItemWarning::OwnershipNotChecked]), false),
-            Action::Install { .. } => stop(
-                Code::InvalidInput,
-                "installing packages is not available in this build".into(),
-            ),
+            Action::Install { .. } => stop(Code::InvalidInput, Unavailable::Install.to_string()),
             action => match self
                 .mutate(index, step, action, snapshot, files_changed)
                 .await

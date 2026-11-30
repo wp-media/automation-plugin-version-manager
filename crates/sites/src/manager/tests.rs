@@ -277,6 +277,39 @@ async fn sites_without_steps_are_not_contacted_at_apply() {
 }
 
 #[tokio::test]
+async fn a_dry_run_shows_what_this_build_cannot_run_as_blocked() {
+    let one = Arc::new(FakeSite::new(&[("akismet", "active")], probes(1)));
+    let sites = manager(&[("one", &one)]);
+    let check = OperationRequest::Ownership {
+        plugins: named(&["akismet"]),
+        fix: false,
+    };
+    let batch = sites
+        .plan(check, PlanOptions::default(), &all(), &NullReporter)
+        .await
+        .unwrap();
+    let site = &batch.sites()[0];
+    assert_eq!(
+        site.items[0].disposition,
+        crate::ops::model::Disposition::Blocked(crate::ops::model::BlockReason::Unavailable(
+            crate::ops::model::Unavailable::OwnershipCheck
+        ))
+    );
+    assert!(site.steps.is_empty());
+    // Applying it contacts nobody and reports it blocked: not ok.
+    let before = one.ops();
+    let report = sites
+        .apply(batch.bind(Vec::new()).unwrap(), &NullReporter)
+        .await;
+    assert_eq!(
+        result(&report.sites[0], "akismet"),
+        (Outcome::Blocked, Some(Code::InvalidInput))
+    );
+    assert!(!report.ok());
+    assert_eq!(one.ops(), before);
+}
+
+#[tokio::test]
 async fn bad_targets_and_requests_are_errors() {
     let one = Arc::new(FakeSite::new(&[], Vec::new()));
     let sites = manager(&[("one", &one)]);

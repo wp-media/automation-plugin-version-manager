@@ -194,6 +194,9 @@ impl SiteManager {
     ///
     /// The plan of every site that passed, complete
     /// ([`BatchPlan::is_complete`]); the others in [`BatchPlan::failed`].
+    /// Items that need a step this build cannot run yet (installs, a
+    /// lone ownership check) are blocked
+    /// ([`BlockReason::Unavailable`](crate::ops::model::BlockReason::Unavailable)).
     ///
     /// # Errors
     ///
@@ -225,7 +228,9 @@ impl SiteManager {
         let batch = self
             .plan_until_complete(request, options, &mut open, &mut failed, reporter)
             .await?;
-        Ok(batch.with_failed(in_target_order(failed, &resolved.sites)))
+        Ok(batch
+            .block_unavailable()
+            .with_failed(in_target_order(failed, &resolved.sites)))
     }
 
     /// Apply a bound plan (plan §4.4 Applying → Reported): every site with

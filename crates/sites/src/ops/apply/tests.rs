@@ -1262,6 +1262,31 @@ async fn without_a_wordpress_user_lifecycle_items_are_blocked_and_nothing_runs()
 }
 
 #[tokio::test]
+async fn a_lone_ownership_check_is_blocked_never_reported_done() {
+    // The pure planner plans it (`SiteManager::plan` would block it): the
+    // executor still runs nothing and never says it checked.
+    let check = OperationRequest::Ownership {
+        plugins: named(&["akismet"]),
+        fix: true,
+    };
+    let rows = [("akismet", "active")];
+    let (report, fake, _) = apply_with(check, &rows, |_| {}).await;
+    let akismet = item(&report, "akismet");
+    assert_eq!(
+        (akismet.outcome, akismet.code),
+        (Outcome::Blocked, Some(Code::InvalidInput))
+    );
+    let message = akismet.message.as_deref().unwrap();
+    assert!(
+        message.contains("ownership checks are not available"),
+        "{message}"
+    );
+    assert!(akismet.warnings.is_empty());
+    assert!(fake.ops().is_empty(), "nothing ran");
+    assert!(!report.ok(), "not a success");
+}
+
+#[tokio::test]
 async fn plan_facts_tell_a_missing_user_from_an_opted_out_site() {
     assert!(!PlanFacts::of(&probed(None).await).wp_user_missing);
     assert!(PlanFacts::of(&probed(Some(NO_USER)).await).wp_user_missing);
