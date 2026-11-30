@@ -242,9 +242,10 @@ impl Sent {
 ///
 /// - the expected state → done (with a warning for a complaint or a lost
 ///   connection; in flight after a lost one: the site's later steps
-///   stop), unless the re-read cannot confirm the step (`before ==
-///   expect`, a reset): then a lost command is `unknown` and a complaint
-///   (non-zero exit, `Error:` lines) `failed` (`wp_command_failed`);
+///   stop), unless the re-read cannot confirm the step (what it shows
+///   also satisfies the precondition: a reset, a replace over the same
+///   state): then a lost command is `unknown` and a complaint (non-zero
+///   exit, `Error:` lines) `failed` (`wp_command_failed`);
 /// - another state after a command that ran to its end → `failed`
 ///   (`wp_command_failed` for a non-zero exit, else
 ///   `verification_failed`);
@@ -271,7 +272,10 @@ pub(crate) fn decide(
 ) -> Verdict {
     let observed = match reread {
         Ok(observed) if expect.holds(&observed) => {
-            return reached(step, sent, observed, before != expect);
+            // Compare what was seen, not the predicates: a state that
+            // still satisfies the precondition proves nothing ran.
+            let confirms = !before.holds(&observed);
+            return reached(step, sent, observed, confirms);
         }
         Ok(observed) => observed,
         Err(read) => {
@@ -312,8 +316,8 @@ pub(crate) fn decide(
 /// * `step` - The step's index
 /// * `sent` - What the command did
 /// * `observed` - What the re-read showed
-/// * `confirms` - Whether that state shows the step ran (it differs from
-///   the step's precondition)
+/// * `confirms` - Whether that state shows the step ran (it does not
+///   satisfy the step's precondition)
 fn reached(step: usize, sent: Sent, observed: Observed, confirms: bool) -> Verdict {
     if !confirms {
         let complained = match &sent {
