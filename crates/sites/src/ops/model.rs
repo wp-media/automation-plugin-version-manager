@@ -650,8 +650,11 @@ pub enum Cause {
     /// The plugin is the item's target (or pass 1 of its removal).
     Requested,
     /// An active sibling is switched off for the item's activation: in pass
-    /// 1, or for an install right before its activation (plan §6.7), so a
-    /// failed install leaves the sibling active.
+    /// 1 when the activation is the item's first step, else right before
+    /// it (plan §6.3), so a failed install or removal leaves the sibling
+    /// active and its shared data kept. A failed activation or boot check
+    /// after a done switch leaves the sibling off: there is no rollback
+    /// (plan §6.9).
     Switch,
     /// Pass 1 of a reinstall.
     Reinstall,
@@ -807,7 +810,8 @@ pub enum Phase {
     /// Installs and their ownership checks.
     Install,
     /// Activations in `Requires Plugins` order, each with its health check;
-    /// an install's switch runs right before its activation.
+    /// a switch runs right before its activation when that is not its
+    /// item's first step.
     Activate,
     /// `apvm wp ownership`.
     Ownership,

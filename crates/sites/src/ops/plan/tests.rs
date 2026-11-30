@@ -1903,28 +1903,84 @@ fn reset_activate_of_an_inactive_plugin_switches_an_active_sibling() {
         reset_req(named(&["backwpup-pro"]), true),
         family_site(Some("active"), Some("inactive")),
     );
+    // The switch runs right before the activation, after the reset: free
+    // is still active while pro's uninstall routine runs, so the shared
+    // data is kept exactly as a plain `reset` keeps it, and a failed reset
+    // leaves free active.
     assert_eq!(
         steps(&plan),
         [
-            "deactivate backwpup (switch)",
             "reset backwpup-pro",
+            "deactivate backwpup (switch)",
             "activate backwpup-pro",
             "boots backwpup-pro"
         ]
     );
-    assert_eq!(plan.steps[0].phase, Phase::Deactivate, "a removal: pass 1");
-    // Free is off during the reset, so the shared data goes too.
+    assert_eq!(plan.steps[1].phase, Phase::Activate, "not in pass 1");
+    assert!(plan.steps.iter().all(|s| s.guards.is_empty()));
     assert_eq!(
         item(&plan, "backwpup-pro").notes,
         [
             PlanNote::Switch {
                 sibling: slug("backwpup")
             },
-            PlanNote::SharedDataRemoved {
+            PlanNote::SharedDataKept {
                 sibling: slug("backwpup")
             }
         ]
     );
+    // The same notes as a plain reset's, plus the switch.
+    let plain = plan_on(
+        reset_req(named(&["backwpup-pro"]), false),
+        family_site(Some("active"), Some("inactive")),
+    );
+    assert_eq!(
+        item(&plain, "backwpup-pro").notes,
+        [PlanNote::SharedDataKept {
+            sibling: slug("backwpup")
+        }]
+    );
+}
+
+#[test]
+fn only_an_activation_that_is_its_items_first_step_switches_in_pass_one() {
+    // `activate`: the activation is the item's first step, so the switch
+    // is pass 1 (ordered with every other deactivation).
+    let plan = plan_on(
+        activate_req(named(&["backwpup-pro"]), false),
+        family_site(Some("active"), Some("inactive")),
+    );
+    assert_eq!(plan.steps[0].phase, Phase::Deactivate);
+    // Every other item with an activation switches right before it.
+    let fresh = install_req(
+        vec![bwu("backwpup-pro", "pro-en")],
+        IfInstalled::Fail,
+        activation(false, false),
+    );
+    let reinstall = install_req(
+        vec![bwu("backwpup-pro", "pro-en")],
+        IfInstalled::Reinstall,
+        activation(false, false),
+    );
+    let cases = [
+        (fresh, family_site(Some("active"), None)),
+        (reinstall, family_site(Some("active"), Some("inactive"))),
+        (
+            reset_req(named(&["backwpup-pro"]), true),
+            family_site(Some("active"), Some("inactive")),
+        ),
+    ];
+    for (request, input) in cases {
+        let plan = plan_on(request, input);
+        let rendered = steps(&plan);
+        let at = rendered
+            .iter()
+            .position(|s| s == "deactivate backwpup (switch)")
+            .expect("a switch");
+        assert!(at > 0, "{rendered:?}");
+        assert_eq!(rendered[at + 1], "activate backwpup-pro", "{rendered:?}");
+        assert_eq!(plan.steps[at].phase, Phase::Activate, "{rendered:?}");
+    }
 }
 
 #[test]

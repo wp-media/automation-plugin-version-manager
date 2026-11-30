@@ -11,8 +11,9 @@
 //! 3. siblings that conflict when active, activated in one request without
 //!    `--keep-siblings`, at least one on request (`variant_conflict`);
 //! 4. family rules: a requested activation switches an active conflicting
-//!    sibling off (unless `--keep-siblings`): in pass 1, or for an install
-//!    right before its activation (plan §6.7); notes on shared data and
+//!    sibling off (unless `--keep-siblings`): in pass 1 when the
+//!    activation is the item's first step, else right before it (install,
+//!    reinstall, `reset --activate`: plan §6.3); notes on shared data and
 //!    replaced variants;
 //! 5. order (`ops/order.rs`): deactivations, removals, installs,
 //!    activations in dependency order (a cycle blocks its plugins), with
@@ -470,10 +471,13 @@ impl ItemDraft {
         })
     }
 
-    /// Switch `sibling` off for this item's activation (plan §6.9): an
-    /// install's switch runs right before the activation, after the
-    /// install, its check and its ownership step (plan §6.7), so a failed
-    /// install leaves the sibling active; any other item's runs in pass 1.
+    /// Switch `sibling` off for this item's activation (plan §6.3, §6.9).
+    /// When the activation is not the item's first step (install,
+    /// reinstall, `reset --activate`), the switch runs right before it, in
+    /// [`Phase::Activate`]: a failed earlier step leaves the sibling
+    /// active, and a sibling sharing data stays loaded while the item's
+    /// own uninstall routine runs (it keeps the data, as without
+    /// `--activate`). A plain activation's switch runs in pass 1.
     ///
     /// # Arguments
     ///
@@ -485,8 +489,8 @@ impl ItemDraft {
             .steps
             .iter()
             .position(|(_, action, _)| matches!(action, Action::Activate { .. }));
-        match (self.item.source, activation) {
-            (Some(_), Some(at)) => self.steps.insert(at, (Phase::Activate, action, verify)),
+        match activation {
+            Some(at) if at > 0 => self.steps.insert(at, (Phase::Activate, action, verify)),
             _ => self.steps.insert(0, (Phase::Deactivate, action, verify)),
         }
         self.item.notes.push(PlanNote::Switch { sibling });
@@ -1540,8 +1544,8 @@ fn sibling_state(input: &SiteInput, sibling: &Slug) -> SiblingState {
 /// * `input` - What the site reports
 /// * `items` - The site's items
 fn add_shared_data_notes(batch: &Batch<'_>, input: &SiteInput, items: &mut [ItemDraft]) {
-    // Only pass-1 deactivations precede the removals; an install's switch
-    // runs after its own uninstall.
+    // Only pass-1 deactivations precede the removals; a switch of an item
+    // that removes (reinstall, reset) runs after its own removal.
     let deactivated: BTreeSet<Slug> = items
         .iter()
         .filter(|item| item.acts())
