@@ -167,8 +167,21 @@ pub struct ItemReport {
     /// Active siblings this item switched off that stay off because the
     /// item did not end done (plan §6.9: no rollback after a switch).
     pub switched_off: Vec<Slug>,
+    /// The item's command steps that ran and were verified, in order
+    /// (whatever the item's outcome: what a stopped item already changed).
+    pub steps_done: Vec<StepDone>,
     /// What else the user should know.
     pub warnings: Vec<ItemWarning>,
+}
+
+/// A command step that ran and was verified.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StepDone {
+    /// Its index in the site's plan ([`SitePlan::steps`](crate::ops::model::SitePlan::steps)).
+    pub step: usize,
+    /// What ran, for people (`wp plugin deactivate akismet`).
+    pub command: String,
 }
 
 impl ItemReport {
@@ -186,6 +199,7 @@ impl ItemReport {
             message: None,
             failure: None,
             switched_off: Vec::new(),
+            steps_done: Vec::new(),
             warnings: Vec::new(),
         }
     }
