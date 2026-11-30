@@ -1675,6 +1675,28 @@ fn each_site_gets_its_own_plan() {
     assert_eq!(plans[2].steps_of(0).count(), 2);
 }
 
+#[test]
+fn dropping_a_site_whose_read_failed_leaves_the_other_plans_unchanged() {
+    // Both sites ask for `a`'s `Requires Plugins`; "y" gets it, "x" fails
+    // it, so the caller drops "x" and plans the rest again (PendingReads).
+    let failing = SiteInput::new("x", facts(), list(&[("a/a.php", "inactive")]));
+    let mut other = SiteInput::new("y", facts(), list(&[("a/a.php", "inactive")]));
+    other.requires.insert(slug("a"), Vec::new());
+    let request = || activate_req(named(&["a"]), false);
+    let all = plan(
+        request(),
+        PlanOptions::default(),
+        &hints(),
+        &[failing, other.clone()],
+    )
+    .unwrap();
+    assert_eq!(all.sites()[0].pending_reads.requires, [slug("a")]);
+    assert!(!all.is_complete(), "x waits for its read");
+    let rest = plan(request(), PlanOptions::default(), &hints(), &[other]).unwrap();
+    assert_eq!(rest.sites(), &all.sites()[1..]);
+    assert!(rest.is_complete());
+}
+
 // ---- typestate and bind ----
 
 #[test]
