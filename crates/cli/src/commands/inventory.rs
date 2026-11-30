@@ -5,7 +5,8 @@
 //!   plan §4.5, a human rendering (one problem per line, plus a remedy) and
 //!   a `--json` rendering.
 //! - [`name_flags`]: rewrites the locations of a refused record (`ssh.port`)
-//!   into the flags the user typed (`--port`).
+//!   into the flags the user typed (`--port`); [`name_target_flags`] does
+//!   the same for a target selection (`sites[1]` → `--site`).
 //! - [`Console`]: where a command's output, warnings and confirmation
 //!   prompts go; injected so whole commands run in unit tests.
 //! - [`load`], [`confirm_change`], [`json_document`] and [`table`]: reading the
@@ -312,13 +313,75 @@ pub type FlagMap = [(&'static str, &'static str)];
 /// * `error` - What the library returned
 /// * `flags` - The command's flag of each field
 pub fn name_flags(error: Error, flags: &FlagMap) -> Failure {
+    rename_locations(error, |location| flag_location(location, flags))
+}
+
+/// The flag of each part of a target selection (plan §5.1): `(location,
+/// flag)`, the location as `apvm_sites::Targets` names it.
+pub const TARGET_FLAGS: &FlagMap = &[
+    ("sites", "--site"),
+    ("groups", "--group"),
+    ("servers", "--server"),
+    ("all_sites", "--all-sites"),
+];
+
+/// `error` with the locations of a refused target selection renamed after
+/// the flags typed ([`TARGET_FLAGS`]): `sites[i]` → `--site`, or `<ID>`
+/// for the first `positional` site ids (typed without a flag);
+/// `groups[i]` → `--group`; `servers[i]` → `--server`; `all_sites` →
+/// `--all-sites`. Unlike [`name_flags`], the index is dropped: it counts
+/// the ids of every use of a flag together (`--site a,b --site c`), so
+/// the message, which names the id, says more. Other locations and errors
+/// are unchanged.
+///
+/// # Arguments
+///
+/// * `error` - What `resolve_targets` returned
+/// * `positional` - How many site ids were typed as positional arguments
+///   (they come first in `Targets::sites`)
+pub fn name_target_flags(error: Error, positional: usize) -> Failure {
+    rename_locations(error, |location| target_location(location, positional))
+}
+
+/// The flag behind a target selection location (see
+/// [`name_target_flags`]).
+///
+/// # Arguments
+///
+/// * `location` - Such as `sites[1]`, `groups[0]` or `all_sites`
+/// * `positional` - How many site ids were typed as positional arguments
+fn target_location(location: &str, positional: usize) -> String {
+    let indexed = location
+        .strip_suffix(']')
+        .and_then(|rest| rest.split_once('['))
+        .and_then(|(part, index)| Some((part, index.parse::<usize>().ok()?)));
+    let part = match indexed {
+        Some(("sites", index)) if index < positional => return "<ID>".to_string(),
+        Some((part, _)) if part != "all_sites" => part,
+        None if location == "all_sites" => location,
+        _ => return location.to_string(),
+    };
+    TARGET_FLAGS
+        .iter()
+        .find(|(field, _)| *field == part)
+        .map_or_else(|| location.to_string(), |(_, flag)| (*flag).to_string())
+}
+
+/// `error` with each problem location of refused input passed through
+/// `rename`; other errors unchanged.
+///
+/// # Arguments
+///
+/// * `error` - What the library returned
+/// * `rename` - The new name of a location
+fn rename_locations(error: Error, rename: impl Fn(&str) -> String) -> Failure {
     let error = match error {
         Error::InvalidInput { subject, problems } => Error::InvalidInput {
             subject,
             problems: problems
                 .into_iter()
                 .map(|problem| Problem {
-                    location: flag_location(&problem.location, flags),
+                    location: rename(&problem.location),
                     message: problem.message,
                 })
                 .collect(),
@@ -682,6 +745,79 @@ mod tests {
         assert_eq!(flag_location("ssh.portal", flags), "ssh.portal");
         assert_eq!(flag_location("host", flags), "host");
         assert_eq!(flag_location("", flags), "");
+    }
+
+    #[test]
+    fn target_locations_name_the_flag_typed() {
+        let cases = [
+            ("sites[0]", 2, "<ID>"),
+            ("sites[1]", 2, "<ID>"),
+            ("sites[2]", 2, "--site"),
+            ("sites[0]", 0, "--site"),
+            ("groups[0]", 1, "--group"),
+            ("groups[12]", 0, "--group"),
+            ("servers[3]", 0, "--server"),
+            ("all_sites", 0, "--all-sites"),
+            // Not a selection's location: unchanged.
+            ("sites", 0, "sites"),
+            ("groups", 0, "groups"),
+            ("all_sites[0]", 0, "all_sites[0]"),
+            ("sites[x]", 0, "sites[x]"),
+            ("sites[-1]", 0, "sites[-1]"),
+            ("ssh.port", 0, "ssh.port"),
+            ("sitesx[0]", 0, "sitesx[0]"),
+            ("", 0, ""),
+        ];
+        for (location, positional, expected) in cases {
+            assert_eq!(
+                target_location(location, positional),
+                expected,
+                "{location} with {positional} positional"
+            );
+        }
+    }
+
+    #[test]
+    fn name_target_flags_renames_a_refused_selection() {
+        let mut inventory = Inventory::new();
+        inventory
+            .add_server(Server::new("eu-1", "203.0.113.10"))
+            .expect("server");
+        let targets = apvm_sites::Targets::new()
+            .with_sites(["nope", "gone"])
+            .with_groups(["nogroup"])
+            .with_servers(["x"]);
+        let error = inventory.resolve_targets(&targets).expect_err("refused");
+        let Failure::Sites(error) = name_target_flags(error, 1) else {
+            panic!("stays a library error");
+        };
+        let locations: Vec<&str> = error
+            .problems()
+            .iter()
+            .map(|problem| problem.location.as_str())
+            .collect();
+        assert_eq!(locations, ["<ID>", "--site", "--group", "--server"]);
+        let empty = Inventory::new()
+            .resolve_targets(&apvm_sites::Targets::all())
+            .expect_err("no sites");
+        let Failure::Sites(empty) = name_target_flags(empty, 0) else {
+            panic!("stays a library error");
+        };
+        // A summary without a location, then the part that selected nothing.
+        let locations: Vec<&str> = empty
+            .problems()
+            .iter()
+            .map(|problem| problem.location.as_str())
+            .collect();
+        assert_eq!(locations, ["", "--all-sites"]);
+        let other = Error::NotFound {
+            kind: EntityKind::Site,
+            id: "x".into(),
+        };
+        let Failure::Sites(kept) = name_target_flags(other, 0) else {
+            panic!("stays a library error");
+        };
+        assert_eq!(kept.to_string(), "site 'x' does not exist");
     }
 
     #[test]

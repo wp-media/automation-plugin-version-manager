@@ -42,8 +42,14 @@
 //!   is really WP-CLI, and what WordPress and the identity can do.
 //! - [`Session`]: a probed site, whose commands run as its identity and
 //!   whose plugin lists are bound to it.
-//! - [`ops`]: operations on a probed site; [`ops::staging`] uploads plugin
-//!   zips into a private staging directory and verifies them (SHA-256).
+//! - [`ops`]: operations on sites. [`ops::staging`] uploads plugin zips
+//!   into a private staging directory and verifies them (SHA-256);
+//!   [`ops::runner`] runs the same work on many sites, a bounded number at
+//!   once in the caller's task, results in the order asked, reads retried
+//!   on connection failures.
+//! - [`progress`]: the events of that work ([`SiteEvent`]), the
+//!   [`SiteReporter`]s that receive them, and the run log
+//!   ([`LogFileReporter`]: `0600`, the newest 50 kept).
 //! - [`Error`] with stable [`Code`]s for the CLI's `--json` and the Node
 //!   bindings.
 //!
@@ -96,6 +102,7 @@ pub mod layout;
 pub mod ops;
 pub mod package;
 mod problem;
+pub mod progress;
 pub mod remote;
 pub mod session;
 pub mod wp;
@@ -104,14 +111,17 @@ pub use error::{Code, Error, Result};
 pub use hints::{FamilyTraits, PluginHint, PluginHints, ProjectHints, VariantHint, VariantMarker};
 pub use inventory::{
     Defaults, EntityKind, Group, INVENTORY_VERSION, Inventory, Owner, OwnershipPolicy, RunAs,
-    Server, ServerRemoval, Site, SiteRemoval, SshSettings,
+    Server, ServerRemoval, Site, SiteRemoval, SshSettings, WpUser,
 };
 pub use inventory::{
     ResolvedServer, ResolvedSite, ResolvedSsh, ResolvedTargets, Setting, SettingSource,
     TargetWarning, Targets,
 };
 pub use package::{PackageDefect, PackageWarning, PluginHeaders, PluginPackage, VariantDetection};
-pub use problem::Problem;
+pub use problem::{Problem, printable};
+pub use progress::{
+    ClosureReporter, Fanout, LogFileReporter, NullReporter, SiteEvent, SiteOutcome, SiteReporter,
+};
 pub use session::{CommandRun, Session, SitePlugins, SiteTarget, TargetOp};
 
 #[cfg(test)]

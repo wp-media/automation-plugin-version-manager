@@ -40,3 +40,6 @@ rustix = { workspace = true }
 [dev-dependencies]
 # PID-file and heartbeat helpers for the transport's kill tests
 apvm-process = { workspace = true, features = ["test-support"] }
+# tokio's paused clock (`start_paused`): the runner's retry delays are
+# checked exactly, without real waits. Dev-only, never in release builds.
+tokio = { workspace = true, features = ["test-util"] }

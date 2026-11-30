@@ -404,6 +404,8 @@ pub fn read_site(value: Unknown<'_>) -> Result<Site, String> {
         allow_root: fields.bool("allowRoot")?,
         remote_tmp_dir: fields.string("remoteTmpDir")?,
         command_timeout_secs: fields.integer("commandTimeoutSecs", u32::MAX)?,
+        // Not yet exposed to Node (`wpUser`, plan P4.7).
+        wp_user: None,
         notes: fields.string("notes")?,
     })
 }
