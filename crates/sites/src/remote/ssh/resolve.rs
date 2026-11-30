@@ -12,14 +12,9 @@
 //! that tells uploads apart is not detected (documented).
 
 use std::path::PathBuf;
-use std::time::Duration;
 
-use super::command::{Commands, run};
+use super::command::{CONFIG_READ_TIMEOUT, Commands, run};
 use crate::problem::printable;
-
-/// How long `ssh -G` may take: it reads files and opens no connection
-/// (though `Match exec` may run a command of the user's).
-const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The remote command calls run (stdin delivery), as `-G` is given it.
 const CALL_COMMAND: &str = "sh -s";
@@ -110,7 +105,7 @@ async fn resolve(
     let options: Vec<&str> = before.iter().copied().chain(["-G"]).collect();
     let query = run(
         commands.command(commands.file, &options, after),
-        QUERY_TIMEOUT,
+        CONFIG_READ_TIMEOUT,
     )
     .await;
     if !query.succeeded() {
