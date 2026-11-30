@@ -305,6 +305,42 @@ async fn a_failed_sweep_is_a_warning() {
 }
 
 #[tokio::test]
+async fn a_sweep_failure_of_the_guard_drops_its_prefix() {
+    let sweep = FakeStep::status(
+        1,
+        "",
+        "apvm: cannot move /tmp/apvm-q.OLDQUARAN1/2\napvm: left /tmp/apvm-q.OLDQUARAN1\n",
+    );
+    let fake = FakeTransport::new([created(sweep, FakeStep::ok(format!("{DIR}\n")))]);
+    let staging = create(&fake).await;
+    assert_eq!(
+        staging.warnings(),
+        [StagingWarning::SweepFailed {
+            dir: "/tmp".into(),
+            line: Some("left /tmp/apvm-q.OLDQUARAN1".into()),
+        }]
+    );
+    assert_eq!(
+        staging.warnings()[0].to_string(),
+        "cannot remove old staging directories in '/tmp': left /tmp/apvm-q.OLDQUARAN1"
+    );
+}
+
+#[test]
+fn guard_lines_lose_only_a_leading_apvm_prefix() {
+    assert_eq!(
+        guard_line(b"apvm: left /tmp/x\n\n").as_deref(),
+        Some("left /tmp/x")
+    );
+    assert_eq!(
+        guard_line(b"rm: cannot remove 'apvm: x'\n").as_deref(),
+        Some("rm: cannot remove 'apvm: x'")
+    );
+    assert_eq!(guard_line(b"apvm:left\n").as_deref(), Some("apvm:left"));
+    assert_eq!(guard_line(b"\n").as_deref(), None);
+}
+
+#[tokio::test]
 async fn create_failures_are_staging_failed() {
     let failed = FakeStep::status(1, "", "mktemp: failed to create directory\n");
     let printed = |text: &str| FakeStep::ok(text.to_string());

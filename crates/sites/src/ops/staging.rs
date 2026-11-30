@@ -369,7 +369,9 @@ pub enum StagingWarning {
     SweepFailed {
         /// The site's `remote_tmp_dir`.
         dir: String,
-        /// `find`'s last stderr line, escaped.
+        /// The sweep's last stderr line, escaped, without the `apvm: `
+        /// prefix of the guard's own messages (a `find`, `mv` or `rm`
+        /// line otherwise).
         line: Option<String>,
     },
     /// The stale sweep did not run: the identity owns the temporary
@@ -739,14 +741,9 @@ fn read_created(tmp: &str, outputs: &[StepOutput]) -> Result<(StagingDir, Option
     };
     let warning = sweep_warning(tmp, sweep);
     if made.status == commands::GUARD_REFUSED {
-        // The check's own lines start with `apvm: `.
-        let line = last_line(&made.stderr).map(|line| {
-            line.strip_prefix("apvm: ")
-                .map_or(line.clone(), str::to_string)
-        });
         return Err(fail(StagingFailure::UnsafeTmpDir {
             dir: tmp.to_string(),
-            line,
+            line: guard_line(&made.stderr),
         }));
     }
     if !made.success() {
@@ -781,9 +778,24 @@ fn sweep_warning(tmp: &str, sweep: &StepOutput) -> Option<StagingWarning> {
         commands::SWEEP_SKIPPED => Some(StagingWarning::SweepSkipped { dir }),
         _ => Some(StagingWarning::SweepFailed {
             dir,
-            line: last_line(&sweep.stderr),
+            line: guard_line(&sweep.stderr),
         }),
     }
+}
+
+/// The last non-blank stderr line of a step behind the guard ([`commands`]),
+/// escaped, without the `apvm: ` prefix the guard's own messages carry
+/// (the warning or error already says it is apvm's); other lines, such as
+/// `find`'s, as they are.
+///
+/// # Arguments
+///
+/// * `stderr` - The step's stderr
+fn guard_line(stderr: &[u8]) -> Option<String> {
+    last_line(stderr).map(|line| match line.strip_prefix("apvm: ") {
+        Some(rest) => rest.to_string(),
+        None => line,
+    })
 }
 
 /// The free space measured before an upload.
