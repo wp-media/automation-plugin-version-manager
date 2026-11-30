@@ -34,7 +34,7 @@ use serde::Serialize;
 
 use super::Inventory;
 use super::model::{
-    Defaults, EntityKind, Owner, OwnershipPolicy, RunAs, Server, Site, SshSettings,
+    Defaults, EntityKind, Owner, OwnershipPolicy, RunAs, Server, Site, SshSettings, WpUser,
 };
 use crate::error::{Error, Result};
 use crate::problem::{Problem, quoted};
@@ -233,6 +233,9 @@ pub struct ResolvedSite {
     /// Seconds a remote command may run, when the site sets it (otherwise
     /// each operation uses its own default).
     pub command_timeout_secs: Option<u32>,
+    /// The WordPress user the site sets, when it does (otherwise the probe
+    /// picks one on every run, plan §6.16).
+    pub wp_user: Option<WpUser>,
 }
 
 impl ResolvedSite {
@@ -259,6 +262,7 @@ impl ResolvedSite {
                 BUILTIN_REMOTE_TMP_DIR.to_string()
             }),
             command_timeout_secs: site.command_timeout_secs,
+            wp_user: site.wp_user.clone(),
         }
     }
 

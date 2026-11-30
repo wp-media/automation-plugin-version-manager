@@ -244,6 +244,29 @@ pub(crate) fn text(value: &str, max_chars: usize) -> Rule {
     Ok(())
 }
 
+/// Most characters in a WordPress user name: `user_email` allows 100
+/// (`user_login` 60).
+const WP_USER_MAX_CHARS: usize = 100;
+
+/// A WordPress login, email or ID, as WP-CLI's `--user` takes it (plan §7):
+/// 1–100 characters, no control or invisible formatting character, no
+/// leading or trailing whitespace (WordPress trims and normalizes names on
+/// lookup, so surrounding whitespace is never meaningful: it is refused
+/// rather than stored as an ambiguous value), and no leading `-` (defense
+/// in depth: `--user=<value>` is one argv token, but nothing needs a
+/// leading `-`). Any other Unicode is allowed: logins and emails may hold
+/// it; the value is quoted wherever it is sent.
+pub(crate) fn wp_user(value: &str) -> Rule {
+    text(value, WP_USER_MAX_CHARS)?;
+    if value.starts_with(char::is_whitespace) || value.ends_with(char::is_whitespace) {
+        return Err("must not start or end with whitespace".into());
+    }
+    if value.starts_with('-') {
+        return Err("must not start with '-'".into());
+    }
+    Ok(())
+}
+
 /// Assert that `rule` accepts every value in `ok`, and refuses every value in
 /// `bad` with a reason containing the paired text.
 #[cfg(test)]
@@ -427,6 +450,45 @@ mod tests {
                 ("Shop\u{e0049}", "U+E0049"),
                 ("soft\u{ad}", "U+00AD"),
                 ("123456789", "at most 8 characters"),
+            ],
+        );
+    }
+
+    #[test]
+    fn wp_users() {
+        let longest = "é".repeat(WP_USER_MAX_CHARS);
+        let too_long = "a".repeat(WP_USER_MAX_CHARS + 1);
+        table(
+            wp_user,
+            &[
+                "admin",
+                "ops@example.com",
+                "7",
+                "false",
+                "John Doe",
+                "a-b",
+                "José_Ñ",
+                "管理者",
+                "o'brien",
+                "a",
+                &longest,
+            ],
+            &[
+                ("", "omit it instead"),
+                (&too_long, "at most 100 characters"),
+                ("-admin", "must not start with '-'"),
+                ("--user=1", "must not start with '-'"),
+                (" admin", "start or end with whitespace"),
+                ("admin ", "start or end with whitespace"),
+                ("admin\u{a0}", "start or end with whitespace"),
+                (" ", "start or end with whitespace"),
+                ("ad\nmin", "U+000A"),
+                ("ad\tmin", "U+0009"),
+                ("admin\u{1b}", "U+001B"),
+                ("ad\u{200b}min", "U+200B"),
+                ("ad\u{2028}min", "U+2028"),
+                ("ad\u{2029}min", "U+2029"),
+                ("\u{202e}nimda", "U+202E"),
             ],
         );
     }
