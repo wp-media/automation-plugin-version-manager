@@ -42,7 +42,9 @@
 
 use std::str::FromStr;
 
-use apvm_sites::{Defaults, Group, Owner, OwnershipPolicy, RunAs, Server, Site, SshSettings};
+use apvm_sites::{
+    Defaults, Group, Owner, OwnershipPolicy, RunAs, Server, Site, SshSettings, WpUser,
+};
 use napi::ValueType;
 use napi::bindgen_prelude::{FromNapiValue, Function, JsObjectValue, JsValue, Object, Unknown};
 
@@ -83,6 +85,7 @@ pub const SITE_KEYS: &[&str] = &[
     "allowRoot",
     "remoteTmpDir",
     "commandTimeoutSecs",
+    "wpUser",
     "notes",
 ];
 /// Keys of a group record (`JsGroup`).
@@ -92,6 +95,9 @@ pub const SAVE_KEYS: &[&str] = &["force"];
 
 /// The largest TCP port.
 const MAX_PORT: u32 = u16::MAX as u32;
+/// What a `wpUser` value must be, for type errors (as `inventory.json`
+/// words it).
+const WP_USER_EXPECTED: &str = "false or a WordPress login, email or ID as a string";
 
 // =============================================================================
 // Records
@@ -249,6 +255,39 @@ impl<'env, 'a> Fields<'env, 'a> {
             .map(Some)
     }
 
+    /// A `wpUser` field: a string names a user, `false` is none (plan
+    /// §6.16). The name's own rules are the library's (checked on insert).
+    ///
+    /// # Errors
+    ///
+    /// A message for `true` or any other type (a whole number with the
+    /// hint to quote it).
+    fn wp_user(&self, key: &str) -> Result<Option<WpUser>, String> {
+        let Some((value, kind)) = self.value(key)? else {
+            return Ok(None);
+        };
+        let label = self.label(key);
+        let refused = match kind {
+            ValueType::String => {
+                let name = string_value(value, kind, self.what, &label)?;
+                return Ok(Some(WpUser::Named(name)));
+            }
+            ValueType::Boolean => {
+                let flag = value.coerce_to_bool().map_err(|e| e.to_string())?;
+                WpUserRefusal::Flag(flag)
+            }
+            ValueType::Number => {
+                let number = value
+                    .coerce_to_number()
+                    .and_then(|number| number.get_double())
+                    .map_err(|e| e.to_string())?;
+                WpUserRefusal::Number(number)
+            }
+            other => WpUserRefusal::Other(other),
+        };
+        wp_user_from_refusal(refused, self.what, &label).map(Some)
+    }
+
     /// An SSH settings record nested at `key` (absent = none set).
     ///
     /// # Errors
@@ -379,8 +418,8 @@ pub fn read_server(value: Unknown<'_>) -> Result<Server, String> {
 ///
 /// # Errors
 ///
-/// As for [`read_defaults`], plus a missing `id`, `server` or `path`, and
-/// an unknown `ownership`.
+/// As for [`read_defaults`], plus a missing `id`, `server` or `path`, an
+/// unknown `ownership`, and a `wpUser` other than `false` or a string.
 pub fn read_site(value: Unknown<'_>) -> Result<Site, String> {
     const WHAT: &str = "upsertSite()";
     let fields = Fields::read(value, WHAT, "", SITE_KEYS)?;
@@ -404,8 +443,7 @@ pub fn read_site(value: Unknown<'_>) -> Result<Site, String> {
         allow_root: fields.bool("allowRoot")?,
         remote_tmp_dir: fields.string("remoteTmpDir")?,
         command_timeout_secs: fields.integer("commandTimeoutSecs", u32::MAX)?,
-        // Not yet exposed to Node (`wpUser`, plan P4.7).
-        wp_user: None,
+        wp_user: fields.wp_user("wpUser")?,
         notes: fields.string("notes")?,
     })
 }
@@ -532,6 +570,45 @@ fn string_argument(value: Unknown<'_>, what: &str, name: &str) -> Result<String,
 // =============================================================================
 // Deciding (pure)
 // =============================================================================
+
+/// A `wpUser` value that is not a string, as read from JS.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WpUserRefusal {
+    /// A boolean: `false` is accepted, `true` refused.
+    Flag(bool),
+    /// A number: refused, a whole one with the hint to quote it.
+    Number(f64),
+    /// Any other type: refused.
+    Other(ValueType),
+}
+
+/// Decide a non-string `wpUser` value: `false` is [`WpUser::None`].
+///
+/// # Arguments
+///
+/// * `value` - The value read
+/// * `what`, `label` - The call and the field, for messages
+///
+/// # Errors
+///
+/// A message for `true`, a number (a whole one from 0 to `u32::MAX` adds
+/// `; quote it: "7"`, as `inventory.json` does) or any other type.
+pub fn wp_user_from_refusal(
+    value: WpUserRefusal,
+    what: &str,
+    label: &str,
+) -> Result<WpUser, String> {
+    let expected = format!("{what}: `{label}` must be {WP_USER_EXPECTED}");
+    match value {
+        WpUserRefusal::Flag(false) => Ok(WpUser::None),
+        WpUserRefusal::Flag(true) => Err(format!("{expected}, got true")),
+        WpUserRefusal::Number(number) => Err(match whole_number(number, u32::MAX) {
+            Some(id) => format!("{expected}, got the number {id}; quote it: \"{id}\""),
+            None => format!("{expected}, got the number {number}"),
+        }),
+        WpUserRefusal::Other(kind) => Err(wrong_type(what, label, WP_USER_EXPECTED, kind)),
+    }
+}
 
 /// What a record is called in messages: the call, or the call and the
 /// record's path (`upsertServer() \`ssh\``).
@@ -798,7 +875,7 @@ mod tests {
     #[test]
     fn key_lists_mirror_the_records_in_camel_case() {
         assert_eq!(SSH_KEYS.len(), 9);
-        assert_eq!(SITE_KEYS.len(), 14);
+        assert_eq!(SITE_KEYS.len(), 15);
         for key in SSH_KEYS
             .iter()
             .chain(SITE_KEYS)
@@ -809,6 +886,57 @@ mod tests {
         {
             assert!(key.chars().all(|c| c.is_ascii_alphabetic()), "{key}");
             assert!(key.starts_with(|c: char| c.is_ascii_lowercase()), "{key}");
+        }
+    }
+
+    /// Decide `value` as `upsertSite()`'s `wpUser`.
+    fn wp_user(value: WpUserRefusal) -> Result<WpUser, String> {
+        wp_user_from_refusal(value, "upsertSite()", "wpUser")
+    }
+
+    /// The common start of a `wpUser` type error.
+    const WP_USER_ERR: &str = "upsertSite(): `wpUser` must be false or a WordPress login, \
+                               email or ID as a string, got ";
+
+    #[test]
+    fn wp_user_false_is_none_and_true_is_refused() {
+        assert_eq!(wp_user(WpUserRefusal::Flag(false)), Ok(WpUser::None));
+        assert_eq!(
+            wp_user(WpUserRefusal::Flag(true)),
+            Err(format!("{WP_USER_ERR}true"))
+        );
+    }
+
+    #[test]
+    fn wp_user_numbers_are_refused_whole_ones_with_the_quoted_form() {
+        assert_eq!(
+            wp_user(WpUserRefusal::Number(7.0)),
+            Err(format!("{WP_USER_ERR}the number 7; quote it: \"7\""))
+        );
+        assert_eq!(
+            wp_user(WpUserRefusal::Number(0.0)),
+            Err(format!("{WP_USER_ERR}the number 0; quote it: \"0\""))
+        );
+        for (number, shown) in [(7.5, "7.5"), (-1.0, "-1"), (f64::NAN, "NaN")] {
+            assert_eq!(
+                wp_user(WpUserRefusal::Number(number)),
+                Err(format!("{WP_USER_ERR}the number {shown}")),
+                "{number}"
+            );
+        }
+    }
+
+    #[test]
+    fn wp_user_other_types_are_refused_by_name() {
+        for (kind, name) in [
+            (ValueType::Object, "an object"),
+            (ValueType::Symbol, "a symbol"),
+            (ValueType::Function, "a function"),
+        ] {
+            assert_eq!(
+                wp_user(WpUserRefusal::Other(kind)),
+                Err(format!("{WP_USER_ERR}{name}"))
+            );
         }
     }
 

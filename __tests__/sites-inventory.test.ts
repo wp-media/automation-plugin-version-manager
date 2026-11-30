@@ -81,6 +81,7 @@ const SITE: JsSite = {
   allowRoot: false,
   remoteTmpDir: '/var/tmp',
   commandTimeoutSecs: 600,
+  wpUser: 'ops@example.com',
   notes: 'ftpuser:www-data',
 };
 
@@ -257,6 +258,7 @@ describe('SiteInventory.load() and empty()', () => {
       run_as: 'login',
       ownership: 'mirror-root',
       command_timeout_secs: 600,
+      wp_user: 'ops@example.com',
     });
   });
 
@@ -778,6 +780,98 @@ describe('editing', () => {
 // =============================================================================
 // Saving: no lost edits
 // =============================================================================
+
+describe('wpUser', () => {
+  /** A site on `eu-1` with `wpUser` set to `value` (or absent for `undefined`). */
+  const site = (value?: unknown): JsSite =>
+    ({ id: 's', server: 'eu-1', path: '/p', ...(value === undefined ? {} : { wpUser: value }) }) as JsSite;
+
+  /** An inventory file with one server and `sites` as written by hand. */
+  async function writeInventory(sites: object[]): Promise<void> {
+    await writeFile(file, JSON.stringify({ version: 1, servers: [{ id: 'eu-1', host: 'h' }], sites }));
+  }
+
+  it('unset, false, a login, an email and a quoted ID round-trip through the file', () => {
+    const values: Array<string | false | undefined> = [undefined, false, 'admin', 'ops@example.com', '7', 'false'];
+    for (const value of values) {
+      SiteInventory.update((inventory) => {
+        inventory.upsertServer({ id: 'eu-1', host: 'h' });
+        inventory.upsertSite(site(value));
+      }, file);
+      const [loaded] = SiteInventory.load(file).sites();
+      expect(loaded, String(value)).toStrictEqual(site(value));
+      const [written] = JSON.parse(readFileSync(file, 'utf8')).sites;
+      if (value === undefined) {
+        expect(written).not.toHaveProperty('wp_user');
+      } else {
+        expect(written.wp_user).toBe(value);
+      }
+    }
+  });
+
+  it('null and undefined leave it unset', () => {
+    const inventory = SiteInventory.empty();
+    inventory.upsertServer({ id: 'eu-1', host: 'h' });
+    for (const value of [null, undefined]) {
+      inventory.upsertSite({ ...site(), wpUser: value as never });
+      expect(inventory.sites()).toStrictEqual([{ id: 's', server: 'eu-1', path: '/p' }]);
+    }
+  });
+
+  it('a hand-written wp_user survives sites() then upsertSite() unchanged, as does the file', async () => {
+    const sites = [
+      { id: 'a', server: 'eu-1', path: '/a', wp_user: 'editor@example.com' },
+      { id: 'b', server: 'eu-1', path: '/b', wp_user: false },
+      { id: 'c', server: 'eu-1', path: '/c' },
+    ];
+    await writeInventory(sites);
+    const inventory = SiteInventory.load(file);
+    expect(inventory.sites().map((s) => s.wpUser)).toStrictEqual(['editor@example.com', false, undefined]);
+    for (const record of inventory.sites()) inventory.upsertSite({ ...record, notes: 'edited' });
+    inventory.save();
+    expect(JSON.parse(readFileSync(file, 'utf8')).sites).toStrictEqual(sites.map((s) => ({ ...s, notes: 'edited' })));
+  });
+
+  it('true, numbers and other types are InvalidArg, and change nothing', () => {
+    const inventory = SiteInventory.empty();
+    inventory.upsertServer({ id: 'eu-1', host: 'h' });
+    inventory.upsertSite(site('admin'));
+    const expected = '`wpUser` must be false or a WordPress login, email or ID as a string, got';
+    const cases: Array<[unknown, string]> = [
+      [true, `${expected} true`],
+      [7, `${expected} the number 7; quote it: "7"`],
+      [7.5, `${expected} the number 7.5`],
+      [['admin'], `${expected} an object`],
+      [{ login: 'admin' }, `${expected} an object`],
+    ];
+    for (const [value, message] of cases) {
+      const err = thrown(() => inventory.upsertSite(site(value)));
+      expect(err.code, err.message).toBe('InvalidArg');
+      expect(err.message).toContain(`upsertSite(): ${message}`);
+    }
+    expect(inventory.sites()).toStrictEqual([site('admin')]);
+  });
+
+  it('names the inventory rules refuse are InvalidArg at wp_user, and change nothing', () => {
+    const inventory = SiteInventory.empty();
+    inventory.upsertServer({ id: 'eu-1', host: 'h' });
+    const cases: Array<[string, string]> = [
+      ['', 'must not be empty'],
+      ['a'.repeat(101), 'must be at most 100 characters'],
+      ['-admin', "must not start with '-'"],
+      [' admin', 'whitespace'],
+      ['ad\nmin', 'control'],
+    ];
+    for (const [value, reason] of cases) {
+      const err = thrown(() => inventory.upsertSite(site(value)));
+      expect(err.code, err.message).toBe('InvalidArg');
+      expect(err.message).toContain('wp_user');
+      expect(err.message).toContain(reason);
+    }
+    inventory.upsertSite(site('a'.repeat(100)));
+    expect(inventory.sites()).toStrictEqual([site('a'.repeat(100))]);
+  });
+});
 
 describe('save()', () => {
   it('refuses with InventoryChanged when another process saved since load', () => {
