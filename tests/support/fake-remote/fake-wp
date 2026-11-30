@@ -5,22 +5,30 @@
 # Link it as `wp` into the directory a test puts on the remote command's PATH
 # (fake-ssh's `path` directive).
 #
-#   wp [--skip-packages] [--exec=CODE] [--allow-root] --path=ROOT [--url=URL] ARGS...
+#   wp [--skip-packages] [--exec=CODE] [--allow-root] --path=ROOT [--url=URL] [--user=USER] ARGS...
+#
+# `--user=USER` may also come anywhere in ARGS, as WP-CLI allows.
 #
 # State lives in ROOT/.fake-wp/:
 #
-#   facts.json        what `eval` prints (the site facts snippet's JSON, no newline)
+#   facts.json        what `eval` prints (the site facts snippet's JSON without its `wp_user`
+#                     key, no newline); fake-wp adds `wp_user` from `users`
+#   users             one `ID LOGIN ELIGIBLE(0|1)` line per WordPress user, by ID (default:
+#                     `1 admin 1`); the pick is the first eligible line
 #   not-installed     `eval` fails as WP-CLI does without database tables
 #   version           the version `cli version` prints (default 2.12.0)
 #   log               every call's arguments are appended here, one `arg: …` line
-#                     each, then `env: WP_CLI_CONFIG_PATH=… WP_CLI_REQUIRE=…` and `end`
+#                     each, then `user: …` (`--user`'s value, or `none`), `allow-root: …`,
+#                     `env: WP_CLI_CONFIG_PATH=… WP_CLI_REQUIRE=…` and `end`
 #
 # Commands (WP-CLI 2.12.0's messages and statuses, plan §3.5):
 #
 #   cli version       `WP-CLI <version>`
 #   eval CODE …       ROOT without wp-includes/version.php: "This does not seem to be a
 #                     WordPress installation." (exit 1); `not-installed`: "The site you
-#                     have requested is not installed." (exit 1); else facts.json
+#                     have requested is not installed." (exit 1); a `--user` that matches
+#                     no ID or login: "Invalid user ID, email or login: '<v>'" (exit 1);
+#                     else facts.json plus `wp_user` (`--user` is the current user)
 #   anything else     "'<command>' is not a registered wp command." (exit 1)
 #
 # As uid 0 without --allow-root it refuses to run, as WP-CLI does. POSIX sh only;
@@ -28,21 +36,27 @@
 set -u
 
 PATH=/usr/bin:/bin
-root="" allow_root=0
+root="" allow_root=0 user=""
 while [ $# -gt 0 ]; do
 	case $1 in
 	--skip-packages | --exec=*) shift ;;
 	--allow-root) allow_root=1; shift ;;
 	--path=*) root=${1#--path=}; shift ;;
 	--url=*) shift ;;
+	--user=*) user=${1#--user=}; shift ;;
 	*) break ;;
 	esac
+done
+# WP-CLI reads global parameters anywhere, after the command too.
+for arg in "$@"; do
+	case $arg in --user=*) user=${arg#--user=} ;; esac
 done
 
 state="$root/.fake-wp"
 if [ -d "$state" ]; then
 	{
 		for arg in "$@"; do printf 'arg: %s\n' "$arg"; done
+		printf 'user: %s\n' "${user:-none}"
 		printf 'allow-root: %s\n' "$allow_root"
 		printf 'env: WP_CLI_CONFIG_PATH=%s WP_CLI_REQUIRE=%s\n' \
 			"${WP_CLI_CONFIG_PATH-unset}" "${WP_CLI_REQUIRE-unset}"
@@ -73,7 +87,25 @@ eval\ *)
 			"Run \`wp core install\` to create database tables." >&2
 		exit 1
 	fi
-	cat "$state/facts.json"
+	users=$(cat "$state/users" 2>/dev/null) || users='1 admin 1'
+	# The current user: an ID first, then a login (WP-CLI's order); 0 without --user.
+	current=$(printf '%s\n' "$users" | awk -v u="$user" '
+		u == "" { exit }
+		$1 == u { print; found = 1; exit }
+		{ by_login[$2] = $0 }
+		END { if (u != "" && !found) { if (u in by_login) print by_login[u]; else print "unknown" } }')
+	if [ "$current" = unknown ]; then
+		echo "Error: Invalid user ID, email or login: '$user'" >&2
+		exit 1
+	fi
+	pick=$(printf '%s\n' "$users" | awk '$3 == 1 { print; exit }')
+	# `ID LOGIN ELIGIBLE` lines → the JSON fields; no line → no user.
+	cur=$(printf '%s\n' "$current" | awk 'NF == 3 { printf "\"current\":%s,\"current_login\":\"%s\",\"current_eligible\":%s", $1, $2, ($3 == 1 ? "true" : "false"); found = 1 }
+		END { if (!found) printf "\"current\":0,\"current_login\":null,\"current_eligible\":false" }')
+	pk=$(printf '%s\n' "$pick" | awk 'NF == 3 { printf "\"pick\":%s,\"pick_login\":\"%s\"", $1, $2; found = 1 }
+		END { if (!found) printf "\"pick\":null,\"pick_login\":null" }')
+	facts=$(cat "$state/facts.json")
+	printf '%s,"wp_user":{%s,%s}}' "${facts%\}}" "$cur" "$pk"
 	;;
 *)
 	echo "Error: '${1:-}' is not a registered wp command. See 'wp help' for available commands." >&2

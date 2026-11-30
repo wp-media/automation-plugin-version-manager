@@ -4,6 +4,8 @@ use crate::error::Code;
 use crate::problem::quoted;
 use crate::remote::{Identity, IdentityRefusal, SudoRefusal};
 
+use super::user::WpUserRefusal;
+
 /// Why probing a site failed, with its stable code ([`ProbeFailure::code`]).
 /// Values from the server are quoted and escaped.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -170,6 +172,15 @@ pub enum ProbeFailure {
         /// What is wrong, values escaped.
         reason: String,
     },
+    /// The site's `wp_user` does not exist, or may not act on plugins
+    /// (`wp_user_invalid`, plan §6.16).
+    #[error("the site's wp_user {} {reason}", quoted(user))]
+    WpUserInvalid {
+        /// The site's `wp_user`.
+        user: String,
+        /// Why it cannot be used.
+        reason: WpUserRefusal,
+    },
 }
 
 impl ProbeFailure {
@@ -189,6 +200,7 @@ impl ProbeFailure {
             Self::NotWordpress { .. } => Code::NotWordpress,
             Self::WpNotInstalled { .. } => Code::WpNotInstalled,
             Self::SwitchFailed { .. } | Self::Unreadable { .. } => Code::ProbeFailed,
+            Self::WpUserInvalid { .. } => Code::WpUserInvalid,
         }
     }
 }
@@ -277,6 +289,10 @@ pub enum ProbeWarning {
         /// Why, escaped.
         reason: String,
     },
+    /// The site sets no `wp_user`, and no user is eligible to act on
+    /// plugins: lifecycle commands are blocked (`wp_user_missing`, plan
+    /// §6.16); reads work.
+    WpUserMissing,
 }
 
 impl ProbeWarning {
@@ -284,6 +300,7 @@ impl ProbeWarning {
     pub fn code(&self) -> Option<Code> {
         match self {
             Self::PluginsDirNotWritable { .. } => Some(Code::PluginsDirNotWritable),
+            Self::WpUserMissing => Some(Code::WpUserMissing),
             _ => None,
         }
     }
@@ -337,6 +354,12 @@ impl std::fmt::Display for ProbeWarning {
                 f,
                 "sudo refused {}; a fallback identity is used",
                 identity_text(refused)
+            ),
+            Self::WpUserMissing => f.write_str(
+                "no WordPress user may act on plugins (an administrator whose capabilities \
+                 grant activate_plugins, install_plugins and delete_plugins; on multisite, a \
+                 super admin): plugin changes are blocked until the site's wp_user names one, \
+                 or is false to run without a user",
             ),
         }
     }
@@ -450,6 +473,13 @@ mod tests {
                 },
                 Code::ProbeFailed,
             ),
+            (
+                ProbeFailure::WpUserInvalid {
+                    user: "ghost".into(),
+                    reason: WpUserRefusal::Unknown { message: None },
+                },
+                Code::WpUserInvalid,
+            ),
         ];
         for (failure, code) in cases {
             assert_eq!(failure.code(), code, "{failure}");
@@ -494,6 +524,15 @@ mod tests {
             "the site's identity cannot write the plugins directory '/p'"
         );
         assert_eq!(ProbeWarning::NoChecksumTool.code(), None);
+        assert_eq!(
+            ProbeWarning::WpUserMissing.code(),
+            Some(Code::WpUserMissing)
+        );
+        assert!(
+            ProbeWarning::WpUserMissing
+                .to_string()
+                .starts_with("no WordPress user may act on plugins")
+        );
         assert!(
             ProbeWarning::IdentityFallback {
                 refused: Identity::sudo("deploy", Some("www-data")).unwrap()

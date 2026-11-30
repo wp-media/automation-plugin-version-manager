@@ -545,6 +545,17 @@ impl WpSite {
         Self(self.0.allow_root())
     }
 
+    /// Pass `--user=<id>`: the WordPress user lifecycle commands act as
+    /// (plan §6.16, [`WpCli::user`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - The user's ID, as the probe resolved it
+    #[must_use = "the builder returns the changed base"]
+    pub fn user(self, id: std::num::NonZeroU64) -> Self {
+        Self(self.0.user(id))
+    }
+
     /// The base itself, with no arguments: for `apvm wp run`, whose
     /// arguments [`WpCli::arg`] checks one by one (plan §6.12, P9.1).
     pub fn wp_cli(&self) -> WpCli {

@@ -21,9 +21,17 @@
 //!   command. ([`Script`] and [`Transport`] stay public for other
 //!   transports' tests; code outside a session is outside this guard.)
 //!
+//! - Commands that change plugins ([`CommandKind::is_mutation`]: activate,
+//!   deactivate, install, uninstall, reset, delete) act as the probed
+//!   WordPress user (`--user=<id>`, plan §6.16); without one, unless the
+//!   site's `wp_user` is `false`, they are refused with `wp_user_missing`
+//!   and nothing runs. Reads, `cli version` and the boot check never carry
+//!   a user: they must work for anyone.
+//!
 //! Retries of reads on transport failures (plan §6.1 item 8) and the site
 //! lock (§6.13) belong to the runner and the executor (P5.1, P6.4).
 
+use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -35,7 +43,7 @@ use crate::remote::{Exit, Identity, Nonce, Script, Transport};
 use crate::wp::parse::{self, CommandOutput, Notices};
 use crate::wp::probe::{self, SiteProbe};
 use crate::wp::{
-    ActivationScope, CommandKind, DeactivateMode, PluginList, Resolved, Slug, WpCommand,
+    ActivationScope, CommandKind, DeactivateMode, PluginList, Resolved, Slug, WpCommand, WpSite,
 };
 
 /// Hands every session a distinct token.
@@ -128,8 +136,9 @@ impl<'t> Session<'t> {
     /// # Errors
     ///
     /// A transport failure (`ssh_*`, `timeout`, `ssh_failed`,
-    /// `process_failed`), or [`Error::InvalidInput`] if the command cannot
-    /// be built (never for this crate's commands).
+    /// `process_failed`); [`Error::WpUserMissing`] for an install without
+    /// a WordPress user (nothing ran); or [`Error::InvalidInput`] if the
+    /// command cannot be built (never for this crate's commands).
     pub async fn run(&self, command: &WpCommand) -> Result<CommandRun> {
         if command.kind().targets_plugin() {
             return Err(Error::InvalidInput {
@@ -158,7 +167,8 @@ impl<'t> Session<'t> {
     /// # Errors
     ///
     /// [`Error::InvalidInput`] when another session resolved `target`;
-    /// otherwise [`Session::run`]'s errors.
+    /// [`Error::WpUserMissing`] for a change without a WordPress user
+    /// (nothing ran); otherwise [`Session::run`]'s errors.
     pub async fn run_on(&self, target: &SiteTarget<'_>, op: TargetOp) -> Result<CommandRun> {
         let resolved = self.target(target)?;
         self.execute(&op.command(resolved)).await
@@ -170,7 +180,7 @@ impl<'t> Session<'t> {
     ///
     /// * `command` - The WP-CLI command
     async fn execute(&self, command: &WpCommand) -> Result<CommandRun> {
-        let wp = self.probe.wp().command(command)?;
+        let wp = self.base(command.kind())?.command(command)?;
         let nonce = Nonce::random();
         let script = Script::wp(nonce.clone(), self.identity(), &wp);
         let execution = call(self.transport, script, self.timeout).await?;
@@ -186,6 +196,33 @@ impl<'t> Session<'t> {
             stdout_truncated: execution.stdout().is_truncated(),
             stderr: execution.stderr().bytes().to_vec(),
             elapsed: execution.elapsed(),
+        })
+    }
+
+    /// The site's WP-CLI base for a command of `kind`: with `--user=<id>`
+    /// when it changes plugins.
+    ///
+    /// # Arguments
+    ///
+    /// * `kind` - The command's kind
+    ///
+    /// # Errors
+    ///
+    /// [`Error::WpUserMissing`] for a change without a WordPress user.
+    fn base(&self, kind: CommandKind) -> Result<WpSite> {
+        let user = command_user(
+            kind,
+            self.probe.wp_user.as_ref().map(|user| user.id),
+            self.probe.wp_user_off(),
+        )
+        .map_err(|()| Error::WpUserMissing {
+            site: self.site_id().to_string(),
+            command: kind.label(),
+        })?;
+        let wp = self.probe.wp().clone();
+        Ok(match user {
+            Some(id) => wp.user(id),
+            None => wp,
         })
     }
 
@@ -256,6 +293,34 @@ impl<'t> Session<'t> {
             list,
             notices,
         }
+    }
+}
+
+/// The WordPress user a command of `kind` acts as (plan §6.16): the
+/// resolved user for a change, none for anything else.
+///
+/// # Arguments
+///
+/// * `kind` - The command's kind
+/// * `user` - The probe's user, if any
+/// * `off` - Whether the site's `wp_user` is `false`
+///
+/// # Errors
+///
+/// `()` for a change without a user while the site does not opt out
+/// (`wp_user_missing`).
+fn command_user(
+    kind: CommandKind,
+    user: Option<NonZeroU64>,
+    off: bool,
+) -> std::result::Result<Option<NonZeroU64>, ()> {
+    if !kind.is_mutation() {
+        return Ok(None);
+    }
+    match user {
+        Some(id) => Ok(Some(id)),
+        None if off => Ok(None),
+        None => Err(()),
     }
 }
 
