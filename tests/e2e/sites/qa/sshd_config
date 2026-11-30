@@ -1,0 +1,6 @@
+# APVM QA mirror sshd settings (installed in /etc/ssh/sshd_config.d/; first value wins).
+# Only what the QA host configures (plan §3.7); every other option is OpenSSH's default.
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+UsePAM yes
+AcceptEnv LANG LC_*
