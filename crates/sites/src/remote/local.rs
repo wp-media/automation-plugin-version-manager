@@ -9,7 +9,10 @@
 //!    caller's [`ProcessScope`](apvm_process::ProcessScope), if any, which
 //!    the Node bindings kill at exit); stdin is fed, and
 //!    stdout and stderr are drained into capped [`Capture`]s, all at once,
-//!    so neither side ever blocks on a full pipe.
+//!    so neither side ever blocks on a full pipe. An upload's stdin closes
+//!    after its file; a script's stays open until stdout and stderr end, so
+//!    its EOF reaches the script's remote guard only when the call is over
+//!    (the child exited or was killed).
 //! 3. The call ends when the child exits, or when the timeout passes: the
 //!    child and everything it started are then killed ([`Exit::TimedOut`]).
 //! 4. After that, output and stdin get [`SETTLE`] more to finish: a process
@@ -80,7 +83,11 @@ impl Transport for LocalShell {
     fn execute<'a>(&'a self, request: &'a Request) -> BoxFuture<'a, Result<Execution>> {
         Box::pin(async move {
             let args = [OsString::from("-c"), request.remote_command().into()];
-            run(&Launch::new(&self.login_shell, &args), request).await
+            let launch = Launch {
+                own_process_group: true,
+                ..Launch::new(&self.login_shell, &args)
+            };
+            run(&launch, request).await
         })
     }
 }
@@ -102,6 +109,12 @@ pub(crate) struct Launch<'a> {
     pub(crate) env: &'a [EnvChange],
     /// The directory it runs in (`None`: apvm's).
     pub(crate) dir: Option<&'a Path>,
+    /// Whether the child leads a new process group, as sshd makes a
+    /// session's shell lead its own: only the tests' `LocalShell`, whose
+    /// scripts' guards signal their whole group (`kill 0`). The SSH
+    /// transport's ssh stays in apvm's group (a terminal's Ctrl+C must
+    /// reach it, see `apvm_process`).
+    pub(crate) own_process_group: bool,
 }
 
 #[cfg(test)]
@@ -118,6 +131,7 @@ impl<'a> Launch<'a> {
             args,
             env: &[],
             dir: None,
+            own_process_group: false,
         }
     }
 }
@@ -149,8 +163,12 @@ pub(crate) async fn run(launch: &Launch<'_>, request: &Request) -> Result<Execut
         start(launch).map_err(|source| failed(CANNOT_START, program, source))?;
     let started = Instant::now();
     let mut kept = Kept::new();
+    let stdin = match request.delivery() {
+        Delivery::Stdin(_) => Stdin::HeldOpen,
+        Delivery::Upload { .. } => Stdin::Closed,
+    };
     let (exit, ended) = {
-        let io = exchange(&mut pipes, &mut input, &mut kept, program);
+        let io = exchange(&mut pipes, (&mut input, stdin), &mut kept, program);
         supervise(&mut guard, io, request.timeout(), program).await?
     };
     Ok(kept.into_execution(request, exit, ended.saturating_duration_since(started)))
@@ -179,6 +197,10 @@ fn start(launch: &Launch<'_>) -> std::io::Result<(Pipes, Running)> {
         .stderr(Stdio::piped());
     if let Some(dir) = launch.dir {
         command.current_dir(dir);
+    }
+    #[cfg(unix)]
+    if launch.own_process_group {
+        command.process_group(0);
     }
     apply_env(&mut command, launch.env);
     apvm_process::spawn(&mut command)
@@ -238,12 +260,22 @@ impl Kept {
     }
 }
 
+/// What happens to the child's stdin once its input was written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stdin {
+    /// Closed at once: the end of an upload.
+    Closed,
+    /// Kept open until stdout and stderr end: a script's guard reads EOF
+    /// as "the call is over" (see [`super::guard`]).
+    HeldOpen,
+}
+
 /// Feed the child's stdin and drain its stdout and stderr, all at once.
 ///
 /// # Arguments
 ///
 /// * `pipes` - The child's pipes (stdin is taken, to be closed at the end)
-/// * `input` - What stdin carries
+/// * `(input, stdin)` - What stdin carries, and when it closes
 /// * `kept` - Where output and the stdin outcome go
 /// * `program` - The program, for messages
 ///
@@ -253,12 +285,12 @@ impl Kept {
 /// [`drain`].
 async fn exchange(
     pipes: &mut Pipes,
-    input: &mut Input<'_>,
+    (input, stdin): (&mut Input<'_>, Stdin),
     kept: &mut Kept,
     program: &OsStr,
 ) -> Result<()> {
     let Kept { out, err, written } = kept;
-    let feed = feed(pipes.stdin.take(), input, written);
+    let feed = feed(pipes.stdin.take(), input, stdin, written);
     let drain = drain(
         pipes.stdout.as_mut(),
         pipes.stderr.as_mut(),
@@ -266,7 +298,10 @@ async fn exchange(
         err,
         program,
     );
-    tokio::try_join!(feed, drain).map(|_| ())
+    let (held, _) = tokio::try_join!(feed, drain)?;
+    // A held stdin closes only now, after the output ended.
+    drop(held);
+    Ok(())
 }
 
 /// Wait for the child to exit while `io` runs, up to `timeout`; kill its
@@ -564,31 +599,41 @@ fn refused(path: &Path, reason: String) -> Error {
     invalid("upload payload", "path", format!("{path} {reason}"))
 }
 
-/// Write `input` to the child's stdin, then close it. A write that fails
-/// means the child stopped reading (it exited, or closed stdin): that
-/// ends the feed, leaving `written` false, and is no error.
+/// Write `input` to the child's stdin, then close it, or hand it back to
+/// be held open ([`Stdin::HeldOpen`]). A write that fails means the child
+/// stopped reading (it exited, or closed stdin): that ends the feed and
+/// closes stdin, leaving `written` false, and is no error.
 ///
 /// # Arguments
 ///
-/// * `stdin` - The child's stdin
+/// * `pipe` - The child's stdin
 /// * `input` - What to write
-/// * `written` - Set once everything was written and stdin closed
+/// * `stdin` - Whether stdin closes after `input`
+/// * `written` - Set once everything was written
+///
+/// # Returns
+///
+/// The open stdin to hold, when held open and all was written.
 ///
 /// # Errors
 ///
 /// [`Error::UploadSource`] when an upload's file cannot be read.
-async fn feed(stdin: Option<ChildStdin>, input: &mut Input<'_>, written: &mut bool) -> Result<()> {
-    let Some(mut stdin) = stdin else {
-        return Ok(());
+async fn feed(
+    pipe: Option<ChildStdin>,
+    input: &mut Input<'_>,
+    stdin: Stdin,
+    written: &mut bool,
+) -> Result<Option<ChildStdin>> {
+    let Some(mut pipe) = pipe else {
+        return Ok(None);
     };
     let complete = match input {
-        Input::Bytes(bytes) => stdin.write_all(bytes).await.is_ok(),
-        Input::File { file, path } => stream(file, path, &mut stdin).await?,
+        Input::Bytes(bytes) => pipe.write_all(bytes).await.is_ok(),
+        Input::File { file, path } => stream(file, path, &mut pipe).await?,
     };
-    // Closing stdin is the end of the script, or of the upload.
-    drop(stdin);
     *written = complete;
-    Ok(())
+    // Closing stdin is the end of an upload (dropping `pipe`).
+    Ok((complete && stdin == Stdin::HeldOpen).then_some(pipe))
 }
 
 /// Copy `file` into `stdin`.
@@ -876,9 +921,11 @@ mod tests {
                 "login".into(),
                 request.remote_command().into(),
             ];
-            run(&Launch::new(OsStr::new("sh"), &args), request)
-                .await
-                .unwrap()
+            let launch = Launch {
+                own_process_group: true,
+                ..Launch::new(OsStr::new("sh"), &args)
+            };
+            run(&launch, request).await.unwrap()
         }
 
         /// `len` pseudo-random bytes (a 64-bit LCG), the same every run.
@@ -994,14 +1041,24 @@ mod tests {
 
         #[tokio::test]
         async fn startup_files_that_eat_the_start_of_the_script_fail_the_framing() {
-            let request = Request::script(framed("echo ran"), LONG);
+            let request = Request::script(framed("echo ran"), Duration::from_secs(3));
             // Reads the script's first 40 bytes, one at a time: the brace
             // and the nonce line's start. What is left still parses, and
             // its command may run (plan §6.1 item 2's known limit), but
             // the nonce line never appears: the call fails, so a caller
             // re-reads after a mutation instead of trusting the output.
+            // Or, from a shell that reads its script line by line, the
+            // guard's `cat` drains the unread rest, nothing more runs and
+            // the call times out (stdin stays open).
             let done = behind("dd bs=1 count=40 of=/dev/null 2>/dev/null", &request).await;
-            assert_eq!(done.payload(), Err(MISSING), "never \"no output\"");
+            let interrupted = PayloadError::Interrupted {
+                exit: Exit::TimedOut,
+            };
+            let payload = done.payload();
+            assert!(
+                payload == Err(MISSING) || payload == Err(interrupted),
+                "never \"no output\": {payload:?}"
+            );
         }
 
         #[tokio::test]
