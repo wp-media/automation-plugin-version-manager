@@ -37,7 +37,8 @@ tests/e2e/sites/harness.sh down      # discard everything
 | `harness.sh ssh USER [CMD]` | SSH as a harness user (aliases `apvm-e2e-<user>` in `.state/ssh_config`). `ssh --qa [CMD]` logs in to the mirror (alias `apvm-qa`). |
 | `harness.sh reset [SITE…]` | Restores target sites (default: all), files and database, to their post-install snapshot in ≈ 0.3 s. Also restores the shared state checks may touch (see below). `reset qa` restores the mirror the same way. |
 | `harness.sh logs` | Container logs (the mirror's included), including sshd's. |
-| `verify.sh [-v] [GROUP…]` | Runs the checks of `harness sudo perms shells wpcli wpuser family ssh`. Writes `report.md` and `ssh-stderr/*.txt` to the results dir. Exits 1 if any check fails. |
+| `verify.sh [-v] [GROUP…]` | Runs the checks of `harness sudo perms shells wpcli wpuser family ssh`. Writes `report.md` and `ssh-stderr/*.txt` to the results dir. Exits 1 if any check fails. Needs the target (`up`). |
+| `verify.sh [-v] --qa` | Runs only group `qa` on the QA mirror (`up --qa`), see [QA mirror](#qa-mirror). Needs `APVM_BIN`. |
 
 **What a reset restores:**
 - each site's files (owners and modes included) and database;
@@ -66,6 +67,19 @@ tests/e2e/sites/harness.sh down      # discard everything
 - **Ports:** `APVM_E2E_QA_SSH_PORT` and `APVM_E2E_QA_HTTP_PORT`, default the base ports + 1000 (`3722`, `9722`); every port must be 1-65535 without a leading 0. Changing the HTTP port or the site path needs `down` + `up --qa`.
 - **Lifecycle:** downloads happen only at build. The first start installs the site and snapshots it (`reset qa` restores files, database and the shared state: `/tmp/apvm*`, `~/.wp-cli`, sudo timestamps); a restarted container keeps its state and is healthy again in seconds (`/run` is a tmpfs); a stop shuts MySQL down cleanly. Health = sshd, nginx, `php-fpm8.5` and `200` from WordPress.
 - **Host keys** go to `.state/known_hosts_qa`, not `known_hosts`: the target's file must hold only the target's keys (`ssh_e2e`'s `UpdateHostKeys` test counts them).
+
+**Checks** (`APVM_BIN=$PWD/target/debug/apvm tests/e2e/sites/verify.sh --qa`, ≈ 1 min; CI job `e2e-qa-mirror`), group `qa` in `checks/qa.sh`:
+
+| Check | Asserts |
+|---|---|
+| `qa.self-test` | `qa/tests/self-test.sh` passes; `qa/.local/plugins.lock` is git-ignored; `plugins.lock`'s slugs equal `capture.sh --slugs` |
+| `qa.facts` | `capture.sh` on the mirror: its `contract.*` lines equal `qa/facts.txt`, minus `qa/facts.ignore` (`if-absent:` lines only for plugins the build left out, per the image's `installed.lock`). The capture lands in `<results>/qa-capture.txt` |
+| `qa.info` | INFO: the capture's `info.*` lines (package builds, kernel, architecture, free space) |
+| `qa.identity` | `apvm server add` / `site add --no-test` / `site test --json` (home, inventory and cache in the run's scratch dir): login `ubuntu`, `www-data:www-data` via sudo, `plugins.lock`'s WordPress version, ready. apvm accepts only `[A-Za-z0-9._/\:+-]` local paths, so the checkout path must too |
+| `qa.wpcli-output` | INFO: `wp plugin list --format=json` with plugins loaded; FAIL unless the JSON is the last stdout line |
+| `qa.reset` | a changed `index.php` and `blogname` come back after `apvm-qa reset` |
+
+The run resets the mirror before and after the group, and on SIGINT/SIGTERM (exit 130).
 
 **Known differences from QA:** no HTTPS (siteurl scheme), a loopback URL, no other vhosts or PHP-FPM pools, no redis server, the admin-surface plugins only when supplied in `.state/qa.plugins.local`, synthetic content and users.
 

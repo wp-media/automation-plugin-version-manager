@@ -160,27 +160,44 @@ reset_sites() {
 	fi
 }
 
+# reset_qa — restores the QA mirror (`apvm-qa reset`: site files, database, shared
+# state). Called directly, never through `harness.sh reset`, which refuses while this run
+# holds the lock. A failed reset aborts the run, like reset_sites.
+reset_qa() {
+	local err
+	if ! err=$(qa_exec apvm-qa reset 2>&1 >/dev/null); then
+		echo "error: resetting the QA mirror failed, aborting: $err" >&2
+		exit 1
+	fi
+}
+
 # ---------------------------------------------------------------------------
 # Remote execution
 # ---------------------------------------------------------------------------
 
-# run_remote_with LOGIN REMOTE_COMMAND BODY — sends `printf nonce`, `LC_ALL=C` and BODY
-# on stdin to REMOTE_COMMAND over SSH as LOGIN. Sets RUN_RC (the ssh exit status),
-# RUN_RAW (all stdout), RUN_OUT (stdout after the nonce line), RUN_ERR (stderr) and
-# RUN_FRAMED (1 when the nonce came back, i.e. the script started); returns RUN_RC.
-run_remote_with() {
-	local login=$1 remote=$2 body=$3 nonce script
+# run_framed HOST REMOTE_COMMAND BODY — sends `printf nonce`, `LC_ALL=C` and BODY on
+# stdin to REMOTE_COMMAND over SSH to HOST (an alias of the generated ssh_config). Sets
+# RUN_RC (the ssh exit status), RUN_RAW (all stdout), RUN_OUT (stdout after the nonce
+# line), RUN_ERR (stderr) and RUN_FRAMED (1 when the nonce came back, i.e. the script
+# started); returns RUN_RC.
+run_framed() {
+	local host=$1 remote=$2 body=$3 nonce script
 	nonce=$(new_nonce)
 	script="printf '%s\\n' $(q "$nonce")
 LC_ALL=C; export LC_ALL
 $body"
-	RUN_RAW=$(printf '%s\n' "$script" | ssh_to "$login" "$remote" 2>"$WORK_DIR/stderr")
+	RUN_RAW=$(printf '%s\n' "$script" | ssh -F "$SSH_CONFIG" "$host" "$remote" 2>"$WORK_DIR/stderr")
 	RUN_RC=$?
 	RUN_ERR=$(cat "$WORK_DIR/stderr")
 	RUN_OUT=$(after_nonce "$nonce" "$RUN_RAW")
 	RUN_FRAMED=0
 	if grep -qxF -- "$nonce" <<<"$RUN_RAW"; then RUN_FRAMED=1; fi
 	return "$RUN_RC"
+}
+
+# run_remote_with LOGIN REMOTE_COMMAND BODY — run_framed as the target's LOGIN user.
+run_remote_with() {
+	run_framed "apvm-e2e-$1" "$2" "$3"
 }
 
 # run_remote LOGIN BODY — run_remote_with LOGIN 'sh -s' BODY (stdin delivery, §6.1).
