@@ -766,6 +766,7 @@ fn update_works_with_the_callers_error_type() {
 fn concurrent_updates_from_threads_all_land() {
     const THREADS: usize = 8;
     const EACH: usize = 5;
+    const QUEUE_WAIT: Duration = LOCK_WAIT.saturating_mul(30);
     let dir = TempDir::new();
     let path = Arc::new(dir.inventory());
     let start = Arc::new(Barrier::new(THREADS));
@@ -775,18 +776,20 @@ fn concurrent_updates_from_threads_all_land() {
             thread::spawn(move || {
                 start.wait();
                 for i in 0..EACH {
-                    // No time limit: what is tested is that no update is
-                    // lost. Waiters poll, so the lock is not handed out in
-                    // arrival order, and on a busy machine one thread can
-                    // wait out the other 39 updates (slow fsyncs) for over
-                    // `LOCK_WAIT`, which bounds a stuck holder, not a queue.
+                    // What is tested is that no update is lost, not how fast.
+                    // Waiters poll, so the lock is not handed out in arrival
+                    // order, and on a busy machine one thread can wait out the
+                    // other 39 updates (slow fsyncs) for over `LOCK_WAIT`,
+                    // which bounds a stuck holder, not a queue. `QUEUE_WAIT`
+                    // is far above any queue yet still turns a deadlock into
+                    // a failure instead of a hang.
                     let change = |inventory: &mut Inventory, _: &Fingerprint| {
                         // Widen the read-modify-write window: without the
                         // lock, these updates would overwrite each other.
                         thread::sleep(Duration::from_millis(2));
                         inventory.add_server(Server::new(format!("t{t}-{i}"), "h"))
                     };
-                    update_within(&path, change, Duration::MAX).unwrap();
+                    update_within(&path, change, QUEUE_WAIT).unwrap();
                 }
             })
         })
