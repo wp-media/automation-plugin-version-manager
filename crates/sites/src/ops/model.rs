@@ -716,6 +716,17 @@ pub enum PlanWarning {
         /// The slug.
         slug: Slug,
     },
+    /// A `--no-load` deactivation skips by WP-CLI's plugin name, which
+    /// other plugins share ([`PluginList::sharing_wp_cli_name`]): they are
+    /// not loaded during it either (plan P4.1).
+    NoLoadSkipsOthers {
+        /// The plugin deactivated.
+        slug: Slug,
+        /// The name `--skip-plugins` gets.
+        name: Slug,
+        /// The other plugins' main files, quoted and escaped.
+        files: Vec<String>,
+    },
 }
 
 /// Why a deactivation or activation step is there.

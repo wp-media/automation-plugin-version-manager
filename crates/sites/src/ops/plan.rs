@@ -839,7 +839,7 @@ fn invalid_request(problems: Vec<Problem>) -> Error {
 /// * `batch` - The batch-wide inputs
 /// * `input` - What the site reports
 fn draft_site(batch: &Batch<'_>, input: &SiteInput) -> SiteDraft {
-    let (mut items, warnings) = match batch.op {
+    let (mut items, mut warnings) = match batch.op {
         Op::Install(install) => (install_items(batch, install, input), Vec::new()),
         Op::Lifecycle { verb, plugins } => {
             let (slugs, warnings) = select(plugins, batch.hints, input);
@@ -855,6 +855,7 @@ fn draft_site(batch: &Batch<'_>, input: &SiteInput) -> SiteDraft {
     block_sibling_conflicts(batch, &mut items);
     add_switches(batch, input, &mut items);
     add_shared_data_notes(batch, input, &mut items);
+    warnings.extend(no_load_warnings(input, &items));
     let regular = input.regular.is_none() && items.iter().any(ItemDraft::is_shadowed);
     let steps: Vec<Step> = items
         .iter()
@@ -882,6 +883,57 @@ fn draft_site(batch: &Batch<'_>, input: &SiteInput) -> SiteDraft {
         pending_reads,
         data_active,
     }
+}
+
+/// A warning for each `--no-load` deactivation of an acting item whose
+/// WP-CLI name other plugins share (in the plugin list or the
+/// `REGULAR_PLUGINS` read, [`PluginList::sharing_wp_cli_name`]):
+/// `--skip-plugins=<name>` skips them too.
+///
+/// # Arguments
+///
+/// * `input` - What the site reports
+/// * `items` - The site's items
+fn no_load_warnings(input: &SiteInput, items: &[ItemDraft]) -> Vec<PlanWarning> {
+    let regular = input.regular.as_ref();
+    let deactivated = items
+        .iter()
+        .filter(|item| item.acts())
+        .flat_map(|item| &item.steps)
+        .filter_map(|(_, action, _)| match action {
+            Action::Deactivate {
+                slug,
+                mode: DeactivateMode::NoLoad,
+                ..
+            } => Some(slug),
+            _ => None,
+        });
+    let mut warnings = Vec::new();
+    for slug in deactivated {
+        let Some(target) = input
+            .plugins
+            .resolve(slug)
+            .or_else(|| regular.and_then(|list| list.resolve(slug)))
+        else {
+            continue;
+        };
+        let mut files: Vec<String> = [Some(&input.plugins), regular]
+            .into_iter()
+            .flatten()
+            .flat_map(|list| list.sharing_wp_cli_name(&target))
+            .map(|row| quoted(row.file()))
+            .collect();
+        files.sort();
+        files.dedup();
+        if !files.is_empty() {
+            warnings.push(PlanWarning::NoLoadSkipsOthers {
+                slug: slug.clone(),
+                name: target.wp_cli_name().clone(),
+                files,
+            });
+        }
+    }
+    warnings
 }
 
 /// The siblings named in `SharedDataKept`/`SharedDataRemoved` notes that

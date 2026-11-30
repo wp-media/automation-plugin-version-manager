@@ -572,6 +572,9 @@ action and one `Verify` predicate each, with `guards`), notes and warnings.
   matched by slug and variant) can be applied (a `compile_fail` doctest).
 - **Requirements:** `Requires PHP` / `Requires at least` warnings use an
   exact port of PHP 8.4's `version_compare` and WordPress's checks.
+- **`--no-load`:** skips by WP-CLI's plugin name; when other plugins share
+  it (`hello.php` and `hello/x.php`), the plan warns
+  (`PlanWarning::NoLoadSkipsOthers`): they are not loaded either.
 
 ## Staging (`ops::staging`, `remote::staging`)
 
