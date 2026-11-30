@@ -13,8 +13,10 @@
 //! - [`remedy`]: what the user can do about a failure, by code and by the
 //!   line ssh printed (plan §3.5 "Classification table").
 //! - [`render`]: the reports, as text and as `--json` documents.
-//! - [`bounded`]: runs tests concurrently, at most `jobs` at a time, results
-//!   in the order asked.
+//!
+//! Tests run concurrently through the library's
+//! [`fan_out`](apvm_sites::ops::runner::fan_out): at most `jobs` at a time,
+//! results in the order asked.
 //!
 //! Nothing here changes a server: the server check runs `id` and
 //! `command -v` as the login user, the site probe is read-only (plan
@@ -29,11 +31,9 @@ pub(crate) mod tests;
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::task::Poll;
 use std::time::Duration;
 
 use apvm_sites::remote::{HostKeyPolicy, ServerLimits, SshOptions, SshTransport};
@@ -51,7 +51,7 @@ use notices::Noticing;
 pub const SERVER_TEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How many tests run at once unless `-j` says otherwise (plan §5.1).
-pub const DEFAULT_JOBS: usize = 4;
+pub use apvm_sites::ops::runner::DEFAULT_JOBS;
 
 /// A future a [`Remote`] returns: it may borrow the remote and its
 /// arguments, and need not be `Send` (the CLI runs on one thread).
@@ -303,50 +303,4 @@ pub fn failed_tests(
         )
     };
     Err(Failure::TestFailed { message, code })
-}
-
-/// Run `tasks`, at most `jobs` at a time, and return their results in the
-/// order of `tasks` (whatever order they finish in).
-///
-/// # Arguments
-///
-/// * `tasks` - The futures to run
-/// * `jobs` - How many may run at once
-pub async fn bounded<'a, T>(tasks: Vec<LocalFuture<'a, T>>, jobs: NonZeroUsize) -> Vec<T> {
-    let mut done: Vec<Option<T>> = tasks.iter().map(|_| None).collect();
-    let mut queue = tasks.into_iter().enumerate();
-    let mut running: Vec<(usize, LocalFuture<'a, T>)> = Vec::new();
-    loop {
-        while running.len() < jobs.get() {
-            match queue.next() {
-                Some(task) => running.push(task),
-                None => break,
-            }
-        }
-        if running.is_empty() {
-            break;
-        }
-        std::future::poll_fn(|cx| {
-            let mut finished = false;
-            let mut index = 0;
-            while index < running.len() {
-                match running[index].1.as_mut().poll(cx) {
-                    Poll::Ready(value) => {
-                        let (position, _) = running.swap_remove(index);
-                        done[position] = Some(value);
-                        finished = true;
-                    }
-                    Poll::Pending => index += 1,
-                }
-            }
-            if finished {
-                Poll::Ready(())
-            } else {
-                Poll::Pending
-            }
-        })
-        .await;
-    }
-    // Every task ran to its end, so every slot is filled.
-    done.into_iter().flatten().collect()
 }

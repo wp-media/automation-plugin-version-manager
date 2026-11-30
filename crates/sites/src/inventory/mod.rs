@@ -22,7 +22,7 @@ mod validate;
 
 pub use model::{
     Defaults, EntityKind, Group, INVENTORY_VERSION, Owner, OwnershipPolicy, RunAs, Server, Site,
-    SshSettings,
+    SshSettings, WpUser,
 };
 pub use resolve::{
     BUILTIN_CONNECT_TIMEOUT_SECS, BUILTIN_MULTIPLEX, BUILTIN_REMOTE_TMP_DIR, BUILTIN_SSH_BINARY,
