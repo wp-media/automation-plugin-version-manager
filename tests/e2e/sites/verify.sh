@@ -3,7 +3,10 @@
 # verify.sh — verify the site-deployment plan's ground truth (§3.5) on the running harness.
 #
 # Usage: verify.sh [-v] [GROUP...]
+#        verify.sh [-v] --qa
 #   GROUP  harness | sudo | perms | shells | wpcli | wpuser | family | ssh  (default: all, in order)
+#   --qa   check only the QA mirror (harness.sh up --qa) against its baseline (plan P13.3);
+#          needs APVM_BIN, the apvm binary `qa.identity` runs
 #   -v     also print the observations of passing checks
 #
 # Each check prints PASS, FAIL, INFO (observed and recorded; the plan expects nothing
@@ -14,9 +17,10 @@
 # Optional: APVM_E2E_BACKWPUP_FREE_ZIP and APVM_E2E_BACKWPUP_PRO_ZIP (real BackWPup builds)
 # enable `family.real-backwpup`.
 #
-# Requires a running harness (harness.sh up), bash ≥ 3.2, OpenSSH and python3 ≥ 3.9.
-# One run at a time per checkout (a lock in .state). Every group starts from freshly
-# reset sites, and the run resets them again when it ends or is interrupted.
+# Requires a running harness (harness.sh up, or up --qa for --qa), bash ≥ 3.2, OpenSSH and
+# python3 ≥ 3.9. One run at a time per checkout (a lock in .state). Every group starts
+# from freshly reset sites (with --qa: the reset mirror), and the run resets them again
+# when it ends or is interrupted.
 set -uo pipefail
 
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" >/dev/null && pwd)
@@ -31,6 +35,7 @@ done
 
 ALL_GROUPS="harness sudo perms shells wpcli wpuser family ssh"
 LOCKED=0
+QA_MODE=0 # 1 with --qa: only group `qa`, on the QA mirror
 
 # usage — prints this file's header comment.
 usage() {
@@ -59,17 +64,60 @@ cleanup() {
 }
 
 # interrupted — INT/TERM trap: leaves the harness clean for the next run, then exits.
+# Calls the containers' reset directly: `harness.sh reset` refuses while this run holds
+# the lock.
 interrupted() {
 	trap - INT TERM
-	echo "interrupted: resetting the sites" >&2
-	target_exec apvm-e2e reset >/dev/null 2>&1
+	if [ "$QA_MODE" = 1 ]; then
+		echo "interrupted: resetting the QA mirror" >&2
+		qa_exec apvm-qa reset >/dev/null 2>&1
+	else
+		echo "interrupted: resetting the sites" >&2
+		target_exec apvm-e2e reset >/dev/null 2>&1
+	fi
 	exit 130
+}
+
+# reset_run — restores what the run checks (the target's sites, or the mirror with --qa)
+# before each group and at the end; a failed reset aborts the run.
+reset_run() {
+	if [ "$QA_MODE" = 1 ]; then
+		reset_qa
+	else
+		# shellcheck disable=SC2119 # no SITE argument = every site
+		reset_sites
+	fi
+}
+
+# load_env — reads the harness's .state/env (the settings `harness.sh up` used, whatever
+# this shell's APVM_E2E_* say) and checks that the service this run needs is up.
+load_env() {
+	local up="$SCRIPT_DIR/harness.sh up"
+	[ "$QA_MODE" = 0 ] || up="$up --qa"
+	[ -f "$ENV_FILE" ] || die "the harness is not up (run: $up)"
+	# Only the run's own service's variables are read below; drop stale ones first.
+	unset APVM_E2E_SITES APVM_E2E_QA
+	# shellcheck source=/dev/null
+	. "$ENV_FILE"
+	if [ "$QA_MODE" = 1 ]; then
+		[ "${APVM_E2E_QA:-}" = 1 ] || die "the QA mirror is not up (run: $up)"
+		# shellcheck disable=SC2034 # read by checks/qa.sh
+		QA_SITE_PATH=$APVM_E2E_QA_SITE_PATH QA_KNOWN_HOSTS=$APVM_E2E_QA_KNOWN_HOSTS
+	else
+		[ "${APVM_E2E_SITES:-}" = 1 ] || die "the target is not up (run: $up)"
+		# shellcheck disable=SC2034 # read by checks/*.sh
+		SSH_HOST=$APVM_E2E_SSH_HOST SSH_PORT=$APVM_E2E_SSH_PORT
+	fi
 }
 
 # write_report_header GROUPS — starts the Markdown report.
 write_report_header() {
 	{
-		echo "# APVM site-deployment E2E — ground truth (plan §3.5)"
+		if [ "$QA_MODE" = 1 ]; then
+			echo "# APVM site-deployment E2E — QA mirror (plan §3.7, P13)"
+		else
+			echo "# APVM site-deployment E2E — ground truth (plan §3.5)"
+		fi
 		echo
 		echo "- Date: $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 		echo "- Host: $(uname -sm), $(ssh -V 2>&1)"
@@ -92,6 +140,7 @@ main() {
 	while [ $# -gt 0 ]; do
 		case $1 in
 		-v) VERBOSE=1 ;;
+		--qa) QA_MODE=1 ;;
 		-h | --help)
 			usage
 			return 0
@@ -110,14 +159,13 @@ main() {
 		esac
 		shift
 	done
+	if [ "$QA_MODE" = 1 ]; then
+		[ -z "$groups" ] || die "--qa runs only the QA mirror's checks; it takes no GROUP"
+		groups=qa
+	fi
 	[ -n "$groups" ] || groups=$ALL_GROUPS
 
-	[ -f "$ENV_FILE" ] || die "the harness is not up (run: $SCRIPT_DIR/harness.sh up)"
-	# The address `harness.sh up` used, whatever this shell's APVM_E2E_* say.
-	# shellcheck source=/dev/null
-	. "$ENV_FILE"
-	# shellcheck disable=SC2034 # read by checks/*.sh
-	SSH_HOST=$APVM_E2E_SSH_HOST SSH_PORT=$APVM_E2E_SSH_PORT
+	load_env
 	command -v python3 >/dev/null || die "python3 is required"
 	trap cleanup EXIT
 	acquire_lock
@@ -128,18 +176,18 @@ main() {
 	SAMPLES_DIR="$RESULTS_DIR/ssh-stderr"
 	rm -rf "$SAMPLES_DIR"
 	mkdir -p "$SAMPLES_DIR"
-	SITE_TABLE=$(target_exec apvm-e2e sites) || die "cannot reach the target container"
+	if [ "$QA_MODE" = 0 ]; then
+		SITE_TABLE=$(target_exec apvm-e2e sites) || die "cannot reach the target container"
+	fi
 
 	write_report_header "$groups"
 	for group in $groups; do
 		echo "== $group"
 		printf '## %s\n\n' "$group" >>"$REPORT"
-		# shellcheck disable=SC2119 # no SITE argument = every site
-		reset_sites
+		reset_run
 		"group_$group"
 	done
-	# shellcheck disable=SC2119
-	reset_sites
+	reset_run
 	summary
 	[ "$COUNT_FAIL" -eq 0 ]
 }
