@@ -281,12 +281,45 @@ pub(crate) fn variant_replaced(
     })
 }
 
+/// A marker check's status when the needle is in the file.
+pub(crate) const MARKER_FOUND: i32 = 0;
+/// A marker check's status when the file holds no needle (grep's 1,
+/// remapped: `sudo -n` also exits 1 when it refuses).
+pub(crate) const MARKER_ABSENT: i32 = 3;
+
+/// The marker check (plan §6.9): a constant `sh` script whose data are
+/// positional parameters (`$1` the needle, `$2` the file), like the
+/// probe's walk. It answers [`MARKER_FOUND`], [`MARKER_ABSENT`], or 2
+/// with a message:
+///
+/// - A path that exists but is not a regular file (a FIFO, a device, a
+///   link to `/dev/zero`) is refused before `grep` opens it, so it can
+///   never block the site until its timeout (audit F1). GNU grep's
+///   `-D skip` would do this too, but busybox grep has no `-D`. A swap
+///   between the test and `grep` needs the site's own files to change
+///   mid-check; it costs at most that site's timeout.
+/// - grep's "no match" (1) becomes [`MARKER_ABSENT`], so a refused `sudo`
+///   (1), a missing `sh` or `grep` (126, 127) or an unreadable file (2)
+///   is never read as "absent" (audit F2).
+const MARKER_CHECK: &str = r#"'if [ -e "$2" ] && [ ! -f "$2" ]; then
+  echo "not a regular file" >&2
+  exit 2
+fi
+grep -F -q -- "$1" "$2"
+case $? in
+  0) exit 0 ;;
+  1) exit 3 ;;
+  *) exit 2 ;;
+esac'"#;
+
 /// The marker checks of `slug`, a folder plugin in `plugins_dir`: for each
 /// of its hint's variants with a marker, the variant's index and
-/// `grep -F -q -- '<needle>' '<plugins_dir>/<slug>/<marker path>'`, run as
-/// `identity` (plan §6.9). Status 0 means the needle is in the file; any
-/// other (no match, no such file, unreadable, a refused `sudo`) means it
-/// was not found, so a failure can never name a variant.
+/// `env -u BASH_ENV -u ENV -u CDPATH sh -c '<MARKER_CHECK>' sh '<needle>'
+/// '<plugins_dir>/<slug>/<marker path>'`, run as `identity` (plan §6.9;
+/// the variables that would make `sh` read code are removed, as for the
+/// walk). Read the status with [`marker_answer`]: only [`MARKER_FOUND`]
+/// and [`MARKER_ABSENT`] are answers; anything else (an unreadable file, a
+/// refused `sudo`) means the variant cannot be told.
 ///
 /// # Arguments
 ///
@@ -307,16 +340,44 @@ pub(crate) fn marker_statements(
         .filter_map(|(index, variant)| {
             let marker = variant.marker.as_ref()?;
             let file = format!("{dir}/{slug}/{}", marker.path);
-            let args = vec![
-                Word::lit("-F"),
-                Word::lit("-q"),
-                Word::lit("--"),
+            let mut args: Vec<Word> = ["-u", "BASH_ENV", "-u", "ENV", "-u", "CDPATH", "sh", "-c"]
+                .into_iter()
+                .map(Word::lit)
+                .collect();
+            args.extend([
+                Word::lit(MARKER_CHECK),
+                Word::lit("sh"),
                 Word::checked(&marker.needle),
                 Word::checked(&file),
-            ];
-            Some((index, Statement::as_identity(identity, "grep", args)))
+            ]);
+            Some((index, Statement::as_identity(identity, "env", args)))
         })
         .collect()
+}
+
+/// What one marker check answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MarkerAnswer {
+    /// The needle is in the file.
+    Found,
+    /// The file holds no needle.
+    Absent,
+    /// The check could not tell (an unreadable or irregular file, a
+    /// refused `sudo`, a missing program): the variant must not be named.
+    Unreadable,
+}
+
+/// The answer of a marker check that exited `status` ([`MARKER_CHECK`]).
+///
+/// # Arguments
+///
+/// * `status` - The check's exit status
+pub(crate) fn marker_answer(status: i32) -> MarkerAnswer {
+    match status {
+        MARKER_FOUND => MarkerAnswer::Found,
+        MARKER_ABSENT => MarkerAnswer::Absent,
+        _ => MarkerAnswer::Unreadable,
+    }
 }
 
 /// The variant an installed plugin is, from the variants whose marker was
@@ -632,27 +693,113 @@ mod tests {
             .iter()
             .map(|(index, statement)| (*index, statement.render()))
             .collect();
+        let check = |needle: &str| {
+            format!(
+                "sudo -n -u 'www-data' -g 'web' -- env -u BASH_ENV -u ENV -u CDPATH sh -c \
+                 {MARKER_CHECK} sh {needle} '/srv/a b/plugins/pro/inc/License.php'"
+            )
+        };
         assert_eq!(
             rendered,
-            [
-                (
-                    0,
-                    "sudo -n -u 'www-data' -g 'web' -- grep -F -q -- 'x.de/' \
-                     '/srv/a b/plugins/pro/inc/License.php'"
-                        .to_string()
-                ),
-                (
-                    1,
-                    r"sudo -n -u 'www-data' -g 'web' -- grep -F -q -- 'it'\''s\x' '/srv/a b/plugins/pro/inc/License.php'"
-                        .to_string()
-                ),
-            ]
+            [(0, check("'x.de/'")), (1, check(r"'it'\''s\x'"))]
         );
+        // The script: a fixed-string, option-safe grep that never opens a
+        // path that is not a regular file, and a "no match" no refused
+        // sudo can fake.
+        for part in [
+            r#"[ -e "$2" ] && [ ! -f "$2" ]"#,
+            r#"grep -F -q -- "$1" "$2""#,
+            "0) exit 0 ;;",
+            "1) exit 3 ;;",
+            "*) exit 2 ;;",
+        ] {
+            assert!(MARKER_CHECK.contains(part), "{part}");
+        }
+        assert!(!MARKER_CHECK[1..MARKER_CHECK.len() - 1].contains('\''));
         assert!(
             marker_statements(&Identity::Login, "/p", &slug("p"), &unmarked(&["free"])).is_empty()
         );
         assert!(has_markers(&pro()));
         assert!(!has_markers(&unmarked(&["free"])));
+    }
+
+    #[test]
+    fn only_found_and_absent_are_marker_answers() {
+        assert_eq!(marker_answer(MARKER_FOUND), MarkerAnswer::Found);
+        assert_eq!(marker_answer(MARKER_ABSENT), MarkerAnswer::Absent);
+        // grep's own "no match", a refused sudo, an unreadable file, a
+        // missing program: never an answer.
+        for status in [1, 2, 126, 127, 255] {
+            assert_eq!(marker_answer(status), MarkerAnswer::Unreadable, "{status}");
+        }
+    }
+
+    /// Run [`MARKER_CHECK`] through this machine's `sh` and `grep` for
+    /// `needle` in `file`, failing when it takes over 10 s (a check that
+    /// blocks on a FIFO).
+    ///
+    /// # Returns
+    ///
+    /// Its exit status and stderr.
+    #[cfg(unix)]
+    fn run_check(needle: &str, file: &std::path::Path) -> (i32, String) {
+        use std::time::{Duration, Instant};
+        let script = MARKER_CHECK.trim_matches('\'');
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", script, "sh", needle])
+            .arg(file)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() > deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("the check blocked on {}", file.display());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let mut stderr = String::new();
+        std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr).unwrap();
+        (status.code().unwrap(), stderr)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_check_answers_at_once_for_fifos_devices_and_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        std::fs::write(path("License.php"), "<?php $u = 'https://x.de/';\n").unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(path("fifo"))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        std::os::unix::fs::symlink("/dev/zero", path("zero")).unwrap();
+        std::os::unix::fs::symlink(path("nowhere"), path("dangling")).unwrap();
+        std::fs::create_dir(path("dir")).unwrap();
+        assert_eq!(
+            run_check("https://x.de/", &path("License.php")).0,
+            MARKER_FOUND
+        );
+        assert_eq!(run_check("-x.com", &path("License.php")).0, MARKER_ABSENT);
+        for irregular in ["fifo", "zero", "dir"] {
+            assert_eq!(
+                run_check("x", &path(irregular)),
+                (2, "not a regular file\n".to_string()),
+                "{irregular}"
+            );
+        }
+        for missing in ["missing", "dangling"] {
+            let (status, stderr) = run_check("x", &path(missing));
+            assert_eq!(status, 2, "{missing}: {stderr}");
+            assert!(!stderr.is_empty(), "{missing}: grep says why");
+        }
     }
 
     #[test]

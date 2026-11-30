@@ -260,7 +260,7 @@ impl PluginRow {
     /// The name WP-CLI's `get_plugin_name()` gives the file before any
     /// disambiguation: the folder, or the file name without its `.php`
     /// suffix (PHP's `basename( $file, '.php' )`).
-    fn fetch_name(&self) -> &str {
+    pub(crate) fn fetch_name(&self) -> &str {
         match self.file.split_once('/') {
             Some((folder, _)) => folder,
             None => self.file.strip_suffix(".php").unwrap_or(&self.file),

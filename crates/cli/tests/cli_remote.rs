@@ -855,9 +855,19 @@ fn wp_list_shows_every_site_with_variants_and_an_unreachable_one_fails_alone() {
         "{progress}"
     );
     assert!(progress.contains("de: checking variants\n"), "{progress}");
+    // The pro without a license file is unknown, and says why (audit F2:
+    // a marker check that cannot tell is a warning, never "absent").
+    let warning =
+        "warn  unknown: cannot read the variant markers of 'backwpup-pro' (exit 2: grep: ";
+    let (before, after) = progress.split_once(warning).expect("the warning");
     assert!(
-        progress.ends_with(
-            "down: ✗ failed (ssh_unreachable)\nError: 1 of 4 sites could not be listed\n"
+        before.ends_with("down: ✗ failed (ssh_unreachable)\n"),
+        "{progress}"
+    );
+    assert!(
+        after.ends_with(
+            "/backwpup-pro/inc/Pro/License/License.php: No such file or directory); its variant \
+             is unknown\nError: 1 of 4 sites could not be listed\n"
         ),
         "{progress}"
     );
@@ -959,6 +969,71 @@ fn wp_list_json_reports_each_site_and_filters_plugins() {
         "{}",
         stdout(&out)
     );
+}
+
+#[test]
+fn wp_list_never_blocks_on_or_guesses_from_an_irregular_or_unreadable_marker() {
+    let Some(lab) = Lab::new() else { return };
+    // `fifo`: a FIFO at the marker path, which a plain grep would wait on
+    // until the site's timeout (audit F1); `locked`: a license no one may
+    // read (audit F3).
+    let license = |root: &str| {
+        lab.path(&format!(
+            "{root}/wp-content/plugins/backwpup-pro/inc/Pro/License/License.php"
+        ))
+    };
+    for root in ["fifo", "locked"] {
+        lab.wordpress(root);
+        lab.plugins(root, None);
+    }
+    let made = std::process::Command::new("mkfifo")
+        .arg(license("fifo"))
+        .status()
+        .expect("mkfifo runs");
+    assert!(made.success());
+    fs::write(license("locked"), "<?php $u = 'https://backwpup.de/';\n").expect("license");
+    set_mode(&license("locked"), 0o000);
+    // root reads it all the same: that part is then not checked.
+    let locked = fs::read(license("locked")).is_err();
+    let sites = [quick_site(&lab, "fifo"), quick_site(&lab, "locked")].join(", ");
+    lab.write_inventory("", &sites);
+    let started = std::time::Instant::now();
+    let out = lab.run(&["wp", "list", "-s", "fifo,locked", "backwpup-pro", "--json"]);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "the FIFO blocked the check"
+    );
+    assert_exit(&out, 0);
+    let doc = json(&out);
+    let site = |index: usize| &doc["sites"][index];
+    assert_eq!(site(0)["plugins"][0]["variant"], "pro-?", "{doc}");
+    assert_eq!(
+        site(0)["warnings"],
+        serde_json::json!([
+            "cannot read the variant markers of 'backwpup-pro' (exit 2: not a regular file); its \
+             variant is unknown"
+        ])
+    );
+    if locked {
+        assert_eq!(site(1)["plugins"][0]["variant"], "pro-?", "{doc}");
+        let warning = site(1)["warnings"][0].as_str().expect("a warning");
+        assert!(
+            warning
+                .starts_with("cannot read the variant markers of 'backwpup-pro' (exit 2: grep: ")
+                && warning.ends_with("License.php: Permission denied); its variant is unknown"),
+            "{warning}"
+        );
+    }
+    set_mode(&license("locked"), 0o600);
+}
+
+/// A site record `id` at the lab's root `id`, with a 10 s command
+/// timeout (a check that blocks fails fast).
+fn quick_site(lab: &Lab, id: &str) -> String {
+    lab.site_json(id, id).replace(
+        "\"command_timeout_secs\": 60",
+        "\"command_timeout_secs\": 10",
+    )
 }
 
 #[test]
