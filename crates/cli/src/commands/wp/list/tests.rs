@@ -202,7 +202,8 @@ fn the_text_report_is_one_table_then_failures_then_the_summary() {
         "blog   backwpup-pro  inactive  —        (pro-?)",
         "empty  —             —         —        no plugins",
         &format!("✗ ftp: timeout: {error}"),
-        "  diagnose: apvm site test ftp",
+        // `site test` cannot tell why a command timed out: the log can.
+        "  diagnose: see the run log /home/u/.apvm/logs/sites/2026-11-30T10-00-00Z-list.log",
         "3 of 4 sites listed; 1 failed. Log: /home/u/.apvm/logs/sites/2026-11-30T10-00-00Z-list.log",
     ];
     assert_eq!(
@@ -221,7 +222,65 @@ fn the_text_report_is_one_table_then_failures_then_the_summary() {
     let down = [result("ftp", 3, Err(&error))];
     let text = list_text(&down, false, None);
     assert!(text.starts_with("✗ ftp: timeout: "), "{text}");
+    assert!(
+        !text.contains("diagnose"),
+        "no log, nowhere to point: {text}"
+    );
     assert!(text.ends_with("0 of 1 site listed; 1 failed.\n"), "{text}");
+}
+
+#[test]
+fn failures_point_to_site_test_only_when_it_reproduces_them() {
+    let log = Path::new("/l/x-list.log");
+    for code in [
+        Code::SshMissing,
+        Code::SshAuthFailed,
+        Code::SshHostKeyUnknown,
+        Code::SshHostKeyChanged,
+        Code::SshUnreachable,
+        Code::SshTimeout,
+        Code::SshConnectionLost,
+        Code::SshFailed,
+        Code::SudoMissing,
+        Code::SudoPasswordRequired,
+        Code::SudoNotAllowed,
+        Code::SudoRequiretty,
+        Code::OwnerIsRoot,
+        Code::PluginsDirMismatch,
+        Code::WpCliMissing,
+        Code::NotWordpress,
+        Code::WpNotInstalled,
+        Code::PluginsDirNotWritable,
+        Code::ProbeFailed,
+        Code::WpUserMissing,
+        Code::WpUserInvalid,
+    ] {
+        assert_eq!(
+            diagnosis("ftp", code, Some(log)).as_deref(),
+            Some("apvm site test ftp"),
+            "{code:?}"
+        );
+    }
+    for code in [
+        Code::Timeout,
+        Code::WpCommandFailed,
+        Code::ProcessFailed,
+        Code::InternalError,
+        Code::InvalidInput,
+    ] {
+        assert_eq!(
+            diagnosis("ftp", code, Some(log)).as_deref(),
+            Some("see the run log /l/x-list.log"),
+            "{code:?}"
+        );
+        assert_eq!(diagnosis("ftp", code, None), None, "{code:?}");
+    }
+    // The log path is escaped like any other text.
+    let odd = Path::new("/l/\u{1b}x.log");
+    assert_eq!(
+        diagnosis("ftp", Code::Timeout, Some(odd)).as_deref(),
+        Some(r"see the run log /l/\u{1b}x.log")
+    );
 }
 
 #[test]
@@ -253,6 +312,10 @@ fn the_json_report_has_every_site_and_its_plugins_unescaped() {
         Some("pro-?"),
     )]);
     shop.plugins[0].title = Some("T\u{1b}".into());
+    shop.plugins
+        .push(plugin("akismet", PluginStatus::Inactive, None));
+    shop.plugins
+        .push(plugin("backwpup", PluginStatus::Active, Some("free")));
     shop.unnamed = 2;
     shop.warnings = vec![ListWarning::UnnamedPlugins { count: 2 }];
     let error = timeout();
@@ -275,7 +338,15 @@ fn the_json_report_has_every_site_and_its_plugins_unescaped() {
                     "plugins": [{
                         "name": "backwpup-pro", "status": "active", "version": "1.0",
                         "file": "backwpup-pro/backwpup-pro.php", "title": "T\u{1b}",
-                        "variant": "pro-?"
+                        "variant": "pro-?", "variant_known": false
+                    }, {
+                        "name": "akismet", "status": "inactive", "version": "1.0",
+                        "file": "akismet/akismet.php", "title": "akismet title",
+                        "variant": null, "variant_known": null
+                    }, {
+                        "name": "backwpup", "status": "active", "version": "1.0",
+                        "file": "backwpup/backwpup.php", "title": "backwpup title",
+                        "variant": "free", "variant_known": true
                     }],
                     "unnamed": 2,
                     "warnings": [

@@ -8,19 +8,21 @@
 //! The library lists each site ([`apvm_sites::ops::list`]: probe, `wp
 //! plugin list`, marker checks), `-j` at a time and 4 per server, retrying
 //! connection failures. Every site's result is shown, in inventory order;
-//! a site that could not be listed is reported with its code and makes
-//! the command exit 1, without hiding the others (plan §9 item 8). Each
-//! run writes a log (`~/.apvm/logs/sites/<time>-list.log`, newest 50 kept).
+//! a site that could not be listed is reported with its code and where to
+//! look next ([`diagnosis`]), and makes the command exit 1, without hiding
+//! the others (plan §9 item 8). Each run writes a log
+//! (`~/.apvm/logs/sites/<time>-list.log`, newest 50 kept).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use apvm_sites::ops::list::{ListFilter, SiteListing, list};
+use apvm_sites::ops::model::SiteVariant;
 use apvm_sites::ops::runner::SiteRun;
 use apvm_sites::remote::{HostKeyPolicy, Transport};
 use apvm_sites::wp::PluginStatus;
 use apvm_sites::{
-    Error, Fanout, LogFileReporter, PluginHints, ResolvedServer, SiteReporter, TargetWarning,
+    Code, Error, Fanout, LogFileReporter, PluginHints, ResolvedServer, SiteReporter, TargetWarning,
     printable,
 };
 use clap::{Args, ValueEnum};
@@ -316,8 +318,9 @@ fn site_warnings(results: &[SiteResult<'_>]) -> Vec<(String, String)> {
 /// The text report: one table of every listed site's plugins
 /// (`SITE  PLUGIN  STATUS  VERSION  NAME`, the variant after the name; a
 /// site without plugins to show gets one row saying so),
-/// then one line per site that could not be listed, then the summary.
-/// Text from the sites is escaped.
+/// then one line per site that could not be listed (with its
+/// [`diagnosis`] when there is one), then the summary. Text from the sites
+/// is escaped.
 ///
 /// # Arguments
 ///
@@ -345,16 +348,60 @@ pub fn list_text(results: &[SiteResult<'_>], filtered: bool, log: Option<&Path>)
     for result in results {
         if let Err(error) = result.outcome {
             text.push_str(&format!(
-                "✗ {}: {}: {}\n  diagnose: apvm site test {}\n",
+                "✗ {}: {}: {}\n",
                 result.id,
                 error.code(),
                 printable(&error.to_string()),
-                result.id
             ));
+            if let Some(diagnosis) = diagnosis(result.id, error.code(), log) {
+                text.push_str(&format!("  diagnose: {diagnosis}\n"));
+            }
         }
     }
     text.push_str(&summary(results, log));
     text
+}
+
+/// Where to look next for a site that failed with `code`: `apvm site test
+/// <id>` when that command reproduces the failure (the connection, sudo,
+/// and the probe's own codes); otherwise the run log, which has every
+/// command's output (none without a log). Remedies are not used: they name
+/// flags `wp list` lacks (`--trust-new-host-key`).
+///
+/// # Arguments
+///
+/// * `id` - The site id
+/// * `code` - Its failure's code
+/// * `log` - The run log, if one was written
+fn diagnosis(id: &str, code: Code, log: Option<&Path>) -> Option<String> {
+    if site_test_diagnoses(code) {
+        return Some(format!("apvm site test {id}"));
+    }
+    log.map(|log| format!("see the run log {}", printable(&log.display().to_string())))
+}
+
+/// Whether `apvm site test` reports failures of `code`: SSH (`ssh_*`),
+/// sudo (`sudo_*`) and the probe's findings.
+///
+/// # Arguments
+///
+/// * `code` - A failure's code
+fn site_test_diagnoses(code: Code) -> bool {
+    let text = code.as_str();
+    text.starts_with("ssh_")
+        || text.starts_with("sudo_")
+        || matches!(
+            code,
+            Code::OwnerIsRoot
+                | Code::PluginsDirMismatch
+                | Code::WpCliMissing
+                | Code::NotWordpress
+                | Code::WpNotInstalled
+                | Code::PluginsDirNotWritable
+                | Code::ProbeFailed
+                | Code::WpUserMissing
+                | Code::WpUserInvalid
+        )
 }
 
 /// A listed site's rows.
@@ -481,6 +528,9 @@ struct PluginJson<'a> {
     /// Its variant (`pro-en`; `pro-?` when undetermined), for plugins of
     /// apvm projects with variants.
     variant: Option<&'a str>,
+    /// Whether `variant` names the variant (`false` for `pro-?`); `null`
+    /// without a variant.
+    variant_known: Option<bool>,
 }
 
 /// Why a site could not be listed.
@@ -494,7 +544,7 @@ struct ErrorJson {
 
 /// The `--json` document: `{"schema": 1, "ok", "sites": [{"site", "ok",
 /// "attempts", "plugins": [{"name", "status", "version", "file", "title",
-/// "variant"}], "unnamed", "warnings"} | {"site", "ok": false, "attempts",
+/// "variant", "variant_known"}], "unnamed", "warnings"} | {"site", "ok": false, "attempts",
 /// "error": {"code", "message"}}], "warnings", "log"}`.
 ///
 /// # Arguments
@@ -567,6 +617,10 @@ fn plugin_json(plugin: &apvm_sites::ops::list::ListedPlugin) -> PluginJson<'_> {
             .variant
             .as_ref()
             .map(|variant| variant.label.as_str()),
+        variant_known: plugin
+            .variant
+            .as_ref()
+            .map(|variant| matches!(variant.detected, SiteVariant::Known(_))),
     }
 }
 

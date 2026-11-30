@@ -916,9 +916,11 @@ fn wp_list_json_reports_each_site_and_filters_plugins() {
         de["plugins"],
         serde_json::json!([
             {"name": "backwpup", "status": "active", "version": "5.7.6",
-             "file": "backwpup/backwpup.php", "title": "BackWPup", "variant": "free"},
+             "file": "backwpup/backwpup.php", "title": "BackWPup", "variant": "free",
+             "variant_known": true},
             {"name": "backwpup-pro", "status": "inactive", "version": "5.7.6",
-             "file": "backwpup-pro/backwpup.php", "title": "BackWPup Pro", "variant": "pro-de"}
+             "file": "backwpup-pro/backwpup.php", "title": "BackWPup Pro", "variant": "pro-de",
+             "variant_known": true}
         ])
     );
     assert_eq!(doc["sites"][1]["plugins"][1]["variant"], "pro-en");
@@ -940,7 +942,8 @@ fn wp_list_json_reports_each_site_and_filters_plugins() {
     assert_eq!(
         doc["sites"][0]["plugins"],
         serde_json::json!([{"name": "mu", "status": "must-use", "version": null,
-            "file": "mu.php", "title": "MU \u{1b}[31m", "variant": null}])
+            "file": "mu.php", "title": "MU \u{1b}[31m", "variant": null,
+            "variant_known": null}])
     );
     let down = &doc["sites"][1];
     assert_eq!(down["error"]["code"], "ssh_unreachable");
@@ -1007,6 +1010,7 @@ fn wp_list_never_blocks_on_or_guesses_from_an_irregular_or_unreadable_marker() {
     let doc = json(&out);
     let site = |index: usize| &doc["sites"][index];
     assert_eq!(site(0)["plugins"][0]["variant"], "pro-?", "{doc}");
+    assert_eq!(site(0)["plugins"][0]["variant_known"], false, "{doc}");
     assert_eq!(
         site(0)["warnings"],
         serde_json::json!([
