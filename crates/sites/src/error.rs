@@ -107,6 +107,31 @@ pub enum Code {
     /// A probe step printed something apvm cannot read with certainty
     /// (`probe_failed`).
     ProbeFailed,
+    /// Two variants of one slug were requested together, or two siblings
+    /// that conflict when active were activated together without keeping
+    /// both (`variant_conflict`).
+    VariantConflict,
+    /// The site sets `DISALLOW_FILE_MODS`, and the step would change plugin
+    /// files (`file_mods_disallowed`).
+    FileModsDisallowed,
+    /// The site is a multisite, where apvm does not change plugins yet
+    /// (`multisite_unsupported`).
+    MultisiteUnsupported,
+    /// What a site reports cannot tell which plugin a slug names, or its
+    /// status (`undetermined`).
+    Undetermined,
+    /// The plugin is not installed, and the operation needs it
+    /// (`not_installed`).
+    NotInstalled,
+    /// The plugin is already installed, and the install policy refuses to
+    /// replace it (`already_installed`).
+    AlreadyInstalled,
+    /// The plugin is a must-use plugin or a drop-in, which apvm never
+    /// changes (`unmanaged_plugin`).
+    UnmanagedPlugin,
+    /// Plugins require each other in a cycle, so no activation order exists
+    /// (`dependency_cycle`).
+    DependencyCycle,
 
     // The WordPress user (plan §6.16).
     /// No WordPress user may act on plugins, and the site does not opt out
@@ -151,6 +176,14 @@ impl Code {
             Self::PluginsDirNotWritable => "plugins_dir_not_writable",
             Self::Timeout => "timeout",
             Self::ProbeFailed => "probe_failed",
+            Self::VariantConflict => "variant_conflict",
+            Self::FileModsDisallowed => "file_mods_disallowed",
+            Self::MultisiteUnsupported => "multisite_unsupported",
+            Self::Undetermined => "undetermined",
+            Self::NotInstalled => "not_installed",
+            Self::AlreadyInstalled => "already_installed",
+            Self::UnmanagedPlugin => "unmanaged_plugin",
+            Self::DependencyCycle => "dependency_cycle",
             Self::WpUserMissing => "wp_user_missing",
             Self::WpUserInvalid => "wp_user_invalid",
         }
@@ -624,6 +657,14 @@ mod tests {
         );
         assert_eq!(Code::Timeout.as_str(), "timeout");
         assert_eq!(Code::ProbeFailed.as_str(), "probe_failed");
+        assert_eq!(Code::VariantConflict.as_str(), "variant_conflict");
+        assert_eq!(Code::FileModsDisallowed.as_str(), "file_mods_disallowed");
+        assert_eq!(Code::MultisiteUnsupported.as_str(), "multisite_unsupported");
+        assert_eq!(Code::Undetermined.as_str(), "undetermined");
+        assert_eq!(Code::NotInstalled.as_str(), "not_installed");
+        assert_eq!(Code::AlreadyInstalled.as_str(), "already_installed");
+        assert_eq!(Code::UnmanagedPlugin.as_str(), "unmanaged_plugin");
+        assert_eq!(Code::DependencyCycle.as_str(), "dependency_cycle");
         assert_eq!(Code::WpUserMissing.as_str(), "wp_user_missing");
         assert_eq!(Code::WpUserInvalid.as_str(), "wp_user_invalid");
     }
