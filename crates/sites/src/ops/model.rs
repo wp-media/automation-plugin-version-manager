@@ -840,7 +840,9 @@ pub struct Step {
     /// Earlier steps (indexes into [`SitePlan::steps`]) whose failure
     /// blocks this one although they belong to another item: the pass-1
     /// deactivations of family members in this batch, before a pass-2 step
-    /// (plan §6.3: the confirmed plan assumed them inactive).
+    /// of an item that runs an uninstall routine (uninstall, reset,
+    /// reinstall; plan §6.3: the confirmed plan assumed them inactive). A
+    /// `delete` runs no routine, so it has none.
     pub guards: Vec<usize>,
 }
 

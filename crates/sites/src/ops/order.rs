@@ -255,14 +255,23 @@ fn dependency_edges(slugs: &[&Slug], deps: &BTreeMap<Slug, DepInfo>) -> Vec<(usi
     edges
 }
 
-/// Guard every pass-2 step with the pass-1 deactivations of other items
-/// whose plugin is in the same family (plan §6.3 failure propagation).
+/// Guard the pass-2 steps of every item that runs an uninstall routine
+/// (uninstall, reset, reinstall) with the pass-1 deactivations of other
+/// items whose plugin is in the same family (plan §6.3 failure
+/// propagation): the routine's effect on shared data depends on whether
+/// the sibling is loaded. A `delete` runs no routine, so it never waits
+/// for a sibling (plan §6.9).
 ///
 /// # Arguments
 ///
 /// * `steps` - The sequenced steps
 /// * `family` - The family a slug belongs to
 fn set_guards(steps: &mut [Step], family: &dyn Fn(&Slug) -> Option<String>) {
+    let routines: BTreeSet<usize> = steps
+        .iter()
+        .filter(|s| matches!(s.action, Action::Uninstall { .. } | Action::Reset { .. }))
+        .map(|s| s.item)
+        .collect();
     let pass1: Vec<(usize, usize, Option<String>)> = steps
         .iter()
         .enumerate()
@@ -270,7 +279,7 @@ fn set_guards(steps: &mut [Step], family: &dyn Fn(&Slug) -> Option<String>) {
         .map(|(index, step)| (index, step.item, family(step.action.slug())))
         .collect();
     for step in steps.iter_mut().filter(|s| s.phase == Phase::Remove) {
-        let Some(own) = family(step.action.slug()) else {
+        let Some(own) = family(step.action.slug()).filter(|_| routines.contains(&step.item)) else {
             step.guards.clear();
             continue;
         };
@@ -339,6 +348,12 @@ mod tests {
     /// An uninstall step of `item`.
     fn uninstall(item: usize, name: &str) -> Step {
         let action = Action::Uninstall { slug: slug(name) };
+        Step::new(item, Phase::Remove, action, Verify::Absent)
+    }
+
+    /// A delete step of `item`.
+    fn delete(item: usize, name: &str) -> Step {
+        let action = Action::Delete { slug: slug(name) };
         Step::new(item, Phase::Remove, action, Verify::Absent)
     }
 
@@ -523,6 +538,8 @@ mod tests {
             uninstall(1, "pro"),
             deactivate(2, "other"),
             uninstall(2, "other"),
+            deactivate(3, "free"),
+            delete(3, "free"),
         ];
         let sequenced = sequence(steps, &BTreeMap::new(), &family);
         let guards: Vec<(String, Vec<usize>)> = sequenced
@@ -536,11 +553,14 @@ mod tests {
                 ("free".into(), vec![]),
                 ("pro".into(), vec![]),
                 ("other".into(), vec![]),
-                // free's uninstall waits for pro's deactivation (step 1),
-                // pro's for free's (step 0); `other` for nobody.
-                ("free".into(), vec![1]),
-                ("pro".into(), vec![0]),
+                ("free".into(), vec![]),
+                // free's uninstall waits for the other items' family
+                // deactivations (steps 1 and 3), pro's for free's (0, 3);
+                // `other` for nobody, and a delete never waits.
+                ("free".into(), vec![1, 3]),
+                ("pro".into(), vec![0, 3]),
                 ("other".into(), vec![]),
+                ("free".into(), vec![]),
             ]
         );
     }

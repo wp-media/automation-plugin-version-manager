@@ -1384,6 +1384,42 @@ fn deactivate_and_delete_never_touch_or_depend_on_siblings() {
 }
 
 #[test]
+fn deleting_both_siblings_never_guards_one_by_the_other() {
+    // `wp plugin delete` runs no uninstall routine, so a failed pass-1
+    // deactivation of one sibling changes nothing for the other's delete.
+    let plan = plan_on(
+        OperationRequest::Delete {
+            plugins: named(&["backwpup", "backwpup-pro"]),
+        },
+        family_site(Some("active"), Some("active")),
+    );
+    assert_eq!(
+        steps(&plan),
+        [
+            "deactivate backwpup",
+            "deactivate backwpup-pro",
+            "own-owner backwpup",
+            "delete backwpup",
+            "own-owner backwpup-pro",
+            "delete backwpup-pro"
+        ]
+    );
+    assert!(plan.steps.iter().all(|s| s.guards.is_empty()));
+    // Uninstalling both stays guarded: each uninstall routine depends on
+    // whether the sibling is loaded.
+    let plan = plan_on(
+        uninstall_req(named(&["backwpup", "backwpup-pro"])),
+        family_site(Some("active"), Some("active")),
+    );
+    assert!(
+        plan.steps
+            .iter()
+            .filter(|s| s.phase == Phase::Remove)
+            .all(|s| !s.guards.is_empty())
+    );
+}
+
+#[test]
 fn uninstalling_both_deactivates_every_active_target_first() {
     let plan = plan_on(
         uninstall_req(PluginSelection::Project("backwpup".into())),
