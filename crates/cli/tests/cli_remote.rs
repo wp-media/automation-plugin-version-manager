@@ -577,6 +577,7 @@ fn site_test_shows_the_wordpress_user_picked_configured_none_or_missing() {
     // The configured user ran step W as `--user=ops`; the others without.
     let log = fs::read_to_string(lab.path("site/.fake-wp/log")).expect("fake-wp log");
     assert!(log.contains("user: ops\n"), "{log}");
+    assert!(log.contains("user: none\n"), "{log}");
 
     let out = lab.run(&[
         "site",
@@ -604,10 +605,20 @@ fn site_test_shows_the_wordpress_user_picked_configured_none_or_missing() {
             &serde_json::Value::Null,
         ]
     );
-    assert_eq!(
-        doc["sites"][3]["probe"]["warnings"][0]["code"],
-        "wp_user_missing"
-    );
+    // Only `missing` warns (the lab may add a code-less checksum warning).
+    let missing: Vec<bool> = doc["sites"]
+        .as_array()
+        .expect("sites")
+        .iter()
+        .map(|site| {
+            site["probe"]["warnings"]
+                .as_array()
+                .expect("warnings")
+                .iter()
+                .any(|warning| warning["code"] == "wp_user_missing")
+        })
+        .collect();
+    assert_eq!(missing, [false, false, false, true]);
     let out = lab.run(&["site", "test", "ghost", "--json"]);
     assert_exit(&out, 1);
     assert_eq!(json(&out)["sites"][0]["error"]["code"], "wp_user_invalid");
