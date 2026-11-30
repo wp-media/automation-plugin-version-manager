@@ -28,7 +28,7 @@
 /// | `content_dir_realpath` | `realpath( WP_CONTENT_DIR )`, `null` when it fails (step C's space and write checks use the canonical directory) |
 /// | `siteurl`, `home` | the options (`siteurl` ≠ the site's `url` is a warning, step C) |
 /// | `disallow_file_mods` | `DISALLOW_FILE_MODS` defined and true (§6.7) |
-/// | `wp_user` | the WordPress user (§6.16): `{"current", "current_login", "current_eligible", "pick", "pick_login"}` ([`WP_USER_KEYS`]) |
+/// | `wp_user` | the WordPress user (§6.16): `{"current", "current_login", "current_eligible", "pick", "pick_login"}` |
 ///
 /// `wp_user`: `current` is `get_current_user_id()` (0 without `--user`),
 /// `current_login` its login (`null` without one), `current_eligible`
@@ -40,8 +40,9 @@
 /// multisite, a login listed by `get_super_admins()`. Never `user_can()`,
 /// which maps those capabilities to `do_not_allow` (§3.6). The pick: on a
 /// single site, among the first 100 users (by ID) of the roles that grant
-/// all three, the first eligible one; on multisite, the lowest-ID super
-/// admin (a listed login without a user is skipped). Nested arrays are
+/// all three, the first eligible one; on multisite, the lowest-ID eligible
+/// user among the listed logins (a login without a user, or one that only
+/// matches a user case-insensitively, is skipped). Nested arrays are
 /// built with `array_combine`, so every `'<key>' =>` of the snippet is a
 /// top-level fact (the key tests count them).
 ///
@@ -68,7 +69,10 @@ pub const SITE_FACTS: &str = concat!(
     "$apvm_pick = null; ",
     "if ( $apvm_ms ) { foreach ( $apvm_admins as $apvm_login ) { ",
     "$apvm_u = get_user_by( 'login', $apvm_login ); ",
-    "if ( $apvm_u && ( null === $apvm_pick || $apvm_u->ID < $apvm_pick->ID ) ) { $apvm_pick = $apvm_u; } ",
+    // `get_user_by()` matches the login case-insensitively (the column's
+    // collation) while eligibility, like `is_super_admin()`, compares it
+    // exactly: the pick must pass the same check `current_eligible` does.
+    "if ( $apvm_eligible( $apvm_u ) && ( null === $apvm_pick || $apvm_u->ID < $apvm_pick->ID ) ) { $apvm_pick = $apvm_u; } ",
     "} } else { $apvm_roles = array(); ",
     "foreach ( wp_roles()->role_objects as $apvm_name => $apvm_role ) { $apvm_all = true; ",
     "foreach ( $apvm_caps as $c ) { $apvm_all = $apvm_all && $apvm_role->has_cap( $c ); } ",
@@ -117,8 +121,10 @@ pub(crate) const SITE_FACTS_KEYS: [&str; 12] = [
     "wp_user",
 ];
 
-/// The keys of [`SITE_FACTS`]'s `wp_user` object, in order.
-pub const WP_USER_KEYS: [&str; 5] = [
+/// The keys of [`SITE_FACTS`]'s `wp_user` object, in order: the snippet's
+/// and the parser's tests check them.
+#[cfg(test)]
+pub(crate) const WP_USER_KEYS: [&str; 5] = [
     "current",
     "current_login",
     "current_eligible",
@@ -227,6 +233,11 @@ mod tests {
         assert!(!SITE_FACTS.contains("user_can") && !SITE_FACTS.contains("current_user_can"));
         assert!(SITE_FACTS.contains("empty( $u->allcaps[ $c ] )"));
         assert!(SITE_FACTS.contains("in_array( $u->user_login, $apvm_admins, true )"));
+        // The multisite pick passes the same check, not just
+        // `get_user_by()`, which matches a login in any case.
+        assert!(SITE_FACTS.contains(
+            "$apvm_u = get_user_by( 'login', $apvm_login ); if ( $apvm_eligible( $apvm_u ) && "
+        ));
         for cap in ["activate_plugins", "install_plugins", "delete_plugins"] {
             assert_eq!(SITE_FACTS.matches(&format!("'{cap}'")).count(), 1, "{cap}");
         }

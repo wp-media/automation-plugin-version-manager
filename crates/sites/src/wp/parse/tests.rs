@@ -955,6 +955,15 @@ fn site_facts_read_the_wordpress_user() {
     assert!(facts.multisite);
     assert_eq!(facts.wp_user.current, Some(user(2, Some("siteadmin"))));
     assert!(!facts.wp_user.current_eligible);
+    // `site_admins` lists `ADMIN` for the user `admin`: `get_user_by()`
+    // finds it, but it is no super admin, so it is not picked.
+    let facts = site_facts(&ok(fixture!(
+        "site-facts-wp-user-multisite-case-mismatch.json"
+    )))
+    .unwrap()
+    .value;
+    assert!(facts.multisite);
+    assert_eq!((facts.wp_user.current, facts.wp_user.pick), (None, None));
     // Synthetic: an eligible configured user, unencodable logins, the
     // largest ID and the longest non-ASCII login.
     let sixty = "é".repeat(60);
@@ -1010,9 +1019,50 @@ fn user_object(current: &str, login: &str, eligible: &str, pick: &str, pick_logi
 }
 
 #[test]
-fn the_wordpress_user_is_strict() {
+fn a_login_that_breaks_the_rule_is_dropped_not_refused() {
+    // Real (`setlogin.php`: U+200B written straight into the database): the
+    // pick stays, by ID, and the reads still work.
+    let facts = site_facts(&ok(fixture!("site-facts-wp-user-invisible-login.json")))
+        .unwrap()
+        .value;
+    let pick = facts.wp_user.pick.unwrap();
+    assert_eq!((pick.id.get(), pick.login.as_deref()), (1, None));
+    assert_eq!(pick.label(), "#1");
+    // Synthetic: blank, too long, control and invisible characters, on the
+    // current user and on the pick.
     let long = format!("\"{}\"", "a".repeat(61));
-    let at_most = "has a login that must be at most 60 characters";
+    for login in [
+        r#""""#,
+        r#"" ""#,
+        long.as_str(),
+        r#""a\u001b[2J""#,
+        r#""a\u200bb""#,
+        r#""a\nb""#,
+    ] {
+        let value = user_object("1", login, "true", "2", login);
+        let stdout = facts_with("wp_user", Some(&value));
+        let facts = site_facts(&ok(stdout.as_bytes())).unwrap().value.wp_user;
+        let ids = |user: Option<WpUserRef>| user.map(|user| (user.id.get(), user.login));
+        assert_eq!(ids(facts.current), Some((1, None)), "{login}");
+        assert!(facts.current_eligible, "{login}");
+        assert_eq!(ids(facts.pick), Some((2, None)), "{login}");
+    }
+    // Sixty characters is the limit, not a break.
+    let sixty = format!("\"{}\"", "a".repeat(60));
+    let stdout = facts_with(
+        "wp_user",
+        Some(&user_object("1", &sixty, "true", "null", "null")),
+    );
+    let current = site_facts(&ok(stdout.as_bytes()))
+        .unwrap()
+        .value
+        .wp_user
+        .current;
+    assert_eq!(current.unwrap().login, Some("a".repeat(60)));
+}
+
+#[test]
+fn the_wordpress_user_is_strict() {
     // Rule breaks: the field and how the reason starts.
     let refused = [
         (
@@ -1026,31 +1076,6 @@ fn the_wordpress_user_is_strict() {
             "is true without a current user",
         ),
         (
-            user_object("1", r#""""#, "true", "null", "null"),
-            "wp_user.current",
-            "has a login that is empty",
-        ),
-        (
-            user_object("1", r#"" ""#, "true", "null", "null"),
-            "wp_user.current",
-            "has a login that is empty",
-        ),
-        (
-            user_object("1", &long, "true", "null", "null"),
-            "wp_user.current",
-            at_most,
-        ),
-        (
-            user_object("1", r#""a\u001b[2J""#, "true", "null", "null"),
-            "wp_user.current",
-            "has a login that contains U+001B",
-        ),
-        (
-            user_object("1", r#""a\u200bb""#, "true", "null", "null"),
-            "wp_user.current",
-            "has a login that contains U+200B",
-        ),
-        (
             user_object("0", "null", "false", "0", "null"),
             "wp_user.pick",
             "is 0",
@@ -1059,11 +1084,6 @@ fn the_wordpress_user_is_strict() {
             user_object("0", "null", "false", "null", r#""admin""#),
             "wp_user.pick",
             "has a login but no user",
-        ),
-        (
-            user_object("0", "null", "false", "1", r#""a\nb""#),
-            "wp_user.pick",
-            "has a login that contains U+000A",
         ),
     ];
     for (value, key, reason) in refused {

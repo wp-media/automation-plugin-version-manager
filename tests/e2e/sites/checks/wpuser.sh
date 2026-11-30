@@ -68,12 +68,15 @@ check_wpuser_file_mods() {
 	return $ok
 }
 
+# WPUSER_MS_PICK — the snippet's multisite pick: the lowest-ID user whose exact login
+# get_super_admins() lists (get_user_by() alone matches any case).
+WPUSER_MS_PICK='$a = get_super_admins(); $p = null; foreach ( $a as $l ) { $u = get_user_by( "login", $l ); if ( $u && in_array( $u->user_login, $a, true ) && ( null === $p || $u->ID < $p->ID ) ) { $p = $u; } } echo $p ? $p->ID . " " . $p->user_login : "none";'
+
 # check_wpuser_multisite_pick — on multisite the pick is the lowest-ID super admin
 # (get_super_admins(): logins), here the installer; a site administrator is not one, and on
 # multisite user_can() refuses install_plugins to anyone but a super admin.
 check_wpuser_multisite_pick() {
-	local ok=0 pick
-	pick='$p = null; foreach ( get_super_admins() as $l ) { $u = get_user_by( "login", $l ); if ( $u && ( null === $p || $u->ID < $p->ID ) ) { $p = $u; } } echo $p ? $p->ID . " " . $p->user_login : "none";'
+	local ok=0 pick=$WPUSER_MS_PICK
 	reset_sites multi
 	wp_run multi eval 'echo implode( ",", get_super_admins() );' "${WPUSER_SKIP[@]}"
 	expect_eq "get_super_admins()" "$RUN_OUT" admin || ok=1
@@ -90,6 +93,25 @@ check_wpuser_multisite_pick() {
 	expect_eq "site administrator: super admin, install_plugins (allcaps/user_can)" "$RUN_OUT" "0 1/0" || ok=1
 	wp_run multi eval "$pick" "${WPUSER_SKIP[@]}"
 	expect_eq "pick unchanged by a site administrator" "$RUN_OUT" "1 admin" || ok=1
+	reset_sites multi
+	return $ok
+}
+
+# check_wpuser_multisite_case — `site_admins` listing `ADMIN` for the user `admin`:
+# get_user_by() finds it (the column's collation ignores case), is_super_admin() does not (an
+# exact in_array), so the pick skips it.
+check_wpuser_multisite_case() {
+	local ok=0
+	reset_sites multi
+	wp_run multi eval 'update_site_option( "site_admins", array( "ADMIN" ) );' "${WPUSER_SKIP[@]}" || {
+		note_run "update_site_option site_admins"
+		return 1
+	}
+	wp_run multi eval 'echo get_user_by( "login", "ADMIN" )->ID . " " . ( is_super_admin( 1 ) ? 1 : 0 );' "${WPUSER_SKIP[@]}"
+	note_run "get_user_by ADMIN, is_super_admin(1)"
+	expect_eq "get_user_by('login', 'ADMIN') ID, is_super_admin(1)" "$RUN_OUT" "1 0" || ok=1
+	wp_run multi eval "$WPUSER_MS_PICK" "${WPUSER_SKIP[@]}"
+	expect_eq "pick" "$RUN_OUT" none || ok=1
 	reset_sites multi
 	return $ok
 }
@@ -113,5 +135,6 @@ group_wpuser() {
 	check wpuser.ambiguous "A numeric login equal to an ID: the ID wins, warning on stderr" check_wpuser_ambiguous
 	check wpuser.file-mods "DISALLOW_FILE_MODS: allcaps grants, user_can refuses" check_wpuser_file_mods
 	check wpuser.multisite-pick "Multisite: the pick is the lowest-ID super admin" check_wpuser_multisite_pick
+	check wpuser.multisite-case "Multisite: a super admin listed in another case is not picked" check_wpuser_multisite_case
 	check wpuser.skip-flags "--user works with --skip-plugins --skip-themes" check_wpuser_skip_flags
 }

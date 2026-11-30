@@ -190,6 +190,7 @@ impl Sandbox {
 fn harness_site(id: &str) -> Site {
     let (path, url) = match id {
         "single" => ("/var/www/single", "http://single.test"),
+        "multi" => ("/var/www/multi", "http://multi.test"),
         "ftpsite" => ("/home/ftpuser/public_html", "http://ftpsite.test"),
         other => panic!("unknown harness site {other}"),
     };
@@ -736,4 +737,34 @@ async fn the_wordpress_user_is_picked_configured_or_refused() {
         .unwrap();
     assert_eq!(probe.wp_user, None);
     assert_eq!(probe.warnings, [ProbeWarning::WpUserMissing]);
+}
+
+#[tokio::test]
+async fn a_super_admin_listed_in_another_case_is_neither_picked_nor_valid() {
+    let Some(harness) = Harness::get() else {
+        return;
+    };
+    let _serial = SERIAL.lock().await;
+    let _restore = restore(&harness, "", &["multi"]);
+    // The installer, listed as is: picked.
+    let probe = probe_as(&harness, "deploy", "multi", |_| {}).await.unwrap();
+    let user = probe.wp_user.unwrap();
+    assert_eq!((user.id.get(), user.source), (1, WpUserSource::Picked));
+    // `ADMIN` finds `admin` through `get_user_by()` (case-insensitive), but
+    // WordPress's `is_super_admin()` compares exactly: not a super admin.
+    harness.root(
+        "sudo -u www-data wp --path=/var/www/multi eval \
+         'update_site_option( \"site_admins\", array( \"ADMIN\" ) );' \
+         --skip-plugins --skip-themes",
+    );
+    let probe = probe_as(&harness, "deploy", "multi", |_| {}).await.unwrap();
+    assert_eq!(probe.wp_user, None);
+    assert_eq!(probe.warnings, [ProbeWarning::WpUserMissing]);
+    let error = probe_as(&harness, "deploy", "multi", |site| {
+        site.wp_user = Some(WpUser::Named("admin".into()));
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(error.code(), Code::WpUserInvalid, "{error}");
+    assert!(error.to_string().contains("not a super admin"), "{error}");
 }
