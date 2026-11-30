@@ -775,13 +775,18 @@ fn concurrent_updates_from_threads_all_land() {
             thread::spawn(move || {
                 start.wait();
                 for i in 0..EACH {
-                    update(&path, |inventory| {
+                    // No time limit: what is tested is that no update is
+                    // lost. Waiters poll, so the lock is not handed out in
+                    // arrival order, and on a busy machine one thread can
+                    // wait out the other 39 updates (slow fsyncs) for over
+                    // `LOCK_WAIT`, which bounds a stuck holder, not a queue.
+                    let change = |inventory: &mut Inventory, _: &Fingerprint| {
                         // Widen the read-modify-write window: without the
                         // lock, these updates would overwrite each other.
                         thread::sleep(Duration::from_millis(2));
                         inventory.add_server(Server::new(format!("t{t}-{i}"), "h"))
-                    })
-                    .unwrap();
+                    };
+                    update_within(&path, change, Duration::MAX).unwrap();
                 }
             })
         })

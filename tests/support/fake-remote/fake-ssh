@@ -13,7 +13,8 @@
 #                                stand-in master (python3) on CONFIG's expanded
 #                                `ControlPath` (`%C` read as FAKE_HASH), which says
 #                                hello to every connection as OpenSSH's does and ends
-#                                after 5 s without one, then exits 0; directives apply
+#                                after 15 s without one (`ControlPersist 15s`), then
+#                                exits 0 once the socket is there; directives apply
 #                                as to a call (`fail`, `stall`, …)
 #   fake-ssh -F CONFIG -O CTL [-l USER] [-p PORT] [-J HOPS] -- HOST
 #                                a control command (`check`, `stop`, …) to a master:
@@ -63,12 +64,13 @@
 #                            and a call whose `ControlPath` is not `none` first
 #                            prints `muxclient: master hello exchange failed`
 #   #fake-ssh: master hang   a stopped master as OpenSSH before 9.6 meets it:
-#                            `-O check` hangs, and so does a call whose
-#                            `ControlPath` is not `none`
+#                            `-O check` hangs, and a call whose `ControlPath`
+#                            is not `none` hangs past any call's timeout
 #   #fake-ssh: race yes      a starter loses the race to another process's
 #                            master: prints OpenSSH's `ControlSocket … already
 #                            exists, disabling multiplexing`, marks the master
-#                            live and waits as a plain `ssh -N` would
+#                            live and waits until killed, as a plain `ssh -N`
+#                            would
 #   #fake-ssh: host-key new  the host key is new: with `StrictHostKeyChecking
 #                            accept-new` it is recorded in the first
 #                            UserKnownHostsFile (with OpenSSH's notice), else
@@ -77,9 +79,17 @@
 # Messages are OpenSSH's (captured with 9.6p1–10.3p1), lines ended by CR LF as
 # ssh ends them. POSIX sh only; never edited by tests (exec'ing a file being
 # written fails with ETXTBSY on Linux).
+#
+# Speed matters: apvm bounds `ssh -G` and `ssh -O` with timeouts meant for the real
+# ssh, one quick process. So settings are read once with shell builtins: a busy
+# machine makes each extra subprocess cost tens of milliseconds.
 set -u
 
-received=$(for arg in "$@"; do printf 'arg: %s\n' "$arg"; done)
+nl='
+'
+received=""
+for arg in "$@"; do received="${received}arg: $arg$nl"; done
+received=${received%"$nl"}
 config="" user="" port="" jump="" print_defaults=0 no_tty=0 control="" no_command=0
 while [ $# -gt 0 ]; do
 	case $1 in
@@ -124,22 +134,79 @@ if [ -z "$config" ] || [ ! -f "$config" ]; then
 	exit 255
 fi
 
-# config_text — CONFIG, then every file it Includes.
-config_text() {
-	cat "$config"
-	sed -n 's/^Include "\(.*\)"$/\1/p' "$config" | while IFS= read -r included; do
-		[ -f "$included" ] && cat "$included"
+# The directives (`d_KEY`, `-` read as `_`) and the options of CONFIG's the fake uses
+# (`o_NAME`); empty when not given.
+d_log="" d_env="" d_fail="" d_path="" d_stall="" d_master="" d_race="" d_host_key=""
+d_proxy_command="" d_command_host=""
+o_control_path="" o_control_master="" o_strict="" o_known_hosts=""
+
+# first VAR VALUE — sets VAR to VALUE unless a value came first (the first wins, as in
+# ssh). VAR is always one of the names above.
+first() {
+	eval "[ -n \"\$$1\" ] || $1=\$2"
+}
+
+# read_directives FILE — records FILE's `#fake-ssh: KEY VALUE` lines.
+read_directives() {
+	while IFS= read -r line || [ -n "$line" ]; do
+		case $line in
+		'#fake-ssh: '*' '*) ;;
+		*) continue ;;
+		esac
+		pair=${line#'#fake-ssh: '}
+		value=${pair#* }
+		case ${pair%% *} in
+		log) first d_log "$value" ;;
+		env) first d_env "$value" ;;
+		fail) first d_fail "$value" ;;
+		path) first d_path "$value" ;;
+		stall) first d_stall "$value" ;;
+		master) first d_master "$value" ;;
+		race) first d_race "$value" ;;
+		host-key) first d_host_key "$value" ;;
+		proxy-command) first d_proxy_command "$value" ;;
+		command-host) first d_command_host "$value" ;;
+		esac
+	done <"$1"
+}
+
+# read_config — records CONFIG's options, then the directives of CONFIG and of each
+# existing file it Includes, in that order.
+read_config() {
+	includes=""
+	while IFS= read -r line || [ -n "$line" ]; do
+		case $line in
+		'ControlPath '*) first o_control_path "${line#ControlPath }" ;;
+		'ControlMaster '*) first o_control_master "${line#ControlMaster }" ;;
+		'StrictHostKeyChecking '*) first o_strict "${line#StrictHostKeyChecking }" ;;
+		'UserKnownHostsFile '*) first o_known_hosts "${line#UserKnownHostsFile }" ;;
+		'Include "'*'"')
+			included=${line#'Include "'}
+			includes="$includes${included%'"'}$nl"
+			;;
+		esac
+	done <"$config"
+	read_directives "$config"
+	while [ -n "$includes" ]; do
+		included=${includes%%"$nl"*}
+		includes=${includes#*"$nl"}
+		if [ -f "$included" ]; then read_directives "$included"; fi
 	done
 }
 
-# directive KEY — prints the value of the first `#fake-ssh: KEY VALUE` line.
-directive() {
-	config_text | sed -n "s/^#fake-ssh: $1 //p" | head -n 1
-}
-
-# option NAME — prints the first value CONFIG gives option NAME (first wins, as in ssh).
-option() {
-	sed -n "s/^$1 //p" "$config" | head -n 1
+# unpercent TEXT — sets `unpercented` to TEXT with each `%%` read as `%`.
+unpercent() {
+	unpercented="" rest=$1
+	while :; do
+		case $rest in
+		*%%*)
+			unpercented="$unpercented${rest%%"%%"*}%"
+			rest=${rest#*"%%"}
+			;;
+		*) break ;;
+		esac
+	done
+	unpercented=$unpercented$rest
 }
 
 # mode_of PATH — prints PATH's permission bits in octal (GNU or BSD stat).
@@ -162,42 +229,49 @@ entries() {
 # The `%C` fake-ssh expands: 40 hex digits, like OpenSSH's SHA-1.
 FAKE_HASH=0123456789abcdef0123456789abcdef01234567
 
-# control_path — CONFIG's `ControlPath`, unquoted and expanded (`%%`, `%C`).
-control_path() {
-	option ControlPath | sed 's/^"\(.*\)"$/\1/; s/%C/'"$FAKE_HASH"'/; s/%%/%/g'
-}
+read_config
+
+# The socket: CONFIG's `ControlPath`, unquoted and expanded (the first `%C`, then
+# every `%%`).
+socket=$o_control_path
+case $socket in '"'*'"')
+	socket=${socket#'"'}
+	socket=${socket%'"'}
+	;;
+esac
+case $socket in *%C*) socket=${socket%%"%C"*}$FAKE_HASH${socket#*"%C"} ;; esac
+unpercent "$socket"
+socket=$unpercented
 
 if [ "$print_defaults" = 1 ]; then
 	shown=$host
-	[ -n "$command" ] && [ -n "$(directive command-host)" ] && shown=$(directive command-host)
+	[ -n "$command" ] && [ -n "$d_command_host" ] && shown=$d_command_host
 	printf 'user %s\nhostname %s\nport %s\n' "${user:-$(id -un)}" "$shown" "${port:-22}"
-	printf 'controlpath %s\n' "$(control_path)"
+	printf 'controlpath %s\n' "$socket"
 	[ -n "$jump" ] && printf 'proxyjump %s\n' "$jump"
-	proxy=$(directive proxy-command)
-	[ -n "$proxy" ] && printf 'proxycommand %s\n' "$proxy"
+	[ -n "$d_proxy_command" ] && printf 'proxycommand %s\n' "$d_proxy_command"
 	exit 0
 fi
 
 if [ -n "$control" ]; then
-	log=$(directive log)
-	[ -n "$log" ] && printf 'control: %s\n%s\n' "$control" "$received" >>"$log"
+	[ -n "$d_log" ] && printf 'control: %s\n%s\n' "$control" "$received" >>"$d_log"
 	[ "$control" != check ] && exit 0
-	case $(directive master) in
+	case $d_master in
 	live) exit 0 ;;
 	stuck | hang) sleep 30; exit 255 ;;
 	esac
-	if [ -e "$(control_path)" ]; then
+	if [ -e "$socket" ]; then
 		say "Master running (pid=1)"
 		exit 0
 	fi
-	say "Control socket connect($(control_path)): No such file or directory"
+	say "Control socket connect($socket): No such file or directory"
 	exit 255
 fi
 
 shown_host=$host
 [ -n "$port" ] && [ "$port" != 22 ] && shown_host="[$host]:$port"
 
-log=$(directive log)
+log=$d_log
 if [ -n "$log" ]; then
 	{
 		if [ "$no_command" = 1 ]; then printf 'run: -N\n'; else printf 'run: %s\n' "$command"; fi
@@ -212,12 +286,19 @@ if [ -n "$log" ]; then
 		echo "end"
 	} >>"$log"
 fi
-envfile=$(directive env)
-[ -n "$envfile" ] && env >"$envfile"
+[ -n "$d_env" ] && env >"$d_env"
 
-if [ "$(directive host-key)" = new ]; then
-	if [ "$(option StrictHostKeyChecking)" = accept-new ]; then
-		known=$(option UserKnownHostsFile | sed 's/^"\([^"]*\)".*/\1/; s/%%/%/g')
+if [ "$d_host_key" = new ]; then
+	if [ "$o_strict" = accept-new ]; then
+		# The first path, unquoted (as ssh reads a quoted one), `%%` read as `%`.
+		known=$o_known_hosts
+		case $known in '"'*'"'*)
+			known=${known#'"'}
+			known=${known%%'"'*}
+			;;
+		esac
+		unpercent "$known"
+		known=$unpercented
 		printf '%s ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeFakeFakeFakeFakeFakeFakeFakeFakeFake\n' \
 			"$shown_host" >>"$known" || { say "Failed to add the host to the list of known hosts ($known)."; }
 		say "Warning: Permanently added '$shown_host' (ED25519) to the list of known hosts."
@@ -228,10 +309,9 @@ if [ "$(directive host-key)" = new ]; then
 	fi
 fi
 
-stall=$(directive stall)
-[ -n "$stall" ] && sleep "$stall"
-remote_path=$(directive path)
-fail_class=$(directive fail)
+[ -n "$d_stall" ] && sleep "$d_stall"
+remote_path=$d_path
+fail_class=$d_fail
 
 # run_remote — runs the remote command, with PATH=DIR only under `path DIR` (set here,
 # not earlier, so the fake itself keeps its own tools).
@@ -270,7 +350,9 @@ esac
 
 # serve_master PATH — a stand-in master on the Unix socket PATH, in the background: it
 # says hello (OpenSSH's first 4 bytes) to every connection, and ends, removing PATH,
-# after 5 s without one. Returns once PATH is a socket (or after 2 s).
+# after 15 s without one (`ControlPersist 15s`). Returns once PATH is a socket, as
+# ssh's starter exits once its master listens, or once the master is gone (it could
+# not start): never on a timer, which a busy machine would outrun.
 serve_master() {
 	python3 -I -c '
 import os, socket, sys
@@ -278,7 +360,7 @@ path = sys.argv[1]
 server = socket.socket(socket.AF_UNIX)
 server.bind(path)
 server.listen(16)
-server.settimeout(5)
+server.settimeout(15)
 while True:
     try:
         client, _ = server.accept()
@@ -287,27 +369,29 @@ while True:
     client.sendall(b"\0\0\0\x15")
     client.close()
 os.unlink(path)' "$1" </dev/null >/dev/null 2>&1 &
-	tries=0
-	while [ ! -S "$1" ] && [ "$tries" -lt 100 ]; do
+	master=$!
+	# `kill -0` fails once the shell has reaped an exited master.
+	while [ ! -S "$1" ] && kill -0 "$master" 2>/dev/null; do
 		sleep 0.02
-		tries=$((tries + 1))
 	done
 }
 
 if [ "$no_command" = 1 ]; then
-	if [ "$(option ControlMaster)" = auto ]; then
-		rm -f "$(control_path)"
-		serve_master "$(control_path)"
+	if [ "$o_control_master" = auto ]; then
+		rm -f "$socket"
+		serve_master "$socket"
 	fi
-	if [ "$(directive race)" = yes ]; then
-		say "ControlSocket $(control_path) already exists, disabling multiplexing"
-		sleep 30
+	if [ "$d_race" = yes ]; then
+		say "ControlSocket $socket already exists, disabling multiplexing"
+		# Until killed, as a plain `ssh -N` (apvm must stop it).
+		sleep 3600
 	fi
 	exit 0
 fi
-if [ "$(option ControlPath)" != none ]; then
-	[ "$(directive master)" = stuck ] && say "muxclient: master hello exchange failed"
-	[ "$(directive master)" = hang ] && sleep 30
+if [ "$o_control_path" != none ]; then
+	[ "$d_master" = stuck ] && say "muxclient: master hello exchange failed"
+	# Past any call's timeout, as OpenSSH before 9.6 hangs (apvm must bypass it).
+	[ "$d_master" = hang ] && sleep 3600
 fi
 [ -n "$remote_path" ] && PATH=$remote_path && export PATH
 exec sh -c "$command"

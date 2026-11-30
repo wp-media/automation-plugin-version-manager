@@ -77,6 +77,12 @@ mod sites_types;
 mod teardown;
 mod types;
 
+// `openssl` is a dependency only to turn on its `vendored` feature (OpenSSL
+// built from source and linked statically, for the Linux cross builds);
+// naming it marks it used for Cargo's `unused_dependencies` lint.
+#[cfg(feature = "vendored-openssl")]
+use openssl as _;
+
 use napi::Env;
 use napi::bindgen_prelude::Object;
 use napi_derive::napi;
