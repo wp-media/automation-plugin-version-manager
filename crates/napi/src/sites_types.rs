@@ -12,7 +12,8 @@
 //! read strictly by [`crate::sites_input`] (unknown keys and wrong types are
 //! refused); values going *to* JS are built here.
 
-use apvm_sites::{Defaults, Group, OwnershipPolicy, Server, Site, SshSettings};
+use apvm_sites::{Defaults, Group, OwnershipPolicy, Server, Site, SshSettings, WpUser};
+use napi::Either;
 use napi_derive::napi;
 
 /// How a site's plugin ownership is checked and repaired. The values are
@@ -169,7 +170,9 @@ impl From<&Server> for JsServer {
 /// });
 /// ```
 #[napi(object)]
-#[derive(Debug, Clone, PartialEq, Eq)]
+// No `PartialEq`: napi's `Either` (`wpUser`) has none; tests compare
+// records through their `Debug` form.
+#[derive(Debug, Clone)]
 pub struct JsSite {
     /// Unique site id: lowercase letters, digits, `.`, `_`, `-` (≤ 64).
     pub id: String,
@@ -202,8 +205,21 @@ pub struct JsSite {
     /// Seconds a remote command may run, 1–86400 (unset: the operation's
     /// default).
     pub command_timeout_secs: Option<u32>,
+    /// The WordPress user WP-CLI acts as (`--user`): a login, email or ID
+    /// as a string (`'7'`, not `7`), or `false` for none. Unset: apvm picks
+    /// the lowest-ID eligible administrator on every run.
+    #[napi(ts_type = "string | false")]
+    pub wp_user: Option<Either<String, bool>>,
     /// Free-form notes.
     pub notes: Option<String>,
+}
+
+/// The JS form of a site's `wp_user`: `false` for none, else the name.
+pub fn js_wp_user(wp_user: &WpUser) -> Either<String, bool> {
+    match wp_user {
+        WpUser::None => Either::B(false),
+        WpUser::Named(name) => Either::A(name.clone()),
+    }
 }
 
 impl From<&Site> for JsSite {
@@ -223,6 +239,7 @@ impl From<&Site> for JsSite {
             allow_root: site.allow_root,
             remote_tmp_dir: site.remote_tmp_dir.clone(),
             command_timeout_secs: site.command_timeout_secs,
+            wp_user: site.wp_user.as_ref().map(js_wp_user),
             notes: site.notes.clone(),
         }
     }
@@ -277,6 +294,45 @@ mod tests {
     use apvm_sites::{Owner, RunAs};
 
     use super::*;
+
+    /// Structural equality for tests: every field's `Debug` is derived, so
+    /// equal `Debug` output means equal records (`Either` has no
+    /// `PartialEq`).
+    impl PartialEq for JsSite {
+        fn eq(&self, other: &Self) -> bool {
+            format!("{self:?}") == format!("{other:?}")
+        }
+    }
+
+    /// A comparable view of a JS `wpUser` value.
+    fn wp_user_view(value: &Either<String, bool>) -> Result<&str, bool> {
+        match value {
+            Either::A(name) => Ok(name),
+            Either::B(flag) => Err(*flag),
+        }
+    }
+
+    #[test]
+    fn wp_user_is_false_for_none_and_the_name_otherwise() {
+        assert_eq!(wp_user_view(&js_wp_user(&WpUser::None)), Err(false));
+        for name in ["admin", "ops@example.com", "7", "false"] {
+            let js = js_wp_user(&WpUser::Named(name.into()));
+            assert_eq!(wp_user_view(&js), Ok(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn sites_carry_their_wp_user_and_leave_it_absent_when_unset() {
+        let site = |wp_user| Site {
+            wp_user,
+            ..Site::new("shop", "eu-1", "/var/www/shop")
+        };
+        assert!(JsSite::from(&site(None)).wp_user.is_none());
+        let none = JsSite::from(&site(Some(WpUser::None))).wp_user;
+        assert_eq!(none.as_ref().map(wp_user_view), Some(Err(false)));
+        let named = JsSite::from(&site(Some(WpUser::Named("admin".into())))).wp_user;
+        assert_eq!(named.as_ref().map(wp_user_view), Some(Ok("admin")));
+    }
 
     /// SSH settings with every field set.
     fn full_ssh() -> SshSettings {
@@ -396,6 +452,7 @@ mod tests {
             allow_root: Some(false),
             remote_tmp_dir: Some("/var/tmp".into()),
             command_timeout_secs: Some(600),
+            wp_user: Some(WpUser::Named("ops@example.com".into())),
             notes: Some("ftp".into()),
             ..Site::new("blog", "eu-1", "/var/www/blog")
         };
@@ -415,6 +472,7 @@ mod tests {
                 allow_root: Some(false),
                 remote_tmp_dir: Some("/var/tmp".into()),
                 command_timeout_secs: Some(600),
+                wp_user: Some(Either::A("ops@example.com".into())),
                 notes: Some("ftp".into()),
             }
         );
@@ -427,6 +485,7 @@ mod tests {
             (js.run_as, js.owner, js.ownership, js.wp_cli, js.allow_root),
             (None, None, None, None, None)
         );
+        assert!(js.wp_user.is_none());
     }
 
     #[test]
