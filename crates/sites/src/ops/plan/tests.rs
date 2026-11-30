@@ -2124,20 +2124,101 @@ fn only_items_that_activate_count_for_the_sibling_conflict() {
         Disposition::Skipped(SkipReason::AlreadyInstalled)
     );
     assert!(item(&plan, "backwpup-pro").notes.is_empty());
-    // `activate --all`: free already active (no-op), pro switches it off.
+    // `activate --all`: free already active is a no-op, but still wanted
+    // active, so activating pro next to it conflicts (never switched off
+    // behind a no-op item).
     let plan = plan_on(
         activate_all(),
         family_site(Some("active"), Some("inactive")),
     );
+    for name in ["backwpup", "backwpup-pro"] {
+        assert_eq!(blocked_code(&plan, name), Some(Code::VariantConflict));
+    }
+    assert!(plan.steps.is_empty());
+}
+
+#[test]
+fn an_already_active_target_is_wanted_active_for_the_sibling_conflict() {
+    let project = || PluginSelection::Project("backwpup".into());
+    let conflict = BlockReason::VariantConflict(VariantConflict::Siblings {
+        slugs: slugs(&["backwpup", "backwpup-pro"]),
+    });
+    // Free active (no-op) + pro inactive (requested): a conflict, so free
+    // is never silently switched off while its item says no-op.
+    let plan = plan_on(
+        activate_req(project(), false),
+        family_site(Some("active"), Some("inactive")),
+    );
+    for name in ["backwpup", "backwpup-pro"] {
+        assert_eq!(
+            *disposition(&plan, name),
+            Disposition::Blocked(conflict.clone())
+        );
+    }
+    assert!(plan.steps.is_empty());
+    assert!(
+        item(&plan, "backwpup-pro").notes.is_empty(),
+        "no switch note"
+    );
+    // Both already active: nothing requested, nothing conflicts.
+    let plan = plan_on(
+        activate_req(project(), false),
+        family_site(Some("active"), Some("active")),
+    );
+    assert!(
+        plan.items
+            .iter()
+            .all(|i| i.disposition == Disposition::NoOp)
+    );
+    assert!(plan.steps.is_empty());
+    // A lone activation of pro next to an active free (not selected)
+    // still switches it off.
+    let plan = plan_on(
+        activate_req(named(&["backwpup-pro"]), false),
+        family_site(Some("active"), Some("inactive")),
+    );
+    assert_eq!(steps(&plan)[0], "deactivate backwpup (switch)");
+    // An install that replaces an active free (it stays active, no
+    // activation step) next to a requested pro activation conflicts too.
+    let replace = install_req(
+        vec![bwu("backwpup", "free"), bwu("backwpup-pro", "pro-en")],
+        IfInstalled::Replace,
+        activation(false, false),
+    );
+    let plan = plan_on(replace, family_site(Some("active"), None));
+    for name in ["backwpup", "backwpup-pro"] {
+        assert_eq!(blocked_code(&plan, name), Some(Code::VariantConflict));
+    }
+    assert!(plan.steps.is_empty());
+}
+
+#[test]
+fn keep_siblings_activates_next_to_an_already_active_target_without_a_switch() {
+    let request = activate_req(PluginSelection::Project("backwpup".into()), true);
+    let plan = plan_on(request, family_site(Some("active"), Some("inactive")));
     assert_eq!(*disposition(&plan, "backwpup"), Disposition::NoOp);
+    assert_eq!(*disposition(&plan, "backwpup-pro"), Disposition::Act);
     assert_eq!(
         steps(&plan),
-        [
-            "deactivate backwpup (switch)",
-            "activate backwpup-pro",
-            "boots backwpup-pro"
-        ]
+        ["activate backwpup-pro", "boots backwpup-pro"]
     );
+    assert_eq!(
+        item(&plan, "backwpup-pro").notes,
+        [PlanNote::SiblingStaysActive {
+            sibling: slug("backwpup")
+        }]
+    );
+    // The install counterpart: free replaced and kept active, pro
+    // activated next to it.
+    let replace = install_req(
+        vec![bwu("backwpup", "free"), bwu("backwpup-pro", "pro-en")],
+        IfInstalled::Replace,
+        activation(false, true),
+    );
+    let plan = plan_on(replace, family_site(Some("active"), None));
+    assert!(plan.items.iter().all(|i| i.disposition == Disposition::Act));
+    assert!(!steps(&plan).iter().any(|s| s.contains("(switch)")));
+    assert!(steps(&plan).contains(&"activate backwpup-pro".to_string()));
 }
 
 #[test]

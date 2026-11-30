@@ -8,8 +8,9 @@
 //! 2. site gates: `--network` on a single site (every item, `invalid_input`),
 //!    multisite (`multisite_unsupported`), `DISALLOW_FILE_MODS`
 //!    (`file_mods_disallowed`);
-//! 3. siblings that conflict when active, activated in one request without
-//!    `--keep-siblings`, at least one on request (`variant_conflict`);
+//! 3. siblings that conflict when active, wanted active in one request
+//!    without `--keep-siblings` (activated, or already active and staying
+//!    so), at least one activated on request (`variant_conflict`);
 //! 4. family rules: a requested activation switches an active conflicting
 //!    sibling off (unless `--keep-siblings`): in pass 1 when the
 //!    activation is the item's first step, else right before it (install,
@@ -469,6 +470,30 @@ impl ItemDraft {
             Action::Activate { slug, cause, .. } => Some((slug, cause)),
             _ => None,
         })
+    }
+
+    /// Whether the request wants its plugin active, and whether on request:
+    /// an item that still acts and activates (requested unless it restores
+    /// an earlier activation), or an acting or no-op item whose plugin is
+    /// already active and stays so (`activate` of an active plugin, an
+    /// install replacing an active one: not requested, nothing changes).
+    /// Only meaningful for a request that may activate.
+    fn wanted_active(&self) -> Option<(&Slug, bool)> {
+        if let Some((slug, cause)) = self.activation().filter(|_| self.acts()) {
+            return Some((slug, *cause == Cause::Requested));
+        }
+        let stays = matches!(self.item.disposition, Disposition::Act | Disposition::NoOp)
+            && matches!(&self.item.now, Now::Installed(now) if now.status.is_active())
+            && !self.steps.iter().any(|(_, action, _)| {
+                matches!(
+                    action,
+                    Action::Deactivate { .. }
+                        | Action::Uninstall { .. }
+                        | Action::Delete { .. }
+                        | Action::Reset { .. }
+                )
+            });
+        stays.then_some((&self.item.slug, false))
     }
 
     /// Switch `sibling` off for this item's activation (plan §6.3, §6.9).
@@ -1399,9 +1424,11 @@ fn block_source_conflicts(batch: &Batch<'_>, items: &mut [ItemDraft]) {
     }
 }
 
-/// Block siblings that conflict when active and would be activated in one
-/// request without `--keep-siblings` (plan §6.9), counting only items that
-/// still act; a lone requested activation gets the switch instead.
+/// Block siblings that conflict when active and that one request without
+/// `--keep-siblings` wants active together (plan §6.9): items that still
+/// activate, and targets already active that stay so
+/// ([`ItemDraft::wanted_active`]), so a no-op item is never switched off
+/// behind its back. A lone requested activation gets the switch instead.
 ///
 /// # Arguments
 ///
@@ -1414,13 +1441,13 @@ fn block_sibling_conflicts(batch: &Batch<'_>, items: &mut [ItemDraft]) {
     let activating: Vec<variants::Activating<'_>> = items
         .iter()
         .enumerate()
-        .filter(|(_, item)| item.acts())
         .filter_map(|(index, item)| {
-            item.activation().map(|(slug, cause)| variants::Activating {
-                item: index,
-                slug,
-                requested: *cause == Cause::Requested,
-            })
+            item.wanted_active()
+                .map(|(slug, requested)| variants::Activating {
+                    item: index,
+                    slug,
+                    requested,
+                })
         })
         .collect();
     let conflicts = variants::sibling_conflicts(batch.hints, &activating);

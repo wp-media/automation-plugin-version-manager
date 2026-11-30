@@ -89,27 +89,30 @@ pub(crate) fn data_siblings(hints: &PluginHints, slug: &Slug) -> Vec<Slug> {
         .unwrap_or_default()
 }
 
-/// An item of a plan that activates a plugin.
+/// An item of a plan that wants a plugin active: it activates it, or the
+/// plugin is already active and stays so.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Activating<'a> {
     /// The item's index.
     pub(crate) item: usize,
     /// The plugin activated.
     pub(crate) slug: &'a Slug,
-    /// Whether the user asked for it (`activate`, `--activate`), rather
-    /// than it restoring an earlier activation.
+    /// Whether the user asked for it (`activate`, `--activate`) and it is
+    /// not active yet, rather than it restoring an earlier activation or
+    /// staying active.
     pub(crate) requested: bool,
 }
 
 /// The items a request without `--keep-siblings` cannot activate together
 /// (plan §6.9 "Activate free and pro in one command"): two or more members
 /// of a family that conflicts when active, at least one of them requested.
-/// Restoring siblings that were active together before is no conflict.
+/// Siblings that were active together before (restored, or staying active)
+/// are no conflict.
 ///
 /// # Arguments
 ///
 /// * `hints` - What apvm knows about its plugins
-/// * `activating` - The items that will activate a plugin, in item order
+/// * `activating` - The items that want a plugin active, in item order
 ///
 /// # Returns
 ///
