@@ -50,6 +50,10 @@
 //! - [`ops::runner`]: the same work on many sites, a bounded number at
 //!   once in the caller's task, results in the order asked, reads retried
 //!   on connection failures.
+//! - [`SiteManager`]: preflight and plan a lifecycle operation on targeted
+//!   sites (pending reads included), then apply the bound plan, each step
+//!   verified by re-reading the site, into a [`ops::report::Report`] of
+//!   honest outcomes (done, no-op, skipped, blocked, failed, unknown).
 //! - [`progress`]: the events of that work ([`SiteEvent`]), the
 //!   [`SiteReporter`]s that receive them, and the run log
 //!   ([`LogFileReporter`]: `0600`, the newest 50 kept).
@@ -102,6 +106,7 @@ mod error;
 mod hints;
 pub mod inventory;
 pub mod layout;
+mod manager;
 pub mod ops;
 pub mod package;
 mod problem;
@@ -120,6 +125,7 @@ pub use inventory::{
     ResolvedServer, ResolvedSite, ResolvedSsh, ResolvedTargets, Setting, SettingSource,
     TargetWarning, Targets,
 };
+pub use manager::{SessionOptions, SiteManager};
 pub use package::{PackageDefect, PackageWarning, PluginHeaders, PluginPackage, VariantDetection};
 pub use problem::{Problem, printable};
 pub use progress::{

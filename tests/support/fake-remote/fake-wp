@@ -18,6 +18,9 @@
 #   not-installed     `eval` fails as WP-CLI does without database tables
 #   plugins.json      what `plugin list` prints (one line, WP-CLI's JSON rows; default `[]`)
 #   version           the version `cli version` prints (default 2.12.0)
+#   plugins           one `SLUG STATUS` line per plugin (file SLUG/SLUG.php, version 1.0);
+#                     the plugin commands below read and change it
+#   boot-fails        `option get siteurl` fails as WordPress's fatal handler does
 #   log               every call's arguments are appended here, one `arg: …` line
 #                     each, then `user: …` (`--user`'s value, or `none`), `allow-root: …`,
 #                     `env: WP_CLI_CONFIG_PATH=… WP_CLI_REQUIRE=…` and `end`
@@ -30,7 +33,13 @@
 #                     have requested is not installed." (exit 1); a `--user` that matches
 #                     no ID or login: "Invalid user ID, email or login: '<v>'" (exit 1);
 #                     else facts.json plus `wp_user` (`--user` is the current user)
-#   plugin list …     plugins.json, a newline (the arguments are only logged)
+#   plugin list …     plugins.json and a newline when it exists, else the `plugins` lines
+#                     as `--format=json` rows, else `[]` (the arguments are only logged)
+#   plugin get S      `{"name":"S","requires_plugins":""}`; not installed: exit 1
+#   plugin activate|deactivate|uninstall [--skip-delete]|delete S [--network]
+#                     changes `plugins`; not installed: exit 1
+#   option get siteurl
+#                     `http://lab.test`, or with `boot-fails` the critical error (exit 1)
 #   anything else     "'<command>' is not a registered wp command." (exit 1)
 #
 # As uid 0 without --allow-root it refuses to run, as WP-CLI does. POSIX sh only;
@@ -110,8 +119,53 @@ eval\ *)
 	printf '%s,"wp_user":{%s,%s}}' "${facts%\}}" "$cur" "$pk"
 	;;
 "plugin list")
-	if [ -f "$state/plugins.json" ]; then cat "$state/plugins.json"; else printf '[]'; fi
-	echo
+	if [ -f "$state/plugins.json" ]; then
+		cat "$state/plugins.json"
+		echo
+		exit 0
+	fi
+	printf '['
+	sep=''
+	if [ -f "$state/plugins" ]; then
+		while read -r slug status; do
+			[ -n "$slug" ] || continue
+			printf '%s{"name":"%s","status":"%s","version":"1.0","file":"%s/%s.php","title":"%s"}' \
+				"$sep" "$slug" "$status" "$slug" "$slug" "$slug"
+			sep=','
+		done <"$state/plugins"
+	fi
+	printf ']\n'
+	;;
+plugin\ get | plugin\ activate | plugin\ deactivate | plugin\ uninstall | plugin\ delete)
+	verb=$2 slug=${3:-}
+	if ! grep -q "^$slug " "$state/plugins" 2>/dev/null; then
+		echo "Error: The '$slug' plugin could not be found." >&2
+		exit 1
+	fi
+	network=0 skip_delete=0
+	for arg in "$@"; do
+		case $arg in
+		--network) network=1 ;;
+		--skip-delete) skip_delete=1 ;;
+		esac
+	done
+	case $verb in
+	get) printf '{"name":"%s","requires_plugins":""}\n' "$slug"; exit 0 ;;
+	activate) new=active; [ "$network" = 1 ] && new=active-network ;;
+	deactivate) new=inactive ;;
+	uninstall) new=absent; [ "$skip_delete" = 1 ] && new=inactive ;;
+	delete) new=absent ;;
+	esac
+	awk -v s="$slug" -v n="$new" '$1 == s { if (n != "absent") print s, n; next } { print }' \
+		"$state/plugins" >"$state/plugins.new" && mv "$state/plugins.new" "$state/plugins"
+	echo "Success: $verb $slug."
+	;;
+"option get")
+	if [ -f "$state/boot-fails" ]; then
+		echo "Error: There has been a critical error on this website." >&2
+		exit 1
+	fi
+	echo "http://lab.test"
 	;;
 *)
 	echo "Error: '${1:-}' is not a registered wp command. See 'wp help' for available commands." >&2

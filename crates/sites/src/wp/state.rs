@@ -744,6 +744,28 @@ impl PluginList {
         })
     }
 
+    /// The other rows whose WP-CLI name (`get_plugin_name()`) is
+    /// `target`'s: `--skip-plugins=<name>` (a `--no-load` deactivation)
+    /// skips them too, a WP-CLI limit (`hello.php` and `hello/x.php` are
+    /// both `hello`). Regular rows and, never guessed, rows of an unknown
+    /// status; not must-use plugins or drop-ins, which `--skip-plugins`
+    /// does not skip.
+    ///
+    /// # Arguments
+    ///
+    /// * `target` - The plugin, resolved in this list or another read of
+    ///   the same site
+    pub fn sharing_wp_cli_name<'a>(&'a self, target: &Resolved<'_>) -> Vec<&'a PluginRow> {
+        self.rows
+            .iter()
+            .filter(|row| {
+                !matches!(row.status, PluginStatus::MustUse | PluginStatus::Dropin)
+                    && row.file != target.row().file
+                    && row.fetch_name() == target.wp_cli_name().as_str()
+            })
+            .collect()
+    }
+
     /// The slug apvm can name `row` by: WP-CLI's `get_plugin_name()` of its
     /// file, when [`PluginList::resolve`] resolves it to exactly this row.
     /// `None` for a must-use plugin or drop-in, a name like `My Plugin`, a
@@ -1262,6 +1284,30 @@ mod tests {
         // A row of another list never resolves.
         let other = row("akismet", "inactive", "akismet/akismet.php");
         assert_eq!(list.slug_of(&other), None);
+    }
+
+    #[test]
+    fn rows_sharing_a_wp_cli_name_are_the_other_regular_ones() {
+        let list = PluginList::new(
+            vec![
+                row("hello", "active", "hello.php"),
+                row("hello/x", "inactive", "hello/x.php"),
+                row("hello/y", "paused", "hello/y.php"),
+                row("akismet", "inactive", "akismet/akismet.php"),
+            ],
+            vec![],
+        )
+        .unwrap();
+        let target = list.resolve(&slug("hello.php")).unwrap();
+        let files: Vec<&str> = list
+            .sharing_wp_cli_name(&target)
+            .iter()
+            .map(|row| row.file())
+            .collect();
+        // Itself excluded; a status this build does not know included.
+        assert_eq!(files, ["hello/x.php", "hello/y.php"]);
+        let akismet = list.resolve(&slug("akismet")).unwrap();
+        assert!(list.sharing_wp_cli_name(&akismet).is_empty());
     }
 
     #[test]

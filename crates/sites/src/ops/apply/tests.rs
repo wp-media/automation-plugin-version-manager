@@ -1,0 +1,1705 @@
+//! The executor: its pure decisions as tables, and whole site runs over
+//! [`FakeSite`], a stateful fake WordPress behind the [`Transport`] seam
+//! (each answer framed by [`FakeTransport`]), with injected faults.
+
+use std::collections::VecDeque;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use super::*;
+use crate::hints::{FamilyTraits, PluginHint, PluginHints, ProjectHints, VariantHint};
+use crate::ops::model::{
+    Activation, OperationRequest, PlanFacts, PlanOptions, PluginSelection, SiteInput,
+};
+use crate::ops::plan::{BatchPlan, Bound, plan};
+use crate::progress::ClosureReporter;
+use crate::remote::fake::{FakeTransport, Reply};
+use crate::remote::{BoxFuture, Delivery, Execution, Exit, Request, Transport};
+use crate::wp::parse::{Notices, OutputDefect};
+use crate::wp::probe::tests::{Host, happy, happy_with_user, site};
+use crate::wp::probe::{SiteProbe, probe};
+use crate::wp::{ActivationScope, CommandOutput, PluginList, PluginStatus};
+
+/// `wp_user` when nobody may act on plugins (plan §6.16).
+pub(crate) const NO_USER: &str =
+    r#"{"current":0,"current_login":null,"current_eligible":false,"pick":null,"pick_login":null}"#;
+
+/// The stderr of a connection lost after the script started.
+const LOST: &str = "Connection to x closed by remote host.\r\n";
+
+/// A slug.
+pub(crate) fn slug(text: &str) -> Slug {
+    Slug::new(text).unwrap()
+}
+
+/// BackWPup (free `backwpup`, pro `backwpup-pro`; conflicts when active,
+/// shared data) and single-slug projects.
+pub(crate) fn hints() -> PluginHints {
+    let single = |name: &str| ProjectHints {
+        name: name.into(),
+        plugins: vec![PluginHint {
+            slug: name.into(),
+            variants: Vec::new(),
+        }],
+        family: None,
+    };
+    let variant = |name: &str| VariantHint {
+        name: name.into(),
+        marker: None,
+    };
+    PluginHints::new(vec![
+        ProjectHints {
+            name: "backwpup".into(),
+            plugins: vec![
+                PluginHint {
+                    slug: "backwpup".into(),
+                    variants: vec![variant("free")],
+                },
+                PluginHint {
+                    slug: "backwpup-pro".into(),
+                    variants: vec![variant("pro")],
+                },
+            ],
+            family: Some(FamilyTraits {
+                conflicts_when_active: true,
+                shared_data: true,
+            }),
+        },
+        single("akismet"),
+    ])
+    .unwrap()
+}
+
+/// `plugin list`'s JSON of `rows` (`(slug, status)`, file `slug/slug.php`,
+/// or `slug.php` for a must-use plugin).
+///
+/// # Arguments
+///
+/// * `rows` - The plugins
+/// * `regular` - Shape it as the `REGULAR_PLUGINS` read (with `file_hex`)
+fn list_json(rows: &[(String, String)], regular: bool) -> String {
+    let rows: Vec<String> = rows
+        .iter()
+        // `REGULAR_PLUGINS` never lists must-use plugins.
+        .filter(|(_, status)| !(regular && status == "must-use"))
+        .map(|(slug, status)| {
+            // A must-use plugin is a top-level file.
+            let file = if status == "must-use" {
+                format!("{slug}.php")
+            } else {
+                format!("{slug}/{slug}.php")
+            };
+            let hex: String = file.bytes().map(|b| format!("{b:02x}")).collect();
+            let extra = if regular {
+                format!(r#","file_hex":"{hex}""#)
+            } else {
+                String::new()
+            };
+            format!(
+                r#"{{"name":"{slug}","status":"{status}","version":"1.0","file":"{file}","title":"T"{extra}}}"#
+            )
+        })
+        .collect();
+    format!("[{}]", rows.join(","))
+}
+
+/// The parsed `plugin list` of `rows`.
+///
+/// # Arguments
+///
+/// * `rows` - `(slug, status)` pairs
+pub(crate) fn list(rows: &[(&str, &str)]) -> PluginList {
+    let rows: Vec<(String, String)> = rows
+        .iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect();
+    let json = list_json(&rows, false);
+    parse::plugin_list(&CommandOutput::new(0, json.as_bytes(), b""))
+        .unwrap()
+        .value
+}
+
+/// What [`FakeSite`] does wrong once, for one command.
+#[derive(Debug, Clone)]
+pub(crate) enum Fault {
+    /// `wp plugin <verb> <slug>` exits `exit` with `stderr`; the change
+    /// happens when `applied`.
+    Exit {
+        /// `activate`, `deactivate`, `uninstall`, `reset`, `delete`.
+        verb: &'static str,
+        /// The plugin.
+        slug: &'static str,
+        /// The exit status.
+        exit: i32,
+        /// Its stderr.
+        stderr: &'static str,
+        /// Whether the change happens anyway.
+        applied: bool,
+    },
+    /// The connection is lost during `wp plugin <verb> <slug>`; the change
+    /// happens when `applied`; the next `reads_fail` reads fail too.
+    Lost {
+        /// The verb.
+        verb: &'static str,
+        /// The plugin.
+        slug: &'static str,
+        /// Whether the change happens anyway.
+        applied: bool,
+        /// How many reads after it fail.
+        reads_fail: usize,
+    },
+    /// `wp plugin <verb> <slug>` answers without the nonce line (the
+    /// server did not run the script as sent; `timeout`: it times out
+    /// before the nonce is seen). Nothing changes.
+    NotSent {
+        /// The verb.
+        verb: &'static str,
+        /// The plugin.
+        slug: &'static str,
+        /// A timeout instead of a script the server did not run.
+        timeout: bool,
+    },
+    /// `wp plugin <verb> <slug>` also sets `other` to `status` (something
+    /// else changed the site meanwhile).
+    Also {
+        /// The verb.
+        verb: &'static str,
+        /// The plugin.
+        slug: &'static str,
+        /// The other plugin.
+        other: &'static str,
+        /// Its new status (`absent` removes it).
+        status: &'static str,
+    },
+}
+
+/// The mutable state of a [`FakeSite`].
+#[derive(Default)]
+pub(crate) struct FakeState {
+    /// The plugins, in order: `(slug, status)`.
+    pub(crate) plugins: Vec<(String, String)>,
+    /// Replies for probes, answered before anything else.
+    pub(crate) probes: VecDeque<Reply>,
+    /// Faults still to happen.
+    pub(crate) faults: Vec<Fault>,
+    /// Reads still to fail.
+    pub(crate) reads_fail: usize,
+    /// Whether the boot check fails.
+    pub(crate) boot_fails: bool,
+    /// Whether the boot check's connection is lost.
+    pub(crate) boot_lost: bool,
+    /// Whether `Requires Plugins` reads fail.
+    pub(crate) requires_fail: bool,
+    /// Whether `REGULAR_PLUGINS` reads fail.
+    pub(crate) regular_fails: bool,
+    /// How many of the next `REGULAR_PLUGINS` and `Requires Plugins`
+    /// reads lose their connection (then they answer).
+    pub(crate) pending_lost: usize,
+    /// Every WP-CLI script after the probes, in order.
+    pub(crate) scripts: Vec<String>,
+    /// Every command, as `verb slug` (`list`, `boot`, `regular`,
+    /// `requires slug`).
+    pub(crate) ops: Vec<String>,
+}
+
+/// A fake WordPress site: answers probes from a queue, then WP-CLI
+/// commands from its state.
+#[derive(Default)]
+pub(crate) struct FakeSite {
+    /// Its state.
+    pub(crate) state: Mutex<FakeState>,
+}
+
+impl FakeSite {
+    /// A site with `plugins` and `probes` probe answers queued.
+    ///
+    /// # Arguments
+    ///
+    /// * `plugins` - `(slug, status)` pairs
+    /// * `probes` - Probe replies (4 per probe)
+    pub(crate) fn new(plugins: &[(&str, &str)], probes: Vec<Reply>) -> Self {
+        let state = FakeState {
+            plugins: plugins
+                .iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect(),
+            probes: probes.into(),
+            ..FakeState::default()
+        };
+        Self {
+            state: Mutex::new(state),
+        }
+    }
+
+    /// Change the state.
+    ///
+    /// # Arguments
+    ///
+    /// * `edit` - The change
+    pub(crate) fn with(&self, edit: impl FnOnce(&mut FakeState)) {
+        edit(&mut self.state.lock().unwrap());
+    }
+
+    /// The commands run so far.
+    pub(crate) fn ops(&self) -> Vec<String> {
+        self.state.lock().unwrap().ops.clone()
+    }
+
+    /// The WP-CLI scripts run so far.
+    pub(crate) fn scripts(&self) -> Vec<String> {
+        self.state.lock().unwrap().scripts.clone()
+    }
+
+    /// The status of `slug` now (`absent` when not installed).
+    pub(crate) fn status(&self, slug: &str) -> String {
+        let state = self.state.lock().unwrap();
+        state
+            .plugins
+            .iter()
+            .find(|(s, _)| s == slug)
+            .map_or("absent".into(), |(_, status)| status.clone())
+    }
+
+    /// The reply for `script`.
+    ///
+    /// # Arguments
+    ///
+    /// * `script` - The WP-CLI script's text
+    fn answer(&self, script: &str) -> Reply {
+        let mut state = self.state.lock().unwrap();
+        if let Some(reply) = state.probes.pop_front() {
+            return reply;
+        }
+        state.scripts.push(script.to_string());
+        if script.contains("'plugin' 'list'") || script.contains("'eval'") {
+            let regular = script.contains("'eval'");
+            state
+                .ops
+                .push(if regular { "regular" } else { "list" }.into());
+            if regular && state.pending_lost > 0 {
+                state.pending_lost -= 1;
+                return Reply::status(255, "", LOST);
+            }
+            if state.reads_fail > 0 || (regular && state.regular_fails) {
+                state.reads_fail = state.reads_fail.saturating_sub(1);
+                return Reply::status(255, "", LOST);
+            }
+            return Reply::ok(list_json(&state.plugins, regular));
+        }
+        if script.contains("'option' 'get' 'siteurl'") {
+            state.ops.push("boot".into());
+            if state.boot_lost {
+                return Reply::status(255, "", LOST);
+            }
+            return if state.boot_fails {
+                Reply::status(
+                    1,
+                    "",
+                    "Error: There has been a critical error on this website.\n",
+                )
+            } else {
+                Reply::ok("http://single.test\n")
+            };
+        }
+        if let Some(slug) = word_after(script, "'plugin' 'get' '") {
+            state.ops.push(format!("requires {slug}"));
+            if state.pending_lost > 0 {
+                state.pending_lost -= 1;
+                return Reply::status(255, "", LOST);
+            }
+            return if state.requires_fail {
+                Reply::status(1, "", "Error: The plugin could not be found.\n")
+            } else {
+                Reply::ok(format!(r#"{{"name":"{slug}","requires_plugins":""}}"#))
+            };
+        }
+        for verb in ["activate", "deactivate", "uninstall", "delete"] {
+            if let Some(slug) = word_after(script, &format!("'plugin' '{verb}' '")) {
+                return mutate(&mut state, verb, &slug, script);
+            }
+        }
+        Reply::status(1, "", "Error: unknown command\n")
+    }
+}
+
+/// The quoted word right after `prefix` in `script`.
+///
+/// # Arguments
+///
+/// * `script` - The script text
+/// * `prefix` - What comes before the word, opening quote included
+fn word_after(script: &str, prefix: &str) -> Option<String> {
+    let start = script.find(prefix)? + prefix.len();
+    let end = script[start..].find('\'')?;
+    Some(script[start..start + end].to_string())
+}
+
+/// Run `wp plugin <verb> <slug>` on `state`, with its fault if any.
+///
+/// # Arguments
+///
+/// * `state` - The site
+/// * `verb` - The verb
+/// * `slug` - The plugin
+/// * `script` - The script (for `--network`, `--skip-delete`)
+fn mutate(state: &mut FakeState, verb: &str, slug: &str, script: &str) -> Reply {
+    let op = if verb == "uninstall" && script.contains("'--skip-delete'") {
+        "reset"
+    } else {
+        verb
+    };
+    state.ops.push(format!("{op} {slug}"));
+    let fault = state.faults.iter().position(|fault| match fault {
+        Fault::Exit {
+            verb: v, slug: s, ..
+        }
+        | Fault::Lost {
+            verb: v, slug: s, ..
+        }
+        | Fault::NotSent {
+            verb: v, slug: s, ..
+        }
+        | Fault::Also {
+            verb: v, slug: s, ..
+        } => *v == op && *s == slug,
+    });
+    let fault = fault.map(|index| state.faults.remove(index));
+    let network = script.contains("'--network'");
+    match fault {
+        None => {
+            change(state, op, slug, network);
+            Reply::ok(format!("Success: {op} {slug}.\n"))
+        }
+        Some(Fault::Exit {
+            exit,
+            stderr,
+            applied,
+            ..
+        }) => {
+            if applied {
+                change(state, op, slug, network);
+            }
+            Reply::status(exit, "", stderr)
+        }
+        Some(Fault::Lost {
+            applied,
+            reads_fail,
+            ..
+        }) => {
+            if applied {
+                change(state, op, slug, network);
+            }
+            state.reads_fail = reads_fail;
+            Reply::status(255, "", LOST)
+        }
+        Some(Fault::NotSent { timeout: true, .. }) => {
+            Reply::Fails(Box::new(|| crate::Error::Timeout {
+                after: Duration::from_secs(300),
+                started: false,
+            }))
+        }
+        Some(Fault::NotSent { .. }) => Reply::Unframed {
+            exit: Exit::Status(1),
+            stdout: Vec::new(),
+            stderr: b"This account is currently not available.\n".to_vec(),
+        },
+        Some(Fault::Also { other, status, .. }) => {
+            change(state, op, slug, network);
+            set(state, other, status);
+            Reply::ok("Success.\n")
+        }
+    }
+}
+
+/// The effect of `op` on `slug`.
+///
+/// # Arguments
+///
+/// * `state` - The site
+/// * `op` - `activate`, `deactivate`, `uninstall`, `reset`, `delete`
+/// * `slug` - The plugin
+/// * `network` - `--network`
+fn change(state: &mut FakeState, op: &str, slug: &str, network: bool) {
+    let status = match op {
+        "activate" if network => "active-network",
+        "activate" => "active",
+        "deactivate" | "reset" => "inactive",
+        _ => "absent",
+    };
+    set(state, slug, status);
+}
+
+/// Set `slug`'s status (`absent` removes it).
+///
+/// # Arguments
+///
+/// * `state` - The site
+/// * `slug` - The plugin
+/// * `status` - Its new status
+fn set(state: &mut FakeState, slug: &str, status: &str) {
+    if status == "absent" {
+        state.plugins.retain(|(s, _)| s != slug);
+    } else if let Some(row) = state.plugins.iter_mut().find(|(s, _)| s == slug) {
+        row.1 = status.into();
+    } else {
+        state.plugins.push((slug.into(), status.into()));
+    }
+}
+
+impl Transport for FakeSite {
+    fn execute<'a>(&'a self, request: &'a Request) -> BoxFuture<'a, crate::Result<Execution>> {
+        Box::pin(async move {
+            let script = match request.delivery() {
+                Delivery::Stdin(script) => script.text().to_string(),
+                other => panic!("not a stdin script: {other:?}"),
+            };
+            let reply = self.answer(&script);
+            FakeTransport::new([reply]).execute(request).await
+        })
+    }
+}
+
+/// The probe of the test site, with step W's `wp_user` (`None`: `admin`
+/// picked).
+///
+/// # Arguments
+///
+/// * `wp_user` - The `wp_user` JSON
+async fn probed(wp_user: Option<&str>) -> SiteProbe {
+    let replies = match wp_user {
+        Some(user) => happy_with_user(&Host::deploy(), user),
+        None => happy(&Host::deploy()),
+    };
+    probe(&FakeTransport::new(replies), &site(|_| {}))
+        .await
+        .unwrap()
+}
+
+/// The bound plan of `request` on a site whose plugins are `rows`.
+///
+/// # Arguments
+///
+/// * `request` - What to do
+/// * `rows` - `(slug, status)` pairs
+/// * `probe` - The site's probe (its facts)
+fn planned(
+    request: OperationRequest,
+    rows: &[(&str, &str)],
+    probe: &SiteProbe,
+) -> BatchPlan<Bound> {
+    let mut input = SiteInput::new("single", PlanFacts::of(probe), list(rows));
+    // Nothing requires anything: the dependency reads are answered.
+    for (name, _) in rows {
+        input.requires.insert(slug(name), Vec::new());
+    }
+    let batch = plan(request, PlanOptions::default(), &hints(), &[input]).unwrap();
+    assert!(batch.is_complete(), "{:?}", batch.sites()[0].pending_reads);
+    batch.bind(Vec::new()).unwrap()
+}
+
+/// The events of a run.
+#[derive(Default)]
+struct Events(Mutex<Vec<SiteEvent>>);
+
+impl Events {
+    /// The commands reported with their exits, in order.
+    fn exits(&self) -> Vec<(String, Exit)> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                SiteEvent::Command { command, .. } => Some((command.command.clone(), command.exit)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The commands reported, in order.
+    fn commands(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                SiteEvent::Command { command, .. } => Some(command.command.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// Apply `plan` on `fake` (whose probe is `probe`).
+///
+/// # Arguments
+///
+/// * `fake` - The site
+/// * `probe` - Its probe
+/// * `plan` - The plan
+/// * `events` - Receives the events
+async fn run_on(
+    fake: &FakeSite,
+    probe: SiteProbe,
+    plan: &BatchPlan<Bound>,
+    events: &Events,
+) -> SiteReport {
+    let session = Session::new(fake, probe, Duration::from_secs(60));
+    let reporter = ClosureReporter::new(|event: &SiteEvent| {
+        events.0.lock().unwrap().push(event.clone());
+    });
+    Executor::new(
+        &session,
+        &plan.sites()[0],
+        plan.sources(),
+        &reporter,
+        Retries::NONE,
+    )
+    .run()
+    .await
+}
+
+/// Apply `request` on a site with `rows`, with `edit` applied to the fake.
+///
+/// # Arguments
+///
+/// * `request` - What to do
+/// * `rows` - The plugins, as planned and as the site has them
+/// * `edit` - Faults and changes after planning
+async fn apply_with(
+    request: OperationRequest,
+    rows: &[(&str, &str)],
+    edit: impl FnOnce(&mut FakeState),
+) -> (SiteReport, FakeSite, Events) {
+    let probe = probed(None).await;
+    let plan = planned(request, rows, &probe);
+    let fake = FakeSite::new(rows, Vec::new());
+    fake.with(edit);
+    let events = Events::default();
+    let report = run_on(&fake, probe, &plan, &events).await;
+    (report, fake, events)
+}
+
+/// The selection of `names`.
+pub(crate) fn named(names: &[&str]) -> PluginSelection {
+    PluginSelection::Slugs(names.iter().map(|n| slug(n)).collect())
+}
+
+/// `activate` with the boot check.
+pub(crate) fn activate(names: &[&str]) -> OperationRequest {
+    OperationRequest::Activate {
+        plugins: named(names),
+        activation: Activation::default(),
+        health_check: true,
+    }
+}
+
+/// `uninstall`.
+fn uninstall(names: &[&str]) -> OperationRequest {
+    OperationRequest::Uninstall {
+        plugins: named(names),
+    }
+}
+
+/// `deactivate` (loading the plugin).
+fn deactivate(names: &[&str]) -> OperationRequest {
+    OperationRequest::Deactivate {
+        plugins: named(names),
+        no_load: false,
+    }
+}
+
+/// The item of `slug` in `report`.
+pub(crate) fn item<'r>(report: &'r SiteReport, slug: &str) -> &'r ItemReport {
+    report
+        .items
+        .iter()
+        .find(|item| item.slug.as_str() == slug)
+        .unwrap()
+}
+
+/// `(outcome, code)` of `slug`'s item.
+pub(crate) fn result(report: &SiteReport, slug: &str) -> (Outcome, Option<Code>) {
+    let item = item(report, slug);
+    (item.outcome, item.code)
+}
+
+/// An `Exit` fault that changes nothing.
+///
+/// # Arguments
+///
+/// * `verb` - The verb
+/// * `slug` - The plugin
+/// * `exit` - The exit status
+fn refuses(verb: &'static str, slug: &'static str, exit: i32) -> Fault {
+    Fault::Exit {
+        verb,
+        slug,
+        exit,
+        stderr: "Error: nope\n",
+        applied: false,
+    }
+}
+
+// ---- Pure decisions -------------------------------------------------------
+
+/// A command that ran.
+fn ran(exit_code: i32, lines: &[&str]) -> Sent {
+    Sent::Ran {
+        command: "wp plugin activate".into(),
+        exit_code,
+        lines: lines.iter().map(|l| l.to_string()).collect(),
+        message: lines.last().map(|l| l.to_string()),
+    }
+}
+
+/// A command whose connection was lost.
+fn lost() -> Sent {
+    Sent::Lost {
+        command: "wp plugin activate".into(),
+        error: SiteError {
+            code: Code::SshConnectionLost,
+            message: "lost".into(),
+        },
+    }
+}
+
+/// `a` with `status`.
+fn seen(status: PluginStatus) -> Observed {
+    Observed::Installed {
+        status,
+        version: None,
+        file: "a/a.php".into(),
+    }
+}
+
+/// A failed re-read.
+fn unreadable() -> std::result::Result<Observed, SiteError> {
+    Err(SiteError {
+        code: Code::SshUnreachable,
+        message: "down".into(),
+    })
+}
+
+/// `(outcome, code, warnings)` of a verdict.
+fn summary(verdict: Verdict) -> (Outcome, Option<Code>, usize) {
+    match verdict {
+        Verdict::Done(done) => (Outcome::Done, None, done.warnings.len()),
+        Verdict::Ended(ending) => (ending.outcome, Some(ending.code), 0),
+    }
+}
+
+/// [`decide`] for an activation (found inactive, must leave active).
+///
+/// # Arguments
+///
+/// * `sent` - What the command did
+/// * `reread` - The re-read
+fn decide_activation(sent: Sent, reread: std::result::Result<Observed, SiteError>) -> Verdict {
+    decide(
+        3,
+        sent,
+        reread,
+        &Expect::Inactive,
+        &Expect::Active(ActivationScope::Site),
+    )
+}
+
+/// A re-read that cannot tell.
+fn undetermined() -> std::result::Result<Observed, SiteError> {
+    Ok(Observed::Undetermined(
+        crate::ops::model::Undetermined::Ambiguous,
+    ))
+}
+
+#[test]
+fn the_state_decides_the_outcome_whatever_the_exit_code() {
+    let active = || Ok(seen(PluginStatus::Active));
+    let inactive = || Ok(seen(PluginStatus::Inactive));
+    let table = [
+        // The expected state: done; a complaint is a warning.
+        (ran(0, &[]), active(), (Outcome::Done, None, 0)),
+        (ran(1, &["Error: x"]), active(), (Outcome::Done, None, 1)),
+        (ran(0, &["Error: x"]), active(), (Outcome::Done, None, 1)),
+        (ran(1, &[]), active(), (Outcome::Done, None, 1)),
+        // Another state: failed, whatever the exit code.
+        (
+            ran(0, &[]),
+            inactive(),
+            (Outcome::Failed, Some(Code::VerificationFailed), 0),
+        ),
+        (
+            ran(1, &["Error: x"]),
+            inactive(),
+            (Outcome::Failed, Some(Code::WpCommandFailed), 0),
+        ),
+        // Not re-readable, or the list cannot tell: unknown, never guessed.
+        (
+            ran(0, &[]),
+            unreadable(),
+            (Outcome::Unknown, Some(Code::OutcomeUnknown), 0),
+        ),
+        (
+            ran(1, &["Error: x"]),
+            undetermined(),
+            (Outcome::Unknown, Some(Code::OutcomeUnknown), 0),
+        ),
+        // A lost connection is re-read: done, or unknown (the command may
+        // still be running and change the state later).
+        (lost(), active(), (Outcome::Done, None, 1)),
+        (
+            lost(),
+            inactive(),
+            (Outcome::Unknown, Some(Code::OutcomeUnknown), 0),
+        ),
+        (
+            lost(),
+            undetermined(),
+            (Outcome::Unknown, Some(Code::OutcomeUnknown), 0),
+        ),
+        (
+            lost(),
+            unreadable(),
+            (Outcome::Unknown, Some(Code::OutcomeUnknown), 0),
+        ),
+    ];
+    for (sent, reread, want) in table {
+        let label = format!("{sent:?} {reread:?}");
+        assert_eq!(summary(decide_activation(sent, reread)), want, "{label}");
+    }
+}
+
+#[test]
+fn a_step_that_leaves_the_state_it_found_needs_a_clean_run() {
+    // A reset: inactive before and after, so the re-read cannot tell
+    // whether it ran.
+    let reset = |sent, reread| {
+        summary(decide(
+            3,
+            sent,
+            reread,
+            &Expect::Inactive,
+            &Expect::Inactive,
+        ))
+    };
+    let inactive = || Ok(seen(PluginStatus::Inactive));
+    assert_eq!(reset(ran(0, &[]), inactive()), (Outcome::Done, None, 0));
+    let failed = (Outcome::Failed, Some(Code::WpCommandFailed), 0);
+    assert_eq!(reset(ran(1, &[]), inactive()), failed);
+    assert_eq!(reset(ran(0, &["Error: x"]), inactive()), failed);
+    assert_eq!(
+        reset(lost(), inactive()),
+        (Outcome::Unknown, Some(Code::OutcomeUnknown), 0)
+    );
+    let Verdict::Ended(ending) =
+        decide(3, lost(), inactive(), &Expect::Inactive, &Expect::Inactive)
+    else {
+        panic!("unknown");
+    };
+    assert!(ending.in_flight);
+    assert!(
+        ending.message.contains("cannot confirm"),
+        "{}",
+        ending.message
+    );
+}
+
+#[test]
+fn a_step_whose_found_state_already_satisfies_its_expectation_needs_a_clean_run() {
+    // Replace-shaped: found active, must leave the package active; the
+    // package's state also satisfies the precondition, so the re-read
+    // cannot tell whether the command ran.
+    let before = Expect::Active(ActivationScope::Site);
+    let expect = Expect::Package {
+        scope: Some(ActivationScope::Site),
+        file: "a/a.php".into(),
+        version: Some("2.0".into()),
+    };
+    let package = || {
+        Ok(Observed::Installed {
+            status: PluginStatus::Active,
+            version: Some("2.0".into()),
+            file: "a/a.php".into(),
+        })
+    };
+    let run = |sent| summary(decide(3, sent, package(), &before, &expect));
+    assert_eq!(run(ran(0, &[])), (Outcome::Done, None, 0));
+    assert_eq!(
+        run(ran(1, &["Error: x"])),
+        (Outcome::Failed, Some(Code::WpCommandFailed), 0)
+    );
+    assert_eq!(
+        run(lost()),
+        (Outcome::Unknown, Some(Code::OutcomeUnknown), 0)
+    );
+    // Found inactive instead: the active package proves the step ran.
+    let confirmed = |sent| summary(decide(3, sent, package(), &Expect::Inactive, &expect));
+    assert_eq!(confirmed(ran(1, &["Error: x"])), (Outcome::Done, None, 1));
+    assert_eq!(confirmed(lost()), (Outcome::Done, None, 1));
+}
+
+#[test]
+fn only_a_lost_command_is_left_in_flight() {
+    let flight = |sent, reread| in_flight_command(&decide_activation(sent, reread));
+    assert_eq!(flight(ran(0, &[]), unreadable()), None, "it ended");
+    assert_eq!(flight(ran(0, &[]), undetermined()), None, "it ended");
+    assert_eq!(flight(ran(0, &[]), Ok(seen(PluginStatus::Inactive))), None);
+    assert_eq!(flight(ran(0, &[]), Ok(seen(PluginStatus::Active))), None);
+    // Done, and still in flight: the remote command may not have ended.
+    for reread in [
+        Ok(seen(PluginStatus::Active)),
+        Ok(seen(PluginStatus::Inactive)),
+        undetermined(),
+        unreadable(),
+    ] {
+        assert_eq!(flight(lost(), reread), Some("'wp plugin activate'".into()));
+    }
+    // What was seen is kept, and the message says it may still run.
+    let Verdict::Ended(ending) = decide_activation(lost(), Ok(seen(PluginStatus::Inactive))) else {
+        panic!("unknown");
+    };
+    assert_eq!(
+        ending.failure.as_ref().and_then(|f| f.observed.clone()),
+        Some(seen(PluginStatus::Inactive))
+    );
+    assert!(
+        ending.message.contains("may still be running"),
+        "{}",
+        ending.message
+    );
+    // A boot check that did not complete may still be running too.
+    let error = SiteError {
+        code: Code::Timeout,
+        message: "timed out".into(),
+    };
+    assert_eq!(
+        in_flight_command(&boot_verdict(1, Err(error))),
+        Some("'wp option get siteurl'".into())
+    );
+    // Halted items: blocked if nothing of them ran, else failed.
+    let fresh = halted("'wp plugin activate'", false);
+    assert_eq!(
+        (fresh.outcome, fresh.code),
+        (Outcome::Blocked, Code::OutcomeUnknown)
+    );
+    assert!(
+        fresh.message.starts_with("not attempted:"),
+        "{}",
+        fresh.message
+    );
+    let started = halted("'wp plugin activate'", true);
+    assert_eq!(
+        (started.outcome, started.code),
+        (Outcome::Failed, Code::OutcomeUnknown)
+    );
+    assert!(
+        started.message.starts_with("stopped:"),
+        "{}",
+        started.message
+    );
+}
+
+#[test]
+fn a_failed_step_says_where_and_what_was_seen() {
+    let Verdict::Ended(ending) = decide(
+        2,
+        ran(1, &["Error: Plugin 'a' could not be activated."]),
+        Ok(seen(PluginStatus::Inactive)),
+        &Expect::Inactive,
+        &Expect::Active(ActivationScope::Site),
+    ) else {
+        panic!("a failure");
+    };
+    let failure = ending.failure.unwrap();
+    assert_eq!(failure.step, 2);
+    assert_eq!(failure.command, "wp plugin activate");
+    assert_eq!(failure.exit_code, Some(1));
+    assert_eq!(
+        failure.stderr.as_deref(),
+        Some("Error: Plugin 'a' could not be activated.")
+    );
+    assert_eq!(failure.observed, Some(seen(PluginStatus::Inactive)));
+    assert_eq!(
+        ending.message,
+        "'wp plugin activate' exited 1 (Error: Plugin 'a' could not be activated.); the site \
+         shows inactive ('a/a.php', no version), not active"
+    );
+    // A complaint without `Error:` lines shows the best stderr line.
+    let Verdict::Done(done) = decide_activation(
+        Sent::Ran {
+            command: "wp plugin activate".into(),
+            exit_code: 254,
+            lines: Vec::new(),
+            message: Some("PHP Fatal".into()),
+        },
+        Ok(seen(PluginStatus::Active)),
+    ) else {
+        panic!("done");
+    };
+    assert_eq!(done.command.as_deref(), Some("wp plugin activate"));
+    assert!(!done.in_flight);
+    assert_eq!(
+        done.warnings,
+        vec![ItemWarning::CommandComplained {
+            command: "wp plugin activate".into(),
+            exit_code: 254,
+            lines: vec!["PHP Fatal".into()],
+        }]
+    );
+}
+
+#[test]
+fn the_boot_check_fails_on_anything_but_a_boot() {
+    let boots = BootCheck::Boots {
+        notices: Notices::default(),
+        siteurl_changed: Some("https://x.test".into()),
+    };
+    assert_eq!(
+        boot_verdict(1, Ok(boots)),
+        Done::ended(
+            Some("wp option get siteurl"),
+            vec![ItemWarning::SiteUrlChanged {
+                url: "https://x.test".into()
+            }]
+        )
+    );
+    let fails = BootCheck::Fails {
+        exit_code: 1,
+        message: Some("Error: There has been a critical error on this website.".into()),
+    };
+    assert_eq!(
+        summary(boot_verdict(1, Ok(fails))),
+        (Outcome::Failed, Some(Code::HealthCheckFailed), 0)
+    );
+    let no_boot = BootCheck::NoBoot {
+        defect: OutputDefect::Empty,
+    };
+    let Verdict::Ended(ending) = boot_verdict(1, Ok(no_boot)) else {
+        panic!("a failure");
+    };
+    assert_eq!(ending.code, Code::HealthCheckFailed);
+    assert!(
+        ending.message.ends_with("it printed nothing"),
+        "{}",
+        ending.message
+    );
+    let error = SiteError {
+        code: Code::SshConnectionLost,
+        message: "lost".into(),
+    };
+    assert_eq!(
+        summary(boot_verdict(1, Err(error))),
+        (Outcome::Unknown, Some(Code::OutcomeUnknown), 0)
+    );
+}
+
+#[tokio::test]
+async fn guards_block_only_when_a_guarding_step_is_not_done() {
+    let probe = probed(None).await;
+    let plan = planned(
+        uninstall(&["backwpup", "backwpup-pro"]),
+        &[("backwpup", "active"), ("backwpup-pro", "active")],
+        &probe,
+    );
+    let site_plan = &plan.sites()[0];
+    let (index, guarded) = site_plan
+        .steps
+        .iter()
+        .enumerate()
+        .find(|(_, step)| !step.guards.is_empty())
+        .unwrap();
+    let mut ends = vec![Some(StepEnd::Done); index];
+    assert_eq!(guard_block(guarded, site_plan, &ends), None);
+    let guard = guarded.guards[0];
+    ends[guard] = Some(StepEnd::NotDone(Code::WpCommandFailed));
+    let (code, message) = guard_block(guarded, site_plan, &ends).unwrap();
+    assert_eq!(code, Code::WpCommandFailed);
+    assert!(
+        message.contains("was not deactivated (wp_command_failed)"),
+        "{message}"
+    );
+    ends[guard] = None;
+    assert_eq!(
+        guard_block(guarded, site_plan, &ends).map(|(code, _)| code),
+        Some(Code::Undetermined)
+    );
+    assert_eq!(stop_outcome(false), Outcome::Blocked);
+    assert_eq!(stop_outcome(true), Outcome::Failed);
+}
+
+// ---- Site runs ------------------------------------------------------------
+
+#[tokio::test]
+async fn nothing_is_uninstalled_before_every_deactivation_is_verified() {
+    let rows = [("backwpup", "active"), ("akismet", "active")];
+    let (report, fake, _) = apply_with(uninstall(&["backwpup", "akismet"]), &rows, |_| {}).await;
+    assert_eq!(result(&report, "backwpup"), (Outcome::Done, None));
+    assert_eq!(result(&report, "akismet"), (Outcome::Done, None));
+    let ops = fake.ops();
+    let first_removal = ops
+        .iter()
+        .position(|op| op.starts_with("uninstall"))
+        .unwrap();
+    let last_deactivation = ops
+        .iter()
+        .rposition(|op| op.starts_with("deactivate"))
+        .unwrap();
+    assert!(last_deactivation < first_removal, "{ops:?}");
+    // Each change is followed by its verifying read.
+    for (index, op) in ops.iter().enumerate() {
+        if op.starts_with("deactivate") || op.starts_with("uninstall") {
+            assert_eq!(
+                ops.get(index + 1).map(String::as_str),
+                Some("list"),
+                "{ops:?}"
+            );
+        }
+    }
+    assert_eq!(fake.status("backwpup"), "absent");
+    assert_eq!(fake.status("akismet"), "absent");
+    assert!(report.files_changed);
+    // The ownership step is not run by this build: said, never hidden.
+    assert!(
+        item(&report, "akismet")
+            .warnings
+            .contains(&ItemWarning::OwnershipNotChecked)
+    );
+
+    // A deactivation that does not take: its uninstall never runs.
+    let (report, fake, _) = apply_with(uninstall(&["akismet"]), &[("akismet", "active")], |s| {
+        s.faults.push(refuses("deactivate", "akismet", 1));
+    })
+    .await;
+    assert_eq!(
+        result(&report, "akismet"),
+        (Outcome::Failed, Some(Code::WpCommandFailed))
+    );
+    assert_eq!(fake.ops(), ["list", "deactivate akismet", "list"]);
+    assert!(!report.files_changed, "no file-changing command was sent");
+}
+
+#[tokio::test]
+async fn a_variant_switch_deactivates_before_it_activates() {
+    let rows = [("backwpup", "active"), ("backwpup-pro", "inactive")];
+    let (report, fake, events) = apply_with(activate(&["backwpup-pro"]), &rows, |_| {}).await;
+    assert_eq!(result(&report, "backwpup-pro"), (Outcome::Done, None));
+    assert_eq!(
+        fake.ops(),
+        [
+            "list",
+            "deactivate backwpup",
+            "list",
+            "activate backwpup-pro",
+            "list",
+            "boot",
+        ]
+    );
+    assert_eq!(fake.status("backwpup"), "inactive");
+    assert!(item(&report, "backwpup-pro").switched_off.is_empty());
+    let done: Vec<(usize, &str)> = item(&report, "backwpup-pro")
+        .steps_done
+        .iter()
+        .map(|d| (d.step, d.command.as_str()))
+        .collect();
+    assert_eq!(
+        done,
+        [
+            (0, "wp plugin deactivate backwpup"),
+            (1, "wp plugin activate backwpup-pro"),
+            (2, "wp option get siteurl"),
+        ]
+    );
+    assert!(!report.files_changed, "activations change no files");
+    // Every command is reported, reads included, named with its plugin.
+    assert_eq!(
+        events.commands(),
+        [
+            "wp plugin list",
+            "wp plugin deactivate backwpup",
+            "wp plugin list",
+            "wp plugin activate backwpup-pro",
+            "wp plugin list",
+            "wp option get siteurl",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_switch_is_not_undone_when_the_activation_or_boot_fails() {
+    let rows = [("backwpup", "active"), ("backwpup-pro", "inactive")];
+    // The activation does not take.
+    let (report, fake, _) = apply_with(activate(&["backwpup-pro"]), &rows, |s| {
+        s.faults.push(refuses("activate", "backwpup-pro", 1));
+    })
+    .await;
+    let pro = item(&report, "backwpup-pro");
+    assert_eq!(
+        (pro.outcome, pro.code),
+        (Outcome::Failed, Some(Code::WpCommandFailed))
+    );
+    assert_eq!(pro.switched_off, vec![slug("backwpup")]);
+    assert_eq!(fake.status("backwpup"), "inactive", "not re-activated");
+    assert_eq!(fake.ops().last().map(String::as_str), Some("list"));
+    // The boot check fails after the activation.
+    let (report, fake, _) = apply_with(activate(&["backwpup-pro"]), &rows, |s| {
+        s.boot_fails = true;
+    })
+    .await;
+    let pro = item(&report, "backwpup-pro");
+    assert_eq!(
+        (pro.outcome, pro.code),
+        (Outcome::Failed, Some(Code::HealthCheckFailed))
+    );
+    assert_eq!(pro.switched_off, vec![slug("backwpup")]);
+    assert_eq!(pro.failure.as_ref().unwrap().exit_code, Some(1));
+    assert_eq!(fake.status("backwpup"), "inactive");
+    assert_eq!(fake.status("backwpup-pro"), "active", "no rollback");
+    assert_eq!(fake.ops().last().map(String::as_str), Some("boot"));
+}
+
+#[tokio::test]
+async fn a_failed_deactivation_blocks_only_its_family_members_removals() {
+    let rows = [
+        ("backwpup", "active"),
+        ("backwpup-pro", "active"),
+        ("akismet", "active"),
+    ];
+    let request = uninstall(&["backwpup", "backwpup-pro", "akismet"]);
+    let (report, fake, _) = apply_with(request, &rows, |s| {
+        s.faults.push(refuses("deactivate", "backwpup", 1));
+    })
+    .await;
+    assert_eq!(
+        result(&report, "backwpup"),
+        (Outcome::Failed, Some(Code::WpCommandFailed))
+    );
+    // Pro was deactivated in pass 1; its uninstall routine assumed free
+    // inactive, so it does not run: failed (attempted, not complete) with
+    // the guard's code, and its done deactivation reported.
+    let pro = item(&report, "backwpup-pro");
+    assert_eq!(
+        (pro.outcome, pro.code),
+        (Outcome::Failed, Some(Code::WpCommandFailed))
+    );
+    assert_eq!(pro.failure, None, "no step of pro failed");
+    let done: Vec<&str> = pro.steps_done.iter().map(|d| d.command.as_str()).collect();
+    assert_eq!(done, ["wp plugin deactivate backwpup-pro"]);
+    let message = pro.message.as_deref().unwrap();
+    assert!(
+        message.contains("'backwpup' was not deactivated"),
+        "{message}"
+    );
+    assert_eq!(fake.status("backwpup-pro"), "inactive");
+    // Unrelated: done.
+    assert_eq!(result(&report, "akismet"), (Outcome::Done, None));
+    let removals: Vec<String> = fake
+        .ops()
+        .into_iter()
+        .filter(|op| op.starts_with("uninstall"))
+        .collect();
+    assert_eq!(removals, ["uninstall akismet"]);
+}
+
+#[tokio::test]
+async fn a_lost_connection_is_re_read_into_done_or_unknown() {
+    let rows = [("akismet", "active")];
+    let lost = |applied, reads_fail| {
+        move |state: &mut FakeState| {
+            state.faults.push(Fault::Lost {
+                verb: "deactivate",
+                slug: "akismet",
+                applied,
+                reads_fail,
+            });
+        }
+    };
+    let (report, ..) = apply_with(deactivate(&["akismet"]), &rows, lost(true, 0)).await;
+    let akismet = item(&report, "akismet");
+    assert_eq!(akismet.outcome, Outcome::Done);
+    assert_eq!(
+        akismet.warnings,
+        vec![ItemWarning::ConnectionLost {
+            command: "wp plugin deactivate akismet".into(),
+            code: Code::SshConnectionLost,
+        }]
+    );
+    // Not applied yet: the command may still be running, so unknown. A
+    // command whose transport failed is reported too, and so is a read
+    // that failed.
+    let (_, _, events) = apply_with(deactivate(&["akismet"]), &rows, lost(true, 1)).await;
+    assert_eq!(
+        events.exits(),
+        [
+            ("wp plugin list".to_string(), Exit::Status(0)),
+            ("wp plugin deactivate akismet".into(), Exit::TransportFailed),
+            ("wp plugin list".into(), Exit::TransportFailed),
+        ]
+    );
+    let (report, ..) = apply_with(deactivate(&["akismet"]), &rows, lost(false, 0)).await;
+    assert_eq!(
+        result(&report, "akismet"),
+        (Outcome::Unknown, Some(Code::OutcomeUnknown))
+    );
+    let (report, ..) = apply_with(deactivate(&["akismet"]), &rows, lost(true, 1)).await;
+    assert_eq!(
+        result(&report, "akismet"),
+        (Outcome::Unknown, Some(Code::OutcomeUnknown))
+    );
+    // The expected state with a non-zero exit and `Error:`: done + warning.
+    let (report, ..) = apply_with(deactivate(&["akismet"]), &rows, |s| {
+        s.faults.push(Fault::Exit {
+            verb: "deactivate",
+            slug: "akismet",
+            exit: 1,
+            stderr: "Error: odd\n",
+            applied: true,
+        });
+    })
+    .await;
+    let akismet = item(&report, "akismet");
+    assert_eq!(akismet.outcome, Outcome::Done);
+    assert!(matches!(
+        akismet.warnings.as_slice(),
+        [ItemWarning::CommandComplained { exit_code: 1, .. }]
+    ));
+    // An unexpected state with exit 0: failed.
+    let (report, ..) = apply_with(deactivate(&["akismet"]), &rows, |s| {
+        s.faults.push(refuses("deactivate", "akismet", 0));
+    })
+    .await;
+    assert_eq!(
+        result(&report, "akismet"),
+        (Outcome::Failed, Some(Code::VerificationFailed))
+    );
+}
+
+#[tokio::test]
+async fn a_command_that_may_still_run_stops_every_later_step_of_its_site() {
+    // Pass 1 deactivates akismet, then loses backwpup's deactivation:
+    // akismet's uninstall and backwpup's do not run. Akismet had started
+    // (its deactivation is done): failed, not blocked.
+    let rows = [("akismet", "active"), ("backwpup", "active")];
+    let (report, fake, _) = apply_with(uninstall(&["akismet", "backwpup"]), &rows, |s| {
+        s.faults.push(Fault::Lost {
+            verb: "deactivate",
+            slug: "backwpup",
+            applied: false,
+            reads_fail: 0,
+        });
+    })
+    .await;
+    assert_eq!(
+        result(&report, "backwpup"),
+        (Outcome::Unknown, Some(Code::OutcomeUnknown))
+    );
+    let akismet = item(&report, "akismet");
+    assert_eq!(
+        (akismet.outcome, akismet.code),
+        (Outcome::Failed, Some(Code::OutcomeUnknown))
+    );
+    let message = akismet.message.as_deref().unwrap();
+    assert!(
+        message.starts_with("stopped:")
+            && message.contains("'wp plugin deactivate backwpup'")
+            && message.contains("may still be running"),
+        "{message}"
+    );
+    assert_eq!(akismet.steps_done.len(), 1);
+    assert_eq!(
+        akismet.steps_done[0].command,
+        "wp plugin deactivate akismet"
+    );
+    assert!(
+        !fake.ops().iter().any(|op| op.starts_with("uninstall")),
+        "{:?}",
+        fake.ops()
+    );
+    assert_eq!(fake.status("akismet"), "inactive");
+    assert!(!report.files_changed, "no file-changing command was sent");
+    // A lost boot check stops the later activations too.
+    let rows = [("akismet", "inactive"), ("backwpup", "inactive")];
+    let (report, fake, _) = apply_with(activate(&["akismet", "backwpup"]), &rows, |s| {
+        s.boot_lost = true;
+    })
+    .await;
+    let ops = fake.ops();
+    assert_eq!(
+        ops.iter().filter(|op| op.starts_with("activate")).count(),
+        1,
+        "{ops:?}"
+    );
+    let outcomes: Vec<(Outcome, Option<Code>)> = ["akismet", "backwpup"]
+        .iter()
+        .map(|n| result(&report, n))
+        .collect();
+    assert!(
+        outcomes.contains(&(Outcome::Unknown, Some(Code::OutcomeUnknown)))
+            && outcomes.contains(&(Outcome::Blocked, Some(Code::OutcomeUnknown))),
+        "{outcomes:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_reset_that_complains_is_failed_since_the_re_read_cannot_confirm_it() {
+    let reset = || OperationRequest::Reset {
+        plugins: named(&["akismet"]),
+        reactivate: false,
+        keep_siblings: false,
+    };
+    let rows = [("akismet", "inactive")];
+    let (report, ..) = apply_with(reset(), &rows, |s| {
+        s.faults.push(Fault::Exit {
+            verb: "reset",
+            slug: "akismet",
+            exit: 1,
+            stderr: "Error: odd\n",
+            applied: true,
+        });
+    })
+    .await;
+    let akismet = item(&report, "akismet");
+    assert_eq!(
+        (akismet.outcome, akismet.code),
+        (Outcome::Failed, Some(Code::WpCommandFailed))
+    );
+    assert_eq!(akismet.failure.as_ref().and_then(|f| f.exit_code), Some(1));
+    assert!(akismet.steps_done.is_empty());
+    // A clean run is done.
+    let (report, ..) = apply_with(reset(), &rows, |_| {}).await;
+    assert_eq!(result(&report, "akismet"), (Outcome::Done, None));
+    assert_eq!(
+        item(&report, "akismet").steps_done[0].command,
+        "wp plugin uninstall akismet --skip-delete"
+    );
+}
+
+#[tokio::test]
+async fn a_command_whose_start_was_not_seen_is_re_read_and_halts_the_site() {
+    // No nonce line (a login shell may have eaten it while the script ran)
+    // or a timeout before it: never proof that nothing ran.
+    for timeout in [false, true] {
+        let rows = [("akismet", "active"), ("backwpup", "active")];
+        let (report, fake, _) = apply_with(deactivate(&["akismet", "backwpup"]), &rows, |s| {
+            s.faults.push(Fault::NotSent {
+                verb: "deactivate",
+                slug: "akismet",
+                timeout,
+            });
+        })
+        .await;
+        assert_eq!(
+            result(&report, "akismet"),
+            (Outcome::Unknown, Some(Code::OutcomeUnknown)),
+            "timeout: {timeout}"
+        );
+        assert_eq!(
+            result(&report, "backwpup"),
+            (Outcome::Blocked, Some(Code::OutcomeUnknown))
+        );
+        assert!(!fake.ops().contains(&"deactivate backwpup".to_string()));
+        // The re-read ran: the state decides what is known.
+        assert_eq!(fake.ops(), ["list", "deactivate akismet", "list"]);
+        // A started item's uninstall: unknown, and files may have changed.
+        let (report, _, _) = apply_with(uninstall(&["akismet"]), &rows[..1], |s| {
+            s.faults.push(Fault::NotSent {
+                verb: "uninstall",
+                slug: "akismet",
+                timeout,
+            });
+        })
+        .await;
+        assert_eq!(
+            result(&report, "akismet"),
+            (Outcome::Unknown, Some(Code::OutcomeUnknown))
+        );
+        assert!(report.files_changed, "it may have run");
+    }
+}
+
+#[test]
+fn only_a_session_refusal_proves_nothing_was_sent() {
+    let refused = Error::WpUserMissing {
+        site: "s".into(),
+        command: "plugin activate",
+    };
+    assert!(not_sent(&refused));
+    let unseen = Error::ScriptNotRun {
+        exit: Exit::Status(1),
+        line: None,
+    };
+    assert!(!not_sent(&unseen));
+    let early = Error::Timeout {
+        after: Duration::from_secs(300),
+        started: false,
+    };
+    assert!(!not_sent(&early));
+    let invalid = Error::InvalidInput {
+        subject: "session command".into(),
+        problems: Vec::new(),
+    };
+    assert!(not_sent(&invalid));
+    let killed = Error::Killed {
+        exit: Exit::Killed { signal: None },
+    };
+    assert!(!not_sent(&killed));
+    let execution = Execution::new(
+        crate::remote::Nonce::random(),
+        Exit::TransportFailed,
+        crate::remote::Captured::whole(Vec::new()),
+        crate::remote::Captured::whole(LOST.as_bytes().to_vec()),
+        true,
+        Duration::ZERO,
+    );
+    let ssh = Error::Ssh(crate::remote::classify(&execution).unwrap());
+    assert!(!not_sent(&ssh));
+}
+
+#[tokio::test]
+async fn a_lost_reset_is_unknown_and_stops_the_site() {
+    // A reset leaves the state it found: the re-read cannot tell whether
+    // it ran, so a lost one is never done, and nothing runs after it.
+    let reset = OperationRequest::Reset {
+        plugins: named(&["akismet"]),
+        reactivate: true,
+        keep_siblings: false,
+    };
+    let (report, fake, _) = apply_with(reset, &[("akismet", "inactive")], |s| {
+        s.faults.push(Fault::Lost {
+            verb: "reset",
+            slug: "akismet",
+            applied: false,
+            reads_fail: 0,
+        });
+    })
+    .await;
+    assert_eq!(
+        result(&report, "akismet"),
+        (Outcome::Unknown, Some(Code::OutcomeUnknown))
+    );
+    assert!(
+        !fake.ops().iter().any(|op| op.starts_with("activate")),
+        "{:?}",
+        fake.ops()
+    );
+}
+
+#[tokio::test]
+async fn a_lost_command_that_reached_its_state_still_stops_the_site() {
+    // The deactivation is seen done, but its remote command may still be
+    // running: the next item's command is not sent.
+    let rows = [("akismet", "active"), ("backwpup", "active")];
+    let (report, fake, _) = apply_with(deactivate(&["akismet", "backwpup"]), &rows, |s| {
+        s.faults.push(Fault::Lost {
+            verb: "deactivate",
+            slug: "akismet",
+            applied: true,
+            reads_fail: 0,
+        });
+    })
+    .await;
+    assert_eq!(result(&report, "akismet"), (Outcome::Done, None));
+    assert_eq!(
+        result(&report, "backwpup"),
+        (Outcome::Blocked, Some(Code::OutcomeUnknown))
+    );
+    assert!(!fake.ops().contains(&"deactivate backwpup".to_string()));
+}
+
+#[tokio::test]
+async fn drift_stops_the_item_before_its_command() {
+    let rows = [("backwpup", "active"), ("akismet", "active")];
+    // Changed between the plan and the apply: not attempted.
+    let probe = probed(None).await;
+    let plan = planned(uninstall(&["akismet"]), &rows, &probe);
+    let fake = FakeSite::new(
+        &[("backwpup", "active"), ("akismet", "inactive")],
+        Vec::new(),
+    );
+    let report = run_on(&fake, probe, &plan, &Events::default()).await;
+    let akismet = item(&report, "akismet");
+    assert_eq!(
+        (akismet.outcome, akismet.code),
+        (Outcome::Blocked, Some(Code::StateDrifted))
+    );
+    let message = akismet.message.as_deref().unwrap();
+    assert!(message.contains("it shows inactive"), "{message}");
+    assert_eq!(fake.ops(), ["list"]);
+    // Changed mid-run: the read that verified a step is the next one's
+    // precondition.
+    let (report, fake, _) = apply_with(deactivate(&["backwpup", "akismet"]), &rows, |s| {
+        s.faults.push(Fault::Also {
+            verb: "deactivate",
+            slug: "backwpup",
+            other: "akismet",
+            status: "absent",
+        });
+    })
+    .await;
+    assert_eq!(result(&report, "backwpup"), (Outcome::Done, None));
+    assert_eq!(
+        result(&report, "akismet"),
+        (Outcome::Blocked, Some(Code::StateDrifted))
+    );
+    assert!(!fake.ops().contains(&"deactivate akismet".to_string()));
+}
+
+#[tokio::test]
+async fn a_health_check_failure_fails_its_item_only_and_the_site_is_read_again() {
+    let rows = [("akismet", "inactive"), ("backwpup", "inactive")];
+    let (report, fake, _) = apply_with(activate(&["akismet", "backwpup"]), &rows, |s| {
+        s.boot_fails = true;
+    })
+    .await;
+    for name in ["akismet", "backwpup"] {
+        assert_eq!(
+            result(&report, name),
+            (Outcome::Failed, Some(Code::HealthCheckFailed))
+        );
+        assert_eq!(fake.status(name), "active", "no rollback");
+    }
+    // A request with every plugin loaded may change them: read again.
+    let ops = fake.ops();
+    let boot = ops.iter().position(|op| op == "boot").unwrap();
+    assert_eq!(
+        ops.get(boot + 1).map(String::as_str),
+        Some("list"),
+        "{ops:?}"
+    );
+}
+
+#[tokio::test]
+async fn lifecycle_commands_act_as_the_wordpress_user_and_reads_do_not() {
+    let rows = [("backwpup", "active"), ("backwpup-pro", "inactive")];
+    let (_, fake, _) = apply_with(activate(&["backwpup-pro"]), &rows, |_| {}).await;
+    let scripts = fake.scripts();
+    assert_eq!(scripts.len(), 6);
+    for script in &scripts {
+        let mutation = script.contains("'activate'") || script.contains("'deactivate'");
+        assert_eq!(script.contains("--user=1"), mutation, "{script}");
+    }
+}
+
+#[tokio::test]
+async fn without_a_wordpress_user_lifecycle_items_are_blocked_and_nothing_runs() {
+    let probe = probed(Some(NO_USER)).await;
+    let rows = [("akismet", "inactive")];
+    let plan = planned(activate(&["akismet"]), &rows, &probe);
+    assert_eq!(
+        plan.sites()[0].items[0].disposition,
+        Disposition::Blocked(crate::ops::model::BlockReason::WpUserMissing)
+    );
+    // An ownership check runs no WP-CLI command: not blocked.
+    let check = OperationRequest::Ownership {
+        plugins: named(&["akismet"]),
+        fix: false,
+    };
+    let checked = planned(check, &rows, &probe);
+    assert_eq!(checked.sites()[0].items[0].disposition, Disposition::Act);
+    let fake = FakeSite::new(&rows, Vec::new());
+    let report = run_on(&fake, probe.clone(), &plan, &Events::default()).await;
+    assert_eq!(
+        result(&report, "akismet"),
+        (Outcome::Blocked, Some(Code::WpUserMissing))
+    );
+    assert!(fake.ops().is_empty());
+    // Planned while a user existed, gone since: the session refuses the
+    // command and nothing runs.
+    let with_user = probed(None).await;
+    let plan = planned(activate(&["akismet"]), &rows, &with_user);
+    let fake = FakeSite::new(&rows, Vec::new());
+    let report = run_on(&fake, probe, &plan, &Events::default()).await;
+    assert_eq!(
+        result(&report, "akismet"),
+        (Outcome::Blocked, Some(Code::WpUserMissing))
+    );
+    assert_eq!(fake.ops(), ["list"]);
+}
+
+#[tokio::test]
+async fn a_lone_ownership_check_is_blocked_never_reported_done() {
+    // The pure planner plans it (`SiteManager::plan` would block it): the
+    // executor still runs nothing and never says it checked.
+    let check = OperationRequest::Ownership {
+        plugins: named(&["akismet"]),
+        fix: true,
+    };
+    let rows = [("akismet", "active")];
+    let (report, fake, _) = apply_with(check, &rows, |_| {}).await;
+    let akismet = item(&report, "akismet");
+    assert_eq!(
+        (akismet.outcome, akismet.code),
+        (Outcome::Blocked, Some(Code::InvalidInput))
+    );
+    let message = akismet.message.as_deref().unwrap();
+    assert!(
+        message.contains("ownership checks are not available"),
+        "{message}"
+    );
+    assert!(akismet.warnings.is_empty());
+    assert!(fake.ops().is_empty(), "nothing ran");
+    assert!(!report.ok(), "not a success");
+}
+
+#[tokio::test]
+async fn plan_facts_tell_a_missing_user_from_an_opted_out_site() {
+    assert!(!PlanFacts::of(&probed(None).await).wp_user_missing);
+    assert!(PlanFacts::of(&probed(Some(NO_USER)).await).wp_user_missing);
+    // `wp_user: false`: nobody is needed, so nothing is missing.
+    let off = site(|site| site.wp_user = Some(crate::inventory::WpUser::None));
+    let replies = happy_with_user(&Host::deploy(), NO_USER);
+    let probe = probe(&FakeTransport::new(replies), &off).await.unwrap();
+    assert!(probe.wp_user_off());
+    let facts = PlanFacts::of(&probe);
+    assert!(!facts.wp_user_missing);
+    assert_eq!(facts.php_version, probe.facts.php_version);
+    assert_eq!(facts.multisite, probe.facts.multisite);
+}
+
+#[tokio::test]
+async fn files_changed_is_set_by_file_changing_commands_only() {
+    let delete = OperationRequest::Delete {
+        plugins: named(&["akismet"]),
+    };
+    let (report, ..) = apply_with(delete, &[("akismet", "inactive")], |_| {}).await;
+    assert_eq!(result(&report, "akismet"), (Outcome::Done, None));
+    assert!(report.files_changed);
+    // A reset whose outcome is unknown was sent: files may have changed.
+    let reset = OperationRequest::Reset {
+        plugins: named(&["akismet"]),
+        reactivate: false,
+        keep_siblings: false,
+    };
+    let (report, ..) = apply_with(reset, &[("akismet", "inactive")], |s| {
+        s.faults.push(Fault::Lost {
+            verb: "reset",
+            slug: "akismet",
+            applied: false,
+            reads_fail: 1,
+        });
+    })
+    .await;
+    assert_eq!(
+        result(&report, "akismet"),
+        (Outcome::Unknown, Some(Code::OutcomeUnknown))
+    );
+    assert!(report.files_changed);
+    let (report, ..) = apply_with(deactivate(&["akismet"]), &[("akismet", "active")], |_| {}).await;
+    assert!(!report.files_changed);
+}
+
+#[tokio::test]
+async fn planned_outcomes_pass_through_and_a_failed_first_read_blocks() {
+    let rows = [("akismet", "active")];
+    let (report, fake, _) = apply_with(activate(&["akismet", "missing"]), &rows, |_| {}).await;
+    assert_eq!(result(&report, "akismet"), (Outcome::NoOp, None));
+    assert_eq!(
+        result(&report, "missing"),
+        (Outcome::Blocked, Some(Code::NotInstalled))
+    );
+    assert!(fake.ops().is_empty(), "nothing to run");
+    let (report, fake, _) = apply_with(deactivate(&["akismet"]), &rows, |s| s.reads_fail = 1).await;
+    assert_eq!(
+        result(&report, "akismet"),
+        (Outcome::Blocked, Some(Code::SshConnectionLost))
+    );
+    assert_eq!(fake.ops(), ["list"]);
+}
