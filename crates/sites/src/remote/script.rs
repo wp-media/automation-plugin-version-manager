@@ -5,8 +5,9 @@ use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use super::guard::{self, RemoteDeadline};
 use super::identity::{Identity, RootAccess, RootCommand};
 use super::invalid;
 use super::quote::Word;
@@ -21,9 +22,17 @@ use crate::problem::Scope;
 /// coreutils then print the English messages apvm's classifiers match
 /// (sudo keeps `LC_ALL`).
 const PRELUDE: &str = "LC_ALL=C; export LC_ALL";
-/// What follows the commands: 255 becomes 254, so a 255 always means that
-/// ssh itself failed, and the script exits with the commands' status.
-const EPILOGUE: &str = r#"rc=$?; [ "$rc" -eq 255 ] && rc=254; exit "$rc""#;
+/// What follows the commands: their status is kept, the stdin script's
+/// guard stopped ([`guard::STOP`], between the two), then 255 becomes 254,
+/// so a 255 always means that ssh itself failed, and the script exits with
+/// the commands' status.
+const STATUS: &str = "rc=$?";
+/// The epilogue's end ([`STATUS`]).
+const EXIT: &str = r#"[ "$rc" -eq 255 ] && rc=254; exit "$rc""#;
+/// The timeout a [`Script`]'s deadline is for until a
+/// [`Request`](super::Request) sets the call's own: the plan's 300 s per
+/// command (§6.1 item 7).
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
 /// Environment variables removed for every WP-CLI call: each one, when set
 /// for the identity, makes WP-CLI 2.12 or PHP load code, run another
 /// program, or read arguments, the site or root differently (checked in
@@ -438,20 +447,23 @@ fn nonce_line(nonce: &Nonce) -> String {
 /// How [`frame`] lays a script out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Layout {
-    /// One part per line, for `sh -s`.
-    Lines,
+    /// One part per line, for `sh -s`, with the remote guard
+    /// ([`guard`]) and its deadline.
+    Lines(RemoteDeadline),
     /// One line, parts separated by `; `, for `sh -c` through any login
-    /// shell (csh and tcsh refuse newlines inside quotes).
+    /// shell (csh and tcsh refuse newlines inside quotes). No guard: stdin
+    /// is the upload.
     OneLine,
 }
 
 /// Frame `commands` (plan §6.1 item 2): the only place that writes the
-/// brace group, the prelude, the nonce line and the epilogue.
+/// brace group, the prelude, the nonce line, the guard and the epilogue.
 ///
 /// ```text
 /// { LC_ALL=C; export LC_ALL
 /// printf '\n%s\n' '<nonce>'
-/// cd / && <commands>; rc=$?; [ "$rc" -eq 255 ] && rc=254; exit "$rc"
+/// <guard: two lines, Lines only>
+/// cd / && <commands>; rc=$?; kill "$apvm_w" "$apvm_t" 2>/dev/null; [ "$rc" -eq 255 ] && rc=254; exit "$rc"
 /// }
 /// ```
 ///
@@ -466,16 +478,22 @@ enum Layout {
 ///
 /// * `nonce` - The call's nonce
 /// * `commands` - The commands' shell text, redirections included
-/// * `layout` - Lines for `sh -s`, one line for `sh -c`
+/// * `layout` - Lines (and the guard) for `sh -s`, one line for `sh -c`
 fn frame(nonce: &Nonce, commands: &str, layout: Layout) -> String {
-    let (separator, end) = match layout {
-        Layout::Lines => ("\n", "\n"),
-        Layout::OneLine => ("; ", ""),
-    };
     let nonce = nonce_line(nonce);
-    format!(
-        "{{ {PRELUDE}{separator}{nonce}{separator}cd / && {commands}; {EPILOGUE}{separator}}}{end}"
-    )
+    match layout {
+        Layout::Lines(deadline) => {
+            let guard = guard::start(deadline);
+            let stop = guard::STOP;
+            format!(
+                "{{ {PRELUDE}\n{nonce}\n{guard}\n\
+                 cd / && {commands}; {STATUS}; {stop}; {EXIT}\n}}\n"
+            )
+        }
+        Layout::OneLine => {
+            format!("{{ {PRELUDE}; {nonce}; cd / && {commands}; {STATUS}; {EXIT}; }}")
+        }
+    }
 }
 
 /// A script delivered on stdin to `sh -s` ([`Script::REMOTE_COMMAND`]):
@@ -485,18 +503,27 @@ fn frame(nonce: &Nonce, commands: &str, layout: Layout) -> String {
 /// ```text
 /// { LC_ALL=C; export LC_ALL
 /// printf '\n%s\n' '<nonce>'
-/// cd / && <prefix> <argv…> </dev/null; rc=$?; [ "$rc" -eq 255 ] && rc=254; exit "$rc"
+/// <the remote guard's two lines>
+/// cd / && <prefix> <argv…> </dev/null; rc=$?; kill "$apvm_w" "$apvm_t" 2>/dev/null; [ "$rc" -eq 255 ] && rc=254; exit "$rc"
 /// }
 /// ```
 ///
 /// Nothing runs unless the whole script arrived (the brace group). The
 /// command's stdin is `/dev/null`, so it can never read the rest of the
-/// script (bash reads a piped script unbuffered). Built only from typed
-/// commands: [`Script::wp`] and [`Script::root`].
+/// script (bash reads a piped script unbuffered). The guard
+/// ([`RemoteDeadline`]) ends the server side when the channel closes or the
+/// deadline passes;
+/// [`Request::script`](super::Request::script) sets the deadline from the
+/// call's timeout. Built only from typed commands: [`Script::wp`] and
+/// [`Script::root`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Script {
     /// The call's nonce.
     nonce: Nonce,
+    /// The framed commands, kept to frame them again with another deadline.
+    commands: String,
+    /// When the server ends the script on its own.
+    deadline: RemoteDeadline,
     /// The script's text.
     text: String,
 }
@@ -536,8 +563,8 @@ impl Script {
     /// * `nonce` - The call's nonce
     /// * `steps` - The statements
     pub(crate) fn steps(nonce: Nonce, steps: &Steps) -> Self {
-        let text = frame(&nonce, &steps.render(&nonce), Layout::Lines);
-        Self { nonce, text }
+        let commands = steps.render(&nonce);
+        Self::with_commands(nonce, commands)
     }
 
     /// Frame a body of one or more statements: the constructor every
@@ -548,13 +575,52 @@ impl Script {
     /// * `nonce` - The call's nonce
     /// * `body` - The statements
     pub(crate) fn framed(nonce: Nonce, body: &Body) -> Self {
-        let text = frame(&nonce, &body.render(), Layout::Lines);
-        Self { nonce, text }
+        Self::with_commands(nonce, body.render())
+    }
+
+    /// Frame `commands` with the default deadline (300 s plus the margin).
+    ///
+    /// # Arguments
+    ///
+    /// * `nonce` - The call's nonce
+    /// * `commands` - The commands' shell text
+    fn with_commands(nonce: Nonce, commands: String) -> Self {
+        let deadline = RemoteDeadline::for_timeout(DEFAULT_TIMEOUT);
+        let text = frame(&nonce, &commands, Layout::Lines(deadline));
+        Self {
+            nonce,
+            commands,
+            deadline,
+            text,
+        }
+    }
+
+    /// This script with the guard's deadline set to `deadline` (the same
+    /// nonce and commands).
+    ///
+    /// # Arguments
+    ///
+    /// * `deadline` - When the server ends the script on its own
+    pub(crate) fn with_deadline(self, deadline: RemoteDeadline) -> Self {
+        if deadline == self.deadline {
+            return self;
+        }
+        let text = frame(&self.nonce, &self.commands, Layout::Lines(deadline));
+        Self {
+            deadline,
+            text,
+            ..self
+        }
     }
 
     /// The call's nonce.
     pub fn nonce(&self) -> &Nonce {
         &self.nonce
+    }
+
+    /// When the server ends the script on its own (the remote guard).
+    pub fn deadline(&self) -> RemoteDeadline {
+        self.deadline
     }
 
     /// The script, as written to the remote `sh -s`'s stdin.
@@ -636,7 +702,10 @@ mod tests {
     /// A fixed nonce for goldens.
     const NONCE: &str = "apvm-0123456789abcdef0123456789abcdef";
     /// The plan's framing tail.
-    const TAIL: &str = r#"</dev/null; rc=$?; [ "$rc" -eq 255 ] && rc=254; exit "$rc""#;
+    const TAIL: &str = r#"</dev/null; rc=$?; kill "$apvm_w" "$apvm_t" 2>/dev/null; [ "$rc" -eq 255 ] && rc=254; exit "$rc""#;
+    /// The remote guard's lines with the default deadline (305 s).
+    const GUARD: &str = r#"exec 3<&0; (trap 'kill "$!"; exit 0' TERM; cat <&3 & wait "$!" && { trap '' TERM; kill -TERM 0; sleep 5; kill -KILL 0; }) </dev/null >/dev/null 2>&1 & apvm_w=$!
+(trap 'kill "$!"; exit 0' TERM; sleep 305 & wait "$!" && { trap '' TERM; kill -TERM 0; sleep 5; kill -KILL 0; }) </dev/null >/dev/null 2>&1 & apvm_t=$!"#;
     /// The hermetic `env` words every WP-CLI call starts with.
     const ENV: &str = "env -u EDITOR -u PHPRC -u PHP_INI_SCAN_DIR -u WP_CLI_ALLOW_ROOT \
                        -u WP_CLI_CACHE_DIR -u WP_CLI_CUSTOM_SHELL -u WP_CLI_EARLY_REQUIRE -u WP_CLI_FORCE_USER_LOGIN \
@@ -975,7 +1044,7 @@ mod tests {
             assert_eq!(
                 script.text(),
                 format!(
-                    "{{ LC_ALL=C; export LC_ALL\nprintf '\\n%s\\n' '{NONCE}'\n\
+                    "{{ LC_ALL=C; export LC_ALL\nprintf '\\n%s\\n' '{NONCE}'\n{GUARD}\n\
                      cd / && {prefix}{command} {TAIL}\n}}\n"
                 )
             );
@@ -1010,7 +1079,7 @@ mod tests {
             assert_eq!(
                 script.text(),
                 format!(
-                    "{{ LC_ALL=C; export LC_ALL\nprintf '\\n%s\\n' '{NONCE}'\n\
+                    "{{ LC_ALL=C; export LC_ALL\nprintf '\\n%s\\n' '{NONCE}'\n{GUARD}\n\
                      cd / && {prefix}{command} {TAIL}\n}}\n"
                 )
             );
@@ -1056,7 +1125,7 @@ mod tests {
                 assert_eq!(
                     Script::root(nonce(), access, &command).text(),
                     format!(
-                        "{{ LC_ALL=C; export LC_ALL\nprintf '\\n%s\\n' '{NONCE}'\n\
+                        "{{ LC_ALL=C; export LC_ALL\nprintf '\\n%s\\n' '{NONCE}'\n{GUARD}\n\
                          cd / && {prefix}{argv} {TAIL}\n}}\n"
                     )
                 );
@@ -1073,7 +1142,7 @@ mod tests {
         assert_eq!(
             script.text(),
             format!(
-                "{{ LC_ALL=C; export LC_ALL\nprintf '\\n%s\\n' '{NONCE}'\n\
+                "{{ LC_ALL=C; export LC_ALL\nprintf '\\n%s\\n' '{NONCE}'\n{GUARD}\n\
                  cd / && id -u </dev/null && sudo -n -u root -- stat -c %F -- \
                  '/srv/p/akismet' {TAIL}\n}}\n"
             )
@@ -1089,10 +1158,14 @@ mod tests {
                 text.lines().nth(1),
                 Some(format!("printf '\\n%s\\n' '{NONCE}'").as_str())
             );
+            assert!(
+                text.contains(&format!("'{NONCE}'\n{GUARD}\ncd / && ")),
+                "{text}"
+            );
             assert!(text.ends_with(&format!("{TAIL}\n}}\n")), "{text}");
             // The stat ownership format holds five literal newlines.
             let format_lines = if text.contains("%U") { 5 } else { 0 };
-            assert_eq!(text.lines().count(), 4 + format_lines, "{text}");
+            assert_eq!(text.lines().count(), 6 + format_lines, "{text}");
         }
         assert_eq!(Script::REMOTE_COMMAND, "sh -s");
     }
@@ -1121,7 +1194,7 @@ mod tests {
     fn no_shell_ever_runs_under_sudo_or_runuser() {
         let mut programs = Vec::new();
         for script in every_script() {
-            let command = script.text().split('\n').nth(2).unwrap_or_default();
+            let command = script.text().split('\n').nth(4).unwrap_or_default();
             programs.push(program_after_prefix(command).to_string());
             assert!(!script.text().contains("sh -c"), "{}", script.text());
         }

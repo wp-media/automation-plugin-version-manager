@@ -1042,7 +1042,9 @@ mod tests {
         assert!(script.text().ends_with("exit \"$rc\"\n}\n"));
     }
 
-    /// Run `script` through the local `sh -s`, as the server would.
+    /// Run `script` through the local `sh -s`, as the server would: in its
+    /// own process group (sshd's session), stdin held open until it exited
+    /// (the transports' contract; an earlier EOF fires its guard).
     ///
     /// # Arguments
     ///
@@ -1054,9 +1056,11 @@ mod tests {
     #[cfg(unix)]
     fn run_sh(script: &Script) -> (Option<i32>, String) {
         use std::io::Write;
+        use std::os::unix::process::CommandExt;
         use std::process::{Command, Stdio};
         let mut child = Command::new("sh")
             .arg("-s")
+            .process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -1064,8 +1068,8 @@ mod tests {
             .unwrap();
         let mut stdin = child.stdin.take().unwrap();
         stdin.write_all(script.text().as_bytes()).unwrap();
-        drop(stdin);
         let output = child.wait_with_output().unwrap();
+        drop(stdin);
         (
             output.status.code(),
             String::from_utf8(output.stdout).unwrap(),

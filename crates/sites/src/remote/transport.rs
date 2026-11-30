@@ -4,8 +4,11 @@
 //! A [`Transport`] runs one [`Request`] and returns an [`Execution`]:
 //!
 //! - **Delivery** ([`Delivery`]): a [`Script`] travels on stdin to the
-//!   remote command `sh -s`; an upload's [`UploadScript`] *is* the remote
-//!   command (`sh -c '<script>'`) and stdin carries the [`Payload`].
+//!   remote command `sh -s`, and stdin then stays open until the call's
+//!   output ends: its EOF tells the script's guard that the channel closed
+//!   ([`RemoteDeadline`]). An upload's [`UploadScript`] *is* the remote
+//!   command (`sh -c '<script>'`), and stdin carries the [`Payload`] and
+//!   closes after it.
 //! - **Result:** how it ended ([`Exit`]: the script's status, a transport
 //!   failure, a signal or the timeout), stdout and stderr up to their
 //!   limits with truncation flags ([`Captured`]), whether all of stdin was
@@ -26,7 +29,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::capture::{Captured, PayloadError, unframe};
-use super::{Nonce, Script, UploadScript};
+use super::{Nonce, RemoteDeadline, Script, UploadScript};
 use crate::error::Result;
 
 /// A boxed, sendable future: what [`Transport::execute`] returns, so the
@@ -38,7 +41,9 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// build results with [`Execution::new`] and [`Captured::new`]).
 ///
 /// Implementations uphold the module's contract: the remote command is
-/// [`Request::remote_command`] with [`Request`]'s stdin, outputs are
+/// [`Request::remote_command`] with [`Request`]'s stdin (a script's held
+/// open until the output ends: an earlier EOF makes its guard end it),
+/// outputs are
 /// capped ([`STDOUT_LIMIT`](super::STDOUT_LIMIT),
 /// [`STDERR_LIMIT`](super::STDERR_LIMIT)) and drained to their end, the
 /// timeout and a dropped future kill whatever the call started, and
@@ -119,7 +124,8 @@ pub struct Request {
 }
 
 impl Request {
-    /// Deliver `script` on stdin to `sh -s`.
+    /// Deliver `script` on stdin to `sh -s`, its remote guard's deadline
+    /// set for `timeout` ([`RemoteDeadline::for_timeout`]).
     ///
     /// # Arguments
     ///
@@ -127,6 +133,7 @@ impl Request {
     /// * `timeout` - How long the call may run before it is killed (plan
     ///   §6.1 item 7: 300 s per command); `Duration::ZERO` times out at once
     pub fn script(script: Script, timeout: Duration) -> Self {
+        let script = script.with_deadline(RemoteDeadline::for_timeout(timeout));
         Self {
             delivery: Delivery::Stdin(script),
             timeout,
@@ -298,7 +305,7 @@ pub struct Execution {
     stdout: Captured,
     /// Its stderr (login noise and the command's messages), capped.
     stderr: Captured,
-    /// Whether all of stdin was written and then closed.
+    /// Whether all of stdin was written.
     stdin_written: bool,
     /// From the start to the exit (or the kill).
     elapsed: Duration,
@@ -319,7 +326,7 @@ impl Execution {
     /// * `exit` - How it ended
     /// * `stdout` - Its stdout, as kept
     /// * `stderr` - Its stderr, as kept
-    /// * `stdin_written` - Whether all of stdin was written and closed
+    /// * `stdin_written` - Whether all of stdin was written
     /// * `elapsed` - How long it ran
     pub fn new(
         nonce: Nonce,
@@ -357,9 +364,10 @@ impl Execution {
     }
 
     /// Whether all of stdin (the script, or the upload) was handed to the
-    /// transport and stdin then closed. `false` when the other side stopped
-    /// reading first (it exited, or closed stdin): an upload is then
-    /// incomplete (the brace group keeps a cut script from running).
+    /// transport (an upload's stdin is then closed; a script's stays open
+    /// until the output ends, for its guard). `false` when the other side
+    /// stopped reading first (it exited, or closed stdin): an upload is
+    /// then incomplete (the brace group keeps a cut script from running).
     ///
     /// `true` is not proof of receipt: the bytes may still sit in a pipe
     /// or socket buffer that nobody reads (a remote command that exits
@@ -460,6 +468,23 @@ mod tests {
         assert_eq!(request.nonce(), &nonce());
         assert_eq!(request.timeout(), Duration::from_secs(300));
         assert_eq!(request.delivery(), &Delivery::Stdin(script()));
+    }
+
+    #[test]
+    fn a_stdin_request_sets_its_scripts_deadline_from_its_timeout() {
+        let default = script();
+        assert_eq!(default.deadline().secs(), 305);
+        let request = Request::script(default.clone(), Duration::from_millis(3_500));
+        let Delivery::Stdin(script) = request.delivery() else {
+            panic!("not a stdin delivery");
+        };
+        assert_eq!(script.deadline().secs(), 9);
+        assert_eq!(script.nonce(), default.nonce());
+        // Only the deadline watcher's `sleep` changed.
+        assert_eq!(
+            script.text().replace("sleep 9 &", "sleep 305 &"),
+            default.text()
+        );
     }
 
     #[test]

@@ -21,7 +21,8 @@
 //! ```text
 //! { LC_ALL=C; export LC_ALL
 //! printf '\n%s\n' '<nonce>'
-//! cd / && <identity prefix> <argv…> </dev/null; rc=$?; [ "$rc" -eq 255 ] && rc=254; exit "$rc"
+//! <guard: two watcher lines>
+//! cd / && <identity prefix> <argv…> </dev/null; rc=$?; kill "$apvm_w" "$apvm_t" 2>/dev/null; [ "$rc" -eq 255 ] && rc=254; exit "$rc"
 //! }
 //! ```
 //!
@@ -39,8 +40,17 @@
 //! - `</dev/null` keeps the command from eating the rest of a stdin script
 //!   (bash reads piped scripts unbuffered).
 //! - Exit 255 becomes 254, so a 255 always means that ssh itself failed.
+//! - The guard ([`RemoteDeadline`]) ends the server side when apvm stops
+//!   waiting: sshd signals nothing in a session without a terminal, so a
+//!   killed local ssh would leave the command running. A watcher ends the
+//!   script's process group when the channel closes (stdin, held open by
+//!   the client, reaches EOF), another at the deadline (the call's timeout
+//!   plus 5 s, for a connection that died silently); the epilogue stops
+//!   both.
 //!
-//! Upload scripts use the same frame on one line, `{ …; …; }`.
+//! Upload scripts use the same frame on one line, `{ …; …; }`, without the
+//! guard: stdin is their file, and `tee` ends at the EOF a closed channel
+//! gives.
 //!
 //! **Who runs a command** is an [`Identity`]: the login user, `sudo -n -u U
 //! [-g G] --`, or `runuser -u U -g G --` for a root login without sudo.
@@ -129,6 +139,7 @@ mod capture;
 mod classify;
 #[cfg(test)]
 pub(crate) mod fake;
+mod guard;
 pub(crate) mod identity;
 pub(crate) mod inspect;
 mod limits;
@@ -144,6 +155,7 @@ mod transport;
 
 pub use capture::{Captured, PayloadError, STDERR_LIMIT, STDOUT_LIMIT, unframe};
 pub use classify::{HostKeyNotices, SshFailure, SshFailureKind, classify, host_key_notices};
+pub use guard::RemoteDeadline;
 pub use identity::{
     Account, AccountName, Candidate, Creation, DirOwnership, Identity, IdentityFacts, IdentityPlan,
     IdentityRefusal, LoginAccount, NamedRole, OwnerIds, PluginEntry, Reference, RootAccess,

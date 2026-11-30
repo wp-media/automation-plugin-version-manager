@@ -151,8 +151,9 @@ fn login_shells() -> Vec<(&'static str, PathBuf)> {
 }
 
 /// Run `argv` with `stdin` fed from a thread (so large inputs cannot
-/// deadlock against the output pipes) and `env` added. A child still
-/// running after [`CHILD_TIMEOUT`] is killed and the test fails.
+/// deadlock against the output pipes) and closed after it (an upload, a
+/// cut script), and `env` added. A child still running after
+/// [`CHILD_TIMEOUT`] is killed and the test fails.
 ///
 /// # Arguments
 ///
@@ -164,8 +165,42 @@ fn run<S: AsRef<std::ffi::OsStr> + std::fmt::Debug>(
     stdin: &[u8],
     env: &[(&str, &str)],
 ) -> Output {
-    let mut child = Command::new(&argv[0])
-        .args(&argv[1..])
+    run_with(argv, stdin, env, false)
+}
+
+/// [`run`] for a whole stdin script: stdin stays open until the child
+/// exited, as the transports hold it (an earlier EOF would fire the
+/// script's guard).
+///
+/// # Arguments
+///
+/// * `argv` - Program and arguments
+/// * `stdin` - The script (and anything after it)
+/// * `env` - Extra environment variables
+fn run_script<S: AsRef<std::ffi::OsStr> + std::fmt::Debug>(
+    argv: &[S],
+    stdin: &[u8],
+    env: &[(&str, &str)],
+) -> Output {
+    run_with(argv, stdin, env, true)
+}
+
+/// [`run`] and [`run_script`]: the child leads its own process group, as
+/// sshd makes a session's shell, so a guard's `kill 0` stays in it.
+///
+/// # Arguments
+///
+/// * `argv` - Program and arguments
+/// * `stdin` - Bytes for its stdin
+/// * `env` - Extra environment variables
+/// * `hold` - Whether stdin stays open until the child exited
+fn run_with<S: AsRef<std::ffi::OsStr> + std::fmt::Debug>(
+    argv: &[S],
+    stdin: &[u8],
+    env: &[(&str, &str)],
+    hold: bool,
+) -> Output {
+    let mut child = own_group(Command::new(&argv[0]).args(&argv[1..]))
         .envs(env.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -174,20 +209,38 @@ fn run<S: AsRef<std::ffi::OsStr> + std::fmt::Debug>(
         .unwrap();
     let mut input = child.stdin.take().unwrap();
     let bytes = stdin.to_vec();
+    let (release, released) = mpsc::channel::<()>();
     // A shell that exits early closes the pipe: that is the test's to judge.
-    std::thread::spawn(move || input.write_all(&bytes).ok());
+    std::thread::spawn(move || {
+        input.write_all(&bytes).ok();
+        if hold {
+            // Until the child exited (or the sender is gone).
+            released.recv().ok();
+        }
+    });
     let pid = child.id();
     let (done, finished) = mpsc::channel();
     std::thread::spawn(move || done.send(child.wait_with_output()).ok());
-    match finished.recv_timeout(CHILD_TIMEOUT) {
+    let result = finished.recv_timeout(CHILD_TIMEOUT);
+    drop(release);
+    match result {
         Ok(output) => output.unwrap(),
         Err(_) => {
             // Through `sh`'s builtin: slim images ship no `kill` binary.
-            let kill = format!("kill -9 {pid}");
+            let kill = format!("kill -9 -{pid}");
             Command::new("sh").args(["-c", &kill]).status().ok();
             panic!("{argv:?} still ran after {CHILD_TIMEOUT:?}: killed");
         }
     }
+}
+
+/// `command`, set to lead a new process group.
+///
+/// # Arguments
+///
+/// * `command` - The command
+pub(super) fn own_group(command: &mut Command) -> &mut Command {
+    std::os::unix::process::CommandExt::process_group(command, 0)
 }
 
 /// A small deterministic generator (a 64-bit LCG), so failures replay.
@@ -570,7 +623,7 @@ fn framed_wp_scripts_deliver_argv_env_and_cwd_verbatim() {
         let expected = expected_dump(&args);
         for (code, mapped) in [(0, 0), (1, 1), (3, 3), (254, 254), (255, 254)] {
             let env = hostile_env(&code.to_string());
-            let output = run(&shell.with(&["-s"]), stdin.as_bytes(), &pairs(&env));
+            let output = run_script(&shell.with(&["-s"]), stdin.as_bytes(), &pairs(&env));
             let label = format!("{} -s, exit {code}", shell.label);
             check_framed(&label, &output, &script, &expected, mapped);
         }
@@ -587,7 +640,7 @@ fn stdin_scripts_pass_through_every_login_shell() {
     let env = hostile_env("255");
     for (label, login) in login_shells() {
         let argv = [text(&login), "-c", Script::REMOTE_COMMAND];
-        let output = run(&argv, stdin.as_bytes(), &pairs(&env));
+        let output = run_script(&argv, stdin.as_bytes(), &pairs(&env));
         let label = format!("{label} -c 'sh -s'");
         check_framed(&label, &output, &script, &expected, 254);
     }
@@ -642,14 +695,17 @@ fn a_stdin_script_cut_short_runs_nothing() {
             }
         }
     });
-    // The whole script runs, with or without its final newline.
-    let bytes = script.text().as_bytes();
+    // The whole script runs. (Without its final newline the group ends
+    // only at EOF, which is the guard's signal to end it: never sent.)
     for shell in &shells {
-        for end in [bytes.len() - 1, bytes.len()] {
-            let output = run(&shell.with(&["-s"]), &bytes[..end], &[]);
-            let label = format!("{} -s, {end} bytes", shell.label);
-            check_framed(&label, &output, &script, &expected, 0);
-        }
+        let output = run_script(&shell.with(&["-s"]), script.text().as_bytes(), &[]);
+        check_framed(
+            &format!("{} -s", shell.label),
+            &output,
+            &script,
+            &expected,
+            0,
+        );
     }
 }
 
@@ -719,6 +775,229 @@ fn a_failed_upload_reports_the_tee_status_after_the_nonce() {
     assert!(!Path::new(missing.path()).exists());
 }
 
+/// A WP-CLI stand-in that never ends: `php` (a link to a shell, see
+/// [`FakeWp`]) running `slow.sh`, which writes its pid to `pid` in its
+/// directory, then becomes `sleep 300`.
+struct SlowWp {
+    /// Holds `php`, `slow.sh` and, once it ran, `pid`.
+    dir: tempfile::TempDir,
+}
+
+impl SlowWp {
+    /// Set up the stand-in, or `None` when [`FakeWp::shell`] finds none.
+    fn new() -> Option<Self> {
+        let shell = FakeWp::shell()?;
+        let dir = safe_tempdir();
+        std::os::unix::fs::symlink(shell, dir.path().join("php")).unwrap();
+        let slow = "printf '%s\\n' \"$$\" > \"$(dirname \"$0\")/pid.tmp\"\n\
+                    mv \"$(dirname \"$0\")/pid.tmp\" \"$(dirname \"$0\")/pid\"\n\
+                    exec sleep 300\n";
+        std::fs::write(dir.path().join("slow.sh"), slow).unwrap();
+        Some(Self { dir })
+    }
+
+    /// A script that runs the stand-in as the login user.
+    fn script(&self) -> Script {
+        let tokens: Vec<String> = ["php", "slow.sh"]
+            .iter()
+            .map(|name| text(&self.dir.path().join(name)).to_string())
+            .collect();
+        let wp = WpCli::new(&tokens, FileMode::new(0o755).unwrap(), "/srv/site")
+            .unwrap()
+            .args(["eval", "1;"])
+            .unwrap();
+        Script::wp(Nonce::random(), &Identity::Login, &wp)
+    }
+
+    /// The stand-in's pid (its `sleep`), once it started.
+    fn pid(&self) -> i32 {
+        let file = self.dir.path().join("pid");
+        let found = poll(CHILD_TIMEOUT, || file.exists());
+        assert!(found, "the stand-in never started");
+        std::fs::read_to_string(file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
+}
+
+/// Check `done` every 50 ms until it holds or `limit` passed.
+///
+/// # Arguments
+///
+/// * `limit` - How long to wait
+/// * `done` - The condition
+///
+/// # Returns
+///
+/// Whether it held in time.
+fn poll(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let start = std::time::Instant::now();
+    while start.elapsed() < limit {
+        if done() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    done()
+}
+
+/// Whether process `pid` exists (a zombie counts).
+///
+/// # Arguments
+///
+/// * `pid` - The process
+fn alive(pid: i32) -> bool {
+    let pid = rustix::process::Pid::from_raw(pid).unwrap();
+    rustix::process::test_kill_process(pid).is_ok()
+}
+
+/// Whether process group `pgid` has a member left.
+///
+/// # Arguments
+///
+/// * `pgid` - The group
+fn group_alive(pgid: i32) -> bool {
+    let pgid = rustix::process::Pid::from_raw(pgid).unwrap();
+    rustix::process::test_kill_process_group(pgid).is_ok()
+}
+
+/// Whether `status` is a shell's end by the guard's `SIGTERM`: killed by
+/// it, or (a shell that handles it) exit 143.
+///
+/// # Arguments
+///
+/// * `status` - The shell's status
+fn terminated(status: std::process::ExitStatus) -> bool {
+    use std::os::unix::process::ExitStatusExt;
+    status.signal() == Some(15) || status.code() == Some(143)
+}
+
+/// Start `script` under `shell -s`, leading its own process group (as
+/// sshd's session), its stdin open after the script, its output dropped.
+///
+/// # Arguments
+///
+/// * `shell` - The shell
+/// * `script` - The script
+///
+/// # Returns
+///
+/// The child (its pid is the group's) and its open stdin.
+fn start_script(
+    shell: &Installed,
+    script: &Script,
+) -> (std::process::Child, std::process::ChildStdin) {
+    let argv = shell.with(&["-s"]);
+    let mut child = own_group(Command::new(&argv[0]).args(&argv[1..]))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(script.text().as_bytes()).unwrap();
+    (child, stdin)
+}
+
+/// How long after its trigger the guard's group must be empty: the grace
+/// between `SIGTERM` and `SIGKILL`, plus slack for a loaded machine.
+const GUARD_DONE: Duration = Duration::from_secs(super::guard::KILL_GRACE_SECS + 5);
+
+/// Run `check` once per installed POSIX shell, side by side (each waits
+/// seconds for a guard).
+///
+/// # Arguments
+///
+/// * `check` - The check for one shell
+fn each_shell_at_once(check: impl Fn(&Installed) + Sync) {
+    let shells = posix_shells();
+    std::thread::scope(|scope| {
+        for shell in &shells {
+            let check = &check;
+            scope.spawn(move || check(shell));
+        }
+    });
+}
+
+#[test]
+fn a_finished_script_leaves_no_process_behind() {
+    let Some(fake) = FakeWp::new() else { return };
+    let script = Script::wp(Nonce::random(), &Identity::Login, &hostile_wp(&fake, &[]));
+    each_shell_at_once(|shell| {
+        let (child, stdin) = start_script(shell, &script);
+        let pgid = i32::try_from(child.id()).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(0), "{}", shell.label);
+        // The watchers stop with the script, stdin still open.
+        assert!(
+            poll(Duration::from_secs(3), || !group_alive(pgid)),
+            "{}: the guard outlived the script",
+            shell.label
+        );
+        drop(stdin);
+    });
+}
+
+#[test]
+fn the_guard_ends_the_command_when_stdin_closes() {
+    each_shell_at_once(|shell| {
+        let Some(slow) = SlowWp::new() else { return };
+        let (mut child, stdin) = start_script(shell, &slow.script());
+        let pgid = i32::try_from(child.id()).unwrap();
+        let command = slow.pid();
+        // The channel closed: the local ssh died.
+        drop(stdin);
+        let status = child.wait().unwrap();
+        assert!(terminated(status), "{}: {status:?}", shell.label);
+        assert!(
+            poll(Duration::from_secs(3), || !alive(command)),
+            "{}: the command outlived the closed channel",
+            shell.label
+        );
+        assert!(
+            poll(GUARD_DONE, || !group_alive(pgid)),
+            "{}: the guard's group outlived its grace",
+            shell.label
+        );
+    });
+}
+
+#[test]
+fn the_guard_ends_the_command_at_its_deadline() {
+    each_shell_at_once(|shell| {
+        let Some(slow) = SlowWp::new() else { return };
+        // A zero timeout: the deadline is the margin alone.
+        let deadline = RemoteDeadline::for_timeout(Duration::ZERO);
+        let script = slow.script().with_deadline(deadline);
+        let started = std::time::Instant::now();
+        let (mut child, stdin) = start_script(shell, &script);
+        let pgid = i32::try_from(child.id()).unwrap();
+        let command = slow.pid();
+        // stdin stays open: a connection that died silently.
+        let status = child.wait().unwrap();
+        let after = started.elapsed();
+        assert!(terminated(status), "{}: {status:?}", shell.label);
+        assert!(
+            after >= Duration::from_secs(deadline.secs()),
+            "{}: ended after {after:?}",
+            shell.label
+        );
+        assert!(
+            poll(Duration::from_secs(3), || !alive(command)),
+            "{}: the command outlived the deadline",
+            shell.label
+        );
+        assert!(
+            poll(GUARD_DONE, || !group_alive(pgid)),
+            "{}: the guard's group outlived its grace",
+            shell.label
+        );
+        drop(stdin);
+    });
+}
+
 /// Root commands on Linux, run without a prefix (GNU or busybox `stat`,
 /// GNU `chown`; macOS ships BSD tools). The chown matches no file, so the
 /// tests need no root.
@@ -735,7 +1014,7 @@ mod gnu {
     /// * `command` - The root command
     fn run_root(command: &RootCommand) -> (Option<i32>, String) {
         let script = Script::root(Nonce::random(), RootAccess::RootLogin, command);
-        let output = run(&["sh", "-s"], script.text().as_bytes(), &[]);
+        let output = run_script(&["sh", "-s"], script.text().as_bytes(), &[]);
         let payload = after_nonce(&output.stdout, script.nonce());
         let payload = String::from_utf8_lossy(payload).into_owned();
         (output.status.code(), payload)
