@@ -49,19 +49,20 @@ fn which(program: &str) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-/// One hermetic server and site.
-struct Lab {
+/// One hermetic server and site (shared with the executor's hermetic
+/// tests).
+pub(crate) struct Lab {
     /// The temporary directory (deleted on drop).
     dir: tempfile::TempDir,
     /// The site's WordPress root (canonical).
-    root: PathBuf,
+    pub(crate) root: PathBuf,
 }
 
 impl Lab {
     /// A lab with every tool linked, sudo included, and a WordPress root
     /// whose facts report its own plugins directory. `None` when a tool is
     /// missing on this machine.
-    fn new() -> Option<Self> {
+    pub(crate) fn new() -> Option<Self> {
         let dir = tempfile::Builder::new()
             .prefix("apvm-probe-")
             .tempdir_in("/tmp")
@@ -143,7 +144,7 @@ impl Lab {
     /// # Arguments
     ///
     /// * `rules` - Its lines
-    fn sudo_policy(&self, rules: &[&str]) {
+    pub(crate) fn sudo_policy(&self, rules: &[&str]) {
         let text: String = rules.iter().map(|rule| format!("{rule}\n")).collect();
         std::fs::write(self.path("bin/sudo-policy"), text).unwrap();
     }
@@ -158,7 +159,7 @@ impl Lab {
     }
 
     /// fake-wp's log.
-    fn wp_log(&self) -> String {
+    pub(crate) fn wp_log(&self) -> String {
         std::fs::read_to_string(self.root.join(".fake-wp/log")).unwrap_or_default()
     }
 
@@ -168,6 +169,28 @@ impl Lab {
     ///
     /// * `edit` - Changes to the site record
     fn setup(&self, edit: impl FnOnce(&mut Site)) -> (SshTransport, ResolvedSite) {
+        let inventory = self.inventory(edit);
+        let server = inventory.resolve_server("lab").unwrap();
+        let site = inventory.resolve_site("lab").unwrap();
+        (SshTransport::new(server, self.ssh_options()), site)
+    }
+
+    /// The SSH options of the lab: strict host keys, its own home and
+    /// generated-config directory.
+    pub(crate) fn ssh_options(&self) -> SshOptions {
+        SshOptions::new()
+            .with_host_keys(HostKeyPolicy::Strict)
+            .with_home(self.path("home"))
+            .with_config_dir(self.path("generated"))
+    }
+
+    /// The inventory of the lab's server and its site `lab`, changed by
+    /// `edit`.
+    ///
+    /// # Arguments
+    ///
+    /// * `edit` - Changes to the site record
+    pub(crate) fn inventory(&self, edit: impl FnOnce(&mut Site)) -> Inventory {
         let text = |name: &str| Some(self.path(name).to_str().unwrap().to_string());
         let settings = SshSettings {
             user: Some("deploy".into()),
@@ -186,13 +209,7 @@ impl Lab {
         site.command_timeout_secs = Some(60);
         edit(&mut site);
         inventory.add_site(site).unwrap();
-        let options = SshOptions::new()
-            .with_host_keys(HostKeyPolicy::Strict)
-            .with_home(self.path("home"))
-            .with_config_dir(self.path("generated"));
-        let server = inventory.resolve_server("lab").unwrap();
-        let site = inventory.resolve_site("lab").unwrap();
-        (SshTransport::new(server, options), site)
+        inventory
     }
 
     /// Probe the site, changed by `edit`.
@@ -270,7 +287,7 @@ async fn the_owner_of_the_tree_probes_end_to_end() {
 }
 
 /// The user running the tests.
-fn whoami() -> String {
+pub(crate) fn whoami() -> String {
     let out = std::process::Command::new("id")
         .arg("-un")
         .output()
