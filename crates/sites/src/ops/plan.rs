@@ -422,6 +422,9 @@ struct SiteDraft {
     active_provides: BTreeSet<Slug>,
     /// What the plan still needs to read.
     pending_reads: PendingReads,
+    /// The data-sharing siblings named in shared-data notes that are
+    /// active on the site, to settle the notes from the final steps.
+    data_active: BTreeSet<Slug>,
 }
 
 /// One item while it is planned.
@@ -775,6 +778,7 @@ fn draft_site(batch: &Batch<'_>, input: &SiteInput) -> SiteDraft {
         })
         .collect();
     let deps = dependencies(batch.sources, input, &items, &steps);
+    let data_active = data_siblings_active(input, &items);
     let pending_reads = PendingReads {
         requires: missing_requires(input, &items, &steps),
         regular,
@@ -788,6 +792,56 @@ fn draft_site(batch: &Batch<'_>, input: &SiteInput) -> SiteDraft {
         deps,
         active_provides: active_provides(&input.plugins),
         pending_reads,
+        data_active,
+    }
+}
+
+/// The siblings named in `SharedDataKept`/`SharedDataRemoved` notes that
+/// are active on the site.
+///
+/// # Arguments
+///
+/// * `input` - What the site reports
+/// * `items` - The site's items
+fn data_siblings_active(input: &SiteInput, items: &[ItemDraft]) -> BTreeSet<Slug> {
+    items
+        .iter()
+        .flat_map(|item| item.item.notes.iter())
+        .filter_map(|note| match note {
+            PlanNote::SharedDataKept { sibling } | PlanNote::SharedDataRemoved { sibling } => {
+                Some(sibling)
+            }
+            _ => None,
+        })
+        .filter(|sibling| matches!(sibling_state(input, sibling), SiblingState::Active(_)))
+        .cloned()
+        .collect()
+}
+
+/// Settle the shared-data notes from the steps that will run: a sibling
+/// stays loaded (data kept) when it is active and no pass-1 step
+/// deactivates it, e.g. after a dependency cycle dropped that step.
+///
+/// # Arguments
+///
+/// * `items` - The site's items
+/// * `steps` - The sequenced steps
+/// * `active` - The data-sharing siblings active on the site
+fn settle_shared_data_notes(items: &mut [PlanItem], steps: &[Step], active: &BTreeSet<Slug>) {
+    let deactivated: BTreeSet<&Slug> = steps
+        .iter()
+        .filter(|step| step.phase == Phase::Deactivate)
+        .map(|step| step.action.slug())
+        .collect();
+    for note in items.iter_mut().flat_map(|item| item.notes.iter_mut()) {
+        let sibling = match note {
+            PlanNote::SharedDataKept { sibling } | PlanNote::SharedDataRemoved { sibling } => {
+                sibling.clone()
+            }
+            _ => continue,
+        };
+        let stays = active.contains(&sibling) && !deactivated.contains(&sibling);
+        *note = variants::shared_data_note(sibling, stays);
     }
 }
 
@@ -1711,6 +1765,7 @@ fn finish(draft: &SiteDraft, sources: &[PlannedSource], hints: &PluginHints) -> 
                 .retain(|note| !matches!(note, PlanNote::Switch { .. }));
         }
     }
+    settle_shared_data_notes(&mut items, &sequenced.steps, &draft.data_active);
     let mut warnings = draft.warnings.clone();
     warnings.extend(requirement_warnings(&items, sources, &draft.facts));
     warnings.extend(dependency_warnings(&sequenced.steps, draft));
