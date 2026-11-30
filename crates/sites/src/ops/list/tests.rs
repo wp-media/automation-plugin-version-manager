@@ -576,12 +576,21 @@ async fn unreadable_lists_and_markers_fail_the_site() {
     let error = list_one(&fake, &ListFilter::new()).await.unwrap_err();
     assert_eq!(error.code(), Code::ProbeFailed);
     assert!(error.to_string().contains("variant markers"), "{error}");
+    assert!(is_marker_failure(&error));
+    // The probe's own probe_failed, and other codes, are not.
+    let probe = Error::Probe(Box::new(ProbeFailure::Unreadable {
+        step: "I (WP-CLI)",
+        reason: "x".into(),
+    }));
+    assert_eq!(probe.code(), Code::ProbeFailed);
+    assert!(!is_marker_failure(&probe));
 
     // A connection lost while reading the markers keeps its code.
     let lost = Reply::status(255, "", "Connection to x closed by remote host.\r\n");
     let fake = FakeTransport::new(replies([Reply::ok(LIST), lost]));
     let error = list_one(&fake, &ListFilter::new()).await.unwrap_err();
     assert_eq!(error.code(), Code::SshConnectionLost);
+    assert!(!is_marker_failure(&error));
 }
 
 #[tokio::test(start_paused = true)]

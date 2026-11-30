@@ -668,8 +668,9 @@ blog    —             —         —        no matching plugins
 `plugins_dir_mismatch`, `wp_cli_missing`, `not_wordpress`,
 `wp_not_installed`, `plugins_dir_not_writable`, `probe_failed`,
 `wp_user_missing`, `wp_user_invalid`); for any other code (`timeout`,
-`wp_command_failed`, …) it is `see the run log <path>` (no line without a
-log).
+`wp_command_failed`, …), and for a `probe_failed` of the variant markers
+step (`site test` does not run it), it is `see the run log <path>` (no
+line without a log).
 
 Site text (names, titles, versions) is escaped (`\u{1b}`). Progress goes to
 stderr: a live block on a terminal, otherwise `site: started`, `site:

@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use apvm_sites::ops::list::{ListWarning, ListedPlugin, ListedVariant};
 use apvm_sites::ops::model::SiteVariant;
+use apvm_sites::wp::probe::ProbeFailure;
 use apvm_sites::{Code, EntityKind, PluginHint, ProjectHints, VariantHint};
 use clap::{Parser, ValueEnum};
 
@@ -231,7 +232,6 @@ fn the_text_report_is_one_table_then_failures_then_the_summary() {
 
 #[test]
 fn failures_point_to_site_test_only_when_it_reproduces_them() {
-    let log = Path::new("/l/x-list.log");
     for code in [
         Code::SshMissing,
         Code::SshAuthFailed,
@@ -255,11 +255,7 @@ fn failures_point_to_site_test_only_when_it_reproduces_them() {
         Code::WpUserMissing,
         Code::WpUserInvalid,
     ] {
-        assert_eq!(
-            diagnosis("ftp", code, Some(log)).as_deref(),
-            Some("apvm site test ftp"),
-            "{code:?}"
-        );
+        assert!(site_test_diagnoses(code), "{code:?}");
     }
     for code in [
         Code::Timeout,
@@ -268,19 +264,48 @@ fn failures_point_to_site_test_only_when_it_reproduces_them() {
         Code::InternalError,
         Code::InvalidInput,
     ] {
+        assert!(!site_test_diagnoses(code), "{code:?}");
+    }
+    let log = Path::new("/l/x-list.log");
+    let unreadable = |step: &'static str| {
+        Error::Probe(Box::new(ProbeFailure::Unreadable {
+            step,
+            reason: "cut".into(),
+        }))
+    };
+    // The probe's probe_failed: `site test` runs the probe again.
+    let probe = unreadable("I (WP-CLI)");
+    assert_eq!(
+        diagnosis("ftp", &probe, Some(log)).as_deref(),
+        Some("apvm site test ftp")
+    );
+    // The marker checks' probe_failed and a timeout: only the log says why.
+    let markers = marker_failure();
+    assert_eq!(markers.code(), Code::ProbeFailed);
+    for error in [&markers, &timeout()] {
         assert_eq!(
-            diagnosis("ftp", code, Some(log)).as_deref(),
+            diagnosis("ftp", error, Some(log)).as_deref(),
             Some("see the run log /l/x-list.log"),
-            "{code:?}"
+            "{error}"
         );
-        assert_eq!(diagnosis("ftp", code, None), None, "{code:?}");
+        assert_eq!(diagnosis("ftp", error, None), None, "{error}");
     }
     // The log path is escaped like any other text.
     let odd = Path::new("/l/\u{1b}x.log");
     assert_eq!(
-        diagnosis("ftp", Code::Timeout, Some(odd)).as_deref(),
+        diagnosis("ftp", &timeout(), Some(odd)).as_deref(),
         Some(r"see the run log /l/\u{1b}x.log")
     );
+}
+
+/// The marker checks' `probe_failed`, as the library reports it.
+fn marker_failure() -> Error {
+    let error = Error::Probe(Box::new(ProbeFailure::Unreadable {
+        step: "variant markers",
+        reason: "the output of step 0 is incomplete".into(),
+    }));
+    assert!(is_marker_failure(&error), "the library's own step name");
+    error
 }
 
 #[test]

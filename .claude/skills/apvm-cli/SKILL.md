@@ -554,7 +554,8 @@ identity (see the probe under `apvm site`). Full reference:
 - **Output:** one table `SITE  PLUGIN  STATUS  VERSION  NAME` (site text
   escaped), then `✗ <site>: <code>: <message>` per failed site + `  diagnose:
   apvm site test <site>` (`ssh_*`, `sudo_*`, probe codes) or `  diagnose:
-  see the run log <path>` (other codes), then `N of M sites listed; K
+  see the run log <path>` (other codes, and the variant markers step's
+  `probe_failed`), then `N of M sites listed; K
   failed. Log: <path>` (or `N sites listed. Log: …`). Site warnings (PHP
   notices around the list, unnamed plugins, both markers matching, `cannot
   read the variant markers of '<slug>' (exit N: …)`) are `warn <site>: …`
