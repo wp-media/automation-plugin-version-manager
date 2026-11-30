@@ -74,6 +74,19 @@ impl Context<'_> {
         }
     }
 
+    /// How to change the saved site's `flags` with `apvm site edit`, even
+    /// while `site add` runs: for findings that do not stop the save.
+    ///
+    /// # Arguments
+    ///
+    /// * `flags` - The flags and their values
+    fn site_edit(&self, flags: &str) -> String {
+        match self.subject {
+            Subject::Site { id, .. } => format!("apvm site edit {id} {flags}"),
+            Subject::Server { .. } => format!("set {flags} on the site"),
+        }
+    }
+
     /// The known_hosts file new keys go to, for `ssh-keygen -f`: the
     /// server's, when it names one (`None`: ssh's own default).
     fn known_hosts(&self) -> Option<&str> {
@@ -138,8 +151,64 @@ fn code_remedies(code: Code, context: &Context<'_>) -> Vec<String> {
             )],
             Subject::Server { .. } => vec!["the server answered too slowly: try again".into()],
         },
+        Code::WpUserMissing => wp_user_missing(context),
         _ => Vec::new(),
     }
+}
+
+/// What a site can do when no WordPress user may act on plugins
+/// (`wp_user_missing`, plan §6.16): name one, or run without a user. Also
+/// the remedies of `site test`'s `wp_user_missing` warning
+/// ([`warning_remedies`]).
+///
+/// # Arguments
+///
+/// * `context` - The server and the record tested
+fn wp_user_missing(context: &Context<'_>) -> Vec<String> {
+    vec![
+        format!(
+            "name a WordPress administrator (a super admin on multisite): {}",
+            context.site_edit("--wp-user <LOGIN|EMAIL|ID>")
+        ),
+        format!(
+            "or run plugin changes without a WordPress user: {}",
+            context.site_edit("--no-wp-user")
+        ),
+    ]
+}
+
+/// What a site's `wp_user` can be changed to when it names no usable user
+/// (`wp_user_invalid`): another user, or apvm's pick.
+///
+/// # Arguments
+///
+/// * `context` - The server and the record tested
+fn wp_user_invalid(context: &Context<'_>) -> Vec<String> {
+    let pick = match context.subject {
+        Subject::Site { adding: true, .. } => "leave --wp-user out".to_string(),
+        _ => context.site_edit("--unset wp-user"),
+    };
+    vec![
+        format!(
+            "name a WordPress administrator (a super admin on multisite): {}",
+            context.site_fix("--wp-user <LOGIN|EMAIL|ID>")
+        ),
+        format!("or let apvm pick one on every run: {pick}"),
+    ]
+}
+
+/// What the user can do about a finding that does not stop the test (a
+/// probe warning, by its stable code); none for most.
+///
+/// # Arguments
+///
+/// * `code` - The warning's code, when it has one (`wp_user_missing`)
+/// * `context` - The server and the record tested
+pub fn warning_remedies(code: Option<&str>, context: &Context<'_>) -> Vec<String> {
+    if code == Some(Code::WpUserMissing.as_str()) {
+        return wp_user_missing(context);
+    }
+    Vec::new()
 }
 
 /// Remedies for ssh's own failure (exit 255).
@@ -365,6 +434,7 @@ fn probe_remedies(failure: &ProbeFailure, context: &Context<'_>) -> Vec<String> 
             "install WordPress there (wp core install), or check the site's WordPress root: {}",
             context.site_fix("--path <WP_ROOT>")
         )],
+        ProbeFailure::WpUserInvalid { .. } => wp_user_invalid(context),
         _ => identity_remedies(failure.code(), context),
     }
 }
