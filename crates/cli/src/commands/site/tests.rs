@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use apvm_sites::{Group, Inventory, Owner, RunAs, Server, Site};
+use apvm_sites::{Group, Inventory, Owner, RunAs, Server, Site, WpUser};
 use clap::{ArgAction, CommandFactory, Parser};
 use tempfile::TempDir;
 
@@ -1115,6 +1115,84 @@ fn show_renders_the_site() {
     let doc: serde_json::Value = serde_json::from_str(&out).expect("JSON");
     assert_eq!(doc["site"]["groups"], serde_json::json!(["qa"]));
     assert_eq!(doc["effective"]["server"]["host"], "198.51.100.7");
+}
+
+#[test]
+fn json_output_carries_the_wp_user_exactly() {
+    let mut inventory = sample();
+    for (id, wp_user) in [
+        ("shop", WpUser::None),
+        ("blog", WpUser::Named("ops@example.com".into())),
+    ] {
+        let mut site = inventory.site(id).expect("site").clone();
+        site.wp_user = Some(wp_user);
+        inventory.update_site(site).expect("valid site");
+    }
+    let fixture = Fixture::with(&inventory);
+    let show = |id: &str| -> serde_json::Value {
+        serde_json::from_str(&fixture.ok(&["show", id, "--json"]).out).expect("JSON")
+    };
+    for (id, stored, effective) in [
+        (
+            "shop",
+            Some(serde_json::json!(false)),
+            serde_json::json!(false),
+        ),
+        (
+            "blog",
+            Some(serde_json::json!("ops@example.com")),
+            serde_json::json!("ops@example.com"),
+        ),
+        // Unset: omitted from the record, `null` (picked per run) in effective.
+        ("api", None, serde_json::Value::Null),
+    ] {
+        let doc = show(id);
+        assert_eq!(doc["site"].get("wp_user"), stored.as_ref(), "{id}");
+        assert_eq!(doc["effective"].get("wp_user"), Some(&effective), "{id}");
+    }
+    // `effective` has exactly these keys.
+    let doc = show("api");
+    let mut keys: Vec<&str> = doc["effective"]
+        .as_object()
+        .expect("an object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "allow_root",
+            "command_timeout_secs",
+            "id",
+            "owner",
+            "ownership",
+            "path",
+            "plugins_dir",
+            "remote_tmp_dir",
+            "run_as",
+            "server",
+            "url",
+            "wp_cli",
+            "wp_user",
+        ]
+    );
+    let list: serde_json::Value =
+        serde_json::from_str(&fixture.ok(&["list", "--json"]).out).expect("JSON");
+    let stored: Vec<Option<&serde_json::Value>> = list["sites"]
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|site| site.get("wp_user"))
+        .collect();
+    assert_eq!(
+        stored,
+        [
+            Some(&serde_json::json!(false)),
+            Some(&serde_json::json!("ops@example.com")),
+            None,
+        ]
+    );
 }
 
 #[test]

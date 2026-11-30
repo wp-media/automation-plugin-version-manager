@@ -81,7 +81,8 @@ struct ShowJson<'a> {
     site: SiteJson<'a>,
     /// Everything apvm uses for the site (`ResolvedSite`). Plain values:
     /// `id`, `path`, `url` (or `null`), `command_timeout_secs` (a number,
-    /// or `null`: each operation's default), and the server's `id` and
+    /// or `null`: each operation's default), `wp_user` (`false`, the
+    /// login/email/ID, or `null`: picked per run), and the server's `id` and
     /// `host`. `{value, source}`: every execution setting and every SSH
     /// setting, except SSH fields nobody sets, which are `null` (left to
     /// ssh_config).

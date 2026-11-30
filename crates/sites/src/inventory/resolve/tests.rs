@@ -426,7 +426,8 @@ fn sites_carry_their_plain_values_and_server() {
     inventory.update_site(site).unwrap();
     let shop = inventory.resolve_site("shop").unwrap();
     assert_eq!(shop.wp_user, Some(WpUser::None));
-    assert_eq!(serde_json::to_value(&shop).unwrap()["wp_user"], false);
+    let json = serde_json::to_value(&shop).unwrap();
+    assert_eq!(json.get("wp_user"), Some(&serde_json::Value::Bool(false)));
 }
 
 #[test]
@@ -502,7 +503,9 @@ fn source_and_settings_serialize_for_front_ends() {
         serde_json::json!({"value": 15, "source": "built-in"})
     );
     assert_eq!(json["wp_cli"]["value"], serde_json::json!(["wp"]));
-    assert_eq!(json["wp_user"], serde_json::Value::Null);
+    // Unset is written as `null` (like `url`), never omitted.
+    assert_eq!(json.get("wp_user"), Some(&serde_json::Value::Null));
+    assert_eq!(json.get("url"), Some(&serde_json::Value::Null));
 }
 
 #[test]
