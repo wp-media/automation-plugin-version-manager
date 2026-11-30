@@ -1,5 +1,5 @@
 //! `apvm server test`, `apvm site test` and the probe on `site add` (plan
-//! P4.3) against the E2E harness's real WordPress, WP-CLI, sudo and OpenSSH
+//! P4.3), and `apvm wp list` (P5.2), against the E2E harness's real WordPress, WP-CLI, sudo and OpenSSH
 //! (`tests/e2e/sites/`), through the real binary and the system ssh client.
 //!
 //! Gated like `crates/sites/tests/probe_e2e.rs`: every test returns at once
@@ -342,4 +342,68 @@ fn shared_connections_report_the_new_key_and_carry_every_probe() {
         "{}",
         stdout(&out)
     );
+}
+
+#[test]
+fn wp_list_reads_a_single_site_and_a_multisite() {
+    let Some(harness) = Harness::get() else {
+        return;
+    };
+    let lab = Lab::new(&harness, true);
+    let args = [
+        "site",
+        "add",
+        "multi",
+        "--server",
+        "deploy",
+        "--path",
+        "/var/www/multi",
+        "--url",
+        "http://multi.test",
+        "--no-test",
+    ];
+    assert_exit(&lab.run(&args), 0);
+    let out = lab.run(&["wp", "list", "-s", "single,multi", "--json"]);
+    assert_exit(&out, 0);
+    let doc = json(&out);
+    assert_eq!(doc["ok"], true, "{doc}");
+    let names = |site: usize| -> Vec<(String, String)> {
+        doc["sites"][site]["plugins"]
+            .as_array()
+            .expect("plugins")
+            .iter()
+            .map(|plugin| {
+                let text = |key: &str| plugin[key].as_str().unwrap_or_default().to_string();
+                (text("name"), text("status"))
+            })
+            .collect()
+    };
+    let single = names(0);
+    for expected in [
+        ("akismet", "inactive"),
+        ("hello", "inactive"),
+        ("apvm-e2e-mu", "must-use"),
+        ("advanced-cache.php", "dropin"),
+    ] {
+        let found = single
+            .iter()
+            .any(|(name, status)| (name.as_str(), status.as_str()) == expected);
+        assert!(found, "{expected:?} in {single:?}");
+    }
+    let multi = names(1);
+    assert!(multi.iter().any(|(name, _)| name == "akismet"), "{multi:?}");
+    assert_eq!(doc["sites"][1]["site"], "multi");
+
+    // Text and a filter: only akismet, on both sites.
+    let out = lab.run(&["wp", "list", "-s", "single,multi", "akismet"]);
+    assert_exit(&out, 0);
+    let text = stdout(&out);
+    let rows: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("akismet"))
+        .collect();
+    assert_eq!(rows.len(), 2, "{text}");
+    assert!(rows[0].starts_with("single  akismet  "), "{text}");
+    assert!(rows[1].starts_with("multi   akismet  "), "{text}");
+    assert!(text.contains("2 sites listed. Log: "), "{text}");
 }

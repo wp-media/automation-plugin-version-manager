@@ -16,6 +16,7 @@ This crate produces the `apvm` binary. All heavy logic is delegated to [`apvm-co
 | `server`    | Manage the SSH servers of the site inventory, and test SSH to them          |
 | `site`      | Manage the WordPress sites of the site inventory, and probe them over SSH   |
 | `group`     | Manage the groups of sites of the site inventory (never connects to them)   |
+| `wp`        | Plugins on the inventory's sites, over SSH (`wp list`)                      |
 | `skill`     | Install or remove the Claude Code skill for apvm (project-local or global)  |
 | `update`    | Download and install the latest APVM release                                |
 | `uninstall` | Remove the APVM binary from this system                                     |
@@ -282,7 +283,7 @@ Input values are sanitized before storage:
 - **`APVM_CACHE_DIR`** — Overrides the artifact cache directory for the current invocation. Takes precedence over the config `cache-dir` and the default `~/.apvm/cache`, and is honored by both builds and the `cache` command. Useful for CI or local testing: point it at a throwaway directory so a run never reads from or warms your real cache.
 - **`GITHUB_TOKEN`** / **`GH_TOKEN`** — Fallback GitHub token when none is in config.
 - **`RUST_LOG`** — Enables logging (`debug`, `trace`, …) on stderr. Independent of `--verbose`, which shows the build commands' own output; while logging, the build spinner is hidden.
-- **`APVM_INVENTORY`** — Uses another site inventory file instead of `~/.apvm/inventory.json` for the current invocation (see [Server Command](#server-command), [Site Command](#site-command) and [Group Command](#group-command)). An empty value means the default.
+- **`APVM_INVENTORY`** — Uses another site inventory file instead of `~/.apvm/inventory.json` for the current invocation (see [Server Command](#server-command), [Site Command](#site-command), [Group Command](#group-command) and [Wp Command](#wp-command)). An empty value means the default.
 - **`APVM_NO_UPDATE_CHECK`** — Set to any non-empty value to disable the automatic background update check and its notice (see [Update Command](#update-command)).
 
 ```sh
@@ -453,6 +454,37 @@ change. Everything else behaves as in `server`: one locked change, the
 `--unset` remedy for an empty `--notes`, the `--json` documents and codes,
 and a removal re-checked under the lock (`inventory_changed` when the group
 changes while you answer).
+
+## Wp Command
+
+Works on the plugins of the inventory's sites over SSH, as each site's
+identity (the probe of `site test`). `list` is read-only.
+
+```sh
+apvm wp list -s shop                              # every plugin, variants annotated
+apvm wp list -g qa backwpup-pro                   # one plugin on a group's sites
+apvm wp list --all-sites --project backwpup --json
+apvm wp list --server eu-1 --status active -j 8
+```
+
+| Subcommand | Flags |
+|------------|-------|
+| `list [<SLUG>…]` | targets (at least one): `-s`/`--site`, `-g`/`--group`, `--server` (repeatable or comma-separated), `--all-sites`; `--project <NAME>` (not with slugs), `--status active\|active-network\|inactive\|must-use\|dropin`, `--json`, `-j`/`--jobs <N>` (default 4, 1–32) |
+
+Each site is probed, then `wp plugin list` runs with plugins skipped, then
+the shown plugins' variant markers are checked (`grep -F` as the identity):
+BackWPup shows `(free)`, `(pro-de)`, `(pro-en)`, or `(pro-?)` when the
+markers do not tell. Connection failures are retried twice (1 s, 3 s). The
+report is one `SITE PLUGIN STATUS VERSION NAME` table, a `✗ <site>:
+<code>: …` line per site that could not be listed, and `N of M sites
+listed; K failed. Log: <path>`; the run log is
+`~/.apvm/logs/sites/<UTC time>-list.log` (`0600`, newest 50 kept). Exit 1
+when any site could not be listed (the others are still shown), 2 for
+invalid arguments. `--json`: `{"schema": 1, "ok", "sites": [{"site", "ok",
+"attempts", "plugins": [{"name", "status", "version", "file", "title",
+"variant"}], "unnamed", "warnings"} | {…, "error": {"code", "message"}}],
+"warnings", "log"}`. Full reference:
+[`references/sites.md`](../../.claude/skills/apvm-cli/references/sites.md#apvm-wp-list--plugins-on-sites).
 
 ## Skill Command
 

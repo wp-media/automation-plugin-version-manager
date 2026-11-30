@@ -1,6 +1,6 @@
 //! End-to-end tests of the commands that connect (`apvm server test`,
 //! `apvm site test`, and the test `server add` / `site add` run first,
-//! plan P4.3) through the real binary, hermetically (plan §12): the
+//! plan P4.3; `apvm wp list`, P5.2) through the real binary, hermetically (plan §12): the
 //! inventory points `defaults.ssh.binary` at `fake-ssh`, which runs the
 //! remote command on this machine with `PATH` set to a lab directory holding
 //! links to the real `sh`, `id`, `stat`, … plus `fake-sudo` as `sudo` and
@@ -23,8 +23,8 @@ use std::process::Output;
 use common::{Sandbox, assert_exit, stderr, stdout};
 
 /// The real tools the "server" may run.
-const TOOLS: [&str; 8] = [
-    "sh", "id", "stat", "readlink", "printenv", "env", "test", "df",
+const TOOLS: [&str; 9] = [
+    "sh", "id", "stat", "readlink", "printenv", "env", "test", "df", "grep",
 ];
 
 /// A committed fake program.
@@ -740,4 +740,265 @@ fn shared_connections_live_in_the_apvm_homes_ssh_mux_directory() {
     let mux = home.path().join(".apvm/ssh-mux");
     let mode = fs::metadata(&mux).expect("created").permissions().mode() & 0o777;
     assert_eq!(mode, 0o700, "private control directory");
+}
+
+// ── wp list ──────────────────────────────────────────────────────────────
+
+/// `plugin list`'s rows for a site with BackWPup free and pro, Akismet, a
+/// must-use plugin and a drop-in (one line, as WP-CLI prints it).
+const PLUGINS: &str = concat!(
+    r#"[{"name":"akismet","status":"inactive","version":"5.7.2","file":"akismet/akismet.php","title":"Akismet"},"#,
+    r#"{"name":"backwpup","status":"active","version":"5.7.6","file":"backwpup/backwpup.php","title":"BackWPup"},"#,
+    r#"{"name":"backwpup-pro","status":"inactive","version":"5.7.6","file":"backwpup-pro/backwpup.php","title":"BackWPup Pro"},"#,
+    r#"{"name":"mu","status":"must-use","version":"","file":"mu.php","title":"MU \u001b[31m"},"#,
+    r#"{"name":"advanced-cache.php","status":"dropin","version":"","file":"advanced-cache.php","title":""}]"#
+);
+
+impl Lab {
+    /// Give the WordPress root `root` the plugins of [`PLUGINS`], its pro
+    /// edition's license file holding `license` (none when `None`).
+    fn plugins(&self, root: &str, license: Option<&str>) {
+        fs::write(self.path(&format!("{root}/.fake-wp/plugins.json")), PLUGINS).expect("list");
+        let dir = self.path(&format!(
+            "{root}/wp-content/plugins/backwpup-pro/inc/Pro/License"
+        ));
+        fs::create_dir_all(&dir).expect("pro dir");
+        if let Some(text) = license {
+            fs::write(dir.join("License.php"), text).expect("license");
+        }
+    }
+
+    /// Sites `de`, `en` and `unknown` (pro-de, pro-en and no license
+    /// file), and `down` on a server ssh cannot reach, in that order.
+    fn variant_sites(&self) {
+        for (root, license) in [
+            ("de", Some("<?php $u = 'https://backwpup.de/';\n")),
+            ("en", Some("<?php $u = 'https://backwpup.com/';\n")),
+            ("unknown", None),
+        ] {
+            self.wordpress(root);
+            self.plugins(root, license);
+        }
+        self.ssh_config("refused", "#fake-ssh: fail refused\n");
+        let down = format!(
+            r#", {{"id": "down", "host": "down.test", "ssh": {{"ssh_config_file": "{}"}}}}"#,
+            self.text("refused")
+        );
+        let sites = [
+            self.site_json("de", "de"),
+            self.site_json("en", "en"),
+            self.site_json("unknown", "unknown"),
+            self.site_json("down", "site")
+                .replace(r#""server": "lab""#, r#""server": "down""#),
+        ]
+        .join(", ");
+        self.write_inventory(&down, &sites);
+    }
+
+    /// The run logs in the sandbox's `~/.apvm/logs/sites`.
+    fn run_logs(&self) -> Vec<PathBuf> {
+        let dir = self.sandbox.home().join(".apvm/logs/sites");
+        let mut logs: Vec<PathBuf> = fs::read_dir(dir)
+            .map(|entries| entries.filter_map(|e| Some(e.ok()?.path())).collect())
+            .unwrap_or_default();
+        logs.sort();
+        logs
+    }
+}
+
+#[test]
+fn wp_list_shows_every_site_with_variants_and_an_unreachable_one_fails_alone() {
+    let Some(lab) = Lab::new() else { return };
+    lab.variant_sites();
+    let out = lab.run(&["wp", "list", "--all-sites"]);
+    assert_exit(&out, 1);
+    let text = stdout(&out);
+    let table = [
+        "SITE     PLUGIN              STATUS    VERSION  NAME",
+        "de       akismet             inactive  5.7.2    Akismet",
+        "de       backwpup            active    5.7.6    BackWPup (free)",
+        "de       backwpup-pro        inactive  5.7.6    BackWPup Pro (pro-de)",
+        r"de       mu                  must-use  —        MU \u{1b}[31m",
+        "de       advanced-cache.php  dropin    —",
+        "en       akismet             inactive  5.7.2    Akismet",
+    ];
+    assert!(text.starts_with(&(table.join("\n") + "\n")), "{text}");
+    assert!(
+        text.contains("en       backwpup-pro        inactive  5.7.6    BackWPup Pro (pro-en)\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("unknown  backwpup-pro        inactive  5.7.6    BackWPup Pro (pro-?)\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("✗ down: ssh_unreachable: ")
+            && text.contains("  diagnose: apvm site test down\n"),
+        "{text}"
+    );
+    let logs = lab.run_logs();
+    assert_eq!(logs.len(), 1, "one run log");
+    let log = logs[0].display().to_string();
+    assert!(log.ends_with("-list.log"), "{log}");
+    assert!(
+        text.ends_with(&format!("3 of 4 sites listed; 1 failed. Log: {log}\n")),
+        "{text}"
+    );
+    // stderr is not a terminal: progress is one line per site event.
+    let progress = stderr(&out);
+    assert!(
+        progress.starts_with("de: started\nde: probing\n"),
+        "{progress}"
+    );
+    assert!(
+        progress.contains("down: ssh_unreachable; trying again in 1 s (attempt 2 of 3)\n"),
+        "{progress}"
+    );
+    assert!(progress.contains("de: checking variants\n"), "{progress}");
+    assert!(
+        progress.ends_with(
+            "down: ✗ failed (ssh_unreachable)\nError: 1 of 4 sites could not be listed\n"
+        ),
+        "{progress}"
+    );
+    // The log has each site's steps and commands, and the retries.
+    let written = fs::read_to_string(&logs[0]).expect("log");
+    assert!(written.contains("wp plugin list"), "{written}");
+    assert!(written.contains("variant markers"), "{written}");
+    assert_eq!(
+        written.matches("down: ssh_unreachable; attempt ").count(),
+        2,
+        "{written}"
+    );
+    let mode = fs::metadata(&logs[0]).expect("log").permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+}
+
+#[test]
+fn wp_list_json_reports_each_site_and_filters_plugins() {
+    let Some(lab) = Lab::new() else { return };
+    lab.variant_sites();
+    let out = lab.run(&[
+        "wp",
+        "list",
+        "-s",
+        "de,en",
+        "--project",
+        "backwpup",
+        "--json",
+    ]);
+    assert_exit(&out, 0);
+    let doc = json(&out);
+    assert_eq!(doc["schema"], 1);
+    assert_eq!(doc["ok"], true);
+    assert_eq!(doc["warnings"], serde_json::json!([]));
+    assert!(doc["log"].as_str().expect("log").ends_with("-list.log"));
+    let de = &doc["sites"][0];
+    assert_eq!(
+        (
+            de["site"].as_str(),
+            de["ok"].as_bool(),
+            de["attempts"].as_u64()
+        ),
+        (Some("de"), Some(true), Some(1))
+    );
+    assert_eq!(
+        de["plugins"],
+        serde_json::json!([
+            {"name": "backwpup", "status": "active", "version": "5.7.6",
+             "file": "backwpup/backwpup.php", "title": "BackWPup", "variant": "free"},
+            {"name": "backwpup-pro", "status": "inactive", "version": "5.7.6",
+             "file": "backwpup-pro/backwpup.php", "title": "BackWPup Pro", "variant": "pro-de"}
+        ])
+    );
+    assert_eq!(doc["sites"][1]["plugins"][1]["variant"], "pro-en");
+    assert_eq!(de["unnamed"], 0);
+
+    // A failed site is in the document, which is the whole stdout.
+    let out = lab.run(&[
+        "wp",
+        "list",
+        "-s",
+        "unknown,down",
+        "--status",
+        "must-use",
+        "--json",
+    ]);
+    assert_exit(&out, 1);
+    let doc = json(&out);
+    assert_eq!(doc["ok"], false);
+    assert_eq!(
+        doc["sites"][0]["plugins"],
+        serde_json::json!([{"name": "mu", "status": "must-use", "version": null,
+            "file": "mu.php", "title": "MU \u{1b}[31m", "variant": null}])
+    );
+    let down = &doc["sites"][1];
+    assert_eq!(down["error"]["code"], "ssh_unreachable");
+    assert_eq!(down["attempts"], 3);
+    assert!(down.get("plugins").is_none());
+    assert!(
+        stderr(&out).ends_with("\nError: 1 of 2 sites could not be listed\n"),
+        "{}",
+        stderr(&out)
+    );
+
+    // Slugs and a status; a site with nothing left says so.
+    let out = lab.run(&["wp", "list", "-s", "de", "akismet", "backwpup-pro"]);
+    assert_exit(&out, 0);
+    let text = stdout(&out);
+    assert!(
+        text.contains("de    akismet       inactive  5.7.2    Akismet\n"),
+        "{text}"
+    );
+    assert!(text.contains("de    backwpup-pro  inactive"), "{text}");
+    assert!(!text.contains("backwpup  "), "{text}");
+    let out = lab.run(&["wp", "list", "-s", "de", "--status", "active-network"]);
+    assert_exit(&out, 0);
+    assert!(
+        stdout(&out).contains("de    —       —       —        no matching plugins\n"),
+        "{}",
+        stdout(&out)
+    );
+}
+
+#[test]
+fn wp_list_refuses_bad_input_before_connecting() {
+    let Some(lab) = Lab::new() else { return };
+    lab.variant_sites();
+    let refusals: [(&[&str], i32, &str); 6] = [
+        (&["wp", "list"], 2, "required arguments were not provided"),
+        (
+            &["wp", "list", "-s", "de", "x", "--project", "backwpup"],
+            2,
+            "cannot be used with",
+        ),
+        (
+            &["wp", "list", "-s", "de", "-j", "0"],
+            2,
+            "must be a whole number from 1 to 32",
+        ),
+        (
+            &["wp", "list", "-s", "de", "My Plugin"],
+            1,
+            "<SLUG>: 'My Plugin' ",
+        ),
+        (
+            &["wp", "list", "-s", "de", "--project", "nope"],
+            1,
+            "--project: unknown apvm project 'nope' (known: ",
+        ),
+        (&["wp", "list", "-s", "ghost"], 1, "--site: "),
+    ];
+    for (args, code, message) in refusals {
+        let out = lab.run(args);
+        assert_exit(&out, code);
+        assert!(stderr(&out).contains(message), "{args:?}: {}", stderr(&out));
+        assert_eq!(stdout(&out), "", "{args:?}");
+    }
+    let out = lab.run(&["wp", "list", "-s", "ghost", "--json"]);
+    assert_exit(&out, 1);
+    assert_eq!(json(&out)["error"]["code"], "invalid_input");
+    assert!(lab.run_logs().is_empty(), "nothing ran, nothing logged");
+    let log = fs::read_to_string(lab.path("de/.fake-wp/log")).unwrap_or_default();
+    assert_eq!(log, "", "no site was reached");
 }
