@@ -11,13 +11,23 @@
 //! 3. states what the family's own guards will do ([`shared_data_note`],
 //!    [`variant_replaced`]).
 //!
+//! It also tells which variant an installed plugin is (plan §6.9
+//! "Detection on a site", P5.2): [`marker_statements`] are the `grep -F -q`
+//! checks of a plugin's markers, run as the site's identity;
+//! [`site_variant`] reads their answers as the package inspection reads a
+//! zip's ([`detect_variant`]), and [`unknown_label`] is how an undetermined
+//! one is shown (`pro-?`).
+//!
 //! The knowledge comes from [`PluginHints`]; nothing here names a plugin.
 //! Pure: no I/O.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::model::{PackageSource, PlanNote, PlanWarning, SiteVariant, VariantConflict};
-use crate::hints::{FamilyTraits, PluginHints, ProjectHints};
+use crate::hints::{FamilyTraits, PluginHint, PluginHints, ProjectHints};
+use crate::package::VariantDetection;
+use crate::package::rules::detect_variant;
+use crate::remote::{Identity, Statement, Word};
 use crate::wp::Slug;
 
 /// A family: an apvm project with several slugs and declared traits.
@@ -271,6 +281,110 @@ pub(crate) fn variant_replaced(
     })
 }
 
+/// The marker checks of `slug`, a folder plugin in `plugins_dir`: for each
+/// of its hint's variants with a marker, the variant's index and
+/// `grep -F -q -- '<needle>' '<plugins_dir>/<slug>/<marker path>'`, run as
+/// `identity` (plan §6.9). Status 0 means the needle is in the file; any
+/// other (no match, no such file, unreadable, a refused `sudo`) means it
+/// was not found, so a failure can never name a variant.
+///
+/// # Arguments
+///
+/// * `identity` - Who reads the plugin's files (the site's identity)
+/// * `plugins_dir` - The plugins directory's physical path (the probe's)
+/// * `slug` - The plugin's folder
+/// * `hint` - Its hint
+pub(crate) fn marker_statements(
+    identity: &Identity,
+    plugins_dir: &str,
+    slug: &Slug,
+    hint: &PluginHint,
+) -> Vec<(usize, Statement)> {
+    let dir = plugins_dir.trim_end_matches('/');
+    hint.variants
+        .iter()
+        .enumerate()
+        .filter_map(|(index, variant)| {
+            let marker = variant.marker.as_ref()?;
+            let file = format!("{dir}/{slug}/{}", marker.path);
+            let args = vec![
+                Word::lit("-F"),
+                Word::lit("-q"),
+                Word::lit("--"),
+                Word::checked(&marker.needle),
+                Word::checked(&file),
+            ];
+            Some((index, Statement::as_identity(identity, "grep", args)))
+        })
+        .collect()
+}
+
+/// The variant an installed plugin is, from the variants whose marker was
+/// found (the package inspection's rule, [`detect_variant`]): none when
+/// its hint declares no variants; a single unmarked variant by its slug;
+/// otherwise the one variant whose marker matched, or
+/// [`SiteVariant::Unknown`] when none or several did.
+///
+/// # Arguments
+///
+/// * `hint` - The plugin's hint
+/// * `matched` - Indexes (in `hint.variants`) of the markers found
+///
+/// # Returns
+///
+/// The variant, and the names of the variants whose markers all matched
+/// when there were several (worth a warning).
+pub(crate) fn site_variant(
+    hint: &PluginHint,
+    matched: &BTreeSet<usize>,
+) -> (Option<SiteVariant>, Option<Vec<String>>) {
+    let (detection, warning) = detect_variant(Some(hint), matched);
+    let ambiguous = warning.and_then(|warning| match warning {
+        crate::package::PackageWarning::AmbiguousVariant { variants } => Some(variants),
+        _ => None,
+    });
+    let variant = match detection {
+        VariantDetection::Detected(name) => Some(SiteVariant::Known(name)),
+        VariantDetection::Undetermined => Some(SiteVariant::Unknown),
+        _ => None,
+    };
+    (variant, ambiguous)
+}
+
+/// Whether telling `hint`'s variant apart needs its markers read on the
+/// site (some variant has one).
+///
+/// # Arguments
+///
+/// * `hint` - The plugin's hint
+pub(crate) fn has_markers(hint: &PluginHint) -> bool {
+    hint.variants.iter().any(|variant| variant.marker.is_some())
+}
+
+/// How an undetermined variant of `hint`'s slug is shown: the variant
+/// names' common prefix up to its last `-`, then `?` (`pro-de`, `pro-en`
+/// → `pro-?`; names without such a prefix → `?`). A variant name is an id,
+/// which never holds `?`, so a label ending in `?` is never a name.
+///
+/// # Arguments
+///
+/// * `hint` - The plugin's hint
+pub(crate) fn unknown_label(hint: &PluginHint) -> String {
+    let mut names = hint.variants.iter().map(|variant| variant.name.as_str());
+    let first = names.next().unwrap_or_default();
+    let common = names.fold(first, |prefix, name| {
+        let shared: usize = prefix
+            .chars()
+            .zip(name.chars())
+            .take_while(|(a, b)| a == b)
+            .map(|(c, _)| c.len_utf8())
+            .sum();
+        &prefix[..shared]
+    });
+    let stem = common.rfind('-').map_or("", |end| &common[..=end]);
+    format!("{stem}?")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -479,5 +593,103 @@ mod tests {
         );
         assert_eq!(variant_replaced(None, None, Some("pro-de"), None), None);
         assert_eq!(variant_replaced(Some(&de), None, None, None), None);
+    }
+
+    /// The pro slug's hint: pro-de and pro-en, told apart by `License.php`.
+    fn pro() -> PluginHint {
+        let marked = |name: &str, needle: &str| VariantHint {
+            name: name.into(),
+            marker: Some(VariantMarker {
+                path: "inc/License.php".into(),
+                needle: needle.into(),
+            }),
+        };
+        PluginHint {
+            slug: "pro".into(),
+            variants: vec![marked("pro-de", "x.de/"), marked("pro-en", "it's\\x")],
+        }
+    }
+
+    /// A hint of `names`, without markers.
+    fn unmarked(names: &[&str]) -> PluginHint {
+        PluginHint {
+            slug: "p".into(),
+            variants: names
+                .iter()
+                .map(|name| VariantHint {
+                    name: (*name).into(),
+                    marker: None,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn markers_are_fixed_string_greps_as_the_identity() {
+        let identity = Identity::sudo("www-data", Some("web")).unwrap();
+        let statements = marker_statements(&identity, "/srv/a b/plugins/", &slug("pro"), &pro());
+        let rendered: Vec<(usize, String)> = statements
+            .iter()
+            .map(|(index, statement)| (*index, statement.render()))
+            .collect();
+        assert_eq!(
+            rendered,
+            [
+                (
+                    0,
+                    "sudo -n -u 'www-data' -g 'web' -- grep -F -q -- 'x.de/' \
+                     '/srv/a b/plugins/pro/inc/License.php'"
+                        .to_string()
+                ),
+                (
+                    1,
+                    r"sudo -n -u 'www-data' -g 'web' -- grep -F -q -- 'it'\''s\x' '/srv/a b/plugins/pro/inc/License.php'"
+                        .to_string()
+                ),
+            ]
+        );
+        assert!(
+            marker_statements(&Identity::Login, "/p", &slug("p"), &unmarked(&["free"])).is_empty()
+        );
+        assert!(has_markers(&pro()));
+        assert!(!has_markers(&unmarked(&["free"])));
+    }
+
+    #[test]
+    fn a_site_variant_is_read_as_a_zips() {
+        let set = |items: &[usize]| items.iter().copied().collect::<BTreeSet<usize>>();
+        let known = |name: &str| Some(SiteVariant::Known(name.into()));
+        assert_eq!(site_variant(&pro(), &set(&[1])), (known("pro-en"), None));
+        assert_eq!(site_variant(&pro(), &set(&[0])), (known("pro-de"), None));
+        assert_eq!(
+            site_variant(&pro(), &set(&[])),
+            (Some(SiteVariant::Unknown), None)
+        );
+        assert_eq!(
+            site_variant(&pro(), &set(&[0, 1])),
+            (
+                Some(SiteVariant::Unknown),
+                Some(vec!["pro-de".to_string(), "pro-en".to_string()])
+            )
+        );
+        assert_eq!(
+            site_variant(&unmarked(&["free"]), &set(&[])),
+            (known("free"), None)
+        );
+        assert_eq!(site_variant(&unmarked(&[]), &set(&[])), (None, None));
+    }
+
+    #[test]
+    fn unknown_variants_are_labelled_by_their_common_stem() {
+        assert_eq!(unknown_label(&pro()), "pro-?");
+        assert_eq!(unknown_label(&unmarked(&["de", "en"])), "?");
+        assert_eq!(
+            unknown_label(&unmarked(&["pro-x-de", "pro-x-en"])),
+            "pro-x-?"
+        );
+        assert_eq!(unknown_label(&unmarked(&["pro-de", "pro-dx"])), "pro-?");
+        assert_eq!(unknown_label(&unmarked(&["only"])), "?");
+        assert_eq!(unknown_label(&unmarked(&["a-b"])), "a-?");
+        assert_eq!(unknown_label(&unmarked(&[])), "?");
     }
 }

@@ -16,6 +16,7 @@
 #   users             one `ID LOGIN ELIGIBLE(0|1)` line per WordPress user, by ID (default:
 #                     `1 admin 1`); the pick is the first eligible line
 #   not-installed     `eval` fails as WP-CLI does without database tables
+#   plugins.json      what `plugin list` prints (one line, WP-CLI's JSON rows; default `[]`)
 #   version           the version `cli version` prints (default 2.12.0)
 #   log               every call's arguments are appended here, one `arg: …` line
 #                     each, then `user: …` (`--user`'s value, or `none`), `allow-root: …`,
@@ -29,6 +30,7 @@
 #                     have requested is not installed." (exit 1); a `--user` that matches
 #                     no ID or login: "Invalid user ID, email or login: '<v>'" (exit 1);
 #                     else facts.json plus `wp_user` (`--user` is the current user)
+#   plugin list …     plugins.json, a newline (the arguments are only logged)
 #   anything else     "'<command>' is not a registered wp command." (exit 1)
 #
 # As uid 0 without --allow-root it refuses to run, as WP-CLI does. POSIX sh only;
@@ -106,6 +108,10 @@ eval\ *)
 		END { if (!found) printf "\"pick\":null,\"pick_login\":null" }')
 	facts=$(cat "$state/facts.json")
 	printf '%s,"wp_user":{%s,%s}}' "${facts%\}}" "$cur" "$pk"
+	;;
+"plugin list")
+	if [ -f "$state/plugins.json" ]; then cat "$state/plugins.json"; else printf '[]'; fi
+	echo
 	;;
 *)
 	echo "Error: '${1:-}' is not a registered wp command. See 'wp help' for available commands." >&2

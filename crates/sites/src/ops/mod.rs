@@ -6,9 +6,12 @@
 //!   [`BatchPlan`](plan::BatchPlan) typestate: only a bound plan can be
 //!   applied.
 //! - [`runner`]: the same work on many sites, a bounded number at once.
+//! - [`list`]: which plugins each site has, with variants (`wp list`).
 //!
-//! The planner is pure: no I/O, no async, no transport.
+//! The planner is pure: no I/O, no async, no transport; [`list`] and
+//! [`runner`] do the I/O.
 
+pub mod list;
 pub mod model;
 mod order;
 pub mod plan;
