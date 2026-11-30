@@ -6,26 +6,30 @@
 //!
 //! 1. its item already ended → skipped;
 //! 2. a guard (a family member's pass-1 deactivation) did not end done →
-//!    the item is `blocked` with the guard's code, even when its own
-//!    earlier steps ran (plan §6.3 failure propagation: its remaining
-//!    steps were not attempted, and none of them failed);
+//!    the item stops with the guard's code (plan §6.3);
 //! 3. its precondition ([`expect_before`]) against the last read → else
-//!    `state_drifted` (the read that verified step *i* is step *i+1*'s
-//!    precondition);
+//!    it stops, `state_drifted` (the read that verified step *i* is step
+//!    *i+1*'s precondition);
 //! 4. the command, then a fresh `plugin list` → [`decide`]: the state
 //!    decides (`done`, with a warning for a non-zero exit or `Error:`
 //!    lines; `failed` for any other state, whatever the exit code); a
 //!    re-read that fails or cannot tell is `unknown`, never guessed; a
-//!    lost or timed-out command is re-read too (`done` / `unknown`): it
-//!    may still be running on the site (ssh does not stop the remote
-//!    shell), so it is never `failed`, and **no later step of the site
-//!    runs** (their items are `blocked`, `outcome_unknown`; plan §6.1
-//!    item 7); a command the session refused (no WordPress user) ran
-//!    nothing.
+//!    reset leaves the state it found, so the re-read cannot confirm it:
+//!    a complaint is `failed`, a lost one `unknown`; a lost or timed-out
+//!    command is re-read too (`done` / `unknown`, never `failed`) and may
+//!    still be running on the site (ssh does not stop the remote shell),
+//!    so **no later step of the site runs** (their items stop,
+//!    `outcome_unknown`; plan §6.1 item 7); a command that never reached
+//!    the shell ([`not_sent`]) ran nothing: its item stops.
+//!
+//! An item that stops is `blocked` when none of its steps ran, else
+//! `failed` ([`stop_outcome`]); [`ItemReport::steps_done`] lists what
+//! each item's verified command steps changed.
 //!
 //! Mutations are never retried (plan §9 rule 5); only reads are.
 //! Decisions ([`decide`], [`boot_verdict`], [`guard_block`],
-//! [`stop_outcome`], [`in_flight_command`], [`halted`]) are pure; the
+//! [`stop_outcome`], [`in_flight_command`], [`halted`], [`not_sent`]) are
+//! pure; the
 //! [`Executor`] is the I/O around them.
 //!
 //! **No rollback after a switch** (plan §6.9): a sibling switched off for
@@ -43,7 +47,9 @@ use crate::error::{Code, Error};
 use crate::ops::events::{BOOT_CHECK, SiteCommands, target_label};
 use crate::ops::model::{Action, Cause, Disposition, PlanItem, SitePlan, Step, Unavailable};
 use crate::ops::plan::PlannedSource;
-use crate::ops::report::{ItemReport, ItemWarning, Outcome, SiteError, SiteReport, StepFailure};
+use crate::ops::report::{
+    ItemReport, ItemWarning, Outcome, SiteError, SiteReport, StepDone, StepFailure,
+};
 use crate::ops::runner::Retries;
 use crate::ops::verify::{Expect, Observed, expect_after, expect_before};
 use crate::progress::{SiteEvent, SiteReporter};
@@ -93,9 +99,38 @@ pub(crate) enum Sent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Verdict {
     /// The expected state holds.
-    Done(Vec<ItemWarning>),
+    Done(Done),
     /// The item ends here.
     Ended(Box<Ending>),
+}
+
+/// A step that reached its state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Done {
+    /// The command that ran (`None`: the step sent none).
+    pub(crate) command: Option<String>,
+    /// What the user should know.
+    pub(crate) warnings: Vec<ItemWarning>,
+    /// The command may still be running on the site (its connection was
+    /// lost or it timed out), although the state is reached: no further
+    /// command is sent to the site.
+    pub(crate) in_flight: bool,
+}
+
+impl Done {
+    /// A done step whose command ended (or that sent none).
+    ///
+    /// # Arguments
+    ///
+    /// * `command` - What ran, if anything
+    /// * `warnings` - What the user should know
+    pub(crate) fn ended(command: Option<&str>, warnings: Vec<ItemWarning>) -> Verdict {
+        Verdict::Done(Self {
+            command: command.map(str::to_string),
+            warnings,
+            in_flight: false,
+        })
+    }
 }
 
 /// How an item ends before it is done.
@@ -205,7 +240,10 @@ impl Sent {
 /// §6.4, §9 rules 1 and 5): the state decides, never the exit code.
 ///
 /// - the expected state → done (with a warning for a complaint or a lost
-///   connection);
+///   connection; in flight after a lost one: the site's later steps
+///   stop), unless the re-read cannot confirm the step (`before ==
+///   expect`, a reset): then a lost command is `unknown` and a complaint
+///   (non-zero exit, `Error:` lines) `failed` (`wp_command_failed`);
 /// - another state after a command that ran to its end → `failed`
 ///   (`wp_command_failed` for a non-zero exit, else
 ///   `verification_failed`);
@@ -221,15 +259,19 @@ impl Sent {
 /// * `sent` - What the command did
 /// * `reread` - The plugin as the site shows it afterwards, or why it
 ///   could not be read
+/// * `before` - The state the step found (its precondition)
 /// * `expect` - The state the step must leave
 pub(crate) fn decide(
     step: usize,
     sent: Sent,
     reread: std::result::Result<Observed, SiteError>,
+    before: &Expect,
     expect: &Expect,
 ) -> Verdict {
     let observed = match reread {
-        Ok(observed) if expect.holds(&observed) => return Verdict::Done(sent.warnings()),
+        Ok(observed) if expect.holds(&observed) => {
+            return reached(step, sent, observed, before != expect);
+        }
         Ok(observed) => observed,
         Err(read) => {
             let text = format!(
@@ -260,6 +302,42 @@ pub(crate) fn decide(
         }
         _ => unknown(step, &sent, text, Some(observed)),
     }
+}
+
+/// The verdict of a command whose re-read shows the expected state.
+///
+/// # Arguments
+///
+/// * `step` - The step's index
+/// * `sent` - What the command did
+/// * `observed` - What the re-read showed
+/// * `confirms` - Whether that state shows the step ran (it differs from
+///   the step's precondition)
+fn reached(step: usize, sent: Sent, observed: Observed, confirms: bool) -> Verdict {
+    if !confirms {
+        let complained = match &sent {
+            Sent::Ran {
+                exit_code, lines, ..
+            } => *exit_code != 0 || !lines.is_empty(),
+            Sent::Lost { .. } => false,
+        };
+        let text = format!(
+            "{}; the site shows {observed}, as before the command, which cannot confirm it",
+            sent.summary()
+        );
+        if sent.in_flight() {
+            return unknown(step, &sent, text, Some(observed));
+        }
+        if complained {
+            let failure = sent.failure(step, Some(observed));
+            return ended(Outcome::Failed, Code::WpCommandFailed, text, failure);
+        }
+    }
+    Verdict::Done(Done {
+        command: Some(sent.command().to_string()),
+        in_flight: sent.in_flight(),
+        warnings: sent.warnings(),
+    })
 }
 
 /// An `unknown` verdict (`outcome_unknown`), in flight when `sent` was
@@ -382,7 +460,7 @@ pub(crate) fn boot_verdict(
             if let Some(url) = siteurl_changed {
                 warnings.push(ItemWarning::SiteUrlChanged { url });
             }
-            Verdict::Done(warnings)
+            Done::ended(Some(BOOT_CHECK), warnings)
         }
         Ok(BootCheck::Fails { exit_code, message }) => ended(
             Outcome::Failed,
@@ -461,6 +539,11 @@ pub(crate) fn guard_block(
 /// * `verdict` - A step's verdict
 pub(crate) fn in_flight_command(verdict: &Verdict) -> Option<String> {
     match verdict {
+        Verdict::Done(Done {
+            command: Some(command),
+            in_flight: true,
+            ..
+        }) => Some(format!("'{command}'")),
         Verdict::Ended(ending) if ending.in_flight => Some(
             ending
                 .failure
@@ -472,25 +555,48 @@ pub(crate) fn in_flight_command(verdict: &Verdict) -> Option<String> {
 }
 
 /// How an item ends when a command that may still be running on its site
-/// stops every later step: `blocked` (its remaining steps were not
-/// attempted) with `outcome_unknown`.
+/// stops every later step: [`stop_outcome`] (`blocked` when none of its
+/// steps ran, else `failed`) with `outcome_unknown`.
 ///
 /// # Arguments
 ///
 /// * `command` - The command still running, as [`in_flight_command`] says
-pub(crate) fn halted(command: &str) -> Ending {
+/// * `started` - Whether a step of the item ran
+pub(crate) fn halted(command: &str, started: bool) -> Ending {
+    let what = if started { "stopped" } else { "not attempted" };
     Ending::new(
-        Outcome::Blocked,
+        stop_outcome(started),
         Code::OutcomeUnknown,
         format!(
-            "not attempted: {command} may still be running on the site (its outcome is \
-             unknown), so no more commands were sent to it"
+            "{what}: {command} may still be running on the site, so no more commands were \
+             sent to it"
         ),
     )
 }
 
-/// How an item that stops before a step ends: `blocked` when none of its
-/// steps ran yet (not attempted), else `failed`.
+/// Whether `error` says a command never reached the site's shell, so
+/// nothing ran and nothing is in flight: the session refused it (no
+/// WordPress user, an invalid command), the server did not run apvm's
+/// script (no nonce line: a forced command, a `nologin` shell), or it
+/// timed out before the script started.
+///
+/// # Arguments
+///
+/// * `error` - The command's error
+pub(crate) fn not_sent(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::WpUserMissing { .. }
+            | Error::InvalidInput { .. }
+            | Error::ScriptNotRun { .. }
+            | Error::Timeout { started: false, .. }
+    )
+}
+
+/// How an item that stops before a step ends (a guard, a halt, drift, a
+/// failed read, a command not sent): `blocked` when none of its steps ran
+/// yet (not attempted), else `failed` (attempted, not complete; its
+/// [`ItemReport::steps_done`] say what changed).
 ///
 /// # Arguments
 ///
@@ -512,6 +618,8 @@ struct ItemRun {
     ending: Option<Ending>,
     /// Siblings its switch steps turned off.
     switched: Vec<Slug>,
+    /// Its command steps that ran and were verified.
+    done: Vec<StepDone>,
     /// What the user should know.
     warnings: Vec<ItemWarning>,
 }
@@ -626,7 +734,7 @@ impl<'a, 't> Executor<'a, 't> {
             if item.ending.is_none()
                 && let Some(command) = &in_flight
             {
-                item.ending = Some(halted(command));
+                item.ending = Some(halted(command, item.started));
             }
             if let Some(ending) = &item.ending {
                 ends[index] = Some(StepEnd::NotDone(ending.code));
@@ -644,7 +752,7 @@ impl<'a, 't> Executor<'a, 't> {
                 .await;
             item.started |= verdict.1;
             in_flight = in_flight.or_else(|| in_flight_command(&verdict.0));
-            ends[index] = Some(Self::record(item, step, verdict.0));
+            ends[index] = Some(Self::record(item, index, step, verdict.0));
         }
         SiteReport {
             site: self.plan.site.clone(),
@@ -687,12 +795,19 @@ impl<'a, 't> Executor<'a, 't> {
     /// # Arguments
     ///
     /// * `item` - The item's run
+    /// * `index` - The step's index
     /// * `step` - The step
     /// * `verdict` - What its verification decided
-    fn record(item: &mut ItemRun, step: &Step, verdict: Verdict) -> StepEnd {
+    fn record(item: &mut ItemRun, index: usize, step: &Step, verdict: Verdict) -> StepEnd {
         match verdict {
-            Verdict::Done(warnings) => {
-                item.warnings.extend(warnings);
+            Verdict::Done(done) => {
+                item.warnings.extend(done.warnings);
+                if let Some(command) = done.command {
+                    item.done.push(StepDone {
+                        step: index,
+                        command,
+                    });
+                }
                 if let Action::Deactivate {
                     slug,
                     cause: Cause::Switch,
@@ -741,11 +856,8 @@ impl<'a, 't> Executor<'a, 't> {
             )
         };
         let stop = |code, message| end(stop_outcome(started), code, message);
-        let blocked = |code, message| end(Outcome::Blocked, code, message);
         if let Some((code, message)) = guard_block(step, self.plan, ends) {
-            // Not attempted, whatever the item's earlier steps did: its
-            // remaining steps never ran, and none of them failed.
-            return blocked(code, message);
+            return stop(code, message);
         }
         let slug = step.action.slug();
         let observed = match self.observe(snapshot, slug).await {
@@ -772,10 +884,19 @@ impl<'a, 't> Executor<'a, 't> {
             Action::HealthCheck { .. } => {
                 // A request with every plugin loaded may change them.
                 *snapshot = None;
-                (boot_verdict(index, self.boot().await), true)
+                match self.boot().await {
+                    Err(error) if not_sent(&error) => stop(error.code(), error.to_string()),
+                    check => {
+                        let check = check.map_err(|error| SiteError::from(&error));
+                        (boot_verdict(index, check), true)
+                    }
+                }
             }
             // Only inside a removal: a lone check is blocked up front.
-            Action::Own { .. } => (Verdict::Done(vec![ItemWarning::OwnershipNotChecked]), false),
+            Action::Own { .. } => (
+                Done::ended(None, vec![ItemWarning::OwnershipNotChecked]),
+                false,
+            ),
             Action::Install { .. } => stop(Code::InvalidInput, Unavailable::Install.to_string()),
             action => match self
                 .mutate(index, step, action, snapshot, files_changed)
@@ -835,8 +956,8 @@ impl<'a, 't> Executor<'a, 't> {
                     message: output.message(),
                 }
             }
-            // Nothing ran: the session refused the command.
-            Err(error @ (Error::WpUserMissing { .. } | Error::InvalidInput { .. })) => {
+            // Nothing ran: refused, or it never reached the shell.
+            Err(error) if not_sent(&error) => {
                 return Err((error.code(), error.to_string()));
             }
             Err(error) => Sent::Lost {
@@ -847,7 +968,8 @@ impl<'a, 't> Executor<'a, 't> {
         *files_changed |= action.changes_files();
         *snapshot = None;
         let reread = self.observe(snapshot, slug).await;
-        Ok(decide(index, sent, reread, &expect))
+        let before = expect_before(action, step.verify);
+        Ok(decide(index, sent, reread, &before, &expect))
     }
 
     /// The package an install action installs.
@@ -909,12 +1031,8 @@ impl<'a, 't> Executor<'a, 't> {
     }
 
     /// The boot check (never retried: it loads every plugin).
-    async fn boot(&self) -> std::result::Result<BootCheck, SiteError> {
-        let run = self
-            .commands
-            .boot_check(self.session)
-            .await
-            .map_err(|error| SiteError::from(&error))?;
+    async fn boot(&self) -> crate::Result<BootCheck> {
+        let run = self.commands.boot_check(self.session).await?;
         Ok(parse::boot_check(
             &run.output(),
             &self.session.probe().facts.siteurl,
@@ -973,6 +1091,7 @@ fn item_report(planned: &PlanItem, run: ItemRun) -> ItemReport {
     }
     let Some(ending) = run.ending else {
         return ItemReport {
+            steps_done: run.done,
             warnings: run.warnings,
             ..ItemReport::new(planned.slug.clone(), Outcome::Done)
         };
@@ -980,6 +1099,7 @@ fn item_report(planned: &PlanItem, run: ItemRun) -> ItemReport {
     ItemReport {
         failure: ending.failure,
         switched_off: run.switched,
+        steps_done: run.done,
         warnings: run.warnings,
         ..ItemReport::ended(
             planned.slug.clone(),
