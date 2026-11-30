@@ -472,17 +472,21 @@ apvm wp list --server eu-1 --status active -j 8
 | `list [<SLUG>…]` | targets (at least one): `-s`/`--site`, `-g`/`--group`, `--server` (repeatable or comma-separated), `--all-sites`; `--project <NAME>` (not with slugs), `--status active\|active-network\|inactive\|must-use\|dropin`, `--json`, `-j`/`--jobs <N>` (default 4, 1–32) |
 
 Each site is probed, then `wp plugin list` runs with plugins skipped, then
-the shown plugins' variant markers are checked (`grep -F` as the identity):
+the shown plugins' variant markers are checked (`grep -F` as the identity,
+regular files only):
 BackWPup shows `(free)`, `(pro-de)`, `(pro-en)`, or `(pro-?)` when the
-markers do not tell. Connection failures are retried twice (1 s, 3 s). The
+markers do not tell (a check that cannot read its file is also a warning).
+Connection failures are retried twice (1 s, 3 s). The
 report is one `SITE PLUGIN STATUS VERSION NAME` table, a `✗ <site>:
-<code>: …` line per site that could not be listed, and `N of M sites
+<code>: …` line per site that could not be listed with a `diagnose:` line
+(`apvm site test <site>` for SSH, sudo and probe codes, else the run log),
+and `N of M sites
 listed; K failed. Log: <path>`; the run log is
 `~/.apvm/logs/sites/<UTC time>-list.log` (`0600`, newest 50 kept). Exit 1
 when any site could not be listed (the others are still shown), 2 for
 invalid arguments. `--json`: `{"schema": 1, "ok", "sites": [{"site", "ok",
 "attempts", "plugins": [{"name", "status", "version", "file", "title",
-"variant"}], "unnamed", "warnings"} | {…, "error": {"code", "message"}}],
+"variant", "variant_known"}], "unnamed", "warnings"} | {…, "error": {"code", "message"}}],
 "warnings", "log"}`. Full reference:
 [`references/sites.md`](../../.claude/skills/apvm-cli/references/sites.md#apvm-wp-list--plugins-on-sites).
 

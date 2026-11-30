@@ -621,9 +621,14 @@ tests use (strict host keys: record a new key with `apvm site test
    cannot be read with certainty fails the site (`wp_command_failed`),
    never shows as an empty list;
 3. the variant markers of the shown plugins that have them: one script as
-   the identity running `grep -F -q -- '<needle>' '<plugins dir>/<slug>/<marker>'`
-   per variant (BackWPup pro: `inc/Pro/License/License.php`, `https://backwpup.de/`
-   → `pro-de`, `https://backwpup.com/` → `pro-en`).
+   the identity running, per variant, `grep -F -q -- '<needle>'
+   '<plugins dir>/<slug>/<marker>'` inside a constant `sh -c` check that
+   first refuses a marker path that is not a regular file (a FIFO or device
+   never blocks the site) (BackWPup pro: `inc/Pro/License/License.php`,
+   `https://backwpup.de/` → `pro-de`, `https://backwpup.com/` → `pro-en`).
+   A check that cannot tell (the file missing, unreadable or not a regular
+   file, a refused `sudo`) never counts as "not found": the variant is
+   `pro-?` with a warning.
 
 A site whose connection fails (`ssh_unreachable`, `ssh_timeout`,
 `ssh_connection_lost`) is tried again after 1 s and 3 s; other failures
@@ -643,7 +648,7 @@ A log that cannot be written is a `warn` line; the list goes on.
 |---------|------|
 | `free` | `backwpup` (its only variant, no marker) |
 | `pro-de` / `pro-en` | `backwpup-pro` in its folder, exactly one marker found |
-| `pro-?` | neither or both markers found (both: also a warning), the marker file unreadable, or a single-file `backwpup-pro.php` |
+| `pro-?` | neither or both markers found (both: also a warning); a check that could not tell (also a warning); a single-file `backwpup-pro.php`; a `backwpup-pro/` row apvm cannot single out (another headered file in the folder) |
 | — / `null` | any plugin without apvm variants |
 
 ### Output
@@ -658,6 +663,14 @@ blog    —             —         —        no matching plugins
 2 of 3 sites listed; 1 failed. Log: /home/me/.apvm/logs/sites/2026-11-30T10-22-31Z-list.log
 ```
 
+`diagnose:` names `apvm site test <site>` for failures it reproduces
+(`ssh_*`, `sudo_*`, and the probe's codes: `owner_is_root`,
+`plugins_dir_mismatch`, `wp_cli_missing`, `not_wordpress`,
+`wp_not_installed`, `plugins_dir_not_writable`, `probe_failed`,
+`wp_user_missing`, `wp_user_invalid`); for any other code (`timeout`,
+`wp_command_failed`, …) it is `see the run log <path>` (no line without a
+log).
+
 Site text (names, titles, versions) is escaped (`\u{1b}`). Progress goes to
 stderr: a live block on a terminal, otherwise `site: started`, `site:
 probing`, `site: ssh_unreachable; trying again in 1 s (attempt 2 of 3)`,
@@ -666,7 +679,9 @@ sites, two sites on one WordPress), then `warn <site>: …` (`WP-CLI printed N
 other line(s) around the plugin list (first: …)`, `N plugin(s) have a file
 name that is not valid UTF-8 and are not shown`, `N plugin(s) with a file
 name that is not valid UTF-8 may be '<slug>'`, `the markers of several
-variants of '<slug>' match: pro-de, pro-en`).
+variants of '<slug>' match: pro-de, pro-en`, `cannot read the variant
+markers of '<slug>' (exit <N>: <first stderr line>); its variant is
+unknown`).
 
 ### `--json`
 
@@ -677,7 +692,8 @@ variants of '<slug>' match: pro-de, pro-en`).
   "sites": [
     {"site": "shop", "ok": true, "attempts": 1,
      "plugins": [{"name": "backwpup-pro", "status": "active", "version": "5.7.7",
-                  "file": "backwpup-pro/backwpup.php", "title": "BackWPup Pro", "variant": "pro-en"}],
+                  "file": "backwpup-pro/backwpup.php", "title": "BackWPup Pro", "variant": "pro-en",
+                  "variant_known": true}],
      "unnamed": 0, "warnings": []},
     {"site": "ftp", "ok": false, "attempts": 3,
      "error": {"code": "ssh_unreachable", "message": "the server cannot be reached over SSH: …"}}
@@ -688,7 +704,9 @@ variants of '<slug>' match: pro-de, pro-en`).
 ```
 
 Site text is unescaped here (JSON escapes it); `version`, `title` and
-`variant` may be `null`; `log` is `null` when no log could be written.
+`variant` may be `null`; `variant_known` is `false` for an undetermined
+variant (`pro-?`) and `null` when `variant` is; `log` is `null` when no
+log could be written.
 Refused input prints `{"schema": 1, "error": {"code", "message",
 "problems"}}` instead.
 

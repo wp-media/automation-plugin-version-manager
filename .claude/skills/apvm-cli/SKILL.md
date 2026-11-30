@@ -544,26 +544,30 @@ identity (see the probe under `apvm site`). Full reference:
 - **Variants:** BackWPup's NAME column ends with its variant: `(free)` for
   `backwpup`; `(pro-de)` / `(pro-en)` for `backwpup-pro`, told apart by
   `grep -F` of its license file on the site; `(pro-?)` when neither or
-  both match, or the plugin is not in its `backwpup-pro/` folder.
+  both match, a check cannot tell (the file missing, unreadable or not a
+  regular file, a refused sudo: also a warning), or apvm cannot single
+  the plugin out in its `backwpup-pro/` folder.
 - Per site: probe → `wp plugin list` (plugins skipped) → marker checks;
   `-j` sites at once (default 4, max 32; at most 4 per server); a site
   that cannot be reached is retried twice (after 1 s and 3 s). Progress
   goes to stderr (live on a terminal, `site: step` lines otherwise).
 - **Output:** one table `SITE  PLUGIN  STATUS  VERSION  NAME` (site text
-  escaped), then `✗ <site>: <code>: <message>` + `  diagnose: apvm site
-  test <site>` per failed site, then `N of M sites listed; K failed. Log:
-  <path>` (or `N sites listed. Log: …`). Site warnings (PHP notices around
-  the list, unnamed plugins, both markers matching) are `warn <site>: …`
+  escaped), then `✗ <site>: <code>: <message>` per failed site + `  diagnose:
+  apvm site test <site>` (`ssh_*`, `sudo_*`, probe codes) or `  diagnose:
+  see the run log <path>` (other codes), then `N of M sites listed; K
+  failed. Log: <path>` (or `N sites listed. Log: …`). Site warnings (PHP
+  notices around the list, unnamed plugins, both markers matching, `cannot
+  read the variant markers of '<slug>' (exit N: …)`) are `warn <site>: …`
   lines on stderr.
 - **Exit:** 0 when every site was listed; **1 when any site could not be
   listed** (the others are still shown), with `Error: site '<id>' could
   not be listed (<code>)` or `Error: N of M sites could not be listed`.
 - `--json`: `{"schema": 1, "ok", "sites": [{"site", "ok": true,
   "attempts", "plugins": [{"name", "status", "version", "file", "title",
-  "variant"}], "unnamed", "warnings"} | {"site", "ok": false, "attempts",
-  "error": {"code", "message"}}], "warnings", "log"}` — `variant` is the
-  name, `pro-?` when undetermined (ends in `?`), `null` for plugins
-  without variants.
+  "variant", "variant_known"}], "unnamed", "warnings"} | {"site", "ok":
+  false, "attempts", "error": {"code", "message"}}], "warnings", "log"}` —
+  `variant` is the name, `pro-?` when undetermined (ends in `?`,
+  `variant_known: false`), `null` (both) for plugins without variants.
 
 ```sh
 apvm wp list -s shop                         # every plugin on one site
@@ -707,7 +711,7 @@ Required for private repos and PR builds. Recommended for public repos
 | `✗ sudo_password_required` / `sudo_not_allowed` / `sudo_requiretty` | The login user cannot run WP-CLI as the site's identity without a password; the message names the sudoers line to add (`deploy ALL=(www-data : www-data) NOPASSWD: ALL`). |
 | `Error: <kind> '<id>' was not added: its test failed (<code>)…` | `server add`/`site add` tested the record, the test failed, and it was not saved (answered no, or stdin is not a terminal). Fix the problem, or pass `--no-test`. |
 | `Error: N of M sites failed the test` / `site '<id>' failed its test (<code>)` | `site test` (or `server test`) printed every result; at least one failed. Exit 1. With `--json` the report has `"ok": false`. |
-| `Error: N of M sites could not be listed` / `site '<id>' could not be listed (<code>)` | `apvm wp list` showed every site it could list and a `✗ <site>: <code>: …` line for each one it could not. Exit 1. Run `apvm site test <site>` for the diagnosis and remedies. |
+| `Error: N of M sites could not be listed` / `site '<id>' could not be listed (<code>)` | `apvm wp list` showed every site it could list and a `✗ <site>: <code>: …` line for each one it could not, with its `diagnose:` line (`apvm site test <site>` for SSH, sudo and probe codes, which prints remedies; otherwise the run log). Exit 1. |
 | `Error: invalid server '<id>':` + one `--flag: …` line per problem | The listed flag values break a rule (see [references/sites.md](references/sites.md)); nothing was written. |
 | `Error: <path>: invalid inventory:` + `servers[N].…` lines | The inventory file was edited by hand into an invalid state. apvm never rewrites it: fix the listed fields (or point `APVM_INVENTORY` elsewhere). |
 | `… is read-only: upgrade apvm to change it`                      | The inventory was written by a newer apvm. Reads work; run `apvm update` to edit it. |
