@@ -657,7 +657,7 @@ fn unavailable_items_are_blocked_without_steps_and_stay_so_when_bound() {
         ownership_req(named(&["a"]), true),
         PlanOptions::default(),
         &hints(),
-        &[input.clone()],
+        std::slice::from_ref(&input),
     )
     .unwrap()
     .block_unavailable();
@@ -672,7 +672,7 @@ fn unavailable_items_are_blocked_without_steps_and_stay_so_when_bound() {
         uninstall_req(named(&["a"])),
         PlanOptions::default(),
         &hints(),
-        &[input.clone()],
+        std::slice::from_ref(&input),
     )
     .unwrap()
     .block_unavailable();
@@ -2793,7 +2793,7 @@ fn plan_until_complete(request: &OperationRequest, truth: &Truth) -> (BatchPlan<
             request.clone(),
             PlanOptions::default(),
             &hints(),
-            &[input.clone()],
+            std::slice::from_ref(&input),
         )
         .unwrap();
         if batch.is_complete() {
