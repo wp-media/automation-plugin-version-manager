@@ -82,8 +82,9 @@ const STAGING_RANDOM_CHARS: usize = 10;
 ///   sweep's. A quarantine is never removed whole: one that is not empty
 ///   stays, with a message.
 ///
-/// An entry that vanished is skipped; another account's is left alone. Any
-/// failure: exit 1 (a warning). Parameters:
+/// An entry or old quarantine that vanished (such as one an overlapping
+/// sweep removed) is skipped silently; another account's is left alone.
+/// Any failure: exit 1 (a warning). Parameters:
 /// the identity's uid, `remote_tmp_dir`, the action. The text is constant
 /// (no `'`); data reach it only as positional parameters (§10).
 const GUARD: &str = r#"'u=$1 t=$2 a=$3
@@ -114,6 +115,9 @@ mine() {
     *) return 1 ;;
   esac
   [ "$3" = "$u" ]
+}
+gone() {
+  ! [ -e "$1" ] && ! [ -h "$1" ]
 }
 shared() {
   case $1 in
@@ -196,11 +200,14 @@ case $a in
     done
     for z in $o; do
       mine "$z" || continue
-      c=$(find "$z/" -mindepth 1 -maxdepth 1) || { r=1; continue; }
+      c=$(find "$z/" -mindepth 1 -maxdepth 1 2>/dev/null) || {
+        gone "$z" || { printf "apvm: cannot list %s\n" "$z" >&2; r=1; }
+        continue
+      }
       for d in $c; do
         reap "$d"
       done
-      rmdir -- "$z" 2>/dev/null || { printf "apvm: left %s\n" "$z" >&2; r=1; }
+      rmdir -- "$z" 2>/dev/null || gone "$z" || { printf "apvm: left %s\n" "$z" >&2; r=1; }
     done
     rmdir -- "$q" 2>/dev/null || { printf "apvm: left %s\n" "$q" >&2; r=1; }
     exit "$r" ;;
@@ -1483,5 +1490,74 @@ mod guard_tests {
         assert_eq!(out.status.code(), Some(1), "{out:?}");
         assert!(String::from_utf8_lossy(&out.stderr).contains("apvm: cannot move "));
         assert_eq!(names(&tmp), ["apvm.STUCKSTU01"]);
+    }
+
+    #[test]
+    fn old_quarantines_another_sweep_removed_are_no_failure() {
+        // Each shim stands for an overlapping sweep in the same `tmp` that
+        // removes the old quarantine `apvm-q.OLDQUARAN1` at one point of
+        // this one: before its children are listed (`find` fails), or
+        // after (`rmdir` fails). Neither is reported as left.
+        let removed_before = "find() { case \"$1\" in */apvm-q.OLDQ*/) command rmdir \"${1%/}\" ;; esac; \
+             command find \"$@\"; }";
+        let removed_after = "find() { command find \"$@\" || return; \
+             case \"$1\" in */apvm-q.OLDQ*/) command rmdir \"${1%/}\" ;; esac; }";
+        for shim in [removed_before, removed_after] {
+            let (_root, tmp) = with_old(&[]);
+            let old = tmp.join("apvm-q.OLDQUARAN1");
+            std::fs::create_dir(&old).unwrap();
+            age(&old);
+            let out = sweep_with(&tmp, shim);
+            assert!(out.status.success(), "{shim}: {out:?}");
+            assert!(out.stderr.is_empty(), "{shim}: {out:?}");
+            assert!(names(&tmp).is_empty(), "{shim}: {:?}", names(&tmp));
+        }
+        // One that is still there when `find` fails stays a failure.
+        let (_root, tmp) = with_old(&[]);
+        let old = tmp.join("apvm-q.OLDQUARAN1");
+        std::fs::create_dir(&old).unwrap();
+        age(&old);
+        let broken =
+            "find() { case \"$1\" in */apvm-q.OLDQ*/) return 1 ;; esac; command find \"$@\"; }";
+        let out = sweep_with(&tmp, broken);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(&format!("apvm: cannot list {}", text(&old))),
+            "{stderr}"
+        );
+        assert_eq!(quarantines(&tmp), ["apvm-q.OLDQUARAN1"]);
+    }
+
+    #[test]
+    fn a_name_taken_again_by_an_empty_dir_is_never_replaced() {
+        // Another account's entry was moved in, then the name is taken by
+        // an empty directory, which `rename(2)` (GNU or busybox `mv -T`)
+        // would silently replace. Where `mv` has no `-T` (BSD), `mv -T` is
+        // emulated as the bare `rename(2)` GNU makes, so the test proves
+        // the existence check before the move back on every platform.
+        let (_root, tmp) = with_old(&["apvm.SWAPPED001"]);
+        let name = text(&tmp).to_string() + "/apvm.SWAPPED001";
+        let rename = if mv_has_t() {
+            "command mv \"$@\""
+        } else {
+            "shift 2; perl -e 'rename($ARGV[0], $ARGV[1]) or exit 1' -- \"$@\""
+        };
+        let shims = format!(
+            "{}\nmv() {{ if [ \"$1\" = -T ]; then {rename}; return; fi; command mv \"$@\" || return; \
+             case \"$*\" in *SWAPPED*apvm-q.*) mkdir '{name}' ;; esac; }}",
+            foreign_ls("*/apvm-q.*/[0-9]*"),
+        );
+        let out = sweep_with(&tmp, &shims);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(&format!("apvm: left {name} in ")),
+            "{stderr}"
+        );
+        assert!(names(Path::new(&name)).is_empty(), "the new dir is kept");
+        let kept = quarantines(&tmp);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(names(&tmp.join(&kept[0])), ["1"], "the moved entry stays");
     }
 }
