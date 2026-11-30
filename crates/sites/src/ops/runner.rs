@@ -237,29 +237,7 @@ impl Runner {
         reporter.report(&SiteEvent::SiteStarted {
             site: site.id.clone(),
         });
-        let mut attempt = 1;
-        let outcome = loop {
-            let outcome = work(site).await;
-            let retry = match &outcome {
-                Err(error) => self
-                    .retries
-                    .delay_after(attempt, error.code())
-                    .map(|delay| (error.code(), delay)),
-                Ok(_) => None,
-            };
-            let Some((code, delay)) = retry else {
-                break outcome;
-            };
-            attempt += 1;
-            reporter.report(&SiteEvent::SiteRetrying {
-                site: site.id.clone(),
-                code,
-                attempt,
-                attempts: self.retries.attempts(),
-                delay,
-            });
-            tokio::time::sleep(delay).await;
-        };
+        let (attempt, outcome) = retrying(self.retries, reporter, &site.id, || work(site)).await;
         reporter.report(&SiteEvent::SiteFinished {
             site: site.id.clone(),
             outcome: SiteOutcome::of(&outcome),
@@ -269,6 +247,54 @@ impl Runner {
             attempts: attempt,
             outcome,
         }
+    }
+}
+
+/// Run `work` until it succeeds or [`Retries::delay_after`] says stop,
+/// reporting each retry ([`SiteEvent::SiteRetrying`]). Only for work that
+/// changes nothing (reads, plan §6.1 item 8).
+///
+/// # Arguments
+///
+/// * `retries` - When it is tried again
+/// * `reporter` - Receives the retry events
+/// * `site` - The site id, for the events
+/// * `work` - One attempt
+///
+/// # Returns
+///
+/// The attempts made, and the last attempt's result.
+pub(crate) async fn retrying<T, W, F>(
+    retries: Retries,
+    reporter: &dyn SiteReporter,
+    site: &str,
+    mut work: W,
+) -> (u32, Result<T>)
+where
+    W: FnMut() -> F,
+    F: Future<Output = Result<T>>,
+{
+    let mut attempt = 1;
+    loop {
+        let outcome = work().await;
+        let retry = match &outcome {
+            Err(error) => retries
+                .delay_after(attempt, error.code())
+                .map(|delay| (error.code(), delay)),
+            Ok(_) => None,
+        };
+        let Some((code, delay)) = retry else {
+            return (attempt, outcome);
+        };
+        attempt += 1;
+        reporter.report(&SiteEvent::SiteRetrying {
+            site: site.to_string(),
+            code,
+            attempt,
+            attempts: retries.attempts(),
+            delay,
+        });
+        tokio::time::sleep(delay).await;
     }
 }
 

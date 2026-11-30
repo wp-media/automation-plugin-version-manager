@@ -309,6 +309,142 @@ async fn a_dry_run_shows_what_this_build_cannot_run_as_blocked() {
     assert_eq!(one.ops(), before);
 }
 
+/// Every event of a run.
+#[derive(Default)]
+struct Events(std::sync::Mutex<Vec<SiteEvent>>);
+
+impl SiteReporter for Events {
+    fn report(&self, event: &SiteEvent) {
+        self.0.lock().unwrap().push(event.clone());
+    }
+}
+
+impl Events {
+    /// The commands reported, in order.
+    fn commands(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                SiteEvent::Command { command, .. } => Some(command.command.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The retries reported: `(code, attempt)`.
+    fn retries(&self) -> Vec<(Code, u32)> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                SiteEvent::SiteRetrying { code, attempt, .. } => Some((*code, *attempt)),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn every_preflight_command_is_reported_probe_and_pending_reads_included() {
+    let probe_steps = happy(&Host::deploy()).len();
+    for (rows, read) in [
+        ([("akismet", "inactive")], "wp plugin get akismet"),
+        ([("akismet", "must-use")], "wp eval REGULAR_PLUGINS"),
+    ] {
+        let one = Arc::new(FakeSite::new(&rows, probes(1)));
+        let sites = manager(&[("one", &one)]);
+        let events = Events::default();
+        sites
+            .plan(
+                activate(&["akismet"]),
+                PlanOptions::default(),
+                &all(),
+                &events,
+            )
+            .await
+            .unwrap();
+        let mut want = vec!["probe".to_string(); probe_steps];
+        want.extend(["wp plugin list".to_string(), read.to_string()]);
+        assert_eq!(events.commands(), want);
+    }
+    // A probe that cannot connect is reported with its exit.
+    let two = Arc::new(FakeSite::new(&[], Vec::new()));
+    two.with(|state| {
+        state.probes.push_back(Reply::status(
+            255,
+            "",
+            "ssh: connect to host x port 22: Connection refused\r\n",
+        ))
+    });
+    let sites = manager(&[("two", &two)]);
+    let events = Events::default();
+    let batch = sites
+        .plan(
+            activate(&["akismet"]),
+            PlanOptions::default(),
+            &all(),
+            &events,
+        )
+        .await
+        .unwrap();
+    assert_eq!(batch.failed().len(), 1);
+    let exits: Vec<crate::remote::Exit> = events
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|event| match event {
+            SiteEvent::Command { command, .. } => Some(command.exit),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(exits, [crate::remote::Exit::TransportFailed]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn pending_reads_are_tried_again_after_a_lost_connection() {
+    for (rows, op) in [
+        ([("akismet", "inactive")], "requires akismet"),
+        ([("akismet", "must-use")], "regular"),
+    ] {
+        let one = Arc::new(FakeSite::new(&rows, probes(1)));
+        one.with(|state| state.pending_lost = 1);
+        let sites = manager(&[("one", &one)]).with_read_retries(Retries::READS);
+        let events = Events::default();
+        let batch = sites
+            .plan(
+                activate(&["akismet"]),
+                PlanOptions::default(),
+                &all(),
+                &events,
+            )
+            .await
+            .unwrap();
+        assert!(batch.failed().is_empty(), "{:?}", batch.failed());
+        assert!(batch.is_complete());
+        assert_eq!(one.ops(), ["list", op, op]);
+        assert_eq!(events.retries(), [(Code::SshConnectionLost, 2)]);
+    }
+    // Never more than the retries allow: then the site fails.
+    let one = Arc::new(FakeSite::new(&[("akismet", "inactive")], probes(1)));
+    one.with(|state| state.pending_lost = 3);
+    let sites = manager(&[("one", &one)]).with_read_retries(Retries::READS);
+    let batch = sites
+        .plan(
+            activate(&["akismet"]),
+            PlanOptions::default(),
+            &all(),
+            &NullReporter,
+        )
+        .await
+        .unwrap();
+    assert_eq!(batch.failed()[0].error.code, Code::SshConnectionLost);
+    assert_eq!(one.ops().len(), 1 + 3, "{:?}", one.ops());
+}
+
 #[tokio::test]
 async fn bad_targets_and_requests_are_errors() {
     let one = Arc::new(FakeSite::new(&[], Vec::new()));

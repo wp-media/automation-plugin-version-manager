@@ -26,13 +26,14 @@ use crate::error::{Code, Result};
 use crate::hints::PluginHints;
 use crate::inventory::{Inventory, ResolvedServer, ResolvedSite, Targets};
 use crate::ops::apply::Executor;
+use crate::ops::events::SiteCommands;
 use crate::ops::model::{OperationRequest, PlanFacts, PlanOptions, SiteInput, SitePlan};
 use crate::ops::plan::{BatchPlan, Bound, PlannedSource, Unbound, plan};
 use crate::ops::report::{ItemReport, Report, SiteError, SiteFailure, SiteReport};
 use crate::ops::runner::{DEFAULT_JOBS, Retries, Runner, fan_out};
 use crate::progress::{SiteEvent, SiteReporter};
 use crate::remote::{SshOptions, SshTransport, Transport};
-use crate::session::{Session, SitePlugins, TargetOp};
+use crate::session::{Read, Session, SitePlugins, TargetOp};
 use crate::wp::Slug;
 use crate::wp::parse;
 
@@ -172,6 +173,17 @@ impl SiteManager {
             jobs,
             read_retries: Retries::NONE,
         }
+    }
+
+    /// The same manager, its reads tried again as `retries` says (tests).
+    ///
+    /// # Arguments
+    ///
+    /// * `retries` - When reads are tried again
+    #[cfg(test)]
+    pub(crate) fn with_read_retries(mut self, retries: Retries) -> Self {
+        self.read_retries = retries;
+        self
     }
 
     /// The inventory.
@@ -376,7 +388,7 @@ impl SiteManager {
             // the future general enough for it to be `Send` (as the runner).
             let mut reads = Vec::with_capacity(open.len());
             for (site, planned) in open.iter_mut().zip(batch.sites()) {
-                reads.push(site.read_pending(planned, reporter));
+                reads.push(site.read_pending(planned, reporter, self.read_retries));
             }
             let results = fan_out(reads, self.jobs).await;
             let mut index = 0;
@@ -484,10 +496,11 @@ async fn preflight<'t>(
     reporter: &dyn SiteReporter,
 ) -> Result<(Session<'t>, SitePlugins)> {
     let transport = transport.ok_or_else(no_transport)?;
+    let commands = SiteCommands::new(reporter, site.id.clone());
     step(reporter, site, "probing");
-    let session = Session::open(transport, site).await?;
+    let session = commands.open(transport, site).await?;
     step(reporter, site, "reading plugins");
-    let plugins = session.plugin_list().await?;
+    let plugins = commands.read(&session, Read::List).await?;
     Ok((session, plugins))
 }
 
@@ -541,12 +554,14 @@ impl<'t> OpenSite<'t> {
 
     /// Read what `planned` still needs into the input: `REGULAR_PLUGINS`
     /// first (it may resolve plugins the `Requires Plugins` reads name),
-    /// then each `Requires Plugins`.
+    /// then each `Requires Plugins`; each read tried again on a connection
+    /// failure and reported ([`SiteCommands`]).
     ///
     /// # Arguments
     ///
     /// * `planned` - The site's last plan
     /// * `reporter` - Receives the events
+    /// * `retries` - When a read is tried again ([`Retries::READS`])
     ///
     /// # Errors
     ///
@@ -555,8 +570,10 @@ impl<'t> OpenSite<'t> {
         &mut self,
         planned: &SitePlan,
         reporter: &dyn SiteReporter,
+        retries: Retries,
     ) -> std::result::Result<(), SiteFailure> {
         let site = self.input.site.clone();
+        let commands = SiteCommands::new(reporter, site.clone());
         let fail = |error: SiteError| SiteFailure::new(site.clone(), error);
         let pending = &planned.pending_reads;
         if pending.regular && self.regular.is_none() {
@@ -564,16 +581,19 @@ impl<'t> OpenSite<'t> {
                 site: site.clone(),
                 step: "reading regular plugins".into(),
             });
-            let regular = self
-                .session
-                .regular_plugins()
+            let session = &self.session;
+            let regular = commands
+                .retrying(retries, || commands.read(session, Read::Regular))
                 .await
                 .map_err(|error| fail(SiteError::from(&error)))?;
             self.input.regular = Some(regular.list().clone());
             self.regular = Some(regular);
         }
         for slug in &pending.requires {
-            let requires = self.requires(slug).await.map_err(fail)?;
+            let requires = self
+                .requires(slug, &commands, retries)
+                .await
+                .map_err(fail)?;
             self.input.requires.insert(slug.clone(), requires);
         }
         Ok(())
@@ -584,11 +604,18 @@ impl<'t> OpenSite<'t> {
     /// # Arguments
     ///
     /// * `slug` - An installed plugin the plan activates or deactivates
+    /// * `commands` - Runs and reports the read
+    /// * `retries` - When the read is tried again
     ///
     /// # Errors
     ///
     /// Why it could not be read.
-    async fn requires(&self, slug: &Slug) -> std::result::Result<Vec<Slug>, SiteError> {
+    async fn requires(
+        &self,
+        slug: &Slug,
+        commands: &SiteCommands<'_>,
+        retries: Retries,
+    ) -> std::result::Result<Vec<Slug>, SiteError> {
         let target = self
             .plugins
             .resolve(slug)
@@ -597,9 +624,10 @@ impl<'t> OpenSite<'t> {
                 code: Code::Undetermined,
                 message: format!("'{slug}' cannot be named to read its Requires Plugins"),
             })?;
-        let run = self
-            .session
-            .run_on(&target, TargetOp::RequiresPlugins)
+        let run = commands
+            .retrying(retries, || {
+                commands.run_on(&self.session, &target, TargetOp::RequiresPlugins)
+            })
             .await
             .map_err(|error| SiteError::from(&error))?;
         let resolved = self
@@ -654,7 +682,9 @@ async fn apply_site(
 ) -> Result<SiteReport> {
     let (transport, plan) = transport.zip(plan).ok_or_else(no_transport)?;
     step(reporter, site, "probing");
-    let session = Session::open(transport, site).await?;
+    let session = SiteCommands::new(reporter, site.id.clone())
+        .open(transport, site)
+        .await?;
     Ok(Executor::new(&session, plan, sources, reporter, retries)
         .run()
         .await)
