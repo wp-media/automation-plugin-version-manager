@@ -300,7 +300,9 @@ pub(crate) const MARKER_ABSENT: i32 = 3;
 ///   mid-check; it costs at most that site's timeout.
 /// - grep's "no match" (1) becomes [`MARKER_ABSENT`], so a refused `sudo`
 ///   (1), a missing `sh` or `grep` (126, 127) or an unreadable file (2)
-///   is never read as "absent" (audit F2).
+///   is never read as "absent" (audit F2). A missing file is 2 as well:
+///   hints keep a slug's markers in one file, so its absence means the
+///   plugin is not a layout apvm knows, and the variant is unknown.
 const MARKER_CHECK: &str = r#"'if [ -e "$2" ] && [ ! -f "$2" ]; then
   echo "not a regular file" >&2
   exit 2
