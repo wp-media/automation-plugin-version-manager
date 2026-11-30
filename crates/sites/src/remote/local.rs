@@ -677,12 +677,8 @@ mod tests {
     ///
     /// * `path` - The upload's file
     fn upload_from(path: &Path) -> Request {
-        let script = UploadScript::tee(
-            crate::remote::Nonce::random(),
-            &Identity::Login,
-            "/tmp/apvm.x/package-1.zip",
-        )
-        .unwrap();
+        let zip = crate::remote::StagedZip::new("/tmp", "apvm.0123456789", 1).unwrap();
+        let script = UploadScript::tee(crate::remote::Nonce::random(), &Identity::Login, &zip);
         Request::upload(script, Payload::File(path.into()), Duration::from_secs(5))
     }
 
@@ -827,7 +823,7 @@ mod tests {
 
         use super::super::super::quote::Word;
         use super::super::super::statement::{Body, Statement};
-        use super::super::super::tests::{safe_tempdir, text};
+        use super::super::super::tests::{safe_tempdir, staged_in};
         use super::super::*;
         use crate::remote::capture::PayloadError;
         use crate::remote::{Identity, Nonce, Script, UploadScript};
@@ -1053,9 +1049,8 @@ mod tests {
                 Payload::File(source),
             ];
             for (index, payload) in payloads.into_iter().enumerate() {
-                let file = dir.path().join(format!("package-{index}.zip"));
-                let upload =
-                    UploadScript::tee(Nonce::random(), &Identity::Login, text(&file)).unwrap();
+                let (zip, file) = staged_in(dir.path(), u32::try_from(index + 1).unwrap());
+                let upload = UploadScript::tee(Nonce::random(), &Identity::Login, &zip);
                 let request = Request::upload(upload, payload, LONG);
                 let done = LocalShell::new("sh").execute(&request).await.unwrap();
                 assert_eq!(done.exit(), Exit::Status(0), "{:?}", done.stderr());
@@ -1070,12 +1065,8 @@ mod tests {
         async fn a_child_that_stops_reading_leaves_stdin_unwritten() {
             // Far more than a pipe holds: the write fails (EPIPE) once the
             // child is gone, and that is no error.
-            let upload = UploadScript::tee(
-                Nonce::random(),
-                &Identity::Login,
-                "/tmp/apvm.x/package-1.zip",
-            )
-            .unwrap();
+            let zip = crate::remote::StagedZip::new("/tmp", "apvm.0123456789", 1).unwrap();
+            let upload = UploadScript::tee(Nonce::random(), &Identity::Login, &zip);
             let request = Request::upload(upload, Payload::from(vec![0; 4 << 20]), LONG);
             let done = behind("exit 7", &request).await;
             assert_eq!(done.exit(), Exit::Status(7));

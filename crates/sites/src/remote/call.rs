@@ -16,6 +16,7 @@ use std::time::Duration;
 use super::capture::{PayloadError, after_nonce_line};
 use super::classify::classify;
 use super::script::{Nonce, Script};
+use super::steps::{StepOutput, Steps, StepsError, split};
 use super::transport::{Execution, Exit, Request, Transport};
 use crate::error::{Error, Result};
 use crate::problem::printable;
@@ -40,6 +41,34 @@ pub(crate) async fn call(
     let request = Request::script(script, timeout);
     let execution = transport.execute(&request).await?;
     finished(execution, timeout)
+}
+
+/// Run `steps` through `transport` ([`call`]) and split their outputs.
+///
+/// # Arguments
+///
+/// * `transport` - Where they run
+/// * `steps` - The statements
+/// * `timeout` - How long the call may run
+///
+/// # Returns
+///
+/// Each statement's output, or why the output cannot be split (the script
+/// stopped early, or its output is malformed).
+///
+/// # Errors
+///
+/// [`call`]'s errors (transport failures).
+pub(crate) async fn call_steps(
+    transport: &dyn Transport,
+    steps: Steps,
+    timeout: Duration,
+) -> Result<std::result::Result<Vec<StepOutput>, StepsError>> {
+    let nonce = Nonce::random();
+    let count = steps.len();
+    let script = Script::steps(nonce.clone(), &steps);
+    let execution = call(transport, script, timeout).await?;
+    Ok(split(&execution, &nonce, count))
 }
 
 /// `execution` when its script ran to its end, else the error that says

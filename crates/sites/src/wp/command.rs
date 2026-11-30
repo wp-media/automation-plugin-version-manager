@@ -14,19 +14,12 @@
 
 use super::snippets::{REGULAR_PLUGINS, SITE_FACTS};
 use super::state::{PluginStatus, Resolved};
-use crate::allowlist;
-use crate::error::{Error, Result};
-use crate::problem::Problem;
-use crate::remote::{FileMode, WpCli};
+use crate::error::Result;
+use crate::remote::{FileMode, StagedZip, WpCli};
 
 /// `wp plugin list`'s fields for every read (plan §6.4): exactly what the
 /// parser accepts.
 const LIST_FIELDS_ARG: &str = "--fields=name,status,version,file,title";
-/// What a staging directory's name starts with (plan §6.6: `mktemp -d
-/// <tmp>/apvm.XXXXXXXXXX`).
-const STAGING_PREFIX: &str = "apvm.";
-/// The random characters `mktemp` puts after [`STAGING_PREFIX`].
-const STAGING_RANDOM_CHARS: usize = 10;
 
 /// Where an activation applies (plan §6.3: `--network` is derived from the
 /// observed status, never asked for blindly).
@@ -412,94 +405,6 @@ fn push_scope(args: &mut Vec<String>, scope: ActivationScope) {
     }
 }
 
-/// A plugin zip uploaded to a site's staging directory (plan §6.6):
-/// `<remote_tmp_dir>/apvm.XXXXXXXXXX/package-<n>.zip`, built from those
-/// parts, so the directory is always a direct child of the site's
-/// `remote_tmp_dir` matching `^<remote_tmp_dir>/apvm\.[A-Za-z0-9]{10}$`:
-/// the only shape §6.6 lets cleanup remove. The fixed shape keeps user file
-/// names out of remote commands, and the absolute path ending in `.zip`
-/// makes WP-CLI install that file, never a wordpress.org plugin of that
-/// name. P8.1 creates the directory, checks that `mktemp` printed
-/// `<remote_tmp_dir>/<name>`, and uploads to [`StagedZip::path`] (an
-/// [`UploadScript`](crate::remote::UploadScript) value: it holds only
-/// `[A-Za-z0-9._/+-]`).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct StagedZip {
-    /// `<remote_tmp_dir>/<name>`.
-    dir: String,
-    /// `<dir>/package-<index>.zip`.
-    path: String,
-    /// The package number, from 1.
-    index: u32,
-}
-
-impl StagedZip {
-    /// The `index`-th package of the staging directory `name` in
-    /// `remote_tmp_dir`.
-    ///
-    /// # Arguments
-    ///
-    /// * `remote_tmp_dir` - The site's `remote_tmp_dir` (default `/tmp`):
-    ///   absolute, canonical, `[A-Za-z0-9._/+-]` only
-    /// * `name` - The directory's name `mktemp -d
-    ///   <remote_tmp_dir>/apvm.XXXXXXXXXX` created: `apvm.` and 10 letters
-    ///   or digits
-    /// * `index` - The package number, from 1
-    ///
-    /// # Errors
-    ///
-    /// [`Error::InvalidInput`] naming the part that breaks its rule
-    /// (`remote_tmp_dir`, `name`, `index`, or the joined `path`).
-    pub fn new(remote_tmp_dir: &str, name: &str, index: u32) -> Result<Self> {
-        let invalid = |location: &str, reason: String| Error::InvalidInput {
-            subject: "staged package".to_string(),
-            problems: vec![Problem::new(location, reason)],
-        };
-        allowlist::remote_tmp_dir(remote_tmp_dir)
-            .map_err(|reason| invalid("remote_tmp_dir", reason))?;
-        if !is_staging_name(name) {
-            return Err(invalid(
-                "name",
-                format!("must be '{STAGING_PREFIX}' and {STAGING_RANDOM_CHARS} letters or digits"),
-            ));
-        }
-        if index == 0 {
-            return Err(invalid("index", "must be at least 1".to_string()));
-        }
-        let dir = format!("{remote_tmp_dir}/{name}");
-        let path = format!("{dir}/package-{index}.zip");
-        allowlist::remote_tmp_dir(&path).map_err(|reason| invalid("path", reason))?;
-        Ok(Self { dir, path, index })
-    }
-
-    /// The zip's absolute path.
-    pub fn path(&self) -> &str {
-        &self.path
-    }
-
-    /// The staging directory, `<remote_tmp_dir>/apvm.XXXXXXXXXX`.
-    pub fn dir(&self) -> &str {
-        &self.dir
-    }
-
-    /// The package number, from 1.
-    pub fn index(&self) -> u32 {
-        self.index
-    }
-}
-
-/// Whether `name` is a staging directory name: `apvm.` and 10 ASCII letters
-/// or digits (`mktemp`'s `X`s).
-///
-/// # Arguments
-///
-/// * `name` - The directory's last component
-fn is_staging_name(name: &str) -> bool {
-    name.strip_prefix(STAGING_PREFIX).is_some_and(|random| {
-        random.len() == STAGING_RANDOM_CHARS && random.bytes().all(|b| b.is_ascii_alphanumeric())
-    })
-}
-
 /// One site's hermetic WP-CLI base (plan §6.1 item 5): its `wp_cli`, the
 /// plugins directory's mode (for the umask `--exec`), its path, and
 /// optionally its URL and `--allow-root`, with no command yet. It wraps a
@@ -519,7 +424,8 @@ impl WpSite {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidInput`] listing every value that breaks its rule.
+    /// [`Error::InvalidInput`](crate::Error::InvalidInput) listing every
+    /// value that breaks its rule.
     pub fn new(wp_cli: &[String], plugins_dir_mode: FileMode, path: &str) -> Result<Self> {
         WpCli::new(wp_cli, plugins_dir_mode, path).map(Self)
     }
@@ -532,7 +438,8 @@ impl WpSite {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidInput`] when `url` breaks the rule.
+    /// [`Error::InvalidInput`](crate::Error::InvalidInput) when `url`
+    /// breaks the rule.
     #[must_use = "the builder returns the changed base"]
     pub fn url(self, url: &str) -> Result<Self> {
         self.0.url(url).map(Self)
@@ -571,9 +478,10 @@ impl WpSite {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidInput`] if [`WpCli::arg`] refused an argument. That
-    /// cannot happen for the commands of this module (a test runs every
-    /// one through it); the error is returned rather than assumed away.
+    /// [`Error::InvalidInput`](crate::Error::InvalidInput) if
+    /// [`WpCli::arg`] refused an argument. That cannot happen for the
+    /// commands of this module (a test runs every one through it); the
+    /// error is returned rather than assumed away.
     pub fn command(&self, command: &WpCommand) -> Result<WpCli> {
         self.wp_cli().args(command.args())
     }
@@ -582,6 +490,7 @@ impl WpSite {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::allowlist;
     use crate::error::Code;
     use crate::remote::{Identity, Nonce, Script};
     use crate::wp::{PluginList, PluginRow, PluginStatus, Slug};
