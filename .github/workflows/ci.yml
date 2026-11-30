@@ -288,7 +288,7 @@ jobs:
   # The QA mirror (plan P13.3): a Docker copy of the shared QA site, checked
   # against the committed baseline (qa/facts.txt), never against QA itself, so
   # QA moving on never turns CI red. The helper plugin is left out (no
-  # BACKWPUP_HELPER_REPO here; facts.ignore's if-absent lines cover it).
+  # APVM_E2E_BACKWPUP_HELPER_REPO here; facts.ignore's if-absent lines cover it).
   # Estimate (not measured): image build 4-6 min, cargo build 3-5 min, checks
   # about 1 min.
   e2e-qa-mirror:
