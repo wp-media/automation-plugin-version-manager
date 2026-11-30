@@ -166,7 +166,7 @@ Three workers implemented the phases in parallel; two fresh auditors per phase, 
 | Zip limits | The entry count comes from the end record, before the zip crate parses entries (1 M entries took 663 MB before; now refused in 71 ms) (§6.10) |
 | Headers | `Network: 0` falls back to `Site Wide Only`, as in WordPress (0 differences on 40 002 random headers against WordPress's own regexes under PHP); one-pass parsing (a 99 000-file zip took 12 s). Names stored as UTF-8 without the UTF-8 flag (macOS `zip`/`ditto`) are decoded as libzip does |
 | Core hints | One helper feeds both `plugin_hints` and `project_for_slug`, so they cannot drift apart. Every value re-checked against all 43 cached artifacts (§3.1) |
-| Later phases | Obligations noted in P2.1, P2.4, P8.1, P8.5 and P10.1 |
+| Later phases | Obligations noted in P2.1, P2.4, P8.1 (met), P8.5 and P10.1 |
 
 ### Revision 9 (P1.2–P1.5 implementation, 2026-10-12)
 
@@ -192,7 +192,7 @@ Three workers implemented the phases in parallel; two fresh auditors per phase, 
 | `url` | User info is refused without being echoed (the old message showed the password). IPv6 hosts must parse as IPv6. DNS labels are 1–63 characters, with no leading or trailing `-`. A host of digits and dots must be an IPv4 address. No `.` or `..` path segment |
 | Parsing | `null` also reads as unset for `defaults`, `ssh` and the lists. `ownership` is read from a string only. `version` is read from a JSON object only, so a positional `[2]` is invalid, not "newer". An unsupported newer document keeps its problems (`Error::problems`). A generic walk finds records written as arrays |
 | Hints | A project has variants on every slug or on none |
-| Later phases | The audit's obligations are noted in P3.1, P3.3, P3.4, P4.2, P6.3, P6.4 and P8.1 |
+| Later phases | The audit's obligations are noted in P3.1, P3.3, P3.4, P4.2, P6.3, P6.4 and P8.1 (met) |
 
 ### Revision 7 (P1.1 implementation, 2026-10-11)
 
@@ -1883,8 +1883,10 @@ Tracks: **lib** = `apvm-sites`/core, **cli**, **napi**.
 ### P8 — Install
 
 #### P8.1 — lib: staging ✅ (implemented 2026-11-30)
+- **Goal:** §6.6.
 - **Result:** `ops::staging::{Staging, StagingSite, StagedPackage, Verification, StagingFailure, StagingWarning, inspect, UPLOAD_TIMEOUT}`; `remote::{StagingDir, StagedZip, ChecksumTool, ChecksumProgram}` (`StagedZip` moved from `wp`, still re-exported there). `UploadScript::tee` takes only a `&StagedZip`. Codes `insufficient_space`, `upload_corrupted`, `staging_failed`, `internal_error` (`Error::Staging`, `Error::Internal`).
 - **For P8.2:** `StagingSite::new(&probe, &site)` → `Staging::create` (tmp dir check, then sweep + `mktemp`, one round trip) → `upload(&PluginPackage)` per package (`df`, `tee`, `wc -c` + checksum; returns `StagedPackage { zip, verification }` for `WpCommand::install`) → `remove(self)` on **every** path after `create`, early returns and `?` included (returns all warnings; a failed removal is a warning; a dropped `Staging` leaves the dir to the 24 h sweep): wrap the steps between `create` and `remove` in one helper (`async fn with_staging(…, |staging| …)` that always calls `remove`) rather than removing per branch. Inspect zips with `staging::inspect` (blocking pool). The checksum tool runs by its absolute path; one that fails is `staging_failed`; size-only + warning only when the probe found none. Upload timeout 900 s.
+- **Depends:** P4.2
 
 #### P8.2 — lib: install execution
 - **Goal:** §6.7 inside `apply`.
