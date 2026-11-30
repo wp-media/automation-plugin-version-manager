@@ -1814,6 +1814,87 @@ fn binding_orders_activations_and_warns_by_the_built_headers() {
 }
 
 #[test]
+fn shared_data_notes_follow_the_steps_left_after_a_cycle() {
+    // Free and x require each other: their items are blocked, so free's
+    // pass-1 deactivation never runs and pro's reset sees free active.
+    let mut input = site(&[
+        ("backwpup/backwpup.php", "active"),
+        ("backwpup-pro/backwpup.php", "active"),
+        ("x/x.php", "active"),
+    ]);
+    input.requires.insert(slug("backwpup"), slugs(&["x"]));
+    input.requires.insert(slug("x"), slugs(&["backwpup"]));
+    input.requires.insert(slug("backwpup-pro"), Vec::new());
+    let request = OperationRequest::Reset {
+        plugins: named(&["backwpup", "x", "backwpup-pro"]),
+        reactivate: true,
+        keep_siblings: true,
+    };
+    let plan = plan_on(request, input);
+    assert_eq!(blocked_code(&plan, "backwpup"), Some(Code::DependencyCycle));
+    assert!(!steps(&plan).contains(&"deactivate backwpup".to_string()));
+    assert_eq!(
+        item(&plan, "backwpup-pro").notes,
+        [
+            PlanNote::SiblingStaysActive {
+                sibling: slug("backwpup")
+            },
+            PlanNote::SharedDataKept {
+                sibling: slug("backwpup")
+            }
+        ]
+    );
+}
+
+#[test]
+fn shared_data_notes_are_settled_by_the_pass_one_steps() {
+    let note_item = |notes: Vec<PlanNote>| PlanItem {
+        slug: slug("pro"),
+        source: None,
+        now: Now::Absent,
+        disposition: Disposition::Act,
+        notes,
+    };
+    let kept = |s: &str| PlanNote::SharedDataKept { sibling: slug(s) };
+    let removed = |s: &str| PlanNote::SharedDataRemoved { sibling: slug(s) };
+    let unknown = PlanNote::SharedDataUnknown {
+        sibling: slug("u"),
+        why: Undetermined::Ambiguous,
+    };
+    let mut items = vec![note_item(vec![
+        removed("a"),
+        kept("b"),
+        kept("c"),
+        unknown.clone(),
+        PlanNote::Switch { sibling: slug("a") },
+    ])];
+    // a, b active; b deactivated in pass 1; c inactive.
+    let step = Step::new(
+        0,
+        Phase::Deactivate,
+        Action::Deactivate {
+            slug: slug("b"),
+            scope: ActivationScope::Site,
+            mode: DeactivateMode::Load,
+            cause: Cause::Requested,
+        },
+        Verify::Inactive,
+    );
+    let active = BTreeSet::from([slug("a"), slug("b")]);
+    settle_shared_data_notes(&mut items, &[step], &active);
+    assert_eq!(
+        items[0].notes,
+        [
+            kept("a"),
+            removed("b"),
+            removed("c"),
+            unknown,
+            PlanNote::Switch { sibling: slug("a") }
+        ]
+    );
+}
+
+#[test]
 fn a_cycle_found_at_bind_blocks_its_plugins() {
     let zips = Zips::new();
     let request = install_req(
