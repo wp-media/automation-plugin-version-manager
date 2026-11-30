@@ -19,8 +19,9 @@
 //!    command is re-read too (`done` / `unknown`, never `failed`) and may
 //!    still be running on the site (ssh does not stop the remote shell),
 //!    so **no later step of the site runs** (their items stop,
-//!    `outcome_unknown`; plan §6.1 item 7); a command that never reached
-//!    the shell ([`not_sent`]) ran nothing: its item stops.
+//!    `outcome_unknown`; plan §6.1 item 7), and so is one whose start was
+//!    not seen (no nonce line, a timeout before it); only a command the
+//!    session refused ([`not_sent`]) ran nothing: its item stops.
 //!
 //! An item that stops is `blocked` when none of its steps ran, else
 //! `failed` ([`stop_outcome`]); [`ItemReport::steps_done`] lists what
@@ -574,11 +575,13 @@ pub(crate) fn halted(command: &str, started: bool) -> Ending {
     )
 }
 
-/// Whether `error` says a command never reached the site's shell, so
-/// nothing ran and nothing is in flight: the session refused it (no
-/// WordPress user, an invalid command), the server did not run apvm's
-/// script (no nonce line: a forced command, a `nologin` shell), or it
-/// timed out before the script started.
+/// Whether `error` proves a command was never sent, so nothing ran and
+/// nothing is in flight: the session refused it before any transport call
+/// (no WordPress user, an invalid command). Anything after the call
+/// started is not proof (plan §6.1 item 2): a missing nonce line
+/// (`ScriptNotRun`) may be a login shell that ate it while the script
+/// ran, and a timeout before the nonce was seen does not prove the script
+/// never starts; those take the in-flight path.
 ///
 /// # Arguments
 ///
@@ -586,10 +589,7 @@ pub(crate) fn halted(command: &str, started: bool) -> Ending {
 pub(crate) fn not_sent(error: &Error) -> bool {
     matches!(
         error,
-        Error::WpUserMissing { .. }
-            | Error::InvalidInput { .. }
-            | Error::ScriptNotRun { .. }
-            | Error::Timeout { started: false, .. }
+        Error::WpUserMissing { .. } | Error::InvalidInput { .. }
     )
 }
 
@@ -882,7 +882,9 @@ impl<'a, 't> Executor<'a, 't> {
         });
         match &step.action {
             Action::HealthCheck { .. } => {
-                // A request with every plugin loaded may change them.
+                // A request with every plugin loaded may change them, so a
+                // check whose start was not seen is in flight like a
+                // mutation (`boot_verdict`); only a refusal is not sent.
                 *snapshot = None;
                 match self.boot().await {
                     Err(error) if not_sent(&error) => stop(error.code(), error.to_string()),
