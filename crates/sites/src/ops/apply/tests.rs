@@ -175,6 +175,8 @@ pub(crate) struct FakeState {
     pub(crate) reads_fail: usize,
     /// Whether the boot check fails.
     pub(crate) boot_fails: bool,
+    /// Whether the boot check's connection is lost.
+    pub(crate) boot_lost: bool,
     /// Whether `Requires Plugins` reads fail.
     pub(crate) requires_fail: bool,
     /// Whether `REGULAR_PLUGINS` reads fail.
@@ -268,6 +270,9 @@ impl FakeSite {
         }
         if script.contains("'option' 'get' 'siteurl'") {
             state.ops.push("boot".into());
+            if state.boot_lost {
+                return Reply::status(255, "", LOST);
+            }
             return if state.boot_fails {
                 Reply::status(
                     1,
@@ -634,6 +639,13 @@ fn summary(verdict: Verdict) -> (Outcome, Option<Code>, usize) {
     }
 }
 
+/// A re-read that cannot tell.
+fn undetermined() -> std::result::Result<Observed, SiteError> {
+    Ok(Observed::Undetermined(
+        crate::ops::model::Undetermined::Ambiguous,
+    ))
+}
+
 #[test]
 fn the_state_decides_the_outcome_whatever_the_exit_code() {
     let expect = Expect::Active(ActivationScope::Site);
@@ -656,18 +668,29 @@ fn the_state_decides_the_outcome_whatever_the_exit_code() {
             inactive(),
             (Outcome::Failed, Some(Code::WpCommandFailed), 0),
         ),
-        // Not re-readable: unknown, never guessed.
+        // Not re-readable, or the list cannot tell: unknown, never guessed.
         (
             ran(0, &[]),
             unreadable(),
             (Outcome::Unknown, Some(Code::OutcomeUnknown), 0),
         ),
-        // A lost connection is re-read: done, failed or unknown.
+        (
+            ran(1, &["Error: x"]),
+            undetermined(),
+            (Outcome::Unknown, Some(Code::OutcomeUnknown), 0),
+        ),
+        // A lost connection is re-read: done, or unknown (the command may
+        // still be running and change the state later).
         (lost(), active(), (Outcome::Done, None, 1)),
         (
             lost(),
             inactive(),
-            (Outcome::Failed, Some(Code::SshConnectionLost), 0),
+            (Outcome::Unknown, Some(Code::OutcomeUnknown), 0),
+        ),
+        (
+            lost(),
+            undetermined(),
+            (Outcome::Unknown, Some(Code::OutcomeUnknown), 0),
         ),
         (
             lost(),
@@ -679,6 +702,51 @@ fn the_state_decides_the_outcome_whatever_the_exit_code() {
         let label = format!("{sent:?} {reread:?}");
         assert_eq!(summary(decide(3, sent, reread, &expect)), want, "{label}");
     }
+}
+
+#[test]
+fn only_a_lost_command_is_left_in_flight() {
+    let expect = Expect::Active(ActivationScope::Site);
+    let flight = |sent, reread| in_flight_command(&decide(3, sent, reread, &expect));
+    assert_eq!(flight(ran(0, &[]), unreadable()), None, "it ended");
+    assert_eq!(flight(ran(0, &[]), undetermined()), None, "it ended");
+    assert_eq!(flight(ran(0, &[]), Ok(seen(PluginStatus::Inactive))), None);
+    assert_eq!(flight(lost(), Ok(seen(PluginStatus::Active))), None, "done");
+    for reread in [
+        Ok(seen(PluginStatus::Inactive)),
+        undetermined(),
+        unreadable(),
+    ] {
+        assert_eq!(flight(lost(), reread), Some("'wp plugin activate'".into()));
+    }
+    // What was seen is kept, and the message says it may still run.
+    let Verdict::Ended(ending) = decide(3, lost(), Ok(seen(PluginStatus::Inactive)), &expect)
+    else {
+        panic!("unknown");
+    };
+    assert_eq!(
+        ending.failure.as_ref().and_then(|f| f.observed.clone()),
+        Some(seen(PluginStatus::Inactive))
+    );
+    assert!(
+        ending.message.contains("may still be running"),
+        "{}",
+        ending.message
+    );
+    // A boot check that did not complete may still be running too.
+    let error = SiteError {
+        code: Code::Timeout,
+        message: "timed out".into(),
+    };
+    assert_eq!(
+        in_flight_command(&boot_verdict(1, Err(error))),
+        Some("'wp option get siteurl'".into())
+    );
+    let halted = halted("'wp plugin activate'");
+    assert_eq!(
+        (halted.outcome, halted.code),
+        (Outcome::Blocked, Code::OutcomeUnknown)
+    );
 }
 
 #[test]
@@ -986,10 +1054,11 @@ async fn a_lost_connection_is_re_read_into_done_failed_or_unknown() {
             code: Code::SshConnectionLost,
         }]
     );
+    // Not applied yet: the command may still be running, so unknown.
     let (report, ..) = apply_with(deactivate(&["akismet"]), &rows, lost(false, 0)).await;
     assert_eq!(
         result(&report, "akismet"),
-        (Outcome::Failed, Some(Code::SshConnectionLost))
+        (Outcome::Unknown, Some(Code::OutcomeUnknown))
     );
     let (report, ..) = apply_with(deactivate(&["akismet"]), &rows, lost(true, 1)).await;
     assert_eq!(
@@ -1021,6 +1090,64 @@ async fn a_lost_connection_is_re_read_into_done_failed_or_unknown() {
     assert_eq!(
         result(&report, "akismet"),
         (Outcome::Failed, Some(Code::VerificationFailed))
+    );
+}
+
+#[tokio::test]
+async fn a_command_that_may_still_run_stops_every_later_step_of_its_site() {
+    // Pass 1 deactivates akismet, then loses backwpup's deactivation:
+    // akismet's uninstall (started) and backwpup's are not attempted.
+    let rows = [("akismet", "active"), ("backwpup", "active")];
+    let (report, fake, _) = apply_with(uninstall(&["akismet", "backwpup"]), &rows, |s| {
+        s.faults.push(Fault::Lost {
+            verb: "deactivate",
+            slug: "backwpup",
+            applied: false,
+            reads_fail: 0,
+        });
+    })
+    .await;
+    assert_eq!(
+        result(&report, "backwpup"),
+        (Outcome::Unknown, Some(Code::OutcomeUnknown))
+    );
+    let akismet = item(&report, "akismet");
+    assert_eq!(
+        (akismet.outcome, akismet.code),
+        (Outcome::Blocked, Some(Code::OutcomeUnknown))
+    );
+    let message = akismet.message.as_deref().unwrap();
+    assert!(
+        message.contains("'wp plugin deactivate") && message.contains("may still be running"),
+        "{message}"
+    );
+    assert!(
+        !fake.ops().iter().any(|op| op.starts_with("uninstall")),
+        "{:?}",
+        fake.ops()
+    );
+    assert_eq!(fake.status("akismet"), "inactive");
+    assert!(!report.files_changed, "no file-changing command was sent");
+    // A lost boot check stops the later activations too.
+    let rows = [("akismet", "inactive"), ("backwpup", "inactive")];
+    let (report, fake, _) = apply_with(activate(&["akismet", "backwpup"]), &rows, |s| {
+        s.boot_lost = true;
+    })
+    .await;
+    let ops = fake.ops();
+    assert_eq!(
+        ops.iter().filter(|op| op.starts_with("activate")).count(),
+        1,
+        "{ops:?}"
+    );
+    let outcomes: Vec<(Outcome, Option<Code>)> = ["akismet", "backwpup"]
+        .iter()
+        .map(|n| result(&report, n))
+        .collect();
+    assert!(
+        outcomes.contains(&(Outcome::Unknown, Some(Code::OutcomeUnknown)))
+            && outcomes.contains(&(Outcome::Blocked, Some(Code::OutcomeUnknown))),
+        "{outcomes:?}"
     );
 }
 
