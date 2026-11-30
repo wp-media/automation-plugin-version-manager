@@ -10,7 +10,10 @@
 //! 3. the rows the [`ListFilter`] selects (slugs by WP-CLI's own lookup,
 //!    an apvm project's slugs, a status), in WP-CLI's order;
 //! 4. the markers of the shown plugins whose variants need them, in one
-//!    script as the site's identity (plan §6.9 "Detection on a site").
+//!    script as the site's identity (plan §6.9 "Detection on a site"). A
+//!    check that cannot tell (an unreadable or irregular file, a refused
+//!    `sudo`) makes the variant unknown with a warning, never a guess
+//!    (plan §9).
 //!
 //! Each step is a [`SiteEvent::SiteStep`]; each remote command a
 //! [`SiteEvent::Command`]; each finding a [`SiteEvent::SiteWarning`]. A
@@ -23,17 +26,19 @@ use std::sync::Arc;
 
 use super::model::SiteVariant;
 use super::runner::{Retries, Runner, SiteRun};
-use super::variants::{has_markers, marker_statements, site_variant, unknown_label};
+use super::variants::{
+    MarkerAnswer, has_markers, marker_answer, marker_statements, site_variant, unknown_label,
+};
 use crate::error::{Error, Result};
 use crate::hints::{PluginHint, PluginHints};
 use crate::inventory::{ResolvedServer, ResolvedSite};
 use crate::problem::{Problem, quoted};
 use crate::progress::{CommandEvent, SiteEvent, SiteReporter};
 use crate::remote::call::call;
-use crate::remote::steps::{Steps, split};
+use crate::remote::steps::{StepOutput, Steps, split};
 use crate::remote::{Exit, Nonce, Script, Statement, Transport};
 use crate::session::Session;
-use crate::wp::parse::{self, Notices};
+use crate::wp::parse::{self, Notices, excerpt};
 use crate::wp::probe::{ProbeFailure, site_timeout};
 use crate::wp::{Lookup, PluginList, PluginRow, PluginStatus, Slug, WpCommand};
 
@@ -268,6 +273,17 @@ pub enum ListWarning {
         /// The variants whose markers matched.
         variants: Vec<String>,
     },
+    /// A marker check of the plugin could not tell whether its needle is
+    /// there (an unreadable or irregular file, a refused `sudo`), so its
+    /// variant is unknown rather than guessed (plan §9).
+    #[error("cannot read the variant markers of '{slug}' ({reason}); its variant is unknown")]
+    UnreadableMarkers {
+        /// The plugin.
+        slug: Slug,
+        /// The first failed check's exit status and first stderr line
+        /// (`exit 1: sudo: a password is required`), escaped and cut.
+        reason: String,
+    },
 }
 
 /// `: <first line>` of skipped lines, or nothing.
@@ -334,8 +350,9 @@ where
 ///
 /// The probe's errors; a transport failure; [`Error::WpOutput`] when the
 /// list cannot be read with certainty; [`Error::Probe`]
-/// ([`ProbeFailure::Unreadable`], `probe_failed`) when the markers'
-/// answers cannot be.
+/// ([`ProbeFailure::Unreadable`], `probe_failed`) when the marker script's
+/// output cannot be split into its checks (a check that ran but could not
+/// tell is a [`ListWarning::UnreadableMarkers`] instead).
 pub async fn list_site(
     transport: &dyn Transport,
     site: &ResolvedSite,
@@ -483,8 +500,7 @@ fn variant_hint<'h>(
 ///
 /// # Returns
 ///
-/// For each of `marked`, in order, the indexes (in its hint's variants)
-/// of the markers found.
+/// For each of `marked`, in order, what its checks said.
 ///
 /// # Errors
 ///
@@ -496,7 +512,7 @@ async fn read_markers(
     site: &ResolvedSite,
     marked: &[Marked<'_>],
     reporter: &dyn SiteReporter,
-) -> Result<Vec<BTreeSet<usize>>> {
+) -> Result<Vec<MarkerReading>> {
     let probe = session.probe();
     let mut owners = Vec::new();
     let mut statements: Vec<Statement> = Vec::new();
@@ -514,7 +530,7 @@ async fn read_markers(
     }
     let mut statements = statements.into_iter();
     let Some(first) = statements.next() else {
-        return Ok(vec![BTreeSet::new(); marked.len()]);
+        return Ok(vec![MarkerReading::default(); marked.len()]);
     };
     let steps = Steps::new(first, statements);
     let count = steps.len();
@@ -535,15 +551,61 @@ async fn read_markers(
             reason: error.to_string(),
         }))
     })?;
-    let mut matched = vec![BTreeSet::new(); marked.len()];
+    let mut readings = vec![MarkerReading::default(); marked.len()];
     for ((position, variant), output) in owners.into_iter().zip(outputs) {
-        if output.success()
-            && let Some(found) = matched.get_mut(position)
-        {
-            found.insert(variant);
+        if let Some(reading) = readings.get_mut(position) {
+            reading.record(variant, &output);
         }
     }
-    Ok(matched)
+    Ok(readings)
+}
+
+/// What a marked plugin's checks said.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct MarkerReading {
+    /// Indexes (in its hint's variants) of the markers found.
+    found: BTreeSet<usize>,
+    /// Why the first check that could not tell failed
+    /// ([`check_failure`]); the variant is then unknown.
+    unreadable: Option<String>,
+}
+
+impl MarkerReading {
+    /// Record the output of the check of variant `variant`.
+    ///
+    /// # Arguments
+    ///
+    /// * `variant` - The variant's index in its hint
+    /// * `output` - Its check's output
+    fn record(&mut self, variant: usize, output: &StepOutput) {
+        match marker_answer(output.status) {
+            MarkerAnswer::Found => {
+                self.found.insert(variant);
+            }
+            MarkerAnswer::Absent => {}
+            MarkerAnswer::Unreadable => {
+                self.unreadable.get_or_insert_with(|| check_failure(output));
+            }
+        }
+    }
+}
+
+/// `exit <status>`, then `: ` and the first non-blank line of a failed
+/// check's stderr when there is one, escaped and cut ([`excerpt`]).
+///
+/// # Arguments
+///
+/// * `output` - The check's output
+fn check_failure(output: &StepOutput) -> String {
+    let line = output
+        .stderr
+        .split(|byte| *byte == b'\n')
+        .map(<[u8]>::trim_ascii)
+        .find(|line| !line.is_empty());
+    match line {
+        Some(line) => format!("exit {}: {}", output.status, excerpt(line)),
+        None => format!("exit {}", output.status),
+    }
 }
 
 /// The run log's event of the marker checks: their script's exit and
@@ -571,13 +633,14 @@ fn marker_event(execution: &crate::remote::Execution, count: usize) -> CommandEv
 /// * `list` - The site's plugins
 /// * `rows` - The rows shown
 /// * `hints` - What apvm knows about its plugins
-/// * `matched` - The markers found, by marked row ([`marked_rows`] order)
-/// * `warnings` - Receives ambiguous variants
+/// * `readings` - The marker checks' answers, by marked row
+///   ([`marked_rows`] order)
+/// * `warnings` - Receives ambiguous and unreadable variants
 fn listed(
     list: &PluginList,
     rows: &[&PluginRow],
     hints: &PluginHints,
-    matched: &[BTreeSet<usize>],
+    readings: &[MarkerReading],
     warnings: &mut Vec<ListWarning>,
 ) -> Vec<ListedPlugin> {
     let marked = marked_rows(list, rows, hints);
@@ -587,7 +650,7 @@ fn listed(
             let found = marked
                 .iter()
                 .position(|plugin| plugin.row == index)
-                .and_then(|position| matched.get(position));
+                .and_then(|position| readings.get(position));
             ListedPlugin {
                 name: row.name().to_string(),
                 status: row.status().clone(),
@@ -602,40 +665,103 @@ fn listed(
 
 /// `row`'s variant: none unless its plugin has variants; for a marked
 /// plugin, what its markers say (unknown when they were not read: a
-/// single-file plugin, or one outside its slug's folder); for one
-/// unmarked variant, that one.
+/// single-file plugin, or one outside its slug's folder; unknown with a
+/// warning when a check could not tell); for one unmarked variant, that
+/// one. A row apvm cannot name by a slug is [`unnamed_variant`]'s.
 ///
 /// # Arguments
 ///
 /// * `list` - The site's plugins
 /// * `row` - The row
 /// * `hints` - What apvm knows about its plugins
-/// * `found` - The markers found, when they were read
-/// * `warnings` - Receives an ambiguous variant
+/// * `reading` - Its marker checks' answers, when they were read
+/// * `warnings` - Receives an ambiguous or unreadable variant
 fn variant_of(
     list: &PluginList,
     row: &PluginRow,
     hints: &PluginHints,
-    found: Option<&BTreeSet<usize>>,
+    reading: Option<&MarkerReading>,
     warnings: &mut Vec<ListWarning>,
 ) -> Option<ListedVariant> {
+    if list.slug_of(row).is_none() {
+        return unnamed_variant(row, hints);
+    }
     let (hint, slug) = variant_hint(list, row, hints)?;
-    let detected = match found {
-        Some(matched) => {
-            let (variant, ambiguous) = site_variant(hint, matched);
-            if let (Some(variants), Ok(slug)) = (ambiguous, Slug::new(slug)) {
-                warnings.push(ListWarning::AmbiguousVariant { slug, variants });
-            }
-            variant?
-        }
+    let detected = match reading {
+        Some(reading) => read_variant(hint, slug, reading, warnings)?,
         None if has_markers(hint) => SiteVariant::Unknown,
         None => site_variant(hint, &BTreeSet::new()).0?,
     };
+    Some(labelled(hint, detected))
+}
+
+/// The variant `reading` tells for `hint`'s plugin `slug`: unknown, with
+/// a warning, when a check could not tell or several markers matched.
+///
+/// # Arguments
+///
+/// * `hint` - The plugin's hint
+/// * `slug` - Its slug
+/// * `reading` - Its marker checks' answers
+/// * `warnings` - Receives an ambiguous or unreadable variant
+fn read_variant(
+    hint: &PluginHint,
+    slug: &str,
+    reading: &MarkerReading,
+    warnings: &mut Vec<ListWarning>,
+) -> Option<SiteVariant> {
+    let slug = Slug::new(slug).ok();
+    if let Some(reason) = &reading.unreadable {
+        if let Some(slug) = slug {
+            let reason = reason.clone();
+            warnings.push(ListWarning::UnreadableMarkers { slug, reason });
+        }
+        return Some(SiteVariant::Unknown);
+    }
+    let (variant, ambiguous) = site_variant(hint, &reading.found);
+    if let (Some(variants), Some(slug)) = (ambiguous, slug) {
+        warnings.push(ListWarning::AmbiguousVariant { slug, variants });
+    }
+    variant
+}
+
+/// The variant of a regular row apvm cannot name by a slug (another
+/// headered file in the folder: `backwpup-pro/extra.php` next to
+/// `backwpup-pro/backwpup.php`) whose folder, or `<name>.php`, is a slug
+/// with variants: unknown when that slug has markers (they are only read
+/// for a plugin apvm can single out), else the slug's one variant, as for
+/// a named row. Never a guess from the folder alone (audit F4).
+///
+/// # Arguments
+///
+/// * `row` - The row
+/// * `hints` - What apvm knows about its plugins
+fn unnamed_variant(row: &PluginRow, hints: &PluginHints) -> Option<ListedVariant> {
+    if !row.status().is_regular() {
+        return None;
+    }
+    let hint = hints.plugin(row.fetch_name())?;
+    let detected = if has_markers(hint) {
+        SiteVariant::Unknown
+    } else {
+        site_variant(hint, &BTreeSet::new()).0?
+    };
+    Some(labelled(hint, detected))
+}
+
+/// `detected` with its label: the variant's name, or `hint`'s unknown
+/// label ([`unknown_label`]).
+///
+/// # Arguments
+///
+/// * `hint` - The plugin's hint
+/// * `detected` - The variant
+fn labelled(hint: &PluginHint, detected: SiteVariant) -> ListedVariant {
     let label = match &detected {
         SiteVariant::Known(name) => name.clone(),
         SiteVariant::Unknown => unknown_label(hint),
     };
-    Some(ListedVariant { detected, label })
+    ListedVariant { detected, label }
 }
 
 /// The warnings about the list itself: skipped lines around it, and rows

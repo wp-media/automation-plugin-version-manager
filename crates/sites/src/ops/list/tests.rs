@@ -8,6 +8,7 @@ use super::*;
 use crate::error::Code;
 use crate::hints::{FamilyTraits, ProjectHints, VariantHint, VariantMarker};
 use crate::inventory::{Inventory, Server, Site};
+use crate::ops::variants::{MARKER_ABSENT as ABSENT, MARKER_FOUND as FOUND};
 use crate::progress::ClosureReporter;
 use crate::remote::fake::{FakeStep, FakeTransport, Reply};
 use crate::remote::{Delivery, Request};
@@ -118,12 +119,22 @@ fn replies(more: impl IntoIterator<Item = Reply>) -> Vec<Reply> {
 ///
 /// # Arguments
 ///
-/// * `de` - grep's status for pro-de's needle
-/// * `en` - grep's status for pro-en's needle
+/// * `de` - The check's status for pro-de's needle
+/// * `en` - The check's status for pro-en's needle
 fn markers(de: i32, en: i32) -> Reply {
+    marker_steps((de, ""), (en, ""))
+}
+
+/// The marker checks' answers with their stderr: pro-de's, then pro-en's.
+///
+/// # Arguments
+///
+/// * `de` - The status and stderr of pro-de's check
+/// * `en` - The status and stderr of pro-en's check
+fn marker_steps(de: (i32, &str), en: (i32, &str)) -> Reply {
     Reply::Steps(vec![
-        FakeStep::status(de, "", ""),
-        FakeStep::status(en, "", ""),
+        FakeStep::status(de.0, "", de.1),
+        FakeStep::status(en.0, "", en.1),
     ])
 }
 
@@ -188,7 +199,7 @@ fn script(request: &Request) -> String {
 
 #[tokio::test]
 async fn every_plugin_is_listed_in_order_with_its_variant() {
-    let fake = FakeTransport::new(replies([Reply::ok(LIST), markers(1, 0)]));
+    let fake = FakeTransport::new(replies([Reply::ok(LIST), markers(ABSENT, FOUND)]));
     let listing = list_one(&fake, &ListFilter::new()).await.unwrap();
     assert_eq!(
         rows(&listing),
@@ -216,13 +227,14 @@ async fn every_plugin_is_listed_in_order_with_its_variant() {
     // probed plugins directory.
     let calls = fake.calls();
     let markers = script(calls.last().unwrap());
-    let sudo = "sudo -n -u 'www-data' -g 'www-data' -- grep -F -q -- ";
+    let sudo = "sudo -n -u 'www-data' -g 'www-data' -- env -u BASH_ENV -u ENV -u CDPATH sh -c ";
     let file = "'/var/www/single/wp-content/plugins/backwpup-pro/inc/Pro/License/License.php'";
+    assert_eq!(markers.matches(sudo).count(), 2, "{markers}");
     assert!(
-        markers.contains(&format!("{sudo}'https://backwpup.de/' {file} </dev/null")),
+        markers.contains(&format!(" sh 'https://backwpup.de/' {file} </dev/null")),
         "{markers}"
     );
-    assert!(markers.contains(&format!("{sudo}'https://backwpup.com/' {file} </dev/null")));
+    assert!(markers.contains(&format!(" sh 'https://backwpup.com/' {file} </dev/null")));
     // The list is read with plugins skipped.
     let list = script(&calls[calls.len() - 2]);
     assert!(list.contains("'plugin' 'list' '--format=json'"), "{list}");
@@ -231,7 +243,11 @@ async fn every_plugin_is_listed_in_order_with_its_variant() {
 
 #[tokio::test]
 async fn pro_de_is_told_apart_and_an_unknown_variant_is_pro_question_mark() {
-    for (de, en, label) in [(0, 1, "pro-de"), (1, 1, "pro-?"), (2, 2, "pro-?")] {
+    for (de, en, label) in [
+        (FOUND, ABSENT, "pro-de"),
+        (ABSENT, FOUND, "pro-en"),
+        (ABSENT, ABSENT, "pro-?"),
+    ] {
         let fake = FakeTransport::new(replies([Reply::ok(LIST), markers(de, en)]));
         let filter = ListFilter::new().with_slugs([slug("backwpup-pro")]);
         let listing = list_one(&fake, &filter).await.unwrap();
@@ -243,7 +259,7 @@ async fn pro_de_is_told_apart_and_an_unknown_variant_is_pro_question_mark() {
         assert_eq!(listing.warnings, []);
     }
     // Both markers found: unknown, and said why.
-    let fake = FakeTransport::new(replies([Reply::ok(LIST), markers(0, 0)]));
+    let fake = FakeTransport::new(replies([Reply::ok(LIST), markers(FOUND, FOUND)]));
     let filter = ListFilter::new().with_slugs([slug("backwpup-pro")]);
     let listing = list_one(&fake, &filter).await.unwrap();
     let variant = listing.plugins[0].variant.as_ref().unwrap();
@@ -262,6 +278,146 @@ async fn pro_de_is_told_apart_and_an_unknown_variant_is_pro_question_mark() {
         listing.warnings[0].to_string(),
         "the markers of several variants of 'backwpup-pro' match: pro-de, pro-en"
     );
+}
+
+/// The single pro plugin's variant, label and warnings when its checks
+/// answer `de` and `en`.
+///
+/// # Arguments
+///
+/// * `de` - The status and stderr of pro-de's check
+/// * `en` - The status and stderr of pro-en's check
+async fn pro_with(de: (i32, &str), en: (i32, &str)) -> (SiteVariant, String, Vec<ListWarning>) {
+    let fake = FakeTransport::new(replies([Reply::ok(LIST), marker_steps(de, en)]));
+    let filter = ListFilter::new().with_slugs([slug("backwpup-pro")]);
+    let listing = list_one(&fake, &filter).await.unwrap();
+    let variant = listing.plugins[0].variant.clone().unwrap();
+    (variant.detected, variant.label, listing.warnings)
+}
+
+#[tokio::test]
+async fn a_check_that_cannot_tell_makes_the_variant_unknown_never_the_other_one() {
+    let unreadable = |reason: &str| ListWarning::UnreadableMarkers {
+        slug: slug("backwpup-pro"),
+        reason: reason.into(),
+    };
+    // grep could not read the file (2) while the other check found its
+    // needle: before audit F2 this named pro-en.
+    let denied = "grep: /x/License.php: Permission denied\n";
+    assert_eq!(
+        pro_with((2, denied), (FOUND, "")).await,
+        (
+            SiteVariant::Unknown,
+            "pro-?".to_string(),
+            vec![unreadable(
+                "exit 2: grep: /x/License.php: Permission denied"
+            )]
+        )
+    );
+    assert_eq!(
+        pro_with((FOUND, ""), (2, "not a regular file\n")).await,
+        (
+            SiteVariant::Unknown,
+            "pro-?".to_string(),
+            vec![unreadable("exit 2: not a regular file")]
+        )
+    );
+    // A refused sudo exits 1, grep's own "no match": not an answer.
+    let refused = "sudo: a password is required\n";
+    let (variant, label, warnings) = pro_with((1, refused), (1, refused)).await;
+    assert_eq!((variant, label.as_str()), (SiteVariant::Unknown, "pro-?"));
+    assert_eq!(
+        warnings,
+        [unreadable("exit 1: sudo: a password is required")],
+        "one warning per plugin, the first failure's"
+    );
+    assert_eq!(
+        warnings[0].to_string(),
+        "cannot read the variant markers of 'backwpup-pro' (exit 1: sudo: a password is \
+         required); its variant is unknown"
+    );
+    // No stderr: the status alone; control characters escaped; only the
+    // first non-blank line, cut.
+    let (_, _, warnings) = pro_with((127, ""), (ABSENT, "")).await;
+    assert_eq!(warnings, [unreadable("exit 127")]);
+    let noisy = format!("\n  \r\nbad \u{1b}[31m{}\nsecond line\n", "x".repeat(300));
+    let (_, _, warnings) = pro_with((ABSENT, ""), (2, &noisy)).await;
+    let ListWarning::UnreadableMarkers { reason, .. } = &warnings[0] else {
+        panic!("{warnings:?}");
+    };
+    assert!(reason.starts_with(r"exit 2: bad \u{1b}[31mxxx"), "{reason}");
+    assert!(reason.ends_with("x…"), "{reason}");
+    assert!(!reason.contains("second"), "{reason}");
+}
+
+#[tokio::test]
+async fn an_unreadable_check_is_a_site_warning_event() {
+    let fake = FakeTransport::new(replies([
+        Reply::ok(LIST),
+        marker_steps((2, "grep: x: Permission denied\n"), (2, "")),
+    ]));
+    let site = sites(&["single"]).remove(0);
+    let events = Events::new();
+    let filter = ListFilter::new().with_slugs([slug("backwpup-pro")]);
+    let listing = list_site(&fake, &site, &hints(), &filter, &events.reporter())
+        .await
+        .unwrap();
+    assert_eq!(rows(&listing), ["backwpup-pro inactive pro-?"]);
+    let messages: Vec<String> = events
+        .all()
+        .into_iter()
+        .filter_map(|event| match event {
+            SiteEvent::SiteWarning { site, message } if site == "single" => Some(message),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            "cannot read the variant markers of 'backwpup-pro' (exit 2: grep: x: Permission \
+          denied); its variant is unknown"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_variant_plugin_apvm_cannot_name_is_unknown_without_a_check() {
+    // Two headered files in each family folder: WP-CLI's `backwpup-pro`
+    // cannot single either out, so apvm names neither.
+    let list = concat!(
+        "[",
+        r#"{"name":"backwpup-pro","status":"active","version":"5.7.6","file":"backwpup-pro/backwpup.php","title":"BackWPup Pro"},"#,
+        r#"{"name":"backwpup-pro","status":"inactive","version":"1","file":"backwpup-pro/extra.php","title":"Extra"},"#,
+        r#"{"name":"backwpup","status":"active","version":"5.7.6","file":"backwpup/backwpup.php","title":"BackWPup"},"#,
+        r#"{"name":"backwpup","status":"inactive","version":"1","file":"backwpup/extra.php","title":"Extra"},"#,
+        r#"{"name":"backwpup-pro","status":"must-use","version":"","file":"backwpup-pro.php","title":"MU"},"#,
+        r#"{"name":"akismet","status":"inactive","version":"1","file":"akismet/akismet.php","title":"A"},"#,
+        r#"{"name":"akismet","status":"inactive","version":"1","file":"akismet/x.php","title":"X"}"#,
+        "]"
+    );
+    // No marker script: the reply list holds none.
+    let fake = FakeTransport::new(replies([Reply::ok(list)]));
+    let listing = list_one(&fake, &ListFilter::new()).await.unwrap();
+    assert_eq!(
+        rows(&listing),
+        [
+            "backwpup-pro active pro-?",
+            "backwpup-pro inactive pro-?",
+            // An unmarked slug's one variant needs no check.
+            "backwpup active free",
+            "backwpup inactive free",
+            // A must-use plugin is never a family member.
+            "backwpup-pro must-use -",
+            "akismet inactive -",
+            "akismet inactive -",
+        ]
+    );
+    assert_eq!(
+        listing.plugins[0].variant.as_ref().unwrap().detected,
+        SiteVariant::Unknown
+    );
+    assert_eq!(listing.warnings, []);
+    assert_eq!(fake.remaining(), 0);
 }
 
 #[tokio::test]
@@ -303,7 +459,7 @@ async fn filters_keep_slugs_projects_and_statuses_and_skip_needless_markers() {
         .with_project(&hints(), "backwpup")
         .unwrap();
     assert_eq!(filter.slugs(), [slug("backwpup"), slug("backwpup-pro")]);
-    let fake = FakeTransport::new(replies([Reply::ok(LIST), markers(0, 1)]));
+    let fake = FakeTransport::new(replies([Reply::ok(LIST), markers(FOUND, ABSENT)]));
     let listing = list_one(&fake, &filter).await.unwrap();
     assert_eq!(
         rows(&listing),
@@ -439,7 +595,7 @@ async fn an_unreachable_site_fails_after_its_retries_and_the_others_are_listed()
     };
     let a = Arc::new(FakeTransport::new(replies([
         Reply::ok(LIST),
-        markers(1, 0),
+        markers(ABSENT, FOUND),
     ])));
     let b = Arc::new(FakeTransport::new([refused(), refused(), refused()]));
     let c = Arc::new(FakeTransport::new(replies([Reply::ok(
