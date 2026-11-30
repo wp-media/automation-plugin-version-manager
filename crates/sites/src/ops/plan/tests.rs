@@ -2112,8 +2112,9 @@ fn reset_activate_of_siblings_conflicts_unless_both_were_active() {
 
 #[test]
 fn only_items_that_activate_count_for_the_sibling_conflict() {
-    // Free installed and active, pro absent: free is skipped, pro installs
-    // and switches free off.
+    // An active free skipped or refused as already installed still counts
+    // (`installing_both_siblings_with_activate_conflicts_under_every_policy`);
+    // an inactive one is not wanted active.
     let request = |policy| {
         install_req(
             vec![bwu("backwpup", "free"), bwu("backwpup-pro", "pro-en")],
@@ -2121,21 +2122,6 @@ fn only_items_that_activate_count_for_the_sibling_conflict() {
             activation(false, false),
         )
     };
-    for policy in [IfInstalled::Skip, IfInstalled::Fail] {
-        let plan = plan_on(request(policy), family_site(Some("active"), None));
-        assert_eq!(*disposition(&plan, "backwpup-pro"), Disposition::Act);
-        assert_eq!(
-            steps(&plan),
-            [
-                "install backwpup-pro#1",
-                "own-full backwpup-pro",
-                "deactivate backwpup (switch)",
-                "activate backwpup-pro",
-                "boots backwpup-pro"
-            ],
-            "{policy:?}"
-        );
-    }
     // Free installed but inactive: skipped, and nothing to switch.
     let plan = plan_on(
         request(IfInstalled::Skip),
@@ -2212,6 +2198,87 @@ fn an_already_active_target_is_wanted_active_for_the_sibling_conflict() {
         assert_eq!(blocked_code(&plan, name), Some(Code::VariantConflict));
     }
     assert!(plan.steps.is_empty());
+}
+
+#[test]
+fn installing_both_siblings_with_activate_conflicts_under_every_policy() {
+    // `install free,pro-en --activate`: whatever `--if-installed` says,
+    // the request wants both active, so a sibling that is already active
+    // (skipped or blocked as already installed included) is never
+    // switched off behind its item; `--keep-siblings` is the way.
+    let sources = |first: &str| {
+        let (free, pro) = (bwu("backwpup", "free"), bwu("backwpup-pro", "pro-en"));
+        if first == "backwpup" {
+            vec![free, pro]
+        } else {
+            vec![pro, free]
+        }
+    };
+    let policies = [
+        IfInstalled::Fail,
+        IfInstalled::Skip,
+        IfInstalled::Replace,
+        IfInstalled::Reinstall,
+    ];
+    // (installed sibling, the other one, site): the installed one is
+    // absent or active; the mirror case has pro installed instead.
+    let cases = [
+        ("backwpup", "backwpup-pro", family_site(None, None)),
+        (
+            "backwpup",
+            "backwpup-pro",
+            family_site(Some("active"), None),
+        ),
+        (
+            "backwpup-pro",
+            "backwpup",
+            family_site(None, Some("active")),
+        ),
+    ];
+    for (installed, other, input) in cases {
+        for policy in policies {
+            let request = install_req(sources(installed), policy, activation(false, false));
+            let plan = plan_on(request, input.clone());
+            let label = format!("{installed} {:?} {policy:?}", item(&plan, installed).now);
+            assert_eq!(
+                blocked_code(&plan, other),
+                Some(Code::VariantConflict),
+                "{label}"
+            );
+            assert!(
+                matches!(disposition(&plan, installed), Disposition::Blocked(_)),
+                "{label}"
+            );
+            assert!(plan.steps.is_empty(), "{label}: {:?}", steps(&plan));
+            assert!(
+                item(&plan, other)
+                    .notes
+                    .iter()
+                    .all(|n| !matches!(n, PlanNote::Switch { .. }))
+            );
+        }
+    }
+    // With `--keep-siblings`, a skipped active free stays as it is and pro
+    // activates next to it.
+    let request = install_req(
+        sources("backwpup"),
+        IfInstalled::Skip,
+        activation(false, true),
+    );
+    let plan = plan_on(request, family_site(Some("active"), None));
+    assert_eq!(
+        *disposition(&plan, "backwpup"),
+        Disposition::Skipped(SkipReason::AlreadyInstalled)
+    );
+    assert_eq!(*disposition(&plan, "backwpup-pro"), Disposition::Act);
+    assert!(!steps(&plan).iter().any(|s| s.contains("(switch)")));
+    assert!(
+        item(&plan, "backwpup-pro")
+            .notes
+            .contains(&PlanNote::SiblingStaysActive {
+                sibling: slug("backwpup")
+            })
+    );
 }
 
 #[test]
