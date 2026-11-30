@@ -5,7 +5,7 @@
 //! field names are the `--json` keys.
 
 use apvm_sites::remote::{Account, Creation, HostKeyNotices, Identity};
-use apvm_sites::wp::probe::{HostFacts, UpgradeDir};
+use apvm_sites::wp::probe::{HostFacts, ResolvedWpUser, UpgradeDir};
 use apvm_sites::wp::{ProbeWarning, SiteProbe};
 use serde::Serialize;
 
@@ -184,6 +184,32 @@ pub struct CapabilitySummary {
     pub content_free_kib: Option<u64>,
 }
 
+/// The WordPress user plugin changes act as (plan §6.16).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WpUserSummary {
+    /// Its ID (what apvm passes as `--user=<id>`).
+    pub id: u64,
+    /// Its login, when WordPress gave a usable one.
+    pub login: Option<String>,
+    /// `picked` (the site sets no `wp_user`) or `configured`.
+    pub source: &'static str,
+}
+
+impl WpUserSummary {
+    /// The user the probe resolved.
+    ///
+    /// # Arguments
+    ///
+    /// * `user` - The probe's user
+    pub fn of(user: &ResolvedWpUser) -> Self {
+        Self {
+            id: user.id.get(),
+            login: user.login.clone(),
+            source: user.source.as_str(),
+        }
+    }
+}
+
 /// A finding that does not stop reads.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WarningSummary {
@@ -208,6 +234,14 @@ pub struct SiteSummary {
     pub wordpress: WordPressSummary,
     /// What the identity can do.
     pub capabilities: CapabilitySummary,
+    /// The WordPress user plugin changes act as; `None` when the site's
+    /// `wp_user` is `false`, or when no user is eligible (a
+    /// `wp_user_missing` warning).
+    pub wp_user: Option<WpUserSummary>,
+    /// Whether the site's `wp_user` is `false` (no user, on purpose). Text
+    /// only: in `--json`, the site record says so.
+    #[serde(skip)]
+    pub wp_user_off: bool,
     /// Findings that do not stop reads.
     pub warnings: Vec<WarningSummary>,
     /// PHP notices printed around WordPress's facts (escaped excerpts).
@@ -256,6 +290,8 @@ impl SiteSummary {
                 tmp_free_kib: probe.capabilities.tmp_free_kib,
                 content_free_kib: probe.capabilities.content_free_kib,
             },
+            wp_user: probe.wp_user.as_ref().map(WpUserSummary::of),
+            wp_user_off: probe.wp_user_off(),
             warnings: probe.warnings.iter().map(warning).collect(),
             php_notices: probe.notices.lines().to_vec(),
         }
@@ -390,6 +426,14 @@ mod tests {
             "missing_not_creatable"
         );
         assert_eq!(upgrade_dir_name(UpgradeDir::Unknown), "unknown");
+    }
+
+    #[test]
+    fn missing_wp_user_warning_keeps_its_code() {
+        assert_eq!(
+            warning(&ProbeWarning::WpUserMissing).code,
+            Some("wp_user_missing")
+        );
     }
 
     #[test]

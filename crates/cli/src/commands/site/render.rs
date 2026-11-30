@@ -1,7 +1,7 @@
 //! How `apvm site` shows the inventory: tables and settings for people,
 //! documents for `--json` (records as the inventory stores them).
 
-use apvm_sites::{Inventory, ResolvedSite, Setting, Site};
+use apvm_sites::{Inventory, ResolvedSite, Setting, Site, WpUser};
 use serde::Serialize;
 
 use crate::commands::inventory::{Failure, destination, json_document, table};
@@ -113,12 +113,12 @@ impl<'a> SiteJson<'a> {
     }
 }
 
-/// `site list` as a table: id, server, path, URL, name.
+/// `site list` as a table: id, server, path, URL, WordPress user, name.
 fn list_text(sites: &[&Site], filtered: bool) -> String {
     if sites.is_empty() {
         return if filtered { NO_MATCH } else { NO_SITES }.to_string();
     }
-    let header = ["ID", "SERVER", "PATH", "URL", "NAME"]
+    let header = ["ID", "SERVER", "PATH", "URL", "WP USER", "NAME"]
         .map(String::from)
         .to_vec();
     let rows = sites.iter().map(|site| {
@@ -127,6 +127,7 @@ fn list_text(sites: &[&Site], filtered: bool) -> String {
             site.server.clone(),
             site.path.clone(),
             site.url.clone().unwrap_or_default(),
+            wp_user_text(site.wp_user.as_ref()).to_string(),
             site.name.clone().unwrap_or_default(),
         ]
     });
@@ -174,6 +175,46 @@ fn record_rows(site: &SiteJson<'_>, effective: &ResolvedSite) -> Vec<Vec<String>
         .collect()
 }
 
+/// What an unset `wp_user` shows: the probe picks the user on every run.
+const PICKED: &str = "picked";
+
+/// What `wp_user: false` shows: no user, on purpose.
+const NO_USER: &str = "none";
+
+/// A site's `wp_user` as shown: the login/email/ID, [`NO_USER`] for
+/// `false`, [`PICKED`] when unset (the `--json` documents keep the exact
+/// value).
+///
+/// # Arguments
+///
+/// * `wp_user` - The site's `wp_user` (`None`: unset)
+fn wp_user_text(wp_user: Option<&WpUser>) -> &str {
+    match wp_user {
+        None => PICKED,
+        Some(WpUser::None) => NO_USER,
+        Some(WpUser::Named(name)) => name,
+    }
+}
+
+/// The effective `wp_user` row: the value ([`wp_user_text`]) and where it
+/// comes from (the site, or the built-in pick).
+///
+/// # Arguments
+///
+/// * `wp_user` - The site's `wp_user` (`None`: unset)
+fn wp_user_row(wp_user: Option<&WpUser>) -> Vec<String> {
+    let source = if wp_user.is_some() {
+        "site"
+    } else {
+        "built-in"
+    };
+    vec![
+        "wp user".into(),
+        wp_user_text(wp_user).to_string(),
+        source.into(),
+    ]
+}
+
 /// Column titles of the effective settings.
 const EFFECTIVE_HEADER: [&str; 3] = ["SETTING", "VALUE", "FROM"];
 
@@ -197,6 +238,7 @@ fn effective_rows(site: &ResolvedSite) -> Vec<Vec<String>> {
         row("allow root", &site.allow_root, |allow| yes_no(*allow)),
         row("tmp dir", &site.remote_tmp_dir, Clone::clone),
         timeout,
+        wp_user_row(site.wp_user.as_ref()),
     ]
 }
 
@@ -287,9 +329,9 @@ mod tests {
         let inventory = sample();
         assert_eq!(
             list_view(&inventory, &all(&inventory), false, false).expect("renders"),
-            "ID    SERVER  PATH           URL                       NAME\n\
-             shop  eu-1    /var/www/shop  https://shop.example.com  Shop\n\
-             blog  eu-1    /var/www/blog\n"
+            "ID    SERVER  PATH           URL                       WP USER  NAME\n\
+             shop  eu-1    /var/www/shop  https://shop.example.com  picked   Shop\n\
+             blog  eu-1    /var/www/blog                            picked\n"
         );
     }
 
@@ -328,7 +370,8 @@ mod tests {
              \x20 plugins dir  /var/www/shop/wp-content/plugins  built-in\n\
              \x20 allow root   no                                built-in\n\
              \x20 tmp dir      /tmp                              built-in\n\
-             \x20 timeout      600 s                             site\n"
+             \x20 timeout      600 s                             site\n\
+             \x20 wp user      picked                            built-in\n"
         );
     }
 
@@ -346,7 +389,8 @@ mod tests {
         assert!(text.contains("  wp-cli       wp "), "{text}");
         assert!(
             text.ends_with(
-                "  timeout      not set                           each operation's default\n"
+                "  timeout      not set                           each operation's default\n\
+                 \x20 wp user      picked                            built-in\n"
             ),
             "{text}"
         );
@@ -379,6 +423,20 @@ mod tests {
             effective["server"]["ssh"]["port"],
             serde_json::json!({"value": 2222, "source": "server"})
         );
+    }
+
+    #[test]
+    fn wp_user_reads_as_the_name_none_or_picked() {
+        let named = WpUser::Named("false".into());
+        assert_eq!(wp_user_text(Some(&named)), "false", "a login, as typed");
+        assert_eq!(wp_user_text(Some(&WpUser::None)), NO_USER);
+        assert_eq!(wp_user_text(None), PICKED);
+        assert_eq!(wp_user_row(Some(&named)), ["wp user", "false", "site"]);
+        assert_eq!(
+            wp_user_row(Some(&WpUser::None)),
+            ["wp user", "none", "site"]
+        );
+        assert_eq!(wp_user_row(None), ["wp user", "picked", "built-in"]);
     }
 
     #[test]

@@ -537,6 +537,38 @@ with a target of that session. Commands that change plugins
 and `wp_user` not `false`, `Session` refuses them with `wp_user_missing`
 (`Error::WpUserMissing`) and nothing runs. Reads never carry a user.
 
+## Lifecycle planner (`ops`)
+
+Pure, no I/O (plan §6.3, §6.7, §6.9). `ops::plan::plan(request, options,
+hints, sites)` turns an `OperationRequest` and what each site reports
+(`SiteInput`: facts, `plugin list`, the optional `REGULAR_PLUGINS` read,
+variants, `Requires Plugins` reads) into a `BatchPlan<Unbound>`: per site, a
+`SitePlan` with one `PlanItem` per plugin (`Act`, `NoOp`, `Skipped`,
+`Blocked` with a `BlockReason` and its code), the ordered `Step`s (one remote
+action and one `Verify` predicate each, with `guards`), notes and warnings.
+
+- **Never guessed:** a plugin a lookup cannot pin down is `undetermined`, a
+  must-use plugin or drop-in `unmanaged_plugin`; what a plan still needs is
+  `SitePlan::pending_reads` (`requires`, `regular`). Callers read it and plan
+  again until `BatchPlan::is_complete()`; `bind` refuses an incomplete plan.
+- **Families (D19):** nothing is blocked because of a sibling without a
+  flag to allow it. A requested activation switches an active conflicting
+  sibling off (in pass 1 when the activation is its item's first step,
+  else right before it: install, reinstall, `reset --activate`), or keeps
+  it with `--keep-siblings`. Siblings wanted active together (activated,
+  or already active and staying so) with one activated on request need
+  `--keep-siblings` (`variant_conflict`); different sources of one slug
+  are `variant_conflict`. A failed pass-1 deactivation blocks the family
+  members' uninstall routines (uninstall, reset, reinstall) in that batch,
+  never a `delete`. Shared-data notes state what BackWPup's own guard will
+  do, from the steps that will run.
+- **Order:** pass-1 deactivations (dependents first), removals, installs,
+  activations in `Requires Plugins` order (a cycle is `dependency_cycle`).
+- **Typestate:** only `BatchPlan<Bound>` (from `bind(built packages)`,
+  matched by slug and variant) can be applied (a `compile_fail` doctest).
+- **Requirements:** `Requires PHP` / `Requires at least` warnings use an
+  exact port of PHP 8.4's `version_compare` and WordPress's checks.
+
 ## Errors
 
 `Error::code()` returns a stable `Code`:
@@ -582,6 +614,10 @@ and `wp_user` not `false`, `Session` refuses them with `wp_user_missing`
   `Session`'s refusal of a change without a user
   (`Error::WpUserMissing`); a killed local transport is `process_failed`
   (`Error::Killed`).
+- plan items' block codes (`BlockReason::code`): `not_installed`,
+  `already_installed`, `unmanaged_plugin`, `undetermined`,
+  `variant_conflict`, `file_mods_disallowed`, `multisite_unsupported`,
+  `dependency_cycle`, and `invalid_input` (`--network` on a single site).
 
 `Error::problems()` lists the located problems, so a front end can print
 them one per line.
@@ -680,7 +716,14 @@ cargo test -p apvm-sites
   verbatim through `sh` (Unix); parsers on real outputs captured from the
   E2E harness (`tests/fixtures/wp/`, provenance in `wp/parse/tests.rs`) and
   on synthetic ones (truncated, unknown status, wrong types, extra or
-  duplicate fields, large lists).
+  duplicate fields, large lists);
+- the planner: verb × status and `--if-installed` tables, family rules
+  (switch placement, `--keep-siblings`, restore, conflicts counting
+  activations and targets already active, undetermined siblings,
+  shared-data notes), site gates, ordering and guards,
+  dependency cycles and warnings, selections, the plan-again loop over
+  pending reads, binding by slug and variant; `version_compare` against a
+  table of PHP 8.4's own answers.
 
 `tests/ssh_e2e.rs` runs the SSH transport against the E2E harness's real
 sshd (`tests/e2e/sites/`), gated by `APVM_E2E_SITES=1` (`eval "$(

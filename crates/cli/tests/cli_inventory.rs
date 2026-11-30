@@ -863,10 +863,10 @@ fn site_add_edit_show_list_remove_round_trip() {
     assert_exit(&out, 0);
     assert_eq!(
         stdout(&out),
-        "ID      SERVER  PATH           URL  NAME\n\
-         shop    eu-1    /var/www/shop\n\
-         blog    eu-1    /var/www/blog\n\
-         legacy  bare    /srv/legacy\n"
+        "ID      SERVER  PATH           URL  WP USER  NAME\n\
+         shop    eu-1    /var/www/shop       picked\n\
+         blog    eu-1    /var/www/blog       picked\n\
+         legacy  bare    /srv/legacy         picked\n"
     );
 
     let out = sandbox.run(&["site", "show", "legacy"]);

@@ -182,7 +182,7 @@ fn site_test_finds_each_sites_identity() {
     let text = stdout(&out);
     assert!(text.contains("  ✓ ready\n"), "{text}");
     assert!(
-        text.contains("  runs as      sudo -u www-data -g www-data (uid 33)\n"),
+        text.contains("  runs as         sudo -u www-data -g www-data (uid 33)\n"),
         "{text}"
     );
 }

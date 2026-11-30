@@ -14,7 +14,8 @@
 //!                [--trust-new-host-key] [--json] [-j <N>]
 //!
 //! site flags: --url --wp-cli --run-as --owner --ownership --plugins-dir
-//!             --allow-root --tmp-dir --timeout --name --notes
+//!             --allow-root --tmp-dir --timeout --wp-user|--no-wp-user
+//!             --name --notes
 //! ```
 //!
 //! Every setting is declared once, in [`fields`]; the flags only say which
@@ -44,7 +45,7 @@ use super::remote::render::{SiteResult, sites_json, sites_text};
 use super::remote::{LocalFuture, Remote, SshRemote, host_keys, save_anyway, writable};
 use apvm_sites::inventory::io;
 use apvm_sites::ops::runner::{self, MAX_JOBS, fan_out};
-use apvm_sites::{EntityKind, Inventory, OwnershipPolicy, Site, SiteRemoval, Targets};
+use apvm_sites::{EntityKind, Inventory, OwnershipPolicy, Site, SiteRemoval, Targets, WpUser};
 use clap::{ArgGroup, Args, Subcommand};
 use fields::{Field, Scope, Setting};
 
@@ -110,6 +111,13 @@ struct SiteFlags {
     /// Seconds a remote command may run (1–86400; unset: each operation's default)
     #[arg(long, value_name = "SECS")]
     timeout: Option<u32>,
+    /// WordPress user plugin changes act as (unset: an administrator picked
+    /// on every run); "false" is a login, --no-wp-user means none
+    #[arg(long, value_name = "LOGIN|EMAIL|ID", conflicts_with = "no_wp_user")]
+    wp_user: Option<String>,
+    /// Run WP-CLI without a WordPress user (stored as wp_user: false)
+    #[arg(long)]
+    no_wp_user: bool,
     /// Display name (1–128 characters)
     #[arg(long, value_name = "TEXT")]
     name: Option<String>,
@@ -133,6 +141,8 @@ impl SiteFlags {
             allow_root,
             tmp_dir,
             timeout,
+            wp_user,
+            no_wp_user,
             name,
             notes,
         } = self;
@@ -148,12 +158,29 @@ impl SiteFlags {
             allow_root.then_some(Setting::AllowRoot(true)),
             tmp_dir.clone().map(Setting::TmpDir),
             timeout.map(Setting::Timeout),
+            wp_user_setting(wp_user.as_deref(), *no_wp_user),
             name.clone().map(Setting::Name),
             notes.clone().map(Setting::Notes),
         ]
         .into_iter()
         .flatten()
         .collect()
+    }
+}
+
+/// The `wp_user` setting of `--wp-user` / `--no-wp-user` (clap refuses
+/// both together). A name is kept as typed: `--wp-user false` is the login
+/// `false`, and only `--no-wp-user` means no user.
+///
+/// # Arguments
+///
+/// * `name` - `--wp-user`'s value, if passed
+/// * `none` - Whether `--no-wp-user` was passed
+fn wp_user_setting(name: Option<&str>, none: bool) -> Option<Setting> {
+    match (name, none) {
+        (Some(name), _) => Some(Setting::WpUser(WpUser::Named(name.to_string()))),
+        (None, true) => Some(Setting::WpUser(WpUser::None)),
+        (None, false) => None,
     }
 }
 
@@ -264,7 +291,8 @@ impl TestArgs {
             .multiple(true)
             .args([
                 "server", "path", "url", "wp_cli", "run_as", "owner", "ownership", "plugins_dir",
-                "allow_root", "tmp_dir", "timeout", "name", "notes", "groups", "unset",
+                "allow_root", "tmp_dir", "timeout", "wp_user", "no_wp_user", "name", "notes",
+                "groups", "unset",
             ])
     )
 )]

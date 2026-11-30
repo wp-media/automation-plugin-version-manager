@@ -42,9 +42,12 @@
 //!   is really WP-CLI, and what WordPress and the identity can do.
 //! - [`Session`]: a probed site, whose commands run as its identity and
 //!   whose plugin lists are bound to it.
-//! - [`ops`]: operations on sites. [`ops::staging`] uploads plugin zips
-//!   into a private staging directory and verifies them (SHA-256);
-//!   [`ops::runner`] runs the same work on many sites, a bounded number at
+//! - [`ops`]: lifecycle operations: the pure planner ([`ops::plan::plan`]:
+//!   what to do on each site, in which order, and what is blocked and why,
+//!   as a plan that only applies once bound).
+//! - [`ops::staging`]: uploads plugin zips into a private staging
+//!   directory and verifies them (SHA-256).
+//! - [`ops::runner`]: the same work on many sites, a bounded number at
 //!   once in the caller's task, results in the order asked, reads retried
 //!   on connection failures.
 //! - [`progress`]: the events of that work ([`SiteEvent`]), the

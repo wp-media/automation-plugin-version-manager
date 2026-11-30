@@ -414,8 +414,8 @@ the server changes. Full reference: [references/sites.md](references/sites.md).
 Site flags (shared by `add` and `edit`): `[--url <URL>] [--wp-cli "<CMD>"]
 [--run-as auto|login|<USER>] [--owner auto|<USER>[:<GROUP>]]
 [--ownership mirror|mirror-root|check|off] [--plugins-dir <PATH>]
-[--allow-root] [--tmp-dir <PATH>] [--timeout <SECS>] [--name <TEXT>]
-[--notes <TEXT>]`.
+[--allow-root] [--tmp-dir <PATH>] [--timeout <SECS>]
+[--wp-user <LOGIN|EMAIL|ID> | --no-wp-user] [--name <TEXT>] [--notes <TEXT>]`.
 
 | Subcommand | Arguments |
 |------------|-----------|
@@ -431,8 +431,9 @@ Site flags (shared by `add` and `edit`): `[--url <URL>] [--wp-cli "<CMD>"]
   who WP-CLI runs as (the directory's owner and group through `sudo -n -u
   U -g G`, `runuser`, or the login user), runs the exact WP-CLI command
   shape (`cli version`), reads WordPress's facts (version, PHP, multisite,
-  `siteurl`, `DISALLOW_FILE_MODS`) and checks what the identity can write and
-  the free space. Nothing is changed. A ready site prints `✓ ready` and those
+  `siteurl`, `DISALLOW_FILE_MODS`), resolves the **WordPress user** plugin
+  changes will act as, and checks what the identity can write and the free
+  space. Nothing is changed. A ready site prints `✓ ready` and those
   facts; a failure prints `✗ <code>: <message>` plus remedies (e.g. the
   sudoers line to add, `--plugins-dir`, `--wp-cli`, `--trust-new-host-key`,
   `ssh-keygen -R`). `add` asks `The test failed (<code>). Save site '<id>'
@@ -449,6 +450,21 @@ Site flags (shared by `add` and `edit`): `[--url <URL>] [--wp-cli "<CMD>"]
   The keywords `auto`/`login` are lowercase; `--run-as Auto` or `LOGIN` is
   refused (`… in any letter case`), and so is `--owner Auto`. `login` is no
   keyword for `--owner`, so `--owner login`/`Login`/`LOGIN` name a user.
+- **WordPress user** (`--wp-user`): who plugin changes act as in WordPress
+  (WP-CLI `--user=<ID>`; reads never set one). Unset (default): apvm picks
+  the lowest-ID administrator that may act on plugins (a super admin on
+  multisite) on **every run**, never saved. `--wp-user <LOGIN|EMAIL|ID>`
+  names one (checked by each probe: `wp_user_invalid` if unknown or not
+  eligible); `--no-wp-user` stores `wp_user: false` = no user, on purpose.
+  `--wp-user false` stores the **login** `false`; only `--no-wp-user` means
+  none. `--unset wp-user` goes back to picking; `--wp-user ""` is refused
+  (`to clear it: --unset wp-user`); both flags together is exit 2. `test`
+  shows `WordPress user  admin (#1, picked)` / `ops (#7, wp_user)` /
+  `none (wp_user: false)`, or `none` + the warning `wp_user_missing` (no
+  eligible user: the test **passes**, but plugin changes will be blocked;
+  remedies: `apvm site edit <ID> --wp-user <LOGIN|EMAIL|ID>` or
+  `--no-wp-user`). `list`/`show` print `picked` when unset, `none` for
+  `false`.
 - Paths (`--path`, `--plugins-dir`, `--tmp-dir`) are on the server and must be
   absolute and canonical. Refused input names the flag; an empty value
   (`--url ""`) is refused with `to clear it: --unset url`.
@@ -457,6 +473,7 @@ Site flags (shared by `add` and `edit`): `[--url <URL>] [--wp-cli "<CMD>"]
 apvm site add shop --server eu-1 --path /var/www/shop --url https://shop.example.com   # probes first
 apvm site add legacy --server eu-1 --path /srv/legacy --wp-cli "/usr/bin/php8.3 /opt/wp-cli.phar" --run-as login
 apvm site edit shop --owner ftpuser:www-data --ownership check --unset url
+apvm site edit shop --wp-user ops@example.com   # or --no-wp-user, --unset wp-user
 apvm site list --server eu-1 --json
 apvm site show shop
 apvm site test shop                       # one site
