@@ -251,32 +251,24 @@ pub struct PlanFacts {
     pub wp_user_missing: bool,
 }
 
-impl From<&SiteFacts> for PlanFacts {
-    /// The planner's subset of the probe's facts, with a WordPress user
-    /// assumed ([`PlanFacts::of`] knows whether there is one).
-    fn from(facts: &SiteFacts) -> Self {
-        Self {
-            multisite: facts.multisite,
-            disallow_file_mods: facts.disallow_file_mods,
-            php_version: facts.php_version.clone(),
-            wp_version: facts.wp_version.clone(),
-            wp_user_missing: false,
-        }
-    }
-}
-
 impl PlanFacts {
     /// The planner's facts from a whole probe: its site facts, and whether
     /// lifecycle commands lack a WordPress user (none resolved, and the
-    /// site's `wp_user` is not `false`).
+    /// site's `wp_user` is not `false`). The only constructor from a probe:
+    /// the site facts alone cannot tell `wp_user_missing`, so there is no
+    /// `From<&SiteFacts>` that would assume a user.
     ///
     /// # Arguments
     ///
     /// * `probe` - The site's probe
     pub fn of(probe: &SiteProbe) -> Self {
+        let facts: &SiteFacts = &probe.facts;
         Self {
+            multisite: facts.multisite,
+            disallow_file_mods: facts.disallow_file_mods,
+            php_version: facts.php_version.clone(),
+            wp_version: facts.wp_version.clone(),
             wp_user_missing: probe.wp_user.is_none() && !probe.wp_user_off(),
-            ..Self::from(&probe.facts)
         }
     }
 }
