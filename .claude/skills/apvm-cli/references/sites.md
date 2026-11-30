@@ -417,6 +417,8 @@ authority).
 | `not_wordpress`, `wp_not_installed` | No WordPress at `--path`, or no tables | check `--path` (or `wp core install`) |
 | `timeout` | A probe step ran past the site's `--timeout` (default 300 s), or a server's test past 60 s plus the connect timeout of the server and each jump host | `--timeout <SECS>` for a site; for a server, try again |
 | `probe_failed` | A step printed something apvm cannot read with certainty | the message says which step |
+| `wp_user_invalid` | The site's `wp_user` is not a WordPress user of the site, or cannot act on plugins (single site: its capabilities lack `activate_plugins`, `install_plugins` or `delete_plugins`; multisite: not a super admin) | the message names the user WordPress found; set the site's `wp_user` (inventory file) to an administrator, or to `false` |
+| `wp_user_missing` | **A warning, not a failure** (the test passes, reads work): `wp_user` is unset and no user is eligible, so plugin changes will be blocked | set the site's `wp_user` (inventory file) to an administrator (a super admin on multisite), or to `false` to run without a user |
 
 Remedies name `apvm server edit <ID> …` / `apvm site edit <ID> …` for a
 record in the inventory, and the flags to pass for one `add` is adding.

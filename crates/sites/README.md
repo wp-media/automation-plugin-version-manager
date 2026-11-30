@@ -233,7 +233,7 @@ one cannot be built (plan §6.1). sshd runs commands through the login shell
 | `UploadScript` | upload delivery (stdin carries a file): `sh -c '<script>'`, parsed by the login shell, so its values must match `^[A-Za-z0-9._/+-]+$` and its one-line template has neither `\\` nor `\'` |
 | `Identity` | who runs a command: the login user, `sudo -n -u U [-g G] --` or `runuser -u U -g G --`; names follow the user rule (`AccountName`) |
 | `RootCommand` + `RootAccess` | the closed set of root commands, through `sudo -n -u root --` or a root login: `stat` of a directory (uid, gid, mode, file type, then the names, one per line) or of a plugin entry (its file type), and the guarded `chown -R -P -h --from=+F:+FG -- +U:+G` of `mirror-root` sites (numeric ids: GNU `chown` would read a bare `1001` as a user name first) |
-| `WpCli` | `env -u EDITOR -u PHPRC … -u WP_CONFIG_PATH WP_CLI_CONFIG_PATH=/dev/null PAGER=cat <wp_cli> --skip-packages --exec='umask(umask() & ~0<g>);' --path=… [--url=…] <args>`, with `<g>` from the plugins directory's `FileMode`. `env -u` removes the 18 variables that make WP-CLI 2.12 or PHP load code, run another program or behave differently (`WP_CLI_REQUIRE`, `EDITOR`, `WP_CLI_CACHE_DIR`, `WP_CLI_EARLY_REQUIRE`, `PHPRC`, `PHP_INI_SCAN_DIR`, `WP_CLI_ALLOW_ROOT`, …). Arguments may hold any character but NUL, but cannot set a WP-CLI global parameter (WP-CLI reads them anywhere, even after `--`) other than plan §6.12's overrides: `--url=…` (a valid site URL), `--user=…`, `--skip-plugins[=…]`, `--skip-themes[=…]`, `--debug[=…]`, `--quiet` |
+| `WpCli` | `env -u EDITOR -u PHPRC … -u WP_CONFIG_PATH WP_CLI_CONFIG_PATH=/dev/null PAGER=cat <wp_cli> --skip-packages --exec='umask(umask() & ~0<g>);' --path=… [--url=…] [--user=<id>] <args>`, with `<g>` from the plugins directory's `FileMode`. `env -u` removes the 18 variables that make WP-CLI 2.12 or PHP load code, run another program or behave differently (`WP_CLI_REQUIRE`, `EDITOR`, `WP_CLI_CACHE_DIR`, `WP_CLI_EARLY_REQUIRE`, `PHPRC`, `PHP_INI_SCAN_DIR`, `WP_CLI_ALLOW_ROOT`, …). Arguments may hold any character but NUL, but cannot set a WP-CLI global parameter (WP-CLI reads them anywhere, even after `--`) other than plan §6.12's overrides: `--url=…` (a valid site URL), `--user=…`, `--skip-plugins[=…]`, `--skip-themes[=…]`, `--debug[=…]`, `--quiet` |
 | `Nonce` | the per-call random marker; only stdout after its line is the payload |
 
 Every script is one brace group, `{ LC_ALL=C; export LC_ALL … }`: the shell
@@ -509,10 +509,17 @@ per step, each step's commands reporting their own status:
   hermetic shape; sudo's refusals (sudo 1.9 and sudo-rs wording) are
   classified with a targeted `sudo -n -l`, and the message names the
   sudoers line to add.
-- **W (WordPress):** the constant site facts snippet; WP-CLI's own "not a
+- **W (WordPress):** the constant site facts snippet, with
+  `--user=<wp_user>` when the site names one; WP-CLI's own "not a
   WordPress installation" and "not installed" errors become
   `not_wordpress` / `wp_not_installed`; `WP_CLI_VERSION` must match `cli
-  version`.
+  version`. The WordPress user (plan §6.16, `SiteProbe::wp_user`): the
+  configured one when eligible (`allcaps` grant the three plugin
+  capabilities; on multisite, a super admin), else `wp_user_invalid`
+  (also WP-CLI's `Invalid user` error); unset, the snippet's pick (the
+  lowest-ID eligible user), or none with the `wp_user_missing` warning;
+  `wp_user: false`, none. A login breaking the free-text rule is shown as
+  `#<id>`.
 - **O:** `realpath(WP_PLUGIN_DIR)` must be step H's directory.
 - **C:** `test -w`, `df -Pk`: warnings (`ProbeWarning`), never failures.
 
@@ -525,7 +532,10 @@ the built-in `wp` are (`HostFacts`); no sudo, no walk.
 identity (`run`), with the transport's truncation flag passed to the
 parsers. Plugin lists read in a session are bound to it (`SitePlugins`), and
 commands that name a plugin run only through `run_on(&SiteTarget, TargetOp)`
-with a target of that session.
+with a target of that session. Commands that change plugins
+(`CommandKind::is_mutation()`) carry `--user=<id>`; with no resolved user
+and `wp_user` not `false`, `Session` refuses them with `wp_user_missing`
+(`Error::WpUserMissing`) and nothing runs. Reads never carry a user.
 
 ## Errors
 
@@ -565,10 +575,12 @@ with a target of that session.
   says whether the script had started);
 - `sudo_missing`, `sudo_password_required`, `sudo_not_allowed`,
   `sudo_requiretty`, `owner_is_root`, `plugins_dir_mismatch`,
-  `wp_cli_missing`, `not_wordpress`, `wp_not_installed`, `probe_failed`: the
-  probe's failures (`Error::Probe` with its `ProbeFailure`);
-  `plugins_dir_not_writable` is a probe warning's code
-  (`ProbeWarning::code`); a killed local transport is `process_failed`
+  `wp_cli_missing`, `not_wordpress`, `wp_not_installed`, `probe_failed`,
+  `wp_user_invalid`: the probe's failures (`Error::Probe` with its
+  `ProbeFailure`); `plugins_dir_not_writable` and `wp_user_missing` are
+  probe warnings' codes (`ProbeWarning::code`); `wp_user_missing` is also
+  `Session`'s refusal of a change without a user
+  (`Error::WpUserMissing`); a killed local transport is `process_failed`
   (`Error::Killed`).
 
 `Error::problems()` lists the located problems, so a front end can print
