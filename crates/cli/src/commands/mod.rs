@@ -15,7 +15,7 @@ mod site;
 mod skill;
 pub mod uninstall;
 pub mod update;
-mod wp;
+pub mod wp;
 
 pub use build::BuildArgs;
 pub use cache::CacheArgs;
@@ -25,3 +25,4 @@ pub use info::InfoArgs;
 pub use server::ServerArgs;
 pub use site::SiteArgs;
 pub use skill::SkillArgs;
+pub use wp::WpArgs;

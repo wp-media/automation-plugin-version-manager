@@ -1,7 +1,7 @@
 ---
 name: apvm-cli
-description: Build, inspect, and manage versions of the WP-Media WordPress plugins registered in apvm (BackWPup — `free`, `pro-de`, `pro-en` variants — WP Rocket, and Imagify) with the apvm CLI (Automation Plugin Version Manager). Covers `apvm build` (from a PR, branch, tag, commit, or GitHub Release), `apvm list` / `apvm info` (registered plugins), `apvm cache` (info / clean / gc / verify / repair / clear), `apvm config` (token, cache-dir, cache), `apvm server` (SSH servers and defaults of the site inventory, `~/.apvm/inventory.json`; `test` checks SSH), `apvm site` (WordPress sites on those servers: path, URL, WP-CLI, identity, owner; `test` probes), `apvm group` (named lists of sites), `apvm skill` (install/uninstall this skill), `apvm update`, and `apvm uninstall`. Use when the user mentions apvm, asks to build BackWPup / WP Rocket / Imagify from a PR/branch/tag/commit/release, asks about or invokes any apvm subcommand, or hits an apvm-related error (token, cache, build failure).
-when_to_use: Trigger on requests like "build backwpup from PR 123", "what plugins does apvm know about", "clean the apvm cache", "set my GitHub token for apvm", "update apvm", "download the latest release of imagify", "install the apvm skill", "add a server to apvm", "set apvm's default SSH key", "add a WordPress site to apvm", "list apvm's sites", "put these sites in an apvm group", or any direct `apvm <subcommand>` invocation. Also trigger when the user references a plugin artifact path under `~/.apvm/` or asks about the WP Media plugin version manager.
+description: Build, inspect, and manage versions of the WP-Media WordPress plugins registered in apvm (BackWPup — `free`, `pro-de`, `pro-en` variants — WP Rocket, and Imagify) with the apvm CLI (Automation Plugin Version Manager). Covers `apvm build` (from a PR, branch, tag, commit, or GitHub Release), `apvm list` / `apvm info` (registered plugins), `apvm cache` (info / clean / gc / verify / repair / clear), `apvm config` (token, cache-dir, cache), `apvm server` (SSH servers of the site inventory, `~/.apvm/inventory.json`; `test` checks SSH), `apvm site` (WordPress sites on those servers; `test` probes them), `apvm group` (named lists of sites), `apvm wp list` (plugins on those sites, variants shown), `apvm skill` (this skill), `apvm update`, and `apvm uninstall`. Use when the user mentions apvm, asks to build BackWPup / WP Rocket / Imagify from a PR/branch/tag/commit/release, asks about or invokes any apvm subcommand, or hits an apvm-related error (token, cache, build failure).
+when_to_use: Trigger on requests like "build backwpup from PR 123", "what plugins does apvm know about", "clean the apvm cache", "set my GitHub token for apvm", "update apvm", "download the latest release of imagify", "install the apvm skill", "add a server to apvm", "add a WordPress site to apvm", "list apvm's sites", "put these sites in an apvm group", "which plugins are on the qa sites", or any direct `apvm <subcommand>` invocation. Also trigger when the user references a plugin artifact path under `~/.apvm/` or asks about the WP Media plugin version manager.
 allowed-tools: Bash(apvm *)
 ---
 
@@ -54,7 +54,7 @@ Binary path (after install): `~/.apvm/bin/apvm`. Version in this repo: **3.3.0**
   are skipped when stderr is not a TTY (pipes/CI) and never change the exit
   code — only `apvm update` itself can fail.
 - **`APVM_INVENTORY=<path>`** — use another site inventory file instead of
-  `~/.apvm/inventory.json` for one invocation (all `apvm server`, `apvm site` and `apvm group` commands). An
+  `~/.apvm/inventory.json` for one invocation (all `apvm server`, `apvm site`, `apvm group` and `apvm wp` commands). An
   empty value means the default; a relative path is relative to the current
   directory. Like `APVM_CACHE_DIR`, only set it when asked to isolate (tests,
   CI, developing apvm itself).
@@ -71,6 +71,8 @@ Binary path (after install): `~/.apvm/bin/apvm`. Version in this repo: **3.3.0**
 | `~/.apvm/update-check.json`| Background update-notifier state (throttle) |
 | `~/.apvm/cache/`           | Default artifact cache store (SQLite)       |
 | `~/.apvm/inventory.json`   | Site inventory: servers, sites, groups (`0600`; `APVM_INVENTORY` overrides) |
+| `~/.apvm/ssh-mux/`         | Shared SSH connections' sockets (`0700`)    |
+| `~/.apvm/logs/sites/`      | Run logs of `apvm wp` commands (`<UTC time>-<command>.log`, `0600`, newest 50 kept) |
 
 ---
 
@@ -520,6 +522,63 @@ apvm group remove qa -y
 
 ---
 
+### `apvm wp <SUBCMD>`
+
+Works on the **plugins of the inventory's sites** over SSH, as the site's
+identity (see the probe under `apvm site`). Full reference:
+[references/sites.md](references/sites.md#apvm-wp-list--plugins-on-sites).
+
+| Subcommand | Arguments |
+|------------|-----------|
+| `list` | `TARGETS [<SLUG>… \| --project <NAME>] [--status active\|active-network\|inactive\|must-use\|dropin] [--json] [-j\|--jobs <N>]` — read-only: every plugin of each site (must-use plugins and drop-ins included), in WP-CLI's order |
+
+- **TARGETS** (at least one; repeatable, comma lists, a union in inventory
+  order): `-s|--site <ID>`, `-g|--group <ID>`, `--server <ID>`,
+  `--all-sites`. None is exit 2; an unknown id is exit 1 before connecting.
+- **Filters:** `<SLUG>…` keeps what WP-CLI takes for each slug (`akismet`,
+  `hello`, `backwpup-pro`); `--project backwpup` keeps `backwpup` and
+  `backwpup-pro` (an unknown project names the known ones; not with
+  slugs: exit 2); `--status` keeps exactly that status (`active` does not
+  include `active-network`). A site with nothing to show prints
+  `no plugins` / `no matching plugins`.
+- **Variants:** BackWPup's NAME column ends with its variant: `(free)` for
+  `backwpup`; `(pro-de)` / `(pro-en)` for `backwpup-pro`, told apart by
+  `grep -F` of its license file on the site; `(pro-?)` when neither or
+  both match, a check cannot tell (the file missing, unreadable or not a
+  regular file, a refused sudo: also a warning), or apvm cannot single
+  the plugin out in its `backwpup-pro/` folder.
+- Per site: probe → `wp plugin list` (plugins skipped) → marker checks;
+  `-j` sites at once (default 4, max 32; at most 4 per server); a site
+  that cannot be reached is retried twice (after 1 s and 3 s). Progress
+  goes to stderr (live on a terminal, `site: step` lines otherwise).
+- **Output:** one table `SITE  PLUGIN  STATUS  VERSION  NAME` (site text
+  escaped), then `✗ <site>: <code>: <message>` per failed site + `  diagnose:
+  apvm site test <site>` (`ssh_*`, `sudo_*`, probe codes) or `  diagnose:
+  see the run log <path>` (other codes, and the variant markers step's
+  `probe_failed`), then `N of M sites listed; K
+  failed. Log: <path>` (or `N sites listed. Log: …`). Site warnings (PHP
+  notices around the list, unnamed plugins, both markers matching, `cannot
+  read the variant markers of '<slug>' (exit N: …)`) are `warn <site>: …`
+  lines on stderr.
+- **Exit:** 0 when every site was listed; **1 when any site could not be
+  listed** (the others are still shown), with `Error: site '<id>' could
+  not be listed (<code>)` or `Error: N of M sites could not be listed`.
+- `--json`: `{"schema": 1, "ok", "sites": [{"site", "ok": true,
+  "attempts", "plugins": [{"name", "status", "version", "file", "title",
+  "variant", "variant_known"}], "unnamed", "warnings"} | {"site", "ok":
+  false, "attempts", "error": {"code", "message"}}], "warnings", "log"}` —
+  `variant` is the name, `pro-?` when undetermined (ends in `?`,
+  `variant_known: false`), `null` (both) for plugins without variants.
+
+```sh
+apvm wp list -s shop                         # every plugin on one site
+apvm wp list -g qa backwpup-pro              # one plugin on a group's sites
+apvm wp list --all-sites --project backwpup --json
+apvm wp list --server eu-1 --status active -j 8
+```
+
+---
+
 ### `apvm skill <SUBCMD> [-g|--global]`
 
 Installs or removes **this very skill** (`apvm-cli`) as a
@@ -653,6 +712,7 @@ Required for private repos and PR builds. Recommended for public repos
 | `✗ sudo_password_required` / `sudo_not_allowed` / `sudo_requiretty` | The login user cannot run WP-CLI as the site's identity without a password; the message names the sudoers line to add (`deploy ALL=(www-data : www-data) NOPASSWD: ALL`). |
 | `Error: <kind> '<id>' was not added: its test failed (<code>)…` | `server add`/`site add` tested the record, the test failed, and it was not saved (answered no, or stdin is not a terminal). Fix the problem, or pass `--no-test`. |
 | `Error: N of M sites failed the test` / `site '<id>' failed its test (<code>)` | `site test` (or `server test`) printed every result; at least one failed. Exit 1. With `--json` the report has `"ok": false`. |
+| `Error: N of M sites could not be listed` / `site '<id>' could not be listed (<code>)` | `apvm wp list` showed every site it could list and a `✗ <site>: <code>: …` line for each one it could not, with its `diagnose:` line (`apvm site test <site>` for SSH, sudo and probe codes, which prints remedies; otherwise the run log). Exit 1. |
 | `Error: invalid server '<id>':` + one `--flag: …` line per problem | The listed flag values break a rule (see [references/sites.md](references/sites.md)); nothing was written. |
 | `Error: <path>: invalid inventory:` + `servers[N].…` lines | The inventory file was edited by hand into an invalid state. apvm never rewrites it: fix the listed fields (or point `APVM_INVENTORY` elsewhere). |
 | `… is read-only: upgrade apvm to change it`                      | The inventory was written by a newer apvm. Reads work; run `apvm update` to edit it. |
@@ -689,8 +749,8 @@ apvm cache verify           # integrity check (exits 1 on issues)
 - [references/git-refs.md](references/git-refs.md) — full git reference format
   guide (auto-detection, explicit prefixes, `tag:` / `release:` keyword refs).
 - [references/sites.md](references/sites.md) — the site inventory,
-  `apvm server`, `apvm site` and `apvm group` (flags, rules, output,
-  `--json`, error codes).
+  `apvm server`, `apvm site`, `apvm group` and `apvm wp list` (flags,
+  rules, output, `--json`, error codes).
 - Source of truth: `crates/cli/src/main.rs`, `crates/cli/src/commands/*.rs`,
   and `crates/cli/README.md` in this repo.
 - Always trust `apvm <command> --help` over this file when they disagree —

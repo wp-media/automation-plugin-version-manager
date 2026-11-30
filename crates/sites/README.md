@@ -197,7 +197,8 @@ Resolution is pure: it reads an `Inventory`, never the disk or the network.
 
 apvm-core builds them from its builders, so this crate holds no
 plugin-specific code. A project has variants on every slug or on none.
-Same-slug variants need markers that cannot overlap.
+Same-slug variants need markers in one file that cannot overlap (a missing
+marker file then means an unknown layout, never another variant).
 
 ## Package inspection
 
