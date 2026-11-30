@@ -436,8 +436,8 @@ struct ItemDraft {
 }
 
 impl ItemDraft {
-    /// Block the item for `reason` (dropping its steps and its switch
-    /// notes), unless it is blocked already.
+    /// Block the item for `reason` (dropping its steps and the notes that
+    /// describe them), unless it is blocked already.
     ///
     /// # Arguments
     ///
@@ -457,9 +457,7 @@ impl ItemDraft {
     fn block_over(&mut self, reason: BlockReason) {
         self.item.disposition = Disposition::Blocked(reason);
         self.steps.clear();
-        self.item
-            .notes
-            .retain(|note| !matches!(note, PlanNote::Switch { .. }));
+        drop_step_notes(&mut self.item.notes);
     }
 
     /// Whether its steps will run.
@@ -553,6 +551,36 @@ impl ItemDraft {
             Undetermined::Sibling { why, .. } => **why == Undetermined::Shadowed,
             _ => false,
         }
+    }
+}
+
+/// Drop the notes that describe an item's steps (a switch, a sibling left
+/// active next to its activation, what its removal does to shared data):
+/// a blocked item runs none, so it carries none. What the site holds
+/// ([`PlanNote::VariantReplaced`]) stays.
+///
+/// # Arguments
+///
+/// * `notes` - The item's notes
+fn drop_step_notes(notes: &mut Vec<PlanNote>) {
+    notes.retain(|note| !describes_steps(note));
+}
+
+/// Whether a note describes what an item's steps do, so it only holds
+/// while the item acts.
+///
+/// # Arguments
+///
+/// * `note` - The note
+fn describes_steps(note: &PlanNote) -> bool {
+    // Exhaustive on purpose: a new note must decide.
+    match note {
+        PlanNote::Switch { .. }
+        | PlanNote::SiblingStaysActive { .. }
+        | PlanNote::SharedDataKept { .. }
+        | PlanNote::SharedDataRemoved { .. }
+        | PlanNote::SharedDataUnknown { .. } => true,
+        PlanNote::VariantReplaced { .. } => false,
     }
 }
 
@@ -1761,8 +1789,7 @@ fn finish(draft: &SiteDraft, sources: &[PlannedSource], hints: &PluginHints) -> 
             item.disposition = Disposition::Blocked(BlockReason::DependencyCycle {
                 members: members.clone(),
             });
-            item.notes
-                .retain(|note| !matches!(note, PlanNote::Switch { .. }));
+            drop_step_notes(&mut item.notes);
         }
     }
     settle_shared_data_notes(&mut items, &sequenced.steps, &draft.data_active);

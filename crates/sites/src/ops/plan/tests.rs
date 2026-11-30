@@ -1883,6 +1883,74 @@ fn shared_data_notes_follow_the_steps_left_after_a_cycle() {
 }
 
 #[test]
+fn an_item_blocked_by_a_cycle_keeps_no_action_notes() {
+    // Same site as above: free's item is blocked by the cycle, so the
+    // sibling and shared-data notes its reset would have earned go with
+    // its steps, while pro (which still acts) keeps its own.
+    let mut input = site(&[
+        ("backwpup/backwpup.php", "active"),
+        ("backwpup-pro/backwpup.php", "active"),
+        ("x/x.php", "active"),
+    ]);
+    input.requires.insert(slug("backwpup"), slugs(&["x"]));
+    input.requires.insert(slug("x"), slugs(&["backwpup"]));
+    input.requires.insert(slug("backwpup-pro"), Vec::new());
+    let request = OperationRequest::Reset {
+        plugins: named(&["backwpup", "x", "backwpup-pro"]),
+        reactivate: true,
+        keep_siblings: true,
+    };
+    let plan = plan_on(request, input);
+    assert_eq!(blocked_code(&plan, "backwpup"), Some(Code::DependencyCycle));
+    assert_eq!(blocked_code(&plan, "x"), Some(Code::DependencyCycle));
+    assert_eq!(item(&plan, "backwpup").notes, []);
+    assert_eq!(item(&plan, "x").notes, []);
+    assert_eq!(disposition(&plan, "backwpup-pro"), &Disposition::Act);
+    assert_eq!(
+        item(&plan, "backwpup-pro").notes,
+        [
+            PlanNote::SiblingStaysActive {
+                sibling: slug("backwpup")
+            },
+            PlanNote::SharedDataKept {
+                sibling: slug("backwpup")
+            }
+        ]
+    );
+}
+
+#[test]
+fn blocking_drops_only_the_notes_that_describe_steps() {
+    let replaced = PlanNote::VariantReplaced {
+        from: SiteVariant::Known("pro-de".into()),
+        from_version: Some("5.7.6".into()),
+        to: "pro-en".into(),
+        to_version: None,
+    };
+    let mut notes = vec![
+        PlanNote::Switch { sibling: slug("a") },
+        replaced.clone(),
+        PlanNote::SiblingStaysActive { sibling: slug("a") },
+        PlanNote::SharedDataKept { sibling: slug("b") },
+        PlanNote::SharedDataRemoved { sibling: slug("c") },
+        PlanNote::SharedDataUnknown {
+            sibling: slug("d"),
+            why: Undetermined::Ambiguous,
+        },
+    ];
+    drop_step_notes(&mut notes);
+    assert_eq!(notes, std::slice::from_ref(&replaced));
+    let mut draft = new_item(slug("pro"), None, Now::Absent);
+    draft.item.notes = vec![
+        PlanNote::SiblingStaysActive { sibling: slug("a") },
+        replaced.clone(),
+    ];
+    draft.block(BlockReason::AlreadyInstalled);
+    assert_eq!(draft.item.notes, [replaced]);
+    assert!(draft.steps.is_empty());
+}
+
+#[test]
 fn shared_data_notes_are_settled_by_the_pass_one_steps() {
     let note_item = |notes: Vec<PlanNote>| PlanItem {
         slug: slug("pro"),
@@ -2371,7 +2439,8 @@ fn installing_both_siblings_with_activate_conflicts_under_every_policy() {
                 item(&plan, other)
                     .notes
                     .iter()
-                    .all(|n| !matches!(n, PlanNote::Switch { .. }))
+                    .all(|n| !matches!(n, PlanNote::Switch { .. })),
+                "{label}"
             );
         }
     }
