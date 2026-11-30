@@ -372,6 +372,18 @@ pub enum StagingWarning {
         /// `find`'s last stderr line, escaped.
         line: Option<String>,
     },
+    /// The stale sweep did not run: the identity owns the temporary
+    /// directory and others may write it (sticky), so it could rename
+    /// their entries; old staging directories may remain.
+    #[error(
+        "old staging directories in {} were not removed: others may write it, \
+         and the site's identity owns it",
+        quoted(dir)
+    )]
+    SweepSkipped {
+        /// The site's `remote_tmp_dir`.
+        dir: String,
+    },
     /// A directory's free space could not be read, so it was not checked.
     #[error("the free space of {} is unknown; it was not checked", where_(dir))]
     SpaceUnknown {
@@ -725,10 +737,7 @@ fn read_created(tmp: &str, outputs: &[StepOutput]) -> Result<(StagingDir, Option
             reason,
         }));
     };
-    let warning = (!sweep.success()).then(|| StagingWarning::SweepFailed {
-        dir: tmp.to_string(),
-        line: last_line(&sweep.stderr),
-    });
+    let warning = sweep_warning(tmp, sweep);
     if made.status == commands::GUARD_REFUSED {
         // The check's own lines start with `apvm: `.
         let line = last_line(&made.stderr).map(|line| {
@@ -755,6 +764,26 @@ fn read_created(tmp: &str, outputs: &[StepOutput]) -> Result<(StagingDir, Option
         })
     })?;
     Ok((dir, warning))
+}
+
+/// What the stale sweep's output says: nothing when it succeeded,
+/// [`StagingWarning::SweepSkipped`] when the identity owns the temporary
+/// directory and others may write it, else [`StagingWarning::SweepFailed`].
+///
+/// # Arguments
+///
+/// * `tmp` - The site's `remote_tmp_dir`
+/// * `sweep` - The sweep's output
+fn sweep_warning(tmp: &str, sweep: &StepOutput) -> Option<StagingWarning> {
+    let dir = tmp.to_string();
+    match sweep.status {
+        0 => None,
+        commands::SWEEP_SKIPPED => Some(StagingWarning::SweepSkipped { dir }),
+        _ => Some(StagingWarning::SweepFailed {
+            dir,
+            line: last_line(&sweep.stderr),
+        }),
+    }
 }
 
 /// The free space measured before an upload.
