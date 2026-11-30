@@ -76,9 +76,9 @@ pub mod probe;
 pub mod snippets;
 mod state;
 
-pub use command::{
-    ActivationScope, CommandKind, DeactivateMode, InstallMode, StagedZip, WpCommand, WpSite,
-};
+/// Where `plugin install` reads an uploaded zip (built in [`remote`](crate::remote)).
+pub use crate::remote::StagedZip;
+pub use command::{ActivationScope, CommandKind, DeactivateMode, InstallMode, WpCommand, WpSite};
 pub use parse::{
     BootCheck, CommandOutput, Notices, OutputDefect, Parsed, RequiresPlugins, SiteFacts,
     WpCliVersion,
