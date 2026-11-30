@@ -617,6 +617,19 @@ impl Error {
         }
     }
 
+    /// How the remote call ended, for an error of a call that started (an
+    /// ssh failure, a timeout, a kill, a script the server did not run):
+    /// what a command event reports. `None` when nothing was sent (a
+    /// local failure, a refusal, a parse error).
+    pub(crate) fn exit(&self) -> Option<Exit> {
+        match self {
+            Self::Ssh(_) => Some(Exit::TransportFailed),
+            Self::Timeout { .. } => Some(Exit::TimedOut),
+            Self::Killed { exit } | Self::ScriptNotRun { exit, .. } => Some(*exit),
+            _ => None,
+        }
+    }
+
     /// The located problems this error carries, those of an unreadable newer
     /// inventory included (empty for errors without any), so front ends can
     /// list them one per line.
@@ -927,9 +940,21 @@ mod tests {
                 Code::WpNotInstalled,
             ),
         ];
-        for (error, code) in cases {
+        let exits = [
+            Some(Exit::TimedOut),
+            Some(Exit::Killed { signal: None }),
+            Some(Exit::Status(1)),
+            None,
+        ];
+        for ((error, code), exit) in cases.into_iter().zip(exits) {
             assert_eq!(error.code(), code, "{error}");
+            assert_eq!(error.exit(), exit, "{error}");
         }
+        let refused = Error::WpUserMissing {
+            site: "s".into(),
+            command: "plugin activate",
+        };
+        assert_eq!(refused.exit(), None, "nothing was sent");
         assert_eq!(
             Error::Killed {
                 exit: Exit::Killed { signal: None }

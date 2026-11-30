@@ -16,6 +16,7 @@
 //! transport.
 
 pub(crate) mod apply;
+pub(crate) mod events;
 pub mod model;
 mod order;
 pub mod plan;

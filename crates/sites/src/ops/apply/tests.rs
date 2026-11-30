@@ -14,7 +14,7 @@ use crate::ops::model::{
 use crate::ops::plan::{BatchPlan, Bound, plan};
 use crate::progress::ClosureReporter;
 use crate::remote::fake::{FakeTransport, Reply};
-use crate::remote::{BoxFuture, Delivery, Execution, Request, Transport};
+use crate::remote::{BoxFuture, Delivery, Execution, Exit, Request, Transport};
 use crate::wp::parse::{Notices, OutputDefect};
 use crate::wp::probe::tests::{Host, happy, happy_with_user, site};
 use crate::wp::probe::{SiteProbe, probe};
@@ -181,6 +181,9 @@ pub(crate) struct FakeState {
     pub(crate) requires_fail: bool,
     /// Whether `REGULAR_PLUGINS` reads fail.
     pub(crate) regular_fails: bool,
+    /// How many of the next `REGULAR_PLUGINS` and `Requires Plugins`
+    /// reads lose their connection (then they answer).
+    pub(crate) pending_lost: usize,
     /// Every WP-CLI script after the probes, in order.
     pub(crate) scripts: Vec<String>,
     /// Every command, as `verb slug` (`list`, `boot`, `regular`,
@@ -262,6 +265,10 @@ impl FakeSite {
             state
                 .ops
                 .push(if regular { "regular" } else { "list" }.into());
+            if regular && state.pending_lost > 0 {
+                state.pending_lost -= 1;
+                return Reply::status(255, "", LOST);
+            }
             if state.reads_fail > 0 || (regular && state.regular_fails) {
                 state.reads_fail = state.reads_fail.saturating_sub(1);
                 return Reply::status(255, "", LOST);
@@ -285,6 +292,10 @@ impl FakeSite {
         }
         if let Some(slug) = word_after(script, "'plugin' 'get' '") {
             state.ops.push(format!("requires {slug}"));
+            if state.pending_lost > 0 {
+                state.pending_lost -= 1;
+                return Reply::status(255, "", LOST);
+            }
             return if state.requires_fail {
                 Reply::status(1, "", "Error: The plugin could not be found.\n")
             } else {
@@ -466,6 +477,19 @@ fn planned(
 struct Events(Mutex<Vec<SiteEvent>>);
 
 impl Events {
+    /// The commands reported with their exits, in order.
+    fn exits(&self) -> Vec<(String, Exit)> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                SiteEvent::Command { command, .. } => Some((command.command.clone(), command.exit)),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The commands reported, in order.
     fn commands(&self) -> Vec<String> {
         self.0
@@ -943,16 +967,16 @@ async fn a_variant_switch_deactivates_before_it_activates() {
     assert_eq!(fake.status("backwpup"), "inactive");
     assert!(item(&report, "backwpup-pro").switched_off.is_empty());
     assert!(!report.files_changed, "activations change no files");
-    // Every command is reported, reads included.
+    // Every command is reported, reads included, named with its plugin.
     assert_eq!(
         events.commands(),
         [
             "wp plugin list",
-            "wp plugin deactivate",
+            "wp plugin deactivate backwpup",
             "wp plugin list",
-            "wp plugin activate",
+            "wp plugin activate backwpup-pro",
             "wp plugin list",
-            "wp option get",
+            "wp option get siteurl",
         ]
     );
 }
@@ -1050,11 +1074,22 @@ async fn a_lost_connection_is_re_read_into_done_failed_or_unknown() {
     assert_eq!(
         akismet.warnings,
         vec![ItemWarning::ConnectionLost {
-            command: "wp plugin deactivate".into(),
+            command: "wp plugin deactivate akismet".into(),
             code: Code::SshConnectionLost,
         }]
     );
-    // Not applied yet: the command may still be running, so unknown.
+    // Not applied yet: the command may still be running, so unknown. A
+    // command whose transport failed is reported too, and so is a read
+    // that failed.
+    let (_, _, events) = apply_with(deactivate(&["akismet"]), &rows, lost(true, 1)).await;
+    assert_eq!(
+        events.exits(),
+        [
+            ("wp plugin list".to_string(), Exit::Status(0)),
+            ("wp plugin deactivate akismet".into(), Exit::TransportFailed),
+            ("wp plugin list".into(), Exit::TransportFailed),
+        ]
+    );
     let (report, ..) = apply_with(deactivate(&["akismet"]), &rows, lost(false, 0)).await;
     assert_eq!(
         result(&report, "akismet"),

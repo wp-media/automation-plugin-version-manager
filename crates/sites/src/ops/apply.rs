@@ -40,16 +40,16 @@
 //! anything runs ([`Unavailable`]).
 
 use crate::error::{Code, Error};
+use crate::ops::events::{BOOT_CHECK, SiteCommands, target_label};
 use crate::ops::model::{Action, Cause, Disposition, PlanItem, SitePlan, Step, Unavailable};
 use crate::ops::plan::PlannedSource;
 use crate::ops::report::{ItemReport, ItemWarning, Outcome, SiteError, SiteReport, StepFailure};
 use crate::ops::runner::Retries;
 use crate::ops::verify::{Expect, Observed, expect_after, expect_before};
-use crate::progress::{CommandEvent, SiteEvent, SiteReporter};
-use crate::remote::Exit;
-use crate::session::{CommandRun, Read, Session, SitePlugins, SiteTarget, TargetOp};
+use crate::progress::{SiteEvent, SiteReporter};
+use crate::session::{Read, Session, SitePlugins, SiteTarget, TargetOp};
+use crate::wp::Slug;
 use crate::wp::parse::{self, BootCheck};
-use crate::wp::{Slug, WpCommand};
 
 #[cfg(all(test, unix))]
 mod hermetic;
@@ -368,7 +368,6 @@ pub(crate) fn boot_verdict(
     step: usize,
     check: std::result::Result<BootCheck, SiteError>,
 ) -> Verdict {
-    const COMMAND: &str = "wp option get siteurl";
     match check {
         Ok(BootCheck::Boots {
             notices,
@@ -395,13 +394,13 @@ pub(crate) fn boot_verdict(
                     .map(|m| format!(" ({m})"))
                     .unwrap_or_default()
             ),
-            failure(step, COMMAND.into(), Some(exit_code), message, None),
+            failure(step, BOOT_CHECK.into(), Some(exit_code), message, None),
         ),
         Ok(BootCheck::NoBoot { defect }) => ended(
             Outcome::Failed,
             Code::HealthCheckFailed,
             format!("WordPress did not finish booting with the plugin active: it {defect}"),
-            failure(step, COMMAND.into(), Some(0), None, None),
+            failure(step, BOOT_CHECK.into(), Some(0), None, None),
         ),
         // It loads every plugin and may still be running: in flight.
         Err(error) => Verdict::Ended(Box::new(Ending {
@@ -411,7 +410,7 @@ pub(crate) fn boot_verdict(
                 "the boot check did not complete and may still be running: {}",
                 error.message
             ),
-            failure: Some(failure(step, COMMAND.into(), None, None, None)),
+            failure: Some(failure(step, BOOT_CHECK.into(), None, None, None)),
             in_flight: true,
         })),
     }
@@ -578,6 +577,8 @@ pub(crate) struct Executor<'a, 't> {
     sources: &'a [PlannedSource],
     /// Receives the events.
     reporter: &'a dyn SiteReporter,
+    /// Runs and reports the commands.
+    commands: SiteCommands<'a>,
     /// When reads are tried again.
     retries: Retries,
 }
@@ -604,6 +605,7 @@ impl<'a, 't> Executor<'a, 't> {
             plan,
             sources,
             reporter,
+            commands: SiteCommands::new(reporter, plan.site.clone()),
             retries,
         }
     }
@@ -820,12 +822,11 @@ impl<'a, 't> Executor<'a, 't> {
                     format!("'{slug}' cannot be named in a command"),
                 ));
             };
-            self.session.run_on(&target, op).await
+            self.commands.run_on(self.session, &target, op).await
         };
-        let command = format!("wp {}", op_label(op));
+        let command = target_label(op, slug);
         let sent = match result {
             Ok(run) => {
-                self.command_event(&run);
                 let output = run.output();
                 Sent::Ran {
                     command,
@@ -901,59 +902,23 @@ impl<'a, 't> Executor<'a, 't> {
     ///
     /// * `read` - Which read
     async fn read(&self, read: Read) -> std::result::Result<SitePlugins, SiteError> {
-        let mut attempt = 1;
-        loop {
-            let error = match self.session.read_plugins(read).await {
-                Ok((run, plugins)) => {
-                    self.command_event(&run);
-                    match plugins {
-                        Ok(plugins) => return Ok(plugins),
-                        Err(error) => return Err(SiteError::from(&error)),
-                    }
-                }
-                Err(error) => error,
-            };
-            let Some(delay) = self.retries.delay_after(attempt, error.code()) else {
-                return Err(SiteError::from(&error));
-            };
-            attempt += 1;
-            tokio::time::sleep(delay).await;
-        }
+        self.commands
+            .retrying(self.retries, || self.commands.read(self.session, read))
+            .await
+            .map_err(|error| SiteError::from(&error))
     }
 
     /// The boot check (never retried: it loads every plugin).
     async fn boot(&self) -> std::result::Result<BootCheck, SiteError> {
         let run = self
-            .session
-            .run(&WpCommand::boot_check())
+            .commands
+            .boot_check(self.session)
             .await
             .map_err(|error| SiteError::from(&error))?;
-        self.command_event(&run);
         Ok(parse::boot_check(
             &run.output(),
             &self.session.probe().facts.siteurl,
         ))
-    }
-
-    /// Report a command that ran.
-    ///
-    /// # Arguments
-    ///
-    /// * `run` - The run
-    fn command_event(&self, run: &CommandRun) {
-        let output = run.output();
-        let command = CommandEvent::new(
-            format!("wp {}", run.kind().label()),
-            Exit::Status(run.exit_code()),
-            output.stdout(),
-            output.stderr(),
-            run.elapsed(),
-        )
-        .with_stdout_truncated(output.stdout_truncated());
-        self.reporter.report(&SiteEvent::Command {
-            site: self.plan.site.clone(),
-            command,
-        });
     }
 }
 
@@ -971,21 +936,6 @@ fn target_op(action: &Action) -> Option<TargetOp> {
         Action::Delete { .. } => TargetOp::Delete,
         _ => return None,
     })
-}
-
-/// The WP-CLI command of a session operation, for messages.
-///
-/// # Arguments
-///
-/// * `op` - The operation
-fn op_label(op: TargetOp) -> &'static str {
-    match op {
-        TargetOp::RequiresPlugins => "plugin get",
-        TargetOp::Activate(_) => "plugin activate",
-        TargetOp::Deactivate(..) => "plugin deactivate",
-        TargetOp::Uninstall | TargetOp::Reset => "plugin uninstall",
-        TargetOp::Delete => "plugin delete",
-    }
 }
 
 /// What a step does, for progress (`deactivating 'akismet'`).
