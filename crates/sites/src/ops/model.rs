@@ -156,6 +156,10 @@ pub enum OperationRequest {
         plugins: PluginSelection,
         /// Activate again afterwards (`--activate`).
         reactivate: bool,
+        /// With `reactivate`: keep an active sibling active instead of
+        /// switching it off, and allow activating siblings together
+        /// (`--keep-siblings`, plan §6.9).
+        keep_siblings: bool,
     },
     /// `apvm wp delete`: files only.
     Delete {
@@ -549,6 +553,14 @@ pub enum PlanNote {
         /// The sibling.
         sibling: Slug,
     },
+    /// Whether this sibling is active cannot be told, so whether the data
+    /// it shares is kept or removed cannot either.
+    SharedDataUnknown {
+        /// The sibling.
+        sibling: Slug,
+        /// Why its state cannot be told.
+        why: Undetermined,
+    },
     /// The install replaces one variant with another ("pro-de 5.7.6 →
     /// pro-en 5.7.7").
     VariantReplaced {
@@ -885,9 +897,9 @@ pub struct PendingReads {
     /// `Requires Plugins` is not in [`SiteInput::requires`] (`plugin get
     /// <slug> --fields=name,requires_plugins`), in slug order.
     pub requires: Vec<Slug>,
-    /// `REGULAR_PLUGINS` ([`SiteInput::regular`]): a plugin, or the sibling
-    /// an activation may switch off, may be hidden by a must-use plugin or
-    /// drop-in.
+    /// `REGULAR_PLUGINS` ([`SiteInput::regular`]): a plugin, the sibling an
+    /// activation may switch off, or the sibling whose shared data a
+    /// removal may take, may be hidden by a must-use plugin or drop-in.
     pub regular: bool,
 }
 

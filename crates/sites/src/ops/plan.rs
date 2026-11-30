@@ -338,6 +338,8 @@ enum Verb {
     Reset {
         /// `--activate`.
         reactivate: bool,
+        /// `--keep-siblings`.
+        keep_siblings: bool,
     },
     /// `delete`.
     Delete,
@@ -351,8 +353,8 @@ enum Verb {
 impl Op {
     /// Whether an activation of a conflicting sibling keeps the others
     /// active: `Some(keep_siblings)` for verbs that may activate on request
-    /// (`reset --activate` has no `--keep-siblings`: it switches), `None`
-    /// for those that never activate on request.
+    /// (`activate`, `install --activate`, `reset --activate`), `None` for
+    /// those that never do.
     fn keep_siblings(&self) -> Option<bool> {
         match self {
             Self::Install(install) => install.activate.map(|a| a.keep_siblings),
@@ -361,9 +363,13 @@ impl Op {
                 ..
             } => Some(activation.keep_siblings),
             Self::Lifecycle {
-                verb: Verb::Reset { reactivate: true },
+                verb:
+                    Verb::Reset {
+                        reactivate: true,
+                        keep_siblings,
+                    },
                 ..
-            } => Some(false),
+            } => Some(*keep_siblings),
             Self::Lifecycle { .. } => None,
         }
     }
@@ -486,11 +492,21 @@ impl ItemDraft {
         self.item.notes.push(PlanNote::Switch { sibling });
     }
 
-    /// Whether it is blocked because a must-use plugin or drop-in may hide
-    /// it or the sibling it would switch off.
+    /// Whether a must-use plugin or drop-in may hide what it needs to
+    /// know: it (blocked), the sibling it would switch off (blocked), or a
+    /// sibling whose shared data its removal may take (a note).
     fn is_shadowed(&self) -> bool {
+        let shared_data = self.item.notes.iter().any(|note| {
+            matches!(
+                note,
+                PlanNote::SharedDataUnknown {
+                    why: Undetermined::Shadowed,
+                    ..
+                }
+            )
+        });
         let Disposition::Blocked(BlockReason::Undetermined(why)) = &self.item.disposition else {
-            return false;
+            return shared_data;
         };
         match why {
             Undetermined::Shadowed => true,
@@ -554,7 +570,14 @@ fn split(request: OperationRequest) -> (Op, Vec<PackageSource>) {
         OperationRequest::Reset {
             plugins,
             reactivate,
-        } => (lifecycle(Verb::Reset { reactivate }, plugins), Vec::new()),
+            keep_siblings,
+        } => {
+            let verb = Verb::Reset {
+                reactivate,
+                keep_siblings,
+            };
+            (lifecycle(verb, plugins), Vec::new())
+        }
         OperationRequest::Delete { plugins } => (lifecycle(Verb::Delete, plugins), Vec::new()),
         OperationRequest::Ownership { plugins, fix } => {
             (lifecycle(Verb::Ownership { fix }, plugins), Vec::new())
@@ -1056,7 +1079,7 @@ fn installed_lifecycle(verb: Verb, slug: &Slug, active: Option<ActivationScope>)
         Verb::Delete => {
             Outcome::Steps(removal(slug, active, Action::Delete { slug: slug.clone() }))
         }
-        Verb::Reset { reactivate } => Outcome::Steps(reset(slug, active, reactivate)),
+        Verb::Reset { reactivate, .. } => Outcome::Steps(reset(slug, active, reactivate)),
         Verb::Ownership { fix } => {
             Outcome::Steps(vec![own(slug, OwnCheck::Full, fix, Phase::Ownership)])
         }
@@ -1536,13 +1559,16 @@ fn add_shared_data_notes(batch: &Batch<'_>, input: &SiteInput, items: &mut [Item
             continue;
         }
         for sibling in variants::data_siblings(batch.hints, &item.item.slug) {
-            let Observation::Regular(row) = observe(input, &sibling) else {
-                continue;
+            let note = match observe(input, &sibling) {
+                Observation::Regular(row) => {
+                    let stays = row.status().is_active() && !deactivated.contains(&sibling);
+                    variants::shared_data_note(sibling, stays)
+                }
+                // Never implied kept or removed.
+                Observation::Undetermined(why) => PlanNote::SharedDataUnknown { sibling, why },
+                Observation::Absent | Observation::Unmanaged(_) => continue,
             };
-            let stays_active = row.status().is_active() && !deactivated.contains(&sibling);
-            item.item
-                .notes
-                .push(variants::shared_data_note(sibling, stays_active));
+            item.item.notes.push(note);
         }
     }
 }

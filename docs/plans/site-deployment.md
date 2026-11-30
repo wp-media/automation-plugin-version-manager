@@ -718,7 +718,7 @@ Every command below is a thin front end over an `apvm-sites` API (§8.1); §11 l
 | `wp activate` | `TARGETS PLUGINS [--network] [--keep-siblings] [--no-health-check] RUN` | An active sibling is switched off first unless `--keep-siblings` |
 | `wp deactivate` | `TARGETS PLUGINS [--no-load] RUN` | `--network` is derived from the observed state; `--no-load` is for a plugin that crashes WordPress |
 | `wp uninstall` | `TARGETS PLUGINS RUN` | Deactivate → uninstall: data + files |
-| `wp reset` | `TARGETS PLUGINS [--activate] RUN` | Deactivate → `uninstall --skip-delete`: data only, files kept [→ activate] |
+| `wp reset` | `TARGETS PLUGINS [--activate [--keep-siblings]] RUN` | Deactivate → `uninstall --skip-delete`: data only, files kept [→ activate; an inactive plugin's activation switches an active sibling off unless `--keep-siblings`] |
 | `wp delete` | `TARGETS PLUGINS RUN` | Deactivate → delete: files only, data kept |
 | `wp ownership` | `TARGETS PLUGINS [--fix] RUN` | Check owner/group/group bits; `--fix` repairs (§6.8) |
 | `wp run` | `TARGETS [--timeout <SECS>] [-y] [--json] [-j <N>] [--lock-wait <SECS>] -- <WP-CLI ARGS>…` | Any WP-CLI command, safely (§6.12) |
@@ -1040,9 +1040,10 @@ Family "backwpup"
 | Activate pro while free is active (default) | **Switch:** deactivate free (own process, verified) → activate pro (own process, verified) → boot check; confirmation needed. The boot check is pro's first request as the loaded edition, so its install routine runs there when the stored version differs (§3.1) |
 | Activate pro while free is active, `--keep-siblings` | Plain activation in its own process; both end up active. Plan note: only one edition runs per request. That is pro, which loads first. Its install routine runs only if its version differs from the one free stored, so pro-only setup may not happen next to a free of the same version, exactly as from the dashboard. The boot check still runs |
 | Activate free and pro in one command | Needs `--keep-siblings` (else `variant_conflict`) when at least one is activated on request; activated in the given order. Only items that will activate count (skipped, no-op and blocked ones do not); siblings that were both active and are restored (reinstall, `reset --activate`) do not conflict |
-| `reset --activate` of an inactive pro while free is active | Switch, like `activate` (`reset` has no `--keep-siblings`); an active pro is restored, never switches |
+| `reset --activate` of an inactive pro while free is active | Switch, like `activate`; both stay active with `--keep-siblings`. An active pro is restored, never switches. Resetting both with `--activate` when either was inactive needs `--keep-siblings` (else `variant_conflict`) |
 | An active sibling's state cannot be read (e.g. hidden by a must-use plugin) | The switching item is `blocked` (`undetermined`) until `REGULAR_PLUGINS` is read: never guessed |
 | `install … --activate` with free + pro, or pro next to an active free | Same two rules: switch by default, both with `--keep-siblings` |
+| Uninstall / reset pro while free's state cannot be read | Allowed. Plan note: whether the shared data is kept is unknown (never implied either way); `REGULAR_PLUGINS` is read when a must-use plugin or drop-in may hide free |
 | Uninstall / reset pro while free is **active** | Allowed. Two-phase for pro itself. Plan note: BackWPup's uninstall guard sees free loaded and keeps the shared data (intended by BackWPup) |
 | Uninstall / reset pro while free is installed but **inactive** | Allowed. Plan note: the data shared with free is removed |
 | Uninstall both, one or both active | Pass 1 deactivates every active target, pass 2 uninstalls: both cleanups run |
@@ -1261,7 +1262,7 @@ pub enum OperationRequest {
     Activate { plugins: PluginSelection, activation: Activation, health_check: bool },
     Deactivate { plugins: PluginSelection, no_load: bool },
     Uninstall { plugins: PluginSelection },
-    Reset { plugins: PluginSelection, reactivate: bool },
+    Reset { plugins: PluginSelection, reactivate: bool, keep_siblings: bool },
     Delete { plugins: PluginSelection },
     Ownership { plugins: PluginSelection, fix: bool },
 }
@@ -1369,7 +1370,8 @@ class SiteManager {
           keepSiblings?: boolean; healthCheck?: boolean; dryRun?: boolean }, onEvent?): Promise<JsReport>
   activate(targets, plugins: JsPluginSelection, opts?: { network?: boolean; keepSiblings?: boolean;
            healthCheck?: boolean; dryRun?: boolean }, onEvent?): Promise<JsReport>
-  deactivate(…), uninstall(…), reset(…), deletePlugins(…), ownership(targets, plugins, { fix? }): Promise<JsReport>
+  reset(targets, plugins, opts?: { activate?: boolean; keepSiblings?: boolean; dryRun?: boolean }, onEvent?): Promise<JsReport>
+  deactivate(…), uninstall(…), deletePlugins(…), ownership(targets, plugins, { fix? }): Promise<JsReport>
   runWp(targets, args: string[], opts?: { allowWrites?: boolean; timeoutSecs?: number }, onEvent?): Promise<JsRunReport>
   unlock(site: string): Promise<JsLockHolder | null>
 }
@@ -1745,8 +1747,8 @@ Tracks: **lib** = `apvm-sites`/core, **cli**, **napi**.
 
 #### P6.1 — Planner ✅ (implemented 2026-11-30)
 - **Goal:** §6.3, §6.7 (policies) and §6.9 as pure functions.
-- **Result:** `ops::plan::{plan, BatchPlan<Unbound|Bound>, PlannedSource}` and `ops::model` (`OperationRequest` per §8.1, `PluginSelection`, `Activation`, `IfInstalled`, `PackageSource::{Zip, Build}`, `PlanOptions { allow_file_mods }`, `SiteInput`, `PlanFacts`, `SiteVariant`, `SitePlan { items, steps, warnings, pending_reads }`, `PendingReads`, `PlanItem`, `Now`, `Disposition`, `BlockReason`/`SkipReason`, `Step { item, phase, action, verify, guards }`, `Action`, `Verify`, `Phase`, `Cause`, `OwnCheck`, `PlanNote`, `PlanWarning`); private `ops/{order,variants,version}.rs` (`version.rs`: exact port of php-src 8.4.28 `version_compare` and WordPress's `is_php_version_compatible`/`is_wp_version_compatible`, cross-checked on 261 024 pairs against PHP 8.4.26). Pure. New codes: `variant_conflict`, `file_mods_disallowed`, `multisite_unsupported`, `undetermined`, `not_installed`, `already_installed`, `unmanaged_plugin`, `dependency_cycle` (§4.5); `--network` on a single site is `invalid_input` for every item. 84 unit tests in `ops` + 2 doctests (`compile_fail` unbound apply).
-  - **Decisions:** activations that *restore* (reinstall or `reset --activate` of an active plugin) never switch a sibling (note `SiblingStaysActive`); `reset --activate` of an inactive plugin is a requested activation (switches); the sibling-conflict rule counts only items that still activate, and needs one requested activation among them; a switch whose sibling is undetermined blocks its item (`Undetermined::Sibling`); an install's switch is in `Phase::Activate`, right before its activation (§6.3 exception); `MissingDependency` counts plugins the batch deactivates as gone; `VariantReplaced` carries the package version (a build's from `bind`); identical sources (same zip SHA-256 / same build) are deduplicated with `DuplicateSource`, different sources of one slug are `variant_conflict` on every site; any family member's pass-1 deactivation (target or switch) guards other members' pass-2 steps (`Step::guards`); a must-use/drop-in name is `unmanaged_plugin` only after the `REGULAR_PLUGINS` read, else `undetermined` (`Shadowed`); multisite blocks every mutating item (an `ownership` check without `--fix` runs).
+- **Result:** `ops::plan::{plan, BatchPlan<Unbound|Bound>, PlannedSource}` and `ops::model` (`OperationRequest` per §8.1, `PluginSelection`, `Activation`, `IfInstalled`, `PackageSource::{Zip, Build}`, `PlanOptions { allow_file_mods }`, `SiteInput`, `PlanFacts`, `SiteVariant`, `SitePlan { items, steps, warnings, pending_reads }`, `PendingReads`, `PlanItem`, `Now`, `Disposition`, `BlockReason`/`SkipReason`, `Step { item, phase, action, verify, guards }`, `Action`, `Verify`, `Phase`, `Cause`, `OwnCheck`, `PlanNote`, `PlanWarning`); private `ops/{order,variants,version}.rs` (`version.rs`: exact port of php-src 8.4.28 `version_compare` and WordPress's `is_php_version_compatible`/`is_wp_version_compatible`, cross-checked on 261 024 pairs against PHP 8.4.26). Pure. New codes: `variant_conflict`, `file_mods_disallowed`, `multisite_unsupported`, `undetermined`, `not_installed`, `already_installed`, `unmanaged_plugin`, `dependency_cycle` (§4.5); `--network` on a single site is `invalid_input` for every item. 86 unit tests in `ops` + 2 doctests (`compile_fail` unbound apply).
+  - **Decisions:** activations that *restore* (reinstall or `reset --activate` of an active plugin) never switch a sibling (note `SiblingStaysActive`); `reset --activate` of an inactive plugin is a requested activation (switches unless `keep_siblings`, a field added to `OperationRequest::Reset`); the sibling-conflict rule counts only items that still activate, and needs one requested activation among them; a switch whose sibling is undetermined blocks its item (`Undetermined::Sibling`); a removal next to an undetermined data-sharing sibling gets `SharedDataUnknown` (and asks for `REGULAR_PLUGINS` when shadowed); an install's switch is in `Phase::Activate`, right before its activation (§6.3 exception); `MissingDependency` counts plugins the batch deactivates as gone; `VariantReplaced` carries the package version (a build's from `bind`); identical sources (same zip SHA-256 / same build) are deduplicated with `DuplicateSource`, different sources of one slug are `variant_conflict` on every site; any family member's pass-1 deactivation (target or switch) guards other members' pass-2 steps (`Step::guards`); a must-use/drop-in name is `unmanaged_plugin` only after the `REGULAR_PLUGINS` read, else `undetermined` (`Shadowed`); multisite blocks every mutating item (an `ownership` check without `--fix` runs).
   - **For P6.2/P6.3/P8.2:** plan → while `!BatchPlan::is_complete()`: read each site's `pending_reads` (`requires_plugins` per slug into `SiteInput::requires`, an empty list when it requires nothing; `REGULAR_PLUGINS` into `SiteInput::regular`) → plan again (reads only grow, so it ends; at most 3 passes); `bind` refuses an incomplete plan; `bind(built)` matches each built package to a pending source of its slug and declared variant and re-finishes plans (activation order, cycles, requirement warnings from headers); steps run in `SitePlan::steps` order, a failed step stops its item and blocks steps that list it in `guards`; `Verify` is each step's predicate; `Own` steps are emitted regardless of the site's `ownership` policy (P6.3 applies it); staging must happen before the first step (a reinstall uninstalls before its install); `wp_user_missing` blocking is P6.2's.
 - **Depends:** P4.1, P1.5 · **Parallel:** P4.3, P5.x
 
@@ -1818,6 +1820,7 @@ Tracks: **lib** = `apvm-sites`/core, **cli**, **napi**.
   - a verify-only check shows WP-CLI's own `uninstall --deactivate` leaves the data;
   - independent removal: uninstalling `guarded-pro` while `guarded` stays active succeeds and keeps the shared data (note shown); with `guarded` inactive, the shared data is removed (note shown); `guarded` keeps working in both cases;
   - `reset` keeps files, clears data (`--activate` restores); `delete` keeps data;
+  - `reset --activate --keep-siblings` must be exposed (`OperationRequest::Reset::keep_siblings`, P6.1): without it, an inactive plugin's activation switches an active sibling off, and resetting both siblings with `--activate` is `variant_conflict`;
   - foreign-owned dir repaired, then removed; `--all --exclude`; `--project`.
 - **Rev 15 note:** `wp plugin uninstall --skip-delete` deletes the plugin's translation files (`languages/plugins/<slug>-*.{po,mo,l10n.php,json}`) before its `--skip-delete` branch (verified, WP-CLI 2.12.0). So `reset` changes files (`CommandKind::changes_files`): it is blocked under `DISALLOW_FILE_MODS` like the other file changes, and its confirmation says the translations go.
 - **Depends:** P7.2, P6.3 · **Parallel:** P7.4, P7.5, P8.1, P8.5
@@ -1832,6 +1835,7 @@ Tracks: **lib** = `apvm-sites`/core, **cli**, **napi**.
 - **Goal:** `activate`, `deactivate`, `uninstall`, `reset`, `deletePlugins`, `ownership` from Node.
 - **Changes:** `sites.rs`, types, tests.
 - **Tests:** hermetic runs per op, `dryRun` plans, report codes.
+- **Note:** `reset` must expose `keepSiblings` (with `activate`), as the CLI's `--keep-siblings` (P6.1).
 - **Depends:** P6.3, P6.4, P5.4 · **Parallel:** P7.1–P7.4, P8.x
 
 ### P8 — Install

@@ -185,6 +185,7 @@ fn reset_req(plugins: PluginSelection, reactivate: bool) -> OperationRequest {
     OperationRequest::Reset {
         plugins,
         reactivate,
+        keep_siblings: false,
     }
 }
 
@@ -414,8 +415,20 @@ fn verbs() -> Vec<(&'static str, Verb)> {
         ("deactivate", Verb::Deactivate { no_load: false }),
         ("deactivate --no-load", Verb::Deactivate { no_load: true }),
         ("uninstall", Verb::Uninstall),
-        ("reset", Verb::Reset { reactivate: false }),
-        ("reset --activate", Verb::Reset { reactivate: true }),
+        (
+            "reset",
+            Verb::Reset {
+                reactivate: false,
+                keep_siblings: false,
+            },
+        ),
+        (
+            "reset --activate",
+            Verb::Reset {
+                reactivate: true,
+                keep_siblings: false,
+            },
+        ),
         ("delete", Verb::Delete),
         ("ownership", Verb::Ownership { fix: false }),
         ("ownership --fix", Verb::Ownership { fix: true }),
@@ -1915,6 +1928,89 @@ fn reset_activate_of_an_inactive_plugin_switches_an_active_sibling() {
 }
 
 #[test]
+fn reset_activate_of_siblings_with_keep_siblings_activates_both() {
+    let request = OperationRequest::Reset {
+        plugins: PluginSelection::Project("backwpup".into()),
+        reactivate: true,
+        keep_siblings: true,
+    };
+    for (free, pro) in [("inactive", "inactive"), ("active", "inactive")] {
+        let plan = plan_on(request.clone(), family_site(Some(free), Some(pro)));
+        assert!(
+            plan.items.iter().all(|i| i.disposition == Disposition::Act),
+            "{free}/{pro}"
+        );
+        assert!(!steps(&plan).iter().any(|s| s.contains("(switch)")));
+        let activated: Vec<String> = steps(&plan)
+            .into_iter()
+            .filter(|s| s.starts_with("activate"))
+            .collect();
+        assert_eq!(activated.len(), 2, "{free}/{pro}: {activated:?}");
+    }
+    // A lone reset --activate next to an active sibling keeps it, noted.
+    let request = OperationRequest::Reset {
+        plugins: named(&["backwpup-pro"]),
+        reactivate: true,
+        keep_siblings: true,
+    };
+    let plan = plan_on(request, family_site(Some("active"), Some("inactive")));
+    assert!(!steps(&plan).iter().any(|s| s.contains("(switch)")));
+    assert!(
+        item(&plan, "backwpup-pro")
+            .notes
+            .contains(&PlanNote::SiblingStaysActive {
+                sibling: slug("backwpup")
+            })
+    );
+}
+
+#[test]
+fn an_undetermined_data_sibling_is_noted_as_unknown_never_kept_or_removed() {
+    let mut input = site(&[
+        ("backwpup.php", "must-use"),
+        ("backwpup-pro/backwpup.php", "inactive"),
+    ]);
+    let request = || uninstall_req(named(&["backwpup-pro"]));
+    let plan = plan_on(request(), input.clone());
+    assert_eq!(*disposition(&plan, "backwpup-pro"), Disposition::Act);
+    assert_eq!(
+        item(&plan, "backwpup-pro").notes,
+        [PlanNote::SharedDataUnknown {
+            sibling: slug("backwpup"),
+            why: Undetermined::Shadowed
+        }]
+    );
+    assert!(plan.pending_reads.regular, "the read can tell");
+    input.regular = Some(regular_list(&[
+        ("backwpup/backwpup.php", "active"),
+        ("backwpup-pro/backwpup.php", "inactive"),
+    ]));
+    let plan = plan_on(request(), input);
+    assert_eq!(
+        item(&plan, "backwpup-pro").notes,
+        [PlanNote::SharedDataKept {
+            sibling: slug("backwpup")
+        }]
+    );
+    assert!(!plan.pending_reads.regular);
+    // Ambiguous: unknown, and no read can help.
+    let input = site(&[
+        ("backwpup/a.php", "active"),
+        ("backwpup/b.php", "inactive"),
+        ("backwpup-pro/backwpup.php", "inactive"),
+    ]);
+    let plan = plan_on(request(), input);
+    assert_eq!(
+        item(&plan, "backwpup-pro").notes,
+        [PlanNote::SharedDataUnknown {
+            sibling: slug("backwpup"),
+            why: Undetermined::Ambiguous
+        }]
+    );
+    assert!(!plan.pending_reads.regular);
+}
+
+#[test]
 fn reset_activate_of_siblings_conflicts_unless_both_were_active() {
     let both = || reset_req(PluginSelection::Project("backwpup".into()), true);
     // Both restored: they were active together before.
@@ -1922,7 +2018,7 @@ fn reset_activate_of_siblings_conflicts_unless_both_were_active() {
     assert!(plan.items.iter().all(|i| i.disposition == Disposition::Act));
     assert!(!steps(&plan).iter().any(|s| s.contains("(switch)")));
     // One (or both) activated on request next to the other: a conflict
-    // (`reset` has no `--keep-siblings`).
+    // without `--keep-siblings`.
     for (free, pro) in [("inactive", "inactive"), ("active", "inactive")] {
         let plan = plan_on(both(), family_site(Some(free), Some(pro)));
         for name in ["backwpup", "backwpup-pro"] {
