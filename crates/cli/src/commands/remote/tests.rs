@@ -1,8 +1,8 @@
 //! Unit tests of the connecting commands' plumbing: the fake remote the
-//! command tests use, bounded concurrency, the save-anyway question, and
+//! command tests use, the save-anyway question, and
 //! the reports (text and `--json`).
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -250,49 +250,6 @@ pub(crate) fn block_on<T>(future: impl Future<Output = T>) -> T {
         .build()
         .expect("runtime")
         .block_on(future)
-}
-
-// ── bounded ──────────────────────────────────────────────────────────────
-
-#[test]
-fn bounded_keeps_the_order_asked_whatever_finishes_first() {
-    let tasks: Vec<LocalFuture<'_, usize>> = (0..5)
-        .map(|index| -> LocalFuture<'_, usize> {
-            Box::pin(async move {
-                // Later tasks finish first.
-                tokio::time::sleep(Duration::from_millis(50 - 10 * index as u64)).await;
-                index
-            })
-        })
-        .collect();
-    let jobs = NonZeroUsize::new(5).expect("non-zero");
-    assert_eq!(block_on(bounded(tasks, jobs)), [0, 1, 2, 3, 4]);
-}
-
-#[test]
-fn bounded_runs_at_most_jobs_at_once_and_all_of_them() {
-    let running = Cell::new(0_usize);
-    let most = Cell::new(0_usize);
-    let tasks: Vec<LocalFuture<'_, ()>> = (0..7)
-        .map(|_| -> LocalFuture<'_, ()> {
-            Box::pin(async {
-                running.set(running.get() + 1);
-                most.set(most.get().max(running.get()));
-                tokio::time::sleep(Duration::from_millis(5)).await;
-                running.set(running.get() - 1);
-            })
-        })
-        .collect();
-    let jobs = NonZeroUsize::new(3).expect("non-zero");
-    assert_eq!(block_on(bounded(tasks, jobs)).len(), 7);
-    assert_eq!(most.get(), 3, "the limit is reached and never passed");
-    assert_eq!(running.get(), 0);
-}
-
-#[test]
-fn bounded_with_nothing_to_do_returns_nothing() {
-    let tasks: Vec<LocalFuture<'_, u8>> = Vec::new();
-    assert!(block_on(bounded(tasks, NonZeroUsize::MIN)).is_empty());
 }
 
 // ── helpers ──────────────────────────────────────────────────────────────

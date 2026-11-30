@@ -218,8 +218,13 @@ pub(crate) fn quoted(value: &str) -> String {
 
 /// `text` with control and invisible formatting characters escaped
 /// (`\u{1b}`); everything else is kept as is. For messages written by
-/// others (serde_json's) that may echo input.
-pub(crate) fn printable(text: &str) -> String {
+/// others (serde_json's) that may echo input, and for front ends showing
+/// event text on a terminal.
+///
+/// # Arguments
+///
+/// * `text` - Text that may come from elsewhere
+pub fn printable(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         if allowlist::is_forbidden(c) {
