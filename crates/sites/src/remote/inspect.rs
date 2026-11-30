@@ -10,7 +10,7 @@ use super::invalid;
 use super::quote::Word;
 use super::script::WpCli;
 use super::statement::Statement;
-use super::steps::Steps;
+use super::steps::{StepOutput, Steps};
 use crate::allowlist;
 use crate::error::Result;
 
@@ -357,6 +357,35 @@ pub(crate) fn sudo_listing_step(
     command: &'static str,
 ) -> Steps {
     Steps::new(super::identity::sudo::listing(user, group, command), [])
+}
+
+/// The free KiB `df -Pk` reports: its second line's "Available" column,
+/// found as the number before the `NN%` capacity that follows three
+/// numbers (a file system or mount point name may hold spaces).
+///
+/// # Arguments
+///
+/// * `step` - `df -Pk`'s output
+pub(crate) fn free_kib(step: &StepOutput) -> Option<u64> {
+    if !step.success() {
+        return None;
+    }
+    let text = std::str::from_utf8(&step.stdout).ok()?;
+    let line = text.lines().nth(1)?;
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    let numeric = |token: &&str| !token.is_empty() && token.bytes().all(|b| b.is_ascii_digit());
+    tokens.windows(4).find_map(|window| {
+        let [total, used, available, capacity] = window else {
+            return None;
+        };
+        let is_capacity = capacity
+            .strip_suffix('%')
+            .is_some_and(|digits| numeric(&digits));
+        let numbers = [total, used, available].iter().all(|token| numeric(token));
+        (is_capacity && numbers)
+            .then(|| available.parse().ok())
+            .flatten()
+    })
 }
 
 #[cfg(test)]

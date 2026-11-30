@@ -39,14 +39,13 @@ use super::command::{WpCommand, WpSite};
 use super::parse::{self, CommandOutput, Notices, Parsed, SiteFacts, WpCliVersion};
 use crate::error::{Error, Result};
 use crate::inventory::{BUILTIN_WP_CLI, ResolvedSite, WpUser};
-use crate::remote::call::{call, last_line};
+use crate::remote::call::{call_steps, last_line};
 use crate::remote::identity::sudo::{self, SudoSignal};
 use crate::remote::inspect;
-use crate::remote::steps::{StepOutput, Steps, StepsError, split};
+use crate::remote::steps::{StepOutput, Steps, StepsError};
 use crate::remote::{
     Account, AccountName, Candidate, Creation, DirOwnership, FileMode, Identity, IdentityFacts,
-    IdentityPlan, IdentityRefusal, Nonce, Reference, RootRole, Script, SudoRefusal, Transport,
-    plan_identity,
+    IdentityPlan, IdentityRefusal, Reference, RootRole, SudoRefusal, Transport, plan_identity,
 };
 use checks::CheckPaths;
 
@@ -176,27 +175,7 @@ pub async fn probe_server(transport: &dyn Transport, timeout: Duration) -> Resul
     host::host_facts(&outputs).map_err(fail)
 }
 
-/// Run `steps` and split their outputs; a transport failure is the error,
-/// an output that cannot be split the inner one.
-///
-/// # Arguments
-///
-/// * `transport` - Where they run
-/// * `steps` - The statements
-/// * `timeout` - How long the call may take
-async fn run_steps(
-    transport: &dyn Transport,
-    steps: Steps,
-    timeout: Duration,
-) -> Result<std::result::Result<Vec<StepOutput>, StepsError>> {
-    let nonce = Nonce::random();
-    let count = steps.len();
-    let script = Script::steps(nonce.clone(), &steps);
-    let execution = call(transport, script, timeout).await?;
-    Ok(split(&execution, &nonce, count))
-}
-
-/// [`run_steps`], with an output that cannot be split as
+/// [`call_steps`], with an output that cannot be split as
 /// [`ProbeFailure::Unreadable`] of `step`.
 ///
 /// # Arguments
@@ -211,7 +190,7 @@ async fn readable_steps(
     timeout: Duration,
     step: &'static str,
 ) -> Result<Vec<StepOutput>> {
-    run_steps(transport, steps, timeout)
+    call_steps(transport, steps, timeout)
         .await?
         .map_err(|error| {
             fail(ProbeFailure::Unreadable {
@@ -356,7 +335,7 @@ impl<'a> Prober<'a> {
         &self,
         steps: Steps,
     ) -> Result<std::result::Result<Vec<StepOutput>, StepsError>> {
-        run_steps(self.transport, steps, self.timeout).await
+        call_steps(self.transport, steps, self.timeout).await
     }
 
     /// Run a single statement and return its output.

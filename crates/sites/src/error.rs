@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use crate::inventory::EntityKind;
 use crate::inventory::io::FileKind;
+use crate::ops::staging::StagingFailure;
 use crate::package::PackageDefect;
 use crate::problem::{Problem, printable, quoted, quoted_path};
 use crate::remote::{Exit, SshFailure};
@@ -107,6 +108,21 @@ pub enum Code {
     /// A probe step printed something apvm cannot read with certainty
     /// (`probe_failed`).
     ProbeFailed,
+    /// A site's temporary directory or content directory has too little
+    /// free space for a package (`insufficient_space`); nothing was
+    /// uploaded.
+    InsufficientSpace,
+    /// An uploaded package's size or SHA-256 on the server differs from
+    /// the local zip's (`upload_corrupted`).
+    UploadCorrupted,
+    /// A staging command failed (creating the staging directory, writing
+    /// or reading the uploaded package), printed what apvm cannot read
+    /// with certainty, or the site's temporary directory is one another
+    /// account could change (`staging_failed`).
+    StagingFailed,
+    /// Something that should not happen did, such as a background task
+    /// that panicked; it replaces a panic (`internal_error`).
+    InternalError,
     /// Two variants of one slug were requested together, or two siblings
     /// that conflict when active were activated together without keeping
     /// both (`variant_conflict`).
@@ -176,6 +192,10 @@ impl Code {
             Self::PluginsDirNotWritable => "plugins_dir_not_writable",
             Self::Timeout => "timeout",
             Self::ProbeFailed => "probe_failed",
+            Self::InsufficientSpace => "insufficient_space",
+            Self::UploadCorrupted => "upload_corrupted",
+            Self::StagingFailed => "staging_failed",
+            Self::InternalError => "internal_error",
             Self::VariantConflict => "variant_conflict",
             Self::FileModsDisallowed => "file_mods_disallowed",
             Self::MultisiteUnsupported => "multisite_unsupported",
@@ -515,6 +535,21 @@ pub enum Error {
     #[error("{0}")]
     Probe(Box<ProbeFailure>),
 
+    /// Staging a package on a site failed (plan §6.6): the failure says
+    /// which step, and the stable code.
+    #[error("{0}")]
+    Staging(Box<StagingFailure>),
+
+    /// Something that should not happen did (a background task panicked
+    /// or was cancelled); it replaces a panic.
+    #[error("{context}: {}", printable(reason))]
+    Internal {
+        /// What was being done.
+        context: &'static str,
+        /// What went wrong.
+        reason: String,
+    },
+
     // The WordPress user (plan §6.16).
     /// A command that changes plugins needs a WordPress user, and the
     /// probe found none (no eligible administrator); nothing ran.
@@ -558,6 +593,8 @@ impl Error {
             Self::Killed { .. } => Code::ProcessFailed,
             Self::ScriptNotRun { .. } => Code::SshFailed,
             Self::Probe(failure) => failure.code(),
+            Self::Staging(failure) => failure.code(),
+            Self::Internal { .. } => Code::InternalError,
             Self::WpUserMissing { .. } => Code::WpUserMissing,
         }
     }
@@ -657,6 +694,10 @@ mod tests {
         );
         assert_eq!(Code::Timeout.as_str(), "timeout");
         assert_eq!(Code::ProbeFailed.as_str(), "probe_failed");
+        assert_eq!(Code::InsufficientSpace.as_str(), "insufficient_space");
+        assert_eq!(Code::UploadCorrupted.as_str(), "upload_corrupted");
+        assert_eq!(Code::StagingFailed.as_str(), "staging_failed");
+        assert_eq!(Code::InternalError.as_str(), "internal_error");
         assert_eq!(Code::VariantConflict.as_str(), "variant_conflict");
         assert_eq!(Code::FileModsDisallowed.as_str(), "file_mods_disallowed");
         assert_eq!(Code::MultisiteUnsupported.as_str(), "multisite_unsupported");

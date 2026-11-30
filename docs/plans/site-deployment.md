@@ -166,7 +166,7 @@ Three workers implemented the phases in parallel; two fresh auditors per phase, 
 | Zip limits | The entry count comes from the end record, before the zip crate parses entries (1 M entries took 663 MB before; now refused in 71 ms) (§6.10) |
 | Headers | `Network: 0` falls back to `Site Wide Only`, as in WordPress (0 differences on 40 002 random headers against WordPress's own regexes under PHP); one-pass parsing (a 99 000-file zip took 12 s). Names stored as UTF-8 without the UTF-8 flag (macOS `zip`/`ditto`) are decoded as libzip does |
 | Core hints | One helper feeds both `plugin_hints` and `project_for_slug`, so they cannot drift apart. Every value re-checked against all 43 cached artifacts (§3.1) |
-| Later phases | Obligations noted in P2.1, P2.4, P8.1, P8.5 and P10.1 |
+| Later phases | Obligations noted in P2.1, P2.4, P8.1 (met), P8.5 and P10.1 |
 
 ### Revision 9 (P1.2–P1.5 implementation, 2026-10-12)
 
@@ -192,7 +192,7 @@ Three workers implemented the phases in parallel; two fresh auditors per phase, 
 | `url` | User info is refused without being echoed (the old message showed the password). IPv6 hosts must parse as IPv6. DNS labels are 1–63 characters, with no leading or trailing `-`. A host of digits and dots must be an IPv4 address. No `.` or `..` path segment |
 | Parsing | `null` also reads as unset for `defaults`, `ssh` and the lists. `ownership` is read from a string only. `version` is read from a JSON object only, so a positional `[2]` is invalid, not "newer". An unsupported newer document keeps its problems (`Error::problems`). A generic walk finds records written as arrays |
 | Hints | A project has variants on every slug or on none |
-| Later phases | The audit's obligations are noted in P3.1, P3.3, P3.4, P4.2, P6.3, P6.4 and P8.1 |
+| Later phases | The audit's obligations are noted in P3.1, P3.3, P3.4, P4.2, P6.3, P6.4 and P8.1 (met) |
 
 ### Revision 7 (P1.1 implementation, 2026-10-11)
 
@@ -666,9 +666,9 @@ Stable codes (CLI `--json`, NAPI `code`):
 | SSH | `ssh_missing` (also: a program that cannot report OpenSSH's `-G` defaults), `ssh_auth_failed`, `ssh_host_key_unknown`, `ssh_host_key_changed`, `ssh_unreachable`, `ssh_timeout`, `ssh_connection_lost` (rev 16: exit 255 after the script started; the command may have run in part), `ssh_failed` (rev 16: exit 255 for a reason apvm does not recognize, or a host key refused for a reason neither trusting new keys nor removing the known one fixes: an invalid host certificate, an unreadable `RevokedHostKeys` file, a ProxyCommand's own ssh; the kept line says which) |
 | sudo / identity | `sudo_missing`, `sudo_password_required`, `sudo_not_allowed`, `sudo_requiretty`, `owner_is_root`, `plugins_dir_mismatch`, `probe_failed` (P4.2: a probe step printed what apvm cannot read with certainty, or `runuser` failed) |
 | WordPress | `wp_cli_missing`, `not_wordpress`, `wp_not_installed`, `plugins_dir_not_writable`, `multisite_unsupported`, `wp_user_missing` (no eligible administrator, §6.16), `wp_user_invalid` (the site's `wp_user` does not exist or is not eligible) |
-| Execution | `site_locked`, `insufficient_space`, `upload_corrupted`, `wp_command_failed`, `verification_failed`, `state_drifted`, `outcome_unknown`, `health_check_failed`, `timeout`, `file_mods_disallowed` |
+| Execution | `site_locked`, `insufficient_space`, `upload_corrupted`, `staging_failed` (P8.1: a staging command failed or printed what apvm cannot read, the temporary directory is one another account could change, or the probe's checksum tool is not an absolute path), `wp_command_failed`, `verification_failed`, `state_drifted`, `outcome_unknown`, `health_check_failed`, `timeout`, `file_mods_disallowed` |
 | Ownership / variants | `ownership_unfixable`, `variant_conflict` (two variants of one slug, or two siblings activated together without `--keep-siblings`) |
-| Input | `package_invalid`, `refused_command`, `confirmation_required`, `invalid_input`, `inventory_invalid`, `inventory_unsupported` (a newer inventory this build cannot read), `inventory_read_only` (a change to a newer inventory), `inventory_io` (the inventory file, its lock or its directory cannot be read, written, locked or created, or is not a regular file), `inventory_locked` (another process held the inventory lock for the whole 10 s wait), `inventory_changed` (the file changed since it was loaded; a guarded save wrote nothing; or a `server remove` whose server, sites or their groups changed during the confirmation), `internal_error` (a JSON document could not be built; not expected to happen, it replaces a panic) |
+| Input | `package_invalid`, `refused_command`, `confirmation_required`, `invalid_input`, `inventory_invalid`, `inventory_unsupported` (a newer inventory this build cannot read), `inventory_read_only` (a change to a newer inventory), `inventory_io` (the inventory file, its lock or its directory cannot be read, written, locked or created, or is not a regular file), `inventory_locked` (another process held the inventory lock for the whole 10 s wait), `inventory_changed` (the file changed since it was loaded; a guarded save wrote nothing; or a `server remove` whose server, sites or their groups changed during the confirmation), `internal_error` (a JSON document could not be built, or a background task panicked; not expected to happen, it replaces a panic) |
 | Plan (P6.1) | `not_installed` (activate/reset of an absent plugin), `already_installed` (`--if-installed fail`), `unmanaged_plugin` (a must-use plugin or drop-in named), `dependency_cycle` (activated plugins require each other in a cycle) |
 | Status | `expectation_not_met`, `undetermined` (also: a switch whose sibling's state cannot be read) |
 
@@ -974,14 +974,15 @@ Created ──► Uploading(package-n) ──► Verified(package-n) ──► �
 | Aspect | Design |
 |---|---|
 | Where | `<remote_tmp_dir>/apvm.XXXXXXXXXX` (default `/tmp`), created by `mktemp -d` **as the identity**, so it is owned by U:G with mode `0700`, readable by WP-CLI running as the same identity and by nobody else |
+| Safe tmp dir (P8.1 audit) | Before the sweep and `mktemp`, one constant `sh` (as the identity, positional data; it first refuses to run as another uid than the identity's) walks `remote_tmp_dir` from `/` like the probe's walk: every directory entered must be owned by root or the identity and, unless sticky, writable by neither group nor others; every link owned by root or the identity, its target checked the same way (`ls -ldn`, mode bits only: POSIX/NFSv4 or macOS `chmod +a` ACLs are not seen, §10). Root and the identity are one trust domain: anything running as the identity can already write the staging dir and the plugin files, so identity-owned ancestors are accepted and only other accounts are kept out. Else `staging_failed`, nothing created: another account could rename the private dir and put its own in place, then read or replace the zip. Not `invalid_input`: the value is valid, the server's state is not |
 | Why not `wp-content/upgrade` | WordPress empties `upgrade/` on every extraction, and an interrupted run would leave junk inside the site |
 | Names | `package-1.zip`, `package-2.zip`, … Fixed names keep user filenames out of remote commands; WordPress names its working dir after the basename, while the slug comes from the zip root (validated locally) |
 | Upload | The local file is streamed over the SSH channel's stdin into `tee -- <dir>/package-n.zip >/dev/null`, run as the identity (upload mode, §6.1). No scp/sftp needed; it rides the multiplexed connection |
-| Integrity | Remote SHA-256 (`sha256sum` \| `shasum -a 256` \| `openssl dgst -sha256`) must equal the local one; with no tool, size equality + a warning |
+| Integrity | Remote SHA-256 (`sha256sum` \| `shasum -a 256` \| `openssl dgst -sha256`) must equal the local one. The tool runs by the absolute path step H found (`env <path> …`), so the identity's `PATH`/`secure_path` cannot change it; a found tool that is not an absolute path, or that then fails to run, is `staging_failed` (fail closed). Only when step H found no tool: size equality + a warning |
 | Space | `df -Pk`: free tmp ≥ zip size; free `WP_CONTENT_DIR` ≥ 2 × uncompressed size (extract + copy fallback), else `insufficient_space` before uploading |
 | Data flow | local zip → staging → `wp plugin install <staging>/package-n.zip` → WordPress unzips into `wp-content/upgrade/package-n/` → moves to `wp-content/plugins/<slug>/` |
-| Cleanup | `rm -rf -- <dir>` as the identity, only if `<dir>` matches `^<remote_tmp_dir>/apvm\.[A-Za-z0-9]{10}$` and was created by this run |
-| Stale sweep | On creation: remove `apvm.*` dirs in `remote_tmp_dir` owned by the identity and older than 24 h (left by killed runs), by exact name pattern |
+| Cleanup | `rm -rf -- <dir>` as the identity, only if `<dir>` matches `^<remote_tmp_dir>/apvm\.[A-Za-z0-9]{10}$` and was created by this run. A dropped or cancelled run, or a create that fails after `mktemp` ran (output cut, connection lost), leaves the dir to the 24 h sweep |
+| Stale sweep | On creation: remove `apvm.*` dirs in `remote_tmp_dir` owned by the identity and older than 24 h (left by killed runs), by exact name pattern. Runs only where the identity cannot rename another account's entry: `remote_tmp_dir` owned by root (a sticky `/tmp`: `rename` fails unless the identity owns the entry) or writable by neither group nor others; in an identity-owned dir others may write (even sticky) it is skipped with a warning (`SweepSkipped`). Each match whose numeric owner (`ls -ldn`; busybox `find` has no `-uid`, `-user N` reads a user named N first) is the identity's is `mv`ed into the sweep's own quarantine `apvm-q.XXXXXXXXXX` (outside the staging glob), re-checked there and only then `rm -rf`ed (check-then-`rm` of a name races, re-audits); anything else goes back with `mv -T` (never through a link or into a dir at the name; BSD `mv` has no `-T`, so it stays) or stays, with a warning. Quarantines are never removed whole: a crashed sweep's old `apvm-q.*` is drained from inside (entered with `cd -P` only if `pwd -P` is `<tmp>/<name>` and `.` is still the identity's, so a link swapped in for it is never followed), its children processed the same way as `./<name>` (never nested), then, back in `<tmp>`, each quarantine is `rmdir`ed; a non-empty one stays, with a warning. Vanished entries are skipped silently |
 | Scope | One staging dir per site run, holding all of that site's packages; per-server reuse is enhancement E3 |
 
 ### 6.7 Install pipeline
@@ -1366,6 +1367,7 @@ Threats:
 | `wp run`: argv-only, every global parameter refused in every form and position except the allowed overrides (no `--exec`/`--require`), refused commands, read-only allowlist, confirmation / `allowWrites`, identity-run, lock | T1, T7 |
 | Hermetic WP-CLI: no user config, no packages, code-loading environment variables removed with `env -u` (§6.1); the identity is derived from the plugins dir's `stat`, never from WordPress's own report (§6.2) | T1, T4 |
 | Zip rules (§6.10) | T2 |
+| Staging only in a `remote_tmp_dir` no other account can change, checked as the identity right before `mktemp` (§6.6); the stale sweep runs only where the identity cannot rename other accounts' entries, and removes only what it moved into its own quarantine and re-checked there, never a quarantine whole; remote SHA-256 by the tool's absolute path | T2 |
 | `sudo -n` only; no shell parsing data under sudo or runuser (`env` + the WP-CLI argv; the probe's walk is constant code with positional data); root commands are a closed enum (`stat`; `chown -R -P -h --from=…`, opt-in per site, with the §6.8 preconditions); root never deletes; `chgrp` without root first; `mirror` and `check` → zero root | T3 |
 | Nonce framing, output caps, strict parsers, `escape_debug`; `ssh_*` classes only when ssh exits 255 (remote stderr shares the stream) | T4 |
 | No stored secrets; inventory and logs `0600`; no secrets in argv | T5 |
@@ -1375,7 +1377,7 @@ Threats:
 **Known limits:**
 - The identity comes from the plugins directory's owner as one process sees it at the end of a walk that follows only links the site cannot plant (owned, with their directory, by root or the login user, the directory writable by neither group nor others): the site cannot point the identity at another account's directory, even by swapping links during the probe. For a directory only root's `stat` can read, the identity's own walk must find the same owner and group immediately before WordPress loads. **Residual window:** between that final check and WP-CLI's own load of the site, the site can change the files it owns (wp-config.php, the plugins); that cannot change which identity was chosen, only what the site's own code does as that identity, which it controls anyway.
 - The walk follows a link's target component by component (`readlink`, each component checked by the same rules, at most 40 links; audit 3: a trusted link into a directory the site owns could otherwise reach through a link the site planted there).
-- Permissions are read from mode bits only: NFSv4 or macOS ACLs that let others write a directory holding a trusted link, or grant access the mode does not show, are not seen.
+- Permissions are read from mode bits only (the probe's walk, staging's tmp dir check): NFSv4 or macOS (`chmod +a`) ACLs that let others write a directory holding a trusted link, or grant access the mode does not show, are not seen.
 - A sudoers `env_reset`/`env_keep` that drops or sets `LC_*` differently can localise sudo's and coreutils' messages: classification then fails closed (an unrecognised refusal is `wp_cli_missing` or `probe_failed`, never a wrong success).
 - apvm verifies against WordPress's own state, so a site's must-use plugin or drop-in can falsify what it reads. Reads skip regular plugins, nothing more.
 - Refused sudo probes are logged on the server; operators should expect those entries (§6.2).
@@ -1880,14 +1882,11 @@ Tracks: **lib** = `apvm-sites`/core, **cli**, **napi**.
 
 ### P8 — Install
 
-#### P8.1 — lib: staging
+#### P8.1 — lib: staging ✅ (implemented 2026-11-30)
 - **Goal:** §6.6.
-- **Changes:** `ops/staging.rs`.
-- **Tests:** goldens; path validation (only `<tmp>/apvm.XXXXXXXXXX`); space check; checksum-tool selection; fake mismatch → `upload_corrupted`; stale sweep pattern; E2E: 20 MB upload hash-matches, dir `0700` owned by the identity (incl. `ftpuser:www-data`), removed after success and after failure.
-- **Audit notes (rev 8):** find staging dirs by a literal prefix of `remote_tmp_dir` (it may hold `.` and `+`), never by a regex built from it.
-- **Audit notes (rev 10):** `PluginPackage::main_file()` and header values may hold any character, control characters included: treat them as data (quote, escape before printing), never splice them into a command. Call `inspect` through `spawn_blocking`.
-- **Audit notes (rev 14):** upload through `UploadScript::tee`, restricted to a typed staging path (`<tmp>/apvm.XXXXXXXXXX/package-<n>.zip`) rather than any safe absolute path; `mktemp -d`, `df` and the checksum run in stdin `Script` bodies.
-- **Depends:** P4.2 · **Parallel:** P6.x, P7.x
+- **Result:** `ops::staging::{Staging, StagingSite, StagedPackage, Verification, StagingFailure, StagingWarning, inspect, UPLOAD_TIMEOUT}`; `remote::{StagingDir, StagedZip, ChecksumTool, ChecksumProgram}` (`StagedZip` moved from `wp`, still re-exported there). `UploadScript::tee` takes only a `&StagedZip`. Codes `insufficient_space`, `upload_corrupted`, `staging_failed`, `internal_error` (`Error::Staging`, `Error::Internal`).
+- **For P8.2:** `StagingSite::new(&probe, &site)` → `Staging::create` (tmp dir check, then sweep + `mktemp`, one round trip) → `upload(&PluginPackage)` per package (`df`, `tee`, `wc -c` + checksum; returns `StagedPackage { zip, verification }` for `WpCommand::install`) → `remove(self)` on **every** path after `create`, early returns and `?` included (returns all warnings; a failed removal is a warning; a dropped `Staging` leaves the dir to the 24 h sweep): wrap the steps between `create` and `remove` in one helper (`async fn with_staging(…, |staging| …)` that always calls `remove`) rather than removing per branch. Inspect zips with `staging::inspect` (blocking pool). The checksum tool runs by its absolute path; one that fails is `staging_failed`; size-only + warning only when the probe found none. Upload timeout 900 s.
+- **Depends:** P4.2
 
 #### P8.2 — lib: install execution
 - **Goal:** §6.7 inside `apply`.
