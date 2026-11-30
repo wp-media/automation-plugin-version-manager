@@ -656,7 +656,10 @@ verification }`) → `remove(self)`, which callers run on every path after
 - plan items' block codes (`BlockReason::code`): `not_installed`,
   `already_installed`, `unmanaged_plugin`, `undetermined`,
   `variant_conflict`, `file_mods_disallowed`, `multisite_unsupported`,
-  `dependency_cycle`, and `invalid_input` (`--network` on a single site).
+  `dependency_cycle`, `wp_user_missing`, and `invalid_input` (`--network`
+  on a single site; `BlockReason::Unavailable`: an install, or an item that
+  is only an ownership check, which this build cannot run yet —
+  `SiteManager::plan` blocks them, so a dry run shows them).
 - `insufficient_space`, `upload_corrupted`, `staging_failed`: staging's
   failures (`Error::Staging` with its `StagingFailure`);
 - `internal_error`: something that should not happen, such as a

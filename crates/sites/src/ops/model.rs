@@ -471,6 +471,53 @@ pub enum BlockReason {
         /// Every plugin left without an activation order, in item order.
         members: Vec<Slug>,
     },
+    /// It needs a step this build cannot run yet ([`Unavailable`]).
+    Unavailable(Unavailable),
+}
+
+/// A step this build cannot run yet: its item is blocked (`invalid_input`)
+/// when [`SiteManager::plan`](crate::SiteManager::plan) plans it, so a dry
+/// run shows it, and again before anything runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Unavailable {
+    /// Installing a package (arrives with P8.2).
+    Install,
+    /// An ownership check on its own, `apvm wp ownership` (arrives with
+    /// P6.3). The check inside a removal runs as a warning
+    /// (`ownership_not_checked`) until then.
+    OwnershipCheck,
+}
+
+impl Unavailable {
+    /// What an item whose steps run `actions` needs that this build cannot
+    /// run: any install; or nothing but ownership checks.
+    ///
+    /// # Arguments
+    ///
+    /// * `actions` - The item's steps' actions
+    pub(crate) fn of<'a>(actions: impl IntoIterator<Item = &'a Action>) -> Option<Self> {
+        let mut any = false;
+        let mut only_own = true;
+        for action in actions {
+            if matches!(action, Action::Install { .. }) {
+                return Some(Self::Install);
+            }
+            any = true;
+            only_own &= matches!(action, Action::Own { .. });
+        }
+        (any && only_own).then_some(Self::OwnershipCheck)
+    }
+}
+
+impl std::fmt::Display for Unavailable {
+    /// What is not available, in words.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Install => "installing packages is not available in this build yet (P8.2)",
+            Self::OwnershipCheck => "ownership checks are not available in this build yet (P6.3)",
+        })
+    }
 }
 
 impl BlockReason {
@@ -487,6 +534,7 @@ impl BlockReason {
             Self::NetworkOnSingleSite => Code::InvalidInput,
             Self::WpUserMissing => Code::WpUserMissing,
             Self::DependencyCycle { .. } => Code::DependencyCycle,
+            Self::Unavailable(_) => Code::InvalidInput,
         }
     }
 }
@@ -520,6 +568,7 @@ impl std::fmt::Display for BlockReason {
                     join(members)
                 )
             }
+            Self::Unavailable(what) => what.fmt(f),
         }
     }
 }

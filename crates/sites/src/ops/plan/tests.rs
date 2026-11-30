@@ -620,6 +620,85 @@ fn an_ownership_check_does_not_mutate_and_a_fix_does() {
     assert!(fix.mutates());
 }
 
+#[test]
+fn steps_this_build_cannot_run_are_named() {
+    let a = || slug("a");
+    let own = Action::Own {
+        slug: a(),
+        check: OwnCheck::Full,
+        repair: false,
+    };
+    let install = Action::Install {
+        slug: a(),
+        source: 0,
+        mode: InstallMode::Fresh,
+    };
+    let uninstall = Action::Uninstall { slug: a() };
+    let table: [(Vec<&Action>, Option<Unavailable>); 5] = [
+        (vec![], None),
+        (vec![&own], Some(Unavailable::OwnershipCheck)),
+        (vec![&own, &uninstall], None),
+        (vec![&uninstall, &install, &own], Some(Unavailable::Install)),
+        (vec![&uninstall], None),
+    ];
+    for (actions, want) in table {
+        assert_eq!(Unavailable::of(actions.clone()), want, "{actions:?}");
+    }
+    let reason = BlockReason::Unavailable(Unavailable::Install);
+    assert_eq!(reason.code(), Code::InvalidInput);
+    assert!(reason.to_string().contains("not available"), "{reason}");
+}
+
+#[test]
+fn unavailable_items_are_blocked_without_steps_and_stay_so_when_bound() {
+    let input = site(&[("a/a.php", "active"), ("b/b.php", "inactive")]);
+    // A lone ownership check: blocked; the check inside a removal is not.
+    let check = plan(
+        ownership_req(named(&["a"]), true),
+        PlanOptions::default(),
+        &hints(),
+        &[input.clone()],
+    )
+    .unwrap()
+    .block_unavailable();
+    let site_plan = &check.sites()[0];
+    assert_eq!(
+        disposition(site_plan, "a"),
+        &Disposition::Blocked(BlockReason::Unavailable(Unavailable::OwnershipCheck))
+    );
+    assert!(site_plan.steps.is_empty());
+    assert!(!check.mutates());
+    let removal = plan(
+        uninstall_req(named(&["a"])),
+        PlanOptions::default(),
+        &hints(),
+        &[input.clone()],
+    )
+    .unwrap()
+    .block_unavailable();
+    assert_eq!(disposition(&removal.sites()[0], "a"), &Disposition::Act);
+    assert!(steps(&removal.sites()[0]).contains(&"own-owner a".to_string()));
+    // An install blocks only its own item; the others keep their steps.
+    let zips = Zips::new();
+    let sources = vec![PackageSource::zip(zips.package("c", "", &[]))];
+    let request = install_req(sources, IfInstalled::Reinstall, None);
+    let batch = plan(request, PlanOptions::default(), &hints(), &[input])
+        .unwrap()
+        .block_unavailable();
+    assert_eq!(
+        blocked_code(&batch.sites()[0], "c"),
+        Some(Code::InvalidInput)
+    );
+    assert!(batch.sites()[0].steps.is_empty());
+    // Binding finishes the plans again from the drafts: still blocked.
+    let bound = batch.bind(Vec::new()).unwrap();
+    assert_eq!(
+        blocked_code(&bound.sites()[0], "c"),
+        Some(Code::InvalidInput)
+    );
+    assert!(bound.sites()[0].steps.is_empty());
+}
+
 // ---- must-use plugins, drop-ins, undetermined lookups ----
 
 #[test]
