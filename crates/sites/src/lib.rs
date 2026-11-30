@@ -109,7 +109,7 @@ pub use error::{Code, Error, Result};
 pub use hints::{FamilyTraits, PluginHint, PluginHints, ProjectHints, VariantHint, VariantMarker};
 pub use inventory::{
     Defaults, EntityKind, Group, INVENTORY_VERSION, Inventory, Owner, OwnershipPolicy, RunAs,
-    Server, ServerRemoval, Site, SiteRemoval, SshSettings,
+    Server, ServerRemoval, Site, SiteRemoval, SshSettings, WpUser,
 };
 pub use inventory::{
     ResolvedServer, ResolvedSite, ResolvedSsh, ResolvedTargets, Setting, SettingSource,

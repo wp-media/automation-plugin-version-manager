@@ -404,6 +404,79 @@ fn updating_or_removing_a_missing_id_is_refused() {
 }
 
 #[test]
+fn wp_user_round_trips_through_the_document() {
+    let mut inventory = sample();
+    for (id, wp_user) in [
+        ("shop", WpUser::None),
+        ("blog", WpUser::Named("ops@example.com".into())),
+        ("api", WpUser::Named("7".into())),
+    ] {
+        let mut site = inventory.site(id).unwrap().clone();
+        site.wp_user = Some(wp_user);
+        inventory.update_site(site).unwrap();
+    }
+    let text = inventory.to_json().unwrap();
+    assert!(text.contains("\"wp_user\": false"), "{text}");
+    assert!(text.contains("\"wp_user\": \"7\""), "{text}");
+    let reloaded = Inventory::from_json(&text).unwrap();
+    assert_eq!(reloaded, inventory);
+    assert_eq!(reloaded.to_json().unwrap(), text);
+    // `null` reads as unset, and unset is not written.
+    let null = Inventory::from_json(
+        r#"{"version":1,"servers":[{"id":"e","host":"h"}],
+            "sites":[{"id":"s","server":"e","path":"/p","wp_user":null}]}"#,
+    )
+    .unwrap();
+    assert_eq!(null.site("s").unwrap().wp_user, None);
+    assert!(!null.to_json().unwrap().contains("wp_user"));
+}
+
+#[test]
+fn wp_user_refusals_carry_their_location() {
+    let doc = |value: &str| {
+        format!(
+            "{{\"version\":1,\"servers\":[{{\"id\":\"e\",\"host\":\"h\"}}],\n\"sites\":[\
+             {{\"id\":\"s\",\"server\":\"e\",\"path\":\"/p\",\"wp_user\":{value}}}]}}"
+        )
+    };
+    // Wrong JSON types: a parse error with its position.
+    for (value, expected) in [
+        ("true", "invalid value: boolean `true`"),
+        (
+            "7",
+            r#"invalid type: integer `7`, expected false or a WordPress login, email or ID as a string; quote it: "7""#,
+        ),
+        ("[]", "invalid type: sequence"),
+        ("{}", "invalid type: map"),
+    ] {
+        let err = Inventory::from_json(&doc(value)).unwrap_err();
+        assert!(
+            matches!(err, Error::InventoryJson { .. }),
+            "{value}: {err:?}"
+        );
+        let message = err.to_string();
+        assert!(message.contains(expected), "{value}: {message}");
+        assert!(message.contains(" at line 2 column "), "{value}: {message}");
+    }
+    // Disallowed names: a problem at `sites[i].wp_user`.
+    let err = Inventory::from_json(&doc(r#""-admin""#)).unwrap_err();
+    assert!(matches!(err, Error::InventoryInvalid { .. }), "{err:?}");
+    assert_eq!(texts(&err), ["sites[0].wp_user: must not start with '-'"]);
+    // A record handed to the inventory: the field, under the site's subject.
+    let mut inventory = sample();
+    let before = inventory.clone();
+    let mut site = inventory.site("shop").unwrap().clone();
+    site.wp_user = Some(WpUser::Named("a".repeat(101)));
+    let err = inventory.update_site(site).unwrap_err();
+    assert_eq!(err.code(), Code::InvalidInput);
+    assert_eq!(
+        err.to_string(),
+        "invalid site 'shop': wp_user: must be at most 100 characters"
+    );
+    assert_eq!(inventory, before);
+}
+
+#[test]
 fn invalid_records_are_refused_and_change_nothing() {
     let mut inventory = sample();
     let before = inventory.clone();
@@ -657,7 +730,7 @@ impl Lcg {
 const IDS: [&str; 4] = ["a", "b", "c", "Bad"];
 
 /// A random site, sometimes invalid (a relative path, an unknown server, a
-/// keyword user, a root owner).
+/// keyword user, a root owner, a WordPress user starting with `-`).
 fn random_site(rng: &mut Lcg, id: &str) -> Site {
     let mut site = Site::new(id, rng.pick(&IDS), rng.pick(&["/srv/x", "/srv/y", "rel"]));
     site.run_as = rng.pick(&[
@@ -674,6 +747,12 @@ fn random_site(rng: &mut Lcg, id: &str) -> Site {
             group: None,
         }),
         Some(Owner::from("root")),
+    ]);
+    site.wp_user = rng.pick(&[
+        None,
+        Some(WpUser::None),
+        Some(WpUser::Named("admin".into())),
+        Some(WpUser::Named("-x".into())),
     ]);
     site
 }
