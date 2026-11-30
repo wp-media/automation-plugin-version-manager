@@ -16,6 +16,7 @@
 #   users             one `ID LOGIN ELIGIBLE(0|1)` line per WordPress user, by ID (default:
 #                     `1 admin 1`); the pick is the first eligible line
 #   not-installed     `eval` fails as WP-CLI does without database tables
+#   plugins.json      what `plugin list` prints (one line, WP-CLI's JSON rows; default `[]`)
 #   version           the version `cli version` prints (default 2.12.0)
 #   plugins           one `SLUG STATUS` line per plugin (file SLUG/SLUG.php, version 1.0);
 #                     the plugin commands below read and change it
@@ -32,7 +33,8 @@
 #                     have requested is not installed." (exit 1); a `--user` that matches
 #                     no ID or login: "Invalid user ID, email or login: '<v>'" (exit 1);
 #                     else facts.json plus `wp_user` (`--user` is the current user)
-#   plugin list       the `plugins` lines as `--format=json` rows
+#   plugin list …     plugins.json and a newline when it exists, else the `plugins` lines
+#                     as `--format=json` rows, else `[]` (the arguments are only logged)
 #   plugin get S      `{"name":"S","requires_plugins":""}`; not installed: exit 1
 #   plugin activate|deactivate|uninstall [--skip-delete]|delete S [--network]
 #                     changes `plugins`; not installed: exit 1
@@ -116,15 +118,22 @@ eval\ *)
 	facts=$(cat "$state/facts.json")
 	printf '%s,"wp_user":{%s,%s}}' "${facts%\}}" "$cur" "$pk"
 	;;
-plugin\ list)
+"plugin list")
+	if [ -f "$state/plugins.json" ]; then
+		cat "$state/plugins.json"
+		echo
+		exit 0
+	fi
 	printf '['
 	sep=''
-	while read -r slug status; do
-		[ -n "$slug" ] || continue
-		printf '%s{"name":"%s","status":"%s","version":"1.0","file":"%s/%s.php","title":"%s"}' \
-			"$sep" "$slug" "$status" "$slug" "$slug" "$slug"
-		sep=','
-	done <"$state/plugins"
+	if [ -f "$state/plugins" ]; then
+		while read -r slug status; do
+			[ -n "$slug" ] || continue
+			printf '%s{"name":"%s","status":"%s","version":"1.0","file":"%s/%s.php","title":"%s"}' \
+				"$sep" "$slug" "$status" "$slug" "$slug" "$slug"
+			sep=','
+		done <"$state/plugins"
+	fi
 	printf ']\n'
 	;;
 plugin\ get | plugin\ activate | plugin\ deactivate | plugin\ uninstall | plugin\ delete)

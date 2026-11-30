@@ -483,7 +483,7 @@ fn is_xdebug_log_frame(text: &str) -> bool {
 /// # Arguments
 ///
 /// * `bytes` - The text
-pub(super) fn excerpt(bytes: &[u8]) -> String {
+pub(crate) fn excerpt(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
     let mut chars = text.chars();
     let head: String = chars.by_ref().take(EXCERPT_CHARS).collect();
