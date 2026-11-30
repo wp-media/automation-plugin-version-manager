@@ -1133,6 +1133,21 @@ async fn without_a_wordpress_user_lifecycle_items_are_blocked_and_nothing_runs()
 }
 
 #[tokio::test]
+async fn plan_facts_tell_a_missing_user_from_an_opted_out_site() {
+    assert!(!PlanFacts::of(&probed(None).await).wp_user_missing);
+    assert!(PlanFacts::of(&probed(Some(NO_USER)).await).wp_user_missing);
+    // `wp_user: false`: nobody is needed, so nothing is missing.
+    let off = site(|site| site.wp_user = Some(crate::inventory::WpUser::None));
+    let replies = happy_with_user(&Host::deploy(), NO_USER);
+    let probe = probe(&FakeTransport::new(replies), &off).await.unwrap();
+    assert!(probe.wp_user_off());
+    let facts = PlanFacts::of(&probe);
+    assert!(!facts.wp_user_missing);
+    assert_eq!(facts.php_version, probe.facts.php_version);
+    assert_eq!(facts.multisite, probe.facts.multisite);
+}
+
+#[tokio::test]
 async fn files_changed_is_set_by_file_changing_commands_only() {
     let delete = OperationRequest::Delete {
         plugins: named(&["akismet"]),
