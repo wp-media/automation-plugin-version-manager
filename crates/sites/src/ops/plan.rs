@@ -474,15 +474,23 @@ impl ItemDraft {
 
     /// Whether the request wants its plugin active, and whether on request:
     /// an item that still acts and activates (requested unless it restores
-    /// an earlier activation), or an acting or no-op item whose plugin is
-    /// already active and stays so (`activate` of an active plugin, an
-    /// install replacing an active one: not requested, nothing changes).
-    /// Only meaningful for a request that may activate.
+    /// an earlier activation), or an item whose plugin is already active
+    /// and stays so (not requested, nothing changes): `activate` of an
+    /// active plugin, an install replacing an active one, or skipping or
+    /// refusing it as already installed. Only meaningful for a request
+    /// that may activate.
     fn wanted_active(&self) -> Option<(&Slug, bool)> {
         if let Some((slug, cause)) = self.activation().filter(|_| self.acts()) {
             return Some((slug, *cause == Cause::Requested));
         }
-        let stays = matches!(self.item.disposition, Disposition::Act | Disposition::NoOp)
+        let kept = matches!(
+            self.item.disposition,
+            Disposition::Act
+                | Disposition::NoOp
+                | Disposition::Skipped(SkipReason::AlreadyInstalled)
+                | Disposition::Blocked(BlockReason::AlreadyInstalled)
+        );
+        let stays = kept
             && matches!(&self.item.now, Now::Installed(now) if now.status.is_active())
             && !self.steps.iter().any(|(_, action, _)| {
                 matches!(
