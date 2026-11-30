@@ -4,7 +4,7 @@
 //! [`Capabilities`] and [`ProbeWarning`]s.
 
 use crate::allowlist;
-use crate::remote::inspect::Inspect;
+use crate::remote::inspect::{Inspect, free_kib};
 use crate::remote::steps::StepOutput;
 
 use super::failure::ProbeWarning;
@@ -187,35 +187,6 @@ impl CheckPaths {
         }
         warnings
     }
-}
-
-/// The free KiB `df -Pk` reports: its second line's "Available" column,
-/// found as the number before the `NN%` capacity that follows three
-/// numbers (a file system or mount point name may hold spaces).
-///
-/// # Arguments
-///
-/// * `step` - `df -Pk`'s output
-pub(super) fn free_kib(step: &StepOutput) -> Option<u64> {
-    if !step.success() {
-        return None;
-    }
-    let text = std::str::from_utf8(&step.stdout).ok()?;
-    let line = text.lines().nth(1)?;
-    let tokens: Vec<&str> = line.split_whitespace().collect();
-    let numeric = |token: &&str| !token.is_empty() && token.bytes().all(|b| b.is_ascii_digit());
-    tokens.windows(4).find_map(|window| {
-        let [total, used, available, capacity] = window else {
-            return None;
-        };
-        let is_capacity = capacity
-            .strip_suffix('%')
-            .is_some_and(|digits| numeric(&digits));
-        let numbers = [total, used, available].iter().all(|token| numeric(token));
-        (is_capacity && numbers)
-            .then(|| available.parse().ok())
-            .flatten()
-    })
 }
 
 #[cfg(test)]

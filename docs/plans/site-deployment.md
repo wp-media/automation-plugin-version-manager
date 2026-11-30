@@ -621,7 +621,7 @@ Stable codes (CLI `--json`, NAPI `code`):
 | SSH | `ssh_missing` (also: a program that cannot report OpenSSH's `-G` defaults), `ssh_auth_failed`, `ssh_host_key_unknown`, `ssh_host_key_changed`, `ssh_unreachable`, `ssh_timeout`, `ssh_connection_lost` (rev 16: exit 255 after the script started; the command may have run in part), `ssh_failed` (rev 16: exit 255 for a reason apvm does not recognize, or a host key refused for a reason neither trusting new keys nor removing the known one fixes: an invalid host certificate, an unreadable `RevokedHostKeys` file, a ProxyCommand's own ssh; the kept line says which) |
 | sudo / identity | `sudo_missing`, `sudo_password_required`, `sudo_not_allowed`, `sudo_requiretty`, `owner_is_root`, `plugins_dir_mismatch`, `probe_failed` (P4.2: a probe step printed what apvm cannot read with certainty, or `runuser` failed) |
 | WordPress | `wp_cli_missing`, `not_wordpress`, `wp_not_installed`, `plugins_dir_not_writable`, `multisite_unsupported`, `wp_user_missing` (no eligible administrator, §6.16), `wp_user_invalid` (the site's `wp_user` does not exist or is not eligible) |
-| Execution | `site_locked`, `insufficient_space`, `upload_corrupted`, `wp_command_failed`, `verification_failed`, `state_drifted`, `outcome_unknown`, `health_check_failed`, `timeout`, `file_mods_disallowed` |
+| Execution | `site_locked`, `insufficient_space`, `upload_corrupted`, `staging_failed` (P8.1: a staging command failed or printed what apvm cannot read), `wp_command_failed`, `verification_failed`, `state_drifted`, `outcome_unknown`, `health_check_failed`, `timeout`, `file_mods_disallowed` |
 | Ownership / variants | `ownership_unfixable`, `variant_conflict` (two variants of one slug, or two siblings activated together without `--keep-siblings`) |
 | Input | `package_invalid`, `refused_command`, `confirmation_required`, `invalid_input`, `inventory_invalid`, `inventory_unsupported` (a newer inventory this build cannot read), `inventory_read_only` (a change to a newer inventory), `inventory_io` (the inventory file, its lock or its directory cannot be read, written, locked or created, or is not a regular file), `inventory_locked` (another process held the inventory lock for the whole 10 s wait), `inventory_changed` (the file changed since it was loaded; a guarded save wrote nothing; or a `server remove` whose server, sites or their groups changed during the confirmation), `internal_error` (a JSON document could not be built; not expected to happen, it replaces a panic) |
 | Status | `expectation_not_met`, `undetermined` |
@@ -1837,14 +1837,9 @@ Tracks: **lib** = `apvm-sites`/core, **cli**, **napi**.
 
 ### P8 — Install
 
-#### P8.1 — lib: staging
-- **Goal:** §6.6.
-- **Changes:** `ops/staging.rs`.
-- **Tests:** goldens; path validation (only `<tmp>/apvm.XXXXXXXXXX`); space check; checksum-tool selection; fake mismatch → `upload_corrupted`; stale sweep pattern; E2E: 20 MB upload hash-matches, dir `0700` owned by the identity (incl. `ftpuser:www-data`), removed after success and after failure.
-- **Audit notes (rev 8):** find staging dirs by a literal prefix of `remote_tmp_dir` (it may hold `.` and `+`), never by a regex built from it.
-- **Audit notes (rev 10):** `PluginPackage::main_file()` and header values may hold any character, control characters included: treat them as data (quote, escape before printing), never splice them into a command. Call `inspect` through `spawn_blocking`.
-- **Audit notes (rev 14):** upload through `UploadScript::tee`, restricted to a typed staging path (`<tmp>/apvm.XXXXXXXXXX/package-<n>.zip`) rather than any safe absolute path; `mktemp -d`, `df` and the checksum run in stdin `Script` bodies.
-- **Depends:** P4.2 · **Parallel:** P6.x, P7.x
+#### P8.1 — lib: staging ✅ (implemented 2026-11-30)
+- **Result:** `ops::staging::{Staging, StagingSite, StagedPackage, Verification, StagingFailure, StagingWarning, inspect, UPLOAD_TIMEOUT}`; `remote::{StagingDir, StagedZip, ChecksumTool}` (`StagedZip` moved from `wp`, still re-exported there). `UploadScript::tee` takes only a `&StagedZip`. Codes `insufficient_space`, `upload_corrupted`, `staging_failed`, `internal_error` (`Error::Staging`, `Error::Internal`).
+- **For P8.2:** `StagingSite::new(&probe, &site)` → `Staging::create` (sweep + `mktemp`, one round trip) → `upload(&PluginPackage)` per package (`df`, `tee`, `wc -c` + checksum; returns `StagedPackage { zip, verification }` for `WpCommand::install`) → `remove(self)` on **every** path (returns all warnings; a failed removal is a warning; a dropped `Staging` leaves the dir to the 24 h sweep). Inspect zips with `staging::inspect` (blocking pool). A checksum tool the identity cannot run (127) falls back to size-only with a warning. Upload timeout 900 s.
 
 #### P8.2 — lib: install execution
 - **Goal:** §6.7 inside `apply`.

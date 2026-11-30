@@ -430,9 +430,10 @@ mod tests {
         Script::wp(nonce(), &Identity::Login, &wp)
     }
 
-    /// An upload of stdin into `/tmp/apvm.x/package-1.zip`.
+    /// An upload of stdin into `/tmp/apvm.0123456789/package-1.zip`.
     fn upload() -> UploadScript {
-        UploadScript::tee(nonce(), &Identity::Login, "/tmp/apvm.x/package-1.zip").unwrap()
+        let zip = crate::remote::StagedZip::new("/tmp", "apvm.0123456789", 1).unwrap();
+        UploadScript::tee(nonce(), &Identity::Login, &zip)
     }
 
     /// An execution with `exit` and `stdout`.

@@ -11,7 +11,8 @@
 //!   needles (which may hold `'` and `\`) only ever travel this way.
 //! - **Upload delivery** ([`UploadScript`]): stdin carries a file, so the
 //!   script is the remote command `sh -c '<script>'` and the login shell
-//!   parses it. Its values are limited to `[A-Za-z0-9._/+-]`, and its
+//!   parses it. It only writes a [`StagedZip`] (`<tmp>/apvm.XXXXXXXXXX/
+//!   package-<n>.zip`, every part in `[A-Za-z0-9._/+-]`), and its
 //!   template is a single line with neither `\\` nor `\'`: that survives
 //!   sh, bash, dash, zsh, fish and tcsh (P0).
 //!
@@ -136,6 +137,7 @@ mod mux;
 mod quote;
 mod script;
 mod ssh;
+pub(crate) mod staging;
 mod statement;
 pub(crate) mod steps;
 mod transport;
@@ -152,6 +154,7 @@ pub use mux::{CONTROL_PERSIST_SECS, Multiplexing, NoMultiplexing};
 pub use quote::quote;
 pub use script::{FileMode, Nonce, Script, UploadScript, WpCli};
 pub use ssh::{HostKeyPolicy, SshOptions, SshTransport};
+pub use staging::{ChecksumTool, StagedZip, StagingDir};
 pub use transport::{BoxFuture, Delivery, Execution, Exit, Payload, Request, Transport};
 
 use crate::error::Error;
