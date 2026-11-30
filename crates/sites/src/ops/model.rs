@@ -279,6 +279,11 @@ impl std::fmt::Display for SiteVariant {
 }
 
 /// What one site reports, read before planning (plan §4.4 Preflight).
+///
+/// Every field holds what was actually read: a read that fails (the
+/// list, `REGULAR_PLUGINS`, a `Requires Plugins` read) is never filled
+/// with an empty or guessed value; the site failed its preflight and is
+/// left out of the batch's inputs ([`PendingReads`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SiteInput {
     /// The site's id.
@@ -894,6 +899,11 @@ pub struct SitePlan {
 /// [`SiteInput`], and plans again until every site's set is empty
 /// ([`BatchPlan::is_complete`](super::plan::BatchPlan::is_complete); each
 /// pass only adds reads, so this ends); `bind` refuses an incomplete plan.
+///
+/// A site whose read fails is marked failed (a preflight failure, plan
+/// §4.4) and dropped from the inputs, then the rest are planned again:
+/// never fill `[]` or a guessed list for it. Each site is planned on its
+/// own input, so dropping one leaves the others' plans unchanged.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PendingReads {
