@@ -42,6 +42,9 @@
 //!   is really WP-CLI, and what WordPress and the identity can do.
 //! - [`Session`]: a probed site, whose commands run as its identity and
 //!   whose plugin lists are bound to it.
+//! - [`ops`]: lifecycle operations: the pure planner ([`ops::plan::plan`]:
+//!   what to do on each site, in which order, and what is blocked and why,
+//!   as a plan that only applies once bound).
 //! - [`ops::runner`]: the same work on many sites, a bounded number at
 //!   once in the caller's task, results in the order asked, reads retried
 //!   on connection failures.
