@@ -10,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use super::identity::{Identity, RootAccess, RootCommand};
 use super::invalid;
 use super::quote::Word;
+use super::staging::StagedZip;
 use super::statement::{Body, Statement};
 use super::steps::Steps;
 use crate::allowlist;
@@ -562,9 +563,6 @@ impl Script {
     }
 }
 
-/// What [`UploadScript`] errors call the script.
-const UPLOAD_SUBJECT: &str = "upload script";
-
 /// A script for upload mode: stdin carries a file, so the script is the
 /// remote command itself, `sh -c '<script>'` ([`UploadScript::remote_command`]),
 /// and the login shell parses it (plan §6.1 item 3).
@@ -573,7 +571,8 @@ const UPLOAD_SUBJECT: &str = "upload script";
 ///
 /// - every value matches `^[A-Za-z0-9._/+-]+$`, so it needs no escaping
 ///   (fish reads `\\` and `\'` inside single quotes as escapes, and a `'`
-///   would need one);
+///   would need one): the destination is a [`StagedZip`], whose parts
+///   all are such values, and account names are a subset;
 /// - the template is one line (csh and tcsh refuse newlines inside quotes)
 ///   with neither `\\` nor `\'`.
 ///
@@ -583,7 +582,7 @@ const UPLOAD_SUBJECT: &str = "upload script";
 /// characters are a subset.
 ///
 /// ```text
-/// { LC_ALL=C; export LC_ALL; printf '\n%s\n' '<nonce>'; cd / && <prefix> tee -- '<destination>' >/dev/null; rc=$?; …; }
+/// { LC_ALL=C; export LC_ALL; printf '\n%s\n' '<nonce>'; cd / && <prefix> tee -- '<tmp>/apvm.XXXXXXXXXX/package-<n>.zip' >/dev/null; rc=$?; …; }
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UploadScript {
@@ -595,28 +594,21 @@ pub struct UploadScript {
 
 impl UploadScript {
     /// Stream stdin into `destination` as `identity`: `tee -- <destination>`
-    /// (the staging upload, plan §6.6).
+    /// (the staging upload, plan §6.6). Only a typed staging path is
+    /// accepted (rev 14 audit), never any other file of the identity's.
     ///
     /// # Arguments
     ///
     /// * `nonce` - The call's nonce (usually [`Nonce::random`])
     /// * `identity` - Who writes the file
-    /// * `destination` - An absolute, canonical path of
-    ///   `[A-Za-z0-9._/+-]` only
-    ///
-    /// # Errors
-    ///
-    /// [`Error::InvalidInput`] when `destination` is not an absolute,
-    /// canonical path of upload values only (the temporary directory rule).
-    pub fn tee(nonce: Nonce, identity: &Identity, destination: &str) -> Result<Self> {
-        allowlist::remote_tmp_dir(destination)
-            .map_err(|reason| invalid(UPLOAD_SUBJECT, "destination", reason))?;
-        let args = vec![Word::lit("--"), Word::checked(destination)];
+    /// * `destination` - The package's path in the run's staging directory
+    pub fn tee(nonce: Nonce, identity: &Identity, destination: &StagedZip) -> Self {
+        let args = vec![Word::lit("--"), Word::checked(destination.path())];
         let tee = Statement::as_identity(identity, "tee", args);
         // stdin is the upload; only tee's own stdout is discarded.
         let commands = format!("{} >/dev/null", tee.render());
         let script = frame(&nonce, &commands, Layout::OneLine);
-        Ok(Self { nonce, script })
+        Self { nonce, script }
     }
 
     /// The call's nonce.
@@ -656,6 +648,18 @@ mod tests {
     /// The fixed nonce.
     fn nonce() -> Nonce {
         Nonce::parse(NONCE).unwrap()
+    }
+
+    /// A staging directory name as `mktemp -d` prints it.
+    const STAGING_NAME: &str = "apvm.Ab3dE6gH9k";
+
+    /// The `index`-th package of [`STAGING_NAME`] in `/tmp`.
+    ///
+    /// # Arguments
+    ///
+    /// * `index` - The package number
+    fn staged(index: u32) -> StagedZip {
+        StagedZip::new("/tmp", STAGING_NAME, index).unwrap()
     }
 
     /// `tokens` as owned strings.
@@ -1122,8 +1126,7 @@ mod tests {
             assert!(!script.text().contains("sh -c"), "{}", script.text());
         }
         for identity in identities() {
-            let upload =
-                UploadScript::tee(nonce(), &identity, "/tmp/apvm.a/package-1.zip").unwrap();
+            let upload = UploadScript::tee(nonce(), &identity, &staged(1));
             let command = upload.script().split("; ").nth(3).unwrap_or_default();
             programs.push(program_after_prefix(command).to_string());
             assert!(!upload.script().contains("sh -c"), "{}", upload.script());
@@ -1136,8 +1139,7 @@ mod tests {
     #[test]
     fn upload_script_golden() {
         let identity = Identity::sudo("ftpuser", Some("www-data")).unwrap();
-        let upload =
-            UploadScript::tee(nonce(), &identity, "/tmp/apvm.Ab3dE6gH9k/package-1.zip").unwrap();
+        let upload = UploadScript::tee(nonce(), &identity, &staged(1));
         let script = format!(
             "{{ LC_ALL=C; export LC_ALL; printf '\\n%s\\n' '{NONCE}'; cd / && sudo -n -u 'ftpuser' \
              -g 'www-data' -- tee -- '/tmp/apvm.Ab3dE6gH9k/package-1.zip' >/dev/null; \
@@ -1149,11 +1151,12 @@ mod tests {
             upload.remote_command(),
             format!("sh -c '{}'", script.replace('\'', "'\\''"))
         );
-        let login = UploadScript::tee(nonce(), &Identity::Login, "/var/tmp/x+y/p.zip").unwrap();
+        let zip = StagedZip::new("/var/tmp/x+y", "apvm.Ab3dE6gH9k", 7).unwrap();
+        let login = UploadScript::tee(nonce(), &Identity::Login, &zip);
         assert!(
-            login
-                .script()
-                .contains("; cd / && tee -- '/var/tmp/x+y/p.zip' >/dev/null; "),
+            login.script().contains(
+                "; cd / && tee -- '/var/tmp/x+y/apvm.Ab3dE6gH9k/package-7.zip' >/dev/null; "
+            ),
             "{}",
             login.script()
         );
@@ -1162,8 +1165,7 @@ mod tests {
     #[test]
     fn upload_templates_are_one_line_without_fish_escapes() {
         for identity in identities() {
-            let upload =
-                UploadScript::tee(nonce(), &identity, "/tmp/apvm.x/package-9.zip").unwrap();
+            let upload = UploadScript::tee(nonce(), &identity, &staged(9));
             let script = upload.script();
             assert!(
                 script.starts_with("{ LC_ALL=C; export LC_ALL; "),
@@ -1187,7 +1189,10 @@ mod tests {
     }
 
     #[test]
-    fn upload_destinations_outside_the_allowlist_are_refused() {
+    fn upload_destinations_outside_the_allowlist_cannot_be_built() {
+        // `tee` takes only a `StagedZip`, whose temporary directory must be
+        // an upload value: what the old string destination refused is
+        // refused there.
         let bad = [
             "",
             "tmp/x.zip",
@@ -1219,20 +1224,24 @@ mod tests {
             "/tmp/a!b",
             "/tmp/a#b",
         ];
-        for destination in bad {
-            let error = UploadScript::tee(nonce(), &Identity::Login, destination).unwrap_err();
-            assert_eq!(error.code(), Code::InvalidInput, "{destination:?}");
+        for tmp in bad {
+            let error = StagedZip::new(tmp, STAGING_NAME, 1).unwrap_err();
+            assert_eq!(error.code(), Code::InvalidInput, "{tmp:?}");
             assert!(
                 error
                     .to_string()
-                    .starts_with("invalid upload script: destination: "),
-                "{destination:?}: {error}"
+                    .starts_with("invalid staged package: remote_tmp_dir: "),
+                "{tmp:?}: {error}"
             );
         }
-        let longest = format!("/{}", "a".repeat(4095));
-        assert!(UploadScript::tee(nonce(), &Identity::Login, &longest).is_ok());
-        let too_long = format!("/{}", "a".repeat(4096));
-        assert!(UploadScript::tee(nonce(), &Identity::Login, &too_long).is_err());
+        // `/apvm.XXXXXXXXXX/package-1.zip` adds 30 bytes; 4096 is the limit.
+        let longest = format!("/{}", "a".repeat(4065));
+        let zip = StagedZip::new(&longest, STAGING_NAME, 1).unwrap();
+        assert_eq!(zip.path().len(), 4096);
+        let upload = UploadScript::tee(nonce(), &Identity::Login, &zip);
+        assert!(upload.script().contains(zip.path()));
+        let too_long = format!("/{}", "a".repeat(4066));
+        assert!(StagedZip::new(&too_long, STAGING_NAME, 1).is_err());
     }
 
     #[test]
@@ -1264,7 +1273,7 @@ mod tests {
             };
             accepted += 1;
             assert!(allowlist::upload_value(&name).is_ok(), "{name:?}");
-            let upload = UploadScript::tee(nonce(), &identity, "/tmp/x.zip").unwrap();
+            let upload = UploadScript::tee(nonce(), &identity, &staged(1));
             assert!(
                 upload.script().contains(&format!("-u '{name}'")),
                 "{name:?}"

@@ -302,6 +302,23 @@ pub(super) fn safe_tempdir() -> tempfile::TempDir {
     dir
 }
 
+/// A staging directory name for tests that create it locally.
+pub(super) const STAGING_NAME: &str = "apvm.0123456789";
+
+/// The `index`-th package of the staging directory [`STAGING_NAME`] in
+/// `tmp`, with that directory created, and the package's local path.
+///
+/// # Arguments
+///
+/// * `tmp` - A directory whose path is an upload value ([`safe_tempdir`])
+/// * `index` - The package number
+pub(super) fn staged_in(tmp: &Path, index: u32) -> (StagedZip, PathBuf) {
+    std::fs::create_dir_all(tmp.join(STAGING_NAME)).unwrap();
+    let zip = StagedZip::new(text(tmp), STAGING_NAME, index).unwrap();
+    let file = PathBuf::from(zip.path());
+    (zip, file)
+}
+
 /// The text of `path` (which must be valid UTF-8).
 pub(super) fn text(path: &Path) -> &str {
     path.to_str().unwrap()
@@ -667,8 +684,8 @@ fn check_upload(label: &str, output: &Output, upload: &UploadScript, file: &Path
 #[test]
 fn upload_scripts_stream_stdin_byte_exact_under_every_login_shell() {
     let dir = safe_tempdir();
-    let file = dir.path().join("package-1.zip");
-    let upload = UploadScript::tee(Nonce::random(), &Identity::Login, text(&file)).unwrap();
+    let (zip, file) = staged_in(dir.path(), 1);
+    let upload = UploadScript::tee(Nonce::random(), &Identity::Login, &zip);
     let bytes = upload_bytes();
     for shell in posix_shells() {
         let output = run(&shell.with(&["-c", upload.script()]), &bytes, &[]);
@@ -691,14 +708,15 @@ fn upload_scripts_stream_stdin_byte_exact_under_every_login_shell() {
 #[test]
 fn a_failed_upload_reports_the_tee_status_after_the_nonce() {
     let dir = safe_tempdir();
-    let missing = dir.path().join("missing").join("package-1.zip");
-    let upload = UploadScript::tee(Nonce::random(), &Identity::Login, text(&missing)).unwrap();
+    // The staging directory was never created.
+    let missing = StagedZip::new(text(dir.path()), STAGING_NAME, 1).unwrap();
+    let upload = UploadScript::tee(Nonce::random(), &Identity::Login, &missing);
     let output = run(&["sh", "-c", &upload.remote_command()], b"data", &[]);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert_eq!(output.stdout, format!("\n{}\n", upload.nonce()).as_bytes());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("tee"), "{stderr}");
-    assert!(!missing.exists());
+    assert!(!Path::new(missing.path()).exists());
 }
 
 /// Root commands on Linux, run without a prefix (GNU or busybox `stat`,
