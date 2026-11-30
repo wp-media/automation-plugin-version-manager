@@ -399,6 +399,9 @@ program, or a PHP interpreter with `-n`/`-q` and the WP-CLI script),
 `--run-as auto|login|<USER>`, `--owner auto|<USER>[:<GROUP>]`,
 `--ownership mirror|mirror-root|check|off`, `--plugins-dir`, `--allow-root`
 (needed for `root` in `--run-as`/`--owner`), `--tmp-dir`, `--timeout`,
+`--wp-user <LOGIN|EMAIL|ID>` or `--no-wp-user` (the WordPress user plugin
+changes act as; unset, apvm picks an administrator on every run;
+`--wp-user false` is the login `false`, `--no-wp-user` stores `false` = none),
 `--name` and `--notes`. Remote paths must be absolute. Everything else
 behaves as in `server`: one locked change, refused input named by flag
 (`--wp-cli[1]: …` for a token), the `--unset` remedy for empty values, the
@@ -408,7 +411,10 @@ behaves as in `server`: one locked change, refused input named by flag
 §6.2): the login user, the plugins directory's owner, group and mode, the
 identity WP-CLI runs as (`sudo -n -u <owner> -g <group>`, `runuser`, or the
 login user) checked with WP-CLI's exact command shape, WordPress's version,
-PHP, multisite and `siteurl`, and what the identity can write. A failure
+PHP, multisite and `siteurl`, the WordPress user (`WordPress user  admin (#1,
+picked)`; `--json` `"wp_user": {"id", "login", "source": "picked"|"configured"}
+| null`; none eligible is the warning `wp_user_missing`, an unusable
+`--wp-user` the failure `wp_user_invalid`), and what the identity can write. A failure
 names its code and fix (the sudoers line to add, `--plugins-dir`,
 `--wp-cli`, `--path`, the host key steps of `server test`); host keys follow
 `server test`'s rules, and so do the exit codes, `--json` (`"sites"` with

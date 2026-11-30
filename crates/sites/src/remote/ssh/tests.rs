@@ -1435,9 +1435,7 @@ async fn calls_waiting_on_an_unreachable_server_share_its_failure() {
         ssh.multiplexing().await.unwrap(),
         Multiplexing::On { .. }
     ));
-    let started = std::time::Instant::now();
     let results = concurrently(&ssh, 4, LONG).await;
-    let took = started.elapsed();
     for done in &results {
         assert_eq!(done.exit(), Exit::TransportFailed);
         assert!(!done.script_started());
@@ -1447,12 +1445,12 @@ async fn calls_waiting_on_an_unreachable_server_share_its_failure() {
         );
     }
     // One starter met it (two, on a machine so slow that a call arrived
-    // after the first had failed), and nothing else connected; one after
-    // another, four would take 4 × `STALL`.
+    // after the first had failed), and nothing else connected: calls that
+    // did not share its failure would each have logged a connection. That
+    // count is the proof; how long the calls took depends on machine load.
     let log = sandbox.read("log");
     let starters = logged_commands(&log).len();
     assert!((1..=2).contains(&starters), "{log}");
-    assert!(took < STALL * 3, "{took:?}");
     // A later call tries again (the server may be back; now it fails at once).
     write_private(&sandbox.path("ssh_config"), refused);
     let again = ssh

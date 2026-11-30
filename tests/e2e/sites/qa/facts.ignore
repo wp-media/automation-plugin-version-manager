@@ -1,0 +1,7 @@
+# Contract keys the mirror may report differently from facts.txt (plan P13.2, read by
+# P13.3's qa.facts). A glob matches a key without its `contract.` prefix.
+#   <key glob>  # reason
+#   if-absent:<slug> <key glob>  # reason (only when <slug> is in plugins.lock but not in the build)
+wp.siteurl.scheme  # the mirror serves plain HTTP on a loopback port; QA serves HTTPS
+if-absent:backwpup-helper plugin.backwpup-helper.*  # built only when BACKWPUP_HELPER_REPO is set (CI leaves it out)
+if-absent:backwpup-helper mode.wp-content/plugins/backwpup-helper  # same: no top-level entry without the helper

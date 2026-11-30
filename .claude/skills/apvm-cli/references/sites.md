@@ -224,8 +224,8 @@ APVM_INVENTORY=/tmp/test-inventory.json apvm server list
 Site flags (the same for `add` and `edit`): `[--url <URL>] [--wp-cli "<CMD>"]
 [--run-as auto|login|<USER>] [--owner auto|<USER>[:<GROUP>]]
 [--ownership mirror|mirror-root|check|off] [--plugins-dir <PATH>]
-[--allow-root] [--tmp-dir <PATH>] [--timeout <SECS>] [--name <TEXT>]
-[--notes <TEXT>]`.
+[--allow-root] [--tmp-dir <PATH>] [--timeout <SECS>]
+[--wp-user <LOGIN|EMAIL|ID> | --no-wp-user] [--name <TEXT>] [--notes <TEXT>]`.
 
 ### Flags
 
@@ -243,16 +243,19 @@ Site flags (the same for `add` and `edit`): `[--url <URL>] [--wp-cli "<CMD>"]
 | `--allow-root` | Allows WP-CLI as root and root-owned files (no) | a switch; `--unset allow-root` turns it off again (refused while `--run-as`/`--owner` name root). The library's refusal names the file field (`'root' needs allow_root: true`); apvm adds the flag remedy |
 | `--tmp-dir` | Remote temporary directory for uploads and the site lock (`/tmp`) | as `--path`, and only `[A-Za-z0-9._/+-]` |
 | `--timeout` | Seconds a remote command may run (each operation's own default) | 1–86400 (a non-number, a negative number or one above 4294967295 is exit 2) |
+| `--wp-user` | The WordPress user plugin changes act as (WP-CLI `--user=<ID>`; reads never set one) (picked on every run: the lowest-ID user that may act on plugins, a super admin on multisite; never saved) | a login, email or ID, stored as typed (`7` stays the string `"7"`; `false` is the login `false`): 1–100 characters, no leading `-` (exit 2 unless written `--wp-user=-x`, then refused), no leading or trailing whitespace, no control or invisible character. Whether WordPress has it is checked by each probe (`wp_user_invalid`) |
+| `--no-wp-user` | No WordPress user, on purpose (stored as `wp_user: false`) | a switch; with `--wp-user` it is exit 2 |
 | `--name` / `--notes` | Display name / free-form notes | 1–128 / 1–1024 characters; no control or invisible formatting characters |
 | `--group` (`add`/`edit`) | Join these existing groups | an existing group id (`group '<id>' does not exist` otherwise; nothing written) |
 
 - `--unset <FIELD>` clears a setting back to its built-in value; repeatable
   or comma-separated (`--unset url,timeout`). The field is the flag's name:
   `url`, `wp-cli`, `run-as`, `owner`, `ownership`, `plugins-dir`,
-  `allow-root`, `tmp-dir`, `timeout`, `name`, `notes`. The server and the
+  `allow-root`, `tmp-dir`, `timeout`, `wp-user` (back to picked), `name`,
+  `notes`. The server and the
   path cannot be unset (exit 2), nor can a group be left with `--unset`.
   Setting and unsetting one field is exit 1 (`--url and --unset url
-  contradict each other: pass only one`).
+  contradict each other: pass only one`; `--no-wp-user and --unset wp-user …`).
 - An empty value (`--url ""`, `--wp-cli " "`) is an error, not "unset"; `edit`
   names the remedy (`to clear it: --unset url`).
 - Refused `--wp-cli` tokens are named by position, from 0:
@@ -275,9 +278,9 @@ $ apvm site edit shop --group prod --notes "main store"
 Updated site 'shop': notes, groups.
 It joined 1 group: 'prod'.
 $ apvm site list
-ID    SERVER  PATH           URL                       NAME
-shop  eu-1    /var/www/shop  https://shop.example.com  Shop
-blog  eu-1    /var/www/blog
+ID    SERVER  PATH           URL                       WP USER  NAME
+shop  eu-1    /var/www/shop  https://shop.example.com  picked   Shop
+blog  eu-1    /var/www/blog                            none
 $ apvm site show shop
 Site 'shop'
   name    Shop
@@ -296,6 +299,7 @@ Effective settings
   allow root   no                                built-in
   tmp dir      /tmp                              built-in
   timeout      not set                           each operation's default
+  wp user      picked                            built-in
 $ apvm site remove shop
 ? Remove site 'shop' from the inventory (it also leaves 2 groups: 'qa', 'prod')? [y/N] y
 Removed site 'shop'.
@@ -304,7 +308,10 @@ It was removed from 2 groups: 'qa', 'prod'.
 
 Changes report the changed fields in a fixed order (`server`, `path`, `url`,
 `wp-cli`, `run-as`, `owner`, `ownership`, `plugins-dir`, `allow-root`,
-`tmp-dir`, `timeout`, `name`, `notes`, then `groups`). `show` prints `name`,
+`tmp-dir`, `timeout`, `wp-user`, `name`, `notes`, then `groups`; `--no-wp-user`
+is reported as `wp-user`). `WP USER` (`list`) and `wp user` (`show`) print the
+login, email or ID, `none` for `wp_user: false`, or `picked` when unset (FROM
+`built-in`); `--json` keeps the exact value. `show` prints `name`,
 `url` and `notes` only when set; `server` is followed by where ssh connects
 (`[user@]host[:port]`, as in `server list`). With no sites, `list` prints
 `No sites yet. Add one with: apvm site add <ID> --server <SERVER> --path <WP_ROOT>`;
@@ -385,7 +392,7 @@ with `--no-multiplex`, and on Windows). Nothing on the server changes.
 | Test | What runs (as the login user unless noted) | Shown on success |
 |------|---------------------------------------------|------------------|
 | server (`server test`, `server add`) | `id`, `printenv SHELL`, `command -v` of `sudo`, `runuser`, `sha256sum`/`shasum`/`openssl`, `wp` | `✓ connected`, then `login`, `groups`, `shell`, `sudo`, `runuser`, `checksum`, `wp` (`not found` when missing) |
-| site (`site test`, `site add`) | the server's checks; a walk to the plugins directory (`<path>/wp-content/plugins`, or `--plugins-dir`) reading its owner, group and mode (root's `stat` through `sudo -n` when the login user cannot read it); the identity (the directory's owner and group: `sudo -n -u U -g G`, `runuser`, or the login user; `--run-as`/`--owner` change it) running `wp … cli version` in apvm's exact command shape; as that identity, `wp eval` of WordPress's facts and `test -w`/`df` checks | `✓ ready`, then `login`, `groups`, `plugins dir` (path, `owner:group mode`), `runs as` (prefix and uid), `new files` (owner and group at creation, or checked after), `WP-CLI` (version, path), `WordPress` (version, PHP, single site or multisite), `site URL`, `writable` (plugins and upgrade directories), `free space`, `file mods` (only when `DISALLOW_FILE_MODS` is set), then `warn` lines (e.g. the identity cannot write the plugins directory, the siteurl differs from `--url`, no checksum tool, a fallback identity) |
+| site (`site test`, `site add`) | the server's checks; a walk to the plugins directory (`<path>/wp-content/plugins`, or `--plugins-dir`) reading its owner, group and mode (root's `stat` through `sudo -n` when the login user cannot read it); the identity (the directory's owner and group: `sudo -n -u U -g G`, `runuser`, or the login user; `--run-as`/`--owner` change it) running `wp … cli version` in apvm's exact command shape; as that identity, `wp eval` of WordPress's facts and `test -w`/`df` checks | `✓ ready`, then `login`, `groups`, `plugins dir` (path, `owner:group mode`), `runs as` (prefix and uid), `new files` (owner and group at creation, or checked after), `WP-CLI` (version, path), `WordPress` (version, PHP, single site or multisite), `WordPress user` (`admin (#1, picked)`, `ops (#7, wp_user)` for the site's `wp_user`, `#7 (…)` without a usable login, `none (wp_user: false)`, or `none` with the `wp_user_missing` warning), `site URL`, `writable` (plugins and upgrade directories), `free space`, `file mods` (only when `DISALLOW_FILE_MODS` is set), then `warn` lines (e.g. the identity cannot write the plugins directory, the siteurl differs from `--url`, no checksum tool, a fallback identity) |
 
 **Host keys.** Checked strictly: ssh refuses a host it has no key for, and
 apvm never accepts one silently. `--trust-new-host-key` (`StrictHostKeyChecking
@@ -417,8 +424,8 @@ authority).
 | `not_wordpress`, `wp_not_installed` | No WordPress at `--path`, or no tables | check `--path` (or `wp core install`) |
 | `timeout` | A probe step ran past the site's `--timeout` (default 300 s), or a server's test past 60 s plus the connect timeout of the server and each jump host | `--timeout <SECS>` for a site; for a server, try again |
 | `probe_failed` | A step printed something apvm cannot read with certainty | the message says which step |
-| `wp_user_invalid` | The site's `wp_user` is not a WordPress user of the site, or cannot act on plugins (single site: its capabilities lack `activate_plugins`, `install_plugins` or `delete_plugins`; multisite: not a super admin) | the message names the user WordPress found; set the site's `wp_user` (inventory file) to an administrator, or to `false` |
-| `wp_user_missing` | **A warning, not a failure** (the test passes, reads work): `wp_user` is unset and no user is eligible, so plugin changes will be blocked | set the site's `wp_user` (inventory file) to an administrator (a super admin on multisite), or to `false` to run without a user |
+| `wp_user_invalid` | The site's `wp_user` is not a WordPress user of the site, or cannot act on plugins (single site: its capabilities lack `activate_plugins`, `install_plugins` or `delete_plugins`; multisite: not a super admin) | the message names the user WordPress found; `name a WordPress administrator (a super admin on multisite): apvm site edit <ID> --wp-user <LOGIN\|EMAIL\|ID>` (on `add`: `pass --wp-user …`), `or let apvm pick one on every run: apvm site edit <ID> --unset wp-user` (on `add`: `leave --wp-user out`) |
+| `wp_user_missing` | **A warning, not a failure** (the test passes, reads work): `wp_user` is unset and no user is eligible, so plugin changes will be blocked. A `warn` line, its remedies indented below it | `name a WordPress administrator (a super admin on multisite): apvm site edit <ID> --wp-user <LOGIN\|EMAIL\|ID>`, `or run plugin changes without a WordPress user: apvm site edit <ID> --no-wp-user` (always `site edit`: `add` saves a site with a warning) |
 
 Remedies name `apvm server edit <ID> …` / `apvm site edit <ID> …` for a
 record in the inventory, and the flags to pass for one `add` is adding.
@@ -472,6 +479,8 @@ apvm site test … --json →
                                          "upgrade_dir": "writable"|"not_writable"|"missing"|
                                                         "missing_not_creatable"|"unknown",
                                          "tmp_free_kib", "content_free_kib"},
+                        "wp_user": {"id", "login": str | null,
+                                    "source": "picked"|"configured"} | null,
                         "warnings": [{"code": str | null, "message"}],
                         "php_notices": [str…]} | null,
               "error": {…as server test…} | null}]}

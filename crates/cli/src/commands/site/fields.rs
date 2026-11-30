@@ -15,7 +15,7 @@
 //! must be absolute), so unlike `server`, nothing warns about relative
 //! paths: the library refuses them.
 
-use apvm_sites::{Owner, OwnershipPolicy, RunAs, Site};
+use apvm_sites::{Owner, OwnershipPolicy, RunAs, Site, WpUser};
 use clap::ValueEnum;
 use clap::builder::{PossibleValue, PossibleValuesParser, TypedValueParser};
 
@@ -47,6 +47,8 @@ pub(in crate::commands) enum Field {
     TmpDir,
     /// Remote command timeout
     Timeout,
+    /// WordPress user plugin changes act as (back to picked on every run)
+    WpUser,
     /// Display name
     Name,
     /// Free-form notes
@@ -66,7 +68,8 @@ pub(in crate::commands) enum Scope {
 struct Spec {
     /// The `--unset` value, also used in change reports (`run-as`).
     name: &'static str,
-    /// The flag that sets it.
+    /// The flag that sets it (and the one refused input of it names:
+    /// `--no-wp-user` sets a value the library never refuses).
     flag: &'static str,
     /// Where the library reports refused input of it (`run_as`).
     location: &'static str,
@@ -105,6 +108,7 @@ impl Field {
             Self::AllowRoot => spec("allow-root", "--allow-root", "allow_root"),
             Self::TmpDir => spec("tmp-dir", "--tmp-dir", "remote_tmp_dir"),
             Self::Timeout => spec("timeout", "--timeout", "command_timeout_secs"),
+            Self::WpUser => spec("wp-user", "--wp-user", "wp_user"),
             Self::Name => spec("name", "--name", "name"),
             Self::Notes => spec("notes", "--notes", "notes"),
         }
@@ -157,6 +161,9 @@ pub(in crate::commands) enum Setting {
     TmpDir(String),
     /// `--timeout`
     Timeout(u32),
+    /// `--wp-user <LOGIN|EMAIL|ID>` (`Named`, kept as typed: `false` is a
+    /// login) / `--no-wp-user` (`None`)
+    WpUser(WpUser),
     /// `--name`
     Name(String),
     /// `--notes`
@@ -179,13 +186,18 @@ impl TableSetting for Setting {
             Self::AllowRoot(_) => Field::AllowRoot,
             Self::TmpDir(_) => Field::TmpDir,
             Self::Timeout(_) => Field::Timeout,
+            Self::WpUser(_) => Field::WpUser,
             Self::Name(_) => Field::Name,
             Self::Notes(_) => Field::Notes,
         }
     }
 
+    /// The flag typed: `--no-wp-user` for `WpUser(None)`, else the field's.
     fn flag(&self) -> &'static str {
-        self.field().spec().flag
+        match self {
+            Self::WpUser(WpUser::None) => "--no-wp-user",
+            other => other.field().spec().flag,
+        }
     }
 
     /// An empty text, or a `--wp-cli` without a token (`--wp-cli " "`).
@@ -200,8 +212,12 @@ impl TableSetting for Setting {
             | Self::PluginsDir(text)
             | Self::TmpDir(text)
             | Self::Name(text)
-            | Self::Notes(text) => text.is_empty(),
-            Self::Ownership(_) | Self::AllowRoot(_) | Self::Timeout(_) => false,
+            | Self::Notes(text)
+            | Self::WpUser(WpUser::Named(text)) => text.is_empty(),
+            Self::Ownership(_)
+            | Self::AllowRoot(_)
+            | Self::Timeout(_)
+            | Self::WpUser(WpUser::None) => false,
         }
     }
 }
@@ -231,6 +247,7 @@ impl TableRecord for Site {
             Field::AllowRoot => self.allow_root.map(Setting::AllowRoot),
             Field::TmpDir => self.remote_tmp_dir.clone().map(Setting::TmpDir),
             Field::Timeout => self.command_timeout_secs.map(Setting::Timeout),
+            Field::WpUser => self.wp_user.clone().map(Setting::WpUser),
             Field::Name => self.name.clone().map(Setting::Name),
             Field::Notes => self.notes.clone().map(Setting::Notes),
         }
@@ -249,6 +266,7 @@ impl TableRecord for Site {
             Setting::AllowRoot(allow) => self.allow_root = Some(allow),
             Setting::TmpDir(dir) => self.remote_tmp_dir = Some(dir),
             Setting::Timeout(secs) => self.command_timeout_secs = Some(secs),
+            Setting::WpUser(user) => self.wp_user = Some(user),
             Setting::Name(name) => self.name = Some(name),
             Setting::Notes(notes) => self.notes = Some(notes),
         }
@@ -266,6 +284,7 @@ impl TableRecord for Site {
             Field::AllowRoot => self.allow_root = None,
             Field::TmpDir => self.remote_tmp_dir = None,
             Field::Timeout => self.command_timeout_secs = None,
+            Field::WpUser => self.wp_user = None,
             Field::Name => self.name = None,
             Field::Notes => self.notes = None,
         }
@@ -332,6 +351,7 @@ mod tests {
             Setting::AllowRoot(true),
             Setting::TmpDir("/var/tmp".into()),
             Setting::Timeout(600),
+            Setting::WpUser(WpUser::Named("ops".into())),
             Setting::Name("N".into()),
             Setting::Notes("n".into()),
         ]
@@ -357,6 +377,36 @@ mod tests {
             let expected = required.then(|| setting.clone());
             assert_eq!(site.get(field), expected, "{field:?} after clear");
         }
+    }
+
+    #[test]
+    fn wp_user_stores_none_and_any_name_as_typed() {
+        for user in [
+            WpUser::None,
+            WpUser::Named("false".into()),
+            WpUser::Named("7".into()),
+            WpUser::Named("ops@example.com".into()),
+        ] {
+            let mut site = Site::new("s", "e", "/p");
+            site.put(Setting::WpUser(user.clone()));
+            assert_eq!(site.wp_user.as_ref(), Some(&user));
+            assert_eq!(site.get(Field::WpUser), Some(Setting::WpUser(user)));
+        }
+    }
+
+    #[test]
+    fn no_wp_user_is_named_by_its_own_flag_and_is_never_empty() {
+        let none = Setting::WpUser(WpUser::None);
+        assert_eq!(none.flag(), "--no-wp-user");
+        assert!(!none.is_empty_value());
+        let named = Setting::WpUser(WpUser::Named(String::new()));
+        assert_eq!(named.flag(), "--wp-user");
+        assert!(named.is_empty_value());
+        assert_eq!(
+            empty_value_remedy(&[named], Scope::Site).as_deref(),
+            Some("to clear it: --unset wp-user")
+        );
+        assert!(flag_map().contains(&("wp_user", "--wp-user")));
     }
 
     #[test]

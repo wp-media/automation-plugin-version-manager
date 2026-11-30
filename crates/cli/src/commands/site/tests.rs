@@ -297,6 +297,8 @@ fn every_flag_of_add_lands_in_the_site_record() {
         "/var/tmp",
         "--timeout",
         "600",
+        "--wp-user",
+        "ops@example.com",
         "--name",
         "Shop",
         "--notes",
@@ -320,6 +322,7 @@ fn every_flag_of_add_lands_in_the_site_record() {
         allow_root: Some(true),
         remote_tmp_dir: Some("/var/tmp".into()),
         command_timeout_secs: Some(600),
+        wp_user: Some(WpUser::Named("ops@example.com".into())),
         notes: Some("n".into()),
         ..Site::new("shop", "eu-1", "/var/www/shop")
     };
@@ -350,8 +353,8 @@ fn refused_site() -> Site {
         allow_root: None,
         remote_tmp_dir: Some("/tmp/a b".into()),
         command_timeout_secs: Some(0),
-        // No flag sets it yet (`--wp-user`, plan P4.6).
-        wp_user: None,
+        // WordPress trims names on lookup, so the library refuses the space.
+        wp_user: Some(WpUser::Named(" admin".into())),
         notes: Some(String::new()),
     }
 }
@@ -379,6 +382,7 @@ fn the_flag_map_names_every_location_a_refused_site_can_have() {
             "--tmp-dir",
             "--url",
             "--wp-cli",
+            "--wp-user",
             "<ID>",
         ]
     );
@@ -1451,6 +1455,7 @@ fn sample_value(flag: &str) -> &'static str {
         "plugins-dir" => "/srv/sample/plugins",
         "tmp-dir" => "/srv/sample-tmp",
         "timeout" => "4321",
+        "wp-user" => "sample-wp-user",
         "name" => "Sample name",
         "notes" => "Sample notes",
         other => panic!("no sample value for --{other}: add one to `sample_value`"),
@@ -1466,12 +1471,19 @@ fn flag_args(flag: &str, switch: bool) -> Vec<String> {
     args
 }
 
+/// The setting a flag changes, by its `--unset` / report name
+/// (`--no-wp-user` changes `wp-user`).
+fn field_of(flag: &str) -> &str {
+    flag.strip_prefix("no-").unwrap_or(flag)
+}
+
 /// Whether `json` holds the value `flag` was given: its sample (as a
 /// string, a number, or the tokens of `--wp-cli`), or for a switch `true`
-/// in the field of the same name.
+/// in the field of the same name (`false` in `wp_user` for `--no-wp-user`).
 fn holds(json: &serde_json::Value, flag: &str, switch: bool) -> bool {
     if switch {
-        return json[flag.replace('-', "_")] == serde_json::json!(true);
+        let on = !flag.starts_with("no-");
+        return json[field_of(flag).replace('-', "_")] == serde_json::json!(on);
     }
     let sample = sample_value(flag);
     match json {
@@ -1528,7 +1540,7 @@ fn every_flag_of_edit_alone_is_a_saved_and_reported_change() {
         let recorder = fixture.ok(&strs(&args));
         assert_eq!(
             recorder.out,
-            format!("Updated site 'shop': {flag}.\n"),
+            format!("Updated site 'shop': {}.\n", field_of(&flag)),
             "--{flag}"
         );
         assert_eq!(recorder.err, "", "--{flag}: no warning");
@@ -1543,11 +1555,12 @@ fn every_flag_of_edit_alone_is_a_saved_and_reported_change() {
 fn unset_offers_exactly_the_optional_settings() {
     let mut settable: Vec<String> = setting_flags("edit")
         .into_iter()
-        .map(|(flag, _)| flag)
-        .filter(|flag| !REQUIRED.contains(&flag.as_str()))
+        .map(|(flag, _)| field_of(&flag).to_string())
+        .filter(|field| !REQUIRED.contains(&field.as_str()))
         .collect();
     let mut unset = unset_values();
     settable.sort();
+    settable.dedup();
     unset.sort();
     assert_eq!(unset, settable);
 }
@@ -1566,6 +1579,7 @@ fn everything_set() -> Inventory {
     shop.allow_root = Some(true);
     shop.remote_tmp_dir = Some("/var/tmp".into());
     shop.command_timeout_secs = Some(60);
+    shop.wp_user = Some(WpUser::Named("ops".into()));
     shop.notes = Some("n".into());
     inventory.update_site(shop).expect("valid site");
     inventory
@@ -1595,14 +1609,16 @@ fn setting_and_unsetting_one_field_is_refused_for_every_field() {
         if REQUIRED.contains(&flag.as_str()) {
             continue;
         }
+        let field = field_of(&flag);
         let fixture = Fixture::with(&sample());
         let mut args = owned(&["edit", "shop"]);
         args.extend(flag_args(&flag, switch));
-        args.extend(["--unset".to_string(), flag.clone()]);
+        args.extend(["--unset".to_string(), field.to_string()]);
         let (failure, _) = fixture.fails(&strs(&args));
+        // Named by the flag typed (`--no-wp-user`, not its field).
         assert_eq!(
             failure.to_string(),
-            format!("--{flag} and --unset {flag} contradict each other: pass only one"),
+            format!("--{flag} and --unset {field} contradict each other: pass only one"),
             "{args:?}"
         );
         assert_eq!(failure.code(), "invalid_input");
@@ -1664,7 +1680,7 @@ fn add_probes_the_site_first_then_saves_it() {
     assert!(
         recorder
             .out
-            .contains("  runs as      sudo -u www-data -g www-data (uid 33)\n"),
+            .contains("  runs as         sudo -u www-data -g www-data (uid 33)\n"),
         "{}",
         recorder.out
     );
@@ -1887,4 +1903,255 @@ fn test_needs_a_target_and_a_sane_job_count() {
     };
     assert_eq!(args.jobs.get(), 32);
     assert!(parse(&["test", "shop", "--json"]).json());
+}
+
+// ── the WordPress user (plan P4.6) ───────────────────────────────────────
+
+#[test]
+fn wp_user_and_no_wp_user_conflict() {
+    for args in [
+        &[
+            "add",
+            "x",
+            "--server",
+            "e",
+            "--path",
+            "/p",
+            "--wp-user",
+            "a",
+            "--no-wp-user",
+        ][..],
+        &["edit", "x", "--no-wp-user", "--wp-user", "a"][..],
+    ] {
+        assert_eq!(
+            parse_error(args),
+            Some(clap::error::ErrorKind::ArgumentConflict),
+            "{args:?}"
+        );
+    }
+    assert_eq!(
+        parse_error(&["edit", "x", "--no-wp-user=yes"]),
+        Some(clap::error::ErrorKind::TooManyValues),
+        "a switch"
+    );
+}
+
+#[test]
+fn wp_user_round_trips_through_add_edit_and_unset() {
+    let fixture = Fixture::with(&sample());
+    // `false` is a login: only `--no-wp-user` means none.
+    fixture.ok(&["add", "x", "--server", "eu-1", "--path", "/p", "--no-test"]);
+    fixture.ok(&["edit", "x", "--wp-user", "false"]);
+    assert_eq!(
+        fixture.site("x").wp_user,
+        Some(WpUser::Named("false".into()))
+    );
+    assert_eq!(site_json(&fixture, "x")["wp_user"], "false");
+    let recorder = fixture.ok(&["edit", "x", "--no-wp-user"]);
+    assert_eq!(recorder.out, "Updated site 'x': wp-user.\n");
+    assert_eq!(fixture.site("x").wp_user, Some(WpUser::None));
+    assert_eq!(site_json(&fixture, "x")["wp_user"], false);
+    fixture.ok(&["edit", "x", "--wp-user", "7"]);
+    assert_eq!(
+        site_json(&fixture, "x")["wp_user"],
+        "7",
+        "an ID stays a string"
+    );
+    let recorder = fixture.ok(&["edit", "x", "--unset", "wp-user"]);
+    assert_eq!(recorder.out, "Updated site 'x': wp-user.\n");
+    assert_eq!(fixture.site("x").wp_user, None);
+    assert!(site_json(&fixture, "x").get("wp_user").is_none());
+
+    let added = Fixture::with(&sample());
+    added.ok(&[
+        "add",
+        "y",
+        "--server",
+        "eu-1",
+        "--path",
+        "/p",
+        "--no-test",
+        "--no-wp-user",
+    ]);
+    assert_eq!(added.site("y").wp_user, Some(WpUser::None));
+}
+
+#[test]
+fn an_empty_or_refused_wp_user_names_the_flag() {
+    let fixture = Fixture::with(&sample());
+    let (failure, _) = fixture.fails(&["edit", "shop", "--wp-user", ""]);
+    assert_eq!(locations(&failure), ["--wp-user"]);
+    assert!(
+        failure
+            .to_string()
+            .ends_with("\n  to clear it: --unset wp-user"),
+        "{failure}"
+    );
+    let (failure, _) = fixture.fails(&["edit", "shop", "--wp-user=-admin"]);
+    assert_eq!(locations(&failure), ["--wp-user"]);
+    let (failure, _) = fixture.fails(&["edit", "shop", "--no-wp-user", "--unset", "wp-user"]);
+    assert_eq!(
+        failure.to_string(),
+        "--no-wp-user and --unset wp-user contradict each other: pass only one"
+    );
+}
+
+/// The sample inventory with `shop`'s `wp_user` `false` and `blog`'s `ops`
+/// (`api` unset).
+fn with_wp_users() -> Inventory {
+    let mut inventory = sample();
+    for (id, wp_user) in [
+        ("shop", WpUser::None),
+        ("blog", WpUser::Named("ops".into())),
+    ] {
+        let mut site = inventory.site(id).expect("site").clone();
+        site.wp_user = Some(wp_user);
+        inventory.update_site(site).expect("valid site");
+    }
+    inventory
+}
+
+#[test]
+fn list_and_show_name_the_wp_user_picked_or_none() {
+    let fixture = Fixture::with(&with_wp_users());
+    assert_eq!(
+        fixture.ok(&["list"]).out,
+        "ID    SERVER  PATH           URL  WP USER  NAME\n\
+         shop  eu-1    /var/www/shop       none\n\
+         blog  eu-1    /var/www/blog       ops\n\
+         api   us-1    /var/www/api        picked\n"
+    );
+    for (id, row) in [
+        ("shop", "  wp user      none "),
+        ("blog", "  wp user      ops "),
+        ("api", "  wp user      picked "),
+    ] {
+        let text = fixture.ok(&["show", id]).out;
+        let line = text
+            .lines()
+            .find(|line| line.starts_with("  wp user "))
+            .unwrap_or_else(|| panic!("{id}: no wp user row: {text}"));
+        assert!(line.starts_with(row), "{id}: {line}");
+        let from = if id == "api" { "built-in" } else { "site" };
+        assert!(line.ends_with(&format!(" {from}")), "{id}: {line}");
+    }
+}
+
+use crate::commands::remote::check::{WarningSummary, WpUserSummary};
+use crate::commands::remote::tests::summary;
+
+/// `summary()` with `wp_user`, `wp_user_off` and `warnings` replaced.
+fn found(
+    wp_user: Option<WpUserSummary>,
+    off: bool,
+    warnings: Vec<WarningSummary>,
+) -> crate::commands::remote::check::SiteSummary {
+    let mut found = summary();
+    found.wp_user = wp_user;
+    found.wp_user_off = off;
+    found.warnings = warnings;
+    found
+}
+
+#[test]
+fn test_shows_the_wordpress_user_each_site_acts_as() {
+    let configured = WpUserSummary {
+        id: 7,
+        login: Some("ops".into()),
+        source: "configured",
+    };
+    let missing =
+        crate::commands::remote::check::warning(&apvm_sites::wp::ProbeWarning::WpUserMissing);
+    let remote = FakeRemote::healthy()
+        .finding("shop", found(None, true, Vec::new()))
+        .finding("blog", found(Some(configured), false, Vec::new()))
+        .finding("api", found(None, false, vec![missing]));
+    let fixture = Fixture::with(&with_wp_users()).reaching(remote);
+    let recorder = fixture.ok(&["test", "--all-sites"]);
+    let text = &recorder.out;
+    for shown in [
+        "  WordPress user  none (wp_user: false)\n",
+        "  WordPress user  ops (#7, wp_user)\n",
+        "  WordPress user  none\n",
+    ] {
+        assert!(text.contains(shown), "{shown}: {text}");
+    }
+    // A missing user is a warning with its remedies; the test passes.
+    assert!(
+        text.contains("  warn  no WordPress user may act on plugins"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "    or run plugin changes without a WordPress user: apvm site edit api --no-wp-user\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.ends_with("\n3 of 3 sites ready; 0 failed.\n"),
+        "{text}"
+    );
+
+    let picked = Fixture::with(&sample());
+    let text = picked.ok(&["test", "api"]).out;
+    assert!(
+        text.contains("  WordPress user  admin (#1, picked)\n"),
+        "{text}"
+    );
+
+    let recorder = fixture.ok(&["test", "--all-sites", "--json"]);
+    let json: serde_json::Value = serde_json::from_str(&recorder.out).expect("JSON");
+    assert_eq!(json["ok"], true);
+    let probes: Vec<&serde_json::Value> = json["sites"]
+        .as_array()
+        .expect("sites")
+        .iter()
+        .map(|site| &site["probe"]["wp_user"])
+        .collect();
+    assert_eq!(
+        probes,
+        [
+            &serde_json::Value::Null,
+            &serde_json::json!({"id": 7, "login": "ops", "source": "configured"}),
+            &serde_json::Value::Null,
+        ]
+    );
+    assert_eq!(
+        json["sites"][2]["probe"]["warnings"][0]["code"],
+        "wp_user_missing"
+    );
+}
+
+#[test]
+fn test_fails_on_an_invalid_wp_user_with_its_remedies() {
+    let invalid = apvm_sites::Error::Probe(Box::new(apvm_sites::wp::ProbeFailure::WpUserInvalid {
+        user: "ops".into(),
+        reason: apvm_sites::wp::probe::WpUserRefusal::Unknown {
+            message: Some("Error: Invalid user ID, email or login: 'ops'".into()),
+        },
+    }));
+    let fixture = Fixture::with(&with_wp_users())
+        .reaching(FakeRemote::healthy().failing_site("blog", invalid));
+    let (failure, recorder) = fixture.fails(&["test", "blog"]);
+    assert_eq!(failure.code(), "wp_user_invalid");
+    assert_eq!(
+        failure.to_string(),
+        "site 'blog' failed its test (wp_user_invalid)"
+    );
+    let text = &recorder.out;
+    assert!(
+        text.contains("  ✗ wp_user_invalid: the site's wp_user 'ops' is not a WordPress user"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "    or let apvm pick one on every run: apvm site edit blog --unset wp-user\n"
+        ),
+        "{text}"
+    );
+    let (_, recorder) = fixture.run(&["test", "blog", "--json"], None);
+    let json: serde_json::Value = serde_json::from_str(&recorder.out).expect("one document");
+    let error = &json["sites"][0]["error"];
+    assert_eq!(error["code"], "wp_user_invalid");
+    assert_eq!(error["remedies"].as_array().map(Vec::len), Some(2));
 }
