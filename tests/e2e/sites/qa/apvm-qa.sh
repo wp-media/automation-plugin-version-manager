@@ -1,0 +1,450 @@
+#!/bin/bash
+#
+# apvm-qa — provisions, checks and resets the APVM QA mirror (plan §3.7, P13.1).
+# Installed in the image as /usr/local/bin/apvm-qa. Layout: ../README.md.
+#
+# Usage:
+#   apvm-qa image   Build time: login user groups, WordPress, plugins and themes from the
+#                   locks (every download happens here), the nginx vhost.
+#   apvm-qa start   Container start: SSH key and host keys; the first time also the
+#                   database, wp-config.php, the install, statuses, modes and the snapshot.
+#   apvm-qa reset   Restore the site's files and database to the snapshot, and the shared
+#                   state checks may touch (/tmp apvm leftovers, WP-CLI user configs, sudo
+#                   timestamps).
+#   apvm-qa health  Exit 0 once started, sshd, nginx and php-fpm8.5 run and the site
+#                   answers 200.
+set -euo pipefail
+
+readonly STATE_DIR=/var/lib/apvm-qa
+readonly RUN_DIR=/run/apvm-qa
+readonly SHARE_DIR=/usr/local/share/apvm-qa
+# The committed lock, then the optional local one (same format, may be empty).
+readonly LOCKS=("$SHARE_DIR/plugins.lock" "$SHARE_DIR/plugins.local.lock")
+# What `image` installed (kind slug version status), for later stages and checks.
+readonly INSTALLED="$SHARE_DIR/installed.lock"
+readonly SNAPSHOT_DIR="$STATE_DIR/snapshot"
+readonly PROVISIONED="$STATE_DIR/provisioned"
+readonly LOGIN_USER=ubuntu LOGIN_UID=1000
+readonly OWNER=www-data
+# Container-local credentials: the password is random and lands only in wp-config.php.
+readonly DB_NAME=apvm_qa DB_USER=apvm_qa
+readonly PERMALINKS='/%year%/%monthnum%/%day%/%postname%/'
+# WordPress Beta Tester on the RC stream of the development channel, as on QA.
+readonly BETA_TESTER_OPTION='{"channel":"development","stream-option":"rc"}'
+SITE_PATH=${APVM_E2E_QA_SITE_PATH:-}
+
+# die MESSAGE... — prints an error and exits 1.
+die() {
+	echo "apvm-qa: $*" >&2
+	exit 1
+}
+
+# log MESSAGE... — prints a progress line.
+log() {
+	echo "apvm-qa: $*"
+}
+
+# check_site_path — the site root must sit below /var/www/html, in [A-Za-z0-9._+-]
+# components none of which starts with `.` (it reaches nginx, sed, rsync and rm).
+check_site_path() {
+	[[ $SITE_PATH =~ ^/var/www/html(/[A-Za-z0-9_+-][A-Za-z0-9._+-]*)+$ ]] ||
+		die "APVM_E2E_QA_SITE_PATH must be a path below /var/www/html in [A-Za-z0-9._+-] (got '$SITE_PATH')"
+}
+
+# random_secret — prints 48 random hex characters.
+random_secret() {
+	od -An -N24 -tx1 /dev/urandom | tr -d ' \n'
+}
+
+# ---------------------------------------------------------------------------
+# locks
+# ---------------------------------------------------------------------------
+
+# lock_rows — prints every row of both locks, comments and blank lines dropped.
+lock_rows() {
+	local lock
+	for lock in "${LOCKS[@]}"; do
+		[[ -f $lock ]] || die "missing lock $lock"
+		sed -e 's/#.*//' -e '/^[[:space:]]*$/d' "$lock"
+	done
+}
+
+# parse_row ROW — sets KIND SLUG VERSION STATUS SOURCE CHECKSUM from a lock row; exits on
+# a malformed one.
+parse_row() {
+	local extra
+	read -r KIND SLUG VERSION STATUS SOURCE CHECKSUM extra <<<"$1"
+	[[ -z $extra && -n $CHECKSUM ]] || die "lock row needs 6 columns: $1"
+	[[ $SLUG =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die "bad slug in lock row: $1"
+	[[ $VERSION =~ ^[0-9][0-9A-Za-z.+~-]*$ ]] || die "bad version in lock row: $1"
+	case $KIND:$STATUS in
+	core:- | plugin:active | plugin:inactive | theme:active | theme:inactive) ;;
+	*) die "bad kind or status in lock row: $1" ;;
+	esac
+}
+
+# ---------------------------------------------------------------------------
+# image stage
+# ---------------------------------------------------------------------------
+
+# setup_login_user — gives the base image's `ubuntu` (1000:1000) QA's extra groups; it is
+# modified, never added.
+setup_login_user() {
+	[[ $(id -u "$LOGIN_USER") == "$LOGIN_UID" ]] || die "the base image has no $LOGIN_USER with UID $LOGIN_UID"
+	groupadd -f lxd
+	groupadd -f netdev
+	usermod -aG root,www-data,lxd,netdev "$LOGIN_USER"
+}
+
+# fetch_zip URL CHECKSUM DEST — downloads URL to DEST and checks its `sha256:<hex>`.
+fetch_zip() {
+	[[ $2 =~ ^sha256:[0-9a-f]{64}$ ]] || die "a zip needs a sha256: checksum ($1)"
+	curl -fsSL --retry 5 --retry-all-errors -o "$3" "$1"
+	echo "${2#sha256:}  $3" | sha256sum -c --quiet - || die "SHA-256 mismatch for $1"
+}
+
+# install_core ROW_URL CHECKSUM — lays the WordPress core zip out as the site root.
+install_core() {
+	local tmp
+	tmp=$(mktemp -d)
+	fetch_zip "$1" "$2" "$tmp/core.zip"
+	unzip -q "$tmp/core.zip" -d "$tmp/x"
+	[[ -f $tmp/x/wordpress/wp-includes/version.php ]] || die "the core zip has no wordpress/ tree"
+	[[ ! -e $SITE_PATH ]] || die "$SITE_PATH already exists"
+	install -d "$(dirname "$SITE_PATH")"
+	mv "$tmp/x/wordpress" "$SITE_PATH"
+	rm -rf "$tmp"
+}
+
+# install_zip KIND SLUG URL CHECKSUM — unpacks a zip holding exactly one <slug>/ folder.
+install_zip() {
+	local tmp dest top
+	dest="$SITE_PATH/wp-content/$1s"
+	tmp=$(mktemp -d)
+	fetch_zip "$3" "$4" "$tmp/x.zip"
+	top=$(unzip -Z1 "$tmp/x.zip" | cut -d/ -f1 | sort -u)
+	[[ $top == "$2" ]] || die "$3 must hold one top-level folder $2/ (has: ${top//$'\n'/ })"
+	[[ ! -e $dest/$2 ]] || die "$1 $2 is already installed"
+	unzip -q "$tmp/x.zip" -d "$dest"
+	rm -rf "$tmp"
+}
+
+# tree_digest DIR — prints the SHA-256 of a manifest of DIR's files, sorted by path (C
+# locale): one `f|x <sha256 of content> <path>` line per regular file (x: executable) and
+# `l <sha256 of target> <path>` per symlink; directories count only through what they hold
+# (git keeps no empty ones). A content digest, not a git object id: a commit id in the
+# public lock could be searched on GitHub and name the helper's repository.
+tree_digest() {
+	(
+		# $(…) does not inherit errexit: every failure must reach the pipeline's status.
+		cd -- "$1" || exit 1
+		find . -mindepth 1 ! -type d -print0 | LC_ALL=C sort -z |
+			while IFS= read -r -d '' path; do
+				[[ $path != *$'\n'* ]] || die "file name with a newline in $1"
+				if [[ -L $path ]]; then
+					printf 'l %s %s\n' "$(readlink -- "$path" | sha256sum | cut -d' ' -f1)" "$path"
+				elif [[ -f $path ]]; then
+					local kind=f
+					if [[ -x $path ]]; then kind=x; fi
+					printf '%s %s %s\n' "$kind" "$(sha256sum <"$path" | cut -d' ' -f1)" "$path"
+				else
+					die "unexpected file type: $1/$path"
+				fi
+			done | sha256sum | cut -d' ' -f1
+	)
+}
+
+# install_git KIND SLUG ARG TAG CHECKSUM — clones TAG of the repository named by build ARG
+# and checks the tree's `tree-sha256:<hex>` (tree_digest, .git removed). Returns 1 (left
+# out) when ARG is empty.
+install_git() {
+	local url tmp digest
+	[[ $3 =~ ^[A-Z][A-Z0-9_]*$ ]] || die "bad build ARG name '$3' for $2"
+	url=${!3:-}
+	if [[ -z $url ]]; then
+		log "$1 $2 left out: build ARG $3 is empty"
+		return 1
+	fi
+	[[ $5 =~ ^tree-sha256:[0-9a-f]{64}$ ]] || die "a git source needs a tree-sha256: checksum ($2)"
+	tmp=$(mktemp -d)
+	git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$4" -- "$url" "$tmp/src"
+	rm -rf "$tmp/src/.git"
+	digest=$(tree_digest "$tmp/src")
+	[[ $digest == "${5#tree-sha256:}" ]] || die "$2 tag $4 has tree-sha256:$digest, not ${5#tree-sha256:}"
+	mv "$tmp/src" "$SITE_PATH/wp-content/$1s/$2"
+	rm -rf "$tmp"
+}
+
+# check_shipped KIND SLUG — a `core` source must already be in the core tree.
+check_shipped() {
+	local dir="$SITE_PATH/wp-content/$1s"
+	[[ -d $dir/$2 || ($1 == plugin && -f $dir/$2.php) ]] || die "$1 $2 is not in the core zip"
+}
+
+# install_row ROW — installs one lock row and records it in the installed list.
+install_row() {
+	local tag arg
+	parse_row "$1"
+	if [[ $KIND == core ]]; then
+		install_core "$SOURCE" "$CHECKSUM"
+	elif [[ $SOURCE == core ]]; then
+		check_shipped "$KIND" "$SLUG"
+	elif [[ $SOURCE == https://* ]]; then
+		install_zip "$KIND" "$SLUG" "$SOURCE" "$CHECKSUM"
+	elif [[ $SOURCE =~ ^git:([A-Z][A-Z0-9_]*):([^:]+)$ ]]; then
+		arg=${BASH_REMATCH[1]} tag=${BASH_REMATCH[2]}
+		install_git "$KIND" "$SLUG" "$arg" "$tag" "$CHECKSUM" || return 0
+	else
+		die "unknown source '$SOURCE' for $SLUG"
+	fi
+	printf '%s %s %s %s\n' "$KIND" "$SLUG" "$VERSION" "$STATUS" >>"$INSTALLED"
+}
+
+# write_vhost — installs the nginx vhost with the site root and makes it the only site.
+write_vhost() {
+	sed "s|@QA_SITE_PATH@|$SITE_PATH|" /etc/nginx/sites-available/apvm-qa >/etc/nginx/sites-available/apvm-qa.tmp
+	mv /etc/nginx/sites-available/apvm-qa.tmp /etc/nginx/sites-available/apvm-qa
+	rm -f /etc/nginx/sites-enabled/default
+	ln -sfn ../sites-available/apvm-qa /etc/nginx/sites-enabled/apvm-qa
+}
+
+# cmd_image — the build-time stage. The core row must come first (the others install
+# into its tree).
+cmd_image() {
+	local row lock first=1
+	check_site_path
+	# lock_rows runs in a process substitution, where its own check could not stop this.
+	for lock in "${LOCKS[@]}"; do [[ -f $lock ]] || die "missing lock $lock"; done
+	setup_login_user
+	# COPY --chmod gave the directory the files' 0644; the login user reads these lists.
+	chmod 0755 "$SHARE_DIR"
+	: >"$INSTALLED"
+	while IFS= read -r row; do
+		parse_row "$row"
+		if ((first)) && [[ $KIND != core ]]; then die "the first lock row must be the core"; fi
+		if ((!first)) && [[ $KIND == core ]]; then die "only the first lock row may be the core"; fi
+		first=0
+		install_row "$row"
+	done < <(lock_rows)
+	((!first)) || die "the locks hold no rows"
+	# WP-CLI provisions as the owner at first start; QA's modes come after (apply_modes).
+	chown -R "$OWNER:$OWNER" "$SITE_PATH"
+	write_vhost
+}
+
+# ---------------------------------------------------------------------------
+# start stage
+# ---------------------------------------------------------------------------
+
+# install_authorized_key — trusts $APVM_E2E_AUTHORIZED_KEY for the login user.
+install_authorized_key() {
+	local key=${APVM_E2E_AUTHORIZED_KEY:-} home
+	[[ $key =~ ^(ssh-|ecdsa-|sk-)[^[:space:]]+\ [A-Za-z0-9+/=]+ && $key != *$'\n'* ]] ||
+		die "APVM_E2E_AUTHORIZED_KEY must hold one OpenSSH public key; start the mirror with harness.sh up --qa"
+	home=$(getent passwd "$LOGIN_USER" | cut -d: -f6)
+	install -d -o "$LOGIN_USER" -g "$LOGIN_USER" -m 0700 "$home/.ssh"
+	printf '%s\n' "$key" >"$home/.ssh/authorized_keys"
+	chown "$LOGIN_USER:$LOGIN_USER" "$home/.ssh/authorized_keys"
+	chmod 0600 "$home/.ssh/authorized_keys"
+}
+
+# wp_owner ARG... — runs WP-CLI on the site as www-data, with a private HOME and no user
+# config or packages, so provisioning leaves nothing in www-data's real home.
+wp_owner() {
+	local home="$STATE_DIR/home"
+	install -d -o "$OWNER" -g "$OWNER" -m 0700 "$home"
+	runuser -u "$OWNER" -g "$OWNER" -- env HOME="$home" WP_CLI_CONFIG_PATH=/dev/null \
+		wp --path="$SITE_PATH" --skip-packages "$@"
+}
+
+# create_database PASSWORD — creates the database and its user, (re)setting the password
+# so a retried first start matches the new wp-config.php. SQL goes over stdin.
+create_database() {
+	mysql <<SQL
+CREATE DATABASE IF NOT EXISTS \`$DB_NAME\` CHARACTER SET utf8mb4;
+CREATE USER IF NOT EXISTS '$DB_USER'@'localhost' IDENTIFIED BY '$1';
+ALTER USER '$DB_USER'@'localhost' IDENTIFIED BY '$1';
+GRANT ALL PRIVILEGES ON \`$DB_NAME\`.* TO '$DB_USER'@'localhost';
+SQL
+}
+
+# write_wp_config PASSWORD — writes wp-config.php (fresh salts) with QA's non-secret
+# constants (plan §3.7); never the license constants.
+write_wp_config() {
+	wp_owner config create --dbname="$DB_NAME" --dbuser="$DB_USER" --dbpass="$1" --dbhost=localhost \
+		--dbcharset=utf8mb4 --dbcollate= --locale=en_US --skip-check --force --quiet
+	wp_owner config set WP_DEBUG true --raw --quiet
+	wp_owner config set WP_DEBUG_LOG true --raw --quiet
+	wp_owner config set WP_DEBUG_DISPLAY false --raw --quiet
+	wp_owner config set FS_METHOD direct --quiet
+	wp_owner config set DISABLE_WP_CRON true --raw --quiet
+}
+
+# install_wordpress — installs the site (admin ID 1, subscriber ID 2, random passwords
+# never printed) and sets QA's options.
+install_wordpress() {
+	wp_owner core install --url="http://127.0.0.1:$APVM_E2E_QA_HTTP_PORT" --title='APVM QA mirror' \
+		--admin_user=admin --admin_password="$(random_secret)" --admin_email=admin@example.test --skip-email
+	if ! wp_owner user get 2 --field=ID >/dev/null 2>&1; then
+		wp_owner user create subscriber subscriber@example.test --role=subscriber \
+			--user_pass="$(random_secret)" --porcelain >/dev/null
+	fi
+	[[ $(wp_owner user get subscriber --field=ID) == 2 ]] || die "the subscriber is not user 2"
+	wp_owner option update timezone_string '' --quiet
+	wp_owner option update gmt_offset 0 --quiet
+	wp_owner rewrite structure "$PERMALINKS" --quiet
+	wp_owner option update wp_beta_tester "$BETA_TESTER_OPTION" --format=json --quiet
+}
+
+# apply_statuses — activates what the installed list marks active, then checks every
+# installed entry's version and status against it.
+apply_statuses() {
+	local kind slug version status plugins themes listed
+	while read -r kind slug version status; do
+		[[ $kind != core && $status == active ]] || continue
+		wp_owner "$kind" activate "$slug" --quiet
+	done <"$INSTALLED"
+	plugins=$(wp_owner plugin list --fields=name,version,status --format=csv --skip-update-check)
+	themes=$(wp_owner theme list --fields=name,version,status --format=csv --skip-update-check)
+	while read -r kind slug version status; do
+		case $kind in
+		plugin) listed=$plugins ;;
+		theme) listed=$themes ;;
+		*) continue ;;
+		esac
+		grep -qxF "$slug,$version,$status" <<<"$listed" ||
+			die "$kind $slug is not '$version,$status' as the lock says; WP-CLI lists: $(grep "^$slug," <<<"$listed" || echo nothing)"
+	done <"$INSTALLED"
+}
+
+# link_db_dropin — QA's db.php is a symlink to Query Monitor's copy: made only when absent
+# (Query Monitor's activation may have made it); a regular file there fails the start.
+link_db_dropin() {
+	local dropin="$SITE_PATH/wp-content/db.php"
+	local qm_copy="$SITE_PATH/wp-content/plugins/query-monitor/wp-content/db.php"
+	[[ -f $qm_copy ]] || die "Query Monitor's db.php is missing ($qm_copy)"
+	[[ -e $dropin || -L $dropin ]] || ln -s "$qm_copy" "$dropin"
+	[[ -L $dropin ]] || die "$dropin is not a symlink"
+}
+
+# apply_modes — QA's owners and modes (plan §3.7): www-data:www-data and 0777 everywhere
+# (GNU chmod -R leaves symlinks alone), debug.log as PHP-FPM created it (0644).
+apply_modes() {
+	install -d "$SITE_PATH/wp-content/mu-plugins" "$SITE_PATH/wp-content/upgrade" "$SITE_PATH/wp-content/uploads"
+	chown -R -h "$OWNER:$OWNER" "$SITE_PATH"
+	chmod -R 0777 "$SITE_PATH"
+	install -m 0644 -o "$OWNER" -g "$OWNER" /dev/null "$SITE_PATH/wp-content/debug.log"
+	restore_parent_modes
+}
+
+# restore_parent_modes — /var/www/html www-data:www-data 0777, /var/www root:root 0777.
+restore_parent_modes() {
+	chown "$OWNER:$OWNER" /var/www/html
+	chmod 0777 /var/www/html
+	chown root:root /var/www
+	chmod 0777 /var/www
+}
+
+# take_snapshot — saves the site's files and database for `reset`.
+take_snapshot() {
+	install -d -m 0700 "$SNAPSHOT_DIR"
+	rsync -a --delete "$SITE_PATH/" "$SNAPSHOT_DIR/tree/"
+	mysqldump --single-transaction --add-drop-database --databases "$DB_NAME" >"$SNAPSHOT_DIR/db.sql.partial"
+	mv "$SNAPSHOT_DIR/db.sql.partial" "$SNAPSHOT_DIR/db.sql"
+}
+
+# provision — the first start: every step is idempotent, so a start that failed midway
+# is simply retried by the next one (the marker is written last).
+provision() {
+	local password
+	log "provisioning the site at $SITE_PATH"
+	password=$(random_secret)
+	create_database "$password"
+	write_wp_config "$password"
+	install_wordpress
+	apply_statuses
+	link_db_dropin
+	apply_modes
+	take_snapshot
+	touch "$PROVISIONED"
+}
+
+# cmd_start — the container-start stage (after MySQL answers; see entrypoint.sh).
+cmd_start() {
+	check_site_path
+	if ! [[ ${APVM_E2E_QA_HTTP_PORT:-} =~ ^[1-9][0-9]{0,4}$ ]] || ((APVM_E2E_QA_HTTP_PORT > 65535)); then
+		die "APVM_E2E_QA_HTTP_PORT must be a port number in 1-65535"
+	fi
+	install -d -m 0755 /run/sshd
+	install_authorized_key
+	ssh-keygen -A
+	install -d -m 0755 "$STATE_DIR"
+	[[ -f $PROVISIONED ]] || provision
+}
+
+# ---------------------------------------------------------------------------
+# reset, health
+# ---------------------------------------------------------------------------
+
+# restore_site — puts the files (owners and modes included) and the database back to the
+# snapshot. Never writes through a symlink: a check may have replaced the site root.
+restore_site() {
+	[[ -f $SNAPSHOT_DIR/db.sql ]] || die "the site has no snapshot yet"
+	[[ ! -L $(dirname "$SITE_PATH") ]] || die "parent of $SITE_PATH is a symlink; refusing to restore"
+	if [[ -L $SITE_PATH ]]; then rm -f -- "$SITE_PATH"; fi
+	# rsync compares size and mtime: enough here, because no check forges an mtime.
+	rsync -a --delete "$SNAPSHOT_DIR/tree/" "$SITE_PATH/"
+	mysql <"$SNAPSHOT_DIR/db.sql"
+	restore_parent_modes
+}
+
+# restore_shared_state — undoes what checks may change outside the site tree.
+restore_shared_state() {
+	local user home
+	for user in "$LOGIN_USER" "$OWNER" root; do
+		home=$(getent passwd "$user" | cut -d: -f6)
+		rm -rf -- "${home:?}/.wp-cli"
+	done
+	rm -rf /run/sudo/ts/*
+	find /tmp -mindepth 1 -maxdepth 1 \
+		\( -name 'apvm.*' -o -name 'apvm-lock-*' -o -name 'apvm-e2e-*' \) -exec rm -rf -- {} +
+}
+
+# cmd_reset — restores the site and the shared state.
+cmd_reset() {
+	check_site_path
+	restore_site
+	restore_shared_state
+}
+
+# pid_is FILE NAME — true when FILE holds the PID of a running process named NAME (a
+# stale pid file whose number was reused by another process does not count).
+pid_is() {
+	local pid
+	[[ -s $1 ]] || return 1
+	pid=$(cat "$1")
+	[[ $pid =~ ^[0-9]+$ && $(cat "/proc/$pid/comm" 2>/dev/null) == "$2" ]]
+}
+
+# cmd_health — true once started, sshd, nginx and php-fpm8.5 run and WordPress answers
+# 200 (the Host header matches `home`; without it the canonical redirect answers 301).
+cmd_health() {
+	[[ -f $RUN_DIR/ready ]] && pid_is /run/sshd.pid sshd && pid_is /run/nginx.pid nginx &&
+		pid_is /run/php/php8.5-fpm.pid php-fpm8.5 &&
+		[[ $(curl -s -o /dev/null -w '%{http_code}' --max-time 4 \
+			-H "Host: 127.0.0.1:${APVM_E2E_QA_HTTP_PORT:-}" http://127.0.0.1/) == 200 ]]
+}
+
+main() {
+	local command=${1:-}
+	[[ $# -gt 0 ]] && shift
+	case $command in
+	image) cmd_image ;;
+	start) cmd_start ;;
+	reset) cmd_reset ;;
+	health) cmd_health ;;
+	*) die "usage: apvm-qa image | start | reset | health" ;;
+	esac
+}
+
+main "$@"

@@ -16,6 +16,14 @@ RESULTS_DIR=${APVM_E2E_RESULTS_DIR:-$STATE_DIR/results}
 SSH_PORT=${APVM_E2E_SSH_PORT:-2722}
 HTTP_PORT=${APVM_E2E_HTTP_PORT:-8722}
 SSH_HOST=127.0.0.1
+# The QA mirror (`up --qa`): its host keys in a file of their own (the target's file must
+# hold only the target's keys, see README.md), ports at base + 1000 by default (so a
+# checkout that moves its base ports moves its mirror too), one site-path variable.
+QA_KNOWN_HOSTS="$STATE_DIR/known_hosts_qa"
+QA_LOCAL_PLUGINS="$STATE_DIR/qa.plugins.local"
+QA_SITE_PATH=${APVM_E2E_QA_SITE_PATH:-/var/www/html/qa-site}
+QA_ALIAS=apvm-qa
+QA_LOGIN_USER=ubuntu
 
 # One compose project (containers, network, image) per checkout, so worktrees never
 # recreate or remove each other's harness.
@@ -30,11 +38,36 @@ die() {
 	exit 1
 }
 
-# compose ARG... — runs docker compose on this checkout's project. compose.yaml requires
-# APVM_E2E_AUTHORIZED_KEY for every command; `up` sets the real key (see harness.sh),
-# other commands never recreate the target, so a placeholder satisfies them.
+# is_port VALUE — true when VALUE is a decimal port number in 1-65535 (no sign, no
+# leading 0: bash arithmetic reads `0…` as octal). Checked before any arithmetic, which
+# would evaluate an expression held in a variable, `$(…)` included.
+is_port() {
+	case $1 in
+	'' | 0* | *[!0-9]* | ??????*) return 1 ;;
+	esac
+	[ "$1" -le 65535 ]
+}
+
+# check_port NAME VALUE [HINT] — exits unless VALUE is a port number (is_port).
+check_port() {
+	is_port "$2" || die "$1 must be a port number in 1-65535 (got '$2')${3:+; $3}"
+}
+
+check_port APVM_E2E_SSH_PORT "$SSH_PORT"
+check_port APVM_E2E_HTTP_PORT "$HTTP_PORT"
+QA_SSH_PORT=${APVM_E2E_QA_SSH_PORT:-$((SSH_PORT + 1000))}
+QA_HTTP_PORT=${APVM_E2E_QA_HTTP_PORT:-$((HTTP_PORT + 1000))}
+check_port APVM_E2E_QA_SSH_PORT "$QA_SSH_PORT" "it defaults to APVM_E2E_SSH_PORT + 1000"
+check_port APVM_E2E_QA_HTTP_PORT "$QA_HTTP_PORT" "it defaults to APVM_E2E_HTTP_PORT + 1000"
+
+# compose ARG... — runs docker compose on this checkout's project, with the QA mirror's
+# ports and site path. compose.yaml requires APVM_E2E_AUTHORIZED_KEY for every command;
+# `up` sets the real key (see harness.sh), other commands never recreate a container, so
+# a placeholder satisfies them.
 compose() {
 	APVM_E2E_AUTHORIZED_KEY=${APVM_E2E_AUTHORIZED_KEY:-unused} \
+		APVM_E2E_QA_SSH_PORT=$QA_SSH_PORT APVM_E2E_QA_HTTP_PORT=$QA_HTTP_PORT \
+		APVM_E2E_QA_SITE_PATH=$QA_SITE_PATH \
 		docker compose --project-name "$PROJECT" --project-directory "$E2E_DIR" \
 		-f "$E2E_DIR/compose.yaml" "$@"
 }
@@ -42,6 +75,26 @@ compose() {
 # target_exec ARG... — runs a command as root in the target container, without a TTY.
 target_exec() {
 	compose exec -T target "$@"
+}
+
+# qa_exec ARG... — runs a command as root in the QA mirror container, without a TTY.
+qa_exec() {
+	compose --profile qa exec -T qa "$@"
+}
+
+# service_running NAME — true when compose service NAME (`target`, `qa`, …) is running.
+service_running() {
+	compose --profile qa ps --status running --services | grep -qxF "$1"
+}
+
+# published_port SERVICE PORT — prints the host port the running SERVICE publishes for
+# its container PORT (`compose port` prints `127.0.0.1:<port>`); fails unless it is one.
+published_port() {
+	local out
+	out=$(compose --profile qa port "$1" "$2") || return 1
+	out=${out##*:}
+	is_port "$out" || return 1
+	printf '%s' "$out"
 }
 
 # check_state_path — refuses checkout paths ssh_config cannot express: OpenSSH expands
@@ -59,10 +112,11 @@ verify_running() {
 	[ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && printf '%s' "$pid"
 }
 
-# known_hosts_name — prints the host as OpenSSH looks it up in known_hosts: `[host]:port`,
-# or the bare host on port 22.
+# known_hosts_name [PORT] — prints the host as OpenSSH looks it up in known_hosts:
+# `[host]:port`, or the bare host on port 22. PORT defaults to the target's.
 known_hosts_name() {
-	if [ "$SSH_PORT" = 22 ]; then printf '%s' "$SSH_HOST"; else printf '[%s]:%s' "$SSH_HOST" "$SSH_PORT"; fi
+	local port=${1:-$SSH_PORT}
+	if [ "$port" = 22 ]; then printf '%s' "$SSH_HOST"; else printf '[%s]:%s' "$SSH_HOST" "$port"; fi
 }
 
 # q VALUE — prints VALUE as one POSIX single-quoted shell word (' → '\'').

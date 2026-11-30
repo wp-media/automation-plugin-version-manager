@@ -4,6 +4,7 @@ A reproducible WordPress-over-SSH target for the site-deployment work ([plan](..
 
 - **db:** MariaDB 12.3.3 (LTS).
 - **target:** WordPress 7.1.3 on PHP 8.4, WP-CLI 2.12.0, OpenSSH and sudo, with three sites, twelve login users and fixture plugins.
+- **qa** (optional, profile `qa`): a copy of the shared QA site, see [QA mirror](#qa-mirror).
 
 `verify.sh` re-checks, over real SSH, the facts the plan's remote design relies on (plan §3.5). Almost every check asserts; the few INFO checks only record versions or network-dependent behavior.
 
@@ -30,11 +31,12 @@ tests/e2e/sites/harness.sh down      # discard everything
 | Command | Does |
 |---|---|
 | `harness.sh up` | Builds the target and starts both services. Waits until they are healthy, writes `.state/`, smoke-tests SSH, then writes `.state/env`. Running it again is a no-op. |
-| `harness.sh down` | Removes the containers and `.state/env`. All site state lives in the containers, so it is gone. |
-| `harness.sh env` | Prints the exports tests use: `eval "$(tests/e2e/sites/harness.sh env)"` sets `APVM_E2E_SITES=1`, `APVM_E2E_SSH_HOST`, `APVM_E2E_SSH_PORT`, `APVM_E2E_SSH_KEY`, `APVM_E2E_KNOWN_HOSTS`, `APVM_E2E_SSH_CONFIG` and `APVM_E2E_HTTP_PORT`. It fails while the harness is down. |
-| `harness.sh ssh USER [CMD]` | SSH as a harness user (aliases `apvm-e2e-<user>` in `.state/ssh_config`). |
-| `harness.sh reset [SITE…]` | Restores sites (default: all), files and database, to their post-install snapshot in ≈ 0.3 s. Also restores the shared state checks may touch (see below). |
-| `harness.sh logs` | Container logs, including sshd's. |
+| `harness.sh up --qa` | Builds and starts only the QA mirror, then the same files. `up` and `up --qa` may both run, in either order: after each, `known_hosts`, `known_hosts_qa`, `ssh_config` and `.state/env` are rebuilt from the services that run, with the ports and site path they run with (read from the containers). A failed `up` drops only the service it was starting. |
+| `harness.sh down` | Removes every container (the mirror's too) and `.state/env`. All site state lives in the containers, so it is gone. |
+| `harness.sh env` | Prints the exports tests use: `eval "$(tests/e2e/sites/harness.sh env)"`. With the target: `APVM_E2E_SITES=1`, `APVM_E2E_SSH_HOST`, `APVM_E2E_SSH_PORT`, `APVM_E2E_HTTP_PORT`, `APVM_E2E_KNOWN_HOSTS`. With the mirror: `APVM_E2E_QA=1`, `APVM_E2E_QA_SSH_PORT`, `APVM_E2E_QA_HTTP_PORT`, `APVM_E2E_QA_SITE_PATH`, `APVM_E2E_QA_KNOWN_HOSTS`. Always: `APVM_E2E_SSH_KEY`, `APVM_E2E_SSH_CONFIG`. It fails while the harness is down. |
+| `harness.sh ssh USER [CMD]` | SSH as a harness user (aliases `apvm-e2e-<user>` in `.state/ssh_config`). `ssh --qa [CMD]` logs in to the mirror (alias `apvm-qa`). |
+| `harness.sh reset [SITE…]` | Restores target sites (default: all), files and database, to their post-install snapshot in ≈ 0.3 s. Also restores the shared state checks may touch (see below). `reset qa` restores the mirror the same way. |
+| `harness.sh logs` | Container logs (the mirror's included), including sshd's. |
 | `verify.sh [-v] [GROUP…]` | Runs the checks of `harness sudo perms shells wpcli wpuser family ssh`. Writes `report.md` and `ssh-stderr/*.txt` to the results dir. Exits 1 if any check fails. |
 
 **What a reset restores:**
@@ -52,6 +54,20 @@ tests/e2e/sites/harness.sh down      # discard everything
 - `APVM_E2E_RESULTS_DIR`: where `verify.sh` writes its results (default `.state/results`). CI points it outside the repo, because `upload-artifact` skips dot-folders.
 - `APVM_E2E_WORDPRESS_IMAGE`: build on another `wordpress:*-apache` image. Example, PHP 8.5: `wordpress:7.1.3-php8.5-apache@sha256:c12bed9c5af9d76261221c2af3a6216a074dd80b4fc2459588b3cbf2dd8e1798`.
 - `APVM_E2E_BACKWPUP_FREE_ZIP` + `APVM_E2E_BACKWPUP_PRO_ZIP`: enable `family.real-backwpup` with real builds, e.g. `~/.apvm/cache/backwpup/releases/5.7.6/backwpup-{free,pro-en}-5.7.6.zip`.
+
+## QA mirror
+
+`harness.sh up --qa` builds and starts service `qa` (compose profile `qa`): one container shaped like the shared QA site (plan §3.7, P13), reached over SSH like the target, so E2E runs need no real site. Build ≈ 1–2 min the first time, start ≈ 30 s.
+
+- **Stack:** Ubuntu 24.04, nginx 1.24, PHP-FPM 8.5 for the web (`ppa:ondrej/php`), PHP 8.3 for WP-CLI 2.12.0 (`update-alternatives`), MySQL 8.0 on the local socket, OpenSSH 9.6, sudo 1.9.
+- **Login:** `ubuntu` (bash, umask `0002`, groups incl. `sudo`, `www-data`, `root`, `adm`). `sudo -n -l` lists QA's Defaults (incl. `use_pty`, `!log_allowed`) and two rules, `(ALL : ALL) ALL` and `(ALL) NOPASSWD: ALL`, so `sudo -n -u www-data -g www-data` works.
+- **Site:** `APVM_E2E_QA_SITE_PATH` (default `/var/www/html/qa-site`; below `/var/www/html`, `[A-Za-z0-9._+-]` components), `www-data:www-data`, `0777` everywhere except `wp-content/debug.log` (`0644`); `/var/www/html` `www-data:www-data 0777`, `/var/www` `root:root 0777`. PHP-FPM runs with umask `022`. URL `http://127.0.0.1:<qa http port>`; admin is user 1, a subscriber user 2, `@example.test` emails, random passwords never printed.
+- **Plugins, themes:** WordPress 7.2-RC3 and the plugins of `qa/plugins.lock` (pinned by SHA-256, the helper plugin by `tree-sha256`, a digest of its files: a commit id would name its repository through GitHub search), statuses checked at first start. `backwpup-helper` comes in only with `APVM_E2E_BACKWPUP_HELPER_REPO` (its repository URL) set at `up --qa`. More plugins: put lock rows in the untracked `.state/qa.plugins.local`; `up --qa` copies it to the git-ignored `qa/.local/plugins.lock`, installed after `plugins.lock`.
+- **Ports:** `APVM_E2E_QA_SSH_PORT` and `APVM_E2E_QA_HTTP_PORT`, default the base ports + 1000 (`3722`, `9722`); every port must be 1-65535 without a leading 0. Changing the HTTP port or the site path needs `down` + `up --qa`.
+- **Lifecycle:** downloads happen only at build. The first start installs the site and snapshots it (`reset qa` restores files, database and the shared state: `/tmp/apvm*`, `~/.wp-cli`, sudo timestamps); a restarted container keeps its state and is healthy again in seconds (`/run` is a tmpfs); a stop shuts MySQL down cleanly. Health = sshd, nginx, `php-fpm8.5` and `200` from WordPress.
+- **Host keys** go to `.state/known_hosts_qa`, not `known_hosts`: the target's file must hold only the target's keys (`ssh_e2e`'s `UpdateHostKeys` test counts them).
+
+**Known differences from QA:** no HTTPS (siteurl scheme), a loopback URL, no other vhosts or PHP-FPM pools, no redis server, the admin-surface plugins only when supplied in `.state/qa.plugins.local`, synthetic content and users.
 
 ## Sites
 
@@ -151,6 +167,7 @@ eval "$(tests/e2e/sites/harness.sh env)" && cargo test -p apvm --test cli_remote
 - **Pins:** the base images and the Dockerfile frontend are pinned by digest, and WP-CLI by version + SHA-512. Debian packages are not pinned (superseded versions leave the mirrors); `harness.versions` records the sudo and OpenSSH versions each run used. After a bump:
   1. Run `verify.sh`.
   2. Record any changed fact in the plan's §3.5 results.
+- **QA mirror pins** (`qa/Dockerfile`, `qa/plugins.lock`): the Ubuntu digest, the PPA key fingerprint, WordPress and plugin SHA-256s, the helper's `tree-sha256` (recompute with `tree_digest` in `qa/apvm-qa.sh`; never a commit id). Ubuntu and PPA packages are not pinned. Re-sync from QA with the plan's P13.2 capture.
 - **Linting:** CI runs `shellcheck -x` on every script. Locally, also lint `target/Dockerfile` with hadolint and the workflow with actionlint.
 - **Security:** everything here is test-only.
   - The published ports bind to loopback. Local processes can still reach the containers' bridge network, where WordPress logins are `admin`/`admin`.
