@@ -116,7 +116,7 @@ pub use inventory::{
     TargetWarning, Targets,
 };
 pub use package::{PackageDefect, PackageWarning, PluginHeaders, PluginPackage, VariantDetection};
-pub use problem::Problem;
+pub use problem::{Problem, printable};
 pub use progress::{
     ClosureReporter, Fanout, LogFileReporter, NullReporter, SiteEvent, SiteOutcome, SiteReporter,
 };

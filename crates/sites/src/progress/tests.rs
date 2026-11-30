@@ -3,6 +3,7 @@
 use std::sync::Mutex;
 
 use super::*;
+use crate::remote::Exit;
 
 #[test]
 fn short_output_is_kept_whole() {
@@ -50,6 +51,35 @@ fn a_character_ending_at_the_limit_is_kept() {
 }
 
 #[test]
+fn decoded_text_never_exceeds_the_limit() {
+    // Each invalid byte decodes to a 3-byte replacement character.
+    for len in [
+        EVENT_OUTPUT_LIMIT / 3,
+        EVENT_OUTPUT_LIMIT,
+        EVENT_OUTPUT_LIMIT + 7,
+    ] {
+        let text = CappedText::new(&vec![0xff; len]);
+        assert!(text.text.len() <= EVENT_OUTPUT_LIMIT, "{len}");
+        assert!(text.text.chars().all(|c| c == '\u{fffd}'), "{len}");
+        assert_eq!(text.truncated, len * 3 > EVENT_OUTPUT_LIMIT, "{len}");
+    }
+    // Exactly at the limit once decoded: whole.
+    let text = CappedText::new(&vec![0xff; EVENT_OUTPUT_LIMIT / 3 + 1]);
+    assert!(text.truncated);
+    assert_eq!(text.text.len(), EVENT_OUTPUT_LIMIT / 3 * 3);
+}
+
+#[test]
+fn cuts_fall_on_character_boundaries() {
+    let mut text = "aé".to_string();
+    assert!(cut_at_boundary(&mut text, 2));
+    assert_eq!(text, "a");
+    let mut whole = "aé".to_string();
+    assert!(!cut_at_boundary(&mut whole, 3));
+    assert_eq!(whole, "aé");
+}
+
+#[test]
 fn invalid_utf8_is_replaced_not_dropped() {
     let text = CappedText::new(b"a\xffb");
     assert_eq!(text.text, "a\u{fffd}b");
@@ -73,20 +103,20 @@ fn a_command_event_caps_both_streams_and_keeps_the_transport_cut() {
     let long = vec![b'x'; EVENT_OUTPUT_LIMIT + 10];
     let event = CommandEvent::new(
         "wp plugin list",
-        254,
+        Exit::Status(254),
         b"[]",
         &long,
         Duration::from_millis(1500),
     );
     assert_eq!(event.command, "wp plugin list");
-    assert_eq!(event.exit_code, 254);
+    assert_eq!(event.exit, Exit::Status(254));
     assert!(!event.stdout.truncated);
     assert!(event.stderr.truncated);
     assert_eq!(event.elapsed, Duration::from_millis(1500));
     assert!(event.clone().with_stdout_truncated(true).stdout.truncated);
     assert!(!event.clone().with_stdout_truncated(false).stdout.truncated);
     // A cut here stays a cut whatever the transport says.
-    let cut = CommandEvent::new("wp", 0, &long, b"", Duration::ZERO);
+    let cut = CommandEvent::new("wp", Exit::Status(0), &long, b"", Duration::ZERO);
     assert!(cut.with_stdout_truncated(false).stdout.truncated);
 }
 

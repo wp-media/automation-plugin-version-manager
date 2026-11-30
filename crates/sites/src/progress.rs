@@ -20,6 +20,7 @@ mod tests;
 use std::time::Duration;
 
 use crate::error::{Code, Error};
+use crate::remote::Exit;
 
 pub use log_file::{LOG_RETENTION, LogFileReporter};
 
@@ -137,8 +138,9 @@ impl SiteOutcome {
 pub struct CommandEvent {
     /// What ran, for people (`wp plugin list`).
     pub command: String,
-    /// Its exit status (a command's 255 arrives as 254).
-    pub exit_code: i32,
+    /// How it ended: an exit status (a command's 255 arrives as 254), a
+    /// transport failure, a kill or a timeout.
+    pub exit: Exit,
     /// Its stdout, cut at [`EVENT_OUTPUT_LIMIT`].
     pub stdout: CappedText,
     /// Its stderr, cut at [`EVENT_OUTPUT_LIMIT`].
@@ -153,20 +155,20 @@ impl CommandEvent {
     /// # Arguments
     ///
     /// * `command` - What ran, for people
-    /// * `exit_code` - Its exit status
+    /// * `exit` - How it ended
     /// * `stdout` - Its stdout, as captured
     /// * `stderr` - Its stderr, as captured
     /// * `elapsed` - How long it took
     pub fn new(
         command: impl Into<String>,
-        exit_code: i32,
+        exit: Exit,
         stdout: &[u8],
         stderr: &[u8],
         elapsed: Duration,
     ) -> Self {
         Self {
             command: command.into(),
-            exit_code,
+            exit,
             stdout: CappedText::new(stdout),
             stderr: CappedText::new(stderr),
             elapsed,
@@ -184,8 +186,8 @@ impl CommandEvent {
     }
 }
 
-/// Text cut at [`EVENT_OUTPUT_LIMIT`] bytes (on a character boundary),
-/// invalid UTF-8 replaced.
+/// Text of at most [`EVENT_OUTPUT_LIMIT`] bytes once decoded (cut on a
+/// character boundary), invalid UTF-8 replaced.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CappedText {
@@ -196,25 +198,46 @@ pub struct CappedText {
 }
 
 impl CappedText {
-    /// `bytes` as text, cut at [`EVENT_OUTPUT_LIMIT`].
+    /// `bytes` as text of at most [`EVENT_OUTPUT_LIMIT`] bytes: cut before
+    /// decoding, then again after it, since each invalid byte becomes a
+    /// 3-byte replacement character.
     ///
     /// # Arguments
     ///
     /// * `bytes` - The output
     pub fn new(bytes: &[u8]) -> Self {
-        let Some(kept) = bytes.get(..EVENT_OUTPUT_LIMIT) else {
-            return Self {
-                text: String::from_utf8_lossy(bytes).into_owned(),
-                truncated: false,
-            };
-        };
         let cut = bytes.len() > EVENT_OUTPUT_LIMIT;
+        let kept = &bytes[..bytes.len().min(EVENT_OUTPUT_LIMIT)];
         let kept = if cut { without_split_char(kept) } else { kept };
+        let mut text = String::from_utf8_lossy(kept).into_owned();
+        let recut = cut_at_boundary(&mut text, EVENT_OUTPUT_LIMIT);
         Self {
-            text: String::from_utf8_lossy(kept).into_owned(),
-            truncated: cut,
+            text,
+            truncated: cut || recut,
         }
     }
+}
+
+/// Cut `text` to at most `limit` bytes, on a character boundary.
+///
+/// # Arguments
+///
+/// * `text` - The text
+/// * `limit` - The most bytes kept
+///
+/// # Returns
+///
+/// Whether anything was cut.
+fn cut_at_boundary(text: &mut String, limit: usize) -> bool {
+    if text.len() <= limit {
+        return false;
+    }
+    let mut end = limit;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    true
 }
 
 /// `bytes` without a UTF-8 character the end cuts in two (dropped rather

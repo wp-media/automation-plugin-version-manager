@@ -557,7 +557,7 @@ fn safe_ancestors(dir: &Path, me: u32) -> Result<(), String> {
 ///
 /// Why not, as a clause after `which`.
 #[cfg(unix)]
-fn ancestor_rule(owner: u32, mode: u32, me: u32) -> Result<(), String> {
+pub(crate) fn ancestor_rule(owner: u32, mode: u32, me: u32) -> Result<(), String> {
     if owner != me && owner != 0 {
         return Err(format!("belongs to user {owner}"));
     }
