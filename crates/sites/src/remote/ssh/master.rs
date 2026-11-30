@@ -48,11 +48,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use super::command::{Commands, run, run_until, ssh_said, ssh_said_ending};
+use super::command::{CONFIG_READ_TIMEOUT, Commands, run, run_until, ssh_said, ssh_said_ending};
 use super::socket::{self, Probe};
-
-/// How long `ssh -O stop` may take: a live master answers at once.
-const STOP_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// What ssh prints when a master accepted the connection to its socket but
 /// did not answer the hello exchange (9.6 and later, after the connect
@@ -335,7 +332,7 @@ pub(super) async fn after(commands: &Commands<'_>, shared: &Shared, stalled: boo
     if stalled {
         run(
             commands.command(commands.file, &["-O", "stop"], &[]),
-            STOP_TIMEOUT,
+            CONFIG_READ_TIMEOUT,
         )
         .await;
     }
