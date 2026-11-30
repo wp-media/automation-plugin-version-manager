@@ -21,8 +21,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use apvm_sites::remote::{Creation, HostKeyPolicy, Identity, SshOptions, SshTransport};
-use apvm_sites::wp::probe::{ProbeWarning, SiteProbe, probe};
-use apvm_sites::{Code, Defaults, Inventory, Owner, RunAs, Server, Site, SshSettings};
+use apvm_sites::wp::probe::{ProbeWarning, SiteProbe, WpUserSource, probe};
+use apvm_sites::{Code, Defaults, Inventory, Owner, RunAs, Server, Site, SshSettings, WpUser};
 
 /// One test at a time: some change the harness's sites.
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -666,4 +666,74 @@ async fn a_plugins_dir_the_login_cannot_enter_is_read_through_roots_stat() {
     assert_eq!(probe.plugins_dir.path, SINGLE_PLUGINS);
     assert_eq!(probe.plugins_dir.ownership.mode.bits(), 0o750);
     assert_eq!(probe.identity.identity, sudo("www-data", "www-data"));
+}
+
+#[tokio::test]
+async fn the_wordpress_user_is_picked_configured_or_refused() {
+    let Some(harness) = Harness::get() else {
+        return;
+    };
+    let _serial = SERIAL.lock().await;
+    let _restore = restore(&harness, "", &["single"]);
+    // Unset: the installer, picked.
+    let probe = probe_as(&harness, "deploy", "single", |_| {})
+        .await
+        .unwrap();
+    let user = probe.wp_user.unwrap();
+    assert_eq!(
+        (user.id.get(), user.login.as_deref(), user.source),
+        (1, Some("admin"), WpUserSource::Picked)
+    );
+    // A login, an email or an ID: the same user, configured.
+    for name in ["admin", "admin@example.com", "1"] {
+        let probe = probe_as(&harness, "deploy", "single", |site| {
+            site.wp_user = Some(WpUser::Named(name.into()));
+        })
+        .await
+        .unwrap();
+        let user = probe.wp_user.unwrap();
+        assert_eq!(
+            (user.id.get(), user.source),
+            (1, WpUserSource::Configured),
+            "{name}"
+        );
+    }
+    // `false`: none, on purpose.
+    let probe = probe_as(&harness, "deploy", "single", |site| {
+        site.wp_user = Some(WpUser::None);
+    })
+    .await
+    .unwrap();
+    assert_eq!((probe.wp_user, probe.warnings), (None, vec![]));
+    // Unknown, and a subscriber.
+    let error = probe_as(&harness, "deploy", "single", |site| {
+        site.wp_user = Some(WpUser::Named("nosuchuser".into()));
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(error.code(), Code::WpUserInvalid, "{error}");
+    harness.root(
+        "sudo -u www-data wp --path=/var/www/single user create sub sub@example.com \
+         --role=subscriber --skip-plugins --skip-themes",
+    );
+    let error = probe_as(&harness, "deploy", "single", |site| {
+        site.wp_user = Some(WpUser::Named("sub".into()));
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(error.code(), Code::WpUserInvalid, "{error}");
+    assert!(
+        error.to_string().contains("cannot act on plugins"),
+        "{error}"
+    );
+    // Nobody eligible: the admin demoted.
+    harness.root(
+        "sudo -u www-data wp --path=/var/www/single user set-role admin editor \
+         --skip-plugins --skip-themes",
+    );
+    let probe = probe_as(&harness, "deploy", "single", |_| {})
+        .await
+        .unwrap();
+    assert_eq!(probe.wp_user, None);
+    assert_eq!(probe.warnings, [ProbeWarning::WpUserMissing]);
 }

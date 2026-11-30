@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use super::*;
 use crate::error::Code;
-use crate::inventory::{Defaults, Inventory, RunAs, Server, Site, SshSettings};
+use crate::inventory::{Defaults, Inventory, RunAs, Server, Site, SshSettings, WpUser};
 use crate::remote::{HostKeyPolicy, SshOptions, SshTransport};
 
 /// The real tools the remote side may run.
@@ -360,6 +360,50 @@ async fn wordpress_failures_are_classified_through_real_scripts() {
         lab.probe(|_| {}).await.unwrap_err().code(),
         Code::NotWordpress
     );
+}
+
+#[tokio::test]
+async fn the_wordpress_user_reaches_wp_cli_through_real_scripts() {
+    let Some(lab) = Lab::new() else { return };
+    lab.sudo_policy(&[&format!("allow {}:*", whoami())]);
+    let users = lab.root.join(".fake-wp/users");
+    std::fs::write(&users, "1 admin 1\n2 sub 0\n").unwrap();
+    // Unset: no --user, the pick.
+    let probe = lab.probe(|_| {}).await.unwrap();
+    let user = probe.wp_user.clone().unwrap();
+    assert_eq!(
+        (user.id.get(), user.login.as_deref(), user.source),
+        (1, Some("admin"), WpUserSource::Picked)
+    );
+    let log = lab.wp_log();
+    assert!(
+        log.contains("arg: eval\n") && !log.contains("--user"),
+        "{log}"
+    );
+    // Configured: step W runs with it.
+    let probe = lab
+        .probe(|site| site.wp_user = Some(WpUser::Named("admin".into())))
+        .await
+        .unwrap();
+    assert_eq!(probe.wp_user.unwrap().source, WpUserSource::Configured);
+    assert!(
+        lab.wp_log().contains("arg: --user=admin\n"),
+        "{}",
+        lab.wp_log()
+    );
+    // Unknown, not eligible, and nobody to pick.
+    let result = lab
+        .probe(|site| site.wp_user = Some(WpUser::Named("ghost".into())))
+        .await;
+    assert_eq!(result.unwrap_err().code(), Code::WpUserInvalid);
+    let result = lab
+        .probe(|site| site.wp_user = Some(WpUser::Named("sub".into())))
+        .await;
+    assert_eq!(result.unwrap_err().code(), Code::WpUserInvalid);
+    std::fs::write(&users, "2 sub 0\n").unwrap();
+    let probe = lab.probe(|_| {}).await.unwrap();
+    assert_eq!(probe.wp_user, None);
+    assert!(probe.warnings.contains(&ProbeWarning::WpUserMissing));
 }
 
 #[tokio::test]

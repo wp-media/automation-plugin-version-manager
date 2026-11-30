@@ -28,6 +28,7 @@
 //!   installed".
 
 mod scan;
+mod user;
 
 use std::collections::BTreeSet;
 use std::marker::PhantomData;
@@ -44,6 +45,7 @@ use crate::allowlist;
 use crate::error::{Error, Result};
 use crate::problem::{printable, quoted};
 use scan::{Scan, excerpt, is_blank, lines, tail_excerpt};
+pub use user::{WpUserFacts, WpUserRef};
 
 /// The most characters an excerpt keeps.
 const EXCERPT_CHARS: usize = 240;
@@ -437,6 +439,9 @@ pub struct SiteFacts {
     pub home: String,
     /// Whether `DISALLOW_FILE_MODS` is defined and true (plan §6.7).
     pub disallow_file_mods: bool,
+    /// The current WordPress user and the one apvm would pick (plan
+    /// §6.16).
+    pub wp_user: WpUserFacts,
 }
 
 /// The boot check's verdict (plan D13, §6.4 `Boots`). WordPress booted
@@ -1071,12 +1076,16 @@ struct RawFacts {
     home: String,
     /// `DISALLOW_FILE_MODS`.
     disallow_file_mods: bool,
+    /// The WordPress user object (an object only).
+    #[serde(deserialize_with = "user::object")]
+    wp_user: user::RawWpUser,
 }
 
 /// Check the raw facts as observations: the WP-CLI version parses, the
 /// PHP and WordPress versions are short free text, paths are absolute and
-/// URLs not empty, and no value holds a control or invisible formatting
-/// character (see [`SiteFacts`]).
+/// URLs not empty, no value holds a control or invisible formatting
+/// character (see [`SiteFacts`]), and the WordPress user is consistent
+/// (`user.rs`).
 ///
 /// # Arguments
 ///
@@ -1119,6 +1128,7 @@ fn facts_from_raw(raw: RawFacts) -> std::result::Result<SiteFacts, OutputDefect>
         siteurl: raw.siteurl,
         home: raw.home,
         disallow_file_mods: raw.disallow_file_mods,
+        wp_user: user::wp_user_from_raw(raw.wp_user)?,
     })
 }
 
