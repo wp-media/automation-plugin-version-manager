@@ -804,6 +804,40 @@ fn a_step_that_leaves_the_state_it_found_needs_a_clean_run() {
 }
 
 #[test]
+fn a_step_whose_found_state_already_satisfies_its_expectation_needs_a_clean_run() {
+    // Replace-shaped: found active, must leave the package active; the
+    // package's state also satisfies the precondition, so the re-read
+    // cannot tell whether the command ran.
+    let before = Expect::Active(ActivationScope::Site);
+    let expect = Expect::Package {
+        scope: Some(ActivationScope::Site),
+        file: "a/a.php".into(),
+        version: Some("2.0".into()),
+    };
+    let package = || {
+        Ok(Observed::Installed {
+            status: PluginStatus::Active,
+            version: Some("2.0".into()),
+            file: "a/a.php".into(),
+        })
+    };
+    let run = |sent| summary(decide(3, sent, package(), &before, &expect));
+    assert_eq!(run(ran(0, &[])), (Outcome::Done, None, 0));
+    assert_eq!(
+        run(ran(1, &["Error: x"])),
+        (Outcome::Failed, Some(Code::WpCommandFailed), 0)
+    );
+    assert_eq!(
+        run(lost()),
+        (Outcome::Unknown, Some(Code::OutcomeUnknown), 0)
+    );
+    // Found inactive instead: the active package proves the step ran.
+    let confirmed = |sent| summary(decide(3, sent, package(), &Expect::Inactive, &expect));
+    assert_eq!(confirmed(ran(1, &["Error: x"])), (Outcome::Done, None, 1));
+    assert_eq!(confirmed(lost()), (Outcome::Done, None, 1));
+}
+
+#[test]
 fn only_a_lost_command_is_left_in_flight() {
     let flight = |sent, reread| in_flight_command(&decide_activation(sent, reread));
     assert_eq!(flight(ran(0, &[]), unreadable()), None, "it ended");
@@ -1398,6 +1432,25 @@ fn only_a_session_refusal_proves_nothing_was_sent() {
         started: false,
     };
     assert!(!not_sent(&early));
+    let invalid = Error::InvalidInput {
+        subject: "session command".into(),
+        problems: Vec::new(),
+    };
+    assert!(not_sent(&invalid));
+    let killed = Error::Killed {
+        exit: Exit::Killed { signal: None },
+    };
+    assert!(!not_sent(&killed));
+    let execution = Execution::new(
+        crate::remote::Nonce::random(),
+        Exit::TransportFailed,
+        crate::remote::Captured::whole(Vec::new()),
+        crate::remote::Captured::whole(LOST.as_bytes().to_vec()),
+        true,
+        Duration::ZERO,
+    );
+    let ssh = Error::Ssh(crate::remote::classify(&execution).unwrap());
+    assert!(!not_sent(&ssh));
 }
 
 #[tokio::test]
