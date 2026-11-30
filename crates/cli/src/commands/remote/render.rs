@@ -5,11 +5,12 @@
 //! could only trust for this run, are always shown.
 
 use apvm_sites::remote::HostKeyNotices;
+use apvm_sites::wp::WpUserSource;
 use apvm_sites::{Error, ResolvedServer, TargetWarning};
 use serde::Serialize;
 
-use super::check::{Login, ServerCheck, SiteCheck, SiteSummary};
-use super::remedy::{Context, Subject, remedies};
+use super::check::{Login, ServerCheck, SiteCheck, SiteSummary, WpUserSummary};
+use super::remedy::{Context, Subject, remedies, warning_remedies};
 use crate::commands::inventory::{Failure, count, destination, json_document, table};
 
 /// One tested server, with what the test found.
@@ -159,7 +160,7 @@ fn site_text(result: &SiteResult<'_>) -> String {
         Ok(summary) => {
             text.push_str("  ✓ ready\n");
             text.push_str(&table("  ", &summary_rows(summary)));
-            text.push_str(&summary_notes(summary));
+            text.push_str(&summary_notes(summary, &result.context()));
         }
         Err(error) => text.push_str(&failure_text(error, &result.context())),
     }
@@ -295,6 +296,7 @@ fn summary_rows(summary: &SiteSummary) -> Vec<Vec<String>> {
         row("new files", new_files),
         row("WP-CLI", wp_cli_text(summary)),
         row("WordPress", wordpress_text(summary)),
+        row("WordPress user", wp_user_text(summary)),
         row("site URL", summary.wordpress.siteurl.clone()),
         row("writable", writable_text(summary)),
         row("free space", space_text(summary)),
@@ -308,15 +310,20 @@ fn summary_rows(summary: &SiteSummary) -> Vec<Vec<String>> {
     rows
 }
 
-/// The probe's warnings and PHP notices, as lines after the rows.
+/// The probe's warnings, each followed by its remedies, and PHP notices,
+/// as lines after the rows.
 ///
 /// # Arguments
 ///
 /// * `summary` - What the probe found
-fn summary_notes(summary: &SiteSummary) -> String {
+/// * `context` - The server and the record tested
+fn summary_notes(summary: &SiteSummary, context: &Context<'_>) -> String {
     let mut text = String::new();
     for warning in &summary.warnings {
         text.push_str(&format!("  warn  {}\n", warning.message));
+        for remedy in warning_remedies(warning.code, context) {
+            text.push_str(&format!("    {remedy}\n"));
+        }
     }
     if !summary.php_notices.is_empty() {
         text.push_str(&format!(
@@ -325,6 +332,39 @@ fn summary_notes(summary: &SiteSummary) -> String {
         ));
     }
     text
+}
+
+/// The WordPress user plugin changes act as (plan §6.16): `admin (#1,
+/// picked)`, `ops (#7, wp_user)` (the site's `wp_user`), `#7 (picked)`
+/// without a usable login, `none (wp_user: false)`, or `none` (no user is
+/// eligible: the `wp_user_missing` warning follows).
+///
+/// # Arguments
+///
+/// * `summary` - What the probe found
+fn wp_user_text(summary: &SiteSummary) -> String {
+    match &summary.wp_user {
+        Some(user) => resolved_wp_user_text(user),
+        None if summary.wp_user_off => "none (wp_user: false)".into(),
+        None => "none".into(),
+    }
+}
+
+/// A resolved user as [`wp_user_text`] shows it.
+///
+/// # Arguments
+///
+/// * `user` - The user
+fn resolved_wp_user_text(user: &WpUserSummary) -> String {
+    let source = if user.source == WpUserSource::Configured.as_str() {
+        "wp_user"
+    } else {
+        user.source
+    };
+    match &user.login {
+        Some(login) => format!("{login} (#{}, {source})", user.id),
+        None => format!("#{} ({source})", user.id),
+    }
 }
 
 /// `2.12.0 (/usr/local/bin/wp)`.
