@@ -28,6 +28,22 @@
 /// | `content_dir_realpath` | `realpath( WP_CONTENT_DIR )`, `null` when it fails (step C's space and write checks use the canonical directory) |
 /// | `siteurl`, `home` | the options (`siteurl` ≠ the site's `url` is a warning, step C) |
 /// | `disallow_file_mods` | `DISALLOW_FILE_MODS` defined and true (§6.7) |
+/// | `wp_user` | the WordPress user (§6.16): `{"current", "current_login", "current_eligible", "pick", "pick_login"}` ([`WP_USER_KEYS`]) |
+///
+/// `wp_user`: `current` is `get_current_user_id()` (0 without `--user`),
+/// `current_login` its login (`null` without one), `current_eligible`
+/// whether it may act on plugins; `pick` and `pick_login` the user apvm
+/// picks when the site sets no `wp_user` (`null` when none is eligible).
+/// Eligible: on a single site, `WP_User->allcaps` (role grants overlaid
+/// with the user's own, unmapped, so `DISALLOW_FILE_MODS` hides no admin)
+/// grants `activate_plugins`, `install_plugins` and `delete_plugins`; on
+/// multisite, a login listed by `get_super_admins()`. Never `user_can()`,
+/// which maps those capabilities to `do_not_allow` (§3.6). The pick: on a
+/// single site, among the first 100 users (by ID) of the roles that grant
+/// all three, the first eligible one; on multisite, the lowest-ID super
+/// admin (a listed login without a user is skipped). Nested arrays are
+/// built with `array_combine`, so every `'<key>' =>` of the snippet is a
+/// top-level fact (the key tests count them).
 ///
 /// `JSON_PARTIAL_OUTPUT_ON_ERROR` turns a value `json_encode` cannot encode
 /// (a path that is not valid UTF-8) into `null`, which the parser refuses
@@ -39,6 +55,28 @@
 pub const SITE_FACTS: &str = concat!(
     "$apvm_dir = realpath( WP_PLUGIN_DIR ); ",
     "$apvm_content = realpath( WP_CONTENT_DIR ); ",
+    // The WordPress user (§6.16).
+    "$apvm_caps = array( 'activate_plugins', 'install_plugins', 'delete_plugins' ); ",
+    "$apvm_ms = is_multisite(); ",
+    "$apvm_admins = $apvm_ms ? (array) get_super_admins() : array(); ",
+    "$apvm_eligible = function ( $u ) use ( $apvm_caps, $apvm_ms, $apvm_admins ) { ",
+    "if ( ! $u || ! $u->exists() ) { return false; } ",
+    "if ( $apvm_ms ) { return in_array( $u->user_login, $apvm_admins, true ); } ",
+    "foreach ( $apvm_caps as $c ) { if ( empty( $u->allcaps[ $c ] ) ) { return false; } } ",
+    "return true; }; ",
+    "$apvm_current = wp_get_current_user(); ",
+    "$apvm_pick = null; ",
+    "if ( $apvm_ms ) { foreach ( $apvm_admins as $apvm_login ) { ",
+    "$apvm_u = get_user_by( 'login', $apvm_login ); ",
+    "if ( $apvm_u && ( null === $apvm_pick || $apvm_u->ID < $apvm_pick->ID ) ) { $apvm_pick = $apvm_u; } ",
+    "} } else { $apvm_roles = array(); ",
+    "foreach ( wp_roles()->role_objects as $apvm_name => $apvm_role ) { $apvm_all = true; ",
+    "foreach ( $apvm_caps as $c ) { $apvm_all = $apvm_all && $apvm_role->has_cap( $c ); } ",
+    "if ( $apvm_all ) { $apvm_roles[] = $apvm_name; } } ",
+    "if ( $apvm_roles ) { foreach ( get_users( array_combine( ",
+    "array( 'role__in', 'orderby', 'order', 'number' ), ",
+    "array( $apvm_roles, 'ID', 'ASC', 100 ) ) ) as $apvm_u ) { ",
+    "if ( $apvm_eligible( $apvm_u ) ) { $apvm_pick = $apvm_u; break; } } } } ",
     "echo json_encode( array( ",
     "'wp_cli_version' => WP_CLI_VERSION, ",
     "'php_version' => PHP_VERSION, ",
@@ -50,14 +88,21 @@ pub const SITE_FACTS: &str = concat!(
     "'content_dir_realpath' => false === $apvm_content ? null : $apvm_content, ",
     "'siteurl' => get_option( 'siteurl' ), ",
     "'home' => get_option( 'home' ), ",
-    "'disallow_file_mods' => defined( 'DISALLOW_FILE_MODS' ) && DISALLOW_FILE_MODS ",
+    "'disallow_file_mods' => defined( 'DISALLOW_FILE_MODS' ) && DISALLOW_FILE_MODS, ",
+    "'wp_user' => array_combine( ",
+    "array( 'current', 'current_login', 'current_eligible', 'pick', 'pick_login' ), ",
+    "array( (int) $apvm_current->ID, ",
+    "$apvm_current->exists() ? $apvm_current->user_login : null, ",
+    "$apvm_eligible( $apvm_current ), ",
+    "$apvm_pick ? (int) $apvm_pick->ID : null, ",
+    "$apvm_pick ? $apvm_pick->user_login : null ) ) ",
     "), JSON_PARTIAL_OUTPUT_ON_ERROR );",
 );
 
 /// The keys [`SITE_FACTS`] prints, in order: the parser's tests check that
 /// it accepts exactly these.
 #[cfg(test)]
-pub(crate) const SITE_FACTS_KEYS: [&str; 11] = [
+pub(crate) const SITE_FACTS_KEYS: [&str; 12] = [
     "wp_cli_version",
     "php_version",
     "wp_version",
@@ -69,6 +114,16 @@ pub(crate) const SITE_FACTS_KEYS: [&str; 11] = [
     "siteurl",
     "home",
     "disallow_file_mods",
+    "wp_user",
+];
+
+/// The keys of [`SITE_FACTS`]'s `wp_user` object, in order.
+pub const WP_USER_KEYS: [&str; 5] = [
+    "current",
+    "current_login",
+    "current_eligible",
+    "pick",
+    "pick_login",
 ];
 
 /// Every regular plugin file WordPress's `get_plugins()` finds, printed in
@@ -160,6 +215,25 @@ mod tests {
             REGULAR_PLUGINS,
             &["name", "status", "version", "file", "title", "file_hex"],
         );
+    }
+
+    #[test]
+    fn site_facts_reads_the_wordpress_user_without_user_can() {
+        // The nested keys, in order, as array_combine's key list.
+        let keys = WP_USER_KEYS.map(|key| format!("'{key}'")).join(", ");
+        assert!(SITE_FACTS.contains(&format!("array_combine( array( {keys} )")));
+        // Eligibility reads allcaps or the super admin list, never the
+        // mapped capabilities (plan §3.6).
+        assert!(!SITE_FACTS.contains("user_can") && !SITE_FACTS.contains("current_user_can"));
+        assert!(SITE_FACTS.contains("empty( $u->allcaps[ $c ] )"));
+        assert!(SITE_FACTS.contains("in_array( $u->user_login, $apvm_admins, true )"));
+        for cap in ["activate_plugins", "install_plugins", "delete_plugins"] {
+            assert_eq!(SITE_FACTS.matches(&format!("'{cap}'")).count(), 1, "{cap}");
+        }
+        // The pick: lowest IDs first, bounded, and only roles that grant
+        // every capability.
+        assert!(SITE_FACTS.contains("array( $apvm_roles, 'ID', 'ASC', 100 )"));
+        assert!(SITE_FACTS.contains("if ( $apvm_roles ) {"));
     }
 
     #[test]

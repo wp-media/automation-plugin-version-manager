@@ -6,7 +6,7 @@
 //! |---|---|---|
 //! | H — host | login user | `id` (ids, names, groups), `$SHELL`, `command -v` of sudo, runuser, the checksum tools and `wp_cli`; the walk of the plugins directory (one `sh` process: `cd -P` per component, `pwd -P`, `stat .`; only links root or the login user own, in directories only they may write; a BSD `stat -f` retry when `-c` is refused; on `Permission denied`, root's `stat` through `sudo -n -u root`, which never follows a link, so anything but a directory is refused, and the identity's own walk must confirm its owner and group right before step W); `id -u` of the users `run_as` and `owner` name |
 //! | I — identity | — | the identity table ([`plan_identity`]), then the exact command shape: `<prefix> env -u … wp --skip-packages --exec=… [--allow-root] --path=… cli version`, candidate by candidate; sudo's refusals classified ([`SudoRefusal`]) |
-//! | W — WordPress | identity | `wp eval` of [`SITE_FACTS`](super::snippets::SITE_FACTS); WP-CLI's own failures read as `not_wordpress` / `wp_not_installed`; `WP_CLI_VERSION` must be the version `cli version` printed |
+//! | W — WordPress | identity | `wp eval` of [`SITE_FACTS`](super::snippets::SITE_FACTS), with `--user=<wp_user>` when the site names one; WP-CLI's own failures read as `not_wordpress` / `wp_not_installed` / `wp_user_invalid`; `WP_CLI_VERSION` must be the version `cli version` printed; the WordPress user resolved ([`ResolvedWpUser`], plan §6.16) |
 //! | O — consistency | — | `realpath(WP_PLUGIN_DIR)` must be step H's directory, else `plugins_dir_mismatch` (the identity is never switched to what WordPress reports) |
 //! | C — capabilities | identity | `test -w` of the plugins, upgrade and content directories, `df -Pk` of `remote_tmp_dir` and the content directory: warnings, not failures |
 //!
@@ -26,17 +26,19 @@ mod checks;
 mod dir;
 mod failure;
 mod host;
+mod user;
 
 use std::time::Duration;
 
 pub use checks::{Capabilities, UpgradeDir};
 pub use failure::{ProbeFailure, ProbeWarning};
 pub use host::HostFacts;
+pub use user::{ResolvedWpUser, WpUserRefusal, WpUserSource};
 
 use super::command::{WpCommand, WpSite};
 use super::parse::{self, CommandOutput, Notices, Parsed, SiteFacts, WpCliVersion};
 use crate::error::{Error, Result};
-use crate::inventory::{BUILTIN_WP_CLI, ResolvedSite};
+use crate::inventory::{BUILTIN_WP_CLI, ResolvedSite, WpUser};
 use crate::remote::call::{call, last_line};
 use crate::remote::identity::sudo::{self, SudoSignal};
 use crate::remote::inspect;
@@ -106,6 +108,11 @@ pub struct SiteProbe {
     pub facts: SiteFacts,
     /// What the identity can do.
     pub capabilities: Capabilities,
+    /// The WordPress user lifecycle commands act as (plan §6.16): the
+    /// site's `wp_user`, else the pick; `None` when the site's `wp_user`
+    /// is `false`, or when no user is eligible
+    /// ([`ProbeWarning::WpUserMissing`]).
+    pub wp_user: Option<ResolvedWpUser>,
     /// Findings that do not stop reads.
     pub warnings: Vec<ProbeWarning>,
     /// PHP notices printed around step W's payload.
@@ -113,12 +120,20 @@ pub struct SiteProbe {
     /// The site's hermetic WP-CLI base, with its URL and `--allow-root`
     /// when the identity is root.
     wp: WpSite,
+    /// Whether the site's `wp_user` is `false` (no user, on purpose).
+    wp_user_off: bool,
 }
 
 impl SiteProbe {
     /// The site's WP-CLI base, for the commands a session runs.
     pub fn wp(&self) -> &WpSite {
         &self.wp
+    }
+
+    /// Whether the site runs WP-CLI without a WordPress user on purpose
+    /// (`wp_user: false`).
+    pub fn wp_user_off(&self) -> bool {
+        self.wp_user_off
     }
 }
 
@@ -293,9 +308,13 @@ impl<'a> Prober<'a> {
         }
         let facts = self.wordpress(&wp, &identity, &chosen.version).await?;
         consistent(&host.plugins_dir, &facts.value, &identity)?;
+        let setting = self.site.wp_user.as_ref();
+        let (wp_user, user_warning) =
+            user::resolve(setting, &facts.value.wp_user, facts.value.multisite).map_err(fail)?;
         let (capabilities, mut warnings) =
             self.capabilities(&identity, &host, &facts.value).await?;
         warnings.extend(chosen_warnings(&chosen));
+        warnings.extend(user_warning);
         Ok(SiteProbe {
             site_id: self.site.id.clone(),
             host: host.facts,
@@ -309,9 +328,11 @@ impl<'a> Prober<'a> {
             wp_cli_version: chosen.version,
             facts: facts.value,
             capabilities,
+            wp_user,
             warnings,
             notices: facts.notices,
             wp,
+            wp_user_off: setting == Some(&WpUser::None),
         })
     }
 
@@ -626,8 +647,8 @@ impl<'a> Prober<'a> {
         }
     }
 
-    /// Step W: WordPress's facts, as the identity, with WP-CLI's own
-    /// failures classified.
+    /// Step W: WordPress's facts, as the identity (with `--user=<wp_user>`
+    /// when the site names one), with WP-CLI's own failures classified.
     ///
     /// # Arguments
     ///
@@ -640,13 +661,21 @@ impl<'a> Prober<'a> {
         identity: &Identity,
         version: &WpCliVersion,
     ) -> Result<Parsed<SiteFacts>> {
-        let command = wp.command(&WpCommand::site_facts())?;
+        let mut command = wp.command(&WpCommand::site_facts())?;
+        if let Some(WpUser::Named(name)) = &self.site.wp_user {
+            // The name as configured (validated, plan §7): the snippet
+            // reports whether that user is eligible.
+            command = command.arg(&format!("--user={name}"))?;
+        }
         let out = self
             .single(inspect::wp_step(identity, &command), "W")
             .await?;
         let output = CommandOutput::new(out.status, &out.stdout, &out.stderr);
-        let facts = parse::site_facts(&output)
-            .map_err(|error| self.wordpress_failure(&output).map_or(error, fail))?;
+        let facts = parse::site_facts(&output).map_err(|error| {
+            self.wordpress_failure(&output)
+                .or_else(|| user::unknown_user(self.site.wp_user.as_ref(), &output))
+                .map_or(error, fail)
+        })?;
         if &facts.value.wp_cli_version != version {
             return Err(fail(self.wp_cli_missing(format!(
                 "is not one WP-CLI: 'cli version' printed {version}, WordPress's WP_CLI_VERSION \

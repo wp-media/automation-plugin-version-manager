@@ -3,7 +3,7 @@
 # verify.sh — verify the site-deployment plan's ground truth (§3.5) on the running harness.
 #
 # Usage: verify.sh [-v] [GROUP...]
-#   GROUP  harness | sudo | perms | shells | wpcli | family | ssh  (default: all, in order)
+#   GROUP  harness | sudo | perms | shells | wpcli | wpuser | family | ssh  (default: all, in order)
 #   -v     also print the observations of passing checks
 #
 # Each check prints PASS, FAIL, INFO (observed and recorded; the plan expects nothing
@@ -29,7 +29,7 @@ for check_file in "$SCRIPT_DIR"/checks/*.sh; do
 	. "$check_file"
 done
 
-ALL_GROUPS="harness sudo perms shells wpcli family ssh"
+ALL_GROUPS="harness sudo perms shells wpcli wpuser family ssh"
 LOCKED=0
 
 # usage — prints this file's header comment.
