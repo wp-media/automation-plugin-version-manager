@@ -1,0 +1,903 @@
+//! The planner's vocabulary (plan §6.3, §6.7, §6.9, §8.1): what a caller
+//! asks for ([`OperationRequest`]), what a site reports ([`SiteInput`]), and
+//! the plan that comes back ([`SitePlan`]: one [`PlanItem`] per plugin, one
+//! ordered list of [`Step`]s).
+//!
+//! Output types are `#[non_exhaustive]`: only the planner builds them, and
+//! later phases add fields and variants.
+
+use std::collections::BTreeMap;
+
+use crate::error::Code;
+use crate::package::PluginPackage;
+use crate::problem::quoted;
+use crate::wp::{
+    ActivationScope, DeactivateMode, InstallMode, PluginList, PluginStatus, SiteFacts, Slug,
+};
+
+/// Which plugins of each site an operation acts on (plan §4.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PluginSelection {
+    /// These slugs (`<SLUG>…`), in the order given; repeats are ignored.
+    Slugs(Vec<Slug>),
+    /// Every installed plugin of this apvm project (`--project backwpup` →
+    /// `backwpup` and/or `backwpup-pro`).
+    Project(String),
+    /// Every regular plugin installed on each site, except these (`--all
+    /// [--exclude …]`); never must-use plugins or drop-ins.
+    All {
+        /// The slugs left out.
+        exclude: Vec<Slug>,
+    },
+}
+
+/// How plugins are activated (`--network`, `--keep-siblings`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Activation {
+    /// Network-activate (multisite only; an input error on a single site).
+    pub network: bool,
+    /// Keep an active sibling active instead of switching it off (plan
+    /// §6.9), and allow activating siblings together.
+    pub keep_siblings: bool,
+}
+
+/// What an install does when the plugin is already installed (plan §6.7,
+/// `--if-installed`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum IfInstalled {
+    /// Blocked (`already_installed`): nothing is destroyed silently.
+    #[default]
+    Fail,
+    /// Skipped on purpose.
+    Skip,
+    /// `install --force`: files replaced, data and active state kept
+    /// (`--force`).
+    Replace,
+    /// Uninstall (data and files), then a fresh install; reactivated when it
+    /// was active.
+    Reinstall,
+}
+
+/// A plugin to install (plan §6.7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PackageSource {
+    /// A zip, inspected locally (`--zip FILE`); boxed, as packages are
+    /// large next to a build's declaration.
+    Zip(Box<PluginPackage>),
+    /// An apvm build, made after the confirmation (plan D18): planned with
+    /// the slug its builder declares, bound to the built package later
+    /// ([`BatchPlan::bind`](super::plan::BatchPlan::bind)).
+    Build {
+        /// The apvm project (`backwpup`).
+        project: String,
+        /// The slug the variant installs to (`backwpup-pro`).
+        slug: Slug,
+        /// The variant (`pro-en`); `None` for a project without variants.
+        variant: Option<String>,
+    },
+}
+
+impl PackageSource {
+    /// A zip source.
+    ///
+    /// # Arguments
+    ///
+    /// * `package` - The inspected zip
+    pub fn zip(package: PluginPackage) -> Self {
+        Self::Zip(Box::new(package))
+    }
+
+    /// The slug this source installs to.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidInput`](crate::Error::InvalidInput) when a zip's
+    /// folder is not a [`Slug`] (inspection allows a few names WP-CLI
+    /// commands cannot take).
+    pub fn slug(&self) -> crate::Result<Slug> {
+        match self {
+            Self::Zip(package) => Slug::new(package.slug()),
+            Self::Build { slug, .. } => Ok(slug.clone()),
+        }
+    }
+
+    /// The variant this source is: a zip's detected variant, or a build's
+    /// declared one. `None` when not applicable or undetermined.
+    pub fn variant(&self) -> Option<&str> {
+        match self {
+            Self::Zip(package) => match package.variant() {
+                crate::VariantDetection::Detected(name) => Some(name),
+                _ => None,
+            },
+            Self::Build { variant, .. } => variant.as_deref(),
+        }
+    }
+}
+
+/// What to do on the selected sites (plan §8.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OperationRequest {
+    /// `apvm wp install`.
+    Install {
+        /// The packages, in order.
+        sources: Vec<PackageSource>,
+        /// What happens to installed plugins.
+        policy: IfInstalled,
+        /// Activate after installing (`--activate`).
+        activate: Option<Activation>,
+        /// Check that WordPress boots after each activation.
+        health_check: bool,
+    },
+    /// `apvm wp activate`.
+    Activate {
+        /// The plugins.
+        plugins: PluginSelection,
+        /// How.
+        activation: Activation,
+        /// Check that WordPress boots after each activation.
+        health_check: bool,
+    },
+    /// `apvm wp deactivate`.
+    Deactivate {
+        /// The plugins.
+        plugins: PluginSelection,
+        /// Deactivate without loading the plugin (`--no-load`).
+        no_load: bool,
+    },
+    /// `apvm wp uninstall`: data and files.
+    Uninstall {
+        /// The plugins.
+        plugins: PluginSelection,
+    },
+    /// `apvm wp reset`: data only.
+    Reset {
+        /// The plugins.
+        plugins: PluginSelection,
+        /// Activate again afterwards (`--activate`).
+        reactivate: bool,
+    },
+    /// `apvm wp delete`: files only.
+    Delete {
+        /// The plugins.
+        plugins: PluginSelection,
+    },
+    /// `apvm wp ownership`.
+    Ownership {
+        /// The plugins.
+        plugins: PluginSelection,
+        /// Repair, not only check (`--fix`).
+        fix: bool,
+    },
+}
+
+/// Which operation a plan carries out (for logs, locks and messages).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum OperationKind {
+    /// `install`.
+    Install,
+    /// `activate`.
+    Activate,
+    /// `deactivate`.
+    Deactivate,
+    /// `uninstall`.
+    Uninstall,
+    /// `reset`.
+    Reset,
+    /// `delete`.
+    Delete,
+    /// `ownership`.
+    Ownership,
+}
+
+impl OperationKind {
+    /// The verb, as the CLI spells it.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Install => "install",
+            Self::Activate => "activate",
+            Self::Deactivate => "deactivate",
+            Self::Uninstall => "uninstall",
+            Self::Reset => "reset",
+            Self::Delete => "delete",
+            Self::Ownership => "ownership",
+        }
+    }
+}
+
+impl OperationRequest {
+    /// Which operation this is.
+    pub fn kind(&self) -> OperationKind {
+        match self {
+            Self::Install { .. } => OperationKind::Install,
+            Self::Activate { .. } => OperationKind::Activate,
+            Self::Deactivate { .. } => OperationKind::Deactivate,
+            Self::Uninstall { .. } => OperationKind::Uninstall,
+            Self::Reset { .. } => OperationKind::Reset,
+            Self::Delete { .. } => OperationKind::Delete,
+            Self::Ownership { .. } => OperationKind::Ownership,
+        }
+    }
+}
+
+/// Run options that change what the planner allows (plan §5.1 RUN).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PlanOptions {
+    /// Change plugin files on sites that set `DISALLOW_FILE_MODS`
+    /// (`--allow-file-mods`, plan §6.7).
+    pub allow_file_mods: bool,
+}
+
+/// The site facts the planner needs (from the probe's
+/// [`SiteFacts`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanFacts {
+    /// A multisite: mutations are blocked until P10 (plan D14).
+    pub multisite: bool,
+    /// `DISALLOW_FILE_MODS` is set (plan §6.7).
+    pub disallow_file_mods: bool,
+    /// `PHP_VERSION`, for `Requires PHP`.
+    pub php_version: String,
+    /// WordPress's version, for `Requires at least`.
+    pub wp_version: String,
+}
+
+impl From<&SiteFacts> for PlanFacts {
+    /// The planner's subset of the probe's facts.
+    fn from(facts: &SiteFacts) -> Self {
+        Self {
+            multisite: facts.multisite,
+            disallow_file_mods: facts.disallow_file_mods,
+            php_version: facts.php_version.clone(),
+            wp_version: facts.wp_version.clone(),
+        }
+    }
+}
+
+/// A variant detected on a site by its markers (plan §6.9).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum SiteVariant {
+    /// Exactly one marker matched: this variant.
+    Known(String),
+    /// The slug has variants, but no single marker matched (shown `pro-?`).
+    Unknown,
+}
+
+impl std::fmt::Display for SiteVariant {
+    /// The variant name, or `?` when unknown (escaped: it comes from hints).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Known(name) => f.write_str(&quoted(name)),
+            Self::Unknown => f.write_str("unknown variant"),
+        }
+    }
+}
+
+/// What one site reports, read before planning (plan §4.4 Preflight).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiteInput {
+    /// The site's id.
+    pub site: String,
+    /// What the probe learned.
+    pub facts: PlanFacts,
+    /// `plugin list`.
+    pub plugins: PluginList,
+    /// `REGULAR_PLUGINS`, read when a lookup in [`SiteInput::plugins`] is
+    /// [`Lookup::Shadowed`](crate::wp::Lookup::Shadowed); without it such a
+    /// plugin is undetermined ([`Undetermined::Shadowed`]).
+    pub regular: Option<PluginList>,
+    /// The variant of each installed slug that has variants (marker
+    /// detection, P5.2); a slug missing here has no variant shown.
+    pub variants: BTreeMap<Slug, SiteVariant>,
+    /// `Requires Plugins` of installed plugins (by the slug apvm names them
+    /// with), read for those the plan activates or deactivates
+    /// ([`SitePlan::dependency_reads`]); a slug missing here requires
+    /// nothing.
+    pub requires: BTreeMap<Slug, Vec<Slug>>,
+}
+
+impl SiteInput {
+    /// A site's input with no regular read, variants or dependencies.
+    ///
+    /// # Arguments
+    ///
+    /// * `site` - The site's id
+    /// * `facts` - The probe's facts
+    /// * `plugins` - `plugin list`
+    pub fn new(site: impl Into<String>, facts: PlanFacts, plugins: PluginList) -> Self {
+        Self {
+            site: site.into(),
+            facts,
+            plugins,
+            regular: None,
+            variants: BTreeMap::new(),
+            requires: BTreeMap::new(),
+        }
+    }
+}
+
+/// An installed plugin, as the plan saw it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Installed {
+    /// Its status (regular, must-use or drop-in).
+    pub status: PluginStatus,
+    /// Its `Version` header.
+    pub version: Option<String>,
+    /// Its main file (raw text from the site: escape it before showing it).
+    pub file: String,
+    /// Its variant, when the slug has variants.
+    pub variant: Option<SiteVariant>,
+}
+
+/// What a site has for a plugin when the plan was made (the "NOW" column).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Now {
+    /// Not installed.
+    Absent,
+    /// Installed.
+    Installed(Installed),
+    /// The site's report cannot tell ([`BlockReason::Undetermined`]).
+    Undetermined,
+}
+
+impl Now {
+    /// The observed status, when installed.
+    pub fn status(&self) -> Option<&PluginStatus> {
+        match self {
+            Self::Installed(installed) => Some(&installed.status),
+            _ => None,
+        }
+    }
+}
+
+/// Why a plugin's state cannot be determined (never read as "absent", plan
+/// §9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Undetermined {
+    /// A status this build does not know (raw text).
+    UnknownStatus(String),
+    /// Several plugins match the slug ([`Lookup::Ambiguous`](crate::wp::Lookup::Ambiguous)).
+    Ambiguous,
+    /// A must-use plugin or drop-in may hide it, and no `REGULAR_PLUGINS`
+    /// read resolved it ([`SiteInput::regular`]).
+    Shadowed,
+    /// A plugin whose file name is not valid UTF-8 may match it.
+    Unreadable,
+    /// It is listed, but apvm cannot name it in a command.
+    Unnameable,
+}
+
+impl std::fmt::Display for Undetermined {
+    /// Why, in words.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownStatus(status) => write!(f, "unknown status {}", quoted(status)),
+            Self::Ambiguous => f.write_str("several plugins match the slug"),
+            Self::Shadowed => f.write_str("a must-use plugin or drop-in may hide it"),
+            Self::Unreadable => {
+                f.write_str("a plugin whose file name is not valid UTF-8 may match the slug")
+            }
+            Self::Unnameable => f.write_str("apvm cannot name it in a WP-CLI command"),
+        }
+    }
+}
+
+/// Which variants or siblings conflict (`variant_conflict`, plan §6.9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum VariantConflict {
+    /// Several sources install this one slug (`--variants pro-de,pro-en`,
+    /// or two different zips of one plugin).
+    SameSlug {
+        /// The sources' variants (`?` when not applicable or unknown), in
+        /// source order.
+        variants: Vec<String>,
+    },
+    /// Siblings that conflict when active would be activated together,
+    /// without `--keep-siblings`.
+    Siblings {
+        /// The siblings, in request order.
+        slugs: Vec<Slug>,
+    },
+}
+
+/// Why an item is not attempted (`blocked`, plan §4.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BlockReason {
+    /// Not installed, and the operation needs it (activate, reset).
+    NotInstalled,
+    /// Installed, and `--if-installed fail` refuses to touch it.
+    AlreadyInstalled,
+    /// A must-use plugin or drop-in (plan §4.3).
+    Unmanaged(PluginStatus),
+    /// The site's report cannot tell.
+    Undetermined(Undetermined),
+    /// Variants or siblings conflict.
+    VariantConflict(VariantConflict),
+    /// The site sets `DISALLOW_FILE_MODS`, and the item changes files.
+    FileModsDisallowed,
+    /// The site is a multisite (mutations until P10).
+    MultisiteUnsupported,
+    /// `--network` on a site that is not a multisite.
+    NetworkOnSingleSite,
+    /// The plugins it activates require each other in a cycle (or require
+    /// a plugin in one).
+    DependencyCycle {
+        /// Every plugin left without an activation order, in item order.
+        members: Vec<Slug>,
+    },
+}
+
+impl BlockReason {
+    /// The stable code (plan §4.5).
+    pub fn code(&self) -> Code {
+        match self {
+            Self::NotInstalled => Code::NotInstalled,
+            Self::AlreadyInstalled => Code::AlreadyInstalled,
+            Self::Unmanaged(_) => Code::UnmanagedPlugin,
+            Self::Undetermined(_) => Code::Undetermined,
+            Self::VariantConflict(_) => Code::VariantConflict,
+            Self::FileModsDisallowed => Code::FileModsDisallowed,
+            Self::MultisiteUnsupported => Code::MultisiteUnsupported,
+            Self::NetworkOnSingleSite => Code::InvalidInput,
+            Self::DependencyCycle { .. } => Code::DependencyCycle,
+        }
+    }
+}
+
+impl std::fmt::Display for BlockReason {
+    /// The reason, in words (no front-end remedy).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotInstalled => f.write_str("not installed"),
+            Self::AlreadyInstalled => f.write_str("already installed"),
+            Self::Unmanaged(status) => write!(f, "a {status} plugin, which apvm never changes"),
+            Self::Undetermined(why) => write!(f, "undetermined: {why}"),
+            Self::VariantConflict(VariantConflict::SameSlug { variants }) => write!(
+                f,
+                "several sources install this slug (variants {})",
+                variants.join(", ")
+            ),
+            Self::VariantConflict(VariantConflict::Siblings { slugs }) => write!(
+                f,
+                "siblings that conflict when active would be activated together: {}",
+                join(slugs)
+            ),
+            Self::FileModsDisallowed => f.write_str("the site sets DISALLOW_FILE_MODS"),
+            Self::MultisiteUnsupported => f.write_str("changes on a multisite are not supported"),
+            Self::NetworkOnSingleSite => f.write_str("network activation needs a multisite"),
+            Self::DependencyCycle { members } => {
+                write!(
+                    f,
+                    "no activation order: dependency cycle among {}",
+                    join(members)
+                )
+            }
+        }
+    }
+}
+
+/// Why an item is skipped on purpose (`skipped`, plan §4.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SkipReason {
+    /// Not installed: nothing to deactivate, uninstall, delete or check.
+    NotInstalled,
+    /// Installed, and `--if-installed skip`.
+    AlreadyInstalled,
+}
+
+/// What the plan does with an item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Disposition {
+    /// Its steps run ([`SitePlan::steps_of`]).
+    Act,
+    /// Already in the requested state (`no-op`).
+    NoOp,
+    /// Skipped on purpose.
+    Skipped(SkipReason),
+    /// Not attempted.
+    Blocked(BlockReason),
+}
+
+/// What the plan tells the user about an item (plan §6.9: apvm states what
+/// a family's own guards will do).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PlanNote {
+    /// This active sibling is deactivated first (a switch; needs
+    /// confirmation).
+    Switch {
+        /// The sibling.
+        sibling: Slug,
+    },
+    /// This sibling stays active next to the plugin (`--keep-siblings`):
+    /// only one edition runs per request.
+    SiblingStaysActive {
+        /// The sibling.
+        sibling: Slug,
+    },
+    /// This sibling stays active, so the family's uninstall guard keeps the
+    /// data both use.
+    SharedDataKept {
+        /// The sibling.
+        sibling: Slug,
+    },
+    /// This sibling is installed but not active (or deactivated in this
+    /// batch), so the data it shares is removed.
+    SharedDataRemoved {
+        /// The sibling.
+        sibling: Slug,
+    },
+    /// The install replaces one variant with another.
+    VariantReplaced {
+        /// The variant on the site.
+        from: SiteVariant,
+        /// Its version.
+        from_version: Option<String>,
+        /// The variant installed.
+        to: String,
+    },
+}
+
+/// Something about a site's plan worth telling the user; it blocks nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PlanWarning {
+    /// `--all`: a regular plugin apvm cannot name in a command (escaped
+    /// file).
+    Unmanageable {
+        /// Its main file, quoted and escaped.
+        file: String,
+    },
+    /// `--all`: plugins whose name WP-CLI could not print.
+    UnreadableRows {
+        /// How many.
+        count: usize,
+    },
+    /// `--all`: a plugin of a status this build does not know.
+    UnknownStatus {
+        /// Its main file, quoted and escaped.
+        file: String,
+        /// The status, raw.
+        status: String,
+    },
+    /// `--project`/`--all` selected nothing on this site.
+    NothingSelected,
+    /// An `--exclude` slug that `--all` did not select on this site.
+    ExcludedNotSelected {
+        /// The slug.
+        slug: Slug,
+    },
+    /// A package requires a newer PHP than the site's.
+    RequiresPhp {
+        /// The plugin.
+        slug: Slug,
+        /// Its `Requires PHP`, quoted and escaped.
+        required: String,
+        /// The site's PHP, quoted and escaped.
+        site: String,
+    },
+    /// A package requires a newer WordPress than the site's.
+    RequiresWordPress {
+        /// The plugin.
+        slug: Slug,
+        /// Its `Requires at least`, quoted and escaped.
+        required: String,
+        /// The site's WordPress, quoted and escaped.
+        site: String,
+    },
+    /// A plugin the plan activates requires one that is neither active nor
+    /// activated in this batch (WordPress may refuse the activation).
+    MissingDependency {
+        /// The plugin.
+        plugin: Slug,
+        /// The dependency (WordPress's dependency slug).
+        dependency: Slug,
+    },
+    /// Plugins the plan deactivates require each other in a cycle; they
+    /// are deactivated in item order.
+    DeactivationCycle {
+        /// The plugins, in item order.
+        members: Vec<Slug>,
+    },
+    /// The same package was given twice; it is installed once.
+    DuplicateSource {
+        /// The slug.
+        slug: Slug,
+    },
+}
+
+/// Why a deactivation or activation step is there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Cause {
+    /// The plugin is the item's target (or pass 1 of its removal).
+    Requested,
+    /// An active sibling is switched off for the item's activation.
+    Switch,
+    /// Pass 1 of a reinstall.
+    Reinstall,
+    /// It was active before a reinstall or reset, so it is activated again
+    /// (no switch: it was active next to its siblings before).
+    Restore,
+}
+
+/// Which ownership check a step runs (plan §6.8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OwnCheck {
+    /// Owner and group only: before a removal (a foreign-owned tree cannot
+    /// be deleted by the identity).
+    OwnerGroup,
+    /// Owner, group and group bits: after an install, and `apvm wp
+    /// ownership`.
+    Full,
+}
+
+/// One remote action of a plan (plan §6.4: one step = one remote command
+/// and one predicate).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Action {
+    /// `wp plugin deactivate <slug> [--network] [--skip-plugins=…]`.
+    Deactivate {
+        /// The plugin.
+        slug: Slug,
+        /// Where it is active.
+        scope: ActivationScope,
+        /// Load it or not (`--no-load`).
+        mode: DeactivateMode,
+        /// Why.
+        cause: Cause,
+    },
+    /// Ownership check (+ repair, as the site's `ownership` policy allows;
+    /// P6.3).
+    Own {
+        /// The plugin.
+        slug: Slug,
+        /// Which check.
+        check: OwnCheck,
+        /// Repair what the check finds.
+        repair: bool,
+    },
+    /// `wp plugin uninstall <slug>`: data and files.
+    Uninstall {
+        /// The plugin.
+        slug: Slug,
+    },
+    /// `wp plugin uninstall <slug> --skip-delete`: data only.
+    Reset {
+        /// The plugin.
+        slug: Slug,
+    },
+    /// `wp plugin delete <slug>`: files only.
+    Delete {
+        /// The plugin.
+        slug: Slug,
+    },
+    /// `wp plugin install <staged zip> [--force]` (staged before the first
+    /// step, plan §6.6).
+    Install {
+        /// The plugin the package installs.
+        slug: Slug,
+        /// The package ([`BatchPlan::sources`](super::plan::BatchPlan::sources)).
+        source: usize,
+        /// Fresh or `--force`.
+        mode: InstallMode,
+    },
+    /// `wp plugin activate <slug> [--network]`.
+    Activate {
+        /// The plugin.
+        slug: Slug,
+        /// Where.
+        scope: ActivationScope,
+        /// Why.
+        cause: Cause,
+    },
+    /// `wp option get siteurl` with plugins loaded (plan D13), after
+    /// activating `slug`.
+    HealthCheck {
+        /// The plugin just activated.
+        slug: Slug,
+    },
+}
+
+impl Action {
+    /// The plugin the step concerns.
+    pub fn slug(&self) -> &Slug {
+        match self {
+            Self::Deactivate { slug, .. }
+            | Self::Own { slug, .. }
+            | Self::Uninstall { slug }
+            | Self::Reset { slug }
+            | Self::Delete { slug }
+            | Self::Install { slug, .. }
+            | Self::Activate { slug, .. }
+            | Self::HealthCheck { slug } => slug,
+        }
+    }
+
+    /// Whether it changes plugin files (blocked by `DISALLOW_FILE_MODS`;
+    /// `reset` deletes the plugin's translations, plan rev 15).
+    pub fn changes_files(&self) -> bool {
+        matches!(
+            self,
+            Self::Install { .. }
+                | Self::Uninstall { .. }
+                | Self::Reset { .. }
+                | Self::Delete { .. }
+        )
+    }
+
+    /// Whether it changes the site (blocked on a multisite until P10): every
+    /// action but a check without repair and the health check.
+    pub fn mutates(&self) -> bool {
+        !matches!(
+            self,
+            Self::Own { repair: false, .. } | Self::HealthCheck { .. }
+        )
+    }
+}
+
+/// The state a step must leave, checked by re-reading (plan §6.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Verify {
+    /// Installed and inactive.
+    Inactive,
+    /// Not installed.
+    Absent,
+    /// Active in this scope.
+    Active(ActivationScope),
+    /// Installed with the package's main file and version; active in this
+    /// scope (`--force` over an active plugin) or inactive (`None`).
+    Installed(Option<ActivationScope>),
+    /// No ownership offenders (after the policy's repairs).
+    Owned,
+    /// WordPress boots with plugins loaded.
+    Boots,
+}
+
+/// The order of a site's steps (plan §6.3): all pass-1 deactivations, then
+/// pass-2 removals, installs, activations; `ownership` checks last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Phase {
+    /// Pass 1: deactivations, switches included, dependents first.
+    Deactivate,
+    /// Pass 2: ownership check and uninstall / reset / delete.
+    Remove,
+    /// Installs and their ownership checks.
+    Install,
+    /// Activations in `Requires Plugins` order, each with its health check.
+    Activate,
+    /// `apvm wp ownership`.
+    Ownership,
+}
+
+/// One step of a site's plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Step {
+    /// The item it belongs to ([`SitePlan::items`]); a failed step stops
+    /// its item.
+    pub item: usize,
+    /// Its phase.
+    pub phase: Phase,
+    /// What runs.
+    pub action: Action,
+    /// What must hold after it.
+    pub verify: Verify,
+    /// Earlier steps (indexes into [`SitePlan::steps`]) whose failure
+    /// blocks this one although they belong to another item: the pass-1
+    /// deactivations of family members in this batch, before a pass-2 step
+    /// (plan §6.3: the confirmed plan assumed them inactive).
+    pub guards: Vec<usize>,
+}
+
+impl Step {
+    /// A step without guards.
+    ///
+    /// # Arguments
+    ///
+    /// * `item` - Its item
+    /// * `phase` - Its phase
+    /// * `action` - What runs
+    /// * `verify` - What must hold after it
+    pub(crate) fn new(item: usize, phase: Phase, action: Action, verify: Verify) -> Self {
+        Self {
+            item,
+            phase,
+            action,
+            verify,
+            guards: Vec::new(),
+        }
+    }
+}
+
+/// One plugin of a site's plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PlanItem {
+    /// The plugin.
+    pub slug: Slug,
+    /// The package it installs (install only).
+    pub source: Option<usize>,
+    /// What the site has now.
+    pub now: Now,
+    /// What happens.
+    pub disposition: Disposition,
+    /// What the user should know.
+    pub notes: Vec<PlanNote>,
+}
+
+/// One site's plan: its items and their steps in execution order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SitePlan {
+    /// The site's id.
+    pub site: String,
+    /// One per plugin, in selection (or source) order.
+    pub items: Vec<PlanItem>,
+    /// Every step, in execution order.
+    pub steps: Vec<Step>,
+    /// What the user should know about the site.
+    pub warnings: Vec<PlanWarning>,
+}
+
+impl SitePlan {
+    /// The steps of item `item`, in execution order.
+    ///
+    /// # Arguments
+    ///
+    /// * `item` - An index into [`SitePlan::items`]
+    pub fn steps_of(&self, item: usize) -> impl Iterator<Item = &Step> {
+        self.steps.iter().filter(move |step| step.item == item)
+    }
+
+    /// The installed plugins whose `Requires Plugins` the order depends on:
+    /// those the plan activates or deactivates. A caller that read none
+    /// ([`SiteInput::requires`]) reads these and plans again.
+    pub fn dependency_reads(&self) -> Vec<&Slug> {
+        let mut slugs: Vec<&Slug> = self
+            .steps
+            .iter()
+            .filter(|step| match &step.action {
+                Action::Deactivate { .. } => true,
+                Action::Activate { .. } => self
+                    .items
+                    .get(step.item)
+                    .is_some_and(|item| item.source.is_none()),
+                _ => false,
+            })
+            .map(|step| step.action.slug())
+            .collect();
+        slugs.sort();
+        slugs.dedup();
+        slugs
+    }
+
+    /// Whether any step changes the site (a plan without one needs no
+    /// confirmation, lock or apply).
+    pub fn mutates(&self) -> bool {
+        self.steps.iter().any(|step| step.action.mutates())
+    }
+}
+
+/// `slugs`, comma-separated.
+///
+/// # Arguments
+///
+/// * `slugs` - The slugs
+fn join(slugs: &[Slug]) -> String {
+    slugs
+        .iter()
+        .map(Slug::as_str)
+        .collect::<Vec<_>>()
+        .join(", ")
+}

@@ -1740,15 +1740,11 @@ Tracks: **lib** = `apvm-sites`/core, **cli**, **napi**.
 
 ### P6 — Lifecycle engine (lib)
 
-#### P6.1 — Planner
+#### P6.1 — Planner ✅ (implemented 2026-11-30)
 - **Goal:** §6.3, §6.7 (policies) and §6.9 as pure functions.
-- **Changes:** `ops/{model,plan,order,variants}.rs`; `BatchPlan` typestate.
-- **Tests:**
-  - op × status × flags tables (incl. install policies);
-  - family rules: switch by default; `--keep-siblings` keeps both active; two siblings activated together only with `--keep-siblings`; same-slug `variant_conflict`; coexistence and shared-data notes; **nothing is blocked because of a sibling** except within a batch whose own deactivation failed;
-  - ordering: "all deactivations precede any removal"; topological order + cycle;
-  - selection: `--all`/`--project`/`--exclude`; idempotent no-ops; must-use/dropin;
-  - unbound plan can't be applied (`compile_fail` doctest).
+- **Result:** `ops::plan::{plan, BatchPlan<Unbound|Bound>, PlannedSource}` and `ops::model` (`OperationRequest` per §8.1, `PluginSelection`, `Activation`, `IfInstalled`, `PackageSource::{Zip, Build}`, `PlanOptions { allow_file_mods }`, `SiteInput`, `PlanFacts`, `SiteVariant`, `SitePlan { items, steps, warnings }`, `PlanItem`, `Now`, `Disposition`, `BlockReason`/`SkipReason`, `Step { item, phase, action, verify, guards }`, `Action`, `Verify`, `Phase`, `Cause`, `OwnCheck`, `PlanNote`, `PlanWarning`); private `ops/{order,variants,version}.rs` (`version.rs`: PHP `version_compare` port for the `Requires PHP`/`Requires at least` warnings). Pure. New codes: `variant_conflict`, `file_mods_disallowed`, `multisite_unsupported`, `undetermined` (§4.5) and, not in §4.5 before, `not_installed` (activate/reset absent), `already_installed` (`--if-installed fail`), `unmanaged_plugin` (must-use/drop-in named), `dependency_cycle`; `--network` on a single site is `invalid_input`. 73 unit tests + 2 doctests (`compile_fail` unbound apply).
+  - **Decisions:** activations that *restore* (reinstall of an active plugin, `reset --activate`) never switch a sibling (note `SiblingStaysActive`); the sibling-conflict rule applies to requested activations only (`activate`, `install --activate`); identical sources (same zip SHA-256 / same build) are deduplicated with `DuplicateSource`, different sources of one slug are `variant_conflict` on every site; any family member's pass-1 deactivation (target or switch) guards other members' pass-2 steps (`Step::guards`); a must-use/drop-in name is `unmanaged_plugin` only after the `REGULAR_PLUGINS` read, else `undetermined` (`Shadowed`); multisite blocks every mutating item (an `ownership` check without `--fix` runs).
+  - **For P6.2/P6.3/P8.2:** planning is plan → (read `requires_plugins` for `SitePlan::dependency_reads()`, `REGULAR_PLUGINS` when an item is `Undetermined::Shadowed`) → plan again; `bind(built)` matches built packages by slug + declared variant and re-finishes plans (activation order, cycles, requirement warnings from headers); steps run in `SitePlan::steps` order, a failed step stops its item and blocks steps that list it in `guards`; `Verify` is each step's predicate; `Own` steps are emitted regardless of the site's `ownership` policy (P6.3 applies it); staging must happen before the first step (a reinstall uninstalls before its install); `wp_user_missing` blocking is P6.2's.
 - **Depends:** P4.1, P1.5 · **Parallel:** P4.3, P5.x
 
 #### P6.2 — Executor, verification, report, `SiteManager::plan/apply`

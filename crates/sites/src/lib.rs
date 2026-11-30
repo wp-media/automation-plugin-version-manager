@@ -42,6 +42,9 @@
 //!   is really WP-CLI, and what WordPress and the identity can do.
 //! - [`Session`]: a probed site, whose commands run as its identity and
 //!   whose plugin lists are bound to it.
+//! - [`ops`]: lifecycle operations; for now the pure planner
+//!   ([`ops::plan::plan`]): what to do on each site, in which order, and
+//!   what is blocked and why, as a plan that only applies once bound.
 //! - [`Error`] with stable [`Code`]s for the CLI's `--json` and the Node
 //!   bindings.
 //!
@@ -91,6 +94,7 @@ mod error;
 mod hints;
 pub mod inventory;
 pub mod layout;
+pub mod ops;
 pub mod package;
 mod problem;
 pub mod remote;
