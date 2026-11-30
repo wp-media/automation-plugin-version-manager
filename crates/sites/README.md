@@ -235,6 +235,10 @@ one cannot be built (plan §6.1). sshd runs commands through the login shell
 | `RootCommand` + `RootAccess` | the closed set of root commands, through `sudo -n -u root --` or a root login: `stat` of a directory (uid, gid, mode, file type, then the names, one per line) or of a plugin entry (its file type), and the guarded `chown -R -P -h --from=+F:+FG -- +U:+G` of `mirror-root` sites (numeric ids: GNU `chown` would read a bare `1001` as a user name first) |
 | `WpCli` | `env -u EDITOR -u PHPRC … -u WP_CONFIG_PATH WP_CLI_CONFIG_PATH=/dev/null PAGER=cat <wp_cli> --skip-packages --exec='umask(umask() & ~0<g>);' --path=… [--url=…] [--user=<id>] <args>`, with `<g>` from the plugins directory's `FileMode`. `env -u` removes the 18 variables that make WP-CLI 2.12 or PHP load code, run another program or behave differently (`WP_CLI_REQUIRE`, `EDITOR`, `WP_CLI_CACHE_DIR`, `WP_CLI_EARLY_REQUIRE`, `PHPRC`, `PHP_INI_SCAN_DIR`, `WP_CLI_ALLOW_ROOT`, …). Arguments may hold any character but NUL, but cannot set a WP-CLI global parameter (WP-CLI reads them anywhere, even after `--`) other than plan §6.12's overrides: `--url=…` (a valid site URL), `--user=…`, `--skip-plugins[=…]`, `--skip-themes[=…]`, `--debug[=…]`, `--quiet` |
 | `Nonce` | the per-call random marker; only stdout after its line is the payload |
+| `StagingDir` | `<remote_tmp_dir>/apvm.XXXXXXXXXX`, a direct child of the temporary directory; built only from what `mktemp -d` printed (`from_mktemp`), the only directory staging's `rm -rf` removes |
+| `StagedZip` | `<staging dir>/package-<n>.zip`: the only destination of `UploadScript::tee` (which takes nothing else) and what `plugin install` reads; every part is an upload value |
+| `StagingCommand` (crate) | the stdin-script statements around an upload, as the identity: the guarded sweep + `mktemp -d` (§ Staging), `df -Pk`, `wc -c`, the checksum |
+| `ChecksumTool`, `ChecksumProgram` | `sha256sum`, `shasum -a 256` or `openssl dgst -sha256 -r`, run by the absolute path the probe found (`env <path> …`), so the identity's `PATH` cannot pick another program |
 
 Every script is one brace group, `{ LC_ALL=C; export LC_ALL … }`: the shell
 reads it whole before running any of it, so a script cut short runs
@@ -480,7 +484,7 @@ Pure, no I/O: the commands apvm runs, and strict parsers for what they print
 | Type | What it is |
 |---|---|
 | `WpCommand` | every command the lifecycle needs, built from typed values only (`Slug`, `StagedZip`): `plugin list --format=json --fields=name,status,version,file,title --skip-update-check --skip-plugins --skip-themes`, `cli version`, `eval` of the constant `snippets::SITE_FACTS`, `option get siteurl` (boot check), `plugin activate`/`deactivate` (`--network`, `--skip-plugins=<slug>`), `plugin uninstall [--skip-delete]` (`reset`: plugin files kept, translations deleted), `plugin delete`, `plugin install <staged zip> [--force]`, `plugin get <slug> --fields=name,requires_plugins`, `eval` of the constant `snippets::REGULAR_PLUGINS`. One slug per process; never `--all`, `--exclude`, `--deactivate`, `--uninstall` or `--activate`. `CommandKind` says which are reads (retried, no lock: plugins skipped), which load plugins (the boot check and mutations) and which change files |
-| `StagedZip` | `<remote_tmp_dir>/apvm.XXXXXXXXXX/package-<n>.zip`, built from the site's `remote_tmp_dir`, the `mktemp` name and the package number |
+| `StagedZip` | re-export of `remote::StagedZip`, the only zip `plugin install` takes |
 | `WpSite` | a site's hermetic `WpCli` base (no arguments); `command()` appends a `WpCommand` |
 | `parse::{plugin_list, regular_plugins, cli_version, site_facts, requires_plugins, boot_check}` | read a `CommandOutput` (exit status, stdout after the nonce, stderr). PHP notices before or after the one-line payload (the PHP 8.5 `Deprecated:` line, shutdown warnings, `PHP Warning:  …`, multi-line messages, PHP and Xdebug stack traces) and byte-order marks are skipped and returned as `Notices`; a non-zero exit, empty output, only notices, an HTML page, any other line, two payloads, truncated or invalid JSON, missing, unknown, duplicate or mistyped fields, and rows whose name does not match their file are refused. Site facts are observations: absolute paths and non-empty URLs without control characters, canonical or not (the `*_realpath` facts are canonical). The boot check passes when `option get siteurl` exits 0 and prints one `http(s)://` line (a plugin can print a page and `exit` with status 0); a different siteurl is a warning. It catches fatals, `die()`, HTML and empty output, not a plugin faking a boot. `Requires Plugins` is read as WordPress reads it |
 | `PluginList`, `PluginRow`, `PluginStatus` | the rows, with unknown statuses kept as `Unknown`; lookups by slug follow WP-CLI's plugin fetcher (file `<slug>.php` or `<slug>`, or folder `<slug>`; names are display only, since WP-CLI renames plugins that share one) and return `Absent`, `Found`, `Ambiguous`, `Shadowed` (WP-CLI hides a regular plugin behind a must-use plugin or drop-in at `<slug>.php` or `<slug>`) or `Unreadable` (a file name that is not valid UTF-8 may match); `regular_plugins` + `find_regular` resolve the last two. Lifecycle commands and `requires_plugins` take a `Resolved` plugin (`PluginList::resolve`: `Found` only), so no command names a slug WP-CLI could take for another plugin, and `--no-load` skips by WP-CLI's own plugin name; rows WP-CLI prints with a `null` name (not valid UTF-8) are counted, never matched |
@@ -569,6 +573,41 @@ action and one `Verify` predicate each, with `guards`), notes and warnings.
 - **Requirements:** `Requires PHP` / `Requires at least` warnings use an
   exact port of PHP 8.4's `version_compare` and WordPress's checks.
 
+## Staging (`ops::staging`, `remote::staging`)
+
+Plan §6.6. `StagingSite::new(&probe, &site)` → `Staging::create` →
+`upload(&PluginPackage)` per package (returns `StagedPackage { zip,
+verification }`) → `remove(self)`, which callers run on every path after
+`create`; a dropped `Staging` leaves its directory to the 24 h sweep.
+
+- **Guard** (before the sweep and `mktemp`, one constant `sh` as the
+  identity, data as positional parameters): refuses another uid than the
+  identity's; walks `remote_tmp_dir` from `/` with `cd -P`: every directory
+  owned by root or the identity and, unless sticky, writable by neither
+  group nor others; every link owned by root or the identity, its target
+  checked the same way. Else exit 73: `StagingFailure::UnsafeTmpDir`
+  (`staging_failed`), nothing created. Mode bits only (`ls -ldn`): ACLs are
+  not seen.
+- **Sweep** (`apvm.*` and crashed sweeps' `apvm-q.*` older than 24 h, by
+  exact name glob): only where the identity cannot rename another account's
+  entry (tmp owned by root, or writable by neither group nor others), else
+  `SweepSkipped`. Each identity-owned match is moved into this sweep's
+  `apvm-q.XXXXXXXXXX` quarantine, checked again there, then `rm -rf`ed;
+  anything else goes back with `mv -T` or stays. Old quarantines are drained
+  from inside (`cd -P`, then `pwd -P` must be `<tmp>/<name>` and `.` the
+  identity's, so a link swapped in is never followed) and `rmdir`ed, never
+  removed whole.
+- **Upload:** `df -Pk`: tmp must hold the zip, the content directory twice
+  its uncompressed size (`insufficient_space`, nothing uploaded); then
+  `UploadScript::tee` into the `StagedZip` (`UPLOAD_TIMEOUT`, 900 s); then
+  `wc -c` and SHA-256 by the probe's absolute tool path must match the local
+  zip (`upload_corrupted`). A tool that fails is `staging_failed`; size
+  only, with a warning, only when the probe found no tool.
+- `staging::inspect` reads a local zip on tokio's blocking pool.
+- **Warnings** (`StagingWarning`, never fatal): `SweepFailed` (the sweep's
+  last stderr line, the `apvm: ` prefix dropped), `SweepSkipped`,
+  `SpaceUnknown`, `NoChecksumTool`, `CleanupFailed`.
+
 ## Errors
 
 `Error::code()` returns a stable `Code`:
@@ -618,6 +657,10 @@ action and one `Verify` predicate each, with `guards`), notes and warnings.
   `already_installed`, `unmanaged_plugin`, `undetermined`,
   `variant_conflict`, `file_mods_disallowed`, `multisite_unsupported`,
   `dependency_cycle`, and `invalid_input` (`--network` on a single site).
+- `insufficient_space`, `upload_corrupted`, `staging_failed`: staging's
+  failures (`Error::Staging` with its `StagingFailure`);
+- `internal_error`: something that should not happen, such as a
+  background task that panicked (`Error::Internal`; replaces a panic).
 
 `Error::problems()` lists the located problems, so a front end can print
 them one per line.
@@ -723,7 +766,12 @@ cargo test -p apvm-sites
   shared-data notes), site gates, ordering and guards,
   dependency cycles and warnings, selections, the plan-again loop over
   pending reads, binding by slug and variant; `version_compare` against a
-  table of PHP 8.4's own answers.
+  table of PHP 8.4's own answers;
+- staging: command goldens, `StagingDir`/`StagedZip` path rules, the space
+  rule, checksum-tool selection, every failure and warning through the fake
+  transport (a failed removal is a warning), and the guard run by this machine's
+  real `sh` with shims for races (links, foreign owners and swaps at each
+  step, vanished entries, an empty dir taking a name).
 
 `tests/ssh_e2e.rs` runs the SSH transport against the E2E harness's real
 sshd (`tests/e2e/sites/`), gated by `APVM_E2E_SITES=1` (`eval "$(
@@ -748,6 +796,12 @@ that change a site restore it, even when they fail. The probe also runs
 hermetically (Unix) through `fake-ssh`, `fake-sudo` and `fake-wp`
 (`tests/support/fake-remote/`) and this machine's real `sh`, `id`, `stat`
 and `readlink`.
+
+`tests/staging_e2e.rs` (same gate; CI runs it): a 20 MB upload matching its
+SHA-256 in a `0700` directory owned by the identity (`ftpuser:www-data` on
+the FTP site), removed after success and failure, the stale sweep in a tmp
+whose name holds `.` and `+`, unsafe tmp dirs refused before `mktemp`, and
+no sweep in an identity-owned tmp others may write.
 
 `tests/inventory.rs` loads the example document of the plan through the
 public API; `tests/targets.rs` resolves targets and settings on it.

@@ -45,6 +45,8 @@
 //! - [`ops`]: lifecycle operations: the pure planner ([`ops::plan::plan`]:
 //!   what to do on each site, in which order, and what is blocked and why,
 //!   as a plan that only applies once bound).
+//! - [`ops::staging`]: uploads plugin zips into a private staging
+//!   directory and verifies them (SHA-256).
 //! - [`ops::runner`]: the same work on many sites, a bounded number at
 //!   once in the caller's task, results in the order asked, reads retried
 //!   on connection failures.

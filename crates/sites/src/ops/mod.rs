@@ -9,6 +9,8 @@
 //! - [`report`]: what an applied plan did (honest outcomes, plan §4.5).
 //! - [`verify`]: the executor's predicates (plan §6.4); `apply` (crate
 //!   private): the executor, behind [`SiteManager::apply`](crate::SiteManager::apply).
+//! - [`staging`]: the run's private staging directory on a site, and the
+//!   verified upload of plugin zips into it (plan §6.6).
 //!
 //! The planner and the predicates are pure: no I/O, no async, no
 //! transport.
@@ -19,6 +21,7 @@ mod order;
 pub mod plan;
 pub mod report;
 pub mod runner;
+pub mod staging;
 mod variants;
 pub mod verify;
 mod version;

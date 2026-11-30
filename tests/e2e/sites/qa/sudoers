@@ -1,0 +1,7 @@
+# APVM QA mirror sudoers (installed as /etc/sudoers.d/apvm-qa; checked by visudo at build).
+# What the QA host adds to Ubuntu's stock /etc/sudoers (plan §3.7), which already holds
+# `%sudo ALL=(ALL:ALL) ALL` and `Defaults env_reset, mail_badpass, secure_path, use_pty`.
+# `sudo -n -l` then lists QA's Defaults and its two rules. Never narrow the root rule: it
+# is what apvm meets.
+Defaults !log_allowed
+ubuntu ALL=(ALL) NOPASSWD:ALL

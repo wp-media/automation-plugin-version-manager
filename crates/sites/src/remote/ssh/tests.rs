@@ -18,7 +18,7 @@ use apvm_process::test_support::{
 
 use super::super::quote::Word;
 use super::super::statement::{Body, Statement};
-use super::super::tests::safe_tempdir;
+use super::super::tests::{safe_tempdir, staged_in};
 use super::*;
 use crate::Code;
 use crate::inventory::{Defaults, Inventory, Server, SshSettings};
@@ -311,8 +311,8 @@ async fn a_client_before_openssh_8_7_gets_no_pinned_session_options() {
 #[tokio::test]
 async fn an_upload_streams_its_payload_through_ssh() {
     let sandbox = Sandbox::new(&[]);
-    let destination = sandbox.text("uploaded.zip");
-    let script = UploadScript::tee(Nonce::random(), &Identity::Login, &destination).unwrap();
+    let (zip, destination) = staged_in(sandbox.dir.path(), 1);
+    let script = UploadScript::tee(Nonce::random(), &Identity::Login, &zip);
     let bytes: Vec<u8> = (0..=255u8).cycle().take(300_000).collect();
     let request = Request::upload(script, Payload::Bytes(Arc::from(bytes.clone())), LONG);
 
