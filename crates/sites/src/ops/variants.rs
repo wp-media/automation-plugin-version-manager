@@ -736,20 +736,26 @@ mod tests {
 
     /// Run [`MARKER_CHECK`] through this machine's `sh` and `grep` for
     /// `needle` in `file`, failing when it takes over 10 s (a check that
-    /// blocks on a FIFO).
+    /// blocks on a FIFO). The check runs in its own process group, killed
+    /// whole on timeout, and holds none of the test's own descriptors, so
+    /// a blocked `grep` can never outlive the test and hang the run.
     ///
     /// # Returns
     ///
     /// Its exit status and stderr.
     #[cfg(unix)]
     fn run_check(needle: &str, file: &std::path::Path) -> (i32, String) {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
         use std::time::{Duration, Instant};
         let script = MARKER_CHECK.trim_matches('\'');
-        let mut child = std::process::Command::new("sh")
+        let mut child = Command::new("sh")
             .args(["-c", script, "sh", needle])
             .arg(file)
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .process_group(0)
             .spawn()
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -758,9 +764,14 @@ mod tests {
                 break status;
             }
             if Instant::now() > deadline {
-                child.kill().unwrap();
+                // The group's id is the child's pid (`process_group(0)`).
+                let group = format!("-{}", child.id());
+                let killed = Command::new("kill").args(["-KILL", "--", &group]).status();
                 child.wait().unwrap();
-                panic!("the check blocked on {}", file.display());
+                panic!(
+                    "the check blocked on {} (group killed: {killed:?})",
+                    file.display()
+                );
             }
             std::thread::sleep(Duration::from_millis(20));
         };
