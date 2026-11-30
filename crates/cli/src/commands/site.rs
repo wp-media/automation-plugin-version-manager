@@ -36,14 +36,15 @@ use std::path::Path;
 
 use super::inventory::field_table::{self, Change, TableField};
 use super::inventory::{
-    Console, Failure, Removal, Terminal, count, load, name_flags, not_found, print_json_failure,
-    quoted_ids, remove_confirmed,
+    Console, Failure, Removal, Terminal, count, load, name_flags, name_target_flags, not_found,
+    print_json_failure, quoted_ids, remove_confirmed,
 };
 use super::remote;
 use super::remote::render::{SiteResult, sites_json, sites_text};
-use super::remote::{LocalFuture, Remote, SshRemote, bounded, host_keys, save_anyway, writable};
+use super::remote::{LocalFuture, Remote, SshRemote, host_keys, save_anyway, writable};
 use apvm_sites::inventory::io;
-use apvm_sites::{EntityKind, Inventory, OwnershipPolicy, Problem, Site, SiteRemoval, Targets};
+use apvm_sites::ops::runner::{MAX_JOBS, fan_out};
+use apvm_sites::{EntityKind, Inventory, OwnershipPolicy, Site, SiteRemoval, Targets};
 use clap::{ArgGroup, Args, Subcommand};
 use fields::{Field, Scope, Setting};
 
@@ -224,9 +225,6 @@ struct TestArgs {
     jobs: NonZeroUsize,
 }
 
-/// The most sites `site test -j` probes at once.
-const MAX_JOBS: usize = 32;
-
 /// Read `-j`: a whole number from 1 to [`MAX_JOBS`].
 ///
 /// # Arguments
@@ -252,58 +250,6 @@ impl TestArgs {
             .with_groups(&self.groups)
             .with_servers(&self.servers)
             .with_all_sites(self.all_sites)
-    }
-
-    /// The library's refusal of the selection, its locations renamed after
-    /// what the user typed (`sites[2]` → `--site`, or `<ID>` for a
-    /// positional id; `all_sites` → `--all-sites`).
-    ///
-    /// # Arguments
-    ///
-    /// * `error` - What `resolve_targets` returned
-    fn refused(&self, error: apvm_sites::Error) -> Failure {
-        let apvm_sites::Error::InvalidInput { subject, problems } = error else {
-            return Failure::Sites(error);
-        };
-        let problems = problems
-            .into_iter()
-            .map(|problem| Problem {
-                location: self.target_flag(&problem.location),
-                message: problem.message,
-            })
-            .collect();
-        Failure::Sites(apvm_sites::Error::InvalidInput { subject, problems })
-    }
-
-    /// The flag behind a selection location.
-    ///
-    /// # Arguments
-    ///
-    /// * `location` - Such as `sites[1]`, `groups[0]` or `all_sites`
-    fn target_flag(&self, location: &str) -> String {
-        let index = |prefix: &str| {
-            location
-                .strip_prefix(prefix)?
-                .strip_prefix('[')?
-                .strip_suffix(']')?
-                .parse::<usize>()
-                .ok()
-        };
-        if let Some(index) = index("sites") {
-            return if index < self.ids.len() {
-                "<ID>"
-            } else {
-                "--site"
-            }
-            .to_string();
-        }
-        let flag = match location {
-            _ if index("groups").is_some() => "--group",
-            _ if index("servers").is_some() => "--server",
-            "all_sites" => "--all-sites",
-            other => return other.to_string(),
-        };
-        flag.to_string()
     }
 }
 
@@ -561,7 +507,7 @@ async fn test(
     let inventory = load(path, console)?;
     let selection = inventory
         .resolve_targets(&args.targets())
-        .map_err(|error| args.refused(error))?;
+        .map_err(|error| name_target_flags(error, args.ids.len()))?;
     if !args.json {
         for warning in &selection.warnings {
             console.warn(&warning.to_string());
@@ -573,7 +519,7 @@ async fn test(
         .iter()
         .map(|site| remote.test_site(site, keys))
         .collect();
-    let checks = bounded(tasks, args.jobs).await;
+    let checks = fan_out(tasks, args.jobs).await;
     let results: Vec<SiteResult<'_>> = selection
         .sites
         .iter()
