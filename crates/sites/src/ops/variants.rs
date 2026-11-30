@@ -1,0 +1,438 @@
+//! Variants and plugin families in a plan (plan §6.9, D19). Free and pro
+//! are independent plugins: nothing is blocked because of a sibling. The
+//! planner only:
+//!
+//! 1. refuses what is impossible: two variants of one slug
+//!    ([`source_check`]);
+//! 2. refuses activating siblings that conflict when active together
+//!    without `--keep-siblings` ([`sibling_conflicts`]), and otherwise
+//!    switches an active sibling off first (the planner's switch steps use
+//!    [`conflicting_siblings`]);
+//! 3. states what the family's own guards will do ([`shared_data_note`],
+//!    [`variant_replaced`]).
+//!
+//! The knowledge comes from [`PluginHints`]; nothing here names a plugin.
+//! Pure: no I/O.
+
+use std::collections::BTreeMap;
+
+use super::model::{PackageSource, PlanNote, PlanWarning, SiteVariant, VariantConflict};
+use crate::hints::{FamilyTraits, PluginHints, ProjectHints};
+use crate::wp::Slug;
+
+/// A family: an apvm project with several slugs and declared traits.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Family<'h> {
+    /// The project.
+    pub(crate) project: &'h ProjectHints,
+    /// How its slugs behave together.
+    pub(crate) traits: FamilyTraits,
+}
+
+impl Family<'_> {
+    /// The family's name (its project's).
+    pub(crate) fn name(&self) -> &str {
+        &self.project.name
+    }
+
+    /// The family's slugs other than `slug`, in hint order.
+    ///
+    /// # Arguments
+    ///
+    /// * `slug` - A member
+    pub(crate) fn siblings_of(&self, slug: &Slug) -> Vec<Slug> {
+        self.project
+            .slugs()
+            .filter(|other| *other != slug.as_str())
+            .filter_map(|other| Slug::new(other).ok())
+            .collect()
+    }
+}
+
+/// The family `slug` belongs to, if its project declares one.
+///
+/// # Arguments
+///
+/// * `hints` - What apvm knows about its plugins
+/// * `slug` - The plugin
+pub(crate) fn family<'h>(hints: &'h PluginHints, slug: &Slug) -> Option<Family<'h>> {
+    let project = hints.project_for_slug(slug.as_str())?;
+    let traits = project.family?;
+    Some(Family { project, traits })
+}
+
+/// The siblings an activation of `slug` would conflict with when active
+/// (none unless its family declares `conflicts_when_active`).
+///
+/// # Arguments
+///
+/// * `hints` - What apvm knows about its plugins
+/// * `slug` - The plugin activated
+pub(crate) fn conflicting_siblings(hints: &PluginHints, slug: &Slug) -> Vec<Slug> {
+    family(hints, slug)
+        .filter(|family| family.traits.conflicts_when_active)
+        .map(|family| family.siblings_of(slug))
+        .unwrap_or_default()
+}
+
+/// The siblings whose data `slug`'s uninstall routine also removes (none
+/// unless its family declares `shared_data`).
+///
+/// # Arguments
+///
+/// * `hints` - What apvm knows about its plugins
+/// * `slug` - The plugin uninstalled or reset
+pub(crate) fn data_siblings(hints: &PluginHints, slug: &Slug) -> Vec<Slug> {
+    family(hints, slug)
+        .filter(|family| family.traits.shared_data)
+        .map(|family| family.siblings_of(slug))
+        .unwrap_or_default()
+}
+
+/// The targets an activation request cannot have together: two or more
+/// members of one family that conflicts when active, activated without
+/// `--keep-siblings` (plan §6.9 "Activate free and pro in one command").
+///
+/// # Arguments
+///
+/// * `hints` - What apvm knows about its plugins
+/// * `targets` - The slugs activated, in request order
+///
+/// # Returns
+///
+/// For each conflicting target's index, the conflict (its family members
+/// among the targets, in request order).
+pub(crate) fn sibling_conflicts(
+    hints: &PluginHints,
+    targets: &[&Slug],
+) -> BTreeMap<usize, VariantConflict> {
+    let mut by_family: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (index, slug) in targets.iter().enumerate() {
+        if let Some(family) = family(hints, slug).filter(|f| f.traits.conflicts_when_active) {
+            by_family
+                .entry(family.project.name.as_str())
+                .or_default()
+                .push(index);
+        }
+    }
+    let mut out = BTreeMap::new();
+    for members in by_family.into_values().filter(|members| members.len() > 1) {
+        let slugs: Vec<Slug> = members
+            .iter()
+            .filter_map(|index| targets.get(*index).map(|slug| (*slug).clone()))
+            .collect();
+        for index in members {
+            out.insert(
+                index,
+                VariantConflict::Siblings {
+                    slugs: slugs.clone(),
+                },
+            );
+        }
+    }
+    out
+}
+
+/// The sources an install keeps, and the conflicts among them.
+#[derive(Debug, Default)]
+pub(crate) struct SourceCheck {
+    /// The sources kept, in order (an exact repeat of an earlier one is
+    /// dropped).
+    pub(crate) kept: Vec<PackageSource>,
+    /// Their slugs, by index.
+    pub(crate) slugs: Vec<Slug>,
+    /// One per dropped repeat.
+    pub(crate) warnings: Vec<PlanWarning>,
+    /// Kept sources that install a slug another kept source installs too.
+    pub(crate) conflicts: BTreeMap<usize, VariantConflict>,
+}
+
+/// Check an install's sources: an exact repeat (the same zip by SHA-256, or
+/// the same build) is dropped with a warning; different sources of one slug
+/// (`--variants pro-de,pro-en`, two zips of one plugin) all conflict
+/// (`variant_conflict`), since only one can end up in the slug's folder.
+///
+/// # Arguments
+///
+/// * `sources` - The sources, in order
+/// * `slugs` - Each source's slug
+pub(crate) fn source_check(sources: Vec<PackageSource>, slugs: Vec<Slug>) -> SourceCheck {
+    let mut check = SourceCheck::default();
+    for (source, slug) in sources.into_iter().zip(slugs) {
+        if check.kept.iter().any(|kept| same_source(kept, &source)) {
+            check.warnings.push(PlanWarning::DuplicateSource { slug });
+            continue;
+        }
+        check.kept.push(source);
+        check.slugs.push(slug);
+    }
+    let mut by_slug: BTreeMap<&Slug, Vec<usize>> = BTreeMap::new();
+    for (index, slug) in check.slugs.iter().enumerate() {
+        by_slug.entry(slug).or_default().push(index);
+    }
+    for members in by_slug.into_values().filter(|m| m.len() > 1) {
+        let variants: Vec<String> = members
+            .iter()
+            .filter_map(|index| check.kept.get(*index))
+            .map(|source| source.variant().unwrap_or("?").to_string())
+            .collect();
+        for index in members {
+            let conflict = VariantConflict::SameSlug {
+                variants: variants.clone(),
+            };
+            check.conflicts.insert(index, conflict);
+        }
+    }
+    check
+}
+
+/// Whether two sources are the same package: zips with one SHA-256, or the
+/// same build.
+///
+/// # Arguments
+///
+/// * `a` - A source
+/// * `b` - Another source
+fn same_source(a: &PackageSource, b: &PackageSource) -> bool {
+    match (a, b) {
+        (PackageSource::Zip(x), PackageSource::Zip(y)) => x.sha256() == y.sha256(),
+        (
+            PackageSource::Build {
+                project: p1,
+                slug: s1,
+                variant: v1,
+            },
+            PackageSource::Build {
+                project: p2,
+                slug: s2,
+                variant: v2,
+            },
+        ) => p1 == p2 && s1 == s2 && v1 == v2,
+        _ => false,
+    }
+}
+
+/// The note for a sibling that shares data with a plugin being uninstalled
+/// or reset: its uninstall guard keeps the data while the sibling stays
+/// active; otherwise the shared data goes.
+///
+/// # Arguments
+///
+/// * `sibling` - The installed sibling
+/// * `stays_active` - Whether it is active and not deactivated in this
+///   batch
+pub(crate) fn shared_data_note(sibling: Slug, stays_active: bool) -> PlanNote {
+    if stays_active {
+        PlanNote::SharedDataKept { sibling }
+    } else {
+        PlanNote::SharedDataRemoved { sibling }
+    }
+}
+
+/// The note for an install that puts one variant where another is (plan
+/// §6.9 "replace pro-de 5.7.6 → pro-en 5.7.7"): when the site's variant is
+/// known to differ from the package's, or is unknown.
+///
+/// # Arguments
+///
+/// * `site` - The variant detected on the site, if the slug has variants
+/// * `site_version` - The installed version
+/// * `package` - The package's variant, if known
+pub(crate) fn variant_replaced(
+    site: Option<&SiteVariant>,
+    site_version: Option<&str>,
+    package: Option<&str>,
+) -> Option<PlanNote> {
+    let (site, package) = (site?, package?);
+    if matches!(site, SiteVariant::Known(name) if name == package) {
+        return None;
+    }
+    Some(PlanNote::VariantReplaced {
+        from: site.clone(),
+        from_version: site_version.map(str::to_string),
+        to: package.to_string(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hints::{PluginHint, VariantHint, VariantMarker};
+
+    /// A slug.
+    fn slug(text: &str) -> Slug {
+        Slug::new(text).unwrap()
+    }
+
+    /// A project with `slugs` and `family` traits.
+    fn project(name: &str, slugs: &[&str], family: Option<FamilyTraits>) -> ProjectHints {
+        ProjectHints {
+            name: name.into(),
+            plugins: slugs
+                .iter()
+                .map(|s| PluginHint {
+                    slug: (*s).into(),
+                    variants: Vec::new(),
+                })
+                .collect(),
+            family,
+        }
+    }
+
+    /// Hints with a conflicting, data-sharing family `bwu` (`free`, `pro`), a
+    /// calm family `calm` (`c1`, `c2`) and a single `solo`.
+    fn hints() -> PluginHints {
+        let both = FamilyTraits {
+            conflicts_when_active: true,
+            shared_data: true,
+        };
+        let calm = FamilyTraits {
+            conflicts_when_active: false,
+            shared_data: false,
+        };
+        PluginHints::new(vec![
+            project("bwu", &["free", "pro"], Some(both)),
+            project("calm", &["c1", "c2"], Some(calm)),
+            project("solo", &["solo"], None),
+        ])
+        .unwrap()
+    }
+
+    /// A build source.
+    fn build(project: &str, slug_text: &str, variant: Option<&str>) -> PackageSource {
+        PackageSource::Build {
+            project: project.into(),
+            slug: slug(slug_text),
+            variant: variant.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn families_come_from_hints_only() {
+        let hints = hints();
+        assert_eq!(family(&hints, &slug("pro")).unwrap().name(), "bwu");
+        assert!(family(&hints, &slug("solo")).is_none(), "no family traits");
+        assert!(family(&hints, &slug("akismet")).is_none(), "unknown slug");
+        assert_eq!(conflicting_siblings(&hints, &slug("pro")), [slug("free")]);
+        assert_eq!(conflicting_siblings(&hints, &slug("free")), [slug("pro")]);
+        assert!(conflicting_siblings(&hints, &slug("c1")).is_empty());
+        assert_eq!(data_siblings(&hints, &slug("free")), [slug("pro")]);
+        assert!(data_siblings(&hints, &slug("c2")).is_empty());
+        assert!(data_siblings(&hints, &slug("solo")).is_empty());
+    }
+
+    #[test]
+    fn variant_markers_do_not_make_a_family() {
+        // One slug with two variants is not a family of siblings.
+        let marked = |name: &str, needle: &str| VariantHint {
+            name: name.into(),
+            marker: Some(VariantMarker {
+                path: "inc/License.php".into(),
+                needle: needle.into(),
+            }),
+        };
+        let hints = PluginHints::new(vec![ProjectHints {
+            name: "one".into(),
+            plugins: vec![PluginHint {
+                slug: "one".into(),
+                variants: vec![marked("de", "x.de"), marked("en", "x.com")],
+            }],
+            family: None,
+        }])
+        .unwrap();
+        assert!(conflicting_siblings(&hints, &slug("one")).is_empty());
+    }
+
+    #[test]
+    fn conflicting_siblings_cannot_be_activated_together() {
+        let hints = hints();
+        let (free, pro, c1, c2, solo) = (
+            slug("free"),
+            slug("pro"),
+            slug("c1"),
+            slug("c2"),
+            slug("solo"),
+        );
+        let conflicts = sibling_conflicts(&hints, &[&solo, &pro, &c1, &free, &c2]);
+        let expected = VariantConflict::Siblings {
+            slugs: vec![pro.clone(), free.clone()],
+        };
+        assert_eq!(
+            conflicts,
+            BTreeMap::from([(1, expected.clone()), (3, expected)])
+        );
+        assert!(sibling_conflicts(&hints, &[&pro]).is_empty());
+        assert!(sibling_conflicts(&hints, &[&c1, &c2]).is_empty());
+    }
+
+    #[test]
+    fn two_sources_of_one_slug_conflict_and_exact_repeats_are_dropped() {
+        let sources = vec![
+            build("bwu", "pro", Some("pro-de")),
+            build("bwu", "free", Some("free")),
+            build("bwu", "pro", Some("pro-en")),
+            build("bwu", "free", Some("free")),
+        ];
+        let slugs = sources.iter().map(|s| s.slug().unwrap()).collect();
+        let check = source_check(sources, slugs);
+        assert_eq!(check.kept.len(), 3);
+        assert_eq!(check.slugs, [slug("pro"), slug("free"), slug("pro")]);
+        assert_eq!(
+            check.warnings,
+            [PlanWarning::DuplicateSource { slug: slug("free") }]
+        );
+        let conflict = VariantConflict::SameSlug {
+            variants: vec!["pro-de".into(), "pro-en".into()],
+        };
+        assert_eq!(
+            check.conflicts,
+            BTreeMap::from([(0, conflict.clone()), (2, conflict)])
+        );
+    }
+
+    #[test]
+    fn sources_of_different_slugs_do_not_conflict() {
+        let sources = vec![
+            build("bwu", "free", Some("free")),
+            build("bwu", "pro", None),
+        ];
+        let slugs = sources.iter().map(|s| s.slug().unwrap()).collect();
+        let check = source_check(sources, slugs);
+        assert_eq!(check.kept.len(), 2);
+        assert!(check.conflicts.is_empty());
+        assert!(check.warnings.is_empty());
+    }
+
+    #[test]
+    fn shared_data_notes_follow_the_sibling_state() {
+        assert_eq!(
+            shared_data_note(slug("free"), true),
+            PlanNote::SharedDataKept {
+                sibling: slug("free")
+            }
+        );
+        assert_eq!(
+            shared_data_note(slug("free"), false),
+            PlanNote::SharedDataRemoved {
+                sibling: slug("free")
+            }
+        );
+    }
+
+    #[test]
+    fn a_replaced_variant_is_noted_only_when_it_changes() {
+        let de = SiteVariant::Known("pro-de".into());
+        assert_eq!(
+            variant_replaced(Some(&de), Some("5.7.6"), Some("pro-en")),
+            Some(PlanNote::VariantReplaced {
+                from: de.clone(),
+                from_version: Some("5.7.6".into()),
+                to: "pro-en".into(),
+            })
+        );
+        assert_eq!(variant_replaced(Some(&de), None, Some("pro-de")), None);
+        assert!(variant_replaced(Some(&SiteVariant::Unknown), None, Some("pro-de")).is_some());
+        assert_eq!(variant_replaced(None, None, Some("pro-de")), None);
+        assert_eq!(variant_replaced(Some(&de), None, None), None);
+    }
+}
