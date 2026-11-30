@@ -14,14 +14,19 @@
 //!    precondition);
 //! 4. the command, then a fresh `plugin list` → [`decide`]: the state
 //!    decides (`done`, with a warning for a non-zero exit or `Error:`
-//!    lines; `failed` for any other state, whatever the exit code); a lost
-//!    connection is re-read too (`done` / `failed` / `unknown`, never
-//!    guessed); a command the session refused (no WordPress user) ran
+//!    lines; `failed` for any other state, whatever the exit code); a
+//!    re-read that fails or cannot tell is `unknown`, never guessed; a
+//!    lost or timed-out command is re-read too (`done` / `unknown`): it
+//!    may still be running on the site (ssh does not stop the remote
+//!    shell), so it is never `failed`, and **no later step of the site
+//!    runs** (their items are `blocked`, `outcome_unknown`; plan §6.1
+//!    item 7); a command the session refused (no WordPress user) ran
 //!    nothing.
 //!
 //! Mutations are never retried (plan §9 rule 5); only reads are.
 //! Decisions ([`decide`], [`boot_verdict`], [`guard_block`],
-//! [`stop_outcome`]) are pure; the [`Executor`] is the I/O around them.
+//! [`stop_outcome`], [`in_flight_command`], [`halted`]) are pure; the
+//! [`Executor`] is the I/O around them.
 //!
 //! **No rollback after a switch** (plan §6.9): a sibling switched off for
 //! an activation that then fails stays off; the item's report names it
@@ -101,6 +106,10 @@ pub(crate) struct Ending {
     pub(crate) message: String,
     /// Where it stopped, when a command was sent.
     pub(crate) failure: Option<StepFailure>,
+    /// The command may still be running on the site: its connection was
+    /// lost or it timed out (killing the local ssh does not stop the
+    /// remote shell), so no further command is sent to the site.
+    pub(crate) in_flight: bool,
 }
 
 impl Ending {
@@ -117,12 +126,91 @@ impl Ending {
             code,
             message,
             failure: None,
+            in_flight: false,
         }
+    }
+}
+
+impl Sent {
+    /// What ran, for people.
+    fn command(&self) -> &str {
+        match self {
+            Self::Ran { command, .. } | Self::Lost { command, .. } => command,
+        }
+    }
+
+    /// Whether the command may still be running on the site.
+    fn in_flight(&self) -> bool {
+        matches!(self, Self::Lost { .. })
+    }
+
+    /// How it ended, as a message's first clause.
+    fn summary(&self) -> String {
+        match self {
+            Self::Ran {
+                command,
+                exit_code,
+                message,
+                ..
+            } => format!(
+                "'{command}' exited {exit_code}{}",
+                message
+                    .as_ref()
+                    .map(|m| format!(" ({m})"))
+                    .unwrap_or_default()
+            ),
+            Self::Lost { error, .. } => {
+                format!("{}; the command may still be running", error.message)
+            }
+        }
+    }
+
+    /// The warnings of a command that reached its state.
+    fn warnings(self) -> Vec<ItemWarning> {
+        match self {
+            Self::Ran {
+                command,
+                exit_code,
+                lines,
+                message,
+            } => complaint(command, exit_code, lines, message),
+            Self::Lost { command, error } => vec![ItemWarning::ConnectionLost {
+                command,
+                code: error.code,
+            }],
+        }
+    }
+
+    /// The step failure of this command at `step`, with what was seen.
+    ///
+    /// # Arguments
+    ///
+    /// * `step` - The step's index
+    /// * `observed` - What the re-read showed
+    fn failure(&self, step: usize, observed: Option<Observed>) -> StepFailure {
+        let (exit_code, stderr) = match self {
+            Self::Ran {
+                exit_code, message, ..
+            } => (Some(*exit_code), message.clone()),
+            Self::Lost { .. } => (None, None),
+        };
+        failure(step, self.command().into(), exit_code, stderr, observed)
     }
 }
 
 /// Decide a mutation's outcome from the command and the re-read (plan
 /// §6.4, §9 rules 1 and 5): the state decides, never the exit code.
+///
+/// - the expected state → done (with a warning for a complaint or a lost
+///   connection);
+/// - another state after a command that ran to its end → `failed`
+///   (`wp_command_failed` for a non-zero exit, else
+///   `verification_failed`);
+/// - another state after a lost or timed-out command → `unknown`
+///   (`outcome_unknown`), in flight: the remote command may still be
+///   running and change the state later;
+/// - a re-read that cannot tell ([`Observed::Undetermined`]) or failed →
+///   `unknown` (`outcome_unknown`), never guessed.
 ///
 /// # Arguments
 ///
@@ -137,89 +225,57 @@ pub(crate) fn decide(
     reread: std::result::Result<Observed, SiteError>,
     expect: &Expect,
 ) -> Verdict {
-    match (sent, reread) {
-        (
-            Sent::Ran {
-                command,
-                exit_code,
-                lines,
-                message,
-            },
-            Ok(observed),
-        ) => {
-            if expect.holds(&observed) {
-                return Verdict::Done(complaint(command, exit_code, lines, message));
-            }
-            let code = if exit_code == 0 {
+    let observed = match reread {
+        Ok(observed) if expect.holds(&observed) => return Verdict::Done(sent.warnings()),
+        Ok(observed) => observed,
+        Err(read) => {
+            let text = format!(
+                "{}, and re-reading the site failed: {}",
+                sent.summary(),
+                read.message
+            );
+            return unknown(step, &sent, text, None);
+        }
+    };
+    let text = format!(
+        "{}; the site shows {observed}, not {expect}",
+        sent.summary()
+    );
+    match &sent {
+        Sent::Ran { exit_code, .. } if !matches!(observed, Observed::Undetermined(_)) => {
+            let code = if *exit_code == 0 {
                 Code::VerificationFailed
             } else {
                 Code::WpCommandFailed
             };
-            let text = format!(
-                "'{command}' exited {exit_code}{}; the site shows {observed}, not {expect}",
-                message
-                    .as_ref()
-                    .map(|m| format!(" ({m})"))
-                    .unwrap_or_default()
-            );
             ended(
                 Outcome::Failed,
                 code,
                 text,
-                failure(step, command, Some(exit_code), message, Some(observed)),
+                sent.failure(step, Some(observed)),
             )
         }
-        (
-            Sent::Ran {
-                command,
-                exit_code,
-                message,
-                ..
-            },
-            Err(read),
-        ) => {
-            let text = format!(
-                "'{command}' exited {exit_code}, and re-reading the site failed: {}",
-                read.message
-            );
-            ended(
-                Outcome::Unknown,
-                Code::OutcomeUnknown,
-                text,
-                failure(step, command, Some(exit_code), message, None),
-            )
-        }
-        (Sent::Lost { command, error }, Ok(observed)) => {
-            if expect.holds(&observed) {
-                return Verdict::Done(vec![ItemWarning::ConnectionLost {
-                    command,
-                    code: error.code,
-                }]);
-            }
-            let text = format!(
-                "{}; re-reading the site shows {observed}, not {expect}",
-                error.message
-            );
-            ended(
-                Outcome::Failed,
-                error.code,
-                text,
-                failure(step, command, None, None, Some(observed)),
-            )
-        }
-        (Sent::Lost { command, error }, Err(read)) => {
-            let text = format!(
-                "{}; re-reading the site failed too: {}",
-                error.message, read.message
-            );
-            ended(
-                Outcome::Unknown,
-                Code::OutcomeUnknown,
-                text,
-                failure(step, command, None, None, None),
-            )
-        }
+        _ => unknown(step, &sent, text, Some(observed)),
     }
+}
+
+/// An `unknown` verdict (`outcome_unknown`), in flight when `sent` was
+/// lost.
+///
+/// # Arguments
+///
+/// * `step` - The step's index
+/// * `sent` - What the command did
+/// * `message` - Why
+/// * `observed` - What the re-read showed, if it read
+fn unknown(step: usize, sent: &Sent, message: String, observed: Option<Observed>) -> Verdict {
+    Verdict::Ended(Box::new(Ending {
+        outcome: Outcome::Unknown,
+        code: Code::OutcomeUnknown,
+        message,
+        failure: Some(sent.failure(step, observed)),
+        in_flight: sent.in_flight(),
+    }))
 }
 
 /// The warning for a command that reached its state but complained: a
@@ -252,7 +308,8 @@ fn complaint(
     }]
 }
 
-/// A [`Verdict::Ended`] with a step failure.
+/// A [`Verdict::Ended`] with a step failure, the command no longer
+/// running.
 ///
 /// # Arguments
 ///
@@ -266,6 +323,7 @@ fn ended(outcome: Outcome, code: Code, message: String, failure: StepFailure) ->
         code,
         message,
         failure: Some(failure),
+        in_flight: false,
     }))
 }
 
@@ -342,12 +400,17 @@ pub(crate) fn boot_verdict(
             format!("WordPress did not finish booting with the plugin active: it {defect}"),
             failure(step, COMMAND.into(), Some(0), None, None),
         ),
-        Err(error) => ended(
-            Outcome::Unknown,
-            Code::OutcomeUnknown,
-            format!("the boot check did not complete: {}", error.message),
-            failure(step, COMMAND.into(), None, None, None),
-        ),
+        // It loads every plugin and may still be running: in flight.
+        Err(error) => Verdict::Ended(Box::new(Ending {
+            outcome: Outcome::Unknown,
+            code: Code::OutcomeUnknown,
+            message: format!(
+                "the boot check did not complete and may still be running: {}",
+                error.message
+            ),
+            failure: Some(failure(step, COMMAND.into(), None, None, None)),
+            in_flight: true,
+        })),
     }
 }
 
@@ -386,6 +449,42 @@ pub(crate) fn guard_block(
             ),
         ))
     })
+}
+
+/// The command a verdict left running on the site, if any (plan §6.1 item
+/// 7: a lost or timed-out command may still run remotely).
+///
+/// # Arguments
+///
+/// * `verdict` - A step's verdict
+pub(crate) fn in_flight_command(verdict: &Verdict) -> Option<String> {
+    match verdict {
+        Verdict::Ended(ending) if ending.in_flight => Some(
+            ending
+                .failure
+                .as_ref()
+                .map_or_else(|| "a command".into(), |f| format!("'{}'", f.command)),
+        ),
+        _ => None,
+    }
+}
+
+/// How an item ends when a command that may still be running on its site
+/// stops every later step: `blocked` (its remaining steps were not
+/// attempted) with `outcome_unknown`.
+///
+/// # Arguments
+///
+/// * `command` - The command still running, as [`in_flight_command`] says
+pub(crate) fn halted(command: &str) -> Ending {
+    Ending::new(
+        Outcome::Blocked,
+        Code::OutcomeUnknown,
+        format!(
+            "not attempted: {command} may still be running on the site (its outcome is \
+             unknown), so no more commands were sent to it"
+        ),
+    )
 }
 
 /// How an item that stops before a step ends: `blocked` when none of its
@@ -513,10 +612,17 @@ impl<'a, 't> Executor<'a, 't> {
         let mut ends: Vec<Option<StepEnd>> = vec![None; self.plan.steps.len()];
         let mut snapshot: Option<Snapshot> = None;
         let mut files_changed = false;
+        // The command that may still be running on the site, once one is.
+        let mut in_flight: Option<String> = None;
         for (index, step) in self.plan.steps.iter().enumerate() {
             let Some(item) = items.get_mut(step.item) else {
                 continue;
             };
+            if item.ending.is_none()
+                && let Some(command) = &in_flight
+            {
+                item.ending = Some(halted(command));
+            }
             if let Some(ending) = &item.ending {
                 ends[index] = Some(StepEnd::NotDone(ending.code));
                 continue;
@@ -532,6 +638,7 @@ impl<'a, 't> Executor<'a, 't> {
                 )
                 .await;
             item.started |= verdict.1;
+            in_flight = in_flight.or_else(|| in_flight_command(&verdict.0));
             ends[index] = Some(Self::record(item, step, verdict.0));
         }
         SiteReport {
