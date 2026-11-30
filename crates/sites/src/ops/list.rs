@@ -286,6 +286,18 @@ pub enum ListWarning {
     },
 }
 
+/// Whether `error` is the marker checks' `probe_failed` (their script's
+/// output could not be split), not the probe's: `apvm site test` runs the
+/// probe only, so it cannot diagnose this one; the run log can.
+///
+/// # Arguments
+///
+/// * `error` - A site's failure
+pub fn is_marker_failure(error: &Error) -> bool {
+    matches!(error, Error::Probe(failure)
+        if matches!(**failure, ProbeFailure::Unreadable { step: MARKER_STEP, .. }))
+}
+
 /// `: <first line>` of skipped lines, or nothing.
 ///
 /// # Arguments

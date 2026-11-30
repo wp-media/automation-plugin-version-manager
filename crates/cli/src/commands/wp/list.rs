@@ -16,7 +16,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use apvm_sites::ops::list::{ListFilter, SiteListing, list};
+use apvm_sites::ops::list::{ListFilter, SiteListing, is_marker_failure, list};
 use apvm_sites::ops::model::SiteVariant;
 use apvm_sites::ops::runner::SiteRun;
 use apvm_sites::remote::{HostKeyPolicy, Transport};
@@ -353,7 +353,7 @@ pub fn list_text(results: &[SiteResult<'_>], filtered: bool, log: Option<&Path>)
                 error.code(),
                 printable(&error.to_string()),
             ));
-            if let Some(diagnosis) = diagnosis(result.id, error.code(), log) {
+            if let Some(diagnosis) = diagnosis(result.id, error, log) {
                 text.push_str(&format!("  diagnose: {diagnosis}\n"));
             }
         }
@@ -362,19 +362,21 @@ pub fn list_text(results: &[SiteResult<'_>], filtered: bool, log: Option<&Path>)
     text
 }
 
-/// Where to look next for a site that failed with `code`: `apvm site test
-/// <id>` when that command reproduces the failure (the connection, sudo,
-/// and the probe's own codes); otherwise the run log, which has every
-/// command's output (none without a log). Remedies are not used: they name
-/// flags `wp list` lacks (`--trust-new-host-key`).
+/// Where to look next for a site that failed with `error`: `apvm site
+/// test <id>` when that command reproduces the failure (the connection,
+/// sudo, and the probe's own codes; not the marker checks'
+/// `probe_failed`, [`is_marker_failure`], which it never runs); otherwise
+/// the run log, which has every command's output (none without a log).
+/// Remedies are not used: they name flags `wp list` lacks
+/// (`--trust-new-host-key`).
 ///
 /// # Arguments
 ///
 /// * `id` - The site id
-/// * `code` - Its failure's code
+/// * `error` - Its failure
 /// * `log` - The run log, if one was written
-fn diagnosis(id: &str, code: Code, log: Option<&Path>) -> Option<String> {
-    if site_test_diagnoses(code) {
+fn diagnosis(id: &str, error: &Error, log: Option<&Path>) -> Option<String> {
+    if site_test_diagnoses(error.code()) && !is_marker_failure(error) {
         return Some(format!("apvm site test {id}"));
     }
     log.map(|log| format!("see the run log {}", printable(&log.display().to_string())))
