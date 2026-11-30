@@ -153,10 +153,12 @@ pub use limits::ServerLimits;
 #[cfg(unix)]
 pub(crate) use mux::ancestor_rule as shared_dir_rule;
 pub use mux::{CONTROL_PERSIST_SECS, Multiplexing, NoMultiplexing};
+pub(crate) use quote::Word;
 pub use quote::quote;
 pub use script::{FileMode, Nonce, Script, UploadScript, WpCli};
 pub use ssh::{HostKeyPolicy, SshOptions, SshTransport};
 pub use staging::{ChecksumProgram, ChecksumTool, StagedZip, StagingDir};
+pub(crate) use statement::Statement;
 pub use transport::{BoxFuture, Delivery, Execution, Exit, Payload, Request, Transport};
 
 use crate::error::Error;
