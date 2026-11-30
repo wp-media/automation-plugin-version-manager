@@ -403,6 +403,7 @@ fn sites_carry_their_plain_values_and_server() {
     let mut site = inventory.site("blog").unwrap().clone();
     site.url = Some("https://blog.example.com".into());
     site.command_timeout_secs = Some(600);
+    site.wp_user = Some(WpUser::Named("admin".into()));
     site.name = Some("Blog".into());
     inventory.update_site(site).unwrap();
 
@@ -411,11 +412,22 @@ fn sites_carry_their_plain_values_and_server() {
     assert_eq!(blog.path, "/var/www/blog");
     assert_eq!(blog.url.as_deref(), Some("https://blog.example.com"));
     assert_eq!(blog.command_timeout_secs, Some(600));
+    assert_eq!(blog.wp_user, Some(WpUser::Named("admin".into())));
     assert_eq!(blog.server, inventory.resolve_server("eu-1").unwrap());
     assert_eq!(blog.server.host, "eu.example.com");
 
     let shop = inventory.resolve_site("shop").unwrap();
     assert_eq!((shop.url, shop.command_timeout_secs), (None, None));
+    assert_eq!(shop.wp_user, None);
+
+    // `false` (no user, on purpose) is carried as such, not as unset.
+    let mut site = inventory.site("shop").unwrap().clone();
+    site.wp_user = Some(WpUser::None);
+    inventory.update_site(site).unwrap();
+    let shop = inventory.resolve_site("shop").unwrap();
+    assert_eq!(shop.wp_user, Some(WpUser::None));
+    let json = serde_json::to_value(&shop).unwrap();
+    assert_eq!(json.get("wp_user"), Some(&serde_json::Value::Bool(false)));
 }
 
 #[test]
@@ -491,6 +503,9 @@ fn source_and_settings_serialize_for_front_ends() {
         serde_json::json!({"value": 15, "source": "built-in"})
     );
     assert_eq!(json["wp_cli"]["value"], serde_json::json!(["wp"]));
+    // Unset is written as `null` (like `url`), never omitted.
+    assert_eq!(json.get("wp_user"), Some(&serde_json::Value::Null));
+    assert_eq!(json.get("url"), Some(&serde_json::Value::Null));
 }
 
 #[test]

@@ -325,7 +325,8 @@ or a read-only inventory fails before asking.
 
 `list` and `show` accept `--json` (stdout, `"schema": 1`); records appear as
 the inventory stores them (unset fields omitted; `wp_cli` as its token list,
-`run_as`/`owner`/`ownership` as written).
+`run_as`/`owner`/`ownership` as written; `wp_user` as `false` (no WordPress
+user) or the login, email or ID string).
 
 ```text
 apvm site list --json      → {"schema": 1, "sites": [{"id", "server", "path", …, "groups": ["qa", …]}]}
@@ -335,7 +336,8 @@ apvm site show <ID> --json → {"schema": 1, "site": {…, "groups": […]},
                                             "wp_cli": {"value": ["wp"], "source": "built-in"},
                                             "run_as", "owner", "ownership", "plugins_dir",
                                             "allow_root", "remote_tmp_dir": {value, source},
-                                            "command_timeout_secs": 600 | null}}
+                                            "command_timeout_secs": 600 | null,
+                                            "wp_user": false | "<login>" | null}}
 ```
 
 `source` is `site` or `built-in` for the site's settings (`server`,

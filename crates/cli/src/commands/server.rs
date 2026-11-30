@@ -39,9 +39,10 @@ use super::inventory::{
 use super::remote;
 use super::remote::render::{ServerResult, servers_json, servers_text};
 use super::remote::{
-    DEFAULT_JOBS, LocalFuture, Remote, SshRemote, bounded, host_keys, save_anyway, writable,
+    DEFAULT_JOBS, LocalFuture, Remote, SshRemote, host_keys, save_anyway, writable,
 };
 use apvm_sites::inventory::io;
+use apvm_sites::ops::runner::fan_out;
 use apvm_sites::{Defaults, EntityKind, Inventory, Server, ServerRemoval};
 use clap::{ArgGroup, Args, Subcommand};
 use fields::{Field, Record, Scope, Setting};
@@ -594,7 +595,7 @@ async fn test(
         .map(|server| remote.test_server(server, keys))
         .collect();
     let jobs = NonZeroUsize::new(DEFAULT_JOBS).unwrap_or(NonZeroUsize::MIN);
-    let checks = bounded(tasks, jobs).await;
+    let checks = fan_out(tasks, jobs).await;
     let results: Vec<ServerResult<'_>> = servers
         .iter()
         .zip(&checks)

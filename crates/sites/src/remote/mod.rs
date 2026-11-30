@@ -150,6 +150,8 @@ pub use identity::{
     RootCommand, RootRole, SudoRefusal, SudoRefusalKind, SwitchTools, plan_identity,
 };
 pub use limits::ServerLimits;
+#[cfg(unix)]
+pub(crate) use mux::ancestor_rule as shared_dir_rule;
 pub use mux::{CONTROL_PERSIST_SECS, Multiplexing, NoMultiplexing};
 pub use quote::quote;
 pub use script::{FileMode, Nonce, Script, UploadScript, WpCli};
