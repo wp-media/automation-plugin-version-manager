@@ -31,6 +31,15 @@ fn df(available: u64) -> FakeStep {
     ))
 }
 
+/// `tool` at `/usr/bin/<name>`.
+///
+/// # Arguments
+///
+/// * `tool` - The checksum tool
+fn program(tool: ChecksumTool) -> ChecksumProgram {
+    ChecksumProgram::from_found(&format!("/usr/bin/{}", tool.name())).unwrap()
+}
+
 /// The site `www-data` (uid 33) stages on, in `/tmp`, with `sha256sum`.
 fn staging_site() -> StagingSite {
     StagingSite {
@@ -38,7 +47,7 @@ fn staging_site() -> StagingSite {
         uid: 33,
         tmp_dir: "/tmp".into(),
         content_dir: Some(CONTENT.into()),
-        checksum: Some(ChecksumTool::Sha256sum),
+        checksum: Some(program(ChecksumTool::Sha256sum)),
         timeout: Duration::from_secs(30),
         upload_timeout: Duration::from_secs(60),
     }
@@ -145,7 +154,11 @@ async fn sites_are_read_from_their_probe() {
     assert_eq!(staging.uid, 33);
     assert_eq!(staging.tmp_dir(), "/tmp");
     assert_eq!(staging.content_dir(), Some(CONTENT));
-    assert_eq!(staging.checksum(), Some(ChecksumTool::Sha256sum));
+    assert_eq!(staging.checksum(), Some(&program(ChecksumTool::Sha256sum)));
+    assert_eq!(
+        staging.checksum().map(ChecksumProgram::path),
+        Some("/usr/bin/sha256sum")
+    );
     assert_eq!(staging.timeout, probe::DEFAULT_TIMEOUT);
     assert_eq!(staging.upload_timeout, UPLOAD_TIMEOUT);
     let custom = staging.with_timeouts(Duration::from_secs(1), Duration::from_secs(2));
@@ -189,7 +202,25 @@ async fn a_probe_without_a_usable_checksum_tool_or_content_dir_stages_without_th
     );
     probe.host.checksum = Some("/usr/bin/openssl".into());
     let staging = StagingSite::new(&probe, &resolved).unwrap();
-    assert_eq!(staging.checksum(), Some(ChecksumTool::Openssl));
+    assert_eq!(staging.checksum(), Some(&program(ChecksumTool::Openssl)));
+}
+
+#[tokio::test]
+async fn a_checksum_tool_without_an_absolute_path_is_staging_failed() {
+    let fake = FakeTransport::new(happy(&Host::deploy()));
+    let resolved = site(|_| {});
+    let mut probe = probe::probe(&fake, &resolved).await.unwrap();
+    // What a shell may print for a built-in: apvm does not guess which
+    // program the identity's PATH would find.
+    for found in ["sha256sum", "/usr/bin/../bin/sha256sum", "/opt/a=b/shasum"] {
+        probe.host.checksum = Some(found.into());
+        let error = StagingSite::new(&probe, &resolved).unwrap_err();
+        assert_eq!(error.code(), Code::StagingFailed, "{found}");
+        assert_eq!(
+            error.to_string(),
+            format!("the server's checksum tool '{found}' is not an absolute path apvm can run")
+        );
+    }
 }
 
 #[tokio::test]
@@ -199,24 +230,40 @@ async fn create_sweeps_then_makes_the_directory_as_the_identity() {
     assert_eq!(staging.dir().path(), DIR);
     assert_eq!(staging.warnings(), []);
     let text = script_text(&fake.calls()[0]);
-    let sudo = "sudo -n -u 'www-data' -g 'www-data' --";
-    assert!(
-        text.contains(&format!(
-            "{sudo} find '/tmp/' -mindepth 1 -maxdepth 1 -type d -name 'apvm.[A-Za-z0-9]"
-        )),
-        "{text}"
-    );
-    assert!(
-        text.contains("-uid '33' -mmin +1440 -exec rm -rf -- '{}' + </dev/null; printf"),
-        "{text}"
-    );
-    assert!(
-        text.contains(&format!(
-            "{sudo} mktemp -d '/tmp/apvm.XXXXXXXXXX' </dev/null"
-        )),
-        "{text}"
-    );
+    // Both behind the temporary directory's check, run by the identity
+    // with its uid; the sweep first.
+    let guard = "sudo -n -u 'www-data' -g 'www-data' -- env -u BASH_ENV -u ENV -u CDPATH sh -c '";
+    assert_eq!(text.matches(guard).count(), 2, "{text}");
+    let sweep = text.find("sh '33' '/tmp' sweep </dev/null; printf");
+    let made = text.find("sh '33' '/tmp' mktemp </dev/null; printf");
+    assert!(sweep.is_some() && sweep < made, "{text}");
     assert_eq!(fake.remaining(), 0);
+}
+
+#[tokio::test]
+async fn an_unsafe_tmp_dir_is_refused_before_mktemp() {
+    let refused = |line: &str| FakeStep::status(73, "", line);
+    let made = refused("apvm: others can write /tmp/x, which is not sticky\n");
+    let sweep = refused("apvm: others can write /tmp/x, which is not sticky\n");
+    let fake = FakeTransport::new([created(sweep, made)]);
+    let error = Staging::create(&fake, staging_site()).await.unwrap_err();
+    assert_eq!(error.code(), Code::StagingFailed);
+    assert_eq!(
+        error.to_string(),
+        "refusing to stage in '/tmp': others can write /tmp/x, which is not sticky; \
+         it must be owned by root or the site's identity, and writable by other \
+         accounts only when sticky (as /tmp is)"
+    );
+    // Another status of the check (a directory it cannot enter) is a
+    // failed create.
+    let made = FakeStep::status(70, "", "sh: cd: ./x: No such file or directory\n");
+    let fake = FakeTransport::new([created(FakeStep::ok(""), made)]);
+    let error = Staging::create(&fake, staging_site()).await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "cannot create a staging directory in '/tmp': exit status 70: \
+         sh: cd: ./x: No such file or directory"
+    );
 }
 
 #[tokio::test]
@@ -341,7 +388,7 @@ async fn uploads_are_checked_streamed_and_verified_in_numbered_files() {
     );
     assert!(
         verify.contains(&format!(
-            "{sudo} sha256sum -- '{DIR}/package-1.zip' </dev/null"
+            "{sudo} env '/usr/bin/sha256sum' -- '{DIR}/package-1.zip' </dev/null"
         )),
         "{verify}"
     );
@@ -484,7 +531,7 @@ async fn verified(
     replies.insert(0, made_ok());
     let fake = FakeTransport::new(replies);
     let site = StagingSite {
-        checksum: tool,
+        checksum: tool.map(program),
         ..staging_site()
     };
     let mut staging = Staging::create(&fake, site).await.unwrap();
@@ -493,6 +540,11 @@ async fn verified(
         let tools = ["sha256sum", "shasum", "openssl"];
         let has_digest = tools.iter().any(|tool| script.text().contains(tool));
         assert_eq!(has_digest, tool.is_some(), "{}", script.text());
+        // By its absolute path, never by the identity's PATH.
+        if let Some(tool) = tool {
+            let by_path = format!("-- env '/usr/bin/{}' ", tool.name());
+            assert!(script.text().contains(&by_path), "{}", script.text());
+        }
     }
     (result, staging.warnings().to_vec())
 }
@@ -546,23 +598,6 @@ async fn without_a_checksum_tool_the_size_alone_is_compared_with_a_warning() {
         verified(None, |size, _| vec![FakeStep::ok(format!("{size} x\n"))]).await;
     assert_eq!(result.unwrap().verification, Verification::SizeOnly);
     assert_eq!(warnings, [StagingWarning::NoChecksumTool]);
-    // The identity cannot find the tool the login user found.
-    let (result, warnings) = verified(Some(ChecksumTool::Shasum), |size, _| {
-        vec![
-            FakeStep::ok(format!("{size} x\n")),
-            FakeStep::status(127, "", "sh: shasum: not found\n"),
-        ]
-    })
-    .await;
-    assert_eq!(result.unwrap().verification, Verification::SizeOnly);
-    assert_eq!(
-        warnings,
-        [StagingWarning::ChecksumToolMissing { tool: "shasum" }]
-    );
-    assert_eq!(
-        warnings[0].to_string(),
-        "the site's identity cannot run shasum: uploads are checked by size only"
-    );
     // Without a tool, a different size is still caught.
     let (result, _) = verified(None, |size, _| {
         vec![FakeStep::ok(format!("{} x\n", size + 1))]
@@ -573,6 +608,45 @@ async fn without_a_checksum_tool_the_size_alone_is_compared_with_a_warning() {
 
 /// A verification step's answers, given the local zip's size and SHA-256.
 type VerifySteps = fn(u64, &str) -> Vec<FakeStep>;
+
+#[tokio::test]
+async fn a_checksum_tool_that_does_not_run_fails_closed() {
+    // As the real servers answer (harness, Debian): `env` for a missing
+    // program (127), sudo for a command it cannot find (1, never 127).
+    let cases: [(VerifySteps, &str); 2] = [
+        (
+            |size, _| {
+                vec![
+                    FakeStep::ok(format!("{size} x\n")),
+                    FakeStep::status(
+                        127,
+                        "",
+                        "env: '/usr/bin/shasum': No such file or directory\n",
+                    ),
+                ]
+            },
+            "'shasum' of '/tmp/apvm.Ab3dE6gH9k/package-1.zip' failed: exit status 127: \
+             env: '/usr/bin/shasum': No such file or directory",
+        ),
+        (
+            |size, _| {
+                vec![
+                    FakeStep::ok(format!("{size} x\n")),
+                    FakeStep::status(1, "", "sudo: env: command not found\n"),
+                ]
+            },
+            "'shasum' of '/tmp/apvm.Ab3dE6gH9k/package-1.zip' failed: exit status 1: \
+             sudo: env: command not found",
+        ),
+    ];
+    for (steps, message) in cases {
+        let (result, warnings) = verified(Some(ChecksumTool::Shasum), steps).await;
+        let error = result.unwrap_err();
+        assert_eq!(error.code(), Code::StagingFailed, "{error}");
+        assert_eq!(error.to_string(), message);
+        assert_eq!(warnings, []);
+    }
+}
 
 #[tokio::test]
 async fn failed_or_unreadable_verification_is_staging_failed() {
@@ -737,6 +811,22 @@ async fn failure_codes_follow_the_plan() {
     assert_eq!(
         error.to_string(),
         "'mktemp -d' printed 'a\\'\\u{7}', not a staging directory in '/tmp'"
+    );
+}
+
+#[tokio::test]
+async fn unexpected_mktemp_output_is_cut_in_messages() {
+    // Megabytes of output end as a 120-character excerpt.
+    let printed = "x".repeat(4 << 20);
+    let fake = FakeTransport::new([created(FakeStep::ok(""), FakeStep::ok(printed))]);
+    let error = Staging::create(&fake, staging_site()).await.unwrap_err();
+    assert_eq!(error.code(), Code::StagingFailed);
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "'mktemp -d' printed '{}', not a staging directory in '/tmp'",
+            "x".repeat(120)
+        )
     );
 }
 

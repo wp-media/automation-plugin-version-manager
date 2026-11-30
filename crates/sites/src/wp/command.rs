@@ -468,8 +468,9 @@ impl WpSite {
     /// # Errors
     ///
     /// [`Error::InvalidInput`](crate::Error::InvalidInput) if
-    /// [`WpCli::arg`] refused an argument. That cannot happen for the commands of this module (a test runs every
-    /// one through it); the error is returned rather than assumed away.
+    /// [`WpCli::arg`] refused an argument. That cannot happen for the
+    /// commands of this module (a test runs every one through it); the
+    /// error is returned rather than assumed away.
     pub fn command(&self, command: &WpCommand) -> Result<WpCli> {
         self.wp_cli().args(command.args())
     }

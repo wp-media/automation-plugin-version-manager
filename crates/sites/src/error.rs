@@ -116,8 +116,9 @@ pub enum Code {
     /// the local zip's (`upload_corrupted`).
     UploadCorrupted,
     /// A staging command failed (creating the staging directory, writing
-    /// or reading the uploaded package), or printed what apvm cannot read
-    /// with certainty (`staging_failed`).
+    /// or reading the uploaded package), printed what apvm cannot read
+    /// with certainty, or the site's temporary directory is one another
+    /// account could change (`staging_failed`).
     StagingFailed,
     /// Something that should not happen did, such as a background task
     /// that panicked; it replaces a panic (`internal_error`).
