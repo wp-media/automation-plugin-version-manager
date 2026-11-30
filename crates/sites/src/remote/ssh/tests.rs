@@ -30,6 +30,11 @@ use crate::remote::{
 /// A timeout no test reaches unless something hangs.
 const LONG: Duration = Duration::from_secs(60);
 
+/// A call timeout that must fire only after the script started: ssh and
+/// `sh -s` start well within it even on a busy machine (a 3 s one did not
+/// at a load of 30 on 12 cores), and the script outlives it.
+const AFTER_START: Duration = Duration::from_secs(10);
+
 /// The committed fake ssh client, as an absolute canonical path.
 fn fake_ssh() -> PathBuf {
     let path =
@@ -1283,8 +1288,7 @@ async fn the_master_is_left_alone_after_a_started_call_or_without_sharing() {
     let ssh = logged_shared(&sandbox, &short.path().join("mux"), 4);
     set_directives(&sandbox, false);
     let _master = live_master(&ssh).await;
-    // Long enough for the nonce to come back on a slow machine.
-    let request = Request::script(framed("sleep 30"), Duration::from_secs(3));
+    let request = Request::script(framed("sleep 3600"), AFTER_START);
     let done = ssh.execute(&request).await.unwrap();
     assert_eq!(done.exit(), Exit::TimedOut);
     assert!(done.script_started());
@@ -1308,20 +1312,24 @@ async fn a_timed_out_or_dropped_call_frees_its_slot() {
     let slow = Request::script(framed("sleep 30"), Duration::from_millis(300));
     assert_eq!(ssh.execute(&slow).await.unwrap().exit(), Exit::TimedOut);
     let quick = Request::script(framed("echo ok"), LONG);
-    let next = tokio::time::timeout(Duration::from_secs(20), ssh.execute(&quick));
+    let next = tokio::time::timeout(LONG, ssh.execute(&quick));
     assert_eq!(next.await.unwrap().unwrap().payload(), Ok(&b"ok\n"[..]));
-    // Dropped while it runs.
+    // Dropped once its script runs (it says so), holding the only slot.
+    let started = sandbox.path("started");
     let running = {
         let ssh = Arc::clone(&ssh);
+        let code = format!("echo started >> '{}'; sleep 3600", started.display());
         tokio::spawn(async move {
-            let slow = Request::script(framed("sleep 30"), LONG);
+            let slow = Request::script(framed(&code), LONG);
             ssh.execute(&slow).await
         })
     };
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::task::spawn_blocking(move || wait_for_lines(&started, 1))
+        .await
+        .unwrap();
     running.abort();
     assert!(running.await.unwrap_err().is_cancelled());
-    let next = tokio::time::timeout(Duration::from_secs(20), ssh.execute(&quick));
+    let next = tokio::time::timeout(LONG, ssh.execute(&quick));
     assert_eq!(next.await.unwrap().unwrap().payload(), Ok(&b"ok\n"[..]));
 }
 
@@ -1416,12 +1424,17 @@ async fn calls_waiting_on_an_unreachable_server_share_its_failure() {
     let short = short_dir();
     let ssh = Arc::new(logged_shared(&sandbox, &short.path().join("mux"), 4));
     let log = sandbox.text("log");
-    // Each connection takes 2 s to fail, as one to a server that drops
+    // Each connection takes `STALL` to fail, as one to a server that drops
     // packets does until its connect timeout.
-    write_private(
-        &sandbox.path("ssh_config"),
-        format!("#fake-ssh: log {log}\n#fake-ssh: stall 2\n#fake-ssh: fail refused\n"),
-    );
+    const STALL: Duration = Duration::from_secs(3);
+    let refused = format!("#fake-ssh: log {log}\n#fake-ssh: fail refused\n");
+    let stall = format!("#fake-ssh: stall {}\n", STALL.as_secs());
+    write_private(&sandbox.path("ssh_config"), format!("{stall}{refused}"));
+    // `ssh -G` resolved first, so the calls reach the gate together.
+    assert!(matches!(
+        ssh.multiplexing().await.unwrap(),
+        Multiplexing::On { .. }
+    ));
     let started = std::time::Instant::now();
     let results = concurrently(&ssh, 4, LONG).await;
     let took = started.elapsed();
@@ -1434,12 +1447,14 @@ async fn calls_waiting_on_an_unreachable_server_share_its_failure() {
         );
     }
     // One starter met it (two, on a machine so slow that a call arrived
-    // after the first had failed); one after another, four take 8 s.
+    // after the first had failed), and nothing else connected; one after
+    // another, four would take 4 × `STALL`.
     let log = sandbox.read("log");
     let starters = logged_commands(&log).len();
     assert!((1..=2).contains(&starters), "{log}");
-    assert!(took < Duration::from_millis(7500), "{took:?}");
-    // A later call tries again (the server may be back).
+    assert!(took < STALL * 3, "{took:?}");
+    // A later call tries again (the server may be back; now it fails at once).
+    write_private(&sandbox.path("ssh_config"), refused);
     let again = ssh
         .execute(&Request::script(framed("echo ok"), LONG))
         .await
@@ -1587,14 +1602,13 @@ async fn a_master_an_old_client_hangs_on_is_bypassed_and_its_socket_removed() {
     };
     let socket = fake_socket(&control_path);
     let _stuck = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-    let started = std::time::Instant::now();
     let done = ssh
         .execute(&Request::script(framed("echo ok"), LONG))
         .await
         .unwrap();
+    // Nothing said hello (3 s): the call ran away from the socket. One that
+    // met the master would hang past its timeout, printing nothing.
     assert_eq!(done.payload(), Ok(&b"ok\n"[..]));
-    // Nothing said hello (3 s): the call ran away from the socket.
-    assert!(started.elapsed() < Duration::from_secs(15));
     assert!(!socket.exists());
     let log = sandbox.read("log");
     assert_eq!(logged_commands(&log), ["sh -s"], "{log}");
@@ -1610,20 +1624,26 @@ async fn a_master_an_old_client_hangs_on_is_bypassed_and_its_socket_removed() {
 async fn a_starter_that_lost_the_race_is_stopped_and_the_winners_master_used() {
     let sandbox = Sandbox::new(&[]);
     let short = short_dir();
-    let ssh = logged_shared(&sandbox, &short.path().join("mux"), 4);
     let log = sandbox.text("log");
     write_private(
         &sandbox.path("ssh_config"),
         format!("#fake-ssh: log {log}\n#fake-ssh: race yes\n"),
     );
-    let started = std::time::Instant::now();
-    let done = ssh
-        .execute(&Request::script(framed("echo ok"), LONG))
+    // The losing starter waits until killed: unstopped, it would run until
+    // the starter's timeout (connect timeout + 15 s), far past `LONG`.
+    let settings = SshSettings {
+        connect_timeout_secs: Some(3600),
+        ..sandbox.settings()
+    };
+    let ssh = transport_with(&sandbox, settings, |o| {
+        o.with_control_dir(short.path().join("mux"))
+    });
+    let call = Request::script(framed("echo ok"), LONG);
+    let done = tokio::time::timeout(LONG, ssh.execute(&call))
         .await
+        .expect("the losing starter was not stopped")
         .unwrap();
     assert_eq!(done.payload(), Ok(&b"ok\n"[..]));
-    // Not the 30 s the losing starter would wait as a plain `ssh -N`.
-    assert!(started.elapsed() < Duration::from_secs(15));
     let log = sandbox.read("log");
     assert!(logged_controls(&log).is_empty(), "{log}");
     assert_eq!(logged_commands(&log), ["-N", "sh -s"], "{log}");
