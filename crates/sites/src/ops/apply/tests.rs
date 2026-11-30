@@ -939,12 +939,14 @@ async fn a_failed_deactivation_blocks_only_its_family_members_removals() {
         (Outcome::Failed, Some(Code::WpCommandFailed))
     );
     // Pro was deactivated in pass 1; its uninstall routine assumed free
-    // inactive, so it does not run.
+    // inactive, so it does not run: blocked (not attempted) with the
+    // guard's code, although its own deactivation ran.
     let pro = item(&report, "backwpup-pro");
     assert_eq!(
         (pro.outcome, pro.code),
-        (Outcome::Failed, Some(Code::WpCommandFailed))
+        (Outcome::Blocked, Some(Code::WpCommandFailed))
     );
+    assert_eq!(pro.failure, None, "no step of pro failed");
     let message = pro.message.as_deref().unwrap();
     assert!(
         message.contains("'backwpup' was not deactivated"),
