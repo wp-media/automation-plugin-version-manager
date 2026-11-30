@@ -7,7 +7,8 @@
 //! only this identity's old directories of the exact name shape, in a
 //! temporary directory whose name holds `.` and `+`. A temporary directory
 //! another account could change (writable by others without the sticky
-//! bit, or owned by another account) is refused before `mktemp`.
+//! bit, or owned by another account) is refused before `mktemp`; one the
+//! identity owns and others may write is used, but never swept.
 //!
 //! Gated like `probe_e2e.rs`: every test returns at once unless
 //! `APVM_E2E_SITES=1` and the harness address are set, as
@@ -491,5 +492,36 @@ async fn a_tmp_dir_another_account_can_change_is_refused_before_mktemp() {
     let made = staging.dir().path().to_string();
     assert!(made.starts_with(&format!("{open}/apvm.")), "{made}");
     assert_eq!(staging.remove().await, []);
+    assert!(!harness.exists(&made));
+}
+
+#[tokio::test]
+async fn no_sweep_in_a_tmp_dir_the_identity_owns_and_others_may_write() {
+    let Some(harness) = Harness::get() else {
+        return;
+    };
+    let _serial = SERIAL.lock().await;
+    let tmp = "/tmp/apvm-e2e-shared";
+    let _undo = Undo {
+        harness: &harness,
+        command: format!("rm -rf -- '{tmp}'"),
+    };
+    // www-data owns it and everyone may write it (sticky): www-data could
+    // rename other accounts' entries there, so nothing is swept.
+    harness.root(&format!(
+        "install -d -o www-data -g www-data -m 1777 '{tmp}' && \
+         install -d -o www-data -g www-data -m 0700 '{tmp}/apvm.staleOLD01' && \
+         touch -d '2 days ago' '{tmp}/apvm.staleOLD01'"
+    ));
+    let target = Target::new(&harness, "single", Some(tmp));
+    let site = target.staging_site().await;
+    let staging = Staging::create(&target.transport, site).await.unwrap();
+    assert_eq!(
+        staging.warnings(),
+        [StagingWarning::SweepSkipped { dir: tmp.into() }]
+    );
+    assert!(harness.exists(&format!("{tmp}/apvm.staleOLD01")));
+    let made = staging.dir().path().to_string();
+    assert_eq!(staging.remove().await.len(), 1, "the warning is kept");
     assert!(!harness.exists(&made));
 }

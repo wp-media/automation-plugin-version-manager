@@ -53,27 +53,34 @@ const STAGING_RANDOM_CHARS: usize = 10;
 /// others write are not seen (§10).
 ///
 /// Then it runs the action (`$3`): `exec mktemp -d <tmp>/apvm.XXXXXXXXXX`
-/// (a new `0700` directory owned by the identity), or the stale sweep:
-/// `find <tmp>/ -mindepth 1 -maxdepth 1 -type d -name '<prefix + 10 ×
-/// [A-Za-z0-9]>' -mmin +1440` (the trailing `/` makes `find` enter a `tmp`
-/// that is a symbolic link; `-type d` never matches a link; the names have
-/// no whitespace, so the list splits safely), then, for each directory
-/// `ls -ldn` shows owned by exactly the uid (busybox `find` has no `-uid`,
-/// and `-user N` reads a user *named* N first), a quarantine (P8.1
-/// re-audit: a check, then `rm -rf` of the name, could remove what another
-/// account put under that name in between):
+/// (a new `0700` directory owned by the identity), or the stale sweep.
 ///
-/// - `mv` it into a new `0700` dir of the identity's (`mktemp -d`, a
-///   staging name, so a crashed sweep's leftover is swept later). `rename`
-///   moves the entry itself, never a link's target; in a sticky dir it
-///   fails unless the identity owns the entry (or the dir), and a
-///   non-sticky dir only root or the identity may write (the check above).
-/// - Check the moved entry again: no one else can change it inside the
-///   private dir. Only a directory owned by exactly the uid is removed;
-///   anything else (moved in by a race, only possible when the identity
-///   owns the sticky dir) goes back under its name, or stays, with a
-///   message, when that name is taken again.
-/// - `rmdir` the quarantine: it never removes what it did not check.
+/// The sweep runs only where no other account's entry can be renamed by
+/// the identity: `tmp` owned by root (such as a sticky `/tmp`, where
+/// `rename` fails unless the identity owns the entry), or writable by
+/// neither group nor others (only root and the identity can put entries
+/// there). In a `tmp` the identity owns that others may write (sticky),
+/// the identity could rename their entries, so the sweep is skipped (exit
+/// [`SWEEP_SKIPPED`], a warning). Then:
+///
+/// - `find <tmp>/ -mindepth 1 -maxdepth 1 -type d -name '<prefix + 10 ×
+///   [A-Za-z0-9]>' -mmin +1440` (the trailing `/` makes `find` enter a
+///   `tmp` that is a symbolic link; `-type d` never matches a link; the
+///   names have no whitespace, so the list splits safely), and crashed
+///   sweeps' quarantines, `apvm-q.<10 × [A-Za-z0-9]>`, as old.
+/// - Each match `ls -ldn` shows as a directory owned by exactly the uid
+///   (busybox `find` has no `-uid`, and `-user N` reads a user *named* N
+///   first) is `mv`ed into this sweep's quarantine (`mktemp -d
+///   <tmp>/apvm-q.XXXXXXXXXX`, outside the staging glob), checked again
+///   there, where no other account can change it, and only then `rm -rf`ed
+///   (P8.1 re-audit: a check, then `rm -rf` of the name, could remove what
+///   another account put there in between). Anything else goes back with
+///   `mv -T` (never into a directory or through a link at the name; BSD
+///   `mv` has no `-T`, so it stays) or stays, with a message.
+/// - An old quarantine's children go through the same steps (never moved
+///   whole, so quarantines never nest), then it is `rmdir`ed; so is this
+///   sweep's. A quarantine is never removed whole: one that is not empty
+///   stays, with a message.
 ///
 /// An entry that vanished is skipped; another account's is left alone. Any
 /// failure: exit 1 (a warning). Parameters:
@@ -107,6 +114,26 @@ mine() {
     *) return 1 ;;
   esac
   [ "$3" = "$u" ]
+}
+shared() {
+  case $1 in
+    ?????w* | ????????w*) return 0 ;;
+  esac
+  return 1
+}
+reap() {
+  mine "$1" || return 0
+  k=$((k + 1))
+  if ! mv -- "$1" "$q/$k" 2>/dev/null; then
+    ! mine "$1" || { printf "apvm: cannot move %s\n" "$1" >&2; r=1; }
+    return 0
+  fi
+  if mine "$q/$k"; then
+    rm -rf -- "$q/$k" || r=1
+  elif [ -e "$1" ] || [ -h "$1" ] || ! mv -T -- "$q/$k" "$1" 2>/dev/null; then
+    printf "apvm: left %s in %s\n" "$1" "$q" >&2
+    r=1
+  fi
 }
 here() {
   l=$(ls -ldn .) || exit 74
@@ -152,31 +179,38 @@ done
 case $a in
   mktemp) exec mktemp -d "$t/apvm.XXXXXXXXXX" ;;
   sweep)
+    m=$(ls -ldn .) || exit 74
+    set -- $m
+    if [ "$3" != 0 ] && shared "$1"; then
+      printf "apvm: others may write %s, which the identity owns\n" "${p:-/}" >&2
+      exit 65
+    fi
     r=0
     k=0
     l=$(find "$t/" -mindepth 1 -maxdepth 1 -type d -name "apvm.[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9]" -mmin +1440) || r=1
-    [ -n "$l" ] || exit "$r"
-    q=$(mktemp -d "$t/apvm.XXXXXXXXXX") || exit 1
+    o=$(find "$t/" -mindepth 1 -maxdepth 1 -type d -name "apvm-q.[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9]" -mmin +1440) || r=1
+    [ -n "$l$o" ] || exit "$r"
+    q=$(mktemp -d "$t/apvm-q.XXXXXXXXXX") || exit 1
     for d in $l; do
-      mine "$d" || continue
-      k=$((k + 1))
-      if ! mv -- "$d" "$q/$k" 2>/dev/null; then
-        ! mine "$d" || { printf "apvm: cannot move %s\n" "$d" >&2; r=1; }
-        continue
-      fi
-      if mine "$q/$k"; then
-        rm -rf -- "$q/$k" || r=1
-      elif [ -e "$d" ] || [ -h "$d" ] || ! mv -- "$q/$k" "$d"; then
-        printf "apvm: left %s in %s\n" "$d" "$q" >&2
-        r=1
-      fi
+      reap "$d"
     done
-    rmdir -- "$q" || r=1
+    for z in $o; do
+      mine "$z" || continue
+      c=$(find "$z/" -mindepth 1 -maxdepth 1) || { r=1; continue; }
+      for d in $c; do
+        reap "$d"
+      done
+      rmdir -- "$z" 2>/dev/null || { printf "apvm: left %s\n" "$z" >&2; r=1; }
+    done
+    rmdir -- "$q" 2>/dev/null || { printf "apvm: left %s\n" "$q" >&2; r=1; }
     exit "$r" ;;
 esac
 exit 64'"#;
 /// The [`GUARD`]'s exit status when it refused the temporary directory.
 pub(crate) const GUARD_REFUSED: i32 = 73;
+/// The [`GUARD`]'s exit status when it skipped the sweep: the identity
+/// owns the temporary directory and others may write it.
+pub(crate) const SWEEP_SKIPPED: i32 = 65;
 /// Hexadecimal digits of a SHA-256 digest.
 const SHA256_HEX_DIGITS: usize = 64;
 
@@ -871,11 +905,21 @@ mod tests {
         // never a name lookup) are removed, once moved into the sweep's
         // own quarantine; the one `rm -rf` is of the checked, moved entry.
         assert!(GUARD.contains("[ \"$3\" = \"$u\" ]\n}"));
-        assert!(GUARD.contains("q=$(mktemp -d \"$t/apvm.XXXXXXXXXX\") || exit 1"));
-        assert!(GUARD.contains("if ! mv -- \"$d\" \"$q/$k\" 2>/dev/null; then"));
-        assert!(GUARD.contains("if mine \"$q/$k\"; then\n        rm -rf -- \"$q/$k\" || r=1"));
+        // The quarantine is outside the staging glob, and never removed
+        // whole: only `rmdir`.
+        let quarantine = format!("apvm-q.{}", "X".repeat(STAGING_RANDOM_CHARS));
+        assert!(!is_staging_name(&quarantine));
+        assert!(GUARD.contains(&format!("q=$(mktemp -d \"$t/{quarantine}\") || exit 1")));
+        assert!(GUARD.contains(&format!(
+            "-name \"apvm-q.{}\" -mmin +1440)",
+            "[A-Za-z0-9]".repeat(STAGING_RANDOM_CHARS)
+        )));
+        assert!(GUARD.contains("if ! mv -- \"$1\" \"$q/$k\" 2>/dev/null; then"));
+        assert!(GUARD.contains("if mine \"$q/$k\"; then\n    rm -rf -- \"$q/$k\" || r=1"));
+        assert!(GUARD.contains("! mv -T -- \"$q/$k\" \"$1\" 2>/dev/null; then"));
         assert_eq!(GUARD.matches("rm -rf").count(), 1);
-        assert!(GUARD.contains("rmdir -- \"$q\" || r=1"));
+        assert!(GUARD.contains("rmdir -- \"$q\" 2>/dev/null ||"));
+        assert!(GUARD.contains("rmdir -- \"$z\" 2>/dev/null ||"));
         assert!(is_staging_name(&format!(
             "{STAGING_PREFIX}{}",
             "a".repeat(STAGING_RANDOM_CHARS)
@@ -1179,12 +1223,21 @@ mod guard_tests {
         };
         assert_refused(&run(sweep).await, "which is not sticky");
         assert_eq!(names(&tmp).len(), 3, "nothing is swept in an unsafe dir");
-        chmod(&tmp, 0o1777);
+        // The identity's own dir that others may write, even sticky: it
+        // could rename their entries there, so nothing is swept.
+        for mode in [0o1777, 0o1770] {
+            chmod(&tmp, mode);
+            let skipped = run(sweep).await;
+            assert_eq!(skipped.status, SWEEP_SKIPPED, "{mode:o}: {skipped:?}");
+            assert!(skipped.stderr_has("which the identity owns"), "{skipped:?}");
+            assert_eq!(names(&tmp).len(), 3, "{mode:o}");
+        }
+        chmod(&tmp, 0o755);
         let swept = run(sweep).await;
         assert!(swept.success(), "{swept:?}");
         // Only the old directory of the exact name shape goes, and the
-        // quarantine dir is gone (other accounts' dirs: the E2E test and
-        // `the_sweep_removes_only_what_it_checked_after_moving_it`).
+        // quarantine is gone (a root-owned sticky dir and other accounts'
+        // dirs: the E2E test).
         assert_eq!(names(&tmp), ["apvm.NEWNEWNEW1", "apvm.OLDOLD-LD1"]);
     }
 
@@ -1238,6 +1291,68 @@ mod guard_tests {
         )
     }
 
+    /// Whether this machine's `mv` has `-T` (GNU, busybox; not BSD).
+    fn mv_has_t() -> bool {
+        let root = safe_tempdir();
+        let (from, to) = (root.path().join("a"), root.path().join("b"));
+        std::fs::create_dir(&from).unwrap();
+        std::process::Command::new("mv")
+            .arg("-T")
+            .args([&from, &to])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    }
+
+    /// A `mv` that runs `then` (shell text) right after it moved a path
+    /// holding `marker` into a quarantine, or, with `before_back`, right
+    /// before it moves one back out.
+    ///
+    /// # Arguments
+    ///
+    /// * `marker` - Part of the staging dir's name
+    /// * `then` - What to do
+    /// * `before_back` - Act before the move back instead of after the
+    ///   move in
+    fn racing_mv(marker: &str, then: &str, before_back: bool) -> String {
+        if before_back {
+            format!(
+                "mv() {{ case \"$*\" in *apvm-q.*{marker}*) {then} ;; esac; command mv \"$@\"; }}"
+            )
+        } else {
+            format!(
+                "mv() {{ command mv \"$@\" || return; \
+                 case \"$*\" in *{marker}*apvm-q.*) {then} ;; esac; }}"
+            )
+        }
+    }
+
+    /// The quarantines (`apvm-q.*`) in `tmp`.
+    ///
+    /// # Arguments
+    ///
+    /// * `tmp` - The temporary directory
+    fn quarantines(tmp: &Path) -> Vec<String> {
+        names(tmp)
+            .into_iter()
+            .filter(|name| name.starts_with("apvm-q."))
+            .collect()
+    }
+
+    /// Set `path`'s modification time to two days ago.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - A directory
+    fn age(path: &Path) {
+        let two_days_ago = SystemTime::now() - Duration::from_secs(2 * 24 * 3600);
+        std::fs::File::open(path)
+            .unwrap()
+            .set_modified(two_days_ago)
+            .unwrap();
+    }
+
     #[test]
     fn the_sweep_removes_only_what_it_checked_after_moving_it() {
         // Another account's before the move: never moved.
@@ -1245,12 +1360,97 @@ mod guard_tests {
         let out = sweep_with(&tmp, &foreign_ls("*FOREIGN*"));
         assert!(out.status.success(), "{out:?}");
         assert_eq!(names(&tmp), ["apvm.FOREIGN001"]);
-        // Another account's once moved (a race the identity's own sticky
-        // dir allows): it goes back under its name, the quarantine goes.
+        // Another account's once moved: back under its name with `mv -T`
+        // (BSD `mv` has no `-T`: it stays in the quarantine, with a message).
         let (_root, tmp) = with_old(&["apvm.SWAPPED001"]);
-        let out = sweep_with(&tmp, &foreign_ls("*/apvm.*/[0-9]*"));
+        let out = sweep_with(&tmp, &foreign_ls("*/apvm-q.*/[0-9]*"));
+        if mv_has_t() {
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(names(&tmp), ["apvm.SWAPPED001"]);
+        } else {
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            assert_eq!(quarantines(&tmp).len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_name_taken_again_keeps_the_moved_entry_in_the_quarantine() {
+        // Taken by a directory right after the move in.
+        let (_root, tmp) = with_old(&["apvm.SWAPPED001"]);
+        let name = text(&tmp).to_string() + "/apvm.SWAPPED001";
+        let shims = format!(
+            "{}\n{}",
+            foreign_ls("*/apvm-q.*/[0-9]*"),
+            racing_mv("SWAPPED", &format!("mkdir -p '{name}/theirs'"), false)
+        );
+        let out = sweep_with(&tmp, &shims);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(&format!("apvm: left {name} in ")),
+            "{stderr}"
+        );
+        assert_eq!(names(Path::new(&name)), ["theirs"]);
+        let kept = quarantines(&tmp);
+        assert_eq!(kept.len(), 1, "the quarantine stays, never removed whole");
+        assert_eq!(names(&tmp.join(&kept[0])), ["1"]);
+        // Taken by a link right before the move back: `mv -T` never moves
+        // into the link's target (BSD `mv` refuses `-T` itself).
+        let (root, tmp) = with_old(&["apvm.SWAPPED001"]);
+        let victim = root.path().join("victim");
+        std::fs::create_dir(&victim).unwrap();
+        std::fs::write(victim.join("keep"), "x").unwrap();
+        let name = text(&tmp).to_string() + "/apvm.SWAPPED001";
+        let link = format!("ln -s '{}' '{name}'", text(&victim));
+        let shims = format!(
+            "{}\n{}",
+            foreign_ls("*/apvm-q.*/[0-9]*"),
+            racing_mv("", &link, true)
+        );
+        let out = sweep_with(&tmp, &shims);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("apvm: left "), "{stderr}");
+        assert_eq!(names(&victim), ["keep"], "the link's target is untouched");
+        let meta = std::fs::symlink_metadata(&name).unwrap();
+        assert!(meta.file_type().is_symlink());
+        assert_eq!(quarantines(&tmp).len(), 1);
+    }
+
+    #[test]
+    fn old_quarantines_are_emptied_entry_by_entry_never_removed_whole() {
+        let (_root, tmp) = with_old(&[]);
+        let old = tmp.join("apvm-q.OLDQUARAN1");
+        for child in ["1", "2"] {
+            std::fs::create_dir_all(old.join(child).join("x")).unwrap();
+        }
+        age(&old);
+        // A child another account owns stays, and so does its quarantine.
+        let out = sweep_with(&tmp, &foreign_ls("*/apvm-q.OLDQUARAN1/2*"));
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(&format!("apvm: left {}", text(&old))),
+            "{stderr}"
+        );
+        assert_eq!(names(&old), ["2"]);
+        assert_eq!(quarantines(&tmp), ["apvm-q.OLDQUARAN1"], "no new one left");
+        // Once its children are the identity's, it goes; never nested.
+        age(&old);
+        let out = sweep_with(&tmp, "");
         assert!(out.status.success(), "{out:?}");
-        assert_eq!(names(&tmp), ["apvm.SWAPPED001"]);
+        assert!(names(&tmp).is_empty(), "{:?}", names(&tmp));
+    }
+
+    #[test]
+    fn a_quarantine_that_cannot_be_removed_is_a_failure() {
+        let (_root, tmp) = with_old(&["apvm.OURSOURS01"]);
+        let out = sweep_with(&tmp, "rmdir() { return 1; }");
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("apvm: left "), "{stderr}");
+        assert_eq!(quarantines(&tmp).len(), 1);
+        assert!(!names(&tmp).contains(&"apvm.OURSOURS01".to_string()));
     }
 
     #[test]

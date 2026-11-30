@@ -267,6 +267,26 @@ async fn an_unsafe_tmp_dir_is_refused_before_mktemp() {
 }
 
 #[tokio::test]
+async fn a_skipped_sweep_is_its_own_warning() {
+    let sweep = FakeStep::status(
+        65,
+        "",
+        "apvm: others may write /tmp, which the identity owns\n",
+    );
+    let fake = FakeTransport::new([created(sweep, FakeStep::ok(format!("{DIR}\n")))]);
+    let staging = create(&fake).await;
+    assert_eq!(
+        staging.warnings(),
+        [StagingWarning::SweepSkipped { dir: "/tmp".into() }]
+    );
+    assert_eq!(
+        staging.warnings()[0].to_string(),
+        "old staging directories in '/tmp' were not removed: others may write it, \
+         and the site's identity owns it"
+    );
+}
+
+#[tokio::test]
 async fn a_failed_sweep_is_a_warning() {
     let sweep = FakeStep::status(1, "", "find: '/tmp/x': Permission denied\n");
     let fake = FakeTransport::new([created(sweep, FakeStep::ok(format!("{DIR}\n")))]);
