@@ -148,9 +148,9 @@ pub(crate) enum Fault {
         /// How many reads after it fail.
         reads_fail: usize,
     },
-    /// `wp plugin <verb> <slug>` never reaches the shell: the server does
-    /// not run the script (`timeout`: it times out before the script
-    /// starts). Nothing changes.
+    /// `wp plugin <verb> <slug>` answers without the nonce line (the
+    /// server did not run the script as sent; `timeout`: it times out
+    /// before the nonce is seen). Nothing changes.
     NotSent {
         /// The verb.
         verb: &'static str,
@@ -1339,10 +1339,10 @@ async fn a_reset_that_complains_is_failed_since_the_re_read_cannot_confirm_it() 
 }
 
 #[tokio::test]
-async fn a_command_that_never_reached_the_shell_stops_only_its_item() {
+async fn a_command_whose_start_was_not_seen_is_re_read_and_halts_the_site() {
+    // No nonce line (a login shell may have eaten it while the script ran)
+    // or a timeout before it: never proof that nothing ran.
     for timeout in [false, true] {
-        // Not started: blocked; the next item still runs (nothing in
-        // flight).
         let rows = [("akismet", "active"), ("backwpup", "active")];
         let (report, fake, _) = apply_with(deactivate(&["akismet", "backwpup"]), &rows, |s| {
             s.faults.push(Fault::NotSent {
@@ -1352,16 +1352,20 @@ async fn a_command_that_never_reached_the_shell_stops_only_its_item() {
             });
         })
         .await;
-        let code = if timeout {
-            Code::Timeout
-        } else {
-            Code::SshFailed
-        };
-        assert_eq!(result(&report, "akismet"), (Outcome::Blocked, Some(code)));
-        assert_eq!(result(&report, "backwpup"), (Outcome::Done, None));
-        assert_eq!(fake.status("backwpup"), "inactive");
-        // Started (deactivated), then its uninstall not sent: failed.
-        let (report, fake, _) = apply_with(uninstall(&["akismet"]), &rows[..1], |s| {
+        assert_eq!(
+            result(&report, "akismet"),
+            (Outcome::Unknown, Some(Code::OutcomeUnknown)),
+            "timeout: {timeout}"
+        );
+        assert_eq!(
+            result(&report, "backwpup"),
+            (Outcome::Blocked, Some(Code::OutcomeUnknown))
+        );
+        assert!(!fake.ops().contains(&"deactivate backwpup".to_string()));
+        // The re-read ran: the state decides what is known.
+        assert_eq!(fake.ops(), ["list", "deactivate akismet", "list"]);
+        // A started item's uninstall: unknown, and files may have changed.
+        let (report, _, _) = apply_with(uninstall(&["akismet"]), &rows[..1], |s| {
             s.faults.push(Fault::NotSent {
                 verb: "uninstall",
                 slug: "akismet",
@@ -1369,10 +1373,31 @@ async fn a_command_that_never_reached_the_shell_stops_only_its_item() {
             });
         })
         .await;
-        assert_eq!(result(&report, "akismet"), (Outcome::Failed, Some(code)));
-        assert_eq!(fake.status("akismet"), "inactive");
-        assert!(!report.files_changed, "nothing was sent");
+        assert_eq!(
+            result(&report, "akismet"),
+            (Outcome::Unknown, Some(Code::OutcomeUnknown))
+        );
+        assert!(report.files_changed, "it may have run");
     }
+}
+
+#[test]
+fn only_a_session_refusal_proves_nothing_was_sent() {
+    let refused = Error::WpUserMissing {
+        site: "s".into(),
+        command: "plugin activate",
+    };
+    assert!(not_sent(&refused));
+    let unseen = Error::ScriptNotRun {
+        exit: Exit::Status(1),
+        line: None,
+    };
+    assert!(!not_sent(&unseen));
+    let early = Error::Timeout {
+        after: Duration::from_secs(300),
+        started: false,
+    };
+    assert!(!not_sent(&early));
 }
 
 #[tokio::test]
