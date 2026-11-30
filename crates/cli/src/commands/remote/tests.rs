@@ -11,7 +11,7 @@ use apvm_sites::{Error, Inventory, Server, Site};
 
 use super::check::{
     CapabilitySummary, DirSummary, IdentitySummary, Login, Named, SiteSummary, WarningSummary,
-    WordPressSummary, WpCliSummary,
+    WordPressSummary, WpCliSummary, WpUserSummary,
 };
 use super::render::{ServerResult, SiteResult, servers_json, servers_text, sites_json, sites_text};
 use super::*;
@@ -26,6 +26,8 @@ pub(crate) struct FakeRemote {
     server_failures: HashMap<String, Error>,
     /// Failures by site id; any other site is ready.
     site_failures: HashMap<String, Error>,
+    /// Findings by site id; any other ready site reports [`summary`].
+    site_summaries: HashMap<String, SiteSummary>,
     /// Host keys every test reports as recorded.
     recorded: Vec<String>,
     /// What was asked, in order.
@@ -47,6 +49,12 @@ impl FakeRemote {
     /// This remote, with site `id`'s probe failing with `error`.
     pub(crate) fn failing_site(mut self, id: &str, error: Error) -> Self {
         self.site_failures.insert(id.into(), error);
+        self
+    }
+
+    /// This remote, with site `id`'s probe finding `summary`.
+    pub(crate) fn finding(mut self, id: &str, summary: SiteSummary) -> Self {
+        self.site_summaries.insert(id.into(), summary);
         self
     }
 
@@ -102,7 +110,11 @@ impl Remote for FakeRemote {
         self.ask("site", &site.id, keys);
         let outcome = match self.site_failures.get(&site.id) {
             Some(error) => Err(copy(error)),
-            None => Ok(summary()),
+            None => Ok(self
+                .site_summaries
+                .get(&site.id)
+                .cloned()
+                .unwrap_or_else(summary)),
         };
         let notices = self.notices();
         Box::pin(async move {
@@ -226,6 +238,12 @@ pub(crate) fn summary() -> SiteSummary {
             tmp_free_kib: Some(74_983_604),
             content_free_kib: Some(512_000),
         },
+        wp_user: Some(WpUserSummary {
+            id: 1,
+            login: Some("admin".into()),
+            source: "picked",
+        }),
+        wp_user_off: false,
         warnings: Vec::new(),
         php_notices: Vec::new(),
     }
@@ -478,17 +496,18 @@ fn a_ready_site_shows_identity_wordpress_and_capabilities() {
         sites_text(&[result]),
         "Site 'shop' on server 'eu-1' (deploy@203.0.113.10)\n\
          \x20 ✓ ready\n\
-         \x20 login        deploy (2001), group deploy (2001)\n\
-         \x20 groups       2001, 33\n\
-         \x20 plugins dir  /var/www/shop/wp-content/plugins (www-data:www-data 0755)\n\
-         \x20 runs as      sudo -u www-data -g www-data (uid 33)\n\
-         \x20 new files    owned by www-data:www-data at creation\n\
-         \x20 WP-CLI       2.12.0 (/usr/local/bin/wp)\n\
-         \x20 WordPress    7.1.3, PHP 8.4.26, single site\n\
-         \x20 site URL     http://shop.test\n\
-         \x20 writable     plugins dir yes, upgrade dir yes\n\
-         \x20 free space   temp dir 71.5 GiB, content 500.0 MiB\n\
-         \x20 file mods    disallowed (DISALLOW_FILE_MODS): installs and removals need \
+         \x20 login           deploy (2001), group deploy (2001)\n\
+         \x20 groups          2001, 33\n\
+         \x20 plugins dir     /var/www/shop/wp-content/plugins (www-data:www-data 0755)\n\
+         \x20 runs as         sudo -u www-data -g www-data (uid 33)\n\
+         \x20 new files       owned by www-data:www-data at creation\n\
+         \x20 WP-CLI          2.12.0 (/usr/local/bin/wp)\n\
+         \x20 WordPress       7.1.3, PHP 8.4.26, single site\n\
+         \x20 WordPress user  admin (#1, picked)\n\
+         \x20 site URL        http://shop.test\n\
+         \x20 writable        plugins dir yes, upgrade dir yes\n\
+         \x20 free space      temp dir 71.5 GiB, content 500.0 MiB\n\
+         \x20 file mods       disallowed (DISALLOW_FILE_MODS): installs and removals need \
          --allow-file-mods\n\
          \x20 warn  the server has no sha256sum\n\
          \x20 warn  PHP printed notices around WordPress's answer: Deprecated: x\n"
@@ -617,6 +636,131 @@ fn server_json_holds_the_login_or_the_error() {
     assert_eq!(server["login"]["runuser"], serde_json::Value::Null);
     assert_eq!(server["host_keys"]["recorded"][0], "[127.0.0.1]:2722");
     assert_eq!(server["error"], serde_json::Value::Null);
+}
+
+/// `summary()` with `wp_user` and `wp_user_off` replaced.
+fn with_wp_user(wp_user: Option<WpUserSummary>, off: bool) -> SiteSummary {
+    let mut found = summary();
+    found.wp_user = wp_user;
+    found.wp_user_off = off;
+    found
+}
+
+/// The text report of site `shop` (existing) ready with `found`.
+fn ready_text(found: SiteSummary) -> String {
+    let site = shop();
+    let check = SiteCheck {
+        host_keys: HostKeyNotices::default(),
+        outcome: Ok(found),
+    };
+    sites_text(&[SiteResult {
+        id: "shop",
+        server: &site.server,
+        check: &check,
+        adding: false,
+    }])
+}
+
+/// The `--json` probe of site `shop` ready with `found`.
+fn ready_json(found: SiteSummary) -> serde_json::Value {
+    let site = shop();
+    let check = SiteCheck {
+        host_keys: HostKeyNotices::default(),
+        outcome: Ok(found),
+    };
+    let result = SiteResult {
+        id: "shop",
+        server: &site.server,
+        check: &check,
+        adding: false,
+    };
+    let text = sites_json(&[result], &[]).expect("serializes");
+    let json: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+    json["sites"][0]["probe"].clone()
+}
+
+#[test]
+fn the_wordpress_user_reads_as_picked_configured_or_none() {
+    let user = |id, login: Option<&str>, source| {
+        Some(WpUserSummary {
+            id,
+            login: login.map(String::from),
+            source,
+        })
+    };
+    let cases = [
+        (
+            user(1, Some("admin"), "picked"),
+            false,
+            "admin (#1, picked)",
+        ),
+        (
+            user(7, Some("ops"), "configured"),
+            false,
+            "ops (#7, wp_user)",
+        ),
+        (user(9, None, "picked"), false, "#9 (picked)"),
+        (user(9, None, "configured"), false, "#9 (wp_user)"),
+        (None, true, "none (wp_user: false)"),
+        (None, false, "none"),
+    ];
+    for (wp_user, off, shown) in cases {
+        let text = ready_text(with_wp_user(wp_user, off));
+        assert!(
+            text.contains(&format!("\n  WordPress user  {shown}\n")),
+            "{shown}: {text}"
+        );
+    }
+}
+
+#[test]
+fn a_missing_wordpress_user_warns_with_its_remedies() {
+    let mut found = with_wp_user(None, false);
+    found.warnings.push(super::check::warning(
+        &apvm_sites::wp::ProbeWarning::WpUserMissing,
+    ));
+    let text = ready_text(found);
+    assert!(text.contains("  ✓ ready\n"), "a warning: {text}");
+    assert!(
+        text.ends_with(
+            "or is false to run without a user\n\
+             \x20   name a WordPress administrator (a super admin on multisite): apvm site edit \
+             shop --wp-user <LOGIN|EMAIL|ID>\n\
+             \x20   or run plugin changes without a WordPress user: apvm site edit shop \
+             --no-wp-user\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("\n  warn  no WordPress user may act on plugins"),
+        "{text}"
+    );
+}
+
+#[test]
+fn site_json_holds_the_wordpress_user_or_null() {
+    let picked = ready_json(summary());
+    assert_eq!(
+        picked["wp_user"],
+        serde_json::json!({"id": 1, "login": "admin", "source": "picked"})
+    );
+    let configured = ready_json(with_wp_user(
+        Some(WpUserSummary {
+            id: 7,
+            login: None,
+            source: "configured",
+        }),
+        false,
+    ));
+    assert_eq!(
+        configured["wp_user"],
+        serde_json::json!({"id": 7, "login": null, "source": "configured"})
+    );
+    for off in [true, false] {
+        let none = ready_json(with_wp_user(None, off));
+        assert_eq!(none["wp_user"], serde_json::Value::Null, "off: {off}");
+        assert!(none.get("wp_user_off").is_none(), "text only");
+    }
 }
 
 #[test]
