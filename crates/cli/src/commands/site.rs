@@ -43,8 +43,9 @@ use super::inventory::{
 use super::remote;
 use super::remote::render::{SiteResult, sites_json, sites_text};
 use super::remote::{LocalFuture, Remote, SshRemote, host_keys, save_anyway, writable};
+use super::wp::args::{default_jobs, jobs_parser};
 use apvm_sites::inventory::io;
-use apvm_sites::ops::runner::{self, MAX_JOBS, fan_out};
+use apvm_sites::ops::runner::fan_out;
 use apvm_sites::{EntityKind, Inventory, OwnershipPolicy, Site, SiteRemoval, Targets, WpUser};
 use clap::{ArgGroup, Args, Subcommand};
 use fields::{Field, Scope, Setting};
@@ -246,27 +247,10 @@ struct TestArgs {
         short = 'j',
         long,
         value_name = "N",
-        default_value_t = NonZeroUsize::new(super::remote::DEFAULT_JOBS).unwrap_or(NonZeroUsize::MIN),
+        default_value_t = default_jobs(),
         value_parser = jobs_parser
     )]
     jobs: NonZeroUsize,
-}
-
-/// Read `-j`: a whole number from 1 to [`MAX_JOBS`] (the runner's rule,
-/// [`runner::jobs`]).
-///
-/// # Arguments
-///
-/// * `text` - The value typed
-///
-/// # Errors
-///
-/// A message clap shows when it is not one.
-fn jobs_parser(text: &str) -> Result<NonZeroUsize, String> {
-    text.parse::<usize>()
-        .ok()
-        .and_then(|jobs| runner::jobs(jobs).ok())
-        .ok_or_else(|| format!("must be a whole number from 1 to {MAX_JOBS}"))
 }
 
 impl TestArgs {

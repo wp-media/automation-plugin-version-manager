@@ -44,7 +44,8 @@ use super::state::{
 use crate::allowlist;
 use crate::error::{Error, Result};
 use crate::problem::{printable, quoted};
-use scan::{Scan, excerpt, is_blank, lines, tail_excerpt};
+pub(crate) use scan::excerpt;
+use scan::{Scan, is_blank, lines, tail_excerpt};
 pub use user::{WpUserFacts, WpUserRef};
 
 /// The most characters an excerpt keeps.

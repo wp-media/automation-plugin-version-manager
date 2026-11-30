@@ -89,6 +89,15 @@ pub enum Failure {
         /// The first failed test's stable code.
         code: &'static str,
     },
+    /// Some sites of a read (`apvm wp list`) could not be read: the report,
+    /// `--json` included, is already printed with every site's result, so
+    /// only this summary goes to stderr. `code` is the first failed site's.
+    SitesFailed {
+        /// Which sites failed.
+        message: String,
+        /// The first failed site's stable code.
+        code: &'static str,
+    },
 }
 
 impl Failure {
@@ -100,14 +109,14 @@ impl Failure {
             Self::ConfirmationRequired(_) | Self::Prompt(_) => CONFIRMATION_REQUIRED,
             Self::Changed(_) => Code::InventoryChanged.as_str(),
             Self::Json(_) => INTERNAL_ERROR,
-            Self::TestFailed { code, .. } => code,
+            Self::TestFailed { code, .. } | Self::SitesFailed { code, .. } => code,
         }
     }
 
     /// Whether the command already printed its own report of this failure
     /// (so no `--json` error document follows it).
     fn reported(&self) -> bool {
-        matches!(self, Self::TestFailed { .. })
+        matches!(self, Self::TestFailed { .. } | Self::SitesFailed { .. })
     }
 
     /// The located problems: the library's, else none.
@@ -158,7 +167,8 @@ impl std::fmt::Display for Failure {
             Self::Usage(message)
             | Self::ConfirmationRequired(message)
             | Self::Changed(message)
-            | Self::TestFailed { message, .. } => f.write_str(message),
+            | Self::TestFailed { message, .. }
+            | Self::SitesFailed { message, .. } => f.write_str(message),
             Self::Prompt(error) => write!(f, "cannot ask for confirmation: {error}"),
             Self::Json(error) => write!(f, "cannot write the JSON output: {error}"),
         }

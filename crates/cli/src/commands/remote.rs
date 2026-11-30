@@ -110,13 +110,14 @@ impl SshRemote {
         }
     }
 
-    /// The transport to `server` for `keys`, made once.
+    /// The transport to `server` for `keys`, made once (`apvm wp` commands
+    /// share it among the server's sites).
     ///
     /// # Arguments
     ///
     /// * `server` - The server
     /// * `keys` - What ssh does with an unknown host key
-    fn transport(&self, server: &ResolvedServer, keys: HostKeyPolicy) -> Arc<SshTransport> {
+    pub fn transport(&self, server: &ResolvedServer, keys: HostKeyPolicy) -> Arc<SshTransport> {
         let key = (server.id.clone(), keys == HostKeyPolicy::AcceptNew);
         // A poisoned lock only means another test panicked while holding
         // it; the map itself is still whole.

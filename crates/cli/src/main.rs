@@ -28,7 +28,7 @@ use apvm_core::config_io::load_config_file;
 use apvm_sites::inventory::io as inventory_io;
 
 use crate::commands::{
-    BuildArgs, CacheArgs, ConfigArgs, GroupArgs, InfoArgs, ServerArgs, SiteArgs, SkillArgs,
+    BuildArgs, CacheArgs, ConfigArgs, GroupArgs, InfoArgs, ServerArgs, SiteArgs, SkillArgs, WpArgs,
 };
 use crate::paths::Paths;
 
@@ -82,6 +82,8 @@ enum Commands {
     Site(SiteArgs),
     /// Manage the groups of sites of the site inventory (never connects to them)
     Group(GroupArgs),
+    /// Plugins on the inventory's sites, over SSH (`wp list`)
+    Wp(WpArgs),
     /// Install or remove the Claude Code skill for apvm (project-local or global)
     Skill(SkillArgs),
     /// Update apvm to the latest version
@@ -213,6 +215,7 @@ async fn dispatch(cli: Cli, paths: &Paths) -> std::result::Result<(), CommandErr
         Commands::Server(args) => return Ok(args.execute(&inventory(), control_dir).await?),
         Commands::Site(args) => return Ok(args.execute(&inventory(), control_dir).await?),
         Commands::Group(args) => return Ok(args.execute(&inventory())?),
+        Commands::Wp(args) => return wp(args, paths, &inventory(), control_dir).await,
         _ => {}
     }
 
@@ -259,12 +262,42 @@ async fn dispatch(cli: Cli, paths: &Paths) -> std::result::Result<(), CommandErr
         Commands::Server(_) => unreachable!("handled above"),
         Commands::Site(_) => unreachable!("handled above"),
         Commands::Group(_) => unreachable!("handled above"),
+        Commands::Wp(_) => unreachable!("handled above"),
         Commands::Skill(_) => unreachable!("handled above"),
         Commands::Update => unreachable!("handled above"),
         Commands::Uninstall { .. } => unreachable!("handled above"),
     }
 
     Ok(())
+}
+
+/// Run an `apvm wp` command: the plugin hints come from apvm's own
+/// builders (no config file or GitHub client needed), the run logs go to
+/// `~/.apvm/logs/sites`.
+///
+/// # Arguments
+///
+/// * `args` - The command
+/// * `paths` - The APVM home's paths
+/// * `inventory` - The inventory file
+/// * `control_dir` - Where shared SSH connections' sockets go
+///
+/// # Errors
+///
+/// Invalid builder hints (not expected), or the command's failure.
+async fn wp(
+    args: &WpArgs,
+    paths: &Paths,
+    inventory: &std::path::Path,
+    control_dir: &std::path::Path,
+) -> std::result::Result<(), CommandError> {
+    let hints = apvm_core::projects::ProjectRegistry::with_known_projects().plugin_hints()?;
+    let context = commands::wp::Context {
+        inventory,
+        log_dir: paths.sites_logs_dir(),
+        hints: &hints,
+    };
+    Ok(args.execute(&context, control_dir).await?)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
