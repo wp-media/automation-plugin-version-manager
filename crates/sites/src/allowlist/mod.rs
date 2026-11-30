@@ -250,10 +250,12 @@ const WP_USER_MAX_CHARS: usize = 100;
 
 /// A WordPress login, email or ID, as WP-CLI's `--user` takes it (plan §7):
 /// 1–100 characters, no control or invisible formatting character, no
-/// leading or trailing whitespace (WordPress trims names, so the user could
-/// never match), and no leading `-` (it would read as an option). Any other
-/// Unicode is allowed: logins and emails may hold it; the value is quoted
-/// wherever it is sent.
+/// leading or trailing whitespace (WordPress trims and normalizes names on
+/// lookup, so surrounding whitespace is never meaningful: it is refused
+/// rather than stored as an ambiguous value), and no leading `-` (defense
+/// in depth: `--user=<value>` is one argv token, but nothing needs a
+/// leading `-`). Any other Unicode is allowed: logins and emails may hold
+/// it; the value is quoted wherever it is sent.
 pub(crate) fn wp_user(value: &str) -> Rule {
     text(value, WP_USER_MAX_CHARS)?;
     if value.starts_with(char::is_whitespace) || value.ends_with(char::is_whitespace) {

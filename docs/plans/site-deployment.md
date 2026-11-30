@@ -1680,9 +1680,8 @@ Tracks: **lib** = `apvm-sites`/core, **cli**, **napi**.
 
 #### P4.4 — lib: `wp_user` inventory field ✅ (implemented 2026-11-30)
 - **Goal:** store, validate and resolve `wp_user` (§6.16, §7).
-- **Result:** `apvm_sites::WpUser { None, Named(String) }` (exported); `Site::wp_user` and `ResolvedSite::wp_user: Option<WpUser>` (no built-in: unset = picked by the probe, P4.5). Serde by hand: `false` ↔ `None`, a string ↔ `Named` (`"false"` is a login); refused when read, as `inventory_invalid` parse errors with line and column: `true`, numbers (a whole number adds `; quote it: "7"`), lists, objects; `null` = unset. `allowlist::wp_user` (§7 row; "space" implemented as any Unicode whitespace, leading or trailing, since WordPress trims names) checked at `sites[i].wp_user`. No inventory `version` bump.
+- **Result:** `apvm_sites::WpUser { None, Named(String) }` (exported); `Site::wp_user` and `ResolvedSite::wp_user: Option<WpUser>` (no built-in: unset = picked by the probe, P4.5). Serde by hand: `false` ↔ `None`, a string ↔ `Named` (`"false"` is a login); refused when read, as `inventory_invalid` parse errors with line and column: `true`, numbers (a whole number adds `; quote it: "7"`), lists, objects; `null` = unset. `allowlist::wp_user` (§7 row) checked at `sites[i].wp_user`: any leading or trailing Unicode whitespace is refused (WordPress trims and normalizes names on lookup, so it is never meaningful; refused rather than stored ambiguously); a leading `-` is defense in depth (`--user=<v>` is one token). `ResolvedSite::wp_user` is always serialized (`null` when unset, like `url`), so `site show --json`'s `effective` gained `"wp_user": false | "<name>" | null` (render.rs doc, `references/sites.md`). No inventory `version` bump.
 - **Tests:** serde round trips (`false`, login, email, `"7"`, `"false"`, non-ASCII) and every refused JSON type; the allowlist table (100/101 characters, `-`, whitespace, controls, Cf/Zl/Zp); validation messages and document locations; `Inventory` round trip, parse-error positions, a refused update changing nothing; resolution carrying unset / `false` / a login (and its JSON); random-change test covers the field.
-- **Placeholders for later phases:** napi `read_site` sets `wp_user: None` (so a Node `upsertSite` drops a stored value until P4.7 reads `wpUser`); the CLI's `refused_site()` test has `wp_user: None` until P4.6 adds `--wp-user` (then set a refused value there).
 - **Depends:** P1 · **Parallel:** P4.7, P5.1, P6.1
 
 #### P4.5 — lib: resolve and pass the WordPress user
@@ -1702,13 +1701,13 @@ Tracks: **lib** = `apvm-sites`/core, **cli**, **napi**.
 - **Goal:** set and see the user from the CLI. Effort **S**, difficulty low.
 - **Changes:** `commands/site/fields.rs` (`--wp-user <LOGIN|EMAIL|ID>` conflicts with `--no-wp-user`; `--unset wp-user`), `site/render.rs` (`show`/`list`: `picked` when unset, `none` for `false`), the `site test` renderer (`WordPress user:` line and `--json` `wp_user`, §6.16), remedies for both codes; `SKILL.md` + `references/sites.md`; CLAUDE.md's skill-maintenance flag list for `site` (`--wp-user`, `--no-wp-user`, `--unset wp-user`).
 - **Edge cases:** `--wp-user ""` → `to clear it: --unset wp-user`; `--wp-user false` stores the login `false` (only `--no-wp-user` means none; the skill says so); setting and unsetting in one command is refused (existing rule).
-- **Tests:** clap conflicts; add/edit/unset round trips; `show`/`list` text and `--json`; `site test` over the fake `Remote` for picked, configured, none, missing (warning, exit 0) and invalid (failure, exit 1).
+- **Tests:** clap conflicts; add/edit/unset round trips; `show`/`list` text and `--json`; `site test` over the fake `Remote` for picked, configured, none, missing (warning, exit 0) and invalid (failure, exit 1). `site/tests.rs` `refused_site()` has `wp_user: None` (P4.4): set a refused value there so the flag map covers `wp_user`.
 - **Depends:** P2.2, P4.3, P4.5 · **Parallel:** P4.7, P5.x, P6.1
 
 #### P4.7 — napi: `wpUser` on `SiteInventory`
 - **Goal:** the field from Node. Effort **XS**, difficulty low.
-- **Changes:** `sites_types.rs` (`wpUser?: string | false`, napi `Either<String, bool>`), `sites_input.rs` (`true` → `InvalidArg` with the location), `__tests__/`. Generated `index.d.ts`/`.node` files stay uncommitted (CLAUDE.md).
-- **Tests:** round trip of unset / `false` / a login; `true` and a number refused; `null` = unset.
+- **Changes:** `sites_types.rs` (`wpUser?: string | false`, napi `Either<String, bool>`), `sites_input.rs` (`true` → `InvalidArg` with the location; replaces P4.4's `wp_user: None` placeholder in `read_site`, which makes `upsertSite` drop a stored value today), `__tests__/`. `wpUser` on `JsSite` input and output, so `upsertSite` round-trips it. Generated `index.d.ts`/`.node` files stay uncommitted (CLAUDE.md).
+- **Tests:** round trip of unset / `false` / a login (read a site, `upsertSite` it back unchanged); `true` and a number refused; `null` = unset.
 - **Depends:** P2.4, P4.4 · **Parallel:** P4.5, P4.6
 
 ### P5 — Read path
