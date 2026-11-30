@@ -7,7 +7,7 @@ use crate::error::Code;
 use crate::remote::fake::{FakeTransport, Reply};
 use crate::remote::{BoxFuture, Captured, Delivery, Execution, Request, STDOUT_LIMIT};
 use crate::wp::OutputDefect;
-use crate::wp::probe::tests::{Host, happy, site};
+use crate::wp::probe::tests::{Host, happy, happy_with_user, site};
 
 /// `plugin list`'s output on the harness's `single` site.
 const LIST: &str = include_str!("../../tests/fixtures/wp/plugin-list-single.json");
@@ -251,5 +251,187 @@ fn every_target_op_builds_its_command() {
         CommandKind::Install,
     ] {
         assert!(!kind.targets_plugin());
+    }
+}
+
+/// Step W's `wp_user` when nobody may act on plugins.
+const NOBODY: &str =
+    r#"{"current":0,"current_login":null,"current_eligible":false,"pick":null,"pick_login":null}"#;
+
+/// A session on `site` whose probe reported `wp_user`, with `more`
+/// replies after the probe's.
+///
+/// # Arguments
+///
+/// * `site` - The site
+/// * `wp_user` - Step W's `wp_user` object
+/// * `more` - The replies after the probe
+async fn user_session(
+    site: &crate::inventory::ResolvedSite,
+    wp_user: &str,
+    more: impl IntoIterator<Item = Reply>,
+) -> (FakeTransport, SiteProbe) {
+    let mut replies = happy_with_user(&Host::deploy(), wp_user);
+    replies.extend(more);
+    let fake = FakeTransport::new(replies);
+    let probe = probe::probe(&fake, site).await.unwrap();
+    (fake, probe)
+}
+
+/// A staged package for `install`.
+fn staged() -> crate::wp::StagedZip {
+    crate::wp::StagedZip::new("/tmp", "apvm.Ab3dE6gH9k", 1).unwrap()
+}
+
+#[tokio::test]
+async fn changes_act_as_the_wordpress_user_and_reads_do_not() {
+    let fake = FakeTransport::new(replies([
+        Reply::ok(LIST),
+        Reply::ok(""),
+        Reply::ok(""),
+        Reply::ok("{}"),
+        Reply::ok("http://single.test\n"),
+        Reply::ok("WP-CLI 2.12.0\n"),
+    ]));
+    let session = open(&fake).await;
+    // A read: no user.
+    let plugins = session.plugin_list().await.unwrap();
+    assert!(!last_script(&fake).contains("--user"));
+    let target = plugins.resolve(&Slug::new("akismet").unwrap()).unwrap();
+    // A change: the picked admin, by ID, right after --url.
+    session
+        .run_on(&target, TargetOp::Activate(ActivationScope::Site))
+        .await
+        .unwrap();
+    assert!(
+        last_script(&fake)
+            .contains("--url='http://single.test' --user=1 'plugin' 'activate' 'akismet'"),
+        "{}",
+        last_script(&fake)
+    );
+    session
+        .run(&WpCommand::install(
+            &staged(),
+            crate::wp::InstallMode::Fresh,
+        ))
+        .await
+        .unwrap();
+    assert!(last_script(&fake).contains("--user=1 'plugin' 'install'"));
+    // Reads of a target, the boot check and `cli version`: no user.
+    session
+        .run_on(&target, TargetOp::RequiresPlugins)
+        .await
+        .unwrap();
+    assert!(!last_script(&fake).contains("--user"));
+    session.run(&WpCommand::boot_check()).await.unwrap();
+    assert!(!last_script(&fake).contains("--user"));
+    session.run(&WpCommand::cli_version()).await.unwrap();
+    assert!(!last_script(&fake).contains("--user"));
+    assert_eq!(fake.remaining(), 0);
+}
+
+#[tokio::test]
+async fn a_configured_user_is_passed_by_its_id() {
+    let site = site(|site| {
+        site.wp_user = Some(crate::inventory::WpUser::Named("bob@example.com".into()));
+    });
+    let bob = r#"{"current":7,"current_login":"bob","current_eligible":true,"pick":1,"pick_login":"admin"}"#;
+    let (fake, probe) = user_session(&site, bob, [Reply::ok(LIST), Reply::ok("")]).await;
+    let session = Session::new(&fake, probe, Duration::from_secs(5));
+    let plugins = session.plugin_list().await.unwrap();
+    let target = plugins.resolve(&Slug::new("akismet").unwrap()).unwrap();
+    session.run_on(&target, TargetOp::Delete).await.unwrap();
+    let script = last_script(&fake);
+    assert!(
+        script.contains("--user=7 'plugin' 'delete' 'akismet'"),
+        "{script}"
+    );
+    assert!(!script.contains("bob"), "the ID, never the name: {script}");
+}
+
+#[tokio::test]
+async fn changes_without_a_wordpress_user_are_refused_before_anything_runs() {
+    let (fake, probe) = user_session(&site(|_| {}), NOBODY, [Reply::ok(LIST)]).await;
+    assert_eq!(probe.warnings, [crate::wp::ProbeWarning::WpUserMissing]);
+    let session = Session::new(&fake, probe, Duration::from_secs(5));
+    // Reads still work.
+    let plugins = session.plugin_list().await.unwrap();
+    let target = plugins.resolve(&Slug::new("akismet").unwrap()).unwrap();
+    let calls = fake.calls().len();
+    let ops = [
+        TargetOp::Activate(ActivationScope::Site),
+        TargetOp::Deactivate(ActivationScope::Site, DeactivateMode::Load),
+        TargetOp::Uninstall,
+        TargetOp::Reset,
+        TargetOp::Delete,
+    ];
+    for op in ops {
+        let error = session.run_on(&target, op).await.unwrap_err();
+        assert_eq!(error.code(), Code::WpUserMissing, "{op:?}");
+    }
+    let error = session
+        .run(&WpCommand::install(
+            &staged(),
+            crate::wp::InstallMode::Fresh,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::WpUserMissing);
+    assert_eq!(
+        error.to_string(),
+        "site 'single' has no WordPress user to run 'wp plugin install' as: no user may act on \
+         plugins; set the site's wp_user to an administrator (a super admin on multisite), or \
+         to false to run without a user"
+    );
+    assert_eq!(fake.calls().len(), calls, "nothing ran");
+}
+
+#[tokio::test]
+async fn wp_user_false_runs_changes_without_a_user() {
+    let site = site(|site| site.wp_user = Some(crate::inventory::WpUser::None));
+    let (fake, probe) = user_session(&site, NOBODY, [Reply::ok(LIST), Reply::ok("")]).await;
+    assert_eq!(probe.warnings, []);
+    let session = Session::new(&fake, probe, Duration::from_secs(5));
+    let plugins = session.plugin_list().await.unwrap();
+    let target = plugins.resolve(&Slug::new("akismet").unwrap()).unwrap();
+    session.run_on(&target, TargetOp::Uninstall).await.unwrap();
+    let script = last_script(&fake);
+    assert!(
+        script.contains("'plugin' 'uninstall' 'akismet'"),
+        "{script}"
+    );
+    assert!(!script.contains("--user"), "{script}");
+}
+
+#[test]
+fn only_changes_carry_a_user() {
+    let id = NonZeroU64::new(5).unwrap();
+    let kinds = [
+        (CommandKind::PluginList, false),
+        (CommandKind::CliVersion, false),
+        (CommandKind::SiteFacts, false),
+        (CommandKind::RequiresPlugins, false),
+        (CommandKind::RegularPlugins, false),
+        (CommandKind::BootCheck, false),
+        (CommandKind::Activate, true),
+        (CommandKind::Deactivate, true),
+        (CommandKind::Uninstall, true),
+        (CommandKind::Reset, true),
+        (CommandKind::Delete, true),
+        (CommandKind::Install, true),
+    ];
+    for (kind, change) in kinds {
+        // With a user: changes carry it, nothing else does.
+        let expected = change.then_some(id);
+        assert_eq!(
+            command_user(kind, Some(id), false),
+            Ok(expected),
+            "{kind:?}"
+        );
+        assert_eq!(command_user(kind, Some(id), true), Ok(expected), "{kind:?}");
+        // Without one: changes are refused unless the site opts out.
+        let missing = if change { Err(()) } else { Ok(None) };
+        assert_eq!(command_user(kind, None, false), missing, "{kind:?}");
+        assert_eq!(command_user(kind, None, true), Ok(None), "{kind:?}");
     }
 }

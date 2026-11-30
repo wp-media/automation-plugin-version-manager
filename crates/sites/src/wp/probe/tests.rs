@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::error::Code;
-use crate::inventory::{Inventory, Owner, RunAs, Server, Site};
+use crate::inventory::{Inventory, Owner, RunAs, Server, Site, WpUser};
 use crate::remote::fake::{FakeStep, FakeTransport, Reply};
 use crate::remote::{Delivery, Request};
 
@@ -12,6 +12,8 @@ use crate::remote::{Delivery, Request};
 const PLUGINS: &str = "/var/www/single/wp-content/plugins";
 /// sudo's refusal under `-n`.
 const PASSWORD: &str = "sudo: a password is required\n";
+/// How the site facts snippet starts (step W's `eval` argument).
+const SITE_FACTS_START: &str = "$apvm_dir = realpath( WP_PLUGIN_DIR ); ";
 
 /// A site on `/var/www/single`, changed by `edit`.
 ///
@@ -165,14 +167,30 @@ fn refused(stderr: &str) -> Reply {
     Reply::Steps(vec![FakeStep::status(1, "", stderr)])
 }
 
-/// Step W's facts, with `plugin_dir` as `WP_PLUGIN_DIR` and its realpath.
+/// Step W's `wp_user` without `--user`: `admin` (1) picked (the harness).
+pub(crate) const PICKED_ADMIN: &str =
+    r#"{"current":0,"current_login":null,"current_eligible":false,"pick":1,"pick_login":"admin"}"#;
+
+/// Step W's facts, with `plugin_dir` as `WP_PLUGIN_DIR` and its realpath,
+/// and `admin` picked.
 ///
 /// # Arguments
 ///
 /// * `plugin_dir` - The plugins directory WordPress uses
 fn facts(plugin_dir: &str) -> Reply {
+    facts_with_user(plugin_dir, false, PICKED_ADMIN)
+}
+
+/// Step W's facts with a `wp_user` object (plan §6.16).
+///
+/// # Arguments
+///
+/// * `plugin_dir` - The plugins directory WordPress uses
+/// * `multisite` - `is_multisite()`
+/// * `wp_user` - The `wp_user` object's JSON
+pub(crate) fn facts_with_user(plugin_dir: &str, multisite: bool, wp_user: &str) -> Reply {
     let json = format!(
-        r#"{{"wp_cli_version":"2.12.0","php_version":"8.4.26","wp_version":"7.1.3","multisite":false,"plugin_dir":"{plugin_dir}","plugin_dir_realpath":"{plugin_dir}","content_dir":"/var/www/single/wp-content","content_dir_realpath":"/var/www/single/wp-content","siteurl":"http://single.test","home":"http://single.test","disallow_file_mods":false}}"#
+        r#"{{"wp_cli_version":"2.12.0","php_version":"8.4.26","wp_version":"7.1.3","multisite":{multisite},"plugin_dir":"{plugin_dir}","plugin_dir_realpath":"{plugin_dir}","content_dir":"/var/www/single/wp-content","content_dir_realpath":"/var/www/single/wp-content","siteurl":"http://single.test","home":"http://single.test","disallow_file_mods":false,"wp_user":{wp_user}}}"#
     );
     Reply::Steps(vec![FakeStep::ok(json)])
 }
@@ -223,6 +241,22 @@ async fn run(site: &ResolvedSite, replies: Vec<Reply>) -> (Result<SiteProbe>, Ve
 /// * `host` - Step H's answers
 pub(crate) fn happy(host: &Host) -> Vec<Reply> {
     vec![host.reply(), version(), facts(PLUGINS), capable()]
+}
+
+/// The happy path's replies for `host`, step W reporting `wp_user` (single
+/// site).
+///
+/// # Arguments
+///
+/// * `host` - Step H's answers
+/// * `wp_user` - The `wp_user` object's JSON
+pub(crate) fn happy_with_user(host: &Host, wp_user: &str) -> Vec<Reply> {
+    vec![
+        host.reply(),
+        version(),
+        facts_with_user(PLUGINS, false, wp_user),
+        capable(),
+    ]
 }
 
 /// The code of a failed probe.
@@ -1062,4 +1096,188 @@ async fn a_server_probe_keeps_transport_and_reading_failures() {
         .await
         .unwrap_err();
     assert_eq!(error.code(), Code::Timeout);
+}
+
+/// `wp_user` set to the login `name`.
+///
+/// # Arguments
+///
+/// * `name` - The login, email or ID
+fn named(name: &str) -> impl FnOnce(&mut Site) {
+    let name = name.to_string();
+    move |site: &mut Site| site.wp_user = Some(WpUser::Named(name))
+}
+
+/// The probe's replies with step W reporting `wp_user` (single site).
+///
+/// # Arguments
+///
+/// * `wp_user` - The `wp_user` object's JSON
+fn user_replies(wp_user: &str) -> Vec<Reply> {
+    happy_with_user(&Host::deploy(), wp_user)
+}
+
+/// A resolved user.
+///
+/// # Arguments
+///
+/// * `id` - Its ID
+/// * `login` - Its login
+/// * `source` - How it was found
+fn resolved(id: u64, login: &str, source: WpUserSource) -> Option<ResolvedWpUser> {
+    Some(ResolvedWpUser {
+        id: std::num::NonZeroU64::new(id).unwrap(),
+        login: Some(login.into()),
+        source,
+    })
+}
+
+#[tokio::test]
+async fn unset_wp_user_takes_the_pick_without_passing_a_user() {
+    let (result, scripts) = run(&site(|_| {}), happy(&Host::deploy())).await;
+    let probe = result.unwrap();
+    assert_eq!(probe.wp_user, resolved(1, "admin", WpUserSource::Picked));
+    assert!(!probe.wp_user_off());
+    assert_eq!(probe.warnings, []);
+    assert!(scripts.iter().all(|s| !s.contains("--user")));
+}
+
+#[tokio::test]
+async fn a_configured_wp_user_runs_step_w_as_that_user() {
+    let configured = r#"{"current":7,"current_login":"bob","current_eligible":true,"pick":1,"pick_login":"admin"}"#;
+    for name in ["bob", "bob@example.com", "7", "false"] {
+        let (result, scripts) = run(&site(named(name)), user_replies(configured)).await;
+        let probe = result.unwrap();
+        // The configured user wins over the pick.
+        assert_eq!(probe.wp_user, resolved(7, "bob", WpUserSource::Configured));
+        assert_eq!(probe.warnings, []);
+        // Only step W carries it, quoted like any argument.
+        assert!(
+            scripts[2].contains(&format!("'eval' '{SITE_FACTS_START}")),
+            "{}",
+            scripts[2]
+        );
+        assert!(
+            scripts[2].contains(&format!("'--skip-plugins' '--skip-themes' '--user={name}'")),
+            "{}",
+            scripts[2]
+        );
+        for (i, script) in scripts.iter().enumerate().filter(|(i, _)| *i != 2) {
+            assert!(!script.contains("--user"), "step {i}: {script}");
+        }
+        // The session's base carries no user (only changes add it).
+        let base = probe.wp().wp_cli().statement(&Identity::Login).render();
+        assert!(!base.contains("--user"), "{base}");
+    }
+}
+
+#[tokio::test]
+async fn a_login_that_breaks_the_rule_keeps_the_user_by_id() {
+    // A zero-width character written straight into the database: the
+    // probe still succeeds, with or without a user, and the user is #1.
+    let odd = r#"{"current":0,"current_login":null,"current_eligible":false,"pick":1,"pick_login":"a\u200bb"}"#;
+    let (result, _) = run(&site(|_| {}), user_replies(odd)).await;
+    let user = result.unwrap().wp_user.unwrap();
+    assert_eq!((user.id.get(), user.login), (1, None));
+    let off = site(|site| site.wp_user = Some(WpUser::None));
+    let (result, _) = run(&off, user_replies(odd)).await;
+    assert_eq!(result.unwrap().wp_user, None);
+    let configured = r#"{"current":1,"current_login":"a\u200bb","current_eligible":true,"pick":1,"pick_login":"a\u200bb"}"#;
+    let (result, _) = run(&site(named("1")), user_replies(configured)).await;
+    let user = result.unwrap().wp_user.unwrap();
+    assert_eq!(
+        (user.id.get(), user.login, user.source),
+        (1, None, WpUserSource::Configured)
+    );
+}
+
+#[tokio::test]
+async fn wp_user_false_means_no_user_and_no_warning() {
+    let site = site(|site| site.wp_user = Some(WpUser::None));
+    // Even with nobody eligible.
+    let none = r#"{"current":0,"current_login":null,"current_eligible":false,"pick":null,"pick_login":null}"#;
+    let (result, scripts) = run(&site, user_replies(none)).await;
+    let probe = result.unwrap();
+    assert_eq!(probe.wp_user, None);
+    assert!(probe.wp_user_off());
+    assert_eq!(probe.warnings, []);
+    assert!(scripts.iter().all(|s| !s.contains("--user")));
+}
+
+#[tokio::test]
+async fn no_eligible_user_is_a_wp_user_missing_warning() {
+    let none = r#"{"current":0,"current_login":null,"current_eligible":false,"pick":null,"pick_login":null}"#;
+    let (result, _) = run(&site(|_| {}), user_replies(none)).await;
+    let probe = result.unwrap();
+    assert_eq!(probe.wp_user, None);
+    assert!(!probe.wp_user_off());
+    assert_eq!(probe.warnings, [ProbeWarning::WpUserMissing]);
+    assert_eq!(probe.warnings[0].code(), Some(Code::WpUserMissing));
+}
+
+#[tokio::test]
+async fn an_unknown_configured_user_is_wp_user_invalid() {
+    // Captured from WP-CLI 2.12.0 on the harness (`wpuser.unknown`).
+    let stderr = "Error: Invalid user ID, email or login: 'ghost'\n";
+    let replies = || {
+        vec![
+            Host::deploy().reply(),
+            version(),
+            Reply::Steps(vec![FakeStep::status(1, "", stderr)]),
+        ]
+    };
+    let (result, _) = run(&site(named("ghost")), replies()).await;
+    let error = result.unwrap_err();
+    assert_eq!(error.code(), Code::WpUserInvalid);
+    assert_eq!(
+        error.to_string(),
+        "the site's wp_user 'ghost' is not a WordPress user of the site: 'Error: Invalid user \
+         ID, email or login: \\'ghost\\''"
+    );
+    // Without a configured user the message is not apvm's to classify.
+    let (result, _) = run(&site(|_| {}), replies()).await;
+    assert_eq!(code(result), Code::WpCommandFailed);
+}
+
+#[tokio::test]
+async fn a_configured_user_that_cannot_act_on_plugins_is_wp_user_invalid() {
+    let sub = r#"{"current":2,"current_login":"sub","current_eligible":false,"pick":1,"pick_login":"admin"}"#;
+    // The probe stops at step W: step C never runs.
+    let mut replies = user_replies(sub);
+    replies.pop();
+    let (result, _) = run(&site(named("sub")), replies).await;
+    let error = result.unwrap_err();
+    assert_eq!(error.code(), Code::WpUserInvalid);
+    assert!(
+        error.to_string().ends_with(
+            "cannot act on plugins: its capabilities lack activate_plugins, install_plugins or \
+             delete_plugins"
+        ),
+        "{error}"
+    );
+    // Multisite: a site administrator is not a super admin.
+    let replies = vec![
+        Host::deploy().reply(),
+        version(),
+        facts_with_user(PLUGINS, true, sub),
+    ];
+    let (result, _) = run(&site(named("sub")), replies).await;
+    let error = result.unwrap_err();
+    assert_eq!(error.code(), Code::WpUserInvalid);
+    assert!(
+        error.to_string().contains("is not a super admin"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn a_configured_user_wp_cli_did_not_apply_is_probe_failed() {
+    let none = r#"{"current":0,"current_login":null,"current_eligible":false,"pick":1,"pick_login":"admin"}"#;
+    let replies = vec![
+        Host::deploy().reply(),
+        version(),
+        facts_with_user(PLUGINS, false, none),
+    ];
+    let (result, _) = run(&site(named("admin")), replies).await;
+    assert_eq!(code(result), Code::ProbeFailed);
 }

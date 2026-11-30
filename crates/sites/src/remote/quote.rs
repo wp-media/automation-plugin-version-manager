@@ -119,6 +119,17 @@ impl Word {
         Self(Cow::Owned(format!("{prefix}+{uid}:+{gid}")))
     }
 
+    /// A literal prefix and a number, such as `--user=7`: digits need no
+    /// quoting.
+    ///
+    /// # Arguments
+    ///
+    /// * `prefix` - Literal text before the number
+    /// * `value` - The number
+    pub(crate) fn number(prefix: &'static str, value: u64) -> Self {
+        Self(Cow::Owned(format!("{prefix}{value}")))
+    }
+
     /// The word's shell text.
     pub(crate) fn as_str(&self) -> &str {
         &self.0
@@ -188,5 +199,14 @@ mod tests {
         );
         assert_eq!(join(&[]), "");
         assert_eq!(Word::ids("", u32::MAX, 1).as_str(), "+4294967295:+1");
+    }
+
+    #[test]
+    fn numbers_render_unquoted_after_their_prefix() {
+        assert_eq!(Word::number("--user=", 7).as_str(), "--user=7");
+        assert_eq!(
+            Word::number("--user=", u64::MAX).as_str(),
+            "--user=18446744073709551615"
+        );
     }
 }

@@ -20,7 +20,8 @@
 //! | `deactivate-network-active.stderr.txt` | `plugin deactivate` of a network-active plugin without `--network` (exit 1) |
 //! | `cli-version.txt` | `cli version` |
 //! | `cli-version-php85.txt` | `cli version` under PHP 8.5.11 with `display_errors=stdout` (the WP-CLI 2.12.0 phar in `php:8.5-cli`) |
-//! | `site-facts-*.json` | the `SITE_FACTS` snippet on `single`, `multi`, `single` with `DISALLOW_FILE_MODS`, and `single` with a non-canonical `WP_CONTENT_DIR` |
+//! | `site-facts-*.json` | the `SITE_FACTS` snippet on `single`, `multi`, `single` with `DISALLOW_FILE_MODS`, and `single` with a non-canonical `WP_CONTENT_DIR` (recaptured 2026-11-30 for `wp_user`, P4.5; the other keys unchanged) |
+//! | `site-facts-wp-user-*.json` | `SITE_FACTS` (2026-11-30): `--user=sub` (a subscriber) on `single` (`not-eligible`); `single` whose admin's own `install_plugins` grant is `false` (`none`: no pick); `--user=siteadmin` (a site administrator, not a super admin) on `multi` (`multisite-not-super`) |
 //! | `plugin-list-shadowed.json` | an active regular `advanced-cache.php` behind the drop-in, Hello Dolly behind a must-use `hello.php` |
 //! | `plugin-list-shadowed-hello-php.json`, `regular-plugins-shadowed-hello-php.json` | the same must-use `hello.php` plus a regular `hello.php.php`, as `plugin list` and as `REGULAR_PLUGINS` |
 //! | `plugin-list-multi-file-folder.json`, `regular-plugins-shadowed.json` | `twofiles/{a,b}.php`, `foo.php/main.php`, `foo.php.php` and the shadows above, both reads |
@@ -907,6 +908,229 @@ fn site_facts_read_the_snippet_output() {
     assert!(multi.value.multisite);
     let locked = site_facts(&ok(fixture!("site-facts-file-mods-disallowed.json"))).unwrap();
     assert!(locked.value.disallow_file_mods);
+}
+
+#[test]
+fn site_facts_read_the_wordpress_user() {
+    let user = |id: u64, login: Option<&str>| WpUserRef {
+        id: std::num::NonZeroU64::new(id).unwrap(),
+        login: login.map(str::to_string),
+    };
+    let admin = Some(user(1, Some("admin")));
+    // Without --user: no current user, admin picked (every real fixture).
+    for fixture in [
+        fixture!("site-facts-single.json"),
+        fixture!("site-facts-multisite.json"),
+        fixture!("site-facts-file-mods-disallowed.json"),
+        fixture!("site-facts-non-canonical.json"),
+    ] {
+        let facts = site_facts(&ok(fixture)).unwrap().value;
+        assert_eq!(
+            facts.wp_user,
+            WpUserFacts {
+                current: None,
+                current_eligible: false,
+                pick: admin.clone(),
+            }
+        );
+    }
+    let facts = site_facts(&ok(fixture!("site-facts-wp-user-not-eligible.json")))
+        .unwrap()
+        .value;
+    assert_eq!(
+        facts.wp_user,
+        WpUserFacts {
+            current: Some(user(2, Some("sub"))),
+            current_eligible: false,
+            pick: admin.clone(),
+        }
+    );
+    let facts = site_facts(&ok(fixture!("site-facts-wp-user-none.json")))
+        .unwrap()
+        .value;
+    assert_eq!(facts.wp_user.pick, None);
+    let facts = site_facts(&ok(fixture!("site-facts-wp-user-multisite-not-super.json")))
+        .unwrap()
+        .value;
+    assert!(facts.multisite);
+    assert_eq!(facts.wp_user.current, Some(user(2, Some("siteadmin"))));
+    assert!(!facts.wp_user.current_eligible);
+    // `site_admins` lists `ADMIN` for the user `admin`: `get_user_by()`
+    // finds it, but it is no super admin, so it is not picked.
+    let facts = site_facts(&ok(fixture!(
+        "site-facts-wp-user-multisite-case-mismatch.json"
+    )))
+    .unwrap()
+    .value;
+    assert!(facts.multisite);
+    assert_eq!((facts.wp_user.current, facts.wp_user.pick), (None, None));
+    // Synthetic: an eligible configured user, unencodable logins, the
+    // largest ID and the longest non-ASCII login.
+    let sixty = "é".repeat(60);
+    let cases = [
+        (
+            user_object("7", r#""bob""#, "true", "1", r#""admin""#),
+            Some(user(7, Some("bob"))),
+            true,
+            admin.clone(),
+        ),
+        (
+            user_object("7", "null", "true", "3", "null"),
+            Some(user(7, None)),
+            true,
+            Some(user(3, None)),
+        ),
+        (
+            user_object(
+                "0",
+                "null",
+                "false",
+                "18446744073709551615",
+                &format!("\"{sixty}\""),
+            ),
+            None,
+            false,
+            Some(user(u64::MAX, Some(&sixty))),
+        ),
+    ];
+    for (value, current, eligible, pick) in cases {
+        let stdout = facts_with("wp_user", Some(&value));
+        let facts = site_facts(&ok(stdout.as_bytes())).unwrap().value;
+        let expected = WpUserFacts {
+            current,
+            current_eligible: eligible,
+            pick,
+        };
+        assert_eq!(facts.wp_user, expected, "{value}");
+    }
+    assert_eq!(user(7, None).label(), "#7");
+    assert_eq!(user(7, Some("bob")).label(), "bob");
+}
+
+/// A `wp_user` object from its five raw JSON values.
+///
+/// # Arguments
+///
+/// * `current`, `login`, `eligible`, `pick`, `pick_login` - The values
+fn user_object(current: &str, login: &str, eligible: &str, pick: &str, pick_login: &str) -> String {
+    format!(
+        r#"{{"current":{current},"current_login":{login},"current_eligible":{eligible},"pick":{pick},"pick_login":{pick_login}}}"#
+    )
+}
+
+#[test]
+fn a_login_that_breaks_the_rule_is_dropped_not_refused() {
+    // Real (`setlogin.php`: U+200B written straight into the database): the
+    // pick stays, by ID, and the reads still work.
+    let facts = site_facts(&ok(fixture!("site-facts-wp-user-invisible-login.json")))
+        .unwrap()
+        .value;
+    let pick = facts.wp_user.pick.unwrap();
+    assert_eq!((pick.id.get(), pick.login.as_deref()), (1, None));
+    assert_eq!(pick.label(), "#1");
+    // Synthetic: blank, too long, control and invisible characters, on the
+    // current user and on the pick.
+    let long = format!("\"{}\"", "a".repeat(61));
+    for login in [
+        r#""""#,
+        r#"" ""#,
+        long.as_str(),
+        r#""a\u001b[2J""#,
+        r#""a\u200bb""#,
+        r#""a\nb""#,
+    ] {
+        let value = user_object("1", login, "true", "2", login);
+        let stdout = facts_with("wp_user", Some(&value));
+        let facts = site_facts(&ok(stdout.as_bytes())).unwrap().value.wp_user;
+        let ids = |user: Option<WpUserRef>| user.map(|user| (user.id.get(), user.login));
+        assert_eq!(ids(facts.current), Some((1, None)), "{login}");
+        assert!(facts.current_eligible, "{login}");
+        assert_eq!(ids(facts.pick), Some((2, None)), "{login}");
+    }
+    // Sixty characters is the limit, not a break.
+    let sixty = format!("\"{}\"", "a".repeat(60));
+    let stdout = facts_with(
+        "wp_user",
+        Some(&user_object("1", &sixty, "true", "null", "null")),
+    );
+    let current = site_facts(&ok(stdout.as_bytes()))
+        .unwrap()
+        .value
+        .wp_user
+        .current;
+    assert_eq!(current.unwrap().login, Some("a".repeat(60)));
+}
+
+#[test]
+fn the_wordpress_user_is_strict() {
+    // Rule breaks: the field and how the reason starts.
+    let refused = [
+        (
+            user_object("0", r#""admin""#, "false", "null", "null"),
+            "wp_user.current",
+            "has a login but no user",
+        ),
+        (
+            user_object("0", "null", "true", "null", "null"),
+            "wp_user.current_eligible",
+            "is true without a current user",
+        ),
+        (
+            user_object("0", "null", "false", "0", "null"),
+            "wp_user.pick",
+            "is 0",
+        ),
+        (
+            user_object("0", "null", "false", "null", r#""admin""#),
+            "wp_user.pick",
+            "has a login but no user",
+        ),
+    ];
+    for (value, key, reason) in refused {
+        let stdout = facts_with("wp_user", Some(&value));
+        let defect = defect_of(site_facts(&ok(stdout.as_bytes())));
+        let OutputDefect::InvalidField { field, reason: got } = &defect else {
+            panic!("{value}: {defect:?}");
+        };
+        assert_eq!(*field, key, "{value}");
+        assert!(got.starts_with(reason), "{value}: {got}");
+    }
+    // Shape breaks: types, an array, missing, extra and duplicate keys.
+    let mut shapes = vec![
+        "null".to_string(),
+        "[]".to_string(),
+        "false".to_string(),
+        r#"[0,null,false,1,"admin"]"#.to_string(),
+        user_object("-1", "null", "false", "null", "null"),
+        user_object("1.5", "null", "false", "null", "null"),
+        user_object(r#""1""#, "null", "false", "null", "null"),
+        user_object("null", "null", "false", "null", "null"),
+        user_object("0", "null", "0", "null", "null"),
+        user_object("0", "null", "null", "null", "null"),
+        user_object("0", "1", "false", "null", "null"),
+        user_object("0", "null", "false", r#""1""#, "null"),
+        user_object("0", "null", "false", "-1", "null"),
+        user_object("0", "null", "false", "18446744073709551616", "null"),
+        user_object("0", "null", "false", "null", "false"),
+        r#"{"current":0,"current_login":null,"current_eligible":false,"pick":null,"pick_login":null,"extra":1}"#.to_string(),
+        r#"{"current":0,"current_login":null,"current_eligible":false,"pick":null,"pick_login":null,"pick":1}"#.to_string(),
+    ];
+    for key in crate::wp::snippets::WP_USER_KEYS {
+        let mut map: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&user_object("0", "null", "false", "null", "null")).unwrap();
+        assert!(map.remove(key).is_some(), "{key}");
+        shapes.push(serde_json::to_string(&map).unwrap());
+    }
+    for value in shapes {
+        // Spliced as text, so duplicate keys reach the parser.
+        let stdout = facts_with("wp_user", Some("0"))
+            .replace(r#""wp_user":0"#, &format!(r#""wp_user":{value}"#));
+        let defect = defect_of(site_facts(&ok(stdout.as_bytes())));
+        assert!(
+            matches!(defect, OutputDefect::InvalidJson { .. }),
+            "{value}: {defect}"
+        );
+    }
 }
 
 #[test]
