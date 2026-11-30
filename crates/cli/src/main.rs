@@ -12,6 +12,12 @@ mod sanitize;
 mod status;
 mod update_check;
 
+// `openssl` is a dependency only to turn on its `vendored` feature (OpenSSL
+// built from source and linked statically, for the Linux cross builds);
+// naming it marks it used for Cargo's `unused_dependencies` lint.
+#[cfg(feature = "vendored-openssl")]
+use openssl as _;
+
 use std::io::Write;
 use std::process::ExitCode;
 
