@@ -132,6 +132,14 @@ pub enum Code {
     /// Plugins require each other in a cycle, so no activation order exists
     /// (`dependency_cycle`).
     DependencyCycle,
+
+    // The WordPress user (plan §6.16).
+    /// No WordPress user may act on plugins, and the site does not opt out
+    /// with `wp_user: false` (`wp_user_missing`).
+    WpUserMissing,
+    /// The site's `wp_user` does not exist, or may not act on plugins
+    /// (`wp_user_invalid`).
+    WpUserInvalid,
 }
 
 impl Code {
@@ -176,6 +184,8 @@ impl Code {
             Self::AlreadyInstalled => "already_installed",
             Self::UnmanagedPlugin => "unmanaged_plugin",
             Self::DependencyCycle => "dependency_cycle",
+            Self::WpUserMissing => "wp_user_missing",
+            Self::WpUserInvalid => "wp_user_invalid",
         }
     }
 }
@@ -504,6 +514,22 @@ pub enum Error {
     /// step, and the stable code.
     #[error("{0}")]
     Probe(Box<ProbeFailure>),
+
+    // The WordPress user (plan §6.16).
+    /// A command that changes plugins needs a WordPress user, and the
+    /// probe found none (no eligible administrator); nothing ran.
+    #[error(
+        "site {} has no WordPress user to run 'wp {command}' as: no user may act on plugins; \
+         set the site's wp_user to an administrator (a super admin on multisite), or to false \
+         to run without a user",
+        quoted(site)
+    )]
+    WpUserMissing {
+        /// The site's id.
+        site: String,
+        /// The WP-CLI command, such as `plugin activate`.
+        command: &'static str,
+    },
 }
 
 impl Error {
@@ -532,6 +558,7 @@ impl Error {
             Self::Killed { .. } => Code::ProcessFailed,
             Self::ScriptNotRun { .. } => Code::SshFailed,
             Self::Probe(failure) => failure.code(),
+            Self::WpUserMissing { .. } => Code::WpUserMissing,
         }
     }
 
@@ -638,6 +665,24 @@ mod tests {
         assert_eq!(Code::AlreadyInstalled.as_str(), "already_installed");
         assert_eq!(Code::UnmanagedPlugin.as_str(), "unmanaged_plugin");
         assert_eq!(Code::DependencyCycle.as_str(), "dependency_cycle");
+        assert_eq!(Code::WpUserMissing.as_str(), "wp_user_missing");
+        assert_eq!(Code::WpUserInvalid.as_str(), "wp_user_invalid");
+    }
+
+    #[test]
+    fn a_missing_wordpress_user_names_the_site_and_the_command() {
+        let error = Error::WpUserMissing {
+            site: "sh\u{1b}op".into(),
+            command: "plugin activate",
+        };
+        assert_eq!(error.code(), Code::WpUserMissing);
+        assert_eq!(
+            error.to_string(),
+            "site 'sh\\u{1b}op' has no WordPress user to run 'wp plugin activate' as: no user \
+             may act on plugins; set the site's wp_user to an administrator (a super admin on \
+             multisite), or to false to run without a user"
+        );
+        assert!(error.problems().is_empty());
     }
 
     #[test]

@@ -3,6 +3,7 @@
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
+use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -238,6 +239,8 @@ pub struct WpCli {
     url: Option<String>,
     /// Whether `--allow-root` is passed.
     allow_root: bool,
+    /// The WordPress user's ID (`--user=<id>`, plan §6.16), if any.
+    user: Option<NonZeroU64>,
     /// WP-CLI's command and arguments (no NUL).
     args: Vec<String>,
 }
@@ -276,6 +279,7 @@ impl WpCli {
             path: path.to_string(),
             url: None,
             allow_root: false,
+            user: None,
             args: Vec::new(),
         })
     }
@@ -301,6 +305,19 @@ impl WpCli {
     #[must_use = "the builder returns the changed command"]
     pub fn allow_root(mut self) -> Self {
         self.allow_root = true;
+        self
+    }
+
+    /// Pass `--user=<id>` right after `--url`: the WordPress user the
+    /// command acts as (plan §6.16). A numeric ID, so WP-CLI's lookup is
+    /// unambiguous (§3.6: digits are an ID first).
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - The user's ID, as the probe resolved it
+    #[must_use = "the builder returns the changed command"]
+    pub fn user(mut self, id: NonZeroU64) -> Self {
+        self.user = Some(id);
         self
     }
 
@@ -382,6 +399,9 @@ impl WpCli {
         words.push(Word::option("--path=", &self.path));
         if let Some(url) = &self.url {
             words.push(Word::option("--url=", url));
+        }
+        if let Some(user) = self.user {
+            words.push(Word::number("--user=", user.get()));
         }
         words.extend(self.args.iter().map(|arg| Word::checked(arg)));
         words
@@ -957,6 +977,53 @@ mod tests {
             );
             assert_eq!(script.nonce().as_str(), NONCE);
         }
+    }
+
+    #[test]
+    fn wp_user_goldens_per_identity() {
+        // `--user=<id>` right after `--url`, whatever order the builder
+        // was called in, unquoted digits.
+        let id = NonZeroU64::new(7).unwrap();
+        let wp = shop(0o2775)
+            .user(id)
+            .args(["plugin", "activate", "akismet"])
+            .unwrap()
+            .url("https://shop.example.com")
+            .unwrap();
+        let command = format!(
+            "{ENV} 'wp' --skip-packages --exec='umask(umask() & ~0070);' \
+             --path='/var/www/shop' --url='https://shop.example.com' --user=7 \
+             'plugin' 'activate' 'akismet'"
+        );
+        let prefixes = [
+            "",
+            "sudo -n -u 'www-data' -g 'www-data' -- ",
+            "sudo -n -u 'ftpuser' -- ",
+            "runuser -u 'ftpuser' -g 'www-data' -- ",
+        ];
+        for (identity, prefix) in identities().iter().zip(prefixes) {
+            let script = Script::wp(nonce(), identity, &wp);
+            assert_eq!(
+                script.text(),
+                format!(
+                    "{{ LC_ALL=C; export LC_ALL\nprintf '\\n%s\\n' '{NONCE}'\n\
+                     cd / && {prefix}{command} {TAIL}\n}}\n"
+                )
+            );
+        }
+        // Without a URL it follows `--path`; with `--allow-root` too.
+        let wp = shop(0o755).allow_root().user(id).arg("eval").unwrap();
+        assert_eq!(
+            render(&wp),
+            format!(
+                "{ENV} 'wp' --skip-packages --exec='umask(umask() & ~0050);' --allow-root \
+                 --path='/var/www/shop' --user=7 'eval'"
+            )
+        );
+        // The last call wins; no user, no flag.
+        let wp = shop(0o755).user(id).user(NonZeroU64::MIN);
+        assert!(render(&wp).ends_with("--path='/var/www/shop' --user=1"));
+        assert!(!render(&shop(0o755)).contains("--user"));
     }
 
     #[test]
