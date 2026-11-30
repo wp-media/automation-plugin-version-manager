@@ -860,8 +860,17 @@ fn wp_list_shows_every_site_with_variants_and_an_unreachable_one_fails_alone() {
     let warning =
         "warn  unknown: cannot read the variant markers of 'backwpup-pro' (exit 2: grep: ";
     let (before, after) = progress.split_once(warning).expect("the warning");
+    // Warnings follow the whole run; sites finish in any order.
+    for done in [
+        "de: ✓ done\n",
+        "en: ✓ done\n",
+        "unknown: ✓ done\n",
+        "down: ✗ failed (ssh_unreachable)\n",
+    ] {
+        assert_eq!(before.matches(done).count(), 1, "{done:?} in {progress}");
+    }
     assert!(
-        before.ends_with("down: ✗ failed (ssh_unreachable)\n"),
+        !after.contains("✓ done") && !after.contains("✗ failed"),
         "{progress}"
     );
     assert!(
