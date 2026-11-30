@@ -1751,7 +1751,7 @@ Tracks: **lib** = `apvm-sites`/core, **cli**, **napi**.
 
 #### P4.7 — napi: `wpUser` on `SiteInventory` ✅ (implemented 2026-11-30)
 - **Goal:** the field from Node (§6.16).
-- **Result:** `JsSite::wp_user: Option<Either<String, bool>>`, declared `wpUser?: string | false` (input and output, so `sites()` → `upsertSite()` round-trips it). `sites_input` reads it: a string is `Named`, `false` is `None`, `null`/`undefined` unset; `true`, numbers (a whole one adds `; quote it: "7"`) and other types are `InvalidArg` naming `upsertSite(): \`wpUser\``. Names are checked by the library allowlist on insert (`wp_user` in the message). `JsSite` lost `PartialEq` (`Either` has none; tests compare `Debug`). README: a `wpUser` bullet.
+- **Result:** `JsSite::wp_user: Option<Either<String, bool>>`, declared `wpUser?: string | false` (input and output, so `sites()` → `upsertSite()` round-trips it). `sites_input` reads it: a string is `Named`, `false` is `None`, `null`/`undefined` unset; `true`, numbers (a whole one up to `Number.MAX_SAFE_INTEGER` adds `; quote it: "7"`; non-finite ones are shown as `Infinity`) and other types are `InvalidArg` naming `upsertSite(): \`wpUser\``. Names are checked by the library allowlist on insert (`wp_user` in the message). `JsSite` lost `PartialEq` (`Either` has none; tests compare `Debug`). README: a `wpUser` bullet.
 - **Depends:** P2.4, P4.4 · **Parallel:** P4.5, P4.6
 
 ### P5 — Read path
