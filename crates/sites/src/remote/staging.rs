@@ -9,9 +9,11 @@
 //!   install` reads. Fixed names keep user file names out of remote
 //!   commands; every part is an upload value (`[A-Za-z0-9._/+-]`).
 //! - [`StagingCommand`]: the stdin-script statements around an upload, run
-//!   as the site's identity: the stale sweep, `mktemp -d`, `wc -c`, the
-//!   SHA-256 tool; [`remove_body`] is cleanup's `rm -rf`. Their outputs are
-//!   read by the parsers here.
+//!   as the site's identity: the stale sweep and `mktemp -d` (each behind
+//!   the [`GUARD`] check of the temporary directory), `wc -c`, the SHA-256
+//!   tool by the absolute path the probe found ([`ChecksumProgram`]);
+//!   [`remove_body`] is cleanup's `rm -rf`. Their outputs are read by the
+//!   parsers here.
 //!
 //! The stale sweep finds old staging directories by the literal directory
 //! it starts in (the site's `remote_tmp_dir`, which may hold `.` and `+`)
@@ -30,15 +32,93 @@ use crate::problem::Problem;
 const STAGING_PREFIX: &str = "apvm.";
 /// The random characters `mktemp` puts after [`STAGING_PREFIX`].
 const STAGING_RANDOM_CHARS: usize = 10;
-/// `mktemp`'s template name: the prefix and one `X` per random character.
-const MKTEMP_NAME: &str = "apvm.XXXXXXXXXX";
-/// The stale sweep's `find -name` glob, as a quoted shell word: the prefix,
-/// then exactly [`STAGING_RANDOM_CHARS`] ASCII letters or digits (`LC_ALL=C`
-/// keeps the ranges ASCII).
-const STALE_NAME_GLOB: &str = "'apvm.[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9]\
-                               [A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9]'";
-/// `find -mmin` for "older than 24 hours" (plan §6.6: left by killed runs).
-const STALE_AGE_MINUTES: &str = "+1440";
+/// The check run, as the identity, before the stale sweep and before
+/// `mktemp` (P8.1 audit): a staging directory is only private while no
+/// other account can rename it or an entry on its path. One `sh` process
+/// enters the site's `remote_tmp_dir` one component at a time from `/`
+/// (`cd -P`, the same queue as the probe's walk, [`super::inspect`]), and
+/// refuses (exit 73) any directory it enters that is owned by neither root
+/// nor the identity, or that its group or others may write without the
+/// sticky bit; a symbolic link must be owned by root or the identity (its
+/// directory passed the same check), and its target's components are
+/// checked the same way. Modes and owners are read with `ls -ldn` (POSIX;
+/// GNU, busybox and BSD agree on the first and third fields). A component
+/// that lands elsewhere than its name says: exit 72; more than 40 links:
+/// 75; one that cannot be entered: 70; `ls` or `readlink` failing: 74.
+///
+/// Then it `exec`s the action (`$3`): `mktemp -d <tmp>/apvm.XXXXXXXXXX`
+/// (a new `0700` directory owned by the identity), or the stale sweep:
+/// `find <tmp>/ -mindepth 1 -maxdepth 1 -type d -name '<prefix + 10 ×
+/// [A-Za-z0-9]>' -uid <uid> -mmin +1440 -exec rm -rf -- {} +` (the trailing
+/// `/` makes `find` enter a `tmp` that is a symbolic link; `-type d` never
+/// matches a link, and `find` follows none below the start). Parameters:
+/// the identity's uid, `remote_tmp_dir`, the action. The text is constant
+/// (no `'`); data reach it only as positional parameters (§10).
+const GUARD: &str = r#"'u=$1 t=$2 a=$3
+set -f
+n=0
+own() {
+  set -- $1
+  case $3 in
+    0 | "$u") return 0 ;;
+  esac
+  return 1
+}
+loose() {
+  case $1 in
+    ?????????[tT]*) return 1 ;;
+    ?????w* | ????????w*) return 0 ;;
+  esac
+  return 1
+}
+here() {
+  l=$(ls -ldn .) || exit 74
+  own "$l" || { printf "apvm: %s is owned by another account\n" "${p:-/}" >&2; exit 73; }
+  ! loose "$l" || { printf "apvm: others can write %s, which is not sticky\n" "${p:-/}" >&2; exit 73; }
+}
+cd -P / || exit 70
+p=
+here
+s=$IFS; IFS=/; set -- $t; IFS=$s
+while [ "$#" -gt 0 ]; do
+  c=$1
+  shift
+  case $c in
+    "" | .) continue ;;
+    ..)
+      cd -P .. || exit 70
+      p=$(pwd -P) || exit 70
+      [ "$p" = / ] && p=
+      here
+      continue ;;
+  esac
+  if [ -h "./$c" ]; then
+    l=$(ls -ldn -- "./$c") || exit 74
+    own "$l" || { printf "apvm: the link %s/%s is owned by another account\n" "$p" "$c" >&2; exit 73; }
+    n=$((n + 1))
+    [ "$n" -le 40 ] || { printf "apvm: too many links at %s/%s\n" "$p" "$c" >&2; exit 75; }
+    x=$(readlink -- "./$c" && echo /) || exit 74
+    x=${x%/}
+    x=${x%?}
+    case $x in
+      /*) cd -P / || exit 70; p= ;;
+    esac
+    s=$IFS; IFS=/; set -- $x "$@"; IFS=$s
+  else
+    cd -P -- "./$c" || exit 70
+    q=$(pwd -P) || exit 70
+    [ "$q" = "$p/$c" ] || { printf "apvm: moved %s\n" "$c" >&2; exit 72; }
+    p=$q
+    here
+  fi
+done
+case $a in
+  mktemp) exec mktemp -d "$t/apvm.XXXXXXXXXX" ;;
+  sweep) exec find "$t/" -mindepth 1 -maxdepth 1 -type d -name "apvm.[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9]" -uid "$u" -mmin +1440 -exec rm -rf -- "{}" + ;;
+esac
+exit 64'"#;
+/// The [`GUARD`]'s exit status when it refused the temporary directory.
+pub(crate) const GUARD_REFUSED: i32 = 73;
 /// Hexadecimal digits of a SHA-256 digest.
 const SHA256_HEX_DIGITS: usize = 64;
 
@@ -262,27 +342,25 @@ pub enum ChecksumTool {
 }
 
 impl ChecksumTool {
-    /// The tool `found` names: the last component of what `command -v`
-    /// printed for one of the probe's checksum tools
-    /// ([`HostFacts::checksum`](crate::wp::probe::HostFacts::checksum)).
+    /// The tool a program file is named after.
     ///
     /// # Arguments
     ///
-    /// * `found` - A path such as `/usr/bin/sha256sum`, or a bare name
+    /// * `name` - The last component of the program's path
     ///
     /// # Returns
     ///
-    /// The tool, or `None` for any other program.
-    pub fn from_found(found: &str) -> Option<Self> {
-        match found.rsplit('/').next() {
-            Some("sha256sum") => Some(Self::Sha256sum),
-            Some("shasum") => Some(Self::Shasum),
-            Some("openssl") => Some(Self::Openssl),
+    /// The tool, or `None` for any other name.
+    fn named(name: &str) -> Option<Self> {
+        match name {
+            "sha256sum" => Some(Self::Sha256sum),
+            "shasum" => Some(Self::Shasum),
+            "openssl" => Some(Self::Openssl),
             _ => None,
         }
     }
 
-    /// The program and the words before the file.
+    /// The tool's name and the words before the file.
     fn argv(self) -> (&'static str, &'static [&'static str]) {
         match self {
             Self::Sha256sum => ("sha256sum", &["--"]),
@@ -297,31 +375,76 @@ impl ChecksumTool {
     }
 }
 
+/// A [`ChecksumTool`] at the absolute path the probe found (`command -v`
+/// as the login user, [`HostFacts::checksum`](crate::wp::probe::HostFacts::checksum)).
+/// It runs by that path (`env <path> …`), so the identity's `PATH` (a
+/// sudoers `secure_path`) cannot pick another program or none: a tool that
+/// then fails to run is a failed verification, never a silent size-only
+/// check.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ChecksumProgram {
+    /// Which tool.
+    tool: ChecksumTool,
+    /// Its absolute, canonical path of `[A-Za-z0-9._/+-]`.
+    path: String,
+}
+
+impl ChecksumProgram {
+    /// The program `found` names.
+    ///
+    /// # Arguments
+    ///
+    /// * `found` - What `command -v` printed, such as `/usr/bin/sha256sum`
+    ///
+    /// # Returns
+    ///
+    /// The program, or `None` unless `found` is an absolute canonical path
+    /// of `[A-Za-z0-9._/+-]` (no `=`, no leading `-`: it follows `env`)
+    /// whose last component is a tool's name.
+    pub fn from_found(found: &str) -> Option<Self> {
+        if !found.starts_with('/') || allowlist::wp_cli_program(found).is_err() {
+            return None;
+        }
+        let tool = ChecksumTool::named(found.rsplit('/').next()?)?;
+        Some(Self {
+            tool,
+            path: found.to_string(),
+        })
+    }
+
+    /// Which tool it is.
+    pub fn tool(&self) -> ChecksumTool {
+        self.tool
+    }
+
+    /// Its absolute path.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+}
+
 /// One command around an upload, run as the site's identity (plan §6.6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StagingCommand<'a> {
     /// Remove this identity's staging directories older than 24 hours in
-    /// `tmp`: `find <tmp>/ -mindepth 1 -maxdepth 1 -type d -name
-    /// 'apvm.<10 × [A-Za-z0-9]>' -uid <uid> -mmin +1440 -exec rm -rf --
-    /// '{}' +`. The trailing `/` makes `find` enter a `tmp` that is a
-    /// symbolic link (`/tmp -> /private/tmp`); `-type d` never matches a
-    /// link, and `find` does not follow any below the start.
+    /// `tmp`, once [`GUARD`] accepted `tmp`.
     Sweep {
         /// The site's `remote_tmp_dir` (an upload value, so canonical).
         tmp: &'a str,
         /// The identity's uid.
         uid: u32,
     },
-    /// `mktemp -d <tmp>/apvm.XXXXXXXXXX`: a new `0700` directory owned by
-    /// the identity.
+    /// `mktemp -d <tmp>/apvm.XXXXXXXXXX`, once [`GUARD`] accepted `tmp`.
     MakeDir {
         /// The site's `remote_tmp_dir`.
         tmp: &'a str,
+        /// The identity's uid.
+        uid: u32,
     },
     /// `wc -c -- <zip>`: the uploaded file's size.
     Size(&'a StagedZip),
-    /// The uploaded file's SHA-256 with `tool`.
-    Digest(ChecksumTool, &'a StagedZip),
+    /// The uploaded file's SHA-256: `env <program path> <flags> <zip>`.
+    Digest(&'a ChecksumProgram, &'a StagedZip),
 }
 
 impl StagingCommand<'_> {
@@ -343,15 +466,13 @@ impl StagingCommand<'_> {
     /// The program and its words.
     fn argv(&self) -> Result<(&'static str, Vec<Word>)> {
         Ok(match *self {
-            Self::Sweep { tmp, uid } => ("find", sweep_args(tmp, uid)?),
-            Self::MakeDir { tmp } => {
-                let template = format!("{}/{MKTEMP_NAME}", tmp_word(tmp)?);
-                ("mktemp", vec![Word::lit("-d"), Word::checked(&template)])
-            }
+            Self::Sweep { tmp, uid } => ("env", guard_args(tmp, uid, "sweep")?),
+            Self::MakeDir { tmp, uid } => ("env", guard_args(tmp, uid, "mktemp")?),
             Self::Size(zip) => ("wc", path_args(&["-c", "--"], zip.path())),
-            Self::Digest(tool, zip) => {
-                let (program, flags) = tool.argv();
-                (program, path_args(flags, zip.path()))
+            Self::Digest(program, zip) => {
+                let mut words = vec![Word::checked(program.path())];
+                words.extend(path_args(program.tool.argv().1, zip.path()));
+                ("env", words)
             }
         })
     }
@@ -369,33 +490,27 @@ fn path_args(flags: &[&'static str], path: &str) -> Vec<Word> {
     words
 }
 
-/// The sweep's `find` arguments ([`StagingCommand::Sweep`]).
+/// `env`'s arguments for [`GUARD`]: the variables that would make `sh`
+/// read code or change `cd` removed, then `sh -c '<GUARD>' sh <uid> <tmp>
+/// <action>`.
 ///
 /// # Arguments
 ///
 /// * `tmp` - The site's `remote_tmp_dir`
 /// * `uid` - The identity's uid
-fn sweep_args(tmp: &str, uid: u32) -> Result<Vec<Word>> {
-    let start = format!("{}/", tmp_word(tmp)?);
-    let mut words = vec![Word::checked(&start)];
-    for word in ["-mindepth", "1", "-maxdepth", "1", "-type", "d", "-name"] {
-        words.push(Word::lit(word));
-    }
-    words.push(Word::lit(STALE_NAME_GLOB));
-    // A plain number: `-uid +N` would mean "greater than N".
-    words.extend([Word::lit("-uid"), Word::checked(&uid.to_string())]);
-    for word in [
-        "-mmin",
-        STALE_AGE_MINUTES,
-        "-exec",
-        "rm",
-        "-rf",
-        "--",
-        "'{}'",
-        "+",
-    ] {
-        words.push(Word::lit(word));
-    }
+/// * `action` - `sweep` or `mktemp`
+fn guard_args(tmp: &str, uid: u32, action: &'static str) -> Result<Vec<Word>> {
+    let tmp = tmp_word(tmp)?;
+    let mut words: Vec<Word> = ["-u", "BASH_ENV", "-u", "ENV", "-u", "CDPATH", "sh", "-c"]
+        .iter()
+        .map(|word| Word::lit(word))
+        .collect();
+    words.extend([Word::lit(GUARD), Word::lit("sh")]);
+    words.extend([
+        Word::checked(&uid.to_string()),
+        Word::checked(tmp),
+        Word::lit(action),
+    ]);
     Ok(words)
 }
 
@@ -578,21 +693,45 @@ mod tests {
     }
 
     #[test]
-    fn checksum_tools_are_chosen_by_name() {
+    fn checksum_programs_are_absolute_paths_named_after_a_tool() {
         for (found, tool) in [
             ("/usr/bin/sha256sum", Some(ChecksumTool::Sha256sum)),
-            ("sha256sum", Some(ChecksumTool::Sha256sum)),
             ("/usr/bin/shasum", Some(ChecksumTool::Shasum)),
             ("/usr/local/ssl/bin/openssl", Some(ChecksumTool::Openssl)),
+            // A bare name would run whatever the identity's PATH finds.
+            ("sha256sum", None),
+            ("./sha256sum", None),
+            ("/usr/bin/../bin/sha256sum", None),
             ("/usr/bin/sha256sum.real", None),
             ("/usr/bin/md5sum", None),
             ("/opt/sha256sum/bin", None),
+            ("/a=b/sha256sum", None),
+            ("/my dir/sha256sum", None),
             ("", None),
             ("/", None),
         ] {
-            assert_eq!(ChecksumTool::from_found(found), tool, "{found:?}");
+            let program = ChecksumProgram::from_found(found);
+            assert_eq!(
+                program.as_ref().map(ChecksumProgram::tool),
+                tool,
+                "{found:?}"
+            );
+            if let Some(program) = program {
+                assert_eq!(program.path(), found);
+            }
         }
         assert_eq!(ChecksumTool::Openssl.name(), "openssl");
+    }
+
+    /// The [`GUARD`] invocation for `tmp`, `uid` and `action`, as rendered.
+    ///
+    /// # Arguments
+    ///
+    /// * `uid` - The identity's uid
+    /// * `tmp` - The temporary directory, as quoted
+    /// * `action` - `sweep` or `mktemp`
+    fn guarded(uid: u32, tmp: &str, action: &str) -> String {
+        format!("env -u BASH_ENV -u ENV -u CDPATH sh -c {GUARD} sh '{uid}' '{tmp}' {action}")
     }
 
     #[test]
@@ -600,36 +739,44 @@ mod tests {
         let dir = dir();
         let zip = dir.package(1).unwrap();
         let sudo = Identity::sudo("ftpuser", Some("www-data")).unwrap();
+        let program = |found: &str| ChecksumProgram::from_found(found).unwrap();
+        let (sha256sum, shasum, openssl) = (
+            program("/usr/bin/sha256sum"),
+            program("/usr/bin/shasum"),
+            program("/usr/local/bin/openssl"),
+        );
         let cases = [
             (
                 StagingCommand::Sweep {
                     tmp: "/var/tmp/x+y",
                     uid: 33,
                 },
-                "find '/var/tmp/x+y/' -mindepth 1 -maxdepth 1 -type d -name \
-                 'apvm.[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9]\
-                 [A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9]' -uid '33' \
-                 -mmin +1440 -exec rm -rf -- '{}' +",
+                guarded(33, "/var/tmp/x+y", "sweep"),
             ),
             (
-                StagingCommand::MakeDir { tmp: "/tmp" },
-                "mktemp -d '/tmp/apvm.XXXXXXXXXX'",
+                StagingCommand::MakeDir {
+                    tmp: "/tmp",
+                    uid: 0,
+                },
+                guarded(0, "/tmp", "mktemp"),
             ),
             (
                 StagingCommand::Size(&zip),
-                "wc -c -- '/tmp/apvm.Ab3dE6gH9k/package-1.zip'",
+                "wc -c -- '/tmp/apvm.Ab3dE6gH9k/package-1.zip'".into(),
             ),
             (
-                StagingCommand::Digest(ChecksumTool::Sha256sum, &zip),
-                "sha256sum -- '/tmp/apvm.Ab3dE6gH9k/package-1.zip'",
+                StagingCommand::Digest(&sha256sum, &zip),
+                "env '/usr/bin/sha256sum' -- '/tmp/apvm.Ab3dE6gH9k/package-1.zip'".into(),
             ),
             (
-                StagingCommand::Digest(ChecksumTool::Shasum, &zip),
-                "shasum -a 256 -- '/tmp/apvm.Ab3dE6gH9k/package-1.zip'",
+                StagingCommand::Digest(&shasum, &zip),
+                "env '/usr/bin/shasum' -a 256 -- '/tmp/apvm.Ab3dE6gH9k/package-1.zip'".into(),
             ),
             (
-                StagingCommand::Digest(ChecksumTool::Openssl, &zip),
-                "openssl dgst -sha256 -r '/tmp/apvm.Ab3dE6gH9k/package-1.zip'",
+                StagingCommand::Digest(&openssl, &zip),
+                "env '/usr/local/bin/openssl' dgst -sha256 -r \
+                 '/tmp/apvm.Ab3dE6gH9k/package-1.zip'"
+                    .into(),
             ),
         ];
         for (command, expected) in cases {
@@ -644,16 +791,29 @@ mod tests {
     }
 
     #[test]
-    fn the_stale_glob_is_the_exact_name_shape() {
-        // Ten bracket expressions, each one ASCII letter or digit.
-        let glob = STALE_NAME_GLOB.trim_matches('\'');
-        let random = glob.strip_prefix(STAGING_PREFIX).unwrap();
-        assert_eq!(random, "[A-Za-z0-9]".repeat(STAGING_RANDOM_CHARS));
-        assert_eq!(
-            MKTEMP_NAME.len(),
-            STAGING_PREFIX.len() + STAGING_RANDOM_CHARS
+    fn the_guard_is_one_constant_word_with_the_exact_name_shapes() {
+        // One single-quoted word: no `'` inside.
+        assert!(GUARD.starts_with('\'') && GUARD.ends_with('\''));
+        assert_eq!(GUARD.matches('\'').count(), 2);
+        // mktemp's template and the sweep's glob: the prefix and ten
+        // random characters, each one ASCII letter or digit.
+        let template = format!(
+            "\"$t/{STAGING_PREFIX}{}\"",
+            "X".repeat(STAGING_RANDOM_CHARS)
         );
-        assert!(is_staging_name(&MKTEMP_NAME.replace('X', "a")));
+        assert!(GUARD.contains(&format!("exec mktemp -d {template} ;;")));
+        let glob = format!(
+            "{STAGING_PREFIX}{}",
+            "[A-Za-z0-9]".repeat(STAGING_RANDOM_CHARS)
+        );
+        assert!(GUARD.contains(&format!(
+            "exec find \"$t/\" -mindepth 1 -maxdepth 1 -type d -name \"{glob}\" \
+             -uid \"$u\" -mmin +1440 -exec rm -rf -- \"{{}}\" + ;;"
+        )));
+        assert!(is_staging_name(&format!(
+            "{STAGING_PREFIX}{}",
+            "a".repeat(STAGING_RANDOM_CHARS)
+        )));
     }
 
     #[test]
@@ -670,7 +830,7 @@ mod tests {
         ] {
             for command in [
                 StagingCommand::Sweep { tmp, uid: 0 },
-                StagingCommand::MakeDir { tmp },
+                StagingCommand::MakeDir { tmp, uid: 0 },
             ] {
                 let error = command.statement(&Identity::Login).unwrap_err();
                 assert!(
@@ -691,7 +851,10 @@ mod tests {
                 tmp: "/tmp",
                 uid: 1,
             },
-            &[StagingCommand::MakeDir { tmp: "/tmp" }],
+            &[StagingCommand::MakeDir {
+                tmp: "/tmp",
+                uid: 1,
+            }],
         )
         .unwrap();
         assert_eq!(steps.len(), 2);
@@ -703,8 +866,14 @@ mod tests {
     fn steps_of_bad_tmp() -> Result<Steps> {
         steps(
             &Identity::Login,
-            StagingCommand::MakeDir { tmp: "/tmp" },
-            &[StagingCommand::MakeDir { tmp: "/tmp/a b" }],
+            StagingCommand::MakeDir {
+                tmp: "/tmp",
+                uid: 1,
+            },
+            &[StagingCommand::MakeDir {
+                tmp: "/tmp/a b",
+                uid: 1,
+            }],
         )
     }
 
@@ -752,5 +921,191 @@ mod tests {
         ] {
             assert_eq!(parse_digest(bad.as_bytes()), None, "{bad:?}");
         }
+    }
+}
+
+/// [`GUARD`] through a real `sh` on this machine ([`LocalShell`]), as the
+/// user running the tests: which temporary directories it accepts, and the
+/// sweep and `mktemp` it runs after.
+///
+/// [`LocalShell`]: super::local::LocalShell
+#[cfg(all(test, unix))]
+mod guard_tests {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::Path;
+    use std::time::{Duration, SystemTime};
+
+    use super::*;
+    use crate::remote::call::call_steps;
+    use crate::remote::local::LocalShell;
+    use crate::remote::steps::StepOutput;
+    use crate::remote::tests::{safe_tempdir, text};
+
+    /// The uid of the user running the tests.
+    fn my_uid() -> u32 {
+        let out = std::process::Command::new("id").arg("-u").output().unwrap();
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    /// Run `command` through `sh` and return its output.
+    ///
+    /// # Arguments
+    ///
+    /// * `command` - A guarded command
+    async fn run(command: StagingCommand<'_>) -> StepOutput {
+        let steps = steps(&Identity::Login, command, &[]).unwrap();
+        let shell = LocalShell::new("sh");
+        let mut outputs = call_steps(&shell, steps, Duration::from_secs(30))
+            .await
+            .unwrap()
+            .unwrap();
+        outputs.remove(0)
+    }
+
+    /// `mktemp` in `tmp` behind the guard, as `uid`.
+    ///
+    /// # Arguments
+    ///
+    /// * `tmp` - The temporary directory
+    /// * `uid` - The identity's uid
+    async fn make(tmp: &Path, uid: u32) -> StepOutput {
+        run(StagingCommand::MakeDir {
+            tmp: text(tmp),
+            uid,
+        })
+        .await
+    }
+
+    /// Set `path`'s mode.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - A file
+    /// * `mode` - Its new mode
+    fn chmod(path: &Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// The names in `dir`, sorted.
+    ///
+    /// # Arguments
+    ///
+    /// * `dir` - A directory
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    /// Assert that `output` is the guard refusing with `phrase`.
+    ///
+    /// # Arguments
+    ///
+    /// * `output` - The step's output
+    /// * `phrase` - What its message must say
+    fn assert_refused(output: &StepOutput, phrase: &str) {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status, GUARD_REFUSED, "{stderr}");
+        assert!(output.stdout.is_empty(), "{:?}", output.stdout);
+        assert!(output.stderr_has(phrase), "{stderr}");
+    }
+
+    #[tokio::test]
+    async fn mktemp_runs_only_in_a_directory_no_other_account_can_change() {
+        let root = safe_tempdir();
+        let tmp = root.path().join("x.y+z");
+        std::fs::create_dir(&tmp).unwrap();
+        let uid = my_uid();
+        // Private, and sticky even when everyone may write: accepted.
+        for mode in [0o700, 0o755, 0o1777, 0o1770] {
+            chmod(&tmp, mode);
+            let made = make(&tmp, uid).await;
+            assert!(made.success(), "{mode:o}: {:?}", made);
+            let dir = StagingDir::from_mktemp(text(&tmp), made.line().unwrap()).unwrap();
+            let meta = std::fs::metadata(dir.path()).unwrap();
+            assert_eq!(meta.permissions().mode() & 0o7777, 0o700);
+            std::fs::remove_dir(dir.path()).unwrap();
+        }
+        // Writable by its group or others without the sticky bit: refused,
+        // and nothing is created.
+        for mode in [0o777, 0o775, 0o757, 0o770] {
+            chmod(&tmp, mode);
+            let refused = make(&tmp, uid).await;
+            assert_refused(&refused, "which is not sticky");
+            assert!(names(&tmp).is_empty(), "{mode:o}");
+        }
+        chmod(&tmp, 0o700);
+        // Owned by an account that is neither root nor the identity.
+        if uid != 0 {
+            assert_refused(&make(&tmp, uid + 1).await, "is owned by another account");
+        }
+        // A directory that does not exist is not a refusal.
+        let missing = make(&root.path().join("missing"), uid).await;
+        assert_eq!(missing.status, 70, "{missing:?}");
+    }
+
+    #[tokio::test]
+    async fn links_are_followed_and_their_targets_checked() {
+        let root = safe_tempdir();
+        let safe = root.path().join("safe");
+        let open = root.path().join("open");
+        std::fs::create_dir(&safe).unwrap();
+        std::fs::create_dir(&open).unwrap();
+        chmod(&open, 0o777);
+        let uid = my_uid();
+        // A link to a safe directory: mktemp prints the path through it.
+        let to_safe = root.path().join("to-safe");
+        symlink(&safe, &to_safe).unwrap();
+        let made = make(&to_safe, uid).await;
+        assert!(made.success(), "{made:?}");
+        let printed = made.line().unwrap();
+        assert!(printed.starts_with(&format!("{}/apvm.", text(&to_safe))));
+        assert_eq!(names(&safe).len(), 1);
+        // A relative link into an unsafe directory is refused there.
+        let to_open = root.path().join("to-open");
+        symlink("open", &to_open).unwrap();
+        assert_refused(&make(&to_open, uid).await, "which is not sticky");
+        // A link loop ends.
+        symlink("loop-b", root.path().join("loop-a")).unwrap();
+        symlink("loop-a", root.path().join("loop-b")).unwrap();
+        let looped = make(&root.path().join("loop-a"), uid).await;
+        assert_eq!(looped.status, 75, "{looped:?}");
+        chmod(&open, 0o700);
+    }
+
+    #[tokio::test]
+    async fn the_sweep_runs_only_behind_the_guard() {
+        let root = safe_tempdir();
+        let tmp = root.path().join("t");
+        std::fs::create_dir(&tmp).unwrap();
+        let two_days_ago = SystemTime::now() - Duration::from_secs(2 * 24 * 3600);
+        for name in ["apvm.OLDOLDOLD1", "apvm.NEWNEWNEW1", "apvm.OLDOLD-LD1"] {
+            std::fs::create_dir(tmp.join(name)).unwrap();
+        }
+        for name in ["apvm.OLDOLDOLD1", "apvm.OLDOLD-LD1"] {
+            let dir = std::fs::File::open(tmp.join(name)).unwrap();
+            dir.set_modified(two_days_ago).unwrap();
+        }
+        let uid = my_uid();
+        chmod(&tmp, 0o777);
+        let sweep = StagingCommand::Sweep {
+            tmp: text(&tmp),
+            uid,
+        };
+        assert_refused(&run(sweep).await, "which is not sticky");
+        assert_eq!(names(&tmp).len(), 3, "nothing is swept in an unsafe dir");
+        chmod(&tmp, 0o1777);
+        let swept = run(sweep).await;
+        assert!(swept.success(), "{swept:?}");
+        // Only the old directory of the exact name shape goes (`find
+        // -uid` keeps other accounts' directories: the E2E test).
+        assert_eq!(names(&tmp), ["apvm.NEWNEWNEW1", "apvm.OLDOLD-LD1"]);
     }
 }

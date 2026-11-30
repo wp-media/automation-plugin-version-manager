@@ -14,18 +14,26 @@
 //!   killed runs (by the literal temporary directory and an exact name
 //!   glob), then creates `<remote_tmp_dir>/apvm.XXXXXXXXXX` with `mktemp
 //!   -d`: owned by the identity, mode `0700`, readable by WP-CLI running as
-//!   the same identity and by nobody else.
+//!   the same identity and by nobody else. Both run only once a check of
+//!   the temporary directory passed: every directory on its path owned by
+//!   root or the identity and, unless sticky, writable by neither its
+//!   group nor others (else another account could swap the staging
+//!   directory after `mktemp`: [`StagingFailure::UnsafeTmpDir`]).
 //! - [`Staging::upload`] checks the space (`df -Pk`: the temporary
 //!   directory must hold the zip, the content directory twice its
 //!   uncompressed size), streams the zip into `package-<n>.zip` with
 //!   [`UploadScript::tee`] (upload mode: the only command the login shell
 //!   parses holds typed staging values only), then compares the remote size
-//!   (`wc -c`) and SHA-256 ([`ChecksumTool`]) with the local zip's. With no
-//!   checksum tool the size alone is compared, with a warning.
+//!   (`wc -c`) and SHA-256 with the local zip's. The checksum tool runs by
+//!   the absolute path the probe found ([`ChecksumProgram`]); one that then
+//!   fails is `staging_failed`. Only when the probe found no tool at all is
+//!   the size alone compared, with a warning.
 //! - [`Staging::remove`] removes the directory (`rm -rf` as the identity):
 //!   only a [`StagingDir`] this run's `mktemp` printed. A failure is a
-//!   warning. A dropped [`Staging`] leaves its directory for the next run's
-//!   sweep: callers remove it on every path (the executor, P8.2).
+//!   warning. A dropped (or cancelled) [`Staging`], or a `create` that
+//!   fails after `mktemp` ran (its output cut or unreadable, the connection
+//!   lost), leaves its directory for the 24-hour sweep: callers remove it
+//!   on every path after `create` (the executor, P8.2).
 //!
 //! `mktemp`, `df`, `wc` and the checksum run in stdin scripts; only the
 //! upload itself is an [`UploadScript`]. Messages never hold a package's
@@ -48,16 +56,16 @@ use crate::remote::inspect::{self, Inspect, free_kib};
 use crate::remote::staging::{self as commands, StagingCommand, parse_digest, parse_size};
 use crate::remote::steps::{StepOutput, Steps};
 use crate::remote::{
-    ChecksumTool, Exit, Identity, Nonce, Payload, Request, Script, StagedZip, StagingDir,
-    Transport, UploadScript,
+    ChecksumProgram, ChecksumTool, Exit, Identity, Nonce, Payload, Request, Script, StagedZip,
+    StagingDir, Transport, UploadScript,
 };
 use crate::wp::probe::{self, SiteProbe};
 
 /// How long one upload may run (plan §6.1 item 7: an install's 900 s).
 pub const UPLOAD_TIMEOUT: Duration = Duration::from_secs(900);
 
-/// The exit status of a command `sh` cannot find.
-const NOT_FOUND: i32 = 127;
+/// How many characters of a command's output a message keeps.
+const EXCERPT_CHARS: usize = 120;
 
 /// What staging needs to know about a probed site.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,8 +78,8 @@ pub struct StagingSite {
     tmp_dir: String,
     /// `realpath(WP_CONTENT_DIR)`, when the probe resolved a usable one.
     content_dir: Option<String>,
-    /// The SHA-256 tool the probe found.
-    checksum: Option<ChecksumTool>,
+    /// The SHA-256 tool the probe found, by its absolute path.
+    checksum: Option<ChecksumProgram>,
     /// Each staging command's timeout.
     timeout: Duration,
     /// The upload's timeout.
@@ -91,7 +99,10 @@ impl StagingSite {
     /// # Errors
     ///
     /// [`Error::InvalidInput`] when `probe` is another site's, or the
-    /// site's `remote_tmp_dir` breaks the temporary directory rule.
+    /// site's `remote_tmp_dir` breaks the temporary directory rule;
+    /// [`Error::Staging`] (`staging_failed`,
+    /// [`StagingFailure::ChecksumUnusable`]) when the probe found a
+    /// checksum tool apvm cannot run by an absolute path.
     pub fn new(probe: &SiteProbe, site: &ResolvedSite) -> Result<Self> {
         if probe.site_id != site.id {
             let reason = format!(
@@ -108,16 +119,18 @@ impl StagingSite {
             .content_dir_realpath
             .clone()
             .filter(|dir| allowlist::remote_path(dir).is_ok());
+        let checksum = probe
+            .host
+            .checksum
+            .as_deref()
+            .map(checksum_program)
+            .transpose()?;
         Ok(Self {
             identity: probe.identity.identity.clone(),
             uid: probe.identity.uid,
             tmp_dir,
             content_dir,
-            checksum: probe
-                .host
-                .checksum
-                .as_deref()
-                .and_then(ChecksumTool::from_found),
+            checksum,
             timeout: probe::site_timeout(site),
             upload_timeout: UPLOAD_TIMEOUT,
         })
@@ -152,9 +165,27 @@ impl StagingSite {
     }
 
     /// The SHA-256 tool, when the server has one.
-    pub fn checksum(&self) -> Option<ChecksumTool> {
-        self.checksum
+    pub fn checksum(&self) -> Option<&ChecksumProgram> {
+        self.checksum.as_ref()
     }
+}
+
+/// The checksum tool the probe `found`, by its absolute path.
+///
+/// # Arguments
+///
+/// * `found` - What the probe's `command -v` printed (escaped)
+///
+/// # Errors
+///
+/// [`StagingFailure::ChecksumUnusable`] unless it is an absolute path of a
+/// checksum tool ([`ChecksumProgram::from_found`]).
+fn checksum_program(found: &str) -> Result<ChecksumProgram> {
+    ChecksumProgram::from_found(found).ok_or_else(|| {
+        fail(StagingFailure::ChecksumUnusable {
+            found: found.to_string(),
+        })
+    })
 }
 
 /// How an upload was verified.
@@ -183,6 +214,33 @@ pub struct StagedPackage {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum StagingFailure {
+    /// The temporary directory's check refused it before `mktemp`: a
+    /// directory on its path is owned by another account than root or the
+    /// identity, or its group or others may write it without the sticky
+    /// bit, so another account could swap the staging directory.
+    #[error(
+        "refusing to stage in {}{}; it must be owned by root or the site's identity, \
+         and writable by other accounts only when sticky (as /tmp is)",
+        quoted(dir),
+        detail(line)
+    )]
+    UnsafeTmpDir {
+        /// The site's `remote_tmp_dir`.
+        dir: String,
+        /// What the check printed, escaped.
+        line: Option<String>,
+    },
+    /// The probe found a checksum tool that is not an absolute path of
+    /// `sha256sum`, `shasum` or `openssl` (such as a bare name a shell
+    /// printed): apvm does not guess which program the identity would run.
+    #[error(
+        "the server's checksum tool {} is not an absolute path apvm can run",
+        quoted(found)
+    )]
+    ChecksumUnusable {
+        /// What the probe found, escaped.
+        found: String,
+    },
     /// `mktemp -d` failed (a missing or unwritable temporary directory).
     #[error(
         "cannot create a staging directory in {}: exit status {status}{}",
@@ -207,7 +265,7 @@ pub enum StagingFailure {
     UnexpectedDir {
         /// The site's `remote_tmp_dir`.
         dir: String,
-        /// What it printed.
+        /// The start of what it printed (at most 120 characters).
         printed: String,
     },
     /// A directory has too little free space for the package; nothing was
@@ -320,16 +378,9 @@ pub enum StagingWarning {
         /// The directory; `None`: the content directory, unresolved.
         dir: Option<String>,
     },
-    /// The server has no checksum tool: uploads are checked by size only.
+    /// The probe found no checksum tool: uploads are checked by size only.
     #[error("the server has no sha256sum, shasum or openssl: uploads are checked by size only")]
     NoChecksumTool,
-    /// The identity cannot run the checksum tool the login user found:
-    /// uploads are checked by size only.
-    #[error("the site's identity cannot run {tool}: uploads are checked by size only")]
-    ChecksumToolMissing {
-        /// The tool's name.
-        tool: &'static str,
-    },
     /// The staging directory could not be removed; the next run's sweep
     /// removes it after 24 hours.
     #[error(
@@ -427,14 +478,16 @@ impl<'t> Staging<'t> {
     ///
     /// # Errors
     ///
-    /// [`Error::Staging`] (`staging_failed`) when `mktemp` failed or
+    /// [`Error::Staging`] (`staging_failed`) when the temporary directory
+    /// is unsafe ([`StagingFailure::UnsafeTmpDir`]), or `mktemp` failed or
     /// printed something else; a transport failure (`ssh_*`, `timeout`).
+    /// A failure after `mktemp` ran leaves its directory to the sweep.
     pub async fn create(transport: &'t dyn Transport, site: StagingSite) -> Result<Self> {
         let tmp = site.tmp_dir.as_str();
         let steps = commands::steps(
             &site.identity,
             StagingCommand::Sweep { tmp, uid: site.uid },
-            &[StagingCommand::MakeDir { tmp }],
+            &[StagingCommand::MakeDir { tmp, uid: site.uid }],
         )?;
         let outputs = run_steps(transport, steps, site.timeout, "create").await?;
         let (dir, sweep) = read_created(tmp, &outputs)?;
@@ -564,8 +617,9 @@ impl<'t> Staging<'t> {
     /// * `package` - The local zip
     /// * `zip` - The uploaded file
     async fn verify(&mut self, package: &PluginPackage, zip: &StagedZip) -> Result<Verification> {
-        let tool = self.site.checksum;
-        let digest = tool.map(|tool| StagingCommand::Digest(tool, zip));
+        let program = self.site.checksum.as_ref();
+        let tool = program.map(ChecksumProgram::tool);
+        let digest = program.map(|program| StagingCommand::Digest(program, zip));
         let rest: Vec<StagingCommand<'_>> = digest.into_iter().collect();
         let steps = commands::steps(&self.site.identity, StagingCommand::Size(zip), &rest)?;
         let outputs = run_steps(self.transport.0, steps, self.site.timeout, "verify").await?;
@@ -652,7 +706,7 @@ fn status_of(exit: Exit) -> i32 {
 }
 
 /// Read the create step's outputs: the sweep's (a warning when it failed)
-/// and `mktemp`'s directory.
+/// and `mktemp`'s directory (each behind the temporary directory's check).
 ///
 /// # Arguments
 ///
@@ -661,8 +715,8 @@ fn status_of(exit: Exit) -> i32 {
 ///
 /// # Errors
 ///
-/// [`Error::Staging`] when `mktemp` failed or printed anything but one
-/// staging directory in `tmp`.
+/// [`Error::Staging`] when the check refused `tmp`, or `mktemp` failed or
+/// printed anything but one staging directory in `tmp`.
 fn read_created(tmp: &str, outputs: &[StepOutput]) -> Result<(StagingDir, Option<StagingWarning>)> {
     let [sweep, made] = outputs else {
         let reason = format!("{} outputs instead of 2", outputs.len());
@@ -675,6 +729,17 @@ fn read_created(tmp: &str, outputs: &[StepOutput]) -> Result<(StagingDir, Option
         dir: tmp.to_string(),
         line: last_line(&sweep.stderr),
     });
+    if made.status == commands::GUARD_REFUSED {
+        // The check's own lines start with `apvm: `.
+        let line = last_line(&made.stderr).map(|line| {
+            line.strip_prefix("apvm: ")
+                .map_or(line.clone(), str::to_string)
+        });
+        return Err(fail(StagingFailure::UnsafeTmpDir {
+            dir: tmp.to_string(),
+            line,
+        }));
+    }
     if !made.success() {
         return Err(fail(StagingFailure::CreateFailed {
             dir: tmp.to_string(),
@@ -686,7 +751,7 @@ fn read_created(tmp: &str, outputs: &[StepOutput]) -> Result<(StagingDir, Option
     let dir = StagingDir::from_mktemp(tmp, printed).map_err(|_| {
         fail(StagingFailure::UnexpectedDir {
             dir: tmp.to_string(),
-            printed: String::from_utf8_lossy(&made.stdout).into_owned(),
+            printed: excerpt(&made.stdout),
         })
     })?;
     Ok((dir, warning))
@@ -795,10 +860,6 @@ impl Expected<'_> {
             return Ok((Verification::SizeOnly, Some(StagingWarning::NoChecksumTool)));
         };
         let digest = outputs.get(1).ok_or_else(|| self.unreadable("no digest"))?;
-        if digest.status == NOT_FOUND {
-            let warning = StagingWarning::ChecksumToolMissing { tool: tool.name() };
-            return Ok((Verification::SizeOnly, Some(warning)));
-        }
         self.check_digest(tool, digest)?;
         Ok((Verification::Sha256, None))
     }
@@ -887,12 +948,22 @@ impl Expected<'_> {
     /// * `command` - What ran
     /// * `step` - Its output
     fn unreadable_output(&self, command: &str, step: &StepOutput) -> StagingFailure {
-        let excerpt: String = String::from_utf8_lossy(&step.stdout)
-            .chars()
-            .take(120)
-            .collect();
-        self.unreadable(&format!("'{command}' printed {}", quoted(&excerpt)))
+        let printed = excerpt(&step.stdout);
+        self.unreadable(&format!("'{command}' printed {}", quoted(&printed)))
     }
+}
+
+/// The first [`EXCERPT_CHARS`] characters of a command's `output`, as text
+/// (invalid UTF-8 replaced; quote it before printing).
+///
+/// # Arguments
+///
+/// * `output` - What the command printed
+fn excerpt(output: &[u8]) -> String {
+    String::from_utf8_lossy(output)
+        .chars()
+        .take(EXCERPT_CHARS)
+        .collect()
 }
 
 #[cfg(test)]

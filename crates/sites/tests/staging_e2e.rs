@@ -5,7 +5,9 @@
 //! site), removed after a success and after a failure (a zip changed after
 //! inspection is `upload_corrupted`), and the stale sweep, which removes
 //! only this identity's old directories of the exact name shape, in a
-//! temporary directory whose name holds `.` and `+`.
+//! temporary directory whose name holds `.` and `+`. A temporary directory
+//! another account could change (writable by others without the sticky
+//! bit, or owned by another account) is refused before `mktemp`.
 //!
 //! Gated like `probe_e2e.rs`: every test returns at once unless
 //! `APVM_E2E_SITES=1` and the harness address are set, as
@@ -409,6 +411,85 @@ async fn the_stale_sweep_removes_only_this_identitys_old_staging_dirs() {
     expected.sort_unstable();
     assert_eq!(left, expected, "only apvm.staleOLD01 goes");
     assert!(harness.exists("/tmp/apvm-e2e-stageAx+y/apvm.staleOLD01"));
+    assert_eq!(staging.remove().await, []);
+    assert!(!harness.exists(&made));
+}
+
+#[tokio::test]
+async fn a_tmp_dir_another_account_can_change_is_refused_before_mktemp() {
+    let Some(harness) = Harness::get() else {
+        return;
+    };
+    let _serial = SERIAL.lock().await;
+    let open = "/tmp/apvm-e2e-open";
+    let _undo = Undo {
+        harness: &harness,
+        command: format!("rm -rf -- '{open}'"),
+    };
+    // `open` is writable by everyone without the sticky bit: any account
+    // could rename a staging directory in it and put its own in place
+    // (P8.1 audit). `open/ftp` is safe by mode but owned by ftpuser, and
+    // `open/link` is ftpuser's link to `/tmp`; the unsafe ancestor is
+    // what refuses them first.
+    harness.root(&format!(
+        "install -d -m 0777 '{open}' && install -d -o ftpuser -g www-data -m 0755 '{open}/ftp' \
+         && ln -s /tmp '{open}/link' && chown -h ftpuser '{open}/link'"
+    ));
+    let cases = [
+        (
+            open.to_string(),
+            "others can write /tmp/apvm-e2e-open, which is not sticky",
+        ),
+        (
+            format!("{open}/ftp"),
+            "others can write /tmp/apvm-e2e-open, which is not sticky",
+        ),
+    ];
+    for (tmp, reason) in &cases {
+        let target = Target::new(&harness, "single", Some(tmp));
+        let site = target.staging_site().await;
+        let error = Staging::create(&target.transport, site).await.unwrap_err();
+        assert_eq!(error.code(), Code::StagingFailed, "{error}");
+        assert!(
+            error
+                .to_string()
+                .starts_with(&format!("refusing to stage in '{tmp}': {reason}; ")),
+            "{error}"
+        );
+    }
+    // Sticky, the parent no longer lets others swap entries: then the
+    // owner of `ftp` and of `link` is what is refused.
+    harness.root(&format!("chmod 1777 '{open}'"));
+    let cases = [
+        (
+            format!("{open}/ftp"),
+            "/tmp/apvm-e2e-open/ftp is owned by another account",
+        ),
+        (
+            format!("{open}/link"),
+            "the link /tmp/apvm-e2e-open/link is owned by another account",
+        ),
+    ];
+    for (tmp, reason) in &cases {
+        let target = Target::new(&harness, "single", Some(tmp));
+        let site = target.staging_site().await;
+        let error = Staging::create(&target.transport, site).await.unwrap_err();
+        assert_eq!(error.code(), Code::StagingFailed, "{error}");
+        assert!(
+            error
+                .to_string()
+                .starts_with(&format!("refusing to stage in '{tmp}': {reason}; ")),
+            "{error}"
+        );
+    }
+    let left = harness.root(&format!("find '{open}' -name 'apvm.*' | wc -l"));
+    assert_eq!(left, "0", "nothing was created");
+    // The same directory, sticky, is accepted for the identity.
+    let target = Target::new(&harness, "single", Some(open));
+    let site = target.staging_site().await;
+    let staging = Staging::create(&target.transport, site).await.unwrap();
+    let made = staging.dir().path().to_string();
+    assert!(made.starts_with(&format!("{open}/apvm.")), "{made}");
     assert_eq!(staging.remove().await, []);
     assert!(!harness.exists(&made));
 }

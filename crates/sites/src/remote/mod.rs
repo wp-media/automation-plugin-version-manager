@@ -154,7 +154,7 @@ pub use mux::{CONTROL_PERSIST_SECS, Multiplexing, NoMultiplexing};
 pub use quote::quote;
 pub use script::{FileMode, Nonce, Script, UploadScript, WpCli};
 pub use ssh::{HostKeyPolicy, SshOptions, SshTransport};
-pub use staging::{ChecksumTool, StagedZip, StagingDir};
+pub use staging::{ChecksumProgram, ChecksumTool, StagedZip, StagingDir};
 pub use transport::{BoxFuture, Delivery, Execution, Exit, Payload, Request, Transport};
 
 use crate::error::Error;
