@@ -1084,6 +1084,7 @@ Family "backwpup"
 | Activate pro while free is active, `--keep-siblings` | Plain activation in its own process; both end up active. Plan note: only one edition runs per request. That is pro, which loads first. Its install routine runs only if its version differs from the one free stored, so pro-only setup may not happen next to a free of the same version, exactly as from the dashboard. The boot check still runs |
 | Activate free and pro in one command | Needs `--keep-siblings` (else `variant_conflict`) when at least one is activated on request; activated in the given order. Items that will activate count, and so do targets already active that stay so (an `activate` no-op, `--if-installed replace` of an active plugin with `--activate`): `activate --project backwpup` with free active and pro inactive is `variant_conflict`, never a silent switch of free; skipped and blocked items do not count; siblings that were both active and are restored or stay so (reinstall, `reset --activate`, `activate` of both active) do not conflict |
 | `reset --activate` of an inactive pro while free is active | Switch, right before pro's activation (after the reset, so free's presence keeps the shared data, as a plain `reset` does); both stay active with `--keep-siblings`. An active pro is restored, never switches. Resetting both with `--activate` when either was inactive needs `--keep-siblings` (else `variant_conflict`) |
+| Switch done, then the activation or its boot check fails | No rollback: the sibling stays off and the target is not active (re-activating could hit the same fatal). The report says the sibling was switched off and not restored |
 | An active sibling's state cannot be read (e.g. hidden by a must-use plugin) | The switching item is `blocked` (`undetermined`) until `REGULAR_PLUGINS` is read: never guessed |
 | `install … --activate` with free + pro, or pro next to an active free | Same two rules: switch by default, both with `--keep-siblings` |
 | Uninstall / reset pro while free's state cannot be read | Allowed. Plan note: whether the shared data is kept is unknown (never implied either way); `REGULAR_PLUGINS` is read when a must-use plugin or drop-in may hide free |
@@ -1801,6 +1802,7 @@ Tracks: **lib** = `apvm-sites`/core, **cli**, **napi**.
 - **Tests:** `FakeTransport`:
   - no uninstall before every deactivation is verified;
   - a variant switch deactivates before it activates;
+  - a switch done, then a failed activation or boot check: the item is `failed`, the sibling is not re-activated, and the report says it was switched off and not restored;
   - a failed deactivation blocks its family members' pass 2 in the same batch only, not unrelated items;
   - transport loss → done/failed/unknown; the expected state with a non-zero exit or `Error:` → done + warning; an unexpected state → failed, whatever the exit code;
   - drift; health failure; hermetic fake-wp run;
