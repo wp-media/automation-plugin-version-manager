@@ -480,7 +480,8 @@ fn installed_plugins_get_the_tables_steps() {
         ),
         (
             "reset --activate",
-            &["reset x", "activate x (restore)", "boots x"],
+            // Inactive before: an activation on request (plan §6.9 switch).
+            &["reset x", "activate x", "boots x"],
             &["deactivate x", "reset x", "activate x (restore)", "boots x"],
             &[
                 "deactivate x --network",
@@ -1187,16 +1188,21 @@ fn installing_siblings_with_activate_follows_the_same_two_rules() {
         install_req(vec![pro.clone()], IfInstalled::Fail, activation(false)),
         input.clone(),
     );
+    // The switch runs right before the activation (plan §6.7): a failed
+    // install leaves free active.
     assert_eq!(
         steps(&plan),
         [
-            "deactivate backwpup (switch)",
             "install backwpup-pro#0",
             "own-full backwpup-pro",
+            "deactivate backwpup (switch)",
             "activate backwpup-pro",
             "boots backwpup-pro",
         ]
     );
+    let switch = &plan.steps[2];
+    assert_eq!((switch.phase, switch.item), (Phase::Activate, 0));
+    assert_eq!(switch.verify, Verify::Inactive);
     let plan = plan_on(
         install_req(vec![pro], IfInstalled::Fail, activation(true)),
         input,
@@ -1291,6 +1297,7 @@ fn replacing_a_variant_is_noted_and_follows_if_installed() {
         from: SiteVariant::Known("pro-de".into()),
         from_version: Some("1.0".into()),
         to: "pro-en".into(),
+        to_version: Some("5.7.7".into()),
     };
     assert_eq!(
         item(&plan, "backwpup-pro").notes,
@@ -1472,10 +1479,8 @@ fn activations_follow_requires_plugins_and_a_cycle_blocks() {
             "boots solo"
         ]
     );
-    assert_eq!(
-        plan.dependency_reads(),
-        [&slug("child"), &slug("parent"), &slug("solo")]
-    );
+    // child's requirement was read; parent's and solo's were not.
+    assert_eq!(plan.pending_reads.requires, slugs(&["parent", "solo"]));
     input.requires.insert(slug("parent"), slugs(&["child"]));
     let plan = plan_on(activate_req(all(), false), input);
     let cycle = BlockReason::DependencyCycle {
@@ -1793,7 +1798,7 @@ fn a_cycle_found_at_bind_blocks_its_plugins() {
 
 #[test]
 fn block_reasons_have_codes_and_messages() {
-    let cases: [(BlockReason, Code, &str); 9] = [
+    let cases: [(BlockReason, Code, &str); 10] = [
         (
             BlockReason::NotInstalled,
             Code::NotInstalled,
@@ -1813,6 +1818,15 @@ fn block_reasons_have_codes_and_messages() {
             BlockReason::Undetermined(Undetermined::UnknownStatus("x'y".into())),
             Code::Undetermined,
             "undetermined: unknown status 'x\\'y'",
+        ),
+        (
+            BlockReason::Undetermined(Undetermined::Sibling {
+                sibling: slug("backwpup"),
+                why: Box::new(Undetermined::Shadowed),
+            }),
+            Code::Undetermined,
+            "undetermined: cannot tell whether sibling 'backwpup' is active to switch it off \
+             (a must-use plugin or drop-in may hide it)",
         ),
         (
             BlockReason::VariantConflict(VariantConflict::SameSlug {
@@ -1848,4 +1862,463 @@ fn block_reasons_have_codes_and_messages() {
         assert_eq!(reason.code(), code);
         assert_eq!(reason.to_string(), message);
     }
+}
+
+// ---- switches, sibling conflicts and pending reads (audit of P6.1) ----
+
+/// `activate` of every regular plugin.
+fn activate_all() -> OperationRequest {
+    activate_req(
+        PluginSelection::All {
+            exclude: Vec::new(),
+        },
+        false,
+    )
+}
+
+/// `--activate` with these flags.
+fn activation(network: bool, keep_siblings: bool) -> Option<Activation> {
+    Some(Activation {
+        network,
+        keep_siblings,
+    })
+}
+
+#[test]
+fn reset_activate_of_an_inactive_plugin_switches_an_active_sibling() {
+    let plan = plan_on(
+        reset_req(named(&["backwpup-pro"]), true),
+        family_site(Some("active"), Some("inactive")),
+    );
+    assert_eq!(
+        steps(&plan),
+        [
+            "deactivate backwpup (switch)",
+            "reset backwpup-pro",
+            "activate backwpup-pro",
+            "boots backwpup-pro"
+        ]
+    );
+    assert_eq!(plan.steps[0].phase, Phase::Deactivate, "a removal: pass 1");
+    // Free is off during the reset, so the shared data goes too.
+    assert_eq!(
+        item(&plan, "backwpup-pro").notes,
+        [
+            PlanNote::Switch {
+                sibling: slug("backwpup")
+            },
+            PlanNote::SharedDataRemoved {
+                sibling: slug("backwpup")
+            }
+        ]
+    );
+}
+
+#[test]
+fn reset_activate_of_siblings_conflicts_unless_both_were_active() {
+    let both = || reset_req(PluginSelection::Project("backwpup".into()), true);
+    // Both restored: they were active together before.
+    let plan = plan_on(both(), family_site(Some("active"), Some("active")));
+    assert!(plan.items.iter().all(|i| i.disposition == Disposition::Act));
+    assert!(!steps(&plan).iter().any(|s| s.contains("(switch)")));
+    // One (or both) activated on request next to the other: a conflict
+    // (`reset` has no `--keep-siblings`).
+    for (free, pro) in [("inactive", "inactive"), ("active", "inactive")] {
+        let plan = plan_on(both(), family_site(Some(free), Some(pro)));
+        for name in ["backwpup", "backwpup-pro"] {
+            assert_eq!(
+                blocked_code(&plan, name),
+                Some(Code::VariantConflict),
+                "{free}/{pro}: {name}"
+            );
+        }
+        assert!(plan.steps.is_empty());
+    }
+}
+
+#[test]
+fn only_items_that_activate_count_for_the_sibling_conflict() {
+    // Free installed and active, pro absent: free is skipped, pro installs
+    // and switches free off.
+    let request = |policy| {
+        install_req(
+            vec![bwu("backwpup", "free"), bwu("backwpup-pro", "pro-en")],
+            policy,
+            activation(false, false),
+        )
+    };
+    for policy in [IfInstalled::Skip, IfInstalled::Fail] {
+        let plan = plan_on(request(policy), family_site(Some("active"), None));
+        assert_eq!(*disposition(&plan, "backwpup-pro"), Disposition::Act);
+        assert_eq!(
+            steps(&plan),
+            [
+                "install backwpup-pro#1",
+                "own-full backwpup-pro",
+                "deactivate backwpup (switch)",
+                "activate backwpup-pro",
+                "boots backwpup-pro"
+            ],
+            "{policy:?}"
+        );
+    }
+    // Free installed but inactive: skipped, and nothing to switch.
+    let plan = plan_on(
+        request(IfInstalled::Skip),
+        family_site(Some("inactive"), None),
+    );
+    assert_eq!(
+        *disposition(&plan, "backwpup"),
+        Disposition::Skipped(SkipReason::AlreadyInstalled)
+    );
+    assert!(item(&plan, "backwpup-pro").notes.is_empty());
+    // `activate --all`: free already active (no-op), pro switches it off.
+    let plan = plan_on(
+        activate_all(),
+        family_site(Some("active"), Some("inactive")),
+    );
+    assert_eq!(*disposition(&plan, "backwpup"), Disposition::NoOp);
+    assert_eq!(
+        steps(&plan),
+        [
+            "deactivate backwpup (switch)",
+            "activate backwpup-pro",
+            "boots backwpup-pro"
+        ]
+    );
+}
+
+#[test]
+fn an_undetermined_sibling_blocks_a_switch_until_the_regular_read() {
+    // A must-use backwpup.php may hide the regular free plugin.
+    let mut input = site(&[
+        ("backwpup.php", "must-use"),
+        ("backwpup-pro/backwpup.php", "inactive"),
+    ]);
+    let request = || activate_req(named(&["backwpup-pro"]), false);
+    let plan = plan_on(request(), input.clone());
+    let why = Undetermined::Sibling {
+        sibling: slug("backwpup"),
+        why: Box::new(Undetermined::Shadowed),
+    };
+    assert_eq!(
+        *disposition(&plan, "backwpup-pro"),
+        Disposition::Blocked(BlockReason::Undetermined(why))
+    );
+    assert!(plan.steps.is_empty());
+    assert!(plan.pending_reads.regular, "the planner asks for the read");
+    // With --keep-siblings nothing depends on it: no block, no read.
+    let plan = plan_on(activate_req(named(&["backwpup-pro"]), true), input.clone());
+    assert_eq!(
+        steps(&plan),
+        ["activate backwpup-pro", "boots backwpup-pro"]
+    );
+    assert!(!plan.pending_reads.regular);
+    // The read finds an active free behind it: switched off.
+    input.regular = Some(regular_list(&[
+        ("backwpup/backwpup.php", "active"),
+        ("backwpup-pro/backwpup.php", "inactive"),
+    ]));
+    let plan = plan_on(request(), input.clone());
+    assert_eq!(
+        steps(&plan),
+        [
+            "deactivate backwpup (switch)",
+            "activate backwpup-pro",
+            "boots backwpup-pro"
+        ]
+    );
+    assert!(!plan.pending_reads.regular);
+    // A pass-1 switch is ordered by what the plugins require.
+    assert_eq!(
+        plan.pending_reads.requires,
+        slugs(&["backwpup", "backwpup-pro"])
+    );
+    // Nothing regular behind it: no switch.
+    input.regular = Some(regular_list(&[("backwpup-pro/backwpup.php", "inactive")]));
+    let plan = plan_on(request(), input);
+    assert_eq!(
+        steps(&plan),
+        ["activate backwpup-pro", "boots backwpup-pro"]
+    );
+}
+
+#[test]
+fn an_ambiguous_sibling_blocks_a_switch() {
+    let input = site(&[
+        ("backwpup/a.php", "active"),
+        ("backwpup/b.php", "inactive"),
+        ("backwpup-pro/backwpup.php", "inactive"),
+    ]);
+    let plan = plan_on(activate_req(named(&["backwpup-pro"]), false), input);
+    assert_eq!(
+        blocked_code(&plan, "backwpup-pro"),
+        Some(Code::Undetermined)
+    );
+    assert!(!plan.pending_reads.regular, "the regular read cannot help");
+}
+
+#[test]
+fn a_reinstall_switches_after_its_install_and_deactivates_itself_in_pass_one() {
+    let request = |keep| {
+        install_req(
+            vec![bwu("backwpup-pro", "pro-en")],
+            IfInstalled::Reinstall,
+            activation(false, keep),
+        )
+    };
+    // Pro inactive, free active: pro's own uninstall runs while free is
+    // active (shared data kept), and free is switched off only right
+    // before pro's activation.
+    let plan = plan_on(
+        request(false),
+        family_site(Some("active"), Some("inactive")),
+    );
+    assert_eq!(
+        steps(&plan),
+        [
+            "own-owner backwpup-pro",
+            "uninstall backwpup-pro",
+            "install backwpup-pro#0",
+            "own-full backwpup-pro",
+            "deactivate backwpup (switch)",
+            "activate backwpup-pro",
+            "boots backwpup-pro"
+        ]
+    );
+    assert!(plan.steps.iter().all(|s| s.guards.is_empty()));
+    // A switch outside pass 1 orders nothing: no requirement to read.
+    assert!(plan.pending_reads.is_empty(), "{:?}", plan.pending_reads);
+    assert!(
+        item(&plan, "backwpup-pro")
+            .notes
+            .contains(&PlanNote::SharedDataKept {
+                sibling: slug("backwpup")
+            })
+    );
+    // Pro active: its own deactivation stays in pass 1, its activation
+    // restores (no switch).
+    let plan = plan_on(request(false), family_site(Some("active"), Some("active")));
+    assert_eq!(steps(&plan)[0], "deactivate backwpup-pro (reinstall)");
+    assert_eq!(plan.steps[0].phase, Phase::Deactivate);
+}
+
+#[test]
+fn network_on_a_single_site_is_an_input_error_for_every_item() {
+    let network = Activation {
+        network: true,
+        keep_siblings: false,
+    };
+    let input = site(&[("a/a.php", "active"), ("b/b.php", "inactive")]);
+    let request = OperationRequest::Activate {
+        plugins: named(&["a", "b", "absent"]),
+        activation: network,
+        health_check: true,
+    };
+    let plan = plan_on(request, input.clone());
+    for name in ["a", "b", "absent"] {
+        assert_eq!(
+            *disposition(&plan, name),
+            Disposition::Blocked(BlockReason::NetworkOnSingleSite),
+            "{name}"
+        );
+    }
+    assert!(plan.steps.is_empty());
+    // An install whose item would not activate (skipped, kept active).
+    let zips = Zips::new();
+    let zip = || PackageSource::zip(zips.package("a", "", &[]));
+    for policy in [IfInstalled::Skip, IfInstalled::Replace, IfInstalled::Fail] {
+        let request = install_req(vec![zip()], policy, activation(true, false));
+        let plan = plan_on(request, input.clone());
+        assert_eq!(
+            blocked_code(&plan, "a"),
+            Some(Code::InvalidInput),
+            "{policy:?}"
+        );
+    }
+    // Without --network nothing changes.
+    let plan = plan_on(activate_req(named(&["a"]), false), input);
+    assert_eq!(*disposition(&plan, "a"), Disposition::NoOp);
+}
+
+#[test]
+fn a_dependency_the_batch_switches_off_is_missing() {
+    let mut input = site(&[
+        ("backwpup/backwpup.php", "active"),
+        ("backwpup-pro/backwpup.php", "inactive"),
+        ("wp-rocket/wp-rocket.php", "inactive"),
+    ]);
+    input
+        .requires
+        .insert(slug("wp-rocket"), slugs(&["backwpup"]));
+    let plan = plan_on(
+        activate_req(named(&["backwpup-pro", "wp-rocket"]), false),
+        input.clone(),
+    );
+    assert!(steps(&plan).contains(&"deactivate backwpup (switch)".to_string()));
+    assert_eq!(
+        plan.warnings,
+        [PlanWarning::MissingDependency {
+            plugin: slug("wp-rocket"),
+            dependency: slug("backwpup")
+        }]
+    );
+    // Kept active with --keep-siblings: no warning.
+    let plan = plan_on(
+        activate_req(named(&["backwpup-pro", "wp-rocket"]), true),
+        input,
+    );
+    assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+}
+
+#[test]
+fn a_requirement_read_as_empty_is_read() {
+    let mut input = site(&[("a/a.php", "inactive")]);
+    let plan = plan_on(activate_req(named(&["a"]), false), input.clone());
+    assert_eq!(plan.pending_reads.requires, slugs(&["a"]));
+    input.requires.insert(slug("a"), Vec::new());
+    let plan = plan_on(activate_req(named(&["a"]), false), input);
+    assert!(plan.pending_reads.is_empty());
+}
+
+/// What a site really has: its rows, what a `REGULAR_PLUGINS` read returns,
+/// and each plugin's `Requires Plugins`.
+struct Truth {
+    /// `plugin list`.
+    rows: Vec<(&'static str, &'static str)>,
+    /// `REGULAR_PLUGINS`.
+    regular: Vec<(&'static str, &'static str)>,
+    /// `Requires Plugins`, by slug.
+    requires: Vec<(&'static str, &'static [&'static str])>,
+}
+
+/// Plan as P6.2 must: plan, read what the plan asks for, plan again until
+/// it is complete.
+///
+/// # Returns
+///
+/// The complete plan and how many passes it took.
+fn plan_until_complete(request: &OperationRequest, truth: &Truth) -> (BatchPlan<Unbound>, usize) {
+    let mut input = site(&truth.rows);
+    for pass in 1..=10 {
+        let batch = plan(
+            request.clone(),
+            PlanOptions::default(),
+            &hints(),
+            &[input.clone()],
+        )
+        .unwrap();
+        if batch.is_complete() {
+            return (batch, pass);
+        }
+        let pending = &batch.sites()[0].pending_reads;
+        if pending.regular {
+            input.regular = Some(regular_list(&truth.regular));
+        }
+        for wanted in &pending.requires {
+            let found = truth
+                .requires
+                .iter()
+                .find(|(name, _)| *name == wanted.as_str())
+                .map(|(_, deps)| slugs(deps))
+                .unwrap_or_default();
+            input.requires.insert(wanted.clone(), found);
+        }
+    }
+    panic!("the plan never completed");
+}
+
+#[test]
+fn planning_again_with_the_pending_reads_completes_the_plan() {
+    // child is hidden behind a must-use child.php and requires parent.
+    let truth = Truth {
+        rows: vec![("child.php", "must-use"), ("parent/parent.php", "inactive")],
+        regular: vec![
+            ("child/child.php", "inactive"),
+            ("parent/parent.php", "inactive"),
+        ],
+        requires: vec![("child", &["parent"])],
+    };
+    let request = activate_req(named(&["child", "parent"]), false);
+    let (batch, passes) = plan_until_complete(&request, &truth);
+    assert_eq!(passes, 3, "regular read, then the requirements it uncovers");
+    assert_eq!(
+        steps(&batch.sites()[0]),
+        [
+            "activate parent",
+            "boots parent",
+            "activate child",
+            "boots child"
+        ]
+    );
+    assert!(batch.bind(Vec::new()).is_ok());
+}
+
+#[test]
+fn an_incomplete_plan_does_not_bind() {
+    let input = site(&[("a/a.php", "inactive")]);
+    let batch = plan(
+        activate_req(named(&["a"]), false),
+        PlanOptions::default(),
+        &hints(),
+        &[input],
+    )
+    .unwrap();
+    assert!(!batch.is_complete());
+    let error = batch.bind(Vec::new()).unwrap_err();
+    assert_eq!(error.code(), Code::InvalidInput);
+    assert!(
+        error
+            .to_string()
+            .contains("site 's': the plan has pending reads: read them and plan again"),
+        "{error}"
+    );
+}
+
+#[test]
+fn packages_bind_by_slug_and_variant_in_any_order() {
+    let zips = Zips::new();
+    let request = install_req(
+        vec![bwu("backwpup-pro", "pro-de"), bwu("backwpup-pro", "pro-en")],
+        IfInstalled::Fail,
+        None,
+    );
+    let unbound = plan(request, PlanOptions::default(), &hints(), &[site(&[])]).unwrap();
+    let bound = unbound
+        .bind(vec![zips.pro("pro-en", "2"), zips.pro("pro-de", "1")])
+        .unwrap();
+    let version = |index| {
+        bound
+            .package(index)
+            .and_then(|p| p.headers().version.clone())
+    };
+    assert_eq!(version(0).as_deref(), Some("1"), "pro-de");
+    assert_eq!(version(1).as_deref(), Some("2"), "pro-en");
+}
+
+#[test]
+fn a_replaced_variant_note_gets_the_built_version_at_bind() {
+    let zips = Zips::new();
+    let request = install_req(
+        vec![bwu("backwpup-pro", "pro-en")],
+        IfInstalled::Replace,
+        None,
+    );
+    let input = family_site(None, Some("inactive"));
+    let unbound = plan(request, PlanOptions::default(), &hints(), &[input]).unwrap();
+    let note = |to_version: Option<&str>| PlanNote::VariantReplaced {
+        from: SiteVariant::Known("pro-de".into()),
+        from_version: Some("1.0".into()),
+        to: "pro-en".into(),
+        to_version: to_version.map(str::to_string),
+    };
+    assert_eq!(
+        item(&unbound.sites()[0], "backwpup-pro").notes,
+        [note(None)]
+    );
+    let bound = unbound.bind(vec![zips.pro("pro-en", "5.7.7")]).unwrap();
+    assert_eq!(
+        item(&bound.sites()[0], "backwpup-pro").notes,
+        [note(Some("5.7.7"))]
+    );
 }

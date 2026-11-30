@@ -4,10 +4,10 @@
 //!
 //! 1. refuses what is impossible: two variants of one slug
 //!    ([`source_check`]);
-//! 2. refuses activating siblings that conflict when active together
-//!    without `--keep-siblings` ([`sibling_conflicts`]), and otherwise
-//!    switches an active sibling off first (the planner's switch steps use
-//!    [`conflicting_siblings`]);
+//! 2. refuses activating siblings that conflict when active together in one
+//!    request without `--keep-siblings` ([`sibling_conflicts`]), and
+//!    otherwise switches an active sibling off first (the planner's switch
+//!    steps use [`conflicting_siblings`]);
 //! 3. states what the family's own guards will do ([`shared_data_note`],
 //!    [`variant_replaced`]).
 //!
@@ -89,45 +89,56 @@ pub(crate) fn data_siblings(hints: &PluginHints, slug: &Slug) -> Vec<Slug> {
         .unwrap_or_default()
 }
 
-/// The targets an activation request cannot have together: two or more
-/// members of one family that conflicts when active, activated without
-/// `--keep-siblings` (plan §6.9 "Activate free and pro in one command").
+/// An item of a plan that activates a plugin.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Activating<'a> {
+    /// The item's index.
+    pub(crate) item: usize,
+    /// The plugin activated.
+    pub(crate) slug: &'a Slug,
+    /// Whether the user asked for it (`activate`, `--activate`), rather
+    /// than it restoring an earlier activation.
+    pub(crate) requested: bool,
+}
+
+/// The items a request without `--keep-siblings` cannot activate together
+/// (plan §6.9 "Activate free and pro in one command"): two or more members
+/// of a family that conflicts when active, at least one of them requested.
+/// Restoring siblings that were active together before is no conflict.
 ///
 /// # Arguments
 ///
 /// * `hints` - What apvm knows about its plugins
-/// * `targets` - The slugs activated, in request order
+/// * `activating` - The items that will activate a plugin, in item order
 ///
 /// # Returns
 ///
-/// For each conflicting target's index, the conflict (its family members
-/// among the targets, in request order).
+/// For each conflicting item, the conflict (its family members among the
+/// activated plugins, in item order).
 pub(crate) fn sibling_conflicts(
     hints: &PluginHints,
-    targets: &[&Slug],
+    activating: &[Activating<'_>],
 ) -> BTreeMap<usize, VariantConflict> {
-    let mut by_family: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-    for (index, slug) in targets.iter().enumerate() {
-        if let Some(family) = family(hints, slug).filter(|f| f.traits.conflicts_when_active) {
+    let mut by_family: BTreeMap<&str, Vec<&Activating<'_>>> = BTreeMap::new();
+    for entry in activating {
+        if let Some(family) = family(hints, entry.slug).filter(|f| f.traits.conflicts_when_active) {
             by_family
                 .entry(family.project.name.as_str())
                 .or_default()
-                .push(index);
+                .push(entry);
         }
     }
     let mut out = BTreeMap::new();
-    for members in by_family.into_values().filter(|members| members.len() > 1) {
-        let slugs: Vec<Slug> = members
-            .iter()
-            .filter_map(|index| targets.get(*index).map(|slug| (*slug).clone()))
-            .collect();
-        for index in members {
-            out.insert(
-                index,
-                VariantConflict::Siblings {
-                    slugs: slugs.clone(),
-                },
-            );
+    for members in by_family.into_values() {
+        if members.len() < 2 || !members.iter().any(|m| m.requested) {
+            continue;
+        }
+        let slugs: Vec<Slug> = members.iter().map(|m| m.slug.clone()).collect();
+        for member in members {
+            let conflict = VariantConflict::Siblings {
+                slugs: slugs.clone(),
+            };
+            out.insert(member.item, conflict);
         }
     }
     out
@@ -238,10 +249,12 @@ pub(crate) fn shared_data_note(sibling: Slug, stays_active: bool) -> PlanNote {
 /// * `site` - The variant detected on the site, if the slug has variants
 /// * `site_version` - The installed version
 /// * `package` - The package's variant, if known
+/// * `package_version` - The package's version, if known
 pub(crate) fn variant_replaced(
     site: Option<&SiteVariant>,
     site_version: Option<&str>,
     package: Option<&str>,
+    package_version: Option<&str>,
 ) -> Option<PlanNote> {
     let (site, package) = (site?, package?);
     if matches!(site, SiteVariant::Known(name) if name == package) {
@@ -251,6 +264,7 @@ pub(crate) fn variant_replaced(
         from: site.clone(),
         from_version: site_version.map(str::to_string),
         to: package.to_string(),
+        to_version: package_version.map(str::to_string),
     })
 }
 
@@ -353,16 +367,38 @@ mod tests {
             slug("c2"),
             slug("solo"),
         );
-        let conflicts = sibling_conflicts(&hints, &[&solo, &pro, &c1, &free, &c2]);
+        let entry = |item, slug, requested| Activating {
+            item,
+            slug,
+            requested,
+        };
+        let conflicts = sibling_conflicts(
+            &hints,
+            &[
+                entry(0, &solo, true),
+                entry(1, &pro, true),
+                entry(2, &c1, true),
+                entry(4, &free, false),
+                entry(5, &c2, true),
+            ],
+        );
         let expected = VariantConflict::Siblings {
             slugs: vec![pro.clone(), free.clone()],
         };
         assert_eq!(
             conflicts,
-            BTreeMap::from([(1, expected.clone()), (3, expected)])
+            BTreeMap::from([(1, expected.clone()), (4, expected)]),
+            "a requested activation next to a restored sibling conflicts"
         );
-        assert!(sibling_conflicts(&hints, &[&pro]).is_empty());
-        assert!(sibling_conflicts(&hints, &[&c1, &c2]).is_empty());
+        assert!(sibling_conflicts(&hints, &[entry(0, &pro, true)]).is_empty());
+        assert!(
+            sibling_conflicts(&hints, &[entry(0, &c1, true), entry(1, &c2, true)]).is_empty(),
+            "a family that does not conflict when active"
+        );
+        assert!(
+            sibling_conflicts(&hints, &[entry(0, &pro, false), entry(1, &free, false)]).is_empty(),
+            "restoring siblings that were active together"
+        );
     }
 
     #[test]
@@ -423,16 +459,22 @@ mod tests {
     fn a_replaced_variant_is_noted_only_when_it_changes() {
         let de = SiteVariant::Known("pro-de".into());
         assert_eq!(
-            variant_replaced(Some(&de), Some("5.7.6"), Some("pro-en")),
+            variant_replaced(Some(&de), Some("5.7.6"), Some("pro-en"), Some("5.7.7")),
             Some(PlanNote::VariantReplaced {
                 from: de.clone(),
                 from_version: Some("5.7.6".into()),
                 to: "pro-en".into(),
+                to_version: Some("5.7.7".into()),
             })
         );
-        assert_eq!(variant_replaced(Some(&de), None, Some("pro-de")), None);
-        assert!(variant_replaced(Some(&SiteVariant::Unknown), None, Some("pro-de")).is_some());
-        assert_eq!(variant_replaced(None, None, Some("pro-de")), None);
-        assert_eq!(variant_replaced(Some(&de), None, None), None);
+        assert_eq!(
+            variant_replaced(Some(&de), None, Some("pro-de"), None),
+            None
+        );
+        assert!(
+            variant_replaced(Some(&SiteVariant::Unknown), None, Some("pro-de"), None).is_some()
+        );
+        assert_eq!(variant_replaced(None, None, Some("pro-de"), None), None);
+        assert_eq!(variant_replaced(Some(&de), None, None, None), None);
     }
 }
