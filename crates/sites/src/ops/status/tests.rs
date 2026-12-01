@@ -674,6 +674,35 @@ async fn each_kind_left_out_alone_makes_an_assertion_over_all_undetermined() {
 }
 
 #[tokio::test]
+async fn a_plain_all_query_tells_of_unreadable_rows_exactly_once() {
+    let list = r#"[{"name":"akismet","status":"active","version":"5.0","file":"akismet/akismet.php","title":"A"},{"name":null,"status":"inactive","version":"3","file":null,"title":"Bad"}]"#;
+    let fake = FakeTransport::new(replies([Reply::ok(list)]));
+    let all = PluginSelection::All {
+        exclude: Vec::new(),
+    };
+    let status = query_one(&fake, all, Expectations::new()).await;
+    let unreadable: Vec<&StatusWarning> = status
+        .warnings
+        .iter()
+        .filter(|w| {
+            matches!(
+                w,
+                StatusWarning::List(ListWarning::UnnamedPlugins { .. })
+                    | StatusWarning::Selection(PlanWarning::UnreadableRows { .. })
+            )
+        })
+        .collect();
+    assert_eq!(
+        unreadable,
+        [&StatusWarning::Selection(PlanWarning::UnreadableRows {
+            count: 1
+        })],
+        "{:?}",
+        status.warnings
+    );
+}
+
+#[tokio::test]
 async fn a_plugin_a_must_use_one_may_hide_is_resolved_by_the_regular_read() {
     let mu = r#"[{"name":"akismet","status":"must-use","version":"","file":"akismet.php","title":"MU"}]"#;
     let hex: String = "akismet/akismet.php"

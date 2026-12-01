@@ -879,9 +879,9 @@ pub async fn status_site(
     let observed = observe_all(&read, &input, &slugs, hints, &mut list_warns, reporter).await?;
     let unselected = unselected_rows(query, &input.plugins);
     let unnamed = match query.plugins {
-        PluginSelection::Slugs(_) => 0,
-        // Each one is an `Unselected` row already.
-        _ if is_checked_all(query) => 0,
+        // `--all`'s selection reports them (`UnreadableRows`), or under an
+        // assertion each is an `Unselected` row: never twice.
+        PluginSelection::Slugs(_) | PluginSelection::All { .. } => 0,
         _ => read.list.unnamed(),
     };
     let mut warnings: Vec<StatusWarning> = list_warnings(&read.notices, unnamed)

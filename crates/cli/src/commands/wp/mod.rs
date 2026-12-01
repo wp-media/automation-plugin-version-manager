@@ -6,7 +6,7 @@
 //!   it).
 //! - [`list`]: `apvm wp list`, read-only.
 //! - [`status`]: `apvm wp status`, `is-installed`, `is-active`, read-only
-//!   assertions (exit 0 met, 1 not met, 3 undetermined).
+//!   assertions (exit 0 met, 1 not met, 2 refused, 3 undetermined).
 //!
 //! Every command is a thin front end over `apvm_sites` (plan §8.1): this
 //! module parses arguments, renders, and picks the default locations
@@ -39,11 +39,14 @@ enum WpAction {
     /// (read-only)
     List(list::ListArgs),
     /// Show or assert whether plugins are installed or active, which
-    /// version and variant (exit 0 met, 1 not met, 3 cannot tell)
+    /// version and variant (exit 0 met, 1 not met, 2 refused, 3 cannot
+    /// tell)
     Status(status::StatusArgs),
-    /// Whether plugins are installed (exit 0 yes, 1 no, 3 cannot tell)
+    /// Whether plugins are installed (exit 0 yes, 1 no, 2 refused, 3 cannot
+    /// tell)
     IsInstalled(status::IsInstalledArgs),
-    /// Whether plugins are active (exit 0 yes, 1 no, 3 cannot tell)
+    /// Whether plugins are active (exit 0 yes, 1 no, 2 refused, 3 cannot
+    /// tell)
     IsActive(status::IsActiveArgs),
 }
 
