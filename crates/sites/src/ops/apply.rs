@@ -57,26 +57,30 @@
 //! [`ItemWarning::OwnershipUnsupported`]; policy `off` runs nothing.
 //! Nothing runs as root.
 //!
-//! Not run by this build yet: installs (P8.2: `blocked`).
-//! [`SiteManager::plan`](crate::SiteManager::plan) blocks them at plan
-//! time; the executor blocks them again before anything runs
-//! ([`Unavailable`]).
+//! **Installs** (plan §6.7): the packages of the site's install steps are
+//! staged before its first step ([`install::with_staging`]); an item whose
+//! package could not be staged is `blocked` with the staging code before
+//! anything of it runs. `wp plugin install <staged zip> [--force]` is then
+//! a step like the others (its timeout [`install::install_timeout`]),
+//! verified by the package's main file and version; the staging directory
+//! is removed after the last step, or left to the 24 h sweep after an
+//! in-flight command ([`SiteWarning::Staging`]).
 
 use std::sync::{Mutex, PoisonError};
 
 use crate::error::{Code, Error};
 use crate::inventory::OwnershipPolicy;
 use crate::ops::events::{BOOT_CHECK, SiteCommands, target_label};
-use crate::ops::model::{
-    Action, Cause, Disposition, OwnCheck, Phase, PlanItem, SitePlan, Step, Unavailable,
-};
+use crate::ops::install::{self, STAGING, Stage, Uploads};
+use crate::ops::model::{Action, Cause, Disposition, OwnCheck, Phase, PlanItem, SitePlan, Step};
 use crate::ops::ownership::run::{OwnEnd, OwnRequest, Ownership};
 use crate::ops::ownership::{Allowed, OwnershipReport, entry_of, unfixable_message};
 use crate::ops::plan::PlannedSource;
 use crate::ops::report::{
-    ItemReport, ItemWarning, Outcome, SiteError, SiteReport, StepDone, StepFailure,
+    ItemReport, ItemWarning, Outcome, SiteError, SiteReport, SiteWarning, StepDone, StepFailure,
 };
 use crate::ops::runner::Retries;
+use crate::ops::staging::{StagedPackage, StagingSite, StagingWarning};
 use crate::ops::verify::{Expect, Observed, expect_after, expect_before};
 use crate::progress::{SiteEvent, SiteReporter};
 use crate::remote::BoxFuture;
@@ -779,6 +783,11 @@ pub(crate) struct Executor<'a, 't> {
     lost: Mutex<Option<String>>,
     /// The site's `ownership` policy.
     policy: OwnershipPolicy,
+    /// Where an install's packages are staged, or why they cannot be
+    /// (`None`: not given, so installs are blocked).
+    staging: Option<std::result::Result<StagingSite, SiteError>>,
+    /// The packages staged for this run's install steps.
+    uploads: Mutex<Uploads>,
 }
 
 impl<'a, 't> Executor<'a, 't> {
@@ -808,6 +817,8 @@ impl<'a, 't> Executor<'a, 't> {
             heartbeat: None,
             lost: Mutex::new(None),
             policy: OwnershipPolicy::default(),
+            staging: None,
+            uploads: Mutex::new(Uploads::default()),
         }
     }
 
@@ -835,6 +846,22 @@ impl<'a, 't> Executor<'a, 't> {
         self
     }
 
+    /// The same executor, staging install packages as `site` says (plan
+    /// §6.6), or blocking installs with its error.
+    ///
+    /// # Arguments
+    ///
+    /// * `site` - The site's staging settings ([`StagingSite::new`]), or
+    ///   why it has none
+    #[must_use = "the builder returns the changed value"]
+    pub(crate) fn with_staging(
+        mut self,
+        site: std::result::Result<StagingSite, SiteError>,
+    ) -> Self {
+        self.staging = Some(site);
+        self
+    }
+
     /// Run every step and report each item (tests: the manager uses
     /// [`Executor::execute`]).
     #[cfg(test)]
@@ -843,10 +870,60 @@ impl<'a, 't> Executor<'a, 't> {
     }
 
     /// Run every step: each item's report, and the command left running
-    /// on the site, if any ([`Executed::in_flight`]).
+    /// on the site, if any ([`Executed::in_flight`]). An install stages
+    /// its packages first and removes them last (or leaves them after an
+    /// in-flight command), whatever the steps did.
     pub(crate) async fn execute(&self) -> Executed {
+        let wanted = install::sources_to_stage(self.plan);
+        if wanted.is_empty() {
+            return self.run_steps(Uploads::default()).await;
+        }
+        let recorder = self.commands.recording(self.session.transport(), STAGING);
+        let stage = Stage {
+            transport: &recorder,
+            site: self.staging.clone().unwrap_or_else(|| {
+                Err(SiteError::new(
+                    Code::InvalidInput,
+                    "no staging directory is configured for this run",
+                ))
+            }),
+            sources: self.sources,
+            wanted,
+            heartbeat: Some(self),
+            reporter: self.reporter,
+            site_id: &self.plan.site,
+        };
+        let (mut executed, warnings) =
+            install::with_staging(stage, |uploads| self.run_steps(uploads)).await;
+        self.warn_staging(&mut executed.report, warnings);
+        executed
+    }
+
+    /// Report each staging finding as an event and in the site's report.
+    ///
+    /// # Arguments
+    ///
+    /// * `report` - The site's report
+    /// * `warnings` - The findings
+    fn warn_staging(&self, report: &mut SiteReport, warnings: Vec<StagingWarning>) {
+        for warning in warnings {
+            self.reporter.report(&SiteEvent::SiteWarning {
+                site: self.plan.site.clone(),
+                message: warning.to_string(),
+            });
+            report.warnings.push(SiteWarning::Staging(warning));
+        }
+    }
+
+    /// Run every step with `uploads` staged.
+    ///
+    /// # Arguments
+    ///
+    /// * `uploads` - The install packages on the server
+    async fn run_steps(&self, uploads: Uploads) -> Executed {
         let mut items: Vec<ItemRun> = self.plan.items.iter().map(|_| ItemRun::default()).collect();
-        self.block_unavailable(&mut items);
+        self.block_unstaged(&mut items, &uploads);
+        *self.uploads.lock().unwrap_or_else(PoisonError::into_inner) = uploads;
         let mut ends: Vec<Option<StepEnd>> = vec![None; self.plan.steps.len()];
         let mut snapshot: Option<Snapshot> = None;
         let mut files_changed = false;
@@ -931,24 +1008,28 @@ impl<'a, 't> Executor<'a, 't> {
         Some(reason)
     }
 
-    /// Items that need a step this build cannot run ([`Unavailable::of`]:
-    /// an install, or nothing but ownership checks): `blocked` before
-    /// anything runs. [`SiteManager::plan`](crate::SiteManager::plan)
-    /// blocks them already; this keeps a plan from elsewhere (the pure
-    /// planner) from running them.
+    /// Items whose package could not be staged: `blocked` with the
+    /// staging code before any of their steps runs (a reinstall's
+    /// deactivation and uninstall included).
     ///
     /// # Arguments
     ///
     /// * `items` - The items' runs
-    fn block_unavailable(&self, items: &mut [ItemRun]) {
+    /// * `uploads` - What staging left
+    fn block_unstaged(&self, items: &mut [ItemRun], uploads: &Uploads) {
         for (index, item) in items.iter_mut().enumerate() {
-            let actions = self.plan.steps.iter().filter(|step| step.item == index);
-            if let Some(what) = Unavailable::of(actions.map(|step| &step.action)) {
-                item.ending = Some(Ending::new(
-                    Outcome::Blocked,
-                    Code::InvalidInput,
-                    what.to_string(),
-                ));
+            let sources = self
+                .plan
+                .steps
+                .iter()
+                .filter(|step| step.item == index)
+                .filter_map(|step| match step.action {
+                    Action::Install { source, .. } => Some(source),
+                    _ => None,
+                });
+            if let Some(why) = uploads.unstaged_of(sources) {
+                let ending = Ending::new(Outcome::Blocked, why.code, why.message.clone());
+                item.ending = Some(ending);
             }
         }
     }
@@ -1089,7 +1170,6 @@ impl<'a, 't> Executor<'a, 't> {
                 };
                 own_verdict(place, end, allowed, ownership)
             }
-            Action::Install { .. } => stop(Code::InvalidInput, Unavailable::Install.to_string()),
             action => match self
                 .mutate(index, step, action, snapshot, files_changed)
                 .await
@@ -1154,23 +1234,11 @@ impl<'a, 't> Executor<'a, 't> {
         snapshot: &mut Option<Snapshot>,
         files_changed: &mut bool,
     ) -> std::result::Result<Verdict, (Code, String)> {
-        let (Some(op), Some(expect)) = (
-            target_op(action),
-            expect_after(step.verify, self.package(action)),
-        ) else {
+        let Some(expect) = expect_after(step.verify, self.package(action)) else {
             return Err((Code::InvalidInput, "this step cannot be run".into()));
         };
         let slug = action.slug();
-        let result = {
-            let Some(target) = snapshot.as_ref().and_then(|s| s.target(slug)) else {
-                return Err((
-                    Code::Undetermined,
-                    format!("'{slug}' cannot be named in a command"),
-                ));
-            };
-            self.commands.run_on(self.session, &target, op).await
-        };
-        let command = target_label(op, slug);
+        let (command, result) = self.send(action, snapshot.as_ref()).await?;
         let sent = match result {
             Ok(run) => {
                 let output = run.output();
@@ -1198,6 +1266,67 @@ impl<'a, 't> Executor<'a, 't> {
         let reread = self.observe(snapshot, slug).await;
         let before = expect_before(action, step.verify);
         Ok(decide(index, sent, reread, &before, &expect))
+    }
+
+    /// Send `action`'s command: an install of its staged package, or a
+    /// lifecycle command on the plugin as `snapshot` names it.
+    ///
+    /// # Arguments
+    ///
+    /// * `action` - The step's action
+    /// * `snapshot` - The last read (the precondition read it)
+    ///
+    /// # Returns
+    ///
+    /// What ran, for people, and its result.
+    ///
+    /// # Errors
+    ///
+    /// The code and message when nothing could be sent (nothing ran).
+    async fn send(
+        &self,
+        action: &Action,
+        snapshot: Option<&Snapshot>,
+    ) -> std::result::Result<(String, crate::Result<crate::session::CommandRun>), (Code, String)>
+    {
+        let slug = action.slug();
+        if let Action::Install { source, mode, .. } = action {
+            let staged = self.staged(*source).ok_or_else(|| {
+                let message = format!("the package of '{slug}' was not staged");
+                (Code::InvalidInput, message)
+            })?;
+            let label = crate::ops::events::install_label(&staged.zip, *mode);
+            let timeout = install::install_timeout(self.session.timeout());
+            let result = self
+                .commands
+                .install(self.session, &staged.zip, *mode, timeout)
+                .await;
+            return Ok((label, result));
+        }
+        let Some(op) = target_op(action) else {
+            return Err((Code::InvalidInput, "this step cannot be run".into()));
+        };
+        let Some(target) = snapshot.and_then(|s| s.target(slug)) else {
+            return Err((
+                Code::Undetermined,
+                format!("'{slug}' cannot be named in a command"),
+            ));
+        };
+        let result = self.commands.run_on(self.session, &target, op).await;
+        Ok((target_label(op, slug), result))
+    }
+
+    /// The staged package of `source`, if staging put it on the server.
+    ///
+    /// # Arguments
+    ///
+    /// * `source` - An install's source
+    fn staged(&self, source: usize) -> Option<StagedPackage> {
+        self.uploads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .staged(source)
+            .cloned()
     }
 
     /// The package an install action installs.

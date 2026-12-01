@@ -151,6 +151,25 @@ impl<'t> Session<'t> {
     /// a WordPress user (nothing ran); or [`Error::InvalidInput`] if the
     /// command cannot be built (never for this crate's commands).
     pub async fn run(&self, command: &WpCommand) -> Result<CommandRun> {
+        self.run_with_timeout(command, self.timeout).await
+    }
+
+    /// [`Session::run`] with its own timeout instead of the site's (an
+    /// install's, plan §6.1 item 7).
+    ///
+    /// # Arguments
+    ///
+    /// * `command` - The WP-CLI command
+    /// * `timeout` - How long it may run
+    ///
+    /// # Errors
+    ///
+    /// As [`Session::run`].
+    pub(crate) async fn run_with_timeout(
+        &self,
+        command: &WpCommand,
+        timeout: Duration,
+    ) -> Result<CommandRun> {
         if command.kind().targets_plugin() {
             return Err(Error::InvalidInput {
                 subject: "session command".into(),
@@ -164,7 +183,7 @@ impl<'t> Session<'t> {
                 )],
             });
         }
-        self.execute(command).await
+        self.execute(command, timeout).await
     }
 
     /// Run `op` on `target`, a plugin resolved in one of this session's
@@ -182,7 +201,7 @@ impl<'t> Session<'t> {
     /// (nothing ran); otherwise [`Session::run`]'s errors.
     pub async fn run_on(&self, target: &SiteTarget<'_>, op: TargetOp) -> Result<CommandRun> {
         let resolved = self.target(target)?;
-        self.execute(&op.command(resolved)).await
+        self.execute(&op.command(resolved), self.timeout).await
     }
 
     /// Run any command as the site's identity.
@@ -190,11 +209,12 @@ impl<'t> Session<'t> {
     /// # Arguments
     ///
     /// * `command` - The WP-CLI command
-    async fn execute(&self, command: &WpCommand) -> Result<CommandRun> {
+    /// * `timeout` - How long it may run
+    async fn execute(&self, command: &WpCommand, timeout: Duration) -> Result<CommandRun> {
         let wp = self.base(command.kind())?.command(command)?;
         let nonce = Nonce::random();
         let script = Script::wp(nonce.clone(), self.identity(), &wp);
-        let execution = call(self.transport, script, self.timeout).await?;
+        let execution = call(self.transport, script, timeout).await?;
         let Exit::Status(exit_code) = execution.exit() else {
             return Err(Error::Killed {
                 exit: execution.exit(),

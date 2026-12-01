@@ -500,42 +500,6 @@ pub enum BlockReason {
         /// Every plugin left without an activation order, in item order.
         members: Vec<Slug>,
     },
-    /// It needs a step this build cannot run yet ([`Unavailable`]).
-    Unavailable(Unavailable),
-}
-
-/// A step this build cannot run yet: its item is blocked (`invalid_input`)
-/// when [`SiteManager::plan`](crate::SiteManager::plan) plans it, so a dry
-/// run shows it, and again before anything runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Unavailable {
-    /// Installing a package (arrives with P8.2).
-    Install,
-}
-
-impl Unavailable {
-    /// What an item whose steps run `actions` needs that this build cannot
-    /// run: any install.
-    ///
-    /// # Arguments
-    ///
-    /// * `actions` - The item's steps' actions
-    pub(crate) fn of<'a>(actions: impl IntoIterator<Item = &'a Action>) -> Option<Self> {
-        actions
-            .into_iter()
-            .any(|action| matches!(action, Action::Install { .. }))
-            .then_some(Self::Install)
-    }
-}
-
-impl std::fmt::Display for Unavailable {
-    /// What is not available, in words.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Install => "installing packages is not available in this build yet (P8.2)",
-        })
-    }
 }
 
 impl BlockReason {
@@ -552,7 +516,6 @@ impl BlockReason {
             Self::NetworkOnSingleSite => Code::InvalidInput,
             Self::WpUserMissing => Code::WpUserMissing,
             Self::DependencyCycle { .. } => Code::DependencyCycle,
-            Self::Unavailable(_) => Code::InvalidInput,
         }
     }
 }
@@ -586,7 +549,6 @@ impl std::fmt::Display for BlockReason {
                     join(members)
                 )
             }
-            Self::Unavailable(what) => what.fmt(f),
         }
     }
 }

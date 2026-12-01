@@ -59,7 +59,7 @@ use super::model::{
     Action, Activation, BlockReason, Cause, Disposition, IfInstalled, Installed, Now,
     OperationKind, OperationRequest, OwnCheck, PackageSource, PendingReads, Phase, PlanFacts,
     PlanItem, PlanNote, PlanOptions, PlanUser, PlanWarning, PluginSelection, SiteInput, SitePlan,
-    SkipReason, Step, Unavailable, Undetermined, VariantConflict, Verify,
+    SkipReason, Step, Undetermined, VariantConflict, Verify,
 };
 use super::order::{self, DepInfo};
 use super::report::SiteFailure;
@@ -205,42 +205,6 @@ impl BatchPlan<Unbound> {
     /// The build sources that wait for their package.
     pub fn pending(&self) -> impl Iterator<Item = &PlannedSource> {
         self.sources.iter().filter(|source| source.is_pending())
-    }
-
-    /// The same plan, its items that need a step this build cannot run
-    /// ([`Unavailable::of`]) blocked with [`BlockReason::Unavailable`]
-    /// (their steps dropped, the plans finished again), so a dry run shows
-    /// them blocked and `bind` keeps them so. Run by
-    /// [`SiteManager::plan`](crate::SiteManager::plan), not by [`plan`]:
-    /// the planner itself plans every operation.
-    pub(crate) fn block_unavailable(mut self) -> Self {
-        for draft in &mut self.drafts {
-            let blocked: Vec<(usize, Unavailable)> = draft
-                .items
-                .iter()
-                .enumerate()
-                .filter(|(_, item)| item.disposition == Disposition::Act)
-                .filter_map(|(index, _)| {
-                    let actions = draft.steps.iter().filter(|step| step.item == index);
-                    Unavailable::of(actions.map(|step| &step.action)).map(|what| (index, what))
-                })
-                .collect();
-            for (index, what) in &blocked {
-                if let Some(item) = draft.items.get_mut(*index) {
-                    item.disposition = Disposition::Blocked(BlockReason::Unavailable(*what));
-                    drop_step_notes(&mut item.notes);
-                }
-            }
-            draft
-                .steps
-                .retain(|step| !blocked.iter().any(|(index, _)| *index == step.item));
-        }
-        self.sites = self
-            .drafts
-            .iter()
-            .map(|draft| finish(draft, &self.sources, &self.hints))
-            .collect();
-        self
     }
 
     /// The same plan with `warnings` added to its batch-level warnings.
