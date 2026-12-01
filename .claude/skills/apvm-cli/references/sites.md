@@ -973,8 +973,13 @@ each verified by re-reading `wp plugin list`. Each run writes
   read blocks the switch (`undetermined`). `deactivate` never touches
   siblings.
 - **Multisite:** `--network` on a single site → every item on that site
-  `blocked` (`invalid_input`); mutations on a multisite are `blocked`
-  (`multisite_unsupported`) in this release.
+  `blocked` (`invalid_input`). A network-only plugin (`Network: true`,
+  read from the site, or a zip's or build's header) is activated with
+  `--network` and verified `active-network` even without the flag. A plain
+  `deactivate` of a network-active plugin deactivates it network-wide and
+  leaves other sites' own activations alone (only removals clear them,
+  below); if the current site also activated it on its own, the item ends
+  `failed` showing `active`.
 - **Confirmation:** only a switch asks: `Apply N changes on M sites
   (switches an active sibling off)? [y/N]`. Without a terminal `-y` is
   required (`confirmation_required`, exit 1, after the plan; nothing
@@ -1010,8 +1015,9 @@ question go to stderr.
 - dry run: `{schema, operation, dry_run: true, ok, confirmation: [reason]
   | null, sites: [{site, wp_user: {id, login, source} | null, items:
   [{plugin, now: {status, version, variant, variant_known}, disposition,
-  code, message, steps: [{action, plugin, network, text}], notes: [{kind,
-  message}]}], warnings: [{kind, message}]}], failed: [{site, code,
+  code, message, steps: [{action, plugin, network, subsite: {id, url} |
+  null, text}], notes: [{kind, message}]}], warnings: [{kind, message}]}],
+  failed: [{site, code,
   message}], warnings, log}`;
 - result: `{schema, operation, dry_run: false, ok, files_changed, sites:
   [{site, ok, files_changed, wp_user, error: {code, message} | null,
@@ -1026,9 +1032,11 @@ question go to stderr.
 `outcome`: `done`, `no-op`, `skipped`, `blocked`, `failed`, `unknown`
 (the state after a lost connection or a boot check that did not finish is
 not known; the site's later steps stop). Step `action`: `activate`,
-`deactivate`, `switch_off`, `boot_check`, …; note kinds `switch`,
-`sibling_stays_active`, …; warning kinds `no_load_skips_others`,
-`missing_dependency`, `stale_lock_removed`, `lock_left_in_flight`, ….
+`deactivate`, `switch_off`, `boot_check`, `deactivate_subsite` (with its
+`subsite`), …; note kinds `switch`, `sibling_stays_active`,
+`subsite_activations_not_restored`, …; warning kinds
+`no_load_skips_others`, `missing_dependency`, `network_only_restore`,
+`stale_lock_removed`, `lock_left_in_flight`, ….
 
 ### Exit codes
 
@@ -1079,6 +1087,17 @@ uninstall routine runs even behind a guard like BackWPup's (WP-CLI's own
   is a file change like the others.
 - **`DISALLOW_FILE_MODS`:** a site that sets it blocks every item
   (`file_mods_disallowed`) unless `--allow-file-mods`.
+- **Multisite:** pass 1 also deactivates the plugin on every other site
+  of the network that activated it on its own (`deactivate on site 2
+  (http://multi.test/sub1/)`: `wp --url=<that site> plugin deactivate`,
+  after the network deactivation), and on the current site when it is
+  network-active and also in the site's own list. The site list and each
+  site's own activations are read from the database (one query per site)
+  before the plan; each such step first checks that its URL loads that
+  very site and that the plugin is still active there (else `undetermined`
+  / `state_drifted`), and is verified by the same read. A site whose URL
+  cannot be passed blocks the item (`undetermined`). A plugin network-active
+  on another network of a multi-network install is not seen.
 - **Ownership before removal** (`uninstall`, `delete`, not `reset`; site
   `ownership` `mirror`/`check`): every entry of the plugin folder must
   have the plugins directory's owner and group. **At plan time** a
@@ -1239,6 +1258,16 @@ PLUGINS group): the zips', then the build's.
   plugin files`), `reinstall` (`removes plugin data and files`) and a
   switch ask first (`-y` without a terminal). A confirmed plan that
   gains a reason once its packages are bound is asked again (same rules).
+- **Multisite:** a network-only package (`Network: true`) is activated
+  with `--network`. A `reinstall` deactivates it on the other sites that
+  activated it on their own (as `uninstall`) and does not activate it
+  there again (note `subsite_activations_not_restored`); restoring a
+  plugin that was active on this site alone from a network-only package
+  re-activates it network-wide: warning `network_only_restore` and the
+  confirmation reason `re-activates a plugin network-wide`. A build's
+  header is known only once built, so that reason can appear after the
+  first question: the changed plan is shown (`The plan changed once its
+  packages were ready (…):`) and asked again.
 - Plan actions name what each install brings: `install 1.2.0 → check/repair
   ownership → activate → boot check`, `replace files pro-de 5.7.6 → pro-en
   5.7.7 (data kept, stays active)`. Results: `✓ shop  child  done

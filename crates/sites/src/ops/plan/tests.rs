@@ -804,18 +804,19 @@ fn unknown_statuses_and_ambiguous_slugs_are_undetermined() {
 // ---- site gates ----
 
 #[test]
-fn multisite_mutations_are_blocked_until_p10_but_reads_are_not() {
+fn multisite_mutations_are_planned_like_any_other_site() {
     let mut input = site(&[("a/a.php", "active-network"), ("b/b.php", "inactive")]);
     input.facts.multisite = true;
     let plan = plan_on(uninstall_req(named(&["a", "b"])), input.clone());
     for name in ["a", "b"] {
-        assert_eq!(blocked_code(&plan, name), Some(Code::MultisiteUnsupported));
+        assert_eq!(*disposition(&plan, name), Disposition::Act);
     }
-    assert!(plan.steps.is_empty());
+    // A removal first reads the other sites' activations (plan §6.11).
+    assert!(plan.pending_reads.subsites);
     let check = plan_on(ownership_req(named(&["a"]), false), input.clone());
     assert_eq!(*disposition(&check, "a"), Disposition::Act);
     let fix = plan_on(ownership_req(named(&["a"]), true), input.clone());
-    assert_eq!(blocked_code(&fix, "a"), Some(Code::MultisiteUnsupported));
+    assert_eq!(*disposition(&fix, "a"), Disposition::Act);
     // A no-op stays a no-op.
     let plan = plan_on(activate_req(named(&["a"]), false), input);
     assert_eq!(*disposition(&plan, "a"), Disposition::NoOp);
@@ -2231,7 +2232,7 @@ fn a_cycle_found_at_bind_blocks_its_plugins() {
 
 #[test]
 fn block_reasons_have_codes_and_messages() {
-    let cases: [(BlockReason, Code, &str); 11] = [
+    let cases: [(BlockReason, Code, &str); 10] = [
         (
             BlockReason::NotInstalled,
             Code::NotInstalled,
@@ -2282,11 +2283,6 @@ fn block_reasons_have_codes_and_messages() {
             BlockReason::FileModsDisallowed,
             Code::FileModsDisallowed,
             "the site sets DISALLOW_FILE_MODS",
-        ),
-        (
-            BlockReason::MultisiteUnsupported,
-            Code::MultisiteUnsupported,
-            "changes on a multisite are not supported",
         ),
         (
             BlockReason::NetworkOnSingleSite,

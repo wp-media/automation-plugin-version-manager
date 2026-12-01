@@ -329,8 +329,7 @@ fn check_added(added: Vec<BindConfirmation>, allowed: bool) -> Result<()> {
 /// * `plan` - The plan as confirmed
 /// * `bind` - Binds it ([`BuiltPackages::bind`])
 /// * `reasons_of` - A plan's bind-sensitive reasons ([`site_reasons`];
-///   tests pass their own: the multisite gate keeps the planner from
-///   making a plan with one until P10.2)
+///   tests pass their own to pin when it is read)
 /// * `allowed` - Whether new reasons are allowed
 ///
 /// # Errors

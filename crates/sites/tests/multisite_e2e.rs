@@ -15,8 +15,11 @@
 //! - a configured WordPress user who is a site administrator but not a
 //!   super admin is `wp_user_invalid` (network activation needs a super
 //!   admin, plan §6.16, rev 19);
-//! - multisite mutations stay blocked (`multisite_unsupported`) until
-//!   P10.2.
+//! - mutations (P10.2): a network-only plugin activated without
+//!   `--network` is network-activated and verified so; an uninstall of a
+//!   plugin active only on `sub1` deactivates it there first (`--url`),
+//!   verified by the network read, then removes it (files and `sub1`'s
+//!   activation gone).
 //!
 //! Gated like `probe_e2e.rs`: every test returns at once unless
 //! `APVM_E2E_SITES=1` and the harness address are set
@@ -28,8 +31,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use apvm_sites::ops::model::{
-    BlockReason, Disposition, OperationRequest, PlanOptions, PluginSelection,
+    Action, Activation, Disposition, OperationRequest, PlanOptions, PluginSelection, SitePlan,
+    Verify,
 };
+use apvm_sites::ops::report::Outcome;
 use apvm_sites::remote::{HostKeyPolicy, SshOptions, SshTransport};
 use apvm_sites::session::TargetOp;
 use apvm_sites::wp::{ActivationScope, DeactivateMode, Slug, WpCommand, parse};
@@ -382,16 +387,15 @@ async fn a_site_administrator_who_is_not_a_super_admin_is_an_invalid_wp_user() {
     );
 }
 
-#[tokio::test]
-async fn multisite_changes_stay_blocked_until_p10_2() {
-    let Some(harness) = Harness::get() else {
-        return;
-    };
-    let _serial = SERIAL.lock().await;
-    let _reset = ResetMulti;
-    install(&harness, "apvm-ms-site", false);
+/// The manager of harness site `multi`, reached as `deploy`; the sandbox
+/// keeps the transport's files.
+///
+/// # Arguments
+///
+/// * `harness` - The harness
+fn multi_manager(harness: &Harness) -> (SiteManager, tempfile::TempDir) {
     let sandbox = sandbox();
-    let inventory = inventory(&harness, sandbox.path(), "multi", |_| {});
+    let inventory = inventory(harness, sandbox.path(), "multi", |_| {});
     let options = SshOptions::new()
         .with_host_keys(HostKeyPolicy::Strict)
         .with_home(sandbox.path().join("home"))
@@ -401,9 +405,20 @@ async fn multisite_changes_stay_blocked_until_p10_2() {
         PluginHints::default(),
         SessionOptions::new(options),
     );
-    let request = OperationRequest::Uninstall {
-        plugins: PluginSelection::Slugs(vec![slug("apvm-ms-site")]),
-    };
+    (manager, sandbox)
+}
+
+/// Plan `request` on `multi` (no site may fail), then apply it; the plan
+/// and the report.
+///
+/// # Arguments
+///
+/// * `manager` - The manager ([`multi_manager`])
+/// * `request` - What to do
+async fn plan_and_apply(
+    manager: &SiteManager,
+    request: OperationRequest,
+) -> (SitePlan, apvm_sites::ops::report::Report) {
     let plan = manager
         .plan(
             request,
@@ -414,12 +429,97 @@ async fn multisite_changes_stay_blocked_until_p10_2() {
         .await
         .unwrap();
     assert!(plan.failed().is_empty(), "{:?}", plan.failed());
-    let site = &plan.sites()[0];
-    assert_eq!(
-        site.items[0].disposition,
-        Disposition::Blocked(BlockReason::MultisiteUnsupported)
+    let site = plan.sites()[0].clone();
+    let report = manager
+        .apply(plan.bind(Vec::new()).unwrap(), &NullReporter)
+        .await;
+    (site, report)
+}
+
+#[tokio::test]
+async fn a_network_only_plugin_is_network_activated_without_asking_for_it() {
+    let Some(harness) = Harness::get() else {
+        return;
+    };
+    let _serial = SERIAL.lock().await;
+    let _reset = ResetMulti;
+    install(&harness, "apvm-ms-net", true);
+    let (manager, _sandbox) = multi_manager(&harness);
+    let request = OperationRequest::Activate {
+        plugins: PluginSelection::Slugs(vec![slug("apvm-ms-net")]),
+        activation: Activation::default(),
+        health_check: true,
+    };
+    let (site, report) = plan_and_apply(&manager, request).await;
+    // The `PLUGIN_HEADERS` read made it a network activation.
+    assert!(
+        site.steps
+            .iter()
+            .any(|step| step.verify == Verify::Active(ActivationScope::Network)),
+        "{:?}",
+        site.steps
     );
-    assert!(site.steps.is_empty() && site.pending_reads.is_empty());
+    assert!(report.ok(), "{report:?}");
+    assert_eq!(report.sites[0].items[0].outcome, Outcome::Done);
+    // WordPress agrees: network-active, in no site's own list.
+    let network = harness.root(&format!(
+        "{WP} site option get active_sitewide_plugins --format=json"
+    ));
+    // JSON escapes the slash: `apvm-ms-net\/apvm-ms-net.php`.
+    assert!(
+        network.contains(r"apvm-ms-net\/apvm-ms-net.php"),
+        "{network}"
+    );
+    let own = harness.root(&format!("{WP} option get active_plugins --format=json"));
+    assert!(!own.contains("apvm-ms-net"), "{own}");
+}
+
+#[tokio::test]
+async fn an_uninstall_deactivates_the_plugin_on_each_other_site_first() {
+    let Some(harness) = Harness::get() else {
+        return;
+    };
+    let _serial = SERIAL.lock().await;
+    let _reset = ResetMulti;
+    install(&harness, "apvm-ms-site", false);
+    harness.root(&format!(
+        "{WP} --url=http://multi.test/sub1/ plugin activate apvm-ms-site"
+    ));
+    let (manager, _sandbox) = multi_manager(&harness);
+    let request = OperationRequest::Uninstall {
+        plugins: PluginSelection::Slugs(vec![slug("apvm-ms-site")]),
+    };
+    let (site, report) = plan_and_apply(&manager, request).await;
+    assert_eq!(site.items[0].disposition, Disposition::Act);
+    // sub1 (blog 2) deactivates it, verified there, before the uninstall.
+    let position = |test: fn(&Action) -> bool| {
+        site.steps
+            .iter()
+            .position(|step| test(&step.action))
+            .unwrap_or_else(|| panic!("{:?}", site.steps))
+    };
+    let on_sub1 = position(|action| {
+        matches!(action, Action::DeactivateSubsite { subsite, .. }
+            if subsite.id.get() == 2 && subsite.url == "http://multi.test/sub1/")
+    });
+    assert_eq!(
+        site.steps[on_sub1].verify,
+        Verify::InactiveOnSubsite(std::num::NonZeroU64::new(2).unwrap())
+    );
+    assert!(on_sub1 < position(|action| matches!(action, Action::Uninstall { .. })));
+    assert!(report.ok(), "{report:?}");
+    assert_eq!(report.sites[0].items[0].outcome, Outcome::Done);
+    // Cleaned up: the files, and sub1's own activation.
+    assert_eq!(
+        harness.root(&format!(
+            "test -e {PLUGINS}/apvm-ms-site && echo left || echo gone"
+        )),
+        "gone"
+    );
+    let sub1 = harness.root(&format!(
+        "{WP} --url=http://multi.test/sub1/ option get active_plugins --format=json"
+    ));
+    assert!(!sub1.contains("apvm-ms-site"), "{sub1}");
 }
 
 #[tokio::test]

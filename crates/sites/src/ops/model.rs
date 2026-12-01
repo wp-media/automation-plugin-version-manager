@@ -548,8 +548,6 @@ pub enum BlockReason {
     VariantConflict(VariantConflict),
     /// The site sets `DISALLOW_FILE_MODS`, and the item changes files.
     FileModsDisallowed,
-    /// The site is a multisite (mutations until P10).
-    MultisiteUnsupported,
     /// `--network` on a site that is not a multisite.
     NetworkOnSingleSite,
     /// The item runs WP-CLI lifecycle commands, and no WordPress user may
@@ -614,7 +612,6 @@ impl BlockReason {
             Self::Undetermined(_) => Code::Undetermined,
             Self::VariantConflict(_) => Code::VariantConflict,
             Self::FileModsDisallowed => Code::FileModsDisallowed,
-            Self::MultisiteUnsupported => Code::MultisiteUnsupported,
             Self::NetworkOnSingleSite => Code::InvalidInput,
             Self::WpUserMissing => Code::WpUserMissing,
             Self::DependencyCycle { .. } => Code::DependencyCycle,
@@ -650,7 +647,6 @@ impl std::fmt::Display for BlockReason {
                 join(slugs)
             ),
             Self::FileModsDisallowed => f.write_str("the site sets DISALLOW_FILE_MODS"),
-            Self::MultisiteUnsupported => f.write_str("changes on a multisite are not supported"),
             Self::NetworkOnSingleSite => f.write_str("network activation needs a multisite"),
             Self::WpUserMissing => f.write_str("no WordPress user may act on plugins"),
             Self::DependencyCycle { members } => {
@@ -1000,8 +996,8 @@ impl Action {
         )
     }
 
-    /// Whether it changes the site (blocked on a multisite until P10): every
-    /// action but a check without repair and the health check.
+    /// Whether it changes the site: every action but a check without repair
+    /// and the health check.
     pub fn mutates(&self) -> bool {
         !matches!(
             self,
