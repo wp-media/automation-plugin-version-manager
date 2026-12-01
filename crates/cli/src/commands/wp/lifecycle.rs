@@ -123,14 +123,42 @@ impl ManagerEngine {
         jobs: NonZeroUsize,
         lock_wait: Duration,
     ) -> Self {
-        let ssh = SshOptions::new()
-            .with_control_dir(control_dir)
-            .with_tmp_control_fallback();
-        let options = SessionOptions::new(ssh)
-            .with_jobs(jobs)
-            .with_lock_wait(lock_wait);
-        Self(SiteManager::new(inventory, context.hints.clone(), options))
+        Self(site_manager(
+            inventory,
+            context,
+            control_dir,
+            jobs,
+            lock_wait,
+        ))
     }
+}
+
+/// A manager of `inventory`'s sites over SSH: strict host keys, shared
+/// connections in `control_dir` (or `/tmp/apvm-mux-<uid>` when too long
+/// for a socket), `jobs` sites at once, waiting up to `lock_wait` for a
+/// busy site lock (also `apvm wp run`'s).
+///
+/// # Arguments
+///
+/// * `inventory` - The inventory
+/// * `context` - The plugin hints
+/// * `control_dir` - Where shared connections' sockets go
+/// * `jobs` - Sites at once
+/// * `lock_wait` - How long to wait for a busy site lock
+pub fn site_manager(
+    inventory: Inventory,
+    context: &Context<'_>,
+    control_dir: &Path,
+    jobs: NonZeroUsize,
+    lock_wait: Duration,
+) -> SiteManager {
+    let ssh = SshOptions::new()
+        .with_control_dir(control_dir)
+        .with_tmp_control_fallback();
+    let options = SessionOptions::new(ssh)
+        .with_jobs(jobs)
+        .with_lock_wait(lock_wait);
+    SiteManager::new(inventory, context.hints.clone(), options)
 }
 
 impl Engine for ManagerEngine {

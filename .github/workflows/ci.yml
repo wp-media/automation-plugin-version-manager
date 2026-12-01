@@ -219,7 +219,7 @@ jobs:
       - name: Build the SSH transport, probe, staging, ownership, lock, install, multisite, wp run and CLI E2E tests
         run: |
           cargo test -p apvm-sites --locked --test ssh_e2e --test probe_e2e --test staging_e2e --test ownership_e2e --test lock_e2e --test install_e2e --test multisite_e2e --test run_e2e --no-run
-          cargo test -p apvm --locked --test cli_remote_e2e --test cli_wp_e2e --test cli_wp_remove_e2e --test cli_ownership_e2e --no-run
+          cargo test -p apvm --locked --test cli_remote_e2e --test cli_wp_e2e --test cli_wp_remove_e2e --test cli_ownership_e2e --test cli_wp_run_e2e --no-run
       - name: Start harness
         run: tests/e2e/sites/harness.sh up
       - name: Verify ground truth
@@ -365,6 +365,18 @@ jobs:
           eval "$harness_env"
           test "${APVM_E2E_SITES:-}" = 1
           cargo test -p apvm --locked --test cli_ownership_e2e
+      # `apvm wp run` (plan P9.2) through the real binary: one site's output
+      # and WP-CLI's exit status passed through raw (`plugin is-active` 0/1),
+      # `eval` refused without a terminal (exit 255) and its PHP arriving
+      # verbatim with -y, refused arguments (an over-long one included),
+      # several sites' blocks and --json. Each test resets `single` and
+      # `ftpsite` before and after.
+      - name: CLI wp run E2E
+        run: |
+          harness_env=$(tests/e2e/sites/harness.sh env)
+          eval "$harness_env"
+          test "${APVM_E2E_SITES:-}" = 1
+          cargo test -p apvm --locked --test cli_wp_run_e2e
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@v7
