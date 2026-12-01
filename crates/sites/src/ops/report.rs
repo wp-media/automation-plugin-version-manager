@@ -9,8 +9,10 @@
 
 use crate::error::{Code, Error};
 use crate::ops::lock::LockWarning;
-use crate::ops::model::{Disposition, OperationKind, PlanItem, SkipReason};
+use crate::ops::model::{Disposition, OperationKind, PlanItem, SitePlan, SkipReason};
 use crate::ops::ownership::OwnershipReport;
+use crate::ops::plan::BatchPlan;
+use crate::ops::staging::StagingWarning;
 use crate::ops::verify::Observed;
 use crate::wp::Slug;
 use crate::wp::probe::ResolvedWpUser;
@@ -145,6 +147,11 @@ pub enum ItemWarning {
         /// The first ones (at most 20), escaped.
         entries: Vec<String>,
     },
+    /// A replace (`--if-installed replace`) ran without complaint, but the
+    /// site already had the package's main file and version before it, so
+    /// re-reading the site cannot tell whether it replaced anything (plan
+    /// §9).
+    ReplaceUnconfirmed,
 }
 
 impl std::fmt::Display for ItemWarning {
@@ -191,6 +198,10 @@ impl std::fmt::Display for ItemWarning {
                 f,
                 "{count} entries are writable by others (o+w): {}",
                 entries.join(", ")
+            ),
+            Self::ReplaceUnconfirmed => f.write_str(
+                "the installed file and version are unchanged, so the replacement cannot be \
+                 confirmed",
             ),
         }
     }
@@ -319,6 +330,9 @@ impl ItemReport {
     }
 }
 
+/// Why an ownership check was skipped ([`SkipReason::OwnershipOff`]).
+pub const OWNERSHIP_OFF: &str = "not checked: the site's ownership policy is off";
+
 /// Why an item was skipped, in words.
 ///
 /// # Arguments
@@ -328,6 +342,7 @@ fn skip_message(reason: SkipReason) -> &'static str {
     match reason {
         SkipReason::NotInstalled => "not installed",
         SkipReason::AlreadyInstalled => "already installed",
+        SkipReason::OwnershipOff => OWNERSHIP_OFF,
     }
 }
 
@@ -426,6 +441,12 @@ pub enum SiteWarning {
     /// after an in-flight command, a release that did not happen.
     #[error("{0}")]
     Lock(LockWarning),
+    /// About an install's staging directory (plan §6.6): a sweep that
+    /// failed or was skipped, space that could not be read, a size-only
+    /// check, a removal that failed, a directory left after an in-flight
+    /// command.
+    #[error("{0}")]
+    Staging(StagingWarning),
 }
 
 impl SiteReport {
@@ -469,6 +490,35 @@ impl SiteReport {
         }
     }
 
+    /// A site without steps: its items as planned (nothing to connect
+    /// for).
+    ///
+    /// # Arguments
+    ///
+    /// * `site` - Its plan
+    pub(crate) fn planned_only(site: &SitePlan) -> Self {
+        Self {
+            items: site
+                .items
+                .iter()
+                .map(|item| ItemReport::planned(item, None))
+                .collect(),
+            ..Self::new(site.site.clone())
+        }
+    }
+
+    /// A site that failed its preflight: no plan, no item.
+    ///
+    /// # Arguments
+    ///
+    /// * `failure` - Why
+    pub(crate) fn preflight_failed(failure: &SiteFailure) -> Self {
+        Self {
+            error: Some(failure.error.clone()),
+            ..Self::new(failure.site.clone())
+        }
+    }
+
     /// Whether the site and every item succeeded.
     pub fn ok(&self) -> bool {
         self.error.is_none() && self.items.iter().all(|item| item.outcome.is_success())
@@ -495,6 +545,26 @@ impl Report {
     /// * `sites` - Each site's report
     pub fn new(kind: OperationKind, sites: Vec<SiteReport>) -> Self {
         Self { kind, sites }
+    }
+
+    /// The report of `plan` applied while no site runs a step: each
+    /// site's items as planned, then the sites that failed their preflight,
+    /// exactly what [`SiteManager::apply`](crate::SiteManager::apply)
+    /// reports for such a plan, without connecting. Lets a caller skip work
+    /// that only an apply needs (an apvm build to bind) when nothing would
+    /// run; for a plan with steps, apply it. It sends no event: a caller
+    /// reporting progress sends the apply's own, a run over no site
+    /// ([`SiteEvent::RunStarted`](crate::SiteEvent::RunStarted) with no
+    /// site, then `RunFinished { done: 0, failed: 0 }`).
+    ///
+    /// # Arguments
+    ///
+    /// * `plan` - The plan, bound or not
+    pub fn of_plan<S>(plan: &BatchPlan<S>) -> Self {
+        let mut sites: Vec<SiteReport> =
+            plan.sites().iter().map(SiteReport::planned_only).collect();
+        sites.extend(plan.failed().iter().map(SiteReport::preflight_failed));
+        Self::new(plan.kind(), sites)
     }
 
     /// Whether everything succeeded: exit 0 (plan §4.4 Reported).
@@ -558,6 +628,9 @@ mod tests {
             ItemReport::planned(&item(Disposition::Skipped(SkipReason::NotInstalled)), None);
         assert_eq!(skipped.outcome, Outcome::Skipped);
         assert_eq!(skipped.message.as_deref(), Some("not installed"));
+        let off = ItemReport::planned(&item(Disposition::Skipped(SkipReason::OwnershipOff)), None);
+        assert_eq!((off.outcome, off.code), (Outcome::Skipped, None));
+        assert_eq!(off.message.as_deref(), Some(OWNERSHIP_OFF));
         let blocked = ItemReport::planned(
             &item(Disposition::Blocked(BlockReason::WpUserMissing)),
             Some(&error()),

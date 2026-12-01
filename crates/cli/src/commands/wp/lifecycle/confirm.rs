@@ -9,6 +9,10 @@
 //! | a [`Reason`] | no | yes | any | [`Gate::Apply`] |
 //! | a [`Reason`] | no | no | yes | [`Gate::Ask`]: declined → `Aborted. Nothing changed.` (exit 0) |
 //! | a [`Reason`] | no | no | no | [`Gate::Ask`], then `confirmation_required` (exit 1): pass `-y` |
+//!
+//! Binding can change a plan (a built package's headers, plan P8.6): a
+//! bound plan with a reason the confirmed plan lacked asks again
+//! ([`reconfirm`]), with the same rules.
 
 use apvm_sites::ops::model::{Action, Cause, Disposition, PlanWarning, SitePlan};
 use apvm_sites::ops::plan::BatchPlan;
@@ -24,7 +28,9 @@ pub enum Reason {
     Switch,
     /// A plugin's data and files are removed (`uninstall`, a reinstall).
     Uninstall,
-    /// A plugin's data is removed, its files kept (`reset`).
+    /// A plugin's data and translation files are removed, its other files
+    /// kept (`reset`: WP-CLI's `uninstall --skip-delete` deletes the
+    /// translations, plan rev 15).
     Reset,
     /// A plugin's files are removed, its data kept (`delete`).
     Delete,
@@ -41,8 +47,8 @@ impl Reason {
         match self {
             Self::Switch => "switches an active sibling off",
             Self::Uninstall => "removes plugin data and files",
-            Self::Reset => "removes plugin data",
-            Self::Delete => "deletes plugin files",
+            Self::Reset => "removes plugin data and translations (files kept)",
+            Self::Delete => "deletes plugin files (data kept)",
             Self::Replace => "replaces plugin files",
             Self::NetworkRestore => "re-activates a plugin network-wide",
         }
@@ -62,8 +68,8 @@ impl Reason {
 
     /// Why `action` asks, if it does.
     ///
-    /// `ownership --fix` that needs root asks too (plan §5.3); P7.4 adds
-    /// that reason once P6.3's plan says which repairs need root.
+    /// An ownership repair never asks: it runs only as the site's identity,
+    /// never as root (plan §6.8).
     ///
     /// # Arguments
     ///
@@ -144,7 +150,7 @@ impl Confirmation {
     }
 
     /// The reasons, comma-separated (`switches an active sibling off,
-    /// deletes plugin files`).
+    /// deletes plugin files (data kept)`).
     pub fn reasons_text(&self) -> String {
         self.reasons
             .iter()
@@ -214,6 +220,30 @@ impl Gate {
             _ => Self::Apply,
         }
     }
+}
+
+/// What to ask again once the plan is bound (plan P8.3, P8.6): the bound
+/// plan's confirmation when it has a reason the confirmed one lacked
+/// (`None` confirmed: nothing was asked, as nothing asked or `-y`), unless
+/// `-y` (which confirms any reason).
+///
+/// # Arguments
+///
+/// * `confirmed` - What the user confirmed before binding, if anything
+/// * `bound` - The bound plan's [`Confirmation`]
+/// * `yes` - `-y`/`--yes`
+pub fn reconfirm(
+    confirmed: Option<&Confirmation>,
+    bound: Option<Confirmation>,
+    yes: bool,
+) -> Option<Confirmation> {
+    let bound = bound.filter(|_| !yes)?;
+    let known = confirmed.map_or(&[][..], |confirmed| confirmed.reasons.as_slice());
+    bound
+        .reasons
+        .iter()
+        .any(|reason| !known.contains(reason))
+        .then_some(bound)
 }
 
 #[cfg(test)]

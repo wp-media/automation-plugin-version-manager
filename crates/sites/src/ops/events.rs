@@ -2,10 +2,10 @@
 //! site while planning or applying is reported as a
 //! [`SiteEvent::Command`]: the probe's scripts, the reads (`plugin list`,
 //! `REGULAR_PLUGINS`, `Requires Plugins`, the multisite snippets), the
-//! mutations and the boot
-//! check, a command whose transport failed included (its exit says how).
+//! mutations (installs included) and the boot check, a command whose transport failed included (its exit says how).
 //! [`SiteCommands`] runs them through a [`Session`] and reports each.
 
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::error::{Error, Result};
@@ -14,9 +14,9 @@ use crate::ops::runner::{Retries, retrying};
 use crate::progress::{CommandEvent, SiteEvent, SiteReporter};
 use crate::remote::call::{call, framed_stdout};
 use crate::remote::steps::{StepOutput, Steps, StepsError, split};
-use crate::remote::{BoxFuture, Execution, Exit, Nonce, Request, Script, Transport};
+use crate::remote::{BoxFuture, Execution, Exit, Nonce, Request, Script, StagedZip, Transport};
 use crate::session::{CommandRun, Read, Session, SitePlugins, SiteTarget, TargetOp};
-use crate::wp::{PluginHeaders, Slug, SubsiteActivations, WpCommand, parse, probe};
+use crate::wp::{InstallMode, PluginHeaders, Slug, SubsiteActivations, WpCommand, parse, probe};
 
 /// The label of the probe's scripts (several per probe, plan §6.2).
 pub(crate) const PROBE: &str = "probe";
@@ -45,6 +45,22 @@ pub(crate) fn target_label(op: TargetOp, slug: &Slug) -> String {
         TargetOp::Delete => ("plugin delete", ""),
     };
     format!("wp {command} {slug}{suffix}")
+}
+
+/// The label of an install of `zip` (`wp plugin install
+/// /tmp/apvm.Ab3dE6gH9k/package-1.zip --force`); the staged path is a
+/// typed staging value.
+///
+/// # Arguments
+///
+/// * `zip` - The staged package
+/// * `mode` - Fresh or replace
+pub(crate) fn install_label(zip: &StagedZip, mode: InstallMode) -> String {
+    let force = match mode {
+        InstallMode::Fresh => "",
+        InstallMode::Replace => " --force",
+    };
+    format!("wp plugin install {}{force}", zip.path())
 }
 
 /// The label of `op` on `slug` on another site of the network
@@ -178,6 +194,34 @@ impl<'r> SiteCommands<'r> {
     ) -> Result<CommandRun> {
         let label = target_label(op, target.slug());
         let run = self.reported(&label, session.run_on(target, op).await)?;
+        self.ran(&label, &run);
+        Ok(run)
+    }
+
+    /// Install the staged zip `zip` (`wp plugin install <zip> [--force]`,
+    /// plan §6.7), reported by [`install_label`].
+    ///
+    /// # Arguments
+    ///
+    /// * `session` - The site's session
+    /// * `zip` - The staged package
+    /// * `mode` - Fresh or replace
+    /// * `timeout` - How long it may run (an install's, plan §6.1 item 7)
+    ///
+    /// # Errors
+    ///
+    /// [`Session::run`]'s errors.
+    pub(crate) async fn install(
+        &self,
+        session: &Session<'_>,
+        zip: &StagedZip,
+        mode: InstallMode,
+        timeout: Duration,
+    ) -> Result<CommandRun> {
+        let label = install_label(zip, mode);
+        let command = WpCommand::install(zip, mode);
+        let result = session.run_with_timeout(&command, timeout).await;
+        let run = self.reported(&label, result)?;
         self.ran(&label, &run);
         Ok(run)
     }
@@ -402,7 +446,7 @@ impl<'r> SiteCommands<'r> {
         Recorder {
             inner: transport,
             commands: self,
-            label,
+            label: Mutex::new(label),
         }
     }
 
@@ -437,22 +481,40 @@ impl<'r> SiteCommands<'r> {
     }
 }
 
-/// A transport that reports each call it passes on, under one label (the
-/// probe's scripts, the site lock's).
+/// A transport that reports each call it passes on under its current
+/// label (the probe's scripts, the site lock's; staging relabels it before
+/// each kind of call).
 pub(crate) struct Recorder<'a> {
     /// The real transport.
     inner: &'a dyn Transport,
     /// Where the calls are reported.
     commands: &'a SiteCommands<'a>,
-    /// What each call is reported as.
-    label: &'static str,
+    /// What the next calls are reported as.
+    label: Mutex<&'static str>,
+}
+
+impl Recorder<'_> {
+    /// Report the next calls as `label`.
+    ///
+    /// # Arguments
+    ///
+    /// * `label` - What they are reported as
+    pub(crate) fn relabel(&self, label: &'static str) {
+        *self.label.lock().unwrap_or_else(PoisonError::into_inner) = label;
+    }
+
+    /// What the next calls are reported as.
+    fn label(&self) -> &'static str {
+        *self.label.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 impl Transport for Recorder<'_> {
     fn execute<'b>(&'b self, request: &'b Request) -> BoxFuture<'b, Result<Execution>> {
         Box::pin(async move {
+            let label = self.label();
             let execution = self.inner.execute(request).await?;
-            self.commands.executed(self.label, &execution);
+            self.commands.executed(label, &execution);
             Ok(execution)
         })
     }

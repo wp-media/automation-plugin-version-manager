@@ -10,6 +10,7 @@
 //! apvm site list [--server <ID>]… [--group <ID>]… [--json]
 //! apvm site show <ID> [--json]
 //! apvm site remove <ID> [-y]
+//! apvm site unlock <ID> [-y]
 //! apvm site test [<ID>…] [-s <ID>]… [-g <ID>]… [--server <ID>]… [--all-sites]
 //!                [--trust-new-host-key] [--json] [-j <N>]
 //!
@@ -30,7 +31,8 @@
 //! asks whether to save anyway, and without a terminal to ask on it saves
 //! nothing. `test` probes the selected sites (a union of ids, groups and
 //! servers, like every command that takes targets), at most `-j` at a time
-//! and 4 per server, and exits 1 when any probe failed.
+//! and 4 per server, and exits 1 when any probe failed. `unlock` removes a
+//! stuck site lock after showing its holder ([`unlock`]).
 
 use std::num::NonZeroUsize;
 use std::path::Path;
@@ -52,6 +54,7 @@ use fields::{Field, Scope, Setting};
 
 mod fields;
 mod render;
+pub(super) mod unlock;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Arguments
@@ -80,6 +83,8 @@ enum SiteAction {
     Remove(RemoveArgs),
     /// Probe sites over SSH, read-only: login, identity, WP-CLI, WordPress
     Test(TestArgs),
+    /// Remove a stuck site lock after showing its holder (only that lock)
+    Unlock(unlock::UnlockArgs),
 }
 
 /// The optional site settings, shared by `site add` and `site edit`.
@@ -417,6 +422,12 @@ impl SiteArgs {
             SiteAction::Show(args) => show(path, args, console),
             SiteAction::Remove(args) => remove(path, args, console),
             SiteAction::Test(args) => test(path, args, console, remote).await,
+            SiteAction::Unlock(args) => {
+                unlock::unlock(path, args, console, |inventory| {
+                    remote.site_locks(inventory)
+                })
+                .await
+            }
         };
         print_json_failure(&result, self.json(), console);
         result
@@ -428,7 +439,10 @@ impl SiteArgs {
             SiteAction::List(args) => args.json,
             SiteAction::Show(args) => args.json,
             SiteAction::Test(args) => args.json,
-            SiteAction::Add(_) | SiteAction::Edit(_) | SiteAction::Remove(_) => false,
+            SiteAction::Add(_)
+            | SiteAction::Edit(_)
+            | SiteAction::Remove(_)
+            | SiteAction::Unlock(_) => false,
         }
     }
 }

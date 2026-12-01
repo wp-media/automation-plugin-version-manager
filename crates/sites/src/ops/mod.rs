@@ -19,6 +19,8 @@
 //!   under its lock (plan §6.12).
 //! - [`ownership`]: the ownership check and repair ladder of a plugin's
 //!   files (plan §6.8), run by the executor's `Own` steps.
+//! - `install` (crate private): an install's packages staged before the
+//!   site's first step and removed after its last (plan §6.7).
 //! - [`words`]: how plans and results read, with stable kinds (shared by
 //!   the front ends).
 //!
@@ -28,6 +30,7 @@
 
 pub(crate) mod apply;
 pub(crate) mod events;
+pub(crate) mod install;
 pub mod list;
 pub mod lock;
 pub mod model;

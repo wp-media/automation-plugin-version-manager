@@ -342,7 +342,10 @@ pub struct SiteInput {
     /// drop-in may hide is undetermined ([`Undetermined::Shadowed`]).
     pub regular: Option<PluginList>,
     /// The variant of each installed slug that has variants (marker
-    /// detection, P5.2); a slug missing here has no variant shown.
+    /// detection, P5.2), read for those an install asks for
+    /// ([`PendingReads::variants`]): a slug here was read (a variant that
+    /// cannot be told is [`SiteVariant::Unknown`]); a slug missing here has
+    /// no variant shown.
     pub variants: BTreeMap<Slug, SiteVariant>,
     /// `Requires Plugins` of installed plugins (by the slug apvm names them
     /// with), read for those a plan asks for ([`PendingReads::requires`]):
@@ -356,6 +359,30 @@ pub struct SiteInput {
     /// ([`PendingReads::subsites`]): the other sites that activated it on
     /// their own are deactivated first (plan §6.11).
     pub subsites: Option<SubsiteActivations>,
+    /// The owner pre-check of each plugin a plan removes after an owner and
+    /// group check ([`PendingReads::owners`], plan §6.5 pass 0): a slug
+    /// here was checked; a [`OwnerPrecheck::Foreign`] one is blocked before
+    /// any step runs.
+    pub owners: BTreeMap<Slug, OwnerPrecheck>,
+}
+
+/// What the read-only owner pre-check before a removal found (plan §6.5
+/// pass 0, §6.8): the owner listing of the plugin's folder, run at plan
+/// time, so a removal that cannot succeed is blocked before its
+/// deactivation (an active plugin is never switched off for a removal
+/// that would then fail `ownership_unfixable`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OwnerPrecheck {
+    /// Nothing known blocks the removal: every entry has the expected
+    /// owner, the server's `find` cannot check owners (busybox; the removal
+    /// is safe without it), or the site's `ownership` is `off`. The check
+    /// before the removal still runs (and repairs a group).
+    Clear,
+    /// Entries of another owner, or a listing that failed (fails closed):
+    /// the `ownership_unfixable` message, with the entries and the gated
+    /// command an administrator can run.
+    Foreign(String),
 }
 
 impl SiteInput {
@@ -376,6 +403,7 @@ impl SiteInput {
             requires: BTreeMap::new(),
             headers: None,
             subsites: None,
+            owners: BTreeMap::new(),
         }
     }
 }
@@ -490,6 +518,11 @@ pub enum VariantConflict {
         /// The sources' variants (`?` when not applicable or unknown), in
         /// source order.
         variants: Vec<String>,
+        /// The sources as named when a variant does not tell them apart: a
+        /// zip's file (quoted, escaped) and version (`'a.zip' 1.0`), a
+        /// build's project and variant (`backwpup pro-de`), in source
+        /// order.
+        packages: Vec<String>,
     },
     /// Siblings that conflict when active would be activated together,
     /// without `--keep-siblings`.
@@ -528,41 +561,46 @@ pub enum BlockReason {
         /// Every plugin left without an activation order, in item order.
         members: Vec<Slug>,
     },
-    /// It needs a step this build cannot run yet ([`Unavailable`]).
-    Unavailable(Unavailable),
+    /// The owner pre-check found entries of another owner (plan §6.5 pass
+    /// 0, [`OwnerPrecheck::Foreign`]): the removal cannot succeed, so
+    /// nothing of the item runs. The message names the entries and the
+    /// gated command an administrator can run.
+    OwnershipUnfixable(String),
+    /// The package's `Requires PHP` / `Requires at least` is above the
+    /// site's (plan §6.7): WordPress refuses to install it, and a
+    /// reinstall would remove the plugin and its data first.
+    RequirementsUnmet(Vec<Requirement>),
 }
 
-/// A step this build cannot run yet: its item is blocked (`invalid_input`)
-/// when [`SiteManager::plan`](crate::SiteManager::plan) plans it, so a dry
-/// run shows it, and again before anything runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A package requirement the site does not meet (WordPress's own checks,
+/// plan §6.7).
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum Unavailable {
-    /// Installing a package (arrives with P8.2).
-    Install,
+pub enum Requirement {
+    /// `Requires PHP` is above the site's PHP.
+    Php {
+        /// The package's `Requires PHP`, quoted and escaped.
+        required: String,
+        /// The site's PHP, quoted and escaped.
+        site: String,
+    },
+    /// `Requires at least` is above the site's WordPress.
+    WordPress {
+        /// The package's `Requires at least`, quoted and escaped.
+        required: String,
+        /// The site's WordPress, quoted and escaped.
+        site: String,
+    },
 }
 
-impl Unavailable {
-    /// What an item whose steps run `actions` needs that this build cannot
-    /// run: any install.
-    ///
-    /// # Arguments
-    ///
-    /// * `actions` - The item's steps' actions
-    pub(crate) fn of<'a>(actions: impl IntoIterator<Item = &'a Action>) -> Option<Self> {
-        actions
-            .into_iter()
-            .any(|action| matches!(action, Action::Install { .. }))
-            .then_some(Self::Install)
-    }
-}
-
-impl std::fmt::Display for Unavailable {
-    /// What is not available, in words.
+impl std::fmt::Display for Requirement {
+    /// `PHP '9.0' (the site runs '8.4.26')`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Install => "installing packages is not available in this build yet (P8.2)",
-        })
+        let (what, required, site) = match self {
+            Self::Php { required, site } => ("PHP", required, site),
+            Self::WordPress { required, site } => ("WordPress", required, site),
+        };
+        write!(f, "{what} {required} (the site runs {site})")
     }
 }
 
@@ -580,7 +618,8 @@ impl BlockReason {
             Self::NetworkOnSingleSite => Code::InvalidInput,
             Self::WpUserMissing => Code::WpUserMissing,
             Self::DependencyCycle { .. } => Code::DependencyCycle,
-            Self::Unavailable(_) => Code::InvalidInput,
+            Self::OwnershipUnfixable(_) => Code::OwnershipUnfixable,
+            Self::RequirementsUnmet(_) => Code::RequirementsUnmet,
         }
     }
 }
@@ -593,11 +632,18 @@ impl std::fmt::Display for BlockReason {
             Self::AlreadyInstalled => f.write_str("already installed"),
             Self::Unmanaged(status) => write!(f, "a {status} plugin, which apvm never changes"),
             Self::Undetermined(why) => write!(f, "undetermined: {why}"),
-            Self::VariantConflict(VariantConflict::SameSlug { variants }) => write!(
-                f,
-                "several sources install this slug (variants {})",
-                variants.join(", ")
-            ),
+            Self::VariantConflict(VariantConflict::SameSlug { variants, packages }) => {
+                if variants.iter().any(|variant| variant == "?") {
+                    write!(
+                        f,
+                        "several sources install this slug: {}",
+                        packages.join(", ")
+                    )
+                } else {
+                    let variants = variants.join(", ");
+                    write!(f, "several sources install this slug (variants {variants})")
+                }
+            }
             Self::VariantConflict(VariantConflict::Siblings { slugs }) => write!(
                 f,
                 "siblings that conflict when active would be activated together: {}",
@@ -614,7 +660,15 @@ impl std::fmt::Display for BlockReason {
                     join(members)
                 )
             }
-            Self::Unavailable(what) => what.fmt(f),
+            Self::OwnershipUnfixable(message) => f.write_str(message),
+            Self::RequirementsUnmet(requirements) => {
+                let each: Vec<String> = requirements.iter().map(ToString::to_string).collect();
+                write!(
+                    f,
+                    "the package requires {}, so WordPress would refuse it",
+                    each.join(" and ")
+                )
+            }
         }
     }
 }
@@ -627,6 +681,10 @@ pub enum SkipReason {
     NotInstalled,
     /// Installed, and `--if-installed skip`.
     AlreadyInstalled,
+    /// `apvm wp ownership` on a site whose `ownership` policy is `off`
+    /// (plan §6.8: skip everything): nothing is checked, and no lock is
+    /// taken.
+    OwnershipOff,
 }
 
 /// What the plan does with an item.
@@ -732,24 +790,6 @@ pub enum PlanWarning {
         /// The slug.
         slug: Slug,
     },
-    /// A package requires a newer PHP than the site's.
-    RequiresPhp {
-        /// The plugin.
-        slug: Slug,
-        /// Its `Requires PHP`, quoted and escaped.
-        required: String,
-        /// The site's PHP, quoted and escaped.
-        site: String,
-    },
-    /// A package requires a newer WordPress than the site's.
-    RequiresWordPress {
-        /// The plugin.
-        slug: Slug,
-        /// Its `Requires at least`, quoted and escaped.
-        required: String,
-        /// The site's WordPress, quoted and escaped.
-        site: String,
-    },
     /// A plugin the plan activates requires one that is neither active nor
     /// activated in this batch (WordPress may refuse the activation).
     MissingDependency {
@@ -764,10 +804,13 @@ pub enum PlanWarning {
         /// The plugins, in item order.
         members: Vec<Slug>,
     },
-    /// The same package was given twice; it is installed once.
+    /// The same package was given more than once; it is installed once
+    /// (one warning per package, however many copies).
     DuplicateSource {
         /// The slug.
         slug: Slug,
+        /// How many times it was given (2 or more).
+        copies: usize,
     },
     /// A `--no-load` deactivation skips by WP-CLI's plugin name, which
     /// other plugins share ([`PluginList::sharing_wp_cli_name`]): they are
@@ -1117,12 +1160,25 @@ pub struct PendingReads {
     /// `SUBSITE_ACTIVATIONS` ([`SiteInput::subsites`]): a multisite plan
     /// removes a plugin other sites of the network may have activated.
     pub subsites: bool,
+    /// Acting plugins whose removal checks owner and group first
+    /// (uninstall, delete, reinstall) and whose owner pre-check is not in
+    /// [`SiteInput::owners`] ([`OwnerPrecheck`]), in item order.
+    pub owners: Vec<Slug>,
+    /// Installed plugins an install replaces whose hint declares variants
+    /// and whose variant is not in [`SiteInput::variants`] (their markers,
+    /// plan §6.9: the plan names the variant replaced), in item order.
+    pub variants: Vec<Slug>,
 }
 
 impl PendingReads {
     /// Whether nothing is left to read.
     pub fn is_empty(&self) -> bool {
-        self.requires.is_empty() && !self.regular && !self.headers && !self.subsites
+        self.requires.is_empty()
+            && !self.regular
+            && !self.headers
+            && !self.subsites
+            && self.owners.is_empty()
+            && self.variants.is_empty()
     }
 }
 

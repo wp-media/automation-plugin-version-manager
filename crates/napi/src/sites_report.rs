@@ -834,6 +834,7 @@ mod tests {
             plugin: slug(plugin),
             check: expectations.evaluate(&observed),
             observed,
+            ownership: None,
         }
     }
 

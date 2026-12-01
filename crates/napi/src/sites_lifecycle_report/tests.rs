@@ -178,7 +178,10 @@ fn batch_warnings_list_the_selection_then_the_plan_then_the_log() {
         kind: EntityKind::Group,
         id: "empty".into(),
     }];
-    let plan = [PlanWarning::DuplicateSource { slug: slug("a") }];
+    let plan = [PlanWarning::DuplicateSource {
+        slug: slug("a"),
+        copies: 2,
+    }];
     let notes = batch_warnings(&targets, &plan, vec!["cannot start the run log".into()]);
     let kinds: Vec<&str> = notes.iter().map(|n| n.kind.as_str()).collect();
     assert_eq!(kinds, ["targets", "duplicate_source", "run_log"]);

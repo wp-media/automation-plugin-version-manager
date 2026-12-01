@@ -562,8 +562,15 @@ fn the_json_plan_names_users_blocks_failures_and_warnings() {
         failed: &failed,
         ..PlanParts::of(&plan)
     };
-    let text = json::plan_json(OperationKind::Activate, parts, &users, None, &[], None)
-        .expect("a document");
+    let text = json::plan_json(
+        OperationKind::Activate,
+        parts,
+        &users,
+        None,
+        (&[], &[]),
+        None,
+    )
+    .expect("a document");
     let document: Value = serde_json::from_str(&text).expect("JSON");
     assert_eq!(document["ok"], false);
     assert_eq!(document["confirmation"], Value::Null);
@@ -634,7 +641,7 @@ fn the_json_result_carries_plan_notes_warnings_steps_and_the_acting_user() {
         "late",
     ));
     let report = Report::new(OperationKind::Activate, vec![site, unreached]);
-    let text = json::result_json(&report, &PlanRecord::of(&plan), &[], None).expect("JSON");
+    let text = json::result_json(&report, &PlanRecord::of(&plan), (&[], &[]), None).expect("JSON");
     let document: Value = serde_json::from_str(&text).expect("JSON");
     let shop = &document["sites"][0];
     assert_eq!(
@@ -797,4 +804,210 @@ fn the_real_engine_and_terminal_refuse_unknown_sites_without_connecting() {
     let failure = block_on(execute(job, &context, &control)).expect_err("refused");
     assert_eq!(failure.exit_code(), 1);
     assert!(!fixture.logs.exists(), "nothing started");
+}
+
+/// An [`Engine`] whose binding changes the plan (as a built package's
+/// headers can, plan P8.6): `plan` returns `plan`, `bind` returns `bound`.
+struct RebindEngine {
+    /// The plan `plan` returns.
+    plan: BatchPlan<Unbound>,
+    /// The plan `bind` returns.
+    bound: BatchPlan<Bound>,
+    /// What was asked.
+    calls: Calls,
+}
+
+impl Engine for RebindEngine {
+    async fn plan(
+        &self,
+        _request: OperationRequest,
+        _options: PlanOptions,
+        _targets: &Targets,
+        _reporter: &dyn SiteReporter,
+    ) -> apvm_sites::Result<BatchPlan<Unbound>> {
+        self.calls.borrow_mut().push("plan");
+        Ok(self.plan.clone())
+    }
+
+    async fn bind(&self, _plan: BatchPlan<Unbound>) -> Result<BatchPlan<Bound>, Failure> {
+        self.calls.borrow_mut().push("bind");
+        Ok(self.bound.clone())
+    }
+
+    async fn apply(&self, _plan: BatchPlan<Bound>, _reporter: &dyn SiteReporter) -> Report {
+        self.calls.borrow_mut().push("apply");
+        report_of(OperationKind::Uninstall, "akismet", Outcome::Done, true)
+    }
+}
+
+/// Run a plan that asks nothing (deactivate `akismet`) whose binding adds
+/// a reason (it binds to uninstalling it), with `run` and `answer`.
+fn run_rebound(run: RunArgs, answer: Option<bool>) -> Ran {
+    let rows = [("akismet/akismet.php", "active", "5.3")];
+    let sites = [site("shop", &rows)];
+    let fixture = Fixture::new();
+    let calls = Calls::default();
+    let engine = RebindEngine {
+        plan: plan_of(deactivate(&["akismet"]), &sites),
+        bound: plan_of(uninstall(&["akismet"]), &sites)
+            .bind(Vec::new())
+            .expect("bound"),
+        calls: Rc::clone(&calls),
+    };
+    let job = Job {
+        request: deactivate(&["akismet"]),
+        options: PlanOptions::default(),
+        targets: Targets::new().with_sites(["shop"]),
+        run,
+        flags: FLAGS,
+    };
+    let mut console = Recorder::new();
+    let context = fixture.context();
+    let result = console.run(answer, |console| {
+        block_on(super::run(job, &context, console, &NullReporter, |_| {
+            engine
+        }))
+    });
+    let calls = calls.borrow().clone();
+    Ran {
+        result,
+        console,
+        calls,
+    }
+}
+
+#[test]
+fn a_reason_binding_adds_is_asked_again_and_without_a_terminal_refused() {
+    const QUESTION: &str = "Apply 1 change on 1 site (removes plugin data and files)? [y/N]";
+    // Confirmed on the terminal: the changed plan is shown, then applied.
+    let ran = run_rebound(run_args(false, false, false), Some(true));
+    assert!(ran.result.is_ok(), "{:?}", ran.result);
+    assert_eq!(ran.calls, ["plan", "bind", "apply"]);
+    assert_eq!(ran.console.asked, [QUESTION]);
+    let out = &ran.console.out;
+    assert!(
+        out.contains(
+            "\nThe plan changed once its packages were ready (removes plugin data and files):\n"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains("deactivate → check/repair ownership → uninstall"),
+        "{out}"
+    );
+    // Declined: nothing applied.
+    let ran = run_rebound(run_args(false, false, false), Some(false));
+    assert!(ran.result.is_ok(), "{:?}", ran.result);
+    assert_eq!(ran.calls, ["plan", "bind"]);
+    assert!(ran.console.out.ends_with("Aborted. Nothing changed.\n"));
+    // No terminal: refused after the binding, before applying.
+    let ran = run_rebound(run_args(false, false, false), None);
+    let failure = ran.result.expect_err("refused");
+    assert_eq!(failure.code(), "confirmation_required");
+    assert_eq!(ran.calls, ["plan", "bind"]);
+    // -y: applied without asking.
+    let ran = run_rebound(run_args(false, true, false), None);
+    assert!(ran.result.is_ok(), "{:?}", ran.result);
+    assert!(ran.console.asked.is_empty());
+    assert_eq!(ran.calls, ["plan", "bind", "apply"]);
+    // --json: the changed plan goes to stderr with the question; stdout is
+    // the result document alone.
+    let ran = run_rebound(run_args(false, false, true), Some(true));
+    assert!(ran.result.is_ok(), "{:?}", ran.result);
+    assert!(
+        ran.console.err.contains("The plan changed once"),
+        "{}",
+        ran.console.err
+    );
+    let document: Value = serde_json::from_str(&ran.console.out).expect("one JSON document");
+    assert_eq!(document["operation"], "uninstall");
+}
+
+#[test]
+fn json_items_carry_their_ownership_report_only_when_they_have_one() {
+    use crate::commands::wp::ownership::render::{self, tests::report};
+    let owned = report(1);
+    let mut checked = ItemReport::new(slug("akismet"), Outcome::Failed);
+    checked.code = Some(Code::OwnershipUnfixable);
+    checked.ownership = Some(owned.clone());
+    let mut site = SiteReport::new("shop");
+    site.items = vec![checked, ItemReport::new(slug("hello"), Outcome::NoOp)];
+    let report = Report::new(OperationKind::Ownership, vec![site]);
+    let text = json::result_json(&report, &PlanRecord::default(), (&[], &[]), None).expect("JSON");
+    let document: Value = serde_json::from_str(&text).expect("JSON");
+    let items = &document["sites"][0]["items"];
+    assert_eq!(
+        items[0]["ownership"],
+        serde_json::to_value(render::json(&owned)).expect("JSON")
+    );
+    assert_eq!(items[0]["ownership"]["commands"][0], owned.commands[0]);
+    assert!(items[1].get("ownership").is_none(), "{document}");
+    assert_eq!(document["operation"], "ownership");
+}
+
+#[test]
+fn run_notes_open_the_run_log_and_join_the_json_warnings() {
+    let fixture = Fixture::new();
+    let (request, report) = switch();
+    for dry_run in [true, false] {
+        let engine = FakeEngine {
+            plan: plan_of(request.clone(), &shop()),
+            report: report.clone(),
+            calls: Calls::default(),
+        };
+        let job = Job {
+            request: request.clone(),
+            options: PlanOptions::default(),
+            targets: Targets::new().with_sites(["shop"]),
+            run: run_args(dry_run, true, true),
+            flags: FLAGS,
+        };
+        let notes = RunNotes {
+            warnings: vec![RunWarning {
+                kind: "package_symlinks",
+                file: Some("/z/a.zip".into()),
+                message: "entries stored as symbolic links".into(),
+            }],
+            log: vec!["package 1: --zip /z/a.zip slug a".into()],
+        };
+        let mut console = Recorder::new();
+        let context = fixture.context();
+        let result = console.run(None, |console| {
+            block_on(super::run_with(
+                job,
+                &notes,
+                &context,
+                console,
+                &NullReporter,
+                |_| engine,
+            ))
+        });
+        assert!(result.is_ok(), "{result:?}");
+        let document: Value = serde_json::from_str(&console.out).expect("one JSON document");
+        let warnings = document["warnings"].as_array().expect("warnings");
+        let last = warnings.last().expect("the run's warning");
+        assert_eq!(last["kind"], "package_symlinks", "{document}");
+        assert_eq!(last["file"], "/z/a.zip", "{document}");
+        assert_eq!(last["message"], "entries stored as symbolic links");
+        // Other warnings carry no `file` (additive field).
+        assert!(
+            warnings
+                .iter()
+                .rev()
+                .skip(1)
+                .all(|w| w.get("file").is_none())
+        );
+    }
+    let logs: Vec<String> = std::fs::read_dir(&fixture.logs)
+        .expect("logs")
+        .map(|entry| std::fs::read_to_string(entry.expect("entry").path()).expect("log"))
+        .collect();
+    assert_eq!(logs.len(), 2, "one log per run");
+    for log in logs {
+        let first = log.lines().next().expect("a first line");
+        assert!(
+            first.ends_with(" package 1: --zip /z/a.zip slug a"),
+            "{log}"
+        );
+    }
 }

@@ -5,8 +5,9 @@
 //! remote command on this machine with `PATH` set to a lab directory holding
 //! links to the real `sh`, `id`, `stat`, … plus `fake-sudo` as `sudo` and
 //! `fake-wp` as `wp` (`tests/support/fake-remote/`); `apvm wp activate |
-//! deactivate` (P7.2) change fake-wp's `plugins` state file under the
-//! real site lock script. Every ssh failure class
+//! deactivate` (P7.2), `apvm wp uninstall | reset | delete` (P7.3) and
+//! `apvm wp install --zip` (P8.3, through the real staging scripts)
+//! change fake-wp's `plugins` state file under the real site lock script. Every ssh failure class
 //! comes from fake-ssh's `fail` directive (OpenSSH's own messages).
 //!
 //! The site is a lab directory owned by the user running the tests, under
@@ -25,12 +26,15 @@ use std::process::Output;
 use common::{Sandbox, assert_exit, stderr, stdout};
 
 /// The real tools the "server" may run.
-const TOOLS: [&str; 24] = [
+const TOOLS: [&str; 27] = [
     "sh", "id", "stat", "readlink", "printenv", "env", "test", "df", "grep", "cat", "sleep",
     // The site lock's script (`wp activate|deactivate`, plan §6.13).
     "ls", "mkdir", "mv", "rm", "rmdir", "mktemp", "find", "sed", "head", "date", "touch",
     // The ownership step (plan §6.8).
     "chgrp", "chmod",
+    // Staging (`wp install`, plan §6.6); no checksum tool, so uploads are
+    // checked by size (a warning).
+    "tee", "wc", "awk",
 ];
 
 /// A committed fake program.
@@ -994,7 +998,10 @@ fn wp_list_never_blocks_on_or_guesses_from_an_irregular_or_unreadable_marker() {
     let Some(lab) = Lab::new() else { return };
     // `fifo`: a FIFO at the marker path, which a plain grep would wait on
     // until the site's timeout (audit F1); `locked`: a license no one may
-    // read (audit F3).
+    // read (audit F3). Non-blocking is proven by the FIFO's warning, not by
+    // a wall clock: "not a regular file" comes only from the check's guard,
+    // before grep opens the path; a check that blocked would instead end in
+    // the site's command timeout (60 s), with another outcome than this one.
     let license = |root: &str| {
         lab.path(&format!(
             "{root}/wp-content/plugins/backwpup-pro/inc/Pro/License/License.php"
@@ -1013,14 +1020,13 @@ fn wp_list_never_blocks_on_or_guesses_from_an_irregular_or_unreadable_marker() {
     set_mode(&license("locked"), 0o000);
     // root reads it all the same: that part is then not checked.
     let locked = fs::read(license("locked")).is_err();
-    let sites = [quick_site(&lab, "fifo"), quick_site(&lab, "locked")].join(", ");
+    let sites = [
+        lab.site_json("fifo", "fifo"),
+        lab.site_json("locked", "locked"),
+    ]
+    .join(", ");
     lab.write_inventory("", &sites);
-    let started = std::time::Instant::now();
     let out = lab.run(&["wp", "list", "-s", "fifo,locked", "backwpup-pro", "--json"]);
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(10),
-        "the FIFO blocked the check"
-    );
     assert_exit(&out, 0);
     let doc = json(&out);
     let site = |index: usize| &doc["sites"][index];
@@ -1044,15 +1050,6 @@ fn wp_list_never_blocks_on_or_guesses_from_an_irregular_or_unreadable_marker() {
         );
     }
     set_mode(&license("locked"), 0o600);
-}
-
-/// A site record `id` at the lab's root `id`, with a 10 s command
-/// timeout (a check that blocks fails fast).
-fn quick_site(lab: &Lab, id: &str) -> String {
-    lab.site_json(id, id).replace(
-        "\"command_timeout_secs\": 60",
-        "\"command_timeout_secs\": 10",
-    )
 }
 
 #[test]
@@ -1750,4 +1747,1028 @@ fn wp_activate_and_deactivate_refuse_bad_input_before_connecting() {
     assert!(lab.run_logs().is_empty(), "nothing ran, nothing logged");
     assert_eq!(lab.wp_calls(), Vec::<String>::new(), "no site was reached");
     assert_eq!(lab.wp_plugins(), "akismet active\n");
+}
+
+// ── wp uninstall, reset, delete ──────────────────────────────────────────
+
+impl Lab {
+    /// The plugin commands fake-wp ran that change it (`plugin activate|
+    /// deactivate|uninstall|delete …`), in order.
+    fn wp_mutations(&self) -> Vec<String> {
+        self.wp_calls()
+            .into_iter()
+            .filter(|call| {
+                ["activate", "deactivate", "uninstall", "delete"]
+                    .iter()
+                    .any(|verb| call.starts_with(&format!("plugin {verb} ")))
+            })
+            .collect()
+    }
+
+    /// Make the site set `DISALLOW_FILE_MODS`.
+    fn disallow_file_mods(&self) {
+        let path = self.path("site/.fake-wp/facts.json");
+        let facts = fs::read_to_string(&path).expect("facts");
+        let set = facts.replace(
+            r#""disallow_file_mods":false"#,
+            r#""disallow_file_mods":true"#,
+        );
+        assert_ne!(set, facts, "the facts name disallow_file_mods");
+        fs::write(path, set).expect("facts");
+    }
+}
+
+#[test]
+fn wp_uninstall_deactivates_then_uninstalls_only_once_confirmed() {
+    let Some(lab) = Lab::new() else { return };
+    lab.lifecycle_site("backwpup active\nbackwpup-pro active\nakismet inactive\n");
+    let before = lab.wp_plugins();
+    let args = ["wp", "uninstall", "-s", "lab", "backwpup-pro", "akismet"];
+    // Always asks: refused without a terminal, after the plan, which says
+    // the active sibling keeps the shared data.
+    let out = lab.run(&args);
+    assert_exit(&out, 1);
+    let plan = stdout(&out);
+    assert!(
+        plan.contains(
+            "backwpup-pro  1.0 · active    deactivate → check/repair ownership → uninstall\n"
+        ),
+        "{plan}"
+    );
+    assert!(
+        plan.contains("akismet       1.0 · inactive  check/repair ownership → uninstall\n"),
+        "{plan}"
+    );
+    assert!(
+        plan.contains(
+            "note: lab backwpup-pro: backwpup stays active, so the data both use is kept\n"
+        ),
+        "{plan}"
+    );
+    assert!(
+        stderr(&out).contains(
+            "this run needs a confirmation (removes plugin data and files), but stdin is not a \
+             terminal: pass -y"
+        ),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(lab.wp_plugins(), before);
+    let out = lab.run(&[&args[..], &["--dry-run"]].concat());
+    assert_exit(&out, 0);
+    assert!(
+        stdout(&out).ends_with(
+            "Dry run: nothing changed (applying asks: removes plugin data and files).\n"
+        ),
+        "{}",
+        stdout(&out)
+    );
+    assert_eq!(lab.wp_plugins(), before);
+    assert_eq!(lab.wp_mutations(), Vec::<String>::new());
+    // Confirmed: pass 1 deactivates, pass 2 uninstalls in a process that
+    // did not load the plugin (never WP-CLI's `--deactivate`); the sibling
+    // is untouched, the lock released, the run logged.
+    let out = lab.run(&[&args[..], &["-y"]].concat());
+    assert_exit(&out, 0);
+    let text = stdout(&out);
+    assert!(
+        text.contains("✓ lab  backwpup-pro  done  deactivated · uninstalled\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("✓ lab  akismet       done  uninstalled\n"),
+        "{text}"
+    );
+    assert!(text.contains("reload PHP-FPM"), "{text}");
+    assert_eq!(lab.wp_plugins(), "backwpup active\n");
+    assert_eq!(
+        lab.wp_mutations(),
+        [
+            "plugin deactivate backwpup-pro",
+            "plugin uninstall backwpup-pro",
+            "plugin uninstall akismet",
+        ]
+    );
+    assert!(!lab.lock_dir().exists(), "the lock is released");
+    assert!(
+        lab.run_logs()
+            .iter()
+            .any(|log| log.display().to_string().ends_with("-uninstall.log")),
+        "{:?}",
+        lab.run_logs()
+    );
+    // Again: nothing installed, skipped, nothing to confirm.
+    let out = lab.run(&[&args[..], &["--json"]].concat());
+    assert_exit(&out, 0);
+    let doc = json(&out);
+    assert_eq!(doc["operation"], "uninstall", "{doc}");
+    for item in doc["sites"][0]["items"].as_array().expect("items") {
+        assert_eq!(item["outcome"], "skipped", "{doc}");
+    }
+}
+
+#[test]
+fn wp_reset_keeps_the_files_and_activate_restores_or_switches() {
+    let Some(lab) = Lab::new() else { return };
+    lab.lifecycle_site("backwpup active\nbackwpup-pro inactive\nhello active\n");
+    // An active plugin: deactivated, reset (`--skip-delete`), restored.
+    let out = lab.run(&[
+        "wp",
+        "reset",
+        "-s",
+        "lab",
+        "hello",
+        "--activate",
+        "--dry-run",
+    ]);
+    assert_exit(&out, 0);
+    let plan = stdout(&out);
+    assert!(
+        plan.contains("deactivate → reset data → re-activate → boot check\n"),
+        "{plan}"
+    );
+    assert!(
+        plan.ends_with(
+            "Dry run: nothing changed (applying asks: removes plugin data and translations \
+             (files kept)).\n"
+        ),
+        "{plan}"
+    );
+    let out = lab.run(&["wp", "reset", "-s", "lab", "hello", "--activate", "-y"]);
+    assert_exit(&out, 0);
+    let text = stdout(&out);
+    assert!(
+        text.contains("✓ lab  hello  done  deactivated · data reset · re-activated · boots\n"),
+        "{text}"
+    );
+    assert_eq!(
+        lab.wp_plugins(),
+        "backwpup active\nbackwpup-pro inactive\nhello active\n"
+    );
+    assert_eq!(
+        lab.wp_mutations(),
+        [
+            "plugin deactivate hello",
+            "plugin uninstall hello --skip-delete",
+            "plugin activate hello",
+        ]
+    );
+    // An inactive pro next to an active free: --activate switches free off
+    // right before pro's activation (after the reset, so free still kept
+    // the shared data); with --keep-siblings both stay active.
+    let out = lab.run(&[
+        "wp",
+        "reset",
+        "-s",
+        "lab",
+        "backwpup-pro",
+        "--activate",
+        "--dry-run",
+    ]);
+    assert_exit(&out, 0);
+    let plan = stdout(&out);
+    assert!(
+        plan.contains("reset data → switch off backwpup → activate → boot check\n"),
+        "{plan}"
+    );
+    assert!(
+        plan.contains("(applying asks: switches an active sibling off, removes plugin data"),
+        "{plan}"
+    );
+    let out = lab.run(&[
+        "wp",
+        "reset",
+        "-s",
+        "lab",
+        "backwpup-pro",
+        "--activate",
+        "--keep-siblings",
+        "-y",
+    ]);
+    assert_exit(&out, 0);
+    assert_eq!(
+        lab.wp_plugins(),
+        "backwpup active\nbackwpup-pro active\nhello active\n"
+    );
+    // Not installed: nothing to reset (blocked, exit 1).
+    let out = lab.run(&["wp", "reset", "-s", "lab", "missing", "-y", "--json"]);
+    assert_exit(&out, 1);
+    let doc = json(&out);
+    let item = &doc["sites"][0]["items"][0];
+    assert_eq!(
+        (item["outcome"].as_str(), item["code"].as_str()),
+        (Some("blocked"), Some("not_installed")),
+        "{doc}"
+    );
+}
+
+#[test]
+fn wp_delete_removes_files_only_and_disallow_file_mods_blocks_removals() {
+    let Some(lab) = Lab::new() else { return };
+    lab.lifecycle_site("akismet active\nhello inactive\n");
+    lab.disallow_file_mods();
+    // Every removal changes files (reset deletes translations): blocked on
+    // a site that disallows file changes, nothing run.
+    for verb in ["uninstall", "reset", "delete"] {
+        let out = lab.run(&["wp", verb, "-s", "lab", "akismet", "-y", "--json"]);
+        assert_exit(&out, 1);
+        let doc = json(&out);
+        let item = &doc["sites"][0]["items"][0];
+        assert_eq!(
+            (item["outcome"].as_str(), item["code"].as_str()),
+            (Some("blocked"), Some("file_mods_disallowed")),
+            "{verb}: {doc}"
+        );
+    }
+    assert_eq!(lab.wp_mutations(), Vec::<String>::new());
+    // --allow-file-mods: deleted after its deactivation; no uninstall
+    // routine runs.
+    let out = lab.run(&[
+        "wp",
+        "delete",
+        "-s",
+        "lab",
+        "akismet",
+        "hello",
+        "--allow-file-mods",
+        "--dry-run",
+    ]);
+    assert_exit(&out, 0);
+    assert!(
+        stdout(&out).ends_with(
+            "Dry run: nothing changed (applying asks: deletes plugin files (data kept)).\n"
+        ),
+        "{}",
+        stdout(&out)
+    );
+    let out = lab.run(&[
+        "wp",
+        "delete",
+        "-s",
+        "lab",
+        "akismet",
+        "hello",
+        "--allow-file-mods",
+        "-y",
+    ]);
+    assert_exit(&out, 0);
+    let text = stdout(&out);
+    assert!(
+        text.contains("✓ lab  akismet  done  deactivated · files deleted\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("✓ lab  hello    done  files deleted\n"),
+        "{text}"
+    );
+    assert_eq!(lab.wp_plugins(), "");
+    assert_eq!(
+        lab.wp_mutations(),
+        [
+            "plugin deactivate akismet",
+            "plugin delete akismet",
+            "plugin delete hello",
+        ]
+    );
+}
+
+#[test]
+fn wp_removals_refuse_bad_input_before_connecting() {
+    let Some(lab) = Lab::new() else { return };
+    lab.lifecycle_site("akismet active\n");
+    let refusals: [(&[&str], i32, &str); 6] = [
+        (
+            &["wp", "reset", "-s", "lab", "akismet", "--keep-siblings"],
+            2,
+            "--activate",
+        ),
+        (
+            &[
+                "wp",
+                "activate",
+                "-s",
+                "lab",
+                "akismet",
+                "--allow-file-mods",
+            ],
+            2,
+            "unexpected argument '--allow-file-mods'",
+        ),
+        (
+            &["wp", "uninstall", "-s", "lab", "akismet", "--activate"],
+            2,
+            "unexpected argument '--activate'",
+        ),
+        (&["wp", "delete", "-s", "lab"], 2, "required arguments"),
+        (
+            &["wp", "uninstall", "-s", "lab", "--project", "nope"],
+            1,
+            "--project: unknown apvm project 'nope'",
+        ),
+        (&["wp", "delete", "-s", "lab", "a/b"], 1, "<SLUG>: 'a/b' "),
+    ];
+    for (args, code, message) in refusals {
+        let out = lab.run(args);
+        assert_exit(&out, code);
+        assert!(stderr(&out).contains(message), "{args:?}: {}", stderr(&out));
+    }
+    assert!(lab.run_logs().is_empty(), "nothing ran, nothing logged");
+    assert_eq!(lab.wp_calls(), Vec::<String>::new(), "no site was reached");
+    assert_eq!(lab.wp_plugins(), "akismet active\n");
+}
+
+// ── wp install --zip ─────────────────────────────────────────────────────
+
+impl Lab {
+    /// `zips/<slug>.zip` in the lab: `<slug>/<slug>.php` at version 1.0
+    /// (what fake-wp lists after installing it) with `headers` lines
+    /// added; its path.
+    fn plugin_zip(&self, slug: &str, headers: &str) -> String {
+        self.zip_of(&format!("{slug}.zip"), slug, "1.0", headers, &[])
+    }
+
+    /// `zips/<name>` in the lab: `<slug>/<slug>.php` at `version` with
+    /// `headers` lines added, and the `files` (`(path in the folder,
+    /// content)`); its path.
+    fn zip_of(
+        &self,
+        name: &str,
+        slug: &str,
+        version: &str,
+        headers: &str,
+        files: &[(&str, &str)],
+    ) -> String {
+        use std::io::Write;
+        let dir = self.path("zips");
+        fs::create_dir_all(&dir).expect("zips");
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let main =
+            format!("<?php\n/**\n * Plugin Name: {slug}\n * Version: {version}\n{headers} */\n");
+        let entries = std::iter::once((format!("{slug}.php"), main))
+            .chain(files.iter().map(|(p, c)| (p.to_string(), c.to_string())));
+        for (entry, content) in entries {
+            writer
+                .start_file(
+                    format!("{slug}/{entry}"),
+                    zip::write::SimpleFileOptions::default(),
+                )
+                .expect("entry");
+            writer.write_all(content.as_bytes()).expect("content");
+        }
+        let path = dir.join(name);
+        fs::write(&path, writer.finish().expect("zip").into_inner()).expect("write");
+        path.to_str().expect("UTF-8 path").to_string()
+    }
+
+    /// The `wp` calls that change plugins, installs included.
+    fn wp_changes(&self) -> Vec<String> {
+        self.wp_calls()
+            .into_iter()
+            .filter(|call| {
+                ["install", "activate", "deactivate", "uninstall", "delete"]
+                    .iter()
+                    .any(|verb| call.starts_with(&format!("plugin {verb} ")))
+            })
+            .collect()
+    }
+
+    /// The entries of the site's `remote_tmp_dir` (staging directories,
+    /// the lock), sorted.
+    fn tmp_entries(&self) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(self.path("tmp"))
+            .expect("tmp")
+            .filter_map(|entry| Some(entry.ok()?.file_name().to_string_lossy().into_owned()))
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+// ── wp ownership, wp status --ownership, site unlock (P7.4) ──────────────
+
+impl Lab {
+    /// The mode bits of `name` in the lab.
+    fn mode(&self, name: &str) -> u32 {
+        fs::metadata(self.path(name))
+            .expect("stat")
+            .permissions()
+            .mode()
+            & 0o7777
+    }
+}
+
+#[test]
+fn wp_install_stages_installs_and_activates_zips_in_dependency_order() {
+    let Some(lab) = Lab::new() else { return };
+    lab.lifecycle_site("");
+    let child = lab.plugin_zip("child", " * Requires Plugins: parent\n");
+    let parent = lab.plugin_zip("parent", "");
+    let args = |extra: &[&str]| -> Vec<String> {
+        let base = [
+            "wp", "install", "-s", "lab", "--zip", &child, "--zip", &parent,
+        ];
+        base.iter().chain(extra).map(ToString::to_string).collect()
+    };
+    let run = |extra: &[&str]| {
+        let args = args(extra);
+        lab.run(&args.iter().map(String::as_str).collect::<Vec<_>>())
+    };
+    // A dry run lists the packages and the plan, and sends nothing that
+    // changes the site: no upload, no install, no activation.
+    let out = run(&["--activate", "--dry-run"]);
+    assert_exit(&out, 0);
+    let text = stdout(&out);
+    assert!(
+        text.starts_with(
+            "Packages\n  PLUGIN  VARIANT  VERSION  FILE\n  child   —        1.0      "
+        ),
+        "{text}"
+    );
+    assert!(text.contains("\n  parent  —        1.0      "), "{text}");
+    // The plan shows the version each install brings.
+    assert!(
+        text.contains("install 1.0 → check/repair ownership → activate → boot check"),
+        "{text}"
+    );
+    assert!(text.ends_with("Dry run: nothing changed.\n"), "{text}");
+    assert_eq!(lab.wp_changes(), Vec::<String>::new());
+    assert_eq!(lab.tmp_entries(), Vec::<String>::new(), "nothing staged");
+    // A fresh install asks nothing: both installed from one staging
+    // directory, removed afterwards; parent activated before child.
+    let out = run(&["--activate"]);
+    assert_exit(&out, 0);
+    let text = stdout(&out);
+    assert!(
+        text.contains("✓ lab  child   done  installed 1.0 · "),
+        "{text}"
+    );
+    assert!(text.contains("activated · boots\n"), "{text}");
+    assert!(
+        text.contains("  warn: lab: the server has no sha256sum, shasum or openssl: uploads are checked by size only\n"),
+        "{text}"
+    );
+    assert!(text.contains("reload PHP-FPM"), "the OPcache note: {text}");
+    assert_eq!(lab.wp_plugins(), "child active\nparent active\n");
+    let changes = lab.wp_changes();
+    let staged: Vec<&String> = changes
+        .iter()
+        .filter(|c| c.starts_with("plugin install "))
+        .collect();
+    assert_eq!(staged.len(), 2, "{changes:?}");
+    let dir = lab.text("tmp");
+    for (call, n) in staged.iter().zip([1, 2]) {
+        assert!(
+            call.starts_with(&format!("plugin install {dir}/apvm."))
+                && call.ends_with(&format!("/package-{n}.zip")),
+            "{call}"
+        );
+        assert!(
+            !call.contains("--activate") && !call.contains("--force"),
+            "{call}"
+        );
+    }
+    let activations: Vec<&String> = changes
+        .iter()
+        .filter(|c| c.starts_with("plugin activate "))
+        .collect();
+    assert_eq!(
+        activations,
+        ["plugin activate parent", "plugin activate child"]
+    );
+    assert_eq!(
+        lab.tmp_entries(),
+        Vec::<String>::new(),
+        "staging and lock removed"
+    );
+    assert!(
+        lab.run_logs()
+            .iter()
+            .any(|log| log.display().to_string().ends_with("-install.log")),
+        "{:?}",
+        lab.run_logs()
+    );
+    // Installed now: the default policy blocks (exit 1), skip skips.
+    let out = run(&["--json"]);
+    assert_exit(&out, 1);
+    let doc = json(&out);
+    assert_eq!(doc["sites"][0]["items"][0]["code"], "already_installed");
+    let out = run(&["--if-installed", "skip"]);
+    assert_exit(&out, 0);
+    assert!(stdout(&out).contains("skipped"), "{}", stdout(&out));
+    // --force replaces files: asks first (refused without a terminal),
+    // then with -y done; the same version cannot confirm the replacement.
+    let before = lab.wp_changes().len();
+    let out = run(&["--force"]);
+    assert_exit(&out, 1);
+    assert!(
+        stderr(&out).contains("replaces plugin files"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(lab.wp_changes().len(), before, "nothing sent");
+    // The plan names what the replacement brings; the plugin stays active.
+    let out = run(&["--force", "--dry-run"]);
+    assert_exit(&out, 0);
+    assert!(
+        stdout(&out).contains("replace files 1.0 → 1.0 (data kept, stays active) → "),
+        "{}",
+        stdout(&out)
+    );
+    let out = run(&["--force", "-y"]);
+    assert_exit(&out, 0);
+    assert!(
+        stdout(&out).contains("done  replaced 1.0 → 1.0 · active\n"),
+        "{}",
+        stdout(&out)
+    );
+    let before = lab.wp_changes().len();
+    let out = run(&["--force", "-y", "--json"]);
+    assert_exit(&out, 0);
+    let doc = json(&out);
+    let site = &doc["sites"][0];
+    assert_eq!(site["warnings"][0]["kind"], "no_checksum_tool", "{doc}");
+    let item = &site["items"][0];
+    assert_eq!(item["outcome"], "done", "{doc}");
+    assert_eq!(item["warnings"][0]["kind"], "replace_unconfirmed", "{doc}");
+    assert_eq!(item["steps_done"][0]["action"], "replace", "{doc}");
+    assert_eq!(
+        lab.wp_plugins(),
+        "child active\nparent active\n",
+        "still active"
+    );
+    let forced: Vec<String> = lab.wp_changes().split_off(before);
+    assert!(
+        forced
+            .iter()
+            .all(|call| call.starts_with("plugin install ") && call.ends_with(" --force")),
+        "{forced:?}"
+    );
+}
+
+#[test]
+fn wp_install_reads_the_installed_variant_and_notes_its_replacement() {
+    let Some(lab) = Lab::new() else { return };
+    // backwpup-pro 1.0 installed as pro-en (its License.php marker).
+    lab.lifecycle_site("backwpup-pro inactive\n");
+    let license = "<?php $u = 'https://backwpup.de/';\n";
+    let de = lab.zip_of(
+        "pro-de.zip",
+        "backwpup-pro",
+        "5.7.7",
+        "",
+        &[("inc/Pro/License/License.php", license)],
+    );
+    let out = lab.run(&[
+        "wp",
+        "install",
+        "-s",
+        "lab",
+        "--zip",
+        &de,
+        "--force",
+        "--dry-run",
+    ]);
+    assert_exit(&out, 0);
+    let text = stdout(&out);
+    assert!(
+        text.contains("\n  backwpup-pro  pro-de   5.7.7    "),
+        "{text}"
+    );
+    assert!(
+        text.contains("pro-en 1.0 · inactive  replace files pro-en 1.0 → pro-de 5.7.7 (data kept)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  note: lab backwpup-pro: replaces pro-en 1.0 → pro-de 5.7.7\n"),
+        "{text}"
+    );
+    let out = lab.run(&[
+        "wp",
+        "install",
+        "-s",
+        "lab",
+        "--zip",
+        &de,
+        "--force",
+        "--dry-run",
+        "--json",
+    ]);
+    assert_exit(&out, 0);
+    let doc = json(&out);
+    let item = &doc["sites"][0]["items"][0];
+    assert_eq!(item["now"]["variant"], "pro-en", "{doc}");
+    assert_eq!(item["notes"][0]["kind"], "variant_replaced", "{doc}");
+    // The markers were read as the identity, before anything changed.
+    assert_eq!(lab.wp_changes(), Vec::<String>::new());
+    // A package warning reaches the JSON warnings, with its file.
+    let several = lab.zip_of(
+        "several.zip",
+        "gamma",
+        "1.0",
+        "",
+        &[("more.php", "<?php\n/* Plugin Name: More */\n")],
+    );
+    let out = lab.run(&[
+        "wp",
+        "install",
+        "-s",
+        "lab",
+        "--zip",
+        &several,
+        "--dry-run",
+        "--json",
+    ]);
+    assert_exit(&out, 0);
+    let doc = json(&out);
+    let warning = doc["warnings"]
+        .as_array()
+        .and_then(|all| {
+            all.iter()
+                .find(|w| w["kind"] == "package_several_plugin_files")
+        })
+        .unwrap_or_else(|| panic!("no package warning: {doc}"));
+    assert_eq!(warning["file"], several.as_str(), "{doc}");
+    // The run log lists the packages.
+    let logs = lab.run_logs();
+    let last = logs.iter().max().expect("a run log");
+    let log = fs::read_to_string(last).expect("log");
+    assert!(
+        log.contains(&format!(
+            "package 1: --zip '{several}' slug gamma variant — version 1.0 size "
+        )),
+        "{log}"
+    );
+    assert!(log.contains(" sha256 "), "{log}");
+}
+
+#[test]
+fn wp_install_honors_disallow_file_mods_and_refuses_bad_input_before_connecting() {
+    let Some(lab) = Lab::new() else { return };
+    lab.lifecycle_site("");
+    let alpha = lab.plugin_zip("alpha", "");
+    let not_a_zip = lab.path("zips/broken.zip");
+    fs::write(&not_a_zip, "not a zip").expect("broken");
+    let broken = not_a_zip.to_str().expect("UTF-8").to_string();
+    let refusals: [(&[&str], i32, &str); 5] = [
+        (&["wp", "install", "-s", "lab"], 2, "--zip <FILE>"),
+        (
+            &[
+                "wp",
+                "install",
+                "-s",
+                "lab",
+                "--zip",
+                &alpha,
+                "--force",
+                "--if-installed",
+                "skip",
+            ],
+            2,
+            "cannot be used with",
+        ),
+        (
+            &[
+                "wp",
+                "install",
+                "-s",
+                "lab",
+                "--zip",
+                &alpha,
+                "--keep-siblings",
+            ],
+            2,
+            "--activate",
+        ),
+        (
+            &["wp", "install", "-s", "lab", "--zip", &broken],
+            1,
+            "invalid plugin package",
+        ),
+        (&["wp", "install", "-s", "nope", "--zip", &alpha], 1, "nope"),
+    ];
+    for (args, code, message) in refusals {
+        let out = lab.run(args);
+        assert_exit(&out, code);
+        assert!(stderr(&out).contains(message), "{args:?}: {}", stderr(&out));
+    }
+    // With --json a refused zip is a JSON error document.
+    let out = lab.run(&["wp", "install", "-s", "lab", "--zip", &broken, "--json"]);
+    assert_exit(&out, 1);
+    assert_eq!(json(&out)["error"]["code"], "package_invalid");
+    assert!(lab.run_logs().is_empty(), "nothing ran, nothing logged");
+    assert_eq!(lab.wp_calls(), Vec::<String>::new(), "no site was reached");
+    // DISALLOW_FILE_MODS: blocked, nothing staged; --allow-file-mods
+    // installs.
+    lab.disallow_file_mods();
+    let out = lab.run(&["wp", "install", "-s", "lab", "--zip", &alpha, "--json"]);
+    assert_exit(&out, 1);
+    let doc = json(&out);
+    assert_eq!(
+        doc["sites"][0]["items"][0]["code"], "file_mods_disallowed",
+        "{doc}"
+    );
+    assert_eq!(lab.wp_changes(), Vec::<String>::new());
+    assert_eq!(lab.tmp_entries(), Vec::<String>::new());
+    let out = lab.run(&[
+        "wp",
+        "install",
+        "-s",
+        "lab",
+        "--zip",
+        &alpha,
+        "--allow-file-mods",
+    ]);
+    assert_exit(&out, 0);
+    assert_eq!(lab.wp_plugins(), "alpha inactive\n");
+}
+
+#[test]
+fn wp_ownership_reports_missing_bits_and_fix_adds_them_as_the_identity() {
+    let Some(lab) = Lab::new() else { return };
+    lab.lifecycle_site("akismet active\n");
+    let folder = "site/wp-content/plugins/akismet";
+    // The plugins dir is 0755: every directory needs g+rx, every file g+r.
+    let out = lab.run(&["wp", "ownership", "-s", "lab", "akismet"]);
+    assert_exit(&out, 0);
+    assert!(
+        stdout(&out).contains(&format!(
+            "✓ lab  akismet  done  ownership matches (uid {}, gid {}, directories g+rx, files \
+             g+r)\n",
+            id("-u"),
+            id("-g")
+        )),
+        "{}",
+        stdout(&out)
+    );
+    // A directory without g+rx: reported, not repaired, with the command
+    // an administrator can run and its precaution.
+    set_mode(&lab.path(folder), 0o705);
+    let out = lab.run(&["wp", "ownership", "-s", "lab", "akismet"]);
+    assert_exit(&out, 1);
+    let text = stdout(&out);
+    let path = lab.text(folder);
+    for line in [
+        format!(
+            "✗ lab  akismet  failed  ownership_unfixable: the ownership of '{path}' does not \
+             match: 1 directories without g+rx: {path}\n"
+        ),
+        format!("      found: 1 directories without g+rx: {path}\n"),
+        "      not repaired: check only (no --fix, or the site's ownership policy is check)\n"
+            .into(),
+        format!("      run as root: find '{path}' -type d -exec chmod g+rx {{}} +\n"),
+        "      precaution: apvm never runs this as root; review it, then run it as root only \
+         while no process of another account can write there: stop PHP-FPM or the web server, \
+         cron/WP-Cron, and FTP/SFTP sessions of the site's users\n"
+            .into(),
+    ] {
+        assert!(text.contains(&line), "{line}\n---\n{text}");
+    }
+    assert_eq!(lab.mode(folder), 0o705, "a check changes nothing");
+    // --dry-run plans the repair and sends nothing.
+    let out = lab.run(&[
+        "wp",
+        "ownership",
+        "-s",
+        "lab",
+        "akismet",
+        "--fix",
+        "--dry-run",
+    ]);
+    assert_exit(&out, 0);
+    assert!(
+        stdout(&out).contains("repair ownership"),
+        "{}",
+        stdout(&out)
+    );
+    assert_eq!(lab.mode(folder), 0o705);
+    // --fix: chmod as the identity (the login user here), re-checked.
+    let out = lab.run(&["wp", "ownership", "-s", "lab", "akismet", "--fix", "--json"]);
+    assert_exit(&out, 0);
+    let doc = json(&out);
+    let item = &doc["sites"][0]["items"][0];
+    assert_eq!(item["outcome"], "done", "{doc}");
+    let ownership = &item["ownership"];
+    assert_eq!(ownership["repair_allowed"], true, "{doc}");
+    assert_eq!(ownership["repairs"][0]["rung"], "chmod", "{doc}");
+    assert_eq!(ownership["repairs"][0]["exit_code"], 0, "{doc}");
+    assert_eq!(ownership["findings"]["dirs"]["count"], 0, "{doc}");
+    assert_eq!(ownership["commands"], serde_json::json!([]), "{doc}");
+    assert_eq!(lab.mode(folder) & 0o050, 0o050);
+    assert!(!lab.lock_dir().exists(), "the lock is released");
+}
+
+#[test]
+fn wp_status_ownership_is_met_not_met_or_cannot_tell() {
+    let Some(lab) = Lab::new() else { return };
+    lab.lifecycle_site("akismet active\nhello inactive\n");
+    let out = lab.run(&[
+        "wp",
+        "status",
+        "-s",
+        "lab",
+        "akismet",
+        "hello",
+        "--ownership",
+    ]);
+    assert_exit(&out, 0);
+    let text = stdout(&out);
+    assert!(text.contains("CHECK"), "{text}");
+    assert!(
+        text.contains("\n2 met, 0 not met, 0 undetermined."),
+        "{text}"
+    );
+    // A file without g+r: not met (exit 1), the administrator command
+    // listed after the table with its precaution; the folder is unchanged.
+    let file = "site/wp-content/plugins/hello/hello.php";
+    set_mode(&lab.path(file), 0o604);
+    let out = lab.run(&[
+        "wp",
+        "status",
+        "-s",
+        "lab",
+        "akismet",
+        "hello",
+        "--ownership",
+    ]);
+    assert_exit(&out, 1);
+    let text = stdout(&out);
+    let folder = lab.text("site/wp-content/plugins/hello");
+    assert!(
+        text.contains(&format!(
+            "✗ ownership: 1 files without g+r: {}",
+            lab.text(file)
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "lab hello: run as root: find '{folder}' -type f -exec chmod g+r {{}} +\n"
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains("precaution: apvm never runs this as root"),
+        "{text}"
+    );
+    assert_eq!(lab.mode(file), 0o604, "status never repairs");
+    let out = lab.run(&[
+        "wp",
+        "status",
+        "-s",
+        "lab",
+        "hello",
+        "--ownership",
+        "--json",
+    ]);
+    assert_exit(&out, 1);
+    let doc = json(&out);
+    let row = &doc["rows"][0];
+    assert_eq!(row["check"], "not_met", "{doc}");
+    assert_eq!(row["ownership"]["findings"]["files"]["count"], 1, "{doc}");
+    assert_eq!(row["ownership"]["repairs"], serde_json::json!([]), "{doc}");
+    // A site whose ownership policy is off is not checked: undetermined
+    // (exit 3), nothing sent.
+    let off = lab.inventory_text().replace(
+        r#""command_timeout_secs": 60"#,
+        r#""command_timeout_secs": 60, "ownership": "off""#,
+    );
+    fs::write(lab.sandbox.inventory_file(), off).expect("inventory");
+    let out = lab.run(&["wp", "status", "-s", "lab", "hello", "--ownership"]);
+    assert_exit(&out, 3);
+    assert!(
+        stdout(&out).contains("? ownership not checked: the site's ownership policy is off"),
+        "{}",
+        stdout(&out)
+    );
+    // --expect absent with --ownership is refused before connecting.
+    let out = lab.run(&[
+        "wp",
+        "status",
+        "-s",
+        "lab",
+        "hello",
+        "--ownership",
+        "--expect",
+        "absent",
+    ]);
+    assert_exit(&out, 2);
+    assert!(
+        stderr(&out).contains("--expect: an absent plugin has no files whose ownership to check"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn status_warns_about_open_entries_and_a_policy_off_check_is_skipped_unlocked() {
+    let Some(lab) = Lab::new() else { return };
+    lab.lifecycle_site("hello inactive\n");
+    // A file others may write: met (o+w is never a mismatch), but said.
+    let file = "site/wp-content/plugins/hello/hello.php";
+    set_mode(&lab.path(file), 0o666);
+    let out = lab.run(&["wp", "status", "-s", "lab", "hello", "--ownership"]);
+    assert_exit(&out, 0);
+    assert!(
+        stdout(&out).contains(&format!(
+            "lab hello: warn: 1 entries are writable by others (o+w): {}\n",
+            lab.text(file)
+        )),
+        "{}",
+        stdout(&out)
+    );
+    // Policy off: `wp ownership` checks nothing and takes no lock. A lock
+    // another run holds would make a run that locks fail at once.
+    let off = lab.inventory_text().replace(
+        r#""command_timeout_secs": 60"#,
+        r#""command_timeout_secs": 60, "ownership": "off""#,
+    );
+    fs::write(lab.sandbox.inventory_file(), off).expect("inventory");
+    let lock = lab.lock_dir();
+    fs::create_dir(&lock).expect("lock");
+    fs::write(lock.join("holder"), "by=qa@laptop\npid=42\n").expect("holder");
+    let args = [
+        "wp",
+        "ownership",
+        "-s",
+        "lab",
+        "hello",
+        "--fix",
+        "--lock-wait",
+        "0",
+    ];
+    let out = lab.run(&args);
+    assert_exit(&out, 0);
+    assert!(
+        stdout(&out).contains("skipped  not checked: the site's ownership policy is off"),
+        "{}",
+        stdout(&out)
+    );
+    let out = lab.run(&[&args[..], &["--json"]].concat());
+    assert_exit(&out, 0);
+    let doc = json(&out);
+    let item = &doc["sites"][0]["items"][0];
+    assert_eq!(item["outcome"], "skipped", "{doc}");
+    assert_eq!(item["ownership"], serde_json::Value::Null, "{doc}");
+    assert_eq!(lab.mode(file), 0o666, "nothing changed");
+    assert!(lock.join("holder").exists(), "the other run's lock is kept");
+}
+
+#[test]
+fn site_unlock_shows_the_holder_and_removes_only_that_lock() {
+    let Some(lab) = Lab::new() else { return };
+    lab.lifecycle_site("akismet active\n");
+    // Nothing to unlock: exit 0, nothing asked.
+    let out = lab.run(&["site", "unlock", "lab"]);
+    assert_exit(&out, 0);
+    assert_eq!(stdout(&out), "Site 'lab' has no lock: nothing to remove.\n");
+    let lock = lab.lock_dir();
+    fs::create_dir(&lock).expect("lock");
+    fs::write(
+        lock.join("holder"),
+        "token=0123456789abcdef0123456789abcdef\nby=qa@laptop\npid=42\noperation=activate\n",
+    )
+    .expect("holder");
+    // No terminal and no -y: shown, refused, kept.
+    let out = lab.run(&["site", "unlock", "lab"]);
+    assert_exit(&out, 1);
+    assert!(
+        stdout(&out).starts_with("Site 'lab' is locked: held by 'qa@laptop' (uid "),
+        "{}",
+        stdout(&out)
+    );
+    assert!(
+        stdout(&out).contains("pid 42, 'activate'"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(stderr(&out).contains("pass -y (--yes)"), "{}", stderr(&out));
+    assert!(lock.join("holder").exists());
+    // -y: removed, nothing else in the temporary directory touched.
+    fs::write(lab.path("tmp/keep"), "").expect("keep");
+    let out = lab.run(&["site", "unlock", "lab", "-y"]);
+    assert_exit(&out, 0);
+    assert!(
+        stdout(&out).ends_with("Removed the lock of site 'lab'.\n"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(!lock.exists());
+    assert!(lab.path("tmp/keep").exists());
+    // A file at the lock's name is not the identity's lock: refused before
+    // any question (site_locked, not confirmation_required), kept.
+    fs::write(&lock, "").expect("file at the lock's name");
+    let out = lab.run(&["site", "unlock", "lab"]);
+    assert_exit(&out, 1);
+    assert!(
+        stderr(&out).contains("is not the site identity's lock (not a directory (owned by uid "),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!stderr(&out).contains("pass -y"), "{}", stderr(&out));
+    assert!(lock.is_file());
+    fs::remove_file(&lock).expect("remove the file");
+    // An unknown site is refused before connecting.
+    let out = lab.run(&["site", "unlock", "ghost", "-y"]);
+    assert_exit(&out, 1);
+    assert!(stderr(&out).contains("'ghost'"), "{}", stderr(&out));
 }

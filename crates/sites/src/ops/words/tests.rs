@@ -1,15 +1,100 @@
 //! How plans and results read: every step in both tenses, every
-//! disposition, note and warning, and escaping.
+//! disposition, note and warning (site, item and package ones too), and
+//! escaping. The WordPress user's words are the CLI's (`SiteUser`).
 
 use super::*;
+use crate::ops::apply::tests::hints;
 use crate::ops::model::{
-    BlockReason, Installed, OwnCheck, SubsiteRef, Undetermined, VariantConflict,
+    BlockReason, Installed, OperationRequest, OwnCheck, OwnerPrecheck, PlanFacts, PlanOptions,
+    PluginSelection, Requirement, SiteInput, SubsiteRef, Undetermined, VariantConflict,
 };
-use crate::wp::PluginStatus;
+use crate::ops::plan::{BatchPlan, Unbound, plan};
+use crate::wp::{CommandOutput, PluginList, PluginStatus, parse};
 
 /// A slug.
 fn slug(text: &str) -> Slug {
     Slug::new(text).expect("valid slug")
+}
+
+/// `plugin list` of `rows` (`(file, status, version)`).
+fn list(rows: &[(&str, &str, &str)]) -> PluginList {
+    let json: Vec<String> = rows
+        .iter()
+        .map(|(file, status, version)| {
+            let name = file.split_once('/').map_or(*file, |(folder, _)| folder);
+            format!(
+                r#"{{"name":"{name}","status":"{status}","version":"{version}","file":"{file}","title":"T"}}"#
+            )
+        })
+        .collect();
+    let stdout = format!("[{}]", json.join(","));
+    parse::plugin_list(&CommandOutput::new(0, stdout.as_bytes(), b""))
+        .expect("a list")
+        .value
+}
+
+/// Site `id` with `rows`, every read answered, so plans are complete.
+fn site(id: &str, rows: &[(&str, &str, &str)]) -> SiteInput {
+    let facts = PlanFacts {
+        multisite: false,
+        disallow_file_mods: false,
+        php_version: "8.4.26".into(),
+        wp_version: "6.9".into(),
+        wp_user_missing: false,
+    };
+    let mut input = SiteInput::new(id, facts, list(rows));
+    for row in input.plugins.rows().to_vec() {
+        input.requires.insert(slug(row.name()), Vec::new());
+        input.owners.insert(slug(row.name()), OwnerPrecheck::Clear);
+    }
+    input
+}
+
+/// Site `id` with `rows`, `backwpup-pro` detected as `variant`.
+fn site_with_pro(id: &str, rows: &[(&str, &str, &str)], variant: &str) -> SiteInput {
+    let mut input = site(id, rows);
+    input.variants.insert(
+        slug("backwpup-pro"),
+        SiteVariant::Known(variant.to_string()),
+    );
+    input
+}
+
+/// The complete plan of `request` on `sites` (BackWPup hints).
+fn plan_of(request: OperationRequest, sites: &[SiteInput]) -> BatchPlan<Unbound> {
+    let batch = plan(request, PlanOptions::default(), &hints(), sites).expect("a plan");
+    assert!(batch.is_complete(), "complete plan");
+    batch
+}
+
+/// `<SLUG>…`.
+fn slugs(texts: &[&str]) -> PluginSelection {
+    PluginSelection::Slugs(texts.iter().map(|text| slug(text)).collect())
+}
+
+/// `activate <names>` (no `--keep-siblings`, health check on).
+fn activate(names: &[&str]) -> OperationRequest {
+    OperationRequest::Activate {
+        plugins: slugs(names),
+        activation: Default::default(),
+        health_check: true,
+    }
+}
+
+/// `deactivate <names>`.
+fn deactivate(names: &[&str]) -> OperationRequest {
+    OperationRequest::Deactivate {
+        plugins: slugs(names),
+        no_load: false,
+    }
+}
+
+/// The free and pro BackWPup rows: free `active` 5.7.6, pro as given.
+fn backwpup(pro_status: &'static str) -> [(&'static str, &'static str, &'static str); 2] {
+    [
+        ("backwpup/backwpup.php", "active", "5.7.6"),
+        ("backwpup-pro/backwpup.php", pro_status, "5.7.7"),
+    ]
 }
 
 /// A deactivation of `name`.
@@ -71,7 +156,7 @@ fn every_step_reads_as_a_plan_and_as_a_result() {
                 check: OwnCheck::OwnerGroup,
                 repair: true,
             },
-            "repair ownership",
+            "check/repair ownership",
             "ownership repaired",
             "repair_ownership",
         ),
@@ -167,6 +252,10 @@ fn dispositions_say_why_an_item_does_not_act() {
         disposition_text(&Disposition::Skipped(SkipReason::AlreadyInstalled)).as_deref(),
         Some("skip: already installed")
     );
+    assert_eq!(
+        disposition_text(&Disposition::Skipped(SkipReason::OwnershipOff)).as_deref(),
+        Some("skip: not checked: the site's ownership policy is off")
+    );
     let conflict = BlockReason::VariantConflict(VariantConflict::Siblings {
         slugs: vec![slug("backwpup"), slug("backwpup-pro")],
     });
@@ -175,6 +264,17 @@ fn dispositions_say_why_an_item_does_not_act() {
         Some(
             "blocked: siblings that conflict when active would be activated together: \
              backwpup, backwpup-pro (variant_conflict)"
+        )
+    );
+    let unmet = BlockReason::RequirementsUnmet(vec![Requirement::Php {
+        required: "'8.5'".into(),
+        site: "'8.4.26'".into(),
+    }]);
+    assert_eq!(
+        disposition_text(&Disposition::Blocked(unmet)).as_deref(),
+        Some(
+            "blocked: the package requires PHP '8.5' (the site runs '8.4.26'), so WordPress \
+             would refuse it (requirements_unmet)"
         )
     );
     // The reason's text is escaped: a status comes from the site.
@@ -193,32 +293,25 @@ fn dispositions_say_why_an_item_does_not_act() {
 
 #[test]
 fn now_shows_variant_version_and_status() {
-    let installed = |status: &str, version: Option<&str>, variant: Option<SiteVariant>| {
-        Now::Installed(Installed {
-            status: PluginStatus::parse(status),
-            version: version.map(str::to_string),
-            file: "a/a.php".into(),
-            variant,
-        })
-    };
-    let known = installed(
-        "inactive",
-        Some("5.7.7"),
-        Some(SiteVariant::Known("pro-de".into())),
+    let rows = backwpup("inactive");
+    let mut input = site_with_pro("s", &rows, "pro-de");
+    let known = plan_of(deactivate(&["backwpup-pro", "missing"]), &[input.clone()]);
+    let items = &known.sites()[0].items;
+    assert_eq!(now_text(&items[0].now), "pro-de 5.7.7 · inactive");
+    assert_eq!(now_text(&items[1].now), "—", "absent");
+    input
+        .variants
+        .insert(slug("backwpup-pro"), SiteVariant::Unknown);
+    let unknown = plan_of(deactivate(&["backwpup-pro", "backwpup"]), &[input]);
+    let items = &unknown.sites()[0].items;
+    assert_eq!(now_text(&items[0].now), "variant ? 5.7.7 · inactive");
+    assert_eq!(now_text(&items[1].now), "5.7.6 · active", "no variants");
+    // A status this build does not know cannot be told.
+    let odd = plan_of(
+        deactivate(&["akismet"]),
+        &[site("s", &[("akismet/akismet.php", "paused", "1.0")])],
     );
-    assert_eq!(now_text(&known), "pro-de 5.7.7 · inactive");
-    let unknown = installed("inactive", Some("5.7.7"), Some(SiteVariant::Unknown));
-    assert_eq!(now_text(&unknown), "variant ? 5.7.7 · inactive");
-    assert_eq!(
-        now_text(&installed("active", Some("5.7.6"), None)),
-        "5.7.6 · active"
-    );
-    assert_eq!(now_text(&installed("active", None, None)), "active");
-    // Text from the site is escaped.
-    let odd = installed("active", Some("1\u{1b}"), None);
-    assert_eq!(now_text(&odd), r"1\u{1b} · active");
-    assert_eq!(now_text(&Now::Absent), "—");
-    assert_eq!(now_text(&Now::Undetermined), "?");
+    assert_eq!(now_text(&odd.sites()[0].items[0].now), "?");
 }
 
 #[test]
@@ -346,24 +439,6 @@ fn warnings_read_well_and_escape_raw_site_text() {
             "--exclude y: --all does not select it here",
         ),
         (
-            PlanWarning::RequiresPhp {
-                slug: slug("a"),
-                required: "'8.5'".into(),
-                site: "'8.4.26'".into(),
-            },
-            "requires_php",
-            "a requires PHP '8.5'; the site runs '8.4.26'",
-        ),
-        (
-            PlanWarning::RequiresWordPress {
-                slug: slug("a"),
-                required: "'7.0'".into(),
-                site: "'6.9'".into(),
-            },
-            "requires_wordpress",
-            "a requires WordPress '7.0'; the site runs '6.9'",
-        ),
-        (
             PlanWarning::MissingDependency {
                 plugin: slug("child"),
                 dependency: slug("parent"),
@@ -380,9 +455,20 @@ fn warnings_read_well_and_escape_raw_site_text() {
             "a, b require each other: deactivated in the order given",
         ),
         (
-            PlanWarning::DuplicateSource { slug: slug("a") },
+            PlanWarning::DuplicateSource {
+                slug: slug("a"),
+                copies: 2,
+            },
             "duplicate_source",
             "the same a package was given twice: it is installed once",
+        ),
+        (
+            PlanWarning::DuplicateSource {
+                slug: slug("a"),
+                copies: 3,
+            },
+            "duplicate_source",
+            "the same a package was given 3 times: it is installed once",
         ),
         (
             PlanWarning::NoLoadSkipsOthers {
@@ -454,6 +540,12 @@ fn item_warnings_have_a_kind_and_escaped_words() {
             "open_to_others",
             r"2 entries are writable by others (o+w): a/x.php, a/y\u{1b}.php",
         ),
+        (
+            ItemWarning::ReplaceUnconfirmed,
+            "replace_unconfirmed",
+            "the installed file and version are unchanged, so the replacement cannot be \
+             confirmed",
+        ),
     ];
     for (applied, kind, text) in cases {
         assert_eq!(item_warning(&applied), (kind, text.to_string()));
@@ -505,6 +597,50 @@ fn site_lock_warnings_and_same_install_have_their_kinds() {
              site"
                 .into()
         )
+    );
+}
+
+#[test]
+fn staging_warnings_have_their_kinds_and_the_librarys_words() {
+    let dir = || "/tmp/apvm.AbCdEf0123".to_string();
+    let cases = [
+        (
+            StagingWarning::SweepFailed {
+                dir: "/tmp".into(),
+                line: Some("rm: x".into()),
+            },
+            "sweep_failed",
+        ),
+        (
+            StagingWarning::SweepSkipped { dir: "/tmp".into() },
+            "sweep_skipped",
+        ),
+        (StagingWarning::SpaceUnknown { dir: None }, "space_unknown"),
+        (StagingWarning::NoChecksumTool, "no_checksum_tool"),
+        (
+            StagingWarning::CleanupFailed {
+                dir: dir(),
+                reason: Some("busy".into()),
+            },
+            "staging_cleanup_failed",
+        ),
+        (
+            StagingWarning::LeftInFlight {
+                dir: dir(),
+                command: "'wp plugin install'".into(),
+            },
+            "staging_left_in_flight",
+        ),
+    ];
+    for (staging, kind) in cases {
+        let text = staging.to_string();
+        assert!(!text.is_empty());
+        assert_eq!(site_warning(&SiteWarning::Staging(staging)), (kind, text));
+    }
+    let (_, text) = site_warning(&SiteWarning::Staging(StagingWarning::NoChecksumTool));
+    assert_eq!(
+        text,
+        "the server has no sha256sum, shasum or openssl: uploads are checked by size only"
     );
 }
 
@@ -561,4 +697,132 @@ fn multisite_steps_notes_and_warnings_name_the_sites() {
                 .into()
         )
     );
+}
+
+#[test]
+fn install_steps_name_what_they_replace_and_bring() {
+    use InstallMode::{Fresh, Replace};
+    let cases = [
+        (
+            Fresh,
+            None,
+            Some("1.2.0"),
+            "install 1.2.0",
+            "installed 1.2.0",
+        ),
+        (
+            Fresh,
+            Some("1.0"),
+            Some("pro-en 5.7.7"),
+            "install pro-en 5.7.7",
+            "installed pro-en 5.7.7",
+        ),
+        (Fresh, None, None, "install", "installed"),
+        (
+            Replace,
+            Some("pro-de 5.7.6"),
+            Some("pro-en 5.7.7"),
+            "replace files pro-de 5.7.6 → pro-en 5.7.7",
+            "replaced pro-de 5.7.6 → pro-en 5.7.7",
+        ),
+        (
+            Replace,
+            None,
+            Some("2.0"),
+            "replace files ? → 2.0",
+            "replaced ? → 2.0",
+        ),
+        (
+            Replace,
+            Some("1.0"),
+            None,
+            "replace files 1.0 → ?",
+            "replaced 1.0 → ?",
+        ),
+        (Replace, None, None, "replace files", "files replaced"),
+    ];
+    for (mode, from, to, todo, done) in cases {
+        assert_eq!(install_text(mode, from, to, false), todo);
+        assert_eq!(install_text(mode, from, to, true), done);
+    }
+}
+
+#[test]
+fn an_installed_plugin_is_named_by_its_variant_and_version() {
+    let plan = plan_of(
+        activate(&["backwpup-pro"]),
+        &[site_with_pro("shop", &backwpup("inactive"), "pro-de")],
+    );
+    let pro = |plan: &BatchPlan<_>| {
+        let site = &plan.sites()[0];
+        let item = site
+            .items
+            .iter()
+            .find(|i| i.slug.as_str() == "backwpup-pro");
+        item.expect("pro").now.clone()
+    };
+    let now = pro(&plan);
+    let ident = installed_ident(&now).expect("installed");
+    assert!(ident.starts_with("pro-de "), "{ident}");
+    assert_eq!(now_text(&now), format!("{ident} · inactive"));
+    assert_eq!(installed_ident(&Now::Absent), None);
+    assert_eq!(installed_ident(&Now::Undetermined), None);
+}
+
+#[test]
+fn now_formats_any_installed_state_and_escapes_it() {
+    let installed = |status: &str, version: Option<&str>, variant: Option<SiteVariant>| {
+        Now::Installed(Installed {
+            status: PluginStatus::parse(status),
+            version: version.map(str::to_string),
+            file: "a/a.php".into(),
+            variant,
+        })
+    };
+    let known = installed(
+        "inactive",
+        Some("5.7.7"),
+        Some(SiteVariant::Known("pro-de".into())),
+    );
+    assert_eq!(now_text(&known), "pro-de 5.7.7 · inactive");
+    let unknown = installed("inactive", Some("5.7.7"), Some(SiteVariant::Unknown));
+    assert_eq!(now_text(&unknown), "variant ? 5.7.7 · inactive");
+    assert_eq!(
+        now_text(&installed("active", Some("5.7.6"), None)),
+        "5.7.6 · active"
+    );
+    assert_eq!(now_text(&installed("active", None, None)), "active");
+    // Text from the site is escaped.
+    let odd = installed("active", Some("1\u{1b}"), None);
+    assert_eq!(now_text(&odd), r"1\u{1b} · active");
+    assert_eq!(now_text(&Now::Absent), "—");
+    assert_eq!(now_text(&Now::Undetermined), "?");
+}
+
+#[test]
+fn every_package_warning_has_a_stable_kind() {
+    let cases = [
+        (
+            PackageWarning::Symlinks {
+                entries: vec!["a/l".into()],
+            },
+            "package_symlinks",
+        ),
+        (
+            PackageWarning::SeveralPluginFiles {
+                main: "a/a.php".into(),
+                others: vec!["a/b.php".into()],
+            },
+            "package_several_plugin_files",
+        ),
+        (
+            PackageWarning::AmbiguousVariant {
+                variants: vec!["pro-de".into(), "pro-en".into()],
+            },
+            "package_ambiguous_variant",
+        ),
+    ];
+    for (warning, kind) in cases {
+        assert_eq!(package_warning_kind(&warning), kind, "{warning:?}");
+    }
 }

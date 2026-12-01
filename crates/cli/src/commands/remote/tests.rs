@@ -16,6 +16,7 @@ use super::check::{
 use super::render::{ServerResult, SiteResult, servers_json, servers_text, sites_json, sites_text};
 use super::*;
 use crate::commands::inventory::Recorder;
+use crate::commands::site::unlock::tests::FakeLocks;
 
 /// A [`Remote`] that answers from canned results, and records what was
 /// asked (`server:<id>` / `site:<id>`, with `+trust` for
@@ -32,6 +33,9 @@ pub(crate) struct FakeRemote {
     recorded: Vec<String>,
     /// What was asked, in order.
     pub asked: RefCell<Vec<String>>,
+    /// The site locks `apvm site unlock` reads and removes (none by
+    /// default).
+    locks: FakeLocks,
 }
 
 impl FakeRemote {
@@ -55,6 +59,12 @@ impl FakeRemote {
     /// This remote, with site `id`'s probe finding `summary`.
     pub(crate) fn finding(mut self, id: &str, summary: SiteSummary) -> Self {
         self.site_summaries.insert(id.into(), summary);
+        self
+    }
+
+    /// This remote, its site locks answered by `locks`.
+    pub(crate) fn with_locks(mut self, locks: FakeLocks) -> Self {
+        self.locks = locks;
         self
     }
 
@@ -123,6 +133,10 @@ impl Remote for FakeRemote {
                 outcome,
             }
         })
+    }
+
+    fn site_locks(&self, _: Inventory) -> Result<Box<dyn SiteLocks>, Failure> {
+        Ok(Box::new(self.locks.clone()))
     }
 }
 

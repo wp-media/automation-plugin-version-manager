@@ -1,7 +1,9 @@
 //! How plans and results read: every step in both tenses, every
 //! disposition, note and warning, the WordPress user, and escaping.
 
-use apvm_sites::ops::model::{BlockReason, Cause, OwnCheck, Undetermined, VariantConflict};
+use apvm_sites::ops::model::{
+    BlockReason, Cause, OwnCheck, Requirement, Undetermined, VariantConflict,
+};
 use apvm_sites::wp::PluginStatus;
 
 use super::*;
@@ -66,7 +68,7 @@ fn every_step_reads_as_a_plan_and_as_a_result() {
                 check: OwnCheck::OwnerGroup,
                 repair: true,
             },
-            "repair ownership",
+            "check/repair ownership",
             "ownership repaired",
             "repair_ownership",
         ),
@@ -162,6 +164,10 @@ fn dispositions_say_why_an_item_does_not_act() {
         disposition_text(&Disposition::Skipped(SkipReason::AlreadyInstalled)).as_deref(),
         Some("skip: already installed")
     );
+    assert_eq!(
+        disposition_text(&Disposition::Skipped(SkipReason::OwnershipOff)).as_deref(),
+        Some("skip: not checked: the site's ownership policy is off")
+    );
     let conflict = BlockReason::VariantConflict(VariantConflict::Siblings {
         slugs: vec![slug("backwpup"), slug("backwpup-pro")],
     });
@@ -170,6 +176,17 @@ fn dispositions_say_why_an_item_does_not_act() {
         Some(
             "blocked: siblings that conflict when active would be activated together: \
              backwpup, backwpup-pro (variant_conflict)"
+        )
+    );
+    let unmet = BlockReason::RequirementsUnmet(vec![Requirement::Php {
+        required: "'8.5'".into(),
+        site: "'8.4.26'".into(),
+    }]);
+    assert_eq!(
+        disposition_text(&Disposition::Blocked(unmet)).as_deref(),
+        Some(
+            "blocked: the package requires PHP '8.5' (the site runs '8.4.26'), so WordPress \
+             would refuse it (requirements_unmet)"
         )
     );
     // The reason's text is escaped: a status comes from the site.
@@ -334,24 +351,6 @@ fn warnings_read_well_and_escape_raw_site_text() {
             "--exclude y: --all does not select it here",
         ),
         (
-            PlanWarning::RequiresPhp {
-                slug: slug("a"),
-                required: "'8.5'".into(),
-                site: "'8.4.26'".into(),
-            },
-            "requires_php",
-            "a requires PHP '8.5'; the site runs '8.4.26'",
-        ),
-        (
-            PlanWarning::RequiresWordPress {
-                slug: slug("a"),
-                required: "'7.0'".into(),
-                site: "'6.9'".into(),
-            },
-            "requires_wordpress",
-            "a requires WordPress '7.0'; the site runs '6.9'",
-        ),
-        (
             PlanWarning::MissingDependency {
                 plugin: slug("child"),
                 dependency: slug("parent"),
@@ -368,9 +367,20 @@ fn warnings_read_well_and_escape_raw_site_text() {
             "a, b require each other: deactivated in the order given",
         ),
         (
-            PlanWarning::DuplicateSource { slug: slug("a") },
+            PlanWarning::DuplicateSource {
+                slug: slug("a"),
+                copies: 2,
+            },
             "duplicate_source",
             "the same a package was given twice: it is installed once",
+        ),
+        (
+            PlanWarning::DuplicateSource {
+                slug: slug("a"),
+                copies: 3,
+            },
+            "duplicate_source",
+            "the same a package was given 3 times: it is installed once",
         ),
         (
             PlanWarning::NoLoadSkipsOthers {
@@ -472,6 +482,12 @@ fn item_warnings_have_a_kind_and_escaped_words() {
             "open_to_others",
             r"2 entries are writable by others (o+w): a/x.php, a/y\u{1b}.php",
         ),
+        (
+            ItemWarning::ReplaceUnconfirmed,
+            "replace_unconfirmed",
+            "the installed file and version are unchanged, so the replacement cannot be \
+             confirmed",
+        ),
     ];
     for (applied, kind, text) in cases {
         assert_eq!(item_warning(&applied), (kind, text.to_string()));
@@ -529,6 +545,52 @@ fn site_lock_warnings_and_same_install_have_their_kinds() {
 }
 
 #[test]
+fn staging_warnings_have_their_kinds_and_the_librarys_words() {
+    use apvm_sites::ops::report::SiteWarning;
+    use apvm_sites::ops::staging::StagingWarning;
+    let dir = || "/tmp/apvm.AbCdEf0123".to_string();
+    let cases = [
+        (
+            StagingWarning::SweepFailed {
+                dir: "/tmp".into(),
+                line: Some("rm: x".into()),
+            },
+            "sweep_failed",
+        ),
+        (
+            StagingWarning::SweepSkipped { dir: "/tmp".into() },
+            "sweep_skipped",
+        ),
+        (StagingWarning::SpaceUnknown { dir: None }, "space_unknown"),
+        (StagingWarning::NoChecksumTool, "no_checksum_tool"),
+        (
+            StagingWarning::CleanupFailed {
+                dir: dir(),
+                reason: Some("busy".into()),
+            },
+            "staging_cleanup_failed",
+        ),
+        (
+            StagingWarning::LeftInFlight {
+                dir: dir(),
+                command: "'wp plugin install'".into(),
+            },
+            "staging_left_in_flight",
+        ),
+    ];
+    for (staging, kind) in cases {
+        let text = staging.to_string();
+        assert!(!text.is_empty());
+        assert_eq!(site_warning(&SiteWarning::Staging(staging)), (kind, text));
+    }
+    let (_, text) = site_warning(&SiteWarning::Staging(StagingWarning::NoChecksumTool));
+    assert_eq!(
+        text,
+        "the server has no sha256sum, shasum or openssl: uploads are checked by size only"
+    );
+}
+
+#[test]
 fn multisite_steps_notes_and_warnings_name_the_sites() {
     let subsite = apvm_sites::ops::model::SubsiteRef {
         id: NonZeroU64::new(2).unwrap(),
@@ -581,4 +643,74 @@ fn multisite_steps_notes_and_warnings_name_the_sites() {
                 .into()
         )
     );
+}
+
+#[test]
+fn install_steps_name_what_they_replace_and_bring() {
+    use InstallMode::{Fresh, Replace};
+    let cases = [
+        (
+            Fresh,
+            None,
+            Some("1.2.0"),
+            "install 1.2.0",
+            "installed 1.2.0",
+        ),
+        (
+            Fresh,
+            Some("1.0"),
+            Some("pro-en 5.7.7"),
+            "install pro-en 5.7.7",
+            "installed pro-en 5.7.7",
+        ),
+        (Fresh, None, None, "install", "installed"),
+        (
+            Replace,
+            Some("pro-de 5.7.6"),
+            Some("pro-en 5.7.7"),
+            "replace files pro-de 5.7.6 → pro-en 5.7.7",
+            "replaced pro-de 5.7.6 → pro-en 5.7.7",
+        ),
+        (
+            Replace,
+            None,
+            Some("2.0"),
+            "replace files ? → 2.0",
+            "replaced ? → 2.0",
+        ),
+        (
+            Replace,
+            Some("1.0"),
+            None,
+            "replace files 1.0 → ?",
+            "replaced 1.0 → ?",
+        ),
+        (Replace, None, None, "replace files", "files replaced"),
+    ];
+    for (mode, from, to, todo, done) in cases {
+        assert_eq!(install_text(mode, from, to, false), todo);
+        assert_eq!(install_text(mode, from, to, true), done);
+    }
+}
+
+#[test]
+fn an_installed_plugin_is_named_by_its_variant_and_version() {
+    let plan = plan_of(
+        activate(&["backwpup-pro"]),
+        &[site_with_pro("shop", &backwpup("inactive"), "pro-de")],
+    );
+    let pro = |plan: &apvm_sites::ops::plan::BatchPlan<_>| {
+        let site = &plan.sites()[0];
+        let item = site
+            .items
+            .iter()
+            .find(|i| i.slug.as_str() == "backwpup-pro");
+        item.expect("pro").now.clone()
+    };
+    let now = pro(&plan);
+    let ident = installed_ident(&now).expect("installed");
+    assert!(ident.starts_with("pro-de "), "{ident}");
+    assert_eq!(now_text(&now), format!("{ident} · inactive"));
+    assert_eq!(installed_ident(&Now::Absent), None);
+    assert_eq!(installed_ident(&Now::Undetermined), None);
 }

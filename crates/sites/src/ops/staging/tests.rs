@@ -434,7 +434,14 @@ async fn uploads_are_checked_streamed_and_verified_in_numbered_files() {
         "{}",
         script.script()
     );
-    assert_eq!(payload, &Payload::File(first.path().to_path_buf()));
+    // Hashed while it streams against the inspection's SHA-256 (audit L3).
+    assert_eq!(
+        payload,
+        &Payload::Inspected {
+            path: first.path().to_path_buf(),
+            sha256: first.sha256().to_string(),
+        }
+    );
     assert_eq!(calls[2].timeout(), Duration::from_secs(60));
     // Verification: size, then SHA-256.
     let verify = script_text(&calls[3]);

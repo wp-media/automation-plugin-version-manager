@@ -33,6 +33,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use apvm_process::{Pipes, Running};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 
@@ -42,6 +43,7 @@ use super::invalid;
 use super::transport::{BoxFuture, Transport};
 use super::transport::{Delivery, Execution, Exit, Payload, Request};
 use crate::error::{Error, Result};
+use crate::package::{PackageDefect, to_hex};
 use crate::problem::quoted;
 
 /// How long a call keeps feeding stdin and reading output after the child
@@ -422,6 +424,8 @@ enum Input<'a> {
         file: tokio::fs::File,
         /// Its path, for messages.
         path: &'a Path,
+        /// The SHA-256 it must have ([`Payload::Inspected`]), if any.
+        sha256: Option<&'a str>,
     },
 }
 
@@ -444,6 +448,12 @@ impl<'a> Input<'a> {
                 Payload::File(path) => Ok(Self::File {
                     file: open_regular(path).await?,
                     path,
+                    sha256: None,
+                }),
+                Payload::Inspected { path, sha256 } => Ok(Self::File {
+                    file: open_regular(path).await?,
+                    path,
+                    sha256: Some(sha256),
                 }),
             },
         }
@@ -629,19 +639,21 @@ async fn feed(
     };
     let complete = match input {
         Input::Bytes(bytes) => pipe.write_all(bytes).await.is_ok(),
-        Input::File { file, path } => stream(file, path, &mut pipe).await?,
+        Input::File { file, path, sha256 } => stream(file, path, *sha256, &mut pipe).await?,
     };
     *written = complete;
     // Closing stdin is the end of an upload (dropping `pipe`).
     Ok((complete && stdin == Stdin::HeldOpen).then_some(pipe))
 }
 
-/// Copy `file` into `stdin`.
+/// Copy `file` into `stdin`, hashing what is read when it must have a
+/// known SHA-256.
 ///
 /// # Arguments
 ///
 /// * `file` - The upload's open file
 /// * `path` - Its path, for messages
+/// * `sha256` - The SHA-256 it must have ([`Payload::Inspected`]), if any
 /// * `stdin` - The child's stdin
 ///
 /// # Returns
@@ -650,9 +662,17 @@ async fn feed(
 ///
 /// # Errors
 ///
-/// [`Error::UploadSource`] when reading the file fails.
-async fn stream(file: &mut tokio::fs::File, path: &Path, stdin: &mut ChildStdin) -> Result<bool> {
+/// [`Error::UploadSource`] when reading the file fails;
+/// [`Error::PackageInvalid`] when all of it was read and its SHA-256 is
+/// not `sha256` (checked before stdin closes).
+async fn stream(
+    file: &mut tokio::fs::File,
+    path: &Path,
+    sha256: Option<&str>,
+    stdin: &mut ChildStdin,
+) -> Result<bool> {
     let mut chunk = vec![0; CHUNK];
+    let mut hasher = sha256.map(|_| Sha256::new());
     loop {
         let read = file
             .read(&mut chunk)
@@ -662,12 +682,45 @@ async fn stream(file: &mut tokio::fs::File, path: &Path, stdin: &mut ChildStdin)
                 source,
             })?;
         let Some(bytes) = chunk.get(..read).filter(|bytes| !bytes.is_empty()) else {
-            return Ok(true);
+            return check_digest(path, sha256, hasher).map(|()| true);
         };
+        if let Some(hasher) = hasher.as_mut() {
+            hasher.update(bytes);
+        }
         if stdin.write_all(bytes).await.is_err() {
             return Ok(false);
         }
     }
+}
+
+/// Refuse a streamed file whose SHA-256 is not the one it must have.
+///
+/// # Arguments
+///
+/// * `path` - The file, for the message
+/// * `expected` - The SHA-256 it must have, lowercase hex (none: no check)
+/// * `hasher` - What was read of it, hashed (`Some` exactly when
+///   `expected` is)
+///
+/// # Errors
+///
+/// [`Error::PackageInvalid`] ([`PackageDefect::ChangedSinceInspection`])
+/// when the digests differ.
+fn check_digest(path: &Path, expected: Option<&str>, hasher: Option<Sha256>) -> Result<()> {
+    let (Some(expected), Some(hasher)) = (expected, hasher) else {
+        return Ok(());
+    };
+    let found = to_hex(&hasher.finalize());
+    if found.eq_ignore_ascii_case(expected) {
+        return Ok(());
+    }
+    Err(Error::PackageInvalid {
+        path: path.display().to_string(),
+        defect: PackageDefect::ChangedSinceInspection {
+            inspected: expected.to_string(),
+            found,
+        },
+    })
 }
 
 /// Read stdout and stderr to their ends at once, keeping what fits.
@@ -715,6 +768,24 @@ mod tests {
     use super::*;
     use crate::error::Code;
     use crate::remote::{Identity, UploadScript};
+
+    #[test]
+    fn only_a_different_digest_of_a_checked_file_is_refused() {
+        let path = Path::new("/tmp/p.zip");
+        let hash = |bytes: &[u8]| {
+            let mut hasher = Sha256::new();
+            hasher.update(bytes);
+            hasher
+        };
+        let abc = to_hex(&Sha256::digest(b"abc"));
+        assert!(check_digest(path, None, None).is_ok(), "no check asked");
+        assert!(check_digest(path, Some(&abc), Some(hash(b"abc"))).is_ok());
+        let upper = abc.to_ascii_uppercase();
+        assert!(check_digest(path, Some(&upper), Some(hash(b"abc"))).is_ok());
+        let error = check_digest(path, Some(&abc), Some(hash(b"abd"))).unwrap_err();
+        assert_eq!(error.code(), crate::Code::PackageInvalid);
+        assert!(error.to_string().contains("'/tmp/p.zip'"), "{error}");
+    }
 
     /// A request no transport may start: its upload file is missing.
     ///
@@ -1103,7 +1174,11 @@ mod tests {
             std::fs::write(&source, &bytes).unwrap();
             let payloads = [
                 Payload::Bytes(Arc::from(bytes.as_slice())),
-                Payload::File(source),
+                Payload::File(source.clone()),
+                Payload::Inspected {
+                    path: source,
+                    sha256: sha256(&bytes),
+                },
             ];
             for (index, payload) in payloads.into_iter().enumerate() {
                 let (zip, file) = staged_in(dir.path(), u32::try_from(index + 1).unwrap());
@@ -1116,6 +1191,34 @@ mod tests {
                 let received = std::fs::read(&file).unwrap();
                 assert_eq!(sha256(&received), sha256(&bytes), "payload {index}");
             }
+        }
+
+        #[tokio::test]
+        async fn a_file_swapped_after_its_inspection_fails_the_upload() {
+            // Inspected, then replaced by other bytes of the same size: a
+            // size check alone could not tell (audit L3).
+            let dir = safe_tempdir();
+            let inspected = noise_bytes(300_000);
+            let source = dir.path().join("source.zip");
+            let mut swapped = inspected.clone();
+            swapped[150_000] ^= 0xff;
+            std::fs::write(&source, &swapped).unwrap();
+            let (zip, _) = staged_in(dir.path(), 1);
+            let upload = UploadScript::tee(Nonce::random(), &Identity::Login, &zip);
+            let payload = Payload::Inspected {
+                path: source.clone(),
+                sha256: sha256(&inspected),
+            };
+            let request = Request::upload(upload, payload, LONG);
+            let error = LocalShell::new("sh").execute(&request).await.unwrap_err();
+            assert_eq!(error.code(), crate::Code::PackageInvalid);
+            let message = error.to_string();
+            assert!(
+                message.contains("changed after it was inspected"),
+                "{message}"
+            );
+            assert!(message.contains(&sha256(&swapped)), "{message}");
+            assert!(message.contains(&sha256(&inspected)), "{message}");
         }
 
         #[tokio::test]
@@ -1262,7 +1365,25 @@ mod tests {
             let check = move || assert_all_gone(&pids, "a descendant");
             tokio::task::spawn_blocking(check).await.unwrap();
             let done = call.await.unwrap().unwrap();
-            assert_eq!(done.exit(), Exit::Killed { signal: Some(9) });
+            // Killed, not timed out or exited. Usually by `kill_tree`'s
+            // SIGKILL; once on a CI macOS runner by SIGHUP (not reproduced
+            // in 350 local runs). apvm sends no SIGHUP, and a stopped root
+            // dies of one only if it is also continued: what the kernel
+            // does to an orphaned process group with stopped members. This
+            // stand-in leads its own group (as sshd's shell does) and keeps
+            // the guard's watchers in it, reparented out of the tree
+            // `kill_tree` stops; the production `ssh` stays in apvm's
+            // group. Any other signal still fails here.
+            assert!(
+                matches!(
+                    done.exit(),
+                    Exit::Killed {
+                        signal: Some(9 | 1)
+                    }
+                ),
+                "{:?}",
+                done.exit()
+            );
             // And the closed scope refuses the next call.
             let next = Request::script(framed("true"), LONG);
             let refused = scope.run(LocalShell::new("sh").execute(&next)).await;

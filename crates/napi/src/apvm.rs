@@ -27,7 +27,7 @@ use napi_derive::napi;
 use crate::cache::ApvmCache;
 use crate::cache_types::JsCacheStatus;
 use crate::config::{ApvmConfig, resolve_config};
-use crate::error::core_error_to_napi;
+use crate::error::{core_error_to_napi, core_js_error};
 use crate::progress::JsProgressReporter;
 use crate::single_copy::ensure_single_copy;
 use crate::sites::SiteManager;
@@ -276,7 +276,10 @@ impl Apvm {
     /// ```
     #[napi(ts_args_type = "options?: JsSiteManagerOptions | undefined | null")]
     pub fn sites(&self, env: &Env, options: Option<Unknown<'_>>) -> napi::Result<SiteManager> {
-        let hints = self.inner.plugin_hints().map_err(core_error_to_napi)?;
+        let hints = self
+            .inner
+            .plugin_hints()
+            .map_err(|err| core_js_error(env, &err))?;
         SiteManager::build(env, options, hints, "apvm.sites()")
     }
 

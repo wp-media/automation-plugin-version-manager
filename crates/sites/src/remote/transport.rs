@@ -79,6 +79,18 @@ pub enum Payload {
     /// A local file, streamed as it is read; it must exist when the call
     /// starts.
     File(PathBuf),
+    /// A local file that must still be the one inspected: streamed as
+    /// [`Payload::File`] and hashed as it is read; when its SHA-256 differs
+    /// from `sha256` at its end (the file was changed after its
+    /// inspection), the call fails ([`Error::PackageInvalid`](crate::Error::PackageInvalid),
+    /// `package_invalid`) instead of reporting what the command did with
+    /// it, so a caller never takes it for the inspected file.
+    Inspected {
+        /// The file.
+        path: PathBuf,
+        /// Its SHA-256 at inspection, lowercase hex.
+        sha256: String,
+    },
 }
 
 impl std::fmt::Debug for Payload {
@@ -87,6 +99,11 @@ impl std::fmt::Debug for Payload {
         match self {
             Self::Bytes(bytes) => write!(f, "Bytes({} bytes)", bytes.len()),
             Self::File(path) => f.debug_tuple("File").field(path).finish(),
+            Self::Inspected { path, sha256 } => f
+                .debug_struct("Inspected")
+                .field("path", path)
+                .field("sha256", sha256)
+                .finish(),
         }
     }
 }

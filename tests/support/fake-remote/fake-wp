@@ -38,6 +38,11 @@
 #   plugin get S      `{"name":"S","requires_plugins":""}`; not installed: exit 1
 #   plugin activate|deactivate|uninstall [--skip-delete]|delete S [--network]
 #                     changes `plugins`; not installed: exit 1
+#   plugin install ZIP [--force]
+#                     adds `SLUG inactive` to `plugins` and writes ROOT's
+#                     wp-content/plugins/SLUG/SLUG.php (SLUG: the folder of the zip's first
+#                     entry, whose name its first local header holds verbatim); installed:
+#                     WP-CLI's refusal (exit 1) without --force, status kept with it
 #   option get siteurl
 #                     `http://lab.test`, or with `boot-fails` the critical error (exit 1)
 #   anything else     "'<command>' is not a registered wp command." (exit 1)
@@ -159,6 +164,33 @@ plugin\ get | plugin\ activate | plugin\ deactivate | plugin\ uninstall | plugin
 	awk -v s="$slug" -v n="$new" '$1 == s { if (n != "absent") print s, n; next } { print }' \
 		"$state/plugins" >"$state/plugins.new" && mv "$state/plugins.new" "$state/plugins"
 	echo "Success: $verb $slug."
+	;;
+"plugin install")
+	zip=${3:-}
+	force=0
+	for arg in "$@"; do
+		case $arg in --force) force=1 ;; esac
+	done
+	slug=$(LC_ALL=C grep -ao '[A-Za-z0-9_.-]*/' "$zip" 2>/dev/null | head -n 1)
+	slug=${slug%/}
+	if [ -z "$slug" ]; then
+		echo "Error: The package could not be installed. PCLZIP_ERR_BAD_FORMAT (-10)" >&2
+		exit 1
+	fi
+	echo "Unpacking the package..."
+	if grep -q "^$slug " "$state/plugins" 2>/dev/null; then
+		if [ "$force" = 0 ]; then
+			echo "Warning: Destination folder already exists. \"$root/wp-content/plugins/$slug/\"" >&2
+			echo "Error: No plugins installed." >&2
+			exit 1
+		fi
+	else
+		echo "$slug inactive" >>"$state/plugins"
+	fi
+	mkdir -p "$root/wp-content/plugins/$slug" &&
+		printf '<?php\n' >"$root/wp-content/plugins/$slug/$slug.php" || exit 1
+	echo "Plugin installed successfully."
+	echo "Success: Installed 1 of 1 plugins."
 	;;
 "option get")
 	if [ -f "$state/boot-fails" ]; then

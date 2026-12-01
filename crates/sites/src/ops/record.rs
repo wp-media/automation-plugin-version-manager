@@ -6,15 +6,18 @@
 
 use std::collections::HashMap;
 
-use super::model::{Action, PlanNote, PlanWarning, SitePlan};
-use super::plan::BatchPlan;
+use super::model::{Action, PlanItem, PlanNote, PlanWarning, SitePlan};
+use super::plan::{BatchPlan, PlannedSource};
 use crate::wp::Slug;
 
-/// The applied plan's batch warnings and each site's plan, by site id.
+/// The applied plan's batch warnings, package sources and each site's
+/// plan, by site id.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PlanRecord {
     /// The batch's warnings.
     warnings: Vec<PlanWarning>,
+    /// The install's package sources, by index (none for other operations).
+    sources: Vec<PlannedSource>,
     /// Each planned site's plan.
     sites: HashMap<String, SitePlan>,
 }
@@ -28,6 +31,7 @@ impl PlanRecord {
     pub fn of<S>(plan: &BatchPlan<S>) -> Self {
         Self {
             warnings: plan.warnings().to_vec(),
+            sources: plan.sources().to_vec(),
             sites: plan
                 .sites()
                 .iter()
@@ -45,6 +49,25 @@ impl PlanRecord {
     pub fn action(&self, site: &str, step: usize) -> Option<&Action> {
         let plan = self.sites.get(site)?;
         plan.steps.get(step).map(|step| &step.action)
+    }
+
+    /// The install's package sources, by index ([`Action::Install`]'s
+    /// `source`; empty for other operations).
+    pub fn sources(&self) -> &[PlannedSource] {
+        &self.sources
+    }
+
+    /// `site`'s item `slug` as planned, with that site's plan and the
+    /// item's index (none for an unknown site or plugin).
+    ///
+    /// # Arguments
+    ///
+    /// * `site` - The site id
+    /// * `slug` - The item's plugin
+    pub fn item(&self, site: &str, slug: &Slug) -> Option<(&SitePlan, usize, &PlanItem)> {
+        let plan = self.sites.get(site)?;
+        let (index, item) = (plan.items.iter().enumerate()).find(|(_, item)| &item.slug == slug)?;
+        Some((plan, index, item))
     }
 
     /// The batch's warnings.

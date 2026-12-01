@@ -11,8 +11,11 @@
 //!    plugin or drop-in may hide is resolved by a `REGULAR_PLUGINS` read,
 //!    never guessed;
 //! 3. the markers of the shown plugins whose variants need them;
-//! 4. each row checked against the [`Expectations`] ([`Expectations::evaluate`],
-//!    pure).
+//! 4. with [`Expectations::ownership`] (`--ownership`), each installed
+//!    regular plugin's ownership check (plan §6.8; report only, as the
+//!    identity, never a repair; not run when the site's policy is `off`);
+//! 5. each row checked against the [`Expectations`] ([`Expectations::evaluate`]
+//!    then [`Check::with_ownership`], pure).
 //!
 //! Every row is met, not met or undetermined ([`Check`]); the whole query's
 //! [`Verdict`] is not met if any row is, else undetermined if any row is or
@@ -25,6 +28,8 @@ use std::sync::Arc;
 use super::events::SiteCommands;
 use super::list::{ListWarning, ListedPlugin, SiteRead, list_warnings, read_site, report_warnings};
 use super::model::{PlanFacts, PlanWarning, PluginSelection, SiteInput, SiteVariant, Undetermined};
+use super::ownership::run::{OwnEnd, OwnRequest, Ownership};
+use super::ownership::{Allowed, OwnershipReport, entry_of};
 use super::plan::{AllPick, Observation, observe, pick_for_all, select};
 use super::runner::{Retries, Runner, SiteRun};
 use crate::error::{Code, Error, Result};
@@ -112,6 +117,9 @@ pub struct Expectations {
     pub version: Option<String>,
     /// The variant expected (`pro-en`).
     pub variant: Option<String>,
+    /// Every installed plugin's files must have the expected owner, group
+    /// and group bits (`--ownership`, plan §6.8).
+    pub ownership: bool,
 }
 
 impl Expectations {
@@ -150,9 +158,27 @@ impl Expectations {
         self
     }
 
+    /// The same, checking (`true`) or not each installed plugin's
+    /// ownership.
+    ///
+    /// # Arguments
+    ///
+    /// * `ownership` - Whether to check it
+    pub fn with_ownership(mut self, ownership: bool) -> Self {
+        self.ownership = ownership;
+        self
+    }
+
     /// Whether anything is asserted.
     pub fn is_assertion(&self) -> bool {
-        self.state.is_some() || self.version.is_some() || self.variant.is_some()
+        self.state.is_some() || self.expects_installed_details()
+    }
+
+    /// Whether anything is expected of the plugin's files or headers (a
+    /// version, a variant, its ownership): an absent plugin cannot meet
+    /// it.
+    fn expects_installed_details(&self) -> bool {
+        self.version.is_some() || self.variant.is_some() || self.ownership
     }
 
     /// Check these expectations before any site is reached.
@@ -166,7 +192,8 @@ impl Expectations {
     /// [`Error::InvalidInput`] (subject `status expectations`) at
     /// `version` (empty, longer than 64 bytes, or with a control
     /// character), `variant` (no apvm project declares it; the known ones
-    /// are named) or `expect` (`absent` with a version or variant).
+    /// are named) or `expect` (`absent` with a version, a variant or
+    /// `ownership`).
     pub fn check(&self, hints: &PluginHints) -> Result<()> {
         let mut problems = Vec::new();
         if let Some(version) = &self.version
@@ -179,12 +206,17 @@ impl Expectations {
         {
             problems.push(Problem::new("variant", unknown_variant(hints, variant)));
         }
-        if self.state == Some(ExpectedState::Absent)
-            && (self.version.is_some() || self.variant.is_some())
-        {
+        let absent = self.state == Some(ExpectedState::Absent);
+        if absent && (self.version.is_some() || self.variant.is_some()) {
             problems.push(Problem::new(
                 "expect",
                 "an absent plugin has no version or variant to expect",
+            ));
+        }
+        if absent && self.ownership {
+            problems.push(Problem::new(
+                "expect",
+                "an absent plugin has no files whose ownership to check",
             ));
         }
         if problems.is_empty() {
@@ -212,7 +244,8 @@ impl Expectations {
     }
 
     /// [`Expectations::evaluate`] for an absent plugin: its state, or
-    /// "not installed" when only a version or variant was expected.
+    /// "not installed" when a version, a variant or its ownership was
+    /// expected.
     fn evaluate_absent(&self) -> Check {
         if let Some(state) = self.state
             && !state.is_met_by(None)
@@ -222,7 +255,7 @@ impl Expectations {
                 found: None,
             }]);
         }
-        if self.version.is_some() || self.variant.is_some() {
+        if self.expects_installed_details() {
             return Check::NotMet(vec![Mismatch::NotInstalled]);
         }
         Check::Met
@@ -393,9 +426,12 @@ pub enum Mismatch {
         /// The variant found (`None`: the plugin has no variants).
         found: Option<String>,
     },
-    /// A version or variant was expected of a plugin that is not
-    /// installed.
+    /// A version, a variant or its ownership was expected of a plugin
+    /// that is not installed.
     NotInstalled,
+    /// Its files do not have the expected ownership: what mismatches
+    /// ([`OwnershipReport::mismatches`], joined with `; `).
+    Ownership(String),
 }
 
 impl std::fmt::Display for Mismatch {
@@ -430,6 +466,7 @@ impl std::fmt::Display for Mismatch {
                 quoted(expected)
             ),
             Self::NotInstalled => f.write_str("not installed"),
+            Self::Ownership(mismatches) => write!(f, "ownership: {mismatches}"),
         }
     }
 }
@@ -445,6 +482,8 @@ pub enum Unknown {
         /// How it is shown (`pro-?`).
         label: String,
     },
+    /// Its ownership could not be checked: why.
+    Ownership(String),
 }
 
 impl std::fmt::Display for Unknown {
@@ -453,6 +492,7 @@ impl std::fmt::Display for Unknown {
         match self {
             Self::Plugin(why) => write!(f, "{why}"),
             Self::Variant { label } => write!(f, "the variant is unknown ({})", quoted(label)),
+            Self::Ownership(why) => write!(f, "ownership not checked: {why}"),
         }
     }
 }
@@ -470,6 +510,34 @@ pub enum Check {
 }
 
 impl Check {
+    /// This check with the row's ownership check added (`None`: not
+    /// asked, or the plugin is not installed): a mismatch makes it not met
+    /// (listed after the others); a check that could not tell makes a met
+    /// row undetermined.
+    ///
+    /// # Arguments
+    ///
+    /// * `ownership` - The row's ownership check
+    pub fn with_ownership(self, ownership: Option<&RowOwnership>) -> Self {
+        let Some(ownership) = ownership else {
+            return self;
+        };
+        match (self, ownership.verdict()) {
+            (check, OwnershipVerdict::Owned) => check,
+            (Self::NotMet(mut mismatches), OwnershipVerdict::Mismatched(text)) => {
+                mismatches.push(Mismatch::Ownership(text));
+                Self::NotMet(mismatches)
+            }
+            (_, OwnershipVerdict::Mismatched(text)) => {
+                Self::NotMet(vec![Mismatch::Ownership(text)])
+            }
+            (Self::Met, OwnershipVerdict::Unknown(why)) => {
+                Self::Undetermined(Unknown::Ownership(why))
+            }
+            (check, OwnershipVerdict::Unknown(_)) => check,
+        }
+    }
+
     /// The row's verdict.
     pub fn verdict(&self) -> Verdict {
         match self {
@@ -558,8 +626,67 @@ pub struct StatusRow {
     pub plugin: Slug,
     /// What the site shows for it.
     pub observed: Observed,
-    /// Its check against the expectations.
+    /// Its check against the expectations (its ownership included).
     pub check: Check,
+    /// Its ownership check (`--ownership`; `None` when not asked or not
+    /// installed).
+    pub ownership: Option<RowOwnership>,
+}
+
+/// A row's ownership check (`--ownership`, plan §6.8): report only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RowOwnership {
+    /// Checked: the findings and, when mismatched, an administrator's
+    /// commands (safe only under
+    /// [`PRECAUTION`](super::ownership::PRECAUTION)).
+    Checked(Box<OwnershipReport>),
+    /// Not checked: why (the site's policy is `off`, a must-use plugin or
+    /// drop-in, a check that could not be read).
+    NotChecked(String),
+}
+
+/// What a [`RowOwnership`] means for its row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OwnershipVerdict {
+    /// Every entry has the expected ownership.
+    Owned,
+    /// Some entry definitively does not: the mismatches.
+    Mismatched(String),
+    /// It cannot be told: why.
+    Unknown(String),
+}
+
+impl RowOwnership {
+    /// Mismatched when a listing found entries; else unknown when a
+    /// listing failed or could not run (busybox `find`), or nothing was
+    /// checked; else owned. `o+w` entries are reported, never a mismatch.
+    fn verdict(&self) -> OwnershipVerdict {
+        let report = match self {
+            Self::NotChecked(why) => return OwnershipVerdict::Unknown(why.clone()),
+            Self::Checked(report) => report,
+        };
+        let findings = &report.findings;
+        let listings = [
+            Some(&findings.owner),
+            Some(&findings.group),
+            findings.dirs.as_ref(),
+            findings.files.as_ref(),
+        ];
+        if listings.iter().flatten().any(|listing| listing.count > 0) {
+            return OwnershipVerdict::Mismatched(report.mismatches().join("; "));
+        }
+        if findings.is_clean() {
+            return OwnershipVerdict::Owned;
+        }
+        let mut why = report.mismatches().join("; ");
+        if findings.unsupported() {
+            why.push_str(
+                "; this server's find has no -uid/-gid (busybox?): install GNU findutils and \
+                 coreutils",
+            );
+        }
+        OwnershipVerdict::Unknown(why)
+    }
 }
 
 /// A plugin `--all` cannot select, under an assertion: it is shown as an
@@ -1057,13 +1184,28 @@ pub async fn status_site(
         .filter(|warning| !is_checked_all(query) || !is_unselectable_warning(warning));
     warnings.extend(selection.map(StatusWarning::Selection));
     report_warnings(reporter, site, &warnings);
+    let mut ownership = Vec::with_capacity(slugs.len());
+    for (slug, seen) in slugs.iter().zip(&observed) {
+        let checked = match seen {
+            Observed::Installed(_) if query.expectations.ownership => {
+                Some(row_ownership(&read, &input, slug, reporter).await)
+            }
+            _ => None,
+        };
+        ownership.push(checked);
+    }
     let rows = slugs
         .into_iter()
         .zip(observed)
-        .map(|(plugin, observed)| StatusRow {
-            check: query.expectations.evaluate(&observed),
+        .zip(ownership)
+        .map(|((plugin, observed), ownership)| StatusRow {
+            check: query
+                .expectations
+                .evaluate(&observed)
+                .with_ownership(ownership.as_ref()),
             plugin,
             observed,
+            ownership,
         })
         .collect();
     Ok(SiteStatus {
@@ -1071,6 +1213,64 @@ pub async fn status_site(
         unselected,
         warnings,
     })
+}
+
+/// The ownership check of installed `slug` (`--ownership`, plan §6.8):
+/// its folder or file checked in full as the identity, report only (no
+/// repair, whatever the policy), a failed read tried again
+/// ([`Retries::READS`]). Not checked: a site whose policy is `off`, a
+/// must-use plugin or drop-in (apvm never touches them), a plugin that
+/// cannot be named, a check that could not be read.
+///
+/// # Arguments
+///
+/// * `read` - The site's read
+/// * `input` - What the site reports (its regular plugins included)
+/// * `slug` - The plugin, installed
+/// * `reporter` - Receives the check's command
+async fn row_ownership(
+    read: &SiteRead<'_>,
+    input: &SiteInput,
+    slug: &Slug,
+    reporter: &dyn SiteReporter,
+) -> RowOwnership {
+    let not_checked = |why: &str| RowOwnership::NotChecked(why.to_string());
+    let Some(allowed) = Allowed::of(read.site.ownership.value, false) else {
+        return not_checked("the site's ownership policy is off");
+    };
+    let row = match observe(input, slug) {
+        Observation::Regular(row) => row,
+        Observation::Unmanaged(_) => {
+            return not_checked("a must-use plugin or drop-in; apvm never touches those");
+        }
+        _ => return not_checked("the plugin cannot be named"),
+    };
+    let entry = match entry_of(&read.session.probe().plugins_dir.path, row) {
+        Ok(entry) => entry,
+        Err(error) => return RowOwnership::NotChecked(error.to_string()),
+    };
+    let request = OwnRequest {
+        slug,
+        entry,
+        full: true,
+        allowed,
+    };
+    let commands = SiteCommands::new(reporter, read.site.id.clone());
+    match Ownership::new(&read.session, &commands, Retries::READS)
+        .run(&request)
+        .await
+    {
+        OwnEnd::Clean(report) | OwnEnd::Unfixable(report) | OwnEnd::Unsupported(report) => {
+            RowOwnership::Checked(Box::new(report))
+        }
+        OwnEnd::Unread { error, .. } => RowOwnership::NotChecked(format!(
+            "the check could not be read: {}: {}",
+            error.code, error.message
+        )),
+        // Neither a lock nor a repair is ever involved here.
+        OwnEnd::LockLost { reason, .. } => RowOwnership::NotChecked(reason),
+        OwnEnd::InFlight { error, .. } => RowOwnership::NotChecked(error.message),
+    }
 }
 
 /// Whether `query` is `--all` under an assertion: what `--all` cannot
