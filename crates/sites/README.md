@@ -248,6 +248,22 @@ nothing. It prints the nonce, runs its command from `/` with stdin from
 always means ssh failed). No shell ever runs under `sudo` or `runuser`.
 Refused values are `invalid_input` errors naming the rule.
 
+**The remote guard** (`remote/guard.rs`, `RemoteDeadline`, plan §6.1 item
+7): sshd signals nothing in a session without a terminal, so a killed
+local ssh used to leave the script's command running on the server (a
+`sudo … grep` stuck on a FIFO, a WP-CLI mutation). Before its commands,
+every stdin script starts two background watchers: one reads a copy of
+stdin (`exec 3<&0; cat <&3`), which the client keeps open until the
+call's output ends, so its EOF means the channel closed; the other sleeps
+until the deadline (the call's timeout + 5 s, set by `Request::script`;
+it matters only when the connection died silently). Either one sends
+`SIGTERM` to the session's process group (sudo relays it to its command),
+then `SIGKILL` 5 s later. The epilogue stops both (each `SIGKILL`s its
+own `cat`/`sleep`), so a finished call leaves nothing. A watcher fires only when its `cat` or `sleep` ended with
+status 0, so a `PATH` without them runs the script unguarded. Uploads
+carry no guard: their `tee` ends at the closed channel's EOF (a silently
+dead connection blocks it until sshd or TCP gives up).
+
 ## Running scripts (`remote::Transport`)
 
 A `Transport` runs one `Request` (a `Script` on stdin, or an `UploadScript`
@@ -259,7 +275,7 @@ and returns an `Execution`:
 | `exit()` | `Exit::Status(n)` (never 255; 254 = a command exited 255), `Exit::TransportFailed` (255: ssh itself failed), `Exit::Killed { signal }` (on Windows a killed process exits with status 1, so it reads as `Status(1)`), or `Exit::TimedOut` |
 | `stdout()`, `stderr()` | at most 8 MiB and 1 MiB (`STDOUT_LIMIT`, `STDERR_LIMIT`), with a truncation flag; the rest is read and dropped, so the child never blocks |
 | `payload()` | stdout after the first line exactly equal to the nonce (scripts print `\n<nonce>\n`, so login noise without a final newline cannot glue onto it). Errors, never "no output" or a shorter one: `PayloadError::NonceMissing { stdout_truncated }` (a login shell's startup files ate the script, the remote `sh` or ssh failed, or noise filled the 8 MiB; after a mutation the command may still have run: re-read) and `PayloadError::Truncated` (the payload went past 8 MiB; `stdout()` keeps its beginning), and `PayloadError::Interrupted { exit }` (the call did not run to its end: a transport failure, a kill or a timeout; whatever was printed is only a beginning, kept in `stdout()`) |
-| `stdin_written()` | whether all of stdin was handed to the transport and closed (`false` when the remote side stopped reading: an upload is then incomplete). Not proof of receipt: bytes may sit unread in a buffer, so verify what matters (staging checks the upload's SHA-256) |
+| `stdin_written()` | whether all of stdin was handed to the transport (`false` when the remote side stopped reading: an upload is then incomplete). An upload's stdin is closed after it; a script's stays open until the output ends (its EOF is the guard's signal). Not proof of receipt: bytes may sit unread in a buffer, so verify what matters (staging checks the upload's SHA-256) |
 | `elapsed()` | from the start to the exit or the kill |
 
 A call never outlives its future: dropped, or past its timeout, it kills
@@ -283,7 +299,10 @@ in another crate's tests) can be written outside this crate;
 
 The crate's tests run requests through a local shell, the way sshd does:
 `<login shell> -c 'sh -s'` with the script on stdin, or `<login shell> -c
-"sh -c '<script>'"` with the upload on stdin. The SSH transport follows the
+"sh -c '<script>'"` with the upload on stdin, the shell leading a process
+group of its own (as sshd's session; `fake-ssh` likewise runs the remote
+command in a new session), so a guard's `kill 0` never reaches the test
+runner. The SSH transport follows the
 same pattern. apvm itself runs nothing through a local shell.
 
 ## Over SSH (`remote::SshTransport`)
@@ -766,7 +785,11 @@ cargo test -p apvm-sites
   tests use no `ps`, but on macOS the code under test reads the process
   table with `/bin/ps`: where a sandbox forbids it (`sandbox-exec`), the
   descendant checks are skipped. Timeout tests check only what marker
-  files prove happened, so they hold under CPU load.
+  files prove happened, so they hold under CPU load. The guard, through
+  every POSIX shell found: a finished script leaves its process group
+  empty (a builtin-only one too, 30 runs; a stopped watcher kills a child
+  that ignores `SIGTERM`); closing stdin, or the deadline with stdin open, ends a command
+  that never finishes and then the whole group;
 - the SSH transport: the generated file for Unix and Windows paths, every
   setting at every level of the inventory in the argv (and nothing a jump
   host would need on the command line), `%` and quoting rules, refused
@@ -818,9 +841,12 @@ a changed key, a wrong key, a closed port, a jump host that checks host
 keys with apvm's file and records both keys with `accept-new`, an
 ssh_config with `SessionType none`, `StdinNull yes`,
 `ForkAfterAuthentication yes` and a 1 s `ChannelTimeout` that changes
-nothing, and a timed-out call
-through a jump host that leaves no ssh process behind. It never touches
-the user's own `~/.ssh`.
+nothing, a timed-out call
+through a jump host that leaves no ssh process behind, and the remote
+guard: a timed-out call and a dropped multiplexed one whose command (PHP
+opening a FIFO as `www-data` through sudo) is gone from the server, checked
+with `pgrep` over a second connection. It never touches the user's own
+`~/.ssh`.
 
 `tests/probe_e2e.rs` runs the probe against the same harness (same gate;
 CI runs it too): each harness user's identity on each site, every sudo
