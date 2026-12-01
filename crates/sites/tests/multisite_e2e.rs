@@ -514,3 +514,37 @@ async fn a_network_deactivation_leaves_the_current_sites_own_activation() {
     deactivate(ActivationScope::Site).await;
     assert_eq!(status().await, "inactive");
 }
+
+#[tokio::test]
+async fn a_subsite_whose_options_cannot_be_read_fails_the_read() {
+    let Some(harness) = Harness::get() else {
+        return;
+    };
+    let _serial = SERIAL.lock().await;
+    let _reset = ResetMulti;
+    install(&harness, "apvm-ms-site", false);
+    // sub1 activates it, then its options table goes missing: an empty
+    // list would read as "not active" and let a removal proceed.
+    harness.root(&format!(
+        "{WP} --url=http://multi.test/sub1/ plugin activate apvm-ms-site && \
+         {WP} eval 'global $wpdb; $wpdb->query( \"RENAME TABLE \" . $wpdb->get_blog_prefix( 2 ) . \"options TO apvm_hidden_options\" );'"
+    ));
+    let sandbox = sandbox();
+    let inventory = inventory(&harness, sandbox.path(), "multi", |_| {});
+    let transport = transport(&inventory, sandbox.path());
+    let session = Session::open(&transport, &inventory.resolve_site("multi").unwrap())
+        .await
+        .unwrap();
+    let run = session
+        .run(&WpCommand::subsite_activations())
+        .await
+        .unwrap();
+    assert_eq!(run.exit_code(), 1);
+    let stderr = String::from_utf8_lossy(run.output().stderr()).to_string();
+    assert!(
+        stderr.contains("Error: site 2 cannot be read: "),
+        "{stderr}"
+    );
+    let error = parse::subsite_activations(&run.output()).unwrap_err();
+    assert_eq!(error.code(), Code::WpCommandFailed, "{error}");
+}

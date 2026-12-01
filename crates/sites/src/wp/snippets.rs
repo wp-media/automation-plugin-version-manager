@@ -215,7 +215,10 @@ pub const PLUGIN_HEADERS: &str = concat!(
 ///   `active_plugins`, in hexadecimal (lossless): `is_plugin_active()`
 ///   compares strictly, so nothing else names a plugin.
 ///
-/// Options are read with `$wpdb` (one query per site, from its own
+/// A query that fails (a missing or damaged options table) ends the read
+/// with `Error: …` and exit 1, never an empty list read as "not active";
+/// `$wpdb`'s own error printing is suppressed so stdout stays one JSON
+/// line. Options are read with `$wpdb` (one query per site, from its own
 /// `<prefix><id>_options` table, `maybe_unserialize`d), never through
 /// `switch_to_blog()` or the object cache, which would keep every site's
 /// options in memory and could serve stale values from a persistent
@@ -227,10 +230,15 @@ pub const PLUGIN_HEADERS: &str = concat!(
 pub const SUBSITE_ACTIVATIONS: &str = concat!(
     "if ( ! is_multisite() ) { WP_CLI::error( 'not a multisite' ); } ",
     "global $wpdb; ",
+    "$wpdb->suppress_errors( true ); ",
     "$apvm_sites = array(); ",
-    "foreach ( $wpdb->get_results( 'SELECT blog_id, domain, path FROM ' . $wpdb->blogs . ' ORDER BY blog_id' ) as $apvm_blog ) { ",
+    "$apvm_blogs = $wpdb->get_results( 'SELECT blog_id, domain, path FROM ' . $wpdb->blogs . ' ORDER BY blog_id' ); ",
+    "if ( '' !== $wpdb->last_error ) { WP_CLI::error( 'the sites cannot be read: ' . $wpdb->last_error ); } ",
+    "foreach ( $apvm_blogs as $apvm_blog ) { ",
     "$apvm_options = array(); ",
-    "foreach ( $wpdb->get_results( $wpdb->prepare( 'SELECT option_name, option_value FROM ' . $wpdb->get_blog_prefix( $apvm_blog->blog_id ) . 'options WHERE option_name IN ( %s, %s )', 'active_plugins', 'siteurl' ) ) as $apvm_row ) { ",
+    "$apvm_rows = $wpdb->get_results( $wpdb->prepare( 'SELECT option_name, option_value FROM ' . $wpdb->get_blog_prefix( $apvm_blog->blog_id ) . 'options WHERE option_name IN ( %s, %s )', 'active_plugins', 'siteurl' ) ); ",
+    "if ( '' !== $wpdb->last_error ) { WP_CLI::error( 'site ' . $apvm_blog->blog_id . ' cannot be read: ' . $wpdb->last_error ); } ",
+    "foreach ( $apvm_rows as $apvm_row ) { ",
     "$apvm_options[ $apvm_row->option_name ] = $apvm_row->option_value; } ",
     "$apvm_active = array(); ",
     "foreach ( (array) ( isset( $apvm_options['active_plugins'] ) ? maybe_unserialize( $apvm_options['active_plugins'] ) : array() ) as $apvm_file ) { ",
@@ -312,6 +320,19 @@ mod tests {
         assert!(SUBSITE_ACTIVATIONS.contains(
             "$wpdb->get_results( 'SELECT blog_id, domain, path FROM ' . $wpdb->blogs . ' ORDER BY blog_id' )"
         ));
+        // Every query's failure ends the read (never an empty list), and
+        // wpdb prints nothing of its own on stdout.
+        assert_eq!(
+            SUBSITE_ACTIVATIONS
+                .matches("if ( '' !== $wpdb->last_error ) { WP_CLI::error( ")
+                .count(),
+            SUBSITE_ACTIVATIONS.matches("$wpdb->get_results(").count()
+        );
+        assert_eq!(
+            SUBSITE_ACTIVATIONS.matches("$wpdb->get_results(").count(),
+            2
+        );
+        assert!(SUBSITE_ACTIVATIONS.contains("global $wpdb; $wpdb->suppress_errors( true ); "));
         // The URL WordPress routes: domain and path, never `home`.
         assert!(SUBSITE_ACTIVATIONS.contains(
             "'url' => ( 'https' === $apvm_scheme ? 'https' : 'http' ) . '://' . $apvm_blog->domain . $apvm_blog->path"
