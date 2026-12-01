@@ -8,11 +8,11 @@
 //! - [`REGULAR_PLUGINS`]: the regular plugins as WordPress's
 //!   `get_plugins()` sees them, to resolve a
 //!   [`Lookup::Shadowed`](super::Lookup::Shadowed).
+//! - [`PLUGIN_HEADERS`]: the headers apvm acts on (`Network`, §6.11).
+//! - [`SUBSITE_ACTIVATIONS`]: each subsite's own activations (§6.11).
 //!
-//! Multisite's
-//! per-subsite activations (§6.11) are P10.1's addition. WP-CLI's
-//! `--exec` stays reserved for the hermetic umask (§6.1 item 5): a snippet
-//! is always `eval`'s positional argument, never `--exec`.
+//! WP-CLI's `--exec` stays reserved for the hermetic umask (§6.1 item 5):
+//! a snippet is always `eval`'s positional argument, never `--exec`.
 
 /// The facts of probe step W (plan §6.2), printed as one JSON object:
 ///
@@ -176,13 +176,97 @@ pub const REGULAR_PLUGINS: &str = concat!(
     "echo json_encode( $apvm_rows, JSON_PARTIAL_OUTPUT_ON_ERROR );",
 );
 
+/// For every regular plugin file `get_plugins()` finds, the headers apvm
+/// acts on, as `[{"file_hex", "network"}, …]`: `file_hex` is the file
+/// name's bytes in hexadecimal (lossless, as in [`REGULAR_PLUGINS`]), and
+/// `network` is WordPress's own `is_network_only_plugin()`, the check
+/// WP-CLI's `plugin activate` uses to network-activate a plugin whatever
+/// its flags (`Network: true`, or the deprecated `Site Wide Only`; plan
+/// §3.5, §6.11). Run it with `--skip-plugins --skip-themes`
+/// ([`WpCommand::plugin_headers`](super::WpCommand::plugin_headers)).
+pub const PLUGIN_HEADERS: &str = concat!(
+    "if ( ! function_exists( 'get_plugins' ) ) { require_once ABSPATH . 'wp-admin/includes/plugin.php'; } ",
+    "$apvm_rows = array(); ",
+    "foreach ( get_plugins() as $apvm_file => $apvm_data ) { ",
+    "$apvm_rows[] = array( ",
+    "'file_hex' => bin2hex( $apvm_file ), ",
+    "'network' => is_network_only_plugin( $apvm_file ) ",
+    "); } ",
+    "echo json_encode( $apvm_rows );",
+);
+
+/// Each site of a multisite network and the plugins activated on it alone
+/// (its `active_plugins` option; network activations are
+/// `active_sitewide_plugins`, which `plugin list` already shows as
+/// `active-network`), as `{"current", "sites": [{"id", "url",
+/// "active_hex"}, …]}`:
+///
+/// - `current`: `get_current_blog_id()`, the site `--url` selected (the
+///   one `plugin list` describes; WordPress loads the main site for a URL
+///   whose path matches no site);
+/// - `sites`: every row of the `blogs` table (every network; archived,
+///   spam and deleted sites included, since their options still name
+///   plugins), by ID;
+/// - `url`: the URL WordPress routes to that site, its `domain` and
+///   `path` (with `siteurl`'s scheme, `http` unless `https`), so `--url`
+///   loads it; never `home`, which may name another host or path (`null`
+///   when not valid UTF-8);
+/// - `active_hex`: the non-empty string entries of the site's
+///   `active_plugins`, in hexadecimal (lossless): `is_plugin_active()`
+///   compares strictly, so nothing else names a plugin.
+///
+/// A query that fails (a missing or damaged options table) ends the read
+/// with `Error: …` and exit 1, never an empty list read as "not active";
+/// `$wpdb`'s own error printing is suppressed so stdout stays one JSON
+/// line. Options are read with `$wpdb` (one query per site, from its own
+/// `<prefix><id>_options` table, `maybe_unserialize`d), never through
+/// `switch_to_blog()` or the object cache, which would keep every site's
+/// options in memory and could serve stale values from a persistent
+/// cache; `pre_option_*`/`option_*` filters are not applied (only
+/// must-use plugins could add them under `--skip-plugins`). On a single
+/// site it prints `Error: not a multisite` and exits 1, never an empty
+/// list. Run it with `--skip-plugins --skip-themes`
+/// ([`WpCommand::subsite_activations`](super::WpCommand::subsite_activations)).
+pub const SUBSITE_ACTIVATIONS: &str = concat!(
+    "if ( ! is_multisite() ) { WP_CLI::error( 'not a multisite' ); } ",
+    "global $wpdb; ",
+    "$wpdb->suppress_errors( true ); ",
+    "$apvm_sites = array(); ",
+    "$apvm_blogs = $wpdb->get_results( 'SELECT blog_id, domain, path FROM ' . $wpdb->blogs . ' ORDER BY blog_id' ); ",
+    "if ( '' !== $wpdb->last_error ) { WP_CLI::error( 'the sites cannot be read: ' . $wpdb->last_error ); } ",
+    "foreach ( $apvm_blogs as $apvm_blog ) { ",
+    "$apvm_options = array(); ",
+    "$apvm_rows = $wpdb->get_results( $wpdb->prepare( 'SELECT option_name, option_value FROM ' . $wpdb->get_blog_prefix( $apvm_blog->blog_id ) . 'options WHERE option_name IN ( %s, %s )', 'active_plugins', 'siteurl' ) ); ",
+    "if ( '' !== $wpdb->last_error ) { WP_CLI::error( 'site ' . $apvm_blog->blog_id . ' cannot be read: ' . $wpdb->last_error ); } ",
+    "foreach ( $apvm_rows as $apvm_row ) { ",
+    "$apvm_options[ $apvm_row->option_name ] = $apvm_row->option_value; } ",
+    "$apvm_active = array(); ",
+    "foreach ( (array) ( isset( $apvm_options['active_plugins'] ) ? maybe_unserialize( $apvm_options['active_plugins'] ) : array() ) as $apvm_file ) { ",
+    "if ( is_string( $apvm_file ) && '' !== $apvm_file ) { $apvm_active[] = bin2hex( $apvm_file ); } } ",
+    "$apvm_scheme = isset( $apvm_options['siteurl'] ) ? parse_url( $apvm_options['siteurl'], PHP_URL_SCHEME ) : null; ",
+    "$apvm_sites[] = array( ",
+    "'id' => (int) $apvm_blog->blog_id, ",
+    "'url' => ( 'https' === $apvm_scheme ? 'https' : 'http' ) . '://' . $apvm_blog->domain . $apvm_blog->path, ",
+    "'active_hex' => $apvm_active ",
+    "); } ",
+    "echo json_encode( array( ",
+    "'current' => get_current_blog_id(), ",
+    "'sites' => $apvm_sites ",
+    "), JSON_PARTIAL_OUTPUT_ON_ERROR );",
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::allowlist;
 
     /// Every snippet.
-    const SNIPPETS: [&str; 2] = [SITE_FACTS, REGULAR_PLUGINS];
+    const SNIPPETS: [&str; 4] = [
+        SITE_FACTS,
+        REGULAR_PLUGINS,
+        PLUGIN_HEADERS,
+        SUBSITE_ACTIVATIONS,
+    ];
 
     /// Check that `snippet` prints each of `keys` once, in order.
     ///
@@ -221,6 +305,58 @@ mod tests {
             REGULAR_PLUGINS,
             &["name", "status", "version", "file", "title", "file_hex"],
         );
+        prints_keys_in_order(PLUGIN_HEADERS, &["file_hex", "network"]);
+        prints_keys_in_order(
+            SUBSITE_ACTIVATIONS,
+            &["id", "url", "active_hex", "current", "sites"],
+        );
+    }
+
+    #[test]
+    fn multisite_snippets_read_what_wordpress_and_wp_cli_read() {
+        // WP-CLI's own check for a network-only plugin.
+        assert!(PLUGIN_HEADERS.contains("'network' => is_network_only_plugin( $apvm_file )"));
+        // Every site of every network, unbounded.
+        assert!(SUBSITE_ACTIVATIONS.contains(
+            "$wpdb->get_results( 'SELECT blog_id, domain, path FROM ' . $wpdb->blogs . ' ORDER BY blog_id' )"
+        ));
+        // Every query's failure ends the read (never an empty list), and
+        // wpdb prints nothing of its own on stdout.
+        assert_eq!(
+            SUBSITE_ACTIVATIONS
+                .matches("if ( '' !== $wpdb->last_error ) { WP_CLI::error( ")
+                .count(),
+            SUBSITE_ACTIVATIONS.matches("$wpdb->get_results(").count()
+        );
+        assert_eq!(
+            SUBSITE_ACTIVATIONS.matches("$wpdb->get_results(").count(),
+            2
+        );
+        assert!(SUBSITE_ACTIVATIONS.contains("global $wpdb; $wpdb->suppress_errors( true ); "));
+        // The URL WordPress routes: domain and path, never `home`.
+        assert!(SUBSITE_ACTIVATIONS.contains(
+            "'url' => ( 'https' === $apvm_scheme ? 'https' : 'http' ) . '://' . $apvm_blog->domain . $apvm_blog->path"
+        ));
+        assert!(!SUBSITE_ACTIVATIONS.contains("home"));
+        // Each site's own options table, no cache, the serialized value.
+        assert!(SUBSITE_ACTIVATIONS.contains("$wpdb->get_blog_prefix( $apvm_blog->blog_id ) . 'options WHERE option_name IN ( %s, %s )', 'active_plugins', 'siteurl'"));
+        assert!(
+            SUBSITE_ACTIVATIONS.contains("maybe_unserialize( $apvm_options['active_plugins'] )")
+        );
+        for cached in [
+            "switch_to_blog",
+            "get_blog_option",
+            "get_option",
+            "get_sites",
+        ] {
+            assert!(!SUBSITE_ACTIVATIONS.contains(cached), "{cached}");
+        }
+        // Lossless plugin files; no empty name (none names a plugin).
+        assert!(SUBSITE_ACTIVATIONS.contains(
+            "if ( is_string( $apvm_file ) && '' !== $apvm_file ) { $apvm_active[] = bin2hex( $apvm_file ); }"
+        ));
+        // A single site is an error, never an empty network.
+        assert!(SUBSITE_ACTIVATIONS.starts_with("if ( ! is_multisite() ) { WP_CLI::error("));
     }
 
     #[test]

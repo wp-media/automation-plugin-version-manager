@@ -12,7 +12,7 @@
 //! `--path` itself and refuses every other global but plan §6.12's
 //! overrides.
 
-use super::snippets::{REGULAR_PLUGINS, SITE_FACTS};
+use super::snippets::{PLUGIN_HEADERS, REGULAR_PLUGINS, SITE_FACTS, SUBSITE_ACTIVATIONS};
 use super::state::{PluginStatus, Resolved};
 use crate::error::Result;
 use crate::remote::{FileMode, StagedZip, WpCli};
@@ -89,6 +89,10 @@ pub enum CommandKind {
     RequiresPlugins,
     /// `eval` of [`REGULAR_PLUGINS`] (read).
     RegularPlugins,
+    /// `eval` of [`PLUGIN_HEADERS`] (read).
+    PluginHeaders,
+    /// `eval` of [`SUBSITE_ACTIVATIONS`] (read).
+    SubsiteActivations,
     /// `option get siteurl` with every plugin loaded: the boot check. Not a
     /// read in the retry and lock sense ([`CommandKind::is_read`]).
     BootCheck,
@@ -114,7 +118,10 @@ impl CommandKind {
         match self {
             Self::PluginList => "plugin list",
             Self::CliVersion => "cli version",
-            Self::SiteFacts | Self::RegularPlugins => "eval",
+            Self::SiteFacts
+            | Self::RegularPlugins
+            | Self::PluginHeaders
+            | Self::SubsiteActivations => "eval",
             Self::RequiresPlugins => "plugin get",
             Self::BootCheck => "option get",
             Self::Activate => "plugin activate",
@@ -139,6 +146,8 @@ impl CommandKind {
                 | Self::SiteFacts
                 | Self::RequiresPlugins
                 | Self::RegularPlugins
+                | Self::PluginHeaders
+                | Self::SubsiteActivations
         )
     }
 
@@ -249,6 +258,28 @@ impl WpCommand {
     pub fn regular_plugins() -> Self {
         let args = ["eval", REGULAR_PLUGINS, "--skip-plugins", "--skip-themes"];
         Self::new(CommandKind::RegularPlugins, owned(&args))
+    }
+
+    /// `eval '<PLUGIN_HEADERS>' --skip-plugins --skip-themes`: whether each
+    /// regular plugin is network-only, as WP-CLI decides it (plan §6.11).
+    /// Parse it with [`parse::plugin_headers`](super::parse::plugin_headers).
+    pub fn plugin_headers() -> Self {
+        let args = ["eval", PLUGIN_HEADERS, "--skip-plugins", "--skip-themes"];
+        Self::new(CommandKind::PluginHeaders, owned(&args))
+    }
+
+    /// `eval '<SUBSITE_ACTIVATIONS>' --skip-plugins --skip-themes`: each
+    /// site of a multisite network and the plugins it activated on its own
+    /// (plan §6.11); exit 1 on a single site. Parse it with
+    /// [`parse::subsite_activations`](super::parse::subsite_activations).
+    pub fn subsite_activations() -> Self {
+        let args = [
+            "eval",
+            SUBSITE_ACTIVATIONS,
+            "--skip-plugins",
+            "--skip-themes",
+        ];
+        Self::new(CommandKind::SubsiteActivations, owned(&args))
     }
 
     /// `plugin get <slug> --fields=name,requires_plugins --format=json
@@ -600,6 +631,8 @@ mod tests {
             WpCommand::boot_check(),
             WpCommand::requires_plugins(slug),
             WpCommand::regular_plugins(),
+            WpCommand::plugin_headers(),
+            WpCommand::subsite_activations(),
             WpCommand::uninstall(slug),
             WpCommand::reset(slug),
             WpCommand::delete(slug),
@@ -688,6 +721,8 @@ mod tests {
         for (command, snippet) in [
             (WpCommand::site_facts(), SITE_FACTS),
             (WpCommand::regular_plugins(), REGULAR_PLUGINS),
+            (WpCommand::plugin_headers(), PLUGIN_HEADERS),
+            (WpCommand::subsite_activations(), SUBSITE_ACTIVATIONS),
         ] {
             let quoted = snippet.replace('\'', r"'\''");
             assert_eq!(
@@ -753,7 +788,10 @@ mod tests {
             let tail: Vec<String> = command.args().iter().map(|a| format!("'{a}'")).collect();
             if !matches!(
                 command.kind(),
-                CommandKind::SiteFacts | CommandKind::RegularPlugins
+                CommandKind::SiteFacts
+                    | CommandKind::RegularPlugins
+                    | CommandKind::PluginHeaders
+                    | CommandKind::SubsiteActivations
             ) {
                 assert!(rendered.ends_with(&tail.join(" ")), "{rendered}");
             }
@@ -803,6 +841,8 @@ mod tests {
             (WpCommand::site_facts(), "eval", true),
             (WpCommand::requires_plugins(&akismet), "plugin get", true),
             (WpCommand::regular_plugins(), "eval", true),
+            (WpCommand::plugin_headers(), "eval", true),
+            (WpCommand::subsite_activations(), "eval", true),
             (WpCommand::boot_check(), "option get", false),
             (
                 WpCommand::activate(&akismet, ActivationScope::Site),
@@ -840,6 +880,8 @@ mod tests {
             WpCommand::plugin_list(),
             WpCommand::site_facts(),
             WpCommand::regular_plugins(),
+            WpCommand::plugin_headers(),
+            WpCommand::subsite_activations(),
             WpCommand::requires_plugins(&akismet),
         ] {
             assert!(
