@@ -74,15 +74,42 @@ impl Expected {
     ///
     /// * `reference` - The plugins directory's owner, group and mode
     pub fn of(reference: &Reference) -> Self {
-        let mode = reference.mode.bits();
-        Self {
-            owner: OwnerIds {
+        Self::new(
+            OwnerIds {
                 uid: reference.owner.id,
                 gid: reference.group.id,
             },
+            reference.mode.bits(),
+        )
+    }
+
+    /// The expected ownership `owner`, with the group bits (and setgid)
+    /// of the plugins directory's `mode`.
+    ///
+    /// # Arguments
+    ///
+    /// * `owner` - `U:G`, by id
+    /// * `mode` - The plugins directory's mode (`0o2775`)
+    pub fn new(owner: OwnerIds, mode: u32) -> Self {
+        Self {
+            owner,
             dir_bits: mode & 0o2070,
             file_bits: mode & 0o060,
         }
+    }
+}
+
+impl Expected {
+    /// What every directory needs, as `chmod`'s symbolic mode (`g+rwxs`),
+    /// or `None` when nothing.
+    pub fn dir_mode(&self) -> Option<&'static str> {
+        script::group_mode(self.dir_bits)
+    }
+
+    /// What every file needs, as `chmod`'s symbolic mode (`g+rw`), or
+    /// `None` when nothing.
+    pub fn file_mode(&self) -> Option<&'static str> {
+        script::group_mode(self.file_bits)
     }
 }
 
@@ -198,6 +225,30 @@ pub struct Repair {
     pub error: Option<String>,
 }
 
+impl Repair {
+    /// A repair of `rung` that sent `command`.
+    ///
+    /// # Arguments
+    ///
+    /// * `rung` - Its rung
+    /// * `command` - What ran, as sent
+    /// * `exit_code` - Its exit status (`None`: it did not end with one)
+    /// * `error` - Why it failed, when it did
+    pub fn new(
+        rung: Rung,
+        command: impl Into<String>,
+        exit_code: Option<i32>,
+        error: Option<String>,
+    ) -> Self {
+        Self {
+            rung,
+            command: command.into(),
+            exit_code,
+            error,
+        }
+    }
+}
+
 /// The ownership step's result for one plugin.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -216,6 +267,94 @@ pub struct OwnershipReport {
     /// process of another account can write the plugins directory, its
     /// parents or the plugin (plan §6.8).
     pub commands: Vec<String>,
+    /// Whether the site's policy and the request allowed repairs (`false`:
+    /// check only).
+    pub repair_allowed: bool,
+    /// Whether the site asked for the deprecated `mirror-root`, which acts
+    /// as `mirror`.
+    pub mirror_root: bool,
+}
+
+impl OwnershipReport {
+    /// The report of `entry`, expected to have `expected`, before any
+    /// check: nothing found, nothing repaired, no command, repairs not
+    /// allowed.
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - The plugin's folder or file
+    /// * `expected` - What it must have
+    pub fn new(entry: impl Into<String>, expected: Expected) -> Self {
+        Self {
+            entry: entry.into(),
+            expected,
+            findings: Findings::default(),
+            repairs: Vec::new(),
+            commands: Vec::new(),
+            repair_allowed: false,
+            mirror_root: false,
+        }
+    }
+
+    /// What mismatches, one phrase per listing that is not clean
+    /// (`2 entries not owned by uid 33: a, b`, with `(the check failed:
+    /// …)` when its `find` failed), in the order owner, group,
+    /// directories, files; `o+w` entries are not a mismatch.
+    pub fn mismatches(&self) -> Vec<String> {
+        let findings = &self.findings;
+        let owner = self.expected.owner;
+        let dirs = self.expected.dir_mode().unwrap_or("nothing");
+        let files = self.expected.file_mode().unwrap_or("nothing");
+        let listings = [
+            (
+                Some(&findings.owner),
+                format!("entries not owned by uid {}", owner.uid),
+            ),
+            (
+                Some(&findings.group),
+                format!("entries not in gid {}", owner.gid),
+            ),
+            (
+                findings.dirs.as_ref(),
+                format!("directories without {dirs}"),
+            ),
+            (findings.files.as_ref(), format!("files without {files}")),
+        ];
+        listings
+            .into_iter()
+            .filter_map(|(listing, what)| mismatch_text(listing?, what))
+            .collect()
+    }
+
+    /// `the ownership of '<entry>' does not match: <mismatches>` (the
+    /// entry escaped).
+    pub fn summary(&self) -> String {
+        format!(
+            "the ownership of '{}' does not match: {}",
+            printable(&self.entry),
+            self.mismatches().join("; ")
+        )
+    }
+}
+
+/// One listing's phrase, `None` when it is clean.
+///
+/// # Arguments
+///
+/// * `listing` - The listing
+/// * `what` - What it lists (`entries not owned by uid 33`)
+fn mismatch_text(listing: &Listing, what: String) -> Option<String> {
+    if listing.is_clean() {
+        return None;
+    }
+    let mut text = match listing.count {
+        0 => what,
+        count => format!("{count} {what}: {}", listing.entries.join(", ")),
+    };
+    if let Some(error) = &listing.error {
+        text.push_str(&format!(" (the check failed: {error})"));
+    }
+    Some(text)
 }
 
 /// What a policy lets an ownership step do.
@@ -338,7 +477,7 @@ pub(crate) fn entry_of(plugins_dir: &str, row: &PluginRow) -> crate::Result<Plug
 /// When an administrator's commands are safe to run as root (plan §6.8):
 /// they act by name, so a rename by another account at the wrong moment
 /// redirects them outside the plugin.
-pub(crate) const PRECAUTION: &str = "only while no process of another account can write \
+pub const PRECAUTION: &str = "only while no process of another account can write \
      there: stop PHP-FPM or the web server, cron/WP-Cron, and FTP/SFTP sessions of the site's \
      users";
 
@@ -433,40 +572,7 @@ fn admin_chown(expected: &Expected, entry: &PluginEntry) -> Statement {
 /// * `allowed` - What the policy allowed
 pub(crate) fn unfixable_message(report: &OwnershipReport, allowed: Allowed) -> String {
     let findings = &report.findings;
-    let expected = report.expected;
-    let mut parts = Vec::new();
-    let mut describe = |listing: &Listing, what: String| {
-        if listing.is_clean() {
-            return;
-        }
-        let mut text = match listing.count {
-            0 => what,
-            count => format!("{count} {what}: {}", listing.entries.join(", ")),
-        };
-        if let Some(error) = &listing.error {
-            text.push_str(&format!(" (the check failed: {error})"));
-        }
-        parts.push(text);
-    };
-    let owner = expected.owner;
-    describe(
-        &findings.owner,
-        format!("entries not owned by uid {}", owner.uid),
-    );
-    describe(&findings.group, format!("entries not in gid {}", owner.gid));
-    let dirs = script::group_mode(expected.dir_bits).unwrap_or("nothing");
-    let files = script::group_mode(expected.file_bits).unwrap_or("nothing");
-    if let Some(listing) = &findings.dirs {
-        describe(listing, format!("directories without {dirs}"));
-    }
-    if let Some(listing) = &findings.files {
-        describe(listing, format!("files without {files}"));
-    }
-    let mut message = format!(
-        "the ownership of '{}' does not match: {}",
-        printable(&report.entry),
-        parts.join("; ")
-    );
+    let mut message = report.summary();
     if !allowed.repair {
         message
             .push_str("; not repaired (the site's ownership policy or the request is check-only)");

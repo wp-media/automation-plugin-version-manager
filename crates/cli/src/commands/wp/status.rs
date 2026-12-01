@@ -3,7 +3,8 @@
 //! §6.15, P5.3). Read-only: no lock, no confirmation.
 //!
 //! ```text
-//! apvm wp status TARGETS PLUGINS [--expect <STATE>] [--version <VERSION>] [--variant <VARIANT>] [--json] [-j <N>]
+//! apvm wp status TARGETS PLUGINS [--expect <STATE>] [--version <VERSION>] [--variant <VARIANT>]
+//!                [--ownership] [--json] [-j <N>]
 //! apvm wp is-installed TARGETS <SLUG>… [--quiet] [--json]
 //! apvm wp is-active TARGETS <SLUG>… [--network] [--quiet] [--json]
 //! ```
@@ -12,7 +13,11 @@
 //! plugin list`, marker checks) as `wp list` does, and checks one row per
 //! site × requested plugin, absent ones included. Exit: 0 every row met,
 //! 1 any row not met, else 3 when any row (or site) could not be checked
-//! ([`Verdict`], plan §5.5); 2 when refused before connecting. `is-installed` = `status --expect installed`,
+//! ([`Verdict`], plan §5.5); 2 when refused before connecting.
+//! `--ownership` also checks each installed plugin's files (plan §6.8,
+//! report only): a mismatch is not met, a check that cannot tell is
+//! undetermined, and the text lists the administrator commands a foreign
+//! owner needs, with their precaution. `is-installed` = `status --expect installed`,
 //! `is-active` = `status --expect active` (`active-network` with
 //! `--network`); with `--quiet` they print nothing (for `&&` in scripts).
 //! Each run writes a log (`~/.apvm/logs/sites/<time>-<command>.log`).
@@ -24,8 +29,8 @@ use std::sync::Arc;
 use apvm_sites::ops::model::PluginSelection;
 use apvm_sites::ops::runner::SiteRun;
 use apvm_sites::ops::status::{
-    Check, Expectations, ExpectedState, LineFields, Observed, Query, SiteStatus, StatusLine,
-    Verdict, check_query, status,
+    Check, Expectations, ExpectedState, LineFields, Observed, Query, RowOwnership, SiteStatus,
+    StatusLine, Verdict, check_query, status,
 };
 use apvm_sites::remote::{HostKeyPolicy, Transport};
 use apvm_sites::{
@@ -37,6 +42,7 @@ use serde::Serialize;
 
 use super::args::{PluginArgs, TargetArgs, default_jobs, jobs_parser, slugs};
 use super::list::{Context, diagnosis, finish_log, start_log};
+use super::ownership::{self, render::OwnershipJson};
 use super::render::ProgressRenderer;
 use crate::commands::inventory::{
     Console, Failure, Terminal, count, json_document, load, name_flags, name_target_flags, table,
@@ -72,6 +78,10 @@ pub struct StatusArgs {
     /// checked (exit 3)
     #[arg(long, value_name = "VARIANT")]
     variant: Option<String>,
+    /// Assert each installed plugin's files have the plugins directory's
+    /// owner, group and group bits (checked, never repaired)
+    #[arg(long)]
+    ownership: bool,
     /// Print the result as JSON
     #[arg(long)]
     json: bool,
@@ -204,6 +214,7 @@ impl StatusArgs {
         if let Some(variant) = &self.variant {
             expectations = expectations.with_variant(variant.clone());
         }
+        expectations = expectations.with_ownership(self.ownership);
         Ok(Request {
             operation: "status",
             targets: self.targets.targets(),
@@ -561,8 +572,10 @@ impl<'a> Report<'a> {
 
     /// The text report: one table (`SITE  PLUGIN  STATE  VERSION  VARIANT`,
     /// plus `CHECK` when something was asserted or a row could not be
-    /// checked), then one line per failed site (with its [`diagnosis`]),
-    /// then the summary. Text from the sites is escaped.
+    /// checked), then the administrator commands of foreign-owned plugins
+    /// with their precaution ([`ownership_commands`]), then one line per
+    /// failed site (with its [`diagnosis`]), then the summary. Text from
+    /// the sites is escaped.
     ///
     /// # Arguments
     ///
@@ -587,6 +600,7 @@ impl<'a> Report<'a> {
         } else {
             String::new()
         };
+        text.push_str(&ownership_commands(&self.lines));
         for site in &self.sites {
             if let Err(error) = site.outcome {
                 text.push_str(&format!(
@@ -645,7 +659,7 @@ impl<'a> Report<'a> {
 
     /// The `--json` document: `{"schema": 1, "verdict", "ok", "rows":
     /// [{"site", "plugin", "status", "version", "variant",
-    /// "variant_known", "file", "check", "code", "message"}], "sites":
+    /// "variant_known", "file", "check", "code", "message", "ownership"?}], "sites":
     /// [{"site", "ok", "attempts", "warnings", "error"?}], "warnings",
     /// "log"}`.
     ///
@@ -761,6 +775,39 @@ fn line_cells(line: &StatusLine<'_>) -> Vec<String> {
     }
 }
 
+/// `<site> <plugin>: run as root: <command>` for each administrator
+/// command of the rows' ownership checks (a foreign owner), then the
+/// precaution once; empty when there is none.
+///
+/// # Arguments
+///
+/// * `lines` - The report's lines, with their site ids
+fn ownership_commands(lines: &[(&str, StatusLine<'_>)]) -> String {
+    let mut text = String::new();
+    let mut commands = 0;
+    for (site, line) in lines {
+        let StatusLine::Row(row) = line else { continue };
+        let Some(RowOwnership::Checked(report)) = &row.ownership else {
+            continue;
+        };
+        for command in &report.commands {
+            commands += 1;
+            text.push_str(&format!(
+                "{site} {}: run as root: {}\n",
+                row.plugin,
+                printable(command)
+            ));
+        }
+    }
+    if commands > 0 {
+        text.push_str(&format!(
+            "precaution: {}\n",
+            ownership::render::precaution(commands)
+        ));
+    }
+    text
+}
+
 /// The CHECK cell: `✓`, `✗ <why>`, `? <why>`, or `? <code>` for a failed
 /// site (escaped).
 ///
@@ -823,6 +870,10 @@ struct RowJson<'a> {
     code: Option<&'static str>,
     /// Why it is not met or undetermined.
     message: Option<String>,
+    /// Its ownership check (`--ownership`, an installed regular plugin's
+    /// that ran); left out otherwise (why it did not run is in `message`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ownership: Option<OwnershipJson<'a>>,
 }
 
 /// One site of a [`StatusJson`].
@@ -880,6 +931,13 @@ fn row_json<'a>(site: &'a str, line: &StatusLine<'a>, assertion: bool) -> RowJso
         check: check.map(Verdict::as_str),
         code: code.map(Code::as_str),
         message,
+        ownership: match line {
+            StatusLine::Row(row) => match &row.ownership {
+                Some(RowOwnership::Checked(report)) => Some(ownership::render::json(report)),
+                _ => None,
+            },
+            _ => None,
+        },
     }
 }
 

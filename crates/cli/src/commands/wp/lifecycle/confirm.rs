@@ -62,8 +62,8 @@ impl Reason {
 
     /// Why `action` asks, if it does.
     ///
-    /// `ownership --fix` that needs root asks too (plan §5.3); P7.4 adds
-    /// that reason once P6.3's plan says which repairs need root.
+    /// An ownership repair never asks: it runs only as the site's identity,
+    /// never as root (plan §6.8).
     ///
     /// # Arguments
     ///

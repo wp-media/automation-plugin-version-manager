@@ -248,6 +248,7 @@ fn row(plugin: &str, observed: Observed, expectations: &Expectations) -> StatusR
         plugin: slug(plugin),
         check: expectations.evaluate(&observed),
         observed,
+        ownership: None,
     }
 }
 
@@ -602,5 +603,78 @@ fn site_text_is_escaped_in_the_table() {
     let _ = (
         Mismatch::NotInstalled,
         Unknown::Variant { label: "x".into() },
+    );
+}
+
+// ── --ownership ─────────────────────────────────────────────────────────
+
+#[test]
+fn ownership_is_asserted_only_with_its_flag() {
+    let plain = request(&["status", "-s", "shop", "akismet"]);
+    assert!(!plain.expectations.ownership);
+    let owned = request(&["status", "-s", "shop", "akismet", "--ownership"]);
+    assert!(owned.expectations.ownership && owned.expectations.is_assertion());
+    assert!(parse(&["is-active", "-s", "shop", "akismet", "--ownership"]).is_err());
+}
+
+#[test]
+fn ownership_rows_show_their_check_the_commands_and_one_precaution() {
+    use crate::commands::wp::ownership::render::{self, tests::report};
+    let expectations = Expectations::new().with_ownership(true);
+    let checked = |plugin: &str, ownership: RowOwnership| {
+        let observed = listed(PluginStatus::Active, Some("1.0"), None);
+        StatusRow {
+            plugin: slug(plugin),
+            check: expectations
+                .evaluate(&observed)
+                .with_ownership(Some(&ownership)),
+            observed,
+            ownership: Some(ownership),
+        }
+    };
+    let foreign = report(2);
+    let shop = site(vec![
+        checked("akismet", RowOwnership::Checked(Box::new(report(0)))),
+        checked("hello", RowOwnership::Checked(Box::new(foreign.clone()))),
+        checked(
+            "mu",
+            RowOwnership::NotChecked("the site's ownership policy is off".into()),
+        ),
+    ]);
+    let plugins = PluginSelection::Slugs(vec![slug("akismet")]);
+    let sites = vec![SiteResult {
+        id: "shop",
+        attempts: 1,
+        outcome: Ok(&shop),
+    }];
+    let report = Report::of(sites, &plugins, expectations.is_assertion());
+    let text = report.text(None);
+    let expected = format!(
+        "\
+SITE  PLUGIN   STATE   VERSION  VARIANT  CHECK
+shop  akismet  active  1.0      —        ✓
+shop  hello    active  1.0      —        ✗ ownership: 2 entries not owned by uid 33: e0, e1
+shop  mu       active  1.0      —        ? ownership not checked: the site's ownership policy is off
+shop hello: run as root: {}
+precaution: {}
+1 met, 1 not met, 1 undetermined.
+",
+        foreign.commands[0],
+        render::precaution(1)
+    );
+    assert_eq!(text, expected);
+    assert_eq!(report.verdict(), Verdict::NotMet);
+    let document: serde_json::Value =
+        serde_json::from_str(&report.json(&[], None).unwrap()).unwrap();
+    let rows = &document["rows"];
+    assert_eq!(
+        rows[1]["ownership"],
+        serde_json::to_value(render::json(&foreign)).unwrap()
+    );
+    assert_eq!(rows[0]["ownership"]["findings"]["owner"]["count"], 0);
+    assert!(rows[2].get("ownership").is_none(), "{document}");
+    assert_eq!(
+        rows[2]["message"],
+        "ownership not checked: the site's ownership policy is off"
     );
 }
