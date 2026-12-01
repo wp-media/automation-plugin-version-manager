@@ -233,7 +233,7 @@ one cannot be built (plan §6.1). sshd runs commands through the login shell
 | `Script` | stdin delivery: the remote command is `sh -s`, the script travels on stdin, and values are POSIX-quoted (`quote`), so they may hold any character but NUL |
 | `UploadScript` | upload delivery (stdin carries a file): `sh -c '<script>'`, parsed by the login shell, so its values must match `^[A-Za-z0-9._/+-]+$` and its one-line template has neither `\\` nor `\'` |
 | `Identity` | who runs a command: the login user, `sudo -n -u U [-g G] --` or `runuser -u U -g G --`; names follow the user rule (`AccountName`) |
-| `RootCommand` + `RootAccess` | the closed set of root commands, through `sudo -n -u root --` or a root login: `stat` of a directory (uid, gid, mode, file type, then the names, one per line) or of a plugin entry (its file type), and the guarded `chown -R -P -h --from=+F:+FG -- +U:+G` of `mirror-root` sites (numeric ids: GNU `chown` would read a bare `1001` as a user name first) |
+| `RootCommand` + `RootAccess` | the closed set of root commands, through `sudo -n -u root --` or a root login: only `stat` of a directory (uid, gid, mode, file type, then the names, one per line), the probe's fallback. apvm never changes anything as root (no `chown`: see § Ownership) |
 | `WpCli` | `env -u EDITOR -u PHPRC … -u WP_CONFIG_PATH WP_CLI_CONFIG_PATH=/dev/null PAGER=cat <wp_cli> --skip-packages --exec='umask(umask() & ~0<g>);' --path=… [--url=…] [--user=<id>] <args>`, with `<g>` from the plugins directory's `FileMode`. `env -u` removes the 18 variables that make WP-CLI 2.12 or PHP load code, run another program or behave differently (`WP_CLI_REQUIRE`, `EDITOR`, `WP_CLI_CACHE_DIR`, `WP_CLI_EARLY_REQUIRE`, `PHPRC`, `PHP_INI_SCAN_DIR`, `WP_CLI_ALLOW_ROOT`, …). Arguments may hold any character but NUL, but cannot set a WP-CLI global parameter (WP-CLI reads them anywhere, even after `--`) other than plan §6.12's overrides: `--url=…` (a valid site URL), `--user=…`, `--skip-plugins[=…]`, `--skip-themes[=…]`, `--debug[=…]`, `--quiet` |
 | `Nonce` | the per-call random marker; only stdout after its line is the payload |
 | `StagingDir` | `<remote_tmp_dir>/apvm.XXXXXXXXXX`, a direct child of the temporary directory; built only from what `mktemp -d` printed (`from_mktemp`), the only directory staging's `rm -rf` removes |
@@ -596,6 +596,35 @@ action and one `Verify` predicate each, with `guards`), notes and warnings.
   it (`hello.php` and `hello/x.php`), the plan warns
   (`PlanWarning::NoLoadSkipsOthers`): they are not loaded either.
 
+## Ownership (`ops::ownership`)
+
+Plan §6.8. Each plugin's folder (or single file) must have the plugins
+directory's owner `U`, group `G` and group bits. The check is one script
+as the site's identity: a constant `sh -c` (`LIST`) running `find` with
+numeric `-uid`/`-gid`, keeping `find`'s own status (an unreadable subtree
+is an offender, never clean). Owner and group only before a removal; also
+the group bits and `o+w` entries (warned, never changed) otherwise.
+
+Repairs run **as the identity only** (never a root identity, even on an
+`allow_root` site): `chgrp -R -h -- +G` when it owns every entry, then
+`find -type d|f -exec chmod g+…` for missing bits, each re-checked. **apvm never runs `chown` (or anything that changes files) as
+root**: root's `chown -R` checks and changes entries by name, one at a
+time, so the site's own PHP, which can rename inside a group-writable
+`plugins/`, could swap paths in between and have root re-own files
+outside the plugin (verified with strace on coreutils 9.7). A foreign
+owner is `ownership_unfixable` with the commands an administrator can
+review and run as root (`OwnershipReport::commands`, each safe to copy:
+`l=$(find T ! -type d -links +1 -print) && test -z "$l" && chown -R -P
+-h -- +U:+G T`, so the `chown` runs only without multi-linked files),
+on the plugins directory, its parents and the plugin only while no process of another account can write there: stop PHP-FPM or the web server, cron/WP-Cron, and FTP/SFTP sessions of the site's users.
+
+Policies (`Site::ownership`): `mirror` (default) repairs as above,
+`check` reports only, `off` skips; `mirror-root` is deprecated, still
+accepted, and acts as `mirror` (its reports say so). A `find` without
+`-uid` (busybox) skips the check before a removal with
+`ItemWarning::OwnershipUnsupported` and fails other checks closed, with no
+administrator commands and the advice to install GNU findutils.
+
 ## Staging (`ops::staging`, `remote::staging`)
 
 Plan §6.6. `StagingSite::new(&probe, &site)` → `Staging::create` →
@@ -735,9 +764,11 @@ before the first step (`SessionOptions::with_lock_wait`, default 60 s).
   `already_installed`, `unmanaged_plugin`, `undetermined`,
   `variant_conflict`, `file_mods_disallowed`, `multisite_unsupported`,
   `dependency_cycle`, `wp_user_missing`, and `invalid_input` (`--network`
-  on a single site; `BlockReason::Unavailable`: an install, or an item that
-  is only an ownership check, which this build cannot run yet —
-  `SiteManager::plan` blocks them, so a dry run shows them).
+  on a single site; `BlockReason::Unavailable`: an install, which this
+  build cannot run yet — `SiteManager::plan` blocks it, so a dry run shows
+  it).
+- `ownership_unfixable`: a plugin's ownership still mismatches after the
+  repairs apvm may run (§ Ownership).
 - `insufficient_space`, `upload_corrupted`, `staging_failed`: staging's
   failures (`Error::Staging` with its `StagingFailure`);
 - `site_locked`: the site lock was busy for the whole wait, or a lock
@@ -796,8 +827,8 @@ cargo test -p apvm-sites
   `PAGER=cat`, the removed variables and `/` as working directory, never
   run text after the script, and map 255 to 254; a script cut at any byte
   runs nothing; uploads stream 1 MiB byte for byte through every installed
-  login shell (fish, tcsh and csh too, where installed); GNU `stat` and
-  `chown` accept the root commands (Linux). Every child process is killed
+  login shell (fish, tcsh and csh too, where installed); GNU `stat`
+  accepts the root command (Linux). Every child process is killed
   after 30 s;
 - transports: capture limits at the exact boundary (8 MiB stdout, 1 MiB
   stderr) with truncation flags and 20 MiB drained without blocking;

@@ -258,8 +258,8 @@ impl SiteManager {
     /// ([`BatchPlan::is_complete`]); the others in [`BatchPlan::failed`]
     /// (with the sites of one install that lock it in different places:
     /// `invalid_input`).
-    /// Items that need a step this build cannot run yet (installs, a
-    /// lone ownership check) are blocked
+    /// Items that need a step this build cannot run yet (installs) are
+    /// blocked
     /// ([`BlockReason::Unavailable`](crate::ops::model::BlockReason::Unavailable)).
     ///
     /// # Errors
@@ -896,6 +896,7 @@ async fn apply_site(
     };
     warn_all(reporter, site, lock.warnings());
     let executed = Executor::new(&session, plan, sources, reporter, pacing.retries)
+        .with_ownership(site.ownership.value)
         .with_heartbeat(&lock)
         .execute()
         .await;

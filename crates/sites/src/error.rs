@@ -178,6 +178,12 @@ pub enum Code {
     /// The site lock could not be taken: another run held it for the
     /// whole wait, or a lock command failed (`site_locked`).
     SiteLocked,
+
+    // Ownership (plan §6.8).
+    /// A plugin's owner, group or group bits still differ from the plugins
+    /// directory's after every repair the site's policy allows
+    /// (`ownership_unfixable`).
+    OwnershipUnfixable,
 }
 
 impl Code {
@@ -234,6 +240,7 @@ impl Code {
             Self::OutcomeUnknown => "outcome_unknown",
             Self::HealthCheckFailed => "health_check_failed",
             Self::SiteLocked => "site_locked",
+            Self::OwnershipUnfixable => "ownership_unfixable",
         }
     }
 }
@@ -761,6 +768,7 @@ mod tests {
         assert_eq!(Code::OutcomeUnknown.as_str(), "outcome_unknown");
         assert_eq!(Code::HealthCheckFailed.as_str(), "health_check_failed");
         assert_eq!(Code::SiteLocked.as_str(), "site_locked");
+        assert_eq!(Code::OwnershipUnfixable.as_str(), "ownership_unfixable");
     }
 
     #[test]
