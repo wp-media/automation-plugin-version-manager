@@ -24,7 +24,9 @@ pub enum Reason {
     Switch,
     /// A plugin's data and files are removed (`uninstall`, a reinstall).
     Uninstall,
-    /// A plugin's data is removed, its files kept (`reset`).
+    /// A plugin's data and translation files are removed, its other files
+    /// kept (`reset`: WP-CLI's `uninstall --skip-delete` deletes the
+    /// translations, plan rev 15).
     Reset,
     /// A plugin's files are removed, its data kept (`delete`).
     Delete,
@@ -38,8 +40,8 @@ impl Reason {
         match self {
             Self::Switch => "switches an active sibling off",
             Self::Uninstall => "removes plugin data and files",
-            Self::Reset => "removes plugin data",
-            Self::Delete => "deletes plugin files",
+            Self::Reset => "removes plugin data and translations (files kept)",
+            Self::Delete => "deletes plugin files (data kept)",
             Self::Replace => "replaces plugin files",
         }
     }
@@ -139,7 +141,7 @@ impl Confirmation {
     }
 
     /// The reasons, comma-separated (`switches an active sibling off,
-    /// deletes plugin files`).
+    /// deletes plugin files (data kept)`).
     pub fn reasons_text(&self) -> String {
         self.reasons
             .iter()

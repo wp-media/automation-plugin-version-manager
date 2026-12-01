@@ -1854,17 +1854,9 @@ Tracks: **lib** = `apvm-sites`/core, **cli**, **napi**.
 - **For P7.3/P7.4:** same pattern (`Job` + `execute_or_refuse` + `PLUGIN_FLAGS`; `--allow-file-mods` goes on their args, not `RunArgs`); `lifecycle::run` refuses a request no site can satisfy (pure planner, no sites) before the run log or engine exists.
 - **Depends:** P7.1, P6.4 · **Parallel:** P6.3, P7.5, P8.1
 
-#### P7.3 — cli: `apvm wp uninstall | reset | delete`
-- **Goal:** two-phase removal from the CLI.
-- **Changes:** `commands/wp/{uninstall,reset,delete}.rs`; per-verb consequences in the confirmation; `SKILL.md`.
-- **Tests:** E2E:
-  - **regression for D9:** `guarded` + `guarded-pro`, one active, both uninstalled → both cleanups ran;
-  - a verify-only check shows WP-CLI's own `uninstall --deactivate` leaves the data;
-  - independent removal: uninstalling `guarded-pro` while `guarded` stays active succeeds and keeps the shared data (note shown); with `guarded` inactive, the shared data is removed (note shown); `guarded` keeps working in both cases;
-  - `reset` keeps files, clears data (`--activate` restores); `delete` keeps data;
-  - `reset --activate --keep-siblings` must be exposed (`OperationRequest::Reset::keep_siblings`, P6.1): without it, an inactive plugin's activation switches an active sibling off, and resetting both siblings with `--activate` is `variant_conflict`;
-  - foreign-owned dir repaired, then removed; `--all --exclude`; `--project`.
-- **Rev 15 note:** `wp plugin uninstall --skip-delete` deletes the plugin's translation files (`languages/plugins/<slug>-*.{po,mo,l10n.php,json}`) before its `--skip-delete` branch (verified, WP-CLI 2.12.0). So `reset` changes files (`CommandKind::changes_files`): it is blocked under `DISALLOW_FILE_MODS` like the other file changes, and its confirmation says the translations go.
+#### P7.3 — cli: `apvm wp uninstall | reset | delete` ✅ (implemented 2026-11-30)
+- **Result:** `commands/wp/{uninstall,reset,delete}.rs` (TARGETS, PLUGINS, RUN, `--allow-file-mods` = `args::FileModArgs` → `PlanOptions`, reusable by P8.3; `reset`: `--activate [--keep-siblings]` → `Reset { reactivate, keep_siblings }`, `--keep-siblings` requires `--activate`), each a `Job` → `lifecycle::execute_or_refuse`. Confirmation reasons per verb: `removes plugin data and files`, `removes plugin data and translations (files kept)` (rev 15), `deletes plugin files (data kept)`. No lib change (planner, two-phase, ownership, notes, `changes_files` were ready).
+- **Tests:** unit (args → request/options/run, clap refusals, refused slugs; `FileModArgs`); hermetic CLI (`cli_remote.rs`): uninstall refused without `-y`, dry-run footer, two-phase calls with `-y` (no `--deactivate`), shared-data note, repeat skipped; reset `--skip-delete` + restore, switch / `--keep-siblings`, absent → `not_installed`; `DISALLOW_FILE_MODS` blocks all three, `--allow-file-mods` deletes; refusals before connecting. E2E `cli_wp_remove_e2e.rs` (CI step "CLI uninstall/reset/delete E2E"; `Single`/fixtures moved to `tests/common/single.rs`): D9 both cleanups; WP-CLI `uninstall --deactivate` keeps data (verify only); one edition's removal keeps/removes the shared data, free keeps working; reset clears data + a `.po`/`.mo` translation, keeps files, `--activate` restores; delete keeps data; `reset --activate` switch, both → `variant_conflict`, `--keep-siblings`; foreign group repaired (`repair_ownership`) then removed, foreign owner → `ownership_unfixable`; `--project`; `--all --exclude`.
 - **Depends:** P7.2, P6.3 · **Parallel:** P7.4, P7.5, P8.1, P8.5
 
 #### P7.4 — cli: `apvm wp ownership` + `apvm site unlock`
