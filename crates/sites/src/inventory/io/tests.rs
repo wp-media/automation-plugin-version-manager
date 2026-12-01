@@ -924,15 +924,49 @@ fn a_zero_wait_tries_once() {
     // A free lock is taken at once.
     save_within(&path, &one_server("eu-1"), Duration::ZERO).unwrap();
     let held = hold_lock(&path);
-    let started = Instant::now();
     let err = save_within(&path, &one_server("us-1"), Duration::ZERO).unwrap_err();
     assert!(
         matches!(&err, Error::InventoryLocked { waited, .. } if waited.is_zero()),
         "{err:?}"
     );
-    assert!(started.elapsed() < Duration::from_secs(1));
     drop(held);
     assert!(load(&path).unwrap().server("eu-1").is_some());
+}
+
+#[test]
+fn a_zero_wait_polls_a_busy_lock_exactly_once() {
+    // Counted, not timed: a loaded machine cannot fail it.
+    let mut attempts = 0;
+    let err = poll_lock(
+        || {
+            attempts += 1;
+            Err(TryLockError::WouldBlock)
+        },
+        Path::new("inventory.json.lock"),
+        Duration::ZERO,
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::InventoryLocked { .. }), "{err:?}");
+    assert_eq!(attempts, 1);
+}
+
+#[test]
+fn a_busy_lock_is_polled_again_until_free_within_the_wait() {
+    let mut attempts = 0;
+    poll_lock(
+        || {
+            attempts += 1;
+            if attempts < 3 {
+                Err(TryLockError::WouldBlock)
+            } else {
+                Ok(())
+            }
+        },
+        Path::new("inventory.json.lock"),
+        Duration::from_secs(600),
+    )
+    .unwrap();
+    assert_eq!(attempts, 3);
 }
 
 #[test]
