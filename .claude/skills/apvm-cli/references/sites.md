@@ -1004,7 +1004,7 @@ uninstall routine runs even behind a guard like BackWPup's (WP-CLI's own
 | Plugin is | `uninstall` (data + files) | `reset` (data; files kept) | `delete` (files; data kept) |
 |-----------|-----------|-------|--------|
 | not installed | `skipped` | `blocked` (`not_installed`) | `skipped` |
-| inactive | check owner/group → `wp plugin uninstall` → absent | `wp plugin uninstall --skip-delete` → inactive [→ activate → boot check] | check owner/group → `wp plugin delete` → absent |
+| inactive | check/repair ownership → `wp plugin uninstall` → absent | `wp plugin uninstall --skip-delete` → inactive [→ activate → boot check] | check/repair ownership → `wp plugin delete` → absent |
 | active / network-active | deactivate, then as inactive | deactivate, then as inactive [→ re-activate → boot check] | deactivate, then as inactive |
 | must-use / drop-in | `blocked` (`unmanaged_plugin`) | same | same |
 
@@ -1017,14 +1017,19 @@ uninstall routine runs even behind a guard like BackWPup's (WP-CLI's own
   is a file change like the others.
 - **`DISALLOW_FILE_MODS`:** a site that sets it blocks every item
   (`file_mods_disallowed`) unless `--allow-file-mods`.
-- **Ownership before removal** (`uninstall`, `delete`; site `ownership`
-  `mirror`/`check`): every entry of the plugin folder must have the plugins
-  directory's owner and group. A wrong group is repaired without root
-  (`chgrp`, policy `mirror`); a foreign owner is never changed (apvm runs
-  no root `chown`): the item is `blocked` `ownership_unfixable`, the plugin
-  stays, and the message holds the commands an administrator can review
-  and run. A server whose `find` cannot check owners skips the check with
-  a warning.
+- **Ownership before removal** (`uninstall`, `delete`, not `reset`; site
+  `ownership` `mirror`/`check`): every entry of the plugin folder must
+  have the plugins directory's owner and group. **At plan time** a
+  read-only owner pre-check blocks an item whose folder another account
+  owns (`blocked` `ownership_unfixable`, shown by `--dry-run` too):
+  nothing of it runs, so an active plugin is never deactivated for a
+  removal that cannot succeed. A foreign owner is never changed (apvm runs
+  no root `chown`); the message holds the gated command an administrator
+  can review and run (`l=$(find … ! -type d -links +1 -print) && test -z
+  "$l" && chown -R -P -h -- +U:+G …`). Right before the removal the check
+  runs again: a wrong group is repaired without root (`chgrp`, policy
+  `mirror`); a foreign owner found then is still `ownership_unfixable`. A
+  server whose `find` cannot check owners skips both checks (a warning).
 - **Siblings** (BackWPup `backwpup` / `backwpup-pro`, shared data): each
   is removed independently; the plan notes `<sibling> stays active, so
   the data both use is kept` / `<sibling> is not active, so the data both

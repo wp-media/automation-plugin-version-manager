@@ -1793,11 +1793,13 @@ fn wp_uninstall_deactivates_then_uninstalls_only_once_confirmed() {
     assert_exit(&out, 1);
     let plan = stdout(&out);
     assert!(
-        plan.contains("backwpup-pro  1.0 · active    deactivate → repair ownership → uninstall\n"),
+        plan.contains(
+            "backwpup-pro  1.0 · active    deactivate → check/repair ownership → uninstall\n"
+        ),
         "{plan}"
     );
     assert!(
-        plan.contains("akismet       1.0 · inactive  repair ownership → uninstall\n"),
+        plan.contains("akismet       1.0 · inactive  check/repair ownership → uninstall\n"),
         "{plan}"
     );
     assert!(

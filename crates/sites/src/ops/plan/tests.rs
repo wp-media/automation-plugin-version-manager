@@ -2737,8 +2737,14 @@ fn a_reinstall_switches_after_its_install_and_deactivates_itself_in_pass_one() {
         ]
     );
     assert!(plan.steps.iter().all(|s| s.guards.is_empty()));
-    // A switch outside pass 1 orders nothing: no requirement to read.
-    assert!(plan.pending_reads.is_empty(), "{:?}", plan.pending_reads);
+    // A switch outside pass 1 orders nothing: no requirement to read
+    // (only the removal's owner pre-check is pending).
+    assert!(
+        plan.pending_reads.requires.is_empty(),
+        "{:?}",
+        plan.pending_reads
+    );
+    assert_eq!(plan.pending_reads.owners, [slug("backwpup-pro")]);
     assert!(
         item(&plan, "backwpup-pro")
             .notes
@@ -2971,4 +2977,72 @@ fn a_replaced_variant_note_gets_the_built_version_at_bind() {
         item(&bound.sites()[0], "backwpup-pro").notes,
         [note(Some("5.7.7"))]
     );
+}
+
+#[test]
+fn a_removal_waits_for_its_owner_precheck_and_a_foreign_owner_blocks_it_up_front() {
+    let rows = [("akismet/akismet.php", "active"), ("hello.php", "inactive")];
+    let request = || OperationRequest::Delete {
+        plugins: named(&["akismet", "hello"]),
+    };
+    // Not checked yet: both removals ask for their pre-check (item order).
+    let plan = plan_on(request(), site(&rows));
+    assert_eq!(plan.pending_reads.owners, slugs(&["akismet", "hello"]));
+    // A foreign owner on the active one: blocked before anything, so it
+    // is not deactivated; the other one acts.
+    let mut input = site(&rows);
+    let message = "the ownership of 'akismet' does not match: …".to_string();
+    input
+        .owners
+        .insert(slug("akismet"), OwnerPrecheck::Foreign(message.clone()));
+    input.owners.insert(slug("hello"), OwnerPrecheck::Clear);
+    let plan = plan_on(request(), input);
+    assert!(plan.pending_reads.is_empty(), "{:?}", plan.pending_reads);
+    assert_eq!(
+        disposition(&plan, "akismet"),
+        &Disposition::Blocked(BlockReason::OwnershipUnfixable(message.clone()))
+    );
+    assert_eq!(
+        blocked_code(&plan, "akismet"),
+        Some(Code::OwnershipUnfixable)
+    );
+    assert_eq!(steps(&plan), ["own-owner hello", "delete hello"]);
+    assert_eq!(
+        BlockReason::OwnershipUnfixable(message.clone()).to_string(),
+        message
+    );
+}
+
+#[test]
+fn only_removals_that_check_owner_and_group_take_the_precheck() {
+    let rows = [("akismet/akismet.php", "active")];
+    // Uninstall checks first: pending, then acting once clear.
+    let plan = plan_on(uninstall_req(named(&["akismet"])), site(&rows));
+    assert_eq!(plan.pending_reads.owners, slugs(&["akismet"]));
+    let mut input = site(&rows);
+    input.owners.insert(slug("akismet"), OwnerPrecheck::Clear);
+    let plan = plan_on(uninstall_req(named(&["akismet"])), input);
+    assert_eq!(
+        steps(&plan),
+        [
+            "deactivate akismet",
+            "own-owner akismet",
+            "uninstall akismet"
+        ]
+    );
+    // Reset, deactivate and ownership never check before a removal; a
+    // blocked or skipped item asks nothing either.
+    for request in [
+        reset_req(named(&["akismet"]), false),
+        deactivate_req(named(&["akismet"])),
+        ownership_req(named(&["akismet"]), true),
+        uninstall_req(named(&["absent"])),
+    ] {
+        let plan = plan_on(request.clone(), site(&rows));
+        assert!(plan.pending_reads.owners.is_empty(), "{request:?}");
+    }
+    let mut must_use = site(&[("mu.php", "must-use")]);
+    must_use.regular = Some(regular_list(&[]));
+    let plan = plan_on(uninstall_req(named(&["mu"])), must_use);
+    assert!(plan.pending_reads.owners.is_empty());
 }

@@ -356,6 +356,30 @@ pub struct SiteInput {
     /// ([`PendingReads::subsites`]): the other sites that activated it on
     /// their own are deactivated first (plan §6.11).
     pub subsites: Option<SubsiteActivations>,
+    /// The owner pre-check of each plugin a plan removes after an owner and
+    /// group check ([`PendingReads::owners`], plan §6.5 pass 0): a slug
+    /// here was checked; a [`OwnerPrecheck::Foreign`] one is blocked before
+    /// any step runs.
+    pub owners: BTreeMap<Slug, OwnerPrecheck>,
+}
+
+/// What the read-only owner pre-check before a removal found (plan §6.5
+/// pass 0, §6.8): the owner listing of the plugin's folder, run at plan
+/// time, so a removal that cannot succeed is blocked before its
+/// deactivation (an active plugin is never switched off for a removal
+/// that would then fail `ownership_unfixable`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OwnerPrecheck {
+    /// Nothing known blocks the removal: every entry has the expected
+    /// owner, the server's `find` cannot check owners (busybox; the removal
+    /// is safe without it), or the site's `ownership` is `off`. The check
+    /// before the removal still runs (and repairs a group).
+    Clear,
+    /// Entries of another owner, or a listing that failed (fails closed):
+    /// the `ownership_unfixable` message, with the entries and the gated
+    /// command an administrator can run.
+    Foreign(String),
 }
 
 impl SiteInput {
@@ -376,6 +400,7 @@ impl SiteInput {
             requires: BTreeMap::new(),
             headers: None,
             subsites: None,
+            owners: BTreeMap::new(),
         }
     }
 }
@@ -530,6 +555,11 @@ pub enum BlockReason {
     },
     /// It needs a step this build cannot run yet ([`Unavailable`]).
     Unavailable(Unavailable),
+    /// The owner pre-check found entries of another owner (plan §6.5 pass
+    /// 0, [`OwnerPrecheck::Foreign`]): the removal cannot succeed, so
+    /// nothing of the item runs. The message names the entries and the
+    /// gated command an administrator can run.
+    OwnershipUnfixable(String),
 }
 
 /// A step this build cannot run yet: its item is blocked (`invalid_input`)
@@ -581,6 +611,7 @@ impl BlockReason {
             Self::WpUserMissing => Code::WpUserMissing,
             Self::DependencyCycle { .. } => Code::DependencyCycle,
             Self::Unavailable(_) => Code::InvalidInput,
+            Self::OwnershipUnfixable(_) => Code::OwnershipUnfixable,
         }
     }
 }
@@ -615,6 +646,7 @@ impl std::fmt::Display for BlockReason {
                 )
             }
             Self::Unavailable(what) => what.fmt(f),
+            Self::OwnershipUnfixable(message) => f.write_str(message),
         }
     }
 }
@@ -1117,12 +1149,20 @@ pub struct PendingReads {
     /// `SUBSITE_ACTIVATIONS` ([`SiteInput::subsites`]): a multisite plan
     /// removes a plugin other sites of the network may have activated.
     pub subsites: bool,
+    /// Acting plugins whose removal checks owner and group first
+    /// (uninstall, delete, reinstall) and whose owner pre-check is not in
+    /// [`SiteInput::owners`] ([`OwnerPrecheck`]), in item order.
+    pub owners: Vec<Slug>,
 }
 
 impl PendingReads {
     /// Whether nothing is left to read.
     pub fn is_empty(&self) -> bool {
-        self.requires.is_empty() && !self.regular && !self.headers && !self.subsites
+        self.requires.is_empty()
+            && !self.regular
+            && !self.headers
+            && !self.subsites
+            && self.owners.is_empty()
     }
 }
 
