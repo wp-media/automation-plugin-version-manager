@@ -28,7 +28,7 @@
 //!   refreshed (the directory's mtime). The executor calls
 //!   [`SiteLock::keep`] when each step starts, between a read's `plugin
 //!   list` and `REGULAR_PLUGINS`, before its command and before the
-//!   verifying re-read; at most
+//!   verifying re-read, and before each staging call; at most
 //!   every [`REFRESH_EVERY`] it refreshes the lock (`touch`, only while
 //!   the token is this run's), else it is a no-op. A lock no longer this
 //!   run's, or a refresh that failed, stops the site's remaining items
@@ -70,17 +70,19 @@ pub const STALE_AFTER: Duration = Duration::from_secs(30 * 60);
 /// The least time between two refreshes of a held lock
 /// ([`SiteLock::keep`]). The executor keeps the lock when each step
 /// starts, between an observation's `plugin list` and `REGULAR_PLUGINS`
-/// reads, right before the command and before its verifying re-read, so
-/// the lock's age never exceeds this plus one remote call: one command
-/// (300 s by default, 900 s for an install, P8.2) or one site read with
-/// its retries (3 × 300 s). With the default timeouts the lock stays
-/// under 2 + 15 = 17 minutes, well inside [`STALE_AFTER`]. A lock lost
-/// during a read is caught at the next keep, before any command. A
+/// reads, right before the command and before its verifying re-read, and
+/// staging (P8.2) before its create and before each package's space
+/// check, upload and verification, so no call starts more than this after
+/// the lock's last refresh, and the lock's age never exceeds this plus
+/// the longest single call: a command (300 s by default; an install or an
+/// upload 900 s) or a site read with its retries (3 × 300 s plus 1 s and
+/// 3 s of backoff = 904 s). With the default timeouts that is under
+/// 2 min + 904 s ≈ 17 min, inside [`STALE_AFTER`]. A lock lost during a
+/// read is caught at the next keep, before any command. A
 /// `command_timeout_secs` raised so that one call (retries included)
 /// outlasts 28 minutes can still have the lock broken as stale mid-call;
-/// the next `keep` then stops the site. Staging (P8.2) must keep the
-/// lock between its own calls (upload, then install) too. Refreshing
-/// costs one call at most every 2 minutes.
+/// the next `keep` then stops the site. Refreshing costs one call at most
+/// every 2 minutes.
 pub const REFRESH_EVERY: Duration = Duration::from_secs(2 * 60);
 
 /// How long [`SiteLock::acquire`] waits for a busy lock by default (the

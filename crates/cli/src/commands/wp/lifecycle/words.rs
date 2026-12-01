@@ -440,22 +440,6 @@ pub fn warning(warning: &PlanWarning) -> (&'static str, String) {
             "excluded_not_selected",
             format!("--exclude {slug}: --all does not select it here"),
         ),
-        PlanWarning::RequiresPhp {
-            slug,
-            required,
-            site,
-        } => (
-            "requires_php",
-            format!("{slug} requires PHP {required}; the site runs {site}"),
-        ),
-        PlanWarning::RequiresWordPress {
-            slug,
-            required,
-            site,
-        } => (
-            "requires_wordpress",
-            format!("{slug} requires WordPress {required}; the site runs {site}"),
-        ),
         PlanWarning::MissingDependency { plugin, dependency } => (
             "missing_dependency",
             format!(
@@ -538,6 +522,7 @@ pub fn item_warning(warning: &ItemWarning) -> (&'static str, String) {
         ItemWarning::OwnershipNotChecked => "ownership_not_checked",
         ItemWarning::OwnershipUnsupported => "ownership_unsupported",
         ItemWarning::OpenToOthers { .. } => "open_to_others",
+        ItemWarning::ReplaceUnconfirmed => "replace_unconfirmed",
         // A warning this build does not know (the library grows them).
         _ => "other",
     };

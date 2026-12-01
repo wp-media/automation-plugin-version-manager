@@ -632,82 +632,6 @@ fn an_ownership_check_does_not_mutate_and_a_fix_does() {
 }
 
 #[test]
-fn steps_this_build_cannot_run_are_named() {
-    let a = || slug("a");
-    let own = Action::Own {
-        slug: a(),
-        check: OwnCheck::Full,
-        repair: false,
-    };
-    let install = Action::Install {
-        slug: a(),
-        source: 0,
-        mode: InstallMode::Fresh,
-    };
-    let uninstall = Action::Uninstall { slug: a() };
-    let table: [(Vec<&Action>, Option<Unavailable>); 5] = [
-        (vec![], None),
-        // P6.3: ownership checks run, alone too.
-        (vec![&own], None),
-        (vec![&own, &uninstall], None),
-        (vec![&uninstall, &install, &own], Some(Unavailable::Install)),
-        (vec![&uninstall], None),
-    ];
-    for (actions, want) in table {
-        assert_eq!(Unavailable::of(actions.clone()), want, "{actions:?}");
-    }
-    let reason = BlockReason::Unavailable(Unavailable::Install);
-    assert_eq!(reason.code(), Code::InvalidInput);
-    assert!(reason.to_string().contains("not available"), "{reason}");
-}
-
-#[test]
-fn unavailable_items_are_blocked_without_steps_and_stay_so_when_bound() {
-    let input = site(&[("a/a.php", "active"), ("b/b.php", "inactive")]);
-    // Ownership checks run (P6.3), alone or inside a removal.
-    let check = plan(
-        ownership_req(named(&["a"]), true),
-        PlanOptions::default(),
-        &hints(),
-        std::slice::from_ref(&input),
-    )
-    .unwrap()
-    .block_unavailable();
-    let site_plan = &check.sites()[0];
-    assert_eq!(disposition(site_plan, "a"), &Disposition::Act);
-    assert_eq!(steps(site_plan), ["own-full a"]);
-    let removal = plan(
-        uninstall_req(named(&["a"])),
-        PlanOptions::default(),
-        &hints(),
-        std::slice::from_ref(&input),
-    )
-    .unwrap()
-    .block_unavailable();
-    assert_eq!(disposition(&removal.sites()[0], "a"), &Disposition::Act);
-    assert!(steps(&removal.sites()[0]).contains(&"own-owner a".to_string()));
-    // An install blocks only its own item; the others keep their steps.
-    let zips = Zips::new();
-    let sources = vec![PackageSource::zip(zips.package("c", "", &[]))];
-    let request = install_req(sources, IfInstalled::Reinstall, None);
-    let batch = plan(request, PlanOptions::default(), &hints(), &[input])
-        .unwrap()
-        .block_unavailable();
-    assert_eq!(
-        blocked_code(&batch.sites()[0], "c"),
-        Some(Code::InvalidInput)
-    );
-    assert!(batch.sites()[0].steps.is_empty());
-    // Binding finishes the plans again from the drafts: still blocked.
-    let bound = batch.bind(Vec::new()).unwrap();
-    assert_eq!(
-        blocked_code(&bound.sites()[0], "c"),
-        Some(Code::InvalidInput)
-    );
-    assert!(bound.sites()[0].steps.is_empty());
-}
-
-#[test]
 fn a_no_load_deactivation_warns_when_its_wp_cli_name_is_shared() {
     // `hello.php` and `hello/x.php` are both `hello` to WP-CLI, so
     // `--skip-plugins=hello` skips both.
@@ -1059,7 +983,7 @@ fn an_install_plan_orders_removals_before_installs_before_activations() {
 }
 
 #[test]
-fn package_requirements_above_the_site_are_warnings() {
+fn packages_the_site_cannot_run_are_blocked_whatever_the_policy() {
     let zips = Zips::new();
     let needy = zips.package(
         "needy",
@@ -1073,25 +997,75 @@ fn package_requirements_above_the_site_are_warnings() {
     );
     let sources = vec![PackageSource::zip(needy.clone()), PackageSource::zip(fine)];
     let plan = plan_on(install_req(sources, IfInstalled::Fail, None), site(&[]));
+    let unmet = BlockReason::RequirementsUnmet(vec![
+        Requirement::Php {
+            required: "'9.0'".into(),
+            site: "'8.4.26'".into(),
+        },
+        Requirement::WordPress {
+            required: "'7.0'".into(),
+            site: "'6.9'".into(),
+        },
+    ]);
     assert_eq!(
-        plan.warnings,
-        [
-            PlanWarning::RequiresPhp {
-                slug: slug("needy"),
-                required: "'9.0'".into(),
-                site: "'8.4.26'".into()
-            },
-            PlanWarning::RequiresWordPress {
-                slug: slug("needy"),
-                required: "'7.0'".into(),
-                site: "'6.9'".into()
-            },
-        ]
+        unmet.to_string(),
+        "the package requires PHP '9.0' (the site runs '8.4.26') and WordPress '7.0' (the \
+         site runs '6.9'), so WordPress would refuse it"
     );
-    // A blocked install warns about nothing.
-    let request = install_req(vec![PackageSource::zip(needy)], IfInstalled::Fail, None);
-    let plan = plan_on(request, site(&[("needy/needy.php", "inactive")]));
-    assert!(plan.warnings.is_empty());
+    assert_eq!(unmet.code(), Code::RequirementsUnmet);
+    assert_eq!(disposition(&plan, "needy"), &Disposition::Blocked(unmet));
+    assert_eq!(disposition(&plan, "fine"), &Disposition::Act);
+    // Only the runnable package has steps; nothing is a warning.
+    assert!(
+        steps(&plan).iter().all(|s| !s.contains("needy")),
+        "{:?}",
+        steps(&plan)
+    );
+    assert!(steps(&plan).iter().any(|s| s.contains("fine")));
+    assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+    // A reinstall or replace would lose the installed plugin (and a
+    // reinstall its data) before WordPress refuses: blocked too, none of
+    // its steps planned. An installed plugin that is skipped or refused
+    // stays as it was.
+    let installed = [("needy/needy.php", "active")];
+    for policy in [IfInstalled::Reinstall, IfInstalled::Replace] {
+        let request = install_req(vec![PackageSource::zip(needy.clone())], policy, None);
+        let plan = plan_on(request, site(&installed));
+        assert_eq!(
+            blocked_code(&plan, "needy"),
+            Some(Code::RequirementsUnmet),
+            "{policy:?}"
+        );
+        assert!(plan.steps.is_empty(), "{policy:?}: {:?}", steps(&plan));
+    }
+    let request = install_req(
+        vec![PackageSource::zip(needy.clone())],
+        IfInstalled::Fail,
+        None,
+    );
+    let plan = plan_on(request, site(&installed));
+    assert_eq!(blocked_code(&plan, "needy"), Some(Code::AlreadyInstalled));
+    let request = install_req(vec![PackageSource::zip(needy)], IfInstalled::Skip, None);
+    let plan = plan_on(request, site(&installed));
+    assert!(matches!(
+        disposition(&plan, "needy"),
+        Disposition::Skipped(_)
+    ));
+}
+
+#[test]
+fn a_requirement_exactly_met_is_not_blocked() {
+    let zips = Zips::new();
+    let exact = zips.package(
+        "exact",
+        " * Requires PHP: 8.4.26\n * Requires at least: 6.9\n",
+        &[],
+    );
+    let plan = plan_on(
+        install_req(vec![PackageSource::zip(exact)], IfInstalled::Fail, None),
+        site(&[]),
+    );
+    assert_eq!(disposition(&plan, "exact"), &Disposition::Act);
 }
 
 #[test]
@@ -1951,7 +1925,7 @@ fn a_build_source_binds_only_to_its_declared_slug_and_variant() {
 }
 
 #[test]
-fn binding_orders_activations_and_warns_by_the_built_headers() {
+fn binding_orders_activations_and_blocks_by_the_built_headers() {
     let zips = Zips::new();
     let request = install_req(
         vec![build("child"), build("parent")],
@@ -1970,25 +1944,37 @@ fn binding_orders_activations_and_warns_by_the_built_headers() {
         activations(&unbound.sites()[0]),
         ["activate child", "activate parent"]
     );
-    let child = zips.package(
-        "child",
-        " * Requires Plugins: parent\n * Requires PHP: 99\n",
-        &[],
-    );
+    let child = zips.package("child", " * Requires Plugins: parent\n", &[]);
     let parent = zips.package("parent", "", &[]);
-    let bound = unbound.bind(vec![parent, child]).unwrap();
+    let bound = unbound.clone().bind(vec![parent.clone(), child]).unwrap();
     assert_eq!(
         activations(&bound.sites()[0]),
         ["activate parent", "activate child"]
     );
-    assert_eq!(
-        bound.sites()[0].warnings,
-        [PlanWarning::RequiresPhp {
-            slug: slug("child"),
-            required: "'99'".into(),
-            site: "'8.4.26'".into()
-        }]
+    assert!(bound.sites()[0].warnings.is_empty());
+    // A build the site cannot run is blocked at bind, its steps dropped;
+    // the other item still acts.
+    let needy = zips.package(
+        "child",
+        " * Requires Plugins: parent\n * Requires PHP: 99\n",
+        &[],
     );
+    let bound = unbound.bind(vec![parent, needy]).unwrap();
+    let site = &bound.sites()[0];
+    assert_eq!(
+        disposition(site, "child"),
+        &Disposition::Blocked(BlockReason::RequirementsUnmet(vec![Requirement::Php {
+            required: "'99'".into(),
+            site: "'8.4.26'".into(),
+        }]))
+    );
+    assert_eq!(disposition(site, "parent"), &Disposition::Act);
+    assert!(
+        steps(site).iter().all(|s| !s.contains("child")),
+        "{:?}",
+        steps(site)
+    );
+    assert!(site.warnings.is_empty(), "{:?}", site.warnings);
 }
 
 #[test]

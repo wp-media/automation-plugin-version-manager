@@ -553,46 +553,46 @@ pub enum BlockReason {
         /// Every plugin left without an activation order, in item order.
         members: Vec<Slug>,
     },
-    /// It needs a step this build cannot run yet ([`Unavailable`]).
-    Unavailable(Unavailable),
     /// The owner pre-check found entries of another owner (plan §6.5 pass
     /// 0, [`OwnerPrecheck::Foreign`]): the removal cannot succeed, so
     /// nothing of the item runs. The message names the entries and the
     /// gated command an administrator can run.
     OwnershipUnfixable(String),
+    /// The package's `Requires PHP` / `Requires at least` is above the
+    /// site's (plan §6.7): WordPress refuses to install it, and a
+    /// reinstall would remove the plugin and its data first.
+    RequirementsUnmet(Vec<Requirement>),
 }
 
-/// A step this build cannot run yet: its item is blocked (`invalid_input`)
-/// when [`SiteManager::plan`](crate::SiteManager::plan) plans it, so a dry
-/// run shows it, and again before anything runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A package requirement the site does not meet (WordPress's own checks,
+/// plan §6.7).
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum Unavailable {
-    /// Installing a package (arrives with P8.2).
-    Install,
+pub enum Requirement {
+    /// `Requires PHP` is above the site's PHP.
+    Php {
+        /// The package's `Requires PHP`, quoted and escaped.
+        required: String,
+        /// The site's PHP, quoted and escaped.
+        site: String,
+    },
+    /// `Requires at least` is above the site's WordPress.
+    WordPress {
+        /// The package's `Requires at least`, quoted and escaped.
+        required: String,
+        /// The site's WordPress, quoted and escaped.
+        site: String,
+    },
 }
 
-impl Unavailable {
-    /// What an item whose steps run `actions` needs that this build cannot
-    /// run: any install.
-    ///
-    /// # Arguments
-    ///
-    /// * `actions` - The item's steps' actions
-    pub(crate) fn of<'a>(actions: impl IntoIterator<Item = &'a Action>) -> Option<Self> {
-        actions
-            .into_iter()
-            .any(|action| matches!(action, Action::Install { .. }))
-            .then_some(Self::Install)
-    }
-}
-
-impl std::fmt::Display for Unavailable {
-    /// What is not available, in words.
+impl std::fmt::Display for Requirement {
+    /// `PHP '9.0' (the site runs '8.4.26')`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Install => "installing packages is not available in this build yet (P8.2)",
-        })
+        let (what, required, site) = match self {
+            Self::Php { required, site } => ("PHP", required, site),
+            Self::WordPress { required, site } => ("WordPress", required, site),
+        };
+        write!(f, "{what} {required} (the site runs {site})")
     }
 }
 
@@ -610,8 +610,8 @@ impl BlockReason {
             Self::NetworkOnSingleSite => Code::InvalidInput,
             Self::WpUserMissing => Code::WpUserMissing,
             Self::DependencyCycle { .. } => Code::DependencyCycle,
-            Self::Unavailable(_) => Code::InvalidInput,
             Self::OwnershipUnfixable(_) => Code::OwnershipUnfixable,
+            Self::RequirementsUnmet(_) => Code::RequirementsUnmet,
         }
     }
 }
@@ -645,8 +645,15 @@ impl std::fmt::Display for BlockReason {
                     join(members)
                 )
             }
-            Self::Unavailable(what) => what.fmt(f),
             Self::OwnershipUnfixable(message) => f.write_str(message),
+            Self::RequirementsUnmet(requirements) => {
+                let each: Vec<String> = requirements.iter().map(ToString::to_string).collect();
+                write!(
+                    f,
+                    "the package requires {}, so WordPress would refuse it",
+                    each.join(" and ")
+                )
+            }
         }
     }
 }
@@ -763,24 +770,6 @@ pub enum PlanWarning {
     ExcludedNotSelected {
         /// The slug.
         slug: Slug,
-    },
-    /// A package requires a newer PHP than the site's.
-    RequiresPhp {
-        /// The plugin.
-        slug: Slug,
-        /// Its `Requires PHP`, quoted and escaped.
-        required: String,
-        /// The site's PHP, quoted and escaped.
-        site: String,
-    },
-    /// A package requires a newer WordPress than the site's.
-    RequiresWordPress {
-        /// The plugin.
-        slug: Slug,
-        /// Its `Requires at least`, quoted and escaped.
-        required: String,
-        /// The site's WordPress, quoted and escaped.
-        site: String,
     },
     /// A plugin the plan activates requires one that is neither active nor
     /// activated in this batch (WordPress may refuse the activation).
