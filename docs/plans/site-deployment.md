@@ -1942,11 +1942,10 @@ Tracks: **lib** = `apvm-sites`/core, **cli**, **napi**.
 - **Tests:** clap trailing args; confirmation for may-write; exit-code passthrough; E2E `option get siteurl`, `plugin is-active` exit codes, `eval` with a backslash/newline payload.
 - **Depends:** P9.1, P7.1 · **Parallel:** P9.3
 
-#### P9.3 — napi: `runWp`, `classifyWp`
-- **Goal:** passthrough from Node.
-- **Changes:** `sites.rs`, types, tests.
-- **Tests:** `classifyWp` table parity with the library (incl. `--exec`/`--require` refused); may-write without `allowWrites` → `ConfirmationRequired`; refused → `InvalidArg`; hermetic run with verbatim tricky arguments.
-- **Depends:** P9.1, P5.4 · **Parallel:** P9.2
+#### P9.3 — napi: `runWp`, `classifyWp` ✅ (implemented 2026-12-01)
+- **Done:** `SiteManager.classifyWp(args)` (static, sync: `{classification, needsConfirmation, refusal: {message, index}|null}`); `runWp(targets, args, {allowWrites?, timeoutSecs?, lockWaitSecs?}, onEvent?)` resolving with `apvm wp run --json`'s shape in camelCase (`sites[].{exit, stdout, stderr, truncated, elapsedMs, wpUser, error, warnings}`, `warnings` `{kind, message}`). Refused input → `InvalidArg`, may-write without `allowWrites` → `ConfirmationRequired`, both before any connection or run log. `sites_run.rs`, `sites_run_report.rs`; vitest `sites-run.test.ts` (classifier parity, refusals with no ssh call, hermetic verbatim run, exit codes, warnings, `lockWaitSecs`, `process.exit()` kill).
+- **Deviations:** option names `timeoutSecs`/`lockWaitSecs` (seconds, like `commandTimeoutSecs`); `lockWaitSecs` (0–86400, the CLI's bound) builds a per-call library manager (lock wait is a `SessionOptions` setting). A lone UTF-16 surrogate in `args` is refused (`InvalidArg`), not turned into U+FFFD.
+- **On merging P7.5:** `__tests__/sites-lab.ts` and the `runStrictNode` timeout are P7.5's verbatim; replace this phase's `JsNote` and `lock_kind` (`sites_run_report.rs`) with P7.5's `JsNote` and `apvm_sites::ops::words::site_warning`.
 
 ### P10 — Multisite
 

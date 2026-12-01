@@ -1,6 +1,7 @@
-//! `SiteManager` — read-only work on the inventory's WordPress sites from
-//! Node.js (plan §11, P5.4): the probe, the plugin list, status queries and
-//! the `isInstalled` / `isActive` answers.
+//! `SiteManager` — work on the inventory's WordPress sites from Node.js
+//! (plan §11): the probe, the plugin list, status queries and the
+//! `isInstalled` / `isActive` answers (P5.4); WP-CLI passthrough
+//! (`runWp`, `classifyWp`: P9.3, [`crate::sites_run`]).
 //!
 //! A thin adapter over [`apvm_sites::SiteManager`], which owns every rule
 //! (targets, SSH, the probe, retries, variants, the status table), so the
@@ -21,6 +22,7 @@
 //! |---|---|
 //! | `InvalidArg` | a bad argument (wrong type, unknown key, refused slug, unknown project, variant or target id, bad expectations) |
 //! | `Undetermined` | `isInstalled()` / `isActive()`: the site could not be checked (unreachable, probe failed, the plugin cannot be told); never answered as `false` |
+//! | `ConfirmationRequired` | `runWp()`: a `may-write` command without `allowWrites: true` |
 //!
 //! `SiteManager.create()` and `apvm.sites()` are synchronous and throw:
 //! `InvalidArg`, or the inventory's codes (`InventoryInvalid`,
@@ -68,6 +70,11 @@ use crate::sites_query::{
     slugs_of,
 };
 use crate::sites_report::{JsListReport, JsProbeReport, JsStatusReport, LogOutcome, path_text};
+use crate::sites_run::{
+    CLASSIFY_WP, CONFIRMATION_REQUIRED, JsWpClassification, RUN_WP, RunOptions, classification,
+    read_args, read_run_options, request, unconfirmed,
+};
+use crate::sites_run_report::JsRunReport;
 use crate::teardown::{self, Cancelled};
 
 /// Keys of `SiteManager.create()`'s options.
@@ -147,6 +154,9 @@ struct Context {
     hints: Arc<PluginHints>,
     /// Where run logs go, if anywhere.
     log_dir: Option<PathBuf>,
+    /// How the manager reaches sites (a call with its own lock wait gets
+    /// a manager of its own from it).
+    session: SessionOptions,
 }
 
 #[napi]
@@ -350,6 +360,96 @@ impl SiteManager {
         });
         self.answer(env, input, "is-active")
     }
+
+    /// What a WP-CLI command may do, as `runWp()` sees it (plan §6.12):
+    /// `read-only`, `may-write` (needs `allowWrites`) or `refused` (with
+    /// why). Pure: reaches nothing.
+    ///
+    /// # Throws
+    ///
+    /// `InvalidArg` when `args` is not a plain array of strings (or an
+    /// item holds a lone surrogate). A refused command is a result, not a
+    /// throw.
+    #[napi(ts_args_type = "args: string[]")]
+    pub fn classify_wp(env: &Env, args: Option<Unknown<'_>>) -> napi::Result<JsWpClassification> {
+        let args = read_args(args, CLASSIFY_WP).or_invalid_arg(env)?;
+        Ok(classification(&args))
+    }
+
+    /// Run one WP-CLI command on each targeted site (as `apvm wp run`):
+    /// the arguments verbatim (no shell), as the site's identity and
+    /// WordPress user, under the site lock. Each site's `exit`, `stdout`
+    /// and `stderr` are WP-CLI's; a site apvm could not run it on has
+    /// `exit` 255 and an `error`. Never retried.
+    ///
+    /// # Throws
+    ///
+    /// (Rejects, before any site is reached or a run log started)
+    /// `InvalidArg` for bad targets, arguments or options, or a refused
+    /// command (`classifyWp()` says why); `ConfirmationRequired` for a
+    /// `may-write` command without `allowWrites: true`.
+    #[napi(
+        ts_args_type = "targets: JsTargets, args: string[], options?: JsRunWpOptions | undefined | null, onEvent?: (err: Error | null, event: JsSiteEvent) => void",
+        ts_return_type = "Promise<JsRunReport>"
+    )]
+    pub fn run_wp<'env>(
+        &self,
+        env: &'env Env,
+        targets: Option<Unknown<'_>>,
+        args: Option<Unknown<'_>>,
+        options: Option<Unknown<'_>>,
+        on_event: Option<Unknown<'_>>,
+    ) -> napi::Result<PromiseRaw<'env, JsRunReport>> {
+        let input = read_targets(targets, RUN_WP).and_then(|targets| {
+            Ok((
+                targets,
+                read_args(args, RUN_WP)?,
+                read_run_options(options)?,
+                read_on_event(on_event, RUN_WP)?,
+            ))
+        });
+        let context = self.context.clone();
+        spawn(
+            env,
+            input.map(|(targets, args, options, on_event)| async move {
+                let run = request(&args, &options).map_err(sites)?;
+                check_targets(&context.manager, &targets)?;
+                if let Some(message) = unconfirmed(&run, options.allow_writes) {
+                    return Err(Rejection::Coded {
+                        code: CONFIRMATION_REQUIRED.to_string(),
+                        message,
+                    });
+                }
+                let manager = context.manager_for(&options);
+                let log = Run::start(context.log_dir.as_deref(), "run", on_event);
+                let report = manager
+                    .run_wp(&targets, run, &log.reporter())
+                    .await
+                    .map_err(sites)?;
+                Ok(JsRunReport::new(&report, &args, log.finish()))
+            }),
+        )
+    }
+}
+
+impl Context {
+    /// The manager a `runWp()` call uses: the shared one, or one waiting
+    /// `lockWaitSecs` for a busy site lock (same inventory, hints and SSH
+    /// options; clones share their connection limits).
+    ///
+    /// # Arguments
+    ///
+    /// * `options` - The call's options
+    fn manager_for(&self, options: &RunOptions) -> Arc<apvm_sites::SiteManager> {
+        let Some(wait) = options.lock_wait else {
+            return Arc::clone(&self.manager);
+        };
+        Arc::new(apvm_sites::SiteManager::new(
+            self.manager.inventory().clone(),
+            (*self.hints).clone(),
+            self.session.clone().with_lock_wait(wait),
+        ))
+    }
 }
 
 impl SiteManager {
@@ -379,12 +479,13 @@ impl SiteManager {
             None => SshOptions::new(),
         };
         let session = SessionOptions::new(ssh).with_jobs(options.jobs);
-        let inner = apvm_sites::SiteManager::new(options.inventory, hints.clone(), session);
+        let inner = apvm_sites::SiteManager::new(options.inventory, hints.clone(), session.clone());
         Ok(Self {
             context: Context {
                 manager: Arc::new(inner),
                 hints: Arc::new(hints),
                 log_dir: options.log_dir,
+                session,
             },
         })
     }
@@ -1051,6 +1152,27 @@ mod tests {
         };
         assert_eq!((code.as_str(), message.as_str()), ("InvalidArg", "nope"));
         assert_eq!(Rejection::from(Cancelled), Rejection::Cancelled);
+    }
+
+    #[test]
+    fn run_wp_shares_the_manager_unless_it_has_its_own_lock_wait() {
+        let session = SessionOptions::new(SshOptions::new());
+        let hints = PluginHints::new(Vec::new()).unwrap();
+        let shared = apvm_sites::SiteManager::new(Inventory::new(), hints.clone(), session.clone());
+        let context = Context {
+            manager: Arc::new(shared),
+            hints: Arc::new(hints),
+            log_dir: None,
+            session,
+        };
+        let default = context.manager_for(&RunOptions::default());
+        assert!(Arc::ptr_eq(&default, &context.manager));
+        let own = context.manager_for(&RunOptions {
+            lock_wait: Some(Duration::ZERO),
+            ..RunOptions::default()
+        });
+        assert!(!Arc::ptr_eq(&own, &context.manager));
+        assert_eq!(own.inventory(), context.manager.inventory());
     }
 
     #[test]
