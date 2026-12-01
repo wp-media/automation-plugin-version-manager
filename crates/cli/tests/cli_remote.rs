@@ -1751,3 +1751,240 @@ fn wp_activate_and_deactivate_refuse_bad_input_before_connecting() {
     assert_eq!(lab.wp_calls(), Vec::<String>::new(), "no site was reached");
     assert_eq!(lab.wp_plugins(), "akismet active\n");
 }
+
+// ── wp ownership, wp status --ownership, site unlock (P7.4) ──────────────
+
+impl Lab {
+    /// The mode bits of `name` in the lab.
+    fn mode(&self, name: &str) -> u32 {
+        fs::metadata(self.path(name))
+            .expect("stat")
+            .permissions()
+            .mode()
+            & 0o7777
+    }
+}
+
+#[test]
+fn wp_ownership_reports_missing_bits_and_fix_adds_them_as_the_identity() {
+    let Some(lab) = Lab::new() else { return };
+    lab.lifecycle_site("akismet active\n");
+    let folder = "site/wp-content/plugins/akismet";
+    // The plugins dir is 0755: every directory needs g+rx, every file g+r.
+    let out = lab.run(&["wp", "ownership", "-s", "lab", "akismet"]);
+    assert_exit(&out, 0);
+    assert!(
+        stdout(&out).contains(&format!(
+            "✓ lab  akismet  done  ownership matches (uid {}, gid {}, directories g+rx, files \
+             g+r)\n",
+            id("-u"),
+            id("-g")
+        )),
+        "{}",
+        stdout(&out)
+    );
+    // A directory without g+rx: reported, not repaired, with the command
+    // an administrator can run and its precaution.
+    set_mode(&lab.path(folder), 0o705);
+    let out = lab.run(&["wp", "ownership", "-s", "lab", "akismet"]);
+    assert_exit(&out, 1);
+    let text = stdout(&out);
+    let path = lab.text(folder);
+    for line in [
+        format!(
+            "✗ lab  akismet  failed  ownership_unfixable: the ownership of '{path}' does not \
+             match: 1 directories without g+rx: {path}\n"
+        ),
+        format!("      found: 1 directories without g+rx: {path}\n"),
+        "      not repaired: check only (no --fix, or the site's ownership policy is check)\n"
+            .into(),
+        format!("      run as root: find '{path}' -type d -exec chmod g+rx {{}} +\n"),
+        "      precaution: apvm never runs this as root; review it, then run it as root only \
+         while no process of another account can write there: stop PHP-FPM or the web server, \
+         cron/WP-Cron, and FTP/SFTP sessions of the site's users\n"
+            .into(),
+    ] {
+        assert!(text.contains(&line), "{line}\n---\n{text}");
+    }
+    assert_eq!(lab.mode(folder), 0o705, "a check changes nothing");
+    // --dry-run plans the repair and sends nothing.
+    let out = lab.run(&[
+        "wp",
+        "ownership",
+        "-s",
+        "lab",
+        "akismet",
+        "--fix",
+        "--dry-run",
+    ]);
+    assert_exit(&out, 0);
+    assert!(
+        stdout(&out).contains("repair ownership"),
+        "{}",
+        stdout(&out)
+    );
+    assert_eq!(lab.mode(folder), 0o705);
+    // --fix: chmod as the identity (the login user here), re-checked.
+    let out = lab.run(&["wp", "ownership", "-s", "lab", "akismet", "--fix", "--json"]);
+    assert_exit(&out, 0);
+    let doc = json(&out);
+    let item = &doc["sites"][0]["items"][0];
+    assert_eq!(item["outcome"], "done", "{doc}");
+    let ownership = &item["ownership"];
+    assert_eq!(ownership["repair_allowed"], true, "{doc}");
+    assert_eq!(ownership["repairs"][0]["rung"], "chmod", "{doc}");
+    assert_eq!(ownership["repairs"][0]["exit_code"], 0, "{doc}");
+    assert_eq!(ownership["findings"]["dirs"]["count"], 0, "{doc}");
+    assert_eq!(ownership["commands"], serde_json::json!([]), "{doc}");
+    assert_eq!(lab.mode(folder) & 0o050, 0o050);
+    assert!(!lab.lock_dir().exists(), "the lock is released");
+}
+
+#[test]
+fn wp_status_ownership_is_met_not_met_or_cannot_tell() {
+    let Some(lab) = Lab::new() else { return };
+    lab.lifecycle_site("akismet active\nhello inactive\n");
+    let out = lab.run(&[
+        "wp",
+        "status",
+        "-s",
+        "lab",
+        "akismet",
+        "hello",
+        "--ownership",
+    ]);
+    assert_exit(&out, 0);
+    let text = stdout(&out);
+    assert!(text.contains("CHECK"), "{text}");
+    assert!(
+        text.contains("\n2 met, 0 not met, 0 undetermined."),
+        "{text}"
+    );
+    // A file without g+r: not met (exit 1), the administrator command
+    // listed after the table with its precaution; the folder is unchanged.
+    let file = "site/wp-content/plugins/hello/hello.php";
+    set_mode(&lab.path(file), 0o604);
+    let out = lab.run(&[
+        "wp",
+        "status",
+        "-s",
+        "lab",
+        "akismet",
+        "hello",
+        "--ownership",
+    ]);
+    assert_exit(&out, 1);
+    let text = stdout(&out);
+    let folder = lab.text("site/wp-content/plugins/hello");
+    assert!(
+        text.contains(&format!(
+            "✗ ownership: 1 files without g+r: {}",
+            lab.text(file)
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "lab hello: run as root: find '{folder}' -type f -exec chmod g+r {{}} +\n"
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains("precaution: apvm never runs this as root"),
+        "{text}"
+    );
+    assert_eq!(lab.mode(file), 0o604, "status never repairs");
+    let out = lab.run(&[
+        "wp",
+        "status",
+        "-s",
+        "lab",
+        "hello",
+        "--ownership",
+        "--json",
+    ]);
+    assert_exit(&out, 1);
+    let doc = json(&out);
+    let row = &doc["rows"][0];
+    assert_eq!(row["check"], "not_met", "{doc}");
+    assert_eq!(row["ownership"]["findings"]["files"]["count"], 1, "{doc}");
+    assert_eq!(row["ownership"]["repairs"], serde_json::json!([]), "{doc}");
+    // A site whose ownership policy is off is not checked: undetermined
+    // (exit 3), nothing sent.
+    let off = lab.inventory_text().replace(
+        r#""command_timeout_secs": 60"#,
+        r#""command_timeout_secs": 60, "ownership": "off""#,
+    );
+    fs::write(lab.sandbox.inventory_file(), off).expect("inventory");
+    let out = lab.run(&["wp", "status", "-s", "lab", "hello", "--ownership"]);
+    assert_exit(&out, 3);
+    assert!(
+        stdout(&out).contains("? ownership not checked: the site's ownership policy is off"),
+        "{}",
+        stdout(&out)
+    );
+    // --expect absent with --ownership is refused before connecting.
+    let out = lab.run(&[
+        "wp",
+        "status",
+        "-s",
+        "lab",
+        "hello",
+        "--ownership",
+        "--expect",
+        "absent",
+    ]);
+    assert_exit(&out, 2);
+    assert!(
+        stderr(&out).contains("--expect: an absent plugin has no files whose ownership to check"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn site_unlock_shows_the_holder_and_removes_only_that_lock() {
+    let Some(lab) = Lab::new() else { return };
+    lab.lifecycle_site("akismet active\n");
+    // Nothing to unlock: exit 0, nothing asked.
+    let out = lab.run(&["site", "unlock", "lab"]);
+    assert_exit(&out, 0);
+    assert_eq!(stdout(&out), "Site 'lab' has no lock: nothing to remove.\n");
+    let lock = lab.lock_dir();
+    fs::create_dir(&lock).expect("lock");
+    fs::write(
+        lock.join("holder"),
+        "token=0123456789abcdef0123456789abcdef\nby=qa@laptop\npid=42\noperation=activate\n",
+    )
+    .expect("holder");
+    // No terminal and no -y: shown, refused, kept.
+    let out = lab.run(&["site", "unlock", "lab"]);
+    assert_exit(&out, 1);
+    assert!(
+        stdout(&out).starts_with("Site 'lab' is locked: held by 'qa@laptop' (uid "),
+        "{}",
+        stdout(&out)
+    );
+    assert!(
+        stdout(&out).contains("pid 42, 'activate'"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(stderr(&out).contains("pass -y (--yes)"), "{}", stderr(&out));
+    assert!(lock.join("holder").exists());
+    // -y: removed, nothing else in the temporary directory touched.
+    fs::write(lab.path("tmp/keep"), "").expect("keep");
+    let out = lab.run(&["site", "unlock", "lab", "-y"]);
+    assert_exit(&out, 0);
+    assert!(
+        stdout(&out).ends_with("Removed the lock of site 'lab'.\n"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(!lock.exists());
+    assert!(lab.path("tmp/keep").exists());
+    // An unknown site is refused before connecting.
+    let out = lab.run(&["site", "unlock", "ghost", "-y"]);
+    assert_exit(&out, 1);
+    assert!(stderr(&out).contains("'ghost'"), "{}", stderr(&out));
+}

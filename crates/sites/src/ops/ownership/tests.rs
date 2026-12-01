@@ -611,6 +611,8 @@ fn unfixable_messages_name_entries_commands_and_the_precaution() {
         commands: admin_commands(&found_now, &expected, &akismet),
         findings: found_now,
         repairs: Vec::new(),
+        repair_allowed: true,
+        mirror_root: false,
     };
     let path = "'/var/www/a b/wp-content/plugins/akismet'";
     assert_eq!(
@@ -946,4 +948,46 @@ mod hermetic {
         assert_eq!(listing.count, 0);
         assert!(listing.error.is_some(), "{listing:?}");
     }
+}
+
+#[test]
+fn a_new_report_is_empty_and_lists_each_mismatch_in_order() {
+    let expected = Expected::new(OwnerIds { uid: 33, gid: 34 }, 0o2775);
+    assert_eq!(
+        expected,
+        Expected {
+            owner: OwnerIds { uid: 33, gid: 34 },
+            dir_bits: 0o2070,
+            file_bits: 0o060,
+        }
+    );
+    assert_eq!(
+        (expected.dir_mode(), expected.file_mode()),
+        (Some("g+rwxs"), Some("g+rw"))
+    );
+    let none = Expected::new(OwnerIds { uid: 0, gid: 0 }, 0o700);
+    assert_eq!((none.dir_mode(), none.file_mode()), (None, None));
+    let mut report = OwnershipReport::new("/p/a\u{1b}", expected);
+    assert!(report.findings.is_clean() && report.repairs.is_empty());
+    assert!(report.commands.is_empty() && !report.repair_allowed && !report.mirror_root);
+    assert!(report.mismatches().is_empty());
+    report.findings = findings(1, 2, Some(3));
+    report.findings.files = Some(found(1));
+    report.findings.open = Some(found(5));
+    assert_eq!(
+        report.mismatches(),
+        [
+            "1 entries not owned by uid 33: e0",
+            "2 entries not in gid 34: e0, e1",
+            "3 directories without g+rwxs: e0, e1, e2",
+            "1 files without g+rw: e0",
+        ]
+    );
+    assert!(
+        report
+            .summary()
+            .starts_with(r"the ownership of '/p/a\u{1b}' does not match: 1 entries"),
+        "{}",
+        report.summary()
+    );
 }

@@ -8,6 +8,8 @@
 //! - [`status`]: `apvm wp status`, `is-installed`, `is-active`, read-only
 //!   assertions (exit 0 met, 1 not met, 2 refused, 3 undetermined).
 //! - [`activate`], [`deactivate`]: `apvm wp activate | deactivate`.
+//! - [`ownership`]: `apvm wp ownership [--fix]`, and how ownership reports
+//!   read everywhere.
 //! - [`lifecycle`]: what the commands that change sites share: plan,
 //!   confirmation, apply, plan and result renderers, `--json`.
 //!
@@ -20,6 +22,7 @@ pub mod args;
 pub mod deactivate;
 pub mod lifecycle;
 pub mod list;
+pub mod ownership;
 pub mod render;
 pub mod status;
 
@@ -60,6 +63,9 @@ enum WpAction {
     /// Deactivate plugins, each verified (--no-load for one that breaks
     /// WordPress)
     Deactivate(deactivate::DeactivateArgs),
+    /// Check plugin files' owner, group and group bits (--fix repairs as
+    /// the site's identity, never as root)
+    Ownership(ownership::OwnershipArgs),
 }
 
 impl WpArgs {
@@ -72,7 +78,8 @@ impl WpArgs {
             WpAction::List(_)
             | WpAction::Status(_)
             | WpAction::Activate(_)
-            | WpAction::Deactivate(_) => false,
+            | WpAction::Deactivate(_)
+            | WpAction::Ownership(_) => false,
         }
     }
 
@@ -95,6 +102,7 @@ impl WpArgs {
             WpAction::IsActive(args) => args.execute(context, control_dir).await,
             WpAction::Activate(args) => args.execute(context, control_dir).await,
             WpAction::Deactivate(args) => args.execute(context, control_dir).await,
+            WpAction::Ownership(args) => args.execute(context, control_dir).await,
         }
     }
 }

@@ -323,6 +323,61 @@ async fn the_real_lock_is_taken_released_waited_for_and_broken_when_stale() {
     assert_eq!(std::fs::read_dir(tmp(&lab)).unwrap().count(), 0);
 }
 
+#[tokio::test]
+async fn site_unlock_removes_only_the_lock_it_showed_through_the_real_script() {
+    use crate::ops::lock::Removal;
+    let Some(lab) = lab("akismet active\n") else {
+        return;
+    };
+    let dir = tmp(&lab).to_str().unwrap().to_string();
+    let manager = SiteManager::new(
+        lab.inventory(|site| site.remote_tmp_dir = Some(dir)),
+        hints(),
+        SessionOptions::new(lab.ssh_options()),
+    );
+    let site = "lab";
+    let lock = lock_dir(&lab);
+    let holder = |token: &str, by: &str| {
+        std::fs::write(lock.join("holder"), format!("token={token}\nby={by}\n")).unwrap();
+    };
+    assert_eq!(
+        manager.lock_holder(site, &NullReporter).await.unwrap(),
+        None
+    );
+    std::fs::create_dir(&lock).unwrap();
+    holder("0123456789abcdef0123456789abcdef", "x@y");
+    let shown = manager
+        .lock_holder(site, &NullReporter)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(shown.by.as_deref(), Some("x@y"));
+    // Another run took the site meanwhile: its lock is left alone.
+    holder("fedcba9876543210fedcba9876543210", "z@w");
+    let removal = manager.unlock(site, &shown, &NullReporter).await.unwrap();
+    assert!(
+        matches!(&removal, Removal::Changed(Some(now)) if now.by.as_deref() == Some("z@w")),
+        "{removal:?}"
+    );
+    assert!(lock.join("holder").exists());
+    // The lock shown now is removed, and only once.
+    let shown = manager
+        .lock_holder(site, &NullReporter)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        manager.unlock(site, &shown, &NullReporter).await.unwrap(),
+        Removal::Removed
+    );
+    assert!(!lock.exists());
+    assert_eq!(
+        manager.unlock(site, &shown, &NullReporter).await.unwrap(),
+        Removal::Absent
+    );
+    assert_eq!(std::fs::read_dir(tmp(&lab)).unwrap().count(), 0);
+}
+
 /// `apvm wp ownership` of `slug` (`fix`: `--fix`).
 ///
 /// # Arguments

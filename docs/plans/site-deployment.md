@@ -763,7 +763,7 @@ Every command below is a thin front end over an `apvm-sites` API (§8.1); §11 l
 | Command | Arguments | Notes |
 |---|---|---|
 | `wp list` | `TARGETS [<SLUG>… \| --project <NAME>] [--status active\|active-network\|inactive\|must-use\|dropin] [--json] [-j <N>]` | Every plugin per site, variants annotated |
-| `wp status` | `TARGETS PLUGINS [--expect installed\|absent\|active\|active-network\|inactive] [--version <VERSION>] [--variant <VARIANT>] [--ownership] [--json] [-j <N>]` | One row per site × requested plugin, absent ones included. With `--expect`/`--version`/`--variant` it is an assertion (§5.5, §6.15). `--ownership` lands with P7.4 |
+| `wp status` | `TARGETS PLUGINS [--expect installed\|absent\|active\|active-network\|inactive] [--version <VERSION>] [--variant <VARIANT>] [--ownership] [--json] [-j <N>]` | One row per site × requested plugin, absent ones included. With `--expect`/`--version`/`--variant`/`--ownership` it is an assertion (§5.5, §6.15) |
 | `wp is-installed` | `TARGETS <SLUG>… [--quiet] [--json]` | = `status --expect installed` |
 | `wp is-active` | `TARGETS <SLUG>… [--network] [--quiet] [--json]` | = `status --expect active` (`active-network` with `--network`) |
 
@@ -780,7 +780,7 @@ Every command below is a thin front end over an `apvm-sites` API (§8.1); §11 l
 | `wp ownership` | `TARGETS PLUGINS [--fix] RUN` | Check owner/group/group bits; `--fix` repairs (§6.8) |
 | `wp run` | `TARGETS [--timeout <SECS>] [-y] [--json] [-j <N>] [--lock-wait <SECS>] -- <WP-CLI ARGS>…` | Any WP-CLI command, safely (§6.12) |
 
-Confirmation is asked for `uninstall`, `reset`, `delete`, `install` with `replace`/`reinstall`, any variant switch, `ownership --fix` that needs root, and `wp run` commands that are not read-only.
+Confirmation is asked for `uninstall`, `reset`, `delete`, `install` with `replace`/`reinstall`, any variant switch, and `wp run` commands that are not read-only (`ownership --fix` never asks: apvm never repairs as root, §6.8).
 
 ### 5.4 Existing commands touched
 
@@ -1867,10 +1867,10 @@ Tracks: **lib** = `apvm-sites`/core, **cli**, **napi**.
 - **Rev 15 note:** `wp plugin uninstall --skip-delete` deletes the plugin's translation files (`languages/plugins/<slug>-*.{po,mo,l10n.php,json}`) before its `--skip-delete` branch (verified, WP-CLI 2.12.0). So `reset` changes files (`CommandKind::changes_files`): it is blocked under `DISALLOW_FILE_MODS` like the other file changes, and its confirmation says the translations go.
 - **Depends:** P7.2, P6.3 · **Parallel:** P7.4, P7.5, P8.1, P8.5
 
-#### P7.4 — cli: `apvm wp ownership` + `apvm site unlock`
-- **Goal:** check/repair existing installs on demand; clear a stuck lock.
-- **Changes:** `commands/wp/ownership.rs`; `site unlock` in `commands/site.rs`; `wp status --ownership` (§5.3, §6.15: the ownership check on each installed row, P6.3's check; `Expectations` gains it); `SKILL.md`.
-- **Tests:** hermetic report; E2E `--fix` on `ftpsite` (no root) and `single` (`mirror` reports with the administrator commands; `mirror-root` acts as `mirror`, said in the output); `--dry-run`; `site unlock` shows the holder, asks, removes; nothing to unlock → exit 0; `wp status --ownership`: owned met, foreign owner not met (exit 1), check not possible undetermined (exit 3), text + `--json`.
+#### P7.4 — cli: `apvm wp ownership` + `apvm site unlock` ✅ (implemented 2026-11-30)
+- **Result:** `commands/wp/ownership.rs` (`OwnershipArgs`: TARGETS, PLUGINS, `--fix`, RUN → `Job` → `execute_or_refuse`; no confirmation reason: repairs never run as root) + `ownership/render.rs` (shared by every lifecycle verb and `status`: lines `repaired:`/`repair failed:`, `found:`, `not repaired:`, `advice:` (busybox), `run as root:` per command, `precaution:`, `note:` (mirror-root); `--json` object `{entry, expected: {uid, gid, dir_bits, file_bits}, findings: {owner, group, dirs, files, open}, repairs, repair_allowed, mirror_root, commands, precaution}`); `lifecycle/text.rs` (`ownership_unfixable` row shows `OwnershipReport::summary`, the lines below it; a clean check with no step reads `ownership matches (uid, gid, directories …, files …)`), `json.rs` (item `ownership?`). `wp status --ownership` (lib: `Expectations::ownership` (an assertion; `--expect absent` with it refused), `StatusRow::ownership: Option<RowOwnership>` (`Checked(Box<OwnershipReport>)` / `NotChecked(why)`), `Check::with_ownership`: entries found → not met (`Mismatch::Ownership`), errors/busybox/policy `off`/must-use/unreadable → undetermined (`Unknown::Ownership`); `status_site` runs P6.3's full check per installed regular row, report only, `Retries::READS`; CLI: text lists `<site> <plugin>: run as root: …` after the table + one `precaution:`, JSON row `ownership?`). `site unlock` (`commands/site/unlock.rs`: `SiteLocks` trait (`ManagerLocks` = `SiteManager::{lock_holder, unlock}`, `Remote::site_locks`), shows the holder, `confirm_change`, removes by token; `Changed`/`NotOurs` → `site_locked` exit 1). Lib (additive): `pub PRECAUTION`, `Expected::{new, dir_mode, file_mode}`, `OwnershipReport::{new, mismatches, summary, repair_allowed, mirror_root}`, `Repair::new`. CI step "CLI ownership/unlock E2E".
+  - **Deviations:** `--json` `ownership` is left out (not `null`) when absent, so existing schema-1 consumers see no change; `apvm-lock-brk.*` leftovers are not listed (optional per P6.4).
+- **Tests:** lib (`Check::with_ownership` matrix, busybox, absent/assertion rules, `status_site` checks folder/single-file rows and never repairs, policy off sends nothing, unreadable check; report constructors/mismatches; hermetic real lock script: a replaced lock is `Changed`, the shown one removed once); CLI unit (args, render lines/JSON, result text/JSON, status text/JSON, no confirmation for `--fix`, unlock flow over a fake: shown/asked/removed, `-y`, none, declined, no terminal, replaced/foreign, unknown site, failed read); hermetic CLI (`cli_remote.rs`: report → `--dry-run` → `--fix` chmod as the login identity; status met / not met with commands / policy off exit 3 / absent refusal; unlock refused without `-y`, removed with it); E2E `cli_ownership_e2e.rs` (4, every test checks sudo's log: root only `stat`): FTP tree reported then repaired (`ftpuser:www-data` 2775/664), foreign owner on `single` with/without `--fix` + `mirror-root` note, status met/not met/off, unlock shown/refused/removed and a root-owned entry kept.
 - **Depends:** P7.1, P6.3, P6.4 · **Parallel:** P7.3, P7.5
 
 #### P7.5 — napi: lifecycle + ownership ops
