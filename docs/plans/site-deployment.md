@@ -1994,7 +1994,7 @@ Tracks: **lib** = `apvm-sites`/core, **cli**, **napi**.
 - **When:** right after `feat/site-deployment` is merged into `develop`, as a one-file PR to `develop`. Until then, once a PR to `develop` is open, every push runs CI twice (`push` + `pull_request`); that is expected.
 - **Changes:** `.github/workflows/ci.yml`: drop the `feat/site-deployment` entry and its comment from `on.push.branches` (back to `branches: [develop]`); delete `site-deployment-handoff.md` and this plan's link to it; mark P12 done here.
 - **Tests:** none (workflow config only).
-- **Done when:** `grep -n 'feat/site-deployment' .github/workflows/ci.yml` finds nothing, and the next CI run on `develop` passes.
+- **Done when:** `grep -n 'feat/site-deployment' .github/workflows/ci.yml` finds nothing, the next CI run on `develop` passes, `test ! -e docs/plans/site-deployment-handoff.md`, and `grep -c site-deployment-handoff docs/plans/site-deployment.md` prints 0.
 - **Depends:** P11 (branch merged) · **Parallel:** —
 
 ### P13 — QA mirror: a Docker copy of the shared QA site
