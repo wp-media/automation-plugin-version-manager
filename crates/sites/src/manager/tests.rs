@@ -105,6 +105,10 @@ async fn an_unreachable_site_fails_its_preflight_and_the_others_are_planned() {
     assert_eq!(batch.failed().len(), 1);
     assert_eq!(batch.failed()[0].site, "two");
     assert_eq!(batch.failed()[0].error.code, Code::Timeout);
+    // The plan names the WordPress user its probe found, for planned sites
+    // only.
+    assert!(matches!(batch.wp_user("one"), Some(PlanUser::User(user)) if user.id.get() == 1));
+    assert_eq!(batch.wp_user("two"), None);
     // The plan read akismet's `Requires Plugins` before it was complete.
     assert_eq!(one.ops(), ["list", "requires akismet"]);
     // Applying it reports the failed site too: not ok.
@@ -252,6 +256,13 @@ async fn apply_reports_every_site_and_a_failed_probe_blocks_its_items() {
     assert!(!report.files_changed());
     assert_eq!(item(by_id("one"), "akismet").outcome, Outcome::Done);
     assert_eq!(one.status("akismet"), "active");
+    // The user that acted, from the apply-time probe: also on a site whose
+    // items stopped there (drift); none where the probe failed.
+    let acted = |id: &str| by_id(id).wp_user.as_ref().map(|user| user.id.get());
+    assert_eq!(
+        (acted("one"), acted("two"), acted("three")),
+        (Some(1), None, Some(1))
+    );
 }
 
 #[tokio::test]
@@ -274,39 +285,35 @@ async fn sites_without_steps_are_not_contacted_at_apply() {
     assert_eq!(result(&report.sites[0], "akismet"), (Outcome::NoOp, None));
     assert!(report.ok());
     assert_eq!(one.ops(), before, "no command at apply");
+    assert_eq!(report.sites[0].wp_user, None, "not probed at apply");
 }
 
 #[tokio::test]
-async fn a_dry_run_shows_what_this_build_cannot_run_as_blocked() {
-    let one = Arc::new(FakeSite::new(&[("akismet", "active")], probes(1)));
-    let sites = manager(&[("one", &one)]);
-    let check = OperationRequest::Ownership {
+async fn a_lone_ownership_check_is_planned_and_run_as_the_site_policy_says() {
+    // P6.3: `apvm wp ownership` is no longer blocked as unavailable.
+    let check = || OperationRequest::Ownership {
         plugins: named(&["akismet"]),
         fix: false,
     };
+    let one = Arc::new(FakeSite::new(&[("akismet", "active")], probes(1)));
+    let sites = manager(&[("one", &one)]);
     let batch = sites
-        .plan(check, PlanOptions::default(), &all(), &NullReporter)
+        .plan(check(), PlanOptions::default(), &all(), &NullReporter)
         .await
         .unwrap();
     let site = &batch.sites()[0];
     assert_eq!(
         site.items[0].disposition,
-        crate::ops::model::Disposition::Blocked(crate::ops::model::BlockReason::Unavailable(
-            crate::ops::model::Unavailable::OwnershipCheck
-        ))
+        crate::ops::model::Disposition::Act
     );
-    assert!(site.steps.is_empty());
-    // Applying it contacts nobody and reports it blocked: not ok.
-    let before = one.ops();
+    assert_eq!(site.steps.len(), 1);
+    one.with(|state| state.probes.extend(probes(1)));
     let report = sites
         .apply(batch.bind(Vec::new()).unwrap(), &NullReporter)
         .await;
-    assert_eq!(
-        result(&report.sites[0], "akismet"),
-        (Outcome::Blocked, Some(Code::InvalidInput))
-    );
-    assert!(!report.ok());
-    assert_eq!(one.ops(), before);
+    assert_eq!(result(&report.sites[0], "akismet"), (Outcome::Done, None));
+    assert!(report.ok());
+    assert_eq!(one.ops().last().map(String::as_str), Some("own check"));
 }
 
 /// Every event of a run.

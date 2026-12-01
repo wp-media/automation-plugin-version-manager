@@ -355,7 +355,7 @@ fn wp_user_text(summary: &SiteSummary) -> String {
 /// # Arguments
 ///
 /// * `user` - The user
-fn resolved_wp_user_text(user: &WpUserSummary) -> String {
+pub(crate) fn resolved_wp_user_text(user: &WpUserSummary) -> String {
     let source = if user.source == WpUserSource::Configured.as_str() {
         "wp_user"
     } else {

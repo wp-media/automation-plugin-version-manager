@@ -35,7 +35,7 @@ use crate::status::{warn_line, yellow};
 pub mod field_table;
 mod removal;
 
-pub use removal::{Removal, remove_confirmed};
+pub use removal::{ABORTED, Removal, remove_confirmed};
 
 /// Version of every `--json` document (`"schema": 1`, plan §5.1).
 pub const JSON_SCHEMA: u32 = 1;
@@ -113,6 +113,20 @@ pub enum Failure {
         /// `--quiet`: nothing is printed, not even this message.
         quiet: bool,
     },
+    /// A lifecycle run (`apvm wp activate`, …) or its dry run in which some
+    /// item is not done (blocked, failed, unknown) or some site failed:
+    /// its report, `--json` included, is already printed with every item's
+    /// outcome, so only this summary goes to stderr (exit 1, plan §5.5).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "made by the lifecycle commands (P7.2–P7.4)")
+    )]
+    NotDone {
+        /// How many items or sites were not done.
+        message: String,
+        /// The first such item's or site's stable code.
+        code: &'static str,
+    },
     /// A status query refused before reaching any site (unknown site or
     /// group, unreadable inventory, invalid input): exits 2, so exit 1
     /// means only "definitively not met" (plan §5.5). Otherwise the inner
@@ -132,6 +146,7 @@ impl Failure {
             Self::Json(_) => INTERNAL_ERROR,
             Self::TestFailed { code, .. }
             | Self::SitesFailed { code, .. }
+            | Self::NotDone { code, .. }
             | Self::Unmet { code, .. } => code,
         }
     }
@@ -158,7 +173,10 @@ impl Failure {
             Self::Refused(inner) => inner.reported(),
             other => matches!(
                 other,
-                Self::TestFailed { .. } | Self::SitesFailed { .. } | Self::Unmet { .. }
+                Self::TestFailed { .. }
+                    | Self::SitesFailed { .. }
+                    | Self::NotDone { .. }
+                    | Self::Unmet { .. }
             ),
         }
     }
@@ -218,6 +236,7 @@ impl std::fmt::Display for Failure {
             | Self::Changed(message)
             | Self::TestFailed { message, .. }
             | Self::SitesFailed { message, .. }
+            | Self::NotDone { message, .. }
             | Self::Unmet { message, .. } => f.write_str(message),
             Self::Prompt(error) => write!(f, "cannot ask for confirmation: {error}"),
             Self::Json(error) => write!(f, "cannot write the JSON output: {error}"),
