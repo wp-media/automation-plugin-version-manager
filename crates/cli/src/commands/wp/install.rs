@@ -216,7 +216,7 @@ fn show_packages(packages: &[PluginPackage], json: bool, console: &mut Console<'
 /// What the packages add to the run: their warnings for `--json`
 /// (`package_symlinks`, `package_several_plugin_files`,
 /// `package_ambiguous_variant`, with the file) and one run log line per
-/// package (`package <n>: --zip <file> slug <slug> variant <variant>
+/// package (`package <n>: --zip '<file>' slug <slug> variant <variant>
 /// version <version> size <bytes> sha256 <hex>`).
 ///
 /// # Arguments
@@ -230,7 +230,7 @@ fn run_notes(packages: &[PluginPackage]) -> RunNotes {
             format!(
                 "package {}: --zip {} slug {} variant {} version {} size {} sha256 {}",
                 index + 1,
-                file_text(package),
+                quoted_file(package),
                 printable(package.slug()),
                 variant_text(package),
                 version_text(package),
@@ -311,6 +311,17 @@ fn version_text(package: &PluginPackage) -> String {
 /// * `package` - The inspected zip
 fn file_text(package: &PluginPackage) -> String {
     printable(&package.path().display().to_string())
+}
+
+/// The zip's path as given, escaped and in single quotes (as apvm-sites
+/// quotes local paths), so a run-log line's fields stay unambiguous when
+/// the path holds spaces or words such as ` slug x`.
+///
+/// # Arguments
+///
+/// * `package` - The inspected zip
+fn quoted_file(package: &PluginPackage) -> String {
+    format!("'{}'", file_text(package))
 }
 
 /// A package warning, as shown (escaped).

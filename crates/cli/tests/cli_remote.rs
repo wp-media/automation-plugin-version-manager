@@ -2394,7 +2394,7 @@ fn wp_install_reads_the_installed_variant_and_notes_its_replacement() {
     let log = fs::read_to_string(last).expect("log");
     assert!(
         log.contains(&format!(
-            "package 1: --zip {several} slug gamma variant — version 1.0 size "
+            "package 1: --zip '{several}' slug gamma variant — version 1.0 size "
         )),
         "{log}"
     );
