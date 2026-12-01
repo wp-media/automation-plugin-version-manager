@@ -20,6 +20,9 @@ const PATH_ENV: &str = "APVM_SITES_IO_TEST_PATH";
 const PREFIX_ENV: &str = "APVM_SITES_IO_TEST_PREFIX";
 /// Updates each child makes.
 const UPDATES_PER_CHILD: usize = 10;
+/// How often a child retries an update that found the lock busy for the
+/// whole `LOCK_WAIT` (see [`update_patiently`]).
+const LOCKED_RETRIES: usize = 5;
 /// Marks the line a child prints for the parent.
 const REPORT: &str = "env_override=";
 
@@ -92,14 +95,30 @@ fn child_updates() {
     let path = PathBuf::from(std::env::var_os(PATH_ENV).expect("the path"));
     let prefix = std::env::var(PREFIX_ENV).expect("the prefix");
     for i in 0..UPDATES_PER_CHILD {
-        io::update(&path, |inventory| {
-            // Widen the read-modify-write window, so unlocked updates
-            // would overwrite each other.
-            std::thread::sleep(std::time::Duration::from_millis(3));
-            inventory.add_server(Server::new(format!("{prefix}-{i}"), "203.0.113.10"))
-        })
-        .expect("update");
+        update_patiently(&path, &format!("{prefix}-{i}"));
     }
+}
+
+/// Add server `id` with one `update`, retried while it fails with
+/// [`Code::InventoryLocked`] at most [`LOCKED_RETRIES`] times. The lock is
+/// polled, not queued: on a loaded machine the other children can retake
+/// it for the whole `LOCK_WAIT`, which is liveness, not what this test
+/// checks (that no update is lost). Any other error fails at once.
+fn update_patiently(path: &Path, id: &str) {
+    for _ in 0..LOCKED_RETRIES {
+        match io::update(path, |inventory| add_slowly(inventory, id)) {
+            Err(error) if error.code() == Code::InventoryLocked => {}
+            result => return result.expect("update"),
+        }
+    }
+    io::update(path, |inventory| add_slowly(inventory, id)).expect("update");
+}
+
+/// Add server `id`, after widening the read-modify-write window so that
+/// unlocked updates would overwrite each other.
+fn add_slowly(inventory: &mut Inventory, id: &str) -> apvm_sites::Result<()> {
+    std::thread::sleep(std::time::Duration::from_millis(3));
+    inventory.add_server(Server::new(id, "203.0.113.10"))
 }
 
 #[test]

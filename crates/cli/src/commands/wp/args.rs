@@ -15,6 +15,7 @@
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
+use apvm_sites::ops::lock::MAX_LOCK_WAIT_SECS;
 use apvm_sites::ops::model::{PlanOptions, PluginSelection};
 use apvm_sites::ops::runner::{self, MAX_JOBS};
 use apvm_sites::wp::Slug;
@@ -171,11 +172,6 @@ impl FileModArgs {
     }
 }
 
-/// The longest `--lock-wait`: a day. A lock nobody refreshes is broken
-/// after 30 minutes (plan §6.13); a longer wait only serves a run that
-/// keeps its lock refreshed, and a bound keeps a typo from waiting forever.
-pub const MAX_LOCK_WAIT_SECS: u64 = 86_400;
-
 /// Read `--lock-wait`: whole seconds from 0 (one try) to
 /// [`MAX_LOCK_WAIT_SECS`].
 ///
@@ -189,7 +185,7 @@ pub const MAX_LOCK_WAIT_SECS: u64 = 86_400;
 pub fn lock_wait_parser(text: &str) -> Result<Duration, String> {
     text.parse::<u64>()
         .ok()
-        .filter(|secs| *secs <= MAX_LOCK_WAIT_SECS)
+        .filter(|secs| *secs <= u64::from(MAX_LOCK_WAIT_SECS))
         .map(Duration::from_secs)
         .ok_or_else(|| format!("must be a whole number of seconds from 0 to {MAX_LOCK_WAIT_SECS}"))
 }
@@ -394,9 +390,9 @@ mod tests {
         assert_eq!(lock_wait_parser("90").unwrap(), Duration::from_secs(90));
         assert_eq!(
             lock_wait_parser(&MAX_LOCK_WAIT_SECS.to_string()).unwrap(),
-            Duration::from_secs(MAX_LOCK_WAIT_SECS)
+            Duration::from_secs(MAX_LOCK_WAIT_SECS.into())
         );
-        let too_long = (MAX_LOCK_WAIT_SECS + 1).to_string();
+        let too_long = (u64::from(MAX_LOCK_WAIT_SECS) + 1).to_string();
         for bad in [
             "-1",
             "1.5",

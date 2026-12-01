@@ -18,9 +18,6 @@ use napi_derive::napi;
 use crate::sites_input::{Fields, present};
 use crate::sites_query::read_selection;
 
-/// The longest `lockWaitSecs` (a day), as the CLI's `--lock-wait`.
-pub const MAX_LOCK_WAIT_SECS: u32 = 86_400;
-
 /// A lifecycle method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verb {
@@ -234,7 +231,7 @@ struct Flags {
 ///
 /// A message for a missing or bad selection, a non-record, an unknown key
 /// (another method's included), a wrong type, `lockWaitSecs` not a whole
-/// number from 0 to [`MAX_LOCK_WAIT_SECS`], or `keepSiblings` without
+/// number from 0 to [`MAX_LOCK_WAIT_SECS`](apvm_sites::ops::lock::MAX_LOCK_WAIT_SECS), or `keepSiblings` without
 /// `activate` on `reset()`.
 pub fn read_operation(
     verb: Verb,
@@ -266,9 +263,7 @@ fn read_flags(verb: Verb, options: Option<Unknown<'_>>) -> Result<Flags, String>
         allow_file_mods: flag("allowFileMods")?,
         fix: flag("fix")?,
         dry_run: flag("dryRun")?,
-        lock_wait: fields
-            .integer("lockWaitSecs", MAX_LOCK_WAIT_SECS)?
-            .map(|secs| Duration::from_secs(u64::from(secs))),
+        lock_wait: fields.lock_wait()?,
     })
 }
 

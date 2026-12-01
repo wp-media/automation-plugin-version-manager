@@ -241,6 +241,14 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
         ['en', true, 1],
         ['down', false, 3],
       ]);
+    },
+    RETRY_TEST_TIMEOUT_MS,
+  );
+
+  it(
+    'status() only tells for a plain query, and an unknown variant is undetermined',
+    async () => {
+      const sites = manager();
       // A plain query only tells: no check for told rows; an unknown variant is undetermined.
       const plain = await sites.status({ sites: ['unknown'] }, { project: 'backwpup' });
       expect(plain.verdict).toBe('met');
@@ -256,14 +264,30 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
   );
 
   it(
-    'isInstalled() and isActive() answer true or false, and reject Undetermined when they cannot tell',
+    'isActive() answers true or false',
     async () => {
       const sites = manager();
       expect(await sites.isActive('lab', 'akismet')).toBe(true);
       expect(await sites.isActive('lab', 'hello')).toBe(false);
       expect(await sites.isActive('lab', 'akismet', { network: true })).toBe(false);
+    },
+    RETRY_TEST_TIMEOUT_MS,
+  );
+
+  it(
+    'isInstalled() answers true or false',
+    async () => {
+      const sites = manager();
       expect(await sites.isInstalled('lab', 'hello')).toBe(true);
       expect(await sites.isInstalled('lab', 'nope')).toBe(false);
+    },
+    RETRY_TEST_TIMEOUT_MS,
+  );
+
+  it(
+    'isActive() rejects Undetermined when it cannot tell',
+    async () => {
+      const sites = manager();
       const down = await rejection(sites.isActive('down', 'akismet'));
       expect(down.code).toBe('Undetermined');
       expect(down.message).toMatch(/^cannot tell: site 'down' could not be checked \(ssh_unreachable\)/);
