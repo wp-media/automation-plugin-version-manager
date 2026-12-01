@@ -534,7 +534,7 @@ identity (see the probe under `apvm site`). Full reference:
 [status queries](references/sites.md#apvm-wp-status--is-installed--is-active--assertions),
 [activate / deactivate](references/sites.md#apvm-wp-activate--deactivate--change-plugins),
 [uninstall / reset / delete](references/sites.md#apvm-wp-uninstall--reset--delete--remove-plugins),
-[install --zip](references/sites.md#apvm-wp-install---zip--install-plugin-zips),
+[install](references/sites.md#apvm-wp-install--install-plugin-zips-and-apvm-builds),
 [ownership](references/sites.md#apvm-wp-ownership--owner-group-and-group-bits),
 [run](references/sites.md#apvm-wp-run--any-wp-cli-command).
 
@@ -544,7 +544,7 @@ identity (see the probe under `apvm site`). Full reference:
 | `status` | `TARGETS (<SLUG>… \| --project <NAME> \| --all [--exclude <SLUG>,…]) [--expect installed\|absent\|active\|active-network\|inactive] [--version <VERSION>] [--variant <VARIANT>] [--ownership] [--json] [-j\|--jobs <N>]` — read-only: one row per site × plugin, **absent ones included**; with `--expect`/`--version`/`--variant`/`--ownership` an assertion |
 | `is-installed` | `TARGETS <SLUG>… [--quiet] [--json]` — `status --expect installed` |
 | `is-active` | `TARGETS <SLUG>… [--network] [--quiet] [--json]` — `status --expect active` (`active-network` with `--network`) |
-| `install` | `TARGETS --zip <FILE>… [--if-installed fail\|skip\|replace\|reinstall \| --force] [--activate [--network] [--keep-siblings]] [--no-health-check] [--allow-file-mods] RUN` — zips inspected locally, staged and verified, installed, owned like the plugins dir [→ activated + boot check] |
+| `install` | `TARGETS SOURCES [--if-installed fail\|skip\|replace\|reinstall \| --force] [--activate [--network] [--keep-siblings]] [--no-health-check] [--allow-file-mods] RUN`; SOURCES (at least one) = `[<PLUGIN> <GIT_REF> [--variants <V>,…] [-v\|--ver <VERSION>] [--no-cache]] [--zip <FILE>]…` — zips inspected locally, a build built once confirmed; staged and verified, installed, owned like the plugins dir [→ activated + boot check] |
 | `activate` | `TARGETS PLUGINS [--network] [--keep-siblings] [--no-health-check] RUN` — each plugin activated in its own WP-CLI process, verified, then a boot check |
 | `deactivate` | `TARGETS PLUGINS [--no-load] RUN` — each verified; `--network` derived from the site |
 | `uninstall` | `TARGETS PLUGINS [--allow-file-mods] RUN` — deactivate, then data + files (asks first) |
@@ -690,6 +690,23 @@ identity (see the probe under `apvm site`). Full reference:
   5.7.6 → pro-en 5.7.7`; actions/results name versions (`install 1.2.0`,
   `replaced 1.0 → 2.0 · active`). An upload is hashed as it streams: a
   zip changed since its inspection is `package_invalid`.
+- **Install a build** (`<PLUGIN> <GIT_REF>`, as `apvm build`; with or
+  without zips): `--variants` required for a plugin with several
+  (`invalid_input` otherwise; `pro-de,pro-en` → `variant_conflict`),
+  checked before any site; a `--zip` of a slug the build installs too is
+  `variant_conflict` before any site; a `<PLUGIN>` ending in `.zip` hints
+  `--zip`. Shown as `Source   backwpup pro-en · PR #123 (built after
+  confirmation; …)`; built (cache-aware, `apvm build`'s summary, stderr
+  with `--json`) only after the confirmation and only if a site runs a
+  step — never with `--dry-run`; only then are the config, token and
+  cache touched. Failed build: `build_failed`, nothing changed (missing
+  branch/tag/commit, unknown release, unreadable config:
+  `invalid_input`). A bare `N`/`#N` shows as `PR #N or branch N`. Ctrl-C
+  ends apvm at once; a temp dir it leaves is swept by a later build after
+  a day. Binding that adds a reason asks again
+  (`confirmation_required` without a terminal, unless `-y`). A run that
+  fails before its report ends its log with `failed: <code>: <message>`
+  and prints `Log: <path>` on stderr.
 - **Output:** the plan (`SITE  PLUGIN  NOW  ACTIONS`, `note:`/`warn:`),
   then `Results` (`✓ shop  backwpup-pro  done  backwpup switched off ·
   activated · boots`; failures with `stopped at:` command, exit, stderr),
@@ -758,6 +775,7 @@ apvm wp deactivate --all-sites --project backwpup --dry-run --json
 apvm wp uninstall -g qa backwpup-pro -y         # deactivate, then data + files
 apvm wp reset -s shop backwpup --activate -y    # fresh data, active again
 apvm wp delete -s shop --all --exclude akismet --dry-run
+apvm wp install -g qa backwpup 123 --variants pro-en --activate   # build, then install
 apvm wp install -g qa --zip child.zip --zip parent.zip --activate   # parent first
 apvm wp install -s shop --zip backwpup-pro.zip --force -y           # replace files
 apvm wp ownership -g qa --project backwpup      # report only
@@ -896,6 +914,7 @@ Required for private repos and PR builds. Recommended for public repos
 | `⚠ the artifact cache at <dir> is unavailable: …` (during `build`) | The cache dir cannot be used (permissions, a file in the path, someone else's data, a newer apvm's DB). The build still succeeds, uncached. Fix or re-point the cache dir (see the next rows). |
 | `… refusing to use <dir> as an artifact store: it is not an apvm cache, yet already contains '<entry>' …` | The cache dir holds other data: anything at all when a cache would be created there, or store-shaped dirs without apvm's `.apvm.lock` file (whatever `apvm.db` holds). Nothing was changed. Point the cache at a new or empty directory (source: `APVM_CACHE_DIR` if set, else config `cache-dir`, else `~/.apvm/cache`). |
 | `Error: IO error: cannot access cache directory '<path>': …` / `… is a symbolic link to a missing target` | `<path>` is the effective cache dir (as above). One of its components is a regular file, a parent can't be traversed, or the dir is a dangling symlink. Fix or re-point it — note `apvm config get cache-dir` shows the config/default only, not `APVM_CACHE_DIR`. On Windows such a path may just print "Cache is empty". |
+| `Error: Git error: Failed to fetch PR #N: …` / `… Failed to check commit '<ref>': …` (`build`, `wp install`, a bare reference) | GitHub failed without confirming the PR or commit is absent (network, token, rate limit, outage); retry or fix the token. A confirmed miss reads `Could not resolve '<ref>' …` (`invalid_input` in `wp install`). |
 | `Error: Cache error: cannot list store directory <dir>: …`      | The cache dir exists but can't be read (permissions). apvm refuses rather than mistake it for an empty cache. Fix its permissions. |
 | `✗ ssh_host_key_unknown: the server's host key is not known: …` (`server test`/`site test`/`add`) | ssh does not know the server's host key. Check its fingerprint with the server's administrator, then rerun with `--trust-new-host-key`. A ProxyCommand's own ssh is not reached by that flag. |
 | `✗ ssh_host_key_changed: …` | The server's key differs from the known one (or is revoked): possibly an attack. Once the new key is confirmed, run the printed `ssh-keygen -R '<name>'` and rerun with `--trust-new-host-key`; never remove a revoked key. |

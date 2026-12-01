@@ -12,7 +12,7 @@ use crate::error::{Error, Result};
 use crate::git::{
     BuildWorkspace, RefResolver, RefSource, RemoteGit, Repository, ResolvedRef, expand_commit,
 };
-use crate::github::client::download_asset_owned;
+use crate::github::client::{download_asset_owned, pr_fetch_error};
 use crate::github::{GitHubClient, ReleaseAsset};
 use crate::projects::{Project, ProjectRegistry};
 use apvm_config::Config;
@@ -1485,7 +1485,8 @@ impl<'a> BuildCommand<'a> {
                 if is_explicit {
                     // Explicit `pr:123` — the user specifically requested this PR,
                     // so a failure is a hard error. No clone should happen.
-                    Err(Error::Git(format!("Failed to fetch PR #{pr_number}: {e}")))
+                    // A 404 is `RefNotFound` (the user's to fix).
+                    Err(pr_fetch_error(pr_number, &e))
                 } else {
                     // Bare digits (auto-detect) — PR not found is not fatal,
                     // the resolver will try branch/tag/commit after cloning.
@@ -2284,6 +2285,35 @@ mod tests {
         assert_eq!(output.result.artifacts[0].origin, ArtifactOrigin::Cache);
         assert_eq!(output.result.version, "1.0.0");
         assert!(out.path().join("plugin.zip").is_file());
+    }
+
+    /// The early `pr:N` lookup: a PR GitHub does not have (404) is
+    /// `RefNotFound`, any other failure `Git`, both worded as before; a
+    /// bare number that fails is left to the resolver (`Ok(None)`).
+    #[tokio::test]
+    async fn early_pr_lookup_types_a_missing_pr() {
+        let registry = ProjectRegistry::new();
+        let config = Config::new(TempDir::new().unwrap().path().to_path_buf());
+        for (status, missing) in [(404, true), (500, false)] {
+            let github = crate::github::fake::client_answering(status);
+            let cmd = BuildCommand::new(&github, &registry, &config, None);
+            let err = cmd
+                .try_early_resolve_github_ref("pr:7", "o", "r", false, &NullReporter)
+                .await
+                .unwrap_err();
+            assert_eq!(matches!(err, Error::RefNotFound(_)), missing, "{err:?}");
+            assert!(matches!(err, Error::RefNotFound(_) | Error::Git(_)));
+            assert!(
+                err.to_string()
+                    .starts_with("Git error: Failed to fetch PR #7: GitHub API error: "),
+                "{err}"
+            );
+            let bare = cmd
+                .try_early_resolve_github_ref("7", "o", "r", false, &NullReporter)
+                .await
+                .unwrap();
+            assert!(bare.is_none());
+        }
     }
 
     /// The warnings `warn_if_uncached` emits for a command over `store`
