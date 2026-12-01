@@ -1,13 +1,13 @@
 //! One ownership step on a site (plan §6.8): the check, then the ladder's
 //! rungs ([`next_rung`]), each followed by a re-check, until clean or none
-//! applies. Checks and the root rung's preconditions are reads (tried
-//! again on transport failures); repairs are never retried, and one whose
-//! call did not end may still be running ([`OwnEnd::InFlight`]).
+//! applies. Checks are reads (tried again on transport failures); repairs
+//! are never retried, and one whose call did not end may still be running
+//! ([`OwnEnd::InFlight`]).
 
 use super::script::{self, ListKind};
 use super::{
     Allowed, Expected, Findings, LadderFacts, OwnershipReport, Repair, Rung, admin_commands,
-    next_rung, root_plan,
+    next_rung,
 };
 use crate::error::Code;
 use crate::ops::events::SiteCommands;
@@ -25,9 +25,8 @@ pub(crate) struct OwnRequest<'a> {
     pub(crate) slug: &'a Slug,
     /// Its folder or file.
     pub(crate) entry: PluginEntry,
-    /// Whether it is a single-file plugin.
-    pub(crate) single_file: bool,
-    /// Owner, group and bits (`true`), or owner and group only.
+    /// Owner, group and bits (`true`), or owner and group only (`false`:
+    /// the check before a removal).
     pub(crate) full: bool,
     /// What the policy allows.
     pub(crate) allowed: Allowed,
@@ -38,6 +37,10 @@ pub(crate) struct OwnRequest<'a> {
 pub(crate) enum OwnEnd {
     /// Nothing mismatches (after the repairs it lists).
     Clean(OwnershipReport),
+    /// The check before a removal could not run: the server's `find` has
+    /// no `-uid`/`-gid`. Nothing was repaired; the removal may go on (it
+    /// does not need the check to be safe).
+    Unsupported(OwnershipReport),
     /// Still mismatched after every rung that applied.
     Unfixable(OwnershipReport),
     /// A check could not be read; nothing else ran after it.
@@ -62,7 +65,7 @@ pub(crate) enum OwnEnd {
 enum Repaired {
     /// Commands were sent and ended: re-check.
     Sent,
-    /// Nothing was sent (the root rung's preconditions refused).
+    /// Nothing was sent (the rung had no command).
     NotRun,
     /// A call did not end: the command may still run.
     Lost(String, SiteError),
@@ -112,8 +115,6 @@ impl<'a, 't> Ownership<'a, 't> {
             expected,
             findings: Findings::default(),
             repairs: Vec::new(),
-            root_refused: None,
-            root_skipped: Vec::new(),
             commands: Vec::new(),
         };
         let mut ran = Vec::new();
@@ -124,15 +125,15 @@ impl<'a, 't> Ownership<'a, 't> {
                     Ok(findings) => report.findings = findings,
                     Err(error) => return OwnEnd::Unread { report, error },
                 }
+                if !request.full && report.findings.unsupported() {
+                    return OwnEnd::Unsupported(report);
+                }
             }
             let Some(rung) = next_rung(&report.findings, request.allowed, &ran, facts) else {
                 break;
             };
             ran.push(rung);
-            recheck = match self
-                .repair(rung, request, &expected, facts, &mut report)
-                .await
-            {
+            recheck = match self.repair(rung, request, &expected, &mut report).await {
                 Repaired::Sent => true,
                 Repaired::NotRun => false,
                 Repaired::Lost(command, error) => {
@@ -191,14 +192,12 @@ impl<'a, 't> Ownership<'a, 't> {
     /// * `rung` - The rung
     /// * `request` - The step
     /// * `expected` - The expected ownership
-    /// * `facts` - Root access
     /// * `report` - The step's report
     async fn repair(
         &self,
         rung: Rung,
         request: &OwnRequest<'_>,
         expected: &Expected,
-        facts: LadderFacts,
         report: &mut OwnershipReport,
     ) -> Repaired {
         let identity = self.session.identity();
@@ -210,64 +209,8 @@ impl<'a, 't> Ownership<'a, 't> {
                 expected,
                 report.findings.bits_kinds(),
             ),
-            Rung::Root => match self.root_commands(request, expected, facts, report).await {
-                Some(statements) => statements,
-                None => return Repaired::NotRun,
-            },
         };
         self.send(rung, statements, report).await
-    }
-
-    /// The root rung's `chown`s, decided right after re-reading their
-    /// preconditions; `None` (the reason in `report`) when it must not run.
-    ///
-    /// # Arguments
-    ///
-    /// * `request` - The step
-    /// * `expected` - The expected ownership
-    /// * `facts` - Root access
-    /// * `report` - The step's report
-    async fn root_commands(
-        &self,
-        request: &OwnRequest<'_>,
-        expected: &Expected,
-        facts: LadderFacts,
-        report: &mut OwnershipReport,
-    ) -> Option<Vec<Statement>> {
-        let access = facts.root?;
-        let probe = self.session.probe();
-        let statements = script::root_preconditions(
-            access,
-            self.session.identity(),
-            &request.entry,
-            expected.owner.uid,
-        );
-        let label = format!("root repair checks of '{}'", request.slug);
-        let decided = match self.read(&label, statements).await {
-            Ok(outputs) => root_plan(
-                &outputs,
-                &request.entry,
-                request.single_file,
-                expected.owner,
-                probe.host.login.user.id,
-            ),
-            Err(error) => Err(format!("its checks could not be read: {}", error.message)),
-        };
-        match decided {
-            Ok(plan) => {
-                report.root_skipped = plan.skipped;
-                Some(
-                    plan.commands
-                        .iter()
-                        .map(|command| command.statement(access))
-                        .collect(),
-                )
-            }
-            Err(reason) => {
-                report.root_refused = Some(reason);
-                None
-            }
-        }
     }
 
     /// Send repair `statements` once (never retried) and record each.

@@ -398,7 +398,11 @@ apvm site test shop [-s <ID>]… [-g <ID>]… [--server <ID>]… [--all-sites] [
 The site flags are `--url`, `--wp-cli "<CMD>"` (split at whitespace: one
 program, or a PHP interpreter with `-n`/`-q` and the WP-CLI script),
 `--run-as auto|login|<USER>`, `--owner auto|<USER>[:<GROUP>]`,
-`--ownership mirror|mirror-root|check|off`, `--plugins-dir`, `--allow-root`
+`--ownership mirror|mirror-root|check|off` (`mirror-root` is deprecated and
+acts as `mirror`: apvm never runs `chown` as root, since a root `chown -R`
+is racy against the site's own code; a foreign owner is reported with
+commands an administrator runs while no other account can write the
+plugins directory), `--plugins-dir`, `--allow-root`
 (needed for `root` in `--run-as`/`--owner`), `--tmp-dir`, `--timeout`,
 `--wp-user <LOGIN|EMAIL|ID>` or `--no-wp-user` (the WordPress user plugin
 changes act as; unset, apvm picks an administrator on every run;
