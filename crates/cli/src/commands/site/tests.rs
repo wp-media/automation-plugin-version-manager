@@ -1509,6 +1509,36 @@ fn site_json(fixture: &Fixture, id: &str) -> serde_json::Value {
 }
 
 #[test]
+fn mirror_root_is_saved_with_a_deprecation_warning_on_add_edit_and_show() {
+    let warning = format!("{}\n", crate::status::warn_line(super::MIRROR_ROOT_WARNING));
+    let fixture = Fixture::with(&sample());
+    let args = [
+        "add",
+        "x",
+        "--server",
+        "eu-1",
+        "--path",
+        "/p",
+        "--no-test",
+        "--ownership",
+        "mirror-root",
+    ];
+    let recorder = fixture.ok(&args);
+    assert_eq!(recorder.out, "Added site 'x'.\n");
+    assert_eq!(recorder.err, warning);
+    assert_eq!(site_json(&fixture, "x")["ownership"], "mirror-root");
+    let recorder = fixture.ok(&["edit", "shop", "--ownership", "mirror-root"]);
+    assert_eq!(recorder.err, warning);
+    for args in [["show", "shop"], ["show", "x"]] {
+        assert_eq!(fixture.ok(&args).err, warning, "{args:?}");
+    }
+    // Any other policy: no warning.
+    let recorder = fixture.ok(&["edit", "shop", "--ownership", "mirror"]);
+    assert_eq!(recorder.err, "");
+    assert_eq!(fixture.ok(&["show", "shop"]).err, "");
+}
+
+#[test]
 fn every_flag_of_add_saves_its_value() {
     let flags = setting_flags("add");
     assert!(flags.len() >= 13, "{flags:?}");

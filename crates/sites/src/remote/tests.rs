@@ -1073,9 +1073,8 @@ fn the_guard_ends_the_command_at_its_deadline() {
     });
 }
 
-/// Root commands on Linux, run without a prefix (GNU or busybox `stat`,
-/// GNU `chown`; macOS ships BSD tools). The chown matches no file, so the
-/// tests need no root.
+/// Root's `stat` on Linux, run without a prefix (GNU or busybox `stat`;
+/// macOS ships BSD tools), so the tests need no root.
 #[cfg(target_os = "linux")]
 mod gnu {
     use std::os::unix::fs::MetadataExt;
@@ -1125,44 +1124,5 @@ mod gnu {
         let (code, out) = run_root(&RootCommand::stat_ownership(text(&linked)).unwrap());
         assert_eq!(code, Some(0), "{out}");
         assert_eq!(out.split('\n').nth(3), Some("symbolic link"), "{out:?}");
-        for (name, kind) in [("real", "directory\n"), ("linked", "symbolic link\n")] {
-            let entry = PluginEntry::new(text(base.path()), name).unwrap();
-            let (code, out) = run_root(&RootCommand::stat_file_type(entry));
-            assert_eq!((code, out.as_str()), (Some(0), kind));
-        }
-    }
-
-    /// Whether `chown` is GNU's: busybox has no `--from`, so the root
-    /// repair fails closed there (and is not tested).
-    fn gnu_chown() -> bool {
-        let output = run(&["chown", "--version"], b"", &[]);
-        String::from_utf8_lossy(&output.stdout).contains("GNU coreutils")
-    }
-
-    #[test]
-    fn root_chown_argv_is_accepted_by_gnu_chown() {
-        if !gnu_chown() {
-            eprintln!("skipped: chown is not GNU coreutils");
-            return;
-        }
-        let base = safe_tempdir();
-        let tree = base.path().join("plugin");
-        std::fs::create_dir(&tree).unwrap();
-        let meta = std::fs::metadata(&tree).unwrap();
-        let me = OwnerIds {
-            uid: meta.uid(),
-            gid: meta.gid(),
-        };
-        // A foreign owner no file has: chown changes nothing and succeeds,
-        // so `--from=+F:+FG` and `+U:+G` parse as ids.
-        let foreign = OwnerIds {
-            uid: 4_000_001,
-            gid: 4_000_001,
-        };
-        let entry = PluginEntry::new(text(base.path()), "plugin").unwrap();
-        let command = RootCommand::chown(entry, foreign, me, me.uid).unwrap();
-        let (code, out) = run_root(&command);
-        assert_eq!((code, out.as_str()), (Some(0), ""));
-        assert_eq!(std::fs::metadata(&tree).unwrap().uid(), me.uid);
     }
 }

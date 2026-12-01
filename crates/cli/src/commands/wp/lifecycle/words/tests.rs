@@ -1,0 +1,456 @@
+//! How plans and results read: every step in both tenses, every
+//! disposition, note and warning, the WordPress user, and escaping.
+
+use apvm_sites::ops::model::{BlockReason, Cause, OwnCheck, Undetermined, VariantConflict};
+use apvm_sites::wp::PluginStatus;
+
+use super::*;
+use crate::commands::wp::lifecycle::fixtures::*;
+
+/// A deactivation of `name`.
+fn deactivation(name: &str, mode: DeactivateMode, cause: Cause) -> Action {
+    Action::Deactivate {
+        slug: slug(name),
+        scope: ActivationScope::Site,
+        mode,
+        cause,
+    }
+}
+
+#[test]
+fn every_step_reads_as_a_plan_and_as_a_result() {
+    let item = slug("a");
+    let cases = [
+        (
+            deactivation("a", DeactivateMode::Load, Cause::Requested),
+            "deactivate",
+            "deactivated",
+            "deactivate",
+        ),
+        (
+            deactivation("a", DeactivateMode::NoLoad, Cause::Requested),
+            "deactivate (not loaded)",
+            "deactivated (not loaded)",
+            "deactivate",
+        ),
+        (
+            Action::Deactivate {
+                slug: slug("a"),
+                scope: ActivationScope::Network,
+                mode: DeactivateMode::Load,
+                cause: Cause::Requested,
+            },
+            "deactivate (network)",
+            "deactivated (network)",
+            "deactivate",
+        ),
+        (
+            deactivation("b", DeactivateMode::Load, Cause::Switch),
+            "switch off b",
+            "b switched off",
+            "switch_off",
+        ),
+        (
+            Action::Own {
+                slug: slug("a"),
+                check: OwnCheck::Full,
+                repair: false,
+            },
+            "check ownership",
+            "ownership checked",
+            "check_ownership",
+        ),
+        (
+            Action::Own {
+                slug: slug("a"),
+                check: OwnCheck::OwnerGroup,
+                repair: true,
+            },
+            "repair ownership",
+            "ownership repaired",
+            "repair_ownership",
+        ),
+        (
+            Action::Uninstall { slug: slug("a") },
+            "uninstall",
+            "uninstalled",
+            "uninstall",
+        ),
+        (
+            Action::Reset { slug: slug("a") },
+            "reset data",
+            "data reset",
+            "reset",
+        ),
+        (
+            Action::Delete { slug: slug("a") },
+            "delete files",
+            "files deleted",
+            "delete",
+        ),
+        (
+            Action::Install {
+                slug: slug("a"),
+                source: 0,
+                mode: InstallMode::Fresh,
+            },
+            "install",
+            "installed",
+            "install",
+        ),
+        (
+            Action::Install {
+                slug: slug("a"),
+                source: 0,
+                mode: InstallMode::Replace,
+            },
+            "replace files",
+            "files replaced",
+            "replace",
+        ),
+        (
+            Action::Activate {
+                slug: slug("a"),
+                scope: ActivationScope::Site,
+                cause: Cause::Requested,
+            },
+            "activate",
+            "activated",
+            "activate",
+        ),
+        (
+            Action::Activate {
+                slug: slug("a"),
+                scope: ActivationScope::Network,
+                cause: Cause::Restore,
+            },
+            "re-activate (network)",
+            "re-activated (network)",
+            "reactivate",
+        ),
+        (
+            Action::HealthCheck { slug: slug("a") },
+            "boot check",
+            "boots",
+            "boot_check",
+        ),
+    ];
+    for (action, todo, done, kind) in cases {
+        assert_eq!(step_text(&action, &item), todo, "{action:?}");
+        assert_eq!(done_text(&action, &item), done, "{action:?}");
+        assert_eq!(action_kind(&action), kind, "{action:?}");
+    }
+    // A step on another plugin names it: after the verb to do, before it
+    // done.
+    let other = deactivation("b", DeactivateMode::Load, Cause::Requested);
+    assert_eq!(step_text(&other, &item), "deactivate b");
+    assert_eq!(done_text(&other, &item), "b deactivated");
+}
+
+#[test]
+fn dispositions_say_why_an_item_does_not_act() {
+    assert_eq!(disposition_text(&Disposition::Act), None);
+    assert_eq!(
+        disposition_text(&Disposition::NoOp).as_deref(),
+        Some("nothing to do")
+    );
+    assert_eq!(
+        disposition_text(&Disposition::Skipped(SkipReason::NotInstalled)).as_deref(),
+        Some("skip: not installed")
+    );
+    assert_eq!(
+        disposition_text(&Disposition::Skipped(SkipReason::AlreadyInstalled)).as_deref(),
+        Some("skip: already installed")
+    );
+    let conflict = BlockReason::VariantConflict(VariantConflict::Siblings {
+        slugs: vec![slug("backwpup"), slug("backwpup-pro")],
+    });
+    assert_eq!(
+        disposition_text(&Disposition::Blocked(conflict)).as_deref(),
+        Some(
+            "blocked: siblings that conflict when active would be activated together: \
+             backwpup, backwpup-pro (variant_conflict)"
+        )
+    );
+    // The reason's text is escaped: a status comes from the site.
+    let unmanaged = BlockReason::Unmanaged(PluginStatus::Unknown("x\u{1b}[2J".into()));
+    let text = disposition_text(&Disposition::Blocked(unmanaged)).unwrap();
+    assert!(text.contains(r"x\u{1b}[2J"), "{text}");
+    for (disposition, kind) in [
+        (Disposition::Act, "act"),
+        (Disposition::NoOp, "no-op"),
+        (Disposition::Skipped(SkipReason::NotInstalled), "skipped"),
+        (Disposition::Blocked(BlockReason::NotInstalled), "blocked"),
+    ] {
+        assert_eq!(disposition_kind(&disposition), kind);
+    }
+}
+
+#[test]
+fn now_shows_variant_version_and_status() {
+    let rows = backwpup("inactive");
+    let mut input = site_with_pro("s", &rows, "pro-de");
+    let known = plan_of(deactivate(&["backwpup-pro", "missing"]), &[input.clone()]);
+    let items = &known.sites()[0].items;
+    assert_eq!(now_text(&items[0].now), "pro-de 5.7.7 · inactive");
+    assert_eq!(now_text(&items[1].now), "—", "absent");
+    input
+        .variants
+        .insert(slug("backwpup-pro"), SiteVariant::Unknown);
+    let unknown = plan_of(deactivate(&["backwpup-pro", "backwpup"]), &[input]);
+    let items = &unknown.sites()[0].items;
+    assert_eq!(now_text(&items[0].now), "variant ? 5.7.7 · inactive");
+    assert_eq!(now_text(&items[1].now), "5.7.6 · active", "no variants");
+    // A status this build does not know cannot be told.
+    let odd = plan_of(
+        deactivate(&["akismet"]),
+        &[site("s", &[("akismet/akismet.php", "paused", "1.0")])],
+    );
+    assert_eq!(now_text(&odd.sites()[0].items[0].now), "?");
+}
+
+#[test]
+fn notes_say_what_the_family_guards_do() {
+    let sibling = slug("backwpup");
+    let cases = [
+        (
+            PlanNote::Switch {
+                sibling: sibling.clone(),
+            },
+            "switch",
+            "backwpup is switched off first (they conflict when active) and not turned back on \
+             if the activation fails; --keep-siblings keeps both active",
+        ),
+        (
+            PlanNote::SiblingStaysActive {
+                sibling: sibling.clone(),
+            },
+            "sibling_stays_active",
+            "backwpup stays active too: only one edition runs per request",
+        ),
+        (
+            PlanNote::SharedDataKept {
+                sibling: sibling.clone(),
+            },
+            "shared_data_kept",
+            "backwpup stays active, so the data both use is kept",
+        ),
+        (
+            PlanNote::SharedDataRemoved {
+                sibling: sibling.clone(),
+            },
+            "shared_data_removed",
+            "backwpup is not active, so the data both use is removed",
+        ),
+        (
+            PlanNote::SharedDataUnknown {
+                sibling: sibling.clone(),
+                why: Undetermined::Shadowed,
+            },
+            "shared_data_unknown",
+            "whether the data shared with backwpup is kept cannot be told: a must-use plugin \
+             or drop-in may hide it",
+        ),
+        (
+            PlanNote::VariantReplaced {
+                from: SiteVariant::Known("pro-de".into()),
+                from_version: Some("5.7.6".into()),
+                to: "pro-en".into(),
+                to_version: None,
+            },
+            "variant_replaced",
+            "replaces pro-de 5.7.6 → pro-en",
+        ),
+        (
+            PlanNote::VariantReplaced {
+                from: SiteVariant::Unknown,
+                from_version: None,
+                to: "pro-en".into(),
+                to_version: Some("5.7.7\u{7}".into()),
+            },
+            "variant_replaced",
+            r"replaces unknown variant → pro-en 5.7.7\u{7}",
+        ),
+    ];
+    for (planned, kind, text) in cases {
+        assert_eq!(note(&planned), (kind, text.to_string()));
+    }
+}
+
+#[test]
+fn warnings_read_well_and_escape_raw_site_text() {
+    let cases = [
+        (
+            PlanWarning::Unmanageable {
+                file: "'odd file.php'".into(),
+            },
+            "unmanageable",
+            "--all leaves out 'odd file.php': apvm cannot name it in a WP-CLI command",
+        ),
+        (
+            PlanWarning::UnreadableRows { count: 2 },
+            "unreadable_rows",
+            "--all leaves out 2 plugin(s) whose name WP-CLI could not print",
+        ),
+        (
+            PlanWarning::UnknownStatus {
+                file: "'x/x.php'".into(),
+                status: "paused\u{1b}".into(),
+            },
+            "unknown_status",
+            r"--all leaves out 'x/x.php': its status 'paused\u{1b}' is unknown to this apvm",
+        ),
+        (
+            PlanWarning::NothingSelected,
+            "nothing_selected",
+            "no plugin is selected",
+        ),
+        (
+            PlanWarning::ExcludedNotSelected { slug: slug("y") },
+            "excluded_not_selected",
+            "--exclude y: --all does not select it here",
+        ),
+        (
+            PlanWarning::RequiresPhp {
+                slug: slug("a"),
+                required: "'8.5'".into(),
+                site: "'8.4.26'".into(),
+            },
+            "requires_php",
+            "a requires PHP '8.5'; the site runs '8.4.26'",
+        ),
+        (
+            PlanWarning::RequiresWordPress {
+                slug: slug("a"),
+                required: "'7.0'".into(),
+                site: "'6.9'".into(),
+            },
+            "requires_wordpress",
+            "a requires WordPress '7.0'; the site runs '6.9'",
+        ),
+        (
+            PlanWarning::MissingDependency {
+                plugin: slug("child"),
+                dependency: slug("parent"),
+            },
+            "missing_dependency",
+            "child requires parent, which is neither active nor activated by this run: \
+             WordPress may refuse the activation",
+        ),
+        (
+            PlanWarning::DeactivationCycle {
+                members: vec![slug("a"), slug("b")],
+            },
+            "deactivation_cycle",
+            "a, b require each other: deactivated in the order given",
+        ),
+        (
+            PlanWarning::DuplicateSource { slug: slug("a") },
+            "duplicate_source",
+            "the same a package was given twice: it is installed once",
+        ),
+        (
+            PlanWarning::NoLoadSkipsOthers {
+                slug: slug("twofiles"),
+                name: slug("twofiles"),
+                files: vec!["'twofiles.php'".into()],
+            },
+            "no_load_skips_others",
+            "--no-load skips every plugin named twofiles, so 'twofiles.php' are not loaded \
+             while twofiles is deactivated either",
+        ),
+    ];
+    for (planned, kind, text) in cases {
+        assert_eq!(warning(&planned), (kind, text.to_string()));
+    }
+}
+
+#[test]
+fn the_wordpress_user_reads_as_in_site_test() {
+    let picked = SiteUser::User(WpUserSummary {
+        id: 1,
+        login: Some("admin".into()),
+        source: "picked",
+    });
+    assert_eq!(picked.text(), "admin (#1, picked)");
+    assert_eq!(picked.summary().map(|user| user.id), Some(1));
+    let configured = SiteUser::User(WpUserSummary {
+        id: 7,
+        login: None,
+        source: "configured",
+    });
+    assert_eq!(configured.text(), "#7 (wp_user)");
+    assert_eq!(SiteUser::Off.text(), "none (wp_user: false)");
+    assert_eq!(SiteUser::Missing.text(), "none (wp_user_missing)");
+    assert_eq!(SiteUser::Off.summary(), None);
+    assert_eq!(SiteUser::Missing.summary(), None);
+    assert_eq!(SiteUser::of(&PlanUser::Off), Some(SiteUser::Off));
+    assert_eq!(SiteUser::of(&PlanUser::Missing), Some(SiteUser::Missing));
+    // Logins are data: escaped when shown.
+    let odd = SiteUser::User(WpUserSummary {
+        id: 2,
+        login: Some("ad\u{202e}min".into()),
+        source: "picked",
+    });
+    assert_eq!(odd.text(), r"ad\u{202e}min (#2, picked)");
+}
+
+#[test]
+fn item_warnings_have_a_kind_and_escaped_words() {
+    let cases = [
+        (
+            ItemWarning::CommandComplained {
+                command: "wp plugin activate a".into(),
+                exit_code: 1,
+                lines: vec!["Error: x\u{7}".into(), "Error: y".into()],
+            },
+            "command_complained",
+            r"'wp plugin activate a' exited 1 but the state is as expected: Error: x\u{7} / Error: y",
+        ),
+        (
+            ItemWarning::ConnectionLost {
+                command: "wp plugin delete a".into(),
+                code: apvm_sites::Code::SshConnectionLost,
+            },
+            "connection_lost",
+            "the connection was lost during 'wp plugin delete a' (ssh_connection_lost); \
+             re-reading the site shows the expected state",
+        ),
+        (
+            ItemWarning::BootNotices {
+                lines: vec!["Deprecated: x".into()],
+            },
+            "boot_notices",
+            "PHP printed notices while booting: Deprecated: x",
+        ),
+        (
+            ItemWarning::SiteUrlChanged {
+                url: "http://other.test".into(),
+            },
+            "site_url_changed",
+            "WordPress booted and printed another site URL: http://other.test",
+        ),
+        (
+            ItemWarning::OwnershipNotChecked,
+            "ownership_not_checked",
+            "ownership was not checked: the site's ownership policy is off",
+        ),
+        (
+            ItemWarning::OwnershipUnsupported,
+            "ownership_unsupported",
+            "ownership was not checked before the removal: this server's find has no \
+             -uid/-gid (busybox find?)",
+        ),
+        (
+            ItemWarning::OpenToOthers {
+                count: 2,
+                entries: vec!["a/x.php".into(), "a/y\u{1b}.php".into()],
+            },
+            "open_to_others",
+            r"2 entries are writable by others (o+w): a/x.php, a/y\u{1b}.php",
+        ),
+    ];
+    for (applied, kind, text) in cases {
+        assert_eq!(item_warning(&applied), (kind, text.to_string()));
+    }
+}

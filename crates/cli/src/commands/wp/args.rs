@@ -5,6 +5,8 @@
 //! - [`jobs_parser`]: `-j/--jobs`, 1 to [`MAX_JOBS`] (the runner's rule).
 //! - [`PluginArgs`]: which plugins (`<SLUG>…`, `--project`, `--all
 //!   [--exclude]`), exactly one form.
+//! - [`RunArgs`]: what every command that changes sites shares
+//!   (`--dry-run`, `-y`, `--json`, `-j`).
 //! - [`slugs`]: plugin slugs typed on the command line, checked by the
 //!   library's rule and named as typed when refused.
 
@@ -121,6 +123,30 @@ impl PluginArgs {
         }
         slugs(&self.slugs).map(PluginSelection::Slugs)
     }
+}
+
+/// What every command that changes sites shares (plan §5.1 RUN; the
+/// confirmation rules are [`lifecycle::confirm`](super::lifecycle::confirm)).
+/// `--lock-wait` arrives with the site lock (P6.4), `--allow-file-mods`
+/// with the commands it applies to.
+#[derive(Args, Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by the lifecycle commands (P7.2–P7.4)")
+)]
+pub struct RunArgs {
+    /// Print the plan; change nothing
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Skip the confirmation (required when stdin is not a terminal)
+    #[arg(short = 'y', long)]
+    pub yes: bool,
+    /// Print the plan (with --dry-run) or the result as JSON
+    #[arg(long)]
+    pub json: bool,
+    /// Sites processed at once (at most 4 per server)
+    #[arg(short = 'j', long, value_name = "N", default_value_t = default_jobs(), value_parser = jobs_parser)]
+    pub jobs: NonZeroUsize,
 }
 
 /// `typed` as slugs, in order.
@@ -253,6 +279,40 @@ mod tests {
                 "{args:?}"
             );
         }
+    }
+
+    /// A command with the run flags only.
+    #[derive(Parser, Debug)]
+    struct RunCli {
+        /// The run options.
+        #[command(flatten)]
+        run: RunArgs,
+    }
+
+    #[test]
+    fn run_flags_default_off_with_four_jobs() {
+        let parse = |args: &[&str]| {
+            let argv = std::iter::once("apvm").chain(args.iter().copied());
+            RunCli::try_parse_from(argv).map(|cli| cli.run)
+        };
+        let none = parse(&[]).unwrap();
+        assert_eq!(
+            none,
+            RunArgs {
+                dry_run: false,
+                yes: false,
+                json: false,
+                jobs: default_jobs(),
+            }
+        );
+        let all = parse(&["--dry-run", "-y", "--json", "-j", "2"]).unwrap();
+        assert!(all.dry_run && all.yes && all.json);
+        assert_eq!(all.jobs.get(), 2);
+        assert!(parse(&["--yes"]).unwrap().yes);
+        assert!(parse(&["--jobs", "8"]).is_ok());
+        let error = parse(&["-j", "0"]).unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+        assert_eq!(error.exit_code(), 2);
     }
 
     #[test]

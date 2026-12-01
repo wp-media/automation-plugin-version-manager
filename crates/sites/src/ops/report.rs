@@ -8,8 +8,10 @@
 
 use crate::error::{Code, Error};
 use crate::ops::model::{Disposition, OperationKind, PlanItem, SkipReason};
+use crate::ops::ownership::OwnershipReport;
 use crate::ops::verify::Observed;
 use crate::wp::Slug;
+use crate::wp::probe::ResolvedWpUser;
 
 /// How an item ended (plan §4.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -73,6 +75,25 @@ pub struct StepFailure {
     pub observed: Option<Observed>,
 }
 
+impl StepFailure {
+    /// Step `step` failed running `command`, nothing else known (fields
+    /// are public: front ends' mappings and tests fill the rest).
+    ///
+    /// # Arguments
+    ///
+    /// * `step` - The step's index in the site's plan
+    /// * `command` - What it ran, for people
+    pub fn new(step: usize, command: impl Into<String>) -> Self {
+        Self {
+            step,
+            command: command.into(),
+            exit_code: None,
+            stderr: None,
+            observed: None,
+        }
+    }
+}
+
 /// Something about an item worth telling that does not change its outcome.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -107,9 +128,21 @@ pub enum ItemWarning {
         /// The URL printed, escaped.
         url: String,
     },
-    /// The plugin's ownership was not checked: this build does not run the
-    /// ownership step yet.
+    /// The plugin's ownership was not checked: the site's `ownership`
+    /// policy is `off` (plan §6.8).
     OwnershipNotChecked,
+    /// The plugin's ownership was not checked before its removal: the
+    /// server's `find` has no `-uid`/`-gid` (busybox). The removal went on:
+    /// it does not need the check to be safe (plan §6.8).
+    OwnershipUnsupported,
+    /// Entries of the plugin that others may write (`o+w`): reported,
+    /// never changed (plan §6.8).
+    OpenToOthers {
+        /// How many.
+        count: u64,
+        /// The first ones (at most 20), escaped.
+        entries: Vec<String>,
+    },
 }
 
 impl std::fmt::Display for ItemWarning {
@@ -145,7 +178,18 @@ impl std::fmt::Display for ItemWarning {
             Self::SiteUrlChanged { url } => {
                 write!(f, "WordPress booted and printed another site URL: {url}")
             }
-            Self::OwnershipNotChecked => f.write_str("ownership was not checked"),
+            Self::OwnershipNotChecked => {
+                f.write_str("ownership was not checked: the site's ownership policy is off")
+            }
+            Self::OwnershipUnsupported => f.write_str(
+                "ownership was not checked before the removal: this server's find has no \
+                 -uid/-gid (busybox find?)",
+            ),
+            Self::OpenToOthers { count, entries } => write!(
+                f,
+                "{count} entries are writable by others (o+w): {}",
+                entries.join(", ")
+            ),
         }
     }
 }
@@ -172,6 +216,9 @@ pub struct ItemReport {
     pub steps_done: Vec<StepDone>,
     /// What else the user should know.
     pub warnings: Vec<ItemWarning>,
+    /// The last ownership step's check, repairs and, when still
+    /// mismatched, an administrator's commands (plan §6.8).
+    pub ownership: Option<OwnershipReport>,
 }
 
 /// A command step that ran and was verified.
@@ -184,14 +231,30 @@ pub struct StepDone {
     pub command: String,
 }
 
+impl StepDone {
+    /// Step `step` ran `command` and was verified.
+    ///
+    /// # Arguments
+    ///
+    /// * `step` - Its index in the site's plan
+    /// * `command` - What ran, for people
+    pub fn new(step: usize, command: impl Into<String>) -> Self {
+        Self {
+            step,
+            command: command.into(),
+        }
+    }
+}
+
 impl ItemReport {
-    /// An item with `outcome`, nothing else said.
+    /// An item with `outcome`, nothing else said (fields are public:
+    /// front ends' mappings and tests fill the rest).
     ///
     /// # Arguments
     ///
     /// * `slug` - The plugin
     /// * `outcome` - How it ended
-    pub(crate) fn new(slug: Slug, outcome: Outcome) -> Self {
+    pub fn new(slug: Slug, outcome: Outcome) -> Self {
         Self {
             slug,
             outcome,
@@ -201,6 +264,7 @@ impl ItemReport {
             switched_off: Vec::new(),
             steps_done: Vec::new(),
             warnings: Vec::new(),
+            ownership: None,
         }
     }
 
@@ -275,6 +339,21 @@ pub struct SiteError {
     pub message: String,
 }
 
+impl SiteError {
+    /// An error with `code` and `message`.
+    ///
+    /// # Arguments
+    ///
+    /// * `code` - The stable code
+    /// * `message` - The message
+    pub fn new(code: Code, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
 impl From<&Error> for SiteError {
     /// The code and message of `error`.
     fn from(error: &Error) -> Self {
@@ -303,7 +382,7 @@ impl SiteFailure {
     ///
     /// * `site` - The site's id
     /// * `error` - Why
-    pub(crate) fn new(site: impl Into<String>, error: SiteError) -> Self {
+    pub fn new(site: impl Into<String>, error: SiteError) -> Self {
         Self {
             site: site.into(),
             error,
@@ -327,9 +406,30 @@ pub struct SiteReport {
     /// (install, replace, reinstall, uninstall, reset, delete), whatever
     /// its outcome: front ends then remind about OPcache (plan §6.4, D24).
     pub files_changed: bool,
+    /// The WordPress user its changes acted as (`--user=<id>`, plan
+    /// §6.16), as the apply-time probe resolved it; `None` when the site
+    /// was not probed at apply (no steps, a failed probe or preflight) or
+    /// acts without one (`wp_user: false`).
+    pub wp_user: Option<ResolvedWpUser>,
 }
 
 impl SiteReport {
+    /// Site `site`'s report: no error, no item, no file changed, no user (fields
+    /// are public: front ends' mappings and tests fill the rest).
+    ///
+    /// # Arguments
+    ///
+    /// * `site` - The site's id
+    pub fn new(site: impl Into<String>) -> Self {
+        Self {
+            site: site.into(),
+            error: None,
+            items: Vec::new(),
+            files_changed: false,
+            wp_user: None,
+        }
+    }
+
     /// A site that failed before any step: its items as planned, acting
     /// ones `blocked` with `error`.
     ///
@@ -347,6 +447,7 @@ impl SiteReport {
                 .collect(),
             error: Some(error),
             files_changed: false,
+            wp_user: None,
         }
     }
 
@@ -368,6 +469,16 @@ pub struct Report {
 }
 
 impl Report {
+    /// The report of `kind` over `sites`.
+    ///
+    /// # Arguments
+    ///
+    /// * `kind` - The operation
+    /// * `sites` - Each site's report
+    pub fn new(kind: OperationKind, sites: Vec<SiteReport>) -> Self {
+        Self { kind, sites }
+    }
+
     /// Whether everything succeeded: exit 0 (plan §4.4 Reported).
     pub fn ok(&self) -> bool {
         self.sites.iter().all(SiteReport::ok)
@@ -457,6 +568,7 @@ mod tests {
             error: None,
             items: vec![ItemReport::new(slug("a"), outcome)],
             files_changed: false,
+            wp_user: None,
         };
         let mut report = Report {
             kind: OperationKind::Activate,
@@ -479,6 +591,40 @@ mod tests {
     }
 
     #[test]
+    fn public_constructors_start_empty() {
+        let site = SiteReport::new("s");
+        assert_eq!(
+            (site.site.as_str(), &site.error, site.items.len()),
+            ("s", &None, 0)
+        );
+        assert!(!site.files_changed);
+        assert_eq!(site.wp_user, None);
+        assert!(site.ok(), "nothing failed");
+        let report = Report::new(OperationKind::Reset, vec![site]);
+        assert_eq!(report.kind, OperationKind::Reset);
+        assert!(report.ok());
+        let failure = StepFailure::new(2, "wp plugin delete a");
+        assert_eq!(
+            (failure.step, failure.command.as_str()),
+            (2, "wp plugin delete a")
+        );
+        assert_eq!(
+            (failure.exit_code, failure.stderr, failure.observed),
+            (None, None, None)
+        );
+        let done = StepDone::new(1, "wp plugin activate a");
+        assert_eq!(
+            (done.step, done.command.as_str()),
+            (1, "wp plugin activate a")
+        );
+        let error = SiteError::new(Code::SshTimeout, "late");
+        assert_eq!(
+            (error.code, error.message.as_str()),
+            (Code::SshTimeout, "late")
+        );
+    }
+
+    #[test]
     fn warnings_read_well() {
         let complained = ItemWarning::CommandComplained {
             command: "wp plugin activate".into(),
@@ -496,7 +642,20 @@ mod tests {
         assert!(lost.to_string().contains("(ssh_connection_lost)"));
         assert_eq!(
             ItemWarning::OwnershipNotChecked.to_string(),
-            "ownership was not checked"
+            "ownership was not checked: the site's ownership policy is off"
+        );
+        assert_eq!(
+            ItemWarning::OwnershipUnsupported.to_string(),
+            "ownership was not checked before the removal: this server's find has no \
+             -uid/-gid (busybox find?)"
+        );
+        let open = ItemWarning::OpenToOthers {
+            count: 2,
+            entries: vec!["/p/a".into(), "/p/b".into()],
+        };
+        assert_eq!(
+            open.to_string(),
+            "2 entries are writable by others (o+w): /p/a, /p/b"
         );
     }
 }

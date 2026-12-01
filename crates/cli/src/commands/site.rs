@@ -453,7 +453,25 @@ async fn add(
     })?;
     console.print(&format!("Added site '{}'.\n", args.id));
     console.print(&joined_text(&joined));
+    warn_deprecated(&site, console);
     Ok(())
+}
+
+/// The warning for a site whose `ownership` is the deprecated
+/// `mirror-root` (plan §6.8: apvm never runs `chown` as root).
+pub(super) const MIRROR_ROOT_WARNING: &str = "ownership 'mirror-root' is deprecated and acts as \
+     'mirror': apvm never runs chown as root (set --ownership mirror)";
+
+/// Warn when `site` asks for the deprecated `mirror-root`.
+///
+/// # Arguments
+///
+/// * `site` - The site as saved or shown
+/// * `console` - Where the warning goes (stderr)
+fn warn_deprecated(site: &Site, console: &mut Console<'_>) {
+    if site.ownership == Some(OwnershipPolicy::MirrorRoot) {
+        console.warn(MIRROR_ROOT_WARNING);
+    }
 }
 
 /// Probe the site `add` is about to save, as the inventory would hold it
@@ -584,6 +602,7 @@ fn edit(path: &Path, args: &EditArgs, console: &mut Console<'_>) -> Result<(), F
         Ok::<_, Failure>((before, after, joined))
     })?;
     console.print(&edit_report(&args.id, &before, &after, &joined));
+    warn_deprecated(&after, console);
     Ok(())
 }
 
@@ -855,6 +874,7 @@ fn show(path: &Path, args: &ShowArgs, console: &mut Console<'_>) -> Result<(), F
         .ok_or_else(|| not_found(EntityKind::Site, &args.id))?;
     let effective = inventory.resolve_site(&args.id)?;
     console.print(&render::show_view(site, &inventory, &effective, args.json)?);
+    warn_deprecated(site, console);
     Ok(())
 }
 
