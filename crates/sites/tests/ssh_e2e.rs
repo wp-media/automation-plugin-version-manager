@@ -10,7 +10,9 @@
 //! system's ssh_config, and multiplexing (P3.4): calls that share one
 //! connection, a master `ssh -O check` finds live after the first call,
 //! masters for a jump host and its server, a master that dies during a
-//! call, and one whose connection dies silently (a local relay).
+//! call, and one whose connection dies silently (a local relay); the
+//! remote guard: a timed-out call, direct, and a dropped one, multiplexed,
+//! leave nothing running on the server (a FIFO read through sudo).
 //!
 //! Gated: every test returns at once unless `APVM_E2E_SITES=1` and the
 //! harness address are set, as `eval "$(tests/e2e/sites/harness.sh env)"`
@@ -1485,4 +1487,156 @@ async fn a_slow_ssh_config_does_not_make_a_live_master_look_stuck() {
     let next = payload_of(&ssh, &ssh_connection()).await;
     assert_eq!(next, first, "the second call did not ride the master");
     assert_eq!(sandbox.sockets().len(), 1, "{:?}", sandbox.sockets());
+}
+
+/// A blocked remote command for the guard tests: WP-CLI's PHP, as
+/// `www-data` through sudo, opening a FIFO nobody writes to (it blocks
+/// until killed, like the `grep` the audits left running as root).
+struct BlockedRead {
+    /// The FIFO's path, unique to the test; it marks the command in `ps`.
+    fifo: String,
+}
+
+impl BlockedRead {
+    /// Create the FIFO (mode `0666`) on the target as root; `harness.sh
+    /// reset` removes it (`/tmp/apvm-e2e-*`).
+    ///
+    /// # Arguments
+    ///
+    /// * `label` - What the test calls it
+    fn new(label: &str) -> Self {
+        let fifo = format!("/tmp/apvm-e2e-guard-{label}-{}", std::process::id());
+        let out = on_target(&format!("rm -f '{fifo}' && mkfifo -m 666 '{fifo}'"));
+        assert!(out.status.success(), "{out:?}");
+        Self { fifo }
+    }
+
+    /// The call: open the FIFO as `www-data`, through sudo.
+    ///
+    /// # Arguments
+    ///
+    /// * `timeout` - The call's timeout
+    fn request(&self, timeout: Duration) -> Request {
+        let wp = WpCli::new(
+            &["wp".into()],
+            FileMode::new(0o755).unwrap(),
+            "/var/www/single",
+        )
+        .unwrap()
+        .args([
+            "eval",
+            &format!("file_get_contents('{}');", self.fifo),
+            "--skip-wordpress",
+        ])
+        .unwrap();
+        let identity = Identity::sudo("www-data", Some("www-data")).unwrap();
+        Request::script(Script::wp(Nonce::random(), &identity, &wp), timeout)
+    }
+
+    /// Whether a process on the target names the FIFO (the PHP process).
+    fn runs(&self) -> bool {
+        // The pattern's `[/]` keeps pgrep from matching its own shell.
+        let pattern = self.fifo.replacen('/', "[/]", 1);
+        on_target(&format!("pgrep -f -- '{pattern}'"))
+            .status
+            .success()
+    }
+
+    /// Wait up to `limit` for [`BlockedRead::runs`] to be `running`.
+    ///
+    /// # Arguments
+    ///
+    /// * `running` - The state to wait for
+    /// * `limit` - How long
+    fn wait_until(&self, running: bool, limit: Duration) -> bool {
+        let start = std::time::Instant::now();
+        while start.elapsed() < limit {
+            if self.runs() == running {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        self.runs() == running
+    }
+}
+
+impl Drop for BlockedRead {
+    /// Remove the FIFO (best effort).
+    fn drop(&mut self) {
+        let _ = on_target(&format!("rm -f '{}'", self.fifo));
+    }
+}
+
+/// Run `command` as root on the target over the harness's own ssh_config
+/// (`APVM_E2E_SSH_CONFIG`, alias `apvm-e2e-root`): a second connection,
+/// as an operator checking the server would use.
+///
+/// # Arguments
+///
+/// * `command` - Shell text for root's shell
+fn on_target(command: &str) -> std::process::Output {
+    let config = std::env::var("APVM_E2E_SSH_CONFIG").unwrap();
+    Command::new("ssh")
+        .args(["-F", &config, "apvm-e2e-root", command])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap()
+}
+
+/// How long the server may take to end a call apvm stopped waiting for:
+/// the guard's `SIGTERM` is immediate; slack for a busy machine.
+const GUARD_DONE: Duration = Duration::from_secs(10);
+
+#[tokio::test]
+async fn a_timed_out_call_leaves_nothing_running_on_the_server() {
+    let Some(harness) = Harness::get() else {
+        return;
+    };
+    let sandbox = Sandbox::new();
+    let known = harness.known_hosts.to_str().unwrap().to_string();
+    let ssh = sandbox
+        .transport(
+            &harness.host,
+            deploy(&harness, &harness.key, &known),
+            HostKeyPolicy::Strict,
+        )
+        .await;
+    let blocked = BlockedRead::new("timeout");
+    let done = ssh
+        .execute(&blocked.request(Duration::from_secs(5)))
+        .await
+        .unwrap();
+    assert_eq!(done.exit(), Exit::TimedOut);
+    assert!(done.script_started(), "{done:?}");
+    let gone = tokio::task::spawn_blocking(move || blocked.wait_until(false, GUARD_DONE));
+    assert!(
+        gone.await.unwrap(),
+        "the command outlived its timed-out call"
+    );
+}
+
+#[tokio::test]
+async fn a_dropped_multiplexed_call_leaves_nothing_running_on_the_server() {
+    let Some(harness) = Harness::get() else {
+        return;
+    };
+    let sandbox = Sandbox::new();
+    let _masters = Masters::of(&sandbox);
+    let known = harness.known_hosts.to_str().unwrap().to_string();
+    let ssh = sandbox
+        .shared(&harness.host, deploy(&harness, &harness.key, &known))
+        .await;
+    let blocked = Arc::new(BlockedRead::new("dropped"));
+    let request = blocked.request(TIMEOUT);
+    let call = tokio::spawn(async move { ssh.execute(&request).await });
+    let watched = Arc::clone(&blocked);
+    let started =
+        tokio::task::spawn_blocking(move || watched.wait_until(true, Duration::from_secs(30)));
+    assert!(started.await.unwrap(), "the command never started");
+    // Cancelled: the local ssh (a mux client) is killed; the master stays.
+    call.abort();
+    assert!(call.await.unwrap_err().is_cancelled());
+    let watched = Arc::clone(&blocked);
+    let gone = tokio::task::spawn_blocking(move || watched.wait_until(false, GUARD_DONE));
+    assert!(gone.await.unwrap(), "the command outlived its dropped call");
 }

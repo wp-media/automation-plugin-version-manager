@@ -19,8 +19,8 @@ use crate::inventory::{Defaults, Inventory, RunAs, Server, Site, SshSettings, Wp
 use crate::remote::{HostKeyPolicy, SshOptions, SshTransport};
 
 /// The real tools the remote side may run.
-const TOOLS: [&str; 18] = [
-    "sh", "id", "stat", "readlink", "printenv", "env", "test", "df",
+const TOOLS: [&str; 20] = [
+    "sh", "id", "stat", "readlink", "printenv", "env", "test", "df", "cat", "sleep",
     // The site lock's script (apply's hermetic tests).
     "ls", "mkdir", "mv", "rm", "rmdir", "mktemp", "find", "sed", "head", "date",
 ];
