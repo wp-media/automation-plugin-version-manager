@@ -388,7 +388,7 @@ async fn mirror_root_acts_as_mirror_on_a_site_the_login_user_cannot_reach() {
     );
     let message = item.message.as_deref().unwrap();
     assert!(
-        message.contains("apvm never runs these as root"),
+        message.contains("apvm never runs this as root"),
         "{message}"
     );
     assert!(
