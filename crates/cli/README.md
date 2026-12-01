@@ -554,7 +554,8 @@ shell reads them). WP-CLI globals other than `--url`, `--skip-plugins`,
 interactive or long-running commands are refused before connecting;
 commands outside the read-only list (`eval` included) ask first (`-y`
 without a terminal). One site: WP-CLI's raw stdout/stderr and its exit
-status, 255 when apvm could not run it. Several: one escaped block per
+status, 255 when apvm could not run it or did not see it end (a timeout or
+lost connection: it may have run in part). Several: one escaped block per
 site, exit 0 only if every site exited 0. `--json`: `{"schema": 1,
 "operation": "run", "command", "classification", "ok", "exit", "sites":
 [{"site", "exit", "ok", "stdout", "stderr", "truncated", "elapsed_ms",

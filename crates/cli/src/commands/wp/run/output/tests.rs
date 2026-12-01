@@ -122,7 +122,7 @@ fn blocks_show_each_site_its_streams_and_why_it_did_not_run() {
         sites: vec!["shop".into(), "blog".into()],
         plugins_dir: "/var/www/p".into(),
     });
-    let text = blocks_text(&all, Some(Path::new("/logs/run.log")));
+    let text = blocks_text(&all, &[], Some(Path::new("/logs/run.log")));
     let expected = format!(
         "── shop · exit 0 · as admin (#1, picked)\n\
          \x20 | https://shop.test\n\
@@ -135,7 +135,7 @@ fn blocks_show_each_site_its_streams_and_why_it_did_not_run() {
          \x20 ✗ ssh_unreachable: cannot reach\\u{{a}}the host\n\
          \x20   diagnose: apvm site test ftp\n\
          warn: shop, blog are one WordPress install (/var/www/p): they share its site lock, so \
-         they are changed one after the other, and the operation runs once per site\n\
+         the command runs on them one after the other, once per site\n\
          1 exited 0, 1 exited non-zero, 1 not run. Log: /logs/run.log\n",
         RunWarning::NoWpUser
     );
@@ -149,7 +149,7 @@ fn a_cut_stream_is_said_in_its_block() {
         output.stdout_truncated = true;
         output.stderr_truncated = true;
     }
-    let text = blocks_text(&report(vec![site, ran("blog", 0, b"", b"")]), None);
+    let text = blocks_text(&report(vec![site, ran("blog", 0, b"", b"")]), &[], None);
     assert!(
         text.contains("  … stdout was cut at the transport's limit\n"),
         "{text}"
@@ -285,4 +285,56 @@ fn site_failure_names_the_site_code_and_where_to_look() {
         site_failure("shop", &locked, None),
         "shop: site_locked: busy"
     );
+}
+
+/// A selection warning: `sites` name the same install.
+fn same_wordpress(sites: &[&str]) -> TargetWarning {
+    TargetWarning::SameWordPress {
+        sites: sites.iter().map(|site| site.to_string()).collect(),
+        host: "h".into(),
+        port: None,
+        user: None,
+        proxy_jump: None,
+        ssh_config_file: None,
+        path: "/var/www/p".into(),
+    }
+}
+
+#[test]
+fn same_install_is_said_once_when_the_probes_confirm_it() {
+    let selection = same_wordpress(&["shop", "blog"]);
+    let empty = TargetWarning::NoSites {
+        kind: EntityKind::Group,
+        id: "none".into(),
+    };
+    assert!(deferred(&selection) && !deferred(&empty));
+    let mut both = report(vec![ran("shop", 0, b"", b""), ran("blog", 0, b"", b"")]);
+    both.batch_warnings.push(PlanWarning::SameInstall {
+        sites: vec!["shop".into(), "blog".into()],
+        plugins_dir: "/var/www/p/wp-content/plugins".into(),
+    });
+    let said = notes(&[selection.clone(), empty.clone()], &both);
+    let kinds: Vec<&str> = said.iter().map(|(kind, _)| *kind).collect();
+    assert_eq!(kinds, ["targets", "same_install"], "{said:?}");
+    assert_eq!(said[0].1, empty.to_string());
+    let text = blocks_text(&both, std::slice::from_ref(&selection), None);
+    assert_eq!(text.matches("warn: ").count(), 1, "{text}");
+    // Without the probes' warning (a probe failed), the selection's stays.
+    let unprobed = report(vec![
+        ran("shop", 0, b"", b""),
+        not_run("blog", Code::SshTimeout),
+    ]);
+    assert_eq!(
+        notes(std::slice::from_ref(&selection), &unprobed),
+        [("targets", selection.to_string())]
+    );
+    // Covered only when every site of the selection's warning is named.
+    let wider = same_wordpress(&["shop", "blog", "ftp"]);
+    assert_eq!(notes(std::slice::from_ref(&wider), &both).len(), 2);
+}
+
+#[test]
+fn batch_warnings_other_than_same_install_read_as_the_plans() {
+    let other = PlanWarning::NothingSelected;
+    assert_eq!(batch_warning(&other), words::warning(&other));
 }

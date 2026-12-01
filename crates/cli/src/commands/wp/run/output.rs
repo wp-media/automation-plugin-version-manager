@@ -21,6 +21,7 @@
 
 use std::path::Path;
 
+use apvm_sites::ops::model::PlanWarning;
 use apvm_sites::ops::report::{SiteError, SiteWarning};
 use apvm_sites::ops::run::{RunOutput, RunReport, RunWarning, SiteRunReport};
 use apvm_sites::{TargetWarning, printable};
@@ -60,21 +61,74 @@ pub fn run_warning(warning: &RunWarning) -> (&'static str, String) {
     }
 }
 
+/// Whether a selection warning waits for the run's report: a
+/// same-install one, which the probes' `same_install` may repeat
+/// ([`notes`]).
+///
+/// # Arguments
+///
+/// * `warning` - A selection warning
+pub fn deferred(warning: &TargetWarning) -> bool {
+    matches!(warning, TargetWarning::SameWordPress { .. })
+}
+
 /// Every warning about the run as a whole, as `(kind, message)`: the
-/// selection's (`targets`), then the probes' (`same_install`, as
-/// [`words::warning`] words it).
+/// selection's (`targets`), except a same-install one whose sites a
+/// probes' `same_install` names already, then the probes' ([`batch_warning`]).
 ///
 /// # Arguments
 ///
 /// * `targets` - What to know about the selection of sites
 /// * `report` - What happened
-fn batch_warnings(targets: &[TargetWarning], report: &RunReport) -> Vec<(&'static str, String)> {
+fn notes(targets: &[TargetWarning], report: &RunReport) -> Vec<(&'static str, String)> {
     let mut all: Vec<(&'static str, String)> = targets
         .iter()
+        .filter(|warning| !covered(warning, &report.batch_warnings))
         .map(|warning| ("targets", warning.to_string()))
         .collect();
-    all.extend(report.batch_warnings.iter().map(words::warning));
+    all.extend(report.batch_warnings.iter().map(batch_warning));
     all
+}
+
+/// Whether a same-install selection warning's sites are all in one of the
+/// probes' `same_install` warnings.
+///
+/// # Arguments
+///
+/// * `warning` - A selection warning
+/// * `batch` - The probes' warnings
+fn covered(warning: &TargetWarning, batch: &[PlanWarning]) -> bool {
+    let TargetWarning::SameWordPress { sites, .. } = warning else {
+        return false;
+    };
+    batch.iter().any(|plan| match plan {
+        PlanWarning::SameInstall { sites: install, .. } => {
+            sites.iter().all(|site| install.contains(site))
+        }
+        _ => false,
+    })
+}
+
+/// A probes' warning in a run's words, and its `--json` kind:
+/// `same_install` says the command runs on those sites one after the
+/// other; others as [`words::warning`] words them.
+///
+/// # Arguments
+///
+/// * `warning` - The warning
+pub fn batch_warning(warning: &PlanWarning) -> (&'static str, String) {
+    match warning {
+        PlanWarning::SameInstall { sites, plugins_dir } => (
+            "same_install",
+            format!(
+                "{} are one WordPress install ({}): they share its site lock, so the command \
+                 runs on them one after the other, once per site",
+                sites.join(", "),
+                printable(plugins_dir)
+            ),
+        ),
+        other => words::warning(other),
+    }
 }
 
 /// `<site>: <code>: <message>` (escaped) and where to look next, for a
@@ -147,7 +201,7 @@ pub fn pass_through(report: &RunReport, console: &mut Console<'_>, raw: &mut Raw
             console.warn(&format!("{}: {}", site.site, run_warning(warning).1));
         }
     }
-    for (_, warning) in batch_warnings(&[], report) {
+    for (_, warning) in notes(&[], report) {
         console.warn(&warning);
     }
 }
@@ -171,19 +225,21 @@ fn cut_streams(output: &RunOutput) -> impl Iterator<Item = &'static str> {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// The text report of several sites: one block per site in target order,
-/// the batch's warnings, the summary.
+/// the run's warnings ([`notes`]), the summary.
 ///
 /// # Arguments
 ///
 /// * `report` - What happened
+/// * `deferred` - The selection warnings not shown before the run
+///   ([`deferred`])
 /// * `log` - The run log, if one was written whole
-pub fn blocks_text(report: &RunReport, log: Option<&Path>) -> String {
+pub fn blocks_text(report: &RunReport, deferred: &[TargetWarning], log: Option<&Path>) -> String {
     let mut text: String = report
         .sites
         .iter()
         .map(|site| site_block(site, log))
         .collect();
-    for (_, warning) in batch_warnings(&[], report) {
+    for (_, warning) in notes(deferred, report) {
         text.push_str(&format!("warn: {warning}\n"));
     }
     text.push_str(&summary(report));
@@ -359,10 +415,7 @@ pub fn run_json(
         ok: report.ok(),
         exit: report.exit_code(),
         sites: report.sites.iter().map(site_json).collect(),
-        warnings: batch_warnings(warnings, report)
-            .into_iter()
-            .map(note)
-            .collect(),
+        warnings: notes(warnings, report).into_iter().map(note).collect(),
         log: log.map(|path| path.display().to_string()),
     })
 }

@@ -301,10 +301,29 @@ fn timeouts_and_labels() {
             "{error}"
         );
     }
-    // Control characters are escaped: a label is one line.
+    // Control characters are escaped: a label is one line (the word holds
+    // a space, so it is quoted).
     let eval = WpRun::new(&["eval", "echo 1;\nexit(3);"]).unwrap();
-    assert_eq!(eval.label(), "wp eval echo 1;\\u{a}exit(3);");
+    assert_eq!(eval.label(), "wp eval 'echo 1;\\u{a}exit(3);'");
     assert_eq!(eval.args(), ["eval", "echo 1;\nexit(3);"]);
+}
+
+#[test]
+fn labels_show_word_boundaries() {
+    let label = |args: &[&str]| WpRun::new(args).unwrap().label();
+    assert_eq!(
+        label(&["option", "update", "blogname", "My Blog", ""]),
+        "wp option update blogname 'My Blog' ''"
+    );
+    // Two words and one word with a space read differently.
+    assert_ne!(label(&["eval", "a", "b"]), label(&["eval", "a b"]));
+    assert_eq!(label(&["eval", "echo 'x';"]), "wp eval 'echo '\\''x'\\'';'");
+    assert_eq!(label(&["eval", "echo \"x\";"]), "wp eval 'echo \"x\";'");
+    // Plain words stay bare.
+    assert_eq!(
+        label(&["option", "get", "siteurl"]),
+        "wp option get siteurl"
+    );
 }
 
 #[test]
@@ -704,7 +723,7 @@ async fn the_command_and_its_output_are_reported() {
         .unwrap();
     let events = events.into_inner().unwrap();
     assert_eq!(events.len(), 1);
-    assert_eq!(events[0].command, "wp eval echo 1;");
+    assert_eq!(events[0].command, "wp eval 'echo 1;'");
     assert_eq!(events[0].exit, Exit::Status(2));
     // stdout after the frame, without the nonce line.
     assert_eq!(events[0].stdout.text, "out\n");

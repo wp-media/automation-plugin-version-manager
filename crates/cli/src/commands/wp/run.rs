@@ -35,7 +35,7 @@ use std::time::Duration;
 
 use apvm_sites::ops::run::{MAX_RUN_TIMEOUT_SECS, NOT_RUN, RunReport, WpRun};
 use apvm_sites::wp::classify::runs_php;
-use apvm_sites::{Code, Fanout, Inventory, SiteManager, SiteReporter, Targets};
+use apvm_sites::{Code, Fanout, Inventory, SiteManager, SiteReporter, TargetWarning, Targets};
 use clap::Args;
 
 use super::args::{TargetArgs, default_jobs, jobs_parser, lock_wait_parser};
@@ -260,15 +260,12 @@ impl WpRunArgs {
             .map_err(|error| typed.fail(name_target_flags(error, 0)))?;
         let scope = Scope::of_count(resolved.sites.len());
         if !self.json {
-            for warning in &resolved.warnings {
+            // Same-install warnings wait for the probes (output::notes).
+            for warning in resolved.warnings.iter().filter(|w| !output::deferred(w)) {
                 console.warn(&warning.to_string());
             }
         }
         let request = self.request().map_err(|f| scope.fail(f))?;
-        if resolved.sites.is_empty() {
-            console.print("No site selected: nothing ran.\n");
-            return Ok(());
-        }
         let ids: Vec<&str> = resolved.sites.iter().map(|site| site.id.as_str()).collect();
         if !self
             .confirmed(&request, &ids, console)
@@ -319,8 +316,8 @@ impl WpRunArgs {
 
     /// Whether the command may run: a read-only one always; a may-write
     /// one with `-y`, or when the person at the terminal says yes (the
-    /// targets and the question go to stderr, so stdout stays the
-    /// command's).
+    /// question names the targets and goes to stderr, so stdout stays the
+    /// command's; nothing is printed when nobody can be asked).
     ///
     /// # Arguments
     ///
@@ -341,8 +338,7 @@ impl WpRunArgs {
         if !request.classification().needs_confirmation() || self.yes {
             return Ok(true);
         }
-        (console.err)(&format!("Targets  {}\n", sites.join(", ")));
-        let question = question(request, sites.len());
+        let question = question(request, sites);
         confirm_change(console, false, &question, || refusal(request))
     }
 
@@ -379,7 +375,7 @@ impl WpRunArgs {
     fn show(
         &self,
         report: &RunReport,
-        warnings: &[apvm_sites::TargetWarning],
+        warnings: &[TargetWarning],
         scope: Scope,
         log: Option<&Path>,
         console: &mut Console<'_>,
@@ -391,26 +387,52 @@ impl WpRunArgs {
         }
         match scope {
             Scope::One => output::pass_through(report, console, raw),
-            Scope::Several => console.print(&output::blocks_text(report, log)),
+            Scope::Several => {
+                let deferred: Vec<TargetWarning> = warnings
+                    .iter()
+                    .filter(|w| output::deferred(w))
+                    .cloned()
+                    .collect();
+                console.print(&output::blocks_text(report, &deferred, log));
+            }
         }
         Ok(())
     }
 }
 
-/// The question a may-write command asks: `Run `wp cache flush` on 3
-/// sites (may write)?`; `eval`/`eval-file` say they run arbitrary PHP.
+/// The most site ids a question names before `… and N more`.
+const QUESTION_IDS: usize = 10;
+
+/// The question a may-write command asks: `Run `wp cache flush` on 2
+/// sites: shop, blog (may write)?`; `eval`/`eval-file` say they run
+/// arbitrary PHP.
 ///
 /// # Arguments
 ///
 /// * `request` - The command
-/// * `sites` - How many sites it runs on
-pub fn question(request: &WpRun, sites: usize) -> String {
+/// * `sites` - The ids of the sites it runs on
+pub fn question(request: &WpRun, sites: &[&str]) -> String {
     format!(
-        "Run `{}` on {} ({})?",
+        "Run `{}` on {}: {} ({})?",
         request.label(),
-        count(sites, "site"),
+        count(sites.len(), "site"),
+        ids_text(sites),
         why(request)
     )
+}
+
+/// Site ids, comma-separated, at most [`QUESTION_IDS`] of them, then
+/// `and N more` (ids are allowlisted: nothing to escape).
+///
+/// # Arguments
+///
+/// * `ids` - The ids
+fn ids_text(ids: &[&str]) -> String {
+    let shown = ids[..ids.len().min(QUESTION_IDS)].join(", ");
+    match ids.len().saturating_sub(QUESTION_IDS) {
+        0 => shown,
+        more => format!("{shown} and {more} more"),
+    }
 }
 
 /// Why nobody could be asked: the error without a terminal.
