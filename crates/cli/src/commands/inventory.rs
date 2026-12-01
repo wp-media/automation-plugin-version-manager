@@ -72,6 +72,18 @@ pub enum Failure {
     },
     /// Arguments that contradict each other (`--user` with `--unset user`).
     Usage(String),
+    /// apvm itself refused or failed (`wp install <PLUGIN> <GIT_REF>`: the
+    /// variant rules, a build that failed or does not match its builder's
+    /// declaration, the config file); a sites refusal it carries becomes
+    /// [`Failure::Sites`] ([`From`]). Its code: [`core_code`].
+    Core(apvm_core::Error),
+    /// apvm's config file cannot be read or parsed (`wp install <PLUGIN>
+    /// <GIT_REF>`, when the build is about to run): `invalid_input`, the
+    /// user's to fix; shown as `apvm build` shows it.
+    Config(apvm_core::Error),
+    /// Two sources install one slug (`wp install --zip` of a plugin the
+    /// build installs too): `variant_conflict`, before any site.
+    SourceConflict(String),
     /// A change needs confirmation, but stdin is not a terminal.
     ConfirmationRequired(String),
     /// The confirmation prompt could not be shown or answered.
@@ -149,6 +161,9 @@ impl Failure {
             Self::Passthrough(_) => Code::WpCommandFailed.as_str(),
             Self::Sites(error) | Self::Remedied { error, .. } => error.code().as_str(),
             Self::Usage(_) => Code::InvalidInput.as_str(),
+            Self::Core(error) => core_code(error),
+            Self::Config(_) => Code::InvalidInput.as_str(),
+            Self::SourceConflict(_) => Code::VariantConflict.as_str(),
             Self::ConfirmationRequired(_) | Self::Prompt(_) => CONFIRMATION_REQUIRED,
             Self::Changed(_) => Code::InventoryChanged.as_str(),
             Self::Json(_) => INTERNAL_ERROR,
@@ -242,9 +257,11 @@ impl std::fmt::Display for Failure {
         match self {
             Self::Refused(inner) | Self::NotRun(inner) => write!(f, "{inner}"),
             Self::Passthrough(exit) => write!(f, "the WP-CLI command exited with status {exit}"),
+            Self::Core(error) | Self::Config(error) => write!(f, "{error}"),
             Self::Sites(error) => f.write_str(&render(error)),
             Self::Remedied { error, remedy } => write!(f, "{}\n  {remedy}", render(error)),
             Self::Usage(message)
+            | Self::SourceConflict(message)
             | Self::ConfirmationRequired(message)
             | Self::Changed(message)
             | Self::TestFailed { message, .. }
@@ -308,6 +325,49 @@ impl From<Error> for Failure {
         Self::Sites(error)
     }
 }
+
+impl From<apvm_core::Error> for Failure {
+    /// An apvm error: the sites refusal it carries as [`Failure::Sites`]
+    /// (its code and problems kept), anything else as [`Failure::Core`].
+    fn from(error: apvm_core::Error) -> Self {
+        match error {
+            apvm_core::Error::Sites(error) => Self::Sites(error),
+            other => Self::Core(other),
+        }
+    }
+}
+
+/// An apvm error's stable code (plan §4.5): the deploy refusal's own
+/// (`invalid_input`, `variant_conflict`, `package_invalid`,
+/// `confirmation_required`); `invalid_input` for what the user can fix in
+/// the arguments or the config (an unknown project, repository, release
+/// or git reference, a private repository without a token, a release
+/// without the assets); `build_failed` for every other failure of the
+/// build (git, GitHub, the build's own commands, the cache, I/O). A config
+/// file that cannot be read is [`Failure::Config`]'s.
+///
+/// # Arguments
+///
+/// * `error` - The error
+pub fn core_code(error: &apvm_core::Error) -> &'static str {
+    use apvm_core::Error as E;
+    match error {
+        E::Deploy(error) => error.code(),
+        E::Sites(error) => error.code().as_str(),
+        E::ProjectNotFound(_)
+        | E::RepositoryNotFound(_)
+        | E::PrivateRepoNoToken { .. }
+        | E::Config(_)
+        | E::RefNotFound(_)
+        | E::ReleaseNotFound { .. }
+        | E::NoMatchingReleaseAssets { .. }
+        | E::ReleasesNotAvailable { .. } => Code::InvalidInput.as_str(),
+        _ => BUILD_FAILED,
+    }
+}
+
+/// The code of a build that failed (plan §4.5, P8.6).
+pub const BUILD_FAILED: &str = "build_failed";
 
 /// `--json` body of a failure.
 #[derive(Serialize)]
@@ -845,6 +905,47 @@ mod tests {
             Err(error) => error,
             Ok(()) => panic!("port 0 and a key path with a space are refused"),
         }
+    }
+
+    #[test]
+    fn apvm_errors_have_the_codes_of_their_cause() {
+        use apvm_core::Error as E;
+        let fixable = [
+            E::ProjectNotFound("nope".into()),
+            E::RefNotFound("Branch 'x' not found".into()),
+            E::Config("invalid JSON".into()),
+            E::ReleaseNotFound {
+                tag: "v9".into(),
+                repo: "o/r".into(),
+            },
+        ];
+        for error in &fixable {
+            assert_eq!(core_code(error), "invalid_input", "{error:?}");
+        }
+        let failed = [
+            E::Git("clone failed".into()),
+            E::Build("composer failed".into()),
+            E::Io(io::Error::other("disk")),
+        ];
+        for error in &failed {
+            assert_eq!(core_code(error), BUILD_FAILED, "{error:?}");
+        }
+        // The message stays the one `apvm build` prints.
+        let missing = Failure::from(E::RefNotFound("Branch 'x' not found".into()));
+        assert_eq!(missing.to_string(), "Git error: Branch 'x' not found");
+    }
+
+    #[test]
+    fn an_unreadable_config_is_invalid_input() {
+        let unreadable = Failure::Config(apvm_core::Error::Io(io::Error::from(
+            io::ErrorKind::PermissionDenied,
+        )));
+        assert_eq!(unreadable.code(), "invalid_input");
+        assert_eq!(unreadable.exit_code(), 1);
+        assert!(
+            unreadable.to_string().starts_with("IO error: "),
+            "{unreadable}"
+        );
     }
 
     #[test]

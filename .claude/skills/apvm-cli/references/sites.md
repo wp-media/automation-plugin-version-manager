@@ -5,11 +5,11 @@ apvm keeps the WordPress sites it can deploy to in a **site inventory**: SSH
 default SSH settings every server inherits. This release ships the server,
 site and group commands (`apvm server …`, `apvm site …`, `apvm group …`)
 the read-only plugin commands, `apvm wp list`, `apvm wp status`,
-`apvm wp is-installed` and `apvm wp is-active`, `apvm wp install
---zip` / `activate` / `deactivate` / `uninstall` / `reset` / `delete`,
-which change plugins, `apvm wp ownership`, which checks and repairs
-plugin files' ownership, and `apvm wp run`, any WP-CLI command;
-installing apvm builds comes later.
+`apvm wp is-installed` and `apvm wp is-active`, `apvm wp install`
+(zips and apvm builds) / `activate` / `deactivate` / `uninstall` /
+`reset` / `delete`, which change plugins, `apvm wp ownership`, which
+checks and repairs plugin files' ownership, and `apvm wp run`, any
+WP-CLI command.
 
 Only the connection tests and `apvm wp` connect to your servers: `apvm
 server test`, `apvm site test`, the test `server add` / `site add` run
@@ -20,7 +20,7 @@ before saving (see
 (all read-only),
 [`apvm wp activate | deactivate`](#apvm-wp-activate--deactivate--change-plugins),
 [`apvm wp uninstall | reset | delete`](#apvm-wp-uninstall--reset--delete--remove-plugins),
-[`apvm wp install --zip`](#apvm-wp-install---zip--install-plugin-zips),
+[`apvm wp install`](#apvm-wp-install--install-plugin-zips-and-apvm-builds),
 [`apvm wp ownership`](#apvm-wp-ownership--owner-group-and-group-bits),
 [`apvm wp run`](#apvm-wp-run--any-wp-cli-command) and
 [`apvm site unlock`](#site-unlock).
@@ -1121,18 +1121,64 @@ apvm wp delete --all-sites --project backwpup -y    # files only
 apvm wp uninstall -s locked-site akismet --allow-file-mods -y
 ```
 
-## `apvm wp install --zip` — install plugin zips
+## `apvm wp install` — install plugin zips and apvm builds
 
 ```
-apvm wp install TARGETS --zip <FILE>… [--if-installed fail|skip|replace|reinstall | --force]
+apvm wp install TARGETS SOURCES [--if-installed fail|skip|replace|reinstall | --force]
                 [--activate [--network] [--keep-siblings]] [--no-health-check]
                 [--allow-file-mods] RUN
+SOURCES (at least one): [<PLUGIN> <GIT_REF> [--variants <V>[,<V>]] [-v|--ver <VERSION>] [--no-cache]]
+                        [--zip <FILE>]…
 ```
 
 The same flow, lock, output, `--json` and exit codes as
 [activate / deactivate](#apvm-wp-activate--deactivate--change-plugins)
-(run log `<UTC time>-install.log`). The plugins are the zips' (no
-PLUGINS group).
+(run log `<UTC time>-install.log`). The plugins are the sources' (no
+PLUGINS group): the zips', then the build's.
+
+- **A build** (`<PLUGIN> <GIT_REF>`: the plugin and reference of `apvm
+  build`, PR/branch/tag/commit/`release:`; `--ver`, `--no-cache` as
+  there; one build per command, combinable with zips). `--variants` is
+  **required** for a plugin with several (BackWPup: `free`, `pro-de`,
+  `pro-en`; no builder default, never a silent choice); `free,pro-en`
+  installs both side by side from one build; `pro-de,pro-en` is
+  `variant_conflict` (one slug); a variant the plugin lacks, or variants
+  for a plugin without them, is `invalid_input`. These are checked before
+  any site is reached (exit 1), from apvm's registry alone (no config,
+  token, cache or `gh`), as is a `--zip` whose slug the build installs
+  too (`variant_conflict`, naming the zip and the build); a `<PLUGIN>`
+  ending in `.zip` is refused by clap with `did you mean --zip <FILE>?`.
+  The output starts with `Source   backwpup free,pro-en · PR #123[ ·
+  version 9.99.99] (built after confirmation; cache used when possible |
+  cache bypassed)` (read unresolved: `pr:N` reads `PR #N`; a bare `N` or
+  `#N`, a PR first and else a branch of that name, reads `PR #N or branch
+  N`; other references as typed); the plan installs the slugs the builder
+  declares (`install free → …`). The build runs **after the
+  confirmation**, and only when some site runs a step: `--dry-run` never
+  builds, nor a run whose items are all skipped or blocked (reported as
+  planned); only then are the config loaded, the token resolved and the
+  cache opened. It is shown like `apvm build` (`Building …`, a spinner or,
+  with `--verbose`, every command; `Reference: …`; `Build complete: …`,
+  `Commit:`, `Version:`, `Artifacts:`, `Source: all from cache | all
+  built | all downloaded | …`; on stderr with `--json`), cache-aware,
+  into a private temp dir removed after the apply. Each built zip is
+  inspected and must install to its declared slug and variant. A build
+  that fails changes nothing (`build_failed`, exit 1; `invalid_input` for
+  a missing branch, tag or commit, an unknown release, a missing token, an
+  unreadable config file, …). Ctrl-C ends apvm at once, as for any
+  command (no site is locked or staged during the build); a temp dir it
+  leaves behind is removed by a later build once a day old (only this
+  user's `0700` `apvm-deploy-*` directories no run still holds locked,
+  links never followed). If
+  binding the built packages adds a
+  confirmation reason (`network_restore`), it asks again (no terminal:
+  `confirmation_required`; `-y` applies). The run log records `build:
+  project <p> ref '<ref>' variants <v,…|-> version '<v>'|- no-cache
+  <yes|no>` (typed text quoted, a `'` inside written `'\''`, as for the
+  zip's file), and a run that fails before its report (a refused plan, a
+  failed build, no confirmation) ends its log with
+  `failed: <code>: <message>` and prints `Log: <path>` on stderr. Private repositories (BackWPup, WP Rocket) need a
+  GitHub token (`GITHUB_TOKEN`, `GH_TOKEN`, `gh`, or the config's).
 
 - **Zips first, locally:** each `--zip` (repeatable, in order) must be a
   regular `*.zip` file ≤ 256 MiB with exactly one top-level folder (the
@@ -1207,6 +1253,8 @@ PLUGINS group).
   `staging_cleanup_failed`, `staging_left_in_flight`.
 
 ```sh
+apvm wp install -g qa backwpup 123 --variants pro-en --activate --force   # build PR 123, then install
+apvm wp install -s shop imagify release:latest-stable --dry-run           # plan only, nothing built
 apvm wp install -g qa --zip ./child.zip --zip ./parent.zip --activate   # parent activated first
 apvm wp install -s shop --zip backwpup-pro.zip --force -y               # replace files, data kept
 apvm wp install --all-sites --zip akismet.zip --if-installed skip --dry-run

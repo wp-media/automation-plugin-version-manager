@@ -13,7 +13,13 @@
 //! - a `backwpup-pro` zip of variant pro-de installed, then one of pro-en
 //!   with `--force`: the plan reads the installed variant from its marker
 //!   as each site's identity (`replaces pro-de 5.7.6 → pro-en 5.7.7`) and
-//!   the result says `replaced pro-de 5.7.6 → pro-en 5.7.7`.
+//!   the result says `replaced pro-de 5.7.6 → pro-en 5.7.7`;
+//! - `apvm wp install backwpup release:latest-stable --variants free`
+//!   (P8.6; also gated by `APVM_E2E_BUILD=1` and a `GITHUB_TOKEN` or
+//!   `GH_TOKEN`, as the repository is private): the dry run builds
+//!   nothing; applied, the release is downloaded once, shown like `apvm
+//!   build` shows it, installed and activated on both sites; a second run
+//!   with `--if-installed skip` builds nothing.
 //!
 //! Gated like `cli_wp_e2e.rs` (`APVM_E2E_SITES=1`, `eval "$(tests/e2e/
 //! sites/harness.sh env)"`). The test resets both sites with
@@ -281,4 +287,92 @@ fn replacing_pro_de_with_pro_en_names_both_variants() {
             "{site}"
         );
     }
+}
+
+/// The GitHub token a release download of the private BackWPup repository
+/// needs, when the network build E2E is enabled (`APVM_E2E_BUILD=1`).
+fn build_token() -> Option<std::ffi::OsString> {
+    if std::env::var("APVM_E2E_BUILD").as_deref() != Ok("1") {
+        eprintln!("skipped: set APVM_E2E_BUILD=1 for the network build E2E");
+        return None;
+    }
+    let token = std::env::var_os("GITHUB_TOKEN").or_else(|| std::env::var_os("GH_TOKEN"));
+    if token.is_none() {
+        eprintln!("skipped: the BackWPup release needs GITHUB_TOKEN or GH_TOKEN");
+    }
+    token
+}
+
+#[test]
+fn a_release_build_installs_and_activates_on_both_sites() {
+    let Some(harness) = Harness::get() else {
+        return;
+    };
+    let Some(token) = build_token() else {
+        return;
+    };
+    let _sites = sites_lock();
+    harness.reset(&SITES);
+    let _reset = Reset;
+    let lab = Lab::new(&harness, true);
+    let env = [("GITHUB_TOKEN", token.as_os_str())];
+    let run = |extra: &[&str]| {
+        let args: Vec<&str> = [
+            "wp",
+            "install",
+            "-g",
+            "qa",
+            "backwpup",
+            "release:latest-stable",
+            "--variants",
+            "free",
+        ]
+        .into_iter()
+        .chain(extra.iter().copied())
+        .collect();
+        lab.sandbox.run_with_env(&args, &env)
+    };
+    // --dry-run: the source and the plan, nothing built or changed.
+    let out = run(&["--activate", "--dry-run"]);
+    assert_exit(&out, 0);
+    let text = stdout(&out);
+    assert!(
+        text.starts_with(
+            "Source   backwpup free · release:latest-stable (built after confirmation; cache \
+             used when possible)\n"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("Build complete"), "{text}");
+    assert!(text.ends_with("Dry run: nothing changed.\n"), "{text}");
+    for site in SITES {
+        assert_eq!(status(&harness, site, "backwpup"), "absent", "{site}");
+    }
+    // Applied (a fresh install asks nothing): downloaded once, summarized
+    // like `apvm build`, installed and activated on both sites.
+    let out = run(&["--activate"]);
+    assert_exit(&out, 0);
+    let text = stdout(&out);
+    assert!(
+        text.contains("Building backwpup free · release:latest-stable\n"),
+        "{text}"
+    );
+    assert!(text.contains("  Reference: release '"), "{text}");
+    assert_eq!(text.matches("Build complete: ").count(), 1, "{text}");
+    assert!(text.contains("  Source: all downloaded\n"), "{text}");
+    assert_eq!(text.matches("done  installed ").count(), 2, "{text}");
+    for site in SITES {
+        assert_eq!(status(&harness, site, "backwpup"), "active", "{site}");
+    }
+    assert_eq!(staging_dirs(&harness), "", "staging removed");
+    // Installed everywhere, `skip`: no site runs a step, nothing built.
+    let out = run(&["--if-installed", "skip"]);
+    assert_exit(&out, 0);
+    let text = stdout(&out);
+    assert!(!text.contains("Build complete"), "{text}");
+    assert_eq!(
+        text.matches("skipped  already installed").count(),
+        2,
+        "{text}"
+    );
 }
