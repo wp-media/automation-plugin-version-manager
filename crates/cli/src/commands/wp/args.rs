@@ -7,13 +7,15 @@
 //!   [--exclude]`), exactly one form.
 //! - [`RunArgs`]: what every command that changes sites shares
 //!   (`--dry-run`, `-y`, `--json`, `-j`, `--lock-wait`).
+//! - [`FileModArgs`]: `--allow-file-mods`, on the commands that change
+//!   plugin files only.
 //! - [`slugs`]: plugin slugs typed on the command line, checked by the
 //!   library's rule and named as typed when refused.
 
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
-use apvm_sites::ops::model::PluginSelection;
+use apvm_sites::ops::model::{PlanOptions, PluginSelection};
 use apvm_sites::ops::runner::{self, MAX_JOBS};
 use apvm_sites::wp::Slug;
 use apvm_sites::{Error, Problem, Targets, printable};
@@ -128,7 +130,7 @@ impl PluginArgs {
 
 /// What every command that changes sites shares (plan §5.1 RUN; the
 /// confirmation rules are [`lifecycle::confirm`](super::lifecycle::confirm)).
-/// `--allow-file-mods` comes with the commands it applies to (P7.3, P8.3).
+/// `--allow-file-mods` is [`FileModArgs`], on the commands it applies to.
 #[derive(Args, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RunArgs {
     /// Print the plan; change nothing
@@ -147,6 +149,26 @@ pub struct RunArgs {
     // "60" is the library's `DEFAULT_LOCK_WAIT` (a test pins it).
     #[arg(long, value_name = "SECS", default_value = "60", value_parser = lock_wait_parser)]
     pub lock_wait: Duration,
+}
+
+/// `--allow-file-mods` (plan §5.1 RUN, §6.7): only on the commands that
+/// change plugin files (`uninstall`, `reset`, `delete`, `install`), so the
+/// others refuse it (clap, exit 2).
+#[derive(Args, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FileModArgs {
+    /// Change plugin files even on sites that set DISALLOW_FILE_MODS
+    /// (otherwise blocked there: file_mods_disallowed)
+    #[arg(long)]
+    pub allow_file_mods: bool,
+}
+
+impl FileModArgs {
+    /// The planner options the flag makes.
+    pub fn options(self) -> PlanOptions {
+        PlanOptions {
+            allow_file_mods: self.allow_file_mods,
+        }
+    }
 }
 
 /// The longest `--lock-wait`: a day. A lock nobody refreshes is broken
@@ -338,6 +360,31 @@ mod tests {
         assert!(parse(&["--jobs", "8"]).is_ok());
         let error = parse(&["-j", "0"]).unwrap_err();
         assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+        assert_eq!(error.exit_code(), 2);
+    }
+
+    /// A command with the file-mods flag only.
+    #[derive(Parser, Debug)]
+    struct FileModCli {
+        /// The flag.
+        #[command(flatten)]
+        file_mods: FileModArgs,
+    }
+
+    #[test]
+    fn allow_file_mods_is_off_by_default_and_reaches_the_plan_options() {
+        let parse = |args: &[&str]| {
+            let argv = std::iter::once("apvm").chain(args.iter().copied());
+            FileModCli::try_parse_from(argv).map(|cli| cli.file_mods.options())
+        };
+        assert_eq!(parse(&[]).unwrap(), PlanOptions::default());
+        assert_eq!(
+            parse(&["--allow-file-mods"]).unwrap(),
+            PlanOptions {
+                allow_file_mods: true
+            }
+        );
+        let error = parse(&["--allow-file-mods=yes"]).unwrap_err();
         assert_eq!(error.exit_code(), 2);
     }
 

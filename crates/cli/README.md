@@ -16,7 +16,7 @@ This crate produces the `apvm` binary. All heavy logic is delegated to [`apvm-co
 | `server`    | Manage the SSH servers of the site inventory, and test SSH to them          |
 | `site`      | Manage the WordPress sites of the site inventory, and probe them over SSH   |
 | `group`     | Manage the groups of sites of the site inventory (never connects to them)   |
-| `wp`        | Plugins on the inventory's sites, over SSH (`list`, `status`, `is-installed`, `is-active`, `activate`, `deactivate`) |
+| `wp`        | Plugins on the inventory's sites, over SSH (`list`, `status`, `is-installed`, `is-active`, `activate`, `deactivate`, `uninstall`, `reset`, `delete`) |
 | `skill`     | Install or remove the Claude Code skill for apvm (project-local or global)  |
 | `update`    | Download and install the latest APVM release                                |
 | `uninstall` | Remove the APVM binary from this system                                     |
@@ -464,8 +464,8 @@ changes while you answer).
 
 Works on the plugins of the inventory's sites over SSH, as each site's
 identity (the probe of `site test`). `list`, `status`, `is-installed` and
-`is-active` are read-only; `activate` and `deactivate` change plugins;
-`run` runs any WP-CLI command.
+`is-active` are read-only; `activate`, `deactivate`, `uninstall`, `reset`
+and `delete` change plugins; `run` runs any WP-CLI command.
 
 ```sh
 apvm wp list -s shop                              # every plugin, variants annotated
@@ -476,6 +476,9 @@ apvm wp status -g qa backwpup-pro --expect active --variant pro-en --version 5.7
 apvm wp is-active -s shop backwpup-pro --quiet && echo "pro is active"
 apvm wp activate -g qa backwpup-pro -y            # switches an active backwpup off first
 apvm wp deactivate -s shop broken-plugin --no-load
+apvm wp uninstall -g qa backwpup-pro -y           # deactivate, then data + files
+apvm wp reset -s shop backwpup --activate -y      # data only, then active again
+apvm wp delete -s shop --all --exclude akismet --dry-run
 apvm wp run -s shop -- option get siteurl         # WP-CLI's raw output and exit code
 apvm wp run -g qa -y -- cache flush               # may write: asks, or -y
 ```
@@ -488,6 +491,9 @@ apvm wp run -g qa -y -- cache flush               # may write: asks, or -y
 | `is-active <SLUG>…` | targets; `--network` (network-active only), `--quiet` or `--json` |
 | `activate` | targets; PLUGINS (as `status`); `--network`, `--keep-siblings`, `--no-health-check`; RUN: `--dry-run`, `-y`/`--yes`, `--json`, `-j`/`--jobs <N>`, `--lock-wait <SECS>` (default 60, 0–86400) |
 | `deactivate` | targets; PLUGINS; `--no-load`; RUN |
+| `uninstall` | targets; PLUGINS; `--allow-file-mods`; RUN |
+| `reset` | targets; PLUGINS; `--activate [--keep-siblings]`, `--allow-file-mods`; RUN |
+| `delete` | targets; PLUGINS; `--allow-file-mods`; RUN |
 | `run -- <WP-CLI ARGS>…` | targets; `--timeout <SECS>` (1–1500), `-y`/`--yes`, `--json`, `-j`/`--jobs <N>`, `--lock-wait <SECS>`; WP-CLI's arguments after `--`, verbatim |
 
 Each site is probed, then `wp plugin list` runs with plugins skipped, then
@@ -546,6 +552,23 @@ activated · boots`; exit 0 when every item is done, no-op or skipped,
 else 1 (`--dry-run`: 1 when anything is blocked). `--json`: schema 1 (dry
 run, result or aborted). Full reference:
 [`references/sites.md`](../../.claude/skills/apvm-cli/references/sites.md#apvm-wp-activate--deactivate--change-plugins).
+
+`uninstall` (data + files), `reset` (data and translations; files kept)
+and `delete` (files; data kept) always ask first and remove in two
+phases: active targets are deactivated first, each verified, then `wp
+plugin uninstall [--skip-delete]` or `wp plugin delete` runs in a process
+that did not load the plugin, so its uninstall routine runs (WP-CLI's own
+`--deactivate` loads it first). `uninstall` and `delete` (not `reset`)
+check the plugin folder's owner and group: at plan time a foreign owner
+blocks the item before anything runs (`ownership_unfixable`, with the
+gated command an administrator can run), and right before the removal a
+wrong group is repaired without root. A sibling sharing data is never touched; the plan notes
+whether that data is kept (sibling active) or removed. `reset --activate`
+activates again (restores an active plugin; an inactive one switches an
+active sibling off unless `--keep-siblings`). Sites that set
+`DISALLOW_FILE_MODS` block all three (`file_mods_disallowed`) unless
+`--allow-file-mods`. Full reference:
+[`references/sites.md`](../../.claude/skills/apvm-cli/references/sites.md#apvm-wp-uninstall--reset--delete--remove-plugins).
 
 `run` runs one WP-CLI command per site under the site lock, as the site's
 identity and WordPress user, its arguments quoted in a stdin script (no

@@ -950,3 +950,58 @@ mod hermetic {
         assert!(listing.error.is_some(), "{listing:?}");
     }
 }
+
+#[test]
+fn the_owner_precheck_blocks_only_a_foreign_owner_or_a_failed_listing() {
+    let expected = expected(0o2775);
+    let akismet = entry("akismet");
+    let mirror = Allowed {
+        repair: true,
+        root_asked: false,
+    };
+    // Every entry the expected owner's, or a find that cannot tell: clear.
+    assert_eq!(
+        precheck(found(0), expected, &akismet, mirror),
+        OwnerPrecheck::Clear
+    );
+    let busybox = Listing {
+        unsupported: true,
+        error: Some("exit 65".into()),
+        ..Listing::default()
+    };
+    assert_eq!(
+        precheck(busybox, expected, &akismet, mirror),
+        OwnerPrecheck::Clear
+    );
+    // Another owner: the entries, the gated command, nothing ran.
+    let path = "'/var/www/a b/wp-content/plugins/akismet'";
+    let OwnerPrecheck::Foreign(message) = precheck(found(2), expected, &akismet, mirror) else {
+        panic!("a foreign owner is not clear");
+    };
+    for part in [
+        "the ownership of '/var/www/a b/wp-content/plugins/akismet' does not match: 2 entries \
+         not owned by uid 33: e0, e1",
+        &format!(
+            "l=$(find {path} ! -type d -links +1 -print) && test -z \"$l\" && chown -R -P -h \
+             -- +33:+33 {path}"
+        ),
+        "found before any step ran, so nothing was changed",
+    ] {
+        assert!(message.contains(part), "{part}: {message}");
+    }
+    assert!(!message.contains("chgrp"), "{message}");
+    // A listing that failed fails closed; a check-only site says so.
+    let unread = Listing {
+        error: Some("exit 1: find: Permission denied".into()),
+        ..Listing::default()
+    };
+    let check_only = Allowed {
+        repair: false,
+        root_asked: false,
+    };
+    let OwnerPrecheck::Foreign(message) = precheck(unread, expected, &akismet, check_only) else {
+        panic!("a failed listing is not clear");
+    };
+    assert!(message.contains("the check failed: exit 1"), "{message}");
+    assert!(message.contains("not repaired"), "{message}");
+}
