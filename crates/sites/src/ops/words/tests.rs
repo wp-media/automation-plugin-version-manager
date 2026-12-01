@@ -826,3 +826,20 @@ fn every_package_warning_has_a_stable_kind() {
         assert_eq!(package_warning_kind(&warning), kind, "{warning:?}");
     }
 }
+
+#[test]
+fn the_ownership_precaution_agrees_with_how_many_commands_there_are() {
+    assert_eq!(
+        ownership_precaution(1),
+        format!("apvm never runs this as root; review it, then run it as root {PRECAUTION}")
+    );
+    for many in [0, 2, 3] {
+        assert_eq!(
+            ownership_precaution(many),
+            format!(
+                "apvm never runs these as root; review them, then run them as root {PRECAUTION}"
+            ),
+            "{many}"
+        );
+    }
+}

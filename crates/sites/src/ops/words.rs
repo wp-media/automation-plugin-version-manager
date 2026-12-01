@@ -15,6 +15,7 @@ use super::lock::LockWarning;
 use super::model::{
     Action, Cause, Disposition, Now, PlanNote, PlanWarning, SiteVariant, SkipReason,
 };
+use super::ownership::PRECAUTION;
 use super::plan::PlannedSource;
 use super::report::{ItemWarning, OWNERSHIP_OFF, SiteWarning};
 use super::staging::StagingWarning;
@@ -569,6 +570,22 @@ pub fn package_warning_kind(warning: &PackageWarning) -> &'static str {
         PackageWarning::SeveralPluginFiles { .. } => "package_several_plugin_files",
         PackageWarning::AmbiguousVariant { .. } => "package_ambiguous_variant",
     }
+}
+
+/// The precaution under an administrator's ownership commands (plan
+/// §6.8): `apvm never runs this as root; review it, then run it as root
+/// only while …` (`these`/`them` for several).
+///
+/// # Arguments
+///
+/// * `commands` - How many commands there are
+pub fn ownership_precaution(commands: usize) -> String {
+    let (this, them) = if commands == 1 {
+        ("this", "it")
+    } else {
+        ("these", "them")
+    };
+    format!("apvm never runs {this} as root; review {them}, then run {them} as root {PRECAUTION}")
 }
 
 /// `twice`, or `<n> times`.
