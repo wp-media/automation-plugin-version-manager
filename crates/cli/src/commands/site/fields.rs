@@ -322,12 +322,17 @@ pub(super) fn unset_parser() -> impl TypedValueParser<Value = Field> {
 /// argument error (exit 2).
 pub(super) fn ownership_parser() -> impl TypedValueParser<Value = OwnershipPolicy> {
     let values = OwnershipPolicy::ALL.map(|policy| {
-        PossibleValue::new(policy.as_str()).help(match policy {
-            OwnershipPolicy::Mirror => "Check owner, group and group bits; repair without root",
-            OwnershipPolicy::MirrorRoot => "As mirror, plus the guarded root chown",
-            OwnershipPolicy::Check => "Report only",
-            OwnershipPolicy::Off => "Neither check nor repair",
-        })
+        // `mirror-root` is deprecated: still accepted, never listed.
+        PossibleValue::new(policy.as_str())
+            .hide(policy == OwnershipPolicy::MirrorRoot)
+            .help(match policy {
+                OwnershipPolicy::Mirror => "Check owner, group and group bits; repair without root",
+                OwnershipPolicy::MirrorRoot => {
+                    "Deprecated: acts as mirror (apvm never runs chown as root)"
+                }
+                OwnershipPolicy::Check => "Report only",
+                OwnershipPolicy::Off => "Neither check nor repair",
+            })
     });
     PossibleValuesParser::new(values).try_map(|name| name.parse::<OwnershipPolicy>())
 }
@@ -508,5 +513,9 @@ mod tests {
             .try_get_matches_from(["t", "--ownership", "Mirror"])
             .expect_err("case matters");
         assert_eq!(refused.kind(), clap::error::ErrorKind::InvalidValue);
+        // The deprecated `mirror-root` is accepted but never offered.
+        let listed = refused.to_string();
+        assert!(listed.contains("mirror, check, off"), "{listed}");
+        assert!(!listed.contains("mirror-root"), "{listed}");
     }
 }
