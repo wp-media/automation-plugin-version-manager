@@ -2084,19 +2084,38 @@ impl Lab {
     /// (what fake-wp lists after installing it) with `headers` lines
     /// added; its path.
     fn plugin_zip(&self, slug: &str, headers: &str) -> String {
+        self.zip_of(&format!("{slug}.zip"), slug, "1.0", headers, &[])
+    }
+
+    /// `zips/<name>` in the lab: `<slug>/<slug>.php` at `version` with
+    /// `headers` lines added, and the `files` (`(path in the folder,
+    /// content)`); its path.
+    fn zip_of(
+        &self,
+        name: &str,
+        slug: &str,
+        version: &str,
+        headers: &str,
+        files: &[(&str, &str)],
+    ) -> String {
         use std::io::Write;
         let dir = self.path("zips");
         fs::create_dir_all(&dir).expect("zips");
         let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-        writer
-            .start_file(
-                format!("{slug}/{slug}.php"),
-                zip::write::SimpleFileOptions::default(),
-            )
-            .expect("entry");
-        let main = format!("<?php\n/**\n * Plugin Name: {slug}\n * Version: 1.0\n{headers} */\n");
-        writer.write_all(main.as_bytes()).expect("main file");
-        let path = dir.join(format!("{slug}.zip"));
+        let main =
+            format!("<?php\n/**\n * Plugin Name: {slug}\n * Version: {version}\n{headers} */\n");
+        let entries = std::iter::once((format!("{slug}.php"), main))
+            .chain(files.iter().map(|(p, c)| (p.to_string(), c.to_string())));
+        for (entry, content) in entries {
+            writer
+                .start_file(
+                    format!("{slug}/{entry}"),
+                    zip::write::SimpleFileOptions::default(),
+                )
+                .expect("entry");
+            writer.write_all(content.as_bytes()).expect("content");
+        }
+        let path = dir.join(name);
         fs::write(&path, writer.finish().expect("zip").into_inner()).expect("write");
         path.to_str().expect("UTF-8 path").to_string()
     }
@@ -2159,10 +2178,16 @@ fn wp_install_stages_installs_and_activates_zips_in_dependency_order() {
     let out = run(&["--activate", "--dry-run"]);
     assert_exit(&out, 0);
     let text = stdout(&out);
-    assert!(text.starts_with("Packages\n  child   1.0  "), "{text}");
-    assert!(text.contains("\n  parent  1.0  "), "{text}");
     assert!(
-        text.contains("install → check/repair ownership → activate → boot check"),
+        text.starts_with(
+            "Packages\n  PLUGIN  VARIANT  VERSION  FILE\n  child   —        1.0      "
+        ),
+        "{text}"
+    );
+    assert!(text.contains("\n  parent  —        1.0      "), "{text}");
+    // The plan shows the version each install brings.
+    assert!(
+        text.contains("install 1.0 → check/repair ownership → activate → boot check"),
         "{text}"
     );
     assert!(text.ends_with("Dry run: nothing changed.\n"), "{text}");
@@ -2173,7 +2198,10 @@ fn wp_install_stages_installs_and_activates_zips_in_dependency_order() {
     let out = run(&["--activate"]);
     assert_exit(&out, 0);
     let text = stdout(&out);
-    assert!(text.contains("✓ lab  child   done  installed · "), "{text}");
+    assert!(
+        text.contains("✓ lab  child   done  installed 1.0 · "),
+        "{text}"
+    );
     assert!(text.contains("activated · boots\n"), "{text}");
     assert!(
         text.contains("  warn: lab: the server has no sha256sum, shasum or openssl: uploads are checked by size only\n"),
@@ -2238,6 +2266,22 @@ fn wp_install_stages_installs_and_activates_zips_in_dependency_order() {
         stderr(&out)
     );
     assert_eq!(lab.wp_changes().len(), before, "nothing sent");
+    // The plan names what the replacement brings; the plugin stays active.
+    let out = run(&["--force", "--dry-run"]);
+    assert_exit(&out, 0);
+    assert!(
+        stdout(&out).contains("replace files 1.0 → 1.0 (data kept, stays active) → "),
+        "{}",
+        stdout(&out)
+    );
+    let out = run(&["--force", "-y"]);
+    assert_exit(&out, 0);
+    assert!(
+        stdout(&out).contains("done  replaced 1.0 → 1.0 · active\n"),
+        "{}",
+        stdout(&out)
+    );
+    let before = lab.wp_changes().len();
     let out = run(&["--force", "-y", "--json"]);
     assert_exit(&out, 0);
     let doc = json(&out);
@@ -2259,6 +2303,102 @@ fn wp_install_stages_installs_and_activates_zips_in_dependency_order() {
             .all(|call| call.starts_with("plugin install ") && call.ends_with(" --force")),
         "{forced:?}"
     );
+}
+
+#[test]
+fn wp_install_reads_the_installed_variant_and_notes_its_replacement() {
+    let Some(lab) = Lab::new() else { return };
+    // backwpup-pro 1.0 installed as pro-en (its License.php marker).
+    lab.lifecycle_site("backwpup-pro inactive\n");
+    let license = "<?php $u = 'https://backwpup.de/';\n";
+    let de = lab.zip_of(
+        "pro-de.zip",
+        "backwpup-pro",
+        "5.7.7",
+        "",
+        &[("inc/Pro/License/License.php", license)],
+    );
+    let out = lab.run(&[
+        "wp",
+        "install",
+        "-s",
+        "lab",
+        "--zip",
+        &de,
+        "--force",
+        "--dry-run",
+    ]);
+    assert_exit(&out, 0);
+    let text = stdout(&out);
+    assert!(
+        text.contains("\n  backwpup-pro  pro-de   5.7.7    "),
+        "{text}"
+    );
+    assert!(
+        text.contains("pro-en 1.0 · inactive  replace files pro-en 1.0 → pro-de 5.7.7 (data kept)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  note: lab backwpup-pro: replaces pro-en 1.0 → pro-de 5.7.7\n"),
+        "{text}"
+    );
+    let out = lab.run(&[
+        "wp",
+        "install",
+        "-s",
+        "lab",
+        "--zip",
+        &de,
+        "--force",
+        "--dry-run",
+        "--json",
+    ]);
+    assert_exit(&out, 0);
+    let doc = json(&out);
+    let item = &doc["sites"][0]["items"][0];
+    assert_eq!(item["now"]["variant"], "pro-en", "{doc}");
+    assert_eq!(item["notes"][0]["kind"], "variant_replaced", "{doc}");
+    // The markers were read as the identity, before anything changed.
+    assert_eq!(lab.wp_changes(), Vec::<String>::new());
+    // A package warning reaches the JSON warnings, with its file.
+    let several = lab.zip_of(
+        "several.zip",
+        "gamma",
+        "1.0",
+        "",
+        &[("more.php", "<?php\n/* Plugin Name: More */\n")],
+    );
+    let out = lab.run(&[
+        "wp",
+        "install",
+        "-s",
+        "lab",
+        "--zip",
+        &several,
+        "--dry-run",
+        "--json",
+    ]);
+    assert_exit(&out, 0);
+    let doc = json(&out);
+    let warning = doc["warnings"]
+        .as_array()
+        .and_then(|all| {
+            all.iter()
+                .find(|w| w["kind"] == "package_several_plugin_files")
+        })
+        .unwrap_or_else(|| panic!("no package warning: {doc}"));
+    assert_eq!(warning["file"], several.as_str(), "{doc}");
+    // The run log lists the packages.
+    let logs = lab.run_logs();
+    let last = logs.iter().max().expect("a run log");
+    let log = fs::read_to_string(last).expect("log");
+    assert!(
+        log.contains(&format!(
+            "package 1: --zip {several} slug gamma variant — version 1.0 size "
+        )),
+        "{log}"
+    );
+    assert!(log.contains(" sha256 "), "{log}");
 }
 
 #[test]

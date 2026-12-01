@@ -27,6 +27,7 @@ use super::model::{PackageSource, PlanNote, PlanWarning, SiteVariant, VariantCon
 use crate::hints::{FamilyTraits, PluginHint, PluginHints, ProjectHints};
 use crate::package::VariantDetection;
 use crate::package::rules::detect_variant;
+use crate::problem::{printable, quoted_path};
 use crate::remote::{Identity, Statement, Word};
 use crate::wp::Slug;
 
@@ -165,7 +166,7 @@ pub(crate) struct SourceCheck {
     pub(crate) kept: Vec<PackageSource>,
     /// Their slugs, by index.
     pub(crate) slugs: Vec<Slug>,
-    /// One per dropped repeat.
+    /// One per kept source that was repeated, with its count.
     pub(crate) warnings: Vec<PlanWarning>,
     /// Kept sources that install a slug another kept source installs too.
     pub(crate) conflicts: BTreeMap<usize, VariantConflict>,
@@ -182,32 +183,81 @@ pub(crate) struct SourceCheck {
 /// * `slugs` - Each source's slug
 pub(crate) fn source_check(sources: Vec<PackageSource>, slugs: Vec<Slug>) -> SourceCheck {
     let mut check = SourceCheck::default();
+    // Copies given of each kept source, by its index.
+    let mut copies: Vec<usize> = Vec::new();
     for (source, slug) in sources.into_iter().zip(slugs) {
-        if check.kept.iter().any(|kept| same_source(kept, &source)) {
-            check.warnings.push(PlanWarning::DuplicateSource { slug });
+        if let Some(index) = check
+            .kept
+            .iter()
+            .position(|kept| same_source(kept, &source))
+        {
+            if let Some(count) = copies.get_mut(index) {
+                *count += 1;
+            }
             continue;
         }
         check.kept.push(source);
         check.slugs.push(slug);
+        copies.push(1);
     }
+    check.warnings = (check.slugs.iter().zip(copies))
+        .filter(|(_, copies)| *copies > 1)
+        .map(|(slug, copies)| PlanWarning::DuplicateSource {
+            slug: slug.clone(),
+            copies,
+        })
+        .collect();
     let mut by_slug: BTreeMap<&Slug, Vec<usize>> = BTreeMap::new();
     for (index, slug) in check.slugs.iter().enumerate() {
         by_slug.entry(slug).or_default().push(index);
     }
     for members in by_slug.into_values().filter(|m| m.len() > 1) {
-        let variants: Vec<String> = members
-            .iter()
+        let sources: Vec<&PackageSource> = (members.iter())
             .filter_map(|index| check.kept.get(*index))
+            .collect();
+        let variants: Vec<String> = (sources.iter())
             .map(|source| source.variant().unwrap_or("?").to_string())
             .collect();
+        let packages: Vec<String> = sources.iter().map(|source| described(source)).collect();
         for index in members {
             let conflict = VariantConflict::SameSlug {
                 variants: variants.clone(),
+                packages: packages.clone(),
             };
             check.conflicts.insert(index, conflict);
         }
     }
     check
+}
+
+/// A source as a conflict names it: a zip's file (quoted, escaped), then
+/// its variant when detected and its version (`?` without one); a build's
+/// project and variant.
+///
+/// # Arguments
+///
+/// * `source` - The source
+fn described(source: &PackageSource) -> String {
+    match source {
+        PackageSource::Zip(package) => {
+            let file = quoted_path(&package.path().display().to_string());
+            let version = package
+                .headers()
+                .version
+                .as_deref()
+                .map_or("?".into(), printable);
+            match source.variant() {
+                Some(variant) => format!("{file} {} {version}", printable(variant)),
+                None => format!("{file} {version}"),
+            }
+        }
+        PackageSource::Build {
+            project, variant, ..
+        } => match variant {
+            Some(variant) => format!("{} {}", printable(project), printable(variant)),
+            None => printable(project),
+        },
+    }
 }
 
 /// Whether two sources are the same package: zips with one SHA-256, or the
@@ -588,17 +638,30 @@ mod tests {
             build("bwu", "free", Some("free")),
             build("bwu", "pro", Some("pro-en")),
             build("bwu", "free", Some("free")),
+            build("bwu", "free", Some("free")),
+            build("bwu", "pro", Some("pro-en")),
         ];
         let slugs = sources.iter().map(|s| s.slug().unwrap()).collect();
         let check = source_check(sources, slugs);
         assert_eq!(check.kept.len(), 3);
         assert_eq!(check.slugs, [slug("pro"), slug("free"), slug("pro")]);
+        // One warning per repeated package, with its count, in kept order.
         assert_eq!(
             check.warnings,
-            [PlanWarning::DuplicateSource { slug: slug("free") }]
+            [
+                PlanWarning::DuplicateSource {
+                    slug: slug("free"),
+                    copies: 3
+                },
+                PlanWarning::DuplicateSource {
+                    slug: slug("pro"),
+                    copies: 2
+                }
+            ]
         );
         let conflict = VariantConflict::SameSlug {
             variants: vec!["pro-de".into(), "pro-en".into()],
+            packages: vec!["bwu pro-de".into(), "bwu pro-en".into()],
         };
         assert_eq!(
             check.conflicts,

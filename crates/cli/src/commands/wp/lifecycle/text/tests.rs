@@ -104,6 +104,7 @@ Plan
         sites: &[],
         warnings: &[],
         failed: &[],
+        sources: &[],
     };
     assert_eq!(plan_text(empty, &Users::new(), None), "No site to plan.\n");
     // A failure apvm site test cannot reproduce points to the run log.

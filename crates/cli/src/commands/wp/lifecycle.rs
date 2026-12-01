@@ -53,6 +53,29 @@ use crate::commands::inventory::{
     name_target_flags, print_json_failure,
 };
 
+/// What a command adds to its run besides the [`Job`] (`install --zip`'s
+/// packages): warnings for the `--json` document's top-level `warnings`,
+/// after the selection's and the plan's, and lines written at the start of
+/// the run log. Empty for the other commands.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunNotes {
+    /// The warnings.
+    pub warnings: Vec<RunWarning>,
+    /// The run log's lines (escaped by the log).
+    pub log: Vec<String>,
+}
+
+/// A warning about the run's input (a package), as `--json` shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunWarning {
+    /// Its stable kind (`package_symlinks`, …).
+    pub kind: &'static str,
+    /// The local file it is about, as given (escaped), if any.
+    pub file: Option<String>,
+    /// In words (escaped).
+    pub message: String,
+}
+
 /// What a lifecycle command asks for.
 #[derive(Debug, Clone)]
 pub struct Job<'a> {
@@ -173,6 +196,27 @@ pub async fn execute(
     context: &Context<'_>,
     control_dir: &Path,
 ) -> Result<(), Failure> {
+    execute_with(job, &RunNotes::default(), context, control_dir).await
+}
+
+/// [`execute`] with what the command adds to the run ([`RunNotes`]).
+///
+/// # Arguments
+///
+/// * `job` - What to do
+/// * `notes` - The run's own warnings and run log lines
+/// * `context` - The inventory, log directory and hints
+/// * `control_dir` - Where shared connections' sockets go
+///
+/// # Errors
+///
+/// [`execute`]'s.
+pub async fn execute_with(
+    job: Job<'_>,
+    notes: &RunNotes,
+    context: &Context<'_>,
+    control_dir: &Path,
+) -> Result<(), Failure> {
     let progress = ProgressRenderer::stderr(false);
     let mut terminal = Terminal::new();
     let console = &mut terminal.console();
@@ -183,7 +227,7 @@ pub async fn execute(
         ..
     } = job.run;
     let engine = |inventory| ManagerEngine::new(inventory, context, control_dir, jobs, lock_wait);
-    let result = run(job, context, console, &progress, engine).await;
+    let result = run_with(job, notes, context, console, &progress, engine).await;
     print_json_failure(&result, json, console);
     result
 }
@@ -210,12 +254,49 @@ pub async fn execute_or_refuse(
 ) -> Result<(), Failure> {
     match job {
         Ok(job) => execute(job, context, control_dir).await,
-        Err(failure) => {
-            let result = Err(failure);
-            print_json_failure(&result, json, &mut Terminal::new().console());
-            result
-        }
+        Err(failure) => refuse(failure, json),
     }
+}
+
+/// [`execute_or_refuse`] for a job with what the command adds to the run
+/// ([`RunNotes`]).
+///
+/// # Arguments
+///
+/// * `job` - The job and its notes, or the arguments' refusal
+/// * `json` - `--json`
+/// * `context` - The inventory, log directory and hints
+/// * `control_dir` - Where shared connections' sockets go
+///
+/// # Errors
+///
+/// The refusal, or [`execute`]'s.
+pub async fn execute_or_refuse_with(
+    job: Result<(Job<'_>, RunNotes), Failure>,
+    json: bool,
+    context: &Context<'_>,
+    control_dir: &Path,
+) -> Result<(), Failure> {
+    match job {
+        Ok((job, notes)) => execute_with(job, &notes, context, control_dir).await,
+        Err(failure) => refuse(failure, json),
+    }
+}
+
+/// Report the arguments' refusal (with `--json` also as a JSON document).
+///
+/// # Arguments
+///
+/// * `failure` - Why the arguments make no job
+/// * `json` - `--json`
+///
+/// # Errors
+///
+/// Always `failure`.
+fn refuse(failure: Failure, json: bool) -> Result<(), Failure> {
+    let result = Err(failure);
+    print_json_failure(&result, json, &mut Terminal::new().console());
+    result
 }
 
 /// How a run ended before its output.
@@ -228,7 +309,7 @@ enum Finish {
     Applied(Report, PlanRecord),
 }
 
-/// Run `job` with all I/O through `console`.
+/// [`run_with`] without notes (a job alone).
 ///
 /// # Arguments
 ///
@@ -240,11 +321,47 @@ enum Finish {
 ///
 /// # Errors
 ///
+/// [`run_with`]'s.
+#[cfg(test)]
+pub async fn run<E: Engine>(
+    job: Job<'_>,
+    context: &Context<'_>,
+    console: &mut Console<'_>,
+    progress: &dyn SiteReporter,
+    engine: impl FnOnce(Inventory) -> E,
+) -> Result<(), Failure> {
+    run_with(
+        job,
+        &RunNotes::default(),
+        context,
+        console,
+        progress,
+        engine,
+    )
+    .await
+}
+
+/// Run `job` with all I/O through `console`; what the command adds to the
+/// run ([`RunNotes`]): its log lines open the run log, its warnings join
+/// the `--json` document's.
+///
+/// # Arguments
+///
+/// * `job` - What to do
+/// * `notes` - The run's own warnings and run log lines
+/// * `context` - The inventory, log directory and hints
+/// * `console` - Where output, warnings and the question go
+/// * `progress` - Shows the run's progress
+/// * `engine` - Makes the engine from the loaded inventory
+///
+/// # Errors
+///
 /// A refusal before any site is reached (inventory, targets, request; exit
 /// 1); [`Failure::ConfirmationRequired`] without a terminal;
 /// [`Failure::NotDone`] when an item is not done (after the report).
-pub async fn run<E: Engine>(
+pub async fn run_with<E: Engine>(
     job: Job<'_>,
+    notes: &RunNotes,
     context: &Context<'_>,
     console: &mut Console<'_>,
     progress: &dyn SiteReporter,
@@ -262,6 +379,9 @@ pub async fn run<E: Engine>(
     check_request(&job, context)?;
     let engine = engine(inventory);
     let log = start_log(context.log_dir, job.request.kind().as_str(), console);
+    if let Some(log) = &log {
+        notes.log.iter().for_each(|line| log.note(line));
+    }
     let finish = {
         let mut reporters: Vec<&dyn SiteReporter> = vec![progress];
         if let Some(log) = &log {
@@ -272,7 +392,8 @@ pub async fn run<E: Engine>(
         plan_and_apply(&job, &engine, console, &reporter, log_path).await
     };
     let log = log.and_then(|log| finish_log(log, console));
-    report(finish?, &job, &resolved.warnings, log.as_deref(), console)
+    let warnings = (&resolved.warnings[..], &notes.warnings[..]);
+    report(finish?, &job, warnings, log.as_deref(), console)
 }
 
 /// Refuse a request no site can satisfy (an unknown project, no slug)
@@ -416,7 +537,8 @@ fn ask(
 ///
 /// * `finish` - How it ended
 /// * `job` - What was asked
-/// * `warnings` - What to know about the selection of sites
+/// * `warnings` - What to know about the selection of sites, then the
+///   run's own ([`RunNotes::warnings`])
 /// * `log` - The run log, if one was written whole
 /// * `console` - Where it goes
 ///
@@ -427,7 +549,7 @@ fn ask(
 fn report(
     finish: Finish,
     job: &Job<'_>,
-    warnings: &[TargetWarning],
+    (warnings, own): (&[TargetWarning], &[RunWarning]),
     log: Option<&Path>,
     console: &mut Console<'_>,
 ) -> Result<(), Failure> {
@@ -446,7 +568,7 @@ fn report(
                     parts,
                     &users,
                     confirmation.as_ref(),
-                    warnings,
+                    (warnings, own),
                     log,
                 )?;
                 console.print(&document);
@@ -462,7 +584,8 @@ fn report(
         }
         Finish::Applied(report, plan) => {
             if json {
-                console.print(&json::result_json(&report, &plan, warnings, log)?);
+                let document = json::result_json(&report, &plan, (warnings, own), log)?;
+                console.print(&document);
             } else {
                 console.print(&format!("\n{}", text::result_text(&report, &plan, log)));
             }

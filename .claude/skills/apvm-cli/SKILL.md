@@ -670,8 +670,9 @@ identity (see the probe under `apvm site`). Full reference:
   reset both with `--activate`, else `variant_conflict`).
 - **Install --zip:** each zip is inspected first (one top-level folder =
   the slug, a `Plugin Name` header; a refused zip is `package_invalid`,
-  exit 1, nothing reached) and listed under `Packages` (slug, variant,
-  version, file; `warn:` lines). Per site, under its lock, every package
+  exit 1, nothing reached) and listed under `Packages` (`PLUGIN VARIANT
+  VERSION FILE`, `warn:` lines; with `--json` the warnings join the
+  document's `warnings`, kinds `package_*` with `file`). Per site, under its lock, every package
   is uploaded to a private staging dir and checked (SHA-256, or size with
   a `no_checksum_tool` warning) before the first step, then `wp plugin
   install` (verified: main file + version), ownership, `--activate` in
@@ -682,7 +683,11 @@ identity (see the probe under `apvm site`). Full reference:
   `Requires PHP`/`Requires at least` the site does not meet is `blocked`
   `requirements_unmet`; `DISALLOW_FILE_MODS` blocks unless
   `--allow-file-mods`; a same-version replace is `done` with a
-  `replace_unconfirmed` warning. A fresh install asks nothing.
+  `replace_unconfirmed` warning. A fresh install asks nothing. The plan
+  reads an installed plugin's variant (marker) and notes `replaces pro-de
+  5.7.6 → pro-en 5.7.7`; actions/results name versions (`install 1.2.0`,
+  `replaced 1.0 → 2.0 · active`). An upload is hashed as it streams: a
+  zip changed since its inspection is `package_invalid`.
 - **Output:** the plan (`SITE  PLUGIN  NOW  ACTIONS`, `note:`/`warn:`),
   then `Results` (`✓ shop  backwpup-pro  done  backwpup switched off ·
   activated · boots`; failures with `stopped at:` command, exit, stderr),
@@ -873,7 +878,7 @@ Required for private repos and PR builds. Recommended for public repos
 | `Error: <kind> '<id>' was not added: its test failed (<code>)…` | `server add`/`site add` tested the record, the test failed, and it was not saved (answered no, or stdin is not a terminal). Fix the problem, or pass `--no-test`. |
 | `Error: N of M sites failed the test` / `site '<id>' failed its test (<code>)` | `site test` (or `server test`) printed every result; at least one failed. Exit 1. With `--json` the report has `"ok": false`. |
 | `Error: N of M sites could not be listed` / `site '<id>' could not be listed (<code>)` | `apvm wp list` showed every site it could list and a `✗ <site>: <code>: …` line for each one it could not, with its `diagnose:` line (`apvm site test <site>` for SSH, sudo and probe codes, which prints remedies; otherwise the run log). Exit 1. |
-| `Error: N of M items not done` (`apvm wp install`/`activate`/`deactivate`/`uninstall`/`reset`/`delete`/`ownership`) | The `Results` table says why per item (`<code>: …`, `stopped at:`). `already_installed`: pick `--if-installed skip\|replace\|reinstall`. `requirements_unmet`: the zip needs a newer PHP/WordPress than the site's. `upload_corrupted`/`insufficient_space`/`staging_failed`: the upload to the server's temp dir failed (rerun; free space; `site test`). `ownership_unfixable`: try `--fix`; a foreign owner needs an administrator to run the printed `run as root:` command under its `precaution:`. `file_mods_disallowed`: the site sets `DISALLOW_FILE_MODS`; add `--allow-file-mods` if changing files there is intended. `health_check_failed`: the plugin broke WordPress and is still active; run the printed `recover:` command (`apvm wp deactivate <slug> -s <site> --no-load`). `site_locked`: another run holds the site; wait, raise `--lock-wait`, or (a stuck lock) `apvm site unlock <site>`. `variant_conflict`: add `--keep-siblings`. |
+| `Error: N of M items not done` (`apvm wp install`/`activate`/`deactivate`/`uninstall`/`reset`/`delete`/`ownership`) | The `Results` table says why per item (`<code>: …`, `stopped at:`). `already_installed`: pick `--if-installed skip\|replace\|reinstall`. `requirements_unmet`: the zip needs a newer PHP/WordPress than the site's. `upload_corrupted`/`insufficient_space`/`staging_failed`: the upload to the server's temp dir failed (rerun; free space; `site test`). `ownership_unfixable`: try `--fix`; a foreign owner needs an administrator to run the printed `run as root:` command under its `precaution:`. `file_mods_disallowed`: the site sets `DISALLOW_FILE_MODS`; add `--allow-file-mods` if changing files there is intended. `health_check_failed`: the plugin broke WordPress and is still active; run the printed `recover:` command (`apvm wp deactivate <slug> -s <site> --no-load`). `site_locked`: another run holds the site; wait, raise `--lock-wait`, or (a stuck lock) `apvm site unlock <site>`. `variant_conflict`: siblings activated together need `--keep-siblings`; two zips (or variants) of one slug cannot both install: pass one. |
 | `Error: invalid plugin package '<file>': …` (`apvm wp install --zip`) | The zip breaks an inspection rule (not a zip, several top-level folders, no `Plugin Name` header, too large, unsafe paths…). Nothing was sent. Fix or rebuild the zip. |
 | `the lock of site '<id>' changed since it was shown …` / `… is not the site identity's lock (…); nothing removed` | `apvm site unlock`: another run took the site while you were confirming (rerun to see the new holder), or the entry at the lock's name belongs to another account or is no lock directory (its owner or an administrator must remove it). Exit 1, nothing removed. |
 | `this run needs a confirmation (…), but stdin is not a terminal: pass -y …` | A switch of BackWPup free/pro, an install with `replace`/`reinstall`, an uninstall, reset or delete asks first; stdin is not a terminal. Review the printed plan, then rerun with `-y` (or `--dry-run`). |

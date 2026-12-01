@@ -1138,17 +1138,24 @@ PLUGINS group).
   ambiguous archives, encrypted entries and unsafe paths are refused. A
   refused zip stops the command before any site is reached (`Error:
   invalid plugin package '<file>': <rule>`, exit 1, `package_invalid`).
-  The output starts with `Packages` (`<slug>  [<variant>] <version>
-  <file>`; `variant ?` when BackWPup Pro's edition cannot be told, `?`
-  without a `Version`) and `warn: <file>: …` lines (symlink entries,
-  several headered files, ambiguous variant); with `--json` only those
-  warnings, on stderr.
+  The output starts with `Packages` (a `PLUGIN VARIANT VERSION FILE`
+  table: variant `—` without variants, `?` when BackWPup Pro's edition
+  cannot be told; version `?` without a `Version` header) and `warn:
+  <file>: …` lines (symlink entries, several headered files, ambiguous
+  variant). With `--json` those warnings go to stderr and into the
+  document's top-level `warnings` (kinds `package_symlinks`,
+  `package_several_plugin_files`, `package_ambiguous_variant`, with a
+  `file` field). The run log lists each package (`package <n>: --zip
+  <file> slug … variant … version … size … sha256 …`).
 - **Per site** (under its lock): every package is uploaded once to a
   private staging directory (`<remote_tmp_dir>/apvm.XXXXXXXXXX`, `0700`,
   as the identity) and verified **before the site's first step**
   (SHA-256 with the server's `sha256sum`/`shasum`/`openssl`; size only,
   with a `no_checksum_tool` warning, when it has none); free space is
   checked first (`insufficient_space`); a mismatch is `upload_corrupted`.
+  The upload is hashed as it streams: a zip changed since its inspection
+  fails it (`package_invalid`: `changed after it was inspected`), so a
+  size-only check never lets an uninspected zip through.
   A package that cannot be staged blocks only its items, before anything
   runs. Then `wp plugin install <staged> [--force]` (never `--activate`),
   verified (main file and version as the zip's), the folder owned like
@@ -1169,16 +1176,27 @@ PLUGINS group).
 - **`DISALLOW_FILE_MODS`:** blocks every item (`file_mods_disallowed`)
   unless `--allow-file-mods`, at plan time and again before staging.
 - **Siblings** (`backwpup` / `backwpup-pro`): `--activate` next to an
-  active sibling switches it off first (asks) unless `--keep-siblings`;
-  replacing one edition with another notes `replaces pro-de 5.7.6 →
-  pro-en 5.7.7`; two zips of one slug are `variant_conflict`; the same
-  zip twice is installed once (`duplicate_source`).
+  active sibling switches it off first (asks) unless `--keep-siblings`.
+  The plan reads the variant of an installed plugin it replaces (its
+  marker, as the identity, one script per site; unknown, with a warning,
+  when the check cannot tell), so replacing one edition with another
+  shows `pro-de 5.7.6 · active` and notes `replaces pro-de 5.7.6 →
+  pro-en 5.7.7`.
+- **Repeats:** two different zips of one slug are both `blocked`
+  `variant_conflict` (`several sources install this slug (variants
+  pro-de, pro-en)`, or the files and versions when no variant tells them
+  apart): pass only one of them. The same zip given several times is
+  installed once (one `duplicate_source` warning: `given 3 times`).
 - **Confirmation:** a fresh install asks nothing; `replace` (`replaces
   plugin files`), `reinstall` (`removes plugin data and files`) and a
   switch ask first (`-y` without a terminal). A confirmed plan that
   gains a reason once its packages are bound is asked again (same rules).
-- Results: `✓ shop  child  done  installed · activated · boots` (`files
-  replaced` for a replace); a replace that
+- Plan actions name what each install brings: `install 1.2.0 → check/repair
+  ownership → activate → boot check`, `replace files pro-de 5.7.6 → pro-en
+  5.7.7 (data kept, stays active)`. Results: `✓ shop  child  done
+  installed 1.2.0 · activated · boots`, `✓ blog  backwpup-pro  done
+  replaced pro-de 5.7.6 → pro-en 5.7.7 · active` (`active`: a replace
+  kept it active); a replace that
   leaves the same file and version is `done` with `warn: the installed
   file and version are unchanged, so the replacement cannot be
   confirmed`. `--json` step actions `install`, `replace`; item warning

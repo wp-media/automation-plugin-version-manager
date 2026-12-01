@@ -9,7 +9,11 @@
 //! - three zips (`child` given before `parent`, which it requires, and
 //!   `basic`) install on both sites with `--activate`: parent is activated
 //!   before child, each boots, the staging directories are gone and
-//!   `basic`'s activation hook ran once per site.
+//!   `basic`'s activation hook ran once per site;
+//! - a `backwpup-pro` zip of variant pro-de installed, then one of pro-en
+//!   with `--force`: the plan reads the installed variant from its marker
+//!   as each site's identity (`replaces pro-de 5.7.6 → pro-en 5.7.7`) and
+//!   the result says `replaced pro-de 5.7.6 → pro-en 5.7.7`.
 //!
 //! Gated like `cli_wp_e2e.rs` (`APVM_E2E_SITES=1`, `eval "$(tests/e2e/
 //! sites/harness.sh env)"`). The test resets both sites with
@@ -29,8 +33,21 @@ use serde_json::Value;
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
-/// The sites the test changes.
+/// The sites the tests change.
 const SITES: [&str; 2] = ["single", "ftpsite"];
+
+/// Held by each test for its whole run: they change and reset the same
+/// sites, so they must not overlap (the test harness runs tests in
+/// parallel).
+static SITES_IN_USE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Take [`SITES_IN_USE`] (a test that failed holding it poisons it; the
+/// sites are reset anyway).
+fn sites_lock() -> std::sync::MutexGuard<'static, ()> {
+    SITES_IN_USE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// Resets [`SITES`] when dropped, so a failed test does not cascade.
 struct Reset;
@@ -118,6 +135,7 @@ fn three_zips_install_on_two_sites_with_activate_parent_first() {
     let Some(harness) = Harness::get() else {
         return;
     };
+    let _sites = sites_lock();
     harness.reset(&SITES);
     let _reset = Reset;
     let lab = Lab::new(&harness, true);
@@ -135,10 +153,15 @@ fn three_zips_install_on_two_sites_with_activate_parent_first() {
     let out = lab.run(&dry);
     assert_exit(&out, 0);
     let text = stdout(&out);
-    assert!(text.starts_with("Packages\n  child   1.0.0  "), "{text}");
+    assert!(
+        text.starts_with(
+            "Packages\n  PLUGIN  VARIANT  VERSION  FILE\n  child   —        1.0.0    "
+        ),
+        "{text}"
+    );
     assert!(
         text.contains(
-            "ftpsite  parent  —    install → check/repair ownership → activate → boot check"
+            "ftpsite  parent  —    install 1.0.0 → check/repair ownership → activate → boot check"
         ),
         "{text}"
     );
@@ -185,4 +208,77 @@ fn three_zips_install_on_two_sites_with_activate_parent_first() {
         );
     }
     assert_eq!(staging_dirs(&harness), "", "staging removed");
+}
+
+/// A `backwpup-pro` zip at `version` whose license marker names `domain`
+/// (`backwpup.de`: pro-de, `backwpup.com`: pro-en) in `dir`; its path.
+fn pro_zip(dir: &Path, name: &str, version: &str, domain: &str) -> PathBuf {
+    let main = format!("<?php\n/**\n * Plugin Name: BackWPup Pro\n * Version: {version}\n */\n");
+    let license = format!("<?php $u = 'https://{domain}/';\n");
+    let mut writer = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (entry, content) in [
+        ("backwpup-pro/backwpup.php", main),
+        ("backwpup-pro/inc/Pro/License/License.php", license),
+    ] {
+        writer
+            .start_file(entry, SimpleFileOptions::default())
+            .expect("entry");
+        writer.write_all(content.as_bytes()).expect("content");
+    }
+    let path = dir.join(name);
+    std::fs::write(&path, writer.finish().expect("zip").into_inner()).expect("write");
+    path
+}
+
+#[test]
+fn replacing_pro_de_with_pro_en_names_both_variants() {
+    let Some(harness) = Harness::get() else {
+        return;
+    };
+    let _sites = sites_lock();
+    harness.reset(&SITES);
+    let _reset = Reset;
+    let lab = Lab::new(&harness, true);
+    let dir = tempfile::tempdir().expect("zips");
+    let de = pro_zip(dir.path(), "pro-de.zip", "5.7.6", "backwpup.de");
+    let en = pro_zip(dir.path(), "pro-en.zip", "5.7.7", "backwpup.com");
+    let (de, en) = (de.display().to_string(), en.display().to_string());
+    let out = lab.run(&["wp", "install", "-g", "qa", "--zip", &de]);
+    assert_exit(&out, 0);
+    // The plan reads the installed variant (as www-data, as ftpuser).
+    let replace = ["wp", "install", "-g", "qa", "--zip", en.as_str(), "--force"];
+    let dry: Vec<&str> = replace.iter().copied().chain(["--dry-run"]).collect();
+    let out = lab.run(&dry);
+    assert_exit(&out, 0);
+    let text = stdout(&out);
+    for site in SITES {
+        assert!(
+            text.contains(&format!(
+                "  note: {site} backwpup-pro: replaces pro-de 5.7.6 → pro-en 5.7.7\n"
+            )),
+            "{text}"
+        );
+    }
+    assert!(
+        text.contains("pro-de 5.7.6 · inactive  replace files pro-de 5.7.6 → pro-en 5.7.7"),
+        "{text}"
+    );
+    let applied: Vec<&str> = replace.iter().copied().chain(["-y"]).collect();
+    let out = lab.run(&applied);
+    assert_exit(&out, 0);
+    let text = stdout(&out);
+    assert_eq!(
+        text.matches("done  replaced pro-de 5.7.6 → pro-en 5.7.7")
+            .count(),
+        2,
+        "{text}\n{}",
+        stderr(&out)
+    );
+    for site in SITES {
+        assert_eq!(
+            wp(&harness, site, "plugin get backwpup-pro --field=version").as_deref(),
+            Some("5.7.7"),
+            "{site}"
+        );
+    }
 }

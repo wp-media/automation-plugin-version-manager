@@ -585,17 +585,23 @@ active sibling off unless `--keep-siblings`). Sites that set
 `install --zip` inspects each zip locally first (one top-level folder =
 the slug, a `Plugin Name` header, size and bomb limits; a refused zip is
 `package_invalid`, exit 1, before any site is reached) and lists it under
-`Packages` (slug, variant, version, file, warnings). Per site, under the
-lock, every package is uploaded to a private staging directory and
-verified (SHA-256, or size with a `no_checksum_tool` warning) before the
-first step, then installed with `wp plugin install <staged> [--force]`,
+`Packages` (slug, variant, version, file, warnings; with `--json` the
+warnings join the document's `warnings`, and the run log records each
+package with its SHA-256). Per site, under the
+lock, every package is uploaded to a private staging directory (hashed
+as it streams: a zip changed since its inspection is `package_invalid`)
+and verified (SHA-256, or size with a `no_checksum_tool` warning) before
+the first step, then installed with `wp plugin install <staged> [--force]`,
 verified (main file and version), owned like the plugins directory and,
 with `--activate`, activated in `Requires Plugins` order with a boot
 check; the staging directory is removed. Where the plugin is installed:
 `--if-installed fail` (default: `blocked` `already_installed`), `skip`,
 `replace`/`--force` (files; data and active state kept) or `reinstall`
 (data and files; re-activated if it was active); the last two and a
-sibling switch ask first, a fresh install does not. A zip whose `Requires
+sibling switch ask first, a fresh install does not. The plan reads the
+variant of an installed plugin it replaces (`replaces pro-de 5.7.6 →
+pro-en 5.7.7`) and names versions (`install 1.2.0`, results `installed
+1.2.0 · activated · boots`, `replaced 1.0 → 2.0 · active`). A zip whose `Requires
 PHP`/`Requires at least` the site does not meet is `blocked`
 (`requirements_unmet`); `DISALLOW_FILE_MODS` blocks unless
 `--allow-file-mods`. A plan that gains a confirmation reason once bound

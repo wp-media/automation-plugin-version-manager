@@ -1400,6 +1400,7 @@ fn two_variants_of_one_slug_conflict_on_every_site() {
     .unwrap();
     let conflict = Disposition::Blocked(BlockReason::VariantConflict(VariantConflict::SameSlug {
         variants: vec!["pro-de".into(), "pro-en".into()],
+        packages: vec!["backwpup pro-de".into(), "backwpup pro-en".into()],
     }));
     for plan in batch.sites() {
         assert_eq!(plan.items.len(), 2);
@@ -1415,6 +1416,7 @@ fn the_same_package_twice_is_installed_once_with_a_warning() {
     let request = install_req(
         vec![
             PackageSource::zip(package.clone()),
+            PackageSource::zip(package.clone()),
             PackageSource::zip(package),
         ],
         IfInstalled::Fail,
@@ -1422,11 +1424,50 @@ fn the_same_package_twice_is_installed_once_with_a_warning() {
     );
     let batch = plan(request, PlanOptions::default(), &hints(), &[site(&[])]).unwrap();
     assert_eq!(batch.sources().len(), 1);
+    // One warning for the three copies, not one per dropped copy.
     assert_eq!(
         batch.warnings(),
-        [PlanWarning::DuplicateSource { slug: slug("a") }]
+        [PlanWarning::DuplicateSource {
+            slug: slug("a"),
+            copies: 3
+        }]
     );
     assert_eq!(steps(&batch.sites()[0]), ["install a#0", "own-full a"]);
+}
+
+#[test]
+fn an_install_asks_for_the_variants_of_installed_plugins_with_variants_once() {
+    let zips = Zips::new();
+    let en = PackageSource::zip(zips.pro("pro-en", "5.7.7"));
+    let mut input = family_site(None, Some("active"));
+    input.variants.clear();
+    // Unread: the plan asks, and names no variant meanwhile.
+    let plan = plan_on(
+        install_req(vec![en.clone()], IfInstalled::Replace, None),
+        input.clone(),
+    );
+    assert_eq!(plan.pending_reads.variants, [slug("backwpup-pro")]);
+    assert!(!plan.pending_reads.is_empty());
+    assert!(item(&plan, "backwpup-pro").notes.is_empty());
+    // Read: nothing more to read, and the note appears.
+    input
+        .variants
+        .insert(slug("backwpup-pro"), SiteVariant::Known("pro-de".into()));
+    let plan = plan_on(
+        install_req(vec![en.clone()], IfInstalled::Replace, None),
+        input.clone(),
+    );
+    assert!(plan.pending_reads.is_empty(), "{:?}", plan.pending_reads);
+    assert_eq!(item(&plan, "backwpup-pro").notes.len(), 1);
+    // Not installed, or another operation: never asked.
+    let plan = plan_on(
+        install_req(vec![en], IfInstalled::Replace, None),
+        family_site(None, None),
+    );
+    assert!(plan.pending_reads.variants.is_empty());
+    input.variants.clear();
+    let plan = plan_on(activate_req(named(&["backwpup-pro"]), false), input);
+    assert!(plan.pending_reads.variants.is_empty());
 }
 
 #[test]
@@ -2190,7 +2231,7 @@ fn a_cycle_found_at_bind_blocks_its_plugins() {
 
 #[test]
 fn block_reasons_have_codes_and_messages() {
-    let cases: [(BlockReason, Code, &str); 10] = [
+    let cases: [(BlockReason, Code, &str); 11] = [
         (
             BlockReason::NotInstalled,
             Code::NotInstalled,
@@ -2223,9 +2264,19 @@ fn block_reasons_have_codes_and_messages() {
         (
             BlockReason::VariantConflict(VariantConflict::SameSlug {
                 variants: vec!["pro-de".into(), "pro-en".into()],
+                packages: vec!["backwpup pro-de".into(), "backwpup pro-en".into()],
             }),
             Code::VariantConflict,
             "several sources install this slug (variants pro-de, pro-en)",
+        ),
+        (
+            // Variants do not tell them apart: the files and versions do.
+            BlockReason::VariantConflict(VariantConflict::SameSlug {
+                variants: vec!["?".into(), "?".into()],
+                packages: vec!["'a-1.zip' 1.0".into(), "'a-2.zip' 2.0".into()],
+            }),
+            Code::VariantConflict,
+            "several sources install this slug: 'a-1.zip' 1.0, 'a-2.zip' 2.0",
         ),
         (
             BlockReason::FileModsDisallowed,
