@@ -1747,9 +1747,7 @@ fn wp_activate_and_deactivate_refuse_bad_input_before_connecting() {
     let out = lab.run(&["wp", "activate", "-s", "lab", "My Plugin", "--json"]);
     assert_exit(&out, 1);
     assert_eq!(json(&out)["error"]["code"], "invalid_input");
-    // Only the planner's refusal (`--project`) comes after the run log
-    // is opened; none reached the site.
-    assert_eq!(lab.run_logs().len(), 1, "{:?}", lab.run_logs());
+    assert!(lab.run_logs().is_empty(), "nothing ran, nothing logged");
     assert_eq!(lab.wp_calls(), Vec::<String>::new(), "no site was reached");
     assert_eq!(lab.wp_plugins(), "akismet active\n");
 }

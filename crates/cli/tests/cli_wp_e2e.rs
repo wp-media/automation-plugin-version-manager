@@ -183,12 +183,20 @@ impl Single {
 
     /// Whether WordPress boots with its plugins loaded (apvm's boot check).
     fn boots(&self) -> bool {
-        let out = self.harness.root(
+        self.loaded("option get siteurl").is_some()
+    }
+
+    /// `wp <args>` on `single` as its owner **with plugins loaded**; its
+    /// trimmed stdout, or `None` when it fails.
+    fn loaded(&self, args: &str) -> Option<String> {
+        let out = self.harness.root(&format!(
             "install -d -o www-data -g www-data -m 0700 /tmp/apvm-e2e-wp && \
              runuser -u www-data -g www-data -- env HOME=/tmp/apvm-e2e-wp \
-             wp --path=/var/www/single option get siteurl",
-        );
-        out.status.success()
+             wp --path=/var/www/single {args}"
+        ));
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
     }
 }
 
@@ -529,4 +537,11 @@ fn keep_siblings_keeps_both_editions_active_and_says_which_one_runs() {
         ("active".into(), "active".into())
     );
     assert!(single.boots());
+    // The edition the note named is the one that runs.
+    assert_eq!(
+        single
+            .loaded("eval 'echo APVM_FX_GUARDED_LOADED;'")
+            .as_deref(),
+        Some("pro")
+    );
 }
