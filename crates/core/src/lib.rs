@@ -57,6 +57,7 @@ pub mod build;
 mod cache_status;
 pub mod commands;
 pub mod config_io;
+pub mod deploy;
 pub mod error;
 pub mod git;
 pub mod github;
@@ -80,6 +81,11 @@ pub use build::progress::{
 pub use build::{ArtifactOrigin, ProducedArtifact, VersionOverride};
 pub use cache_status::CacheStatus;
 pub use commands::{BuildOutput, BuildRequest, WarmRequest};
+// Build → package → install (plan §8.1).
+pub use deploy::{
+    BindConfirmation, BuildPackageRequest, BuiltPackages, ConfirmedReasons, DeployError,
+    InstallBuildRequest,
+};
 pub use git::{BuildWorkspace, RefResolver, RefSource, ResolvedRef};
 pub use maintenance::{CacheMaintenance, CleanRequest};
 // What builders declare about their WordPress plugins (`Apvm::plugin_hints`),

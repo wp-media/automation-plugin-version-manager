@@ -148,7 +148,15 @@ pub(crate) fn pascal_case(snake: &str) -> String {
 /// - `Git`, `Build` → `GenericFailure`
 /// - `PlatformUnsupported` → `GenericFailure`
 /// - `Io`, `Json` → `GenericFailure`
-/// - `Sites` → `GenericFailure` (today: invalid builder plugin hints)
+/// - `Sites` → `InvalidArg` for the library's `invalid_input` (bad input),
+///   except invalid builder plugin hints (Rust declarations no JS argument
+///   fixes); `GenericFailure` otherwise
+/// - `Deploy` → `InvalidArg` for the variant rules; `GenericFailure` for a
+///   build that does not match its declaration or a confirmation binding
+///   added
+///
+/// [`core_error_code`] refines `err.code` further (the library's codes in
+/// PascalCase) where an `Env` is at hand ([`core_js_error`]).
 ///
 /// The full error message (including any chained context) is preserved
 /// in the JavaScript `Error.message` property.
@@ -179,10 +187,9 @@ pub fn core_error_status(err: &apvm_core::Error) -> Status {
         // A storage error carries an inner `apvm_storage::Error`; classify it
         // with the same rules a direct storage call would use.
         apvm_core::Error::Storage(inner) => storage_error_status(inner),
-        // Today only invalid plugin hints declared by builders (Rust code),
-        // which no JS argument can fix. The site bindings classify their own
-        // errors when they arrive (plan §11).
-        apvm_core::Error::Sites(_) => Status::GenericFailure,
+        apvm_core::Error::Sites(inner) => sites_status(inner),
+        apvm_core::Error::Deploy(inner) if inner.is_input() => Status::InvalidArg,
+        apvm_core::Error::Deploy(_) => Status::GenericFailure,
         apvm_core::Error::Cache(_) => Status::GenericFailure,
         apvm_core::Error::Update(_) => Status::GenericFailure,
         apvm_core::Error::Uninstall(_) => Status::GenericFailure,
@@ -190,6 +197,55 @@ pub fn core_error_status(err: &apvm_core::Error) -> Status {
         // but mapped anyway so the conversion stays total.
         apvm_core::Error::Skill(_) => Status::GenericFailure,
     }
+}
+
+/// The N-API [`Status`] of an `apvm-sites` error inside a core error:
+/// `InvalidArg` for bad input (`invalid_input`), except invalid builder
+/// plugin hints, which are Rust declarations no JS argument fixes;
+/// `GenericFailure` otherwise.
+fn sites_status(err: &apvm_sites::Error) -> Status {
+    let hints = matches!(err, apvm_sites::Error::InvalidHints { .. });
+    if err.code() == apvm_sites::Code::InvalidInput && !hints {
+        Status::InvalidArg
+    } else {
+        Status::GenericFailure
+    }
+}
+
+/// The JS `err.code` of an [`apvm_core::Error`]: the library's own code
+/// for site and deploy errors (PascalCase, plan §11: `PackageInvalid`,
+/// `ConfirmationRequired`, `SshUnreachable`, …; `InvalidArg` for bad input,
+/// the variant rules included), else the [`core_error_status`] name.
+///
+/// # Arguments
+///
+/// * `err` - The core error
+pub(crate) fn core_error_code(err: &apvm_core::Error) -> String {
+    let status = core_error_status(err);
+    match err {
+        apvm_core::Error::Sites(_) | apvm_core::Error::Deploy(_)
+            if status == Status::InvalidArg =>
+        {
+            status.as_ref().to_string()
+        }
+        apvm_core::Error::Sites(apvm_sites::Error::InvalidHints { .. }) => {
+            status.as_ref().to_string()
+        }
+        apvm_core::Error::Sites(inner) => sites_error_code(inner.code()),
+        apvm_core::Error::Deploy(inner) => pascal_case(inner.code()),
+        _ => status.as_ref().to_string(),
+    }
+}
+
+/// An [`apvm_core::Error`] as a JS `Error` whose `code` is
+/// [`core_error_code`] and whose message is the error's.
+///
+/// # Arguments
+///
+/// * `env` - The env of the current JS thread
+/// * `err` - The core error
+pub(crate) fn core_js_error(env: &Env, err: &apvm_core::Error) -> napi::Error {
+    js_error(env, &core_error_code(err), &err.to_string())
 }
 
 /// Classify an [`apvm_storage::Error`] into an N-API [`Status`].
@@ -328,6 +384,118 @@ mod tests {
     fn environment_errors_are_generic_failures() {
         for err in environment_errors() {
             assert_eq!(core_error_status(&err), Status::GenericFailure, "{err}");
+        }
+    }
+
+    /// A sites error of each kind the mapping tells apart: bad input, an
+    /// invalid package, an invalid inventory.
+    fn sites_errors() -> [apvm_sites::Error; 3] {
+        let invalid = match apvm_sites::wp::Slug::new("") {
+            Err(err) => err,
+            Ok(_) => panic!("an empty slug must be refused"),
+        };
+        let hints = apvm_sites::PluginHints::default();
+        let package = match apvm_sites::PluginPackage::inspect("/missing/plugin.zip", &hints) {
+            Err(err) => err,
+            Ok(_) => panic!("a missing zip must be refused"),
+        };
+        let inventory = match apvm_sites::Inventory::from_json("{") {
+            Err(err) => err,
+            Ok(_) => panic!("broken JSON must be refused"),
+        };
+        [invalid, package, inventory]
+    }
+
+    /// One deploy error per code.
+    fn deploy_errors() -> Vec<apvm_core::DeployError> {
+        use apvm_core::DeployError;
+        vec![
+            DeployError::NotInstallable {
+                project: "bare".into(),
+            },
+            DeployError::VariantsRequired {
+                project: "backwpup".into(),
+                available: vec!["free".into(), "pro-en".into()],
+            },
+            DeployError::UnknownVariant {
+                project: "backwpup".into(),
+                variant: "pro".into(),
+                available: Vec::new(),
+            },
+            DeployError::DuplicateVariant {
+                variant: "free".into(),
+            },
+            DeployError::VariantConflict {
+                slug: "backwpup-pro".into(),
+                variants: vec!["pro-de".into(), "pro-en".into()],
+            },
+            DeployError::MissingPackage { what: "x".into() },
+            DeployError::AmbiguousPackage {
+                what: "x".into(),
+                count: 2,
+            },
+            DeployError::SlugMismatch {
+                what: "x".into(),
+                declared: "a".into(),
+                found: "b".into(),
+            },
+            DeployError::ConfirmationRequired {
+                reasons: Vec::new(),
+            },
+        ]
+    }
+
+    #[test]
+    fn deploy_errors_map_by_code() {
+        let expected = [
+            "InvalidArg",
+            "InvalidArg",
+            "InvalidArg",
+            "InvalidArg",
+            "InvalidArg",
+            "PackageInvalid",
+            "PackageInvalid",
+            "PackageInvalid",
+            "ConfirmationRequired",
+        ];
+        for (err, code) in deploy_errors().into_iter().zip(expected) {
+            let err = apvm_core::Error::Deploy(err);
+            let status = if code == "InvalidArg" {
+                Status::InvalidArg
+            } else {
+                Status::GenericFailure
+            };
+            assert_eq!(core_error_status(&err), status, "{err}");
+            assert_eq!(core_error_code(&err), code, "{err}");
+        }
+    }
+
+    #[test]
+    fn sites_errors_map_by_code() {
+        let expected = [
+            (Status::InvalidArg, "InvalidArg"),
+            (Status::GenericFailure, "PackageInvalid"),
+            (Status::GenericFailure, "InventoryInvalid"),
+        ];
+        for (err, (status, code)) in sites_errors().into_iter().zip(expected) {
+            let err = apvm_core::Error::Sites(err);
+            assert_eq!(core_error_status(&err), status, "{err}");
+            assert_eq!(core_error_code(&err), code, "{err}");
+        }
+        // Builder declarations are no argument: never `InvalidArg`, though
+        // the library files them under `invalid_input`.
+        let hints = invalid_hints();
+        assert_eq!(core_error_status(&hints), Status::GenericFailure);
+        assert_eq!(core_error_code(&hints), "GenericFailure");
+    }
+
+    #[test]
+    fn other_core_errors_keep_their_status_name_as_code() {
+        for err in caller_errors() {
+            assert_eq!(core_error_code(&err), "InvalidArg", "{err}");
+        }
+        for err in environment_errors() {
+            assert_eq!(core_error_code(&err), "GenericFailure", "{err}");
         }
     }
 

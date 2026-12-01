@@ -54,6 +54,7 @@ apvm-core/src/
 │       ├── mod.rs          Builder trait, VersionRequirement
 │       ├── bwu.rs          BackWPup builder
 │       └── wpr.rs          WP Rocket builder
+├── deploy.rs       Build → package → install on WordPress sites (declared_packages, build_package, install_build)
 ├── commands/       High-level command implementations
 │   ├── build.rs        BuildCommand + BuildRequest (full build orchestration)
 │   ├── cache.rs        Artifact-cache decisions (lookups, reuse, warming)
@@ -278,6 +279,21 @@ finds the project that installs a slug (`backwpup-pro` → `backwpup`), and
 `Project::plugin_slugs()` lists a project's slugs. The hint types are
 re-exported from the crate root.
 
+### Build → package → install (`deploy`)
+
+`Apvm::declared_packages(project, variants)` gives the `apvm_sites`
+build sources an install plans with (variant rules: a project with several
+variants needs explicit ones; two of one slug are `variant_conflict`; a
+single-variant project maps through its only variant).
+`Apvm::build_package` builds once into a private temporary directory and
+inspects each zip (slug must match the declaration); keep the returned
+`BuiltPackages` until the plan it is bound to (`BuiltPackages::bind`) is
+applied. `Apvm::install_build(&SiteManager, …)` runs plan → build → bind →
+apply without prompts; a confirmation reason binding adds (a network-wide
+restore, `ConfirmedReasons::added`) stops it with `confirmation_required`
+unless `allow_bind_confirmations`. Front ends that confirm run the steps
+themselves. Errors: `Error::Deploy(DeployError)`, with `code()`.
+
 ## Git Module
 
 ### `Repository`
@@ -501,7 +517,8 @@ All errors use the `Error` enum derived with [thiserror](https://docs.rs/thiserr
 | `NoMatchingReleaseAssets`  | No variant-matching assets in release          |
 | `Io(io::Error)`            | Filesystem errors                              |
 | `Json(serde_json::Error)`  | JSON parse errors                              |
-| `Sites(apvm_sites::Error)` | Site-management errors (invalid plugin hints)  |
+| `Sites(apvm_sites::Error)` | Site-management errors (invalid plugin hints, refused plans/binds, invalid packages) |
+| `Deploy(DeployError)`      | Build-install rules: variants, a build not matching its declaration, a confirmation bind added |
 | `Update(String)`           | Self-update errors                             |
 | `Uninstall(String)`        | Self-uninstall errors                          |
 

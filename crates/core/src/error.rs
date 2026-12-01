@@ -129,13 +129,24 @@ pub enum Error {
 
     /// Site management (apvm-sites) error.
     ///
-    /// Today only from [`ProjectRegistry::plugin_hints`]: the builders'
-    /// slug, marker and family declarations break a hint rule. Its
-    /// [`apvm_sites::Error::problems`] lists every problem with its location.
+    /// From [`ProjectRegistry::plugin_hints`] (the builders' slug, marker
+    /// and family declarations break a hint rule) and from
+    /// [`crate::deploy`] (a refused plan or bind, an invalid package, a
+    /// site error); [`apvm_sites::Error::code`] is its stable code and
+    /// [`apvm_sites::Error::problems`] lists every located problem.
     ///
     /// [`ProjectRegistry::plugin_hints`]: crate::projects::ProjectRegistry::plugin_hints
     #[error("Sites error: {0}")]
     Sites(#[from] apvm_sites::Error),
+
+    /// A build cannot be installed as asked ([`crate::deploy`]): the
+    /// variant rules, a build that does not match its declaration, or a
+    /// confirmation that binding added. [`DeployError::code`] is its
+    /// stable code.
+    ///
+    /// [`DeployError::code`]: crate::deploy::DeployError::code
+    #[error("{0}")]
+    Deploy(#[from] crate::deploy::DeployError),
 
     /// IO error.
     #[error("IO error: {0}")]
