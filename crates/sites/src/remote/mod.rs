@@ -22,7 +22,7 @@
 //! { LC_ALL=C; export LC_ALL
 //! printf '\n%s\n' '<nonce>'
 //! <guard: two watcher lines>
-//! cd / && <identity prefix> <argv…> </dev/null; rc=$?; kill "$apvm_w" "$apvm_t" 2>/dev/null; [ "$rc" -eq 255 ] && rc=254; exit "$rc"
+//! cd / && <identity prefix> <argv…> </dev/null; rc=$?; kill -KILL "$apvm_w" "$apvm_t" 2>/dev/null; [ "$rc" -eq 255 ] && rc=254; exit "$rc"
 //! }
 //! ```
 //!
