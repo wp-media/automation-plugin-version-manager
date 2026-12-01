@@ -4,6 +4,7 @@ use std::num::NonZeroU64;
 use std::time::Duration;
 
 use apvm_sites::Code;
+use apvm_sites::ops::lock::LockWarning;
 use apvm_sites::ops::report::SiteError;
 use apvm_sites::ops::run::RunOutput;
 use apvm_sites::wp::{ResolvedWpUser, WpClassification, WpUserSource};
@@ -225,4 +226,16 @@ fn a_same_install_selection_warning_stays_unless_the_probes_cover_all_its_sites(
         id: "s".into(),
     };
     assert!(!covered(&no_sites, &[install]));
+}
+
+#[test]
+fn other_probe_warnings_keep_the_lifecycles_kind_and_words() {
+    assert_eq!(
+        batch_warning(&PlanWarning::NothingSelected),
+        words::warning(&PlanWarning::NothingSelected)
+    );
+    assert_eq!(
+        batch_warning(&PlanWarning::NothingSelected).0,
+        "nothing_selected"
+    );
 }

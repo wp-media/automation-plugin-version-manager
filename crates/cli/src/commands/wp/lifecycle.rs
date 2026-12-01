@@ -20,14 +20,16 @@
 //!
 //! - [`confirm`]: the confirmation rules ([`Gate`]).
 //! - [`text`], [`json`]: the plan and result renderers; [`record`]: what
-//!   they read of the applied plan.
-//! - [`words`]: how steps, notes and warnings read.
+//!   they read of the applied plan (the library's).
+//! - [`words`]: how steps, notes and warnings read (the library's, plus
+//!   the WordPress user).
 
 pub mod confirm;
 pub mod json;
-pub mod record;
 pub mod text;
 pub mod words;
+
+pub use apvm_sites::ops::record;
 
 use std::num::NonZeroUsize;
 use std::path::Path;

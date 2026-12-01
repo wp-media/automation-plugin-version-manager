@@ -27,7 +27,7 @@ const FILTER_KEYS: &[&str] = &["slugs", "project", "status"];
 /// Keys of a plugin selection (`JsPluginSelection`).
 const SELECTION_KEYS: &[&str] = &["slugs", "project", "all", "exclude"];
 /// Keys of `status()`'s options (`JsStatusOptions`).
-const STATUS_KEYS: &[&str] = &["expect", "version", "variant"];
+const STATUS_KEYS: &[&str] = &["expect", "version", "variant", "ownership"];
 /// Keys of `isActive()`'s options (`JsIsActiveOptions`).
 const IS_ACTIVE_KEYS: &[&str] = &["network"];
 
@@ -199,6 +199,12 @@ pub struct JsStatusOptions {
     /// This variant (`pro-en`); an unknown one (`pro-?`) cannot be
     /// checked: the row is `undetermined`.
     pub variant: Option<String>,
+    /// Also check each installed regular plugin's files: owner, group and
+    /// group bits (as `apvm wp status --ownership`, plan §6.8; report only,
+    /// nothing is repaired). A mismatch is `not_met`; a check that cannot
+    /// run (the site's ownership policy is `off`, a must-use plugin, a
+    /// failed listing) is `undetermined`. Default `false`.
+    pub ownership: Option<bool>,
 }
 
 /// `isActive()`'s options.
@@ -268,26 +274,26 @@ pub fn read_list_filter(
     Ok(filter)
 }
 
-/// Read `status()`'s plugin selection.
+/// Read a method's plugin selection (`status()`, the lifecycle methods).
 ///
 /// # Arguments
 ///
 /// * `value` - The argument
+/// * `what` - The call, for messages (`status()`)
 ///
 /// # Errors
 ///
 /// A message for a missing or non-record argument, an unknown key, a wrong
 /// type, a refused slug, or not exactly one of `slugs`, `project`, `all`
 /// (`exclude` without `all`).
-pub fn read_selection(value: Option<Unknown<'_>>) -> Result<PluginSelection, String> {
-    const WHAT: &str = "status()";
-    let value = present(value)?.ok_or_else(|| format!("{WHAT}: `plugins` is required"))?;
-    let fields = Fields::read(value, WHAT, "plugins.", SELECTION_KEYS)?;
+pub fn read_selection(value: Option<Unknown<'_>>, what: &str) -> Result<PluginSelection, String> {
+    let value = present(value)?.ok_or_else(|| format!("{what}: `plugins` is required"))?;
+    let fields = Fields::read(value, what, "plugins.", SELECTION_KEYS)?;
     let slugs = fields.string_list("slugs")?;
     let project = fields.string("project")?;
     let all = fields.bool("all")?.unwrap_or(false);
     let exclude = fields.string_list("exclude")?;
-    selection(slugs, project, all, exclude)
+    selection(slugs, project, all, exclude, what)
 }
 
 /// The selection the fields name (pure).
@@ -295,6 +301,7 @@ pub fn read_selection(value: Option<Unknown<'_>>) -> Result<PluginSelection, Str
 /// # Arguments
 ///
 /// * `slugs`, `project`, `all`, `exclude` - The fields read
+/// * `what` - The call, for messages
 ///
 /// # Errors
 ///
@@ -305,26 +312,26 @@ pub fn selection(
     project: Option<String>,
     all: bool,
     exclude: Option<Vec<String>>,
+    what: &str,
 ) -> Result<PluginSelection, String> {
-    const WHAT: &str = "status()";
     let named = usize::from(slugs.is_some()) + usize::from(project.is_some()) + usize::from(all);
     if named != 1 {
         return Err(format!(
-            "{WHAT}: `plugins` must have exactly one of `slugs`, `project` or `all: true`"
+            "{what}: `plugins` must have exactly one of `slugs`, `project` or `all: true`"
         ));
     }
     if exclude.is_some() && !all {
-        return Err(format!("{WHAT}: `plugins.exclude` needs `all: true`"));
+        return Err(format!("{what}: `plugins.exclude` needs `all: true`"));
     }
     if all {
-        let exclude = slugs_of(&exclude.unwrap_or_default(), WHAT, "plugins.exclude")?;
+        let exclude = slugs_of(&exclude.unwrap_or_default(), what, "plugins.exclude")?;
         return Ok(PluginSelection::All { exclude });
     }
     match project {
         Some(project) => Ok(PluginSelection::Project(project)),
         None => Ok(PluginSelection::Slugs(slugs_of(
             &slugs.unwrap_or_default(),
-            WHAT,
+            what,
             "plugins.slugs",
         )?)),
     }
@@ -355,6 +362,9 @@ pub fn read_status_options(value: Option<Unknown<'_>>) -> Result<Expectations, S
     }
     if let Some(variant) = fields.string("variant")? {
         expectations = expectations.with_variant(variant);
+    }
+    if let Some(ownership) = fields.bool("ownership")? {
+        expectations = expectations.with_ownership(ownership);
     }
     Ok(expectations)
 }
@@ -469,15 +479,15 @@ mod tests {
     #[test]
     fn a_selection_names_exactly_one_kind_of_plugins() {
         assert_eq!(
-            selection(owned(&["akismet"]), None, false, None),
+            selection(owned(&["akismet"]), None, false, None, "status()"),
             Ok(PluginSelection::Slugs(vec![Slug::new("akismet").unwrap()]))
         );
         assert_eq!(
-            selection(None, Some("backwpup".into()), false, None),
+            selection(None, Some("backwpup".into()), false, None, "status()"),
             Ok(PluginSelection::Project("backwpup".into()))
         );
         assert_eq!(
-            selection(None, None, true, owned(&["hello"])),
+            selection(None, None, true, owned(&["hello"]), "status()"),
             Ok(PluginSelection::All {
                 exclude: vec![Slug::new("hello").unwrap()]
             })
@@ -491,13 +501,13 @@ mod tests {
             (None, Some("p".to_string()), true),
         ] {
             assert_eq!(
-                selection(slugs, project, all, None),
+                selection(slugs, project, all, None, "status()"),
                 Err(exactly_one.to_string())
             );
         }
         assert_eq!(
-            selection(owned(&["a"]), None, false, owned(&[])),
-            Err("status(): `plugins.exclude` needs `all: true`".to_string())
+            selection(owned(&["a"]), None, false, owned(&[]), "reset()"),
+            Err("reset(): `plugins.exclude` needs `all: true`".to_string())
         );
     }
 

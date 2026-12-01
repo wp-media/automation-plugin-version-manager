@@ -11,12 +11,14 @@
 //! escaped.
 
 use apvm_sites::TargetWarning;
-use apvm_sites::ops::lock::LockWarning;
 use apvm_sites::ops::model::PlanWarning;
+use apvm_sites::ops::report::SiteWarning;
 use apvm_sites::ops::run::{RunReport, RunWarning, SiteRunReport};
+use apvm_sites::ops::words;
 use apvm_sites::printable;
 use napi_derive::napi;
 
+use crate::sites_lifecycle_report::JsNote;
 use crate::sites_report::{JsSiteError, JsWpUser, LogOutcome};
 
 /// The report's operation.
@@ -27,31 +29,6 @@ const TARGETS: &str = "targets";
 
 /// The kind of the run log's problems.
 const RUN_LOG: &str = "run_log";
-
-/// A warning.
-#[napi(object)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct JsNote {
-    /// Its stable kind (`wp_user_missing`, `timeout_clamped`,
-    /// `lock_left_in_flight`, `same_install`, `targets`, `run_log`, …).
-    pub kind: String,
-    /// In words (site text escaped).
-    pub message: String,
-}
-
-impl JsNote {
-    /// A note of `kind`.
-    ///
-    /// # Arguments
-    ///
-    /// * `pair` - Its kind and message
-    fn of((kind, message): (&str, String)) -> Self {
-        Self {
-            kind: kind.to_string(),
-            message,
-        }
-    }
-}
 
 /// One site's `runWp()`.
 #[napi(object, use_nullable = true)]
@@ -180,27 +157,14 @@ fn run_warning(warning: &RunWarning) -> (&'static str, String) {
     match warning {
         RunWarning::NoWpUser => ("wp_user_missing", warning.to_string()),
         RunWarning::TimeoutClamped { .. } => ("timeout_clamped", warning.to_string()),
-        RunWarning::Lock(lock) => (lock_kind(lock), printable(&lock.to_string())),
+        RunWarning::Lock(lock) => {
+            // The lifecycle's kinds and words; escaped again here (`printable`
+            // is idempotent) so no remote byte reaches a terminal raw.
+            let (kind, message) = words::site_warning(&SiteWarning::Lock(lock.clone()));
+            (kind, printable(&message))
+        }
         // A warning this build does not know (the library grows them).
         _ => ("other", printable(&warning.to_string())),
-    }
-}
-
-/// The stable kind of a site-lock warning (plan §6.13), as the CLI's.
-///
-/// # Arguments
-///
-/// * `warning` - The warning
-fn lock_kind(warning: &LockWarning) -> &'static str {
-    match warning {
-        LockWarning::StaleRemoved { .. } => "stale_lock_removed",
-        LockWarning::LeftInFlight { .. } => "lock_left_in_flight",
-        LockWarning::MayRemain { .. } => "lock_may_remain",
-        LockWarning::ReleaseFailed { .. } => "lock_release_failed",
-        LockWarning::Vanished { .. } => "lock_vanished",
-        LockWarning::Replaced { .. } => "lock_replaced",
-        // A kind this build does not know (the library grows them).
-        _ => "lock",
     }
 }
 
@@ -241,7 +205,8 @@ fn covered(warning: &TargetWarning, batch: &[PlanWarning]) -> bool {
 }
 
 /// A probes' warning and its kind: `same_install` says the command runs on
-/// those sites one after the other.
+/// those sites one after the other (as the CLI's `apvm wp run`); any other
+/// has the lifecycle's kind and words ([`words::warning`]).
 ///
 /// # Arguments
 ///
@@ -258,7 +223,7 @@ fn batch_warning(warning: &PlanWarning) -> (&'static str, String) {
             ),
         ),
         // `run_wp` reports only `SameInstall`; never hide another.
-        other => ("other", printable(&format!("{other:?}"))),
+        other => words::warning(other),
     }
 }
 

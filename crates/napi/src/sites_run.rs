@@ -11,7 +11,6 @@
 
 use std::time::Duration;
 
-use apvm_sites::ops::lock::MAX_LOCK_WAIT_SECS;
 use apvm_sites::ops::run::{MAX_RUN_TIMEOUT_SECS, WpRun};
 use apvm_sites::wp::{WpClassification, classify};
 use napi::ValueType;
@@ -221,11 +220,7 @@ pub fn read_run_options(value: Option<Unknown<'_>>) -> Result<RunOptions, String
             .number("timeoutSecs")?
             .map(|secs| seconds(secs, 1, MAX_RUN_TIMEOUT_SECS, "timeoutSecs"))
             .transpose()?,
-        lock_wait: fields
-            .number("lockWaitSecs")?
-            .map(|secs| seconds(secs, 0, MAX_LOCK_WAIT_SECS, "lockWaitSecs"))
-            .transpose()?
-            .map(|secs| Duration::from_secs(secs.into())),
+        lock_wait: fields.lock_wait()?,
     })
 }
 
@@ -423,6 +418,5 @@ mod tests {
                 ))
             );
         }
-        assert!(seconds(86_401.0, 0, MAX_LOCK_WAIT_SECS, "lockWaitSecs").is_err());
     }
 }

@@ -41,7 +41,9 @@
 //! unit-tested.
 
 use std::str::FromStr;
+use std::time::Duration;
 
+use apvm_sites::ops::lock::MAX_LOCK_WAIT_SECS;
 use apvm_sites::{
     Defaults, Group, Owner, OwnershipPolicy, RunAs, Server, Site, SshSettings, WpUser,
 };
@@ -213,6 +215,24 @@ impl<'env, 'a> Fields<'env, 'a> {
         whole_number(number, max)
             .map(Some)
             .ok_or_else(|| not_whole(self.what, &self.label(key), number, max))
+    }
+
+    /// The optional `lockWaitSecs` field (`runWp()` and the lifecycle
+    /// methods, as the CLI's `--lock-wait`): how long a site waits for a
+    /// busy site lock, 0 to [`MAX_LOCK_WAIT_SECS`] seconds.
+    ///
+    /// # Errors
+    ///
+    /// A message when the value is not a number, or not a whole number in
+    /// that range.
+    pub(crate) fn lock_wait(&self) -> Result<Option<Duration>, String> {
+        const KEY: &str = "lockWaitSecs";
+        let Some(number) = self.number(KEY)? else {
+            return Ok(None);
+        };
+        let secs = whole_number(number, MAX_LOCK_WAIT_SECS)
+            .ok_or_else(|| not_whole_seconds(self.what, &self.label(KEY), number))?;
+        Ok(Some(Duration::from_secs(u64::from(secs))))
     }
 
     /// An optional number field, any value (`NaN` and infinities included):
@@ -816,6 +836,22 @@ fn not_whole(what: &str, label: &str, value: f64, max: u32) -> String {
     format!("{what}: `{label}` must be a whole number from 0 to {max}, got {value}")
 }
 
+/// The message for a `lockWaitSecs` that is not a whole number of seconds
+/// from 0 to [`MAX_LOCK_WAIT_SECS`] (worded as `runWp()`'s `timeoutSecs`).
+///
+/// # Arguments
+///
+/// * `what` - The call
+/// * `label` - The field's label (`options.lockWaitSecs`)
+/// * `value` - The number given
+fn not_whole_seconds(what: &str, label: &str, value: f64) -> String {
+    let value = js_number(value);
+    format!(
+        "{what}: `{label}` must be a whole number of seconds from 0 to {MAX_LOCK_WAIT_SECS}, \
+         got {value}"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -823,6 +859,20 @@ mod tests {
     /// Owned key names, as read from a JS object.
     fn keys(names: &[&str]) -> Vec<String> {
         names.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn lock_waits_out_of_range_say_whole_seconds() {
+        assert_eq!(
+            not_whole_seconds("runWp()", "options.lockWaitSecs", 86_401.0),
+            "runWp(): `options.lockWaitSecs` must be a whole number of seconds from 0 to 86400, \
+             got 86401"
+        );
+        assert_eq!(
+            not_whole_seconds("activate()", "options.lockWaitSecs", f64::NAN),
+            "activate(): `options.lockWaitSecs` must be a whole number of seconds from 0 to \
+             86400, got NaN"
+        );
     }
 
     #[test]
