@@ -572,8 +572,8 @@ impl<'a> Report<'a> {
 
     /// The text report: one table (`SITE  PLUGIN  STATE  VERSION  VARIANT`,
     /// plus `CHECK` when something was asserted or a row could not be
-    /// checked), then the administrator commands of foreign-owned plugins
-    /// with their precaution ([`ownership_commands`]), then one line per
+    /// checked), then the `o+w` warnings and the administrator commands of
+    /// the ownership checks with their precaution ([`ownership_commands`]), then one line per
     /// failed site (with its [`diagnosis`]), then the summary. Text from
     /// the sites is escaped.
     ///
@@ -775,9 +775,11 @@ fn line_cells(line: &StatusLine<'_>) -> Vec<String> {
     }
 }
 
-/// `<site> <plugin>: run as root: <command>` for each administrator
-/// command of the rows' ownership checks (a foreign owner), then the
-/// precaution once; empty when there is none.
+/// Per row whose ownership was checked: `<site> <plugin>: warn: N entries
+/// are writable by others (o+w): …` when it found any, and `<site>
+/// <plugin>: run as root: <command>` for each administrator command (a
+/// foreign owner); then the precaution once when there is a command.
+/// Empty when there is nothing to say. Text from the sites is escaped.
 ///
 /// # Arguments
 ///
@@ -790,6 +792,9 @@ fn ownership_commands(lines: &[(&str, StatusLine<'_>)]) -> String {
         let Some(RowOwnership::Checked(report)) = &row.ownership else {
             continue;
         };
+        if let Some(open) = ownership::render::open_to_others(report) {
+            text.push_str(&format!("{site} {}: warn: {open}\n", row.plugin));
+        }
         for command in &report.commands {
             commands += 1;
             text.push_str(&format!(

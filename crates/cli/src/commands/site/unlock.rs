@@ -4,6 +4,7 @@
 //! ```text
 //! Reading  ─ probe + read the lock (as the identity) ─► none: "Site 'x' has no lock." (exit 0)
 //! Shown    ─ "Site 'x' is locked: held by 'u@h' (uid 33, pid 42, activate) since …"
+//!          ─ not the identity's lock directory ─► left alone, site_locked (exit 1), nothing asked
 //! Gate     ─ -y, or a terminal's yes ─ declined: "Aborted. Nothing changed." (exit 0)
 //!                                    ─ no terminal: confirmation_required (exit 1)
 //! Removing ─ only the lock shown (its token) ─► removed / already gone (exit 0)
@@ -13,7 +14,8 @@
 //! The lock is removed as the identity, by token, so a lock taken by
 //! another run while the question was open is never removed. A lock of
 //! another account (sticky `/tmp`), or anything but a lock directory at
-//! its name, is left to its owner or an administrator.
+//! its name, is left to its owner or an administrator: refused as soon as
+//! it is read, before any question (the removal script refuses it too).
 
 use std::cell::RefCell;
 
@@ -43,6 +45,9 @@ pub(super) struct UnlockArgs {
 pub struct ShownLock {
     /// What the confirmation shows (`held by 'u@h' (uid 33, …)`).
     pub text: String,
+    /// Whether it is the identity's own lock directory
+    /// ([`LockHolder::mine`]): anything else is never removed.
+    pub mine: bool,
     /// The reader's handle for it.
     pub key: usize,
 }
@@ -146,6 +151,7 @@ impl SiteLocks for ManagerLocks {
             read.push(holder.clone());
             Ok(Some(ShownLock {
                 text: holder.to_string(),
+                mine: holder.mine,
                 key: read.len() - 1,
             }))
         })
@@ -168,8 +174,8 @@ impl SiteLocks for ManagerLocks {
     }
 }
 
-/// `apvm site unlock`: show the lock, confirm (unless `-y`), remove only
-/// that lock.
+/// `apvm site unlock`: show the lock, refuse one that is not the
+/// identity's, confirm (unless `-y`), remove only that lock.
 ///
 /// # Arguments
 ///
@@ -183,7 +189,7 @@ impl SiteLocks for ManagerLocks {
 /// An unreadable inventory or unknown site (before connecting); the
 /// probe's or the lock command's failure; [`Failure::ConfirmationRequired`]
 /// without a terminal; [`Failure::NotDone`] (`site_locked`) when the lock
-/// was replaced or is not the identity's.
+/// is not the identity's (before asking) or was replaced.
 pub(super) async fn unlock(
     path: &Path,
     args: &UnlockArgs,
@@ -199,6 +205,10 @@ pub(super) async fn unlock(
         return Ok(());
     };
     console.print(&format!("Site '{id}' is locked: {}.\n", shown.text));
+    if !shown.mine {
+        // Asking would be pointless: the removal would refuse it anyway.
+        return report(id, &Unlocked::NotOurs(shown.text), console);
+    }
     let refusal = || {
         format!(
             "not removing the lock of site '{id}': it needs a confirmation, and stdin is not a \

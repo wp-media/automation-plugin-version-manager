@@ -260,6 +260,40 @@ impl BatchPlan<Unbound> {
         self
     }
 
+    /// The same plan, the ownership checks asked for (`apvm wp
+    /// ownership`: items whose every step is [`Phase::Ownership`]) on the
+    /// sites `off` names skipped ([`SkipReason::OwnershipOff`], their
+    /// steps dropped), since those sites' `ownership` policy is `off` (plan
+    /// §6.8): a site left without steps is reported with no connection, so
+    /// no lock is taken. Run by
+    /// [`SiteManager::plan`](crate::SiteManager::plan), which knows the
+    /// policies; the executor still treats a policy turned `off` after the
+    /// plan as not checked.
+    ///
+    /// # Arguments
+    ///
+    /// * `off` - Whether a site (by id) has the policy `off`
+    pub(crate) fn skip_unchecked(mut self, off: impl Fn(&str) -> bool) -> Self {
+        for draft in self.drafts.iter_mut().filter(|draft| off(&draft.site)) {
+            let skipped: Vec<usize> = (0..draft.items.len())
+                .filter(|index| only_ownership(draft, *index))
+                .collect();
+            for index in &skipped {
+                if let Some(item) = draft.items.get_mut(*index) {
+                    item.disposition = Disposition::Skipped(SkipReason::OwnershipOff);
+                    drop_step_notes(&mut item.notes);
+                }
+            }
+            draft.steps.retain(|step| !skipped.contains(&step.item));
+        }
+        self.sites = self
+            .drafts
+            .iter()
+            .map(|draft| finish(draft, &self.sources, &self.hints))
+            .collect();
+        self
+    }
+
     /// The same plan with `warnings` added to its batch-level warnings.
     ///
     /// # Arguments
@@ -719,6 +753,22 @@ impl ItemDraft {
 /// * `notes` - The item's notes
 fn drop_step_notes(notes: &mut Vec<PlanNote>) {
     notes.retain(|note| !describes_steps(note));
+}
+
+/// Whether item `index` of `draft` acts and every step of it is an
+/// ownership check asked for ([`Phase::Ownership`]).
+///
+/// # Arguments
+///
+/// * `draft` - The site's draft
+/// * `index` - The item
+fn only_ownership(draft: &SiteDraft, index: usize) -> bool {
+    let acts = draft
+        .items
+        .get(index)
+        .is_some_and(|item| item.disposition == Disposition::Act);
+    let mut steps = draft.steps.iter().filter(|step| step.item == index);
+    acts && steps.clone().next().is_some() && steps.all(|step| step.phase == Phase::Ownership)
 }
 
 /// Whether a note describes what an item's steps do, so it only holds

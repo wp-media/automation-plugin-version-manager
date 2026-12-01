@@ -396,7 +396,7 @@ apvm site unlock shop [-y]       # show the lock's holder, ask, remove that lock
 | `show <ID>` | `--json` |
 | `remove <ID>` | `-y`/`--yes` (it also leaves its groups) |
 | `test` | `[<ID>…]`, `-s`/`--site`, `-g`/`--group`, `--server`, `--all-sites` (at least one; a union in inventory order), `--trust-new-host-key`, `--json`, `-j`/`--jobs <N>` (1–32, default 4; at most 4 per server) |
-| `unlock <ID>` | `-y`/`--yes`: shows the holder (`held by 'qa@laptop' (uid 33, pid 42, 'activate') since …`), asks (without a terminal `-y` is required), then removes only that lock, by token, as the identity; no lock: exit 0; a lock replaced meanwhile or another account's entry: left alone, exit 1 (`site_locked`) |
+| `unlock <ID>` | `-y`/`--yes`: shows the holder (`held by 'qa@laptop' (uid 33, pid 42, 'activate') since …`), asks (without a terminal `-y` is required), then removes only that lock, by token, as the identity; no lock: exit 0; an entry that is not the identity's lock directory: refused before asking; it and a lock replaced meanwhile are left alone, exit 1 (`site_locked`) |
 
 The site flags are `--url`, `--wp-cli "<CMD>"` (split at whitespace: one
 program, or a PHP interpreter with `-n`/`-q` and the WP-CLI script),
@@ -523,9 +523,9 @@ PLUGIN STATE VERSION VARIANT CHECK`. With `--expect` (`active` includes
 a row or site could not be checked (unreachable, `pro-?`, a plugin
 `--all` cannot select, an ownership check that cannot tell); an
 unreachable site is never "not installed". `--ownership` also checks each
-installed plugin's files (report only): a mismatch is not met, and the
-administrator commands a foreign owner needs follow the table with their
-precaution.
+installed plugin's files (report only): a mismatch is not met, and
+`o+w` entries (`warn:`) and the administrator commands a foreign owner
+needs follow the table with their precaution.
 Refusals before connecting (bad arguments, unknown targets, project or
 variant, an unreadable inventory) exit **2**. A plain query exits 0, or 3
 if anything could not be read. `is-installed` = `status --expect
@@ -559,7 +559,9 @@ run, result or aborted). Full reference:
 plugin's folder must have the plugins directory's owner and group, with
 its group bits (plan §6.8). Without `--fix` (or under the site policy
 `check`) it reports; `--fix` repairs as the identity (`chgrp`, then
-`chmod g+…`, each re-checked); `off` skips. apvm never runs anything as
+`chmod g+…`, each re-checked); `off`: `skipped` (`not checked: …`, no
+lock, exit 0; gate on `wp status --ownership`, which exits 3). `-y` is
+accepted and does nothing. apvm never runs anything as
 root: a foreign owner is `ownership_unfixable` with lines under the row
 (`found:`, `run as root:` one gated `chown` command, `precaution:` stop
 PHP-FPM or the web server, cron/WP-Cron and FTP/SFTP sessions first);

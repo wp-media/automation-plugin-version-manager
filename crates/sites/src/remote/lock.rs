@@ -389,6 +389,10 @@ pub struct LockHolder {
     /// Whether that entry is a directory (else something else, such as a
     /// link or a file, holds the name: never removed by apvm).
     pub directory: bool,
+    /// Whether it is the identity's own lock directory (the script's
+    /// `mine`: a directory owned by the identity's uid), the only kind
+    /// apvm removes; `false` when the identity is not known.
+    pub mine: bool,
     /// Whether it is the identity's lock and stale: not taken or
     /// refreshed for 30 minutes (unknown, so `false`, for another
     /// account's).
@@ -415,6 +419,7 @@ impl LockHolder {
         Self {
             owner,
             directory: true,
+            mine: false,
             stale: false,
             by: None,
             pid: None,
@@ -489,6 +494,21 @@ pub(crate) struct LockOutput {
     pub(crate) broken: Option<LockHolder>,
     /// The lock described last (another holder's).
     pub(crate) current: Option<LockHolder>,
+}
+
+impl LockOutput {
+    /// The descriptions, each marked [`LockHolder::mine`] when it is a
+    /// directory owned by `uid` (as the script's `mine` decides).
+    ///
+    /// # Arguments
+    ///
+    /// * `uid` - The identity's uid
+    pub(crate) fn identified(mut self, uid: u32) -> Self {
+        for holder in [&mut self.broken, &mut self.current].into_iter().flatten() {
+            holder.mine = holder.directory && holder.owner == uid;
+        }
+        self
+    }
 }
 
 /// Read a lock script's stdout (the [`LOCK`] description grammar).

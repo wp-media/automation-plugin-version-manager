@@ -12,8 +12,9 @@
 //! differs, `chmod g+…` for missing bits, each re-checked. apvm never
 //! runs anything as root: a foreign owner is `ownership_unfixable`, with
 //! the entries, one gated command an administrator can review and run as
-//! root, and the precaution it needs ([`render`]). A site whose policy is
-//! `off` is not checked. Each run holds the site lock. The flow (plan,
+//! root, and the precaution it needs ([`render`]). On a site whose policy
+//! is `off` the item is `skipped` (`not checked: …`), with no connection
+//! at apply and no lock. Each other run holds the site lock. The flow (plan,
 //! apply, report, `--json`) is [`super::lifecycle`]'s; nothing asks for a
 //! confirmation.
 
@@ -29,8 +30,14 @@ use super::lifecycle::{self, Job, PLUGIN_FLAGS};
 use super::list::Context;
 use crate::commands::inventory::Failure;
 
-/// Arguments for `apvm wp ownership`.
+/// `-y`'s help here: accepted like every RUN command's, but nothing asks.
+const YES_HELP: &str = "Accepted for scripts shared with other commands; this command never asks \
+    for a confirmation";
+
+/// Arguments for `apvm wp ownership`. `-y` comes with the shared
+/// [`RunArgs`], but this command never asks, so its help says so.
 #[derive(Args, Debug)]
+#[command(mut_arg("yes", |arg| arg.help(YES_HELP)))]
 pub struct OwnershipArgs {
     /// The sites
     #[command(flatten)]
@@ -173,6 +180,26 @@ mod tests {
                 "{flag}"
             );
         }
+    }
+
+    #[test]
+    fn help_says_nothing_asks_and_names_ownership_in_status() {
+        use clap::CommandFactory;
+        let help = Cli::command().render_help().to_string();
+        assert!(help.contains(YES_HELP), "{help}");
+        assert!(!help.contains("Skip the confirmation"), "{help}");
+        // The shared flag keeps its help on the verbs that ask.
+        let activate = crate::Cli::command()
+            .find_subcommand_mut("wp")
+            .and_then(|wp| wp.find_subcommand_mut("activate"))
+            .map(|activate| activate.render_help().to_string())
+            .unwrap_or_default();
+        assert!(activate.contains("Skip the confirmation"), "{activate}");
+        let wp = crate::Cli::command()
+            .find_subcommand_mut("wp")
+            .map(|wp| wp.render_help().to_string())
+            .unwrap_or_default();
+        assert!(wp.contains("with --ownership"), "{wp}");
     }
 
     #[test]

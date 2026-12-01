@@ -429,7 +429,7 @@ Site flags (shared by `add` and `edit`): `[--url <URL>] [--wp-cli "<CMD>"]
 | `show <ID>` | `[--json]` — the record, its groups, and the **effective** settings with where each comes from |
 | `remove <ID>` | `[-y\|--yes]` — also leaves its groups; asks first, and **needs `-y` when stdin is not a terminal** |
 | `test` | `[<ID>…] [-s\|--site <ID>]… [-g\|--group <ID>]… [--server <ID>]… [--all-sites] [--trust-new-host-key] [--json] [-j\|--jobs <N>]` — at least one target (a union, inventory order); probes each site read-only, `-j` at a time (default 4, max 32; at most 4 per server); exit 1 if any failed |
-| `unlock <ID>` | `[-y\|--yes]` — shows the site lock's holder (`Site 'shop' is locked: held by 'qa@laptop' (uid 33, pid 42, 'activate') since …`), asks (`-y` needed without a terminal), then removes **only that lock** (by token, as the identity); no lock → exit 0; a lock replaced meanwhile or another account's entry → left alone, exit 1 (`site_locked`) |
+| `unlock <ID>` | `[-y\|--yes]` — shows the site lock's holder (`Site 'shop' is locked: held by 'qa@laptop' (uid 33, pid 42, 'activate') since …`), asks (`-y` needed without a terminal), then removes **only that lock** (by token, as the identity); no lock → exit 0; an entry that is not the identity's lock directory → refused before asking; it and a lock replaced meanwhile → left alone, exit 1 (`site_locked`) |
 
 - **The probe** (`test`, and `add` unless `--no-test`) logs in, reads the
   login user, walks to the plugins directory (owner, group, mode), picks
@@ -599,8 +599,9 @@ identity (see the probe under `apvm site`). Full reference:
   entries not owned by uid 33: …`), a check that cannot tell (policy
   `off`, busybox `find`, an unreadable check, a must-use plugin) is
   undetermined; an absent plugin is not met (`not installed`). After the
-  table: `<site> <plugin>: run as root: <command>` per administrator
-  command, then one `precaution:` line. `--expect absent` with
+  table: `<site> <plugin>: warn: N entries are writable by others (o+w):
+  …` (never a mismatch) and `<site> <plugin>: run as root: <command>` per
+  administrator command, then one `precaution:` line. `--expect absent` with
   `--version`/`--variant`/`--ownership` is refused.
 - **Status exit:** **0** every row met · **1** only when a row is
   definitively not met (`Error: N of M checks not met`) · **2** refused
@@ -659,7 +660,8 @@ identity (see the probe under `apvm site`). Full reference:
   lock; nothing asks): every entry must be the plugins directory's
   `U:G`, directories with its group bits (+ setgid), files with its group
   read/write bits. Without `--fix` (or policy `check`): report only;
-  policy `off`: not checked (`warn: ownership was not checked: …`).
+  policy `off`: `skipped` (`not checked: …`, no lock, exit 0; gate on
+  `wp status --ownership`, which exits 3). `-y` does nothing here.
   `--fix` (policy `mirror`): `chgrp` when only the group differs, `chmod
   g+…` for missing bits, each re-checked, as the identity. A **foreign
   owner** (or a root identity, `--allow-root`) is never repaired:

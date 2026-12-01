@@ -618,7 +618,7 @@ fn ownership_is_asserted_only_with_its_flag() {
 }
 
 #[test]
-fn ownership_rows_show_their_check_the_commands_and_one_precaution() {
+fn ownership_rows_show_their_check_open_entries_the_commands_and_one_precaution() {
     use crate::commands::wp::ownership::render::{self, tests::report};
     let expectations = Expectations::new().with_ownership(true);
     let checked = |plugin: &str, ownership: RowOwnership| {
@@ -632,9 +632,17 @@ fn ownership_rows_show_their_check_the_commands_and_one_precaution() {
             ownership: Some(ownership),
         }
     };
-    let foreign = report(2);
+    let mut foreign = report(2);
+    foreign
+        .commands
+        .push("find '/p/akismet' -type f -exec chmod g+rw {} +".into());
+    // o+w entries are a warning, on a clean check too (met).
+    let mut open = report(0);
+    let mut listing = render::tests::listing(1);
+    listing.entries = vec!["/p/akismet/x\u{1b}.php".into()];
+    open.findings.open = Some(listing);
     let shop = site(vec![
-        checked("akismet", RowOwnership::Checked(Box::new(report(0)))),
+        checked("akismet", RowOwnership::Checked(Box::new(open))),
         checked("hello", RowOwnership::Checked(Box::new(foreign.clone()))),
         checked(
             "mu",
@@ -655,13 +663,17 @@ SITE  PLUGIN   STATE   VERSION  VARIANT  CHECK
 shop  akismet  active  1.0      —        ✓
 shop  hello    active  1.0      —        ✗ ownership: 2 entries not owned by uid 33: e0, e1
 shop  mu       active  1.0      —        ? ownership not checked: the site's ownership policy is off
+shop akismet: warn: 1 entries are writable by others (o+w): /p/akismet/x\\u{{1b}}.php
+shop hello: run as root: {}
 shop hello: run as root: {}
 precaution: {}
 1 met, 1 not met, 1 undetermined.
 ",
         foreign.commands[0],
-        render::precaution(1)
+        foreign.commands[1],
+        render::precaution(2)
     );
+    assert!(text.contains("apvm never runs these as root"), "{text}");
     assert_eq!(text, expected);
     assert_eq!(report.verdict(), Verdict::NotMet);
     let document: serde_json::Value =
