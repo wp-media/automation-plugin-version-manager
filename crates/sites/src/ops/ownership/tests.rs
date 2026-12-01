@@ -567,6 +567,9 @@ fn administrators_get_a_gated_chown_or_the_identity_commands() {
     assert!(admin_commands(&busybox, &expected, &akismet).is_empty());
 }
 
+/// Unix-only: it runs `sh`, and a plugins directory must be an absolute
+/// POSIX path (`/…`), which a Windows temp dir is not.
+#[cfg(unix)]
 #[test]
 fn the_gated_command_runs_chown_only_without_multi_linked_files() {
     // The gate itself, through this machine's `sh`, with `chown` replaced

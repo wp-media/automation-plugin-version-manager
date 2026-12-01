@@ -1,7 +1,9 @@
 //! How plans and results read: every step in both tenses, every
 //! disposition, note and warning, the WordPress user, and escaping.
 
-use apvm_sites::ops::model::{BlockReason, Cause, OwnCheck, Undetermined, VariantConflict};
+use apvm_sites::ops::model::{
+    BlockReason, Cause, OwnCheck, Requirement, Undetermined, VariantConflict,
+};
 use apvm_sites::wp::PluginStatus;
 
 use super::*;
@@ -172,6 +174,17 @@ fn dispositions_say_why_an_item_does_not_act() {
              backwpup, backwpup-pro (variant_conflict)"
         )
     );
+    let unmet = BlockReason::RequirementsUnmet(vec![Requirement::Php {
+        required: "'8.5'".into(),
+        site: "'8.4.26'".into(),
+    }]);
+    assert_eq!(
+        disposition_text(&Disposition::Blocked(unmet)).as_deref(),
+        Some(
+            "blocked: the package requires PHP '8.5' (the site runs '8.4.26'), so WordPress \
+             would refuse it (requirements_unmet)"
+        )
+    );
     // The reason's text is escaped: a status comes from the site.
     let unmanaged = BlockReason::Unmanaged(PluginStatus::Unknown("x\u{1b}[2J".into()));
     let text = disposition_text(&Disposition::Blocked(unmanaged)).unwrap();
@@ -334,24 +347,6 @@ fn warnings_read_well_and_escape_raw_site_text() {
             "--exclude y: --all does not select it here",
         ),
         (
-            PlanWarning::RequiresPhp {
-                slug: slug("a"),
-                required: "'8.5'".into(),
-                site: "'8.4.26'".into(),
-            },
-            "requires_php",
-            "a requires PHP '8.5'; the site runs '8.4.26'",
-        ),
-        (
-            PlanWarning::RequiresWordPress {
-                slug: slug("a"),
-                required: "'7.0'".into(),
-                site: "'6.9'".into(),
-            },
-            "requires_wordpress",
-            "a requires WordPress '7.0'; the site runs '6.9'",
-        ),
-        (
             PlanWarning::MissingDependency {
                 plugin: slug("child"),
                 dependency: slug("parent"),
@@ -471,6 +466,12 @@ fn item_warnings_have_a_kind_and_escaped_words() {
             },
             "open_to_others",
             r"2 entries are writable by others (o+w): a/x.php, a/y\u{1b}.php",
+        ),
+        (
+            ItemWarning::ReplaceUnconfirmed,
+            "replace_unconfirmed",
+            "the installed file and version are unchanged, so the replacement cannot be \
+             confirmed",
         ),
     ];
     for (applied, kind, text) in cases {

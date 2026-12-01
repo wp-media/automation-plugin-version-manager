@@ -18,6 +18,8 @@
 //!   under its lock (plan §6.12).
 //! - [`ownership`]: the ownership check and repair ladder of a plugin's
 //!   files (plan §6.8), run by the executor's `Own` steps.
+//! - `install` (crate private): an install's packages staged before the
+//!   site's first step and removed after its last (plan §6.7).
 //!
 //! The planner and the predicates are pure: no I/O, no async, no
 //! transport; [`list`], [`status`], [`runner`], [`staging`] and the executor do the
@@ -25,6 +27,7 @@
 
 pub(crate) mod apply;
 pub(crate) mod events;
+pub(crate) mod install;
 pub mod list;
 pub mod lock;
 pub mod model;
