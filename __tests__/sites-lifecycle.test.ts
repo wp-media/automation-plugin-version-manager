@@ -377,9 +377,9 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
       ['non-boolean dryRun', manager.deactivate(shop, akismet, { dryRun: 'yes' } as never), /`options\.dryRun` must be a boolean/],
       ['keepSiblings without activate', manager.reset(shop, akismet, { keepSiblings: true }), /needs `activate: true`/],
       ['options not an object', manager.ownership(shop, akismet, 5 as never), /object/],
-      ['negative lockWaitSecs', manager.deactivate(shop, akismet, { lockWaitSecs: -1 }), /`options\.lockWaitSecs` must be a whole number from 0 to 86400, got -1/],
-      ['fractional lockWaitSecs', manager.uninstall(shop, akismet, { lockWaitSecs: 1.5 }), /from 0 to 86400, got 1\.5/],
-      ['lockWaitSecs above a day', manager.ownership(shop, akismet, { lockWaitSecs: 86_401 }), /from 0 to 86400, got 86401/],
+      ['negative lockWaitSecs', manager.deactivate(shop, akismet, { lockWaitSecs: -1 }), /`options\.lockWaitSecs` must be a whole number of seconds from 0 to 86400, got -1$/],
+      ['fractional lockWaitSecs', manager.uninstall(shop, akismet, { lockWaitSecs: 1.5 }), /`options\.lockWaitSecs` must be a whole number of seconds from 0 to 86400, got 1\.5$/],
+      ['lockWaitSecs above a day', manager.ownership(shop, akismet, { lockWaitSecs: 86_401 }), /`options\.lockWaitSecs` must be a whole number of seconds from 0 to 86400, got 86401$/],
       ['non-number lockWaitSecs', manager.activate(shop, akismet, { lockWaitSecs: '5' } as never), /`options\.lockWaitSecs` must be a number/],
       ['non-function onEvent', manager.uninstall(shop, akismet, null, 'x' as never), /^uninstall\(\): `onEvent` must be a function/],
     ];
