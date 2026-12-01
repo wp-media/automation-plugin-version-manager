@@ -291,8 +291,9 @@ commit is `Error::RefNotFound` (shown as `Git error: …`); a bare name is
 only when every lookup confirmed it absent (a failed PR fetch or commit
 check is returned as `Error::Git`, as is a tag keyword with too few tags).
 `Apvm::build_package` builds once into a private temporary directory
-(first sweeping this user's `0700` `apvm-deploy-*` dirs untouched for a
-day, which an interrupted run left; Unix, links never followed) and
+(locked while held; first sweeping this user's `0700` `apvm-deploy-*`
+dirs untouched for a day whose lock is free, which an interrupted run
+left; Unix, links never followed, off the async thread) and
 inspects each zip (slug must match the declaration); keep the returned
 `BuiltPackages` until the plan it is bound to (`BuiltPackages::bind`) is
 applied. `Apvm::install_build(&SiteManager, …)` runs plan → build → bind →

@@ -1,7 +1,8 @@
-//! The sweep of abandoned private build directories: only this user's
-//! old `0700` directories named as `private_dir` names them go; young,
-//! foreign-owned, wrongly named or moded entries, files and symbolic links
-//! (and what they point to) stay.
+//! Private directories: [`create_in`] makes a locked `0700` directory and
+//! sweeps beside it; the sweep removes only this user's old `0700`
+//! directories named as `create_in` names them whose lock is free. Young,
+//! locked, foreign-owned, wrongly named or moded entries, files and
+//! symbolic links (and what they point to) stay.
 
 use std::ffi::OsStr;
 use std::fs::{self, File, Permissions};
@@ -175,4 +176,107 @@ fn a_missing_root_sweeps_nothing() {
     let missing = root.path().join("missing");
     assert_eq!(sweep(&missing, 0, SystemTime::now(), STALE_AFTER), 0);
     assert_eq!(sweep_beside(&missing.join("apvm-deploy-abcdef")), 0);
+}
+
+#[test]
+fn a_regular_0700_file_named_as_a_private_dir_is_kept() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = TempDir::new().expect("root");
+    let file = root.path().join("apvm-deploy-file02");
+    fs::write(&file, b"x").expect("write");
+    fs::set_permissions(&file, Permissions::from_mode(0o700)).expect("chmod");
+    age(&file, OLD);
+    let uid = my_uid(root.path());
+    // Only the kind differs from a stale directory with the same owner,
+    // mode and age.
+    let twin = dir(root.path(), "apvm-deploy-twin01", 0o700, OLD);
+    let stale = |path: &Path| {
+        let meta = fs::symlink_metadata(path).expect("stat");
+        is_stale(&meta, uid, SystemTime::now(), STALE_AFTER)
+    };
+    assert!(stale(&twin));
+    assert!(!stale(&file));
+    assert_eq!(sweep(root.path(), uid, SystemTime::now(), STALE_AFTER), 1);
+    assert!(file.is_file());
+    assert!(!twin.exists());
+}
+
+#[test]
+fn a_locked_old_directory_is_kept_until_its_lock_is_free() {
+    let root = TempDir::new().expect("root");
+    let uid = my_uid(root.path());
+    let old = root.path().join("apvm-deploy-locked");
+    fs::create_dir(&old).expect("mkdir");
+    // A live run's lock: another open file description holds it.
+    let held = open_lock(&old).expect("lock file");
+    held.lock().expect("lock");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&old, Permissions::from_mode(0o700)).expect("chmod");
+    }
+    age(&old, OLD);
+
+    assert_eq!(sweep(root.path(), uid, SystemTime::now(), STALE_AFTER), 0);
+    assert!(old.join(LOCK_FILE).exists(), "the in-use directory stays");
+
+    drop(held);
+    assert_eq!(sweep(root.path(), uid, SystemTime::now(), STALE_AFTER), 1);
+    assert!(!old.exists(), "unlocked, it goes");
+}
+
+#[test]
+fn a_lock_path_that_is_a_link_keeps_the_directory() {
+    let root = TempDir::new().expect("root");
+    let elsewhere = TempDir::new().expect("elsewhere");
+    let target = elsewhere.path().join("target");
+    fs::write(&target, b"keep").expect("write");
+    let old = dir(root.path(), "apvm-deploy-linked", 0o700, Duration::ZERO);
+    std::os::unix::fs::symlink(&target, old.join(LOCK_FILE)).expect("symlink");
+    age(&old, OLD);
+
+    assert_eq!(
+        sweep(
+            root.path(),
+            my_uid(root.path()),
+            SystemTime::now(),
+            STALE_AFTER
+        ),
+        0
+    );
+    assert!(old.exists());
+    assert_eq!(fs::read(&target).expect("read"), b"keep");
+}
+
+/// The helper every build uses: a private, locked directory in `root`,
+/// made before the abandoned ones beside it are swept (a locked one is
+/// kept); dropping it removes it.
+#[test]
+fn create_in_makes_a_locked_private_dir_and_sweeps_beside_it() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = TempDir::new().expect("root");
+    let abandoned = dir(root.path(), "apvm-deploy-old333", 0o700, OLD);
+    let in_use = root.path().join("apvm-deploy-inuse1");
+    fs::create_dir(&in_use).expect("mkdir");
+    let held = open_lock(&in_use).expect("lock file");
+    held.lock().expect("lock");
+    fs::set_permissions(&in_use, Permissions::from_mode(0o700)).expect("chmod");
+    age(&in_use, OLD);
+
+    let made = create_in(root.path()).expect("made");
+    let path = made.path().to_path_buf();
+    assert_eq!(path.parent(), Some(root.path()));
+    assert!(is_private_name(path.file_name().expect("name")));
+    let mode = fs::metadata(&path).expect("stat").permissions().mode();
+    assert_eq!(mode & 0o7777, 0o700);
+    assert!(!abandoned.exists(), "swept");
+    assert!(in_use.exists(), "a locked one is kept");
+    // Held while `made` lives.
+    let probe = open_lock(&path).expect("open");
+    assert!(probe.try_lock().is_err(), "the new directory is locked");
+
+    drop(made);
+    assert!(!path.exists(), "dropping it removes it");
+    drop(held);
 }
