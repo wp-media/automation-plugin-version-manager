@@ -100,7 +100,18 @@ fn run_log_names_are_recognized_exactly() {
 
 #[test]
 fn operation_names_are_checked() {
-    for operation in ["install", "list", "wp-run", "a", &"a".repeat(OPERATION_MAX)] {
+    for operation in [
+        "install",
+        "list",
+        "wp-run",
+        "a",
+        "is-active",
+        "x2",
+        "a-b2",
+        "-",
+        "a-",
+        &"a".repeat(OPERATION_MAX),
+    ] {
         assert!(check_operation(operation).is_ok(), "{operation}");
     }
     for operation in [
@@ -111,6 +122,10 @@ fn operation_names_are_checked() {
         "a b",
         "x\u{1b}",
         &"a".repeat(33),
+        // Would read as a same-second suffix of `list`.
+        "list-2",
+        "a-0",
+        "is-active-10",
     ] {
         let error = check_operation(operation).expect_err("refused");
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{operation:?}");
@@ -118,8 +133,52 @@ fn operation_names_are_checked() {
     let error = check_operation("a/b").expect_err("refused");
     assert_eq!(
         error.to_string(),
-        "run log operation 'a/b': must be 1 to 32 of a-z, 0-9 and '-'"
+        "run log operation 'a/b': must be 1 to 32 of a-z, 0-9 and '-', not ending in \
+         '-<digits>'"
     );
+}
+
+#[test]
+fn a_same_second_suffix_is_split_from_the_operation() {
+    assert_eq!(split_attempt("install"), ("install", None));
+    assert_eq!(split_attempt("install-2"), ("install", Some(2)));
+    assert_eq!(split_attempt("install-10"), ("install", Some(10)));
+    assert_eq!(split_attempt("is-active-3"), ("is-active", Some(3)));
+    assert_eq!(split_attempt("is-active"), ("is-active", None));
+    assert_eq!(split_attempt("x2"), ("x2", None));
+    assert_eq!(split_attempt("a-"), ("a-", None));
+    assert_eq!(split_attempt("-5"), ("-5", None));
+    assert_eq!(split_attempt("a-2b"), ("a-2b", None));
+    // Too big for a number: the whole text is the operation.
+    assert_eq!(split_attempt("a-99999999999"), ("a-99999999999", None));
+}
+
+#[test]
+fn run_logs_rank_by_start_then_same_second_number_then_operation() {
+    let in_order = [
+        "2026-10-09T10-22-30Z-list-7.log",
+        "2026-10-09T10-22-31Z-install.log",
+        "2026-10-09T10-22-31Z-list.log",
+        "2026-10-09T10-22-31Z-install-2.log",
+        "2026-10-09T10-22-31Z-install-3.log",
+        "2026-10-09T10-22-31Z-install-10.log",
+        "2026-10-09T10-22-32Z-list.log",
+    ];
+    let mut shuffled = in_order.to_vec();
+    shuffled.reverse();
+    shuffled.swap(1, 4);
+    shuffled.sort_by_key(|name| LogRank::of(name).expect("a run log"));
+    assert_eq!(shuffled, in_order);
+    assert_eq!(
+        LogRank::of("2026-10-09T10-22-31Z-is-active-2.log"),
+        Some(LogRank {
+            stamp: "2026-10-09T10-22-31Z".to_string(),
+            attempt: 2,
+            operation: "is-active".to_string(),
+        })
+    );
+    assert_eq!(LogRank::of("notes.log"), None);
+    assert_eq!(LogRank::of("2026-10-09T10-22-31Z-.log"), None);
 }
 
 // ── lines ────────────────────────────────────────────────────────────────
@@ -533,6 +592,46 @@ fn the_current_log_is_kept_even_when_its_clock_is_behind() {
         !names.contains(&old_log(0, "list")),
         "the oldest other log went"
     );
+}
+
+#[test]
+fn same_second_runs_are_pruned_oldest_first() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path();
+    let stem = file_stem(sample_time(), "install");
+    let name = |attempt: u32| match attempt {
+        1 => format!("{stem}.log"),
+        n => format!("{stem}-{n}.log"),
+    };
+    // Eleven runs in one second, after one a second earlier.
+    let earlier = format!(
+        "{}.log",
+        file_stem(sample_time() - Duration::from_secs(1), "list")
+    );
+    fs::write(dir.join(&earlier), "").expect("earlier");
+    for attempt in 1..=11 {
+        fs::write(dir.join(name(attempt)), "").expect("log");
+    }
+    prune(dir, 3, &dir.join(name(11)));
+    // Name order would have kept `.log` and `-9` (`-10`, `-11` sort
+    // before `-2`) and deleted the newest.
+    assert_eq!(names(dir), [name(10), name(11), name(9)]);
+}
+
+#[test]
+fn the_current_log_is_kept_whatever_its_rank() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path();
+    let stem = file_stem(sample_time(), "list");
+    for name in [
+        format!("{stem}.log"),
+        format!("{stem}-2.log"),
+        format!("{stem}-3.log"),
+    ] {
+        fs::write(dir.join(name), "").expect("log");
+    }
+    prune(dir, 2, &dir.join(format!("{stem}.log")));
+    assert_eq!(names(dir), [format!("{stem}-3.log"), format!("{stem}.log")]);
 }
 
 #[test]
