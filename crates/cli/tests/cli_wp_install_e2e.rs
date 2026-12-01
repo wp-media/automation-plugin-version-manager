@@ -338,8 +338,8 @@ fn a_release_build_installs_and_activates_on_both_sites() {
     let text = stdout(&out);
     assert!(
         text.starts_with(
-            "Source  backwpup free · release:latest-stable (built once confirmed; cache used \
-             when possible)\n"
+            "Source   backwpup free · release:latest-stable (built after confirmation; cache \
+             used when possible)\n"
         ),
         "{text}"
     );

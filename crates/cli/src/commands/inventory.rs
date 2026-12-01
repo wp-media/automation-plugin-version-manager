@@ -77,6 +77,16 @@ pub enum Failure {
     /// declaration, the config file); a sites refusal it carries becomes
     /// [`Failure::Sites`] ([`From`]). Its code: [`core_code`].
     Core(apvm_core::Error),
+    /// apvm's config file cannot be read or parsed (`wp install <PLUGIN>
+    /// <GIT_REF>`, when the build is about to run): `invalid_input`, the
+    /// user's to fix; shown as `apvm build` shows it.
+    Config(apvm_core::Error),
+    /// Two sources install one slug (`wp install --zip` of a plugin the
+    /// build installs too): `variant_conflict`, before any site.
+    SourceConflict(String),
+    /// Ctrl-C stopped `wp install`'s build before any site changed: exits
+    /// [`INTERRUPTED_EXIT`], as a shell reports a command `SIGINT` ended.
+    Interrupted,
     /// A change needs confirmation, but stdin is not a terminal.
     ConfirmationRequired(String),
     /// The confirmation prompt could not be shown or answered.
@@ -155,6 +165,9 @@ impl Failure {
             Self::Sites(error) | Self::Remedied { error, .. } => error.code().as_str(),
             Self::Usage(_) => Code::InvalidInput.as_str(),
             Self::Core(error) => core_code(error),
+            Self::Config(_) => Code::InvalidInput.as_str(),
+            Self::SourceConflict(_) => Code::VariantConflict.as_str(),
+            Self::Interrupted => INTERRUPTED,
             Self::ConfirmationRequired(_) | Self::Prompt(_) => CONFIRMATION_REQUIRED,
             Self::Changed(_) => Code::InventoryChanged.as_str(),
             Self::Json(_) => INTERNAL_ERROR,
@@ -167,12 +180,13 @@ impl Failure {
 
     /// The process exit code: [`Failure::Unmet`]'s own (1 or 3), 2 for
     /// [`Failure::Refused`], WP-CLI's for [`Failure::Passthrough`], 255 for
-    /// [`Failure::NotRun`], else 1.
+    /// [`Failure::NotRun`], 130 for [`Failure::Interrupted`], else 1.
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::Unmet { exit, .. } | Self::Passthrough(exit) => *exit,
             Self::Refused(_) => 2,
             Self::NotRun(_) => 255,
+            Self::Interrupted => INTERRUPTED_EXIT,
             _ => 1,
         }
     }
@@ -248,10 +262,14 @@ impl std::fmt::Display for Failure {
         match self {
             Self::Refused(inner) | Self::NotRun(inner) => write!(f, "{inner}"),
             Self::Passthrough(exit) => write!(f, "the WP-CLI command exited with status {exit}"),
-            Self::Core(error) => write!(f, "{error}"),
+            Self::Core(error) | Self::Config(error) => write!(f, "{error}"),
+            Self::Interrupted => {
+                f.write_str("interrupted (Ctrl-C) during the build; nothing on any site changed")
+            }
             Self::Sites(error) => f.write_str(&render(error)),
             Self::Remedied { error, remedy } => write!(f, "{}\n  {remedy}", render(error)),
             Self::Usage(message)
+            | Self::SourceConflict(message)
             | Self::ConfirmationRequired(message)
             | Self::Changed(message)
             | Self::TestFailed { message, .. }
@@ -330,10 +348,11 @@ impl From<apvm_core::Error> for Failure {
 /// An apvm error's stable code (plan §4.5): the deploy refusal's own
 /// (`invalid_input`, `variant_conflict`, `package_invalid`,
 /// `confirmation_required`); `invalid_input` for what the user can fix in
-/// the arguments or the config (an unknown project, repository or
-/// release, a private repository without a token, a release without the
-/// assets); `build_failed` for every other failure of the build (git,
-/// GitHub, the build's own commands, the cache, I/O).
+/// the arguments or the config (an unknown project, repository, release
+/// or git reference, a private repository without a token, a release
+/// without the assets); `build_failed` for every other failure of the
+/// build (git, GitHub, the build's own commands, the cache, I/O). A config
+/// file that cannot be read is [`Failure::Config`]'s.
 ///
 /// # Arguments
 ///
@@ -347,6 +366,7 @@ pub fn core_code(error: &apvm_core::Error) -> &'static str {
         | E::RepositoryNotFound(_)
         | E::PrivateRepoNoToken { .. }
         | E::Config(_)
+        | E::RefNotFound(_)
         | E::ReleaseNotFound { .. }
         | E::NoMatchingReleaseAssets { .. }
         | E::ReleasesNotAvailable { .. } => Code::InvalidInput.as_str(),
@@ -356,6 +376,13 @@ pub fn core_code(error: &apvm_core::Error) -> &'static str {
 
 /// The code of a build that failed (plan §4.5, P8.6).
 pub const BUILD_FAILED: &str = "build_failed";
+
+/// The code of a build Ctrl-C stopped (plan §4.5, P8.6).
+pub const INTERRUPTED: &str = "interrupted";
+
+/// The exit code of a run Ctrl-C stopped: 128 + `SIGINT` (2), as shells
+/// report it.
+pub const INTERRUPTED_EXIT: u8 = 130;
 
 /// `--json` body of a failure.
 #[derive(Serialize)]
@@ -893,6 +920,55 @@ mod tests {
             Err(error) => error,
             Ok(()) => panic!("port 0 and a key path with a space are refused"),
         }
+    }
+
+    #[test]
+    fn apvm_errors_have_the_codes_of_their_cause() {
+        use apvm_core::Error as E;
+        let fixable = [
+            E::ProjectNotFound("nope".into()),
+            E::RefNotFound("Branch 'x' not found".into()),
+            E::Config("invalid JSON".into()),
+            E::ReleaseNotFound {
+                tag: "v9".into(),
+                repo: "o/r".into(),
+            },
+        ];
+        for error in &fixable {
+            assert_eq!(core_code(error), "invalid_input", "{error:?}");
+        }
+        let failed = [
+            E::Git("clone failed".into()),
+            E::Build("composer failed".into()),
+            E::Io(io::Error::other("disk")),
+        ];
+        for error in &failed {
+            assert_eq!(core_code(error), BUILD_FAILED, "{error:?}");
+        }
+        // The message stays the one `apvm build` prints.
+        let missing = Failure::from(E::RefNotFound("Branch 'x' not found".into()));
+        assert_eq!(missing.to_string(), "Git error: Branch 'x' not found");
+    }
+
+    #[test]
+    fn an_unreadable_config_is_invalid_input_and_ctrl_c_exits_130() {
+        let unreadable = Failure::Config(apvm_core::Error::Io(io::Error::from(
+            io::ErrorKind::PermissionDenied,
+        )));
+        assert_eq!(unreadable.code(), "invalid_input");
+        assert_eq!(unreadable.exit_code(), 1);
+        assert!(
+            unreadable.to_string().starts_with("IO error: "),
+            "{unreadable}"
+        );
+
+        let interrupted = Failure::Interrupted;
+        assert_eq!(interrupted.code(), "interrupted");
+        assert_eq!(interrupted.exit_code(), 130);
+        assert!(!interrupted.is_silent());
+        let json: serde_json::Value =
+            serde_json::from_str(&interrupted.to_json().expect("json")).expect("parse");
+        assert_eq!(json["error"]["code"], "interrupted");
     }
 
     #[test]

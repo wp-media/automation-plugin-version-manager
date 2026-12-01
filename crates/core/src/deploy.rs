@@ -45,6 +45,7 @@ use crate::build::ProducedArtifact;
 use crate::build::progress::ProgressReporter;
 use crate::commands::{BuildOutput, BuildRequest};
 use crate::error::{Error, Result};
+use crate::projects::ProjectRegistry;
 
 #[cfg(test)]
 mod tests;
@@ -1131,8 +1132,7 @@ impl Apvm {
         project: &str,
         variants: &[String],
     ) -> Result<Vec<PackageSource>> {
-        let hints = self.plugin_hints()?;
-        Ok(self.selection(project, variants, &hints)?.sources)
+        self.registry.declared_packages(project, variants)
     }
 
     /// [`Self::declared_packages`], with what the build needs.
@@ -1152,11 +1152,57 @@ impl Apvm {
         variants: &[String],
         hints: &PluginHints,
     ) -> Result<Selection> {
-        self.registry.get(project)?;
-        let declared = hints.project(project).map(declarations).unwrap_or_default();
-        select(project, &declared, variants)
+        selection_in(&self.registry, project, variants, hints)
     }
+}
 
+impl ProjectRegistry {
+    /// [`Apvm::declared_packages`] over this registry, without an instance
+    /// (no config, cache or GitHub client): a caller can check the variant
+    /// rules before it pays for one.
+    ///
+    /// # Arguments
+    ///
+    /// * `project` - The apvm project
+    /// * `variants` - The variants given
+    ///
+    /// # Errors
+    ///
+    /// As [`Apvm::declared_packages`].
+    pub fn declared_packages(
+        &self,
+        project: &str,
+        variants: &[String],
+    ) -> Result<Vec<PackageSource>> {
+        let hints = self.plugin_hints()?;
+        Ok(selection_in(self, project, variants, &hints)?.sources)
+    }
+}
+
+/// The [`Selection`] of `project`'s `variants` in `registry`.
+///
+/// # Arguments
+///
+/// * `registry` - The registered projects
+/// * `project` - The apvm project
+/// * `variants` - The variants given
+/// * `hints` - `registry`'s plugin hints
+///
+/// # Errors
+///
+/// As [`Apvm::declared_packages`].
+fn selection_in(
+    registry: &ProjectRegistry,
+    project: &str,
+    variants: &[String],
+    hints: &PluginHints,
+) -> Result<Selection> {
+    registry.get(project)?;
+    let declared = hints.project(project).map(declarations).unwrap_or_default();
+    select(project, &declared, variants)
+}
+
+impl Apvm {
     /// Build `request` once into a private temporary directory (cache
     /// aware, as [`Apvm::build`]) and inspect each declared package (plan
     /// §4.4 Binding): its slug must be the declared one.

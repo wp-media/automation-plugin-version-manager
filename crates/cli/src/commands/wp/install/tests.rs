@@ -570,3 +570,63 @@ fn a_build_follows_the_zips_in_the_request() {
     assert_eq!(sources[0].slug().unwrap().as_str(), "alpha");
     assert_eq!(sources[1], build);
 }
+
+#[test]
+fn a_zip_of_a_slug_the_build_installs_is_refused_naming_both() {
+    let dir = TempDir::new().expect("dir");
+    let imagify = zip_file(
+        dir.path(),
+        "imagify.zip",
+        &[("imagify/imagify.php", &main_php("Imagify", "2.2.7"))],
+    );
+    let source = parse(&["-s", "shop", "imagify", "develop"])
+        .unwrap()
+        .build
+        .expect("a build");
+    let declared = build::declared(&ProjectRegistry::with_known_projects(), &source).unwrap();
+    let packages = inspected(&[alpha(dir.path()), imagify.clone()]);
+    let failure = refuse_zip_of_built_slug(&packages, &source, &declared).unwrap_err();
+    assert_eq!(failure.code(), "variant_conflict");
+    assert_eq!(failure.exit_code(), 1);
+    assert_eq!(
+        failure.to_string(),
+        format!(
+            "--zip '{}' and the build imagify 'develop' both install plugin imagify: give one \
+             of them",
+            imagify.display()
+        )
+    );
+    // Other slugs go with the build.
+    let alone = inspected(&[alpha(dir.path())]);
+    assert!(refuse_zip_of_built_slug(&alone, &source, &declared).is_ok());
+}
+
+#[test]
+fn a_zip_typed_as_the_plugin_hints_at_zip() {
+    for typed in ["imagify.zip", "./dist/BackWPup.ZIP"] {
+        let error = parse(&["-s", "shop", typed, "develop"]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ValueValidation, "{typed}: {error}");
+        assert!(
+            error.to_string().contains("did you mean --zip <FILE>?"),
+            "{error}"
+        );
+        // Even before <GIT_REF> is missed.
+        let error = parse(&["-s", "shop", typed]).unwrap_err();
+        assert!(error.to_string().contains("did you mean"), "{error}");
+    }
+    assert!(parse(&["-s", "shop", "zip", "develop"]).is_ok());
+}
+
+#[test]
+fn the_version_is_named_version_in_installs_help() {
+    use clap::CommandFactory;
+    let help = Cli::command().render_long_help().to_string();
+    assert!(help.contains("-v, --ver <VERSION>"), "{help}");
+}
+
+#[test]
+fn log_quoted_writes_a_quote_as_a_shell_reads_it() {
+    assert_eq!(log_quoted("a b"), "'a b'");
+    assert_eq!(log_quoted("it's"), "'it'\\''s'");
+    assert_eq!(log_quoted("x\ny"), "'x\\u{a}y'");
+}

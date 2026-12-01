@@ -616,16 +616,21 @@ PHP`/`Requires at least` the site does not meet is `blocked`
 asks again.
 
 `install <PLUGIN> <GIT_REF>` installs an apvm build (alone or with
-zips): the variant rules are checked before any site (`--variants`
-required for BackWPup; `pro-de,pro-en` is `variant_conflict`), the output
-starts with `Source  backwpup pro-en · 123 (built once confirmed; cache
-used when possible)`, and the plan installs the slugs the builder
-declares. The build (cache-aware, shown like `apvm build`: header,
+zips): the variant rules are checked before any site from apvm's
+registry alone (`--variants` required for BackWPup; `pro-de,pro-en` is
+`variant_conflict`, as is a `--zip` of a slug the build installs), the
+output starts with `Source   backwpup pro-en · PR #123 (built after
+confirmation; cache used when possible)`, and the plan installs the slugs
+the builder declares. The build (cache-aware, shown like `apvm build`: header,
 spinner or `--verbose` output, `Reference:`, `Build complete` summary
 with `Source:`; on stderr with `--json`) runs only after the
 confirmation and only when a site runs a step, never with `--dry-run`;
-its zips live in a private temp dir until the apply ends. A failed build
-changes nothing (`build_failed`). If binding the built packages adds a
+only then are the config, token and cache touched; its zips live in a
+private temp dir until the apply ends. A failed build changes nothing
+(`build_failed`; `invalid_input` for a missing git reference or an
+unreadable config); Ctrl-C during it removes the temp dir and exits 130
+(`interrupted`). A run that fails before its report ends its log with
+`failed: <code>: <message>` and prints `Log: <path>`. If binding the built packages adds a
 confirmation reason (`network_restore`), it asks again
 (`confirmation_required` without a terminal, unless `-y`). Full
 reference:

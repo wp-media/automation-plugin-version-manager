@@ -693,12 +693,19 @@ identity (see the probe under `apvm site`). Full reference:
 - **Install a build** (`<PLUGIN> <GIT_REF>`, as `apvm build`; with or
   without zips): `--variants` required for a plugin with several
   (`invalid_input` otherwise; `pro-de,pro-en` → `variant_conflict`),
-  checked before any site. Shown as `Source  backwpup pro-en · 123
-  (built once confirmed; …)`; built (cache-aware, `apvm build`'s
-  summary, stderr with `--json`) only after the confirmation and only if
-  a site runs a step — never with `--dry-run`. Failed build:
-  `build_failed`, nothing changed. Binding that adds a reason asks again
-  (`confirmation_required` without a terminal, unless `-y`).
+  checked before any site; a `--zip` of a slug the build installs too is
+  `variant_conflict` before any site; a `<PLUGIN>` ending in `.zip` hints
+  `--zip`. Shown as `Source   backwpup pro-en · PR #123 (built after
+  confirmation; …)`; built (cache-aware, `apvm build`'s summary, stderr
+  with `--json`) only after the confirmation and only if a site runs a
+  step — never with `--dry-run`; only then are the config, token and
+  cache touched. Failed build: `build_failed`, nothing changed (missing
+  branch/tag/commit, unknown release, unreadable config:
+  `invalid_input`). Ctrl-C during the build: build stopped, temp dir
+  removed, `interrupted`, exit 130. Binding that adds a reason asks again
+  (`confirmation_required` without a terminal, unless `-y`). A run that
+  fails before its report ends its log with `failed: <code>: <message>`
+  and prints `Log: <path>` on stderr.
 - **Output:** the plan (`SITE  PLUGIN  NOW  ACTIONS`, `note:`/`warn:`),
   then `Results` (`✓ shop  backwpup-pro  done  backwpup switched off ·
   activated · boots`; failures with `stopped at:` command, exit, stderr),

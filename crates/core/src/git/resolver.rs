@@ -311,7 +311,9 @@ impl<'a> RefResolver<'a> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the reference cannot be resolved.
+    /// [`Error::RefNotFound`] when the repository has no such tag, branch
+    /// or commit (or, for a bare name, none of them); [`Error::Git`] for an
+    /// invalid reference or a failed lookup.
     pub async fn resolve(&self, input: &str) -> Result<ResolvedRef> {
         let input = input.trim();
 
@@ -456,7 +458,7 @@ impl<'a> RefResolver<'a> {
             });
         }
 
-        Err(Error::Git(format!(
+        Err(Error::RefNotFound(format!(
             "Could not resolve '{input}' as PR, release, tag, branch, or commit. \
              Use explicit prefix (pr:, tag:, branch:, commit:, release:) to specify type. \
              Special keywords: tag:latest-stable, tag:previous-stable, tag:latest, \
@@ -495,7 +497,7 @@ impl<'a> RefResolver<'a> {
         if let Some(repo_path) = self.repo_path {
             let exists = self.ref_exists_as_tag(tag).await?;
             if !exists {
-                return Err(Error::Git(format!("Tag '{tag}' not found")));
+                return Err(Error::RefNotFound(format!("Tag '{tag}' not found")));
             }
 
             // Peel to the commit checkout lands on (an annotated tag's own
@@ -519,7 +521,7 @@ impl<'a> RefResolver<'a> {
                     git_ref: tag.to_string(),
                     commit_sha: Some(sha.to_string()),
                 }),
-                None => Err(Error::Git(format!(
+                None => Err(Error::RefNotFound(format!(
                     "Tag '{tag}' not found on remote {}/{}",
                     self.owner, self.repo
                 ))),
@@ -543,7 +545,7 @@ impl<'a> RefResolver<'a> {
 
         if let Some(repo_path) = self.repo_path {
             let Some(branch_ref) = local_branch_ref(repo_path, branch).await? else {
-                return Err(Error::Git(format!("Branch '{branch}' not found")));
+                return Err(Error::RefNotFound(format!("Branch '{branch}' not found")));
             };
 
             // Fully qualified, so a same-named tag can't answer instead.
@@ -564,7 +566,7 @@ impl<'a> RefResolver<'a> {
                     git_ref: branch.to_string(),
                     commit_sha: Some(sha.to_string()),
                 }),
-                None => Err(Error::Git(format!(
+                None => Err(Error::RefNotFound(format!(
                     "Branch '{branch}' not found on remote {}/{}",
                     self.owner, self.repo
                 ))),
@@ -627,7 +629,7 @@ impl<'a> RefResolver<'a> {
                     git_ref: full_sha.clone(),
                     commit_sha: Some(full_sha),
                 }),
-                Ok(None) => Err(Error::Git(format!(
+                Ok(None) => Err(Error::RefNotFound(format!(
                     "Commit '{sha}' not found in {}/{} \
                      (for a branch or tag of that name, use branch:{sha} or tag:{sha})",
                     self.owner, self.repo
@@ -918,8 +920,9 @@ async fn peeled_commit(repo_path: &Path, full_ref: &str) -> Result<Option<String
 ///
 /// # Errors
 ///
-/// [`Error::Git`] when git cannot run, or when no commit, only non-commit
-/// objects, or several commits match (see [`pick_commit`]).
+/// [`Error::Git`] when git cannot run, or when only non-commit objects or
+/// several commits match; [`Error::RefNotFound`] when nothing matches (see
+/// [`pick_commit`]).
 pub(crate) async fn expand_commit(repo_path: &Path, prefix: &str) -> Result<String> {
     let candidates = objects_with_prefix(repo_path, prefix).await?;
     pick_commit(prefix, &candidates)
@@ -993,8 +996,9 @@ async fn objects_with_prefix(repo_path: &Path, prefix: &str) -> Result<Vec<(Stri
 ///
 /// # Errors
 ///
-/// [`Error::Git`] when nothing matches, when only non-commit objects match,
-/// or when several commits match (the prefix is too short to be unique).
+/// [`Error::RefNotFound`] when nothing matches; [`Error::Git`] when only
+/// non-commit objects match, or when several commits match (the prefix is
+/// too short to be unique).
 fn pick_commit(prefix: &str, objects: &[(String, String)]) -> Result<String> {
     // Only names that start with the whole input count — git also lists a
     // shorter object for an over-long input (`<sha>0` in a SHA-1 repo).
@@ -1011,7 +1015,7 @@ fn pick_commit(prefix: &str, objects: &[(String, String)]) -> Result<String> {
 
     match (commits.as_slice(), objects.as_slice()) {
         ([commit], _) => Ok((*commit).to_string()),
-        ([], []) => Err(Error::Git(format!("Commit '{prefix}' not found"))),
+        ([], []) => Err(Error::RefNotFound(format!("Commit '{prefix}' not found"))),
         ([], [(_, kind)]) => Err(Error::Git(format!("'{prefix}' is a {kind}, not a commit"))),
         ([], _) => Err(Error::Git(format!(
             "'{prefix}' matches no commit (only {} other objects)",
@@ -1934,6 +1938,53 @@ mod tests {
         // guessed branch.
         let err = r.resolve("totally-unknown").await.unwrap_err();
         assert!(err.to_string().contains("Could not resolve"), "{err}");
+    }
+
+    /// A missing tag, branch, commit or bare name is [`Error::RefNotFound`]
+    /// (the user's to fix), worded as before (`Git error: …`); an invalid
+    /// reference or an ambiguous commit stays [`Error::Git`].
+    #[tokio::test]
+    async fn missing_refs_are_typed_and_keep_their_message() {
+        let origin = make_remote_repo();
+        let clone = local_clone(&origin);
+        let url = file_url(&origin);
+        let missing = |err: Error| match err {
+            Error::RefNotFound(message) => message,
+            other => panic!("expected RefNotFound, got {other:?}"),
+        };
+
+        let local = local_resolver(clone.path());
+        for (input, wanted) in [
+            ("tag:v9.9.9", "Tag 'v9.9.9' not found"),
+            ("branch:nope", "Branch 'nope' not found"),
+            (
+                "commit:0123456789abcdef",
+                "Commit '0123456789abcdef' not found",
+            ),
+            ("totally-unknown", "Could not resolve 'totally-unknown'"),
+        ] {
+            let err = local.resolve(input).await.unwrap_err();
+            assert!(err.to_string().starts_with("Git error: "), "{err}");
+            assert!(missing(err).starts_with(wanted), "{input}");
+        }
+        for input in ["tag:v9.9.9", "branch:does-not-exist", "totally-unknown"] {
+            let err = remote_resolver(&url).resolve(input).await.unwrap_err();
+            missing(err);
+        }
+
+        let err = local.resolve("pr:abc").await.unwrap_err();
+        assert!(matches!(err, Error::Git(_)), "{err:?}");
+        let err = local.resolve("foo:bar").await.unwrap_err();
+        assert!(matches!(err, Error::Git(_)), "{err:?}");
+        let two = [
+            ("abc1234a".to_string(), "commit".to_string()),
+            ("abc1234b".to_string(), "commit".to_string()),
+        ];
+        assert!(matches!(pick_commit("abc1234", &two), Err(Error::Git(_))));
+        assert!(matches!(
+            pick_commit("abc1234", &[]),
+            Err(Error::RefNotFound(_))
+        ));
     }
 
     #[tokio::test]

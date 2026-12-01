@@ -284,7 +284,10 @@ re-exported from the crate root.
 `Apvm::declared_packages(project, variants)` gives the `apvm_sites`
 build sources an install plans with (variant rules: a project with several
 variants needs explicit ones; two of one slug are `variant_conflict`; a
-single-variant project maps through its only variant).
+single-variant project maps through its only variant);
+`ProjectRegistry::declared_packages` gives the same without an instance
+(no config, token or cache). A missing tag, branch or commit is
+`Error::RefNotFound` (shown as `Git error: …`).
 `Apvm::build_package` builds once into a private temporary directory and
 inspects each zip (slug must match the declaration); keep the returned
 `BuiltPackages` until the plan it is bound to (`BuiltPackages::bind`) is
