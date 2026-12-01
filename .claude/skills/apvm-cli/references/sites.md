@@ -362,8 +362,9 @@ Removed the lock of site 'shop'.
   site 'shop' changed since it was shown (now held by …); nothing removed:
   run the command again to see it`, exit 1, `site_locked`); so is another
   account's entry (sticky `/tmp`) or anything but a lock directory at its
-  name (`… is not the site identity's lock (…); nothing removed: its owner
-  or an administrator must remove it`). Gone meanwhile: `The lock of site
+  name, refused as soon as it is shown, before any question (`… is not
+  the site identity's lock (…); nothing removed: its owner or an
+  administrator must remove it`). Gone meanwhile: `The lock of site
   'shop' was already gone: nothing removed.` (exit 0).
 - An unknown site fails before connecting (exit 1); probe and SSH
   failures exit 1 with their code.
@@ -815,7 +816,7 @@ Each run writes `~/.apvm/logs/sites/<UTC time>-<status|is-installed|is-active>.l
   kind); a check that cannot tell → undetermined (`ownership not
   checked: …`: the site's policy is `off`, a failed listing, busybox
   `find`, a check that could not be read, a must-use plugin or drop-in).
-  `o+w` entries never mismatch.
+  `o+w` entries never mismatch; they are a `warn:` line after the table.
 - `--expect absent` with `--version`/`--variant`: `--expect: an absent
   plugin has no version or variant to expect`; with `--ownership`:
   `--expect: an absent plugin has no files whose ownership to check`
@@ -851,11 +852,13 @@ PLUGIN `—`). A plain query (no `--expect`/`--version`/`--variant`) omits
 `CHECK` unless a row could not be told, and ends with `N sites read.` /
 `N of M sites read; K failed.`. Site text is escaped. `--quiet` (`is-*`)
 prints nothing at all, progress and warnings included; arguments refused
-before the run still print their error. With `--ownership`, the
-administrator commands of foreign-owned plugins follow the table, then
-one precaution:
+before the run still print their error. With `--ownership`, each
+checked plugin's `o+w` entries (`warn:`) and administrator commands
+(foreign owner) follow the table, then one precaution (`this`/`it` for
+one command, `these`/`them` for more):
 
 ```
+shop akismet: warn: 1 entries are writable by others (o+w): /var/www/shop/wp-content/plugins/akismet/readme.txt
 shop hello: run as root: l=$(find '/var/www/shop/wp-content/plugins/hello' ! -type d -links +1 -print) && test -z "$l" && chown -R -P -h -- +33:+33 '/var/www/shop/wp-content/plugins/hello'
 precaution: apvm never runs this as root; review it, then run it as root only while no process of another account can write there: stop PHP-FPM or the web server, cron/WP-Cron, and FTP/SFTP sessions of the site's users
 ```
@@ -1048,11 +1051,14 @@ RUN:     [--dry-run] [-y|--yes] [--json] [-j|--jobs <N>] [--lock-wait <SECS>]
 ```
 
 The flow of `activate | deactivate` (plan, site lock, report, run log
-`<time>-ownership.log`); nothing asks for a confirmation. Every entry of
+`<time>-ownership.log`); nothing asks for a confirmation (`-y` is accepted
+and does nothing). Every entry of
 the plugin's folder (or its single file) must have the plugins
 directory's owner `U` and group `G`; directories its group bits (and
 setgid when it has it), files its group read/write bits. Bits are only
-added; "other" bits are never touched; `o+w` entries are a `warn:`. The
+added; "other" bits are never touched; `o+w` entries are a `warn:` (the
+item's `open_to_others` warning on a clean check, a line under the row
+otherwise). The
 check runs as the identity, by numeric id; an unreadable subtree counts
 as mismatched, never clean.
 
@@ -1060,7 +1066,7 @@ as mismatched, never clean.
 |------------------|-----------------|---------|
 | `mirror` (default) | report | repair as the identity |
 | `check` | report | report |
-| `off` | not checked (`warn: ownership was not checked: …`, `done`) | same |
+| `off` | `skipped` (`not checked: the site's ownership policy is off`; no connection at apply, no lock; exit 0, so gate on `wp status --ownership`, which exits 3) | same |
 | `mirror-root` (deprecated) | as `mirror`; a `note:` says so | same |
 
 - **Repairs** (each once, re-checked after, as the identity, **never as
@@ -1094,7 +1100,7 @@ Results
 
 Lines under an item: `repaired:` / `repair failed:` per repair sent;
 `found:` per kind still mismatched; `not repaired: check only (…)`
-without `--fix` or under `check`; `advice:` (busybox); `run as root:` per
+without `--fix` or under `check`; `warn:` (`o+w` entries); `advice:` (busybox); `run as root:` per
 administrator command, then `precaution:`; `note:` for `mirror-root`.
 Other commands' ownership checks (before a removal, after an install)
 show the same lines.

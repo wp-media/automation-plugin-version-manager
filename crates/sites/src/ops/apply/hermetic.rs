@@ -420,12 +420,17 @@ async fn missing_group_bits_are_added_without_root_and_reported_when_check_only(
     assert_eq!(owned.commands.len(), 1, "{:?}", owned.commands);
     assert!(owned.commands[0].ends_with("-type f -exec chmod g+r {} +"));
     assert_eq!(mode(&main), 0o600);
-    // `off`: nothing runs, and the request says so.
+    // `off`: skipped at plan time (nothing runs, no lock), and says so.
     let report = run_with(&lab, ownership("akismet", true), OwnershipPolicy::Off).await;
     let item = &report.sites[0].items[0];
-    assert_eq!(item.outcome, Outcome::Done);
+    assert_eq!((item.outcome, item.code), (Outcome::Skipped, None));
+    assert_eq!(
+        item.message.as_deref(),
+        Some(crate::ops::report::OWNERSHIP_OFF)
+    );
     assert!(item.ownership.is_none());
-    assert_eq!(item.warnings.len(), 1);
+    assert!(item.warnings.is_empty());
+    assert_eq!(mode(&main), 0o600);
     // `mirror` repairs it as the identity: only group bits are added.
     let report = run(&lab, ownership("akismet", true)).await;
     let item = &report.sites[0].items[0];

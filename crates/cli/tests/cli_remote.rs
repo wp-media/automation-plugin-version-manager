@@ -1943,6 +1943,60 @@ fn wp_status_ownership_is_met_not_met_or_cannot_tell() {
 }
 
 #[test]
+fn status_warns_about_open_entries_and_a_policy_off_check_is_skipped_unlocked() {
+    let Some(lab) = Lab::new() else { return };
+    lab.lifecycle_site("hello inactive\n");
+    // A file others may write: met (o+w is never a mismatch), but said.
+    let file = "site/wp-content/plugins/hello/hello.php";
+    set_mode(&lab.path(file), 0o666);
+    let out = lab.run(&["wp", "status", "-s", "lab", "hello", "--ownership"]);
+    assert_exit(&out, 0);
+    assert!(
+        stdout(&out).contains(&format!(
+            "lab hello: warn: 1 entries are writable by others (o+w): {}\n",
+            lab.text(file)
+        )),
+        "{}",
+        stdout(&out)
+    );
+    // Policy off: `wp ownership` checks nothing and takes no lock. A lock
+    // another run holds would make a run that locks fail at once.
+    let off = lab.inventory_text().replace(
+        r#""command_timeout_secs": 60"#,
+        r#""command_timeout_secs": 60, "ownership": "off""#,
+    );
+    fs::write(lab.sandbox.inventory_file(), off).expect("inventory");
+    let lock = lab.lock_dir();
+    fs::create_dir(&lock).expect("lock");
+    fs::write(lock.join("holder"), "by=qa@laptop\npid=42\n").expect("holder");
+    let args = [
+        "wp",
+        "ownership",
+        "-s",
+        "lab",
+        "hello",
+        "--fix",
+        "--lock-wait",
+        "0",
+    ];
+    let out = lab.run(&args);
+    assert_exit(&out, 0);
+    assert!(
+        stdout(&out).contains("skipped  not checked: the site's ownership policy is off"),
+        "{}",
+        stdout(&out)
+    );
+    let out = lab.run(&[&args[..], &["--json"]].concat());
+    assert_exit(&out, 0);
+    let doc = json(&out);
+    let item = &doc["sites"][0]["items"][0];
+    assert_eq!(item["outcome"], "skipped", "{doc}");
+    assert_eq!(item["ownership"], serde_json::Value::Null, "{doc}");
+    assert_eq!(lab.mode(file), 0o666, "nothing changed");
+    assert!(lock.join("holder").exists(), "the other run's lock is kept");
+}
+
+#[test]
 fn site_unlock_shows_the_holder_and_removes_only_that_lock() {
     let Some(lab) = Lab::new() else { return };
     lab.lifecycle_site("akismet active\n");
@@ -1983,6 +2037,19 @@ fn site_unlock_shows_the_holder_and_removes_only_that_lock() {
     );
     assert!(!lock.exists());
     assert!(lab.path("tmp/keep").exists());
+    // A file at the lock's name is not the identity's lock: refused before
+    // any question (site_locked, not confirmation_required), kept.
+    fs::write(&lock, "").expect("file at the lock's name");
+    let out = lab.run(&["site", "unlock", "lab"]);
+    assert_exit(&out, 1);
+    assert!(
+        stderr(&out).contains("is not the site identity's lock (not a directory (owned by uid "),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!stderr(&out).contains("pass -y"), "{}", stderr(&out));
+    assert!(lock.is_file());
+    fs::remove_file(&lock).expect("remove the file");
     // An unknown site is refused before connecting.
     let out = lab.run(&["site", "unlock", "ghost", "-y"]);
     assert_exit(&out, 1);

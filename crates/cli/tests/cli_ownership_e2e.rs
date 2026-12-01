@@ -15,7 +15,8 @@
 //! - `wp status --ownership`: owned met, foreign not met (exit 1), policy
 //!   `off` undetermined (exit 3), text and `--json`;
 //! - `site unlock`: the holder shown, refused without `-y` and a terminal,
-//!   then removed by token; another account's entry is left alone.
+//!   then removed by token; another account's entry is left alone, refused
+//!   before any question.
 //!
 //! Gated like `cli_wp_e2e.rs` (`APVM_E2E_SITES=1`, `eval "$(tests/e2e/
 //! sites/harness.sh env)"`). Tests run one at a time; each resets the
@@ -435,16 +436,24 @@ fn site_unlock_shows_the_holder_and_removes_only_the_identitys_lock() {
         run.root(&format!("test -e {lock} && echo yes || echo no")),
         "no"
     );
-    // Another account's entry at the lock's name: shown, left alone.
+    // Another account's entry at the lock's name: shown, left alone, and
+    // refused before any question (no -y, no terminal: site_locked, not
+    // confirmation_required).
     run.root(&format!("install -d -o root -g root -m 0755 {lock}"));
-    let out = run.apvm(&["site", "unlock", "single", "-y"]);
-    assert_exit(&out, 1);
-    assert!(
-        stderr(&out)
-            .contains("is not the site identity's lock (held by ? (uid 0)); nothing removed"),
-        "{}",
-        stderr(&out)
-    );
+    for args in [
+        &["site", "unlock", "single"][..],
+        &["site", "unlock", "single", "-y"],
+    ] {
+        let out = run.apvm(args);
+        assert_exit(&out, 1);
+        assert!(
+            stderr(&out)
+                .contains("is not the site identity's lock (held by ? (uid 0)); nothing removed"),
+            "{}",
+            stderr(&out)
+        );
+        assert!(!stderr(&out).contains("pass -y"), "{}", stderr(&out));
+    }
     assert!(run.owner(&lock).starts_with("root:root 755"));
     run.root(&format!("rmdir {lock}"));
     run.assert_root_ran_only_stat();

@@ -17,6 +17,8 @@ use crate::commands::remote::tests::block_on;
 struct Script {
     /// The lock `holder` shows (`None`: no lock).
     holder: Option<String>,
+    /// Whether that lock is the identity's own directory.
+    mine: bool,
     /// What `unlock` ends with.
     removal: Unlocked,
     /// Fail `holder` with this (unreachable) instead.
@@ -34,6 +36,7 @@ impl Default for FakeLocks {
     fn default() -> Self {
         Self(Rc::new(RefCell::new(Script {
             holder: None,
+            mine: true,
             removal: Unlocked::Absent,
             unreachable: false,
             calls: Vec::new(),
@@ -77,7 +80,11 @@ impl SiteLocks for FakeLocks {
                 started: false,
             })
         } else {
-            Ok(script.holder.clone().map(|text| ShownLock { text, key: 7 }))
+            let mine = script.mine;
+            Ok(script
+                .holder
+                .clone()
+                .map(|text| ShownLock { text, mine, key: 7 }))
         };
         Box::pin(async move { answer })
     }
@@ -227,6 +234,29 @@ fn a_replaced_or_foreign_lock_is_left_alone_with_site_locked() {
         assert_eq!((failure.exit_code(), failure.code()), (1, "site_locked"));
         assert!(failure.to_string().contains(message), "{failure}");
     }
+}
+
+#[test]
+fn an_entry_not_the_identity_s_is_refused_before_asking_even_without_a_terminal() {
+    let fixture = Fixture::new();
+    let foreign = "held by ? (uid 0)";
+    let locks = FakeLocks::held(foreign, Unlocked::Removed);
+    locks.0.borrow_mut().mine = false;
+    for yes in [false, true] {
+        let (result, recorder) = fixture.run("shop", yes, None, &locks);
+        let failure = result.unwrap_err();
+        assert_eq!((failure.exit_code(), failure.code()), (1, "site_locked"));
+        assert!(
+            failure
+                .to_string()
+                .contains("is not the site identity's lock (held by ? (uid 0)); nothing removed"),
+            "{failure}"
+        );
+        assert_eq!(recorder.out, format!("Site 'shop' is locked: {foreign}.\n"));
+        assert!(recorder.asked.is_empty(), "nothing is asked");
+    }
+    // Never sent to the removal.
+    assert_eq!(locks.calls(), ["holder:shop", "holder:shop"]);
 }
 
 #[test]

@@ -110,9 +110,45 @@ fn repairs_show_first_and_allowed_repairs_say_nothing_about_check_only() {
     );
     assert!(
         texts[5]
-            .starts_with("precaution: apvm never runs this as root; review them, then run them"),
+            .starts_with("precaution: apvm never runs these as root; review them, then run them"),
         "{texts:?}"
     );
+}
+
+#[test]
+fn the_precaution_agrees_with_how_many_commands_there_are() {
+    assert!(precaution(1).starts_with("apvm never runs this as root; review it, then run it "));
+    for many in [2, 3] {
+        assert!(
+            precaution(many)
+                .starts_with("apvm never runs these as root; review them, then run them "),
+            "{many}"
+        );
+    }
+}
+
+#[test]
+fn open_entries_are_a_warn_line_under_a_mismatch_and_escaped() {
+    let mut found = report(1);
+    let mut open = listing(2);
+    open.entries[1] = "/p/akismet/x\u{1b}.php".into();
+    found.findings.open = Some(open);
+    let warn = "warn: 2 entries are writable by others (o+w): e0, /p/akismet/x\\u{1b}.php";
+    let shown = texts(&found);
+    assert_eq!(shown[2], warn, "{shown:?}");
+    assert_eq!(
+        open_to_others(&found).as_deref(),
+        warn.strip_prefix("warn: ")
+    );
+    // A clean check: the item's open_to_others warning says it instead.
+    let mut clean = report(0);
+    clean.findings.open = Some(listing(1));
+    assert_eq!(texts(&clean), Vec::<String>::new());
+    assert!(open_to_others(&clean).is_some());
+    // None found, or not checked (an owner/group check): nothing.
+    assert_eq!(open_to_others(&report(0)), None);
+    clean.findings.open = None;
+    assert_eq!(open_to_others(&clean), None);
 }
 
 #[test]

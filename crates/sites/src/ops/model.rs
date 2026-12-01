@@ -627,6 +627,10 @@ pub enum SkipReason {
     NotInstalled,
     /// Installed, and `--if-installed skip`.
     AlreadyInstalled,
+    /// `apvm wp ownership` on a site whose `ownership` policy is `off`
+    /// (plan §6.8: skip everything): nothing is checked, and no lock is
+    /// taken.
+    OwnershipOff,
 }
 
 /// What the plan does with an item.

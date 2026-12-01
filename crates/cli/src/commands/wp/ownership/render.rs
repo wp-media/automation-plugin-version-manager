@@ -6,6 +6,7 @@
 //! ```text
 //!       found: 2 entries not owned by uid 33: …/akismet, …/akismet/akismet.php
 //!       not repaired: check only (no --fix, or the site's ownership policy is check)
+//!       warn: 1 entries are writable by others (o+w): …/akismet/akismet.php
 //!       run as root: l=$(find '…/akismet' ! -type d -links +1 -print) && test -z "$l" && chown -R -P -h -- +33:+33 '…/akismet'
 //!       precaution: apvm never runs this as root; review it, then run it as root only while no process of another account can write there: …
 //! ```
@@ -18,6 +19,7 @@
 //! `precaution` `null` without commands.
 
 use apvm_sites::ops::ownership::{Listing, OwnershipReport, PRECAUTION, Repair};
+use apvm_sites::ops::report::ItemWarning;
 use apvm_sites::printable;
 use serde::Serialize;
 
@@ -36,8 +38,31 @@ const BUSYBOX: &str = "this server's find has no -uid/-gid (busybox?): install G
 ///
 /// * `commands` - How many commands there are
 pub fn precaution(commands: usize) -> String {
-    let them = if commands == 1 { "it" } else { "them" };
-    format!("apvm never runs this as root; review {them}, then run {them} as root {PRECAUTION}")
+    let (this, them) = if commands == 1 {
+        ("this", "it")
+    } else {
+        ("these", "them")
+    };
+    format!("apvm never runs {this} as root; review {them}, then run {them} as root {PRECAUTION}")
+}
+
+/// `N entries are writable by others (o+w): …` when the check found any
+/// (escaped); `None` otherwise. Reported, never a mismatch (plan §6.8).
+///
+/// # Arguments
+///
+/// * `report` - The ownership report
+pub fn open_to_others(report: &OwnershipReport) -> Option<String> {
+    let open = report
+        .findings
+        .open
+        .as_ref()
+        .filter(|open| open.count > 0)?;
+    let warning = ItemWarning::OpenToOthers {
+        count: open.count,
+        entries: open.entries.clone(),
+    };
+    Some(printable(&warning.to_string()))
 }
 
 /// What a clean check says on its row: `ownership matches (uid 33, gid
@@ -58,10 +83,11 @@ pub fn matched(report: &OwnershipReport) -> String {
 }
 
 /// The labelled lines of `report`, in order: each repair sent; what still
-/// mismatches (`found`), why it was not repaired, the busybox advice; each
-/// administrator command (`run as root`) then the precaution; the
-/// `mirror-root` note. Text from the site is escaped. Empty for a clean
-/// check without repairs.
+/// mismatches (`found`), why it was not repaired, its `o+w` entries
+/// (`warn`; a clean check's are the item's `open_to_others` warning
+/// instead), the busybox advice; each administrator command (`run as
+/// root`) then the precaution; the `mirror-root` note. Text from the site
+/// is escaped. Empty for a clean check without repairs.
 ///
 /// # Arguments
 ///
@@ -73,6 +99,7 @@ pub fn lines(report: &OwnershipReport) -> Vec<(&'static str, String)> {
         if !report.repair_allowed {
             lines.push(("not repaired", CHECK_ONLY.into()));
         }
+        lines.extend(open_to_others(report).map(|text| ("warn", text)));
     }
     if report.findings.unsupported() {
         lines.push(("advice", BUSYBOX.into()));
