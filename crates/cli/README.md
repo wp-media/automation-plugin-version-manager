@@ -16,7 +16,7 @@ This crate produces the `apvm` binary. All heavy logic is delegated to [`apvm-co
 | `server`    | Manage the SSH servers of the site inventory, and test SSH to them          |
 | `site`      | Manage the WordPress sites of the site inventory, and probe them over SSH   |
 | `group`     | Manage the groups of sites of the site inventory (never connects to them)   |
-| `wp`        | Plugins on the inventory's sites, over SSH (`list`, `status`, `is-installed`, `is-active`, `install`, `activate`, `deactivate`, `uninstall`, `reset`, `delete`) |
+| `wp`        | Plugins on the inventory's sites, over SSH (`list`, `status`, `is-installed`, `is-active`, `install`, `activate`, `deactivate`, `uninstall`, `reset`, `delete`, `ownership`) |
 | `skill`     | Install or remove the Claude Code skill for apvm (project-local or global)  |
 | `update`    | Download and install the latest APVM release                                |
 | `uninstall` | Remove the APVM binary from this system                                     |
@@ -372,8 +372,9 @@ Behavior:
 ## Site Command
 
 Manages the **WordPress sites** of the site inventory: the server each one is
-on, its WordPress root, and how apvm will work on it. Only `test` and `add`
-connect, to probe sites read-only; `remove` only edits the inventory.
+on, its WordPress root, and how apvm will work on it. Only `test`, `add`
+and `unlock` connect (`test`/`add` probe sites read-only; `unlock` removes
+a stuck site lock); `remove` only edits the inventory.
 
 ```sh
 apvm site add shop --server eu-1 --path /var/www/shop --url https://shop.example.com
@@ -384,6 +385,7 @@ apvm site list [--server <ID>]… [--group <ID>]… [--json]
 apvm site show shop [--json]     # record + effective settings and their source
 apvm site remove legacy [-y]
 apvm site test shop [-s <ID>]… [-g <ID>]… [--server <ID>]… [--all-sites] [-j 8] [--json]
+apvm site unlock shop [-y]       # show the lock's holder, ask, remove that lock
 ```
 
 | Subcommand | Flags |
@@ -394,6 +396,7 @@ apvm site test shop [-s <ID>]… [-g <ID>]… [--server <ID>]… [--all-sites] [
 | `show <ID>` | `--json` |
 | `remove <ID>` | `-y`/`--yes` (it also leaves its groups) |
 | `test` | `[<ID>…]`, `-s`/`--site`, `-g`/`--group`, `--server`, `--all-sites` (at least one; a union in inventory order), `--trust-new-host-key`, `--json`, `-j`/`--jobs <N>` (1–32, default 4; at most 4 per server) |
+| `unlock <ID>` | `-y`/`--yes`: shows the holder (`held by 'qa@laptop' (uid 33, pid 42, 'activate') since …`), asks (without a terminal `-y` is required), then removes only that lock, by token, as the identity; no lock: exit 0; an entry that is not the identity's lock directory: refused before asking; it and a lock replaced meanwhile are left alone, exit 1 (`site_locked`) |
 
 The site flags are `--url`, `--wp-cli "<CMD>"` (split at whitespace: one
 program, or a PHP interpreter with `-n`/`-q` and the WP-CLI script),
@@ -465,7 +468,9 @@ changes while you answer).
 Works on the plugins of the inventory's sites over SSH, as each site's
 identity (the probe of `site test`). `list`, `status`, `is-installed` and
 `is-active` are read-only; `install`, `activate`, `deactivate`,
-`uninstall`, `reset` and `delete` change plugins.
+`uninstall`, `reset` and `delete` change plugins; `ownership` checks (and
+with `--fix` repairs, never as root) plugin files' owner, group and group
+bits.
 
 ```sh
 apvm wp list -s shop                              # every plugin, variants annotated
@@ -481,12 +486,14 @@ apvm wp reset -s shop backwpup --activate -y      # data only, then active again
 apvm wp delete -s shop --all --exclude akismet --dry-run
 apvm wp install -g qa --zip child.zip --zip parent.zip --activate   # parent activated first
 apvm wp install -s shop --zip backwpup-pro.zip --force -y           # replace files, data kept
+apvm wp ownership -s ftpsite backwpup-pro --fix   # chgrp/chmod as the site's identity
+apvm wp status -g qa backwpup-pro --ownership     # assert ownership (exit 1 if not)
 ```
 
 | Subcommand | Flags |
 |------------|-------|
 | `list [<SLUG>…]` | targets (at least one): `-s`/`--site`, `-g`/`--group`, `--server` (repeatable or comma-separated), `--all-sites`; `--project <NAME>` (not with slugs), `--status active\|active-network\|inactive\|must-use\|dropin`, `--json`, `-j`/`--jobs <N>` (default 4, 1–32) |
-| `status` | targets; exactly one of `<SLUG>…`, `--project <NAME>`, `--all [--exclude <SLUG>,…]`; `--expect installed\|absent\|active\|active-network\|inactive`, `--version <VERSION>`, `--variant <VARIANT>`, `--json`, `-j`/`--jobs <N>` |
+| `status` | targets; exactly one of `<SLUG>…`, `--project <NAME>`, `--all [--exclude <SLUG>,…]`; `--expect installed\|absent\|active\|active-network\|inactive`, `--version <VERSION>`, `--variant <VARIANT>`, `--ownership`, `--json`, `-j`/`--jobs <N>` |
 | `is-installed <SLUG>…` | targets; `--quiet` (prints nothing) or `--json` |
 | `is-active <SLUG>…` | targets; `--network` (network-active only), `--quiet` or `--json` |
 | `install` | targets; `--zip <FILE>` (repeatable, at least one); `--if-installed fail\|skip\|replace\|reinstall` or `--force` (= `replace`); `--activate [--network] [--keep-siblings]`, `--no-health-check`, `--allow-file-mods`; RUN |
@@ -495,6 +502,7 @@ apvm wp install -s shop --zip backwpup-pro.zip --force -y           # replace fi
 | `uninstall` | targets; PLUGINS; `--allow-file-mods`; RUN |
 | `reset` | targets; PLUGINS; `--activate [--keep-siblings]`, `--allow-file-mods`; RUN |
 | `delete` | targets; PLUGINS; `--allow-file-mods`; RUN |
+| `ownership` | targets; PLUGINS; `--fix`; RUN |
 
 Each site is probed, then `wp plugin list` runs with plugins skipped, then
 the shown plugins' variant markers are checked (`grep -F` as the identity,
@@ -523,7 +531,11 @@ PLUGIN STATE VERSION VARIANT CHECK`. With `--expect` (`active` includes
 `pro-?` cannot be checked) it is an assertion: **exit 0** every row met,
 **1** only when a row is definitively not met, **3** nothing not met but
 a row or site could not be checked (unreachable, `pro-?`, a plugin
-`--all` cannot select); an unreachable site is never "not installed".
+`--all` cannot select, an ownership check that cannot tell); an
+unreachable site is never "not installed". `--ownership` also checks each
+installed plugin's files (report only): a mismatch is not met, and
+`o+w` entries (`warn:`) and the administrator commands a foreign owner
+needs follow the table with their precaution.
 Refusals before connecting (bad arguments, unknown targets, project or
 variant, an unreadable inventory) exit **2**. A plain query exits 0, or 3
 if anything could not be read. `is-installed` = `status --expect
@@ -531,7 +543,7 @@ installed`, `is-active` = `status --expect active` (`active-network` with
 `--network`); `--quiet` prints nothing, not even the update notice.
 `--json`: `{"schema": 1, "verdict", "ok", "rows": [{"site", "plugin",
 "status", "version", "variant", "variant_known", "file", "check", "code",
-"message"}], "sites", "warnings", "log"}`. Full reference:
+"message", "ownership"?}], "sites", "warnings", "log"}`. Full reference:
 [`references/sites.md`](../../.claude/skills/apvm-cli/references/sites.md#apvm-wp-status--is-installed--is-active--assertions).
 
 `activate` and `deactivate` plan first (probe + `wp plugin list` per
@@ -589,6 +601,20 @@ PHP`/`Requires at least` the site does not meet is `blocked`
 `--allow-file-mods`. A plan that gains a confirmation reason once bound
 asks again. Full reference:
 [`references/sites.md`](../../.claude/skills/apvm-cli/references/sites.md#apvm-wp-install---zip--install-plugin-zips).
+
+`ownership` runs the same flow (nothing asks): every entry of the
+plugin's folder must have the plugins directory's owner and group, with
+its group bits (plan §6.8). Without `--fix` (or under the site policy
+`check`) it reports; `--fix` repairs as the identity (`chgrp`, then
+`chmod g+…`, each re-checked); `off`: `skipped` (`not checked: …`, no
+lock, exit 0; gate on `wp status --ownership`, which exits 3). `-y` is
+accepted and does nothing. apvm never runs anything as
+root: a foreign owner is `ownership_unfixable` with lines under the row
+(`found:`, `run as root:` one gated `chown` command, `precaution:` stop
+PHP-FPM or the web server, cron/WP-Cron and FTP/SFTP sessions first);
+`--json` items carry an `ownership` object (findings, repairs, commands,
+precaution). Full reference:
+[`references/sites.md`](../../.claude/skills/apvm-cli/references/sites.md#apvm-wp-ownership--owner-group-and-group-bits).
 
 ## Skill Command
 

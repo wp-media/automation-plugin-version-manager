@@ -632,6 +632,50 @@ fn an_ownership_check_does_not_mutate_and_a_fix_does() {
 }
 
 #[test]
+fn only_asked_ownership_checks_on_policy_off_sites_are_skipped_and_stay_so() {
+    let input = site(&[("a/a.php", "active"), ("b/b.php", "inactive")]);
+    let checks = || {
+        plan(
+            ownership_req(named(&["a", "b", "ghost"]), true),
+            PlanOptions::default(),
+            &hints(),
+            std::slice::from_ref(&input),
+        )
+        .unwrap()
+    };
+    // Another site's policy: nothing changes.
+    let kept = checks().skip_unchecked(|id| id == "elsewhere");
+    assert_eq!(disposition(&kept.sites()[0], "a"), &Disposition::Act);
+    assert_eq!(steps(&kept.sites()[0]), ["own-full a", "own-full b"]);
+    let skipped = checks().skip_unchecked(|_| true);
+    let off = Disposition::Skipped(SkipReason::OwnershipOff);
+    let site_plan = &skipped.sites()[0];
+    assert_eq!(disposition(site_plan, "a"), &off);
+    assert_eq!(disposition(site_plan, "b"), &off);
+    // Not installed stays what it was.
+    assert_eq!(
+        disposition(site_plan, "ghost"),
+        &Disposition::Skipped(SkipReason::NotInstalled)
+    );
+    assert!(site_plan.steps.is_empty());
+    let bound = skipped.bind(Vec::new()).unwrap();
+    assert_eq!(disposition(&bound.sites()[0], "a"), &off);
+    assert!(bound.sites()[0].steps.is_empty());
+    // A removal's own check is not what was asked: it still runs (the
+    // executor skips it silently while the policy is off).
+    let removal = plan(
+        uninstall_req(named(&["a"])),
+        PlanOptions::default(),
+        &hints(),
+        std::slice::from_ref(&input),
+    )
+    .unwrap()
+    .skip_unchecked(|_| true);
+    assert_eq!(disposition(&removal.sites()[0], "a"), &Disposition::Act);
+    assert!(steps(&removal.sites()[0]).contains(&"own-owner a".to_string()));
+}
+
+#[test]
 fn a_no_load_deactivation_warns_when_its_wp_cli_name_is_shared() {
     // `hello.php` and `hello/x.php` are both `hello` to WP-CLI, so
     // `--skip-plugins=hello` skips both.

@@ -915,3 +915,25 @@ fn a_reason_binding_adds_is_asked_again_and_without_a_terminal_refused() {
     let document: Value = serde_json::from_str(&ran.console.out).expect("one JSON document");
     assert_eq!(document["operation"], "uninstall");
 }
+
+#[test]
+fn json_items_carry_their_ownership_report_only_when_they_have_one() {
+    use crate::commands::wp::ownership::render::{self, tests::report};
+    let owned = report(1);
+    let mut checked = ItemReport::new(slug("akismet"), Outcome::Failed);
+    checked.code = Some(Code::OwnershipUnfixable);
+    checked.ownership = Some(owned.clone());
+    let mut site = SiteReport::new("shop");
+    site.items = vec![checked, ItemReport::new(slug("hello"), Outcome::NoOp)];
+    let report = Report::new(OperationKind::Ownership, vec![site]);
+    let text = json::result_json(&report, &PlanRecord::default(), &[], None).expect("JSON");
+    let document: Value = serde_json::from_str(&text).expect("JSON");
+    let items = &document["sites"][0]["items"];
+    assert_eq!(
+        items[0]["ownership"],
+        serde_json::to_value(render::json(&owned)).expect("JSON")
+    );
+    assert_eq!(items[0]["ownership"]["commands"][0], owned.commands[0]);
+    assert!(items[1].get("ownership").is_none(), "{document}");
+    assert_eq!(document["operation"], "ownership");
+}

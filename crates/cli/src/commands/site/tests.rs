@@ -2185,3 +2185,30 @@ fn test_fails_on_an_invalid_wp_user_with_its_remedies() {
     assert_eq!(error["code"], "wp_user_invalid");
     assert_eq!(error["remedies"].as_array().map(Vec::len), Some(2));
 }
+
+// ── unlock ───────────────────────────────────────────────────────────────
+
+#[test]
+fn unlock_parses_and_reaches_the_sites_lock() {
+    use crate::commands::site::unlock::Unlocked;
+    use crate::commands::site::unlock::tests::FakeLocks;
+    let locks = FakeLocks::held("held by 'a@b' (uid 33)", Unlocked::Removed);
+    let fixture =
+        Fixture::with(&sample()).reaching(FakeRemote::healthy().with_locks(locks.clone()));
+    let recorder = fixture.ok(&["unlock", "shop", "-y"]);
+    assert_eq!(
+        recorder.out,
+        "Site 'shop' is locked: held by 'a@b' (uid 33).\nRemoved the lock of site 'shop'.\n"
+    );
+    assert_eq!(locks.calls(), ["holder:shop", "unlock:shop:7"]);
+    // The inventory is only read.
+    assert_eq!(fixture.load(), sample());
+    assert_eq!(
+        parse_error(&["unlock"]),
+        Some(clap::error::ErrorKind::MissingRequiredArgument)
+    );
+    assert_eq!(
+        parse_error(&["unlock", "shop", "--json"]),
+        Some(clap::error::ErrorKind::UnknownArgument)
+    );
+}
