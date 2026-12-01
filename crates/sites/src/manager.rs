@@ -25,7 +25,7 @@
 //!   warning ([`PlanWarning::SameInstall`]). When they differ (another
 //!   `remote_tmp_dir`), nothing would keep them from changing the install
 //!   at once, so every site of that install fails its preflight
-//!   (`invalid_input`) and is not planned ([`check_installs`]).
+//!   (`invalid_input`) and is not planned.
 //!
 //! Marker detection of variants (P5.2) and staging (P8.2) plug in here.
 
@@ -254,8 +254,8 @@ impl SiteManager {
     ///
     /// The plan of every site that passed, complete
     /// ([`BatchPlan::is_complete`]); the others in [`BatchPlan::failed`]
-    /// (with the sites of one install that lock it in different places,
-    /// [`check_installs`]).
+    /// (with the sites of one install that lock it in different places:
+    /// `invalid_input`).
     /// Items that need a step this build cannot run yet (installs, a
     /// lone ownership check) are blocked
     /// ([`BlockReason::Unavailable`](crate::ops::model::BlockReason::Unavailable)).

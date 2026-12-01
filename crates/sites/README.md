@@ -638,17 +638,30 @@ before the first step (`SessionOptions::with_lock_wait`, default 60 s).
 
 - **Lock:** `<remote_tmp_dir>/apvm-lock-<16 hex of SHA-256(plugins dir)>`
   (`LockName`), keyed on the probe's physical plugins directory, so sites
-  that are one install share it (they also get
-  `PlanWarning::SameInstall`). `mkdir -m 700` as the identity, behind the
+  that are one install (one server, one plugins dir) share it when their
+  `remote_tmp_dir` is the same (`PlanWarning::SameInstall`); with another
+  `remote_tmp_dir` they would not be serialized, so `plan` fails each of
+  them (`invalid_input`). `mkdir -m 700` as the identity, behind the
   staging guard (shared walk: `remote::tmp_guard`); a `holder` file with a
   random token, local `user@host`, pid, operation, server start time.
 - **Busy:** polls (1, 2, 4, then 5 s) until the wait ends, each new holder
   shown (a `SiteStep` event), then `site_locked`: the site's acting items
   are blocked, nothing ran. Another account's entry or a non-directory at
   the name is reported, never removed.
-- **Stale:** the identity's lock older than 30 min is broken
+- **Heartbeat:** stale = 30 min since taken or last refreshed (the dir's
+  mtime). Before each step the executor calls `SiteLock::keep`: at most
+  every `REFRESH_EVERY` (2 min) a `refresh` (`touch`, only while the token
+  is this run's). Gone, another holder's, or a failed refresh: the site's
+  remaining items stop (`site_locked`: `blocked`, or `failed` once a step
+  ran); the release then reports what is there.
+- **Stale:** the identity's stale lock is broken
   (`LockWarning::StaleRemoved`): moved into a private `apvm-lock-brk.*`
-  dir, removed only if its token is still the one read, else put back.
+  dir, removed only if its token is still the one read and it is still
+  stale (so a fresh lock taken meanwhile, even holder-less, is kept), else
+  put back with `mv -n -T` (never over a lock made meanwhile; without `-T`,
+  BSD, a plain `mv -n` once the name is free, a lock made in between then
+  gets it as `<name>/l`, reported). A lock released between a failed
+  `mkdir` and the check is retried (3 tries).
 - **Release:** only while the token is this run's (`Vanished`, `Replaced`,
   `ReleaseFailed` warnings otherwise). After an in-flight command nothing
   is sent: the lock is left to expire (`LeftInFlight`); a take whose call
