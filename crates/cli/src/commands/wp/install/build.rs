@@ -26,7 +26,6 @@ use apvm_core::{Apvm, BuildPackageRequest, BuiltPackages};
 use apvm_sites::ops::model::{OperationRequest, PackageSource, PlanOptions};
 use apvm_sites::ops::plan::{BatchPlan, Bound, Unbound};
 use apvm_sites::ops::report::Report;
-use apvm_sites::ops::words::log_quoted;
 use apvm_sites::{SiteReporter, Targets, printable};
 
 use crate::commands::build::{
@@ -355,29 +354,6 @@ fn shown_ref(git_ref: &str) -> String {
         None if is_number(git_ref) => format!("PR #{git_ref} or branch {git_ref}"),
         _ => printable(git_ref),
     }
-}
-
-/// The run log's line for the build: `build: project <p> ref '<ref>'
-/// variants <v,…|-> version '<v>'|- no-cache <yes|no>` (the typed
-/// reference and version quoted, as they may hold spaces or words such
-/// as ` no-cache yes`; [`log_quoted`]).
-///
-/// # Arguments
-///
-/// * `request` - The build
-pub fn log_line(request: &BuildPackageRequest) -> String {
-    let variants = if request.variants.is_empty() {
-        "-".to_string()
-    } else {
-        printable(&request.variants.join(","))
-    };
-    let version = request.version.as_deref().map_or("-".into(), log_quoted);
-    let no_cache = if request.no_cache { "yes" } else { "no" };
-    format!(
-        "build: project {} ref {} variants {variants} version {version} no-cache {no_cache}",
-        printable(&request.project),
-        log_quoted(&request.git_ref),
-    )
 }
 
 #[cfg(test)]

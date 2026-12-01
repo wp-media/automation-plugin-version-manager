@@ -34,6 +34,7 @@ use apvm_sites::ops::model::{
 use apvm_sites::ops::plan::{BatchPlan, Bound, Unbound};
 use apvm_sites::ops::report::Report;
 use apvm_sites::ops::staging;
+use apvm_sites::ops::words::log_quoted;
 use apvm_sites::wp::Slug;
 use apvm_sites::{
     PluginHints, PluginPackage, ProjectHints, SiteEvent, SiteManager, SiteReporter, Targets,
@@ -304,7 +305,9 @@ fn added(
         .collect()
 }
 
-/// `Ok` when nothing was added or the request allows it.
+/// `Ok` when nothing was added or the request allows it: the re-confirm
+/// gate of a front end that does not ask (napi's `installBuild`, P8.7).
+/// Generic over every [`BindConfirmation`] binding can add.
 ///
 /// # Arguments
 ///
@@ -313,8 +316,9 @@ fn added(
 ///
 /// # Errors
 ///
-/// [`DeployError::ConfirmationRequired`] otherwise.
-fn check_added(added: Vec<BindConfirmation>, allowed: bool) -> Result<()> {
+/// [`DeployError::ConfirmationRequired`] naming every added reason
+/// otherwise.
+pub fn check_added(added: Vec<BindConfirmation>, allowed: bool) -> Result<()> {
     if added.is_empty() || allowed {
         return Ok(());
     }
@@ -403,6 +407,26 @@ impl BuildPackageRequest {
     pub fn no_cache(mut self, no_cache: bool) -> Self {
         self.no_cache = no_cache;
         self
+    }
+
+    /// The run log's line for this build: `build: project <p> ref '<ref>'
+    /// variants <v,…|-> version '<v>'|- no-cache <yes|no>`. Typed text is
+    /// escaped, and the reference and version are quoted
+    /// ([`log_quoted`]): they may hold spaces or words such as
+    /// ` no-cache yes`, which must not pass for another field.
+    pub fn log_line(&self) -> String {
+        let variants = if self.variants.is_empty() {
+            "-".to_string()
+        } else {
+            printable(&self.variants.join(","))
+        };
+        let version = self.version.as_deref().map_or("-".into(), log_quoted);
+        let no_cache = if self.no_cache { "yes" } else { "no" };
+        format!(
+            "build: project {} ref {} variants {variants} version {version} no-cache {no_cache}",
+            printable(&self.project),
+            log_quoted(&self.git_ref),
+        )
     }
 }
 

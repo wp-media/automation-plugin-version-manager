@@ -116,7 +116,7 @@ fn typed_control_characters_are_escaped_in_the_source_line_and_the_log() {
     let request = build_request(&args);
     for text in [
         source_text(&request),
-        log_line(&request),
+        request.log_line(),
         build_header(&request),
     ] {
         let body = text.trim_end_matches('\n');
@@ -128,14 +128,14 @@ fn typed_control_characters_are_escaped_in_the_source_line_and_the_log() {
 fn the_log_line_records_every_build_input() {
     let request = build_request(&source("imagify", "develop", None));
     assert_eq!(
-        log_line(&request),
+        request.log_line(),
         "build: project imagify ref 'develop' variants - version - no-cache no"
     );
     let mut args = source("backwpup", "my branch", Some(&["pro-en"]));
     args.version = Some("5.7.7".into());
     args.no_cache = true;
     assert_eq!(
-        log_line(&build_request(&args)),
+        build_request(&args).log_line(),
         "build: project backwpup ref 'my branch' variants pro-en version '5.7.7' no-cache yes"
     );
     // Typed text cannot pass for another field: the version is quoted
@@ -143,7 +143,7 @@ fn the_log_line_records_every_build_input() {
     let mut args = source("imagify", "it's", None);
     args.version = Some("1 no-cache yes".into());
     assert_eq!(
-        log_line(&build_request(&args)),
+        build_request(&args).log_line(),
         "build: project imagify ref 'it'\\''s' variants - version '1 no-cache yes' no-cache no"
     );
 }
