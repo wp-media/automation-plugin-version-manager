@@ -342,7 +342,10 @@ pub struct SiteInput {
     /// drop-in may hide is undetermined ([`Undetermined::Shadowed`]).
     pub regular: Option<PluginList>,
     /// The variant of each installed slug that has variants (marker
-    /// detection, P5.2); a slug missing here has no variant shown.
+    /// detection, P5.2), read for those an install asks for
+    /// ([`PendingReads::variants`]): a slug here was read (a variant that
+    /// cannot be told is [`SiteVariant::Unknown`]); a slug missing here has
+    /// no variant shown.
     pub variants: BTreeMap<Slug, SiteVariant>,
     /// `Requires Plugins` of installed plugins (by the slug apvm names them
     /// with), read for those a plan asks for ([`PendingReads::requires`]):
@@ -515,6 +518,11 @@ pub enum VariantConflict {
         /// The sources' variants (`?` when not applicable or unknown), in
         /// source order.
         variants: Vec<String>,
+        /// The sources as named when a variant does not tell them apart: a
+        /// zip's file (quoted, escaped) and version (`'a.zip' 1.0`), a
+        /// build's project and variant (`backwpup pro-de`), in source
+        /// order.
+        packages: Vec<String>,
     },
     /// Siblings that conflict when active would be activated together,
     /// without `--keep-siblings`.
@@ -624,11 +632,18 @@ impl std::fmt::Display for BlockReason {
             Self::AlreadyInstalled => f.write_str("already installed"),
             Self::Unmanaged(status) => write!(f, "a {status} plugin, which apvm never changes"),
             Self::Undetermined(why) => write!(f, "undetermined: {why}"),
-            Self::VariantConflict(VariantConflict::SameSlug { variants }) => write!(
-                f,
-                "several sources install this slug (variants {})",
-                variants.join(", ")
-            ),
+            Self::VariantConflict(VariantConflict::SameSlug { variants, packages }) => {
+                if variants.iter().any(|variant| variant == "?") {
+                    write!(
+                        f,
+                        "several sources install this slug: {}",
+                        packages.join(", ")
+                    )
+                } else {
+                    let variants = variants.join(", ");
+                    write!(f, "several sources install this slug (variants {variants})")
+                }
+            }
             Self::VariantConflict(VariantConflict::Siblings { slugs }) => write!(
                 f,
                 "siblings that conflict when active would be activated together: {}",
@@ -789,10 +804,13 @@ pub enum PlanWarning {
         /// The plugins, in item order.
         members: Vec<Slug>,
     },
-    /// The same package was given twice; it is installed once.
+    /// The same package was given more than once; it is installed once
+    /// (one warning per package, however many copies).
     DuplicateSource {
         /// The slug.
         slug: Slug,
+        /// How many times it was given (2 or more).
+        copies: usize,
     },
     /// A `--no-load` deactivation skips by WP-CLI's plugin name, which
     /// other plugins share ([`PluginList::sharing_wp_cli_name`]): they are
@@ -1146,6 +1164,10 @@ pub struct PendingReads {
     /// (uninstall, delete, reinstall) and whose owner pre-check is not in
     /// [`SiteInput::owners`] ([`OwnerPrecheck`]), in item order.
     pub owners: Vec<Slug>,
+    /// Installed plugins an install replaces whose hint declares variants
+    /// and whose variant is not in [`SiteInput::variants`] (their markers,
+    /// plan §6.9: the plan names the variant replaced), in item order.
+    pub variants: Vec<Slug>,
 }
 
 impl PendingReads {
@@ -1156,6 +1178,7 @@ impl PendingReads {
             && !self.headers
             && !self.subsites
             && self.owners.is_empty()
+            && self.variants.is_empty()
     }
 }
 

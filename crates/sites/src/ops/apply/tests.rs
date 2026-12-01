@@ -259,6 +259,9 @@ pub(crate) struct FakeState {
     pub(crate) main_own: Vec<String>,
     /// Each plugin's version (`1.0` when absent).
     pub(crate) versions: HashMap<String, String>,
+    /// Replies to the variant marker scripts, in order; when empty, every
+    /// check answers "absent" (exit 3).
+    pub(crate) markers: VecDeque<Reply>,
     /// The staging directory and the packages uploaded into it.
     pub(crate) staging: FakeStaging,
 }
@@ -396,6 +399,14 @@ impl FakeSite {
             return state.lock.answer(script);
         }
         state.scripts.push(script.to_string());
+        if script.contains("grep -F -q --") {
+            state.ops.push("markers".into());
+            if let Some(reply) = state.markers.pop_front() {
+                return reply;
+            }
+            let count = script.matches(r#"%s\n' "$?""#).count();
+            return Reply::Steps(vec![FakeStep::status(3, "", ""); count]);
+        }
         if let Some(reply) = staging_answer(&mut state, script) {
             return reply;
         }
@@ -968,7 +979,9 @@ impl Transport for FakeSite {
                 Delivery::Stdin(script) => script.text().to_string(),
                 Delivery::Upload {
                     script,
-                    payload: crate::remote::Payload::File(local),
+                    payload:
+                        crate::remote::Payload::File(local)
+                        | crate::remote::Payload::Inspected { path: local, .. },
                 } => {
                     let reply = upload(&mut self.state.lock().unwrap(), script.script(), local)?;
                     return FakeTransport::new([reply]).execute(request).await;

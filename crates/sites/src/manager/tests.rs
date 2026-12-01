@@ -1571,3 +1571,306 @@ async fn an_install_in_flight_leaves_the_lock_and_the_staging_directory() {
     let warnings: Vec<String> = site.warnings.iter().map(ToString::to_string).collect();
     assert_eq!(warned(&events), warnings);
 }
+
+// ── variants of the plugins an install replaces (plan §6.9) ──────────────
+
+/// Hints where `backwpup-pro`'s variants `pro-de` and `pro-en` are told
+/// apart by a marker in `inc/License.php`, `backwpup` has one unmarked
+/// variant and `akismet` none.
+fn marked_hints() -> PluginHints {
+    use crate::hints::{FamilyTraits, PluginHint, ProjectHints, VariantHint, VariantMarker};
+    let marked = |name: &str, needle: &str| VariantHint {
+        name: name.into(),
+        marker: Some(VariantMarker {
+            path: "inc/License.php".into(),
+            needle: needle.into(),
+        }),
+    };
+    let plugin = |slug: &str, variants: Vec<VariantHint>| PluginHint {
+        slug: slug.into(),
+        variants,
+    };
+    let free = VariantHint {
+        name: "free".into(),
+        marker: None,
+    };
+    PluginHints::new(vec![
+        ProjectHints {
+            name: "backwpup".into(),
+            plugins: vec![
+                plugin("backwpup", vec![free]),
+                plugin(
+                    "backwpup-pro",
+                    vec![marked("pro-de", "x.de/"), marked("pro-en", "x.com/")],
+                ),
+            ],
+            family: Some(FamilyTraits {
+                conflicts_when_active: true,
+                shared_data: true,
+            }),
+        },
+        ProjectHints {
+            name: "akismet".into(),
+            plugins: vec![plugin("akismet", Vec::new())],
+            family: None,
+        },
+    ])
+    .unwrap()
+}
+
+/// A zip of `slug` at `version` in `dir`, with `inc/License.php` holding
+/// `license` when given, inspected with [`marked_hints`].
+///
+/// # Arguments
+///
+/// * `dir` - Where
+/// * `slug` - The plugin
+/// * `version` - Its `Version` header
+/// * `license` - The marker file's text, if any
+fn marked_zip(
+    dir: &std::path::Path,
+    slug: &str,
+    version: &str,
+    license: Option<&str>,
+) -> crate::PluginPackage {
+    use std::io::Write;
+    let options = zip::write::SimpleFileOptions::default();
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let main = format!("<?php\n/**\n * Plugin Name: {slug}\n * Version: {version}\n */\n");
+    writer
+        .start_file(format!("{slug}/{slug}.php"), options)
+        .unwrap();
+    writer.write_all(main.as_bytes()).unwrap();
+    if let Some(license) = license {
+        writer
+            .start_file(format!("{slug}/inc/License.php"), options)
+            .unwrap();
+        writer.write_all(license.as_bytes()).unwrap();
+    }
+    let path = dir.join(format!("{slug}-{version}.zip"));
+    std::fs::write(&path, writer.finish().unwrap().into_inner()).unwrap();
+    crate::PluginPackage::inspect(&path, &marked_hints()).unwrap()
+}
+
+/// Plan installing `packages` (`--force`) on site `one` with
+/// [`marked_hints`], reads retried ([`Retries::READS`]).
+///
+/// # Arguments
+///
+/// * `one` - The site
+/// * `packages` - The zips
+/// * `events` - Receives the events
+async fn plan_marked(
+    one: &Arc<FakeSite>,
+    packages: Vec<crate::PluginPackage>,
+    events: &dyn SiteReporter,
+) -> BatchPlan<Unbound> {
+    let request = OperationRequest::Install {
+        sources: packages
+            .into_iter()
+            .map(crate::ops::model::PackageSource::zip)
+            .collect(),
+        policy: crate::ops::model::IfInstalled::Replace,
+        activate: None,
+        health_check: true,
+    };
+    let fakes = Fakes([("srv-one".to_string(), Arc::clone(one))].into());
+    SiteManager::with_transports(
+        inventory(&["one"]),
+        marked_hints(),
+        Box::new(fakes),
+        NonZeroUsize::MIN,
+    )
+    .with_read_retries(Retries::READS)
+    .plan(request, PlanOptions::default(), &all(), events)
+    .await
+    .unwrap()
+}
+
+/// The `now` variant and notes of `slug`'s item on the only site.
+///
+/// # Arguments
+///
+/// * `batch` - The plan
+/// * `slug` - The item's plugin
+fn variant_and_notes(
+    batch: &BatchPlan<Unbound>,
+    slug: &str,
+) -> (Option<SiteVariant>, Vec<crate::ops::model::PlanNote>) {
+    let site = &batch.sites()[0];
+    let item = site
+        .items
+        .iter()
+        .find(|item| item.slug.as_str() == slug)
+        .unwrap();
+    let variant = match &item.now {
+        crate::ops::model::Now::Installed(installed) => installed.variant.clone(),
+        _ => None,
+    };
+    (variant, item.notes.clone())
+}
+
+#[tokio::test]
+async fn an_install_reads_the_replaced_plugins_markers_and_notes_the_variant_change() {
+    use crate::ops::model::PlanNote;
+    use crate::remote::fake::FakeStep;
+    let dir = tempfile::tempdir().unwrap();
+    let en = marked_zip(dir.path(), "backwpup-pro", "5.7.7", Some("x.com/"));
+    let one = Arc::new(FakeSite::new(&[("backwpup-pro", "active")], probes(1)));
+    one.with(|state| {
+        state.versions.insert("backwpup-pro".into(), "5.7.6".into());
+        // pro-de's marker found, pro-en's absent.
+        state.markers.push_back(Reply::Steps(vec![
+            FakeStep::status(0, "", ""),
+            FakeStep::status(3, "", ""),
+        ]));
+    });
+    let events = Events::default();
+    let batch = plan_marked(&one, vec![en], &events).await;
+    assert!(batch.is_complete(), "{batch:?}");
+    let (variant, notes) = variant_and_notes(&batch, "backwpup-pro");
+    assert_eq!(variant, Some(SiteVariant::Known("pro-de".into())));
+    assert!(
+        notes.contains(&PlanNote::VariantReplaced {
+            from: SiteVariant::Known("pro-de".into()),
+            from_version: Some("5.7.6".into()),
+            to: "pro-en".into(),
+            to_version: Some("5.7.7".into()),
+        }),
+        "{notes:?}"
+    );
+    // One marker script (both checks), reported, after the plugin list.
+    assert_eq!(one.ops(), ["list", "markers"]);
+    let commands = events.commands();
+    assert_eq!(
+        commands.last().map(String::as_str),
+        Some("grep -F -q (variant markers, 2 check(s))"),
+        "{commands:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_same_variant_has_no_note_and_unreadable_markers_are_unknown_with_a_warning() {
+    use crate::remote::fake::FakeStep;
+    let dir = tempfile::tempdir().unwrap();
+    let en = marked_zip(dir.path(), "backwpup-pro", "5.7.7", Some("x.com/"));
+    // pro-en on the site too: a plain replacement, no note.
+    let one = Arc::new(FakeSite::new(&[("backwpup-pro", "inactive")], probes(1)));
+    one.with(|state| {
+        state.markers.push_back(Reply::Steps(vec![
+            FakeStep::status(3, "", ""),
+            FakeStep::status(0, "", ""),
+        ]))
+    });
+    let batch = plan_marked(&one, vec![en.clone()], &NullReporter).await;
+    let (variant, notes) = variant_and_notes(&batch, "backwpup-pro");
+    assert_eq!(variant, Some(SiteVariant::Known("pro-en".into())));
+    assert!(notes.is_empty(), "{notes:?}");
+    // A check that cannot tell (a refused sudo): unknown, never a guess,
+    // and the replacement is still noted (from an unknown variant).
+    let two = Arc::new(FakeSite::new(&[("backwpup-pro", "inactive")], probes(1)));
+    two.with(|state| {
+        state.markers.push_back(Reply::Steps(vec![
+            FakeStep::status(1, "", "sudo: a password is required\n"),
+            FakeStep::status(3, "", ""),
+        ]))
+    });
+    let events = Events::default();
+    let batch = plan_marked(&two, vec![en], &events).await;
+    let (variant, notes) = variant_and_notes(&batch, "backwpup-pro");
+    assert_eq!(variant, Some(SiteVariant::Unknown));
+    assert!(
+        notes.iter().any(|note| matches!(
+            note,
+            crate::ops::model::PlanNote::VariantReplaced {
+                from: SiteVariant::Unknown,
+                ..
+            }
+        )),
+        "{notes:?}"
+    );
+    let warnings: Vec<String> = (events.0.lock().unwrap().iter())
+        .filter_map(|event| match event {
+            SiteEvent::SiteWarning { message, .. } => Some(message.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("cannot read the variant markers of 'backwpup-pro'"),
+        "{warnings:?}"
+    );
+}
+
+#[tokio::test]
+async fn markers_are_read_only_for_installed_plugins_with_markers_and_only_by_installs() {
+    let dir = tempfile::tempdir().unwrap();
+    let free = marked_zip(dir.path(), "backwpup", "5.0", None);
+    let akismet = marked_zip(dir.path(), "akismet", "5.3", None);
+    let pro = marked_zip(dir.path(), "backwpup-pro", "5.7.7", Some("x.com/"));
+    // Installed, but no markers to read: the one unmarked variant is the
+    // variant (no round trip); akismet has none; pro is not installed.
+    let one = Arc::new(FakeSite::new(
+        &[("backwpup", "inactive"), ("akismet", "inactive")],
+        probes(1),
+    ));
+    let batch = plan_marked(&one, vec![free, akismet, pro], &NullReporter).await;
+    assert_eq!(
+        variant_and_notes(&batch, "backwpup").0,
+        Some(SiteVariant::Known("free".into()))
+    );
+    assert_eq!(variant_and_notes(&batch, "akismet").0, None);
+    assert_eq!(variant_and_notes(&batch, "backwpup-pro").0, None);
+    assert_eq!(one.ops(), ["list"], "no marker script");
+    // Another operation never reads them.
+    let two = Arc::new(FakeSite::new(&[("backwpup-pro", "inactive")], probes(1)));
+    let fakes = Fakes([("srv-two".to_string(), Arc::clone(&two))].into());
+    let batch = SiteManager::with_transports(
+        inventory(&["two"]),
+        marked_hints(),
+        Box::new(fakes),
+        NonZeroUsize::MIN,
+    )
+    .plan(
+        crate::ops::model::OperationRequest::Deactivate {
+            plugins: crate::ops::model::PluginSelection::Slugs(vec![
+                Slug::new("backwpup-pro").unwrap(),
+            ]),
+            no_load: false,
+        },
+        PlanOptions::default(),
+        &all(),
+        &NullReporter,
+    )
+    .await
+    .unwrap();
+    assert!(batch.is_complete());
+    assert!(
+        !two.ops().contains(&"markers".to_string()),
+        "{:?}",
+        two.ops()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_marker_read_that_loses_its_connection_is_retried_then_fails_the_site() {
+    let dir = tempfile::tempdir().unwrap();
+    let en = marked_zip(dir.path(), "backwpup-pro", "5.7.7", Some("x.com/"));
+    let lost = || Reply::status(255, "", "Connection to x closed by remote host.\r\n");
+    // Lost once: tried again, then read.
+    let one = Arc::new(FakeSite::new(&[("backwpup-pro", "active")], probes(1)));
+    one.with(|state| state.markers.push_back(lost()));
+    let events = Events::default();
+    let batch = plan_marked(&one, vec![en.clone()], &events).await;
+    assert!(batch.failed().is_empty(), "{:?}", batch.failed());
+    assert_eq!(one.ops(), ["list", "markers", "markers"]);
+    assert_eq!(events.retries(), [(Code::SshConnectionLost, 2)]);
+    // Lost every time: the site fails its preflight, never planned on a
+    // guessed variant.
+    let two = Arc::new(FakeSite::new(&[("backwpup-pro", "active")], probes(1)));
+    two.with(|state| state.markers.extend([lost(), lost(), lost()]));
+    let batch = plan_marked(&two, vec![en], &NullReporter).await;
+    assert_eq!(batch.failed()[0].error.code, Code::SshConnectionLost);
+    assert!(batch.sites().is_empty());
+    assert_eq!(two.ops(), ["list", "markers", "markers", "markers"]);
+}

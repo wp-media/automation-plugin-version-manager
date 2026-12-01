@@ -111,6 +111,18 @@ impl LogFileReporter {
         &self.path
     }
 
+    /// Write a line of the caller's own (what a run works with, such as
+    /// the packages an install uploads), time-stamped like the events and
+    /// escaped ([`printable`]), so a control character cannot forge
+    /// another line.
+    ///
+    /// # Arguments
+    ///
+    /// * `line` - The text, without a time stamp or line end
+    pub fn note(&self, line: &str) {
+        self.write(&[printable(line)]);
+    }
+
     /// End the run log.
     ///
     /// # Returns

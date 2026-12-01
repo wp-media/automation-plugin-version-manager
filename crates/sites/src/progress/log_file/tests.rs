@@ -273,6 +273,22 @@ fn remote_text_is_escaped_in_the_log() {
 // ── the file ─────────────────────────────────────────────────────────────
 
 #[test]
+fn a_callers_note_is_stamped_and_escaped_like_an_event() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let log = LogFileReporter::create_at(temp.path(), "install", sample_time(), fixed_clock)
+        .expect("log");
+    log.note("package: 'a.zip'\nforged line\u{1b}[2J");
+    let path = log.finish().expect("finished");
+    let text = fs::read_to_string(&path).expect("read");
+    assert_eq!(text.lines().count(), 1, "{text}");
+    assert!(
+        text.starts_with("2026-10-09T10:22:31.123Z package: 'a.zip'"),
+        "{text}"
+    );
+    assert!(!text.contains('\u{1b}'), "{text}");
+}
+
+#[test]
 fn a_run_log_is_created_private_and_written_line_by_line() {
     let temp = tempfile::tempdir().expect("tempdir");
     let dir = temp.path().join("logs").join("sites");

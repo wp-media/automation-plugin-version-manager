@@ -59,12 +59,28 @@ pub(super) async fn probe(socket: &Path) -> Probe {
 /// * `wait` - How long to wait for the hello
 #[cfg(unix)]
 fn probe_now(socket: &Path, wait: Duration) -> Probe {
+    match std::os::unix::net::UnixStream::connect(socket) {
+        Ok(stream) => probe_stream(stream, wait),
+        Err(_) => Probe::Absent,
+    }
+}
+
+/// Wait up to `wait` for a byte on a connected `stream`.
+///
+/// macOS refuses `SO_RCVTIMEO` (`EINVAL`) on a socket whose peer already
+/// closed, even when the hello is buffered: then whatever is buffered is
+/// read without blocking ([`buffered_hello`]) instead of calling the
+/// master absent.
+///
+/// # Arguments
+///
+/// * `stream` - The connection to the master's socket
+/// * `wait` - How long to wait for the hello
+#[cfg(unix)]
+fn probe_stream(mut stream: std::os::unix::net::UnixStream, wait: Duration) -> Probe {
     use std::io::{ErrorKind, Read};
-    let Ok(mut stream) = std::os::unix::net::UnixStream::connect(socket) else {
-        return Probe::Absent;
-    };
     if stream.set_read_timeout(Some(wait)).is_err() {
-        return Probe::Absent;
+        return buffered_hello(stream);
     }
     let mut byte = [0u8; 1];
     match stream.read(&mut byte) {
@@ -74,6 +90,26 @@ fn probe_now(socket: &Path, wait: Duration) -> Probe {
             Probe::Stuck
         }
         Err(_) => Probe::Absent,
+    }
+}
+
+/// What a non-blocking read of `stream` finds: a byte is a hello (the
+/// master spoke, then closed), anything else (end of stream, nothing
+/// buffered, an error) no master.
+///
+/// # Arguments
+///
+/// * `stream` - The connection, whose read timeout could not be set
+#[cfg(unix)]
+fn buffered_hello(mut stream: std::os::unix::net::UnixStream) -> Probe {
+    use std::io::Read;
+    let mut byte = [0u8; 1];
+    let read = stream
+        .set_nonblocking(true)
+        .and_then(|()| stream.read(&mut byte));
+    match read {
+        Ok(1..) => Probe::Live,
+        _ => Probe::Absent,
     }
 }
 
@@ -164,12 +200,46 @@ mod tests {
         let answering = std::thread::spawn(move || {
             let (mut client, _) = listener.accept().unwrap();
             client.write_all(b"\0\0\0\x15").unwrap();
-            listener
+            // Kept open until the probe ends: a peer that closes first is
+            // `buffered_hello_of_a_closed_peer_is_still_live`'s case.
+            (listener, client)
         });
         assert_eq!(probe_now(&path, Duration::from_secs(5)), Probe::Live);
         // The same socket, nobody accepting: queued, silent.
-        let _listener = answering.join().unwrap();
+        let (_listener, _client) = answering.join().unwrap();
         assert_eq!(probe_now(&path, Duration::from_millis(300)), Probe::Stuck);
+    }
+
+    #[test]
+    fn buffered_hello_of_a_closed_peer_is_still_live() {
+        // The peer spoke, then closed before the probe set its timeout
+        // (macOS then refuses SO_RCVTIMEO with EINVAL).
+        let (probe_end, mut master) = std::os::unix::net::UnixStream::pair().unwrap();
+        master.write_all(b"\0\0\0\x15").unwrap();
+        drop(master);
+        assert_eq!(probe_stream(probe_end, Duration::from_secs(5)), Probe::Live);
+        // The fallback itself: a byte is a hello; nothing buffered, or the
+        // end of the stream, is no master.
+        let (probe_end, mut master) = std::os::unix::net::UnixStream::pair().unwrap();
+        master.write_all(b"\0").unwrap();
+        drop(master);
+        assert_eq!(buffered_hello(probe_end), Probe::Live);
+        let (probe_end, master) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert_eq!(buffered_hello(probe_end), Probe::Absent, "nothing buffered");
+        drop(master);
+        let (probe_end, master) = std::os::unix::net::UnixStream::pair().unwrap();
+        drop(master);
+        assert_eq!(buffered_hello(probe_end), Probe::Absent, "closed silently");
+    }
+
+    #[test]
+    fn a_peer_that_closes_without_a_word_is_no_master() {
+        let (probe_end, master) = std::os::unix::net::UnixStream::pair().unwrap();
+        drop(master);
+        assert_eq!(
+            probe_stream(probe_end, Duration::from_secs(5)),
+            Probe::Absent
+        );
     }
 
     #[test]
