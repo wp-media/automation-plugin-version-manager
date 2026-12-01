@@ -10,9 +10,10 @@ use super::*;
 use crate::inventory::{Inventory, ResolvedServer, Server, Site, Targets, WpUser};
 use crate::manager::Transports;
 use crate::ops::apply::tests::{FakeSite, NO_USER, hints};
+use crate::ops::model::PlanWarning;
 use crate::progress::{ClosureReporter, NullReporter};
 use crate::remote::fake::{FakeTransport, Reply};
-use crate::remote::{BoxFuture, Delivery, Request};
+use crate::remote::{BoxFuture, Delivery, Request, Transport};
 use crate::wp::Refusal;
 use crate::wp::probe::tests::{Host, happy, happy_with_user};
 use crate::{SiteEvent, SiteManager};
@@ -189,7 +190,7 @@ fn the_wordpress_user_comes_from_the_arguments_the_site_or_the_probe() {
 }
 
 #[test]
-fn only_a_lost_may_write_command_leaves_the_lock() {
+fn only_a_lost_command_leaves_the_lock() {
     let lost = Error::Timeout {
         after: Duration::from_secs(1),
         started: true,
@@ -206,17 +207,13 @@ fn only_a_lost_may_write_command_leaves_the_lock() {
         subject: "x".into(),
         problems: Vec::new(),
     };
-    let write = WpClassification::MayWrite;
-    let read = WpClassification::ReadOnly;
-    assert!(!leaves_lock(&write, None));
-    assert!(!leaves_lock(&read, None));
+    assert!(!leaves_lock(None));
     for error in [&lost, &unstarted, &not_run] {
         // A start not seen does not prove it never runs (plan §6.1 item 2).
-        assert!(leaves_lock(&write, Some(error)), "{error:?}");
-        assert!(!leaves_lock(&read, Some(error)), "{error:?}");
+        assert!(leaves_lock(Some(error)), "{error:?}");
     }
     // Refused before anything was sent.
-    assert!(!leaves_lock(&write, Some(&refused)));
+    assert!(!leaves_lock(Some(&refused)));
 }
 
 #[test]
@@ -239,6 +236,7 @@ fn exit_codes_of_one_site_and_of_several() {
         classification: WpClassification::ReadOnly,
         sites,
         warnings: Vec::new(),
+        batch_warnings: Vec::new(),
     };
     // One site: WP-CLI's own status, 255 only when it did not run.
     for code in [0, 1, 3, 254] {
@@ -292,15 +290,46 @@ fn timeouts_and_labels() {
     assert_eq!(run.timeout(), None);
     let timed = run.clone().with_timeout(42).unwrap();
     assert_eq!(timed.timeout(), Some(Duration::from_secs(42)));
-    assert!(run.clone().with_timeout(86_400).is_ok());
-    for secs in [0, 86_401] {
+    assert!(run.clone().with_timeout(MAX_RUN_TIMEOUT_SECS).is_ok());
+    for secs in [0, MAX_RUN_TIMEOUT_SECS + 1, 86_400] {
         let error = run.clone().with_timeout(secs).unwrap_err();
         assert_eq!(error.problems()[0].location, "timeout");
+        assert!(
+            error
+                .to_string()
+                .contains("before its site lock may be taken over"),
+            "{error}"
+        );
     }
     // Control characters are escaped: a label is one line.
     let eval = WpRun::new(&["eval", "echo 1;\nexit(3);"]).unwrap();
     assert_eq!(eval.label(), "wp eval echo 1;\\u{a}exit(3);");
     assert_eq!(eval.args(), ["eval", "echo 1;\nexit(3);"]);
+}
+
+#[test]
+fn the_run_timeout_never_outlives_the_lock() {
+    let secs = |s: u64| Duration::from_secs(s);
+    // The request's own (already bounded) wins.
+    assert_eq!(run_timeout(Some(secs(9)), Some(3000)), (secs(9), None));
+    // The site's, up to the cap; above it, clamped with a warning.
+    assert_eq!(run_timeout(None, Some(77)), (secs(77), None));
+    assert_eq!(run_timeout(None, Some(1500)), (secs(1500), None));
+    assert_eq!(
+        run_timeout(None, Some(1501)),
+        (
+            secs(1500),
+            Some(RunWarning::TimeoutClamped {
+                configured: 1501,
+                used: 1500
+            })
+        )
+    );
+    assert_eq!(run_timeout(None, None), (probe::DEFAULT_TIMEOUT, None));
+    // With the remote guard's margin, the call ends before the lock is
+    // stale.
+    let guard = crate::remote::RemoteDeadline::for_timeout(secs(MAX_RUN_TIMEOUT_SECS.into()));
+    assert!(Duration::from_secs(guard.secs()) < crate::ops::lock::STALE_AFTER);
 }
 
 #[tokio::test]
@@ -375,22 +404,24 @@ async fn single_site_exit_codes_pass_through() {
         (Reply::status(3, "", ""), 3),
         // WP-CLI's own 255 arrives as 254 (the frame's epilogue).
         (Reply::status(254, "", "PHP Fatal error\n"), 254),
-        // A real 255 is ssh's: apvm did not see the command end.
-        (Reply::status(255, "", LOST), NOT_RUN),
     ] {
         let site = RunSite::new(probed(), vec![reply]);
         let report = run(&manager(&[("one", &site)]), &["option", "get", "x"]).await;
         assert_eq!(report.exit_code(), code);
-        // A read-only command: the lock is released on every path.
+        // The command ended: the lock is released, whatever its status.
         assert_eq!(site.lock_ops(), ["take", "release"], "{code}");
     }
+    // A real 255 is ssh's: apvm did not see the command end.
+    let site = RunSite::new(probed(), vec![Reply::status(255, "", LOST)]);
+    let report = run(&manager(&[("one", &site)]), &["option", "get", "x"]).await;
+    assert_eq!(report.exit_code(), NOT_RUN);
 }
 
 #[tokio::test]
-async fn a_lost_may_write_command_leaves_the_lock_and_a_read_only_one_does_not() {
-    for (args, left) in [
-        (&["option", "update", "blogname", "x"][..], true),
-        (&["option", "get", "blogname"][..], false),
+async fn a_lost_command_leaves_the_lock_read_only_or_not() {
+    for args in [
+        &["option", "update", "blogname", "x"][..],
+        &["option", "get", "blogname"][..],
     ] {
         for reply in [Reply::timed_out(""), Reply::status(255, "", LOST)] {
             let site = RunSite::new(probed(), vec![reply]);
@@ -400,23 +431,19 @@ async fn a_lost_may_write_command_leaves_the_lock_and_a_read_only_one_does_not()
                 error_code(&report),
                 Code::Timeout | Code::SshConnectionLost
             ));
+            // Nothing more is sent: no release.
+            assert_eq!(site.lock_ops(), ["take"], "{args:?}");
+            assert!(site.locked());
+            let label = format!("'wp {}'", args.join(" "));
             let warnings = &report.sites[0].warnings;
-            if left {
-                // Nothing more is sent: no release.
-                assert_eq!(site.lock_ops(), ["take"]);
-                assert!(site.locked());
-                assert!(
-                    matches!(
-                        &warnings[..],
-                        [RunWarning::Lock(LockWarning::LeftInFlight { command, .. })]
-                            if command == "'wp option update blogname x'"
-                    ),
-                    "{warnings:?}"
-                );
-            } else {
-                assert_eq!(site.lock_ops(), ["take", "release"]);
-                assert!(warnings.is_empty(), "{warnings:?}");
-            }
+            assert!(
+                matches!(
+                    &warnings[..],
+                    [RunWarning::Lock(LockWarning::LeftInFlight { command, .. })]
+                        if *command == label
+                ),
+                "{warnings:?}"
+            );
         }
     }
 }
@@ -558,12 +585,105 @@ async fn the_timeout_is_the_requests_or_the_sites() {
         site.runs()[0]
     );
     site.site.with(|state| state.probes.extend(probed()));
-    run(&manager, &["option", "get", "x"]).await;
+    let report = run(&manager, &["option", "get", "x"]).await;
     assert!(
         site.runs()[1].contains("exec sleep 82;"),
         "{}",
         site.runs()[1]
     );
+    assert!(report.sites[0].warnings.is_empty());
+    // A site setting past the cap is clamped, with a warning.
+    let long = RunSite::new(probed(), Vec::new());
+    let manager = manager_with(&[("one", &long)], |site| {
+        site.command_timeout_secs = Some(3600);
+    });
+    let report = run(&manager, &["option", "get", "x"]).await;
+    assert!(
+        long.runs()[0].contains("exec sleep 1505;"),
+        "{}",
+        long.runs()[0]
+    );
+    assert_eq!(
+        report.sites[0].warnings,
+        [RunWarning::TimeoutClamped {
+            configured: 3600,
+            used: 1500
+        }]
+    );
+}
+
+/// A manager of sites `ids`, all on server `srv` (one fake), each record
+/// changed by `edit`, one site at a time.
+///
+/// # Arguments
+///
+/// * `ids` - The site ids
+/// * `fake` - The server
+/// * `edit` - Changes to a site record, by id
+fn one_server(ids: &[&str], fake: &Arc<RunSite>, edit: impl Fn(&str, &mut Site)) -> SiteManager {
+    let mut inventory = Inventory::new();
+    inventory
+        .add_server(Server::new("srv", "203.0.113.1"))
+        .unwrap();
+    for id in ids {
+        let mut site = Site::new(*id, "srv", "/var/www/single");
+        site.url = Some(format!("http://{id}.test"));
+        edit(id, &mut site);
+        inventory.add_site(site).unwrap();
+    }
+    let fakes = HashMap::from([("srv".to_string(), Arc::clone(fake))]);
+    // One site at a time: the fake answers probes from one queue.
+    SiteManager::with_transports(
+        inventory,
+        hints(),
+        Box::new(Fakes(fakes)),
+        NonZeroUsize::MIN,
+    )
+    .with_lock_wait(Duration::ZERO)
+}
+
+#[tokio::test]
+async fn sites_of_one_install_share_its_lock_with_a_warning() {
+    let fake = RunSite::new(probed().into_iter().chain(probed()).collect(), Vec::new());
+    let manager = one_server(&["a", "b"], &fake, |_, _| {});
+    let report = run(&manager, &["option", "get", "x"]).await;
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    assert_eq!(fake.runs().len(), 2);
+    assert!(
+        matches!(
+            &report.batch_warnings[..],
+            [PlanWarning::SameInstall { sites, plugins_dir }]
+                if *sites == ["a", "b"] && plugins_dir == "/var/www/single/wp-content/plugins"
+        ),
+        "{:?}",
+        report.batch_warnings
+    );
+}
+
+#[tokio::test]
+async fn sites_of_one_install_locking_it_in_different_places_never_run() {
+    let fake = RunSite::new(probed().into_iter().chain(probed()).collect(), Vec::new());
+    let manager = one_server(&["a", "b"], &fake, |id, site| {
+        if id == "b" {
+            site.remote_tmp_dir = Some("/var/tmp".into());
+        }
+    });
+    let report = run(&manager, &["option", "get", "x"]).await;
+    let codes: Vec<(&str, Code)> = report
+        .sites
+        .iter()
+        .map(|site| (site.site.as_str(), site.result.as_ref().unwrap_err().code))
+        .collect();
+    assert_eq!(
+        codes,
+        [("a", Code::InvalidInput), ("b", Code::InvalidInput)]
+    );
+    let message = &report.sites[0].result.as_ref().unwrap_err().message;
+    assert!(message.contains("lock it in different places"), "{message}");
+    assert!(fake.runs().is_empty());
+    assert!(fake.lock_ops().is_empty());
+    assert!(report.batch_warnings.is_empty());
+    assert_eq!(report.exit_code(), 1);
 }
 
 #[tokio::test]

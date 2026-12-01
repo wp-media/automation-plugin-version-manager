@@ -5,9 +5,11 @@
 //! ```text
 //! WpRun::new ──classify: refused──► invalid_input (nothing reached)
 //!    │ may-write without allow_writes ──► invalid_input (front ends confirm first)
+//!    ▼ every site probed (at most `jobs` at once, retried on connection failures)
+//! same install? one lock path: warning (they serialize) · several: those sites fail (invalid_input)
 //!    ▼ per site, at most `jobs` at once, never retried
-//! probe ─► lock (waits up to lock_wait, else site_locked) ─► run ─► release
-//!                                                            └─ lost may-write ─► lock left (in flight)
+//! lock (waits up to lock_wait, else site_locked) ─► run ─► release
+//!                                                  └─ lost or timed out ─► lock left (in flight)
 //! ```
 //!
 //! - **Command:** the site's hermetic WP-CLI base (identity, `--path`,
@@ -20,9 +22,23 @@
 //!   site's report says so ([`RunWarning::NoWpUser`]).
 //! - **Lock:** every `wp run` takes the site lock, read-only ones included
 //!   (they load plugins, which may write). It is released on every path,
-//!   except after a may-write command whose call was lost or timed out:
-//!   that command may still be running, so nothing more is sent to the
-//!   site and the lock is left to expire (plan §6.4 Always-run).
+//!   except after a command whose call was lost or timed out, read-only
+//!   included: it may still be running (the remote guard may still be
+//!   ending it), so nothing more is sent to the site and the lock is left
+//!   to expire (plan §6.4 Always-run).
+//! - **Same install:** sites of one server whose probes found one plugins
+//!   directory are one install (as [`SiteManager::plan`](crate::SiteManager::plan)
+//!   checks): with one lock path they share the lock and run one after the
+//!   other ([`RunReport::batch_warnings`]); with different lock paths
+//!   (another `remote_tmp_dir`) nothing would serialize them, so each of
+//!   them fails (`invalid_input`) before anything runs.
+//! - **Timeout:** the request's, else the site's `command_timeout_secs`,
+//!   at most [`MAX_RUN_TIMEOUT_SECS`] (25 minutes): one call never outlives
+//!   the lock's 30-minute stale age (the remote guard ends it 5 s after its
+//!   timeout), so another run never breaks a lock whose command still
+//!   runs. A longer request is refused; a longer site setting is clamped
+//!   with a warning ([`RunWarning::TimeoutClamped`]), since it is meant for
+//!   installs and must not block reads.
 //! - **Exit codes** ([`RunReport::exit_code`]): one site, WP-CLI's own
 //!   status (its 255 arrives as 254), or [`NOT_RUN`] (255) when apvm could
 //!   not run the command or did not see it end; several sites, 0 only when
@@ -32,16 +48,17 @@ use std::num::NonZeroU64;
 use std::time::Duration;
 
 use crate::error::{Code, Error, Result};
-use crate::inventory::{COMMAND_TIMEOUT_MAX_SECS, ResolvedSite, TargetWarning};
+use crate::inventory::{ResolvedSite, TargetWarning};
 use crate::manager::waiting_for;
 use crate::ops::apply::not_sent;
 use crate::ops::events::{SITE_LOCK, SiteCommands};
 use crate::ops::lock::{LockSite, LockWarning, SiteLock, local_holder, may_remain};
+use crate::ops::model::PlanWarning;
 use crate::ops::report::SiteError;
 use crate::problem::{Problem, printable, quoted};
 use crate::progress::{SiteEvent, SiteReporter};
 use crate::remote::call::framed_stdout;
-use crate::remote::{Execution, Exit, LockHolder, Nonce, Script, Transport, WpCli};
+use crate::remote::{Execution, Exit, LockHolder, Nonce, Script, WpCli};
 use crate::session::Session;
 use crate::wp::classify::{WpClassification, classify, sets_user};
 use crate::wp::probe::{self, ResolvedWpUser, SiteProbe};
@@ -49,6 +66,11 @@ use crate::wp::probe::{self, ResolvedWpUser, SiteProbe};
 /// The exit code of a single-site `wp run` that apvm could not run, or
 /// whose end it did not see (never WP-CLI's: its 255 arrives as 254).
 pub const NOT_RUN: i32 = 255;
+
+/// The longest a `wp run` command may take: 25 minutes, so the call (and
+/// the remote guard's 5 s margin) ends well before the site lock goes
+/// stale ([`STALE_AFTER`](crate::ops::lock::STALE_AFTER), 30 minutes).
+pub const MAX_RUN_TIMEOUT_SECS: u32 = 1500;
 
 /// What [`run_wp`](crate::SiteManager::run_wp) errors call the request.
 const SUBJECT: &str = "wp run";
@@ -114,14 +136,21 @@ impl WpRun {
     ///
     /// # Arguments
     ///
-    /// * `secs` - Seconds, 1 to 86400 (as `command_timeout_secs`)
+    /// * `secs` - Seconds, 1 to [`MAX_RUN_TIMEOUT_SECS`]
     ///
     /// # Errors
     ///
     /// [`Error::InvalidInput`] outside that range.
     pub fn with_timeout(mut self, secs: u32) -> Result<Self> {
-        crate::allowlist::seconds(secs, COMMAND_TIMEOUT_MAX_SECS)
-            .map_err(|reason| invalid("timeout", reason))?;
+        crate::allowlist::seconds(secs, MAX_RUN_TIMEOUT_SECS).map_err(|reason| {
+            invalid(
+                "timeout",
+                format!(
+                    "{reason}: a wp run must end before its site lock may be taken over as \
+                     stale (30 minutes)"
+                ),
+            )
+        })?;
         self.timeout = Some(Duration::from_secs(secs.into()));
         Ok(self)
     }
@@ -211,6 +240,18 @@ pub enum RunWarning {
          site's wp_user (or false to run without a user on purpose), or pass --user=…"
     )]
     NoWpUser,
+    /// The site's `command_timeout_secs` is longer than a `wp run` may
+    /// take: [`MAX_RUN_TIMEOUT_SECS`] was used.
+    #[error(
+        "the site's command_timeout_secs ({configured} s) is longer than a wp run may take; \
+         {used} s was used, so the command ends before its site lock goes stale"
+    )]
+    TimeoutClamped {
+        /// The site's setting.
+        configured: u32,
+        /// The timeout used.
+        used: u32,
+    },
     /// About the site lock (plan §6.13).
     #[error("{0}")]
     Lock(LockWarning),
@@ -221,7 +262,7 @@ impl RunWarning {
     pub fn code(&self) -> Option<Code> {
         match self {
             Self::NoWpUser => Some(Code::WpUserMissing),
-            Self::Lock(_) => None,
+            Self::TimeoutClamped { .. } | Self::Lock(_) => None,
         }
     }
 }
@@ -280,6 +321,9 @@ pub struct RunReport {
     pub sites: Vec<SiteRunReport>,
     /// What the user should know about the targets.
     pub warnings: Vec<TargetWarning>,
+    /// What the probes found about the targets together: sites that are
+    /// one install and share its lock ([`PlanWarning::SameInstall`]).
+    pub batch_warnings: Vec<PlanWarning>,
 }
 
 impl RunReport {
@@ -353,14 +397,39 @@ fn command(probe: &SiteProbe, run: &WpRun) -> Result<(WpCli, RunUser)> {
 
 /// Whether the site lock is left after the command: a may-write command
 /// whose call may have run and was not seen to end (plan §6.4 Always-run;
-/// [`not_sent`] errors prove nothing ran).
+/// [`not_sent`] errors prove nothing ran). Read-only ones too: it may
+/// still be running while the remote guard ends it, and it loads plugins.
 ///
 /// # Arguments
 ///
-/// * `classification` - What the command may do
 /// * `error` - The call's error, if it failed
-fn leaves_lock(classification: &WpClassification, error: Option<&Error>) -> bool {
-    classification.needs_confirmation() && error.is_some_and(|error| !not_sent(error))
+fn leaves_lock(error: Option<&Error>) -> bool {
+    error.is_some_and(|error| !not_sent(error))
+}
+
+/// The timeout of a `wp run` on a site: the request's (already at most
+/// [`MAX_RUN_TIMEOUT_SECS`]), else the site's `command_timeout_secs`
+/// clamped to it (with a warning), else the default command timeout.
+///
+/// # Arguments
+///
+/// * `requested` - The request's timeout, if any
+/// * `site` - The site's `command_timeout_secs`, if set
+fn run_timeout(requested: Option<Duration>, site: Option<u32>) -> (Duration, Option<RunWarning>) {
+    if let Some(timeout) = requested {
+        return (timeout, None);
+    }
+    match site {
+        Some(configured) if configured > MAX_RUN_TIMEOUT_SECS => (
+            Duration::from_secs(MAX_RUN_TIMEOUT_SECS.into()),
+            Some(RunWarning::TimeoutClamped {
+                configured,
+                used: MAX_RUN_TIMEOUT_SECS,
+            }),
+        ),
+        Some(secs) => (Duration::from_secs(secs.into()), None),
+        None => (probe::DEFAULT_TIMEOUT, None),
+    }
 }
 
 /// The output of a call that ran to its end.
@@ -390,12 +459,12 @@ fn output(execution: &Execution, nonce: &Nonce) -> Result<RunOutput> {
     })
 }
 
-/// Run `run` on `site`: probe, lock, command, then release the lock (or
+/// Run `run` on a probed site: lock, command, then release the lock (or
 /// leave it, [`leaves_lock`]).
 ///
 /// # Arguments
 ///
-/// * `transport` - The site's server
+/// * `session` - The probed site
 /// * `site` - The site
 /// * `run` - The command (classified, allowed)
 /// * `reporter` - Receives the events
@@ -408,18 +477,17 @@ fn output(execution: &Execution, nonce: &Nonce) -> Result<RunOutput> {
 ///
 /// # Errors
 ///
-/// A failed probe, a refused lock path or command (nothing was sent).
+/// A refused lock path or command (nothing was sent).
 pub(crate) async fn run_site(
-    transport: &dyn Transport,
+    session: &Session<'_>,
     site: &ResolvedSite,
     run: &WpRun,
     reporter: &dyn SiteReporter,
     lock_wait: Duration,
 ) -> Result<SiteRunReport> {
+    let transport = session.transport();
     let commands = SiteCommands::new(reporter, site.id.clone());
     let say = |what: &str| step(reporter, &site.id, what);
-    say("probing");
-    let session = commands.open(transport, site).await?;
     let (wp, user) = command(session.probe(), run)?;
     let lock_site = LockSite::new(session.probe(), site)?;
     let path = lock_site.path().to_string();
@@ -439,10 +507,14 @@ pub(crate) async fn run_site(
     if user == RunUser::Missing {
         warnings.push(warn(reporter, &site.id, RunWarning::NoWpUser));
     }
+    let (timeout, clamped) = run_timeout(run.timeout(), site.command_timeout_secs);
+    if let Some(clamped) = clamped {
+        warnings.push(warn(reporter, &site.id, clamped));
+    }
     say("running");
-    let result = execute(&commands, &session, site, run, &wp).await;
+    let result = execute(&commands, session, run, &wp, timeout).await;
     let found = lock.warnings().len();
-    let ended = if leaves_lock(run.classification(), result.as_ref().err()) {
+    let ended = if leaves_lock(result.as_ref().err()) {
         lock.leave(quoted(&run.label()))
     } else {
         lock.release().await
@@ -463,15 +535,15 @@ pub(crate) async fn run_site(
 }
 
 /// Run the command on the site as its identity, reported as
-/// [`WpRun::label`], with the request's timeout or the site's.
+/// [`WpRun::label`].
 ///
 /// # Arguments
 ///
 /// * `commands` - Runs and reports it
 /// * `session` - The probed site
-/// * `site` - The site (its command timeout)
 /// * `run` - The command
 /// * `wp` - Its WP-CLI command line ([`command`])
+/// * `timeout` - How long it may run ([`run_timeout`])
 ///
 /// # Errors
 ///
@@ -479,11 +551,10 @@ pub(crate) async fn run_site(
 async fn execute(
     commands: &SiteCommands<'_>,
     session: &Session<'_>,
-    site: &ResolvedSite,
     run: &WpRun,
     wp: &WpCli,
+    timeout: Duration,
 ) -> Result<RunOutput> {
-    let timeout = run.timeout().unwrap_or_else(|| probe::site_timeout(site));
     let nonce = Nonce::random();
     let script = Script::wp(nonce.clone(), session.identity(), wp);
     let execution = commands

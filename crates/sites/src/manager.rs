@@ -385,9 +385,11 @@ impl SiteManager {
         })
     }
 
-    /// Run one WP-CLI command on `targets` (plan §6.12, `wp run`): on each
-    /// site at once (at most `jobs`), never retried, under the site lock
-    /// ([`crate::ops::run`]).
+    /// Run one WP-CLI command on `targets` (plan §6.12, `wp run`): probe
+    /// every site (reads retried on connection failures), check which are
+    /// one install (as [`SiteManager::plan`] does),
+    /// then run on each site at once (at most `jobs`), never retried, under
+    /// the site lock ([`crate::ops::run`]).
     ///
     /// # Arguments
     ///
@@ -397,7 +399,9 @@ impl SiteManager {
     ///
     /// # Returns
     ///
-    /// Every site's run, in target order ([`RunReport::exit_code`]).
+    /// Every site's run, in target order ([`RunReport::exit_code`]); a
+    /// site whose probe failed, or that is one install with another site
+    /// locking it elsewhere, never runs.
     ///
     /// # Errors
     ///
@@ -413,28 +417,53 @@ impl SiteManager {
         run.check_allowed()?;
         let resolved = self.inventory.resolve_targets(targets)?;
         let transports = self.transports_for(&resolved.sites);
-        let runs = Runner::new(self.jobs)
+        let runner = Runner::new(self.jobs).with_retries(self.read_retries);
+        let probes = runner
             .run(&resolved.sites, reporter, |site| {
-                run_one(
-                    transport_of(&transports, site),
-                    site,
-                    &run,
-                    reporter,
-                    self.lock_wait,
-                )
+                open_site(transport_of(&transports, site), site, reporter)
             })
             .await;
-        let sites = runs
-            .into_iter()
-            .map(|run| match run.outcome {
-                Ok(report) => report,
-                Err(error) => SiteRunReport::failed(&run.site.id, SiteError::from(&error)),
-            })
+        let mut reports = Vec::new();
+        let mut open = HashMap::new();
+        let mut installs = Vec::new();
+        for probed in probes {
+            match probed.outcome {
+                Ok(session) => {
+                    installs.push(Install::of(probed.site, session.probe()));
+                    open.insert(probed.site.id.clone(), session);
+                }
+                Err(error) => reports.push(SiteRunReport::failed(
+                    &probed.site.id,
+                    SiteError::from(&error),
+                )),
+            }
+        }
+        let (batch_warnings, unsafe_installs) = check_installs(&installs, &resolved.sites);
+        for failure in unsafe_installs {
+            open.remove(&failure.site);
+            reports.push(SiteRunReport::failed(failure.site, failure.error));
+        }
+        let ready: Vec<ResolvedSite> = resolved
+            .sites
+            .iter()
+            .filter(|site| open.contains_key(&site.id))
+            .cloned()
             .collect();
+        let runs = Runner::new(self.jobs)
+            .run(&ready, reporter, |site| {
+                run_one(open.get(&site.id), site, &run, reporter, self.lock_wait)
+            })
+            .await;
+        reports.extend(runs.into_iter().map(|run| match run.outcome {
+            Ok(report) => report,
+            Err(error) => SiteRunReport::failed(&run.site.id, SiteError::from(&error)),
+        }));
+        reports.sort_by_key(|report| resolved.sites.iter().position(|s| s.id == report.site));
         Ok(RunReport {
             classification: run.classification().clone(),
-            sites,
+            sites: reports,
             warnings: resolved.warnings,
+            batch_warnings,
         })
     }
 
@@ -775,11 +804,34 @@ async fn preflight<'t>(
     Ok((session, plugins))
 }
 
-/// One site's `wp run` ([`run_site`]).
+/// Probe `site` for a `wp run`.
 ///
 /// # Arguments
 ///
 /// * `transport` - The site's server
+/// * `site` - The site
+/// * `reporter` - Receives the events
+///
+/// # Errors
+///
+/// The probe's, or no transport (never expected).
+async fn open_site<'t>(
+    transport: Option<&'t dyn Transport>,
+    site: &ResolvedSite,
+    reporter: &dyn SiteReporter,
+) -> Result<Session<'t>> {
+    let transport = transport.ok_or_else(no_transport)?;
+    step(reporter, site, "probing");
+    SiteCommands::new(reporter, site.id.clone())
+        .open(transport, site)
+        .await
+}
+
+/// One probed site's `wp run` ([`run_site`]).
+///
+/// # Arguments
+///
+/// * `session` - The site's session ([`open_site`])
 /// * `site` - The site
 /// * `run` - The command
 /// * `reporter` - Receives the events
@@ -787,16 +839,16 @@ async fn preflight<'t>(
 ///
 /// # Errors
 ///
-/// [`run_site`]'s, or no transport (never expected).
+/// [`run_site`]'s, or no session (never expected: only probed sites run).
 async fn run_one(
-    transport: Option<&dyn Transport>,
+    session: Option<&Session<'_>>,
     site: &ResolvedSite,
     run: &WpRun,
     reporter: &dyn SiteReporter,
     lock_wait: Duration,
 ) -> Result<SiteRunReport> {
-    let transport = transport.ok_or_else(no_transport)?;
-    run_site(transport, site, run, reporter, lock_wait).await
+    let session = session.ok_or_else(no_transport)?;
+    run_site(session, site, run, reporter, lock_wait).await
 }
 
 /// Report that `site` moved to `what`.
