@@ -44,7 +44,8 @@ use crate::ops::lock::{
     DEFAULT_LOCK_WAIT, LockSite, LockWarning, Removal, SiteLock, local_holder, may_remain,
 };
 use crate::ops::model::{
-    OperationKind, OperationRequest, PlanFacts, PlanOptions, PlanWarning, SiteInput, SitePlan,
+    OperationKind, OperationRequest, PlanFacts, PlanOptions, PlanUser, PlanWarning, SiteInput,
+    SitePlan,
 };
 use crate::ops::plan::{BatchPlan, Bound, PlannedSource, Unbound, plan};
 use crate::ops::report::{ItemReport, Report, SiteError, SiteFailure, SiteReport, SiteWarning};
@@ -302,9 +303,13 @@ impl SiteManager {
         let batch = self
             .plan_until_complete(request, options, &mut open, &mut failed, reporter)
             .await?;
+        let users = open
+            .iter()
+            .map(|site| (site.input.site.clone(), PlanUser::of(site.session.probe())));
         Ok(batch
             .block_unavailable()
             .with_failed(in_target_order(failed, &resolved.sites))
+            .with_wp_users(users)
             .with_warnings(warnings))
     }
 
@@ -413,6 +418,7 @@ impl SiteManager {
             items: Vec::new(),
             files_changed: false,
             warnings: Vec::new(),
+            wp_user: None,
         }));
         Report {
             kind: plan.kind(),
@@ -833,6 +839,7 @@ fn planned_only(site: &SitePlan) -> SiteReport {
             .collect(),
         files_changed: false,
         warnings: Vec::new(),
+        wp_user: None,
     }
 }
 
@@ -907,6 +914,8 @@ async fn apply_site(
     };
     warn_all(reporter, site, warnings.get(found..).unwrap_or_default());
     let mut report = executed.report;
+    // The user this probe resolved is the one every step acted as.
+    report.wp_user = session.probe().wp_user.clone();
     report
         .warnings
         .extend(warnings.into_iter().map(SiteWarning::Lock));

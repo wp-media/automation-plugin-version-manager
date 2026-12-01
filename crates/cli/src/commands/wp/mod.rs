@@ -7,12 +7,20 @@
 //! - [`list`]: `apvm wp list`, read-only.
 //! - [`status`]: `apvm wp status`, `is-installed`, `is-active`, read-only
 //!   assertions (exit 0 met, 1 not met, 2 refused, 3 undetermined).
+//! - [`lifecycle`]: what the commands that change sites share: plan,
+//!   confirmation, apply, plan and result renderers, `--json`.
 //!
 //! Every command is a thin front end over `apvm_sites` (plan §8.1): this
 //! module parses arguments, renders, and picks the default locations
 //! (`~/.apvm/inventory.json`, `~/.apvm/ssh-mux`, `~/.apvm/logs/sites`).
 
 pub mod args;
+// The commands that use it arrive with P7.2–P7.4.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by the lifecycle commands (P7.2–P7.4)")
+)]
+pub mod lifecycle;
 pub mod list;
 pub mod render;
 pub mod status;
