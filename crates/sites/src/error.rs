@@ -170,6 +170,12 @@ pub enum Code {
     /// WordPress did not boot with every plugin loaded after an activation
     /// (`health_check_failed`).
     HealthCheckFailed,
+
+    // Ownership (plan §6.8).
+    /// A plugin's owner, group or group bits still differ from the plugins
+    /// directory's after every repair the site's policy allows
+    /// (`ownership_unfixable`).
+    OwnershipUnfixable,
 }
 
 impl Code {
@@ -224,6 +230,7 @@ impl Code {
             Self::StateDrifted => "state_drifted",
             Self::OutcomeUnknown => "outcome_unknown",
             Self::HealthCheckFailed => "health_check_failed",
+            Self::OwnershipUnfixable => "ownership_unfixable",
         }
     }
 }
@@ -743,6 +750,7 @@ mod tests {
         assert_eq!(Code::StateDrifted.as_str(), "state_drifted");
         assert_eq!(Code::OutcomeUnknown.as_str(), "outcome_unknown");
         assert_eq!(Code::HealthCheckFailed.as_str(), "health_check_failed");
+        assert_eq!(Code::OwnershipUnfixable.as_str(), "ownership_unfixable");
     }
 
     #[test]

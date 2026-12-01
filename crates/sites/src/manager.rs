@@ -206,8 +206,8 @@ impl SiteManager {
     ///
     /// The plan of every site that passed, complete
     /// ([`BatchPlan::is_complete`]); the others in [`BatchPlan::failed`].
-    /// Items that need a step this build cannot run yet (installs, a
-    /// lone ownership check) are blocked
+    /// Items that need a step this build cannot run yet (installs) are
+    /// blocked
     /// ([`BlockReason::Unavailable`](crate::ops::model::BlockReason::Unavailable)).
     ///
     /// # Errors
@@ -686,6 +686,7 @@ async fn apply_site(
         .open(transport, site)
         .await?;
     Ok(Executor::new(&session, plan, sources, reporter, retries)
+        .with_ownership(site.ownership.value)
         .run()
         .await)
 }
