@@ -21,7 +21,8 @@ use crate::problem::printable;
 #[cfg(test)]
 mod tests;
 
-/// How many run logs a directory keeps: the newest, by [`LogRank`].
+/// How many run logs a directory keeps: the newest by the start time in
+/// their name (then their same-second number), not by file mtime.
 pub const LOG_RETENTION: usize = 50;
 
 /// The most characters of an operation name (`install`, `list`).
