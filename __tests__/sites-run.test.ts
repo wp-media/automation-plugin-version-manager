@@ -524,31 +524,32 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
     const before = wpLog('shop');
     const sites = manager(logDir, recordedInventory);
     const target = { sites: ['shop'] };
-    const refused: [string, Promise<unknown>, RegExp][] = [
-      ['--exec', sites.runWp(target, ['option', 'get', '--exec=system("id");'], { allowWrites: true }), /args\[2\]/],
-      ['--require', sites.runWp(target, ['--require=/tmp/x.php', 'plugin', 'list']), /args\[0\]/],
-      ['shell', sites.runWp(target, ['shell'], { allowWrites: true }), /'wp shell' is interactive/],
-      ['empty', sites.runWp(target, []), /no WP-CLI command was given/],
-      ['no args', sites.runWp(target, undefined as never), /^runWp\(\): `args` is required$/],
-      ['args not an array', sites.runWp(target, 'plugin list' as never), /`args` must be a plain array of strings, got a string$/],
-      ['lone surrogate', sites.runWp(target, ['eval', '\uDC00']), /`args\[1\]` holds a lone UTF-16 surrogate/],
-      ['timeout 0', sites.runWp(target, ['plugin', 'list'], { timeoutSecs: 0 }), /from 1 to 1500, got 0$/],
-      ['timeout 1501', sites.runWp(target, ['plugin', 'list'], { timeoutSecs: 1501 }), /from 1 to 1500, got 1501$/],
-      ['timeout 1.5', sites.runWp(target, ['plugin', 'list'], { timeoutSecs: 1.5 }), /got 1\.5$/],
-      ['lockWait -1', sites.runWp(target, ['plugin', 'list'], { lockWaitSecs: -1 }), /`options\.lockWaitSecs` must be a whole number of seconds from 0 to 86400, got -1$/],
-      ['lockWait 86401', sites.runWp(target, ['plugin', 'list'], { lockWaitSecs: 86_401 }), /`options\.lockWaitSecs` must be a whole number of seconds from 0 to 86400, got 86401$/],
-      ['unknown option', sites.runWp(target, ['plugin', 'list'], { timeout: 5 } as never), /unknown/],
-      ['allowWrites type', sites.runWp(target, ['plugin', 'list'], { allowWrites: 'yes' } as never), /allowWrites/],
-      ['unknown site', sites.runWp({ sites: ['ghost'] }, ['plugin', 'list']), /ghost/],
-      ['no target', sites.runWp({}, ['plugin', 'list']), /name/],
-      ['onEvent', sites.runWp(target, ['plugin', 'list'], null, 5 as never), /^runWp\(\): `onEvent` must be a function/],
+    // Each call starts only when awaited: a rejection never waits unhandled.
+    const refused: [string, () => Promise<unknown>, RegExp][] = [
+      ['--exec', () => sites.runWp(target, ['option', 'get', '--exec=system("id");'], { allowWrites: true }), /args\[2\]/],
+      ['--require', () => sites.runWp(target, ['--require=/tmp/x.php', 'plugin', 'list']), /args\[0\]/],
+      ['shell', () => sites.runWp(target, ['shell'], { allowWrites: true }), /'wp shell' is interactive/],
+      ['empty', () => sites.runWp(target, []), /no WP-CLI command was given/],
+      ['no args', () => sites.runWp(target, undefined as never), /^runWp\(\): `args` is required$/],
+      ['args not an array', () => sites.runWp(target, 'plugin list' as never), /`args` must be a plain array of strings, got a string$/],
+      ['lone surrogate', () => sites.runWp(target, ['eval', '\uDC00']), /`args\[1\]` holds a lone UTF-16 surrogate/],
+      ['timeout 0', () => sites.runWp(target, ['plugin', 'list'], { timeoutSecs: 0 }), /from 1 to 1500, got 0$/],
+      ['timeout 1501', () => sites.runWp(target, ['plugin', 'list'], { timeoutSecs: 1501 }), /from 1 to 1500, got 1501$/],
+      ['timeout 1.5', () => sites.runWp(target, ['plugin', 'list'], { timeoutSecs: 1.5 }), /got 1\.5$/],
+      ['lockWait -1', () => sites.runWp(target, ['plugin', 'list'], { lockWaitSecs: -1 }), /`options\.lockWaitSecs` must be a whole number of seconds from 0 to 86400, got -1$/],
+      ['lockWait 86401', () => sites.runWp(target, ['plugin', 'list'], { lockWaitSecs: 86_401 }), /`options\.lockWaitSecs` must be a whole number of seconds from 0 to 86400, got 86401$/],
+      ['unknown option', () => sites.runWp(target, ['plugin', 'list'], { timeout: 5 } as never), /unknown/],
+      ['allowWrites type', () => sites.runWp(target, ['plugin', 'list'], { allowWrites: 'yes' } as never), /allowWrites/],
+      ['unknown site', () => sites.runWp({ sites: ['ghost'] }, ['plugin', 'list']), /ghost/],
+      ['no target', () => sites.runWp({}, ['plugin', 'list']), /name/],
+      ['onEvent', () => sites.runWp(target, ['plugin', 'list'], null, 5 as never), /^runWp\(\): `onEvent` must be a function/],
       // A refused command is refused before the confirmation is asked for.
-      ['refused may-write', sites.runWp(target, ['eval', '--require=x']), /args\[1\]/],
-      ['argument too long', sites.runWp(target, ['eval', 'a'.repeat(131_072)], { allowWrites: true }), /args\[1\].*131072 bytes/],
-      ['NUL', sites.runWp(target, ['option', 'get', 'a\0b']), /args\[2\].*NUL/],
+      ['refused may-write', () => sites.runWp(target, ['eval', '--require=x']), /args\[1\]/],
+      ['argument too long', () => sites.runWp(target, ['eval', 'a'.repeat(131_072)], { allowWrites: true }), /args\[1\].*131072 bytes/],
+      ['NUL', () => sites.runWp(target, ['option', 'get', 'a\0b']), /args\[2\].*NUL/],
     ];
-    for (const [name, promise, message] of refused) {
-      const error = await rejection(promise);
+    for (const [name, call, message] of refused) {
+      const error = await rejection(call());
       expect(error.code, name).toBe('InvalidArg');
       expect(error.message, name).toMatch(message);
     }
