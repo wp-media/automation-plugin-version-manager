@@ -497,13 +497,15 @@ impl FakeSite {
 
 /// Text only a probe step's script has (plan §6.2): H's `id -un`, the
 /// primary-group check's and H's `id -g`, I's `cli version`, W's
-/// [`SITE_FACTS`](crate::wp::snippets::SITE_FACTS), C's `df -Pk`.
+/// [`SITE_FACTS`](crate::wp::snippets::SITE_FACTS), C's first check
+/// (`test -w` of the plugins directory; not `df -Pk`, which staging's
+/// space check sends too).
 const PROBE_MARKERS: [&str; 5] = [
     "id -un </dev/null",
     "id -g </dev/null",
     "'cli' 'version'",
     "plugin_dir_realpath",
-    "df -Pk '",
+    "test -w '",
 ];
 
 /// Whether `script` is one of a probe's steps: only those take a queued

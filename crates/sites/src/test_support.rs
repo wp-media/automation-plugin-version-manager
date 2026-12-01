@@ -8,7 +8,7 @@
 //! checks): it answers as a single site at `/var/www/single`
 //! (`http://single.test`) whose identity is `deploy` running WP-CLI as the
 //! plugins directory's owner through sudo. Each plan and each apply probes
-//! once: queue one probe per call ([`FakeSite::queue_probes`]). Queued
+//! once (an apply probes only sites that run a step): queue one probe per call ([`FakeSite::queue_probes`]). Queued
 //! replies answer only the probe's own commands, and a fake dropped with
 //! replies left fails the test (it expected a probe that never ran).
 
