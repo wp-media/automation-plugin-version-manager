@@ -605,24 +605,25 @@ numeric `-uid`/`-gid`, keeping `find`'s own status (an unreadable subtree
 is an offender, never clean). Owner and group only before a removal; also
 the group bits and `o+w` entries (warned, never changed) otherwise.
 
-Repairs run **as the identity only**: `chgrp -R -h -- +G` when it owns
-every entry, then `find -type d|f -exec chmod g+…` for missing bits, each
-re-checked. **apvm never runs `chown` (or anything that changes files) as
+Repairs run **as the identity only** (never a root identity, even on an
+`allow_root` site): `chgrp -R -h -- +G` when it owns every entry, then
+`find -type d|f -exec chmod g+…` for missing bits, each re-checked. **apvm never runs `chown` (or anything that changes files) as
 root**: root's `chown -R` checks and changes entries by name, one at a
 time, so the site's own PHP, which can rename inside a group-writable
 `plugins/`, could swap paths in between and have root re-own files
 outside the plugin (verified with strace on coreutils 9.7). A foreign
 owner is `ownership_unfixable` with the commands an administrator can
-review and run as root (`OwnershipReport::commands`: list the
-multi-linked files, which must be none, then `chown -R -P -h -- +U:+G`),
-safe only while no other account, the site's PHP included, can write the
-plugins directory, its parents or the plugin (e.g. PHP stopped).
+review and run as root (`OwnershipReport::commands`, each safe to copy:
+`l=$(find T ! -type d -links +1 -print) && test -z "$l" && chown -R -P
+-h -- +U:+G T`, so the `chown` runs only without multi-linked files),
+on the plugins directory, its parents and the plugin only while no process of another account can write there: stop PHP-FPM or the web server, cron/WP-Cron, and FTP/SFTP sessions of the site's users.
 
 Policies (`Site::ownership`): `mirror` (default) repairs as above,
 `check` reports only, `off` skips; `mirror-root` is deprecated, still
 accepted, and acts as `mirror` (its reports say so). A `find` without
 `-uid` (busybox) skips the check before a removal with
-`ItemWarning::OwnershipUnsupported` and fails other checks closed.
+`ItemWarning::OwnershipUnsupported` and fails other checks closed, with no
+administrator commands and the advice to install GNU findutils.
 
 ## Staging (`ops::staging`, `remote::staging`)
 
