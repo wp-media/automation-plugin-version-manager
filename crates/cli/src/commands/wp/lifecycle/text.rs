@@ -33,6 +33,7 @@ use super::record::PlanRecord;
 use super::words::{self, SiteUser};
 use crate::commands::inventory::{count, table};
 use crate::commands::wp::list::code_diagnosis;
+use crate::commands::wp::ownership;
 
 /// The note printed once after a run that changed plugin files (plan
 /// §6.4, D24): WP-CLI cannot clear PHP-FPM's OPcache, and apvm never
@@ -296,8 +297,10 @@ fn mark(outcome: Outcome) -> &'static str {
     }
 }
 
-/// A done item's verified steps in words (`deactivated · uninstalled`);
-/// anything else's message (`<code>: <message>` when not a success).
+/// A done item's verified steps in words (`deactivated · uninstalled`), or
+/// for a clean ownership check without steps that its ownership matches;
+/// anything else's message (`<code>: <message>` when not a success, the
+/// ownership summary for `ownership_unfixable`).
 ///
 /// # Arguments
 ///
@@ -310,8 +313,21 @@ fn item_detail(site: &str, item: &ItemReport, steps: &PlanRecord) -> String {
         if item.outcome == Outcome::Done && !item.steps_done.is_empty() {
             return done_steps(site, item, steps);
         }
-        return message.unwrap_or_default();
+        return match (message, &item.ownership) {
+            (Some(message), _) => message,
+            // A check that found nothing to repair has no step to show.
+            (None, Some(report)) if report.findings.is_clean() => {
+                ownership::render::matched(report)
+            }
+            (None, _) => String::new(),
+        };
     }
+    // The ownership lines under the row carry the rest (entries, commands,
+    // precaution): the row only says what mismatches.
+    let message = match (&item.ownership, item.code) {
+        (Some(report), Some(Code::OwnershipUnfixable)) => Some(report.summary()),
+        _ => message,
+    };
     match (item.code, message) {
         (Some(code), Some(message)) => format!("{code}: {message}"),
         (Some(code), None) => code.to_string(),
@@ -356,8 +372,10 @@ pub fn recovery(site: &str, slug: &Slug) -> String {
 
 /// The lines under an item's row: for an item that is not a success, what
 /// it already changed, where it stopped and, after a failed boot check,
-/// how to recover the site; any sibling switched off and
-/// not turned back on; its warnings.
+/// how to recover the site; its ownership report (repairs, what still
+/// mismatches, an administrator's commands and their precaution,
+/// [`ownership::render::lines`]); any sibling switched off and not turned
+/// back on; its warnings.
 ///
 /// # Arguments
 ///
@@ -365,8 +383,6 @@ pub fn recovery(site: &str, slug: &Slug) -> String {
 /// * `item` - The item's result
 /// * `steps` - The applied plan
 fn item_details(site: &str, item: &ItemReport, steps: &PlanRecord) -> String {
-    // P6.3 adds the item's ownership result (`ItemReport::ownership`);
-    // P7.4 shows it here.
     let mut text = String::new();
     let mut line = |label: &str, body: String| text.push_str(&format!("      {label}: {body}\n"));
     if !item.outcome.is_success() {
@@ -394,6 +410,9 @@ fn item_details(site: &str, item: &ItemReport, steps: &PlanRecord) -> String {
         if item.code == Some(Code::HealthCheckFailed) {
             line("recover", recovery(site, &item.slug));
         }
+    }
+    for (label, body) in item.ownership.iter().flat_map(ownership::render::lines) {
+        line(label, body);
     }
     if !item.switched_off.is_empty() {
         let slugs: Vec<&str> = item.switched_off.iter().map(|slug| slug.as_str()).collect();
