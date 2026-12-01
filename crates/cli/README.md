@@ -16,7 +16,7 @@ This crate produces the `apvm` binary. All heavy logic is delegated to [`apvm-co
 | `server`    | Manage the SSH servers of the site inventory, and test SSH to them          |
 | `site`      | Manage the WordPress sites of the site inventory, and probe them over SSH   |
 | `group`     | Manage the groups of sites of the site inventory (never connects to them)   |
-| `wp`        | Plugins on the inventory's sites, over SSH (`list`, `status`, `is-installed`, `is-active`, `install`, `activate`, `deactivate`, `uninstall`, `reset`, `delete`, `ownership`) |
+| `wp`        | Plugins on the inventory's sites, over SSH (`list`, `status`, `is-installed`, `is-active`, `install`, `activate`, `deactivate`, `uninstall`, `reset`, `delete`, `ownership`, `run`) |
 | `skill`     | Install or remove the Claude Code skill for apvm (project-local or global)  |
 | `update`    | Download and install the latest APVM release                                |
 | `uninstall` | Remove the APVM binary from this system                                     |

@@ -1148,7 +1148,7 @@ PLUGINS group).
   document's top-level `warnings` (kinds `package_symlinks`,
   `package_several_plugin_files`, `package_ambiguous_variant`, with a
   `file` field). The run log lists each package (`package <n>: --zip
-  <file> slug … variant … version … size … sha256 …`).
+  '<file>' slug … variant … version … size … sha256 …`).
 - **Per site** (under its lock): every package is uploaded once to a
   private staging directory (`<remote_tmp_dir>/apvm.XXXXXXXXXX`, `0700`,
   as the identity) and verified **before the site's first step**

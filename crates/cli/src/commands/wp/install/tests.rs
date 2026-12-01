@@ -367,13 +367,13 @@ fn packages_add_json_warnings_with_their_file_and_a_run_log_line_each() {
         notes.log,
         [
             format!(
-                "package 1: --zip {alpha_file} slug alpha variant — version 1.0.0 size {} \
+                "package 1: --zip '{alpha_file}' slug alpha variant — version 1.0.0 size {} \
                  sha256 {}",
                 packages[0].size(),
                 packages[0].sha256()
             ),
             format!(
-                "package 2: --zip {file} slug gamma variant — version 1 size {} sha256 {}",
+                "package 2: --zip '{file}' slug gamma variant — version 1 size {} sha256 {}",
                 packages[1].size(),
                 packages[1].sha256()
             ),
@@ -432,4 +432,24 @@ fn json_runs_list_no_packages_on_stdout_and_warn_on_stderr() {
     let mut text = Recorder::new();
     text.run(None, |console| show_packages(&packages, false, console));
     assert!(text.out.starts_with("Packages\n"), "{}", text.out);
+}
+
+#[test]
+fn a_run_log_line_quotes_the_zip_so_its_fields_stay_unambiguous() {
+    // A directory whose name holds spaces and a field keyword: unquoted, it
+    // would read as `slug x` before the real slug.
+    let root = TempDir::new().expect("dir");
+    let dir = root.path().join("my zips slug x");
+    std::fs::create_dir(&dir).expect("subdir");
+    let packages = inspected(&[alpha(&dir)]);
+    let notes = run_notes(&packages);
+    let file = dir.join("alpha.zip").display().to_string();
+    assert_eq!(
+        notes.log,
+        [format!(
+            "package 1: --zip '{file}' slug alpha variant — version 1.0.0 size {} sha256 {}",
+            packages[0].size(),
+            packages[0].sha256()
+        )]
+    );
 }
