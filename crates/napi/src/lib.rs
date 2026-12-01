@@ -83,6 +83,8 @@ mod sites_inventory;
 mod sites_progress;
 mod sites_query;
 mod sites_report;
+mod sites_run;
+mod sites_run_report;
 mod sites_types;
 mod teardown;
 mod types;
