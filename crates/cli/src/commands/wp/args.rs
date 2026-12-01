@@ -78,7 +78,7 @@ pub struct PluginArgs {
     /// Plugins by WP-CLI slug (`akismet`, `backwpup-pro`, `hello`)
     #[arg(
         value_name = "SLUG",
-        required_unless_present_any = ["project", "all"],
+        required_unless_present_any = ["project", "all", "exclude"],
         conflicts_with_all = ["project", "all"]
     )]
     pub slugs: Vec<String>,
@@ -91,13 +91,14 @@ pub struct PluginArgs {
     #[arg(long)]
     pub all: bool,
     /// With --all: leave these plugins out (repeatable, or comma-separated)
-    // Not `requires = "all"`: clap counts the flag's default `false` as
-    // present. Without --all, slugs or --project conflict, and nothing
-    // else is missing.
+    // `requires = "all"`: alone, clap names `--all` as the missing argument
+    // (exit 2) instead of `<SLUG>`, which `required_unless_present_any`
+    // waives for it.
     #[arg(
         long,
         value_name = "SLUG",
         value_delimiter = ',',
+        requires = "all",
         conflicts_with_all = ["slugs", "project"]
     )]
     pub exclude: Vec<String>,
@@ -209,6 +210,49 @@ mod tests {
         );
         let all = parse(&["--all-sites"]).unwrap();
         assert_eq!(all.targets(), Targets::new().with_all_sites(true));
+    }
+
+    /// A command with the plugin flags only.
+    #[derive(Parser, Debug)]
+    struct PluginCli {
+        /// The plugins.
+        #[command(flatten)]
+        plugins: PluginArgs,
+    }
+
+    #[test]
+    fn exclude_without_all_names_all_as_missing() {
+        let error = PluginCli::try_parse_from(["apvm", "--exclude", "y"]).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+        assert_eq!(error.exit_code(), 2);
+        let text = error.to_string();
+        assert!(
+            text.contains("the following required arguments were not provided:\n  --all\n"),
+            "{text}"
+        );
+        assert!(text.contains("--all --exclude <SLUG>"), "{text}");
+        let with_all = PluginCli::try_parse_from(["apvm", "--all", "--exclude", "y,z"]).unwrap();
+        assert_eq!(
+            with_all.plugins.selection().unwrap(),
+            PluginSelection::All {
+                exclude: vec![Slug::new("y").unwrap(), Slug::new("z").unwrap()]
+            }
+        );
+        // With slugs or --project, --exclude conflicts instead.
+        for args in [
+            &["apvm", "x", "--exclude", "y"][..],
+            &["apvm", "--project", "p", "--exclude", "y"],
+        ] {
+            let error = PluginCli::try_parse_from(args).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{args:?}"
+            );
+        }
     }
 
     #[test]
