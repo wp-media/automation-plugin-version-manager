@@ -315,6 +315,147 @@ fn the_worst_verdict_wins_not_met_then_undetermined_then_met() {
     assert_eq!(report(Vec::new()).verdict(), Met);
 }
 
+/// A report of a read site `a` (an absent, a met and an unselected line)
+/// and a failed site `b`.
+fn lines_report() -> StatusReport {
+    let row = |name: &str, observed, check| StatusRow {
+        plugin: slug(name),
+        observed,
+        check,
+    };
+    let read = SiteStatusRun {
+        site: "a".into(),
+        attempts: 1,
+        outcome: Ok(SiteStatus {
+            rows: vec![
+                row(
+                    "gone",
+                    Observed::Absent,
+                    Check::NotMet(vec![Mismatch::NotInstalled]),
+                ),
+                row(
+                    "p",
+                    installed(PluginStatus::Active, Some("pro-?")),
+                    Check::Met,
+                ),
+            ],
+            unselected: vec![Unselected {
+                file: Some("odd/odd.php".into()),
+                status: PluginStatus::parse("weird"),
+                why: Unselectable::UnknownStatus,
+            }],
+            warnings: Vec::new(),
+        }),
+    };
+    let failed = SiteStatusRun {
+        site: "b".into(),
+        attempts: 3,
+        outcome: Err(Error::Timeout {
+            after: Duration::from_secs(1),
+            started: false,
+        }),
+    };
+    StatusReport {
+        sites: vec![read, failed],
+        warnings: Vec::new(),
+    }
+}
+
+#[test]
+fn a_failed_site_becomes_one_undetermined_line_per_requested_slug() {
+    let report = lines_report();
+    let shown =
+        |plugins: &PluginSelection| -> Vec<(String, Option<String>, Verdict, Option<Code>)> {
+            report
+                .lines(plugins)
+                .iter()
+                .map(|(site, line)| {
+                    let fields = line.fields(true);
+                    let plugin = fields.plugin.map(str::to_string);
+                    (site.to_string(), plugin, line.verdict(), line.code())
+                })
+                .collect()
+        };
+    let read = [
+        (
+            "a",
+            Some("gone"),
+            Verdict::NotMet,
+            Some(Code::ExpectationNotMet),
+        ),
+        ("a", Some("p"), Verdict::Met, None),
+        ("a", None, Verdict::Undetermined, Some(Code::Undetermined)),
+    ];
+    let expected = |failed: &[Option<&str>]| {
+        let failed = failed
+            .iter()
+            .map(|plugin| ("b", *plugin, Verdict::Undetermined, Some(Code::Timeout)));
+        read.into_iter()
+            .chain(failed)
+            .map(|(site, plugin, verdict, code)| {
+                (site.to_string(), plugin.map(str::to_string), verdict, code)
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        shown(&named(&["gone", "p"])),
+        expected(&[Some("gone"), Some("p")])
+    );
+    assert_eq!(
+        shown(&PluginSelection::Project("backwpup".into())),
+        expected(&[None])
+    );
+    assert_eq!(
+        shown(&PluginSelection::All {
+            exclude: Vec::new()
+        }),
+        expected(&[None])
+    );
+}
+
+#[test]
+fn line_fields_show_the_site_text_and_a_met_check_only_under_an_assertion() {
+    let report = lines_report();
+    let plugins = named(&["gone", "p"]);
+    let lines = report.lines(&plugins);
+    let absent = lines[0].1.fields(false);
+    assert_eq!(absent.status, Some("absent"));
+    assert_eq!(absent.check, Some(Verdict::NotMet));
+    assert_eq!(absent.message.as_deref(), Some("not installed"));
+    let met = |assertion| lines[1].1.fields(assertion);
+    assert_eq!(
+        met(true),
+        LineFields {
+            plugin: Some("p"),
+            status: Some("active"),
+            version: Some("1.0"),
+            variant: Some("pro-?"),
+            variant_known: Some(false),
+            file: Some("p/p.php"),
+            check: Some(Verdict::Met),
+            code: None,
+            message: None,
+        }
+    );
+    assert_eq!(met(false).check, None, "a plain query only tells");
+    let unselected = lines[2].1.fields(false);
+    assert_eq!(
+        (unselected.plugin, unselected.status, unselected.file),
+        (None, Some("weird"), Some("odd/odd.php"))
+    );
+    assert_eq!(unselected.check, Some(Verdict::Undetermined));
+    assert!(
+        unselected
+            .message
+            .is_some_and(|m| m.contains("does not know"))
+    );
+    let failed = lines[3].1.fields(false);
+    assert_eq!((failed.status, failed.version), (None, None));
+    assert_eq!(failed.check, Some(Verdict::Undetermined));
+    assert_eq!(failed.code, Some(Code::Timeout));
+    assert!(failed.message.is_some());
+}
+
 #[test]
 fn queries_are_checked_before_any_site_is_reached() {
     let hints = hints();

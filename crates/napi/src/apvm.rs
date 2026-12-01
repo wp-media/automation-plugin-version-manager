@@ -20,7 +20,7 @@
 use std::sync::Arc;
 
 use napi::Env;
-use napi::bindgen_prelude::PromiseRaw;
+use napi::bindgen_prelude::{PromiseRaw, Unknown};
 use napi::threadsafe_function::ThreadsafeFunction;
 use napi_derive::napi;
 
@@ -30,6 +30,7 @@ use crate::config::{ApvmConfig, resolve_config};
 use crate::error::core_error_to_napi;
 use crate::progress::JsProgressReporter;
 use crate::single_copy::ensure_single_copy;
+use crate::sites::SiteManager;
 use crate::teardown;
 use crate::types::{BuildOptions, JsBuildEvent, JsBuildOutput, JsReleaseSelector, WarmOptions};
 
@@ -256,6 +257,27 @@ impl Apvm {
     #[napi]
     pub fn cache(&self) -> ApvmCache {
         ApvmCache::new(apvm_core::CacheMaintenance::new(self.inner.cache_dir()))
+    }
+
+    /// A `SiteManager` for the inventory's sites that knows this instance's
+    /// projects (their plugins' families and variants). Same options as
+    /// `SiteManager.create()`.
+    ///
+    /// # Throws
+    ///
+    /// As `SiteManager.create()`; `GenericFailure` when a project declares
+    /// inconsistent plugin hints.
+    ///
+    /// # TypeScript
+    ///
+    /// ```typescript
+    /// const sites = apvm.sites({ logDir: '/var/log/apvm' });
+    /// const report = await sites.listPlugins({ groups: ['qa'] }, { project: 'backwpup' });
+    /// ```
+    #[napi(ts_args_type = "options?: JsSiteManagerOptions | undefined | null")]
+    pub fn sites(&self, env: &Env, options: Option<Unknown<'_>>) -> napi::Result<SiteManager> {
+        let hints = self.inner.plugin_hints().map_err(core_error_to_napi)?;
+        SiteManager::build(env, options, hints, "apvm.sites()")
     }
 
     /// Whether builds on this instance use the artifact cache right now:
