@@ -20,6 +20,10 @@
 #   version           the version `cli version` prints (default 2.12.0)
 #   plugins           one `SLUG STATUS` line per plugin (file SLUG/SLUG.php, version 1.0);
 #                     the plugin commands below read and change it
+#   network-only      one SLUG per line: the plugins whose header says `Network: true`
+#   subsites          one `ID SLUG…` line per other site of a multisite network (facts.json
+#                     `"multisite":true`; ID ≥ 2, URL http://lab.test/s<ID>/) with the slugs it
+#                     activated on its own; the main site (1) has the `active` ones
 #   boot-fails        `option get siteurl` fails as WordPress's fatal handler does
 #   log               every call's arguments are appended here, one `arg: …` line
 #                     each, then `user: …` (`--user`'s value, or `none`), `allow-root: …`,
@@ -32,12 +36,19 @@
 #                     WordPress installation." (exit 1); `not-installed`: "The site you
 #                     have requested is not installed." (exit 1); a `--user` that matches
 #                     no ID or login: "Invalid user ID, email or login: '<v>'" (exit 1);
-#                     else facts.json plus `wp_user` (`--user` is the current user)
+#                     else facts.json plus `wp_user` (`--user` is the current user); the
+#                     PLUGIN_HEADERS snippet (code with `is_network_only_plugin(`): one
+#                     `{file_hex, network}` row per `plugins` line; the SUBSITE_ACTIVATIONS
+#                     snippet (code with `$wpdb->blogs`): `Error: not a multisite` (exit 1) on
+#                     a single site, else site 1 and `subsites`, `current` the site `--url`
+#                     names (else 1)
 #   plugin list …     plugins.json and a newline when it exists, else the `plugins` lines
 #                     as `--format=json` rows, else `[]` (the arguments are only logged)
 #   plugin get S      `{"name":"S","requires_plugins":""}`; not installed: exit 1
 #   plugin activate|deactivate|uninstall [--skip-delete]|delete S [--network]
-#                     changes `plugins`; not installed: exit 1
+#                     changes `plugins`; not installed: exit 1; `deactivate` with the `--url`
+#                     of a `subsites` site changes only that site's line (not active there:
+#                     WP-CLI's "isn't active" warning, exit 0)
 #   plugin install ZIP [--force]
 #                     adds `SLUG inactive` to `plugins` and writes ROOT's
 #                     wp-content/plugins/SLUG/SLUG.php (SLUG: the folder of the zip's first
@@ -49,24 +60,65 @@
 #
 # As uid 0 without --allow-root it refuses to run, as WP-CLI does. POSIX sh only;
 # never edited by tests.
+#
+# Simplified on purpose (what apvm's hermetic tests do not need): every plugin is
+# SLUG/SLUG.php at version 1.0 requiring nothing; no plugin code or uninstall routine
+# runs; files are written only by `plugin install`, never removed. On a multisite the
+# main site's own activations are exactly its `active` lines (`active-network` ones are
+# not also in its own list), `--network` simply sets `active-network` (WP-CLI also drops
+# the site's own entry, so the outcome matches), a network-only plugin activated without
+# `--network` stays `active` (WP-CLI would network-activate it; apvm always passes the
+# flag), and only `deactivate` acts on a subsite's `--url` (any other command, or an
+# unknown site's URL, acts on the main site; WordPress would route an unknown path there
+# too).
 set -u
 
 PATH=/usr/bin:/bin
-root="" allow_root=0 user=""
+root="" allow_root=0 user="" url=""
 while [ $# -gt 0 ]; do
 	case $1 in
 	--skip-packages | --exec=*) shift ;;
 	--allow-root) allow_root=1; shift ;;
 	--path=*) root=${1#--path=}; shift ;;
-	--url=*) shift ;;
+	--url=*) url=${1#--url=}; shift ;;
 	--user=*) user=${1#--user=}; shift ;;
 	*) break ;;
 	esac
 done
 # WP-CLI reads global parameters anywhere, after the command too.
 for arg in "$@"; do
-	case $arg in --user=*) user=${arg#--user=} ;; esac
+	case $arg in
+	--user=*) user=${arg#--user=} ;;
+	--url=*) url=${arg#--url=} ;;
+	esac
 done
+# The other site `--url` names (`http://lab.test/s<ID>/` listed in `subsites`), else empty.
+subsite=""
+case $url in
+http://lab.test/s*/)
+	id=${url#http://lab.test/s}
+	id=${id%/}
+	case $id in
+	'' | *[!0-9]*) ;;
+	*) awk -v id="$id" '$1 == id { found = 1 } END { exit !found }' \
+		"$root/.fake-wp/subsites" 2>/dev/null && subsite=$id ;;
+	esac
+	;;
+esac
+
+# hex TEXT — TEXT's bytes in lowercase hexadecimal, as the multisite snippets print files.
+hex() {
+	printf '%s' "$1" | od -An -tx1 | tr -d ' \n'
+}
+
+# hex_files SLUG… — each SLUG/SLUG.php as a quoted hex JSON string, comma-separated.
+hex_files() {
+	sep=''
+	for slug in "$@"; do
+		printf '%s"%s"' "$sep" "$(hex "$slug/$slug.php")"
+		sep=','
+	done
+}
 
 state="$root/.fake-wp"
 if [ -d "$state" ]; then
@@ -114,6 +166,43 @@ eval\ *)
 		echo "Error: Invalid user ID, email or login: '$user'" >&2
 		exit 1
 	fi
+	# The snippets are told by their text (`$wpdb` is not an expansion here).
+	# shellcheck disable=SC2016
+	case ${2:-} in
+	*'is_network_only_plugin('*)
+		printf '['
+		sep=''
+		while read -r slug status; do
+			[ -n "$slug" ] || continue
+			network=false
+			grep -qx "$slug" "$state/network-only" 2>/dev/null && network=true
+			printf '%s{"file_hex":"%s","network":%s}' "$sep" "$(hex "$slug/$slug.php")" "$network"
+			sep=','
+		done <"$state/plugins"
+		printf ']'
+		exit 0
+		;;
+	*'$wpdb->blogs'*)
+		if ! grep -q '"multisite":true' "$state/facts.json"; then
+			echo "Error: not a multisite" >&2
+			exit 1
+		fi
+		# shellcheck disable=SC2046 # one word per slug
+		main=$(hex_files $(awk '$2 == "active" { print $1 }' "$state/plugins" 2>/dev/null))
+		printf '{"current":%s,"sites":[{"id":1,"url":"http://lab.test/","active_hex":[%s]}' \
+			"${subsite:-1}" "$main"
+		if [ -f "$state/subsites" ]; then
+			while read -r id slugs; do
+				[ -n "$id" ] || continue
+				# shellcheck disable=SC2086 # one word per slug
+				printf ',{"id":%s,"url":"http://lab.test/s%s/","active_hex":[%s]}' \
+					"$id" "$id" "$(hex_files $slugs)"
+			done <"$state/subsites"
+		fi
+		printf ']}'
+		exit 0
+		;;
+	esac
 	pick=$(printf '%s\n' "$users" | awk '$3 == 1 { print; exit }')
 	# `ID LOGIN ELIGIBLE` lines → the JSON fields; no line → no user.
 	cur=$(printf '%s\n' "$current" | awk 'NF == 3 { printf "\"current\":%s,\"current_login\":\"%s\",\"current_eligible\":%s", $1, $2, ($3 == 1 ? "true" : "false"); found = 1 }
@@ -154,6 +243,17 @@ plugin\ get | plugin\ activate | plugin\ deactivate | plugin\ uninstall | plugin
 		--skip-delete) skip_delete=1 ;;
 		esac
 	done
+	if [ "$verb" = deactivate ] && [ -n "$subsite" ]; then
+		if ! awk -v id="$subsite" -v s="$slug" '$1 == id { for (i = 2; i <= NF; i++) if ($i == s) found = 1 } END { exit !found }' "$state/subsites"; then
+			echo "Success: Plugin already deactivated."
+			echo "Warning: Plugin '$slug' isn't active." >&2
+			exit 0
+		fi
+		awk -v id="$subsite" -v s="$slug" '$1 == id { line = $1; for (i = 2; i <= NF; i++) if ($i != s) line = line " " $i; print line; next } { print }' \
+			"$state/subsites" >"$state/subsites.new" && mv "$state/subsites.new" "$state/subsites"
+		echo "Success: Deactivated 1 of 1 plugins."
+		exit 0
+	fi
 	case $verb in
 	get) printf '{"name":"%s","requires_plugins":""}\n' "$slug"; exit 0 ;;
 	activate) new=active; [ "$network" = 1 ] && new=active-network ;;

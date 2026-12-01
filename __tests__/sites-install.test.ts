@@ -260,6 +260,28 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
     expect(readdirSync(tmp)).toStrictEqual([]);
   }, installTest(5));
 
+  it('activate with network: true widens a site activation on replace and on reinstall', async () => {
+    const shop = { sites: ['shop'] };
+    for (const ifInstalled of [JsIfInstalled.Replace, JsIfInstalled.Reinstall]) {
+      // The main site of a network, alpha active on it alone, no other site.
+      const { name, manager } = await fresh('alpha active\n', { multisite: true });
+      await writeFile(lab.path(`${name}/.fake-wp/network-only`), '');
+      await writeFile(lab.path(`${name}/.fake-wp/subsites`), '');
+      const zips = [await pluginZip('alpha')];
+      const options = { zips, ifInstalled, activate: true, network: true, healthCheck: false };
+      const result = asResult(await manager.install(shop, options));
+      expect(result.ok).toBe(true);
+      const item = result.sites[0].items[0];
+      expect(item.outcome).toBe('done');
+      // Activated on request, network-wide (not kept or restored on this site).
+      expect(changes(name).at(-1)).toMatch(/^plugin activate alpha .*--network/);
+      expect(lab.wpPlugins(name)).toBe('alpha active-network\n');
+    }
+    // Two installs, the reinstall with the multisite reads (the network
+    // before the plan and again before its uninstall): measured 107 s in
+    // all under load, so a third call's worth of margin.
+  }, installTest(3));
+
   it('DISALLOW_FILE_MODS blocks an install (file_mods_disallowed) unless allowFileMods', async () => {
     const { name, tmp, manager } = await fresh('', { disallow_file_mods: true });
     const zips = [await pluginZip('beta')];

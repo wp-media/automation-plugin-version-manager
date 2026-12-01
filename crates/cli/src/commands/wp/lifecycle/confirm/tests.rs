@@ -96,6 +96,12 @@ fn every_reason_has_words_and_a_json_kind() {
     let all = [
         (Reason::Switch, "switch", "switches an active sibling off"),
         (
+            Reason::NetworkSwitch,
+            "network_switch",
+            "switches a sibling off beyond this site (network-wide on every site, or on other \
+             sites of the network)",
+        ),
+        (
             Reason::Uninstall,
             "uninstall",
             "removes plugin data and files",
@@ -144,6 +150,71 @@ fn the_gate_matrix() {
             "{needed} {dry_run} {yes}"
         );
     }
+}
+
+#[test]
+fn a_switch_beyond_this_site_asks_as_a_network_switch() {
+    use apvm_sites::ops::model::{Action, Cause, SubsiteRef};
+    use apvm_sites::wp::{ActivationScope, DeactivateMode};
+    let switch = |scope| Action::Deactivate {
+        slug: slug("backwpup"),
+        scope,
+        mode: DeactivateMode::Load,
+        cause: Cause::Switch,
+    };
+    let on_site_2 = |cause| Action::DeactivateSubsite {
+        slug: slug("backwpup"),
+        subsite: SubsiteRef {
+            id: std::num::NonZeroU64::MIN.saturating_add(1),
+            url: "http://n.test/s2/".into(),
+        },
+        cause,
+    };
+    assert_eq!(
+        Reason::of(&switch(ActivationScope::Site)),
+        Some(Reason::Switch)
+    );
+    assert_eq!(
+        Reason::of(&switch(ActivationScope::Network)),
+        Some(Reason::NetworkSwitch)
+    );
+    assert_eq!(
+        Reason::of(&on_site_2(Cause::Switch)),
+        Some(Reason::NetworkSwitch)
+    );
+    // A removal's deactivation on another site asks for the removal only.
+    assert_eq!(Reason::of(&on_site_2(Cause::Requested)), None);
+    // Pro activated on a multisite where free is network-active: free is
+    // switched off on every site.
+    let mut multi = site("m", &backwpup("inactive"));
+    multi.facts.multisite = true;
+    multi.plugins = list(&[
+        ("backwpup/backwpup.php", "active-network", "5.0"),
+        ("backwpup-pro/backwpup.php", "inactive", "5.0"),
+    ]);
+    // Its reads: neither is network-only; no site activated free alone.
+    let hex = |file: &str| -> String { file.bytes().map(|b| format!("{b:02x}")).collect() };
+    /// A successful read printing `json`.
+    fn output(json: &str) -> apvm_sites::wp::CommandOutput<'_> {
+        apvm_sites::wp::CommandOutput::new(0, json.as_bytes(), b"")
+    }
+    let headers = format!(
+        r#"[{{"file_hex":"{}","network":false}},{{"file_hex":"{}","network":false}}]"#,
+        hex("backwpup/backwpup.php"),
+        hex("backwpup-pro/backwpup.php")
+    );
+    let network = r#"{"current":1,"sites":[{"id":1,"url":"http://m.test/","active_hex":[]}]}"#;
+    let parsed = apvm_sites::wp::parse::plugin_headers(&output(&headers)).expect("headers");
+    multi.headers = Some(parsed.value);
+    let parsed = apvm_sites::wp::parse::subsite_activations(&output(network)).expect("read");
+    multi.subsites = Some(parsed.value);
+    let confirmation = asks(activate(&["backwpup-pro"]), &[multi]).expect("asks");
+    assert_eq!(confirmation.reasons, [Reason::NetworkSwitch]);
+    assert!(
+        confirmation
+            .question()
+            .contains("network-wide on every site")
+    );
 }
 
 #[test]

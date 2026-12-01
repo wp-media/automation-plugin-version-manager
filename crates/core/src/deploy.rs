@@ -29,7 +29,8 @@ use std::fmt;
 use std::path::Path;
 
 use apvm_sites::ops::model::{
-    Activation, IfInstalled, OperationRequest, PackageSource, PlanOptions, PlanWarning, SitePlan,
+    Action, Activation, Cause, IfInstalled, OperationRequest, PackageSource, PlanOptions,
+    PlanWarning, SitePlan,
 };
 use apvm_sites::ops::plan::{BatchPlan, Bound, Unbound};
 use apvm_sites::ops::report::Report;
@@ -190,8 +191,10 @@ fn reasons_text(reasons: &[BindConfirmation]) -> String {
 /// a front end that confirmed before `bind` asks again).
 ///
 /// Binding changes no step but a network-only package's activation on a
-/// multisite (sites' `refresh_sources`), so this is the only reason it can
-/// add: switches, removals and replacements are all known before.
+/// multisite (sites' `refresh_sources`): a restore widened to the network,
+/// and the switches of conflicting siblings on other sites a network
+/// activation needs. Removals, replacements and other switches are all
+/// known before.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 pub enum BindConfirmation {
@@ -203,6 +206,14 @@ pub enum BindConfirmation {
         /// The plugin.
         slug: Slug,
     },
+    /// A sibling is switched off beyond the site (network-wide, or on
+    /// other sites of its network): the CLI's `network_switch`.
+    NetworkSwitch {
+        /// The site.
+        site: String,
+        /// The sibling.
+        sibling: Slug,
+    },
 }
 
 impl BindConfirmation {
@@ -211,6 +222,7 @@ impl BindConfirmation {
     pub fn kind(&self) -> &'static str {
         match self {
             Self::NetworkRestore { .. } => "network_restore",
+            Self::NetworkSwitch { .. } => "network_switch",
         }
     }
 }
@@ -221,6 +233,12 @@ impl fmt::Display for BindConfirmation {
             Self::NetworkRestore { site, slug } => write!(
                 f,
                 "site '{}' re-activates '{slug}' network-wide",
+                printable(site)
+            ),
+            Self::NetworkSwitch { site, sibling } => write!(
+                f,
+                "site '{}' switches '{sibling}' off beyond itself (network-wide, or on other \
+                 sites of the network)",
                 printable(site)
             ),
         }
@@ -253,17 +271,19 @@ impl ConfirmedReasons {
     }
 }
 
-/// The bind-sensitive reasons among `sites`' plan warnings.
+/// The bind-sensitive reasons among `sites`' plan warnings and steps.
 ///
 /// # Arguments
 ///
 /// * `sites` - A plan's sites
 fn site_reasons(sites: &[SitePlan]) -> BTreeSet<BindConfirmation> {
-    reasons(
+    let mut found = reasons(
         sites
             .iter()
             .map(|site| (site.site.as_str(), site.warnings.as_slice())),
-    )
+    );
+    found.extend(sites.iter().flat_map(network_switches));
+    found
 }
 
 /// The bind-sensitive reasons among sites' warnings.
@@ -286,6 +306,33 @@ fn reasons<'a>(
         }
     }
     found
+}
+
+/// The switches of `site`'s plan that reach beyond the site
+/// ([`BindConfirmation::NetworkSwitch`]): a network-wide one, or one on
+/// another site of the network.
+///
+/// # Arguments
+///
+/// * `site` - A site's plan
+fn network_switches(site: &SitePlan) -> impl Iterator<Item = BindConfirmation> + '_ {
+    site.steps.iter().filter_map(|step| match &step.action {
+        Action::Deactivate {
+            slug,
+            cause: Cause::Switch,
+            scope: apvm_sites::wp::ActivationScope::Network,
+            ..
+        }
+        | Action::DeactivateSubsite {
+            slug,
+            cause: Cause::Switch,
+            ..
+        } => Some(BindConfirmation::NetworkSwitch {
+            site: site.site.clone(),
+            sibling: slug.clone(),
+        }),
+        _ => None,
+    })
 }
 
 /// The reasons in `after` and not in `before`, in order.
@@ -329,8 +376,7 @@ fn check_added(added: Vec<BindConfirmation>, allowed: bool) -> Result<()> {
 /// * `plan` - The plan as confirmed
 /// * `bind` - Binds it ([`BuiltPackages::bind`])
 /// * `reasons_of` - A plan's bind-sensitive reasons ([`site_reasons`];
-///   tests pass their own: the multisite gate keeps the planner from
-///   making a plan with one until P10.2)
+///   tests pass their own to pin when it is read)
 /// * `allowed` - Whether new reasons are allowed
 ///
 /// # Errors
