@@ -350,6 +350,7 @@ try {
 - **Targets:** `{ sites?, groups?, servers?, allSites? }`; at least one, every id known to the inventory.
 - **Resolve vs reject:** a promise resolves with a report whenever work ran: each site in inventory order, `ok`, `attempts`, and on failure `error: { code, message }` with the snake_case codes of the CLI's `--json` (`ssh_unreachable`, `not_wordpress`, …). Reads (`listPlugins`, `status`, `is*`) retry a connection failure twice (after 1 s and 3 s). Reports carry `warnings` (the selection's, and a run log that could not be written) and `log` (its path, or `null`). Text from the sites is their own: escape it before printing it to a terminal.
 - **Events:** `onEvent(err, event)` receives `{ type, … }`: `run_started` (`sites`), `site_started`, `site_step` (`step`), `site_retrying` (`code`, `attempt`, `attempts`, `delayMs`), `command` (`command`: `{ command, exit, exitCode, stdout, stderr, …Truncated, elapsedMs }`), `site_warning` (`message`), `site_finished` (`ok`, `code`, `message`), `run_finished` (`done`, `failed`). Best-effort: what the callback throws is ignored.
+- **Host keys:** Node never trusts a new SSH host key: first contact with an unknown server fails that site with `ssh_host_key_unknown`. Trust it once from the CLI (`apvm site test <id> --trust-new-host-key`), or pre-seed the server's known_hosts file (`ssh.knownHostsFile`, else ssh's own).
 - **Processes:** every `ssh` a call starts is killed when its worker exits or the process calls `process.exit()`.
 
 **Error codes** (promises reject; `create()` and `sites()` throw):
