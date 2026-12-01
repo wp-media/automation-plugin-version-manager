@@ -915,9 +915,16 @@ fn start_text(shell: &Installed, text: &str) -> (std::process::Child, std::proce
     (child, stdin)
 }
 
-/// How long after its trigger the guard's group must be empty: the grace
-/// between `SIGTERM` and `SIGKILL`, plus slack for a loaded machine.
-const GUARD_DONE: Duration = Duration::from_secs(super::guard::KILL_GRACE_SECS + 5);
+/// How long a process the guard ends (a watcher, its child, the command,
+/// the group after `SIGKILL`) may take to disappear. Not a speed claim:
+/// whatever a broken guard leaves lives at least 300 s (`sleep 300`, the
+/// deadline's `sleep 305`, or a `cat` on the still-open stdin), so any
+/// bound well under that tells "ended" from "left behind"; 60 s is far
+/// past the grace ([`super::guard::KILL_GRACE_SECS`]) and absorbs a
+/// loaded machine running every shell at once. A pass returns at once.
+const GUARD_DONE: Duration = Duration::from_secs(60);
+const _: () = assert!(GUARD_DONE.as_secs() > super::guard::KILL_GRACE_SECS);
+const _: () = assert!(GUARD_DONE.as_secs() < 300);
 
 /// Run `check` once per installed POSIX shell, side by side (each waits
 /// seconds for a guard).
@@ -983,9 +990,10 @@ fn fail_with_group(pgid: i32, problem: &str) -> ! {
 
 /// Run `script` under `shell` and check that it exits 0 within
 /// [`SCRIPT_DONE`] and leaves its process group empty while stdin is still
-/// open. The stop kills the watchers' children synchronously, so the 3 s
-/// bound only absorbs scheduling on a loaded machine. A failure lists the
-/// group's processes and kills them, never hangs.
+/// open. The stop kills the watchers' children synchronously; the
+/// watchers then exit on their own, within [`GUARD_DONE`] (which only a
+/// leftover reaches). A failure lists the group's processes and kills
+/// them, never hangs.
 ///
 /// # Arguments
 ///
@@ -1005,7 +1013,7 @@ fn assert_leaves_nothing(shell: &Installed, script: &str, label: &str) {
     };
     assert_eq!(status.code(), Some(0), "{}: {label}", shell.label);
     // The watchers stop with the script, stdin still open.
-    if !poll(Duration::from_secs(3), || !group_alive(pgid)) {
+    if !poll(GUARD_DONE, || !group_alive(pgid)) {
         let problem = format!("{}: {label}: the guard outlived the script", shell.label);
         fail_with_group(pgid, &problem);
     }
@@ -1065,15 +1073,16 @@ fn the_stop_kills_a_child_when_the_other_pid_is_empty() {
 
 /// The [`guard`] alone, the first watcher to reach `wait` held before it
 /// until the epilogue's stop ran: deterministically, a child killed before
-/// its watcher waits for it. `wait` is a function that blocks on opening
-/// `gate` (a FIFO) once per script (a `mkdir` lock), then calls the
-/// builtin. The open is retried: the stop's `SIGCHLD` interrupts it in
-/// bash 3.2 (`EINTR`), and `true` (not the special `:`) keeps a failed
-/// redirection from ending the shell.
+/// its watcher waits for it. `wait` is a function that, once per script
+/// (a `mkdir` lock), polls for `gate`, a file the script creates after the
+/// stop, then calls the builtin. A file, not a FIFO: a FIFO open retried
+/// after the stop's `SIGCHLD` interrupted it (`EINTR`: bash 3.2, dash)
+/// could come after the script's one writer had come and gone, and then
+/// block forever (seen with dash under load).
 ///
 /// # Arguments
 ///
-/// * `gate` - A FIFO the script opens for writing after the stop
+/// * `gate` - A path that does not exist yet; the script creates it
 /// * `lock` - A path that does not exist yet
 fn guard_with_late_wait(gate: &Path, lock: &Path) -> String {
     let gate = quote(text(gate)).unwrap();
@@ -1082,7 +1091,7 @@ fn guard_with_late_wait(gate: &Path, lock: &Path) -> String {
     // zsh's `command` runs only external programs; `builtin` is not POSIX
     // (dash has none), but it parses there and only zsh runs it.
     format!(
-        "{{ wait() {{ if mkdir {lock} 2>/dev/null; then until true <{gate}; do :; done; fi\n\
+        "{{ wait() {{ if mkdir {lock} 2>/dev/null; then until [ -e {gate} ]; do sleep 0.05; done; fi\n\
          if [ -n \"$ZSH_VERSION\" ]; then builtin wait \"$@\"; else command wait \"$@\"; fi; }}\n\
          {start}\n\
          {stop}; : >{gate}; exit 0\n}}\n",
@@ -1095,8 +1104,6 @@ fn a_watcher_stopped_before_its_wait_still_exits() {
     each_shell_at_once(|shell| {
         let dir = safe_tempdir();
         let gate = dir.path().join("gate");
-        let made = Command::new("mkfifo").arg(&gate).status().unwrap();
-        assert!(made.success(), "mkfifo: {made:?}");
         let script = guard_with_late_wait(&gate, &dir.path().join("lock"));
         assert_leaves_nothing(shell, &script, "late wait");
     });
@@ -1114,7 +1121,7 @@ fn the_guard_ends_the_command_when_stdin_closes() {
         let status = child.wait().unwrap();
         assert!(terminated(status), "{}: {status:?}", shell.label);
         assert!(
-            poll(Duration::from_secs(3), || !alive(command)),
+            poll(GUARD_DONE, || !alive(command)),
             "{}: the command outlived the closed channel",
             shell.label
         );
@@ -1147,7 +1154,7 @@ fn the_guard_ends_the_command_at_its_deadline() {
             shell.label
         );
         assert!(
-            poll(Duration::from_secs(3), || !alive(command)),
+            poll(GUARD_DONE, || !alive(command)),
             "{}: the command outlived the deadline",
             shell.label
         );
