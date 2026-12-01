@@ -1946,13 +1946,10 @@ Tracks: **lib** = `apvm-sites`/core, **cli**, **napi**.
 
 ### P9 — WP-CLI passthrough
 
-#### P9.1 — lib: classifier + `run_wp`
-- **Goal:** §6.12 in the library.
-- **Changes:** `wp/classify.rs`, `ops/run.rs`, `SiteManager::run_wp`.
-- **Tests:** classification tables (read-only paths at depth 1–3, `--dry-run` cases incl. `search-replace --dry-run --log/--export` → may-write, every global parameter outside the allowed overrides refused incl. `--exec`/`--require` in any position and `--exec=…` forms, refused commands, `@alias`, two-phase violators); every `wp run` takes the lock; single-target exit codes (WP-CLI's, 254, 255 = not run); hermetic run with arguments holding quotes, backslashes, newlines and `$()` arriving verbatim; a read-only command also acquires and releases the lock, waits for a busy one and then fails with `site_locked`; the lock is released on every exit path; timeouts; per-site results.
-- **WordPress user (rev 19):** `--user=<ID>` from the probe unless the arguments carry `--user=…` (never both) or `wp_user` is `false`; none resolved → runs without, with a warning. Tests for each case.
-- **Audit notes (rev 14):** `WpCli::arg` already enforces §6.12's global-parameter rule (`allowlist::wp_cli_arg`); the classifier adds the command rules. Treat `post edit`, `config edit` and `--edit` as refused or `may-write` (they run `$EDITOR`, which apvm now unsets). `help` is safe (`PAGER=cat`).
-- **Depends:** P6.4 · **Parallel:** P7.x, P8.x
+#### P9.1 — lib: classifier + `run_wp` ✅ (implemented 2026-11-30)
+- **Done:** `wp::classify` (pure, `&[S: AsRef<str>]` → `ReadOnly | MayWrite | Refused(Refusal)`; arguments first via `allowlist::wp_cli_arg`, then the command path = WP-CLI's positionals, prefix-matched against `READ_ONLY`; `search-replace` read-only only when its last `dry-run` is the bare flag and no `--export`/`--log`); `wp::classify::sets_user`; `ops::run` (`WpRun` classified on `new`, `allow_writes`, `with_timeout` 1–86400 s, `label`; `RunReport`/`SiteRunReport`/`RunOutput`/`RunWarning`, `NOT_RUN` = 255); `SiteManager::run_wp(targets, WpRun, reporter)`. Tests: classifier tables, fake-site runs, hermetic lab (verbatim args, user, exit), E2E `run_e2e.rs` (CI step added).
+- **Decisions:** refused also `db connect` (alias of `db cli`, verified on the harness) and every editor: `post edit`, `config edit`, `--edit[=…]` (`vi` without a terminal); options-only arguments (`--info`) are may-write, no arguments refused. A lost or timed-out may-write command leaves the lock (in flight); a read-only one releases it. A may-write request without `allow_writes` is `invalid_input` (no `ConfirmationRequired` code in the library).
+- **For P9.2/P9.3:** confirm (CLI) or reject `ConfirmationRequired` (Node) on `WpRun::classification().needs_confirmation()` before `run_wp`; a refused `WpRun::new` is `invalid_input` (`args[<i>]` or `args`). Output per site: `result` (`RunOutput {exit_code, stdout, stdout_truncated, stderr, stderr_truncated, elapsed}` or `SiteError`), `wp_user` (the `--user=<ID>` apvm added), `warnings` (`no_wp_user` → `wp_user_missing`, lock warnings as in P6.4); `RunReport::exit_code()` gives §5.5's code. **Known limit:** no same-install check (P6.4's `check_installs`): aliases sharing a lock path serialize, aliases with different `remote_tmp_dir`s could run at once.
 
 #### P9.2 — cli: `apvm wp run`
 - **Goal:** the command.
