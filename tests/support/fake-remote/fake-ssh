@@ -5,7 +5,10 @@
 #
 # It takes the argv apvm's SSH transport builds and runs the remote command on
 # this machine, through `sh -c`, the way sshd runs it through the login shell:
-# stdin, stdout and stderr pass through, and the exit status is the command's.
+# in a new session (its own process group: a script's guard signals its whole
+# group, which must not reach the test runner), stdin, stdout and stderr pass
+# through, and the exit status is the command's. The session comes from
+# util-linux `setsid`, else python3 (macOS has no `setsid`).
 #
 #   fake-ssh -F CONFIG [-l USER] [-p PORT] [-J HOPS] -- HOST COMMAND
 #   fake-ssh -F CONFIG -N [-l USER] [-p PORT] [-J HOPS] -- HOST
@@ -313,11 +316,19 @@ fi
 remote_path=$d_path
 fail_class=$d_fail
 
-# run_remote — runs the remote command, with PATH=DIR only under `path DIR` (set here,
-# not earlier, so the fake itself keeps its own tools).
+# The program that starts the remote command in a new session, resolved before PATH
+# may change: `setsid` keeps the pid (the fake is never a group leader).
+if session=$(command -v setsid); then
+	set -- "$session"
+else
+	set -- "$(command -v python3)" -I -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])'
+fi
+
+# run_remote — runs the remote command in a new session, with PATH=DIR only under
+# `path DIR` (set here, not earlier, so the fake itself keeps its own tools).
 run_remote() {
 	[ -n "$remote_path" ] && PATH=$remote_path && export PATH
-	sh -c "$command"
+	"$@" sh -c "$command"
 }
 
 case $fail_class in
@@ -341,7 +352,7 @@ refused) say "ssh: connect to host $host port ${port:-22}: Connection refused"; 
 dns) say "ssh: Could not resolve hostname $host: Name or service not known"; exit 255 ;;
 timeout) say "ssh: connect to host $host port ${port:-22}: Connection timed out"; exit 255 ;;
 lost)
-	run_remote
+	run_remote "$@"
 	say "Connection to $host closed by remote host."
 	exit 255
 	;;
@@ -394,4 +405,4 @@ if [ "$o_control_path" != none ]; then
 	[ "$d_master" = hang ] && sleep 3600
 fi
 [ -n "$remote_path" ] && PATH=$remote_path && export PATH
-exec sh -c "$command"
+exec "$@" sh -c "$command"

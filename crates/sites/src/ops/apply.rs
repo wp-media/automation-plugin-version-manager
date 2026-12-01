@@ -17,8 +17,9 @@
 //!    reset leaves the state it found, so the re-read cannot confirm it:
 //!    a complaint is `failed`, a lost one `unknown`; a lost or timed-out
 //!    command is re-read too (`done` / `unknown`, never `failed`) and may
-//!    still be running on the site (ssh does not stop the remote shell),
-//!    so **no later step of the site runs** (their items stop,
+//!    still be running on the site (the remote guard ends it only once
+//!    the channel closes, or at the deadline on a dead connection), so
+//!    **no later step of the site runs** (their items stop,
 //!    `outcome_unknown`; plan §6.1 item 7), and so is one whose start was
 //!    not seen (no nonce line, a timeout before it); only a command the
 //!    session refused ([`not_sent`]) ran nothing: its item stops.

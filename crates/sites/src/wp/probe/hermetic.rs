@@ -19,10 +19,10 @@ use crate::inventory::{Defaults, Inventory, RunAs, Server, Site, SshSettings, Wp
 use crate::remote::{HostKeyPolicy, SshOptions, SshTransport};
 
 /// The real tools the remote side may run.
-const TOOLS: [&str; 13] = [
-    "sh", "id", "stat", "readlink", "printenv", "env", "test", "df",
+const TOOLS: [&str; 14] = [
+    "sh", "id", "stat", "readlink", "printenv", "env", "test", "df", "cat", "sleep",
     // The ownership step (plan §6.8).
-    "find", "sed", "chgrp", "chmod", "cat",
+    "find", "sed", "chgrp", "chmod",
 ];
 /// A system user present on macOS and Linux (uid 1 on both).
 const OTHER_USER: &str = "daemon";
