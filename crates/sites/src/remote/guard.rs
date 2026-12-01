@@ -44,10 +44,11 @@
 //! unguarded rather than killed at once.
 //!
 //! Only POSIX `sh` features (`trap`, `wait`, `kill 0`, `$!`, `exec 3<&0`,
-//! command substitution), `cat` and `sleep`; verified with dash, bash 5.2 and 3.2 as `sh`, zsh,
-//! ksh and busybox ash, behind bash, dash, zsh, fish and tcsh login
-//! shells, `sudo -n` (`use_pty` set, no terminal), `runuser`, and a
-//! multiplexed connection. Uploads carry no guard: stdin is their payload,
+//! command substitution), `cat` and `sleep`; verified (500 runs each, no
+//! process left) with dash, bash 5.2 and 3.2 (also as `sh`), zsh, ksh93,
+//! mksh, yash and busybox ash, and on the harness behind bash, dash, zsh,
+//! fish and tcsh login shells, `sudo -n` (`use_pty` set, no terminal),
+//! `runuser`, and a multiplexed connection. Uploads carry no guard: stdin is their payload,
 //! and their `tee` ends at the EOF a closed channel gives.
 
 use std::time::Duration;
@@ -59,8 +60,10 @@ pub(crate) const DEADLINE_MARGIN_SECS: u64 = 5;
 /// Seconds between a watcher's `SIGTERM` and its `SIGKILL`.
 pub(crate) const KILL_GRACE_SECS: u64 = 5;
 /// The epilogue part that stops both watchers once the commands ended: it
-/// kills their children, whose pids [`start`] stored.
-pub(crate) const STOP: &str = r#"kill -KILL "$apvm_w" "$apvm_t" 2>/dev/null"#;
+/// kills their children, whose pids [`start`] stored. Unquoted on purpose:
+/// each is digits or empty, and an empty quoted operand makes dash's and
+/// ksh93's `kill` signal neither pid (verified).
+pub(crate) const STOP: &str = "kill -KILL $apvm_w $apvm_t 2>/dev/null";
 
 /// When the server ends a script on its own: whole seconds after the
 /// script started.
@@ -100,10 +103,11 @@ fn end_group() -> String {
 /// A watcher running `child` (`cat <&3` or `sleep <secs>`), as a command
 /// substitution that prints the child's pid.
 ///
-/// The watcher is backgrounded inside the substitution, so the script
-/// goes on once the watcher printed the pid and moved its stdout to
-/// `/dev/null` (a substitution ends at the EOF of its output, in every
-/// shell, verified). The child moves its own stdout off the substitution
+/// The watcher is a brace group backgrounded inside the substitution, so
+/// the script goes on once the watcher printed the pid and moved its
+/// stdout to `/dev/null` (a substitution ends at the EOF of its output).
+/// Not a `( … ) &` subshell: yash forks once more for it and that extra
+/// process keeps the substitution open, which blocked the script (verified). The child moves its own stdout off the substitution
 /// with a bare `exec >/dev/null` and then `exec`s the command: `$!` is the
 /// command's own pid, and no shell keeps a saved copy of the substitution
 /// (`cat >/dev/null &` would let a shell running the command in-process,
@@ -118,7 +122,7 @@ fn end_group() -> String {
 fn watcher(child: &str) -> String {
     let end = end_group();
     format!(
-        "$( ({{ exec >/dev/null; exec {child}; }} & echo \"$!\"; exec >/dev/null; wait \"$!\" && {end}) \
+        "$( {{ {{ exec >/dev/null; exec {child}; }} & echo \"$!\"; exec >/dev/null; wait \"$!\" && {end}; }} \
          </dev/null 2>/dev/null & )"
     )
 }
@@ -181,12 +185,12 @@ mod tests {
     fn the_watchers_golden() {
         assert_eq!(
             start(RemoteDeadline::for_timeout(Duration::from_secs(300))),
-            "exec 3<&0; apvm_w=$( ({ exec >/dev/null; exec cat <&3; } & echo \"$!\"; exec >/dev/null; wait \"$!\" && \
-             { trap '' TERM; kill -TERM 0; sleep 5; kill -KILL 0; }) </dev/null 2>/dev/null & )\n\
-             apvm_t=$( ({ exec >/dev/null; exec sleep 305; } & echo \"$!\"; exec >/dev/null; wait \"$!\" && \
-             { trap '' TERM; kill -TERM 0; sleep 5; kill -KILL 0; }) </dev/null 2>/dev/null & )"
+            "exec 3<&0; apvm_w=$( { { exec >/dev/null; exec cat <&3; } & echo \"$!\"; exec >/dev/null; wait \"$!\" && \
+             { trap '' TERM; kill -TERM 0; sleep 5; kill -KILL 0; }; } </dev/null 2>/dev/null & )\n\
+             apvm_t=$( { { exec >/dev/null; exec sleep 305; } & echo \"$!\"; exec >/dev/null; wait \"$!\" && \
+             { trap '' TERM; kill -TERM 0; sleep 5; kill -KILL 0; }; } </dev/null 2>/dev/null & )"
         );
-        assert_eq!(STOP, "kill -KILL \"$apvm_w\" \"$apvm_t\" 2>/dev/null");
+        assert_eq!(STOP, "kill -KILL $apvm_w $apvm_t 2>/dev/null");
     }
 
     #[test]
