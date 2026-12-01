@@ -122,6 +122,17 @@ impl<'t> Session<'t> {
         &self.probe.identity.identity
     }
 
+    /// Where the server is: for the crate's typed scripts that are not
+    /// WP-CLI commands (the ownership step, plan §6.8).
+    pub(crate) fn transport(&self) -> &'t dyn Transport {
+        self.transport
+    }
+
+    /// Each command's timeout.
+    pub(crate) fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
     /// Run `command` on the site as its identity.
     ///
     /// # Arguments
