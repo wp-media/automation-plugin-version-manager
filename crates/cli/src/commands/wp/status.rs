@@ -216,6 +216,11 @@ impl StatusArgs {
 }
 
 impl IsInstalledArgs {
+    /// `--quiet`: nothing is printed.
+    pub fn is_quiet(&self) -> bool {
+        self.output.quiet
+    }
+
     /// Run `apvm wp is-installed` on the real terminal.
     ///
     /// # Arguments
@@ -242,6 +247,11 @@ impl IsInstalledArgs {
 }
 
 impl IsActiveArgs {
+    /// `--quiet`: nothing is printed.
+    pub fn is_quiet(&self) -> bool {
+        self.output.quiet
+    }
+
     /// Run `apvm wp is-active` on the real terminal.
     ///
     /// # Arguments

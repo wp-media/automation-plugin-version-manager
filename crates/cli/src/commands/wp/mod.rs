@@ -48,6 +48,16 @@ enum WpAction {
 }
 
 impl WpArgs {
+    /// Whether the command prints nothing at all (`is-installed` or
+    /// `is-active` with `--quiet`), so not even the update notice.
+    pub fn is_quiet(&self) -> bool {
+        match &self.action {
+            WpAction::IsInstalled(args) => args.is_quiet(),
+            WpAction::IsActive(args) => args.is_quiet(),
+            WpAction::List(_) | WpAction::Status(_) => false,
+        }
+    }
+
     /// Run the command on the real terminal.
     ///
     /// # Arguments
