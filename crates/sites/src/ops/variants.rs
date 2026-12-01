@@ -11,13 +11,23 @@
 //! 3. states what the family's own guards will do ([`shared_data_note`],
 //!    [`variant_replaced`]).
 //!
+//! It also tells which variant an installed plugin is (plan §6.9
+//! "Detection on a site", P5.2): [`marker_statements`] are the `grep -F -q`
+//! checks of a plugin's markers, run as the site's identity;
+//! [`site_variant`] reads their answers as the package inspection reads a
+//! zip's ([`detect_variant`]), and [`unknown_label`] is how an undetermined
+//! one is shown (`pro-?`).
+//!
 //! The knowledge comes from [`PluginHints`]; nothing here names a plugin.
 //! Pure: no I/O.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::model::{PackageSource, PlanNote, PlanWarning, SiteVariant, VariantConflict};
-use crate::hints::{FamilyTraits, PluginHints, ProjectHints};
+use crate::hints::{FamilyTraits, PluginHint, PluginHints, ProjectHints};
+use crate::package::VariantDetection;
+use crate::package::rules::detect_variant;
+use crate::remote::{Identity, Statement, Word};
 use crate::wp::Slug;
 
 /// A family: an apvm project with several slugs and declared traits.
@@ -271,6 +281,173 @@ pub(crate) fn variant_replaced(
     })
 }
 
+/// A marker check's status when the needle is in the file.
+pub(crate) const MARKER_FOUND: i32 = 0;
+/// A marker check's status when the file holds no needle (grep's 1,
+/// remapped: `sudo -n` also exits 1 when it refuses).
+pub(crate) const MARKER_ABSENT: i32 = 3;
+
+/// The marker check (plan §6.9): a constant `sh` script whose data are
+/// positional parameters (`$1` the needle, `$2` the file), like the
+/// probe's walk. It answers [`MARKER_FOUND`], [`MARKER_ABSENT`], or 2
+/// with a message:
+///
+/// - A path that exists but is not a regular file (a FIFO, a device, a
+///   link to `/dev/zero`) is refused before `grep` opens it, so it can
+///   never block the site until its timeout (audit F1). GNU grep's
+///   `-D skip` would do this too, but busybox grep has no `-D`. A swap
+///   between the test and `grep` needs the site's own files to change
+///   mid-check; it costs at most that site's timeout.
+/// - grep's "no match" (1) becomes [`MARKER_ABSENT`], so a refused `sudo`
+///   (1), a missing `sh` or `grep` (126, 127) or an unreadable file (2)
+///   is never read as "absent" (audit F2). A missing file is 2 as well:
+///   hints keep a slug's markers in one file, so its absence means the
+///   plugin is not a layout apvm knows, and the variant is unknown.
+const MARKER_CHECK: &str = r#"'if [ -e "$2" ] && [ ! -f "$2" ]; then
+  echo "not a regular file" >&2
+  exit 2
+fi
+grep -F -q -- "$1" "$2"
+case $? in
+  0) exit 0 ;;
+  1) exit 3 ;;
+  *) exit 2 ;;
+esac'"#;
+
+/// The marker checks of `slug`, a folder plugin in `plugins_dir`: for each
+/// of its hint's variants with a marker, the variant's index and
+/// `env -u BASH_ENV -u ENV -u CDPATH sh -c '<MARKER_CHECK>' sh '<needle>'
+/// '<plugins_dir>/<slug>/<marker path>'`, run as `identity` (plan §6.9;
+/// the variables that would make `sh` read code are removed, as for the
+/// walk). Read the status with [`marker_answer`]: only [`MARKER_FOUND`]
+/// and [`MARKER_ABSENT`] are answers; anything else (an unreadable file, a
+/// refused `sudo`) means the variant cannot be told.
+///
+/// # Arguments
+///
+/// * `identity` - Who reads the plugin's files (the site's identity)
+/// * `plugins_dir` - The plugins directory's physical path (the probe's)
+/// * `slug` - The plugin's folder
+/// * `hint` - Its hint
+pub(crate) fn marker_statements(
+    identity: &Identity,
+    plugins_dir: &str,
+    slug: &Slug,
+    hint: &PluginHint,
+) -> Vec<(usize, Statement)> {
+    let dir = plugins_dir.trim_end_matches('/');
+    hint.variants
+        .iter()
+        .enumerate()
+        .filter_map(|(index, variant)| {
+            let marker = variant.marker.as_ref()?;
+            let file = format!("{dir}/{slug}/{}", marker.path);
+            let mut args: Vec<Word> = ["-u", "BASH_ENV", "-u", "ENV", "-u", "CDPATH", "sh", "-c"]
+                .into_iter()
+                .map(Word::lit)
+                .collect();
+            args.extend([
+                Word::lit(MARKER_CHECK),
+                Word::lit("sh"),
+                Word::checked(&marker.needle),
+                Word::checked(&file),
+            ]);
+            Some((index, Statement::as_identity(identity, "env", args)))
+        })
+        .collect()
+}
+
+/// What one marker check answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MarkerAnswer {
+    /// The needle is in the file.
+    Found,
+    /// The file holds no needle.
+    Absent,
+    /// The check could not tell (an unreadable or irregular file, a
+    /// refused `sudo`, a missing program): the variant must not be named.
+    Unreadable,
+}
+
+/// The answer of a marker check that exited `status` ([`MARKER_CHECK`]).
+///
+/// # Arguments
+///
+/// * `status` - The check's exit status
+pub(crate) fn marker_answer(status: i32) -> MarkerAnswer {
+    match status {
+        MARKER_FOUND => MarkerAnswer::Found,
+        MARKER_ABSENT => MarkerAnswer::Absent,
+        _ => MarkerAnswer::Unreadable,
+    }
+}
+
+/// The variant an installed plugin is, from the variants whose marker was
+/// found (the package inspection's rule, [`detect_variant`]): none when
+/// its hint declares no variants; a single unmarked variant by its slug;
+/// otherwise the one variant whose marker matched, or
+/// [`SiteVariant::Unknown`] when none or several did.
+///
+/// # Arguments
+///
+/// * `hint` - The plugin's hint
+/// * `matched` - Indexes (in `hint.variants`) of the markers found
+///
+/// # Returns
+///
+/// The variant, and the names of the variants whose markers all matched
+/// when there were several (worth a warning).
+pub(crate) fn site_variant(
+    hint: &PluginHint,
+    matched: &BTreeSet<usize>,
+) -> (Option<SiteVariant>, Option<Vec<String>>) {
+    let (detection, warning) = detect_variant(Some(hint), matched);
+    let ambiguous = warning.and_then(|warning| match warning {
+        crate::package::PackageWarning::AmbiguousVariant { variants } => Some(variants),
+        _ => None,
+    });
+    let variant = match detection {
+        VariantDetection::Detected(name) => Some(SiteVariant::Known(name)),
+        VariantDetection::Undetermined => Some(SiteVariant::Unknown),
+        _ => None,
+    };
+    (variant, ambiguous)
+}
+
+/// Whether telling `hint`'s variant apart needs its markers read on the
+/// site (some variant has one).
+///
+/// # Arguments
+///
+/// * `hint` - The plugin's hint
+pub(crate) fn has_markers(hint: &PluginHint) -> bool {
+    hint.variants.iter().any(|variant| variant.marker.is_some())
+}
+
+/// How an undetermined variant of `hint`'s slug is shown: the variant
+/// names' common prefix up to its last `-`, then `?` (`pro-de`, `pro-en`
+/// → `pro-?`; names without such a prefix → `?`). A variant name is an id,
+/// which never holds `?`, so a label ending in `?` is never a name.
+///
+/// # Arguments
+///
+/// * `hint` - The plugin's hint
+pub(crate) fn unknown_label(hint: &PluginHint) -> String {
+    let mut names = hint.variants.iter().map(|variant| variant.name.as_str());
+    let first = names.next().unwrap_or_default();
+    let common = names.fold(first, |prefix, name| {
+        let shared: usize = prefix
+            .chars()
+            .zip(name.chars())
+            .take_while(|(a, b)| a == b)
+            .map(|(c, _)| c.len_utf8())
+            .sum();
+        &prefix[..shared]
+    });
+    let stem = common.rfind('-').map_or("", |end| &common[..=end]);
+    format!("{stem}?")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -479,5 +656,200 @@ mod tests {
         );
         assert_eq!(variant_replaced(None, None, Some("pro-de"), None), None);
         assert_eq!(variant_replaced(Some(&de), None, None, None), None);
+    }
+
+    /// The pro slug's hint: pro-de and pro-en, told apart by `License.php`.
+    fn pro() -> PluginHint {
+        let marked = |name: &str, needle: &str| VariantHint {
+            name: name.into(),
+            marker: Some(VariantMarker {
+                path: "inc/License.php".into(),
+                needle: needle.into(),
+            }),
+        };
+        PluginHint {
+            slug: "pro".into(),
+            variants: vec![marked("pro-de", "x.de/"), marked("pro-en", "it's\\x")],
+        }
+    }
+
+    /// A hint of `names`, without markers.
+    fn unmarked(names: &[&str]) -> PluginHint {
+        PluginHint {
+            slug: "p".into(),
+            variants: names
+                .iter()
+                .map(|name| VariantHint {
+                    name: (*name).into(),
+                    marker: None,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn markers_are_fixed_string_greps_as_the_identity() {
+        let identity = Identity::sudo("www-data", Some("web")).unwrap();
+        let statements = marker_statements(&identity, "/srv/a b/plugins/", &slug("pro"), &pro());
+        let rendered: Vec<(usize, String)> = statements
+            .iter()
+            .map(|(index, statement)| (*index, statement.render()))
+            .collect();
+        let check = |needle: &str| {
+            format!(
+                "sudo -n -u 'www-data' -g 'web' -- env -u BASH_ENV -u ENV -u CDPATH sh -c \
+                 {MARKER_CHECK} sh {needle} '/srv/a b/plugins/pro/inc/License.php'"
+            )
+        };
+        assert_eq!(
+            rendered,
+            [(0, check("'x.de/'")), (1, check(r"'it'\''s\x'"))]
+        );
+        // The script: a fixed-string, option-safe grep that never opens a
+        // path that is not a regular file, and a "no match" no refused
+        // sudo can fake.
+        for part in [
+            r#"[ -e "$2" ] && [ ! -f "$2" ]"#,
+            r#"grep -F -q -- "$1" "$2""#,
+            "0) exit 0 ;;",
+            "1) exit 3 ;;",
+            "*) exit 2 ;;",
+        ] {
+            assert!(MARKER_CHECK.contains(part), "{part}");
+        }
+        assert!(!MARKER_CHECK[1..MARKER_CHECK.len() - 1].contains('\''));
+        assert!(
+            marker_statements(&Identity::Login, "/p", &slug("p"), &unmarked(&["free"])).is_empty()
+        );
+        assert!(has_markers(&pro()));
+        assert!(!has_markers(&unmarked(&["free"])));
+    }
+
+    #[test]
+    fn only_found_and_absent_are_marker_answers() {
+        assert_eq!(marker_answer(MARKER_FOUND), MarkerAnswer::Found);
+        assert_eq!(marker_answer(MARKER_ABSENT), MarkerAnswer::Absent);
+        // grep's own "no match", a refused sudo, an unreadable file, a
+        // missing program: never an answer.
+        for status in [1, 2, 126, 127, 255] {
+            assert_eq!(marker_answer(status), MarkerAnswer::Unreadable, "{status}");
+        }
+    }
+
+    /// Run [`MARKER_CHECK`] through this machine's `sh` and `grep` for
+    /// `needle` in `file`, failing when it takes over 10 s (a check that
+    /// blocks on a FIFO). The check runs in its own process group, killed
+    /// whole on timeout, and holds none of the test's own descriptors, so
+    /// a blocked `grep` can never outlive the test and hang the run.
+    ///
+    /// # Returns
+    ///
+    /// Its exit status and stderr.
+    #[cfg(unix)]
+    fn run_check(needle: &str, file: &std::path::Path) -> (i32, String) {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+        let script = MARKER_CHECK.trim_matches('\'');
+        let mut child = Command::new("sh")
+            .args(["-c", script, "sh", needle])
+            .arg(file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() > deadline {
+                // The group's id is the child's pid (`process_group(0)`).
+                let group = format!("-{}", child.id());
+                let killed = Command::new("kill").args(["-KILL", "--", &group]).status();
+                child.wait().unwrap();
+                panic!(
+                    "the check blocked on {} (group killed: {killed:?})",
+                    file.display()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let mut stderr = String::new();
+        std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr).unwrap();
+        (status.code().unwrap(), stderr)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_check_answers_at_once_for_fifos_devices_and_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        std::fs::write(path("License.php"), "<?php $u = 'https://x.de/';\n").unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(path("fifo"))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        std::os::unix::fs::symlink("/dev/zero", path("zero")).unwrap();
+        std::os::unix::fs::symlink(path("nowhere"), path("dangling")).unwrap();
+        std::fs::create_dir(path("dir")).unwrap();
+        assert_eq!(
+            run_check("https://x.de/", &path("License.php")).0,
+            MARKER_FOUND
+        );
+        assert_eq!(run_check("-x.com", &path("License.php")).0, MARKER_ABSENT);
+        for irregular in ["fifo", "zero", "dir"] {
+            assert_eq!(
+                run_check("x", &path(irregular)),
+                (2, "not a regular file\n".to_string()),
+                "{irregular}"
+            );
+        }
+        for missing in ["missing", "dangling"] {
+            let (status, stderr) = run_check("x", &path(missing));
+            assert_eq!(status, 2, "{missing}: {stderr}");
+            assert!(!stderr.is_empty(), "{missing}: grep says why");
+        }
+    }
+
+    #[test]
+    fn a_site_variant_is_read_as_a_zips() {
+        let set = |items: &[usize]| items.iter().copied().collect::<BTreeSet<usize>>();
+        let known = |name: &str| Some(SiteVariant::Known(name.into()));
+        assert_eq!(site_variant(&pro(), &set(&[1])), (known("pro-en"), None));
+        assert_eq!(site_variant(&pro(), &set(&[0])), (known("pro-de"), None));
+        assert_eq!(
+            site_variant(&pro(), &set(&[])),
+            (Some(SiteVariant::Unknown), None)
+        );
+        assert_eq!(
+            site_variant(&pro(), &set(&[0, 1])),
+            (
+                Some(SiteVariant::Unknown),
+                Some(vec!["pro-de".to_string(), "pro-en".to_string()])
+            )
+        );
+        assert_eq!(
+            site_variant(&unmarked(&["free"]), &set(&[])),
+            (known("free"), None)
+        );
+        assert_eq!(site_variant(&unmarked(&[]), &set(&[])), (None, None));
+    }
+
+    #[test]
+    fn unknown_variants_are_labelled_by_their_common_stem() {
+        assert_eq!(unknown_label(&pro()), "pro-?");
+        assert_eq!(unknown_label(&unmarked(&["de", "en"])), "?");
+        assert_eq!(
+            unknown_label(&unmarked(&["pro-x-de", "pro-x-en"])),
+            "pro-x-?"
+        );
+        assert_eq!(unknown_label(&unmarked(&["pro-de", "pro-dx"])), "pro-?");
+        assert_eq!(unknown_label(&unmarked(&["only"])), "?");
+        assert_eq!(unknown_label(&unmarked(&["a-b"])), "a-?");
+        assert_eq!(unknown_label(&unmarked(&[])), "?");
     }
 }

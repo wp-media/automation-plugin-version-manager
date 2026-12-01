@@ -1,0 +1,277 @@
+//! Command events (plan §6.4 Events): every remote command apvm sends to a
+//! site while planning or applying is reported as a
+//! [`SiteEvent::Command`]: the probe's scripts, the reads (`plugin list`,
+//! `REGULAR_PLUGINS`, `Requires Plugins`), the mutations and the boot
+//! check, a command whose transport failed included (its exit says how).
+//! [`SiteCommands`] runs them through a [`Session`] and reports each.
+
+use std::time::Duration;
+
+use crate::error::{Error, Result};
+use crate::inventory::ResolvedSite;
+use crate::ops::runner::{Retries, retrying};
+use crate::progress::{CommandEvent, SiteEvent, SiteReporter};
+use crate::remote::{BoxFuture, Execution, Exit, Request, Transport};
+use crate::session::{CommandRun, Read, Session, SitePlugins, SiteTarget, TargetOp};
+use crate::wp::{Slug, WpCommand, probe};
+
+/// The label of the probe's scripts (several per probe, plan §6.2).
+pub(crate) const PROBE: &str = "probe";
+
+/// The label of the boot check (plan §6.4 `Boots`).
+pub(crate) const BOOT_CHECK: &str = "wp option get siteurl";
+
+/// The label of `op` on `slug`, for events and messages
+/// (`wp plugin activate akismet`, `wp plugin uninstall akismet
+/// --skip-delete`).
+///
+/// # Arguments
+///
+/// * `op` - The operation
+/// * `slug` - The plugin
+pub(crate) fn target_label(op: TargetOp, slug: &Slug) -> String {
+    let (command, suffix) = match op {
+        TargetOp::RequiresPlugins => ("plugin get", ""),
+        TargetOp::Activate(_) => ("plugin activate", ""),
+        TargetOp::Deactivate(..) => ("plugin deactivate", ""),
+        TargetOp::Uninstall => ("plugin uninstall", ""),
+        TargetOp::Reset => ("plugin uninstall", " --skip-delete"),
+        TargetOp::Delete => ("plugin delete", ""),
+    };
+    format!("wp {command} {slug}{suffix}")
+}
+
+/// The label of a plugin read.
+///
+/// # Arguments
+///
+/// * `read` - Which read
+pub(crate) fn read_label(read: Read) -> &'static str {
+    match read {
+        Read::List => "wp plugin list",
+        Read::Regular => "wp eval REGULAR_PLUGINS",
+    }
+}
+
+/// Runs commands on one site and reports each as a
+/// [`SiteEvent::Command`].
+pub(crate) struct SiteCommands<'r> {
+    /// Receives the events.
+    reporter: &'r dyn SiteReporter,
+    /// The site id.
+    site: String,
+}
+
+impl<'r> SiteCommands<'r> {
+    /// Commands on `site`, reported to `reporter`.
+    ///
+    /// # Arguments
+    ///
+    /// * `reporter` - Receives the events
+    /// * `site` - The site id
+    pub(crate) fn new(reporter: &'r dyn SiteReporter, site: impl Into<String>) -> Self {
+        Self {
+            reporter,
+            site: site.into(),
+        }
+    }
+
+    /// Probe `site` (each probe script reported as [`PROBE`]) and open a
+    /// session with it, as [`Session::open`] does.
+    ///
+    /// # Arguments
+    ///
+    /// * `transport` - Where the site's server is
+    /// * `site` - The site
+    ///
+    /// # Errors
+    ///
+    /// The probe's errors.
+    pub(crate) async fn open<'t>(
+        &self,
+        transport: &'t dyn Transport,
+        site: &ResolvedSite,
+    ) -> Result<Session<'t>> {
+        let recorder = Recorder {
+            inner: transport,
+            commands: self,
+        };
+        let probed = probe::probe(&recorder, site).await?;
+        Ok(Session::new(transport, probed, probe::site_timeout(site)))
+    }
+
+    /// `work` (a read), tried again as `retries` says, each retry reported
+    /// ([`retrying`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `retries` - When it is tried again ([`Retries::READS`])
+    /// * `work` - One attempt
+    ///
+    /// # Errors
+    ///
+    /// The last attempt's.
+    pub(crate) async fn retrying<T, W, F>(&self, retries: Retries, work: W) -> Result<T>
+    where
+        W: FnMut() -> F,
+        F: Future<Output = Result<T>>,
+    {
+        retrying(retries, self.reporter, &self.site, work).await.1
+    }
+
+    /// Read the site's plugins.
+    ///
+    /// # Arguments
+    ///
+    /// * `session` - The site's session
+    /// * `read` - Which read
+    ///
+    /// # Errors
+    ///
+    /// [`Session::read_plugins`]'s errors, and the parser's.
+    pub(crate) async fn read(&self, session: &Session<'_>, read: Read) -> Result<SitePlugins> {
+        let label = read_label(read);
+        let (run, plugins) = self.reported(label, session.read_plugins(read).await)?;
+        self.ran(label, &run);
+        plugins
+    }
+
+    /// Run `op` on `target`.
+    ///
+    /// # Arguments
+    ///
+    /// * `session` - The site's session
+    /// * `target` - The plugin, resolved in one of the session's lists
+    /// * `op` - What to run
+    ///
+    /// # Errors
+    ///
+    /// [`Session::run_on`]'s errors.
+    pub(crate) async fn run_on(
+        &self,
+        session: &Session<'_>,
+        target: &SiteTarget<'_>,
+        op: TargetOp,
+    ) -> Result<CommandRun> {
+        let label = target_label(op, target.slug());
+        let run = self.reported(&label, session.run_on(target, op).await)?;
+        self.ran(&label, &run);
+        Ok(run)
+    }
+
+    /// Run the boot check.
+    ///
+    /// # Arguments
+    ///
+    /// * `session` - The site's session
+    ///
+    /// # Errors
+    ///
+    /// [`Session::run`]'s errors.
+    pub(crate) async fn boot_check(&self, session: &Session<'_>) -> Result<CommandRun> {
+        let run = self.reported(BOOT_CHECK, session.run(&WpCommand::boot_check()).await)?;
+        self.ran(BOOT_CHECK, &run);
+        Ok(run)
+    }
+
+    /// `result`, its error reported first when the call had started.
+    ///
+    /// # Arguments
+    ///
+    /// * `label` - What ran
+    /// * `result` - The call's result
+    fn reported<T>(&self, label: &str, result: Result<T>) -> Result<T> {
+        if let Err(error) = &result {
+            self.failed(label, error);
+        }
+        result
+    }
+
+    /// Report a command that ran to its end.
+    ///
+    /// # Arguments
+    ///
+    /// * `label` - What ran
+    /// * `run` - The run
+    fn ran(&self, label: &str, run: &CommandRun) {
+        let output = run.output();
+        let event = CommandEvent::new(
+            label,
+            Exit::Status(run.exit_code()),
+            output.stdout(),
+            output.stderr(),
+            run.elapsed(),
+        )
+        .with_stdout_truncated(output.stdout_truncated());
+        self.emit(event);
+    }
+
+    /// Report a command whose call started but did not end with a status
+    /// (an ssh failure, a timeout, a kill, a script the server did not
+    /// run): its exit, and the failure as its stderr (the transport's own
+    /// output is in the error). Nothing is reported for an error of a call
+    /// that never started ([`Error::exit`] is `None`).
+    ///
+    /// # Arguments
+    ///
+    /// * `label` - What ran
+    /// * `error` - Why it failed
+    fn failed(&self, label: &str, error: &Error) {
+        if let Some(exit) = error.exit() {
+            let message = error.to_string();
+            let event = CommandEvent::new(label, exit, b"", message.as_bytes(), Duration::ZERO);
+            self.emit(event);
+        }
+    }
+
+    /// Report a raw call (a probe script), whatever its exit.
+    ///
+    /// # Arguments
+    ///
+    /// * `label` - What ran
+    /// * `execution` - The call's result
+    fn executed(&self, label: &str, execution: &Execution) {
+        let event = CommandEvent::new(
+            label,
+            execution.exit(),
+            execution.stdout().bytes(),
+            execution.stderr().bytes(),
+            execution.elapsed(),
+        )
+        .with_stdout_truncated(execution.stdout().is_truncated());
+        self.emit(event);
+    }
+
+    /// Send `command`'s event.
+    ///
+    /// # Arguments
+    ///
+    /// * `command` - The event's command
+    fn emit(&self, command: CommandEvent) {
+        self.reporter.report(&SiteEvent::Command {
+            site: self.site.clone(),
+            command,
+        });
+    }
+}
+
+/// A transport that reports each call it passes on (the probe's).
+struct Recorder<'a> {
+    /// The real transport.
+    inner: &'a dyn Transport,
+    /// Where the calls are reported.
+    commands: &'a SiteCommands<'a>,
+}
+
+impl Transport for Recorder<'_> {
+    fn execute<'b>(&'b self, request: &'b Request) -> BoxFuture<'b, Result<Execution>> {
+        Box::pin(async move {
+            let execution = self.inner.execute(request).await?;
+            self.commands.executed(PROBE, &execution);
+            Ok(execution)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -3,13 +3,15 @@
 apvm keeps the WordPress sites it can deploy to in a **site inventory**: SSH
 **servers**, the WordPress **sites** on them, and **groups** of sites, plus
 default SSH settings every server inherits. This release ships the server,
-site and group commands (`apvm server …`, `apvm site …`, `apvm group …`);
-the `wp` commands come later.
+site and group commands (`apvm server …`, `apvm site …`, `apvm group …`)
+and the first plugin command, `apvm wp list`; the other `wp` commands come
+later.
 
-Only the connection tests connect to your servers: `apvm server test`,
-`apvm site test`, and the test `server add` / `site add` run before saving
-(see [Connection tests](#connection-tests--server-test-site-test-and-add)).
-They are read-only. Every other inventory command reads or edits the file
+Only the connection tests and `apvm wp` connect to your servers: `apvm
+server test`, `apvm site test`, the test `server add` / `site add` run
+before saving (see
+[Connection tests](#connection-tests--server-test-site-test-and-add)), and
+[`apvm wp list`](#apvm-wp-list--plugins-on-sites). They are read-only. Every other inventory command reads or edits the file
 only. Removing a site, a server or a group changes nothing on the machine
 itself. Like every apvm command run on a
 terminal, it may check GitHub for a newer apvm in the background
@@ -599,4 +601,131 @@ apvm group list --json
 apvm group show qa
 apvm group remove qa -y
 apvm site list --group qa                     # the sites of a group, with their servers
+```
+
+## `apvm wp list` — plugins on sites
+
+```
+apvm wp list TARGETS [<SLUG>… | --project <NAME>] [--status <STATUS>] [--json] [-j <N>]
+TARGETS: -s|--site <ID>  -g|--group <ID>  --server <ID>  --all-sites   (at least one)
+```
+
+Read-only (no lock, no confirmation). Each site, `-j` at a time (default 4,
+1–32; at most 4 calls per server), over the connections the connection
+tests use (strict host keys: record a new key with `apvm site test
+--trust-new-host-key` first):
+
+1. the site probe (identity, WP-CLI, WordPress; § connection tests);
+2. `wp plugin list --format=json` as the identity, plugins and themes
+   skipped; PHP notices around it are skipped with a warning; output that
+   cannot be read with certainty fails the site (`wp_command_failed`),
+   never shows as an empty list;
+3. the variant markers of the shown plugins that have them: one script as
+   the identity running, per variant, `grep -F -q -- '<needle>'
+   '<plugins dir>/<slug>/<marker>'` inside a constant `sh -c` check that
+   first refuses a marker path that is not a regular file (a FIFO or device
+   never blocks the site) (BackWPup pro: `inc/Pro/License/License.php`,
+   `https://backwpup.de/` → `pro-de`, `https://backwpup.com/` → `pro-en`).
+   A check that cannot tell (the file missing, unreadable or not a regular
+   file, a refused `sudo`) never counts as "not found": the variant is
+   `pro-?` with a warning.
+
+A site whose connection fails (`ssh_unreachable`, `ssh_timeout`,
+`ssh_connection_lost`) is tried again after 1 s and 3 s; other failures
+are final. Each run writes `~/.apvm/logs/sites/<UTC time>-list.log`
+(`0600`, the newest 50 run logs kept): each site's steps, the commands with
+their exit and output (at most 4 KiB each, escaped), warnings and results.
+A log that cannot be written is a `warn` line; the list goes on.
+
+| Selection | Shown |
+|-----------|-------|
+| none | every plugin WP-CLI lists, in its order: regular, must-use, drop-ins |
+| `<SLUG>…` | the rows WP-CLI's own lookup takes for each slug (`hello` → `hello.php`), several when ambiguous, or the must-use plugin / drop-in that may hide it; slugs follow the slug rule (refused as `<SLUG>: '<value>' …`) |
+| `--project <NAME>` | every slug of an apvm project (`backwpup` → `backwpup`, `backwpup-pro`); unknown: `--project: unknown apvm project '<name>' (known: backwpup, imagify, wp-rocket)` |
+| `--status` | exactly that status: `active`, `active-network`, `inactive`, `must-use`, `dropin` |
+
+| Variant (NAME column, `--json` `variant`) | When |
+|---------|------|
+| `free` | `backwpup` (its only variant, no marker) |
+| `pro-de` / `pro-en` | `backwpup-pro` in its folder, exactly one marker found |
+| `pro-?` | neither or both markers found (both: also a warning); a check that could not tell (also a warning); a single-file `backwpup-pro.php`; a `backwpup-pro/` row apvm cannot single out (another headered file in the folder) |
+| — / `null` | any plugin without apvm variants |
+
+### Output
+
+```
+SITE    PLUGIN        STATUS    VERSION  NAME
+shop    akismet       inactive  5.7.2    Akismet Anti-spam: Spam Protection
+shop    backwpup-pro  active    5.7.7    BackWPup Pro (pro-en)
+blog    —             —         —        no matching plugins
+✗ ftp: ssh_unreachable: the server cannot be reached over SSH: ssh: connect to host … Connection refused
+  diagnose: apvm site test ftp
+2 of 3 sites listed; 1 failed. Log: /home/me/.apvm/logs/sites/2026-11-30T10-22-31Z-list.log
+```
+
+`diagnose:` names `apvm site test <site>` for failures it reproduces
+(`ssh_*`, `sudo_*`, and the probe's codes: `owner_is_root`,
+`plugins_dir_mismatch`, `wp_cli_missing`, `not_wordpress`,
+`wp_not_installed`, `plugins_dir_not_writable`, `probe_failed`,
+`wp_user_missing`, `wp_user_invalid`); for any other code (`timeout`,
+`wp_command_failed`, …), and for a `probe_failed` of the variant markers
+step (`site test` does not run it), it is `see the run log <path>` (no
+line without a log).
+
+Site text (names, titles, versions) is escaped (`\u{1b}`). Progress goes to
+stderr: a live block on a terminal, otherwise `site: started`, `site:
+probing`, `site: ssh_unreachable; trying again in 1 s (attempt 2 of 3)`,
+`site: ✓ done` lines. Warnings on stderr: target warnings (a group without
+sites, two sites on one WordPress), then `warn <site>: …` (`WP-CLI printed N
+other line(s) around the plugin list (first: …)`, `N plugin(s) have a file
+name that is not valid UTF-8 and are not shown`, `N plugin(s) with a file
+name that is not valid UTF-8 may be '<slug>'`, `the markers of several
+variants of '<slug>' match: pro-de, pro-en`, `cannot read the variant
+markers of '<slug>' (exit <N>: <first stderr line>); its variant is
+unknown`).
+
+### `--json`
+
+```json
+{
+  "schema": 1,
+  "ok": false,
+  "sites": [
+    {"site": "shop", "ok": true, "attempts": 1,
+     "plugins": [{"name": "backwpup-pro", "status": "active", "version": "5.7.7",
+                  "file": "backwpup-pro/backwpup.php", "title": "BackWPup Pro", "variant": "pro-en",
+                  "variant_known": true}],
+     "unnamed": 0, "warnings": []},
+    {"site": "ftp", "ok": false, "attempts": 3,
+     "error": {"code": "ssh_unreachable", "message": "the server cannot be reached over SSH: …"}}
+  ],
+  "warnings": [],
+  "log": "/home/me/.apvm/logs/sites/2026-11-30T10-22-31Z-list.log"
+}
+```
+
+Site text is unescaped here (JSON escapes it); `version`, `title` and
+`variant` may be `null`; `variant_known` is `false` for an undetermined
+variant (`pro-?`) and `null` when `variant` is; `log` is `null` when no
+log could be written.
+Refused input prints `{"schema": 1, "error": {"code", "message",
+"problems"}}` instead.
+
+### Errors and exit codes
+
+| Exit | When |
+|------|------|
+| 0 | every site listed |
+| 1 | any site could not be listed (`Error: site '<id>' could not be listed (<code>)`, or `N of M sites could not be listed`; the others are shown); unknown ids, groups or servers (`invalid targets:` + `--site: unknown site 'x'`); a refused slug or project; an unreadable inventory |
+| 2 | no target, `<SLUG>` with `--project`, an unknown `--status`, `-j` outside 1–32 |
+
+Codes per site are the connection tests' (`ssh_*`, `sudo_*`, `not_wordpress`,
+`probe_failed`, …) plus `wp_command_failed` (an unreadable plugin list) and
+`probe_failed` for marker checks whose output cannot be read.
+
+```sh
+apvm wp list -s shop
+apvm wp list -g qa backwpup-pro backwpup
+apvm wp list --all-sites --project backwpup --json
+apvm wp list --server eu-1 --status inactive -j 8
 ```
