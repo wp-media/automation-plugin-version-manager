@@ -2,7 +2,7 @@
 //! [`FakeSite`], a stateful fake WordPress behind the [`Transport`] seam
 //! (each answer framed by [`FakeTransport`]), with injected faults.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -16,7 +16,7 @@ use crate::ops::ownership::Rung;
 use crate::ops::plan::{BatchPlan, Bound, plan};
 
 mod multisite;
-use crate::progress::ClosureReporter;
+use crate::progress::{ClosureReporter, NullReporter};
 use crate::remote::fake::{FakeStep, FakeTransport, Reply};
 use crate::remote::{BoxFuture, Delivery, Execution, Exit, Request, Transport};
 use crate::wp::parse::{Notices, OutputDefect};
@@ -82,6 +82,22 @@ pub(crate) fn hints() -> PluginHints {
 /// * `rows` - The plugins
 /// * `regular` - Shape it as the `REGULAR_PLUGINS` read (with `file_hex`)
 pub(crate) fn list_json(rows: &[(String, String)], regular: bool) -> String {
+    list_json_with(rows, regular, &HashMap::new())
+}
+
+/// [`list_json`] with each plugin's version from `versions` (`1.0` when
+/// absent).
+///
+/// # Arguments
+///
+/// * `rows` - The plugins
+/// * `regular` - Shape it as the `REGULAR_PLUGINS` read
+/// * `versions` - Versions by slug
+pub(crate) fn list_json_with(
+    rows: &[(String, String)],
+    regular: bool,
+    versions: &HashMap<String, String>,
+) -> String {
     let rows: Vec<String> = rows
         .iter()
         // `REGULAR_PLUGINS` never lists must-use plugins.
@@ -99,8 +115,9 @@ pub(crate) fn list_json(rows: &[(String, String)], regular: bool) -> String {
             } else {
                 String::new()
             };
+            let version = versions.get(slug).map_or("1.0", String::as_str);
             format!(
-                r#"{{"name":"{slug}","status":"{status}","version":"1.0","file":"{file}","title":"T"{extra}}}"#
+                r#"{{"name":"{slug}","status":"{status}","version":"{version}","file":"{file}","title":"T"{extra}}}"#
             )
         })
         .collect();
@@ -238,6 +255,37 @@ pub(crate) struct FakeState {
     /// The slugs the main site (1) activated on its own as well: a
     /// network deactivation leaves them `active` there.
     pub(crate) main_own: Vec<String>,
+    /// Each plugin's version (`1.0` when absent).
+    pub(crate) versions: HashMap<String, String>,
+    /// The staging directory and the packages uploaded into it.
+    pub(crate) staging: FakeStaging,
+}
+
+/// A [`FakeSite`]'s staging (plan §6.6): what was uploaded, and its
+/// faults.
+#[derive(Default)]
+pub(crate) struct FakeStaging {
+    /// The uploaded zips by remote path: size, SHA-256, slug, version.
+    pub(crate) zips: HashMap<String, (u64, String, String, Option<String>)>,
+    /// Whether the directory exists.
+    pub(crate) exists: bool,
+    /// `mktemp` fails (exit 1).
+    pub(crate) create_fails: bool,
+    /// The free space `df` reports, in KiB (default plenty).
+    pub(crate) free_kib: Option<u64>,
+    /// Uploads (1-based) whose remote SHA-256 differs.
+    pub(crate) corrupt: Vec<u32>,
+    /// The connection is lost during the upload of this package (1-based).
+    pub(crate) upload_lost: Option<u32>,
+    /// The local zip of this upload (1-based) cannot be read
+    /// ([`Error::UploadSource`]).
+    pub(crate) unreadable: Option<u32>,
+    /// The removal fails (exit 1).
+    pub(crate) remove_fails: bool,
+    /// An install shows this version instead of the package's.
+    pub(crate) installs_version: Option<String>,
+    /// The version the running install sets, when it applies.
+    pending: Option<(String, Option<String>)>,
 }
 
 /// Text only the `SUBSITE_ACTIVATIONS` script has.
@@ -264,6 +312,9 @@ pub(crate) struct FakeLock {
     /// `read`).
     pub(crate) ops: Vec<String>,
 }
+
+/// The staging directory [`FakeSite`]'s `mktemp` prints.
+pub(crate) const STAGING_DIR: &str = "/tmp/apvm.Ab3dE6gH9k";
 
 /// Another holder's lock, as the lock script describes it.
 pub(crate) const OTHER_HOLDER: &str = "lock 33\n| token=0123456789abcdef0123456789abcdef\n| by=other@host\n| pid=7\n| operation=delete\n| started=2026-11-30T10:00:00Z\n";
@@ -340,6 +391,12 @@ impl FakeSite {
             return state.lock.answer(script);
         }
         state.scripts.push(script.to_string());
+        if let Some(reply) = staging_answer(&mut state, script) {
+            return reply;
+        }
+        if let Some(path) = word_after(script, "'plugin' 'install' '") {
+            return install(&mut state, &path, script);
+        }
         if let Some(kind) = own_kind(script) {
             state.ops.push(format!("own {kind}"));
             if let Some(reply) = state.own.pop_front() {
@@ -395,7 +452,7 @@ impl FakeSite {
                 })
                 .cloned()
                 .collect();
-            return Reply::ok(list_json(&shown, regular));
+            return Reply::ok(list_json_with(&shown, regular, &state.versions));
         }
         if script.contains("'option' 'get' 'siteurl'") {
             state.ops.push("boot".into());
@@ -625,6 +682,122 @@ fn mutate(state: &mut FakeState, verb: &str, slug: &str, script: &str) -> Reply 
     }
 }
 
+/// The reply to a staging script (create, space, verify, remove), if
+/// `script` is one.
+///
+/// # Arguments
+///
+/// * `state` - The site
+/// * `script` - The script text
+fn staging_answer(state: &mut FakeState, script: &str) -> Option<Reply> {
+    let staging = &mut state.staging;
+    if script.contains(" mktemp </dev/null") {
+        state.ops.push("stage create".into());
+        if staging.create_fails {
+            let failed = FakeStep::status(1, "", "mktemp: failed\n");
+            return Some(Reply::Steps(vec![FakeStep::ok(""), failed]));
+        }
+        staging.exists = true;
+        let made = FakeStep::ok(format!("{STAGING_DIR}\n"));
+        return Some(Reply::Steps(vec![FakeStep::ok(""), made]));
+    }
+    if script.contains(" df -Pk '") {
+        state.ops.push("stage space".into());
+        let free = staging.free_kib.unwrap_or(10_000_000);
+        let df = format!(
+            "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/x 90000000 1 {free} 1% /\n"
+        );
+        let count = script.matches(" df -Pk '").count();
+        return Some(Reply::Steps(vec![FakeStep::ok(df); count]));
+    }
+    if script.contains(" wc -c -- '") {
+        let path = word_after(script, " wc -c -- '")?;
+        state.ops.push("stage verify".into());
+        let (size, sha, ..) = staging.zips.get(&path)?.clone();
+        return Some(Reply::Steps(vec![
+            FakeStep::ok(format!("{size} {path}\n")),
+            FakeStep::ok(format!("{sha}  {path}\n")),
+        ]));
+    }
+    if script.contains(&format!(" rm -rf -- '{STAGING_DIR}'")) {
+        state.ops.push("stage remove".into());
+        if staging.remove_fails {
+            return Some(Reply::status(1, "", "rm: cannot remove: busy\n"));
+        }
+        staging.exists = false;
+        staging.zips.clear();
+        return Some(Reply::ok(""));
+    }
+    None
+}
+
+/// Record an upload into `state`'s staging directory from the local zip
+/// at `local`; the reply, or the error of a local zip that cannot be read.
+///
+/// # Arguments
+///
+/// * `state` - The site
+/// * `upload` - The upload script's text
+/// * `local` - The local zip
+fn upload(state: &mut FakeState, upload: &str, local: &std::path::Path) -> crate::Result<Reply> {
+    let Some(remote) = word_after(upload, "tee -- '") else {
+        return Ok(Reply::status(1, "", "tee: no path\n"));
+    };
+    let number: u32 = remote
+        .trim_end_matches(".zip")
+        .rsplit('-')
+        .next()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0);
+    state.ops.push(format!("stage upload {number}"));
+    if state.staging.unreadable == Some(number) {
+        return Err(crate::Error::UploadSource {
+            path: local.to_path_buf(),
+            source: std::io::Error::other("permission denied"),
+        });
+    }
+    if state.staging.upload_lost == Some(number) {
+        return Ok(Reply::status(255, "", LOST));
+    }
+    let package = crate::package::PluginPackage::inspect(local, &PluginHints::default()).unwrap();
+    let sha = if state.staging.corrupt.contains(&number) {
+        "0".repeat(64)
+    } else {
+        package.sha256().to_string()
+    };
+    let version = package.headers().version.clone();
+    let entry = (package.size(), sha, package.slug().to_string(), version);
+    state.staging.zips.insert(remote, entry);
+    Ok(Reply::ok(""))
+}
+
+/// Run `wp plugin install <path> [--force]` on `state`: the package's
+/// slug, with its fault if any (verb `install`).
+///
+/// # Arguments
+///
+/// * `state` - The site
+/// * `path` - The staged zip
+/// * `script` - The script
+fn install(state: &mut FakeState, path: &str, script: &str) -> Reply {
+    let Some((_, _, slug, version)) = state.staging.zips.get(path).cloned() else {
+        return Reply::status(1, "", "Error: no such file\n");
+    };
+    let installed = state
+        .plugins
+        .iter()
+        .any(|(s, st)| *s == slug && st != "must-use");
+    if installed && !script.contains("'--force'") {
+        state.ops.push(format!("install {slug}"));
+        return Reply::status(1, "", "Error: Destination folder already exists.\n");
+    }
+    let version = state.staging.installs_version.clone().or(version);
+    state.staging.pending = Some((slug.clone(), version));
+    let reply = mutate(state, "install", &slug, script);
+    state.staging.pending = None;
+    reply
+}
+
 /// The effect of `op` on `slug`.
 ///
 /// # Arguments
@@ -634,6 +807,21 @@ fn mutate(state: &mut FakeState, verb: &str, slug: &str, script: &str) -> Reply 
 /// * `slug` - The plugin
 /// * `network` - `--network`
 fn change(state: &mut FakeState, op: &str, slug: &str, network: bool) {
+    if op == "install" {
+        if let Some((_, version)) = state.staging.pending.clone() {
+            match version {
+                Some(version) => state.versions.insert(slug.into(), version),
+                None => state.versions.remove(slug),
+            };
+        }
+        let status = state
+            .plugins
+            .iter()
+            .find(|(s, st)| s == slug && st != "must-use")
+            .map_or("inactive".to_string(), |(_, st)| st.clone());
+        set(state, slug, &status);
+        return;
+    }
     if let Some(id) = op.strip_prefix("deactivate@") {
         let id: u64 = id.parse().unwrap();
         for (_, active) in state.subsites.iter_mut().filter(|(n, _)| *n == id) {
@@ -738,7 +926,14 @@ impl Transport for FakeSite {
         Box::pin(async move {
             let script = match request.delivery() {
                 Delivery::Stdin(script) => script.text().to_string(),
-                other => panic!("not a stdin script: {other:?}"),
+                Delivery::Upload {
+                    script,
+                    payload: crate::remote::Payload::File(local),
+                } => {
+                    let reply = upload(&mut self.state.lock().unwrap(), script.script(), local)?;
+                    return FakeTransport::new([reply]).execute(request).await;
+                }
+                other => panic!("not a stdin script or a file upload: {other:?}"),
             };
             let reply = self.answer(&script);
             let slow = self.state.lock().unwrap().slow;
@@ -759,7 +954,7 @@ impl Transport for FakeSite {
 /// # Arguments
 ///
 /// * `wp_user` - The `wp_user` JSON
-async fn probed(wp_user: Option<&str>) -> SiteProbe {
+pub(crate) async fn probed(wp_user: Option<&str>) -> SiteProbe {
     let replies = match wp_user {
         Some(user) => happy_with_user(&Host::deploy(), user),
         None => happy(&Host::deploy()),
@@ -776,7 +971,7 @@ async fn probed(wp_user: Option<&str>) -> SiteProbe {
 /// * `request` - What to do
 /// * `rows` - `(slug, status)` pairs
 /// * `probe` - The site's probe (its facts)
-fn planned(
+pub(crate) fn planned(
     request: OperationRequest,
     rows: &[(&str, &str)],
     probe: &SiteProbe,
@@ -793,11 +988,11 @@ fn planned(
 
 /// The events of a run.
 #[derive(Default)]
-struct Events(Mutex<Vec<SiteEvent>>);
+pub(crate) struct Events(pub(crate) Mutex<Vec<SiteEvent>>);
 
 impl Events {
     /// The commands reported with their exits, in order.
-    fn exits(&self) -> Vec<(String, Exit)> {
+    pub(crate) fn exits(&self) -> Vec<(String, Exit)> {
         self.0
             .lock()
             .unwrap()
@@ -810,7 +1005,7 @@ impl Events {
     }
 
     /// The commands reported, in order.
-    fn commands(&self) -> Vec<String> {
+    pub(crate) fn commands(&self) -> Vec<String> {
         self.0
             .lock()
             .unwrap()
@@ -993,6 +1188,7 @@ fn decide_activation(sent: Sent, reread: std::result::Result<Observed, SiteError
         3,
         sent,
         reread,
+        &seen(PluginStatus::Inactive),
         &Expect::Inactive,
         &Expect::Active(ActivationScope::Site),
     )
@@ -1071,6 +1267,7 @@ fn a_step_that_leaves_the_state_it_found_needs_a_clean_run() {
             3,
             sent,
             reread,
+            &seen(PluginStatus::Inactive),
             &Expect::Inactive,
             &Expect::Inactive,
         ))
@@ -1084,38 +1281,64 @@ fn a_step_that_leaves_the_state_it_found_needs_a_clean_run() {
         reset(lost(), inactive()),
         (Outcome::Unknown, Some(Code::OutcomeUnknown), 0)
     );
-    let Verdict::Ended(ending) =
-        decide(3, lost(), inactive(), &Expect::Inactive, &Expect::Inactive)
-    else {
+    let found = seen(PluginStatus::Inactive);
+    let Verdict::Ended(ending) = decide(
+        3,
+        lost(),
+        inactive(),
+        &found,
+        &Expect::Inactive,
+        &Expect::Inactive,
+    ) else {
         panic!("unknown");
     };
     assert!(ending.in_flight);
     assert!(
-        ending.message.contains("cannot confirm"),
+        ending
+            .message
+            .ends_with("the site shows inactive ('a/a.php', no version), as before the command, which cannot confirm it"),
         "{}",
         ending.message
     );
 }
 
-#[test]
-fn a_step_whose_found_state_already_satisfies_its_expectation_needs_a_clean_run() {
-    // Replace-shaped: found active, must leave the package active; the
-    // package's state also satisfies the precondition, so the re-read
-    // cannot tell whether the command ran.
-    let before = Expect::Active(ActivationScope::Site);
+/// `a` active from the package with `version`.
+///
+/// # Arguments
+///
+/// * `version` - Its `Version` header
+fn package_active(version: &str) -> Observed {
+    Observed::Installed {
+        status: PluginStatus::Active,
+        version: Some(version.into()),
+        file: "a/a.php".into(),
+    }
+}
+
+/// [`decide`] for a replace of an active `a` with version `2.0`, found as
+/// `found`, re-read as the active package.
+///
+/// # Arguments
+///
+/// * `sent` - What the command did
+/// * `found` - What the precondition read showed
+fn decide_replace(sent: Sent, found: &Observed) -> Verdict {
     let expect = Expect::Package {
         scope: Some(ActivationScope::Site),
         file: "a/a.php".into(),
         version: Some("2.0".into()),
     };
-    let package = || {
-        Ok(Observed::Installed {
-            status: PluginStatus::Active,
-            version: Some("2.0".into()),
-            file: "a/a.php".into(),
-        })
-    };
-    let run = |sent| summary(decide(3, sent, package(), &before, &expect));
+    let before = Expect::Active(ActivationScope::Site);
+    decide(3, sent, Ok(package_active("2.0")), found, &before, &expect)
+}
+
+#[test]
+fn a_step_whose_found_state_already_satisfies_its_expectation_needs_a_clean_run() {
+    // Replace-shaped: found active with the package's file and version,
+    // must leave the package active; the re-read shows what was found, so
+    // it cannot tell whether the command ran.
+    let same = package_active("2.0");
+    let run = |sent| summary(decide_replace(sent, &same));
     assert_eq!(run(ran(0, &[])), (Outcome::Done, None, 0));
     assert_eq!(
         run(ran(1, &["Error: x"])),
@@ -1125,10 +1348,133 @@ fn a_step_whose_found_state_already_satisfies_its_expectation_needs_a_clean_run(
         run(lost()),
         (Outcome::Unknown, Some(Code::OutcomeUnknown), 0)
     );
+    let Verdict::Ended(ending) = decide_replace(lost(), &same) else {
+        panic!("unknown");
+    };
+    assert!(
+        ending
+            .message
+            .contains(", as before the command, which cannot confirm it"),
+        "{}",
+        ending.message
+    );
     // Found inactive instead: the active package proves the step ran.
-    let confirmed = |sent| summary(decide(3, sent, package(), &Expect::Inactive, &expect));
+    let expect = Expect::Package {
+        scope: Some(ActivationScope::Site),
+        file: "a/a.php".into(),
+        version: Some("2.0".into()),
+    };
+    let found = seen(PluginStatus::Inactive);
+    let confirmed = |sent| {
+        summary(decide(
+            3,
+            sent,
+            Ok(package_active("2.0")),
+            &found,
+            &Expect::Inactive,
+            &expect,
+        ))
+    };
     assert_eq!(confirmed(ran(1, &["Error: x"])), (Outcome::Done, None, 1));
     assert_eq!(confirmed(lost()), (Outcome::Done, None, 1));
+}
+
+#[test]
+fn a_replace_that_changed_the_version_is_confirmed_whatever_the_exit() {
+    // Found active at 1.0, re-read active at the package's 2.0: the
+    // change proves the replace ran, though the state still satisfies
+    // the precondition (active).
+    let old = package_active("1.0");
+    assert_eq!(
+        summary(decide_replace(ran(0, &[]), &old)),
+        (Outcome::Done, None, 0)
+    );
+    // A non-zero exit is kept as a warning, not a failure.
+    let Verdict::Done(done) = decide_replace(ran(1, &["Error: x"]), &old) else {
+        panic!("done");
+    };
+    assert!(!done.in_flight);
+    assert_eq!(
+        done.warnings,
+        vec![ItemWarning::CommandComplained {
+            command: "wp plugin activate".into(),
+            exit_code: 1,
+            lines: vec!["Error: x".into()],
+        }]
+    );
+    // A lost connection: done, still in flight, with its warning.
+    let Verdict::Done(done) = decide_replace(lost(), &old) else {
+        panic!("done");
+    };
+    assert!(done.in_flight);
+    assert_eq!(
+        done.warnings,
+        vec![ItemWarning::ConnectionLost {
+            command: "wp plugin activate".into(),
+            code: Code::SshConnectionLost,
+        }]
+    );
+}
+
+#[test]
+fn an_unconfirmed_step_says_as_before_only_for_the_state_it_found() {
+    // A reset found inactive at 1.0, re-read inactive at 2.0 (another
+    // writer): still unconfirmable (inactive satisfies the precondition
+    // and was expected), but not "as before the command".
+    let found = Observed::Installed {
+        status: PluginStatus::Inactive,
+        version: Some("1.0".into()),
+        file: "a/a.php".into(),
+    };
+    let reread = Observed::Installed {
+        status: PluginStatus::Inactive,
+        version: Some("2.0".into()),
+        file: "a/a.php".into(),
+    };
+    let Verdict::Ended(ending) = decide(
+        3,
+        lost(),
+        Ok(reread),
+        &found,
+        &Expect::Inactive,
+        &Expect::Inactive,
+    ) else {
+        panic!("unknown");
+    };
+    assert_eq!(ending.outcome, Outcome::Unknown);
+    assert!(!ending.message.contains("as before"), "{}", ending.message);
+    assert!(
+        ending.message.ends_with(
+            "a state the site already satisfied before the command, which cannot confirm it"
+        ),
+        "{}",
+        ending.message
+    );
+}
+
+#[test]
+fn confirmation_needs_the_precondition_gone_or_the_expected_state_new() {
+    let inactive = seen(PluginStatus::Inactive);
+    let active = seen(PluginStatus::Active);
+    let site = Expect::Active(ActivationScope::Site);
+    // An activation: the precondition no longer holds.
+    assert!(confirms(&active, &inactive, &Expect::Inactive, &site));
+    // A reset: inactive found and left.
+    assert!(!confirms(
+        &inactive,
+        &inactive,
+        &Expect::Inactive,
+        &Expect::Inactive
+    ));
+    let package = Expect::Package {
+        scope: Some(ActivationScope::Site),
+        file: "a/a.php".into(),
+        version: Some("2.0".into()),
+    };
+    let new = package_active("2.0");
+    // A replace: the version changed to the package's, or did not.
+    assert!(confirms(&new, &package_active("1.0"), &site, &package));
+    assert!(!confirms(&new, &new, &site, &package));
 }
 
 #[test]
@@ -1198,6 +1544,7 @@ fn a_failed_step_says_where_and_what_was_seen() {
         2,
         ran(1, &["Error: Plugin 'a' could not be activated."]),
         Ok(seen(PluginStatus::Inactive)),
+        &seen(PluginStatus::Inactive),
         &Expect::Inactive,
         &Expect::Active(ActivationScope::Site),
     ) else {
@@ -2489,6 +2836,125 @@ async fn files_changed_is_set_by_file_changing_commands_only() {
     assert!(report.files_changed);
     let (report, ..) = apply_with(deactivate(&["akismet"]), &[("akismet", "active")], |_| {}).await;
     assert!(!report.files_changed);
+}
+
+#[test]
+fn file_changing_items_are_blocked_only_when_the_constant_is_set_and_not_allowed() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let probe = rt.block_on(probed(None));
+    // `akismet` is uninstalled (deactivate, uninstall), `basic` too; an
+    // activation changes no files.
+    let rows = [("akismet", "active"), ("basic", "inactive")];
+    let plan = planned(uninstall(&["akismet", "basic"]), &rows, &probe);
+    let site = &plan.sites()[0];
+    assert_eq!(file_mods_blocked(site, true, false), [0, 1]);
+    assert_eq!(file_mods_blocked(site, true, true), Vec::<usize>::new());
+    assert_eq!(file_mods_blocked(site, false, false), Vec::<usize>::new());
+    let plan = planned(activate(&["basic"]), &rows, &probe);
+    assert_eq!(
+        file_mods_blocked(&plan.sites()[0], true, false),
+        Vec::<usize>::new()
+    );
+}
+
+#[tokio::test]
+async fn disallow_file_mods_set_since_the_plan_blocks_file_changes_before_anything_runs() {
+    let probe = probed(None).await;
+    let mut now = probe.clone();
+    now.facts.disallow_file_mods = true;
+    let reset = OperationRequest::Reset {
+        plugins: named(&["akismet"]),
+        reactivate: false,
+        keep_siblings: false,
+    };
+    let delete = OperationRequest::Delete {
+        plugins: named(&["akismet"]),
+    };
+    // Planned without the constant: the plan acts; the fresh probe has it.
+    for (name, request) in [
+        ("uninstall", uninstall(&["akismet"])),
+        ("reset", reset),
+        ("delete", delete),
+    ] {
+        let rows = [("akismet", "active")];
+        let plan = planned(request, &rows, &probe);
+        assert!(!plan.sites()[0].steps.is_empty(), "{name}");
+        for allowed in [false, true] {
+            let fake = FakeSite::new(&rows, Vec::new());
+            let session = Session::new(&fake, now.clone(), Duration::from_secs(60));
+            let report = Executor::new(
+                &session,
+                &plan.sites()[0],
+                plan.sources(),
+                &NullReporter,
+                Retries::NONE,
+            )
+            .with_file_mods(allowed)
+            .run()
+            .await;
+            if allowed {
+                assert_eq!(result(&report, "akismet"), (Outcome::Done, None), "{name}");
+                continue;
+            }
+            assert_eq!(
+                result(&report, "akismet"),
+                (Outcome::Blocked, Some(Code::FileModsDisallowed)),
+                "{name}"
+            );
+            let message = item(&report, "akismet").message.clone().unwrap_or_default();
+            assert!(message.contains("DISALLOW_FILE_MODS"), "{message}");
+            // Not even its deactivation ran; nothing was read or sent.
+            assert!(fake.ops().is_empty(), "{name}: {:?}", fake.ops());
+            assert_eq!(fake.status("akismet"), "active");
+            assert!(!report.files_changed);
+        }
+    }
+    // Deactivating changes no files: it still runs.
+    let rows = [("akismet", "active")];
+    let plan = planned(deactivate(&["akismet"]), &rows, &probe);
+    let fake = FakeSite::new(&rows, Vec::new());
+    let report = run_on(&fake, now, &plan, &Events::default()).await;
+    assert_eq!(result(&report, "akismet"), (Outcome::Done, None));
+}
+
+#[test]
+fn only_a_replace_that_found_its_package_is_unconfirmed() {
+    let package = Expect::Package {
+        scope: Some(ActivationScope::Site),
+        file: "a/a.php".into(),
+        version: Some("2.0".into()),
+    };
+    let found = |version: &str| Observed::Installed {
+        status: PluginStatus::Active,
+        version: Some(version.into()),
+        file: "a/a.php".into(),
+    };
+    let install = |mode| Action::Install {
+        slug: slug("a"),
+        source: 0,
+        mode,
+    };
+    let replace = install(InstallMode::Replace);
+    assert_eq!(
+        unconfirmed_replace(&replace, &found("2.0"), &package),
+        Some(ItemWarning::ReplaceUnconfirmed)
+    );
+    assert_eq!(unconfirmed_replace(&replace, &found("1.0"), &package), None);
+    // Found inactive, expected active: the state differs.
+    let inactive = Observed::Installed {
+        status: PluginStatus::Inactive,
+        version: Some("2.0".into()),
+        file: "a/a.php".into(),
+    };
+    assert_eq!(unconfirmed_replace(&replace, &inactive, &package), None);
+    assert_eq!(
+        unconfirmed_replace(&install(InstallMode::Fresh), &found("2.0"), &package),
+        None
+    );
+    let reset = Action::Reset { slug: slug("a") };
+    assert_eq!(unconfirmed_replace(&reset, &found("2.0"), &package), None);
 }
 
 #[tokio::test]
