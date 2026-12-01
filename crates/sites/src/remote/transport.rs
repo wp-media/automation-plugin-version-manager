@@ -482,7 +482,7 @@ mod tests {
         assert_eq!(script.nonce(), default.nonce());
         // Only the deadline watcher's `sleep` changed.
         assert_eq!(
-            script.text().replace("sleep 9 &", "sleep 305 &"),
+            script.text().replace("exec sleep 9;", "exec sleep 305;"),
             default.text()
         );
     }

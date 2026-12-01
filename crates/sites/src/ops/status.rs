@@ -732,6 +732,169 @@ impl StatusReport {
     pub fn verdict(&self) -> Verdict {
         Verdict::worst(self.sites.iter().map(SiteStatusRun::verdict))
     }
+
+    /// Every line, with its site id, in inventory order
+    /// ([`StatusLine::of_site`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `plugins` - The query's selection
+    pub fn lines<'a>(&'a self, plugins: &'a PluginSelection) -> Vec<(&'a str, StatusLine<'a>)> {
+        self.sites
+            .iter()
+            .flat_map(|site| {
+                let id = site.site.as_str();
+                StatusLine::of_site(site.outcome.as_ref(), plugins)
+                    .into_iter()
+                    .map(move |line| (id, line))
+            })
+            .collect()
+    }
+}
+
+/// One line of a status report, as front ends show it (one table row or
+/// JSON object each): a checked row, a plugin `--all` cannot select, or a
+/// requested plugin on a site that could not be read.
+#[derive(Debug, Clone, Copy)]
+pub enum StatusLine<'a> {
+    /// A checked row.
+    Row(&'a StatusRow),
+    /// A plugin `--all` cannot select: undetermined, without a slug.
+    Unselected(&'a Unselected),
+    /// A requested plugin (`None`: a `--project`/`--all` selection, which
+    /// a site that was not read cannot expand) on a failed site:
+    /// undetermined, never "absent".
+    Failed(Option<&'a Slug>, &'a Error),
+}
+
+impl<'a> StatusLine<'a> {
+    /// One site's lines: its rows then its [`Unselected`] plugins; a
+    /// failed site becomes one undetermined line per requested slug, or a
+    /// single one for a `--project`/`--all` selection.
+    ///
+    /// # Arguments
+    ///
+    /// * `outcome` - The site's rows, or why it could not be read
+    /// * `plugins` - The query's selection
+    pub fn of_site(
+        outcome: std::result::Result<&'a SiteStatus, &'a Error>,
+        plugins: &'a PluginSelection,
+    ) -> Vec<Self> {
+        match (outcome, plugins) {
+            (Ok(status), _) => {
+                let rows = status.rows.iter().map(Self::Row);
+                rows.chain(status.unselected.iter().map(Self::Unselected))
+                    .collect()
+            }
+            (Err(error), PluginSelection::Slugs(slugs)) => slugs
+                .iter()
+                .map(|slug| Self::Failed(Some(slug), error))
+                .collect(),
+            (Err(error), _) => vec![Self::Failed(None, error)],
+        }
+    }
+
+    /// The line's verdict: its check's, else undetermined.
+    pub fn verdict(&self) -> Verdict {
+        match self {
+            Self::Row(row) => row.check.verdict(),
+            Self::Unselected(unselected) => unselected.verdict(),
+            Self::Failed(..) => Verdict::Undetermined,
+        }
+    }
+
+    /// The line's code: its check's, `undetermined`, or its site's
+    /// failure; none when met.
+    pub fn code(&self) -> Option<Code> {
+        match self {
+            Self::Row(row) => row.check.code(),
+            Self::Unselected(_) => Some(Code::Undetermined),
+            Self::Failed(_, error) => Some(error.code()),
+        }
+    }
+
+    /// The line's fields, as reports show them.
+    ///
+    /// # Arguments
+    ///
+    /// * `assertion` - Whether anything was asserted: a met row's check is
+    ///   shown only then (a plain query only tells)
+    pub fn fields(&self, assertion: bool) -> LineFields<'a> {
+        let mut fields = LineFields {
+            check: Some(Verdict::Undetermined),
+            code: self.code(),
+            ..LineFields::default()
+        };
+        match *self {
+            Self::Failed(slug, error) => {
+                fields.plugin = slug.map(Slug::as_str);
+                fields.message = Some(error.to_string());
+            }
+            Self::Unselected(unselected) => {
+                fields.status = Some(unselected.status.as_str());
+                fields.file = unselected.file.as_deref();
+                fields.message = Some(unselected.to_string());
+            }
+            Self::Row(row) => {
+                fields.plugin = Some(row.plugin.as_str());
+                fields.observe(&row.observed);
+                let verdict = row.check.verdict();
+                fields.check = (assertion || verdict != Verdict::Met).then_some(verdict);
+                fields.message = (verdict != Verdict::Met).then(|| row.check.to_string());
+            }
+        }
+        fields
+    }
+}
+
+/// A [`StatusLine`]'s fields: the site's own text, unescaped (front ends
+/// escape it for terminals).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LineFields<'a> {
+    /// The slug (`None`: a `--project`/`--all` selection on a failed site,
+    /// or a plugin `--all` cannot select).
+    pub plugin: Option<&'a str>,
+    /// `absent`, WP-CLI's status, or `None` when it cannot be told.
+    pub status: Option<&'a str>,
+    /// The `Version` header, if any.
+    pub version: Option<&'a str>,
+    /// The variant (`pro-en`, `pro-?`), for plugins with variants.
+    pub variant: Option<&'a str>,
+    /// Whether `variant` names the variant; `None` without one.
+    pub variant_known: Option<bool>,
+    /// The main file, when installed (or `--all` cannot select it and
+    /// WP-CLI printed it).
+    pub file: Option<&'a str>,
+    /// The check; `None` for a told row of a plain query.
+    pub check: Option<Verdict>,
+    /// `expectation_not_met`, `undetermined`, or the site's failure code.
+    pub code: Option<Code>,
+    /// Why it is not met or undetermined.
+    pub message: Option<String>,
+}
+
+impl<'a> LineFields<'a> {
+    /// Fill in what the site shows.
+    ///
+    /// # Arguments
+    ///
+    /// * `observed` - What the site shows for the row
+    fn observe(&mut self, observed: &'a Observed) {
+        match observed {
+            Observed::Absent => self.status = Some("absent"),
+            Observed::Undetermined(_) => {}
+            Observed::Installed(plugin) => {
+                self.status = Some(plugin.status.as_str());
+                self.version = plugin.version.as_deref();
+                self.file = Some(&plugin.file);
+                self.variant = plugin.variant.as_ref().map(|v| v.label.as_str());
+                self.variant_known = plugin
+                    .variant
+                    .as_ref()
+                    .map(|v| matches!(v.detected, SiteVariant::Known(_)));
+            }
+        }
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
