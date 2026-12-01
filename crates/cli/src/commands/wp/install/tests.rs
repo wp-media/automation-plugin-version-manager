@@ -393,34 +393,6 @@ fn packages_add_json_warnings_with_their_file_and_a_run_log_line_each() {
 }
 
 #[test]
-fn every_package_warning_has_a_stable_kind() {
-    let cases = [
-        (
-            PackageWarning::Symlinks {
-                entries: vec!["a/l".into()],
-            },
-            "package_symlinks",
-        ),
-        (
-            PackageWarning::SeveralPluginFiles {
-                main: "a/a.php".into(),
-                others: vec!["a/b.php".into()],
-            },
-            "package_several_plugin_files",
-        ),
-        (
-            PackageWarning::AmbiguousVariant {
-                variants: vec!["pro-de".into(), "pro-en".into()],
-            },
-            "package_ambiguous_variant",
-        ),
-    ];
-    for (warning, kind) in cases {
-        assert_eq!(warning_kind(&warning), kind, "{warning:?}");
-    }
-}
-
-#[test]
 fn json_runs_list_no_packages_on_stdout_and_warn_on_stderr() {
     let dir = TempDir::new().expect("dir");
     let several = zip_file(

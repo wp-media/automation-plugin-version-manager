@@ -1,15 +1,33 @@
 //! `SiteManager` — work on the inventory's WordPress sites from Node.js
 //! (plan §11): the probe, the plugin list, status queries and the
-//! `isInstalled` / `isActive` answers (P5.4); WP-CLI passthrough
-//! (`runWp`, `classifyWp`: P9.3, [`crate::sites_run`]).
+//! `isInstalled` / `isActive` answers (P5.4), the lifecycle methods
+//! `activate`, `deactivate`, `uninstall`, `reset`, `deletePlugins` and
+//! `ownership` (P7.5), and WP-CLI passthrough (`runWp`, `classifyWp`:
+//! P9.3, [`crate::sites_run`]).
 //!
 //! A thin adapter over [`apvm_sites::SiteManager`], which owns every rule
-//! (targets, SSH, the probe, retries, variants, the status table), so the
-//! CLI's `apvm site test` / `apvm wp list|status|is-*` and Node cannot
-//! drift apart. This module adds the JS argument reading
-//! ([`crate::sites_query`]), the reports ([`crate::sites_report`]), the
-//! event callback ([`crate::sites_progress`]), the run log, the default
+//! (targets, SSH, the probe, retries, variants, the status table, the
+//! planner, the executor, the site lock), so the CLI's `apvm site test` /
+//! `apvm wp …` and Node cannot drift apart. This module adds the JS
+//! argument reading ([`crate::sites_query`], [`crate::sites_lifecycle`]),
+//! the reports ([`crate::sites_report`], [`crate::sites_lifecycle_report`]),
+//! the event callback ([`crate::sites_progress`]), the run log, the default
 //! locations and the `err.code`s.
+//!
+//! # Lifecycle methods
+//!
+//! Plan (probe and read each site), then apply: every site with steps at
+//! once (at most `jobs`), each under its site lock, each step verified,
+//! never retried. No method asks: a call is the intent (plan §11), and
+//! `dryRun: true` resolves with the plan ([`JsPlanReport`], `dryRun:
+//! true`) instead of the result ([`JsReport`], `dryRun: false`); the
+//! TypeScript signatures narrow the promise from a literal `dryRun`. An item
+//! that could not be done is its `outcome`/`code` in the report, never a
+//! rejection. A busy site lock is waited for up to `lockWaitSecs` (default
+//! 60 s), else the site's items are `site_locked`. When the process exits
+//! (or the worker ends) mid-apply, the `ssh` children are killed: a
+//! command in flight may still have run, and the site's lock stays until
+//! it expires (30 minutes) or `apvm site unlock` clears it.
 //!
 //! # Resolve vs reject
 //!
@@ -20,7 +38,7 @@
 //!
 //! | `err.code` | When |
 //! |---|---|
-//! | `InvalidArg` | a bad argument (wrong type, unknown key, refused slug, unknown project, variant or target id, bad expectations), or one that threw while it was read (a getter, a `Proxy` trap: never a synchronous throw) |
+//! | `InvalidArg` | a bad argument (wrong type, unknown key, refused slug, unknown project, variant or target id, bad expectations, a request no site can satisfy), or one that threw while it was read (a getter, a `Proxy` trap: never a synchronous throw) |
 //! | `Undetermined` | `isInstalled()` / `isActive()`: the site could not be checked (unreachable, probe failed, the plugin cannot be told); never answered as `false` |
 //! | `ConfirmationRequired` | `runWp()`: a `may-write` command without `allowWrites: true` |
 //!
@@ -39,8 +57,12 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use apvm_sites::ops::model::PluginSelection;
+use apvm_sites::ops::plan::{BatchPlan, Unbound, plan};
+use apvm_sites::ops::record::PlanRecord;
+use apvm_sites::ops::report::Report;
 use apvm_sites::ops::runner::{MAX_JOBS, jobs};
 use apvm_sites::ops::status::{
     Check, Expectations, ExpectedState, Query, StatusReport, Verdict, check_query,
@@ -48,11 +70,11 @@ use apvm_sites::ops::status::{
 use apvm_sites::remote::SshOptions;
 use apvm_sites::wp::Slug;
 use apvm_sites::{
-    Fanout, Inventory, LogFileReporter, PluginHints, SessionOptions, SiteReporter, Targets, layout,
-    printable,
+    Fanout, Inventory, LogFileReporter, PluginHints, SessionOptions, SiteReporter, TargetWarning,
+    Targets, layout, printable,
 };
 use napi::bindgen_prelude::{
-    ClassInstance, FromNapiValue, JavaScriptClassExt, PromiseRaw, ToNapiValue, Unknown,
+    ClassInstance, Either, FromNapiValue, JavaScriptClassExt, PromiseRaw, ToNapiValue, Unknown,
 };
 use napi::threadsafe_function::ThreadsafeFunction;
 use napi::{Env, Status, ValueType};
@@ -67,6 +89,8 @@ use crate::sites_input::{
     Fields, check_function, js_number, present, string_argument, whole_number,
 };
 use crate::sites_inventory::SiteInventory;
+use crate::sites_lifecycle::{Operation, Verb, read_operation};
+use crate::sites_lifecycle_report::{JsPlanReport, JsReport};
 use crate::sites_progress::{JsSiteEvent, JsSiteReporter};
 use crate::sites_query::{
     read_is_active_options, read_list_filter, read_selection, read_status_options, read_targets,
@@ -74,8 +98,8 @@ use crate::sites_query::{
 };
 use crate::sites_report::{JsListReport, JsProbeReport, JsStatusReport, LogOutcome, path_text};
 use crate::sites_run::{
-    CLASSIFY_WP, CONFIRMATION_REQUIRED, JsWpClassification, RUN_WP, RunOptions, classification,
-    read_args, read_run_options, request, unconfirmed,
+    CLASSIFY_WP, CONFIRMATION_REQUIRED, JsWpClassification, RUN_WP, classification, read_args,
+    read_run_options, request, unconfirmed,
 };
 use crate::sites_run_report::JsRunReport;
 use crate::teardown::{self, Cancelled};
@@ -85,6 +109,10 @@ const CREATE_KEYS: &[&str] = &["inventory", "controlDir", "jobs", "logDir"];
 
 /// The `err.code` of an answer that cannot be given.
 const UNDETERMINED: &str = "Undetermined";
+
+/// What a lifecycle method resolves with: the plan of a `dryRun`, else
+/// the applied run's result.
+type Lifecycle = Either<JsPlanReport, JsReport>;
 
 /// Options of `SiteManager.create()` and `apvm.sites()`.
 ///
@@ -157,8 +185,8 @@ struct Context {
     hints: Arc<PluginHints>,
     /// Where run logs go, if anywhere.
     log_dir: Option<PathBuf>,
-    /// How the manager reaches sites (a call with its own lock wait gets
-    /// a manager of its own from it).
+    /// How `manager` reaches sites: a call with its own lock wait
+    /// (`lockWaitSecs`) gets a manager of its own from it.
     session: SessionOptions,
 }
 
@@ -285,7 +313,7 @@ impl SiteManager {
         let input = read_targets(targets, "status()").and_then(|targets| {
             Ok((
                 targets,
-                read_selection(plugins)?,
+                read_selection(plugins, "status()")?,
                 read_status_options(options)?,
                 read_on_event(on_event, "status()")?,
             ))
@@ -364,6 +392,150 @@ impl SiteManager {
         self.answer(env, input, "is-active")
     }
 
+    /// Activate plugins (as `apvm wp activate`): an active sibling
+    /// (BackWPup free next to pro) is switched off first unless
+    /// `keepSiblings`; WordPress must still boot after each activation
+    /// unless `healthCheck: false`.
+    ///
+    /// # Throws
+    ///
+    /// (Rejects) `InvalidArg` for bad targets, plugins or options, a
+    /// request no site can satisfy (an unknown project), or a non-function
+    /// `onEvent`; nothing is reached then.
+    #[napi(
+        ts_generic_types = "O extends JsActivateOptions | undefined | null = undefined",
+        ts_args_type = "targets: JsTargets, plugins: JsPluginSelection, options?: O, onEvent?: (err: Error | null, event: JsSiteEvent) => void",
+        ts_return_type = "Promise<O extends { dryRun: true } ? JsPlanReport : O extends { dryRun: false } ? JsReport : 'dryRun' extends keyof O ? JsPlanReport | JsReport : JsReport>"
+    )]
+    pub fn activate<'env>(
+        &self,
+        env: &'env Env,
+        targets: Option<Unknown<'_>>,
+        plugins: Option<Unknown<'_>>,
+        options: Option<Unknown<'_>>,
+        on_event: Option<Unknown<'_>>,
+    ) -> napi::Result<PromiseRaw<'env, Lifecycle>> {
+        self.lifecycle(env, Verb::Activate, [targets, plugins, options, on_event])
+    }
+
+    /// Deactivate plugins (as `apvm wp deactivate`); network-wide when
+    /// the site shows them network-active. `noLoad` deactivates a plugin
+    /// that crashes WordPress without loading it.
+    ///
+    /// # Throws
+    ///
+    /// (Rejects) `InvalidArg` as `activate()`.
+    #[napi(
+        ts_generic_types = "O extends JsDeactivateOptions | undefined | null = undefined",
+        ts_args_type = "targets: JsTargets, plugins: JsPluginSelection, options?: O, onEvent?: (err: Error | null, event: JsSiteEvent) => void",
+        ts_return_type = "Promise<O extends { dryRun: true } ? JsPlanReport : O extends { dryRun: false } ? JsReport : 'dryRun' extends keyof O ? JsPlanReport | JsReport : JsReport>"
+    )]
+    pub fn deactivate<'env>(
+        &self,
+        env: &'env Env,
+        targets: Option<Unknown<'_>>,
+        plugins: Option<Unknown<'_>>,
+        options: Option<Unknown<'_>>,
+        on_event: Option<Unknown<'_>>,
+    ) -> napi::Result<PromiseRaw<'env, Lifecycle>> {
+        self.lifecycle(env, Verb::Deactivate, [targets, plugins, options, on_event])
+    }
+
+    /// Uninstall plugins: data and files (as `apvm wp uninstall`).
+    /// Every active target is deactivated first (verified), then its
+    /// uninstall routine runs in a process that did not load it.
+    ///
+    /// # Throws
+    ///
+    /// (Rejects) `InvalidArg` as `activate()`.
+    #[napi(
+        ts_generic_types = "O extends JsRemoveOptions | undefined | null = undefined",
+        ts_args_type = "targets: JsTargets, plugins: JsPluginSelection, options?: O, onEvent?: (err: Error | null, event: JsSiteEvent) => void",
+        ts_return_type = "Promise<O extends { dryRun: true } ? JsPlanReport : O extends { dryRun: false } ? JsReport : 'dryRun' extends keyof O ? JsPlanReport | JsReport : JsReport>"
+    )]
+    pub fn uninstall<'env>(
+        &self,
+        env: &'env Env,
+        targets: Option<Unknown<'_>>,
+        plugins: Option<Unknown<'_>>,
+        options: Option<Unknown<'_>>,
+        on_event: Option<Unknown<'_>>,
+    ) -> napi::Result<PromiseRaw<'env, Lifecycle>> {
+        self.lifecycle(env, Verb::Uninstall, [targets, plugins, options, on_event])
+    }
+
+    /// Reset plugins: remove their data, keep their files (as `apvm wp
+    /// reset`; WP-CLI also deletes their translation files). With
+    /// `activate`, each is activated again afterwards: an inactive one
+    /// next to an active sibling switches it off unless `keepSiblings`.
+    ///
+    /// # Throws
+    ///
+    /// (Rejects) `InvalidArg` as `activate()`, and
+    /// `keepSiblings` without `activate`.
+    #[napi(
+        ts_generic_types = "O extends JsResetOptions | undefined | null = undefined",
+        ts_args_type = "targets: JsTargets, plugins: JsPluginSelection, options?: O, onEvent?: (err: Error | null, event: JsSiteEvent) => void",
+        ts_return_type = "Promise<O extends { dryRun: true } ? JsPlanReport : O extends { dryRun: false } ? JsReport : 'dryRun' extends keyof O ? JsPlanReport | JsReport : JsReport>"
+    )]
+    pub fn reset<'env>(
+        &self,
+        env: &'env Env,
+        targets: Option<Unknown<'_>>,
+        plugins: Option<Unknown<'_>>,
+        options: Option<Unknown<'_>>,
+        on_event: Option<Unknown<'_>>,
+    ) -> napi::Result<PromiseRaw<'env, Lifecycle>> {
+        self.lifecycle(env, Verb::Reset, [targets, plugins, options, on_event])
+    }
+
+    /// Delete plugins' files, keeping their data (as `apvm wp delete`).
+    ///
+    /// # Throws
+    ///
+    /// (Rejects) `InvalidArg` as `activate()`.
+    #[napi(
+        js_name = "deletePlugins",
+        ts_generic_types = "O extends JsRemoveOptions | undefined | null = undefined",
+        ts_args_type = "targets: JsTargets, plugins: JsPluginSelection, options?: O, onEvent?: (err: Error | null, event: JsSiteEvent) => void",
+        ts_return_type = "Promise<O extends { dryRun: true } ? JsPlanReport : O extends { dryRun: false } ? JsReport : 'dryRun' extends keyof O ? JsPlanReport | JsReport : JsReport>"
+    )]
+    pub fn delete_plugins<'env>(
+        &self,
+        env: &'env Env,
+        targets: Option<Unknown<'_>>,
+        plugins: Option<Unknown<'_>>,
+        options: Option<Unknown<'_>>,
+        on_event: Option<Unknown<'_>>,
+    ) -> napi::Result<PromiseRaw<'env, Lifecycle>> {
+        self.lifecycle(env, Verb::Delete, [targets, plugins, options, on_event])
+    }
+
+    /// Check, and with `fix` repair, the owner, group and group bits of
+    /// installed plugins' files (as `apvm wp ownership`, plan §6.8). Each
+    /// item's `ownership` holds the findings, the repairs sent and, for a
+    /// foreign owner (`ownership_unfixable`), the commands an
+    /// administrator can run as root; apvm never runs root.
+    ///
+    /// # Throws
+    ///
+    /// (Rejects) `InvalidArg` as `activate()`.
+    #[napi(
+        ts_generic_types = "O extends JsOwnershipOptions | undefined | null = undefined",
+        ts_args_type = "targets: JsTargets, plugins: JsPluginSelection, options?: O, onEvent?: (err: Error | null, event: JsSiteEvent) => void",
+        ts_return_type = "Promise<O extends { dryRun: true } ? JsPlanReport : O extends { dryRun: false } ? JsReport : 'dryRun' extends keyof O ? JsPlanReport | JsReport : JsReport>"
+    )]
+    pub fn ownership<'env>(
+        &self,
+        env: &'env Env,
+        targets: Option<Unknown<'_>>,
+        plugins: Option<Unknown<'_>>,
+        options: Option<Unknown<'_>>,
+        on_event: Option<Unknown<'_>>,
+    ) -> napi::Result<PromiseRaw<'env, Lifecycle>> {
+        self.lifecycle(env, Verb::Ownership, [targets, plugins, options, on_event])
+    }
+
     /// What a WP-CLI command may do, as `runWp()` sees it (plan §6.12):
     /// `read-only`, `may-write` (needs `allowWrites`) or `refused` (with
     /// why). Pure: reaches nothing.
@@ -423,7 +595,7 @@ impl SiteManager {
                         message,
                     });
                 }
-                let manager = context.manager_for(&options);
+                let manager = context.manager_for(options.lock_wait);
                 let log = Run::start(context.log_dir.as_deref(), "run", on_event);
                 let report = manager
                     .run_wp(&targets, run, &log.reporter())
@@ -432,26 +604,6 @@ impl SiteManager {
                 Ok(JsRunReport::new(&report, &args, log.finish()))
             }),
         )
-    }
-}
-
-impl Context {
-    /// The manager a `runWp()` call uses: the shared one, or one waiting
-    /// `lockWaitSecs` for a busy site lock (same inventory, hints and SSH
-    /// options; clones share their connection limits).
-    ///
-    /// # Arguments
-    ///
-    /// * `options` - The call's options
-    fn manager_for(&self, options: &RunOptions) -> Arc<apvm_sites::SiteManager> {
-        let Some(wait) = options.lock_wait else {
-            return Arc::clone(&self.manager);
-        };
-        Arc::new(apvm_sites::SiteManager::new(
-            self.manager.inventory().clone(),
-            (*self.hints).clone(),
-            self.session.clone().with_lock_wait(wait),
-        ))
     }
 }
 
@@ -491,6 +643,38 @@ impl SiteManager {
                 session,
             },
         })
+    }
+
+    /// Run lifecycle method `verb`: read its arguments (a refusal rejects
+    /// before anything starts), then plan and apply ([`run_operation`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `env` - The calling env
+    /// * `verb` - The method
+    /// * `arguments` - Its targets, plugins, options and `onEvent`
+    fn lifecycle<'env>(
+        &self,
+        env: &'env Env,
+        verb: Verb,
+        arguments: [Option<Unknown<'_>>; 4],
+    ) -> napi::Result<PromiseRaw<'env, Lifecycle>> {
+        let [targets, plugins, options, on_event] = arguments;
+        let what = verb.method();
+        let input = read_targets(targets, what).and_then(|targets| {
+            Ok((
+                targets,
+                read_operation(verb, plugins, options)?,
+                read_on_event(on_event, what)?,
+            ))
+        });
+        let context = self.context.clone();
+        spawn(
+            env,
+            input.map(|(targets, operation, on_event)| async move {
+                run_operation(&context, &targets, operation, on_event).await
+            }),
+        )
     }
 
     /// Answer `state` of one plugin on one site (`isInstalled()`,
@@ -823,15 +1007,127 @@ fn settle_read<T>(env: &Env, read: Result<T, String>) -> Result<T, String> {
 /// started (the library resolves them again: cheap, and it never reaches
 /// a site for refused ones).
 ///
+/// # Returns
+///
+/// What to know about the selection (an empty group, …).
+///
 /// # Errors
 ///
 /// The library's refusal.
-fn check_targets(manager: &apvm_sites::SiteManager, targets: &Targets) -> Result<(), Rejection> {
+fn check_targets(
+    manager: &apvm_sites::SiteManager,
+    targets: &Targets,
+) -> Result<Vec<TargetWarning>, Rejection> {
     manager
         .inventory()
         .resolve_targets(targets)
-        .map(drop)
+        .map(|resolved| resolved.warnings)
         .map_err(sites)
+}
+
+/// Plan `operation` on `targets`, then (unless a dry run) apply it: one
+/// run log, every event to `on_event`. Refused targets and requests no
+/// site can satisfy reject before the run log starts or any site is
+/// reached.
+///
+/// # Arguments
+///
+/// * `context` - The manager, hints and run-log directory
+/// * `targets` - The sites
+/// * `operation` - The request, its options and whether to apply it
+/// * `on_event` - The JS callback
+///
+/// # Errors
+///
+/// The library's refusal (`InvalidArg`).
+async fn run_operation(
+    context: &Context,
+    targets: &Targets,
+    operation: Operation,
+    on_event: Option<ThreadsafeFunction<JsSiteEvent>>,
+) -> Result<Lifecycle, Rejection> {
+    let selection = check_targets(&context.manager, targets)?;
+    // The planner refuses such a request (no slug, an unknown project)
+    // whatever the sites hold: ask it with none, before the log starts.
+    plan(
+        operation.request.clone(),
+        operation.options,
+        &context.hints,
+        &[],
+    )
+    .map_err(sites)?;
+    let kind = operation.request.kind();
+    let run = Run::start(context.log_dir.as_deref(), kind.as_str(), on_event);
+    let outcome = plan_and_apply(context, targets, operation, &run.reporter()).await;
+    let log = run.finish();
+    Ok(match outcome? {
+        Planned::DryRun(plan) => Either::A(JsPlanReport::new(&plan, &selection, log)),
+        Planned::Applied(report, record) => {
+            Either::B(JsReport::new(&report, &record, &selection, log))
+        }
+    })
+}
+
+impl Context {
+    /// The manager a call works with: the shared one, or, for a call with
+    /// its own lock wait, a new one over the same inventory, hints and
+    /// SSH options (their per-server limits are shared by every clone).
+    ///
+    /// # Arguments
+    ///
+    /// * `lock_wait` - The call's `lockWaitSecs`, if given
+    fn manager_for(&self, lock_wait: Option<Duration>) -> Arc<apvm_sites::SiteManager> {
+        let Some(wait) = lock_wait else {
+            return Arc::clone(&self.manager);
+        };
+        Arc::new(apvm_sites::SiteManager::new(
+            self.manager.inventory().clone(),
+            PluginHints::clone(&self.hints),
+            self.session.clone().with_lock_wait(wait),
+        ))
+    }
+}
+
+/// How a lifecycle call ended.
+enum Planned {
+    /// A dry run: the plan.
+    DryRun(BatchPlan<Unbound>),
+    /// Applied: the report, and the plan it applied.
+    Applied(Report, PlanRecord),
+}
+
+/// Plan, then apply unless `operation` is a dry run (plan §4.4; no
+/// confirmation: the call is the intent).
+///
+/// # Arguments
+///
+/// * `context` - The manager
+/// * `targets` - The sites
+/// * `operation` - What to do
+/// * `reporter` - Receives the events
+///
+/// # Errors
+///
+/// The library's refusal of the request or targets, or of binding the plan
+/// (no package is bound: none of these methods installs).
+async fn plan_and_apply(
+    context: &Context,
+    targets: &Targets,
+    operation: Operation,
+    reporter: &dyn SiteReporter,
+) -> Result<Planned, Rejection> {
+    let manager = context.manager_for(operation.lock_wait);
+    let planned = manager
+        .plan(operation.request, operation.options, targets, reporter)
+        .await
+        .map_err(sites)?;
+    if operation.dry_run {
+        return Ok(Planned::DryRun(planned));
+    }
+    let bound = planned.bind(Vec::new()).map_err(sites)?;
+    let record = PlanRecord::of(&bound);
+    let report = manager.apply(bound, reporter).await;
+    Ok(Planned::Applied(report, record))
 }
 
 /// One call's event receivers: the JS callback and the run log.
@@ -1179,7 +1475,7 @@ mod tests {
     }
 
     #[test]
-    fn run_wp_shares_the_manager_unless_it_has_its_own_lock_wait() {
+    fn a_call_shares_the_manager_unless_it_has_its_own_lock_wait() {
         let session = SessionOptions::new(SshOptions::new());
         let hints = PluginHints::new(Vec::new()).unwrap();
         let shared = apvm_sites::SiteManager::new(Inventory::new(), hints.clone(), session.clone());
@@ -1189,12 +1485,9 @@ mod tests {
             log_dir: None,
             session,
         };
-        let default = context.manager_for(&RunOptions::default());
+        let default = context.manager_for(None);
         assert!(Arc::ptr_eq(&default, &context.manager));
-        let own = context.manager_for(&RunOptions {
-            lock_wait: Some(Duration::ZERO),
-            ..RunOptions::default()
-        });
+        let own = context.manager_for(Some(Duration::ZERO));
         assert!(!Arc::ptr_eq(&own, &context.manager));
         assert_eq!(own.inventory(), context.manager.inventory());
     }
