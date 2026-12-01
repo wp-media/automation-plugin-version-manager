@@ -529,7 +529,8 @@ Works on the **plugins of the inventory's sites** over SSH, as the site's
 identity (see the probe under `apvm site`). Full reference:
 [references/sites.md](references/sites.md#apvm-wp-list--plugins-on-sites),
 [status queries](references/sites.md#apvm-wp-status--is-installed--is-active--assertions),
-[activate / deactivate](references/sites.md#apvm-wp-activate--deactivate--change-plugins).
+[activate / deactivate](references/sites.md#apvm-wp-activate--deactivate--change-plugins),
+[run](references/sites.md#apvm-wp-run--any-wp-cli-command).
 
 | Subcommand | Arguments |
 |------------|-----------|
@@ -539,6 +540,7 @@ identity (see the probe under `apvm site`). Full reference:
 | `is-active` | `TARGETS <SLUG>… [--network] [--quiet] [--json]` — `status --expect active` (`active-network` with `--network`) |
 | `activate` | `TARGETS PLUGINS [--network] [--keep-siblings] [--no-health-check] RUN` — each plugin activated in its own WP-CLI process, verified, then a boot check |
 | `deactivate` | `TARGETS PLUGINS [--no-load] RUN` — each verified; `--network` derived from the site |
+| `run` | `TARGETS [--timeout <SECS>] [-y\|--yes] [--json] [-j\|--jobs <N>] [--lock-wait <SECS>] -- <WP-CLI ARGS>…` — one WP-CLI command per site, arguments verbatim, under the site lock |
 
 **PLUGINS** = `<SLUG>… \| --project <NAME> \| --all [--exclude <SLUG>,…]`;
 **RUN** = `[--dry-run] [-y\|--yes] [--json] [-j\|--jobs <N>] [--lock-wait <SECS>]`.
@@ -642,6 +644,25 @@ identity (see the probe under `apvm site`). Full reference:
   refused input; 2 clap errors. `--json`: schema 1 (dry run, result or
   `aborted`; [reference](references/sites.md#--json-5)).
 
+- **Run** (`apvm wp run`; [reference](references/sites.md#apvm-wp-run--any-wp-cli-command)):
+  apvm's flags before `--`, WP-CLI's after (verbatim: no shell reads
+  them). WP-CLI globals other than `--url`, `--skip-plugins`,
+  `--skip-themes`, `--user`, `--format`, `--debug`, `--quiet` are refused
+  (`--exec`, `--require`, `--path`, …), and `shell`, `db cli`, `server`,
+  `package`, editors (`invalid_input`, before connecting). Read-only
+  commands (`plugin list|get|is-active…`, `option get`, `core version`,
+  `search-replace --dry-run`, …) run directly; anything else (`eval`
+  included: `runs arbitrary PHP`) asks `Run `wp …` on N sites (may
+  write)? [y/N]`, `-y` without a terminal (`confirmation_required`).
+  Runs as the site's identity and WordPress user (`--user=<ID>` unless
+  given); `--timeout` 1–1500 s. **One site:** WP-CLI's raw stdout/stderr
+  and **its exit status**; 255 = apvm could not run it (refused, SSH,
+  probe, lock, no confirmation). **Several:** a block per site (`── shop ·
+  exit 0`, `  | ` stdout, `  ! ` stderr, escaped), exit 0 only if every
+  site exited 0, else 1. `--json`: `{schema, operation: "run", command,
+  classification, ok, exit, sites: [{site, exit, ok, stdout, stderr,
+  truncated, elapsed_ms, wp_user, error, warnings}], warnings, log}`.
+
 ```sh
 apvm wp list -s shop                         # every plugin on one site
 apvm wp list -g qa backwpup-pro              # one plugin on a group's sites
@@ -657,6 +678,8 @@ apvm wp activate -g qa backwpup-pro -y          # switches backwpup off first
 apvm wp activate -s shop backwpup backwpup-pro --keep-siblings
 apvm wp deactivate -s shop broken-plugin --no-load   # recover a site it breaks
 apvm wp deactivate --all-sites --project backwpup --dry-run --json
+apvm wp run -s shop -- option get siteurl       # raw output, WP-CLI's exit code
+apvm wp run -g qa -y -- cache flush             # may write: -y without a terminal
 ```
 
 ---
@@ -796,6 +819,9 @@ Required for private repos and PR builds. Recommended for public repos
 | `Error: N of M sites failed the test` / `site '<id>' failed its test (<code>)` | `site test` (or `server test`) printed every result; at least one failed. Exit 1. With `--json` the report has `"ok": false`. |
 | `Error: N of M sites could not be listed` / `site '<id>' could not be listed (<code>)` | `apvm wp list` showed every site it could list and a `✗ <site>: <code>: …` line for each one it could not, with its `diagnose:` line (`apvm site test <site>` for SSH, sudo and probe codes, which prints remedies; otherwise the run log). Exit 1. |
 | `Error: N of M items not done` (`apvm wp activate`/`deactivate`) | The `Results` table says why per item (`<code>: …`, `stopped at:`). `health_check_failed`: the plugin broke WordPress and is still active; run the printed `recover:` command (`apvm wp deactivate <slug> -s <site> --no-load`). `site_locked`: another run holds the site; wait, or raise `--lock-wait`. `variant_conflict`: add `--keep-siblings`. |
+| `` `wp …` needs a confirmation (may write), but stdin is not a terminal: pass -y to run it `` (`apvm wp run`) | The command is not read-only (`eval`: `runs arbitrary PHP …`). Nothing ran; with one site the exit is 255. Rerun with `-y` if it is meant to write. |
+| `Error: <site>: <code>: …` exit 255 / `Error: N of M sites exited non-zero` (`apvm wp run`) | One site: apvm could not run the command (its `diagnose:` line says where to look); any other exit is WP-CLI's own. Several: the blocks show each site's output; `not run` blocks give the code. |
+| `<WP-CLI ARGS>[<i>]: …` (`apvm wp run`) | That argument is refused (a WP-CLI global such as `--exec`/`--require`/`--path`, an interactive or long-running command). Remove it; `--url`, `--user`, `--skip-plugins`, `--skip-themes`, `--format`, `--debug`, `--quiet` are allowed. |
 | `this run needs a confirmation (…), but stdin is not a terminal: pass -y …` | A switch of BackWPup free/pro asks first; stdin is not a terminal. Review the printed plan, then rerun with `-y` (or `--dry-run`). |
 | `Error: N of M checks not met` / `… could not be made` (exit 1 / 3) | `apvm wp status`/`is-*`: the table's `✗` rows were definitively not met (exit 1), or only `?` rows remain (unreachable site, probe failed, `pro-?`: exit 3; rerun, or `apvm site test <site>`). With `--quiet` nothing is printed: read the exit code. |
 | `Error: invalid server '<id>':` + one `--flag: …` line per problem | The listed flag values break a rule (see [references/sites.md](references/sites.md)); nothing was written. |
@@ -835,7 +861,8 @@ apvm cache verify           # integrity check (exits 1 on issues)
   guide (auto-detection, explicit prefixes, `tag:` / `release:` keyword refs).
 - [references/sites.md](references/sites.md) — the site inventory,
   `apvm server`, `apvm site`, `apvm group`, `apvm wp list`, `apvm wp
-  status|is-installed|is-active` and `apvm wp activate|deactivate` (flags,
+  status|is-installed|is-active`, `apvm wp activate|deactivate` and `apvm
+  wp run` (flags,
   rules, output, `--json`, error codes).
 - Source of truth: `crates/cli/src/main.rs`, `crates/cli/src/commands/*.rs`,
   and `crates/cli/README.md` in this repo.

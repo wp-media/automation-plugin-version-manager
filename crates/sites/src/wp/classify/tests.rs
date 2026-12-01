@@ -438,3 +438,29 @@ fn wp_clis_top_level_aliases_are_read_as_their_commands() {
     assert_eq!(of("option get sql"), WpClassification::ReadOnly);
     assert_eq!(of("help sql cli"), WpClassification::ReadOnly);
 }
+
+#[test]
+fn runs_php_is_eval_or_eval_file_as_the_command_only() {
+    for line in [
+        "eval echo",
+        "eval-file /tmp/x.php",
+        "--quiet eval echo",
+        "eval --skip-plugins echo",
+        "eval-file - --skip-themes",
+    ] {
+        let args: Vec<&str> = line.split(' ').collect();
+        assert!(runs_php(&args), "{line}");
+    }
+    for line in [
+        "option get eval",
+        "help eval",
+        "evaluate x",
+        "--eval",
+        "plugin list",
+        "eval-files x",
+    ] {
+        let args: Vec<&str> = line.split(' ').collect();
+        assert!(!runs_php(&args), "{line}");
+    }
+    assert!(!runs_php::<&str>(&[]));
+}
