@@ -6,19 +6,27 @@ import { chmod, mkdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { removeBestEffort } from './cleanup.js';
 import { CLEAN_EXIT, exitOf, PROCESS_PRELUDE, runStrictNode, stopAll } from './processes.js';
-import { FAKES, Lab, missingTool, recorder, rejection, RETRY_TEST_TIMEOUT_MS, settle, thrown } from './sites-lab.js';
+import {
+  FAKES,
+  LAB_CALL_WORST_MS,
+  Lab,
+  missingTool,
+  recorder,
+  rejection,
+  RETRY_TEST_TIMEOUT_MS,
+  settle,
+  thrown,
+} from './sites-lab.js';
 
 // SiteManager.runWp() / classifyWp() (plan §6.12, §11, P9.3). classifyWp is
 // pure; runWp runs hermetically over the lab (./sites-lab.ts): fake-ssh,
 // fake-sudo, fake-wp and the real site lock script in the lab's own `tmp`.
 
 /**
- * A test of one or two runs. Each run is eight fake-ssh calls (the probe's
- * five, then lock, command and release): about 1.5 s on an idle machine, but
- * 9–11 s measured under a load average near 60 with an endpoint scanner
- * checking every exec (each call is dozens of execs).
+ * A test of one or two runs (eight fake-ssh calls each: the probe's five,
+ * then lock, command and release), plus one call of headroom.
  */
-const RUN_TEST_TIMEOUT_MS = 60_000;
+const RUN_TEST_TIMEOUT_MS = 3 * LAB_CALL_WORST_MS;
 
 /** How long the process.exit() child may run (it waits up to 45 s for the command to start). */
 const STALL_CHILD_TIMEOUT_MS = 60_000;
