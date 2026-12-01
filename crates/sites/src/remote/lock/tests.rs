@@ -226,6 +226,19 @@ fn broken_and_foreign_locks_are_told_apart() {
 }
 
 #[test]
+fn only_a_directory_of_the_identity_s_uid_is_marked_mine() {
+    let raced = parse(b"broken\nlock 33\nstale\nlock 1001\n").unwrap();
+    assert!(!raced.current.as_ref().unwrap().mine, "unknown before");
+    let raced = raced.identified(33);
+    assert!(raced.broken.unwrap().mine);
+    assert!(!raced.current.unwrap().mine, "another uid");
+    // uid 33's name, but not a directory: never removable.
+    let file = parse(b"lock 33\nother\n").unwrap().identified(33);
+    assert!(!file.current.unwrap().mine);
+    assert_eq!(LockOutput::default().identified(33), LockOutput::default());
+}
+
+#[test]
 fn remote_text_is_escaped_and_bad_values_dropped() {
     let odd = parse(b"lock 33\n| by=\x1b[31mx\n| pid=-1\n| token=XYZ\n").unwrap();
     let odd = odd.current.unwrap();

@@ -329,6 +329,9 @@ impl ItemReport {
     }
 }
 
+/// Why an ownership check was skipped ([`SkipReason::OwnershipOff`]).
+pub const OWNERSHIP_OFF: &str = "not checked: the site's ownership policy is off";
+
 /// Why an item was skipped, in words.
 ///
 /// # Arguments
@@ -338,6 +341,7 @@ fn skip_message(reason: SkipReason) -> &'static str {
     match reason {
         SkipReason::NotInstalled => "not installed",
         SkipReason::AlreadyInstalled => "already installed",
+        SkipReason::OwnershipOff => OWNERSHIP_OFF,
     }
 }
 
@@ -574,6 +578,9 @@ mod tests {
             ItemReport::planned(&item(Disposition::Skipped(SkipReason::NotInstalled)), None);
         assert_eq!(skipped.outcome, Outcome::Skipped);
         assert_eq!(skipped.message.as_deref(), Some("not installed"));
+        let off = ItemReport::planned(&item(Disposition::Skipped(SkipReason::OwnershipOff)), None);
+        assert_eq!((off.outcome, off.code), (Outcome::Skipped, None));
+        assert_eq!(off.message.as_deref(), Some(OWNERSHIP_OFF));
         let blocked = ItemReport::planned(
             &item(Disposition::Blocked(BlockReason::WpUserMissing)),
             Some(&error()),

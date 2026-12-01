@@ -10,6 +10,8 @@
 //! - [`activate`], [`deactivate`]: `apvm wp activate | deactivate`.
 //! - [`uninstall`], [`reset`], [`delete`]: `apvm wp uninstall | reset |
 //!   delete`, two-phase removals.
+//! - [`ownership`]: `apvm wp ownership [--fix]`, and how ownership reports
+//!   read everywhere.
 //! - [`lifecycle`]: what the commands that change sites share: plan,
 //!   confirmation, apply, plan and result renderers, `--json`.
 //! - [`run`]: `apvm wp run`, one WP-CLI command passed through (one
@@ -25,6 +27,7 @@ pub mod deactivate;
 pub mod delete;
 pub mod lifecycle;
 pub mod list;
+pub mod ownership;
 pub mod render;
 pub mod reset;
 pub mod run;
@@ -53,8 +56,9 @@ enum WpAction {
     /// (read-only)
     List(list::ListArgs),
     /// Show or assert whether plugins are installed or active, which
-    /// version and variant (exit 0 met, 1 not met, 2 refused, 3 cannot
-    /// tell)
+    /// version and variant, and with --ownership whether their files'
+    /// owner, group and group bits match (exit 0 met, 1 not met, 2
+    /// refused, 3 cannot tell)
     Status(status::StatusArgs),
     /// Whether plugins are installed (exit 0 yes, 1 no, 2 refused, 3 cannot
     /// tell)
@@ -78,6 +82,9 @@ enum WpAction {
     /// Remove plugins' files, keeping their data: deactivate, then delete
     /// (asks first)
     Delete(delete::DeleteArgs),
+    /// Check plugin files' owner, group and group bits (--fix repairs as
+    /// the site's identity, never as root)
+    Ownership(ownership::OwnershipArgs),
     /// Run one WP-CLI command on the selected sites, its arguments after
     /// `--` taken verbatim (one site: raw output and WP-CLI's exit status,
     /// 255 when apvm could not run it; commands that may write ask first)
@@ -98,6 +105,7 @@ impl WpArgs {
             | WpAction::Uninstall(_)
             | WpAction::Reset(_)
             | WpAction::Delete(_)
+            | WpAction::Ownership(_)
             | WpAction::Run(_) => false,
         }
     }
@@ -124,6 +132,7 @@ impl WpArgs {
             WpAction::Uninstall(args) => args.execute(context, control_dir).await,
             WpAction::Reset(args) => args.execute(context, control_dir).await,
             WpAction::Delete(args) => args.execute(context, control_dir).await,
+            WpAction::Ownership(args) => args.execute(context, control_dir).await,
             WpAction::Run(args) => args.execute(context, control_dir).await,
         }
     }
