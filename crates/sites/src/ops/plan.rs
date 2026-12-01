@@ -6,8 +6,7 @@
 //!
 //! 1. two sources of one slug (`variant_conflict`);
 //! 2. site gates: `--network` on a single site (every item, `invalid_input`),
-//!    multisite (`multisite_unsupported`, until P10.2 opens the crate's
-//!    `MULTISITE_MUTATIONS` gate), `DISALLOW_FILE_MODS`
+//!    `DISALLOW_FILE_MODS`
 //!    (`file_mods_disallowed`), no WordPress user for lifecycle commands
 //!    (`wp_user_missing`, plan §6.16);
 //! 3. siblings that conflict when active, wanted active in one request
@@ -89,13 +88,6 @@ use crate::wp::{
     ActivationScope, DeactivateMode, InstallMode, Lookup, PluginList, PluginRow, PluginStatus,
     Slug, SubsiteActivations,
 };
-
-/// Whether plans may change a multisite (plan D14). Closed until P10.2,
-/// which removes this gate: every mutating item on a multisite is then
-/// blocked (`multisite_unsupported`) before the multisite rules (plan
-/// §6.11) add their reads and steps, which this phase builds and tests
-/// behind it ([`plan_gated`]).
-pub(crate) const MULTISITE_MUTATIONS: bool = false;
 
 /// A plan whose build sources are not built yet: it can be shown and
 /// confirmed, not applied.
@@ -387,30 +379,6 @@ pub fn plan(
     hints: &PluginHints,
     sites: &[SiteInput],
 ) -> Result<BatchPlan<Unbound>> {
-    plan_gated(request, options, hints, sites, MULTISITE_MUTATIONS)
-}
-
-/// [`plan`], with the multisite gate open or closed: the multisite rules
-/// run behind the gate (tests open it until P10.2 removes it).
-///
-/// # Arguments
-///
-/// * `request` - What to do
-/// * `options` - Run options that change what is allowed
-/// * `hints` - What apvm knows about its plugins
-/// * `sites` - What each reachable site reports, in target order
-/// * `multisite_mutations` - Whether a multisite may be changed
-///
-/// # Errors
-///
-/// As [`plan`].
-pub(crate) fn plan_gated(
-    request: OperationRequest,
-    options: PlanOptions,
-    hints: &PluginHints,
-    sites: &[SiteInput],
-    multisite_mutations: bool,
-) -> Result<BatchPlan<Unbound>> {
     let kind = request.kind();
     let (op, sources) = split(request);
     check_selection(&op, hints)?;
@@ -431,7 +399,6 @@ pub(crate) fn plan_gated(
         source_conflicts: &check.conflicts,
         options,
         hints,
-        multisite_mutations,
     };
     let drafts: Vec<SiteDraft> = sites.iter().map(|site| draft_site(&batch, site)).collect();
     let plans = drafts
@@ -559,8 +526,6 @@ struct Batch<'a> {
     options: PlanOptions,
     /// Plugin knowledge.
     hints: &'a PluginHints,
-    /// Whether a multisite may be changed ([`MULTISITE_MUTATIONS`]).
-    multisite_mutations: bool,
 }
 
 /// A site's plan before ordering, kept to finish it again at bind.
@@ -1915,7 +1880,7 @@ fn block_sibling_conflicts(batch: &Batch<'_>, items: &mut [ItemDraft]) {
 
 /// Block items the site does not allow: every item when `--network` is
 /// asked on a single site (an input error, whatever the item's state, plan
-/// §6.11); any change on a multisite (until P10); file changes under
+/// §6.11); file changes under
 /// `DISALLOW_FILE_MODS` without `--allow-file-mods`; WP-CLI lifecycle
 /// commands without a WordPress user (an ownership check runs).
 ///
@@ -1932,12 +1897,9 @@ fn apply_gates(batch: &Batch<'_>, facts: &PlanFacts, items: &mut [ItemDraft]) {
         return;
     }
     let file_mods = facts.disallow_file_mods && !batch.options.allow_file_mods;
-    let multisite_closed = facts.multisite && !batch.multisite_mutations;
     for item in items.iter_mut().filter(|item| item.acts()) {
         let any = |test: fn(&Action) -> bool| item.steps.iter().any(|(_, a, _)| test(a));
-        let reason = if multisite_closed && any(Action::mutates) {
-            Some(BlockReason::MultisiteUnsupported)
-        } else if file_mods && any(Action::changes_files) {
+        let reason = if file_mods && any(Action::changes_files) {
             Some(BlockReason::FileModsDisallowed)
         } else if facts.wp_user_missing && any(Action::needs_wp_user) {
             Some(BlockReason::WpUserMissing)

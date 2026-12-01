@@ -132,9 +132,6 @@ pub enum Code {
     /// The site sets `DISALLOW_FILE_MODS`, and the step would change plugin
     /// files (`file_mods_disallowed`).
     FileModsDisallowed,
-    /// The site is a multisite, where apvm does not change plugins yet
-    /// (`multisite_unsupported`).
-    MultisiteUnsupported,
     /// What a site reports cannot tell which plugin a slug names, or its
     /// status (`undetermined`).
     Undetermined,
@@ -229,7 +226,6 @@ impl Code {
             Self::InternalError => "internal_error",
             Self::VariantConflict => "variant_conflict",
             Self::FileModsDisallowed => "file_mods_disallowed",
-            Self::MultisiteUnsupported => "multisite_unsupported",
             Self::Undetermined => "undetermined",
             Self::ExpectationNotMet => "expectation_not_met",
             Self::NotInstalled => "not_installed",
@@ -758,7 +754,6 @@ mod tests {
         assert_eq!(Code::InternalError.as_str(), "internal_error");
         assert_eq!(Code::VariantConflict.as_str(), "variant_conflict");
         assert_eq!(Code::FileModsDisallowed.as_str(), "file_mods_disallowed");
-        assert_eq!(Code::MultisiteUnsupported.as_str(), "multisite_unsupported");
         assert_eq!(Code::Undetermined.as_str(), "undetermined");
         assert_eq!(Code::ExpectationNotMet.as_str(), "expectation_not_met");
         assert_eq!(Code::NotInstalled.as_str(), "not_installed");

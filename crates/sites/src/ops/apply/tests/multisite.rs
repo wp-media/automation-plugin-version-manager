@@ -1,9 +1,8 @@
 //! Deactivations on the other sites of a multisite network before a
-//! removal (plan §6.11), run over [`FakeSite`] from plans made with the
-//! multisite gate open (P10.2 removes it).
+//! removal (plan §6.11), run over [`FakeSite`].
 
 use super::*;
-use crate::ops::plan::plan_gated;
+use crate::ops::plan::plan;
 
 /// The bound plan of `request` on a multisite whose current site has
 /// `rows` and whose other sites activated `subsites` (`(id, slugs)`).
@@ -49,7 +48,7 @@ fn planned_network(
     let json = subsites_json(1, subsites, main);
     let output = CommandOutput::new(0, json.as_bytes(), b"");
     input.subsites = Some(parse::subsite_activations(&output).unwrap().value);
-    let batch = plan_gated(request, PlanOptions::default(), &hints(), &[input], true).unwrap();
+    let batch = plan(request, PlanOptions::default(), &hints(), &[input]).unwrap();
     assert!(batch.is_complete(), "{:?}", batch.sites()[0].pending_reads);
     batch.bind(Vec::new()).unwrap()
 }

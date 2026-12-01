@@ -605,10 +605,8 @@ action and one `Verify` predicate each, with `guards`), notes and warnings.
 - **`--no-load`:** skips by WP-CLI's plugin name; when other plugins share
   it (`hello.php` and `hello/x.php`), the plan warns
   (`PlanWarning::NoLoadSkipsOthers`): they are not loaded either.
-- **Multisite (plan §6.11):** every change is `multisite_unsupported` until
-  P10.2 opens the gate (`MULTISITE_MUTATIONS`); behind it, a network-only
-  plugin (its package's `Network` header, else the `PLUGIN_HEADERS` read:
-  `pending_reads.headers`) is activated with `--network` and verified
+- **Multisite (plan §6.11, P10.2):** a network-only plugin (its package's
+  `Network` header, else the `PLUGIN_HEADERS` read: `pending_reads.headers`) is activated with `--network` and verified
   `active-network` (WP-CLI network-activates it anyway); a built package's
   header applies at `bind`. A restore of a site activation of such a
   plugin is never widened silently: `--network` plus
@@ -804,9 +802,8 @@ before the first step (`SessionOptions::with_lock_wait`, default 60 s).
 - plan items' block codes (`BlockReason::code`): `not_installed`,
   `already_installed`, `unmanaged_plugin`, `undetermined`,
   `variant_conflict`, `file_mods_disallowed` (also at apply, when the
-  fresh probe finds the constant), `multisite_unsupported`,
-  `dependency_cycle`, `requirements_unmet`, `wp_user_missing`, and
-  `invalid_input` (`--network` on a single site).
+  fresh probe finds the constant), `dependency_cycle`,
+  `requirements_unmet`, `wp_user_missing`, and `invalid_input` (`--network` on a single site).
 - `ownership_unfixable`: a plugin's ownership still mismatches after the
   repairs apvm may run (§ Ownership).
 - `insufficient_space`, `upload_corrupted`, `staging_failed`: staging's
@@ -828,7 +825,8 @@ cargo test -p apvm-sites
 
 **For other crates' tests**, the `test-support` feature (dev-dependencies
 only) makes `test_support` public: `FakeSite` (the crate's own fake site:
-probe, list, lock, staging, install, lifecycle, ownership), `manager`
+probe, list, lock, staging, install, lifecycle, ownership; a single site,
+or with `FakeSite::multisite` a network's main site), `manager`
 (a real `SiteManager` over fake sites) and `Transports` /
 `SiteManager::with_transports`. Queue one probe right before each plan and
 apply (`FakeSite::queue_probes`).

@@ -1008,6 +1008,38 @@ fn real_manager(plugins: &[(&str, &str)]) -> (SiteManager, FakeSite) {
     (manager, site)
 }
 
+/// [`real_manager`] over the main site of a multisite network.
+fn real_multisite_manager(plugins: &[(&str, &str)]) -> (SiteManager, FakeSite) {
+    let site = FakeSite::multisite(plugins);
+    site.queue_probes(1);
+    let manager = test_support::manager(&[("shop", &site)], known_hints()).expect("manager");
+    (manager, site)
+}
+
+/// Built packages of one network-only (`Network: true`) zip of `folder`,
+/// in a private directory.
+fn network_only_built(folder: &str) -> BuiltPackages {
+    let dir = private_dir().expect("dir");
+    let path = dir.path().join(format!("{folder}.zip"));
+    let file = std::fs::File::create(&path).expect("create zip");
+    let mut zip = zip::ZipWriter::new(file);
+    let main = "<?php\n/**\n * Plugin Name: Demo\n * Version: 1.0.0\n * Network: true\n */\n";
+    zip.start_file(
+        format!("{folder}/{folder}.php"),
+        SimpleFileOptions::default(),
+    )
+    .expect("start file");
+    zip.write_all(main.as_bytes()).expect("write file");
+    zip.finish().expect("finish zip");
+    let package = PluginPackage::inspect(path, &known_hints()).expect("a package");
+    assert!(package.headers().network, "network-only");
+    BuiltPackages {
+        packages: vec![package],
+        output: output_with(Vec::new()),
+        dir,
+    }
+}
+
 /// The position of `op` in `ops`.
 fn position(ops: &[String], op: &str) -> usize {
     let found = ops.iter().position(|seen| seen == op);
@@ -1109,6 +1141,48 @@ async fn a_reinstall_runs_through_the_real_manager_after_its_owner_check() {
     let uninstall = position(&ops, "uninstall wp-rocket");
     assert!(check < position(&ops, "stage create"), "{ops:?}");
     assert!(uninstall < position(&ops, "install wp-rocket"), "{ops:?}");
+}
+
+#[tokio::test]
+async fn a_network_only_build_bound_on_a_multisite_is_refused_unless_allowed() {
+    // WP Rocket is active on the main site alone; the reinstall restores
+    // the activation, and only the built package says it is network-only:
+    // binding adds `network_restore` after the plan was confirmed (P8.5).
+    let request = rocket_request().policy(IfInstalled::Reinstall);
+    let (manager, site) = real_multisite_manager(&[("wp-rocket", "active")]);
+    let calls = Calls::default();
+    let packager = FakePackager::returning(Ok(network_only_built("wp-rocket")), &calls);
+    let error = deploy_error(install_rocket(&manager, &packager, &request).await);
+    assert_eq!(error.code(), "confirmation_required");
+    let DeployError::ConfirmationRequired { reasons } = error else {
+        panic!("expected confirmation_required, got {error:?}");
+    };
+    assert_eq!(reasons, [restore("shop", "wp-rocket")]);
+    // Refused before the apply: nothing staged or changed.
+    assert_eq!(asked(&calls), ["make"]);
+    assert_eq!(site.status("wp-rocket"), "active");
+    let ops = site.ops();
+    assert!(
+        !ops.iter()
+            .any(|op| op.starts_with("stage") || op.starts_with("uninstall")),
+        "{ops:?}"
+    );
+    // Allowed: applied, the activation restored network-wide.
+    let (manager, site) = real_multisite_manager(&[("wp-rocket", "active")]);
+    let packager =
+        FakePackager::returning(Ok(network_only_built("wp-rocket")), &calls).probing(&site);
+    let request = request.allow_bind_confirmations(true);
+    let outcome = install_rocket(&manager, &packager, &request)
+        .await
+        .expect("outcome");
+    assert!(outcome.report.ok(), "{:?}", outcome.report);
+    assert_eq!(outcome.report.sites[0].items[0].outcome, Outcome::Done);
+    assert_eq!(site.status("wp-rocket"), "active-network");
+    let ops = site.ops();
+    assert!(
+        position(&ops, "uninstall wp-rocket") < position(&ops, "install wp-rocket"),
+        "{ops:?}"
+    );
 }
 
 #[tokio::test]
