@@ -289,6 +289,7 @@ fn the_worst_verdict_wins_not_met_then_undetermined_then_met() {
                     check,
                 })
                 .collect(),
+            unselected: Vec::new(),
             warnings: Vec::new(),
         }),
     };
@@ -564,6 +565,112 @@ async fn all_shows_every_regular_plugin_and_tells_what_it_left_out() {
     );
     let warnings: Vec<String> = status.warnings.iter().map(ToString::to_string).collect();
     assert_eq!(warnings, ["excluded 'nope' is not installed here"]);
+}
+
+/// A list `--all` cannot fully select: akismet (active), an unknown
+/// status, a regular plugin apvm cannot name, `gone` of an unknown status,
+/// a must-use plugin.
+const PARTLY_SELECTABLE: &str = concat!(
+    "[",
+    r#"{"name":"akismet","status":"active","version":"5.0","file":"akismet/akismet.php","title":"A"},"#,
+    r#"{"name":"odd","status":"paused","version":"1","file":"odd/odd.php","title":"O"},"#,
+    r#"{"name":"My Plugin","status":"inactive","version":"2","file":"My Plugin/my.php","title":"M"},"#,
+    r#"{"name":"gone","status":"paused","version":"1","file":"gone/gone.php","title":"G"},"#,
+    r#"{"name":"mu","status":"must-use","version":"","file":"mu.php","title":"MU"}"#,
+    "]"
+);
+
+#[tokio::test]
+async fn all_under_an_assertion_shows_what_it_cannot_select_as_undetermined() {
+    let fake = FakeTransport::new(replies([Reply::ok(PARTLY_SELECTABLE)]));
+    let plugins = PluginSelection::All {
+        exclude: vec![slug("gone")],
+    };
+    let expect = Expectations::new().with_state(ExpectedState::Active);
+    let status = query_one(&fake, plugins, expect).await;
+    assert_eq!(rows(&status), ["akismet active - met"]);
+    // Each kind is one undetermined row; `gone` is excluded by name; the
+    // must-use plugin is not --all's.
+    let unselected: Vec<(Option<&str>, Unselectable, String)> = status
+        .unselected
+        .iter()
+        .map(|u| (u.file.as_deref(), u.why, u.to_string()))
+        .collect();
+    assert_eq!(
+        unselected,
+        [
+            (
+                Some("odd/odd.php"),
+                Unselectable::UnknownStatus,
+                "'odd/odd.php' has a status apvm does not know ('paused'); --all cannot check it"
+                    .to_string()
+            ),
+            (
+                Some("My Plugin/my.php"),
+                Unselectable::Unnameable,
+                "'My Plugin/my.php' cannot be named in a WP-CLI command; --all cannot check it"
+                    .to_string()
+            ),
+        ]
+    );
+    assert_eq!(status.unselected[1].status, PluginStatus::Inactive);
+    assert_eq!(status.verdict(), Verdict::Undetermined);
+    // The rows replace the warnings; `gone` is not "not installed".
+    assert_eq!(status.warnings, []);
+    assert_eq!(fake.remaining(), 0);
+}
+
+#[tokio::test]
+async fn each_kind_left_out_alone_makes_an_assertion_over_all_undetermined() {
+    let akismet = r#"{"name":"akismet","status":"active","version":"5.0","file":"akismet/akismet.php","title":"A"}"#;
+    use Unselectable::{UnknownStatus, Unnameable, Unreadable};
+    let cases: [(&str, &[Unselectable]); 3] = [
+        (
+            r#"{"name":"odd","status":"paused","version":"1","file":"odd/odd.php","title":"O"}"#,
+            &[UnknownStatus],
+        ),
+        (
+            r#"{"name":"My Plugin","status":"inactive","version":"2","file":"My Plugin/my.php","title":"M"}"#,
+            &[Unnameable],
+        ),
+        // A row without a file may be the one WP-CLI takes for any slug, so
+        // akismet cannot be named either.
+        (
+            r#"{"name":null,"status":"inactive","version":"3","file":null,"title":"Bad"}"#,
+            &[Unnameable, Unreadable],
+        ),
+    ];
+    for (extra, why) in cases {
+        let list = format!("[{akismet},{extra}]");
+        let all = || PluginSelection::All {
+            exclude: Vec::new(),
+        };
+        let expect = Expectations::new().with_state(ExpectedState::Active);
+        let fake = FakeTransport::new(replies([Reply::ok(list.clone())]));
+        let status = query_one(&fake, all(), expect).await;
+        let whys: Vec<Unselectable> = status.unselected.iter().map(|u| u.why).collect();
+        assert_eq!(whys, why, "{extra}");
+        // Only an unreadable row has no file to show.
+        for unselected in &status.unselected {
+            let unreadable = unselected.why == Unreadable;
+            assert_eq!(unselected.file.is_none(), unreadable, "{extra}");
+        }
+        assert_eq!(status.verdict(), Verdict::Undetermined, "{extra}");
+        // A plain query only warns: nothing is asserted of it.
+        let fake = FakeTransport::new(replies([Reply::ok(list)]));
+        let status = query_one(&fake, all(), Expectations::new()).await;
+        assert_eq!(status.unselected, [], "{extra}");
+        assert_eq!(status.verdict(), Verdict::Met, "{extra}");
+        assert!(!status.warnings.is_empty(), "{extra}");
+    }
+    // Named slugs and projects never have unselected rows.
+    let fake = FakeTransport::new(replies([Reply::ok(PARTLY_SELECTABLE)]));
+    let expect = Expectations::new().with_state(ExpectedState::Active);
+    let status = query_one(&fake, named(&["akismet"]), expect).await;
+    assert_eq!(
+        (status.unselected.len(), status.verdict()),
+        (0, Verdict::Met)
+    );
 }
 
 #[tokio::test]

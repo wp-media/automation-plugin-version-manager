@@ -25,7 +25,7 @@ use std::sync::Arc;
 use super::events::SiteCommands;
 use super::list::{ListWarning, ListedPlugin, SiteRead, list_warnings, read_site, report_warnings};
 use super::model::{PlanFacts, PlanWarning, PluginSelection, SiteInput, SiteVariant, Undetermined};
-use super::plan::{Observation, observe, select};
+use super::plan::{AllPick, Observation, observe, pick_for_all, select};
 use super::runner::{Retries, Runner, SiteRun};
 use crate::error::{Code, Error, Result};
 use crate::hints::PluginHints;
@@ -562,20 +562,81 @@ pub struct StatusRow {
     pub check: Check,
 }
 
+/// A plugin `--all` cannot select, under an assertion: it is shown as an
+/// undetermined row (no slug), so an assertion over `--all` is never met
+/// by leaving a plugin out (plan §6.15).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unselected {
+    /// Its main file (raw text from the site); `None` when WP-CLI could not
+    /// print it.
+    pub file: Option<String>,
+    /// Its status as listed (raw for an unknown one).
+    pub status: PluginStatus,
+    /// Why `--all` cannot select it.
+    pub why: Unselectable,
+}
+
+impl Unselected {
+    /// Always [`Verdict::Undetermined`]: whether it meets the expectations
+    /// cannot be told.
+    pub fn verdict(&self) -> Verdict {
+        Verdict::Undetermined
+    }
+}
+
+impl std::fmt::Display for Unselected {
+    /// Why it cannot be checked, its file quoted and escaped.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let file = self.file.as_deref().map(quoted);
+        match (&self.why, file) {
+            (Unselectable::Unreadable, _) | (_, None) => {
+                f.write_str("a plugin whose file name is not valid UTF-8; --all cannot check it")
+            }
+            (Unselectable::UnknownStatus, Some(file)) => write!(
+                f,
+                "{file} has a status apvm does not know ({}); --all cannot check it",
+                quoted(self.status.as_str())
+            ),
+            (Unselectable::Unnameable, Some(file)) => write!(
+                f,
+                "{file} cannot be named in a WP-CLI command; --all cannot check it"
+            ),
+        }
+    }
+}
+
+/// Why `--all` cannot select a plugin it would otherwise include.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Unselectable {
+    /// A status this build does not know.
+    UnknownStatus,
+    /// A regular plugin apvm cannot name in a WP-CLI command.
+    Unnameable,
+    /// A plugin whose name or file WP-CLI could not print (not valid
+    /// UTF-8).
+    Unreadable,
+}
+
 /// One site's rows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SiteStatus {
     /// One row per requested plugin, absent ones included, in the order
     /// requested (`--all`: WP-CLI's order).
     pub rows: Vec<StatusRow>,
+    /// `--all` under an assertion: the plugins it cannot select, each
+    /// undetermined (empty otherwise: a plain query warns instead).
+    pub unselected: Vec<Unselected>,
     /// What is worth telling about the site's plugins.
     pub warnings: Vec<StatusWarning>,
 }
 
 impl SiteStatus {
-    /// The worst of the rows' verdicts (met without rows).
+    /// The worst of the rows' verdicts, any [`Unselected`] undetermined
+    /// (met without rows).
     pub fn verdict(&self) -> Verdict {
-        Verdict::worst(self.rows.iter().map(|row| row.check.verdict()))
+        let rows = self.rows.iter().map(|row| row.check.verdict());
+        Verdict::worst(rows.chain(self.unselected.iter().map(Unselected::verdict)))
     }
 }
 
@@ -816,8 +877,11 @@ pub async fn status_site(
     }
     let mut list_warns = Vec::new();
     let observed = observe_all(&read, &input, &slugs, hints, &mut list_warns, reporter).await?;
+    let unselected = unselected_rows(query, &input.plugins);
     let unnamed = match query.plugins {
         PluginSelection::Slugs(_) => 0,
+        // Each one is an `Unselected` row already.
+        _ if is_checked_all(query) => 0,
         _ => read.list.unnamed(),
     };
     let mut warnings: Vec<StatusWarning> = list_warnings(&read.notices, unnamed)
@@ -825,7 +889,10 @@ pub async fn status_site(
         .chain(list_warns)
         .map(StatusWarning::List)
         .collect();
-    warnings.extend(selection.into_iter().map(StatusWarning::Selection));
+    let selection = selection
+        .into_iter()
+        .filter(|warning| !is_checked_all(query) || !is_unselectable_warning(warning));
+    warnings.extend(selection.map(StatusWarning::Selection));
     report_warnings(reporter, site, &warnings);
     let rows = slugs
         .into_iter()
@@ -836,7 +903,79 @@ pub async fn status_site(
             observed,
         })
         .collect();
-    Ok(SiteStatus { rows, warnings })
+    Ok(SiteStatus {
+        rows,
+        unselected,
+        warnings,
+    })
+}
+
+/// Whether `query` is `--all` under an assertion: what `--all` cannot
+/// select is then shown as undetermined rows, not warnings.
+///
+/// # Arguments
+///
+/// * `query` - The plugins and expectations
+fn is_checked_all(query: Query<'_>) -> bool {
+    matches!(query.plugins, PluginSelection::All { .. }) && query.expectations.is_assertion()
+}
+
+/// Whether `warning` tells of a plugin `--all` could not select (each an
+/// [`Unselected`] row under an assertion).
+///
+/// # Arguments
+///
+/// * `warning` - A selection warning
+fn is_unselectable_warning(warning: &PlanWarning) -> bool {
+    matches!(
+        warning,
+        PlanWarning::UnknownStatus { .. }
+            | PlanWarning::Unmanageable { .. }
+            | PlanWarning::UnreadableRows { .. }
+    )
+}
+
+/// `--all` under an assertion: every plugin of `list` it cannot select
+/// ([`pick_for_all`]), in WP-CLI's order, then each unreadable one. A row
+/// is left out only when `--exclude` names it reliably: its WP-CLI name
+/// (folder, or file without `.php`) is an excluded slug; an unreadable
+/// one has none, so it is always shown. Empty for any other query.
+///
+/// # Arguments
+///
+/// * `query` - The plugins and expectations
+/// * `list` - The site's `plugin list`
+fn unselected_rows(query: Query<'_>, list: &PluginList) -> Vec<Unselected> {
+    let PluginSelection::All { exclude } = query.plugins else {
+        return Vec::new();
+    };
+    if !query.expectations.is_assertion() {
+        return Vec::new();
+    }
+    let excluded = |row: &PluginRow| exclude.iter().any(|slug| slug.as_str() == row.fetch_name());
+    let mut unselected: Vec<Unselected> = list
+        .rows()
+        .iter()
+        .filter(|row| !excluded(row))
+        .filter_map(|row| {
+            let why = match pick_for_all(list, row) {
+                AllPick::UnknownStatus(_) => Unselectable::UnknownStatus,
+                AllPick::Unnameable => Unselectable::Unnameable,
+                AllPick::Selected(_) | AllPick::NotRegular => return None,
+            };
+            Some(Unselected {
+                file: Some(row.file().to_string()),
+                status: row.status().clone(),
+                why,
+            })
+        })
+        .collect();
+    unselected.extend(list.unreadable_fetchable().map(|status| Unselected {
+        file: None,
+        status: status.clone(),
+        why: Unselectable::Unreadable,
+    }));
+    unselected
 }
 
 /// The plugins `plugins` names on the site (the planner's per-site

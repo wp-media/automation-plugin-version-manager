@@ -24,8 +24,8 @@ use std::sync::Arc;
 use apvm_sites::ops::model::{PluginSelection, SiteVariant};
 use apvm_sites::ops::runner::SiteRun;
 use apvm_sites::ops::status::{
-    Check, Expectations, ExpectedState, Observed, Query, SiteStatus, StatusRow, Verdict,
-    check_query, status,
+    Check, Expectations, ExpectedState, Observed, Query, SiteStatus, StatusRow, Unselected,
+    Verdict, check_query, status,
 };
 use apvm_sites::remote::{HostKeyPolicy, Transport};
 use apvm_sites::wp::Slug;
@@ -445,12 +445,15 @@ pub struct SiteResult<'a> {
     pub outcome: Result<&'a SiteStatus, &'a Error>,
 }
 
-/// One line of the report: a row, or a requested plugin on a site that
-/// could not be read.
+/// One line of the report: a row, a plugin `--all` could not select
+/// (under an assertion), or a requested plugin on a site that could not be
+/// read.
 #[derive(Debug, Clone, Copy)]
 pub enum Line<'a> {
     /// A checked row.
     Row(&'a StatusRow),
+    /// A plugin `--all` could not select: undetermined, without a slug.
+    Unselected(&'a Unselected),
     /// A plugin (`None`: a `--project`/`--all` selection) on a failed site.
     Failed(Option<&'a Slug>, &'a Error),
 }
@@ -501,7 +504,11 @@ impl<'a> Report<'a> {
         let mut lines = Vec::new();
         for site in &sites {
             match site.outcome {
-                Ok(status) => lines.extend(status.rows.iter().map(|row| (site.id, Line::Row(row)))),
+                Ok(status) => {
+                    lines.extend(status.rows.iter().map(|row| (site.id, Line::Row(row))));
+                    let unselected = status.unselected.iter().map(Line::Unselected);
+                    lines.extend(unselected.map(|line| (site.id, line)));
+                }
                 Err(error) => match plugins {
                     PluginSelection::Slugs(slugs) => lines.extend(
                         slugs
@@ -708,6 +715,7 @@ impl<'a> Report<'a> {
 fn line_verdict(line: &Line<'_>) -> Verdict {
     match line {
         Line::Row(row) => row.check.verdict(),
+        Line::Unselected(unselected) => unselected.verdict(),
         Line::Failed(..) => Verdict::Undetermined,
     }
 }
@@ -720,6 +728,7 @@ fn line_verdict(line: &Line<'_>) -> Verdict {
 fn line_code(line: &Line<'_>) -> Option<Code> {
     match line {
         Line::Row(row) => row.check.code(),
+        Line::Unselected(_) => Some(Code::Undetermined),
         Line::Failed(_, error) => Some(error.code()),
     }
 }
@@ -736,6 +745,12 @@ fn line_cells(line: &Line<'_>) -> Vec<String> {
         Line::Failed(slug, _) => vec![
             slug.map_or_else(dash, ToString::to_string),
             unknown(),
+            unknown(),
+            unknown(),
+        ],
+        Line::Unselected(unselected) => vec![
+            dash(),
+            printable(unselected.status.as_str()),
             unknown(),
             unknown(),
         ],
@@ -767,6 +782,7 @@ fn line_cells(line: &Line<'_>) -> Vec<String> {
 fn check_cell(line: &Line<'_>) -> String {
     match line {
         Line::Failed(_, error) => format!("? {}", error.code()),
+        Line::Unselected(unselected) => format!("? {}", printable(&unselected.to_string())),
         Line::Row(row) => match &row.check {
             Check::Met => "✓".into(),
             Check::NotMet(_) => format!("✗ {}", printable(&row.check.to_string())),
@@ -799,7 +815,7 @@ struct RowJson<'a> {
     /// The site id.
     site: &'a str,
     /// The slug (`null`: a `--project`/`--all` selection on a failed
-    /// site).
+    /// site, or a plugin `--all` could not select).
     plugin: Option<&'a str>,
     /// `absent`, WP-CLI's status, or `null` when it cannot be told.
     status: Option<&'a str>,
@@ -809,7 +825,8 @@ struct RowJson<'a> {
     variant: Option<&'a str>,
     /// Whether `variant` names the variant; `null` without one.
     variant_known: Option<bool>,
-    /// The main file, when installed.
+    /// The main file, when installed (or `--all` could not select it and
+    /// WP-CLI printed it).
     file: Option<&'a str>,
     /// `met`, `not_met`, `undetermined`; `null` for a told row of a
     /// plain query.
@@ -870,6 +887,12 @@ fn row_json<'a>(site: &'a str, line: &Line<'a>, assertion: bool) -> RowJson<'a> 
             json.plugin = slug.map(Slug::as_str);
             json.code = Some(error.code().as_str());
             json.message = Some(error.to_string());
+        }
+        Line::Unselected(unselected) => {
+            json.status = Some(unselected.status.as_str());
+            json.file = unselected.file.as_deref();
+            json.code = Some(Code::Undetermined.as_str());
+            json.message = Some(unselected.to_string());
         }
         Line::Row(row) => {
             json.plugin = Some(row.plugin.as_str());
