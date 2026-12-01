@@ -98,6 +98,20 @@ pub enum Failure {
         /// The first failed site's stable code.
         code: &'static str,
     },
+    /// A status query (`apvm wp status`, `is-installed`, `is-active`)
+    /// whose expectations are not all met, or not all checked: its report,
+    /// `--json` included, is already printed (unless quiet). Exits 1 when
+    /// one is not met, else 3 (plan §5.5).
+    Unmet {
+        /// How many checks were not met or not made.
+        message: String,
+        /// `expectation_not_met`, or the first undetermined row's code.
+        code: &'static str,
+        /// The exit code: 1 or 3.
+        exit: u8,
+        /// `--quiet`: nothing is printed, not even this message.
+        quiet: bool,
+    },
 }
 
 impl Failure {
@@ -109,14 +123,32 @@ impl Failure {
             Self::ConfirmationRequired(_) | Self::Prompt(_) => CONFIRMATION_REQUIRED,
             Self::Changed(_) => Code::InventoryChanged.as_str(),
             Self::Json(_) => INTERNAL_ERROR,
-            Self::TestFailed { code, .. } | Self::SitesFailed { code, .. } => code,
+            Self::TestFailed { code, .. }
+            | Self::SitesFailed { code, .. }
+            | Self::Unmet { code, .. } => code,
         }
+    }
+
+    /// The process exit code: [`Failure::Unmet`]'s own (1 or 3), else 1.
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            Self::Unmet { exit, .. } => *exit,
+            _ => 1,
+        }
+    }
+
+    /// Whether nothing at all may be printed about it (`--quiet`).
+    pub fn is_silent(&self) -> bool {
+        matches!(self, Self::Unmet { quiet: true, .. })
     }
 
     /// Whether the command already printed its own report of this failure
     /// (so no `--json` error document follows it).
     fn reported(&self) -> bool {
-        matches!(self, Self::TestFailed { .. } | Self::SitesFailed { .. })
+        matches!(
+            self,
+            Self::TestFailed { .. } | Self::SitesFailed { .. } | Self::Unmet { .. }
+        )
     }
 
     /// The located problems: the library's, else none.
@@ -168,7 +200,8 @@ impl std::fmt::Display for Failure {
             | Self::ConfirmationRequired(message)
             | Self::Changed(message)
             | Self::TestFailed { message, .. }
-            | Self::SitesFailed { message, .. } => f.write_str(message),
+            | Self::SitesFailed { message, .. }
+            | Self::Unmet { message, .. } => f.write_str(message),
             Self::Prompt(error) => write!(f, "cannot ask for confirmation: {error}"),
             Self::Json(error) => write!(f, "cannot write the JSON output: {error}"),
         }

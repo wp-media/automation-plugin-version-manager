@@ -1,0 +1,721 @@
+//! `status`: the expectations table and row checks (pure), the verdict's
+//! precedence, input checks, and sites over [`FakeTransport`] (absent
+//! rows, `--project`/`--all` expansion, variants, a hidden plugin resolved
+//! by `REGULAR_PLUGINS`, an unreachable site through
+//! [`SiteManager::status`](crate::SiteManager::status)).
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use super::*;
+use crate::SiteManager;
+use crate::inventory::{Inventory, Server, Site, Targets};
+use crate::ops::list::ListedVariant;
+use crate::ops::list::tests::{Events, LIST, hints, markers, replies, sites, slug};
+use crate::ops::variants::{MARKER_ABSENT as ABSENT, MARKER_FOUND as FOUND};
+use crate::remote::fake::{FakeTransport, Reply};
+
+// ── Pure ────────────────────────────────────────────────────────────────
+
+/// An installed plugin of `status`, version `1.0`, with `variant` (a name,
+/// or a label ending in `?` for an unknown one).
+///
+/// # Arguments
+///
+/// * `status` - Its status
+/// * `variant` - Its variant, if it has variants
+fn installed(status: PluginStatus, variant: Option<&str>) -> Observed {
+    Observed::Installed(ListedPlugin {
+        name: "p".into(),
+        status,
+        version: Some("1.0".into()),
+        file: "p/p.php".into(),
+        title: None,
+        variant: variant.map(|label| ListedVariant {
+            detected: if label.ends_with('?') {
+                SiteVariant::Unknown
+            } else {
+                SiteVariant::Known(label.into())
+            },
+            label: label.into(),
+        }),
+    })
+}
+
+/// Every state a plugin can be observed in, with a short name.
+fn observations() -> Vec<(&'static str, Observed)> {
+    vec![
+        ("absent", Observed::Absent),
+        ("active", installed(PluginStatus::Active, None)),
+        ("network", installed(PluginStatus::ActiveNetwork, None)),
+        ("inactive", installed(PluginStatus::Inactive, None)),
+        ("must-use", installed(PluginStatus::MustUse, None)),
+        ("dropin", installed(PluginStatus::Dropin, None)),
+    ]
+}
+
+#[test]
+fn every_expected_state_against_every_observed_status() {
+    // Columns: absent, active, active-network, inactive, must-use, dropin
+    // (plan §6.15's table).
+    let table = [
+        (ExpectedState::Installed, [0, 1, 1, 1, 1, 1]),
+        (ExpectedState::Absent, [1, 0, 0, 0, 0, 0]),
+        (ExpectedState::Active, [0, 1, 1, 0, 0, 0]),
+        (ExpectedState::ActiveNetwork, [0, 0, 1, 0, 0, 0]),
+        (ExpectedState::Inactive, [0, 0, 0, 1, 0, 0]),
+    ];
+    for (state, row) in table {
+        let expectations = Expectations::new().with_state(state);
+        for ((name, observed), met) in observations().into_iter().zip(row) {
+            let check = expectations.evaluate(&observed);
+            if met == 1 {
+                assert_eq!(check, Check::Met, "{state} on {name}");
+            } else {
+                assert_eq!(
+                    check,
+                    Check::NotMet(vec![Mismatch::State {
+                        expected: state,
+                        found: observed.status().cloned(),
+                    }]),
+                    "{state} on {name}"
+                );
+            }
+        }
+    }
+    // Without expectations every observed row is met.
+    for (name, observed) in observations() {
+        assert_eq!(
+            Expectations::new().evaluate(&observed),
+            Check::Met,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn an_undetermined_plugin_is_undetermined_whatever_is_expected() {
+    let observed = Observed::Undetermined(Undetermined::Ambiguous);
+    for expectations in [
+        Expectations::new(),
+        Expectations::new().with_state(ExpectedState::Absent),
+        Expectations::new().with_version("1.0"),
+        Expectations::new().with_variant("pro-en"),
+    ] {
+        assert_eq!(
+            expectations.evaluate(&observed),
+            Check::Undetermined(Unknown::Plugin(Undetermined::Ambiguous))
+        );
+    }
+}
+
+#[test]
+fn the_version_is_compared_exactly() {
+    let expect = |version: &str| Expectations::new().with_version(version);
+    let observed = installed(PluginStatus::Active, None);
+    assert_eq!(expect("1.0").evaluate(&observed), Check::Met);
+    for other in ["1.0.0", "1", " 1.0", "1.0-beta"] {
+        assert_eq!(
+            expect(other).evaluate(&observed),
+            Check::NotMet(vec![Mismatch::Version {
+                expected: other.into(),
+                found: Some("1.0".into()),
+            }]),
+            "{other}"
+        );
+    }
+    // No `Version` header: never equal to one.
+    let Observed::Installed(mut plugin) = observed else {
+        unreachable!()
+    };
+    plugin.version = None;
+    assert_eq!(
+        expect("1.0").evaluate(&Observed::Installed(plugin)),
+        Check::NotMet(vec![Mismatch::Version {
+            expected: "1.0".into(),
+            found: None,
+        }])
+    );
+    // Absent: not installed, said once.
+    assert_eq!(
+        expect("1.0")
+            .with_variant("pro-en")
+            .evaluate(&Observed::Absent),
+        Check::NotMet(vec![Mismatch::NotInstalled])
+    );
+}
+
+#[test]
+fn the_variant_is_compared_and_an_unknown_one_is_undetermined() {
+    let expect = Expectations::new().with_variant("pro-en");
+    let on = |variant| expect.evaluate(&installed(PluginStatus::Inactive, variant));
+    assert_eq!(on(Some("pro-en")), Check::Met);
+    assert_eq!(
+        on(Some("pro-de")),
+        Check::NotMet(vec![Mismatch::Variant {
+            expected: "pro-en".into(),
+            found: Some("pro-de".into()),
+        }])
+    );
+    // A plugin without variants never is one.
+    assert_eq!(
+        on(None),
+        Check::NotMet(vec![Mismatch::Variant {
+            expected: "pro-en".into(),
+            found: None,
+        }])
+    );
+    // `pro-?`: cannot tell (exit 3), never "not met".
+    assert_eq!(
+        on(Some("pro-?")),
+        Check::Undetermined(Unknown::Variant {
+            label: "pro-?".into()
+        })
+    );
+}
+
+#[test]
+fn a_definite_mismatch_wins_over_an_unknown_variant_and_all_are_listed() {
+    let expectations = Expectations::new()
+        .with_state(ExpectedState::Active)
+        .with_version("2.0")
+        .with_variant("pro-en");
+    let check = expectations.evaluate(&installed(PluginStatus::Inactive, Some("pro-?")));
+    assert_eq!(
+        check,
+        Check::NotMet(vec![
+            Mismatch::State {
+                expected: ExpectedState::Active,
+                found: Some(PluginStatus::Inactive),
+            },
+            Mismatch::Version {
+                expected: "2.0".into(),
+                found: Some("1.0".into()),
+            },
+        ])
+    );
+    assert_eq!(
+        check.to_string(),
+        "expected active, found 'inactive'; expected version '2.0', found '1.0'"
+    );
+    assert_eq!(check.code(), Some(Code::ExpectationNotMet));
+    assert_eq!(check.verdict(), Verdict::NotMet);
+}
+
+#[test]
+fn checks_and_mismatches_read_as_words_with_site_text_escaped() {
+    let texts = [
+        (
+            Mismatch::State {
+                expected: ExpectedState::Installed,
+                found: None,
+            },
+            "expected installed, found 'absent'",
+        ),
+        (
+            Mismatch::Version {
+                expected: "1".into(),
+                found: Some("2\u{1b}".into()),
+            },
+            r"expected version '1', found '2\u{1b}'",
+        ),
+        (
+            Mismatch::Version {
+                expected: "1".into(),
+                found: None,
+            },
+            "expected version '1', found none",
+        ),
+        (
+            Mismatch::Variant {
+                expected: "pro-en".into(),
+                found: None,
+            },
+            "expected variant 'pro-en', but it has no variants",
+        ),
+        (Mismatch::NotInstalled, "not installed"),
+    ];
+    for (mismatch, text) in texts {
+        assert_eq!(mismatch.to_string(), text);
+    }
+    assert_eq!(Check::Met.to_string(), "met");
+    assert_eq!(Check::Met.code(), None);
+    let unknown = Check::Undetermined(Unknown::Variant {
+        label: "pro-?".into(),
+    });
+    assert_eq!(unknown.to_string(), "the variant is unknown ('pro-?')");
+    assert_eq!(unknown.code(), Some(Code::Undetermined));
+    assert_eq!(
+        Check::Undetermined(Unknown::Plugin(Undetermined::Shadowed)).to_string(),
+        "a must-use plugin or drop-in may hide it"
+    );
+}
+
+#[test]
+fn the_worst_verdict_wins_not_met_then_undetermined_then_met() {
+    use Verdict::{Met, NotMet, Undetermined as Und};
+    let cases: [(&[Verdict], Verdict); 7] = [
+        (&[], Met),
+        (&[Met, Met], Met),
+        (&[Met, Und], Und),
+        (&[Und, Met], Und),
+        (&[Met, NotMet, Und], NotMet),
+        (&[Und, NotMet], NotMet),
+        (&[NotMet, Met], NotMet),
+    ];
+    for (verdicts, worst) in cases {
+        assert_eq!(
+            Verdict::worst(verdicts.iter().copied()),
+            worst,
+            "{verdicts:?}"
+        );
+    }
+    assert_eq!([Met, NotMet, Und].map(Verdict::exit_code), [0, 1, 3]);
+    assert_eq!(
+        [Met, NotMet, Und].map(Verdict::as_str),
+        ["met", "not_met", "undetermined"]
+    );
+    // A site that could not be read is undetermined; a not-met row
+    // elsewhere still wins.
+    let site = |checks: Vec<Check>| SiteStatusRun {
+        site: "s".into(),
+        attempts: 1,
+        outcome: Ok(SiteStatus {
+            rows: checks
+                .into_iter()
+                .map(|check| StatusRow {
+                    plugin: slug("p"),
+                    observed: Observed::Absent,
+                    check,
+                })
+                .collect(),
+            warnings: Vec::new(),
+        }),
+    };
+    let failed = || SiteStatusRun {
+        site: "down".into(),
+        attempts: 3,
+        outcome: Err(Error::Timeout {
+            after: Duration::from_secs(1),
+            started: false,
+        }),
+    };
+    let not_met = || Check::NotMet(vec![Mismatch::NotInstalled]);
+    let report = |sites| StatusReport {
+        sites,
+        warnings: Vec::new(),
+    };
+    assert_eq!(report(vec![site(vec![Check::Met])]).verdict(), Met);
+    assert_eq!(report(vec![site(vec![]), failed()]).verdict(), Und);
+    assert_eq!(
+        report(vec![failed(), site(vec![Check::Met, not_met()])]).verdict(),
+        NotMet
+    );
+    assert_eq!(report(Vec::new()).verdict(), Met);
+}
+
+#[test]
+fn queries_are_checked_before_any_site_is_reached() {
+    let hints = hints();
+    let ok = Expectations::new()
+        .with_state(ExpectedState::Active)
+        .with_version("5.7.7")
+        .with_variant("pro-en");
+    let named = PluginSelection::Slugs(vec![slug("backwpup-pro")]);
+    let problems = |plugins: &PluginSelection, expectations: &Expectations| {
+        let query = Query {
+            plugins,
+            expectations,
+        };
+        let error = check_query(query, &hints).unwrap_err();
+        assert_eq!(error.code(), Code::InvalidInput);
+        error
+            .problems()
+            .iter()
+            .map(|p| format!("{}: {}", p.location, p.message))
+            .collect::<Vec<_>>()
+    };
+    let query = Query {
+        plugins: &named,
+        expectations: &ok,
+    };
+    assert!(check_query(query, &hints).is_ok());
+    let none = Expectations::new();
+    assert_eq!(
+        problems(&PluginSelection::Slugs(Vec::new()), &none),
+        ["plugins: name at least one plugin"]
+    );
+    assert_eq!(
+        problems(&PluginSelection::Project("nope".into()), &none),
+        ["project: unknown apvm project 'nope' (known: backwpup, akismet)"]
+    );
+    let bad = Expectations::new()
+        .with_state(ExpectedState::Absent)
+        .with_version("")
+        .with_variant("pro-xx");
+    assert_eq!(
+        problems(&named, &bad),
+        [
+            "version: must not be empty",
+            "variant: unknown variant 'pro-xx' (known: free, pro-de, pro-en)",
+            "expect: an absent plugin has no version or variant to expect",
+        ]
+    );
+    let long = "9".repeat(65);
+    for (version, message) in [
+        ("1\u{7}", r"version: '1\u{7}' holds a control character"),
+        (long.as_str(), "version: must be at most 64 bytes"),
+    ] {
+        let expectations = Expectations::new().with_version(version);
+        assert_eq!(problems(&named, &expectations), [message]);
+    }
+    let longest = Expectations::new().with_version("9".repeat(64));
+    assert!(longest.check(&hints).is_ok());
+    assert!(!Expectations::new().is_assertion());
+    assert!(Expectations::new().with_variant("free").is_assertion());
+}
+
+// ── Sites ───────────────────────────────────────────────────────────────
+
+/// Query the single site of `fake`.
+///
+/// # Arguments
+///
+/// * `fake` - The transport
+/// * `plugins` - Which plugins
+/// * `expectations` - What is asserted
+async fn query_one(
+    fake: &FakeTransport,
+    plugins: PluginSelection,
+    expectations: Expectations,
+) -> SiteStatus {
+    let site = sites(&["single"]).remove(0);
+    let query = Query {
+        plugins: &plugins,
+        expectations: &expectations,
+    };
+    status_site(fake, &site, &hints(), query, &crate::NullReporter)
+        .await
+        .unwrap()
+}
+
+/// `slugs` as a selection.
+///
+/// # Arguments
+///
+/// * `slugs` - The slugs
+fn named(slugs: &[&str]) -> PluginSelection {
+    PluginSelection::Slugs(slugs.iter().map(|s| slug(s)).collect())
+}
+
+/// Each row as `plugin status variant verdict`.
+///
+/// # Arguments
+///
+/// * `status` - A site's rows
+fn rows(status: &SiteStatus) -> Vec<String> {
+    status
+        .rows
+        .iter()
+        .map(|row| {
+            let (state, variant) = match &row.observed {
+                Observed::Absent => ("absent", "-"),
+                Observed::Undetermined(_) => ("?", "-"),
+                Observed::Installed(plugin) => (
+                    plugin.status.as_str(),
+                    plugin.variant.as_ref().map_or("-", |v| v.label.as_str()),
+                ),
+            };
+            let verdict = row.check.verdict().as_str();
+            format!("{} {state} {variant} {verdict}", row.plugin)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn rows_follow_the_request_absent_ones_included_with_variants() {
+    let fake = FakeTransport::new(replies([Reply::ok(LIST), markers(ABSENT, FOUND)]));
+    let status = query_one(
+        &fake,
+        named(&["backwpup-pro", "akismet", "nope", "backwpup"]),
+        Expectations::new(),
+    )
+    .await;
+    assert_eq!(
+        rows(&status),
+        [
+            "backwpup-pro inactive pro-en met",
+            "akismet inactive - met",
+            "nope absent - met",
+            "backwpup active free met",
+        ]
+    );
+    assert_eq!(status.verdict(), Verdict::Met);
+    assert_eq!(status.warnings, []);
+    assert_eq!(fake.remaining(), 0);
+}
+
+#[tokio::test]
+async fn expectations_mark_each_row_and_need_no_marker_read_without_markers() {
+    // backwpup (free) has one unmarked variant: no marker script runs.
+    let fake = FakeTransport::new(replies([Reply::ok(LIST)]));
+    let status = query_one(
+        &fake,
+        named(&["backwpup", "akismet", "nope"]),
+        Expectations::new().with_state(ExpectedState::Active),
+    )
+    .await;
+    assert_eq!(
+        rows(&status),
+        [
+            "backwpup active free met",
+            "akismet inactive - not_met",
+            "nope absent - not_met",
+        ]
+    );
+    assert_eq!(
+        status.rows[2].check.to_string(),
+        "expected active, found 'absent'"
+    );
+    assert_eq!(status.verdict(), Verdict::NotMet);
+    assert_eq!(fake.remaining(), 0);
+}
+
+#[tokio::test]
+async fn a_variant_is_met_not_met_or_undetermined_by_its_markers() {
+    for (de, en, verdict) in [
+        (ABSENT, FOUND, Verdict::Met),
+        (FOUND, ABSENT, Verdict::NotMet),
+        (ABSENT, ABSENT, Verdict::Undetermined),
+        (FOUND, FOUND, Verdict::Undetermined),
+    ] {
+        let fake = FakeTransport::new(replies([Reply::ok(LIST), markers(de, en)]));
+        let status = query_one(
+            &fake,
+            named(&["backwpup-pro"]),
+            Expectations::new().with_variant("pro-en"),
+        )
+        .await;
+        assert_eq!(status.verdict(), verdict, "{de} {en}");
+    }
+    let fake = FakeTransport::new(replies([Reply::ok(LIST), markers(ABSENT, ABSENT)]));
+    let status = query_one(
+        &fake,
+        named(&["backwpup-pro"]),
+        Expectations::new().with_variant("pro-en"),
+    )
+    .await;
+    assert_eq!(
+        status.rows[0].check,
+        Check::Undetermined(Unknown::Variant {
+            label: "pro-?".into()
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_project_shows_its_installed_slugs_or_every_slug_absent() {
+    let fake = FakeTransport::new(replies([Reply::ok(LIST), markers(FOUND, ABSENT)]));
+    let project = || PluginSelection::Project("backwpup".into());
+    let status = query_one(&fake, project(), Expectations::new()).await;
+    assert_eq!(
+        rows(&status),
+        [
+            "backwpup active free met",
+            "backwpup-pro inactive pro-de met"
+        ]
+    );
+    // Only free installed: pro is not shown (expanded per site).
+    let only_free = r#"[{"name":"backwpup","status":"inactive","version":"5.7.6","file":"backwpup/backwpup.php","title":"BackWPup"}]"#;
+    let fake = FakeTransport::new(replies([Reply::ok(only_free)]));
+    let status = query_one(&fake, project(), Expectations::new()).await;
+    assert_eq!(rows(&status), ["backwpup inactive free met"]);
+    // Nothing installed: each slug absent, so `installed` is not met
+    // (never vacuously met by an empty selection).
+    let akismet = r#"[{"name":"akismet","status":"active","version":"1","file":"akismet/akismet.php","title":"A"}]"#;
+    let fake = FakeTransport::new(replies([Reply::ok(akismet)]));
+    let expect = Expectations::new().with_state(ExpectedState::Installed);
+    let status = query_one(&fake, project(), expect).await;
+    assert_eq!(
+        rows(&status),
+        ["backwpup absent - not_met", "backwpup-pro absent - not_met"]
+    );
+    assert_eq!(
+        status.warnings,
+        [],
+        "nothing-selected is not a warning here"
+    );
+}
+
+#[tokio::test]
+async fn all_shows_every_regular_plugin_and_tells_what_it_left_out() {
+    let fake = FakeTransport::new(replies([Reply::ok(LIST), markers(ABSENT, FOUND)]));
+    let plugins = PluginSelection::All {
+        exclude: vec![slug("akismet"), slug("nope")],
+    };
+    let status = query_one(&fake, plugins, Expectations::new()).await;
+    assert_eq!(
+        rows(&status),
+        [
+            "backwpup active free met",
+            "backwpup-pro inactive pro-en met",
+            "hello inactive - met",
+        ]
+    );
+    let warnings: Vec<String> = status.warnings.iter().map(ToString::to_string).collect();
+    assert_eq!(warnings, ["excluded 'nope' is not installed here"]);
+}
+
+#[tokio::test]
+async fn a_plugin_a_must_use_one_may_hide_is_resolved_by_the_regular_read() {
+    let mu = r#"[{"name":"akismet","status":"must-use","version":"","file":"akismet.php","title":"MU"}]"#;
+    let hex: String = "akismet/akismet.php"
+        .bytes()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let regular = format!(
+        r#"[{{"name":"akismet","status":"active","version":"5.0","file":"akismet/akismet.php","title":"Akismet","file_hex":"{hex}"}}]"#
+    );
+    let fake = FakeTransport::new(replies([Reply::ok(mu), Reply::ok(regular)]));
+    let site = sites(&["single"]).remove(0);
+    let events = Events::new();
+    let plugins = named(&["akismet"]);
+    let expectations = Expectations::new().with_state(ExpectedState::Active);
+    let query = Query {
+        plugins: &plugins,
+        expectations: &expectations,
+    };
+    let status = status_site(&fake, &site, &hints(), query, &events.reporter())
+        .await
+        .unwrap();
+    assert_eq!(rows(&status), ["akismet active - met"]);
+    let Observed::Installed(plugin) = &status.rows[0].observed else {
+        panic!("{status:?}")
+    };
+    assert_eq!(
+        (plugin.file.as_str(), plugin.version.as_deref()),
+        ("akismet/akismet.php", Some("5.0"))
+    );
+    let steps = events.all();
+    let read = steps.iter().any(|event| {
+        matches!(event, SiteEvent::SiteStep { step, .. } if step == "reading regular plugins")
+    });
+    assert!(read, "{steps:?}");
+    assert_eq!(fake.remaining(), 0);
+    // Nothing regular behind it: the must-use plugin itself is what the
+    // slug names, installed but not active.
+    let fake = FakeTransport::new(replies([Reply::ok(mu), Reply::ok("[]")]));
+    let status = query_one(&fake, named(&["akismet"]), expectations.clone()).await;
+    assert_eq!(rows(&status), ["akismet must-use - not_met"]);
+}
+
+#[tokio::test]
+async fn an_unreadable_list_fails_the_site_never_shows_it_absent() {
+    let fake = FakeTransport::new(replies([Reply::ok("not json")]));
+    let site = sites(&["single"]).remove(0);
+    let plugins = named(&["akismet"]);
+    let expectations = Expectations::new().with_state(ExpectedState::Absent);
+    let query = Query {
+        plugins: &plugins,
+        expectations: &expectations,
+    };
+    let result = status_site(&fake, &site, &hints(), query, &crate::NullReporter).await;
+    assert!(result.is_err(), "{result:?}");
+}
+
+/// Transports to fake servers, by server id.
+struct Fakes(HashMap<String, Arc<FakeTransport>>);
+
+impl crate::manager::Transports for Fakes {
+    fn transport(&self, server: &ResolvedServer) -> Arc<dyn Transport> {
+        let fake = self.0.get(&server.id).cloned();
+        fake.unwrap_or_else(|| Arc::new(FakeTransport::new(Vec::new()))) as Arc<dyn Transport>
+    }
+}
+
+/// A manager of sites `(id, replies)`, each on server `s-<id>`.
+///
+/// # Arguments
+///
+/// * `sites` - The sites and their fakes' replies
+fn manager(sites: Vec<(&str, Vec<Reply>)>) -> SiteManager {
+    let mut inventory = Inventory::new();
+    let mut fakes = HashMap::new();
+    for (id, replies) in sites {
+        let server = format!("s-{id}");
+        inventory
+            .add_server(Server::new(&server, "203.0.113.1"))
+            .unwrap();
+        let mut site = Site::new(id, &server, "/var/www/single");
+        site.url = Some("http://single.test".into());
+        inventory.add_site(site).unwrap();
+        fakes.insert(server, Arc::new(FakeTransport::new(replies)));
+    }
+    SiteManager::with_transports(
+        inventory,
+        hints(),
+        Box::new(Fakes(fakes)),
+        NonZeroUsize::MIN.saturating_add(1),
+    )
+}
+
+/// A site whose server cannot be reached.
+fn unreachable() -> Vec<Reply> {
+    vec![Reply::Fails(Box::new(|| Error::Timeout {
+        after: Duration::from_secs(10),
+        started: false,
+    }))]
+}
+
+/// A probe, then `plugin list` with `backwpup` of `status`.
+///
+/// # Arguments
+///
+/// * `status` - backwpup's status
+fn free(status: &str) -> Vec<Reply> {
+    replies([Reply::ok(format!(
+        r#"[{{"name":"backwpup","status":"{status}","version":"5.7.6","file":"backwpup/backwpup.php","title":"BackWPup"}}]"#
+    ))])
+}
+
+#[tokio::test]
+async fn the_manager_reports_every_site_and_an_unreachable_one_is_undetermined() {
+    let all = Targets::new().with_all_sites(true);
+    let plugins = named(&["backwpup"]);
+    let expectations = Expectations::new().with_state(ExpectedState::Active);
+    let query = Query {
+        plugins: &plugins,
+        expectations: &expectations,
+    };
+    let none = &crate::NullReporter;
+    // Met everywhere: met.
+    let sites = manager(vec![("a", free("active"))]);
+    let report = sites.status(&all, query, none).await.unwrap();
+    assert_eq!(report.verdict(), Verdict::Met);
+    // One unreachable: undetermined, never "not active".
+    let sites = manager(vec![("a", free("active")), ("b", unreachable())]);
+    let report = sites.status(&all, query, none).await.unwrap();
+    assert_eq!(report.verdict(), Verdict::Undetermined);
+    let ids: Vec<&str> = report.sites.iter().map(|s| s.site.as_str()).collect();
+    assert_eq!(ids, ["a", "b"]);
+    let failure = report.sites[1].outcome.as_ref().unwrap_err();
+    assert_eq!(failure.code(), Code::Timeout);
+    // And one not met: not met wins.
+    let sites = manager(vec![
+        ("a", free("active")),
+        ("b", unreachable()),
+        ("c", free("inactive")),
+    ]);
+    let report = sites.status(&all, query, none).await.unwrap();
+    assert_eq!(report.verdict(), Verdict::NotMet);
+    assert_eq!(report.verdict().exit_code(), 1);
+    // A refused query reaches no site.
+    let bad = Expectations::new().with_variant("nope");
+    let refused = Query {
+        plugins: &plugins,
+        expectations: &bad,
+    };
+    let sites = manager(vec![("a", Vec::new())]);
+    let error = sites.status(&all, refused, none).await.unwrap_err();
+    assert_eq!(error.code(), Code::InvalidInput);
+}
