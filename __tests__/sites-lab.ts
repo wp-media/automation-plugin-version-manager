@@ -26,7 +26,11 @@ export const TOOLS = [
   'chgrp', 'chmod',
 ];
 
-/** Reads retry an unreachable site after 1 s and 3 s. */
+/**
+ * A test of a read that retries an unreachable site (after 1 s and 3 s), or
+ * of up to three lab reads: each is a few fake-ssh calls, ~0.1 s apiece when
+ * idle but up to ~3.5 s measured under heavy load (every exec scanned).
+ */
 export const RETRY_TEST_TIMEOUT_MS = 25_000;
 
 /** Where `program` is on this machine's PATH. */
