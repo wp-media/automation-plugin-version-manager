@@ -41,6 +41,7 @@ use apvm_sites::wp::probe::probe_server;
 use apvm_sites::{EntityKind, INVENTORY_VERSION, Inventory, ResolvedServer, ResolvedSite, Session};
 
 use super::inventory::{Console, Failure, count};
+use super::site::unlock::{ManagerLocks, SiteLocks};
 
 pub use check::{ServerCheck, SiteCheck};
 use notices::Noticing;
@@ -82,6 +83,18 @@ pub trait Remote {
         site: &'a ResolvedSite,
         keys: HostKeyPolicy,
     ) -> LocalFuture<'a, SiteCheck>;
+
+    /// What reads and removes `inventory`'s site locks (`apvm site
+    /// unlock`, plan §6.13).
+    ///
+    /// # Arguments
+    ///
+    /// * `inventory` - The inventory
+    ///
+    /// # Errors
+    ///
+    /// Why no reader can be made (not expected).
+    fn site_locks(&self, inventory: Inventory) -> Result<Box<dyn SiteLocks>, Failure>;
 }
 
 /// The real [`Remote`]: system OpenSSH, through `apvm-sites`.
@@ -170,6 +183,13 @@ impl Remote for SshRemote {
                 outcome,
             }
         })
+    }
+
+    fn site_locks(&self, inventory: Inventory) -> Result<Box<dyn SiteLocks>, Failure> {
+        let ssh = SshOptions::new()
+            .with_control_dir(&self.control_dir)
+            .with_tmp_control_fallback();
+        Ok(Box::new(ManagerLocks::new(inventory, ssh)?))
     }
 }
 

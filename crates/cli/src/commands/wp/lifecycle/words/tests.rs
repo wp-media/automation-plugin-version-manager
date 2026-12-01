@@ -164,6 +164,10 @@ fn dispositions_say_why_an_item_does_not_act() {
         disposition_text(&Disposition::Skipped(SkipReason::AlreadyInstalled)).as_deref(),
         Some("skip: already installed")
     );
+    assert_eq!(
+        disposition_text(&Disposition::Skipped(SkipReason::OwnershipOff)).as_deref(),
+        Some("skip: not checked: the site's ownership policy is off")
+    );
     let conflict = BlockReason::VariantConflict(VariantConflict::Siblings {
         slugs: vec![slug("backwpup"), slug("backwpup-pro")],
     });

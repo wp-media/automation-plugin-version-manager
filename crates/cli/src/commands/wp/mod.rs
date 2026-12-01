@@ -10,6 +10,8 @@
 //! - [`activate`], [`deactivate`]: `apvm wp activate | deactivate`.
 //! - [`uninstall`], [`reset`], [`delete`]: `apvm wp uninstall | reset |
 //!   delete`, two-phase removals.
+//! - [`ownership`]: `apvm wp ownership [--fix]`, and how ownership reports
+//!   read everywhere.
 //! - [`lifecycle`]: what the commands that change sites share: plan,
 //!   confirmation, apply, plan and result renderers, `--json`.
 //!
@@ -23,6 +25,7 @@ pub mod deactivate;
 pub mod delete;
 pub mod lifecycle;
 pub mod list;
+pub mod ownership;
 pub mod render;
 pub mod reset;
 pub mod status;
@@ -50,8 +53,9 @@ enum WpAction {
     /// (read-only)
     List(list::ListArgs),
     /// Show or assert whether plugins are installed or active, which
-    /// version and variant (exit 0 met, 1 not met, 2 refused, 3 cannot
-    /// tell)
+    /// version and variant, and with --ownership whether their files'
+    /// owner, group and group bits match (exit 0 met, 1 not met, 2
+    /// refused, 3 cannot tell)
     Status(status::StatusArgs),
     /// Whether plugins are installed (exit 0 yes, 1 no, 2 refused, 3 cannot
     /// tell)
@@ -75,6 +79,9 @@ enum WpAction {
     /// Remove plugins' files, keeping their data: deactivate, then delete
     /// (asks first)
     Delete(delete::DeleteArgs),
+    /// Check plugin files' owner, group and group bits (--fix repairs as
+    /// the site's identity, never as root)
+    Ownership(ownership::OwnershipArgs),
 }
 
 impl WpArgs {
@@ -90,7 +97,8 @@ impl WpArgs {
             | WpAction::Deactivate(_)
             | WpAction::Uninstall(_)
             | WpAction::Reset(_)
-            | WpAction::Delete(_) => false,
+            | WpAction::Delete(_)
+            | WpAction::Ownership(_) => false,
         }
     }
 
@@ -116,6 +124,7 @@ impl WpArgs {
             WpAction::Uninstall(args) => args.execute(context, control_dir).await,
             WpAction::Reset(args) => args.execute(context, control_dir).await,
             WpAction::Delete(args) => args.execute(context, control_dir).await,
+            WpAction::Ownership(args) => args.execute(context, control_dir).await,
         }
     }
 }
