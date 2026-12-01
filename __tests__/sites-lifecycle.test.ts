@@ -6,15 +6,23 @@ import { chmod, mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { removeBestEffort } from './cleanup.js';
 import { CLEAN_EXIT, exitOf, PROCESS_PRELUDE, runStrictNode, stopAll } from './processes.js';
-import { FAKES, Lab, missingTool, recorder, rejection, settle } from './sites-lab.js';
+import { FAKES, LAB_CALL_WORST_MS, Lab, missingTool, recorder, rejection, settle } from './sites-lab.js';
 
 // SiteManager's lifecycle methods (plan §11, P7.5), hermetically: each test
 // gets its own site (a WordPress root whose plugins are fake-wp's `plugins`
 // state, with folders on disk for the ownership checks) and its own site
 // lock directory (`remote_tmp_dir`). The lab: ./sites-lab.ts.
 
-/** Each run probes, reads and locks its site over fake-ssh (seconds each); reads retry an unreachable site. */
-const LIFECYCLE_TEST_TIMEOUT_MS = 120_000;
+/**
+ * One lifecycle call: probe, read, lock, the actions (sibling switch,
+ * ownership repairs), a health check and release, about three read calls'
+ * worth of fake-ssh calls. Measured with an endpoint scanner checking every
+ * exec: up to ~34 s per call (three took 100.8 s).
+ */
+const APPLY_CALL_WORST_MS = 3 * LAB_CALL_WORST_MS;
+
+/** A test of up to three lifecycle calls, or of up to five reads (`status`). */
+const LIFECYCLE_TEST_TIMEOUT_MS = 3 * APPLY_CALL_WORST_MS;
 
 /** How long the process.exit() child may run (it waits up to 45 s for the activation to start). */
 const STALL_CHILD_TIMEOUT_MS = 60_000;
