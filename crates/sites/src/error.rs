@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use crate::inventory::EntityKind;
 use crate::inventory::io::FileKind;
+use crate::ops::lock::LockFailure;
 use crate::ops::staging::StagingFailure;
 use crate::package::PackageDefect;
 use crate::problem::{Problem, printable, quoted, quoted_path};
@@ -118,7 +119,8 @@ pub enum Code {
     /// A staging command failed (creating the staging directory, writing
     /// or reading the uploaded package), printed what apvm cannot read
     /// with certainty, or the site's temporary directory is one another
-    /// account could change (`staging_failed`).
+    /// account could change (`staging_failed`; also when the site lock,
+    /// which lives there, finds it so).
     StagingFailed,
     /// Something that should not happen did, such as a background task
     /// that panicked; it replaces a panic (`internal_error`).
@@ -170,6 +172,9 @@ pub enum Code {
     /// WordPress did not boot with every plugin loaded after an activation
     /// (`health_check_failed`).
     HealthCheckFailed,
+    /// The site lock could not be taken: another run held it for the
+    /// whole wait, or a lock command failed (`site_locked`).
+    SiteLocked,
 }
 
 impl Code {
@@ -224,6 +229,7 @@ impl Code {
             Self::StateDrifted => "state_drifted",
             Self::OutcomeUnknown => "outcome_unknown",
             Self::HealthCheckFailed => "health_check_failed",
+            Self::SiteLocked => "site_locked",
         }
     }
 }
@@ -558,6 +564,11 @@ pub enum Error {
     #[error("{0}")]
     Staging(Box<StagingFailure>),
 
+    /// The site lock could not be taken, read or removed (plan §6.13):
+    /// the failure says why, and the stable code.
+    #[error("{0}")]
+    Lock(Box<LockFailure>),
+
     /// Something that should not happen did (a background task panicked
     /// or was cancelled); it replaces a panic.
     #[error("{context}: {}", printable(reason))]
@@ -612,6 +623,7 @@ impl Error {
             Self::ScriptNotRun { .. } => Code::SshFailed,
             Self::Probe(failure) => failure.code(),
             Self::Staging(failure) => failure.code(),
+            Self::Lock(failure) => failure.code(),
             Self::Internal { .. } => Code::InternalError,
             Self::WpUserMissing { .. } => Code::WpUserMissing,
         }
@@ -743,6 +755,7 @@ mod tests {
         assert_eq!(Code::StateDrifted.as_str(), "state_drifted");
         assert_eq!(Code::OutcomeUnknown.as_str(), "outcome_unknown");
         assert_eq!(Code::HealthCheckFailed.as_str(), "health_check_failed");
+        assert_eq!(Code::SiteLocked.as_str(), "site_locked");
     }
 
     #[test]

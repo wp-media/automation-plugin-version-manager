@@ -228,6 +228,16 @@ impl BatchPlan<Unbound> {
         self
     }
 
+    /// The same plan with `warnings` added to its batch-level warnings.
+    ///
+    /// # Arguments
+    ///
+    /// * `warnings` - Warnings found outside the planner (the preflight's)
+    pub(crate) fn with_warnings(mut self, warnings: Vec<PlanWarning>) -> Self {
+        self.warnings.extend(warnings);
+        self
+    }
+
     /// The same plan, recording the sites that failed their preflight.
     ///
     /// # Arguments

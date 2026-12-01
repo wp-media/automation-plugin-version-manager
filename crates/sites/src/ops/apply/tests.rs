@@ -77,7 +77,7 @@ pub(crate) fn hints() -> PluginHints {
 ///
 /// * `rows` - The plugins
 /// * `regular` - Shape it as the `REGULAR_PLUGINS` read (with `file_hex`)
-fn list_json(rows: &[(String, String)], regular: bool) -> String {
+pub(crate) fn list_json(rows: &[(String, String)], regular: bool) -> String {
     let rows: Vec<String> = rows
         .iter()
         // `REGULAR_PLUGINS` never lists must-use plugins.
@@ -200,7 +200,30 @@ pub(crate) struct FakeState {
     /// Every command, as `verb slug` (`list`, `boot`, `regular`,
     /// `requires slug`).
     pub(crate) ops: Vec<String>,
+    /// The site lock (plan §6.13).
+    pub(crate) lock: FakeLock,
 }
+
+/// A [`FakeSite`]'s site lock: who holds it, and its faults.
+#[derive(Default)]
+pub(crate) struct FakeLock {
+    /// The token of the holder, while held.
+    pub(crate) held: Option<String>,
+    /// How many of the next takes find another holder's lock.
+    pub(crate) busy: usize,
+    /// The next take finds a stale lock of the identity, breaks it and
+    /// takes the lock.
+    pub(crate) stale: bool,
+    /// The next take loses its connection after the lock was taken.
+    pub(crate) take_lost: bool,
+    /// The release fails (exit 1).
+    pub(crate) release_fails: bool,
+    /// Every lock command, in order (`take`, `release`, `read`).
+    pub(crate) ops: Vec<String>,
+}
+
+/// Another holder's lock, as the lock script describes it.
+pub(crate) const OTHER_HOLDER: &str = "lock 33\n| token=0123456789abcdef0123456789abcdef\n| by=other@host\n| pid=7\n| operation=delete\n| started=2026-11-30T10:00:00Z\n";
 
 /// A fake WordPress site: answers probes from a queue, then WP-CLI
 /// commands from its state.
@@ -270,6 +293,9 @@ impl FakeSite {
         if let Some(reply) = state.probes.pop_front() {
             return reply;
         }
+        if script.contains("'apvm-lock-") {
+            return state.lock.answer(script);
+        }
         state.scripts.push(script.to_string());
         if script.contains("'plugin' 'list'") || script.contains("'eval'") {
             let regular = script.contains("'eval'");
@@ -319,6 +345,58 @@ impl FakeSite {
             }
         }
         Reply::status(1, "", "Error: unknown command\n")
+    }
+}
+
+impl FakeLock {
+    /// The reply to a lock script (`lock`, `remove` or `read`).
+    ///
+    /// # Arguments
+    ///
+    /// * `script` - The script's text
+    fn answer(&mut self, script: &str) -> Reply {
+        use crate::remote::fake::FakeStep;
+        let after = |action: &str| {
+            let at = script.find(&format!("' {action} '"))? + action.len() + 3;
+            let words: Vec<&str> = script[at..].split("' '").collect();
+            Some(
+                words
+                    .get(1)
+                    .and_then(|token| token.split('\'').next())
+                    .map(str::to_string),
+            )
+        };
+        let step =
+            |status: i32, stdout: &str| Reply::Steps(vec![FakeStep::status(status, stdout, "")]);
+        if let Some(token) = after("lock") {
+            self.ops.push("take".into());
+            if self.busy > 0 {
+                self.busy -= 1;
+                return step(66, OTHER_HOLDER);
+            }
+            self.held = token;
+            if std::mem::take(&mut self.take_lost) {
+                return Reply::status(255, "", LOST);
+            }
+            if std::mem::take(&mut self.stale) {
+                let old = "broken\nlock 33\nstale\n| by=old@host\n| pid=1\n";
+                return step(0, old);
+            }
+            return step(0, "");
+        }
+        if let Some(token) = after("remove") {
+            self.ops.push("release".into());
+            if self.release_fails {
+                return Reply::Steps(vec![FakeStep::status(1, "", "apvm: cannot remove it\n")]);
+            }
+            if self.held.is_some() && self.held == token {
+                self.held = None;
+                return step(0, "");
+            }
+            return step(67, "");
+        }
+        self.ops.push("read".into());
+        step(67, "")
     }
 }
 

@@ -1,0 +1,594 @@
+//! The site lock's typed name, commands and output (plan §6.13).
+//!
+//! - [`LockName`]: `apvm-lock-<first 16 hex of SHA-256(install key)>`, the
+//!   lock directory's name in the site's `remote_tmp_dir`. The key is the
+//!   physical path of the site's plugins directory (the probe's walk), so
+//!   two inventory sites that are one WordPress install through other
+//!   spellings or links share one lock (rev 8 audit). Hexadecimal only: no
+//!   name trick reaches a command.
+//! - [`LockCommand`]: the lock's three actions, each one guarded script
+//!   ([`LOCK`], behind the temporary directory's check,
+//!   [`tmp_guard_walk!`]) run as the site's identity: take the lock, remove
+//!   it when its holder's token is the given one, read it.
+//! - [`LockHolder`]: what a lock says about its holder, read from the
+//!   script's output ([`parse`]).
+//!
+//! Everything the scripts do happens relative to the checked temporary
+//! directory (`./<name>`), never through a path built from data.
+
+use std::fmt;
+
+use sha2::{Digest, Sha256};
+
+use super::identity::Identity;
+use super::quote::Word;
+use super::statement::Statement;
+use super::tmp_guard::{self, tmp_guard_walk};
+use crate::allowlist;
+use crate::error::{Error, Result};
+use crate::problem::{Problem, printable, quoted};
+
+/// What every lock directory's name starts with.
+const LOCK_PREFIX: &str = "apvm-lock-";
+/// Hexadecimal digits of the install key's SHA-256 in a lock's name.
+const KEY_HEX_DIGITS: usize = 16;
+/// Hexadecimal digits of a holder's token.
+const TOKEN_HEX_DIGITS: usize = 32;
+/// The most characters of a holder's field a [`LockHolder`] keeps.
+const FIELD_CHARS: usize = 120;
+
+/// The lock script's exit status when another holder has the lock (it
+/// prints that lock).
+pub(crate) const LOCK_BUSY: i32 = 66;
+/// The lock script's exit status when there is no lock.
+pub(crate) const LOCK_ABSENT: i32 = 67;
+/// The lock script's exit status when the lock to remove was replaced by
+/// another holder's (it prints the new one).
+pub(crate) const LOCK_CHANGED: i32 = 68;
+
+/// The lock script (plan §6.13), run as the identity: the temporary
+/// directory's check ([`tmp_guard_walk!`]), then the action `$3` on
+/// `./<name>` (`$4`) in that directory:
+///
+/// - `lock` (`$5` token, `$6` user@host, `$7` pid, `$8` operation):
+///   `mkdir -m 700` (atomic); on success the `holder` file gets `token=`,
+///   `by=`, `pid=`, `operation=` and `started=` (the server's UTC time,
+///   RFC 3339) lines, exit 0 (a holder that cannot be written removes the
+///   new directory: exit 1). Else, when the entry is this identity's
+///   directory (`mine`: `ls -ldn`, never through a link) and older than
+///   30 minutes (`find -prune -mmin +30`: its mtime is when the holder was
+///   written), it is broken: moved into a private `apvm-lock-brk.*`
+///   directory (`mktemp -d`), removed only if the moved lock still has
+///   the token read before (so a lock another run took in between is put
+///   back: `mv -T`, else, where `mv` has no `-T` (BSD), a plain `mv` once
+///   the name is still free; left with a message when the name was taken
+///   meanwhile), its description printed
+///   after a `broken` line, and `mkdir` is tried once more. A lock that is
+///   still held: its description (none when it vanished meanwhile), exit
+///   [`LOCK_BUSY`].
+/// - `remove` (`$5` token, empty for a holder without one): no entry →
+///   [`LOCK_ABSENT`]; not this identity's directory → its description,
+///   [`LOCK_BUSY`]; else moved aside and removed as above when the token
+///   matches (exit 0), else put back and described ([`LOCK_CHANGED`]).
+/// - `read`: the description, or [`LOCK_ABSENT`].
+///
+/// A description: `lock <owner uid>`, then `other` when the entry is not
+/// a directory, `stale` when it is this identity's and older than 30
+/// minutes, and, for this identity's directory, the holder file's first 8
+/// lines, each after `| ` (so no holder line can pass for a marker).
+/// Failures: exit 1 with an `apvm: ` message; the check's own statuses
+/// (70–75, [`GUARD_REFUSED`](super::tmp_guard::GUARD_REFUSED)).
+const LOCK: &str = concat!(
+    "'u=$1 t=$2 a=$3 K=$4 T=$5 B=$6 P=$7 O=$8\n",
+    tmp_guard_walk!(),
+    r#"L=./$K
+there() {
+  [ -e "$L" ] || [ -h "$L" ]
+}
+tok() {
+  [ -f "$1/holder" ] && ! [ -h "$1/holder" ] || return 0
+  sed -n "s/^token=//p" "$1/holder" | head -n 1
+}
+show() {
+  m=$(ls -ldn -- "$L") || return 1
+  set -- $m
+  printf "lock %s\n" "$3"
+  case $1 in
+    d*) ;;
+    *) printf "other\n"; return 0 ;;
+  esac
+  [ "$3" = "$u" ] || return 0
+  [ -z "$(find "$L" -prune -mmin +30)" ] || printf "stale\n"
+  if [ -f "$L/holder" ] && ! [ -h "$L/holder" ]; then
+    head -n 8 "$L/holder" | sed "s/^/| /"
+  fi
+}
+hold() {
+  if { printf "token=%s\nby=%s\npid=%s\noperation=%s\nstarted=" "$T" "$B" "$P" "$O" && date -u +%Y-%m-%dT%H:%M:%SZ; } >"$L/holder"; then
+    exit 0
+  fi
+  rm -rf -- "$L"
+  printf "apvm: cannot write the holder of %s/%s\n" "$p" "$K" >&2
+  exit 1
+}
+take() {
+  w=$(mktemp -d "./apvm-lock-brk.XXXXXXXXXX") || return 1
+  if ! mv -- "$L" "$w/l" 2>/dev/null; then
+    rmdir -- "$w"
+    return 2
+  fi
+  if mine "$w/l" && [ "$(tok "$w/l")" = "$1" ]; then
+    rm -rf -- "$w" && return 0
+    printf "apvm: cannot remove %s/%s\n" "$p" "${w#./}" >&2
+    return 1
+  fi
+  if there || ! back; then
+    printf "apvm: left a lock in %s/%s\n" "$p" "${w#./}" >&2
+    return 1
+  fi
+  rmdir -- "$w"
+  return 2
+}
+back() {
+  mv -T -- "$w/l" "$L" 2>/dev/null && return 0
+  ! there && mv -- "$w/l" "$L"
+}
+case $a in
+  lock)
+    if e=$(mkdir -m 700 -- "$L" 2>&1); then
+      hold
+    fi
+    there || { printf "apvm: %s\n" "$e" >&2; exit 1; }
+    if mine "$L" && [ -n "$(find "$L" -prune -mmin +30)" ]; then
+      o=$(tok "$L")
+      d=$(show) || exit 74
+      take "$o"
+      case $? in
+        0) printf "broken\n%s\n" "$d" ;;
+        1) exit 1 ;;
+      esac
+      if mkdir -m 700 -- "$L" 2>/dev/null; then
+        hold
+      fi
+    fi
+    show
+    exit 66 ;;
+  remove)
+    there || exit 67
+    if ! mine "$L"; then
+      show || exit 74
+      exit 66
+    fi
+    take "$T"
+    case $? in
+      0) exit 0 ;;
+      1) exit 1 ;;
+    esac
+    there || exit 67
+    show || exit 74
+    exit 68 ;;
+  read)
+    there || exit 67
+    show || exit 74
+    exit 0 ;;
+esac
+exit 64"#,
+    "'"
+);
+
+/// The name of a site's lock directory in its `remote_tmp_dir`:
+/// `apvm-lock-` and the first 16 hexadecimal digits of the SHA-256 of the
+/// install's key (plan §6.13).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct LockName(String);
+
+impl LockName {
+    /// The lock of the WordPress install whose key is `key`.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The install's key: the physical path of its plugins
+    ///   directory, as the probe's walk found it
+    pub fn of(key: &str) -> Self {
+        Self(format!("{LOCK_PREFIX}{}", sha256_hex(key, KEY_HEX_DIGITS)))
+    }
+
+    /// The directory's name.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for LockName {
+    /// The directory's name.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// The random token that tells one holder's lock from another's: 32
+/// lowercase hexadecimal digits.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct LockToken(String);
+
+impl LockToken {
+    /// A fresh token: the SHA-256 of a fresh random [`Nonce`](super::Nonce),
+    /// cut to 32 digits (128 bits).
+    pub(crate) fn random() -> Self {
+        let nonce = super::Nonce::random();
+        Self(sha256_hex(nonce.as_str(), TOKEN_HEX_DIGITS))
+    }
+
+    /// The token `text` names, when it has the token shape.
+    ///
+    /// # Arguments
+    ///
+    /// * `text` - What a holder file says
+    fn parse(text: &str) -> Option<Self> {
+        let shaped = text.len() == TOKEN_HEX_DIGITS
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        shaped.then(|| Self(text.to_string()))
+    }
+
+    /// The token's text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// The first `digits` lowercase hexadecimal digits of `text`'s SHA-256
+/// (at most 64).
+///
+/// # Arguments
+///
+/// * `text` - What is hashed
+/// * `digits` - How many digits
+fn sha256_hex(text: &str, digits: usize) -> String {
+    let hex: String = Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    hex.chars().take(digits).collect()
+}
+
+/// Who takes a lock, written into its holder file: the local `user@host`,
+/// the process id and the operation (plan §6.13).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HolderInfo {
+    /// `user@host`, of `[A-Za-z0-9._@+-]` (anything else became `_`).
+    by: String,
+    /// The local process id.
+    pid: u32,
+    /// The operation, such as `activate`.
+    operation: &'static str,
+}
+
+impl HolderInfo {
+    /// A holder `by` (cleaned: [`HolderInfo::by`]), process `pid`, doing
+    /// `operation`.
+    ///
+    /// # Arguments
+    ///
+    /// * `by` - `user@host`
+    /// * `pid` - The process id
+    /// * `operation` - What it does, such as `activate`
+    pub fn new(by: &str, pid: u32, operation: &'static str) -> Self {
+        Self {
+            by: clean(by),
+            pid,
+            operation,
+        }
+    }
+
+    /// `user@host`: at most 120 characters of `[A-Za-z0-9._@+-]`, any other
+    /// character as `_`, `unknown` when empty.
+    pub fn by(&self) -> &str {
+        &self.by
+    }
+
+    /// The process id.
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// The operation.
+    pub fn operation(&self) -> &'static str {
+        self.operation
+    }
+}
+
+/// `text` as a holder field: characters outside `[A-Za-z0-9._@+-]` as `_`,
+/// at most [`FIELD_CHARS`] characters, `unknown` when empty.
+///
+/// # Arguments
+///
+/// * `text` - A local value
+fn clean(text: &str) -> String {
+    let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '@' | '+' | '-');
+    let cleaned: String = text
+        .chars()
+        .take(FIELD_CHARS)
+        .map(|c| if allowed(c) { c } else { '_' })
+        .collect();
+    if cleaned.is_empty() {
+        "unknown".into()
+    } else {
+        cleaned
+    }
+}
+
+/// What a lock on a site says (plan §6.13): who owns the entry and, for
+/// the identity's own lock directory, its holder file. Fields read from
+/// the holder are escaped for display and at most 120 characters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LockHolder {
+    /// The numeric owner of the entry at the lock's name.
+    pub owner: u32,
+    /// Whether that entry is a directory (else something else, such as a
+    /// link or a file, holds the name: never removed by apvm).
+    pub directory: bool,
+    /// Whether it is the identity's lock and older than 30 minutes
+    /// (unknown, so `false`, for another account's).
+    pub stale: bool,
+    /// The holder's `user@host`.
+    pub by: Option<String>,
+    /// The holder's process id.
+    pub pid: Option<u32>,
+    /// The holder's operation.
+    pub operation: Option<String>,
+    /// When the lock was taken (the server's clock, RFC 3339).
+    pub started: Option<String>,
+    /// The holder's token, when its file has a valid one.
+    pub(crate) token: Option<LockToken>,
+}
+
+impl LockHolder {
+    /// An entry owned by `owner` with no holder read yet.
+    ///
+    /// # Arguments
+    ///
+    /// * `owner` - Its numeric owner
+    fn owned_by(owner: u32) -> Self {
+        Self {
+            owner,
+            directory: true,
+            stale: false,
+            by: None,
+            pid: None,
+            operation: None,
+            started: None,
+            token: None,
+        }
+    }
+
+    /// The holder's token, when known.
+    pub fn token(&self) -> Option<&LockToken> {
+        self.token.as_ref()
+    }
+
+    /// Keep one holder file line (`key=value`); unknown keys and repeats
+    /// are ignored.
+    ///
+    /// # Arguments
+    ///
+    /// * `line` - The line, without its `| ` marker
+    fn read_line(&mut self, line: &str) {
+        let Some((key, value)) = line.split_once('=') else {
+            return;
+        };
+        let text = || {
+            Some(printable(
+                &value.chars().take(FIELD_CHARS).collect::<String>(),
+            ))
+        };
+        match key {
+            "token" if self.token.is_none() => self.token = LockToken::parse(value),
+            "by" if self.by.is_none() => self.by = text(),
+            "pid" if self.pid.is_none() => self.pid = value.parse().ok(),
+            "operation" if self.operation.is_none() => self.operation = text(),
+            "started" if self.started.is_none() => self.started = text(),
+            _ => {}
+        }
+    }
+}
+
+impl fmt::Display for LockHolder {
+    /// `held by 'u@h' (pid 42, activate) since 2026-…Z, older than 30
+    /// minutes`; another account's or a non-directory entry by its owner.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if !self.directory {
+            return write!(f, "not a directory (owned by uid {})", self.owner);
+        }
+        let by = self.by.as_deref().map_or_else(|| "?".into(), quoted);
+        write!(f, "held by {by} (uid {}", self.owner)?;
+        if let Some(pid) = self.pid {
+            write!(f, ", pid {pid}")?;
+        }
+        if let Some(operation) = &self.operation {
+            write!(f, ", {}", quoted(operation))?;
+        }
+        f.write_str(")")?;
+        if let Some(started) = &self.started {
+            write!(f, " since {}", quoted(started))?;
+        }
+        if self.stale {
+            f.write_str(", older than 30 minutes")?;
+        }
+        Ok(())
+    }
+}
+
+/// What a lock script printed: the stale lock it removed, if any, then the
+/// lock there now, if it printed one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct LockOutput {
+    /// The stale lock removed (after a `broken` line).
+    pub(crate) broken: Option<LockHolder>,
+    /// The lock described last (another holder's).
+    pub(crate) current: Option<LockHolder>,
+}
+
+/// Read a lock script's stdout (the [`LOCK`] description grammar).
+///
+/// # Arguments
+///
+/// * `stdout` - What the script printed
+///
+/// # Returns
+///
+/// The descriptions, or `None` when a line breaks the grammar (not UTF-8,
+/// an unknown line, a holder line outside a description, a bad uid, two
+/// `broken` markers).
+pub(crate) fn parse(stdout: &[u8]) -> Option<LockOutput> {
+    let text = std::str::from_utf8(stdout).ok()?;
+    let mut output = LockOutput::default();
+    let mut broken_next = false;
+    let mut current: Option<(LockHolder, bool)> = None;
+    for line in text.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(owner) = line.strip_prefix("lock ") {
+            close(&mut output, current.take());
+            current = Some((LockHolder::owned_by(owner.parse().ok()?), broken_next));
+            broken_next = false;
+            continue;
+        }
+        if line == "broken" {
+            close(&mut output, current.take());
+            if broken_next || output.broken.is_some() {
+                return None;
+            }
+            broken_next = true;
+            continue;
+        }
+        let (holder, _) = current.as_mut()?;
+        match line {
+            "other" => holder.directory = false,
+            "stale" => holder.stale = true,
+            _ => holder.read_line(line.strip_prefix("| ")?),
+        }
+    }
+    if broken_next {
+        return None;
+    }
+    close(&mut output, current);
+    Some(output)
+}
+
+/// File a finished description: the broken lock, or the current one.
+///
+/// # Arguments
+///
+/// * `output` - Where it goes
+/// * `done` - The description and whether a `broken` line came before it
+fn close(output: &mut LockOutput, done: Option<(LockHolder, bool)>) {
+    match done {
+        Some((holder, true)) => output.broken = Some(holder),
+        Some((holder, false)) => output.current = Some(holder),
+        None => {}
+    }
+}
+
+/// One action of the site lock, run as the site's identity behind the
+/// temporary directory's check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LockCommand<'a> {
+    /// Take the lock (breaking a stale one of this identity).
+    Acquire {
+        /// The token this holder writes.
+        token: &'a LockToken,
+        /// Who takes it.
+        holder: &'a HolderInfo,
+    },
+    /// Remove the lock when its token is `token` (`None`: a holder file
+    /// without one).
+    Remove {
+        /// The expected token.
+        token: Option<&'a LockToken>,
+    },
+    /// Describe the lock.
+    Read,
+}
+
+impl LockCommand<'_> {
+    /// The command as a statement run as `identity` on lock `name` in
+    /// `tmp`.
+    ///
+    /// # Arguments
+    ///
+    /// * `identity` - Who runs it
+    /// * `uid` - The identity's uid
+    /// * `tmp` - The site's `remote_tmp_dir`
+    /// * `name` - The lock
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidInput`] when `tmp` breaks the temporary directory
+    /// rule, or the lock's path would (its length).
+    pub(crate) fn statement(
+        &self,
+        identity: &Identity,
+        uid: u32,
+        tmp: &str,
+        name: &LockName,
+    ) -> Result<Statement> {
+        lock_path(tmp, name)?;
+        let mut more = vec![Word::checked(name.as_str())];
+        let action = match *self {
+            Self::Acquire { token, holder } => {
+                more.extend([
+                    Word::checked(token.as_str()),
+                    Word::checked(holder.by()),
+                    Word::checked(&holder.pid().to_string()),
+                    Word::checked(holder.operation()),
+                ]);
+                "lock"
+            }
+            Self::Remove { token } => {
+                more.push(Word::checked(token.map_or("", LockToken::as_str)));
+                "remove"
+            }
+            Self::Read => "read",
+        };
+        let words = tmp_guard::words(LOCK, uid, tmp, action, more);
+        Ok(Statement::as_identity(identity, "env", words))
+    }
+}
+
+/// `<tmp>/<name>`, checked by the temporary directory rule (which also
+/// checks `tmp`).
+///
+/// # Arguments
+///
+/// * `tmp` - The site's `remote_tmp_dir`
+/// * `name` - The lock
+///
+/// # Errors
+///
+/// [`Error::InvalidInput`] naming `remote_tmp_dir` or `path`.
+pub(crate) fn lock_path(tmp: &str, name: &LockName) -> Result<String> {
+    allowlist::remote_tmp_dir(tmp).map_err(|reason| invalid("remote_tmp_dir", reason))?;
+    let path = format!("{tmp}/{name}");
+    allowlist::remote_tmp_dir(&path).map_err(|reason| invalid("path", reason))?;
+    Ok(path)
+}
+
+/// An [`Error::InvalidInput`] about the site lock.
+///
+/// # Arguments
+///
+/// * `location` - The refused value
+/// * `reason` - Why
+fn invalid(location: &str, reason: impl Into<String>) -> Error {
+    Error::InvalidInput {
+        subject: "site lock".into(),
+        problems: vec![Problem::new(location, reason)],
+    }
+}
+
+#[cfg(test)]
+mod tests;
