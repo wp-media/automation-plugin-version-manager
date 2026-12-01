@@ -10,19 +10,25 @@ import { createRequire } from 'node:module';
  * crashes the child instead of only printing a DEP0168 warning.
  *
  * spawnSync, not execFileSync: a crash then fails the assertion with the
- * child's exit status and stderr instead of a dump of the script. The 20 s
- * cap stays under the 30 s test timeout, which cannot fire while this blocks.
+ * child's exit status and stderr instead of a dump of the script. The
+ * default 20 s cap stays under the 30 s test timeout, which cannot fire
+ * while this blocks: a longer `timeoutMs` needs a longer test timeout.
  *
  * @param script - Script body; `ADDON` holds the path of the addon's `index.js`.
  * @param env - The child's environment (default: this process's).
+ * @param timeoutMs - When the child is killed (SIGTERM).
  * @returns The finished child process.
  */
-export function runStrictNode(script: string, env?: NodeJS.ProcessEnv): ReturnType<typeof spawnSync> {
+export function runStrictNode(
+  script: string,
+  env?: NodeJS.ProcessEnv,
+  timeoutMs = 20_000,
+): ReturnType<typeof spawnSync> {
   const addon = createRequire(import.meta.url).resolve('../index.js');
   return spawnSync(
     process.execPath,
     ['--force-node-api-uncaught-exceptions-policy=true', '-e', `const ADDON = ${JSON.stringify(addon)};\n${script}`],
-    { encoding: 'utf8', timeout: 20_000, ...(env ? { env } : {}) },
+    { encoding: 'utf8', timeout: timeoutMs, ...(env ? { env } : {}) },
   );
 }
 

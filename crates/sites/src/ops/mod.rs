@@ -9,7 +9,8 @@
 //! - [`list`]: which plugins each site has, with variants (`wp list`).
 //! - [`status`]: whether plugins are installed or active, as assertions
 //!   (`wp status`, `wp is-installed`, `wp is-active`).
-//! - [`report`]: what an applied plan did (honest outcomes, plan §4.5).
+//! - [`report`]: what an applied plan did (honest outcomes, plan §4.5);
+//!   [`record`]: what its renderers read of the applied plan.
 //! - [`verify`]: the executor's predicates (plan §6.4); `apply` (crate
 //!   private): the executor, behind [`SiteManager::apply`](crate::SiteManager::apply).
 //! - [`staging`]: the run's private staging directory on a site, and the
@@ -18,6 +19,8 @@
 //!   under its lock (plan §6.12).
 //! - [`ownership`]: the ownership check and repair ladder of a plugin's
 //!   files (plan §6.8), run by the executor's `Own` steps.
+//! - [`words`]: how plans and results read, with stable kinds (shared by
+//!   the front ends).
 //!
 //! The planner and the predicates are pure: no I/O, no async, no
 //! transport; [`list`], [`status`], [`runner`], [`staging`] and the executor do the
@@ -31,6 +34,7 @@ pub mod model;
 mod order;
 pub mod ownership;
 pub mod plan;
+pub mod record;
 pub mod report;
 pub mod run;
 pub mod runner;
@@ -39,3 +43,4 @@ pub mod status;
 mod variants;
 pub mod verify;
 mod version;
+pub mod words;

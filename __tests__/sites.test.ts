@@ -1,28 +1,25 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Apvm, JsExpectedState, JsPluginStatus, SiteInventory, SiteManager } from '../index.js';
-import type { JsSiteEvent } from '../index.js';
 import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs';
-import { chmod, chown, mkdir, mkdtemp, readFile, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { userInfo } from 'node:os';
-import { delimiter, dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
 import { removeBestEffort } from './cleanup.js';
 import { CLEAN_EXIT, exitOf, PROCESS_PRELUDE, runStrictNode, stopAll } from './processes.js';
+import {
+  FAKES,
+  Lab,
+  RETRY_TEST_TIMEOUT_MS,
+  missingTool,
+  recorder,
+  rejection,
+  settle,
+  thrown,
+} from './sites-lab.js';
 
-// SiteManager — the read path from Node, hermetically (plan §12): the
-// inventory points `defaults.ssh.binary` at the committed `fake-ssh`, which
-// runs each remote command on this machine with `PATH` set to a lab `bin/`
-// of real tools plus `fake-sudo` (as `sudo`) and `fake-wp` (as `wp`). Each
-// "site" is a directory of this lab; `.fake-wp/` holds what WP-CLI reports.
-// Unix only (the fakes are POSIX shell scripts).
-
-/** The committed fake programs. */
-const FAKES = join(dirname(fileURLToPath(import.meta.url)), '..', 'tests', 'support', 'fake-remote');
-/** The real tools the "server" may run. */
-const TOOLS = ['sh', 'id', 'stat', 'readlink', 'printenv', 'env', 'test', 'df', 'grep'];
-/** Reads retry an unreachable site after 1 s and 3 s. */
-const RETRY_TEST_TIMEOUT_MS = 25_000;
+// SiteManager — the read path from Node, hermetically (plan §12; the lab:
+// ./sites-lab.ts).
 
 /** `plugin list` of a site with BackWPup free and pro, Akismet, a must-use plugin and a drop-in. */
 const PLUGINS = JSON.stringify([
@@ -39,140 +36,14 @@ const PLUGINS = JSON.stringify([
   { name: 'advanced-cache.php', status: 'dropin', version: '', file: 'advanced-cache.php', title: '' },
 ]);
 
-/** Where `program` is on this machine's PATH. */
-function which(program: string): string | undefined {
-  for (const dir of (process.env.PATH ?? '').split(delimiter)) {
-    const candidate = join(dir, program);
-    if (existsSync(candidate) && statSync(candidate).isFile()) return candidate;
-  }
-  return undefined;
+/** A BackWPup site `name` of `lab` whose pro edition's license holds `license` (none: no file). */
+async function backwpup(lab: Lab, name: string, license?: string): Promise<void> {
+  await lab.wordpress(name);
+  await writeFile(lab.path(`${name}/.fake-wp/plugins.json`), PLUGINS);
+  const dir = lab.path(`${name}/wp-content/plugins/backwpup-pro/inc/Pro/License`);
+  await mkdir(dir, { recursive: true });
+  if (license !== undefined) await writeFile(join(dir, 'License.php'), license);
 }
-
-/** The lab: a fake server's tools, WordPress roots and an inventory. */
-class Lab {
-  constructor(readonly base: string) {}
-
-  /** `name` in the lab. */
-  path(name: string): string {
-    return join(this.base, name);
-  }
-
-  /** A WordPress root at `name`, owned by this user's group, reporting its own plugins directory. */
-  async wordpress(name: string, plugins?: string): Promise<void> {
-    const root = this.path(name);
-    for (const sub of ['wp-content/plugins', 'wp-includes', '.fake-wp']) {
-      await mkdir(join(root, sub), { recursive: true });
-    }
-    await writeFile(join(root, 'wp-includes/version.php'), '<?php\n');
-    // BSD gives new entries their parent's group (wheel under /tmp): give
-    // the site the user's own, as a hosting account has.
-    for (const sub of ['', 'wp-content', 'wp-content/plugins']) {
-      await chown(join(root, sub), process.getuid!(), process.getgid!());
-      await chmod(join(root, sub), 0o755);
-    }
-    const dir = join(root, 'wp-content/plugins');
-    const content = join(root, 'wp-content');
-    const facts = {
-      wp_cli_version: '2.12.0',
-      php_version: '8.4.26',
-      wp_version: '7.1.3',
-      multisite: false,
-      plugin_dir: dir,
-      plugin_dir_realpath: dir,
-      content_dir: content,
-      content_dir_realpath: content,
-      siteurl: 'http://lab.test',
-      home: 'http://lab.test',
-      disallow_file_mods: false,
-    };
-    await writeFile(join(root, '.fake-wp/facts.json'), JSON.stringify(facts));
-    if (plugins !== undefined) await writeFile(join(root, '.fake-wp/plugins'), plugins);
-  }
-
-  /** A BackWPup site whose pro edition's license holds `license` (none: no file). */
-  async backwpup(name: string, license?: string): Promise<void> {
-    await this.wordpress(name);
-    await writeFile(this.path(`${name}/.fake-wp/plugins.json`), PLUGINS);
-    const dir = this.path(`${name}/wp-content/plugins/backwpup-pro/inc/Pro/License`);
-    await mkdir(dir, { recursive: true });
-    if (license !== undefined) await writeFile(join(dir, 'License.php'), license);
-  }
-
-  /** An ssh_config `name` (0600) with fake-ssh's `path` directive and `extra` directives. */
-  async sshConfig(name: string, extra = ''): Promise<void> {
-    await writeFile(this.path(name), `#fake-ssh: path ${this.path('bin')}\n${extra}`, { mode: 0o600 });
-    await chmod(this.path(name), 0o600);
-  }
-
-  /**
-   * The inventory file `name`: server `lab` (fake-ssh), server `down`
-   * (refused), server `slow` (stalls 30 s before running anything), and
-   * `sites`, all reached through `binary` (default: fake-ssh itself).
-   */
-  async inventory(sites: object[], name = 'inventory.json', binary = realpathSync(join(FAKES, 'fake-ssh'))): Promise<string> {
-    const doc = {
-      version: 1,
-      defaults: {
-        ssh: {
-          user: 'deploy',
-          identity_file: this.path('id_ed25519'),
-          known_hosts_file: this.path('known_hosts'),
-          ssh_config_file: this.path('ssh_config'),
-          binary,
-          multiplex: false,
-        },
-      },
-      servers: [
-        { id: 'lab', host: 'lab.test' },
-        { id: 'down', host: 'down.test', ssh: { ssh_config_file: this.path('refused') } },
-        { id: 'slow', host: 'slow.test', ssh: { ssh_config_file: this.path('stalled') } },
-      ],
-      sites,
-      groups: [{ id: 'qa', sites: ['de', 'en'] }],
-    };
-    const file = this.path(name);
-    await writeFile(file, JSON.stringify(doc, null, 2), { mode: 0o600 });
-    return file;
-  }
-
-  /** A site record `id` on `server` at the lab's `root`. */
-  site(id: string, root: string, server = 'lab', extra: object = {}): object {
-    return { id, server, path: this.path(root), command_timeout_secs: 60, ...extra };
-  }
-}
-
-/** Every event a callback received. */
-function recorder(): { events: JsSiteEvent[]; onEvent: (err: Error | null, event: JsSiteEvent) => void } {
-  const events: JsSiteEvent[] = [];
-  return { events, onEvent: (err, event) => !err && events.push(event) };
-}
-
-/** Wait until the queued events reach the callback (they are delivered on later ticks). */
-async function settle(): Promise<void> {
-  await new Promise((resolve) => setImmediate(resolve));
-}
-
-/** The rejection's `err.code` and message. */
-async function rejection(promise: Promise<unknown>): Promise<{ code?: string; message: string }> {
-  try {
-    await promise;
-  } catch (e) {
-    return e as { code?: string; message: string };
-  }
-  throw new Error('expected a rejection');
-}
-
-/** The thrown error's `err.code` and message. */
-function thrown(call: () => unknown): { code?: string; message: string } {
-  try {
-    call();
-  } catch (e) {
-    return e as { code?: string; message: string };
-  }
-  throw new Error('expected a throw');
-}
-
-const missingTool = TOOLS.find((tool) => which(tool) === undefined);
 
 describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('SiteManager', () => {
   let lab: Lab;
@@ -180,24 +51,14 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
   let control = '';
 
   beforeAll(async () => {
-    const base = realpathSync(await mkdtemp('/tmp/apvm-napi-sites-'));
-    await chmod(base, 0o700);
-    lab = new Lab(base);
-    const bin = lab.path('bin');
-    await mkdir(bin);
-    for (const tool of TOOLS) await symlink(which(tool)!, join(bin, tool));
-    await symlink(realpathSync(join(FAKES, 'fake-sudo')), join(bin, 'sudo'));
-    await symlink(realpathSync(join(FAKES, 'fake-wp')), join(bin, 'wp'));
-    await writeFile(join(bin, 'sudo-policy'), `allow ${userInfo().username}:*\n`);
-    await writeFile(lab.path('id_ed25519'), 'not a real key\n');
-    await lab.sshConfig('ssh_config');
+    lab = await Lab.create('apvm-napi-sites-');
     await lab.sshConfig('refused', '#fake-ssh: fail refused\n');
     await lab.sshConfig('stalled', '#fake-ssh: stall 30\n');
     await lab.wordpress('site', 'akismet active\nhello inactive\n');
     await lab.wordpress('nouser');
-    await lab.backwpup('de', "<?php $u = 'https://backwpup.de/';\n");
-    await lab.backwpup('en', "<?php $u = 'https://backwpup.com/';\n");
-    await lab.backwpup('unknown');
+    await backwpup(lab, 'de', "<?php $u = 'https://backwpup.de/';\n");
+    await backwpup(lab, 'en', "<?php $u = 'https://backwpup.com/';\n");
+    await backwpup(lab, 'unknown');
     inventory = await lab.inventory([
       lab.site('lab', 'site'),
       lab.site('nouser', 'nouser', 'lab', { wp_user: false }),
