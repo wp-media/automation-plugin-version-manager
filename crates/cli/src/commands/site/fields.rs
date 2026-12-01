@@ -324,7 +324,9 @@ pub(super) fn ownership_parser() -> impl TypedValueParser<Value = OwnershipPolic
     let values = OwnershipPolicy::ALL.map(|policy| {
         PossibleValue::new(policy.as_str()).help(match policy {
             OwnershipPolicy::Mirror => "Check owner, group and group bits; repair without root",
-            OwnershipPolicy::MirrorRoot => "As mirror, plus the guarded root chown",
+            OwnershipPolicy::MirrorRoot => {
+                "Deprecated: acts as mirror (apvm never runs chown as root)"
+            }
             OwnershipPolicy::Check => "Report only",
             OwnershipPolicy::Off => "Neither check nor repair",
         })

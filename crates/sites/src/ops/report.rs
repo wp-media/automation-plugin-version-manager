@@ -111,6 +111,10 @@ pub enum ItemWarning {
     /// The plugin's ownership was not checked: the site's `ownership`
     /// policy is `off` (plan §6.8).
     OwnershipNotChecked,
+    /// The plugin's ownership was not checked before its removal: the
+    /// server's `find` has no `-uid`/`-gid` (busybox). The removal went on:
+    /// it does not need the check to be safe (plan §6.8).
+    OwnershipUnsupported,
     /// Entries of the plugin that others may write (`o+w`): reported,
     /// never changed (plan §6.8).
     OpenToOthers {
@@ -157,6 +161,10 @@ impl std::fmt::Display for ItemWarning {
             Self::OwnershipNotChecked => {
                 f.write_str("ownership was not checked: the site's ownership policy is off")
             }
+            Self::OwnershipUnsupported => f.write_str(
+                "ownership was not checked before the removal: this server's find has no \
+                 -uid/-gid (busybox find?)",
+            ),
             Self::OpenToOthers { count, entries } => write!(
                 f,
                 "{count} entries are writable by others (o+w): {}",
@@ -517,6 +525,11 @@ mod tests {
         assert_eq!(
             ItemWarning::OwnershipNotChecked.to_string(),
             "ownership was not checked: the site's ownership policy is off"
+        );
+        assert_eq!(
+            ItemWarning::OwnershipUnsupported.to_string(),
+            "ownership was not checked before the removal: this server's find has no \
+             -uid/-gid (busybox find?)"
         );
         let open = ItemWarning::OpenToOthers {
             count: 2,

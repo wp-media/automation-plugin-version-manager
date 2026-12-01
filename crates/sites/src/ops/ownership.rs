@@ -10,20 +10,31 @@
 //! - **Check**: one script as the identity, one listing per kind
 //!   (`script::LIST`), the first 20 offenders of each; `find`'s own
 //!   status is kept, so an unreadable subtree is an offender, never clean.
+//!   A `find` without `-uid` (busybox) is told apart
+//!   ([`Listing::unsupported`]): a check before a removal is then skipped
+//!   with a warning, any other fails closed.
 //! - **Ladder** (`next_rung`, a pure state machine): from the findings,
 //!   the first rung that applies and has not run, each followed by a
-//!   re-check, until clean or none applies:
+//!   re-check, until clean or none applies. Both rungs run as the
+//!   identity; **apvm never runs anything as root here**:
 //!
 //! | Rung | When | Command |
 //! |---|---|---|
-//! | [`Rung::Group`] | every entry is `U`'s, some in another group; the identity is `U` and not known to be outside `G` | `chgrp -R -h -- +G T` (identity) |
-//! | [`Rung::Root`] | foreign owners; `mirror-root`; root reachable | root `chown -R -P -h --from=+F:+FG -- +U:+G T` per pair, after its preconditions (`root_plan`) |
-//! | [`Rung::Modes`] | every entry is `U`'s, bits missing; the identity is `U` | `find T -type d\|f -exec chmod g+… {} +` (identity) |
+//! | [`Rung::Group`] | every entry is `U`'s, some in another group; the identity is `U` and not known to be outside `G` | `chgrp -R -h -- +G T` |
+//! | [`Rung::Modes`] | every entry is `U`'s, bits missing; the identity is `U` | `find T -type d\|f -exec chmod g+… {} +` |
 //!
-//! Still mismatched: `ownership_unfixable`, with the entries and the
-//! commands an administrator can run (`admin_commands`).
-//! - **Policies** (`Allowed::of`): `mirror` repairs without root,
-//!   `mirror-root` adds the root rung, `check` only reports, `off` skips.
+//! Still mismatched (a foreign owner always is): `ownership_unfixable`,
+//! with the entries and the commands an administrator can review and run
+//! as root (`admin_commands`). Why apvm does not run them itself: `chown
+//! -R` (and `chgrp -R`, `find -exec chmod`) checks and changes entries by
+//! name, one after the other, so the site's own code, which can rename
+//! inside a group-writable `plugins/` or the plugin, can swap paths
+//! between the two and have root change files outside the plugin (plan
+//! §3.5, §10). Only an administrator can rule that out, by keeping every
+//! other account from writing there while the commands run.
+//! - **Policies** (`Allowed::of`): `mirror` repairs as the identity,
+//!   `check` only reports, `off` skips; `mirror-root` (deprecated) acts as
+//!   `mirror`, and its reports say so.
 //!
 //! Everything here but `run` is pure.
 
@@ -34,16 +45,9 @@ mod tests;
 
 use crate::inventory::OwnershipPolicy;
 use crate::problem::printable;
-use crate::remote::steps::StepOutput;
-use crate::remote::{
-    Creation, Identity, OwnerIds, PluginEntry, Reference, RootAccess, RootCommand, Statement,
-};
+use crate::remote::{Creation, Identity, OwnerIds, PluginEntry, Reference, Statement};
 use crate::wp::PluginRow;
 use crate::wp::probe::SiteProbe;
-
-/// The most foreign owner/group pairs the root rung repairs (one root
-/// `chown` each); more are left to an administrator.
-pub(crate) const MAX_ROOT_PAIRS: usize = 16;
 
 /// The ownership a plugin's files must have (plan §6.8 `R = (U, G, P)`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -90,6 +94,9 @@ pub struct Listing {
     /// Why the listing cannot be trusted (`find` failed, or its output
     /// could not be read), if so: an offender, never clean.
     pub error: Option<String>,
+    /// The server's `find` has no `-uid`/`-gid` (busybox): the listing
+    /// could not run at all (`error` says so too).
+    pub unsupported: bool,
 }
 
 impl Listing {
@@ -125,6 +132,12 @@ impl Findings {
             && self.files.as_ref().is_none_or(Listing::is_clean)
     }
 
+    /// Whether the owner or group listing could not run: the server's
+    /// `find` has no `-uid`/`-gid`.
+    pub fn unsupported(&self) -> bool {
+        self.owner.unsupported || self.group.unsupported
+    }
+
     /// Whether bits are missing (or could not be checked).
     fn bits_differ(&self) -> bool {
         let (dirs, files) = self.bits_kinds();
@@ -145,9 +158,7 @@ impl Findings {
 pub enum Rung {
     /// 1: `chgrp` as the identity.
     Group,
-    /// 2: the guarded root `chown` (`mirror-root` only).
-    Root,
-    /// 3: `chmod g+…` as the identity.
+    /// 2: `chmod g+…` as the identity.
     Modes,
 }
 
@@ -156,7 +167,6 @@ impl Rung {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Group => "chgrp",
-            Self::Root => "root chown",
             Self::Modes => "chmod",
         }
     }
@@ -188,23 +198,21 @@ pub struct OwnershipReport {
     pub findings: Findings,
     /// The repairs sent, in order.
     pub repairs: Vec<Repair>,
-    /// Why the root rung did not run, when it applied.
-    pub root_refused: Option<String>,
-    /// Owner/group pairs the root rung left alone (root's, the login
-    /// user's), in words.
-    pub root_skipped: Vec<String>,
-    /// What an administrator can run as root to fix what is left (empty
-    /// when clean).
+    /// What an administrator can review and run as root to fix what is
+    /// left (empty when clean), in order; safe only while no other account
+    /// can write the plugins directory, its parents or the plugin
+    /// (plan §6.8).
     pub commands: Vec<String>,
 }
 
 /// What a policy lets an ownership step do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Allowed {
-    /// Run rungs 1 and 3.
+    /// Run the rungs (both as the identity).
     pub(crate) repair: bool,
-    /// Run rung 2 as well.
-    pub(crate) root: bool,
+    /// The site asked for `mirror-root`, which now acts as `mirror`: the
+    /// report says so.
+    pub(crate) root_asked: bool,
 }
 
 impl Allowed {
@@ -217,21 +225,13 @@ impl Allowed {
     /// * `repair` - Whether the step repairs (`--fix`, or inside an install
     ///   or removal)
     pub(crate) fn of(policy: OwnershipPolicy, repair: bool) -> Option<Self> {
-        match policy {
-            OwnershipPolicy::Off => None,
-            OwnershipPolicy::Check => Some(Self {
-                repair: false,
-                root: false,
-            }),
-            OwnershipPolicy::Mirror => Some(Self {
-                repair,
-                root: false,
-            }),
-            OwnershipPolicy::MirrorRoot => Some(Self {
-                repair,
-                root: repair,
-            }),
-        }
+        let (repair, root_asked) = match policy {
+            OwnershipPolicy::Off => return None,
+            OwnershipPolicy::Check => (false, false),
+            OwnershipPolicy::Mirror => (repair, false),
+            OwnershipPolicy::MirrorRoot => (repair, true),
+        };
+        Some(Self { repair, root_asked })
     }
 }
 
@@ -244,8 +244,6 @@ pub(crate) struct LadderFacts {
     /// Whether the identity may set the expected group (`None`: not known;
     /// `chgrp` is tried and the re-check tells).
     pub(crate) group_member: Option<bool>,
-    /// How root is reached for the root rung, if at all.
-    pub(crate) root: Option<RootAccess>,
 }
 
 impl LadderFacts {
@@ -269,29 +267,23 @@ impl LadderFacts {
             }
             _ => None,
         };
-        let root = if login.user.id == 0 {
-            Some(RootAccess::RootLogin)
-        } else {
-            probe.host.sudo.as_ref().map(|_| RootAccess::Sudo)
-        };
         Self {
             identity_owns: probe.identity.uid == reference.owner.id || probe.identity.uid == 0,
             group_member,
-            root,
         }
     }
 }
 
-/// The next rung to run (plan §6.8 ladder): the first of rungs 1, 2, 3
-/// that applies to `findings` and has not run; `None` when clean or none
-/// does.
+/// The next rung to run (plan §6.8 ladder): the first of rungs 1, 2 that
+/// applies to `findings` and has not run; `None` when clean or none does
+/// (a foreign owner: no rung applies, apvm never runs root).
 ///
 /// # Arguments
 ///
 /// * `findings` - The last check
 /// * `allowed` - What the policy allows
 /// * `ran` - The rungs already run (each runs at most once)
-/// * `facts` - The identity and root access
+/// * `facts` - The identity
 pub(crate) fn next_rung(
     findings: &Findings,
     allowed: Allowed,
@@ -303,169 +295,11 @@ pub(crate) fn next_rung(
     }
     let owned = findings.owner.is_clean() && facts.identity_owns;
     let group = owned && !findings.group.is_clean() && facts.group_member != Some(false);
-    let root = allowed.root && findings.owner.count > 0 && facts.root.is_some();
     let modes = owned && findings.bits_differ();
-    [
-        (Rung::Group, group),
-        (Rung::Root, root),
-        (Rung::Modes, modes),
-    ]
-    .into_iter()
-    .find(|(rung, applies)| *applies && !ran.contains(rung))
-    .map(|(rung, _)| rung)
-}
-
-/// The root rung's commands, decided from its preconditions' outputs
-/// ([`script::root_preconditions`]'s order) right before they run.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RootPlan {
-    /// One guarded `chown` per foreign pair.
-    pub(crate) commands: Vec<RootCommand>,
-    /// Pairs left alone (root's, the login user's), in words.
-    pub(crate) skipped: Vec<String>,
-}
-
-/// Decide the root rung (plan §6.8 root rung): the entry must be a real
-/// folder (`directory`) or, for a single-file plugin, a regular file (a
-/// symbolic link is refused); no multi-linked file; `protected_hardlinks`
-/// 1; then one `chown --from` per foreign pair, never from root, the login
-/// user or the expected owner (those are reported).
-///
-/// # Arguments
-///
-/// * `outputs` - The preconditions' outputs, in order
-/// * `entry` - The plugin's folder or file
-/// * `single_file` - Whether it is a single-file plugin
-/// * `to` - The expected owner
-/// * `login_uid` - The SSH login user's id
-///
-/// # Errors
-///
-/// Why the rung must not run (nothing runs as root).
-pub(crate) fn root_plan(
-    outputs: &[StepOutput],
-    entry: &PluginEntry,
-    single_file: bool,
-    to: OwnerIds,
-    login_uid: u32,
-) -> Result<RootPlan, String> {
-    let [stat, links, protected, owners] = outputs else {
-        return Err("its checks did not all run".into());
-    };
-    check_type(stat, single_file)?;
-    check_links(links)?;
-    check_protected(protected)?;
-    if !owners.success() {
-        return Err(format!(
-            "the foreign owners could not be listed ({})",
-            script::failure(owners)
-        ));
-    }
-    let pairs = script::pairs(&owners.stdout)?;
-    if pairs.is_empty() {
-        return Err("no foreign owner was found any more".into());
-    }
-    if pairs.len() > MAX_ROOT_PAIRS {
-        return Err(format!(
-            "{} foreign owner/group pairs, more than {MAX_ROOT_PAIRS}",
-            pairs.len()
-        ));
-    }
-    let mut plan = RootPlan {
-        commands: Vec::new(),
-        skipped: Vec::new(),
-    };
-    for from in pairs {
-        match RootCommand::chown(entry.clone(), from, to, login_uid) {
-            Ok(command) => plan.commands.push(command),
-            Err(error) => plan
-                .skipped
-                .push(format!("+{}:+{} ({error})", from.uid, from.gid)),
-        }
-    }
-    if plan.commands.is_empty() {
-        return Err(format!(
-            "every foreign owner is one root never hands over: {}",
-            plan.skipped.join(", ")
-        ));
-    }
-    Ok(plan)
-}
-
-/// Root's `stat -c %F`: a folder plugin must be a `directory`, a
-/// single-file plugin a regular file.
-///
-/// # Arguments
-///
-/// * `stat` - Its output
-/// * `single_file` - Whether the plugin is a single file
-fn check_type(stat: &StepOutput, single_file: bool) -> Result<(), String> {
-    if !stat.success() {
-        return Err(format!(
-            "root's stat of the plugin failed ({})",
-            script::failure(stat)
-        ));
-    }
-    let found = stat.line().unwrap_or_default();
-    let fits = if single_file {
-        matches!(found, "regular file" | "regular empty file")
-    } else {
-        found == "directory"
-    };
-    if fits {
-        return Ok(());
-    }
-    let wanted = if single_file {
-        "a regular file"
-    } else {
-        "a directory"
-    };
-    Err(format!(
-        "root's stat shows a {}, not {wanted}",
-        printable(found)
-    ))
-}
-
-/// The multi-linked files listing must be empty.
-///
-/// # Arguments
-///
-/// * `links` - Its output
-fn check_links(links: &StepOutput) -> Result<(), String> {
-    if !links.success() {
-        return Err(format!(
-            "multi-linked files could not be listed ({})",
-            script::failure(links)
-        ));
-    }
-    let text = String::from_utf8_lossy(&links.stdout);
-    let found: Vec<String> = text.lines().take(5).map(printable).collect();
-    if found.is_empty() {
-        return Ok(());
-    }
-    Err(format!(
-        "the plugin has multi-linked files, which chown would change everywhere: {}",
-        found.join(", ")
-    ))
-}
-
-/// `fs.protected_hardlinks` must be `1`.
-///
-/// # Arguments
-///
-/// * `protected` - `cat`'s output
-fn check_protected(protected: &StepOutput) -> Result<(), String> {
-    match protected.line() {
-        Some("1") if protected.success() => Ok(()),
-        Some(value) if protected.success() => Err(format!(
-            "fs.protected_hardlinks is {}, not 1",
-            printable(value)
-        )),
-        _ => Err(format!(
-            "fs.protected_hardlinks could not be read ({})",
-            script::failure(protected)
-        )),
-    }
+    [(Rung::Group, group), (Rung::Modes, modes)]
+        .into_iter()
+        .find(|(rung, applies)| *applies && !ran.contains(rung))
+        .map(|(rung, _)| rung)
 }
 
 /// The plugin's entry under `plugins_dir`: its folder, or its file for a
@@ -476,25 +310,34 @@ fn check_protected(protected: &StepOutput) -> Result<(), String> {
 /// * `plugins_dir` - The probe's plugins directory (its physical path)
 /// * `row` - The plugin's row
 ///
-/// # Returns
-///
-/// The entry, and whether it is a single file.
-///
 /// # Errors
 ///
 /// `invalid_input` when the folder or file breaks the entry rule.
-pub(crate) fn entry_of(plugins_dir: &str, row: &PluginRow) -> crate::Result<(PluginEntry, bool)> {
-    let single = row.is_single_file();
+pub(crate) fn entry_of(plugins_dir: &str, row: &PluginRow) -> crate::Result<PluginEntry> {
     let name = match row.file().split_once('/') {
-        Some((folder, _)) if !single => folder,
+        Some((folder, _)) if !row.is_single_file() => folder,
         _ => row.file(),
     };
-    Ok((PluginEntry::new(plugins_dir, name)?, single))
+    PluginEntry::new(plugins_dir, name)
 }
 
-/// What an administrator can run as root to fix what `findings` show,
-/// one command per mismatched kind (empty when clean). Rendered from the
-/// same typed statements (quoted, numeric ids), without a prefix.
+/// What an administrator can review and run as root to fix what
+/// `findings` show (empty when clean), in order. Rendered from the same
+/// typed statements (quoted, numeric ids), without a prefix:
+///
+/// - a foreign owner (or an owner listing that failed):
+///   `find T ! -type d -links +1 -print`, which must print nothing (`chown`
+///   changes a multi-linked file everywhere it is linked), then
+///   `chown -R -P -h -- +U:+G T` (every entry, whoever owns it, gets the
+///   group too, so no `chgrp` follows);
+/// - else a group mismatch: `chgrp -R -h -- +G T`;
+/// - then `find T -type d|f -exec chmod g+… {} +` for the kinds missing
+///   bits.
+///
+/// None of them is safe while another account can write the plugins
+/// directory, its parents or the plugin: they act by name, so a rename at
+/// the wrong moment redirects them outside the plugin (plan §6.8). apvm
+/// never runs them; [`unfixable_message`] states the precaution.
 ///
 /// # Arguments
 ///
@@ -508,9 +351,9 @@ pub(crate) fn admin_commands(
 ) -> Vec<String> {
     let mut commands = Vec::new();
     if !findings.owner.is_clean() {
+        commands.push(admin_links(entry).render());
         commands.push(admin_chown(expected, entry).render());
-    }
-    if !findings.group.is_clean() {
+    } else if !findings.group.is_clean() {
         commands.push(script::chgrp(&Identity::Login, entry, expected.owner.gid).render());
     }
     commands.extend(
@@ -519,6 +362,20 @@ pub(crate) fn admin_commands(
             .map(Statement::render),
     );
     commands
+}
+
+/// `find <entry> ! -type d -links +1 -print`: the multi-linked files an
+/// administrator must resolve before `chown -R` (it would change their
+/// other links too).
+///
+/// # Arguments
+///
+/// * `entry` - The plugin's folder or file
+fn admin_links(entry: &PluginEntry) -> Statement {
+    use crate::remote::Word;
+    let mut words = vec![Word::checked(entry.path())];
+    words.extend(["!", "-type", "d", "-links", "+1", "-print"].map(Word::lit));
+    Statement::as_identity(&Identity::Login, "find", words)
 }
 
 /// `chown -R -P -h -- +U:+G <entry>` for an administrator (every entry,
@@ -539,14 +396,15 @@ fn admin_chown(expected: &Expected, entry: &PluginEntry) -> Statement {
 }
 
 /// Why an item's ownership is still mismatched, in words: what each
-/// listing found, why the root rung did not run, and the commands an
-/// administrator can run.
+/// listing found, whether repairs were allowed, the commands an
+/// administrator can run with the precaution they need, and, for a
+/// `mirror-root` site, that it acts as `mirror`.
 ///
 /// # Arguments
 ///
 /// * `report` - The step's report
-/// * `repair` - Whether repairs were allowed
-pub(crate) fn unfixable_message(report: &OwnershipReport, repair: bool) -> String {
+/// * `allowed` - What the policy allowed
+pub(crate) fn unfixable_message(report: &OwnershipReport, allowed: Allowed) -> String {
     let findings = &report.findings;
     let expected = report.expected;
     let mut parts = Vec::new();
@@ -582,24 +440,29 @@ pub(crate) fn unfixable_message(report: &OwnershipReport, repair: bool) -> Strin
         printable(&report.entry),
         parts.join("; ")
     );
-    if !repair {
+    if !allowed.repair {
         message
             .push_str("; not repaired (the site's ownership policy or the request is check-only)");
     }
-    if let Some(refused) = &report.root_refused {
-        message.push_str(&format!("; the root repair did not run: {refused}"));
-    }
-    if !report.root_skipped.is_empty() {
-        message.push_str(&format!(
-            "; left to an administrator: {}",
-            report.root_skipped.join(", ")
-        ));
-    }
     if !report.commands.is_empty() {
+        // `admin_commands` starts with the multi-linked files' listing.
+        let review = if findings.owner.is_clean() {
+            ""
+        } else {
+            " (the first must print nothing)"
+        };
         message.push_str(&format!(
-            "; an administrator can run, as root: {}",
+            "; apvm never runs these as root; an administrator can review and run them as \
+             root{review}, only while no other account (the site's PHP included) can write \
+             the plugins directory, its parents or the plugin, e.g. with PHP stopped: {}",
             report.commands.join(" ; ")
         ));
+    }
+    if allowed.root_asked {
+        message.push_str(
+            "; the site's ownership 'mirror-root' is deprecated and acts as 'mirror': apvm \
+             never runs chown as root",
+        );
     }
     message
 }

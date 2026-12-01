@@ -1,13 +1,14 @@
 //! The ownership step's pure parts: goldens of every statement, the
-//! listing and owner readers, the ladder table, the root rung's
-//! preconditions, the policies, entries and messages; and [`LIST`] run
-//! through this machine's `sh`, `find` and `sed` on real trees.
+//! listing reader, the ladder table, the policies, entries, an
+//! administrator's commands and messages; and [`LIST`] run through this
+//! machine's `sh`, `find` and `sed` on real trees.
 
 use super::script::{self, LIST, ListKind};
 use super::*;
 use crate::error::Code;
 use crate::remote::FileMode;
 use crate::remote::fake::FakeStep;
+use crate::remote::steps::StepOutput;
 use crate::remote::{Account, AccountName};
 use crate::wp::PluginStatus;
 
@@ -63,7 +64,7 @@ fn found(count: u64) -> Listing {
     Listing {
         count,
         entries: (0..count.min(20)).map(|i| format!("e{i}")).collect(),
-        error: None,
+        ..Listing::default()
     }
 }
 
@@ -89,20 +90,19 @@ fn owner_facts() -> LadderFacts {
     LadderFacts {
         identity_owns: true,
         group_member: Some(true),
-        root: Some(RootAccess::Sudo),
     }
 }
 
-/// Both rungs allowed (`mirror-root` with repair).
+/// `mirror-root` with repair: the same rungs as `mirror`.
 const ROOT: Allowed = Allowed {
     repair: true,
-    root: true,
+    root_asked: true,
 };
 
-/// Repairs without root (`mirror`).
+/// Repairs as the identity (`mirror`).
 const MIRROR: Allowed = Allowed {
     repair: true,
-    root: false,
+    root_asked: false,
 };
 
 #[test]
@@ -191,9 +191,12 @@ fn check_goldens_use_numeric_ids_and_the_constant_script() {
         "-perm -0002 ! -type l",
         r#"find "$t" "$@" -print"#,
         r#"sed -n -e 1,20p -e "\$=""#,
+        // busybox `find` has no `-uid`/`-gid`: told apart before listing.
+        "owner | group) find /dev/null -uid 0 -gid 0 >/dev/null 2>&1 || exit 65 ;;",
     ] {
         assert!(LIST.contains(part), "{part}");
     }
+    assert_eq!(script::NO_UID, 65);
     assert!(!LIST.contains("-user"), "names never stand in for ids");
 }
 
@@ -222,33 +225,17 @@ fn repair_goldens_are_adjacent_guarded_and_numeric() {
     let files = script::chmods(&Identity::Login, &akismet, &expected(0o2775), (false, true));
     assert_eq!(files.len(), 1);
     assert!(files[0].render().contains("-type f"));
-    let checks: Vec<String> =
-        script::root_preconditions(RootAccess::Sudo, &sudo, &entry("hello.php"), 1001)
-            .iter()
-            .map(Statement::render)
-            .collect();
-    let path = "'/var/www/a b/wp-content/plugins/hello.php'";
-    assert_eq!(
-        checks,
-        [
-            format!("sudo -n -u root -- stat -c %F -- {path}"),
-            format!("sudo -n -u 'ftpuser' -- find {path} ! -type d -links +1 -print"),
-            "sudo -n -u 'ftpuser' -- cat -- /proc/sys/fs/protected_hardlinks".to_string(),
-            format!(r"sudo -n -u 'ftpuser' -- find {path} ! -uid 1001 -printf '%U %G\n'"),
-        ]
-    );
-    let chown = RootCommand::chown(
-        akismet,
-        OwnerIds { uid: 33, gid: 33 },
-        OwnerIds { uid: 1001, gid: 33 },
-        2001,
-    )
-    .unwrap();
-    assert_eq!(
-        chown.statement(RootAccess::Sudo).render(),
-        "sudo -n -u root -- chown -R -P -h --from=+33:+33 -- +1001:+33 \
-         '/var/www/a b/wp-content/plugins/akismet'"
-    );
+    // Every repair runs as the identity, never as root.
+    for statement in script::chmods(&sudo, &akismet, &expected(0o2775), (true, true))
+        .iter()
+        .chain([&script::chgrp(&sudo, &akismet, 33)])
+    {
+        assert!(
+            statement.render().starts_with("sudo -n -u 'ftpuser' -- "),
+            "{}",
+            statement.render()
+        );
+    }
 }
 
 #[test]
@@ -296,7 +283,19 @@ fn listings_read_their_count_and_first_entries() {
             listing.error.as_deref(),
             Some("its output could not be read")
         );
+        assert!(!listing.unsupported);
     }
+    // busybox `find`: unsupported, an error too (never clean).
+    let busybox = script::listing(&out(65, "", ""));
+    assert!(busybox.unsupported && !busybox.is_clean());
+    assert_eq!(
+        busybox.error.as_deref(),
+        Some("exit 65: this server's find has no -uid/-gid (busybox find?)")
+    );
+    let mut findings = findings(0, 0, None);
+    assert!(!findings.unsupported());
+    findings.group = busybox;
+    assert!(findings.unsupported());
 }
 
 #[test]
@@ -329,7 +328,11 @@ fn findings_take_listings_in_kind_order_and_ignore_open_entries() {
 fn policies_decide_what_runs() {
     let none = Allowed {
         repair: false,
-        root: false,
+        root_asked: false,
+    };
+    let root_check = Allowed {
+        repair: false,
+        root_asked: true,
     };
     let cases = [
         (OwnershipPolicy::Off, true, None),
@@ -339,7 +342,7 @@ fn policies_decide_what_runs() {
         (OwnershipPolicy::Mirror, true, Some(MIRROR)),
         (OwnershipPolicy::Mirror, false, Some(none)),
         (OwnershipPolicy::MirrorRoot, true, Some(ROOT)),
-        (OwnershipPolicy::MirrorRoot, false, Some(none)),
+        (OwnershipPolicy::MirrorRoot, false, Some(root_check)),
     ];
     for (policy, repair, want) in cases {
         assert_eq!(Allowed::of(policy, repair), want, "{policy} {repair}");
@@ -372,11 +375,7 @@ fn the_ladder_table() {
         group_member: None,
         ..facts
     };
-    let no_root = LadderFacts {
-        root: None,
-        ..facts
-    };
-    let cases: [LadderCase; 17] = [
+    let cases: [LadderCase; 16] = [
         ("clean", findings(0, 0, Some(0)), ROOT, &[], facts, None),
         (
             "group only, member",
@@ -427,44 +426,36 @@ fn the_ladder_table() {
             None,
         ),
         (
-            "owner differs, mirror-root",
+            "owner differs, mirror-root: never root",
             findings(2, 0, None),
             ROOT,
             &[],
             facts,
-            Some(Rung::Root),
+            None,
         ),
         (
-            "owner and group differ: root first",
+            "owner and group differ: nothing the identity may change",
             findings(2, 3, None),
             ROOT,
             &[],
             facts,
-            Some(Rung::Root),
+            None,
         ),
         (
-            "owner differs, no root access",
-            findings(2, 0, None),
+            "bits left but foreign entries",
+            findings(2, 0, Some(4)),
+            MIRROR,
+            &[],
+            facts,
+            None,
+        ),
+        (
+            "mirror-root repairs like mirror",
+            findings(0, 3, Some(4)),
             ROOT,
             &[],
-            no_root,
-            None,
-        ),
-        (
-            "root tried, group left",
-            findings(0, 3, None),
-            ROOT,
-            &[Rung::Root],
             facts,
             Some(Rung::Group),
-        ),
-        (
-            "root refused, bits left but foreign",
-            findings(2, 0, Some(4)),
-            ROOT,
-            &[Rung::Root],
-            facts,
-            None,
         ),
         (
             "modes",
@@ -503,7 +494,7 @@ fn the_ladder_table() {
             findings(2, 3, Some(4)),
             Allowed {
                 repair: false,
-                root: false,
+                root_asked: true,
             },
             &[],
             facts,
@@ -520,208 +511,54 @@ fn the_ladder_table() {
     assert_eq!(next_rung(&unreadable, MIRROR, &[], facts), None);
 }
 
-/// The root rung's preconditions' outputs: a directory, no links,
-/// protected hardlinks, and `owners`.
-///
-/// # Arguments
-///
-/// * `owners` - What the owner listing printed
-fn preconditions(owners: &str) -> Vec<StepOutput> {
-    vec![
-        out(0, "directory\n", ""),
-        out(0, "", ""),
-        out(0, "1\n", ""),
-        out(0, owners, ""),
-    ]
-}
-
-/// Decide the root rung for `outputs` on folder `akismet` (login uid 2001,
-/// expected 33:33).
-///
-/// # Arguments
-///
-/// * `outputs` - The preconditions' outputs
-fn decide(outputs: &[StepOutput]) -> Result<RootPlan, String> {
-    root_plan(
-        outputs,
-        &entry("akismet"),
-        false,
-        OwnerIds { uid: 33, gid: 33 },
-        2001,
-    )
-}
-
-#[test]
-fn the_root_rung_runs_one_guarded_chown_per_foreign_pair() {
-    let plan = decide(&preconditions("1001 1001\n1001 1001\n1002 33\n1001 1001\n")).unwrap();
-    let rendered: Vec<String> = plan
-        .commands
-        .iter()
-        .map(|c| c.statement(RootAccess::Sudo).render())
-        .collect();
-    let path = "'/var/www/a b/wp-content/plugins/akismet'";
-    assert_eq!(
-        rendered,
-        [
-            format!("sudo -n -u root -- chown -R -P -h --from=+1001:+1001 -- +33:+33 {path}"),
-            format!("sudo -n -u root -- chown -R -P -h --from=+1002:+33 -- +33:+33 {path}"),
-        ]
-    );
-    assert!(plan.skipped.is_empty());
-}
-
-#[test]
-fn root_and_the_login_user_are_never_handed_over() {
-    let plan = decide(&preconditions("0 0\n1001 1001\n2001 2001\n")).unwrap();
-    assert_eq!(plan.commands.len(), 1, "only 1001's");
-    assert_eq!(plan.skipped.len(), 2);
-    assert!(plan.skipped[0].starts_with("+0:+0 (invalid root chown: from: must not be root"));
-    assert!(
-        plan.skipped[1].contains("must not be the login user"),
-        "{:?}",
-        plan.skipped
-    );
-    let refused = decide(&preconditions("0 0\n2001 2001\n")).unwrap_err();
-    assert!(
-        refused.starts_with("every foreign owner is one root never hands over"),
-        "{refused}"
-    );
-}
-
-#[test]
-fn root_rung_preconditions_refuse_and_nothing_runs() {
-    let ok = preconditions("1001 1001\n");
-    let with = |index: usize, output: StepOutput| {
-        let mut outputs = ok.clone();
-        outputs[index] = output;
-        outputs
-    };
-    let cases = [
-        (
-            with(0, out(0, "symbolic link\n", "")),
-            "root's stat shows a symbolic link, not a directory",
-        ),
-        (
-            with(0, out(0, "regular file\n", "")),
-            "root's stat shows a regular file, not a directory",
-        ),
-        (
-            with(0, out(1, "", "sudo: a password is required\n")),
-            "root's stat of the plugin failed (exit 1: sudo: a password is required)",
-        ),
-        (
-            with(1, out(0, "/p/akismet/a\n/p/akismet/b\n", "")),
-            "the plugin has multi-linked files, which chown would change everywhere: /p/akismet/a, /p/akismet/b",
-        ),
-        (
-            with(1, out(1, "", "find: denied\n")),
-            "multi-linked files could not be listed (exit 1: find: denied)",
-        ),
-        (
-            with(2, out(0, "0\n", "")),
-            "fs.protected_hardlinks is 0, not 1",
-        ),
-        (
-            with(2, out(1, "", "cat: no such file\n")),
-            "fs.protected_hardlinks could not be read (exit 1: cat: no such file)",
-        ),
-        (
-            with(3, out(1, "", "find: -printf: unknown primary\n")),
-            "the foreign owners could not be listed (exit 1: find: -printf: unknown primary)",
-        ),
-        (with(3, out(0, "x y\n", "")), "unexpected owner line x y"),
-        (
-            with(3, out(0, "1 2 3\n", "")),
-            "unexpected owner line 1 2 3",
-        ),
-        (
-            with(3, out(0, "", "")),
-            "no foreign owner was found any more",
-        ),
-        (ok[..3].to_vec(), "its checks did not all run"),
-    ];
-    for (outputs, want) in cases {
-        assert_eq!(decide(&outputs).unwrap_err(), want);
-    }
-    let many: String = (1..=17).map(|uid| format!("{} 1\n", 5000 + uid)).collect();
-    assert_eq!(
-        decide(&preconditions(&many)).unwrap_err(),
-        "17 foreign owner/group pairs, more than 16"
-    );
-}
-
-#[test]
-fn a_single_file_plugin_must_be_a_regular_file() {
-    let mut outputs = preconditions("1001 1001\n");
-    outputs[0] = out(0, "regular file\n", "");
-    let hello = entry("hello.php");
-    let to = OwnerIds { uid: 33, gid: 33 };
-    let plan = root_plan(&outputs, &hello, true, to, 2001).unwrap();
-    assert!(
-        plan.commands[0]
-            .statement(RootAccess::RootLogin)
-            .render()
-            .ends_with("'/var/www/a b/wp-content/plugins/hello.php'")
-    );
-    outputs[0] = out(0, "directory\n", "");
-    assert_eq!(
-        root_plan(&outputs, &hello, true, to, 2001).unwrap_err(),
-        "root's stat shows a directory, not a regular file"
-    );
-    outputs[0] = out(0, "symbolic link\n", "");
-    assert!(root_plan(&outputs, &hello, true, to, 2001).is_err());
-}
-
 #[test]
 fn entries_are_the_folder_or_the_single_file() {
     let row = |file: &str, status: PluginStatus| {
         let name = file.split('/').next().unwrap().trim_end_matches(".php");
         PluginRow::new(name.into(), status, Some("1".into()), file.into(), None).unwrap()
     };
-    let (folder, single) =
-        entry_of(PLUGINS, &row("akismet/akismet.php", PluginStatus::Active)).unwrap();
-    assert_eq!(
-        (folder.path(), single),
-        ("/var/www/a b/wp-content/plugins/akismet", false)
-    );
-    let (file, single) = entry_of(PLUGINS, &row("hello.php", PluginStatus::Inactive)).unwrap();
-    assert_eq!(
-        (file.path(), single),
-        ("/var/www/a b/wp-content/plugins/hello.php", true)
-    );
+    let folder = entry_of(PLUGINS, &row("akismet/akismet.php", PluginStatus::Active)).unwrap();
+    assert_eq!(folder.path(), "/var/www/a b/wp-content/plugins/akismet");
+    let file = entry_of(PLUGINS, &row("hello.php", PluginStatus::Inactive)).unwrap();
+    assert_eq!(file.path(), "/var/www/a b/wp-content/plugins/hello.php");
     // A folder the entry rule refuses is never put into a command.
     let error = entry_of(PLUGINS, &row("-x/-x.php", PluginStatus::Active)).unwrap_err();
     assert_eq!(error.code(), Code::InvalidInput);
 }
 
 #[test]
-fn administrators_get_one_command_per_mismatched_kind() {
+fn administrators_get_a_reviewed_chown_or_the_identity_commands() {
     let expected = expected(0o2775);
     let akismet = entry("akismet");
     assert!(admin_commands(&findings(0, 0, Some(0)), &expected, &akismet).is_empty());
     let path = "'/var/www/a b/wp-content/plugins/akismet'";
+    let links = format!("find {path} ! -type d -links +1 -print");
+    let chown = format!("chown -R -P -h -- +33:+33 {path}");
+    let dirs = format!("find {path} -type d -exec chmod g+rwxs {{}} +");
+    let files = format!("find {path} -type f -exec chmod g+rw {{}} +");
+    // A foreign owner: the multi-linked files first, then a chown that
+    // sets the group too (no chgrp), then the bits.
     let mut all = findings(2, 1, Some(3));
     all.files = Some(found(1));
     assert_eq!(
         admin_commands(&all, &expected, &akismet),
-        [
-            format!("chown -R -P -h -- +33:+33 {path}"),
-            format!("chgrp -R -h -- +33 {path}"),
-            format!("find {path} -type d -exec chmod g+rwxs {{}} +"),
-            format!("find {path} -type f -exec chmod g+rw {{}} +"),
-        ]
+        [links.clone(), chown.clone(), dirs, files.clone()]
     );
-    // An unreadable listing gets its command too.
+    // Only the group: chgrp, no chown, nothing to review.
+    let mut group = findings(0, 1, Some(0));
+    group.files = Some(found(2));
+    assert_eq!(
+        admin_commands(&group, &expected, &akismet),
+        [format!("chgrp -R -h -- +33 {path}"), files]
+    );
+    // An unreadable owner listing gets the reviewed chown too.
     let mut unread = findings(0, 0, None);
     unread.owner.error = Some("exit 1".into());
-    assert_eq!(
-        admin_commands(&unread, &expected, &akismet),
-        [format!("chown -R -P -h -- +33:+33 {path}")]
-    );
+    assert_eq!(admin_commands(&unread, &expected, &akismet), [links, chown]);
 }
 
 #[test]
-fn unfixable_messages_name_entries_reasons_and_commands() {
+fn unfixable_messages_name_entries_commands_and_the_precaution() {
     let expected = expected(0o2775);
     let akismet = entry("akismet");
     let mut found_now = findings(2, 0, Some(0));
@@ -732,30 +569,61 @@ fn unfixable_messages_name_entries_reasons_and_commands() {
         commands: admin_commands(&found_now, &expected, &akismet),
         findings: found_now,
         repairs: Vec::new(),
-        root_refused: Some("fs.protected_hardlinks is 0, not 1".into()),
-        root_skipped: vec!["+0:+0 (root)".into()],
     };
+    let tail = "an administrator can review and run them as root (the first must print \
+                nothing), only while no other account (the site's PHP included) can write the \
+                plugins directory, its parents or the plugin, e.g. with PHP stopped: find \
+                '/var/www/a b/wp-content/plugins/akismet' ! -type d -links +1 -print ; chown -R \
+                -P -h -- +33:+33 '/var/www/a b/wp-content/plugins/akismet'";
     assert_eq!(
-        unfixable_message(&report, true),
-        "the ownership of '/var/www/a b/wp-content/plugins/akismet' does not match: 2 entries \
-         not owned by uid 33: e0, e1 (the check failed: exit 1: find: denied); the root repair \
-         did not run: fs.protected_hardlinks is 0, not 1; left to an administrator: +0:+0 \
-         (root); an administrator can run, as root: chown -R -P -h -- +33:+33 \
-         '/var/www/a b/wp-content/plugins/akismet'"
+        unfixable_message(&report, MIRROR),
+        format!(
+            "the ownership of '/var/www/a b/wp-content/plugins/akismet' does not match: 2 \
+             entries not owned by uid 33: e0, e1 (the check failed: exit 1: find: denied); apvm \
+             never runs these as root; {tail}"
+        )
+    );
+    // `mirror-root` says it acts as `mirror`.
+    let deprecated = unfixable_message(&report, ROOT);
+    assert!(
+        deprecated.ends_with(
+            "; the site's ownership 'mirror-root' is deprecated and acts as 'mirror': apvm \
+             never runs chown as root"
+        ),
+        "{deprecated}"
+    );
+    // Bits only: no review line.
+    let bits = findings(0, 0, Some(1));
+    let report = OwnershipReport {
+        commands: admin_commands(&bits, &expected, &akismet),
+        findings: bits,
+        ..report
+    };
+    let message = unfixable_message(
+        &report,
+        Allowed {
+            repair: false,
+            root_asked: false,
+        },
+    );
+    assert!(
+        message.starts_with(
+            "the ownership of '/var/www/a b/wp-content/plugins/akismet' does not match: 1 \
+             directories without g+rwxs: e0; not repaired (the site's ownership policy or the \
+             request is check-only); apvm never runs these as root; an administrator can \
+             review and run them as root, only while"
+        ),
+        "{message}"
+    );
+    assert!(
+        message.ends_with("-type d -exec chmod g+rwxs {} +"),
+        "{message}"
     );
     let report = OwnershipReport {
-        findings: findings(0, 0, Some(1)),
-        root_refused: None,
-        root_skipped: Vec::new(),
         commands: Vec::new(),
         ..report
     };
-    assert_eq!(
-        unfixable_message(&report, false),
-        "the ownership of '/var/www/a b/wp-content/plugins/akismet' does not match: 1 \
-         directories without g+rwxs: e0; not repaired (the site's ownership policy or the \
-         request is check-only)"
-    );
+    assert!(!unfixable_message(&report, MIRROR).contains("administrator"));
 }
 
 #[tokio::test]
@@ -768,20 +636,16 @@ async fn ladder_facts_of_a_probe() {
         .unwrap();
     // deploy → `sudo -u www-data -g www-data`: correct at creation.
     assert_eq!(LadderFacts::of(&probed), owner_facts());
-    // Without `-g`: membership unknown; no sudo: no root.
+    // Without `-g`: membership unknown.
     probed.identity.identity = Identity::sudo("www-data", None).unwrap();
     probed.identity.creation = Creation::CheckAfter;
-    probed.host.sudo = None;
-    let facts = LadderFacts::of(&probed);
-    assert_eq!((facts.group_member, facts.root), (None, None));
-    // The login user: membership from `id -G`; a root login is root.
+    assert_eq!(LadderFacts::of(&probed).group_member, None);
+    // The login user: membership from `id -G`.
     probed.identity.identity = Identity::Login;
     probed.host.login.groups = vec![33];
     assert_eq!(LadderFacts::of(&probed).group_member, Some(true));
     probed.host.login.groups = vec![2001];
     assert_eq!(LadderFacts::of(&probed).group_member, Some(false));
-    probed.host.login.user.id = 0;
-    assert_eq!(LadderFacts::of(&probed).root, Some(RootAccess::RootLogin));
     // Another identity than the owner cannot chgrp or chmod its files.
     probed.identity.uid = 2001;
     assert!(!LadderFacts::of(&probed).identity_owns);
@@ -874,6 +738,60 @@ mod hermetic {
         // A single file is an entry too.
         let single = script::listing(&run("files", &tree.join("a.php"), ids, "0060"));
         assert_eq!(single.count, 1);
+    }
+
+    #[test]
+    fn a_find_without_uid_is_told_apart_for_owner_and_group_only() {
+        let dir = tempfile::tempdir().unwrap();
+        // A `find` that, like busybox's, rejects `-uid` (and `-gid`).
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let real = ["/usr/bin/find", "/bin/find"]
+            .into_iter()
+            .find(|path| Path::new(path).exists())
+            .unwrap();
+        let fake = bin.join("find");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\nfor a in \"$@\"; do case $a in -uid | -gid) \
+                 echo \"find: unrecognized: $a\" >&2; exit 1 ;; esac; done\nexec {real} \"$@\"\n"
+            ),
+        )
+        .unwrap();
+        chmod(&fake, 0o755);
+        let tree = dir.path().join("tree");
+        std::fs::create_dir(&tree).unwrap();
+        let meta = std::fs::metadata(&tree).unwrap();
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        let run_with = |kind: &str| {
+            let output = Command::new("sh")
+                .args(["-c", LIST.trim_matches('\''), "sh", kind])
+                .arg(&tree)
+                .args([
+                    meta.uid().to_string(),
+                    meta.gid().to_string(),
+                    "0070".into(),
+                ])
+                .env("PATH", &path)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            script::listing(&StepOutput {
+                status: output.status.code().unwrap(),
+                stdout: output.stdout,
+                stderr: output.stderr,
+                stderr_truncated: false,
+            })
+        };
+        for kind in ["owner", "group"] {
+            let listing = run_with(kind);
+            assert!(listing.unsupported, "{kind}: {listing:?}");
+            assert!(!listing.is_clean());
+        }
+        // The other kinds need no `-uid` and still run.
+        let dirs = run_with("dirs");
+        assert!(!dirs.unsupported && dirs.error.is_none(), "{dirs:?}");
     }
 
     #[test]

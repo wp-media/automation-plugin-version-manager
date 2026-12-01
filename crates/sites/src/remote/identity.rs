@@ -5,7 +5,7 @@
 //!
 //! No shell parses data under `sudo` or `runuser`: the prefixes are
 //! followed by a fixed program (`env` for WP-CLI, `tee` for uploads, `stat`
-//! or `chown` for root). The one shell is the probe's directory walk
+//! for root). The one shell is the probe's directory walk
 //! (`env -u BASH_ENV -u ENV -u CDPATH sh -c '<constant>' sh <params…>`,
 //! [`inspect`](super::inspect)): constant code, data only as positional
 //! parameters, like a constant `wp eval` snippet. It runs as root only when
@@ -222,9 +222,9 @@ impl PluginEntry {
 }
 
 /// A command that runs as root: a closed set (plan §6.1 item 4, §10). The
-/// only privileged needs are reading a directory the login user cannot
-/// reach, and the opt-in guarded ownership repair of `mirror-root` sites
-/// (§6.8). Root never deletes, and never runs a shell.
+/// only privileged need is reading a directory the login user cannot
+/// reach. Root never changes anything: no `chown` (an ownership repair as
+/// root is racy against the site's own code, §6.8), no deletion, no shell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RootCommand(RootKind);
 
@@ -239,17 +239,6 @@ const OWNERSHIP_FORMAT: &str = "'%u\n%g\n%a\n%F\n%U\n%G'";
 enum RootKind {
     /// `stat -c '<OWNERSHIP_FORMAT>' -- <dir>`.
     StatOwnership(String),
-    /// `stat -c %F -- <entry>`.
-    StatFileType(PluginEntry),
-    /// `chown -R -P -h --from=+<F>:+<FG> -- +<U>:+<G> <entry>`.
-    Chown {
-        /// The tree to repair.
-        entry: PluginEntry,
-        /// Only entries owned by this pair change.
-        from: OwnerIds,
-        /// The owner they get.
-        to: OwnerIds,
-    },
 }
 
 impl RootCommand {
@@ -283,58 +272,6 @@ impl RootCommand {
         Ok(Self(RootKind::StatOwnership(dir.to_string())))
     }
 
-    /// `stat -c %F -- <entry>` (GNU stat): prints `directory` for a real
-    /// plugin folder and `symbolic link` for a linked one, which the root
-    /// repair refuses (§6.8).
-    ///
-    /// # Arguments
-    ///
-    /// * `entry` - The plugin entry
-    pub fn stat_file_type(entry: PluginEntry) -> Self {
-        Self(RootKind::StatFileType(entry))
-    }
-
-    /// `chown -R -P -h --from=+<F>:+<FG> -- +<U>:+<G> <entry>` (GNU chown;
-    /// busybox has no `--from` and fails closed): the guarded root repair
-    /// of a `mirror-root` site (§6.8). `--from` changes only entries owned
-    /// by that user and group, `-P -h` never follow links (P0 verified
-    /// both), and the `+` keeps a user or group *named* like a number from
-    /// standing in for the id. The other preconditions (a real directory,
-    /// no multi-linked files, `protected_hardlinks`) are separate checks
-    /// right before it.
-    ///
-    /// # Arguments
-    ///
-    /// * `entry` - The plugin tree to repair
-    /// * `from` - The foreign owner the check found
-    /// * `to` - The owner the plugins directory expects
-    /// * `login_uid` - The SSH login user's id
-    ///
-    /// # Errors
-    ///
-    /// `invalid_input` when `from` is root, the login user or already `to`'s
-    /// user, or when any id is 4294967295 (`(uid_t) -1`, which chown reads
-    /// as "unchanged"). Such trees are reported to the operator instead.
-    pub fn chown(entry: PluginEntry, from: OwnerIds, to: OwnerIds, login_uid: u32) -> Result<Self> {
-        let refuse = |location: &str, reason: &str| Err(invalid("root chown", location, reason));
-        if [from.uid, from.gid, to.uid, to.gid].contains(&u32::MAX) {
-            return refuse("ids", "4294967295 means 'unchanged' to chown");
-        }
-        if from.uid == 0 {
-            return refuse(
-                "from",
-                "must not be root: root-owned files are never handed over",
-            );
-        }
-        if from.uid == login_uid {
-            return refuse("from", "must not be the login user");
-        }
-        if from.uid == to.uid {
-            return refuse("from", "must be a foreign owner, not the expected one");
-        }
-        Ok(Self(RootKind::Chown { entry, from, to }))
-    }
-
     /// The command as a statement run as root through `access`.
     ///
     /// # Arguments
@@ -343,17 +280,6 @@ impl RootCommand {
     pub(crate) fn statement(&self, access: RootAccess) -> Statement {
         match &self.0 {
             RootKind::StatOwnership(dir) => stat(access, OWNERSHIP_FORMAT, dir),
-            RootKind::StatFileType(entry) => stat(access, "%F", entry.path()),
-            RootKind::Chown { entry, from, to } => {
-                let mut args = ["-R", "-P", "-h"].map(Word::lit).to_vec();
-                args.extend([
-                    Word::ids("--from=", from.uid, from.gid),
-                    Word::lit("--"),
-                    Word::ids("", to.uid, to.gid),
-                    Word::checked(entry.path()),
-                ]);
-                Statement::as_root(access, "chown", args)
-            }
         }
     }
 }
@@ -388,25 +314,6 @@ mod tests {
     /// * `identity` - The identity
     fn prefix(identity: &Identity) -> String {
         join(&identity.prefix())
-    }
-
-    /// A plugin entry `name` under a fixed plugins directory.
-    ///
-    /// # Arguments
-    ///
-    /// * `name` - The entry name
-    fn entry(name: &str) -> PluginEntry {
-        PluginEntry::new("/var/www/shop/wp-content/plugins", name).unwrap()
-    }
-
-    /// An owner of `uid` and `gid`.
-    ///
-    /// # Arguments
-    ///
-    /// * `uid` - The user id
-    /// * `gid` - The group id
-    fn ids(uid: u32, gid: u32) -> OwnerIds {
-        OwnerIds { uid, gid }
     }
 
     /// The shell text of `command` run without a prefix (a root login).
@@ -479,66 +386,11 @@ mod tests {
     #[test]
     fn root_command_goldens() {
         let dir = "/home/ftp user/it's $HOME/*/wp-content/plugins";
-        let cases = [
-            (
-                RootCommand::stat_ownership(dir).unwrap(),
-                "stat -c '%u\n%g\n%a\n%F\n%U\n%G' -- \
-                 '/home/ftp user/it'\\''s $HOME/*/wp-content/plugins'",
-            ),
-            (
-                RootCommand::stat_file_type(entry("backwpup-pro")),
-                "stat -c %F -- '/var/www/shop/wp-content/plugins/backwpup-pro'",
-            ),
-            (
-                RootCommand::chown(entry("backwpup"), ids(1001, 1001), ids(33, 33), 1000).unwrap(),
-                "chown -R -P -h --from=+1001:+1001 -- +33:+33 \
-                 '/var/www/shop/wp-content/plugins/backwpup'",
-            ),
-            (
-                RootCommand::chown(entry("hello.php"), ids(1002, 0), ids(1001, 33), 0).unwrap(),
-                "chown -R -P -h --from=+1002:+0 -- +1001:+33 \
-                 '/var/www/shop/wp-content/plugins/hello.php'",
-            ),
-        ];
-        for (command, expected) in cases {
-            assert_eq!(render(&command), expected);
-        }
-    }
-
-    #[test]
-    fn root_chown_refuses_root_the_login_user_and_unchanged_ids() {
-        let cases = [
-            (ids(0, 0), ids(33, 33), 1000, "from: must not be root"),
-            (ids(0, 33), ids(1001, 33), 1000, "from: must not be root"),
-            (
-                ids(1000, 1000),
-                ids(33, 33),
-                1000,
-                "from: must not be the login user",
-            ),
-            (
-                ids(33, 1000),
-                ids(33, 33),
-                1000,
-                "from: must be a foreign owner",
-            ),
-            (ids(u32::MAX, 1), ids(33, 33), 1000, "ids: 4294967295"),
-            (ids(1001, u32::MAX), ids(33, 33), 1000, "ids: 4294967295"),
-            (ids(1001, 1), ids(u32::MAX, 33), 1000, "ids: 4294967295"),
-            (ids(1001, 1), ids(33, u32::MAX), 1000, "ids: 4294967295"),
-        ];
-        for (from, to, login, reason) in cases {
-            let error = RootCommand::chown(entry("x"), from, to, login).unwrap_err();
-            assert_eq!(error.code(), Code::InvalidInput);
-            assert!(
-                error
-                    .to_string()
-                    .starts_with(&format!("invalid root chown: {reason}")),
-                "{error}"
-            );
-        }
-        // A root login (uid 0) may repair any foreign owner but root.
-        assert!(RootCommand::chown(entry("x"), ids(1001, 1001), ids(33, 33), 0).is_ok());
+        assert_eq!(
+            render(&RootCommand::stat_ownership(dir).unwrap()),
+            "stat -c '%u\n%g\n%a\n%F\n%U\n%G' -- \
+             '/home/ftp user/it'\\''s $HOME/*/wp-content/plugins'"
+        );
     }
 
     #[test]

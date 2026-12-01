@@ -464,7 +464,10 @@ pub enum OwnershipPolicy {
     /// Check owner, group and group bits; repair without root.
     #[default]
     Mirror,
-    /// As `mirror`, plus the guarded root `chown` for a foreign owner.
+    /// Deprecated: acts as [`OwnershipPolicy::Mirror`]. apvm never runs
+    /// `chown` as root (plan §6.8: racy against the site's own code); the
+    /// value is still accepted so existing inventories and scripts keep
+    /// working, and an unfixable report says it acts as `mirror`.
     MirrorRoot,
     /// Report only.
     Check,

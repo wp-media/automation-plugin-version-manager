@@ -2,15 +2,12 @@
 //! readers of their output. Every statement is a fixed program with typed
 //! words; the one shell is [`LIST`], constant code that takes its data as
 //! positional parameters (like the probe's walk and the marker check).
-//! Root runs only [`RootCommand`]s (`stat`, the guarded `chown`); every
-//! other statement runs as the site's identity.
-
-use std::collections::BTreeSet;
+//! Every statement runs as the site's identity; nothing here runs as root.
 
 use super::{Expected, Listing};
 use crate::problem::printable;
 use crate::remote::steps::StepOutput;
-use crate::remote::{Identity, OwnerIds, PluginEntry, RootAccess, RootCommand, Statement, Word};
+use crate::remote::{Identity, PluginEntry, Statement, Word};
 
 /// How many offenders a listing shows (plan §6.8: the first 20).
 pub(crate) const SHOWN: usize = 20;
@@ -19,14 +16,19 @@ pub(crate) const SHOWN: usize = 20;
 /// -print`, its first [`SHOWN`] lines, then their count (`sed -n -e 1,20p
 /// -e '$='`: sed reads to the end, so `find` never meets a closed pipe and
 /// its own status is kept). Exit: `find`'s status (an unreadable subtree
-/// is non-zero: an offender, never clean), 64 for an unknown kind, 70 when
-/// the status could not be captured or `sed` failed. Parameters: the kind
+/// is non-zero: an offender, never clean), 64 for an unknown kind,
+/// [`NO_UID`] when `find` has no `-uid`/`-gid` (busybox; tried on
+/// `/dev/null` first, for the owner and group kinds only), 70 when the
+/// status could not be captured or `sed` failed. Parameters: the kind
 /// (`owner`, `group`, `dirs`, `files`, `open`), the entry's absolute path,
 /// the expected uid and gid (`-uid`/`-gid` are numeric; `-user 1001`
 /// would match a user *named* 1001 first), the required bits as 4 octal
 /// digits. The text is constant (no `'`); data reach it only as positional
 /// parameters (§10).
 pub(crate) const LIST: &str = r#"'k=$1 t=$2 u=$3 g=$4 m=$5
+case $k in
+owner | group) find /dev/null -uid 0 -gid 0 >/dev/null 2>&1 || exit 65 ;;
+esac
 case $k in
 owner) set -- ! -uid "$u" ;;
 group) set -- -uid "$u" ! -gid "$g" ;;
@@ -41,6 +43,9 @@ case $s in
 "" | *[!0-9]*) exit 70 ;;
 esac
 exit "$s"'"#;
+
+/// [`LIST`]'s exit status when the server's `find` has no `-uid`/`-gid`.
+pub(crate) const NO_UID: i32 = 65;
 
 /// What one listing of the check finds (plan §6.8 Check).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -201,78 +206,21 @@ pub(crate) fn chmods(
     .collect()
 }
 
-/// The root rung's preconditions (plan §6.8), re-checked right before the
-/// `chown`, in this order:
-///
-/// 0. root's `stat -c %F -- <entry>` (describes a link, never follows it);
-/// 1. `find <entry> ! -type d -links +1 -print` as the identity: no
-///    multi-linked file (`-P -h` do not cover hardlinks);
-/// 2. `cat /proc/sys/fs/protected_hardlinks` as the identity;
-/// 3. `find <entry> ! -uid <uid> -printf '%U %G\n'` as the identity: the
-///    foreign owner and group pairs (GNU find, like `chown --from`).
-///
-/// # Arguments
-///
-/// * `access` - How root is reached
-/// * `identity` - Who runs the reads
-/// * `entry` - The plugin's folder or file
-/// * `uid` - The expected owner
-pub(crate) fn root_preconditions(
-    access: RootAccess,
-    identity: &Identity,
-    entry: &PluginEntry,
-    uid: u32,
-) -> Vec<Statement> {
-    let path = || Word::checked(entry.path());
-    vec![
-        RootCommand::stat_file_type(entry.clone()).statement(access),
-        Statement::as_identity(
-            identity,
-            "find",
-            vec![
-                path(),
-                Word::lit("!"),
-                Word::lit("-type"),
-                Word::lit("d"),
-                Word::lit("-links"),
-                Word::lit("+1"),
-                Word::lit("-print"),
-            ],
-        ),
-        Statement::as_identity(
-            identity,
-            "cat",
-            vec![Word::lit("--"), Word::lit(PROTECTED_HARDLINKS)],
-        ),
-        Statement::as_identity(
-            identity,
-            "find",
-            vec![
-                path(),
-                Word::lit("!"),
-                Word::lit("-uid"),
-                Word::number("", u64::from(uid)),
-                Word::lit("-printf"),
-                Word::lit(r"'%U %G\n'"),
-            ],
-        ),
-    ]
-}
-
-/// The kernel setting that keeps users from hardlinking files they do not
-/// own (plan §3.5: 1 on the kernels tested).
-pub(crate) const PROTECTED_HARDLINKS: &str = "/proc/sys/fs/protected_hardlinks";
-
 /// What [`LIST`] printed: up to [`SHOWN`] entries, then their count;
 /// non-zero status or output that does not have that shape is an error
-/// (an offender, never clean).
+/// (an offender, never clean); [`NO_UID`] is marked unsupported.
 ///
 /// # Arguments
 ///
 /// * `output` - The listing's output
 pub(crate) fn listing(output: &StepOutput) -> Listing {
     let parsed = parse_list(&output.stdout);
-    let error = if output.status != 0 {
+    let unsupported = output.status == NO_UID;
+    let error = if unsupported {
+        Some(format!(
+            "exit {NO_UID}: this server's find has no -uid/-gid (busybox find?)"
+        ))
+    } else if output.status != 0 {
         Some(failure(output))
     } else if parsed.is_none() {
         Some("its output could not be read".to_string())
@@ -284,6 +232,7 @@ pub(crate) fn listing(output: &StepOutput) -> Listing {
         count,
         entries,
         error,
+        unsupported,
     }
 }
 
@@ -325,28 +274,4 @@ pub(crate) fn failure(output: &StepOutput) -> String {
         ),
         None => format!("exit {}", output.status),
     }
-}
-
-/// The foreign `(uid, gid)` pairs `find -printf '%U %G\n'` printed, each
-/// once, in order.
-///
-/// # Arguments
-///
-/// * `stdout` - The bytes
-///
-/// # Errors
-///
-/// Why a line is not two decimal ids.
-pub(crate) fn pairs(stdout: &[u8]) -> Result<BTreeSet<OwnerIds>, String> {
-    let text = std::str::from_utf8(stdout).map_err(|_| "the owners are not text".to_string())?;
-    text.lines()
-        .map(|line| {
-            let id = |word: Option<&str>| word.and_then(|w| w.parse::<u32>().ok());
-            let mut words = line.split(' ');
-            match (id(words.next()), id(words.next()), words.next()) {
-                (Some(uid), Some(gid), None) => Ok(OwnerIds { uid, gid }),
-                _ => Err(format!("unexpected owner line {}", printable(line))),
-            }
-        })
-        .collect()
 }

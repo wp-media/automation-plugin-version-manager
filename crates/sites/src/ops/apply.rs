@@ -41,10 +41,14 @@
 //! **Ownership steps** (`Own`, plan §6.8) run the check and the repair
 //! ladder the site's `ownership` policy allows ([`ownership`](crate::ops::ownership)):
 //! clean → done (the repairs in [`ItemReport::steps_done`]); still
-//! mismatched → `failed` (`ownership_unfixable`, with the entries and an
-//! administrator's commands in [`ItemReport::ownership`]); a repair whose
-//! call did not end is in flight like any mutation; policy `off` runs
-//! nothing.
+//! mismatched → `ownership_unfixable` (`blocked` before a removal that
+//! nothing of the item reached, else `failed`), with the entries and an
+//! administrator's commands in [`ItemReport::ownership`]; a re-check that
+//! cannot be read after a repair → `unknown`; a repair whose call did not
+//! end is in flight like any mutation; a check before a removal that the
+//! server's `find` cannot run (no `-uid`, busybox) is skipped with
+//! [`ItemWarning::OwnershipUnsupported`]; policy `off` runs nothing.
+//! Nothing runs as root.
 //!
 //! Not run by this build yet: installs (P8.2: `blocked`).
 //! [`SiteManager::plan`](crate::SiteManager::plan) blocks them at plan
@@ -945,7 +949,12 @@ impl<'a, 't> Executor<'a, 't> {
                 let end = Ownership::new(self.session, &self.commands, self.retries)
                     .run(&request)
                     .await;
-                own_verdict(index, end, started, allowed, ownership)
+                let place = OwnPlace {
+                    step: index,
+                    started,
+                    before_removal: step.phase == Phase::Remove,
+                };
+                own_verdict(place, end, allowed, ownership)
             }
             Action::Install { .. } => stop(Code::InvalidInput, Unavailable::Install.to_string()),
             action => match self
@@ -981,12 +990,11 @@ impl<'a, 't> Executor<'a, 't> {
         let unnamed = || (Code::Undetermined, format!("'{slug}' cannot be named"));
         let target = snapshot.and_then(|s| s.target(slug)).ok_or_else(unnamed)?;
         let row = self.session.target(&target).map_err(|_| unnamed())?.row();
-        let (entry, single_file) = entry_of(&self.session.probe().plugins_dir.path, row)
+        let entry = entry_of(&self.session.probe().plugins_dir.path, row)
             .map_err(|error| (error.code(), error.to_string()))?;
         Ok(OwnRequest {
             slug,
             entry,
-            single_file,
             full: check == OwnCheck::Full,
             allowed,
         })
@@ -1124,20 +1132,34 @@ impl<'a, 't> Executor<'a, 't> {
     }
 }
 
+/// Where an ownership step sits in its item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OwnPlace {
+    /// The step's index.
+    pub(crate) step: usize,
+    /// Whether an earlier step of the item ran.
+    pub(crate) started: bool,
+    /// Whether it is the check before a removal (plan §6.8 When).
+    pub(crate) before_removal: bool,
+}
+
 /// The verdict of an ownership step, its report kept in `ownership`.
 ///
 /// - clean → done; its repairs (if any) are the step's command, and `o+w`
 ///   entries a warning;
-/// - still mismatched → `failed` (`ownership_unfixable`);
+/// - a check before a removal that this server's `find` cannot run → done
+///   with [`ItemWarning::OwnershipUnsupported`] (the removal goes on);
+/// - still mismatched → `ownership_unfixable`: `failed`, except before a
+///   removal when nothing of the item ran or changed (`blocked`);
 /// - a check that could not be read → the item stops with the read's code
-///   (`blocked` when nothing of the item ran);
+///   (`blocked` when nothing of the item ran); after a repair, `unknown`
+///   (`outcome_unknown`; the repair ended, so not in flight);
 /// - a repair whose call did not end → `unknown`, in flight.
 ///
 /// # Arguments
 ///
-/// * `step` - The step's index
+/// * `place` - Where the step sits
 /// * `end` - How the step ended
-/// * `started` - Whether an earlier step of the item ran
 /// * `allowed` - What the policy allowed
 /// * `ownership` - Receives the step's report
 ///
@@ -1145,60 +1167,19 @@ impl<'a, 't> Executor<'a, 't> {
 ///
 /// The verdict, and whether a repair was sent.
 pub(crate) fn own_verdict(
-    step: usize,
+    place: OwnPlace,
     end: OwnEnd,
-    started: bool,
     allowed: Allowed,
     ownership: &mut Option<OwnershipReport>,
 ) -> (Verdict, bool) {
     let (verdict, report) = match end {
-        OwnEnd::Clean(report) => {
-            let commands: Vec<&str> = report.repairs.iter().map(|r| r.command.as_str()).collect();
-            let command = (!commands.is_empty()).then(|| commands.join(" ; "));
-            let warnings = report
-                .findings
-                .open
-                .as_ref()
-                .filter(|open| open.count > 0)
-                .map(|open| ItemWarning::OpenToOthers {
-                    count: open.count,
-                    entries: open.entries.clone(),
-                })
-                .into_iter()
-                .collect();
-            let done = Done {
-                command,
-                warnings,
-                in_flight: false,
-            };
-            (Verdict::Done(done), report)
+        OwnEnd::Clean(report) => (own_clean(&report), report),
+        OwnEnd::Unsupported(report) => {
+            let warnings = vec![ItemWarning::OwnershipUnsupported];
+            (Done::ended(None, warnings), report)
         }
-        OwnEnd::Unfixable(report) => {
-            let last = report.repairs.last();
-            let failure = failure(
-                step,
-                last.map_or_else(
-                    || format!("ownership check of '{}'", report.entry),
-                    |r| r.command.clone(),
-                ),
-                last.and_then(|r| r.exit_code),
-                last.and_then(|r| r.error.clone()),
-                None,
-            );
-            let message = unfixable_message(&report, allowed.repair);
-            let verdict = ended(Outcome::Failed, Code::OwnershipUnfixable, message, failure);
-            (verdict, report)
-        }
-        OwnEnd::Unread { report, error } => {
-            let outcome = stop_outcome(started || !report.repairs.is_empty());
-            let message = format!(
-                "the ownership of '{}' could not be checked: {}",
-                crate::problem::printable(&report.entry),
-                error.message
-            );
-            let ending = Ending::new(outcome, error.code, message);
-            (Verdict::Ended(Box::new(ending)), report)
-        }
+        OwnEnd::Unfixable(report) => (own_unfixable(place, &report, allowed), report),
+        OwnEnd::Unread { report, error } => (own_unread(place, &report, &error), report),
         OwnEnd::InFlight {
             report,
             command,
@@ -1211,7 +1192,7 @@ pub(crate) fn own_verdict(
                     "'{command}': {}; the command may still be running",
                     error.message
                 ),
-                failure: Some(failure(step, command, None, None, None)),
+                failure: Some(failure(place.step, command, None, None, None)),
                 in_flight: true,
             };
             (Verdict::Ended(Box::new(ending)), report)
@@ -1220,6 +1201,98 @@ pub(crate) fn own_verdict(
     let repaired = !report.repairs.is_empty();
     *ownership = Some(report);
     (verdict, repaired)
+}
+
+/// Done: the repairs (if any) as the step's command, `o+w` entries as a
+/// warning.
+///
+/// # Arguments
+///
+/// * `report` - The clean step's report
+fn own_clean(report: &OwnershipReport) -> Verdict {
+    let commands: Vec<&str> = report.repairs.iter().map(|r| r.command.as_str()).collect();
+    let command = (!commands.is_empty()).then(|| commands.join(" ; "));
+    let warnings = report
+        .findings
+        .open
+        .as_ref()
+        .filter(|open| open.count > 0)
+        .map(|open| ItemWarning::OpenToOthers {
+            count: open.count,
+            entries: open.entries.clone(),
+        })
+        .into_iter()
+        .collect();
+    Verdict::Done(Done {
+        command,
+        warnings,
+        in_flight: false,
+    })
+}
+
+/// `ownership_unfixable`: `blocked` before a removal when nothing of the
+/// item ran or changed (the removal never started), else `failed` with the
+/// last repair (or the check) as where it stopped.
+///
+/// # Arguments
+///
+/// * `place` - Where the step sits
+/// * `report` - The step's report
+/// * `allowed` - What the policy allowed
+fn own_unfixable(place: OwnPlace, report: &OwnershipReport, allowed: Allowed) -> Verdict {
+    let message = unfixable_message(report, allowed);
+    let changed = place.started || !report.repairs.is_empty();
+    if place.before_removal && !changed {
+        let ending = Ending::new(Outcome::Blocked, Code::OwnershipUnfixable, message);
+        return Verdict::Ended(Box::new(ending));
+    }
+    let last = report.repairs.last();
+    let command = last.map_or_else(
+        || format!("ownership check of '{}'", report.entry),
+        |r| r.command.clone(),
+    );
+    let failure = failure(
+        place.step,
+        command,
+        last.and_then(|r| r.exit_code),
+        last.and_then(|r| r.error.clone()),
+        None,
+    );
+    ended(Outcome::Failed, Code::OwnershipUnfixable, message, failure)
+}
+
+/// A check that could not be read: the item stops with the read's code
+/// (`blocked` when nothing of it ran), or, after a repair that ended,
+/// `unknown` (`outcome_unknown`): what the repair did cannot be told.
+///
+/// # Arguments
+///
+/// * `place` - Where the step sits
+/// * `report` - The step's report
+/// * `error` - Why the check could not be read
+fn own_unread(place: OwnPlace, report: &OwnershipReport, error: &SiteError) -> Verdict {
+    let entry = crate::problem::printable(&report.entry);
+    let Some(last) = report.repairs.last() else {
+        let message = format!(
+            "the ownership of '{entry}' could not be checked: {}",
+            error.message
+        );
+        let outcome = stop_outcome(place.started);
+        return Verdict::Ended(Box::new(Ending::new(outcome, error.code, message)));
+    };
+    let message = format!(
+        "the ownership of '{entry}' was repaired, but the check after '{}' could not be read \
+         ({}): what it changed is unknown",
+        last.command, error.message
+    );
+    let failure = failure(
+        place.step,
+        last.command.clone(),
+        last.exit_code,
+        last.error.clone(),
+        None,
+    );
+    ended(Outcome::Unknown, Code::OutcomeUnknown, message, failure)
 }
 
 /// The session operation of a lifecycle action (`None` for the others).
