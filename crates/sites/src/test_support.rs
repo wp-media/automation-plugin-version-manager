@@ -8,8 +8,9 @@
 //! checks): it answers as a single site at `/var/www/single`
 //! (`http://single.test`) whose identity is `deploy` running WP-CLI as the
 //! plugins directory's owner through sudo. Each plan and each apply probes
-//! once, and queued probe replies answer before anything else: queue one
-//! probe right before each call ([`FakeSite::queue_probes`]).
+//! once: queue one probe per call ([`FakeSite::queue_probes`]). Queued
+//! replies answer only the probe's own commands, and a fake dropped with
+//! replies left fails the test (it expected a probe that never ran).
 
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
@@ -50,9 +51,8 @@ impl FakeSite {
         Self(Arc::new(fake::FakeSite::new(plugins, Vec::new())))
     }
 
-    /// Queue `count` successful probes. They answer the next calls
-    /// whatever those are, so queue one right before each plan and each
-    /// apply.
+    /// Queue `count` successful probes, one per plan and per apply to come
+    /// (see the [module docs](self)).
     ///
     /// # Arguments
     ///
@@ -127,8 +127,9 @@ mod tests {
     use super::*;
     use crate::NullReporter;
     use crate::Targets;
+    use crate::error::Code;
     use crate::ops::model::{OperationRequest, PlanOptions};
-    use crate::ops::report::{Outcome, Report};
+    use crate::ops::report::{ItemReport, Outcome, Report, SiteReport};
     use crate::wp::Slug;
 
     /// `deactivate <names>`.
@@ -187,9 +188,42 @@ mod tests {
             .apply(plan.bind(Vec::new()).unwrap(), &NullReporter)
             .await;
         assert_eq!(planned, applied);
-        assert_eq!(planned.sites.len(), 2);
-        assert_eq!(planned.sites[0].items[0].outcome, Outcome::Skipped);
-        assert!(planned.sites[1].error.is_some());
+        // Pinned field by field: `of_plan` and `apply` share the
+        // constructors, so the equality alone cannot catch a change there.
+        let [one_report, two_report] = planned.sites.as_slice() else {
+            panic!("expected two sites: {planned:?}");
+        };
+        let expected_one = SiteReport {
+            site: "one".into(),
+            error: None,
+            items: vec![ItemReport {
+                slug: Slug::new("akismet").unwrap(),
+                outcome: Outcome::Skipped,
+                code: None,
+                message: Some("not installed".into()),
+                failure: None,
+                switched_off: Vec::new(),
+                steps_done: Vec::new(),
+                warnings: Vec::new(),
+                ownership: None,
+            }],
+            files_changed: false,
+            warnings: Vec::new(),
+            wp_user: None,
+        };
+        assert_eq!(one_report, &expected_one);
+        let error = two_report.error.clone().expect("a preflight error");
+        assert_eq!(error.code, Code::ProbeFailed, "{error:?}");
+        let expected_two = SiteReport {
+            site: "two".into(),
+            error: Some(error),
+            items: Vec::new(),
+            files_changed: false,
+            warnings: Vec::new(),
+            wp_user: None,
+        };
+        assert_eq!(two_report, &expected_two);
+        assert!(!planned.ok() && !planned.files_changed());
         // Nothing was sent to `one` beyond its preflight.
         let ops = one.ops();
         assert!(

@@ -552,7 +552,10 @@ impl Report {
     /// exactly what [`SiteManager::apply`](crate::SiteManager::apply)
     /// reports for such a plan, without connecting. Lets a caller skip work
     /// that only an apply needs (an apvm build to bind) when nothing would
-    /// run; for a plan with steps, apply it.
+    /// run; for a plan with steps, apply it. It sends no event: a caller
+    /// reporting progress sends the apply's own, a run over no site
+    /// ([`SiteEvent::RunStarted`](crate::SiteEvent::RunStarted) with no
+    /// site, then `RunFinished { done: 0, failed: 0 }`).
     ///
     /// # Arguments
     ///
