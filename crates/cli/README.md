@@ -464,7 +464,8 @@ changes while you answer).
 
 Works on the plugins of the inventory's sites over SSH, as each site's
 identity (the probe of `site test`). `list`, `status`, `is-installed` and
-`is-active` are read-only; `activate` and `deactivate` change plugins.
+`is-active` are read-only; `activate` and `deactivate` change plugins;
+`run` runs any WP-CLI command.
 
 ```sh
 apvm wp list -s shop                              # every plugin, variants annotated
@@ -475,6 +476,8 @@ apvm wp status -g qa backwpup-pro --expect active --variant pro-en --version 5.7
 apvm wp is-active -s shop backwpup-pro --quiet && echo "pro is active"
 apvm wp activate -g qa backwpup-pro -y            # switches an active backwpup off first
 apvm wp deactivate -s shop broken-plugin --no-load
+apvm wp run -s shop -- option get siteurl         # WP-CLI's raw output and exit code
+apvm wp run -g qa -y -- cache flush               # may write: asks, or -y
 ```
 
 | Subcommand | Flags |
@@ -485,6 +488,7 @@ apvm wp deactivate -s shop broken-plugin --no-load
 | `is-active <SLUG>…` | targets; `--network` (network-active only), `--quiet` or `--json` |
 | `activate` | targets; PLUGINS (as `status`); `--network`, `--keep-siblings`, `--no-health-check`; RUN: `--dry-run`, `-y`/`--yes`, `--json`, `-j`/`--jobs <N>`, `--lock-wait <SECS>` (default 60, 0–86400) |
 | `deactivate` | targets; PLUGINS; `--no-load`; RUN |
+| `run -- <WP-CLI ARGS>…` | targets; `--timeout <SECS>` (1–1500), `-y`/`--yes`, `--json`, `-j`/`--jobs <N>`, `--lock-wait <SECS>`; WP-CLI's arguments after `--`, verbatim |
 
 Each site is probed, then `wp plugin list` runs with plugins skipped, then
 the shown plugins' variant markers are checked (`grep -F` as the identity,
@@ -542,6 +546,20 @@ activated · boots`; exit 0 when every item is done, no-op or skipped,
 else 1 (`--dry-run`: 1 when anything is blocked). `--json`: schema 1 (dry
 run, result or aborted). Full reference:
 [`references/sites.md`](../../.claude/skills/apvm-cli/references/sites.md#apvm-wp-activate--deactivate--change-plugins).
+
+`run` runs one WP-CLI command per site under the site lock, as the site's
+identity and WordPress user, its arguments quoted in a stdin script (no
+shell reads them). WP-CLI globals other than `--url`, `--skip-plugins`,
+`--skip-themes`, `--user`, `--format`, `--debug`, `--quiet` and
+interactive or long-running commands are refused before connecting;
+commands outside the read-only list (`eval` included) ask first (`-y`
+without a terminal). One site: WP-CLI's raw stdout/stderr and its exit
+status, 255 when apvm could not run it. Several: one escaped block per
+site, exit 0 only if every site exited 0. `--json`: `{"schema": 1,
+"operation": "run", "command", "classification", "ok", "exit", "sites":
+[{"site", "exit", "ok", "stdout", "stderr", "truncated", "elapsed_ms",
+"wp_user", "error", "warnings"}], "warnings", "log"}`. Full reference:
+[`references/sites.md`](../../.claude/skills/apvm-cli/references/sites.md#apvm-wp-run--any-wp-cli-command).
 
 ## Skill Command
 

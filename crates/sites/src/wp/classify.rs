@@ -299,6 +299,18 @@ pub fn sets_user<S: AsRef<str>>(args: &[S]) -> bool {
         .any(|arg| allowlist::wp_cli_option(arg.as_ref()) == Some(WpCliOption::Value("user")))
 }
 
+/// Whether `args` run PHP given by the operator (`eval`, `eval-file`):
+/// may-write, and front ends say so when they confirm (plan §6.12: the
+/// classifier is a guard, not a sandbox).
+///
+/// # Arguments
+///
+/// * `args` - WP-CLI's arguments
+pub fn runs_php<S: AsRef<str>>(args: &[S]) -> bool {
+    let parsed = Parsed::of(args);
+    parsed.is(&["eval"]) || parsed.is(&["eval-file"])
+}
+
 /// The first argument [`allowlist::wp_cli_arg`] refuses, if any.
 ///
 /// # Arguments

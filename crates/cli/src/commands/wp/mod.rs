@@ -10,6 +10,8 @@
 //! - [`activate`], [`deactivate`]: `apvm wp activate | deactivate`.
 //! - [`lifecycle`]: what the commands that change sites share: plan,
 //!   confirmation, apply, plan and result renderers, `--json`.
+//! - [`run`]: `apvm wp run`, one WP-CLI command passed through (one
+//!   site: raw output and WP-CLI's exit status).
 //!
 //! Every command is a thin front end over `apvm_sites` (plan §8.1): this
 //! module parses arguments, renders, and picks the default locations
@@ -21,6 +23,7 @@ pub mod deactivate;
 pub mod lifecycle;
 pub mod list;
 pub mod render;
+pub mod run;
 pub mod status;
 
 use std::path::Path;
@@ -60,6 +63,10 @@ enum WpAction {
     /// Deactivate plugins, each verified (--no-load for one that breaks
     /// WordPress)
     Deactivate(deactivate::DeactivateArgs),
+    /// Run one WP-CLI command on the selected sites, its arguments after
+    /// `--` taken verbatim (one site: raw output and WP-CLI's exit status,
+    /// 255 when apvm could not run it; commands that may write ask first)
+    Run(run::WpRunArgs),
 }
 
 impl WpArgs {
@@ -72,7 +79,8 @@ impl WpArgs {
             WpAction::List(_)
             | WpAction::Status(_)
             | WpAction::Activate(_)
-            | WpAction::Deactivate(_) => false,
+            | WpAction::Deactivate(_)
+            | WpAction::Run(_) => false,
         }
     }
 
@@ -95,6 +103,7 @@ impl WpArgs {
             WpAction::IsActive(args) => args.execute(context, control_dir).await,
             WpAction::Activate(args) => args.execute(context, control_dir).await,
             WpAction::Deactivate(args) => args.execute(context, control_dir).await,
+            WpAction::Run(args) => args.execute(context, control_dir).await,
         }
     }
 }
