@@ -56,8 +56,10 @@ pub(crate) const LOCK_CHANGED: i32 = 68;
 /// - `lock` (`$5` token, `$6` user@host, `$7` pid, `$8` operation):
 ///   `mkdir -m 700` (atomic); on success the `holder` file gets `token=`,
 ///   `by=`, `pid=`, `operation=` and `started=` (the server's UTC time,
-///   RFC 3339) lines, exit 0 (a holder that cannot be written removes the
-///   new directory: exit 1). A failed `mkdir` whose name is free again
+///   RFC 3339) lines, exit 0 (a holder that cannot be written: exit 1;
+///   the directory is only `rmdir`ed, never removed whole, since it may
+///   be another run's by then; a non-empty one is left to expire, with a
+///   message). A failed `mkdir` whose name is free again
 ///   (the holder released it meanwhile) is tried again, up to 3 times in
 ///   all. When the entry is this identity's directory (`mine`: `ls -ldn`,
 ///   never through a link) and stale, it is broken: moved into a private
@@ -75,9 +77,12 @@ pub(crate) const LOCK_CHANGED: i32 = 68;
 ///   matches, whatever its age (exit 0), else put back and described
 ///   ([`LOCK_CHANGED`]).
 /// - `refresh` (`$5` token): the holder's heartbeat. This identity's
-///   directory with that token gets a new mtime (`touch -c`), exit 0;
-///   else [`LOCK_ABSENT`], [`LOCK_BUSY`] (not this identity's directory)
-///   or [`LOCK_CHANGED`] (another token), described as for `remove`.
+///   directory with that token gets a new mtime (`touch -c`), then is
+///   checked again (owner and token: the lock may have been broken or
+///   taken between the check and the touch, and `touch -c` on a missing
+///   name succeeds), exit 0 only then; else [`LOCK_ABSENT`],
+///   [`LOCK_BUSY`] (not this identity's directory) or [`LOCK_CHANGED`]
+///   (another token), described as for `remove`.
 /// - `read`: the description, or [`LOCK_ABSENT`].
 ///
 /// A put-back never replaces what took the name meanwhile: `mv -n -T`,
@@ -128,8 +133,8 @@ hold() {
   if { printf "token=%s\nby=%s\npid=%s\noperation=%s\nstarted=" "$T" "$B" "$P" "$O" && date -u +%Y-%m-%dT%H:%M:%SZ; } >"$L/holder"; then
     exit 0
   fi
-  rm -rf -- "$L"
   printf "apvm: cannot write the holder of %s/%s\n" "$p" "$K" >&2
+  ! there || rmdir -- "$L" 2>/dev/null || printf "apvm: left %s/%s; it expires after 30 minutes\n" "$p" "$K" >&2
   exit 1
 }
 make() {
@@ -203,9 +208,18 @@ case $a in
       show || exit 74
       exit 68
     fi
-    touch -c -- "$L" && exit 0
-    printf "apvm: cannot refresh %s/%s\n" "$p" "$K" >&2
-    exit 1 ;;
+    if ! touch -c -- "$L"; then
+      printf "apvm: cannot refresh %s/%s\n" "$p" "$K" >&2
+      exit 1
+    fi
+    there || exit 67
+    if ! mine "$L"; then
+      show || exit 74
+      exit 66
+    fi
+    [ "$(tok "$L")" = "$T" ] && exit 0
+    show || exit 74
+    exit 68 ;;
   read)
     there || exit 67
     show || exit 74
