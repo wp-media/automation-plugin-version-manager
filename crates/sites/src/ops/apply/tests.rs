@@ -1188,6 +1188,7 @@ fn decide_activation(sent: Sent, reread: std::result::Result<Observed, SiteError
         3,
         sent,
         reread,
+        &seen(PluginStatus::Inactive),
         &Expect::Inactive,
         &Expect::Active(ActivationScope::Site),
     )
@@ -1266,6 +1267,7 @@ fn a_step_that_leaves_the_state_it_found_needs_a_clean_run() {
             3,
             sent,
             reread,
+            &seen(PluginStatus::Inactive),
             &Expect::Inactive,
             &Expect::Inactive,
         ))
@@ -1279,38 +1281,64 @@ fn a_step_that_leaves_the_state_it_found_needs_a_clean_run() {
         reset(lost(), inactive()),
         (Outcome::Unknown, Some(Code::OutcomeUnknown), 0)
     );
-    let Verdict::Ended(ending) =
-        decide(3, lost(), inactive(), &Expect::Inactive, &Expect::Inactive)
-    else {
+    let found = seen(PluginStatus::Inactive);
+    let Verdict::Ended(ending) = decide(
+        3,
+        lost(),
+        inactive(),
+        &found,
+        &Expect::Inactive,
+        &Expect::Inactive,
+    ) else {
         panic!("unknown");
     };
     assert!(ending.in_flight);
     assert!(
-        ending.message.contains("cannot confirm"),
+        ending
+            .message
+            .ends_with("the site shows inactive ('a/a.php', no version), as before the command, which cannot confirm it"),
         "{}",
         ending.message
     );
 }
 
-#[test]
-fn a_step_whose_found_state_already_satisfies_its_expectation_needs_a_clean_run() {
-    // Replace-shaped: found active, must leave the package active; the
-    // package's state also satisfies the precondition, so the re-read
-    // cannot tell whether the command ran.
-    let before = Expect::Active(ActivationScope::Site);
+/// `a` active from the package with `version`.
+///
+/// # Arguments
+///
+/// * `version` - Its `Version` header
+fn package_active(version: &str) -> Observed {
+    Observed::Installed {
+        status: PluginStatus::Active,
+        version: Some(version.into()),
+        file: "a/a.php".into(),
+    }
+}
+
+/// [`decide`] for a replace of an active `a` with version `2.0`, found as
+/// `found`, re-read as the active package.
+///
+/// # Arguments
+///
+/// * `sent` - What the command did
+/// * `found` - What the precondition read showed
+fn decide_replace(sent: Sent, found: &Observed) -> Verdict {
     let expect = Expect::Package {
         scope: Some(ActivationScope::Site),
         file: "a/a.php".into(),
         version: Some("2.0".into()),
     };
-    let package = || {
-        Ok(Observed::Installed {
-            status: PluginStatus::Active,
-            version: Some("2.0".into()),
-            file: "a/a.php".into(),
-        })
-    };
-    let run = |sent| summary(decide(3, sent, package(), &before, &expect));
+    let before = Expect::Active(ActivationScope::Site);
+    decide(3, sent, Ok(package_active("2.0")), found, &before, &expect)
+}
+
+#[test]
+fn a_step_whose_found_state_already_satisfies_its_expectation_needs_a_clean_run() {
+    // Replace-shaped: found active with the package's file and version,
+    // must leave the package active; the re-read shows what was found, so
+    // it cannot tell whether the command ran.
+    let same = package_active("2.0");
+    let run = |sent| summary(decide_replace(sent, &same));
     assert_eq!(run(ran(0, &[])), (Outcome::Done, None, 0));
     assert_eq!(
         run(ran(1, &["Error: x"])),
@@ -1320,10 +1348,133 @@ fn a_step_whose_found_state_already_satisfies_its_expectation_needs_a_clean_run(
         run(lost()),
         (Outcome::Unknown, Some(Code::OutcomeUnknown), 0)
     );
+    let Verdict::Ended(ending) = decide_replace(lost(), &same) else {
+        panic!("unknown");
+    };
+    assert!(
+        ending
+            .message
+            .contains(", as before the command, which cannot confirm it"),
+        "{}",
+        ending.message
+    );
     // Found inactive instead: the active package proves the step ran.
-    let confirmed = |sent| summary(decide(3, sent, package(), &Expect::Inactive, &expect));
+    let expect = Expect::Package {
+        scope: Some(ActivationScope::Site),
+        file: "a/a.php".into(),
+        version: Some("2.0".into()),
+    };
+    let found = seen(PluginStatus::Inactive);
+    let confirmed = |sent| {
+        summary(decide(
+            3,
+            sent,
+            Ok(package_active("2.0")),
+            &found,
+            &Expect::Inactive,
+            &expect,
+        ))
+    };
     assert_eq!(confirmed(ran(1, &["Error: x"])), (Outcome::Done, None, 1));
     assert_eq!(confirmed(lost()), (Outcome::Done, None, 1));
+}
+
+#[test]
+fn a_replace_that_changed_the_version_is_confirmed_whatever_the_exit() {
+    // Found active at 1.0, re-read active at the package's 2.0: the
+    // change proves the replace ran, though the state still satisfies
+    // the precondition (active).
+    let old = package_active("1.0");
+    assert_eq!(
+        summary(decide_replace(ran(0, &[]), &old)),
+        (Outcome::Done, None, 0)
+    );
+    // A non-zero exit is kept as a warning, not a failure.
+    let Verdict::Done(done) = decide_replace(ran(1, &["Error: x"]), &old) else {
+        panic!("done");
+    };
+    assert!(!done.in_flight);
+    assert_eq!(
+        done.warnings,
+        vec![ItemWarning::CommandComplained {
+            command: "wp plugin activate".into(),
+            exit_code: 1,
+            lines: vec!["Error: x".into()],
+        }]
+    );
+    // A lost connection: done, still in flight, with its warning.
+    let Verdict::Done(done) = decide_replace(lost(), &old) else {
+        panic!("done");
+    };
+    assert!(done.in_flight);
+    assert_eq!(
+        done.warnings,
+        vec![ItemWarning::ConnectionLost {
+            command: "wp plugin activate".into(),
+            code: Code::SshConnectionLost,
+        }]
+    );
+}
+
+#[test]
+fn an_unconfirmed_step_says_as_before_only_for_the_state_it_found() {
+    // A reset found inactive at 1.0, re-read inactive at 2.0 (another
+    // writer): still unconfirmable (inactive satisfies the precondition
+    // and was expected), but not "as before the command".
+    let found = Observed::Installed {
+        status: PluginStatus::Inactive,
+        version: Some("1.0".into()),
+        file: "a/a.php".into(),
+    };
+    let reread = Observed::Installed {
+        status: PluginStatus::Inactive,
+        version: Some("2.0".into()),
+        file: "a/a.php".into(),
+    };
+    let Verdict::Ended(ending) = decide(
+        3,
+        lost(),
+        Ok(reread),
+        &found,
+        &Expect::Inactive,
+        &Expect::Inactive,
+    ) else {
+        panic!("unknown");
+    };
+    assert_eq!(ending.outcome, Outcome::Unknown);
+    assert!(!ending.message.contains("as before"), "{}", ending.message);
+    assert!(
+        ending.message.ends_with(
+            "a state the site already satisfied before the command, which cannot confirm it"
+        ),
+        "{}",
+        ending.message
+    );
+}
+
+#[test]
+fn confirmation_needs_the_precondition_gone_or_the_expected_state_new() {
+    let inactive = seen(PluginStatus::Inactive);
+    let active = seen(PluginStatus::Active);
+    let site = Expect::Active(ActivationScope::Site);
+    // An activation: the precondition no longer holds.
+    assert!(confirms(&active, &inactive, &Expect::Inactive, &site));
+    // A reset: inactive found and left.
+    assert!(!confirms(
+        &inactive,
+        &inactive,
+        &Expect::Inactive,
+        &Expect::Inactive
+    ));
+    let package = Expect::Package {
+        scope: Some(ActivationScope::Site),
+        file: "a/a.php".into(),
+        version: Some("2.0".into()),
+    };
+    let new = package_active("2.0");
+    // A replace: the version changed to the package's, or did not.
+    assert!(confirms(&new, &package_active("1.0"), &site, &package));
+    assert!(!confirms(&new, &new, &site, &package));
 }
 
 #[test]
@@ -1393,6 +1544,7 @@ fn a_failed_step_says_where_and_what_was_seen() {
         2,
         ran(1, &["Error: Plugin 'a' could not be activated."]),
         Ok(seen(PluginStatus::Inactive)),
+        &seen(PluginStatus::Inactive),
         &Expect::Inactive,
         &Expect::Active(ActivationScope::Site),
     ) else {
