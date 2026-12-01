@@ -64,6 +64,36 @@ use crate::color::{self, Color};
     release:previous-latest Previous non-draft release
 ")]
 pub struct BuildArgs {
+    /// What to build: the plugin, the git reference, `--ver`,
+    /// `--variants`, `--no-cache` (shared with `apvm wp install`)
+    #[command(flatten)]
+    pub source: SourceArgs,
+
+    /// Output directory for build artifacts
+    ///
+    /// Ignored (with a warning) when `--warm-cache` is set: warming delivers
+    /// nothing to an output directory.
+    #[arg(default_value = ".")]
+    pub output: PathBuf,
+
+    /// Warm the artifact cache instead of producing output
+    ///
+    /// Runs the exact same pipeline as a normal build — resolve the reference,
+    /// reuse whatever is already cached, and build or download only what is
+    /// missing — then stores everything into the cache. The one difference is
+    /// that it delivers nothing to an output directory; its purpose is to prime
+    /// the cache so a later build of the same reference is an instant hit.
+    ///
+    /// Cannot be combined with `--no-cache` (warming *is* a cache operation). An
+    /// output directory is accepted but ignored (with a warning).
+    #[arg(long = "warm-cache", conflicts_with = "no_cache")]
+    pub warm_cache: bool,
+}
+
+/// What to build: the source arguments `apvm build` and `apvm wp install
+/// <PLUGIN> <GIT_REF>` share (plan §5.4).
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
+pub struct SourceArgs {
     /// Plugin name (e.g., "backwpup")
     pub plugin: String,
 
@@ -94,33 +124,30 @@ pub struct BuildArgs {
     #[arg(long, value_delimiter = ',')]
     pub variants: Option<Vec<String>>,
 
-    /// Output directory for build artifacts
-    ///
-    /// Ignored (with a warning) when `--warm-cache` is set: warming delivers
-    /// nothing to an output directory.
-    #[arg(default_value = ".")]
-    pub output: PathBuf,
-
     /// Bypass the artifact cache for this build (still builds and warms the
     /// cache unless caching is disabled in config)
     #[arg(long)]
     pub no_cache: bool,
-
-    /// Warm the artifact cache instead of producing output
-    ///
-    /// Runs the exact same pipeline as a normal build — resolve the reference,
-    /// reuse whatever is already cached, and build or download only what is
-    /// missing — then stores everything into the cache. The one difference is
-    /// that it delivers nothing to an output directory; its purpose is to prime
-    /// the cache so a later build of the same reference is an instant hit.
-    ///
-    /// Cannot be combined with `--no-cache` (warming *is* a cache operation). An
-    /// output directory is accepted but ignored (with a warning).
-    #[arg(long = "warm-cache", conflicts_with = "no_cache")]
-    pub warm_cache: bool,
 }
 
-impl BuildArgs {
+impl std::ops::Deref for BuildArgs {
+    type Target = SourceArgs;
+
+    /// `apvm build`'s arguments extend [`SourceArgs`]: its fields and
+    /// methods read through (`args.plugin`, `args.normalize_ref()`).
+    fn deref(&self) -> &SourceArgs {
+        &self.source
+    }
+}
+
+impl std::ops::DerefMut for BuildArgs {
+    /// See the [`Deref`](std::ops::Deref) impl.
+    fn deref_mut(&mut self) -> &mut SourceArgs {
+        &mut self.source
+    }
+}
+
+impl SourceArgs {
     /// Normalize git ref input.
     ///
     /// Strips `#` prefix from PR numbers (e.g., `#123` → `123`).
@@ -140,6 +167,22 @@ impl BuildArgs {
         trimmed.to_string()
     }
 
+    /// Whether `--ver` is structurally ignored by `builder` — its version
+    /// comes only from source, never from a build parameter. Known before any
+    /// network or build work, unlike a release/cache version mismatch (which
+    /// depends on ref resolution and is reported later instead).
+    pub fn version_ignored(&self, builder: &dyn apvm_core::build::plugins::Builder) -> bool {
+        self.version.is_some() && builder.version_requirement() == VersionRequirement::Embedded
+    }
+
+    /// Whether `--variants` is structurally ignored by `builder` — a
+    /// single-variant plugin has nothing to select between.
+    fn variants_ignored(&self, builder: &dyn apvm_core::build::plugins::Builder) -> bool {
+        self.variants.is_some() && !builder.has_variants()
+    }
+}
+
+impl BuildArgs {
     /// Whether `--output`/`[OUTPUT]` was passed explicitly rather than left at
     /// its default (`.`).
     ///
@@ -149,20 +192,6 @@ impl BuildArgs {
     /// resulting behavior is identical either way.
     fn output_was_explicit(&self) -> bool {
         self.output != std::path::Path::new(".")
-    }
-
-    /// Whether `--ver` is structurally ignored by `builder` — its version
-    /// comes only from source, never from a build parameter. Known before any
-    /// network or build work, unlike a release/cache version mismatch (which
-    /// depends on ref resolution and is reported later instead).
-    fn version_ignored(&self, builder: &dyn apvm_core::build::plugins::Builder) -> bool {
-        self.version.is_some() && builder.version_requirement() == VersionRequirement::Embedded
-    }
-
-    /// Whether `--variants` is structurally ignored by `builder` — a
-    /// single-variant plugin has nothing to select between.
-    fn variants_ignored(&self, builder: &dyn apvm_core::build::plugins::Builder) -> bool {
-        self.variants.is_some() && !builder.has_variants()
     }
 
     /// Execute the build command.
@@ -258,33 +287,7 @@ impl BuildArgs {
 
         let result = if verbose {
             // Verbose mode: print everything, no spinner
-            let reporter = ClosureReporter::new(|event| match event {
-                BuildEvent::ReferenceResolved { resolved } => {
-                    eprintln!("Reference: {}", reference_line(resolved));
-                }
-                BuildEvent::PhaseStarted { phase, message } => {
-                    eprintln!("[{}] {}", phase, message);
-                }
-                BuildEvent::StepStarted { step } => {
-                    eprintln!("  > {} ({})", step.label, step.command);
-                }
-                BuildEvent::StepCompleted { step } => {
-                    eprintln!("  ✓ {}", step.label);
-                }
-                BuildEvent::CommandOutput { stream, line } => {
-                    eprintln!("  [{}] {}", stream, line);
-                }
-                BuildEvent::Warning(msg) => {
-                    eprintln!("  ⚠ {}", msg);
-                }
-                BuildEvent::BuildSucceeded { .. } => {
-                    eprintln!("[Done] Build succeeded");
-                }
-                BuildEvent::BuildFailed { reason } => {
-                    eprintln!("[FAIL] {}", reason);
-                }
-                _ => {}
-            });
+            let reporter = ClosureReporter::new(verbose_event);
 
             self.dispatch(
                 apvm,
@@ -299,45 +302,11 @@ impl BuildArgs {
             // Normal mode: spinner with step descriptions. With `RUST_LOG` set
             // the log lines are the progress display: a drawn spinner would
             // share their stderr lines and garble both.
-            let spinner = ProgressBar::new_spinner();
-            if crate::tracing_requested() {
-                spinner.set_draw_target(ProgressDrawTarget::hidden());
-            }
-            spinner.set_style(
-                ProgressStyle::with_template("{spinner:.cyan} {msg}")
-                    .unwrap()
-                    .tick_chars("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏ "),
-            );
-            spinner.enable_steady_tick(Duration::from_millis(80));
-            spinner.set_message("Starting build...");
-
+            let spinner = build_spinner();
             let reporter = ClosureReporter::new({
                 let sp = spinner.clone();
-                move |event| match event {
-                    BuildEvent::ReferenceResolved { resolved } => {
-                        // Print above the spinner (suspend hides the bar, prints,
-                        // then redraws) so the line persists in the header block.
-                        let line = reference_line(resolved);
-                        sp.suspend(|| {
-                            println!("  Reference: {}", line);
-                        });
-                    }
-                    BuildEvent::PhaseStarted { message, .. } => {
-                        sp.set_message(message.clone());
-                    }
-                    BuildEvent::StepStarted { step } => {
-                        sp.set_message(step.label.clone());
-                    }
-                    BuildEvent::Warning(msg) => {
-                        sp.suspend(|| {
-                            eprintln!("⚠ {}", msg);
-                        });
-                    }
-                    BuildEvent::BuildFailed { reason } => {
-                        sp.finish_and_clear();
-                        eprintln!("Build failed: {}", reason);
-                    }
-                    _ => {}
+                move |event: &BuildEvent| {
+                    spinner_event(&sp, event, &|line| println!("  Reference: {line}"));
                 }
             });
 
@@ -403,36 +372,14 @@ impl BuildArgs {
     /// version to the requested `--ver` (WP Rocket / Imagify). Nothing is
     /// printed when no override happened.
     fn print_version_override(result: &apvm_core::BuildOutput) {
-        if let Some(vo) = &result.version_override {
-            let msg = format!(
-                "  Overrode source version {} → {} in {} ({})",
-                vo.from,
-                vo.to,
-                vo.file,
-                vo.sites.join(", ")
-            );
-            println!("{}", color::paint(&msg, Color::Cyan));
+        if let Some(line) = version_override_line(result) {
+            println!("{line}");
         }
     }
 
-    /// Print the results summary for a normal build.
+    /// Print the results summary for a normal build ([`build_summary`]).
     fn print_build_summary(result: &apvm_core::BuildOutput) {
-        println!("Build complete: {}", result.description());
-        println!("  Commit:  {}", result.commit_short);
-        println!("  Version: {}", result.result.version);
-        Self::print_version_override(result);
-        println!("  Artifacts:");
-        for artifact in &result.result.artifacts {
-            // Pad the plain label first so ANSI codes never affect alignment.
-            let label = format!("{:<10}", artifact.origin.to_string());
-            println!(
-                "    {} {}",
-                color::paint(&label, origin_color(artifact.origin)),
-                artifact.filename
-            );
-        }
-
-        println!("  Source: {}", source_summary(&result.result.artifacts));
+        print!("{}", build_summary(result));
     }
 
     /// Print the results summary for a cache warm.
@@ -470,6 +417,148 @@ impl BuildArgs {
                 .collect()
         })
     }
+}
+
+/// Print a build event in verbose mode (`--verbose`): every phase, step,
+/// command output line and warning, on stderr.
+///
+/// # Arguments
+///
+/// * `event` - The build's event
+pub(crate) fn verbose_event(event: &BuildEvent) {
+    match event {
+        BuildEvent::ReferenceResolved { resolved } => {
+            eprintln!("Reference: {}", reference_line(resolved));
+        }
+        BuildEvent::PhaseStarted { phase, message } => {
+            eprintln!("[{}] {}", phase, message);
+        }
+        BuildEvent::StepStarted { step } => {
+            eprintln!("  > {} ({})", step.label, step.command);
+        }
+        BuildEvent::StepCompleted { step } => {
+            eprintln!("  ✓ {}", step.label);
+        }
+        BuildEvent::CommandOutput { stream, line } => {
+            eprintln!("  [{}] {}", stream, line);
+        }
+        BuildEvent::Warning(msg) => {
+            eprintln!("  ⚠ {}", msg);
+        }
+        BuildEvent::BuildSucceeded { .. } => {
+            eprintln!("[Done] Build succeeded");
+        }
+        BuildEvent::BuildFailed { reason } => {
+            eprintln!("[FAIL] {}", reason);
+        }
+        _ => {}
+    }
+}
+
+/// The build spinner (stderr), ticking, at `Starting build...`. With
+/// `RUST_LOG` set the log lines are the progress display: a drawn spinner
+/// would share their stderr lines and garble both, so it stays hidden.
+pub(crate) fn build_spinner() -> ProgressBar {
+    let spinner = ProgressBar::new_spinner();
+    if crate::tracing_requested() {
+        spinner.set_draw_target(ProgressDrawTarget::hidden());
+    }
+    // The template is a constant known to parse; fall back to the default
+    // style rather than panic if it ever did not.
+    let style = ProgressStyle::with_template("{spinner:.cyan} {msg}")
+        .unwrap_or_else(|_| ProgressStyle::default_spinner())
+        .tick_chars("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏ ");
+    spinner.set_style(style);
+    spinner.enable_steady_tick(Duration::from_millis(80));
+    spinner.set_message("Starting build...");
+    spinner
+}
+
+/// Show a build event on the spinner `sp`: phases and steps as its
+/// message; the resolved reference handed to `reference` (printed above
+/// the spinner, so it persists); warnings above it on stderr; a failure
+/// clears it and is printed on stderr.
+///
+/// # Arguments
+///
+/// * `sp` - The spinner ([`build_spinner`])
+/// * `event` - The build's event
+/// * `reference` - Prints the reference line ([`reference_line`])
+pub(crate) fn spinner_event(sp: &ProgressBar, event: &BuildEvent, reference: &dyn Fn(&str)) {
+    match event {
+        BuildEvent::ReferenceResolved { resolved } => {
+            // Print above the spinner (suspend hides the bar, prints, then
+            // redraws) so the line persists in the header block.
+            let line = reference_line(resolved);
+            sp.suspend(|| reference(&line));
+        }
+        BuildEvent::PhaseStarted { message, .. } => {
+            sp.set_message(message.clone());
+        }
+        BuildEvent::StepStarted { step } => {
+            sp.set_message(step.label.clone());
+        }
+        BuildEvent::Warning(msg) => {
+            sp.suspend(|| {
+                eprintln!("⚠ {}", msg);
+            });
+        }
+        BuildEvent::BuildFailed { reason } => {
+            sp.finish_and_clear();
+            eprintln!("Build failed: {}", reason);
+        }
+        _ => {}
+    }
+}
+
+/// The results summary of a normal build: `Build complete: <reference>`,
+/// commit, version, a version override, each artifact with its origin,
+/// then `Source: <provenance>` ([`source_summary`]); one line each.
+///
+/// # Arguments
+///
+/// * `result` - The build's output
+pub(crate) fn build_summary(result: &apvm_core::BuildOutput) -> String {
+    let mut text = format!("Build complete: {}\n", result.description());
+    text.push_str(&format!("  Commit:  {}\n", result.commit_short));
+    text.push_str(&format!("  Version: {}\n", result.result.version));
+    if let Some(line) = version_override_line(result) {
+        text.push_str(&format!("{line}\n"));
+    }
+    text.push_str("  Artifacts:\n");
+    for artifact in &result.result.artifacts {
+        // Pad the plain label first so ANSI codes never affect alignment.
+        let label = format!("{:<10}", artifact.origin.to_string());
+        text.push_str(&format!(
+            "    {} {}\n",
+            color::paint(&label, origin_color(artifact.origin)),
+            artifact.filename
+        ));
+    }
+    text.push_str(&format!(
+        "  Source: {}\n",
+        source_summary(&result.result.artifacts)
+    ));
+    text
+}
+
+/// The one-line notice that the build rewrote the plugin's source version
+/// to the requested `--ver` (WP Rocket / Imagify), colored; `None` when no
+/// override happened.
+///
+/// # Arguments
+///
+/// * `result` - The build's output
+fn version_override_line(result: &apvm_core::BuildOutput) -> Option<String> {
+    let vo = result.version_override.as_ref()?;
+    let msg = format!(
+        "  Overrode source version {} → {} in {} ({})",
+        vo.from,
+        vo.to,
+        vo.file,
+        vo.sites.join(", ")
+    );
+    Some(color::paint(&msg, Color::Cyan))
 }
 
 /// One-line, human-readable form of a resolved reference for the pre-build
@@ -592,12 +681,14 @@ mod tests {
 
     fn build_args(git_ref: &str) -> BuildArgs {
         BuildArgs {
-            plugin: "test".to_string(),
-            git_ref: git_ref.to_string(),
-            version: None,
-            variants: None,
+            source: SourceArgs {
+                plugin: "test".to_string(),
+                git_ref: git_ref.to_string(),
+                version: None,
+                variants: None,
+                no_cache: false,
+            },
             output: PathBuf::from("."),
-            no_cache: false,
             warm_cache: false,
         }
     }

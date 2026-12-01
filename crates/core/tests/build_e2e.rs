@@ -518,9 +518,15 @@ async fn a_missing_branch_fails_before_cloning() {
         )
         .await;
 
-    let Err(Error::Git(message)) = result else {
-        panic!("expected a git error, got {result:?}");
+    // A missing ref is typed (`RefNotFound`), its message still a git error.
+    let Err(error) = result else {
+        panic!("expected a missing-ref error, got {result:?}");
     };
+    let Error::RefNotFound(message) = &error else {
+        panic!("expected a missing-ref error, got {error:?}");
+    };
+    // The real error's text, as `apvm build` prints it.
+    assert_eq!(error.to_string(), format!("Git error: {message}"));
     assert!(message.contains("no-such-branch"), "{message}");
     assert!(recorder.started(BuildPhase::Preflight));
     assert!(

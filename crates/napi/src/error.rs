@@ -210,7 +210,7 @@ pub(crate) fn pascal_case(snake: &str) -> String {
 /// - `PrivateRepoNoToken` → `InvalidArg` (with descriptive message)
 /// - `Config` → `InvalidArg`
 /// - `GitHub` → `GenericFailure`
-/// - `Git`, `Build` → `GenericFailure`
+/// - `Git`, `RefNotFound`, `Build` → `GenericFailure`
 /// - `PlatformUnsupported` → `GenericFailure`
 /// - `Io`, `Json` → `GenericFailure`
 /// - `Sites` → `InvalidArg` for the library's `invalid_input` (bad input),
@@ -240,6 +240,8 @@ pub fn core_error_status(err: &apvm_core::Error) -> Status {
         apvm_core::Error::Config(_) => Status::InvalidArg,
         apvm_core::Error::GitHub(_)
         | apvm_core::Error::Git(_)
+        // Kept as `Git` was before the variant existed (napi codes unchanged).
+        | apvm_core::Error::RefNotFound(_)
         | apvm_core::Error::Build(_)
         | apvm_core::Error::Project(_)
         // Not an argument the caller can fix — it's a host-environment limit —
@@ -412,6 +414,7 @@ mod tests {
     fn environment_errors() -> Vec<apvm_core::Error> {
         vec![
             apvm_core::Error::Git("clone failed".to_string()),
+            apvm_core::Error::RefNotFound("Branch 'x' not found".to_string()),
             apvm_core::Error::Build("step failed".to_string()),
             apvm_core::Error::Project("x".to_string()),
             apvm_core::Error::PlatformUnsupported {

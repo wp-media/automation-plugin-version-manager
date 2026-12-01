@@ -357,7 +357,10 @@ jobs:
       # dry run sends nothing that changes a site; three fixture zips (child
       # before parent, which it requires) installed and activated on both,
       # parent first, staging removed. The test resets both sites before
-      # and after.
+      # and after. Its build test (`wp install backwpup
+      # release:latest-stable`, P8.6) needs the network and a BackWPup token:
+      # it runs only with APVM_E2E_BUILD=1 and GITHUB_TOKEN/GH_TOKEN, so it
+      # is skipped here.
       - name: CLI install E2E
         run: |
           harness_env=$(tests/e2e/sites/harness.sh env)
