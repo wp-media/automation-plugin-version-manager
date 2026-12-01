@@ -13,7 +13,7 @@ use std::num::NonZeroU64;
 
 use super::lock::LockWarning;
 use super::model::{
-    Action, Cause, Disposition, Now, PlanNote, PlanWarning, SiteVariant, SkipReason,
+    Action, Cause, Disposition, Now, PlanNote, PlanWarning, SiblingReach, SiteVariant, SkipReason,
 };
 use super::ownership::PRECAUTION;
 use super::plan::PlannedSource;
@@ -121,8 +121,8 @@ pub fn install_text(mode: InstallMode, from: Option<&str>, to: Option<&str>, don
 /// * `action` - The step's action
 /// * `item` - The item's plugin
 pub fn step_text(action: &Action, item: &Slug) -> String {
-    let (verb, slug) = step_words(action, false);
-    named(verb, slug, item)
+    let (verb, slug, tail) = step_words(action, false);
+    named(verb, slug, item) + &tail
 }
 
 /// What a step did, for the result (`backwpup switched off`,
@@ -133,8 +133,8 @@ pub fn step_text(action: &Action, item: &Slug) -> String {
 /// * `action` - The step's action
 /// * `item` - The item's plugin
 pub fn done_text(action: &Action, item: &Slug) -> String {
-    let (verb, slug) = step_words(action, true);
-    named(verb, slug, item)
+    let (verb, slug, tail) = step_words(action, true);
+    named(verb, slug, item) + &tail
 }
 
 /// `verb` with `slug` in front (done) or after (to do) when it is not the
@@ -162,19 +162,27 @@ enum Words {
     Done(String),
 }
 
-/// A step's verb (with its qualifiers) and plugin.
+/// A step's verb (with its qualifiers), its plugin, and what follows the
+/// plugin (the other site a subsite step acts on).
 ///
 /// # Arguments
 ///
 /// * `action` - The step's action
 /// * `done` - Past tense (results) instead of imperative (plans)
-fn step_words(action: &Action, done: bool) -> (Words, &Slug) {
+fn step_words(action: &Action, done: bool) -> (Words, &Slug, String) {
     let pick = |todo: &str, past: &str| if done { past } else { todo }.to_string();
+    let mut tail = String::new();
     let verb = match action {
         Action::Deactivate {
             cause: Cause::Switch,
+            scope,
             ..
-        } => pick("switch off", "switched off"),
+        } => {
+            if *scope == ActivationScope::Network {
+                tail = " (network)".into();
+            }
+            pick("switch off", "switched off")
+        }
         Action::Deactivate { scope, mode, .. } => {
             let mut verb = pick("deactivate", "deactivated");
             if *mode == DeactivateMode::NoLoad {
@@ -207,19 +215,21 @@ fn step_words(action: &Action, done: bool) -> (Words, &Slug) {
             verb
         }
         Action::HealthCheck { .. } => pick("boot check", "boots"),
-        Action::DeactivateSubsite { subsite, .. } => format!(
-            "{} on site {} ({})",
-            pick("deactivate", "deactivated"),
-            subsite.id,
-            printable(&subsite.url)
-        ),
+        Action::DeactivateSubsite { subsite, cause, .. } => {
+            tail = format!(" on site {} ({})", subsite.id, printable(&subsite.url));
+            if *cause == Cause::Switch {
+                pick("switch off", "switched off")
+            } else {
+                pick("deactivate", "deactivated")
+            }
+        }
     };
     let words = if done {
         Words::Done(verb)
     } else {
         Words::ToDo(verb)
     };
-    (words, action.slug())
+    (words, action.slug(), tail)
 }
 
 /// Why an item is not acted on (`nothing to do`, `skip: not installed`,
@@ -328,18 +338,20 @@ fn loads_first<'a>(a: &'a Slug, b: &'a Slug) -> &'a Slug {
 /// * `plugin` - The item it belongs to
 pub fn note(note: &PlanNote, plugin: &Slug) -> (&'static str, String) {
     match note {
-        PlanNote::Switch { sibling } => (
+        PlanNote::Switch { sibling, reach } => (
             "switch",
             format!(
-                "{sibling} is switched off first (they conflict when active) and not turned \
-                 back on if the activation fails; --keep-siblings keeps both active"
+                "{sibling} is switched off first{} (they conflict when active) and not turned \
+                 back on if the activation fails; --keep-siblings keeps both active",
+                reach_text(reach)
             ),
         ),
-        PlanNote::SiblingStaysActive { sibling } => (
+        PlanNote::SiblingStaysActive { sibling, reach } => (
             "sibling_stays_active",
             format!(
-                "{sibling} stays active too: only one edition runs per request, {} (WordPress \
+                "{sibling} stays active too{}: only one edition runs per request, {} (WordPress \
                  loads it first)",
+                reach_text(reach),
                 loads_first(plugin, sibling)
             ),
         ),
@@ -380,6 +392,34 @@ pub fn note(note: &PlanNote, plugin: &Slug) -> (&'static str, String) {
             ),
         ),
     }
+}
+
+/// Where a family note's sibling is, after a separator: nothing on a
+/// single site (this site alone), else `, network-wide on every site`,
+/// `, on this site and on sites 2, 3 of the network, where it was activated
+/// on its own`, …
+///
+/// # Arguments
+///
+/// * `reach` - Where the sibling is
+fn reach_text(reach: &SiblingReach) -> String {
+    if reach.is_here_only() {
+        return String::new();
+    }
+    let sites = (!reach.sites.is_empty()).then(|| {
+        format!(
+            "on {} of the network, where it was activated on its own",
+            site_ids(&reach.sites)
+        )
+    });
+    let text = match (reach.network, reach.here, sites) {
+        (true, _, None) => "network-wide on every site".to_string(),
+        (true, _, Some(sites)) => format!("network-wide on every site, and {sites}"),
+        (false, true, Some(sites)) => format!("on this site and {sites}"),
+        (false, false, Some(sites)) => sites,
+        (false, _, None) => "on this site".to_string(),
+    };
+    format!(", {text}")
 }
 
 /// `site 2` or `sites 2, 3`.

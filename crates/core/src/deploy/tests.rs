@@ -795,6 +795,75 @@ fn a_new_reason_stops_the_run_unless_allowed() {
     assert_eq!(restore("shop", "a").kind(), "network_restore");
 }
 
+#[test]
+fn switches_beyond_a_site_are_network_switch_reasons() {
+    // A multisite where BackWPup free is network-active: activating pro
+    // on the site switches free off network-wide.
+    let mut input = site(
+        "net",
+        &[
+            ("backwpup/backwpup.php", "active-network", "5.0"),
+            ("backwpup-pro/backwpup.php", "inactive", "5.0"),
+        ],
+    );
+    input.facts.multisite = true;
+    let output = |json: &'static str| CommandOutput::new(0, json.as_bytes(), b"");
+    let network = r#"{"current":1,"sites":[{"id":1,"url":"http://n.test/","active_hex":[]}]}"#;
+    input.subsites = Some(
+        parse::subsite_activations(&output(network))
+            .expect("read")
+            .value,
+    );
+    let request = OperationRequest::Activate {
+        plugins: apvm_sites::ops::model::PluginSelection::Slugs(vec![
+            Slug::new("backwpup-pro").expect("slug"),
+        ]),
+        activation: Activation {
+            network: false,
+            keep_siblings: false,
+        },
+        health_check: false,
+    };
+    let plan = apvm_sites::ops::plan::plan(
+        request,
+        PlanOptions::default(),
+        &known_hints(),
+        std::slice::from_ref(&input),
+    )
+    .expect("plan");
+    let switch = BindConfirmation::NetworkSwitch {
+        site: "net".into(),
+        sibling: Slug::new("backwpup").expect("slug"),
+    };
+    assert_eq!(
+        site_reasons(plan.sites()).into_iter().collect::<Vec<_>>(),
+        std::slice::from_ref(&switch)
+    );
+    assert_eq!(switch.kind(), "network_switch");
+    assert_eq!(
+        switch.to_string(),
+        "site 'net' switches 'backwpup' off beyond itself (network-wide, or on other sites \
+         of the network)"
+    );
+    // The same switch on a single site is not one.
+    input.facts.multisite = false;
+    input.plugins = list(&[
+        ("backwpup/backwpup.php", "active", "5.0"),
+        ("backwpup-pro/backwpup.php", "inactive", "5.0"),
+    ]);
+    let request = OperationRequest::Activate {
+        plugins: apvm_sites::ops::model::PluginSelection::Slugs(vec![
+            Slug::new("backwpup-pro").expect("slug"),
+        ]),
+        activation: Activation::default(),
+        health_check: false,
+    };
+    let plan =
+        apvm_sites::ops::plan::plan(request, PlanOptions::default(), &known_hints(), &[input])
+            .expect("plan");
+    assert!(site_reasons(plan.sites()).is_empty());
+}
+
 /// [`bind_gated`] of a real WP Rocket plan whose reasons are `before`
 /// while it is unbound and `after` once `bind` ran: by when it is asked,
 /// not by how often, so a gate reading both from the bound plan fails.

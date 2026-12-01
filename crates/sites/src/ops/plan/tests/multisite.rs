@@ -3,6 +3,8 @@
 
 use super::*;
 
+mod family;
+
 /// `file` in lowercase hexadecimal, as the snippets print it.
 fn hex(file: &str) -> String {
     file.bytes().map(|b| format!("{b:02x}")).collect()

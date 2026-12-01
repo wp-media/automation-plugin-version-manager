@@ -23,7 +23,10 @@
 //!    removal, every other site of the network that activated the plugin
 //!    on its own is deactivated there first (`--url=<subsite>`, pass 1,
 //!    verified by `SUBSITE_ACTIVATIONS`), and so is the current site's own
-//!    activation of a network-active plugin;
+//!    activation of a network-active plugin; a network activation of a
+//!    family member switches its conflicting siblings off on the other
+//!    sites that activated them on their own, and a switched network-active
+//!    sibling off on this site too when it also activated it (plan §6.9);
 //! 6. a removal that checks owner and group first (uninstall, delete,
 //!    reinstall) whose owner pre-check ([`SiteInput::owners`], plan §6.5
 //!    pass 0) found another owner is blocked (`ownership_unfixable`), so
@@ -74,8 +77,8 @@ use super::model::{
     Action, Activation, BlockReason, Cause, Disposition, IfInstalled, Installed, Now,
     OperationKind, OperationRequest, OwnCheck, OwnerPrecheck, PackageSource, PendingReads, Phase,
     PlanFacts, PlanItem, PlanNote, PlanOptions, PlanUser, PlanWarning, PluginSelection,
-    Requirement, SiteInput, SitePlan, SkipReason, Step, SubsiteRef, Undetermined, VariantConflict,
-    Verify,
+    Requirement, SiblingReach, SiteInput, SitePlan, SkipReason, Step, SubsiteRef, Undetermined,
+    VariantConflict, Verify,
 };
 use super::order::{self, DepInfo};
 use super::report::SiteFailure;
@@ -86,7 +89,7 @@ use crate::package::{PluginPackage, VariantDetection};
 use crate::problem::{Problem, quoted};
 use crate::wp::{
     ActivationScope, DeactivateMode, InstallMode, Lookup, PluginList, PluginRow, PluginStatus,
-    Slug, SubsiteActivations,
+    Slug, Subsite, SubsiteActivations,
 };
 
 /// A plan whose build sources are not built yet: it can be shown and
@@ -303,8 +306,12 @@ impl BatchPlan<Unbound> {
     /// when one was declared. The plans are then finished again with the
     /// packages' headers: activation order (`Requires Plugins`; a new cycle
     /// blocks its plugins) and requirements (a package the site cannot run
-    /// blocks its item, `requirements_unmet`). Nothing else changes, so the
-    /// confirmed plan cannot drift.
+    /// blocks its item, `requirements_unmet`). On a multisite, a
+    /// network-only package's activation becomes a network activation, with
+    /// its `network_only_restore` warning and the switches of conflicting
+    /// siblings on other sites it then needs (a sibling site whose URL
+    /// cannot be passed blocks the item): a front end that confirmed before
+    /// binding asks again for a reason binding added.
     ///
     /// # Arguments
     ///
@@ -330,7 +337,7 @@ impl BatchPlan<Unbound> {
         }
         let mut sites = Vec::with_capacity(self.drafts.len());
         for draft in &mut self.drafts {
-            refresh_sources(draft, &self.sources);
+            refresh_sources(draft, &self.sources, &self.hints);
             sites.push(finish(draft, &self.sources, &self.hints));
         }
         Ok(BatchPlan {
@@ -550,6 +557,21 @@ struct SiteDraft {
     /// The data-sharing siblings named in shared-data notes that are
     /// active on the site, to settle the notes from the final steps.
     data_active: BTreeSet<Slug>,
+    /// On a multisite with its `SUBSITE_ACTIVATIONS` read: what a network
+    /// activation that binding reveals (a network-only build) needs to
+    /// switch conflicting siblings off on other sites.
+    network: Option<NetworkSiblings>,
+}
+
+/// What [`sibling_subsite_switches`] needs at bind: the site's input (its
+/// `SUBSITE_ACTIVATIONS` read included) and the request's
+/// `--keep-siblings`.
+#[derive(Debug, Clone)]
+struct NetworkSiblings {
+    /// The site's input.
+    input: SiteInput,
+    /// [`Op::keep_siblings`].
+    keep: Option<bool>,
 }
 
 /// One item while it is planned.
@@ -622,6 +644,14 @@ impl ItemDraft {
         })
     }
 
+    /// Its activation step's slug, cause and scope, if any.
+    fn activation_step(&self) -> Option<(Slug, Cause, ActivationScope)> {
+        self.steps.iter().find_map(|(_, action, _)| match action {
+            Action::Activate { slug, cause, scope } => Some((slug.clone(), cause.clone(), *scope)),
+            _ => None,
+        })
+    }
+
     /// Whether the request wants its plugin active, and whether on request:
     /// an item that still acts and activates (requested unless it restores
     /// an earlier activation), or an item whose plugin is already active
@@ -676,7 +706,8 @@ impl ItemDraft {
             Some(at) if at > 0 => self.steps.insert(at, (Phase::Activate, action, verify)),
             _ => self.steps.insert(0, (Phase::Deactivate, action, verify)),
         }
-        self.item.notes.push(PlanNote::Switch { sibling });
+        let reach = SiblingReach::of(scope);
+        self.item.notes.push(PlanNote::Switch { sibling, reach });
     }
 
     /// Whether a must-use plugin or drop-in may hide what it needs to
@@ -995,7 +1026,22 @@ fn draft_site(batch: &Batch<'_>, input: &SiteInput) -> SiteDraft {
         active_provides: active_provides(&input.plugins),
         pending_reads,
         data_active,
+        network: network_siblings_at_bind(batch, input),
     }
+}
+
+/// What a multisite draft keeps for [`refresh_sources`]: the site's input
+/// once its `SUBSITE_ACTIVATIONS` read is in, and `--keep-siblings`.
+///
+/// # Arguments
+///
+/// * `batch` - The batch-wide inputs
+/// * `input` - What the site reports
+fn network_siblings_at_bind(batch: &Batch<'_>, input: &SiteInput) -> Option<NetworkSiblings> {
+    (input.facts.multisite && input.subsites.is_some()).then(|| NetworkSiblings {
+        input: input.clone(),
+        keep: batch.op.keep_siblings(),
+    })
 }
 
 /// Block each acting item whose removal the owner pre-check says cannot
@@ -1501,6 +1547,14 @@ fn installed_lifecycle(verb: Verb, slug: &Slug, active: Option<ActivationScope>)
             activation,
             health_check,
         } => match active {
+            // `--network` over a site activation widens it (WP-CLI
+            // network-activates it, dropping the site's own entry).
+            Some(ActivationScope::Site) if activation.network => Outcome::Steps(activate(
+                slug,
+                ActivationScope::Network,
+                Cause::Requested,
+                health_check,
+            )),
             Some(_) => Outcome::NoOp,
             None => Outcome::Steps(activate(
                 slug,
@@ -1922,9 +1976,10 @@ struct MultisiteReads {
 }
 
 /// Plan §6.11 on a multisite (nothing on a single site): network-only
-/// activations ([`network_only_activations`]) and the deactivations on
+/// activations ([`network_only_activations`]), the deactivations on
 /// other sites of the network before a removal
-/// ([`subsite_deactivations`]).
+/// ([`subsite_deactivations`]), and the network reach of a family's
+/// switches ([`network_siblings`]).
 ///
 /// # Arguments
 ///
@@ -1944,9 +1999,11 @@ fn multisite_rules(
         return (MultisiteReads::default(), Vec::new());
     }
     let (headers, warnings) = network_only_activations(batch.sources, input, items);
+    let removals = subsite_deactivations(input, items);
+    let siblings = network_siblings(batch, input, items);
     let reads = MultisiteReads {
         headers,
-        subsites: subsite_deactivations(input, items),
+        subsites: removals || siblings,
     };
     (reads, warnings)
 }
@@ -2068,7 +2125,8 @@ fn to_network(action: &mut Action, verify: &mut Verify) -> bool {
 /// `SUBSITE_ACTIVATIONS`. A network-active plugin that the current site
 /// also activated on its own is deactivated there too
 /// ([`own_site_deactivation`]). A site whose URL apvm cannot pass as
-/// `--url` blocks the item (`undetermined`). A reinstall notes the sites
+/// `--url` blocks the item (`undetermined`). A reinstall, and an item
+/// that activates the plugin again (`reset --activate`), notes the sites
 /// whose own activation it does not restore
 /// ([`PlanNote::SubsiteActivationsNotRestored`]).
 ///
@@ -2124,7 +2182,13 @@ fn subsite_deactivations(input: &SiteInput, items: &mut [ItemDraft]) -> bool {
             .position(|(phase, _, _)| *phase != Phase::Deactivate)
             .unwrap_or(item.steps.len());
         item.steps.splice(at..at, steps);
-        if cause == Cause::Reinstall && !dropped.is_empty() {
+        // A reinstall, or any item that activates the plugin again
+        // (`reset --activate`), does so on this site only.
+        let activates = item
+            .steps
+            .iter()
+            .any(|(_, action, _)| matches!(action, Action::Activate { .. }));
+        if (cause == Cause::Reinstall || activates) && !dropped.is_empty() {
             dropped.sort_unstable();
             item.item
                 .notes
@@ -2163,12 +2227,39 @@ fn own_site_deactivation(item: &mut ItemDraft, network: &SubsiteActivations, fil
     }) else {
         return false;
     };
-    let Some((_, Action::Deactivate { mode, cause, .. }, verify)) = item.steps.get_mut(at) else {
+    also_on_this_site(&mut item.steps, at)
+}
+
+/// Make the network deactivation at `at` also end the current site's own
+/// activation, which outlives it (`is_plugin_active()` reads both lists):
+/// the step then expects `active`, and a site deactivation (same phase,
+/// mode and cause) follows it, verified `inactive`.
+///
+/// # Arguments
+///
+/// * `steps` - An item's steps
+/// * `at` - The network deactivation's index
+///
+/// # Returns
+///
+/// Whether the step was one (and the site deactivation was added).
+fn also_on_this_site(steps: &mut Vec<(Phase, Action, Verify)>, at: usize) -> bool {
+    let Some((phase, action, verify)) = steps.get_mut(at) else {
+        return false;
+    };
+    let Action::Deactivate {
+        slug,
+        scope: ActivationScope::Network,
+        mode,
+        cause,
+    } = action
+    else {
         return false;
     };
     *verify = Verify::Active(ActivationScope::Site);
-    let step = deactivate(&slug, ActivationScope::Site, *mode, cause.clone());
-    item.steps.insert(at + 1, step);
+    let (_, action, verify) = deactivate(slug, ActivationScope::Site, *mode, cause.clone());
+    let phase = *phase;
+    steps.insert(at + 1, (phase, action, verify));
     true
 }
 
@@ -2212,6 +2303,280 @@ fn subsite_steps(
         .collect()
 }
 
+/// The batch-wide facts a family's network rules read (plan §6.9, §6.11).
+struct Family<'a> {
+    /// Plugin knowledge (families).
+    hints: &'a PluginHints,
+    /// [`Op::keep_siblings`].
+    keep: Option<bool>,
+    /// What the site reports.
+    input: &'a SiteInput,
+    /// Its `SUBSITE_ACTIVATIONS` read.
+    network: &'a SubsiteActivations,
+}
+
+/// A family's switches beyond the current site on a multisite (plan §6.9,
+/// §6.11), for each acting item that activates a plugin with conflicting
+/// siblings: a switched network-active sibling that this site also
+/// activated on its own is deactivated here too
+/// ([`own_sibling_activations`]), and a network activation switches the
+/// siblings off on the other sites that activated them on their own
+/// ([`sibling_subsite_switches`]). Each needs `SUBSITE_ACTIVATIONS`, and
+/// so does a build that may turn out network-only at bind.
+///
+/// # Arguments
+///
+/// * `batch` - The batch-wide inputs
+/// * `input` - What the site reports
+/// * `items` - The site's items
+///
+/// # Returns
+///
+/// Whether the `SUBSITE_ACTIVATIONS` read is still missing.
+fn network_siblings(batch: &Batch<'_>, input: &SiteInput, items: &mut [ItemDraft]) -> bool {
+    let mut missing = false;
+    for item in items.iter_mut().filter(|item| item.acts()) {
+        if !needs_network_siblings(batch, item) {
+            continue;
+        }
+        let Some(network) = &input.subsites else {
+            missing = true;
+            continue;
+        };
+        let family = Family {
+            hints: batch.hints,
+            keep: batch.op.keep_siblings(),
+            input,
+            network,
+        };
+        own_sibling_activations(item, &family);
+        sibling_subsite_switches(item, &family);
+    }
+    missing
+}
+
+/// Whether `item`'s activation needs the network read for its family's
+/// rules: it activates a plugin with conflicting siblings network-wide,
+/// or from a build not bound yet (it may be network-only), or it switches
+/// a network-active sibling off.
+///
+/// # Arguments
+///
+/// * `batch` - The batch-wide inputs
+/// * `item` - The item
+fn needs_network_siblings(batch: &Batch<'_>, item: &ItemDraft) -> bool {
+    let Some((slug, _, scope)) = item.activation_step() else {
+        return false;
+    };
+    if variants::conflicting_siblings(batch.hints, &slug).is_empty() {
+        return false;
+    }
+    let unbound = item
+        .item
+        .source
+        .and_then(|index| batch.sources.get(index))
+        .is_some_and(PlannedSource::is_pending);
+    let network_switch = item.steps.iter().any(|(_, action, _)| {
+        matches!(
+            action,
+            Action::Deactivate {
+                cause: Cause::Switch,
+                scope: ActivationScope::Network,
+                ..
+            }
+        )
+    });
+    scope == ActivationScope::Network || unbound || network_switch
+}
+
+/// Each switch of a network-active sibling that the current site also
+/// activated on its own: switched off on this site too
+/// ([`also_on_this_site`]), its note naming this site.
+///
+/// # Arguments
+///
+/// * `item` - The item (its steps and notes change)
+/// * `family` - The network's facts
+fn own_sibling_activations(item: &mut ItemDraft, family: &Family<'_>) {
+    let mut at = 0;
+    while at < item.steps.len() {
+        let sibling = match item.steps.get(at) {
+            Some((
+                _,
+                Action::Deactivate {
+                    slug,
+                    cause: Cause::Switch,
+                    scope: ActivationScope::Network,
+                    ..
+                },
+                Verify::Inactive,
+            )) => slug.clone(),
+            _ => {
+                at += 1;
+                continue;
+            }
+        };
+        let own = match observe(family.input, &sibling) {
+            Observation::Regular(row) => family
+                .network
+                .site(family.network.current())
+                .is_some_and(|site| site.is_active(row.file())),
+            _ => false,
+        };
+        if own
+            && also_on_this_site(&mut item.steps, at)
+            && let Some(reach) = reach_of(&mut item.item.notes, &sibling, true)
+        {
+            reach.here = true;
+        }
+        at += 1;
+    }
+}
+
+/// When `item` activates its plugin network-wide, switch each conflicting
+/// sibling off on the other sites of the network that activated it on
+/// their own (`--url`, verified by `SUBSITE_ACTIVATIONS`; right before the
+/// activation, after the item's own switches), unless the activation
+/// keeps siblings (`--keep-siblings`, a restore): then the note names the
+/// sites where the sibling stays active. A site whose URL apvm cannot pass
+/// blocks the item (`undetermined`): never switched off elsewhere, never
+/// left conflicting unsaid.
+///
+/// # Arguments
+///
+/// * `item` - The item (its steps and notes change)
+/// * `family` - The network's facts
+fn sibling_subsite_switches(item: &mut ItemDraft, family: &Family<'_>) {
+    let Some((slug, cause, ActivationScope::Network)) = item.activation_step() else {
+        return;
+    };
+    let switch = cause == Cause::Requested && family.keep == Some(false);
+    for sibling in variants::conflicting_siblings(family.hints, &slug) {
+        let Observation::Regular(row) = observe(family.input, &sibling) else {
+            continue;
+        };
+        let elsewhere: Vec<&Subsite> = family.network.active_elsewhere(row.file()).collect();
+        if elsewhere.is_empty() {
+            continue;
+        }
+        if switch {
+            match subsite_switches(&sibling, &elsewhere) {
+                Ok(steps) => insert_before_activation(item, steps),
+                Err(id) => {
+                    let why = Undetermined::SiblingSubsiteUnreachable { sibling, id };
+                    item.block(BlockReason::Undetermined(why));
+                    return;
+                }
+            }
+        }
+        if let Some(reach) = reach_of(&mut item.item.notes, &sibling, switch) {
+            reach.sites = elsewhere.iter().map(|site| site.id()).collect();
+        }
+    }
+}
+
+/// The deactivations of `sibling` on `sites` (a switch, plan §6.9).
+///
+/// # Arguments
+///
+/// * `sibling` - The sibling
+/// * `sites` - The other sites that activated it on their own
+///
+/// # Errors
+///
+/// The blog ID of the first site without a usable URL.
+fn subsite_switches(
+    sibling: &Slug,
+    sites: &[&Subsite],
+) -> std::result::Result<Vec<(Action, Verify)>, NonZeroU64> {
+    sites
+        .iter()
+        .map(|site| {
+            let url = site.url().ok_or(site.id())?;
+            let action = Action::DeactivateSubsite {
+                slug: sibling.clone(),
+                subsite: SubsiteRef {
+                    id: site.id(),
+                    url: url.to_string(),
+                },
+                cause: Cause::Switch,
+            };
+            Ok((action, Verify::InactiveOnSubsite(site.id())))
+        })
+        .collect()
+}
+
+/// Insert `steps` right before `item`'s activation: in pass 1 when only
+/// pass-1 steps precede it (a plain activation), else in
+/// [`Phase::Activate`] (after an install or a removal, as a switch is:
+/// plan §6.3).
+///
+/// # Arguments
+///
+/// * `item` - The item
+/// * `steps` - The actions and their predicates
+fn insert_before_activation(item: &mut ItemDraft, steps: Vec<(Action, Verify)>) {
+    let Some(at) = item
+        .steps
+        .iter()
+        .position(|(_, action, _)| matches!(action, Action::Activate { .. }))
+    else {
+        return;
+    };
+    let first = item
+        .steps
+        .iter()
+        .take(at)
+        .all(|(phase, _, _)| *phase == Phase::Deactivate);
+    let phase = if first {
+        Phase::Deactivate
+    } else {
+        Phase::Activate
+    };
+    let steps = steps
+        .into_iter()
+        .map(|(action, verify)| (phase, action, verify));
+    item.steps.splice(at..at, steps);
+}
+
+/// The reach of `sibling` in its [`PlanNote::Switch`] (`switch`) or
+/// [`PlanNote::SiblingStaysActive`] note, the note added (reaching nowhere
+/// yet) when it is not there: the sibling is inactive on this site.
+///
+/// # Arguments
+///
+/// * `notes` - The item's notes
+/// * `sibling` - The sibling
+/// * `switch` - Which note
+fn reach_of<'n>(
+    notes: &'n mut Vec<PlanNote>,
+    sibling: &Slug,
+    switch: bool,
+) -> Option<&'n mut SiblingReach> {
+    let is_it = |note: &PlanNote| match note {
+        PlanNote::Switch { sibling: s, .. } => switch && s == sibling,
+        PlanNote::SiblingStaysActive { sibling: s, .. } => !switch && s == sibling,
+        _ => false,
+    };
+    if !notes.iter().any(is_it) {
+        let (sibling, reach) = (sibling.clone(), SiblingReach::default());
+        notes.push(if switch {
+            PlanNote::Switch { sibling, reach }
+        } else {
+            PlanNote::SiblingStaysActive { sibling, reach }
+        });
+    }
+    notes
+        .iter_mut()
+        .find(|note| is_it(note))
+        .and_then(|note| match note {
+            PlanNote::Switch { reach, .. } | PlanNote::SiblingStaysActive { reach, .. } => {
+                Some(reach)
+            }
+            _ => None,
+        })
+}
+
 /// Switch active conflicting siblings off before a requested activation
 /// (plan §6.9), or note that they stay active (`--keep-siblings`, or an
 /// activation that restores an earlier state). A switch whose sibling's
@@ -2237,8 +2602,9 @@ fn add_switches(batch: &Batch<'_>, input: &SiteInput, items: &mut [ItemDraft]) {
             match sibling_state(input, &sibling) {
                 SiblingState::Inactive => {}
                 SiblingState::Active(scope) if switch => item.add_switch(sibling, scope),
-                SiblingState::Active(_) => {
-                    let note = PlanNote::SiblingStaysActive { sibling };
+                SiblingState::Active(scope) => {
+                    let reach = SiblingReach::of(scope);
+                    let note = PlanNote::SiblingStaysActive { sibling, reach };
                     item.item.notes.push(note);
                 }
                 SiblingState::Undetermined(why) if switch => {
@@ -2675,36 +3041,116 @@ fn variant_mismatch(source: &PlannedSource, package: &PluginPackage) -> Option<S
 /// `Requires Plugins`, the version a replaced variant becomes, and on a
 /// multisite a network-only package's activation (`--network`: WP-CLI
 /// would network-activate it anyway, plan §3.5; a restore of a site
-/// activation also gets [`PlanWarning::NetworkOnlyRestore`], which a plan
-/// confirmed before `bind` has not shown: P8.x must confirm again).
+/// activation also gets [`PlanWarning::NetworkOnlyRestore`]) with the
+/// switches of conflicting siblings on other sites it then needs
+/// ([`sibling_subsite_switches`]). A plan confirmed before `bind` has
+/// shown neither: front ends confirm again.
 ///
 /// # Arguments
 ///
 /// * `draft` - The site's draft
 /// * `sources` - The batch's sources, bound
-fn refresh_sources(draft: &mut SiteDraft, sources: &[PlannedSource]) {
-    for (index, item) in draft.items.iter_mut().enumerate() {
-        let Some(source) = item.source.and_then(|index| sources.get(index)) else {
+/// * `hints` - Plugin knowledge (families)
+fn refresh_sources(draft: &mut SiteDraft, sources: &[PlannedSource], hints: &PluginHints) {
+    for index in 0..draft.items.len() {
+        let Some(source) = draft
+            .items
+            .get(index)
+            .and_then(|item| item.source)
+            .and_then(|source| sources.get(source))
+        else {
             continue;
         };
         let network_only = source.package().is_some_and(|p| p.headers().network);
         if draft.facts.multisite && network_only {
-            let mut restored = false;
-            for step in draft.steps.iter_mut().filter(|step| step.item == index) {
-                restored |= to_network(&mut step.action, &mut step.verify);
-            }
-            if restored {
-                draft.warnings.push(PlanWarning::NetworkOnlyRestore {
-                    slug: item.slug.clone(),
-                });
-            }
+            widen_to_network(draft, index, hints);
         }
+        let Some(item) = draft.items.get_mut(index) else {
+            continue;
+        };
         draft.deps.insert(item.slug.clone(), source_deps(source));
         for note in &mut item.notes {
             if let PlanNote::VariantReplaced { to_version, .. } = note {
                 *to_version = package_version(source).map(str::to_string);
             }
         }
+    }
+}
+
+/// Make item `index`'s site activation a network activation (a
+/// network-only package, bound): a restore warns
+/// [`PlanWarning::NetworkOnlyRestore`], and the family's siblings are
+/// switched off on the other sites that activated them
+/// ([`sibling_subsite_switches`], from the read the plan kept).
+///
+/// # Arguments
+///
+/// * `draft` - The site's draft
+/// * `index` - The item
+/// * `hints` - Plugin knowledge (families)
+fn widen_to_network(draft: &mut SiteDraft, index: usize, hints: &PluginHints) {
+    let mut widened = false;
+    let mut restored = false;
+    for step in draft.steps.iter_mut().filter(|step| step.item == index) {
+        widened |= site_activation(&step.action);
+        restored |= to_network(&mut step.action, &mut step.verify);
+    }
+    let Some(item) = draft.items.get(index) else {
+        return;
+    };
+    if restored {
+        let slug = item.slug.clone();
+        draft
+            .warnings
+            .push(PlanWarning::NetworkOnlyRestore { slug });
+    }
+    let Some(network) = draft.network.as_ref().filter(|_| widened) else {
+        return;
+    };
+    let Some(subsites) = &network.input.subsites else {
+        return;
+    };
+    let family = Family {
+        hints,
+        keep: network.keep,
+        input: &network.input,
+        network: subsites,
+    };
+    let mut redrafted = ItemDraft {
+        item: item.clone(),
+        steps: draft
+            .steps
+            .iter()
+            .filter(|step| step.item == index)
+            .map(|step| (step.phase, step.action.clone(), step.verify))
+            .collect(),
+    };
+    sibling_subsite_switches(&mut redrafted, &family);
+    replace_item(draft, index, redrafted);
+}
+
+/// Put `redrafted` back as item `index` of `draft`: its item, and its steps
+/// where the item's steps were (a blocked item has none).
+///
+/// # Arguments
+///
+/// * `draft` - The site's draft
+/// * `index` - The item
+/// * `redrafted` - The item and its new steps
+fn replace_item(draft: &mut SiteDraft, index: usize, redrafted: ItemDraft) {
+    let at = draft
+        .steps
+        .iter()
+        .position(|step| step.item == index)
+        .unwrap_or(draft.steps.len());
+    draft.steps.retain(|step| step.item != index);
+    let steps = redrafted
+        .steps
+        .into_iter()
+        .map(|(phase, action, verify)| Step::new(index, phase, action, verify));
+    draft.steps.splice(at..at, steps);
+    if let Some(item) = draft.items.get_mut(index) {
+        *item = redrafted.item;
     }
 }
 

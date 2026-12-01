@@ -975,13 +975,30 @@ each verified by re-reading `wp plugin list`. Each run writes
 - **Multisite:** `--network` on a single site → every item on that site
   `blocked` (`invalid_input`). A network-only plugin (`Network: true`,
   read from the site, or a zip's or build's header) is activated with
-  `--network` and verified `active-network` even without the flag. A plain
+  `--network` and verified `active-network` even without the flag.
+  `--network` over a plugin active on this site widens it to the network
+  (WP-CLI drops the site's own entry); an `active-network` one is a
+  no-op, with or without the flag. Siblings on a network (the site list
+  is read): switching off a **network-active** sibling switches it off
+  network-wide on every site (`switch off backwpup (network)`; if this
+  site also activated it on its own, `switch off backwpup` follows); a
+  **network activation** (`--network`, or network-only) also switches the
+  sibling off on every other site that activated it on its own (`switch
+  off backwpup on site 2 (<url>)`, `--url`, checked and verified like a
+  removal's subsite step; right before the activation). Both ask
+  `network_switch` (below). `--keep-siblings` (and a restore) keeps them
+  all: `backwpup stays active too, on site 2 of the network, where it was
+  activated on its own: …`. A sibling site whose URL cannot be passed
+  blocks the item (`undetermined`); a failed site-list read fails the
+  site (never guessed). A
   `deactivate` of a network-active plugin deactivates it network-wide and
   leaves other sites' own activations alone (only removals clear them,
   below); if the current site also activated it on its own, the item ends
   `failed` showing `active`.
 - **Confirmation:** only a switch asks: `Apply N changes on M sites
-  (switches an active sibling off)? [y/N]`. Without a terminal `-y` is
+  (switches an active sibling off)? [y/N]`; one beyond this site asks
+  `switches a sibling off beyond this site (network-wide on every site, or
+  on other sites of the network)` (`network_switch`). Without a terminal `-y` is
   required (`confirmation_required`, exit 1, after the plan; nothing
   changed); declined → `Aborted. Nothing changed.` (exit 0). `--dry-run`
   never asks: it ends `Dry run: nothing changed (applying asks: …).` and
@@ -1033,7 +1050,9 @@ question go to stderr.
 (the state after a lost connection or a boot check that did not finish is
 not known; the site's later steps stop). Step `action`: `activate`,
 `deactivate`, `switch_off`, `boot_check`, `deactivate_subsite` (with its
-`subsite`), …; note kinds `switch`, `sibling_stays_active`,
+`subsite`; a sibling's switch there reads `switch off <sibling> on site
+N (<url>)`), …; `confirmation` reasons `switch`, `network_switch`,
+`uninstall`, `reset`, `delete`, `replace`, `network_restore`; note kinds `switch`, `sibling_stays_active`,
 `subsite_activations_not_restored`, …; warning kinds
 `no_load_skips_others`, `missing_dependency`, `network_only_restore`,
 `stale_lock_removed`, `lock_left_in_flight`, ….
@@ -1096,8 +1115,20 @@ uninstall routine runs even behind a guard like BackWPup's (WP-CLI's own
   before the plan; each such step first checks that its URL loads that
   very site and that the plugin is still active there (else `undetermined`
   / `state_drifted`), and is verified by the same read. A site whose URL
-  cannot be passed blocks the item (`undetermined`). A plugin network-active
-  on another network of a multi-network install is not seen.
+  cannot be passed blocks the item (`undetermined`). Right before the
+  removal (uninstall, reset, delete, a reinstall's uninstall) the site
+  list is read again: a site that activated the plugin since the plan
+  stops the item (`state_drifted`: `site 2 of the network activated
+  '<slug>' on its own, so nothing was removed`; a failed read stops it
+  with the read's code), so no subsite keeps a plugin whose files or data
+  are gone. `reset --activate` notes the sites it does not re-activate
+  (`subsite_activations_not_restored`). Known limits: a plugin
+  network-active on another network of a multi-network install is not
+  seen; each read queries every site of the network once (one query per
+  site), and runs before and after each subsite step, so N subsite steps
+  on a network of N sites make about N² queries (slow on large networks);
+  a read over 8 MiB (about 100,000 own activations) fails
+  (`wp_command_failed`).
 - **Ownership before removal** (`uninstall`, `delete`, not `reset`; site
   `ownership` `mirror`/`check`): every entry of the plugin folder must
   have the plugins directory's owner and group. **At plan time** a
@@ -1190,7 +1221,7 @@ PLUGINS group): the zips', then the build's.
   user's `0700` `apvm-deploy-*` directories no run still holds locked,
   links never followed). If
   binding the built packages adds a
-  confirmation reason (`network_restore`), it asks again (no terminal:
+  confirmation reason (`network_restore`, `network_switch`), it asks again (no terminal:
   `confirmation_required`; `-y` applies). The run log records `build:
   project <p> ref '<ref>' variants <v,…|-> version '<v>'|- no-cache
   <yes|no>` (typed text quoted, a `'` inside written `'\''`, as for the
@@ -1264,9 +1295,11 @@ PLUGINS group): the zips', then the build's.
   there again (note `subsite_activations_not_restored`); restoring a
   plugin that was active on this site alone from a network-only package
   re-activates it network-wide: warning `network_only_restore` and the
-  confirmation reason `re-activates a plugin network-wide`. A build's
-  header is known only once built, so that reason can appear after the
-  first question: the changed plan is shown (`The plan changed once its
+  confirmation reason `re-activates a plugin network-wide`; a network-only
+  family member's activation switches the sibling off on the sites that
+  activated it (`network_switch`, as `activate`). A build's header is
+  known only once built, so these reasons can appear after the first
+  question: the changed plan is shown (`The plan changed once its
   packages were ready (…):`) and asked again.
 - Plan actions name what each install brings: `install 1.2.0 → check/repair
   ownership → activate → boot check`, `replace files pro-de 5.7.6 → pro-en

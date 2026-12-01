@@ -1214,7 +1214,8 @@ fn activating_pro_next_to_an_active_free_switches_free_off_first() {
     assert_eq!(
         item(&plan, "backwpup-pro").notes,
         [PlanNote::Switch {
-            sibling: slug("backwpup")
+            sibling: slug("backwpup"),
+            reach: here()
         }]
     );
     let Now::Installed(now) = &item(&plan, "backwpup-pro").now else {
@@ -1236,7 +1237,8 @@ fn keep_siblings_keeps_both_active_with_a_note() {
     assert_eq!(
         item(&plan, "backwpup-pro").notes,
         [PlanNote::SiblingStaysActive {
-            sibling: slug("backwpup")
+            sibling: slug("backwpup"),
+            reach: here()
         }]
     );
 }
@@ -1378,7 +1380,8 @@ fn a_reinstall_or_reset_restores_an_activation_without_switching() {
         item(&plan, "backwpup-pro")
             .notes
             .contains(&PlanNote::SiblingStaysActive {
-                sibling: slug("backwpup")
+                sibling: slug("backwpup"),
+                reach: here()
             })
     );
     let plan = plan_on(reset_req(named(&["backwpup-pro"]), true), input);
@@ -2087,7 +2090,8 @@ fn shared_data_notes_follow_the_steps_left_after_a_cycle() {
         item(&plan, "backwpup-pro").notes,
         [
             PlanNote::SiblingStaysActive {
-                sibling: slug("backwpup")
+                sibling: slug("backwpup"),
+                reach: here()
             },
             PlanNote::SharedDataKept {
                 sibling: slug("backwpup")
@@ -2124,7 +2128,8 @@ fn an_item_blocked_by_a_cycle_keeps_no_action_notes() {
         item(&plan, "backwpup-pro").notes,
         [
             PlanNote::SiblingStaysActive {
-                sibling: slug("backwpup")
+                sibling: slug("backwpup"),
+                reach: here()
             },
             PlanNote::SharedDataKept {
                 sibling: slug("backwpup")
@@ -2142,9 +2147,15 @@ fn blocking_drops_only_the_notes_that_describe_steps() {
         to_version: None,
     };
     let mut notes = vec![
-        PlanNote::Switch { sibling: slug("a") },
+        PlanNote::Switch {
+            sibling: slug("a"),
+            reach: here(),
+        },
         replaced.clone(),
-        PlanNote::SiblingStaysActive { sibling: slug("a") },
+        PlanNote::SiblingStaysActive {
+            sibling: slug("a"),
+            reach: here(),
+        },
         PlanNote::SharedDataKept { sibling: slug("b") },
         PlanNote::SharedDataRemoved { sibling: slug("c") },
         PlanNote::SharedDataUnknown {
@@ -2156,7 +2167,10 @@ fn blocking_drops_only_the_notes_that_describe_steps() {
     assert_eq!(notes, std::slice::from_ref(&replaced));
     let mut draft = new_item(slug("pro"), None, Now::Absent);
     draft.item.notes = vec![
-        PlanNote::SiblingStaysActive { sibling: slug("a") },
+        PlanNote::SiblingStaysActive {
+            sibling: slug("a"),
+            reach: here(),
+        },
         replaced.clone(),
     ];
     draft.block(BlockReason::AlreadyInstalled);
@@ -2184,7 +2198,10 @@ fn shared_data_notes_are_settled_by_the_pass_one_steps() {
         kept("b"),
         kept("c"),
         unknown.clone(),
-        PlanNote::Switch { sibling: slug("a") },
+        PlanNote::Switch {
+            sibling: slug("a"),
+            reach: here(),
+        },
     ])];
     // a, b active; b deactivated in pass 1; c inactive.
     let step = Step::new(
@@ -2207,7 +2224,10 @@ fn shared_data_notes_are_settled_by_the_pass_one_steps() {
             removed("b"),
             removed("c"),
             unknown,
-            PlanNote::Switch { sibling: slug("a") }
+            PlanNote::Switch {
+                sibling: slug("a"),
+                reach: here()
+            }
         ]
     );
 }
@@ -2348,7 +2368,8 @@ fn reset_activate_of_an_inactive_plugin_switches_an_active_sibling() {
         item(&plan, "backwpup-pro").notes,
         [
             PlanNote::Switch {
-                sibling: slug("backwpup")
+                sibling: slug("backwpup"),
+                reach: here()
             },
             PlanNote::SharedDataKept {
                 sibling: slug("backwpup")
@@ -2441,7 +2462,8 @@ fn reset_activate_of_siblings_with_keep_siblings_activates_both() {
         item(&plan, "backwpup-pro")
             .notes
             .contains(&PlanNote::SiblingStaysActive {
-                sibling: slug("backwpup")
+                sibling: slug("backwpup"),
+                reach: here()
             })
     );
 }
@@ -2681,7 +2703,8 @@ fn installing_both_siblings_with_activate_conflicts_under_every_policy() {
         item(&plan, "backwpup-pro")
             .notes
             .contains(&PlanNote::SiblingStaysActive {
-                sibling: slug("backwpup")
+                sibling: slug("backwpup"),
+                reach: here()
             })
     );
 }
@@ -2699,7 +2722,8 @@ fn keep_siblings_activates_next_to_an_already_active_target_without_a_switch() {
     assert_eq!(
         item(&plan, "backwpup-pro").notes,
         [PlanNote::SiblingStaysActive {
-            sibling: slug("backwpup")
+            sibling: slug("backwpup"),
+            reach: here()
         }]
     );
     // The install counterpart: free replaced and kept active, pro
@@ -3122,4 +3146,9 @@ fn only_removals_that_check_owner_and_group_take_the_precheck() {
     must_use.regular = Some(regular_list(&[]));
     let plan = plan_on(uninstall_req(named(&["mu"])), must_use);
     assert!(plan.pending_reads.owners.is_empty());
+}
+
+/// The reach of a sibling active on this site alone (every single site).
+fn here() -> SiblingReach {
+    SiblingReach::of(ActivationScope::Site)
 }
