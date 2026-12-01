@@ -12,7 +12,7 @@
 //! plugin list`, marker checks) as `wp list` does, and checks one row per
 //! site × requested plugin, absent ones included. Exit: 0 every row met,
 //! 1 any row not met, else 3 when any row (or site) could not be checked
-//! ([`Verdict`], plan §5.5). `is-installed` = `status --expect installed`,
+//! ([`Verdict`], plan §5.5); 2 when refused before connecting. `is-installed` = `status --expect installed`,
 //! `is-active` = `status --expect active` (`active-network` with
 //! `--network`); with `--quiet` they print nothing (for `&&` in scripts).
 //! Each run writes a log (`~/.apvm/logs/sites/<time>-<command>.log`).
@@ -143,7 +143,8 @@ pub struct IsActiveArgs {
 /// How `is-installed`/`is-active` answer.
 #[derive(Args, Debug, Clone, Copy)]
 struct AnswerArgs {
-    /// Print nothing: the exit code answers (0 yes, 1 no, 3 cannot tell)
+    /// Print nothing: the exit code answers (0 yes, 1 no, 2 refused, 3
+    /// cannot tell)
     #[arg(long, conflicts_with = "json")]
     quiet: bool,
     /// Print the result as JSON
