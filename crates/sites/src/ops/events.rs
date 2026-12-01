@@ -5,6 +5,7 @@
 //! check, a command whose transport failed included (its exit says how).
 //! [`SiteCommands`] runs them through a [`Session`] and reports each.
 
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::error::{Error, Result};
@@ -317,7 +318,7 @@ impl<'r> SiteCommands<'r> {
         Recorder {
             inner: transport,
             commands: self,
-            label,
+            label: Mutex::new(label),
         }
     }
 
@@ -352,22 +353,40 @@ impl<'r> SiteCommands<'r> {
     }
 }
 
-/// A transport that reports each call it passes on, under one label (the
-/// probe's scripts, the site lock's).
+/// A transport that reports each call it passes on under its current
+/// label (the probe's scripts, the site lock's; staging relabels it before
+/// each kind of call).
 pub(crate) struct Recorder<'a> {
     /// The real transport.
     inner: &'a dyn Transport,
     /// Where the calls are reported.
     commands: &'a SiteCommands<'a>,
-    /// What each call is reported as.
-    label: &'static str,
+    /// What the next calls are reported as.
+    label: Mutex<&'static str>,
+}
+
+impl Recorder<'_> {
+    /// Report the next calls as `label`.
+    ///
+    /// # Arguments
+    ///
+    /// * `label` - What they are reported as
+    pub(crate) fn relabel(&self, label: &'static str) {
+        *self.label.lock().unwrap_or_else(PoisonError::into_inner) = label;
+    }
+
+    /// What the next calls are reported as.
+    fn label(&self) -> &'static str {
+        *self.label.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 impl Transport for Recorder<'_> {
     fn execute<'b>(&'b self, request: &'b Request) -> BoxFuture<'b, Result<Execution>> {
         Box::pin(async move {
+            let label = self.label();
             let execution = self.inner.execute(request).await?;
-            self.commands.executed(self.label, &execution);
+            self.commands.executed(label, &execution);
             Ok(execution)
         })
     }

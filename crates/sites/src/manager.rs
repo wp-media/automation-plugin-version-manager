@@ -15,8 +15,10 @@
 //! - **Apply** (per site in parallel, never retried): a fresh probe (the
 //!   WordPress user is never reused from the plan's), the site lock
 //!   ([`SiteLock`], plan §6.13: waits up to `lock_wait`, else
-//!   `site_locked`), the executor ([`crate::ops::apply`]; an install
-//!   stages its packages first, [`crate::ops::install`]), then the lock's
+//!   `site_locked`), the executor ([`crate::ops::apply`]; the fresh
+//!   probe's `DISALLOW_FILE_MODS` is gated again with the plan's
+//!   `--allow-file-mods`; an install stages its packages first,
+//!   [`crate::ops::install`]), then the lock's
 //!   release, except after an in-flight command: then nothing more is
 //!   sent to the site, the lock is left to expire and the staging
 //!   directory to the 24 h sweep (plan §6.4 Always-run); the site's report
@@ -398,6 +400,7 @@ impl SiteManager {
                         kind: plan.kind(),
                         retries: self.read_retries,
                         lock_wait: self.lock_wait,
+                        allow_file_mods: plan.options().allow_file_mods,
                     },
                 )
             })
@@ -857,6 +860,8 @@ struct Pacing {
     retries: Retries,
     /// How long to wait for a busy lock.
     lock_wait: Duration,
+    /// `--allow-file-mods`, as planned (the fresh probe is gated again).
+    allow_file_mods: bool,
 }
 
 /// Apply one site's plan: probe again, take the site lock, run the
@@ -912,6 +917,7 @@ async fn apply_site(
     let executed = Executor::new(&session, plan, sources, reporter, pacing.retries)
         .with_ownership(site.ownership.value)
         .with_staging(staging)
+        .with_file_mods(pacing.allow_file_mods)
         .with_heartbeat(&lock)
         .execute()
         .await;

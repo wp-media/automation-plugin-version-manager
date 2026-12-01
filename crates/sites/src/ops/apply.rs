@@ -64,14 +64,22 @@
 //! a step like the others (its timeout [`install::install_timeout`]),
 //! verified by the package's main file and version; the staging directory
 //! is removed after the last step, or left to the 24 h sweep after an
-//! in-flight command ([`SiteWarning::Staging`]).
+//! in-flight command ([`SiteWarning::Staging`]). A replace whose site
+//! already had the package's file and version is done with
+//! [`ItemWarning::ReplaceUnconfirmed`] ([`unconfirmed_replace`]).
+//!
+//! **`DISALLOW_FILE_MODS` again** (plan §6.7): before anything is staged
+//! or run, the fresh probe is gated like the plan's: without
+//! `--allow-file-mods` ([`Executor::with_file_mods`]), every item with a
+//! file-changing step is `blocked` (`file_mods_disallowed`,
+//! [`file_mods_blocked`]); the constant may have been set since the plan.
 
 use std::sync::{Mutex, PoisonError};
 
 use crate::error::{Code, Error};
 use crate::inventory::OwnershipPolicy;
 use crate::ops::events::{BOOT_CHECK, SiteCommands, target_label};
-use crate::ops::install::{self, STAGING, Stage, Uploads};
+use crate::ops::install::{self, Stage, Uploads};
 use crate::ops::model::{Action, Cause, Disposition, OwnCheck, Phase, PlanItem, SitePlan, Step};
 use crate::ops::ownership::run::{OwnEnd, OwnRequest, Ownership};
 use crate::ops::ownership::{Allowed, OwnershipReport, entry_of, unfixable_message};
@@ -85,8 +93,8 @@ use crate::ops::verify::{Expect, Observed, expect_after, expect_before};
 use crate::progress::{SiteEvent, SiteReporter};
 use crate::remote::BoxFuture;
 use crate::session::{Read, Session, SitePlugins, SiteTarget, TargetOp};
-use crate::wp::Slug;
 use crate::wp::parse::{self, BootCheck};
+use crate::wp::{InstallMode, Slug};
 
 #[cfg(all(test, unix))]
 mod hermetic;
@@ -373,6 +381,31 @@ fn reached(step: usize, sent: Sent, observed: Observed, confirms: bool) -> Verdi
         in_flight: sent.in_flight(),
         warnings: sent.warnings(),
     })
+}
+
+/// The warning of a replace that reached its state although the site
+/// already showed it before the command ([`ItemWarning::ReplaceUnconfirmed`],
+/// plan §9): the same file and version, so the re-read cannot tell that
+/// anything was replaced. `None` for any other step or state.
+///
+/// # Arguments
+///
+/// * `action` - The step's action
+/// * `found` - What the precondition read showed
+/// * `expect` - The state the step must leave
+pub(crate) fn unconfirmed_replace(
+    action: &Action,
+    found: &Observed,
+    expect: &Expect,
+) -> Option<ItemWarning> {
+    let replace = matches!(
+        action,
+        Action::Install {
+            mode: InstallMode::Replace,
+            ..
+        }
+    );
+    (replace && expect.holds(found)).then_some(ItemWarning::ReplaceUnconfirmed)
 }
 
 /// An `unknown` verdict (`outcome_unknown`), in flight when `sent` was
@@ -673,6 +706,36 @@ pub(crate) fn stop_outcome(started: bool) -> Outcome {
     }
 }
 
+/// The items `DISALLOW_FILE_MODS` blocks at apply time (plan §6.7): every
+/// item with a file-changing step ([`Action::changes_files`]: install,
+/// uninstall, reset, delete) when the fresh probe found the constant and
+/// `--allow-file-mods` was not given. The planner gated on the plan's
+/// probe; the constant may have been set since.
+///
+/// # Arguments
+///
+/// * `plan` - The site's plan
+/// * `disallowed` - The fresh probe found `DISALLOW_FILE_MODS`
+/// * `allowed` - `--allow-file-mods`
+///
+/// # Returns
+///
+/// The items' indices, ascending, each once.
+pub(crate) fn file_mods_blocked(plan: &SitePlan, disallowed: bool, allowed: bool) -> Vec<usize> {
+    if !disallowed || allowed {
+        return Vec::new();
+    }
+    let mut items: Vec<usize> = plan
+        .steps
+        .iter()
+        .filter(|step| step.action.changes_files())
+        .map(|step| step.item)
+        .collect();
+    items.sort_unstable();
+    items.dedup();
+    items
+}
+
 /// An item while its site's plan runs.
 #[derive(Debug, Default)]
 struct ItemRun {
@@ -788,6 +851,8 @@ pub(crate) struct Executor<'a, 't> {
     staging: Option<std::result::Result<StagingSite, SiteError>>,
     /// The packages staged for this run's install steps.
     uploads: Mutex<Uploads>,
+    /// `--allow-file-mods` ([`BatchPlan::options`](crate::ops::plan::BatchPlan::options)).
+    allow_file_mods: bool,
 }
 
 impl<'a, 't> Executor<'a, 't> {
@@ -819,7 +884,22 @@ impl<'a, 't> Executor<'a, 't> {
             policy: OwnershipPolicy::default(),
             staging: None,
             uploads: Mutex::new(Uploads::default()),
+            allow_file_mods: false,
         }
+    }
+
+    /// The same executor, changing plugin files on a site that sets
+    /// `DISALLOW_FILE_MODS` when `allowed` (`--allow-file-mods`, the
+    /// plan's [`PlanOptions`](crate::ops::model::PlanOptions); default
+    /// not).
+    ///
+    /// # Arguments
+    ///
+    /// * `allowed` - Whether file changes are allowed anyway
+    #[must_use = "the builder returns the changed value"]
+    pub(crate) fn with_file_mods(mut self, allowed: bool) -> Self {
+        self.allow_file_mods = allowed;
+        self
     }
 
     /// The same executor, keeping the site lock through `heartbeat`
@@ -874,13 +954,18 @@ impl<'a, 't> Executor<'a, 't> {
     /// its packages first and removes them last (or leaves them after an
     /// in-flight command), whatever the steps did.
     pub(crate) async fn execute(&self) -> Executed {
-        let wanted = install::sources_to_stage(self.plan);
+        let mut items: Vec<ItemRun> = self.plan.items.iter().map(|_| ItemRun::default()).collect();
+        self.block_file_mods(&mut items);
+        let acting = |item: usize| items.get(item).is_some_and(|run| run.ending.is_none());
+        let wanted = install::sources_to_stage(self.plan, acting);
         if wanted.is_empty() {
-            return self.run_steps(Uploads::default()).await;
+            return self.run_steps(items, Uploads::default()).await;
         }
-        let recorder = self.commands.recording(self.session.transport(), STAGING);
+        let recorder = self
+            .commands
+            .recording(self.session.transport(), install::CREATE);
         let stage = Stage {
-            transport: &recorder,
+            recorder: &recorder,
             site: self.staging.clone().unwrap_or_else(|| {
                 Err(SiteError::new(
                     Code::InvalidInput,
@@ -894,7 +979,7 @@ impl<'a, 't> Executor<'a, 't> {
             site_id: &self.plan.site,
         };
         let (mut executed, warnings) =
-            install::with_staging(stage, |uploads| self.run_steps(uploads)).await;
+            install::with_staging(stage, |uploads| self.run_steps(items, uploads)).await;
         self.warn_staging(&mut executed.report, warnings);
         executed
     }
@@ -919,9 +1004,9 @@ impl<'a, 't> Executor<'a, 't> {
     ///
     /// # Arguments
     ///
+    /// * `items` - The items' runs (some already blocked)
     /// * `uploads` - The install packages on the server
-    async fn run_steps(&self, uploads: Uploads) -> Executed {
-        let mut items: Vec<ItemRun> = self.plan.items.iter().map(|_| ItemRun::default()).collect();
+    async fn run_steps(&self, mut items: Vec<ItemRun>, uploads: Uploads) -> Executed {
         self.block_unstaged(&mut items, &uploads);
         *self.uploads.lock().unwrap_or_else(PoisonError::into_inner) = uploads;
         let mut ends: Vec<Option<StepEnd>> = vec![None; self.plan.steps.len()];
@@ -1008,9 +1093,32 @@ impl<'a, 't> Executor<'a, 't> {
         Some(reason)
     }
 
+    /// Items that change plugin files on a site whose fresh probe found
+    /// `DISALLOW_FILE_MODS` without `--allow-file-mods` ([`file_mods_blocked`]):
+    /// `blocked` (`file_mods_disallowed`) before anything is staged or run.
+    ///
+    /// # Arguments
+    ///
+    /// * `items` - The items' runs
+    fn block_file_mods(&self, items: &mut [ItemRun]) {
+        let disallowed = self.session.probe().facts.disallow_file_mods;
+        for index in file_mods_blocked(self.plan, disallowed, self.allow_file_mods) {
+            if let Some(item) = items.get_mut(index) {
+                item.ending = Some(Ending::new(
+                    Outcome::Blocked,
+                    Code::FileModsDisallowed,
+                    "the site sets DISALLOW_FILE_MODS (found when applying), and this item \
+                     changes plugin files"
+                        .into(),
+                ));
+            }
+        }
+    }
+
     /// Items whose package could not be staged: `blocked` with the
     /// staging code before any of their steps runs (a reinstall's
-    /// deactivation and uninstall included).
+    /// deactivation and uninstall included); an item already ended keeps
+    /// its ending.
     ///
     /// # Arguments
     ///
@@ -1027,6 +1135,9 @@ impl<'a, 't> Executor<'a, 't> {
                     Action::Install { source, .. } => Some(source),
                     _ => None,
                 });
+            if item.ending.is_some() {
+                continue;
+            }
             if let Some(why) = uploads.unstaged_of(sources) {
                 let ending = Ending::new(Outcome::Blocked, why.code, why.message.clone());
                 item.ending = Some(ending);
@@ -1171,7 +1282,7 @@ impl<'a, 't> Executor<'a, 't> {
                 own_verdict(place, end, allowed, ownership)
             }
             action => match self
-                .mutate(index, step, action, snapshot, files_changed)
+                .mutate(index, step, (action, &observed), snapshot, files_changed)
                 .await
             {
                 Ok(done) => (done, true),
@@ -1219,7 +1330,8 @@ impl<'a, 't> Executor<'a, 't> {
     ///
     /// * `index` - The step's index
     /// * `step` - The step
-    /// * `action` - Its action (a lifecycle command)
+    /// * `act` - Its action (a lifecycle command or an install), and what
+    ///   the precondition read found
     /// * `snapshot` - The last read; replaced by the verifying read
     /// * `files_changed` - Set when a file-changing command is sent
     ///
@@ -1230,10 +1342,11 @@ impl<'a, 't> Executor<'a, 't> {
         &self,
         index: usize,
         step: &Step,
-        action: &Action,
+        act: (&Action, &Observed),
         snapshot: &mut Option<Snapshot>,
         files_changed: &mut bool,
     ) -> std::result::Result<Verdict, (Code, String)> {
+        let (action, found) = act;
         let Some(expect) = expect_after(step.verify, self.package(action)) else {
             return Err((Code::InvalidInput, "this step cannot be run".into()));
         };
@@ -1265,7 +1378,12 @@ impl<'a, 't> Executor<'a, 't> {
         self.beat().await;
         let reread = self.observe(snapshot, slug).await;
         let before = expect_before(action, step.verify);
-        Ok(decide(index, sent, reread, &before, &expect))
+        let mut verdict = decide(index, sent, reread, &before, &expect);
+        if let Verdict::Done(done) = &mut verdict {
+            done.warnings
+                .extend(unconfirmed_replace(action, found, &expect));
+        }
+        Ok(verdict)
     }
 
     /// Send `action`'s command: an install of its staged package, or a
