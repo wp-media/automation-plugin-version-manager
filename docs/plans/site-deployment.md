@@ -1337,7 +1337,8 @@ impl Apvm {
     pub fn declared_packages(&self, project: &str, variants: &[String]) -> Result<Vec<PackageSource>>;
     pub async fn build_package(&self, req: BuildPackageRequest, r: &dyn ProgressReporter) -> Result<BuiltPackages>;
     pub async fn install_build(&self, sites: &SiteManager, req: InstallBuildRequest,
-                               b: &dyn ProgressReporter, s: &dyn SiteReporter) -> Result<Report>;
+                               b: &dyn ProgressReporter, s: &dyn SiteReporter) -> Result<InstallBuildOutcome>;
+    // InstallBuildOutcome { report: Report, build: Option<BuildOutput> }: build None when no site runs a step
 }
 ```
 
@@ -1903,10 +1904,17 @@ Tracks: **lib** = `apvm-sites`/core, **cli**, **napi**.
 - **Tests:** hermetic installs (fresh, each `ifInstalled` policy, `activate`), `dryRun` plan, report codes, invalid zip → `InvalidArg`.
 - **Depends:** P8.2, P5.4 · **Parallel:** P8.3, P8.5
 
-#### P8.5 — core: `build_package`, `install_build` ✅ (implemented 2026-11-30)
+#### P8.5 — core: `build_package`, `install_build` ✅ (implemented 2026-11-30, audited 2026-12-01)
 - **Goal:** build → package → install as a reusable core API.
-- **Result:** `crates/core/src/deploy.rs` (re-exported): `Apvm::declared_packages` (variant rules from the builders' hints: several variants need explicit ones, unknown/repeated refused, same-slug pairs `variant_conflict`, a single-variant project maps through its only variant, rev 10), `Apvm::build_package` (one build into a private `0700` temp dir; each declared variant's artifact (a variant-less one maps to the sole variant) inspected with `staging::inspect`, its slug checked; returns `BuiltPackages`, which holds the dir: keep it until the apply), `BuiltPackages::bind`, `Apvm::install_build` (plan → build → bind → apply, no prompts; a plan reaching no site builds nothing; any other builds even if all items skip, so front ends wanting to avoid that plan first stepwise). Re-confirm after bind: `ConfirmedReasons::of(&plan)` before `bind`, `.added(&bound)` → `BindConfirmation` (only `NetworkRestore`: bind changes no other step); `install_build` refuses new reasons with `confirmation_required` unless `InstallBuildRequest::allow_bind_confirmations`. `Error::Deploy(DeployError)` with `code()` (`invalid_input`, `variant_conflict`, `package_invalid`, `confirmation_required`) and `is_input()`. napi: `core_error_status` maps `Sites` `invalid_input` (not invalid hints) and the variant rules to `InvalidArg`; `core_error_code`/`core_js_error` give the library's PascalCase codes (`PackageInvalid`, `ConfirmationRequired`, …), used by `apvm.sites()`.
-- **Deviation:** `install_build` is tested over a private `Engine` seam (plan/apply; `SiteManager` the real one) whose fake plans with the pure planner, plus an injected `BuiltPackages`: `SiteManager`'s transport seam and `FakeSite` are crate-private to apvm-sites. The real `SiteManager` path is tested up to its pre-contact refusal; the apply itself by P8.2's manager tests and P8.6/P8.7 E2E.
+- **Result:** `crates/core/src/deploy.rs` (re-exported):
+  - `Apvm::declared_packages`: variant rules from the builders' hints (several variants need explicit ones; unknown/repeated refused; same-slug pairs `variant_conflict`; a single-variant project maps through its only variant, rev 10).
+  - `Apvm::build_package`: one cache-aware build into a private `0700` temp dir, then `package_build` (each declared variant's artifact inspected, slug checked) → `BuiltPackages` (holds the dir: keep it until the apply; `bind`, `into_output`).
+  - `Apvm::install_build` → `InstallBuildOutcome { report, build: Option<BuildOutput> }`: plan → build → bind → apply, no prompts; when no site runs a step (all skipped/blocked, none reached) it builds nothing and returns `Report::of_plan` (new in apvm-sites: what `apply` reports for step-less sites).
+  - Re-confirm after bind: `bind_gated` (bind, then refuse reasons binding added unless `allow_bind_confirmations`); `ConfirmedReasons::of`/`added` → `BindConfirmation::NetworkRestore` for front ends.
+  - `Error::Deploy(DeployError)`, `code()`: `invalid_input`, `variant_conflict`, `package_invalid`, `confirmation_required`.
+  - napi: `core_error_status`/`core_error_code`/`core_js_error`: `invalid_input` → `InvalidArg` (not invalid hints); other codes PascalCase (`VariantConflict` from either crate, `PackageInvalid`, `ConfirmationRequired`).
+  - apvm-sites `test-support` feature: `test_support::{FakeSite, manager, Transports}` and `SiteManager::with_transports` (the crate's own fake site; public only with the feature); core's dev-dependency enables it.
+- **Tests:** variant rules, pairing, slug checks, `package_build` of free + pro-en; the bind gate (hand-built reasons); the flow over a fake engine (pure planner) and over the real `SiteManager` with fake sites (fresh install; reinstall after P7.3's owner pre-check); nothing built for step-less plans; zips kept until the apply. A real build needs the network (ref resolution): P8.6's gated E2E.
 - **For P8.6/P8.7:** stepwise = `declared_packages` → `SiteManager::plan` → confirm → `build_package` → `ConfirmedReasons::of` + `BuiltPackages::bind` → `added` non-empty: ask again / `confirmation_required` → `apply`. napi rejects with `core_js_error`.
 - **Depends:** P8.2, P1.4 · **Parallel:** P8.3, P8.4, P7.x
 
@@ -1924,7 +1932,7 @@ Tracks: **lib** = `apvm-sites`/core, **cli**, **napi**.
 - **Goal:** build + install from Node.
 - **Changes:** `apvm.rs`, types, tests, README.
 - **Re-confirm after bind:** as P8.6: a confirmation reason added by `bind` (e.g. `network_restore`) refuses with `confirmation_required` unless the call allowed it (`-y` equivalent).
-- **Tests:** option validation (`variants` rules → `InvalidArg`); `dryRun` returns the plan without building; gated `APVM_E2E_BUILD` install. A bind that adds `network_restore` → `confirmation_required` unless allowed.
+- **Tests:** option validation (`variants` rules → `InvalidArg`, but two variants of one slug → `VariantConflict`, as §4.5/§6.9 and the CLI); `dryRun` returns the plan without building; gated `APVM_E2E_BUILD` install. A bind that adds `network_restore` → `confirmation_required` unless allowed.
 - **Depends:** P8.4, P8.5 · **Parallel:** P8.6, P9.x
 
 ### P9 — WP-CLI passthrough
@@ -1958,7 +1966,7 @@ Tracks: **lib** = `apvm-sites`/core, **cli**, **napi**.
 #### P10.2 — Enable multisite mutations (lib + cli + napi tests)
 - **Goal:** remove `multisite_unsupported`.
 - **Changes:** plan guard removal; docs; `SKILL.md`; NAPI tests.
-- **Re-confirm after bind:** a confirmation shown before `bind` must be asked again if `bind` adds a new confirmation reason (e.g. `network_restore`, which builds on a multisite can add, P10.1): the CLI and napi ask again as P8.6/P8.7 say; verify it once mutations are open.
+- **Re-confirm after bind:** a confirmation shown before `bind` must be asked again if `bind` adds a new confirmation reason (e.g. `network_restore`, which builds on a multisite can add, P10.1): the CLI and napi ask again as P8.6/P8.7 say; verify it once mutations are open. Obligation from P8.5's audit: add core's end-to-end test of `install_build` over the real `SiteManager` (apvm-sites `test-support`) where a network-only build bound on a multisite adds `network_restore`: refused with `confirmation_required`, applied with `allow_bind_confirmations` (today `bind_gated` is tested with hand-built reasons only, as the gate keeps the planner from making such a plan).
 - **Tests:** E2E on `multi`: `network-only` auto network-activates; a plugin active only on subsite 2 is deactivated there before uninstall, and its cleanup is verified. A reinstall from a network-only build of a site-active plugin asks again after bind (no TTY: `confirmation_required`, `-y` applies).
 - **Depends:** P10.1, P7.3, P8.3, P7.5 · **Parallel:** P8.6, P8.7, P9.x
 

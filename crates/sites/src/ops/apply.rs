@@ -109,7 +109,10 @@ use crate::wp::{ActivationScope, DeactivateMode, InstallMode, Slug};
 
 #[cfg(all(test, unix))]
 mod hermetic;
-#[cfg(test)]
+// Built for the `test-support` façade too (`crate::test_support`), where
+// only the fake site is used.
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
 pub(crate) mod tests;
 
 /// How a step ended, for the guards of later steps.
@@ -1028,7 +1031,8 @@ impl<'a, 't> Executor<'a, 't> {
 
     /// Run every step and report each item (tests: the manager uses
     /// [`Executor::execute`]).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn run(&self) -> SiteReport {
         self.execute().await.report
     }
