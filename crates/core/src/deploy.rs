@@ -3,7 +3,7 @@
 //! | Step | API |
 //! |---|---|
 //! | What a build installs | [`Apvm::declared_packages`]: one build source per variant, with the slug its builder declares; the variant rules (§6.9) |
-//! | Build | [`Apvm::build_package`]: one build into a private temporary directory; each zip inspected, its slug checked against the declaration |
+//! | Build | [`Apvm::build_package`]: one build into a private temporary directory (locked while held; abandoned ones of earlier runs swept first); each zip inspected, its slug checked against the declaration |
 //! | Bind | [`BuiltPackages::bind`] |
 //! | Re-confirm after bind | [`ConfirmedReasons::added`]: what `bind` asks that the confirmed plan did not ([`BindConfirmation`]) |
 //! | All of it, no prompts | [`Apvm::install_build`]: plan → build → bind → apply |
@@ -15,10 +15,10 @@
 //!   → ConfirmedReasons::added non-empty? → confirm again → SiteManager::apply
 //! ```
 //!
-//! When no site of the plan runs a step (all skipped or blocked, none
-//! reached), it skips the build and the confirmations: the report is
-//! [`Report::of_plan`], with the events of a run over no site, as
-//! [`Apvm::install_build`] does.
+//! When no site of the plan runs a step ([`runs_steps`]: all skipped or
+//! blocked, none reached), it skips the build and the confirmations: the
+//! report is [`unapplied`] ([`Report::of_plan`], with the events of a run
+//! over no site), as [`Apvm::install_build`] does.
 //!
 //! Sites logic (planning, binding, applying) stays in `apvm-sites`; this
 //! module only turns builder declarations and build artifacts into its
@@ -38,14 +38,16 @@ use apvm_sites::wp::Slug;
 use apvm_sites::{
     PluginHints, PluginPackage, ProjectHints, SiteEvent, SiteManager, SiteReporter, Targets,
 };
-use tempfile::TempDir;
 
+use self::private_dir::PrivateDir;
 use crate::Apvm;
 use crate::build::ProducedArtifact;
 use crate::build::progress::ProgressReporter;
 use crate::commands::{BuildOutput, BuildRequest};
 use crate::error::{Error, Result};
+use crate::projects::ProjectRegistry;
 
+mod private_dir;
 #[cfg(test)]
 mod tests;
 
@@ -507,8 +509,8 @@ pub struct BuiltPackages {
     packages: Vec<PluginPackage>,
     /// The build's output (artifacts, resolved reference, commit).
     output: BuildOutput,
-    /// Holds the zips.
-    dir: TempDir,
+    /// Holds the zips (locked while held).
+    dir: PrivateDir,
 }
 
 impl BuiltPackages {
@@ -895,32 +897,38 @@ async fn packages_of(
     Ok(packages)
 }
 
-/// A new private temporary directory for one build's zips (plan §6.7:
-/// build once into a private temp dir): mode `0700` on Unix, where
-/// tempfile's default is `0777` minus the umask (verified: `0755`); on
-/// Windows the per-user temporary directory already is.
+/// A new private, locked temporary directory for one build's zips, in
+/// the system's temporary directory ([`private_dir::create_in`]: abandoned
+/// ones beside it swept first). Blocking.
 ///
 /// # Errors
 ///
-/// [`Error::Io`] when it cannot be created.
-fn private_dir() -> Result<TempDir> {
-    let mut builder = tempfile::Builder::new();
-    builder.prefix("apvm-deploy-");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        builder.permissions(std::fs::Permissions::from_mode(0o700));
-    }
-    Ok(builder.tempdir()?)
+/// [`Error::Io`] when it cannot be created or locked.
+fn private_dir() -> Result<PrivateDir> {
+    private_dir::create_in(&std::env::temp_dir())
+}
+
+/// [`private_dir`] on tokio's blocking pool: the sweep lists the
+/// temporary directory and may remove trees, which must not stall the
+/// async thread (the CLI runs on a current-thread runtime).
+///
+/// # Errors
+///
+/// [`private_dir`]'s; [`Error::Io`] when the blocking task fails.
+async fn private_dir_off_thread() -> Result<PrivateDir> {
+    tokio::task::spawn_blocking(private_dir)
+        .await
+        .map_err(|error| Error::Io(std::io::Error::other(format!("private directory: {error}"))))?
 }
 
 /// Whether any site of `plan` runs a step (otherwise an apply only reports
-/// the plan: [`Report::of_plan`]).
+/// the plan: [`Report::of_plan`], see [`unapplied`]). A front end running
+/// the steps itself skips the build and the confirmations when not.
 ///
 /// # Arguments
 ///
 /// * `plan` - The plan
-fn runs_steps<S>(plan: &BatchPlan<S>) -> bool {
+pub fn runs_steps<S>(plan: &BatchPlan<S>) -> bool {
     plan.sites().iter().any(|site| !site.steps.is_empty())
 }
 
@@ -932,7 +940,7 @@ fn runs_steps<S>(plan: &BatchPlan<S>) -> bool {
 ///
 /// * `plan` - The plan (see [`runs_steps`])
 /// * `reporter` - Receives the events
-fn unapplied<S>(plan: &BatchPlan<S>, reporter: &dyn SiteReporter) -> Report {
+pub fn unapplied<S>(plan: &BatchPlan<S>, reporter: &dyn SiteReporter) -> Report {
     reporter.report(&SiteEvent::RunStarted { sites: Vec::new() });
     reporter.report(&SiteEvent::RunFinished { done: 0, failed: 0 });
     Report::of_plan(plan)
@@ -970,7 +978,7 @@ async fn package_build(
     selection: &Selection,
     hints: &PluginHints,
     output: BuildOutput,
-    dir: TempDir,
+    dir: PrivateDir,
 ) -> Result<BuiltPackages> {
     let packages = packages_of(
         &selection.sources,
@@ -1130,8 +1138,7 @@ impl Apvm {
         project: &str,
         variants: &[String],
     ) -> Result<Vec<PackageSource>> {
-        let hints = self.plugin_hints()?;
-        Ok(self.selection(project, variants, &hints)?.sources)
+        self.registry.declared_packages(project, variants)
     }
 
     /// [`Self::declared_packages`], with what the build needs.
@@ -1151,11 +1158,57 @@ impl Apvm {
         variants: &[String],
         hints: &PluginHints,
     ) -> Result<Selection> {
-        self.registry.get(project)?;
-        let declared = hints.project(project).map(declarations).unwrap_or_default();
-        select(project, &declared, variants)
+        selection_in(&self.registry, project, variants, hints)
     }
+}
 
+impl ProjectRegistry {
+    /// [`Apvm::declared_packages`] over this registry, without an instance
+    /// (no config, cache or GitHub client): a caller can check the variant
+    /// rules before it pays for one.
+    ///
+    /// # Arguments
+    ///
+    /// * `project` - The apvm project
+    /// * `variants` - The variants given
+    ///
+    /// # Errors
+    ///
+    /// As [`Apvm::declared_packages`].
+    pub fn declared_packages(
+        &self,
+        project: &str,
+        variants: &[String],
+    ) -> Result<Vec<PackageSource>> {
+        let hints = self.plugin_hints()?;
+        Ok(selection_in(self, project, variants, &hints)?.sources)
+    }
+}
+
+/// The [`Selection`] of `project`'s `variants` in `registry`.
+///
+/// # Arguments
+///
+/// * `registry` - The registered projects
+/// * `project` - The apvm project
+/// * `variants` - The variants given
+/// * `hints` - `registry`'s plugin hints
+///
+/// # Errors
+///
+/// As [`Apvm::declared_packages`].
+fn selection_in(
+    registry: &ProjectRegistry,
+    project: &str,
+    variants: &[String],
+    hints: &PluginHints,
+) -> Result<Selection> {
+    registry.get(project)?;
+    let declared = hints.project(project).map(declarations).unwrap_or_default();
+    select(project, &declared, variants)
+}
+
+impl Apvm {
     /// Build `request` once into a private temporary directory (cache
     /// aware, as [`Apvm::build`]) and inspect each declared package (plan
     /// §4.4 Binding): its slug must be the declared one.
@@ -1207,7 +1260,7 @@ impl Apvm {
         hints: &PluginHints,
         reporter: &dyn ProgressReporter,
     ) -> Result<BuiltPackages> {
-        let dir = private_dir()?;
+        let dir = private_dir_off_thread().await?;
         let output = self
             .build(build_request(request, selection, dir.path()), reporter)
             .await?;

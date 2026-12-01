@@ -284,8 +284,16 @@ re-exported from the crate root.
 `Apvm::declared_packages(project, variants)` gives the `apvm_sites`
 build sources an install plans with (variant rules: a project with several
 variants needs explicit ones; two of one slug are `variant_conflict`; a
-single-variant project maps through its only variant).
-`Apvm::build_package` builds once into a private temporary directory and
+single-variant project maps through its only variant);
+`ProjectRegistry::declared_packages` gives the same without an instance
+(no config, token or cache). A missing PR (GitHub 404), tag, branch or
+commit is `Error::RefNotFound` (shown as `Git error: …`); a bare name is
+only when every lookup confirmed it absent (a failed PR fetch or commit
+check is returned as `Error::Git`, as is a tag keyword with too few tags).
+`Apvm::build_package` builds once into a private temporary directory
+(locked while held; first sweeping this user's `0700` `apvm-deploy-*`
+dirs untouched for a day whose lock is free, which an interrupted run
+left; Unix, links never followed, off the async thread) and
 inspects each zip (slug must match the declaration); keep the returned
 `BuiltPackages` until the plan it is bound to (`BuiltPackages::bind`) is
 applied. `Apvm::install_build(&SiteManager, …)` runs plan → build → bind →
@@ -294,7 +302,9 @@ when no site would run a step it builds nothing (`build: None`, the plan's
 report). A confirmation reason binding adds (a network-wide restore,
 `ConfirmedReasons::added`) stops it with `confirmation_required` unless
 `allow_bind_confirmations`. Front ends that confirm run the steps
-themselves. Errors: `Error::Deploy(DeployError)`, with `code()`. Tests run
+themselves (the CLI's `wp install <PLUGIN> <GIT_REF>`), skipping the build
+when `deploy::runs_steps(&plan)` is false and reporting
+`deploy::unapplied(&plan, reporter)` instead. Errors: `Error::Deploy(DeployError)`, with `code()`. Tests run
 the real `SiteManager` over apvm-sites' fake site (its `test-support`
 feature, a dev-dependency only).
 
