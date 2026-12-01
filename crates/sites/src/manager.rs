@@ -2,7 +2,8 @@
 //! sites of an inventory (plan §4.4, §8.1): preflight and planning
 //! ([`SiteManager::plan`]), then applying a bound plan
 //! ([`SiteManager::apply`]); status queries ([`SiteManager::status`],
-//! read-only).
+//! read-only); the probe and the plugin list ([`SiteManager::probe`],
+//! [`SiteManager::list`], read-only, in [`reads`]).
 //!
 //! - **Preflight** (per site, at most `jobs` at once, reads retried on
 //!   connection failures): connect, probe ([`Session::open`]), read the
@@ -57,6 +58,10 @@ use crate::remote::{LockHolder, SshOptions, SshTransport, Transport};
 use crate::session::{Read, Session, SitePlugins, TargetOp};
 use crate::wp::Slug;
 use crate::wp::parse;
+
+mod reads;
+
+pub use reads::{ListReport, ProbeReport, SiteResult, SitesReport};
 
 /// The most planning passes: P6.1's reads only grow, so 3 suffice; one
 /// more is a safety margin, never expected.
@@ -278,7 +283,8 @@ impl SiteManager {
     /// # Errors
     ///
     /// Bad targets ([`Inventory::resolve_targets`]) or a request no site
-    /// can satisfy ([`plan`](crate::ops::plan::plan)).
+    /// can satisfy ([`plan`](crate::ops::plan::plan)); both before any site
+    /// is contacted.
     pub async fn plan(
         &self,
         request: OperationRequest,
@@ -287,6 +293,15 @@ impl SiteManager {
         reporter: &dyn SiteReporter,
     ) -> Result<BatchPlan<Unbound>> {
         let resolved = self.inventory.resolve_targets(targets)?;
+        // The planner refuses such a request (no slug, an unknown project,
+        // a bad source) whatever the sites hold: ask it with none first.
+        plan_gated(
+            request.clone(),
+            options,
+            &self.hints,
+            &[],
+            self.multisite_mutations,
+        )?;
         let transports = self.transports_for(&resolved.sites);
         let runner = Runner::new(self.jobs).with_retries(self.read_retries);
         let runs = runner

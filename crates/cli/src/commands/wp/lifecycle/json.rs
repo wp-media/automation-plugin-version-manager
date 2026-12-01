@@ -462,7 +462,7 @@ fn item_plan_json<'a>(site: &'a SitePlan, index: usize, item: &'a PlanItem) -> I
         notes: item
             .notes
             .iter()
-            .map(|n| note_json(words::note(n)))
+            .map(|n| note_json(words::note(n, &item.slug)))
             .collect(),
     }
 }
@@ -605,7 +605,7 @@ fn item_result_json<'a>(
         notes: plan
             .notes(site, &item.slug)
             .iter()
-            .map(|n| note_json(words::note(n)))
+            .map(|n| note_json(words::note(n, &item.slug)))
             .collect(),
         warnings: item
             .warnings

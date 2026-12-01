@@ -7,8 +7,10 @@ use std::time::Duration;
 
 use apvm_sites::ops::list::{ListedPlugin, ListedVariant};
 use apvm_sites::ops::model::Undetermined;
-use apvm_sites::ops::status::{Mismatch, StatusWarning, Unknown, Unselectable};
-use apvm_sites::wp::PluginStatus;
+use apvm_sites::ops::status::{
+    Mismatch, StatusRow, StatusWarning, Unknown, Unselectable, Unselected,
+};
+use apvm_sites::wp::{PluginStatus, Slug};
 use clap::{Parser, Subcommand};
 
 use super::*;

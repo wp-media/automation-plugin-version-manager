@@ -260,8 +260,11 @@ call's output ends, so its EOF means the channel closed; the other sleeps
 until the deadline (the call's timeout + 5 s, set by `Request::script`;
 it matters only when the connection died silently). Either one sends
 `SIGTERM` to the session's process group (sudo relays it to its command),
-then `SIGKILL` 5 s later. The epilogue stops both (each `SIGKILL`s its
-own `cat`/`sleep`), so a finished call leaves nothing. A watcher fires only when its `cat` or `sleep` ended with
+then `SIGKILL` 5 s later. Each watcher hands its `cat`/`sleep` pid to the
+script (a command substitution), and the epilogue `SIGKILL`s both
+children, so the watchers exit unfired and a finished call leaves
+nothing (no signal to a watcher, whose trap could lose the race with
+`wait`). A watcher fires only when its `cat` or `sleep` ended with
 status 0, so a `PATH` without them runs the script unguarded. Uploads
 carry no guard: their `tee` ends at the closed channel's EOF (a silently
 dead connection blocks it until sshd or TCP gives up).
@@ -872,8 +875,9 @@ cargo test -p apvm-sites
   descendant checks are skipped. Timeout tests check only what marker
   files prove happened, so they hold under CPU load. The guard, through
   every POSIX shell found: a finished script leaves its process group
-  empty (a builtin-only one too, 30 runs; a stopped watcher kills a child
-  that ignores `SIGTERM`); closing stdin, or the deadline with stdin open, ends a command
+  empty (a builtin-only one too, 30 runs; the stop kills a child that
+  ignores `SIGTERM`, one whose watcher has not reached `wait` yet, and one
+  whose sibling's pid is empty; a hung script fails after 30 s); closing stdin, or the deadline with stdin open, ends a command
   that never finishes and then the whole group;
 - the SSH transport: the generated file for Unix and Windows paths, every
   setting at every level of the inventory in the argv (and nothing a jump

@@ -22,6 +22,12 @@
 //!   process's edit (`InventoryChanged`), and `SiteInventory.update(fn)`
 //!   edits the file in one locked step. Errors carry an `err.code`
 //!   (`InvalidArg`, `InventoryChanged`, `InventoryLocked`, …).
+//! - **Site manager**: `SiteManager` (from `SiteManager.create()` or
+//!   `apvm.sites()`) probes the inventory's sites over SSH, lists their
+//!   plugins with variants, and queries or asserts plugin states, as the
+//!   CLI's `apvm site test` and `apvm wp list|status|is-*`. Promises resolve
+//!   with per-site reports; they reject with `InvalidArg`, or `Undetermined`
+//!   when `isInstalled()` / `isActive()` cannot tell.
 //!
 //! # Supported Projects
 //!
@@ -71,8 +77,12 @@ mod error;
 mod intrinsics;
 mod progress;
 mod single_copy;
+mod sites;
 mod sites_input;
 mod sites_inventory;
+mod sites_progress;
+mod sites_query;
+mod sites_report;
 mod sites_types;
 mod teardown;
 mod types;
