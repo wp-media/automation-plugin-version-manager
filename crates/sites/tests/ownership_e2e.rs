@@ -5,7 +5,8 @@
 //! [`SiteManager`] plan and apply of `apvm wp ownership [--fix]` and of
 //! an uninstall:
 //!
-//! - no policy, with or without `--fix`, runs a root `chown` (sudo's log),
+//! - no policy, with or without `--fix`, runs anything as root but `stat`
+//!   (every test reads sudo's log, which must grow, one line per entry),
 //!   even with a foreign tree holding links to the root-owned sentinel and
 //!   a root-owned file; nothing changes there;
 //! - `mirror-root` acts as `mirror` on `single` and on `ftpsite` (which
@@ -113,13 +114,26 @@ impl Harness {
         self.root(&format!("stat -c '%U:%G %a' -- '{path}'"))
     }
 
-    /// The root `chown`s sudo has logged so far (its log lines).
-    fn root_chowns(&self) -> Vec<String> {
+    /// sudo's log lines so far (one per entry: `loglinelen=0`).
+    fn sudo_log(&self) -> Vec<String> {
         let log = self.root("cat /var/log/apvm-e2e-sudo.log 2>/dev/null || true");
-        log.lines()
-            .filter(|line| line.contains("USER=root") && line.contains("chown"))
-            .map(str::to_string)
-            .collect()
+        log.lines().map(str::to_string).collect()
+    }
+
+    /// The log lines since `before` (its length then): there must be some
+    /// (the test ran through sudo), and every one that ran as root must be
+    /// `/usr/bin/stat` (the only root command apvm has).
+    ///
+    /// # Arguments
+    ///
+    /// * `before` - `sudo_log().len()` when the test started
+    fn assert_root_ran_only_stat(&self, before: usize) {
+        let log = self.sudo_log();
+        let new = log.get(before..).unwrap_or_default();
+        assert!(!new.is_empty(), "sudo's log did not grow: is it written?");
+        for line in new.iter().filter(|line| line.contains("USER=root")) {
+            assert!(line.contains("COMMAND=/usr/bin/stat "), "root ran: {line}");
+        }
     }
 }
 
@@ -270,18 +284,18 @@ async fn ownership(
     apply(harness, id, policy, request).await
 }
 
-/// The administrator commands of a foreign tree at `tree` owned by
-/// `www-data` (33:33): the multi-linked files' review, then the `chown`.
+/// The administrator's gated `chown` of a foreign tree at `tree`: it runs
+/// only when no multi-linked file is found.
 ///
 /// # Arguments
 ///
 /// * `tree` - The plugin's folder
 /// * `owner` - The expected `+uid:+gid`
-fn admin_commands(tree: &str, owner: &str) -> [String; 2] {
-    [
-        format!("find '{tree}' ! -type d -links +1 -print"),
-        format!("chown -R -P -h -- {owner} '{tree}'"),
-    ]
+fn gated_chown(tree: &str, owner: &str) -> String {
+    format!(
+        "l=$(find '{tree}' ! -type d -links +1 -print) && test -z \"$l\" && \
+         chown -R -P -h -- {owner} '{tree}'"
+    )
 }
 
 #[tokio::test]
@@ -301,7 +315,7 @@ async fn no_policy_runs_a_root_chown_even_with_root_owned_entries_and_links() {
          {SLUG}/dirlink && chown -R -h ftpuser:ftpuser {SLUG} && touch {SLUG}/sub/root-owned",
         make_plugin(SLUG)
     ));
-    let before = harness.root_chowns();
+    let before = harness.sudo_log().len();
     for policy in OwnershipPolicy::ALL {
         for fix in [true, false] {
             let item = ownership(&harness, "single", policy, SLUG, fix).await;
@@ -317,10 +331,10 @@ async fn no_policy_runs_a_root_chown_even_with_root_owned_entries_and_links() {
             let owned = item.ownership.as_ref().unwrap();
             assert!(owned.repairs.is_empty(), "{policy} {fix}: {owned:?}");
             assert_eq!(owned.findings.owner.count, 7, "{owned:?}");
-            assert_eq!(owned.commands, admin_commands(&tree, "+33:+33"));
+            assert_eq!(owned.commands, [gated_chown(&tree, "+33:+33")]);
         }
     }
-    assert_eq!(harness.root_chowns(), before, "no root chown ran");
+    harness.assert_root_ran_only_stat(before);
     for entry in ["", "/sub", "/sub/data.txt", "/link", "/dirlink"] {
         let path = format!("{tree}{entry}");
         assert!(
@@ -353,7 +367,7 @@ async fn mirror_root_acts_as_mirror_on_a_site_the_login_user_cannot_reach() {
         "cd '{dir}' && {} && chown -R www-data:www-data {SLUG} && chmod -R g-s {SLUG}",
         make_plugin(SLUG)
     ));
-    let before = harness.root_chowns();
+    let before = harness.sudo_log().len();
     let item = ownership(&harness, "ftpsite", OwnershipPolicy::MirrorRoot, SLUG, true).await;
     assert_eq!(
         (item.outcome, item.code),
@@ -364,12 +378,10 @@ async fn mirror_root_acts_as_mirror_on_a_site_the_login_user_cannot_reach() {
     assert!(owned.repairs.is_empty(), "{owned:?}");
     let ftpuser = harness.root("echo +$(id -u ftpuser):+$(getent group www-data | cut -d: -f3)");
     // The reviewed chown, then the group bits the tree lacks.
-    let [links, chown] = admin_commands(&tree, &ftpuser);
     assert_eq!(
         owned.commands,
         [
-            links,
-            chown,
+            gated_chown(&tree, &ftpuser),
             format!("find '{tree}' -type d -exec chmod g+rwxs {{}} +"),
             format!("find '{tree}' -type f -exec chmod g+rw {{}} +"),
         ]
@@ -383,7 +395,7 @@ async fn mirror_root_acts_as_mirror_on_a_site_the_login_user_cannot_reach() {
         message.contains("'mirror-root' is deprecated and acts as 'mirror'"),
         "{message}"
     );
-    assert_eq!(harness.root_chowns(), before, "no root chown ran");
+    harness.assert_root_ran_only_stat(before);
     assert!(harness.owner(&tree).starts_with("www-data:www-data 755"));
 }
 
@@ -403,7 +415,7 @@ async fn before_a_removal_a_foreign_tree_blocks_the_uninstall() {
         "cd '{dir}' && {} && chown -R ftpuser:ftpuser {SLUG}",
         make_plugin(SLUG)
     ));
-    let before = harness.root_chowns();
+    let before = harness.sudo_log().len();
     let request = OperationRequest::Uninstall {
         plugins: PluginSelection::Slugs(vec![Slug::new(SLUG).unwrap()]),
     };
@@ -413,7 +425,7 @@ async fn before_a_removal_a_foreign_tree_blocks_the_uninstall() {
         (Outcome::Blocked, Some(Code::OwnershipUnfixable)),
         "{item:?}"
     );
-    assert_eq!(harness.root_chowns(), before, "no root chown ran");
+    harness.assert_root_ran_only_stat(before);
     assert!(harness.owner(&tree).starts_with("ftpuser:ftpuser "));
     assert!(
         harness
@@ -443,7 +455,7 @@ async fn an_ftpuser_tree_made_with_umask_0022_is_repaired_without_root() {
         make_plugin(SLUG)
     ));
     assert!(harness.owner(&tree).starts_with("ftpuser:ftpuser 755"));
-    let chowns = harness.root_chowns();
+    let before = harness.sudo_log().len();
     let item = ownership(&harness, "ftpsite", OwnershipPolicy::Mirror, SLUG, true).await;
     assert_eq!((item.outcome, item.code), (Outcome::Done, None), "{item:?}");
     let owned = item.ownership.as_ref().unwrap();
@@ -459,7 +471,7 @@ async fn an_ftpuser_tree_made_with_umask_0022_is_repaired_without_root() {
             "{path}"
         );
     }
-    assert_eq!(harness.root_chowns(), chowns, "no root");
+    harness.assert_root_ran_only_stat(before);
 }
 
 #[tokio::test]
@@ -484,7 +496,9 @@ async fn an_install_with_the_umask_relaxation_needs_no_repair() {
          cd / && runuser -u ftpuser -- sh -c \"umask 022 && wp --path=/home/ftpuser/public_html \
          --skip-packages --exec='umask(umask() & ~0070);' plugin install {zip}\""
     ));
+    let before = harness.sudo_log().len();
     let item = ownership(&harness, "ftpsite", OwnershipPolicy::Mirror, SLUG, false).await;
+    harness.assert_root_ran_only_stat(before);
     assert_eq!((item.outcome, item.code), (Outcome::Done, None), "{item:?}");
     let owned = item.ownership.as_ref().unwrap();
     assert!(owned.repairs.is_empty());

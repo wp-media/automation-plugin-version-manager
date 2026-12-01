@@ -17,8 +17,9 @@ pub(crate) const SHOWN: usize = 20;
 /// -e '$='`: sed reads to the end, so `find` never meets a closed pipe and
 /// its own status is kept). Exit: `find`'s status (an unreadable subtree
 /// is non-zero: an offender, never clean), 64 for an unknown kind,
-/// [`NO_UID`] when `find` has no `-uid`/`-gid` (busybox; tried on
-/// `/dev/null` first, for the owner and group kinds only), 70 when the
+/// [`NO_UID`] when `find` runs but has no `-uid`/`-gid` (busybox; both
+/// tried on `/dev/null` first, for the owner and group kinds only: a
+/// missing or broken `find` is 70, never "unsupported"), 70 when the
 /// status could not be captured or `sed` failed. Parameters: the kind
 /// (`owner`, `group`, `dirs`, `files`, `open`), the entry's absolute path,
 /// the expected uid and gid (`-uid`/`-gid` are numeric; `-user 1001`
@@ -27,7 +28,7 @@ pub(crate) const SHOWN: usize = 20;
 /// parameters (§10).
 pub(crate) const LIST: &str = r#"'k=$1 t=$2 u=$3 g=$4 m=$5
 case $k in
-owner | group) find /dev/null -uid 0 -gid 0 >/dev/null 2>&1 || exit 65 ;;
+owner | group) find /dev/null >/dev/null 2>&1 || exit 70; find /dev/null -uid 0 -gid 0 >/dev/null 2>&1 || exit 65 ;;
 esac
 case $k in
 owner) set -- ! -uid "$u" ;;
@@ -166,7 +167,7 @@ pub(crate) fn group_mode(bits: u32) -> Option<&'static str> {
         .filter(|mode| !mode.is_empty())
 }
 
-/// Rung 3 (plan §6.8): `find <entry> -type d -exec chmod g+<bits>[s] {} +`
+/// Rung 2 (plan §6.8): `find <entry> -type d -exec chmod g+<bits>[s] {} +`
 /// for directories (`dirs`) and the same with `-type f` for files
 /// (`files`), as `identity` (`-type` excludes links; bits are only added).
 /// A kind not asked for, or with nothing to add, gets no statement.

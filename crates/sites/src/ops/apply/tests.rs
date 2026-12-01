@@ -1824,17 +1824,17 @@ async fn a_foreign_owner_is_unfixable_with_reviewed_admin_commands() {
     let path = "'/var/www/single/wp-content/plugins/akismet'";
     assert_eq!(
         akismet.ownership.as_ref().unwrap().commands,
-        [
-            format!("find {path} ! -type d -links +1 -print"),
-            format!("chown -R -P -h -- +33:+33 {path}"),
-        ]
+        [format!(
+            "l=$(find {path} ! -type d -links +1 -print) && test -z \"$l\" && \
+             chown -R -P -h -- +33:+33 {path}"
+        )]
     );
     assert!(
-        message.contains("apvm never runs these as root"),
+        message.contains("apvm never runs this as root"),
         "{message}"
     );
     assert!(
-        message.contains("only while no other account (the site's PHP included) can write"),
+        message.contains(crate::ops::ownership::PRECAUTION),
         "{message}"
     );
 }
@@ -1987,6 +1987,41 @@ async fn a_find_without_uid_skips_the_check_before_a_removal_only() {
     );
     let message = item(&report, "akismet").message.clone().unwrap();
     assert!(message.contains("has no -uid/-gid"), "{message}");
+    assert!(message.contains("install GNU findutils"), "{message}");
+    let owned = item(&report, "akismet").ownership.clone().unwrap();
+    assert!(owned.commands.is_empty(), "nothing is known to fix");
+    // Before a removal, a group listing that did find entries is a
+    // mismatch the server could tell: not skipped.
+    let group = vec![Reply::Steps(vec![
+        FakeStep::status(65, "", ""),
+        FakeStep::ok("/p/akismet/x\n1\n"),
+    ])];
+    let (report, fake, _) = own_with(
+        uninstall(&["akismet"]),
+        &rows,
+        OwnershipPolicy::Mirror,
+        group,
+    )
+    .await;
+    assert_eq!(
+        result(&report, "akismet"),
+        (Outcome::Blocked, Some(Code::OwnershipUnfixable))
+    );
+    assert_eq!(fake.status("akismet"), "inactive");
+    // A `find` that failed outright (exit 70) is never skipped.
+    let broken = vec![Reply::Steps(vec![
+        FakeStep::status(70, "", ""),
+        FakeStep::status(70, "", ""),
+    ])];
+    let (report, fake, _) = own_with(
+        uninstall(&["akismet"]),
+        &rows,
+        OwnershipPolicy::Mirror,
+        broken,
+    )
+    .await;
+    assert_eq!(result(&report, "akismet").1, Some(Code::OwnershipUnfixable));
+    assert_eq!(fake.status("akismet"), "inactive");
 }
 
 #[tokio::test]

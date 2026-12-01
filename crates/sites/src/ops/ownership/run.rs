@@ -125,7 +125,7 @@ impl<'a, 't> Ownership<'a, 't> {
                     Ok(findings) => report.findings = findings,
                     Err(error) => return OwnEnd::Unread { report, error },
                 }
-                if !request.full && report.findings.unsupported() {
+                if !request.full && report.findings.owner_unsupported() {
                     return OwnEnd::Unsupported(report);
                 }
             }

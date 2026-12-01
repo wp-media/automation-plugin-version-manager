@@ -11,8 +11,10 @@
 //!   (`script::LIST`), the first 20 offenders of each; `find`'s own
 //!   status is kept, so an unreadable subtree is an offender, never clean.
 //!   A `find` without `-uid` (busybox) is told apart
-//!   ([`Listing::unsupported`]): a check before a removal is then skipped
-//!   with a warning, any other fails closed.
+//!   ([`Listing::unsupported`]): a check before a removal whose owner
+//!   listing cannot run (and whose group listing found nothing) is then
+//!   skipped with a warning; any other fails closed, with no
+//!   administrator commands (installing GNU findutils is suggested).
 //! - **Ladder** (`next_rung`, a pure state machine): from the findings,
 //!   the first rung that applies and has not run, each followed by a
 //!   re-check, until clean or none applies. Both rungs run as the
@@ -30,8 +32,10 @@
 //! name, one after the other, so the site's own code, which can rename
 //! inside a group-writable `plugins/` or the plugin, can swap paths
 //! between the two and have root change files outside the plugin (plan
-//! §3.5, §10). Only an administrator can rule that out, by keeping every
-//! other account from writing there while the commands run.
+//! §3.5, §10). Only an administrator can rule that out, by stopping every
+//! process of another account that can write there (PHP-FPM or the web
+//! server, cron/WP-Cron, FTP/SFTP sessions) while they run. A root
+//! identity (`allow_root`) never repairs either: it reports the commands.
 //! - **Policies** (`Allowed::of`): `mirror` repairs as the identity,
 //!   `check` only reports, `off` skips; `mirror-root` (deprecated) acts as
 //!   `mirror`, and its reports say so.
@@ -138,6 +142,14 @@ impl Findings {
         self.owner.unsupported || self.group.unsupported
     }
 
+    /// Whether the owner listing could not run (no `-uid`) and the group
+    /// listing found nothing or could not run either: nothing was found
+    /// that the server's `find` can tell (the check before a removal is
+    /// then skipped).
+    pub fn owner_unsupported(&self) -> bool {
+        self.owner.unsupported && (self.group.is_clean() || self.group.unsupported)
+    }
+
     /// Whether bits are missing (or could not be checked).
     fn bits_differ(&self) -> bool {
         let (dirs, files) = self.bits_kinds();
@@ -199,9 +211,10 @@ pub struct OwnershipReport {
     /// The repairs sent, in order.
     pub repairs: Vec<Repair>,
     /// What an administrator can review and run as root to fix what is
-    /// left (empty when clean), in order; safe only while no other account
-    /// can write the plugins directory, its parents or the plugin
-    /// (plan §6.8).
+    /// left (empty when clean or when the server's `find` cannot check),
+    /// in order, each safe to copy as is; safe to run only while no
+    /// process of another account can write the plugins directory, its
+    /// parents or the plugin (plan §6.8).
     pub commands: Vec<String>,
 }
 
@@ -239,7 +252,8 @@ impl Allowed {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LadderFacts {
     /// The identity can change the files the expected owner owns: it is
-    /// that user (or root).
+    /// that user, and not root (a root identity, `allow_root`, never
+    /// repairs: it reports the commands instead).
     pub(crate) identity_owns: bool,
     /// Whether the identity may set the expected group (`None`: not known;
     /// `chgrp` is tried and the re-check tells).
@@ -268,7 +282,7 @@ impl LadderFacts {
             _ => None,
         };
         Self {
-            identity_owns: probe.identity.uid == reference.owner.id || probe.identity.uid == 0,
+            identity_owns: probe.identity.uid != 0 && probe.identity.uid == reference.owner.id,
             group_member,
         }
     }
@@ -321,23 +335,30 @@ pub(crate) fn entry_of(plugins_dir: &str, row: &PluginRow) -> crate::Result<Plug
     PluginEntry::new(plugins_dir, name)
 }
 
+/// When an administrator's commands are safe to run as root (plan §6.8):
+/// they act by name, so a rename by another account at the wrong moment
+/// redirects them outside the plugin.
+pub(crate) const PRECAUTION: &str = "only while no process of another account can write \
+     there: stop PHP-FPM or the web server, cron/WP-Cron, and FTP/SFTP sessions of the site's \
+     users";
+
 /// What an administrator can review and run as root to fix what
-/// `findings` show (empty when clean), in order. Rendered from the same
-/// typed statements (quoted, numeric ids), without a prefix:
+/// `findings` show (empty when clean, or when the server's `find` cannot
+/// check: then nothing is known to fix), in order, each one command safe
+/// to copy as is. Rendered from the same typed statements (quoted,
+/// numeric ids), without a prefix:
 ///
-/// - a foreign owner (or an owner listing that failed):
-///   `find T ! -type d -links +1 -print`, which must print nothing (`chown`
-///   changes a multi-linked file everywhere it is linked), then
-///   `chown -R -P -h -- +U:+G T` (every entry, whoever owns it, gets the
-///   group too, so no `chgrp` follows);
+/// - a foreign owner (or an owner listing that failed): one gated command,
+///   `l=$(find T ! -type d -links +1 -print) && test -z "$l" && chown -R
+///   -P -h -- +U:+G T`: the `chown` runs only when `find` succeeded and
+///   found no multi-linked file (`chown` would change it everywhere it is
+///   linked); it sets the group too, so no `chgrp` follows;
 /// - else a group mismatch: `chgrp -R -h -- +G T`;
 /// - then `find T -type d|f -exec chmod g+… {} +` for the kinds missing
 ///   bits.
 ///
-/// None of them is safe while another account can write the plugins
-/// directory, its parents or the plugin: they act by name, so a rename at
-/// the wrong moment redirects them outside the plugin (plan §6.8). apvm
-/// never runs them; [`unfixable_message`] states the precaution.
+/// Safe only under [`PRECAUTION`]; apvm never runs them, and
+/// [`unfixable_message`] states it.
 ///
 /// # Arguments
 ///
@@ -349,10 +370,16 @@ pub(crate) fn admin_commands(
     expected: &Expected,
     entry: &PluginEntry,
 ) -> Vec<String> {
+    if findings.unsupported() {
+        return Vec::new();
+    }
     let mut commands = Vec::new();
     if !findings.owner.is_clean() {
-        commands.push(admin_links(entry).render());
-        commands.push(admin_chown(expected, entry).render());
+        commands.push(format!(
+            "l=$({}) && test -z \"$l\" && {}",
+            admin_links(entry).render(),
+            admin_chown(expected, entry).render()
+        ));
     } else if !findings.group.is_clean() {
         commands.push(script::chgrp(&Identity::Login, entry, expected.owner.gid).render());
     }
@@ -364,9 +391,9 @@ pub(crate) fn admin_commands(
     commands
 }
 
-/// `find <entry> ! -type d -links +1 -print`: the multi-linked files an
-/// administrator must resolve before `chown -R` (it would change their
-/// other links too).
+/// `find <entry> ! -type d -links +1 -print`: the multi-linked files that
+/// gate an administrator's `chown -R` (it would change their other links
+/// too).
 ///
 /// # Arguments
 ///
@@ -444,18 +471,17 @@ pub(crate) fn unfixable_message(report: &OwnershipReport, allowed: Allowed) -> S
         message
             .push_str("; not repaired (the site's ownership policy or the request is check-only)");
     }
+    if findings.unsupported() {
+        message.push_str(
+            "; this server's find has no -uid/-gid (busybox?): install GNU findutils and \
+             coreutils so apvm can check ownership",
+        );
+    }
     if !report.commands.is_empty() {
-        // `admin_commands` starts with the multi-linked files' listing.
-        let review = if findings.owner.is_clean() {
-            ""
-        } else {
-            " (the first must print nothing)"
-        };
         message.push_str(&format!(
-            "; apvm never runs these as root; an administrator can review and run them as \
-             root{review}, only while no other account (the site's PHP included) can write \
-             the plugins directory, its parents or the plugin, e.g. with PHP stopped: {}",
-            report.commands.join(" ; ")
+            "; apvm never runs this as root; it acts by name inside the plugins directory, \
+             so an administrator can review it and run it as root {PRECAUTION}: {}",
+            report.commands.join(" && ")
         ));
     }
     if allowed.root_asked {

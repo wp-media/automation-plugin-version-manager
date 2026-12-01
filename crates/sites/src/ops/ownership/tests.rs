@@ -192,7 +192,8 @@ fn check_goldens_use_numeric_ids_and_the_constant_script() {
         r#"find "$t" "$@" -print"#,
         r#"sed -n -e 1,20p -e "\$=""#,
         // busybox `find` has no `-uid`/`-gid`: told apart before listing.
-        "owner | group) find /dev/null -uid 0 -gid 0 >/dev/null 2>&1 || exit 65 ;;",
+        "owner | group) find /dev/null >/dev/null 2>&1 || exit 70; \
+         find /dev/null -uid 0 -gid 0 >/dev/null 2>&1 || exit 65 ;;",
     ] {
         assert!(LIST.contains(part), "{part}");
     }
@@ -527,34 +528,75 @@ fn entries_are_the_folder_or_the_single_file() {
 }
 
 #[test]
-fn administrators_get_a_reviewed_chown_or_the_identity_commands() {
+fn administrators_get_a_gated_chown_or_the_identity_commands() {
     let expected = expected(0o2775);
     let akismet = entry("akismet");
     assert!(admin_commands(&findings(0, 0, Some(0)), &expected, &akismet).is_empty());
     let path = "'/var/www/a b/wp-content/plugins/akismet'";
-    let links = format!("find {path} ! -type d -links +1 -print");
-    let chown = format!("chown -R -P -h -- +33:+33 {path}");
+    // One command: the chown runs only if `find` worked and found no
+    // multi-linked file.
+    let gated = format!(
+        "l=$(find {path} ! -type d -links +1 -print) && test -z \"$l\" && \
+         chown -R -P -h -- +33:+33 {path}"
+    );
     let dirs = format!("find {path} -type d -exec chmod g+rwxs {{}} +");
     let files = format!("find {path} -type f -exec chmod g+rw {{}} +");
-    // A foreign owner: the multi-linked files first, then a chown that
-    // sets the group too (no chgrp), then the bits.
+    // A foreign owner: the gated chown sets the group too (no chgrp),
+    // then the bits.
     let mut all = findings(2, 1, Some(3));
     all.files = Some(found(1));
     assert_eq!(
         admin_commands(&all, &expected, &akismet),
-        [links.clone(), chown.clone(), dirs, files.clone()]
+        [gated.clone(), dirs, files.clone()]
     );
-    // Only the group: chgrp, no chown, nothing to review.
+    // Only the group: chgrp, no chown.
     let mut group = findings(0, 1, Some(0));
     group.files = Some(found(2));
     assert_eq!(
         admin_commands(&group, &expected, &akismet),
         [format!("chgrp -R -h -- +33 {path}"), files]
     );
-    // An unreadable owner listing gets the reviewed chown too.
+    // An unreadable owner listing gets the gated chown too.
     let mut unread = findings(0, 0, None);
     unread.owner.error = Some("exit 1".into());
-    assert_eq!(admin_commands(&unread, &expected, &akismet), [links, chown]);
+    assert_eq!(admin_commands(&unread, &expected, &akismet), [gated]);
+    // A `find` that cannot check: nothing is known to fix, no command.
+    let mut busybox = findings(0, 0, Some(2));
+    busybox.owner.unsupported = true;
+    busybox.owner.error = Some("exit 65".into());
+    assert!(admin_commands(&busybox, &expected, &akismet).is_empty());
+}
+
+#[test]
+fn the_gated_command_runs_chown_only_without_multi_linked_files() {
+    // The gate itself, through this machine's `sh`, with `chown` replaced
+    // by `echo` (no root needed): a hardlink stops it, a failed `find`
+    // stops it, a clean tree reaches it.
+    let dir = tempfile::tempdir().unwrap();
+    let tree = dir.path().join("plugin");
+    std::fs::create_dir(&tree).unwrap();
+    std::fs::write(tree.join("a"), "x").unwrap();
+    let plugins = dir.path().to_str().unwrap();
+    let akismet = PluginEntry::new(plugins, "plugin").unwrap();
+    let mut owner = findings(1, 0, None);
+    owner.owner.entries = vec!["x".into()];
+    let command = admin_commands(&owner, &expected(0o755), &akismet).remove(0);
+    let run = |command: &str| {
+        let text = command.replace("&& chown ", "&& echo chown ");
+        std::process::Command::new("sh")
+            .args(["-c", &text])
+            .output()
+            .unwrap()
+    };
+    let clean = run(&command);
+    assert!(clean.status.success());
+    assert!(String::from_utf8_lossy(&clean.stdout).starts_with("chown -R -P -h -- +33:+33 "));
+    std::fs::hard_link(tree.join("a"), dir.path().join("elsewhere")).unwrap();
+    let linked = run(&command);
+    assert!(!linked.status.success() && linked.stdout.is_empty());
+    let missing = command.replace("/plugin'", "/gone'");
+    let failed = run(&missing);
+    assert!(!failed.status.success() && failed.stdout.is_empty());
 }
 
 #[test]
@@ -570,17 +612,17 @@ fn unfixable_messages_name_entries_commands_and_the_precaution() {
         findings: found_now,
         repairs: Vec::new(),
     };
-    let tail = "an administrator can review and run them as root (the first must print \
-                nothing), only while no other account (the site's PHP included) can write the \
-                plugins directory, its parents or the plugin, e.g. with PHP stopped: find \
-                '/var/www/a b/wp-content/plugins/akismet' ! -type d -links +1 -print ; chown -R \
-                -P -h -- +33:+33 '/var/www/a b/wp-content/plugins/akismet'";
+    let path = "'/var/www/a b/wp-content/plugins/akismet'";
     assert_eq!(
         unfixable_message(&report, MIRROR),
         format!(
             "the ownership of '/var/www/a b/wp-content/plugins/akismet' does not match: 2 \
              entries not owned by uid 33: e0, e1 (the check failed: exit 1: find: denied); apvm \
-             never runs these as root; {tail}"
+             never runs this as root; it acts by name inside the plugins directory, so an \
+             administrator can review it and run it as root only while no process of another \
+             account can write there: stop PHP-FPM or the web server, cron/WP-Cron, and \
+             FTP/SFTP sessions of the site's users: l=$(find {path} ! -type d -links +1 \
+             -print) && test -z \"$l\" && chown -R -P -h -- +33:+33 {path}"
         )
     );
     // `mirror-root` says it acts as `mirror`.
@@ -592,8 +634,9 @@ fn unfixable_messages_name_entries_commands_and_the_precaution() {
         ),
         "{deprecated}"
     );
-    // Bits only: no review line.
-    let bits = findings(0, 0, Some(1));
+    // Several commands: one `&&` chain, so a copied line stops at a
+    // failure.
+    let bits = findings(0, 1, Some(1));
     let report = OwnershipReport {
         commands: admin_commands(&bits, &expected, &akismet),
         findings: bits,
@@ -607,23 +650,32 @@ fn unfixable_messages_name_entries_commands_and_the_precaution() {
         },
     );
     assert!(
-        message.starts_with(
-            "the ownership of '/var/www/a b/wp-content/plugins/akismet' does not match: 1 \
-             directories without g+rwxs: e0; not repaired (the site's ownership policy or the \
-             request is check-only); apvm never runs these as root; an administrator can \
-             review and run them as root, only while"
+        message.contains(
+            "; not repaired (the site's ownership policy or the request is check-only); apvm \
+             never runs this as root;"
         ),
         "{message}"
     );
     assert!(
-        message.ends_with("-type d -exec chmod g+rwxs {} +"),
+        message.ends_with(&format!(
+            ": chgrp -R -h -- +33 {path} && find {path} -type d -exec chmod g+rwxs {{}} +"
+        )),
         "{message}"
     );
+    // busybox `find`: no commands, install GNU findutils instead.
+    let mut busybox = findings(0, 0, None);
+    busybox.owner = script::listing(&out(65, "", ""));
     let report = OwnershipReport {
-        commands: Vec::new(),
+        commands: admin_commands(&busybox, &expected, &akismet),
+        findings: busybox,
         ..report
     };
-    assert!(!unfixable_message(&report, MIRROR).contains("administrator"));
+    let message = unfixable_message(&report, MIRROR);
+    assert!(
+        message.contains("install GNU findutils and coreutils"),
+        "{message}"
+    );
+    assert!(!message.contains("administrator"), "{message}");
 }
 
 #[tokio::test]
@@ -649,8 +701,18 @@ async fn ladder_facts_of_a_probe() {
     // Another identity than the owner cannot chgrp or chmod its files.
     probed.identity.uid = 2001;
     assert!(!LadderFacts::of(&probed).identity_owns);
+    // Root (`allow_root`) never repairs, even for root-owned plugins: it
+    // reports the commands instead (no repair ever runs as root).
     probed.identity.uid = 0;
-    assert!(LadderFacts::of(&probed).identity_owns, "root may");
+    assert!(
+        !LadderFacts::of(&probed).identity_owns,
+        "root never repairs"
+    );
+    probed.identity.reference.owner = Account::new(0, None);
+    assert!(
+        !LadderFacts::of(&probed).identity_owns,
+        "root never repairs"
+    );
 }
 
 /// Hermetic runs of [`LIST`] through this machine's `sh`, `find` and
@@ -792,6 +854,55 @@ mod hermetic {
         // The other kinds need no `-uid` and still run.
         let dirs = run_with("dirs");
         assert!(!dirs.unsupported && dirs.error.is_none(), "{dirs:?}");
+        // A `find` that does not work at all is an error, never
+        // "unsupported" (which would skip a check).
+        std::fs::write(&fake, "#!/bin/sh\nexit 1\n").unwrap();
+        for kind in ["owner", "group"] {
+            let listing = run_with(kind);
+            assert!(!listing.unsupported, "{kind}: {listing:?}");
+            assert_eq!(listing.error.as_deref(), Some("exit 70"), "{kind}");
+        }
+    }
+
+    #[test]
+    fn busybox_find_is_unsupported_for_owner_and_group() {
+        // Verified on Alpine's BusyBox 1.37; runs where `busybox` exists.
+        let Some(busybox) = std::env::var_os("PATH").and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|dir| dir.join("busybox"))
+                .find(|path| path.is_file())
+        }) else {
+            eprintln!("skipped: no busybox on PATH");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        for applet in ["find", "sed", "sh"] {
+            std::os::unix::fs::symlink(&busybox, bin.join(applet)).unwrap();
+        }
+        let meta = std::fs::metadata(dir.path()).unwrap();
+        for (kind, unsupported) in [("owner", true), ("group", true), ("dirs", false)] {
+            let output = Command::new(bin.join("sh"))
+                .args(["-c", LIST.trim_matches('\''), "sh", kind])
+                .arg(dir.path())
+                .args([
+                    meta.uid().to_string(),
+                    meta.gid().to_string(),
+                    "0000".into(),
+                ])
+                .env("PATH", &bin)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            let listing = script::listing(&StepOutput {
+                status: output.status.code().unwrap(),
+                stdout: output.stdout,
+                stderr: output.stderr,
+                stderr_truncated: false,
+            });
+            assert_eq!(listing.unsupported, unsupported, "{kind}: {listing:?}");
+        }
     }
 
     #[test]

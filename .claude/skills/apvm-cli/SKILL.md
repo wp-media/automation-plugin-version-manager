@@ -415,7 +415,7 @@ the server changes. Full reference: [references/sites.md](references/sites.md).
 
 Site flags (shared by `add` and `edit`): `[--url <URL>] [--wp-cli "<CMD>"]
 [--run-as auto|login|<USER>] [--owner auto|<USER>[:<GROUP>]]
-[--ownership mirror|mirror-root|check|off] [--plugins-dir <PATH>]
+[--ownership mirror|check|off] [--plugins-dir <PATH>]
 [--allow-root] [--tmp-dir <PATH>] [--timeout <SECS>]
 [--wp-user <LOGIN|EMAIL|ID> | --no-wp-user] [--name <TEXT>] [--notes <TEXT>]`.
 
