@@ -110,7 +110,8 @@ use crate::wp::{ActivationScope, DeactivateMode, InstallMode, Slug};
 #[cfg(all(test, unix))]
 mod hermetic;
 // Built for the `test-support` façade too (`crate::test_support`), where
-// only the fake site is used.
+// only the fake site is used: the other helpers are dead code there (40
+// items; narrowing per item, or moving `FakeSite` out, is not worth it).
 #[cfg(any(test, feature = "test-support"))]
 #[cfg_attr(not(test), allow(dead_code, unused_imports))]
 pub(crate) mod tests;

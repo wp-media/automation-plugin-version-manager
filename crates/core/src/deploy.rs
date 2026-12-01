@@ -15,6 +15,11 @@
 //!   → ConfirmedReasons::added non-empty? → confirm again → SiteManager::apply
 //! ```
 //!
+//! When no site of the plan runs a step (all skipped or blocked, none
+//! reached), it skips the build and the confirmations: the report is
+//! [`Report::of_plan`], with the events of a run over no site, as
+//! [`Apvm::install_build`] does.
+//!
 //! Sites logic (planning, binding, applying) stays in `apvm-sites`; this
 //! module only turns builder declarations and build artifacts into its
 //! inputs.
@@ -30,7 +35,9 @@ use apvm_sites::ops::plan::{BatchPlan, Bound, Unbound};
 use apvm_sites::ops::report::Report;
 use apvm_sites::ops::staging;
 use apvm_sites::wp::Slug;
-use apvm_sites::{PluginHints, PluginPackage, ProjectHints, SiteManager, SiteReporter, Targets};
+use apvm_sites::{
+    PluginHints, PluginPackage, ProjectHints, SiteEvent, SiteManager, SiteReporter, Targets,
+};
 use tempfile::TempDir;
 
 use crate::Apvm;
@@ -146,12 +153,6 @@ impl DeployError {
             | Self::SlugMismatch { .. } => "package_invalid",
             Self::ConfirmationRequired { .. } => "confirmation_required",
         }
-    }
-
-    /// Whether the caller fixes it by changing the request (the variant
-    /// rules), as opposed to a build or a plan that changed.
-    pub fn is_input(&self) -> bool {
-        matches!(self.code(), "invalid_input" | "variant_conflict")
     }
 }
 
@@ -923,6 +924,20 @@ fn runs_steps<S>(plan: &BatchPlan<S>) -> bool {
     plan.sites().iter().any(|site| !site.steps.is_empty())
 }
 
+/// The report of a plan whose sites run no step ([`Report::of_plan`]),
+/// with the events [`SiteManager::apply`] sends for it (a run over no
+/// site), so progress consumers see the same sequence either way.
+///
+/// # Arguments
+///
+/// * `plan` - The plan (see [`runs_steps`])
+/// * `reporter` - Receives the events
+fn unapplied<S>(plan: &BatchPlan<S>, reporter: &dyn SiteReporter) -> Report {
+    reporter.report(&SiteEvent::RunStarted { sites: Vec::new() });
+    reporter.report(&SiteEvent::RunFinished { done: 0, failed: 0 });
+    Report::of_plan(plan)
+}
+
 /// The build request of `request` into `dir`: the variants only for a
 /// project with several (a builder with fewer ignores them).
 ///
@@ -1073,7 +1088,7 @@ async fn install<E: Engine, P: Packager>(
         .await?;
     if !runs_steps(&plan) {
         return Ok(InstallBuildOutcome {
-            report: Report::of_plan(&plan),
+            report: unapplied(&plan, reporter),
             build: None,
         });
     }
@@ -1208,7 +1223,8 @@ impl Apvm {
     /// [`DeployError::ConfirmationRequired`] unless
     /// [`InstallBuildRequest::allow_bind_confirmations`]. Nothing is
     /// built when no site runs a step (all items skipped or blocked, or no
-    /// site reached).
+    /// site reached): the report is then [`Report::of_plan`], and
+    /// `site_reporter` gets the events of an apply over no site.
     ///
     /// # Arguments
     ///

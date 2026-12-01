@@ -41,6 +41,7 @@ pub(crate) enum Reply {
     /// The call failed before or while starting.
     Fails(Box<dyn FnOnce() -> Error + Send>),
     /// The call never ends (its caller's timeout or cancellation must).
+    #[cfg_attr(not(test), allow(dead_code))]
     Hangs,
 }
 
@@ -80,6 +81,7 @@ impl Reply {
     /// # Arguments
     ///
     /// * `payload` - What it printed before it was killed
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn timed_out(payload: impl Into<Vec<u8>>) -> Self {
         Self::Ran {
             exit: Exit::TimedOut,
@@ -227,11 +229,13 @@ impl FakeTransport {
     }
 
     /// Every request so far, in order.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn calls(&self) -> Vec<Request> {
         locked(&self.calls).clone()
     }
 
     /// How many replies are left.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn remaining(&self) -> usize {
         locked(&self.replies).len()
     }

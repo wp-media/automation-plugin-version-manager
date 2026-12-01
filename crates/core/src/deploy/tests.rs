@@ -422,7 +422,6 @@ fn a_multi_variant_project_needs_explicit_variants() {
         }
     );
     assert_eq!(error.code(), "invalid_input");
-    assert!(error.is_input());
     assert!(
         error.to_string().contains("free, pro-de, pro-en"),
         "{error}"
@@ -455,7 +454,6 @@ fn two_variants_of_one_slug_are_a_variant_conflict() {
         }
     );
     assert_eq!(error.code(), "variant_conflict");
-    assert!(error.is_input());
 }
 
 #[test]
@@ -614,7 +612,6 @@ fn a_missing_or_doubled_artifact_is_package_invalid() {
         }
     );
     assert_eq!(missing.code(), "package_invalid");
-    assert!(!missing.is_input());
     let twice = [
         artifact(Some("free"), Path::new("/o/a.zip")),
         artifact(Some("free"), Path::new("/o/b.zip")),
@@ -761,7 +758,6 @@ fn a_new_reason_stops_the_run_unless_allowed() {
     assert!(check_added(vec![restore("shop", "a")], true).is_ok());
     let error = deploy_error(check_added(vec![restore("shop", "a")], false));
     assert_eq!(error.code(), "confirmation_required");
-    assert!(!error.is_input());
     let text = error.to_string();
     assert!(
         text.contains("site 'shop' re-activates 'a' network-wide"),
@@ -771,7 +767,8 @@ fn a_new_reason_stops_the_run_unless_allowed() {
 }
 
 /// [`bind_gated`] of a real WP Rocket plan whose reasons are `before`
-/// (asked first, of the confirmed plan) and `after` (of the bound plan).
+/// while it is unbound and `after` once `bind` ran: by when it is asked,
+/// not by how often, so a gate reading both from the bound plan fails.
 async fn gate(
     before: &[BindConfirmation],
     after: &[BindConfirmation],
@@ -782,12 +779,17 @@ async fn gate(
     let plan = plan_on(&engine, &rocket_request(), rocket_sources()).await;
     let packages = built(&["wp-rocket"]);
     let asks = Cell::new(0);
+    let is_bound = Cell::new(false);
     let reasons_of = |_: &[SitePlan]| {
         asks.set(asks.get() + 1);
-        let reasons = if asks.get() == 1 { before } else { after };
+        let reasons = if is_bound.get() { after } else { before };
         reasons.iter().cloned().collect()
     };
-    let bound = bind_gated(plan, |plan| packages.bind(plan), reasons_of, allowed);
+    let bind = |plan| {
+        is_bound.set(true);
+        packages.bind(plan)
+    };
+    let bound = bind_gated(plan, bind, reasons_of, allowed);
     assert_eq!(asks.get(), 2, "reasons are read before and after bind");
     bound
 }
@@ -999,6 +1001,64 @@ async fn a_fresh_install_runs_through_the_real_manager() {
     // Staged, installed from the uploaded zip, then cleaned up.
     let upload = position(&ops, "stage upload 1");
     assert!(upload < position(&ops, "install wp-rocket"), "{ops:?}");
+}
+
+/// A reporter keeping every event.
+fn recorder(events: &Mutex<Vec<SiteEvent>>) -> impl SiteReporter + '_ {
+    apvm_sites::ClosureReporter::new(move |event: &SiteEvent| {
+        events.lock().expect("events").push(event.clone());
+    })
+}
+
+#[tokio::test]
+async fn a_skipped_install_reports_the_events_of_its_apply() {
+    // WP Rocket is installed and the policy skips it: no step, no build.
+    let (manager, site) = real_manager(&[("wp-rocket", "active")]);
+    let calls = Calls::default();
+    let packager = FakePackager::with(&["wp-rocket"], &calls);
+    let request = rocket_request().policy(IfInstalled::Skip);
+    let installed = Mutex::new(Vec::new());
+    let sources = rocket_sources();
+    let outcome = install(
+        &manager,
+        &packager,
+        sources,
+        &request,
+        &recorder(&installed),
+    )
+    .await
+    .expect("outcome");
+    assert!(outcome.build.is_none());
+    assert!(asked(&calls).is_empty(), "nothing built");
+    // The same plan, planned and applied by the manager itself.
+    site.queue_probes(1);
+    let planned = Mutex::new(Vec::new());
+    let operation = request.operation(rocket_sources());
+    let plan = manager
+        .plan(
+            operation,
+            request.options,
+            &request.targets,
+            &recorder(&planned),
+        )
+        .await
+        .expect("plan");
+    let applied = Mutex::new(Vec::new());
+    let bound = built(&["wp-rocket"]).bind(plan).expect("bound");
+    let report = manager.apply(bound, &recorder(&applied)).await;
+    assert_eq!(outcome.report, report);
+    let applied = applied.into_inner().expect("events");
+    assert_eq!(
+        applied,
+        [
+            SiteEvent::RunStarted { sites: Vec::new() },
+            SiteEvent::RunFinished { done: 0, failed: 0 },
+        ]
+    );
+    let installed = installed.into_inner().expect("events");
+    let planned = planned.into_inner().expect("events").len();
+    assert_eq!(installed.len(), planned + applied.len(), "{installed:?}");
+    assert_eq!(installed[planned..], applied[..]);
 }
 
 #[tokio::test]
