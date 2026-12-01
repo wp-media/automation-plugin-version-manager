@@ -906,8 +906,8 @@ each verified by re-reading `wp plugin list`. Each run writes
   backwpup` while one is already active). A sibling whose state cannot be
   read blocks the switch (`undetermined`). `deactivate` never touches
   siblings.
-- **Multisite:** `--network` on a single site → that item `blocked`
-  (`invalid_input`); mutations on a multisite are `blocked`
+- **Multisite:** `--network` on a single site → every item on that site
+  `blocked` (`invalid_input`); mutations on a multisite are `blocked`
   (`multisite_unsupported`) in this release.
 - **Confirmation:** only a switch asks: `Apply N changes on M sites
   (switches an active sibling off)? [y/N]`. Without a terminal `-y` is

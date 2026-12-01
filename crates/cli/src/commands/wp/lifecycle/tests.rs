@@ -723,6 +723,44 @@ fn unknown_targets_are_refused_before_the_engine_is_made() {
 }
 
 #[test]
+fn a_request_no_site_can_satisfy_is_refused_before_the_engine_or_log() {
+    let fixture = Fixture::new();
+    let made = RefCell::new(false);
+    let job = Job {
+        request: OperationRequest::Deactivate {
+            plugins: apvm_sites::ops::model::PluginSelection::Project("nope".into()),
+            no_load: false,
+        },
+        options: PlanOptions::default(),
+        targets: Targets::new().with_sites(["shop"]),
+        run: run_args(false, true, false),
+        flags: FLAGS,
+    };
+    let mut console = Recorder::new();
+    let context = fixture.context();
+    let result = console.run(None, |console| {
+        block_on(super::run(job, &context, console, &NullReporter, |_| {
+            *made.borrow_mut() = true;
+            FakeEngine {
+                plan: plan_of(deactivate(&["akismet"]), &[]),
+                report: Report::new(OperationKind::Deactivate, Vec::new()),
+                calls: Calls::default(),
+            }
+        }))
+    });
+    let failure = result.expect_err("refused");
+    assert_eq!((failure.exit_code(), failure.code()), (1, "invalid_input"));
+    assert!(
+        failure
+            .to_string()
+            .contains("--project: unknown apvm project 'nope'"),
+        "{failure}"
+    );
+    assert!(!*made.borrow(), "no engine, no connection");
+    assert!(!fixture.logs.exists(), "no run log either");
+}
+
+#[test]
 fn the_real_engine_and_terminal_refuse_unknown_sites_without_connecting() {
     let fixture = Fixture::new();
     let context = fixture.context();

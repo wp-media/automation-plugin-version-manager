@@ -4,7 +4,7 @@
 //! → apply → report (plan §4.4), with one run log per run.
 //!
 //! ```text
-//! Resolving ─ inventory, targets ────────────────► refused (exit 1)
+//! Resolving ─ inventory, targets, request ───────► refused (exit 1, no log)
 //! Planned   ─ Engine::plan (preflight + planner) ─► plan shown (text; the JSON plan with --dry-run)
 //! Gate      ─ --dry-run ─ "Dry run: nothing changed (applying asks: …)." ► exit 0,
 //!                         or 1 when an item is blocked / a site failed
@@ -32,7 +32,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use apvm_sites::ops::model::{OperationRequest, PlanOptions};
-use apvm_sites::ops::plan::{BatchPlan, Bound, Unbound};
+use apvm_sites::ops::plan::{BatchPlan, Bound, Unbound, plan};
 use apvm_sites::ops::report::Report;
 use apvm_sites::remote::SshOptions;
 use apvm_sites::{
@@ -256,6 +256,7 @@ pub async fn run<E: Engine>(
             console.warn(&warning.to_string());
         }
     }
+    check_request(&job, context)?;
     let engine = engine(inventory);
     let log = start_log(context.log_dir, job.request.kind().as_str(), console);
     let finish = {
@@ -269,6 +270,24 @@ pub async fn run<E: Engine>(
     };
     let log = log.and_then(|log| finish_log(log, console));
     report(finish?, &job, &resolved.warnings, log.as_deref(), console)
+}
+
+/// Refuse a request no site can satisfy (an unknown project, no slug)
+/// before a run log is opened or any site is reached: the library's pure
+/// planner over no sites, its refusal named by the command's flags.
+///
+/// # Arguments
+///
+/// * `job` - What to do
+/// * `context` - The plugin hints
+///
+/// # Errors
+///
+/// The planner's refusal ([`name_flags`]).
+fn check_request(job: &Job<'_>, context: &Context<'_>) -> Result<(), Failure> {
+    plan(job.request.clone(), job.options, context.hints, &[])
+        .map(drop)
+        .map_err(|error| name_flags(error, job.flags))
 }
 
 /// Plan, show the plan, pass the gate, apply.
