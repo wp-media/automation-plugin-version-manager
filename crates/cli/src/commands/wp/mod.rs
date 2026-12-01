@@ -5,6 +5,8 @@
 //! - [`render`]: live progress on stderr (the run log is written beside
 //!   it).
 //! - [`list`]: `apvm wp list`, read-only.
+//! - [`status`]: `apvm wp status`, `is-installed`, `is-active`, read-only
+//!   assertions (exit 0 met, 1 not met, 3 undetermined).
 //!
 //! Every command is a thin front end over `apvm_sites` (plan §8.1): this
 //! module parses arguments, renders, and picks the default locations
@@ -13,6 +15,7 @@
 pub mod args;
 pub mod list;
 pub mod render;
+pub mod status;
 
 use std::path::Path;
 
@@ -35,6 +38,13 @@ enum WpAction {
     /// List the plugins of the selected sites, variants annotated
     /// (read-only)
     List(list::ListArgs),
+    /// Show or assert whether plugins are installed or active, which
+    /// version and variant (exit 0 met, 1 not met, 3 cannot tell)
+    Status(status::StatusArgs),
+    /// Whether plugins are installed (exit 0 yes, 1 no, 3 cannot tell)
+    IsInstalled(status::IsInstalledArgs),
+    /// Whether plugins are active (exit 0 yes, 1 no, 3 cannot tell)
+    IsActive(status::IsActiveArgs),
 }
 
 impl WpArgs {
@@ -52,6 +62,9 @@ impl WpArgs {
     pub async fn execute(&self, context: &Context<'_>, control_dir: &Path) -> Result<(), Failure> {
         match &self.action {
             WpAction::List(args) => args.execute(context, control_dir).await,
+            WpAction::Status(args) => args.execute(context, control_dir).await,
+            WpAction::IsInstalled(args) => args.execute(context, control_dir).await,
+            WpAction::IsActive(args) => args.execute(context, control_dir).await,
         }
     }
 }

@@ -43,7 +43,7 @@ use crate::wp::probe::{ProbeFailure, site_timeout};
 use crate::wp::{Lookup, PluginList, PluginRow, PluginStatus, Slug, WpCommand};
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// The probe step name of the marker checks, in messages.
 const MARKER_STEP: &str = "variant markers";
@@ -177,7 +177,7 @@ impl ListFilter {
 ///
 /// * `hints` - What apvm knows about its projects
 /// * `project` - The name given
-fn unknown_project(hints: &PluginHints, project: &str) -> Error {
+pub(crate) fn unknown_project(hints: &PluginHints, project: &str) -> Error {
     let known: Vec<&str> = hints.projects().iter().map(|p| p.name.as_str()).collect();
     let known = if known.is_empty() {
         "none".to_string()
@@ -372,44 +372,142 @@ pub async fn list_site(
     filter: &ListFilter,
     reporter: &dyn SiteReporter,
 ) -> Result<SiteListing> {
-    let step = |step: &str| {
-        reporter.report(&SiteEvent::SiteStep {
-            site: site.id.clone(),
-            step: step.to_string(),
-        });
-    };
-    step("probing");
-    let session = Session::open(transport, site).await?;
-    step("reading plugins");
-    let (list, notices) = read_plugins(&session, reporter).await?;
-    let (rows, mut warnings) = filter.select(&list);
-    let marked = marked_rows(&list, &rows, hints);
-    let matched = if marked.is_empty() {
-        Vec::new()
-    } else {
-        step("checking variants");
-        read_markers(&session, transport, site, &marked, reporter).await?
-    };
-    let plugins = listed(&list, &rows, hints, &matched, &mut warnings);
+    let read = read_site(transport, site, reporter).await?;
+    let (rows, mut warnings) = filter.select(&read.list);
+    let plugins = read
+        .describe(hints, &read.list, &rows, &mut warnings, reporter)
+        .await?;
     // Rows without a name matter when every plugin is shown; a slug's own
     // unreadable matches are already its warning.
     let unnamed = if filter.slugs().is_empty() {
-        list.unnamed()
+        read.list.unnamed()
     } else {
         0
     };
-    warnings.splice(0..0, list_warnings(&notices, unnamed));
-    for warning in &warnings {
+    warnings.splice(0..0, list_warnings(&read.notices, unnamed));
+    report_warnings(reporter, site, &warnings);
+    Ok(SiteListing {
+        plugins,
+        unnamed: read.list.unnamed(),
+        warnings,
+    })
+}
+
+/// A site probed and its plugins read: the first two steps of a read
+/// (shared by `list` and `status`).
+pub(crate) struct SiteRead<'t> {
+    /// Where the site's server is.
+    transport: &'t dyn Transport,
+    /// The site, resolved.
+    pub(crate) site: &'t ResolvedSite,
+    /// The probed site.
+    pub(crate) session: Session<'t>,
+    /// `plugin list`.
+    pub(crate) list: PluginList,
+    /// The lines skipped around the list.
+    pub(crate) notices: Notices,
+}
+
+/// Probe `site` and read its plugins (steps `probing`, `reading
+/// plugins`).
+///
+/// # Arguments
+///
+/// * `transport` - Where the site's server is
+/// * `site` - The site, resolved
+/// * `reporter` - Receives the steps and the command
+///
+/// # Errors
+///
+/// The probe's errors; a transport failure; [`Error::WpOutput`] when the
+/// list cannot be read with certainty.
+pub(crate) async fn read_site<'t>(
+    transport: &'t dyn Transport,
+    site: &'t ResolvedSite,
+    reporter: &dyn SiteReporter,
+) -> Result<SiteRead<'t>> {
+    site_step(reporter, site, "probing");
+    let session = Session::open(transport, site).await?;
+    site_step(reporter, site, "reading plugins");
+    let (list, notices) = read_plugins(&session, reporter).await?;
+    Ok(SiteRead {
+        transport,
+        site,
+        session,
+        list,
+        notices,
+    })
+}
+
+impl SiteRead<'_> {
+    /// `rows` of `list` as shown, with their variants: the markers of
+    /// those that need them are read in one script (step `checking
+    /// variants`).
+    ///
+    /// # Arguments
+    ///
+    /// * `hints` - What apvm knows about its plugins
+    /// * `list` - The list `rows` come from (this read's, or a
+    ///   `REGULAR_PLUGINS` read of the same site)
+    /// * `rows` - The rows to show
+    /// * `warnings` - Receives ambiguous and unreadable variants
+    /// * `reporter` - Receives the step and the command
+    ///
+    /// # Errors
+    ///
+    /// A transport failure; [`Error::Probe`] (`probe_failed`) when the
+    /// marker script's output cannot be split into its checks.
+    pub(crate) async fn describe(
+        &self,
+        hints: &PluginHints,
+        list: &PluginList,
+        rows: &[&PluginRow],
+        warnings: &mut Vec<ListWarning>,
+        reporter: &dyn SiteReporter,
+    ) -> Result<Vec<ListedPlugin>> {
+        let marked = marked_rows(list, rows, hints);
+        let matched = if marked.is_empty() {
+            Vec::new()
+        } else {
+            site_step(reporter, self.site, "checking variants");
+            read_markers(&self.session, self.transport, self.site, &marked, reporter).await?
+        };
+        Ok(listed(list, rows, hints, &matched, warnings))
+    }
+}
+
+/// Report that `site` moved to `step`.
+///
+/// # Arguments
+///
+/// * `reporter` - Receives the event
+/// * `site` - The site
+/// * `step` - What it does now
+fn site_step(reporter: &dyn SiteReporter, site: &ResolvedSite, step: &str) {
+    reporter.report(&SiteEvent::SiteStep {
+        site: site.id.clone(),
+        step: step.to_string(),
+    });
+}
+
+/// Report each of `warnings` as a [`SiteEvent::SiteWarning`] of `site`.
+///
+/// # Arguments
+///
+/// * `reporter` - Receives the events
+/// * `site` - The site
+/// * `warnings` - What to tell
+pub(crate) fn report_warnings<W: std::fmt::Display>(
+    reporter: &dyn SiteReporter,
+    site: &ResolvedSite,
+    warnings: &[W],
+) {
+    for warning in warnings {
         reporter.report(&SiteEvent::SiteWarning {
             site: site.id.clone(),
             message: warning.to_string(),
         });
     }
-    Ok(SiteListing {
-        plugins,
-        unnamed: list.unnamed(),
-        warnings,
-    })
 }
 
 /// `wp plugin list` on the session's site, reported as a command.
@@ -783,7 +881,7 @@ fn labelled(hint: &PluginHint, detected: SiteVariant) -> ListedVariant {
 ///
 /// * `notices` - The lines skipped around the list
 /// * `unnamed` - How many rows had no name
-fn list_warnings(notices: &Notices, unnamed: usize) -> Vec<ListWarning> {
+pub(crate) fn list_warnings(notices: &Notices, unnamed: usize) -> Vec<ListWarning> {
     let mut warnings = Vec::new();
     if !notices.is_empty() {
         warnings.push(ListWarning::PhpNotices {

@@ -28,7 +28,8 @@ use apvm_core::config_io::load_config_file;
 use apvm_sites::inventory::io as inventory_io;
 
 use crate::commands::{
-    BuildArgs, CacheArgs, ConfigArgs, GroupArgs, InfoArgs, ServerArgs, SiteArgs, SkillArgs, WpArgs,
+    BuildArgs, CacheArgs, ConfigArgs, Failure, GroupArgs, InfoArgs, ServerArgs, SiteArgs,
+    SkillArgs, WpArgs,
 };
 use crate::paths::Paths;
 
@@ -82,7 +83,7 @@ enum Commands {
     Site(SiteArgs),
     /// Manage the groups of sites of the site inventory (never connects to them)
     Group(GroupArgs),
-    /// Plugins on the inventory's sites, over SSH (`wp list`)
+    /// Plugins on the inventory's sites, over SSH (`wp list`, `status`, `is-installed`, `is-active`)
     Wp(WpArgs),
     /// Install or remove the Claude Code skill for apvm (project-local or global)
     Skill(SkillArgs),
@@ -152,9 +153,13 @@ async fn run() -> ExitCode {
     let result = dispatch(cli, &paths).await;
 
     // Report the command's own error first... Written without panicking:
-    // the command already failed, and that exit status (1) must survive a
-    // closed stderr instead of becoming the broken-pipe status.
-    if let Err(e) = &result {
+    // the command already failed, and that exit status must survive a
+    // closed stderr instead of becoming the broken-pipe status. A quiet
+    // status query (`apvm wp is-active --quiet`) prints nothing at all.
+    let (exit, silent) = exit_status(&result);
+    if let Err(e) = &result
+        && !silent
+    {
         let _ = writeln!(std::io::stderr(), "Error: {e}");
     }
 
@@ -164,9 +169,23 @@ async fn run() -> ExitCode {
         checker.finish_and_report().await;
     }
 
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(_) => ExitCode::FAILURE,
+    ExitCode::from(exit)
+}
+
+/// The exit code of a command's `result` (plan §5.5: 0 on success; a
+/// status query's [`Failure::Unmet`] 1 or 3; any other error 1), and
+/// whether its error must not be printed (`--quiet`).
+///
+/// # Arguments
+///
+/// * `result` - The command's result
+fn exit_status(result: &std::result::Result<(), CommandError>) -> (u8, bool) {
+    let Err(error) = result else {
+        return (0, false);
+    };
+    match error.downcast_ref::<Failure>() {
+        Some(failure) => (failure.exit_code(), failure.is_silent()),
+        None => (1, false),
     }
 }
 
@@ -380,6 +399,26 @@ mod tests {
             Cli::try_parse_from(["apvm", "uninstall"]).map(|c| c.command),
             Ok(Commands::Uninstall { yes: false })
         ));
+    }
+
+    #[test]
+    fn exit_codes_are_0_1_or_a_status_querys_own_and_quiet_ones_print_nothing() {
+        let unmet = |exit, quiet| -> std::result::Result<(), CommandError> {
+            Err(Box::new(Failure::Unmet {
+                message: "m".into(),
+                code: "undetermined",
+                exit,
+                quiet,
+            }))
+        };
+        assert_eq!(exit_status(&Ok(())), (0, false));
+        assert_eq!(exit_status(&unmet(3, true)), (3, true));
+        assert_eq!(exit_status(&unmet(1, false)), (1, false));
+        let other: std::result::Result<(), CommandError> = Err("boom".into());
+        assert_eq!(exit_status(&other), (1, false));
+        let usage: std::result::Result<(), CommandError> =
+            Err(Box::new(Failure::Usage("bad".into())));
+        assert_eq!(exit_status(&usage), (1, false));
     }
 
     #[test]

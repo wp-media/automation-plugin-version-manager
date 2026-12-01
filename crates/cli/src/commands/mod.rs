@@ -22,6 +22,7 @@ pub use cache::CacheArgs;
 pub use config::ConfigArgs;
 pub use group::GroupArgs;
 pub use info::InfoArgs;
+pub use inventory::Failure;
 pub use server::ServerArgs;
 pub use site::SiteArgs;
 pub use skill::SkillArgs;

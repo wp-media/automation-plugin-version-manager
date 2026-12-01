@@ -16,7 +16,7 @@ This crate produces the `apvm` binary. All heavy logic is delegated to [`apvm-co
 | `server`    | Manage the SSH servers of the site inventory, and test SSH to them          |
 | `site`      | Manage the WordPress sites of the site inventory, and probe them over SSH   |
 | `group`     | Manage the groups of sites of the site inventory (never connects to them)   |
-| `wp`        | Plugins on the inventory's sites, over SSH (`wp list`)                      |
+| `wp`        | Plugins on the inventory's sites, over SSH (`list`, `status`, `is-installed`, `is-active`) |
 | `skill`     | Install or remove the Claude Code skill for apvm (project-local or global)  |
 | `update`    | Download and install the latest APVM release                                |
 | `uninstall` | Remove the APVM binary from this system                                     |
@@ -458,18 +458,24 @@ changes while you answer).
 ## Wp Command
 
 Works on the plugins of the inventory's sites over SSH, as each site's
-identity (the probe of `site test`). `list` is read-only.
+identity (the probe of `site test`). `list`, `status`, `is-installed` and
+`is-active` are read-only.
 
 ```sh
 apvm wp list -s shop                              # every plugin, variants annotated
 apvm wp list -g qa backwpup-pro                   # one plugin on a group's sites
 apvm wp list --all-sites --project backwpup --json
 apvm wp list --server eu-1 --status active -j 8
+apvm wp status -g qa backwpup-pro --expect active --variant pro-en --version 5.7.7
+apvm wp is-active -s shop backwpup-pro --quiet && echo "pro is active"
 ```
 
 | Subcommand | Flags |
 |------------|-------|
 | `list [<SLUG>…]` | targets (at least one): `-s`/`--site`, `-g`/`--group`, `--server` (repeatable or comma-separated), `--all-sites`; `--project <NAME>` (not with slugs), `--status active\|active-network\|inactive\|must-use\|dropin`, `--json`, `-j`/`--jobs <N>` (default 4, 1–32) |
+| `status` | targets; exactly one of `<SLUG>…`, `--project <NAME>`, `--all [--exclude <SLUG>,…]`; `--expect installed\|absent\|active\|active-network\|inactive`, `--version <VERSION>`, `--variant <VARIANT>`, `--json`, `-j`/`--jobs <N>` |
+| `is-installed <SLUG>…` | targets; `--quiet` (prints nothing) or `--json` |
+| `is-active <SLUG>…` | targets; `--network` (network-active only), `--quiet` or `--json` |
 
 Each site is probed, then `wp plugin list` runs with plugins skipped, then
 the shown plugins' variant markers are checked (`grep -F` as the identity,
@@ -489,6 +495,21 @@ invalid arguments. `--json`: `{"schema": 1, "ok", "sites": [{"site", "ok",
 "variant", "variant_known"}], "unnamed", "warnings"} | {…, "error": {"code", "message"}}],
 "warnings", "log"}`. Full reference:
 [`references/sites.md`](../../.claude/skills/apvm-cli/references/sites.md#apvm-wp-list--plugins-on-sites).
+
+`status` shows one row per site × plugin, absent ones included
+(`--project`: its installed slugs, or all of them `absent` when none is;
+`--all`: every regular plugin), as `SITE PLUGIN STATE VERSION VARIANT
+CHECK`. With `--expect` (`active` includes `active-network`), `--version`
+(exact) or `--variant` (a known variant; `pro-?` cannot be checked) it is
+an assertion: **exit 0** every row met, **1** any row not met, **3**
+nothing not met but a row or site could not be checked (unreachable,
+`pro-?`); an unreachable site is never "not installed". `is-installed` =
+`status --expect installed`, `is-active` = `status --expect active`
+(`active-network` with `--network`); `--quiet` prints nothing.
+`--json`: `{"schema": 1, "verdict", "ok", "rows": [{"site", "plugin",
+"status", "version", "variant", "variant_known", "file", "check", "code",
+"message"}], "sites", "warnings", "log"}`. Full reference:
+[`references/sites.md`](../../.claude/skills/apvm-cli/references/sites.md#apvm-wp-status--is-installed--is-active--assertions).
 
 ## Skill Command
 

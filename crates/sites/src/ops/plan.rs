@@ -646,7 +646,7 @@ fn describes_steps(note: &PlanNote) -> bool {
 
 /// What a site reports for a slug.
 #[derive(Debug, Clone)]
-enum Observation<'a> {
+pub(crate) enum Observation<'a> {
     /// Not installed.
     Absent,
     /// A regular plugin apvm can name.
@@ -1017,7 +1017,7 @@ fn missing_requires(input: &SiteInput, items: &[ItemDraft], steps: &[Step]) -> V
 /// * `plugins` - The selection
 /// * `hints` - Plugin knowledge
 /// * `input` - What the site reports
-fn select(
+pub(crate) fn select(
     plugins: &PluginSelection,
     hints: &PluginHints,
     input: &SiteInput,
@@ -1100,7 +1100,7 @@ fn unique(slugs: Vec<Slug>) -> Vec<Slug> {
 ///
 /// * `input` - What the site reports
 /// * `slug` - The plugin
-fn observe<'a>(input: &'a SiteInput, slug: &Slug) -> Observation<'a> {
+pub(crate) fn observe<'a>(input: &'a SiteInput, slug: &Slug) -> Observation<'a> {
     match input.plugins.find(slug) {
         Lookup::Absent => Observation::Absent,
         Lookup::Found(row) => classify(&input.plugins, row, slug),

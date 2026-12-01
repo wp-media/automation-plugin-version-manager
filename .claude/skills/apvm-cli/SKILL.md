@@ -1,7 +1,7 @@
 ---
 name: apvm-cli
-description: Build, inspect, and manage versions of the WP-Media WordPress plugins registered in apvm (BackWPup — `free`, `pro-de`, `pro-en` variants — WP Rocket, and Imagify) with the apvm CLI (Automation Plugin Version Manager). Covers `apvm build` (from a PR, branch, tag, commit, or GitHub Release), `apvm list` / `apvm info` (registered plugins), `apvm cache` (info / clean / gc / verify / repair / clear), `apvm config` (token, cache-dir, cache), `apvm server` (SSH servers of the site inventory, `~/.apvm/inventory.json`; `test` checks SSH), `apvm site` (WordPress sites on those servers; `test` probes them), `apvm group` (named lists of sites), `apvm wp list` (plugins on those sites, variants shown), `apvm skill` (this skill), `apvm update`, and `apvm uninstall`. Use when the user mentions apvm, asks to build BackWPup / WP Rocket / Imagify from a PR/branch/tag/commit/release, asks about or invokes any apvm subcommand, or hits an apvm-related error (token, cache, build failure).
-when_to_use: Trigger on requests like "build backwpup from PR 123", "what plugins does apvm know about", "clean the apvm cache", "set my GitHub token for apvm", "update apvm", "download the latest release of imagify", "install the apvm skill", "add a server to apvm", "add a WordPress site to apvm", "list apvm's sites", "put these sites in an apvm group", "which plugins are on the qa sites", or any direct `apvm <subcommand>` invocation. Also trigger when the user references a plugin artifact path under `~/.apvm/` or asks about the WP Media plugin version manager.
+description: Build, inspect, and manage versions of the WP-Media WordPress plugins registered in apvm (BackWPup — `free`, `pro-de`, `pro-en` variants — WP Rocket, and Imagify) with the apvm CLI (Automation Plugin Version Manager). Covers `apvm build` (PR, branch, tag, commit, or release), `apvm list` / `apvm info` (registered plugins), `apvm cache` (info / clean / gc / verify / repair / clear), `apvm config` (token, cache-dir, cache), `apvm server` (SSH servers of the site inventory; `test` checks SSH), `apvm site` (WordPress sites on those servers; `test` probes them), `apvm group` (named lists of sites), `apvm wp list|status|is-installed|is-active` (list or assert plugins on those sites), `apvm skill` (this skill), `apvm update`, and `apvm uninstall`. Use when the user mentions apvm, asks to build BackWPup / WP Rocket / Imagify, asks about or invokes any apvm subcommand, or hits an apvm-related error (token, cache, build failure).
+when_to_use: Trigger on requests like "build backwpup from PR 123", "what plugins does apvm know about", "clean the apvm cache", "set my GitHub token for apvm", "update apvm", "download the latest release of imagify", "install the apvm skill", "add a server to apvm", "add a WordPress site to apvm", "list apvm's sites", "put these sites in an apvm group", "which plugins are on the qa sites", "is backwpup-pro active on the qa sites", or any direct `apvm <subcommand>` invocation. Also trigger when the user references a plugin artifact path under `~/.apvm/` or asks about the WP Media plugin version manager.
 allowed-tools: Bash(apvm *)
 ---
 
@@ -526,11 +526,15 @@ apvm group remove qa -y
 
 Works on the **plugins of the inventory's sites** over SSH, as the site's
 identity (see the probe under `apvm site`). Full reference:
-[references/sites.md](references/sites.md#apvm-wp-list--plugins-on-sites).
+[references/sites.md](references/sites.md#apvm-wp-list--plugins-on-sites),
+[status queries](references/sites.md#apvm-wp-status--is-installed--is-active--assertions).
 
 | Subcommand | Arguments |
 |------------|-----------|
 | `list` | `TARGETS [<SLUG>… \| --project <NAME>] [--status active\|active-network\|inactive\|must-use\|dropin] [--json] [-j\|--jobs <N>]` — read-only: every plugin of each site (must-use plugins and drop-ins included), in WP-CLI's order |
+| `status` | `TARGETS (<SLUG>… \| --project <NAME> \| --all [--exclude <SLUG>,…]) [--expect installed\|absent\|active\|active-network\|inactive] [--version <VERSION>] [--variant <VARIANT>] [--json] [-j\|--jobs <N>]` — read-only: one row per site × plugin, **absent ones included**; with `--expect`/`--version`/`--variant` an assertion |
+| `is-installed` | `TARGETS <SLUG>… [--quiet] [--json]` — `status --expect installed` |
+| `is-active` | `TARGETS <SLUG>… [--network] [--quiet] [--json]` — `status --expect active` (`active-network` with `--network`) |
 
 - **TARGETS** (at least one; repeatable, comma lists, a union in inventory
   order): `-s|--site <ID>`, `-g|--group <ID>`, `--server <ID>`,
@@ -570,11 +574,44 @@ identity (see the probe under `apvm site`). Full reference:
   `variant` is the name, `pro-?` when undetermined (ends in `?`,
   `variant_known: false`), `null` (both) for plugins without variants.
 
+- **Status queries** (`status`, `is-*`): same read as `list`; `--project`
+  shows the project's installed slugs per site (all of them `absent` when
+  none is); `--all` every regular plugin. `--expect active` = `active` or
+  `active-network`; `installed` = anything but absent; `--version` is an
+  exact string; `--variant` must be a known variant (`free`, `pro-de`,
+  `pro-en`; else exit 1 before connecting), and `pro-?` cannot be checked.
+  `--expect absent` with `--version`/`--variant` is refused.
+- **Status exit:** **0** every row met · **1** any row not met (`Error: N
+  of M checks not met`) · **3** nothing not met but some row or site could
+  not be checked (unreachable, probe failed, `pro-?`; `Error: N of M
+  checks could not be made`). An unreachable site is never "not
+  installed". Without expectations: 0, or 3 if anything could not be read.
+  `--quiet` (`is-*`) prints nothing at all (`apvm wp is-active -s shop
+  backwpup-pro --quiet && …`); refused input still prints its error.
+- **Status output:** `SITE  PLUGIN  STATE  VERSION  VARIANT  CHECK`
+  (`CHECK`: `✓`, `✗ expected active, found 'inactive'`, `? <why>`, `?
+  <code>` for a failed site; omitted for a plain query unless a row cannot
+  be told; `STATE` `absent`, `?` when unknown), failed-site lines with
+  `diagnose:` as `list`, then `N met, N not met, N undetermined.` (plain:
+  `N sites read.`) and the log (`<time>-status|is-installed|is-active.log`).
+  `--json`: `{"schema": 1, "verdict": "met"|"not_met"|"undetermined",
+  "ok", "rows": [{"site", "plugin", "status", "version", "variant",
+  "variant_known", "file", "check", "code", "message"}], "sites": [{"site",
+  "ok", "attempts", "warnings", "error"?}], "warnings", "log"}` (`status`
+  `"absent"` or `null` when unknown; `check` `null` for told rows of a
+  plain query; `code` `expectation_not_met`, `undetermined` or the site's
+  failure code).
+
 ```sh
 apvm wp list -s shop                         # every plugin on one site
 apvm wp list -g qa backwpup-pro              # one plugin on a group's sites
 apvm wp list --all-sites --project backwpup --json
 apvm wp list --server eu-1 --status active -j 8
+apvm wp status -g qa backwpup-pro --expect active --variant pro-en --version 5.7.7
+apvm wp status --all-sites --project backwpup --json
+apvm wp is-active -s shop backwpup-pro --quiet && echo "pro is active"
+apvm wp is-installed -g qa akismet hello      # 0 only if both are on every site
+apvm wp is-active -s multi akismet --network   # network-active (multisite)
 ```
 
 ---
@@ -713,6 +750,7 @@ Required for private repos and PR builds. Recommended for public repos
 | `Error: <kind> '<id>' was not added: its test failed (<code>)…` | `server add`/`site add` tested the record, the test failed, and it was not saved (answered no, or stdin is not a terminal). Fix the problem, or pass `--no-test`. |
 | `Error: N of M sites failed the test` / `site '<id>' failed its test (<code>)` | `site test` (or `server test`) printed every result; at least one failed. Exit 1. With `--json` the report has `"ok": false`. |
 | `Error: N of M sites could not be listed` / `site '<id>' could not be listed (<code>)` | `apvm wp list` showed every site it could list and a `✗ <site>: <code>: …` line for each one it could not, with its `diagnose:` line (`apvm site test <site>` for SSH, sudo and probe codes, which prints remedies; otherwise the run log). Exit 1. |
+| `Error: N of M checks not met` / `… could not be made` (exit 1 / 3) | `apvm wp status`/`is-*`: the table's `✗` rows were definitively not met (exit 1), or only `?` rows remain (unreachable site, probe failed, `pro-?`: exit 3; rerun, or `apvm site test <site>`). With `--quiet` nothing is printed: read the exit code. |
 | `Error: invalid server '<id>':` + one `--flag: …` line per problem | The listed flag values break a rule (see [references/sites.md](references/sites.md)); nothing was written. |
 | `Error: <path>: invalid inventory:` + `servers[N].…` lines | The inventory file was edited by hand into an invalid state. apvm never rewrites it: fix the listed fields (or point `APVM_INVENTORY` elsewhere). |
 | `… is read-only: upgrade apvm to change it`                      | The inventory was written by a newer apvm. Reads work; run `apvm update` to edit it. |
@@ -749,7 +787,8 @@ apvm cache verify           # integrity check (exits 1 on issues)
 - [references/git-refs.md](references/git-refs.md) — full git reference format
   guide (auto-detection, explicit prefixes, `tag:` / `release:` keyword refs).
 - [references/sites.md](references/sites.md) — the site inventory,
-  `apvm server`, `apvm site`, `apvm group` and `apvm wp list` (flags,
+  `apvm server`, `apvm site`, `apvm group`, `apvm wp list` and `apvm wp
+  status|is-installed|is-active` (flags,
   rules, output, `--json`, error codes).
 - Source of truth: `crates/cli/src/main.rs`, `crates/cli/src/commands/*.rs`,
   and `crates/cli/README.md` in this repo.

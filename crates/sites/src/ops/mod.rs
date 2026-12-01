@@ -7,6 +7,8 @@
 //!   applied.
 //! - [`runner`]: the same work on many sites, a bounded number at once.
 //! - [`list`]: which plugins each site has, with variants (`wp list`).
+//! - [`status`]: whether plugins are installed or active, as assertions
+//!   (`wp status`, `wp is-installed`, `wp is-active`).
 //! - [`report`]: what an applied plan did (honest outcomes, plan §4.5).
 //! - [`verify`]: the executor's predicates (plan §6.4); `apply` (crate
 //!   private): the executor, behind [`SiteManager::apply`](crate::SiteManager::apply).
@@ -14,7 +16,7 @@
 //!   verified upload of plugin zips into it (plan §6.6).
 //!
 //! The planner and the predicates are pure: no I/O, no async, no
-//! transport; [`list`], [`runner`], [`staging`] and the executor do the
+//! transport; [`list`], [`status`], [`runner`], [`staging`] and the executor do the
 //! I/O.
 
 pub(crate) mod apply;
@@ -26,6 +28,7 @@ pub mod plan;
 pub mod report;
 pub mod runner;
 pub mod staging;
+pub mod status;
 mod variants;
 pub mod verify;
 mod version;
