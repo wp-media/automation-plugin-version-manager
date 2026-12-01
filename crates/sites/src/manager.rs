@@ -28,7 +28,7 @@ use crate::hints::PluginHints;
 use crate::inventory::{Inventory, ResolvedServer, ResolvedSite, Targets};
 use crate::ops::apply::Executor;
 use crate::ops::events::SiteCommands;
-use crate::ops::model::{OperationRequest, PlanFacts, PlanOptions, SiteInput, SitePlan};
+use crate::ops::model::{OperationRequest, PlanFacts, PlanOptions, PlanUser, SiteInput, SitePlan};
 use crate::ops::plan::{BatchPlan, Bound, PlannedSource, Unbound, plan};
 use crate::ops::report::{ItemReport, Report, SiteError, SiteFailure, SiteReport};
 use crate::ops::runner::{DEFAULT_JOBS, Retries, Runner, fan_out};
@@ -242,9 +242,13 @@ impl SiteManager {
         let batch = self
             .plan_until_complete(request, options, &mut open, &mut failed, reporter)
             .await?;
+        let users = open
+            .iter()
+            .map(|site| (site.input.site.clone(), PlanUser::of(site.session.probe())));
         Ok(batch
             .block_unavailable()
-            .with_failed(in_target_order(failed, &resolved.sites)))
+            .with_failed(in_target_order(failed, &resolved.sites))
+            .with_wp_users(users))
     }
 
     /// Query `targets` (plan §6.15): read-only, no lock; reads are tried
@@ -347,6 +351,7 @@ impl SiteManager {
             error: Some(failure.error.clone()),
             items: Vec::new(),
             files_changed: false,
+            wp_user: None,
         }));
         Report {
             kind: plan.kind(),
@@ -700,6 +705,7 @@ fn planned_only(site: &SitePlan) -> SiteReport {
             .map(|item| ItemReport::planned(item, None))
             .collect(),
         files_changed: false,
+        wp_user: None,
     }
 }
 
@@ -730,10 +736,13 @@ async fn apply_site(
     let session = SiteCommands::new(reporter, site.id.clone())
         .open(transport, site)
         .await?;
-    Ok(Executor::new(&session, plan, sources, reporter, retries)
+    let mut report = Executor::new(&session, plan, sources, reporter, retries)
         .with_ownership(site.ownership.value)
         .run()
-        .await)
+        .await;
+    // The user this probe resolved is the one every step acted as.
+    report.wp_user = session.probe().wp_user.clone();
+    Ok(report)
 }
 
 #[cfg(test)]

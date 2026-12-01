@@ -50,6 +50,20 @@ pub struct ResolvedWpUser {
     pub source: WpUserSource,
 }
 
+impl ResolvedWpUser {
+    /// User `id` (`login`), found as `source` (front ends' mappings and
+    /// tests; the probe resolves the real one).
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - Its ID
+    /// * `login` - Its login, if WordPress gave a usable one
+    /// * `source` - How it was found
+    pub fn new(id: NonZeroU64, login: Option<String>, source: WpUserSource) -> Self {
+        Self { id, login, source }
+    }
+}
+
 /// Why the site's `wp_user` cannot be used (`wp_user_invalid`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -186,11 +200,7 @@ fn configured(
 /// * `user` - The user
 /// * `source` - How it was found
 fn resolved(user: &WpUserRef, source: WpUserSource) -> ResolvedWpUser {
-    ResolvedWpUser {
-        id: user.id,
-        login: user.login.clone(),
-        source,
-    }
+    ResolvedWpUser::new(user.id, user.login.clone(), source)
 }
 
 /// `wp_user_invalid` when step W failed because WP-CLI refused the

@@ -58,8 +58,8 @@ use std::marker::PhantomData;
 use super::model::{
     Action, Activation, BlockReason, Cause, Disposition, IfInstalled, Installed, Now,
     OperationKind, OperationRequest, OwnCheck, PackageSource, PendingReads, Phase, PlanFacts,
-    PlanItem, PlanNote, PlanOptions, PlanWarning, PluginSelection, SiteInput, SitePlan, SkipReason,
-    Step, Unavailable, Undetermined, VariantConflict, Verify,
+    PlanItem, PlanNote, PlanOptions, PlanUser, PlanWarning, PluginSelection, SiteInput, SitePlan,
+    SkipReason, Step, Unavailable, Undetermined, VariantConflict, Verify,
 };
 use super::order::{self, DepInfo};
 use super::report::SiteFailure;
@@ -141,6 +141,9 @@ pub struct BatchPlan<S> {
     /// The targeted sites that failed their preflight (plan §4.4), so have
     /// no plan, in target order.
     failed: Vec<SiteFailure>,
+    /// The WordPress user each planned site acts as, by site id (filled by
+    /// [`SiteManager::plan`](crate::SiteManager::plan)).
+    wp_users: BTreeMap<String, PlanUser>,
     /// Bound or not.
     state: PhantomData<S>,
 }
@@ -171,6 +174,18 @@ impl<S> BatchPlan<S> {
     /// counts them as failed.
     pub fn failed(&self) -> &[SiteFailure] {
         &self.failed
+    }
+
+    /// The WordPress user `site`'s plugin changes act as, as its preflight
+    /// probe found it (plan §6.16); `None` for a plan
+    /// [`SiteManager::plan`](crate::SiteManager::plan) did not make, or a
+    /// site it did not plan.
+    ///
+    /// # Arguments
+    ///
+    /// * `site` - The site id
+    pub fn wp_user(&self, site: &str) -> Option<&PlanUser> {
+        self.wp_users.get(site)
     }
 
     /// Whether any site's plan changes it (otherwise nothing needs a
@@ -238,6 +253,19 @@ impl BatchPlan<Unbound> {
         self
     }
 
+    /// The same plan, recording the WordPress user of each planned site.
+    ///
+    /// # Arguments
+    ///
+    /// * `users` - `(site id, user)` pairs
+    pub(crate) fn with_wp_users(
+        mut self,
+        users: impl IntoIterator<Item = (String, PlanUser)>,
+    ) -> Self {
+        self.wp_users = users.into_iter().collect();
+        self
+    }
+
     /// Bind the built packages to the build sources (plan D18): each
     /// package must have a pending source's slug, and its declared variant
     /// when one was declared. The plans are then finished again with the
@@ -280,6 +308,7 @@ impl BatchPlan<Unbound> {
             hints: self.hints,
             drafts: self.drafts,
             failed: self.failed,
+            wp_users: self.wp_users,
             state: PhantomData,
         })
     }
@@ -350,6 +379,7 @@ pub fn plan(
         hints: hints.clone(),
         drafts,
         failed: Vec::new(),
+        wp_users: BTreeMap::new(),
         state: PhantomData,
     })
 }
