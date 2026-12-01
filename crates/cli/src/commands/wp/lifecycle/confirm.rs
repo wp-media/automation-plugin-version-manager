@@ -138,8 +138,9 @@ impl Confirmation {
         )
     }
 
-    /// The reasons, comma-separated.
-    fn reasons_text(&self) -> String {
+    /// The reasons, comma-separated (`switches an active sibling off,
+    /// deletes plugin files`).
+    pub fn reasons_text(&self) -> String {
         self.reasons
             .iter()
             .map(|reason| reason.text())

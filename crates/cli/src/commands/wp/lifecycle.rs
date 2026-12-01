@@ -6,8 +6,10 @@
 //! ```text
 //! Resolving ─ inventory, targets ────────────────► refused (exit 1)
 //! Planned   ─ Engine::plan (preflight + planner) ─► plan shown (text; the JSON plan with --dry-run)
-//! Gate      ─ --dry-run ─────────────────────────► exit 0, or 1 when an item is blocked / a site failed
-//!           ─ needs confirmation, no -y ─ terminal: ask once; declined ► "Aborted. Nothing changed." (exit 0)
+//! Gate      ─ --dry-run ─ "Dry run: nothing changed (applying asks: …)." ► exit 0,
+//!                         or 1 when an item is blocked / a site failed
+//!           ─ needs confirmation, no -y ─ terminal: ask once; declined ► "Aborted. Nothing changed." (exit 0;
+//!                                         --json: the aborted document on stdout)
 //!                                       ─ no terminal ───────────────► confirmation_required (exit 1)
 //! Applying  ─ Engine::bind + Engine::apply
 //! Reported  ─ result (text or --json) + the OPcache note after file changes (text only)
@@ -15,11 +17,13 @@
 //! ```
 //!
 //! - [`confirm`]: the confirmation rules ([`Gate`]).
-//! - [`text`], [`json`]: the plan and result renderers.
+//! - [`text`], [`json`]: the plan and result renderers; [`record`]: what
+//!   they read of the applied plan.
 //! - [`words`]: how steps, notes and warnings read.
 
 pub mod confirm;
 pub mod json;
+pub mod record;
 pub mod text;
 pub mod words;
 
@@ -35,7 +39,8 @@ use apvm_sites::{
 };
 
 use self::confirm::{Confirmation, Gate};
-use self::text::{PlanParts, StepActions, Users};
+use self::record::PlanRecord;
+use self::text::{PlanParts, Users};
 use self::words::SiteUser;
 use super::args::RunArgs;
 use super::list::{Context, finish_log, start_log};
@@ -171,8 +176,8 @@ enum Finish {
     DryRun(BatchPlan<Unbound>, Users, Option<Confirmation>),
     /// The user declined.
     Aborted,
-    /// Applied: the report and the plan's step actions.
-    Applied(Report, StepActions),
+    /// Applied: the report and what it needs of the plan.
+    Applied(Report, PlanRecord),
 }
 
 /// Run `job` with all I/O through `console`.
@@ -268,8 +273,8 @@ async fn plan_and_apply<E: Engine>(
         Gate::Apply => {}
     }
     let bound = engine.bind(plan).await?;
-    let steps = StepActions::of(&bound);
-    Ok(Finish::Applied(engine.apply(bound, reporter).await, steps))
+    let record = PlanRecord::of(&bound);
+    Ok(Finish::Applied(engine.apply(bound, reporter).await, record))
 }
 
 /// Print how the run ended and decide its exit.
@@ -295,7 +300,10 @@ fn report(
 ) -> Result<(), Failure> {
     let json = job.run.json;
     match finish {
-        Finish::Aborted if json => (console.err)(ABORTED),
+        Finish::Aborted if json => {
+            (console.err)(ABORTED);
+            console.print(&json::aborted_json(job.request.kind())?);
+        }
         Finish::Aborted => console.print(ABORTED),
         Finish::DryRun(plan, users, confirmation) => {
             if json {
@@ -309,6 +317,8 @@ fn report(
                     log,
                 )?;
                 console.print(&document);
+            } else {
+                console.print(&text::dry_run_footer(confirmation.as_ref()));
             }
             if let Some((message, code)) = text::not_plannable(PlanParts::of(&plan)) {
                 return Err(Failure::NotDone {
@@ -317,11 +327,11 @@ fn report(
                 });
             }
         }
-        Finish::Applied(report, steps) => {
+        Finish::Applied(report, plan) => {
             if json {
-                console.print(&json::result_json(&report, warnings, log)?);
+                console.print(&json::result_json(&report, &plan, warnings, log)?);
             } else {
-                console.print(&format!("\n{}", text::result_text(&report, &steps, log)));
+                console.print(&format!("\n{}", text::result_text(&report, &plan, log)));
             }
             if let Some(note) = text::opcache_note(&report, json) {
                 console.print(note);

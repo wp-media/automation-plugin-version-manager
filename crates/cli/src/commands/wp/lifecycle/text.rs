@@ -16,15 +16,19 @@
 //!   ✓ shop  backwpup-pro  done  backwpup switched off · activated · boots
 //! 1 done; 1 of 2 sites failed. Log: …
 //! ```
+//!
+//! A dry run ends with [`dry_run_footer`] instead of results.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::Path;
 
-use apvm_sites::ops::model::{Action, Disposition, PlanItem, PlanWarning, SitePlan};
+use apvm_sites::ops::model::{Disposition, PlanItem, PlanWarning, SitePlan};
 use apvm_sites::ops::plan::BatchPlan;
 use apvm_sites::ops::report::{ItemReport, Outcome, Report, SiteError, SiteFailure, SiteReport};
 use apvm_sites::{Code, printable};
 
+use super::confirm::Confirmation;
+use super::record::PlanRecord;
 use super::words::{self, SiteUser};
 use crate::commands::inventory::{count, table};
 use crate::commands::wp::list::code_diagnosis;
@@ -37,40 +41,6 @@ pub const OPCACHE_NOTE: &str = "Note: if PHP-FPM on these servers runs OPcache w
 
 /// Each planned site's WordPress user, by site id.
 pub type Users = BTreeMap<String, SiteUser>;
-
-/// Each planned site's step actions, by site id then step index: what a
-/// result's `steps_done` did, in words.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct StepActions(HashMap<String, Vec<Action>>);
-
-impl StepActions {
-    /// The step actions of every site of `plan`.
-    ///
-    /// # Arguments
-    ///
-    /// * `plan` - The plan about to be applied
-    pub fn of<S>(plan: &BatchPlan<S>) -> Self {
-        Self(
-            plan.sites()
-                .iter()
-                .map(|site| {
-                    let actions = site.steps.iter().map(|step| step.action.clone());
-                    (site.site.clone(), actions.collect())
-                })
-                .collect(),
-        )
-    }
-
-    /// Step `step` of `site`'s plan.
-    ///
-    /// # Arguments
-    ///
-    /// * `site` - The site id
-    /// * `step` - The step's index
-    fn get(&self, site: &str, step: usize) -> Option<&Action> {
-        self.0.get(site).and_then(|actions| actions.get(step))
-    }
-}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Plan
@@ -259,9 +229,9 @@ fn site_failure(site: &str, error: &SiteError, log: Option<&Path>) -> String {
 /// # Arguments
 ///
 /// * `report` - What happened
-/// * `steps` - The applied plan's step actions (`steps_done` in words)
+/// * `steps` - The applied plan (`steps_done` in words)
 /// * `log` - The run log, if one was written
-pub fn result_text(report: &Report, steps: &StepActions, log: Option<&Path>) -> String {
+pub fn result_text(report: &Report, steps: &PlanRecord, log: Option<&Path>) -> String {
     let mut rows = Vec::new();
     let mut details = Vec::new();
     for site in &report.sites {
@@ -297,8 +267,8 @@ pub fn result_text(report: &Report, steps: &StepActions, log: Option<&Path>) -> 
 ///
 /// * `site` - The site id
 /// * `item` - The item's result
-/// * `steps` - The plan's step actions
-fn item_row(site: &str, item: &ItemReport, steps: &StepActions) -> Vec<String> {
+/// * `steps` - The applied plan
+fn item_row(site: &str, item: &ItemReport, steps: &PlanRecord) -> Vec<String> {
     vec![
         format!("{} {site}", mark(item.outcome)),
         item.slug.to_string(),
@@ -328,8 +298,8 @@ fn mark(outcome: Outcome) -> &'static str {
 ///
 /// * `site` - The site id
 /// * `item` - The item's result
-/// * `steps` - The plan's step actions
-fn item_detail(site: &str, item: &ItemReport, steps: &StepActions) -> String {
+/// * `steps` - The applied plan
+fn item_detail(site: &str, item: &ItemReport, steps: &PlanRecord) -> String {
     let message = item.message.as_deref().map(printable);
     if item.outcome.is_success() {
         if item.outcome == Outcome::Done && !item.steps_done.is_empty() {
@@ -351,11 +321,11 @@ fn item_detail(site: &str, item: &ItemReport, steps: &StepActions) -> String {
 ///
 /// * `site` - The site id
 /// * `item` - The item's result
-/// * `steps` - The plan's step actions
-fn done_steps(site: &str, item: &ItemReport, steps: &StepActions) -> String {
+/// * `steps` - The applied plan
+fn done_steps(site: &str, item: &ItemReport, steps: &PlanRecord) -> String {
     item.steps_done
         .iter()
-        .map(|done| match steps.get(site, done.step) {
+        .map(|done| match steps.action(site, done.step) {
             Some(action) => words::done_text(action, &item.slug),
             None => printable(&done.command),
         })
@@ -371,8 +341,8 @@ fn done_steps(site: &str, item: &ItemReport, steps: &StepActions) -> String {
 ///
 /// * `site` - The site id
 /// * `item` - The item's result
-/// * `steps` - The plan's step actions
-fn item_details(site: &str, item: &ItemReport, steps: &StepActions) -> String {
+/// * `steps` - The applied plan
+fn item_details(site: &str, item: &ItemReport, steps: &PlanRecord) -> String {
     // P6.3 adds the item's ownership result (`ItemReport::ownership`);
     // P7.4 shows it here.
     let mut text = String::new();
@@ -405,13 +375,14 @@ fn item_details(site: &str, item: &ItemReport, steps: &StepActions) -> String {
         line("switched off, not turned back on", slugs.join(", "));
     }
     for warning in &item.warnings {
-        line("warn", printable(&warning.to_string()));
+        line("warn", words::item_warning(warning).1);
     }
     text
 }
 
 /// `2 done, 1 failed; 1 of 3 sites failed. Log: <path>` (outcomes that
-/// occur, in a fixed order).
+/// occur, in a fixed order); `Nothing to do.` only when there is no item
+/// and no site failed.
 ///
 /// # Arguments
 ///
@@ -434,28 +405,48 @@ fn result_summary(report: &Report, log: Option<&Path>) -> String {
             (n > 0).then(|| format!("{n} {outcome}"))
         })
         .collect();
-    let mut text = if tallies.is_empty() {
-        "Nothing to do".to_string()
-    } else {
-        tallies.join(", ")
-    };
     let failed = report
         .sites
         .iter()
         .filter(|site| site.error.is_some())
         .count();
+    let mut parts = Vec::new();
+    if !tallies.is_empty() {
+        parts.push(tallies.join(", "));
+    }
     if failed > 0 {
-        text.push_str(&format!(
-            "; {failed} of {} failed",
+        parts.push(format!(
+            "{failed} of {} failed",
             count(report.sites.len(), "site")
         ));
     }
+    if parts.is_empty() {
+        parts.push("Nothing to do".into());
+    }
+    let mut text = parts.join("; ");
     text.push('.');
     if let Some(log) = log {
         text.push_str(&format!(" Log: {}", printable(&log.display().to_string())));
     }
     text.push('\n');
     text
+}
+
+/// The line that ends a text dry run: `Dry run: nothing changed (applying
+/// asks: <reasons>).`, without the parenthesis when applying would not
+/// ask.
+///
+/// # Arguments
+///
+/// * `confirmation` - Why applying would ask first, if it would
+pub fn dry_run_footer(confirmation: Option<&Confirmation>) -> String {
+    match confirmation {
+        Some(confirmation) => format!(
+            "Dry run: nothing changed (applying asks: {}).\n",
+            confirmation.reasons_text()
+        ),
+        None => "Dry run: nothing changed.\n".into(),
+    }
 }
 
 /// The OPcache note (plan §6.4, D24): once per run, only after a run that

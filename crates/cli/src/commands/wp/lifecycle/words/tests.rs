@@ -394,3 +394,49 @@ fn the_wordpress_user_reads_as_in_site_test() {
     });
     assert_eq!(odd.text(), r"ad\u{202e}min (#2, picked)");
 }
+
+#[test]
+fn item_warnings_have_a_kind_and_escaped_words() {
+    let cases = [
+        (
+            ItemWarning::CommandComplained {
+                command: "wp plugin activate a".into(),
+                exit_code: 1,
+                lines: vec!["Error: x\u{7}".into(), "Error: y".into()],
+            },
+            "command_complained",
+            r"'wp plugin activate a' exited 1 but the state is as expected: Error: x\u{7} / Error: y",
+        ),
+        (
+            ItemWarning::ConnectionLost {
+                command: "wp plugin delete a".into(),
+                code: apvm_sites::Code::SshConnectionLost,
+            },
+            "connection_lost",
+            "the connection was lost during 'wp plugin delete a' (ssh_connection_lost); \
+             re-reading the site shows the expected state",
+        ),
+        (
+            ItemWarning::BootNotices {
+                lines: vec!["Deprecated: x".into()],
+            },
+            "boot_notices",
+            "PHP printed notices while booting: Deprecated: x",
+        ),
+        (
+            ItemWarning::SiteUrlChanged {
+                url: "http://other.test".into(),
+            },
+            "site_url_changed",
+            "WordPress booted and printed another site URL: http://other.test",
+        ),
+        (
+            ItemWarning::OwnershipNotChecked,
+            "ownership_not_checked",
+            "ownership was not checked",
+        ),
+    ];
+    for (applied, kind, text) in cases {
+        assert_eq!(item_warning(&applied), (kind, text.to_string()));
+    }
+}

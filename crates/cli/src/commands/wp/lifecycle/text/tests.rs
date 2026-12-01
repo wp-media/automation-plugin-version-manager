@@ -188,7 +188,7 @@ Results
   diagnose: apvm site test ftpsite
 1 done, 2 no-op, 2 blocked, 1 failed; 1 of 3 sites failed. Log: /logs/2026-11-30T10-00-00Z-activate.log
 ";
-    let text = result_text(&activation_report(), &StepActions::of(&plan), Some(&log()));
+    let text = result_text(&activation_report(), &PlanRecord::of(&plan), Some(&log()));
     assert_eq!(text, expected);
 }
 
@@ -212,15 +212,39 @@ Results
   ? s  c  unknown  outcome_unknown
 1 done, 1 skipped, 1 unknown.
 ";
-    assert_eq!(
-        result_text(&report, &StepActions::default(), None),
-        expected
-    );
+    assert_eq!(result_text(&report, &PlanRecord::default(), None), expected);
     let nothing = Report::new(OperationKind::Delete, vec![SiteReport::new("s")]);
     assert_eq!(
-        result_text(&nothing, &StepActions::default(), None),
+        result_text(&nothing, &PlanRecord::default(), None),
         "Nothing to do.\n"
     );
+}
+
+#[test]
+fn the_summary_says_nothing_to_do_only_when_no_site_failed() {
+    // Only an unreachable site: its failure, not "Nothing to do".
+    let mut down = SiteReport::new("down");
+    down.error = Some(SiteError::new(Code::SshTimeout, "late"));
+    let report = Report::new(OperationKind::Delete, vec![SiteReport::new("up"), down]);
+    assert_eq!(result_summary(&report, None), "1 of 2 sites failed.\n");
+    assert_eq!(
+        result_summary(&Report::new(OperationKind::Delete, Vec::new()), None),
+        "Nothing to do.\n"
+    );
+}
+
+#[test]
+fn the_dry_run_footer_says_what_applying_asks() {
+    let plan = plan_of(
+        uninstall(&["backwpup-pro"]),
+        &[site_with_pro("s", &backwpup("inactive"), "pro-de")],
+    );
+    let confirmation = Confirmation::of(&plan).expect("asks");
+    assert_eq!(
+        dry_run_footer(Some(&confirmation)),
+        "Dry run: nothing changed (applying asks: removes plugin data and files).\n"
+    );
+    assert_eq!(dry_run_footer(None), "Dry run: nothing changed.\n");
 }
 
 /// A report whose sites changed files as `changed` says.
