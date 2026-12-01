@@ -1131,7 +1131,7 @@ Family "backwpup"
 ### 6.11 Multisite (P10)
 
 - **Activation:** network-only plugins (`Network: true`, from the package or a constant headers snippet) are activated with `--network`; `--network` on a single site is an input error.
-- **Before destructive steps:** a constant snippet lists per-subsite activations (`get_sites()` × `active_plugins`, with URLs). Pass 1 also deactivates on each subsite (`--url=<subsite>`), verified by re-running the snippet.
+- **Before destructive steps:** a constant snippet lists per-subsite activations: every row of the `blogs` table with its routed URL (`domain` + `path`, `siteurl`'s scheme; never `home`) and its `active_plugins`, read with `$wpdb` from that site's own options table (one query per site, no `switch_to_blog`/object cache); a failed query ends the read with `Error:` (exit 1), never an empty list. Pass 1 also deactivates on each subsite (`--url=<subsite>`, only when that URL loads that site), verified by re-running the snippet with the same `--url`.
 
 ### 6.12 `apvm wp run` — WP-CLI passthrough
 
@@ -1848,16 +1848,10 @@ Tracks: **lib** = `apvm-sites`/core, **cli**, **napi**.
 - **Tests:** 39 CLI unit (`wp::lifecycle`: flow over a fake engine — dry run never asks or applies and ends with its footer, blocked dry run exit 1, no terminal refused before bind, declined exit 0 (+ aborted document with `--json`), confirmed/`-y` apply, no confirmation needed, OPcache note once and never in `--json`, item not done exit 1, `--json` stdout one document + question on stderr, JSON plan/result shapes (notes, site/batch warnings, step `action`/`plugin`, acting user), unknown targets refused before the engine/log, the real engine refuses unknown sites without connecting; `confirm`: the gate matrix, reasons per verb and switch, counts; `text`: plan and result snapshots, summary, dry-run footer, escaping, fallbacks, exits; `words`: every step/disposition/note/warning/item warning/user; `record`) + `args` `RunArgs`; lib: `PlanUser::of` (picked/missing/off), `BatchPlan::wp_user` from `SiteManager::plan`, `SiteReport::wp_user` from `apply` (acted / failed probe / not probed), report constructors.
 - **Depends:** P6.2, P5.2 · **Parallel:** P6.3, P6.4, P8.1
 
-#### P7.2 — cli: `apvm wp activate | deactivate`
-- **Goal:** activation as its own command, variant switch included.
-- **Changes:** `commands/wp/{activate,deactivate}.rs`; health check; `--no-load`; `SKILL.md`.
-- **Tests:** hermetic CLI; E2E:
-  - `basic` activates (option set, boots);
-  - `fatal-activate` fails, stays inactive, excerpt shown;
-  - `fatal-load` → `health_check_failed` + hint; `--no-load` recovers it;
-  - repeats are no-ops; `parent` before `child`;
-  - activating `guarded-pro` while `guarded` is active → switch (needs `-y` when non-TTY), and `guarded-pro`'s activation hook ran;
-  - the same with `--keep-siblings` → both active, the site boots, the plan note says which one runs; `activate guarded guarded-pro --keep-siblings` activates both.
+#### P7.2 — cli: `apvm wp activate | deactivate` ✅ (implemented 2026-11-30)
+- **Result:** `commands/wp/{activate,deactivate}.rs` (`ActivateArgs`: TARGETS, PLUGINS, `--network`, `--keep-siblings`, `--no-health-check`, RUN; `DeactivateArgs`: `--no-load`; each builds a `Job` → `lifecycle::execute_or_refuse` (a refused slug: exit 1, JSON with `--json`), `lifecycle::PLUGIN_FLAGS`); `RunArgs::lock_wait` (`--lock-wait <SECS>`, default 60 = `DEFAULT_LOCK_WAIT`, 0–86400: a bound so a typo never waits forever) → `ManagerEngine::new(…, lock_wait)` → `SessionOptions::with_lock_wait`; P7.1's `expect(dead_code)` removed. Text: after a `health_check_failed` item, `recover: apvm wp deactivate <slug> -s <site> --no-load (the plugin is not loaded, so its deactivation hook does not run)` (§6.14; text only, `--json` has the code); `SiblingStaysActive` note names the edition that runs (`… only one edition runs per request, backwpup-pro (WordPress loads it first)`: `active_plugins` is sorted by file, two family folders sort as `<slug>/`; `words::note` takes the item's slug). Lib (additive): `SiteManager::plan` runs the pure planner with no sites first, so a request no site can satisfy (unknown project, no slug) is refused before any site is contacted (it was probed first).
+- **Tests:** unit (`activate`/`deactivate` args → request/run, clap refusals, refused slugs; `args` `--lock-wait`; `text` recovery line only for `health_check_failed`; `words` which sibling loads first; `manager` bad request not probed); hermetic CLI (`cli_remote.rs`, fake-ssh + fake-wp + the real lock script): a switch refused without `-y`, dry-run footer, applied with `-y` (lock released, run log), repeat no-op; boot failure → `recover:` → `--no-load` (`--skip-plugins=hello` sent), `--no-health-check` sends no boot check; a held lock with `--lock-wait 0` → `site_locked` at once; absent → skipped; refusals before connecting. E2E `cli_wp_e2e.rs` (CI step "CLI activate/deactivate E2E"; shared harness helpers `crates/cli/tests/common/harness.rs`): `basic` hook once + no-op + deactivation hook; `parent` before `child`; `fatal-activate` failed (exit 254, excerpt), inactive; `fatal-load` → `health_check_failed` + `recover:`, a plain deactivate fails, `--no-load` recovers (hook not run); `guarded`/`guarded-pro` **installed as `backwpup`/`backwpup-pro`** (the CLI's families come from apvm's builders only): switch refused without `-y`, then done with pro's install routine logged at the boot check (pro 1.1.0); both named without `--keep-siblings` → `variant_conflict`, with it both active and booting; pro next to an active free with `--keep-siblings` → the note names pro, and `APVM_FX_GUARDED_LOADED` is `pro` with plugins loaded.
+- **For P7.3/P7.4:** same pattern (`Job` + `execute_or_refuse` + `PLUGIN_FLAGS`; `--allow-file-mods` goes on their args, not `RunArgs`); `lifecycle::run` refuses a request no site can satisfy (pure planner, no sites) before the run log or engine exists.
 - **Depends:** P7.1, P6.4 · **Parallel:** P6.3, P7.5, P8.1
 
 #### P7.3 — cli: `apvm wp uninstall | reset | delete`
@@ -1935,13 +1929,15 @@ Tracks: **lib** = `apvm-sites`/core, **cli**, **napi**.
   - extract `SourceArgs` from `BuildArgs` (behavior and existing tests unchanged);
   - pending plan → confirm → build (build spinner) → bind → apply; `--dry-run` never builds;
   - `SKILL.md`.
-- **Tests:** clap tests (sources, `--variants`, conflicts); `apvm build` tests untouched and green; gated `APVM_E2E_BUILD` release install.
+- **Re-confirm after bind:** a confirmation reason in the bound plan that the confirmed plan lacked (e.g. `network_restore` from a built network-only package, P10.1) asks again; without a TTY it refuses with `confirmation_required` unless `-y`.
+- **Tests:** clap tests (sources, `--variants`, conflicts); `apvm build` tests untouched and green; gated `APVM_E2E_BUILD` release install. Re-confirm: a bind that adds `network_restore` asks again (TTY), refuses `confirmation_required` (no TTY), applies with `-y`.
 - **Depends:** P8.3, P8.5 · **Parallel:** P8.7, P9.x
 
 #### P8.7 — napi: `apvm.installBuild`
 - **Goal:** build + install from Node.
 - **Changes:** `apvm.rs`, types, tests, README.
-- **Tests:** option validation (`variants` rules → `InvalidArg`); `dryRun` returns the plan without building; gated `APVM_E2E_BUILD` install.
+- **Re-confirm after bind:** as P8.6: a confirmation reason added by `bind` (e.g. `network_restore`) refuses with `confirmation_required` unless the call allowed it (`-y` equivalent).
+- **Tests:** option validation (`variants` rules → `InvalidArg`); `dryRun` returns the plan without building; gated `APVM_E2E_BUILD` install. A bind that adds `network_restore` → `confirmation_required` unless allowed.
 - **Depends:** P8.4, P8.5 · **Parallel:** P8.6, P9.x
 
 ### P9 — WP-CLI passthrough
@@ -1965,18 +1961,18 @@ Tracks: **lib** = `apvm-sites`/core, **cli**, **napi**.
 
 ### P10 — Multisite
 
-#### P10.1 — lib: facts and rules
+#### P10.1 — lib: facts and rules ✅ (implemented 2026-11-30)
 - **Goal:** §6.11 in probe + planner.
-- **Changes:** snippets (headers, subsite activations), probe/plan rules.
-- **Tests:** multisite planner tables; snippet parsing; `--network` on a single site → input error.
-- **WordPress user (rev 19):** network activation and deactivation need a super admin; P4.5's pick already is one on multisite. Test that a configured non-super-admin is `wp_user_invalid` on `multi`.
-- **Audit notes (rev 10):** subsites added as separate sites with the same `path` raise the same-WordPress warning (§4.2). That is correct (one plugins directory); document it in the multisite docs.
+- **Result:** snippets `PLUGIN_HEADERS` (`[{file_hex, network}]`, `network` = WordPress's `is_network_only_plugin()`) and `SUBSITE_ACTIVATIONS` (`{current, sites: [{id, url, active_hex}]}`: every `blogs` row, URL = the one WordPress routes (`domain`+`path`, `siteurl`'s scheme; never `home`, which may name another host), each site's `active_plugins` read with `$wpdb` from its own options table (`maybe_unserialize`, no `switch_to_blog`/object cache), non-string or empty entries left out as `is_plugin_active()` compares strictly; `Error: not a multisite`, exit 1, on a single site), `WpCommand::{plugin_headers, subsite_activations}` (reads), strict `parse::{plugin_headers, subsite_activations}` → `wp::{PluginHeaders, SubsiteActivations, Subsite}` (files as bytes; a URL breaking §7's rule kept as none). Planner: gate `ops::plan::MULTISITE_MUTATIONS = false` (crate-private `plan_gated` and `SiteManager::with_multisite_mutations` open it in tests); behind it: `SiteInput::{headers, subsites}`, `PendingReads::{headers, subsites}` (read by `SiteManager` after `Requires Plugins`), a site activation of a network-only plugin (package header; a build's at `bind`; else the read) becomes `--network` / `Verify::Active(Network)`; a restore of a site activation too, never silently: `PlanWarning::NetworkOnlyRestore` (CLI confirmation reason `network_restore`); before uninstall/reset/delete/reinstall, each other site that activated the plugin gets `Action::DeactivateSubsite { slug, subsite: SubsiteRef { id, url }, cause }` in pass 1 after the plugin's own (network) deactivation, `Verify::InactiveOnSubsite(id)`; a network-active plugin also in the current site's own list: the network step expects `Active(Site)` and a site deactivation follows; a reinstall adds `PlanNote::SubsiteActivationsNotRestored { sites }`; new `Undetermined::{NetworkOnlyUnknown, SubsiteUnreachable}`. Executor: `SUBSITE_ACTIVATIONS` read with the subsite's `--url` (`Session::run_at`) must report `current == id` (else `undetermined`: WordPress routes an unknown path to the main site; `routed`) and show it active (else `state_drifted`); lock kept after that read and after the command (`Halt::LockLost` → `site_locked`, nothing sent); command via `Session::run_on_subsite` (`--url=<subsite>`, `--user`), verified by the same read (`Observed::Subsite`, `decide`; misrouted re-read → unknown). CLI words/JSON: `deactivate_subsite` steps with `subsite: {id, url}`, notes/warnings `subsite_activations_not_restored`, `network_only_restore`. `--network` on a single site stays `invalid_input` (P6.1). Docs: `crates/sites/README.md`, skill `references/sites.md` (rev 10 note: subsites as separate sites with one `path` get the same-WordPress warning on purpose).
+- **Tests:** unit: snippet goldens/keys; parsers on real `multi` fixtures (`plugin-headers-multisite.json`, `subsite-activations-{multisite,subsite}.json`, `subsite-activations-single.stderr.txt`) and refused shapes; `wp::multisite`; planner tables (`ops::plan::tests::multisite`, 20: closed gate asks for no read, network-only, bind, subsite steps per removal and status, guards, unreachable URL); executor over `FakeSite` (`ops::apply::tests::multisite`: order, drift, refusal, lost, unreadable network); manager (reads only behind the open gate, network-only read, failed read fails the site); session `--url` override. E2E `tests/multisite_e2e.rs` (8, CI step "Multisite E2E"): both snippets on `multi`, a `--url` deactivation on `sub1`, the read on `single` refused, a site administrator `wp_user_invalid` ("not a super admin"), mutations still `multisite_unsupported`, sub1's URL kept with a foreign `home` (and an unknown path loads site 1), a network deactivation leaving the main site's own activation `active`, a missing subsite options table failing the read (`wp_command_failed`, exit 1).
+- **For P10.2:** remove `MULTISITE_MUTATIONS`, `plan_gated`'s flag, `with_multisite_mutations`, `BlockReason::MultisiteUnsupported`; the open-gate tests then run as they are. Known limits: multi-network installs (a plugin network-active on another network is not seen); one `SUBSITE_ACTIVATIONS` read (one query per site of the network) before and after each subsite step; output past 8 MiB (about 100,000 own activations network-wide) fails the read (`wp_command_failed`); option filters of must-use plugins are not applied (the database is read); a plain `deactivate` of a network-active plugin also in the current site's own list ends `failed` showing `active` (only removals read the network); a build's `NetworkOnlyRestore` appears at `bind`, after the confirmation (P8.x: confirm again).
 - **Depends:** P6.1, P4.2 · **Parallel:** P7.x, P8.x, P9.x
 
 #### P10.2 — Enable multisite mutations (lib + cli + napi tests)
 - **Goal:** remove `multisite_unsupported`.
 - **Changes:** plan guard removal; docs; `SKILL.md`; NAPI tests.
-- **Tests:** E2E on `multi`: `network-only` auto network-activates; a plugin active only on subsite 2 is deactivated there before uninstall, and its cleanup is verified.
+- **Re-confirm after bind:** builds on a multisite can add `network_restore` at `bind` (P10.1): the CLI and napi must ask again as P8.6/P8.7 say; verify it once mutations are open.
+- **Tests:** E2E on `multi`: `network-only` auto network-activates; a plugin active only on subsite 2 is deactivated there before uninstall, and its cleanup is verified. A reinstall from a network-only build of a site-active plugin asks again after bind (no TTY: `confirmation_required`, `-y` applies).
 - **Depends:** P10.1, P7.3, P8.3, P7.5 · **Parallel:** P8.6, P8.7, P9.x
 
 ### P11 — Docs and release 3.4.0

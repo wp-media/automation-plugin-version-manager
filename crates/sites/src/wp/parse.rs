@@ -27,6 +27,7 @@
 //!   never guessed from partial output, so noise never reads as "not
 //!   installed".
 
+mod multisite;
 mod scan;
 mod user;
 
@@ -44,6 +45,7 @@ use super::state::{
 use crate::allowlist;
 use crate::error::{Error, Result};
 use crate::problem::{printable, quoted};
+pub use multisite::{plugin_headers, subsite_activations};
 pub(crate) use scan::excerpt;
 use scan::{Scan, is_blank, lines, tail_excerpt};
 pub use user::{WpUserFacts, WpUserRef};

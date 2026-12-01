@@ -16,7 +16,7 @@ This crate produces the `apvm` binary. All heavy logic is delegated to [`apvm-co
 | `server`    | Manage the SSH servers of the site inventory, and test SSH to them          |
 | `site`      | Manage the WordPress sites of the site inventory, and probe them over SSH   |
 | `group`     | Manage the groups of sites of the site inventory (never connects to them)   |
-| `wp`        | Plugins on the inventory's sites, over SSH (`list`, `status`, `is-installed`, `is-active`) |
+| `wp`        | Plugins on the inventory's sites, over SSH (`list`, `status`, `is-installed`, `is-active`, `activate`, `deactivate`) |
 | `skill`     | Install or remove the Claude Code skill for apvm (project-local or global)  |
 | `update`    | Download and install the latest APVM release                                |
 | `uninstall` | Remove the APVM binary from this system                                     |
@@ -464,7 +464,7 @@ changes while you answer).
 
 Works on the plugins of the inventory's sites over SSH, as each site's
 identity (the probe of `site test`). `list`, `status`, `is-installed` and
-`is-active` are read-only.
+`is-active` are read-only; `activate` and `deactivate` change plugins.
 
 ```sh
 apvm wp list -s shop                              # every plugin, variants annotated
@@ -473,6 +473,8 @@ apvm wp list --all-sites --project backwpup --json
 apvm wp list --server eu-1 --status active -j 8
 apvm wp status -g qa backwpup-pro --expect active --variant pro-en --version 5.7.7
 apvm wp is-active -s shop backwpup-pro --quiet && echo "pro is active"
+apvm wp activate -g qa backwpup-pro -y            # switches an active backwpup off first
+apvm wp deactivate -s shop broken-plugin --no-load
 ```
 
 | Subcommand | Flags |
@@ -481,6 +483,8 @@ apvm wp is-active -s shop backwpup-pro --quiet && echo "pro is active"
 | `status` | targets; exactly one of `<SLUG>…`, `--project <NAME>`, `--all [--exclude <SLUG>,…]`; `--expect installed\|absent\|active\|active-network\|inactive`, `--version <VERSION>`, `--variant <VARIANT>`, `--json`, `-j`/`--jobs <N>` |
 | `is-installed <SLUG>…` | targets; `--quiet` (prints nothing) or `--json` |
 | `is-active <SLUG>…` | targets; `--network` (network-active only), `--quiet` or `--json` |
+| `activate` | targets; PLUGINS (as `status`); `--network`, `--keep-siblings`, `--no-health-check`; RUN: `--dry-run`, `-y`/`--yes`, `--json`, `-j`/`--jobs <N>`, `--lock-wait <SECS>` (default 60, 0–86400) |
+| `deactivate` | targets; PLUGINS; `--no-load`; RUN |
 
 Each site is probed, then `wp plugin list` runs with plugins skipped, then
 the shown plugins' variant markers are checked (`grep -F` as the identity,
@@ -519,6 +523,25 @@ installed`, `is-active` = `status --expect active` (`active-network` with
 "status", "version", "variant", "variant_known", "file", "check", "code",
 "message"}], "sites", "warnings", "log"}`. Full reference:
 [`references/sites.md`](../../.claude/skills/apvm-cli/references/sites.md#apvm-wp-status--is-installed--is-active--assertions).
+
+`activate` and `deactivate` plan first (probe + `wp plugin list` per
+site; the plan is printed), ask when needed (a BackWPup free/pro switch;
+without a terminal `-y` is required), then per site take the site lock
+(`--lock-wait`, then `site_locked`) and run each step in its own WP-CLI
+process as the site's WordPress user, verified by re-reading the plugin
+list. `activate` follows `Requires Plugins` order and, unless
+`--no-health-check`, checks after each activation that WordPress boots
+(`wp option get siteurl` with plugins loaded): a failure is
+`health_check_failed`, the plugin stays active and the result prints
+`recover: apvm wp deactivate <slug> -s <site> --no-load` (`--no-load`
+skips loading it, so its deactivation hook does not run). Activating
+`backwpup-pro` while `backwpup` is active switches `backwpup` off first
+(not turned back on if the activation fails); `--keep-siblings` keeps
+both. Results: `✓ shop  backwpup-pro  done  backwpup switched off ·
+activated · boots`; exit 0 when every item is done, no-op or skipped,
+else 1 (`--dry-run`: 1 when anything is blocked). `--json`: schema 1 (dry
+run, result or aborted). Full reference:
+[`references/sites.md`](../../.claude/skills/apvm-cli/references/sites.md#apvm-wp-activate--deactivate--change-plugins).
 
 ## Skill Command
 

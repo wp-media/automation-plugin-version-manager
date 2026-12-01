@@ -6,7 +6,8 @@
 //! ```text
 //! plan:   {schema, operation, dry_run: true, ok, confirmation: [reason]|null,
 //!          sites: [{site, wp_user, items: [{plugin, now, disposition, code, message,
-//!          steps: [{action, plugin, network, text}], notes: [{kind, message}]}],
+//!          steps: [{action, plugin, network, subsite: {id, url}|null, text}],
+//!          notes: [{kind, message}]}],
 //!          warnings: [{kind, message}]}], failed: [{site, code, message}],
 //!          warnings: [{kind, message}], log}
 //! result: {schema, operation, dry_run: false, ok, files_changed,
@@ -227,8 +228,19 @@ struct StepJson<'a> {
     plugin: &'a str,
     /// Network-wide (multisite).
     network: bool,
+    /// The other site of the network it acts on (`deactivate_subsite`).
+    subsite: Option<SubsiteJson<'a>>,
     /// The step in words, as the text plan shows it.
     text: String,
+}
+
+/// Another site of a multisite network.
+#[derive(Serialize)]
+struct SubsiteJson<'a> {
+    /// Its blog ID.
+    id: u64,
+    /// Its URL (`--url`), raw.
+    url: &'a str,
 }
 
 /// A note or warning.
@@ -450,7 +462,7 @@ fn item_plan_json<'a>(site: &'a SitePlan, index: usize, item: &'a PlanItem) -> I
         notes: item
             .notes
             .iter()
-            .map(|n| note_json(words::note(n)))
+            .map(|n| note_json(words::note(n, &item.slug)))
             .collect(),
     }
 }
@@ -468,10 +480,18 @@ fn step_json<'a>(action: &'a Action, item: &PlanItem) -> StepJson<'a> {
         }
         _ => false,
     };
+    let subsite = match action {
+        Action::DeactivateSubsite { subsite, .. } => Some(SubsiteJson {
+            id: subsite.id.get(),
+            url: &subsite.url,
+        }),
+        _ => None,
+    };
     StepJson {
         action: words::action_kind(action),
         plugin: action.slug().as_str(),
         network,
+        subsite,
         text: words::step_text(action, &item.slug),
     }
 }
@@ -585,7 +605,7 @@ fn item_result_json<'a>(
         notes: plan
             .notes(site, &item.slug)
             .iter()
-            .map(|n| note_json(words::note(n)))
+            .map(|n| note_json(words::note(n, &item.slug)))
             .collect(),
         warnings: item
             .warnings
@@ -661,5 +681,39 @@ mod tests {
             ]
         );
         assert!(batch_warnings(&[], &[]).is_empty());
+    }
+
+    #[test]
+    fn a_subsite_step_names_its_site_and_raw_url() {
+        let plan = crate::commands::wp::lifecycle::fixtures::plan_of(
+            crate::commands::wp::lifecycle::fixtures::uninstall(&["a"]),
+            &[crate::commands::wp::lifecycle::fixtures::site(
+                "s",
+                &[("a/a.php", "inactive", "1")],
+            )],
+        );
+        let item = &plan.sites()[0].items[0];
+        let action = Action::DeactivateSubsite {
+            slug: slug("a"),
+            subsite: apvm_sites::ops::model::SubsiteRef {
+                id: std::num::NonZeroU64::new(2).unwrap(),
+                url: "http://m.test/sub1/".into(),
+            },
+            cause: apvm_sites::ops::model::Cause::Requested,
+        };
+        let json = serde_json::to_value(step_json(&action, item)).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "action": "deactivate_subsite",
+                "plugin": "a",
+                "network": false,
+                "subsite": {"id": 2, "url": "http://m.test/sub1/"},
+                "text": "deactivate on site 2 (http://m.test/sub1/)"
+            })
+        );
+        let plain = Action::Uninstall { slug: slug("a") };
+        let json = serde_json::to_value(step_json(&plain, item)).unwrap();
+        assert_eq!(json["subsite"], serde_json::Value::Null);
     }
 }
