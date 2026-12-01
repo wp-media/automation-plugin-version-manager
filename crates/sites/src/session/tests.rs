@@ -473,3 +473,42 @@ async fn a_subsite_command_replaces_the_sites_url_and_keeps_its_guards() {
     assert_eq!(error.code(), Code::InvalidInput);
     assert_eq!((fake.calls().len(), other_fake.remaining()), (calls, 0));
 }
+
+#[tokio::test]
+async fn a_read_on_a_subsite_replaces_the_sites_url_and_names_no_user() {
+    let fake = FakeTransport::new(replies([Reply::ok(LIST), Reply::ok("{}")]));
+    let session = open(&fake).await;
+    let plugins = session.plugin_list().await.unwrap();
+    let command = WpCommand::subsite_activations();
+    let run = session
+        .run_at(&command, "http://single.test/sub1/")
+        .await
+        .unwrap();
+    assert_eq!(run.kind(), CommandKind::SubsiteActivations);
+    let script = last_script(&fake);
+    assert_eq!(script.matches("--url=").count(), 1, "{script}");
+    assert!(
+        script.contains("--url='http://single.test/sub1/' 'eval'"),
+        "{script}"
+    );
+    assert!(!script.contains("--user="), "{script}");
+    let calls = fake.calls().len();
+    // A URL that breaks the rule, and a command that names a plugin:
+    // refused before anything runs.
+    let error = session
+        .run_at(&command, "ftp://single.test/")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::InvalidInput);
+    let target = plugins.resolve(&Slug::new("akismet").unwrap()).unwrap();
+    let resolved = session.target(&target).unwrap();
+    let error = session
+        .run_at(
+            &WpCommand::requires_plugins(resolved),
+            "http://single.test/sub1/",
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::InvalidInput);
+    assert_eq!(fake.calls().len(), calls);
+}

@@ -506,7 +506,7 @@ Pure, no I/O: the commands apvm runs, and strict parsers for what they print
 | Type | What it is |
 |---|---|
 | `WpCommand` | every command the lifecycle needs, built from typed values only (`Slug`, `StagedZip`): `plugin list --format=json --fields=name,status,version,file,title --skip-update-check --skip-plugins --skip-themes`, `cli version`, `eval` of the constant `snippets::SITE_FACTS`, `option get siteurl` (boot check), `plugin activate`/`deactivate` (`--network`, `--skip-plugins=<slug>`), `plugin uninstall [--skip-delete]` (`reset`: plugin files kept, translations deleted), `plugin delete`, `plugin install <staged zip> [--force]`, `plugin get <slug> --fields=name,requires_plugins`, `eval` of the constants `snippets::REGULAR_PLUGINS`, `snippets::PLUGIN_HEADERS` and `snippets::SUBSITE_ACTIVATIONS`. One slug per process; never `--all`, `--exclude`, `--deactivate`, `--uninstall` or `--activate`. `CommandKind` says which are reads (retried, no lock: plugins skipped), which load plugins (the boot check and mutations) and which change files |
-| `PluginHeaders`, `SubsiteActivations`, `Subsite` | multisite facts (plan §6.11): which plugin files WordPress's `is_network_only_plugin()` calls network-only, and every site of the network (`get_sites()`, unbounded) with its URL (WP-CLI `site list`'s; none when it breaks the `--url` rule) and its own `active_plugins`; files kept as bytes (read in hexadecimal). `SUBSITE_ACTIVATIONS` fails (exit 1) on a single site |
+| `PluginHeaders`, `SubsiteActivations`, `Subsite` | multisite facts (plan §6.11): which plugin files WordPress's `is_network_only_plugin()` calls network-only, and every site of the network (the `blogs` table, unbounded) with the URL WordPress routes to it (`domain` + `path`, never `home`; none when it breaks the `--url` rule) and its own `active_plugins` (read per site with `$wpdb`, no object cache); files kept as bytes (read in hexadecimal). `SUBSITE_ACTIVATIONS` fails (exit 1) on a single site. Limits: one query per site; output past 8 MiB (about 100,000 own activations network-wide) fails the read (`wp_command_failed`), never guessed |
 | `StagedZip` | re-export of `remote::StagedZip`, the only zip `plugin install` takes |
 | `WpSite` | a site's hermetic `WpCli` base (no arguments); `command()` appends a `WpCommand` |
 | `parse::{plugin_list, regular_plugins, cli_version, site_facts, requires_plugins, boot_check, plugin_headers, subsite_activations}` | read a `CommandOutput` (exit status, stdout after the nonce, stderr). PHP notices before or after the one-line payload (the PHP 8.5 `Deprecated:` line, shutdown warnings, `PHP Warning:  …`, multi-line messages, PHP and Xdebug stack traces) and byte-order marks are skipped and returned as `Notices`; a non-zero exit, empty output, only notices, an HTML page, any other line, two payloads, truncated or invalid JSON, missing, unknown, duplicate or mistyped fields, and rows whose name does not match their file are refused. Site facts are observations: absolute paths and non-empty URLs without control characters, canonical or not (the `*_realpath` facts are canonical). The boot check passes when `option get siteurl` exits 0 and prints one `http(s)://` line (a plugin can print a page and `exit` with status 0); a different siteurl is a warning. It catches fatals, `die()`, HTML and empty output, not a plugin faking a boot. `Requires Plugins` is read as WordPress reads it |
@@ -604,14 +604,22 @@ action and one `Verify` predicate each, with `guards`), notes and warnings.
   plugin (its package's `Network` header, else the `PLUGIN_HEADERS` read:
   `pending_reads.headers`) is activated with `--network` and verified
   `active-network` (WP-CLI network-activates it anyway); a built package's
-  header applies at `bind`. Before an uninstall, reset, delete or reinstall,
-  every other site that activated the plugin on its own
-  (`SUBSITE_ACTIVATIONS`: `pending_reads.subsites`) gets a pass-1
-  `DeactivateSubsite` step (`--url=<subsite>`, after the plugin's own
-  network deactivation), verified by re-reading the snippet
-  (`Verify::InactiveOnSubsite`); a site without a usable URL, or a plugin
-  the headers read does not list, is `undetermined`. `--network` on a
-  single site is `invalid_input`.
+  header applies at `bind`. A restore of a site activation of such a
+  plugin is never widened silently: `--network` plus
+  `PlanWarning::NetworkOnlyRestore` (the CLI asks first). Before an
+  uninstall, reset, delete or reinstall, every other site that activated
+  the plugin on its own (`SUBSITE_ACTIVATIONS`: `pending_reads.subsites`)
+  gets a pass-1 `DeactivateSubsite` step (`--url=<subsite>`, after the
+  plugin's own network deactivation), run only when the snippet read with
+  that `--url` loaded that very site (else `undetermined`: WordPress
+  routes an unknown path to the main site) and shows it active there,
+  verified by the same read (`Verify::InactiveOnSubsite`); a network-active
+  plugin the current site also activated on its own is then deactivated
+  there too (the network step expects `active`). A reinstall notes the
+  sites whose own activation it does not restore
+  (`PlanNote::SubsiteActivationsNotRestored`). A site without a usable URL,
+  or a plugin the headers read does not list, is `undetermined`.
+  `--network` on a single site is `invalid_input`.
 
 ## Ownership (`ops::ownership`)
 

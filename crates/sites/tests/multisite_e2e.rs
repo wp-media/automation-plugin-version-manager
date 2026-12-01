@@ -4,8 +4,12 @@
 //!
 //! - `PLUGIN_HEADERS` reads `Network: true` as WordPress does;
 //! - `SUBSITE_ACTIVATIONS` lists each site's own activations with the URL
-//!   WP-CLI's `site list` prints, from the main site and from `sub1`; on a
-//!   single site it is an error, never an empty network;
+//!   WordPress routes to it (`domain` + `path`, kept when `home` names
+//!   another host), from the main site and from `sub1`; with `--url` it
+//!   reports the site that URL loaded (an unknown path: the main site); on
+//!   a single site it is an error, never an empty network;
+//! - a network deactivation leaves the main site's own activation `active`
+//!   (the planner's extra site deactivation);
 //! - a deactivation run on `sub1` with `--url` (`Session::run_on_subsite`)
 //!   removes the activation there, as the snippet then shows;
 //! - a configured WordPress user who is a site administrator but not a
@@ -416,4 +420,97 @@ async fn multisite_changes_stay_blocked_until_p10_2() {
         Disposition::Blocked(BlockReason::MultisiteUnsupported)
     );
     assert!(site.steps.is_empty() && site.pending_reads.is_empty());
+}
+
+#[tokio::test]
+async fn a_subsites_url_is_the_one_wordpress_routes_to_it_whatever_its_home() {
+    let Some(harness) = Harness::get() else {
+        return;
+    };
+    let _serial = SERIAL.lock().await;
+    let _reset = ResetMulti;
+    // `home` names another host and path: `--url` with it would not load
+    // sub1.
+    harness.root(&format!(
+        "{WP} --url=http://multi.test/sub1/ option update home http://elsewhere.test/other/"
+    ));
+    let sandbox = sandbox();
+    let inventory = inventory(&harness, sandbox.path(), "multi", |_| {});
+    let transport = transport(&inventory, sandbox.path());
+    let session = Session::open(&transport, &inventory.resolve_site("multi").unwrap())
+        .await
+        .unwrap();
+    let read = |url: &'static str| {
+        let session = &session;
+        async move {
+            let run = match url {
+                "" => session.run(&WpCommand::subsite_activations()).await,
+                url => session.run_at(&WpCommand::subsite_activations(), url).await,
+            };
+            parse::subsite_activations(&run.unwrap().output())
+                .unwrap()
+                .value
+        }
+    };
+    let network = read("").await;
+    let sub1 = network.site(std::num::NonZeroU64::new(2).unwrap()).unwrap();
+    assert_eq!(sub1.url(), Some("http://multi.test/sub1/"));
+    // That URL loads sub1; an unknown path loads the main site, which the
+    // executor's routing check refuses.
+    assert_eq!(read("http://multi.test/sub1/").await.current().get(), 2);
+    assert_eq!(read("http://multi.test/nosuch/").await.current().get(), 1);
+}
+
+#[tokio::test]
+async fn a_network_deactivation_leaves_the_current_sites_own_activation() {
+    let Some(harness) = Harness::get() else {
+        return;
+    };
+    let _serial = SERIAL.lock().await;
+    let _reset = ResetMulti;
+    install(&harness, "apvm-ms-site", false);
+    // Network-active, and in the main site's own list too (as the
+    // dashboard leaves it; WP-CLI's `--network` drops the site's entry, so
+    // the option is written directly).
+    harness.root(&format!(
+        "{WP} --url=http://multi.test plugin activate apvm-ms-site --network && \
+         {WP} --url=http://multi.test option update active_plugins \
+         '[\"apvm-ms-site/apvm-ms-site.php\"]' --format=json"
+    ));
+    let sandbox = sandbox();
+    let inventory = inventory(&harness, sandbox.path(), "multi", |_| {});
+    let transport = transport(&inventory, sandbox.path());
+    let session = Session::open(&transport, &inventory.resolve_site("multi").unwrap())
+        .await
+        .unwrap();
+    let status = async || {
+        let plugins = session.plugin_list().await.unwrap();
+        plugins
+            .list()
+            .resolve(&slug("apvm-ms-site"))
+            .map(|r| r.row().status().as_str().to_string())
+            .unwrap()
+    };
+    assert_eq!(status().await, "active-network");
+    // The main site's own list names it (the planner's cue).
+    let run = session
+        .run(&WpCommand::subsite_activations())
+        .await
+        .unwrap();
+    let network = parse::subsite_activations(&run.output()).unwrap().value;
+    let main = network.site(network.current()).unwrap();
+    assert!(main.is_active("apvm-ms-site/apvm-ms-site.php"));
+    let deactivate = async |scope| {
+        let plugins = session.plugin_list().await.unwrap();
+        let target = plugins.resolve(&slug("apvm-ms-site")).unwrap();
+        let op = TargetOp::Deactivate(scope, DeactivateMode::Load);
+        let run = session.run_on(&target, op).await.unwrap();
+        assert_eq!(run.exit_code(), 0);
+    };
+    // Network-deactivated: still `active` on the main site.
+    deactivate(ActivationScope::Network).await;
+    assert_eq!(status().await, "active");
+    // Its own deactivation follows: inactive.
+    deactivate(ActivationScope::Site).await;
+    assert_eq!(status().await, "inactive");
 }

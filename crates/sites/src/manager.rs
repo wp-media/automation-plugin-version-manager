@@ -824,7 +824,7 @@ impl<'t> OpenSite<'t> {
         if pending.subsites && self.input.subsites.is_none() {
             step_of(reporter, &site, "reading the network's activations");
             let subsites = commands
-                .retrying(retries, || commands.subsite_activations(session))
+                .retrying(retries, || commands.subsite_activations(session, None))
                 .await
                 .map_err(|error| fail(SiteError::from(&error)))?;
             self.input.subsites = Some(subsites);

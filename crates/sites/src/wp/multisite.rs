@@ -87,9 +87,10 @@ impl Subsite {
         self.id
     }
 
-    /// Its URL (`http://example.com/sub1/`), as WP-CLI's `site list`
-    /// prints it; `None` when apvm cannot pass it as `--url` (not valid
-    /// UTF-8, or it breaks the URL rule of plan §7).
+    /// Its URL (`http://example.com/sub1/`): its `domain` and `path`,
+    /// the URL WordPress routes to it (never its `home` option, which may
+    /// name another host or path); `None` when apvm cannot pass it as
+    /// `--url` (not valid UTF-8, or it breaks the URL rule of plan §7).
     pub fn url(&self) -> Option<&str> {
         self.url.as_deref()
     }

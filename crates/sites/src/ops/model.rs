@@ -694,6 +694,13 @@ pub enum PlanNote {
         /// The package's version (a build's once bound).
         to_version: Option<String>,
     },
+    /// A reinstall on a multisite deactivates the plugin on these sites of
+    /// the network, which had activated it on their own (plan §6.11); it
+    /// does not activate it there again.
+    SubsiteActivationsNotRestored {
+        /// Their blog IDs, ascending.
+        sites: Vec<NonZeroU64>,
+    },
 }
 
 /// Something about a site's plan worth telling the user; it blocks nothing.
@@ -772,6 +779,14 @@ pub enum PlanWarning {
         name: Slug,
         /// The other plugins' main files, quoted and escaped.
         files: Vec<String>,
+    },
+    /// On a multisite, a restored site activation of a network-only
+    /// plugin is a network activation (`--network`): WordPress activates
+    /// such a plugin network-wide only (plan §3.5, §6.11), so a plugin
+    /// that was active on this site alone becomes active on every site.
+    NetworkOnlyRestore {
+        /// The plugin.
+        slug: Slug,
     },
     /// Batch level: sites of one server whose probes found the same
     /// plugins directory (its physical path), so one WordPress install
