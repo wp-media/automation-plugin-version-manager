@@ -37,6 +37,11 @@ tempfile = { workspace = true }
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true }
 
+[features]
+# A fake WordPress site and the manager's transport seam for other crates'
+# tests (`test_support`); never enabled in release builds.
+test-support = []
+
 [dev-dependencies]
 # PID-file and heartbeat helpers for the transport's kill tests
 apvm-process = { workspace = true, features = ["test-support"] }

@@ -125,6 +125,9 @@ async fn bad_targets_reach_nothing() {
         .unwrap_err();
     assert_eq!(error.code(), Code::InvalidInput);
     assert!(one.ops().is_empty());
+    assert_eq!(one.state.lock().unwrap().probes.len(), probes(1).len());
+    // Left unused on purpose: the fake fails a test that leaves any.
+    one.with(|state| state.probes.clear());
 }
 
 #[test]

@@ -53,6 +53,8 @@ tempfile = { workspace = true }
 reqwest = { workspace = true }
 
 [dev-dependencies]
+# A fake WordPress site behind the real SiteManager, for the deploy tests
+apvm-sites = { workspace = true, features = ["test-support"] }
 # PID-file helpers for tests that check a cancelled step's process stopped
 apvm-process = { workspace = true, features = ["test-support"] }
 # Lets cache tests checkpoint and damage a live cache database in place.
