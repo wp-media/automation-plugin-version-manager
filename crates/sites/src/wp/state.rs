@@ -627,6 +627,16 @@ impl PluginList {
         self.unreadable.len()
     }
 
+    /// The statuses of the [`PluginList::unnamed`] rows `--all` would
+    /// consider: not must-use plugins or drop-ins (regular plugins, and
+    /// statuses this build does not know).
+    pub(crate) fn unreadable_fetchable(&self) -> impl Iterator<Item = &PluginStatus> {
+        self.unreadable
+            .iter()
+            .map(|row| &row.status)
+            .filter(|status| fetchable(status))
+    }
+
     /// The file names of the unreadable rows, where the read reported them
     /// ([`WpCommand::regular_plugins`](super::WpCommand::regular_plugins)),
     /// decoded with replacement characters and escaped for display.
@@ -1062,6 +1072,26 @@ mod tests {
         .unwrap();
         assert_eq!(list.rows().len(), 4);
         assert_eq!(list.unnamed(), 2);
+        assert_eq!(list.unreadable_fetchable().count(), 0, "must-use rows");
+        let mixed = PluginList::new(
+            Vec::new(),
+            vec![
+                mu_unreadable(),
+                UnreadableRow::new(PluginStatus::Inactive, None),
+                UnreadableRow::new(PluginStatus::Unknown("paused".into()), None),
+                UnreadableRow::new(PluginStatus::Dropin, None),
+            ],
+        )
+        .unwrap();
+        let fetchable: Vec<_> = mixed.unreadable_fetchable().collect();
+        assert_eq!(mixed.unnamed(), 4);
+        assert_eq!(
+            fetchable,
+            [
+                &PluginStatus::Inactive,
+                &PluginStatus::Unknown("paused".into())
+            ]
+        );
         let found = list.find(&slug("hello")).found().unwrap();
         assert_eq!(found.file(), "hello.php");
         assert!(list.find(&slug("Hello")).is_absent());
