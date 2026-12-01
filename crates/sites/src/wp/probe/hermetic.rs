@@ -19,10 +19,10 @@ use crate::inventory::{Defaults, Inventory, RunAs, Server, Site, SshSettings, Wp
 use crate::remote::{HostKeyPolicy, SshOptions, SshTransport};
 
 /// The real tools the remote side may run.
-const TOOLS: [&str; 20] = [
+const TOOLS: [&str; 21] = [
     "sh", "id", "stat", "readlink", "printenv", "env", "test", "df", "cat", "sleep",
     // The site lock's script (apply's hermetic tests).
-    "ls", "mkdir", "mv", "rm", "rmdir", "mktemp", "find", "sed", "head", "date",
+    "ls", "mkdir", "mv", "rm", "rmdir", "mktemp", "find", "sed", "head", "date", "touch",
 ];
 /// A system user present on macOS and Linux (uid 1 on both).
 const OTHER_USER: &str = "daemon";

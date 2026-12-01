@@ -5,6 +5,8 @@
 //! acquire ──mkdir──► Held ──release (token matches)──► Released
 //!    │ busy: wait (1 s, 2 s, 4 s, then 5 s polls) up to `lock_wait`, else site_locked
 //!    │ a stale lock of this identity (> 30 min): broken, with a warning
+//!    │            Held ──keep (due every 2 min: refresh)──► Held
+//!    │            Held ──keep: gone, another holder's, or failed──► the site's rest stops
 //!    └──────────── Held ──leave (an in-flight command)──► left to expire
 //! ```
 //!
@@ -22,6 +24,13 @@
 //!   `site_locked`; each new holder seen is passed to the caller (to print
 //!   it). Another account's entry at the lock's name (a sticky `/tmp`) is
 //!   reported, never removed.
+//! - **Heartbeat:** a lock is stale 30 minutes after it was taken or last
+//!   refreshed (the directory's mtime). The executor calls
+//!   [`SiteLock::keep`] before each step it attempts; at most
+//!   every [`REFRESH_EVERY`] it refreshes the lock (`touch`, only while
+//!   the token is this run's), else it is a no-op. A lock no longer this
+//!   run's, or a refresh that failed, stops the site's remaining items
+//!   (`site_locked`).
 //! - **Release:** [`SiteLock::release`] removes the lock only while its
 //!   token is this run's (a lock another run broke as stale and retook is
 //!   left alone, with a warning); [`SiteLock::leave`] sends nothing, for a
@@ -34,12 +43,14 @@
 //! retried (taking a lock changes the site).
 
 use std::fmt;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::time::{Instant, sleep};
 
 use crate::error::{Error, Result};
 use crate::inventory::ResolvedSite;
+use crate::ops::apply::Heartbeat;
 use crate::problem::{printable, quoted};
 use crate::remote::call::{call_steps, last_line};
 use crate::remote::lock::{
@@ -47,12 +58,24 @@ use crate::remote::lock::{
 };
 use crate::remote::staging::GUARD_REFUSED;
 use crate::remote::steps::{StepOutput, Steps};
-use crate::remote::{HolderInfo, Identity, LockHolder, LockName, LockToken, Transport};
+use crate::remote::{BoxFuture, HolderInfo, Identity, LockHolder, LockName, LockToken, Transport};
 use crate::wp::probe::{self, SiteProbe};
 
 /// How old a lock must be before another run of the same identity breaks
 /// it (longer than any operation; the lock script's `-mmin +30`).
 pub const STALE_AFTER: Duration = Duration::from_secs(30 * 60);
+
+/// The least time between two refreshes of a held lock
+/// ([`SiteLock::keep`]). The lock's age when a step ends is at most this
+/// plus the step, which must stay under [`STALE_AFTER`]. With the default
+/// timeouts a step is one command (300 s, or 900 s for an install) and
+/// its verifying read (300 s; 600 s when the regular-plugins read is
+/// needed too): at most 25 minutes, so 2 minutes keeps the lock under 27.
+/// Reads retried after timeouts, or a `command_timeout_secs` raised past
+/// that, can outlast the 30 minutes in one step: another run may then
+/// break the lock as stale mid-step, and the next `keep` stops the site.
+/// Refreshing costs one call at most every 2 minutes.
+pub const REFRESH_EVERY: Duration = Duration::from_secs(2 * 60);
 
 /// How long [`SiteLock::acquire`] waits for a busy lock by default (the
 /// CLI's `--lock-wait`).
@@ -183,12 +206,25 @@ pub enum LockFailure {
     Failed {
         /// The lock's path.
         path: String,
-        /// `take`, `release` or `read`.
+        /// `take`, `refresh`, `release` or `read`.
         step: &'static str,
         /// The script's exit status.
         status: i32,
         /// Its last stderr line, escaped.
         line: Option<String>,
+    },
+    /// The held lock is no longer this run's (`site_locked`): it was
+    /// removed, or another holder has it (broken as stale and taken).
+    #[error(
+        "the site lock {} is no longer this run's: {}",
+        quoted(path),
+        lost(holder)
+    )]
+    Lost {
+        /// The lock's path.
+        path: String,
+        /// Who holds it now (`None`: nobody, it is gone).
+        holder: Option<LockHolder>,
     },
     /// A lock command printed what apvm cannot read with certainty
     /// (`site_locked`).
@@ -199,7 +235,7 @@ pub enum LockFailure {
     Unreadable {
         /// The lock's path.
         path: String,
-        /// `take`, `release` or `read`.
+        /// `take`, `refresh`, `release` or `read`.
         step: &'static str,
         /// Why, escaped.
         reason: String,
@@ -226,6 +262,18 @@ fn busy(holder: &Option<LockHolder>) -> String {
     holder
         .as_ref()
         .map_or_else(|| "held".into(), ToString::to_string)
+}
+
+/// `it is gone`, or who holds the lock now.
+///
+/// # Arguments
+///
+/// * `holder` - The holder now, if any
+fn lost(holder: &Option<LockHolder>) -> String {
+    holder.as_ref().map_or_else(
+        || "it is gone".into(),
+        |holder| format!("it is {holder} now"),
+    )
 }
 
 /// `: <line>` when there is one.
@@ -339,6 +387,9 @@ pub struct SiteLock<'t> {
     token: LockToken,
     /// Findings so far.
     warnings: Vec<LockWarning>,
+    /// When the lock was last known to be refreshed: the start of the
+    /// call that took or refreshed it (so never later than its mtime).
+    refreshed: Mutex<Instant>,
 }
 
 impl fmt::Debug for SiteLock<'_> {
@@ -348,6 +399,7 @@ impl fmt::Debug for SiteLock<'_> {
             .field("site", &self.site)
             .field("token", &self.token)
             .field("warnings", &self.warnings)
+            .field("refreshed", &self.refreshed)
             .finish_non_exhaustive()
     }
 }
@@ -391,14 +443,15 @@ impl<'t> SiteLock<'t> {
         let mut delay = FIRST_POLL;
         let mut warnings = Vec::new();
         let mut seen: Option<Option<LockHolder>> = None;
-        loop {
+        let taken = loop {
+            let sent = Instant::now();
             let (attempt, broken) = try_take(transport, &site, &token, holder).await?;
             warnings.extend(broken.map(|holder| LockWarning::StaleRemoved {
                 path: site.path.clone(),
                 holder,
             }));
             let current = match attempt {
-                Attempt::Taken => break,
+                Attempt::Taken => break sent,
                 Attempt::Busy(current) => current,
             };
             let waited = start.elapsed();
@@ -415,13 +468,40 @@ impl<'t> SiteLock<'t> {
             }
             sleep(delay.min(left)).await;
             delay = (delay * 2).min(LAST_POLL);
-        }
+        };
         Ok(Self {
             transport,
             site,
             token,
             warnings,
+            refreshed: Mutex::new(taken),
         })
+    }
+
+    /// Keep the lock before a step: refresh it when
+    /// [`REFRESH_EVERY`] passed since it was taken or last refreshed, else
+    /// nothing is sent.
+    ///
+    /// # Errors
+    ///
+    /// [`LockFailure::Lost`] when the lock is gone or another holder's;
+    /// any failure of the refresh (the lock cannot be confirmed as this
+    /// run's). Either way the caller sends nothing more under it.
+    pub async fn keep(&self) -> Result<()> {
+        let last = *self
+            .refreshed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if last.elapsed() < REFRESH_EVERY {
+            return Ok(());
+        }
+        let sent = Instant::now();
+        refresh(self.transport, &self.site, &self.token).await?;
+        *self
+            .refreshed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = sent;
+        Ok(())
     }
 
     /// The lock's site.
@@ -480,6 +560,13 @@ impl<'t> SiteLock<'t> {
     }
 }
 
+impl Heartbeat for SiteLock<'_> {
+    /// [`SiteLock::keep`], its error as text.
+    fn beat(&self) -> BoxFuture<'_, std::result::Result<(), String>> {
+        Box::pin(async move { self.keep().await.map_err(|error| error.to_string()) })
+    }
+}
+
 /// One try to take the lock.
 ///
 /// # Arguments
@@ -535,6 +622,34 @@ pub async fn read(transport: &dyn Transport, site: &LockSite) -> Result<Option<L
         LOCK_ABSENT => Ok(None),
         status => Err(unexpected(site, step, status)),
     }
+}
+
+/// Refresh the age of `site`'s lock while its token is `token`.
+///
+/// # Arguments
+///
+/// * `transport` - Where the site's server is
+/// * `site` - The site
+/// * `token` - This holder's token
+///
+/// # Errors
+///
+/// [`LockFailure::Lost`] when the lock is gone or another holder's;
+/// [`Error::Lock`] (a failed or unreadable command, an unsafe temporary
+/// directory); a transport failure.
+async fn refresh(transport: &dyn Transport, site: &LockSite, token: &LockToken) -> Result<()> {
+    let step = "refresh";
+    let (status, output) = run(transport, site, LockCommand::Refresh { token }, step).await?;
+    let holder = match status {
+        0 => return Ok(()),
+        LOCK_ABSENT => None,
+        LOCK_BUSY | LOCK_CHANGED => output.current,
+        status => return Err(unexpected(site, step, status)),
+    };
+    Err(fail(LockFailure::Lost {
+        path: site.path.clone(),
+        holder,
+    }))
 }
 
 /// Remove `site`'s lock when its holder's token is `token` (`None`: a

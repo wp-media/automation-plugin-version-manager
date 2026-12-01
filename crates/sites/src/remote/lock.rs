@@ -6,10 +6,11 @@
 //!   two inventory sites that are one WordPress install through other
 //!   spellings or links share one lock (rev 8 audit). Hexadecimal only: no
 //!   name trick reaches a command.
-//! - [`LockCommand`]: the lock's three actions, each one guarded script
+//! - [`LockCommand`]: the lock's four actions, each one guarded script
 //!   ([`LOCK`], behind the temporary directory's check,
 //!   [`tmp_guard_walk!`]) run as the site's identity: take the lock, remove
-//!   it when its holder's token is the given one, read it.
+//!   it or refresh its age when its holder's token is the given one, read
+//!   it.
 //! - [`LockHolder`]: what a lock says about its holder, read from the
 //!   script's output ([`parse`]).
 //!
@@ -48,36 +49,53 @@ pub(crate) const LOCK_CHANGED: i32 = 68;
 
 /// The lock script (plan §6.13), run as the identity: the temporary
 /// directory's check ([`tmp_guard_walk!`]), then the action `$3` on
-/// `./<name>` (`$4`) in that directory:
+/// `./<name>` (`$4`) in that directory. A lock is *stale* when its
+/// directory's mtime is more than 30 minutes old (`find -prune -mmin
+/// +30`): it is set when the holder is written and by each `refresh`.
 ///
 /// - `lock` (`$5` token, `$6` user@host, `$7` pid, `$8` operation):
 ///   `mkdir -m 700` (atomic); on success the `holder` file gets `token=`,
 ///   `by=`, `pid=`, `operation=` and `started=` (the server's UTC time,
 ///   RFC 3339) lines, exit 0 (a holder that cannot be written removes the
-///   new directory: exit 1). Else, when the entry is this identity's
-///   directory (`mine`: `ls -ldn`, never through a link) and older than
-///   30 minutes (`find -prune -mmin +30`: its mtime is when the holder was
-///   written), it is broken: moved into a private `apvm-lock-brk.*`
-///   directory (`mktemp -d`), removed only if the moved lock still has
-///   the token read before (so a lock another run took in between is put
-///   back: `mv -T`, else, where `mv` has no `-T` (BSD), a plain `mv` once
-///   the name is still free; left with a message when the name was taken
-///   meanwhile), its description printed
-///   after a `broken` line, and `mkdir` is tried once more. A lock that is
-///   still held: its description (none when it vanished meanwhile), exit
+///   new directory: exit 1). A failed `mkdir` whose name is free again
+///   (the holder released it meanwhile) is tried again, up to 3 times in
+///   all. When the entry is this identity's directory (`mine`: `ls -ldn`,
+///   never through a link) and stale, it is broken: moved into a private
+///   `apvm-lock-brk.*` directory (`mktemp -d`) and removed only if the
+///   moved lock still has the token read before **and** is still stale
+///   (an mtime survives a rename; checked on APFS, GNU coreutils 9.7 and
+///   busybox), so a lock another run took in between, even one without a
+///   holder yet, is put back. Then its description is printed after a
+///   `broken` line and `mkdir` is tried once more. A lock that is still
+///   held: its description (none when it vanished meanwhile), exit
 ///   [`LOCK_BUSY`].
 /// - `remove` (`$5` token, empty for a holder without one): no entry →
 ///   [`LOCK_ABSENT`]; not this identity's directory → its description,
 ///   [`LOCK_BUSY`]; else moved aside and removed as above when the token
-///   matches (exit 0), else put back and described ([`LOCK_CHANGED`]).
+///   matches, whatever its age (exit 0), else put back and described
+///   ([`LOCK_CHANGED`]).
+/// - `refresh` (`$5` token): the holder's heartbeat. This identity's
+///   directory with that token gets a new mtime (`touch -c`), exit 0;
+///   else [`LOCK_ABSENT`], [`LOCK_BUSY`] (not this identity's directory)
+///   or [`LOCK_CHANGED`] (another token), described as for `remove`.
 /// - `read`: the description, or [`LOCK_ABSENT`].
 ///
+/// A put-back never replaces what took the name meanwhile: `mv -n -T`,
+/// kept only when the moved lock is gone from the private directory
+/// (`-n` skips an existing target with exit 0 on GNU and busybox, where
+/// a plain `-T` replaces an empty directory). Where `mv` has no `-T`
+/// (BSD, older busybox) a plain `mv -n` runs once the name is still free;
+/// a directory made at the name in between then receives the lock as
+/// `<name>/l`, which is reported. Either way a lock that could not go
+/// back stays where it is, with an `apvm: left a lock in …` message
+/// (exit 1).
+///
 /// A description: `lock <owner uid>`, then `other` when the entry is not
-/// a directory, `stale` when it is this identity's and older than 30
-/// minutes, and, for this identity's directory, the holder file's first 8
-/// lines, each after `| ` (so no holder line can pass for a marker).
-/// Failures: exit 1 with an `apvm: ` message; the check's own statuses
-/// (70–75, [`GUARD_REFUSED`](super::tmp_guard::GUARD_REFUSED)).
+/// a directory, `stale` when it is this identity's and stale, and, for
+/// this identity's directory, the holder file's first 8 lines, each after
+/// `| ` (so no holder line can pass for a marker). Failures: exit 1 with
+/// an `apvm: ` message; the check's own statuses (70–75,
+/// [`GUARD_REFUSED`](super::tmp_guard::GUARD_REFUSED)).
 const LOCK: &str = concat!(
     "'u=$1 t=$2 a=$3 K=$4 T=$5 B=$6 P=$7 O=$8\n",
     tmp_guard_walk!(),
@@ -89,6 +107,9 @@ tok() {
   [ -f "$1/holder" ] && ! [ -h "$1/holder" ] || return 0
   sed -n "s/^token=//p" "$1/holder" | head -n 1
 }
+old() {
+  [ -n "$(find "$1" -prune -mmin +30)" ]
+}
 show() {
   m=$(ls -ldn -- "$L") || return 1
   set -- $m
@@ -98,7 +119,7 @@ show() {
     *) printf "other\n"; return 0 ;;
   esac
   [ "$3" = "$u" ] || return 0
-  [ -z "$(find "$L" -prune -mmin +30)" ] || printf "stale\n"
+  ! old "$L" || printf "stale\n"
   if [ -f "$L/holder" ] && ! [ -h "$L/holder" ]; then
     head -n 8 "$L/holder" | sed "s/^/| /"
   fi
@@ -111,38 +132,43 @@ hold() {
   printf "apvm: cannot write the holder of %s/%s\n" "$p" "$K" >&2
   exit 1
 }
+make() {
+  e=$(mkdir -m 700 -- "$L" 2>&1) && hold
+  there
+}
 take() {
   w=$(mktemp -d "./apvm-lock-brk.XXXXXXXXXX") || return 1
   if ! mv -- "$L" "$w/l" 2>/dev/null; then
     rmdir -- "$w"
     return 2
   fi
-  if mine "$w/l" && [ "$(tok "$w/l")" = "$1" ]; then
+  if mine "$w/l" && [ "$(tok "$w/l")" = "$1" ] && { [ -z "$2" ] || old "$w/l"; }; then
     rm -rf -- "$w" && return 0
     printf "apvm: cannot remove %s/%s\n" "$p" "${w#./}" >&2
     return 1
   fi
-  if there || ! back; then
-    printf "apvm: left a lock in %s/%s\n" "$p" "${w#./}" >&2
-    return 1
-  fi
+  back || return 1
   rmdir -- "$w"
   return 2
 }
 back() {
-  mv -T -- "$w/l" "$L" 2>/dev/null && return 0
-  ! there && mv -- "$w/l" "$L"
+  mv -n -T -- "$w/l" "$L" 2>/dev/null || { ! there && mv -n -- "$w/l" "$L" 2>/dev/null; }
+  if [ -e "$L/l" ] || [ -h "$L/l" ]; then
+    rmdir -- "$w" 2>/dev/null
+    printf "apvm: left a lock in %s/%s/l\n" "$p" "$K" >&2
+    return 1
+  fi
+  [ -e "$w/l" ] || [ -h "$w/l" ] || return 0
+  printf "apvm: left a lock in %s/%s\n" "$p" "${w#./}" >&2
+  return 1
 }
 case $a in
   lock)
-    if e=$(mkdir -m 700 -- "$L" 2>&1); then
-      hold
-    fi
-    there || { printf "apvm: %s\n" "$e" >&2; exit 1; }
-    if mine "$L" && [ -n "$(find "$L" -prune -mmin +30)" ]; then
+    make || make || make || { printf "apvm: %s\n" "$e" >&2; exit 1; }
+    if mine "$L" && old "$L"; then
       o=$(tok "$L")
       d=$(show) || exit 74
-      take "$o"
+      take "$o" stale
       case $? in
         0) printf "broken\n%s\n" "$d" ;;
         1) exit 1 ;;
@@ -167,6 +193,19 @@ case $a in
     there || exit 67
     show || exit 74
     exit 68 ;;
+  refresh)
+    there || exit 67
+    if ! mine "$L"; then
+      show || exit 74
+      exit 66
+    fi
+    if [ "$(tok "$L")" != "$T" ]; then
+      show || exit 74
+      exit 68
+    fi
+    touch -c -- "$L" && exit 0
+    printf "apvm: cannot refresh %s/%s\n" "$p" "$K" >&2
+    exit 1 ;;
   read)
     there || exit 67
     show || exit 74
@@ -330,8 +369,9 @@ pub struct LockHolder {
     /// Whether that entry is a directory (else something else, such as a
     /// link or a file, holds the name: never removed by apvm).
     pub directory: bool,
-    /// Whether it is the identity's lock and older than 30 minutes
-    /// (unknown, so `false`, for another account's).
+    /// Whether it is the identity's lock and stale: not taken or
+    /// refreshed for 30 minutes (unknown, so `false`, for another
+    /// account's).
     pub stale: bool,
     /// The holder's `user@host`.
     pub by: Option<String>,
@@ -510,6 +550,12 @@ pub(crate) enum LockCommand<'a> {
         /// The expected token.
         token: Option<&'a LockToken>,
     },
+    /// Refresh the lock's age when its token is still `token` (the
+    /// holder's heartbeat).
+    Refresh {
+        /// This holder's token.
+        token: &'a LockToken,
+    },
     /// Describe the lock.
     Read,
 }
@@ -551,6 +597,10 @@ impl LockCommand<'_> {
             Self::Remove { token } => {
                 more.push(Word::checked(token.map_or("", LockToken::as_str)));
                 "remove"
+            }
+            Self::Refresh { token } => {
+                more.push(Word::checked(token.as_str()));
+                "refresh"
             }
             Self::Read => "read",
         };

@@ -790,8 +790,10 @@ struct Pacing {
 }
 
 /// Apply one site's plan: probe again, take the site lock, run the
-/// executor, then release the lock, or leave it when a command may still
-/// be running there (nothing more is sent, plan §6.4 Always-run).
+/// executor (which keeps the lock before each step, [`SiteLock::keep`]),
+/// then release the lock (a lock lost meanwhile is left alone and
+/// reported by the release), or leave it when a command may still be
+/// running there (nothing more is sent, plan §6.4 Always-run).
 ///
 /// # Arguments
 ///
@@ -835,6 +837,7 @@ async fn apply_site(
     };
     warn_all(reporter, site, lock.warnings());
     let executed = Executor::new(&session, plan, sources, reporter, pacing.retries)
+        .with_heartbeat(&lock)
         .execute()
         .await;
     let found = lock.warnings().len();

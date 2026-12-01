@@ -160,9 +160,12 @@ async fn a_busy_lock_is_waited_for_with_growing_polls() {
     ]);
     let start = Instant::now();
     let (lock, seen) = acquire(&fake, DEFAULT_LOCK_WAIT).await;
-    assert!(lock.is_ok());
+    let lock = lock.unwrap();
     // Waits of 1, 2 and 4 seconds; each new holder passed once.
     assert_eq!(start.elapsed(), Duration::from_secs(7));
+    // Its age counts from the try that took it, not from the first.
+    let taken = *lock.refreshed.lock().unwrap();
+    assert_eq!(taken.duration_since(start), Duration::from_secs(7));
     assert_eq!(seen.len(), 2);
     assert_eq!(seen[0].as_ref().unwrap().by.as_deref(), Some("other@host"));
     assert_eq!(seen[1].as_ref().unwrap().owner, 1001);
@@ -286,7 +289,93 @@ fn held(fake: &FakeTransport) -> SiteLock<'_> {
         site: lock_site(),
         token: LockToken::random(),
         warnings: Vec::new(),
+        refreshed: Mutex::new(Instant::now()),
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_held_lock_is_refreshed_at_most_every_2_minutes() {
+    let fake = FakeTransport::new([answer(0, ""), answer(0, "")]);
+    let lock = held(&fake);
+    // Taken just now: nothing is sent.
+    lock.keep().await.unwrap();
+    sleep(REFRESH_EVERY - Duration::from_secs(1)).await;
+    lock.keep().await.unwrap();
+    assert_eq!(fake.calls().len(), 0);
+    // Due: one refresh by this run's token, as the identity.
+    sleep(Duration::from_secs(1)).await;
+    lock.keep().await.unwrap();
+    assert_eq!(fake.calls().len(), 1);
+    let script = script_text(&fake.calls()[0]);
+    assert!(
+        script.contains(&format!(
+            "sh '33' '/tmp' refresh 'apvm-lock-3b45ea6d50e5c651' '{}'",
+            lock.token.as_str()
+        )),
+        "{script}"
+    );
+    assert!(script.contains("sudo -n -u 'www-data' -g 'www-data' --"));
+    // The next one is due 2 minutes after that refresh, not before.
+    sleep(REFRESH_EVERY - Duration::from_secs(1)).await;
+    lock.keep().await.unwrap();
+    assert_eq!(fake.calls().len(), 1);
+    sleep(Duration::from_secs(1)).await;
+    lock.keep().await.unwrap();
+    assert_eq!(fake.calls().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lock_no_longer_held_or_not_refreshed_is_an_error() {
+    /// Keep a lock whose refresh is due, on `reply`.
+    ///
+    /// # Arguments
+    ///
+    /// * `reply` - The refresh's answer
+    async fn due(reply: Reply) -> (Error, usize) {
+        let fake = FakeTransport::new([reply, answer(0, "")]);
+        let lock = held(&fake);
+        sleep(REFRESH_EVERY).await;
+        let error = lock.keep().await.unwrap_err();
+        // Not marked refreshed: the next keep tries again.
+        let again = lock.keep().await;
+        assert!(again.is_ok(), "{again:?}");
+        (error, fake.calls().len())
+    }
+    let (gone, calls) = due(answer(LOCK_ABSENT, "")).await;
+    assert_eq!(calls, 2);
+    assert_eq!(gone.code(), Code::SiteLocked);
+    assert_eq!(
+        gone.to_string(),
+        "the site lock '/tmp/apvm-lock-3b45ea6d50e5c651' is no longer this run's: it is gone"
+    );
+    let (taken, _) = due(answer(LOCK_CHANGED, OTHER)).await;
+    assert_eq!(taken.code(), Code::SiteLocked);
+    assert_eq!(
+        taken.to_string(),
+        "the site lock '/tmp/apvm-lock-3b45ea6d50e5c651' is no longer this run's: it is held \
+         by 'other@host' (uid 33, pid 7, 'delete') since '2026-11-30T10:00:00Z' now"
+    );
+    let (foreign, _) = due(answer(LOCK_BUSY, "lock 0\nother\n")).await;
+    assert!(
+        matches!(&foreign, Error::Lock(f) if matches!(&**f, LockFailure::Lost { holder: Some(h), .. } if !h.directory)),
+        "{foreign:?}"
+    );
+    let (failed, _) = due(complained(1, "apvm: cannot refresh /tmp/x\n")).await;
+    assert_eq!(
+        failed.to_string(),
+        "cannot refresh the site lock '/tmp/apvm-lock-3b45ea6d50e5c651': exit status 1: \
+         cannot refresh /tmp/x"
+    );
+    let (unsafe_tmp, _) = due(complained(73, "apvm: others can write /tmp\n")).await;
+    assert_eq!(unsafe_tmp.code(), Code::StagingFailed);
+    let (lost, _) = due(Reply::status(255, "", "Connection reset\r\n")).await;
+    assert!(lost.code().as_str().starts_with("ssh_"), "{lost:?}");
+    // The executor's view: the same message.
+    let fake = FakeTransport::new([answer(LOCK_ABSENT, "")]);
+    let lock = held(&fake);
+    sleep(REFRESH_EVERY).await;
+    let beat = Heartbeat::beat(&lock).await;
+    assert_eq!(beat, Err(gone.to_string()));
 }
 
 #[tokio::test]
