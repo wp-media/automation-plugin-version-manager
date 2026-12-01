@@ -741,3 +741,9 @@ fn a_login_whose_primary_group_is_root_needs_allow_root() {
     };
     assert_eq!(row.candidates(), [(Identity::Login, L, CheckAfter)]);
 }
+
+#[test]
+fn creation_names_are_stable() {
+    assert_eq!(Creation::AtCreation.as_str(), "at_creation");
+    assert_eq!(Creation::CheckAfter.as_str(), "check_after");
+}
