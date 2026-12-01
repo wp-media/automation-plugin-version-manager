@@ -464,7 +464,10 @@ pub enum OwnershipPolicy {
     /// Check owner, group and group bits; repair without root.
     #[default]
     Mirror,
-    /// As `mirror`, plus the guarded root `chown` for a foreign owner.
+    /// Deprecated: acts as [`OwnershipPolicy::Mirror`]. apvm never runs
+    /// `chown` as root (plan §6.8: racy against the site's own code); the
+    /// value is still accepted so existing inventories and scripts keep
+    /// working, and an unfixable report says it acts as `mirror`.
     MirrorRoot,
     /// Report only.
     Check,
@@ -497,13 +500,18 @@ impl fmt::Display for OwnershipPolicy {
 impl FromStr for OwnershipPolicy {
     type Err = String;
 
-    /// Parse the written form; the error lists every valid value.
+    /// Parse the written form; the error lists every valid value but the
+    /// deprecated `mirror-root` (still accepted, never offered).
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         Self::ALL
             .into_iter()
             .find(|policy| policy.as_str() == value)
             .ok_or_else(|| {
-                let valid: Vec<_> = Self::ALL.iter().map(|policy| policy.as_str()).collect();
+                let valid: Vec<_> = Self::ALL
+                    .iter()
+                    .filter(|policy| **policy != Self::MirrorRoot)
+                    .map(|policy| policy.as_str())
+                    .collect();
                 format!(
                     "unknown ownership policy {}; valid: {}",
                     crate::problem::quoted(value),
@@ -754,7 +762,7 @@ mod tests {
         assert_eq!(OwnershipPolicy::default(), OwnershipPolicy::Mirror);
         assert_eq!(
             "Mirror".parse::<OwnershipPolicy>().unwrap_err(),
-            "unknown ownership policy 'Mirror'; valid: mirror, mirror-root, check, off"
+            "unknown ownership policy 'Mirror'; valid: mirror, check, off"
         );
         let message = refusal::<OwnershipPolicy>("\"mirror_root\"");
         assert!(

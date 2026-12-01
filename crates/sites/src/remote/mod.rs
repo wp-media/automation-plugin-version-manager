@@ -57,8 +57,8 @@
 //! What follows the prefix is never a shell parsing data (the probe's
 //! constant directory walk takes its data as positional parameters; identity
 //! rules are `NOPASSWD: ALL` already, since apvm runs `env` there). Commands that run as root are a
-//! closed set, [`RootCommand`] (the probe's `stat` fallback and the opt-in
-//! guarded `chown`, with numeric `+uid:+gid` owners), run through
+//! closed set, [`RootCommand`] (the probe's `stat` fallback only: apvm
+//! never changes anything as root, plan §6.8), run through
 //! [`RootAccess`] (`sudo -n -u root --`, or a root login). Which identity a
 //! site gets is the identity table's answer ([`plan_identity`], by owner
 //! and group ids, never names), and why sudo refused one is

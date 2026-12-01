@@ -101,7 +101,7 @@ All of them log in with the harness key only. sudo logs to `/var/log/apvm-e2e-su
 
 | User | Shell | sudo | Purpose |
 |---|---|---|---|
-| `deploy` | bash | `(www-data)`, `(ftpuser)` NOPASSWD; root only for `chown`, `stat` | The plan's documented least-privilege operator (§6.2), with the plain `(ftpuser)` Runas form |
+| `deploy` | bash | `(www-data)`, `(ftpuser)` NOPASSWD; root only for `chown`, `stat` | The plan's documented least-privilege operator (§6.2), with the plain `(ftpuser)` Runas form; root `chown` is granted although apvm never uses it, so `ownership_e2e` can prove that from sudo's log |
 | `mixed` | bash | `(ftpuser : www-data)` NOPASSWD; `(www-data)` with a password | The explicit Runas form, and a password rule `sudo -n -l` still lists |
 | `plain` | bash | none | No sudo at all |
 | `pwsudo` | bash | `ALL`, with a password | `sudo -n` must fail |

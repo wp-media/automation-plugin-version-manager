@@ -433,7 +433,21 @@ fn item_warnings_have_a_kind_and_escaped_words() {
         (
             ItemWarning::OwnershipNotChecked,
             "ownership_not_checked",
-            "ownership was not checked",
+            "ownership was not checked: the site's ownership policy is off",
+        ),
+        (
+            ItemWarning::OwnershipUnsupported,
+            "ownership_unsupported",
+            "ownership was not checked before the removal: this server's find has no \
+             -uid/-gid (busybox find?)",
+        ),
+        (
+            ItemWarning::OpenToOthers {
+                count: 2,
+                entries: vec!["a/x.php".into(), "a/y\u{1b}.php".into()],
+            },
+            "open_to_others",
+            r"2 entries are writable by others (o+w): a/x.php, a/y\u{1b}.php",
         ),
     ];
     for (applied, kind, text) in cases {

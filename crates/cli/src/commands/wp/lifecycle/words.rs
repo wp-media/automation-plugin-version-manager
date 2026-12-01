@@ -439,6 +439,8 @@ pub fn item_warning(warning: &ItemWarning) -> (&'static str, String) {
         ItemWarning::BootNotices { .. } => "boot_notices",
         ItemWarning::SiteUrlChanged { .. } => "site_url_changed",
         ItemWarning::OwnershipNotChecked => "ownership_not_checked",
+        ItemWarning::OwnershipUnsupported => "ownership_unsupported",
+        ItemWarning::OpenToOthers { .. } => "open_to_others",
         // A warning this build does not know (the library grows them).
         _ => "other",
     };
