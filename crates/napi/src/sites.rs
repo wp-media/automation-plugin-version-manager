@@ -58,7 +58,9 @@ use napi_derive::napi;
 
 use crate::cache_input::type_name;
 use crate::error::{OrInvalidArg, core_error_to_napi, invalid_arg, js_error, sites_error_code};
-use crate::sites_input::{Fields, present, string_argument};
+use crate::sites_input::{
+    Fields, check_function, js_number, present, string_argument, whole_number,
+};
 use crate::sites_inventory::SiteInventory;
 use crate::sites_progress::{JsSiteEvent, JsSiteReporter};
 use crate::sites_query::{
@@ -174,7 +176,7 @@ impl SiteManager {
     ///
     /// # Throws
     ///
-    /// (Rejects) `InvalidArg` for bad targets.
+    /// (Rejects) `InvalidArg` for bad targets or a non-function `onEvent`.
     #[napi(
         ts_args_type = "targets: JsTargets, onEvent?: (err: Error | null, event: JsSiteEvent) => void",
         ts_return_type = "Promise<JsProbeReport>"
@@ -183,13 +185,14 @@ impl SiteManager {
         &self,
         env: &'env Env,
         targets: Option<Unknown<'_>>,
-        on_event: Option<ThreadsafeFunction<JsSiteEvent>>,
+        on_event: Option<Unknown<'_>>,
     ) -> napi::Result<PromiseRaw<'env, JsProbeReport>> {
-        let targets = read_targets(targets, "probe()");
+        let input = read_targets(targets, "probe()")
+            .and_then(|targets| Ok((targets, read_on_event(on_event, "probe()")?)));
         let context = self.context.clone();
         spawn(
             env,
-            targets.map(|targets| async move {
+            input.map(|(targets, on_event)| async move {
                 check_targets(&context.manager, &targets)?;
                 let run = Run::start(context.log_dir.as_deref(), "probe", on_event);
                 let report = context
@@ -208,7 +211,7 @@ impl SiteManager {
     /// # Throws
     ///
     /// (Rejects) `InvalidArg` for bad targets or a bad filter (a refused
-    /// slug, an unknown project or status).
+    /// slug, an unknown project or status) or a non-function `onEvent`.
     #[napi(
         ts_args_type = "targets: JsTargets, filter?: JsListFilter | undefined | null, onEvent?: (err: Error | null, event: JsSiteEvent) => void",
         ts_return_type = "Promise<JsListReport>"
@@ -218,14 +221,19 @@ impl SiteManager {
         env: &'env Env,
         targets: Option<Unknown<'_>>,
         filter: Option<Unknown<'_>>,
-        on_event: Option<ThreadsafeFunction<JsSiteEvent>>,
+        on_event: Option<Unknown<'_>>,
     ) -> napi::Result<PromiseRaw<'env, JsListReport>> {
-        let input = read_targets(targets, "listPlugins()")
-            .and_then(|targets| Ok((targets, read_list_filter(filter, &self.context.hints)?)));
+        let input = read_targets(targets, "listPlugins()").and_then(|targets| {
+            Ok((
+                targets,
+                read_list_filter(filter, &self.context.hints)?,
+                read_on_event(on_event, "listPlugins()")?,
+            ))
+        });
         let context = self.context.clone();
         spawn(
             env,
-            input.map(|(targets, filter)| async move {
+            input.map(|(targets, filter, on_event)| async move {
                 check_targets(&context.manager, &targets)?;
                 let run = Run::start(context.log_dir.as_deref(), "list", on_event);
                 let report = context
@@ -248,7 +256,7 @@ impl SiteManager {
     ///
     /// (Rejects) `InvalidArg` for bad targets, plugins or options (an
     /// unknown project or variant, a version or variant with
-    /// `expect: 'absent'`).
+    /// `expect: 'absent'`) or a non-function `onEvent`.
     #[napi(
         ts_args_type = "targets: JsTargets, plugins: JsPluginSelection, options?: JsStatusOptions | undefined | null, onEvent?: (err: Error | null, event: JsSiteEvent) => void",
         ts_return_type = "Promise<JsStatusReport>"
@@ -259,19 +267,20 @@ impl SiteManager {
         targets: Option<Unknown<'_>>,
         plugins: Option<Unknown<'_>>,
         options: Option<Unknown<'_>>,
-        on_event: Option<ThreadsafeFunction<JsSiteEvent>>,
+        on_event: Option<Unknown<'_>>,
     ) -> napi::Result<PromiseRaw<'env, JsStatusReport>> {
         let input = read_targets(targets, "status()").and_then(|targets| {
             Ok((
                 targets,
                 read_selection(plugins)?,
                 read_status_options(options)?,
+                read_on_event(on_event, "status()")?,
             ))
         });
         let context = self.context.clone();
         spawn(
             env,
-            input.map(|(targets, plugins, expectations)| async move {
+            input.map(|(targets, plugins, expectations, on_event)| async move {
                 let question = Question {
                     targets,
                     plugins,
@@ -448,7 +457,7 @@ fn read_options(env: &Env, options: Option<Unknown<'_>>, what: &str) -> napi::Re
         });
     };
     let fields = Fields::read(value, what, "options.", CREATE_KEYS).or_invalid_arg(env)?;
-    let requested = fields.integer("jobs", u32::MAX).or_invalid_arg(env)?;
+    let requested = fields.number("jobs").or_invalid_arg(env)?;
     Ok(Options {
         inventory: load_inventory(env, fields.value("inventory").or_invalid_arg(env)?, what)?,
         control_dir: directory(fields.string("controlDir"), what, "options.controlDir")
@@ -462,19 +471,27 @@ fn read_options(env: &Env, options: Option<Unknown<'_>>, what: &str) -> napi::Re
 ///
 /// # Arguments
 ///
-/// * `requested` - The `jobs` option, if given
+/// * `requested` - The `jobs` option, if given (any JS number)
 /// * `what` - The call, for messages
 ///
 /// # Errors
 ///
-/// A message for 0 or more than [`MAX_JOBS`].
-fn read_jobs(requested: Option<u32>, what: &str) -> Result<std::num::NonZeroUsize, String> {
-    let requested = requested.map_or(apvm_sites::ops::runner::DEFAULT_JOBS, |n| n as usize);
-    jobs(requested).map_err(|_| {
-        format!(
-            "{what}: `options.jobs` must be a whole number from 1 to {MAX_JOBS}, got {requested}"
-        )
-    })
+/// One message for anything but a whole number from 1 to [`MAX_JOBS`]
+/// (0, negative, fractional, too large, `NaN`, infinite).
+fn read_jobs(requested: Option<f64>, what: &str) -> Result<std::num::NonZeroUsize, String> {
+    let Some(number) = requested else {
+        return jobs(apvm_sites::ops::runner::DEFAULT_JOBS).map_err(|e| e.to_string());
+    };
+    // `MAX_JOBS` (32) fits a u32; `jobs` refuses 0.
+    let max = u32::try_from(MAX_JOBS).unwrap_or(u32::MAX);
+    whole_number(number, max)
+        .and_then(|n| jobs(n as usize).ok())
+        .ok_or_else(|| {
+            format!(
+                "{what}: `options.jobs` must be a whole number from 1 to {MAX_JOBS}, got {}",
+                js_number(number)
+            )
+        })
 }
 
 /// An optional directory option, made absolute (so a later
@@ -547,6 +564,29 @@ fn load_inventory(
 fn default_control_dir() -> Option<PathBuf> {
     let home = directories::BaseDirs::new()?.home_dir().to_path_buf();
     Some(home.join(".apvm").join(layout::SSH_CONTROL_DIR_NAME))
+}
+
+/// A method's optional `onEvent` callback, made callable from any thread.
+///
+/// # Arguments
+///
+/// * `value` - The argument
+/// * `what` - The call, for messages
+///
+/// # Errors
+///
+/// A message when it is given but is not a function.
+fn read_on_event(
+    value: Option<Unknown<'_>>,
+    what: &str,
+) -> Result<Option<ThreadsafeFunction<JsSiteEvent>>, String> {
+    let Some(value) = present(value)? else {
+        return Ok(None);
+    };
+    check_function(&value, what, "onEvent")?;
+    ThreadsafeFunction::from_unknown(value)
+        .map(Some)
+        .map_err(|e| e.to_string())
 }
 
 /// `isInstalled()`/`isActive()`'s site and slug.
@@ -957,13 +997,23 @@ mod tests {
     #[test]
     fn jobs_are_one_to_thirty_two_and_default_to_four() {
         assert_eq!(read_jobs(None, "x()").map(|j| j.get()), Ok(4));
-        assert_eq!(read_jobs(Some(1), "x()").map(|j| j.get()), Ok(1));
-        assert_eq!(read_jobs(Some(32), "x()").map(|j| j.get()), Ok(32));
-        for refused in [0, 33, u32::MAX] {
+        assert_eq!(read_jobs(Some(1.0), "x()").map(|j| j.get()), Ok(1));
+        assert_eq!(read_jobs(Some(32.0), "x()").map(|j| j.get()), Ok(32));
+        let refused = [
+            (0.0, "0"),
+            (33.0, "33"),
+            (f64::from(u32::MAX), "4294967295"),
+            (-1.0, "-1"),
+            (1.5, "1.5"),
+            (f64::NAN, "NaN"),
+            (f64::INFINITY, "Infinity"),
+            (f64::NEG_INFINITY, "-Infinity"),
+        ];
+        for (number, shown) in refused {
             assert_eq!(
-                read_jobs(Some(refused), "x()"),
+                read_jobs(Some(number), "x()"),
                 Err(format!(
-                    "x(): `options.jobs` must be a whole number from 1 to 32, got {refused}"
+                    "x(): `options.jobs` must be a whole number from 1 to 32, got {shown}"
                 ))
             );
         }
