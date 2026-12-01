@@ -20,8 +20,6 @@ mod model;
 mod resolve;
 mod validate;
 
-pub(crate) use validate::COMMAND_TIMEOUT_MAX_SECS;
-
 pub use model::{
     Defaults, EntityKind, Group, INVENTORY_VERSION, Owner, OwnershipPolicy, RunAs, Server, Site,
     SshSettings, WpUser,
