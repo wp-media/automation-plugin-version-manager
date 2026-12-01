@@ -186,7 +186,8 @@ fn update_check_eligible(command: &Commands) -> bool {
 }
 
 /// The exit code of a command's `result` (plan §5.5: 0 on success; a
-/// status query's [`Failure::Unmet`] 1 or 3; any other error 1), and
+/// status query's [`Failure::Unmet`] 1 or 3, its [`Failure::Refused`] 2;
+/// any other error 1), and
 /// whether its error must not be printed (`--quiet`).
 ///
 /// # Arguments
@@ -204,7 +205,7 @@ fn exit_status(result: &std::result::Result<(), CommandError>) -> (u8, bool) {
 
 /// Why a command failed: an `apvm-core` error, or an inventory command's
 /// own failure (which renders its problems one per line). [`run`] prints it
-/// after `Error: ` and exits with status 1.
+/// after `Error: ` and exits with [`exit_status`]'s code.
 type CommandError = Box<dyn std::error::Error>;
 
 /// Dispatch to the appropriate command handler.
@@ -457,6 +458,9 @@ mod tests {
         let usage: std::result::Result<(), CommandError> =
             Err(Box::new(Failure::Usage("bad".into())));
         assert_eq!(exit_status(&usage), (1, false));
+        let refused: std::result::Result<(), CommandError> =
+            Err(Box::new(Failure::Usage("bad".into()).refused()));
+        assert_eq!(exit_status(&refused), (2, false));
     }
 
     #[test]

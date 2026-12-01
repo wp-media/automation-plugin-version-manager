@@ -52,7 +52,8 @@ const CONFIRMATION_REQUIRED: &str = "confirmation_required";
 // Failure
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Why an inventory command failed. Every failure exits with status 1.
+/// Why an inventory command failed. Every failure exits with status 1,
+/// except [`Failure::Unmet`] (1 or 3) and [`Failure::Refused`] (2).
 #[derive(Debug)]
 pub enum Failure {
     /// The sites library refused: invalid input (already naming the flags
@@ -112,12 +113,18 @@ pub enum Failure {
         /// `--quiet`: nothing is printed, not even this message.
         quiet: bool,
     },
+    /// A status query refused before reaching any site (unknown site or
+    /// group, unreadable inventory, invalid input): exits 2, so exit 1
+    /// means only "definitively not met" (plan §5.5). Otherwise the inner
+    /// failure, as is.
+    Refused(Box<Failure>),
 }
 
 impl Failure {
     /// The stable code (plan §4.5): the library's for [`Failure::Sites`].
     pub fn code(&self) -> &'static str {
         match self {
+            Self::Refused(inner) => inner.code(),
             Self::Sites(error) | Self::Remedied { error, .. } => error.code().as_str(),
             Self::Usage(_) => Code::InvalidInput.as_str(),
             Self::ConfirmationRequired(_) | Self::Prompt(_) => CONFIRMATION_REQUIRED,
@@ -129,10 +136,12 @@ impl Failure {
         }
     }
 
-    /// The process exit code: [`Failure::Unmet`]'s own (1 or 3), else 1.
+    /// The process exit code: [`Failure::Unmet`]'s own (1 or 3), 2 for
+    /// [`Failure::Refused`], else 1.
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::Unmet { exit, .. } => *exit,
+            Self::Refused(_) => 2,
             _ => 1,
         }
     }
@@ -145,15 +154,19 @@ impl Failure {
     /// Whether the command already printed its own report of this failure
     /// (so no `--json` error document follows it).
     fn reported(&self) -> bool {
-        matches!(
-            self,
-            Self::TestFailed { .. } | Self::SitesFailed { .. } | Self::Unmet { .. }
-        )
+        match self {
+            Self::Refused(inner) => inner.reported(),
+            other => matches!(
+                other,
+                Self::TestFailed { .. } | Self::SitesFailed { .. } | Self::Unmet { .. }
+            ),
+        }
     }
 
     /// The located problems: the library's, else none.
     fn problems(&self) -> &[Problem] {
         match self {
+            Self::Refused(inner) => inner.problems(),
             Self::Sites(error) | Self::Remedied { error, .. } => error.problems(),
             _ => &[],
         }
@@ -167,6 +180,9 @@ impl Failure {
     ///
     /// [`Failure::Json`] when serialization fails (not expected).
     pub fn to_json(&self) -> Result<String, Failure> {
+        if let Self::Refused(inner) = self {
+            return inner.to_json();
+        }
         let message = match self {
             Self::Sites(error) | Self::Remedied { error, .. } => error.to_string(),
             other => other.to_string(),
@@ -194,6 +210,7 @@ impl std::fmt::Display for Failure {
     /// and a remedy when there is one; otherwise the message itself.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Refused(inner) => write!(f, "{inner}"),
             Self::Sites(error) => f.write_str(&render(error)),
             Self::Remedied { error, remedy } => write!(f, "{}\n  {remedy}", render(error)),
             Self::Usage(message)
@@ -229,6 +246,17 @@ impl Failure {
                 remedy: format!("{first}\n  {remedy}"),
             },
             other => other,
+        }
+    }
+}
+
+impl Failure {
+    /// This failure as a refusal before any site was reached (exit 2);
+    /// one already refused is returned as is.
+    pub fn refused(self) -> Self {
+        match self {
+            Self::Refused(_) => self,
+            other => Self::Refused(Box::new(other)),
         }
     }
 }
@@ -1051,6 +1079,27 @@ mod tests {
         let json: serde_json::Value = serde_json::from_str(&usage).expect("JSON");
         assert_eq!(json["error"]["message"], "pass one");
         assert_eq!(json["error"]["problems"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn a_refusal_exits_2_and_is_otherwise_the_failure_it_wraps() {
+        let inner = || name_flags(refused_server(), &[("ssh.port", "--port")]);
+        let refused = inner().refused();
+        assert_eq!(refused.exit_code(), 2);
+        assert!(!refused.is_silent());
+        assert_eq!(refused.code(), inner().code());
+        assert_eq!(refused.to_string(), inner().to_string());
+        assert_eq!(refused.problems(), inner().problems());
+        assert_eq!(
+            refused.to_json().expect("serializes"),
+            inner().to_json().expect("serializes")
+        );
+        assert!(!refused.reported());
+        // Refusing twice does not nest.
+        assert!(
+            matches!(refused.refused(), Failure::Refused(inner) if matches!(*inner, Failure::Sites(_)))
+        );
+        assert_eq!(inner().exit_code(), 1);
     }
 
     #[test]

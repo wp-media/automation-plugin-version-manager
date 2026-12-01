@@ -30,7 +30,8 @@ use apvm_sites::ops::status::{
 use apvm_sites::remote::{HostKeyPolicy, Transport};
 use apvm_sites::wp::Slug;
 use apvm_sites::{
-    Code, Error, Fanout, ResolvedServer, SiteReporter, TargetWarning, Targets, printable,
+    Code, Error, Fanout, ResolvedServer, ResolvedTargets, SiteReporter, TargetWarning, Targets,
+    printable,
 };
 use clap::{Args, ValueEnum};
 use serde::Serialize;
@@ -319,8 +320,8 @@ impl Request {
         })
     }
 
-    /// `failure` (arguments refused before anything ran), printed as a
-    /// JSON document with `--json`.
+    /// `failure` (arguments refused before anything ran) as a refusal
+    /// (exit 2), printed as a JSON document with `--json`.
     ///
     /// # Arguments
     ///
@@ -329,9 +330,9 @@ impl Request {
     ///
     /// # Errors
     ///
-    /// Always `failure`.
+    /// Always `failure`, [refused](Failure::refused).
     fn refused(failure: Failure, json: bool) -> Result<(), Failure> {
-        let result = Err(failure);
+        let result = Err(failure.refused());
         crate::commands::inventory::print_json_failure(
             &result,
             json,
@@ -387,9 +388,10 @@ impl Request {
     ///
     /// # Errors
     ///
-    /// A refused query (project, expectations, targets); an unreadable
-    /// inventory; [`Failure::Unmet`] when the verdict is not met (after
-    /// the report).
+    /// [`Failure::Refused`] (exit 2) before any site is reached: a refused
+    /// query (project, expectations), an unreadable inventory, unknown
+    /// targets; [`Failure::Unmet`] when the verdict is not met (after the
+    /// report).
     async fn run(
         &self,
         context: &Context<'_>,
@@ -401,11 +403,9 @@ impl Request {
             plugins: &self.plugins,
             expectations: &self.expectations,
         };
-        check_query(query, context.hints).map_err(|error| name_flags(error, FLAGS))?;
-        let inventory = load(context.inventory, console)?;
-        let selection = inventory
-            .resolve_targets(&self.targets)
-            .map_err(|error| name_target_flags(error, 0))?;
+        let selection = self
+            .resolve(context, console, query)
+            .map_err(Failure::refused)?;
         if !self.json {
             for warning in &selection.warnings {
                 console.warn(&warning.to_string());
@@ -437,6 +437,34 @@ impl Request {
             console.print(&report.text(log.as_deref()));
         }
         report.outcome(self.quiet)
+    }
+}
+
+impl Request {
+    /// Check the query and resolve its sites: everything that may refuse
+    /// it before any site is reached.
+    ///
+    /// # Arguments
+    ///
+    /// * `context` - The inventory and hints
+    /// * `console` - Where a read-only inventory's warning goes
+    /// * `query` - The plugins and expectations
+    ///
+    /// # Errors
+    ///
+    /// The query's refusal (named by flag), the inventory's, or unknown
+    /// targets'.
+    fn resolve(
+        &self,
+        context: &Context<'_>,
+        console: &mut Console<'_>,
+        query: Query<'_>,
+    ) -> Result<ResolvedTargets, Failure> {
+        check_query(query, context.hints).map_err(|error| name_flags(error, FLAGS))?;
+        let inventory = load(context.inventory, console)?;
+        inventory
+            .resolve_targets(&self.targets)
+            .map_err(|error| name_target_flags(error, 0))
     }
 }
 
