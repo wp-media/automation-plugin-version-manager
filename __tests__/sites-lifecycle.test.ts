@@ -3,10 +3,10 @@ import { JsExpectedState, SiteManager } from '../index.js';
 import type { JsPlanReport, JsReport } from '../index.js';
 import { existsSync, readdirSync, realpathSync } from 'node:fs';
 import { chmod, mkdir, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { removeBestEffort } from './cleanup.js';
 import { CLEAN_EXIT, exitOf, PROCESS_PRELUDE, runStrictNode, stopAll } from './processes.js';
-import { FAKES, LAB_CALL_WORST_MS, Lab, missingTool, recorder, rejection, settle } from './sites-lab.js';
+import { FAKES, isRunLogOf, LAB_CALL_WORST_MS, Lab, missingTool, recorder, rejection, settle } from './sites-lab.js';
 
 // SiteManager's lifecycle methods (plan §11, P7.5), hermetically: each test
 // gets its own site (a WordPress root whose plugins are fake-wp's `plugins`
@@ -147,7 +147,11 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
     expect(lab.wpPlugins(name)).toBe('backwpup inactive\nbackwpup-pro active\n');
     expect(mutations(name)).toStrictEqual(['plugin deactivate backwpup', 'plugin activate backwpup-pro']);
     expect(existsSync(lab.lockDir(name, tmp))).toBe(false); // released
-    expect(readdirSync(logDir).filter((f) => f.endsWith('-activate.log'))).toHaveLength(2);
+    // Each run kept its own log (a same-second second run's is `-activate-2.log`).
+    const logs = [basename(plan.log!), basename(result.log!)];
+    expect(new Set(logs).size).toBe(2);
+    expect(logs.every((f) => isRunLogOf(f, 'activate'))).toBe(true);
+    expect(readdirSync(logDir).sort()).toStrictEqual(logs.sort());
     await settle();
     expect(events[0].type).toBe('run_started');
     expect(events.at(-1)?.type).toBe('run_finished');
