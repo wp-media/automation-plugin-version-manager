@@ -160,9 +160,14 @@ fn zips_are_required_non_empty_and_made_absolute() {
         zips(Some(vec!["/z/a.zip".into(), String::new()])),
         Err("install(): `options.zips[1]` must not be empty".to_string())
     );
-    let read = zips(Some(vec!["rel/a.zip".into(), "/z/b.zip".into()])).unwrap();
+    // An absolute path in this platform's own form (`/…` is not absolute on
+    // Windows) is kept as given; a relative one is joined to the cwd.
+    let kept = std::env::temp_dir().join("b.zip");
+    assert!(kept.is_absolute(), "{}", kept.display());
+    let given = vec!["rel/a.zip".into(), kept.to_string_lossy().into_owned()];
+    let read = zips(Some(given)).unwrap();
     assert_eq!(read[0], std::env::current_dir().unwrap().join("rel/a.zip"));
-    assert_eq!(read[1], PathBuf::from("/z/b.zip"));
+    assert_eq!(read[1], kept);
 }
 
 #[test]
