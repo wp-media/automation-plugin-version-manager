@@ -216,10 +216,10 @@ jobs:
         run: shellcheck -x tests/e2e/sites/*.sh tests/e2e/sites/lib/*.sh tests/e2e/sites/checks/*.sh tests/e2e/sites/target/*.sh tests/e2e/sites/qa/*.sh tests/e2e/sites/qa/tests/*.sh tests/support/fake-remote/fake-ssh tests/support/fake-remote/fake-sudo tests/support/fake-remote/fake-wp
       - uses: dtolnay/rust-toolchain@stable
       # Built before the harness starts, so a compile error fails fast.
-      - name: Build the SSH transport, probe, staging, ownership, lock and CLI E2E tests
+      - name: Build the SSH transport, probe, staging, ownership, lock, install, multisite and CLI E2E tests
         run: |
-          cargo test -p apvm-sites --locked --test ssh_e2e --test probe_e2e --test staging_e2e --test ownership_e2e --test lock_e2e --test install_e2e --no-run
-          cargo test -p apvm --locked --test cli_remote_e2e --no-run
+          cargo test -p apvm-sites --locked --test ssh_e2e --test probe_e2e --test staging_e2e --test ownership_e2e --test lock_e2e --test install_e2e --test multisite_e2e --no-run
+          cargo test -p apvm --locked --test cli_remote_e2e --test cli_wp_e2e --no-run
       - name: Start harness
         run: tests/e2e/sites/harness.sh up
       - name: Verify ground truth
@@ -296,6 +296,18 @@ jobs:
           eval "$harness_env"
           test "${APVM_E2E_SITES:-}" = 1
           cargo test -p apvm-sites --locked --test install_e2e
+      # Multisite facts (plan P10.1) on `multi`: the network-only header and
+      # each site's own activations as the snippets read them, a deactivation
+      # on a subsite through `--url`, the URL WordPress routes (not `home`),
+      # a network deactivation leaving the site's own activation, a site
+      # administrator refused as the WordPress user (not a super admin),
+      # mutations still blocked. Tests reset `multi` with `harness.sh reset`.
+      - name: Multisite E2E
+        run: |
+          harness_env=$(tests/e2e/sites/harness.sh env)
+          eval "$harness_env"
+          test "${APVM_E2E_SITES:-}" = 1
+          cargo test -p apvm-sites --locked --test multisite_e2e
       # The CLI's connection tests (plan P4.3) through the real binary:
       # `server test`, `site test` (identities, root stat, a missing sudoers
       # rule), an unknown host key refused then recorded with
@@ -306,6 +318,17 @@ jobs:
           eval "$harness_env"
           test "${APVM_E2E_SITES:-}" = 1
           cargo test -p apvm --locked --test cli_remote_e2e
+      # `apvm wp activate | deactivate` (plan P7.2) on `single` with the
+      # fixture plugins: hooks run once, repeats are no-ops, Requires Plugins
+      # order, a failing activation, a boot check that fails and its
+      # `--no-load` recovery, the confirmed sibling switch and
+      # --keep-siblings. Each test resets `single` before and after.
+      - name: CLI activate/deactivate E2E
+        run: |
+          harness_env=$(tests/e2e/sites/harness.sh env)
+          eval "$harness_env"
+          test "${APVM_E2E_SITES:-}" = 1
+          cargo test -p apvm --locked --test cli_wp_e2e
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@v7

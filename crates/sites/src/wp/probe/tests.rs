@@ -270,6 +270,20 @@ pub(crate) fn happy(host: &Host) -> Vec<Reply> {
     vec![host.reply(), version(), facts(PLUGINS), capable()]
 }
 
+/// The happy path's replies for `host` on a multisite (`admin` picked).
+///
+/// # Arguments
+///
+/// * `host` - Step H's answers
+pub(crate) fn happy_multisite(host: &Host) -> Vec<Reply> {
+    vec![
+        host.reply(),
+        version(),
+        facts_with_user(PLUGINS, true, PICKED_ADMIN),
+        capable(),
+    ]
+}
+
 /// The happy path's replies for `host`, step W reporting `wp_user` (single
 /// site).
 ///

@@ -41,6 +41,17 @@ fn labels_name_the_command_and_its_plugin() {
 }
 
 #[test]
+fn subsite_labels_name_the_other_sites_url() {
+    let op = TargetOp::Deactivate(ActivationScope::Site, DeactivateMode::Load);
+    assert_eq!(
+        subsite_label(op, &slug("akismet"), "http://n.test/two/"),
+        "wp --url=http://n.test/two/ plugin deactivate akismet"
+    );
+    assert_eq!(PLUGIN_HEADERS, "wp eval PLUGIN_HEADERS");
+    assert_eq!(SUBSITE_ACTIVATIONS, "wp eval SUBSITE_ACTIVATIONS");
+}
+
+#[test]
 fn a_failed_call_is_reported_with_its_exit_and_a_local_failure_is_not() {
     let events = Events::default();
     let commands = SiteCommands::new(&events, "one");
