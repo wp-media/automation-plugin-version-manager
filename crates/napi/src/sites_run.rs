@@ -11,6 +11,7 @@
 
 use std::time::Duration;
 
+use apvm_sites::ops::lock::MAX_LOCK_WAIT_SECS;
 use apvm_sites::ops::run::{MAX_RUN_TIMEOUT_SECS, WpRun};
 use apvm_sites::wp::{WpClassification, classify};
 use napi::ValueType;
@@ -22,9 +23,6 @@ use crate::sites_input::{Fields, check_array_keys, js_number, present, whole_num
 
 /// Keys of `runWp()`'s options (`JsRunWpOptions`).
 const RUN_KEYS: &[&str] = &["allowWrites", "timeoutSecs", "lockWaitSecs"];
-
-/// The longest `lockWaitSecs`: a day, the CLI's `--lock-wait` bound.
-pub const MAX_LOCK_WAIT_SECS: u32 = 86_400;
 
 /// The `err.code` of a may-write command run without `allowWrites`.
 pub const CONFIRMATION_REQUIRED: &str = "ConfirmationRequired";
@@ -146,7 +144,14 @@ pub fn read_args(value: Option<Unknown<'_>>, what: &str) -> Result<Vec<String>, 
     let kind = value.get_type().map_err(|e| e.to_string())?;
     let is_array = kind == ValueType::Object && value.is_array().map_err(|e| e.to_string())?;
     if !is_array {
-        return Err(wrong_type(what, "args", "an array of strings", kind));
+        // `Array.isArray` holds for a `Proxy` of an array, napi's check
+        // does not: name what is accepted.
+        return Err(wrong_type(
+            what,
+            "args",
+            "a plain array of strings (not a Proxy or an array-like object)",
+            kind,
+        ));
     }
     let array = value.coerce_to_object().map_err(|e| e.to_string())?;
     let length = array.get_array_length().map_err(|e| e.to_string())?;
