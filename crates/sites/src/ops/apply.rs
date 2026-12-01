@@ -20,8 +20,9 @@
 //!    decides (`done`, with a warning for a non-zero exit or `Error:`
 //!    lines; `failed` for any other state, whatever the exit code); a
 //!    re-read that fails or cannot tell is `unknown`, never guessed; a
-//!    reset leaves the state it found, so the re-read cannot confirm it:
-//!    a complaint is `failed`, a lost one `unknown`; a lost or timed-out
+//!    reset (or a replace over the same file and version) leaves the
+//!    state it found, so the re-read cannot confirm it ([`confirms`]): a
+//!    complaint is `failed`, a lost one `unknown`; a lost or timed-out
 //!    command is re-read too (`done` / `unknown`, never `failed`) and may
 //!    still be running on the site (the remote guard ends it only once
 //!    the channel closes, or at the deadline on a dead connection), so
@@ -290,10 +291,12 @@ impl Sent {
 ///
 /// - the expected state → done (with a warning for a complaint or a lost
 ///   connection; in flight after a lost one: the site's later steps
-///   stop), unless the re-read cannot confirm the step (what it shows
-///   also satisfies the precondition: a reset, a replace over the same
-///   state): then a lost command is `unknown` and a complaint (non-zero
-///   exit, `Error:` lines) `failed` (`wp_command_failed`);
+///   stop), unless the re-read cannot confirm the step: it confirms it
+///   when it no longer satisfies the precondition, or when the state it
+///   shows is the expected one and the state found was not (a replace
+///   that changed the version); otherwise (a reset, a replace over the
+///   same file and version) a lost command is `unknown` and a complaint
+///   (non-zero exit, `Error:` lines) `failed` (`wp_command_failed`);
 /// - another state after a command that ran to its end → `failed`
 ///   (`wp_command_failed` for a non-zero exit, else
 ///   `verification_failed`);
@@ -309,21 +312,21 @@ impl Sent {
 /// * `sent` - What the command did
 /// * `reread` - The plugin as the site shows it afterwards, or why it
 ///   could not be read
-/// * `before` - The state the step found (its precondition)
+/// * `found` - What the precondition read showed before the command
+/// * `before` - The state the step had to find (its precondition)
 /// * `expect` - The state the step must leave
 pub(crate) fn decide(
     step: usize,
     sent: Sent,
     reread: std::result::Result<Observed, SiteError>,
+    found: &Observed,
     before: &Expect,
     expect: &Expect,
 ) -> Verdict {
     let observed = match reread {
         Ok(observed) if expect.holds(&observed) => {
-            // Compare what was seen, not the predicates: a state that
-            // still satisfies the precondition proves nothing ran.
-            let confirms = !before.holds(&observed);
-            return reached(step, sent, observed, confirms);
+            let confirms = confirms(&observed, found, before, expect);
+            return reached(step, sent, (observed, found), confirms);
         }
         Ok(observed) => observed,
         Err(read) => {
@@ -357,16 +360,38 @@ pub(crate) fn decide(
     }
 }
 
+/// Whether a re-read that shows the expected state proves the step ran:
+/// it no longer satisfies the precondition (an activation, a removal), or
+/// the state found before the command was not the expected one (a replace
+/// that changed the main file or version). Compares what was seen, not
+/// only the predicates: a state the site already had proves nothing.
+///
+/// # Arguments
+///
+/// * `observed` - What the re-read showed (it satisfies `expect`)
+/// * `found` - What the precondition read showed
+/// * `before` - The step's precondition
+/// * `expect` - The state the step must leave
+pub(crate) fn confirms(
+    observed: &Observed,
+    found: &Observed,
+    before: &Expect,
+    expect: &Expect,
+) -> bool {
+    !before.holds(observed) || !expect.holds(found)
+}
+
 /// The verdict of a command whose re-read shows the expected state.
 ///
 /// # Arguments
 ///
 /// * `step` - The step's index
 /// * `sent` - What the command did
-/// * `observed` - What the re-read showed
-/// * `confirms` - Whether that state shows the step ran (it does not
-///   satisfy the step's precondition)
-fn reached(step: usize, sent: Sent, observed: Observed, confirms: bool) -> Verdict {
+/// * `seen` - What the re-read showed, and what the precondition read
+///   showed before the command
+/// * `confirms` - Whether the re-read proves the step ran ([`confirms`])
+fn reached(step: usize, sent: Sent, seen: (Observed, &Observed), confirms: bool) -> Verdict {
+    let (observed, found) = seen;
     if !confirms {
         let complained = match &sent {
             Sent::Ran {
@@ -374,8 +399,14 @@ fn reached(step: usize, sent: Sent, observed: Observed, confirms: bool) -> Verdi
             } => *exit_code != 0 || !lines.is_empty(),
             Sent::Lost { .. } => false,
         };
+        // "As before" only when it is literally what was found.
+        let unchanged = if observed == *found {
+            "as before the command"
+        } else {
+            "a state the site already satisfied before the command"
+        };
         let text = format!(
-            "{}; the site shows {observed}, as before the command, which cannot confirm it",
+            "{}; the site shows {observed}, {unchanged}, which cannot confirm it",
             sent.summary()
         );
         if sent.in_flight() {
@@ -1425,7 +1456,7 @@ impl<'a, 't> Executor<'a, 't> {
         self.beat().await;
         let reread = self.observe(snapshot, slug).await;
         let before = expect_before(action, step.verify);
-        let mut verdict = decide(index, sent, reread, &before, &expect);
+        let mut verdict = decide(index, sent, reread, found, &before, &expect);
         if let Verdict::Done(done) = &mut verdict {
             done.warnings
                 .extend(unconfirmed_replace(action, found, &expect));
@@ -1541,7 +1572,7 @@ impl<'a, 't> Executor<'a, 't> {
             )
         };
         // The target borrows the snapshot, which the verification drops.
-        let (file, result) = {
+        let (file, seen, result) = {
             let target = snapshot.as_ref().and_then(|s| s.target(slug));
             let target = target.ok_or_else(unnamed)?;
             let row = self.session.target(&target).map_err(|_| unnamed())?.row();
@@ -1569,7 +1600,7 @@ impl<'a, 't> Executor<'a, 't> {
                 .commands
                 .run_on_subsite(session, &target, &subsite.url, op)
                 .await;
-            (file, run)
+            (file, seen, run)
         };
         let sent = self
             .sent(subsite_label(op, slug, &subsite.url), result)
@@ -1581,7 +1612,7 @@ impl<'a, 't> Executor<'a, 't> {
         let reread = self.subsite_state(subsite, &file).await.and_then(|seen| {
             routed(subsite, seen).map_err(|message| SiteError::new(Code::Undetermined, message))
         });
-        Ok(decide(index, sent, reread, &before, &expect))
+        Ok(decide(index, sent, reread, &seen, &before, &expect))
     }
 
     /// What `subsite` shows for the plugin whose main file is `file`: a
