@@ -44,6 +44,7 @@ fn planned_network(
     let mut input = SiteInput::new("single", facts, list(rows));
     for (name, _) in rows {
         input.requires.insert(slug(name), Vec::new());
+        input.owners.insert(slug(name), OwnerPrecheck::Clear);
     }
     let json = subsites_json(1, subsites, main);
     let output = CommandOutput::new(0, json.as_bytes(), b"");

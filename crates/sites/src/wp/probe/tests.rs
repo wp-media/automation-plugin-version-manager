@@ -189,10 +189,37 @@ fn facts(plugin_dir: &str) -> Reply {
 /// * `multisite` - `is_multisite()`
 /// * `wp_user` - The `wp_user` object's JSON
 pub(crate) fn facts_with_user(plugin_dir: &str, multisite: bool, wp_user: &str) -> Reply {
+    facts_of(plugin_dir, multisite, wp_user, false)
+}
+
+/// Step W's facts.
+///
+/// # Arguments
+///
+/// * `plugin_dir` - The plugins directory WordPress uses
+/// * `multisite` - `is_multisite()`
+/// * `wp_user` - The `wp_user` object's JSON
+/// * `disallow_file_mods` - `DISALLOW_FILE_MODS`
+fn facts_of(plugin_dir: &str, multisite: bool, wp_user: &str, disallow_file_mods: bool) -> Reply {
     let json = format!(
-        r#"{{"wp_cli_version":"2.12.0","php_version":"8.4.26","wp_version":"7.1.3","multisite":{multisite},"plugin_dir":"{plugin_dir}","plugin_dir_realpath":"{plugin_dir}","content_dir":"/var/www/single/wp-content","content_dir_realpath":"/var/www/single/wp-content","siteurl":"http://single.test","home":"http://single.test","disallow_file_mods":false,"wp_user":{wp_user}}}"#
+        r#"{{"wp_cli_version":"2.12.0","php_version":"8.4.26","wp_version":"7.1.3","multisite":{multisite},"plugin_dir":"{plugin_dir}","plugin_dir_realpath":"{plugin_dir}","content_dir":"/var/www/single/wp-content","content_dir_realpath":"/var/www/single/wp-content","siteurl":"http://single.test","home":"http://single.test","disallow_file_mods":{disallow_file_mods},"wp_user":{wp_user}}}"#
     );
     Reply::Steps(vec![FakeStep::ok(json)])
+}
+
+/// The happy path's replies for `host` on a site that sets
+/// `DISALLOW_FILE_MODS`.
+///
+/// # Arguments
+///
+/// * `host` - Step H's answers
+pub(crate) fn happy_disallowing_file_mods(host: &Host) -> Vec<Reply> {
+    vec![
+        host.reply(),
+        version(),
+        facts_of(PLUGINS, false, PICKED_ADMIN, true),
+        capable(),
+    ]
 }
 
 /// Step C's answers: everything writable, space known.

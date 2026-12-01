@@ -48,6 +48,7 @@ pub(crate) mod script;
 mod tests;
 
 use crate::inventory::OwnershipPolicy;
+use crate::ops::model::OwnerPrecheck;
 use crate::problem::printable;
 use crate::remote::{Creation, Identity, OwnerIds, PluginEntry, Reference, Statement};
 use crate::wp::PluginRow;
@@ -597,4 +598,42 @@ pub(crate) fn unfixable_message(report: &OwnershipReport, allowed: Allowed) -> S
         );
     }
     message
+}
+
+/// What the owner pre-check's listing means for a removal (plan §6.5 pass
+/// 0): clear when every entry has the expected owner or the server's
+/// `find` cannot tell (busybox: the removal is safe without the check);
+/// else (another owner, or a listing that failed: fails closed) the
+/// `ownership_unfixable` message with the entries and the gated command an
+/// administrator can run ([`admin_commands`], [`unfixable_message`]), said
+/// to be found before anything ran.
+///
+/// # Arguments
+///
+/// * `owner` - The owner listing of the plugin's folder or file
+/// * `expected` - The expected ownership
+/// * `entry` - The plugin's folder or file
+/// * `allowed` - What the site's policy allows
+pub(crate) fn precheck(
+    owner: Listing,
+    expected: Expected,
+    entry: &PluginEntry,
+    allowed: Allowed,
+) -> OwnerPrecheck {
+    if owner.is_clean() || owner.unsupported {
+        return OwnerPrecheck::Clear;
+    }
+    let findings = Findings {
+        owner,
+        ..Findings::default()
+    };
+    let mut report = OwnershipReport::new(entry.path(), expected);
+    report.commands = admin_commands(&findings, &expected, entry);
+    report.findings = findings;
+    report.repair_allowed = allowed.repair;
+    report.mirror_root = allowed.root_asked;
+    OwnerPrecheck::Foreign(format!(
+        "{}; found before any step ran, so nothing was changed",
+        unfixable_message(&report, allowed)
+    ))
 }

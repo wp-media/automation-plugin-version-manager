@@ -6,8 +6,9 @@ default SSH settings every server inherits. This release ships the server,
 site and group commands (`apvm server …`, `apvm site …`, `apvm group …`)
 the read-only plugin commands, `apvm wp list`, `apvm wp status`,
 `apvm wp is-installed` and `apvm wp is-active`, `apvm wp activate` /
-`deactivate`, which change plugins, and `apvm wp ownership`, which checks
-and repairs plugin files' ownership; install and removal come later.
+`deactivate` / `uninstall` / `reset` / `delete`, which change plugins,
+and `apvm wp ownership`, which checks and repairs plugin files'
+ownership; install comes later.
 
 Only the connection tests and `apvm wp` connect to your servers: `apvm
 server test`, `apvm site test`, the test `server add` / `site add` run
@@ -17,6 +18,7 @@ before saving (see
 [`apvm wp status`](#apvm-wp-status--is-installed--is-active--assertions)
 (all read-only),
 [`apvm wp activate | deactivate`](#apvm-wp-activate--deactivate--change-plugins),
+[`apvm wp uninstall | reset | delete`](#apvm-wp-uninstall--reset--delete--remove-plugins),
 [`apvm wp ownership`](#apvm-wp-ownership--owner-group-and-group-bits) and
 [`apvm site unlock`](#site-unlock).
 Every other inventory command reads or edits the file only. Removing a site, a server or a group changes nothing on the machine
@@ -1040,6 +1042,80 @@ apvm wp activate -s shop backwpup backwpup-pro --keep-siblings
 apvm wp activate --all-sites --project backwpup --dry-run --json
 apvm wp deactivate -s shop fatal-plugin --no-load      # recover a broken site
 apvm wp deactivate --server eu-1 --all --exclude akismet --lock-wait 300
+```
+
+## `apvm wp uninstall | reset | delete` — remove plugins
+
+```
+apvm wp uninstall TARGETS PLUGINS [--allow-file-mods] RUN
+apvm wp reset     TARGETS PLUGINS [--activate [--keep-siblings]] [--allow-file-mods] RUN
+apvm wp delete    TARGETS PLUGINS [--allow-file-mods] RUN
+```
+
+The same flow, lock, output, `--json` and exit codes as
+[activate / deactivate](#apvm-wp-activate--deactivate--change-plugins)
+(run log `<UTC time>-uninstall|reset|delete.log`). **Two phases:** pass 1
+deactivates every active target (own process, verified); pass 2 removes.
+The removal runs in a process that did not load the plugin, so its
+uninstall routine runs even behind a guard like BackWPup's (WP-CLI's own
+`uninstall --deactivate` loads it first, and the guard keeps the data).
+
+| Plugin is | `uninstall` (data + files) | `reset` (data; files kept) | `delete` (files; data kept) |
+|-----------|-----------|-------|--------|
+| not installed | `skipped` | `blocked` (`not_installed`) | `skipped` |
+| inactive | check/repair ownership → `wp plugin uninstall` → absent | `wp plugin uninstall --skip-delete` → inactive [→ activate → boot check] | check/repair ownership → `wp plugin delete` → absent |
+| active / network-active | deactivate, then as inactive | deactivate, then as inactive [→ re-activate → boot check] | deactivate, then as inactive |
+| must-use / drop-in | `blocked` (`unmanaged_plugin`) | same | same |
+
+- **Confirmation:** always asked (`Apply N changes on M sites (removes
+  plugin data and files | removes plugin data and translations (files
+  kept) | deletes plugin files (data kept))? [y/N]`); without a terminal
+  `-y` is required (`confirmation_required`).
+- **`reset` deletes translations:** WP-CLI's `--skip-delete` still
+  removes `languages/plugins/<slug>-*.{po,mo,l10n.php,json}`, so `reset`
+  is a file change like the others.
+- **`DISALLOW_FILE_MODS`:** a site that sets it blocks every item
+  (`file_mods_disallowed`) unless `--allow-file-mods`.
+- **Ownership before removal** (`uninstall`, `delete`, not `reset`; site
+  `ownership` `mirror`/`check`): every entry of the plugin folder must
+  have the plugins directory's owner and group. **At plan time** a
+  read-only owner pre-check blocks an item whose folder another account
+  owns (`blocked` `ownership_unfixable`, shown by `--dry-run` too):
+  nothing of it runs, so an active plugin is never deactivated for a
+  removal that cannot succeed. A foreign owner is never changed (apvm runs
+  no root `chown`); the message holds the gated command an administrator
+  can review and run (`l=$(find … ! -type d -links +1 -print) && test -z
+  "$l" && chown -R -P -h -- +U:+G …`). Right before the removal the check
+  runs again: a wrong group is repaired without root (`chgrp`, policy
+  `mirror`); a foreign owner found then is still `ownership_unfixable`. A
+  server whose `find` cannot check owners skips both checks (a warning).
+- **Siblings** (BackWPup `backwpup` / `backwpup-pro`, shared data): each
+  is removed independently; the plan notes `<sibling> stays active, so
+  the data both use is kept` / `<sibling> is not active, so the data both
+  use is removed` / `whether the data shared with <sibling> is kept
+  cannot be told: …`. Removing both in one run deactivates both first, so
+  both cleanups run; a failed deactivation of one stops the other's
+  uninstall/reset in that run. `delete` runs no routine and never depends
+  on a sibling.
+- **`reset --activate`:** an active plugin is re-activated (restored); an
+  inactive one next to an active sibling switches the sibling off right
+  before its activation (asks first) unless `--keep-siblings`; resetting
+  both siblings with `--activate` while either is inactive needs
+  `--keep-siblings` (else `variant_conflict`). `--keep-siblings` needs
+  `--activate` (clap, exit 2).
+- Results: `✓ single  backwpup  done  deactivated · uninstalled` (`data
+  reset`, `files deleted`, `re-activated · boots`); `--json` step actions
+  `uninstall`, `reset`, `delete`, `check_ownership`, `repair_ownership`,
+  `reactivate`; note kinds `shared_data_kept`, `shared_data_removed`,
+  `shared_data_unknown`.
+
+```sh
+apvm wp uninstall -g qa backwpup-pro --dry-run      # the plan, data note included
+apvm wp uninstall -s shop backwpup backwpup-pro -y  # both cleanups run
+apvm wp reset -s shop backwpup --activate -y        # fresh data, active again
+apvm wp reset -s shop backwpup-pro --activate --keep-siblings -y
+apvm wp delete --all-sites --project backwpup -y    # files only
+apvm wp uninstall -s locked-site akismet --allow-file-mods -y
 ```
 
 ## `apvm wp ownership` — owner, group and group bits
