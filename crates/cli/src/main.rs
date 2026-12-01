@@ -214,9 +214,6 @@ type CommandError = Box<dyn std::error::Error>;
 /// per-command branching. Each handler owns its user-facing success output;
 /// this returns the command's `Result` for [`run`] to map to an exit code.
 async fn dispatch(cli: Cli, paths: &Paths) -> std::result::Result<(), CommandError> {
-    // Default configuration derived from the standard paths.
-    let default_config = paths.to_config();
-
     // Config command doesn't need APVM instance — handle it early
     if let Commands::Config(args) = &cli.command {
         return Ok(args.execute(paths)?);
@@ -248,18 +245,13 @@ async fn dispatch(cli: Cli, paths: &Paths) -> std::result::Result<(), CommandErr
         Commands::Server(args) => return Ok(args.execute(&inventory(), control_dir).await?),
         Commands::Site(args) => return Ok(args.execute(&inventory(), control_dir).await?),
         Commands::Group(args) => return Ok(args.execute(&inventory())?),
-        Commands::Wp(args) => return wp(args, paths, &inventory(), control_dir).await,
+        Commands::Wp(args) => {
+            return wp(args, paths, &inventory(), control_dir, cli.verbose).await;
+        }
         _ => {}
     }
 
-    // Load config: file values override defaults, missing fields use defaults.
-    // Then let APVM_CACHE_DIR (if set) override the cache directory — applied
-    // here, before any command runs, so both the `cache` command (which uses
-    // the directory directly) and builds see the same effective location.
-    let config = apvm_core::config_io::apply_env_overrides(load_config_file(
-        paths.config_file(),
-        &default_config,
-    )?);
+    let config = load_config(paths)?;
 
     // Cache maintenance operates on the resolved cache directory and needs no
     // GitHub client — handle it before creating the APVM instance. It works
@@ -268,16 +260,7 @@ async fn dispatch(cli: Cli, paths: &Paths) -> std::result::Result<(), CommandErr
         return Ok(args.execute(&config.cache_dir)?);
     }
 
-    // Create APVM instance with automatic token resolution
-    // This will try: config → GITHUB_TOKEN → GH_TOKEN → gh CLI
-    let apvm = Apvm::new_with_token_resolution(config).await?;
-
-    // Log token source for debugging
-    if let Some(source) = apvm.token_source() {
-        tracing::info!("GitHub token from: {}", source);
-    } else {
-        tracing::debug!("No GitHub token found, using anonymous mode");
-    }
+    let apvm = connect(config).await?;
 
     // Dispatch to the appropriate command
     match cli.command {
@@ -304,9 +287,49 @@ async fn dispatch(cli: Cli, paths: &Paths) -> std::result::Result<(), CommandErr
     Ok(())
 }
 
+/// The effective configuration: the config file's values over the
+/// defaults, then `APVM_CACHE_DIR` (if set) over the cache directory —
+/// applied before any command runs, so both the `cache` command (which
+/// uses the directory directly) and builds see the same location.
+///
+/// # Arguments
+///
+/// * `paths` - The APVM home's paths
+///
+/// # Errors
+///
+/// The config file cannot be read or parsed.
+fn load_config(paths: &Paths) -> apvm_core::Result<apvm_core::Config> {
+    let file = load_config_file(paths.config_file(), &paths.to_config())?;
+    Ok(apvm_core::config_io::apply_env_overrides(file))
+}
+
+/// The apvm instance of `config`, with automatic token resolution
+/// (config → `GITHUB_TOKEN` → `GH_TOKEN` → gh CLI); the token's source
+/// is logged for debugging.
+///
+/// # Arguments
+///
+/// * `config` - The effective configuration ([`load_config`])
+///
+/// # Errors
+///
+/// The instance cannot be made.
+async fn connect(config: apvm_core::Config) -> apvm_core::Result<Apvm> {
+    let apvm = Apvm::new_with_token_resolution(config).await?;
+    if let Some(source) = apvm.token_source() {
+        tracing::info!("GitHub token from: {}", source);
+    } else {
+        tracing::debug!("No GitHub token found, using anonymous mode");
+    }
+    Ok(apvm)
+}
+
 /// Run an `apvm wp` command: the plugin hints come from apvm's own
 /// builders (no config file or GitHub client needed), the run logs go to
-/// `~/.apvm/logs/sites`.
+/// `~/.apvm/logs/sites`. Only `wp install <PLUGIN> <GIT_REF>` builds, so
+/// only it loads the config and makes an apvm instance (its failure is
+/// the command's, `--json` included).
 ///
 /// # Arguments
 ///
@@ -314,6 +337,7 @@ async fn dispatch(cli: Cli, paths: &Paths) -> std::result::Result<(), CommandErr
 /// * `paths` - The APVM home's paths
 /// * `inventory` - The inventory file
 /// * `control_dir` - Where shared SSH connections' sockets go
+/// * `verbose` - `--verbose` (a build's commands and output)
 ///
 /// # Errors
 ///
@@ -323,6 +347,7 @@ async fn wp(
     paths: &Paths,
     inventory: &std::path::Path,
     control_dir: &std::path::Path,
+    verbose: bool,
 ) -> std::result::Result<(), CommandError> {
     let hints = apvm_core::projects::ProjectRegistry::with_known_projects().plugin_hints()?;
     let context = commands::wp::Context {
@@ -330,7 +355,16 @@ async fn wp(
         log_dir: paths.sites_logs_dir(),
         hints: &hints,
     };
-    Ok(args.execute(&context, control_dir).await?)
+    let build = if args.builds() {
+        let apvm = match load_config(paths) {
+            Ok(config) => connect(config).await,
+            Err(error) => Err(error),
+        };
+        Some(commands::wp::BuildContext { apvm, verbose })
+    } else {
+        None
+    };
+    Ok(args.execute(&context, control_dir, build).await?)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

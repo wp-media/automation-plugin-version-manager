@@ -12,7 +12,9 @@
 //!           ─ needs confirmation, no -y ─ terminal: ask once; declined ► "Aborted. Nothing changed." (exit 0;
 //!                                         --json: the aborted document on stdout)
 //!                                       ─ no terminal ───────────────► confirmation_required (exit 1)
-//! Applying  ─ Engine::bind ─ a reason the confirmed plan lacked (unless -y) ─ ask again (same rules)
+//! Applying  ─ build sources, no site runs a step ─ Report::of_plan (nothing built, nothing applied)
+//!           ─ Engine::bind (builds `install <PLUGIN> <GIT_REF>`'s packages)
+//!           ─ a reason the confirmed plan lacked (unless -y) ─ ask again (same rules)
 //!           ─ Engine::apply
 //! Reported  ─ result (text or --json) + the OPcache note after file changes (text only)
 //!           ─ exit 0 when every item is done / no-op / skipped, else 1
@@ -125,8 +127,9 @@ pub trait Engine {
 
 /// The real [`Engine`]: a [`SiteManager`] over SSH. It binds plans without
 /// building: the lifecycle verbs have no package sources, and `wp install
-/// --zip`'s are inspected before planning (P8.3); builds bring their own
-/// binding (P8.6).
+/// --zip`'s are inspected before planning (P8.3); `wp install <PLUGIN>
+/// <GIT_REF>` wraps it in an engine that builds when binding (P8.6,
+/// [`execute_with`]'s `wrap`).
 pub struct ManagerEngine(SiteManager);
 
 impl ManagerEngine {
@@ -224,10 +227,12 @@ pub async fn execute(
     context: &Context<'_>,
     control_dir: &Path,
 ) -> Result<(), Failure> {
-    execute_with(job, &RunNotes::default(), context, control_dir).await
+    let notes = RunNotes::default();
+    execute_with(job, &notes, context, control_dir, |engine| engine).await
 }
 
-/// [`execute`] with what the command adds to the run ([`RunNotes`]).
+/// [`execute`] with what the command adds to the run ([`RunNotes`]), on
+/// the engine `wrap` makes of the real one.
 ///
 /// # Arguments
 ///
@@ -235,15 +240,18 @@ pub async fn execute(
 /// * `notes` - The run's own warnings and run log lines
 /// * `context` - The inventory, log directory and hints
 /// * `control_dir` - Where shared connections' sockets go
+/// * `wrap` - The engine to run on, made of the real one (the identity,
+///   or `wp install`'s building engine)
 ///
 /// # Errors
 ///
 /// [`execute`]'s.
-pub async fn execute_with(
+pub async fn execute_with<E: Engine>(
     job: Job<'_>,
     notes: &RunNotes,
     context: &Context<'_>,
     control_dir: &Path,
+    wrap: impl FnOnce(ManagerEngine) -> E,
 ) -> Result<(), Failure> {
     let progress = ProgressRenderer::stderr(false);
     let mut terminal = Terminal::new();
@@ -254,7 +262,15 @@ pub async fn execute_with(
         lock_wait,
         ..
     } = job.run;
-    let engine = |inventory| ManagerEngine::new(inventory, context, control_dir, jobs, lock_wait);
+    let engine = |inventory| {
+        wrap(ManagerEngine::new(
+            inventory,
+            context,
+            control_dir,
+            jobs,
+            lock_wait,
+        ))
+    };
     let result = run_with(job, notes, context, console, &progress, engine).await;
     print_json_failure(&result, json, console);
     result
@@ -287,11 +303,12 @@ pub async fn execute_or_refuse(
 }
 
 /// [`execute_or_refuse`] for a job with what the command adds to the run
-/// ([`RunNotes`]).
+/// ([`RunNotes`]) and the engine to run it on ([`execute_with`]).
 ///
 /// # Arguments
 ///
-/// * `job` - The job and its notes, or the arguments' refusal
+/// * `job` - The job, its notes and what makes its engine of the real
+///   one, or the arguments' refusal
 /// * `json` - `--json`
 /// * `context` - The inventory, log directory and hints
 /// * `control_dir` - Where shared connections' sockets go
@@ -299,14 +316,14 @@ pub async fn execute_or_refuse(
 /// # Errors
 ///
 /// The refusal, or [`execute`]'s.
-pub async fn execute_or_refuse_with(
-    job: Result<(Job<'_>, RunNotes), Failure>,
+pub async fn execute_or_refuse_with<E: Engine, W: FnOnce(ManagerEngine) -> E>(
+    job: Result<(Job<'_>, RunNotes, W), Failure>,
     json: bool,
     context: &Context<'_>,
     control_dir: &Path,
 ) -> Result<(), Failure> {
     match job {
-        Ok((job, notes)) => execute_with(job, &notes, context, control_dir).await,
+        Ok((job, notes, wrap)) => execute_with(job, &notes, context, control_dir, wrap).await,
         Err(failure) => refuse(failure, json),
     }
 }
@@ -483,12 +500,30 @@ async fn plan_and_apply<E: Engine>(
         }
         Gate::Apply => None,
     };
+    if awaits_no_build(&plan) {
+        let report = apvm_core::deploy::unapplied(&plan, reporter);
+        return Ok(Finish::Applied(report, PlanRecord::of(&plan)));
+    }
     let bound = engine.bind(plan).await?;
     if !confirm_bound(&bound, confirmed.as_ref(), job, console, log)? {
         return Ok(Finish::Aborted);
     }
     let record = PlanRecord::of(&bound);
     Ok(Finish::Applied(engine.apply(bound, reporter).await, record))
+}
+
+/// Whether `plan` waits for a build no site needs: it has build sources
+/// (`wp install <PLUGIN> <GIT_REF>`) and no site runs a step (all items
+/// skipped or blocked, no site reached). Such a plan is reported as
+/// planned, without building, binding or applying (plan P8.5's stepwise
+/// recipe; what [`SiteManager::apply`] reports for step-less sites). Plans
+/// without build sources bind and apply as always.
+///
+/// # Arguments
+///
+/// * `plan` - The confirmed plan
+fn awaits_no_build(plan: &BatchPlan<Unbound>) -> bool {
+    plan.pending().next().is_some() && !apvm_core::deploy::runs_steps(plan)
 }
 
 /// Ask again when binding gave the plan a confirmation reason the

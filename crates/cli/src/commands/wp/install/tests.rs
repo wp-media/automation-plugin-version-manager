@@ -1,5 +1,6 @@
-//! `apvm wp install --zip`: arguments → request, options and run; clap's
-//! refusals; zip inspection (refusals named by file); how packages are
+//! `apvm wp install`: arguments → request, options and run (zips, a
+//! build's source arguments, both); clap's refusals; zip inspection
+//! (refusals named by file); how packages are
 //! listed (variant, version, warnings, escaping; `--json` keeps stdout
 //! clean).
 
@@ -34,7 +35,7 @@ fn parse(args: &[&str]) -> Result<InstallArgs, clap::Error> {
 }
 
 /// Write `name` in `dir`: a zip of `files` (`(entry, content)`).
-fn zip_file(dir: &Path, name: &str, files: &[(&str, &str)]) -> PathBuf {
+pub(super) fn zip_file(dir: &Path, name: &str, files: &[(&str, &str)]) -> PathBuf {
     let mut writer = ZipWriter::new(std::io::Cursor::new(Vec::new()));
     for (entry, content) in files {
         writer
@@ -48,7 +49,7 @@ fn zip_file(dir: &Path, name: &str, files: &[(&str, &str)]) -> PathBuf {
 }
 
 /// A plugin main file's text with `Version: <version>`.
-fn main_php(name: &str, version: &str) -> String {
+pub(super) fn main_php(name: &str, version: &str) -> String {
     format!("<?php\n/**\n * Plugin Name: {name}\n * Version: {version}\n */\n")
 }
 
@@ -71,7 +72,7 @@ fn defaults_install_failing_where_installed_without_activating() {
     let dir = TempDir::new().expect("dir");
     let zip = alpha(dir.path());
     let args = parse(&["-s", "shop", "--zip", zip.to_str().unwrap()]).unwrap();
-    let job = args.job(inspected(std::slice::from_ref(&zip)));
+    let job = args.job(inspected(std::slice::from_ref(&zip)), Vec::new());
     let OperationRequest::Install {
         sources,
         policy,
@@ -119,7 +120,7 @@ fn every_flag_reaches_the_request_options_and_run() {
     ])
     .unwrap();
     assert_eq!(args.zips, [PathBuf::from("a.zip"), PathBuf::from("b.zip")]);
-    let job = args.job(Vec::new());
+    let job = args.job(Vec::new(), Vec::new());
     assert_eq!(
         job.request,
         OperationRequest::Install {
@@ -193,11 +194,14 @@ fn clap_refuses_missing_sources_conflicts_and_other_verbs_flags() {
         );
         assert!(text.contains("--activate"), "{flag}: {text}");
     }
-    // Plugins are chosen by the zips: no slugs, no --project, no --no-load.
-    refused(
+    // Plugins are chosen by the sources: a lone word is a build's
+    // <PLUGIN> (P8.6), so it needs its <GIT_REF>; no --project, no
+    // --no-load.
+    let text = refused(
         &["-s", "shop", "--zip", "a.zip", "akismet"],
-        ErrorKind::UnknownArgument,
+        ErrorKind::MissingRequiredArgument,
     );
+    assert!(text.contains("<GIT_REF>"), "{text}");
     for flag in ["--project", "--no-load", "--all"] {
         refused(
             &["-s", "shop", "--zip", "a.zip", flag],
@@ -452,4 +456,117 @@ fn a_run_log_line_quotes_the_zip_so_its_fields_stay_unambiguous() {
             packages[0].sha256()
         )]
     );
+}
+
+#[test]
+fn a_build_source_is_plugin_and_reference_with_the_build_options() {
+    let args = parse(&[
+        "-s",
+        "shop",
+        "backwpup",
+        "#123",
+        "--variants",
+        "free,pro-en",
+        "-v",
+        "9.99.99",
+        "--no-cache",
+    ])
+    .unwrap();
+    assert!(args.builds());
+    assert!(args.zips.is_empty());
+    let source = args.build.as_ref().expect("a build");
+    assert_eq!(source.plugin, "backwpup");
+    assert_eq!(source.normalize_ref(), "123");
+    let variants = source.variants.as_deref().expect("variants");
+    assert_eq!(variants, ["free", "pro-en"]);
+    assert_eq!(source.version.as_deref(), Some("9.99.99"));
+    assert!(source.no_cache);
+    // `--ver` is the long form; a build and zips combine.
+    let args = parse(&[
+        "-s", "shop", "imagify", "develop", "--ver", "2.2.7", "--zip", "a.zip",
+    ])
+    .unwrap();
+    assert!(args.builds());
+    assert_eq!(args.zips, [PathBuf::from("a.zip")]);
+    let source = args.build.as_ref().expect("a build");
+    assert_eq!(source.version.as_deref(), Some("2.2.7"));
+    assert_eq!(source.variants, None);
+    assert!(!source.no_cache);
+    // Zips alone: no build.
+    let args = parse(&["-s", "shop", "--zip", "a.zip"]).unwrap();
+    assert!(!args.builds());
+    assert_eq!(args.build, None);
+}
+
+#[test]
+fn clap_refuses_a_partial_build_source_and_build_options_without_one() {
+    let refused = |args: &[&str], kind: ErrorKind| {
+        let error = parse(args).unwrap_err();
+        assert_eq!(error.kind(), kind, "{args:?}: {error}");
+        assert_eq!(error.exit_code(), 2, "{args:?}");
+        error.to_string()
+    };
+    // No source at all names both forms.
+    let text = refused(&["-s", "shop"], ErrorKind::MissingRequiredArgument);
+    assert!(text.contains("--zip <FILE>"), "{text}");
+    // <PLUGIN> without <GIT_REF>.
+    let text = refused(
+        &["-s", "shop", "backwpup"],
+        ErrorKind::MissingRequiredArgument,
+    );
+    assert!(text.contains("<GIT_REF>"), "{text}");
+    // A build's options need <PLUGIN>, even next to a zip.
+    for option in [
+        &["--variants", "free"][..],
+        &["-v", "1.0"],
+        &["--ver", "1.0"],
+        &["--no-cache"],
+    ] {
+        let args: Vec<&str> = ["-s", "shop", "--zip", "a.zip"]
+            .into_iter()
+            .chain(option.iter().copied())
+            .collect();
+        let text = refused(&args, ErrorKind::MissingRequiredArgument);
+        assert!(text.contains("<PLUGIN>"), "{option:?}: {text}");
+    }
+    // One build per command; targets are still required.
+    refused(
+        &["-s", "shop", "backwpup", "1", "imagify"],
+        ErrorKind::UnknownArgument,
+    );
+    refused(&["backwpup", "1"], ErrorKind::MissingRequiredArgument);
+    // `apvm build`'s own flags are not install's.
+    for flag in ["--warm-cache", "--output"] {
+        refused(
+            &["-s", "shop", "backwpup", "1", flag],
+            ErrorKind::UnknownArgument,
+        );
+    }
+}
+
+#[test]
+fn a_build_follows_the_zips_in_the_request() {
+    let dir = TempDir::new().expect("dir");
+    let zip = alpha(dir.path());
+    let args = parse(&[
+        "-s",
+        "shop",
+        "imagify",
+        "develop",
+        "--zip",
+        zip.to_str().unwrap(),
+    ])
+    .unwrap();
+    let build = PackageSource::Build {
+        project: "imagify".into(),
+        slug: apvm_sites::wp::Slug::new("imagify").unwrap(),
+        variant: None,
+    };
+    let job = args.job(inspected(std::slice::from_ref(&zip)), vec![build.clone()]);
+    let OperationRequest::Install { sources, .. } = &job.request else {
+        panic!("an install: {:?}", job.request);
+    };
+    assert_eq!(sources.len(), 2);
+    assert_eq!(sources[0].slug().unwrap().as_str(), "alpha");
+    assert_eq!(sources[1], build);
 }

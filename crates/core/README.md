@@ -294,7 +294,9 @@ when no site would run a step it builds nothing (`build: None`, the plan's
 report). A confirmation reason binding adds (a network-wide restore,
 `ConfirmedReasons::added`) stops it with `confirmation_required` unless
 `allow_bind_confirmations`. Front ends that confirm run the steps
-themselves. Errors: `Error::Deploy(DeployError)`, with `code()`. Tests run
+themselves (the CLI's `wp install <PLUGIN> <GIT_REF>`), skipping the build
+when `deploy::runs_steps(&plan)` is false and reporting
+`deploy::unapplied(&plan, reporter)` instead. Errors: `Error::Deploy(DeployError)`, with `code()`. Tests run
 the real `SiteManager` over apvm-sites' fake site (its `test-support`
 feature, a dev-dependency only).
 
