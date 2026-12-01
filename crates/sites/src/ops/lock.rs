@@ -26,8 +26,9 @@
 //!   reported, never removed.
 //! - **Heartbeat:** a lock is stale 30 minutes after it was taken or last
 //!   refreshed (the directory's mtime). The executor calls
-//!   [`SiteLock::keep`] when each step starts, before its command and
-//!   before the verifying re-read; at most
+//!   [`SiteLock::keep`] when each step starts, between a read's `plugin
+//!   list` and `REGULAR_PLUGINS`, before its command and before the
+//!   verifying re-read; at most
 //!   every [`REFRESH_EVERY`] it refreshes the lock (`touch`, only while
 //!   the token is this run's), else it is a no-op. A lock no longer this
 //!   run's, or a refresh that failed, stops the site's remaining items
@@ -68,16 +69,18 @@ pub const STALE_AFTER: Duration = Duration::from_secs(30 * 60);
 
 /// The least time between two refreshes of a held lock
 /// ([`SiteLock::keep`]). The executor keeps the lock when each step
-/// starts, right before its command and before the command's verifying
-/// re-read, so the lock's age never exceeds this plus one call. With the
-/// default timeouts one call lasts at most 300 s (a command, or a read),
-/// 900 s for an install (P8.2), or 3 × 300 s for a read retried after
-/// timeouts: the lock stays under 2 + 15 = 17 minutes, well inside
-/// [`STALE_AFTER`]. A `command_timeout_secs` raised so that one call
-/// (retries included) outlasts 28 minutes can still have the lock broken
-/// as stale mid-call; the next `keep` then stops the site. Staging (P8.2)
-/// must keep the lock between its own calls (upload, then install) too.
-/// Refreshing costs one call at most every 2 minutes.
+/// starts, between an observation's `plugin list` and `REGULAR_PLUGINS`
+/// reads, right before the command and before its verifying re-read, so
+/// the lock's age never exceeds this plus one remote call: one command
+/// (300 s by default, 900 s for an install, P8.2) or one site read with
+/// its retries (3 × 300 s). With the default timeouts the lock stays
+/// under 2 + 15 = 17 minutes, well inside [`STALE_AFTER`]. A lock lost
+/// during a read is caught at the next keep, before any command. A
+/// `command_timeout_secs` raised so that one call (retries included)
+/// outlasts 28 minutes can still have the lock broken as stale mid-call;
+/// the next `keep` then stops the site. Staging (P8.2) must keep the
+/// lock between its own calls (upload, then install) too. Refreshing
+/// costs one call at most every 2 minutes.
 pub const REFRESH_EVERY: Duration = Duration::from_secs(2 * 60);
 
 /// How long [`SiteLock::acquire`] waits for a busy lock by default (the
@@ -689,21 +692,32 @@ pub async fn remove(
 }
 
 /// Whether the lock may be this run's after [`SiteLock::acquire`] failed
-/// with `error`: its command was sent and may have run (a transport
-/// failure, output apvm cannot read), so it may remain until it expires.
-/// Not after a refused value (nothing sent), a busy lock, or a command
-/// that reported its own failure.
+/// with `error`, so it may remain until it expires: its command was sent
+/// and may have run (a transport failure, output apvm cannot read), or
+/// the take reported a lock it left in place (a holder it could not
+/// write, [`LEFT_SUFFIX`]). Not after a refused value (nothing sent), a
+/// busy lock, or any other failure the command reported.
 ///
 /// # Arguments
 ///
 /// * `error` - The error
 pub fn may_remain(error: &Error) -> bool {
     match error {
-        Error::Lock(failure) => matches!(**failure, LockFailure::Unreadable { .. }),
+        Error::Lock(failure) => match &**failure {
+            LockFailure::Unreadable { .. } => true,
+            LockFailure::Failed {
+                line: Some(line), ..
+            } => line.starts_with("left ") && line.ends_with(LEFT_SUFFIX),
+            _ => false,
+        },
         Error::InvalidInput { .. } => false,
         _ => true,
     }
 }
+
+/// How the lock script's last line ends when it left a lock it took but
+/// could not finish (`apvm: left <path>; it expires after 30 minutes`).
+const LEFT_SUFFIX: &str = "; it expires after 30 minutes";
 
 /// Run one lock command and read its output.
 ///

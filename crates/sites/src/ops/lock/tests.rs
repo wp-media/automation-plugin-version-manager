@@ -224,7 +224,18 @@ async fn a_stale_lock_broken_on_the_way_is_a_warning() {
 
 #[tokio::test]
 async fn failures_have_their_codes_and_say_whether_the_lock_may_remain() {
-    let cases: [(Reply, Code, bool, &str); 5] = [
+    let cases: [(Reply, Code, bool, &str); 6] = [
+        (
+            complained(
+                1,
+                "apvm: cannot write the holder of /tmp/x\napvm: left /tmp/x; it expires after \
+                 30 minutes\n",
+            ),
+            Code::SiteLocked,
+            true,
+            "cannot take the site lock '/tmp/apvm-lock-3b45ea6d50e5c651': exit status 1: left \
+             /tmp/x; it expires after 30 minutes",
+        ),
         (
             complained(73, "apvm: others can write /tmp, which is not sticky\n"),
             Code::StagingFailed,

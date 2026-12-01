@@ -5,9 +5,10 @@
 //! Per step, in [`SitePlan::steps`] order:
 //!
 //! 1. its item already ended → skipped; else it first keeps the site lock
-//!    ([`Heartbeat`], refreshed only when due; kept again right before the
-//!    command and before the verifying re-read, so no single call runs
-//!    more than one call's time after a keep): a lock that is no longer this
+//!    ([`Heartbeat`], refreshed only when due; kept again between a
+//!    read's `plugin list` and `REGULAR_PLUGINS`, right before the command
+//!    and before the verifying re-read, so no call starts more than one
+//!    call's time after a keep): a lock that is no longer this
 //!    run's (or cannot be confirmed) stops this and every later item,
 //!    `site_locked` ([`lock_lost`]): nothing more is changed under it;
 //! 2. a guard (a family member's pass-1 deactivation) did not end done →
@@ -606,7 +607,8 @@ pub(crate) fn lock_lost(reason: &str, started: bool) -> Ending {
 }
 
 /// Keeps the site lock while a site's plan runs (plan §6.13): called
-/// when each step starts, before its command and before the command's
+/// when each step starts, between the two reads of an observation that
+/// needs `REGULAR_PLUGINS`, before its command and before the command's
 /// verifying re-read.
 pub(crate) trait Heartbeat: Sync {
     /// Confirm the lock is still this run's, refreshing it when due.
@@ -1136,6 +1138,10 @@ impl<'a, 't> Executor<'a, 't> {
             },
         };
         let current = if current.needs_regular(slug) {
+            // Two reads, each up to a call's time: keep the lock between
+            // them (a loss stops the step at its next keep, before any
+            // command).
+            self.beat().await;
             Snapshot {
                 regular: Some(self.read(Read::Regular).await?),
                 ..current

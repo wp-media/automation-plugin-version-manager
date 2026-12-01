@@ -650,7 +650,8 @@ before the first step (`SessionOptions::with_lock_wait`, default 60 s).
   the name is reported, never removed.
 - **Heartbeat:** stale = 30 min since taken or last refreshed (the dir's
   mtime). The executor calls `SiteLock::keep` when each step starts,
-  before its command and before the verifying re-read: at most every
+  between a read's `plugin list` and `REGULAR_PLUGINS`, before its command
+  and before the verifying re-read: at most every
   `REFRESH_EVERY` (2 min) a `refresh` (`touch`, then owner and token
   checked again; exit 0 only if still this run's), so the lock's age stays
   under 2 min + one call. Gone, another holder's, or a failed refresh: the site's
@@ -664,8 +665,10 @@ before the first step (`SessionOptions::with_lock_wait`, default 60 s).
   BSD, a plain `mv -n` once the name is free, a lock made in between then
   gets it as `<name>/l`, reported). A lock released between a failed
   `mkdir` and the check is retried (3 tries). A holder that cannot be
-  written: the new dir is only `rmdir`ed (it may be another run's by
-  then), else left to expire.
+  written: a lock proven this run's by its token is removed (moved
+  aside, checked again); anything else only `rmdir`ed (it may be another
+  run's by then), else left to expire with a `left …` line, which
+  `may_remain` reports as `MayRemain`.
 - **Leftovers:** a break whose put-back was skipped (or a script killed
   mid-break) leaves an `apvm-lock-brk.*` dir (0700, a holder file only;
   the lock's name is free or another run's). Not swept automatically:

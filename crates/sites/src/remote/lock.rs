@@ -57,9 +57,10 @@ pub(crate) const LOCK_CHANGED: i32 = 68;
 ///   `mkdir -m 700` (atomic); on success the `holder` file gets `token=`,
 ///   `by=`, `pid=`, `operation=` and `started=` (the server's UTC time,
 ///   RFC 3339) lines, exit 0 (a holder that cannot be written: exit 1;
-///   the directory is only `rmdir`ed, never removed whole, since it may
-///   be another run's by then; a non-empty one is left to expire, with a
-///   message). A failed `mkdir` whose name is free again
+///   a lock proven this run's by its token is removed as `remove` does
+///   (moved aside, checked again), anything else only `rmdir`ed, since it
+///   may be another run's by then; one still there is left to expire,
+///   with an `apvm: left <path>; it expires after 30 minutes` line). A failed `mkdir` whose name is free again
 ///   (the holder released it meanwhile) is tried again, up to 3 times in
 ///   all. When the entry is this identity's directory (`mine`: `ls -ldn`,
 ///   never through a link) and stale, it is broken: moved into a private
@@ -134,7 +135,12 @@ hold() {
     exit 0
   fi
   printf "apvm: cannot write the holder of %s/%s\n" "$p" "$K" >&2
-  ! there || rmdir -- "$L" 2>/dev/null || printf "apvm: left %s/%s; it expires after 30 minutes\n" "$p" "$K" >&2
+  if mine "$L" && [ "$(tok "$L")" = "$T" ]; then
+    take "$T" && exit 1
+  elif there; then
+    rmdir -- "$L" 2>/dev/null && exit 1
+  fi
+  ! there || printf "apvm: left %s/%s; it expires after 30 minutes\n" "$p" "$K" >&2
   exit 1
 }
 make() {
