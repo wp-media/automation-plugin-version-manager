@@ -10,7 +10,7 @@ use super::*;
 use crate::hints::{FamilyTraits, PluginHint, PluginHints, ProjectHints, VariantHint};
 use crate::inventory::OwnershipPolicy;
 use crate::ops::model::{
-    Activation, OperationRequest, PlanFacts, PlanOptions, PluginSelection, SiteInput,
+    Activation, OperationRequest, PlanFacts, PlanOptions, PlanUser, PluginSelection, SiteInput,
 };
 use crate::ops::ownership::Rung;
 use crate::ops::plan::{BatchPlan, Bound, plan};
@@ -2305,8 +2305,12 @@ async fn a_re_check_that_cannot_be_read_after_a_repair_is_unknown_not_in_flight(
 
 #[tokio::test]
 async fn plan_facts_tell_a_missing_user_from_an_opted_out_site() {
-    assert!(!PlanFacts::of(&probed(None).await).wp_user_missing);
-    assert!(PlanFacts::of(&probed(Some(NO_USER)).await).wp_user_missing);
+    let picked = probed(None).await;
+    assert!(!PlanFacts::of(&picked).wp_user_missing);
+    assert!(matches!(PlanUser::of(&picked), PlanUser::User(user) if user.id.get() == 1));
+    let missing = probed(Some(NO_USER)).await;
+    assert!(PlanFacts::of(&missing).wp_user_missing);
+    assert_eq!(PlanUser::of(&missing), PlanUser::Missing);
     // `wp_user: false`: nobody is needed, so nothing is missing.
     let off = site(|site| site.wp_user = Some(crate::inventory::WpUser::None));
     let replies = happy_with_user(&Host::deploy(), NO_USER);
@@ -2314,6 +2318,7 @@ async fn plan_facts_tell_a_missing_user_from_an_opted_out_site() {
     assert!(probe.wp_user_off());
     let facts = PlanFacts::of(&probe);
     assert!(!facts.wp_user_missing);
+    assert_eq!(PlanUser::of(&probe), PlanUser::Off);
     assert_eq!(facts.php_version, probe.facts.php_version);
     assert_eq!(facts.multisite, probe.facts.multisite);
 }

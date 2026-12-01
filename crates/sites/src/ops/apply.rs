@@ -896,6 +896,8 @@ impl<'a, 't> Executor<'a, 't> {
                 .collect(),
             files_changed,
             warnings: Vec::new(),
+            // `apply_site` names the probe's user.
+            wp_user: None,
         };
         let lock_lost = self
             .lost

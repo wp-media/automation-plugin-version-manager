@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use crate::error::Code;
 use crate::package::PluginPackage;
 use crate::problem::quoted;
-use crate::wp::probe::SiteProbe;
+use crate::wp::probe::{ResolvedWpUser, SiteProbe};
 use crate::wp::{
     ActivationScope, DeactivateMode, InstallMode, PluginList, PluginStatus, SiteFacts, Slug,
 };
@@ -269,6 +269,35 @@ impl PlanFacts {
             php_version: facts.php_version.clone(),
             wp_version: facts.wp_version.clone(),
             wp_user_missing: probe.wp_user.is_none() && !probe.wp_user_off(),
+        }
+    }
+}
+
+/// The WordPress user a site's plugin changes act as (plan §6.16), as its
+/// preflight probe found it; shown with the plan, never reused: `apply`
+/// probes again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PlanUser {
+    /// This user (`--user=<ID>`).
+    User(ResolvedWpUser),
+    /// None, on purpose: the site's `wp_user` is `false`.
+    Off,
+    /// None is eligible (`wp_user_missing`): lifecycle items are blocked.
+    Missing,
+}
+
+impl PlanUser {
+    /// The user `probe` resolved, or why there is none.
+    ///
+    /// # Arguments
+    ///
+    /// * `probe` - The site's probe
+    pub fn of(probe: &SiteProbe) -> Self {
+        match &probe.wp_user {
+            Some(user) => Self::User(user.clone()),
+            None if probe.wp_user_off() => Self::Off,
+            None => Self::Missing,
         }
     }
 }
