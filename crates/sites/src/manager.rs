@@ -43,16 +43,18 @@ use std::time::Duration;
 
 use crate::error::{Code, Result};
 use crate::hints::PluginHints;
-use crate::inventory::{Inventory, ResolvedServer, ResolvedSite, Targets};
+use crate::inventory::{Inventory, OwnershipPolicy, ResolvedServer, ResolvedSite, Targets};
 use crate::ops::apply::Executor;
 use crate::ops::events::{SITE_LOCK, SiteCommands};
 use crate::ops::lock::{
     DEFAULT_LOCK_WAIT, LockSite, LockWarning, Removal, SiteLock, local_holder, may_remain,
 };
 use crate::ops::model::{
-    OperationKind, OperationRequest, PlanFacts, PlanOptions, PlanUser, PlanWarning, SiteInput,
-    SitePlan,
+    OperationKind, OperationRequest, OwnerPrecheck, PlanFacts, PlanOptions, PlanUser, PlanWarning,
+    SiteInput, SitePlan,
 };
+use crate::ops::ownership::run::Ownership;
+use crate::ops::ownership::{Allowed, entry_of};
 use crate::ops::plan::{BatchPlan, Bound, MULTISITE_MUTATIONS, PlannedSource, Unbound, plan_gated};
 use crate::ops::report::{ItemReport, Report, SiteError, SiteFailure, SiteReport, SiteWarning};
 use crate::ops::run::{RunReport, SiteRunReport, WpRun, run_site};
@@ -62,7 +64,7 @@ use crate::ops::status::{Query, SiteStatusRun, StatusReport, check_query, run_st
 use crate::problem::quoted;
 use crate::progress::{SiteEvent, SiteReporter};
 use crate::remote::{LockHolder, SshOptions, SshTransport, Transport};
-use crate::session::{Read, Session, SitePlugins, TargetOp};
+use crate::session::{Read, Session, SitePlugins, SiteTarget, TargetOp};
 use crate::wp::Slug;
 use crate::wp::parse;
 
@@ -320,7 +322,7 @@ impl SiteManager {
             match run.outcome {
                 Ok((session, plugins)) => {
                     installs.push(Install::of(run.site, session.probe()));
-                    open.push(OpenSite::new(session, plugins));
+                    open.push(OpenSite::new(session, plugins, run.site.ownership.value));
                 }
                 Err(error) => failed.push(SiteFailure::new(&run.site.id, SiteError::from(&error))),
             }
@@ -892,6 +894,8 @@ struct OpenSite<'t> {
     regular: Option<SitePlugins>,
     /// The planner's input.
     input: SiteInput,
+    /// The site's `ownership` policy (the owner pre-check's).
+    policy: OwnershipPolicy,
 }
 
 impl<'t> OpenSite<'t> {
@@ -901,7 +905,8 @@ impl<'t> OpenSite<'t> {
     ///
     /// * `session` - The probed site
     /// * `plugins` - Its `plugin list`
-    fn new(session: Session<'t>, plugins: SitePlugins) -> Self {
+    /// * `policy` - The site's `ownership` policy
+    fn new(session: Session<'t>, plugins: SitePlugins, policy: OwnershipPolicy) -> Self {
         let input = SiteInput::new(
             session.site_id(),
             PlanFacts::of(session.probe()),
@@ -912,6 +917,7 @@ impl<'t> OpenSite<'t> {
             plugins,
             regular: None,
             input,
+            policy,
         }
     }
 
@@ -977,7 +983,73 @@ impl<'t> OpenSite<'t> {
                 .map_err(|error| fail(SiteError::from(&error)))?;
             self.input.subsites = Some(subsites);
         }
+        for slug in &pending.owners {
+            if self.input.owners.contains_key(slug) {
+                continue;
+            }
+            step_of(reporter, &site, "checking plugin owners");
+            let precheck = self
+                .owner_precheck(slug, &commands, retries)
+                .await
+                .map_err(fail)?;
+            self.input.owners.insert(slug.clone(), precheck);
+        }
         Ok(())
+    }
+
+    /// The owner pre-check of `slug` before its removal (plan §6.5 pass
+    /// 0): [`OwnerPrecheck::Clear`] without a check under `ownership: off`.
+    ///
+    /// # Arguments
+    ///
+    /// * `slug` - An installed plugin the plan removes
+    /// * `commands` - Runs and reports the read
+    /// * `retries` - When the read is tried again
+    ///
+    /// # Errors
+    ///
+    /// Why it could not be checked (a read that failed fails the site).
+    async fn owner_precheck(
+        &self,
+        slug: &Slug,
+        commands: &SiteCommands<'_>,
+        retries: Retries,
+    ) -> std::result::Result<OwnerPrecheck, SiteError> {
+        let Some(allowed) = Allowed::of(self.policy, true) else {
+            return Ok(OwnerPrecheck::Clear);
+        };
+        let target = self.target_of(slug, "check its owner")?;
+        let row = self
+            .session
+            .target(&target)
+            .map_err(|error| SiteError::from(&error))?
+            .row();
+        let entry = entry_of(&self.session.probe().plugins_dir.path, row)
+            .map_err(|error| SiteError::from(&error))?;
+        Ownership::new(&self.session, commands, retries)
+            .precheck(slug, &entry, allowed)
+            .await
+    }
+
+    /// How `slug` is named on the site, from the plugin list or the
+    /// `REGULAR_PLUGINS` read.
+    ///
+    /// # Arguments
+    ///
+    /// * `slug` - An installed plugin
+    /// * `why` - What it is named for (`read its Requires Plugins`)
+    ///
+    /// # Errors
+    ///
+    /// `undetermined` when neither read names it.
+    fn target_of(&self, slug: &Slug, why: &str) -> std::result::Result<SiteTarget<'_>, SiteError> {
+        self.plugins
+            .resolve(slug)
+            .or_else(|| self.regular.as_ref().and_then(|r| r.resolve(slug)))
+            .ok_or_else(|| SiteError {
+                code: Code::Undetermined,
+                message: format!("'{slug}' cannot be named to {why}"),
+            })
     }
 
     /// `slug`'s `Requires Plugins` slugs.
@@ -997,14 +1069,7 @@ impl<'t> OpenSite<'t> {
         commands: &SiteCommands<'_>,
         retries: Retries,
     ) -> std::result::Result<Vec<Slug>, SiteError> {
-        let target = self
-            .plugins
-            .resolve(slug)
-            .or_else(|| self.regular.as_ref().and_then(|r| r.resolve(slug)))
-            .ok_or_else(|| SiteError {
-                code: Code::Undetermined,
-                message: format!("'{slug}' cannot be named to read its Requires Plugins"),
-            })?;
+        let target = self.target_of(slug, "read its Requires Plugins")?;
         let run = commands
             .retrying(retries, || {
                 commands.run_on(&self.session, &target, TargetOp::RequiresPlugins)

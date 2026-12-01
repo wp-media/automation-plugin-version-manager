@@ -166,7 +166,7 @@ fn step_words(action: &Action, done: bool) -> (Words, &Slug) {
             }
             verb
         }
-        Action::Own { repair: true, .. } => pick("repair ownership", "ownership repaired"),
+        Action::Own { repair: true, .. } => pick("check/repair ownership", "ownership repaired"),
         Action::Own { .. } => pick("check ownership", "ownership checked"),
         Action::Uninstall { .. } => pick("uninstall", "uninstalled"),
         Action::Reset { .. } => pick("reset data", "data reset"),
