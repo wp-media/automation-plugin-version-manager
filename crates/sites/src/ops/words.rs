@@ -2,9 +2,12 @@
 //! by the front ends (the CLI's text and `--json`, the Node reports): what
 //! a plugin is now, what each step does (to do, and done) and its stable
 //! kind, why an item is not acted on, the planner's notes and warnings,
-//! and an applied site's and item's warnings, each with its stable kind
-//! (`switch`, `missing_dependency`, …). Pure; every text from a site is
-//! escaped ([`printable`]).
+//! an applied site's and item's warnings, and a package's warnings, each
+//! with its stable kind (`switch`, `missing_dependency`, …). Pure; every
+//! text from a site is escaped ([`printable`]).
+//!
+//! The matches are exhaustive on purpose: a variant added to the library
+//! fails to compile here until it has its words and kind.
 
 use std::num::NonZeroU64;
 
@@ -12,7 +15,10 @@ use super::lock::LockWarning;
 use super::model::{
     Action, Cause, Disposition, Now, PlanNote, PlanWarning, SiteVariant, SkipReason,
 };
-use super::report::{ItemWarning, SiteWarning};
+use super::plan::PlannedSource;
+use super::report::{ItemWarning, OWNERSHIP_OFF, SiteWarning};
+use super::staging::StagingWarning;
+use crate::package::PackageWarning;
 use crate::printable;
 use crate::wp::{ActivationScope, DeactivateMode, InstallMode, Slug};
 
@@ -30,21 +36,80 @@ pub fn now_text(now: &Now) -> String {
             "?".into()
         };
     };
+    let status = printable(installed.status.as_str());
+    match installed_ident(now) {
+        Some(ident) => format!("{ident} · {status}"),
+        None => status,
+    }
+}
+
+/// What an installed plugin is, without its status: `[<variant>]
+/// [<version>]` (`pro-de 5.7.6`, `variant ? 1.0`, `1.0`), escaped; `None`
+/// when not installed or neither is known.
+///
+/// # Arguments
+///
+/// * `now` - The plugin's state before the plan
+pub fn installed_ident(now: &Now) -> Option<String> {
+    let Now::Installed(installed) = now else {
+        return None;
+    };
     let mut parts = Vec::new();
     match &installed.variant {
         Some(SiteVariant::Known(name)) => parts.push(printable(name)),
         Some(SiteVariant::Unknown) => parts.push("variant ?".into()),
         None => {}
     }
-    if let Some(version) = &installed.version {
-        parts.push(printable(version));
+    parts.extend(installed.version.as_deref().map(printable));
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+/// What an install brings: `[<variant> ]<version>` (`pro-en 5.7.7`,
+/// `1.2.0`), escaped; `None` when neither is known (a build not built yet
+/// has no version).
+///
+/// # Arguments
+///
+/// * `source` - The package source of the install step
+pub fn incoming_text(source: &PlannedSource) -> Option<String> {
+    let version = source
+        .package()
+        .and_then(|package| package.headers().version.as_deref());
+    let parts: Vec<String> = [source.variant(), version]
+        .into_iter()
+        .flatten()
+        .map(printable)
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+/// An install step in words, with what it replaces and brings (plan
+/// §5.6): to do `install pro-en 5.7.7` / `replace files pro-de 5.7.6 →
+/// pro-en 5.7.7`, done `installed pro-en 5.7.7` / `replaced pro-de 5.7.6 →
+/// pro-en 5.7.7` (`?` for a side not known; the bare words when neither
+/// is).
+///
+/// # Arguments
+///
+/// * `mode` - Fresh or `--force`
+/// * `from` - What is installed now ([`installed_ident`])
+/// * `to` - What the package is ([`incoming_text`])
+/// * `done` - Past tense (results) instead of imperative (plans)
+pub fn install_text(mode: InstallMode, from: Option<&str>, to: Option<&str>, done: bool) -> String {
+    let verb = if done { "installed" } else { "install" };
+    if mode != InstallMode::Replace {
+        return to.map_or_else(|| verb.to_string(), |to| format!("{verb} {to}"));
     }
-    let status = printable(installed.status.as_str());
-    if parts.is_empty() {
-        status
-    } else {
-        format!("{} · {status}", parts.join(" "))
+    if from.is_none() && to.is_none() {
+        return if done {
+            "files replaced"
+        } else {
+            "replace files"
+        }
+        .into();
     }
+    let verb = if done { "replaced" } else { "replace files" };
+    format!("{verb} {} → {}", from.unwrap_or("?"), to.unwrap_or("?"))
 }
 
 /// What a step will do, for the plan (`switch off backwpup`, `activate`);
@@ -119,7 +184,7 @@ fn step_words(action: &Action, done: bool) -> (Words, &Slug) {
             }
             verb
         }
-        Action::Own { repair: true, .. } => pick("repair ownership", "ownership repaired"),
+        Action::Own { repair: true, .. } => pick("check/repair ownership", "ownership repaired"),
         Action::Own { .. } => pick("check ownership", "ownership checked"),
         Action::Uninstall { .. } => pick("uninstall", "uninstalled"),
         Action::Reset { .. } => pick("reset data", "data reset"),
@@ -186,6 +251,7 @@ pub fn skip_text(reason: SkipReason) -> &'static str {
     match reason {
         SkipReason::NotInstalled => "not installed",
         SkipReason::AlreadyInstalled => "already installed",
+        SkipReason::OwnershipOff => OWNERSHIP_OFF,
     }
 }
 
@@ -386,22 +452,6 @@ pub fn warning(warning: &PlanWarning) -> (&'static str, String) {
             "excluded_not_selected",
             format!("--exclude {slug}: --all does not select it here"),
         ),
-        PlanWarning::RequiresPhp {
-            slug,
-            required,
-            site,
-        } => (
-            "requires_php",
-            format!("{slug} requires PHP {required}; the site runs {site}"),
-        ),
-        PlanWarning::RequiresWordPress {
-            slug,
-            required,
-            site,
-        } => (
-            "requires_wordpress",
-            format!("{slug} requires WordPress {required}; the site runs {site}"),
-        ),
         PlanWarning::MissingDependency { plugin, dependency } => (
             "missing_dependency",
             format!(
@@ -416,9 +466,12 @@ pub fn warning(warning: &PlanWarning) -> (&'static str, String) {
                 joined(members)
             ),
         ),
-        PlanWarning::DuplicateSource { slug } => (
+        PlanWarning::DuplicateSource { slug, copies } => (
             "duplicate_source",
-            format!("the same {slug} package was given twice: it is installed once"),
+            format!(
+                "the same {slug} package was given {}: it is installed once",
+                times(*copies)
+            ),
         ),
         PlanWarning::NoLoadSkipsOthers { slug, name, files } => (
             "no_load_skips_others",
@@ -447,8 +500,9 @@ pub fn warning(warning: &PlanWarning) -> (&'static str, String) {
     }
 }
 
-/// An applied site's warning (the site lock, plan §6.13) in words and its
-/// `--json` kind. Remote text arrives quoted and escaped by the library.
+/// An applied site's warning (the site lock, plan §6.13; an install's
+/// staging directory, §6.6) in words and its `--json` kind. Remote text
+/// arrives quoted and escaped by the library.
 ///
 /// # Arguments
 ///
@@ -463,8 +517,25 @@ pub fn site_warning(warning: &SiteWarning) -> (&'static str, String) {
             LockWarning::Vanished { .. } => "lock_vanished",
             LockWarning::Replaced { .. } => "lock_replaced",
         },
+        SiteWarning::Staging(staging) => staging_kind(staging),
     };
     (kind, warning.to_string())
+}
+
+/// A staging warning's `--json` kind (plan §6.6).
+///
+/// # Arguments
+///
+/// * `warning` - The warning
+fn staging_kind(warning: &StagingWarning) -> &'static str {
+    match warning {
+        StagingWarning::SweepFailed { .. } => "sweep_failed",
+        StagingWarning::SweepSkipped { .. } => "sweep_skipped",
+        StagingWarning::SpaceUnknown { .. } => "space_unknown",
+        StagingWarning::NoChecksumTool => "no_checksum_tool",
+        StagingWarning::CleanupFailed { .. } => "staging_cleanup_failed",
+        StagingWarning::LeftInFlight { .. } => "staging_left_in_flight",
+    }
 }
 
 /// An applied item's warning in words (escaped), and its `--json` kind.
@@ -481,8 +552,35 @@ pub fn item_warning(warning: &ItemWarning) -> (&'static str, String) {
         ItemWarning::OwnershipNotChecked => "ownership_not_checked",
         ItemWarning::OwnershipUnsupported => "ownership_unsupported",
         ItemWarning::OpenToOthers { .. } => "open_to_others",
+        ItemWarning::ReplaceUnconfirmed => "replace_unconfirmed",
     };
     (kind, printable(&warning.to_string()))
+}
+
+/// A package warning's `--json` kind (`package_symlinks`, …); its words
+/// are its `Display` (entry names quoted and escaped by the library).
+///
+/// # Arguments
+///
+/// * `warning` - The warning
+pub fn package_warning_kind(warning: &PackageWarning) -> &'static str {
+    match warning {
+        PackageWarning::Symlinks { .. } => "package_symlinks",
+        PackageWarning::SeveralPluginFiles { .. } => "package_several_plugin_files",
+        PackageWarning::AmbiguousVariant { .. } => "package_ambiguous_variant",
+    }
+}
+
+/// `twice`, or `<n> times`.
+///
+/// # Arguments
+///
+/// * `count` - How many times
+fn times(count: usize) -> String {
+    match count {
+        2 => "twice".into(),
+        n => format!("{n} times"),
+    }
 }
 
 /// Slugs, comma-separated.

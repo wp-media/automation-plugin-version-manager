@@ -301,10 +301,51 @@ fn timeouts_and_labels() {
             "{error}"
         );
     }
-    // Control characters are escaped: a label is one line.
+    // Control characters are escaped: a label is one line (the word holds
+    // a space, so it is quoted).
     let eval = WpRun::new(&["eval", "echo 1;\nexit(3);"]).unwrap();
-    assert_eq!(eval.label(), "wp eval echo 1;\\u{a}exit(3);");
+    assert_eq!(eval.label(), "wp eval 'echo 1;\\u{a}exit(3);'");
     assert_eq!(eval.args(), ["eval", "echo 1;\nexit(3);"]);
+}
+
+#[test]
+fn labels_show_word_boundaries() {
+    let label = |args: &[&str]| WpRun::new(args).unwrap().label();
+    assert_eq!(
+        label(&["option", "update", "blogname", "My Blog", ""]),
+        "wp option update blogname 'My Blog' ''"
+    );
+    // Two words and one word with a space read differently.
+    assert_ne!(label(&["eval", "a", "b"]), label(&["eval", "a b"]));
+    assert_eq!(label(&["eval", "echo 'x';"]), "wp eval 'echo '\\''x'\\'';'");
+    assert_eq!(label(&["eval", "echo \"x\";"]), "wp eval 'echo \"x\";'");
+    // Plain words stay bare.
+    assert_eq!(
+        label(&["option", "get", "siteurl"]),
+        "wp option get siteurl"
+    );
+}
+
+#[test]
+fn labels_tell_look_alike_words_apart() {
+    let label = |args: &[&str]| WpRun::new(args).unwrap().label();
+    // A no-break space (and other Unicode whitespace) is escaped and
+    // quoted, so it never reads as a space or a word boundary.
+    assert_eq!(label(&["eval", "a\u{a0}b"]), "wp eval 'a\\u{a0}b'");
+    assert_ne!(label(&["eval", "a\u{a0}b"]), label(&["eval", "a b"]));
+    assert_eq!(label(&["eval", "a\u{3000}b"]), "wp eval 'a\\u{3000}b'");
+    assert_eq!(label(&["eval", "a\u{2003}"]), "wp eval 'a\\u{2003}'");
+    assert_eq!(label(&["eval", "a\tb"]), "wp eval 'a\\u{9}b'");
+    // A typed backslash is doubled, so a literal `\u{a}` differs from a
+    // real newline.
+    assert_eq!(label(&["eval", "a\\u{a}b"]), "wp eval 'a\\\\u{a}b'");
+    assert_eq!(label(&["eval", "a\nb"]), "wp eval 'a\\u{a}b'");
+    assert_eq!(label(&["eval", "C:\\x"]), "wp eval 'C:\\\\x'");
+    // An empty argument shows as ''; a quote next to escapes stays POSIX.
+    assert_eq!(label(&["option", "get", ""]), "wp option get ''");
+    assert_eq!(label(&["eval", "'\u{a0}"]), "wp eval ''\\''\\u{a0}'");
+    // Non-whitespace Unicode stays as typed.
+    assert_eq!(label(&["option", "get", "café"]), "wp option get café");
 }
 
 #[test]
@@ -704,7 +745,7 @@ async fn the_command_and_its_output_are_reported() {
         .unwrap();
     let events = events.into_inner().unwrap();
     assert_eq!(events.len(), 1);
-    assert_eq!(events[0].command, "wp eval echo 1;");
+    assert_eq!(events[0].command, "wp eval 'echo 1;'");
     assert_eq!(events[0].exit, Exit::Status(2));
     // stdout after the frame, without the nonce line.
     assert_eq!(events[0].stdout.text, "out\n");

@@ -16,11 +16,15 @@
 //! - **Apply** (per site in parallel, never retried): a fresh probe (the
 //!   WordPress user is never reused from the plan's), the site lock
 //!   ([`SiteLock`], plan §6.13: waits up to `lock_wait`, else
-//!   `site_locked`), the executor ([`crate::ops::apply`]), then the lock's
+//!   `site_locked`), the executor ([`crate::ops::apply`]; the fresh
+//!   probe's `DISALLOW_FILE_MODS` is gated again with the plan's
+//!   `--allow-file-mods`; an install stages its packages first,
+//!   [`crate::ops::install`]), then the lock's
 //!   release, except after an in-flight command: then nothing more is
-//!   sent to the site and the lock is left to expire (plan §6.4
-//!   Always-run); the site's report says so ([`SiteWarning`]). Sites whose
-//!   plan has no step need no connection.
+//!   sent to the site, the lock is left to expire and the staging
+//!   directory to the 24 h sweep (plan §6.4 Always-run); the site's report
+//!   says so ([`SiteWarning`]). Sites whose plan has no step need no
+//!   connection.
 //! - **Same install:** sites of one server whose probes found the same
 //!   plugins directory are one WordPress install. When their lock paths
 //!   (`remote_tmp_dir` + the name keyed on that directory) are the same,
@@ -30,34 +34,40 @@
 //!   at once, so every site of that install fails its preflight
 //!   (`invalid_input`) and is not planned.
 //!
-//! Marker detection of variants (P5.2) and staging (P8.2) plug in here.
+//! An install's plan reads the variant markers of the installed plugins it
+//! replaces (plan §6.9, [`crate::ops::model::PendingReads::variants`]), so
+//! it names the variant replaced (`replace pro-de 5.7.6 → pro-en 5.7.7`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::error::{Code, Result};
 use crate::hints::PluginHints;
-use crate::inventory::{Inventory, ResolvedServer, ResolvedSite, Targets};
+use crate::inventory::{Inventory, OwnershipPolicy, ResolvedServer, ResolvedSite, Targets};
 use crate::ops::apply::Executor;
 use crate::ops::events::{SITE_LOCK, SiteCommands};
+use crate::ops::list::plugin_variants;
 use crate::ops::lock::{
     DEFAULT_LOCK_WAIT, LockSite, LockWarning, Removal, SiteLock, local_holder, may_remain,
 };
 use crate::ops::model::{
-    OperationKind, OperationRequest, PlanFacts, PlanOptions, PlanUser, PlanWarning, SiteInput,
-    SitePlan,
+    OperationKind, OperationRequest, OwnerPrecheck, PlanFacts, PlanOptions, PlanUser, PlanWarning,
+    SiteInput, SitePlan, SiteVariant,
 };
+use crate::ops::ownership::run::Ownership;
+use crate::ops::ownership::{Allowed, entry_of};
 use crate::ops::plan::{BatchPlan, Bound, MULTISITE_MUTATIONS, PlannedSource, Unbound, plan_gated};
-use crate::ops::report::{ItemReport, Report, SiteError, SiteFailure, SiteReport, SiteWarning};
+use crate::ops::report::{Report, SiteError, SiteFailure, SiteReport, SiteWarning};
 use crate::ops::run::{RunReport, SiteRunReport, WpRun, run_site};
 use crate::ops::runner::{DEFAULT_JOBS, Retries, Runner, fan_out};
+use crate::ops::staging::StagingSite;
 use crate::ops::status::{Query, SiteStatusRun, StatusReport, check_query, run_status};
 use crate::problem::quoted;
 use crate::progress::{SiteEvent, SiteReporter};
 use crate::remote::{LockHolder, SshOptions, SshTransport, Transport};
-use crate::session::{Read, Session, SitePlugins, TargetOp};
+use crate::session::{Read, Session, SitePlugins, SiteTarget, TargetOp};
 use crate::wp::Slug;
 use crate::wp::parse;
 
@@ -119,8 +129,10 @@ impl SessionOptions {
     }
 }
 
-/// Where each server's transport comes from (a seam for tests).
-pub(crate) trait Transports: Send + Sync {
+/// Where each server's transport comes from (a seam for tests). Reachable
+/// from other crates only through the `test-support` feature
+/// ([`crate::test_support`]).
+pub trait Transports: Send + Sync {
     /// The transport to `server`, shared by its sites.
     ///
     /// # Arguments
@@ -200,7 +212,8 @@ impl SiteManager {
         }
     }
 
-    /// A manager over other transports, reads never retried (tests).
+    /// A manager over other transports, reads never retried (tests; other
+    /// crates' tests with the `test-support` feature).
     ///
     /// # Arguments
     ///
@@ -208,8 +221,8 @@ impl SiteManager {
     /// * `hints` - The hints
     /// * `transports` - Where transports come from
     /// * `jobs` - Sites at once
-    #[cfg(test)]
-    pub(crate) fn with_transports(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_transports(
         inventory: Inventory,
         hints: PluginHints,
         transports: Box<dyn Transports>,
@@ -278,9 +291,6 @@ impl SiteManager {
     /// ([`BatchPlan::is_complete`]); the others in [`BatchPlan::failed`]
     /// (with the sites of one install that lock it in different places:
     /// `invalid_input`).
-    /// Items that need a step this build cannot run yet (installs) are
-    /// blocked
-    /// ([`BlockReason::Unavailable`](crate::ops::model::BlockReason::Unavailable)).
     ///
     /// # Errors
     ///
@@ -318,7 +328,7 @@ impl SiteManager {
             match run.outcome {
                 Ok((session, plugins)) => {
                     installs.push(Install::of(run.site, session.probe()));
-                    open.push(OpenSite::new(session, plugins));
+                    open.push(OpenSite::new(session, plugins, run.site.ownership.value));
                 }
                 Err(error) => failed.push(SiteFailure::new(&run.site.id, SiteError::from(&error))),
             }
@@ -335,8 +345,14 @@ impl SiteManager {
         let users = open
             .iter()
             .map(|site| (site.input.site.clone(), PlanUser::of(site.session.probe())));
+        let off = |id: &str| {
+            resolved
+                .sites
+                .iter()
+                .any(|site| site.id == id && site.ownership.value == OwnershipPolicy::Off)
+        };
         Ok(batch
-            .block_unavailable()
+            .skip_unchecked(off)
             .with_failed(in_target_order(failed, &resolved.sites))
             .with_wp_users(users)
             .with_warnings(warnings))
@@ -483,7 +499,7 @@ impl SiteManager {
         let mut reports: Vec<Option<SiteReport>> = plan
             .sites()
             .iter()
-            .map(|site| (site.steps.is_empty()).then(|| planned_only(site)))
+            .map(|site| (site.steps.is_empty()).then(|| SiteReport::planned_only(site)))
             .collect();
         let (sites, problems) = self.sites_to_apply(&plan, &reports);
         let transports = self.transports_for(&sites);
@@ -505,6 +521,7 @@ impl SiteManager {
                         kind: plan.kind(),
                         retries: self.read_retries,
                         lock_wait: self.lock_wait,
+                        allow_file_mods: plan.options().allow_file_mods,
                     },
                 )
             })
@@ -523,14 +540,7 @@ impl SiteManager {
             });
         }
         let mut sites: Vec<SiteReport> = reports.into_iter().flatten().collect();
-        sites.extend(plan.failed().iter().map(|failure| SiteReport {
-            site: failure.site.clone(),
-            error: Some(failure.error.clone()),
-            items: Vec::new(),
-            files_changed: false,
-            warnings: Vec::new(),
-            wp_user: None,
-        }));
+        sites.extend(plan.failed().iter().map(SiteReport::preflight_failed));
         Report {
             kind: plan.kind(),
             sites,
@@ -688,7 +698,7 @@ impl SiteManager {
             // the future general enough for it to be `Send` (as the runner).
             let mut reads = Vec::with_capacity(open.len());
             for (site, planned) in open.iter_mut().zip(batch.sites()) {
-                reads.push(site.read_pending(planned, reporter, self.read_retries));
+                reads.push(site.read_pending(planned, &self.hints, reporter, self.read_retries));
             }
             let results = fan_out(reads, self.jobs).await;
             let mut index = 0;
@@ -890,6 +900,8 @@ struct OpenSite<'t> {
     regular: Option<SitePlugins>,
     /// The planner's input.
     input: SiteInput,
+    /// The site's `ownership` policy (the owner pre-check's).
+    policy: OwnershipPolicy,
 }
 
 impl<'t> OpenSite<'t> {
@@ -899,7 +911,8 @@ impl<'t> OpenSite<'t> {
     ///
     /// * `session` - The probed site
     /// * `plugins` - Its `plugin list`
-    fn new(session: Session<'t>, plugins: SitePlugins) -> Self {
+    /// * `policy` - The site's `ownership` policy
+    fn new(session: Session<'t>, plugins: SitePlugins, policy: OwnershipPolicy) -> Self {
         let input = SiteInput::new(
             session.site_id(),
             PlanFacts::of(session.probe()),
@@ -910,18 +923,21 @@ impl<'t> OpenSite<'t> {
             plugins,
             regular: None,
             input,
+            policy,
         }
     }
 
     /// Read what `planned` still needs into the input: `REGULAR_PLUGINS`
     /// first (it may resolve plugins the `Requires Plugins` reads name),
     /// then each `Requires Plugins`, then the multisite snippets
-    /// (`PLUGIN_HEADERS`, `SUBSITE_ACTIVATIONS`); each read tried again on
-    /// a connection failure and reported ([`SiteCommands`]).
+    /// (`PLUGIN_HEADERS`, `SUBSITE_ACTIVATIONS`), the owner pre-checks and
+    /// the variant markers; each read tried again on a connection failure
+    /// and reported ([`SiteCommands`]).
     ///
     /// # Arguments
     ///
     /// * `planned` - The site's last plan
+    /// * `hints` - What apvm knows about its plugins (variant markers)
     /// * `reporter` - Receives the events
     /// * `retries` - When a read is tried again ([`Retries::READS`])
     ///
@@ -931,6 +947,7 @@ impl<'t> OpenSite<'t> {
     async fn read_pending(
         &mut self,
         planned: &SitePlan,
+        hints: &PluginHints,
         reporter: &dyn SiteReporter,
         retries: Retries,
     ) -> std::result::Result<(), SiteFailure> {
@@ -975,7 +992,145 @@ impl<'t> OpenSite<'t> {
                 .map_err(|error| fail(SiteError::from(&error)))?;
             self.input.subsites = Some(subsites);
         }
+        for slug in &pending.owners {
+            if self.input.owners.contains_key(slug) {
+                continue;
+            }
+            step_of(reporter, &site, "checking plugin owners");
+            let precheck = self
+                .owner_precheck(slug, &commands, retries)
+                .await
+                .map_err(fail)?;
+            self.input.owners.insert(slug.clone(), precheck);
+        }
+        let unread: Vec<Slug> = (pending.variants.iter())
+            .filter(|slug| !self.input.variants.contains_key(*slug))
+            .cloned()
+            .collect();
+        if !unread.is_empty() {
+            step_of(reporter, &site, "checking variants");
+            let variants = self
+                .variants(&unread, hints, &commands, retries, reporter)
+                .await
+                .map_err(fail)?;
+            self.input.variants.extend(variants);
+        }
         Ok(())
+    }
+
+    /// The variants of the installed plugins `slugs` ([`plugin_variants`]):
+    /// named by the plugin list, else by the `REGULAR_PLUGINS` read; one
+    /// neither names, or whose markers cannot tell, is
+    /// [`SiteVariant::Unknown`] (so each slug is read once). Ambiguous or
+    /// unreadable markers are reported as site warnings.
+    ///
+    /// # Arguments
+    ///
+    /// * `slugs` - Installed plugins whose hints declare variants
+    /// * `hints` - What apvm knows about its plugins
+    /// * `commands` - Retries and reports the read
+    /// * `retries` - When the read is tried again
+    /// * `reporter` - Receives the marker command and the warnings
+    ///
+    /// # Errors
+    ///
+    /// Why the markers could not be read (a read that failed fails the
+    /// site).
+    async fn variants(
+        &self,
+        slugs: &[Slug],
+        hints: &PluginHints,
+        commands: &SiteCommands<'_>,
+        retries: Retries,
+        reporter: &dyn SiteReporter,
+    ) -> std::result::Result<BTreeMap<Slug, SiteVariant>, SiteError> {
+        let lists = [
+            Some(self.plugins.list()),
+            self.regular.as_ref().map(SitePlugins::list),
+        ];
+        let mut found = BTreeMap::new();
+        for list in lists.into_iter().flatten() {
+            let left: Vec<Slug> = (slugs.iter())
+                .filter(|slug| !found.contains_key(*slug))
+                .cloned()
+                .collect();
+            if left.is_empty() {
+                break;
+            }
+            let session = &self.session;
+            let (variants, warnings) = commands
+                .retrying(retries, || {
+                    plugin_variants(session, hints, list, &left, reporter)
+                })
+                .await
+                .map_err(|error| SiteError::from(&error))?;
+            for warning in warnings {
+                reporter.report(&SiteEvent::SiteWarning {
+                    site: self.input.site.clone(),
+                    message: warning.to_string(),
+                });
+            }
+            found.extend(variants);
+        }
+        for slug in slugs {
+            found.entry(slug.clone()).or_insert(SiteVariant::Unknown);
+        }
+        Ok(found)
+    }
+
+    /// The owner pre-check of `slug` before its removal (plan §6.5 pass
+    /// 0): [`OwnerPrecheck::Clear`] without a check under `ownership: off`.
+    ///
+    /// # Arguments
+    ///
+    /// * `slug` - An installed plugin the plan removes
+    /// * `commands` - Runs and reports the read
+    /// * `retries` - When the read is tried again
+    ///
+    /// # Errors
+    ///
+    /// Why it could not be checked (a read that failed fails the site).
+    async fn owner_precheck(
+        &self,
+        slug: &Slug,
+        commands: &SiteCommands<'_>,
+        retries: Retries,
+    ) -> std::result::Result<OwnerPrecheck, SiteError> {
+        let Some(allowed) = Allowed::of(self.policy, true) else {
+            return Ok(OwnerPrecheck::Clear);
+        };
+        let target = self.target_of(slug, "check its owner")?;
+        let row = self
+            .session
+            .target(&target)
+            .map_err(|error| SiteError::from(&error))?
+            .row();
+        let entry = entry_of(&self.session.probe().plugins_dir.path, row)
+            .map_err(|error| SiteError::from(&error))?;
+        Ownership::new(&self.session, commands, retries)
+            .precheck(slug, &entry, allowed)
+            .await
+    }
+
+    /// How `slug` is named on the site, from the plugin list or the
+    /// `REGULAR_PLUGINS` read.
+    ///
+    /// # Arguments
+    ///
+    /// * `slug` - An installed plugin
+    /// * `why` - What it is named for (`read its Requires Plugins`)
+    ///
+    /// # Errors
+    ///
+    /// `undetermined` when neither read names it.
+    fn target_of(&self, slug: &Slug, why: &str) -> std::result::Result<SiteTarget<'_>, SiteError> {
+        self.plugins
+            .resolve(slug)
+            .or_else(|| self.regular.as_ref().and_then(|r| r.resolve(slug)))
+            .ok_or_else(|| SiteError {
+                code: Code::Undetermined,
+                message: format!("'{slug}' cannot be named to {why}"),
+            })
     }
 
     /// `slug`'s `Requires Plugins` slugs.
@@ -995,14 +1150,7 @@ impl<'t> OpenSite<'t> {
         commands: &SiteCommands<'_>,
         retries: Retries,
     ) -> std::result::Result<Vec<Slug>, SiteError> {
-        let target = self
-            .plugins
-            .resolve(slug)
-            .or_else(|| self.regular.as_ref().and_then(|r| r.resolve(slug)))
-            .ok_or_else(|| SiteError {
-                code: Code::Undetermined,
-                message: format!("'{slug}' cannot be named to read its Requires Plugins"),
-            })?;
+        let target = self.target_of(slug, "read its Requires Plugins")?;
         let run = commands
             .retrying(retries, || {
                 commands.run_on(&self.session, &target, TargetOp::RequiresPlugins)
@@ -1019,26 +1167,6 @@ impl<'t> OpenSite<'t> {
     }
 }
 
-/// A site without steps: its items as planned (nothing to connect for).
-///
-/// # Arguments
-///
-/// * `site` - Its plan
-fn planned_only(site: &SitePlan) -> SiteReport {
-    SiteReport {
-        site: site.site.clone(),
-        error: None,
-        items: site
-            .items
-            .iter()
-            .map(|item| ItemReport::planned(item, None))
-            .collect(),
-        files_changed: false,
-        warnings: Vec::new(),
-        wp_user: None,
-    }
-}
-
 /// How a site's apply runs: the operation (the lock's holder), read
 /// retries and the lock's wait.
 #[derive(Debug, Clone, Copy)]
@@ -1049,13 +1177,17 @@ struct Pacing {
     retries: Retries,
     /// How long to wait for a busy lock.
     lock_wait: Duration,
+    /// `--allow-file-mods`, as planned (the fresh probe is gated again).
+    allow_file_mods: bool,
 }
 
 /// Apply one site's plan: probe again, take the site lock, run the
-/// executor (which keeps the lock before each step, [`SiteLock::keep`]),
-/// then release the lock (a lock lost meanwhile is left alone and
-/// reported by the release), or leave it when a command may still be
-/// running there (nothing more is sent, plan §6.4 Always-run).
+/// executor (which keeps the lock before each step, [`SiteLock::keep`],
+/// and stages an install's packages in the site's `remote_tmp_dir` as
+/// [`StagingSite`] says), then release the lock (a lock lost meanwhile is
+/// left alone and reported by the release), or leave it when a command
+/// may still be running there (nothing more is sent, plan §6.4
+/// Always-run).
 ///
 /// # Arguments
 ///
@@ -1098,8 +1230,11 @@ async fn apply_site(
         Err(error) => return Ok(not_locked(plan, &path, &error, reporter)),
     };
     warn_all(reporter, site, lock.warnings());
+    let staging = StagingSite::new(session.probe(), site).map_err(|error| SiteError::from(&error));
     let executed = Executor::new(&session, plan, sources, reporter, pacing.retries)
         .with_ownership(site.ownership.value)
+        .with_staging(staging)
+        .with_file_mods(pacing.allow_file_mods)
         .with_heartbeat(&lock)
         .execute()
         .await;

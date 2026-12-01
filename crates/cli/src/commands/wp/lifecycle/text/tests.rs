@@ -104,6 +104,7 @@ Plan
         sites: &[],
         warnings: &[],
         failed: &[],
+        sources: &[],
     };
     assert_eq!(plan_text(empty, &Users::new(), None), "No site to plan.\n");
     // A failure apvm site test cannot reproduce points to the run log.
@@ -363,5 +364,68 @@ fn a_dry_run_fails_when_an_item_is_blocked_or_a_site_failed() {
     assert_eq!(
         not_plannable(PlanParts::of(&blocked)),
         Some(("3 of 6 items blocked".into(), Code::NotInstalled))
+    );
+}
+
+#[test]
+fn an_unfixable_ownership_shows_what_mismatches_the_command_and_the_precaution() {
+    use crate::commands::wp::ownership::render::{lines, tests::report};
+    let owned = report(2);
+    let mut item = ItemReport::new(slug("akismet"), Outcome::Failed);
+    item.code = Some(Code::OwnershipUnfixable);
+    item.message = Some("the long library message, commands included".into());
+    item.ownership = Some(owned.clone());
+    let mut site = SiteReport::new("s");
+    site.items = vec![item];
+    let report = Report::new(OperationKind::Ownership, vec![site]);
+    let text = result_text(&report, &PlanRecord::default(), None);
+    // The row says what mismatches; the lines below carry the rest.
+    let mut expected = String::from(
+        "Results\n  ✗ s  akismet  failed  ownership_unfixable: the ownership of '/p/akismet' \
+         does not match: 2 entries not owned by uid 33: e0, e1\n",
+    );
+    for (label, body) in lines(&owned) {
+        expected.push_str(&format!("      {label}: {body}\n"));
+    }
+    expected.push_str("1 failed.\n");
+    assert_eq!(text, expected);
+    assert!(
+        text.contains("      run as root: l=$(find '/p/akismet' "),
+        "{text}"
+    );
+    assert!(
+        text.contains("      precaution: apvm never runs this as root"),
+        "{text}"
+    );
+    assert!(!text.contains("the long library message"), "{text}");
+}
+
+#[test]
+fn a_clean_or_repaired_ownership_adds_only_its_repairs() {
+    use crate::commands::wp::ownership::render::tests::report;
+    use apvm_sites::ops::ownership::{Repair, Rung};
+    let mut done = ItemReport::new(slug("akismet"), Outcome::Done);
+    done.ownership = Some(report(0));
+    assert_eq!(item_details("s", &done, &PlanRecord::default()), "");
+    let mut repaired = report(0);
+    repaired.repairs = vec![Repair::new(
+        Rung::Group,
+        "chgrp -R -h -- +33 '/p/akismet'",
+        Some(0),
+        None,
+    )];
+    done.ownership = Some(repaired);
+    assert_eq!(
+        item_details("s", &done, &PlanRecord::default()),
+        "      repaired: chgrp -R -h -- +33 '/p/akismet'\n"
+    );
+    // Another failure keeps its message even with an ownership report.
+    let mut failed = ItemReport::new(slug("akismet"), Outcome::Failed);
+    failed.code = Some(Code::WpCommandFailed);
+    failed.message = Some("boom".into());
+    failed.ownership = Some(report(0));
+    assert_eq!(
+        item_detail("s", &failed, &PlanRecord::default()),
+        "wp_command_failed: boom"
     );
 }

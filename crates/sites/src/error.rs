@@ -153,6 +153,9 @@ pub enum Code {
     /// Plugins require each other in a cycle, so no activation order exists
     /// (`dependency_cycle`).
     DependencyCycle,
+    /// The package's `Requires PHP` / `Requires at least` is above the
+    /// site's, so WordPress would refuse it (`requirements_unmet`).
+    RequirementsUnmet,
 
     // The WordPress user (plan §6.16).
     /// No WordPress user may act on plugins, and the site does not opt out
@@ -233,6 +236,7 @@ impl Code {
             Self::AlreadyInstalled => "already_installed",
             Self::UnmanagedPlugin => "unmanaged_plugin",
             Self::DependencyCycle => "dependency_cycle",
+            Self::RequirementsUnmet => "requirements_unmet",
             Self::WpUserMissing => "wp_user_missing",
             Self::WpUserInvalid => "wp_user_invalid",
             Self::VerificationFailed => "verification_failed",
@@ -761,6 +765,7 @@ mod tests {
         assert_eq!(Code::AlreadyInstalled.as_str(), "already_installed");
         assert_eq!(Code::UnmanagedPlugin.as_str(), "unmanaged_plugin");
         assert_eq!(Code::DependencyCycle.as_str(), "dependency_cycle");
+        assert_eq!(Code::RequirementsUnmet.as_str(), "requirements_unmet");
         assert_eq!(Code::WpUserMissing.as_str(), "wp_user_missing");
         assert_eq!(Code::WpUserInvalid.as_str(), "wp_user_invalid");
         assert_eq!(Code::VerificationFailed.as_str(), "verification_failed");

@@ -151,8 +151,7 @@ impl<'t> Session<'t> {
     /// a WordPress user (nothing ran); or [`Error::InvalidInput`] if the
     /// command cannot be built (never for this crate's commands).
     pub async fn run(&self, command: &WpCommand) -> Result<CommandRun> {
-        Self::untargeted(command)?;
-        self.execute(command, None).await
+        self.run_with_timeout(command, self.timeout).await
     }
 
     /// Run `command` on another site of this multisite network, as
@@ -172,7 +171,27 @@ impl<'t> Session<'t> {
     /// otherwise [`Session::run`]'s errors.
     pub async fn run_at(&self, command: &WpCommand, url: &str) -> Result<CommandRun> {
         Self::untargeted(command)?;
-        self.execute(command, Some(url)).await
+        self.execute(command, Some(url), self.timeout).await
+    }
+
+    /// [`Session::run`] with its own timeout instead of the site's (an
+    /// install's, plan §6.1 item 7).
+    ///
+    /// # Arguments
+    ///
+    /// * `command` - The WP-CLI command (one that names no plugin)
+    /// * `timeout` - How long it may run
+    ///
+    /// # Errors
+    ///
+    /// As [`Session::run`].
+    pub(crate) async fn run_with_timeout(
+        &self,
+        command: &WpCommand,
+        timeout: Duration,
+    ) -> Result<CommandRun> {
+        Self::untargeted(command)?;
+        self.execute(command, None, timeout).await
     }
 
     /// Refuse a command that names a plugin outside
@@ -217,7 +236,8 @@ impl<'t> Session<'t> {
     /// (nothing ran); otherwise [`Session::run`]'s errors.
     pub async fn run_on(&self, target: &SiteTarget<'_>, op: TargetOp) -> Result<CommandRun> {
         let resolved = self.target(target)?;
-        self.execute(&op.command(resolved), None).await
+        self.execute(&op.command(resolved), None, self.timeout)
+            .await
     }
 
     /// Run `op` on `target` on another site of this multisite network:
@@ -243,7 +263,8 @@ impl<'t> Session<'t> {
         op: TargetOp,
     ) -> Result<CommandRun> {
         let resolved = self.target(target)?;
-        self.execute(&op.command(resolved), Some(url)).await
+        self.execute(&op.command(resolved), Some(url), self.timeout)
+            .await
     }
 
     /// Run any command as the site's identity.
@@ -253,7 +274,13 @@ impl<'t> Session<'t> {
     /// * `command` - The WP-CLI command
     /// * `url` - Another site of the network to run it on, instead of the
     ///   site's own URL
-    async fn execute(&self, command: &WpCommand, url: Option<&str>) -> Result<CommandRun> {
+    /// * `timeout` - How long it may run
+    async fn execute(
+        &self,
+        command: &WpCommand,
+        url: Option<&str>,
+        timeout: Duration,
+    ) -> Result<CommandRun> {
         let base = self.base(command.kind())?;
         let base = match url {
             Some(url) => base.url(url)?,
@@ -262,7 +289,7 @@ impl<'t> Session<'t> {
         let wp = base.command(command)?;
         let nonce = Nonce::random();
         let script = Script::wp(nonce.clone(), self.identity(), &wp);
-        let execution = call(self.transport, script, self.timeout).await?;
+        let execution = call(self.transport, script, timeout).await?;
         let Exit::Status(exit_code) = execution.exit() else {
             return Err(Error::Killed {
                 exit: execution.exit(),

@@ -287,6 +287,7 @@ fn the_worst_verdict_wins_not_met_then_undetermined_then_met() {
                     plugin: slug("p"),
                     observed: Observed::Absent,
                     check,
+                    ownership: None,
                 })
                 .collect(),
             unselected: Vec::new(),
@@ -322,6 +323,7 @@ fn lines_report() -> StatusReport {
         plugin: slug(name),
         observed,
         check,
+        ownership: None,
     };
     let read = SiteStatusRun {
         site: "a".into(),
@@ -995,4 +997,248 @@ async fn the_manager_reports_every_site_and_an_unreachable_one_is_undetermined()
     let sites = manager(vec![("a", Vec::new())]);
     let error = sites.status(&all, refused, none).await.unwrap_err();
     assert_eq!(error.code(), Code::InvalidInput);
+}
+
+// ── --ownership ─────────────────────────────────────────────────────────
+
+/// A checked report of `akismet` (`www-data` 33:33, plugins dir `2775`)
+/// whose owner and directories listings found `owner` and `dirs`
+/// entries; `failed` gives the owner listing an error.
+///
+/// # Arguments
+///
+/// * `owner` - Entries of another owner
+/// * `dirs` - Directories missing bits
+/// * `failed` - Whether the owner listing failed
+fn checked(owner: u64, dirs: u64, failed: bool) -> RowOwnership {
+    use crate::ops::ownership::{Expected, Listing};
+    use crate::remote::OwnerIds;
+    let listing = |count: u64| Listing {
+        count,
+        entries: (0..count).map(|n| format!("e{n}")).collect(),
+        ..Listing::default()
+    };
+    let expected = Expected::new(OwnerIds { uid: 33, gid: 33 }, 0o2775);
+    let mut report = OwnershipReport::new("/p/akismet", expected);
+    report.findings.owner = listing(owner);
+    if failed {
+        report.findings.owner.error = Some("exit 1: find: denied".into());
+    }
+    report.findings.dirs = Some(listing(dirs));
+    report.findings.files = Some(listing(0));
+    report.findings.open = Some(listing(3));
+    RowOwnership::Checked(Box::new(report))
+}
+
+#[test]
+fn ownership_adds_to_a_check_mismatched_not_met_unknown_undetermined() {
+    let owned = checked(0, 0, false);
+    let foreign = checked(2, 1, false);
+    let unreadable = checked(0, 0, true);
+    let off = RowOwnership::NotChecked("the site's ownership policy is off".into());
+    let state = Mismatch::NotInstalled;
+    // Owned (o+w entries never mismatch): the check is unchanged.
+    for check in [Check::Met, Check::NotMet(vec![state.clone()])] {
+        assert_eq!(check.clone().with_ownership(Some(&owned)), check);
+        assert_eq!(check.clone().with_ownership(None), check);
+    }
+    // A definite mismatch: not met, listed after the others.
+    let mismatch = Mismatch::Ownership(
+        "2 entries not owned by uid 33: e0, e1; 1 directories without g+rwxs: e0".into(),
+    );
+    assert_eq!(
+        Check::Met.with_ownership(Some(&foreign)),
+        Check::NotMet(vec![mismatch.clone()])
+    );
+    assert_eq!(
+        Check::NotMet(vec![state.clone()]).with_ownership(Some(&foreign)),
+        Check::NotMet(vec![state.clone(), mismatch.clone()])
+    );
+    let variant = Check::Undetermined(Unknown::Variant {
+        label: "pro-?".into(),
+    });
+    assert_eq!(
+        variant.clone().with_ownership(Some(&foreign)),
+        Check::NotMet(vec![mismatch.clone()])
+    );
+    assert_eq!(
+        mismatch.to_string(),
+        "ownership: 2 entries not owned by uid 33: e0, e1; 1 directories without g+rwxs: e0"
+    );
+    // Cannot tell (a failed listing, policy off): a met row is
+    // undetermined; a worse check stays.
+    let unknown = Check::Met.with_ownership(Some(&unreadable));
+    assert_eq!(unknown.verdict(), Verdict::Undetermined);
+    assert_eq!(
+        unknown.to_string(),
+        "ownership not checked: entries not owned by uid 33 (the check failed: exit 1: find: \
+         denied)"
+    );
+    assert_eq!(
+        Check::Met.with_ownership(Some(&off)).to_string(),
+        "ownership not checked: the site's ownership policy is off"
+    );
+    assert_eq!(variant.clone().with_ownership(Some(&off)), variant);
+    assert_eq!(
+        Check::NotMet(vec![state.clone()]).with_ownership(Some(&unreadable)),
+        Check::NotMet(vec![state])
+    );
+}
+
+#[test]
+fn a_busybox_find_makes_the_ownership_undetermined_with_advice() {
+    let RowOwnership::Checked(mut report) = checked(0, 0, false) else {
+        unreachable!()
+    };
+    report.findings.owner.error = Some("exit 65: no -uid".into());
+    report.findings.owner.unsupported = true;
+    let check = Check::Met.with_ownership(Some(&RowOwnership::Checked(report)));
+    assert_eq!(check.verdict(), Verdict::Undetermined);
+    assert!(
+        check
+            .to_string()
+            .ends_with("install GNU findutils and coreutils"),
+        "{check}"
+    );
+}
+
+#[test]
+fn ownership_is_an_assertion_an_absent_plugin_cannot_meet() {
+    let ownership = Expectations::new().with_ownership(true);
+    assert!(ownership.is_assertion());
+    assert!(!Expectations::new().with_ownership(false).is_assertion());
+    assert_eq!(
+        ownership.evaluate(&Observed::Absent),
+        Check::NotMet(vec![Mismatch::NotInstalled])
+    );
+    assert_eq!(
+        ownership.evaluate(&installed(PluginStatus::Active, None)),
+        Check::Met
+    );
+    let absent = ownership.clone().with_state(ExpectedState::Absent);
+    let error = absent.check(&hints()).unwrap_err();
+    let problems: Vec<String> = error
+        .problems()
+        .iter()
+        .map(|p| format!("{}: {}", p.location, p.message))
+        .collect();
+    assert_eq!(
+        problems,
+        ["expect: an absent plugin has no files whose ownership to check"]
+    );
+    assert!(ownership.check(&hints()).is_ok());
+}
+
+/// The answers of a full ownership check (owner, group, dirs, files,
+/// open): `owner` as the owner listing's stdout, the rest clean.
+///
+/// # Arguments
+///
+/// * `owner` - The owner listing's stdout
+fn ownership_check(owner: &str) -> Reply {
+    use crate::remote::fake::FakeStep;
+    let mut steps = vec![FakeStep::ok(owner)];
+    steps.extend((0..4).map(|_| FakeStep::ok("")));
+    Reply::Steps(steps)
+}
+
+/// Every script the fake was sent, as text.
+///
+/// # Arguments
+///
+/// * `fake` - The transport
+fn scripts(fake: &FakeTransport) -> String {
+    fake.calls()
+        .iter()
+        .map(|call| format!("{call:?}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[tokio::test]
+async fn ownership_checks_each_installed_regular_plugin_and_never_repairs() {
+    let foreign = "/var/www/single/wp-content/plugins/hello.php\n1\n";
+    // The must-use plugin's name is looked up among regular plugins first.
+    let fake = FakeTransport::new(replies([
+        Reply::ok(LIST),
+        Reply::ok("[]"),
+        ownership_check(""),
+        ownership_check(foreign),
+    ]));
+    let status = query_one(
+        &fake,
+        named(&["akismet", "hello", "nope", "apvm-e2e-mu"]),
+        Expectations::new().with_ownership(true),
+    )
+    .await;
+    assert_eq!(
+        rows(&status),
+        [
+            "akismet inactive - met",
+            "hello inactive - not_met",
+            "nope absent - not_met",
+            "apvm-e2e-mu must-use - undetermined",
+        ]
+    );
+    assert_eq!(fake.remaining(), 0);
+    let report = |index: usize| match &status.rows[index].ownership {
+        Some(RowOwnership::Checked(report)) => (**report).clone(),
+        other => panic!("{other:?}"),
+    };
+    // The folder plugin's folder, the single-file plugin's file.
+    assert_eq!(
+        report(0).entry,
+        "/var/www/single/wp-content/plugins/akismet"
+    );
+    assert!(report(0).findings.is_clean() && report(0).commands.is_empty());
+    let hello = report(1);
+    assert_eq!(hello.entry, "/var/www/single/wp-content/plugins/hello.php");
+    assert!(!hello.repair_allowed, "report only");
+    assert_eq!(hello.commands.len(), 1, "{:?}", hello.commands);
+    assert!(hello.commands[0].contains("chown -R -P -h -- +33:+33 "));
+    assert_eq!(status.rows[2].ownership, None, "absent: nothing to check");
+    assert_eq!(
+        status.rows[3].ownership,
+        Some(RowOwnership::NotChecked(
+            "a must-use plugin or drop-in; apvm never touches those".into()
+        ))
+    );
+    // Report only: nothing but reads was sent.
+    let sent = scripts(&fake);
+    assert!(sent.contains("-uid"), "the checks ran: {sent}");
+    for repair in ["chgrp", "chmod", "chown"] {
+        assert!(!sent.contains(repair), "{repair}: {sent}");
+    }
+}
+
+#[tokio::test]
+async fn ownership_is_not_checked_on_an_off_site_nor_when_its_check_is_unreadable() {
+    // Policy off: no check is sent.
+    let fake = FakeTransport::new(replies([Reply::ok(LIST)]));
+    let mut site = sites(&["single"]).remove(0);
+    site.ownership.value = crate::inventory::OwnershipPolicy::Off;
+    let plugins = named(&["akismet"]);
+    let expectations = Expectations::new().with_ownership(true);
+    let query = Query {
+        plugins: &plugins,
+        expectations: &expectations,
+    };
+    let status = status_site(&fake, &site, &hints(), query, &crate::NullReporter)
+        .await
+        .unwrap();
+    assert_eq!(rows(&status), ["akismet inactive - undetermined"]);
+    assert_eq!(
+        status.rows[0].check.to_string(),
+        "ownership not checked: the site's ownership policy is off"
+    );
+    assert_eq!(fake.remaining(), 0);
+    // A check whose output cannot be split: not checked, the site read.
+    let fake = FakeTransport::new(replies([Reply::ok(LIST), Reply::ok("garbage")]));
+    let status = query_one(&fake, named(&["akismet"]), expectations).await;
+    assert_eq!(rows(&status), ["akismet inactive - undetermined"]);
+    let text = status.rows[0].check.to_string();
+    assert!(
+        text.starts_with("ownership not checked: the check could not be read: probe_failed: "),
+        "{text}"
+    );
 }

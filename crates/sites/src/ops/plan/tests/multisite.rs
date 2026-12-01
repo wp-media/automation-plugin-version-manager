@@ -513,6 +513,7 @@ fn a_reinstalled_build_that_is_network_only_restores_network_wide_with_a_warning
         &[(1, Some("http://n.test/"), &["wp-rocket/wp-rocket.php"])],
     ));
     input.requires.insert(slug("wp-rocket"), Vec::new());
+    input.owners.insert(slug("wp-rocket"), OwnerPrecheck::Clear);
     let unbound = plan_gated(request, PlanOptions::default(), &hints(), &[input], true).unwrap();
     let restore = |plan: &SitePlan| {
         steps(plan)
