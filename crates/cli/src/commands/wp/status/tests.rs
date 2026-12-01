@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use apvm_sites::ops::list::{ListedPlugin, ListedVariant};
 use apvm_sites::ops::model::Undetermined;
-use apvm_sites::ops::status::{Mismatch, StatusWarning, Unknown};
+use apvm_sites::ops::status::{Mismatch, StatusWarning, Unknown, Unselectable};
 use apvm_sites::wp::PluginStatus;
 use clap::{Parser, Subcommand};
 
@@ -253,6 +253,7 @@ fn row(plugin: &str, observed: Observed, expectations: &Expectations) -> StatusR
 fn site(rows: Vec<StatusRow>) -> SiteStatus {
     SiteStatus {
         rows,
+        unselected: Vec::new(),
         warnings: Vec::new(),
     }
 }
@@ -448,6 +449,64 @@ fn a_failed_site_of_a_project_or_all_query_is_one_row_without_a_plugin() {
     let doc: serde_json::Value = serde_json::from_str(&report.json(&[], None).unwrap()).unwrap();
     assert_eq!(doc["rows"][0]["plugin"], serde_json::Value::Null);
     assert_eq!(doc["rows"][0]["code"], "timeout");
+}
+
+#[test]
+fn plugins_all_could_not_select_are_undetermined_rows_without_a_slug() {
+    let expect = Expectations::new().with_state(ExpectedState::Active);
+    let mut status = site(vec![row(
+        "akismet",
+        listed(PluginStatus::Active, Some("5"), None),
+        &expect,
+    )]);
+    status.unselected = vec![
+        Unselected {
+            file: Some("odd/o\u{1b}.php".into()),
+            status: PluginStatus::Unknown("paused".into()),
+            why: Unselectable::UnknownStatus,
+        },
+        Unselected {
+            file: None,
+            status: PluginStatus::Inactive,
+            why: Unselectable::Unreadable,
+        },
+    ];
+    let plugins = PluginSelection::All {
+        exclude: Vec::new(),
+    };
+    let ok = SiteResult {
+        id: "s",
+        attempts: 1,
+        outcome: Ok(&status),
+    };
+    let report = Report::of(vec![ok], &plugins, true);
+    assert_eq!(report.verdict(), Verdict::Undetermined);
+    let text = report.text(None);
+    assert!(!text.contains('\u{1b}'), "{text}");
+    let expected = [
+        "SITE  PLUGIN   STATE     VERSION  VARIANT  CHECK",
+        "s     akismet  active    5        —        ✓",
+        r"s     —        paused    ?        ?        ? 'odd/o\u{1b}.php' has a status apvm does not know ('paused'); --all cannot check it",
+        "s     —        inactive  ?        ?        ? a plugin whose file name is not valid UTF-8; --all cannot check it",
+        "1 met, 0 not met, 2 undetermined.",
+    ]
+    .join("\n");
+    assert_eq!(text, expected + "\n");
+    let Err(Failure::Unmet { exit, code, .. }) = report.outcome(false) else {
+        panic!("not unmet")
+    };
+    assert_eq!((exit, code), (3, "undetermined"));
+    let doc: serde_json::Value = serde_json::from_str(&report.json(&[], None).unwrap()).unwrap();
+    assert_eq!(doc["verdict"], "undetermined");
+    assert_eq!(
+        doc["rows"][1],
+        serde_json::json!({"site": "s", "plugin": null, "status": "paused", "version": null,
+            "variant": null, "variant_known": null, "file": "odd/o\u{1b}.php",
+            "check": "undetermined", "code": "undetermined",
+            "message": r"'odd/o\u{1b}.php' has a status apvm does not know ('paused'); --all cannot check it"})
+    );
+    assert_eq!(doc["rows"][2]["file"], serde_json::Value::Null);
+    assert_eq!(doc["rows"][2]["plugin"], serde_json::Value::Null);
 }
 
 #[test]
