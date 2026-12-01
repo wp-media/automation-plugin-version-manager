@@ -66,7 +66,7 @@ fn every_step_reads_as_a_plan_and_as_a_result() {
                 check: OwnCheck::OwnerGroup,
                 repair: true,
             },
-            "repair ownership",
+            "check/repair ownership",
             "ownership repaired",
             "repair_ownership",
         ),

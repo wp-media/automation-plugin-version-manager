@@ -10,7 +10,8 @@ use super::*;
 use crate::hints::{FamilyTraits, PluginHint, PluginHints, ProjectHints, VariantHint};
 use crate::inventory::OwnershipPolicy;
 use crate::ops::model::{
-    Activation, OperationRequest, PlanFacts, PlanOptions, PlanUser, PluginSelection, SiteInput,
+    Activation, OperationRequest, OwnerPrecheck, PlanFacts, PlanOptions, PlanUser, PluginSelection,
+    SiteInput,
 };
 use crate::ops::ownership::Rung;
 use crate::ops::plan::{BatchPlan, Bound, plan};
@@ -785,6 +786,9 @@ fn planned(
     // Nothing requires anything: the dependency reads are answered.
     for (name, _) in rows {
         input.requires.insert(slug(name), Vec::new());
+        // The owner pre-checks found nothing: the executor's own check
+        // before a removal is what these tests drive.
+        input.owners.insert(slug(name), OwnerPrecheck::Clear);
     }
     let batch = plan(request, PlanOptions::default(), &hints(), &[input]).unwrap();
     assert!(batch.is_complete(), "{:?}", batch.sites()[0].pending_reads);

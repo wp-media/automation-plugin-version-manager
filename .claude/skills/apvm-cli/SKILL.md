@@ -1,7 +1,7 @@
 ---
 name: apvm-cli
-description: Build, inspect and manage versions of the WP-Media WordPress plugins registered in apvm (BackWPup `free`/`pro-de`/`pro-en`, WP Rocket, Imagify) with the apvm CLI (Automation Plugin Version Manager). Covers `apvm build` (PR, branch, tag, commit, release), `apvm list` / `apvm info` (registered plugins), `apvm cache` (info/clean/gc/verify/repair/clear), `apvm config` (token, cache-dir, cache), `apvm server` (the site inventory's SSH servers; `test` checks SSH), `apvm site` (WordPress sites; `test` probes them), `apvm group` (named lists of sites), `apvm wp list|status|is-installed|is-active|activate|deactivate|uninstall|reset|delete` (list, assert, change plugins), `apvm skill` (this skill), `apvm update` and `apvm uninstall`. Use when the user mentions apvm, asks to build BackWPup / WP Rocket / Imagify, asks about/invokes any apvm subcommand, or hits an apvm-related error (token, cache, build failure).
-when_to_use: Trigger on requests like "build backwpup from PR 123", "what plugins does apvm know about", "clean the apvm cache", "set my GitHub token for apvm", "update apvm", "download the latest release of imagify", "install the apvm skill", "add a server to apvm", "add a WordPress site to apvm", "list apvm's sites", "put these sites in an apvm group", "which plugins are on the qa sites", "is backwpup-pro active on the qa sites", "uninstall backwpup-pro on shop", or any direct `apvm <subcommand>` invocation. Also when the user references a plugin artifact path under `~/.apvm/` or asks about the WP Media plugin version manager.
+description: Build, inspect and manage versions of the WP-Media WordPress plugins registered in apvm (BackWPup `free`/`pro-de`/`pro-en`, WP Rocket, Imagify) with the apvm CLI (Automation Plugin Version Manager), and deploy and manage plugins on WordPress sites over SSH. Covers `apvm build` (PR, branch, tag, commit, release), `apvm list` / `apvm info` (registered plugins), `apvm cache` (info/clean/gc/verify/repair/clear), `apvm config` (token, cache dir), `apvm server` / `apvm site` / `apvm group` (the site inventory: SSH servers, sites, groups; `test` checks them), `apvm wp` (list, check, install, activate, remove plugins on those sites), `apvm skill`, `apvm update` and `apvm uninstall`. Use when the user mentions apvm, asks to build BackWPup / WP Rocket / Imagify, asks about or invokes any apvm subcommand, or hits an apvm-related error (token, cache, build, SSH, site).
+when_to_use: Trigger on requests like "build backwpup from PR 123", "download the latest release of imagify", "what plugins does apvm know about", "clean the apvm cache", "set my GitHub token for apvm", "update apvm", "install the apvm skill", "add a server or WordPress site to apvm", "put these sites in an apvm group", "which plugins are on the qa sites", "is backwpup-pro active on shop", "activate, deactivate or uninstall backwpup-pro on the qa sites", or any direct `apvm [subcommand]` invocation. Also when the user references a plugin artifact path under `~/.apvm/` or asks about the WP Media plugin version manager.
 allowed-tools: Bash(apvm *)
 ---
 
@@ -640,10 +640,10 @@ identity (see the probe under `apvm site`). Full reference:
   active targets deactivated first (verified), then `wp plugin uninstall`
   / `uninstall --skip-delete` / `delete` in a process that did not load
   the plugin, so its uninstall routine runs (never WP-CLI's
-  `--deactivate`). `uninstall`/`delete` first check the folder's owner and
-  group: a wrong group is repaired without root; a foreign owner is
-  `blocked` `ownership_unfixable` (apvm never chowns; the message has the
-  administrator's commands). Not installed → `skipped` (`reset`:
+  `--deactivate`). `uninstall`/`delete` check the folder's owner and
+  group: a foreign owner blocks the item at plan time, before anything
+  runs (`ownership_unfixable`; apvm never chowns; the message has the
+  administrator's gated command); a wrong group is repaired without root. Not installed → `skipped` (`reset`:
   `blocked` `not_installed`). `reset` also deletes the plugin's
   translations. `DISALLOW_FILE_MODS` blocks all three
   (`file_mods_disallowed`) unless `--allow-file-mods`. **Siblings** are

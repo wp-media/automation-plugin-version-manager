@@ -552,13 +552,14 @@ run, result or aborted). Full reference:
 
 `uninstall` (data + files), `reset` (data and translations; files kept)
 and `delete` (files; data kept) always ask first and remove in two
-phases: active targets are deactivated first, each verified, then the
-plugin folder's owner and group are checked (a group is repaired without
-root; a foreign owner is `ownership_unfixable`: blocked, with the
-commands an administrator can run), then `wp plugin uninstall [--skip-
-delete]` or `wp plugin delete` runs in a process that did not load the
-plugin, so its uninstall routine runs (WP-CLI's own `--deactivate` loads
-it first). A sibling sharing data is never touched; the plan notes
+phases: active targets are deactivated first, each verified, then `wp
+plugin uninstall [--skip-delete]` or `wp plugin delete` runs in a process
+that did not load the plugin, so its uninstall routine runs (WP-CLI's own
+`--deactivate` loads it first). `uninstall` and `delete` (not `reset`)
+check the plugin folder's owner and group: at plan time a foreign owner
+blocks the item before anything runs (`ownership_unfixable`, with the
+gated command an administrator can run), and right before the removal a
+wrong group is repaired without root. A sibling sharing data is never touched; the plan notes
 whether that data is kept (sibling active) or removed. `reset --activate`
 activates again (restores an active plugin; an inactive one switches an
 active sibling off unless `--keep-siblings`). Sites that set

@@ -307,6 +307,7 @@ fn reset_activate_switches_an_active_sibling_unless_keep_siblings() {
         "{}",
         stdout(&out)
     );
+    let before = single.log().as_array().expect("log").len();
     let out = single.run(&[
         "wp",
         "reset",
@@ -317,6 +318,14 @@ fn reset_activate_switches_an_active_sibling_unless_keep_siblings() {
         "-y",
     ]);
     assert_exit(&out, 0);
+    // The executed order: pro's routine ran while free was still loaded
+    // (shared data kept), and only then was free switched off.
+    let log = single.log();
+    let new = &log.as_array().expect("log")[before..];
+    assert!(
+        new.starts_with(&[json!("uninstall-kept:pro"), json!("deactivated:free")]),
+        "{log}"
+    );
     assert_eq!(
         (single.status("backwpup"), single.status("backwpup-pro")),
         ("inactive".into(), "active".into())
@@ -409,8 +418,10 @@ fn a_foreign_group_is_repaired_before_the_removal_and_a_foreign_owner_blocks_it(
         "{doc}"
     );
     assert_eq!(single.status("backwpup"), "absent");
-    // Pro's folder owned by another account: apvm never chowns (no root
-    // repair), so the removal is blocked and the plugin stays.
+    // An active pro whose folder another account owns: apvm never chowns
+    // (no root repair), and the owner pre-check at plan time blocks the
+    // removal before its deactivation, so pro stays active.
+    single.activate("backwpup-pro");
     let made = single
         .harness
         .root(&format!("chown -R ftpuser {plugins}/backwpup-pro"));
@@ -419,15 +430,34 @@ fn a_foreign_group_is_repaired_before_the_removal_and_a_foreign_owner_blocks_it(
         "{}",
         String::from_utf8_lossy(&made.stderr)
     );
-    let out = single.run(&["wp", "uninstall", "-s", "single", "backwpup-pro", "-y"]);
+    let uninstall = ["wp", "uninstall", "-s", "single", "backwpup-pro"];
+    let out = single.run(&[&uninstall[..], &["--dry-run"]].concat());
+    assert_exit(&out, 1);
+    let plan = stdout(&out);
+    assert!(
+        plan.contains("blocked: the ownership of '/var/www/single/wp-content/plugins/backwpup-pro' does not match"),
+        "{plan}"
+    );
+    assert!(!plan.contains("deactivate →"), "{plan}");
+    let out = single.run(&[&uninstall[..], &["-y"]].concat());
     assert_exit(&out, 1);
     let text = stdout(&out);
     assert!(
         text.contains("✗ single  backwpup-pro  blocked  ownership_unfixable: "),
         "{text}"
     );
-    assert!(text.contains("chown -R -P -h -- "), "{text}");
-    assert_eq!(single.status("backwpup-pro"), "inactive");
+    // The administrator's command is gated on finding no multi-linked file.
+    let gate = format!(
+        "l=$(find '{plugins}/backwpup-pro' ! -type d -links +1 -print) && test -z \"$l\" && \
+         chown -R -P -h -- "
+    );
+    assert!(text.contains(&gate), "{gate}\n{text}");
+    assert!(
+        text.contains("found before any step ran, so nothing was changed"),
+        "{text}"
+    );
+    assert_eq!(single.status("backwpup-pro"), "active");
+    assert!(single.boots());
 }
 
 #[test]

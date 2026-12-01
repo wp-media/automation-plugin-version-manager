@@ -25,7 +25,11 @@
 //!    on its own is deactivated there first (`--url=<subsite>`, pass 1,
 //!    verified by `SUBSITE_ACTIVATIONS`), and so is the current site's own
 //!    activation of a network-active plugin;
-//! 6. order (`ops/order.rs`): deactivations, removals, installs,
+//! 6. a removal that checks owner and group first (uninstall, delete,
+//!    reinstall) whose owner pre-check ([`SiteInput::owners`], plan §6.5
+//!    pass 0) found another owner is blocked (`ownership_unfixable`), so
+//!    nothing of it runs; a pre-check not read yet is a pending read;
+//! 7. order (`ops/order.rs`): deactivations, removals, installs,
 //!    activations in dependency order (a cycle blocks its plugins), with
 //!    pass-2 steps guarded by the family's pass-1 steps.
 //!
@@ -66,9 +70,9 @@ use std::num::NonZeroU64;
 
 use super::model::{
     Action, Activation, BlockReason, Cause, Disposition, IfInstalled, Installed, Now,
-    OperationKind, OperationRequest, OwnCheck, PackageSource, PendingReads, Phase, PlanFacts,
-    PlanItem, PlanNote, PlanOptions, PlanUser, PlanWarning, PluginSelection, SiteInput, SitePlan,
-    SkipReason, Step, SubsiteRef, Unavailable, Undetermined, VariantConflict, Verify,
+    OperationKind, OperationRequest, OwnCheck, OwnerPrecheck, PackageSource, PendingReads, Phase,
+    PlanFacts, PlanItem, PlanNote, PlanOptions, PlanUser, PlanWarning, PluginSelection, SiteInput,
+    SitePlan, SkipReason, Step, SubsiteRef, Unavailable, Undetermined, VariantConflict, Verify,
 };
 use super::order::{self, DepInfo};
 use super::report::SiteFailure;
@@ -620,6 +624,19 @@ impl ItemDraft {
         })
     }
 
+    /// The plugin whose removal checks owner and group first (uninstall,
+    /// delete, a reinstall; plan §6.8), if a step does.
+    fn owner_checked(&self) -> Option<&Slug> {
+        self.steps.iter().find_map(|(_, action, _)| match action {
+            Action::Own {
+                slug,
+                check: OwnCheck::OwnerGroup,
+                ..
+            } => Some(slug),
+            _ => None,
+        })
+    }
+
     /// Its activation step's slug and cause, if any.
     fn activation(&self) -> Option<(&Slug, &Cause)> {
         self.steps.iter().find_map(|(_, action, _)| match action {
@@ -953,6 +970,7 @@ fn draft_site(batch: &Batch<'_>, input: &SiteInput) -> SiteDraft {
     add_shared_data_notes(batch, input, &mut items);
     let (multisite, multisite_warnings) = multisite_rules(batch, input, &mut items);
     warnings.extend(multisite_warnings);
+    block_foreign_owners(input, &mut items);
     warnings.extend(no_load_warnings(input, &items));
     let regular = input.regular.is_none() && items.iter().any(ItemDraft::is_shadowed);
     let steps: Vec<Step> = items
@@ -971,6 +989,7 @@ fn draft_site(batch: &Batch<'_>, input: &SiteInput) -> SiteDraft {
         regular,
         headers: multisite.headers,
         subsites: multisite.subsites,
+        owners: missing_owners(input, &items),
     };
     SiteDraft {
         site: input.site.clone(),
@@ -983,6 +1002,43 @@ fn draft_site(batch: &Batch<'_>, input: &SiteInput) -> SiteDraft {
         pending_reads,
         data_active,
     }
+}
+
+/// Block each acting item whose removal the owner pre-check says cannot
+/// succeed ([`OwnerPrecheck::Foreign`], plan §6.5 pass 0): nothing of it
+/// runs, so an active plugin is not deactivated for a removal that would
+/// then fail `ownership_unfixable`.
+///
+/// # Arguments
+///
+/// * `input` - What the site reports (its owner pre-checks)
+/// * `items` - The site's items
+fn block_foreign_owners(input: &SiteInput, items: &mut [ItemDraft]) {
+    for item in items.iter_mut().filter(|item| item.acts()) {
+        let foreign = match item.owner_checked().and_then(|slug| input.owners.get(slug)) {
+            Some(OwnerPrecheck::Foreign(message)) => message.clone(),
+            _ => continue,
+        };
+        item.block(BlockReason::OwnershipUnfixable(foreign));
+    }
+}
+
+/// The acting items' plugins whose removal checks owner and group first
+/// and whose owner pre-check has not been read ([`PendingReads::owners`]),
+/// in item order.
+///
+/// # Arguments
+///
+/// * `input` - What the site reports
+/// * `items` - The site's items
+fn missing_owners(input: &SiteInput, items: &[ItemDraft]) -> Vec<Slug> {
+    items
+        .iter()
+        .filter(|item| item.acts())
+        .filter_map(ItemDraft::owner_checked)
+        .filter(|slug| !input.owners.contains_key(*slug))
+        .cloned()
+        .collect()
 }
 
 /// A warning for each `--no-load` deactivation of an acting item whose
