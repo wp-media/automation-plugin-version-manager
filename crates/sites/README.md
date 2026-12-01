@@ -623,6 +623,12 @@ action and one `Verify` predicate each, with `guards`), notes and warnings.
   (`PlanNote::SubsiteActivationsNotRestored`). A site without a usable URL,
   or a plugin the headers read does not list, is `undetermined`.
   `--network` on a single site is `invalid_input`.
+- **Words (`ops::words`, `ops::record`):** how plans and results read, for
+  every front end: each step's text (to do, done) and stable kind
+  (`switch_off`, `boot_check`, …), dispositions, and every note and warning
+  as `(kind, message)` (site text escaped). `PlanRecord::of(&plan)`, taken
+  before `apply` consumes the plan, gives a `Report`'s renderers the steps
+  (by index), notes and warnings the report does not carry.
 
 ## Ownership (`ops::ownership`)
 
