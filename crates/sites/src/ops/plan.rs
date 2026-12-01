@@ -1018,6 +1018,7 @@ fn draft_site(batch: &Batch<'_>, input: &SiteInput) -> SiteDraft {
         headers: multisite.headers,
         subsites: multisite.subsites,
         owners: missing_owners(input, &items),
+        variants: missing_variants(batch, input, &items),
     };
     SiteDraft {
         site: input.site.clone(),
@@ -1067,6 +1068,37 @@ fn missing_owners(input: &SiteInput, items: &[ItemDraft]) -> Vec<Slug> {
         .filter(|slug| !input.owners.contains_key(*slug))
         .cloned()
         .collect()
+}
+
+/// The installed plugins of an install's items whose hint declares
+/// variants and whose variant has not been read
+/// ([`PendingReads::variants`]), in item order. Other operations never
+/// read them: only an install's plan depends on the variant (the
+/// replacement note, plan §6.9), and each read is a round trip per site.
+///
+/// # Arguments
+///
+/// * `batch` - The batch-wide inputs (the operation, the hints)
+/// * `input` - What the site reports
+/// * `items` - The site's items
+fn missing_variants(batch: &Batch<'_>, input: &SiteInput, items: &[ItemDraft]) -> Vec<Slug> {
+    if !matches!(batch.op, Op::Install(_)) {
+        return Vec::new();
+    }
+    let mut slugs: Vec<Slug> = Vec::new();
+    for item in items {
+        let slug = &item.item.slug;
+        let has_variants = batch
+            .hints
+            .plugin(slug.as_str())
+            .is_some_and(|hint| !hint.variants.is_empty());
+        let installed = matches!(item.item.now, Now::Installed(_));
+        if installed && has_variants && !input.variants.contains_key(slug) && !slugs.contains(slug)
+        {
+            slugs.push(slug.clone());
+        }
+    }
+    slugs
 }
 
 /// A warning for each `--no-load` deactivation of an acting item whose

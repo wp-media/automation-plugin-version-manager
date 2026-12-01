@@ -34,9 +34,11 @@
 //!   at once, so every site of that install fails its preflight
 //!   (`invalid_input`) and is not planned.
 //!
-//! Marker detection of variants (P5.2) plugs in here.
+//! An install's plan reads the variant markers of the installed plugins it
+//! replaces (plan §6.9, [`crate::ops::model::PendingReads::variants`]), so
+//! it names the variant replaced (`replace pro-de 5.7.6 → pro-en 5.7.7`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -46,12 +48,13 @@ use crate::hints::PluginHints;
 use crate::inventory::{Inventory, OwnershipPolicy, ResolvedServer, ResolvedSite, Targets};
 use crate::ops::apply::Executor;
 use crate::ops::events::{SITE_LOCK, SiteCommands};
+use crate::ops::list::plugin_variants;
 use crate::ops::lock::{
     DEFAULT_LOCK_WAIT, LockSite, LockWarning, Removal, SiteLock, local_holder, may_remain,
 };
 use crate::ops::model::{
     OperationKind, OperationRequest, OwnerPrecheck, PlanFacts, PlanOptions, PlanUser, PlanWarning,
-    SiteInput, SitePlan,
+    SiteInput, SitePlan, SiteVariant,
 };
 use crate::ops::ownership::run::Ownership;
 use crate::ops::ownership::{Allowed, entry_of};
@@ -699,7 +702,7 @@ impl SiteManager {
             // the future general enough for it to be `Send` (as the runner).
             let mut reads = Vec::with_capacity(open.len());
             for (site, planned) in open.iter_mut().zip(batch.sites()) {
-                reads.push(site.read_pending(planned, reporter, self.read_retries));
+                reads.push(site.read_pending(planned, &self.hints, reporter, self.read_retries));
             }
             let results = fan_out(reads, self.jobs).await;
             let mut index = 0;
@@ -931,12 +934,14 @@ impl<'t> OpenSite<'t> {
     /// Read what `planned` still needs into the input: `REGULAR_PLUGINS`
     /// first (it may resolve plugins the `Requires Plugins` reads name),
     /// then each `Requires Plugins`, then the multisite snippets
-    /// (`PLUGIN_HEADERS`, `SUBSITE_ACTIVATIONS`); each read tried again on
-    /// a connection failure and reported ([`SiteCommands`]).
+    /// (`PLUGIN_HEADERS`, `SUBSITE_ACTIVATIONS`), the owner pre-checks and
+    /// the variant markers; each read tried again on a connection failure
+    /// and reported ([`SiteCommands`]).
     ///
     /// # Arguments
     ///
     /// * `planned` - The site's last plan
+    /// * `hints` - What apvm knows about its plugins (variant markers)
     /// * `reporter` - Receives the events
     /// * `retries` - When a read is tried again ([`Retries::READS`])
     ///
@@ -946,6 +951,7 @@ impl<'t> OpenSite<'t> {
     async fn read_pending(
         &mut self,
         planned: &SitePlan,
+        hints: &PluginHints,
         reporter: &dyn SiteReporter,
         retries: Retries,
     ) -> std::result::Result<(), SiteFailure> {
@@ -1001,7 +1007,79 @@ impl<'t> OpenSite<'t> {
                 .map_err(fail)?;
             self.input.owners.insert(slug.clone(), precheck);
         }
+        let unread: Vec<Slug> = (pending.variants.iter())
+            .filter(|slug| !self.input.variants.contains_key(*slug))
+            .cloned()
+            .collect();
+        if !unread.is_empty() {
+            step_of(reporter, &site, "checking variants");
+            let variants = self
+                .variants(&unread, hints, &commands, retries, reporter)
+                .await
+                .map_err(fail)?;
+            self.input.variants.extend(variants);
+        }
         Ok(())
+    }
+
+    /// The variants of the installed plugins `slugs` ([`plugin_variants`]):
+    /// named by the plugin list, else by the `REGULAR_PLUGINS` read; one
+    /// neither names, or whose markers cannot tell, is
+    /// [`SiteVariant::Unknown`] (so each slug is read once). Ambiguous or
+    /// unreadable markers are reported as site warnings.
+    ///
+    /// # Arguments
+    ///
+    /// * `slugs` - Installed plugins whose hints declare variants
+    /// * `hints` - What apvm knows about its plugins
+    /// * `commands` - Retries and reports the read
+    /// * `retries` - When the read is tried again
+    /// * `reporter` - Receives the marker command and the warnings
+    ///
+    /// # Errors
+    ///
+    /// Why the markers could not be read (a read that failed fails the
+    /// site).
+    async fn variants(
+        &self,
+        slugs: &[Slug],
+        hints: &PluginHints,
+        commands: &SiteCommands<'_>,
+        retries: Retries,
+        reporter: &dyn SiteReporter,
+    ) -> std::result::Result<BTreeMap<Slug, SiteVariant>, SiteError> {
+        let lists = [
+            Some(self.plugins.list()),
+            self.regular.as_ref().map(SitePlugins::list),
+        ];
+        let mut found = BTreeMap::new();
+        for list in lists.into_iter().flatten() {
+            let left: Vec<Slug> = (slugs.iter())
+                .filter(|slug| !found.contains_key(*slug))
+                .cloned()
+                .collect();
+            if left.is_empty() {
+                break;
+            }
+            let session = &self.session;
+            let (variants, warnings) = commands
+                .retrying(retries, || {
+                    plugin_variants(session, hints, list, &left, reporter)
+                })
+                .await
+                .map_err(|error| SiteError::from(&error))?;
+            for warning in warnings {
+                reporter.report(&SiteEvent::SiteWarning {
+                    site: self.input.site.clone(),
+                    message: warning.to_string(),
+                });
+            }
+            found.extend(variants);
+        }
+        for slug in slugs {
+            found.entry(slug.clone()).or_insert(SiteVariant::Unknown);
+        }
+        Ok(found)
     }
 
     /// The owner pre-check of `slug` before its removal (plan §6.5 pass

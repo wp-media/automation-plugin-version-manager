@@ -22,9 +22,10 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use apvm_sites::ops::model::{Disposition, PlanItem, PlanWarning, SitePlan};
-use apvm_sites::ops::plan::BatchPlan;
+use apvm_sites::ops::model::{Action, Disposition, PlanItem, PlanWarning, SitePlan};
+use apvm_sites::ops::plan::{BatchPlan, PlannedSource};
 use apvm_sites::ops::report::{ItemReport, Outcome, Report, SiteError, SiteFailure, SiteReport};
+use apvm_sites::wp::InstallMode;
 use apvm_sites::wp::Slug;
 use apvm_sites::{Code, printable};
 
@@ -59,6 +60,8 @@ pub struct PlanParts<'a> {
     pub warnings: &'a [PlanWarning],
     /// The sites that failed their preflight.
     pub failed: &'a [SiteFailure],
+    /// The install's package sources (what install steps bring).
+    pub sources: &'a [PlannedSource],
 }
 
 impl<'a> PlanParts<'a> {
@@ -72,6 +75,7 @@ impl<'a> PlanParts<'a> {
             sites: plan.sites(),
             warnings: plan.warnings(),
             failed: plan.failed(),
+            sources: plan.sources(),
         }
     }
 }
@@ -91,7 +95,7 @@ pub fn plan_text(plan: PlanParts<'_>, users: &Users, log: Option<&Path>) -> Stri
         text.push_str("Sites\n");
         text.push_str(&sites_table(plan.sites, users));
         text.push_str("\nPlan\n");
-        text.push_str(&items_table(plan.sites));
+        text.push_str(&items_table(plan.sites, plan.sources));
         for site in plan.sites {
             text.push_str(&site_notes(site));
         }
@@ -132,7 +136,8 @@ fn sites_table(sites: &[SitePlan], users: &Users) -> String {
 /// # Arguments
 ///
 /// * `sites` - The planned sites
-fn items_table(sites: &[SitePlan]) -> String {
+/// * `sources` - The install's package sources
+fn items_table(sites: &[SitePlan], sources: &[PlannedSource]) -> String {
     let mut rows = vec![vec![
         "SITE".to_string(),
         "PLUGIN".into(),
@@ -153,34 +158,92 @@ fn items_table(sites: &[SitePlan]) -> String {
                 site.site.clone(),
                 item.slug.to_string(),
                 words::now_text(&item.now),
-                actions_text(site, index, item),
+                actions_text(site, index, item, sources),
             ]);
         }
     }
     table("  ", &rows)
 }
 
-/// An item's ACTIONS cell: its steps (`deactivate → uninstall`), or why
-/// it does not act.
+/// An item's ACTIONS cell: its steps (`deactivate → uninstall`, `install
+/// 1.2.0 → activate`, `replace files 1.0 → 2.0 (data kept, stays
+/// active)`), or why it does not act.
 ///
 /// # Arguments
 ///
 /// * `site` - Its site's plan
 /// * `index` - Its index
 /// * `item` - The item
-fn actions_text(site: &SitePlan, index: usize, item: &PlanItem) -> String {
+/// * `sources` - The install's package sources
+fn actions_text(
+    site: &SitePlan,
+    index: usize,
+    item: &PlanItem,
+    sources: &[PlannedSource],
+) -> String {
     if let Some(text) = words::disposition_text(&item.disposition) {
         return text;
     }
     let steps: Vec<String> = site
         .steps_of(index)
-        .map(|step| words::step_text(&step.action, &item.slug))
+        .map(
+            |step| match install_words(&step.action, item, sources, false) {
+                Some((text, InstallMode::Replace)) if stays_active(site, index, item) => {
+                    format!("{text} (data kept, stays active)")
+                }
+                Some((text, InstallMode::Replace)) => format!("{text} (data kept)"),
+                Some((text, _)) => text,
+                None => words::step_text(&step.action, &item.slug),
+            },
+        )
         .collect();
     if steps.is_empty() {
         "nothing to do".into()
     } else {
         steps.join(" → ")
     }
+}
+
+/// An install step's words with what it replaces and brings
+/// ([`words::install_text`]), and its mode; `None` for any other step.
+///
+/// # Arguments
+///
+/// * `action` - The step's action
+/// * `item` - Its item (what is installed now)
+/// * `sources` - The install's package sources
+/// * `done` - Past tense (results) instead of imperative (plans)
+fn install_words(
+    action: &Action,
+    item: &PlanItem,
+    sources: &[PlannedSource],
+    done: bool,
+) -> Option<(String, InstallMode)> {
+    let Action::Install { source, mode, .. } = action else {
+        return None;
+    };
+    let to = sources.get(*source).and_then(words::incoming_text);
+    let from = words::installed_ident(&item.now);
+    let text = words::install_text(*mode, from.as_deref(), to.as_deref(), done);
+    Some((text, *mode))
+}
+
+/// Whether item `index`, active before the plan, stays active through its
+/// steps: none of them activates or deactivates it (a `--force` keeps the
+/// active state).
+///
+/// # Arguments
+///
+/// * `site` - Its site's plan
+/// * `index` - Its index
+/// * `item` - The item
+fn stays_active(site: &SitePlan, index: usize, item: &PlanItem) -> bool {
+    let toggles = |action: &Action| {
+        matches!(action, Action::Activate { .. } | Action::Deactivate { .. })
+            && action.slug() == &item.slug
+    };
+    item.now.status().is_some_and(|status| status.is_active())
+        && !site.steps_of(index).any(|step| toggles(&step.action))
 }
 
 /// A site's item notes (`note: <site> <plugin>: …`) and warnings
@@ -335,8 +398,10 @@ fn item_detail(site: &str, item: &ItemReport, steps: &PlanRecord) -> String {
     }
 }
 
-/// An item's verified steps in words, `·`-separated; a step the plan does
-/// not describe shows its command.
+/// An item's verified steps in words, `·`-separated (`installed 1.2.0 ·
+/// activated · boots`; a replacement that kept the plugin active adds
+/// `active`: `replaced 1.0 → 2.0 · active`); a step the plan does not
+/// describe shows its command.
 ///
 /// # Arguments
 ///
@@ -344,14 +409,29 @@ fn item_detail(site: &str, item: &ItemReport, steps: &PlanRecord) -> String {
 /// * `item` - The item's result
 /// * `steps` - The applied plan
 fn done_steps(site: &str, item: &ItemReport, steps: &PlanRecord) -> String {
-    item.steps_done
-        .iter()
-        .map(|done| match steps.action(site, done.step) {
-            Some(action) => words::done_text(action, &item.slug),
-            None => printable(&done.command),
-        })
-        .collect::<Vec<_>>()
-        .join(" · ")
+    let planned = steps.item(site, &item.slug);
+    let mut parts = Vec::new();
+    for done in &item.steps_done {
+        let Some(action) = steps.action(site, done.step) else {
+            parts.push(printable(&done.command));
+            continue;
+        };
+        let install = planned.and_then(|(plan, index, planned_item)| {
+            let (text, mode) = install_words(action, planned_item, steps.sources(), true)?;
+            let active = mode == InstallMode::Replace && stays_active(plan, index, planned_item);
+            Some((text, active))
+        });
+        match install {
+            Some((text, active)) => {
+                parts.push(text);
+                if active {
+                    parts.push("active".into());
+                }
+            }
+            None => parts.push(words::done_text(action, &item.slug)),
+        }
+    }
+    parts.join(" · ")
 }
 
 /// How to recover a site an activation broke (plan §6.14): deactivate the

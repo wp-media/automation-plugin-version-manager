@@ -20,7 +20,7 @@
 //! site that cannot be listed is that site's error: the others are listed
 //! all the same (plan §9 item 8).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -39,7 +39,7 @@ use crate::remote::steps::{StepOutput, Steps, split};
 use crate::remote::{Exit, Nonce, Script, Statement, Transport};
 use crate::session::Session;
 use crate::wp::parse::{self, Notices, excerpt};
-use crate::wp::probe::{ProbeFailure, site_timeout};
+use crate::wp::probe::ProbeFailure;
 use crate::wp::{Lookup, PluginList, PluginRow, PluginStatus, Slug, WpCommand};
 
 #[cfg(test)]
@@ -396,8 +396,6 @@ pub async fn list_site(
 /// A site probed and its plugins read: the first two steps of a read
 /// (shared by `list` and `status`).
 pub(crate) struct SiteRead<'t> {
-    /// Where the site's server is.
-    transport: &'t dyn Transport,
     /// The site, resolved.
     pub(crate) site: &'t ResolvedSite,
     /// The probed site.
@@ -431,7 +429,6 @@ pub(crate) async fn read_site<'t>(
     site_step(reporter, site, "reading plugins");
     let (list, notices) = read_plugins(&session, reporter).await?;
     Ok(SiteRead {
-        transport,
         site,
         session,
         list,
@@ -470,10 +467,57 @@ impl SiteRead<'_> {
             Vec::new()
         } else {
             site_step(reporter, self.site, "checking variants");
-            read_markers(&self.session, self.transport, self.site, &marked, reporter).await?
+            read_markers(&self.session, &marked, reporter).await?
         };
         Ok(listed(list, rows, hints, &matched, warnings))
     }
+}
+
+/// The variants of the installed plugins `slugs` on the session's site,
+/// told as `wp list` tells them (plan §6.9): their markers read in one
+/// script as the site's identity. A slug `list` does not resolve, or whose
+/// hint declares no variants, is left out; a variant that cannot be told
+/// is [`SiteVariant::Unknown`] (never a guess), with a warning when a check
+/// failed or several markers matched.
+///
+/// # Arguments
+///
+/// * `session` - The site's session
+/// * `hints` - What apvm knows about its plugins
+/// * `list` - The site's plugins (`plugin list`, or `REGULAR_PLUGINS`)
+/// * `slugs` - The installed plugins
+/// * `reporter` - Receives the marker command
+///
+/// # Errors
+///
+/// A transport failure; [`Error::Probe`] (`probe_failed`) when the marker
+/// script's output cannot be split into its checks.
+pub(crate) async fn plugin_variants(
+    session: &Session<'_>,
+    hints: &PluginHints,
+    list: &PluginList,
+    slugs: &[Slug],
+    reporter: &dyn SiteReporter,
+) -> Result<(BTreeMap<Slug, SiteVariant>, Vec<ListWarning>)> {
+    let named: Vec<(&Slug, &PluginRow)> = slugs
+        .iter()
+        .filter_map(|slug| Some((slug, list.resolve(slug)?.row())))
+        .collect();
+    let rows: Vec<&PluginRow> = named.iter().map(|(_, row)| *row).collect();
+    let marked = marked_rows(list, &rows, hints);
+    let readings = if marked.is_empty() {
+        Vec::new()
+    } else {
+        read_markers(session, &marked, reporter).await?
+    };
+    let mut warnings = Vec::new();
+    let shown = listed(list, &rows, hints, &readings, &mut warnings);
+    let variants = named
+        .iter()
+        .zip(shown)
+        .filter_map(|((slug, _), plugin)| Some(((*slug).clone(), plugin.variant?.detected)))
+        .collect();
+    Ok((variants, warnings))
 }
 
 /// Report that `site` moved to `step`.
@@ -602,9 +646,8 @@ fn variant_hint<'h>(
 ///
 /// # Arguments
 ///
-/// * `session` - The site's session (its identity and plugins directory)
-/// * `transport` - Where the site's server is
-/// * `site` - The site (its command timeout)
+/// * `session` - The site's session (its identity, plugins directory,
+///   server and command timeout)
 /// * `marked` - The plugins whose markers to read
 /// * `reporter` - Receives the command
 ///
@@ -618,8 +661,6 @@ fn variant_hint<'h>(
 /// script's output cannot be split into its checks.
 async fn read_markers(
     session: &Session<'_>,
-    transport: &dyn Transport,
-    site: &ResolvedSite,
     marked: &[Marked<'_>],
     reporter: &dyn SiteReporter,
 ) -> Result<Vec<MarkerReading>> {
@@ -646,13 +687,13 @@ async fn read_markers(
     let count = steps.len();
     let nonce = Nonce::random();
     let execution = call(
-        transport,
+        session.transport(),
         Script::steps(nonce.clone(), &steps),
-        site_timeout(site),
+        session.timeout(),
     )
     .await?;
     reporter.report(&SiteEvent::Command {
-        site: site.id.clone(),
+        site: session.site_id().to_string(),
         command: marker_event(&execution, count),
     });
     let outputs = split(&execution, &nonce, count).map_err(|error| {

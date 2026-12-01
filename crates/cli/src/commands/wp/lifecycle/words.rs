@@ -10,6 +10,7 @@ use apvm_sites::ops::lock::LockWarning;
 use apvm_sites::ops::model::{
     Action, Cause, Disposition, Now, PlanNote, PlanUser, PlanWarning, SiteVariant, SkipReason,
 };
+use apvm_sites::ops::plan::PlannedSource;
 use apvm_sites::ops::report::{ItemWarning, SiteWarning};
 use apvm_sites::ops::staging::StagingWarning;
 use apvm_sites::printable;
@@ -78,21 +79,80 @@ pub fn now_text(now: &Now) -> String {
             "?".into()
         };
     };
+    let status = printable(installed.status.as_str());
+    match installed_ident(now) {
+        Some(ident) => format!("{ident} · {status}"),
+        None => status,
+    }
+}
+
+/// What an installed plugin is, without its status: `[<variant>]
+/// [<version>]` (`pro-de 5.7.6`, `variant ? 1.0`, `1.0`), escaped; `None`
+/// when not installed or neither is known.
+///
+/// # Arguments
+///
+/// * `now` - The plugin's state before the plan
+pub fn installed_ident(now: &Now) -> Option<String> {
+    let Now::Installed(installed) = now else {
+        return None;
+    };
     let mut parts = Vec::new();
     match &installed.variant {
         Some(SiteVariant::Known(name)) => parts.push(printable(name)),
         Some(SiteVariant::Unknown) => parts.push("variant ?".into()),
         None => {}
     }
-    if let Some(version) = &installed.version {
-        parts.push(printable(version));
+    parts.extend(installed.version.as_deref().map(printable));
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+/// What an install brings: `[<variant> ]<version>` (`pro-en 5.7.7`,
+/// `1.2.0`), escaped; `None` when neither is known (a build not built yet
+/// has no version).
+///
+/// # Arguments
+///
+/// * `source` - The package source of the install step
+pub fn incoming_text(source: &PlannedSource) -> Option<String> {
+    let version = source
+        .package()
+        .and_then(|package| package.headers().version.as_deref());
+    let parts: Vec<String> = [source.variant(), version]
+        .into_iter()
+        .flatten()
+        .map(printable)
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+/// An install step in words, with what it replaces and brings (plan
+/// §5.6): to do `install pro-en 5.7.7` / `replace files pro-de 5.7.6 →
+/// pro-en 5.7.7`, done `installed pro-en 5.7.7` / `replaced pro-de 5.7.6 →
+/// pro-en 5.7.7` (`?` for a side not known; the bare words when neither
+/// is).
+///
+/// # Arguments
+///
+/// * `mode` - Fresh or `--force`
+/// * `from` - What is installed now ([`installed_ident`])
+/// * `to` - What the package is ([`incoming_text`])
+/// * `done` - Past tense (results) instead of imperative (plans)
+pub fn install_text(mode: InstallMode, from: Option<&str>, to: Option<&str>, done: bool) -> String {
+    let verb = if done { "installed" } else { "install" };
+    if mode != InstallMode::Replace {
+        return to.map_or_else(|| verb.to_string(), |to| format!("{verb} {to}"));
     }
-    let status = printable(installed.status.as_str());
-    if parts.is_empty() {
-        status
-    } else {
-        format!("{} · {status}", parts.join(" "))
+    if from.is_none() && to.is_none() {
+        return if done {
+            "files replaced"
+        } else {
+            "replace files"
+        }
+        .into();
     }
+    let verb = if done { "replaced" } else { "replace files" };
+    format!("{verb} {} → {}", from.unwrap_or("?"), to.unwrap_or("?"))
 }
 
 /// What a step will do, for the plan (`switch off backwpup`, `activate`);
@@ -456,9 +516,12 @@ pub fn warning(warning: &PlanWarning) -> (&'static str, String) {
                 joined(members)
             ),
         ),
-        PlanWarning::DuplicateSource { slug } => (
+        PlanWarning::DuplicateSource { slug, copies } => (
             "duplicate_source",
-            format!("the same {slug} package was given twice: it is installed once"),
+            format!(
+                "the same {slug} package was given {}: it is installed once",
+                times(*copies)
+            ),
         ),
         PlanWarning::NoLoadSkipsOthers { slug, name, files } => (
             "no_load_skips_others",
@@ -549,6 +612,18 @@ pub fn item_warning(warning: &ItemWarning) -> (&'static str, String) {
         _ => "other",
     };
     (kind, printable(&warning.to_string()))
+}
+
+/// `twice`, or `<n> times`.
+///
+/// # Arguments
+///
+/// * `count` - How many times
+fn times(count: usize) -> String {
+    match count {
+        2 => "twice".into(),
+        n => format!("{n} times"),
+    }
 }
 
 /// Slugs, comma-separated.

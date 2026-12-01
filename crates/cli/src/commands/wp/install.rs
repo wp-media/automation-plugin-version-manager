@@ -9,7 +9,9 @@
 //!
 //! Each zip is inspected locally first (plan §6.10: one plugin folder, its
 //! headers, its variant; a refused zip stops the command, nothing
-//! reached) and listed with its slug, variant and version. Per site, under
+//! reached) and listed with its slug, variant and version (text; with
+//! `--json` its warnings join the document's `warnings`); the run log
+//! records each package (file, slug, variant, version, size, SHA-256). Per site, under
 //! its lock, every package is uploaded to a private staging directory and
 //! verified (SHA-256, or size with a warning) before the site's first
 //! step, then installed with `wp plugin install <staged> [--force]`
@@ -27,11 +29,11 @@ use std::path::{Path, PathBuf};
 
 use apvm_sites::ops::model::{Activation, IfInstalled, OperationRequest, PackageSource};
 use apvm_sites::ops::staging;
-use apvm_sites::{PluginHints, PluginPackage, VariantDetection, printable};
+use apvm_sites::{PackageWarning, PluginHints, PluginPackage, VariantDetection, printable};
 use clap::{Args, ValueEnum};
 
 use super::args::{FileModArgs, RunArgs, TargetArgs};
-use super::lifecycle::{self, Job};
+use super::lifecycle::{self, Job, RunNotes, RunWarning};
 use super::list::Context;
 use crate::commands::inventory::{Console, Failure, FlagMap, Terminal, table};
 
@@ -124,11 +126,12 @@ impl InstallArgs {
         let job = match inspect_all(&self.zips, context.hints).await {
             Ok(packages) => {
                 show_packages(&packages, self.run.json, &mut Terminal::new().console());
-                Ok(self.job(packages))
+                let notes = run_notes(&packages);
+                Ok((self.job(packages), notes))
             }
             Err(failure) => Err(failure),
         };
-        lifecycle::execute_or_refuse(job, self.run.json, context, control_dir).await
+        lifecycle::execute_or_refuse_with(job, self.run.json, context, control_dir).await
     }
 
     /// The `--if-installed` policy (`--force` is `replace`; default
@@ -192,7 +195,8 @@ async fn inspect_all(zips: &[PathBuf], hints: &PluginHints) -> Result<Vec<Plugin
 
 /// Show the inspected packages: as text ([`packages_text`]) on the output,
 /// or with `--json` only their warnings, on the diagnostics (stdout holds
-/// only the JSON document).
+/// only the JSON document, whose `warnings` carry them too:
+/// [`run_notes`]).
 ///
 /// # Arguments
 ///
@@ -204,54 +208,100 @@ fn show_packages(packages: &[PluginPackage], json: bool, console: &mut Console<'
         console.print(&packages_text(packages));
         return;
     }
-    for (file, warning) in package_warnings(packages) {
-        console.warn(&format!("{file}: {warning}"));
+    for warning in package_warnings(packages) {
+        console.warn(&format!("{}: {}", warning.file, warning.message));
     }
 }
 
-/// The packages in text: `Packages`, one row per zip (`<slug>  <variant>
-/// <version>  <file>`), then each package warning (`warn: <file>: …`),
-/// then a blank line. Everything read from a zip is escaped.
+/// What the packages add to the run: their warnings for `--json`
+/// (`package_symlinks`, `package_several_plugin_files`,
+/// `package_ambiguous_variant`, with the file) and one run log line per
+/// package (`package <n>: --zip <file> slug <slug> variant <variant>
+/// version <version> size <bytes> sha256 <hex>`).
+///
+/// # Arguments
+///
+/// * `packages` - The inspected zips, in the order given
+fn run_notes(packages: &[PluginPackage]) -> RunNotes {
+    let log = packages
+        .iter()
+        .enumerate()
+        .map(|(index, package)| {
+            format!(
+                "package {}: --zip {} slug {} variant {} version {} size {} sha256 {}",
+                index + 1,
+                file_text(package),
+                printable(package.slug()),
+                variant_text(package),
+                version_text(package),
+                package.size(),
+                package.sha256()
+            )
+        })
+        .collect();
+    let warnings = package_warnings(packages)
+        .into_iter()
+        .map(|warning| RunWarning {
+            kind: warning.kind,
+            file: Some(warning.file),
+            message: warning.message,
+        })
+        .collect();
+    RunNotes { warnings, log }
+}
+
+/// The packages in text: `Packages`, a `PLUGIN VARIANT VERSION FILE`
+/// table with one row per zip, then each package warning (`warn: <file>:
+/// …`), then a blank line. Everything read from a zip is escaped.
 ///
 /// # Arguments
 ///
 /// * `packages` - The inspected zips
 fn packages_text(packages: &[PluginPackage]) -> String {
-    let rows: Vec<Vec<String>> = packages
-        .iter()
-        .map(|package| {
+    let header = ["PLUGIN", "VARIANT", "VERSION", "FILE"].map(String::from);
+    let rows: Vec<Vec<String>> = std::iter::once(header.to_vec())
+        .chain(packages.iter().map(|package| {
             vec![
                 printable(package.slug()),
-                identity_text(package),
+                variant_text(package),
+                version_text(package),
                 file_text(package),
             ]
-        })
+        }))
         .collect();
     let mut text = format!("Packages\n{}", table("  ", &rows));
-    for (file, warning) in package_warnings(packages) {
-        text.push_str(&format!("  warn: {file}: {warning}\n"));
+    for warning in package_warnings(packages) {
+        text.push_str(&format!("  warn: {}: {}\n", warning.file, warning.message));
     }
     text.push('\n');
     text
 }
 
-/// A package's variant and version (`pro-en 5.7.7`, `1.0.0`, `variant ?
-/// 5.7.7`; `?` without a `Version` header), escaped.
+/// A package's variant: its name, `?` when its markers cannot tell, `—`
+/// for a plugin without variants (escaped).
 ///
 /// # Arguments
 ///
 /// * `package` - The inspected zip
-fn identity_text(package: &PluginPackage) -> String {
-    let version = package
+fn variant_text(package: &PluginPackage) -> String {
+    match package.variant() {
+        VariantDetection::Detected(name) => printable(name),
+        VariantDetection::Undetermined => "?".into(),
+        _ => "—".into(),
+    }
+}
+
+/// A package's `Version` header, or `?` without one (escaped).
+///
+/// # Arguments
+///
+/// * `package` - The inspected zip
+fn version_text(package: &PluginPackage) -> String {
+    package
         .headers()
         .version
         .as_deref()
-        .map_or_else(|| "?".to_string(), printable);
-    match package.variant() {
-        VariantDetection::Detected(name) => format!("{} {version}", printable(name)),
-        VariantDetection::Undetermined => format!("variant ? {version}"),
-        _ => version,
-    }
+        .map_or_else(|| "?".to_string(), printable)
 }
 
 /// The zip's path as given, escaped.
@@ -263,23 +313,49 @@ fn file_text(package: &PluginPackage) -> String {
     printable(&package.path().display().to_string())
 }
 
-/// Every package warning, as `(file, warning)` in package order (the
-/// library quotes and escapes entry names).
+/// A package warning, as shown (escaped).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ShownWarning {
+    /// Its stable kind ([`warning_kind`]).
+    kind: &'static str,
+    /// The zip's path, as given.
+    file: String,
+    /// In words (the library quotes and escapes entry names).
+    message: String,
+}
+
+/// Every package warning, in package order.
 ///
 /// # Arguments
 ///
 /// * `packages` - The inspected zips
-fn package_warnings(packages: &[PluginPackage]) -> Vec<(String, String)> {
+fn package_warnings(packages: &[PluginPackage]) -> Vec<ShownWarning> {
     packages
         .iter()
         .flat_map(|package| {
             let file = file_text(package);
-            package
-                .warnings()
-                .iter()
-                .map(move |warning| (file.clone(), printable(&warning.to_string())))
+            package.warnings().iter().map(move |warning| ShownWarning {
+                kind: warning_kind(warning),
+                file: file.clone(),
+                message: printable(&warning.to_string()),
+            })
         })
         .collect()
+}
+
+/// A package warning's `--json` kind.
+///
+/// # Arguments
+///
+/// * `warning` - The warning
+fn warning_kind(warning: &PackageWarning) -> &'static str {
+    match warning {
+        PackageWarning::Symlinks { .. } => "package_symlinks",
+        PackageWarning::SeveralPluginFiles { .. } => "package_several_plugin_files",
+        PackageWarning::AmbiguousVariant { .. } => "package_ambiguous_variant",
+        // A warning this build does not know (the library grows them).
+        _ => "package_warning",
+    }
 }
 
 #[cfg(test)]

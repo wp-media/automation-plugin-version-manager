@@ -34,6 +34,7 @@ use apvm_sites::ops::report::{ItemReport, Report, SiteError, SiteReport, StepFai
 use apvm_sites::wp::ActivationScope;
 use serde::Serialize;
 
+use super::RunWarning;
 use super::confirm::Confirmation;
 use super::record::PlanRecord;
 use super::text::{PlanParts, Users, not_plannable};
@@ -50,7 +51,8 @@ use crate::commands::wp::ownership::{self, render::OwnershipJson};
 /// * `plan` - The plan
 /// * `users` - Each planned site's WordPress user
 /// * `confirmation` - Why applying it would ask first, if it would
-/// * `warnings` - What to know about the selection of sites
+/// * `warnings` - What to know about the selection of sites, then the
+///   run's own (`install --zip`'s packages)
 /// * `log` - The run log, if one was written
 ///
 /// # Errors
@@ -61,7 +63,7 @@ pub fn plan_json(
     plan: PlanParts<'_>,
     users: &Users,
     confirmation: Option<&Confirmation>,
-    warnings: &[TargetWarning],
+    warnings: (&[TargetWarning], &[RunWarning]),
     log: Option<&Path>,
 ) -> Result<String, Failure> {
     json_document(&PlanJson {
@@ -95,7 +97,8 @@ pub fn plan_json(
 ///
 /// * `report` - What happened
 /// * `plan` - The applied plan (steps, warnings and notes)
-/// * `warnings` - What to know about the selection of sites
+/// * `warnings` - What to know about the selection of sites, then the
+///   run's own (`install --zip`'s packages)
 /// * `log` - The run log, if one was written
 ///
 /// # Errors
@@ -104,7 +107,7 @@ pub fn plan_json(
 pub fn result_json(
     report: &Report,
     plan: &PlanRecord,
-    warnings: &[TargetWarning],
+    warnings: (&[TargetWarning], &[RunWarning]),
     log: Option<&Path>,
 ) -> Result<String, Failure> {
     json_document(&ResultJson {
@@ -251,6 +254,9 @@ struct NoteJson {
     /// Its stable kind (`switch`, `missing_dependency`, …; `targets` for
     /// the selection's warnings).
     kind: &'static str,
+    /// The local file it is about (a run warning's), when it is about one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file: Option<String>,
     /// In words.
     message: String,
 }
@@ -386,19 +392,30 @@ struct FailureJson<'a> {
 fn target_warning(warning: &TargetWarning) -> NoteJson {
     NoteJson {
         kind: "targets",
+        file: None,
         message: warning.to_string(),
     }
 }
 
-/// The selection's warnings, then the batch's plan warnings.
+/// The selection's warnings, then the batch's plan warnings, then the
+/// run's own.
 ///
 /// # Arguments
 ///
-/// * `targets` - What to know about the selection of sites
+/// * `(targets, own)` - What to know about the selection of sites, and
+///   the run's own warnings
 /// * `plan` - The batch's plan warnings
-fn batch_warnings(targets: &[TargetWarning], plan: &[PlanWarning]) -> Vec<NoteJson> {
+fn batch_warnings(
+    (targets, own): (&[TargetWarning], &[RunWarning]),
+    plan: &[PlanWarning],
+) -> Vec<NoteJson> {
     let mut all: Vec<NoteJson> = targets.iter().map(target_warning).collect();
     all.extend(plan_warnings(plan));
+    all.extend(own.iter().map(|warning| NoteJson {
+        kind: warning.kind,
+        file: warning.file.clone(),
+        message: warning.message.clone(),
+    }));
     all
 }
 
@@ -417,7 +434,11 @@ fn plan_warnings(warnings: &[PlanWarning]) -> impl Iterator<Item = NoteJson> + '
 ///
 /// * `pair` - From [`words::note`] or [`words::warning`]
 fn note_json((kind, message): (&'static str, String)) -> NoteJson {
-    NoteJson { kind, message }
+    NoteJson {
+        kind,
+        file: None,
+        message,
+    }
 }
 
 /// A planned site's object.
@@ -552,10 +573,11 @@ fn site_result_json<'a>(site: &'a SiteReport, plan: &'a PlanRecord) -> SiteResul
             .map(|item| item_result_json(&site.site, item, plan))
             .collect(),
         warnings: plan_warnings(plan.site_warnings(&site.site))
-            .chain(site.warnings.iter().map(|warning| {
-                let (kind, message) = words::site_warning(warning);
-                NoteJson { kind, message }
-            }))
+            .chain(
+                site.warnings
+                    .iter()
+                    .map(|warning| note_json(words::site_warning(warning))),
+            )
             .collect(),
     }
 }
@@ -672,8 +694,11 @@ mod tests {
             kind: EntityKind::Group,
             id: "empty".into(),
         }];
-        let plan = [PlanWarning::DuplicateSource { slug: slug("a") }];
-        let kinds: Vec<(&str, String)> = batch_warnings(&targets, &plan)
+        let plan = [PlanWarning::DuplicateSource {
+            slug: slug("a"),
+            copies: 2,
+        }];
+        let kinds: Vec<(&str, String)> = batch_warnings((&targets, &[]), &plan)
             .into_iter()
             .map(|note| (note.kind, note.message))
             .collect();
@@ -687,7 +712,7 @@ mod tests {
                 ),
             ]
         );
-        assert!(batch_warnings(&[], &[]).is_empty());
+        assert!(batch_warnings((&[], &[]), &[]).is_empty());
     }
 
     #[test]
