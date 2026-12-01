@@ -462,6 +462,7 @@ async fn a_lock_is_read_and_removed_only_as_shown() {
     assert_eq!(read(&fake, &site).await.unwrap(), None);
     let shown = read(&fake, &site).await.unwrap().unwrap();
     assert_eq!(shown.by.as_deref(), Some("other@host"));
+    assert!(shown.mine, "uid 33 is the identity's");
     // Removed by the shown holder's token; a holder without one sends ''.
     assert_eq!(
         remove(&fake, &site, shown.token()).await.unwrap(),
@@ -491,7 +492,7 @@ async fn a_lock_is_read_and_removed_only_as_shown() {
     ));
     assert!(matches!(
         remove(&fake, &site, None).await.unwrap(),
-        Removal::NotOurs(holder) if holder.owner == 1001
+        Removal::NotOurs(holder) if holder.owner == 1001 && !holder.mine
     ));
     let error = remove(&fake, &site, None).await.unwrap_err();
     assert_eq!(error.code(), Code::SiteLocked);

@@ -145,13 +145,9 @@ impl<'a, 't> Ownership<'a, 't> {
         let probe = self.session.probe();
         let expected = Expected::of(&probe.identity.reference);
         let facts = LadderFacts::of(probe);
-        let mut report = OwnershipReport {
-            entry: request.entry.path().to_string(),
-            expected,
-            findings: Findings::default(),
-            repairs: Vec::new(),
-            commands: Vec::new(),
-        };
+        let mut report = OwnershipReport::new(request.entry.path(), expected);
+        report.repair_allowed = request.allowed.repair;
+        report.mirror_root = request.allowed.root_asked;
         let mut ran = Vec::new();
         let mut recheck = true;
         loop {

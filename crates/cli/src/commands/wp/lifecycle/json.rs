@@ -15,7 +15,8 @@
 //!          items: [{plugin, outcome, code, message,
 //!          steps_done: [{step, action, plugin, command}],
 //!          failure: {step, action, plugin, command, exit_code, stderr, observed}|null,
-//!          switched_off, notes: [{kind, message}], warnings: [{kind, message}]}],
+//!          switched_off, notes: [{kind, message}], warnings: [{kind, message}],
+//!          ownership?: {…}}],
 //!          warnings: [{kind, message}]}], warnings: [{kind, message}], log}
 //! aborted: {schema, operation, dry_run: false, aborted: true, ok: true}
 //! ```
@@ -39,6 +40,7 @@ use super::text::{PlanParts, Users, not_plannable};
 use super::words;
 use crate::commands::inventory::{Failure, json_document};
 use crate::commands::remote::check::WpUserSummary;
+use crate::commands::wp::ownership::{self, render::OwnershipJson};
 
 /// A dry run's plan.
 ///
@@ -336,6 +338,10 @@ struct ItemResultJson<'a> {
     notes: Vec<NoteJson>,
     /// What else to know about how it went.
     warnings: Vec<NoteJson>,
+    /// Its last ownership check: findings, repairs, an administrator's
+    /// commands ([`ownership::render::json`]); left out without one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ownership: Option<OwnershipJson<'a>>,
 }
 
 /// A verified step.
@@ -612,6 +618,7 @@ fn item_result_json<'a>(
             .iter()
             .map(|w| note_json(words::item_warning(w)))
             .collect(),
+        ownership: item.ownership.as_ref().map(ownership::render::json),
     }
 }
 
