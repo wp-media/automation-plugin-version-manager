@@ -7,7 +7,7 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 import { crc32 } from 'node:zlib';
 import { removeBestEffort } from './cleanup.js';
 import { CLEAN_EXIT, exitOf, PROCESS_PRELUDE, runStrictNode, stopAll } from './processes.js';
-import { FAKES, Lab, missingTool, recorder, rejection, settle } from './sites-lab.js';
+import { FAKES, LAB_CALL_WORST_MS, Lab, missingTool, recorder, rejection, settle } from './sites-lab.js';
 
 // SiteManager.install() (plan §11, P8.4), hermetically: each test gets its
 // own site (fake-wp's `plugins` state, folders on disk) and its own lock and
@@ -15,14 +15,36 @@ import { FAKES, Lab, missingTool, recorder, rejection, settle } from './sites-la
 // go through the real staging scripts (the lab has no checksum tool, so they
 // are checked by size, with a warning). The lab: ./sites-lab.ts.
 
-/** Each run probes, reads, locks and stages over fake-ssh (seconds each). */
-const INSTALL_TEST_TIMEOUT_MS = 120_000;
+/**
+ * One install() call: probe, read, lock, upload and verify the zips, install,
+ * own, activate, boot check and release; a dry run stops after the read. As
+ * a lifecycle call (sites-lifecycle.test.ts's `APPLY_CALL_WORST_MS`) plus
+ * the staging steps: three lab calls' worth. Measured under load: two to five
+ * calls per test took 75–90 s in all, under 45 s per call.
+ */
+const INSTALL_CALL_WORST_MS = 3 * LAB_CALL_WORST_MS;
 
-/** How long the throwing-onEvent child may run: two installs over fake-ssh (probe, lock, stage, install each). */
-const ON_EVENT_CHILD_TIMEOUT_MS = 60_000;
+/**
+ * The timeout of a test making `calls` install() calls (dry runs counted).
+ *
+ * @param calls - How many install() calls the test awaits.
+ * @returns The test's timeout in milliseconds.
+ */
+function installTest(calls: number): number {
+  return calls * INSTALL_CALL_WORST_MS;
+}
+
+/** Margin for a child's Node start and exit: a test that blocks on a child (spawnSync) times out after it. */
+const CHILD_MARGIN_MS = 10_000;
+
+/** How long the throwing-onEvent child may run: two installs. */
+const ON_EVENT_CHILD_TIMEOUT_MS = 2 * INSTALL_CALL_WORST_MS;
 
 /** How long the process.exit() child may run (it waits up to 45 s for the install to start). */
 const STALL_CHILD_TIMEOUT_MS = 60_000;
+
+/** `stopAll` on the stalled child's two processes: up to 5 s each (`stopsSoon`). */
+const STOP_ALL_WORST_MS = 2 * 5_000;
 
 /** The plan a dry run resolves with. */
 function asPlan(report: JsPlanReport | JsReport): JsPlanReport {
@@ -191,7 +213,7 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
     expect(events[0].type).toBe('run_started');
     expect(events.at(-1)?.type).toBe('run_finished');
     expect(events).toContainEqual(expect.objectContaining({ type: 'site_finished', site: 'shop', ok: true }));
-  }, INSTALL_TEST_TIMEOUT_MS);
+  }, installTest(2));
 
   it('ifInstalled: fail blocks, skip skips, replace keeps it active, reinstall removes then restores it', async () => {
     const { name, tmp, manager } = await fresh('alpha active\n');
@@ -232,7 +254,7 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
     expect(sent[2]).toMatch(/\/package-1\.zip$/);
     expect(lab.wpPlugins(name)).toBe('alpha active\n');
     expect(readdirSync(tmp)).toStrictEqual([]);
-  }, INSTALL_TEST_TIMEOUT_MS);
+  }, installTest(5));
 
   it('DISALLOW_FILE_MODS blocks an install (file_mods_disallowed) unless allowFileMods', async () => {
     const { name, tmp, manager } = await fresh('', { disallow_file_mods: true });
@@ -248,7 +270,7 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
     expect(allowed.ok).toBe(true);
     expect(allowed.sites[0].items[0]).toMatchObject({ outcome: 'done' });
     expect(lab.wpPlugins(name)).toBe('beta inactive\n');
-  }, INSTALL_TEST_TIMEOUT_MS);
+  }, installTest(2));
 
   it('a package warning reaches the report with its file; the same zip twice is installed once', async () => {
     const { manager } = await fresh('');
@@ -262,7 +284,7 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
       ['package_several_plugin_files', several],
     ]);
     expect(plan.sites[0].items.map((i) => i.plugin)).toStrictEqual(['gamma']);
-  }, INSTALL_TEST_TIMEOUT_MS);
+  }, installTest(1));
 
   /** `zips/<name>`: BackWPup Pro (pro-en: its license marker) at version 1.0; its path. */
   async function proZip(name = 'backwpup-pro.zip'): Promise<string> {
@@ -319,7 +341,7 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
     expect(item.stepsDone.map((s) => s.action)).toStrictEqual(['install', 'activate', 'boot_check']);
     expect(item.notes.map((n) => n.kind)).toStrictEqual(['sibling_stays_active']);
     expect(lab.wpPlugins(other.name)).toBe('backwpup active\nbackwpup-pro active\n');
-  }, INSTALL_TEST_TIMEOUT_MS);
+  }, installTest(3));
 
   it('healthCheck: false activates without the boot check, which would fail here', async () => {
     const { name, manager } = await fresh('');
@@ -339,7 +361,7 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
     expect(lab.wpPlugins(name)).toBe('alpha active\nbeta active\n');
     // Only the default's boot check ran (`option get siteurl`).
     expect(lab.wpCalls(name).filter((c) => c.startsWith('option get siteurl'))).toHaveLength(1);
-  }, INSTALL_TEST_TIMEOUT_MS);
+  }, installTest(3));
 
   it('a throwing or rejecting onEvent neither breaks an install nor leaves an exception pending', async () => {
     const { name, inventory } = await fresh('');
@@ -375,7 +397,7 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
       escaped: [],
     });
     expect(lab.wpPlugins(name)).toBe('gamma active\ndelta inactive\n');
-  }, INSTALL_TEST_TIMEOUT_MS);
+  }, ON_EVENT_CHILD_TIMEOUT_MS + CHILD_MARGIN_MS);
 
   it('a relative zip path is resolved against process.cwd() at the call, and reported absolute', async () => {
     const { manager } = await fresh('');
@@ -388,7 +410,7 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
     expect(file).toBe(join(process.cwd(), '/') + given);
     expect(resolve(file)).toBe(zip);
     expect(plan.sites[0].items.map((i) => [i.plugin, i.disposition])).toStrictEqual([['epsilon', 'act']]);
-  }, INSTALL_TEST_TIMEOUT_MS);
+  }, installTest(1));
 
   it('rejects an invalid zip (PackageInvalid) and bad input (InvalidArg) before reaching any site or writing a log', async () => {
     // Every ssh call this server gets is logged: there must be none.
@@ -495,5 +517,5 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
     expect(existsSync(join(lock, 'holder'))).toBe(true);
     expect(readdirSync(tmp).filter((entry) => entry.startsWith('apvm.'))).toHaveLength(1);
     expect(lab.wpPlugins(name)).toBe('');
-  }, INSTALL_TEST_TIMEOUT_MS);
+  }, STALL_CHILD_TIMEOUT_MS + CHILD_MARGIN_MS + STOP_ALL_WORST_MS);
 });
