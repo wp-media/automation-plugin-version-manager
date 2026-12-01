@@ -15,10 +15,10 @@
 //!   → ConfirmedReasons::added non-empty? → confirm again → SiteManager::apply
 //! ```
 //!
-//! When no site of the plan runs a step (all skipped or blocked, none
-//! reached), it skips the build and the confirmations: the report is
-//! [`Report::of_plan`], with the events of a run over no site, as
-//! [`Apvm::install_build`] does.
+//! When no site of the plan runs a step ([`runs_steps`]: all skipped or
+//! blocked, none reached), it skips the build and the confirmations: the
+//! report is [`unapplied`] ([`Report::of_plan`], with the events of a run
+//! over no site), as [`Apvm::install_build`] does.
 //!
 //! Sites logic (planning, binding, applying) stays in `apvm-sites`; this
 //! module only turns builder declarations and build artifacts into its
@@ -915,12 +915,13 @@ fn private_dir() -> Result<TempDir> {
 }
 
 /// Whether any site of `plan` runs a step (otherwise an apply only reports
-/// the plan: [`Report::of_plan`]).
+/// the plan: [`Report::of_plan`], see [`unapplied`]). A front end running
+/// the steps itself skips the build and the confirmations when not.
 ///
 /// # Arguments
 ///
 /// * `plan` - The plan
-fn runs_steps<S>(plan: &BatchPlan<S>) -> bool {
+pub fn runs_steps<S>(plan: &BatchPlan<S>) -> bool {
     plan.sites().iter().any(|site| !site.steps.is_empty())
 }
 
@@ -932,7 +933,7 @@ fn runs_steps<S>(plan: &BatchPlan<S>) -> bool {
 ///
 /// * `plan` - The plan (see [`runs_steps`])
 /// * `reporter` - Receives the events
-fn unapplied<S>(plan: &BatchPlan<S>, reporter: &dyn SiteReporter) -> Report {
+pub fn unapplied<S>(plan: &BatchPlan<S>, reporter: &dyn SiteReporter) -> Report {
     reporter.report(&SiteEvent::RunStarted { sites: Vec::new() });
     reporter.report(&SiteEvent::RunFinished { done: 0, failed: 0 });
     Report::of_plan(plan)

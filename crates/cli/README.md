@@ -29,6 +29,10 @@ The `build` command is the primary command. It accepts a plugin name, a git refe
 apvm build <PLUGIN> <GIT_REF> [OUTPUT] [OPTIONS]
 ```
 
+`<PLUGIN> <GIT_REF>`, `--ver`, `--variants` and `--no-cache` are the
+source arguments `apvm wp install` shares to install a build on sites
+(there `--variants` has no default).
+
 ### Arguments
 
 | Argument    | Required | Default | Description                              |
@@ -486,6 +490,7 @@ apvm wp reset -s shop backwpup --activate -y      # data only, then active again
 apvm wp delete -s shop --all --exclude akismet --dry-run
 apvm wp install -g qa --zip child.zip --zip parent.zip --activate   # parent activated first
 apvm wp install -s shop --zip backwpup-pro.zip --force -y           # replace files, data kept
+apvm wp install -g qa backwpup 123 --variants pro-en --activate     # build PR 123 once confirmed
 apvm wp ownership -s ftpsite backwpup-pro --fix   # chgrp/chmod as the site's identity
 apvm wp status -g qa backwpup-pro --ownership     # assert ownership (exit 1 if not)
 apvm wp run -s shop -- option get siteurl         # WP-CLI's raw output and exit code
@@ -498,7 +503,7 @@ apvm wp run -g qa -y -- cache flush               # may write: asks, or -y
 | `status` | targets; exactly one of `<SLUG>…`, `--project <NAME>`, `--all [--exclude <SLUG>,…]`; `--expect installed\|absent\|active\|active-network\|inactive`, `--version <VERSION>`, `--variant <VARIANT>`, `--ownership`, `--json`, `-j`/`--jobs <N>` |
 | `is-installed <SLUG>…` | targets; `--quiet` (prints nothing) or `--json` |
 | `is-active <SLUG>…` | targets; `--network` (network-active only), `--quiet` or `--json` |
-| `install` | targets; `--zip <FILE>` (repeatable, at least one); `--if-installed fail\|skip\|replace\|reinstall` or `--force` (= `replace`); `--activate [--network] [--keep-siblings]`, `--no-health-check`, `--allow-file-mods`; RUN |
+| `install` | targets; SOURCES, at least one: `<PLUGIN> <GIT_REF>` (as `build`) with `--variants <V>,…` (required for a plugin with several), `-v`/`--ver <VERSION>`, `--no-cache`, and/or `--zip <FILE>` (repeatable); `--if-installed fail\|skip\|replace\|reinstall` or `--force` (= `replace`); `--activate [--network] [--keep-siblings]`, `--no-health-check`, `--allow-file-mods`; RUN |
 | `activate` | targets; PLUGINS (as `status`); `--network`, `--keep-siblings`, `--no-health-check`; RUN: `--dry-run`, `-y`/`--yes`, `--json`, `-j`/`--jobs <N>`, `--lock-wait <SECS>` (default 60, 0–86400) |
 | `deactivate` | targets; PLUGINS; `--no-load`; RUN |
 | `uninstall` | targets; PLUGINS; `--allow-file-mods`; RUN |
@@ -608,8 +613,23 @@ pro-en 5.7.7`) and names versions (`install 1.2.0`, results `installed
 PHP`/`Requires at least` the site does not meet is `blocked`
 (`requirements_unmet`); `DISALLOW_FILE_MODS` blocks unless
 `--allow-file-mods`. A plan that gains a confirmation reason once bound
-asks again. Full reference:
-[`references/sites.md`](../../.claude/skills/apvm-cli/references/sites.md#apvm-wp-install---zip--install-plugin-zips).
+asks again.
+
+`install <PLUGIN> <GIT_REF>` installs an apvm build (alone or with
+zips): the variant rules are checked before any site (`--variants`
+required for BackWPup; `pro-de,pro-en` is `variant_conflict`), the output
+starts with `Source  backwpup pro-en · 123 (built once confirmed; cache
+used when possible)`, and the plan installs the slugs the builder
+declares. The build (cache-aware, shown like `apvm build`: header,
+spinner or `--verbose` output, `Reference:`, `Build complete` summary
+with `Source:`; on stderr with `--json`) runs only after the
+confirmation and only when a site runs a step, never with `--dry-run`;
+its zips live in a private temp dir until the apply ends. A failed build
+changes nothing (`build_failed`). If binding the built packages adds a
+confirmation reason (`network_restore`), it asks again
+(`confirmation_required` without a terminal, unless `-y`). Full
+reference:
+[`references/sites.md`](../../.claude/skills/apvm-cli/references/sites.md#apvm-wp-install--install-plugin-zips-and-apvm-builds).
 
 `ownership` runs the same flow (nothing asks): every entry of the
 plugin's folder must have the plugins directory's owner and group, with

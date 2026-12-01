@@ -1,11 +1,19 @@
-//! `apvm wp install --zip`: install plugin zips on many sites (plan §5.3,
-//! §6.6, §6.7, §6.9, §6.10, P8.3).
+//! `apvm wp install`: install plugin zips and apvm builds on many sites
+//! (plan §5.3, §6.6, §6.7, §6.9, §6.10, P8.3, P8.6).
 //!
 //! ```text
-//! apvm wp install TARGETS --zip <FILE>… [--if-installed fail|skip|replace|reinstall | --force]
+//! apvm wp install TARGETS SOURCES [--if-installed fail|skip|replace|reinstall | --force]
 //!                 [--activate [--network] [--keep-siblings]] [--no-health-check]
 //!                 [--allow-file-mods] RUN
+//! SOURCES (at least one): [<PLUGIN> <GIT_REF> [--variants <V>[,<V>]] [-v|--ver <VERSION>] [--no-cache]]
+//!                         [--zip <FILE>]…
 //! ```
+//!
+//! A build (`<PLUGIN> <GIT_REF>`, the source arguments of `apvm build`)
+//! is declared first (the variant rules, plan §6.9: a plugin with several
+//! variants needs `--variants`), shown as `Source  …`, planned with the
+//! slugs its builder declares, and built only once the plan is confirmed
+//! and some site runs a step ([`build`]: never with `--dry-run`).
 //!
 //! Each zip is inspected locally first (plan §6.10: one plugin folder, its
 //! headers, its variant; a refused zip stops the command, nothing
@@ -27,18 +35,26 @@
 
 use std::path::{Path, PathBuf};
 
+use apvm_core::Apvm;
 use apvm_sites::ops::model::{Activation, IfInstalled, OperationRequest, PackageSource};
 use apvm_sites::ops::staging;
 use apvm_sites::{PackageWarning, PluginHints, PluginPackage, VariantDetection, printable};
 use clap::{Args, ValueEnum};
 
+use self::build::{ApvmPackager, BuildContext, BuildEngine};
 use super::args::{FileModArgs, RunArgs, TargetArgs};
 use super::lifecycle::{self, Job, RunNotes, RunWarning};
 use super::list::Context;
+use crate::commands::build::SourceArgs;
 use crate::commands::inventory::{Console, Failure, FlagMap, Terminal, table};
+
+pub mod build;
 
 /// Where the library places refused package sources (`sources[i]`), as
 /// `wp install`'s flags ([`name_flags`](crate::commands::inventory::name_flags)).
+/// The zips come first, so `sources[i]` is the `i`-th `--zip`; a build's
+/// sources follow, declared by its builder (the planner never refuses
+/// them by location).
 pub const INSTALL_FLAGS: &FlagMap = &[("sources", "--zip")];
 
 /// `--if-installed`: what happens where the plugin is already installed.
@@ -69,13 +85,27 @@ impl From<Policy> for IfInstalled {
 
 /// Arguments for `apvm wp install`.
 #[derive(Args, Debug)]
+// The build's arguments are optional here (clap still requires a flattened
+// `Option`'s required arguments): <PLUGIN> needs <GIT_REF>, and the build's
+// options need <PLUGIN>.
+#[command(
+    mut_arg("plugin", |arg| arg.required(false).requires("git_ref")),
+    mut_arg("git_ref", |arg| arg.required(false).requires("plugin")),
+    mut_arg("pkg_version", |arg| arg.requires("plugin")),
+    mut_arg("variants", |arg| arg.requires("plugin").help(VARIANTS_HELP).long_help(None)),
+    mut_arg("no_cache", |arg| arg.requires("plugin")),
+)]
 pub struct InstallArgs {
     /// The sites
     #[command(flatten)]
     targets: TargetArgs,
+    /// An apvm build to install: `<PLUGIN> <GIT_REF>` (as `apvm build`),
+    /// built once the plan is confirmed
+    #[command(flatten)]
+    build: Option<SourceArgs>,
     /// A plugin zip to install (repeatable); inspected locally before any
     /// site is reached
-    #[arg(long = "zip", value_name = "FILE", required = true)]
+    #[arg(long = "zip", value_name = "FILE", required_unless_present = "plugin")]
     zips: Vec<PathBuf>,
     /// Where the plugin is already installed: fail (default), skip,
     /// replace (files; data and active state kept) or reinstall (data and
@@ -109,29 +139,119 @@ pub struct InstallArgs {
     run: RunArgs,
 }
 
+/// `--variants`' help in `wp install` (`apvm build`'s defaults to the
+/// builder's variants; an install never chooses silently, plan §6.9).
+const VARIANTS_HELP: &str = "With <PLUGIN>: comma-separated variants to install, required for a \
+     plugin with several (e.g. --variants free,pro-en)";
+
 impl InstallArgs {
-    /// Run `apvm wp install` on the real terminal: inspect the zips, list
-    /// them (text only), then plan, confirm and apply.
+    /// Whether the command installs an apvm build (`<PLUGIN> <GIT_REF>`),
+    /// so it needs an apvm instance ([`BuildContext`]).
+    pub fn builds(&self) -> bool {
+        self.build.is_some()
+    }
+
+    /// Run `apvm wp install` on the real terminal: inspect the zips and
+    /// declare the build, list them (text only), then plan, confirm, build
+    /// (only when some site runs a step) and apply.
     ///
     /// # Arguments
     ///
     /// * `context` - The inventory, log directory and hints
     /// * `control_dir` - Where shared SSH connections' sockets go
+    /// * `build` - The apvm instance and `--verbose`, when [`Self::builds`]
     ///
     /// # Errors
     ///
-    /// A refused zip (`package_invalid`, exit 1, nothing reached), or the
-    /// run's [`Failure`].
-    pub async fn execute(&self, context: &Context<'_>, control_dir: &Path) -> Result<(), Failure> {
-        let job = match inspect_all(&self.zips, context.hints).await {
-            Ok(packages) => {
-                show_packages(&packages, self.run.json, &mut Terminal::new().console());
-                let notes = run_notes(&packages);
-                Ok((self.job(packages), notes))
+    /// A refused zip (`package_invalid`) or build declaration (the variant
+    /// rules), exit 1, nothing reached; a failed build (`build_failed`,
+    /// nothing changed); or the run's [`Failure`].
+    pub async fn execute(
+        &self,
+        context: &Context<'_>,
+        control_dir: &Path,
+        build: Option<BuildContext>,
+    ) -> Result<(), Failure> {
+        let json = self.run.json;
+        let verbose = build.as_ref().is_some_and(|build| build.verbose);
+        let (apvm, job) = match self.apvm(build) {
+            Ok(apvm) => {
+                let job = self.prepare(context, apvm.as_ref()).await;
+                (apvm, job)
             }
-            Err(failure) => Err(failure),
+            Err(failure) => (None, Err(failure)),
         };
-        lifecycle::execute_or_refuse_with(job, self.run.json, context, control_dir).await
+        let packager = (self.build.as_ref().zip(apvm.as_ref()))
+            .map(|(source, apvm)| ApvmPackager::new(apvm, source, verbose, json));
+        let job = job.map(|(job, notes)| {
+            let wrap = move |sites| BuildEngine::new(sites, packager);
+            (job, notes, wrap)
+        });
+        lifecycle::execute_or_refuse_with(job, json, context, control_dir).await
+    }
+
+    /// The apvm instance a build needs (`None` without one).
+    ///
+    /// # Arguments
+    ///
+    /// * `build` - What the caller made for [`Self::builds`]
+    ///
+    /// # Errors
+    ///
+    /// Why the instance could not be made (the config file, …); an
+    /// internal error when a build has no context (not expected).
+    fn apvm(&self, build: Option<BuildContext>) -> Result<Option<Apvm>, Failure> {
+        if self.build.is_none() {
+            return Ok(None);
+        }
+        let Some(build) = build else {
+            return Err(Failure::Sites(apvm_sites::Error::Internal {
+                context: "installing a build",
+                reason: "no apvm instance was given".into(),
+            }));
+        };
+        Ok(Some(build.apvm?))
+    }
+
+    /// Inspect the zips and declare the build (both refused before any
+    /// site is reached), show them (text only; `--ver` that the builder
+    /// ignores warns), and make the job and its run notes.
+    ///
+    /// # Arguments
+    ///
+    /// * `context` - The plugin hints
+    /// * `apvm` - The instance, with a build
+    ///
+    /// # Errors
+    ///
+    /// The first refused zip; the build's declaration refused.
+    async fn prepare(
+        &self,
+        context: &Context<'_>,
+        apvm: Option<&Apvm>,
+    ) -> Result<(Job<'static>, RunNotes), Failure> {
+        let packages = inspect_all(&self.zips, context.hints).await?;
+        let build = match (&self.build, apvm) {
+            (Some(source), Some(apvm)) => Some((source, build::declared(apvm, source)?, apvm)),
+            _ => None,
+        };
+        let mut terminal = Terminal::new();
+        let console = &mut terminal.console();
+        if !packages.is_empty() {
+            show_packages(&packages, self.run.json, console);
+        }
+        let mut notes = run_notes(&packages);
+        let mut builds = Vec::new();
+        if let Some((source, declared, apvm)) = build {
+            warn_ignored_version(apvm, source, console);
+            let request = build::build_request(source);
+            if !self.run.json {
+                console.print(&build::source_text(&request));
+            }
+            notes.log.push(build::log_line(&request));
+            builds = declared;
+        }
+        Ok((self.job(packages, builds), notes))
     }
 
     /// The `--if-installed` policy (`--force` is `replace`; default
@@ -152,15 +272,18 @@ impl InstallArgs {
         })
     }
 
-    /// The job these arguments make with the inspected `packages`.
+    /// The job these arguments make with the inspected `packages` and the
+    /// build's declared sources (after the zips, see [`INSTALL_FLAGS`]).
     ///
     /// # Arguments
     ///
     /// * `packages` - The zips, inspected, in the order given
-    fn job(&self, packages: Vec<PluginPackage>) -> Job<'static> {
+    /// * `builds` - The build's sources ([`build::declared`]), if any
+    fn job(&self, packages: Vec<PluginPackage>, builds: Vec<PackageSource>) -> Job<'static> {
+        let zips = packages.into_iter().map(PackageSource::zip);
         Job {
             request: OperationRequest::Install {
-                sources: packages.into_iter().map(PackageSource::zip).collect(),
+                sources: zips.chain(builds).collect(),
                 policy: self.policy(),
                 activate: self.activation(),
                 health_check: !self.no_health_check,
@@ -170,6 +293,26 @@ impl InstallArgs {
             run: self.run,
             flags: INSTALL_FLAGS,
         }
+    }
+}
+
+/// Warn, as `apvm build` does, when `--ver` is given for a plugin whose
+/// builder takes its version from the source only.
+///
+/// # Arguments
+///
+/// * `apvm` - The instance (its registry)
+/// * `source` - The build arguments
+/// * `console` - Where the warning goes
+fn warn_ignored_version(apvm: &Apvm, source: &SourceArgs, console: &mut Console<'_>) {
+    let Ok(project) = apvm.registry.get(&source.plugin) else {
+        return;
+    };
+    if source.version_ignored(project.builder.as_ref()) {
+        console.warn(&format!(
+            "--ver ignored for '{}' (version is embedded in source)",
+            printable(&source.plugin)
+        ));
     }
 }
 

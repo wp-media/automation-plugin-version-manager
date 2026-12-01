@@ -7,7 +7,7 @@
 //! - [`list`]: `apvm wp list`, read-only.
 //! - [`status`]: `apvm wp status`, `is-installed`, `is-active`, read-only
 //!   assertions (exit 0 met, 1 not met, 2 refused, 3 undetermined).
-//! - [`install`]: `apvm wp install --zip`, plugin zips.
+//! - [`install`]: `apvm wp install`, plugin zips and apvm builds.
 //! - [`activate`], [`deactivate`]: `apvm wp activate | deactivate`.
 //! - [`uninstall`], [`reset`], [`delete`]: `apvm wp uninstall | reset |
 //!   delete`, two-phase removals.
@@ -41,6 +41,7 @@ use std::path::Path;
 use clap::{Args, Subcommand};
 
 use super::inventory::Failure;
+pub use install::build::BuildContext;
 pub use list::Context;
 
 /// Arguments for `apvm wp`.
@@ -68,9 +69,10 @@ enum WpAction {
     /// Whether plugins are active (exit 0 yes, 1 no, 2 refused, 3 cannot
     /// tell)
     IsActive(status::IsActiveArgs),
-    /// Install plugin zips, each uploaded, verified and owned like the
-    /// plugins directory (--activate to activate them; asks before
-    /// replacing, reinstalling or switching)
+    /// Install plugin zips and apvm builds (PLUGIN GIT_REF, built once
+    /// confirmed), each uploaded, verified and owned like the plugins
+    /// directory (--activate to activate them; asks before replacing,
+    /// reinstalling or switching)
     Install(install::InstallArgs),
     /// Activate plugins, each verified, then check that WordPress boots (an
     /// active sibling is switched off first unless --keep-siblings)
@@ -117,6 +119,12 @@ impl WpArgs {
         }
     }
 
+    /// Whether the command installs an apvm build, so it needs an apvm
+    /// instance (`wp install <PLUGIN> <GIT_REF>`).
+    pub fn builds(&self) -> bool {
+        matches!(&self.action, WpAction::Install(args) if args.builds())
+    }
+
     /// Run the command on the real terminal.
     ///
     /// # Arguments
@@ -124,17 +132,23 @@ impl WpArgs {
     /// * `context` - The inventory, log directory and plugin hints
     /// * `control_dir` - Where shared SSH connections' sockets go
     ///   (`~/.apvm/ssh-mux`)
+    /// * `build` - The apvm instance and `--verbose` when [`Self::builds`]
     ///
     /// # Errors
     ///
     /// The command's [`Failure`].
-    pub async fn execute(&self, context: &Context<'_>, control_dir: &Path) -> Result<(), Failure> {
+    pub async fn execute(
+        &self,
+        context: &Context<'_>,
+        control_dir: &Path,
+        build: Option<BuildContext>,
+    ) -> Result<(), Failure> {
         match &self.action {
             WpAction::List(args) => args.execute(context, control_dir).await,
             WpAction::Status(args) => args.execute(context, control_dir).await,
             WpAction::IsInstalled(args) => args.execute(context, control_dir).await,
             WpAction::IsActive(args) => args.execute(context, control_dir).await,
-            WpAction::Install(args) => args.execute(context, control_dir).await,
+            WpAction::Install(args) => args.execute(context, control_dir, build).await,
             WpAction::Activate(args) => args.execute(context, control_dir).await,
             WpAction::Deactivate(args) => args.execute(context, control_dir).await,
             WpAction::Uninstall(args) => args.execute(context, control_dir).await,

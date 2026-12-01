@@ -72,6 +72,11 @@ pub enum Failure {
     },
     /// Arguments that contradict each other (`--user` with `--unset user`).
     Usage(String),
+    /// apvm itself refused or failed (`wp install <PLUGIN> <GIT_REF>`: the
+    /// variant rules, a build that failed or does not match its builder's
+    /// declaration, the config file); a sites refusal it carries becomes
+    /// [`Failure::Sites`] ([`From`]). Its code: [`core_code`].
+    Core(apvm_core::Error),
     /// A change needs confirmation, but stdin is not a terminal.
     ConfirmationRequired(String),
     /// The confirmation prompt could not be shown or answered.
@@ -149,6 +154,7 @@ impl Failure {
             Self::Passthrough(_) => Code::WpCommandFailed.as_str(),
             Self::Sites(error) | Self::Remedied { error, .. } => error.code().as_str(),
             Self::Usage(_) => Code::InvalidInput.as_str(),
+            Self::Core(error) => core_code(error),
             Self::ConfirmationRequired(_) | Self::Prompt(_) => CONFIRMATION_REQUIRED,
             Self::Changed(_) => Code::InventoryChanged.as_str(),
             Self::Json(_) => INTERNAL_ERROR,
@@ -242,6 +248,7 @@ impl std::fmt::Display for Failure {
         match self {
             Self::Refused(inner) | Self::NotRun(inner) => write!(f, "{inner}"),
             Self::Passthrough(exit) => write!(f, "the WP-CLI command exited with status {exit}"),
+            Self::Core(error) => write!(f, "{error}"),
             Self::Sites(error) => f.write_str(&render(error)),
             Self::Remedied { error, remedy } => write!(f, "{}\n  {remedy}", render(error)),
             Self::Usage(message)
@@ -308,6 +315,47 @@ impl From<Error> for Failure {
         Self::Sites(error)
     }
 }
+
+impl From<apvm_core::Error> for Failure {
+    /// An apvm error: the sites refusal it carries as [`Failure::Sites`]
+    /// (its code and problems kept), anything else as [`Failure::Core`].
+    fn from(error: apvm_core::Error) -> Self {
+        match error {
+            apvm_core::Error::Sites(error) => Self::Sites(error),
+            other => Self::Core(other),
+        }
+    }
+}
+
+/// An apvm error's stable code (plan §4.5): the deploy refusal's own
+/// (`invalid_input`, `variant_conflict`, `package_invalid`,
+/// `confirmation_required`); `invalid_input` for what the user can fix in
+/// the arguments or the config (an unknown project, repository or
+/// release, a private repository without a token, a release without the
+/// assets); `build_failed` for every other failure of the build (git,
+/// GitHub, the build's own commands, the cache, I/O).
+///
+/// # Arguments
+///
+/// * `error` - The error
+pub fn core_code(error: &apvm_core::Error) -> &'static str {
+    use apvm_core::Error as E;
+    match error {
+        E::Deploy(error) => error.code(),
+        E::Sites(error) => error.code().as_str(),
+        E::ProjectNotFound(_)
+        | E::RepositoryNotFound(_)
+        | E::PrivateRepoNoToken { .. }
+        | E::Config(_)
+        | E::ReleaseNotFound { .. }
+        | E::NoMatchingReleaseAssets { .. }
+        | E::ReleasesNotAvailable { .. } => Code::InvalidInput.as_str(),
+        _ => BUILD_FAILED,
+    }
+}
+
+/// The code of a build that failed (plan §4.5, P8.6).
+pub const BUILD_FAILED: &str = "build_failed";
 
 /// `--json` body of a failure.
 #[derive(Serialize)]

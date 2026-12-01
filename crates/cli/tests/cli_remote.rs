@@ -2483,6 +2483,94 @@ fn wp_install_honors_disallow_file_mods_and_refuses_bad_input_before_connecting(
 }
 
 #[test]
+fn wp_install_of_a_build_plans_its_declared_slug_and_builds_only_when_a_site_runs_a_step() {
+    let Some(lab) = Lab::new() else { return };
+    lab.lifecycle_site("imagify active\n");
+    // The variant rules refuse before any site is reached (exit 1).
+    let refusals: [(&[&str], &str); 3] = [
+        (
+            &["wp", "install", "-s", "lab", "backwpup", "1"],
+            "invalid_input",
+        ),
+        (
+            &[
+                "wp",
+                "install",
+                "-s",
+                "lab",
+                "backwpup",
+                "1",
+                "--variants",
+                "pro-de,pro-en",
+            ],
+            "variant_conflict",
+        ),
+        (
+            &["wp", "install", "-s", "lab", "nope", "1"],
+            "invalid_input",
+        ),
+    ];
+    for (args, code) in refusals {
+        let out = lab.run(args);
+        assert_exit(&out, 1);
+        let json_args: Vec<&str> = args.iter().copied().chain(["--json"]).collect();
+        let out = lab.run(&json_args);
+        assert_exit(&out, 1);
+        assert_eq!(json(&out)["error"]["code"], code, "{args:?}");
+    }
+    let out = lab.run(&["wp", "install", "-s", "lab", "backwpup", "1"]);
+    assert!(
+        stderr(&out).contains("free, pro-de, pro-en"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(lab.run_logs().is_empty(), "nothing ran, nothing logged");
+    assert_eq!(lab.wp_calls(), Vec::<String>::new(), "no site was reached");
+    // A dry run shows the build and the plan of the declared slug, and
+    // builds nothing.
+    let args = [
+        "wp", "install", "-s", "lab", "imagify", "develop", "--force",
+    ];
+    let dry: Vec<&str> = args.iter().copied().chain(["--dry-run"]).collect();
+    let out = lab.run(&dry);
+    assert_exit(&out, 0);
+    let text = stdout(&out);
+    assert!(
+        text.starts_with(
+            "Source  imagify · develop (built once confirmed; cache used when possible)\n\n"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("imagify"), "{text}");
+    assert!(text.contains("Dry run: nothing changed"), "{text}");
+    assert!(!text.contains("Building"), "{text}");
+    // No site runs a step (`skip` where installed): reported as planned,
+    // nothing built (no network needed), exit 0.
+    let skip: Vec<&str> = ["wp", "install", "-s", "lab", "imagify", "develop"]
+        .into_iter()
+        .chain(["--if-installed", "skip"])
+        .collect();
+    let out = lab.run(&skip);
+    assert_exit(&out, 0);
+    let text = stdout(&out);
+    assert!(text.contains("skipped"), "{text}");
+    let all = format!("{text}{}", stderr(&out));
+    assert!(
+        !all.contains("Building") && !all.contains("Build complete"),
+        "{all}"
+    );
+    assert_eq!(lab.wp_changes(), Vec::<String>::new());
+    assert_eq!(lab.wp_plugins(), "imagify active\n");
+    // The run log records the build's inputs.
+    let logs = lab.run_logs();
+    let log = fs::read_to_string(logs.last().expect("a run log")).expect("log");
+    assert!(
+        log.contains("build: project imagify ref 'develop' variants - version - no-cache no"),
+        "{log}"
+    );
+}
+
+#[test]
 fn wp_ownership_reports_missing_bits_and_fix_adds_them_as_the_identity() {
     let Some(lab) = Lab::new() else { return };
     lab.lifecycle_site("akismet active\n");
