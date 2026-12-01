@@ -1661,7 +1661,6 @@ fn wp_deactivate_skips_absent_plugins_and_waits_for_a_busy_lock_only_as_asked() 
         "token=0123456789abcdef0123456789abcdef\nby=x@y\n",
     )
     .expect("holder");
-    let started = std::time::Instant::now();
     let out = lab.run(&[
         "wp",
         "deactivate",
@@ -1673,9 +1672,16 @@ fn wp_deactivate_skips_absent_plugins_and_waits_for_a_busy_lock_only_as_asked() 
         "--json",
     ]);
     assert_exit(&out, 1);
-    // The default wait is 60 s: this one did not wait.
-    assert!(started.elapsed() < std::time::Duration::from_secs(30));
     let doc = json(&out);
+    // It did not wait (the default is 60 s): the run log shows exactly one
+    // lock attempt and no waiting step. Observed, not timed, so a loaded
+    // machine cannot fail it.
+    let log = doc["log"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no log: {doc}"));
+    let log = fs::read_to_string(log).expect("log");
+    assert_eq!(log.matches(" lab: $ site lock\n").count(), 1, "{log}");
+    assert!(!log.contains("waiting for the site lock"), "{log}");
     let site = &doc["sites"][0];
     assert_eq!(site["items"][0]["outcome"], "blocked", "{doc}");
     assert_eq!(site["items"][0]["code"], "site_locked", "{doc}");
