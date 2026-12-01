@@ -19,7 +19,7 @@ const LICENSE: &str = "inc/Pro/License/License.php";
 
 /// A site's plugins: a plain plugin, a family (free and pro), a single
 /// file, a must-use plugin and a drop-in (one line, as WP-CLI prints it).
-const LIST: &str = concat!(
+pub(crate) const LIST: &str = concat!(
     "[",
     r#"{"name":"akismet","status":"inactive","version":"5.7.2","file":"akismet/akismet.php","title":"Akismet"},"#,
     r#"{"name":"backwpup","status":"active","version":"5.7.6","file":"backwpup/backwpup.php","title":"BackWPup"},"#,
@@ -31,7 +31,7 @@ const LIST: &str = concat!(
 );
 
 /// A slug.
-fn slug(text: &str) -> Slug {
+pub(crate) fn slug(text: &str) -> Slug {
     Slug::new(text).unwrap()
 }
 
@@ -48,7 +48,7 @@ fn marked(name: &str, needle: &str) -> VariantHint {
 
 /// BackWPup as plan §3.1 declares it, and an `akismet` project without
 /// variants.
-fn hints() -> PluginHints {
+pub(crate) fn hints() -> PluginHints {
     let backwpup = ProjectHints {
         name: "backwpup".into(),
         plugins: vec![
@@ -88,7 +88,7 @@ fn hints() -> PluginHints {
 /// # Arguments
 ///
 /// * `ids` - The site ids
-fn sites(ids: &[&str]) -> Vec<ResolvedSite> {
+pub(crate) fn sites(ids: &[&str]) -> Vec<ResolvedSite> {
     let mut inventory = Inventory::new();
     for (index, id) in ids.iter().enumerate() {
         let server = format!("s-{id}");
@@ -109,7 +109,7 @@ fn sites(ids: &[&str]) -> Vec<ResolvedSite> {
 /// # Arguments
 ///
 /// * `more` - The replies after the probe
-fn replies(more: impl IntoIterator<Item = Reply>) -> Vec<Reply> {
+pub(crate) fn replies(more: impl IntoIterator<Item = Reply>) -> Vec<Reply> {
     let mut replies = happy(&Host::deploy());
     replies.extend(more);
     replies
@@ -121,7 +121,7 @@ fn replies(more: impl IntoIterator<Item = Reply>) -> Vec<Reply> {
 ///
 /// * `de` - The check's status for pro-de's needle
 /// * `en` - The check's status for pro-en's needle
-fn markers(de: i32, en: i32) -> Reply {
+pub(crate) fn markers(de: i32, en: i32) -> Reply {
     marker_steps((de, ""), (en, ""))
 }
 
@@ -139,21 +139,21 @@ fn marker_steps(de: (i32, &str), en: (i32, &str)) -> Reply {
 }
 
 /// Records events.
-struct Events(Mutex<Vec<SiteEvent>>);
+pub(crate) struct Events(Mutex<Vec<SiteEvent>>);
 
 impl Events {
     /// No events yet.
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self(Mutex::new(Vec::new()))
     }
 
     /// A reporter recording into this.
-    fn reporter(&self) -> ClosureReporter<impl Fn(&SiteEvent) + Send + Sync + '_> {
+    pub(crate) fn reporter(&self) -> ClosureReporter<impl Fn(&SiteEvent) + Send + Sync + '_> {
         ClosureReporter::new(|event: &SiteEvent| self.0.lock().unwrap().push(event.clone()))
     }
 
     /// The events so far.
-    fn all(&self) -> Vec<SiteEvent> {
+    pub(crate) fn all(&self) -> Vec<SiteEvent> {
         self.0.lock().unwrap().clone()
     }
 }

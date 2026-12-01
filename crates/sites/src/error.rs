@@ -136,6 +136,9 @@ pub enum Code {
     /// What a site reports cannot tell which plugin a slug names, or its
     /// status (`undetermined`).
     Undetermined,
+    /// A status query's expectation is definitively not met
+    /// (`expectation_not_met`, plan §6.15).
+    ExpectationNotMet,
     /// The plugin is not installed, and the operation needs it
     /// (`not_installed`).
     NotInstalled,
@@ -220,6 +223,7 @@ impl Code {
             Self::FileModsDisallowed => "file_mods_disallowed",
             Self::MultisiteUnsupported => "multisite_unsupported",
             Self::Undetermined => "undetermined",
+            Self::ExpectationNotMet => "expectation_not_met",
             Self::NotInstalled => "not_installed",
             Self::AlreadyInstalled => "already_installed",
             Self::UnmanagedPlugin => "unmanaged_plugin",
@@ -740,6 +744,7 @@ mod tests {
         assert_eq!(Code::FileModsDisallowed.as_str(), "file_mods_disallowed");
         assert_eq!(Code::MultisiteUnsupported.as_str(), "multisite_unsupported");
         assert_eq!(Code::Undetermined.as_str(), "undetermined");
+        assert_eq!(Code::ExpectationNotMet.as_str(), "expectation_not_met");
         assert_eq!(Code::NotInstalled.as_str(), "not_installed");
         assert_eq!(Code::AlreadyInstalled.as_str(), "already_installed");
         assert_eq!(Code::UnmanagedPlugin.as_str(), "unmanaged_plugin");

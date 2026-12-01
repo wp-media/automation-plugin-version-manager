@@ -1090,3 +1090,348 @@ fn wp_list_refuses_bad_input_before_connecting() {
     let log = fs::read_to_string(lab.path("de/.fake-wp/log")).unwrap_or_default();
     assert_eq!(log, "", "no site was reached");
 }
+
+// ── wp status, is-installed, is-active ───────────────────────────────────
+
+#[test]
+fn wp_status_exits_0_when_met_1_when_not_and_3_when_it_cannot_tell() {
+    let Some(lab) = Lab::new() else { return };
+    lab.variant_sites();
+    // All met: 0, the plan's table with a CHECK column, and the tally.
+    let out = lab.run(&[
+        "wp", "status", "-s", "de,en", "backwpup", "--expect", "active",
+    ]);
+    assert_exit(&out, 0);
+    let text = stdout(&out);
+    assert!(
+        text.starts_with(
+            "SITE  PLUGIN    STATE   VERSION  VARIANT  CHECK\n\
+             de    backwpup  active  5.7.6    free     ✓\n\
+             en    backwpup  active  5.7.6    free     ✓\n\
+             2 met, 0 not met, 0 undetermined. Log: "
+        ),
+        "{text}"
+    );
+    assert!(text.ends_with("-status.log\n"), "{text}");
+    // Not met: 1, and why.
+    let args = [
+        "wp",
+        "status",
+        "-s",
+        "de,en",
+        "backwpup-pro",
+        "--expect",
+        "inactive",
+        "--variant",
+        "pro-en",
+        "--version",
+        "5.7.6",
+    ];
+    let out = lab.run(&args);
+    assert_exit(&out, 1);
+    let text = stdout(&out);
+    assert!(
+        text.contains(
+            "de    backwpup-pro  inactive  5.7.6    pro-de   ✗ expected variant 'pro-en', found \
+             'pro-de'\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("en    backwpup-pro  inactive  5.7.6    pro-en   ✓\n"),
+        "{text}"
+    );
+    assert!(
+        stderr(&out).ends_with("Error: 1 of 2 checks not met\n"),
+        "{}",
+        stderr(&out)
+    );
+    // An unknown variant cannot be checked: 3, never "not met".
+    let out = lab.run(&[
+        "wp",
+        "status",
+        "-s",
+        "unknown",
+        "backwpup-pro",
+        "--variant",
+        "pro-en",
+    ]);
+    assert_exit(&out, 3);
+    assert!(
+        stdout(&out).contains("pro-?    ? the variant is unknown ('pro-?')\n"),
+        "{}",
+        stdout(&out)
+    );
+    // An unreachable site: 3, shown as "?" and diagnosed; with a row not
+    // met elsewhere: 1.
+    let out = lab.run(&[
+        "wp",
+        "status",
+        "-s",
+        "de,down,en",
+        "akismet",
+        "--expect",
+        "inactive",
+    ]);
+    assert_exit(&out, 3);
+    let text = stdout(&out);
+    assert!(
+        text.contains("down  akismet  ?         ?        ?        ? ssh_unreachable\n"),
+        "{text}"
+    );
+    assert!(text.contains("  diagnose: apvm site test down\n"), "{text}");
+    assert!(text.contains("2 met, 0 not met, 1 undetermined."), "{text}");
+    assert!(
+        stderr(&out).ends_with("Error: 1 of 3 checks could not be made\n"),
+        "{}",
+        stderr(&out)
+    );
+    let out = lab.run(&[
+        "wp", "status", "-s", "de,down", "akismet", "--expect", "active",
+    ]);
+    assert_exit(&out, 1);
+    // A plain query: absent plugins are rows too, no CHECK column.
+    let out = lab.run(&["wp", "status", "-s", "de", "akismet", "nope"]);
+    assert_exit(&out, 0);
+    assert!(
+        stdout(&out).starts_with(
+            "SITE  PLUGIN   STATE     VERSION  VARIANT\n\
+             de    akismet  inactive  5.7.2    —\n\
+             de    nope     absent    —        —\n\
+             1 site read. Log: "
+        ),
+        "{}",
+        stdout(&out)
+    );
+}
+
+#[test]
+fn wp_status_json_has_every_row_and_the_verdict() {
+    let Some(lab) = Lab::new() else { return };
+    lab.variant_sites();
+    let args = [
+        "wp",
+        "status",
+        "-s",
+        "de,en",
+        "--project",
+        "backwpup",
+        "--expect",
+        "installed",
+        "--json",
+    ];
+    let out = lab.run(&args);
+    assert_exit(&out, 0);
+    let doc = json(&out);
+    assert_eq!(
+        (doc["schema"].as_u64(), doc["verdict"].as_str()),
+        (Some(1), Some("met"))
+    );
+    assert_eq!(doc["ok"], true);
+    let rows = doc["rows"].as_array().expect("rows");
+    assert_eq!(rows.len(), 4, "{doc}");
+    assert_eq!(
+        rows[1],
+        serde_json::json!({"site": "de", "plugin": "backwpup-pro", "status": "inactive",
+            "version": "5.7.6", "variant": "pro-de", "variant_known": true,
+            "file": "backwpup-pro/backwpup.php", "check": "met", "code": null, "message": null})
+    );
+    assert!(doc["log"].as_str().expect("log").ends_with("-status.log"));
+    // Not met and a failed site: the document is the whole stdout.
+    let out = lab.run(&[
+        "wp",
+        "status",
+        "-s",
+        "en",
+        "nope",
+        "--expect",
+        "installed",
+        "--json",
+    ]);
+    assert_exit(&out, 1);
+    let doc = json(&out);
+    assert_eq!(doc["verdict"], "not_met");
+    assert_eq!(
+        (
+            doc["rows"][0]["status"].as_str(),
+            doc["rows"][0]["code"].as_str()
+        ),
+        (Some("absent"), Some("expectation_not_met"))
+    );
+}
+
+#[test]
+fn wp_is_active_and_is_installed_answer_by_exit_code_and_quiet_prints_nothing() {
+    let Some(lab) = Lab::new() else { return };
+    lab.variant_sites();
+    let quiet: [(&[&str], i32); 6] = [
+        (&["wp", "is-active", "-s", "de", "backwpup", "--quiet"], 0),
+        (&["wp", "is-active", "-s", "de", "akismet", "--quiet"], 1),
+        (&["wp", "is-active", "-s", "de", "nope", "--quiet"], 1),
+        (
+            &[
+                "wp",
+                "is-active",
+                "-s",
+                "de",
+                "backwpup",
+                "--network",
+                "--quiet",
+            ],
+            1,
+        ),
+        (
+            &[
+                "wp",
+                "is-installed",
+                "-s",
+                "de,en",
+                "akismet",
+                "backwpup-pro",
+                "--quiet",
+            ],
+            0,
+        ),
+        (
+            &["wp", "is-installed", "-s", "down", "akismet", "--quiet"],
+            3,
+        ),
+    ];
+    for (args, code) in quiet {
+        let out = lab.run(args);
+        assert_exit(&out, code);
+        assert_eq!(
+            (stdout(&out).as_str(), stderr(&out).as_str()),
+            ("", ""),
+            "{args:?}"
+        );
+    }
+    // Without --quiet: the report, and the summary on stderr.
+    let out = lab.run(&["wp", "is-installed", "-s", "de", "nope"]);
+    assert_exit(&out, 1);
+    assert!(
+        stdout(&out).contains(
+            "de    nope    absent  —        —        ✗ expected installed, found 'absent'\n"
+        ),
+        "{}",
+        stdout(&out)
+    );
+    assert!(stderr(&out).ends_with("Error: 1 of 1 check not met\n"));
+    let out = lab.run(&["wp", "is-active", "-s", "de,en", "backwpup", "--json"]);
+    assert_exit(&out, 0);
+    assert_eq!(json(&out)["verdict"], "met");
+    // Each command logs under its own name.
+    let names: Vec<String> = lab
+        .run_logs()
+        .iter()
+        .filter_map(|log| Some(log.file_name()?.to_str()?.split_once('-')?.1.to_string()))
+        .collect();
+    assert!(
+        names.iter().any(|n| n.ends_with("-is-active.log")),
+        "{names:?}"
+    );
+    assert!(
+        names.iter().any(|n| n.ends_with("-is-installed.log")),
+        "{names:?}"
+    );
+}
+
+#[test]
+fn wp_status_refuses_bad_input_before_connecting() {
+    let Some(lab) = Lab::new() else { return };
+    lab.variant_sites();
+    // Every refusal before a connection exits 2: 1 only ever means "not
+    // met" (plan §5.5).
+    let refusals: [(&[&str], i32, &str); 9] = [
+        (
+            &["wp", "status", "-s", "de"],
+            2,
+            "required arguments were not provided",
+        ),
+        (
+            &["wp", "is-active", "-s", "de", "x", "--quiet", "--json"],
+            2,
+            "cannot be used with",
+        ),
+        (
+            &["wp", "status", "-s", "de", "x", "--variant", "pro-xx"],
+            2,
+            "--variant: unknown variant 'pro-xx' (known: ",
+        ),
+        (
+            &[
+                "wp",
+                "status",
+                "-s",
+                "de",
+                "x",
+                "--expect",
+                "absent",
+                "--version",
+                "1",
+            ],
+            2,
+            "--expect: an absent plugin has no version or variant to expect",
+        ),
+        (
+            &["wp", "status", "-s", "de", "--project", "nope"],
+            2,
+            "--project: unknown apvm project 'nope' (known: ",
+        ),
+        (
+            &["wp", "is-installed", "-s", "ghost", "x", "--quiet"],
+            2,
+            "--site: ",
+        ),
+        (&["wp", "is-active", "-g", "nogroup", "x"], 2, "--group: "),
+        (
+            &["wp", "status", "-s", "de", "My Plugin"],
+            2,
+            "<SLUG>: 'My Plugin' ",
+        ),
+        (
+            &["wp", "status", "-s", "de", "--all", "--exclude", "y z"],
+            2,
+            "--exclude: 'y z' ",
+        ),
+    ];
+    for (args, code, message) in refusals {
+        let out = lab.run(args);
+        assert_exit(&out, code);
+        assert!(stderr(&out).contains(message), "{args:?}: {}", stderr(&out));
+        assert_eq!(stdout(&out), "", "{args:?}");
+    }
+    let out = lab.run(&[
+        "wp",
+        "status",
+        "-s",
+        "de",
+        "x",
+        "--variant",
+        "pro-xx",
+        "--json",
+    ]);
+    assert_exit(&out, 2);
+    assert_eq!(json(&out)["error"]["code"], "invalid_input");
+    assert!(lab.run_logs().is_empty(), "nothing ran, nothing logged");
+}
+
+#[test]
+fn wp_status_queries_refuse_a_missing_or_broken_inventory_with_exit_2() {
+    // No lab, no inventory: refused before any connection.
+    let sandbox = Sandbox::new();
+    let out = sandbox.run(&["wp", "is-active", "-s", "typo", "x", "--quiet"]);
+    assert_exit(&out, 2);
+    assert!(stderr(&out).contains("typo"), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "");
+    // An inventory that cannot be read: refused too, as JSON with --json.
+    let inventory = sandbox.inventory_file();
+    fs::create_dir_all(inventory.parent().expect("parent")).expect("dir");
+    fs::write(&inventory, "{ not json").expect("write");
+    let out = sandbox.run(&["wp", "status", "-s", "shop", "x", "--json"]);
+    assert_exit(&out, 2);
+    let doc: serde_json::Value = serde_json::from_str(&stdout(&out)).expect("JSON");
+    assert!(doc["error"]["code"].is_string(), "{doc}");
+    let out = sandbox.run(&["wp", "is-installed", "-s", "shop", "x"]);
+    assert_exit(&out, 2);
+}

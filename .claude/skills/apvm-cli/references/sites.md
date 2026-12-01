@@ -4,14 +4,16 @@ apvm keeps the WordPress sites it can deploy to in a **site inventory**: SSH
 **servers**, the WordPress **sites** on them, and **groups** of sites, plus
 default SSH settings every server inherits. This release ships the server,
 site and group commands (`apvm server …`, `apvm site …`, `apvm group …`)
-and the first plugin command, `apvm wp list`; the other `wp` commands come
-later.
+and the read-only plugin commands, `apvm wp list`, `apvm wp status`,
+`apvm wp is-installed` and `apvm wp is-active`; the commands that change
+plugins come later.
 
 Only the connection tests and `apvm wp` connect to your servers: `apvm
 server test`, `apvm site test`, the test `server add` / `site add` run
 before saving (see
 [Connection tests](#connection-tests--server-test-site-test-and-add)), and
-[`apvm wp list`](#apvm-wp-list--plugins-on-sites). They are read-only. Every other inventory command reads or edits the file
+[`apvm wp list`](#apvm-wp-list--plugins-on-sites) and
+[`apvm wp status`](#apvm-wp-status--is-installed--is-active--assertions). They are read-only. Every other inventory command reads or edits the file
 only. Removing a site, a server or a group changes nothing on the machine
 itself. Like every apvm command run on a
 terminal, it may check GitHub for a newer apvm in the background
@@ -728,4 +730,126 @@ apvm wp list -s shop
 apvm wp list -g qa backwpup-pro backwpup
 apvm wp list --all-sites --project backwpup --json
 apvm wp list --server eu-1 --status inactive -j 8
+```
+
+## `apvm wp status | is-installed | is-active` — assertions
+
+```
+apvm wp status TARGETS PLUGINS [--expect <STATE>] [--version <VERSION>] [--variant <VARIANT>] [--json] [-j <N>]
+apvm wp is-installed TARGETS <SLUG>… [--quiet] [--json]          # = status --expect installed
+apvm wp is-active TARGETS <SLUG>… [--network] [--quiet] [--json]  # = status --expect active (active-network)
+PLUGINS: <SLUG>… | --project <NAME> | --all [--exclude <SLUG>[,<SLUG>…]]   (exactly one)
+```
+
+Read-only, the same per-site read as `wp list` (probe → `wp plugin list` →
+variant markers of the shown plugins; retries, `-j`, strict host keys,
+progress and `diagnose:` lines as there; `is-*` use the default 4 jobs).
+**One row per site × plugin, absent ones included.** A plugin a must-use
+plugin or drop-in of the same file name may hide is resolved by a second
+read (`REGULAR_PLUGINS`, step `reading regular plugins`); nothing
+regular behind it means the must-use plugin / drop-in itself is the row.
+Each run writes `~/.apvm/logs/sites/<UTC time>-<status|is-installed|is-active>.log`.
+
+| PLUGINS | Rows per site |
+|---------|---------------|
+| `<SLUG>…` | each slug, in order (repeats ignored), `absent` when not installed |
+| `--project <NAME>` | the project's installed slugs; **every slug `absent` when none is** (an expectation is never met by an empty selection); unknown project: exit 2 before connecting |
+| `--all [--exclude …]` | every regular plugin apvm can name (never must-use/drop-ins). Plugins it cannot select (unknown status, a name apvm cannot use in WP-CLI, a file name that is not valid UTF-8) are `warn` lines for a plain query; **with an assertion each is an undetermined row** (PLUGIN `—`, CHECK `? '<file>' …; --all cannot check it`, exit 3) unless `--exclude` names its folder/file name. `--exclude` slugs not installed are `warn` lines |
+
+| `--expect` | Met when the status is |
+|------------|------------------------|
+| `installed` | anything but absent (must-use, drop-in included) |
+| `absent` | absent |
+| `active` | `active` or `active-network` |
+| `active-network` | `active-network` |
+| `inactive` | `inactive` |
+
+- `--version`: the exact `Version` header (`5.7.7` ≠ `5.7.7.0`); a plugin
+  without one never matches. Non-empty, ≤ 64 bytes, no control character.
+- `--variant`: a variant some apvm project declares (`free`, `pro-de`,
+  `pro-en`; else `--variant: unknown variant '<v>' (known: …)`, exit 2).
+  A plugin without variants is not met; `pro-?` is **undetermined**.
+- `--expect absent` with `--version`/`--variant`: `--expect: an absent
+  plugin has no version or variant to expect` (exit 2).
+- Absent with only `--version`/`--variant`: not met (`not installed`).
+- **Per row:** not met if any expectation is definitively not met (all
+  listed, `; `-joined), else undetermined (the site cannot tell which
+  plugin the slug names or its status, or `pro-?`), else met. Without
+  expectations a row that was read is met.
+- A site that cannot be read is undetermined for each of its rows, never
+  "not installed".
+
+### Output
+
+```
+SITE     PLUGIN        STATE     VERSION  VARIANT  CHECK
+shop     backwpup-pro  active    5.7.7    pro-en   ✓
+blog     backwpup-pro  inactive  5.7.7    pro-en   ✗ expected active, found 'inactive'
+ftpsite  backwpup-pro  ?         ?        ?        ? ssh_timeout
+✗ ftpsite: ssh_timeout: …
+  diagnose: apvm site test ftpsite
+1 met, 1 not met, 1 undetermined. Log: /home/me/.apvm/logs/sites/2026-11-30T10-22-31Z-status.log
+```
+
+`STATE` is `absent`, WP-CLI's status, or `?`; `VERSION`/`VARIANT` `—` when
+none. `CHECK` is `✓`, `✗ <mismatches>` (`expected version '5.7.7', found
+'5.7.6'`, `expected variant 'pro-en', found 'pro-de'`, `expected variant
+'pro-en', but it has no variants`, `not installed`), `? <why>` (`the
+variant is unknown ('pro-?')`, `several plugins match the slug`, …) or `?
+<code>` for a failed site (a `--project`/`--all` failed site is one row,
+PLUGIN `—`). A plain query (no `--expect`/`--version`/`--variant`) omits
+`CHECK` unless a row could not be told, and ends with `N sites read.` /
+`N of M sites read; K failed.`. Site text is escaped. `--quiet` (`is-*`)
+prints nothing at all, progress and warnings included; arguments refused
+before the run still print their error.
+
+### `--json`
+
+```json
+{
+  "schema": 1,
+  "verdict": "not_met",
+  "ok": false,
+  "rows": [
+    {"site": "shop", "plugin": "backwpup-pro", "status": "active", "version": "5.7.7",
+     "variant": "pro-en", "variant_known": true, "file": "backwpup-pro/backwpup.php",
+     "check": "met", "code": null, "message": null},
+    {"site": "blog", "plugin": "backwpup-pro", "status": "inactive", "version": "5.7.7",
+     "variant": "pro-en", "variant_known": true, "file": "backwpup-pro/backwpup.php",
+     "check": "not_met", "code": "expectation_not_met", "message": "expected active, found 'inactive'"},
+    {"site": "ftpsite", "plugin": "backwpup-pro", "status": null, "version": null, "variant": null,
+     "variant_known": null, "file": null, "check": "undetermined", "code": "ssh_timeout",
+     "message": "…"}
+  ],
+  "sites": [{"site": "shop", "ok": true, "attempts": 1, "warnings": []}, …,
+            {"site": "ftpsite", "ok": false, "attempts": 3, "warnings": [],
+             "error": {"code": "ssh_timeout", "message": "…"}}],
+  "warnings": [],
+  "log": "/home/me/.apvm/logs/sites/2026-11-30T10-22-31Z-status.log"
+}
+```
+
+`status` is `"absent"` for an absent plugin and `null` when unknown;
+`check` is `null` for a row of a plain query that was read; `code` is
+`expectation_not_met`, `undetermined`, or the failed site's code; `plugin`
+is `null` for a failed site of a `--project`/`--all` query and for a
+plugin `--all` cannot select (its `file` shown when WP-CLI printed one).
+
+### Exit codes
+
+| Exit | When |
+|------|------|
+| 0 | every row met (a plain query: every site and row read) |
+| 1 | only: a row definitively not met (`Error: N of M checks not met`), whatever else |
+| 2 | refused before connecting: invalid arguments (no target, no PLUGINS or two forms, `--exclude` without `--all` (names `--all`), unknown `--expect`, `--quiet` with `--json`), unknown site/group/server, unknown project or variant, a refused slug, `--expect absent` with `--version`/`--variant`, an unreadable inventory |
+| 3 | nothing not met, but a row or site could not be checked (`Error: N of M checks could not be made`): unreachable, probe failed, unknown variant, a slug the site cannot resolve |
+
+```sh
+apvm wp status -g qa backwpup-pro --expect active --variant pro-en --version 5.7.7
+apvm wp status -s shop akismet hello                 # plain: state, version, variant
+apvm wp status --all-sites --project backwpup --expect installed --json
+apvm wp status -s shop --all --exclude akismet --expect active
+apvm wp is-active -s shop backwpup-pro --quiet && echo "pro is active"
+apvm wp is-active -s multi akismet --network
+apvm wp is-installed -g qa backwpup --json
 ```

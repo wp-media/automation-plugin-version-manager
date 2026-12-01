@@ -158,7 +158,7 @@ impl ListArgs {
                 console.warn(&warning.to_string());
             }
         }
-        let log = start_log(context.log_dir, console);
+        let log = start_log(context.log_dir, OPERATION, console);
         let mut reporters: Vec<&dyn SiteReporter> = vec![progress];
         if let Some(log) = &log {
             reporters.push(log);
@@ -219,19 +219,25 @@ impl ListArgs {
 /// # Arguments
 ///
 /// * `error` - The library's refusal
-fn rename_project(error: Error) -> Failure {
+pub(super) fn rename_project(error: Error) -> Failure {
     crate::commands::inventory::name_flags(error, &[("project", "--project")])
 }
 
-/// Start the run log in `dir`; a log that cannot be started is a warning
-/// (a read changes nothing, so it goes on without one).
+/// Start the run log of `operation` in `dir`; a log that cannot be
+/// started is a warning (a read changes nothing, so it goes on without
+/// one).
 ///
 /// # Arguments
 ///
 /// * `dir` - The run-log directory
+/// * `operation` - The run's name in the log's file name (`list`)
 /// * `console` - Where the warning goes
-fn start_log(dir: &Path, console: &mut Console<'_>) -> Option<LogFileReporter> {
-    match LogFileReporter::create(dir, OPERATION) {
+pub(super) fn start_log(
+    dir: &Path,
+    operation: &str,
+    console: &mut Console<'_>,
+) -> Option<LogFileReporter> {
+    match LogFileReporter::create(dir, operation) {
         Ok(log) => Some(log),
         Err(error) => {
             console.warn(&format!(
@@ -253,7 +259,7 @@ fn start_log(dir: &Path, console: &mut Console<'_>) -> Option<LogFileReporter> {
 /// # Returns
 ///
 /// Its path, or `None` (and a warning) when it could not be written whole.
-fn finish_log(log: LogFileReporter, console: &mut Console<'_>) -> Option<PathBuf> {
+pub(super) fn finish_log(log: LogFileReporter, console: &mut Console<'_>) -> Option<PathBuf> {
     let path = log.path().to_path_buf();
     match log.finish() {
         Ok(path) => Some(path),
@@ -375,7 +381,7 @@ pub fn list_text(results: &[SiteResult<'_>], filtered: bool, log: Option<&Path>)
 /// * `id` - The site id
 /// * `error` - Its failure
 /// * `log` - The run log, if one was written
-fn diagnosis(id: &str, error: &Error, log: Option<&Path>) -> Option<String> {
+pub(super) fn diagnosis(id: &str, error: &Error, log: Option<&Path>) -> Option<String> {
     if site_test_diagnoses(error.code()) && !is_marker_failure(error) {
         return Some(format!("apvm site test {id}"));
     }
