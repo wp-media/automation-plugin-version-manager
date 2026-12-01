@@ -321,6 +321,7 @@ fn notes_say_what_the_family_guards_do() {
         (
             PlanNote::Switch {
                 sibling: sibling.clone(),
+                reach: here(),
             },
             "switch",
             "backwpup is switched off first (they conflict when active) and not turned back on \
@@ -329,6 +330,7 @@ fn notes_say_what_the_family_guards_do() {
         (
             PlanNote::SiblingStaysActive {
                 sibling: sibling.clone(),
+                reach: here(),
             },
             "sibling_stays_active",
             "backwpup stays active too: only one edition runs per request, backwpup-pro \
@@ -397,7 +399,10 @@ fn the_sibling_wordpress_loads_first_is_the_first_folder() {
     // A folder named like a prefix of the other: `/` sorts before letters.
     let (short, long) = (slug("guard"), slug("guarded"));
     assert_eq!(loads_first(&long, &short), &short);
-    let stays = PlanNote::SiblingStaysActive { sibling: free };
+    let stays = PlanNote::SiblingStaysActive {
+        sibling: free,
+        reach: here(),
+    };
     assert_eq!(
         note(&stays, &pro).1,
         "backwpup stays active too: only one edition runs per request, backwpup-pro \
@@ -700,6 +705,95 @@ fn multisite_steps_notes_and_warnings_name_the_sites() {
 }
 
 #[test]
+fn switches_beyond_this_site_name_where_they_reach() {
+    let free = slug("backwpup");
+    let pro = slug("backwpup-pro");
+    // A sibling switched off on another site of the network.
+    let action = Action::DeactivateSubsite {
+        slug: free.clone(),
+        subsite: SubsiteRef {
+            id: NonZeroU64::new(2).unwrap(),
+            url: "http://n.test/s2/".into(),
+        },
+        cause: Cause::Switch,
+    };
+    assert_eq!(
+        step_text(&action, &pro),
+        "switch off backwpup on site 2 (http://n.test/s2/)"
+    );
+    assert_eq!(
+        done_text(&action, &pro),
+        "backwpup switched off on site 2 (http://n.test/s2/)"
+    );
+    assert_eq!(action_kind(&action), "deactivate_subsite");
+    // A network-active sibling switched off.
+    let action = Action::Deactivate {
+        slug: free.clone(),
+        scope: ActivationScope::Network,
+        mode: DeactivateMode::Load,
+        cause: Cause::Switch,
+    };
+    assert_eq!(step_text(&action, &pro), "switch off backwpup (network)");
+    assert_eq!(done_text(&action, &pro), "backwpup switched off (network)");
+    assert_eq!(action_kind(&action), "switch_off");
+    // The notes say where.
+    let ids =
+        |n: &[u64]| -> Vec<NonZeroU64> { n.iter().map(|n| NonZeroU64::new(*n).unwrap()).collect() };
+    let reach = |network, here, sites: &[u64]| SiblingReach {
+        network,
+        here,
+        sites: ids(sites),
+    };
+    let switch = |reach| PlanNote::Switch {
+        sibling: free.clone(),
+        reach,
+    };
+    let tail = " (they conflict when active) and not turned back on if the activation fails; \
+                --keep-siblings keeps both active";
+    for (reach, place) in [
+        (reach(false, true, &[]), ""),
+        (reach(true, false, &[]), ", network-wide on every site"),
+        (reach(true, true, &[]), ", network-wide on every site"),
+        (
+            reach(true, false, &[3]),
+            ", network-wide on every site, and on site 3 of the network, where it was \
+             activated on its own",
+        ),
+        (
+            reach(false, true, &[2, 3]),
+            ", on this site and on sites 2, 3 of the network, where it was activated on its \
+             own",
+        ),
+        (
+            reach(false, false, &[2]),
+            ", on site 2 of the network, where it was activated on its own",
+        ),
+    ] {
+        let expected = format!("backwpup is switched off first{place}{tail}");
+        assert_eq!(note(&switch(reach), &pro), ("switch", expected));
+    }
+    let stays = PlanNote::SiblingStaysActive {
+        sibling: free.clone(),
+        reach: reach(false, false, &[2]),
+    };
+    assert_eq!(
+        note(&stays, &pro),
+        (
+            "sibling_stays_active",
+            "backwpup stays active too, on site 2 of the network, where it was activated on its \
+             own: only one edition runs per request, backwpup-pro (WordPress loads it first)"
+                .into()
+        )
+    );
+    assert!(reach(false, true, &[]).is_here_only() && !reach(false, true, &[]).beyond_here());
+    assert!(reach(true, false, &[]).beyond_here() && reach(false, false, &[2]).beyond_here());
+    assert_eq!(
+        SiblingReach::of(ActivationScope::Network),
+        reach(true, false, &[])
+    );
+}
+
+#[test]
 fn install_steps_name_what_they_replace_and_bring() {
     use InstallMode::{Fresh, Replace};
     let cases = [
@@ -842,4 +936,9 @@ fn the_ownership_precaution_agrees_with_how_many_commands_there_are() {
             "{many}"
         );
     }
+}
+
+/// The reach of a sibling active on this site alone (every single site).
+fn here() -> SiblingReach {
+    SiblingReach::of(ActivationScope::Site)
 }

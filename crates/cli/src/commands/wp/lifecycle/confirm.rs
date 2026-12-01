@@ -16,16 +16,22 @@
 
 use apvm_sites::ops::model::{Action, Cause, Disposition, PlanWarning, SitePlan};
 use apvm_sites::ops::plan::BatchPlan;
-use apvm_sites::wp::InstallMode;
+use apvm_sites::wp::{ActivationScope, InstallMode};
 
 use crate::commands::inventory::count;
 
 /// Why a plan asks before it is applied (plan §5.3: removals, replacing
-/// files, a variant switch; a restore widened to the whole network).
+/// files, a variant switch, on a multisite one beyond the current site; a
+/// restore widened to the whole network).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Reason {
     /// An active sibling is switched off first.
     Switch,
+    /// A sibling is switched off beyond the current site (plan §6.9,
+    /// §6.11): network-wide (it was network-active), or on other sites of
+    /// the network that activated it, before a network activation. The
+    /// plan's `switch` notes name the sites.
+    NetworkSwitch,
     /// A plugin's data and files are removed (`uninstall`, a reinstall).
     Uninstall,
     /// A plugin's data and translation files are removed, its other files
@@ -46,6 +52,10 @@ impl Reason {
     pub fn text(self) -> &'static str {
         match self {
             Self::Switch => "switches an active sibling off",
+            Self::NetworkSwitch => {
+                "switches a sibling off beyond this site (network-wide on every site, or on \
+                 other sites of the network)"
+            }
             Self::Uninstall => "removes plugin data and files",
             Self::Reset => "removes plugin data and translations (files kept)",
             Self::Delete => "deletes plugin files (data kept)",
@@ -58,6 +68,7 @@ impl Reason {
     pub fn kind(self) -> &'static str {
         match self {
             Self::Switch => "switch",
+            Self::NetworkSwitch => "network_switch",
             Self::Uninstall => "uninstall",
             Self::Reset => "reset",
             Self::Delete => "delete",
@@ -76,6 +87,15 @@ impl Reason {
     /// * `action` - A step's action
     fn of(action: &Action) -> Option<Self> {
         match action {
+            Action::Deactivate {
+                cause: Cause::Switch,
+                scope: ActivationScope::Network,
+                ..
+            }
+            | Action::DeactivateSubsite {
+                cause: Cause::Switch,
+                ..
+            } => Some(Self::NetworkSwitch),
             Action::Deactivate {
                 cause: Cause::Switch,
                 ..

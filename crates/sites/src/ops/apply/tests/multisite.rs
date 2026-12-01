@@ -1,8 +1,17 @@
 //! Deactivations on the other sites of a multisite network before a
-//! removal (plan §6.11), run over [`FakeSite`].
+//! removal (plan §6.11), the network re-read right before each removal
+//! (plan D14), and a family's switches beyond the current site (plan
+//! §6.9), run over [`FakeSite`] probed as a multisite.
 
 use super::*;
 use crate::ops::plan::plan;
+
+/// The probe of the test site as the main site of a multisite network.
+async fn probed_multisite() -> SiteProbe {
+    let mut probe = probed(None).await;
+    probe.facts.multisite = true;
+    probe
+}
 
 /// The bound plan of `request` on a multisite whose current site has
 /// `rows` and whose other sites activated `subsites` (`(id, slugs)`).
@@ -66,7 +75,7 @@ fn akismet_on_2_and_3() -> Vec<(u64, Vec<String>)> {
 /// * `edit` - Faults and changes after planning
 async fn uninstall_akismet(edit: impl FnOnce(&mut FakeState)) -> (SiteReport, FakeSite, Events) {
     let rows = [("akismet", "inactive")];
-    let probe = probed(None).await;
+    let probe = probed_multisite().await;
     let subsites = akismet_on_2_and_3();
     let plan = planned_multisite(uninstall(&["akismet"]), &rows, &subsites, &probe);
     let fake = FakeSite::new(&rows, Vec::new());
@@ -97,6 +106,7 @@ async fn other_sites_are_deactivated_and_verified_before_the_uninstall() {
             "subsites@3",
             "list",
             "own check",
+            "subsites",
             "uninstall akismet",
             "list"
         ]
@@ -125,12 +135,15 @@ async fn other_sites_are_deactivated_and_verified_before_the_uninstall() {
         .iter()
         .filter(|s| s.contains(SUBSITES_MARKER))
         .collect();
-    assert_eq!(reads.len(), 4);
+    assert_eq!(reads.len(), 5);
     for (read, id) in reads.iter().zip(["2", "2", "3", "3"]) {
         assert!(!read.contains("--user="), "{read}");
         let url = format!("--url='http://single.test/s{id}/'");
         assert!(read.contains(&url), "{read}");
     }
+    // The re-read before the removal runs on the current site.
+    let last = reads.last().unwrap();
+    assert!(!last.contains("/s2/") && !last.contains("/s3/"), "{last}");
     let done: Vec<&str> = item(&report, "akismet")
         .steps_done
         .iter()
@@ -369,7 +382,7 @@ async fn a_misrouted_re_read_after_the_command_is_unknown() {
 #[tokio::test]
 async fn the_current_sites_own_activation_is_removed_after_the_network_one() {
     let rows = [("akismet", "active-network")];
-    let probe = probed(None).await;
+    let probe = probed_multisite().await;
     let subsites = vec![(2, vec!["akismet".to_string()])];
     let main = vec!["akismet".to_string()];
     let plan = planned_network(uninstall(&["akismet"]), &rows, (&subsites, &main), &probe);
@@ -393,6 +406,7 @@ async fn the_current_sites_own_activation_is_removed_after_the_network_one() {
             "subsites@2",
             "list",
             "own check",
+            "subsites",
             "uninstall akismet",
             "list"
         ]
@@ -413,7 +427,7 @@ async fn a_subsite_step_keeps_the_lock_after_its_read_and_after_its_command() {
     // (right before the command), and before the verifying re-read.
     let run = |fails_at| async move {
         let rows = [("akismet", "inactive")];
-        let probe = probed(None).await;
+        let probe = probed_multisite().await;
         let subsites = akismet_on_2_and_3();
         let plan = planned_multisite(uninstall(&["akismet"]), &rows, &subsites, &probe);
         let fake = FakeSite::new(&rows, Vec::new());
@@ -472,4 +486,247 @@ async fn a_subsite_step_keeps_the_lock_after_its_read_and_after_its_command() {
         (Outcome::Failed, Some(Code::SiteLocked))
     );
     assert_eq!(akismet.steps_done.len(), 1);
+}
+
+/// `activate <names> [--network]` without boot checks.
+///
+/// # Arguments
+///
+/// * `names` - The plugins
+/// * `network` - `--network`
+fn activate_on(names: &[&str], network: bool) -> OperationRequest {
+    OperationRequest::Activate {
+        plugins: named(names),
+        activation: crate::ops::model::Activation {
+            network,
+            keep_siblings: false,
+        },
+        health_check: false,
+    }
+}
+
+#[tokio::test]
+async fn a_site_that_activated_the_plugin_since_the_plan_stops_the_removal() {
+    // Planned with no other site using it; site 2 activated it since.
+    let (report, fake, _) = {
+        let rows = [("akismet", "inactive")];
+        let probe = probed_multisite().await;
+        let plan = planned_multisite(uninstall(&["akismet"]), &rows, &[], &probe);
+        let fake = FakeSite::new(&rows, Vec::new());
+        fake.with(|state| state.subsites = vec![(2, vec!["akismet".into()])]);
+        let events = Events::default();
+        let report = run_on(&fake, probe, &plan, &events).await;
+        (report, fake, events)
+    };
+    let akismet = item(&report, "akismet");
+    assert_eq!(
+        (akismet.outcome, akismet.code),
+        (Outcome::Blocked, Some(Code::StateDrifted))
+    );
+    assert_eq!(
+        akismet.message.as_deref(),
+        Some(
+            "the site changed since the plan: site 2 of the network activated 'akismet' on its \
+             own, so nothing was removed"
+        )
+    );
+    assert_eq!(fake.ops(), ["list", "own check", "subsites"]);
+    assert_eq!(fake.status("akismet"), "inactive");
+}
+
+#[tokio::test]
+async fn a_site_that_activates_during_pass_one_stops_the_removal_after_it() {
+    // The plan knows site 2; site 3 activated it after the plan.
+    let rows = [("akismet", "inactive")];
+    let probe = probed_multisite().await;
+    let planned = vec![(2, vec!["akismet".to_string()])];
+    let plan = planned_multisite(uninstall(&["akismet"]), &rows, &planned, &probe);
+    let fake = FakeSite::new(&rows, Vec::new());
+    fake.with(|state| state.subsites = akismet_on_2_and_3());
+    let report = run_on(&fake, probe, &plan, &Events::default()).await;
+    let akismet = item(&report, "akismet");
+    assert_eq!(
+        (akismet.outcome, akismet.code),
+        (Outcome::Failed, Some(Code::StateDrifted))
+    );
+    let message = akismet.message.as_deref().unwrap_or_default();
+    assert!(
+        message.contains("site 3 of the network activated"),
+        "{message}"
+    );
+    // Site 2's deactivation is done; nothing was removed.
+    assert_eq!(akismet.steps_done.len(), 1);
+    assert!(!fake.ops().contains(&"uninstall akismet".to_string()));
+    assert_eq!(fake.status("akismet"), "inactive");
+}
+
+#[tokio::test]
+async fn every_removal_reads_the_network_first_and_an_unreadable_one_removes_nothing() {
+    for (request, verb) in [
+        (uninstall(&["akismet"]), "uninstall akismet"),
+        (
+            OperationRequest::Reset {
+                plugins: named(&["akismet"]),
+                reactivate: false,
+                keep_siblings: false,
+            },
+            "reset akismet",
+        ),
+        (
+            OperationRequest::Delete {
+                plugins: named(&["akismet"]),
+            },
+            "delete akismet",
+        ),
+    ] {
+        let rows = [("akismet", "inactive")];
+        let probe = probed_multisite().await;
+        let plan = planned_multisite(request.clone(), &rows, &[], &probe);
+        // Readable and clear: the removal runs right after the read.
+        let fake = FakeSite::new(&rows, Vec::new());
+        let report = run_on(&fake, probe.clone(), &plan, &Events::default()).await;
+        assert_eq!(result(&report, "akismet"), (Outcome::Done, None), "{verb}");
+        let ops = fake.ops();
+        let at = ops.iter().position(|op| op == verb).unwrap();
+        assert_eq!(ops[at - 1], "subsites", "{verb}: {ops:?}");
+        // Unreadable: fails closed.
+        let fake = FakeSite::new(&rows, Vec::new());
+        fake.with(|state| state.subsite_reads_fail = 1);
+        let report = run_on(&fake, probe, &plan, &Events::default()).await;
+        let akismet = item(&report, "akismet");
+        assert_eq!(
+            (akismet.outcome, akismet.code),
+            (Outcome::Blocked, Some(Code::SshConnectionLost)),
+            "{verb}"
+        );
+        let message = akismet.message.as_deref().unwrap_or_default();
+        assert!(
+            message.starts_with("the network could not be read before removing 'akismet'")
+                && message.ends_with("; nothing was removed"),
+            "{message}"
+        );
+        assert!(!fake.ops().contains(&verb.to_string()), "{verb}");
+    }
+}
+
+#[tokio::test]
+async fn a_single_site_never_reads_the_network_before_a_removal() {
+    let rows = [("akismet", "inactive")];
+    let probe = probed(None).await;
+    let plan = planned(uninstall(&["akismet"]), &rows, &probe);
+    let fake = FakeSite::new(&rows, Vec::new());
+    let report = run_on(&fake, probe, &plan, &Events::default()).await;
+    assert_eq!(result(&report, "akismet"), (Outcome::Done, None));
+    assert!(!fake.ops().iter().any(|op| op.starts_with("subsites")));
+}
+
+#[test]
+fn network_drift_names_every_site_that_activated_the_plugin() {
+    let read = |subsites: &[(u64, Vec<String>)]| {
+        let json = subsites_json(1, subsites, &[]);
+        parse::subsite_activations(&CommandOutput::new(0, json.as_bytes(), b""))
+            .unwrap()
+            .value
+    };
+    let akismet = slug("akismet");
+    let file = "akismet/akismet.php";
+    assert_eq!(network_drift(&read(&[]), &akismet, file), None);
+    assert_eq!(
+        network_drift(&read(&[(2, vec!["other".into()])]), &akismet, file),
+        None
+    );
+    assert_eq!(
+        network_drift(&read(&akismet_on_2_and_3()), &akismet, file).as_deref(),
+        Some(
+            "the site changed since the plan: sites 2, 3 of the network activated 'akismet' on \
+             their own, so nothing was removed"
+        )
+    );
+}
+
+#[tokio::test]
+async fn network_over_a_site_activation_widens_it() {
+    let rows = [("akismet", "active")];
+    let probe = probed_multisite().await;
+    let plan = planned_multisite(activate_on(&["akismet"], true), &rows, &[], &probe);
+    let fake = FakeSite::new(&rows, Vec::new());
+    let report = run_on(&fake, probe, &plan, &Events::default()).await;
+    assert_eq!(result(&report, "akismet"), (Outcome::Done, None));
+    assert_eq!(fake.status("akismet"), "active-network");
+    assert!(
+        fake.scripts()
+            .iter()
+            .any(|s| s.contains("'plugin' 'activate' 'akismet' '--network'"))
+    );
+}
+
+#[tokio::test]
+async fn a_network_activation_switches_the_sibling_off_on_other_sites_first() {
+    let rows = [("backwpup", "inactive"), ("backwpup-pro", "inactive")];
+    let probe = probed_multisite().await;
+    let subsites = vec![(2, vec!["backwpup".to_string()])];
+    let plan = planned_multisite(
+        activate_on(&["backwpup-pro"], true),
+        &rows,
+        &subsites,
+        &probe,
+    );
+    let fake = FakeSite::new(&rows, Vec::new());
+    fake.with(|state| state.subsites = subsites);
+    let report = run_on(&fake, probe, &plan, &Events::default()).await;
+    let pro = item(&report, "backwpup-pro");
+    assert_eq!((pro.outcome, pro.code), (Outcome::Done, None));
+    assert_eq!(
+        fake.ops(),
+        [
+            "list",
+            "subsites@2",
+            "deactivate@2 backwpup",
+            "subsites@2",
+            "list",
+            "activate backwpup-pro",
+            "list"
+        ]
+    );
+    assert_eq!(
+        pro.steps_done[0].command,
+        "wp --url=http://single.test/s2/ plugin deactivate backwpup"
+    );
+    assert_eq!(fake.status("backwpup-pro"), "active-network");
+    // A failed activation after it: the sibling stays off there, said so.
+    let probe = probed_multisite().await;
+    let subsites = vec![(2, vec!["backwpup".to_string()])];
+    let plan = planned_multisite(
+        activate_on(&["backwpup-pro"], true),
+        &rows,
+        &subsites,
+        &probe,
+    );
+    let fake = FakeSite::new(&rows, Vec::new());
+    fake.with(|state| {
+        state.subsites = subsites;
+        state.faults.push(refuses("activate", "backwpup-pro", 1));
+    });
+    let report = run_on(&fake, probe, &plan, &Events::default()).await;
+    let pro = item(&report, "backwpup-pro");
+    assert_eq!(pro.outcome, Outcome::Failed);
+    assert_eq!(pro.switched_off, [slug("backwpup")]);
+    // Drift on that site (free deactivated there since): nothing runs.
+    let rows = [("backwpup", "inactive"), ("backwpup-pro", "inactive")];
+    let probe = probed_multisite().await;
+    let subsites = vec![(2, vec!["backwpup".to_string()])];
+    let plan = planned_multisite(
+        activate_on(&["backwpup-pro"], true),
+        &rows,
+        &subsites,
+        &probe,
+    );
+    let fake = FakeSite::new(&rows, Vec::new());
+    fake.with(|state| state.subsites = vec![(2, Vec::new())]);
+    let report = run_on(&fake, probe, &plan, &Events::default()).await;
+    assert_eq!(
+        result(&report, "backwpup-pro"),
+        (Outcome::Blocked, Some(Code::StateDrifted))
+    );
+    assert_eq!(fake.status("backwpup-pro"), "inactive");
 }

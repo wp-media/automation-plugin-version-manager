@@ -90,6 +90,26 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
     expect(again.sites[0].items[0].outcome).toBe('no-op');
   }, MULTISITE_TEST_TIMEOUT_MS);
 
+  it('activate() with network: true widens a site activation', async () => {
+    const { name, manager } = await network('hello active\n', [], '');
+    const result = asResult(await manager.activate({ sites: ['shop'] }, { slugs: ['hello'] }, { network: true }));
+    expect(result.sites[0].items[0].outcome).toBe('done');
+    expect(lab.wpPlugins(name)).toBe('hello active-network\n');
+  }, MULTISITE_TEST_TIMEOUT_MS);
+
+  it('a network activation switches a sibling off on the other sites that activated it', async () => {
+    const { name, manager } = await network('backwpup inactive\nbackwpup-pro inactive\n', [], '2 backwpup\n');
+    const options = { network: true, healthCheck: false };
+    const plan = asPlan(await manager.activate({ sites: ['shop'] }, { slugs: ['backwpup-pro'] }, { ...options, dryRun: true }));
+    const item = plan.sites[0].items[0];
+    expect(item.steps.map((s) => s.text)).toStrictEqual(['switch off backwpup on site 2 (http://lab.test/s2/)', 'activate (network)']);
+    expect(item.notes.map((n) => n.kind)).toStrictEqual(['switch']);
+    const result = asResult(await manager.activate({ sites: ['shop'] }, { slugs: ['backwpup-pro'] }, options));
+    expect(result.sites[0].items[0].outcome).toBe('done');
+    expect(subsitesOf(name)).toBe('2\n');
+    expect(lab.wpPlugins(name)).toBe('backwpup inactive\nbackwpup-pro active-network\n');
+  }, MULTISITE_TEST_TIMEOUT_MS);
+
   it('uninstall() deactivates the plugin on each other site first, verified, then removes it', async () => {
     const { name, manager } = await network('akismet inactive\nhello inactive\n', [], '2 akismet hello\n3 hello\n');
     const plan = asPlan(await manager.uninstall({ sites: ['shop'] }, { slugs: ['akismet'] }, { dryRun: true }));

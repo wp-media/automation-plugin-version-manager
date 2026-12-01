@@ -47,7 +47,8 @@
 #   plugin get S      `{"name":"S","requires_plugins":""}`; not installed: exit 1
 #   plugin activate|deactivate|uninstall [--skip-delete]|delete S [--network]
 #                     changes `plugins`; not installed: exit 1; `deactivate` with the `--url`
-#                     of a `subsites` site changes only that site's line
+#                     of a `subsites` site changes only that site's line (not active there:
+#                     WP-CLI's "isn't active" warning, exit 0)
 #   plugin install ZIP [--force]
 #                     adds `SLUG inactive` to `plugins` and writes ROOT's
 #                     wp-content/plugins/SLUG/SLUG.php (SLUG: the folder of the zip's first
@@ -59,6 +60,17 @@
 #
 # As uid 0 without --allow-root it refuses to run, as WP-CLI does. POSIX sh only;
 # never edited by tests.
+#
+# Simplified on purpose (what apvm's hermetic tests do not need): every plugin is
+# SLUG/SLUG.php at version 1.0 requiring nothing; no plugin code or uninstall routine
+# runs; files are written only by `plugin install`, never removed. On a multisite the
+# main site's own activations are exactly its `active` lines (`active-network` ones are
+# not also in its own list), `--network` simply sets `active-network` (WP-CLI also drops
+# the site's own entry, so the outcome matches), a network-only plugin activated without
+# `--network` stays `active` (WP-CLI would network-activate it; apvm always passes the
+# flag), and only `deactivate` acts on a subsite's `--url` (any other command, or an
+# unknown site's URL, acts on the main site; WordPress would route an unknown path there
+# too).
 set -u
 
 PATH=/usr/bin:/bin
@@ -232,6 +244,11 @@ plugin\ get | plugin\ activate | plugin\ deactivate | plugin\ uninstall | plugin
 		esac
 	done
 	if [ "$verb" = deactivate ] && [ -n "$subsite" ]; then
+		if ! awk -v id="$subsite" -v s="$slug" '$1 == id { for (i = 2; i <= NF; i++) if ($i == s) found = 1 } END { exit !found }' "$state/subsites"; then
+			echo "Success: Plugin already deactivated."
+			echo "Warning: Plugin '$slug' isn't active." >&2
+			exit 0
+		fi
 		awk -v id="$subsite" -v s="$slug" '$1 == id { line = $1; for (i = 2; i <= NF; i++) if ($i != s) line = line " " $i; print line; next } { print }' \
 			"$state/subsites" >"$state/subsites.new" && mv "$state/subsites.new" "$state/subsites"
 		echo "Success: Deactivated 1 of 1 plugins."

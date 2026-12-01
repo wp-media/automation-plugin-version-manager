@@ -37,7 +37,11 @@
 //! routes elsewhere) and to show the plugin active there (else
 //! `state_drifted`); the lock is kept after that read, then the command
 //! runs with `--url=<subsite>`, the lock is kept again, and the same read
-//! verifies it.
+//! verifies it. On a multisite, every removal (uninstall, reset, delete, a
+//! reinstall's uninstall) first reads `SUBSITE_ACTIVATIONS` again: a site
+//! that activated the plugin on its own since the plan (its pass-1 steps
+//! cover none) stops the item, `state_drifted`, with nothing removed (plan
+//! D14, [`network_drift`]).
 //!
 //! An item that stops is `blocked` when none of its steps ran, else
 //! `failed` ([`stop_outcome`]); [`ItemReport::steps_done`] lists what
@@ -46,7 +50,7 @@
 //! Mutations are never retried (plan §9 rule 5); only reads are.
 //! Decisions ([`decide`], [`boot_verdict`], [`guard_block`],
 //! [`stop_outcome`], [`in_flight_command`], [`halted`], [`lock_lost`],
-//! [`not_sent`], [`routed`]) are pure; the [`Executor`] is the I/O
+//! [`not_sent`], [`routed`], [`network_drift`]) are pure; the [`Executor`] is the I/O
 //! around them.
 //!
 //! **No rollback after a switch** (plan §6.9): a sibling switched off for
@@ -824,6 +828,42 @@ pub(crate) fn routed(subsite: &SubsiteRef, read: Routed) -> std::result::Result<
     ))
 }
 
+/// Why a removal must not run (plan D14): the sites of `network` whose
+/// own activations name the plugin (main file `file`), which no pass-1
+/// step deactivated (each verified one left it inactive there), so they
+/// activated it since the plan. `None` when no site has.
+///
+/// # Arguments
+///
+/// * `network` - A fresh `SUBSITE_ACTIVATIONS` read
+/// * `slug` - The plugin
+/// * `file` - Its main file
+pub(crate) fn network_drift(
+    network: &crate::wp::SubsiteActivations,
+    slug: &Slug,
+    file: &str,
+) -> Option<String> {
+    let ids: Vec<String> = network
+        .sites()
+        .iter()
+        .filter(|site| site.is_active(file))
+        .map(|site| site.id().to_string())
+        .collect();
+    if ids.is_empty() {
+        return None;
+    }
+    let (sites, own) = if ids.len() == 1 {
+        ("site", "its")
+    } else {
+        ("sites", "their")
+    };
+    Some(format!(
+        "the site changed since the plan: {sites} {} of the network activated '{slug}' on \
+         {own} own, so nothing was removed",
+        ids.join(", ")
+    ))
+}
+
 /// An item while its site's plan runs.
 #[derive(Debug, Default)]
 struct ItemRun {
@@ -1256,7 +1296,13 @@ impl<'a, 't> Executor<'a, 't> {
                     slug,
                     cause: Cause::Switch,
                     ..
+                }
+                | Action::DeactivateSubsite {
+                    slug,
+                    cause: Cause::Switch,
+                    ..
                 } = &step.action
+                    && !item.switched.contains(slug)
                 {
                     item.switched.push(slug.clone());
                 }
@@ -1321,6 +1367,9 @@ impl<'a, 't> Executor<'a, 't> {
                 Code::StateDrifted,
                 format!("the site changed since the plan: it shows {observed}, not {before}"),
             );
+        }
+        if let Err((code, message)) = self.network_clear(&step.action, snapshot.as_ref()).await {
+            return stop(code, message);
         }
         // The pre-read may have taken a while: keep the lock right before
         // the command.
@@ -1618,6 +1667,68 @@ impl<'a, 't> Executor<'a, 't> {
             routed(subsite, seen).map_err(|message| SiteError::new(Code::Undetermined, message))
         });
         Ok(decide(index, sent, reread, &seen, &before, &expect))
+    }
+
+    /// Before a removal on a multisite (plan D14): a fresh
+    /// `SUBSITE_ACTIVATIONS` read must show no site of the network with the
+    /// plugin among its own activations ([`network_drift`]); the plan's
+    /// pass-1 steps deactivated those it knew. Any other step, or a single
+    /// site, reads nothing.
+    ///
+    /// # Arguments
+    ///
+    /// * `action` - The step's action
+    /// * `snapshot` - The last read (it names the plugin)
+    ///
+    /// # Errors
+    ///
+    /// The code and message that stop the item before anything is
+    /// removed: the plugin cannot be named, the read failed (its code), or
+    /// a site activated it (`state_drifted`).
+    async fn network_clear(
+        &self,
+        action: &Action,
+        snapshot: Option<&Snapshot>,
+    ) -> std::result::Result<(), (Code, String)> {
+        let removal = matches!(
+            action,
+            Action::Uninstall { .. } | Action::Reset { .. } | Action::Delete { .. }
+        );
+        if !removal || !self.session.probe().facts.multisite {
+            return Ok(());
+        }
+        let slug = action.slug();
+        let unnamed = || {
+            let message = format!("'{slug}' cannot be named in a command; nothing was removed");
+            (Code::Undetermined, message)
+        };
+        let target = snapshot.and_then(|s| s.target(slug)).ok_or_else(unnamed)?;
+        let file = self
+            .session
+            .target(&target)
+            .map_err(|_| unnamed())?
+            .row()
+            .file()
+            .to_string();
+        let network = self
+            .commands
+            .retrying(self.retries, || {
+                self.commands.subsite_activations(self.session, None)
+            })
+            .await
+            .map_err(|error| {
+                let error = SiteError::from(&error);
+                let message = format!(
+                    "the network could not be read before removing '{slug}': {}; nothing was \
+                     removed",
+                    error.message
+                );
+                (error.code, message)
+            })?;
+        match network_drift(&network, slug, &file) {
+            Some(message) => Err((Code::StateDrifted, message)),
+            None => Ok(()),
+        }
     }
 
     /// What `subsite` shows for the plugin whose main file is `file`: a

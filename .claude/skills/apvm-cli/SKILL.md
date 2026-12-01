@@ -654,7 +654,13 @@ identity (see the probe under `apvm site`). Full reference:
   (the plan notes which one runs) and is required to activate both
   (`variant_conflict`). **Multisite:** a network-only plugin
   (`Network: true`) is network-activated without `--network`; `--network`
-  on a single site is `invalid_input`.
+  over a site activation widens it (already network-active: no-op);
+  `--network` on a single site is `invalid_input`. A switch beyond this
+  site asks `network_switch` (`switches a sibling off beyond this site …`):
+  a network-active sibling goes off network-wide on every site, and a
+  network activation also switches the sibling off on each other site
+  that activated it on its own (`switch off backwpup on site N (<url>)`;
+  `--keep-siblings` keeps them, the note naming the sites).
 - **Uninstall / reset / delete** (same flow; always ask): two phases —
   active targets deactivated first (verified), then `wp plugin uninstall`
   / `uninstall --skip-delete` / `delete` in a process that did not load
@@ -673,7 +679,10 @@ identity (see the probe under `apvm site`). Full reference:
   reset both with `--activate`, else `variant_conflict`). On a multisite,
   pass 1 also deactivates the plugin on each other site that activated it
   on its own (`deactivate on site N (<url>)`, `--url`, verified); a
-  reinstall does not activate it there again (note).
+  reinstall or `reset --activate` does not activate it there again
+  (note). Right before each removal the network is read again: a site
+  that activated the plugin since the plan stops the item
+  (`state_drifted`, nothing removed).
 - **Install --zip:** each zip is inspected first (one top-level folder =
   the slug, a `Plugin Name` header; a refused zip is `package_invalid`,
   exit 1, nothing reached) and listed under `Packages` (`PLUGIN VARIANT
