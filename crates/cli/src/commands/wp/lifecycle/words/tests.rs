@@ -504,3 +504,52 @@ fn site_lock_warnings_and_same_install_have_their_kinds() {
         )
     );
 }
+
+#[test]
+fn multisite_steps_notes_and_warnings_name_the_sites() {
+    let subsite = apvm_sites::ops::model::SubsiteRef {
+        id: NonZeroU64::new(2).unwrap(),
+        url: "http://multi.test/sub\u{1b}1/".into(),
+    };
+    let action = Action::DeactivateSubsite {
+        slug: slug("a"),
+        subsite,
+        cause: Cause::Requested,
+    };
+    // The URL comes from the site: escaped.
+    assert_eq!(
+        step_text(&action, &slug("a")),
+        "deactivate on site 2 (http://multi.test/sub\\u{1b}1/)"
+    );
+    assert_eq!(
+        done_text(&action, &slug("a")),
+        "deactivated on site 2 (http://multi.test/sub\\u{1b}1/)"
+    );
+    assert_eq!(action_kind(&action), "deactivate_subsite");
+    let ids = |n: &[u64]| n.iter().map(|n| NonZeroU64::new(*n).unwrap()).collect();
+    assert_eq!(
+        note(&PlanNote::SubsiteActivationsNotRestored {
+            sites: ids(&[2, 3])
+        }),
+        (
+            "subsite_activations_not_restored",
+            "it is deactivated on sites 2, 3 of the network, which had activated it on their \
+             own, and not activated there again"
+                .into()
+        )
+    );
+    assert!(
+        note(&PlanNote::SubsiteActivationsNotRestored { sites: ids(&[4]) })
+            .1
+            .starts_with("it is deactivated on site 4 of")
+    );
+    assert_eq!(
+        warning(&PlanWarning::NetworkOnlyRestore { slug: slug("a") }),
+        (
+            "network_only_restore",
+            "a was active on this site alone, but it is network-only: it is re-activated \
+             network-wide (WordPress activates it on every site of the network)"
+                .into()
+        )
+    );
+}
