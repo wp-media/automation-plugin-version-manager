@@ -289,36 +289,31 @@ async fn sites_without_steps_are_not_contacted_at_apply() {
 }
 
 #[tokio::test]
-async fn a_dry_run_shows_what_this_build_cannot_run_as_blocked() {
-    let one = Arc::new(FakeSite::new(&[("akismet", "active")], probes(1)));
-    let sites = manager(&[("one", &one)]);
-    let check = OperationRequest::Ownership {
+async fn a_lone_ownership_check_is_planned_and_run_as_the_site_policy_says() {
+    // P6.3: `apvm wp ownership` is no longer blocked as unavailable.
+    let check = || OperationRequest::Ownership {
         plugins: named(&["akismet"]),
         fix: false,
     };
+    let one = Arc::new(FakeSite::new(&[("akismet", "active")], probes(1)));
+    let sites = manager(&[("one", &one)]);
     let batch = sites
-        .plan(check, PlanOptions::default(), &all(), &NullReporter)
+        .plan(check(), PlanOptions::default(), &all(), &NullReporter)
         .await
         .unwrap();
     let site = &batch.sites()[0];
     assert_eq!(
         site.items[0].disposition,
-        crate::ops::model::Disposition::Blocked(crate::ops::model::BlockReason::Unavailable(
-            crate::ops::model::Unavailable::OwnershipCheck
-        ))
+        crate::ops::model::Disposition::Act
     );
-    assert!(site.steps.is_empty());
-    // Applying it contacts nobody and reports it blocked: not ok.
-    let before = one.ops();
+    assert_eq!(site.steps.len(), 1);
+    one.with(|state| state.probes.extend(probes(1)));
     let report = sites
         .apply(batch.bind(Vec::new()).unwrap(), &NullReporter)
         .await;
-    assert_eq!(
-        result(&report.sites[0], "akismet"),
-        (Outcome::Blocked, Some(Code::InvalidInput))
-    );
-    assert!(!report.ok());
-    assert_eq!(one.ops(), before);
+    assert_eq!(result(&report.sites[0], "akismet"), (Outcome::Done, None));
+    assert!(report.ok());
+    assert_eq!(one.ops().last().map(String::as_str), Some("own check"));
 }
 
 /// Every event of a run.

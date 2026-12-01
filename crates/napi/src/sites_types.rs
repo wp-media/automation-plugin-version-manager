@@ -26,7 +26,8 @@ use napi_derive::napi;
 pub enum JsOwnershipPolicy {
     /// Check owner, group and group bits; repair without root (the default).
     Mirror,
-    /// As `mirror`, plus the guarded root `chown` for a foreign owner.
+    /// Deprecated: acts as `mirror` (apvm never runs `chown` as root); kept
+    /// so existing inventories load. Reports say so.
     MirrorRoot,
     /// Report only.
     Check,

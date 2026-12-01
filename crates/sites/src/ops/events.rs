@@ -11,7 +11,9 @@ use crate::error::{Error, Result};
 use crate::inventory::ResolvedSite;
 use crate::ops::runner::{Retries, retrying};
 use crate::progress::{CommandEvent, SiteEvent, SiteReporter};
-use crate::remote::{BoxFuture, Execution, Exit, Request, Transport};
+use crate::remote::call::call;
+use crate::remote::steps::{StepOutput, Steps, StepsError, split};
+use crate::remote::{BoxFuture, Execution, Exit, Nonce, Request, Script, Transport};
 use crate::session::{CommandRun, Read, Session, SitePlugins, SiteTarget, TargetOp};
 use crate::wp::{Slug, WpCommand, probe};
 
@@ -172,6 +174,38 @@ impl<'r> SiteCommands<'r> {
         let run = self.reported(BOOT_CHECK, session.run(&WpCommand::boot_check()).await)?;
         self.ran(BOOT_CHECK, &run);
         Ok(run)
+    }
+
+    /// Run `steps` as one script on the session's server (the ownership
+    /// step's checks and repairs, plan §6.8), reported as `label` whatever
+    /// its exit.
+    ///
+    /// # Arguments
+    ///
+    /// * `session` - The site's session (its transport and timeout)
+    /// * `label` - What runs, for the event
+    /// * `steps` - The statements
+    ///
+    /// # Returns
+    ///
+    /// Each statement's output, or why the output cannot be split.
+    ///
+    /// # Errors
+    ///
+    /// The call's transport-level errors ([`call`]).
+    pub(crate) async fn steps(
+        &self,
+        session: &Session<'_>,
+        label: &str,
+        steps: Steps,
+    ) -> Result<std::result::Result<Vec<StepOutput>, StepsError>> {
+        let nonce = Nonce::random();
+        let count = steps.len();
+        let script = Script::steps(nonce.clone(), &steps);
+        let result = call(session.transport(), script, session.timeout()).await;
+        let execution = self.reported(label, result)?;
+        self.executed(label, &execution);
+        Ok(split(&execution, &nonce, count))
     }
 
     /// `result`, its error reported first when the call had started.

@@ -512,30 +512,20 @@ pub enum BlockReason {
 pub enum Unavailable {
     /// Installing a package (arrives with P8.2).
     Install,
-    /// An ownership check on its own, `apvm wp ownership` (arrives with
-    /// P6.3). The check inside a removal runs as a warning
-    /// (`ownership_not_checked`) until then.
-    OwnershipCheck,
 }
 
 impl Unavailable {
     /// What an item whose steps run `actions` needs that this build cannot
-    /// run: any install; or nothing but ownership checks.
+    /// run: any install.
     ///
     /// # Arguments
     ///
     /// * `actions` - The item's steps' actions
     pub(crate) fn of<'a>(actions: impl IntoIterator<Item = &'a Action>) -> Option<Self> {
-        let mut any = false;
-        let mut only_own = true;
-        for action in actions {
-            if matches!(action, Action::Install { .. }) {
-                return Some(Self::Install);
-            }
-            any = true;
-            only_own &= matches!(action, Action::Own { .. });
-        }
-        (any && only_own).then_some(Self::OwnershipCheck)
+        actions
+            .into_iter()
+            .any(|action| matches!(action, Action::Install { .. }))
+            .then_some(Self::Install)
     }
 }
 
@@ -544,7 +534,6 @@ impl std::fmt::Display for Unavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Install => "installing packages is not available in this build yet (P8.2)",
-            Self::OwnershipCheck => "ownership checks are not available in this build yet (P6.3)",
         })
     }
 }
@@ -807,7 +796,7 @@ pub enum Action {
         cause: Cause,
     },
     /// Ownership check (+ repair, as the site's `ownership` policy allows;
-    /// P6.3).
+    /// plan §6.8, [`ownership`](crate::ops::ownership)).
     Own {
         /// The plugin.
         slug: Slug,
