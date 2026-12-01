@@ -53,7 +53,8 @@ const CONFIRMATION_REQUIRED: &str = "confirmation_required";
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Why an inventory command failed. Every failure exits with status 1,
-/// except [`Failure::Unmet`] (1 or 3) and [`Failure::Refused`] (2).
+/// except [`Failure::Unmet`] (1 or 3), [`Failure::Refused`] (2),
+/// [`Failure::Passthrough`] (WP-CLI's) and [`Failure::NotRun`] (255).
 #[derive(Debug)]
 pub enum Failure {
     /// The sites library refused: invalid input (already naming the flags
@@ -114,7 +115,8 @@ pub enum Failure {
         quiet: bool,
     },
     /// A lifecycle run (`apvm wp activate`, …) or its dry run in which some
-    /// item is not done (blocked, failed, unknown) or some site failed:
+    /// item is not done (blocked, failed, unknown) or some site failed
+    /// (also `apvm wp run` on several sites, one not exiting 0):
     /// its report, `--json` included, is already printed with every item's
     /// outcome, so only this summary goes to stderr (exit 1, plan §5.5).
     NotDone {
@@ -128,13 +130,23 @@ pub enum Failure {
     /// means only "definitively not met" (plan §5.5). Otherwise the inner
     /// failure, as is.
     Refused(Box<Failure>),
+    /// `apvm wp run` on one site whose command exited non-zero (plan
+    /// §5.5): apvm exits with WP-CLI's status (1 to 254), printing nothing
+    /// more (WP-CLI's own output, `--json` included, is already shown).
+    Passthrough(u8),
+    /// `apvm wp run` on one site that apvm could not run (refused
+    /// arguments, unknown site, SSH, probe, lock, no confirmation): exits
+    /// 255, so a script tells it from WP-CLI's own status (plan §5.5).
+    /// Otherwise the inner failure, as is.
+    NotRun(Box<Failure>),
 }
 
 impl Failure {
     /// The stable code (plan §4.5): the library's for [`Failure::Sites`].
     pub fn code(&self) -> &'static str {
         match self {
-            Self::Refused(inner) => inner.code(),
+            Self::Refused(inner) | Self::NotRun(inner) => inner.code(),
+            Self::Passthrough(_) => Code::WpCommandFailed.as_str(),
             Self::Sites(error) | Self::Remedied { error, .. } => error.code().as_str(),
             Self::Usage(_) => Code::InvalidInput.as_str(),
             Self::ConfirmationRequired(_) | Self::Prompt(_) => CONFIRMATION_REQUIRED,
@@ -148,31 +160,35 @@ impl Failure {
     }
 
     /// The process exit code: [`Failure::Unmet`]'s own (1 or 3), 2 for
-    /// [`Failure::Refused`], else 1.
+    /// [`Failure::Refused`], WP-CLI's for [`Failure::Passthrough`], 255 for
+    /// [`Failure::NotRun`], else 1.
     pub fn exit_code(&self) -> u8 {
         match self {
-            Self::Unmet { exit, .. } => *exit,
+            Self::Unmet { exit, .. } | Self::Passthrough(exit) => *exit,
             Self::Refused(_) => 2,
+            Self::NotRun(_) => 255,
             _ => 1,
         }
     }
 
-    /// Whether nothing at all may be printed about it (`--quiet`).
+    /// Whether nothing at all may be printed about it (`--quiet`, or
+    /// WP-CLI's own status passed through).
     pub fn is_silent(&self) -> bool {
-        matches!(self, Self::Unmet { quiet: true, .. })
+        matches!(self, Self::Unmet { quiet: true, .. } | Self::Passthrough(_))
     }
 
     /// Whether the command already printed its own report of this failure
     /// (so no `--json` error document follows it).
     fn reported(&self) -> bool {
         match self {
-            Self::Refused(inner) => inner.reported(),
+            Self::Refused(inner) | Self::NotRun(inner) => inner.reported(),
             other => matches!(
                 other,
                 Self::TestFailed { .. }
                     | Self::SitesFailed { .. }
                     | Self::NotDone { .. }
                     | Self::Unmet { .. }
+                    | Self::Passthrough(_)
             ),
         }
     }
@@ -180,7 +196,7 @@ impl Failure {
     /// The located problems: the library's, else none.
     fn problems(&self) -> &[Problem] {
         match self {
-            Self::Refused(inner) => inner.problems(),
+            Self::Refused(inner) | Self::NotRun(inner) => inner.problems(),
             Self::Sites(error) | Self::Remedied { error, .. } => error.problems(),
             _ => &[],
         }
@@ -194,7 +210,7 @@ impl Failure {
     ///
     /// [`Failure::Json`] when serialization fails (not expected).
     pub fn to_json(&self) -> Result<String, Failure> {
-        if let Self::Refused(inner) = self {
+        if let Self::Refused(inner) | Self::NotRun(inner) = self {
             return inner.to_json();
         }
         let message = match self {
@@ -224,7 +240,8 @@ impl std::fmt::Display for Failure {
     /// and a remedy when there is one; otherwise the message itself.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Refused(inner) => write!(f, "{inner}"),
+            Self::Refused(inner) | Self::NotRun(inner) => write!(f, "{inner}"),
+            Self::Passthrough(exit) => write!(f, "the WP-CLI command exited with status {exit}"),
             Self::Sites(error) => f.write_str(&render(error)),
             Self::Remedied { error, remedy } => write!(f, "{}\n  {remedy}", render(error)),
             Self::Usage(message)
@@ -272,6 +289,15 @@ impl Failure {
         match self {
             Self::Refused(_) => self,
             other => Self::Refused(Box::new(other)),
+        }
+    }
+
+    /// This failure as `apvm wp run`'s "could not run it" on one site
+    /// (exit 255); one already so is returned as is.
+    pub fn not_run(self) -> Self {
+        match self {
+            Self::NotRun(_) => self,
+            other => Self::NotRun(Box::new(other)),
         }
     }
 }
@@ -1115,6 +1141,42 @@ mod tests {
             matches!(refused.refused(), Failure::Refused(inner) if matches!(*inner, Failure::Sites(_)))
         );
         assert_eq!(inner().exit_code(), 1);
+    }
+
+    #[test]
+    fn not_run_exits_255_and_is_otherwise_the_failure_it_wraps() {
+        let inner = || name_flags(refused_server(), &[("ssh.port", "--port")]);
+        let not_run = inner().not_run();
+        assert_eq!(not_run.exit_code(), 255);
+        assert!(!not_run.is_silent());
+        assert_eq!(not_run.code(), inner().code());
+        assert_eq!(not_run.to_string(), inner().to_string());
+        assert_eq!(not_run.problems(), inner().problems());
+        assert_eq!(
+            not_run.to_json().expect("serializes"),
+            inner().to_json().expect("serializes")
+        );
+        assert!(!not_run.reported());
+        let reported = Failure::NotDone {
+            message: "m".into(),
+            code: "ssh_timeout",
+        };
+        assert!(reported.not_run().reported());
+        // Wrapping twice does not nest.
+        assert!(
+            matches!(not_run.not_run(), Failure::NotRun(inner) if matches!(*inner, Failure::Sites(_)))
+        );
+    }
+
+    #[test]
+    fn a_passthrough_exits_with_wp_clis_status_silently() {
+        for exit in [1, 2, 254] {
+            let failure = Failure::Passthrough(exit);
+            assert_eq!(failure.exit_code(), exit);
+            assert!(failure.is_silent() && failure.reported());
+            assert_eq!(failure.code(), "wp_command_failed");
+            assert!(failure.problems().is_empty());
+        }
     }
 
     #[test]

@@ -137,7 +137,9 @@
 pub(crate) mod call;
 mod capture;
 mod classify;
-#[cfg(test)]
+// Built for the `test-support` façade too (`crate::test_support`), where
+// only the fake site is used (the items it leaves unused say so).
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) mod fake;
 mod guard;
 pub(crate) mod identity;

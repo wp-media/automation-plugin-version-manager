@@ -59,7 +59,7 @@ use crate::ops::model::{
 use crate::ops::ownership::run::Ownership;
 use crate::ops::ownership::{Allowed, entry_of};
 use crate::ops::plan::{BatchPlan, Bound, MULTISITE_MUTATIONS, PlannedSource, Unbound, plan_gated};
-use crate::ops::report::{ItemReport, Report, SiteError, SiteFailure, SiteReport, SiteWarning};
+use crate::ops::report::{Report, SiteError, SiteFailure, SiteReport, SiteWarning};
 use crate::ops::run::{RunReport, SiteRunReport, WpRun, run_site};
 use crate::ops::runner::{DEFAULT_JOBS, Retries, Runner, fan_out};
 use crate::ops::staging::StagingSite;
@@ -129,8 +129,10 @@ impl SessionOptions {
     }
 }
 
-/// Where each server's transport comes from (a seam for tests).
-pub(crate) trait Transports: Send + Sync {
+/// Where each server's transport comes from (a seam for tests). Reachable
+/// from other crates only through the `test-support` feature
+/// ([`crate::test_support`]).
+pub trait Transports: Send + Sync {
     /// The transport to `server`, shared by its sites.
     ///
     /// # Arguments
@@ -210,7 +212,8 @@ impl SiteManager {
         }
     }
 
-    /// A manager over other transports, reads never retried (tests).
+    /// A manager over other transports, reads never retried (tests; other
+    /// crates' tests with the `test-support` feature).
     ///
     /// # Arguments
     ///
@@ -218,8 +221,8 @@ impl SiteManager {
     /// * `hints` - The hints
     /// * `transports` - Where transports come from
     /// * `jobs` - Sites at once
-    #[cfg(test)]
-    pub(crate) fn with_transports(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_transports(
         inventory: Inventory,
         hints: PluginHints,
         transports: Box<dyn Transports>,
@@ -496,7 +499,7 @@ impl SiteManager {
         let mut reports: Vec<Option<SiteReport>> = plan
             .sites()
             .iter()
-            .map(|site| (site.steps.is_empty()).then(|| planned_only(site)))
+            .map(|site| (site.steps.is_empty()).then(|| SiteReport::planned_only(site)))
             .collect();
         let (sites, problems) = self.sites_to_apply(&plan, &reports);
         let transports = self.transports_for(&sites);
@@ -537,14 +540,7 @@ impl SiteManager {
             });
         }
         let mut sites: Vec<SiteReport> = reports.into_iter().flatten().collect();
-        sites.extend(plan.failed().iter().map(|failure| SiteReport {
-            site: failure.site.clone(),
-            error: Some(failure.error.clone()),
-            items: Vec::new(),
-            files_changed: false,
-            warnings: Vec::new(),
-            wp_user: None,
-        }));
+        sites.extend(plan.failed().iter().map(SiteReport::preflight_failed));
         Report {
             kind: plan.kind(),
             sites,
@@ -1168,26 +1164,6 @@ impl<'t> OpenSite<'t> {
         parse::requires_plugins(&run.output(), resolved)
             .map(|parsed| parsed.value.slugs)
             .map_err(|error| SiteError::from(&error))
-    }
-}
-
-/// A site without steps: its items as planned (nothing to connect for).
-///
-/// # Arguments
-///
-/// * `site` - Its plan
-fn planned_only(site: &SitePlan) -> SiteReport {
-    SiteReport {
-        site: site.site.clone(),
-        error: None,
-        items: site
-            .items
-            .iter()
-            .map(|item| ItemReport::planned(item, None))
-            .collect(),
-        files_changed: false,
-        warnings: Vec::new(),
-        wp_user: None,
     }
 }
 

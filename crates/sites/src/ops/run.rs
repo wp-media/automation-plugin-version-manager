@@ -170,11 +170,14 @@ impl WpRun {
         self.timeout
     }
 
-    /// The command for people and events: `wp` and the arguments, control
-    /// and invisible characters escaped (`wp eval 'a\u{a}b'` stays one
-    /// line).
+    /// The command for people and events: `wp` and the arguments, one
+    /// line with word boundaries showing. Control, invisible and
+    /// non-space whitespace characters are escaped (`\u{a0}`), a backslash
+    /// doubled; a word that is empty or holds whitespace, a quote or a
+    /// backslash is in POSIX single quotes (`wp option update blogname
+    /// 'My Blog' ''`).
     pub fn label(&self) -> String {
-        let words: Vec<String> = self.args.iter().map(|arg| printable(arg)).collect();
+        let words: Vec<String> = self.args.iter().map(|arg| label_word(arg)).collect();
         format!("wp {}", words.join(" "))
     }
 
@@ -197,6 +200,48 @@ impl WpRun {
         }
         Ok(())
     }
+}
+
+/// One argument as [`WpRun::label`] shows it: [`label_text`], in single
+/// quotes (`'` as `'\''`) when it is empty or holds whitespace (Unicode's
+/// included), a quote or a backslash, so a word that looks alike reads
+/// differently (`a b` vs `'a\u{a0}b'`, a newline `'a\u{a}b'` vs a typed
+/// `'a\\u{a}b'`).
+///
+/// # Arguments
+///
+/// * `arg` - The argument
+fn label_word(arg: &str) -> String {
+    let shown = label_text(arg);
+    let quote = arg.is_empty()
+        || arg
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '\'' | '"' | '\\'));
+    if !quote {
+        return shown;
+    }
+    format!("'{}'", shown.replace('\'', "'\\''"))
+}
+
+/// `arg` with nothing ambiguous left: what [`printable`] escapes
+/// (`\u{a}`), whitespace other than an ASCII space as `\u{…}` too
+/// (`\u{a0}`, which looks like a space; a tab `\u{9}`), and a backslash
+/// doubled, so every `\` starts an escape.
+///
+/// # Arguments
+///
+/// * `arg` - The argument
+fn label_text(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len());
+    for c in arg.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            ' ' => out.push(' '),
+            c if c.is_whitespace() => out.extend(c.escape_unicode()),
+            c => out.push_str(&printable(c.encode_utf8(&mut [0; 4]))),
+        }
+    }
+    out
 }
 
 /// An [`Error::InvalidInput`] about a `wp run` request.
