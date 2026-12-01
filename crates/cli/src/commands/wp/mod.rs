@@ -15,6 +15,8 @@
 //!   read everywhere.
 //! - [`lifecycle`]: what the commands that change sites share: plan,
 //!   confirmation, apply, plan and result renderers, `--json`.
+//! - [`run`]: `apvm wp run`, one WP-CLI command passed through (one
+//!   site: raw output and WP-CLI's exit status).
 //!
 //! Every command is a thin front end over `apvm_sites` (plan §8.1): this
 //! module parses arguments, renders, and picks the default locations
@@ -30,6 +32,7 @@ pub mod list;
 pub mod ownership;
 pub mod render;
 pub mod reset;
+pub mod run;
 pub mod status;
 pub mod uninstall;
 
@@ -88,6 +91,10 @@ enum WpAction {
     /// Check plugin files' owner, group and group bits (--fix repairs as
     /// the site's identity, never as root)
     Ownership(ownership::OwnershipArgs),
+    /// Run one WP-CLI command on the selected sites, its arguments after
+    /// `--` taken verbatim (one site: raw output and WP-CLI's exit status,
+    /// 255 when apvm could not run it; commands that may write ask first)
+    Run(run::WpRunArgs),
 }
 
 impl WpArgs {
@@ -105,7 +112,8 @@ impl WpArgs {
             | WpAction::Uninstall(_)
             | WpAction::Reset(_)
             | WpAction::Delete(_)
-            | WpAction::Ownership(_) => false,
+            | WpAction::Ownership(_)
+            | WpAction::Run(_) => false,
         }
     }
 
@@ -133,6 +141,7 @@ impl WpArgs {
             WpAction::Reset(args) => args.execute(context, control_dir).await,
             WpAction::Delete(args) => args.execute(context, control_dir).await,
             WpAction::Ownership(args) => args.execute(context, control_dir).await,
+            WpAction::Run(args) => args.execute(context, control_dir).await,
         }
     }
 }

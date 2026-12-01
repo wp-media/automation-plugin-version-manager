@@ -117,6 +117,10 @@ pub mod progress;
 pub mod remote;
 pub mod session;
 pub mod wp;
+// A fake site and the manager's transport seam for other crates' tests:
+// public only with the `test-support` feature.
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 
 pub use error::{Code, Error, Result};
 pub use hints::{FamilyTraits, PluginHint, PluginHints, ProjectHints, VariantHint, VariantMarker};

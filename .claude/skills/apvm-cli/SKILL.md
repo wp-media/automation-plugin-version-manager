@@ -1,7 +1,7 @@
 ---
 name: apvm-cli
-description: Build, inspect and manage versions of the WP-Media WordPress plugins registered in apvm (BackWPup `free`/`pro-de`/`pro-en`, WP Rocket, Imagify) with the apvm CLI (Automation Plugin Version Manager) and to manage plugins on WordPress sites over SSH. Covers `apvm build` (PR, branch, tag, commit, release), `apvm list` / `apvm info` (registered plugins), `apvm cache` (info/clean/gc/verify/repair/clear), `apvm config` (token, cache dir), `apvm server` / `apvm site` / `apvm group` (the site inventory; `test` checks it, `site unlock` frees a stuck lock), `apvm wp` (list, check, install, activate, remove plugins there; check/fix ownership), `apvm skill`, `apvm update` and `apvm uninstall`. Use when the user mentions apvm, asks to build BackWPup / WP Rocket / Imagify, asks about or invokes any apvm subcommand, or hits an apvm-related error (token, cache, build, SSH, site).
-when_to_use: Trigger on requests like "build backwpup from PR 123", "download the latest release of imagify", "what plugins does apvm know about", "clean the apvm cache", "set my GitHub token for apvm", "update apvm", "install the apvm skill", "add a server or WordPress site to apvm", "put these sites in an apvm group", "which plugins are on the qa sites", "is backwpup-pro active on shop", "activate, deactivate or uninstall backwpup-pro on the qa sites", "fix ownership on qa", or any direct `apvm [subcommand]` invocation. Also for plugin artifact paths under `~/.apvm/` or the WP Media plugin version manager.
+description: Build, inspect and manage versions of the WP-Media WordPress plugins apvm knows (BackWPup `free`/`pro-de`/`pro-en`, WP Rocket, Imagify) with the apvm CLI (Automation Plugin Version Manager), and manage plugins on WordPress sites over SSH. Covers `apvm build` (PR, branch, tag, commit, release), `apvm list`/`info` (registered plugins), `apvm cache` (info/clean/gc/verify/repair/clear), `apvm config` (token, cache dir), `apvm server`/`site`/`group` (the site inventory; `test` checks it, `site unlock` frees a stuck lock), `apvm wp` (list, check, install, activate, remove plugins there; check/fix ownership; `run` any WP-CLI command), `apvm skill`/`update`/`uninstall`. Use when the user mentions apvm, asks to build BackWPup / WP Rocket / Imagify, asks about or runs any apvm subcommand, or hits an apvm-related error (token, cache, build, SSH, site).
+when_to_use: Trigger on requests like "build backwpup from PR 123", "download the latest release of imagify", "what plugins does apvm know about", "clean the apvm cache", "set my GitHub token for apvm", "update apvm", "install the apvm skill", "add a server or WordPress site to apvm", "put these sites in an apvm group", "which plugins are on the qa sites", "is backwpup-pro active on shop", "activate, deactivate or uninstall backwpup-pro on qa", "fix ownership on qa", "run wp cache flush on qa", or any direct `apvm [subcommand]` invocation. Also for plugin artifact paths under `~/.apvm/` or the WP Media plugin version manager.
 allowed-tools: Bash(apvm *)
 ---
 
@@ -535,7 +535,8 @@ identity (see the probe under `apvm site`). Full reference:
 [activate / deactivate](references/sites.md#apvm-wp-activate--deactivate--change-plugins),
 [uninstall / reset / delete](references/sites.md#apvm-wp-uninstall--reset--delete--remove-plugins),
 [install --zip](references/sites.md#apvm-wp-install---zip--install-plugin-zips),
-[ownership](references/sites.md#apvm-wp-ownership--owner-group-and-group-bits).
+[ownership](references/sites.md#apvm-wp-ownership--owner-group-and-group-bits),
+[run](references/sites.md#apvm-wp-run--any-wp-cli-command).
 
 | Subcommand | Arguments |
 |------------|-----------|
@@ -550,6 +551,7 @@ identity (see the probe under `apvm site`). Full reference:
 | `reset` | `TARGETS PLUGINS [--activate [--keep-siblings]] [--allow-file-mods] RUN` — deactivate, then data and translations; files kept (asks first) |
 | `delete` | `TARGETS PLUGINS [--allow-file-mods] RUN` — deactivate, then files; data kept (asks first) |
 | `ownership` | `TARGETS PLUGINS [--fix] RUN` — checks each plugin's files have the plugins directory's owner, group and group bits; `--fix` repairs as the site's identity (`chgrp`, `chmod g+…`), **never as root** |
+| `run` | `TARGETS [--timeout <SECS>] [-y\|--yes] [--json] [-j\|--jobs <N>] [--lock-wait <SECS>] -- <WP-CLI ARGS>…` — one WP-CLI command per site, arguments verbatim, under the site lock |
 
 **PLUGINS** = `<SLUG>… \| --project <NAME> \| --all [--exclude <SLUG>,…]`;
 **RUN** = `[--dry-run] [-y\|--yes] [--json] [-j\|--jobs <N>] [--lock-wait <SECS>]`.
@@ -717,6 +719,27 @@ identity (see the probe under `apvm site`). Full reference:
   A clean check reads `ownership matches (uid 33, gid 33, directories
   g+rwxs, files g+rw)`; repairs show as `repaired: <command>`.
 
+- **Run** (`apvm wp run`; [reference](references/sites.md#apvm-wp-run--any-wp-cli-command)):
+  apvm's flags before `--`, WP-CLI's after (verbatim: no shell reads
+  them). WP-CLI globals other than `--url`, `--skip-plugins`,
+  `--skip-themes`, `--user`, `--format`, `--debug`, `--quiet` are refused
+  (`--exec`, `--require`, `--path`, …), and `shell`, `db cli`, `server`,
+  `package`, editors (`invalid_input`, before connecting). Read-only
+  commands (`plugin list|get|is-active…`, `option get`, `core version`,
+  `search-replace --dry-run`, …) run directly; anything else (`eval`
+  included: `runs arbitrary PHP`) asks `Run `wp …` on N sites: <ids> (may
+  write)? [y/N]`, `-y` without a terminal (`confirmation_required`).
+  Arguments over 131071 bytes (1 MiB together) are refused.
+  Runs as the site's identity and WordPress user (`--user=<ID>` unless
+  given); `--timeout` 1–1500 s. **One site:** WP-CLI's raw stdout/stderr
+  and **its exit status**; 255 = apvm could not run it (refused, SSH,
+  probe, lock, no confirmation) or did not see it end (timeout, lost
+  connection: it may have run in part, outcome unknown). **Several:** a block per site (`── shop ·
+  exit 0`, `  | ` stdout, `  ! ` stderr, escaped), exit 0 only if every
+  site exited 0, else 1. `--json`: `{schema, operation: "run", command,
+  classification, ok, exit, sites: [{site, exit, ok, stdout, stderr,
+  truncated, elapsed_ms, wp_user, error, warnings}], warnings, log}`.
+
 ```sh
 apvm wp list -s shop                         # every plugin on one site
 apvm wp list -g qa backwpup-pro              # one plugin on a group's sites
@@ -740,6 +763,8 @@ apvm wp install -s shop --zip backwpup-pro.zip --force -y           # replace fi
 apvm wp ownership -g qa --project backwpup      # report only
 apvm wp ownership -s ftpsite backwpup-pro --fix # repair as the site's identity
 apvm wp status -g qa backwpup-pro --ownership   # assert ownership (exit 1 if not)
+apvm wp run -s shop -- option get siteurl       # raw output, WP-CLI's exit code
+apvm wp run -g qa -y -- cache flush             # may write: -y without a terminal
 ```
 
 ---
@@ -878,9 +903,12 @@ Required for private repos and PR builds. Recommended for public repos
 | `Error: <kind> '<id>' was not added: its test failed (<code>)…` | `server add`/`site add` tested the record, the test failed, and it was not saved (answered no, or stdin is not a terminal). Fix the problem, or pass `--no-test`. |
 | `Error: N of M sites failed the test` / `site '<id>' failed its test (<code>)` | `site test` (or `server test`) printed every result; at least one failed. Exit 1. With `--json` the report has `"ok": false`. |
 | `Error: N of M sites could not be listed` / `site '<id>' could not be listed (<code>)` | `apvm wp list` showed every site it could list and a `✗ <site>: <code>: …` line for each one it could not, with its `diagnose:` line (`apvm site test <site>` for SSH, sudo and probe codes, which prints remedies; otherwise the run log). Exit 1. |
-| `Error: N of M items not done` (`apvm wp install`/`activate`/`deactivate`/`uninstall`/`reset`/`delete`/`ownership`) | The `Results` table says why per item (`<code>: …`, `stopped at:`). `already_installed`: pick `--if-installed skip\|replace\|reinstall`. `requirements_unmet`: the zip needs a newer PHP/WordPress than the site's. `upload_corrupted`/`insufficient_space`/`staging_failed`: the upload to the server's temp dir failed (rerun; free space; `site test`). `ownership_unfixable`: try `--fix`; a foreign owner needs an administrator to run the printed `run as root:` command under its `precaution:`. `file_mods_disallowed`: the site sets `DISALLOW_FILE_MODS`; add `--allow-file-mods` if changing files there is intended. `health_check_failed`: the plugin broke WordPress and is still active; run the printed `recover:` command (`apvm wp deactivate <slug> -s <site> --no-load`). `site_locked`: another run holds the site; wait, raise `--lock-wait`, or (a stuck lock) `apvm site unlock <site>`. `variant_conflict`: siblings activated together need `--keep-siblings`; two zips (or variants) of one slug cannot both install: pass one. |
+| `Error: N of M items not done` (`apvm wp install`/`activate`/`deactivate`/`uninstall`/`reset`/`delete`/`ownership`) | The `Results` table says why per item (`<code>: …`, `stopped at:`). `already_installed`: pick `--if-installed skip\|replace\|reinstall`. `requirements_unmet`: the zip needs a newer PHP/WordPress than the site's. `upload_corrupted`/`insufficient_space`/`staging_failed`: the upload to the server's temp dir failed (rerun; free space; `site test`). `ownership_unfixable`: for `wp ownership`, try `--fix`; a foreign owner needs an administrator to run the printed `run as root:` command under its `precaution:`. `file_mods_disallowed`: the site sets `DISALLOW_FILE_MODS`; add `--allow-file-mods` if changing files there is intended. `health_check_failed`: the plugin broke WordPress and is still active; run the printed `recover:` command (`apvm wp deactivate <slug> -s <site> --no-load`). `site_locked`: another run holds the site; wait, raise `--lock-wait`, or (a stuck lock) `apvm site unlock <site>`. `variant_conflict`: siblings activated together need `--keep-siblings`; two zips (or variants) of one slug cannot both install: pass one. |
 | `Error: invalid plugin package '<file>': …` (`apvm wp install --zip`) | The zip breaks an inspection rule (not a zip, several top-level folders, no `Plugin Name` header, too large, unsafe paths…). Nothing was sent. Fix or rebuild the zip. |
 | `the lock of site '<id>' changed since it was shown …` / `… is not the site identity's lock (…); nothing removed` | `apvm site unlock`: another run took the site while you were confirming (rerun to see the new holder), or the entry at the lock's name belongs to another account or is no lock directory (its owner or an administrator must remove it). Exit 1, nothing removed. |
+| `` `wp …` needs a confirmation (may write), but stdin is not a terminal: pass -y to run it `` (`apvm wp run`) | The command is not read-only (`eval`: `runs arbitrary PHP …`). Nothing ran; with one site the exit is 255. Rerun with `-y` if it is meant to write. |
+| `Error: <site>: <code>: …` exit 255 / `Error: N of M sites exited non-zero` (`apvm wp run`) | One site: apvm could not run the command (its `diagnose:` line says where to look), or with `timeout` / `ssh_connection_lost` did not see it end (it may have run in part: check the site before rerunning a write); any other exit is WP-CLI's own. Several: the blocks show each site's output; `not run` blocks give the code. |
+| `<WP-CLI ARGS>[<i>]: …` (`apvm wp run`) | That argument is refused (a WP-CLI global such as `--exec`/`--require`/`--path`, an interactive or long-running command). Remove it; `--url`, `--user`, `--skip-plugins`, `--skip-themes`, `--format`, `--debug`, `--quiet` are allowed. |
 | `this run needs a confirmation (…), but stdin is not a terminal: pass -y …` | A switch of BackWPup free/pro, an install with `replace`/`reinstall`, an uninstall, reset or delete asks first; stdin is not a terminal. Review the printed plan, then rerun with `-y` (or `--dry-run`). |
 | `Error: N of M checks not met` / `… could not be made` (exit 1 / 3) | `apvm wp status`/`is-*`: the table's `✗` rows were definitively not met (exit 1), or only `?` rows remain (unreachable site, probe failed, `pro-?`: exit 3; rerun, or `apvm site test <site>`). With `--quiet` nothing is printed: read the exit code. |
 | `Error: invalid server '<id>':` + one `--flag: …` line per problem | The listed flag values break a rule (see [references/sites.md](references/sites.md)); nothing was written. |
@@ -921,8 +949,8 @@ apvm cache verify           # integrity check (exits 1 on issues)
 - [references/sites.md](references/sites.md) — the site inventory,
   `apvm server`, `apvm site` (incl. `unlock`), `apvm group`, `apvm wp
   list`, `apvm wp status|is-installed|is-active`, `apvm wp
-  install|activate|deactivate|uninstall|reset|delete` and `apvm wp
-  ownership` (flags, rules, output, `--json`, error codes).
+  install|activate|deactivate|uninstall|reset|delete`, `apvm wp ownership` and
+  `apvm wp run` (flags, rules, output, `--json`, error codes).
 - Source of truth: `crates/cli/src/main.rs`, `crates/cli/src/commands/*.rs`,
   and `crates/cli/README.md` in this repo.
 - Always trust `apvm <command> --help` over this file when they disagree —

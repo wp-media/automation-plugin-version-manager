@@ -16,6 +16,7 @@ use crate::ops::model::{
 use crate::ops::ownership::Rung;
 use crate::ops::plan::{BatchPlan, Bound, plan};
 
+#[cfg(test)]
 mod multisite;
 use crate::progress::{ClosureReporter, NullReporter};
 use crate::remote::fake::{FakeStep, FakeTransport, Reply};
@@ -323,8 +324,9 @@ pub(crate) const STAGING_DIR: &str = "/tmp/apvm.Ab3dE6gH9k";
 /// Another holder's lock, as the lock script describes it.
 pub(crate) const OTHER_HOLDER: &str = "lock 33\n| token=0123456789abcdef0123456789abcdef\n| by=other@host\n| pid=7\n| operation=delete\n| started=2026-11-30T10:00:00Z\n";
 
-/// A fake WordPress site: answers probes from a queue, then WP-CLI
-/// commands from its state.
+/// A fake WordPress site: answers probe steps from a queue
+/// ([`is_probe_step`]; dropping it with replies left fails the test), and
+/// everything else from its state.
 #[derive(Default)]
 pub(crate) struct FakeSite {
     /// Its state.
@@ -388,7 +390,9 @@ impl FakeSite {
     /// * `script` - The WP-CLI script's text
     fn answer(&self, script: &str) -> Reply {
         let mut state = self.state.lock().unwrap();
-        if let Some(reply) = state.probes.pop_front() {
+        if is_probe_step(script)
+            && let Some(reply) = state.probes.pop_front()
+        {
             return reply;
         }
         if script.contains("'apvm-lock-") {
@@ -499,6 +503,41 @@ impl FakeSite {
             }
         }
         Reply::status(1, "", "Error: unknown command\n")
+    }
+}
+
+/// Text only a probe step's script has (plan §6.2): H's `id -un`, the
+/// primary-group check's and H's `id -g`, I's `cli version`, W's
+/// [`SITE_FACTS`](crate::wp::snippets::SITE_FACTS), C's first check
+/// (`test -w` of the plugins directory; not `df -Pk`, which staging's
+/// space check sends too).
+const PROBE_MARKERS: [&str; 5] = [
+    "id -un </dev/null",
+    "id -g </dev/null",
+    "'cli' 'version'",
+    "plugin_dir_realpath",
+    "test -w '",
+];
+
+/// Whether `script` is one of a probe's steps: only those take a queued
+/// probe reply, so a queued reply never answers another command.
+///
+/// # Arguments
+///
+/// * `script` - The script's text
+fn is_probe_step(script: &str) -> bool {
+    PROBE_MARKERS.iter().any(|marker| script.contains(marker))
+}
+
+impl Drop for FakeSite {
+    /// Fail the test that queued probe replies nobody asked for: such a
+    /// test assumed a probe that never ran.
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        let left = self.state.get_mut().map_or(0, |state| state.probes.len());
+        assert_eq!(left, 0, "{left} queued probe replies were never used");
     }
 }
 

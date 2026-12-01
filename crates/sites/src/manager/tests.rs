@@ -708,6 +708,8 @@ async fn bad_targets_and_requests_are_errors_before_any_site_is_contacted() {
     // Not even probed.
     assert_eq!(one.state.lock().unwrap().probes.len(), queued);
     assert!(one.ops().is_empty() && one.scripts().is_empty());
+    // Left unused on purpose: the fake fails a test that leaves any.
+    one.with(|state| state.probes.clear());
 }
 
 #[test]
@@ -1216,17 +1218,9 @@ async fn plan_aliases(b_tmp: Option<&str>) -> BatchPlan<Unbound> {
         }
         inventory.add_site(site).unwrap();
     }
-    // One fake answers both sites of `srv`, one at a time (1 job): each
-    // probe, then its `plugin list`, queued in that order.
-    let list = || {
-        let rows = [("akismet".to_string(), "active".to_string())];
-        Reply::ok(crate::ops::apply::tests::list_json(&rows, false))
-    };
-    let mut queue = probes(1);
-    queue.push(list());
-    queue.extend(probes(1));
-    queue.push(list());
-    let srv = Arc::new(FakeSite::new(&[("akismet", "active")], queue));
+    // One fake answers both sites of `srv`, one at a time (1 job): a probe
+    // queued for each; their `plugin list`s come from its state.
+    let srv = Arc::new(FakeSite::new(&[("akismet", "active")], probes(2)));
     let other = Arc::new(FakeSite::new(&[("akismet", "active")], probes(1)));
     let fakes = HashMap::from([("srv".to_string(), srv), ("other".to_string(), other)]);
     let sites = SiteManager::with_transports(

@@ -352,13 +352,19 @@ impl WpCli {
     /// # Errors
     ///
     /// [`Error::InvalidInput`] (located as `args[<i>]`) when `arg` holds
-    /// NUL, sets a refused global parameter, or is a leading alias.
+    /// NUL, sets a refused global parameter, is a leading alias or too
+    /// long for one remote argument; (located as `args`) when the
+    /// arguments together would no longer fit one remote command.
     #[must_use = "the builder returns the changed command"]
     pub fn arg(mut self, arg: &str) -> Result<Self> {
         let first = self.args.is_empty();
         if let Err(reason) = allowlist::wp_cli_arg(arg, first) {
             let location = format!("args[{}]", self.args.len());
             return Err(invalid(WP_SUBJECT, &location, reason));
+        }
+        let total = self.args.iter().map(String::len).sum::<usize>() + arg.len();
+        if let Err(reason) = allowlist::wp_cli_args_len(total) {
+            return Err(invalid(WP_SUBJECT, "args", reason));
         }
         self.args.push(arg.to_string());
         Ok(self)
@@ -974,6 +980,36 @@ apvm_t=$( { { exec >/dev/null; exec sleep 305; } & echo "$!"; exec >/dev/null; w
         assert_eq!(
             error.to_string(),
             "invalid WP-CLI command: args[1]: contains U+0000 (NUL)"
+        );
+    }
+
+    #[test]
+    fn wp_cli_args_must_fit_one_remote_command() {
+        let longest = "a".repeat(allowlist::WP_CLI_ARG_MAX_BYTES);
+        assert!(shop(0o755).arg(&longest).is_ok());
+        let error = shop(0o755)
+            .args(["ok", &format!("{longest}a")])
+            .unwrap_err();
+        assert_eq!(error.code(), Code::InvalidInput);
+        assert!(
+            error.to_string().starts_with(&format!(
+                "invalid WP-CLI command: args[1]: is {} bytes; at most",
+                allowlist::WP_CLI_ARG_MAX_BYTES + 1
+            )),
+            "{error}"
+        );
+        // Each one fits, but not all of them together.
+        let count = allowlist::WP_CLI_ARGS_MAX_BYTES / longest.len();
+        let fits = vec![longest.as_str(); count];
+        assert!(shop(0o755).args(&fits).is_ok());
+        let mut over = fits.clone();
+        over.push(&longest);
+        let error = shop(0o755).args(&over).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with("invalid WP-CLI command: args: are "),
+            "{error}"
         );
     }
 

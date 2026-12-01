@@ -7,8 +7,9 @@ site and group commands (`apvm server …`, `apvm site …`, `apvm group …`)
 the read-only plugin commands, `apvm wp list`, `apvm wp status`,
 `apvm wp is-installed` and `apvm wp is-active`, `apvm wp install
 --zip` / `activate` / `deactivate` / `uninstall` / `reset` / `delete`,
-which change plugins, and `apvm wp ownership`, which checks and repairs
-plugin files' ownership; installing apvm builds comes later.
+which change plugins, `apvm wp ownership`, which checks and repairs
+plugin files' ownership, and `apvm wp run`, any WP-CLI command;
+installing apvm builds comes later.
 
 Only the connection tests and `apvm wp` connect to your servers: `apvm
 server test`, `apvm site test`, the test `server add` / `site add` run
@@ -20,7 +21,8 @@ before saving (see
 [`apvm wp activate | deactivate`](#apvm-wp-activate--deactivate--change-plugins),
 [`apvm wp uninstall | reset | delete`](#apvm-wp-uninstall--reset--delete--remove-plugins),
 [`apvm wp install --zip`](#apvm-wp-install---zip--install-plugin-zips),
-[`apvm wp ownership`](#apvm-wp-ownership--owner-group-and-group-bits) and
+[`apvm wp ownership`](#apvm-wp-ownership--owner-group-and-group-bits),
+[`apvm wp run`](#apvm-wp-run--any-wp-cli-command) and
 [`apvm site unlock`](#site-unlock).
 Every other inventory command reads or edits the file only. Removing a site, a server or a group changes nothing on the machine
 itself. Like every apvm command run on a
@@ -1309,4 +1311,115 @@ site, refused input; 2 clap errors.
 apvm wp ownership -g qa --project backwpup             # report only
 apvm wp ownership -s ftpsite backwpup-pro --fix        # repair as ftpuser
 apvm wp ownership --all-sites --all --fix --dry-run --json
+```
+
+## `apvm wp run` — any WP-CLI command
+
+```
+apvm wp run TARGETS [--timeout <SECS>] [-y|--yes] [--json] [-j|--jobs <N>] [--lock-wait <SECS>] -- <WP-CLI ARGS>…
+```
+
+Runs **one** WP-CLI command on each site. Everything after `--` is
+WP-CLI's, taken verbatim (`-y`, `--json` there are WP-CLI's, not apvm's):
+each argument is a quoted word of a script fed on stdin, so quotes,
+backslashes, newlines, `$()`, `;` arrive as typed; no shell reads them.
+Per site: probe (all targets first; sites of one install share its lock,
+`warn: … are one WordPress install`), the **site lock** (`--lock-wait`,
+default 60; busy → `site_locked`), then the command as the site's
+identity with apvm's `--path`, the site's `--url` and its WordPress user
+(`--user=<ID>`, unless the arguments carry `--user=…` or the site has
+`wp_user: false`; none found → it runs without one, `warn: … no WordPress
+user …`). Never retried. `--timeout` 1–1500 s (default: the site's
+command timeout; a longer site setting is used as 1500 with a `warn:`).
+A lost or timed-out call leaves the lock to expire (30 min). Each run
+writes `~/.apvm/logs/sites/<UTC time>-run.log` (mode `0600`), which keeps
+WP-CLI's arguments and output verbatim: a secret typed in the command or
+printed by it ends up there too.
+
+- **Refused before connecting** (`invalid_input`, `<WP-CLI ARGS>[<i>]: …`):
+  an argument over 131071 bytes (Linux's per-argument limit) or arguments
+  over 1 MiB together;
+  WP-CLI global parameters except `--url=…` (a valid site URL),
+  `--skip-plugins[=…]`, `--skip-themes[=…]`, `--user=…`, `--format=…`,
+  `--debug[=…]`, `--quiet`; so `--exec`, `--require`, `--path`, `--ssh`,
+  `--http`, `--allow-root`, `--prompt`, `--context`, `--no-…` forms, a
+  leading `@alias`, anywhere (after a WP-CLI `--` too). Commands `shell`,
+  `db cli|connect`, `server`, `cli update`, `package …`, editors (`post
+  edit`, `config edit`, `--edit`), `plugin uninstall --deactivate`,
+  `plugin deactivate --uninstall` (use `apvm wp uninstall`).
+- **Read-only** (run without asking): `plugin list|get|status|is-installed|
+  is-active|path`, `theme list|get|status`, `option get|list|pluck`, `core
+  version|is-installed|check-update|verify-checksums`, `config
+  get|list|has`, `user list|get`, `post list|get`, `post meta get|list`,
+  `term list|get`, `comment list|get|count`, `site list`, `cron event
+  list`, `cron schedule list`, `db size|tables`, `transient get`, `rewrite
+  list`, `role list`, `language core|plugin|theme list`, `cli
+  version|info`, `help`, `search-replace … --dry-run` without
+  `--export`/`--log`. **Everything else may write**, `eval` included.
+- **Confirmation** (may-write): `Run `wp cache flush` on 2 sites: shop,
+  blog (may write)? [y/N]` on stderr (at most 10 ids, then `and N more`);
+  `eval`/`eval-file` say `(runs arbitrary PHP as the site's owner: it may
+  change anything)`. A word that is empty or holds whitespace, a quote or
+  a backslash is shown in single quotes (`wp option update blogname 'My
+  Blog'`; `\` doubled, whitespace other than a space as `\u{a0}`).
+  Sites that are one WordPress install get their `warn:` before the
+  question (or the refusal), not again after the run.
+  Without a terminal `-y` is required (`confirmation_required`; nothing
+  ran). Declined → `Aborted. Nothing changed.` (exit 0; `--json`: the
+  aborted document). The classifier is a guard against mistakes, not a
+  sandbox: arguments are taken verbatim, so `-- plugin delete x` deletes.
+
+### Output
+
+- **One site:** WP-CLI's stdout and stderr byte for byte (not escaped),
+  then any warnings on stderr as apvm's `warn  <site>: …` lines; progress
+  only on a terminal. apvm exits with WP-CLI's status (`apvm wp run -s
+  shop -- plugin is-active x && …`). When apvm could not run it, or did
+  not see it end: `Error: <site>: <code>: …` + `diagnose:`, exit 255.
+- **Several sites:** one block per site on stdout, every byte from the
+  site escaped (`\u{1b}`; tabs kept), then the run's `warn:` lines (a
+  same-install warning once, after the probes) and the summary:
+
+```
+── single · exit 0 · as admin (#1, picked)
+  | http://single.test
+── blog · exit 1
+  ! Error: The 'hello' plugin is not active.
+── plainsite · not run
+  ✗ sudo_password_required: sudo asks 'plain' for a password …
+    diagnose: apvm site test plainsite
+1 exited 0, 1 exited non-zero, 1 not run. Log: /home/me/.apvm/logs/sites/2026-12-01T04-25-33Z-run.log
+Error: 1 of 3 sites exited non-zero; 1 of 3 sites not run
+```
+
+`  | ` = stdout, `  ! ` = stderr, `  … stdout was cut at the transport's
+limit` (8 MiB stdout, 1 MiB stderr), `  warn:` = the site's warnings.
+
+### `--json`
+
+`{schema: 1, operation: "run", command: [arg], classification:
+"read-only"|"may-write", ok, exit, sites: [{site, exit, ok, stdout,
+stderr, truncated, elapsed_ms, wp_user: {id, login, source} | null, error:
+{code, message} | null, warnings: [{kind, message}]}], warnings: [{kind,
+message}], log}` (any number of sites; `stdout`/`stderr` raw text, `null`
+when it did not run; invalid UTF-8 as U+FFFD). Warning kinds:
+`wp_user_missing`, `timeout_clamped`, `stale_lock_removed`,
+`lock_left_in_flight`, …; batch: `targets`, `same_install`. Declined:
+`{schema, operation: "run", aborted: true, ok: true}`.
+
+### Exit codes
+
+| Exit | One site | Several sites |
+|------|----------|---------------|
+| 0 | WP-CLI exited 0; declined | every site exited 0; declined |
+| 1–254 | WP-CLI's own status (its 255 arrives as 254) | 1: a site exited non-zero or did not run; refused input; `confirmation_required` |
+| 255 | apvm could not run it: refused arguments, unknown site, unreadable inventory, SSH, probe, lock, `confirmation_required`; or did not see it end: a timeout or a lost connection (`timeout`, `ssh_connection_lost`), where the command may have run in part and its outcome is unknown | — |
+| 2 | clap: no target, no `--`, nothing after it, a bad `--timeout`/`-j`/`--lock-wait` | same |
+
+```sh
+apvm wp run -s shop -- option get siteurl                 # raw output, WP-CLI's exit code
+apvm wp run -s shop -- plugin is-active akismet && echo active
+apvm wp run -g qa --json -- plugin list --format=json     # apvm flags before --, WP-CLI's after
+apvm wp run -g qa -y -- cache flush                       # may write: -y without a terminal
+apvm wp run -s shop -y --timeout 600 -- eval 'echo get_bloginfo("name");'
 ```

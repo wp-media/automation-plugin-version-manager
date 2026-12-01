@@ -27,7 +27,7 @@ use crate::progress::{ClosureReporter, NullReporter};
 use crate::remote::BoxFuture;
 use crate::session::Session;
 use crate::wp::probe::SiteProbe;
-use crate::wp::probe::tests::site;
+use crate::wp::probe::tests::{Host, happy, site};
 
 /// Write `<slug>-<version>.zip` (`<slug>/<slug>.php` with `version`) into
 /// `dir` and inspect it with the test hints.
@@ -443,6 +443,31 @@ async fn a_fresh_install_stages_installs_verifies_checks_ownership_and_cleans_up
         "{commands:?}"
     );
     assert!(commands.contains(&format!("wp plugin install {}", zip_path(1))));
+}
+
+#[tokio::test]
+async fn a_queued_probe_never_answers_the_staging_space_check() {
+    // Staging's space check sends `df -Pk` as probe step C does: the fake
+    // answers it from its state, leaving the queued probe untouched.
+    let dir = tempfile::tempdir().unwrap();
+    let req = install_req(
+        vec![package(dir.path(), "akismet", "5.0")],
+        IfInstalled::Fail,
+        None,
+    );
+    let queued = happy(&Host::deploy());
+    let count = queued.len();
+    let (executed, fake, _) = apply(req, &[], |state| state.probes.extend(queued)).await;
+    let report = &executed.report;
+    assert_eq!(
+        result(report, "akismet"),
+        (Outcome::Done, None),
+        "{report:?}"
+    );
+    assert!(fake.ops().contains(&"stage space".to_string()));
+    assert_eq!(fake.state.lock().unwrap().probes.len(), count);
+    // Left unused on purpose: the fake fails a test that leaves any.
+    fake.with(|state| state.probes.clear());
 }
 
 #[tokio::test]
