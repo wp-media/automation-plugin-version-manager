@@ -140,10 +140,11 @@ fn the_script_is_one_constant_word_with_the_30_minute_rule() {
     assert!(LOCK.contains("mv -n -T -- \"$w/l\" \"$L\""));
     assert!(!LOCK.contains("mv -T"));
     // Recursive removal: only the directory this script's own `mktemp -d`
-    // holds, and a lock it just made whose holder it could not write.
+    // holds; a lock whose holder it could not write is only `rmdir`ed
+    // (it may be another run's by then).
     assert!(LOCK.contains("w=$(mktemp -d \"./apvm-lock-brk.XXXXXXXXXX\") || return 1"));
     assert!(LOCK.contains("rm -rf -- \"$w\" && return 0"));
-    assert_eq!(LOCK.matches("rm -rf").count(), 2);
+    assert_eq!(LOCK.matches("rm -rf").count(), 1);
     // Holder lines are marked, so none can pass for a marker.
     assert!(LOCK.contains("head -n 8 \"$L/holder\" | sed \"s/^/| /\""));
     // The lock is a private directory.
@@ -671,6 +672,85 @@ mod script {
         let foreign = run(tmp, refresh(&mine)).await;
         assert_eq!(foreign.status, LOCK_BUSY, "{foreign:?}");
         assert!(!current(&foreign).directory);
+    }
+
+    #[tokio::test]
+    async fn a_refresh_never_claims_a_lock_that_changed_under_its_touch() {
+        let root = safe_tempdir();
+        let tmp = root.path();
+        let lock = tmp.join(name().as_str());
+        let mine = token(TOKEN);
+        let refresh = ["refresh", TOKEN];
+        // A stale break moves the lock aside between the token check and
+        // the touch: `touch -c` on the missing name succeeds, but the lock
+        // is gone.
+        assert!(take(tmp, &mine).await.success());
+        let aside = root.path().join("aside");
+        let shim = format!(
+            "touch() {{ command mv \"$L\" '{}'; command touch \"$@\"; }}",
+            aside.display()
+        );
+        let out = shimmed(tmp, &shim, &refresh);
+        assert_eq!(out.status.code(), Some(LOCK_ABSENT), "{out:?}");
+        assert!(!lock.exists());
+        std::fs::remove_dir_all(&aside).unwrap();
+        // ... and another run takes the name before the touch: its lock is
+        // described, never claimed.
+        assert!(take(tmp, &mine).await.success());
+        let other = "fedcba9876543210fedcba9876543210";
+        let shim = format!(
+            "touch() {{ command rm -rf \"$L\"; command mkdir \"$L\"; \
+             printf 'token={other}\\n' >\"$L/holder\"; command touch \"$@\"; }}"
+        );
+        let out = shimmed(tmp, &shim, &refresh);
+        assert_eq!(out.status.code(), Some(LOCK_CHANGED), "{out:?}");
+        let current = parse(&out.stdout).unwrap().current.unwrap();
+        assert_eq!(current.token(), Some(&token(other)));
+    }
+
+    #[tokio::test]
+    async fn a_holder_that_cannot_be_written_never_removes_another_runs_lock() {
+        let root = safe_tempdir();
+        let tmp = root.path();
+        let lock = tmp.join(name().as_str());
+        // The holder's write fails (a shimmed `date`), and by then the new
+        // lock was moved away and another run took the name.
+        let away = root.path().join("away");
+        let other = "fedcba9876543210fedcba9876543210";
+        let shim = format!(
+            "date() {{ command mv \"$L\" '{}'; command mkdir -m 700 \"$L\"; \
+             printf 'token={other}\\n' >\"$L/holder\"; return 1; }}",
+            away.display()
+        );
+        let out = shimmed(tmp, &shim, &TAKE);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let file = std::fs::read_to_string(lock.join("holder")).unwrap();
+        assert_eq!(
+            file,
+            format!("token={other}\n"),
+            "the other run's lock stays"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("apvm: cannot write the holder of "),
+            "{stderr}"
+        );
+        assert!(stderr.contains("; it expires after 30 minutes"), "{stderr}");
+        // Nothing at the name: nothing removed, nothing said to be left.
+        std::fs::remove_dir_all(&lock).unwrap();
+        std::fs::remove_dir_all(&away).unwrap();
+        let shim = format!(
+            "mkdir() {{ command mkdir \"$@\"; s=$?; [ $s = 0 ] && command mv \"$L\" '{}'; \
+             return $s; }}",
+            away.display()
+        );
+        let out = shimmed(tmp, &shim, &TAKE);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(
+            !String::from_utf8_lossy(&out.stderr).contains("expires"),
+            "{out:?}"
+        );
+        assert!(away.exists() && !lock.exists());
     }
 
     #[tokio::test]
