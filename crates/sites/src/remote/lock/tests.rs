@@ -709,6 +709,31 @@ mod script {
     }
 
     #[tokio::test]
+    async fn a_holder_that_cannot_be_written_removes_only_a_lock_proven_its_own() {
+        let root = safe_tempdir();
+        let tmp = root.path();
+        // The write fails after the token line (a failing `date`): the
+        // lock is this run's by its token, so it is removed, nothing left.
+        let out = shimmed(tmp, "date() { return 1; }", &TAKE);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("apvm: cannot write the holder of "),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("expires"), "{stderr}");
+        assert!(names(tmp).is_empty(), "{:?}", names(tmp));
+        // The holder lost its token (an empty file): nothing proves the
+        // lock this run's, so it is left to expire, and said so.
+        let shim = "date() { : >\"$L/holder\"; return 1; }";
+        let out = shimmed(tmp, shim, &TAKE);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("; it expires after 30 minutes"), "{stderr}");
+        assert_eq!(names(tmp), [name().as_str()]);
+    }
+
+    #[tokio::test]
     async fn a_holder_that_cannot_be_written_never_removes_another_runs_lock() {
         let root = safe_tempdir();
         let tmp = root.path();

@@ -204,6 +204,9 @@ pub(crate) struct FakeState {
     pub(crate) lock: FakeLock,
     /// How long each lifecycle command takes (tokio's clock).
     pub(crate) slow: Duration,
+    /// `plugin list` hides a regular plugin behind a must-use one of the
+    /// same name, as WP-CLI does (only `REGULAR_PLUGINS` shows it).
+    pub(crate) shadowing: bool,
 }
 
 /// A [`FakeSite`]'s site lock: who holds it, and its faults.
@@ -316,7 +319,21 @@ impl FakeSite {
                 state.reads_fail = state.reads_fail.saturating_sub(1);
                 return Reply::status(255, "", LOST);
             }
-            return Reply::ok(list_json(&state.plugins, regular));
+            let shown: Vec<(String, String)> = state
+                .plugins
+                .iter()
+                .filter(|(slug, status)| {
+                    regular
+                        || !state.shadowing
+                        || status == "must-use"
+                        || !state
+                            .plugins
+                            .iter()
+                            .any(|(s, st)| s == slug && st == "must-use")
+                })
+                .cloned()
+                .collect();
+            return Reply::ok(list_json(&shown, regular));
         }
         if script.contains("'option' 'get' 'siteurl'") {
             state.ops.push("boot".into());
@@ -535,9 +552,16 @@ fn change(state: &mut FakeState, op: &str, slug: &str, network: bool) {
 /// * `slug` - The plugin
 /// * `status` - Its new status
 fn set(state: &mut FakeState, slug: &str, status: &str) {
+    // A must-use plugin of the same name is never the one changed.
     if status == "absent" {
-        state.plugins.retain(|(s, _)| s != slug);
-    } else if let Some(row) = state.plugins.iter_mut().find(|(s, _)| s == slug) {
+        state
+            .plugins
+            .retain(|(s, st)| s != slug || st == "must-use");
+    } else if let Some(row) = state
+        .plugins
+        .iter_mut()
+        .find(|(s, st)| s == slug && st != "must-use")
+    {
         row.1 = status.into();
     } else {
         state.plugins.push((slug.into(), status.into()));
@@ -1959,4 +1983,82 @@ fn a_lost_lock_blocks_untouched_items_and_fails_started_ones() {
         (Outcome::Blocked, Code::SiteLocked)
     );
     assert_eq!(lock_lost("x", true).outcome, Outcome::Failed);
+}
+
+#[tokio::test]
+async fn the_lock_is_kept_between_the_list_and_the_regular_read() {
+    // akismet is both a must-use file and a regular plugin: the list
+    // shadows it, so each observation reads `REGULAR_PLUGINS` after the
+    // list, with a keep between the two reads.
+    let rows = [("akismet", "must-use"), ("akismet", "inactive")];
+    let probe = probed(None).await;
+    let shown = list(&[("akismet", "must-use")]);
+    let mut input = SiteInput::new("single", PlanFacts::of(&probe), shown);
+    input.requires.insert(slug("akismet"), Vec::new());
+    let regular = list_json(&[("akismet".into(), "inactive".into())], true);
+    input.regular = Some(
+        parse::regular_plugins(&CommandOutput::new(0, regular.as_bytes(), b""))
+            .unwrap()
+            .value,
+    );
+    let batch = plan(
+        activate(&["akismet"]),
+        PlanOptions::default(),
+        &hints(),
+        &[input],
+    )
+    .unwrap();
+    assert!(batch.is_complete());
+    let plan = batch.bind(Vec::new()).unwrap();
+    let steps = plan.sites()[0].steps.len();
+    // Lost at the keep between the pre-read's two reads (or right before
+    // the command): nothing is sent, and no keep follows the loss.
+    let fake = FakeSite::new(&rows, Vec::new());
+    fake.with(|state| state.shadowing = true);
+    let session = Session::new(&fake, probe.clone(), Duration::from_secs(60));
+    let lock = MemoryLock::new(Some(2));
+    let run = |lock| {
+        Executor::new(
+            &session,
+            &plan.sites()[0],
+            plan.sources(),
+            &crate::progress::NullReporter,
+            Retries::NONE,
+        )
+        .with_heartbeat(lock)
+    };
+    let executed = run(&lock).execute().await;
+    assert_eq!(fake.ops(), ["list", "regular"]);
+    assert_eq!(lock.beats(), 2, "no beat after the loss");
+    assert_eq!(
+        result(&executed.report, "akismet"),
+        (Outcome::Blocked, Some(Code::SiteLocked))
+    );
+    // Kept: one more beat between the two reads of each observation (the
+    // pre-read and each command's re-read).
+    let fake = FakeSite::new(&rows, Vec::new());
+    fake.with(|state| state.shadowing = true);
+    let session = Session::new(&fake, probe, Duration::from_secs(60));
+    let lock = MemoryLock::new(None);
+    let executed = Executor::new(
+        &session,
+        &plan.sites()[0],
+        plan.sources(),
+        &crate::progress::NullReporter,
+        Retries::NONE,
+    )
+    .with_heartbeat(&lock)
+    .execute()
+    .await;
+    assert!(executed.report.ok(), "{:?}", executed.report);
+    let pairs = fake.ops().iter().filter(|op| *op == "regular").count();
+    // Lifecycle commands are re-read (a keep before each); the boot check
+    // is not.
+    let reread = fake
+        .ops()
+        .iter()
+        .filter(|op| !["list", "regular", "boot"].contains(&op.as_str()))
+        .count();
+    assert_eq!((pairs, reread), (2, 1), "{:?}", fake.ops());
+    assert_eq!(lock.beats(), 2 * steps + reread + pairs, "{:?}", fake.ops());
 }
