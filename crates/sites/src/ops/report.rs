@@ -9,8 +9,9 @@
 
 use crate::error::{Code, Error};
 use crate::ops::lock::LockWarning;
-use crate::ops::model::{Disposition, OperationKind, PlanItem, SkipReason};
+use crate::ops::model::{Disposition, OperationKind, PlanItem, SitePlan, SkipReason};
 use crate::ops::ownership::OwnershipReport;
+use crate::ops::plan::BatchPlan;
 use crate::ops::staging::StagingWarning;
 use crate::ops::verify::Observed;
 use crate::wp::Slug;
@@ -485,6 +486,35 @@ impl SiteReport {
         }
     }
 
+    /// A site without steps: its items as planned (nothing to connect
+    /// for).
+    ///
+    /// # Arguments
+    ///
+    /// * `site` - Its plan
+    pub(crate) fn planned_only(site: &SitePlan) -> Self {
+        Self {
+            items: site
+                .items
+                .iter()
+                .map(|item| ItemReport::planned(item, None))
+                .collect(),
+            ..Self::new(site.site.clone())
+        }
+    }
+
+    /// A site that failed its preflight: no plan, no item.
+    ///
+    /// # Arguments
+    ///
+    /// * `failure` - Why
+    pub(crate) fn preflight_failed(failure: &SiteFailure) -> Self {
+        Self {
+            error: Some(failure.error.clone()),
+            ..Self::new(failure.site.clone())
+        }
+    }
+
     /// Whether the site and every item succeeded.
     pub fn ok(&self) -> bool {
         self.error.is_none() && self.items.iter().all(|item| item.outcome.is_success())
@@ -511,6 +541,23 @@ impl Report {
     /// * `sites` - Each site's report
     pub fn new(kind: OperationKind, sites: Vec<SiteReport>) -> Self {
         Self { kind, sites }
+    }
+
+    /// The report of `plan` applied while no site runs a step: each
+    /// site's items as planned, then the sites that failed their preflight,
+    /// exactly what [`SiteManager::apply`](crate::SiteManager::apply)
+    /// reports for such a plan, without connecting. Lets a caller skip work
+    /// that only an apply needs (an apvm build to bind) when nothing would
+    /// run; for a plan with steps, apply it.
+    ///
+    /// # Arguments
+    ///
+    /// * `plan` - The plan, bound or not
+    pub fn of_plan<S>(plan: &BatchPlan<S>) -> Self {
+        let mut sites: Vec<SiteReport> =
+            plan.sites().iter().map(SiteReport::planned_only).collect();
+        sites.extend(plan.failed().iter().map(SiteReport::preflight_failed));
+        Self::new(plan.kind(), sites)
     }
 
     /// Whether everything succeeded: exit 0 (plan §4.4 Reported).

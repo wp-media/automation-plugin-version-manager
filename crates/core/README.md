@@ -289,10 +289,14 @@ single-variant project maps through its only variant).
 inspects each zip (slug must match the declaration); keep the returned
 `BuiltPackages` until the plan it is bound to (`BuiltPackages::bind`) is
 applied. `Apvm::install_build(&SiteManager, …)` runs plan → build → bind →
-apply without prompts; a confirmation reason binding adds (a network-wide
-restore, `ConfirmedReasons::added`) stops it with `confirmation_required`
-unless `allow_bind_confirmations`. Front ends that confirm run the steps
-themselves. Errors: `Error::Deploy(DeployError)`, with `code()`.
+apply without prompts and returns `InstallBuildOutcome { report, build }`;
+when no site would run a step it builds nothing (`build: None`, the plan's
+report). A confirmation reason binding adds (a network-wide restore,
+`ConfirmedReasons::added`) stops it with `confirmation_required` unless
+`allow_bind_confirmations`. Front ends that confirm run the steps
+themselves. Errors: `Error::Deploy(DeployError)`, with `code()`. Tests run
+the real `SiteManager` over apvm-sites' fake site (its `test-support`
+feature, a dev-dependency only).
 
 ## Git Module
 

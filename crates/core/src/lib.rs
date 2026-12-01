@@ -84,7 +84,7 @@ pub use commands::{BuildOutput, BuildRequest, WarmRequest};
 // Build → package → install (plan §8.1).
 pub use deploy::{
     BindConfirmation, BuildPackageRequest, BuiltPackages, ConfirmedReasons, DeployError,
-    InstallBuildRequest,
+    InstallBuildOutcome, InstallBuildRequest,
 };
 pub use git::{BuildWorkspace, RefResolver, RefSource, ResolvedRef};
 pub use maintenance::{CacheMaintenance, CleanRequest};

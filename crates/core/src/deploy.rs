@@ -24,11 +24,10 @@ use std::fmt;
 use std::path::Path;
 
 use apvm_sites::ops::model::{
-    Activation, IfInstalled, OperationKind, OperationRequest, PackageSource, PlanOptions,
-    PlanWarning,
+    Activation, IfInstalled, OperationRequest, PackageSource, PlanOptions, PlanWarning, SitePlan,
 };
 use apvm_sites::ops::plan::{BatchPlan, Bound, Unbound};
-use apvm_sites::ops::report::{Report, SiteReport};
+use apvm_sites::ops::report::Report;
 use apvm_sites::ops::staging;
 use apvm_sites::wp::Slug;
 use apvm_sites::{PluginHints, PluginPackage, ProjectHints, SiteManager, SiteReporter, Targets};
@@ -237,7 +236,7 @@ impl ConfirmedReasons {
     ///
     /// * `plan` - The plan as confirmed
     pub fn of<S>(plan: &BatchPlan<S>) -> Self {
-        Self(reasons(plan_warnings(plan)))
+        Self(site_reasons(plan.sites()))
     }
 
     /// The reasons `bound` shows that the confirmed plan did not: ask
@@ -247,19 +246,21 @@ impl ConfirmedReasons {
     ///
     /// * `bound` - The plan after `bind`
     pub fn added(&self, bound: &BatchPlan<Bound>) -> Vec<BindConfirmation> {
-        added(&self.0, reasons(plan_warnings(bound)))
+        added(&self.0, site_reasons(bound.sites()))
     }
 }
 
-/// Each site's id and plan warnings.
+/// The bind-sensitive reasons among `sites`' plan warnings.
 ///
 /// # Arguments
 ///
-/// * `plan` - The plan
-fn plan_warnings<S>(plan: &BatchPlan<S>) -> impl Iterator<Item = (&str, &[PlanWarning])> {
-    plan.sites()
-        .iter()
-        .map(|site| (site.site.as_str(), site.warnings.as_slice()))
+/// * `sites` - A plan's sites
+fn site_reasons(sites: &[SitePlan]) -> BTreeSet<BindConfirmation> {
+    reasons(
+        sites
+            .iter()
+            .map(|site| (site.site.as_str(), site.warnings.as_slice())),
+    )
 }
 
 /// The bind-sensitive reasons among sites' warnings.
@@ -315,6 +316,34 @@ fn check_added(added: Vec<BindConfirmation>, allowed: bool) -> Result<()> {
         return Ok(());
     }
     Err(DeployError::ConfirmationRequired { reasons: added }.into())
+}
+
+/// Bind `plan` with `bind`, then refuse the confirmation reasons binding
+/// added unless `allowed` (plan P8.3/P8.6/P8.7: re-confirm after bind).
+///
+/// # Arguments
+///
+/// * `plan` - The plan as confirmed
+/// * `bind` - Binds it ([`BuiltPackages::bind`])
+/// * `reasons_of` - A plan's bind-sensitive reasons ([`site_reasons`];
+///   tests pass their own: the multisite gate keeps the planner from
+///   making a plan with one until P10.2)
+/// * `allowed` - Whether new reasons are allowed
+///
+/// # Errors
+///
+/// `bind`'s; [`DeployError::ConfirmationRequired`] for new reasons not
+/// allowed.
+fn bind_gated(
+    plan: BatchPlan<Unbound>,
+    bind: impl FnOnce(BatchPlan<Unbound>) -> Result<BatchPlan<Bound>>,
+    reasons_of: impl Fn(&[SitePlan]) -> BTreeSet<BindConfirmation>,
+    allowed: bool,
+) -> Result<BatchPlan<Bound>> {
+    let confirmed = reasons_of(plan.sites());
+    let bound = bind(plan)?;
+    check_added(added(&confirmed, reasons_of(bound.sites())), allowed)?;
+    Ok(bound)
 }
 
 /// What to build for an install (plan §6.7 build sources).
@@ -393,6 +422,8 @@ pub struct InstallBuildRequest {
     /// Apply even when binding adds a confirmation reason
     /// ([`BindConfirmation`]; the `-y` equivalent); otherwise such a run
     /// stops with [`DeployError::ConfirmationRequired`] before any change.
+    /// The plan's own reasons need no flag: they follow from the request,
+    /// which the caller owns; only binding adds reasons it never implied.
     pub allow_bind_confirmations: bool,
 }
 
@@ -493,6 +524,11 @@ impl BuiltPackages {
     /// The private directory that holds the zips.
     pub fn dir(&self) -> &Path {
         self.dir.path()
+    }
+
+    /// The build's output, the directory (and the zips) removed.
+    pub fn into_output(self) -> BuildOutput {
+        self.output
     }
 
     /// Bind the packages to `plan`'s build sources
@@ -877,23 +913,74 @@ fn private_dir() -> Result<TempDir> {
     Ok(builder.tempdir()?)
 }
 
-/// The report of a plan no site reached: each failed preflight, as
-/// `apply` reports them (nothing to build or apply).
+/// Whether any site of `plan` runs a step (otherwise an apply only reports
+/// the plan: [`Report::of_plan`]).
 ///
 /// # Arguments
 ///
-/// * `plan` - A plan whose [`BatchPlan::sites`] is empty
-fn unreached(plan: &BatchPlan<Unbound>) -> Report {
-    let sites = plan
-        .failed()
-        .iter()
-        .map(|failure| {
-            let mut site = SiteReport::new(failure.site.clone());
-            site.error = Some(failure.error.clone());
-            site
-        })
-        .collect();
-    Report::new(OperationKind::Install, sites)
+/// * `plan` - The plan
+fn runs_steps<S>(plan: &BatchPlan<S>) -> bool {
+    plan.sites().iter().any(|site| !site.steps.is_empty())
+}
+
+/// The build request of `request` into `dir`: the variants only for a
+/// project with several (a builder with fewer ignores them).
+///
+/// # Arguments
+///
+/// * `request` - What to build
+/// * `selection` - Its checked selection
+/// * `dir` - Where the artifacts go
+fn build_request(request: &BuildPackageRequest, selection: &Selection, dir: &Path) -> BuildRequest {
+    BuildRequest::new(&request.project, &request.git_ref, dir)
+        .version(request.version.clone())
+        .variants(selection.build_variants.clone())
+        .no_cache(request.no_cache)
+}
+
+/// Turn a finished build in `dir` into its declared packages (plan §4.4
+/// Binding): each declared source's artifact inspected, its slug checked.
+///
+/// # Arguments
+///
+/// * `selection` - The declared sources
+/// * `hints` - Plugin hints, for variant markers
+/// * `output` - The build's output (its artifacts are in `dir`)
+/// * `dir` - The private directory holding them
+///
+/// # Errors
+///
+/// [`packages_of`]'s.
+async fn package_build(
+    selection: &Selection,
+    hints: &PluginHints,
+    output: BuildOutput,
+    dir: TempDir,
+) -> Result<BuiltPackages> {
+    let packages = packages_of(
+        &selection.sources,
+        &output.result.artifacts,
+        selection.sole_variant.as_deref(),
+        hints,
+    )
+    .await?;
+    Ok(BuiltPackages {
+        packages,
+        output,
+        dir,
+    })
+}
+
+/// What [`Apvm::install_build`] produced.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct InstallBuildOutcome {
+    /// The apply's report (per-item outcomes and codes), or the plan's
+    /// when no site runs a step ([`Report::of_plan`]).
+    pub report: Report,
+    /// What was built (reference, commit, artifact origins); `None` when
+    /// nothing was built because no site runs a step.
+    pub build: Option<BuildOutput>,
 }
 
 /// What [`install`] needs from the sites ([`SiteManager`]; a fake in tests).
@@ -927,19 +1014,23 @@ impl Engine for SiteManager {
     }
 }
 
-/// What makes the packages for [`install`] ([`Apvm::build_package`]; an
-/// injected package in tests).
+/// What makes the packages for [`install`] (an [`Apvm`] build; an injected
+/// package in tests).
 trait Packager {
     /// Build the packages.
     async fn make(&self) -> Result<BuiltPackages>;
 }
 
-/// [`Apvm::build_package`] of one request.
+/// An [`Apvm`] build of one checked request.
 struct ApvmPackager<'a> {
     /// The instance.
     apvm: &'a Apvm,
     /// What to build.
     request: &'a BuildPackageRequest,
+    /// Its checked selection.
+    selection: &'a Selection,
+    /// The hints the selection came from.
+    hints: &'a PluginHints,
     /// Receives the build's events.
     reporter: &'a dyn ProgressReporter,
 }
@@ -947,14 +1038,14 @@ struct ApvmPackager<'a> {
 impl Packager for ApvmPackager<'_> {
     async fn make(&self) -> Result<BuiltPackages> {
         self.apvm
-            .build_package(self.request.clone(), self.reporter)
+            .build_selected(self.request, self.selection, self.hints, self.reporter)
             .await
     }
 }
 
 /// Plan → build → bind → apply (plan §4.4), no prompts: the call is the
-/// intent, but a confirmation reason binding adds stops the run unless
-/// the request allows it.
+/// intent, but a confirmation reason binding adds stops the run unless the
+/// request allows it. Nothing is built when no site runs a step.
 ///
 /// # Arguments
 ///
@@ -975,23 +1066,26 @@ async fn install<E: Engine, P: Packager>(
     sources: Vec<PackageSource>,
     request: &InstallBuildRequest,
     reporter: &dyn SiteReporter,
-) -> Result<Report> {
+) -> Result<InstallBuildOutcome> {
     let operation = request.operation(sources);
     let plan = engine
         .plan(operation, request.options, &request.targets, reporter)
         .await?;
-    if plan.sites().is_empty() {
-        // No site was reached: a build would install nothing.
-        return Ok(unreached(&plan));
+    if !runs_steps(&plan) {
+        return Ok(InstallBuildOutcome {
+            report: Report::of_plan(&plan),
+            build: None,
+        });
     }
     let built = packager.make().await?;
-    let confirmed = ConfirmedReasons::of(&plan);
-    let bound = built.bind(plan)?;
-    check_added(confirmed.added(&bound), request.allow_bind_confirmations)?;
+    let allowed = request.allow_bind_confirmations;
+    let bound = bind_gated(plan, |plan| built.bind(plan), site_reasons, allowed)?;
     let report = engine.apply(bound, reporter).await;
-    // The zips are uploaded during the apply: keep them until it is done.
-    drop(built);
-    Ok(report)
+    // The zips are uploaded during the apply: the directory goes only now.
+    Ok(InstallBuildOutcome {
+        report,
+        build: Some(built.into_output()),
+    })
 }
 
 impl Apvm {
@@ -1021,7 +1115,8 @@ impl Apvm {
         project: &str,
         variants: &[String],
     ) -> Result<Vec<PackageSource>> {
-        Ok(self.selection(project, variants)?.sources)
+        let hints = self.plugin_hints()?;
+        Ok(self.selection(project, variants, &hints)?.sources)
     }
 
     /// [`Self::declared_packages`], with what the build needs.
@@ -1030,13 +1125,18 @@ impl Apvm {
     ///
     /// * `project` - The apvm project
     /// * `variants` - The variants given
+    /// * `hints` - This instance's [`plugin_hints`](Self::plugin_hints)
     ///
     /// # Errors
     ///
     /// As [`Self::declared_packages`].
-    fn selection(&self, project: &str, variants: &[String]) -> Result<Selection> {
+    fn selection(
+        &self,
+        project: &str,
+        variants: &[String],
+        hints: &PluginHints,
+    ) -> Result<Selection> {
         self.registry.get(project)?;
-        let hints = self.plugin_hints()?;
         let declared = hints.project(project).map(declarations).unwrap_or_default();
         select(project, &declared, variants)
     }
@@ -1067,36 +1167,48 @@ impl Apvm {
         request: BuildPackageRequest,
         reporter: &dyn ProgressReporter,
     ) -> Result<BuiltPackages> {
-        let selection = self.selection(&request.project, &request.variants)?;
         let hints = self.plugin_hints()?;
+        let selection = self.selection(&request.project, &request.variants, &hints)?;
+        self.build_selected(&request, &selection, &hints, reporter)
+            .await
+    }
+
+    /// [`Self::build_package`] of an already checked selection.
+    ///
+    /// # Arguments
+    ///
+    /// * `request` - What to build
+    /// * `selection` - Its checked selection
+    /// * `hints` - The hints the selection came from
+    /// * `reporter` - Receives the build's events
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::build_package`], but the variant rules.
+    async fn build_selected(
+        &self,
+        request: &BuildPackageRequest,
+        selection: &Selection,
+        hints: &PluginHints,
+        reporter: &dyn ProgressReporter,
+    ) -> Result<BuiltPackages> {
         let dir = private_dir()?;
-        let build = BuildRequest::new(&request.project, &request.git_ref, dir.path())
-            .version(request.version)
-            .variants(selection.build_variants.clone())
-            .no_cache(request.no_cache);
-        let output = self.build(build, reporter).await?;
-        let packages = packages_of(
-            &selection.sources,
-            &output.result.artifacts,
-            selection.sole_variant.as_deref(),
-            &hints,
-        )
-        .await?;
-        Ok(BuiltPackages {
-            packages,
-            output,
-            dir,
-        })
+        let output = self
+            .build(build_request(request, selection, dir.path()), reporter)
+            .await?;
+        package_build(selection, hints, output, dir).await
     }
 
     /// Plan, build, bind and apply an install of a build on `sites` (plan
-    /// §8.1), without prompts: the call is the intent. A confirmation
-    /// reason that only binding reveals (a network-wide restore) stops it
-    /// with [`DeployError::ConfirmationRequired`] unless
-    /// [`InstallBuildRequest::allow_bind_confirmations`]. A plan that
-    /// reaches no site builds nothing; any other plan builds, even when
-    /// all its items are skipped or blocked (binding needs the packages):
-    /// to avoid that, plan first with the steps (module docs).
+    /// §8.1), without prompts. The call is the intent: it owns the reasons
+    /// the request itself implies (a replace, a reinstall, a switch; a
+    /// caller that wants to show them plans first with the steps). Only a
+    /// reason no request can imply, one that binding reveals (a
+    /// network-wide restore), stops the run with
+    /// [`DeployError::ConfirmationRequired`] unless
+    /// [`InstallBuildRequest::allow_bind_confirmations`]. Nothing is
+    /// built when no site runs a step (all items skipped or blocked, or no
+    /// site reached).
     ///
     /// # Arguments
     ///
@@ -1108,7 +1220,7 @@ impl Apvm {
     ///
     /// # Returns
     ///
-    /// The apply's report (per-item outcomes and codes).
+    /// The report, and what was built (`None` when nothing was).
     ///
     /// # Errors
     ///
@@ -1121,13 +1233,18 @@ impl Apvm {
         request: InstallBuildRequest,
         build_reporter: &dyn ProgressReporter,
         site_reporter: &dyn SiteReporter,
-    ) -> Result<Report> {
-        let sources = self.declared_packages(&request.build.project, &request.build.variants)?;
+    ) -> Result<InstallBuildOutcome> {
+        let hints = self.plugin_hints()?;
+        let build = &request.build;
+        let selection = self.selection(&build.project, &build.variants, &hints)?;
         let packager = ApvmPackager {
             apvm: self,
-            request: &request.build,
+            request: build,
+            selection: &selection,
+            hints: &hints,
             reporter: build_reporter,
         };
+        let sources = selection.sources.clone();
         install(sites, &packager, sources, &request, site_reporter).await
     }
 }

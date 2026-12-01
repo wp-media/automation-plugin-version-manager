@@ -105,7 +105,8 @@ pub const SITE_FACTS: &str = concat!(
 
 /// The keys [`SITE_FACTS`] prints, in order: the parser's tests check that
 /// it accepts exactly these.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const SITE_FACTS_KEYS: [&str; 12] = [
     "wp_cli_version",
     "php_version",
@@ -123,7 +124,8 @@ pub(crate) const SITE_FACTS_KEYS: [&str; 12] = [
 
 /// The keys of [`SITE_FACTS`]'s `wp_user` object, in order: the snippet's
 /// and the parser's tests check them.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const WP_USER_KEYS: [&str; 5] = [
     "current",
     "current_login",

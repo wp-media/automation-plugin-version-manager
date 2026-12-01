@@ -792,5 +792,8 @@ fn defect_text(error: &Error) -> String {
 
 #[cfg(all(test, unix))]
 pub(crate) mod hermetic;
-#[cfg(test)]
+// Built for the `test-support` façade too (`crate::test_support`), where
+// only the fake site is used.
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
 pub(crate) mod tests;

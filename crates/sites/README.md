@@ -816,6 +816,13 @@ them one per line.
 cargo test -p apvm-sites
 ```
 
+**For other crates' tests**, the `test-support` feature (dev-dependencies
+only) makes `test_support` public: `FakeSite` (the crate's own fake site:
+probe, list, lock, staging, install, lifecycle, ownership), `manager`
+(a real `SiteManager` over fake sites) and `Transports` /
+`SiteManager::with_transports`. Queue one probe right before each plan and
+apply (`FakeSite::queue_probes`).
+
 **Unit tests cover:**
 - every rule: accept and reject tables, with the expected reasons, at the
   boundaries;

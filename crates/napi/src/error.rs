@@ -151,7 +151,8 @@ pub(crate) fn pascal_case(snake: &str) -> String {
 /// - `Sites` → `InvalidArg` for the library's `invalid_input` (bad input),
 ///   except invalid builder plugin hints (Rust declarations no JS argument
 ///   fixes); `GenericFailure` otherwise
-/// - `Deploy` → `InvalidArg` for the variant rules; `GenericFailure` for a
+/// - `Deploy` → `InvalidArg` for the variant rules but a conflict;
+///   `GenericFailure` for a variant conflict (as from `apvm-sites`), a
 ///   build that does not match its declaration or a confirmation binding
 ///   added
 ///
@@ -188,8 +189,7 @@ pub fn core_error_status(err: &apvm_core::Error) -> Status {
         // with the same rules a direct storage call would use.
         apvm_core::Error::Storage(inner) => storage_error_status(inner),
         apvm_core::Error::Sites(inner) => sites_status(inner),
-        apvm_core::Error::Deploy(inner) if inner.is_input() => Status::InvalidArg,
-        apvm_core::Error::Deploy(_) => Status::GenericFailure,
+        apvm_core::Error::Deploy(inner) => deploy_status(inner),
         apvm_core::Error::Cache(_) => Status::GenericFailure,
         apvm_core::Error::Update(_) => Status::GenericFailure,
         apvm_core::Error::Uninstall(_) => Status::GenericFailure,
@@ -212,10 +212,23 @@ fn sites_status(err: &apvm_sites::Error) -> Status {
     }
 }
 
+/// The N-API [`Status`] of a deploy error: `InvalidArg` for the library's
+/// `invalid_input` (the variant rules but a conflict); `GenericFailure`
+/// otherwise, `variant_conflict` included, as the same code from
+/// `apvm-sites` ([`sites_status`]).
+fn deploy_status(err: &apvm_core::DeployError) -> Status {
+    if err.code() == apvm_sites::Code::InvalidInput.as_str() {
+        Status::InvalidArg
+    } else {
+        Status::GenericFailure
+    }
+}
+
 /// The JS `err.code` of an [`apvm_core::Error`]: the library's own code
 /// for site and deploy errors (PascalCase, plan §11: `PackageInvalid`,
-/// `ConfirmationRequired`, `SshUnreachable`, …; `InvalidArg` for bad input,
-/// the variant rules included), else the [`core_error_status`] name.
+/// `ConfirmationRequired`, `VariantConflict` from either crate,
+/// `SshUnreachable`, …; `InvalidArg` for bad input, the other variant rules
+/// included), else the [`core_error_status`] name.
 ///
 /// # Arguments
 ///
@@ -447,12 +460,14 @@ mod tests {
 
     #[test]
     fn deploy_errors_map_by_code() {
+        // A variant conflict is `VariantConflict` whichever crate finds it
+        // (it was `InvalidArg` before the manager's decision on P8.5's audit).
         let expected = [
             "InvalidArg",
             "InvalidArg",
             "InvalidArg",
             "InvalidArg",
-            "InvalidArg",
+            "VariantConflict",
             "PackageInvalid",
             "PackageInvalid",
             "PackageInvalid",
@@ -468,6 +483,8 @@ mod tests {
             assert_eq!(core_error_status(&err), status, "{err}");
             assert_eq!(core_error_code(&err), code, "{err}");
         }
+        let conflict = sites_error_code(apvm_sites::Code::VariantConflict);
+        assert_eq!(conflict, "VariantConflict");
     }
 
     #[test]
