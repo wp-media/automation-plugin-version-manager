@@ -649,9 +649,11 @@ before the first step (`SessionOptions::with_lock_wait`, default 60 s).
   are blocked, nothing ran. Another account's entry or a non-directory at
   the name is reported, never removed.
 - **Heartbeat:** stale = 30 min since taken or last refreshed (the dir's
-  mtime). Before each step the executor calls `SiteLock::keep`: at most
-  every `REFRESH_EVERY` (2 min) a `refresh` (`touch`, only while the token
-  is this run's). Gone, another holder's, or a failed refresh: the site's
+  mtime). The executor calls `SiteLock::keep` when each step starts,
+  before its command and before the verifying re-read: at most every
+  `REFRESH_EVERY` (2 min) a `refresh` (`touch`, then owner and token
+  checked again; exit 0 only if still this run's), so the lock's age stays
+  under 2 min + one call. Gone, another holder's, or a failed refresh: the site's
   remaining items stop (`site_locked`: `blocked`, or `failed` once a step
   ran); the release then reports what is there.
 - **Stale:** the identity's stale lock is broken
@@ -661,7 +663,18 @@ before the first step (`SessionOptions::with_lock_wait`, default 60 s).
   put back with `mv -n -T` (never over a lock made meanwhile; without `-T`,
   BSD, a plain `mv -n` once the name is free, a lock made in between then
   gets it as `<name>/l`, reported). A lock released between a failed
-  `mkdir` and the check is retried (3 tries).
+  `mkdir` and the check is retried (3 tries). A holder that cannot be
+  written: the new dir is only `rmdir`ed (it may be another run's by
+  then), else left to expire.
+- **Leftovers:** a break whose put-back was skipped (or a script killed
+  mid-break) leaves an `apvm-lock-brk.*` dir (0700, a holder file only;
+  the lock's name is free or another run's). Not swept automatically:
+  clutter only, rare, and a sweep would add a second recursive removal to
+  the script.
+- **Same host, two server entries:** sites under different inventory
+  server entries for one host are not grouped as one install (that needs
+  a host identity), so they are not refused; they still share one lock
+  path when their `remote_tmp_dir` is the same.
 - **Release:** only while the token is this run's (`Vanished`, `Replaced`,
   `ReleaseFailed` warnings otherwise). After an in-flight command nothing
   is sent: the lock is left to expire (`LeftInFlight`); a take whose call

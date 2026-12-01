@@ -720,8 +720,8 @@ async fn a_long_run_refreshes_its_lock_and_stops_when_it_was_taken_over() {
         plugins: named(&["akismet", "hello"]),
         no_load: false,
     };
-    // Each command takes 3 minutes: the second one's step refreshes the
-    // lock first, and the run ends with the lock released.
+    // Each command takes 3 minutes: the lock is refreshed after each one
+    // (before its verifying re-read), and released at the end.
     let one = Arc::new(FakeSite::new(&rows, probes(1)));
     let sites = manager(&[("one", &one)]);
     let (report, _) = apply_one(&sites, &one, request(), |state| {
@@ -729,10 +729,11 @@ async fn a_long_run_refreshes_its_lock_and_stops_when_it_was_taken_over() {
     })
     .await;
     assert!(report.ok(), "{report:?}");
-    assert_eq!(lock_ops(&one), ["take", "refresh", "release"]);
+    assert_eq!(lock_ops(&one), ["take", "refresh", "refresh", "release"]);
     assert!(report.sites[0].warnings.is_empty());
-    // Another run broke the lock meanwhile: the refresh sees its holder,
-    // hello is not attempted, and the release leaves the other's lock.
+    // Another run broke the lock during akismet's command: the refresh
+    // sees its holder, akismet is still verified, hello is not attempted,
+    // and the release leaves the other's lock.
     let one = Arc::new(FakeSite::new(&rows, probes(1)));
     let sites = manager(&[("one", &one)]);
     let (report, events) = apply_one(&sites, &one, request(), |state| {

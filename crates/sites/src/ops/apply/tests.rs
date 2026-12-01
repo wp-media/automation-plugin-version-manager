@@ -1884,21 +1884,32 @@ async fn apply_locked(
 
 #[tokio::test]
 async fn the_lock_is_kept_before_each_command_and_its_loss_stops_the_site() {
-    // Kept: one beat per step, and nothing reports a lost lock.
+    // Kept: a beat when each step starts, again right before its check or
+    // command, and before each command's verifying re-read; nothing
+    // reports a lost lock.
     let rows = [("akismet", "active"), ("backwpup", "active")];
     let lock = MemoryLock::new(None);
     let (executed, fake, steps) =
         apply_locked(uninstall(&["akismet", "backwpup"]), &rows, &lock).await;
     assert!(executed.report.ok(), "{:?}", executed.report);
     assert_eq!(executed.lock_lost, None);
-    assert_eq!(lock.beats(), steps);
     let lifecycle = fake.ops().iter().filter(|op| *op != "list").count();
     assert_eq!(lifecycle, 4, "{:?}", fake.ops());
-    // Lost before backwpup's deactivation: nothing more is sent, akismet
-    // (deactivated) is failed, backwpup blocked, both `site_locked`.
+    assert_eq!(lock.beats(), 2 * steps + lifecycle);
+    // Lost between the pre-read and the first command: nothing is sent.
     let lock = MemoryLock::new(Some(2));
     let (executed, fake, _) = apply_locked(uninstall(&["akismet", "backwpup"]), &rows, &lock).await;
-    assert_eq!(lock.beats(), 2, "no beat after the loss");
+    assert_eq!(fake.ops(), ["list"]);
+    assert_eq!(
+        result(&executed.report, "akismet"),
+        (Outcome::Blocked, Some(Code::SiteLocked))
+    );
+    // Lost while akismet's deactivation ran: it is still verified (done),
+    // then nothing more is sent: akismet failed, backwpup blocked, both
+    // `site_locked`.
+    let lock = MemoryLock::new(Some(3));
+    let (executed, fake, _) = apply_locked(uninstall(&["akismet", "backwpup"]), &rows, &lock).await;
+    assert_eq!(lock.beats(), 3, "no beat after the loss");
     assert_eq!(fake.ops(), ["list", "deactivate akismet", "list"]);
     assert_eq!(fake.status("backwpup"), "active");
     let report = &executed.report;

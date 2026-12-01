@@ -26,7 +26,8 @@
 //!   reported, never removed.
 //! - **Heartbeat:** a lock is stale 30 minutes after it was taken or last
 //!   refreshed (the directory's mtime). The executor calls
-//!   [`SiteLock::keep`] before each step it attempts; at most
+//!   [`SiteLock::keep`] when each step starts, before its command and
+//!   before the verifying re-read; at most
 //!   every [`REFRESH_EVERY`] it refreshes the lock (`touch`, only while
 //!   the token is this run's), else it is a no-op. A lock no longer this
 //!   run's, or a refresh that failed, stops the site's remaining items
@@ -66,14 +67,16 @@ use crate::wp::probe::{self, SiteProbe};
 pub const STALE_AFTER: Duration = Duration::from_secs(30 * 60);
 
 /// The least time between two refreshes of a held lock
-/// ([`SiteLock::keep`]). The lock's age when a step ends is at most this
-/// plus the step, which must stay under [`STALE_AFTER`]. With the default
-/// timeouts a step is one command (300 s, or 900 s for an install) and
-/// its verifying read (300 s; 600 s when the regular-plugins read is
-/// needed too): at most 25 minutes, so 2 minutes keeps the lock under 27.
-/// Reads retried after timeouts, or a `command_timeout_secs` raised past
-/// that, can outlast the 30 minutes in one step: another run may then
-/// break the lock as stale mid-step, and the next `keep` stops the site.
+/// ([`SiteLock::keep`]). The executor keeps the lock when each step
+/// starts, right before its command and before the command's verifying
+/// re-read, so the lock's age never exceeds this plus one call. With the
+/// default timeouts one call lasts at most 300 s (a command, or a read),
+/// 900 s for an install (P8.2), or 3 × 300 s for a read retried after
+/// timeouts: the lock stays under 2 + 15 = 17 minutes, well inside
+/// [`STALE_AFTER`]. A `command_timeout_secs` raised so that one call
+/// (retries included) outlasts 28 minutes can still have the lock broken
+/// as stale mid-call; the next `keep` then stops the site. Staging (P8.2)
+/// must keep the lock between its own calls (upload, then install) too.
 /// Refreshing costs one call at most every 2 minutes.
 pub const REFRESH_EVERY: Duration = Duration::from_secs(2 * 60);
 
