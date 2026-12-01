@@ -3,7 +3,7 @@
 //! | Step | API |
 //! |---|---|
 //! | What a build installs | [`Apvm::declared_packages`]: one build source per variant, with the slug its builder declares; the variant rules (§6.9) |
-//! | Build | [`Apvm::build_package`]: one build into a private temporary directory (abandoned ones of earlier runs swept first); each zip inspected, its slug checked against the declaration |
+//! | Build | [`Apvm::build_package`]: one build into a private temporary directory (locked while held; abandoned ones of earlier runs swept first); each zip inspected, its slug checked against the declaration |
 //! | Bind | [`BuiltPackages::bind`] |
 //! | Re-confirm after bind | [`ConfirmedReasons::added`]: what `bind` asks that the confirmed plan did not ([`BindConfirmation`]) |
 //! | All of it, no prompts | [`Apvm::install_build`]: plan → build → bind → apply |
@@ -38,8 +38,8 @@ use apvm_sites::wp::Slug;
 use apvm_sites::{
     PluginHints, PluginPackage, ProjectHints, SiteEvent, SiteManager, SiteReporter, Targets,
 };
-use tempfile::TempDir;
 
+use self::private_dir::PrivateDir;
 use crate::Apvm;
 use crate::build::ProducedArtifact;
 use crate::build::progress::ProgressReporter;
@@ -47,7 +47,7 @@ use crate::commands::{BuildOutput, BuildRequest};
 use crate::error::{Error, Result};
 use crate::projects::ProjectRegistry;
 
-mod sweep;
+mod private_dir;
 #[cfg(test)]
 mod tests;
 
@@ -509,8 +509,8 @@ pub struct BuiltPackages {
     packages: Vec<PluginPackage>,
     /// The build's output (artifacts, resolved reference, commit).
     output: BuildOutput,
-    /// Holds the zips.
-    dir: TempDir,
+    /// Holds the zips (locked while held).
+    dir: PrivateDir,
 }
 
 impl BuiltPackages {
@@ -897,25 +897,28 @@ async fn packages_of(
     Ok(packages)
 }
 
-/// A new private temporary directory for one build's zips (plan §6.7:
-/// build once into a private temp dir): mode `0700` on Unix, where
-/// tempfile's default is `0777` minus the umask (verified: `0755`); on
-/// Windows the per-user temporary directory already is. Named
-/// [`sweep::PREFIX`] + [`sweep::RANDOM_LEN`] random characters, the exact
-/// shape [`sweep`] removes once abandoned.
+/// A new private, locked temporary directory for one build's zips, in
+/// the system's temporary directory ([`private_dir::create_in`]: abandoned
+/// ones beside it swept first). Blocking.
 ///
 /// # Errors
 ///
-/// [`Error::Io`] when it cannot be created.
-fn private_dir() -> Result<TempDir> {
-    let mut builder = tempfile::Builder::new();
-    builder.prefix(sweep::PREFIX).rand_bytes(sweep::RANDOM_LEN);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        builder.permissions(std::fs::Permissions::from_mode(0o700));
-    }
-    Ok(builder.tempdir()?)
+/// [`Error::Io`] when it cannot be created or locked.
+fn private_dir() -> Result<PrivateDir> {
+    private_dir::create_in(&std::env::temp_dir())
+}
+
+/// [`private_dir`] on tokio's blocking pool: the sweep lists the
+/// temporary directory and may remove trees, which must not stall the
+/// async thread (the CLI runs on a current-thread runtime).
+///
+/// # Errors
+///
+/// [`private_dir`]'s; [`Error::Io`] when the blocking task fails.
+async fn private_dir_off_thread() -> Result<PrivateDir> {
+    tokio::task::spawn_blocking(private_dir)
+        .await
+        .map_err(|error| Error::Io(std::io::Error::other(format!("private directory: {error}"))))?
 }
 
 /// Whether any site of `plan` runs a step (otherwise an apply only reports
@@ -975,7 +978,7 @@ async fn package_build(
     selection: &Selection,
     hints: &PluginHints,
     output: BuildOutput,
-    dir: TempDir,
+    dir: PrivateDir,
 ) -> Result<BuiltPackages> {
     let packages = packages_of(
         &selection.sources,
@@ -1257,9 +1260,7 @@ impl Apvm {
         hints: &PluginHints,
         reporter: &dyn ProgressReporter,
     ) -> Result<BuiltPackages> {
-        let dir = private_dir()?;
-        // An interrupted earlier run never removed its directory: go now.
-        sweep::sweep_beside(dir.path());
+        let dir = private_dir_off_thread().await?;
         let output = self
             .build(build_request(request, selection, dir.path()), reporter)
             .await?;

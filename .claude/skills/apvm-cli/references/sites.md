@@ -1168,7 +1168,8 @@ PLUGINS group): the zips', then the build's.
   unreadable config file, …). Ctrl-C ends apvm at once, as for any
   command (no site is locked or staged during the build); a temp dir it
   leaves behind is removed by a later build once a day old (only this
-  user's `0700` `apvm-deploy-*` directories, links never followed). If
+  user's `0700` `apvm-deploy-*` directories no run still holds locked,
+  links never followed). If
   binding the built packages adds a
   confirmation reason (`network_restore`), it asks again (no terminal:
   `confirmation_required`; `-y` applies). The run log records `build:
