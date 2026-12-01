@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { SiteManager } from '../index.js';
 import type { JsRunReport } from '../index.js';
 import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
@@ -12,7 +12,12 @@ import { FAKES, Lab, missingTool, recorder, rejection, RETRY_TEST_TIMEOUT_MS, se
 // pure; runWp runs hermetically over the lab (./sites-lab.ts): fake-ssh,
 // fake-sudo, fake-wp and the real site lock script in the lab's own `tmp`.
 
-/** Each run probes, locks and runs over fake-ssh (a fraction of a second per call). */
+/**
+ * A test of one or two runs. Each run is eight fake-ssh calls (the probe's
+ * five, then lock, command and release): about 1.5 s on an idle machine, but
+ * 9–11 s measured under a load average near 60 with an endpoint scanner
+ * checking every exec (each call is dozens of execs).
+ */
 const RUN_TEST_TIMEOUT_MS = 60_000;
 
 /** How long the process.exit() child may run (it waits up to 45 s for the command to start). */
@@ -126,7 +131,8 @@ describe('SiteManager.classifyWp', () => {
   it('throws InvalidArg for arguments that are not a plain array of strings', () => {
     const refused: [unknown, RegExp][] = [
       [undefined, /^classifyWp\(\): `args` is required$/],
-      ['plugin list', /^classifyWp\(\): `args` must be a plain array of strings \(not a Proxy or an array-like object\), got a string$/],
+      ['plugin list', /^classifyWp\(\): `args` must be a plain array of strings, got a string$/],
+      [7, /^classifyWp\(\): `args` must be a plain array of strings, got a number$/],
       [['plugin', 7], /^classifyWp\(\): `args\[1\]` must be a string, got a number$/],
       [Object.assign(['plugin'], { extra: 1 }), /`args` must be a plain array of strings, got one with the property `extra`/],
       [new Proxy(['plugin', 'list'], {}), /`args` must be a plain array of strings \(not a Proxy or an array-like object\), got an object$/],
@@ -201,6 +207,10 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
     await lab.wordpress('nopick');
     // No user may act on plugins: no pick.
     await writeFile(lab.path('nopick/.fake-wp/users'), '1 bob 0\n');
+    // The lock tests' own installs: a run left in flight elsewhere (a timed-out
+    // test) never holds their locks.
+    await lab.wordpress('busy');
+    await lab.wordpress('waiting');
     const site = (id: string, root: string, server = 'lab', extra: object = {}) =>
       lab.site(id, root, server, { remote_tmp_dir: tmp, ...extra });
     const sites = [
@@ -210,6 +220,8 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
       site('nopick', 'nopick'),
       site('slowcfg', 'nopick', 'lab', { command_timeout_secs: 3600 }),
       site('down', 'shop', 'down'),
+      site('busy', 'busy'),
+      site('waiting', 'waiting'),
     ];
     inventory = await lab.inventory(sites, 'inventory.json', realpathSync(join(FAKES, 'fake-ssh')), [], []);
     sshCalls = lab.path('ssh.calls');
@@ -224,6 +236,14 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
 
   afterAll(async () => {
     if (lab) await removeBestEffort(lab.base, 'sites-run.test');
+  });
+
+  // A test must leave no site lock behind: one left means a run is still in
+  // flight (its test timed out) or a test leaked the lock it made.
+  afterEach(() => {
+    if (!lab) return;
+    const left = readdirSync(tmp).filter((name) => name.startsWith('apvm-lock-'));
+    expect(left, `site locks left in ${tmp}: a run is still in flight or a test leaked its lock`).toStrictEqual([]);
   });
 
   /** A manager of the lab's inventory (or `file`), logging into `logDir` when given. */
@@ -353,12 +373,19 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
   );
 
   it(
-    'warns when no WordPress user is resolved, when the site’s timeout is clamped, and when sites are one install',
+    'warns when no WordPress user is resolved, and runs without --user',
     async () => {
       const nopick = await manager().runWp({ sites: ['nopick'] }, ['option', 'get', 'siteurl']);
       expect(only(nopick).wpUser).toBeNull();
       expect(only(nopick).warnings.map((w) => w.kind)).toStrictEqual(['wp_user_missing']);
       expect(lastCall('nopick')).toMatch(/\nuser: none\n/);
+    },
+    RUN_TEST_TIMEOUT_MS,
+  );
+
+  it(
+    'warns when the site’s timeout is clamped to what a run may take',
+    async () => {
       const clamped = await manager().runWp({ sites: ['slowcfg'] }, ['option', 'get', 'siteurl']);
       expect(only(clamped).warnings).toContainEqual({
         kind: 'timeout_clamped',
@@ -366,9 +393,22 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
           "the site's command_timeout_secs (3600 s) is longer than a wp run may take; 1500 s was used, so " +
           'the command ends before its site lock goes stale',
       });
-      // An explicit timeout is not clamped.
+    },
+    RUN_TEST_TIMEOUT_MS,
+  );
+
+  it(
+    'does not clamp an explicit timeout',
+    async () => {
       const explicit = await manager().runWp({ sites: ['slowcfg'] }, ['option', 'get', 'siteurl'], { timeoutSecs: 30 });
       expect(only(explicit).warnings.map((w) => w.kind)).toStrictEqual(['wp_user_missing']);
+    },
+    RUN_TEST_TIMEOUT_MS,
+  );
+
+  it(
+    'warns once when sites are one install, and runs on each in turn',
+    async () => {
       const install = await manager().runWp({ sites: ['shop', 'alias'] }, ['option', 'get', 'siteurl']);
       expect(install.sites.map((site) => [site.site, site.exit])).toStrictEqual([
         ['shop', 0],
@@ -384,12 +424,16 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
   it(
     'fails a busy site with site_locked after lockWaitSecs',
     async () => {
-      const lock = lab.lockDir('shop', tmp);
+      expect(locked('busy'), 'busy is already locked').toBe(false);
+      const lock = lab.lockDir('busy', tmp);
       await mkdir(lock, { mode: 0o700 });
       try {
-        const report = await manager().runWp({ sites: ['shop'] }, ['option', 'get', 'siteurl'], { lockWaitSecs: 0 });
-        const shop = only(report);
-        expect([shop.exit, shop.error?.code]).toStrictEqual([255, 'site_locked']);
+        const report = await manager().runWp({ sites: ['busy'] }, ['option', 'get', 'siteurl'], { lockWaitSecs: 0 });
+        const busy = only(report);
+        expect([busy.exit, busy.error?.code]).toStrictEqual([255, 'site_locked']);
+        // The other holder's lock is untouched and the command never ran.
+        expect(readdirSync(lock)).toStrictEqual([]);
+        expect(wpLog('busy')).not.toMatch(/arg: siteurl\n/);
       } finally {
         await rm(lock, { recursive: true, force: true });
       }
@@ -400,7 +444,8 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
   it(
     'waits up to lockWaitSecs for a busy site lock, then runs once it is released',
     async () => {
-      const lock = lab.lockDir('shop', tmp);
+      expect(locked('waiting'), 'waiting is already locked').toBe(false);
+      const lock = lab.lockDir('waiting', tmp);
       await mkdir(lock, { mode: 0o700 });
       let released = false;
       // Release the lock once the run says it waits for it.
@@ -411,11 +456,11 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
         }
       };
       try {
-        const report = await manager().runWp({ sites: ['shop'] }, ['option', 'get', 'siteurl'], { lockWaitSecs: 30 }, onEvent);
+        const report = await manager().runWp({ sites: ['waiting'] }, ['option', 'get', 'siteurl'], { lockWaitSecs: 30 }, onEvent);
         expect(released).toBe(true);
-        const shop = only(report);
-        expect([shop.exit, shop.error, shop.stdout]).toStrictEqual([0, null, 'http://lab.test\n']);
-        expect(locked('shop')).toBe(false);
+        const waiting = only(report);
+        expect([waiting.exit, waiting.error, waiting.stdout]).toStrictEqual([0, null, 'http://lab.test\n']);
+        expect(locked('waiting')).toBe(false);
       } finally {
         await rm(lock, { recursive: true, force: true });
       }
@@ -477,7 +522,7 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
       ['shell', sites.runWp(target, ['shell'], { allowWrites: true }), /'wp shell' is interactive/],
       ['empty', sites.runWp(target, []), /no WP-CLI command was given/],
       ['no args', sites.runWp(target, undefined as never), /^runWp\(\): `args` is required$/],
-      ['args not an array', sites.runWp(target, 'plugin list' as never), /`args` must be a plain array of strings/],
+      ['args not an array', sites.runWp(target, 'plugin list' as never), /`args` must be a plain array of strings, got a string$/],
       ['lone surrogate', sites.runWp(target, ['eval', '\uDC00']), /`args\[1\]` holds a lone UTF-16 surrogate/],
       ['timeout 0', sites.runWp(target, ['plugin', 'list'], { timeoutSecs: 0 }), /from 1 to 1500, got 0$/],
       ['timeout 1501', sites.runWp(target, ['plugin', 'list'], { timeoutSecs: 1501 }), /from 1 to 1500, got 1501$/],
@@ -570,6 +615,8 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
       expect(stopped).toStrictEqual({ wp: true, sleep: true });
       // The command may still have been running: its lock is left for its holder.
       expect(existsSync(join(lab.lockDir('stalled', tmp), 'holder'))).toBe(true);
+      // Its holder is gone (stopped above): free it for the lock guard.
+      await rm(lab.lockDir('stalled', tmp), { recursive: true, force: true });
     },
     RUN_TEST_TIMEOUT_MS + STALL_CHILD_TIMEOUT_MS,
   );

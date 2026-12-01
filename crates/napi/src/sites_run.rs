@@ -144,14 +144,7 @@ pub fn read_args(value: Option<Unknown<'_>>, what: &str) -> Result<Vec<String>, 
     let kind = value.get_type().map_err(|e| e.to_string())?;
     let is_array = kind == ValueType::Object && value.is_array().map_err(|e| e.to_string())?;
     if !is_array {
-        // `Array.isArray` holds for a `Proxy` of an array, napi's check
-        // does not: name what is accepted.
-        return Err(wrong_type(
-            what,
-            "args",
-            "a plain array of strings (not a Proxy or an array-like object)",
-            kind,
-        ));
+        return Err(wrong_type(what, "args", args_expected(kind), kind));
     }
     let array = value.coerce_to_object().map_err(|e| e.to_string())?;
     let length = array.get_array_length().map_err(|e| e.to_string())?;
@@ -163,6 +156,21 @@ pub fn read_args(value: Option<Unknown<'_>>, what: &str) -> Result<Vec<String>, 
             read_arg(item, what, index)
         })
         .collect()
+}
+
+/// What `args` must be, for a value of type `kind` that is no plain array.
+/// `Array.isArray` holds for a `Proxy` of an array while napi's check does
+/// not, so an object is told which objects are refused; a primitive is not.
+///
+/// # Arguments
+///
+/// * `kind` - The given value's type
+fn args_expected(kind: ValueType) -> &'static str {
+    if kind == ValueType::Object {
+        "a plain array of strings (not a Proxy or an array-like object)"
+    } else {
+        "a plain array of strings"
+    }
 }
 
 /// One of WP-CLI's arguments, exactly as given.
@@ -367,6 +375,30 @@ mod tests {
         let eval = request(&owned(&["eval", "a\nb"]), &RunOptions::default()).unwrap();
         let message = unconfirmed(&eval, false).unwrap();
         assert!(!message.contains('\n'), "{message}");
+    }
+
+    #[test]
+    fn args_name_refused_objects_only_for_an_object() {
+        assert_eq!(
+            wrong_type(
+                "w()",
+                "args",
+                args_expected(ValueType::Object),
+                ValueType::Object
+            ),
+            "w(): `args` must be a plain array of strings (not a Proxy or an array-like \
+             object), got an object"
+        );
+        for kind in [
+            ValueType::String,
+            ValueType::Number,
+            ValueType::Boolean,
+            ValueType::Null,
+            ValueType::Symbol,
+            ValueType::Function,
+        ] {
+            assert_eq!(args_expected(kind), "a plain array of strings", "{kind:?}");
+        }
     }
 
     #[test]
