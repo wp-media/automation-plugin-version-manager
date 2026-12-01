@@ -379,8 +379,10 @@ jobs:
       # `apvm wp run` (plan P9.2) through the real binary: one site's output
       # and WP-CLI's exit status passed through raw (`plugin is-active` 0/1),
       # `eval` refused without a terminal (exit 255) and its PHP arriving
-      # verbatim with -y, refused arguments (an over-long one included),
-      # several sites' blocks and --json. Each test resets `single` and
+      # verbatim with -y, refused arguments, arguments too long for the
+      # remote command refused before any site (here: over 1 MiB together;
+      # Linux execs no single over-long one), several sites' blocks and
+      # --json. Each test resets `single` and
       # `ftpsite` before and after.
       - name: CLI wp run E2E
         run: |

@@ -37,13 +37,14 @@ const RUN_LOG: &str = "run_log";
 // Shared
 // =============================================================================
 
-/// A note or warning.
+/// A note or warning (the lifecycle reports' and `runWp()`'s).
 #[napi(object)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JsNote {
     /// Its stable kind (`switch`, `missing_dependency`, `lock_left_in_flight`,
-    /// …; `targets` for the selection's warnings, `run_log` for the run
-    /// log's problems).
+    /// `wp_user_missing`, `timeout_clamped`, `same_install`, …; `targets`
+    /// for the selection's warnings, `run_log` for the run log's
+    /// problems).
     pub kind: String,
     /// In words (site text escaped).
     pub message: String,
@@ -55,7 +56,7 @@ impl JsNote {
     /// # Arguments
     ///
     /// * `pair` - Its kind and message ([`words`])
-    fn of((kind, message): (&str, String)) -> Self {
+    pub(crate) fn of((kind, message): (&str, String)) -> Self {
         Self {
             kind: kind.to_string(),
             message,

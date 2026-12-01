@@ -89,6 +89,12 @@ pub const REFRESH_EVERY: Duration = Duration::from_secs(2 * 60);
 /// CLI's `--lock-wait`).
 pub const DEFAULT_LOCK_WAIT: Duration = Duration::from_secs(60);
 
+/// The longest wait for a busy lock a front end accepts (`--lock-wait`,
+/// Node's `lockWaitSecs`): a day. A lock nobody refreshes is broken after
+/// 30 minutes ([`STALE_AFTER`]); a longer wait only serves a run that keeps
+/// its lock refreshed, and a bound keeps a typo from waiting forever.
+pub const MAX_LOCK_WAIT_SECS: u32 = 86_400;
+
 /// The first wait between two tries of a busy lock; it doubles up to
 /// [`LAST_POLL`].
 const FIRST_POLL: Duration = Duration::from_secs(1);

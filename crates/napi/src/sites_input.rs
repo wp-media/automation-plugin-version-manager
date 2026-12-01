@@ -41,7 +41,9 @@
 //! unit-tested.
 
 use std::str::FromStr;
+use std::time::Duration;
 
+use apvm_sites::ops::lock::MAX_LOCK_WAIT_SECS;
 use apvm_sites::{
     Defaults, Group, Owner, OwnershipPolicy, RunAs, Server, Site, SshSettings, WpUser,
 };
@@ -213,6 +215,19 @@ impl<'env, 'a> Fields<'env, 'a> {
         whole_number(number, max)
             .map(Some)
             .ok_or_else(|| not_whole(self.what, &self.label(key), number, max))
+    }
+
+    /// The optional `lockWaitSecs` field (`runWp()` and the lifecycle
+    /// methods, as the CLI's `--lock-wait`): how long a site waits for a
+    /// busy site lock, 0 to [`MAX_LOCK_WAIT_SECS`] seconds.
+    ///
+    /// # Errors
+    ///
+    /// A message when the value is not a number, or not a whole number in
+    /// that range.
+    pub(crate) fn lock_wait(&self) -> Result<Option<Duration>, String> {
+        let secs = self.integer("lockWaitSecs", MAX_LOCK_WAIT_SECS)?;
+        Ok(secs.map(|secs| Duration::from_secs(u64::from(secs))))
     }
 
     /// An optional number field, any value (`NaN` and infinities included):
