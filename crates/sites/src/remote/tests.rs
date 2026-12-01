@@ -939,8 +939,34 @@ fn each_shell_at_once(check: impl Fn(&Installed) + Sync) {
 /// [`a_finished_script_leaves_no_process_behind`].
 const BUILTIN_RUNS: usize = 30;
 
+/// The members of process group `pgid` as `ps` lists them (pid, parent,
+/// group, state, command), for a failure message; why `ps` failed
+/// otherwise (a sandbox may forbid it).
+///
+/// # Arguments
+///
+/// * `pgid` - The group
+fn group_members(pgid: i32) -> String {
+    let listed = Command::new("ps")
+        .args(["-A", "-o", "pid=,ppid=,pgid=,stat=,command="])
+        .output();
+    let output = match listed {
+        Ok(output) if output.status.success() => output,
+        Ok(output) => return format!("ps failed: {:?}", output.status),
+        Err(error) => return format!("ps failed: {error}"),
+    };
+    let pgid = pgid.to_string();
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| line.split_whitespace().nth(2) == Some(pgid.as_str()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Run `script` under `shell` and check that it exits 0 and leaves its
-/// process group empty while stdin is still open.
+/// process group empty while stdin is still open. The stop kills the
+/// watchers' children synchronously, so the bound only absorbs scheduling
+/// on a loaded machine; a failure lists the survivors.
 ///
 /// # Arguments
 ///
@@ -953,11 +979,16 @@ fn assert_leaves_nothing(shell: &Installed, script: &str, label: &str) {
     let output = child.wait_with_output().unwrap();
     assert_eq!(output.status.code(), Some(0), "{}: {label}", shell.label);
     // The watchers stop with the script, stdin still open.
-    assert!(
-        poll(Duration::from_secs(3), || !group_alive(pgid)),
-        "{}: {label}: the guard outlived the script",
-        shell.label
-    );
+    if !poll(Duration::from_secs(3), || !group_alive(pgid)) {
+        let left = group_members(pgid);
+        // Leave nothing behind for the next test.
+        let pgid = rustix::process::Pid::from_raw(pgid).unwrap();
+        let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
+        panic!(
+            "{}: {label}: the guard outlived the script:\n{left}",
+            shell.label
+        );
+    }
     drop(stdin);
 }
 
@@ -965,10 +996,14 @@ fn assert_leaves_nothing(shell: &Installed, script: &str, label: &str) {
 fn a_finished_script_leaves_no_process_behind() {
     let Some(fake) = FakeWp::new() else { return };
     let wp = Script::wp(Nonce::random(), &Identity::Login, &hostile_wp(&fake, &[]));
-    // A builtin body ends at once, so the epilogue stops the watchers while
-    // they fork their `cat` and `sleep`: a lost race left the `sleep`
-    // running (dash, busybox ash). Repeated, as the race is timing-bound;
-    // `a_stopped_watcher_kills_a_child_that_ignores_sigterm` pins it.
+    // A builtin body ends at once, so the stop meets the watchers right
+    // after their fork: signalling the watchers themselves left a watcher
+    // and its child running (its trap lost the race with `wait`: bash 3.2,
+    // ksh93; or the child dropped the signal before its exec: dash,
+    // busybox ash). Repeated, as those races were timing-bound; the
+    // deterministic orderings are pinned by
+    // `the_stop_kills_children_that_ignore_sigterm` and
+    // `a_watcher_stopped_before_its_wait_still_exits`.
     let true_ = statement::Statement::as_identity(&Identity::Login, "true", Vec::new());
     let builtin = Script::framed(Nonce::random(), &statement::Body::new(true_, []));
     each_shell_at_once(|shell| {
@@ -979,39 +1014,60 @@ fn a_finished_script_leaves_no_process_behind() {
     });
 }
 
-/// The [`guard`] alone, its deadline watcher's child made to ignore
-/// `SIGTERM` (a function named `sleep`), then the epilogue's stop once that
-/// child is ready: deterministically, the state a `SIGTERM` absorbed
-/// between the child's fork and exec leaves.
-///
-/// # Arguments
-///
-/// * `ready` - A FIFO the child opens once it ignores `SIGTERM`
-/// * `sleep` - The real `sleep` program
-fn guard_with_deaf_sleep(ready: &Path, sleep: &Path) -> String {
-    let ready = quote(text(ready)).unwrap();
-    let sleep = quote(text(sleep)).unwrap();
+/// The [`guard`] alone, started with `SIGTERM` ignored (which every
+/// child inherits through its exec, and no trap can undo), then stopped:
+/// deterministically, children deaf to `SIGTERM`, as one that got it
+/// between its fork and exec was (its inherited handler dropped it).
+fn guard_with_deaf_children() -> String {
     let start = guard::start(RemoteDeadline::for_timeout(Duration::from_secs(300)));
-    // One brace group, as every script is: the shell parses all of it
-    // before the guard's `cat` starts reading the same stdin.
     format!(
-        "{{ sleep() {{ trap '' TERM; : >{ready}; exec {sleep} \"$@\"; }}\n\
-         {start}\n\
-         read -r _ <{ready}\n\
-         {stop}; exit 0\n}}\n",
+        "{{ trap '' TERM\n{start}\n{stop}; exit 0\n}}\n",
         stop = guard::STOP
     )
 }
 
 #[test]
-fn a_stopped_watcher_kills_a_child_that_ignores_sigterm() {
-    let sleep = find("sleep").expect("sleep in PATH");
+fn the_stop_kills_children_that_ignore_sigterm() {
+    let script = guard_with_deaf_children();
+    each_shell_at_once(|shell| assert_leaves_nothing(shell, &script, "deaf children"));
+}
+
+/// The [`guard`] alone, the first watcher to reach `wait` held before it
+/// until the epilogue's stop ran: deterministically, a child killed before
+/// its watcher waits for it. `wait` is a function that blocks on opening
+/// `gate` (a FIFO) once per script (a `mkdir` lock), then calls the
+/// builtin. The open is retried: the stop's `SIGCHLD` interrupts it in
+/// bash 3.2 (`EINTR`), and `true` (not the special `:`) keeps a failed
+/// redirection from ending the shell.
+///
+/// # Arguments
+///
+/// * `gate` - A FIFO the script opens for writing after the stop
+/// * `lock` - A path that does not exist yet
+fn guard_with_late_wait(gate: &Path, lock: &Path) -> String {
+    let gate = quote(text(gate)).unwrap();
+    let lock = quote(text(lock)).unwrap();
+    let start = guard::start(RemoteDeadline::for_timeout(Duration::from_secs(300)));
+    // zsh's `command` runs only external programs; `builtin` is not POSIX
+    // (dash has none), but it parses there and only zsh runs it.
+    format!(
+        "{{ wait() {{ if mkdir {lock} 2>/dev/null; then until true <{gate}; do :; done; fi\n\
+         if [ -n \"$ZSH_VERSION\" ]; then builtin wait \"$@\"; else command wait \"$@\"; fi; }}\n\
+         {start}\n\
+         {stop}; : >{gate}; exit 0\n}}\n",
+        stop = guard::STOP
+    )
+}
+
+#[test]
+fn a_watcher_stopped_before_its_wait_still_exits() {
     each_shell_at_once(|shell| {
         let dir = safe_tempdir();
-        let ready = dir.path().join("ready");
-        let made = Command::new("mkfifo").arg(&ready).status().unwrap();
+        let gate = dir.path().join("gate");
+        let made = Command::new("mkfifo").arg(&gate).status().unwrap();
         assert!(made.success(), "mkfifo: {made:?}");
-        assert_leaves_nothing(shell, &guard_with_deaf_sleep(&ready, &sleep), "deaf sleep");
+        let script = guard_with_late_wait(&gate, &dir.path().join("lock"));
+        assert_leaves_nothing(shell, &script, "late wait");
     });
 }
 

@@ -463,7 +463,7 @@ enum Layout {
 /// { LC_ALL=C; export LC_ALL
 /// printf '\n%s\n' '<nonce>'
 /// <guard: two lines, Lines only>
-/// cd / && <commands>; rc=$?; kill "$apvm_w" "$apvm_t" 2>/dev/null; [ "$rc" -eq 255 ] && rc=254; exit "$rc"
+/// cd / && <commands>; rc=$?; kill -KILL "$apvm_w" "$apvm_t" 2>/dev/null; [ "$rc" -eq 255 ] && rc=254; exit "$rc"
 /// }
 /// ```
 ///
@@ -504,7 +504,7 @@ fn frame(nonce: &Nonce, commands: &str, layout: Layout) -> String {
 /// { LC_ALL=C; export LC_ALL
 /// printf '\n%s\n' '<nonce>'
 /// <the remote guard's two lines>
-/// cd / && <prefix> <argv…> </dev/null; rc=$?; kill "$apvm_w" "$apvm_t" 2>/dev/null; [ "$rc" -eq 255 ] && rc=254; exit "$rc"
+/// cd / && <prefix> <argv…> </dev/null; rc=$?; kill -KILL "$apvm_w" "$apvm_t" 2>/dev/null; [ "$rc" -eq 255 ] && rc=254; exit "$rc"
 /// }
 /// ```
 ///
@@ -702,10 +702,10 @@ mod tests {
     /// A fixed nonce for goldens.
     const NONCE: &str = "apvm-0123456789abcdef0123456789abcdef";
     /// The plan's framing tail.
-    const TAIL: &str = r#"</dev/null; rc=$?; kill "$apvm_w" "$apvm_t" 2>/dev/null; [ "$rc" -eq 255 ] && rc=254; exit "$rc""#;
+    const TAIL: &str = r#"</dev/null; rc=$?; kill -KILL "$apvm_w" "$apvm_t" 2>/dev/null; [ "$rc" -eq 255 ] && rc=254; exit "$rc""#;
     /// The remote guard's lines with the default deadline (305 s).
-    const GUARD: &str = r#"exec 3<&0; (trap 'kill -KILL "$!"; exit 0' TERM; cat <&3 & wait "$!" && { trap '' TERM; kill -TERM 0; sleep 5; kill -KILL 0; }) </dev/null >/dev/null 2>&1 & apvm_w=$!
-(trap 'kill -KILL "$!"; exit 0' TERM; sleep 305 & wait "$!" && { trap '' TERM; kill -TERM 0; sleep 5; kill -KILL 0; }) </dev/null >/dev/null 2>&1 & apvm_t=$!"#;
+    const GUARD: &str = r#"exec 3<&0; apvm_w=$( ({ exec >/dev/null; exec cat <&3; } & echo "$!"; exec >/dev/null; wait "$!" && { trap '' TERM; kill -TERM 0; sleep 5; kill -KILL 0; }) </dev/null 2>/dev/null & )
+apvm_t=$( ({ exec >/dev/null; exec sleep 305; } & echo "$!"; exec >/dev/null; wait "$!" && { trap '' TERM; kill -TERM 0; sleep 5; kill -KILL 0; }) </dev/null 2>/dev/null & )"#;
     /// The hermetic `env` words every WP-CLI call starts with.
     const ENV: &str = "env -u EDITOR -u PHPRC -u PHP_INI_SCAN_DIR -u WP_CLI_ALLOW_ROOT \
                        -u WP_CLI_CACHE_DIR -u WP_CLI_CUSTOM_SHELL -u WP_CLI_EARLY_REQUIRE -u WP_CLI_FORCE_USER_LOGIN \
