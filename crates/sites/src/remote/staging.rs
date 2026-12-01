@@ -24,6 +24,8 @@ use super::identity::Identity;
 use super::quote::Word;
 use super::statement::{Body, Statement};
 use super::steps::Steps;
+pub(crate) use super::tmp_guard::GUARD_REFUSED;
+use super::tmp_guard::{self, tmp_guard_walk};
 use crate::allowlist;
 use crate::error::{Error, Result};
 use crate::problem::Problem;
@@ -32,25 +34,10 @@ use crate::problem::Problem;
 const STAGING_PREFIX: &str = "apvm.";
 /// The random characters `mktemp` puts after [`STAGING_PREFIX`].
 const STAGING_RANDOM_CHARS: usize = 10;
-/// The check run, as the identity, before the stale sweep and before
-/// `mktemp` (P8.1 audit): a staging directory is only private while no
-/// other account can rename it or an entry on its path. It first refuses
-/// to run as another uid than the identity's (`$1` against `id -u`: exit
-/// 71). Root and the identity are one trust domain: anything running as
-/// the identity can already write the staging directory and the plugin
-/// files, so only other accounts are kept out. One `sh` process
-/// enters the site's `remote_tmp_dir` one component at a time from `/`
-/// (`cd -P`, the same queue as the probe's walk, [`super::inspect`]), and
-/// refuses (exit 73) any directory it enters that is owned by neither root
-/// nor the identity, or that its group or others may write without the
-/// sticky bit; a symbolic link must be owned by root or the identity (its
-/// directory passed the same check), and its target's components are
-/// checked the same way. Modes and owners are read with `ls -ldn` (POSIX;
-/// GNU, busybox and BSD agree on the first and third fields). A component
-/// that lands elsewhere than its name says: exit 72; more than 40 links:
-/// 75; one that cannot be entered: 70; `id`, `ls` or `readlink` failing:
-/// 74. Mode bits only: POSIX/NFSv4 or macOS (`chmod +a`) ACLs that let
-/// others write are not seen (§10).
+/// The staging script: the temporary directory's check
+/// ([`tmp_guard_walk!`], P8.1 audit: a staging directory is only private
+/// while no other account can rename it or an entry on its path), run as
+/// the identity before the stale sweep and before `mktemp`.
 ///
 /// Then it runs the action (`$3`): `exec mktemp -d <tmp>/apvm.XXXXXXXXXX`
 /// (a new `0700` directory owned by the identity), or the stale sweep.
@@ -92,36 +79,10 @@ const STAGING_RANDOM_CHARS: usize = 10;
 /// Any failure: exit 1 (a warning). Parameters:
 /// the identity's uid, `remote_tmp_dir`, the action. The text is constant
 /// (no `'`); data reach it only as positional parameters (§10).
-const GUARD: &str = r#"'u=$1 t=$2 a=$3
-i=$(id -u) || exit 74
-[ "$i" = "$u" ] || { printf "apvm: running as uid %s, not %s\n" "$i" "$u" >&2; exit 71; }
-set -f
-n=0
-own() {
-  set -- $1
-  case $3 in
-    0 | "$u") return 0 ;;
-  esac
-  return 1
-}
-loose() {
-  case $1 in
-    ?????????[tT]*) return 1 ;;
-    ?????w* | ????????w*) return 0 ;;
-  esac
-  return 1
-}
-mine() {
-  [ -e "$1" ] || [ -h "$1" ] || return 1
-  m=$(ls -ldn -- "$1") || return 1
-  set -- $m
-  case $1 in
-    d*) ;;
-    *) return 1 ;;
-  esac
-  [ "$3" = "$u" ]
-}
-gone() {
+const GUARD: &str = concat!(
+    "'u=$1 t=$2 a=$3\n",
+    tmp_guard_walk!(),
+    r#"gone() {
   ! [ -e "$1" ] && ! [ -h "$1" ]
 }
 shared() {
@@ -167,47 +128,6 @@ drain() {
   cd -P -- "$p" 2>/dev/null && [ "$(pwd -P)" = "$p" ] || { printf "apvm: cannot return to %s\n" "$p" >&2; exit 1; }
   return "$b"
 }
-here() {
-  l=$(ls -ldn .) || exit 74
-  own "$l" || { printf "apvm: %s is owned by another account\n" "${p:-/}" >&2; exit 73; }
-  ! loose "$l" || { printf "apvm: others can write %s, which is not sticky\n" "${p:-/}" >&2; exit 73; }
-}
-cd -P / || exit 70
-p=
-here
-s=$IFS; IFS=/; set -- $t; IFS=$s
-while [ "$#" -gt 0 ]; do
-  c=$1
-  shift
-  case $c in
-    "" | .) continue ;;
-    ..)
-      cd -P .. || exit 70
-      p=$(pwd -P) || exit 70
-      [ "$p" = / ] && p=
-      here
-      continue ;;
-  esac
-  if [ -h "./$c" ]; then
-    l=$(ls -ldn -- "./$c") || exit 74
-    own "$l" || { printf "apvm: the link %s/%s is owned by another account\n" "$p" "$c" >&2; exit 73; }
-    n=$((n + 1))
-    [ "$n" -le 40 ] || { printf "apvm: too many links at %s/%s\n" "$p" "$c" >&2; exit 75; }
-    x=$(readlink -- "./$c" && echo /) || exit 74
-    x=${x%/}
-    x=${x%?}
-    case $x in
-      /*) cd -P / || exit 70; p= ;;
-    esac
-    s=$IFS; IFS=/; set -- $x "$@"; IFS=$s
-  else
-    cd -P -- "./$c" || exit 70
-    q=$(pwd -P) || exit 70
-    [ "$q" = "$p/$c" ] || { printf "apvm: moved %s\n" "$c" >&2; exit 72; }
-    p=$q
-    here
-  fi
-done
 case $a in
   mktemp) exec mktemp -d "$t/apvm.XXXXXXXXXX" ;;
   sweep)
@@ -235,9 +155,9 @@ case $a in
     rmdir -- "$q" 2>/dev/null || { printf "apvm: left %s\n" "$q" >&2; r=1; }
     exit "$r" ;;
 esac
-exit 64'"#;
-/// The [`GUARD`]'s exit status when it refused the temporary directory.
-pub(crate) const GUARD_REFUSED: i32 = 73;
+exit 64"#,
+    "'"
+);
 /// The [`GUARD`]'s exit status when it skipped the sweep: the identity
 /// owns the temporary directory and others may write it.
 pub(crate) const SWEEP_SKIPPED: i32 = 65;
@@ -622,18 +542,13 @@ fn path_args(flags: &[&'static str], path: &str) -> Vec<Word> {
 /// * `uid` - The identity's uid
 /// * `action` - `sweep` or `mktemp`
 fn guard_args(tmp: &str, uid: u32, action: &'static str) -> Result<Vec<Word>> {
-    let tmp = tmp_word(tmp)?;
-    let mut words: Vec<Word> = ["-u", "BASH_ENV", "-u", "ENV", "-u", "CDPATH", "sh", "-c"]
-        .iter()
-        .map(|word| Word::lit(word))
-        .collect();
-    words.extend([Word::lit(GUARD), Word::lit("sh")]);
-    words.extend([
-        Word::checked(&uid.to_string()),
-        Word::checked(tmp),
-        Word::lit(action),
-    ]);
-    Ok(words)
+    Ok(tmp_guard::words(
+        GUARD,
+        uid,
+        tmp_word(tmp)?,
+        action,
+        Vec::new(),
+    ))
 }
 
 /// `tmp`, checked by the temporary directory rule.

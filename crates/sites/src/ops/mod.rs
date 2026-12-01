@@ -24,6 +24,7 @@
 pub(crate) mod apply;
 pub(crate) mod events;
 pub mod list;
+pub mod lock;
 pub mod model;
 mod order;
 pub mod ownership;
