@@ -5,7 +5,9 @@
 //! Per step, in [`SitePlan::steps`] order:
 //!
 //! 1. its item already ended → skipped; else it first keeps the site lock
-//!    ([`Heartbeat`], refreshed only when due): a lock that is no longer this
+//!    ([`Heartbeat`], refreshed only when due; kept again right before the
+//!    command and before the verifying re-read, so no single call runs
+//!    more than one call's time after a keep): a lock that is no longer this
 //!    run's (or cannot be confirmed) stops this and every later item,
 //!    `site_locked` ([`lock_lost`]): nothing more is changed under it;
 //! 2. a guard (a family member's pass-1 deactivation) did not end done →
@@ -48,6 +50,8 @@
 //! installs (P8.2: `blocked`). [`SiteManager::plan`](crate::SiteManager::plan)
 //! blocks both at plan time; the executor blocks them again before
 //! anything runs ([`Unavailable`]).
+
+use std::sync::{Mutex, PoisonError};
 
 use crate::error::{Code, Error};
 use crate::ops::events::{BOOT_CHECK, SiteCommands, target_label};
@@ -602,7 +606,8 @@ pub(crate) fn lock_lost(reason: &str, started: bool) -> Ending {
 }
 
 /// Keeps the site lock while a site's plan runs (plan §6.13): called
-/// before each step that is attempted.
+/// when each step starts, before its command and before the command's
+/// verifying re-read.
 pub(crate) trait Heartbeat: Sync {
     /// Confirm the lock is still this run's, refreshing it when due.
     ///
@@ -744,6 +749,8 @@ pub(crate) struct Executor<'a, 't> {
     retries: Retries,
     /// Keeps the site lock (`None`: no lock, the executor's own tests).
     heartbeat: Option<&'a dyn Heartbeat>,
+    /// Why the site lock is no longer this run's, once it is not.
+    lost: Mutex<Option<String>>,
 }
 
 impl<'a, 't> Executor<'a, 't> {
@@ -771,11 +778,12 @@ impl<'a, 't> Executor<'a, 't> {
             commands: SiteCommands::new(reporter, plan.site.clone()),
             retries,
             heartbeat: None,
+            lost: Mutex::new(None),
         }
     }
 
     /// The same executor, keeping the site lock through `heartbeat`
-    /// before each step it attempts.
+    /// ([`Heartbeat`] says when).
     ///
     /// # Arguments
     ///
@@ -803,8 +811,6 @@ impl<'a, 't> Executor<'a, 't> {
         let mut files_changed = false;
         // The command that may still be running on the site, once one is.
         let mut in_flight: Option<String> = None;
-        // Why the site lock is no longer this run's, once it is not.
-        let mut lost: Option<String> = None;
         for (index, step) in self.plan.steps.iter().enumerate() {
             let Some(item) = items.get_mut(step.item) else {
                 continue;
@@ -814,13 +820,10 @@ impl<'a, 't> Executor<'a, 't> {
             {
                 item.ending = Some(halted(command, item.started));
             }
-            if item.ending.is_none() && lost.is_none() {
-                lost = self.beat().await;
-            }
             if item.ending.is_none()
-                && let Some(reason) = &lost
+                && let Some(reason) = self.beat().await
             {
-                item.ending = Some(lock_lost(reason, item.started));
+                item.ending = Some(lock_lost(&reason, item.started));
             }
             if let Some(ending) = &item.ending {
                 ends[index] = Some(StepEnd::NotDone(ending.code));
@@ -853,20 +856,36 @@ impl<'a, 't> Executor<'a, 't> {
             files_changed,
             warnings: Vec::new(),
         };
+        let lock_lost = self
+            .lost
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         Executed {
             report,
             in_flight,
-            lock_lost: lost,
+            lock_lost,
         }
     }
 
-    /// Keep the site lock, if there is one.
+    /// Keep the site lock, if there is one; once it is lost, nothing more
+    /// is sent for it and the first reason is kept.
     ///
     /// # Returns
     ///
     /// Why it is no longer this run's, if it is not.
     async fn beat(&self) -> Option<String> {
-        self.heartbeat?.beat().await.err()
+        if let Some(reason) = self
+            .lost
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        {
+            return Some(reason);
+        }
+        let reason = self.heartbeat?.beat().await.err()?;
+        *self.lost.lock().unwrap_or_else(PoisonError::into_inner) = Some(reason.clone());
+        Some(reason)
     }
 
     /// Items that need a step this build cannot run ([`Unavailable::of`]:
@@ -977,6 +996,11 @@ impl<'a, 't> Executor<'a, 't> {
                 format!("the site changed since the plan: it shows {observed}, not {before}"),
             );
         }
+        // The pre-read may have taken a while: keep the lock right before
+        // the command.
+        if let Some(reason) = self.beat().await {
+            return (Verdict::Ended(Box::new(lock_lost(&reason, started))), false);
+        }
         self.reporter.report(&SiteEvent::SiteStep {
             site: self.plan.site.clone(),
             step: describe(&step.action),
@@ -1070,6 +1094,9 @@ impl<'a, 't> Executor<'a, 't> {
         };
         *files_changed |= action.changes_files();
         *snapshot = None;
+        // Keep the lock after a long command; a loss stops the later steps,
+        // but this one is still verified (the command ran).
+        self.beat().await;
         let reread = self.observe(snapshot, slug).await;
         let before = expect_before(action, step.verify);
         Ok(decide(index, sent, reread, &before, &expect))
