@@ -32,8 +32,12 @@
 //!   one URL line; a changed siteurl is a warning.
 //! - [`RequiresPlugins`]: a plugin's dependencies, read as WordPress reads
 //!   its `Requires Plugins` header.
+//! - [`PluginHeaders`] and [`SubsiteActivations`]: a multisite's
+//!   network-only plugins and each site's own activations (plan §6.11).
 //! - [`snippets`]: the constant PHP snippets apvm runs with `wp eval`
 //!   (plan §6.2 step W, §10: `wp eval` only with compile-time constants).
+//! - [`classify`](mod@classify): what a `wp run` command may do (plan §6.12):
+//!   read-only, may-write or refused.
 //! - [`probe`]: plan §6.2 end to end through a
 //!   [`Transport`](crate::remote::Transport): the site's identity, whether
 //!   `wp_cli` is WP-CLI, WordPress's facts, and what the identity can do.
@@ -70,7 +74,9 @@
 //! # }
 //! ```
 
+pub mod classify;
 mod command;
+mod multisite;
 pub mod parse;
 pub mod probe;
 pub mod snippets;
@@ -78,7 +84,9 @@ mod state;
 
 /// Where `plugin install` reads an uploaded zip (built in [`remote`](crate::remote)).
 pub use crate::remote::StagedZip;
+pub use classify::{Refusal, WpClassification, classify};
 pub use command::{ActivationScope, CommandKind, DeactivateMode, InstallMode, WpCommand, WpSite};
+pub use multisite::{PluginHeaders, Subsite, SubsiteActivations};
 pub use parse::{
     BootCheck, CommandOutput, Notices, OutputDefect, Parsed, RequiresPlugins, SiteFacts,
     WpCliVersion, WpUserFacts, WpUserRef,

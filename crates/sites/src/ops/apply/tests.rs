@@ -14,6 +14,8 @@ use crate::ops::model::{
 };
 use crate::ops::ownership::Rung;
 use crate::ops::plan::{BatchPlan, Bound, plan};
+
+mod multisite;
 use crate::progress::ClosureReporter;
 use crate::remote::fake::{FakeStep, FakeTransport, Reply};
 use crate::remote::{BoxFuture, Delivery, Execution, Exit, Request, Transport};
@@ -173,6 +175,16 @@ pub(crate) enum Fault {
         /// Its new status (`absent` removes it).
         status: &'static str,
     },
+    /// `wp plugin <verb> <slug>` runs, then subsite `id`'s URL routes to
+    /// the main site (its path changed meanwhile).
+    Misroute {
+        /// The verb.
+        verb: &'static str,
+        /// The plugin.
+        slug: &'static str,
+        /// The subsite.
+        id: u64,
+    },
 }
 
 /// The mutable state of a [`FakeSite`].
@@ -212,7 +224,24 @@ pub(crate) struct FakeState {
     /// Replies to the ownership scripts, in order; when empty, a check is
     /// clean and a repair exits 0.
     pub(crate) own: VecDeque<Reply>,
+    /// The other sites of the network (`http://single.test/s<id>/`) and
+    /// the slugs each activated on its own (`SUBSITE_ACTIVATIONS`; the
+    /// current site is 1).
+    pub(crate) subsites: Vec<(u64, Vec<String>)>,
+    /// The plugins `PLUGIN_HEADERS` reports network-only.
+    pub(crate) network_only: Vec<String>,
+    /// How many of the next `SUBSITE_ACTIVATIONS` reads lose their
+    /// connection (`reads_fail` counts them too).
+    pub(crate) subsite_reads_fail: usize,
+    /// Subsites whose URL WordPress routes to the main site (1).
+    pub(crate) misrouted: Vec<u64>,
+    /// The slugs the main site (1) activated on its own as well: a
+    /// network deactivation leaves them `active` there.
+    pub(crate) main_own: Vec<String>,
 }
+
+/// Text only the `SUBSITE_ACTIVATIONS` script has.
+pub(crate) const SUBSITES_MARKER: &str = "$wpdb->blogs";
 
 /// A [`FakeSite`]'s site lock: who holds it, and its faults.
 #[derive(Default)]
@@ -318,6 +347,26 @@ impl FakeSite {
             }
             let count = script.matches(r#"%s\n' "$?""#).count();
             return Reply::Steps(vec![FakeStep::ok(""); count]);
+        }
+        if script.contains(SUBSITES_MARKER) {
+            // Read on a subsite's URL: WordPress loads that site, or the
+            // main site for a URL it cannot route (`misrouted`).
+            let at = subsite_of(script);
+            state.ops.push(match at {
+                Some(id) => format!("subsites@{id}"),
+                None => "subsites".into(),
+            });
+            if state.subsite_reads_fail > 0 || state.reads_fail > 0 {
+                state.subsite_reads_fail = state.subsite_reads_fail.saturating_sub(1);
+                state.reads_fail = state.reads_fail.saturating_sub(1);
+                return Reply::status(255, "", LOST);
+            }
+            let current = at.filter(|id| !state.misrouted.contains(id)).unwrap_or(1);
+            return Reply::ok(subsites_json(current, &state.subsites, &state.main_own));
+        }
+        if script.contains("is_network_only_plugin(") {
+            state.ops.push("headers".into());
+            return Reply::ok(headers_json(&state.plugins, &state.network_only));
         }
         if script.contains("'plugin' 'list'") || script.contains("'eval'") {
             let regular = script.contains("'eval'");
@@ -478,6 +527,16 @@ fn word_after(script: &str, prefix: &str) -> Option<String> {
     Some(script[start..start + end].to_string())
 }
 
+/// The subsite a script runs on (`--url='http://single.test/s<id>/'`).
+///
+/// # Arguments
+///
+/// * `script` - The script
+fn subsite_of(script: &str) -> Option<u64> {
+    word_after(script, "--url='http://single.test/s")
+        .and_then(|rest| rest.strip_suffix('/').and_then(|id| id.parse().ok()))
+}
+
 /// Run `wp plugin <verb> <slug>` on `state`, with its fault if any.
 ///
 /// # Arguments
@@ -487,11 +546,14 @@ fn word_after(script: &str, prefix: &str) -> Option<String> {
 /// * `slug` - The plugin
 /// * `script` - The script (for `--network`, `--skip-delete`)
 fn mutate(state: &mut FakeState, verb: &str, slug: &str, script: &str) -> Reply {
-    let op = if verb == "uninstall" && script.contains("'--skip-delete'") {
-        "reset"
-    } else {
-        verb
+    let subsite = word_after(script, "--url='http://single.test/s")
+        .and_then(|rest| rest.strip_suffix('/').map(str::to_string));
+    let op = match subsite {
+        Some(id) if verb == "deactivate" => format!("deactivate@{id}"),
+        _ if verb == "uninstall" && script.contains("'--skip-delete'") => "reset".into(),
+        _ => verb.into(),
     };
+    let op = op.as_str();
     state.ops.push(format!("{op} {slug}"));
     let fault = state.faults.iter().position(|fault| match fault {
         Fault::Exit {
@@ -504,6 +566,9 @@ fn mutate(state: &mut FakeState, verb: &str, slug: &str, script: &str) -> Reply 
             verb: v, slug: s, ..
         }
         | Fault::Also {
+            verb: v, slug: s, ..
+        }
+        | Fault::Misroute {
             verb: v, slug: s, ..
         } => *v == op && *s == slug,
     });
@@ -552,6 +617,11 @@ fn mutate(state: &mut FakeState, verb: &str, slug: &str, script: &str) -> Reply 
             set(state, other, status);
             Reply::ok("Success.\n")
         }
+        Some(Fault::Misroute { id, .. }) => {
+            change(state, op, slug, network);
+            state.misrouted.push(id);
+            Reply::ok("Success.\n")
+        }
     }
 }
 
@@ -564,12 +634,25 @@ fn mutate(state: &mut FakeState, verb: &str, slug: &str, script: &str) -> Reply 
 /// * `slug` - The plugin
 /// * `network` - `--network`
 fn change(state: &mut FakeState, op: &str, slug: &str, network: bool) {
+    if let Some(id) = op.strip_prefix("deactivate@") {
+        let id: u64 = id.parse().unwrap();
+        for (_, active) in state.subsites.iter_mut().filter(|(n, _)| *n == id) {
+            active.retain(|s| s != slug);
+        }
+        return;
+    }
+    let own = state.main_own.iter().any(|s| s == slug);
     let status = match op {
         "activate" if network => "active-network",
         "activate" => "active",
+        // The main site's own activation outlives the network's.
+        "deactivate" if network && own => "active",
         "deactivate" | "reset" => "inactive",
         _ => "absent",
     };
+    if op == "deactivate" && !network {
+        state.main_own.retain(|s| s != slug);
+    }
     set(state, slug, status);
 }
 
@@ -595,6 +678,59 @@ fn set(state: &mut FakeState, slug: &str, status: &str) {
     } else {
         state.plugins.push((slug.into(), status.into()));
     }
+}
+
+/// `SUBSITE_ACTIVATIONS`' JSON, read on site `current`: the main site 1
+/// (its own activations `main`) and `subsites` (`(id, slugs)`, at
+/// `http://single.test/s<id>/`).
+///
+/// # Arguments
+///
+/// * `current` - The site the read loaded
+/// * `subsites` - The other sites
+/// * `main` - The slugs the main site activated on its own
+fn subsites_json(current: u64, subsites: &[(u64, Vec<String>)], main: &[String]) -> String {
+    let hex = |slug: &String| {
+        let file = format!("{slug}/{slug}.php");
+        format!(
+            "\"{}\"",
+            file.bytes().map(|b| format!("{b:02x}")).collect::<String>()
+        )
+    };
+    let main: Vec<String> = main.iter().map(hex).collect();
+    let mut sites = vec![format!(
+        r#"{{"id":1,"url":"http:\/\/single.test\/","active_hex":[{}]}}"#,
+        main.join(",")
+    )];
+    sites.extend(subsites.iter().map(|(id, slugs)| {
+        let files: Vec<String> = slugs.iter().map(hex).collect();
+        format!(
+            r#"{{"id":{id},"url":"http:\/\/single.test\/s{id}\/","active_hex":[{}]}}"#,
+            files.join(",")
+        )
+    }));
+    format!(r#"{{"current":{current},"sites":[{}]}}"#, sites.join(","))
+}
+
+/// `PLUGIN_HEADERS`' JSON: every plugin of `plugins` but must-use ones
+/// (`slug/slug.php`), network-only when in `network_only`.
+///
+/// # Arguments
+///
+/// * `plugins` - `(slug, status)` pairs
+/// * `network_only` - The network-only slugs
+fn headers_json(plugins: &[(String, String)], network_only: &[String]) -> String {
+    let rows: Vec<String> = plugins
+        .iter()
+        .filter(|(_, status)| status != "must-use")
+        .map(|(slug, _)| {
+            let file = format!("{slug}/{slug}.php");
+            let hex: String = file.bytes().map(|b| format!("{b:02x}")).collect();
+            let network = network_only.contains(slug);
+            format!(r#"{{"file_hex":"{hex}","network":{network}}}"#)
+        })
+        .collect();
+    format!("[{}]", rows.join(","))
 }
 
 impl Transport for FakeSite {

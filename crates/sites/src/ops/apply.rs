@@ -30,6 +30,14 @@
 //!    not seen (no nonce line, a timeout before it); only a command the
 //!    session refused ([`not_sent`]) ran nothing: its item stops.
 //!
+//! A deactivation on another site of a multisite network (plan §6.11)
+//! also needs a fresh `SUBSITE_ACTIVATIONS` read run with that site's
+//! `--url` to have loaded that very site (else `undetermined`: the URL
+//! routes elsewhere) and to show the plugin active there (else
+//! `state_drifted`); the lock is kept after that read, then the command
+//! runs with `--url=<subsite>`, the lock is kept again, and the same read
+//! verifies it.
+//!
 //! An item that stops is `blocked` when none of its steps ran, else
 //! `failed` ([`stop_outcome`]); [`ItemReport::steps_done`] lists what
 //! each item's verified command steps changed.
@@ -37,9 +45,8 @@
 //! Mutations are never retried (plan §9 rule 5); only reads are.
 //! Decisions ([`decide`], [`boot_verdict`], [`guard_block`],
 //! [`stop_outcome`], [`in_flight_command`], [`halted`], [`lock_lost`],
-//! [`not_sent`]) are
-//! pure; the
-//! [`Executor`] is the I/O around them.
+//! [`not_sent`], [`routed`]) are pure; the [`Executor`] is the I/O
+//! around them.
 //!
 //! **No rollback after a switch** (plan §6.9): a sibling switched off for
 //! an activation that then fails stays off; the item's report names it
@@ -62,13 +69,14 @@
 //! time; the executor blocks them again before anything runs
 //! ([`Unavailable`]).
 
+use std::num::NonZeroU64;
 use std::sync::{Mutex, PoisonError};
 
 use crate::error::{Code, Error};
 use crate::inventory::OwnershipPolicy;
-use crate::ops::events::{BOOT_CHECK, SiteCommands, target_label};
+use crate::ops::events::{BOOT_CHECK, SiteCommands, subsite_label, target_label};
 use crate::ops::model::{
-    Action, Cause, Disposition, OwnCheck, Phase, PlanItem, SitePlan, Step, Unavailable,
+    Action, Cause, Disposition, OwnCheck, Phase, PlanItem, SitePlan, Step, SubsiteRef, Unavailable,
 };
 use crate::ops::ownership::run::{OwnEnd, OwnRequest, Ownership};
 use crate::ops::ownership::{Allowed, OwnershipReport, entry_of, unfixable_message};
@@ -77,12 +85,12 @@ use crate::ops::report::{
     ItemReport, ItemWarning, Outcome, SiteError, SiteReport, StepDone, StepFailure,
 };
 use crate::ops::runner::Retries;
-use crate::ops::verify::{Expect, Observed, expect_after, expect_before};
+use crate::ops::verify::{Expect, Observed, expect_after, expect_before, subsite_before};
 use crate::progress::{SiteEvent, SiteReporter};
 use crate::remote::BoxFuture;
 use crate::session::{Read, Session, SitePlugins, SiteTarget, TargetOp};
-use crate::wp::Slug;
 use crate::wp::parse::{self, BootCheck};
+use crate::wp::{ActivationScope, DeactivateMode, Slug};
 
 #[cfg(all(test, unix))]
 mod hermetic;
@@ -669,6 +677,49 @@ pub(crate) fn stop_outcome(started: bool) -> Outcome {
     }
 }
 
+/// Why a step stopped before its command was sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Halt {
+    /// Its item stops with this code and message ([`stop_outcome`]).
+    Stop(Code, String),
+    /// The site lock is no longer this run's ([`lock_lost`]).
+    LockLost(String),
+}
+
+/// A `SUBSITE_ACTIVATIONS` read made with a subsite's `--url`: the site
+/// WordPress loaded for that URL, and what the read shows for the step's
+/// subsite.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Routed {
+    /// `get_current_blog_id()` under that `--url`.
+    pub(crate) current: NonZeroU64,
+    /// The plugin on the step's subsite.
+    pub(crate) observed: Observed,
+}
+
+/// What a read made with `subsite`'s `--url` shows, when that URL loaded
+/// `subsite` itself. WordPress routes a URL by its domain and path, and
+/// one that matches no site (an unknown subdirectory) loads the main site
+/// instead, so a command sent with it would act there.
+///
+/// # Arguments
+///
+/// * `subsite` - The step's subsite
+/// * `read` - The read
+///
+/// # Errors
+///
+/// Why the URL cannot target the subsite: it loaded another site.
+pub(crate) fn routed(subsite: &SubsiteRef, read: Routed) -> std::result::Result<Observed, String> {
+    if read.current == subsite.id {
+        return Ok(read.observed);
+    }
+    Err(format!(
+        "--url={} loads site {}, not site {}: WordPress routes that URL to another site",
+        subsite.url, read.current, subsite.id
+    ))
+}
+
 /// An item while its site's plan runs.
 #[derive(Debug, Default)]
 struct ItemRun {
@@ -1090,6 +1141,18 @@ impl<'a, 't> Executor<'a, 't> {
                 own_verdict(place, end, allowed, ownership)
             }
             Action::Install { .. } => stop(Code::InvalidInput, Unavailable::Install.to_string()),
+            Action::DeactivateSubsite { subsite, .. } => {
+                match self
+                    .deactivate_subsite(index, step, subsite, snapshot)
+                    .await
+                {
+                    Ok(done) => (done, true),
+                    Err(Halt::Stop(code, message)) => stop(code, message),
+                    Err(Halt::LockLost(reason)) => {
+                        (Verdict::Ended(Box::new(lock_lost(&reason, started))), false)
+                    }
+                }
+            }
             action => match self
                 .mutate(index, step, action, snapshot, files_changed)
                 .await
@@ -1170,26 +1233,7 @@ impl<'a, 't> Executor<'a, 't> {
             };
             self.commands.run_on(self.session, &target, op).await
         };
-        let command = target_label(op, slug);
-        let sent = match result {
-            Ok(run) => {
-                let output = run.output();
-                Sent::Ran {
-                    command,
-                    exit_code: run.exit_code(),
-                    lines: output.error_lines(),
-                    message: output.message(),
-                }
-            }
-            // Nothing ran: refused, or it never reached the shell.
-            Err(error) if not_sent(&error) => {
-                return Err((error.code(), error.to_string()));
-            }
-            Err(error) => Sent::Lost {
-                command,
-                error: SiteError::from(&error),
-            },
-        };
+        let sent = self.sent(target_label(op, slug), result)?;
         *files_changed |= action.changes_files();
         *snapshot = None;
         // Keep the lock after a long command; a loss stops the later steps,
@@ -1198,6 +1242,156 @@ impl<'a, 't> Executor<'a, 't> {
         let reread = self.observe(snapshot, slug).await;
         let before = expect_before(action, step.verify);
         Ok(decide(index, sent, reread, &before, &expect))
+    }
+
+    /// Deactivate the plugin on another site of the network and verify it
+    /// there (plan §6.11). Before the command, a `SUBSITE_ACTIVATIONS` read
+    /// run with the subsite's `--url` must have loaded that very site
+    /// (WordPress routes an unknown path to the main site: else
+    /// `undetermined`, [`routed`]) and show the plugin active there (else
+    /// `state_drifted`); the lock is kept after that read and after the
+    /// command (as in [`Self::mutate`]); the command's outcome follows
+    /// [`decide`] on the same read made again.
+    ///
+    /// # Arguments
+    ///
+    /// * `index` - The step's index
+    /// * `step` - The step
+    /// * `subsite` - The other site
+    /// * `snapshot` - The last read (it names the plugin); dropped after
+    ///   the command
+    ///
+    /// # Errors
+    ///
+    /// Why nothing was sent: the plugin cannot be named, the precondition
+    /// read failed, was routed elsewhere or does not hold, the lock was
+    /// lost, or the session refused the command.
+    async fn deactivate_subsite(
+        &self,
+        index: usize,
+        step: &Step,
+        subsite: &SubsiteRef,
+        snapshot: &mut Option<Snapshot>,
+    ) -> std::result::Result<Verdict, Halt> {
+        let slug = step.action.slug();
+        let op = TargetOp::Deactivate(ActivationScope::Site, DeactivateMode::Load);
+        let (Some(before), Some(expect)) = (
+            subsite_before(&step.action),
+            expect_after(step.verify, None),
+        ) else {
+            return Err(Halt::Stop(
+                Code::InvalidInput,
+                "this step cannot be run".into(),
+            ));
+        };
+        let unnamed = || {
+            Halt::Stop(
+                Code::Undetermined,
+                format!("'{slug}' cannot be named in a command"),
+            )
+        };
+        // The target borrows the snapshot, which the verification drops.
+        let (file, result) = {
+            let target = snapshot.as_ref().and_then(|s| s.target(slug));
+            let target = target.ok_or_else(unnamed)?;
+            let row = self.session.target(&target).map_err(|_| unnamed())?.row();
+            let file = row.file().to_string();
+            let seen = self.subsite_state(subsite, &file).await.map_err(|error| {
+                let message = format!("the site could not be read: {}", error.message);
+                Halt::Stop(error.code, message)
+            })?;
+            let seen = routed(subsite, seen).map_err(|message| {
+                Halt::Stop(Code::Undetermined, format!("{message}; nothing was sent"))
+            })?;
+            if !before.holds(&seen) {
+                return Err(Halt::Stop(
+                    Code::StateDrifted,
+                    format!("the site changed since the plan: it shows {seen}, not {before}"),
+                ));
+            }
+            // The read may have taken a while: keep the lock right before
+            // the command.
+            if let Some(reason) = self.beat().await {
+                return Err(Halt::LockLost(reason));
+            }
+            let session = self.session;
+            let run = self
+                .commands
+                .run_on_subsite(session, &target, &subsite.url, op)
+                .await;
+            (file, run)
+        };
+        let sent = self
+            .sent(subsite_label(op, slug, &subsite.url), result)
+            .map_err(|(code, message)| Halt::Stop(code, message))?;
+        *snapshot = None;
+        // Keep the lock after the command; a loss stops the later steps,
+        // but this one is still verified (the command ran).
+        self.beat().await;
+        let reread = self.subsite_state(subsite, &file).await.and_then(|seen| {
+            routed(subsite, seen).map_err(|message| SiteError::new(Code::Undetermined, message))
+        });
+        Ok(decide(index, sent, reread, &before, &expect))
+    }
+
+    /// What `subsite` shows for the plugin whose main file is `file`: a
+    /// fresh `SUBSITE_ACTIVATIONS` read run with the subsite's `--url`,
+    /// tried again as [`Self::retries`] says, and the site it loaded.
+    ///
+    /// # Arguments
+    ///
+    /// * `subsite` - The other site
+    /// * `file` - The plugin's main file
+    async fn subsite_state(
+        &self,
+        subsite: &SubsiteRef,
+        file: &str,
+    ) -> std::result::Result<Routed, SiteError> {
+        self.commands
+            .retrying(self.retries, || {
+                self.commands
+                    .subsite_activations(self.session, Some(&subsite.url))
+            })
+            .await
+            .map(|network| Routed {
+                current: network.current(),
+                observed: Observed::on_subsite(&network, subsite.id, file),
+            })
+            .map_err(|error| SiteError::from(&error))
+    }
+
+    /// What a mutation's call did, for [`decide`].
+    ///
+    /// # Arguments
+    ///
+    /// * `command` - What ran, for people
+    /// * `result` - The call's result
+    ///
+    /// # Errors
+    ///
+    /// The code and message of a command that was not sent (nothing ran).
+    fn sent(
+        &self,
+        command: String,
+        result: crate::Result<crate::session::CommandRun>,
+    ) -> std::result::Result<Sent, (Code, String)> {
+        match result {
+            Ok(run) => {
+                let output = run.output();
+                Ok(Sent::Ran {
+                    command,
+                    exit_code: run.exit_code(),
+                    lines: output.error_lines(),
+                    message: output.message(),
+                })
+            }
+            // Nothing ran: refused, or it never reached the shell.
+            Err(error) if not_sent(&error) => Err((error.code(), error.to_string())),
+            Err(error) => Ok(Sent::Lost {
+                command,
+                error: SiteError::from(&error),
+            }),
+        }
     }
 
     /// The package an install action installs.
@@ -1469,6 +1663,9 @@ fn describe(action: &Action) -> String {
             ..
         } => "switching off",
         Action::Deactivate { .. } => "deactivating",
+        Action::DeactivateSubsite { subsite, .. } => {
+            return format!("deactivating '{}' on site {}", action.slug(), subsite.id);
+        }
         Action::Own { .. } => "checking ownership of",
         Action::Uninstall { .. } => "uninstalling",
         Action::Reset { .. } => "resetting",
