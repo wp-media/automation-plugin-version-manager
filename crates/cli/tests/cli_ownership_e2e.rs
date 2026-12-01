@@ -187,7 +187,7 @@ fn an_ftp_style_tree_is_reported_then_repaired_without_root() {
         "{text}"
     );
     assert!(
-        text.contains("      precaution: apvm never runs this as root"),
+        text.contains("      precaution: apvm never runs these as root; review them"),
         "{text}"
     );
     assert!(run.owner(&tree).starts_with("ftpuser:ftpuser 755"));
