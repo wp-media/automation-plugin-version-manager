@@ -28,7 +28,8 @@ use apvm_core::config_io::load_config_file;
 use apvm_sites::inventory::io as inventory_io;
 
 use crate::commands::{
-    BuildArgs, CacheArgs, ConfigArgs, GroupArgs, InfoArgs, ServerArgs, SiteArgs, SkillArgs, WpArgs,
+    BuildArgs, CacheArgs, ConfigArgs, Failure, GroupArgs, InfoArgs, ServerArgs, SiteArgs,
+    SkillArgs, WpArgs,
 };
 use crate::paths::Paths;
 
@@ -82,7 +83,7 @@ enum Commands {
     Site(SiteArgs),
     /// Manage the groups of sites of the site inventory (never connects to them)
     Group(GroupArgs),
-    /// Plugins on the inventory's sites, over SSH (`wp list`)
+    /// Plugins on the inventory's sites, over SSH (`wp list`, `status`, `is-installed`, `is-active`)
     Wp(WpArgs),
     /// Install or remove the Claude Code skill for apvm (project-local or global)
     Skill(SkillArgs),
@@ -143,18 +144,20 @@ async fn run() -> ExitCode {
     let paths = Paths::new(defaults::default_apvm_dir().clone());
 
     // Start the background update check before running the command so the two
-    // overlap. `update` (does its own check) and `uninstall` (about to remove
-    // apvm) never trigger a notice.
-    let command_eligible = !matches!(cli.command, Commands::Update | Commands::Uninstall { .. });
-    let checker = update_check::maybe_start(&paths, command_eligible);
+    // overlap.
+    let checker = update_check::maybe_start(&paths, update_check_eligible(&cli.command));
 
     // Run the requested command.
     let result = dispatch(cli, &paths).await;
 
     // Report the command's own error first... Written without panicking:
-    // the command already failed, and that exit status (1) must survive a
-    // closed stderr instead of becoming the broken-pipe status.
-    if let Err(e) = &result {
+    // the command already failed, and that exit status must survive a
+    // closed stderr instead of becoming the broken-pipe status. A quiet
+    // status query (`apvm wp is-active --quiet`) prints nothing at all.
+    let (exit, silent) = exit_status(&result);
+    if let Err(e) = &result
+        && !silent
+    {
         let _ = writeln!(std::io::stderr(), "Error: {e}");
     }
 
@@ -164,15 +167,45 @@ async fn run() -> ExitCode {
         checker.finish_and_report().await;
     }
 
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(_) => ExitCode::FAILURE,
+    ExitCode::from(exit)
+}
+
+/// Whether `command` may show the update notice: not `update` (does its
+/// own check), `uninstall` (about to remove apvm), or a `--quiet` status
+/// query (`apvm wp is-active --quiet` prints nothing at all).
+///
+/// # Arguments
+///
+/// * `command` - The command parsed
+fn update_check_eligible(command: &Commands) -> bool {
+    match command {
+        Commands::Update | Commands::Uninstall { .. } => false,
+        Commands::Wp(args) => !args.is_quiet(),
+        _ => true,
+    }
+}
+
+/// The exit code of a command's `result` (plan §5.5: 0 on success; a
+/// status query's [`Failure::Unmet`] 1 or 3, its [`Failure::Refused`] 2;
+/// any other error 1), and
+/// whether its error must not be printed (`--quiet`).
+///
+/// # Arguments
+///
+/// * `result` - The command's result
+fn exit_status(result: &std::result::Result<(), CommandError>) -> (u8, bool) {
+    let Err(error) = result else {
+        return (0, false);
+    };
+    match error.downcast_ref::<Failure>() {
+        Some(failure) => (failure.exit_code(), failure.is_silent()),
+        None => (1, false),
     }
 }
 
 /// Why a command failed: an `apvm-core` error, or an inventory command's
 /// own failure (which renders its problems one per line). [`run`] prints it
-/// after `Error: ` and exits with status 1.
+/// after `Error: ` and exits with [`exit_status`]'s code.
 type CommandError = Box<dyn std::error::Error>;
 
 /// Dispatch to the appropriate command handler.
@@ -380,6 +413,54 @@ mod tests {
             Cli::try_parse_from(["apvm", "uninstall"]).map(|c| c.command),
             Ok(Commands::Uninstall { yes: false })
         ));
+    }
+
+    #[test]
+    fn update_notice_is_skipped_for_update_uninstall_and_quiet_queries() {
+        let eligible = |args: &[&str]| {
+            let argv = std::iter::once("apvm").chain(args.iter().copied());
+            update_check_eligible(&Cli::try_parse_from(argv).unwrap().command)
+        };
+        for quiet in [
+            &["wp", "is-active", "-s", "a", "x", "--quiet"][..],
+            &["wp", "is-installed", "-s", "a", "x", "--quiet"],
+            &["update"],
+            &["uninstall", "-y"],
+        ] {
+            assert!(!eligible(quiet), "{quiet:?}");
+        }
+        for shown in [
+            &["wp", "is-active", "-s", "a", "x"][..],
+            &["wp", "is-installed", "-s", "a", "x", "--json"],
+            &["wp", "status", "-s", "a", "x"],
+            &["wp", "list", "-s", "a"],
+            &["list"],
+        ] {
+            assert!(eligible(shown), "{shown:?}");
+        }
+    }
+
+    #[test]
+    fn exit_codes_are_0_1_or_a_status_querys_own_and_quiet_ones_print_nothing() {
+        let unmet = |exit, quiet| -> std::result::Result<(), CommandError> {
+            Err(Box::new(Failure::Unmet {
+                message: "m".into(),
+                code: "undetermined",
+                exit,
+                quiet,
+            }))
+        };
+        assert_eq!(exit_status(&Ok(())), (0, false));
+        assert_eq!(exit_status(&unmet(3, true)), (3, true));
+        assert_eq!(exit_status(&unmet(1, false)), (1, false));
+        let other: std::result::Result<(), CommandError> = Err("boom".into());
+        assert_eq!(exit_status(&other), (1, false));
+        let usage: std::result::Result<(), CommandError> =
+            Err(Box::new(Failure::Usage("bad".into())));
+        assert_eq!(exit_status(&usage), (1, false));
+        let refused: std::result::Result<(), CommandError> =
+            Err(Box::new(Failure::Usage("bad".into()).refused()));
+        assert_eq!(exit_status(&refused), (2, false));
     }
 
     #[test]

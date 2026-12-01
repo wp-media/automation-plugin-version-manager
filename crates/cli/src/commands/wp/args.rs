@@ -3,11 +3,14 @@
 //! - [`TargetArgs`]: which sites (`-s/--site`, `-g/--group`, `--server`,
 //!   `--all-sites`), at least one, repeatable, comma lists, a union.
 //! - [`jobs_parser`]: `-j/--jobs`, 1 to [`MAX_JOBS`] (the runner's rule).
+//! - [`PluginArgs`]: which plugins (`<SLUG>…`, `--project`, `--all
+//!   [--exclude]`), exactly one form.
 //! - [`slugs`]: plugin slugs typed on the command line, checked by the
 //!   library's rule and named as typed when refused.
 
 use std::num::NonZeroUsize;
 
+use apvm_sites::ops::model::PluginSelection;
 use apvm_sites::ops::runner::{self, MAX_JOBS};
 use apvm_sites::wp::Slug;
 use apvm_sites::{Error, Problem, Targets, printable};
@@ -66,6 +69,60 @@ pub fn jobs_parser(text: &str) -> Result<NonZeroUsize, String> {
         .ok_or_else(|| format!("must be a whole number from 1 to {MAX_JOBS}"))
 }
 
+/// Which plugins on each site (plan §5.1 PLUGINS): exactly one of
+/// `<SLUG>…`, `--project <NAME>` or `--all [--exclude <SLUG>…]`; clap
+/// refuses none or several (exit 2).
+#[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
+#[group(skip)]
+pub struct PluginArgs {
+    /// Plugins by WP-CLI slug (`akismet`, `backwpup-pro`, `hello`)
+    #[arg(
+        value_name = "SLUG",
+        required_unless_present_any = ["project", "all", "exclude"],
+        conflicts_with_all = ["project", "all"]
+    )]
+    pub slugs: Vec<String>,
+    /// Every installed plugin of this apvm project (`backwpup`: `backwpup`
+    /// and/or `backwpup-pro`)
+    #[arg(long, value_name = "NAME", conflicts_with = "all")]
+    pub project: Option<String>,
+    /// Every regular plugin installed on each site (never must-use plugins
+    /// or drop-ins)
+    #[arg(long)]
+    pub all: bool,
+    /// With --all: leave these plugins out (repeatable, or comma-separated)
+    // `requires = "all"`: alone, clap names `--all` as the missing argument
+    // (exit 2) instead of `<SLUG>`, which `required_unless_present_any`
+    // waives for it.
+    #[arg(
+        long,
+        value_name = "SLUG",
+        value_delimiter = ',',
+        requires = "all",
+        conflicts_with_all = ["slugs", "project"]
+    )]
+    pub exclude: Vec<String>,
+}
+
+impl PluginArgs {
+    /// The library's selection.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidInput`] naming every refused slug as typed, at
+    /// `<SLUG>` or `--exclude`. A project is checked by the library.
+    pub fn selection(&self) -> Result<PluginSelection, Error> {
+        if self.all {
+            let exclude = slugs_at(&self.exclude, "--exclude")?;
+            return Ok(PluginSelection::All { exclude });
+        }
+        if let Some(project) = &self.project {
+            return Ok(PluginSelection::Project(project.clone()));
+        }
+        slugs(&self.slugs).map(PluginSelection::Slugs)
+    }
+}
+
 /// `typed` as slugs, in order.
 ///
 /// # Arguments
@@ -77,13 +134,27 @@ pub fn jobs_parser(text: &str) -> Result<NonZeroUsize, String> {
 /// [`Error::InvalidInput`] naming every refused slug as typed (escaped),
 /// located at `<SLUG>`.
 pub fn slugs(typed: &[String]) -> Result<Vec<Slug>, Error> {
+    slugs_at(typed, "<SLUG>")
+}
+
+/// `typed` as slugs, in order, refusals located at `location`.
+///
+/// # Arguments
+///
+/// * `typed` - The slugs as typed
+/// * `location` - Where they were typed (`<SLUG>`, `--exclude`)
+///
+/// # Errors
+///
+/// [`Error::InvalidInput`] naming every refused slug as typed (escaped).
+fn slugs_at(typed: &[String], location: &str) -> Result<Vec<Slug>, Error> {
     let mut slugs = Vec::with_capacity(typed.len());
     let mut problems = Vec::new();
     for text in typed {
         match Slug::new(text) {
             Ok(slug) => slugs.push(slug),
             Err(error) => problems.extend(error.problems().iter().map(|problem| Problem {
-                location: "<SLUG>".into(),
+                location: location.into(),
                 message: format!("'{}' {}", printable(text), problem.message),
             })),
         }
@@ -139,6 +210,49 @@ mod tests {
         );
         let all = parse(&["--all-sites"]).unwrap();
         assert_eq!(all.targets(), Targets::new().with_all_sites(true));
+    }
+
+    /// A command with the plugin flags only.
+    #[derive(Parser, Debug)]
+    struct PluginCli {
+        /// The plugins.
+        #[command(flatten)]
+        plugins: PluginArgs,
+    }
+
+    #[test]
+    fn exclude_without_all_names_all_as_missing() {
+        let error = PluginCli::try_parse_from(["apvm", "--exclude", "y"]).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+        assert_eq!(error.exit_code(), 2);
+        let text = error.to_string();
+        assert!(
+            text.contains("the following required arguments were not provided:\n  --all\n"),
+            "{text}"
+        );
+        assert!(text.contains("--all --exclude <SLUG>"), "{text}");
+        let with_all = PluginCli::try_parse_from(["apvm", "--all", "--exclude", "y,z"]).unwrap();
+        assert_eq!(
+            with_all.plugins.selection().unwrap(),
+            PluginSelection::All {
+                exclude: vec![Slug::new("y").unwrap(), Slug::new("z").unwrap()]
+            }
+        );
+        // With slugs or --project, --exclude conflicts instead.
+        for args in [
+            &["apvm", "x", "--exclude", "y"][..],
+            &["apvm", "--project", "p", "--exclude", "y"],
+        ] {
+            let error = PluginCli::try_parse_from(args).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{args:?}"
+            );
+        }
     }
 
     #[test]

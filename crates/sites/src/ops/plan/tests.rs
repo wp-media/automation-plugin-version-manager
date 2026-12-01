@@ -1744,6 +1744,30 @@ fn all_selects_every_nameable_regular_plugin_except_the_excluded() {
 }
 
 #[test]
+fn excluding_a_plugin_all_cannot_select_is_not_called_not_installed() {
+    let input = site(&[
+        ("a/a.php", "active"),
+        ("odd/odd.php", "paused"),
+        ("two/x.php", "inactive"),
+        ("two/y.php", "inactive"),
+    ]);
+    let request = deactivate_req(PluginSelection::All {
+        exclude: slugs(&["odd", "two", "zzz"]),
+    });
+    let plan = plan_on(request, input);
+    assert_eq!(item_slugs(&plan), ["a"]);
+    let excluded: Vec<&PlanWarning> = plan
+        .warnings
+        .iter()
+        .filter(|w| matches!(w, PlanWarning::ExcludedNotSelected { .. }))
+        .collect();
+    assert_eq!(
+        excluded,
+        [&PlanWarning::ExcludedNotSelected { slug: slug("zzz") }]
+    );
+}
+
+#[test]
 fn all_reports_rows_wp_cli_could_not_name() {
     let stdout = br#"[{"name":null,"status":"active","version":"1","file":null,"title":"T"}]"#;
     let list = parse::plugin_list(&CommandOutput::new(0, stdout, b""))

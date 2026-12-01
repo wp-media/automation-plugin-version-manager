@@ -753,7 +753,7 @@ Every command below is a thin front end over an `apvm-sites` API (§8.1); §11 l
 | Command | Arguments | Notes |
 |---|---|---|
 | `wp list` | `TARGETS [<SLUG>… \| --project <NAME>] [--status active\|active-network\|inactive\|must-use\|dropin] [--json] [-j <N>]` | Every plugin per site, variants annotated |
-| `wp status` | `TARGETS PLUGINS [--expect installed\|absent\|active\|active-network\|inactive] [--version <VERSION>] [--variant <VARIANT>] [--ownership] [--json] [-j <N>]` | One row per site × requested plugin, absent ones included. With `--expect`/`--version`/`--variant` it is an assertion (§5.5, §6.15) |
+| `wp status` | `TARGETS PLUGINS [--expect installed\|absent\|active\|active-network\|inactive] [--version <VERSION>] [--variant <VARIANT>] [--ownership] [--json] [-j <N>]` | One row per site × requested plugin, absent ones included. With `--expect`/`--version`/`--variant` it is an assertion (§5.5, §6.15). `--ownership` lands with P7.4 |
 | `wp is-installed` | `TARGETS <SLUG>… [--quiet] [--json]` | = `status --expect installed` |
 | `wp is-active` | `TARGETS <SLUG>… [--network] [--quiet] [--json]` | = `status --expect active` (`active-network` with `--network`) |
 
@@ -785,9 +785,9 @@ Confirmation is asked for `uninstall`, `reset`, `delete`, `install` with `replac
 | Code | When |
 |---|---|
 | 0 | Every item done / no-op / skipped; `status`/`is-*` expectations all met; a declined confirmation ("Aborted. Nothing changed."); `wp run` with one target returns WP-CLI's own code |
-| 1 | Any item blocked / failed / unknown; an expectation definitively not met; any other error |
-| 2 | Invalid arguments (clap) |
-| 3 | `status` / `is-*` only: some target could not be checked (unreachable, probe failed, unknown variant) and nothing was definitively not met |
+| 1 | Any item blocked / failed / unknown; an expectation definitively not met; any other error (`status`/`is-*`: **only** "not met") |
+| 2 | Invalid arguments (clap); `status`/`is-*`: any refusal before connecting (unknown site/group/server, missing or invalid inventory, unknown project or variant, refused slug, `--expect absent` with `--version`/`--variant`) |
+| 3 | `status` / `is-*` only: some target could not be checked (unreachable, probe failed, unknown variant, a plugin `--all` cannot select under an assertion) and nothing was definitively not met |
 | 255 | `wp run` with one target only: apvm could not run the command (SSH, probe, lock, refused). WP-CLI's own 255 arrives as 254 (§6.1) |
 
 ### 5.6 What the user sees
@@ -1162,7 +1162,7 @@ Family "backwpup"
 
 - **Read-only:** never locks, never mutates; transport failures are retried like any read.
 - **One read per site:** probe (identity) → `wp plugin list` → marker checks only when `--variant` is given or a family slug is shown → ownership check only with `--ownership`.
-- **Rows:** one per site × requested plugin, **absent ones included** (unlike `list`); `--project`/`--all` expand per site.
+- **Rows:** one per site × requested plugin, **absent ones included** (unlike `list`); `--project`/`--all` expand per site. `--project` with nothing installed: every project slug `absent` (an empty selection never meets an expectation). `--all` with an assertion: each plugin it cannot select (unknown status, unnameable, non-UTF-8 file) is an undetermined row (plugin `—`/`null`, file shown when known) unless `--exclude` names its WP-CLI name (folder or file without `.php`); a plain query only warns. `--exclude` without `--all` is a clap error naming `--all`.
 - **Expectations:**
 
 | `--expect` | Met when the observed status is |
@@ -1174,8 +1174,8 @@ Family "backwpup"
 | `inactive` | `inactive` |
 
 - `--version` compares the exact version string; `--variant` compares the detected variant (unknown → undetermined).
-- **Per row:** met / not met / undetermined. **Exit:** 1 if any row is not met, else 3 if any is undetermined, else 0 (§5.5). An unreachable site is never reported as "not installed".
-- **Output:** a table, `--json` rows `{site, plugin, status, version, variant, file, check, code}`; `is-*` with `--quiet` print nothing (for `&&` in scripts).
+- **Per row:** met / not met / undetermined. **Exit:** 1 if any row is not met, else 3 if any is undetermined, else 0 (§5.5); a plain query (no expectation) exits 0, or 3 if anything is undetermined; refusals before connecting exit 2 (so 1 means only "not met"). An unreachable site is never reported as "not installed".
+- **Output:** a table, `--json` rows `{site, plugin, status, version, variant, file, check, code}`; `is-*` with `--quiet` print nothing, update notice included (for `&&` in scripts).
 
 ### 6.16 WordPress user (revision 19)
 
@@ -1780,10 +1780,11 @@ Tracks: **lib** = `apvm-sites`/core, **cli**, **napi**.
 - **Tests:** 11 lib (`ops::list`: order and variants, pro-de/pro-en/pro-?/ambiguous, checks that cannot tell (unknown + warning, sudo refused, escaped excerpt), the warning event, rows apvm cannot name, filters with no needless marker call, unknown project, single-file pro, notices/unnamed/events, unreadable list and markers (`is_marker_failure`), 3 sites with one unreachable after 2 retries on a paused clock) + 5 `ops::variants` (incl. `marker_answer` and the real check script on FIFO/device/dir/missing/dangling files) + 1 `hints` (markers share one file); CLI 12 unit (args, filter, text/JSON reports incl. `variant_known`, diagnosis routing, escaping, exit); hermetic `cli_remote.rs` 4 (real core hints: free/pro-de/pro-en/pro-?, an unreachable site exit 1 with the others shown, run log `0600` with retries, `--json`, filters, refusals before connecting, a FIFO and an unreadable license under a 10 s timeout); E2E `cli_remote_e2e.rs` `wp_list_reads_a_single_site_and_a_multisite`.
 - **Depends:** P5.1, P1.4, P2.3 · **Parallel:** P6.1, P8.1
 
-#### P5.3 — lib + cli: `apvm wp status | is-installed | is-active`
+#### P5.3 — lib + cli: `apvm wp status | is-installed | is-active` ✅ (implemented 2026-11-30)
 - **Goal:** answer "is it installed/active, which version/variant?" for humans and scripts (§6.15).
-- **Changes:** `ops/status.rs` (`Expectations`, evaluation), `SiteManager::status`; `commands/wp/status.rs` (`status` plus the `is-installed`/`is-active` shortcuts); exit code 3 in `main.rs`; `SKILL.md`.
-- **Tests:** evaluation table (each `--expect` × each observed status; `--version`; `--variant` incl. unknown → undetermined); exit precedence 1 > 3 > 0; hermetic CLI (mismatch → 1, one unreachable site → 3, all met → 0); `--quiet`; `--json`; E2E `is-active` on active/inactive/absent.
+- **Result:** `ops::status`: pure `ExpectedState` (§6.15 table, `is_met_by`), `Expectations { state, version, variant }` (`#[non_exhaustive]`, builder; `check`: version non-empty ≤ 64 bytes without control characters, variant declared by some project (known ones named), `absent` + version/variant refused), `evaluate(&Observed) -> Check` (`Met` / `NotMet(Vec<Mismatch>)` every mismatch listed / `Undetermined(Unknown)`; a mismatch wins over `pro-?`), `Verdict` (`Ord`: worst = max; exit 0/1/3), `check_query`, `status`/`status_site` (per site: `list`'s read (`list::read_site` + `SiteRead::describe`, split out of `list_site`), the planner's per-site expansion and lookup (`plan::select`/`observe`, now `pub(crate)`), a `REGULAR_PLUGINS` read only when a slug is `Shadowed`), `StatusReport`/`SiteStatusRun` (a failed site is undetermined). `SiteManager::status(targets, Query, reporter)`. New code `expectation_not_met`. CLI `commands/wp/status.rs`: `status` (shared `PluginArgs` in `args.rs`: exactly one of `<SLUG>…`/`--project`/`--all [--exclude]`; `--version` needs `disable_version_flag` because of `propagate_version`), `is-installed`, `is-active [--network]`, `--quiet` (conflicts with `--json`; no output, progress or warnings); `Failure::Unmet { exit, quiet }` and `main.rs` `exit_status` (exit 1/3; quiet prints nothing); run logs `<time>-{status,is-installed,is-active}.log`; `list.rs`'s `start_log(dir, operation)`, `finish_log`, `diagnosis` shared.
+- **Decisions:** `--project` with nothing installed shows every project slug `absent` (an empty selection never meets an expectation); `--all` with no plugin has no rows (met); a plain query exits 3 when a row or site could not be read; failed sites of `--project`/`--all` are one row (plugin `—`/`null`); text `CHECK` column only for assertions or when a row is undetermined; `--json` `{schema, verdict, ok, rows: [{site, plugin, status ("absent"|status|null), version, variant, variant_known, file, check (null for a told plain row), code, message}], sites: [{site, ok, attempts, warnings, error?}], warnings, log}`; `--ownership`: P6.3 (lib) + P7.4 (cli), napi P7.5 (`Expectations` is `#[non_exhaustive]`). Audit fixes: `--all` + assertion shows unselectable plugins as undetermined rows (`SiteStatus::unselected`, `plan::pick_for_all`); refusals exit 2 (`Failure::Refused`); `--exclude` `requires = "all"`; `--quiet` skips the update notice (`update_check_eligible`).
+- **Tests:** 16 lib (`ops::status`: expectation table, undetermined plugin, version, variant incl. `pro-?`, mismatch precedence and texts, verdict precedence incl. failed site, input checks, sites over `FakeTransport`: absent rows, no needless markers, variants, project expansion, `--all`, shadowed via `REGULAR_PLUGINS`, unreadable list, `SiteManager::status` with an unreachable site); CLI 11 unit (`wp::status`: args, `--expect` mapping, shortcuts, clap refusals, refused slugs, text/JSON reports, exit precedence) + `main` `exit_status`; hermetic `cli_remote.rs` 4 (0/1/3 incl. `pro-?` and an unreachable site, `--json`, `--quiet` prints nothing, run-log names, refusals before connecting); E2E `cli_remote_e2e.rs` `wp_is_active_answers_for_active_inactive_and_absent_plugins` (activates Hello Dolly on `ftpsite`, deactivated on drop).
 - **Depends:** P5.2 · **Parallel:** P6.1, P8.1
 
 #### P5.4 — napi: `SiteManager` (create, probe, listPlugins, status, isInstalled, isActive) + `apvm.sites()`
@@ -1872,14 +1873,14 @@ Tracks: **lib** = `apvm-sites`/core, **cli**, **napi**.
 
 #### P7.4 — cli: `apvm wp ownership` + `apvm site unlock`
 - **Goal:** check/repair existing installs on demand; clear a stuck lock.
-- **Changes:** `commands/wp/ownership.rs`; `site unlock` in `commands/site.rs`; `SKILL.md`.
-- **Tests:** hermetic report; E2E `--fix` on `ftpsite` (no root, then `mirror-root` through absolute paths) and `single` (`mirror` reports, `mirror-root` repairs); `--dry-run`; `site unlock` shows the holder, asks, removes; nothing to unlock → exit 0.
+- **Changes:** `commands/wp/ownership.rs`; `site unlock` in `commands/site.rs`; `wp status --ownership` (§5.3, §6.15: the ownership check on each installed row, P6.3's check; `Expectations` gains it); `SKILL.md`.
+- **Tests:** hermetic report; E2E `--fix` on `ftpsite` (no root, then `mirror-root` through absolute paths) and `single` (`mirror` reports, `mirror-root` repairs); `--dry-run`; `site unlock` shows the holder, asks, removes; nothing to unlock → exit 0; `wp status --ownership`: owned met, foreign owner not met (exit 1), check not possible undetermined (exit 3), text + `--json`.
 - **Depends:** P7.1, P6.3, P6.4 · **Parallel:** P7.3, P7.5
 
 #### P7.5 — napi: lifecycle + ownership ops
 - **Goal:** `activate`, `deactivate`, `uninstall`, `reset`, `deletePlugins`, `ownership` from Node.
-- **Changes:** `sites.rs`, types, tests.
-- **Tests:** hermetic runs per op, `dryRun` plans, report codes.
+- **Changes:** `sites.rs`, types, tests; `status`'s `ownership` option (the napi counterpart of `wp status --ownership`, P7.4).
+- **Tests:** hermetic runs per op, `dryRun` plans, report codes; `status({ ownership: true })` met / not met / undetermined.
 - **Note:** `reset` must expose `keepSiblings` (with `activate`), as the CLI's `--keep-siblings` (P6.1).
 - **Depends:** P6.3, P6.4, P5.4 · **Parallel:** P7.1–P7.4, P8.x
 

@@ -656,7 +656,7 @@ fn describes_steps(note: &PlanNote) -> bool {
 
 /// What a site reports for a slug.
 #[derive(Debug, Clone)]
-enum Observation<'a> {
+pub(crate) enum Observation<'a> {
     /// Not installed.
     Absent,
     /// A regular plugin apvm can name.
@@ -1027,7 +1027,7 @@ fn missing_requires(input: &SiteInput, items: &[ItemDraft], steps: &[Step]) -> V
 /// * `plugins` - The selection
 /// * `hints` - Plugin knowledge
 /// * `input` - What the site reports
-fn select(
+pub(crate) fn select(
     plugins: &PluginSelection,
     hints: &PluginHints,
     input: &SiteInput,
@@ -1062,19 +1062,26 @@ fn select(
 fn select_all(exclude: &[Slug], input: &SiteInput, warnings: &mut Vec<PlanWarning>) -> Vec<Slug> {
     let list = &input.plugins;
     let mut all = Vec::new();
+    // WP-CLI names of the rows left out: an `--exclude` of one is not
+    // "not installed".
+    let mut dropped = BTreeSet::new();
     for row in list.rows() {
-        match row.status() {
-            PluginStatus::Unknown(status) => warnings.push(PlanWarning::UnknownStatus {
-                file: quoted(row.file()),
-                status: status.clone(),
-            }),
-            PluginStatus::MustUse | PluginStatus::Dropin => {}
-            _ => match list.slug_of(row) {
-                Some(slug) => all.push(slug),
-                None => warnings.push(PlanWarning::Unmanageable {
+        match pick_for_all(list, row) {
+            AllPick::Selected(slug) => all.push(slug),
+            AllPick::NotRegular => {}
+            AllPick::UnknownStatus(status) => {
+                dropped.insert(row.fetch_name());
+                warnings.push(PlanWarning::UnknownStatus {
                     file: quoted(row.file()),
-                }),
-            },
+                    status: status.to_string(),
+                });
+            }
+            AllPick::Unnameable => {
+                dropped.insert(row.fetch_name());
+                warnings.push(PlanWarning::Unmanageable {
+                    file: quoted(row.file()),
+                });
+            }
         }
     }
     if list.unnamed() > 0 {
@@ -1083,12 +1090,42 @@ fn select_all(exclude: &[Slug], input: &SiteInput, warnings: &mut Vec<PlanWarnin
         });
     }
     for slug in unique(exclude.to_vec()) {
-        if !all.contains(&slug) {
+        if !all.contains(&slug) && !dropped.contains(slug.as_str()) {
             warnings.push(PlanWarning::ExcludedNotSelected { slug });
         }
     }
     all.retain(|slug| !exclude.contains(slug));
     all
+}
+
+/// What `--all` makes of one row of a site's list (plan D11).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AllPick<'a> {
+    /// A regular plugin apvm names by this slug.
+    Selected(Slug),
+    /// A must-use plugin or drop-in: never part of `--all`.
+    NotRegular,
+    /// A status this build does not know (raw): it cannot be selected.
+    UnknownStatus(&'a str),
+    /// A regular plugin apvm cannot name in a command
+    /// ([`PluginList::slug_of`]): it cannot be selected.
+    Unnameable,
+}
+
+/// What `--all` makes of `row`.
+///
+/// # Arguments
+///
+/// * `list` - The site's list
+/// * `row` - A row of `list`
+pub(crate) fn pick_for_all<'a>(list: &PluginList, row: &'a PluginRow) -> AllPick<'a> {
+    match row.status() {
+        PluginStatus::Unknown(status) => AllPick::UnknownStatus(status),
+        PluginStatus::MustUse | PluginStatus::Dropin => AllPick::NotRegular,
+        _ => list
+            .slug_of(row)
+            .map_or(AllPick::Unnameable, AllPick::Selected),
+    }
 }
 
 /// `slugs` without repeats, first occurrence kept.
@@ -1110,7 +1147,7 @@ fn unique(slugs: Vec<Slug>) -> Vec<Slug> {
 ///
 /// * `input` - What the site reports
 /// * `slug` - The plugin
-fn observe<'a>(input: &'a SiteInput, slug: &Slug) -> Observation<'a> {
+pub(crate) fn observe<'a>(input: &'a SiteInput, slug: &Slug) -> Observation<'a> {
     match input.plugins.find(slug) {
         Lookup::Absent => Observation::Absent,
         Lookup::Found(row) => classify(&input.plugins, row, slug),
