@@ -518,9 +518,14 @@ async fn a_missing_branch_fails_before_cloning() {
         )
         .await;
 
-    let Err(Error::Git(message)) = result else {
-        panic!("expected a git error, got {result:?}");
+    // A missing ref is typed (`RefNotFound`), its message still a git error.
+    let Err(Error::RefNotFound(message)) = result else {
+        panic!("expected a missing-ref error, got {result:?}");
     };
+    assert_eq!(
+        Error::RefNotFound(message.clone()).to_string(),
+        format!("Git error: {message}")
+    );
     assert!(message.contains("no-such-branch"), "{message}");
     assert!(recorder.started(BuildPhase::Preflight));
     assert!(

@@ -14,6 +14,13 @@ pub enum Error {
     #[error("Git error: {0}")]
     Git(String),
 
+    /// A git reference the repository does not have: a tag, branch or
+    /// commit that resolution found missing, or a name that is none of
+    /// them. Shown as [`Error::Git`] is (`Git error: …`); typed so callers
+    /// can tell a mistyped reference (the user's to fix) from a git failure.
+    #[error("Git error: {0}")]
+    RefNotFound(String),
+
     /// Repository not found error.
     #[error("Repository not found: {0}")]
     RepositoryNotFound(PathBuf),

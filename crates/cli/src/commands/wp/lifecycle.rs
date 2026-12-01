@@ -40,7 +40,7 @@ use apvm_sites::ops::plan::{BatchPlan, Bound, Unbound, plan};
 use apvm_sites::ops::report::Report;
 use apvm_sites::remote::SshOptions;
 use apvm_sites::{
-    Fanout, Inventory, SessionOptions, SiteManager, SiteReporter, TargetWarning, Targets,
+    Fanout, Inventory, SessionOptions, SiteManager, SiteReporter, TargetWarning, Targets, printable,
 };
 
 use self::confirm::{Confirmation, Gate, reconfirm};
@@ -436,9 +436,37 @@ pub async fn run_with<E: Engine>(
         let log_path = log.as_ref().map(|log| log.path());
         plan_and_apply(&job, &engine, console, &reporter, log_path).await
     };
+    if let (Err(failure), Some(log)) = (&finish, &log) {
+        log.note(&failure_note(failure));
+    }
     let log = log.and_then(|log| finish_log(log, console));
+    if let (Err(_), Some(path)) = (&finish, &log) {
+        (console.err)(&failure_log_line(path));
+    }
     let warnings = (&resolved.warnings[..], &notes.warnings[..]);
     report(finish?, &job, warnings, log.as_deref(), console)
+}
+
+/// The run log's last line for a run that failed before its report (a
+/// refused plan, a failed or interrupted build, no confirmation): `failed:
+/// <code>: <message>` (the log escapes it, so a multi-line message stays
+/// one line).
+///
+/// # Arguments
+///
+/// * `failure` - Why the run ended
+fn failure_note(failure: &Failure) -> String {
+    format!("failed: {}: {failure}", failure.code())
+}
+
+/// Where such a failed run's log is, for stderr: `Log: <path>` (escaped),
+/// as the report's summary names it.
+///
+/// # Arguments
+///
+/// * `path` - The run log
+fn failure_log_line(path: &Path) -> String {
+    format!("Log: {}\n", printable(&path.display().to_string()))
 }
 
 /// Refuse a request no site can satisfy (an unknown project, no slug)

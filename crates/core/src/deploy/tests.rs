@@ -543,6 +543,35 @@ async fn declared_packages_follow_the_registered_builders() {
     assert!(matches!(error, DeployError::NotInstallable { .. }));
 }
 
+#[tokio::test]
+async fn the_registry_declares_as_the_instance_does() {
+    let dir = tempfile::tempdir().expect("dir");
+    let apvm = apvm(dir.path());
+    let registry = crate::projects::ProjectRegistry::with_known_projects();
+    for (project, variants) in [
+        ("backwpup", strings(&["free", "pro-en"])),
+        ("imagify", Vec::new()),
+        ("wp-rocket", Vec::new()),
+    ] {
+        assert_eq!(
+            registry
+                .declared_packages(project, &variants)
+                .expect("sources"),
+            apvm.declared_packages(project, &variants).expect("sources"),
+            "{project}"
+        );
+    }
+    // The variant rules and an unknown project refuse alike.
+    assert_eq!(
+        deploy_error(registry.declared_packages("backwpup", &[])),
+        deploy_error(apvm.declared_packages("backwpup", &[]))
+    );
+    assert!(matches!(
+        registry.declared_packages("nope", &[]),
+        Err(Error::ProjectNotFound(_))
+    ));
+}
+
 // ── artifacts → packages ────────────────────────────────────────────────
 
 #[test]

@@ -41,7 +41,7 @@ use std::path::Path;
 use clap::{Args, Subcommand};
 
 use super::inventory::Failure;
-pub use install::build::BuildContext;
+pub use install::build::{BuildContext, Connect};
 pub use list::Context;
 
 /// Arguments for `apvm wp`.

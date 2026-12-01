@@ -328,8 +328,8 @@ async fn connect(config: apvm_core::Config) -> apvm_core::Result<Apvm> {
 /// Run an `apvm wp` command: the plugin hints come from apvm's own
 /// builders (no config file or GitHub client needed), the run logs go to
 /// `~/.apvm/logs/sites`. Only `wp install <PLUGIN> <GIT_REF>` builds, so
-/// only it loads the config and makes an apvm instance (its failure is
-/// the command's, `--json` included).
+/// only it loads the config and makes an apvm instance, and only once its
+/// build runs (its failure is the command's, `--json` included).
 ///
 /// # Arguments
 ///
@@ -355,16 +355,25 @@ async fn wp(
         log_dir: paths.sites_logs_dir(),
         hints: &hints,
     };
-    let build = if args.builds() {
-        let apvm = match load_config(paths) {
-            Ok(config) => connect(config).await,
-            Err(error) => Err(error),
-        };
-        Some(commands::wp::BuildContext { apvm, verbose })
-    } else {
-        None
-    };
+    let build = args.builds().then(|| commands::wp::BuildContext {
+        connect: build_connect(paths.clone()),
+        verbose,
+    });
     Ok(args.execute(&context, control_dir, build).await?)
+}
+
+/// What makes `wp install`'s apvm instance once its build runs: the
+/// effective config ([`load_config`]; a failure is [`Failure::Config`],
+/// `invalid_input`), then [`connect`].
+///
+/// # Arguments
+///
+/// * `paths` - The APVM home's paths
+fn build_connect(paths: Paths) -> commands::wp::Connect {
+    Box::new(move || {
+        let config = load_config(&paths).map_err(Failure::Config);
+        Box::pin(async move { Ok(connect(config?).await?) })
+    })
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
