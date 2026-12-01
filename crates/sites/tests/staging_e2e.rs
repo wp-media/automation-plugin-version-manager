@@ -3,12 +3,15 @@
 //! whose SHA-256 matches, a `0700` staging directory owned by the site's
 //! identity (`www-data:www-data` on `single`, `ftpuser:www-data` on the FTP
 //! site), removed after a success and after a failure (a zip changed after
-//! inspection is `upload_corrupted`), and the stale sweep, which removes
-//! only this identity's old directories of the exact name shape, in a
-//! temporary directory whose name holds `.` and `+`. A temporary directory
-//! another account could change (writable by others without the sticky
-//! bit, or owned by another account) is refused before `mktemp`; one the
-//! identity owns and others may write is used, but never swept.
+//! inspection is `package_invalid`: what is streamed is hashed, so it is
+//! caught during the upload, before the size and digest read on the
+//! server, whose `upload_corrupted` is unit-tested), and the stale sweep,
+//! which removes only this identity's old directories of the exact name
+//! shape, in a temporary directory whose name holds `.` and `+`. A
+//! temporary directory another account could change (writable by others
+//! without the sticky bit, or owned by another account) is refused before
+//! `mktemp`; one the identity owns and others may write is used, but never
+//! swept.
 //!
 //! Gated like `probe_e2e.rs`: every test returns at once unless
 //! `APVM_E2E_SITES=1` and the harness address are set, as
@@ -26,7 +29,10 @@ use std::process::Command;
 use apvm_sites::ops::staging::{self, Staging, StagingSite, StagingWarning, Verification};
 use apvm_sites::remote::{HostKeyPolicy, SshOptions, SshTransport};
 use apvm_sites::wp::probe::probe;
-use apvm_sites::{Code, Defaults, Inventory, PluginHints, ResolvedSite, Server, Site, SshSettings};
+use apvm_sites::{
+    Code, Defaults, Error, Inventory, PackageDefect, PluginHints, ResolvedSite, Server, Site,
+    SshSettings,
+};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
@@ -340,7 +346,7 @@ async fn the_ftp_sites_staging_dir_belongs_to_ftpuser_and_www_data() {
 }
 
 #[tokio::test]
-async fn a_zip_changed_after_inspection_is_corrupted_and_the_dir_still_removed() {
+async fn a_zip_changed_after_inspection_is_refused_and_the_dir_still_removed() {
     let Some(harness) = Harness::get() else {
         return;
     };
@@ -361,7 +367,18 @@ async fn a_zip_changed_after_inspection_is_corrupted_and_the_dir_still_removed()
         command: format!("rm -rf -- '{dir}'"),
     };
     let error = staging.upload(&package).await.unwrap_err();
-    assert_eq!(error.code(), Code::UploadCorrupted, "{error}");
+    // The streamed bytes are hashed: the change is caught by the upload
+    // itself, not later by the server-side size and digest check.
+    assert_eq!(error.code(), Code::PackageInvalid, "{error}");
+    let Error::PackageInvalid {
+        defect: PackageDefect::ChangedSinceInspection { inspected, found },
+        ..
+    } = &error
+    else {
+        panic!("not a change since inspection: {error:?}");
+    };
+    assert_eq!(inspected, package.sha256(), "{error}");
+    assert_ne!(found, inspected, "{error}");
     assert!(error.to_string().contains("SHA-256"), "{error}");
     assert!(harness.exists(&dir));
     assert_eq!(staging.remove().await, []);

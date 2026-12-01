@@ -47,6 +47,15 @@ fn zip_file(dir: &Path, name: &str, files: &[(&str, &str)]) -> PathBuf {
     path
 }
 
+/// A zip file name a terminal must not take as is: U+202E (right-to-left
+/// override) reorders the text after it; on Unix also ESC, a C0 control
+/// that Windows refuses in file names (os error 123).
+#[cfg(unix)]
+const HOSTILE_ZIP: &str = "odd\u{1b}\u{202e}.zip";
+/// See the Unix constant: U+202E alone, which Windows file names accept.
+#[cfg(not(unix))]
+const HOSTILE_ZIP: &str = "odd\u{202e}.zip";
+
 /// A plugin main file's text with `Version: <version>`.
 fn main_php(name: &str, version: &str) -> String {
     format!("<?php\n/**\n * Plugin Name: {name}\n * Version: {version}\n */\n")
@@ -260,7 +269,7 @@ fn packages_are_listed_with_variant_version_file_and_warnings() {
     );
     let unmarked = zip_file(
         dir.path(),
-        "odd\u{1b}.zip",
+        HOSTILE_ZIP,
         &[
             (
                 "backwpup-pro/backwpup.php",
@@ -276,6 +285,8 @@ fn packages_are_listed_with_variant_version_file_and_warnings() {
     let text = packages_text(&packages);
     let alpha_file = dir.path().join("alpha.zip").display().to_string();
     let odd_file = printable(&unmarked.display().to_string());
+    assert!(odd_file.contains(r"\u{202e}"), "escaped: {odd_file}");
+    #[cfg(unix)]
     assert!(odd_file.contains(r"\u{1b}"), "escaped: {odd_file}");
     let pro_file = pro_en.display().to_string();
     // A header row like the plan's; the variant and version in their own

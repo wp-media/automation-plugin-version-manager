@@ -551,7 +551,8 @@ impl<'t> Staging<'t> {
     /// [`Error::Staging`]: `insufficient_space` (nothing was uploaded),
     /// `upload_corrupted`, `staging_failed`; a transport failure; an upload
     /// file that cannot be read ([`Error::InvalidInput`],
-    /// [`Error::UploadSource`]).
+    /// [`Error::UploadSource`]) or that changed since its inspection
+    /// ([`Error::PackageInvalid`], `package_invalid`).
     pub async fn upload(&mut self, package: &PluginPackage) -> Result<StagedPackage> {
         let zip = self.prepare(package).await?;
         self.send(package, &zip).await?;
