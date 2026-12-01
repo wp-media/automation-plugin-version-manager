@@ -3,7 +3,7 @@ import { JsIfInstalled, SiteManager } from '../index.js';
 import type { JsPlanReport, JsReport } from '../index.js';
 import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { chmod, mkdir, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { isAbsolute, join, relative, resolve } from 'node:path';
 import { crc32 } from 'node:zlib';
 import { removeBestEffort } from './cleanup.js';
 import { CLEAN_EXIT, exitOf, PROCESS_PRELUDE, runStrictNode, stopAll } from './processes.js';
@@ -17,6 +17,9 @@ import { FAKES, Lab, missingTool, recorder, rejection, settle } from './sites-la
 
 /** Each run probes, reads, locks and stages over fake-ssh (seconds each). */
 const INSTALL_TEST_TIMEOUT_MS = 120_000;
+
+/** How long the throwing-onEvent child may run: two installs over fake-ssh (probe, lock, stage, install each). */
+const ON_EVENT_CHILD_TIMEOUT_MS = 60_000;
 
 /** How long the process.exit() child may run (it waits up to 45 s for the install to start). */
 const STALL_CHILD_TIMEOUT_MS = 60_000;
@@ -261,6 +264,132 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
     expect(plan.sites[0].items.map((i) => i.plugin)).toStrictEqual(['gamma']);
   }, INSTALL_TEST_TIMEOUT_MS);
 
+  /** `zips/<name>`: BackWPup Pro (pro-en: its license marker) at version 1.0; its path. */
+  async function proZip(name = 'backwpup-pro.zip'): Promise<string> {
+    const main = '<?php\n/**\n * Plugin Name: BackWPup Pro\n * Version: 1.0\n */\n';
+    const license = "<?php $u = 'https://backwpup.com/';\n";
+    const file = lab.path(`zips/${name}`);
+    await writeFile(
+      file,
+      storedZip([
+        ['backwpup-pro/backwpup-pro.php', main],
+        ['backwpup-pro/inc/Pro/License/License.php', license],
+      ]),
+    );
+    return file;
+  }
+
+  it('activate switches an active sibling off first; keepSiblings keeps both active', async () => {
+    const zips = [await proZip()];
+    const shop = { sites: ['shop'] };
+    // No keepSiblings: the plan says so, and the sibling goes off before the activation.
+    const { name, manager } = await fresh('backwpup active\n');
+    const plan = asPlan(await manager.install(shop, { zips, activate: true, dryRun: true }));
+    expect(plan.packages.map((p) => [p.plugin, p.variant, p.variantKnown])).toStrictEqual([['backwpup-pro', 'pro-en', true]]);
+    const planned = plan.sites[0].items[0];
+    expect(planned.steps.map((s) => [s.action, s.plugin])).toStrictEqual([
+      ['install', 'backwpup-pro'],
+      ['repair_ownership', 'backwpup-pro'],
+      ['switch_off', 'backwpup'],
+      ['activate', 'backwpup-pro'],
+      ['boot_check', 'backwpup-pro'],
+    ]);
+    expect(planned.notes.map((n) => n.kind)).toStrictEqual(['switch']);
+    const switched = asResult(await manager.install(shop, { zips, activate: true }));
+    expect(switched.ok).toBe(true);
+    const done = switched.sites[0].items[0];
+    expect(done.outcome).toBe('done');
+    expect(done.stepsDone.map((s) => [s.action, s.plugin])).toStrictEqual([
+      ['install', 'backwpup-pro'],
+      ['switch_off', 'backwpup'],
+      ['activate', 'backwpup-pro'],
+      ['boot_check', 'backwpup-pro'],
+    ]);
+    expect(changes(name).map((c) => c.replace(/^plugin install .*$/, 'plugin install'))).toStrictEqual([
+      'plugin install',
+      'plugin deactivate backwpup',
+      'plugin activate backwpup-pro',
+    ]);
+    expect(lab.wpPlugins(name)).toBe('backwpup inactive\nbackwpup-pro active\n');
+    // keepSiblings: no switch, both active.
+    const other = await fresh('backwpup active\n');
+    const kept = asResult(await other.manager.install(shop, { zips, activate: true, keepSiblings: true }));
+    expect(kept.ok).toBe(true);
+    const item = kept.sites[0].items[0];
+    expect(item.stepsDone.map((s) => s.action)).toStrictEqual(['install', 'activate', 'boot_check']);
+    expect(item.notes.map((n) => n.kind)).toStrictEqual(['sibling_stays_active']);
+    expect(lab.wpPlugins(other.name)).toBe('backwpup active\nbackwpup-pro active\n');
+  }, INSTALL_TEST_TIMEOUT_MS);
+
+  it('healthCheck: false activates without the boot check, which would fail here', async () => {
+    const { name, manager } = await fresh('');
+    await writeFile(lab.path(`${name}/.fake-wp/boot-fails`), '');
+    const shop = { sites: ['shop'] };
+    // The default checks the boot, and fails here (left active).
+    const checked = asResult(await manager.install(shop, { zips: [await pluginZip('alpha')], activate: true }));
+    expect(checked.ok).toBe(false);
+    expect(checked.sites[0].items[0]).toMatchObject({ outcome: 'failed', code: 'health_check_failed' });
+    expect(checked.sites[0].items[0].failure).toMatchObject({ action: 'boot_check', plugin: 'alpha' });
+    const plan = asPlan(await manager.install(shop, { zips: [await pluginZip('beta')], activate: true, healthCheck: false, dryRun: true }));
+    expect(plan.sites[0].items[0].steps.map((s) => s.action)).toStrictEqual(['install', 'repair_ownership', 'activate']);
+    const unchecked = asResult(await manager.install(shop, { zips: [await pluginZip('beta')], activate: true, healthCheck: false }));
+    expect(unchecked.ok).toBe(true);
+    expect(unchecked.sites[0].items[0]).toMatchObject({ outcome: 'done', code: null });
+    expect(unchecked.sites[0].items[0].stepsDone.map((s) => s.action)).toStrictEqual(['install', 'activate']);
+    expect(lab.wpPlugins(name)).toBe('alpha active\nbeta active\n');
+    // Only the default's boot check ran (`option get siteurl`).
+    expect(lab.wpCalls(name).filter((c) => c.startsWith('option get siteurl'))).toHaveLength(1);
+  }, INSTALL_TEST_TIMEOUT_MS);
+
+  it('a throwing or rejecting onEvent neither breaks an install nor leaves an exception pending', async () => {
+    const { name, inventory } = await fresh('');
+    const zips = [await pluginZip('gamma'), await pluginZip('delta')];
+    // Strict Node-API exception policy: an exception left pending crashes the child.
+    const child = runStrictNode(
+      `
+      const { SiteManager } = require(ADDON);
+      const { inventory, control, zips } = ${JSON.stringify({ inventory, control, zips })};
+      const escaped = [];
+      process.on('uncaughtException', (e) => escaped.push(String(e)));
+      process.on('unhandledRejection', (e) => escaped.push(String(e)));
+      (async () => {
+        const sites = SiteManager.create({ inventory, controlDir: control });
+        let calls = 0;
+        const throwing = () => { calls += 1; throw new Error('boom'); };
+        const rejecting = async () => { calls += 1; throw new Error('async boom'); };
+        const first = await sites.install({ sites: ['shop'] }, { zips: [zips[0]], activate: true }, throwing);
+        const second = await sites.install({ sites: ['shop'] }, { zips: [zips[1]] }, rejecting);
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        const outcomes = [first, second].map((r) => r.sites[0].items[0].outcome);
+        console.log(JSON.stringify({ ok: [first.ok, second.ok], outcomes, called: calls > 3, escaped }));
+      })().catch((e) => { console.error(e); process.exitCode = 2; });
+    `,
+      undefined,
+      ON_EVENT_CHILD_TIMEOUT_MS,
+    );
+    expect(exitOf(child)).toStrictEqual(CLEAN_EXIT);
+    expect(JSON.parse(String(child.stdout))).toStrictEqual({
+      ok: [true, true],
+      outcomes: ['done', 'done'],
+      called: true,
+      escaped: [],
+    });
+    expect(lab.wpPlugins(name)).toBe('gamma active\ndelta inactive\n');
+  }, INSTALL_TEST_TIMEOUT_MS);
+
+  it('a relative zip path is resolved against process.cwd() at the call, and reported absolute', async () => {
+    const { manager } = await fresh('');
+    const zip = await pluginZip('epsilon');
+    const given = relative(process.cwd(), zip);
+    expect(isAbsolute(given)).toBe(false);
+    const plan = asPlan(await manager.install({ sites: ['shop'] }, { zips: [given], dryRun: true }));
+    const file = plan.packages[0].file;
+    // Absolute as resolved (std::path::absolute: `..` kept, symlinks not followed).
+    expect(file).toBe(join(process.cwd(), '/') + given);
+    expect(resolve(file)).toBe(zip);
+    expect(plan.sites[0].items.map((i) => [i.plugin, i.disposition])).toStrictEqual([['epsilon', 'act']]);
+  }, INSTALL_TEST_TIMEOUT_MS);
+
   it('rejects an invalid zip (PackageInvalid) and bad input (InvalidArg) before reaching any site or writing a log', async () => {
     // Every ssh call this server gets is logged: there must be none.
     const sshLog = lab.path('refusals-ssh.log');
@@ -286,7 +415,8 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
       ['non-string zip', () => manager.install(shop, { zips: [5] } as never), /`options\.zips\[0\]`/],
       ['unknown target', () => manager.install({ sites: ['ghost'] }, { zips: [alpha] }), /ghost/],
       ['no target', () => manager.install({}, { zips: [alpha] }), /name/],
-      ['another method’s option', () => manager.install(shop, { zips: [alpha], noLoad: true } as never), /unknown/],
+      ['another method’s option', () => manager.install(shop, { zips: [alpha], activate: true, noLoad: true } as never), /^install\(\): unknown field `options\.noLoad` \(expected zips, ifInstalled, activate, network, keepSiblings, healthCheck, allowFileMods, dryRun, lockWaitSecs\)$/],
+      ['unknown key', () => manager.install(shop, { zips: [alpha], zip: alpha } as never), /^install\(\): unknown field `options\.zip` \(expected zips, /],
       ['bad ifInstalled', () => manager.install(shop, { zips: [alpha], ifInstalled: 'force' } as never), /^install\(\): `options\.ifInstalled` must be one of 'fail', 'skip', 'replace', 'reinstall', got 'force'$/],
       ['network without activate', () => manager.install(shop, { zips: [alpha], network: true }), /^install\(\): `options\.network` needs `activate: true`$/],
       ['keepSiblings without activate', () => manager.install(shop, { zips: [alpha], keepSiblings: true }), /`options\.keepSiblings` needs `activate: true`/],

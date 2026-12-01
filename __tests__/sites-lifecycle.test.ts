@@ -365,26 +365,27 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
     const { name, logDir, manager } = await fresh('akismet active\n');
     const shop = { sites: ['shop'] };
     const akismet = { slugs: ['akismet'] };
-    const refused: [string, Promise<unknown>, RegExp][] = [
-      ['no target', manager.activate({}, akismet), /name/],
-      ['unknown site', manager.deactivate({ sites: ['ghost'] }, akismet), /ghost/],
-      ['missing plugins', manager.uninstall(shop, undefined as never), /^uninstall\(\): `plugins` is required$/],
-      ['two selections', manager.reset(shop, { slugs: ['a'], project: 'backwpup' }), /^reset\(\): .*exactly one/],
-      ['bad slug', manager.deletePlugins(shop, { slugs: ['My Plugin'] }), /^deletePlugins\(\): `plugins\.slugs\[0\]`/],
-      ['unknown project', manager.activate(shop, { project: 'nope' }), /nope/],
-      ['another method’s option', manager.activate(shop, akismet, { fix: true } as never), /unknown/],
-      ['allowFileMods on activate', manager.activate(shop, akismet, { allowFileMods: true } as never), /unknown/],
-      ['non-boolean dryRun', manager.deactivate(shop, akismet, { dryRun: 'yes' } as never), /`options\.dryRun` must be a boolean/],
-      ['keepSiblings without activate', manager.reset(shop, akismet, { keepSiblings: true }), /needs `activate: true`/],
-      ['options not an object', manager.ownership(shop, akismet, 5 as never), /object/],
-      ['negative lockWaitSecs', manager.deactivate(shop, akismet, { lockWaitSecs: -1 }), /`options\.lockWaitSecs` must be a whole number of seconds from 0 to 86400, got -1$/],
-      ['fractional lockWaitSecs', manager.uninstall(shop, akismet, { lockWaitSecs: 1.5 }), /`options\.lockWaitSecs` must be a whole number of seconds from 0 to 86400, got 1\.5$/],
-      ['lockWaitSecs above a day', manager.ownership(shop, akismet, { lockWaitSecs: 86_401 }), /`options\.lockWaitSecs` must be a whole number of seconds from 0 to 86400, got 86401$/],
-      ['non-number lockWaitSecs', manager.activate(shop, akismet, { lockWaitSecs: '5' } as never), /`options\.lockWaitSecs` must be a number/],
-      ['non-function onEvent', manager.uninstall(shop, akismet, null, 'x' as never), /^uninstall\(\): `onEvent` must be a function/],
+    // Each call starts only when awaited: a rejection never waits unhandled.
+    const refused: [string, () => Promise<unknown>, RegExp][] = [
+      ['no target', () => manager.activate({}, akismet), /name/],
+      ['unknown site', () => manager.deactivate({ sites: ['ghost'] }, akismet), /ghost/],
+      ['missing plugins', () => manager.uninstall(shop, undefined as never), /^uninstall\(\): `plugins` is required$/],
+      ['two selections', () => manager.reset(shop, { slugs: ['a'], project: 'backwpup' }), /^reset\(\): .*exactly one/],
+      ['bad slug', () => manager.deletePlugins(shop, { slugs: ['My Plugin'] }), /^deletePlugins\(\): `plugins\.slugs\[0\]`/],
+      ['unknown project', () => manager.activate(shop, { project: 'nope' }), /nope/],
+      ['another method’s option', () => manager.activate(shop, akismet, { fix: true } as never), /unknown/],
+      ['allowFileMods on activate', () => manager.activate(shop, akismet, { allowFileMods: true } as never), /unknown/],
+      ['non-boolean dryRun', () => manager.deactivate(shop, akismet, { dryRun: 'yes' } as never), /`options\.dryRun` must be a boolean/],
+      ['keepSiblings without activate', () => manager.reset(shop, akismet, { keepSiblings: true }), /needs `activate: true`/],
+      ['options not an object', () => manager.ownership(shop, akismet, 5 as never), /object/],
+      ['negative lockWaitSecs', () => manager.deactivate(shop, akismet, { lockWaitSecs: -1 }), /`options\.lockWaitSecs` must be a whole number of seconds from 0 to 86400, got -1$/],
+      ['fractional lockWaitSecs', () => manager.uninstall(shop, akismet, { lockWaitSecs: 1.5 }), /`options\.lockWaitSecs` must be a whole number of seconds from 0 to 86400, got 1\.5$/],
+      ['lockWaitSecs above a day', () => manager.ownership(shop, akismet, { lockWaitSecs: 86_401 }), /`options\.lockWaitSecs` must be a whole number of seconds from 0 to 86400, got 86401$/],
+      ['non-number lockWaitSecs', () => manager.activate(shop, akismet, { lockWaitSecs: '5' } as never), /`options\.lockWaitSecs` must be a number/],
+      ['non-function onEvent', () => manager.uninstall(shop, akismet, null, 'x' as never), /^uninstall\(\): `onEvent` must be a function/],
     ];
-    for (const [label, promise, message] of refused) {
-      const error = await rejection(promise);
+    for (const [label, call, message] of refused) {
+      const error = await rejection(call());
       expect(error.code, label).toBe('InvalidArg');
       expect(error.message, label).toMatch(message);
     }

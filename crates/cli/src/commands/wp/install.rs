@@ -40,7 +40,7 @@ use std::path::{Path, PathBuf};
 use apvm_core::projects::ProjectRegistry;
 use apvm_sites::ops::model::{Activation, IfInstalled, OperationRequest, PackageSource};
 use apvm_sites::ops::{staging, words};
-use apvm_sites::{PluginHints, PluginPackage, VariantDetection, printable};
+use apvm_sites::{PluginPackage, printable};
 use clap::{Args, ValueEnum};
 
 use self::build::{ApvmPackager, BuildContext, BuildEngine};
@@ -248,7 +248,7 @@ impl InstallArgs {
         context: &Context<'_>,
         registry: &ProjectRegistry,
     ) -> Result<(Job<'static>, RunNotes), Failure> {
-        let packages = inspect_all(&self.zips, context.hints).await?;
+        let packages = staging::inspect_all(&self.zips, context.hints).await?;
         let build = match &self.build {
             Some(source) => Some((source, build::declared(registry, source)?)),
             None => None,
@@ -346,9 +346,9 @@ fn refuse_zip_of_built_slug(
     };
     Err(Failure::SourceConflict(format!(
         "--zip {} and the build {} {} both install plugin {}: give one of them",
-        log_quoted(&package.path().display().to_string()),
+        words::log_quoted(&package.path().display().to_string()),
         printable(&source.plugin),
-        log_quoted(&source.git_ref),
+        words::log_quoted(&source.git_ref),
         printable(slug.as_str()),
     )))
 }
@@ -377,26 +377,6 @@ fn warn_ignored_version(
     }
 }
 
-/// Inspect every zip, in order, on the blocking pool
-/// ([`staging::inspect`]).
-///
-/// # Arguments
-///
-/// * `zips` - The files given with `--zip`
-/// * `hints` - Plugin hints, for variant markers
-///
-/// # Errors
-///
-/// The first zip refused (`package_invalid`, naming the file and the rule
-/// it breaks).
-async fn inspect_all(zips: &[PathBuf], hints: &PluginHints) -> Result<Vec<PluginPackage>, Failure> {
-    let mut packages = Vec::with_capacity(zips.len());
-    for zip in zips {
-        packages.push(staging::inspect(zip.clone(), hints.clone()).await?);
-    }
-    Ok(packages)
-}
-
 /// Show the inspected packages: as text ([`packages_text`]) on the output,
 /// or with `--json` only their warnings, on the diagnostics (stdout holds
 /// only the JSON document, whose `warnings` carry them too:
@@ -420,8 +400,7 @@ fn show_packages(packages: &[PluginPackage], json: bool, console: &mut Console<'
 /// What the packages add to the run: their warnings for `--json`
 /// (`package_symlinks`, `package_several_plugin_files`,
 /// `package_ambiguous_variant`, with the file) and one run log line per
-/// package (`package <n>: --zip '<file>' slug <slug> variant <variant>
-/// version <version> size <bytes> sha256 <hex>`).
+/// package (`package <n>: --zip <record>`, [`words::package_record`]).
 ///
 /// # Arguments
 ///
@@ -432,14 +411,9 @@ fn run_notes(packages: &[PluginPackage]) -> RunNotes {
         .enumerate()
         .map(|(index, package)| {
             format!(
-                "package {}: --zip {} slug {} variant {} version {} size {} sha256 {}",
+                "package {}: --zip {}",
                 index + 1,
-                log_quoted(&package.path().display().to_string()),
-                printable(package.slug()),
-                variant_text(package),
-                version_text(package),
-                package.size(),
-                package.sha256()
+                words::package_record(package)
             )
         })
         .collect();
@@ -467,8 +441,8 @@ fn packages_text(packages: &[PluginPackage]) -> String {
         .chain(packages.iter().map(|package| {
             vec![
                 printable(package.slug()),
-                variant_text(package),
-                version_text(package),
+                words::package_variant_text(package),
+                words::package_version_text(package),
                 file_text(package),
             ]
         }))
@@ -481,33 +455,6 @@ fn packages_text(packages: &[PluginPackage]) -> String {
     text
 }
 
-/// A package's variant: its name, `?` when its markers cannot tell, `—`
-/// for a plugin without variants (escaped).
-///
-/// # Arguments
-///
-/// * `package` - The inspected zip
-fn variant_text(package: &PluginPackage) -> String {
-    match package.variant() {
-        VariantDetection::Detected(name) => printable(name),
-        VariantDetection::Undetermined => "?".into(),
-        _ => "—".into(),
-    }
-}
-
-/// A package's `Version` header, or `?` without one (escaped).
-///
-/// # Arguments
-///
-/// * `package` - The inspected zip
-fn version_text(package: &PluginPackage) -> String {
-    package
-        .headers()
-        .version
-        .as_deref()
-        .map_or_else(|| "?".to_string(), printable)
-}
-
 /// The zip's path as given, escaped.
 ///
 /// # Arguments
@@ -515,18 +462,6 @@ fn version_text(package: &PluginPackage) -> String {
 /// * `package` - The inspected zip
 fn file_text(package: &PluginPackage) -> String {
     printable(&package.path().display().to_string())
-}
-
-/// `text` escaped ([`printable`]) and in single quotes, a `'` inside
-/// written `'\''` (as a POSIX shell reads it), so a run-log line's fields
-/// stay unambiguous when typed text holds spaces, quotes or words such as
-/// ` slug x` (the zip's path, the build's reference and version).
-///
-/// # Arguments
-///
-/// * `text` - Typed text
-pub fn log_quoted(text: &str) -> String {
-    format!("'{}'", printable(text).replace('\'', "'\\''"))
 }
 
 /// A package warning, as shown (escaped).

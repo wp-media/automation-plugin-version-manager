@@ -17,8 +17,8 @@ use std::time::Duration;
 use apvm_sites::ops::model::{
     Activation, IfInstalled, OperationRequest, PackageSource, PlanOptions,
 };
-use apvm_sites::ops::{staging, words};
-use apvm_sites::{PluginHints, PluginPackage, VariantDetection, printable};
+use apvm_sites::ops::words;
+use apvm_sites::{PluginPackage, VariantDetection, printable};
 use napi::bindgen_prelude::Unknown;
 use napi_derive::napi;
 
@@ -308,29 +308,6 @@ fn install_call(zips: Vec<PathBuf>, flags: Flags) -> Result<InstallCall, String>
     })
 }
 
-/// Inspect every zip, in order, on the blocking pool
-/// ([`staging::inspect`]).
-///
-/// # Arguments
-///
-/// * `zips` - The zips
-/// * `hints` - Plugin hints, for variant markers
-///
-/// # Errors
-///
-/// The first zip refused (`package_invalid`, naming the file and the rule
-/// it breaks).
-pub async fn inspect_all(
-    zips: &[PathBuf],
-    hints: &PluginHints,
-) -> apvm_sites::Result<Vec<PluginPackage>> {
-    let mut packages = Vec::with_capacity(zips.len());
-    for zip in zips {
-        packages.push(staging::inspect(zip.clone(), hints.clone()).await?);
-    }
-    Ok(packages)
-}
-
 // =============================================================================
 // Packages in the report
 // =============================================================================
@@ -341,16 +318,17 @@ pub async fn inspect_all(
 pub struct JsPackage {
     /// The plugin's slug (its folder).
     pub plugin: String,
-    /// Its `Plugin Name` header (raw).
+    /// Its `Plugin Name` header (raw: escape before printing).
     pub name: String,
-    /// Its `Version` header (raw), if any.
+    /// Its `Version` header (raw: escape before printing), if any.
     pub version: Option<String>,
     /// The variant its markers name (`pro-de`); `null` when they cannot
     /// tell or the plugin has no variants.
     pub variant: Option<String>,
     /// Whether the variant is known; `null` without variants.
     pub variant_known: Option<bool>,
-    /// The zip, absolute.
+    /// The zip's absolute path as resolved at the call (a relative one
+    /// joined to the current directory; `..` and symlinks kept).
     pub file: String,
     /// Its size in bytes.
     pub size: f64,
@@ -390,8 +368,8 @@ pub struct RunInputs {
     /// Their warnings (`package_symlinks`, `package_several_plugin_files`,
     /// `package_ambiguous_variant`), each with its `file`.
     pub warnings: Vec<JsNote>,
-    /// One run log line per package (`package <n>: zips[<i>] '<file>' slug
-    /// … sha256 …`).
+    /// One run log line per package (`package <n>: zips[<i>] <record>`,
+    /// [`words::package_record`]; the CLI's label is `--zip`).
     pub log: Vec<String>,
 }
 

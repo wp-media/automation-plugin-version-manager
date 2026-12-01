@@ -73,7 +73,7 @@ fn alpha(dir: &Path) -> PathBuf {
 
 /// The inspected zips at `paths`.
 fn inspected(paths: &[PathBuf]) -> Vec<PluginPackage> {
-    block_on(inspect_all(paths, &hints())).expect("inspected")
+    block_on(staging::inspect_all(paths, &hints())).expect("inspected")
 }
 
 #[test]
@@ -239,7 +239,8 @@ fn zips_are_inspected_in_order_and_a_refused_one_is_named() {
             ("b/b.php", &main_php("B", "1")),
         ],
     );
-    let failure = block_on(inspect_all(&[beta, bad.clone()], &hints())).unwrap_err();
+    let failure =
+        Failure::from(block_on(staging::inspect_all(&[beta, bad.clone()], &hints())).unwrap_err());
     assert_eq!(
         (failure.exit_code(), failure.code()),
         (1, "package_invalid")
@@ -250,7 +251,7 @@ fn zips_are_inspected_in_order_and_a_refused_one_is_named() {
     );
     // A missing file too.
     let missing = dir.path().join("missing.zip");
-    let failure = block_on(inspect_all(&[missing], &hints())).unwrap_err();
+    let failure = Failure::from(block_on(staging::inspect_all(&[missing], &hints())).unwrap_err());
     assert_eq!(failure.code(), "package_invalid");
 }
 
@@ -341,7 +342,7 @@ fn control_characters_of_a_zip_header_are_escaped_everywhere_they_are_shown() {
     }
     // A variant name never carries one: hints refuse it before any zip is
     // read, so only allowlisted names reach the output.
-    use apvm_sites::{PluginHint, ProjectHints, VariantHint};
+    use apvm_sites::{PluginHint, PluginHints, ProjectHints, VariantHint};
     let refused = PluginHints::new(vec![ProjectHints {
         name: "p".into(),
         plugins: vec![PluginHint {
@@ -634,11 +635,4 @@ fn the_version_is_named_version_in_installs_help() {
     use clap::CommandFactory;
     let help = Cli::command().render_long_help().to_string();
     assert!(help.contains("-v, --ver <VERSION>"), "{help}");
-}
-
-#[test]
-fn log_quoted_writes_a_quote_as_a_shell_reads_it() {
-    assert_eq!(log_quoted("a b"), "'a b'");
-    assert_eq!(log_quoted("it's"), "'it'\\''s'");
-    assert_eq!(log_quoted("x\ny"), "'x\\u{a}y'");
 }

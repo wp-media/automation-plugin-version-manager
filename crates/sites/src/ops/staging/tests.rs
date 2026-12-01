@@ -917,3 +917,25 @@ fn internal_errors_say_what_did_not_finish() {
         "the package inspection did not finish: task 7 panicked\\u{a}"
     );
 }
+
+#[tokio::test]
+async fn inspect_all_keeps_the_order_and_stops_at_the_first_refused_zip() {
+    let dir = tempfile::tempdir().unwrap();
+    let good = write_zip(dir.path(), 1);
+    let broken = dir.path().join("broken.zip");
+    std::fs::write(&broken, "not a zip").unwrap();
+    let missing = dir.path().join("missing.zip");
+    let hints = PluginHints::default();
+    let packages = inspect_all(&[good.clone(), good.clone()], &hints)
+        .await
+        .unwrap();
+    let paths: Vec<&Path> = packages.iter().map(PluginPackage::path).collect();
+    assert_eq!(paths, [good.as_path(), good.as_path()]);
+    assert!(inspect_all(&[], &hints).await.unwrap().is_empty());
+    // The broken zip is named, not the missing one after it.
+    let error = inspect_all(&[good, broken, missing], &hints)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::PackageInvalid);
+    assert!(error.to_string().contains("broken.zip"), "{error}");
+}

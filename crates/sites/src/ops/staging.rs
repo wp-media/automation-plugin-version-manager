@@ -768,6 +768,27 @@ pub async fn inspect(path: PathBuf, hints: PluginHints) -> Result<PluginPackage>
         })?
 }
 
+/// Inspect every zip at `paths`, in order ([`inspect`]), stopping at the
+/// first refused one, so a front end refuses the whole call before any
+/// site is reached.
+///
+/// # Arguments
+///
+/// * `paths` - The local zips, in the order given
+/// * `hints` - Plugin hints, for variant markers
+///
+/// # Errors
+///
+/// The first zip's error ([`inspect`]): `package_invalid` naming the file
+/// and the rule it breaks, or `internal_error`.
+pub async fn inspect_all(paths: &[PathBuf], hints: &PluginHints) -> Result<Vec<PluginPackage>> {
+    let mut packages = Vec::with_capacity(paths.len());
+    for path in paths {
+        packages.push(inspect(path.clone(), hints.clone()).await?);
+    }
+    Ok(packages)
+}
+
 /// Run `steps` and split their outputs; an output that cannot be split
 /// is [`StagingFailure::Unreadable`] of `step`.
 ///

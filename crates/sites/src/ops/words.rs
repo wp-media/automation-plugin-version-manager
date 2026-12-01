@@ -600,23 +600,36 @@ pub fn package_version_text(package: &PluginPackage) -> String {
 }
 
 /// What a run log records of an inspected package: `'<file>' slug <slug>
-/// variant <variant> version <version> size <bytes> sha256 <hex>`. The
-/// path is escaped and single-quoted, so the fields stay unambiguous when
-/// it holds spaces or words such as ` slug x`.
+/// variant <variant> version <version> size <bytes> sha256 <hex>`, the
+/// path [`log_quoted`] so the fields stay unambiguous when it holds
+/// spaces, quotes or words such as ` slug x`. Each front end puts its
+/// source label before it (`--zip`, `zips[<i>]`).
 ///
 /// # Arguments
 ///
 /// * `package` - The inspected zip
 pub fn package_record(package: &PluginPackage) -> String {
     format!(
-        "'{}' slug {} variant {} version {} size {} sha256 {}",
-        printable(&package.path().display().to_string()),
+        "{} slug {} variant {} version {} size {} sha256 {}",
+        log_quoted(&package.path().display().to_string()),
         printable(package.slug()),
         package_variant_text(package),
         package_version_text(package),
         package.size(),
         package.sha256()
     )
+}
+
+/// `text` escaped ([`printable`]) and in single quotes, a `'` inside
+/// written `'\''` (as a POSIX shell reads it), so a run-log line's
+/// fields stay unambiguous when typed text holds spaces, quotes or words
+/// such as ` slug x` (a zip's path, a build's reference and version).
+///
+/// # Arguments
+///
+/// * `text` - Typed text
+pub fn log_quoted(text: &str) -> String {
+    format!("'{}'", printable(text).replace('\'', "'\\''"))
 }
 
 /// The precaution under an administrator's ownership commands (plan
