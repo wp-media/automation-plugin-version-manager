@@ -339,7 +339,14 @@ impl SiteManager {
         let users = open
             .iter()
             .map(|site| (site.input.site.clone(), PlanUser::of(site.session.probe())));
+        let off = |id: &str| {
+            resolved
+                .sites
+                .iter()
+                .any(|site| site.id == id && site.ownership.value == OwnershipPolicy::Off)
+        };
         Ok(batch
+            .skip_unchecked(off)
             .with_failed(in_target_order(failed, &resolved.sites))
             .with_wp_users(users)
             .with_warnings(warnings))

@@ -67,12 +67,23 @@ pub(super) fn unreachable() -> Vec<Reply> {
 /// * `sites` - The sites and their fakes
 pub(super) fn manager(sites: &[(&str, &Arc<FakeSite>)]) -> SiteManager {
     let ids: Vec<&str> = sites.iter().map(|(id, _)| *id).collect();
+    manager_of(inventory(&ids), sites)
+}
+
+/// A manager of `inventory` whose sites' servers are the fakes of `sites`
+/// (`(id, fake)`, server `srv-<id>`), 2 jobs.
+///
+/// # Arguments
+///
+/// * `inventory` - The inventory ([`inventory`]'s layout)
+/// * `sites` - The sites and their fakes
+fn manager_of(inventory: Inventory, sites: &[(&str, &Arc<FakeSite>)]) -> SiteManager {
     let fakes = sites
         .iter()
         .map(|(id, fake)| (format!("srv-{id}"), Arc::clone(fake)))
         .collect();
     SiteManager::with_transports(
-        inventory(&ids),
+        inventory,
         hints(),
         Box::new(Fakes(fakes)),
         NonZeroUsize::MIN.saturating_add(1),
@@ -315,6 +326,51 @@ async fn a_lone_ownership_check_is_planned_and_run_as_the_site_policy_says() {
     assert_eq!(result(&report.sites[0], "akismet"), (Outcome::Done, None));
     assert!(report.ok());
     assert_eq!(one.ops().last().map(String::as_str), Some("own check"));
+}
+
+#[tokio::test]
+async fn an_ownership_check_on_a_site_whose_policy_is_off_is_skipped_unlocked() {
+    let check = OperationRequest::Ownership {
+        plugins: named(&["akismet"]),
+        fix: true,
+    };
+    let one = Arc::new(FakeSite::new(&[("akismet", "active")], probes(1)));
+    let off = Arc::new(FakeSite::new(&[("akismet", "active")], probes(1)));
+    let mut inventory = inventory(&["one", "off"]);
+    let mut site = Site::new("off", "srv-off", "/var/www/single");
+    site.url = Some("http://single.test".into());
+    site.ownership = Some(OwnershipPolicy::Off);
+    inventory.remove_site("off").unwrap();
+    inventory.add_site(site).unwrap();
+    let sites = manager_of(inventory, &[("one", &one), ("off", &off)]);
+    let batch = sites
+        .plan(check, PlanOptions::default(), &all(), &NullReporter)
+        .await
+        .unwrap();
+    let planned = |id: &str| batch.sites().iter().find(|s| s.site == id).unwrap();
+    assert_eq!(
+        planned("off").items[0].disposition,
+        crate::ops::model::Disposition::Skipped(crate::ops::model::SkipReason::OwnershipOff)
+    );
+    assert!(planned("off").steps.is_empty());
+    assert_eq!(planned("one").steps.len(), 1, "other sites still check");
+    one.with(|state| state.probes.extend(probes(1)));
+    let before = off.ops();
+    let report = sites
+        .apply(batch.bind(Vec::new()).unwrap(), &NullReporter)
+        .await;
+    let by_id = |id: &str| report.sites.iter().find(|s| s.site == id).unwrap();
+    let skipped = item(by_id("off"), "akismet");
+    assert_eq!((skipped.outcome, skipped.code), (Outcome::Skipped, None));
+    assert_eq!(
+        skipped.message.as_deref(),
+        Some("not checked: the site's ownership policy is off")
+    );
+    assert!(skipped.warnings.is_empty(), "{skipped:?}");
+    // Not contacted at apply: no probe, no lock.
+    assert_eq!(off.ops(), before);
+    assert_eq!(result(by_id("one"), "akismet"), (Outcome::Done, None));
+    assert!(report.ok());
 }
 
 /// `uninstall` of `names`.

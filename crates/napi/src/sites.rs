@@ -1042,6 +1042,7 @@ mod tests {
             plugin: Slug::new("akismet").unwrap(),
             observed: Observed::Absent,
             check,
+            ownership: None,
         }
     }
 
