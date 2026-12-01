@@ -14,12 +14,10 @@ use std::path::Path;
 
 use apvm_sites::ops::list::{ListedPlugin, SiteListing};
 use apvm_sites::ops::model::{PluginSelection, SiteVariant};
-use apvm_sites::ops::status::{
-    Check, Observed, SiteStatus, StatusReport, StatusRow, Unselected, Verdict,
-};
-use apvm_sites::remote::{Account, Creation, Identity};
-use apvm_sites::wp::probe::{ResolvedWpUser, UpgradeDir};
-use apvm_sites::wp::{ProbeWarning, SiteProbe, Slug};
+use apvm_sites::ops::status::{StatusLine, StatusReport, Verdict};
+use apvm_sites::remote::Account;
+use apvm_sites::wp::probe::ResolvedWpUser;
+use apvm_sites::wp::{ProbeWarning, SiteProbe};
 use apvm_sites::{Code, Error, SiteResult, SitesReport, TargetWarning};
 use napi_derive::napi;
 
@@ -319,10 +317,10 @@ impl From<&SiteProbe> for JsSiteProbe {
                 read_by_root: probe.plugins_dir.read_by_root,
             },
             identity: JsIdentity {
-                switch: switch_name(&identity.identity).to_string(),
-                runs_as: identity_text(&identity.identity),
+                switch: identity.identity.as_str().to_string(),
+                runs_as: identity.identity.to_string(),
                 uid: identity.uid,
-                creation: creation_name(identity.creation).to_string(),
+                creation: identity.creation.as_str().to_string(),
                 owner: JsAccount::from(&identity.reference.owner),
                 group: JsAccount::from(&identity.reference.group),
             },
@@ -340,7 +338,7 @@ impl From<&SiteProbe> for JsSiteProbe {
             },
             capabilities: JsCapabilities {
                 plugins_dir_writable: caps.plugins_dir_writable,
-                upgrade_dir: upgrade_dir_name(caps.upgrade_dir).to_string(),
+                upgrade_dir: caps.upgrade_dir.as_str().to_string(),
                 tmp_free_kib: caps.tmp_free_kib.map(|kib| kib as f64),
                 content_free_kib: caps.content_free_kib.map(|kib| kib as f64),
             },
@@ -348,74 +346,6 @@ impl From<&SiteProbe> for JsSiteProbe {
             warnings: probe.warnings.iter().map(JsProbeWarning::from).collect(),
             php_notices: probe.notices.lines().to_vec(),
         }
-    }
-}
-
-/// How the identity switches users: `login`, `sudo` or `runuser`.
-///
-/// # Arguments
-///
-/// * `identity` - The identity
-fn switch_name(identity: &Identity) -> &'static str {
-    match identity {
-        Identity::Sudo { .. } => "sudo",
-        Identity::Runuser { .. } => "runuser",
-        // The login user, and any identity a later library adds that
-        // switches nothing apvm knows of.
-        _ => "login",
-    }
-}
-
-/// The identity as shown: `the login user`, or its prefix without the
-/// flags that never change (`sudo -u www-data -g www-data`).
-///
-/// # Arguments
-///
-/// * `identity` - The identity
-fn identity_text(identity: &Identity) -> String {
-    match identity {
-        Identity::Sudo {
-            user,
-            group: Some(group),
-        } => format!("sudo -u {} -g {}", user.as_str(), group.as_str()),
-        Identity::Sudo { user, group: None } => format!("sudo -u {}", user.as_str()),
-        Identity::Runuser { user, group } => {
-            format!("runuser -u {} -g {}", user.as_str(), group.as_str())
-        }
-        _ => "the login user".to_string(),
-    }
-}
-
-/// The name of `creation`.
-///
-/// # Arguments
-///
-/// * `creation` - Whether new files get the reference owner and group
-fn creation_name(creation: Creation) -> &'static str {
-    match creation {
-        Creation::AtCreation => "at_creation",
-        // `CheckAfter`, and whatever a later library adds: the safe
-        // reading is that files are checked.
-        _ => "check_after",
-    }
-}
-
-/// The name of the upgrade directory's state.
-///
-/// # Arguments
-///
-/// * `dir` - What the probe found
-fn upgrade_dir_name(dir: UpgradeDir) -> &'static str {
-    match dir {
-        UpgradeDir::Writable => "writable",
-        UpgradeDir::NotWritable => "not_writable",
-        UpgradeDir::Missing {
-            content_writable: true,
-        } => "missing",
-        UpgradeDir::Missing {
-            content_writable: false,
-        } => "missing_not_creatable",
-        _ => "unknown",
     }
 }
 
@@ -679,29 +609,6 @@ pub struct JsStatusReport {
     pub log: Option<String>,
 }
 
-/// One row of the report, before conversion: a checked row, a plugin
-/// `all` could not select, or a requested plugin on a failed site.
-#[derive(Debug, Clone, Copy)]
-enum Line<'a> {
-    /// A checked row.
-    Row(&'a StatusRow),
-    /// A plugin `all` could not select: undetermined, without a slug.
-    Unselected(&'a Unselected),
-    /// A plugin (`None`: a `project`/`all` selection) on a failed site.
-    Failed(Option<&'a Slug>, &'a Error),
-}
-
-impl Line<'_> {
-    /// The line's verdict: its check's, or undetermined.
-    fn verdict(&self) -> Verdict {
-        match self {
-            Self::Row(row) => row.check.verdict(),
-            Self::Unselected(unselected) => unselected.verdict(),
-            Self::Failed(..) => Verdict::Undetermined,
-        }
-    }
-}
-
 impl JsStatusReport {
     /// The JS form of a status query.
     ///
@@ -717,7 +624,7 @@ impl JsStatusReport {
         assertion: bool,
         log: LogOutcome,
     ) -> Self {
-        let lines = status_lines(report, plugins);
+        let lines = report.lines(plugins);
         let verdict = Verdict::worst(lines.iter().map(|(_, line)| line.verdict()));
         Self {
             verdict: verdict.as_str().to_string(),
@@ -733,48 +640,6 @@ impl JsStatusReport {
     }
 }
 
-/// Every line of `report`, with its site id, in inventory order.
-///
-/// # Arguments
-///
-/// * `report` - The library's report
-/// * `plugins` - The selection
-fn status_lines<'a>(
-    report: &'a StatusReport,
-    plugins: &'a PluginSelection,
-) -> Vec<(&'a str, Line<'a>)> {
-    let mut lines = Vec::new();
-    for site in &report.sites {
-        let id = site.site.as_str();
-        match &site.outcome {
-            Ok(status) => site_lines(id, status, &mut lines),
-            Err(error) => match plugins {
-                PluginSelection::Slugs(slugs) => {
-                    lines.extend(
-                        slugs
-                            .iter()
-                            .map(|slug| (id, Line::Failed(Some(slug), error))),
-                    );
-                }
-                _ => lines.push((id, Line::Failed(None, error))),
-            },
-        }
-    }
-    lines
-}
-
-/// A read site's lines: its rows, then the plugins `all` could not select.
-///
-/// # Arguments
-///
-/// * `id` - The site id
-/// * `status` - Its rows
-/// * `lines` - Receives the lines
-fn site_lines<'a>(id: &'a str, status: &'a SiteStatus, lines: &mut Vec<(&'a str, Line<'a>)>) {
-    lines.extend(status.rows.iter().map(|row| (id, Line::Row(row))));
-    lines.extend(status.unselected.iter().map(|u| (id, Line::Unselected(u))));
-}
-
 /// One line as a JS row.
 ///
 /// # Arguments
@@ -782,72 +647,20 @@ fn site_lines<'a>(id: &'a str, status: &'a SiteStatus, lines: &mut Vec<(&'a str,
 /// * `site` - The site id
 /// * `line` - The line
 /// * `assertion` - Whether anything was asserted
-fn status_row(site: &str, line: &Line<'_>, assertion: bool) -> JsStatusRow {
-    let mut row = JsStatusRow {
+fn status_row(site: &str, line: &StatusLine<'_>, assertion: bool) -> JsStatusRow {
+    let fields = line.fields(assertion);
+    let text = |value: Option<&str>| value.map(str::to_string);
+    JsStatusRow {
         site: site.to_string(),
-        plugin: None,
-        status: None,
-        version: None,
-        variant: None,
-        variant_known: None,
-        file: None,
-        check: Some(Verdict::Undetermined.as_str().to_string()),
-        code: None,
-        message: None,
-    };
-    match line {
-        Line::Failed(slug, error) => {
-            row.plugin = slug.map(ToString::to_string);
-            row.code = Some(error.code().as_str().to_string());
-            row.message = Some(error.to_string());
-        }
-        Line::Unselected(unselected) => {
-            row.status = Some(unselected.status.as_str().to_string());
-            row.file = unselected.file.clone();
-            row.code = Some(Code::Undetermined.as_str().to_string());
-            row.message = Some(unselected.to_string());
-        }
-        Line::Row(checked) => fill_checked(&mut row, checked, assertion),
-    }
-    row
-}
-
-/// A checked row's fields.
-///
-/// # Arguments
-///
-/// * `row` - The JS row
-/// * `checked` - The library's row
-/// * `assertion` - Whether anything was asserted
-fn fill_checked(row: &mut JsStatusRow, checked: &StatusRow, assertion: bool) {
-    row.plugin = Some(checked.plugin.to_string());
-    fill_observed(row, &checked.observed);
-    let verdict = checked.check.verdict();
-    let shown = assertion || verdict != Verdict::Met;
-    row.check = shown.then(|| verdict.as_str().to_string());
-    row.code = checked.check.code().map(|code| code.as_str().to_string());
-    row.message = (!matches!(checked.check, Check::Met)).then(|| checked.check.to_string());
-}
-
-/// What the site shows for a row.
-///
-/// # Arguments
-///
-/// * `row` - The JS row
-/// * `observed` - What the site shows
-fn fill_observed(row: &mut JsStatusRow, observed: &Observed) {
-    match observed {
-        Observed::Absent => row.status = Some("absent".to_string()),
-        Observed::Installed(plugin) => {
-            let listed = JsListedPlugin::from(plugin);
-            row.status = Some(listed.status);
-            row.version = listed.version;
-            row.file = Some(listed.file);
-            row.variant = listed.variant;
-            row.variant_known = listed.variant_known;
-        }
-        // Undetermined, and whatever a later library adds: nothing told.
-        _ => {}
+        plugin: text(fields.plugin),
+        status: text(fields.status),
+        version: text(fields.version),
+        variant: text(fields.variant),
+        variant_known: fields.variant_known,
+        file: text(fields.file),
+        check: text(fields.check.map(Verdict::as_str)),
+        code: text(fields.code.map(Code::as_str)),
+        message: fields.message,
     }
 }
 
@@ -874,9 +687,13 @@ mod tests {
     use std::time::Duration;
 
     use apvm_sites::ops::list::ListedVariant;
-    use apvm_sites::ops::status::{Expectations, ExpectedState, Mismatch, SiteStatusRun};
+    use apvm_sites::ops::status::{
+        Check, Expectations, ExpectedState, Mismatch, Observed, SiteStatus, SiteStatusRun,
+        StatusRow,
+    };
     use apvm_sites::remote::AccountName;
     use apvm_sites::wp::PluginStatus;
+    use apvm_sites::wp::Slug;
 
     use super::*;
 
@@ -912,42 +729,10 @@ mod tests {
     }
 
     #[test]
-    fn accounts_identities_and_states_have_stable_names() {
+    fn accounts_show_their_id_and_usable_name() {
         let named = JsAccount::from(&Account::new(33, AccountName::new("www-data").ok()));
         assert_eq!((named.id, named.name.as_deref()), (33, Some("www-data")));
         assert_eq!(JsAccount::from(&Account::new(7, None)).name, None);
-        let sudo = Identity::sudo("www-data", Some("www-data")).unwrap();
-        assert_eq!(identity_text(&sudo), "sudo -u www-data -g www-data");
-        assert_eq!(switch_name(&sudo), "sudo");
-        let plain = Identity::sudo("ftpuser", None).unwrap();
-        assert_eq!(identity_text(&plain), "sudo -u ftpuser");
-        let runuser = Identity::runuser("ftpuser", "www-data").unwrap();
-        assert_eq!(identity_text(&runuser), "runuser -u ftpuser -g www-data");
-        assert_eq!(switch_name(&runuser), "runuser");
-        assert_eq!(identity_text(&Identity::Login), "the login user");
-        assert_eq!(switch_name(&Identity::Login), "login");
-        assert_eq!(creation_name(Creation::AtCreation), "at_creation");
-        assert_eq!(creation_name(Creation::CheckAfter), "check_after");
-        let dirs = [
-            (UpgradeDir::Writable, "writable"),
-            (UpgradeDir::NotWritable, "not_writable"),
-            (
-                UpgradeDir::Missing {
-                    content_writable: true,
-                },
-                "missing",
-            ),
-            (
-                UpgradeDir::Missing {
-                    content_writable: false,
-                },
-                "missing_not_creatable",
-            ),
-            (UpgradeDir::Unknown, "unknown"),
-        ];
-        for (dir, name) in dirs {
-            assert_eq!(upgrade_dir_name(dir), name);
-        }
     }
 
     #[test]
@@ -1134,7 +919,7 @@ mod tests {
         let checked = row("akismet", observed, &expected);
         assert!(matches!(&checked.check, Check::NotMet(m) if m.len() == 2
             && matches!(m[1], Mismatch::Version { .. })));
-        let js = status_row("a", &Line::Row(&checked), true);
+        let js = status_row("a", &StatusLine::Row(&checked), true);
         assert_eq!(js.check.as_deref(), Some("not_met"));
         assert_eq!(
             js.message.as_deref(),

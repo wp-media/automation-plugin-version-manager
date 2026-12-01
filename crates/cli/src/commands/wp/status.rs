@@ -21,14 +21,13 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Arc;
 
-use apvm_sites::ops::model::{PluginSelection, SiteVariant};
+use apvm_sites::ops::model::PluginSelection;
 use apvm_sites::ops::runner::SiteRun;
 use apvm_sites::ops::status::{
-    Check, Expectations, ExpectedState, Observed, Query, SiteStatus, StatusRow, Unselected,
+    Check, Expectations, ExpectedState, LineFields, Observed, Query, SiteStatus, StatusLine,
     Verdict, check_query, status,
 };
 use apvm_sites::remote::{HostKeyPolicy, Transport};
-use apvm_sites::wp::Slug;
 use apvm_sites::{
     Code, Error, Fanout, ResolvedServer, ResolvedTargets, SiteReporter, TargetWarning, Targets,
     printable,
@@ -484,26 +483,13 @@ pub struct SiteResult<'a> {
     pub outcome: Result<&'a SiteStatus, &'a Error>,
 }
 
-/// One line of the report: a row, a plugin `--all` could not select
-/// (under an assertion), or a requested plugin on a site that could not be
-/// read.
-#[derive(Debug, Clone, Copy)]
-pub enum Line<'a> {
-    /// A checked row.
-    Row(&'a StatusRow),
-    /// A plugin `--all` could not select: undetermined, without a slug.
-    Unselected(&'a Unselected),
-    /// A plugin (`None`: a `--project`/`--all` selection) on a failed site.
-    Failed(Option<&'a Slug>, &'a Error),
-}
-
 /// A status query's report.
 #[derive(Debug)]
 pub struct Report<'a> {
     /// Each site, in inventory order.
     sites: Vec<SiteResult<'a>>,
     /// Each line, with its site id, in inventory order.
-    lines: Vec<(&'a str, Line<'a>)>,
+    lines: Vec<(&'a str, StatusLine<'a>)>,
     /// Whether anything was asserted (the CHECK column).
     assertion: bool,
 }
@@ -540,24 +526,13 @@ impl<'a> Report<'a> {
     /// * `plugins` - The selection
     /// * `assertion` - Whether anything was asserted
     pub fn of(sites: Vec<SiteResult<'a>>, plugins: &'a PluginSelection, assertion: bool) -> Self {
-        let mut lines = Vec::new();
-        for site in &sites {
-            match site.outcome {
-                Ok(status) => {
-                    lines.extend(status.rows.iter().map(|row| (site.id, Line::Row(row))));
-                    let unselected = status.unselected.iter().map(Line::Unselected);
-                    lines.extend(unselected.map(|line| (site.id, line)));
-                }
-                Err(error) => match plugins {
-                    PluginSelection::Slugs(slugs) => lines.extend(
-                        slugs
-                            .iter()
-                            .map(|slug| (site.id, Line::Failed(Some(slug), error))),
-                    ),
-                    _ => lines.push((site.id, Line::Failed(None, error))),
-                },
-            }
-        }
+        let lines = sites
+            .iter()
+            .flat_map(|site| {
+                let lines = StatusLine::of_site(site.outcome, plugins);
+                lines.into_iter().map(move |line| (site.id, line))
+            })
+            .collect();
         Self {
             sites,
             lines,
@@ -567,7 +542,7 @@ impl<'a> Report<'a> {
 
     /// The query's verdict: the worst line's (plan §5.5).
     pub fn verdict(&self) -> Verdict {
-        Verdict::worst(self.lines.iter().map(|(_, line)| line_verdict(line)))
+        Verdict::worst(self.lines.iter().map(|(_, line)| line.verdict()))
     }
 
     /// Every site's warnings, as `(site, warning)`.
@@ -640,7 +615,7 @@ impl<'a> Report<'a> {
             let tally = |verdict| {
                 self.lines
                     .iter()
-                    .filter(|(_, line)| line_verdict(line) == verdict)
+                    .filter(|(_, line)| line.verdict() == verdict)
                     .count()
             };
             format!(
@@ -711,11 +686,11 @@ impl<'a> Report<'a> {
     /// [`Failure::Unmet`] unless every check is met.
     pub fn outcome(&self, quiet: bool) -> Result<(), Failure> {
         let verdict = self.verdict();
-        let lines = |wanted| -> Vec<&Line<'_>> {
+        let lines = |wanted| -> Vec<&StatusLine<'_>> {
             self.lines
                 .iter()
                 .map(|(_, line)| line)
-                .filter(|line| line_verdict(line) == wanted)
+                .filter(|line| line.verdict() == wanted)
                 .collect()
         };
         let total = count(self.lines.len(), "check");
@@ -729,7 +704,7 @@ impl<'a> Report<'a> {
                 let undetermined = lines(Verdict::Undetermined);
                 let code = undetermined
                     .first()
-                    .and_then(|line| line_code(line))
+                    .and_then(|line| line.code())
                     .map_or(Code::Undetermined.as_str(), Code::as_str);
                 (
                     format!("{} of {total} could not be made", undetermined.len()),
@@ -746,54 +721,28 @@ impl<'a> Report<'a> {
     }
 }
 
-/// A line's verdict: its check's, or undetermined for a failed site.
-///
-/// # Arguments
-///
-/// * `line` - The line
-fn line_verdict(line: &Line<'_>) -> Verdict {
-    match line {
-        Line::Row(row) => row.check.verdict(),
-        Line::Unselected(unselected) => unselected.verdict(),
-        Line::Failed(..) => Verdict::Undetermined,
-    }
-}
-
-/// A line's code: its check's, or its site's failure.
-///
-/// # Arguments
-///
-/// * `line` - The line
-fn line_code(line: &Line<'_>) -> Option<Code> {
-    match line {
-        Line::Row(row) => row.check.code(),
-        Line::Unselected(_) => Some(Code::Undetermined),
-        Line::Failed(_, error) => Some(error.code()),
-    }
-}
-
 /// The `PLUGIN STATE VERSION VARIANT` cells of a line (escaped).
 ///
 /// # Arguments
 ///
 /// * `line` - The line
-fn line_cells(line: &Line<'_>) -> Vec<String> {
+fn line_cells(line: &StatusLine<'_>) -> Vec<String> {
     let dash = || "—".to_string();
     let unknown = || "?".to_string();
     match line {
-        Line::Failed(slug, _) => vec![
+        StatusLine::Failed(slug, _) => vec![
             slug.map_or_else(dash, ToString::to_string),
             unknown(),
             unknown(),
             unknown(),
         ],
-        Line::Unselected(unselected) => vec![
+        StatusLine::Unselected(unselected) => vec![
             dash(),
             printable(unselected.status.as_str()),
             unknown(),
             unknown(),
         ],
-        Line::Row(row) => {
+        StatusLine::Row(row) => {
             let plugin = row.plugin.to_string();
             match &row.observed {
                 Observed::Absent => vec![plugin, "absent".into(), dash(), dash()],
@@ -818,11 +767,11 @@ fn line_cells(line: &Line<'_>) -> Vec<String> {
 /// # Arguments
 ///
 /// * `line` - The line
-fn check_cell(line: &Line<'_>) -> String {
+fn check_cell(line: &StatusLine<'_>) -> String {
     match line {
-        Line::Failed(_, error) => format!("? {}", error.code()),
-        Line::Unselected(unselected) => format!("? {}", printable(&unselected.to_string())),
-        Line::Row(row) => match &row.check {
+        StatusLine::Failed(_, error) => format!("? {}", error.code()),
+        StatusLine::Unselected(unselected) => format!("? {}", printable(&unselected.to_string())),
+        StatusLine::Row(row) => match &row.check {
             Check::Met => "✓".into(),
             Check::NotMet(_) => format!("✗ {}", printable(&row.check.to_string())),
             Check::Undetermined(_) => format!("? {}", printable(&row.check.to_string())),
@@ -908,63 +857,29 @@ struct ErrorJson {
 /// * `site` - The site id
 /// * `line` - The line
 /// * `assertion` - Whether anything was asserted
-fn row_json<'a>(site: &'a str, line: &Line<'a>, assertion: bool) -> RowJson<'a> {
-    let mut json = RowJson {
+fn row_json<'a>(site: &'a str, line: &StatusLine<'a>, assertion: bool) -> RowJson<'a> {
+    let LineFields {
+        plugin,
+        status,
+        version,
+        variant,
+        variant_known,
+        file,
+        check,
+        code,
+        message,
+    } = line.fields(assertion);
+    RowJson {
         site,
-        plugin: None,
-        status: None,
-        version: None,
-        variant: None,
-        variant_known: None,
-        file: None,
-        check: Some(Verdict::Undetermined.as_str()),
-        code: None,
-        message: None,
-    };
-    match line {
-        Line::Failed(slug, error) => {
-            json.plugin = slug.map(Slug::as_str);
-            json.code = Some(error.code().as_str());
-            json.message = Some(error.to_string());
-        }
-        Line::Unselected(unselected) => {
-            json.status = Some(unselected.status.as_str());
-            json.file = unselected.file.as_deref();
-            json.code = Some(Code::Undetermined.as_str());
-            json.message = Some(unselected.to_string());
-        }
-        Line::Row(row) => {
-            json.plugin = Some(row.plugin.as_str());
-            fill_observed(&mut json, &row.observed);
-            let verdict = row.check.verdict();
-            json.check = (assertion || verdict != Verdict::Met).then_some(verdict.as_str());
-            json.code = row.check.code().map(Code::as_str);
-            json.message = (verdict != Verdict::Met).then(|| row.check.to_string());
-        }
-    }
-    json
-}
-
-/// `observed`'s fields of a row's `--json` object.
-///
-/// # Arguments
-///
-/// * `json` - The object
-/// * `observed` - What the site shows
-fn fill_observed<'a>(json: &mut RowJson<'a>, observed: &'a Observed) {
-    match observed {
-        Observed::Absent => json.status = Some("absent"),
-        Observed::Undetermined(_) => {}
-        Observed::Installed(plugin) => {
-            json.status = Some(plugin.status.as_str());
-            json.version = plugin.version.as_deref();
-            json.file = Some(&plugin.file);
-            json.variant = plugin.variant.as_ref().map(|v| v.label.as_str());
-            json.variant_known = plugin
-                .variant
-                .as_ref()
-                .map(|v| matches!(v.detected, SiteVariant::Known(_)));
-        }
+        plugin,
+        status,
+        version,
+        variant,
+        variant_known,
+        file,
+        check: check.map(Verdict::as_str),
+        code: code.map(Code::as_str),
+        message,
     }
 }
 
