@@ -753,8 +753,8 @@ Each run writes `~/.apvm/logs/sites/<UTC time>-<status|is-installed|is-active>.l
 | PLUGINS | Rows per site |
 |---------|---------------|
 | `<SLUG>…` | each slug, in order (repeats ignored), `absent` when not installed |
-| `--project <NAME>` | the project's installed slugs; **every slug `absent` when none is** (an expectation is never met by an empty selection); unknown project: exit 1 before connecting |
-| `--all [--exclude …]` | every regular plugin apvm can name (never must-use/drop-ins); unnameable rows, unknown statuses, unreadable names and `--exclude` slugs not installed are `warn` lines |
+| `--project <NAME>` | the project's installed slugs; **every slug `absent` when none is** (an expectation is never met by an empty selection); unknown project: exit 2 before connecting |
+| `--all [--exclude …]` | every regular plugin apvm can name (never must-use/drop-ins). Plugins it cannot select (unknown status, a name apvm cannot use in WP-CLI, a file name that is not valid UTF-8) are `warn` lines for a plain query; **with an assertion each is an undetermined row** (PLUGIN `—`, CHECK `? '<file>' …; --all cannot check it`, exit 3) unless `--exclude` names its folder/file name. `--exclude` slugs not installed are `warn` lines |
 
 | `--expect` | Met when the status is |
 |------------|------------------------|
@@ -767,10 +767,10 @@ Each run writes `~/.apvm/logs/sites/<UTC time>-<status|is-installed|is-active>.l
 - `--version`: the exact `Version` header (`5.7.7` ≠ `5.7.7.0`); a plugin
   without one never matches. Non-empty, ≤ 64 bytes, no control character.
 - `--variant`: a variant some apvm project declares (`free`, `pro-de`,
-  `pro-en`; else `--variant: unknown variant '<v>' (known: …)`, exit 1).
+  `pro-en`; else `--variant: unknown variant '<v>' (known: …)`, exit 2).
   A plugin without variants is not met; `pro-?` is **undetermined**.
 - `--expect absent` with `--version`/`--variant`: `--expect: an absent
-  plugin has no version or variant to expect` (exit 1).
+  plugin has no version or variant to expect` (exit 2).
 - Absent with only `--version`/`--variant`: not met (`not installed`).
 - **Per row:** not met if any expectation is definitively not met (all
   listed, `; `-joined), else undetermined (the site cannot tell which
@@ -832,15 +832,16 @@ before the run still print their error.
 `status` is `"absent"` for an absent plugin and `null` when unknown;
 `check` is `null` for a row of a plain query that was read; `code` is
 `expectation_not_met`, `undetermined`, or the failed site's code; `plugin`
-is `null` for a failed site of a `--project`/`--all` query.
+is `null` for a failed site of a `--project`/`--all` query and for a
+plugin `--all` cannot select (its `file` shown when WP-CLI printed one).
 
 ### Exit codes
 
 | Exit | When |
 |------|------|
 | 0 | every row met (a plain query: every site and row read) |
-| 1 | any row definitively not met (`Error: N of M checks not met`), whatever else; refused input (unknown target, project or variant, a refused slug, `--expect absent` with `--version`/`--variant`); an unreadable inventory |
-| 2 | invalid arguments (no target, no PLUGINS or two forms, `--exclude` without `--all`, unknown `--expect`, `--quiet` with `--json`) |
+| 1 | only: a row definitively not met (`Error: N of M checks not met`), whatever else |
+| 2 | refused before connecting: invalid arguments (no target, no PLUGINS or two forms, `--exclude` without `--all` (names `--all`), unknown `--expect`, `--quiet` with `--json`), unknown site/group/server, unknown project or variant, a refused slug, `--expect absent` with `--version`/`--variant`, an unreadable inventory |
 | 3 | nothing not met, but a row or site could not be checked (`Error: N of M checks could not be made`): unreachable, probe failed, unknown variant, a slug the site cannot resolve |
 
 ```sh

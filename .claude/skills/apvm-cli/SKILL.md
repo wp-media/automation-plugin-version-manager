@@ -33,7 +33,8 @@ Binary path (after install): `~/.apvm/bin/apvm`. Version in this repo: **3.3.0**
   the reader of apvm's output went away (`apvm list | head -1`): apvm stops
   quietly — like a process killed by SIGPIPE — after cleaning up. A command
   that had already failed keeps `1`; `apvm cache` subcommands write their
-  output best-effort and finish regardless.
+  output best-effort and finish regardless. `apvm wp status|is-*` differ:
+  `1` only "not met", `2` any refusal, `3` undetermined.
 - `RUST_LOG=debug|trace` — enable tracing (`tracing-subscriber` `EnvFilter`).
   Log lines go to **stderr** (stdout keeps only the command's output), and
   follow the same color rules as other stderr output.
@@ -576,18 +577,24 @@ identity (see the probe under `apvm site`). Full reference:
 
 - **Status queries** (`status`, `is-*`): same read as `list`; `--project`
   shows the project's installed slugs per site (all of them `absent` when
-  none is); `--all` every regular plugin. `--expect active` = `active` or
-  `active-network`; `installed` = anything but absent; `--version` is an
-  exact string; `--variant` must be a known variant (`free`, `pro-de`,
-  `pro-en`; else exit 1 before connecting), and `pro-?` cannot be checked.
-  `--expect absent` with `--version`/`--variant` is refused.
-- **Status exit:** **0** every row met · **1** any row not met (`Error: N
-  of M checks not met`) · **3** nothing not met but some row or site could
-  not be checked (unreachable, probe failed, `pro-?`; `Error: N of M
-  checks could not be made`). An unreachable site is never "not
-  installed". Without expectations: 0, or 3 if anything could not be read.
-  `--quiet` (`is-*`) prints nothing at all (`apvm wp is-active -s shop
-  backwpup-pro --quiet && …`); refused input still prints its error.
+  none is); `--all` every regular plugin (with an assertion, a plugin it
+  cannot select — unknown status, unnameable, non-UTF-8 file — is an
+  undetermined row, PLUGIN `—`, unless `--exclude`d; `--exclude` needs
+  `--all`). `--expect active` = `active` or `active-network`; `installed`
+  = anything but absent; `--version` is an exact string; `--variant` must
+  be a known variant (`free`, `pro-de`, `pro-en`), and `pro-?` cannot be
+  checked. `--expect absent` with `--version`/`--variant` is refused.
+- **Status exit:** **0** every row met · **1** only when a row is
+  definitively not met (`Error: N of M checks not met`) · **2** refused
+  before connecting (bad arguments, unknown site/group/server, project or
+  variant, refused slug, unreadable inventory) · **3** nothing not met but
+  some row or site could not be checked (unreachable, probe failed,
+  `pro-?`; `Error: N of M checks could not be made`). An unreachable site
+  is never "not installed". Without expectations: 0, or 3 if anything
+  could not be read.
+  `--quiet` (`is-*`) prints nothing at all, update notice included (`apvm
+  wp is-active -s shop backwpup-pro --quiet && …`); refused input still
+  prints its error.
 - **Status output:** `SITE  PLUGIN  STATE  VERSION  VARIANT  CHECK`
   (`CHECK`: `✓`, `✗ expected active, found 'inactive'`, `? <why>`, `?
   <code>` for a failed site; omitted for a plain query unless a row cannot
@@ -599,8 +606,9 @@ identity (see the probe under `apvm site`). Full reference:
   "variant_known", "file", "check", "code", "message"}], "sites": [{"site",
   "ok", "attempts", "warnings", "error"?}], "warnings", "log"}` (`status`
   `"absent"` or `null` when unknown; `check` `null` for told rows of a
-  plain query; `code` `expectation_not_met`, `undetermined` or the site's
-  failure code).
+  plain query; `plugin` `null` for a failed site's single row and a plugin
+  `--all` cannot select; `code` `expectation_not_met`, `undetermined` or
+  the site's failure code).
 
 ```sh
 apvm wp list -s shop                         # every plugin on one site

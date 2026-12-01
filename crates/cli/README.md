@@ -498,14 +498,18 @@ invalid arguments. `--json`: `{"schema": 1, "ok", "sites": [{"site", "ok",
 
 `status` shows one row per site × plugin, absent ones included
 (`--project`: its installed slugs, or all of them `absent` when none is;
-`--all`: every regular plugin), as `SITE PLUGIN STATE VERSION VARIANT
-CHECK`. With `--expect` (`active` includes `active-network`), `--version`
-(exact) or `--variant` (a known variant; `pro-?` cannot be checked) it is
-an assertion: **exit 0** every row met, **1** any row not met, **3**
-nothing not met but a row or site could not be checked (unreachable,
-`pro-?`); an unreachable site is never "not installed". `is-installed` =
-`status --expect installed`, `is-active` = `status --expect active`
-(`active-network` with `--network`); `--quiet` prints nothing.
+`--all`: every regular plugin; `--exclude` needs `--all`), as `SITE
+PLUGIN STATE VERSION VARIANT CHECK`. With `--expect` (`active` includes
+`active-network`), `--version` (exact) or `--variant` (a known variant;
+`pro-?` cannot be checked) it is an assertion: **exit 0** every row met,
+**1** only when a row is definitively not met, **3** nothing not met but
+a row or site could not be checked (unreachable, `pro-?`, a plugin
+`--all` cannot select); an unreachable site is never "not installed".
+Refusals before connecting (bad arguments, unknown targets, project or
+variant, an unreadable inventory) exit **2**. A plain query exits 0, or 3
+if anything could not be read. `is-installed` = `status --expect
+installed`, `is-active` = `status --expect active` (`active-network` with
+`--network`); `--quiet` prints nothing, not even the update notice.
 `--json`: `{"schema": 1, "verdict", "ok", "rows": [{"site", "plugin",
 "status", "version", "variant", "variant_known", "file", "check", "code",
 "message"}], "sites", "warnings", "log"}`. Full reference:
