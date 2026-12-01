@@ -19,8 +19,13 @@
 //!   Always-run); the site's report says so ([`SiteWarning`]). Sites whose
 //!   plan has no step need no connection.
 //! - **Same install:** sites of one server whose probes found the same
-//!   plugins directory share the lock (it is keyed on that directory) and
-//!   get a batch warning ([`PlanWarning::SameInstall`]).
+//!   plugins directory are one WordPress install. When their lock paths
+//!   (`remote_tmp_dir` + the name keyed on that directory) are the same,
+//!   they share the lock, so they are changed one after the other: a batch
+//!   warning ([`PlanWarning::SameInstall`]). When they differ (another
+//!   `remote_tmp_dir`), nothing would keep them from changing the install
+//!   at once, so every site of that install fails its preflight
+//!   (`invalid_input`) and is not planned ([`check_installs`]).
 //!
 //! Marker detection of variants (P5.2) and staging (P8.2) plug in here.
 
@@ -43,6 +48,7 @@ use crate::ops::model::{
 use crate::ops::plan::{BatchPlan, Bound, PlannedSource, Unbound, plan};
 use crate::ops::report::{ItemReport, Report, SiteError, SiteFailure, SiteReport, SiteWarning};
 use crate::ops::runner::{DEFAULT_JOBS, Retries, Runner, fan_out};
+use crate::problem::quoted;
 use crate::progress::{SiteEvent, SiteReporter};
 use crate::remote::{LockHolder, SshOptions, SshTransport, Transport};
 use crate::session::{Read, Session, SitePlugins, TargetOp};
@@ -247,7 +253,9 @@ impl SiteManager {
     /// # Returns
     ///
     /// The plan of every site that passed, complete
-    /// ([`BatchPlan::is_complete`]); the others in [`BatchPlan::failed`].
+    /// ([`BatchPlan::is_complete`]); the others in [`BatchPlan::failed`]
+    /// (with the sites of one install that lock it in different places,
+    /// [`check_installs`]).
     /// Items that need a step this build cannot run yet (installs, a
     /// lone ownership check) are blocked
     /// ([`BlockReason::Unavailable`](crate::ops::model::BlockReason::Unavailable)).
@@ -283,13 +291,19 @@ impl SiteManager {
                 Err(error) => failed.push(SiteFailure::new(&run.site.id, SiteError::from(&error))),
             }
         }
+        let (warnings, unsafe_installs) = check_installs(&installs, &resolved.sites);
+        open.retain(|site| {
+            let id = site.session.site_id();
+            !unsafe_installs.iter().any(|failure| failure.site == id)
+        });
+        failed.extend(unsafe_installs);
         let batch = self
             .plan_until_complete(request, options, &mut open, &mut failed, reporter)
             .await?;
         Ok(batch
             .block_unavailable()
             .with_failed(in_target_order(failed, &resolved.sites))
-            .with_warnings(same_installs(&installs, &resolved.sites)))
+            .with_warnings(warnings))
     }
 
     /// Apply a bound plan (plan §4.4 Applying → Reported): every site with
@@ -911,8 +925,8 @@ fn warn_all(reporter: &dyn SiteReporter, site: &ResolvedSite, warnings: &[LockWa
     }
 }
 
-/// What makes two probed sites one install: the inventory server and the
-/// physical path of the plugins directory (the lock's key).
+/// What makes two probed sites one install (the inventory server and the
+/// physical path of the plugins directory), and where each locks it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Install {
     /// The site id.
@@ -921,6 +935,9 @@ struct Install {
     server: String,
     /// The plugins directory, as the probe's walk found it.
     plugins_dir: String,
+    /// The site lock's path (`None`: its `remote_tmp_dir` cannot hold
+    /// one; its apply fails anyway).
+    lock: Option<String>,
 }
 
 impl Install {
@@ -935,41 +952,106 @@ impl Install {
             site: site.id.clone(),
             server: site.server.id.clone(),
             plugins_dir: probe.plugins_dir.path.clone(),
+            lock: LockSite::new(probe, site)
+                .ok()
+                .map(|lock| lock.path().to_string()),
         }
+    }
+
+    /// Whether `other` is the same install.
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - Another probed site
+    fn same(&self, other: &Self) -> bool {
+        self.server == other.server && self.plugins_dir == other.plugins_dir
     }
 }
 
-/// [`PlanWarning::SameInstall`] for each set of at least two `installs`
-/// that are one install, sites in target order.
+/// Sites that are one install (at least two `installs` of one server with
+/// one plugins directory), sites in target order: a
+/// [`PlanWarning::SameInstall`] when they share one lock path, else a
+/// preflight failure (`invalid_input`) for each of them, since sites
+/// locking one install in different places are not serialized. Two
+/// spellings of one physical `remote_tmp_dir` count as different (apvm
+/// cannot tell them apart before the lock runs); the remedy, one
+/// `remote_tmp_dir` for every alias, is safe either way. A lock path
+/// shared by different identities still serializes them (another
+/// account's lock is waited for, never broken).
 ///
 /// # Arguments
 ///
 /// * `installs` - The probed sites
 /// * `sites` - The targets, in order
-fn same_installs(installs: &[Install], sites: &[ResolvedSite]) -> Vec<PlanWarning> {
+fn check_installs(
+    installs: &[Install],
+    sites: &[ResolvedSite],
+) -> (Vec<PlanWarning>, Vec<SiteFailure>) {
     let mut ordered: Vec<&Install> = installs.iter().collect();
     ordered.sort_by_key(|install| sites.iter().position(|site| site.id == install.site));
     let mut warnings = Vec::new();
-    let mut seen: Vec<(&str, &str)> = Vec::new();
-    for install in &ordered {
-        let key = (install.server.as_str(), install.plugins_dir.as_str());
-        if seen.contains(&key) {
+    let mut failures = Vec::new();
+    for (index, install) in ordered.iter().enumerate() {
+        if ordered[..index].iter().any(|seen| seen.same(install)) {
             continue;
         }
-        seen.push(key);
-        let group: Vec<String> = ordered
+        let group: Vec<&Install> = ordered[index..]
             .iter()
-            .filter(|other| (other.server.as_str(), other.plugins_dir.as_str()) == key)
-            .map(|other| other.site.clone())
+            .copied()
+            .filter(|other| other.same(install))
             .collect();
-        if group.len() > 1 {
+        if group.len() < 2 {
+            continue;
+        }
+        let shared = install.lock.is_some() && group.iter().all(|other| other.lock == install.lock);
+        if shared {
             warnings.push(PlanWarning::SameInstall {
-                sites: group,
+                sites: group.iter().map(|other| other.site.clone()).collect(),
                 plugins_dir: install.plugins_dir.clone(),
             });
+        } else {
+            failures.extend(unserialized(&group));
         }
     }
-    warnings
+    (warnings, failures)
+}
+
+/// The preflight failure of each site of `group`: one install whose sites
+/// lock it in different places.
+///
+/// # Arguments
+///
+/// * `group` - The sites of one install, at least two, in target order
+fn unserialized(group: &[&Install]) -> Vec<SiteFailure> {
+    let names: Vec<String> = group.iter().map(|install| quoted(&install.site)).collect();
+    let locks: Vec<String> = group
+        .iter()
+        .map(|install| {
+            let lock = install
+                .lock
+                .as_deref()
+                .map_or_else(|| "none".into(), quoted);
+            format!("{}: {lock}", quoted(&install.site))
+        })
+        .collect();
+    let message = format!(
+        "sites {} are one WordPress install (plugins directory {}) but lock it in different \
+         places ({}), so they could change it at the same time; give them the same \
+         remote_tmp_dir, or target only one of them",
+        names.join(", "),
+        quoted(&group[0].plugins_dir),
+        locks.join(", ")
+    );
+    group
+        .iter()
+        .map(|install| {
+            let error = SiteError {
+                code: Code::InvalidInput,
+                message: message.clone(),
+            };
+            SiteFailure::new(&install.site, error)
+        })
+        .collect()
 }
 
 #[cfg(test)]

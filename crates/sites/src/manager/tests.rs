@@ -806,8 +806,15 @@ async fn a_take_that_loses_its_connection_may_leave_the_lock_and_stops_the_site(
     );
 }
 
-#[tokio::test]
-async fn sites_of_one_install_get_a_batch_warning() {
+/// Plan a deactivation on sites `a` and `b` of server `srv` (paths
+/// `/var/www/single` and `/srv/alias`, which the fake's probes find as one
+/// install) and `c` of server `other`, with `b`'s `remote_tmp_dir` set to
+/// `b_tmp`.
+///
+/// # Arguments
+///
+/// * `b_tmp` - Site `b`'s `remote_tmp_dir` (`None`: the default)
+async fn plan_aliases(b_tmp: Option<&str>) -> BatchPlan<Unbound> {
     // Two sites on one server whose probes find the same plugins
     // directory, and one on another server.
     let mut inventory = Inventory::new();
@@ -823,6 +830,9 @@ async fn sites_of_one_install_get_a_batch_warning() {
     ] {
         let mut site = Site::new(id, server, path);
         site.url = Some("http://single.test".into());
+        if id == "b" {
+            site.remote_tmp_dir = b_tmp.map(str::to_string);
+        }
         inventory.add_site(site).unwrap();
     }
     // One fake answers both sites of `srv`, one at a time (1 job): each
@@ -844,11 +854,17 @@ async fn sites_of_one_install_get_a_batch_warning() {
         Box::new(Fakes(fakes)),
         NonZeroUsize::MIN,
     );
-    let batch = sites
+    sites
         .plan(deactivate(), PlanOptions::default(), &all(), &NullReporter)
         .await
-        .unwrap();
+        .unwrap()
+}
+
+#[tokio::test]
+async fn sites_of_one_install_sharing_a_lock_get_a_batch_warning() {
+    let batch = plan_aliases(None).await;
     assert!(batch.failed().is_empty(), "{:?}", batch.failed());
+    assert_eq!(batch.sites().len(), 3);
     assert_eq!(
         batch.warnings(),
         [PlanWarning::SameInstall {
@@ -858,20 +874,50 @@ async fn sites_of_one_install_get_a_batch_warning() {
     );
 }
 
+#[tokio::test]
+async fn sites_of_one_install_locking_it_in_different_places_are_not_planned() {
+    let batch = plan_aliases(Some("/var/tmp")).await;
+    let planned: Vec<&str> = batch
+        .sites()
+        .iter()
+        .map(|site| site.site.as_str())
+        .collect();
+    assert_eq!(planned, ["c"]);
+    assert!(batch.warnings().is_empty(), "{:?}", batch.warnings());
+    let failed: Vec<(&str, Code)> = batch
+        .failed()
+        .iter()
+        .map(|failure| (failure.site.as_str(), failure.error.code))
+        .collect();
+    assert_eq!(
+        failed,
+        [("a", Code::InvalidInput), ("b", Code::InvalidInput)]
+    );
+    assert_eq!(
+        batch.failed()[0].error.message,
+        "sites 'a', 'b' are one WordPress install (plugins directory \
+         '/var/www/single/wp-content/plugins') but lock it in different places ('a': \
+         '/tmp/apvm-lock-3b45ea6d50e5c651', 'b': '/var/tmp/apvm-lock-3b45ea6d50e5c651'), so \
+         they could change it at the same time; give them the same remote_tmp_dir, or target \
+         only one of them"
+    );
+}
+
 #[test]
-fn same_installs_group_by_server_and_plugins_dir_in_target_order() {
-    let install = |site: &str, server: &str, dir: &str| Install {
+fn installs_group_by_server_and_plugins_dir_in_target_order() {
+    let install = |site: &str, server: &str, dir: &str, lock: Option<&str>| Install {
         site: site.into(),
         server: server.into(),
         plugins_dir: dir.into(),
+        lock: lock.map(str::to_string),
     };
     let installs = [
-        install("z", "s", "/p"),
-        install("x", "s", "/q"),
-        install("y", "s", "/p"),
-        install("w", "t", "/p"),
+        install("z", "s", "/p", Some("/tmp/l")),
+        install("x", "s", "/q", Some("/tmp/l")),
+        install("y", "s", "/p", Some("/tmp/l")),
+        install("w", "t", "/p", Some("/tmp/l")),
     ];
-    let warnings = same_installs(&installs, &[]);
+    let (warnings, failures) = check_installs(&installs, &[]);
     assert_eq!(
         warnings,
         [PlanWarning::SameInstall {
@@ -879,7 +925,28 @@ fn same_installs_group_by_server_and_plugins_dir_in_target_order() {
             plugins_dir: "/p".into(),
         }]
     );
-    assert!(same_installs(&installs[..2], &[]).is_empty());
+    assert!(failures.is_empty());
+    assert_eq!(
+        check_installs(&installs[..2], &[]),
+        (Vec::new(), Vec::new())
+    );
+    // Another lock path, or none, in a group: every site of it fails,
+    // the others are untouched.
+    for odd in [Some("/var/tmp/l"), None] {
+        let mut installs = installs.to_vec();
+        installs.push(install("v", "s", "/p", odd));
+        let (warnings, failures) = check_installs(&installs, &[]);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let failed: Vec<&str> = failures.iter().map(|f| f.site.as_str()).collect();
+        assert_eq!(failed, ["z", "y", "v"]);
+        assert!(failures.iter().all(|f| f.error.code == Code::InvalidInput));
+    }
+    let lone = [install("z", "s", "/p", None), install("y", "s", "/p", None)];
+    assert_eq!(
+        check_installs(&lone, &[]).1.len(),
+        2,
+        "unknown locks are not shared"
+    );
 }
 
 #[tokio::test]
