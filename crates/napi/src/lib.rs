@@ -24,11 +24,12 @@
 //!   (`InvalidArg`, `InventoryChanged`, `InventoryLocked`, …).
 //! - **Site manager**: `SiteManager` (from `SiteManager.create()` or
 //!   `apvm.sites()`) probes the inventory's sites over SSH, lists their
-//!   plugins with variants, queries or asserts plugin states, and activates,
-//!   deactivates, uninstalls, resets, deletes or checks the ownership of
-//!   plugins, as the CLI's `apvm site test` and `apvm wp …` (`dryRun`
-//!   returns the plan; nothing asks). Promises resolve with per-site
-//!   reports; they reject with `InvalidArg`, or `Undetermined` when
+//!   plugins with variants, queries or asserts plugin states, installs
+//!   plugin zips, and activates, deactivates, uninstalls, resets, deletes
+//!   or checks the ownership of plugins, as the CLI's `apvm site test` and
+//!   `apvm wp …` (`dryRun` returns the plan; nothing asks). Promises
+//!   resolve with per-site reports; they reject with `InvalidArg`,
+//!   `PackageInvalid` for a refused zip, or `Undetermined` when
 //!   `isInstalled()` / `isActive()` cannot tell.
 //!
 //! # Supported Projects
@@ -81,6 +82,7 @@ mod progress;
 mod single_copy;
 mod sites;
 mod sites_input;
+mod sites_install;
 mod sites_inventory;
 mod sites_lifecycle;
 mod sites_lifecycle_report;

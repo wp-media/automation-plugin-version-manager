@@ -458,7 +458,7 @@ fn expected_state(text: &str) -> Result<ExpectedState, String> {
 /// * `what`, `label` - The call and the field
 /// * `allowed` - The values allowed
 /// * `got` - The value given
-fn one_of(what: &str, label: &str, allowed: &[&str], got: &str) -> String {
+pub(crate) fn one_of(what: &str, label: &str, allowed: &[&str], got: &str) -> String {
     let allowed: Vec<String> = allowed.iter().map(|value| format!("'{value}'")).collect();
     format!(
         "{what}: `{label}` must be one of {}, got {}",

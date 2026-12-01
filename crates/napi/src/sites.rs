@@ -2,8 +2,9 @@
 //! (plan §11): the probe, the plugin list, status queries and the
 //! `isInstalled` / `isActive` answers (P5.4), the lifecycle methods
 //! `activate`, `deactivate`, `uninstall`, `reset`, `deletePlugins` and
-//! `ownership` (P7.5), and WP-CLI passthrough (`runWp`, `classifyWp`:
-//! P9.3, [`crate::sites_run`]).
+//! `ownership` (P7.5), `install` of plugin zips (P8.4,
+//! [`crate::sites_install`]), and WP-CLI passthrough (`runWp`,
+//! `classifyWp`: P9.3, [`crate::sites_run`]).
 //!
 //! A thin adapter over [`apvm_sites::SiteManager`], which owns every rule
 //! (targets, SSH, the probe, retries, variants, the status table, the
@@ -39,6 +40,7 @@
 //! | `err.code` | When |
 //! |---|---|
 //! | `InvalidArg` | a bad argument (wrong type, unknown key, refused slug, unknown project, variant or target id, bad expectations, a request no site can satisfy), or one that threw while it was read (a getter, a `Proxy` trap: never a synchronous throw) |
+//! | `PackageInvalid` | `install()`: a zip breaks an inspection rule (plan §6.10; the CLI's `package_invalid`); no site is reached, no run log written |
 //! | `Undetermined` | `isInstalled()` / `isActive()`: the site could not be checked (unreachable, probe failed, the plugin cannot be told); never answered as `false` |
 //! | `ConfirmationRequired` | `runWp()`: a `may-write` command without `allowWrites: true` |
 //!
@@ -64,6 +66,7 @@ use apvm_sites::ops::plan::{BatchPlan, Unbound, plan};
 use apvm_sites::ops::record::PlanRecord;
 use apvm_sites::ops::report::Report;
 use apvm_sites::ops::runner::{MAX_JOBS, jobs};
+use apvm_sites::ops::staging;
 use apvm_sites::ops::status::{
     Check, Expectations, ExpectedState, Query, StatusReport, Verdict, check_query,
 };
@@ -88,6 +91,7 @@ use crate::error::{
 use crate::sites_input::{
     Fields, check_function, js_number, present, string_argument, whole_number,
 };
+use crate::sites_install::{INSTALL, RunInputs, read_install};
 use crate::sites_inventory::SiteInventory;
 use crate::sites_lifecycle::{Operation, Verb, read_operation};
 use crate::sites_lifecycle_report::{JsPlanReport, JsReport};
@@ -392,6 +396,58 @@ impl SiteManager {
         self.answer(env, input, "is-active")
     }
 
+    /// Install plugin zips (as `apvm wp install --zip`): each zip is
+    /// inspected locally first (plan §6.10), then, per site under its lock,
+    /// uploaded to a private staging directory and verified, installed
+    /// (`wp plugin install <staged> [--force]`), verified (main file and
+    /// version), owned like the plugins directory and, with `activate`,
+    /// activated in `Requires Plugins` order and boot-checked. `ifInstalled`
+    /// (default `fail`) decides what happens where the plugin is
+    /// installed. Nothing is asked: the call accepts replacing files,
+    /// a reinstall's removal and a sibling's switch-off ([`crate::sites_install`]);
+    /// `dryRun: true` returns the plan and uploads nothing. The reports list
+    /// the inspected `packages` and their warnings.
+    ///
+    /// # Throws
+    ///
+    /// (Rejects, before any site is reached or a run log started)
+    /// `PackageInvalid` for a zip that breaks an inspection rule (the first
+    /// one, naming its file and the rule); `InvalidArg` for bad targets or
+    /// options (no zip, an unknown key, `network`/`keepSiblings` without
+    /// `activate`, …) or a non-function `onEvent`.
+    #[napi(
+        ts_generic_types = "O extends JsInstallOptions",
+        ts_args_type = "targets: JsTargets, options: O, onEvent?: (err: Error | null, event: JsSiteEvent) => void",
+        ts_return_type = "Promise<O extends { dryRun: true } ? JsPlanReport : O extends { dryRun: false } ? JsReport : 'dryRun' extends keyof O ? JsPlanReport | JsReport : JsReport>"
+    )]
+    pub fn install<'env>(
+        &self,
+        env: &'env Env,
+        targets: Option<Unknown<'_>>,
+        options: Option<Unknown<'_>>,
+        on_event: Option<Unknown<'_>>,
+    ) -> napi::Result<PromiseRaw<'env, Lifecycle>> {
+        let input = read_targets(targets, INSTALL).and_then(|targets| {
+            Ok((
+                targets,
+                read_install(options)?,
+                read_on_event(on_event, INSTALL)?,
+            ))
+        });
+        let context = self.context.clone();
+        spawn(
+            env,
+            input.map(|(targets, call, on_event)| async move {
+                let packages = staging::inspect_all(&call.zips, &context.hints)
+                    .await
+                    .map_err(sites)?;
+                let inputs = RunInputs::of(&packages);
+                let operation = call.operation(packages);
+                run_operation(&context, &targets, operation, on_event, inputs).await
+            }),
+        )
+    }
+
     /// Activate plugins (as `apvm wp activate`): an active sibling
     /// (BackWPup free next to pro) is switched off first unless
     /// `keepSiblings`; WordPress must still boot after each activation
@@ -672,7 +728,14 @@ impl SiteManager {
         spawn(
             env,
             input.map(|(targets, operation, on_event)| async move {
-                run_operation(&context, &targets, operation, on_event).await
+                run_operation(
+                    &context,
+                    &targets,
+                    operation,
+                    on_event,
+                    RunInputs::default(),
+                )
+                .await
             }),
         )
     }
@@ -1026,9 +1089,9 @@ fn check_targets(
 }
 
 /// Plan `operation` on `targets`, then (unless a dry run) apply it: one
-/// run log, every event to `on_event`. Refused targets and requests no
-/// site can satisfy reject before the run log starts or any site is
-/// reached.
+/// run log (opening with `inputs`' lines), every event to `on_event`.
+/// Refused targets and requests no site can satisfy reject before the run
+/// log starts or any site is reached.
 ///
 /// # Arguments
 ///
@@ -1036,6 +1099,8 @@ fn check_targets(
 /// * `targets` - The sites
 /// * `operation` - The request, its options and whether to apply it
 /// * `on_event` - The JS callback
+/// * `inputs` - What the call brings besides the plan (an install's
+///   packages)
 ///
 /// # Errors
 ///
@@ -1045,6 +1110,7 @@ async fn run_operation(
     targets: &Targets,
     operation: Operation,
     on_event: Option<ThreadsafeFunction<JsSiteEvent>>,
+    inputs: RunInputs,
 ) -> Result<Lifecycle, Rejection> {
     let selection = check_targets(&context.manager, targets)?;
     // The planner refuses such a request (no slug, an unknown project)
@@ -1058,12 +1124,13 @@ async fn run_operation(
     .map_err(sites)?;
     let kind = operation.request.kind();
     let run = Run::start(context.log_dir.as_deref(), kind.as_str(), on_event);
+    inputs.log.iter().for_each(|line| run.note(line));
     let outcome = plan_and_apply(context, targets, operation, &run.reporter()).await;
     let log = run.finish();
     Ok(match outcome? {
-        Planned::DryRun(plan) => Either::A(JsPlanReport::new(&plan, &selection, log)),
+        Planned::DryRun(plan) => Either::A(JsPlanReport::new(&plan, &selection, &inputs, log)),
         Planned::Applied(report, record) => {
-            Either::B(JsReport::new(&report, &record, &selection, log))
+            Either::B(JsReport::new(&report, &record, &selection, &inputs, log))
         }
     })
 }
@@ -1109,7 +1176,8 @@ enum Planned {
 /// # Errors
 ///
 /// The library's refusal of the request or targets, or of binding the plan
-/// (no package is bound: none of these methods installs).
+/// (no package is bound: an install's zips are part of its request, so only
+/// builds need binding, P8.7).
 async fn plan_and_apply(
     context: &Context,
     targets: &Targets,
@@ -1167,6 +1235,18 @@ impl Run {
             reporters.push(log);
         }
         Fanout::new(reporters)
+    }
+
+    /// Write a line of the call's own to the run log, if one is written
+    /// ([`LogFileReporter::note`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `line` - The text
+    fn note(&self, line: &str) {
+        if let Some(log) = &self.log.file {
+            log.note(line);
+        }
     }
 
     /// End the run: the log's outcome (the callback is released).

@@ -18,12 +18,13 @@ export const FAKES = join(dirname(fileURLToPath(import.meta.url)), '..', 'tests'
 
 /**
  * The real tools the "server" may run: the probe's, the site lock's script
- * (plan §6.13) and the ownership check and repairs (plan §6.8).
+ * (plan §6.13), the ownership check and repairs (plan §6.8) and staging
+ * (plan §6.6; no checksum tool, so uploads are checked by size, a warning).
  */
 export const TOOLS = [
   'sh', 'id', 'stat', 'readlink', 'printenv', 'env', 'test', 'df', 'grep', 'cat', 'sleep',
   'ls', 'mkdir', 'mv', 'rm', 'rmdir', 'mktemp', 'find', 'sed', 'head', 'date', 'touch',
-  'chgrp', 'chmod',
+  'chgrp', 'chmod', 'tee', 'wc', 'awk',
 ];
 
 /**

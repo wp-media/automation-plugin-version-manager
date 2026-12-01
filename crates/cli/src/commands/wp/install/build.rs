@@ -26,9 +26,9 @@ use apvm_core::{Apvm, BuildPackageRequest, BuiltPackages};
 use apvm_sites::ops::model::{OperationRequest, PackageSource, PlanOptions};
 use apvm_sites::ops::plan::{BatchPlan, Bound, Unbound};
 use apvm_sites::ops::report::Report;
+use apvm_sites::ops::words::log_quoted;
 use apvm_sites::{SiteReporter, Targets, printable};
 
-use super::log_quoted;
 use crate::commands::build::{
     SourceArgs, build_spinner, build_summary, spinner_event, verbose_event,
 };
