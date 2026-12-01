@@ -48,7 +48,7 @@ use crate::ops::model::{
     OperationKind, OperationRequest, PlanFacts, PlanOptions, PlanUser, PlanWarning, SiteInput,
     SitePlan,
 };
-use crate::ops::plan::{BatchPlan, Bound, PlannedSource, Unbound, plan};
+use crate::ops::plan::{BatchPlan, Bound, MULTISITE_MUTATIONS, PlannedSource, Unbound, plan_gated};
 use crate::ops::report::{ItemReport, Report, SiteError, SiteFailure, SiteReport, SiteWarning};
 use crate::ops::runner::{DEFAULT_JOBS, Retries, Runner, fan_out};
 use crate::ops::status::{Query, SiteStatusRun, StatusReport, check_query, run_status};
@@ -160,6 +160,8 @@ pub struct SiteManager {
     lock_wait: Duration,
     /// When reads are tried again.
     read_retries: Retries,
+    /// Whether plans may change a multisite ([`MULTISITE_MUTATIONS`]).
+    multisite_mutations: bool,
 }
 
 impl std::fmt::Debug for SiteManager {
@@ -192,6 +194,7 @@ impl SiteManager {
             jobs: options.jobs,
             lock_wait: options.lock_wait,
             read_retries: Retries::READS,
+            multisite_mutations: MULTISITE_MUTATIONS,
         }
     }
 
@@ -217,7 +220,16 @@ impl SiteManager {
             jobs,
             lock_wait: DEFAULT_LOCK_WAIT,
             read_retries: Retries::NONE,
+            multisite_mutations: MULTISITE_MUTATIONS,
         }
+    }
+
+    /// The same manager, its plans allowed to change a multisite (tests of
+    /// the multisite rules behind the gate P10.2 removes).
+    #[cfg(test)]
+    pub(crate) fn with_multisite_mutations(mut self) -> Self {
+        self.multisite_mutations = true;
+        self
     }
 
     /// The same manager, waiting up to `wait` for a busy lock (tests).
@@ -271,7 +283,8 @@ impl SiteManager {
     /// # Errors
     ///
     /// Bad targets ([`Inventory::resolve_targets`]) or a request no site
-    /// can satisfy ([`plan`]); both before any site is contacted.
+    /// can satisfy ([`plan`](crate::ops::plan::plan)); both before any site
+    /// is contacted.
     pub async fn plan(
         &self,
         request: OperationRequest,
@@ -282,7 +295,13 @@ impl SiteManager {
         let resolved = self.inventory.resolve_targets(targets)?;
         // The planner refuses such a request (no slug, an unknown project,
         // a bad source) whatever the sites hold: ask it with none first.
-        plan(request.clone(), options, &self.hints, &[])?;
+        plan_gated(
+            request.clone(),
+            options,
+            &self.hints,
+            &[],
+            self.multisite_mutations,
+        )?;
         let transports = self.transports_for(&resolved.sites);
         let runner = Runner::new(self.jobs).with_retries(self.read_retries);
         let runs = runner
@@ -566,7 +585,13 @@ impl SiteManager {
         let mut pass = 1;
         loop {
             let inputs: Vec<SiteInput> = open.iter().map(|site| site.input.clone()).collect();
-            let batch = plan(request.clone(), options, &self.hints, &inputs)?;
+            let batch = plan_gated(
+                request.clone(),
+                options,
+                &self.hints,
+                &inputs,
+                self.multisite_mutations,
+            )?;
             if batch.is_complete() {
                 return Ok(batch);
             }
@@ -709,6 +734,20 @@ fn step(reporter: &dyn SiteReporter, site: &ResolvedSite, what: &str) {
     });
 }
 
+/// Report that site `site` moved to `what` (by id).
+///
+/// # Arguments
+///
+/// * `reporter` - Receives the event
+/// * `site` - The site's id
+/// * `what` - What it does now
+fn step_of(reporter: &dyn SiteReporter, site: &str, what: &str) {
+    reporter.report(&SiteEvent::SiteStep {
+        site: site.to_string(),
+        step: what.into(),
+    });
+}
+
 /// A site that passed its preflight: its session, its reads, and the
 /// planner's input built from them.
 struct OpenSite<'t> {
@@ -745,8 +784,9 @@ impl<'t> OpenSite<'t> {
 
     /// Read what `planned` still needs into the input: `REGULAR_PLUGINS`
     /// first (it may resolve plugins the `Requires Plugins` reads name),
-    /// then each `Requires Plugins`; each read tried again on a connection
-    /// failure and reported ([`SiteCommands`]).
+    /// then each `Requires Plugins`, then the multisite snippets
+    /// (`PLUGIN_HEADERS`, `SUBSITE_ACTIVATIONS`); each read tried again on
+    /// a connection failure and reported ([`SiteCommands`]).
     ///
     /// # Arguments
     ///
@@ -786,6 +826,23 @@ impl<'t> OpenSite<'t> {
                 .await
                 .map_err(fail)?;
             self.input.requires.insert(slug.clone(), requires);
+        }
+        let session = &self.session;
+        if pending.headers && self.input.headers.is_none() {
+            step_of(reporter, &site, "reading plugin headers");
+            let headers = commands
+                .retrying(retries, || commands.plugin_headers(session))
+                .await
+                .map_err(|error| fail(SiteError::from(&error)))?;
+            self.input.headers = Some(headers);
+        }
+        if pending.subsites && self.input.subsites.is_none() {
+            step_of(reporter, &site, "reading the network's activations");
+            let subsites = commands
+                .retrying(retries, || commands.subsite_activations(session, None))
+                .await
+                .map_err(|error| fail(SiteError::from(&error)))?;
+            self.input.subsites = Some(subsites);
         }
         Ok(())
     }
