@@ -864,6 +864,62 @@ fn switches_beyond_a_site_are_network_switch_reasons() {
     assert!(site_reasons(plan.sites()).is_empty());
 }
 
+#[test]
+fn a_build_bound_network_only_adds_its_network_switch() {
+    // BackWPup free is active on its own on site 2 of the network; pro
+    // (pro-en) is installed from a build with `--activate`. Unbound, it is
+    // a site activation: no switch beyond the site. The bound package is
+    // network-only: its activation switches free off on site 2 too.
+    let mut input = site("net", &[("backwpup/backwpup.php", "inactive", "5.0")]);
+    input.facts.multisite = true;
+    let network = r#"{"current":1,"sites":[{"id":1,"url":"http://n.test/","active_hex":[]},{"id":2,"url":"http://n.test/two/","active_hex":["6261636b777075702f6261636b777075702e706870"]}]}"#;
+    input.subsites = Some(
+        parse::subsite_activations(&CommandOutput::new(0, network.as_bytes(), b""))
+            .expect("read")
+            .value,
+    );
+    let request = OperationRequest::Install {
+        sources: select_in(&known_hints(), "backwpup", &["pro-en"])
+            .expect("selection")
+            .sources,
+        policy: IfInstalled::Fail,
+        activate: Some(Activation::default()),
+        health_check: false,
+    };
+    let unbound = plan(request, PlanOptions::default(), &known_hints(), &[input]).expect("plan");
+    assert!(
+        unbound.is_complete(),
+        "{:?}",
+        unbound.sites()[0].pending_reads
+    );
+    let confirmed = ConfirmedReasons::of(&unbound);
+    assert_eq!(confirmed, ConfirmedReasons::default());
+    let dir = private_dir().expect("dir");
+    let path = dir.path().join("backwpup-pro.zip");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).expect("create zip"));
+    let main =
+        "<?php\n/**\n * Plugin Name: BackWPup Pro\n * Version: 5.1.0\n * Network: true\n */\n";
+    for (name, text) in [("backwpup.php", main), PRO_EN_MARKER] {
+        zip.start_file(format!("backwpup-pro/{name}"), SimpleFileOptions::default())
+            .expect("start file");
+        zip.write_all(text.as_bytes()).expect("write file");
+    }
+    zip.finish().expect("finish zip");
+    let package = PluginPackage::inspect(path, &known_hints()).expect("a package");
+    let bound = unbound.bind(vec![package]).expect("bound");
+    assert_eq!(
+        confirmed.added(&bound),
+        [BindConfirmation::NetworkSwitch {
+            site: "net".into(),
+            sibling: Slug::new("backwpup").expect("slug"),
+        }]
+    );
+    // The bind gate refuses it unless the request allows it.
+    let error = deploy_error(check_added(confirmed.added(&bound), false));
+    assert_eq!(error.code(), "confirmation_required");
+    assert!(check_added(confirmed.added(&bound), true).is_ok());
+}
+
 /// [`bind_gated`] of a real WP Rocket plan whose reasons are `before`
 /// while it is unbound and `after` once `bind` ran: by when it is asked,
 /// not by how often, so a gate reading both from the bound plan fails.

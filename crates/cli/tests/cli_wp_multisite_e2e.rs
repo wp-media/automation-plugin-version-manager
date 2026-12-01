@@ -11,7 +11,11 @@
 //!   BackWPup pro's slug while free's is network-active (hand-written
 //!   stand-ins under BackWPup's slugs) asks `network_switch` (refused
 //!   without a terminal), its note says free goes off network-wide on
-//!   every site, and `-y` applies it;
+//!   every site (or names `sub1` when it activated free on its own and
+//!   keeps it), and `-y` applies it;
+//! - `wp install --zip … --activate --network` over a plugin active on the
+//!   main site alone widens it network-wide, with `replace` and with
+//!   `reinstall`;
 //! - a reinstall from a network-only build (BackWPup free's latest stable
 //!   release, `Network: true`) of a plugin active on the main site alone
 //!   asks again once the build is bound: without a terminal it is refused
@@ -38,6 +42,8 @@ use std::process::{Output, Stdio};
 
 use common::{APVM, assert_exit, stderr, stdout};
 use harness::{Harness, Lab, json};
+use zip::ZipWriter;
+use zip::write::SimpleFileOptions;
 
 /// `multi`'s plugins directory.
 const PLUGINS: &str = "/var/www/multi/wp-content/plugins";
@@ -283,6 +289,98 @@ fn network_widening_and_a_network_wide_switch_on_a_multisite() {
     );
     assert!(plugins.contains("backwpup,inactive"), "{plugins}");
     assert!(plugins.contains("backwpup-pro,active"), "{plugins}");
+    // Free network-active again, and on its own on sub1: the network
+    // deactivation leaves sub1's activation, which the note names.
+    root(
+        &harness,
+        &format!(
+            "{WP} plugin deactivate backwpup-pro && {WP} --url={SUB1} plugin activate backwpup \
+             && {WP} plugin activate backwpup --network"
+        ),
+    );
+    let out = lab.run(&dry);
+    assert_exit(&out, 0);
+    let doc = json(&out);
+    let item = &doc["sites"][0]["items"][0];
+    let note = item["notes"][0]["message"].as_str().unwrap_or_default();
+    assert!(
+        note.starts_with(
+            "backwpup is switched off first, network-wide but not on site 2 of the network, \
+             which activated it on its own and keeps it"
+        ),
+        "{item}"
+    );
+}
+
+/// A zip of plugin `slug` at `version` in `dir`; its path.
+///
+/// # Arguments
+///
+/// * `dir` - Where the zip is written
+/// * `slug` - The folder and main file name
+/// * `version` - Its `Version` header
+fn plugin_zip(dir: &Path, slug: &str, version: &str) -> String {
+    let mut writer = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let main = format!("<?php\n/*\nPlugin Name: {slug}\nVersion: {version}\n*/\n");
+    writer
+        .start_file(format!("{slug}/{slug}.php"), SimpleFileOptions::default())
+        .expect("entry");
+    writer.write_all(main.as_bytes()).expect("content");
+    let path = dir.join(format!("{slug}.zip"));
+    std::fs::write(&path, writer.finish().expect("zip").into_inner()).expect("write");
+    path.display().to_string()
+}
+
+#[test]
+fn install_network_widens_a_site_activation_on_replace_and_reinstall() {
+    let Some(harness) = Harness::get() else {
+        return;
+    };
+    let _multi = multi_lock();
+    harness.reset(&["multi"]);
+    let _reset = Reset;
+    install(&harness, "apvm-ms-site", false);
+    let lab = multi_lab(&harness);
+    let dir = tempfile::tempdir().expect("zips");
+    let zip = plugin_zip(dir.path(), "apvm-ms-site", "1.0.1");
+    let sitewide = format!("{WP} site option get active_sitewide_plugins --format=json");
+    for policy in ["replace", "reinstall"] {
+        // Active on the main site alone.
+        root(
+            &harness,
+            &format!(
+                "{WP} plugin deactivate apvm-ms-site --network >/dev/null 2>&1; \
+                 {WP} plugin activate apvm-ms-site"
+            ),
+        );
+        assert!(
+            !root(&harness, &sitewide).contains("apvm-ms-site"),
+            "{policy}"
+        );
+        let args = [
+            "wp",
+            "install",
+            "-s",
+            "multi",
+            "--zip",
+            zip.as_str(),
+            "--if-installed",
+            policy,
+            "--activate",
+            "--network",
+            "-y",
+            "--json",
+        ];
+        let out = lab.run(&args);
+        assert_exit(&out, 0);
+        let doc = json(&out);
+        assert_eq!(doc["ok"], true, "{policy}: {doc}\n{}", stderr(&out));
+        let network = root(&harness, &sitewide);
+        assert!(
+            network.contains(r"apvm-ms-site\/apvm-ms-site.php"),
+            "{policy}: {network}"
+        );
+    }
 }
 
 /// The GitHub token a release download of the private BackWPup repository

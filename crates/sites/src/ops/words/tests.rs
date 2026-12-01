@@ -743,6 +743,7 @@ fn switches_beyond_this_site_name_where_they_reach() {
         network,
         here,
         sites: ids(sites),
+        kept: Vec::new(),
     };
     let switch = |reach| PlanNote::Switch {
         sibling: free.clone(),
@@ -785,6 +786,26 @@ fn switches_beyond_this_site_name_where_they_reach() {
                 .into()
         )
     );
+    // A network-wide switch that other sites outlive names them.
+    for (kept, place) in [
+        (
+            &[2][..],
+            ", network-wide but not on site 2 of the network, which activated it on its own and \
+             keeps it",
+        ),
+        (
+            &[2, 3][..],
+            ", network-wide but not on sites 2, 3 of the network, which activated it on their \
+             own and keep it",
+        ),
+    ] {
+        let reach = SiblingReach {
+            kept: ids(kept),
+            ..reach(true, true, &[])
+        };
+        let expected = format!("backwpup is switched off first{place}{tail}");
+        assert_eq!(note(&switch(reach), &pro), ("switch", expected));
+    }
     assert!(reach(false, true, &[]).is_here_only() && !reach(false, true, &[]).beyond_here());
     assert!(reach(true, false, &[]).beyond_here() && reach(false, false, &[2]).beyond_here());
     assert_eq!(

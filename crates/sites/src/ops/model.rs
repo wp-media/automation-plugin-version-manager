@@ -793,6 +793,11 @@ pub struct SiblingReach {
     /// Other sites of the network that activated it on their own and that
     /// the plugin's network activation reaches, by blog ID, ascending.
     pub sites: Vec<NonZeroU64>,
+    /// `switch` of a network-active sibling for a site activation: the
+    /// other sites that also activated it on their own, by blog ID,
+    /// ascending. A network deactivation leaves their own activation on,
+    /// so the sibling stays active there.
+    pub kept: Vec<NonZeroU64>,
 }
 
 impl SiblingReach {
@@ -807,6 +812,7 @@ impl SiblingReach {
             network: scope == ActivationScope::Network,
             here: scope == ActivationScope::Site,
             sites: Vec::new(),
+            kept: Vec::new(),
         }
     }
 

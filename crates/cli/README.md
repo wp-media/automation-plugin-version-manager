@@ -592,10 +592,13 @@ on each other site that activated it on its own (`deactivate on site 2
 (<url>)`, run with that site's `--url` and verified), and right before
 the removal reads the network again (a site that activated it since the
 plan: `state_drifted`, nothing removed); a network-only plugin is always
-activated with `--network`, and `activate --network` widens a site
+activated with `--network`, and `activate --network` (or `install
+--activate --network` under `replace` / `reinstall`) widens a site
 activation. A switch beyond this site (a network-active sibling, or a
 network activation's sibling on other sites, switched off there too)
-asks `network_switch`. Full reference:
+asks `network_switch`; a network activation reads its switched siblings
+again first (active since: `state_drifted`, nothing activated). Full
+reference:
 [`references/sites.md`](../../.claude/skills/apvm-cli/references/sites.md#apvm-wp-uninstall--reset--delete--remove-plugins).
 
 `install --zip` inspects each zip locally first (one top-level folder =

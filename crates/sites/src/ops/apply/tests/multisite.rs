@@ -684,6 +684,8 @@ async fn a_network_activation_switches_the_sibling_off_on_other_sites_first() {
             "deactivate@2 backwpup",
             "subsites@2",
             "list",
+            // The siblings re-read right before the network activation.
+            "subsites",
             "activate backwpup-pro",
             "list"
         ]
@@ -729,4 +731,221 @@ async fn a_network_activation_switches_the_sibling_off_on_other_sites_first() {
         (Outcome::Blocked, Some(Code::StateDrifted))
     );
     assert_eq!(fake.status("backwpup-pro"), "inactive");
+}
+
+/// Activate pro network-wide (planned with free on its own on site 2 and
+/// `rows` here), on a fake changed by `edit` after planning.
+///
+/// # Arguments
+///
+/// * `rows` - `(slug, status)` pairs, at planning and on the fake
+/// * `edit` - Changes after planning
+async fn activate_pro_network(
+    rows: &[(&str, &str)],
+    edit: impl FnOnce(&mut FakeState),
+) -> (SiteReport, FakeSite) {
+    let probe = probed_multisite().await;
+    let subsites = vec![(2, vec!["backwpup".to_string()])];
+    let plan = planned_multisite(
+        activate_on(&["backwpup-pro"], true),
+        rows,
+        &subsites,
+        &probe,
+    );
+    let fake = FakeSite::new(rows, Vec::new());
+    fake.with(|state| {
+        state.subsites = subsites;
+        edit(state);
+    });
+    let report = run_on(&fake, probe, &plan, &Events::default()).await;
+    (report, fake)
+}
+
+#[tokio::test]
+async fn a_sibling_activated_since_the_plan_stops_the_network_activation() {
+    let rows = [("backwpup", "inactive"), ("backwpup-pro", "inactive")];
+    // Site 3 activated free on its own after the plan.
+    let (report, fake) = activate_pro_network(&rows, |state| {
+        state.subsites.push((3, vec!["backwpup".into()]));
+    })
+    .await;
+    let pro = item(&report, "backwpup-pro");
+    assert_eq!(
+        (pro.outcome, pro.code),
+        (Outcome::Failed, Some(Code::StateDrifted))
+    );
+    assert_eq!(
+        pro.message.as_deref(),
+        Some(
+            "the site changed since the plan: site 3 of the network activated 'backwpup' on its \
+             own, so 'backwpup-pro' was not activated network-wide"
+        )
+    );
+    // Site 2's switch is done and said so; pro was never activated.
+    assert_eq!(pro.switched_off, [slug("backwpup")]);
+    assert!(!fake.ops().contains(&"activate backwpup-pro".to_string()));
+    assert_eq!(fake.status("backwpup-pro"), "inactive");
+    // Free activated on this site since the plan: the list shows it.
+    let (report, fake) = activate_pro_network(&rows, |state| {
+        state.plugins.retain(|(slug, _)| slug != "backwpup");
+        state.plugins.push(("backwpup".into(), "active".into()));
+    })
+    .await;
+    let pro = item(&report, "backwpup-pro");
+    assert_eq!(pro.code, Some(Code::StateDrifted));
+    assert_eq!(
+        pro.message.as_deref(),
+        Some(
+            "the site changed since the plan: this site shows 'backwpup' active, so \
+             'backwpup-pro' was not activated network-wide"
+        )
+    );
+    assert_eq!(fake.status("backwpup-pro"), "inactive");
+}
+
+#[tokio::test]
+async fn an_unreadable_network_before_a_switching_network_activation_activates_nothing() {
+    // Free network-active: its network switch runs, then the re-read fails.
+    let rows = [("backwpup", "active-network"), ("backwpup-pro", "inactive")];
+    let probe = probed_multisite().await;
+    let plan = planned_multisite(activate_on(&["backwpup-pro"], true), &rows, &[], &probe);
+    let fake = FakeSite::new(&rows, Vec::new());
+    fake.with(|state| state.subsite_reads_fail = 1);
+    let report = run_on(&fake, probe, &plan, &Events::default()).await;
+    let pro = item(&report, "backwpup-pro");
+    assert_eq!(
+        (pro.outcome, pro.code),
+        (Outcome::Failed, Some(Code::SshConnectionLost))
+    );
+    let message = pro.message.as_deref().unwrap_or_default();
+    assert!(
+        message.starts_with(
+            "the site could not be read before activating 'backwpup-pro' network-wide"
+        ) && message.ends_with("; nothing was activated"),
+        "{message}"
+    );
+    assert_eq!(fake.status("backwpup"), "inactive");
+    assert_eq!(fake.status("backwpup-pro"), "inactive");
+}
+
+#[tokio::test]
+async fn activations_without_switches_never_read_the_siblings() {
+    // Pro network-wide with free inactive everywhere: no switch, no read.
+    let rows = [("backwpup", "inactive"), ("backwpup-pro", "inactive")];
+    let probe = probed_multisite().await;
+    let plan = planned_multisite(activate_on(&["backwpup-pro"], true), &rows, &[], &probe);
+    let fake = FakeSite::new(&rows, Vec::new());
+    let report = run_on(&fake, probe, &plan, &Events::default()).await;
+    assert_eq!(result(&report, "backwpup-pro"), (Outcome::Done, None));
+    assert!(!fake.ops().iter().any(|op| op.starts_with("subsites")));
+}
+
+#[test]
+fn sibling_drift_names_where_a_switched_sibling_is_active_again() {
+    let read = |subsites: &[(u64, Vec<String>)], main: &[String]| {
+        let json = subsites_json(1, subsites, main);
+        parse::subsite_activations(&CommandOutput::new(0, json.as_bytes(), b""))
+            .unwrap()
+            .value
+    };
+    let pro = slug("backwpup-pro");
+    let free = || slug("backwpup");
+    let file = "backwpup/backwpup.php".to_string();
+    let inactive = vec![(free(), SiblingHere::Inactive(file.clone()))];
+    assert_eq!(sibling_drift(&read(&[], &[]), &pro, &inactive), None);
+    assert_eq!(
+        sibling_drift(
+            &read(&[(2, vec!["backwpup".into()])], &[]),
+            &pro,
+            &[(free(), SiblingHere::Absent)]
+        ),
+        None,
+        "not installed: active nowhere"
+    );
+    assert_eq!(
+        sibling_drift(
+            &read(
+                &[(2, vec!["backwpup".into()]), (4, vec!["backwpup".into()])],
+                &[]
+            ),
+            &pro,
+            &inactive
+        )
+        .as_deref(),
+        Some(
+            "the site changed since the plan: sites 2, 4 of the network activated 'backwpup' on \
+             their own, so 'backwpup-pro' was not activated network-wide"
+        )
+    );
+    // This site's own list counts too.
+    assert!(
+        sibling_drift(&read(&[], &["backwpup".into()]), &pro, &inactive)
+            .is_some_and(|m| m.contains("site 1 of the network"))
+    );
+    let network_active = vec![(free(), SiblingHere::Active(PluginStatus::ActiveNetwork))];
+    assert_eq!(
+        sibling_drift(&read(&[], &[]), &pro, &network_active).as_deref(),
+        Some(
+            "the site changed since the plan: this site shows 'backwpup' active-network, so \
+             'backwpup-pro' was not activated network-wide"
+        )
+    );
+}
+
+#[test]
+fn sibling_here_reads_the_list_and_never_guesses() {
+    let (pro, free) = (slug("backwpup-pro"), slug("backwpup"));
+    let installed = |status| Observed::Installed {
+        status,
+        version: None,
+        file: "backwpup/backwpup.php".into(),
+    };
+    assert_eq!(
+        sibling_here(&pro, &free, Observed::Absent),
+        Ok(SiblingHere::Absent)
+    );
+    assert_eq!(
+        sibling_here(&pro, &free, installed(PluginStatus::Inactive)),
+        Ok(SiblingHere::Inactive("backwpup/backwpup.php".into()))
+    );
+    for status in [PluginStatus::Active, PluginStatus::ActiveNetwork] {
+        assert_eq!(
+            sibling_here(&pro, &free, installed(status.clone())),
+            Ok(SiblingHere::Active(status))
+        );
+    }
+    let undetermined = Observed::Undetermined(crate::ops::model::Undetermined::Shadowed);
+    let Err((code, message)) = sibling_here(&pro, &free, undetermined) else {
+        panic!("never guessed");
+    };
+    assert_eq!(code, Code::Undetermined);
+    assert!(
+        message.starts_with("whether sibling 'backwpup' is active cannot be told"),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_subsite_switch_is_reported_as_switching_off() {
+    let subsite = SubsiteRef {
+        id: NonZeroU64::new(2).unwrap(),
+        url: "http://n.test/s2/".into(),
+    };
+    let on = |cause| Action::DeactivateSubsite {
+        slug: slug("backwpup"),
+        subsite: subsite.clone(),
+        cause,
+    };
+    assert_eq!(
+        describe(&on(Cause::Switch)),
+        "switching off 'backwpup' on site 2"
+    );
+    assert_eq!(
+        describe(&on(Cause::Requested)),
+        "deactivating 'backwpup' on site 2"
+    );
+    assert_eq!(
+        describe(&on(Cause::Reinstall)),
+        "deactivating 'backwpup' on site 2"
+    );
 }

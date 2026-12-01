@@ -511,7 +511,7 @@ impl Op {
     /// Whether the request asks for network activation (`--network`).
     fn network(&self) -> bool {
         match self {
-            Self::Install(install) => install.activate.is_some_and(|a| a.network),
+            Self::Install(install) => wants_network(install),
             Self::Lifecycle {
                 verb: Verb::Activate { activation, .. },
                 ..
@@ -1727,8 +1727,19 @@ fn install_outcome(
                 (Phase::Install, action, Verify::Installed(active)),
                 own(slug, OwnCheck::Full, true, Phase::Install),
             ];
-            if active.is_none() {
-                steps.extend(requested_activation(install, slug));
+            match active {
+                None => steps.extend(requested_activation(install, slug)),
+                // `--network` over a site activation widens it, as
+                // `activate --network` does (WP-CLI drops the site's entry).
+                Some(ActivationScope::Site) if wants_network(install) => {
+                    steps.extend(activate(
+                        slug,
+                        ActivationScope::Network,
+                        Cause::Requested,
+                        install.health_check,
+                    ));
+                }
+                Some(_) => {}
             }
             Outcome::Steps(steps)
         }
@@ -1738,7 +1749,9 @@ fn install_outcome(
 
 /// The steps of a reinstall: pass 1 if active, owner/group check,
 /// uninstall, fresh install, and an activation: restored when it was
-/// active (in the same scope, no switch), else as `--activate` asks.
+/// active (in the same scope, no switch), else as `--activate` asks. A
+/// site activation with `--network` is widened on request instead (its
+/// switches apply, as `activate --network`'s do).
 ///
 /// # Arguments
 ///
@@ -1764,10 +1777,25 @@ fn reinstall(
     ));
     steps.extend(fresh_install(slug, source));
     match active {
+        Some(ActivationScope::Site) if wants_network(install) => steps.extend(activate(
+            slug,
+            ActivationScope::Network,
+            Cause::Requested,
+            install.health_check,
+        )),
         Some(scope) => steps.extend(activate(slug, scope, Cause::Restore, install.health_check)),
         None => steps.extend(requested_activation(install, slug)),
     }
     steps
+}
+
+/// Whether the install asks for network activation (`--activate --network`).
+///
+/// # Arguments
+///
+/// * `install` - The install's options
+fn wants_network(install: &InstallOp) -> bool {
+    install.activate.is_some_and(|a| a.network)
 }
 
 /// A fresh install and its full ownership check.
@@ -2350,9 +2378,52 @@ fn network_siblings(batch: &Batch<'_>, input: &SiteInput, items: &mut [ItemDraft
             network,
         };
         own_sibling_activations(item, &family);
+        kept_sibling_activations(item, &family);
         sibling_subsite_switches(item, &family);
     }
     missing
+}
+
+/// Each switch of a network-active sibling: the other sites that also
+/// activated it on their own keep it (a network deactivation leaves their
+/// own `active_plugins` as it is), named in its note's
+/// [`SiblingReach::kept`]. A network activation then switches them off
+/// too ([`sibling_subsite_switches`] empties the list).
+///
+/// # Arguments
+///
+/// * `item` - The item (its notes change)
+/// * `family` - The network's facts
+fn kept_sibling_activations(item: &mut ItemDraft, family: &Family<'_>) {
+    let switched: Vec<Slug> = item
+        .steps
+        .iter()
+        .filter_map(|(_, action, _)| match action {
+            Action::Deactivate {
+                slug,
+                cause: Cause::Switch,
+                scope: ActivationScope::Network,
+                ..
+            } => Some(slug.clone()),
+            _ => None,
+        })
+        .collect();
+    for sibling in switched {
+        let Observation::Regular(row) = observe(family.input, &sibling) else {
+            continue;
+        };
+        let kept: Vec<NonZeroU64> = family
+            .network
+            .active_elsewhere(row.file())
+            .map(Subsite::id)
+            .collect();
+        if kept.is_empty() {
+            continue;
+        }
+        if let Some(reach) = reach_of(&mut item.item.notes, &sibling, true) {
+            reach.kept = kept;
+        }
+    }
 }
 
 /// Whether `item`'s activation needs the network read for its family's
@@ -2471,6 +2542,8 @@ fn sibling_subsite_switches(item: &mut ItemDraft, family: &Family<'_>) {
         }
         if let Some(reach) = reach_of(&mut item.item.notes, &sibling, switch) {
             reach.sites = elsewhere.iter().map(|site| site.id()).collect();
+            // Switched off there too: no site keeps it.
+            reach.kept.clear();
         }
     }
 }

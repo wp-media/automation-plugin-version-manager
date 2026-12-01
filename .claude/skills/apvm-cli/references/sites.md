@@ -980,12 +980,17 @@ each verified by re-reading `wp plugin list`. Each run writes
   (WP-CLI drops the site's own entry); an `active-network` one is a
   no-op, with or without the flag. Siblings on a network (the site list
   is read): switching off a **network-active** sibling switches it off
-  network-wide on every site (`switch off backwpup (network)`; if this
-  site also activated it on its own, `switch off backwpup` follows); a
+  network-wide (`switch off backwpup (network)`; if this site also
+  activated it on its own, `switch off backwpup` follows; other sites
+  that activated it on their own keep it, and the note names them:
+  `network-wide but not on site 2 of the network, which activated it on
+  its own and keeps it`); a
   **network activation** (`--network`, or network-only) also switches the
   sibling off on every other site that activated it on its own (`switch
   off backwpup on site 2 (<url>)`, `--url`, checked and verified like a
-  removal's subsite step; right before the activation). Both ask
+  removal's subsite step; right before the activation; the network is
+  read again first: a sibling active again here or on any site stops the
+  item, `state_drifted`, nothing activated). Both ask
   `network_switch` (below). `--keep-siblings` (and a restore) keeps them
   all: `backwpup stays active too, on site 2 of the network, where it was
   activated on its own: …`. A sibling site whose URL cannot be passed
@@ -1121,7 +1126,9 @@ uninstall routine runs even behind a guard like BackWPup's (WP-CLI's own
   stops the item (`state_drifted`: `site 2 of the network activated
   '<slug>' on its own, so nothing was removed`; a failed read stops it
   with the read's code), so no subsite keeps a plugin whose files or data
-  are gone. `reset --activate` notes the sites it does not re-activate
+  are gone. One lock keep's round trip remains between that read and the
+  command (a site activating it then is not seen): closing it needs a
+  remote-side guard. `reset --activate` notes the sites it does not re-activate
   (`subsite_activations_not_restored`). Known limits: a plugin
   network-active on another network of a multi-network install is not
   seen; each read queries every site of the network once (one query per
@@ -1297,7 +1304,11 @@ PLUGINS group): the zips', then the build's.
   re-activates it network-wide: warning `network_only_restore` and the
   confirmation reason `re-activates a plugin network-wide`; a network-only
   family member's activation switches the sibling off on the sites that
-  activated it (`network_switch`, as `activate`). A build's header is
+  activated it (`network_switch`, as `activate`). `--activate --network`
+  over a plugin active on this site alone widens it to the network under
+  `replace` (an activation added) and `reinstall` (activated network-wide
+  on request instead of restored on this site), with the sibling switches
+  of `activate --network`. A build's header is
   known only once built, so these reasons can appear after the first
   question: the changed plan is shown (`The plan changed once its
   packages were ready (…):`) and asked again.
