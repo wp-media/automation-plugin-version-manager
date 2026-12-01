@@ -16,8 +16,9 @@
 //!   from one staging directory;
 //! - the file an activation hook writes (`writes-content`) is owned like
 //!   the site's files;
-//! - a package that requires a newer PHP gets the plan warning, and
-//!   WordPress refuses it.
+//! - a package that requires a newer PHP is blocked (`requirements_unmet`)
+//!   before anything is staged or run: a fresh install installs nothing,
+//!   a reinstall or replace keeps the plugin and its data.
 //!
 //! Gated like `ownership_e2e.rs`: every test returns at once unless
 //! `APVM_E2E_SITES=1` and the harness address are set
@@ -459,9 +460,24 @@ async fn a_fresh_install_is_owned_like_the_plugins_dir_and_leaves_no_staging() {
             "{:?}",
             run.report.sites[0].warnings
         );
-        let staged = run.commands.iter().filter(|c| *c == "staging").count();
-        // Create, space, upload, verify, remove.
-        assert_eq!(staged, 5, "{:?}", run.commands);
+        let staged: Vec<&str> = run
+            .commands
+            .iter()
+            .map(String::as_str)
+            .filter(|c| c.starts_with("staging "))
+            .collect();
+        assert_eq!(
+            staged,
+            [
+                "staging create",
+                "staging space",
+                "staging upload",
+                "staging verify",
+                "staging remove"
+            ],
+            "{:?}",
+            run.commands
+        );
         assert_eq!(
             harness.plugin(id, "basic"),
             ("inactive".into(), "1.0.0".into())
@@ -561,7 +577,7 @@ async fn reinstall_wipes_the_data_and_restores_the_activation_skip_and_fail_chan
         let run = install(&harness, "single", zip("2.0.0"), policy, None).await;
         assert_eq!(run.result("basic"), want, "{policy:?}");
         assert!(
-            !run.commands.iter().any(|c| c == "staging"),
+            !run.commands.iter().any(|c| c.starts_with("staging ")),
             "{:?}",
             run.commands
         );
@@ -681,7 +697,11 @@ async fn two_family_members_install_side_by_side_from_one_staging_directory() {
     assert_eq!(dir_of(installs[0]), dir_of(installs[1]));
     assert!(installs[0].ends_with("/package-1.zip") && installs[1].ends_with("/package-2.zip"));
     // Create, two spaces, two uploads, two verifies, remove.
-    let staged = run.commands.iter().filter(|c| *c == "staging").count();
+    let staged = run
+        .commands
+        .iter()
+        .filter(|c| c.starts_with("staging "))
+        .count();
     assert_eq!(staged, 8, "{:?}", run.commands);
     assert_eq!(harness.staging_dirs(), "");
 }
@@ -724,7 +744,7 @@ async fn an_activation_hooks_side_effect_file_is_owned_like_the_site() {
 }
 
 #[tokio::test]
-async fn a_package_requiring_a_newer_php_is_warned_about_and_refused_by_wordpress() {
+async fn a_package_requiring_a_newer_php_is_blocked_and_a_reinstall_keeps_the_plugin_and_data() {
     let Some(harness) = Harness::get() else {
         return;
     };
@@ -732,26 +752,64 @@ async fn a_package_requiring_a_newer_php_is_warned_about_and_refused_by_wordpres
     let _restore = Restore { sites: &["single"] };
     harness.reset(&["single"]);
     let dir = tempfile::tempdir().unwrap();
-    let packages = vec![fixture_zip(
-        dir.path(),
-        "basic",
-        "1.0.0",
-        "\n * Requires PHP: 99.0",
-    )];
-    let run = install(&harness, "single", packages, IfInstalled::Fail, None).await;
-    let warned = run.warnings.iter().any(|w| {
-        matches!(w, PlanWarning::RequiresPhp { slug, required, .. }
-            if slug.as_str() == "basic" && required == "'99.0'")
-    });
-    assert!(warned, "{:?}", run.warnings);
-    // WordPress's own check refuses it: nothing installed, staging gone.
-    let (outcome, code) = run.result("basic");
+    let needy = |version| {
+        vec![fixture_zip(
+            dir.path(),
+            "basic",
+            version,
+            "\n * Requires PHP: 99.0",
+        )]
+    };
+    let blocked = |run: &Installed| {
+        let item = run.item("basic");
+        assert_eq!(
+            (item.outcome, item.code),
+            (Outcome::Blocked, Some(Code::RequirementsUnmet)),
+            "{:?}",
+            run.report
+        );
+        let message = item.message.as_deref().unwrap_or_default();
+        assert!(message.contains("PHP '99.0'"), "{message}");
+        // Nothing staged or sent: no plugin command, no staging call.
+        assert!(
+            !run.commands
+                .iter()
+                .any(|c| c.starts_with("staging ") || c.starts_with("wp plugin install")),
+            "{:?}",
+            run.commands
+        );
+        assert!(!run.report.files_changed());
+        // The requirement is the block's reason, not a plan warning.
+        assert!(run.warnings.is_empty(), "{:?}", run.warnings);
+    };
+    // Fresh: blocked at plan time (WordPress would refuse it).
+    let run = install(&harness, "single", needy("1.0.0"), IfInstalled::Fail, None).await;
+    blocked(&run);
+    assert_eq!(harness.plugin("single", "basic").0, "absent");
+    // Reinstall over an active plugin with data: blocked before its
+    // deactivation and uninstall routine, so plugin and data stay.
+    let ok = vec![fixture_zip(dir.path(), "basic", "1.0.0", "")];
+    let run = install(&harness, "single", ok, IfInstalled::Fail, activate(false)).await;
     assert_eq!(
-        (outcome, code),
-        (Outcome::Failed, Some(Code::WpCommandFailed)),
+        run.result("basic"),
+        (Outcome::Done, None),
         "{:?}",
         run.report
     );
-    assert_eq!(harness.plugin("single", "basic").0, "absent");
+    harness.wp(
+        "single",
+        "--skip-plugins option update apvm_fx_basic_activations 7",
+    );
+    for policy in [IfInstalled::Reinstall, IfInstalled::Replace] {
+        let run = install(&harness, "single", needy("2.0.0"), policy, None).await;
+        blocked(&run);
+        assert_eq!(
+            harness.plugin("single", "basic"),
+            ("active".into(), "1.0.0".into()),
+            "{policy:?}"
+        );
+        assert_eq!(harness.option("single", "apvm_fx_basic_activations"), "7");
+        assert_eq!(harness.option("single", "apvm_fx_basic_deactivations"), "-");
+    }
     assert_eq!(harness.staging_dirs(), "");
 }

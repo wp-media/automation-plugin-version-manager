@@ -500,6 +500,42 @@ pub enum BlockReason {
         /// Every plugin left without an activation order, in item order.
         members: Vec<Slug>,
     },
+    /// The package's `Requires PHP` / `Requires at least` is above the
+    /// site's (plan §6.7): WordPress refuses to install it, and a
+    /// reinstall would remove the plugin and its data first.
+    RequirementsUnmet(Vec<Requirement>),
+}
+
+/// A package requirement the site does not meet (WordPress's own checks,
+/// plan §6.7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Requirement {
+    /// `Requires PHP` is above the site's PHP.
+    Php {
+        /// The package's `Requires PHP`, quoted and escaped.
+        required: String,
+        /// The site's PHP, quoted and escaped.
+        site: String,
+    },
+    /// `Requires at least` is above the site's WordPress.
+    WordPress {
+        /// The package's `Requires at least`, quoted and escaped.
+        required: String,
+        /// The site's WordPress, quoted and escaped.
+        site: String,
+    },
+}
+
+impl std::fmt::Display for Requirement {
+    /// `PHP '9.0' (the site runs '8.4.26')`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (what, required, site) = match self {
+            Self::Php { required, site } => ("PHP", required, site),
+            Self::WordPress { required, site } => ("WordPress", required, site),
+        };
+        write!(f, "{what} {required} (the site runs {site})")
+    }
 }
 
 impl BlockReason {
@@ -516,6 +552,7 @@ impl BlockReason {
             Self::NetworkOnSingleSite => Code::InvalidInput,
             Self::WpUserMissing => Code::WpUserMissing,
             Self::DependencyCycle { .. } => Code::DependencyCycle,
+            Self::RequirementsUnmet(_) => Code::RequirementsUnmet,
         }
     }
 }
@@ -547,6 +584,14 @@ impl std::fmt::Display for BlockReason {
                     f,
                     "no activation order: dependency cycle among {}",
                     join(members)
+                )
+            }
+            Self::RequirementsUnmet(requirements) => {
+                let each: Vec<String> = requirements.iter().map(ToString::to_string).collect();
+                write!(
+                    f,
+                    "the package requires {}, so WordPress would refuse it",
+                    each.join(" and ")
                 )
             }
         }
@@ -658,24 +703,6 @@ pub enum PlanWarning {
     ExcludedNotSelected {
         /// The slug.
         slug: Slug,
-    },
-    /// A package requires a newer PHP than the site's.
-    RequiresPhp {
-        /// The plugin.
-        slug: Slug,
-        /// Its `Requires PHP`, quoted and escaped.
-        required: String,
-        /// The site's PHP, quoted and escaped.
-        site: String,
-    },
-    /// A package requires a newer WordPress than the site's.
-    RequiresWordPress {
-        /// The plugin.
-        slug: Slug,
-        /// Its `Requires at least`, quoted and escaped.
-        required: String,
-        /// The site's WordPress, quoted and escaped.
-        site: String,
     },
     /// A plugin the plan activates requires one that is neither active nor
     /// activated in this batch (WordPress may refuse the activation).

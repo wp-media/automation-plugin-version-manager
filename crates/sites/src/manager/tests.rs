@@ -1027,6 +1027,57 @@ fn command_labels(events: &[SiteEvent]) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn disallow_file_mods_set_after_planning_blocks_the_install_at_apply() {
+    use crate::wp::probe::tests::happy_disallowing_file_mods;
+    for allow_file_mods in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let package = crate::ops::install::tests::package(dir.path(), "akismet", "2.0");
+        let request = OperationRequest::Install {
+            sources: vec![crate::ops::model::PackageSource::zip(package)],
+            policy: crate::ops::model::IfInstalled::Fail,
+            activate: None,
+            health_check: true,
+        };
+        // Planned on a site without the constant: the install acts.
+        let one = Arc::new(FakeSite::new(&[], probes(1)));
+        let sites = manager(&[("one", &one)]);
+        let options = PlanOptions { allow_file_mods };
+        let batch = sites
+            .plan(request, options, &all(), &NullReporter)
+            .await
+            .unwrap();
+        assert!(batch.mutates());
+        assert_eq!(batch.options(), options);
+        // The apply's fresh probe finds it.
+        one.with(|state| {
+            state
+                .probes
+                .extend(happy_disallowing_file_mods(&Host::deploy()));
+        });
+        let report = sites
+            .apply(batch.bind(Vec::new()).unwrap(), &NullReporter)
+            .await;
+        let site = &report.sites[0];
+        let staged = one.ops().iter().any(|op| op.starts_with("stage "));
+        if allow_file_mods {
+            assert_eq!(result(site, "akismet"), (Outcome::Done, None));
+            assert!(staged);
+            continue;
+        }
+        assert_eq!(
+            result(site, "akismet"),
+            (Outcome::Blocked, Some(Code::FileModsDisallowed)),
+            "{report:?}"
+        );
+        // Nothing staged, read or installed at apply (the one `list` is the
+        // plan's); the lock was taken and released.
+        assert_eq!(one.ops(), ["list"]);
+        assert_eq!(lock_ops(&one), ["take", "release"]);
+        assert!(!report.files_changed());
+    }
+}
+
+#[tokio::test]
 async fn an_install_is_planned_then_staged_run_and_cleaned_up_under_the_lock() {
     let (report, events, one) = install_one(|_| {}).await;
     assert!(report.ok(), "{report:?}");
@@ -1041,15 +1092,15 @@ async fn an_install_is_planned_then_staged_run_and_cleaned_up_under_the_lock() {
         command_labels(&events),
         [
             "site lock",
-            "staging",
-            "staging",
-            "staging",
-            "staging",
+            "staging create",
+            "staging space",
+            "staging upload",
+            "staging verify",
             "wp plugin list",
             install.as_str(),
             "wp plugin list",
             "find (ownership check of 'akismet')",
-            "staging",
+            "staging remove",
             "site lock"
         ]
     );
@@ -1110,7 +1161,7 @@ async fn every_failed_install_cleans_up_its_staging_then_releases_the_lock() {
         assert_eq!(removed, created, "case {index}: {:?}", one.ops());
         assert_eq!(labels.last().map(String::as_str), Some("site lock"));
         if created {
-            assert_eq!(labels[labels.len() - 2], "staging", "case {index}");
+            assert_eq!(labels[labels.len() - 2], "staging remove", "case {index}");
         }
         assert!(
             site.warnings.is_empty(),

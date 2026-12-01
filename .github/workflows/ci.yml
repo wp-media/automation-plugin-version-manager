@@ -288,7 +288,8 @@ jobs:
       # an active plugin active, reinstall wipes its data, skip/fail change
       # nothing; sibling switch and --keep-siblings; two members from one
       # staging dir; an activation's side-effect file owned correctly; a
-      # newer Requires PHP warned and refused. Tests reset what they touch.
+      # newer Requires PHP blocked before anything runs (plugin and data
+      # kept on reinstall). Tests reset what they touch.
       - name: Install E2E
         run: |
           harness_env=$(tests/e2e/sites/harness.sh env)

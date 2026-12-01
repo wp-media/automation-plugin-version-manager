@@ -11,28 +11,32 @@
 //! no install step ──────────────────────────────► steps (no staging)
 //! staging unusable (StagingSite) / lock lost / create fails
 //!     ──► every package unstaged ──► steps (their items blocked)
-//! created ──► upload each package (lock kept before each; a failure
-//!     unstages that package, a transport failure the rest too)
+//! created ──► upload each package (space, send, verify; the lock kept
+//!     before each call; a failure of the package, its zip or its staging
+//!     unstages it, a transport failure or a lost lock the rest too)
 //!     ──► steps ──► in flight? leave (24 h sweep) : remove
 //! ```
+//!
+//! Each kind of staging call is reported under its own label
+//! ([`CREATE`], [`SPACE`], [`UPLOAD`], [`VERIFY`], [`REMOVE`]).
 //!
 //! Every path after a successful create reaches [`Staging::remove`] or
 //! [`Staging::leave`]; only a panic drops it (the sweep removes it).
 //! Pure decisions: [`sources_to_stage`], [`install_timeout`],
-//! [`Uploads::unstaged_of`].
+//! [`Uploads::unstaged_of`], [`stops_the_rest`].
 
 use std::collections::BTreeMap;
 use std::time::Duration;
 
 use crate::error::{Code, Error};
 use crate::ops::apply::{Executed, Heartbeat, lock_lost};
+use crate::ops::events::Recorder;
 use crate::ops::model::{Action, SitePlan};
 use crate::ops::plan::PlannedSource;
 use crate::ops::report::SiteError;
 use crate::ops::staging::{StagedPackage, Staging, StagingSite, StagingWarning};
 use crate::package::PluginPackage;
 use crate::progress::{SiteEvent, SiteReporter};
-use crate::remote::Transport;
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -40,8 +44,16 @@ pub(crate) mod tests;
 /// The shortest time an install may run (plan §6.1 item 7).
 pub(crate) const INSTALL_TIMEOUT: Duration = Duration::from_secs(900);
 
-/// The label staging calls are reported under.
-pub(crate) const STAGING: &str = "staging";
+/// The label of the staging directory's creation (with the sweep).
+pub(crate) const CREATE: &str = "staging create";
+/// The label of a package's free-space check.
+pub(crate) const SPACE: &str = "staging space";
+/// The label of a package's upload.
+pub(crate) const UPLOAD: &str = "staging upload";
+/// The label of an uploaded package's size and checksum check.
+pub(crate) const VERIFY: &str = "staging verify";
+/// The label of the staging directory's removal.
+pub(crate) const REMOVE: &str = "staging remove";
 
 /// How long an install may run: the site's command timeout when it is
 /// longer than [`INSTALL_TIMEOUT`], else that (plan P1.3's open question,
@@ -55,14 +67,17 @@ pub(crate) fn install_timeout(command: Duration) -> Duration {
     command.max(INSTALL_TIMEOUT)
 }
 
-/// The sources a site's plan installs, each once, in step order.
+/// The sources a site's plan installs for the items still acting, each
+/// once, in step order.
 ///
 /// # Arguments
 ///
 /// * `plan` - The site's plan (only acting items have steps)
-pub(crate) fn sources_to_stage(plan: &SitePlan) -> Vec<usize> {
+/// * `acting` - Whether an item (by index) may still run (one blocked
+///   before staging, such as by `DISALLOW_FILE_MODS`, stages nothing)
+pub(crate) fn sources_to_stage(plan: &SitePlan, acting: impl Fn(usize) -> bool) -> Vec<usize> {
     let mut sources = Vec::new();
-    for step in &plan.steps {
+    for step in plan.steps.iter().filter(|step| acting(step.item)) {
         if let Action::Install { source, .. } = step.action
             && !sources.contains(&source)
         {
@@ -145,10 +160,36 @@ impl Uploads {
     }
 }
 
+/// Whether `error`, from staging one package, means no further package
+/// can be staged: a transport failure (the server is likely unreachable).
+/// A failure of the package itself (its local zip unreadable,
+/// [`Error::UploadSource`]; a value refused, [`Error::InvalidInput`]) or of
+/// its staging (space, checksum, the upload command: [`Error::Staging`])
+/// stops only that package.
+///
+/// # Arguments
+///
+/// * `error` - Why the package was not staged
+pub(crate) fn stops_the_rest(error: &Error) -> bool {
+    !matches!(
+        error,
+        Error::Staging(_) | Error::UploadSource { .. } | Error::InvalidInput { .. }
+    )
+}
+
+/// Why one package's staging stopped.
+enum Halt {
+    /// The package was not staged: [`stops_the_rest`] says whether the
+    /// others may still be.
+    Failed(Error),
+    /// The lock is no longer this run's: nothing more is staged.
+    LockLost(Unstaged),
+}
+
 /// What staging one site run needs.
 pub(crate) struct Stage<'a> {
-    /// The site's server, each call reported as [`STAGING`].
-    pub(crate) transport: &'a dyn Transport,
+    /// The site's server, each call reported under its kind's label.
+    pub(crate) recorder: &'a Recorder<'a>,
     /// The site's staging settings, or why it has none.
     pub(crate) site: Result<StagingSite, SiteError>,
     /// The batch's sources.
@@ -188,7 +229,8 @@ impl<'a> Stage<'a> {
             return (None, uploads);
         }
         self.progress(format!("staging {} package(s)", self.wanted.len()));
-        let mut staging = match Staging::create(self.transport, site).await {
+        self.recorder.relabel(CREATE);
+        let mut staging = match Staging::create(self.recorder, site).await {
             Ok(staging) => staging,
             Err(error) => {
                 uploads.unstage_rest(&self.wanted, &Unstaged::of(&SiteError::from(&error)));
@@ -215,9 +257,7 @@ impl<'a> Stage<'a> {
     /// # Errors
     ///
     /// Why no further package can be staged: the lock is lost, or the
-    /// transport failed (the server is likely unreachable; a staging
-    /// failure of one package, such as its space or checksum, stops only
-    /// that package).
+    /// transport failed ([`stops_the_rest`]).
     async fn upload(
         &self,
         staging: &mut Staging<'_>,
@@ -229,20 +269,46 @@ impl<'a> Stage<'a> {
             uploads.unstaged.insert(source, Unstaged::of(&error));
             return Ok(());
         };
-        self.keep().await?;
         self.progress(format!("uploading {}", describe(package)));
-        match staging.upload(package).await {
+        match self.put(staging, package).await {
             Ok(staged) => {
                 uploads.staged.insert(source, staged);
                 Ok(())
             }
-            Err(error @ Error::Staging(_)) => {
+            Err(Halt::LockLost(why)) => Err(why),
+            Err(Halt::Failed(error)) => {
                 let why = Unstaged::of(&SiteError::from(&error));
+                if stops_the_rest(&error) {
+                    return Err(why);
+                }
                 uploads.unstaged.insert(source, why);
                 Ok(())
             }
-            Err(error) => Err(Unstaged::of(&SiteError::from(&error))),
         }
+    }
+
+    /// Check the space for `package`, send it and verify it, keeping the
+    /// lock before each of the three calls (each may take a call's time:
+    /// the upload up to its own timeout).
+    ///
+    /// # Arguments
+    ///
+    /// * `staging` - The site's staging directory
+    /// * `package` - The package
+    async fn put(
+        &self,
+        staging: &mut Staging<'_>,
+        package: &PluginPackage,
+    ) -> std::result::Result<StagedPackage, Halt> {
+        self.keep().await.map_err(Halt::LockLost)?;
+        self.recorder.relabel(SPACE);
+        let zip = staging.prepare(package).await.map_err(Halt::Failed)?;
+        self.keep().await.map_err(Halt::LockLost)?;
+        self.recorder.relabel(UPLOAD);
+        staging.send(package, &zip).await.map_err(Halt::Failed)?;
+        self.keep().await.map_err(Halt::LockLost)?;
+        self.recorder.relabel(VERIFY);
+        staging.verify(package, zip).await.map_err(Halt::Failed)
     }
 
     /// Keep the site lock, if there is one.
@@ -313,12 +379,16 @@ where
     F: FnOnce(Uploads) -> Fut,
     Fut: Future<Output = Executed>,
 {
+    let recorder = stage.recorder;
     let (staging, uploads) = stage.open().await;
     let executed = body(uploads).await;
     let warnings = match (staging, &executed.in_flight) {
         (None, _) => Vec::new(),
         (Some(staging), Some(command)) => staging.leave(command.clone()),
-        (Some(staging), None) => staging.remove().await,
+        (Some(staging), None) => {
+            recorder.relabel(REMOVE);
+            staging.remove().await
+        }
     };
     (executed, warnings)
 }

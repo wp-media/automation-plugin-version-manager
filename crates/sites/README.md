@@ -593,8 +593,11 @@ action and one `Verify` predicate each, with `guards`), notes and warnings.
   activations in `Requires Plugins` order (a cycle is `dependency_cycle`).
 - **Typestate:** only `BatchPlan<Bound>` (from `bind(built packages)`,
   matched by slug and variant) can be applied (a `compile_fail` doctest).
-- **Requirements:** `Requires PHP` / `Requires at least` warnings use an
-  exact port of PHP 8.4's `version_compare` and WordPress's checks.
+- **Requirements:** a package whose `Requires PHP` / `Requires at least`
+  is above the site's blocks its item (`requirements_unmet`, every
+  `--if-installed` policy: WordPress refuses it, and a reinstall would
+  remove the plugin and its data first); builds are checked at bind. The
+  check is an exact port of PHP 8.4's `version_compare` and WordPress's.
 - **`--no-load`:** skips by WP-CLI's plugin name; when other plugins share
   it (`hello.php` and `hello/x.php`), the plan warns
   (`PlanWarning::NoLoadSkipsOthers`): they are not loaded either.
@@ -765,11 +768,10 @@ before the first step (`SessionOptions::with_lock_wait`, default 60 s).
   (`Error::Killed`).
 - plan items' block codes (`BlockReason::code`): `not_installed`,
   `already_installed`, `unmanaged_plugin`, `undetermined`,
-  `variant_conflict`, `file_mods_disallowed`, `multisite_unsupported`,
-  `dependency_cycle`, `wp_user_missing`, and `invalid_input` (`--network`
-  on a single site; `BlockReason::Unavailable`: an install, which this
-  build cannot run yet — `SiteManager::plan` blocks it, so a dry run shows
-  it).
+  `variant_conflict`, `file_mods_disallowed` (also at apply, when the
+  fresh probe finds the constant), `multisite_unsupported`,
+  `dependency_cycle`, `requirements_unmet`, `wp_user_missing`, and
+  `invalid_input` (`--network` on a single site).
 - `ownership_unfixable`: a plugin's ownership still mismatches after the
   repairs apvm may run (§ Ownership).
 - `insufficient_space`, `upload_corrupted`, `staging_failed`: staging's

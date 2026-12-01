@@ -146,6 +146,11 @@ pub enum ItemWarning {
         /// The first ones (at most 20), escaped.
         entries: Vec<String>,
     },
+    /// A replace (`--if-installed replace`) ran without complaint, but the
+    /// site already had the package's main file and version before it, so
+    /// re-reading the site cannot tell whether it replaced anything (plan
+    /// §9).
+    ReplaceUnconfirmed,
 }
 
 impl std::fmt::Display for ItemWarning {
@@ -192,6 +197,10 @@ impl std::fmt::Display for ItemWarning {
                 f,
                 "{count} entries are writable by others (o+w): {}",
                 entries.join(", ")
+            ),
+            Self::ReplaceUnconfirmed => f.write_str(
+                "the installed file and version are unchanged, so the replacement cannot be \
+                 confirmed",
             ),
         }
     }

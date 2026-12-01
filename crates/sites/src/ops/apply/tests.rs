@@ -14,7 +14,7 @@ use crate::ops::model::{
 };
 use crate::ops::ownership::Rung;
 use crate::ops::plan::{BatchPlan, Bound, plan};
-use crate::progress::ClosureReporter;
+use crate::progress::{ClosureReporter, NullReporter};
 use crate::remote::fake::{FakeStep, FakeTransport, Reply};
 use crate::remote::{BoxFuture, Delivery, Execution, Exit, Request, Transport};
 use crate::wp::parse::{Notices, OutputDefect};
@@ -251,6 +251,9 @@ pub(crate) struct FakeStaging {
     pub(crate) corrupt: Vec<u32>,
     /// The connection is lost during the upload of this package (1-based).
     pub(crate) upload_lost: Option<u32>,
+    /// The local zip of this upload (1-based) cannot be read
+    /// ([`Error::UploadSource`]).
+    pub(crate) unreadable: Option<u32>,
     /// The removal fails (exit 1).
     pub(crate) remove_fails: bool,
     /// An install shows this version instead of the package's.
@@ -659,16 +662,16 @@ fn staging_answer(state: &mut FakeState, script: &str) -> Option<Reply> {
 }
 
 /// Record an upload into `state`'s staging directory from the local zip
-/// at `local`; the reply.
+/// at `local`; the reply, or the error of a local zip that cannot be read.
 ///
 /// # Arguments
 ///
 /// * `state` - The site
 /// * `upload` - The upload script's text
 /// * `local` - The local zip
-fn upload(state: &mut FakeState, upload: &str, local: &std::path::Path) -> Reply {
+fn upload(state: &mut FakeState, upload: &str, local: &std::path::Path) -> crate::Result<Reply> {
     let Some(remote) = word_after(upload, "tee -- '") else {
-        return Reply::status(1, "", "tee: no path\n");
+        return Ok(Reply::status(1, "", "tee: no path\n"));
     };
     let number: u32 = remote
         .trim_end_matches(".zip")
@@ -677,8 +680,14 @@ fn upload(state: &mut FakeState, upload: &str, local: &std::path::Path) -> Reply
         .and_then(|n| n.parse().ok())
         .unwrap_or(0);
     state.ops.push(format!("stage upload {number}"));
+    if state.staging.unreadable == Some(number) {
+        return Err(crate::Error::UploadSource {
+            path: local.to_path_buf(),
+            source: std::io::Error::other("permission denied"),
+        });
+    }
     if state.staging.upload_lost == Some(number) {
-        return Reply::status(255, "", LOST);
+        return Ok(Reply::status(255, "", LOST));
     }
     let package = crate::package::PluginPackage::inspect(local, &PluginHints::default()).unwrap();
     let sha = if state.staging.corrupt.contains(&number) {
@@ -689,7 +698,7 @@ fn upload(state: &mut FakeState, upload: &str, local: &std::path::Path) -> Reply
     let version = package.headers().version.clone();
     let entry = (package.size(), sha, package.slug().to_string(), version);
     state.staging.zips.insert(remote, entry);
-    Reply::ok("")
+    Ok(Reply::ok(""))
 }
 
 /// Run `wp plugin install <path> [--force]` on `state`: the package's
@@ -785,7 +794,7 @@ impl Transport for FakeSite {
                     script,
                     payload: crate::remote::Payload::File(local),
                 } => {
-                    let reply = upload(&mut self.state.lock().unwrap(), script.script(), local);
+                    let reply = upload(&mut self.state.lock().unwrap(), script.script(), local)?;
                     return FakeTransport::new([reply]).execute(request).await;
                 }
                 other => panic!("not a stdin script or a file upload: {other:?}"),
@@ -2539,6 +2548,125 @@ async fn files_changed_is_set_by_file_changing_commands_only() {
     assert!(report.files_changed);
     let (report, ..) = apply_with(deactivate(&["akismet"]), &[("akismet", "active")], |_| {}).await;
     assert!(!report.files_changed);
+}
+
+#[test]
+fn file_changing_items_are_blocked_only_when_the_constant_is_set_and_not_allowed() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let probe = rt.block_on(probed(None));
+    // `akismet` is uninstalled (deactivate, uninstall), `basic` too; an
+    // activation changes no files.
+    let rows = [("akismet", "active"), ("basic", "inactive")];
+    let plan = planned(uninstall(&["akismet", "basic"]), &rows, &probe);
+    let site = &plan.sites()[0];
+    assert_eq!(file_mods_blocked(site, true, false), [0, 1]);
+    assert_eq!(file_mods_blocked(site, true, true), Vec::<usize>::new());
+    assert_eq!(file_mods_blocked(site, false, false), Vec::<usize>::new());
+    let plan = planned(activate(&["basic"]), &rows, &probe);
+    assert_eq!(
+        file_mods_blocked(&plan.sites()[0], true, false),
+        Vec::<usize>::new()
+    );
+}
+
+#[tokio::test]
+async fn disallow_file_mods_set_since_the_plan_blocks_file_changes_before_anything_runs() {
+    let probe = probed(None).await;
+    let mut now = probe.clone();
+    now.facts.disallow_file_mods = true;
+    let reset = OperationRequest::Reset {
+        plugins: named(&["akismet"]),
+        reactivate: false,
+        keep_siblings: false,
+    };
+    let delete = OperationRequest::Delete {
+        plugins: named(&["akismet"]),
+    };
+    // Planned without the constant: the plan acts; the fresh probe has it.
+    for (name, request) in [
+        ("uninstall", uninstall(&["akismet"])),
+        ("reset", reset),
+        ("delete", delete),
+    ] {
+        let rows = [("akismet", "active")];
+        let plan = planned(request, &rows, &probe);
+        assert!(!plan.sites()[0].steps.is_empty(), "{name}");
+        for allowed in [false, true] {
+            let fake = FakeSite::new(&rows, Vec::new());
+            let session = Session::new(&fake, now.clone(), Duration::from_secs(60));
+            let report = Executor::new(
+                &session,
+                &plan.sites()[0],
+                plan.sources(),
+                &NullReporter,
+                Retries::NONE,
+            )
+            .with_file_mods(allowed)
+            .run()
+            .await;
+            if allowed {
+                assert_eq!(result(&report, "akismet"), (Outcome::Done, None), "{name}");
+                continue;
+            }
+            assert_eq!(
+                result(&report, "akismet"),
+                (Outcome::Blocked, Some(Code::FileModsDisallowed)),
+                "{name}"
+            );
+            let message = item(&report, "akismet").message.clone().unwrap_or_default();
+            assert!(message.contains("DISALLOW_FILE_MODS"), "{message}");
+            // Not even its deactivation ran; nothing was read or sent.
+            assert!(fake.ops().is_empty(), "{name}: {:?}", fake.ops());
+            assert_eq!(fake.status("akismet"), "active");
+            assert!(!report.files_changed);
+        }
+    }
+    // Deactivating changes no files: it still runs.
+    let rows = [("akismet", "active")];
+    let plan = planned(deactivate(&["akismet"]), &rows, &probe);
+    let fake = FakeSite::new(&rows, Vec::new());
+    let report = run_on(&fake, now, &plan, &Events::default()).await;
+    assert_eq!(result(&report, "akismet"), (Outcome::Done, None));
+}
+
+#[test]
+fn only_a_replace_that_found_its_package_is_unconfirmed() {
+    let package = Expect::Package {
+        scope: Some(ActivationScope::Site),
+        file: "a/a.php".into(),
+        version: Some("2.0".into()),
+    };
+    let found = |version: &str| Observed::Installed {
+        status: PluginStatus::Active,
+        version: Some(version.into()),
+        file: "a/a.php".into(),
+    };
+    let install = |mode| Action::Install {
+        slug: slug("a"),
+        source: 0,
+        mode,
+    };
+    let replace = install(InstallMode::Replace);
+    assert_eq!(
+        unconfirmed_replace(&replace, &found("2.0"), &package),
+        Some(ItemWarning::ReplaceUnconfirmed)
+    );
+    assert_eq!(unconfirmed_replace(&replace, &found("1.0"), &package), None);
+    // Found inactive, expected active: the state differs.
+    let inactive = Observed::Installed {
+        status: PluginStatus::Inactive,
+        version: Some("2.0".into()),
+        file: "a/a.php".into(),
+    };
+    assert_eq!(unconfirmed_replace(&replace, &inactive, &package), None);
+    assert_eq!(
+        unconfirmed_replace(&install(InstallMode::Fresh), &found("2.0"), &package),
+        None
+    );
+    let reset = Action::Reset { slug: slug("a") };
+    assert_eq!(unconfirmed_replace(&reset, &found("2.0"), &package), None);
 }
 
 #[tokio::test]
