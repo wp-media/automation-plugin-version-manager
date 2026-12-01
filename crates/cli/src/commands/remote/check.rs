@@ -4,8 +4,8 @@
 //! renderers (and the unit tests' fake remotes) work on plain values; the
 //! field names are the `--json` keys.
 
-use apvm_sites::remote::{Account, Creation, HostKeyNotices, Identity};
-use apvm_sites::wp::probe::{HostFacts, ResolvedWpUser, UpgradeDir};
+use apvm_sites::remote::{Account, HostKeyNotices};
+use apvm_sites::wp::probe::{HostFacts, ResolvedWpUser};
 use apvm_sites::wp::{ProbeWarning, SiteProbe};
 use serde::Serialize;
 
@@ -265,10 +265,10 @@ impl SiteSummary {
                 read_by_root: probe.plugins_dir.read_by_root,
             },
             identity: IdentitySummary {
-                switch: switch_name(&probe.identity.identity),
-                runs_as: identity_text(&probe.identity.identity),
+                switch: probe.identity.identity.as_str(),
+                runs_as: probe.identity.identity.to_string(),
                 uid: probe.identity.uid,
-                creation: creation_name(probe.identity.creation),
+                creation: probe.identity.creation.as_str(),
                 owner: Named::of(&probe.identity.reference.owner),
                 group: Named::of(&probe.identity.reference.group),
             },
@@ -286,7 +286,7 @@ impl SiteSummary {
             },
             capabilities: CapabilitySummary {
                 plugins_dir_writable: probe.capabilities.plugins_dir_writable,
-                upgrade_dir: upgrade_dir_name(probe.capabilities.upgrade_dir),
+                upgrade_dir: probe.capabilities.upgrade_dir.as_str(),
                 tmp_free_kib: probe.capabilities.tmp_free_kib,
                 content_free_kib: probe.capabilities.content_free_kib,
             },
@@ -310,73 +310,6 @@ pub fn warning(warning: &ProbeWarning) -> WarningSummary {
     }
 }
 
-/// How the identity switches users: `login`, `sudo` or `runuser`.
-///
-/// # Arguments
-///
-/// * `identity` - The identity
-pub fn switch_name(identity: &Identity) -> &'static str {
-    match identity {
-        Identity::Sudo { .. } => "sudo",
-        Identity::Runuser { .. } => "runuser",
-        // The login user, and any identity a later library adds that
-        // switches nothing apvm knows of.
-        _ => "login",
-    }
-}
-
-/// The identity as shown: `the login user`, or its prefix without the
-/// flags that never change (`sudo -u www-data -g www-data`).
-///
-/// # Arguments
-///
-/// * `identity` - The identity
-pub fn identity_text(identity: &Identity) -> String {
-    match identity {
-        Identity::Sudo { user, group } => match group {
-            Some(group) => format!("sudo -u {} -g {}", user.as_str(), group.as_str()),
-            None => format!("sudo -u {}", user.as_str()),
-        },
-        Identity::Runuser { user, group } => {
-            format!("runuser -u {} -g {}", user.as_str(), group.as_str())
-        }
-        _ => "the login user".to_string(),
-    }
-}
-
-/// The `--json` name of `creation`.
-///
-/// # Arguments
-///
-/// * `creation` - Whether new files get the reference owner and group
-pub fn creation_name(creation: Creation) -> &'static str {
-    match creation {
-        Creation::AtCreation => "at_creation",
-        // `CheckAfter`, and whatever a later library adds: the safe
-        // reading is that files are checked.
-        _ => "check_after",
-    }
-}
-
-/// The `--json` name of the upgrade directory's state.
-///
-/// # Arguments
-///
-/// * `dir` - What step C found
-pub fn upgrade_dir_name(dir: UpgradeDir) -> &'static str {
-    match dir {
-        UpgradeDir::Writable => "writable",
-        UpgradeDir::NotWritable => "not_writable",
-        UpgradeDir::Missing {
-            content_writable: true,
-        } => "missing",
-        UpgradeDir::Missing {
-            content_writable: false,
-        } => "missing_not_creatable",
-        _ => "unknown",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use apvm_sites::remote::AccountName;
@@ -391,41 +324,6 @@ mod tests {
         let bare = Named::of(&Account::new(1005, None));
         assert_eq!(bare.text(), "id 1005");
         assert_eq!(bare.short(), "1005");
-    }
-
-    #[test]
-    fn identities_read_as_their_prefix() {
-        let sudo = Identity::sudo("www-data", Some("www-data")).expect("valid");
-        assert_eq!(identity_text(&sudo), "sudo -u www-data -g www-data");
-        assert_eq!(switch_name(&sudo), "sudo");
-        let plain = Identity::sudo("ftpuser", None).expect("valid");
-        assert_eq!(identity_text(&plain), "sudo -u ftpuser");
-        let runuser = Identity::runuser("ftpuser", "www-data").expect("valid");
-        assert_eq!(identity_text(&runuser), "runuser -u ftpuser -g www-data");
-        assert_eq!(switch_name(&runuser), "runuser");
-        assert_eq!(identity_text(&Identity::Login), "the login user");
-        assert_eq!(switch_name(&Identity::Login), "login");
-    }
-
-    #[test]
-    fn states_have_stable_json_names() {
-        assert_eq!(creation_name(Creation::AtCreation), "at_creation");
-        assert_eq!(creation_name(Creation::CheckAfter), "check_after");
-        assert_eq!(upgrade_dir_name(UpgradeDir::Writable), "writable");
-        assert_eq!(upgrade_dir_name(UpgradeDir::NotWritable), "not_writable");
-        assert_eq!(
-            upgrade_dir_name(UpgradeDir::Missing {
-                content_writable: true
-            }),
-            "missing"
-        );
-        assert_eq!(
-            upgrade_dir_name(UpgradeDir::Missing {
-                content_writable: false
-            }),
-            "missing_not_creatable"
-        );
-        assert_eq!(upgrade_dir_name(UpgradeDir::Unknown), "unknown");
     }
 
     #[test]

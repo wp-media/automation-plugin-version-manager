@@ -41,6 +41,24 @@ pub enum UpgradeDir {
     Unknown,
 }
 
+impl UpgradeDir {
+    /// The name front ends show: `writable`, `not_writable`, `missing`
+    /// (creatable), `missing_not_creatable` or `unknown`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Writable => "writable",
+            Self::NotWritable => "not_writable",
+            Self::Missing {
+                content_writable: true,
+            } => "missing",
+            Self::Missing {
+                content_writable: false,
+            } => "missing_not_creatable",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 /// The paths step C checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct CheckPaths {
@@ -366,5 +384,29 @@ mod tests {
         assert_eq!(capabilities.upgrade_dir, UpgradeDir::Unknown);
         assert_eq!(capabilities.content_free_kib, None);
         assert_eq!(warnings, [ProbeWarning::ContentDirUnresolved]);
+    }
+
+    #[test]
+    fn upgrade_dir_states_have_stable_names() {
+        let names = [
+            (UpgradeDir::Writable, "writable"),
+            (UpgradeDir::NotWritable, "not_writable"),
+            (
+                UpgradeDir::Missing {
+                    content_writable: true,
+                },
+                "missing",
+            ),
+            (
+                UpgradeDir::Missing {
+                    content_writable: false,
+                },
+                "missing_not_creatable",
+            ),
+            (UpgradeDir::Unknown, "unknown"),
+        ];
+        for (dir, name) in names {
+            assert_eq!(dir.as_str(), name);
+        }
     }
 }

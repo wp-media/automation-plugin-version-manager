@@ -309,6 +309,58 @@ try {
 | `InventoryUnsupported` | The file was written by a newer apvm in a form this one cannot read (also refusing a forced save over it): upgrade |
 | `InventoryIo` | The file, its lock or its directory cannot be read, written or created, or is not a regular file |
 
+### Site Manager
+
+`SiteManager` works on the inventory's WordPress sites over SSH (system OpenSSH), read-only: probe them, list their plugins, query and assert plugin states. It is the CLI's `apvm site test`, `apvm wp list`, `apvm wp status`, `is-installed` and `is-active`, through the same library (`apvm-sites`).
+
+```ts
+import { JsExpectedState, SiteManager } from 'apvm-napi';
+
+const sites = SiteManager.create({ logDir: '/var/log/apvm' }); // or apvm.sites({ … })
+const probe = await sites.probe({ sites: ['shop'] });
+console.log(probe.sites[0].probe?.wpUser); // { id: 1, login: 'admin', source: 'picked' } | null
+
+const list = await sites.listPlugins({ groups: ['qa'] }, { project: 'backwpup' }, (err, event) => {
+  if (!err && event.type === 'site_step') console.log(`${event.site}: ${event.step}`);
+});
+const status = await sites.status(
+  { allSites: true },
+  { slugs: ['backwpup-pro'] },
+  { expect: JsExpectedState.Active, variant: 'pro-en' },
+);
+if (!status.ok) console.table(status.rows); // verdict: 'met' | 'not_met' | 'undetermined'
+
+try {
+  if (await sites.isActive('shop', 'backwpup-pro')) console.log('active');
+} catch (e) {
+  if ((e as { code?: string }).code !== 'Undetermined') throw e; // the site could not be checked
+}
+```
+
+| Member | Does |
+|---|---|
+| `SiteManager.create(options?)` | A manager with apvm's own plugin knowledge (BackWPup's variants and family). Synchronous |
+| `apvm.sites(options?)` | The same, with this instance's projects |
+| `probe(targets, onEvent?)` | Each site's probe (`apvm site test`): login user, who WP-CLI runs as, WordPress, the WordPress user (`wpUser`: `{ id, login, source: 'picked' \| 'configured' }` or `null`), capabilities, warnings. Never retried |
+| `listPlugins(targets, filter?, onEvent?)` | Each site's plugins (`apvm wp list`), with `variant` (`pro-en`, or `pro-?` with `variantKnown: false`). `filter`: `{ slugs?, project?, status? }` |
+| `status(targets, plugins, options?, onEvent?)` | One row per site × plugin, absent ones included (`apvm wp status`). `plugins`: exactly one of `{ slugs }`, `{ project }`, `{ all: true, exclude? }`; `options`: `{ expect?, version?, variant? }` |
+| `isInstalled(site, slug)` / `isActive(site, slug, { network? })` | `true` / `false`; rejects `Undetermined` when the site cannot tell |
+
+- **Options:** `inventory` (a `SiteInventory`, whose records are copied, or a file path; default `APVM_INVENTORY`, else `~/.apvm/inventory.json`, read once), `controlDir` (shared SSH connections; default `~/.apvm/ssh-mux`, the CLI's), `jobs` (sites at once, 1–32, default 4; at most 4 per server), `logDir` (a directory: each call writes one `0600` run log `<time>-<operation>.log`, the newest 50 kept; default none). Read strictly, as the inventory's records. Create a new manager after editing the inventory.
+- **Targets:** `{ sites?, groups?, servers?, allSites? }`; at least one, every id known to the inventory.
+- **Resolve vs reject:** a promise resolves with a report whenever work ran: each site in inventory order, `ok`, `attempts`, and on failure `error: { code, message }` with the snake_case codes of the CLI's `--json` (`ssh_unreachable`, `not_wordpress`, …). Reads (`listPlugins`, `status`, `is*`) retry a connection failure twice (after 1 s and 3 s). Reports carry `warnings` (the selection's, and a run log that could not be written) and `log` (its path, or `null`). Text from the sites is their own: escape it before printing it to a terminal.
+- **Events:** `onEvent(err, event)` receives `{ type, … }`: `run_started` (`sites`), `site_started`, `site_step` (`step`), `site_retrying` (`code`, `attempt`, `attempts`, `delayMs`), `command` (`command`: `{ command, exit, exitCode, stdout, stderr, …Truncated, elapsedMs }`), `site_warning` (`message`), `site_finished` (`ok`, `code`, `message`), `run_finished` (`done`, `failed`). Best-effort: what the callback throws is ignored.
+- **Host keys:** Node never trusts a new SSH host key: first contact with an unknown server fails that site with `ssh_host_key_unknown`. Trust it once from the CLI (`apvm site test <id> --trust-new-host-key`), or pre-seed the server's known_hosts file (`ssh.knownHostsFile`, else ssh's own).
+- **Processes:** every `ssh` a call starts is killed when its worker exits or the process calls `process.exit()`.
+
+**Error codes** (promises reject; `create()` and `sites()` throw):
+
+| `err.code` | When |
+|---|---|
+| `InvalidArg` | A bad argument or option (wrong type, unknown key, refused slug, unknown project, variant, status or target id, `version`/`variant` with `expect: 'absent'`, `jobs` outside 1–32); nothing was reached and no log written |
+| `Undetermined` | `isInstalled()` / `isActive()`: the site could not be checked, or the plugin cannot be told; never answered `false`. The message names the cause and `probe()` to diagnose it |
+| `InventoryInvalid`, `InventoryUnsupported`, `InventoryIo` | `create()` / `sites()` loading the inventory file |
+
 ### Release Download Methods
 
 These methods download pre-built assets directly from GitHub Releases, bypassing the clone → build pipeline entirely. The version is always derived from the release tag — there is no `version` parameter.
@@ -583,7 +635,7 @@ All errors from the Rust core are converted to JavaScript `Error` objects via N-
 | `Config`                          | `InvalidArg`      | Invalid configuration             |
 | `GitHub`, `Git`, `Build`, `Io`   | `GenericFailure`  | API, git, build, or I/O errors    |
 
-Errors are thrown as Promise rejections — they never crash the Node.js process. For the build methods, napi's own argument conversion is the exception: an argument of the wrong type, or an unknown enum value, throws synchronously. The cache maintenance methods read their arguments themselves and always reject, with their own codes (see [Cache Maintenance](#cache-maintenance)). `SiteInventory` is synchronous: it reads its arguments itself and throws, with its own codes (see [Site Inventory](#site-inventory)).
+Errors are thrown as Promise rejections — they never crash the Node.js process. For the build methods, napi's own argument conversion is the exception: an argument of the wrong type, or an unknown enum value, throws synchronously. The cache maintenance methods read their arguments themselves and always reject, with their own codes (see [Cache Maintenance](#cache-maintenance)). `SiteInventory` is synchronous: it reads its arguments itself and throws, with its own codes (see [Site Inventory](#site-inventory)). `SiteManager`'s methods read their arguments themselves and always reject (see [Site Manager](#site-manager)).
 
 ```ts
 try {
@@ -676,6 +728,7 @@ main().catch(console.error);
 - **`error.rs`** — Converts `apvm_core::Error` to `napi::Error` with appropriate status codes.
 - **`sites_inventory.rs`** — `SiteInventory`, over `apvm_sites::inventory::io` (tracked loads, guarded saves, locked updates).
 - **`sites_types.rs`** / **`sites_input.rs`** — The inventory's JS records, and the strict reading of JS arguments into them.
+- **`sites.rs`** — `SiteManager`, over `apvm_sites::SiteManager` (probe, list, status); **`sites_query.rs`** its arguments, **`sites_report.rs`** its reports, **`sites_progress.rs`** its events (`ThreadsafeFunction`).
 
 ## Dependencies
 
@@ -688,7 +741,7 @@ main().catch(console.error);
 | [apvm-core](../core/README.md)              | workspace | Core build and git logic          |
 | [apvm-config](../config/)                    | workspace | Configuration types               |
 | [apvm-storage](../storage/)                  | workspace | Artifact storage                  |
-| [apvm-sites](../sites/README.md)            | workspace | Site inventory                    |
+| [apvm-sites](../sites/README.md)            | workspace | Site inventory and remote sites   |
 
 ## Building
 

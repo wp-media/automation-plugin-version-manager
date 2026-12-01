@@ -125,7 +125,7 @@ pub use inventory::{
     ResolvedServer, ResolvedSite, ResolvedSsh, ResolvedTargets, Setting, SettingSource,
     TargetWarning, Targets,
 };
-pub use manager::{SessionOptions, SiteManager};
+pub use manager::{ListReport, ProbeReport, SessionOptions, SiteManager, SiteResult, SitesReport};
 pub use package::{PackageDefect, PackageWarning, PluginHeaders, PluginPackage, VariantDetection};
 pub use problem::{Problem, printable};
 pub use progress::{

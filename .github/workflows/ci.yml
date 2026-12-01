@@ -219,7 +219,7 @@ jobs:
       - name: Build the SSH transport, probe, staging, ownership, lock, multisite and CLI E2E tests
         run: |
           cargo test -p apvm-sites --locked --test ssh_e2e --test probe_e2e --test staging_e2e --test ownership_e2e --test lock_e2e --test multisite_e2e --no-run
-          cargo test -p apvm --locked --test cli_remote_e2e --no-run
+          cargo test -p apvm --locked --test cli_remote_e2e --test cli_wp_e2e --no-run
       - name: Start harness
         run: tests/e2e/sites/harness.sh up
       - name: Verify ground truth
@@ -305,6 +305,17 @@ jobs:
           eval "$harness_env"
           test "${APVM_E2E_SITES:-}" = 1
           cargo test -p apvm --locked --test cli_remote_e2e
+      # `apvm wp activate | deactivate` (plan P7.2) on `single` with the
+      # fixture plugins: hooks run once, repeats are no-ops, Requires Plugins
+      # order, a failing activation, a boot check that fails and its
+      # `--no-load` recovery, the confirmed sibling switch and
+      # --keep-siblings. Each test resets `single` before and after.
+      - name: CLI activate/deactivate E2E
+        run: |
+          harness_env=$(tests/e2e/sites/harness.sh env)
+          eval "$harness_env"
+          test "${APVM_E2E_SITES:-}" = 1
+          cargo test -p apvm --locked --test cli_wp_e2e
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@v7
