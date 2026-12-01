@@ -3,7 +3,7 @@
 //! and the system ssh client: one site's output and WP-CLI's exit status
 //! passed through, a may-write command refused without a terminal and run
 //! with `-y` (its PHP arriving verbatim), several sites' blocks and
-//! `--json`, refused arguments.
+//! `--json`, refused arguments, arguments too long for the remote command.
 //!
 //! Gated like `cli_wp_e2e.rs` (`APVM_E2E_SITES=1`, `eval "$(tests/e2e/
 //! sites/harness.sh env)"`). The tests run one at a time; each starts and
@@ -59,6 +59,13 @@ impl Run {
         let mut all = vec!["wp", "run"];
         all.extend_from_slice(args);
         self.lab.run(&all)
+    }
+
+    /// How many run logs the sandbox's `~/.apvm/logs/sites` holds (one per
+    /// command that reached its sites).
+    fn run_logs(&self) -> usize {
+        let dir = self.lab.sandbox.home().join(".apvm/logs/sites");
+        std::fs::read_dir(dir).map_or(0, Iterator::count)
     }
 }
 
@@ -146,19 +153,69 @@ fn refused_arguments_exit_255_on_one_site_and_1_on_several() {
     );
     let several = run.wp_run(&["-g", "qa", "--", "shell"]);
     assert_exit(&several, 1);
-    // Over Linux's per-argument limit the remote exec would fail (126,
-    // read as WP-CLI's): refused instead. The longest allowed one runs.
-    let over = "a".repeat(131_072);
-    let refused = run.wp_run(&["-s", "single", "--", "option", "get", &over]);
-    assert_exit(&refused, 255);
-    assert!(stderr(&refused).contains("<WP-CLI ARGS>[2]: argument 2 is 131072 bytes"));
-    let longest = "a".repeat(131_071);
+}
+
+/// Arguments too long for the remote command (whose `exec` would fail
+/// with 126, read as WP-CLI's status) are refused before any site is
+/// reached: 255 on one site, 1 on several, `invalid_input`, no run log.
+/// The longest argument the remote command takes reaches WP-CLI.
+///
+/// Which refusal the local binary can be handed depends on the local
+/// kernel: Linux execs no argument of 131072 bytes (`MAX_ARG_STRLEN`) but
+/// about 2 MiB in all (`ARG_MAX`, a quarter of the 8 MiB stack); macOS
+/// takes any one argument but only 1 MiB in all. Each OS checks the one
+/// it can deliver ([`too_long`]); the library's and the CLI's unit tests
+/// check both.
+#[test]
+fn arguments_too_long_for_the_remote_command_reach_no_site() {
+    let Some(run) = Run::new() else { return };
+    let (args, message) = too_long();
+    for (targets, exit) in [(["-s", "single"], 255), (["-g", "qa"], 1)] {
+        let mut all = targets.to_vec();
+        all.extend(["--json", "--", "option", "get"]);
+        all.extend(args.iter().map(String::as_str));
+        let refused = run.wp_run(&all);
+        assert_exit(&refused, exit);
+        let doc = json(&refused);
+        assert_eq!(doc["error"]["code"], "invalid_input", "{doc}");
+        let text = doc["error"]["message"].as_str().unwrap_or_default();
+        assert!(text.contains(message), "{text}");
+        assert!(text.len() < 300, "the arguments are not quoted back");
+    }
+    assert_eq!(run.run_logs(), 0, "no site was reached");
+    let longest = "a".repeat(LONGEST_ARG);
     let ran = run.wp_run(&["-s", "single", "--", "option", "get", &longest]);
     assert_exit(&ran, 1);
     assert!(
         stderr(&ran).starts_with("Error: Could not get '"),
         "WP-CLI ran"
     );
+    assert_eq!(run.run_logs(), 1, "a run that reaches a site is logged");
+}
+
+/// The longest argument a Linux `exec` takes, in bytes
+/// (`MAX_ARG_STRLEN` less the final NUL).
+const LONGEST_ARG: usize = 131_071;
+
+/// Linux: arguments that each fit one remote argument but together are
+/// over the 1 MiB apvm allows one remote command, and the expected
+/// message.
+#[cfg(target_os = "linux")]
+fn too_long() -> (Vec<String>, &'static str) {
+    // "option" + "get" + 9 × 131071 bytes.
+    let args = vec!["a".repeat(LONGEST_ARG); 9];
+    (
+        args,
+        "<WP-CLI ARGS>: the arguments are 1179648 bytes together",
+    )
+}
+
+/// Other Unixes (macOS): one argument a byte over the remote limit, and
+/// the expected message.
+#[cfg(not(target_os = "linux"))]
+fn too_long() -> (Vec<String>, &'static str) {
+    let args = vec!["a".repeat(LONGEST_ARG + 1)];
+    (args, "<WP-CLI ARGS>[2]: argument 2 is 131072 bytes")
 }
 
 #[test]
