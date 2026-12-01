@@ -100,8 +100,12 @@ fn every_reason_has_words_and_a_json_kind() {
             "uninstall",
             "removes plugin data and files",
         ),
-        (Reason::Reset, "reset", "removes plugin data"),
-        (Reason::Delete, "delete", "deletes plugin files"),
+        (
+            Reason::Reset,
+            "reset",
+            "removes plugin data and translations (files kept)",
+        ),
+        (Reason::Delete, "delete", "deletes plugin files (data kept)"),
         (Reason::Replace, "replace", "replaces plugin files"),
     ];
     for (reason, kind, text) in all {
