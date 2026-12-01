@@ -201,14 +201,26 @@ mod tests {
     fn manifest_listing_text_fits_the_claude_code_cap() {
         // Claude Code truncates the combined `description` + `when_to_use`
         // at 1,536 characters in its skill listing, so text past the cap
-        // never reaches the model (code.claude.com/docs/en/skills).
+        // never reaches the model (code.claude.com/docs/en/skills). The
+        // listing may join the two (counted as 3 characters) and escape
+        // angle brackets (`<` → `&lt;`, counted as up to 6 extra each), and
+        // a margin keeps room for a future subcommand without a rewrite.
         const LISTING_CAP_CHARS: usize = 1536;
-        let combined = frontmatter_value("description").chars().count()
-            + frontmatter_value("when_to_use").chars().count();
+        const HEADROOM_CHARS: usize = 50;
+        let description = frontmatter_value("description");
+        let when_to_use = frontmatter_value("when_to_use");
+        let angle_brackets = [description, when_to_use]
+            .iter()
+            .flat_map(|text| text.chars())
+            .filter(|c| matches!(c, '<' | '>'))
+            .count();
+        let combined =
+            description.chars().count() + when_to_use.chars().count() + 3 + 6 * angle_brackets;
         assert!(
-            combined <= LISTING_CAP_CHARS,
-            "SKILL.md description + when_to_use are {combined} characters, over the \
-             {LISTING_CAP_CHARS}-character listing cap: shorten them"
+            combined <= LISTING_CAP_CHARS - HEADROOM_CHARS,
+            "SKILL.md description + when_to_use count as {combined} characters, over the \
+             {LISTING_CAP_CHARS}-character listing cap minus {HEADROOM_CHARS} of headroom: \
+             shorten them"
         );
     }
 
