@@ -126,9 +126,11 @@ describe('SiteManager.classifyWp', () => {
   it('throws InvalidArg for arguments that are not a plain array of strings', () => {
     const refused: [unknown, RegExp][] = [
       [undefined, /^classifyWp\(\): `args` is required$/],
-      ['plugin list', /^classifyWp\(\): `args` must be an array of strings, got a string$/],
+      ['plugin list', /^classifyWp\(\): `args` must be a plain array of strings \(not a Proxy or an array-like object\), got a string$/],
       [['plugin', 7], /^classifyWp\(\): `args\[1\]` must be a string, got a number$/],
       [Object.assign(['plugin'], { extra: 1 }), /`args` must be a plain array of strings, got one with the property `extra`/],
+      [new Proxy(['plugin', 'list'], {}), /`args` must be a plain array of strings \(not a Proxy or an array-like object\), got an object$/],
+      [{ 0: 'plugin', length: 1 }, /not a Proxy or an array-like object\), got an object$/],
       [['eval', 'a\uD800b'], /^classifyWp\(\): `args\[1\]` holds a lone UTF-16 surrogate/],
     ];
     for (const [args, message] of refused) {
@@ -136,6 +138,46 @@ describe('SiteManager.classifyWp', () => {
       expect(error.code, String(args)).toBe('InvalidArg');
       expect(error.message, String(args)).toMatch(message);
     }
+  });
+
+  it('throws InvalidArg, not the raw exception, when reading an argument throws, and leaves nothing pending', () => {
+    const throwing = (get: () => unknown) => {
+      const args = ['eval'];
+      Object.defineProperty(args, 1, { get, enumerable: true });
+      return args;
+    };
+    const hostile = { get message(): string { throw new Error('again'); } };
+    const cases: [() => unknown, string][] = [
+      [() => { throw new Error('boom'); }, 'boom'],
+      [() => { throw 'plain text'; }, 'plain text'],
+      [() => { throw 5; }, 'a value that is not an Error'],
+      [() => { throw hostile; }, 'a value that is not an Error'],
+    ];
+    for (const [get, shown] of cases) {
+      const error = thrown(() => SiteManager.classifyWp(throwing(get)));
+      expect([error.code, error.message], shown).toStrictEqual([
+        'InvalidArg',
+        `an argument threw while it was read: ${shown}`,
+      ]);
+      // Nothing was left pending: the next call works.
+      expect(SiteManager.classifyWp(['plugin', 'list']).classification).toBe('read-only');
+    }
+  });
+
+  it('measures arguments in bytes: one of 131072 bytes, or 1 MiB together, is refused; NUL too', () => {
+    expect(SiteManager.classifyWp(['eval', 'a'.repeat(131_071)]).classification).toBe('may-write');
+    expect(SiteManager.classifyWp(['option', 'get', 'a'.repeat(131_071)]).classification).toBe('read-only');
+    const long = SiteManager.classifyWp(['eval', 'a'.repeat(131_072)]);
+    expect([long.classification, long.refusal?.index]).toStrictEqual(['refused', 1]);
+    expect(long.refusal?.message).toMatch(/^argument 1 is 131072 bytes; at most 131071 fit/);
+    // Two-byte characters count twice.
+    expect(SiteManager.classifyWp(['eval', 'é'.repeat(65_536)]).refusal?.index).toBe(1);
+    const together = SiteManager.classifyWp(['eval', ...Array(9).fill('a'.repeat(131_071))]);
+    expect([together.classification, together.refusal?.index]).toStrictEqual(['refused', null]);
+    expect(together.refusal?.message).toMatch(/^the arguments are \d+ bytes together/);
+    const nul = SiteManager.classifyWp(['eval', 'echo 1;\0']);
+    expect([nul.classification, nul.refusal?.index]).toStrictEqual(['refused', 1]);
+    expect(nul.refusal?.message).toMatch(/NUL/);
   });
 });
 
@@ -355,6 +397,32 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
     RUN_TEST_TIMEOUT_MS,
   );
 
+  it(
+    'waits up to lockWaitSecs for a busy site lock, then runs once it is released',
+    async () => {
+      const lock = lab.lockDir('shop', tmp);
+      await mkdir(lock, { mode: 0o700 });
+      let released = false;
+      // Release the lock once the run says it waits for it.
+      const onEvent = (err: Error | null, event: { type: string; step?: string | null }) => {
+        if (!err && !released && event.type === 'site_step' && event.step?.startsWith('waiting for the site lock')) {
+          released = true;
+          void rm(lock, { recursive: true, force: true });
+        }
+      };
+      try {
+        const report = await manager().runWp({ sites: ['shop'] }, ['option', 'get', 'siteurl'], { lockWaitSecs: 30 }, onEvent);
+        expect(released).toBe(true);
+        const shop = only(report);
+        expect([shop.exit, shop.error, shop.stdout]).toStrictEqual([0, null, 'http://lab.test\n']);
+        expect(locked('shop')).toBe(false);
+      } finally {
+        await rm(lock, { recursive: true, force: true });
+      }
+    },
+    RUN_TEST_TIMEOUT_MS,
+  );
+
   it('rejects a may-write command without allowWrites with ConfirmationRequired before anything runs', async () => {
     const logDir = lab.path('logs-confirm');
     const before = wpLog('shop');
@@ -371,6 +439,33 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
     expect(wpLog('shop')).toBe(before);
   });
 
+  it('rejects, never throws, when reading an argument or option throws', async () => {
+    const sites = manager(undefined, recordedInventory);
+    const boom = () => {
+      throw new Error('boom');
+    };
+    const args = ['option', 'get'];
+    Object.defineProperty(args, 2, { get: boom, enumerable: true });
+    const options = Object.defineProperty({}, 'allowWrites', { get: boom, enumerable: true });
+    const targets = Object.defineProperty({}, 'sites', { get: boom, enumerable: true });
+    const calls: [string, () => Promise<unknown>][] = [
+      ['args', () => sites.runWp({ sites: ['shop'] }, args)],
+      ['options', () => sites.runWp({ sites: ['shop'] }, ['plugin', 'list'], options as never)],
+      ['targets', () => sites.runWp(targets as never, ['plugin', 'list'])],
+      // The older methods share the fix.
+      ['probe targets', () => sites.probe(targets as never)],
+    ];
+    for (const [name, call] of calls) {
+      let promise: Promise<unknown> | undefined;
+      expect(() => {
+        promise = call();
+      }, name).not.toThrow();
+      const error = await rejection(promise!);
+      expect([error.code, error.message], name).toStrictEqual(['InvalidArg', 'an argument threw while it was read: boom']);
+    }
+    expect(existsSync(sshCalls) ? readFileSync(sshCalls, 'utf8') : '').toBe('');
+  });
+
   it('rejects refused commands and bad input with InvalidArg, with no log and no ssh call', async () => {
     const logDir = lab.path('logs-refused');
     const before = wpLog('shop');
@@ -382,7 +477,7 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
       ['shell', sites.runWp(target, ['shell'], { allowWrites: true }), /'wp shell' is interactive/],
       ['empty', sites.runWp(target, []), /no WP-CLI command was given/],
       ['no args', sites.runWp(target, undefined as never), /^runWp\(\): `args` is required$/],
-      ['args not an array', sites.runWp(target, 'plugin list' as never), /`args` must be an array of strings/],
+      ['args not an array', sites.runWp(target, 'plugin list' as never), /`args` must be a plain array of strings/],
       ['lone surrogate', sites.runWp(target, ['eval', '\uDC00']), /`args\[1\]` holds a lone UTF-16 surrogate/],
       ['timeout 0', sites.runWp(target, ['plugin', 'list'], { timeoutSecs: 0 }), /from 1 to 1500, got 0$/],
       ['timeout 1501', sites.runWp(target, ['plugin', 'list'], { timeoutSecs: 1501 }), /from 1 to 1500, got 1501$/],
@@ -395,6 +490,8 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
       ['onEvent', sites.runWp(target, ['plugin', 'list'], null, 5 as never), /^runWp\(\): `onEvent` must be a function/],
       // A refused command is refused before the confirmation is asked for.
       ['refused may-write', sites.runWp(target, ['eval', '--require=x']), /args\[1\]/],
+      ['argument too long', sites.runWp(target, ['eval', 'a'.repeat(131_072)], { allowWrites: true }), /args\[1\].*131072 bytes/],
+      ['NUL', sites.runWp(target, ['option', 'get', 'a\0b']), /args\[2\].*NUL/],
     ];
     for (const [name, promise, message] of refused) {
       const error = await rejection(promise);
@@ -473,6 +570,49 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
       expect(stopped).toStrictEqual({ wp: true, sleep: true });
       // The command may still have been running: its lock is left for its holder.
       expect(existsSync(join(lab.lockDir('stalled', tmp), 'holder'))).toBe(true);
+    },
+    RUN_TEST_TIMEOUT_MS + STALL_CHILD_TIMEOUT_MS,
+  );
+
+  it(
+    'process.exit() while waiting for a busy lock (lockWaitSecs) exits cleanly and runs nothing',
+    async () => {
+      await lab.wordpress('waited');
+      const lock = lab.lockDir('waited', tmp);
+      await mkdir(lock, { mode: 0o700 });
+      const waitInventory = await lab.inventory(
+        [lab.site('waited', 'waited', 'lab', { remote_tmp_dir: tmp })],
+        'inventory-wait.json',
+        realpathSync(join(FAKES, 'fake-ssh')),
+        [],
+        [],
+      );
+      try {
+        const child = runStrictNode(
+          `
+          const { SiteManager } = require(ADDON);
+          const fs = require('node:fs');
+          const { inventory, control } = ${JSON.stringify({ inventory: waitInventory, control })};
+          SiteManager.create({ inventory, controlDir: control })
+            .runWp({ sites: ['waited'] }, ['option', 'get', 'siteurl'], { lockWaitSecs: 600 }, (err, event) => {
+              if (!err && event.type === 'site_step' && (event.step || '').startsWith('waiting for the site lock')) {
+                fs.writeSync(1, 'waiting');
+                process.exit(0);
+              }
+            })
+            .then(() => { console.error('the run ended'); process.exitCode = 2; }, (e) => { console.error(e); process.exitCode = 2; });
+        `,
+          undefined,
+          STALL_CHILD_TIMEOUT_MS,
+        );
+        expect(exitOf(child)).toStrictEqual(CLEAN_EXIT);
+        expect(String(child.stdout)).toBe('waiting');
+        // The other holder's lock is untouched and the command never ran.
+        expect(readdirSync(lock)).toStrictEqual([]);
+        expect(wpLog('waited')).not.toMatch(/arg: siteurl\n/);
+      } finally {
+        await rm(lock, { recursive: true, force: true });
+      }
     },
     RUN_TEST_TIMEOUT_MS + STALL_CHILD_TIMEOUT_MS,
   );

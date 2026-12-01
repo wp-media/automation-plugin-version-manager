@@ -20,7 +20,7 @@
 //!
 //! | `err.code` | When |
 //! |---|---|
-//! | `InvalidArg` | a bad argument (wrong type, unknown key, refused slug, unknown project, variant or target id, bad expectations) |
+//! | `InvalidArg` | a bad argument (wrong type, unknown key, refused slug, unknown project, variant or target id, bad expectations), or one that threw while it was read (a getter, a `Proxy` trap: never a synchronous throw) |
 //! | `Undetermined` | `isInstalled()` / `isActive()`: the site could not be checked (unreachable, probe failed, the plugin cannot be told); never answered as `false` |
 //! | `ConfirmationRequired` | `runWp()`: a `may-write` command without `allowWrites: true` |
 //!
@@ -59,7 +59,10 @@ use napi::{Env, Status, ValueType};
 use napi_derive::napi;
 
 use crate::cache_input::type_name;
-use crate::error::{OrInvalidArg, core_error_to_napi, invalid_arg, js_error, sites_error_code};
+use crate::error::{
+    OrInvalidArg, core_error_to_napi, invalid_arg, js_error, sites_error_code,
+    take_pending_exception,
+};
 use crate::sites_input::{
     Fields, check_function, js_number, present, string_argument, whole_number,
 };
@@ -372,7 +375,7 @@ impl SiteManager {
     /// throw.
     #[napi(ts_args_type = "args: string[]")]
     pub fn classify_wp(env: &Env, args: Option<Unknown<'_>>) -> napi::Result<JsWpClassification> {
-        let args = read_args(args, CLASSIFY_WP).or_invalid_arg(env)?;
+        let args = settle_read(env, read_args(args, CLASSIFY_WP)).or_invalid_arg(env)?;
         Ok(classification(&args))
     }
 
@@ -784,6 +787,7 @@ where
     V: ToNapiValue + Send + 'static,
     F: Future<Output = Result<V, Rejection>> + Send + 'static,
 {
+    let work = settle_read(env, work);
     let call = teardown::begin_call(env)?;
     let task = async move {
         Ok(match work {
@@ -793,6 +797,25 @@ where
     };
     env.spawn_future_with_callback(task, |env, outcome| {
         outcome.map_err(|rejection| rejection.into_napi(env))
+    })
+}
+
+/// A read of JS arguments, with what an argument threw (a getter, a
+/// `Proxy` trap) cleared: left pending, the raw exception would be thrown
+/// synchronously instead of the call's `InvalidArg` rejection (or throw).
+/// The message names what was thrown ([`take_pending_exception`]).
+///
+/// # Arguments
+///
+/// * `env` - The calling env
+/// * `read` - The read, or why it failed
+fn settle_read<T>(env: &Env, read: Result<T, String>) -> Result<T, String> {
+    let Err(message) = read else {
+        return read;
+    };
+    Err(match take_pending_exception(env) {
+        Some(thrown) => format!("an argument threw while it was read: {thrown}"),
+        None => message,
     })
 }
 

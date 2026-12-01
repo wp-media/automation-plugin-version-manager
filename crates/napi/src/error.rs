@@ -8,8 +8,8 @@
 //! directly. Instead, we provide conversion functions that are used at call sites
 //! via `.map_err()`.
 
-use napi::bindgen_prelude::{JsObjectValue, JsValue};
-use napi::{Env, Property, Status};
+use napi::bindgen_prelude::{JsObjectValue, JsValue, Unknown};
+use napi::{Env, Property, Status, ValueType};
 
 /// Whether a JS exception is pending in `env`.
 ///
@@ -45,6 +45,71 @@ pub(crate) fn clear_pending_exception(env: &Env) {
     // With nothing pending, the call returns `undefined` and changes nothing.
     unsafe {
         napi::sys::napi_get_and_clear_last_exception(env.raw(), &mut exception);
+    }
+}
+
+/// Take the JS exception pending in `env` (it is cleared) and describe it:
+/// its `message` when it is a string, or the value itself when it is a
+/// string; a generic description otherwise, or when reading `message`
+/// throws again (that exception is cleared too).
+///
+/// # Arguments
+///
+/// * `env` - The env of the current JS thread
+///
+/// # Returns
+///
+/// `None` when nothing was pending.
+pub(crate) fn take_pending_exception(env: &Env) -> Option<String> {
+    if !exception_pending(env) {
+        return None;
+    }
+    let mut exception = std::ptr::null_mut();
+    // SAFETY: `env.raw()` is the live env of the JS thread this runs on, and
+    // `exception` is a valid out-pointer for the call's duration.
+    let status = unsafe { napi::sys::napi_get_and_clear_last_exception(env.raw(), &mut exception) };
+    if status != napi::sys::Status::napi_ok || exception.is_null() {
+        clear_pending_exception(env);
+        return Some(THROWN.to_string());
+    }
+    // SAFETY: a value `napi_get_and_clear_last_exception` just returned in
+    // this env, used only within this call.
+    let value = unsafe { Unknown::from_raw_unchecked(env.raw(), exception) };
+    let described = describe_thrown(&value);
+    // A throwing `message` getter leaves its own exception: never surface it.
+    clear_pending_exception(env);
+    Some(described.unwrap_or_else(|| THROWN.to_string()))
+}
+
+/// How a thrown value that cannot be described is described.
+const THROWN: &str = "a value that is not an Error";
+
+/// A thrown value's text: a string, or an object's string `message`.
+///
+/// # Arguments
+///
+/// * `value` - The thrown value
+fn describe_thrown(value: &Unknown<'_>) -> Option<String> {
+    let text = |value: &Unknown<'_>| {
+        value
+            .coerce_to_string()
+            .and_then(|s| s.into_utf8())
+            .and_then(|s| s.into_owned())
+            .ok()
+    };
+    match value.get_type().ok()? {
+        ValueType::String => text(value),
+        ValueType::Object | ValueType::Function => {
+            let message: Unknown<'_> = value
+                .coerce_to_object()
+                .ok()?
+                .get_named_property("message")
+                .ok()?;
+            (message.get_type().ok()? == ValueType::String)
+                .then(|| text(&message))
+                .flatten()
+        }
+        _ => None,
     }
 }
 
