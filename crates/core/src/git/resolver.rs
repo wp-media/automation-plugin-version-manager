@@ -32,6 +32,7 @@ use tokio::sync::OnceCell;
 use crate::error::{Error, Result};
 use crate::git::remote::{RemoteGit, RemoteRefs};
 use crate::github::GitHubClient;
+use crate::github::client::pr_fetch_error;
 
 /// Resolved git reference with metadata.
 #[derive(Debug, Clone)]
@@ -311,9 +312,14 @@ impl<'a> RefResolver<'a> {
     ///
     /// # Errors
     ///
-    /// [`Error::RefNotFound`] when the repository has no such tag, branch
-    /// or commit (or, for a bare name, none of them); [`Error::Git`] for an
-    /// invalid reference or a failed lookup.
+    /// [`Error::RefNotFound`] when the repository has no such PR, tag,
+    /// branch or commit (or, for a bare name, every lookup confirmed it is
+    /// none of them); [`Error::Git`] for an invalid reference or a failed
+    /// lookup (network, auth, rate limit: a bare name whose lookups found
+    /// nothing returns the last such failure, as its absence is unknown).
+    /// A tag keyword the repository has too few tags for (`No stable tags
+    /// found`, `Not enough tags`) stays [`Error::Git`]: it describes the
+    /// repository, not a mistyped input.
     pub async fn resolve(&self, input: &str) -> Result<ResolvedRef> {
         let input = input.trim();
 
@@ -357,7 +363,13 @@ impl<'a> RefResolver<'a> {
         }
     }
 
-    /// Automatic reference detection.
+    /// Automatic reference detection. A lookup that fails without
+    /// confirming absence (a PR fetch other than 404, a remote commit
+    /// check GitHub could not answer) is remembered: when nothing else
+    /// matches, it is the result ([`Error::Git`]) instead of
+    /// [`Error::RefNotFound`]. A local commit check's errors are answers
+    /// about the input (missing, not a commit, ambiguous), or recur in the
+    /// tag lookup that follows, so they are not remembered.
     async fn resolve_automatic(&self, input: &str) -> Result<ResolvedRef> {
         // If input contains ':', it's either an unknown prefix or invalid.
         // Since ':' is forbidden in git ref names, reject it early.
@@ -371,6 +383,9 @@ impl<'a> RefResolver<'a> {
             )));
         }
 
+        // The last lookup failure that did not confirm absence.
+        let mut unconfirmed: Option<Error> = None;
+
         // 1. All digits → likely PR number
         if input.chars().all(|c| c.is_ascii_digit())
             && let Ok(pr_number) = input.parse::<u64>()
@@ -378,8 +393,12 @@ impl<'a> RefResolver<'a> {
             // Try PR first, fall back to branch if not found
             match self.resolve_pr(input, pr_number).await {
                 Ok(resolved) => return Ok(resolved),
-                Err(_) => {
+                Err(Error::RefNotFound(_)) => {
                     tracing::debug!("PR #{pr_number} not found, trying as branch");
+                }
+                Err(e) => {
+                    tracing::debug!("PR #{pr_number} lookup failed ({e}), trying as branch");
+                    unconfirmed = Some(e);
                 }
             }
         }
@@ -417,6 +436,8 @@ impl<'a> RefResolver<'a> {
                         tracing::debug!(
                             "Commit check for '{input}' failed ({e}), trying other types"
                         );
+                        unconfirmed =
+                            Some(Error::Git(format!("Failed to check commit '{input}': {e}")));
                     }
                 }
             }
@@ -458,6 +479,9 @@ impl<'a> RefResolver<'a> {
             });
         }
 
+        if let Some(error) = unconfirmed {
+            return Err(error);
+        }
         Err(Error::RefNotFound(format!(
             "Could not resolve '{input}' as PR, release, tag, branch, or commit. \
              Use explicit prefix (pr:, tag:, branch:, commit:, release:) to specify type. \
@@ -474,6 +498,11 @@ impl<'a> RefResolver<'a> {
     }
 
     /// Resolve a PR number.
+    ///
+    /// # Errors
+    ///
+    /// [`pr_fetch_error`]'s: [`Error::RefNotFound`] for a PR GitHub does
+    /// not have, else [`Error::Git`].
     async fn resolve_pr(&self, input: &str, pr_number: u64) -> Result<ResolvedRef> {
         tracing::debug!("Resolving PR #{pr_number}");
 
@@ -481,7 +510,7 @@ impl<'a> RefResolver<'a> {
             .github
             .get_pull_request(self.owner, self.repo, pr_number)
             .await
-            .map_err(|e| Error::Git(format!("Failed to fetch PR #{pr_number}: {e}")))?;
+            .map_err(|e| pr_fetch_error(pr_number, &e))?;
 
         Ok(ResolvedRef::from_pull_request(&pr, input))
     }
@@ -756,6 +785,9 @@ impl<'a> RefResolver<'a> {
         };
 
         let label = keyword.to_ascii_lowercase();
+
+        // Too few tags is `Git`, not `RefNotFound`: it describes the
+        // repository, not the input (see `resolve`).
 
         if filtered.is_empty() {
             return Err(Error::Git(format!(
@@ -1985,6 +2017,84 @@ mod tests {
             pick_commit("abc1234", &[]),
             Err(Error::RefNotFound(_))
         ));
+    }
+
+    /// A resolver over the remote `url` whose GitHub answers every call
+    /// with `status` ([`crate::github::fake`]).
+    fn resolver_with_github(url: &str, status: u16) -> RefResolver<'_> {
+        let github = Box::leak(Box::new(crate::github::fake::client_answering(status)));
+        RefResolver::new(github, "owner", "repo").with_remote(RemoteGit::new(url, None))
+    }
+
+    /// `pr:N` for a PR GitHub does not have (404) is `RefNotFound`; any
+    /// other failure of the fetch stays `Git`. The text is unchanged.
+    #[tokio::test]
+    async fn a_missing_pr_is_ref_not_found_and_an_outage_is_git() {
+        let origin = make_remote_repo();
+        let url = file_url(&origin);
+        for (status, missing) in [(404, true), (500, false), (403, false)] {
+            let err = resolver_with_github(&url, status)
+                .resolve("pr:7")
+                .await
+                .unwrap_err();
+            assert_eq!(matches!(err, Error::RefNotFound(_)), missing, "{err:?}");
+            assert!(
+                err.to_string()
+                    .starts_with("Git error: Failed to fetch PR #7: GitHub API error: "),
+                "{err}"
+            );
+        }
+    }
+
+    /// A bare name is `RefNotFound` only when every lookup confirmed its
+    /// absence; a lookup GitHub could not answer is returned instead, and
+    /// a name another lookup finds still resolves.
+    #[tokio::test]
+    async fn a_bare_name_is_missing_only_when_every_lookup_confirmed_it() {
+        let origin = make_remote_repo();
+        crate::git::testutil::git(origin.path(), &["branch", "7"], "2025-01-03T10:00:00");
+        let url = file_url(&origin);
+
+        // Confirmed absent everywhere (404 from GitHub, not in ls-remote).
+        for input in ["8", "deadbee"] {
+            let err = resolver_with_github(&url, 404)
+                .resolve(input)
+                .await
+                .unwrap_err();
+            match err {
+                Error::RefNotFound(message) => {
+                    assert!(message.starts_with("Could not resolve"), "{message}")
+                }
+                other => panic!("{input}: expected RefNotFound, got {other:?}"),
+            }
+        }
+
+        // GitHub down: the PR fetch's failure, not "not found".
+        let err = resolver_with_github(&url, 500)
+            .resolve("8")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Git(_)), "{err:?}");
+        assert!(
+            err.to_string()
+                .starts_with("Git error: Failed to fetch PR #8: "),
+            "{err}"
+        );
+        // The commit check's failure, likewise.
+        let err = resolver_with_github(&url, 500)
+            .resolve("deadbee")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Git(_)), "{err:?}");
+        assert!(
+            err.to_string()
+                .starts_with("Git error: Failed to check commit 'deadbee': "),
+            "{err}"
+        );
+
+        // A branch named like a PR still resolves while GitHub is down.
+        let resolved = resolver_with_github(&url, 500).resolve("7").await.unwrap();
+        assert_eq!(resolved.source, RefSource::Branch("7".into()));
     }
 
     #[tokio::test]

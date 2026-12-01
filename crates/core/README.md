@@ -286,9 +286,13 @@ build sources an install plans with (variant rules: a project with several
 variants needs explicit ones; two of one slug are `variant_conflict`; a
 single-variant project maps through its only variant);
 `ProjectRegistry::declared_packages` gives the same without an instance
-(no config, token or cache). A missing tag, branch or commit is
-`Error::RefNotFound` (shown as `Git error: …`).
-`Apvm::build_package` builds once into a private temporary directory and
+(no config, token or cache). A missing PR (GitHub 404), tag, branch or
+commit is `Error::RefNotFound` (shown as `Git error: …`); a bare name is
+only when every lookup confirmed it absent (a failed PR fetch or commit
+check is returned as `Error::Git`, as is a tag keyword with too few tags).
+`Apvm::build_package` builds once into a private temporary directory
+(first sweeping this user's `0700` `apvm-deploy-*` dirs untouched for a
+day, which an interrupted run left; Unix, links never followed) and
 inspects each zip (slug must match the declaration); keep the returned
 `BuiltPackages` until the plan it is bound to (`BuiltPackages::bind`) is
 applied. `Apvm::install_build(&SiteManager, …)` runs plan → build → bind →

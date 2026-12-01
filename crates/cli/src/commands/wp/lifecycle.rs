@@ -450,7 +450,7 @@ pub async fn run_with<E: Engine>(
 }
 
 /// The run log's last line for a run that failed before its report (a
-/// refused plan, a failed or interrupted build, no confirmation): `failed:
+/// refused plan, a failed build, no confirmation): `failed:
 /// <code>: <message>` (the log escapes it, so a multi-line message stays
 /// one line).
 ///

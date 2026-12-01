@@ -84,9 +84,6 @@ pub enum Failure {
     /// Two sources install one slug (`wp install --zip` of a plugin the
     /// build installs too): `variant_conflict`, before any site.
     SourceConflict(String),
-    /// Ctrl-C stopped `wp install`'s build before any site changed: exits
-    /// [`INTERRUPTED_EXIT`], as a shell reports a command `SIGINT` ended.
-    Interrupted,
     /// A change needs confirmation, but stdin is not a terminal.
     ConfirmationRequired(String),
     /// The confirmation prompt could not be shown or answered.
@@ -167,7 +164,6 @@ impl Failure {
             Self::Core(error) => core_code(error),
             Self::Config(_) => Code::InvalidInput.as_str(),
             Self::SourceConflict(_) => Code::VariantConflict.as_str(),
-            Self::Interrupted => INTERRUPTED,
             Self::ConfirmationRequired(_) | Self::Prompt(_) => CONFIRMATION_REQUIRED,
             Self::Changed(_) => Code::InventoryChanged.as_str(),
             Self::Json(_) => INTERNAL_ERROR,
@@ -180,13 +176,12 @@ impl Failure {
 
     /// The process exit code: [`Failure::Unmet`]'s own (1 or 3), 2 for
     /// [`Failure::Refused`], WP-CLI's for [`Failure::Passthrough`], 255 for
-    /// [`Failure::NotRun`], 130 for [`Failure::Interrupted`], else 1.
+    /// [`Failure::NotRun`], else 1.
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::Unmet { exit, .. } | Self::Passthrough(exit) => *exit,
             Self::Refused(_) => 2,
             Self::NotRun(_) => 255,
-            Self::Interrupted => INTERRUPTED_EXIT,
             _ => 1,
         }
     }
@@ -263,9 +258,6 @@ impl std::fmt::Display for Failure {
             Self::Refused(inner) | Self::NotRun(inner) => write!(f, "{inner}"),
             Self::Passthrough(exit) => write!(f, "the WP-CLI command exited with status {exit}"),
             Self::Core(error) | Self::Config(error) => write!(f, "{error}"),
-            Self::Interrupted => {
-                f.write_str("interrupted (Ctrl-C) during the build; nothing on any site changed")
-            }
             Self::Sites(error) => f.write_str(&render(error)),
             Self::Remedied { error, remedy } => write!(f, "{}\n  {remedy}", render(error)),
             Self::Usage(message)
@@ -376,13 +368,6 @@ pub fn core_code(error: &apvm_core::Error) -> &'static str {
 
 /// The code of a build that failed (plan §4.5, P8.6).
 pub const BUILD_FAILED: &str = "build_failed";
-
-/// The code of a build Ctrl-C stopped (plan §4.5, P8.6).
-pub const INTERRUPTED: &str = "interrupted";
-
-/// The exit code of a run Ctrl-C stopped: 128 + `SIGINT` (2), as shells
-/// report it.
-pub const INTERRUPTED_EXIT: u8 = 130;
 
 /// `--json` body of a failure.
 #[derive(Serialize)]
@@ -951,7 +936,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unreadable_config_is_invalid_input_and_ctrl_c_exits_130() {
+    fn an_unreadable_config_is_invalid_input() {
         let unreadable = Failure::Config(apvm_core::Error::Io(io::Error::from(
             io::ErrorKind::PermissionDenied,
         )));
@@ -961,14 +946,6 @@ mod tests {
             unreadable.to_string().starts_with("IO error: "),
             "{unreadable}"
         );
-
-        let interrupted = Failure::Interrupted;
-        assert_eq!(interrupted.code(), "interrupted");
-        assert_eq!(interrupted.exit_code(), 130);
-        assert!(!interrupted.is_silent());
-        let json: serde_json::Value =
-            serde_json::from_str(&interrupted.to_json().expect("json")).expect("parse");
-        assert_eq!(json["error"]["code"], "interrupted");
     }
 
     #[test]

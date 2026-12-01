@@ -701,8 +701,9 @@ identity (see the probe under `apvm site`). Full reference:
   step — never with `--dry-run`; only then are the config, token and
   cache touched. Failed build: `build_failed`, nothing changed (missing
   branch/tag/commit, unknown release, unreadable config:
-  `invalid_input`). Ctrl-C during the build: build stopped, temp dir
-  removed, `interrupted`, exit 130. Binding that adds a reason asks again
+  `invalid_input`). A bare `N`/`#N` shows as `PR #N or branch N`. Ctrl-C
+  ends apvm at once; a temp dir it leaves is swept by a later build after
+  a day. Binding that adds a reason asks again
   (`confirmation_required` without a terminal, unless `-y`). A run that
   fails before its report ends its log with `failed: <code>: <message>`
   and prints `Log: <path>` on stderr.

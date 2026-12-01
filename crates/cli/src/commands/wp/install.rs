@@ -14,7 +14,7 @@
 //! variants needs `--variants`), shown as `Source  …`, planned with the
 //! slugs its builder declares, and built only once the plan is confirmed
 //! and some site runs a step ([`build`]: never with `--dry-run`; only
-//! then is apvm's instance made; Ctrl-C stops it, [`interrupt`]). A zip
+//! then is apvm's instance made). A zip
 //! of a slug the build installs too is refused before any site.
 //!
 //! Each zip is inspected locally first (plan §6.10: one plugin folder, its
@@ -44,7 +44,6 @@ use apvm_sites::{PluginHints, PluginPackage, VariantDetection, printable};
 use clap::{Args, ValueEnum};
 
 use self::build::{ApvmPackager, BuildContext, BuildEngine};
-use self::interrupt::CtrlC;
 use super::args::{FileModArgs, RunArgs, TargetArgs};
 use super::lifecycle::{self, Job, RunNotes, RunWarning};
 use super::list::Context;
@@ -52,7 +51,6 @@ use crate::commands::build::SourceArgs;
 use crate::commands::inventory::{Console, Failure, FlagMap, Terminal, table};
 
 pub mod build;
-pub mod interrupt;
 
 /// Where the library places refused package sources (`sources[i]`), as
 /// `wp install`'s flags ([`name_flags`](crate::commands::inventory::name_flags)).
@@ -202,7 +200,7 @@ impl InstallArgs {
             Err(failure) => Err(failure),
         };
         let job = job.map(|(job, notes, packager)| {
-            let wrap = move |sites| BuildEngine::new(sites, packager, CtrlC::default());
+            let wrap = move |sites| BuildEngine::new(sites, packager);
             (job, notes, wrap)
         });
         lifecycle::execute_or_refuse_with(job, json, context, control_dir).await

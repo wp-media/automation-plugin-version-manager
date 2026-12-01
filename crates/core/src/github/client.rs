@@ -2,7 +2,7 @@
 
 use octocrab::Octocrab;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 
 use super::models::{PullRequest, Release, ReleaseAsset};
 
@@ -39,7 +39,21 @@ impl GitHubClient {
         self.token.clone()
     }
 
+    /// An anonymous client whose API root is `base_uri` (a local fake
+    /// GitHub in tests).
+    #[cfg(test)]
+    pub(crate) fn anonymous_at(base_uri: &str) -> Result<Self> {
+        let inner = Octocrab::builder().base_uri(base_uri)?.build()?;
+        Ok(Self { inner, token: None })
+    }
+
     /// Fetch a pull request by number.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::GitHub`] for any failure, a missing PR (HTTP 404) included:
+    /// the crate types the 404 as [`Error::RefNotFound`] where it resolves
+    /// references.
     pub async fn get_pull_request(
         &self,
         owner: &str,
@@ -509,6 +523,37 @@ fn names_commit(reference: &str, sha: &str) -> bool {
         .starts_with(&reference.to_ascii_lowercase())
 }
 
+/// Whether `error` is GitHub's HTTP 404: the resource does not exist (or,
+/// for a private repository, is not visible to the token).
+///
+/// # Arguments
+///
+/// * `error` - An error of a GitHub API call
+pub(crate) fn is_not_found(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::GitHub(octocrab::Error::GitHub { source, .. }) if source.status_code.as_u16() == 404
+    )
+}
+
+/// The error of a failed [`GitHubClient::get_pull_request`], worded
+/// `Failed to fetch PR #N: <cause>` (as `apvm build` has always shown it):
+/// [`Error::RefNotFound`] when GitHub answered 404 (no such PR, the user's
+/// to fix), else [`Error::Git`] (network, auth, rate limit, outage).
+///
+/// # Arguments
+///
+/// * `pr_number` - The PR that was fetched
+/// * `error` - Why the fetch failed
+pub(crate) fn pr_fetch_error(pr_number: u64, error: &Error) -> Error {
+    let message = format!("Failed to fetch PR #{pr_number}: {error}");
+    if is_not_found(error) {
+        Error::RefNotFound(message)
+    } else {
+        Error::Git(message)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -624,6 +669,39 @@ mod tests {
         // Not enough matching releases.
         assert_eq!(tag(2, true), None);
         assert!(GitHubClient::select_nth_release(&[], 0, false).is_none());
+    }
+
+    /// A missing PR (404) is `RefNotFound`; an outage, a refused token or
+    /// a rate limit is `Git`. Both keep `apvm build`'s wording.
+    #[tokio::test]
+    async fn a_missing_pr_is_typed_and_other_failures_stay_git() {
+        for (status, missing) in [(404, true), (500, false), (401, false), (403, false)] {
+            let client = super::super::fake::client_answering(status);
+            let error = client
+                .get_pull_request("o", "r", 7)
+                .await
+                .expect_err("the fake GitHub fails");
+            assert_eq!(is_not_found(&error), missing, "{status}: {error:?}");
+            let typed = pr_fetch_error(7, &error);
+            assert_eq!(
+                matches!(typed, Error::RefNotFound(_)),
+                missing,
+                "{status}: {typed:?}"
+            );
+            assert!(matches!(typed, Error::RefNotFound(_) | Error::Git(_)));
+            assert_eq!(
+                typed.to_string(),
+                format!("Git error: Failed to fetch PR #7: {error}")
+            );
+            // The fake's answer reached octocrab's parser (not a transport
+            // failure): its status is the one served.
+            assert!(
+                format!("{error:?}").contains(&format!("fake status {status}")),
+                "{error:?}"
+            );
+        }
+        // Not a GitHub answer at all.
+        assert!(!is_not_found(&Error::Git("x".into())));
     }
 
     #[tokio::test]

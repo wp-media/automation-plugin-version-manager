@@ -414,6 +414,7 @@ mod tests {
     fn environment_errors() -> Vec<apvm_core::Error> {
         vec![
             apvm_core::Error::Git("clone failed".to_string()),
+            apvm_core::Error::RefNotFound("Branch 'x' not found".to_string()),
             apvm_core::Error::Build("step failed".to_string()),
             apvm_core::Error::Project("x".to_string()),
             apvm_core::Error::PlatformUnsupported {
