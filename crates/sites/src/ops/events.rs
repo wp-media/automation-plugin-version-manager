@@ -1,8 +1,8 @@
 //! Command events (plan §6.4 Events): every remote command apvm sends to a
 //! site while planning or applying is reported as a
 //! [`SiteEvent::Command`]: the probe's scripts, the reads (`plugin list`,
-//! `REGULAR_PLUGINS`, `Requires Plugins`), the mutations and the boot
-//! check, a command whose transport failed included (its exit says how).
+//! `REGULAR_PLUGINS`, `Requires Plugins`, the multisite snippets), the
+//! mutations (installs included) and the boot check, a command whose transport failed included (its exit says how).
 //! [`SiteCommands`] runs them through a [`Session`] and reports each.
 
 use std::sync::{Mutex, PoisonError};
@@ -16,7 +16,7 @@ use crate::remote::call::call;
 use crate::remote::steps::{StepOutput, Steps, StepsError, split};
 use crate::remote::{BoxFuture, Execution, Exit, Nonce, Request, Script, StagedZip, Transport};
 use crate::session::{CommandRun, Read, Session, SitePlugins, SiteTarget, TargetOp};
-use crate::wp::{InstallMode, Slug, WpCommand, probe};
+use crate::wp::{InstallMode, PluginHeaders, Slug, SubsiteActivations, WpCommand, parse, probe};
 
 /// The label of the probe's scripts (several per probe, plan §6.2).
 pub(crate) const PROBE: &str = "probe";
@@ -62,6 +62,26 @@ pub(crate) fn install_label(zip: &StagedZip, mode: InstallMode) -> String {
     };
     format!("wp plugin install {}{force}", zip.path())
 }
+
+/// The label of `op` on `slug` on another site of the network
+/// (`wp --url=http://example.com/sub1/ plugin deactivate akismet`).
+///
+/// # Arguments
+///
+/// * `op` - The operation
+/// * `slug` - The plugin
+/// * `url` - The other site's URL
+pub(crate) fn subsite_label(op: TargetOp, slug: &Slug, url: &str) -> String {
+    let label = target_label(op, slug);
+    let command = label.strip_prefix("wp ").unwrap_or(&label);
+    format!("wp --url={url} {command}")
+}
+
+/// The label of `PLUGIN_HEADERS`.
+pub(crate) const PLUGIN_HEADERS: &str = "wp eval PLUGIN_HEADERS";
+
+/// The label of `SUBSITE_ACTIVATIONS`.
+pub(crate) const SUBSITE_ACTIVATIONS: &str = "wp eval SUBSITE_ACTIVATIONS";
 
 /// The label of a plugin read.
 ///
@@ -179,7 +199,7 @@ impl<'r> SiteCommands<'r> {
     }
 
     /// Install the staged zip `zip` (`wp plugin install <zip> [--force]`,
-    /// plan §6.7), reported as `label`.
+    /// plan §6.7), reported by [`install_label`].
     ///
     /// # Arguments
     ///
@@ -204,6 +224,79 @@ impl<'r> SiteCommands<'r> {
         let run = self.reported(&label, result)?;
         self.ran(&label, &run);
         Ok(run)
+    }
+
+    /// Run `op` on `target` on another site of the network
+    /// ([`Session::run_on_subsite`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `session` - The site's session
+    /// * `target` - The plugin, resolved in one of the session's lists
+    /// * `url` - The other site's URL
+    /// * `op` - What to run
+    ///
+    /// # Errors
+    ///
+    /// [`Session::run_on_subsite`]'s errors.
+    pub(crate) async fn run_on_subsite(
+        &self,
+        session: &Session<'_>,
+        target: &SiteTarget<'_>,
+        url: &str,
+        op: TargetOp,
+    ) -> Result<CommandRun> {
+        let label = subsite_label(op, target.slug(), url);
+        let run = self.reported(&label, session.run_on_subsite(target, url, op).await)?;
+        self.ran(&label, &run);
+        Ok(run)
+    }
+
+    /// `PLUGIN_HEADERS` ([`WpCommand::plugin_headers`]), parsed.
+    ///
+    /// # Arguments
+    ///
+    /// * `session` - The site's session
+    ///
+    /// # Errors
+    ///
+    /// [`Session::run`]'s errors, and the parser's.
+    pub(crate) async fn plugin_headers(&self, session: &Session<'_>) -> Result<PluginHeaders> {
+        let command = WpCommand::plugin_headers();
+        let run = self.reported(PLUGIN_HEADERS, session.run(&command).await)?;
+        self.ran(PLUGIN_HEADERS, &run);
+        parse::plugin_headers(&run.output()).map(|parsed| parsed.value)
+    }
+
+    /// `SUBSITE_ACTIVATIONS` ([`WpCommand::subsite_activations`]), parsed:
+    /// on the site's own URL, or on another site of the network
+    /// ([`Session::run_at`]; its [`SubsiteActivations::current`] says
+    /// which site that URL loaded).
+    ///
+    /// # Arguments
+    ///
+    /// * `session` - The site's session
+    /// * `url` - Another site's URL to run it on, if any
+    ///
+    /// # Errors
+    ///
+    /// [`Session::run`]'s errors, and the parser's.
+    pub(crate) async fn subsite_activations(
+        &self,
+        session: &Session<'_>,
+        url: Option<&str>,
+    ) -> Result<SubsiteActivations> {
+        let command = WpCommand::subsite_activations();
+        let (label, run) = match url {
+            Some(url) => (
+                format!("wp --url={url} eval SUBSITE_ACTIVATIONS"),
+                session.run_at(&command, url).await,
+            ),
+            None => (SUBSITE_ACTIVATIONS.to_string(), session.run(&command).await),
+        };
+        let run = self.reported(&label, run)?;
+        self.ran(&label, &run);
+        parse::subsite_activations(&run.output()).map(|parsed| parsed.value)
     }
 
     /// Run the boot check.

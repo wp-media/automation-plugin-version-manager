@@ -6,7 +6,8 @@
 //!
 //! 1. two sources of one slug (`variant_conflict`);
 //! 2. site gates: `--network` on a single site (every item, `invalid_input`),
-//!    multisite (`multisite_unsupported`), `DISALLOW_FILE_MODS`
+//!    multisite (`multisite_unsupported`, until P10.2 opens the crate's
+//!    `MULTISITE_MUTATIONS` gate), `DISALLOW_FILE_MODS`
 //!    (`file_mods_disallowed`), no WordPress user for lifecycle commands
 //!    (`wp_user_missing`, plan §6.16);
 //! 3. siblings that conflict when active, wanted active in one request
@@ -17,10 +18,17 @@
 //!    activation is the item's first step, else right before it (install,
 //!    reinstall, `reset --activate`: plan §6.3); notes on shared data and
 //!    replaced variants;
-//! 5. packages the site cannot run (`Requires PHP` / `Requires at least`
+//! 5. multisite rules (plan §6.11): a network-only plugin (its package's
+//!    `Network` header, else the site's `PLUGIN_HEADERS` read) is
+//!    activated with `--network` (a restore too, with a warning); before a
+//!    removal, every other site of the network that activated the plugin
+//!    on its own is deactivated there first (`--url=<subsite>`, pass 1,
+//!    verified by `SUBSITE_ACTIVATIONS`), and so is the current site's own
+//!    activation of a network-active plugin;
+//! 6. packages the site cannot run (`Requires PHP` / `Requires at least`
 //!    above the site's: `requirements_unmet`, checked again at bind for
 //!    builds);
-//! 6. order (`ops/order.rs`): deactivations, removals, installs,
+//! 7. order (`ops/order.rs`): deactivations, removals, installs,
 //!    activations in dependency order (a cycle blocks its plugins), with
 //!    pass-2 steps guarded by the family's pass-1 steps.
 //!
@@ -57,12 +65,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
+use std::num::NonZeroU64;
 
 use super::model::{
     Action, Activation, BlockReason, Cause, Disposition, IfInstalled, Installed, Now,
     OperationKind, OperationRequest, OwnCheck, PackageSource, PendingReads, Phase, PlanFacts,
     PlanItem, PlanNote, PlanOptions, PlanUser, PlanWarning, PluginSelection, Requirement,
-    SiteInput, SitePlan, SkipReason, Step, Undetermined, VariantConflict, Verify,
+    SiteInput, SitePlan, SkipReason, Step, SubsiteRef, Undetermined, VariantConflict, Verify,
 };
 use super::order::{self, DepInfo};
 use super::report::SiteFailure;
@@ -72,8 +81,16 @@ use crate::hints::PluginHints;
 use crate::package::{PluginPackage, VariantDetection};
 use crate::problem::{Problem, quoted};
 use crate::wp::{
-    ActivationScope, DeactivateMode, InstallMode, Lookup, PluginList, PluginRow, PluginStatus, Slug,
+    ActivationScope, DeactivateMode, InstallMode, Lookup, PluginList, PluginRow, PluginStatus,
+    Slug, SubsiteActivations,
 };
+
+/// Whether plans may change a multisite (plan D14). Closed until P10.2,
+/// which removes this gate: every mutating item on a multisite is then
+/// blocked (`multisite_unsupported`) before the multisite rules (plan
+/// §6.11) add their reads and steps, which this phase builds and tests
+/// behind it ([`plan_gated`]).
+pub(crate) const MULTISITE_MUTATIONS: bool = false;
 
 /// A plan whose build sources are not built yet: it can be shown and
 /// confirmed, not applied.
@@ -332,6 +349,30 @@ pub fn plan(
     hints: &PluginHints,
     sites: &[SiteInput],
 ) -> Result<BatchPlan<Unbound>> {
+    plan_gated(request, options, hints, sites, MULTISITE_MUTATIONS)
+}
+
+/// [`plan`], with the multisite gate open or closed: the multisite rules
+/// run behind the gate (tests open it until P10.2 removes it).
+///
+/// # Arguments
+///
+/// * `request` - What to do
+/// * `options` - Run options that change what is allowed
+/// * `hints` - What apvm knows about its plugins
+/// * `sites` - What each reachable site reports, in target order
+/// * `multisite_mutations` - Whether a multisite may be changed
+///
+/// # Errors
+///
+/// As [`plan`].
+pub(crate) fn plan_gated(
+    request: OperationRequest,
+    options: PlanOptions,
+    hints: &PluginHints,
+    sites: &[SiteInput],
+    multisite_mutations: bool,
+) -> Result<BatchPlan<Unbound>> {
     let kind = request.kind();
     let (op, sources) = split(request);
     check_selection(&op, hints)?;
@@ -352,6 +393,7 @@ pub fn plan(
         source_conflicts: &check.conflicts,
         options,
         hints,
+        multisite_mutations,
     };
     let drafts: Vec<SiteDraft> = sites.iter().map(|site| draft_site(&batch, site)).collect();
     let plans = drafts
@@ -479,6 +521,8 @@ struct Batch<'a> {
     options: PlanOptions,
     /// Plugin knowledge.
     hints: &'a PluginHints,
+    /// Whether a multisite may be changed ([`MULTISITE_MUTATIONS`]).
+    multisite_mutations: bool,
 }
 
 /// A site's plan before ordering, kept to finish it again at bind.
@@ -541,6 +585,17 @@ impl ItemDraft {
     /// Whether its steps will run.
     fn acts(&self) -> bool {
         self.item.disposition == Disposition::Act
+    }
+
+    /// Whether a step removes its plugin's data or files (uninstall,
+    /// reset, delete; a reinstall's removal).
+    fn removes(&self) -> bool {
+        self.steps.iter().any(|(_, action, _)| {
+            matches!(
+                action,
+                Action::Uninstall { .. } | Action::Reset { .. } | Action::Delete { .. }
+            )
+        })
     }
 
     /// Its activation step's slug and cause, if any.
@@ -657,7 +712,8 @@ fn describes_steps(note: &PlanNote) -> bool {
         | PlanNote::SiblingStaysActive { .. }
         | PlanNote::SharedDataKept { .. }
         | PlanNote::SharedDataRemoved { .. }
-        | PlanNote::SharedDataUnknown { .. } => true,
+        | PlanNote::SharedDataUnknown { .. }
+        | PlanNote::SubsiteActivationsNotRestored { .. } => true,
         PlanNote::VariantReplaced { .. } => false,
     }
 }
@@ -873,6 +929,8 @@ fn draft_site(batch: &Batch<'_>, input: &SiteInput) -> SiteDraft {
     block_sibling_conflicts(batch, &mut items);
     add_switches(batch, input, &mut items);
     add_shared_data_notes(batch, input, &mut items);
+    let (multisite, multisite_warnings) = multisite_rules(batch, input, &mut items);
+    warnings.extend(multisite_warnings);
     warnings.extend(no_load_warnings(input, &items));
     let regular = input.regular.is_none() && items.iter().any(ItemDraft::is_shadowed);
     let steps: Vec<Step> = items
@@ -889,6 +947,8 @@ fn draft_site(batch: &Batch<'_>, input: &SiteInput) -> SiteDraft {
     let pending_reads = PendingReads {
         requires: missing_requires(input, &items, &steps),
         regular,
+        headers: multisite.headers,
+        subsites: multisite.subsites,
     };
     SiteDraft {
         site: input.site.clone(),
@@ -1734,9 +1794,10 @@ fn apply_gates(batch: &Batch<'_>, facts: &PlanFacts, items: &mut [ItemDraft]) {
         return;
     }
     let file_mods = facts.disallow_file_mods && !batch.options.allow_file_mods;
+    let multisite_closed = facts.multisite && !batch.multisite_mutations;
     for item in items.iter_mut().filter(|item| item.acts()) {
         let any = |test: fn(&Action) -> bool| item.steps.iter().any(|(_, a, _)| test(a));
-        let reason = if facts.multisite && any(Action::mutates) {
+        let reason = if multisite_closed && any(Action::mutates) {
             Some(BlockReason::MultisiteUnsupported)
         } else if file_mods && any(Action::changes_files) {
             Some(BlockReason::FileModsDisallowed)
@@ -1749,6 +1810,306 @@ fn apply_gates(batch: &Batch<'_>, facts: &PlanFacts, items: &mut [ItemDraft]) {
             item.block(reason);
         }
     }
+}
+
+/// The multisite reads a site's plan still needs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct MultisiteReads {
+    /// `PLUGIN_HEADERS`.
+    headers: bool,
+    /// `SUBSITE_ACTIVATIONS`.
+    subsites: bool,
+}
+
+/// Plan §6.11 on a multisite (nothing on a single site): network-only
+/// activations ([`network_only_activations`]) and the deactivations on
+/// other sites of the network before a removal
+/// ([`subsite_deactivations`]).
+///
+/// # Arguments
+///
+/// * `batch` - The batch-wide inputs
+/// * `input` - What the site reports
+/// * `items` - The site's items
+///
+/// # Returns
+///
+/// The reads still missing, and the warnings the rules add.
+fn multisite_rules(
+    batch: &Batch<'_>,
+    input: &SiteInput,
+    items: &mut [ItemDraft],
+) -> (MultisiteReads, Vec<PlanWarning>) {
+    if !input.facts.multisite {
+        return (MultisiteReads::default(), Vec::new());
+    }
+    let (headers, warnings) = network_only_activations(batch.sources, input, items);
+    let reads = MultisiteReads {
+        headers,
+        subsites: subsite_deactivations(input, items),
+    };
+    (reads, warnings)
+}
+
+/// Make each site activation of a network-only plugin a network
+/// activation (`--network`, verified `active-network`): WP-CLI
+/// network-activates such a plugin whatever the flag (plan §3.5), so the
+/// step says what will happen. A package's `Network` header decides (an
+/// unbuilt one at [`BatchPlan::bind`]); an installed plugin's comes from
+/// the site's `PLUGIN_HEADERS` read, and a plugin that read does not list
+/// is `undetermined`. A restore of a site activation is never widened
+/// silently: it becomes `--network` too, with a
+/// [`PlanWarning::NetworkOnlyRestore`] (the plugin was active on this
+/// site alone).
+///
+/// # Arguments
+///
+/// * `sources` - The batch's sources
+/// * `input` - What the site reports
+/// * `items` - The site's items
+///
+/// # Returns
+///
+/// Whether the `PLUGIN_HEADERS` read is still missing, and the warnings.
+fn network_only_activations(
+    sources: &[PlannedSource],
+    input: &SiteInput,
+    items: &mut [ItemDraft],
+) -> (bool, Vec<PlanWarning>) {
+    let mut missing = false;
+    let mut warnings = Vec::new();
+    for item in items.iter_mut().filter(|item| item.acts()) {
+        if !item
+            .steps
+            .iter()
+            .any(|(_, action, _)| site_activation(action))
+        {
+            continue;
+        }
+        let network = match item.item.source.and_then(|index| sources.get(index)) {
+            Some(source) => source.package().map(|package| package.headers().network),
+            None => match (&item.item.now, &input.headers) {
+                (Now::Installed(installed), Some(headers)) => {
+                    let Some(network) = headers.network_only(&installed.file) else {
+                        item.block(BlockReason::Undetermined(Undetermined::NetworkOnlyUnknown));
+                        continue;
+                    };
+                    Some(network)
+                }
+                (Now::Installed(_), None) => {
+                    missing = true;
+                    None
+                }
+                _ => None,
+            },
+        };
+        if network == Some(true) {
+            let restored = item
+                .steps
+                .iter_mut()
+                .fold(false, |restored, (_, action, verify)| {
+                    to_network(action, verify) | restored
+                });
+            if restored {
+                warnings.push(PlanWarning::NetworkOnlyRestore {
+                    slug: item.item.slug.clone(),
+                });
+            }
+        }
+    }
+    (missing, warnings)
+}
+
+/// Whether `action` is a site activation (requested or a restore): the
+/// activations a network-only header turns into network activations.
+///
+/// # Arguments
+///
+/// * `action` - The step's action
+fn site_activation(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::Activate {
+            scope: ActivationScope::Site,
+            ..
+        }
+    )
+}
+
+/// Turn a site activation ([`site_activation`]) into a network activation;
+/// any other step is left as it is.
+///
+/// # Arguments
+///
+/// * `action` - The step's action
+/// * `verify` - The step's predicate
+///
+/// # Returns
+///
+/// Whether it was a restore (the plan must say the scope widens).
+fn to_network(action: &mut Action, verify: &mut Verify) -> bool {
+    if !site_activation(action) {
+        return false;
+    }
+    let Action::Activate { scope, cause, .. } = action else {
+        return false;
+    };
+    *scope = ActivationScope::Network;
+    *verify = Verify::Active(ActivationScope::Network);
+    *cause == Cause::Restore
+}
+
+/// Before each removal (uninstall, reset, delete, reinstall), deactivate
+/// the plugin on every other site of the network that activated it on its
+/// own (plan §6.11, D14: never remove the files or data of a plugin a
+/// subsite runs): pass-1 steps after the item's own deactivation (a
+/// network-active plugin must be network-deactivated before WP-CLI
+/// deactivates it on one site), each verified by re-reading
+/// `SUBSITE_ACTIVATIONS`. A network-active plugin that the current site
+/// also activated on its own is deactivated there too
+/// ([`own_site_deactivation`]). A site whose URL apvm cannot pass as
+/// `--url` blocks the item (`undetermined`). A reinstall notes the sites
+/// whose own activation it does not restore
+/// ([`PlanNote::SubsiteActivationsNotRestored`]).
+///
+/// # Arguments
+///
+/// * `input` - What the site reports
+/// * `items` - The site's items
+///
+/// # Returns
+///
+/// Whether the `SUBSITE_ACTIVATIONS` read is still missing.
+fn subsite_deactivations(input: &SiteInput, items: &mut [ItemDraft]) -> bool {
+    let mut missing = false;
+    for item in items
+        .iter_mut()
+        .filter(|item| item.acts() && item.removes())
+    {
+        let Now::Installed(installed) = &item.item.now else {
+            continue;
+        };
+        let file = installed.file.clone();
+        let Some(network) = &input.subsites else {
+            missing = true;
+            continue;
+        };
+        let cause = if item.item.source.is_some() {
+            Cause::Reinstall
+        } else {
+            Cause::Requested
+        };
+        let steps = match subsite_steps(&item.item.slug, &file, network, &cause) {
+            Ok(steps) => steps,
+            Err(id) => {
+                item.block(BlockReason::Undetermined(
+                    Undetermined::SubsiteUnreachable { id },
+                ));
+                continue;
+            }
+        };
+        let mut dropped: Vec<NonZeroU64> = steps
+            .iter()
+            .filter_map(|(_, action, _)| match action {
+                Action::DeactivateSubsite { subsite, .. } => Some(subsite.id),
+                _ => None,
+            })
+            .collect();
+        if own_site_deactivation(item, network, &file) {
+            dropped.push(network.current());
+        }
+        let at = item
+            .steps
+            .iter()
+            .position(|(phase, _, _)| *phase != Phase::Deactivate)
+            .unwrap_or(item.steps.len());
+        item.steps.splice(at..at, steps);
+        if cause == Cause::Reinstall && !dropped.is_empty() {
+            dropped.sort_unstable();
+            item.item
+                .notes
+                .push(PlanNote::SubsiteActivationsNotRestored { sites: dropped });
+        }
+    }
+    missing
+}
+
+/// When the item network-deactivates its plugin and the current site's
+/// own `active_plugins` also names it, WordPress still shows it `active`
+/// there afterwards (`is_plugin_active()` reads both lists): the network
+/// step then expects `active` (site scope), and a site deactivation on
+/// the current site follows it, verified `inactive`.
+///
+/// # Arguments
+///
+/// * `item` - The item (its steps are changed)
+/// * `network` - The `SUBSITE_ACTIVATIONS` read
+/// * `file` - The plugin's main file
+///
+/// # Returns
+///
+/// Whether the site deactivation was added.
+fn own_site_deactivation(item: &mut ItemDraft, network: &SubsiteActivations, file: &str) -> bool {
+    let own = network
+        .site(network.current())
+        .is_some_and(|site| site.is_active(file));
+    if !own {
+        return false;
+    }
+    let slug = item.item.slug.clone();
+    let Some(at) = item.steps.iter().position(|(phase, action, _)| {
+        *phase == Phase::Deactivate
+            && matches!(action, Action::Deactivate { slug: s, scope: ActivationScope::Network, .. } if *s == slug)
+    }) else {
+        return false;
+    };
+    let Some((_, Action::Deactivate { mode, cause, .. }, verify)) = item.steps.get_mut(at) else {
+        return false;
+    };
+    *verify = Verify::Active(ActivationScope::Site);
+    let step = deactivate(&slug, ActivationScope::Site, *mode, cause.clone());
+    item.steps.insert(at + 1, step);
+    true
+}
+
+/// The deactivations of `slug` (main file `file`) on the other sites of
+/// `network` that activated it on their own, by blog ID.
+///
+/// # Arguments
+///
+/// * `slug` - The plugin
+/// * `file` - Its main file
+/// * `network` - The `SUBSITE_ACTIVATIONS` read
+/// * `cause` - Why
+///
+/// # Errors
+///
+/// The blog ID of the first such site without a usable URL.
+fn subsite_steps(
+    slug: &Slug,
+    file: &str,
+    network: &SubsiteActivations,
+    cause: &Cause,
+) -> std::result::Result<Vec<(Phase, Action, Verify)>, NonZeroU64> {
+    network
+        .active_elsewhere(file)
+        .map(|site| {
+            let url = site.url().ok_or(site.id())?;
+            let action = Action::DeactivateSubsite {
+                slug: slug.clone(),
+                subsite: SubsiteRef {
+                    id: site.id(),
+                    url: url.to_string(),
+                },
+                cause: cause.clone(),
+            };
+            Ok((
+                Phase::Deactivate,
+                action,
+                Verify::InactiveOnSubsite(site.id()),
+            ))
+        })
+        .collect()
 }
 
 /// Switch active conflicting siblings off before a requested activation
@@ -2211,17 +2572,33 @@ fn variant_mismatch(source: &PlannedSource, package: &PluginPackage) -> Option<S
 }
 
 /// Update a draft for the sources bound since it was made: each package's
-/// `Requires Plugins`, and the version a replaced variant becomes.
+/// `Requires Plugins`, the version a replaced variant becomes, and on a
+/// multisite a network-only package's activation (`--network`: WP-CLI
+/// would network-activate it anyway, plan §3.5; a restore of a site
+/// activation also gets [`PlanWarning::NetworkOnlyRestore`], which a plan
+/// confirmed before `bind` has not shown: P8.x must confirm again).
 ///
 /// # Arguments
 ///
 /// * `draft` - The site's draft
 /// * `sources` - The batch's sources, bound
 fn refresh_sources(draft: &mut SiteDraft, sources: &[PlannedSource]) {
-    for item in &mut draft.items {
+    for (index, item) in draft.items.iter_mut().enumerate() {
         let Some(source) = item.source.and_then(|index| sources.get(index)) else {
             continue;
         };
+        let network_only = source.package().is_some_and(|p| p.headers().network);
+        if draft.facts.multisite && network_only {
+            let mut restored = false;
+            for step in draft.steps.iter_mut().filter(|step| step.item == index) {
+                restored |= to_network(&mut step.action, &mut step.verify);
+            }
+            if restored {
+                draft.warnings.push(PlanWarning::NetworkOnlyRestore {
+                    slug: item.slug.clone(),
+                });
+            }
+        }
         draft.deps.insert(item.slug.clone(), source_deps(source));
         for note in &mut item.notes {
             if let PlanNote::VariantReplaced { to_version, .. } = note {

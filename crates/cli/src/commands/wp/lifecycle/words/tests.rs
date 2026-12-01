@@ -239,7 +239,8 @@ fn notes_say_what_the_family_guards_do() {
                 sibling: sibling.clone(),
             },
             "sibling_stays_active",
-            "backwpup stays active too: only one edition runs per request",
+            "backwpup stays active too: only one edition runs per request, backwpup-pro \
+             (WordPress loads it first)",
         ),
         (
             PlanNote::SharedDataKept {
@@ -286,8 +287,30 @@ fn notes_say_what_the_family_guards_do() {
         ),
     ];
     for (planned, kind, text) in cases {
-        assert_eq!(note(&planned), (kind, text.to_string()));
+        assert_eq!(
+            note(&planned, &slug("backwpup-pro")),
+            (kind, text.to_string())
+        );
     }
+}
+
+#[test]
+fn the_sibling_wordpress_loads_first_is_the_first_folder() {
+    let (free, pro) = (slug("backwpup"), slug("backwpup-pro"));
+    // `-` sorts before `/`: pro's folder comes first, either way round.
+    assert_eq!(loads_first(&free, &pro), &pro);
+    assert_eq!(loads_first(&pro, &free), &pro);
+    let (a, b) = (slug("a"), slug("b"));
+    assert_eq!(loads_first(&b, &a), &a);
+    // A folder named like a prefix of the other: `/` sorts before letters.
+    let (short, long) = (slug("guard"), slug("guarded"));
+    assert_eq!(loads_first(&long, &short), &short);
+    let stays = PlanNote::SiblingStaysActive { sibling: free };
+    assert_eq!(
+        note(&stays, &pro).1,
+        "backwpup stays active too: only one edition runs per request, backwpup-pro \
+         (WordPress loads it first)"
+    );
 }
 
 #[test]
@@ -501,6 +524,61 @@ fn site_lock_warnings_and_same_install_have_their_kinds() {
             "a, b are one WordPress install (/srv/wp/wp-content/plugins): they share its site \
              lock, so they are changed one after the other, and the operation runs once per \
              site"
+                .into()
+        )
+    );
+}
+
+#[test]
+fn multisite_steps_notes_and_warnings_name_the_sites() {
+    let subsite = apvm_sites::ops::model::SubsiteRef {
+        id: NonZeroU64::new(2).unwrap(),
+        url: "http://multi.test/sub\u{1b}1/".into(),
+    };
+    let action = Action::DeactivateSubsite {
+        slug: slug("a"),
+        subsite,
+        cause: Cause::Requested,
+    };
+    // The URL comes from the site: escaped.
+    assert_eq!(
+        step_text(&action, &slug("a")),
+        "deactivate on site 2 (http://multi.test/sub\\u{1b}1/)"
+    );
+    assert_eq!(
+        done_text(&action, &slug("a")),
+        "deactivated on site 2 (http://multi.test/sub\\u{1b}1/)"
+    );
+    assert_eq!(action_kind(&action), "deactivate_subsite");
+    let ids = |n: &[u64]| n.iter().map(|n| NonZeroU64::new(*n).unwrap()).collect();
+    assert_eq!(
+        note(
+            &PlanNote::SubsiteActivationsNotRestored {
+                sites: ids(&[2, 3])
+            },
+            &slug("a")
+        ),
+        (
+            "subsite_activations_not_restored",
+            "a is deactivated on sites 2, 3 of the network, which had activated it on their \
+             own, and not activated there again"
+                .into()
+        )
+    );
+    assert!(
+        note(
+            &PlanNote::SubsiteActivationsNotRestored { sites: ids(&[4]) },
+            &slug("a")
+        )
+        .1
+        .starts_with("a is deactivated on site 4 of")
+    );
+    assert_eq!(
+        warning(&PlanWarning::NetworkOnlyRestore { slug: slug("a") }),
+        (
+            "network_only_restore",
+            "a was active on this site alone, but it is network-only: it is re-activated \
+             network-wide (WordPress activates it on every site of the network)"
                 .into()
         )
     );

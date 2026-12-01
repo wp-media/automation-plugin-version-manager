@@ -6,7 +6,11 @@
 //!
 //! Pure: no I/O. The ownership check (`Verify::Owned`) and the boot check
 //! (`Verify::Boots`) are not plugin-list predicates; the executor runs
-//! them itself.
+//! them itself. A deactivation on another site of a multisite network is
+//! verified by `SUBSITE_ACTIVATIONS` instead ([`Observed::Subsite`],
+//! plan §6.11).
+
+use std::num::NonZeroU64;
 
 use crate::ops::model::{Action, Undetermined, Verify};
 use crate::package::PluginPackage;
@@ -30,9 +34,34 @@ pub enum Observed {
     },
     /// The list cannot tell (never read as absent, plan §9).
     Undetermined(Undetermined),
+    /// Whether another site of a multisite network activated the plugin on
+    /// its own (`SUBSITE_ACTIVATIONS`).
+    Subsite {
+        /// The site's blog ID.
+        id: NonZeroU64,
+        /// Whether its own activations name the plugin.
+        active: bool,
+    },
 }
 
 impl Observed {
+    /// Whether site `id` of `network` activated the plugin whose main file
+    /// is `file` on its own (a site the read does not list has not).
+    ///
+    /// # Arguments
+    ///
+    /// * `network` - The `SUBSITE_ACTIVATIONS` read
+    /// * `id` - The site's blog ID
+    /// * `file` - The plugin's main file
+    pub(crate) fn on_subsite(
+        network: &crate::wp::SubsiteActivations,
+        id: NonZeroU64,
+        file: &str,
+    ) -> Self {
+        let active = network.site(id).is_some_and(|site| site.is_active(file));
+        Self::Subsite { id, active }
+    }
+
     /// What a lookup in a site's list says.
     ///
     /// # Arguments
@@ -72,6 +101,8 @@ impl std::fmt::Display for Observed {
                 }
             }
             Self::Undetermined(why) => write!(f, "undetermined: {why}"),
+            Self::Subsite { id, active: true } => write!(f, "active on site {id}"),
+            Self::Subsite { id, active: false } => write!(f, "not active on site {id}"),
         }
     }
 }
@@ -89,6 +120,10 @@ pub(crate) enum Expect {
     AnyActive,
     /// Installed as a regular plugin, in any status.
     AnyRegular,
+    /// Activated on its own by this site of the network.
+    ActiveOnSubsite(NonZeroU64),
+    /// Not activated on its own by this site of the network.
+    InactiveOnSubsite(NonZeroU64),
     /// Installed from a package: its main file and version, active in this
     /// scope or inactive (`None`).
     Package {
@@ -109,6 +144,13 @@ impl Expect {
     ///
     /// * `observed` - What the list shows
     pub(crate) fn holds(&self, observed: &Observed) -> bool {
+        if let Observed::Subsite { id, active } = observed {
+            return match self {
+                Self::ActiveOnSubsite(want) => want == id && *active,
+                Self::InactiveOnSubsite(want) => want == id && !*active,
+                _ => false,
+            };
+        }
         let Observed::Installed {
             status,
             version,
@@ -123,6 +165,7 @@ impl Expect {
             Self::Active(scope) => ActivationScope::of(status) == Some(*scope),
             Self::AnyActive => ActivationScope::of(status).is_some(),
             Self::AnyRegular => status.is_regular(),
+            Self::ActiveOnSubsite(_) | Self::InactiveOnSubsite(_) => false,
             Self::Package {
                 scope,
                 file: want_file,
@@ -149,6 +192,8 @@ impl std::fmt::Display for Expect {
             Self::Active(ActivationScope::Site) | Self::AnyActive => ("active", None),
             Self::Active(ActivationScope::Network) => ("network-active", None),
             Self::AnyRegular => ("installed", None),
+            Self::ActiveOnSubsite(id) => return write!(f, "active on site {id}"),
+            Self::InactiveOnSubsite(id) => return write!(f, "not active on site {id}"),
             Self::Package {
                 scope,
                 file,
@@ -189,7 +234,8 @@ pub(crate) fn expect_before(action: &Action, verify: Verify) -> Expect {
         | Action::Uninstall { .. }
         | Action::Reset { .. }
         | Action::Delete { .. } => Expect::Inactive,
-        Action::Own { .. } => Expect::AnyRegular,
+        // Its subsite precondition is `subsite_before`'s, from another read.
+        Action::Own { .. } | Action::DeactivateSubsite { .. } => Expect::AnyRegular,
         Action::HealthCheck { .. } => Expect::AnyActive,
         Action::Install {
             mode: InstallMode::Fresh,
@@ -205,7 +251,24 @@ pub(crate) fn expect_before(action: &Action, verify: Verify) -> Expect {
     }
 }
 
-/// The state a step must leave, when a plugin list can show it.
+/// The state a deactivation on another site of the network must find
+/// there (`SUBSITE_ACTIVATIONS`), besides [`expect_before`]'s.
+///
+/// # Arguments
+///
+/// * `action` - The step's action
+///
+/// # Returns
+///
+/// `None` for every other action.
+pub(crate) fn subsite_before(action: &Action) -> Option<Expect> {
+    match action {
+        Action::DeactivateSubsite { subsite, .. } => Some(Expect::ActiveOnSubsite(subsite.id)),
+        _ => None,
+    }
+}
+
+/// The state a step must leave, when a read can show it.
 ///
 /// # Arguments
 ///
@@ -221,6 +284,7 @@ pub(crate) fn expect_after(verify: Verify, package: Option<&PluginPackage>) -> O
         Verify::Inactive => Some(Expect::Inactive),
         Verify::Absent => Some(Expect::Absent),
         Verify::Active(scope) => Some(Expect::Active(scope)),
+        Verify::InactiveOnSubsite(id) => Some(Expect::InactiveOnSubsite(id)),
         Verify::Installed(scope) => package.map(|package| Expect::Package {
             scope,
             file: package.main_file().to_string(),
