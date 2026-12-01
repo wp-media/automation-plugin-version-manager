@@ -113,6 +113,7 @@ fn run_args(dry_run: bool, yes: bool, json: bool) -> RunArgs {
         yes,
         json,
         jobs: default_jobs(),
+        lock_wait: apvm_sites::ops::lock::DEFAULT_LOCK_WAIT,
     }
 }
 
@@ -727,7 +728,13 @@ fn the_real_engine_and_terminal_refuse_unknown_sites_without_connecting() {
     let context = fixture.context();
     let control = fixture.logs.join("mux");
     let inventory = io::load(&fixture.inventory).expect("load");
-    let engine = ManagerEngine::new(inventory, &context, &control, default_jobs());
+    let engine = ManagerEngine::new(
+        inventory,
+        &context,
+        &control,
+        default_jobs(),
+        apvm_sites::ops::lock::DEFAULT_LOCK_WAIT,
+    );
     // The manager resolves targets before it connects.
     let unknown = Targets::new().with_sites(["nope"]);
     let planned = block_on(engine.plan(

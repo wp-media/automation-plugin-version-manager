@@ -6,11 +6,12 @@
 //! - [`PluginArgs`]: which plugins (`<SLUG>…`, `--project`, `--all
 //!   [--exclude]`), exactly one form.
 //! - [`RunArgs`]: what every command that changes sites shares
-//!   (`--dry-run`, `-y`, `--json`, `-j`).
+//!   (`--dry-run`, `-y`, `--json`, `-j`, `--lock-wait`).
 //! - [`slugs`]: plugin slugs typed on the command line, checked by the
 //!   library's rule and named as typed when refused.
 
 use std::num::NonZeroUsize;
+use std::time::Duration;
 
 use apvm_sites::ops::model::PluginSelection;
 use apvm_sites::ops::runner::{self, MAX_JOBS};
@@ -127,13 +128,8 @@ impl PluginArgs {
 
 /// What every command that changes sites shares (plan §5.1 RUN; the
 /// confirmation rules are [`lifecycle::confirm`](super::lifecycle::confirm)).
-/// `--lock-wait` arrives with the site lock (P6.4), `--allow-file-mods`
-/// with the commands it applies to.
+/// `--allow-file-mods` comes with the commands it applies to (P7.3, P8.3).
 #[derive(Args, Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by the lifecycle commands (P7.2–P7.4)")
-)]
 pub struct RunArgs {
     /// Print the plan; change nothing
     #[arg(long)]
@@ -147,6 +143,33 @@ pub struct RunArgs {
     /// Sites processed at once (at most 4 per server)
     #[arg(short = 'j', long, value_name = "N", default_value_t = default_jobs(), value_parser = jobs_parser)]
     pub jobs: NonZeroUsize,
+    /// Seconds to wait for a site another run is changing (its site lock)
+    // "60" is the library's `DEFAULT_LOCK_WAIT` (a test pins it).
+    #[arg(long, value_name = "SECS", default_value = "60", value_parser = lock_wait_parser)]
+    pub lock_wait: Duration,
+}
+
+/// The longest `--lock-wait`: a day. A lock nobody refreshes is broken
+/// after 30 minutes (plan §6.13); a longer wait only serves a run that
+/// keeps its lock refreshed, and a bound keeps a typo from waiting forever.
+pub const MAX_LOCK_WAIT_SECS: u64 = 86_400;
+
+/// Read `--lock-wait`: whole seconds from 0 (one try) to
+/// [`MAX_LOCK_WAIT_SECS`].
+///
+/// # Arguments
+///
+/// * `text` - The value typed
+///
+/// # Errors
+///
+/// A message clap shows when it is not one (exit 2).
+pub fn lock_wait_parser(text: &str) -> Result<Duration, String> {
+    text.parse::<u64>()
+        .ok()
+        .filter(|secs| *secs <= MAX_LOCK_WAIT_SECS)
+        .map(Duration::from_secs)
+        .ok_or_else(|| format!("must be a whole number of seconds from 0 to {MAX_LOCK_WAIT_SECS}"))
 }
 
 /// `typed` as slugs, in order.
@@ -199,6 +222,7 @@ fn slugs_at(typed: &[String], location: &str) -> Result<Vec<Slug>, Error> {
 mod tests {
     use super::*;
     use apvm_sites::Code;
+    use apvm_sites::ops::lock::DEFAULT_LOCK_WAIT;
     use clap::Parser;
 
     /// A command with the target flags only.
@@ -303,16 +327,46 @@ mod tests {
                 yes: false,
                 json: false,
                 jobs: default_jobs(),
+                lock_wait: DEFAULT_LOCK_WAIT,
             }
         );
-        let all = parse(&["--dry-run", "-y", "--json", "-j", "2"]).unwrap();
+        let all = parse(&["--dry-run", "-y", "--json", "-j", "2", "--lock-wait", "0"]).unwrap();
         assert!(all.dry_run && all.yes && all.json);
         assert_eq!(all.jobs.get(), 2);
+        assert_eq!(all.lock_wait, Duration::ZERO);
         assert!(parse(&["--yes"]).unwrap().yes);
         assert!(parse(&["--jobs", "8"]).is_ok());
         let error = parse(&["-j", "0"]).unwrap_err();
         assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
         assert_eq!(error.exit_code(), 2);
+    }
+
+    #[test]
+    fn lock_wait_is_whole_seconds_up_to_a_day() {
+        assert_eq!(lock_wait_parser("0").unwrap(), Duration::ZERO);
+        assert_eq!(lock_wait_parser("90").unwrap(), Duration::from_secs(90));
+        assert_eq!(
+            lock_wait_parser(&MAX_LOCK_WAIT_SECS.to_string()).unwrap(),
+            Duration::from_secs(MAX_LOCK_WAIT_SECS)
+        );
+        let too_long = (MAX_LOCK_WAIT_SECS + 1).to_string();
+        for bad in [
+            "-1",
+            "1.5",
+            "x",
+            "",
+            " 5",
+            &too_long,
+            "18446744073709551616",
+        ] {
+            assert_eq!(
+                lock_wait_parser(bad).unwrap_err(),
+                "must be a whole number of seconds from 0 to 86400",
+                "{bad}"
+            );
+        }
+        // The default is the library's.
+        assert_eq!(DEFAULT_LOCK_WAIT, Duration::from_secs(60));
     }
 
     #[test]

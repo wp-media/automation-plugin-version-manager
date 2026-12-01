@@ -1,7 +1,7 @@
 //! The shared plumbing of the commands that change sites (`apvm wp
-//! activate | deactivate | uninstall | reset | delete | ownership`, P7.1;
-//! the commands themselves are P7.2–P7.4): plan → show → confirm → apply
-//! → report (plan §4.4), with one run log per run.
+//! activate | deactivate | uninstall | reset | delete | ownership`; each
+//! command builds a [`Job`] and calls [`execute`]): plan → show → confirm
+//! → apply → report (plan §4.4), with one run log per run.
 //!
 //! ```text
 //! Resolving ─ inventory, targets ────────────────► refused (exit 1)
@@ -29,6 +29,7 @@ pub mod words;
 
 use std::num::NonZeroUsize;
 use std::path::Path;
+use std::time::Duration;
 
 use apvm_sites::ops::model::{OperationRequest, PlanOptions};
 use apvm_sites::ops::plan::{BatchPlan, Bound, Unbound};
@@ -59,12 +60,16 @@ pub struct Job<'a> {
     pub options: PlanOptions,
     /// The sites.
     pub targets: Targets,
-    /// `--dry-run`, `-y`, `--json`, `-j`.
+    /// `--dry-run`, `-y`, `--json`, `-j`, `--lock-wait`.
     pub run: RunArgs,
     /// The library's input locations, as the command's flags
     /// ([`name_flags`]: `project` → `--project`).
     pub flags: &'a FlagMap,
 }
+
+/// Where the library places refused plugin selections, as the flags of
+/// every lifecycle command ([`name_flags`]).
+pub const PLUGIN_FLAGS: &FlagMap = &[("plugins", "<SLUG>"), ("project", "--project")];
 
 /// What plans and applies: [`SiteManager`] on the real sites, a fake in
 /// tests.
@@ -101,7 +106,8 @@ pub struct ManagerEngine(SiteManager);
 impl ManagerEngine {
     /// A manager of `inventory`'s sites: strict host keys, shared
     /// connections in `control_dir` (or `/tmp/apvm-mux-<uid>` when too
-    /// long for a socket), `jobs` sites at once.
+    /// long for a socket), `jobs` sites at once, waiting up to `lock_wait`
+    /// for a busy site lock.
     ///
     /// # Arguments
     ///
@@ -109,16 +115,20 @@ impl ManagerEngine {
     /// * `context` - The plugin hints
     /// * `control_dir` - Where shared connections' sockets go
     /// * `jobs` - Sites at once
+    /// * `lock_wait` - How long to wait for a busy site lock
     pub fn new(
         inventory: Inventory,
         context: &Context<'_>,
         control_dir: &Path,
         jobs: NonZeroUsize,
+        lock_wait: Duration,
     ) -> Self {
         let ssh = SshOptions::new()
             .with_control_dir(control_dir)
             .with_tmp_control_fallback();
-        let options = SessionOptions::new(ssh).with_jobs(jobs);
+        let options = SessionOptions::new(ssh)
+            .with_jobs(jobs)
+            .with_lock_wait(lock_wait);
         Self(SiteManager::new(inventory, context.hints.clone(), options))
     }
 }
@@ -163,11 +173,46 @@ pub async fn execute(
     let progress = ProgressRenderer::stderr(false);
     let mut terminal = Terminal::new();
     let console = &mut terminal.console();
-    let (json, jobs) = (job.run.json, job.run.jobs);
-    let engine = |inventory| ManagerEngine::new(inventory, context, control_dir, jobs);
+    let RunArgs {
+        json,
+        jobs,
+        lock_wait,
+        ..
+    } = job.run;
+    let engine = |inventory| ManagerEngine::new(inventory, context, control_dir, jobs, lock_wait);
     let result = run(job, context, console, &progress, engine).await;
     print_json_failure(&result, json, console);
     result
+}
+
+/// Run the `job` a command's arguments make, or report why they make none
+/// (a refused slug: exit 1, nothing reached; with `--json` also as a JSON
+/// document).
+///
+/// # Arguments
+///
+/// * `job` - The job, or the arguments' refusal
+/// * `json` - `--json`
+/// * `context` - The inventory, log directory and hints
+/// * `control_dir` - Where shared connections' sockets go
+///
+/// # Errors
+///
+/// The refusal, or [`execute`]'s.
+pub async fn execute_or_refuse(
+    job: Result<Job<'_>, Failure>,
+    json: bool,
+    context: &Context<'_>,
+    control_dir: &Path,
+) -> Result<(), Failure> {
+    match job {
+        Ok(job) => execute(job, context, control_dir).await,
+        Err(failure) => {
+            let result = Err(failure);
+            print_json_failure(&result, json, &mut Terminal::new().console());
+            result
+        }
+    }
 }
 
 /// How a run ended before its output.

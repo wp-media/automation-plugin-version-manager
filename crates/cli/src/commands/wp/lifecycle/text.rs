@@ -25,6 +25,7 @@ use std::path::Path;
 use apvm_sites::ops::model::{Disposition, PlanItem, PlanWarning, SitePlan};
 use apvm_sites::ops::plan::BatchPlan;
 use apvm_sites::ops::report::{ItemReport, Outcome, Report, SiteError, SiteFailure, SiteReport};
+use apvm_sites::wp::Slug;
 use apvm_sites::{Code, printable};
 
 use super::confirm::Confirmation;
@@ -191,7 +192,7 @@ fn site_notes(site: &SitePlan) -> String {
     let mut text = String::new();
     for item in &site.items {
         for note in &item.notes {
-            let (_, note) = words::note(note);
+            let (_, note) = words::note(note, &item.slug);
             text.push_str(&format!("  note: {} {}: {note}\n", site.site, item.slug));
         }
     }
@@ -337,8 +338,25 @@ fn done_steps(site: &str, item: &ItemReport, steps: &PlanRecord) -> String {
         .join(" · ")
 }
 
+/// How to recover a site an activation broke (plan §6.14): deactivate the
+/// plugin without loading it. Site ids and slugs are allowlisted, so the
+/// command can be pasted as is.
+///
+/// # Arguments
+///
+/// * `site` - The site id
+/// * `slug` - The plugin that broke it
+pub fn recovery(site: &str, slug: &Slug) -> String {
+    format!(
+        "apvm wp deactivate {slug} -s {} --no-load (the plugin is not loaded, so its \
+         deactivation hook does not run)",
+        printable(site)
+    )
+}
+
 /// The lines under an item's row: for an item that is not a success, what
-/// it already changed and where it stopped; any sibling switched off and
+/// it already changed, where it stopped and, after a failed boot check,
+/// how to recover the site; any sibling switched off and
 /// not turned back on; its warnings.
 ///
 /// # Arguments
@@ -372,6 +390,9 @@ fn item_details(site: &str, item: &ItemReport, steps: &PlanRecord) -> String {
             if let Some(observed) = &failure.observed {
                 line("site shows", printable(&observed.to_string()));
             }
+        }
+        if item.code == Some(Code::HealthCheckFailed) {
+            line("recover", recovery(site, &item.slug));
         }
     }
     if !item.switched_off.is_empty() {

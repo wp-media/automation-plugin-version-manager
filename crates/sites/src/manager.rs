@@ -266,7 +266,7 @@ impl SiteManager {
     /// # Errors
     ///
     /// Bad targets ([`Inventory::resolve_targets`]) or a request no site
-    /// can satisfy ([`plan`]).
+    /// can satisfy ([`plan`]); both before any site is contacted.
     pub async fn plan(
         &self,
         request: OperationRequest,
@@ -275,6 +275,9 @@ impl SiteManager {
         reporter: &dyn SiteReporter,
     ) -> Result<BatchPlan<Unbound>> {
         let resolved = self.inventory.resolve_targets(targets)?;
+        // The planner refuses such a request (no slug, an unknown project,
+        // a bad source) whatever the sites hold: ask it with none first.
+        plan(request.clone(), options, &self.hints, &[])?;
         let transports = self.transports_for(&resolved.sites);
         let runner = Runner::new(self.jobs).with_retries(self.read_retries);
         let runs = runner
