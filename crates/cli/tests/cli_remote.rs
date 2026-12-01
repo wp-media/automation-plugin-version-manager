@@ -1340,7 +1340,9 @@ fn wp_is_active_and_is_installed_answer_by_exit_code_and_quiet_prints_nothing() 
 fn wp_status_refuses_bad_input_before_connecting() {
     let Some(lab) = Lab::new() else { return };
     lab.variant_sites();
-    let refusals: [(&[&str], i32, &str); 6] = [
+    // Every refusal before a connection exits 2: 1 only ever means "not
+    // met" (plan §5.5).
+    let refusals: [(&[&str], i32, &str); 9] = [
         (
             &["wp", "status", "-s", "de"],
             2,
@@ -1353,7 +1355,7 @@ fn wp_status_refuses_bad_input_before_connecting() {
         ),
         (
             &["wp", "status", "-s", "de", "x", "--variant", "pro-xx"],
-            1,
+            2,
             "--variant: unknown variant 'pro-xx' (known: ",
         ),
         (
@@ -1368,18 +1370,29 @@ fn wp_status_refuses_bad_input_before_connecting() {
                 "--version",
                 "1",
             ],
-            1,
+            2,
             "--expect: an absent plugin has no version or variant to expect",
         ),
         (
             &["wp", "status", "-s", "de", "--project", "nope"],
-            1,
+            2,
             "--project: unknown apvm project 'nope' (known: ",
         ),
         (
             &["wp", "is-installed", "-s", "ghost", "x", "--quiet"],
-            1,
+            2,
             "--site: ",
+        ),
+        (&["wp", "is-active", "-g", "nogroup", "x"], 2, "--group: "),
+        (
+            &["wp", "status", "-s", "de", "My Plugin"],
+            2,
+            "<SLUG>: 'My Plugin' ",
+        ),
+        (
+            &["wp", "status", "-s", "de", "--all", "--exclude", "y z"],
+            2,
+            "--exclude: 'y z' ",
         ),
     ];
     for (args, code, message) in refusals {
@@ -1398,7 +1411,27 @@ fn wp_status_refuses_bad_input_before_connecting() {
         "pro-xx",
         "--json",
     ]);
-    assert_exit(&out, 1);
+    assert_exit(&out, 2);
     assert_eq!(json(&out)["error"]["code"], "invalid_input");
     assert!(lab.run_logs().is_empty(), "nothing ran, nothing logged");
+}
+
+#[test]
+fn wp_status_queries_refuse_a_missing_or_broken_inventory_with_exit_2() {
+    // No lab, no inventory: refused before any connection.
+    let sandbox = Sandbox::new();
+    let out = sandbox.run(&["wp", "is-active", "-s", "typo", "x", "--quiet"]);
+    assert_exit(&out, 2);
+    assert!(stderr(&out).contains("typo"), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "");
+    // An inventory that cannot be read: refused too, as JSON with --json.
+    let inventory = sandbox.inventory_file();
+    fs::create_dir_all(inventory.parent().expect("parent")).expect("dir");
+    fs::write(&inventory, "{ not json").expect("write");
+    let out = sandbox.run(&["wp", "status", "-s", "shop", "x", "--json"]);
+    assert_exit(&out, 2);
+    let doc: serde_json::Value = serde_json::from_str(&stdout(&out)).expect("JSON");
+    assert!(doc["error"]["code"].is_string(), "{doc}");
+    let out = sandbox.run(&["wp", "is-installed", "-s", "shop", "x"]);
+    assert_exit(&out, 2);
 }
