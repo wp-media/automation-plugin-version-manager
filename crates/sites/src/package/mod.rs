@@ -154,6 +154,19 @@ pub enum PackageDefect {
     /// The file name does not end in `.zip`.
     #[error("is not named '*.zip'")]
     NotZipName,
+    /// The file changed after its inspection: what was read to upload it
+    /// is not what was inspected, so it is never taken for the inspected
+    /// package.
+    #[error(
+        "changed after it was inspected (SHA-256 {found}, not the inspected {inspected}); \
+         run the command again to inspect it again"
+    )]
+    ChangedSinceInspection {
+        /// The SHA-256 at inspection, lowercase hex.
+        inspected: String,
+        /// The SHA-256 of the bytes read later, lowercase hex.
+        found: String,
+    },
     /// The file is larger than the limit.
     #[error("is larger than {max} bytes")]
     TooLarge {
@@ -520,7 +533,7 @@ fn read_capped(
 }
 
 /// `bytes` as lowercase hex.
-fn to_hex(bytes: &[u8]) -> String {
+pub(crate) fn to_hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     bytes
         .iter()

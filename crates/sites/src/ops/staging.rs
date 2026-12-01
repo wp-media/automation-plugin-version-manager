@@ -665,10 +665,17 @@ impl<'t> Staging<'t> {
     ///
     /// `staging_failed` (the upload command failed), a transport failure,
     /// a local zip that cannot be read ([`Error::InvalidInput`],
-    /// [`Error::UploadSource`]).
+    /// [`Error::UploadSource`]) or that changed since its inspection
+    /// ([`Error::PackageInvalid`], `package_invalid`: what was streamed is
+    /// hashed, [`Payload::Inspected`]).
     pub(crate) async fn send(&self, package: &PluginPackage, zip: &StagedZip) -> Result<()> {
         let script = UploadScript::tee(Nonce::random(), &self.site.identity, zip);
-        let payload = Payload::File(PathBuf::from(package.path()));
+        // Hashed as it streams: a zip changed since its inspection fails
+        // here, so it is never verified by size alone and installed.
+        let payload = Payload::Inspected {
+            path: PathBuf::from(package.path()),
+            sha256: package.sha256().to_string(),
+        };
         let request = Request::upload(script, payload, self.site.upload_timeout);
         let execution = self.transport.0.execute(&request).await?;
         let execution = finished(execution, self.site.upload_timeout)?;

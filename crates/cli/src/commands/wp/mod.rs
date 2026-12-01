@@ -7,6 +7,7 @@
 //! - [`list`]: `apvm wp list`, read-only.
 //! - [`status`]: `apvm wp status`, `is-installed`, `is-active`, read-only
 //!   assertions (exit 0 met, 1 not met, 2 refused, 3 undetermined).
+//! - [`install`]: `apvm wp install --zip`, plugin zips.
 //! - [`activate`], [`deactivate`]: `apvm wp activate | deactivate`.
 //! - [`uninstall`], [`reset`], [`delete`]: `apvm wp uninstall | reset |
 //!   delete`, two-phase removals.
@@ -25,6 +26,7 @@ pub mod activate;
 pub mod args;
 pub mod deactivate;
 pub mod delete;
+pub mod install;
 pub mod lifecycle;
 pub mod list;
 pub mod ownership;
@@ -66,6 +68,10 @@ enum WpAction {
     /// Whether plugins are active (exit 0 yes, 1 no, 2 refused, 3 cannot
     /// tell)
     IsActive(status::IsActiveArgs),
+    /// Install plugin zips, each uploaded, verified and owned like the
+    /// plugins directory (--activate to activate them; asks before
+    /// replacing, reinstalling or switching)
+    Install(install::InstallArgs),
     /// Activate plugins, each verified, then check that WordPress boots (an
     /// active sibling is switched off first unless --keep-siblings)
     Activate(activate::ActivateArgs),
@@ -100,6 +106,7 @@ impl WpArgs {
             WpAction::IsActive(args) => args.is_quiet(),
             WpAction::List(_)
             | WpAction::Status(_)
+            | WpAction::Install(_)
             | WpAction::Activate(_)
             | WpAction::Deactivate(_)
             | WpAction::Uninstall(_)
@@ -127,6 +134,7 @@ impl WpArgs {
             WpAction::Status(args) => args.execute(context, control_dir).await,
             WpAction::IsInstalled(args) => args.execute(context, control_dir).await,
             WpAction::IsActive(args) => args.execute(context, control_dir).await,
+            WpAction::Install(args) => args.execute(context, control_dir).await,
             WpAction::Activate(args) => args.execute(context, control_dir).await,
             WpAction::Deactivate(args) => args.execute(context, control_dir).await,
             WpAction::Uninstall(args) => args.execute(context, control_dir).await,
