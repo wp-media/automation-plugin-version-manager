@@ -801,6 +801,8 @@ impl<'a, 't> Executor<'a, 't> {
                 .map(|(planned, run)| item_report(planned, run))
                 .collect(),
             files_changed,
+            // `apply_site` names the probe's user.
+            wp_user: None,
         }
     }
 
