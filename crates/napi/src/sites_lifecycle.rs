@@ -6,6 +6,10 @@
 //!
 //! No method asks for a confirmation: a call is the intent (plan §11 "No
 //! prompts"), and `dryRun: true` returns the plan instead of applying it.
+//! `lockWaitSecs` is the CLI's `--lock-wait`: how long a site's apply
+//! waits for a busy site lock before `site_locked`.
+
+use std::time::Duration;
 
 use apvm_sites::ops::model::{Activation, OperationRequest, PlanOptions, PluginSelection};
 use napi::bindgen_prelude::Unknown;
@@ -13,6 +17,9 @@ use napi_derive::napi;
 
 use crate::sites_input::{Fields, present};
 use crate::sites_query::read_selection;
+
+/// The longest `lockWaitSecs` (a day), as the CLI's `--lock-wait`.
+pub const MAX_LOCK_WAIT_SECS: u32 = 86_400;
 
 /// A lifecycle method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,11 +54,23 @@ impl Verb {
     /// The keys its options may have.
     const fn keys(self) -> &'static [&'static str] {
         match self {
-            Self::Activate => &["network", "keepSiblings", "healthCheck", "dryRun"],
-            Self::Deactivate => &["noLoad", "dryRun"],
-            Self::Uninstall | Self::Delete => &["allowFileMods", "dryRun"],
-            Self::Reset => &["activate", "keepSiblings", "allowFileMods", "dryRun"],
-            Self::Ownership => &["fix", "dryRun"],
+            Self::Activate => &[
+                "network",
+                "keepSiblings",
+                "healthCheck",
+                "dryRun",
+                "lockWaitSecs",
+            ],
+            Self::Deactivate => &["noLoad", "dryRun", "lockWaitSecs"],
+            Self::Uninstall | Self::Delete => &["allowFileMods", "dryRun", "lockWaitSecs"],
+            Self::Reset => &[
+                "activate",
+                "keepSiblings",
+                "allowFileMods",
+                "dryRun",
+                "lockWaitSecs",
+            ],
+            Self::Ownership => &["fix", "dryRun", "lockWaitSecs"],
         }
     }
 }
@@ -82,6 +101,9 @@ pub struct JsActivateOptions {
     pub health_check: Option<bool>,
     /// Return the plan; change nothing. Default `false`.
     pub dry_run: Option<bool>,
+    /// How long each site's apply waits for a busy site lock before
+    /// `site_locked`, 0–86400 s (`0`: one try). Default 60.
+    pub lock_wait_secs: Option<u32>,
 }
 
 /// `deactivate()`'s options.
@@ -97,6 +119,9 @@ pub struct JsDeactivateOptions {
     pub no_load: Option<bool>,
     /// Return the plan; change nothing. Default `false`.
     pub dry_run: Option<bool>,
+    /// How long each site's apply waits for a busy site lock before
+    /// `site_locked`, 0–86400 s (`0`: one try). Default 60.
+    pub lock_wait_secs: Option<u32>,
 }
 
 /// `uninstall()`'s and `deletePlugins()`'s options.
@@ -112,6 +137,9 @@ pub struct JsRemoveOptions {
     pub allow_file_mods: Option<bool>,
     /// Return the plan; change nothing. Default `false`.
     pub dry_run: Option<bool>,
+    /// How long each site's apply waits for a busy site lock before
+    /// `site_locked`, 0–86400 s (`0`: one try). Default 60.
+    pub lock_wait_secs: Option<u32>,
 }
 
 /// `reset()`'s options.
@@ -133,6 +161,9 @@ pub struct JsResetOptions {
     pub allow_file_mods: Option<bool>,
     /// Return the plan; change nothing. Default `false`.
     pub dry_run: Option<bool>,
+    /// How long each site's apply waits for a busy site lock before
+    /// `site_locked`, 0–86400 s (`0`: one try). Default 60.
+    pub lock_wait_secs: Option<u32>,
 }
 
 /// `ownership()`'s options.
@@ -149,6 +180,9 @@ pub struct JsOwnershipOptions {
     pub fix: Option<bool>,
     /// Return the plan; change nothing. Default `false`.
     pub dry_run: Option<bool>,
+    /// How long each site's apply waits for a busy site lock before
+    /// `site_locked`, 0–86400 s (`0`: one try). Default 60.
+    pub lock_wait_secs: Option<u32>,
 }
 
 /// A lifecycle call, read: what to plan, how, and whether to apply it.
@@ -160,6 +194,9 @@ pub struct Operation {
     pub options: PlanOptions,
     /// Return the plan instead of applying it.
     pub dry_run: bool,
+    /// How long a site's apply waits for a busy lock (`None`: the
+    /// manager's, 60 s).
+    pub lock_wait: Option<Duration>,
 }
 
 /// The options as read: each flag given or not.
@@ -181,6 +218,8 @@ struct Flags {
     fix: bool,
     /// `dryRun`.
     dry_run: bool,
+    /// `lockWaitSecs` (`None`: not given).
+    lock_wait: Option<Duration>,
 }
 
 /// Read a lifecycle call's plugins and options.
@@ -194,7 +233,8 @@ struct Flags {
 /// # Errors
 ///
 /// A message for a missing or bad selection, a non-record, an unknown key
-/// (another method's included), a wrong type, or `keepSiblings` without
+/// (another method's included), a wrong type, `lockWaitSecs` not a whole
+/// number from 0 to [`MAX_LOCK_WAIT_SECS`], or `keepSiblings` without
 /// `activate` on `reset()`.
 pub fn read_operation(
     verb: Verb,
@@ -209,7 +249,8 @@ pub fn read_operation(
 ///
 /// # Errors
 ///
-/// A message for a non-record, an unknown key or a non-boolean value.
+/// A message for a non-record, an unknown key, a non-boolean flag or a
+/// bad `lockWaitSecs`.
 fn read_flags(verb: Verb, options: Option<Unknown<'_>>) -> Result<Flags, String> {
     let Some(value) = present(options)? else {
         return Ok(Flags::default());
@@ -225,6 +266,9 @@ fn read_flags(verb: Verb, options: Option<Unknown<'_>>) -> Result<Flags, String>
         allow_file_mods: flag("allowFileMods")?,
         fix: flag("fix")?,
         dry_run: flag("dryRun")?,
+        lock_wait: fields
+            .integer("lockWaitSecs", MAX_LOCK_WAIT_SECS)?
+            .map(|secs| Duration::from_secs(u64::from(secs))),
     })
 }
 
@@ -273,6 +317,7 @@ fn operation(verb: Verb, plugins: PluginSelection, flags: Flags) -> Result<Opera
             allow_file_mods: flags.allow_file_mods,
         },
         dry_run: flags.dry_run,
+        lock_wait: flags.lock_wait,
     })
 }
 
@@ -304,6 +349,7 @@ mod tests {
                 },
                 options: PlanOptions::default(),
                 dry_run: false,
+                lock_wait: None,
             }
         );
     }
@@ -315,10 +361,12 @@ mod tests {
             keep_siblings: true,
             health_check: Some(false),
             dry_run: true,
+            lock_wait: Some(Duration::ZERO),
             ..Flags::default()
         };
         let run = operation(Verb::Activate, akismet(), flags).unwrap();
         assert!(run.dry_run);
+        assert_eq!(run.lock_wait, Some(Duration::ZERO), "0: one try");
         assert_eq!(
             run.request,
             OperationRequest::Activate {
@@ -417,6 +465,7 @@ mod tests {
             Verb::Ownership,
         ] {
             assert!(verb.keys().contains(&"dryRun"), "{verb:?}");
+            assert!(verb.keys().contains(&"lockWaitSecs"), "{verb:?}");
         }
     }
 }

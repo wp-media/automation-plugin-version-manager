@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { SiteManager } from '../index.js';
+import { JsExpectedState, SiteManager } from '../index.js';
 import type { JsPlanReport, JsReport } from '../index.js';
 import { existsSync, readdirSync, realpathSync } from 'node:fs';
 import { chmod, mkdir, writeFile } from 'node:fs/promises';
@@ -48,14 +48,15 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
 
   /**
    * A fresh site holding `plugins` (`SLUG STATUS` lines) with its own lock
-   * directory, an inventory of it (as site `shop`, plus `down`: refused),
-   * and a manager logging into its own directory.
+   * directory, an inventory of it (as site `shop`, with `record`'s fields,
+   * plus `down`: refused), and a manager logging into its own directory.
    */
   async function fresh(
     plugins: string,
     facts: object = {},
     server = 'lab',
     servers: object[] = [],
+    record: object = {},
   ): Promise<{ name: string; tmp: string; logDir: string; manager: SiteManager; inventory: string }> {
     sites += 1;
     const name = `site${sites}`;
@@ -65,7 +66,7 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
     await chmod(tmp, 0o700);
     const inventory = await lab.inventory(
       [
-        lab.site('shop', name, server, { remote_tmp_dir: tmp }),
+        lab.site('shop', name, server, { remote_tmp_dir: tmp, ...record }),
         lab.site('down', name, 'down', { remote_tmp_dir: tmp }),
       ],
       `${name}.json`,
@@ -262,6 +263,90 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
     expect(repaired.ownership!.findings.dirs).toMatchObject({ count: 0 });
   }, LIFECYCLE_TEST_TIMEOUT_MS);
 
+  it('status({ ownership: true }) is met, not met or undetermined, with the check', async () => {
+    const { name, manager } = await fresh('akismet active\n');
+    const shop = { sites: ['shop'] };
+    const akismet = { slugs: ['akismet'] };
+    // The plugin has every bit its plugins directory grants: met.
+    const met = await manager.status(shop, akismet, { ownership: true });
+    expect(met).toMatchObject({ verdict: 'met', ok: true });
+    expect(met.rows[0]).toMatchObject({ plugin: 'akismet', check: 'met', code: null });
+    expect(met.rows[0].ownership).toMatchObject({
+      entry: lab.path(`${name}/wp-content/plugins/akismet`),
+      commands: [],
+      repairs: [],
+      repairAllowed: false,
+      mirrorRoot: false,
+      precaution: null,
+    });
+    // The directory grants group write: the plugin lacks it, not met.
+    await chmod(lab.path(`${name}/wp-content/plugins`), 0o775);
+    const notMet = await manager.status(shop, akismet, { ownership: true, expect: JsExpectedState.Active });
+    expect(notMet).toMatchObject({ verdict: 'not_met', ok: false });
+    const row = notMet.rows[0];
+    expect(row).toMatchObject({ check: 'not_met', code: 'expectation_not_met' });
+    expect(row.message).toMatch(/^ownership: /);
+    expect(row.ownership!.findings.dirs).toMatchObject({ count: 1 });
+    expect(row.ownership!.commands).toHaveLength(2);
+    expect(row.ownership!.precaution).toMatch(/^apvm never runs these as root; review them/);
+    // Nothing is repaired, and without `ownership` nothing is checked.
+    const plain = await manager.status(shop, akismet, { expect: JsExpectedState.Active });
+    expect(plain.verdict).toBe('met');
+    expect(plain.rows[0].ownership).toBeNull();
+    // A site whose ownership policy is off: undetermined, never met.
+    const off = await fresh('akismet active\n', {}, 'lab', [], { ownership: 'off' });
+    const unknown = await off.manager.status(shop, akismet, { ownership: true });
+    expect(unknown.verdict).toBe('undetermined');
+    expect(unknown.rows[0]).toMatchObject({ check: 'undetermined', code: 'undetermined', ownership: null });
+    expect(unknown.rows[0].message).toMatch(/^ownership not checked: .*policy is off/);
+    // An absent plugin has no files to check: refused before any site.
+    const refused = await rejection(manager.status(shop, akismet, { ownership: true, expect: JsExpectedState.Absent }));
+    expect(refused.code).toBe('InvalidArg');
+    expect(refused.message).toMatch(/ownership/);
+  }, LIFECYCLE_TEST_TIMEOUT_MS);
+
+  it('ownership() on a site whose policy is off skips its items: no lock, no check', async () => {
+    const { name, tmp, manager } = await fresh('akismet active\n', {}, 'lab', [], { ownership: 'off' });
+    const shop = { sites: ['shop'] };
+    const akismet = { slugs: ['akismet'] };
+    // A literal `dryRun: true` types the promise as the plan.
+    const plan: JsPlanReport = await manager.ownership(shop, akismet, { dryRun: true });
+    expect(plan.ok).toBe(true);
+    expect(plan.sites[0].items[0]).toMatchObject({
+      plugin: 'akismet',
+      disposition: 'skipped',
+      code: null,
+      message: "not checked: the site's ownership policy is off",
+      steps: [],
+    });
+    // Without `dryRun`, the result.
+    const result: JsReport = await manager.ownership(shop, akismet, { fix: true });
+    expect(result).toMatchObject({ ok: true, filesChanged: false });
+    expect(result.sites[0].items[0]).toMatchObject({
+      outcome: 'skipped',
+      code: null,
+      message: "not checked: the site's ownership policy is off",
+      ownership: null,
+    });
+    expect(existsSync(lab.lockDir(name, tmp))).toBe(false);
+    expect(lab.wpPlugins(name)).toBe('akismet active\n');
+  }, LIFECYCLE_TEST_TIMEOUT_MS);
+
+  it('lockWaitSecs: 0 gives up on a busy site lock at once (site_locked), keeping it', async () => {
+    const { name, tmp, manager } = await fresh('akismet active\n');
+    // Another run holds the site (the default wait is 60 s).
+    const lock = lab.lockDir(name, tmp);
+    await mkdir(lock, { mode: 0o700 });
+    await writeFile(join(lock, 'holder'), 'token=0123456789abcdef0123456789abcdef\nby=x@y\n');
+    const started = Date.now();
+    const result = await manager.deactivate({ sites: ['shop'] }, { slugs: ['akismet'] }, { lockWaitSecs: 0 });
+    expect(Date.now() - started).toBeLessThan(30_000);
+    expect(result.ok).toBe(false);
+    expect(result.sites[0].items[0]).toMatchObject({ outcome: 'blocked', code: 'site_locked' });
+    expect(existsSync(join(lock, 'holder'))).toBe(true);
+    expect(lab.wpPlugins(name)).toBe('akismet active\n');
+  }, LIFECYCLE_TEST_TIMEOUT_MS);
+
   it('an unreachable site fails its preflight alone, in the plan and the result', async () => {
     const { manager } = await fresh('akismet active\n');
     const plan = asPlan(await manager.deactivate({ sites: ['shop', 'down'] }, { slugs: ['akismet'] }, { dryRun: true }));
@@ -292,6 +377,10 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
       ['non-boolean dryRun', manager.deactivate(shop, akismet, { dryRun: 'yes' } as never), /`options\.dryRun` must be a boolean/],
       ['keepSiblings without activate', manager.reset(shop, akismet, { keepSiblings: true }), /needs `activate: true`/],
       ['options not an object', manager.ownership(shop, akismet, 5 as never), /object/],
+      ['negative lockWaitSecs', manager.deactivate(shop, akismet, { lockWaitSecs: -1 }), /`options\.lockWaitSecs` must be a whole number from 0 to 86400, got -1/],
+      ['fractional lockWaitSecs', manager.uninstall(shop, akismet, { lockWaitSecs: 1.5 }), /from 0 to 86400, got 1\.5/],
+      ['lockWaitSecs above a day', manager.ownership(shop, akismet, { lockWaitSecs: 86_401 }), /from 0 to 86400, got 86401/],
+      ['non-number lockWaitSecs', manager.activate(shop, akismet, { lockWaitSecs: '5' } as never), /`options\.lockWaitSecs` must be a number/],
       ['non-function onEvent', manager.uninstall(shop, akismet, null, 'x' as never), /^uninstall\(\): `onEvent` must be a function/],
     ];
     for (const [label, promise, message] of refused) {
@@ -358,8 +447,9 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
     const stopped = await stopAll(pids);
     expect(before).toStrictEqual({ wp: true, sleep: true });
     expect(stopped).toStrictEqual({ wp: true, sleep: true });
-    // The activation may still have been running: its lock is left for its
-    // holder to clear, and fake-wp never got the activation.
+    // The activation may still have been running: its lock stays until it
+    // expires or `apvm site unlock` clears it, and fake-wp never got the
+    // activation.
     expect(existsSync(join(lock, 'holder'))).toBe(true);
     expect(lab.wpPlugins(name)).toBe('hello inactive\n');
   }, LIFECYCLE_TEST_TIMEOUT_MS);

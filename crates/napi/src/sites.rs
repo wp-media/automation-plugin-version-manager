@@ -19,11 +19,14 @@
 //! once (at most `jobs`), each under its site lock, each step verified,
 //! never retried. No method asks: a call is the intent (plan §11), and
 //! `dryRun: true` resolves with the plan ([`JsPlanReport`], `dryRun:
-//! true`) instead of the result ([`JsReport`], `dryRun: false`). An item
+//! true`) instead of the result ([`JsReport`], `dryRun: false`); the
+//! TypeScript signatures narrow the promise from a literal `dryRun`. An item
 //! that could not be done is its `outcome`/`code` in the report, never a
-//! rejection. When the process exits (or the worker ends) mid-apply, the
-//! `ssh` children are killed: a command in flight may still have run, and
-//! the site's lock is left for its holder to clear (`apvm site unlock`).
+//! rejection. A busy site lock is waited for up to `lockWaitSecs` (default
+//! 60 s), else the site's items are `site_locked`. When the process exits
+//! (or the worker ends) mid-apply, the `ssh` children are killed: a
+//! command in flight may still have run, and the site's lock stays until
+//! it expires (30 minutes) or `apvm site unlock` clears it.
 //!
 //! # Resolve vs reject
 //!
@@ -52,6 +55,7 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use apvm_sites::ops::model::PluginSelection;
 use apvm_sites::ops::plan::{BatchPlan, Unbound, plan};
@@ -171,6 +175,9 @@ struct Context {
     hints: Arc<PluginHints>,
     /// Where run logs go, if anywhere.
     log_dir: Option<PathBuf>,
+    /// How `manager` reaches sites: a call with its own lock wait
+    /// (`lockWaitSecs`) gets a manager of its own from it.
+    session: SessionOptions,
 }
 
 #[napi]
@@ -386,8 +393,9 @@ impl SiteManager {
     /// request no site can satisfy (an unknown project), or a non-function
     /// `onEvent`; nothing is reached then.
     #[napi(
-        ts_args_type = "targets: JsTargets, plugins: JsPluginSelection, options?: JsActivateOptions | undefined | null, onEvent?: (err: Error | null, event: JsSiteEvent) => void",
-        ts_return_type = "Promise<JsPlanReport | JsReport>"
+        ts_generic_types = "O extends JsActivateOptions | undefined | null = undefined",
+        ts_args_type = "targets: JsTargets, plugins: JsPluginSelection, options?: O, onEvent?: (err: Error | null, event: JsSiteEvent) => void",
+        ts_return_type = "Promise<O extends { dryRun: true } ? JsPlanReport : O extends { dryRun: false } ? JsReport : 'dryRun' extends keyof O ? JsPlanReport | JsReport : JsReport>"
     )]
     pub fn activate<'env>(
         &self,
@@ -408,8 +416,9 @@ impl SiteManager {
     ///
     /// (Rejects) `InvalidArg` as `activate()`.
     #[napi(
-        ts_args_type = "targets: JsTargets, plugins: JsPluginSelection, options?: JsDeactivateOptions | undefined | null, onEvent?: (err: Error | null, event: JsSiteEvent) => void",
-        ts_return_type = "Promise<JsPlanReport | JsReport>"
+        ts_generic_types = "O extends JsDeactivateOptions | undefined | null = undefined",
+        ts_args_type = "targets: JsTargets, plugins: JsPluginSelection, options?: O, onEvent?: (err: Error | null, event: JsSiteEvent) => void",
+        ts_return_type = "Promise<O extends { dryRun: true } ? JsPlanReport : O extends { dryRun: false } ? JsReport : 'dryRun' extends keyof O ? JsPlanReport | JsReport : JsReport>"
     )]
     pub fn deactivate<'env>(
         &self,
@@ -430,8 +439,9 @@ impl SiteManager {
     ///
     /// (Rejects) `InvalidArg` as `activate()`.
     #[napi(
-        ts_args_type = "targets: JsTargets, plugins: JsPluginSelection, options?: JsRemoveOptions | undefined | null, onEvent?: (err: Error | null, event: JsSiteEvent) => void",
-        ts_return_type = "Promise<JsPlanReport | JsReport>"
+        ts_generic_types = "O extends JsRemoveOptions | undefined | null = undefined",
+        ts_args_type = "targets: JsTargets, plugins: JsPluginSelection, options?: O, onEvent?: (err: Error | null, event: JsSiteEvent) => void",
+        ts_return_type = "Promise<O extends { dryRun: true } ? JsPlanReport : O extends { dryRun: false } ? JsReport : 'dryRun' extends keyof O ? JsPlanReport | JsReport : JsReport>"
     )]
     pub fn uninstall<'env>(
         &self,
@@ -454,8 +464,9 @@ impl SiteManager {
     /// (Rejects) `InvalidArg` as `activate()`, and
     /// `keepSiblings` without `activate`.
     #[napi(
-        ts_args_type = "targets: JsTargets, plugins: JsPluginSelection, options?: JsResetOptions | undefined | null, onEvent?: (err: Error | null, event: JsSiteEvent) => void",
-        ts_return_type = "Promise<JsPlanReport | JsReport>"
+        ts_generic_types = "O extends JsResetOptions | undefined | null = undefined",
+        ts_args_type = "targets: JsTargets, plugins: JsPluginSelection, options?: O, onEvent?: (err: Error | null, event: JsSiteEvent) => void",
+        ts_return_type = "Promise<O extends { dryRun: true } ? JsPlanReport : O extends { dryRun: false } ? JsReport : 'dryRun' extends keyof O ? JsPlanReport | JsReport : JsReport>"
     )]
     pub fn reset<'env>(
         &self,
@@ -475,8 +486,9 @@ impl SiteManager {
     /// (Rejects) `InvalidArg` as `activate()`.
     #[napi(
         js_name = "deletePlugins",
-        ts_args_type = "targets: JsTargets, plugins: JsPluginSelection, options?: JsRemoveOptions | undefined | null, onEvent?: (err: Error | null, event: JsSiteEvent) => void",
-        ts_return_type = "Promise<JsPlanReport | JsReport>"
+        ts_generic_types = "O extends JsRemoveOptions | undefined | null = undefined",
+        ts_args_type = "targets: JsTargets, plugins: JsPluginSelection, options?: O, onEvent?: (err: Error | null, event: JsSiteEvent) => void",
+        ts_return_type = "Promise<O extends { dryRun: true } ? JsPlanReport : O extends { dryRun: false } ? JsReport : 'dryRun' extends keyof O ? JsPlanReport | JsReport : JsReport>"
     )]
     pub fn delete_plugins<'env>(
         &self,
@@ -499,8 +511,9 @@ impl SiteManager {
     ///
     /// (Rejects) `InvalidArg` as `activate()`.
     #[napi(
-        ts_args_type = "targets: JsTargets, plugins: JsPluginSelection, options?: JsOwnershipOptions | undefined | null, onEvent?: (err: Error | null, event: JsSiteEvent) => void",
-        ts_return_type = "Promise<JsPlanReport | JsReport>"
+        ts_generic_types = "O extends JsOwnershipOptions | undefined | null = undefined",
+        ts_args_type = "targets: JsTargets, plugins: JsPluginSelection, options?: O, onEvent?: (err: Error | null, event: JsSiteEvent) => void",
+        ts_return_type = "Promise<O extends { dryRun: true } ? JsPlanReport : O extends { dryRun: false } ? JsReport : 'dryRun' extends keyof O ? JsPlanReport | JsReport : JsReport>"
     )]
     pub fn ownership<'env>(
         &self,
@@ -541,12 +554,13 @@ impl SiteManager {
             None => SshOptions::new(),
         };
         let session = SessionOptions::new(ssh).with_jobs(options.jobs);
-        let inner = apvm_sites::SiteManager::new(options.inventory, hints.clone(), session);
+        let inner = apvm_sites::SiteManager::new(options.inventory, hints.clone(), session.clone());
         Ok(Self {
             context: Context {
                 manager: Arc::new(inner),
                 hints: Arc::new(hints),
                 log_dir: options.log_dir,
+                session,
             },
         })
     }
@@ -954,6 +968,26 @@ async fn run_operation(
     })
 }
 
+impl Context {
+    /// The manager a call works with: the shared one, or, for a call with
+    /// its own lock wait, a new one over the same inventory, hints and
+    /// SSH options (their per-server limits are shared by every clone).
+    ///
+    /// # Arguments
+    ///
+    /// * `lock_wait` - The call's `lockWaitSecs`, if given
+    fn manager_for(&self, lock_wait: Option<Duration>) -> Arc<apvm_sites::SiteManager> {
+        let Some(wait) = lock_wait else {
+            return Arc::clone(&self.manager);
+        };
+        Arc::new(apvm_sites::SiteManager::new(
+            self.manager.inventory().clone(),
+            PluginHints::clone(&self.hints),
+            self.session.clone().with_lock_wait(wait),
+        ))
+    }
+}
+
 /// How a lifecycle call ended.
 enum Planned {
     /// A dry run: the plan.
@@ -982,8 +1016,8 @@ async fn plan_and_apply(
     operation: Operation,
     reporter: &dyn SiteReporter,
 ) -> Result<Planned, Rejection> {
-    let planned = context
-        .manager
+    let manager = context.manager_for(operation.lock_wait);
+    let planned = manager
         .plan(operation.request, operation.options, targets, reporter)
         .await
         .map_err(sites)?;
@@ -992,7 +1026,7 @@ async fn plan_and_apply(
     }
     let bound = planned.bind(Vec::new()).map_err(sites)?;
     let record = PlanRecord::of(&bound);
-    let report = context.manager.apply(bound, reporter).await;
+    let report = manager.apply(bound, reporter).await;
     Ok(Planned::Applied(report, record))
 }
 
