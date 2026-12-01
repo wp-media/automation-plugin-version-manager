@@ -617,6 +617,11 @@ fn the_json_result_carries_plan_notes_warnings_steps_and_the_acting_user() {
     akismet.steps_done = vec![StepDone::new(99, "wp something")];
     let mut site = SiteReport::new("shop");
     site.items = vec![pro, akismet];
+    site.warnings = vec![apvm_sites::ops::report::SiteWarning::Lock(
+        apvm_sites::ops::lock::LockWarning::Vanished {
+            path: "/tmp/apvm-lock-0123456789abcdef".into(),
+        },
+    )];
     site.wp_user = Some(ResolvedWpUser::new(
         std::num::NonZeroU64::MIN.saturating_add(6),
         Some("ops".into()),
@@ -641,6 +646,10 @@ fn the_json_result_carries_plan_notes_warnings_steps_and_the_acting_user() {
             "kind": "missing_dependency",
             "message": "akismet requires jetpack, which is neither active nor activated by \
                         this run: WordPress may refuse the activation"
+        }, {
+            "kind": "lock_vanished",
+            "message": "the site lock '/tmp/apvm-lock-0123456789abcdef' was gone before its \
+                        release"
         }])
     );
     let pro = &shop["items"][0];

@@ -20,6 +20,9 @@ use crate::wp::{Slug, WpCommand, probe};
 /// The label of the probe's scripts (several per probe, plan §6.2).
 pub(crate) const PROBE: &str = "probe";
 
+/// The label of the site lock's scripts (plan §6.13).
+pub(crate) const SITE_LOCK: &str = "site lock";
+
 /// The label of the boot check (plan §6.4 `Boots`).
 pub(crate) const BOOT_CHECK: &str = "wp option get siteurl";
 
@@ -94,10 +97,7 @@ impl<'r> SiteCommands<'r> {
         transport: &'t dyn Transport,
         site: &ResolvedSite,
     ) -> Result<Session<'t>> {
-        let recorder = Recorder {
-            inner: transport,
-            commands: self,
-        };
+        let recorder = self.recording(transport, PROBE);
         let probed = probe::probe(&recorder, site).await?;
         Ok(Session::new(transport, probed, probe::site_timeout(site)))
     }
@@ -258,6 +258,25 @@ impl<'r> SiteCommands<'r> {
         }
     }
 
+    /// `transport`, each call through it reported as `label` (scripts that
+    /// are not WP-CLI commands: the site lock's).
+    ///
+    /// # Arguments
+    ///
+    /// * `transport` - The real transport
+    /// * `label` - What each call is reported as
+    pub(crate) fn recording<'a>(
+        &'a self,
+        transport: &'a dyn Transport,
+        label: &'static str,
+    ) -> Recorder<'a> {
+        Recorder {
+            inner: transport,
+            commands: self,
+            label,
+        }
+    }
+
     /// Report a raw call (a probe script), whatever its exit.
     ///
     /// # Arguments
@@ -289,19 +308,22 @@ impl<'r> SiteCommands<'r> {
     }
 }
 
-/// A transport that reports each call it passes on (the probe's).
-struct Recorder<'a> {
+/// A transport that reports each call it passes on, under one label (the
+/// probe's scripts, the site lock's).
+pub(crate) struct Recorder<'a> {
     /// The real transport.
     inner: &'a dyn Transport,
     /// Where the calls are reported.
     commands: &'a SiteCommands<'a>,
+    /// What each call is reported as.
+    label: &'static str,
 }
 
 impl Transport for Recorder<'_> {
     fn execute<'b>(&'b self, request: &'b Request) -> BoxFuture<'b, Result<Execution>> {
         Box::pin(async move {
             let execution = self.inner.execute(request).await?;
-            self.commands.executed(PROBE, &execution);
+            self.commands.executed(self.label, &execution);
             Ok(execution)
         })
     }

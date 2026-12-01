@@ -2,7 +2,8 @@
 //! rungs ([`next_rung`]), each followed by a re-check, until clean or none
 //! applies. Checks are reads (tried again on transport failures); repairs
 //! are never retried, and one whose call did not end may still be running
-//! ([`OwnEnd::InFlight`]).
+//! ([`OwnEnd::InFlight`]). The site lock is kept before each check and
+//! each repair; once it is lost nothing more is sent ([`OwnEnd::LockLost`]).
 
 use super::script::{self, ListKind};
 use super::{
@@ -10,6 +11,7 @@ use super::{
     next_rung,
 };
 use crate::error::Code;
+use crate::ops::apply::Heartbeat;
 use crate::ops::events::SiteCommands;
 use crate::ops::report::SiteError;
 use crate::ops::runner::Retries;
@@ -50,6 +52,14 @@ pub(crate) enum OwnEnd {
         /// Why.
         error: SiteError,
     },
+    /// The site lock is no longer this run's (or could not be kept): the
+    /// next check or repair was not sent.
+    LockLost {
+        /// What was done before.
+        report: OwnershipReport,
+        /// Why, as [`Heartbeat::beat`] says.
+        reason: String,
+    },
     /// A repair's call did not end: it may still be running on the site.
     InFlight {
         /// What was done before.
@@ -79,6 +89,8 @@ pub(crate) struct Ownership<'a, 't> {
     commands: &'a SiteCommands<'a>,
     /// When reads are tried again.
     retries: Retries,
+    /// Keeps the site lock before each check and repair (`None`: no lock).
+    heartbeat: Option<&'a dyn Heartbeat>,
 }
 
 impl<'a, 't> Ownership<'a, 't> {
@@ -98,7 +110,29 @@ impl<'a, 't> Ownership<'a, 't> {
             session,
             commands,
             retries,
+            heartbeat: None,
         }
+    }
+
+    /// The same runner, keeping the site lock through `heartbeat` before
+    /// each check and each repair it sends (plan §6.13).
+    ///
+    /// # Arguments
+    ///
+    /// * `heartbeat` - The held lock
+    #[must_use = "the builder returns the changed value"]
+    pub(crate) fn with_heartbeat(mut self, heartbeat: &'a dyn Heartbeat) -> Self {
+        self.heartbeat = Some(heartbeat);
+        self
+    }
+
+    /// Keep the site lock, if there is one.
+    ///
+    /// # Returns
+    ///
+    /// Why it is no longer this run's, if it is not.
+    async fn keep(&self) -> Option<String> {
+        self.heartbeat?.beat().await.err()
     }
 
     /// Check, then repair as `request` allows, re-checking after each rung.
@@ -121,6 +155,9 @@ impl<'a, 't> Ownership<'a, 't> {
         let mut recheck = true;
         loop {
             if recheck {
+                if let Some(reason) = self.keep().await {
+                    return OwnEnd::LockLost { report, reason };
+                }
                 match self.check(request, &expected).await {
                     Ok(findings) => report.findings = findings,
                     Err(error) => return OwnEnd::Unread { report, error },
@@ -133,6 +170,9 @@ impl<'a, 't> Ownership<'a, 't> {
                 break;
             };
             ran.push(rung);
+            if let Some(reason) = self.keep().await {
+                return OwnEnd::LockLost { report, reason };
+            }
             recheck = match self.repair(rung, request, &expected, &mut report).await {
                 Repaired::Sent => true,
                 Repaired::NotRun => false,

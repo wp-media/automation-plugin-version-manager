@@ -4,10 +4,11 @@
 //! warnings, and the WordPress user.
 //! Pure; every text from a site is escaped ([`printable`]).
 
+use apvm_sites::ops::lock::LockWarning;
 use apvm_sites::ops::model::{
     Action, Cause, Disposition, Now, PlanNote, PlanUser, PlanWarning, SiteVariant, SkipReason,
 };
-use apvm_sites::ops::report::ItemWarning;
+use apvm_sites::ops::report::{ItemWarning, SiteWarning};
 use apvm_sites::printable;
 use apvm_sites::wp::{ActivationScope, DeactivateMode, InstallMode, Slug};
 
@@ -423,8 +424,39 @@ pub fn warning(warning: &PlanWarning) -> (&'static str, String) {
                 files.join(", ")
             ),
         ),
+        PlanWarning::SameInstall { sites, plugins_dir } => (
+            "same_install",
+            format!(
+                "{} are one WordPress install ({}): they share its site lock, so they are \
+                 changed one after the other, and the operation runs once per site",
+                sites.join(", "),
+                printable(plugins_dir)
+            ),
+        ),
         other => ("other", printable(&format!("{other:?}"))),
     }
+}
+
+/// An applied site's warning (the site lock, plan §6.13) in words and its
+/// `--json` kind. Remote text arrives quoted and escaped by the library.
+///
+/// # Arguments
+///
+/// * `warning` - The warning
+pub fn site_warning(warning: &SiteWarning) -> (&'static str, String) {
+    let kind = match warning {
+        SiteWarning::Lock(lock) => match lock {
+            LockWarning::StaleRemoved { .. } => "stale_lock_removed",
+            LockWarning::LeftInFlight { .. } => "lock_left_in_flight",
+            LockWarning::MayRemain { .. } => "lock_may_remain",
+            LockWarning::ReleaseFailed { .. } => "lock_release_failed",
+            LockWarning::Vanished { .. } => "lock_vanished",
+            LockWarning::Replaced { .. } => "lock_replaced",
+            _ => "lock",
+        },
+        _ => "other",
+    };
+    (kind, warning.to_string())
 }
 
 /// An applied item's warning in words (escaped), and its `--json` kind.

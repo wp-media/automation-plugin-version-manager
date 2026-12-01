@@ -251,8 +251,12 @@ pub fn result_text(report: &Report, steps: &PlanRecord, log: Option<&Path>) -> S
         }
     }
     for site in &report.sites {
-        // P6.4 adds the site's own warnings (a stale lock removed, a lock
-        // or staging left after an in-flight command): print them here.
+        // The site's own warnings (the site lock: a stale lock removed, a
+        // lock left after an in-flight command, a release that failed).
+        for warning in &site.warnings {
+            let (_, warning) = words::site_warning(warning);
+            text.push_str(&format!("  warn: {}: {warning}\n", site.site));
+        }
         if let Some(error) = &site.error {
             text.push_str(&site_failure(&site.site, error, log));
         }
