@@ -29,6 +29,9 @@
 //! | `regular-plugins-{single,multisite}.json` | `REGULAR_PLUGINS` on a clean `single`, and on `multi` with Hello Dolly network-active |
 //! | `requires-plugins-*.json` | `plugin get --fields=name,requires_plugins` (`not-utf8`: a header that is not valid UTF-8 prints only `\n`) |
 //! | `boot-check-*.txt` | `option get siteurl`: clean, a plugin printing a page and exiting on `init`, a `die()` on `plugins_loaded` |
+//! | `plugin-headers-multisite.json` | `PLUGIN_HEADERS` on `multi` with the `basic` and `network-only` fixtures (2026-11-30) |
+//! | `subsite-activations-{multisite,subsite}.json` | `SUBSITE_ACTIVATIONS` on `multi` with `basic` and Hello Dolly activated on `sub1` and `network-only` network-active, run with the main site's URL and `sub1`'s (2026-11-30) |
+//! | `subsite-activations-single.stderr.txt` | `SUBSITE_ACTIVATIONS` on `single` (exit 1) |
 //! | `xdebug-*.txt`, `php-multiline-notice.txt` | PHP 8.4.26 with Xdebug 3 (develop mode) and without, in `php:8.4-cli` |
 //!
 //! Inline cases are **synthetic**, built from those: a truncated list, an
@@ -2189,5 +2192,136 @@ fn floods_keep_memory_bounded() {
     assert_eq!(
         list_defect(payloads.as_bytes()),
         OutputDefect::SeveralPayloads { count: 1 << 20 }
+    );
+}
+
+#[test]
+fn plugin_headers_read_network_only_files() {
+    // Real: `network-only` has `Network: true`.
+    let headers = plugin_headers(&ok(fixture!("plugin-headers-multisite.json")))
+        .unwrap()
+        .value;
+    assert_eq!(headers.len(), 4);
+    assert_eq!(
+        headers.network_only("network-only/network-only.php"),
+        Some(true)
+    );
+    for file in ["akismet/akismet.php", "basic/basic.php", "hello.php"] {
+        assert_eq!(headers.network_only(file), Some(false), "{file}");
+    }
+    assert_eq!(headers.network_only("missing/missing.php"), None);
+    // A file that is not valid UTF-8 is kept as bytes; `[]` is a fact.
+    let latin1 = plugin_headers(&ok(br#"[{"file_hex":"61e92e706870","network":true}]"#))
+        .unwrap()
+        .value;
+    assert_eq!((latin1.len(), latin1.network_only("a.php")), (1, None));
+    assert!(plugin_headers(&ok(b"[]")).unwrap().value.is_empty());
+}
+
+#[test]
+fn plugin_headers_refuse_what_they_cannot_trust() {
+    let refused: [&[u8]; 8] = [
+        br#"[{"file_hex":"6.","network":true}]"#,
+        br#"[{"file_hex":"6A","network":true}]"#,
+        br#"[{"file_hex":"","network":false}]"#,
+        br#"[{"file_hex":"61","network":"true"}]"#,
+        br#"[{"file_hex":"61","network":true,"extra":1}]"#,
+        br#"[{"file_hex":"61"}]"#,
+        br#"[{"file_hex":"61","network":true},{"file_hex":"61","network":false}]"#,
+        br#"{"file_hex":"61","network":true}"#,
+    ];
+    for stdout in refused {
+        let error = plugin_headers(&ok(stdout)).unwrap_err();
+        assert_eq!(error.code(), Code::WpCommandFailed, "{error}");
+    }
+    let cut = plugin_headers(&ok(br#"[{"file_hex":"61","netw"#)).unwrap_err();
+    assert!(matches!(defect(cut), OutputDefect::Truncated { .. }));
+}
+
+#[test]
+fn subsite_activations_read_each_sites_own_activations() {
+    // Real: `basic` and Hello Dolly active on sub1 only; `network-only`
+    // network-active, so in no site's own list.
+    let network = subsite_activations(&ok(fixture!("subsite-activations-multisite.json")))
+        .unwrap()
+        .value;
+    assert_eq!(network.current().get(), 1);
+    let urls: Vec<_> = network
+        .sites()
+        .iter()
+        .map(|s| (s.id().get(), s.url()))
+        .collect();
+    assert_eq!(
+        urls,
+        [
+            (1, Some("http://multi.test/")),
+            (2, Some("http://multi.test/sub1/"))
+        ]
+    );
+    let elsewhere = |file| -> Vec<u64> {
+        network
+            .active_elsewhere(file)
+            .map(|s| s.id().get())
+            .collect()
+    };
+    assert_eq!(elsewhere("basic/basic.php"), [2]);
+    assert_eq!(elsewhere("hello.php"), [2]);
+    assert!(elsewhere("network-only/network-only.php").is_empty());
+    // Run on sub1, the same activations are its own: none elsewhere.
+    let from_sub1 = subsite_activations(&ok(fixture!("subsite-activations-subsite.json")))
+        .unwrap()
+        .value;
+    assert_eq!(from_sub1.current().get(), 2);
+    assert_eq!(from_sub1.active_elsewhere("basic/basic.php").count(), 0);
+}
+
+#[test]
+fn a_subsite_url_apvm_cannot_pass_is_kept_as_none() {
+    let stdout = br#"{"current":1,"sites":[{"id":1,"url":"http:\/\/a.test\/","active_hex":[]},{"id":2,"url":null,"active_hex":["61"]},{"id":3,"url":"ftp:\/\/a.test\/","active_hex":[]}]}"#;
+    let network = subsite_activations(&ok(stdout)).unwrap().value;
+    let urls: Vec<_> = network.sites().iter().map(|s| s.url()).collect();
+    assert_eq!(urls, [Some("http://a.test/"), None, None]);
+    assert_eq!(network.active_elsewhere("a").count(), 1);
+}
+
+#[test]
+fn subsite_activations_refuse_what_they_cannot_trust() {
+    let site = |id: &str, hex: &str| {
+        format!(r#"{{"id":{id},"url":"http:\/\/a.test\/","active_hex":[{hex}]}}"#)
+    };
+    let refused = [
+        // The current site missing, listed twice, or no site at all.
+        format!(r#"{{"current":2,"sites":[{}]}}"#, site("1", "")),
+        format!(
+            r#"{{"current":1,"sites":[{},{}]}}"#,
+            site("1", ""),
+            site("1", "")
+        ),
+        r#"{"current":1,"sites":[]}"#.to_string(),
+        // Blog ID 0 or negative; a file that is not hexadecimal or empty.
+        format!(r#"{{"current":0,"sites":[{}]}}"#, site("0", "")),
+        format!(r#"{{"current":1,"sites":[{}]}}"#, site("-1", "")),
+        format!(r#"{{"current":1,"sites":[{}]}}"#, site("1", r#""zz""#)),
+        format!(r#"{{"current":1,"sites":[{}]}}"#, site("1", r#""""#)),
+        // Missing, extra and mistyped keys.
+        r#"{"current":1}"#.to_string(),
+        r#"{"current":1,"sites":[{"id":1,"active_hex":[]}]}"#.to_string(),
+        r#"{"current":1,"sites":[{"id":1,"url":"http:\/\/a.test\/","active_hex":[],"x":1}]}"#
+            .to_string(),
+        r#"{"current":"1","sites":[]}"#.to_string(),
+        r#"[{"current":1}]"#.to_string(),
+    ];
+    for stdout in &refused {
+        let error = subsite_activations(&ok(stdout.as_bytes())).unwrap_err();
+        assert_eq!(error.code(), Code::WpCommandFailed, "{stdout}: {error}");
+    }
+    // Real: a single site is an error, never an empty network.
+    let single = CommandOutput::new(1, b"", fixture!("subsite-activations-single.stderr.txt"));
+    assert_eq!(
+        defect_of(subsite_activations(&single)),
+        OutputDefect::Failed {
+            exit_code: 1,
+            message: Some("Error: not a multisite".into())
+        }
     );
 }

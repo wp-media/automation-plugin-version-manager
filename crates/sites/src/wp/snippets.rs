@@ -8,11 +8,11 @@
 //! - [`REGULAR_PLUGINS`]: the regular plugins as WordPress's
 //!   `get_plugins()` sees them, to resolve a
 //!   [`Lookup::Shadowed`](super::Lookup::Shadowed).
+//! - [`PLUGIN_HEADERS`]: the headers apvm acts on (`Network`, §6.11).
+//! - [`SUBSITE_ACTIVATIONS`]: each subsite's own activations (§6.11).
 //!
-//! Multisite's
-//! per-subsite activations (§6.11) are P10.1's addition. WP-CLI's
-//! `--exec` stays reserved for the hermetic umask (§6.1 item 5): a snippet
-//! is always `eval`'s positional argument, never `--exec`.
+//! WP-CLI's `--exec` stays reserved for the hermetic umask (§6.1 item 5):
+//! a snippet is always `eval`'s positional argument, never `--exec`.
 
 /// The facts of probe step W (plan §6.2), printed as one JSON object:
 ///
@@ -176,13 +176,77 @@ pub const REGULAR_PLUGINS: &str = concat!(
     "echo json_encode( $apvm_rows, JSON_PARTIAL_OUTPUT_ON_ERROR );",
 );
 
+/// For every regular plugin file `get_plugins()` finds, the headers apvm
+/// acts on, as `[{"file_hex", "network"}, …]`: `file_hex` is the file
+/// name's bytes in hexadecimal (lossless, as in [`REGULAR_PLUGINS`]), and
+/// `network` is WordPress's own `is_network_only_plugin()`, the check
+/// WP-CLI's `plugin activate` uses to network-activate a plugin whatever
+/// its flags (`Network: true`, or the deprecated `Site Wide Only`; plan
+/// §3.5, §6.11). Run it with `--skip-plugins --skip-themes`
+/// ([`WpCommand::plugin_headers`](super::WpCommand::plugin_headers)).
+pub const PLUGIN_HEADERS: &str = concat!(
+    "if ( ! function_exists( 'get_plugins' ) ) { require_once ABSPATH . 'wp-admin/includes/plugin.php'; } ",
+    "$apvm_rows = array(); ",
+    "foreach ( get_plugins() as $apvm_file => $apvm_data ) { ",
+    "$apvm_rows[] = array( ",
+    "'file_hex' => bin2hex( $apvm_file ), ",
+    "'network' => is_network_only_plugin( $apvm_file ) ",
+    "); } ",
+    "echo json_encode( $apvm_rows );",
+);
+
+/// Each site of a multisite network and the plugins activated on it alone
+/// (its `active_plugins` option; network activations are
+/// `active_sitewide_plugins`, which `plugin list` already shows as
+/// `active-network`), as `{"current", "sites": [{"id", "url",
+/// "active_hex"}, …]}`:
+///
+/// - `current`: `get_current_blog_id()`, the site `--url` selects (the one
+///   `plugin list` describes);
+/// - `sites`: every site of every network (`get_sites()` with `number` 0:
+///   no limit; archived, spam and deleted sites included, since their
+///   options still name plugins), by ID;
+/// - `url`: `trailingslashit( get_home_url( <id> ) )`, what WP-CLI's
+///   `site list` prints and `--url` takes (`null` when it is not valid
+///   UTF-8);
+/// - `active_hex`: the file names of the site's `active_plugins`, in
+///   hexadecimal (lossless). An entry that is not a string is left out:
+///   WordPress's `is_plugin_active()` compares strictly, so it never names
+///   a plugin.
+///
+/// On a single site it prints `Error: not a multisite` and exits 1, never
+/// an empty list. Run it with `--skip-plugins --skip-themes`
+/// ([`WpCommand::subsite_activations`](super::WpCommand::subsite_activations)).
+pub const SUBSITE_ACTIVATIONS: &str = concat!(
+    "if ( ! is_multisite() ) { WP_CLI::error( 'not a multisite' ); } ",
+    "$apvm_sites = array(); ",
+    "foreach ( get_sites( array( 'number' => 0, 'fields' => 'ids' ) ) as $apvm_id ) { ",
+    "$apvm_active = array(); ",
+    "foreach ( (array) get_blog_option( $apvm_id, 'active_plugins', array() ) as $apvm_file ) { ",
+    "if ( is_string( $apvm_file ) ) { $apvm_active[] = bin2hex( $apvm_file ); } } ",
+    "$apvm_sites[] = array( ",
+    "'id' => (int) $apvm_id, ",
+    "'url' => trailingslashit( get_home_url( $apvm_id ) ), ",
+    "'active_hex' => $apvm_active ",
+    "); } ",
+    "echo json_encode( array( ",
+    "'current' => get_current_blog_id(), ",
+    "'sites' => $apvm_sites ",
+    "), JSON_PARTIAL_OUTPUT_ON_ERROR );",
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::allowlist;
 
     /// Every snippet.
-    const SNIPPETS: [&str; 2] = [SITE_FACTS, REGULAR_PLUGINS];
+    const SNIPPETS: [&str; 4] = [
+        SITE_FACTS,
+        REGULAR_PLUGINS,
+        PLUGIN_HEADERS,
+        SUBSITE_ACTIVATIONS,
+    ];
 
     /// Check that `snippet` prints each of `keys` once, in order.
     ///
@@ -221,6 +285,35 @@ mod tests {
             REGULAR_PLUGINS,
             &["name", "status", "version", "file", "title", "file_hex"],
         );
+        prints_keys_in_order(PLUGIN_HEADERS, &["file_hex", "network"]);
+        // `number` and `fields` are `get_sites()` arguments, not output.
+        prints_keys_in_order(
+            SUBSITE_ACTIVATIONS,
+            &[
+                "number",
+                "fields",
+                "id",
+                "url",
+                "active_hex",
+                "current",
+                "sites",
+            ],
+        );
+    }
+
+    #[test]
+    fn multisite_snippets_read_what_wordpress_and_wp_cli_read() {
+        // WP-CLI's own check for a network-only plugin.
+        assert!(PLUGIN_HEADERS.contains("'network' => is_network_only_plugin( $apvm_file )"));
+        // Every site, unbounded (`get_sites()` returns 100 by default).
+        assert!(
+            SUBSITE_ACTIVATIONS.contains("get_sites( array( 'number' => 0, 'fields' => 'ids' ) )")
+        );
+        // WP-CLI's `site list` URL, and lossless plugin files.
+        assert!(SUBSITE_ACTIVATIONS.contains("trailingslashit( get_home_url( $apvm_id ) )"));
+        assert!(SUBSITE_ACTIVATIONS.contains("$apvm_active[] = bin2hex( $apvm_file );"));
+        // A single site is an error, never an empty network.
+        assert!(SUBSITE_ACTIVATIONS.starts_with("if ( ! is_multisite() ) { WP_CLI::error("));
     }
 
     #[test]

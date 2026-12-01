@@ -24,6 +24,11 @@
 //!    not seen (no nonce line, a timeout before it); only a command the
 //!    session refused ([`not_sent`]) ran nothing: its item stops.
 //!
+//! A deactivation on another site of a multisite network (plan §6.11)
+//! also needs that site to show the plugin active in a fresh
+//! `SUBSITE_ACTIVATIONS` read (else `state_drifted`); it runs with
+//! `--url=<subsite>` and is verified by reading the snippet again.
+//!
 //! An item that stops is `blocked` when none of its steps ran, else
 //! `failed` ([`stop_outcome`]); [`ItemReport::steps_done`] lists what
 //! each item's verified command steps changed.
@@ -57,9 +62,9 @@
 
 use crate::error::{Code, Error};
 use crate::inventory::OwnershipPolicy;
-use crate::ops::events::{BOOT_CHECK, SiteCommands, target_label};
+use crate::ops::events::{BOOT_CHECK, SiteCommands, subsite_label, target_label};
 use crate::ops::model::{
-    Action, Cause, Disposition, OwnCheck, Phase, PlanItem, SitePlan, Step, Unavailable,
+    Action, Cause, Disposition, OwnCheck, Phase, PlanItem, SitePlan, Step, SubsiteRef, Unavailable,
 };
 use crate::ops::ownership::run::{OwnEnd, OwnRequest, Ownership};
 use crate::ops::ownership::{Allowed, OwnershipReport, entry_of, unfixable_message};
@@ -68,11 +73,11 @@ use crate::ops::report::{
     ItemReport, ItemWarning, Outcome, SiteError, SiteReport, StepDone, StepFailure,
 };
 use crate::ops::runner::Retries;
-use crate::ops::verify::{Expect, Observed, expect_after, expect_before};
+use crate::ops::verify::{Expect, Observed, expect_after, expect_before, subsite_before};
 use crate::progress::{SiteEvent, SiteReporter};
 use crate::session::{Read, Session, SitePlugins, SiteTarget, TargetOp};
-use crate::wp::Slug;
 use crate::wp::parse::{self, BootCheck};
+use crate::wp::{ActivationScope, DeactivateMode, Slug};
 
 #[cfg(all(test, unix))]
 mod hermetic;
@@ -957,6 +962,15 @@ impl<'a, 't> Executor<'a, 't> {
                 own_verdict(place, end, allowed, ownership)
             }
             Action::Install { .. } => stop(Code::InvalidInput, Unavailable::Install.to_string()),
+            Action::DeactivateSubsite { subsite, .. } => {
+                match self
+                    .deactivate_subsite(index, step, subsite, snapshot)
+                    .await
+                {
+                    Ok(done) => (done, true),
+                    Err((code, message)) => stop(code, message),
+                }
+            }
             action => match self
                 .mutate(index, step, action, snapshot, files_changed)
                 .await
@@ -1037,31 +1051,136 @@ impl<'a, 't> Executor<'a, 't> {
             };
             self.commands.run_on(self.session, &target, op).await
         };
-        let command = target_label(op, slug);
-        let sent = match result {
-            Ok(run) => {
-                let output = run.output();
-                Sent::Ran {
-                    command,
-                    exit_code: run.exit_code(),
-                    lines: output.error_lines(),
-                    message: output.message(),
-                }
-            }
-            // Nothing ran: refused, or it never reached the shell.
-            Err(error) if not_sent(&error) => {
-                return Err((error.code(), error.to_string()));
-            }
-            Err(error) => Sent::Lost {
-                command,
-                error: SiteError::from(&error),
-            },
-        };
+        let sent = self.sent(target_label(op, slug), result)?;
         *files_changed |= action.changes_files();
         *snapshot = None;
         let reread = self.observe(snapshot, slug).await;
         let before = expect_before(action, step.verify);
         Ok(decide(index, sent, reread, &before, &expect))
+    }
+
+    /// Deactivate the plugin on another site of the network and verify it
+    /// there (plan §6.11): that site must show it active first (else
+    /// `state_drifted`), and not active after, both read with
+    /// `SUBSITE_ACTIVATIONS`; the command's outcome follows [`decide`].
+    ///
+    /// # Arguments
+    ///
+    /// * `index` - The step's index
+    /// * `step` - The step
+    /// * `subsite` - The other site
+    /// * `snapshot` - The last read (it names the plugin); dropped after
+    ///   the command
+    ///
+    /// # Errors
+    ///
+    /// The code and message when nothing was sent: the plugin cannot be
+    /// named, the precondition read failed or does not hold, or the
+    /// session refused the command.
+    async fn deactivate_subsite(
+        &self,
+        index: usize,
+        step: &Step,
+        subsite: &SubsiteRef,
+        snapshot: &mut Option<Snapshot>,
+    ) -> std::result::Result<Verdict, (Code, String)> {
+        let slug = step.action.slug();
+        let op = TargetOp::Deactivate(ActivationScope::Site, DeactivateMode::Load);
+        let (Some(before), Some(expect)) = (
+            subsite_before(&step.action),
+            expect_after(step.verify, None),
+        ) else {
+            return Err((Code::InvalidInput, "this step cannot be run".into()));
+        };
+        let unnamed = || {
+            (
+                Code::Undetermined,
+                format!("'{slug}' cannot be named in a command"),
+            )
+        };
+        // The target borrows the snapshot, which the verification drops.
+        let (file, result) = {
+            let target = snapshot.as_ref().and_then(|s| s.target(slug));
+            let target = target.ok_or_else(unnamed)?;
+            let row = self.session.target(&target).map_err(|_| unnamed())?.row();
+            let file = row.file().to_string();
+            let seen = self.subsite_state(subsite, &file).await.map_err(|error| {
+                let message = format!("the site could not be read: {}", error.message);
+                (error.code, message)
+            })?;
+            if !before.holds(&seen) {
+                return Err((
+                    Code::StateDrifted,
+                    format!("the site changed since the plan: it shows {seen}, not {before}"),
+                ));
+            }
+            let session = self.session;
+            let run = self
+                .commands
+                .run_on_subsite(session, &target, &subsite.url, op)
+                .await;
+            (file, run)
+        };
+        let sent = self.sent(subsite_label(op, slug, &subsite.url), result)?;
+        *snapshot = None;
+        let reread = self.subsite_state(subsite, &file).await;
+        Ok(decide(index, sent, reread, &before, &expect))
+    }
+
+    /// What `subsite` shows for the plugin whose main file is `file`: a
+    /// fresh `SUBSITE_ACTIVATIONS` read, tried again as
+    /// [`Self::retries`] says.
+    ///
+    /// # Arguments
+    ///
+    /// * `subsite` - The other site
+    /// * `file` - The plugin's main file
+    async fn subsite_state(
+        &self,
+        subsite: &SubsiteRef,
+        file: &str,
+    ) -> std::result::Result<Observed, SiteError> {
+        self.commands
+            .retrying(self.retries, || {
+                self.commands.subsite_activations(self.session)
+            })
+            .await
+            .map(|network| Observed::on_subsite(&network, subsite.id, file))
+            .map_err(|error| SiteError::from(&error))
+    }
+
+    /// What a mutation's call did, for [`decide`].
+    ///
+    /// # Arguments
+    ///
+    /// * `command` - What ran, for people
+    /// * `result` - The call's result
+    ///
+    /// # Errors
+    ///
+    /// The code and message of a command that was not sent (nothing ran).
+    fn sent(
+        &self,
+        command: String,
+        result: crate::Result<crate::session::CommandRun>,
+    ) -> std::result::Result<Sent, (Code, String)> {
+        match result {
+            Ok(run) => {
+                let output = run.output();
+                Ok(Sent::Ran {
+                    command,
+                    exit_code: run.exit_code(),
+                    lines: output.error_lines(),
+                    message: output.message(),
+                })
+            }
+            // Nothing ran: refused, or it never reached the shell.
+            Err(error) if not_sent(&error) => Err((error.code(), error.to_string())),
+            Err(error) => Ok(Sent::Lost {
+                command,
+                error: SiteError::from(&error),
+            }),
+        }
     }
 
     /// The package an install action installs.
@@ -1323,6 +1442,9 @@ fn describe(action: &Action) -> String {
             ..
         } => "switching off",
         Action::Deactivate { .. } => "deactivating",
+        Action::DeactivateSubsite { subsite, .. } => {
+            return format!("deactivating '{}' on site {}", action.slug(), subsite.id);
+        }
         Action::Own { .. } => "checking ownership of",
         Action::Uninstall { .. } => "uninstalling",
         Action::Reset { .. } => "resetting",

@@ -164,7 +164,7 @@ impl<'t> Session<'t> {
                 )],
             });
         }
-        self.execute(command).await
+        self.execute(command, None).await
     }
 
     /// Run `op` on `target`, a plugin resolved in one of this session's
@@ -182,7 +182,33 @@ impl<'t> Session<'t> {
     /// (nothing ran); otherwise [`Session::run`]'s errors.
     pub async fn run_on(&self, target: &SiteTarget<'_>, op: TargetOp) -> Result<CommandRun> {
         let resolved = self.target(target)?;
-        self.execute(&op.command(resolved)).await
+        self.execute(&op.command(resolved), None).await
+    }
+
+    /// Run `op` on `target` on another site of this multisite network:
+    /// WP-CLI gets `--url=<url>` instead of the site's own URL (plan
+    /// §6.11). The plugin is resolved in this session's lists: every site
+    /// of a network shares one plugins directory.
+    ///
+    /// # Arguments
+    ///
+    /// * `target` - The plugin, bound to this session
+    /// * `url` - The other site's URL (plan §7's rule)
+    /// * `op` - What to run on it
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidInput`] when another session resolved `target` or
+    /// `url` breaks the rule (nothing ran); otherwise
+    /// [`Session::run_on`]'s errors.
+    pub async fn run_on_subsite(
+        &self,
+        target: &SiteTarget<'_>,
+        url: &str,
+        op: TargetOp,
+    ) -> Result<CommandRun> {
+        let resolved = self.target(target)?;
+        self.execute(&op.command(resolved), Some(url)).await
     }
 
     /// Run any command as the site's identity.
@@ -190,8 +216,15 @@ impl<'t> Session<'t> {
     /// # Arguments
     ///
     /// * `command` - The WP-CLI command
-    async fn execute(&self, command: &WpCommand) -> Result<CommandRun> {
-        let wp = self.base(command.kind())?.command(command)?;
+    /// * `url` - Another site of the network to run it on, instead of the
+    ///   site's own URL
+    async fn execute(&self, command: &WpCommand, url: Option<&str>) -> Result<CommandRun> {
+        let base = self.base(command.kind())?;
+        let base = match url {
+            Some(url) => base.url(url)?,
+            None => base,
+        };
+        let wp = base.command(command)?;
         let nonce = Nonce::random();
         let script = Script::wp(nonce.clone(), self.identity(), &wp);
         let execution = call(self.transport, script, self.timeout).await?;

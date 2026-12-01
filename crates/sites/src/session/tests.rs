@@ -435,3 +435,41 @@ fn only_changes_carry_a_user() {
         assert_eq!(command_user(kind, None, true), Ok(None), "{kind:?}");
     }
 }
+
+#[tokio::test]
+async fn a_subsite_command_replaces_the_sites_url_and_keeps_its_guards() {
+    let fake = FakeTransport::new(replies([Reply::ok(LIST), Reply::ok("")]));
+    let session = open(&fake).await;
+    let plugins = session.plugin_list().await.unwrap();
+    let target = plugins.resolve(&Slug::new("akismet").unwrap()).unwrap();
+    let op = TargetOp::Deactivate(ActivationScope::Site, DeactivateMode::Load);
+    let run = session
+        .run_on_subsite(&target, "http://single.test/sub1/", op)
+        .await
+        .unwrap();
+    assert_eq!(run.kind(), CommandKind::Deactivate);
+    let script = last_script(&fake);
+    // One `--url`, the subsite's, and the WordPress user as for any change.
+    assert_eq!(script.matches("--url=").count(), 1, "{script}");
+    assert!(
+        script
+            .contains("--url='http://single.test/sub1/' --user=1 'plugin' 'deactivate' 'akismet'"),
+        "{script}"
+    );
+    let calls = fake.calls().len();
+    // A URL that breaks the rule, and another session's target: refused
+    // before anything runs.
+    let error = session
+        .run_on_subsite(&target, "ftp://single.test/", op)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::InvalidInput);
+    let other_fake = FakeTransport::new(happy(&Host::deploy()));
+    let other = open(&other_fake).await;
+    let error = other
+        .run_on_subsite(&target, "http://single.test/sub1/", op)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::InvalidInput);
+    assert_eq!((fake.calls().len(), other_fake.remaining()), (calls, 0));
+}
