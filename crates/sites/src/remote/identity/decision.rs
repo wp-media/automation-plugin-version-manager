@@ -137,6 +137,16 @@ pub enum Creation {
     CheckAfter,
 }
 
+impl Creation {
+    /// The name front ends show: `at_creation` or `check_after`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AtCreation => "at_creation",
+            Self::CheckAfter => "check_after",
+        }
+    }
+}
+
 /// One identity the probe may use.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
