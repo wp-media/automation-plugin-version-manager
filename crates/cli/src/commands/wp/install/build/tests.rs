@@ -2,8 +2,8 @@
 //! shown and logged; the declaration's variant rules; and the flow over
 //! [`BuildEngine`] with a fake build: built only once confirmed and only
 //! when a site runs a step (never with `--dry-run`), kept until the apply
-//! ends, asked again when binding adds a reason; a failed or interrupted
-//! build changes nothing, removes what it made and says so in the run log.
+//! ends, asked again when binding adds a reason; a failed build changes
+//! nothing, removes what it made and says so in the run log.
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -63,7 +63,7 @@ fn the_source_line_names_plugin_variants_reference_version_and_cache_use() {
         source_text(&plain),
         "Source   imagify · develop (built after confirmation; cache used when possible)\n\n"
     );
-    let mut args = source("backwpup", "123", Some(&["free", "pro-en"]));
+    let mut args = source("backwpup", "pr:123", Some(&["free", "pro-en"]));
     args.version = Some("9.99.99".into());
     args.no_cache = true;
     assert_eq!(
@@ -78,10 +78,19 @@ fn the_source_line_names_plugin_variants_reference_version_and_cache_use() {
 }
 
 #[test]
-fn a_pr_number_reads_as_a_pr_and_anything_else_as_typed() {
-    for typed in ["123", "#123", " #123 ", "pr:123", "PR:123"] {
+fn only_pr_n_reads_as_a_pr_a_bare_number_as_pr_or_branch_and_else_as_typed() {
+    for typed in ["pr:123", "PR:123", " pr:123 "] {
         let request = build_request(&source("imagify", typed, None));
         assert_eq!(shown_ref(&request.git_ref), "PR #123", "{typed}");
+    }
+    // A bare number (`#` is stripped) falls back to a branch of that name.
+    for typed in ["123", "#123", " #123 "] {
+        let request = build_request(&source("imagify", typed, None));
+        assert_eq!(
+            shown_ref(&request.git_ref),
+            "PR #123 or branch 123",
+            "{typed}"
+        );
     }
     for typed in [
         "pr:",
@@ -90,6 +99,7 @@ fn a_pr_number_reads_as_a_pr_and_anything_else_as_typed() {
         "#12a",
         "12a",
         "tag:123",
+        "branch:123",
         "release:1",
         "develop",
         "a1b2c3d",
@@ -190,43 +200,6 @@ enum Build {
     Rebound(Box<BatchPlan<Bound>>),
     /// The build fails.
     Fails,
-    /// The build holds its temporary directory and never ends (stopped by
-    /// [`Started`]).
-    Hangs,
-}
-
-/// An [`Interrupt`] that fires once the build has started (so the build's
-/// future holds what it made when it is dropped), or never; notes its
-/// release.
-struct Started {
-    /// Whether it fires at all.
-    fires: bool,
-    /// Set by the build when it starts.
-    started: Rc<Cell<bool>>,
-    /// Set by [`Interrupt::release`].
-    released: Rc<Cell<bool>>,
-}
-
-impl Interrupt for Started {
-    async fn wait(&mut self) {
-        if !self.fires {
-            return std::future::pending().await;
-        }
-        let started = Rc::clone(&self.started);
-        // Pending until the build (polled next, `biased`) has started.
-        std::future::poll_fn(move |cx| {
-            if started.get() {
-                return std::task::Poll::Ready(());
-            }
-            cx.waker().wake_by_ref();
-            std::task::Poll::Pending
-        })
-        .await;
-    }
-
-    fn release(&mut self) {
-        self.released.set(true);
-    }
 }
 
 /// A [`Packager`] that makes [`Build`] and records it.
@@ -237,8 +210,6 @@ struct FakePackager {
     calls: Calls,
     /// Set once the built packages are dropped.
     dropped: Rc<Cell<bool>>,
-    /// Set when the build starts.
-    started: Rc<Cell<bool>>,
 }
 
 impl Packager for FakePackager {
@@ -247,10 +218,8 @@ impl Packager for FakePackager {
     async fn make(&self) -> Result<Self::Built, Failure> {
         self.calls.borrow_mut().push("build");
         let holder = Holder(Rc::clone(&self.dropped));
-        self.started.set(true);
         match self.build {
             Build::Fails => Err(apvm_core::Error::Build("npm install failed".into()).into()),
-            Build::Hangs => std::future::pending().await,
             _ => Ok((self.build.clone(), holder)),
         }
     }
@@ -259,7 +228,7 @@ impl Packager for FakePackager {
         match &built.0 {
             Build::Packages(packages) => Ok(plan.bind(packages.clone())?),
             Build::Rebound(bound) => Ok((**bound).clone()),
-            Build::Fails | Build::Hangs => Err(Failure::Usage(
+            Build::Fails => Err(Failure::Usage(
                 "an unfinished build has nothing to bind".into(),
             )),
         }
@@ -405,8 +374,6 @@ struct Ran {
     calls: Vec<&'static str>,
     /// Whether the built packages were dropped by the end.
     dropped: bool,
-    /// Whether the interrupt was released.
-    released: bool,
     /// The run log's text, if one was written.
     log: Option<String>,
 }
@@ -420,28 +387,9 @@ fn run_install(
     run: RunArgs,
     answer: Option<bool>,
 ) -> Ran {
-    run_interrupted(request, sites, build, run, answer, false)
-}
-
-/// [`run_install`], Ctrl-C coming once the build starts when `interrupt`.
-fn run_interrupted(
-    request: OperationRequest,
-    sites: &[SiteInput],
-    build: Option<Build>,
-    run: RunArgs,
-    answer: Option<bool>,
-    interrupt: bool,
-) -> Ran {
     let fixture = Fixture::new();
     let calls = Calls::default();
     let dropped = Rc::new(Cell::new(false));
-    let started = Rc::new(Cell::new(false));
-    let released = Rc::new(Cell::new(false));
-    let interrupt = Started {
-        fires: interrupt,
-        started: Rc::clone(&started),
-        released: Rc::clone(&released),
-    };
     let engine = FakeSites {
         plan: plan_of(request.clone(), sites),
         calls: Rc::clone(&calls),
@@ -451,7 +399,6 @@ fn run_interrupted(
         build,
         calls: Rc::clone(&calls),
         dropped: Rc::clone(&dropped),
-        started: Rc::clone(&started),
     });
     let job = Job {
         request,
@@ -470,7 +417,7 @@ fn run_interrupted(
             &context,
             console,
             &NullReporter,
-            |_| BuildEngine::new(engine, packager, interrupt),
+            |_| BuildEngine::new(engine, packager),
         ))
     });
     let calls = calls.borrow().clone();
@@ -485,7 +432,6 @@ fn run_interrupted(
         console,
         calls,
         dropped: dropped.get(),
-        released: released.get(),
         log,
     }
 }
@@ -577,7 +523,7 @@ fn a_failed_build_changes_nothing_and_says_so() {
         "{failure}"
     );
     assert_eq!(ran.calls, ["plan", "build"]);
-    assert!(ran.dropped && ran.released);
+    assert!(ran.dropped);
     let json: Value = serde_json::from_str(&failure.to_json().expect("JSON")).expect("JSON");
     assert_eq!(json["error"]["code"], "build_failed", "{json}");
     // The run log ends with the failure, and the user is told where it is.
@@ -591,35 +537,7 @@ fn a_failed_build_changes_nothing_and_says_so() {
 }
 
 #[test]
-fn ctrl_c_during_the_build_drops_it_and_ends_with_exit_130() {
-    let ran = run_interrupted(
-        install(vec![imagify()], IfInstalled::Fail),
-        &[site("shop", &[])],
-        Some(Build::Hangs),
-        run_args(false, true, false),
-        None,
-        true,
-    );
-    let failure = ran.result.expect_err("interrupted");
-    assert_eq!(failure.code(), "interrupted");
-    assert_eq!(failure.exit_code(), 130);
-    // The build's future was dropped: what it made is gone; nothing bound
-    // or applied.
-    assert!(ran.dropped, "the build's temporary directory is removed");
-    assert!(ran.released);
-    assert_eq!(ran.calls, ["plan", "build"]);
-    let log = ran.log.expect("a run log");
-    assert!(
-        log.lines()
-            .last()
-            .is_some_and(|line| line.contains("failed: interrupted: interrupted (Ctrl-C)")),
-        "{log}"
-    );
-    assert!(ran.console.err.contains("Log: "), "{}", ran.console.err);
-}
-
-#[test]
-fn a_build_that_ends_first_is_kept_and_the_interrupt_released() {
+fn a_successful_build_logs_no_failure() {
     let dir = TempDir::new().expect("dir");
     let package = imagify_zip(dir.path(), "2.2.7");
     let ran = run_install(
@@ -630,7 +548,6 @@ fn a_build_that_ends_first_is_kept_and_the_interrupt_released() {
         None,
     );
     assert!(ran.result.is_ok(), "{:?}", ran.result);
-    assert!(ran.released, "a later Ctrl-C is no longer the build's");
     let log = ran.log.expect("a run log");
     assert!(!log.contains("failed:"), "{log}");
 }

@@ -584,6 +584,35 @@ fn a_zip_of_a_slug_the_build_installs_is_refused_naming_both() {
     assert!(refuse_zip_of_built_slug(&alone, &source, &declared).is_ok());
 }
 
+/// The refusal escapes control characters and quotes a `'` as `'\''`, in
+/// the zip's path and in the typed reference alike.
+#[cfg(unix)]
+#[test]
+fn the_refusal_escapes_and_quotes_the_typed_zip_and_reference() {
+    let dir = TempDir::new().expect("dir");
+    let imagify = zip_file(
+        dir.path(),
+        "it's\u{1}new.zip",
+        &[("imagify/imagify.php", &main_php("Imagify", "2.2.7"))],
+    );
+    let source = parse(&["-s", "shop", "imagify", "dev'\u{7}x"])
+        .unwrap()
+        .build
+        .expect("a build");
+    let declared = build::declared(&ProjectRegistry::with_known_projects(), &source).unwrap();
+    let packages = inspected(std::slice::from_ref(&imagify));
+    let failure = refuse_zip_of_built_slug(&packages, &source, &declared).unwrap_err();
+    assert_eq!(failure.code(), "variant_conflict");
+    assert_eq!(
+        failure.to_string(),
+        format!(
+            "--zip '{}/it'\\''s\\u{{1}}new.zip' and the build imagify 'dev'\\''\\u{{7}}x' both \
+             install plugin imagify: give one of them",
+            dir.path().display()
+        )
+    );
+}
+
 #[test]
 fn a_zip_typed_as_the_plugin_hints_at_zip() {
     for typed in ["imagify.zip", "./dist/BackWPup.ZIP"] {

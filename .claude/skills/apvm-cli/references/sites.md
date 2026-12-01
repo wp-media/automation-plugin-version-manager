@@ -1150,8 +1150,9 @@ PLUGINS group): the zips', then the build's.
   ending in `.zip` is refused by clap with `did you mean --zip <FILE>?`.
   The output starts with `Source   backwpup free,pro-en · PR #123[ ·
   version 9.99.99] (built after confirmation; cache used when possible |
-  cache bypassed)` (a PR number, `#N` or `pr:N` reads `PR #N`, unresolved;
-  other references as typed); the plan installs the slugs the builder
+  cache bypassed)` (read unresolved: `pr:N` reads `PR #N`; a bare `N` or
+  `#N`, a PR first and else a branch of that name, reads `PR #N or branch
+  N`; other references as typed); the plan installs the slugs the builder
   declares (`install free → …`). The build runs **after the
   confirmation**, and only when some site runs a step: `--dry-run` never
   builds, nor a run whose items are all skipped or blocked (reported as
@@ -1164,16 +1165,17 @@ PLUGINS group): the zips', then the build's.
   inspected and must install to its declared slug and variant. A build
   that fails changes nothing (`build_failed`, exit 1; `invalid_input` for
   a missing branch, tag or commit, an unknown release, a missing token, an
-  unreadable config file, …). Ctrl-C during the build stops it (its
-  commands killed, its temp dir removed; no site is locked or staged
-  yet): `interrupted`, exit 130; a later Ctrl-C ends apvm at once (exit
-  130), as without a handler. If binding the built packages adds a
+  unreadable config file, …). Ctrl-C ends apvm at once, as for any
+  command (no site is locked or staged during the build); a temp dir it
+  leaves behind is removed by a later build once a day old (only this
+  user's `0700` `apvm-deploy-*` directories, links never followed). If
+  binding the built packages adds a
   confirmation reason (`network_restore`), it asks again (no terminal:
   `confirmation_required`; `-y` applies). The run log records `build:
   project <p> ref '<ref>' variants <v,…|-> version '<v>'|- no-cache
   <yes|no>` (typed text quoted, a `'` inside written `'\''`, as for the
   zip's file), and a run that fails before its report (a refused plan, a
-  failed or interrupted build, no confirmation) ends its log with
+  failed build, no confirmation) ends its log with
   `failed: <code>: <message>` and prints `Log: <path>` on stderr. Private repositories (BackWPup, WP Rocket) need a
   GitHub token (`GITHUB_TOKEN`, `GH_TOKEN`, `gh`, or the config's).
 

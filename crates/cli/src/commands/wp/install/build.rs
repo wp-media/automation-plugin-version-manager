@@ -6,7 +6,7 @@
 //!   → plan → confirm
 //!   → no site runs a step: reported as planned, nothing built
 //!   → apvm instance (config, token, cache) → build_package (spinner;
-//!     cache-aware; private temp dir; Ctrl-C stops it, exit 130) → bind
+//!     cache-aware; private temp dir) → bind
 //!   → a reason binding added: ask again (lifecycle) → apply → temp dir removed
 //! ```
 //!
@@ -14,7 +14,7 @@
 //! the plan has build sources, so `--zip` alone never builds) and keeps
 //! the built zips until the apply ends. [`Packager`] is the build: apvm's
 //! ([`ApvmPackager`], which makes the apvm instance only then) or a fake
-//! in tests; [`Interrupt`] what stops it.
+//! in tests.
 
 use std::cell::RefCell;
 use std::future::Future;
@@ -28,7 +28,6 @@ use apvm_sites::ops::plan::{BatchPlan, Bound, Unbound};
 use apvm_sites::ops::report::Report;
 use apvm_sites::{SiteReporter, Targets, printable};
 
-use super::interrupt::Interrupt;
 use super::log_quoted;
 use crate::commands::build::{
     SourceArgs, build_spinner, build_summary, spinner_event, verbose_event,
@@ -76,68 +75,36 @@ pub trait Packager {
 }
 
 /// The lifecycle [`Engine`] of `wp install`: `sites` plans and applies;
-/// binding a plan with build sources builds them first ([`Packager`],
-/// stopped by `interrupt`) and keeps them until the apply ends. A plan
-/// without build sources binds as `sites` binds it.
-pub struct BuildEngine<E, P: Packager, I> {
+/// binding a plan with build sources builds them first ([`Packager`]) and
+/// keeps them until the apply ends. A plan without build sources binds as
+/// `sites` binds it.
+pub struct BuildEngine<E, P: Packager> {
     /// Plans, binds plans without build sources, applies.
     sites: E,
     /// Builds the packages (`None`: the command has no build source).
     packager: Option<P>,
-    /// What stops the build (taken by the one build).
-    interrupt: RefCell<Option<I>>,
     /// The built packages, kept from the binding to the end of the apply
     /// (dropping them removes their temporary directory).
     built: RefCell<Option<P::Built>>,
 }
 
-impl<E: Engine, P: Packager, I: Interrupt> BuildEngine<E, P, I> {
-    /// An engine over `sites` that builds with `packager`, stopped by
-    /// `interrupt`.
+impl<E: Engine, P: Packager> BuildEngine<E, P> {
+    /// An engine over `sites` that builds with `packager`.
     ///
     /// # Arguments
     ///
     /// * `sites` - The sites' engine
     /// * `packager` - The build, if the command has a build source
-    /// * `interrupt` - What stops the build (Ctrl-C)
-    pub fn new(sites: E, packager: Option<P>, interrupt: I) -> Self {
+    pub fn new(sites: E, packager: Option<P>) -> Self {
         Self {
             sites,
             packager,
-            interrupt: RefCell::new(Some(interrupt)),
             built: RefCell::new(None),
         }
     }
-
-    /// Make `packager`'s packages unless the interruption comes first:
-    /// then the build's future is dropped (its commands killed, its
-    /// temporary directory removed) and the result is
-    /// [`Failure::Interrupted`]. Either way the interrupt is released
-    /// ([`Interrupt::release`]).
-    ///
-    /// # Arguments
-    ///
-    /// * `packager` - The build
-    ///
-    /// # Errors
-    ///
-    /// [`Failure::Interrupted`]; the build's own failure.
-    async fn make(&self, packager: &P) -> Result<P::Built, Failure> {
-        let Some(mut interrupt) = self.interrupt.take() else {
-            return packager.make().await;
-        };
-        let built = tokio::select! {
-            // An interruption wins over a build its Ctrl-C also broke.
-            biased;
-            () = interrupt.wait() => Err(Failure::Interrupted),
-            built = packager.make() => built,
-        };
-        interrupt.release();
-        built
-    }
 }
 
-impl<E: Engine, P: Packager, I: Interrupt> Engine for BuildEngine<E, P, I> {
+impl<E: Engine, P: Packager> Engine for BuildEngine<E, P> {
     async fn plan(
         &self,
         request: OperationRequest,
@@ -159,7 +126,7 @@ impl<E: Engine, P: Packager, I: Interrupt> Engine for BuildEngine<E, P, I> {
                 reason: "it waits for a build, but none was asked for".into(),
             }));
         };
-        let built = self.make(packager).await?;
+        let built = packager.make().await?;
         let bound = P::bind(&built, plan)?;
         self.built.replace(Some(built));
         Ok(bound)
@@ -259,8 +226,8 @@ fn show(json: bool, text: &str) {
     }
 }
 
-/// Clears the spinner when dropped: at the build's end, or when Ctrl-C
-/// drops the build mid-way.
+/// Clears the spinner when dropped: at the build's end, whether it built
+/// or failed.
 struct ClearOnDrop(indicatif::ProgressBar);
 
 impl Drop for ClearOnDrop {
@@ -351,7 +318,7 @@ fn build_header(request: &BuildPackageRequest) -> String {
 }
 
 /// `<plugin> [<variants>] · <ref>[ · version <v>]`, escaped; a PR
-/// reference as `PR #<n>` ([`shown_ref`]).
+/// reference as [`shown_ref`] shows it.
 ///
 /// # Arguments
 ///
@@ -369,25 +336,25 @@ fn build_subject(request: &BuildPackageRequest) -> String {
     text
 }
 
-/// How the source line shows a normalized reference: `PR #<n>` for a PR
-/// number (`<n>`, `#<n>` and `pr:<n>`, read without resolving; a bare
-/// number names a PR first, a branch of that name only when no such PR
-/// exists, which the build's `Reference:` line then shows), else the
-/// reference as typed, escaped.
+/// How the source line shows a normalized reference, read without
+/// resolving: `PR #<n>` for `pr:<n>`; `PR #<n> or branch <n>` for a bare
+/// number (`<n>`, or `#<n>`, which normalizing makes `<n>`: it names a PR
+/// first and a branch of that name only when no such PR exists, which the
+/// build's `Reference:` line then shows); else the reference as typed,
+/// escaped.
 ///
 /// # Arguments
 ///
 /// * `git_ref` - The normalized reference ([`SourceArgs::normalize_ref`])
 fn shown_ref(git_ref: &str) -> String {
-    let number = match git_ref.split_once(':') {
-        Some((prefix, number)) if prefix.eq_ignore_ascii_case("pr") => number,
-        Some(_) => "",
-        None => git_ref,
-    };
-    if !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()) {
-        return format!("PR #{number}");
+    let is_number = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    match git_ref.split_once(':') {
+        Some((prefix, number)) if prefix.eq_ignore_ascii_case("pr") && is_number(number) => {
+            format!("PR #{number}")
+        }
+        None if is_number(git_ref) => format!("PR #{git_ref} or branch {git_ref}"),
+        _ => printable(git_ref),
     }
-    printable(git_ref)
 }
 
 /// The run log's line for the build: `build: project <p> ref '<ref>'
