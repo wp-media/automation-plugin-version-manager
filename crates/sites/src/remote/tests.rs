@@ -963,10 +963,29 @@ fn group_members(pgid: i32) -> String {
         .join("\n")
 }
 
-/// Run `script` under `shell` and check that it exits 0 and leaves its
-/// process group empty while stdin is still open. The stop kills the
-/// watchers' children synchronously, so the bound only absorbs scheduling
-/// on a loaded machine; a failure lists the survivors.
+/// How long a guard test's script may run: it ends in milliseconds, so
+/// only a hang (a script blocked on its own guard) reaches this.
+const SCRIPT_DONE: Duration = Duration::from_secs(30);
+
+/// Kill process group `pgid` and fail with `problem` and its members.
+///
+/// # Arguments
+///
+/// * `pgid` - The group
+/// * `problem` - What went wrong
+fn fail_with_group(pgid: i32, problem: &str) -> ! {
+    let left = group_members(pgid);
+    // Leave nothing behind for the next test.
+    let group = rustix::process::Pid::from_raw(pgid).unwrap();
+    let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+    panic!("{problem}:\n{left}");
+}
+
+/// Run `script` under `shell` and check that it exits 0 within
+/// [`SCRIPT_DONE`] and leaves its process group empty while stdin is still
+/// open. The stop kills the watchers' children synchronously, so the 3 s
+/// bound only absorbs scheduling on a loaded machine. A failure lists the
+/// group's processes and kills them, never hangs.
 ///
 /// # Arguments
 ///
@@ -974,20 +993,21 @@ fn group_members(pgid: i32) -> String {
 /// * `script` - The script's text
 /// * `label` - What ran, for messages
 fn assert_leaves_nothing(shell: &Installed, script: &str, label: &str) {
-    let (child, stdin) = start_text(shell, script);
+    let (mut child, stdin) = start_text(shell, script);
     let pgid = i32::try_from(child.id()).unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert_eq!(output.status.code(), Some(0), "{}: {label}", shell.label);
+    let mut status = None;
+    poll(SCRIPT_DONE, || {
+        status = child.try_wait().unwrap();
+        status.is_some()
+    });
+    let Some(status) = status else {
+        fail_with_group(pgid, &format!("{}: {label}: the script hung", shell.label));
+    };
+    assert_eq!(status.code(), Some(0), "{}: {label}", shell.label);
     // The watchers stop with the script, stdin still open.
     if !poll(Duration::from_secs(3), || !group_alive(pgid)) {
-        let left = group_members(pgid);
-        // Leave nothing behind for the next test.
-        let pgid = rustix::process::Pid::from_raw(pgid).unwrap();
-        let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
-        panic!(
-            "{}: {label}: the guard outlived the script:\n{left}",
-            shell.label
-        );
+        let problem = format!("{}: {label}: the guard outlived the script", shell.label);
+        fail_with_group(pgid, &problem);
     }
     drop(stdin);
 }
@@ -1030,6 +1050,17 @@ fn guard_with_deaf_children() -> String {
 fn the_stop_kills_children_that_ignore_sigterm() {
     let script = guard_with_deaf_children();
     each_shell_at_once(|shell| assert_leaves_nothing(shell, &script, "deaf children"));
+}
+
+#[test]
+fn the_stop_kills_a_child_when_the_other_pid_is_empty() {
+    // A watcher that could not fork leaves its pid empty; a quoted empty
+    // operand made dash's and ksh93's `kill` signal no pid at all.
+    let script = format!(
+        "{{ sleep 300 </dev/null >/dev/null 2>&1 & apvm_t=$!; apvm_w=\n{stop}; exit 0\n}}\n",
+        stop = guard::STOP
+    );
+    each_shell_at_once(|shell| assert_leaves_nothing(shell, &script, "empty pid"));
 }
 
 /// The [`guard`] alone, the first watcher to reach `wait` held before it

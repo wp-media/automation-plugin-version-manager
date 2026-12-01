@@ -762,7 +762,8 @@ cargo test -p apvm-sites
   files prove happened, so they hold under CPU load. The guard, through
   every POSIX shell found: a finished script leaves its process group
   empty (a builtin-only one too, 30 runs; the stop kills a child that
-  ignores `SIGTERM`, and one whose watcher has not reached `wait` yet); closing stdin, or the deadline with stdin open, ends a command
+  ignores `SIGTERM`, one whose watcher has not reached `wait` yet, and one
+  whose sibling's pid is empty; a hung script fails after 30 s); closing stdin, or the deadline with stdin open, ends a command
   that never finishes and then the whole group;
 - the SSH transport: the generated file for Unix and Windows paths, every
   setting at every level of the inventory in the argv (and nothing a jump
