@@ -16,11 +16,15 @@
 //! - **Apply** (per site in parallel, never retried): a fresh probe (the
 //!   WordPress user is never reused from the plan's), the site lock
 //!   ([`SiteLock`], plan §6.13: waits up to `lock_wait`, else
-//!   `site_locked`), the executor ([`crate::ops::apply`]), then the lock's
+//!   `site_locked`), the executor ([`crate::ops::apply`]; the fresh
+//!   probe's `DISALLOW_FILE_MODS` is gated again with the plan's
+//!   `--allow-file-mods`; an install stages its packages first,
+//!   [`crate::ops::install`]), then the lock's
 //!   release, except after an in-flight command: then nothing more is
-//!   sent to the site and the lock is left to expire (plan §6.4
-//!   Always-run); the site's report says so ([`SiteWarning`]). Sites whose
-//!   plan has no step need no connection.
+//!   sent to the site, the lock is left to expire and the staging
+//!   directory to the 24 h sweep (plan §6.4 Always-run); the site's report
+//!   says so ([`SiteWarning`]). Sites whose plan has no step need no
+//!   connection.
 //! - **Same install:** sites of one server whose probes found the same
 //!   plugins directory are one WordPress install. When their lock paths
 //!   (`remote_tmp_dir` + the name keyed on that directory) are the same,
@@ -30,7 +34,7 @@
 //!   at once, so every site of that install fails its preflight
 //!   (`invalid_input`) and is not planned.
 //!
-//! Marker detection of variants (P5.2) and staging (P8.2) plug in here.
+//! Marker detection of variants (P5.2) plugs in here.
 
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
@@ -53,6 +57,7 @@ use crate::ops::plan::{BatchPlan, Bound, MULTISITE_MUTATIONS, PlannedSource, Unb
 use crate::ops::report::{ItemReport, Report, SiteError, SiteFailure, SiteReport, SiteWarning};
 use crate::ops::run::{RunReport, SiteRunReport, WpRun, run_site};
 use crate::ops::runner::{DEFAULT_JOBS, Retries, Runner, fan_out};
+use crate::ops::staging::StagingSite;
 use crate::ops::status::{Query, SiteStatusRun, StatusReport, check_query, run_status};
 use crate::problem::quoted;
 use crate::progress::{SiteEvent, SiteReporter};
@@ -278,9 +283,6 @@ impl SiteManager {
     /// ([`BatchPlan::is_complete`]); the others in [`BatchPlan::failed`]
     /// (with the sites of one install that lock it in different places:
     /// `invalid_input`).
-    /// Items that need a step this build cannot run yet (installs) are
-    /// blocked
-    /// ([`BlockReason::Unavailable`](crate::ops::model::BlockReason::Unavailable)).
     ///
     /// # Errors
     ///
@@ -336,7 +338,6 @@ impl SiteManager {
             .iter()
             .map(|site| (site.input.site.clone(), PlanUser::of(site.session.probe())));
         Ok(batch
-            .block_unavailable()
             .with_failed(in_target_order(failed, &resolved.sites))
             .with_wp_users(users)
             .with_warnings(warnings))
@@ -505,6 +506,7 @@ impl SiteManager {
                         kind: plan.kind(),
                         retries: self.read_retries,
                         lock_wait: self.lock_wait,
+                        allow_file_mods: plan.options().allow_file_mods,
                     },
                 )
             })
@@ -1049,13 +1051,17 @@ struct Pacing {
     retries: Retries,
     /// How long to wait for a busy lock.
     lock_wait: Duration,
+    /// `--allow-file-mods`, as planned (the fresh probe is gated again).
+    allow_file_mods: bool,
 }
 
 /// Apply one site's plan: probe again, take the site lock, run the
-/// executor (which keeps the lock before each step, [`SiteLock::keep`]),
-/// then release the lock (a lock lost meanwhile is left alone and
-/// reported by the release), or leave it when a command may still be
-/// running there (nothing more is sent, plan §6.4 Always-run).
+/// executor (which keeps the lock before each step, [`SiteLock::keep`],
+/// and stages an install's packages in the site's `remote_tmp_dir` as
+/// [`StagingSite`] says), then release the lock (a lock lost meanwhile is
+/// left alone and reported by the release), or leave it when a command
+/// may still be running there (nothing more is sent, plan §6.4
+/// Always-run).
 ///
 /// # Arguments
 ///
@@ -1098,8 +1104,11 @@ async fn apply_site(
         Err(error) => return Ok(not_locked(plan, &path, &error, reporter)),
     };
     warn_all(reporter, site, lock.warnings());
+    let staging = StagingSite::new(session.probe(), site).map_err(|error| SiteError::from(&error));
     let executed = Executor::new(&session, plan, sources, reporter, pacing.retries)
         .with_ownership(site.ownership.value)
+        .with_staging(staging)
+        .with_file_mods(pacing.allow_file_mods)
         .with_heartbeat(&lock)
         .execute()
         .await;
