@@ -447,7 +447,8 @@ impl SiteInventory {
         callback: Unknown<'env>,
         path: Option<Unknown<'_>>,
     ) -> napi::Result<ClassInstance<'env, SiteInventory>> {
-        let callback = sites_input::read_callback(callback).or_invalid_arg(env)?;
+        let callback = sites_input::read_callback(callback, "SiteInventory.update()", "fn")
+            .or_invalid_arg(env)?;
         let path = sites_input::read_path(path, "SiteInventory.update()").or_invalid_arg(env)?;
         let target = target_path(env, path)?;
         let outcome = io::update_tracked_with(&target, |inventory, loaded| {

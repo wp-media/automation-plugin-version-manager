@@ -8,6 +8,7 @@ import { userInfo } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { removeBestEffort } from './cleanup.js';
+import { CLEAN_EXIT, exitOf, PROCESS_PRELUDE, runStrictNode, stopAll } from './processes.js';
 
 // SiteManager — the read path from Node, hermetically (plan §12): the
 // inventory points `defaults.ssh.binary` at the committed `fake-ssh`, which
@@ -103,8 +104,12 @@ class Lab {
     await chmod(this.path(name), 0o600);
   }
 
-  /** The inventory file: server `lab` (fake-ssh), server `down` (refused), and `sites`. */
-  async inventory(sites: object[]): Promise<string> {
+  /**
+   * The inventory file `name`: server `lab` (fake-ssh), server `down`
+   * (refused), server `slow` (stalls 30 s before running anything), and
+   * `sites`, all reached through `binary` (default: fake-ssh itself).
+   */
+  async inventory(sites: object[], name = 'inventory.json', binary = realpathSync(join(FAKES, 'fake-ssh'))): Promise<string> {
     const doc = {
       version: 1,
       defaults: {
@@ -113,18 +118,19 @@ class Lab {
           identity_file: this.path('id_ed25519'),
           known_hosts_file: this.path('known_hosts'),
           ssh_config_file: this.path('ssh_config'),
-          binary: realpathSync(join(FAKES, 'fake-ssh')),
+          binary,
           multiplex: false,
         },
       },
       servers: [
         { id: 'lab', host: 'lab.test' },
         { id: 'down', host: 'down.test', ssh: { ssh_config_file: this.path('refused') } },
+        { id: 'slow', host: 'slow.test', ssh: { ssh_config_file: this.path('stalled') } },
       ],
       sites,
       groups: [{ id: 'qa', sites: ['de', 'en'] }],
     };
-    const file = this.path('inventory.json');
+    const file = this.path(name);
     await writeFile(file, JSON.stringify(doc, null, 2), { mode: 0o600 });
     return file;
   }
@@ -186,6 +192,7 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
     await writeFile(lab.path('id_ed25519'), 'not a real key\n');
     await lab.sshConfig('ssh_config');
     await lab.sshConfig('refused', '#fake-ssh: fail refused\n');
+    await lab.sshConfig('stalled', '#fake-ssh: stall 30\n');
     await lab.wordpress('site', 'akismet active\nhello inactive\n');
     await lab.wordpress('nouser');
     await lab.backwpup('de', "<?php $u = 'https://backwpup.de/';\n");
@@ -427,6 +434,21 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
       ['unknown answer site', sites.isActive('ghost', 'akismet'), /ghost/],
       ['bad answer slug', sites.isInstalled('lab', 'Bad Slug'), /slug/],
       ['non-string site', sites.isActive(7 as never, 'akismet'), /site/],
+      [
+        'non-function probe onEvent',
+        sites.probe({ sites: ['lab'] }, 5 as never),
+        /^probe\(\): `onEvent` must be a function, got a number$/,
+      ],
+      [
+        'non-function listPlugins onEvent',
+        sites.listPlugins({ sites: ['lab'] }, null, {} as never),
+        /^listPlugins\(\): `onEvent` must be a function, got an object$/,
+      ],
+      [
+        'non-function status onEvent',
+        sites.status({ sites: ['lab'] }, { slugs: ['akismet'] }, null, 'x' as never),
+        /^status\(\): `onEvent` must be a function, got a string$/,
+      ],
       ['bad isActive option', sites.isActive('lab', 'akismet', { net: true } as never), /unknown/],
     ];
     for (const [name, promise, message] of refused) {
@@ -443,7 +465,12 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
     const refused: [string, unknown, RegExp][] = [
       ['jobs 0', { inventory, jobs: 0 }, /`options\.jobs` must be a whole number from 1 to 32, got 0/],
       ['jobs 33', { inventory, jobs: 33 }, /from 1 to 32, got 33/],
-      ['fractional jobs', { inventory, jobs: 1.5 }, /jobs/],
+      ['fractional jobs', { inventory, jobs: 1.5 }, /from 1 to 32, got 1\.5$/],
+      ['negative jobs', { inventory, jobs: -1 }, /from 1 to 32, got -1$/],
+      ['NaN jobs', { inventory, jobs: Number.NaN }, /from 1 to 32, got NaN$/],
+      ['infinite jobs', { inventory, jobs: Number.POSITIVE_INFINITY }, /from 1 to 32, got Infinity$/],
+      ['huge jobs', { inventory, jobs: 2 ** 32 }, /from 1 to 32, got 4294967296$/],
+      ['string jobs', { inventory, jobs: '4' }, /`options\.jobs` must be a number, got a string/],
       ['unknown key', { inventory, job: 2 }, /unknown/],
       ['inventory number', { inventory: 5 }, /must be a SiteInventory or a path string, got a number/],
       ['inventory object', { inventory: {} }, /must be a SiteInventory or a path string/],
@@ -459,5 +486,147 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
     execFileSync('sh', ['-c', `printf '{' > '${broken}'`]);
     expect(thrown(() => SiteManager.create({ inventory: broken })).code).toBe('InventoryInvalid');
     expect(SiteManager.create({ inventory, jobs: 32 })).toBeInstanceOf(SiteManager);
+  });
+
+  it('create() without `inventory` reads APVM_INVENTORY (Rust reads the real environment)', async () => {
+    const saved = process.env.APVM_INVENTORY;
+    const broken = lab.path('broken-env.json');
+    await writeFile(broken, '{');
+    try {
+      process.env.APVM_INVENTORY = broken;
+      expect(thrown(() => SiteManager.create({ controlDir: control })).code).toBe('InventoryInvalid');
+      process.env.APVM_INVENTORY = inventory;
+      const report = await SiteManager.create({ controlDir: control }).probe({ sites: ['lab'] });
+      expect(report.sites.map((s) => [s.site, s.ok])).toStrictEqual([['lab', true]]);
+    } finally {
+      if (saved === undefined) delete process.env.APVM_INVENTORY;
+      else process.env.APVM_INVENTORY = saved;
+    }
+  });
+
+  it('a throwing or rejecting onEvent neither breaks the run nor leaves an exception pending', () => {
+    // Strict Node-API exception policy: an exception left pending crashes the child.
+    const child = runStrictNode(`
+      const { SiteManager } = require(ADDON);
+      const { inventory, control } = ${JSON.stringify({ inventory, control })};
+      const escaped = [];
+      process.on('uncaughtException', (e) => escaped.push(String(e)));
+      process.on('unhandledRejection', (e) => escaped.push(String(e)));
+      (async () => {
+        const sites = SiteManager.create({ inventory, controlDir: control });
+        let calls = 0;
+        const throwing = () => { calls += 1; throw new Error('boom'); };
+        const rejecting = async () => { calls += 1; throw new Error('async boom'); };
+        const probe = await sites.probe({ sites: ['lab'] }, throwing);
+        const list = await sites.listPlugins({ sites: ['lab'] }, null, rejecting);
+        const status = await sites.status({ sites: ['lab'] }, { slugs: ['akismet'] }, { expect: 'active' }, throwing);
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        console.log(JSON.stringify({ probe: probe.ok, list: list.ok, status: status.verdict, called: calls > 3, escaped }));
+      })().catch((e) => { console.error(e); process.exitCode = 2; });
+    `);
+    expect(exitOf(child)).toStrictEqual(CLEAN_EXIT);
+    expect(JSON.parse(String(child.stdout))).toStrictEqual({
+      probe: true,
+      list: true,
+      status: 'met',
+      called: true,
+      escaped: [],
+    });
+  });
+
+  describe('a stalled probe’s ssh', () => {
+    let stallInventory = '';
+    let pidFile = '';
+
+    beforeAll(async () => {
+      // An ssh that records the PID of each connection (not `-G`/`-O`), then
+      // becomes fake-ssh (exec: same PID); `slow` stalls in a child `sleep`.
+      pidFile = lab.path('ssh.pids');
+      const recorder = lab.path('ssh-recorder');
+      const fake = realpathSync(join(FAKES, 'fake-ssh'));
+      await writeFile(
+        recorder,
+        `#!/bin/sh\ncase " $* " in *" -G "*|*" -O "*) ;; *) echo $$ >> '${pidFile}' ;; esac\nexec '${fake}' "$@"\n`,
+        { mode: 0o755 },
+      );
+      // `de` and `en`: group `qa`'s.
+      const sites = [lab.site('de', 'de'), lab.site('en', 'en'), lab.site('slow', 'site', 'slow')];
+      stallInventory = await lab.inventory(sites, 'inventory-stall.json', recorder);
+    });
+
+    /**
+     * Child-script prelude: `PROCESS_PRELUDE`, `SiteManager`, `inventory`,
+     * `control`, `fail`, and `stalled()` — the PIDs of the stalled ssh and
+     * of the `sleep` it waits in, once both run.
+     */
+    function stallPrelude(): string {
+      return `
+        ${PROCESS_PRELUDE}
+        const { SiteManager } = require(ADDON);
+        const { inventory, control, pidFile } = ${JSON.stringify({ inventory: stallInventory, control, pidFile })};
+        fs.writeFileSync(pidFile, '');
+        const stalled = async () => {
+          const ssh = await readPid(pidFile);
+          for (let i = 0; i < 250; i += 1) {
+            let found = '';
+            try {
+              found = execFileSync('pgrep', ['-P', String(ssh), 'sleep'], { encoding: 'utf8' }).trim();
+            } catch {}
+            if (found) return { ssh, sleep: Number(found.split('\\n')[0]) };
+            await sleep(20);
+          }
+          throw new Error('ssh ' + ssh + ' never stalled');
+        };
+        const fail = (err) => { console.error(err); process.exitCode = 2; };
+      `;
+    }
+
+    it('is killed, with its children, when the process calls process.exit()', async () => {
+      const child = runStrictNode(`
+        ${stallPrelude()}
+        (async () => {
+          SiteManager.create({ inventory, controlDir: control }).probe({ sites: ['slow'] }).catch(() => {});
+          const pids = await stalled();
+          const before = { ssh: running(pids.ssh), sleep: running(pids.sleep) };
+          // Synchronous: process.exit() can drop buffered console output.
+          fs.writeSync(1, JSON.stringify({ pids, before }));
+          process.exit(0);
+        })().catch(fail);
+      `);
+      expect(exitOf(child)).toStrictEqual(CLEAN_EXIT);
+      const { pids, before } = JSON.parse(String(child.stdout)) as {
+        pids: Record<'ssh' | 'sleep', number>;
+        before: Record<'ssh' | 'sleep', boolean>;
+      };
+      const stopped = await stopAll(pids);
+      expect(before).toStrictEqual({ ssh: true, sleep: true });
+      expect(stopped).toStrictEqual({ ssh: true, sleep: true });
+    });
+
+    it('is killed, with its children, when its worker is terminated', () => {
+      const child = runStrictNode(`
+        ${stallPrelude()}
+        const { Worker } = require('node:worker_threads');
+        (async () => {
+          const worker = new Worker(
+            "const { workerData: w } = require('node:worker_threads');" +
+              "require(w.addon).SiteManager.create({ inventory: w.inventory, controlDir: w.control })" +
+              ".probe({ sites: ['slow'] }).catch(() => {});",
+            { eval: true, workerData: { addon: ADDON, inventory, control } },
+          );
+          const pids = await stalled();
+          const before = { ssh: running(pids.ssh), sleep: running(pids.sleep) };
+          await worker.terminate();
+          const stopped = { ssh: await stopsSoon(pids.ssh), sleep: await stopsSoon(pids.sleep) };
+          killSurvivors(pids, stopped);
+          console.log(JSON.stringify({ before, stopped }));
+        })().catch(fail);
+      `);
+      expect(exitOf(child)).toStrictEqual(CLEAN_EXIT);
+      expect(JSON.parse(String(child.stdout))).toStrictEqual({
+        before: { ssh: true, sleep: true },
+        stopped: { ssh: true, sleep: true },
+      });
+    });
   });
 });

@@ -207,19 +207,32 @@ impl<'env, 'a> Fields<'env, 'a> {
     /// A message when the value is not a number, or not a whole number from
     /// 0 to `max`.
     pub(crate) fn integer(&self, key: &str, max: u32) -> Result<Option<u32>, String> {
+        let Some(number) = self.number(key)? else {
+            return Ok(None);
+        };
+        whole_number(number, max)
+            .map(Some)
+            .ok_or_else(|| not_whole(self.what, &self.label(key), number, max))
+    }
+
+    /// An optional number field, any value (`NaN` and infinities included):
+    /// the caller checks its range.
+    ///
+    /// # Errors
+    ///
+    /// A message when the value is not a number.
+    pub(crate) fn number(&self, key: &str) -> Result<Option<f64>, String> {
         let Some((value, kind)) = self.value(key)? else {
             return Ok(None);
         };
         if kind != ValueType::Number {
             return Err(wrong_type(self.what, &self.label(key), "a number", kind));
         }
-        let number = value
+        value
             .coerce_to_number()
             .and_then(|number| number.get_double())
-            .map_err(|e| e.to_string())?;
-        whole_number(number, max)
             .map(Some)
-            .ok_or_else(|| not_whole(self.what, &self.label(key), number, max))
+            .map_err(|e| e.to_string())
     }
 
     /// An optional list-of-strings field.
@@ -528,20 +541,42 @@ pub fn read_flag(value: Option<Unknown<'_>>, what: &str, name: &str) -> Result<b
     value.coerce_to_bool().map_err(|e| e.to_string())
 }
 
-/// Read `update()`'s callback.
+/// Read a required callback argument.
+///
+/// # Arguments
+///
+/// * `value` - The argument
+/// * `what`, `name` - The call and the argument, for messages
 ///
 /// # Errors
 ///
-/// A message when it is not a function.
+/// A message naming `what` and `name` when it is not a function.
 pub fn read_callback<'env>(
     value: Unknown<'env>,
+    what: &str,
+    name: &str,
 ) -> Result<Function<'env, Object<'env>, Unknown<'env>>, String> {
-    const WHAT: &str = "SiteInventory.update()";
+    check_function(&value, what, name)?;
+    Function::from_unknown(value).map_err(|e| e.to_string())
+}
+
+/// Check that a callback argument is a function (napi's own conversion
+/// throws an uncoded "Create threadsafe function failed" otherwise).
+///
+/// # Arguments
+///
+/// * `value` - The argument
+/// * `what`, `name` - The call and the argument, for messages
+///
+/// # Errors
+///
+/// A message naming `what` and `name` when it is not a function.
+pub(crate) fn check_function(value: &Unknown<'_>, what: &str, name: &str) -> Result<(), String> {
     let kind = value.get_type().map_err(|e| e.to_string())?;
     if kind != ValueType::Function {
-        return Err(wrong_type(WHAT, "fn", "a function", kind));
+        return Err(wrong_type(what, name, "a function", kind));
     }
-    Function::from_unknown(value).map_err(|e| e.to_string())
+    Ok(())
 }
 
 /// `value` unless it is `undefined` or `null`.
