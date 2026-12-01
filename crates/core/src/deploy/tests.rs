@@ -1177,3 +1177,30 @@ fn requests_default_to_the_safe_choices() {
     assert_eq!(build.version.as_deref(), Some("5.0.0"));
     assert!(build.no_cache);
 }
+
+#[test]
+fn the_log_line_records_every_build_input_quoted_and_escaped() {
+    let plain = BuildPackageRequest::new("imagify", "develop");
+    assert_eq!(
+        plain.log_line(),
+        "build: project imagify ref 'develop' variants - version - no-cache no"
+    );
+    let full = BuildPackageRequest::new("backwpup", "my branch")
+        .variants(vec!["pro-en".into(), "free".into()])
+        .version(Some("5.7.7".into()))
+        .no_cache(true);
+    assert_eq!(
+        full.log_line(),
+        "build: project backwpup ref 'my branch' variants pro-en,free version '5.7.7' no-cache yes"
+    );
+    // Typed text cannot pass for another field or forge a line.
+    let forged = BuildPackageRequest::new("imagify", "it's\nnext: line")
+        .version(Some("1 no-cache yes".into()));
+    let line = forged.log_line();
+    assert!(!line.contains('\n'), "{line:?}");
+    assert!(
+        line.contains("version '1 no-cache yes' no-cache no"),
+        "{line}"
+    );
+    assert!(line.contains("ref 'it'\\''s"), "{line}");
+}

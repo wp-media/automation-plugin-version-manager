@@ -1,0 +1,526 @@
+//! `apvm.installBuild()` (plan §11, P8.7): build a project at a git
+//! reference and install the build's packages on sites, from Node — the
+//! flow of `apvm wp install <PLUGIN> <GIT_REF>` (P8.6) without prompts:
+//!
+//! ```text
+//! read the arguments (strict; install()'s flags, KEYS but `zips`)
+//!   → the variant rules (apvm's registry: no network, before any site)
+//!   → targets and request checked → run log → plan
+//!   → dryRun: the plan (nothing built: no cache, no gh, no download)
+//!   → no site runs a step: the plan as the result, nothing built
+//!   → build_package (private 0700 dir, cache-aware; `onBuild` events)
+//!   → bind → a reason binding added? ConfirmationRequired unless allowed
+//!   → apply → the private dir (and the zips) removed
+//! ```
+//!
+//! The call is the intent: it accepts the reasons the request implies
+//! (replace, reinstall, a sibling's switch), as `install()` does. Only a
+//! reason that binding the built packages adds — one the plan could not
+//! show (`network_restore`; any reason core's [`BindConfirmation`] grows)
+//! — rejects with `ConfirmationRequired` unless `allowBindConfirmations`.
+//!
+//! Cancellation: when the worker exits, the call's future is dropped (the
+//! build's processes killed, the private directory removed by its guard);
+//! `process.exit()` kills the processes, and an abandoned directory is
+//! swept by a later build ([`apvm_core::deploy`]).
+
+use std::sync::Arc;
+
+use apvm_core::deploy::{check_added, runs_steps, unapplied};
+use apvm_core::projects::ProjectRegistry;
+use apvm_core::{BuildOutput, BuildPackageRequest, BuiltPackages, ConfirmedReasons};
+use apvm_sites::Targets;
+use apvm_sites::ops::model::PackageSource;
+use apvm_sites::ops::plan::{BatchPlan, Bound, Unbound};
+use apvm_sites::ops::record::PlanRecord;
+use apvm_sites::ops::report::Report;
+use napi::Env;
+use napi::bindgen_prelude::{Either, PromiseRaw, Unknown};
+use napi::threadsafe_function::ThreadsafeFunction;
+use napi_derive::napi;
+
+use crate::error::core_error_code;
+use crate::progress::JsProgressReporter;
+use crate::sites::{
+    Context, Rejection, Run, SiteManager, precheck, read_on_event, read_threadsafe, sites, spawn,
+};
+use crate::sites_input::{Fields, present};
+use crate::sites_install::{InstallCall, JsIfInstalled, KEYS, RunInputs, call_in, read_flags};
+use crate::sites_lifecycle::Operation;
+use crate::sites_lifecycle_report::{JsPlanReport, JsReport};
+use crate::sites_progress::JsSiteEvent;
+use crate::sites_query::read_targets;
+use crate::types::{JsBuildEvent, JsBuildOutput};
+
+/// The method, for messages.
+pub const INSTALL_BUILD: &str = "apvm.installBuild()";
+
+/// The keys only `apvm.installBuild()`'s options have (besides
+/// `install()`'s, [`KEYS`] but `zips`).
+const BUILD_KEYS: &[&str] = &[
+    "project",
+    "gitRef",
+    "variants",
+    "version",
+    "noCache",
+    "allowBindConfirmations",
+];
+
+/// What `apvm.installBuild()` resolves with: a `dryRun`'s plan, else the
+/// result.
+pub type InstallBuild = Either<JsPlanReport, JsInstallBuildResult>;
+
+/// `apvm.installBuild()`'s options: what to build, then `install()`'s
+/// options but `zips`.
+///
+/// # TypeScript
+///
+/// ```typescript
+/// await apvm.installBuild(apvm.sites(), { groups: ['qa'] }, {
+///   project: 'backwpup',
+///   gitRef: 'release:latest-stable',
+///   variants: ['free'],
+///   activate: true,
+/// });
+/// ```
+#[napi(object)]
+#[derive(Debug, Default)]
+#[allow(
+    dead_code,
+    reason = "declares the TypeScript type; values are read by `sites_install_build`"
+)]
+pub struct JsInstallBuildOptions {
+    /// The apvm project (`backwpup`, `wp-rocket`, `imagify`).
+    pub project: String,
+    /// The git reference, as `build()` takes it (`pr:123`, `tag:v1.0`,
+    /// `branch:develop`, `release:latest-stable`, …).
+    pub git_ref: String,
+    /// The variants to install: required for a project with several
+    /// (BackWPup: `free`, `pro-de`, `pro-en`; two installing to one slug
+    /// are refused), optional for one with a single variant.
+    pub variants: Option<Vec<String>>,
+    /// The version to build (as `build()`'s `version`).
+    pub version: Option<String>,
+    /// Bypass the artifact cache for this build. Default `false`.
+    pub no_cache: Option<bool>,
+    /// Where the plugin is already installed. Default `fail`.
+    pub if_installed: Option<JsIfInstalled>,
+    /// Activate each plugin after installing it, then check that WordPress
+    /// boots. Default `false`.
+    pub activate: Option<bool>,
+    /// With `activate`: network-activate (multisite only). Default `false`.
+    pub network: Option<bool>,
+    /// With `activate`: keep an active sibling active. Default `false`.
+    pub keep_siblings: Option<bool>,
+    /// Check that WordPress still boots after each activation. Default
+    /// `true`.
+    pub health_check: Option<bool>,
+    /// Install on sites that set `DISALLOW_FILE_MODS`. Default `false`.
+    pub allow_file_mods: Option<bool>,
+    /// Apply even when binding the built packages adds a confirmation
+    /// reason the plan could not show (`network_restore`): the CLI's `-y`
+    /// for that second question. Default `false`: such a call rejects
+    /// with `ConfirmationRequired` and changes nothing.
+    pub allow_bind_confirmations: Option<bool>,
+    /// Return the plan; build nothing, change nothing. Default `false`.
+    pub dry_run: Option<bool>,
+    /// How long each site's apply waits for a busy site lock, 0–86400 s.
+    /// Default 60.
+    pub lock_wait_secs: Option<u32>,
+}
+
+/// An applied `apvm.installBuild()`: the run's report and what was built.
+#[napi(object, use_nullable = true)]
+pub struct JsInstallBuildResult {
+    /// The run's report; its `packages` are the built ones (their files
+    /// were in a private directory, removed once the run ended).
+    pub report: JsReport,
+    /// What was built: the resolved reference, commit, `fromCache`, the
+    /// artifacts' origins (their paths are gone with the private
+    /// directory). `null` when no site ran a step, so nothing was built.
+    pub build: Option<JsBuildOutput>,
+}
+
+/// An `apvm.installBuild()` call, read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallBuildCall {
+    /// What to build.
+    pub build: BuildPackageRequest,
+    /// How to install it (no zips).
+    pub install: InstallCall,
+    /// `allowBindConfirmations`.
+    pub allow_bind_confirmations: bool,
+}
+
+/// The build options as read (pure input of [`build_request`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct BuildFields {
+    /// `project`.
+    project: String,
+    /// `gitRef`.
+    git_ref: String,
+    /// `variants` (`None`: not given).
+    variants: Option<Vec<String>>,
+    /// `version`.
+    version: Option<String>,
+    /// `noCache`.
+    no_cache: bool,
+}
+
+/// The keys `apvm.installBuild()`'s options may have.
+fn keys() -> Vec<&'static str> {
+    KEYS.iter()
+        .copied()
+        .filter(|key| *key != "zips")
+        .chain(BUILD_KEYS.iter().copied())
+        .collect()
+}
+
+/// Read `apvm.installBuild()`'s options.
+///
+/// # Arguments
+///
+/// * `options` - The options argument (required: it holds `project`)
+///
+/// # Errors
+///
+/// A message for missing options, a non-record, an unknown key (`zips`
+/// included), a wrong type, an empty `project` / `gitRef` / `version`, or
+/// one of `install()`'s flag refusals.
+pub fn read_install_build(options: Option<Unknown<'_>>) -> Result<InstallBuildCall, String> {
+    let value =
+        present(options)?.ok_or_else(|| format!("{INSTALL_BUILD}: `options` is required"))?;
+    let fields = Fields::read(value, INSTALL_BUILD, "options.", &keys())?;
+    let build = BuildFields {
+        project: fields.required_string("project")?,
+        git_ref: fields.required_string("gitRef")?,
+        variants: fields.string_list("variants")?,
+        version: fields.string("version")?,
+        no_cache: fields.bool("noCache")?.unwrap_or(false),
+    };
+    let allow = fields.bool("allowBindConfirmations")?.unwrap_or(false);
+    let install = call_in(
+        INSTALL_BUILD,
+        Vec::new(),
+        read_flags(&fields, INSTALL_BUILD)?,
+    )?;
+    Ok(InstallBuildCall {
+        build: build_request(build)?,
+        install,
+        allow_bind_confirmations: allow,
+    })
+}
+
+/// The core build request `given` makes (pure). The reference is passed
+/// as typed, as `build()` passes it.
+///
+/// # Errors
+///
+/// A message for an empty `project`, `gitRef` or `version`.
+fn build_request(given: BuildFields) -> Result<BuildPackageRequest, String> {
+    for (text, key) in [
+        (Some(&given.project), "project"),
+        (Some(&given.git_ref), "gitRef"),
+        (given.version.as_ref(), "version"),
+    ] {
+        if text.is_some_and(|text| text.trim().is_empty()) {
+            return Err(format!(
+                "{INSTALL_BUILD}: `options.{key}` must not be empty"
+            ));
+        }
+    }
+    Ok(BuildPackageRequest::new(given.project, given.git_ref)
+        .variants(given.variants.unwrap_or_default())
+        .version(given.version)
+        .no_cache(given.no_cache))
+}
+
+/// A core error as a rejection, with its JS code ([`core_error_code`]:
+/// `InvalidArg`, `VariantConflict`, `ConfirmationRequired`,
+/// `PackageInvalid`, `GenericFailure`, …).
+///
+/// # Arguments
+///
+/// * `error` - The core error
+fn core(error: &apvm_core::Error) -> Rejection {
+    Rejection::Coded {
+        code: core_error_code(error),
+        message: error.to_string(),
+    }
+}
+
+/// The build sources of `request` (plan §6.9's variant rules, from the
+/// builders' hints; no network, no instance state).
+///
+/// # Arguments
+///
+/// * `registry` - apvm's projects
+/// * `request` - What to build
+///
+/// # Errors
+///
+/// `InvalidArg` for an unknown project, a missing, unknown or repeated
+/// variant; `VariantConflict` for two variants installing to one slug.
+fn declared(
+    registry: &ProjectRegistry,
+    request: &BuildPackageRequest,
+) -> Result<Vec<PackageSource>, Rejection> {
+    registry
+        .declared_packages(&request.project, &request.variants)
+        .map_err(|error| core(&error))
+}
+
+/// Refuse what binding added unless allowed ([`check_added`]), as a
+/// rejection (`ConfirmationRequired`, naming every reason).
+///
+/// # Arguments
+///
+/// * `added` - The reasons binding added
+/// * `allowed` - `allowBindConfirmations`
+///
+/// # Errors
+///
+/// `ConfirmationRequired` for new reasons not allowed.
+fn gate(added: Vec<apvm_core::BindConfirmation>, allowed: bool) -> Result<(), Rejection> {
+    check_added(added, allowed).map_err(|error| core(&error))
+}
+
+/// Run `apvm.installBuild()`: read its arguments (a refusal rejects
+/// before anything starts), then build and install ([`run`]).
+///
+/// # Arguments
+///
+/// * `env` - The calling env
+/// * `apvm` - The instance that builds
+/// * `arguments` - `sites`, `targets`, `options`, `onEvent`, `onBuild`
+///
+/// # Errors
+///
+/// When the call cannot be registered or the promise created.
+pub fn install_build<'env>(
+    env: &'env Env,
+    apvm: Arc<apvm_core::Apvm>,
+    arguments: [Option<Unknown<'_>>; 5],
+) -> napi::Result<PromiseRaw<'env, InstallBuild>> {
+    let [manager, targets, options, on_event, on_build] = arguments;
+    let input = SiteManager::context_of(env, manager, INSTALL_BUILD).and_then(|context| {
+        Ok(Input {
+            context,
+            targets: read_targets(targets, INSTALL_BUILD)?,
+            call: read_install_build(options)?,
+            on_event: read_on_event(on_event, INSTALL_BUILD)?,
+            on_build: read_threadsafe(on_build, INSTALL_BUILD, "onBuild")?,
+        })
+    });
+    spawn(env, input.map(|input| run(apvm, input)))
+}
+
+/// A call's arguments, read.
+struct Input {
+    /// The sites' manager.
+    context: Context,
+    /// The sites.
+    targets: Targets,
+    /// What to build and how to install it.
+    call: InstallBuildCall,
+    /// The sites' events.
+    on_event: Option<ThreadsafeFunction<JsSiteEvent>>,
+    /// The build's events.
+    on_build: Option<ThreadsafeFunction<JsBuildEvent>>,
+}
+
+/// How a call ended.
+enum Outcome {
+    /// A dry run: the plan.
+    DryRun(BatchPlan<Unbound>),
+    /// Applied (or reported as planned when no site runs a step); boxed,
+    /// as a run's result is large next to a plan.
+    Applied(Box<Applied>),
+}
+
+/// An applied call's result.
+struct Applied {
+    /// What happened.
+    report: Report,
+    /// The plan it applied.
+    record: PlanRecord,
+    /// The built packages (none when nothing was built).
+    inputs: RunInputs,
+    /// What was built, if anything.
+    build: Option<BuildOutput>,
+}
+
+/// The variant rules, the checks and the run log around [`steps`]; a
+/// failure after the log started is noted in it.
+///
+/// # Arguments
+///
+/// * `apvm` - The instance that builds
+/// * `input` - The call's arguments
+///
+/// # Errors
+///
+/// The variant rules' and the library's refusals; the build's errors;
+/// `ConfirmationRequired`. No site changed in any case.
+async fn run(apvm: Arc<apvm_core::Apvm>, input: Input) -> Result<InstallBuild, Rejection> {
+    let Input {
+        context,
+        targets,
+        call,
+        on_event,
+        on_build,
+    } = input;
+    let sources = declared(&apvm.registry, &call.build)?;
+    let operation = call.install.operation_of(sources);
+    let selection = precheck(&context, &targets, &operation)?;
+    let kind = operation.request.kind();
+    let run = Run::start(context.log_dir(), kind.as_str(), on_event);
+    run.note(&call.build.log_line());
+    let build = Build {
+        apvm: &apvm,
+        call: &call,
+        on_build,
+    };
+    let outcome = steps(&context, &targets, operation, &run, build).await;
+    if let Err(Rejection::Coded { code, message }) = &outcome {
+        run.note(&format!("failed: {code}: {message}"));
+    }
+    let log = run.finish();
+    Ok(match outcome? {
+        Outcome::DryRun(plan) => Either::A(JsPlanReport::new(
+            &plan,
+            &selection,
+            &RunInputs::default(),
+            log,
+        )),
+        Outcome::Applied(applied) => {
+            let Applied {
+                report,
+                record,
+                inputs,
+                build,
+            } = *applied;
+            Either::B(JsInstallBuildResult {
+                report: JsReport::new(&report, &record, &selection, &inputs, log),
+                build: build.map(JsBuildOutput::from),
+            })
+        }
+    })
+}
+
+/// What [`steps`] builds, and where its events go.
+struct Build<'a> {
+    /// The instance.
+    apvm: &'a apvm_core::Apvm,
+    /// The call.
+    call: &'a InstallBuildCall,
+    /// The build's events.
+    on_build: Option<ThreadsafeFunction<JsBuildEvent>>,
+}
+
+impl Build<'_> {
+    /// Build the packages (cache-aware, into a private directory).
+    ///
+    /// # Errors
+    ///
+    /// The build's (`GenericFailure` for git or build failures,
+    /// `InvalidArg` for a missing token or release, `PackageInvalid` for an
+    /// artifact that is not the declared plugin).
+    async fn make(self) -> Result<BuiltPackages, Rejection> {
+        let Self {
+            apvm,
+            call,
+            on_build,
+        } = self;
+        let request = call.build.clone();
+        let built = match on_build {
+            Some(callback) => {
+                apvm.build_package(request, &JsProgressReporter::new(callback))
+                    .await
+            }
+            None => apvm.build_package(request, &apvm_core::NullReporter).await,
+        };
+        built.map_err(|error| core(&error))
+    }
+}
+
+/// Plan; then, unless a dry run or a plan no site acts on, build, bind
+/// (gated) and apply (plan §4.4, P8.5's stepwise flow).
+///
+/// # Arguments
+///
+/// * `context` - The manager
+/// * `targets` - The sites
+/// * `operation` - The install of the declared build sources
+/// * `run` - The events' receivers and the run log
+/// * `build` - What to build
+///
+/// # Errors
+///
+/// The library's refusal; the build's errors; `bind`'s refusal;
+/// `ConfirmationRequired`. No site changed in any case.
+async fn steps(
+    context: &Context,
+    targets: &Targets,
+    operation: Operation,
+    run: &Run,
+    build: Build<'_>,
+) -> Result<Outcome, Rejection> {
+    let allowed = build.call.allow_bind_confirmations;
+    let manager = context.manager_for(operation.lock_wait);
+    let reporter = run.reporter();
+    let planned = manager
+        .plan(operation.request, operation.options, targets, &reporter)
+        .await
+        .map_err(sites)?;
+    if operation.dry_run {
+        return Ok(Outcome::DryRun(planned));
+    }
+    if !runs_steps(&planned) {
+        return Ok(Outcome::Applied(Box::new(Applied {
+            record: PlanRecord::of(&planned),
+            report: unapplied(&planned, &reporter),
+            inputs: RunInputs::default(),
+            build: None,
+        })));
+    }
+    let built = build.make().await?;
+    let inputs = RunInputs::built(built.packages());
+    inputs.log.iter().for_each(|line| run.note(line));
+    let bound = bind(&built, planned, allowed)?;
+    let record = PlanRecord::of(&bound);
+    let report = manager.apply(bound, &reporter).await;
+    // The zips were uploaded during the apply: their directory goes now.
+    Ok(Outcome::Applied(Box::new(Applied {
+        report,
+        record,
+        inputs,
+        build: Some(built.into_output()),
+    })))
+}
+
+/// Bind `built` to `plan`, then refuse the reasons binding added unless
+/// `allowed` ([`gate`]).
+///
+/// # Arguments
+///
+/// * `built` - The packages
+/// * `plan` - The plan, unbound
+/// * `allowed` - `allowBindConfirmations`
+///
+/// # Errors
+///
+/// `bind`'s refusal; `ConfirmationRequired`.
+fn bind(
+    built: &BuiltPackages,
+    plan: BatchPlan<Unbound>,
+    allowed: bool,
+) -> Result<BatchPlan<Bound>, Rejection> {
+    let confirmed = ConfirmedReasons::of(&plan);
+    let bound = built.bind(plan).map_err(|error| core(&error))?;
+    gate(confirmed.added(&bound), allowed)?;
+    Ok(bound)
+}
+
+#[cfg(test)]
+mod tests;

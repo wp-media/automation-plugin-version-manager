@@ -10,6 +10,10 @@
 //! sibling off unless `keepSiblings`) and `network_restore` (a reinstall
 //! re-activates network-wide a plugin that was active on one site of a
 //! multisite). `dryRun: true` returns the plan, which shows each of them.
+//!
+//! `apvm.installBuild()` (P8.7, [`crate::sites_install_build`]) reads the
+//! same flags ([`read_flags`], [`call_in`]) and installs a build's packages
+//! instead of zips.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -30,8 +34,9 @@ use crate::sites_query::one_of;
 /// The method, for messages.
 pub const INSTALL: &str = "install()";
 
-/// The keys `install()`'s options may have.
-const KEYS: &[&str] = &[
+/// The keys `install()`'s options may have (`apvm.installBuild()` takes
+/// them all but `zips`).
+pub(crate) const KEYS: &[&str] = &[
     "zips",
     "ifInstalled",
     "activate",
@@ -133,7 +138,8 @@ pub struct JsInstallOptions {
     pub lock_wait_secs: Option<u32>,
 }
 
-/// An `install()` call, read: the zips to inspect and how to install them.
+/// An `install()` call, read: the zips to inspect and how to install them
+/// (no zips for `apvm.installBuild()`, which installs a build).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallCall {
     /// The zips, absolute, in the order given.
@@ -159,9 +165,19 @@ impl InstallCall {
     ///
     /// * `packages` - The zips, inspected, in the order given
     pub fn operation(&self, packages: Vec<PluginPackage>) -> Operation {
+        self.operation_of(packages.into_iter().map(PackageSource::zip).collect())
+    }
+
+    /// The operation that installs `sources` (zips, or a build's declared
+    /// packages) with this call's flags.
+    ///
+    /// # Arguments
+    ///
+    /// * `sources` - What to install, in order
+    pub fn operation_of(&self, sources: Vec<PackageSource>) -> Operation {
         Operation {
             request: OperationRequest::Install {
-                sources: packages.into_iter().map(PackageSource::zip).collect(),
+                sources,
                 policy: self.policy,
                 activate: self.activation,
                 health_check: self.health_check,
@@ -175,23 +191,23 @@ impl InstallCall {
 
 /// The options as read: each flag given or not.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct Flags {
+pub(crate) struct Flags {
     /// `ifInstalled` (`None`: `fail`).
-    policy: Option<IfInstalled>,
+    pub(crate) policy: Option<IfInstalled>,
     /// `activate`.
-    activate: bool,
+    pub(crate) activate: bool,
     /// `network`.
-    network: bool,
+    pub(crate) network: bool,
     /// `keepSiblings`.
-    keep_siblings: bool,
+    pub(crate) keep_siblings: bool,
     /// `healthCheck` (`None`: not given, so on).
-    health_check: Option<bool>,
+    pub(crate) health_check: Option<bool>,
     /// `allowFileMods`.
-    allow_file_mods: bool,
+    pub(crate) allow_file_mods: bool,
     /// `dryRun`.
-    dry_run: bool,
+    pub(crate) dry_run: bool,
     /// `lockWaitSecs` (`None`: not given).
-    lock_wait: Option<Duration>,
+    pub(crate) lock_wait: Option<Duration>,
 }
 
 /// Read `install()`'s options.
@@ -209,12 +225,27 @@ pub fn read_install(options: Option<Unknown<'_>>) -> Result<InstallCall, String>
     let value = present(options)?.ok_or_else(|| format!("{INSTALL}: `options` is required"))?;
     let fields = Fields::read(value, INSTALL, "options.", KEYS)?;
     let zips = zips(fields.string_list("zips")?)?;
+    install_call(zips, read_flags(&fields, INSTALL)?)
+}
+
+/// Read the install flags of `fields` (every [`KEYS`] but `zips`).
+///
+/// # Arguments
+///
+/// * `fields` - The options record, its keys checked
+/// * `what` - The call, for messages
+///
+/// # Errors
+///
+/// A message for a wrong type, an `ifInstalled` outside its values or a
+/// bad `lockWaitSecs`.
+pub(crate) fn read_flags(fields: &Fields<'_, '_>, what: &str) -> Result<Flags, String> {
     let flag = |key: &str| fields.bool(key).map(|value| value.unwrap_or(false));
-    let flags = Flags {
+    Ok(Flags {
         policy: fields
             .string("ifInstalled")?
             .as_deref()
-            .map(policy)
+            .map(|text| policy_in(text, what))
             .transpose()?,
         activate: flag("activate")?,
         network: flag("network")?,
@@ -223,8 +254,7 @@ pub fn read_install(options: Option<Unknown<'_>>) -> Result<InstallCall, String>
         allow_file_mods: flag("allowFileMods")?,
         dry_run: flag("dryRun")?,
         lock_wait: fields.lock_wait()?,
-    };
-    install_call(zips, flags)
+    })
 }
 
 /// The zips given, made absolute (so a later `process.chdir()` changes
@@ -261,35 +291,61 @@ fn zips(given: Option<Vec<String>>) -> Result<Vec<PathBuf>, String> {
         .collect()
 }
 
+/// `text` as `install()`'s `ifInstalled` policy ([`policy_in`]).
+#[cfg(test)]
+fn policy(text: &str) -> Result<IfInstalled, String> {
+    policy_in(text, INSTALL)
+}
+
 /// `text` as an `ifInstalled` policy.
+///
+/// # Arguments
+///
+/// * `text` - The value given
+/// * `what` - The call, for messages
 ///
 /// # Errors
 ///
 /// A message naming the allowed values.
-fn policy(text: &str) -> Result<IfInstalled, String> {
+fn policy_in(text: &str, what: &str) -> Result<IfInstalled, String> {
     JsIfInstalled::ALL
         .iter()
         .find(|member| member.as_str() == text)
         .map(|member| member.policy())
         .ok_or_else(|| {
             let allowed = JsIfInstalled::ALL.map(JsIfInstalled::as_str);
-            one_of(INSTALL, "options.ifInstalled", &allowed, text)
+            one_of(what, "options.ifInstalled", &allowed, text)
         })
 }
 
+/// The `install()` call `zips` and `flags` make ([`call_in`]).
+///
+/// # Errors
+///
+/// As [`call_in`].
+fn install_call(zips: Vec<PathBuf>, flags: Flags) -> Result<InstallCall, String> {
+    call_in(INSTALL, zips, flags)
+}
+
 /// The call `zips` and `flags` make (pure).
+///
+/// # Arguments
+///
+/// * `what` - The call, for messages
+/// * `zips` - The zips (none for a build)
+/// * `flags` - The flags as read
 ///
 /// # Errors
 ///
 /// `network` or `keepSiblings` without `activate` (as the CLI's flags
 /// require `--activate`).
-fn install_call(zips: Vec<PathBuf>, flags: Flags) -> Result<InstallCall, String> {
+pub(crate) fn call_in(what: &str, zips: Vec<PathBuf>, flags: Flags) -> Result<InstallCall, String> {
     for (given, key) in [
         (flags.network, "network"),
         (flags.keep_siblings, "keepSiblings"),
     ] {
         if given && !flags.activate {
-            return Err(format!("{INSTALL}: `options.{key}` needs `activate: true`"));
+            return Err(format!("{what}: `options.{key}` needs `activate: true`"));
         }
     }
     Ok(InstallCall {
@@ -380,6 +436,26 @@ impl RunInputs {
     ///
     /// * `packages` - The zips, inspected, in the order given
     pub fn of(packages: &[PluginPackage]) -> Self {
+        Self::labelled(packages, |index| format!("zips[{index}]"))
+    }
+
+    /// What a build's `packages` bring to the run (`apvm.installBuild()`):
+    /// their log lines say `build` where a zip's say `zips[<i>]`.
+    ///
+    /// # Arguments
+    ///
+    /// * `packages` - The built packages, in declaration order
+    pub fn built(packages: &[PluginPackage]) -> Self {
+        Self::labelled(packages, |_| "build".to_string())
+    }
+
+    /// What `packages` bring, each logged as `package <n>: <label> <record>`.
+    ///
+    /// # Arguments
+    ///
+    /// * `packages` - The inspected packages, in order
+    /// * `label` - Where the package at an index came from
+    fn labelled(packages: &[PluginPackage], label: impl Fn(usize) -> String) -> Self {
         Self {
             packages: packages.iter().map(JsPackage::from).collect(),
             warnings: packages.iter().flat_map(package_warnings).collect(),
@@ -388,8 +464,9 @@ impl RunInputs {
                 .enumerate()
                 .map(|(index, package)| {
                     format!(
-                        "package {}: zips[{index}] {}",
+                        "package {}: {} {}",
                         index + 1,
+                        label(index),
                         words::package_record(package)
                     )
                 })
