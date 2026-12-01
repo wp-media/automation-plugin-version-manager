@@ -320,7 +320,17 @@ async fn no_policy_runs_a_root_chown_even_with_root_owned_entries_and_links() {
         for fix in [true, false] {
             let item = ownership(&harness, "single", policy, SLUG, fix).await;
             if policy == OwnershipPolicy::Off {
-                assert_eq!((item.outcome, item.code), (Outcome::Done, None), "{item:?}");
+                // Skipped at plan time: not checked, no lock, nothing sent.
+                assert_eq!(
+                    (item.outcome, item.code),
+                    (Outcome::Skipped, None),
+                    "{item:?}"
+                );
+                assert_eq!(
+                    item.message.as_deref(),
+                    Some(apvm_sites::ops::report::OWNERSHIP_OFF)
+                );
+                assert!(item.ownership.is_none(), "{item:?}");
                 continue;
             }
             assert_eq!(
