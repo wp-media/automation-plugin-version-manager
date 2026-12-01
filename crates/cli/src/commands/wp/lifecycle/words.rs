@@ -1,11 +1,13 @@
 //! The words plans and results are shown with (plan §5.6, §6.9): what a
 //! plugin is now, what each step does (to do, and done), why an item is
-//! not acted on, the planner's notes and warnings, and the WordPress user.
+//! not acted on, the planner's notes and warnings, an applied item's
+//! warnings, and the WordPress user.
 //! Pure; every text from a site is escaped ([`printable`]).
 
 use apvm_sites::ops::model::{
     Action, Cause, Disposition, Now, PlanNote, PlanUser, PlanWarning, SiteVariant, SkipReason,
 };
+use apvm_sites::ops::report::ItemWarning;
 use apvm_sites::printable;
 use apvm_sites::wp::{ActivationScope, DeactivateMode, InstallMode, Slug};
 
@@ -423,6 +425,24 @@ pub fn warning(warning: &PlanWarning) -> (&'static str, String) {
         ),
         other => ("other", printable(&format!("{other:?}"))),
     }
+}
+
+/// An applied item's warning in words (escaped), and its `--json` kind.
+///
+/// # Arguments
+///
+/// * `warning` - The warning
+pub fn item_warning(warning: &ItemWarning) -> (&'static str, String) {
+    let kind = match warning {
+        ItemWarning::CommandComplained { .. } => "command_complained",
+        ItemWarning::ConnectionLost { .. } => "connection_lost",
+        ItemWarning::BootNotices { .. } => "boot_notices",
+        ItemWarning::SiteUrlChanged { .. } => "site_url_changed",
+        ItemWarning::OwnershipNotChecked => "ownership_not_checked",
+        // A warning this build does not know (the library grows them).
+        _ => "other",
+    };
+    (kind, printable(&warning.to_string()))
 }
 
 /// Slugs, comma-separated.

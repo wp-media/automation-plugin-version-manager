@@ -10,22 +10,30 @@
 //!          warnings: [{kind, message}]}], failed: [{site, code, message}],
 //!          warnings: [{kind, message}], log}
 //! result: {schema, operation, dry_run: false, ok, files_changed,
-//!          sites: [{site, ok, files_changed, error, items: [{plugin, outcome, code,
-//!          message, steps_done: [{step, command}], failure, switched_off, warnings}]}],
-//!          warnings, log}
+//!          sites: [{site, ok, files_changed, wp_user, error: {code, message}|null,
+//!          items: [{plugin, outcome, code, message,
+//!          steps_done: [{step, action, plugin, command}],
+//!          failure: {step, action, plugin, command, exit_code, stderr, observed}|null,
+//!          switched_off, notes: [{kind, message}], warnings: [{kind, message}]}],
+//!          warnings: [{kind, message}]}], warnings: [{kind, message}], log}
+//! aborted: {schema, operation, dry_run: false, aborted: true, ok: true}
 //! ```
+//!
+//! `step` indexes the site's plan; `action`/`plugin` say what it is
+//! (`null` when the plan does not describe it).
 
 use std::path::Path;
 
 use apvm_sites::TargetWarning;
 use apvm_sites::ops::model::{
-    Action, Disposition, Now, OperationKind, PlanItem, SitePlan, SiteVariant,
+    Action, Disposition, Now, OperationKind, PlanItem, PlanWarning, SitePlan, SiteVariant,
 };
 use apvm_sites::ops::report::{ItemReport, Report, SiteError, SiteReport, StepFailure};
 use apvm_sites::wp::ActivationScope;
 use serde::Serialize;
 
 use super::confirm::Confirmation;
+use super::record::PlanRecord;
 use super::text::{PlanParts, Users, not_plannable};
 use super::words;
 use crate::commands::inventory::{Failure, json_document};
@@ -53,8 +61,6 @@ pub fn plan_json(
     warnings: &[TargetWarning],
     log: Option<&Path>,
 ) -> Result<String, Failure> {
-    let mut all_warnings: Vec<NoteJson> = warnings.iter().map(target_warning).collect();
-    all_warnings.extend(plan.warnings.iter().map(|w| note_json(words::warning(w))));
     json_document(&PlanJson {
         operation: kind.as_str(),
         dry_run: true,
@@ -75,7 +81,7 @@ pub fn plan_json(
                 message: &failure.error.message,
             })
             .collect(),
-        warnings: all_warnings,
+        warnings: batch_warnings(warnings, plan.warnings),
         log: log.map(|path| path.display().to_string()),
     })
 }
@@ -85,6 +91,7 @@ pub fn plan_json(
 /// # Arguments
 ///
 /// * `report` - What happened
+/// * `plan` - The applied plan (steps, warnings and notes)
 /// * `warnings` - What to know about the selection of sites
 /// * `log` - The run log, if one was written
 ///
@@ -93,6 +100,7 @@ pub fn plan_json(
 /// [`Failure::Json`] when serialization fails (not expected).
 pub fn result_json(
     report: &Report,
+    plan: &PlanRecord,
     warnings: &[TargetWarning],
     log: Option<&Path>,
 ) -> Result<String, Failure> {
@@ -101,10 +109,45 @@ pub fn result_json(
         dry_run: false,
         ok: report.ok(),
         files_changed: report.files_changed(),
-        sites: report.sites.iter().map(site_result_json).collect(),
-        warnings: warnings.iter().map(target_warning).collect(),
+        sites: report
+            .sites
+            .iter()
+            .map(|site| site_result_json(site, plan))
+            .collect(),
+        warnings: batch_warnings(warnings, plan.warnings()),
         log: log.map(|path| path.display().to_string()),
     })
+}
+
+/// A declined confirmation's document: nothing changed (exit 0).
+///
+/// # Arguments
+///
+/// * `kind` - The operation
+///
+/// # Errors
+///
+/// [`Failure::Json`] when serialization fails (not expected).
+pub fn aborted_json(kind: OperationKind) -> Result<String, Failure> {
+    json_document(&AbortedJson {
+        operation: kind.as_str(),
+        dry_run: false,
+        aborted: true,
+        ok: true,
+    })
+}
+
+/// A declined run's document.
+#[derive(Serialize)]
+struct AbortedJson {
+    /// `activate`, `uninstall`, …
+    operation: &'static str,
+    /// Always `false`: it was not a dry run.
+    dry_run: bool,
+    /// Always `true`.
+    aborted: bool,
+    /// Always `true` (exit 0).
+    ok: bool,
 }
 
 /// A dry run's document.
@@ -224,7 +267,7 @@ struct ResultJson<'a> {
     /// Each site: planned ones in plan order, then those that failed their
     /// preflight.
     sites: Vec<SiteResultJson<'a>>,
-    /// About the selection of sites.
+    /// About the selection of sites and the whole batch, as planned.
     warnings: Vec<NoteJson>,
     /// The run log, if one was written.
     log: Option<String>,
@@ -239,10 +282,16 @@ struct SiteResultJson<'a> {
     ok: bool,
     /// A file-changing step was sent to it.
     files_changed: bool,
+    /// The WordPress user its changes acted as, from the apply-time probe
+    /// (plan §6.16); `null` when it was not probed at apply or acts
+    /// without one.
+    wp_user: Option<WpUserSummary>,
     /// Why the site as a whole could not be worked on.
     error: Option<ErrorJson<'a>>,
     /// Its items, in plan order.
     items: Vec<ItemResultJson<'a>>,
+    /// The site's plan warnings.
+    warnings: Vec<NoteJson>,
 }
 
 /// An error's code and message.
@@ -271,8 +320,10 @@ struct ItemResultJson<'a> {
     failure: Option<FailureJson<'a>>,
     /// Siblings switched off and not turned back on.
     switched_off: Vec<&'a str>,
-    /// What else to know.
-    warnings: Vec<String>,
+    /// Its plan notes (plan §6.9).
+    notes: Vec<NoteJson>,
+    /// What else to know about how it went.
+    warnings: Vec<NoteJson>,
 }
 
 /// A verified step.
@@ -280,6 +331,11 @@ struct ItemResultJson<'a> {
 struct StepDoneJson<'a> {
     /// Its index in the site's plan.
     step: usize,
+    /// Its action ([`words::action_kind`]); `null` when the plan does not
+    /// describe it.
+    action: Option<&'static str>,
+    /// The plugin it acted on; `null` as `action`.
+    plugin: Option<&'a str>,
     /// What ran.
     command: &'a str,
 }
@@ -289,6 +345,11 @@ struct StepDoneJson<'a> {
 struct FailureJson<'a> {
     /// The step's index in the site's plan.
     step: usize,
+    /// Its action ([`words::action_kind`]); `null` when the plan does not
+    /// describe it.
+    action: Option<&'static str>,
+    /// The plugin it acted on; `null` as `action`.
+    plugin: Option<&'a str>,
     /// What ran.
     command: &'a str,
     /// Its exit status, when it ran to its end.
@@ -309,6 +370,27 @@ fn target_warning(warning: &TargetWarning) -> NoteJson {
         kind: "targets",
         message: warning.to_string(),
     }
+}
+
+/// The selection's warnings, then the batch's plan warnings.
+///
+/// # Arguments
+///
+/// * `targets` - What to know about the selection of sites
+/// * `plan` - The batch's plan warnings
+fn batch_warnings(targets: &[TargetWarning], plan: &[PlanWarning]) -> Vec<NoteJson> {
+    let mut all: Vec<NoteJson> = targets.iter().map(target_warning).collect();
+    all.extend(plan_warnings(plan));
+    all
+}
+
+/// Plan warnings as notes.
+///
+/// # Arguments
+///
+/// * `warnings` - The warnings
+fn plan_warnings(warnings: &[PlanWarning]) -> impl Iterator<Item = NoteJson> + '_ {
+    warnings.iter().map(|w| note_json(words::warning(w)))
 }
 
 /// A `(kind, message)` pair as a note.
@@ -336,11 +418,7 @@ fn site_plan_json<'a>(site: &'a SitePlan, users: &'a Users) -> SitePlanJson<'a> 
             .enumerate()
             .map(|(index, item)| item_plan_json(site, index, item))
             .collect(),
-        warnings: site
-            .warnings
-            .iter()
-            .map(|w| note_json(words::warning(w)))
-            .collect(),
+        warnings: plan_warnings(&site.warnings).collect(),
     }
 }
 
@@ -434,13 +512,20 @@ fn now_json(now: &Now) -> NowJson<'_> {
 /// # Arguments
 ///
 /// * `site` - The site's result
-fn site_result_json(site: &SiteReport) -> SiteResultJson<'_> {
+/// * `plan` - The applied plan
+fn site_result_json<'a>(site: &'a SiteReport, plan: &'a PlanRecord) -> SiteResultJson<'a> {
     SiteResultJson {
         site: &site.site,
         ok: site.ok(),
         files_changed: site.files_changed,
+        wp_user: site.wp_user.as_ref().map(WpUserSummary::of),
         error: site.error.as_ref().map(error_json),
-        items: site.items.iter().map(item_result_json).collect(),
+        items: site
+            .items
+            .iter()
+            .map(|item| item_result_json(&site.site, item, plan))
+            .collect(),
+        warnings: plan_warnings(plan.site_warnings(&site.site)).collect(),
     }
 }
 
@@ -460,8 +545,15 @@ fn error_json(error: &SiteError) -> ErrorJson<'_> {
 ///
 /// # Arguments
 ///
+/// * `site` - Its site's id
 /// * `item` - The item's result
-fn item_result_json(item: &ItemReport) -> ItemResultJson<'_> {
+/// * `plan` - The applied plan
+fn item_result_json<'a>(
+    site: &str,
+    item: &'a ItemReport,
+    plan: &'a PlanRecord,
+) -> ItemResultJson<'a> {
+    let step = |index| step_ref(plan.action(site, index));
     ItemResultJson {
         plugin: item.slug.as_str(),
         outcome: item.outcome.as_str(),
@@ -470,14 +562,46 @@ fn item_result_json(item: &ItemReport) -> ItemResultJson<'_> {
         steps_done: item
             .steps_done
             .iter()
-            .map(|done| StepDoneJson {
-                step: done.step,
-                command: &done.command,
+            .map(|done| {
+                let (action, plugin) = step(done.step);
+                StepDoneJson {
+                    step: done.step,
+                    action,
+                    plugin,
+                    command: &done.command,
+                }
             })
             .collect(),
-        failure: item.failure.as_ref().map(failure_json),
+        failure: item
+            .failure
+            .as_ref()
+            .map(|failure| failure_json(failure, step(failure.step))),
         switched_off: item.switched_off.iter().map(|slug| slug.as_str()).collect(),
-        warnings: item.warnings.iter().map(ToString::to_string).collect(),
+        notes: plan
+            .notes(site, &item.slug)
+            .iter()
+            .map(|n| note_json(words::note(n)))
+            .collect(),
+        warnings: item
+            .warnings
+            .iter()
+            .map(|w| note_json(words::item_warning(w)))
+            .collect(),
+    }
+}
+
+/// A planned step's action kind and plugin, or `(None, None)` without it.
+///
+/// # Arguments
+///
+/// * `action` - The step's action, if the plan describes it
+fn step_ref(action: Option<&Action>) -> (Option<&'static str>, Option<&str>) {
+    match action {
+        Some(action) => (
+            Some(words::action_kind(action)),
+            Some(action.slug().as_str()),
+        ),
+        None => (None, None),
     }
 }
 
@@ -486,12 +610,51 @@ fn item_result_json(item: &ItemReport) -> ItemResultJson<'_> {
 /// # Arguments
 ///
 /// * `failure` - The step failure
-fn failure_json(failure: &StepFailure) -> FailureJson<'_> {
+/// * `step` - Its step's action kind and plugin ([`step_ref`])
+fn failure_json<'a>(
+    failure: &'a StepFailure,
+    step: (Option<&'static str>, Option<&'a str>),
+) -> FailureJson<'a> {
+    let (action, plugin) = step;
     FailureJson {
         step: failure.step,
+        action,
+        plugin,
         command: &failure.command,
         exit_code: failure.exit_code,
         stderr: failure.stderr.as_deref(),
         observed: failure.observed.as_ref().map(ToString::to_string),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use apvm_sites::EntityKind;
+
+    use super::*;
+    use crate::commands::wp::lifecycle::fixtures::slug;
+
+    #[test]
+    fn batch_warnings_list_the_selection_then_the_plan() {
+        let targets = [TargetWarning::NoSites {
+            kind: EntityKind::Group,
+            id: "empty".into(),
+        }];
+        let plan = [PlanWarning::DuplicateSource { slug: slug("a") }];
+        let kinds: Vec<(&str, String)> = batch_warnings(&targets, &plan)
+            .into_iter()
+            .map(|note| (note.kind, note.message))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                ("targets", targets[0].to_string()),
+                (
+                    "duplicate_source",
+                    "the same a package was given twice: it is installed once".into()
+                ),
+            ]
+        );
+        assert!(batch_warnings(&[], &[]).is_empty());
     }
 }

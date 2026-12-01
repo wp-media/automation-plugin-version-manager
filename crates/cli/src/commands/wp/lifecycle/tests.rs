@@ -9,7 +9,10 @@ use std::rc::Rc;
 
 use apvm_sites::inventory::io;
 use apvm_sites::ops::model::{OperationKind, SiteInput};
-use apvm_sites::ops::report::{ItemReport, Outcome, SiteReport, StepDone};
+use apvm_sites::ops::report::{
+    ItemReport, ItemWarning, Outcome, SiteReport, StepDone, StepFailure,
+};
+use apvm_sites::wp::probe::{ResolvedWpUser, WpUserSource};
 use apvm_sites::{Code, NullReporter, PluginHints, Server, Site};
 use serde_json::Value;
 use tempfile::TempDir;
@@ -223,6 +226,35 @@ fn a_dry_run_prints_the_plan_and_never_asks_or_applies() {
 }
 
 #[test]
+fn a_text_dry_run_ends_saying_nothing_changed_and_what_applying_asks() {
+    let (request, report) = switch();
+    let ran = run_with(request, &shop(), report, run_args(true, false, false), None);
+    assert!(
+        ran.console.out.ends_with(
+            "Dry run: nothing changed (applying asks: switches an active sibling off).\n"
+        ),
+        "{}",
+        ran.console.out
+    );
+    // Nothing would ask: no parenthesis.
+    let rows = [("akismet/akismet.php", "active", "5.3")];
+    let report = report_of(OperationKind::Deactivate, "akismet", Outcome::Done, false);
+    let ran = run_with(
+        deactivate(&["akismet"]),
+        &[site("shop", &rows)],
+        report,
+        run_args(true, false, false),
+        None,
+    );
+    assert!(ran.console.out.ends_with("\nDry run: nothing changed.\n"));
+    // With --json, stdout is the document alone.
+    let (request, report) = switch();
+    let ran = run_with(request, &shop(), report, run_args(true, false, true), None);
+    assert!(!ran.console.out.contains("Dry run:"));
+    assert!(!ran.console.err.contains("Dry run:"));
+}
+
+#[test]
 fn a_dry_run_with_a_blocked_item_exits_1_after_the_plan() {
     let report = report_of(OperationKind::Activate, "missing", Outcome::Blocked, false);
     let ran = run_with(
@@ -241,6 +273,7 @@ fn a_dry_run_with_a_blocked_item_exits_1_after_the_plan() {
             .out
             .contains("blocked: not installed (not_installed)")
     );
+    assert!(ran.console.out.ends_with("Dry run: nothing changed.\n"));
     // The report is the output: with --json no error document follows it.
     let mut json = Recorder::new();
     json.run(None, |console| {
@@ -419,14 +452,26 @@ fn json_keeps_stdout_to_one_document_and_asks_on_stderr() {
     assert_eq!(item["plugin"], "backwpup-pro");
     assert_eq!(item["outcome"], "done");
     assert_eq!(item["code"], Value::Null);
-    assert_eq!(item["steps_done"][0]["step"], 0);
     assert_eq!(
-        item["steps_done"][0]["command"],
-        "wp plugin deactivate backwpup"
+        item["steps_done"],
+        serde_json::json!([{
+            "step": 0,
+            "action": "switch_off",
+            "plugin": "backwpup",
+            "command": "wp plugin deactivate backwpup"
+        }])
     );
     assert_eq!(item["failure"], Value::Null);
     assert_eq!(item["switched_off"], Value::Array(Vec::new()));
-    // Declined under --json: stdout stays empty, the notice is on stderr.
+    // The plan's note on the switch, as the dry run showed it.
+    assert_eq!(item["notes"][0]["kind"], "switch");
+    assert_eq!(item["warnings"], Value::Array(Vec::new()));
+    assert_eq!(site["warnings"], Value::Array(Vec::new()));
+    assert_eq!(site["wp_user"], Value::Null, "the fake report names none");
+}
+
+#[test]
+fn a_declined_json_run_prints_the_aborted_document() {
     let (request, report) = switch();
     let declined = run_with(
         request,
@@ -435,8 +480,20 @@ fn json_keeps_stdout_to_one_document_and_asks_on_stderr() {
         run_args(false, false, true),
         Some(false),
     );
-    assert!(declined.result.is_ok());
-    assert_eq!(declined.console.out, "");
+    assert!(declined.result.is_ok(), "exit 0");
+    assert_eq!(declined.calls, ["plan"]);
+    let document: Value = serde_json::from_str(&declined.console.out).expect("one JSON document");
+    assert_eq!(
+        document,
+        serde_json::json!({
+            "schema": 1,
+            "operation": "activate",
+            "dry_run": false,
+            "aborted": true,
+            "ok": true
+        })
+    );
+    // The person still reads the notice, on stderr.
     assert!(
         declined
             .console
@@ -520,6 +577,109 @@ fn the_json_plan_names_users_blocks_failures_and_warnings() {
     assert_eq!(item["message"], "not installed");
     assert_eq!(item["now"]["status"], "absent");
     assert_eq!(item["steps"], Value::Array(Vec::new()));
+}
+
+/// The index of `site`'s first step whose action is `kind` on `plugin`.
+fn step_index(plan: &BatchPlan<Unbound>, site: &str, kind: &str, plugin: &str) -> usize {
+    let site = plan.sites().iter().find(|s| s.site == site).expect("site");
+    site.steps
+        .iter()
+        .position(|step| {
+            words::action_kind(&step.action) == kind && step.action.slug().as_str() == plugin
+        })
+        .expect("step")
+}
+
+#[test]
+fn the_json_result_carries_plan_notes_warnings_steps_and_the_acting_user() {
+    // `shop`: the pro switch (a note) and akismet, which requires an
+    // absent plugin (a site warning).
+    let [free, pro] = backwpup("inactive");
+    let mut shop = site_with_pro(
+        "shop",
+        &[free, pro, ("akismet/akismet.php", "inactive", "5.3")],
+        "pro-de",
+    );
+    shop.requires.insert(slug("akismet"), vec![slug("jetpack")]);
+    let plan = plan_of(activate(&["backwpup-pro", "akismet"]), &[shop]);
+    let activate_akismet = step_index(&plan, "shop", "activate", "akismet");
+    let mut pro = ItemReport::new(slug("backwpup-pro"), Outcome::Done);
+    pro.steps_done = vec![StepDone::new(0, "wp plugin deactivate backwpup")];
+    pro.warnings = vec![ItemWarning::BootNotices {
+        lines: vec!["Deprecated: x\u{7}".into()],
+    }];
+    let mut akismet = ItemReport::new(slug("akismet"), Outcome::Failed);
+    akismet.code = Some(Code::WpCommandFailed);
+    let mut failure = StepFailure::new(activate_akismet, "wp plugin activate akismet");
+    failure.exit_code = Some(1);
+    akismet.failure = Some(failure);
+    // A step the plan does not describe (not expected) still serializes.
+    akismet.steps_done = vec![StepDone::new(99, "wp something")];
+    let mut site = SiteReport::new("shop");
+    site.items = vec![pro, akismet];
+    site.wp_user = Some(ResolvedWpUser::new(
+        std::num::NonZeroU64::MIN.saturating_add(6),
+        Some("ops".into()),
+        WpUserSource::Configured,
+    ));
+    let mut unreached = SiteReport::new("blog");
+    unreached.error = Some(apvm_sites::ops::report::SiteError::new(
+        Code::SshTimeout,
+        "late",
+    ));
+    let report = Report::new(OperationKind::Activate, vec![site, unreached]);
+    let text = json::result_json(&report, &PlanRecord::of(&plan), &[], None).expect("JSON");
+    let document: Value = serde_json::from_str(&text).expect("JSON");
+    let shop = &document["sites"][0];
+    assert_eq!(
+        shop["wp_user"],
+        serde_json::json!({"id": 7, "login": "ops", "source": "configured"})
+    );
+    assert_eq!(
+        shop["warnings"],
+        serde_json::json!([{
+            "kind": "missing_dependency",
+            "message": "akismet requires jetpack, which is neither active nor activated by \
+                        this run: WordPress may refuse the activation"
+        }])
+    );
+    let pro = &shop["items"][0];
+    assert_eq!(pro["notes"][0]["kind"], "switch");
+    assert_eq!(
+        pro["warnings"],
+        serde_json::json!([{
+            "kind": "boot_notices",
+            "message": "PHP printed notices while booting: Deprecated: x\\u{7}"
+        }])
+    );
+    let akismet = &shop["items"][1];
+    assert_eq!(akismet["notes"], Value::Array(Vec::new()));
+    assert_eq!(
+        akismet["failure"],
+        serde_json::json!({
+            "step": activate_akismet,
+            "action": "activate",
+            "plugin": "akismet",
+            "command": "wp plugin activate akismet",
+            "exit_code": 1,
+            "stderr": null,
+            "observed": null
+        })
+    );
+    assert_eq!(
+        akismet["steps_done"],
+        serde_json::json!([{"step": 99, "action": null, "plugin": null, "command": "wp something"}])
+    );
+    // A site that was not planned: no user, no warnings, its error.
+    let blog = &document["sites"][1];
+    assert_eq!(blog["wp_user"], Value::Null);
+    assert_eq!(blog["warnings"], Value::Array(Vec::new()));
+    assert_eq!(
+        blog["error"],
+        serde_json::json!({"code": "ssh_timeout", "message": "late"})
+    );
+    assert_eq!(document["warnings"], Value::Array(Vec::new()));
+    assert_eq!(document["ok"], false);
 }
 
 #[test]
