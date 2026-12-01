@@ -413,3 +413,28 @@ fn quoting_characters_are_data() {
         WpClassification::MayWrite
     );
 }
+
+#[test]
+fn wp_clis_top_level_aliases_are_read_as_their_commands() {
+    // `sql` is `db` and `blog` is `site` (Runner::back_compat_conversions).
+    for (line, message) in [
+        ("sql cli", "'wp db cli' is interactive"),
+        ("sql connect --database=x", "'wp db connect' is interactive"),
+    ] {
+        let args: Vec<&str> = line.split(' ').collect();
+        let refused = refusal(&args);
+        assert!(
+            refused.to_string().starts_with(message),
+            "{line}: {refused}"
+        );
+    }
+    for line in ["sql size", "sql tables", "blog list", "--quiet sql size"] {
+        assert_eq!(of(line), WpClassification::ReadOnly, "{line}");
+    }
+    for line in ["sql query SELECT", "sql export", "blog create --slug=x"] {
+        assert_eq!(of(line), WpClassification::MayWrite, "{line}");
+    }
+    // Only as the command: a later `sql` is an argument.
+    assert_eq!(of("option get sql"), WpClassification::ReadOnly);
+    assert_eq!(of("help sql cli"), WpClassification::ReadOnly);
+}

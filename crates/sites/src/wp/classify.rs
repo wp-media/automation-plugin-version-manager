@@ -9,10 +9,11 @@
 //!   `--require`), no leading `@alias`.
 //! - **Command path:** WP-CLI's positional arguments in order (every
 //!   argument that is not `--<name>`, `--no-<name>` or `--<name>=<value>`;
-//!   options never take the next argument as their value). A command path
-//!   matches when the positionals start with it.
+//!   options never take the next argument as their value), a leading `sql`
+//!   read as `db` and `blog` as `site` (WP-CLI's own top-level aliases). A
+//!   command path matches when the positionals start with it.
 //! - **Refused commands:** interactive ones (`shell`, `db cli` and its
-//!   alias `db connect`), editors (`post edit`, `config edit`, any
+//!   alias `db connect`, also as `sql …`), editors (`post edit`, `config edit`, any
 //!   `--edit`: they run `$EDITOR`, or `vi` once apvm unsets it, with no
 //!   terminal), `server` (runs until stopped), WP-CLI itself (`cli update`,
 //!   `package …`), and the two-phase violators (`plugin uninstall …
@@ -182,7 +183,8 @@ struct Parsed<'a> {
 }
 
 impl<'a> Parsed<'a> {
-    /// Split `args` as WP-CLI's `extract_assoc` does.
+    /// Split `args` as WP-CLI's `extract_assoc` does, a leading top-level
+    /// alias renamed ([`top_level_alias`]).
     ///
     /// # Arguments
     ///
@@ -196,6 +198,9 @@ impl<'a> Parsed<'a> {
                 Some(option) => options.push(option),
                 None => positionals.push(arg),
             }
+        }
+        if let Some(first) = positionals.first_mut() {
+            *first = top_level_alias(first);
         }
         Self {
             positionals,
@@ -235,6 +240,23 @@ impl<'a> Parsed<'a> {
             let (WpCliOption::Flag(n) | WpCliOption::Value(n) | WpCliOption::Negated(n)) = option;
             *n == name
         })
+    }
+}
+
+/// The command a leading positional names after WP-CLI 2.12's
+/// `Runner::back_compat_conversions` top-level aliases: `sql` is `db`,
+/// `blog` is `site`. Its other rewrites lead to no refused command and to
+/// nothing read-only that the original spelling hides, so they stay as
+/// written (may-write, the safe side).
+///
+/// # Arguments
+///
+/// * `word` - The first positional
+fn top_level_alias(word: &str) -> &str {
+    match word {
+        "sql" => "db",
+        "blog" => "site",
+        other => other,
     }
 }
 
