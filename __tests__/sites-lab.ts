@@ -244,6 +244,15 @@ export async function settle(): Promise<void> {
   await new Promise((resolve) => setImmediate(resolve));
 }
 
+/**
+ * Whether `name` is a run log of `operation`: `<UTC second>-<operation>.log`,
+ * or `<UTC second>-<operation>-<n>.log` for the n-th run started in the same
+ * second (so `-install.log` alone misses a same-second second run).
+ */
+export function isRunLogOf(name: string, operation: string): boolean {
+  return new RegExp(`^\\d{4}-\\d{2}-\\d{2}T\\d{2}-\\d{2}-\\d{2}Z-${operation}(-[1-9]\\d*)?\\.log$`).test(name);
+}
+
 /** The rejection's `err.code` and message. */
 export async function rejection(promise: Promise<unknown>): Promise<{ code?: string; message: string }> {
   try {
