@@ -958,6 +958,7 @@ impl SshTransport {
             args: &args,
             env: &SSH_ENV,
             dir: Some(commands.dir),
+            own_process_group: false,
         };
         local::run(&launch, request).await
     }
