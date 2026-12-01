@@ -715,3 +715,88 @@ fn a_network_only_build_asks_again_after_bind_on_a_multisite() {
     assert!(ran.console.asked.is_empty());
     assert_eq!(ran.calls, ["plan", "build", "apply (kept)"]);
 }
+
+/// `backwpup/backwpup.php`, as `SUBSITE_ACTIVATIONS` prints a file.
+const FREE_HEX: &str = "6261636b777075702f6261636b777075702e706870";
+
+/// Install BackWPup pro (pro-en) from a build with `--activate` on the
+/// main site of a network where free is installed (inactive here) and
+/// active on its own on site 2. The build turns out network-only, so its
+/// activation switches free off on site 2: binding adds `network_switch`.
+/// With `run`, the terminal giving `answers`.
+fn run_network_switch(run: RunArgs, answers: &[Option<bool>]) -> Ran {
+    let mut input = site("shop", &[("backwpup/backwpup.php", "inactive", "5.7.6")]);
+    input.facts.multisite = true;
+    let read = format!(
+        r#"{{"current":1,"sites":[{{"id":1,"url":"http://shop.test/","active_hex":[]}},{{"id":2,"url":"http://shop.test/two/","active_hex":["{FREE_HEX}"]}}]}}"#
+    );
+    let output = apvm_sites::wp::CommandOutput::new(0, read.as_bytes(), b"");
+    let parsed = apvm_sites::wp::parse::subsite_activations(&output).expect("network read");
+    input.subsites = Some(parsed.value);
+    let dir = TempDir::new().expect("dir");
+    let main =
+        "<?php\n/**\n * Plugin Name: BackWPup Pro\n * Version: 5.7.7\n * Network: true\n */\n";
+    let marker = "<?php $url = 'https://backwpup.com/';\n";
+    let path = zip_file(
+        dir.path(),
+        "backwpup-pro.zip",
+        &[
+            ("backwpup-pro/backwpup.php", main),
+            ("backwpup-pro/inc/Pro/License/License.php", marker),
+        ],
+    );
+    let package = block_on(apvm_sites::ops::staging::inspect(path, hints())).expect("inspected");
+    let source = PackageSource::Build {
+        project: "backwpup".into(),
+        slug: Slug::new("backwpup-pro").expect("slug"),
+        variant: Some("pro-en".into()),
+    };
+    let request = OperationRequest::Install {
+        sources: vec![source],
+        policy: IfInstalled::Fail,
+        activate: Some(apvm_sites::ops::model::Activation::default()),
+        health_check: true,
+    };
+    run_install_answering(
+        request,
+        &[input],
+        Some(Build::Packages(vec![package])),
+        run,
+        answers,
+    )
+}
+
+#[test]
+fn a_network_only_build_that_switches_beyond_the_site_asks_again() {
+    const CHANGED: &str = "The plan changed once its packages were ready";
+    // Terminal, yes: nothing asked first (a fresh install, no switch
+    // here); the bound plan switches free off on site 2, so it is shown
+    // and asked, then applied.
+    let ran = run_network_switch(run_args(false, false, false), &[Some(true)]);
+    assert!(ran.result.is_ok(), "{:?}", ran.result);
+    assert_eq!(ran.calls, ["plan", "build", "apply (kept)"]);
+    assert_eq!(ran.console.asked.len(), 1, "{:?}", ran.console.asked);
+    assert!(
+        ran.console.asked[0].contains("switches a sibling off beyond this site"),
+        "{:?}",
+        ran.console.asked
+    );
+    assert!(ran.console.out.contains(CHANGED), "{}", ran.console.out);
+    // Declined: built, never applied, the build removed.
+    let ran = run_network_switch(run_args(false, false, false), &[Some(false)]);
+    assert!(ran.result.is_ok(), "{:?}", ran.result);
+    assert_eq!(ran.calls, ["plan", "build"]);
+    assert!(ran.dropped);
+    // No terminal: refused after the build, nothing applied.
+    let ran = run_network_switch(run_args(false, false, false), &[None]);
+    assert_eq!(
+        ran.result.expect_err("refused").code(),
+        "confirmation_required"
+    );
+    assert_eq!(ran.calls, ["plan", "build"]);
+    // -y: applied without asking.
+    let ran = run_network_switch(run_args(false, true, false), &[None]);
+    assert!(ran.result.is_ok(), "{:?}", ran.result);
+    assert!(ran.console.asked.is_empty());
+    assert_eq!(ran.calls, ["plan", "build", "apply (kept)"]);
+}

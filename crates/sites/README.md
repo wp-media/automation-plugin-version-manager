@@ -624,19 +624,27 @@ action and one `Verify` predicate each, with `guards`), notes and warnings.
   (`PlanNote::SubsiteActivationsNotRestored`). The executor reads
   `SUBSITE_ACTIVATIONS` again right before every removal on a multisite
   (`ops::apply::network_drift`): a site that activated the plugin since
-  the plan stops the item (`state_drifted`, nothing removed). A site
+  the plan stops the item (`state_drifted`, nothing removed); one lock
+  keep's round trip remains between that read and the command (closing it
+  needs a remote-side guard). A site
   without a usable URL, or a plugin the headers read does not list, is
   `undetermined`. `--network` on a single site is `invalid_input`;
   `--network` over a site activation is a network activation (precondition
-  inactive or site-active). Families (§6.9 on a network): a switch of a
+  inactive or site-active), for `activate` and for `install --activate`'s
+  `replace` and `reinstall` (on request, not a restore). Families (§6.9 on a network): a switch of a
   network-active sibling also deactivates the current site's own
   activation of it, and a network activation of a family member switches
   each conflicting sibling off on the other sites that activated it
   (`DeactivateSubsite` with `Cause::Switch`, right before the activation;
   a built network-only package gains them at `bind`); `--keep-siblings`
   and restores keep them. `PlanNote::{Switch, SiblingStaysActive}` carry a
-  `SiblingReach` (network-wide, this site, other sites); front ends ask
-  `network_switch` for a switch beyond the site.
+  `SiblingReach` (network-wide, this site, other sites, and `kept`: the
+  other sites whose own activation outlives a network-wide switch for a
+  site activation); front ends ask `network_switch` for a switch beyond
+  the site. Before a network activation whose item switches siblings, the
+  executor reads them again (this site's list, `SUBSITE_ACTIVATIONS`;
+  `ops::apply::sibling_drift`): one active since stops it
+  (`state_drifted`, nothing activated).
 - **Words (`ops::words`, `ops::record`):** how plans and results read —
   the single source for the CLI's text and `--json` and the Node reports:
   each step's text (to do, done; installs name what they replace and

@@ -397,7 +397,7 @@ pub fn note(note: &PlanNote, plugin: &Slug) -> (&'static str, String) {
 /// Where a family note's sibling is, after a separator: nothing on a
 /// single site (this site alone), else `, network-wide on every site`,
 /// `, on this site and on sites 2, 3 of the network, where it was activated
-/// on its own`, …
+/// on its own`, … ([`network_text`]).
 ///
 /// # Arguments
 ///
@@ -412,14 +412,35 @@ fn reach_text(reach: &SiblingReach) -> String {
             site_ids(&reach.sites)
         )
     });
+    let network = network_text(&reach.kept);
     let text = match (reach.network, reach.here, sites) {
-        (true, _, None) => "network-wide on every site".to_string(),
-        (true, _, Some(sites)) => format!("network-wide on every site, and {sites}"),
+        (true, _, None) => network,
+        (true, _, Some(sites)) => format!("{network}, and {sites}"),
         (false, true, Some(sites)) => format!("on this site and {sites}"),
         (false, false, Some(sites)) => sites,
         (false, _, None) => "on this site".to_string(),
     };
     format!(", {text}")
+}
+
+/// `network-wide on every site`, or, when other sites keep their own
+/// activation ([`SiblingReach::kept`]), `network-wide but not on site 2 of
+/// the network, which activated it on its own and keeps it`.
+///
+/// # Arguments
+///
+/// * `kept` - Those sites' blog IDs
+fn network_text(kept: &[NonZeroU64]) -> String {
+    let (own, keep) = match kept.len() {
+        0 => return "network-wide on every site".to_string(),
+        1 => ("its", "keeps"),
+        _ => ("their", "keep"),
+    };
+    format!(
+        "network-wide but not on {} of the network, which activated it on {own} own and \
+         {keep} it",
+        site_ids(kept)
+    )
 }
 
 /// `site 2` or `sites 2, 3`.

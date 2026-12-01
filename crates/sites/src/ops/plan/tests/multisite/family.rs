@@ -74,6 +74,131 @@ fn network_widens_a_site_activation_and_keeps_others_as_they_are() {
 }
 
 #[test]
+fn install_network_widens_a_site_activation_on_replace_and_reinstall() {
+    let zips = Zips::new();
+    let zip = || PackageSource::zip(zips.package("x", "", &[]));
+    let on = |policy| install_req(vec![zip()], policy, activation(true, false));
+    let site_active = || {
+        let mut input = multi(&[("x/x.php", "active")]);
+        input.subsites = Some(network(1, &[(1, Some("http://n.test/"), &["x/x.php"])]));
+        input
+    };
+    // `replace` keeps the files' activations and widens this one.
+    let plan = open(on(IfInstalled::Replace), site_active());
+    assert_eq!(
+        steps(&plan),
+        [
+            "install --force x#0",
+            "own-full x",
+            "activate x --network",
+            "boots x"
+        ]
+    );
+    assert_eq!(verifies(&plan)[2], Verify::Active(ActivationScope::Network));
+    // `reinstall` activates on request instead of restoring site scope.
+    let plan = open(on(IfInstalled::Reinstall), site_active());
+    assert_eq!(
+        steps(&plan),
+        [
+            "deactivate x (reinstall)",
+            "own-owner x",
+            "uninstall x",
+            "install x#0",
+            "own-full x",
+            "activate x --network",
+            "boots x"
+        ]
+    );
+    // Without `--network` both keep site scope as before.
+    let plain = install_req(vec![zip()], IfInstalled::Replace, activation(false, false));
+    assert_eq!(
+        steps(&open(plain, site_active())),
+        ["install --force x#0", "own-full x"]
+    );
+    let plain = install_req(
+        vec![zip()],
+        IfInstalled::Reinstall,
+        activation(false, false),
+    );
+    assert!(steps(&open(plain, site_active())).contains(&"activate x (restore)".to_string()));
+    // Already network-active: kept (`replace`) or restored (`reinstall`).
+    let mut input = multi(&[("x/x.php", "active-network")]);
+    input.subsites = Some(network(1, &[(1, Some("http://n.test/"), &[])]));
+    let plan = open(on(IfInstalled::Replace), input.clone());
+    assert_eq!(steps(&plan), ["install --force x#0", "own-full x"]);
+    let plan = open(on(IfInstalled::Reinstall), input);
+    assert!(steps(&plan).contains(&"activate x --network (restore)".to_string()));
+    // A single site refuses `--network` whatever the policy.
+    for policy in [IfInstalled::Replace, IfInstalled::Reinstall] {
+        let plan = open(on(policy), site(&[("x/x.php", "active")]));
+        assert_eq!(
+            *disposition(&plan, "x"),
+            Disposition::Blocked(BlockReason::NetworkOnSingleSite)
+        );
+    }
+}
+
+#[test]
+fn an_install_widening_a_site_activation_switches_siblings_like_activate() {
+    let zips = Zips::new();
+    let license = "<?php const URL = 'https://backwpup.de/';";
+    let zip = || {
+        PackageSource::zip(zips.package("backwpup-pro", " * Version: 2.0\n", &[(LICENSE, license)]))
+    };
+    // Pro active on this site alone, free on its own on site 2.
+    let input = || family_net("inactive", "active", &[PRO], &[(2, &[FREE])]);
+    for policy in [IfInstalled::Replace, IfInstalled::Reinstall] {
+        let plan = open(
+            install_req(vec![zip()], policy, activation(true, false)),
+            input(),
+        );
+        let all = steps(&plan);
+        let switch = all
+            .iter()
+            .position(|s| s == "deactivate backwpup on site 2 (switch)");
+        let widen = all
+            .iter()
+            .position(|s| s == "activate backwpup-pro --network");
+        assert!(
+            matches!((switch, widen), (Some(a), Some(b)) if a < b),
+            "{policy:?}: {all:?}"
+        );
+        assert!(
+            item(&plan, "backwpup-pro")
+                .notes
+                .contains(&PlanNote::Switch {
+                    sibling: slug("backwpup"),
+                    reach: SiblingReach {
+                        network: false,
+                        here: false,
+                        sites: vec![id(2)],
+                        kept: vec![],
+                    },
+                }),
+            "{policy:?}"
+        );
+        // `--keep-siblings` keeps free there, and says so.
+        let plan = open(
+            install_req(vec![zip()], policy, activation(true, true)),
+            input(),
+        );
+        assert!(
+            !steps(&plan).iter().any(|s| s.contains("(switch)")),
+            "{policy:?}"
+        );
+        assert!(
+            item(&plan, "backwpup-pro")
+                .notes
+                .iter()
+                .any(|note| matches!(
+                    note,
+                    PlanNote::SiblingStaysActive { reach, .. } if reach.sites == [id(2)]
+                ))
+        );
+    }
+}
+
+#[test]
 fn reset_activate_notes_the_sites_whose_activation_it_does_not_restore() {
     let mut input = multi(&[("x/x.php", "active")]);
     input.headers = Some(headers(&[("x/x.php", false)]));
@@ -123,6 +248,7 @@ fn a_network_activation_switches_siblings_off_on_the_sites_that_activated_them()
                 network: false,
                 here: false,
                 sites: vec![id(2), id(3)],
+                kept: vec![],
             },
         }]
     );
@@ -156,6 +282,7 @@ fn a_network_only_family_member_switches_too_and_also_here() {
             network: false,
             here: true,
             sites: vec![id(2)],
+            kept: vec![],
         }
     );
 }
@@ -173,6 +300,7 @@ fn keep_siblings_and_restores_name_where_the_sibling_stays_active() {
                 network: false,
                 here: false,
                 sites: vec![id(2)],
+                kept: vec![],
             },
         }]
     );
@@ -191,6 +319,7 @@ fn keep_siblings_and_restores_name_where_the_sibling_stays_active() {
                     network: false,
                     here: false,
                     sites: vec![id(2)],
+                    kept: vec![],
                 },
             })
     );
@@ -235,12 +364,37 @@ fn switching_a_network_active_sibling_reads_the_network_for_its_own_activation_h
             "activate backwpup-pro"
         ]
     );
-    // Site 2's own activation stays: pro runs on this site only.
+    // Site 2's own activation stays (pro runs on this site only): the
+    // note says so.
     assert_eq!(
         item(&plan, "backwpup-pro").notes,
         [PlanNote::Switch {
             sibling: slug("backwpup"),
-            reach: SiblingReach::of(ActivationScope::Network),
+            reach: SiblingReach {
+                kept: vec![id(2)],
+                ..SiblingReach::of(ActivationScope::Network)
+            },
+        }]
+    );
+    // Pro network-wide instead: free is switched off on site 2 too, so no
+    // site keeps it.
+    let plan = open(activate_net(&["backwpup-pro"], true, false), input.clone());
+    assert_eq!(
+        steps(&plan),
+        [
+            "deactivate backwpup --network (switch)",
+            "deactivate backwpup on site 2 (switch)",
+            "activate backwpup-pro --network"
+        ]
+    );
+    assert_eq!(
+        item(&plan, "backwpup-pro").notes,
+        [PlanNote::Switch {
+            sibling: slug("backwpup"),
+            reach: SiblingReach {
+                sites: vec![id(2)],
+                ..SiblingReach::of(ActivationScope::Network)
+            },
         }]
     );
     // This site also activated free on its own: it outlives the network
@@ -361,9 +515,44 @@ fn a_build_that_binds_network_only_gains_its_sibling_switches_at_bind() {
                 network: false,
                 here: false,
                 sites: vec![id(2)],
+                kept: vec![],
             },
         }]
     );
+}
+
+#[test]
+fn a_bind_that_widens_switches_the_sites_that_kept_a_network_active_sibling() {
+    let zips = Zips::new();
+    let license = "<?php const URL = 'https://backwpup.de/';";
+    let network_only = zips.package("backwpup-pro", " * Network: true\n", &[(LICENSE, license)]);
+    let request = install_req(
+        vec![bwu("backwpup-pro", "pro-de")],
+        IfInstalled::Fail,
+        activation(false, false),
+    );
+    // Free network-active, and on its own on site 2.
+    let mut input = multi(&[(FREE, "active-network")]);
+    input.subsites = Some(network(
+        1,
+        &[
+            (1, Some("http://n.test/"), &[]),
+            (2, Some("http://n.test/s2/"), &[FREE]),
+        ],
+    ));
+    let unbound = plan(request, PlanOptions::default(), &hints(), &[input]).unwrap();
+    let reach = |site: &SitePlan| match item(site, "backwpup-pro").notes.first() {
+        Some(PlanNote::Switch { reach, .. }) => reach.clone(),
+        other => panic!("a switch note: {other:?}"),
+    };
+    // A site activation: site 2 keeps free.
+    assert_eq!(reach(&unbound.sites()[0]).kept, [id(2)]);
+    let bound = unbound.bind(vec![network_only]).unwrap();
+    let site = &bound.sites()[0];
+    assert!(steps(site).contains(&"deactivate backwpup on site 2 (switch)".to_string()));
+    // Network-wide: switched there too, kept nowhere.
+    let reach = reach(site);
+    assert_eq!((reach.sites, reach.kept), (vec![id(2)], vec![]));
 }
 
 #[test]
@@ -407,4 +596,69 @@ fn single_sites_and_plain_plugins_never_ask_for_the_network_read() {
         multi(&[("x/x.php", "inactive")]),
     );
     assert_eq!(multisite_reads(&plan), (false, false));
+}
+
+/// Plan `request` as the manager does (plan, read what it asks for from
+/// `truth`, plan again) starting from `input`.
+///
+/// # Returns
+///
+/// The complete plan and how many passes it took.
+fn plan_rounds(
+    request: &OperationRequest,
+    mut input: SiteInput,
+    truth: &SiteInput,
+) -> (SitePlan, usize) {
+    for pass in 1..=10 {
+        let batch = plan(
+            request.clone(),
+            PlanOptions::default(),
+            &hints(),
+            std::slice::from_ref(&input),
+        )
+        .unwrap();
+        let site = batch.sites()[0].clone();
+        let pending = &site.pending_reads;
+        if pending.is_empty() {
+            return (site, pass);
+        }
+        if pending.regular {
+            input.regular = truth.regular.clone();
+        }
+        for wanted in &pending.requires {
+            let found = truth.requires.get(wanted).cloned().unwrap_or_default();
+            input.requires.insert(wanted.clone(), found);
+        }
+        if pending.headers {
+            input.headers = truth.headers.clone();
+        }
+        if pending.subsites {
+            input.subsites = truth.subsites.clone();
+        }
+    }
+    panic!("the plan never completed");
+}
+
+#[test]
+fn the_longest_read_chain_plans_four_times() {
+    // Pro hidden behind a must-use `backwpup-pro.php` (REGULAR_PLUGINS
+    // uncovers it), then its activation needs PLUGIN_HEADERS (and its
+    // `Requires Plugins`), which say network-only: the network
+    // activation then needs SUBSITE_ACTIVATIONS for free on site 2. Three
+    // read rounds, four passes: the manager's MAX_PASSES (5) keeps one
+    // more as a margin.
+    let input = multi(&[("backwpup-pro.php", "must-use"), (FREE, "inactive")]);
+    let mut truth = family_net("inactive", "inactive", &[], &[(2, &[FREE])]);
+    truth.regular = Some(regular_list(&[(PRO, "inactive"), (FREE, "inactive")]));
+    truth.headers = Some(headers(&[(FREE, false), (PRO, true)]));
+    let request = activate_net(&["backwpup-pro"], false, false);
+    let (plan, passes) = plan_rounds(&request, input, &truth);
+    assert_eq!(passes, 4);
+    assert_eq!(
+        steps(&plan),
+        [
+            "deactivate backwpup on site 2 (switch)",
+            "activate backwpup-pro --network"
+        ]
+    );
 }

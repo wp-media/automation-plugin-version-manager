@@ -657,10 +657,12 @@ identity (see the probe under `apvm site`). Full reference:
   over a site activation widens it (already network-active: no-op);
   `--network` on a single site is `invalid_input`. A switch beyond this
   site asks `network_switch` (`switches a sibling off beyond this site …`):
-  a network-active sibling goes off network-wide on every site, and a
-  network activation also switches the sibling off on each other site
-  that activated it on its own (`switch off backwpup on site N (<url>)`;
-  `--keep-siblings` keeps them, the note naming the sites).
+  a network-active sibling goes off network-wide (sites that activated it
+  on their own keep it; the note names them), and a network activation
+  also switches the sibling off on each other site that activated it on
+  its own (`switch off backwpup on site N (<url>)`, siblings read again
+  first: active since → `state_drifted`; `--keep-siblings` keeps them,
+  the note naming the sites).
 - **Uninstall / reset / delete** (same flow; always ask): two phases —
   active targets deactivated first (verified), then `wp plugin uninstall`
   / `uninstall --skip-delete` / `delete` in a process that did not load
@@ -694,7 +696,8 @@ identity (see the probe under `apvm site`). Full reference:
   `Requires Plugins` order + boot check; staging removed. Installed
   already: `--if-installed fail` (default, `blocked` `already_installed`),
   `skip`, `replace`/`--force` (files; data and active state kept; asks),
-  `reinstall` (data + files, re-activated if it was active; asks). A
+  `reinstall` (data + files, re-activated if it was active; asks);
+  `--activate --network` widens a site activation under both. A
   `Requires PHP`/`Requires at least` the site does not meet is `blocked`
   `requirements_unmet`; `DISALLOW_FILE_MODS` blocks unless
   `--allow-file-mods`; a same-version replace is `done` with a

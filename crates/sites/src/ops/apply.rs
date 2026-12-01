@@ -41,7 +41,12 @@
 //! reinstall's uninstall) first reads `SUBSITE_ACTIVATIONS` again: a site
 //! that activated the plugin on its own since the plan (its pass-1 steps
 //! cover none) stops the item, `state_drifted`, with nothing removed (plan
-//! D14, [`network_drift`]).
+//! D14, [`network_drift`]). Likewise a network activation whose item
+//! switches siblings off first re-reads them (this site's list and
+//! `SUBSITE_ACTIVATIONS`): a sibling active again anywhere stops it,
+//! `state_drifted`, with nothing activated ([`sibling_drift`]). Between
+//! such a re-read and the command one lock keep's round trip remains
+//! (plan §6.11): closing it needs a remote-side guard.
 //!
 //! An item that stops is `blocked` when none of its steps ran, else
 //! `failed` ([`stop_outcome`]); [`ItemReport::steps_done`] lists what
@@ -50,7 +55,8 @@
 //! Mutations are never retried (plan §9 rule 5); only reads are.
 //! Decisions ([`decide`], [`boot_verdict`], [`guard_block`],
 //! [`stop_outcome`], [`in_flight_command`], [`halted`], [`lock_lost`],
-//! [`not_sent`], [`routed`], [`network_drift`]) are pure; the [`Executor`] is the I/O
+//! [`not_sent`], [`routed`], [`network_drift`], [`sibling_drift`]) are pure; the
+//! [`Executor`] is the I/O
 //! around them.
 //!
 //! **No rollback after a switch** (plan §6.9): a sibling switched off for
@@ -94,7 +100,7 @@ use crate::inventory::OwnershipPolicy;
 use crate::ops::events::{BOOT_CHECK, SiteCommands, subsite_label, target_label};
 use crate::ops::install::{self, Stage, Uploads};
 use crate::ops::model::{
-    Action, Cause, Disposition, OwnCheck, Phase, PlanItem, SitePlan, Step, SubsiteRef,
+    Action, Cause, Disposition, OwnCheck, Phase, PlanItem, PlanNote, SitePlan, Step, SubsiteRef,
 };
 use crate::ops::ownership::run::{OwnEnd, OwnRequest, Ownership};
 use crate::ops::ownership::{Allowed, OwnershipReport, entry_of, unfixable_message};
@@ -109,7 +115,7 @@ use crate::progress::{SiteEvent, SiteReporter};
 use crate::remote::BoxFuture;
 use crate::session::{Read, Session, SitePlugins, SiteTarget, TargetOp};
 use crate::wp::parse::{self, BootCheck};
-use crate::wp::{ActivationScope, DeactivateMode, InstallMode, Slug};
+use crate::wp::{ActivationScope, DeactivateMode, InstallMode, PluginStatus, Slug};
 
 #[cfg(all(test, unix))]
 mod hermetic;
@@ -843,25 +849,132 @@ pub(crate) fn network_drift(
     slug: &Slug,
     file: &str,
 ) -> Option<String> {
+    let (sites, own) = own_activations(network, file)?;
+    Some(format!(
+        "the site changed since the plan: {sites} of the network activated '{slug}' on {own} \
+         own, so nothing was removed"
+    ))
+}
+
+/// Why a network activation must not run (plan §6.9, §6.11): a sibling the
+/// plan switched off is active again, on this site (`here`, as its last
+/// `plugin list` shows it) or in some site's own activations in `network`
+/// (the plan's switch steps left it inactive on every site they named, so
+/// it was activated since). `None` when no sibling is.
+///
+/// # Arguments
+///
+/// * `network` - A fresh `SUBSITE_ACTIVATIONS` read
+/// * `plugin` - The plugin to be activated network-wide
+/// * `siblings` - Each switched sibling, and its main file (`None`: not
+///   installed) and status on this site
+pub(crate) fn sibling_drift(
+    network: &crate::wp::SubsiteActivations,
+    plugin: &Slug,
+    siblings: &[(Slug, SiblingHere)],
+) -> Option<String> {
+    siblings.iter().find_map(|(sibling, here)| {
+        let changed = match here {
+            SiblingHere::Absent => return None,
+            SiblingHere::Active(status) => format!("this site shows '{sibling}' {status}"),
+            SiblingHere::Inactive(file) => {
+                let (sites, own) = own_activations(network, file)?;
+                format!("{sites} of the network activated '{sibling}' on {own} own")
+            }
+        };
+        Some(format!(
+            "the site changed since the plan: {changed}, so '{plugin}' was not activated \
+             network-wide"
+        ))
+    })
+}
+
+/// A switched sibling on this site, as the last read shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SiblingHere {
+    /// Not installed (active nowhere).
+    Absent,
+    /// Installed and inactive here: its main file.
+    Inactive(String),
+    /// Active here (`active` or `active-network`).
+    Active(PluginStatus),
+}
+
+/// The sites of `network` whose own activations name `file`: `site 2` or
+/// `sites 2, 3`, and `its` or `their`. `None` when none does.
+///
+/// # Arguments
+///
+/// * `network` - A `SUBSITE_ACTIVATIONS` read
+/// * `file` - The plugin's main file
+fn own_activations(
+    network: &crate::wp::SubsiteActivations,
+    file: &str,
+) -> Option<(String, &'static str)> {
     let ids: Vec<String> = network
         .sites()
         .iter()
         .filter(|site| site.is_active(file))
         .map(|site| site.id().to_string())
         .collect();
-    if ids.is_empty() {
-        return None;
+    match ids.len() {
+        0 => None,
+        1 => Some((format!("site {}", ids.join(", ")), "its")),
+        _ => Some((format!("sites {}", ids.join(", ")), "their")),
     }
-    let (sites, own) = if ids.len() == 1 {
-        ("site", "its")
-    } else {
-        ("sites", "their")
-    };
-    Some(format!(
-        "the site changed since the plan: {sites} {} of the network activated '{slug}' on \
-         {own} own, so nothing was removed",
-        ids.join(", ")
-    ))
+}
+
+/// The siblings `plan`'s item `item` switches off (its `switch` notes).
+///
+/// # Arguments
+///
+/// * `plan` - The site's plan
+/// * `item` - The item's index
+pub(crate) fn switched_siblings(plan: &SitePlan, item: usize) -> Vec<Slug> {
+    plan.items
+        .get(item)
+        .map(|item| {
+            item.notes
+                .iter()
+                .filter_map(|note| match note {
+                    PlanNote::Switch { sibling, .. } => Some(sibling.clone()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A switched sibling as `observed` here, for [`sibling_drift`].
+///
+/// # Arguments
+///
+/// * `plugin` - The plugin to be activated network-wide
+/// * `sibling` - The sibling
+/// * `observed` - What the last read shows for it
+///
+/// # Errors
+///
+/// `undetermined` when the read cannot tell (never guessed).
+pub(crate) fn sibling_here(
+    plugin: &Slug,
+    sibling: &Slug,
+    observed: Observed,
+) -> std::result::Result<SiblingHere, (Code, String)> {
+    match observed {
+        Observed::Absent => Ok(SiblingHere::Absent),
+        Observed::Installed { status, file, .. } => Ok(match ActivationScope::of(&status) {
+            Some(_) => SiblingHere::Active(status),
+            None => SiblingHere::Inactive(file),
+        }),
+        other => Err((
+            Code::Undetermined,
+            format!(
+                "whether sibling '{sibling}' is active cannot be told ({other}), so '{plugin}' \
+                 was not activated network-wide"
+            ),
+        )),
+    }
 }
 
 /// An item while its site's plan runs.
@@ -1371,6 +1484,9 @@ impl<'a, 't> Executor<'a, 't> {
         if let Err((code, message)) = self.network_clear(&step.action, snapshot.as_ref()).await {
             return stop(code, message);
         }
+        if let Err((code, message)) = self.siblings_clear(step, snapshot).await {
+            return stop(code, message);
+        }
         // The pre-read may have taken a while: keep the lock right before
         // the command.
         if let Some(reason) = self.beat().await {
@@ -1731,6 +1847,67 @@ impl<'a, 't> Executor<'a, 't> {
         }
     }
 
+    /// Before a network activation that switches siblings off on a
+    /// multisite (plan §6.9, §6.11): each switched sibling must still be
+    /// inactive here and in every site's own activations (a fresh
+    /// `SUBSITE_ACTIVATIONS` read), as the plan's switch steps left it
+    /// ([`sibling_drift`]). Any other step, a single site, or an item
+    /// with no switch reads nothing.
+    ///
+    /// # Arguments
+    ///
+    /// * `step` - The step
+    /// * `snapshot` - The last read (it may gain `REGULAR_PLUGINS`)
+    ///
+    /// # Errors
+    ///
+    /// The code and message that stop the item before the activation: a
+    /// read failed (its code), cannot tell (`undetermined`), or a sibling
+    /// is active again (`state_drifted`).
+    async fn siblings_clear(
+        &self,
+        step: &Step,
+        snapshot: &mut Option<Snapshot>,
+    ) -> std::result::Result<(), (Code, String)> {
+        let Action::Activate {
+            slug,
+            scope: ActivationScope::Network,
+            ..
+        } = &step.action
+        else {
+            return Ok(());
+        };
+        let switched = switched_siblings(self.plan, step.item);
+        if switched.is_empty() || !self.session.probe().facts.multisite {
+            return Ok(());
+        }
+        let unread = |error: SiteError| {
+            let message = format!(
+                "the site could not be read before activating '{slug}' network-wide: {}; \
+                 nothing was activated",
+                error.message
+            );
+            (error.code, message)
+        };
+        let mut siblings = Vec::with_capacity(switched.len());
+        for sibling in switched {
+            let observed = self.observe(snapshot, &sibling).await.map_err(unread)?;
+            let here = sibling_here(slug, &sibling, observed)?;
+            siblings.push((sibling, here));
+        }
+        let network = self
+            .commands
+            .retrying(self.retries, || {
+                self.commands.subsite_activations(self.session, None)
+            })
+            .await
+            .map_err(|error| unread(SiteError::from(&error)))?;
+        match sibling_drift(&network, slug, &siblings) {
+            Some(message) => Err((Code::StateDrifted, message)),
+            None => Ok(()),
+        }
+    }
+
     /// What `subsite` shows for the plugin whose main file is `file`: a
     /// fresh `SUBSITE_ACTIVATIONS` read run with the subsite's `--url`,
     /// tried again as [`Self::retries`] says, and the site it loaded.
@@ -2060,8 +2237,13 @@ fn describe(action: &Action) -> String {
             ..
         } => "switching off",
         Action::Deactivate { .. } => "deactivating",
-        Action::DeactivateSubsite { subsite, .. } => {
-            return format!("deactivating '{}' on site {}", action.slug(), subsite.id);
+        Action::DeactivateSubsite { subsite, cause, .. } => {
+            let verb = if *cause == Cause::Switch {
+                "switching off"
+            } else {
+                "deactivating"
+            };
+            return format!("{verb} '{}' on site {}", action.slug(), subsite.id);
         }
         Action::Own { .. } => "checking ownership of",
         Action::Uninstall { .. } => "uninstalling",

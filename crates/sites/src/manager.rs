@@ -75,9 +75,12 @@ mod reads;
 
 pub use reads::{ListReport, ProbeReport, SiteResult, SitesReport};
 
-/// The most planning passes: P6.1's reads only grow, so 3 suffice; one
-/// more is a safety margin, never expected.
-const MAX_PASSES: usize = 4;
+/// The most planning passes. The reads only grow, and the longest chain is
+/// three rounds (`REGULAR_PLUGINS` uncovers a plugin, its `PLUGIN_HEADERS`
+/// say network-only, its family then needs `SUBSITE_ACTIVATIONS`: the plan
+/// test `the_longest_read_chain_plans_four_times`), so 4 passes suffice;
+/// the fifth is a safety margin, never expected.
+const MAX_PASSES: usize = 5;
 
 /// How a [`SiteManager`] reaches sites.
 #[derive(Debug, Clone)]
