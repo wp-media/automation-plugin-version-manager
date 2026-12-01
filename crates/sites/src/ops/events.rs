@@ -11,7 +11,7 @@ use crate::error::{Error, Result};
 use crate::inventory::ResolvedSite;
 use crate::ops::runner::{Retries, retrying};
 use crate::progress::{CommandEvent, SiteEvent, SiteReporter};
-use crate::remote::call::call;
+use crate::remote::call::{call, framed_stdout};
 use crate::remote::steps::{StepOutput, Steps, StepsError, split};
 use crate::remote::{BoxFuture, Execution, Exit, Nonce, Request, Script, Transport};
 use crate::session::{CommandRun, Read, Session, SitePlugins, SiteTarget, TargetOp};
@@ -206,6 +206,41 @@ impl<'r> SiteCommands<'r> {
         let execution = self.reported(label, result)?;
         self.executed(label, &execution);
         Ok(split(&execution, &nonce, count))
+    }
+
+    /// Run `script` through `transport` ([`call`]) and report it as
+    /// `label` whatever its exit, with stdout after the script's frame (a
+    /// `wp run` command, plan §6.12).
+    ///
+    /// # Arguments
+    ///
+    /// * `transport` - Where it runs
+    /// * `label` - What runs, for the event
+    /// * `script` - The script
+    /// * `timeout` - How long it may run
+    ///
+    /// # Errors
+    ///
+    /// [`call`]'s errors (the call did not run the script to its end).
+    pub(crate) async fn framed(
+        &self,
+        transport: &dyn Transport,
+        label: &str,
+        script: Script,
+        timeout: Duration,
+    ) -> Result<Execution> {
+        let nonce = script.nonce().clone();
+        let execution = self.reported(label, call(transport, script, timeout).await)?;
+        let event = CommandEvent::new(
+            label,
+            execution.exit(),
+            framed_stdout(&execution, &nonce),
+            execution.stderr().bytes(),
+            execution.elapsed(),
+        )
+        .with_stdout_truncated(execution.stdout().is_truncated());
+        self.emit(event);
+        Ok(execution)
     }
 
     /// `result`, its error reported first when the call had started.

@@ -2,7 +2,8 @@
 //! sites of an inventory (plan §4.4, §8.1): preflight and planning
 //! ([`SiteManager::plan`]), then applying a bound plan
 //! ([`SiteManager::apply`]); status queries ([`SiteManager::status`],
-//! read-only); the probe and the plugin list ([`SiteManager::probe`],
+//! read-only); one WP-CLI command passed through ([`SiteManager::run_wp`],
+//! plan §6.12, under the site lock); the probe and the plugin list ([`SiteManager::probe`],
 //! [`SiteManager::list`], read-only, in [`reads`]).
 //!
 //! - **Preflight** (per site, at most `jobs` at once, reads retried on
@@ -50,6 +51,7 @@ use crate::ops::model::{
 };
 use crate::ops::plan::{BatchPlan, Bound, PlannedSource, Unbound, plan};
 use crate::ops::report::{ItemReport, Report, SiteError, SiteFailure, SiteReport, SiteWarning};
+use crate::ops::run::{RunReport, SiteRunReport, WpRun, run_site};
 use crate::ops::runner::{DEFAULT_JOBS, Retries, Runner, fan_out};
 use crate::ops::status::{Query, SiteStatusRun, StatusReport, check_query, run_status};
 use crate::problem::quoted;
@@ -357,6 +359,59 @@ impl SiteManager {
         .await;
         Ok(StatusReport {
             sites: runs.into_iter().map(SiteStatusRun::from).collect(),
+            warnings: resolved.warnings,
+        })
+    }
+
+    /// Run one WP-CLI command on `targets` (plan §6.12, `wp run`): on each
+    /// site at once (at most `jobs`), never retried, under the site lock
+    /// ([`crate::ops::run`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `targets` - The sites
+    /// * `run` - The command; a may-write one must allow writes
+    /// * `reporter` - Receives the events
+    ///
+    /// # Returns
+    ///
+    /// Every site's run, in target order ([`RunReport::exit_code`]).
+    ///
+    /// # Errors
+    ///
+    /// A may-write command without [`WpRun::allow_writes`]
+    /// ([`WpRun::check_allowed`]) or bad targets
+    /// ([`Inventory::resolve_targets`]); nothing is reached then.
+    pub async fn run_wp(
+        &self,
+        targets: &Targets,
+        run: WpRun,
+        reporter: &dyn SiteReporter,
+    ) -> Result<RunReport> {
+        run.check_allowed()?;
+        let resolved = self.inventory.resolve_targets(targets)?;
+        let transports = self.transports_for(&resolved.sites);
+        let runs = Runner::new(self.jobs)
+            .run(&resolved.sites, reporter, |site| {
+                run_one(
+                    transport_of(&transports, site),
+                    site,
+                    &run,
+                    reporter,
+                    self.lock_wait,
+                )
+            })
+            .await;
+        let sites = runs
+            .into_iter()
+            .map(|run| match run.outcome {
+                Ok(report) => report,
+                Err(error) => SiteRunReport::failed(&run.site.id, SiteError::from(&error)),
+            })
+            .collect();
+        Ok(RunReport {
+            classification: run.classification().clone(),
+            sites,
             warnings: resolved.warnings,
         })
     }
@@ -692,6 +747,30 @@ async fn preflight<'t>(
     Ok((session, plugins))
 }
 
+/// One site's `wp run` ([`run_site`]).
+///
+/// # Arguments
+///
+/// * `transport` - The site's server
+/// * `site` - The site
+/// * `run` - The command
+/// * `reporter` - Receives the events
+/// * `lock_wait` - How long to wait for a busy lock
+///
+/// # Errors
+///
+/// [`run_site`]'s, or no transport (never expected).
+async fn run_one(
+    transport: Option<&dyn Transport>,
+    site: &ResolvedSite,
+    run: &WpRun,
+    reporter: &dyn SiteReporter,
+    lock_wait: Duration,
+) -> Result<SiteRunReport> {
+    let transport = transport.ok_or_else(no_transport)?;
+    run_site(transport, site, run, reporter, lock_wait).await
+}
+
 /// Report that `site` moved to `what`.
 ///
 /// # Arguments
@@ -932,7 +1011,7 @@ async fn apply_site(
 /// # Arguments
 ///
 /// * `holder` - The lock's holder, if read
-fn waiting_for(holder: Option<&LockHolder>) -> String {
+pub(crate) fn waiting_for(holder: Option<&LockHolder>) -> String {
     holder.map_or_else(
         || "waiting for the site lock".into(),
         |holder| format!("waiting for the site lock: {holder}"),

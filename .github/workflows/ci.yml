@@ -216,9 +216,9 @@ jobs:
         run: shellcheck -x tests/e2e/sites/*.sh tests/e2e/sites/lib/*.sh tests/e2e/sites/checks/*.sh tests/e2e/sites/target/*.sh tests/e2e/sites/qa/*.sh tests/e2e/sites/qa/tests/*.sh tests/support/fake-remote/fake-ssh tests/support/fake-remote/fake-sudo tests/support/fake-remote/fake-wp
       - uses: dtolnay/rust-toolchain@stable
       # Built before the harness starts, so a compile error fails fast.
-      - name: Build the SSH transport, probe, staging, ownership, lock and CLI E2E tests
+      - name: Build the SSH transport, probe, staging, ownership, lock, wp run and CLI E2E tests
         run: |
-          cargo test -p apvm-sites --locked --test ssh_e2e --test probe_e2e --test staging_e2e --test ownership_e2e --test lock_e2e --no-run
+          cargo test -p apvm-sites --locked --test ssh_e2e --test probe_e2e --test staging_e2e --test ownership_e2e --test lock_e2e --test run_e2e --no-run
           cargo test -p apvm --locked --test cli_remote_e2e --no-run
       - name: Start harness
         run: tests/e2e/sites/harness.sh up
@@ -283,6 +283,17 @@ jobs:
           eval "$harness_env"
           test "${APVM_E2E_SITES:-}" = 1
           cargo test -p apvm-sites --locked --test lock_e2e
+      # `wp run` (plan P9.1): a read-only command's output and exit code
+      # under the lock (site_locked while another run holds it), a may-write
+      # command's value arriving verbatim, the probed WordPress user, the
+      # arguments' own `--user=…`, none with `wp_user: false`. Tests undo
+      # what they change.
+      - name: wp run E2E
+        run: |
+          harness_env=$(tests/e2e/sites/harness.sh env)
+          eval "$harness_env"
+          test "${APVM_E2E_SITES:-}" = 1
+          cargo test -p apvm-sites --locked --test run_e2e
       # The CLI's connection tests (plan P4.3) through the real binary:
       # `server test`, `site test` (identities, root stat, a missing sudoers
       # rule), an unknown host key refused then recorded with
