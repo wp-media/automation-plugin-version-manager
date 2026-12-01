@@ -1,11 +1,12 @@
 //! `apvm server test`, `apvm site test` and the probe on `site add` (plan
-//! P4.3), and `apvm wp list` (P5.2), against the E2E harness's real WordPress, WP-CLI, sudo and OpenSSH
+//! P4.3), `apvm wp list` (P5.2) and `apvm wp is-active`/`status` (P5.3), against the E2E harness's real WordPress, WP-CLI, sudo and OpenSSH
 //! (`tests/e2e/sites/`), through the real binary and the system ssh client.
 //!
 //! Gated like `crates/sites/tests/probe_e2e.rs`: every test returns at once
 //! unless `APVM_E2E_SITES=1` and the harness address are set, as
-//! `eval "$(tests/e2e/sites/harness.sh env)"` does. Read-only: no test
-//! changes a site. Each runs in a hermetic [`common::Sandbox`] (its own
+//! `eval "$(tests/e2e/sites/harness.sh env)"` does. Read-only, except
+//! that the status test activates Hello Dolly on `ftpsite` (a database
+//! change no other test reads), deactivated when it ends. Each runs in a hermetic [`common::Sandbox`] (its own
 //! home and inventory), with a known_hosts copy and an empty ssh_config file
 //! of its own, so the user's SSH files are never read or written.
 //! Multiplexing is off: the sites crate's `ssh_e2e` covers it.
@@ -32,6 +33,8 @@ struct Harness {
     key: PathBuf,
     /// The target's host keys.
     known_hosts: PathBuf,
+    /// The harness's own ssh_config (alias `apvm-e2e-root`), for setup.
+    ssh_config: PathBuf,
 }
 
 impl Harness {
@@ -47,7 +50,38 @@ impl Harness {
             port: var("APVM_E2E_SSH_PORT"),
             key: var("APVM_E2E_SSH_KEY").into(),
             known_hosts: var("APVM_E2E_KNOWN_HOSTS").into(),
+            ssh_config: var("APVM_E2E_SSH_CONFIG").into(),
         })
+    }
+
+    /// Run `command` as root on the target (setup), whatever its status.
+    ///
+    /// # Arguments
+    ///
+    /// * `command` - Shell text for the target's root shell
+    fn root(&self, command: &str) -> Output {
+        std::process::Command::new("ssh")
+            .arg("-F")
+            .arg(&self.ssh_config)
+            .args(["apvm-e2e-root", command])
+            .output()
+            .expect("ssh runs")
+    }
+}
+
+/// Runs a root command when a test ends, panicking or not (its failure
+/// ignored, so a failed test does not cascade).
+struct Undo<'a> {
+    /// The harness.
+    harness: &'a Harness,
+    /// Idempotent shell text for root.
+    command: &'static str,
+}
+
+impl Drop for Undo<'_> {
+    /// Run the command.
+    fn drop(&mut self) {
+        let _ = self.harness.root(self.command);
     }
 }
 
@@ -406,4 +440,76 @@ fn wp_list_reads_a_single_site_and_a_multisite() {
     assert!(rows[0].starts_with("single  akismet  "), "{text}");
     assert!(rows[1].starts_with("multi   akismet  "), "{text}");
     assert!(text.contains("2 sites listed. Log: "), "{text}");
+}
+
+/// WP-CLI on `ftpsite` as its owner, with a throwaway home (`reset`
+/// removes `/tmp/apvm-e2e-*`).
+const FTPSITE_WP: &str = "install -d -o ftpuser -g www-data -m 0700 /tmp/apvm-e2e-status && \
+     runuser -u ftpuser -g www-data -- env HOME=/tmp/apvm-e2e-status \
+     wp --path=/home/ftpuser/public_html plugin";
+
+#[test]
+fn wp_is_active_answers_for_active_inactive_and_absent_plugins() {
+    let Some(harness) = Harness::get() else {
+        return;
+    };
+    let lab = Lab::new(&harness, true);
+    let _undo = Undo {
+        harness: &harness,
+        command: "install -d -o ftpuser -g www-data -m 0700 /tmp/apvm-e2e-status && \
+                  runuser -u ftpuser -g www-data -- env HOME=/tmp/apvm-e2e-status \
+                  wp --path=/home/ftpuser/public_html plugin deactivate hello; \
+                  rm -rf /tmp/apvm-e2e-status",
+    };
+    let activated = harness.root(&format!("{FTPSITE_WP} activate hello"));
+    assert!(
+        activated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&activated.stderr)
+    );
+    for (slug, code) in [("hello", 0), ("akismet", 1), ("apvm-e2e-absent", 1)] {
+        let out = lab.run(&["wp", "is-active", "-s", "ftpsite", slug, "--quiet"]);
+        assert_exit(&out, code);
+        assert_eq!(
+            (stdout(&out), stderr(&out)),
+            (String::new(), String::new()),
+            "{slug}"
+        );
+    }
+    let out = lab.run(&["wp", "is-installed", "-s", "ftpsite", "akismet", "hello"]);
+    assert_exit(&out, 0);
+    let args = [
+        "wp",
+        "status",
+        "-s",
+        "ftpsite",
+        "hello",
+        "akismet",
+        "apvm-e2e-absent",
+        "--expect",
+        "inactive",
+        "--json",
+    ];
+    let out = lab.run(&args);
+    assert_exit(&out, 1);
+    let doc = json(&out);
+    let rows: Vec<(String, String)> = doc["rows"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .map(|row| {
+            let text = |key: &str| row[key].as_str().unwrap_or_default().to_string();
+            (text("status"), text("check"))
+        })
+        .collect();
+    let expected = [
+        ("active", "not_met"),
+        ("inactive", "met"),
+        ("absent", "not_met"),
+    ];
+    let expected: Vec<(String, String)> = expected
+        .iter()
+        .map(|(status, check)| (status.to_string(), check.to_string()))
+        .collect();
+    assert_eq!(rows, expected, "{doc}");
 }

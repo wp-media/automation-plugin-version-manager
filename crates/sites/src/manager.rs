@@ -1,7 +1,8 @@
 //! [`SiteManager`]: the library's entry point for lifecycle work on the
 //! sites of an inventory (plan §4.4, §8.1): preflight and planning
 //! ([`SiteManager::plan`]), then applying a bound plan
-//! ([`SiteManager::apply`]).
+//! ([`SiteManager::apply`]); status queries ([`SiteManager::status`],
+//! read-only).
 //!
 //! - **Preflight** (per site, at most `jobs` at once, reads retried on
 //!   connection failures): connect, probe ([`Session::open`]), read the
@@ -48,6 +49,7 @@ use crate::ops::model::{
 use crate::ops::plan::{BatchPlan, Bound, PlannedSource, Unbound, plan};
 use crate::ops::report::{ItemReport, Report, SiteError, SiteFailure, SiteReport, SiteWarning};
 use crate::ops::runner::{DEFAULT_JOBS, Retries, Runner, fan_out};
+use crate::ops::status::{Query, SiteStatusRun, StatusReport, check_query, run_status};
 use crate::problem::quoted;
 use crate::progress::{SiteEvent, SiteReporter};
 use crate::remote::{LockHolder, SshOptions, SshTransport, Transport};
@@ -304,6 +306,49 @@ impl SiteManager {
             .block_unavailable()
             .with_failed(in_target_order(failed, &resolved.sites))
             .with_warnings(warnings))
+    }
+
+    /// Query `targets` (plan §6.15): read-only, no lock; reads are tried
+    /// again on connection failures. Each site's rows are checked against
+    /// the query's expectations ([`StatusReport::verdict`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `targets` - The sites
+    /// * `query` - The plugins and expectations
+    /// * `reporter` - Receives the events
+    ///
+    /// # Returns
+    ///
+    /// Every site's rows or failure, in inventory order.
+    ///
+    /// # Errors
+    ///
+    /// A refused query ([`check_query`]) or bad targets
+    /// ([`Inventory::resolve_targets`]); nothing is reached then.
+    pub async fn status(
+        &self,
+        targets: &Targets,
+        query: Query<'_>,
+        reporter: &dyn SiteReporter,
+    ) -> Result<StatusReport> {
+        check_query(query, &self.hints)?;
+        let resolved = self.inventory.resolve_targets(targets)?;
+        let runner = Runner::new(self.jobs).with_retries(self.read_retries);
+        let transports = |server: &ResolvedServer| self.transports.transport(server);
+        let runs = run_status(
+            &resolved.sites,
+            runner,
+            transports,
+            &self.hints,
+            query,
+            reporter,
+        )
+        .await;
+        Ok(StatusReport {
+            sites: runs.into_iter().map(SiteStatusRun::from).collect(),
+            warnings: resolved.warnings,
+        })
     }
 
     /// Apply a bound plan (plan §4.4 Applying → Reported): every site with
