@@ -48,12 +48,12 @@ fn inventory(ids: &[&str]) -> Inventory {
 /// # Arguments
 ///
 /// * `probes` - How many
-fn probes(probes: usize) -> Vec<Reply> {
+pub(super) fn probes(probes: usize) -> Vec<Reply> {
     (0..probes).flat_map(|_| happy(&Host::deploy())).collect()
 }
 
 /// A failed probe: the connection cannot be made.
-fn unreachable() -> Vec<Reply> {
+pub(super) fn unreachable() -> Vec<Reply> {
     vec![Reply::Fails(Box::new(|| Error::Timeout {
         after: std::time::Duration::from_secs(10),
         started: false,
@@ -65,7 +65,7 @@ fn unreachable() -> Vec<Reply> {
 /// # Arguments
 ///
 /// * `sites` - The sites and their fakes
-fn manager(sites: &[(&str, &Arc<FakeSite>)]) -> SiteManager {
+pub(super) fn manager(sites: &[(&str, &Arc<FakeSite>)]) -> SiteManager {
     let ids: Vec<&str> = sites.iter().map(|(id, _)| *id).collect();
     let fakes = sites
         .iter()
@@ -80,7 +80,7 @@ fn manager(sites: &[(&str, &Arc<FakeSite>)]) -> SiteManager {
 }
 
 /// Every site of the inventory.
-fn all() -> Targets {
+pub(super) fn all() -> Targets {
     Targets {
         all_sites: true,
         ..Targets::default()
@@ -319,7 +319,7 @@ async fn a_lone_ownership_check_is_planned_and_run_as_the_site_policy_says() {
 
 /// Every event of a run.
 #[derive(Default)]
-struct Events(std::sync::Mutex<Vec<SiteEvent>>);
+pub(super) struct Events(pub(super) std::sync::Mutex<Vec<SiteEvent>>);
 
 impl SiteReporter for Events {
     fn report(&self, event: &SiteEvent) {
@@ -329,7 +329,7 @@ impl SiteReporter for Events {
 
 impl Events {
     /// The commands reported, in order.
-    fn commands(&self) -> Vec<String> {
+    pub(super) fn commands(&self) -> Vec<String> {
         self.0
             .lock()
             .unwrap()
@@ -342,7 +342,7 @@ impl Events {
     }
 
     /// The retries reported: `(code, attempt)`.
-    fn retries(&self) -> Vec<(Code, u32)> {
+    pub(super) fn retries(&self) -> Vec<(Code, u32)> {
         self.0
             .lock()
             .unwrap()

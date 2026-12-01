@@ -2,7 +2,8 @@
 //! sites of an inventory (plan §4.4, §8.1): preflight and planning
 //! ([`SiteManager::plan`]), then applying a bound plan
 //! ([`SiteManager::apply`]); status queries ([`SiteManager::status`],
-//! read-only).
+//! read-only); the probe and the plugin list ([`SiteManager::probe`],
+//! [`SiteManager::list`], read-only, in [`reads`]).
 //!
 //! - **Preflight** (per site, at most `jobs` at once, reads retried on
 //!   connection failures): connect, probe ([`Session::open`]), read the
@@ -57,6 +58,10 @@ use crate::remote::{LockHolder, SshOptions, SshTransport, Transport};
 use crate::session::{Read, Session, SitePlugins, TargetOp};
 use crate::wp::Slug;
 use crate::wp::parse;
+
+mod reads;
+
+pub use reads::{ListReport, ProbeReport, SiteResult, SitesReport};
 
 /// The most planning passes: P6.1's reads only grow, so 3 suffice; one
 /// more is a safety margin, never expected.
