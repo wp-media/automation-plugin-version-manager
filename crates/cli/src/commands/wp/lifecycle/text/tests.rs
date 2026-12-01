@@ -221,6 +221,28 @@ Results
 }
 
 #[test]
+fn a_sites_lock_warnings_follow_its_results() {
+    use apvm_sites::ops::lock::LockWarning;
+    use apvm_sites::ops::report::SiteWarning;
+    let mut site = SiteReport::new("s");
+    site.items = vec![ItemReport::new(slug("a"), Outcome::Done)];
+    site.warnings = vec![SiteWarning::Lock(LockWarning::LeftInFlight {
+        path: "/tmp/apvm-lock-0123456789abcdef".into(),
+        command: "'wp plugin activate a'".into(),
+    })];
+    let report = Report::new(OperationKind::Activate, vec![site]);
+    let text = result_text(&report, &PlanRecord::default(), None);
+    assert!(
+        text.contains(
+            "  warn: s: the site lock '/tmp/apvm-lock-0123456789abcdef' was left in place: \
+             'wp plugin activate a' may still be running on the site; it expires after 30 \
+             minutes\n"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
 fn the_summary_says_nothing_to_do_only_when_no_site_failed() {
     // Only an unreachable site: its failure, not "Nothing to do".
     let mut down = SiteReport::new("down");

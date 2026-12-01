@@ -454,3 +454,53 @@ fn item_warnings_have_a_kind_and_escaped_words() {
         assert_eq!(item_warning(&applied), (kind, text.to_string()));
     }
 }
+
+#[test]
+fn site_lock_warnings_and_same_install_have_their_kinds() {
+    use apvm_sites::ops::lock::LockWarning;
+    use apvm_sites::ops::report::SiteWarning;
+    let path = || "/tmp/apvm-lock-0123456789abcdef".to_string();
+    let cases = [
+        (LockWarning::MayRemain { path: path() }, "lock_may_remain"),
+        (LockWarning::Vanished { path: path() }, "lock_vanished"),
+        (
+            LockWarning::LeftInFlight {
+                path: path(),
+                command: "'x'".into(),
+            },
+            "lock_left_in_flight",
+        ),
+        (
+            LockWarning::ReleaseFailed {
+                path: path(),
+                reason: "r".into(),
+            },
+            "lock_release_failed",
+        ),
+        (
+            LockWarning::Replaced {
+                path: path(),
+                holder: None,
+            },
+            "lock_replaced",
+        ),
+    ];
+    for (lock, kind) in cases {
+        let text = lock.to_string();
+        assert_eq!(site_warning(&SiteWarning::Lock(lock)), (kind, text));
+    }
+    let same = PlanWarning::SameInstall {
+        sites: vec!["a".into(), "b".into()],
+        plugins_dir: "/srv/wp/wp-content/plugins".into(),
+    };
+    assert_eq!(
+        warning(&same),
+        (
+            "same_install",
+            "a, b are one WordPress install (/srv/wp/wp-content/plugins): they share its site \
+             lock, so they are changed one after the other, and the operation runs once per \
+             site"
+                .into()
+        )
+    );
+}

@@ -1,12 +1,14 @@
 //! What an applied plan did (plan §4.5, §6.4, §9): one [`ItemReport`] per
 //! planned plugin with an honest [`Outcome`] (state decides it, never a
 //! guess), one [`SiteReport`] per site (with `files_changed` for the
-//! front ends' OPcache note), and the run's [`Report`].
+//! front ends' OPcache note, and [`SiteWarning`]s such as a site lock left
+//! after an in-flight command), and the run's [`Report`].
 //!
 //! Partial failures never hide successes: every site and item is listed,
 //! and [`Report::ok`] is false when anything is blocked, failed or unknown.
 
 use crate::error::{Code, Error};
+use crate::ops::lock::LockWarning;
 use crate::ops::model::{Disposition, OperationKind, PlanItem, SkipReason};
 use crate::ops::ownership::OwnershipReport;
 use crate::ops::verify::Observed;
@@ -406,6 +408,9 @@ pub struct SiteReport {
     /// (install, replace, reinstall, uninstall, reset, delete), whatever
     /// its outcome: front ends then remind about OPcache (plan §6.4, D24).
     pub files_changed: bool,
+    /// What the user should know about the site's run that does not fail
+    /// it (the site lock), in the order found.
+    pub warnings: Vec<SiteWarning>,
     /// The WordPress user its changes acted as (`--user=<id>`, plan
     /// §6.16), as the apply-time probe resolved it; `None` when the site
     /// was not probed at apply (no steps, a failed probe or preflight) or
@@ -413,9 +418,20 @@ pub struct SiteReport {
     pub wp_user: Option<ResolvedWpUser>,
 }
 
+/// Something about a site's run worth telling that does not fail it.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum SiteWarning {
+    /// About the site lock (plan §6.13): a stale lock removed, a lock left
+    /// after an in-flight command, a release that did not happen.
+    #[error("{0}")]
+    Lock(LockWarning),
+}
+
 impl SiteReport {
-    /// Site `site`'s report: no error, no item, no file changed, no user (fields
-    /// are public: front ends' mappings and tests fill the rest).
+    /// Site `site`'s report: no error, no item, no file changed, no warning,
+    /// no user (fields are public: front ends' mappings and tests fill the
+    /// rest).
     ///
     /// # Arguments
     ///
@@ -426,6 +442,7 @@ impl SiteReport {
             error: None,
             items: Vec::new(),
             files_changed: false,
+            warnings: Vec::new(),
             wp_user: None,
         }
     }
@@ -447,6 +464,7 @@ impl SiteReport {
                 .collect(),
             error: Some(error),
             files_changed: false,
+            warnings: Vec::new(),
             wp_user: None,
         }
     }
@@ -568,6 +586,7 @@ mod tests {
             error: None,
             items: vec![ItemReport::new(slug("a"), outcome)],
             files_changed: false,
+            warnings: Vec::new(),
             wp_user: None,
         };
         let mut report = Report {
@@ -588,6 +607,18 @@ mod tests {
             sites: vec![changed],
         };
         assert!(report.files_changed());
+        // A warning (a lock left to expire) never makes a site fail.
+        let mut warned = site(Outcome::Done);
+        warned
+            .warnings
+            .push(SiteWarning::Lock(LockWarning::Vanished {
+                path: "/tmp/apvm-lock-0123456789abcdef".into(),
+            }));
+        assert!(warned.ok());
+        assert_eq!(
+            warned.warnings[0].to_string(),
+            "the site lock '/tmp/apvm-lock-0123456789abcdef' was gone before its release"
+        );
     }
 
     #[test]

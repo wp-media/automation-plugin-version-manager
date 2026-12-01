@@ -290,7 +290,7 @@ struct SiteResultJson<'a> {
     error: Option<ErrorJson<'a>>,
     /// Its items, in plan order.
     items: Vec<ItemResultJson<'a>>,
-    /// The site's plan warnings.
+    /// The site's plan warnings, then its run's (the site lock).
     warnings: Vec<NoteJson>,
 }
 
@@ -525,7 +525,12 @@ fn site_result_json<'a>(site: &'a SiteReport, plan: &'a PlanRecord) -> SiteResul
             .iter()
             .map(|item| item_result_json(&site.site, item, plan))
             .collect(),
-        warnings: plan_warnings(plan.site_warnings(&site.site)).collect(),
+        warnings: plan_warnings(plan.site_warnings(&site.site))
+            .chain(site.warnings.iter().map(|warning| {
+                let (kind, message) = words::site_warning(warning);
+                NoteJson { kind, message }
+            }))
+            .collect(),
     }
 }
 
