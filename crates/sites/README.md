@@ -197,7 +197,8 @@ Resolution is pure: it reads an `Inventory`, never the disk or the network.
 
 apvm-core builds them from its builders, so this crate holds no
 plugin-specific code. A project has variants on every slug or on none.
-Same-slug variants need markers that cannot overlap.
+Same-slug variants need markers in one file that cannot overlap (a missing
+marker file then means an unknown layout, never another variant).
 
 ## Package inspection
 
@@ -591,6 +592,9 @@ action and one `Verify` predicate each, with `guards`), notes and warnings.
   matched by slug and variant) can be applied (a `compile_fail` doctest).
 - **Requirements:** `Requires PHP` / `Requires at least` warnings use an
   exact port of PHP 8.4's `version_compare` and WordPress's checks.
+- **`--no-load`:** skips by WP-CLI's plugin name; when other plugins share
+  it (`hello.php` and `hello/x.php`), the plan warns
+  (`PlanWarning::NoLoadSkipsOthers`): they are not loaded either.
 
 ## Staging (`ops::staging`, `remote::staging`)
 
@@ -675,7 +679,10 @@ verification }`) → `remove(self)`, which callers run on every path after
 - plan items' block codes (`BlockReason::code`): `not_installed`,
   `already_installed`, `unmanaged_plugin`, `undetermined`,
   `variant_conflict`, `file_mods_disallowed`, `multisite_unsupported`,
-  `dependency_cycle`, and `invalid_input` (`--network` on a single site).
+  `dependency_cycle`, `wp_user_missing`, and `invalid_input` (`--network`
+  on a single site; `BlockReason::Unavailable`: an install, or an item that
+  is only an ownership check, which this build cannot run yet —
+  `SiteManager::plan` blocks them, so a dry run shows them).
 - `insufficient_space`, `upload_corrupted`, `staging_failed`: staging's
   failures (`Error::Staging` with its `StagingFailure`);
 - `internal_error`: something that should not happen, such as a

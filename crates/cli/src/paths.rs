@@ -116,10 +116,6 @@ impl Paths {
     }
 
     /// Get the directory of site operation run logs (`~/.apvm/logs/sites`).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by the run log (plan P5.1)")
-    )]
     pub fn sites_logs_dir(&self) -> &Path {
         &self.sites_logs_dir
     }

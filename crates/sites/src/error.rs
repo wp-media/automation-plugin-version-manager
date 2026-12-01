@@ -156,6 +156,20 @@ pub enum Code {
     /// The site's `wp_user` does not exist, or may not act on plugins
     /// (`wp_user_invalid`).
     WpUserInvalid,
+
+    // Execution (plan §6.4).
+    /// A step ran, and re-reading the site shows the state it was to
+    /// leave was not reached (`verification_failed`).
+    VerificationFailed,
+    /// Before a step, the site was no longer in the state the plan
+    /// expected, so the step did not run (`state_drifted`).
+    StateDrifted,
+    /// The connection was lost during a change and the site's state could
+    /// not be read back (`outcome_unknown`).
+    OutcomeUnknown,
+    /// WordPress did not boot with every plugin loaded after an activation
+    /// (`health_check_failed`).
+    HealthCheckFailed,
 }
 
 impl Code {
@@ -206,6 +220,10 @@ impl Code {
             Self::DependencyCycle => "dependency_cycle",
             Self::WpUserMissing => "wp_user_missing",
             Self::WpUserInvalid => "wp_user_invalid",
+            Self::VerificationFailed => "verification_failed",
+            Self::StateDrifted => "state_drifted",
+            Self::OutcomeUnknown => "outcome_unknown",
+            Self::HealthCheckFailed => "health_check_failed",
         }
     }
 }
@@ -599,6 +617,19 @@ impl Error {
         }
     }
 
+    /// How the remote call ended, for an error of a call that started (an
+    /// ssh failure, a timeout, a kill, a script the server did not run):
+    /// what a command event reports. `None` when nothing was sent (a
+    /// local failure, a refusal, a parse error).
+    pub(crate) fn exit(&self) -> Option<Exit> {
+        match self {
+            Self::Ssh(_) => Some(Exit::TransportFailed),
+            Self::Timeout { .. } => Some(Exit::TimedOut),
+            Self::Killed { exit } | Self::ScriptNotRun { exit, .. } => Some(*exit),
+            _ => None,
+        }
+    }
+
     /// The located problems this error carries, those of an unreadable newer
     /// inventory included (empty for errors without any), so front ends can
     /// list them one per line.
@@ -708,6 +739,10 @@ mod tests {
         assert_eq!(Code::DependencyCycle.as_str(), "dependency_cycle");
         assert_eq!(Code::WpUserMissing.as_str(), "wp_user_missing");
         assert_eq!(Code::WpUserInvalid.as_str(), "wp_user_invalid");
+        assert_eq!(Code::VerificationFailed.as_str(), "verification_failed");
+        assert_eq!(Code::StateDrifted.as_str(), "state_drifted");
+        assert_eq!(Code::OutcomeUnknown.as_str(), "outcome_unknown");
+        assert_eq!(Code::HealthCheckFailed.as_str(), "health_check_failed");
     }
 
     #[test]
@@ -905,9 +940,21 @@ mod tests {
                 Code::WpNotInstalled,
             ),
         ];
-        for (error, code) in cases {
+        let exits = [
+            Some(Exit::TimedOut),
+            Some(Exit::Killed { signal: None }),
+            Some(Exit::Status(1)),
+            None,
+        ];
+        for ((error, code), exit) in cases.into_iter().zip(exits) {
             assert_eq!(error.code(), code, "{error}");
+            assert_eq!(error.exit(), exit, "{error}");
         }
+        let refused = Error::WpUserMissing {
+            site: "s".into(),
+            command: "plugin activate",
+        };
+        assert_eq!(refused.exit(), None, "nothing was sent");
         assert_eq!(
             Error::Killed {
                 exit: Exit::Killed { signal: None }

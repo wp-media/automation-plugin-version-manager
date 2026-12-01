@@ -15,14 +15,15 @@
 //! - a slug belongs to one project, once;
 //! - variant names are unique within a project, and either every slug of a
 //!   project has variants or none has;
-//! - a slug with several variants has a marker on each, and no two of its
-//!   markers overlap (same file, one needle inside the other);
+//! - a slug with several variants has a marker on each, all of its markers
+//!   are in one file ([`same_marker_file`]), and no two of them overlap
+//!   (one needle inside the other);
 //! - marker paths are canonical relative paths; needles are printable ASCII
 //!   (they may hold `'` and `\`, so scripts must quote them).
 
 use crate::allowlist;
 use crate::error::{Error, Result};
-use crate::problem::{FirstSeen, Problem, Scope};
+use crate::problem::{FirstSeen, Problem, Scope, quoted};
 
 /// Plugin knowledge for every apvm project, always valid.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -76,7 +77,8 @@ pub struct VariantHint {
 }
 
 /// A file inside the plugin that contains a fixed text only this variant
-/// has (checked with `grep -F` on sites and inside zips).
+/// has (checked with `grep -F` on sites and inside zips). The markers of
+/// one slug share their file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VariantMarker {
     /// Path relative to the plugin directory, such as
@@ -210,7 +212,34 @@ fn plugin_rules<'h>(plugin: &'h PluginHint, scope: &mut Scope<'_>, variants: &mu
             None => {}
         }
     }
+    same_marker_file(plugin, scope);
     overlapping_markers(plugin, scope);
+}
+
+/// Markers of one slug in different files. One file makes a missing or
+/// unreadable marker file mean one thing: the plugin is not a layout apvm
+/// knows, so its variant is unknown. With several files, the file of one
+/// variant missing would leave the others' checks to name a variant from
+/// a partial reading (plan §6.9, §9 "never guess").
+fn same_marker_file(plugin: &PluginHint, scope: &mut Scope<'_>) {
+    let mut markers = plugin
+        .variants
+        .iter()
+        .enumerate()
+        .filter_map(|(index, variant)| variant.marker.as_ref().map(|marker| (index, marker)));
+    let Some((first, file)) = markers.next() else {
+        return;
+    };
+    for (index, _) in markers.filter(|(_, marker)| marker.path != file.path) {
+        scope.problem(
+            &format!("variants[{index}].marker.path"),
+            format!(
+                "must be the file of variants[{first}]'s marker ({}): a slug's variants are \
+                 told apart in one file",
+                quoted(&file.path)
+            ),
+        );
+    }
 }
 
 /// Markers of one slug that cannot tell their variants apart: same file,
@@ -500,6 +529,10 @@ mod tests {
                  empty, '.' or '..' components and no trailing '/'",
                 "projects[0].plugins[1].variants[1].marker.needle: contains U+000A; only \
                  printable ASCII is allowed",
+                // Every problem is reported, the shared-file rule's too.
+                "projects[0].plugins[1].variants[1].marker.path: must be the file of \
+                 variants[0]'s marker ('../wp-config.php'): a slug's variants are told apart \
+                 in one file",
             ]
         );
         let mut project = backwpup();
@@ -508,7 +541,10 @@ mod tests {
             problems(vec![project]),
             [
                 "projects[0].plugins[1].variants[0].marker.path: must be relative to the \
-                 plugin directory (no leading '/')"
+                 plugin directory (no leading '/')",
+                "projects[0].plugins[1].variants[1].marker.path: must be the file of \
+                 variants[0]'s marker ('/etc/passwd'): a slug's variants are told apart in one \
+                 file",
             ]
         );
     }
@@ -565,9 +601,46 @@ mod tests {
                  variants[0]: same file, and one needle contains the other"
             ]
         );
-        // The same needle in different files tells variants apart.
+    }
+
+    #[test]
+    fn a_slugs_markers_share_one_file() {
+        // A missing file must mean "not a known layout", never leave the
+        // other files to name a variant.
         let mut project = backwpup();
-        project.plugins[1].variants[1] = marked("pro-en", "en.txt", "https://backwpup.de/");
+        project.plugins[1].variants[1] = marked("pro-en", "en.txt", "https://backwpup.com/");
+        assert_eq!(
+            problems(vec![project]),
+            [
+                "projects[0].plugins[1].variants[1].marker.path: must be the file of \
+                 variants[0]'s marker ('inc/Pro/License/License.php'): a slug's variants are \
+                 told apart in one file"
+            ]
+        );
+        // Every stray file is named, against the first marker's.
+        let project = ProjectHints {
+            name: "trio".into(),
+            plugins: vec![plugin(
+                "trio",
+                vec![
+                    marked("one", "a.php", "alpha"),
+                    marked("two", "a.php", "beta"),
+                    marked("three", "b.php", "gamma"),
+                    marked("four", "c.php", "delta"),
+                ],
+            )],
+            family: None,
+        };
+        let found = problems(vec![project]);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found[0].starts_with("projects[0].plugins[0].variants[2].marker.path: must be the file of variants[0]'s marker ('a.php')"));
+        assert!(found[1].starts_with("projects[0].plugins[0].variants[3].marker.path: "));
+        // A single marked variant is its own file.
+        let project = ProjectHints {
+            name: "solo".into(),
+            plugins: vec![plugin("solo", vec![marked("only", "x.php", "x")])],
+            family: None,
+        };
         assert!(problems(vec![project]).is_empty());
     }
 

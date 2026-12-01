@@ -24,7 +24,7 @@
 mod archive;
 mod headers;
 mod layout;
-mod rules;
+pub(crate) mod rules;
 
 use std::collections::BTreeSet;
 use std::fs::File;

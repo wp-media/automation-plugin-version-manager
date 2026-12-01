@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use crate::error::Code;
 use crate::package::PluginPackage;
 use crate::problem::quoted;
+use crate::wp::probe::SiteProbe;
 use crate::wp::{
     ActivationScope, DeactivateMode, InstallMode, PluginList, PluginStatus, SiteFacts, Slug,
 };
@@ -245,16 +246,29 @@ pub struct PlanFacts {
     pub php_version: String,
     /// WordPress's version, for `Requires at least`.
     pub wp_version: String,
+    /// No WordPress user may act on plugins and the site does not opt out
+    /// (`wp_user_missing`, plan §6.16): lifecycle items are blocked.
+    pub wp_user_missing: bool,
 }
 
-impl From<&SiteFacts> for PlanFacts {
-    /// The planner's subset of the probe's facts.
-    fn from(facts: &SiteFacts) -> Self {
+impl PlanFacts {
+    /// The planner's facts from a whole probe: its site facts, and whether
+    /// lifecycle commands lack a WordPress user (none resolved, and the
+    /// site's `wp_user` is not `false`). The only constructor from a probe:
+    /// the site facts alone cannot tell `wp_user_missing`, so there is no
+    /// `From<&SiteFacts>` that would assume a user.
+    ///
+    /// # Arguments
+    ///
+    /// * `probe` - The site's probe
+    pub fn of(probe: &SiteProbe) -> Self {
+        let facts: &SiteFacts = &probe.facts;
         Self {
             multisite: facts.multisite,
             disallow_file_mods: facts.disallow_file_mods,
             php_version: facts.php_version.clone(),
             wp_version: facts.wp_version.clone(),
+            wp_user_missing: probe.wp_user.is_none() && !probe.wp_user_off(),
         }
     }
 }
@@ -448,12 +462,62 @@ pub enum BlockReason {
     MultisiteUnsupported,
     /// `--network` on a site that is not a multisite.
     NetworkOnSingleSite,
+    /// The item runs WP-CLI lifecycle commands, and no WordPress user may
+    /// act on plugins (plan §6.16).
+    WpUserMissing,
     /// The plugins it activates require each other in a cycle (or require
     /// a plugin in one).
     DependencyCycle {
         /// Every plugin left without an activation order, in item order.
         members: Vec<Slug>,
     },
+    /// It needs a step this build cannot run yet ([`Unavailable`]).
+    Unavailable(Unavailable),
+}
+
+/// A step this build cannot run yet: its item is blocked (`invalid_input`)
+/// when [`SiteManager::plan`](crate::SiteManager::plan) plans it, so a dry
+/// run shows it, and again before anything runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Unavailable {
+    /// Installing a package (arrives with P8.2).
+    Install,
+    /// An ownership check on its own, `apvm wp ownership` (arrives with
+    /// P6.3). The check inside a removal runs as a warning
+    /// (`ownership_not_checked`) until then.
+    OwnershipCheck,
+}
+
+impl Unavailable {
+    /// What an item whose steps run `actions` needs that this build cannot
+    /// run: any install; or nothing but ownership checks.
+    ///
+    /// # Arguments
+    ///
+    /// * `actions` - The item's steps' actions
+    pub(crate) fn of<'a>(actions: impl IntoIterator<Item = &'a Action>) -> Option<Self> {
+        let mut any = false;
+        let mut only_own = true;
+        for action in actions {
+            if matches!(action, Action::Install { .. }) {
+                return Some(Self::Install);
+            }
+            any = true;
+            only_own &= matches!(action, Action::Own { .. });
+        }
+        (any && only_own).then_some(Self::OwnershipCheck)
+    }
+}
+
+impl std::fmt::Display for Unavailable {
+    /// What is not available, in words.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Install => "installing packages is not available in this build yet (P8.2)",
+            Self::OwnershipCheck => "ownership checks are not available in this build yet (P6.3)",
+        })
+    }
 }
 
 impl BlockReason {
@@ -468,7 +532,9 @@ impl BlockReason {
             Self::FileModsDisallowed => Code::FileModsDisallowed,
             Self::MultisiteUnsupported => Code::MultisiteUnsupported,
             Self::NetworkOnSingleSite => Code::InvalidInput,
+            Self::WpUserMissing => Code::WpUserMissing,
             Self::DependencyCycle { .. } => Code::DependencyCycle,
+            Self::Unavailable(_) => Code::InvalidInput,
         }
     }
 }
@@ -494,6 +560,7 @@ impl std::fmt::Display for BlockReason {
             Self::FileModsDisallowed => f.write_str("the site sets DISALLOW_FILE_MODS"),
             Self::MultisiteUnsupported => f.write_str("changes on a multisite are not supported"),
             Self::NetworkOnSingleSite => f.write_str("network activation needs a multisite"),
+            Self::WpUserMissing => f.write_str("no WordPress user may act on plugins"),
             Self::DependencyCycle { members } => {
                 write!(
                     f,
@@ -501,6 +568,7 @@ impl std::fmt::Display for BlockReason {
                     join(members)
                 )
             }
+            Self::Unavailable(what) => what.fmt(f),
         }
     }
 }
@@ -648,6 +716,17 @@ pub enum PlanWarning {
         /// The slug.
         slug: Slug,
     },
+    /// A `--no-load` deactivation skips by WP-CLI's plugin name, which
+    /// other plugins share ([`PluginList::sharing_wp_cli_name`]): they are
+    /// not loaded during it either (plan P4.1).
+    NoLoadSkipsOthers {
+        /// The plugin deactivated.
+        slug: Slug,
+        /// The name `--skip-plugins` gets.
+        name: Slug,
+        /// The other plugins' main files, quoted and escaped.
+        files: Vec<String>,
+    },
 }
 
 /// Why a deactivation or activation step is there.
@@ -774,6 +853,21 @@ impl Action {
                 | Self::Uninstall { .. }
                 | Self::Reset { .. }
                 | Self::Delete { .. }
+        )
+    }
+
+    /// Whether it runs a WP-CLI command that acts as the WordPress user
+    /// (`--user=<ID>`, plan §6.16): every lifecycle command; never the
+    /// ownership step or the boot check.
+    pub fn needs_wp_user(&self) -> bool {
+        matches!(
+            self,
+            Self::Deactivate { .. }
+                | Self::Uninstall { .. }
+                | Self::Reset { .. }
+                | Self::Delete { .. }
+                | Self::Install { .. }
+                | Self::Activate { .. }
         )
     }
 
