@@ -192,3 +192,18 @@ fn a_bound_plan_asks_again_only_for_a_new_reason_and_never_with_yes() {
     assert_eq!(reconfirm(None, Some(both.clone()), true), None);
     assert_eq!(reconfirm(Some(&replace), Some(both), true), None);
 }
+
+#[test]
+fn an_ownership_check_or_repair_never_asks() {
+    // apvm repairs only as the site's identity, never as root (plan §6.8).
+    let rows = [("akismet/akismet.php", "active", "5.3")];
+    for fix in [false, true] {
+        let request = apvm_sites::ops::model::OperationRequest::Ownership {
+            plugins: slugs(&["akismet"]),
+            fix,
+        };
+        let plan = plan_of(request.clone(), &[site("s", &rows)]);
+        assert!(!plan.sites()[0].steps.is_empty(), "fix={fix}: {plan:?}");
+        assert_eq!(asks(request, &[site("s", &rows)]), None, "fix={fix}");
+    }
+}

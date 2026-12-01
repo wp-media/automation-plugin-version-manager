@@ -237,6 +237,7 @@ pub fn skip_text(reason: SkipReason) -> &'static str {
     match reason {
         SkipReason::NotInstalled => "not installed",
         SkipReason::AlreadyInstalled => "already installed",
+        SkipReason::OwnershipOff => apvm_sites::ops::report::OWNERSHIP_OFF,
         _ => "on purpose",
     }
 }
