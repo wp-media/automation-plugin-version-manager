@@ -636,7 +636,8 @@ fn steps_this_build_cannot_run_are_named() {
     let uninstall = Action::Uninstall { slug: a() };
     let table: [(Vec<&Action>, Option<Unavailable>); 5] = [
         (vec![], None),
-        (vec![&own], Some(Unavailable::OwnershipCheck)),
+        // P6.3: ownership checks run, alone too.
+        (vec![&own], None),
         (vec![&own, &uninstall], None),
         (vec![&uninstall, &install, &own], Some(Unavailable::Install)),
         (vec![&uninstall], None),
@@ -652,7 +653,7 @@ fn steps_this_build_cannot_run_are_named() {
 #[test]
 fn unavailable_items_are_blocked_without_steps_and_stay_so_when_bound() {
     let input = site(&[("a/a.php", "active"), ("b/b.php", "inactive")]);
-    // A lone ownership check: blocked; the check inside a removal is not.
+    // Ownership checks run (P6.3), alone or inside a removal.
     let check = plan(
         ownership_req(named(&["a"]), true),
         PlanOptions::default(),
@@ -662,12 +663,8 @@ fn unavailable_items_are_blocked_without_steps_and_stay_so_when_bound() {
     .unwrap()
     .block_unavailable();
     let site_plan = &check.sites()[0];
-    assert_eq!(
-        disposition(site_plan, "a"),
-        &Disposition::Blocked(BlockReason::Unavailable(Unavailable::OwnershipCheck))
-    );
-    assert!(site_plan.steps.is_empty());
-    assert!(!check.mutates());
+    assert_eq!(disposition(site_plan, "a"), &Disposition::Act);
+    assert_eq!(steps(site_plan), ["own-full a"]);
     let removal = plan(
         uninstall_req(named(&["a"])),
         PlanOptions::default(),

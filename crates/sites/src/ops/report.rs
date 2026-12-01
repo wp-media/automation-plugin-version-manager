@@ -8,6 +8,7 @@
 
 use crate::error::{Code, Error};
 use crate::ops::model::{Disposition, OperationKind, PlanItem, SkipReason};
+use crate::ops::ownership::OwnershipReport;
 use crate::ops::verify::Observed;
 use crate::wp::Slug;
 
@@ -107,9 +108,21 @@ pub enum ItemWarning {
         /// The URL printed, escaped.
         url: String,
     },
-    /// The plugin's ownership was not checked: this build does not run the
-    /// ownership step yet.
+    /// The plugin's ownership was not checked: the site's `ownership`
+    /// policy is `off` (plan §6.8).
     OwnershipNotChecked,
+    /// The plugin's ownership was not checked before its removal: the
+    /// server's `find` has no `-uid`/`-gid` (busybox). The removal went on:
+    /// it does not need the check to be safe (plan §6.8).
+    OwnershipUnsupported,
+    /// Entries of the plugin that others may write (`o+w`): reported,
+    /// never changed (plan §6.8).
+    OpenToOthers {
+        /// How many.
+        count: u64,
+        /// The first ones (at most 20), escaped.
+        entries: Vec<String>,
+    },
 }
 
 impl std::fmt::Display for ItemWarning {
@@ -145,7 +158,18 @@ impl std::fmt::Display for ItemWarning {
             Self::SiteUrlChanged { url } => {
                 write!(f, "WordPress booted and printed another site URL: {url}")
             }
-            Self::OwnershipNotChecked => f.write_str("ownership was not checked"),
+            Self::OwnershipNotChecked => {
+                f.write_str("ownership was not checked: the site's ownership policy is off")
+            }
+            Self::OwnershipUnsupported => f.write_str(
+                "ownership was not checked before the removal: this server's find has no \
+                 -uid/-gid (busybox find?)",
+            ),
+            Self::OpenToOthers { count, entries } => write!(
+                f,
+                "{count} entries are writable by others (o+w): {}",
+                entries.join(", ")
+            ),
         }
     }
 }
@@ -172,6 +196,9 @@ pub struct ItemReport {
     pub steps_done: Vec<StepDone>,
     /// What else the user should know.
     pub warnings: Vec<ItemWarning>,
+    /// The last ownership step's check, repairs and, when still
+    /// mismatched, an administrator's commands (plan §6.8).
+    pub ownership: Option<OwnershipReport>,
 }
 
 /// A command step that ran and was verified.
@@ -201,6 +228,7 @@ impl ItemReport {
             switched_off: Vec::new(),
             steps_done: Vec::new(),
             warnings: Vec::new(),
+            ownership: None,
         }
     }
 
@@ -496,7 +524,20 @@ mod tests {
         assert!(lost.to_string().contains("(ssh_connection_lost)"));
         assert_eq!(
             ItemWarning::OwnershipNotChecked.to_string(),
-            "ownership was not checked"
+            "ownership was not checked: the site's ownership policy is off"
+        );
+        assert_eq!(
+            ItemWarning::OwnershipUnsupported.to_string(),
+            "ownership was not checked before the removal: this server's find has no \
+             -uid/-gid (busybox find?)"
+        );
+        let open = ItemWarning::OpenToOthers {
+            count: 2,
+            entries: vec!["/p/a".into(), "/p/b".into()],
+        };
+        assert_eq!(
+            open.to_string(),
+            "2 entries are writable by others (o+w): /p/a, /p/b"
         );
     }
 }
