@@ -351,6 +351,7 @@ impl SiteManager {
             error: Some(failure.error.clone()),
             items: Vec::new(),
             files_changed: false,
+            wp_user: None,
         }));
         Report {
             kind: plan.kind(),
@@ -704,6 +705,7 @@ fn planned_only(site: &SitePlan) -> SiteReport {
             .map(|item| ItemReport::planned(item, None))
             .collect(),
         files_changed: false,
+        wp_user: None,
     }
 }
 
@@ -734,9 +736,12 @@ async fn apply_site(
     let session = SiteCommands::new(reporter, site.id.clone())
         .open(transport, site)
         .await?;
-    Ok(Executor::new(&session, plan, sources, reporter, retries)
+    let mut report = Executor::new(&session, plan, sources, reporter, retries)
         .run()
-        .await)
+        .await;
+    // The user this probe resolved is the one every step acted as.
+    report.wp_user = session.probe().wp_user.clone();
+    Ok(report)
 }
 
 #[cfg(test)]

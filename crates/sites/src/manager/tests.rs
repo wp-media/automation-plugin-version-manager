@@ -256,6 +256,13 @@ async fn apply_reports_every_site_and_a_failed_probe_blocks_its_items() {
     assert!(!report.files_changed());
     assert_eq!(item(by_id("one"), "akismet").outcome, Outcome::Done);
     assert_eq!(one.status("akismet"), "active");
+    // The user that acted, from the apply-time probe: also on a site whose
+    // items stopped there (drift); none where the probe failed.
+    let acted = |id: &str| by_id(id).wp_user.as_ref().map(|user| user.id.get());
+    assert_eq!(
+        (acted("one"), acted("two"), acted("three")),
+        (Some(1), None, Some(1))
+    );
 }
 
 #[tokio::test]
@@ -278,6 +285,7 @@ async fn sites_without_steps_are_not_contacted_at_apply() {
     assert_eq!(result(&report.sites[0], "akismet"), (Outcome::NoOp, None));
     assert!(report.ok());
     assert_eq!(one.ops(), before, "no command at apply");
+    assert_eq!(report.sites[0].wp_user, None, "not probed at apply");
 }
 
 #[tokio::test]

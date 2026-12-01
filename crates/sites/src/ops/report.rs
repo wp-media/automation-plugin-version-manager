@@ -10,6 +10,7 @@ use crate::error::{Code, Error};
 use crate::ops::model::{Disposition, OperationKind, PlanItem, SkipReason};
 use crate::ops::verify::Observed;
 use crate::wp::Slug;
+use crate::wp::probe::ResolvedWpUser;
 
 /// How an item ended (plan §4.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -377,10 +378,15 @@ pub struct SiteReport {
     /// (install, replace, reinstall, uninstall, reset, delete), whatever
     /// its outcome: front ends then remind about OPcache (plan §6.4, D24).
     pub files_changed: bool,
+    /// The WordPress user its changes acted as (`--user=<id>`, plan
+    /// §6.16), as the apply-time probe resolved it; `None` when the site
+    /// was not probed at apply (no steps, a failed probe or preflight) or
+    /// acts without one (`wp_user: false`).
+    pub wp_user: Option<ResolvedWpUser>,
 }
 
 impl SiteReport {
-    /// Site `site`'s report: no error, no item, no file changed (fields
+    /// Site `site`'s report: no error, no item, no file changed, no user (fields
     /// are public: front ends' mappings and tests fill the rest).
     ///
     /// # Arguments
@@ -392,6 +398,7 @@ impl SiteReport {
             error: None,
             items: Vec::new(),
             files_changed: false,
+            wp_user: None,
         }
     }
 
@@ -412,6 +419,7 @@ impl SiteReport {
                 .collect(),
             error: Some(error),
             files_changed: false,
+            wp_user: None,
         }
     }
 
@@ -532,6 +540,7 @@ mod tests {
             error: None,
             items: vec![ItemReport::new(slug("a"), outcome)],
             files_changed: false,
+            wp_user: None,
         };
         let mut report = Report {
             kind: OperationKind::Activate,
@@ -561,6 +570,7 @@ mod tests {
             ("s", &None, 0)
         );
         assert!(!site.files_changed);
+        assert_eq!(site.wp_user, None);
         assert!(site.ok(), "nothing failed");
         let report = Report::new(OperationKind::Reset, vec![site]);
         assert_eq!(report.kind, OperationKind::Reset);
