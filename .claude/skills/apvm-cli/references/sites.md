@@ -1265,8 +1265,11 @@ printed by it ends up there too.
 - **Confirmation** (may-write): `Run `wp cache flush` on 2 sites: shop,
   blog (may write)? [y/N]` on stderr (at most 10 ids, then `and N more`);
   `eval`/`eval-file` say `(runs arbitrary PHP as the site's owner: it may
-  change anything)`. A word that is empty or holds a space or a quote is
-  shown in single quotes (`wp option update blogname 'My Blog'`).
+  change anything)`. A word that is empty or holds whitespace, a quote or
+  a backslash is shown in single quotes (`wp option update blogname 'My
+  Blog'`; `\` doubled, whitespace other than a space as `\u{a0}`).
+  Sites that are one WordPress install get their `warn:` before the
+  question (or the refusal), not again after the run.
   Without a terminal `-y` is required (`confirmation_required`; nothing
   ran). Declined → `Aborted. Nothing changed.` (exit 0; `--json`: the
   aborted document). The classifier is a guard against mistakes, not a

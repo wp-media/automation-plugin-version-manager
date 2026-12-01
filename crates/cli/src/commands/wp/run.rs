@@ -9,6 +9,7 @@
 //!            ─ may-write, -y ──────────────────────────► run
 //!            ─ may-write, terminal: ask; declined ─────► "Aborted. Nothing changed." (exit 0)
 //!            ─ may-write, no terminal ─────────────────► confirmation_required
+//!              (asking, or refusing, warns first of sites that are one install)
 //! Running   ─ SiteManager::run_wp: probe all, same-install check, lock, run, release
 //! Reported  ─ one site:     WP-CLI's stdout/stderr raw, its exit status
 //!           ─ several sites: one block per site (escaped), exit 0 only if all exited 0
@@ -267,12 +268,13 @@ impl WpRunArgs {
         }
         let request = self.request().map_err(|f| scope.fail(f))?;
         let ids: Vec<&str> = resolved.sites.iter().map(|site| site.id.as_str()).collect();
-        if !self
-            .confirmed(&request, &ids, console)
-            .map_err(|f| scope.fail(f))?
-        {
+        let consent = self
+            .confirmed(&request, &ids, &resolved.warnings, console)
+            .map_err(|f| scope.fail(f))?;
+        if consent == Consent::Declined {
             return self.aborted(console);
         }
+        let warnings = end_warnings(&resolved.warnings, consent, self.json);
         let engine = engine(inventory);
         let progress = progress(scope == Scope::One && !self.json);
         let log = start_log(context.log_dir, OPERATION, console);
@@ -287,14 +289,7 @@ impl WpRunArgs {
         };
         let log = log.and_then(|log| finish_log(log, console));
         let report = report.map_err(|error| scope.fail(name_target_flags(error, 0)))?;
-        self.show(
-            &report,
-            &resolved.warnings,
-            scope,
-            log.as_deref(),
-            console,
-            raw,
-        )?;
+        self.show(&report, &warnings, scope, log.as_deref(), console, raw)?;
         outcome(&report, scope, log.as_deref())
     }
 
@@ -317,13 +312,16 @@ impl WpRunArgs {
     /// Whether the command may run: a read-only one always; a may-write
     /// one with `-y`, or when the person at the terminal says yes (the
     /// question names the targets and goes to stderr, so stdout stays the
-    /// command's; nothing is printed when nobody can be asked).
+    /// command's). Before the question (or the refusal without a
+    /// terminal), sites that are one WordPress install are warned about:
+    /// the command runs once per site there, which the answer must weigh.
     ///
     /// # Arguments
     ///
     /// * `request` - The command
     /// * `sites` - The selected sites' ids
-    /// * `console` - Where to ask
+    /// * `warnings` - What to know about the selection of sites
+    /// * `console` - Where to warn and ask
     ///
     /// # Errors
     ///
@@ -333,13 +331,22 @@ impl WpRunArgs {
         &self,
         request: &WpRun,
         sites: &[&str],
+        warnings: &[TargetWarning],
         console: &mut Console<'_>,
-    ) -> Result<bool, Failure> {
+    ) -> Result<Consent, Failure> {
         if !request.classification().needs_confirmation() || self.yes {
-            return Ok(true);
+            return Ok(Consent::NotAsked);
+        }
+        for warning in warnings.iter().filter(|w| output::deferred(w)) {
+            console.warn(&warning.to_string());
         }
         let question = question(request, sites);
-        confirm_change(console, false, &question, || refusal(request))
+        let given = confirm_change(console, false, &question, || refusal(request))?;
+        Ok(if given {
+            Consent::Given
+        } else {
+            Consent::Declined
+        })
     }
 
     /// Report a declined confirmation: nothing ran (exit 0; with `--json`
@@ -398,6 +405,41 @@ impl WpRunArgs {
         }
         Ok(())
     }
+}
+
+/// How the confirmation of a command went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Consent {
+    /// Nobody was asked: a read-only command, or `-y`.
+    NotAsked,
+    /// The person at the terminal said yes (after the same-install
+    /// warnings were shown).
+    Given,
+    /// The person at the terminal said no: nothing runs.
+    Declined,
+}
+
+/// The selection warnings the report shows: all of them, except in text
+/// after a question, which already showed the same-install ones
+/// ([`output::deferred`]), so they are not said twice. `--json` keeps all:
+/// its document is the whole record.
+///
+/// # Arguments
+///
+/// * `warnings` - What to know about the selection of sites
+/// * `consent` - How the confirmation went
+/// * `json` - Whether the report is a `--json` document
+pub fn end_warnings(
+    warnings: &[TargetWarning],
+    consent: Consent,
+    json: bool,
+) -> Vec<TargetWarning> {
+    let shown = consent == Consent::Given && !json;
+    warnings
+        .iter()
+        .filter(|warning| !(shown && output::deferred(warning)))
+        .cloned()
+        .collect()
 }
 
 /// The most site ids a question names before `… and N more`.
