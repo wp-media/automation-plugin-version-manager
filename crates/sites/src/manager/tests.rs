@@ -10,7 +10,7 @@ use crate::ops::apply::tests::{FakeSite, activate, hints, item, named, result};
 use crate::ops::report::Outcome;
 use crate::progress::NullReporter;
 use crate::remote::fake::Reply;
-use crate::wp::probe::tests::{Host, happy};
+use crate::wp::probe::tests::{Host, happy, happy_multisite};
 
 /// Transports to fake sites, by server id.
 struct Fakes(HashMap<String, Arc<FakeSite>>);
@@ -486,4 +486,114 @@ fn plan_and_apply_futures_are_send() {
     let apply = sites.apply(bound, &NullReporter);
     send(&apply);
     let _ = format!("{sites:?}");
+}
+
+/// `n` happy multisite probes in a row.
+///
+/// # Arguments
+///
+/// * `n` - How many
+fn multisite_probes(n: usize) -> Vec<Reply> {
+    (0..n)
+        .flat_map(|_| happy_multisite(&Host::deploy()))
+        .collect()
+}
+
+#[tokio::test]
+async fn multisite_reads_are_made_only_behind_the_open_gate() {
+    let uninstall = || OperationRequest::Uninstall {
+        plugins: named(&["akismet"]),
+    };
+    let fake = || {
+        let fake = Arc::new(FakeSite::new(
+            &[("akismet", "inactive")],
+            multisite_probes(1),
+        ));
+        fake.with(|state| state.subsites = vec![(2, vec!["akismet".into()])]);
+        fake
+    };
+    // Closed (until P10.2): blocked, nothing more read.
+    let closed = fake();
+    let batch = manager(&[("one", &closed)])
+        .plan(uninstall(), PlanOptions::default(), &all(), &NullReporter)
+        .await
+        .unwrap();
+    assert_eq!(closed.ops(), ["list"]);
+    assert_eq!(
+        batch.sites()[0].items[0].disposition,
+        crate::ops::model::Disposition::Blocked(
+            crate::ops::model::BlockReason::MultisiteUnsupported
+        )
+    );
+    // Open: the network is read, site 2 deactivated before the uninstall.
+    let open = fake();
+    let sites = manager(&[("one", &open)]).with_multisite_mutations();
+    let batch = sites
+        .plan(uninstall(), PlanOptions::default(), &all(), &NullReporter)
+        .await
+        .unwrap();
+    assert_eq!(open.ops(), ["list", "subsites"]);
+    // Apply probes again.
+    open.with(|state| state.probes.extend(multisite_probes(1)));
+    let report = sites
+        .apply(batch.bind(Vec::new()).unwrap(), &NullReporter)
+        .await;
+    assert_eq!(result(&report.sites[0], "akismet"), (Outcome::Done, None));
+    assert_eq!(open.status("akismet"), "absent");
+    assert!(open.ops().contains(&"deactivate@2 akismet".to_string()));
+    open.with(|state| assert_eq!(state.subsites, [(2, Vec::<String>::new())]));
+}
+
+#[tokio::test]
+async fn a_network_only_plugin_is_read_and_planned_network_wide() {
+    let two = Arc::new(FakeSite::new(
+        &[("akismet", "inactive")],
+        multisite_probes(1),
+    ));
+    two.with(|state| state.network_only = vec!["akismet".into()]);
+    let batch = manager(&[("two", &two)])
+        .with_multisite_mutations()
+        .plan(
+            activate(&["akismet"]),
+            PlanOptions::default(),
+            &all(),
+            &NullReporter,
+        )
+        .await
+        .unwrap();
+    assert!(batch.is_complete() && batch.failed().is_empty());
+    assert_eq!(two.ops(), ["list", "requires akismet", "headers"]);
+    let step = &batch.sites()[0].steps[0];
+    assert_eq!(
+        step.verify,
+        crate::ops::model::Verify::Active(crate::wp::ActivationScope::Network)
+    );
+}
+
+#[tokio::test]
+async fn a_failed_network_read_fails_its_site() {
+    let two = Arc::new(FakeSite::new(
+        &[("akismet", "inactive")],
+        multisite_probes(1),
+    ));
+    two.with(|state| state.subsite_reads_fail = 1);
+    let batch = manager(&[("two", &two)])
+        .with_multisite_mutations()
+        .plan(
+            OperationRequest::Uninstall {
+                plugins: named(&["akismet"]),
+            },
+            PlanOptions::default(),
+            &all(),
+            &NullReporter,
+        )
+        .await
+        .unwrap();
+    assert!(batch.sites().is_empty());
+    let failed: Vec<(&str, Code)> = batch
+        .failed()
+        .iter()
+        .map(|f| (f.site.as_str(), f.error.code))
+        .collect();
+    assert_eq!(failed, [("two", Code::SshConnectionLost)]);
 }

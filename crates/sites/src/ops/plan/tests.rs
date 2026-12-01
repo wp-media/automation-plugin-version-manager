@@ -14,6 +14,8 @@ use crate::ops::model::SiteVariant;
 use crate::wp::CommandOutput;
 use crate::wp::parse;
 
+mod multisite;
+
 /// BackWPup Pro's marker file (plan §3.1).
 const LICENSE: &str = "inc/Pro/License/License.php";
 
@@ -297,6 +299,15 @@ fn render_action(action: &Action) -> String {
             )
         }
         Action::HealthCheck { slug } => format!("boots {slug}"),
+        Action::DeactivateSubsite {
+            slug,
+            subsite,
+            cause,
+        } => format!(
+            "deactivate {slug} on site {}{}",
+            subsite.id,
+            cause_suffix(cause)
+        ),
     }
 }
 

@@ -7,13 +7,15 @@
 //! later phases add fields and variants.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 
 use crate::error::Code;
 use crate::package::PluginPackage;
 use crate::problem::quoted;
 use crate::wp::probe::SiteProbe;
 use crate::wp::{
-    ActivationScope, DeactivateMode, InstallMode, PluginList, PluginStatus, SiteFacts, Slug,
+    ActivationScope, DeactivateMode, InstallMode, PluginHeaders, PluginList, PluginStatus,
+    SiteFacts, Slug, SubsiteActivations,
 };
 
 /// Which plugins of each site an operation acts on (plan §4.3).
@@ -318,6 +320,13 @@ pub struct SiteInput {
     /// a slug here was read (an empty list requires nothing); a slug
     /// missing here was not read, so the plan asks for it.
     pub requires: BTreeMap<Slug, Vec<Slug>>,
+    /// `PLUGIN_HEADERS`, read when a multisite plan activates an installed
+    /// plugin that may be network-only ([`PendingReads::headers`]).
+    pub headers: Option<PluginHeaders>,
+    /// `SUBSITE_ACTIVATIONS`, read when a multisite plan removes a plugin
+    /// ([`PendingReads::subsites`]): the other sites that activated it on
+    /// their own are deactivated first (plan §6.11).
+    pub subsites: Option<SubsiteActivations>,
 }
 
 impl SiteInput {
@@ -336,6 +345,8 @@ impl SiteInput {
             regular: None,
             variants: BTreeMap::new(),
             requires: BTreeMap::new(),
+            headers: None,
+            subsites: None,
         }
     }
 }
@@ -385,6 +396,16 @@ pub enum Undetermined {
     UnknownStatus(String),
     /// Several plugins match the slug ([`Lookup::Ambiguous`](crate::wp::Lookup::Ambiguous)).
     Ambiguous,
+    /// On a multisite, the `PLUGIN_HEADERS` read does not list the plugin's
+    /// file, so whether it is network-only (activated with `--network`)
+    /// cannot be told.
+    NetworkOnlyUnknown,
+    /// It is active on another site of the network, whose URL apvm cannot
+    /// pass to WP-CLI as `--url` to deactivate it there first.
+    SubsiteUnreachable {
+        /// The site's blog ID.
+        id: NonZeroU64,
+    },
     /// A must-use plugin or drop-in may hide it, and no `REGULAR_PLUGINS`
     /// read resolved it ([`SiteInput::regular`]).
     Shadowed,
@@ -409,6 +430,13 @@ impl std::fmt::Display for Undetermined {
         match self {
             Self::UnknownStatus(status) => write!(f, "unknown status {}", quoted(status)),
             Self::Ambiguous => f.write_str("several plugins match the slug"),
+            Self::NetworkOnlyUnknown => {
+                f.write_str("whether it is network-only cannot be read from its headers")
+            }
+            Self::SubsiteUnreachable { id } => write!(
+                f,
+                "it is active on site {id} of the network, whose URL apvm cannot pass to WP-CLI"
+            ),
             Self::Shadowed => f.write_str("a must-use plugin or drop-in may hide it"),
             Self::Unreadable => {
                 f.write_str("a plugin whose file name is not valid UTF-8 may match the slug")
@@ -755,6 +783,17 @@ pub enum OwnCheck {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Action {
+    /// `wp --url=<subsite> plugin deactivate <slug>`: pass 1 of a removal on
+    /// a multisite, for another site of the network that activated the
+    /// plugin on its own (plan §6.11).
+    DeactivateSubsite {
+        /// The plugin.
+        slug: Slug,
+        /// Where it is active.
+        subsite: SubsiteRef,
+        /// Why ([`Cause::Requested`], or [`Cause::Reinstall`]).
+        cause: Cause,
+    },
     /// `wp plugin deactivate <slug> [--network] [--skip-plugins=…]`.
     Deactivate {
         /// The plugin.
@@ -823,6 +862,7 @@ impl Action {
     pub fn slug(&self) -> &Slug {
         match self {
             Self::Deactivate { slug, .. }
+            | Self::DeactivateSubsite { slug, .. }
             | Self::Own { slug, .. }
             | Self::Uninstall { slug }
             | Self::Reset { slug }
@@ -852,6 +892,7 @@ impl Action {
         matches!(
             self,
             Self::Deactivate { .. }
+                | Self::DeactivateSubsite { .. }
                 | Self::Uninstall { .. }
                 | Self::Reset { .. }
                 | Self::Delete { .. }
@@ -870,6 +911,15 @@ impl Action {
     }
 }
 
+/// Another site of a multisite network, as a step targets it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SubsiteRef {
+    /// Its blog ID.
+    pub id: NonZeroU64,
+    /// Its URL, passed as `--url` (checked by the read that listed it).
+    pub url: String,
+}
+
 /// The state a step must leave, checked by re-reading (plan §6.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -880,6 +930,9 @@ pub enum Verify {
     Absent,
     /// Active in this scope.
     Active(ActivationScope),
+    /// Not among the own activations of this site of the network
+    /// (`SUBSITE_ACTIVATIONS`, plan §6.11).
+    InactiveOnSubsite(NonZeroU64),
     /// Installed with the package's main file and version; active in this
     /// scope (`--force` over an active plugin) or inactive (`None`).
     Installed(Option<ActivationScope>),
@@ -1002,12 +1055,18 @@ pub struct PendingReads {
     /// activation may switch off, or the sibling whose shared data a
     /// removal may take, may be hidden by a must-use plugin or drop-in.
     pub regular: bool,
+    /// `PLUGIN_HEADERS` ([`SiteInput::headers`]): a multisite plan
+    /// activates an installed plugin that may be network-only.
+    pub headers: bool,
+    /// `SUBSITE_ACTIVATIONS` ([`SiteInput::subsites`]): a multisite plan
+    /// removes a plugin other sites of the network may have activated.
+    pub subsites: bool,
 }
 
 impl PendingReads {
     /// Whether nothing is left to read.
     pub fn is_empty(&self) -> bool {
-        self.requires.is_empty() && !self.regular
+        self.requires.is_empty() && !self.regular && !self.headers && !self.subsites
     }
 }
 
