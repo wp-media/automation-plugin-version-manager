@@ -964,3 +964,38 @@ fn a_package_record_quotes_its_path_and_lists_every_field() {
         package_record(&odd)
     );
 }
+
+#[test]
+fn log_quoted_writes_a_quote_as_a_shell_reads_it() {
+    assert_eq!(log_quoted("a b"), "'a b'");
+    assert_eq!(log_quoted("it's"), "'it'\\''s'");
+    assert_eq!(log_quoted("x\ny"), "'x\\u{a}y'");
+    assert_eq!(log_quoted(""), "''");
+}
+
+#[test]
+fn a_package_record_escapes_a_quote_in_its_path() {
+    // Unescaped, `'` would close the quotes early: the path would end at
+    // `a` and ` slug evil.zip` would read as a field.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let zip = package(
+        dir.path(),
+        "a' slug evil.zip",
+        ("plain", " * Version: 1.0\n"),
+        &[],
+        &marked_hints(),
+    );
+    let quoted = dir
+        .path()
+        .join("a'\\'' slug evil.zip")
+        .display()
+        .to_string();
+    assert_eq!(
+        package_record(&zip),
+        format!(
+            "'{quoted}' slug plain variant — version 1.0 size {} sha256 {}",
+            zip.size(),
+            zip.sha256()
+        )
+    );
+}

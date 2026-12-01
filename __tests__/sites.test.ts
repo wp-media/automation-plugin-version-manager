@@ -21,6 +21,16 @@ import {
 // SiteManager — the read path from Node, hermetically (plan §12; the lab:
 // ./sites-lab.ts).
 
+/**
+ * How long the throwing-onEvent child may run: it makes three remote calls
+ * (probe, list, status) over fake-ssh, seconds each on a loaded machine, so
+ * runStrictNode's 20 s default is too tight.
+ */
+const ON_EVENT_CHILD_TIMEOUT_MS = 60_000;
+
+/** The throwing-onEvent test's timeout: above its child's, which blocks the test while it runs. */
+const ON_EVENT_TEST_TIMEOUT_MS = 70_000;
+
 /** `plugin list` of a site with BackWPup free and pro, Akismet, a must-use plugin and a drop-in. */
 const PLUGINS = JSON.stringify([
   { name: 'akismet', status: 'inactive', version: '5.7.2', file: 'akismet/akismet.php', title: 'Akismet' },
@@ -391,7 +401,8 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
 
   it('a throwing or rejecting onEvent neither breaks the run nor leaves an exception pending', () => {
     // Strict Node-API exception policy: an exception left pending crashes the child.
-    const child = runStrictNode(`
+    const child = runStrictNode(
+      `
       const { SiteManager } = require(ADDON);
       const { inventory, control } = ${JSON.stringify({ inventory, control })};
       const escaped = [];
@@ -408,7 +419,10 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
         await new Promise((resolve) => setTimeout(resolve, 100));
         console.log(JSON.stringify({ probe: probe.ok, list: list.ok, status: status.verdict, called: calls > 3, escaped }));
       })().catch((e) => { console.error(e); process.exitCode = 2; });
-    `);
+    `,
+      undefined,
+      ON_EVENT_CHILD_TIMEOUT_MS,
+    );
     expect(exitOf(child)).toStrictEqual(CLEAN_EXIT);
     expect(JSON.parse(String(child.stdout))).toStrictEqual({
       probe: true,
@@ -417,7 +431,7 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
       called: true,
       escaped: [],
     });
-  });
+  }, ON_EVENT_TEST_TIMEOUT_MS);
 
   describe('a stalled probe’s ssh', () => {
     let stallInventory = '';

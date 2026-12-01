@@ -51,8 +51,8 @@ pub struct JsNote {
     pub kind: String,
     /// In words (site text escaped).
     pub message: String,
-    /// The local file it is about (an install's package warnings: the zip,
-    /// absolute); absent otherwise.
+    /// The local file it is about (an install's package warnings: the zip's
+    /// absolute path as resolved at the call); absent otherwise.
     pub file: Option<String>,
 }
 

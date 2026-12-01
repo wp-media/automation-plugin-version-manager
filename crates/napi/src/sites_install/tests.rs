@@ -4,6 +4,7 @@
 use std::io::Write;
 use std::path::Path;
 
+use apvm_sites::PluginHints;
 use apvm_sites::ops::model::OperationKind;
 
 use super::*;
@@ -203,26 +204,6 @@ fn the_operation_installs_every_package_in_order_with_the_calls_options() {
 }
 
 #[test]
-fn inspection_stops_at_the_first_refused_zip_with_package_invalid() {
-    let dir = tempfile::tempdir().unwrap();
-    let good = zip_file(dir.path(), "good.zip", "good", &[]);
-    let broken = dir.path().join("broken.zip");
-    std::fs::write(&broken, "not a zip").unwrap();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
-    let inspected = runtime
-        .block_on(inspect_all(std::slice::from_ref(&good), &hints()))
-        .unwrap();
-    assert_eq!(inspected[0].slug(), "good");
-    let error = runtime
-        .block_on(inspect_all(&[good, broken], &hints()))
-        .unwrap_err();
-    assert_eq!(error.code(), apvm_sites::Code::PackageInvalid);
-    assert!(error.to_string().contains("broken.zip"), "{error}");
-}
-
-#[test]
 fn a_package_lists_its_identity_and_variant() {
     let dir = tempfile::tempdir().unwrap();
     let license = "<?php $u = 'https://backwpup.de/';\n";
@@ -288,20 +269,29 @@ fn run_inputs_carry_each_package_its_warnings_with_the_file_and_a_log_line() {
 }
 
 #[test]
-fn install_accepts_only_its_own_options() {
-    let expected = [
-        "zips",
-        "ifInstalled",
-        "activate",
-        "network",
-        "keepSiblings",
-        "healthCheck",
-        "allowFileMods",
-        "dryRun",
-        "lockWaitSecs",
-    ];
-    // No other method's option (`noLoad`, `fix`, …).
-    assert_eq!(KEYS, expected);
+fn install_refuses_another_methods_option_and_an_unknown_key() {
+    use crate::sites_input::check_fields;
+    let keys = |given: &[&str]| given.iter().map(ToString::to_string).collect::<Vec<_>>();
+    let all = keys(KEYS);
+    assert_eq!(check_fields(&all, KEYS, INSTALL, "options."), Ok(()));
+    // `Fields::read` checks the keys `read_install` is given against
+    // `KEYS` (the JS side: sites-install.test.ts's refusals): another
+    // method's option and a typo are refused by name, the good ones
+    // before them notwithstanding.
+    let expected = |key: &str| {
+        format!(
+            "install(): unknown field `options.{key}` (expected zips, ifInstalled, activate, \
+             network, keepSiblings, healthCheck, allowFileMods, dryRun, lockWaitSecs)"
+        )
+    };
+    for other in ["noLoad", "fix", "keepData", "zip", "if_installed"] {
+        let given = keys(&["zips", "activate", other]);
+        assert_eq!(
+            check_fields(&given, KEYS, INSTALL, "options."),
+            Err(expected(other)),
+            "{other}"
+        );
+    }
 }
 
 #[test]

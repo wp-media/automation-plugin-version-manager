@@ -66,6 +66,7 @@ use apvm_sites::ops::plan::{BatchPlan, Unbound, plan};
 use apvm_sites::ops::record::PlanRecord;
 use apvm_sites::ops::report::Report;
 use apvm_sites::ops::runner::{MAX_JOBS, jobs};
+use apvm_sites::ops::staging;
 use apvm_sites::ops::status::{
     Check, Expectations, ExpectedState, Query, StatusReport, Verdict, check_query,
 };
@@ -90,7 +91,7 @@ use crate::error::{
 use crate::sites_input::{
     Fields, check_function, js_number, present, string_argument, whole_number,
 };
-use crate::sites_install::{INSTALL, RunInputs, inspect_all, read_install};
+use crate::sites_install::{INSTALL, RunInputs, read_install};
 use crate::sites_inventory::SiteInventory;
 use crate::sites_lifecycle::{Operation, Verb, read_operation};
 use crate::sites_lifecycle_report::{JsPlanReport, JsReport};
@@ -437,7 +438,7 @@ impl SiteManager {
         spawn(
             env,
             input.map(|(targets, call, on_event)| async move {
-                let packages = inspect_all(&call.zips, &context.hints)
+                let packages = staging::inspect_all(&call.zips, &context.hints)
                     .await
                     .map_err(sites)?;
                 let inputs = RunInputs::of(&packages);
