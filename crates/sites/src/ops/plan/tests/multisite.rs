@@ -179,17 +179,47 @@ fn a_plugin_the_headers_read_does_not_list_is_undetermined() {
 }
 
 #[test]
-fn restoring_activations_keep_the_scope_they_had() {
+fn restoring_a_network_only_plugin_widens_its_scope_only_with_a_warning() {
     // A network-only plugin active on the site only (activated before its
-    // header changed) is reactivated as it was.
+    // header changed): WP-CLI would network-activate it whatever the
+    // flag, so the restore says `--network` and the plan warns.
     let mut input = multi(&[("x/x.php", "active")]);
     input.headers = Some(headers(&[("x/x.php", true)]));
     input.subsites = Some(network(1, &[(1, Some("http://n.test/"), &["x/x.php"])]));
     let plan = open(reset_req(named(&["x"]), true), input);
     assert_eq!(
         steps(&plan),
-        ["deactivate x", "reset x", "activate x (restore)", "boots x"]
+        [
+            "deactivate x",
+            "reset x",
+            "activate x --network (restore)",
+            "boots x"
+        ]
     );
+    assert_eq!(verifies(&plan)[2], Verify::Active(ActivationScope::Network));
+    assert_eq!(
+        plan.warnings,
+        [PlanWarning::NetworkOnlyRestore { slug: slug("x") }]
+    );
+    // A plain plugin's restore keeps its site scope, unwarned.
+    let mut input = multi(&[("x/x.php", "active")]);
+    input.headers = Some(headers(&[("x/x.php", false)]));
+    input.subsites = Some(network(1, &[(1, Some("http://n.test/"), &["x/x.php"])]));
+    let plan = open(reset_req(named(&["x"]), true), input);
+    assert_eq!(steps(&plan)[2], "activate x (restore)");
+    assert!(plan.warnings.is_empty());
+    // A network-active one is restored network-wide, as it was: no warning.
+    let mut input = multi(&[("x/x.php", "active-network")]);
+    input.headers = Some(headers(&[("x/x.php", true)]));
+    input.subsites = Some(network(1, &[(1, Some("http://n.test/"), &[])]));
+    let plan = open(reset_req(named(&["x"]), true), input);
+    assert_eq!(steps(&plan)[2], "activate x --network (restore)");
+    assert!(plan.warnings.is_empty());
+    // A restore waits for the headers read like any activation.
+    let mut input = multi(&[("x/x.php", "active")]);
+    input.subsites = Some(network(1, &[(1, Some("http://n.test/"), &["x/x.php"])]));
+    let plan = open(reset_req(named(&["x"]), true), input);
+    assert_eq!(multisite_reads(&plan), (true, false));
     // `reset --activate` of an inactive network-only plugin activates it
     // on request: network-wide.
     let mut input = multi(&[("x/x.php", "inactive")]);
@@ -378,6 +408,13 @@ fn a_reinstall_deactivates_the_other_sites_before_its_uninstall() {
             "own-full x"
         ]
     );
+    // The plan says those activations are not restored.
+    assert_eq!(
+        item(&plan, "x").notes,
+        [PlanNote::SubsiteActivationsNotRestored {
+            sites: vec![id(2), id(3)]
+        }]
+    );
     // `replace` keeps the files' activations: nothing to deactivate.
     let zip = PackageSource::zip(zips.package("x", "", &[]));
     let mut input = multi(&[("x/x.php", "inactive")]);
@@ -385,6 +422,121 @@ fn a_reinstall_deactivates_the_other_sites_before_its_uninstall() {
     let plan = open(install_req(vec![zip], IfInstalled::Replace, None), input);
     assert!(!steps(&plan).iter().any(|s| s.contains("on site")));
     assert!(plan.pending_reads.is_empty());
+}
+
+#[test]
+fn a_removal_notes_no_restore_and_a_reinstall_without_subsites_notes_nothing() {
+    let mut input = multi(&[("x/x.php", "inactive")]);
+    input.subsites = Some(x_on_2_and_3());
+    let plan = open(uninstall_req(named(&["x"])), input);
+    assert!(item(&plan, "x").notes.is_empty());
+    let zips = Zips::new();
+    let zip = PackageSource::zip(zips.package("x", "", &[]));
+    let mut input = multi(&[("x/x.php", "inactive")]);
+    input.subsites = Some(network(1, &[(1, Some("http://n.test/"), &[])]));
+    let plan = open(install_req(vec![zip], IfInstalled::Reinstall, None), input);
+    assert!(item(&plan, "x").notes.is_empty());
+}
+
+#[test]
+fn a_network_active_plugin_the_current_site_also_activated_is_deactivated_there_too() {
+    // WordPress shows it `active` after the network deactivation (its own
+    // `active_plugins` still names it): the network step expects that, and
+    // a site deactivation follows before the other sites and the removal.
+    let own_too = |current: &[&'static str]| {
+        let mut input = multi(&[("x/x.php", "active-network")]);
+        input.subsites = Some(network(
+            1,
+            &[
+                (1, Some("http://n.test/"), current),
+                (2, Some("http://n.test/two/"), &["x/x.php"]),
+            ],
+        ));
+        input
+    };
+    let plan = open(uninstall_req(named(&["x"])), own_too(&["x/x.php"]));
+    assert_eq!(
+        steps(&plan),
+        [
+            "deactivate x --network",
+            "deactivate x",
+            "deactivate x on site 2",
+            "own-owner x",
+            "uninstall x"
+        ]
+    );
+    assert_eq!(
+        verifies(&plan)[..3],
+        [
+            Verify::Active(ActivationScope::Site),
+            Verify::Inactive,
+            Verify::InactiveOnSubsite(id(2))
+        ]
+    );
+    // Not in its own list: the network step leaves it inactive.
+    let plan = open(uninstall_req(named(&["x"])), own_too(&[]));
+    assert_eq!(
+        steps(&plan)[..2],
+        ["deactivate x --network", "deactivate x on site 2"]
+    );
+    assert_eq!(verifies(&plan)[0], Verify::Inactive);
+    // A reinstall notes the current site with the others.
+    let zips = Zips::new();
+    let zip = PackageSource::zip(zips.package("x", "", &[]));
+    let plan = open(
+        install_req(vec![zip], IfInstalled::Reinstall, None),
+        own_too(&["x/x.php"]),
+    );
+    assert_eq!(
+        steps(&plan)[..3],
+        [
+            "deactivate x --network (reinstall)",
+            "deactivate x (reinstall)",
+            "deactivate x on site 2 (reinstall)"
+        ]
+    );
+    assert_eq!(
+        item(&plan, "x").notes,
+        [PlanNote::SubsiteActivationsNotRestored {
+            sites: vec![id(1), id(2)]
+        }]
+    );
+}
+
+#[test]
+fn a_reinstalled_build_that_is_network_only_restores_network_wide_with_a_warning() {
+    let zips = Zips::new();
+    let request = install_req(vec![build("wp-rocket")], IfInstalled::Reinstall, None);
+    let mut input = multi(&[("wp-rocket/wp-rocket.php", "active")]);
+    input.subsites = Some(network(
+        1,
+        &[(1, Some("http://n.test/"), &["wp-rocket/wp-rocket.php"])],
+    ));
+    input.requires.insert(slug("wp-rocket"), Vec::new());
+    let unbound = plan_gated(request, PlanOptions::default(), &hints(), &[input], true).unwrap();
+    let restore = |plan: &SitePlan| {
+        steps(plan)
+            .into_iter()
+            .find(|s| s.starts_with("activate"))
+            .unwrap()
+    };
+    assert_eq!(restore(&unbound.sites()[0]), "activate wp-rocket (restore)");
+    assert!(
+        unbound.is_complete(),
+        "{:?}",
+        unbound.sites()[0].pending_reads
+    );
+    assert!(unbound.sites()[0].warnings.is_empty());
+    let package = zips.package("wp-rocket", " * Network: true\n", &[]);
+    let bound = unbound.bind(vec![package]).unwrap();
+    let site = &bound.sites()[0];
+    assert_eq!(restore(site), "activate wp-rocket --network (restore)");
+    assert_eq!(
+        site.warnings,
+        [PlanWarning::NetworkOnlyRestore {
+            slug: slug("wp-rocket")
+        }]
+    );
 }
 
 #[test]

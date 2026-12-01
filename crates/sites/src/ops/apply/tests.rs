@@ -175,6 +175,16 @@ pub(crate) enum Fault {
         /// Its new status (`absent` removes it).
         status: &'static str,
     },
+    /// `wp plugin <verb> <slug>` runs, then subsite `id`'s URL routes to
+    /// the main site (its path changed meanwhile).
+    Misroute {
+        /// The verb.
+        verb: &'static str,
+        /// The plugin.
+        slug: &'static str,
+        /// The subsite.
+        id: u64,
+    },
 }
 
 /// The mutable state of a [`FakeSite`].
@@ -223,7 +233,15 @@ pub(crate) struct FakeState {
     /// How many of the next `SUBSITE_ACTIVATIONS` reads lose their
     /// connection (`reads_fail` counts them too).
     pub(crate) subsite_reads_fail: usize,
+    /// Subsites whose URL WordPress routes to the main site (1).
+    pub(crate) misrouted: Vec<u64>,
+    /// The slugs the main site (1) activated on its own as well: a
+    /// network deactivation leaves them `active` there.
+    pub(crate) main_own: Vec<String>,
 }
+
+/// Text only the `SUBSITE_ACTIVATIONS` script has.
+pub(crate) const SUBSITES_MARKER: &str = "$wpdb->blogs";
 
 /// A [`FakeSite`]'s site lock: who holds it, and its faults.
 #[derive(Default)]
@@ -330,14 +348,21 @@ impl FakeSite {
             let count = script.matches(r#"%s\n' "$?""#).count();
             return Reply::Steps(vec![FakeStep::ok(""); count]);
         }
-        if script.contains("get_sites(") {
-            state.ops.push("subsites".into());
+        if script.contains(SUBSITES_MARKER) {
+            // Read on a subsite's URL: WordPress loads that site, or the
+            // main site for a URL it cannot route (`misrouted`).
+            let at = subsite_of(script);
+            state.ops.push(match at {
+                Some(id) => format!("subsites@{id}"),
+                None => "subsites".into(),
+            });
             if state.subsite_reads_fail > 0 || state.reads_fail > 0 {
                 state.subsite_reads_fail = state.subsite_reads_fail.saturating_sub(1);
                 state.reads_fail = state.reads_fail.saturating_sub(1);
                 return Reply::status(255, "", LOST);
             }
-            return Reply::ok(subsites_json(&state.subsites));
+            let current = at.filter(|id| !state.misrouted.contains(id)).unwrap_or(1);
+            return Reply::ok(subsites_json(current, &state.subsites, &state.main_own));
         }
         if script.contains("is_network_only_plugin(") {
             state.ops.push("headers".into());
@@ -502,6 +527,16 @@ fn word_after(script: &str, prefix: &str) -> Option<String> {
     Some(script[start..start + end].to_string())
 }
 
+/// The subsite a script runs on (`--url='http://single.test/s<id>/'`).
+///
+/// # Arguments
+///
+/// * `script` - The script
+fn subsite_of(script: &str) -> Option<u64> {
+    word_after(script, "--url='http://single.test/s")
+        .and_then(|rest| rest.strip_suffix('/').and_then(|id| id.parse().ok()))
+}
+
 /// Run `wp plugin <verb> <slug>` on `state`, with its fault if any.
 ///
 /// # Arguments
@@ -531,6 +566,9 @@ fn mutate(state: &mut FakeState, verb: &str, slug: &str, script: &str) -> Reply 
             verb: v, slug: s, ..
         }
         | Fault::Also {
+            verb: v, slug: s, ..
+        }
+        | Fault::Misroute {
             verb: v, slug: s, ..
         } => *v == op && *s == slug,
     });
@@ -579,6 +617,11 @@ fn mutate(state: &mut FakeState, verb: &str, slug: &str, script: &str) -> Reply 
             set(state, other, status);
             Reply::ok("Success.\n")
         }
+        Some(Fault::Misroute { id, .. }) => {
+            change(state, op, slug, network);
+            state.misrouted.push(id);
+            Reply::ok("Success.\n")
+        }
     }
 }
 
@@ -598,12 +641,18 @@ fn change(state: &mut FakeState, op: &str, slug: &str, network: bool) {
         }
         return;
     }
+    let own = state.main_own.iter().any(|s| s == slug);
     let status = match op {
         "activate" if network => "active-network",
         "activate" => "active",
+        // The main site's own activation outlives the network's.
+        "deactivate" if network && own => "active",
         "deactivate" | "reset" => "inactive",
         _ => "absent",
     };
+    if op == "deactivate" && !network {
+        state.main_own.retain(|s| s != slug);
+    }
     set(state, slug, status);
 }
 
@@ -631,13 +680,16 @@ fn set(state: &mut FakeState, slug: &str, status: &str) {
     }
 }
 
-/// `SUBSITE_ACTIVATIONS`' JSON: the current site 1 (no activation of its
-/// own) and `subsites` (`(id, slugs)`, at `http://single.test/s<id>/`).
+/// `SUBSITE_ACTIVATIONS`' JSON, read on site `current`: the main site 1
+/// (its own activations `main`) and `subsites` (`(id, slugs)`, at
+/// `http://single.test/s<id>/`).
 ///
 /// # Arguments
 ///
+/// * `current` - The site the read loaded
 /// * `subsites` - The other sites
-fn subsites_json(subsites: &[(u64, Vec<String>)]) -> String {
+/// * `main` - The slugs the main site activated on its own
+fn subsites_json(current: u64, subsites: &[(u64, Vec<String>)], main: &[String]) -> String {
     let hex = |slug: &String| {
         let file = format!("{slug}/{slug}.php");
         format!(
@@ -645,7 +697,11 @@ fn subsites_json(subsites: &[(u64, Vec<String>)]) -> String {
             file.bytes().map(|b| format!("{b:02x}")).collect::<String>()
         )
     };
-    let mut sites = vec![r#"{"id":1,"url":"http:\/\/single.test\/","active_hex":[]}"#.to_string()];
+    let main: Vec<String> = main.iter().map(hex).collect();
+    let mut sites = vec![format!(
+        r#"{{"id":1,"url":"http:\/\/single.test\/","active_hex":[{}]}}"#,
+        main.join(",")
+    )];
     sites.extend(subsites.iter().map(|(id, slugs)| {
         let files: Vec<String> = slugs.iter().map(hex).collect();
         format!(
@@ -653,7 +709,7 @@ fn subsites_json(subsites: &[(u64, Vec<String>)]) -> String {
             files.join(",")
         )
     }));
-    format!(r#"{{"current":1,"sites":[{}]}}"#, sites.join(","))
+    format!(r#"{{"current":{current},"sites":[{}]}}"#, sites.join(","))
 }
 
 /// `PLUGIN_HEADERS`' JSON: every plugin of `plugins` but must-use ones

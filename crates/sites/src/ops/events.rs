@@ -224,11 +224,15 @@ impl<'r> SiteCommands<'r> {
         parse::plugin_headers(&run.output()).map(|parsed| parsed.value)
     }
 
-    /// `SUBSITE_ACTIVATIONS` ([`WpCommand::subsite_activations`]), parsed.
+    /// `SUBSITE_ACTIVATIONS` ([`WpCommand::subsite_activations`]), parsed:
+    /// on the site's own URL, or on another site of the network
+    /// ([`Session::run_at`]; its [`SubsiteActivations::current`] says
+    /// which site that URL loaded).
     ///
     /// # Arguments
     ///
     /// * `session` - The site's session
+    /// * `url` - Another site's URL to run it on, if any
     ///
     /// # Errors
     ///
@@ -236,10 +240,18 @@ impl<'r> SiteCommands<'r> {
     pub(crate) async fn subsite_activations(
         &self,
         session: &Session<'_>,
+        url: Option<&str>,
     ) -> Result<SubsiteActivations> {
         let command = WpCommand::subsite_activations();
-        let run = self.reported(SUBSITE_ACTIVATIONS, session.run(&command).await)?;
-        self.ran(SUBSITE_ACTIVATIONS, &run);
+        let (label, run) = match url {
+            Some(url) => (
+                format!("wp --url={url} eval SUBSITE_ACTIVATIONS"),
+                session.run_at(&command, url).await,
+            ),
+            None => (SUBSITE_ACTIVATIONS.to_string(), session.run(&command).await),
+        };
+        let run = self.reported(&label, run)?;
+        self.ran(&label, &run);
         parse::subsite_activations(&run.output()).map(|parsed| parsed.value)
     }
 

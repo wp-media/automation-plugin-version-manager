@@ -285,9 +285,10 @@ jobs:
           cargo test -p apvm-sites --locked --test lock_e2e
       # Multisite facts (plan P10.1) on `multi`: the network-only header and
       # each site's own activations as the snippets read them, a deactivation
-      # on a subsite through `--url`, a site administrator refused as the
-      # WordPress user (not a super admin), mutations still blocked. Tests
-      # reset `multi` with `harness.sh reset`.
+      # on a subsite through `--url`, the URL WordPress routes (not `home`),
+      # a network deactivation leaving the site's own activation, a site
+      # administrator refused as the WordPress user (not a super admin),
+      # mutations still blocked. Tests reset `multi` with `harness.sh reset`.
       - name: Multisite E2E
         run: |
           harness_env=$(tests/e2e/sites/harness.sh env)

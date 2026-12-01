@@ -31,9 +31,12 @@
 //!    session refused ([`not_sent`]) ran nothing: its item stops.
 //!
 //! A deactivation on another site of a multisite network (plan §6.11)
-//! also needs that site to show the plugin active in a fresh
-//! `SUBSITE_ACTIVATIONS` read (else `state_drifted`); it runs with
-//! `--url=<subsite>` and is verified by reading the snippet again.
+//! also needs a fresh `SUBSITE_ACTIVATIONS` read run with that site's
+//! `--url` to have loaded that very site (else `undetermined`: the URL
+//! routes elsewhere) and to show the plugin active there (else
+//! `state_drifted`); the lock is kept after that read, then the command
+//! runs with `--url=<subsite>`, the lock is kept again, and the same read
+//! verifies it.
 //!
 //! An item that stops is `blocked` when none of its steps ran, else
 //! `failed` ([`stop_outcome`]); [`ItemReport::steps_done`] lists what
@@ -42,9 +45,8 @@
 //! Mutations are never retried (plan §9 rule 5); only reads are.
 //! Decisions ([`decide`], [`boot_verdict`], [`guard_block`],
 //! [`stop_outcome`], [`in_flight_command`], [`halted`], [`lock_lost`],
-//! [`not_sent`]) are
-//! pure; the
-//! [`Executor`] is the I/O around them.
+//! [`not_sent`], [`routed`]) are pure; the [`Executor`] is the I/O
+//! around them.
 //!
 //! **No rollback after a switch** (plan §6.9): a sibling switched off for
 //! an activation that then fails stays off; the item's report names it
@@ -67,6 +69,7 @@
 //! time; the executor blocks them again before anything runs
 //! ([`Unavailable`]).
 
+use std::num::NonZeroU64;
 use std::sync::{Mutex, PoisonError};
 
 use crate::error::{Code, Error};
@@ -674,6 +677,49 @@ pub(crate) fn stop_outcome(started: bool) -> Outcome {
     }
 }
 
+/// Why a step stopped before its command was sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Halt {
+    /// Its item stops with this code and message ([`stop_outcome`]).
+    Stop(Code, String),
+    /// The site lock is no longer this run's ([`lock_lost`]).
+    LockLost(String),
+}
+
+/// A `SUBSITE_ACTIVATIONS` read made with a subsite's `--url`: the site
+/// WordPress loaded for that URL, and what the read shows for the step's
+/// subsite.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Routed {
+    /// `get_current_blog_id()` under that `--url`.
+    pub(crate) current: NonZeroU64,
+    /// The plugin on the step's subsite.
+    pub(crate) observed: Observed,
+}
+
+/// What a read made with `subsite`'s `--url` shows, when that URL loaded
+/// `subsite` itself. WordPress routes a URL by its domain and path, and
+/// one that matches no site (an unknown subdirectory) loads the main site
+/// instead, so a command sent with it would act there.
+///
+/// # Arguments
+///
+/// * `subsite` - The step's subsite
+/// * `read` - The read
+///
+/// # Errors
+///
+/// Why the URL cannot target the subsite: it loaded another site.
+pub(crate) fn routed(subsite: &SubsiteRef, read: Routed) -> std::result::Result<Observed, String> {
+    if read.current == subsite.id {
+        return Ok(read.observed);
+    }
+    Err(format!(
+        "--url={} loads site {}, not site {}: WordPress routes that URL to another site",
+        subsite.url, read.current, subsite.id
+    ))
+}
+
 /// An item while its site's plan runs.
 #[derive(Debug, Default)]
 struct ItemRun {
@@ -1101,7 +1147,10 @@ impl<'a, 't> Executor<'a, 't> {
                     .await
                 {
                     Ok(done) => (done, true),
-                    Err((code, message)) => stop(code, message),
+                    Err(Halt::Stop(code, message)) => stop(code, message),
+                    Err(Halt::LockLost(reason)) => {
+                        (Verdict::Ended(Box::new(lock_lost(&reason, started))), false)
+                    }
                 }
             }
             action => match self
@@ -1196,9 +1245,13 @@ impl<'a, 't> Executor<'a, 't> {
     }
 
     /// Deactivate the plugin on another site of the network and verify it
-    /// there (plan §6.11): that site must show it active first (else
-    /// `state_drifted`), and not active after, both read with
-    /// `SUBSITE_ACTIVATIONS`; the command's outcome follows [`decide`].
+    /// there (plan §6.11). Before the command, a `SUBSITE_ACTIVATIONS` read
+    /// run with the subsite's `--url` must have loaded that very site
+    /// (WordPress routes an unknown path to the main site: else
+    /// `undetermined`, [`routed`]) and show the plugin active there (else
+    /// `state_drifted`); the lock is kept after that read and after the
+    /// command (as in [`Self::mutate`]); the command's outcome follows
+    /// [`decide`] on the same read made again.
     ///
     /// # Arguments
     ///
@@ -1210,26 +1263,29 @@ impl<'a, 't> Executor<'a, 't> {
     ///
     /// # Errors
     ///
-    /// The code and message when nothing was sent: the plugin cannot be
-    /// named, the precondition read failed or does not hold, or the
-    /// session refused the command.
+    /// Why nothing was sent: the plugin cannot be named, the precondition
+    /// read failed, was routed elsewhere or does not hold, the lock was
+    /// lost, or the session refused the command.
     async fn deactivate_subsite(
         &self,
         index: usize,
         step: &Step,
         subsite: &SubsiteRef,
         snapshot: &mut Option<Snapshot>,
-    ) -> std::result::Result<Verdict, (Code, String)> {
+    ) -> std::result::Result<Verdict, Halt> {
         let slug = step.action.slug();
         let op = TargetOp::Deactivate(ActivationScope::Site, DeactivateMode::Load);
         let (Some(before), Some(expect)) = (
             subsite_before(&step.action),
             expect_after(step.verify, None),
         ) else {
-            return Err((Code::InvalidInput, "this step cannot be run".into()));
+            return Err(Halt::Stop(
+                Code::InvalidInput,
+                "this step cannot be run".into(),
+            ));
         };
         let unnamed = || {
-            (
+            Halt::Stop(
                 Code::Undetermined,
                 format!("'{slug}' cannot be named in a command"),
             )
@@ -1242,13 +1298,21 @@ impl<'a, 't> Executor<'a, 't> {
             let file = row.file().to_string();
             let seen = self.subsite_state(subsite, &file).await.map_err(|error| {
                 let message = format!("the site could not be read: {}", error.message);
-                (error.code, message)
+                Halt::Stop(error.code, message)
+            })?;
+            let seen = routed(subsite, seen).map_err(|message| {
+                Halt::Stop(Code::Undetermined, format!("{message}; nothing was sent"))
             })?;
             if !before.holds(&seen) {
-                return Err((
+                return Err(Halt::Stop(
                     Code::StateDrifted,
                     format!("the site changed since the plan: it shows {seen}, not {before}"),
                 ));
+            }
+            // The read may have taken a while: keep the lock right before
+            // the command.
+            if let Some(reason) = self.beat().await {
+                return Err(Halt::LockLost(reason));
             }
             let session = self.session;
             let run = self
@@ -1257,15 +1321,22 @@ impl<'a, 't> Executor<'a, 't> {
                 .await;
             (file, run)
         };
-        let sent = self.sent(subsite_label(op, slug, &subsite.url), result)?;
+        let sent = self
+            .sent(subsite_label(op, slug, &subsite.url), result)
+            .map_err(|(code, message)| Halt::Stop(code, message))?;
         *snapshot = None;
-        let reread = self.subsite_state(subsite, &file).await;
+        // Keep the lock after the command; a loss stops the later steps,
+        // but this one is still verified (the command ran).
+        self.beat().await;
+        let reread = self.subsite_state(subsite, &file).await.and_then(|seen| {
+            routed(subsite, seen).map_err(|message| SiteError::new(Code::Undetermined, message))
+        });
         Ok(decide(index, sent, reread, &before, &expect))
     }
 
     /// What `subsite` shows for the plugin whose main file is `file`: a
-    /// fresh `SUBSITE_ACTIVATIONS` read, tried again as
-    /// [`Self::retries`] says.
+    /// fresh `SUBSITE_ACTIVATIONS` read run with the subsite's `--url`,
+    /// tried again as [`Self::retries`] says, and the site it loaded.
     ///
     /// # Arguments
     ///
@@ -1275,13 +1346,17 @@ impl<'a, 't> Executor<'a, 't> {
         &self,
         subsite: &SubsiteRef,
         file: &str,
-    ) -> std::result::Result<Observed, SiteError> {
+    ) -> std::result::Result<Routed, SiteError> {
         self.commands
             .retrying(self.retries, || {
-                self.commands.subsite_activations(self.session)
+                self.commands
+                    .subsite_activations(self.session, Some(&subsite.url))
             })
             .await
-            .map(|network| Observed::on_subsite(&network, subsite.id, file))
+            .map(|network| Routed {
+                current: network.current(),
+                observed: Observed::on_subsite(&network, subsite.id, file),
+            })
             .map_err(|error| SiteError::from(&error))
     }
 

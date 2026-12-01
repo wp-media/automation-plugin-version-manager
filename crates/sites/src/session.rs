@@ -151,6 +151,41 @@ impl<'t> Session<'t> {
     /// a WordPress user (nothing ran); or [`Error::InvalidInput`] if the
     /// command cannot be built (never for this crate's commands).
     pub async fn run(&self, command: &WpCommand) -> Result<CommandRun> {
+        Self::untargeted(command)?;
+        self.execute(command, None).await
+    }
+
+    /// Run `command` on another site of this multisite network, as
+    /// [`Session::run`] does: WP-CLI gets `--url=<url>` instead of the
+    /// site's own URL (plan §6.11), so WordPress loads the site that URL
+    /// routes to (check it: an unknown subdirectory path loads the main
+    /// site).
+    ///
+    /// # Arguments
+    ///
+    /// * `command` - The WP-CLI command (one that names no plugin)
+    /// * `url` - The other site's URL (plan §7's rule)
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidInput`] when `url` breaks the rule (nothing ran);
+    /// otherwise [`Session::run`]'s errors.
+    pub async fn run_at(&self, command: &WpCommand, url: &str) -> Result<CommandRun> {
+        Self::untargeted(command)?;
+        self.execute(command, Some(url)).await
+    }
+
+    /// Refuse a command that names a plugin outside
+    /// [`Session::run_on`]: its target must be one this session resolved.
+    ///
+    /// # Arguments
+    ///
+    /// * `command` - The WP-CLI command
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidInput`] for a command that names a plugin.
+    fn untargeted(command: &WpCommand) -> Result<()> {
         if command.kind().targets_plugin() {
             return Err(Error::InvalidInput {
                 subject: "session command".into(),
@@ -164,7 +199,7 @@ impl<'t> Session<'t> {
                 )],
             });
         }
-        self.execute(command, None).await
+        Ok(())
     }
 
     /// Run `op` on `target`, a plugin resolved in one of this session's
