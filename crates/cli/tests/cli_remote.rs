@@ -2388,9 +2388,12 @@ fn wp_install_reads_the_installed_variant_and_notes_its_replacement() {
         })
         .unwrap_or_else(|| panic!("no package warning: {doc}"));
     assert_eq!(warning["file"], several.as_str(), "{doc}");
-    // The run log lists the packages.
-    let logs = lab.run_logs();
-    let last = logs.iter().max().expect("a run log");
+    // The run log lists the packages. Read the log this run reports: runs in
+    // the same second share a stamp (`…-install.log`, `…-install-2.log`), so
+    // the largest name is not the newest log.
+    let last = doc["log"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no log: {doc}"));
     let log = fs::read_to_string(last).expect("log");
     assert!(
         log.contains(&format!(
