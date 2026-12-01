@@ -73,6 +73,25 @@ pub struct StepFailure {
     pub observed: Option<Observed>,
 }
 
+impl StepFailure {
+    /// Step `step` failed running `command`, nothing else known (fields
+    /// are public: front ends' mappings and tests fill the rest).
+    ///
+    /// # Arguments
+    ///
+    /// * `step` - The step's index in the site's plan
+    /// * `command` - What it ran, for people
+    pub fn new(step: usize, command: impl Into<String>) -> Self {
+        Self {
+            step,
+            command: command.into(),
+            exit_code: None,
+            stderr: None,
+            observed: None,
+        }
+    }
+}
+
 /// Something about an item worth telling that does not change its outcome.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -184,14 +203,30 @@ pub struct StepDone {
     pub command: String,
 }
 
+impl StepDone {
+    /// Step `step` ran `command` and was verified.
+    ///
+    /// # Arguments
+    ///
+    /// * `step` - Its index in the site's plan
+    /// * `command` - What ran, for people
+    pub fn new(step: usize, command: impl Into<String>) -> Self {
+        Self {
+            step,
+            command: command.into(),
+        }
+    }
+}
+
 impl ItemReport {
-    /// An item with `outcome`, nothing else said.
+    /// An item with `outcome`, nothing else said (fields are public:
+    /// front ends' mappings and tests fill the rest).
     ///
     /// # Arguments
     ///
     /// * `slug` - The plugin
     /// * `outcome` - How it ended
-    pub(crate) fn new(slug: Slug, outcome: Outcome) -> Self {
+    pub fn new(slug: Slug, outcome: Outcome) -> Self {
         Self {
             slug,
             outcome,
@@ -275,6 +310,21 @@ pub struct SiteError {
     pub message: String,
 }
 
+impl SiteError {
+    /// An error with `code` and `message`.
+    ///
+    /// # Arguments
+    ///
+    /// * `code` - The stable code
+    /// * `message` - The message
+    pub fn new(code: Code, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
 impl From<&Error> for SiteError {
     /// The code and message of `error`.
     fn from(error: &Error) -> Self {
@@ -303,7 +353,7 @@ impl SiteFailure {
     ///
     /// * `site` - The site's id
     /// * `error` - Why
-    pub(crate) fn new(site: impl Into<String>, error: SiteError) -> Self {
+    pub fn new(site: impl Into<String>, error: SiteError) -> Self {
         Self {
             site: site.into(),
             error,
@@ -330,6 +380,21 @@ pub struct SiteReport {
 }
 
 impl SiteReport {
+    /// Site `site`'s report: no error, no item, no file changed (fields
+    /// are public: front ends' mappings and tests fill the rest).
+    ///
+    /// # Arguments
+    ///
+    /// * `site` - The site's id
+    pub fn new(site: impl Into<String>) -> Self {
+        Self {
+            site: site.into(),
+            error: None,
+            items: Vec::new(),
+            files_changed: false,
+        }
+    }
+
     /// A site that failed before any step: its items as planned, acting
     /// ones `blocked` with `error`.
     ///
@@ -368,6 +433,16 @@ pub struct Report {
 }
 
 impl Report {
+    /// The report of `kind` over `sites`.
+    ///
+    /// # Arguments
+    ///
+    /// * `kind` - The operation
+    /// * `sites` - Each site's report
+    pub fn new(kind: OperationKind, sites: Vec<SiteReport>) -> Self {
+        Self { kind, sites }
+    }
+
     /// Whether everything succeeded: exit 0 (plan §4.4 Reported).
     pub fn ok(&self) -> bool {
         self.sites.iter().all(SiteReport::ok)
@@ -476,6 +551,39 @@ mod tests {
             sites: vec![changed],
         };
         assert!(report.files_changed());
+    }
+
+    #[test]
+    fn public_constructors_start_empty() {
+        let site = SiteReport::new("s");
+        assert_eq!(
+            (site.site.as_str(), &site.error, site.items.len()),
+            ("s", &None, 0)
+        );
+        assert!(!site.files_changed);
+        assert!(site.ok(), "nothing failed");
+        let report = Report::new(OperationKind::Reset, vec![site]);
+        assert_eq!(report.kind, OperationKind::Reset);
+        assert!(report.ok());
+        let failure = StepFailure::new(2, "wp plugin delete a");
+        assert_eq!(
+            (failure.step, failure.command.as_str()),
+            (2, "wp plugin delete a")
+        );
+        assert_eq!(
+            (failure.exit_code, failure.stderr, failure.observed),
+            (None, None, None)
+        );
+        let done = StepDone::new(1, "wp plugin activate a");
+        assert_eq!(
+            (done.step, done.command.as_str()),
+            (1, "wp plugin activate a")
+        );
+        let error = SiteError::new(Code::SshTimeout, "late");
+        assert_eq!(
+            (error.code, error.message.as_str()),
+            (Code::SshTimeout, "late")
+        );
     }
 
     #[test]

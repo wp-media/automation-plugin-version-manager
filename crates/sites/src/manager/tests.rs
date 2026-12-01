@@ -105,6 +105,10 @@ async fn an_unreachable_site_fails_its_preflight_and_the_others_are_planned() {
     assert_eq!(batch.failed().len(), 1);
     assert_eq!(batch.failed()[0].site, "two");
     assert_eq!(batch.failed()[0].error.code, Code::Timeout);
+    // The plan names the WordPress user its probe found, for planned sites
+    // only.
+    assert!(matches!(batch.wp_user("one"), Some(PlanUser::User(user)) if user.id.get() == 1));
+    assert_eq!(batch.wp_user("two"), None);
     // The plan read akismet's `Requires Plugins` before it was complete.
     assert_eq!(one.ops(), ["list", "requires akismet"]);
     // Applying it reports the failed site too: not ok.

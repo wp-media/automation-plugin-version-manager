@@ -1,0 +1,358 @@
+//! The shared plumbing of the commands that change sites (`apvm wp
+//! activate | deactivate | uninstall | reset | delete | ownership`, P7.1;
+//! the commands themselves are P7.2–P7.4): plan → show → confirm → apply
+//! → report (plan §4.4), with one run log per run.
+//!
+//! ```text
+//! Resolving ─ inventory, targets ────────────────► refused (exit 1)
+//! Planned   ─ Engine::plan (preflight + planner) ─► plan shown (text; the JSON plan with --dry-run)
+//! Gate      ─ --dry-run ─────────────────────────► exit 0, or 1 when an item is blocked / a site failed
+//!           ─ needs confirmation, no -y ─ terminal: ask once; declined ► "Aborted. Nothing changed." (exit 0)
+//!                                       ─ no terminal ───────────────► confirmation_required (exit 1)
+//! Applying  ─ Engine::bind + Engine::apply
+//! Reported  ─ result (text or --json) + the OPcache note after file changes (text only)
+//!           ─ exit 0 when every item is done / no-op / skipped, else 1
+//! ```
+//!
+//! - [`confirm`]: the confirmation rules ([`Gate`]).
+//! - [`text`], [`json`]: the plan and result renderers.
+//! - [`words`]: how steps, notes and warnings read.
+
+pub mod confirm;
+pub mod json;
+pub mod text;
+pub mod words;
+
+use std::num::NonZeroUsize;
+use std::path::Path;
+
+use apvm_sites::ops::model::{OperationRequest, PlanOptions};
+use apvm_sites::ops::plan::{BatchPlan, Bound, Unbound};
+use apvm_sites::ops::report::Report;
+use apvm_sites::remote::SshOptions;
+use apvm_sites::{
+    Fanout, Inventory, SessionOptions, SiteManager, SiteReporter, TargetWarning, Targets,
+};
+
+use self::confirm::{Confirmation, Gate};
+use self::text::{PlanParts, StepActions, Users};
+use self::words::SiteUser;
+use super::args::RunArgs;
+use super::list::{Context, finish_log, start_log};
+use super::render::ProgressRenderer;
+use crate::commands::inventory::{
+    ABORTED, Console, Failure, FlagMap, Terminal, confirm_change, load, name_flags,
+    name_target_flags, print_json_failure,
+};
+
+/// What a lifecycle command asks for.
+#[derive(Debug, Clone)]
+pub struct Job<'a> {
+    /// The operation.
+    pub request: OperationRequest,
+    /// Run options that change what is allowed (`--allow-file-mods`).
+    pub options: PlanOptions,
+    /// The sites.
+    pub targets: Targets,
+    /// `--dry-run`, `-y`, `--json`, `-j`.
+    pub run: RunArgs,
+    /// The library's input locations, as the command's flags
+    /// ([`name_flags`]: `project` → `--project`).
+    pub flags: &'a FlagMap,
+}
+
+/// What plans and applies: [`SiteManager`] on the real sites, a fake in
+/// tests.
+pub trait Engine {
+    /// Preflight the targets and plan (plan §4.4 Preflight → Planned).
+    ///
+    /// # Errors
+    ///
+    /// The library's refusal (bad targets, a request no site can satisfy).
+    async fn plan(
+        &self,
+        request: OperationRequest,
+        options: PlanOptions,
+        targets: &Targets,
+        reporter: &dyn SiteReporter,
+    ) -> apvm_sites::Result<BatchPlan<Unbound>>;
+
+    /// Give a confirmed plan its packages (plan §4.4 Binding).
+    ///
+    /// # Errors
+    ///
+    /// Why it cannot be bound.
+    async fn bind(&self, plan: BatchPlan<Unbound>) -> Result<BatchPlan<Bound>, Failure>;
+
+    /// Apply a bound plan (plan §4.4 Applying).
+    async fn apply(&self, plan: BatchPlan<Bound>, reporter: &dyn SiteReporter) -> Report;
+}
+
+/// The real [`Engine`]: a [`SiteManager`] over SSH. It binds plans without
+/// building (the lifecycle verbs have no package sources; `wp install`
+/// brings its own binding, P8.3/P8.6).
+pub struct ManagerEngine(SiteManager);
+
+impl ManagerEngine {
+    /// A manager of `inventory`'s sites: strict host keys, shared
+    /// connections in `control_dir` (or `/tmp/apvm-mux-<uid>` when too
+    /// long for a socket), `jobs` sites at once.
+    ///
+    /// # Arguments
+    ///
+    /// * `inventory` - The inventory
+    /// * `context` - The plugin hints
+    /// * `control_dir` - Where shared connections' sockets go
+    /// * `jobs` - Sites at once
+    pub fn new(
+        inventory: Inventory,
+        context: &Context<'_>,
+        control_dir: &Path,
+        jobs: NonZeroUsize,
+    ) -> Self {
+        let ssh = SshOptions::new()
+            .with_control_dir(control_dir)
+            .with_tmp_control_fallback();
+        let options = SessionOptions::new(ssh).with_jobs(jobs);
+        Self(SiteManager::new(inventory, context.hints.clone(), options))
+    }
+}
+
+impl Engine for ManagerEngine {
+    async fn plan(
+        &self,
+        request: OperationRequest,
+        options: PlanOptions,
+        targets: &Targets,
+        reporter: &dyn SiteReporter,
+    ) -> apvm_sites::Result<BatchPlan<Unbound>> {
+        self.0.plan(request, options, targets, reporter).await
+    }
+
+    async fn bind(&self, plan: BatchPlan<Unbound>) -> Result<BatchPlan<Bound>, Failure> {
+        Ok(plan.bind(Vec::new())?)
+    }
+
+    async fn apply(&self, plan: BatchPlan<Bound>, reporter: &dyn SiteReporter) -> Report {
+        self.0.apply(plan, reporter).await
+    }
+}
+
+/// Run `job` on the real terminal, over SSH.
+///
+/// # Arguments
+///
+/// * `job` - What to do
+/// * `context` - The inventory, log directory and hints
+/// * `control_dir` - Where shared connections' sockets go
+///
+/// # Errors
+///
+/// The run's [`Failure`] (with `--json`, also printed as a JSON document
+/// unless the report already was).
+pub async fn execute(
+    job: Job<'_>,
+    context: &Context<'_>,
+    control_dir: &Path,
+) -> Result<(), Failure> {
+    let progress = ProgressRenderer::stderr(false);
+    let mut terminal = Terminal::new();
+    let console = &mut terminal.console();
+    let (json, jobs) = (job.run.json, job.run.jobs);
+    let engine = |inventory| ManagerEngine::new(inventory, context, control_dir, jobs);
+    let result = run(job, context, console, &progress, engine).await;
+    print_json_failure(&result, json, console);
+    result
+}
+
+/// How a run ended before its output.
+enum Finish {
+    /// `--dry-run`: the plan, its users and why applying it would ask.
+    DryRun(BatchPlan<Unbound>, Users, Option<Confirmation>),
+    /// The user declined.
+    Aborted,
+    /// Applied: the report and the plan's step actions.
+    Applied(Report, StepActions),
+}
+
+/// Run `job` with all I/O through `console`.
+///
+/// # Arguments
+///
+/// * `job` - What to do
+/// * `context` - The inventory, log directory and hints
+/// * `console` - Where output, warnings and the question go
+/// * `progress` - Shows the run's progress
+/// * `engine` - Makes the engine from the loaded inventory
+///
+/// # Errors
+///
+/// A refusal before any site is reached (inventory, targets, request; exit
+/// 1); [`Failure::ConfirmationRequired`] without a terminal;
+/// [`Failure::NotDone`] when an item is not done (after the report).
+pub async fn run<E: Engine>(
+    job: Job<'_>,
+    context: &Context<'_>,
+    console: &mut Console<'_>,
+    progress: &dyn SiteReporter,
+    engine: impl FnOnce(Inventory) -> E,
+) -> Result<(), Failure> {
+    let inventory = load(context.inventory, console)?;
+    let resolved = inventory
+        .resolve_targets(&job.targets)
+        .map_err(|error| name_target_flags(error, 0))?;
+    if !job.run.json {
+        for warning in &resolved.warnings {
+            console.warn(&warning.to_string());
+        }
+    }
+    let engine = engine(inventory);
+    let log = start_log(context.log_dir, job.request.kind().as_str(), console);
+    let finish = {
+        let mut reporters: Vec<&dyn SiteReporter> = vec![progress];
+        if let Some(log) = &log {
+            reporters.push(log);
+        }
+        let reporter = Fanout::new(reporters);
+        let log_path = log.as_ref().map(|log| log.path());
+        plan_and_apply(&job, &engine, console, &reporter, log_path).await
+    };
+    let log = log.and_then(|log| finish_log(log, console));
+    report(finish?, &job, &resolved.warnings, log.as_deref(), console)
+}
+
+/// Plan, show the plan, pass the gate, apply.
+///
+/// # Arguments
+///
+/// * `job` - What to do
+/// * `engine` - Plans and applies
+/// * `console` - Where the plan and the question go
+/// * `reporter` - Receives the events
+/// * `log` - The run log's path, if one is written
+///
+/// # Errors
+///
+/// The planner's refusal (named by flag); those of [`confirm_change`];
+/// [`Engine::bind`]'s.
+async fn plan_and_apply<E: Engine>(
+    job: &Job<'_>,
+    engine: &E,
+    console: &mut Console<'_>,
+    reporter: &dyn SiteReporter,
+    log: Option<&Path>,
+) -> Result<Finish, Failure> {
+    let plan = engine
+        .plan(job.request.clone(), job.options, &job.targets, reporter)
+        .await
+        .map_err(|error| name_flags(error, job.flags))?;
+    let users = users_of(&plan);
+    let confirmation = Confirmation::of(&plan);
+    let shown = text::plan_text(PlanParts::of(&plan), &users, log);
+    if !job.run.json {
+        console.print(&shown);
+    }
+    match Gate::of(confirmation.clone(), job.run.dry_run, job.run.yes) {
+        Gate::DryRun => return Ok(Finish::DryRun(plan, users, confirmation)),
+        Gate::Ask(confirmation) => {
+            if job.run.json {
+                // stdout holds only the JSON document: the person sees
+                // what they confirm on stderr, where the question goes.
+                (console.err)(&shown);
+            }
+            let refusal = || confirmation.refusal();
+            if !confirm_change(console, false, &confirmation.question(), refusal)? {
+                return Ok(Finish::Aborted);
+            }
+        }
+        Gate::Apply => {}
+    }
+    let bound = engine.bind(plan).await?;
+    let steps = StepActions::of(&bound);
+    Ok(Finish::Applied(engine.apply(bound, reporter).await, steps))
+}
+
+/// Print how the run ended and decide its exit.
+///
+/// # Arguments
+///
+/// * `finish` - How it ended
+/// * `job` - What was asked
+/// * `warnings` - What to know about the selection of sites
+/// * `log` - The run log, if one was written whole
+/// * `console` - Where it goes
+///
+/// # Errors
+///
+/// [`Failure::NotDone`] when an item is blocked (dry run) or not done, or
+/// a site failed; [`Failure::Json`] when a document cannot be built.
+fn report(
+    finish: Finish,
+    job: &Job<'_>,
+    warnings: &[TargetWarning],
+    log: Option<&Path>,
+    console: &mut Console<'_>,
+) -> Result<(), Failure> {
+    let json = job.run.json;
+    match finish {
+        Finish::Aborted if json => (console.err)(ABORTED),
+        Finish::Aborted => console.print(ABORTED),
+        Finish::DryRun(plan, users, confirmation) => {
+            if json {
+                let parts = PlanParts::of(&plan);
+                let document = json::plan_json(
+                    plan.kind(),
+                    parts,
+                    &users,
+                    confirmation.as_ref(),
+                    warnings,
+                    log,
+                )?;
+                console.print(&document);
+            }
+            if let Some((message, code)) = text::not_plannable(PlanParts::of(&plan)) {
+                return Err(Failure::NotDone {
+                    message: format!("dry run: {message}"),
+                    code: code.as_str(),
+                });
+            }
+        }
+        Finish::Applied(report, steps) => {
+            if json {
+                console.print(&json::result_json(&report, warnings, log)?);
+            } else {
+                console.print(&format!("\n{}", text::result_text(&report, &steps, log)));
+            }
+            if let Some(note) = text::opcache_note(&report, json) {
+                console.print(note);
+            }
+            if let Some((message, code)) = text::not_done(&report) {
+                return Err(Failure::NotDone {
+                    message,
+                    code: code.as_str(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Each planned site's WordPress user, as the plan's probe found it.
+///
+/// # Arguments
+///
+/// * `plan` - The plan
+fn users_of<S>(plan: &BatchPlan<S>) -> Users {
+    plan.sites()
+        .iter()
+        .filter_map(|site| {
+            let user = plan.wp_user(&site.site).and_then(SiteUser::of)?;
+            Some((site.site.clone(), user))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+pub(crate) mod fixtures;
+#[cfg(test)]
+mod tests;
