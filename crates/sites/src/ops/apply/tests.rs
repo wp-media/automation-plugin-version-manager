@@ -929,7 +929,9 @@ impl Transport for FakeSite {
                 Delivery::Stdin(script) => script.text().to_string(),
                 Delivery::Upload {
                     script,
-                    payload: crate::remote::Payload::File(local),
+                    payload:
+                        crate::remote::Payload::File(local)
+                        | crate::remote::Payload::Inspected { path: local, .. },
                 } => {
                     let reply = upload(&mut self.state.lock().unwrap(), script.script(), local)?;
                     return FakeTransport::new([reply]).execute(request).await;
