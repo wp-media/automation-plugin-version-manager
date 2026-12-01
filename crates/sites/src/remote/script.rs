@@ -697,7 +697,7 @@ impl UploadScript {
 mod tests {
     use super::*;
     use crate::error::Code;
-    use crate::remote::{AccountName, OwnerIds, PluginEntry};
+    use crate::remote::AccountName;
 
     /// A fixed nonce for goldens.
     const NONCE: &str = "apvm-0123456789abcdef0123456789abcdef";
@@ -776,21 +776,7 @@ apvm_t=$( { { exec >/dev/null; exec sleep 305; } & echo "$!"; exec >/dev/null; w
     /// Every script these tests build: every identity and root access.
     fn every_script() -> Vec<Script> {
         let wp = shop(0o2775).args(["plugin", "list"]).unwrap();
-        let entry = PluginEntry::new("/srv/p", "akismet").unwrap();
-        let roots = [
-            RootCommand::stat_ownership("/srv/p").unwrap(),
-            RootCommand::stat_file_type(entry.clone()),
-            RootCommand::chown(
-                entry,
-                OwnerIds {
-                    uid: 1001,
-                    gid: 1001,
-                },
-                OwnerIds { uid: 33, gid: 33 },
-                1000,
-            )
-            .unwrap(),
-        ];
+        let roots = [RootCommand::stat_ownership("/srv/p").unwrap()];
         let mut scripts: Vec<Script> = identities()
             .iter()
             .map(|identity| Script::wp(nonce(), identity, &wp))
@@ -1101,22 +1087,10 @@ apvm_t=$( { { exec >/dev/null; exec sleep 305; } & echo "$!"; exec >/dev/null; w
 
     #[test]
     fn stdin_script_goldens_per_root_command() {
-        let entry = PluginEntry::new("/srv/a b/plugins", "backwpup").unwrap();
-        let ids = |uid, gid| OwnerIds { uid, gid };
-        let cases = [
-            (
-                RootCommand::stat_ownership("/srv/a b/plugins").unwrap(),
-                "stat -c '%u\n%g\n%a\n%F\n%U\n%G' -- '/srv/a b/plugins'",
-            ),
-            (
-                RootCommand::stat_file_type(entry.clone()),
-                "stat -c %F -- '/srv/a b/plugins/backwpup'",
-            ),
-            (
-                RootCommand::chown(entry, ids(1001, 1001), ids(1002, 33), 1000).unwrap(),
-                "chown -R -P -h --from=+1001:+1001 -- +1002:+33 '/srv/a b/plugins/backwpup'",
-            ),
-        ];
+        let cases = [(
+            RootCommand::stat_ownership("/srv/a b/plugins").unwrap(),
+            "stat -c '%u\n%g\n%a\n%F\n%U\n%G' -- '/srv/a b/plugins'",
+        )];
         for (command, argv) in cases {
             for (access, prefix) in [
                 (RootAccess::Sudo, "sudo -n -u root -- "),
@@ -1136,15 +1110,16 @@ apvm_t=$( { { exec >/dev/null; exec sleep 305; } & echo "$!"; exec >/dev/null; w
     #[test]
     fn bodies_of_several_statements_share_one_frame() {
         let first = Statement::as_identity(&Identity::Login, "id", vec![Word::lit("-u")]);
-        let entry = PluginEntry::new("/srv/p", "akismet").unwrap();
-        let second = RootCommand::stat_file_type(entry).statement(RootAccess::Sudo);
+        let second = RootCommand::stat_ownership("/srv/p")
+            .unwrap()
+            .statement(RootAccess::Sudo);
         let script = Script::framed(nonce(), &Body::new(first, [second]));
         assert_eq!(
             script.text(),
             format!(
                 "{{ LC_ALL=C; export LC_ALL\nprintf '\\n%s\\n' '{NONCE}'\n{GUARD}\n\
-                 cd / && id -u </dev/null && sudo -n -u root -- stat -c %F -- \
-                 '/srv/p/akismet' {TAIL}\n}}\n"
+                 cd / && id -u </dev/null && sudo -n -u root -- stat -c \
+                 '%u\n%g\n%a\n%F\n%U\n%G' -- '/srv/p' {TAIL}\n}}\n"
             )
         );
     }
@@ -1206,7 +1181,8 @@ apvm_t=$( { { exec >/dev/null; exec sleep 305; } & echo "$!"; exec >/dev/null; w
         }
         programs.sort();
         programs.dedup();
-        assert_eq!(programs, ["chown", "env", "stat", "tee"]);
+        // Root runs `stat` only: never `chown` (plan §6.8).
+        assert_eq!(programs, ["env", "stat", "tee"]);
     }
 
     #[test]

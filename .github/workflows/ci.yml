@@ -216,9 +216,9 @@ jobs:
         run: shellcheck -x tests/e2e/sites/*.sh tests/e2e/sites/lib/*.sh tests/e2e/sites/checks/*.sh tests/e2e/sites/target/*.sh tests/e2e/sites/qa/*.sh tests/e2e/sites/qa/tests/*.sh tests/support/fake-remote/fake-ssh tests/support/fake-remote/fake-sudo tests/support/fake-remote/fake-wp
       - uses: dtolnay/rust-toolchain@stable
       # Built before the harness starts, so a compile error fails fast.
-      - name: Build the SSH transport, probe, staging and CLI E2E tests
+      - name: Build the SSH transport, probe, staging, ownership, lock and CLI E2E tests
         run: |
-          cargo test -p apvm-sites --locked --test ssh_e2e --test probe_e2e --test staging_e2e --no-run
+          cargo test -p apvm-sites --locked --test ssh_e2e --test probe_e2e --test staging_e2e --test ownership_e2e --test lock_e2e --no-run
           cargo test -p apvm --locked --test cli_remote_e2e --no-run
       - name: Start harness
         run: tests/e2e/sites/harness.sh up
@@ -261,6 +261,28 @@ jobs:
           eval "$harness_env"
           test "${APVM_E2E_SITES:-}" = 1
           cargo test -p apvm-sites --locked --test staging_e2e
+      # Ownership (plan P6.3): the check and repair ladder through
+      # `SiteManager` as deploy (root only for chown/stat): mirror-root hands
+      # a foreign tree over (links and root files kept), refuses hardlinks
+      # and a symlinked slug; mirror reports with commands and runs no root;
+      # an FTP-style tree is repaired without root. Tests remove what they
+      # create on the server.
+      - name: Ownership E2E
+        run: |
+          harness_env=$(tests/e2e/sites/harness.sh env)
+          eval "$harness_env"
+          test "${APVM_E2E_SITES:-}" = 1
+          cargo test -p apvm-sites --locked --test ownership_e2e
+      # The site lock (plan P6.4): applies serialize on it (site_locked after
+      # the wait), a stale lock broken, another account's kept, a refreshed
+      # lock kept past the stale age, and the lock left after an in-flight
+      # command. Tests undo what they change.
+      - name: Site lock E2E
+        run: |
+          harness_env=$(tests/e2e/sites/harness.sh env)
+          eval "$harness_env"
+          test "${APVM_E2E_SITES:-}" = 1
+          cargo test -p apvm-sites --locked --test lock_e2e
       # The CLI's connection tests (plan P4.3) through the real binary:
       # `server test`, `site test` (identities, root stat, a missing sudoers
       # rule), an unknown host key refused then recorded with

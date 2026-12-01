@@ -1,13 +1,14 @@
 //! [`SiteManager`] over fake sites: preflight failures, the planning loop
 //! with its pending reads, and applying across sites with honest reports.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use super::*;
 use crate::error::Error;
 use crate::inventory::{Server, Site};
 use crate::ops::apply::tests::{FakeSite, activate, hints, item, named, result};
-use crate::ops::report::Outcome;
+use crate::ops::lock::LockWarning;
+use crate::ops::report::{Outcome, SiteWarning};
 use crate::progress::NullReporter;
 use crate::remote::fake::Reply;
 use crate::wp::probe::tests::{Host, happy};
@@ -105,6 +106,10 @@ async fn an_unreachable_site_fails_its_preflight_and_the_others_are_planned() {
     assert_eq!(batch.failed().len(), 1);
     assert_eq!(batch.failed()[0].site, "two");
     assert_eq!(batch.failed()[0].error.code, Code::Timeout);
+    // The plan names the WordPress user its probe found, for planned sites
+    // only.
+    assert!(matches!(batch.wp_user("one"), Some(PlanUser::User(user)) if user.id.get() == 1));
+    assert_eq!(batch.wp_user("two"), None);
     // The plan read akismet's `Requires Plugins` before it was complete.
     assert_eq!(one.ops(), ["list", "requires akismet"]);
     // Applying it reports the failed site too: not ok.
@@ -252,6 +257,13 @@ async fn apply_reports_every_site_and_a_failed_probe_blocks_its_items() {
     assert!(!report.files_changed());
     assert_eq!(item(by_id("one"), "akismet").outcome, Outcome::Done);
     assert_eq!(one.status("akismet"), "active");
+    // The user that acted, from the apply-time probe: also on a site whose
+    // items stopped there (drift); none where the probe failed.
+    let acted = |id: &str| by_id(id).wp_user.as_ref().map(|user| user.id.get());
+    assert_eq!(
+        (acted("one"), acted("two"), acted("three")),
+        (Some(1), None, Some(1))
+    );
 }
 
 #[tokio::test]
@@ -274,39 +286,35 @@ async fn sites_without_steps_are_not_contacted_at_apply() {
     assert_eq!(result(&report.sites[0], "akismet"), (Outcome::NoOp, None));
     assert!(report.ok());
     assert_eq!(one.ops(), before, "no command at apply");
+    assert_eq!(report.sites[0].wp_user, None, "not probed at apply");
 }
 
 #[tokio::test]
-async fn a_dry_run_shows_what_this_build_cannot_run_as_blocked() {
-    let one = Arc::new(FakeSite::new(&[("akismet", "active")], probes(1)));
-    let sites = manager(&[("one", &one)]);
-    let check = OperationRequest::Ownership {
+async fn a_lone_ownership_check_is_planned_and_run_as_the_site_policy_says() {
+    // P6.3: `apvm wp ownership` is no longer blocked as unavailable.
+    let check = || OperationRequest::Ownership {
         plugins: named(&["akismet"]),
         fix: false,
     };
+    let one = Arc::new(FakeSite::new(&[("akismet", "active")], probes(1)));
+    let sites = manager(&[("one", &one)]);
     let batch = sites
-        .plan(check, PlanOptions::default(), &all(), &NullReporter)
+        .plan(check(), PlanOptions::default(), &all(), &NullReporter)
         .await
         .unwrap();
     let site = &batch.sites()[0];
     assert_eq!(
         site.items[0].disposition,
-        crate::ops::model::Disposition::Blocked(crate::ops::model::BlockReason::Unavailable(
-            crate::ops::model::Unavailable::OwnershipCheck
-        ))
+        crate::ops::model::Disposition::Act
     );
-    assert!(site.steps.is_empty());
-    // Applying it contacts nobody and reports it blocked: not ok.
-    let before = one.ops();
+    assert_eq!(site.steps.len(), 1);
+    one.with(|state| state.probes.extend(probes(1)));
     let report = sites
         .apply(batch.bind(Vec::new()).unwrap(), &NullReporter)
         .await;
-    assert_eq!(
-        result(&report.sites[0], "akismet"),
-        (Outcome::Blocked, Some(Code::InvalidInput))
-    );
-    assert!(!report.ok());
-    assert_eq!(one.ops(), before);
+    assert_eq!(result(&report.sites[0], "akismet"), (Outcome::Done, None));
+    assert!(report.ok());
+    assert_eq!(one.ops().last().map(String::as_str), Some("own check"));
 }
 
 /// Every event of a run.
@@ -491,4 +499,489 @@ fn plan_and_apply_futures_are_send() {
     let apply = sites.apply(bound, &NullReporter);
     send(&apply);
     let _ = format!("{sites:?}");
+}
+
+/// Plan `request` on `fake` (site `one`), queue a probe for the apply,
+/// edit the fake, and apply with `manager`, recording every event.
+///
+/// # Arguments
+///
+/// * `sites` - The manager of `one`
+/// * `fake` - Its fake site
+/// * `request` - What to do
+/// * `edit` - Changes before the apply (the lock's faults)
+async fn apply_one(
+    sites: &SiteManager,
+    fake: &FakeSite,
+    request: OperationRequest,
+    edit: impl FnOnce(&mut crate::ops::apply::tests::FakeState),
+) -> (Report, Vec<SiteEvent>) {
+    let batch = sites
+        .plan(request, PlanOptions::default(), &all(), &NullReporter)
+        .await
+        .unwrap();
+    fake.with(|state| {
+        state.probes.extend(probes(1));
+        edit(state);
+    });
+    let events = Mutex::new(Vec::new());
+    let reporter = crate::progress::ClosureReporter::new(|event: &SiteEvent| {
+        events.lock().unwrap().push(event.clone());
+    });
+    let report = sites
+        .apply(batch.bind(Vec::new()).unwrap(), &reporter)
+        .await;
+    (report, events.into_inner().unwrap())
+}
+
+/// The lock commands `fake` answered.
+///
+/// # Arguments
+///
+/// * `fake` - The fake site
+fn lock_ops(fake: &FakeSite) -> Vec<String> {
+    fake.state.lock().unwrap().lock.ops.clone()
+}
+
+/// The warnings events reported for site `one`.
+///
+/// # Arguments
+///
+/// * `events` - Every event
+fn warned(events: &[SiteEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            SiteEvent::SiteWarning { site, message } if site == "one" => Some(message.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Deactivate `akismet`.
+fn deactivate() -> OperationRequest {
+    OperationRequest::Deactivate {
+        plugins: named(&["akismet"]),
+        no_load: false,
+    }
+}
+
+#[tokio::test]
+async fn the_lock_is_taken_before_the_steps_and_released_after() {
+    let one = Arc::new(FakeSite::new(&[("akismet", "active")], probes(1)));
+    let sites = manager(&[("one", &one)]);
+    let (report, events) = apply_one(&sites, &one, deactivate(), |_| {}).await;
+    assert!(report.ok(), "{report:?}");
+    assert!(report.sites[0].warnings.is_empty());
+    assert_eq!(lock_ops(&one), ["take", "release"]);
+    assert_eq!(one.state.lock().unwrap().lock.held, None);
+    // Each lock call is reported as a command, the take before any step.
+    let labels: Vec<&str> = events
+        .iter()
+        .filter_map(|event| match event {
+            SiteEvent::Command { command, .. } if command.command != "probe" => {
+                Some(command.command.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            "site lock",
+            "wp plugin list",
+            "wp plugin deactivate akismet",
+            "wp plugin list",
+            "site lock"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_lock_busy_past_the_wait_blocks_every_item_and_runs_nothing() {
+    let one = Arc::new(FakeSite::new(&[("akismet", "active")], probes(1)));
+    let sites = manager(&[("one", &one)]).with_lock_wait(Duration::ZERO);
+    let (report, events) = apply_one(&sites, &one, deactivate(), |state| {
+        state.lock.busy = 1;
+    })
+    .await;
+    let site = &report.sites[0];
+    assert_eq!(site.error.as_ref().map(|e| e.code), Some(Code::SiteLocked));
+    assert_eq!(
+        result(site, "akismet"),
+        (Outcome::Blocked, Some(Code::SiteLocked))
+    );
+    assert!(site.warnings.is_empty(), "the lock was never this run's");
+    assert!(!report.ok());
+    assert_eq!(lock_ops(&one), ["take"]);
+    assert_eq!(
+        one.ops(),
+        ["list", "requires akismet"],
+        "only the plan's reads ran"
+    );
+    assert_eq!(one.status("akismet"), "active");
+    assert!(
+        site.error
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("held by 'other@host'"),
+        "{site:?}"
+    );
+    assert!(warned(&events).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_busy_lock_is_waited_for_and_its_holder_shown() {
+    let one = Arc::new(FakeSite::new(&[("akismet", "active")], probes(1)));
+    let sites = manager(&[("one", &one)]);
+    let (report, events) = apply_one(&sites, &one, deactivate(), |state| {
+        state.lock.busy = 2;
+    })
+    .await;
+    assert!(report.ok(), "{report:?}");
+    assert_eq!(lock_ops(&one), ["take", "take", "take", "release"]);
+    let waits: Vec<&str> = events
+        .iter()
+        .filter_map(|event| match event {
+            SiteEvent::SiteStep { step, .. } if step.starts_with("waiting") => Some(step.as_str()),
+            _ => None,
+        })
+        .collect();
+    // Shown once: the holder did not change.
+    assert_eq!(
+        waits,
+        [
+            "waiting for the site lock: held by 'other@host' (uid 33, pid 7, 'delete') since \
+          '2026-11-30T10:00:00Z'"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_stale_lock_removed_and_a_failed_release_are_warnings() {
+    let one = Arc::new(FakeSite::new(&[("akismet", "active")], probes(1)));
+    let sites = manager(&[("one", &one)]);
+    let (report, events) = apply_one(&sites, &one, deactivate(), |state| {
+        state.lock.stale = true;
+        state.lock.release_fails = true;
+    })
+    .await;
+    assert!(report.ok(), "warnings never fail a site: {report:?}");
+    let warnings = &report.sites[0].warnings;
+    assert!(
+        matches!(
+            &warnings[..],
+            [
+                SiteWarning::Lock(LockWarning::StaleRemoved { .. }),
+                SiteWarning::Lock(LockWarning::ReleaseFailed { .. })
+            ]
+        ),
+        "{warnings:?}"
+    );
+    let messages: Vec<String> = warnings.iter().map(ToString::to_string).collect();
+    assert_eq!(warned(&events), messages, "each warning is an event too");
+    assert_eq!(one.status("akismet"), "inactive");
+}
+
+#[tokio::test]
+async fn after_an_in_flight_command_the_lock_is_left_and_nothing_more_is_sent() {
+    let rows = [("akismet", "active"), ("hello", "active")];
+    let one = Arc::new(FakeSite::new(&rows, probes(1)));
+    let sites = manager(&[("one", &one)]);
+    let request = OperationRequest::Deactivate {
+        plugins: named(&["akismet", "hello"]),
+        no_load: false,
+    };
+    let (report, events) = apply_one(&sites, &one, request, |state| {
+        state.faults.push(crate::ops::apply::tests::Fault::Lost {
+            verb: "deactivate",
+            slug: "akismet",
+            applied: true,
+            reads_fail: 0,
+        });
+    })
+    .await;
+    let site = &report.sites[0];
+    // The lost command is done (re-read) but in flight: hello's step never
+    // ran, and the lock was not released.
+    assert_eq!(result(site, "akismet").0, Outcome::Done);
+    assert_eq!(
+        result(site, "hello"),
+        (Outcome::Blocked, Some(Code::OutcomeUnknown))
+    );
+    assert_eq!(lock_ops(&one), ["take"]);
+    assert!(one.state.lock().unwrap().lock.held.is_some());
+    let [SiteWarning::Lock(LockWarning::LeftInFlight { command, .. })] = &site.warnings[..] else {
+        panic!("{:?}", site.warnings);
+    };
+    assert_eq!(command, "'wp plugin deactivate akismet'");
+    assert_eq!(warned(&events), [site.warnings[0].to_string()]);
+    assert_eq!(one.status("hello"), "active");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_long_run_refreshes_its_lock_and_stops_when_it_was_taken_over() {
+    let rows = [("akismet", "active"), ("hello", "active")];
+    let request = || OperationRequest::Deactivate {
+        plugins: named(&["akismet", "hello"]),
+        no_load: false,
+    };
+    // Each command takes 3 minutes: the lock is refreshed after each one
+    // (before its verifying re-read), and released at the end.
+    let one = Arc::new(FakeSite::new(&rows, probes(1)));
+    let sites = manager(&[("one", &one)]);
+    let (report, _) = apply_one(&sites, &one, request(), |state| {
+        state.slow = Duration::from_secs(180);
+    })
+    .await;
+    assert!(report.ok(), "{report:?}");
+    assert_eq!(lock_ops(&one), ["take", "refresh", "refresh", "release"]);
+    assert!(report.sites[0].warnings.is_empty());
+    // Another run broke the lock during akismet's command: the refresh
+    // sees its holder, akismet is still verified, hello is not attempted,
+    // and the release leaves the other's lock.
+    let one = Arc::new(FakeSite::new(&rows, probes(1)));
+    let sites = manager(&[("one", &one)]);
+    let (report, events) = apply_one(&sites, &one, request(), |state| {
+        state.slow = Duration::from_secs(180);
+        state.lock.stolen = true;
+    })
+    .await;
+    let site = &report.sites[0];
+    assert_eq!(result(site, "akismet").0, Outcome::Done);
+    assert_eq!(
+        result(site, "hello"),
+        (Outcome::Blocked, Some(Code::SiteLocked))
+    );
+    let message = item(site, "hello").message.clone().unwrap();
+    assert!(
+        message.starts_with("not attempted: the site lock ")
+            && message.contains("is no longer this run's: it is held by 'other@host'"),
+        "{message}"
+    );
+    assert_eq!(one.status("hello"), "active");
+    assert_eq!(lock_ops(&one), ["take", "refresh", "release"]);
+    assert!(
+        matches!(
+            &site.warnings[..],
+            [SiteWarning::Lock(LockWarning::Replaced {
+                holder: Some(_),
+                ..
+            })]
+        ),
+        "{:?}",
+        site.warnings
+    );
+    assert_eq!(warned(&events), [site.warnings[0].to_string()]);
+    assert_eq!(
+        one.state.lock().unwrap().lock.held.as_deref(),
+        Some("0123456789abcdef0123456789abcdef"),
+        "the other run's lock stays"
+    );
+}
+
+#[tokio::test]
+async fn a_take_that_loses_its_connection_may_leave_the_lock_and_stops_the_site() {
+    let one = Arc::new(FakeSite::new(&[("akismet", "active")], probes(1)));
+    let sites = manager(&[("one", &one)]);
+    let (report, events) = apply_one(&sites, &one, deactivate(), |state| {
+        state.lock.take_lost = true;
+    })
+    .await;
+    let site = &report.sites[0];
+    assert_eq!(
+        site.error.as_ref().map(|e| e.code),
+        Some(Code::SshConnectionLost)
+    );
+    assert_eq!(
+        result(site, "akismet"),
+        (Outcome::Blocked, Some(Code::SshConnectionLost))
+    );
+    assert!(
+        matches!(
+            &site.warnings[..],
+            [SiteWarning::Lock(LockWarning::MayRemain { .. })]
+        ),
+        "{site:?}"
+    );
+    assert_eq!(warned(&events).len(), 1);
+    assert_eq!(lock_ops(&one), ["take"], "no release, no steps");
+    assert_eq!(
+        one.ops(),
+        ["list", "requires akismet"],
+        "only the plan's reads ran"
+    );
+}
+
+/// Plan a deactivation on sites `a` and `b` of server `srv` (paths
+/// `/var/www/single` and `/srv/alias`, which the fake's probes find as one
+/// install) and `c` of server `other`, with `b`'s `remote_tmp_dir` set to
+/// `b_tmp`.
+///
+/// # Arguments
+///
+/// * `b_tmp` - Site `b`'s `remote_tmp_dir` (`None`: the default)
+async fn plan_aliases(b_tmp: Option<&str>) -> BatchPlan<Unbound> {
+    // Two sites on one server whose probes find the same plugins
+    // directory, and one on another server.
+    let mut inventory = Inventory::new();
+    for server in ["srv", "other"] {
+        inventory
+            .add_server(Server::new(server, "203.0.113.1"))
+            .unwrap();
+    }
+    for (id, server, path) in [
+        ("a", "srv", "/var/www/single"),
+        ("b", "srv", "/srv/alias"),
+        ("c", "other", "/var/www/single"),
+    ] {
+        let mut site = Site::new(id, server, path);
+        site.url = Some("http://single.test".into());
+        if id == "b" {
+            site.remote_tmp_dir = b_tmp.map(str::to_string);
+        }
+        inventory.add_site(site).unwrap();
+    }
+    // One fake answers both sites of `srv`, one at a time (1 job): each
+    // probe, then its `plugin list`, queued in that order.
+    let list = || {
+        let rows = [("akismet".to_string(), "active".to_string())];
+        Reply::ok(crate::ops::apply::tests::list_json(&rows, false))
+    };
+    let mut queue = probes(1);
+    queue.push(list());
+    queue.extend(probes(1));
+    queue.push(list());
+    let srv = Arc::new(FakeSite::new(&[("akismet", "active")], queue));
+    let other = Arc::new(FakeSite::new(&[("akismet", "active")], probes(1)));
+    let fakes = HashMap::from([("srv".to_string(), srv), ("other".to_string(), other)]);
+    let sites = SiteManager::with_transports(
+        inventory,
+        hints(),
+        Box::new(Fakes(fakes)),
+        NonZeroUsize::MIN,
+    );
+    sites
+        .plan(deactivate(), PlanOptions::default(), &all(), &NullReporter)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn sites_of_one_install_sharing_a_lock_get_a_batch_warning() {
+    let batch = plan_aliases(None).await;
+    assert!(batch.failed().is_empty(), "{:?}", batch.failed());
+    assert_eq!(batch.sites().len(), 3);
+    assert_eq!(
+        batch.warnings(),
+        [PlanWarning::SameInstall {
+            sites: vec!["a".into(), "b".into()],
+            plugins_dir: "/var/www/single/wp-content/plugins".into(),
+        }]
+    );
+}
+
+#[tokio::test]
+async fn sites_of_one_install_locking_it_in_different_places_are_not_planned() {
+    let batch = plan_aliases(Some("/var/tmp")).await;
+    let planned: Vec<&str> = batch
+        .sites()
+        .iter()
+        .map(|site| site.site.as_str())
+        .collect();
+    assert_eq!(planned, ["c"]);
+    assert!(batch.warnings().is_empty(), "{:?}", batch.warnings());
+    let failed: Vec<(&str, Code)> = batch
+        .failed()
+        .iter()
+        .map(|failure| (failure.site.as_str(), failure.error.code))
+        .collect();
+    assert_eq!(
+        failed,
+        [("a", Code::InvalidInput), ("b", Code::InvalidInput)]
+    );
+    assert_eq!(
+        batch.failed()[0].error.message,
+        "sites 'a', 'b' are one WordPress install (plugins directory \
+         '/var/www/single/wp-content/plugins') but lock it in different places ('a': \
+         '/tmp/apvm-lock-3b45ea6d50e5c651', 'b': '/var/tmp/apvm-lock-3b45ea6d50e5c651'), so \
+         they could change it at the same time; give them the same remote_tmp_dir, or target \
+         only one of them"
+    );
+}
+
+#[test]
+fn installs_group_by_server_and_plugins_dir_in_target_order() {
+    let install = |site: &str, server: &str, dir: &str, lock: Option<&str>| Install {
+        site: site.into(),
+        server: server.into(),
+        plugins_dir: dir.into(),
+        lock: lock.map(str::to_string),
+    };
+    let installs = [
+        install("z", "s", "/p", Some("/tmp/l")),
+        install("x", "s", "/q", Some("/tmp/l")),
+        install("y", "s", "/p", Some("/tmp/l")),
+        install("w", "t", "/p", Some("/tmp/l")),
+    ];
+    let (warnings, failures) = check_installs(&installs, &[]);
+    assert_eq!(
+        warnings,
+        [PlanWarning::SameInstall {
+            sites: vec!["z".into(), "y".into()],
+            plugins_dir: "/p".into(),
+        }]
+    );
+    assert!(failures.is_empty());
+    assert_eq!(
+        check_installs(&installs[..2], &[]),
+        (Vec::new(), Vec::new())
+    );
+    // Another lock path, or none, in a group: every site of it fails,
+    // the others are untouched.
+    for odd in [Some("/var/tmp/l"), None] {
+        let mut installs = installs.to_vec();
+        installs.push(install("v", "s", "/p", odd));
+        let (warnings, failures) = check_installs(&installs, &[]);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let failed: Vec<&str> = failures.iter().map(|f| f.site.as_str()).collect();
+        assert_eq!(failed, ["z", "y", "v"]);
+        assert!(failures.iter().all(|f| f.error.code == Code::InvalidInput));
+    }
+    let lone = [install("z", "s", "/p", None), install("y", "s", "/p", None)];
+    assert_eq!(
+        check_installs(&lone, &[]).1.len(),
+        2,
+        "unknown locks are not shared"
+    );
+}
+
+#[tokio::test]
+async fn a_lock_is_read_then_removed_only_as_shown() {
+    let one = Arc::new(FakeSite::new(&[], probes(1)));
+    let sites = manager(&[("one", &one)]);
+    assert_eq!(sites.lock_holder("one", &NullReporter).await.unwrap(), None);
+    one.with(|state| {
+        state.lock.held = Some("0123456789abcdef0123456789abcdef".into());
+        state.probes.extend(probes(1));
+    });
+    let mut shown = crate::remote::lock::parse(crate::ops::apply::tests::OTHER_HOLDER.as_bytes())
+        .unwrap()
+        .current
+        .unwrap();
+    assert_eq!(
+        sites.unlock("one", &shown, &NullReporter).await.unwrap(),
+        crate::ops::lock::Removal::Removed
+    );
+    assert_eq!(one.state.lock().unwrap().lock.held, None);
+    shown.token = None;
+    one.with(|state| state.probes.extend(probes(1)));
+    assert_eq!(
+        sites.unlock("one", &shown, &NullReporter).await.unwrap(),
+        crate::ops::lock::Removal::Absent
+    );
+    assert_eq!(lock_ops(&one), ["read", "release", "release"]);
+    let error = sites.lock_holder("nope", &NullReporter).await.unwrap_err();
+    assert_eq!(error.code(), Code::InvalidInput);
 }

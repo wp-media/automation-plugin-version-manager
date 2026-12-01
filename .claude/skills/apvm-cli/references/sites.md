@@ -227,7 +227,7 @@ APVM_INVENTORY=/tmp/test-inventory.json apvm server list
 
 Site flags (the same for `add` and `edit`): `[--url <URL>] [--wp-cli "<CMD>"]
 [--run-as auto|login|<USER>] [--owner auto|<USER>[:<GROUP>]]
-[--ownership mirror|mirror-root|check|off] [--plugins-dir <PATH>]
+[--ownership mirror|check|off] [--plugins-dir <PATH>]
 [--allow-root] [--tmp-dir <PATH>] [--timeout <SECS>]
 [--wp-user <LOGIN|EMAIL|ID> | --no-wp-user] [--name <TEXT>] [--notes <TEXT>]`.
 
@@ -242,7 +242,7 @@ Site flags (the same for `add` and `edit`): `[--url <URL>] [--wp-cli "<CMD>"]
 | `--wp-cli "<CMD>"` | The WP-CLI command (`wp`) | One string, split at ASCII spaces, tabs and newlines into ≤ 4 tokens of `[A-Za-z0-9._/+-]` (quotes are not syntax: they are refused). Either one program (a command name or an absolute path), or a PHP interpreter (`php`, `php8.3`, `php-8.3`, `ea-php81`, or an absolute path to one) + optional `-n`/`-q` + the absolute WP-CLI script. Wrappers (`sudo wp`, `env -u X wp`, `wp eval-file`) are refused. A value starting with `-` needs `--wp-cli=…` |
 | `--run-as` | Who WP-CLI runs as: `auto` (the plugins directory's owner and group), `login` (the SSH user, no sudo) or a user (`auto`) | a user: `[A-Za-z0-9._-]`, no leading `-`, ≤ 64, not all digits, not `.`/`..`; the keywords are lowercase, and a user named `auto` or `login` in any letter case (`Auto`, `LOGIN`) is refused; `root` (any case) needs `--allow-root` |
 | `--owner` | Who must own the plugin files: `auto` (the plugins directory's owner), `USER` or `USER:GROUP` (`auto`) | user and group as `--run-as`, but only `auto` is a keyword here, in any letter case: `Auto` alone is refused as the keyword (`a user cannot be named 'Auto': …`), and `auto:<group>` or `AUTO:<group>` because the keyword takes no group; `login`/`Login` is an ordinary user here; `root` (any case) as user or group needs `--allow-root` |
-| `--ownership` | How ownership is checked and repaired (`mirror`) | `mirror` (repair without root), `mirror-root` (also the guarded root `chown`), `check` (report only), `off`; anything else is exit 2 |
+| `--ownership` | How ownership is checked and repaired (`mirror`) | `mirror` (repair group and group bits as the site's identity, never as root; a foreign owner is reported with one gated root command for an administrator, to run only while no process of another account can write there: stop PHP-FPM or the web server, cron/WP-Cron, and FTP/SFTP sessions of the site's users), `check` (report only), `off`; the deprecated `mirror-root` is still accepted but unlisted, acts as `mirror` (apvm never runs `chown` as root: it is racy against the site's own code), and `site add/edit/show` print a warning; anything else is exit 2 |
 | `--plugins-dir` | Pins a plugins directory for a site that sets `WP_PLUGIN_DIR` (`<path>/wp-content/plugins`) | as `--path` |
 | `--allow-root` | Allows WP-CLI as root and root-owned files (no) | a switch; `--unset allow-root` turns it off again (refused while `--run-as`/`--owner` name root). The library's refusal names the file field (`'root' needs allow_root: true`); apvm adds the flag remedy |
 | `--tmp-dir` | Remote temporary directory for uploads and the site lock (`/tmp`) | as `--path`, and only `[A-Za-z0-9._/+-]` |

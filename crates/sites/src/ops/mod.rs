@@ -14,6 +14,8 @@
 //!   private): the executor, behind [`SiteManager::apply`](crate::SiteManager::apply).
 //! - [`staging`]: the run's private staging directory on a site, and the
 //!   verified upload of plugin zips into it (plan §6.6).
+//! - [`ownership`]: the ownership check and repair ladder of a plugin's
+//!   files (plan §6.8), run by the executor's `Own` steps.
 //!
 //! The planner and the predicates are pure: no I/O, no async, no
 //! transport; [`list`], [`status`], [`runner`], [`staging`] and the executor do the
@@ -22,8 +24,10 @@
 pub(crate) mod apply;
 pub(crate) mod events;
 pub mod list;
+pub mod lock;
 pub mod model;
 mod order;
+pub mod ownership;
 pub mod plan;
 pub mod report;
 pub mod runner;

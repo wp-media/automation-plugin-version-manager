@@ -382,7 +382,26 @@ pub fn list_text(results: &[SiteResult<'_>], filtered: bool, log: Option<&Path>)
 /// * `error` - Its failure
 /// * `log` - The run log, if one was written
 pub(super) fn diagnosis(id: &str, error: &Error, log: Option<&Path>) -> Option<String> {
-    if site_test_diagnoses(error.code()) && !is_marker_failure(error) {
+    code_diagnosis(id, error.code(), !is_marker_failure(error), log)
+}
+
+/// [`diagnosis`] by code alone, for failures that arrive as a code and a
+/// message (a lifecycle report's site errors).
+///
+/// # Arguments
+///
+/// * `id` - The site id
+/// * `code` - Its failure's code
+/// * `site_test` - Whether `apvm site test` could reproduce it when the
+///   code says so (not for the marker checks' `probe_failed`)
+/// * `log` - The run log, if one was written
+pub(super) fn code_diagnosis(
+    id: &str,
+    code: Code,
+    site_test: bool,
+    log: Option<&Path>,
+) -> Option<String> {
+    if site_test && site_test_diagnoses(code) {
         return Some(format!("apvm site test {id}"));
     }
     log.map(|log| format!("see the run log {}", printable(&log.display().to_string())))

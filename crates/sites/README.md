@@ -233,7 +233,7 @@ one cannot be built (plan §6.1). sshd runs commands through the login shell
 | `Script` | stdin delivery: the remote command is `sh -s`, the script travels on stdin, and values are POSIX-quoted (`quote`), so they may hold any character but NUL |
 | `UploadScript` | upload delivery (stdin carries a file): `sh -c '<script>'`, parsed by the login shell, so its values must match `^[A-Za-z0-9._/+-]+$` and its one-line template has neither `\\` nor `\'` |
 | `Identity` | who runs a command: the login user, `sudo -n -u U [-g G] --` or `runuser -u U -g G --`; names follow the user rule (`AccountName`) |
-| `RootCommand` + `RootAccess` | the closed set of root commands, through `sudo -n -u root --` or a root login: `stat` of a directory (uid, gid, mode, file type, then the names, one per line) or of a plugin entry (its file type), and the guarded `chown -R -P -h --from=+F:+FG -- +U:+G` of `mirror-root` sites (numeric ids: GNU `chown` would read a bare `1001` as a user name first) |
+| `RootCommand` + `RootAccess` | the closed set of root commands, through `sudo -n -u root --` or a root login: only `stat` of a directory (uid, gid, mode, file type, then the names, one per line), the probe's fallback. apvm never changes anything as root (no `chown`: see § Ownership) |
 | `WpCli` | `env -u EDITOR -u PHPRC … -u WP_CONFIG_PATH WP_CLI_CONFIG_PATH=/dev/null PAGER=cat <wp_cli> --skip-packages --exec='umask(umask() & ~0<g>);' --path=… [--url=…] [--user=<id>] <args>`, with `<g>` from the plugins directory's `FileMode`. `env -u` removes the 18 variables that make WP-CLI 2.12 or PHP load code, run another program or behave differently (`WP_CLI_REQUIRE`, `EDITOR`, `WP_CLI_CACHE_DIR`, `WP_CLI_EARLY_REQUIRE`, `PHPRC`, `PHP_INI_SCAN_DIR`, `WP_CLI_ALLOW_ROOT`, …). Arguments may hold any character but NUL, but cannot set a WP-CLI global parameter (WP-CLI reads them anywhere, even after `--`) other than plan §6.12's overrides: `--url=…` (a valid site URL), `--user=…`, `--skip-plugins[=…]`, `--skip-themes[=…]`, `--debug[=…]`, `--quiet` |
 | `Nonce` | the per-call random marker; only stdout after its line is the payload |
 | `StagingDir` | `<remote_tmp_dir>/apvm.XXXXXXXXXX`, a direct child of the temporary directory; built only from what `mktemp -d` printed (`from_mktemp`), the only directory staging's `rm -rf` removes |
@@ -599,6 +599,35 @@ action and one `Verify` predicate each, with `guards`), notes and warnings.
   it (`hello.php` and `hello/x.php`), the plan warns
   (`PlanWarning::NoLoadSkipsOthers`): they are not loaded either.
 
+## Ownership (`ops::ownership`)
+
+Plan §6.8. Each plugin's folder (or single file) must have the plugins
+directory's owner `U`, group `G` and group bits. The check is one script
+as the site's identity: a constant `sh -c` (`LIST`) running `find` with
+numeric `-uid`/`-gid`, keeping `find`'s own status (an unreadable subtree
+is an offender, never clean). Owner and group only before a removal; also
+the group bits and `o+w` entries (warned, never changed) otherwise.
+
+Repairs run **as the identity only** (never a root identity, even on an
+`allow_root` site): `chgrp -R -h -- +G` when it owns every entry, then
+`find -type d|f -exec chmod g+…` for missing bits, each re-checked. **apvm never runs `chown` (or anything that changes files) as
+root**: root's `chown -R` checks and changes entries by name, one at a
+time, so the site's own PHP, which can rename inside a group-writable
+`plugins/`, could swap paths in between and have root re-own files
+outside the plugin (verified with strace on coreutils 9.7). A foreign
+owner is `ownership_unfixable` with the commands an administrator can
+review and run as root (`OwnershipReport::commands`, each safe to copy:
+`l=$(find T ! -type d -links +1 -print) && test -z "$l" && chown -R -P
+-h -- +U:+G T`, so the `chown` runs only without multi-linked files),
+on the plugins directory, its parents and the plugin only while no process of another account can write there: stop PHP-FPM or the web server, cron/WP-Cron, and FTP/SFTP sessions of the site's users.
+
+Policies (`Site::ownership`): `mirror` (default) repairs as above,
+`check` reports only, `off` skips; `mirror-root` is deprecated, still
+accepted, and acts as `mirror` (its reports say so). A `find` without
+`-uid` (busybox) skips the check before a removal with
+`ItemWarning::OwnershipUnsupported` and fails other checks closed, with no
+administrator commands and the advice to install GNU findutils.
+
 ## Staging (`ops::staging`, `remote::staging`)
 
 Plan §6.6. `StagingSite::new(&probe, &site)` → `Staging::create` →
@@ -633,6 +662,61 @@ verification }`) → `remove(self)`, which callers run on every path after
 - **Warnings** (`StagingWarning`, never fatal): `SweepFailed` (the sweep's
   last stderr line, the `apvm: ` prefix dropped), `SweepSkipped`,
   `SpaceUnknown`, `NoChecksumTool`, `CleanupFailed`.
+
+## Site lock (`ops::lock`, `remote::lock`)
+
+Plan §6.13. `SiteManager::apply` takes it per site after the re-probe and
+before the first step (`SessionOptions::with_lock_wait`, default 60 s).
+
+- **Lock:** `<remote_tmp_dir>/apvm-lock-<16 hex of SHA-256(plugins dir)>`
+  (`LockName`), keyed on the probe's physical plugins directory, so sites
+  that are one install (one server, one plugins dir) share it when their
+  `remote_tmp_dir` is the same (`PlanWarning::SameInstall`); with another
+  `remote_tmp_dir` they would not be serialized, so `plan` fails each of
+  them (`invalid_input`). `mkdir -m 700` as the identity, behind the
+  staging guard (shared walk: `remote::tmp_guard`); a `holder` file with a
+  random token, local `user@host`, pid, operation, server start time.
+- **Busy:** polls (1, 2, 4, then 5 s) until the wait ends, each new holder
+  shown (a `SiteStep` event), then `site_locked`: the site's acting items
+  are blocked, nothing ran. Another account's entry or a non-directory at
+  the name is reported, never removed.
+- **Heartbeat:** stale = 30 min since taken or last refreshed (the dir's
+  mtime). The executor calls `SiteLock::keep` when each step starts,
+  between a read's `plugin list` and `REGULAR_PLUGINS`, before its command
+  and before the verifying re-read: at most every
+  `REFRESH_EVERY` (2 min) a `refresh` (`touch`, then owner and token
+  checked again; exit 0 only if still this run's), so the lock's age stays
+  under 2 min + one call. Gone, another holder's, or a failed refresh: the site's
+  remaining items stop (`site_locked`: `blocked`, or `failed` once a step
+  ran); the release then reports what is there.
+- **Stale:** the identity's stale lock is broken
+  (`LockWarning::StaleRemoved`): moved into a private `apvm-lock-brk.*`
+  dir, removed only if its token is still the one read and it is still
+  stale (so a fresh lock taken meanwhile, even holder-less, is kept), else
+  put back with `mv -n -T` (never over a lock made meanwhile; without `-T`,
+  BSD, a plain `mv -n` once the name is free, a lock made in between then
+  gets it as `<name>/l`, reported). A lock released between a failed
+  `mkdir` and the check is retried (3 tries). A holder that cannot be
+  written: a lock proven this run's by its token is removed (moved
+  aside, checked again); anything else only `rmdir`ed (it may be another
+  run's by then), else left to expire with a `left …` line, which
+  `may_remain` reports as `MayRemain`.
+- **Leftovers:** a break whose put-back was skipped (or a script killed
+  mid-break) leaves an `apvm-lock-brk.*` dir (0700, a holder file only;
+  the lock's name is free or another run's). Not swept automatically:
+  clutter only, rare, and a sweep would add a second recursive removal to
+  the script.
+- **Same host, two server entries:** sites under different inventory
+  server entries for one host are not grouped as one install (that needs
+  a host identity), so they are not refused; they still share one lock
+  path when their `remote_tmp_dir` is the same.
+- **Release:** only while the token is this run's (`Vanished`, `Replaced`,
+  `ReleaseFailed` warnings otherwise). After an in-flight command nothing
+  is sent: the lock is left to expire (`LeftInFlight`); a take whose call
+  failed after it was sent may leave it (`MayRemain`). Warnings land in
+  `SiteReport::warnings` and as `SiteWarning` events; never fatal.
+- **Manual** (P7.4's `site unlock`): `lock::read`, then `lock::remove` by
+  the shown holder's token.
 
 ## Errors
 
@@ -683,11 +767,16 @@ verification }`) → `remove(self)`, which callers run on every path after
   `already_installed`, `unmanaged_plugin`, `undetermined`,
   `variant_conflict`, `file_mods_disallowed`, `multisite_unsupported`,
   `dependency_cycle`, `wp_user_missing`, and `invalid_input` (`--network`
-  on a single site; `BlockReason::Unavailable`: an install, or an item that
-  is only an ownership check, which this build cannot run yet —
-  `SiteManager::plan` blocks them, so a dry run shows them).
+  on a single site; `BlockReason::Unavailable`: an install, which this
+  build cannot run yet — `SiteManager::plan` blocks it, so a dry run shows
+  it).
+- `ownership_unfixable`: a plugin's ownership still mismatches after the
+  repairs apvm may run (§ Ownership).
 - `insufficient_space`, `upload_corrupted`, `staging_failed`: staging's
   failures (`Error::Staging` with its `StagingFailure`);
+- `site_locked`: the site lock was busy for the whole wait, or a lock
+  command failed (`Error::Lock` with its `LockFailure`; an unsafe
+  `remote_tmp_dir` there is `staging_failed`);
 - `internal_error`: something that should not happen, such as a
   background task that panicked (`Error::Internal`; replaces a panic).
 
@@ -741,8 +830,8 @@ cargo test -p apvm-sites
   `PAGER=cat`, the removed variables and `/` as working directory, never
   run text after the script, and map 255 to 254; a script cut at any byte
   runs nothing; uploads stream 1 MiB byte for byte through every installed
-  login shell (fish, tcsh and csh too, where installed); GNU `stat` and
-  `chown` accept the root commands (Linux). Every child process is killed
+  login shell (fish, tcsh and csh too, where installed); GNU `stat`
+  accepts the root command (Linux). Every child process is killed
   after 30 s;
 - transports: capture limits at the exact boundary (8 MiB stdout, 1 MiB
   stderr) with truncation flags and 20 MiB drained without blocking;
@@ -839,6 +928,11 @@ SHA-256 in a `0700` directory owned by the identity (`ftpuser:www-data` on
 the FTP site), removed after success and failure, the stale sweep in a tmp
 whose name holds `.` and `+`, unsafe tmp dirs refused before `mktemp`, and
 no sweep in an identity-owned tmp others may write.
+
+`tests/lock_e2e.rs` (same gate; CI runs it): another run's lock makes an
+apply fail with `site_locked` or wait and then run, a stale lock of the
+identity broken and root's kept, and the lock left after an in-flight
+activation (slowed by a must-use plugin past the command timeout).
 
 `tests/inventory.rs` loads the example document of the plan through the
 public API; `tests/targets.rs` resolves targets and settings on it.
