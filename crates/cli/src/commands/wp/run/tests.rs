@@ -82,6 +82,27 @@ struct Fixture {
 impl Fixture {
     /// The fixture.
     fn new() -> Self {
+        Self::with(|_| {})
+    }
+
+    /// The fixture plus `shop-copy`, a second site on `shop`'s install
+    /// (same server and path), and group `dup` of both.
+    fn with_same_install() -> Self {
+        Self::with(|sites| {
+            sites
+                .add_site(Site::new("shop-copy", "srv", "/var/www/shop"))
+                .expect("site");
+            sites
+                .add_group(apvm_sites::Group::new(
+                    "dup",
+                    vec!["shop".into(), "shop-copy".into()],
+                ))
+                .expect("group");
+        })
+    }
+
+    /// The fixture, `extra` adding to the inventory before it is saved.
+    fn with(extra: impl FnOnce(&mut Inventory)) -> Self {
         let dir = TempDir::new().expect("temp dir");
         let inventory = dir.path().join("inventory.json");
         let mut sites = Inventory::new();
@@ -99,6 +120,7 @@ impl Fixture {
                 vec!["shop".into(), "blog".into()],
             ))
             .expect("group");
+        extra(&mut sites);
         io::save(&inventory, &sites).expect("save");
         let logs = dir.path().join("logs");
         Self {
@@ -614,6 +636,161 @@ fn a_declined_confirmation_runs_nothing_and_exits_0() {
     let document: Value = serde_json::from_str(&json.console.out).expect("one document");
     assert_eq!(document["aborted"], true);
     assert!(json.console.err.contains(ABORTED), "{}", json.console.err);
+}
+
+/// What a same-install selection warning says (`TargetWarning`'s words).
+const SAME_INSTALL: &str = "are the same WordPress install";
+
+/// A may-write report from `shop` and `shop-copy`.
+fn written_twice() -> RunReport {
+    let mut written = report(vec![ran_ok("shop"), ran_ok("shop-copy")]);
+    written.classification = WpClassification::MayWrite;
+    written
+}
+
+#[test]
+fn a_question_is_preceded_by_the_same_install_warning_said_once() {
+    let fixture = Fixture::with_same_install();
+    let ran = run_with(
+        &fixture,
+        &["-g", "dup", "--", "cache", "flush"],
+        written_twice(),
+        Some(true),
+    );
+    assert_eq!(ran.exit(), 0);
+    assert_eq!(ran.console.asked.len(), 1);
+    assert_eq!(
+        ran.console.err.matches(SAME_INSTALL).count(),
+        1,
+        "{}",
+        ran.console.err
+    );
+    assert!(ran.console.err.contains("apvm works on it once per site"));
+    // Already said before the question: not repeated under the blocks.
+    assert!(
+        !ran.console.out.contains(SAME_INSTALL),
+        "{}",
+        ran.console.out
+    );
+    assert!(ran.console.out.contains("── shop-copy · exit 0\n"));
+}
+
+#[test]
+fn the_same_install_warning_is_said_when_nobody_can_answer_or_the_answer_is_no() {
+    let fixture = Fixture::with_same_install();
+    let args = ["-g", "dup", "--", "cache", "flush"];
+    let refused = run_with(&fixture, &args, written_twice(), None);
+    assert_eq!(
+        refused.result.as_ref().unwrap_err().code(),
+        "confirmation_required"
+    );
+    assert!(refused.calls.is_none());
+    assert_eq!(refused.console.err.matches(SAME_INSTALL).count(), 1);
+
+    let declined = run_with(&fixture, &args, written_twice(), Some(false));
+    assert_eq!(declined.exit(), 0);
+    assert!(declined.calls.is_none());
+    assert_eq!(declined.console.out, ABORTED);
+    assert_eq!(declined.console.err.matches(SAME_INSTALL).count(), 1);
+
+    // With --json the warning still precedes the question (stderr), and
+    // the aborted document stays the only output.
+    let json = run_with(
+        &fixture,
+        &["-g", "dup", "--json", "--", "cache", "flush"],
+        written_twice(),
+        Some(false),
+    );
+    assert_eq!(json.console.err.matches(SAME_INSTALL).count(), 1);
+    let document: Value = serde_json::from_str(&json.console.out).expect("one document");
+    assert_eq!(document["aborted"], true);
+}
+
+#[test]
+fn without_a_question_the_same_install_warning_waits_for_the_report() {
+    let fixture = Fixture::with_same_install();
+    for args in [
+        &["-g", "dup", "-y", "--", "cache", "flush"][..],
+        &["-g", "dup", "--", "option", "get", "x"][..],
+    ] {
+        let ran = run_with(&fixture, args, written_twice(), Some(true));
+        assert!(ran.console.asked.is_empty(), "{args:?}");
+        assert!(
+            !ran.console.err.contains(SAME_INSTALL),
+            "{}",
+            ran.console.err
+        );
+        assert_eq!(
+            ran.console.out.matches(SAME_INSTALL).count(),
+            1,
+            "{}",
+            ran.console.out
+        );
+    }
+}
+
+#[test]
+fn the_warning_is_printed_before_the_question_is_asked() {
+    let parsed = parse(&["-g", "dup", "--", "cache", "flush"]).expect("parses");
+    let request = parsed.request().expect("request");
+    let warning = TargetWarning::SameWordPress {
+        sites: vec!["shop".into(), "shop-copy".into()],
+        host: "h".into(),
+        port: None,
+        user: None,
+        proxy_jump: None,
+        ssh_config_file: None,
+        path: "/var/www/shop".into(),
+    };
+    let events = RefCell::new(Vec::new());
+    let mut out = |text: &str| events.borrow_mut().push(format!("out {text}"));
+    let mut err = |text: &str| events.borrow_mut().push(format!("err {text}"));
+    let mut ask = |question: &str| {
+        events.borrow_mut().push(format!("ask {question}"));
+        Ok(Some(true))
+    };
+    let mut console = Console {
+        out: &mut out,
+        err: &mut err,
+        ask: &mut ask,
+    };
+    let consent = parsed.confirmed(
+        &request,
+        &["shop", "shop-copy"],
+        std::slice::from_ref(&warning),
+        &mut console,
+    );
+    assert_eq!(consent.expect("asked"), Consent::Given);
+    let events = events.into_inner();
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert!(events[0].starts_with("err ") && events[0].contains(SAME_INSTALL));
+    assert!(events[1].starts_with("ask Run `wp cache flush` on 2 sites"));
+}
+
+#[test]
+fn end_warnings_drop_same_install_only_after_a_text_question() {
+    let same = TargetWarning::SameWordPress {
+        sites: vec!["a".into(), "b".into()],
+        host: "h".into(),
+        port: None,
+        user: None,
+        proxy_jump: None,
+        ssh_config_file: None,
+        path: "/p".into(),
+    };
+    let empty = TargetWarning::NoSites {
+        kind: apvm_sites::EntityKind::Group,
+        id: "none".into(),
+    };
+    let all = [same.clone(), empty.clone()];
+    assert_eq!(end_warnings(&all, Consent::Given, false), [empty]);
+    for (consent, json) in [
+        (Consent::Given, true),
+        (Consent::NotAsked, false),
+        (Consent::NotAsked, true),
+    ] {
+        assert_eq!(end_warnings(&all, consent, json), all, "{consent:?} {json}");
+    }
 }
 
 #[test]

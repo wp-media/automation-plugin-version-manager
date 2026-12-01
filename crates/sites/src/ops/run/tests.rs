@@ -327,6 +327,28 @@ fn labels_show_word_boundaries() {
 }
 
 #[test]
+fn labels_tell_look_alike_words_apart() {
+    let label = |args: &[&str]| WpRun::new(args).unwrap().label();
+    // A no-break space (and other Unicode whitespace) is escaped and
+    // quoted, so it never reads as a space or a word boundary.
+    assert_eq!(label(&["eval", "a\u{a0}b"]), "wp eval 'a\\u{a0}b'");
+    assert_ne!(label(&["eval", "a\u{a0}b"]), label(&["eval", "a b"]));
+    assert_eq!(label(&["eval", "a\u{3000}b"]), "wp eval 'a\\u{3000}b'");
+    assert_eq!(label(&["eval", "a\u{2003}"]), "wp eval 'a\\u{2003}'");
+    assert_eq!(label(&["eval", "a\tb"]), "wp eval 'a\\u{9}b'");
+    // A typed backslash is doubled, so a literal `\u{a}` differs from a
+    // real newline.
+    assert_eq!(label(&["eval", "a\\u{a}b"]), "wp eval 'a\\\\u{a}b'");
+    assert_eq!(label(&["eval", "a\nb"]), "wp eval 'a\\u{a}b'");
+    assert_eq!(label(&["eval", "C:\\x"]), "wp eval 'C:\\\\x'");
+    // An empty argument shows as ''; a quote next to escapes stays POSIX.
+    assert_eq!(label(&["option", "get", ""]), "wp option get ''");
+    assert_eq!(label(&["eval", "'\u{a0}"]), "wp eval ''\\''\\u{a0}'");
+    // Non-whitespace Unicode stays as typed.
+    assert_eq!(label(&["option", "get", "café"]), "wp option get café");
+}
+
+#[test]
 fn the_run_timeout_never_outlives_the_lock() {
     let secs = |s: u64| Duration::from_secs(s);
     // The request's own (already bounded) wins.
