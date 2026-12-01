@@ -46,3 +46,5 @@ chrono = { workspace = true }
 rusqlite = { workspace = true }
 # Temp inventory files for the site-inventory unit tests.
 tempfile = { workspace = true }
+# Writes the plugin zips the install unit tests inspect.
+zip = { workspace = true }

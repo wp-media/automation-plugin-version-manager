@@ -18,20 +18,31 @@ export const FAKES = join(dirname(fileURLToPath(import.meta.url)), '..', 'tests'
 
 /**
  * The real tools the "server" may run: the probe's, the site lock's script
- * (plan §6.13) and the ownership check and repairs (plan §6.8).
+ * (plan §6.13), the ownership check and repairs (plan §6.8) and staging
+ * (plan §6.6; no checksum tool, so uploads are checked by size, a warning).
  */
 export const TOOLS = [
   'sh', 'id', 'stat', 'readlink', 'printenv', 'env', 'test', 'df', 'grep', 'cat', 'sleep',
   'ls', 'mkdir', 'mv', 'rm', 'rmdir', 'mktemp', 'find', 'sed', 'head', 'date', 'touch',
-  'chgrp', 'chmod',
+  'chgrp', 'chmod', 'tee', 'wc', 'awk',
 ];
 
 /**
- * A test of a read that retries an unreachable site (after 1 s and 3 s), or
- * of up to three lab reads: each is a few fake-ssh calls, ~0.1 s apiece when
- * idle but up to ~3.5 s measured under heavy load (every exec scanned).
+ * The wall time budgeted for one lab-backed SiteManager call: a probe (five
+ * fake-ssh calls) and its commands, up to ~8 fake-ssh calls of dozens of
+ * execs each. Idle: ~0.1 s per fake-ssh call, ~1.5 s per SiteManager call.
+ * Measured with an endpoint scanner checking every exec: up to 3.7 s per
+ * fake-ssh call, ~7 s per probe, 9–11 s per run, over 8 s per `isActive()`.
+ * 20 s is ~2× the worst measured call, and one call still fits vitest's 30 s
+ * default. Test budgets are small multiples of it: a real hang still fails.
  */
-export const RETRY_TEST_TIMEOUT_MS = 25_000;
+export const LAB_CALL_WORST_MS = 20_000;
+
+/**
+ * A test of up to three lab calls, or of a read that retries an unreachable
+ * site (1 s and 3 s of delays; a refused connection fails fast) beside them.
+ */
+export const RETRY_TEST_TIMEOUT_MS = 3 * LAB_CALL_WORST_MS;
 
 /** Where `program` is on this machine's PATH. */
 export function which(program: string): string | undefined {

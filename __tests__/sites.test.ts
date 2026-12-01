@@ -9,6 +9,7 @@ import { removeBestEffort } from './cleanup.js';
 import { CLEAN_EXIT, exitOf, PROCESS_PRELUDE, runStrictNode, stopAll } from './processes.js';
 import {
   FAKES,
+  LAB_CALL_WORST_MS,
   Lab,
   RETRY_TEST_TIMEOUT_MS,
   missingTool,
@@ -20,6 +21,15 @@ import {
 
 // SiteManager — the read path from Node, hermetically (plan §12; the lab:
 // ./sites-lab.ts).
+
+/** How long the throwing-onEvent child may run: three lab calls (probe, list, status). */
+const ON_EVENT_CHILD_TIMEOUT_MS = 3 * LAB_CALL_WORST_MS;
+
+/**
+ * The throwing-onEvent test's timeout: the child blocks the test while it
+ * runs (spawnSync), so above its limit, with 10 s for Node's start and exit.
+ */
+const ON_EVENT_TEST_TIMEOUT_MS = ON_EVENT_CHILD_TIMEOUT_MS + 10_000;
 
 /** `plugin list` of a site with BackWPup free and pro, Akismet, a must-use plugin and a drop-in. */
 const PLUGINS = JSON.stringify([
@@ -193,16 +203,20 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
     RETRY_TEST_TIMEOUT_MS,
   );
 
-  it('listPlugins() filters by project, slug and status', async () => {
-    const sites = manager();
-    const byProject = await sites.listPlugins({ groups: ['qa'] }, { project: 'backwpup' });
-    expect(byProject.sites.map((s) => s.site)).toStrictEqual(['de', 'en']);
-    expect(byProject.sites[0].plugins!.map((p) => p.name)).toStrictEqual(['backwpup', 'backwpup-pro']);
-    const active = await sites.listPlugins({ sites: ['de'] }, { status: JsPluginStatus.Active });
-    expect(active.sites[0].plugins!.map((p) => p.name)).toStrictEqual(['backwpup']);
-    const bySlug = await sites.listPlugins({ sites: ['de'] }, { slugs: ['akismet'] });
-    expect(bySlug.sites[0].plugins!.map((p) => p.name)).toStrictEqual(['akismet']);
-  });
+  it(
+    'listPlugins() filters by project, slug and status',
+    async () => {
+      const sites = manager();
+      const byProject = await sites.listPlugins({ groups: ['qa'] }, { project: 'backwpup' });
+      expect(byProject.sites.map((s) => s.site)).toStrictEqual(['de', 'en']);
+      expect(byProject.sites[0].plugins!.map((p) => p.name)).toStrictEqual(['backwpup', 'backwpup-pro']);
+      const active = await sites.listPlugins({ sites: ['de'] }, { status: JsPluginStatus.Active });
+      expect(active.sites[0].plugins!.map((p) => p.name)).toStrictEqual(['backwpup']);
+      const bySlug = await sites.listPlugins({ sites: ['de'] }, { slugs: ['akismet'] });
+      expect(bySlug.sites[0].plugins!.map((p) => p.name)).toStrictEqual(['akismet']);
+    },
+    RETRY_TEST_TIMEOUT_MS,
+  );
 
   it('apvm.sites() uses the instance’s project hints', async () => {
     const apvm = await Apvm.create({});
@@ -391,7 +405,8 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
 
   it('a throwing or rejecting onEvent neither breaks the run nor leaves an exception pending', () => {
     // Strict Node-API exception policy: an exception left pending crashes the child.
-    const child = runStrictNode(`
+    const child = runStrictNode(
+      `
       const { SiteManager } = require(ADDON);
       const { inventory, control } = ${JSON.stringify({ inventory, control })};
       const escaped = [];
@@ -408,7 +423,10 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
         await new Promise((resolve) => setTimeout(resolve, 100));
         console.log(JSON.stringify({ probe: probe.ok, list: list.ok, status: status.verdict, called: calls > 3, escaped }));
       })().catch((e) => { console.error(e); process.exitCode = 2; });
-    `);
+    `,
+      undefined,
+      ON_EVENT_CHILD_TIMEOUT_MS,
+    );
     expect(exitOf(child)).toStrictEqual(CLEAN_EXIT);
     expect(JSON.parse(String(child.stdout))).toStrictEqual({
       probe: true,
@@ -417,7 +435,7 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
       called: true,
       escaped: [],
     });
-  });
+  }, ON_EVENT_TEST_TIMEOUT_MS);
 
   describe('a stalled probe’s ssh', () => {
     let stallInventory = '';
