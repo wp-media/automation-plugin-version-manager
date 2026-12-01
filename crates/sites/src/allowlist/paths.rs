@@ -292,7 +292,7 @@ const WP_CLI_OVERRIDES: &str =
 /// How WP-CLI reads an argument that starts with `--` (its
 /// `Configurator::extract_assoc`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WpCliOption<'a> {
+pub(crate) enum WpCliOption<'a> {
     /// `--<name>`: the parameter set to true.
     Flag(&'a str),
     /// `--no-<name>`: the parameter set to false.
@@ -311,7 +311,7 @@ enum WpCliOption<'a> {
 /// # Returns
 ///
 /// The option form and its name, or `None` for a positional argument.
-fn wp_cli_option(arg: &str) -> Option<WpCliOption<'_>> {
+pub(crate) fn wp_cli_option(arg: &str) -> Option<WpCliOption<'_>> {
     let rest = arg.strip_prefix("--")?;
     if let Some((name, _)) = rest.split_once('=') {
         return (!name.is_empty()).then_some(WpCliOption::Value(name));

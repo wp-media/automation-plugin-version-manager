@@ -107,6 +107,11 @@ fn every_reason_has_words_and_a_json_kind() {
         ),
         (Reason::Delete, "delete", "deletes plugin files (data kept)"),
         (Reason::Replace, "replace", "replaces plugin files"),
+        (
+            Reason::NetworkRestore,
+            "network_restore",
+            "re-activates a plugin network-wide",
+        ),
     ];
     for (reason, kind, text) in all {
         assert_eq!((reason.kind(), reason.text()), (kind, text));
@@ -139,4 +144,19 @@ fn the_gate_matrix() {
             "{needed} {dry_run} {yes}"
         );
     }
+}
+
+#[test]
+fn a_restore_widened_to_the_network_asks() {
+    let rows = [("akismet/akismet.php", "inactive", "5.3")];
+    let plan = plan_of(activate(&["akismet"]), &[site("s", &rows)]);
+    let mut site_plan = plan.sites()[0].clone();
+    assert_eq!(site_reasons(&site_plan).count(), 0);
+    site_plan
+        .warnings
+        .push(apvm_sites::ops::model::PlanWarning::NetworkOnlyRestore {
+            slug: slug("akismet"),
+        });
+    let reasons: Vec<Reason> = site_reasons(&site_plan).collect();
+    assert_eq!(reasons, [Reason::NetworkRestore]);
 }
