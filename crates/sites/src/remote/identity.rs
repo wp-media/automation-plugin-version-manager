@@ -175,7 +175,7 @@ impl RootAccess {
 /// A numeric owner: user id and group id. Commands only ever get numeric
 /// ids, written `+<id>` so that GNU tools never read them as names: a name
 /// cannot resolve to another account.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OwnerIds {
     /// The user id.
     pub uid: u32,

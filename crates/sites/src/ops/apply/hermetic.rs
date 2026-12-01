@@ -1,16 +1,24 @@
 //! Plans applied end to end through the real SSH transport, real shells,
 //! `fake-sudo` and `fake-wp` (plan §12, Unix only; the probe's
 //! [`Lab`]): [`SiteManager::plan`] then [`SiteManager::apply`], with
-//! `fake-wp` keeping the site's plugins in a state file.
+//! `fake-wp` keeping the site's plugins in a state file, and each plugin's
+//! folder on disk for the ownership step (plan §6.8: this machine's
+//! `find`, `sed`, `chgrp` and `chmod`).
 
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+
+use crate::inventory::OwnershipPolicy;
 use crate::ops::apply::tests::{activate, hints, named, result};
 use crate::ops::model::{OperationRequest, PlanOptions};
 use crate::ops::report::{Outcome, Report};
 use crate::progress::NullReporter;
-use crate::wp::probe::hermetic::{Lab, whoami};
+use crate::wp::probe::hermetic::{Lab, ids, whoami};
 use crate::{Code, SessionOptions, SiteManager, Targets};
 
-/// A lab whose site has `plugins` (`SLUG STATUS` lines), sudo allowed.
+/// A lab whose site has `plugins` (`SLUG STATUS` lines), sudo allowed;
+/// each plugin is a folder `SLUG/SLUG.php` (`0755`/`0644`, the user's
+/// own group), as the plugins directory (`0755`) expects.
 ///
 /// # Arguments
 ///
@@ -19,7 +27,37 @@ fn lab(plugins: &str) -> Option<Lab> {
     let lab = Lab::new()?;
     lab.sudo_policy(&[&format!("allow {}:*", whoami())]);
     std::fs::write(lab.root.join(".fake-wp/plugins"), plugins).unwrap();
+    for slug in plugins.lines().filter_map(|line| line.split(' ').next()) {
+        let folder = folder(&lab, slug);
+        std::fs::create_dir(&folder).unwrap();
+        let main = folder.join(format!("{slug}.php"));
+        std::fs::write(&main, "<?php\n").unwrap();
+        for (path, mode) in [(&folder, 0o755), (&main, 0o644)] {
+            std::os::unix::fs::chown(path, None, Some(ids().1)).unwrap();
+            set_mode(path, mode);
+        }
+    }
     Some(lab)
+}
+
+/// The folder of plugin `slug` in the lab.
+///
+/// # Arguments
+///
+/// * `lab` - The lab
+/// * `slug` - The plugin
+fn folder(lab: &Lab, slug: &str) -> PathBuf {
+    lab.root.join("wp-content/plugins").join(slug)
+}
+
+/// Set `path`'s mode.
+///
+/// # Arguments
+///
+/// * `path` - A file or directory
+/// * `mode` - Its mode
+fn set_mode(path: &std::path::Path, mode: u32) {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
 
 /// fake-wp's `plugins` file now.
@@ -38,8 +76,19 @@ fn plugins(lab: &Lab) -> String {
 /// * `lab` - The lab
 /// * `request` - What to do
 async fn run(lab: &Lab, request: OperationRequest) -> Report {
+    run_with(lab, request, OwnershipPolicy::Mirror).await
+}
+
+/// [`run`] on a site whose `ownership` is `policy`.
+///
+/// # Arguments
+///
+/// * `lab` - The lab
+/// * `request` - What to do
+/// * `policy` - The site's `ownership`
+async fn run_with(lab: &Lab, request: OperationRequest, policy: OwnershipPolicy) -> Report {
     let manager = SiteManager::new(
-        lab.inventory(|_| {}),
+        lab.inventory(|site| site.ownership = Some(policy)),
         hints(),
         SessionOptions::new(lab.ssh_options()),
     );
@@ -130,7 +179,11 @@ async fn a_removal_changes_files_and_a_failed_boot_is_reported() {
         },
     )
     .await;
-    assert_eq!(result(&report.sites[0], "akismet"), (Outcome::Done, None));
+    assert_eq!(
+        result(&report.sites[0], "akismet"),
+        (Outcome::Done, None),
+        "{report:?}"
+    );
     assert!(report.files_changed());
     assert_eq!(plugins(&lab), "hello inactive\n");
     // WordPress no longer boots once hello is active: failed, not undone.
@@ -142,4 +195,117 @@ async fn a_removal_changes_files_and_a_failed_boot_is_reported() {
     );
     assert!(!report.ok());
     assert_eq!(plugins(&lab), "hello active\n");
+}
+
+/// `apvm wp ownership` of `slug` (`fix`: `--fix`).
+///
+/// # Arguments
+///
+/// * `slug` - The plugin
+/// * `fix` - Repair
+fn ownership(slug: &str, fix: bool) -> OperationRequest {
+    OperationRequest::Ownership {
+        plugins: named(&[slug]),
+        fix,
+    }
+}
+
+/// The mode of `path`'s permission and special bits.
+///
+/// # Arguments
+///
+/// * `path` - A file or directory
+fn mode(path: &std::path::Path) -> u32 {
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+}
+
+#[tokio::test]
+async fn missing_group_bits_are_added_without_root_and_reported_when_check_only() {
+    let Some(lab) = lab("akismet inactive\n") else {
+        return;
+    };
+    let main = folder(&lab, "akismet").join("akismet.php");
+    set_mode(&main, 0o600);
+    // `check` reports, changes nothing.
+    let report = run_with(&lab, ownership("akismet", true), OwnershipPolicy::Check).await;
+    let item = &report.sites[0].items[0];
+    assert_eq!(
+        (item.outcome, item.code),
+        (Outcome::Failed, Some(Code::OwnershipUnfixable))
+    );
+    let owned = item.ownership.as_ref().unwrap();
+    assert_eq!(owned.findings.files.as_ref().map(|f| f.count), Some(1));
+    assert!(owned.repairs.is_empty());
+    assert_eq!(owned.commands.len(), 1, "{:?}", owned.commands);
+    assert!(owned.commands[0].ends_with("-type f -exec chmod g+r {} +"));
+    assert_eq!(mode(&main), 0o600);
+    // `off`: nothing runs, and the request says so.
+    let report = run_with(&lab, ownership("akismet", true), OwnershipPolicy::Off).await;
+    let item = &report.sites[0].items[0];
+    assert_eq!(item.outcome, Outcome::Done);
+    assert!(item.ownership.is_none());
+    assert_eq!(item.warnings.len(), 1);
+    // `mirror` repairs it as the identity: only group bits are added.
+    let report = run(&lab, ownership("akismet", true)).await;
+    let item = &report.sites[0].items[0];
+    assert_eq!((item.outcome, item.code), (Outcome::Done, None), "{item:?}");
+    assert_eq!(mode(&main), 0o640);
+    assert_eq!(item.steps_done.len(), 1);
+    assert!(item.steps_done[0].command.contains("-exec chmod g+r {} +"));
+    // Clean now: a check repairs nothing.
+    let report = run(&lab, ownership("akismet", false)).await;
+    let item = &report.sites[0].items[0];
+    assert_eq!((item.outcome, item.steps_done.len()), (Outcome::Done, 0));
+}
+
+#[tokio::test]
+async fn an_unreadable_tree_is_an_offender_never_clean() {
+    let Some(lab) = lab("akismet inactive\n") else {
+        return;
+    };
+    // An unreadable subtree is an offender, never clean.
+    let locked = folder(&lab, "akismet").join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::create_dir(locked.join("inner")).unwrap();
+    set_mode(&locked, 0o000);
+    let report = run(&lab, ownership("akismet", false)).await;
+    set_mode(&locked, 0o755);
+    let item = &report.sites[0].items[0];
+    if ids().0 != 0 {
+        assert_eq!(
+            (item.outcome, item.code),
+            (Outcome::Failed, Some(Code::OwnershipUnfixable)),
+            "{item:?}"
+        );
+        let owner = &item.ownership.as_ref().unwrap().findings.owner;
+        assert!(owner.error.is_some(), "{owner:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_group_mismatch_is_repaired_with_chgrp_as_the_owner() {
+    let Some(lab) = lab("akismet inactive\n") else {
+        return;
+    };
+    // Another group this user is in (skipped when it has none).
+    let out = std::process::Command::new("id").arg("-G").output().unwrap();
+    let groups = String::from_utf8(out.stdout).unwrap();
+    let Some(other) = groups
+        .split_whitespace()
+        .filter_map(|g| g.parse::<u32>().ok())
+        .find(|g| *g != ids().1)
+    else {
+        eprintln!("skipped: this user is in one group only");
+        return;
+    };
+    let main = folder(&lab, "akismet").join("akismet.php");
+    std::os::unix::fs::chown(&main, None, Some(other)).unwrap();
+    let report = run(&lab, ownership("akismet", true)).await;
+    let item = &report.sites[0].items[0];
+    assert_eq!((item.outcome, item.code), (Outcome::Done, None), "{item:?}");
+    use std::os::unix::fs::MetadataExt;
+    assert_eq!(std::fs::metadata(&main).unwrap().gid(), ids().1);
+    let owned = item.ownership.as_ref().unwrap();
+    assert_eq!(owned.repairs.len(), 1);
+    assert!(owned.repairs[0].command.starts_with("chgrp -R -h -- +"));
 }
