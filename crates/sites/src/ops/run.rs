@@ -171,10 +171,12 @@ impl WpRun {
     }
 
     /// The command for people and events: `wp` and the arguments, control
-    /// and invisible characters escaped (`wp eval 'a\u{a}b'` stays one
-    /// line).
+    /// and invisible characters escaped (`wp eval a\u{a}b` stays one line),
+    /// a word that is empty or holds a space or a quote in POSIX single
+    /// quotes, so word boundaries show (`wp option update blogname 'My
+    /// Blog' ''`).
     pub fn label(&self) -> String {
-        let words: Vec<String> = self.args.iter().map(|arg| printable(arg)).collect();
+        let words: Vec<String> = self.args.iter().map(|arg| label_word(arg)).collect();
         format!("wp {}", words.join(" "))
     }
 
@@ -197,6 +199,20 @@ impl WpRun {
         }
         Ok(())
     }
+}
+
+/// One argument as [`WpRun::label`] shows it: [`printable`], in single
+/// quotes (`'` as `'\''`) when it is empty or holds a space or a quote.
+///
+/// # Arguments
+///
+/// * `arg` - The argument
+fn label_word(arg: &str) -> String {
+    let shown = printable(arg);
+    if !arg.is_empty() && !arg.contains([' ', '\'', '"']) {
+        return shown;
+    }
+    format!("'{}'", shown.replace('\'', "'\\''"))
 }
 
 /// An [`Error::InvalidInput`] about a `wp run` request.

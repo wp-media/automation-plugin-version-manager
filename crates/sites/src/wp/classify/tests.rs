@@ -464,3 +464,46 @@ fn runs_php_is_eval_or_eval_file_as_the_command_only() {
     }
     assert!(!runs_php::<&str>(&[]));
 }
+
+#[test]
+fn arguments_too_long_for_one_remote_command_are_refused_without_quoting_them() {
+    let max = allowlist::WP_CLI_ARG_MAX_BYTES;
+    let longest = "a".repeat(max);
+    assert_eq!(
+        classify(&["option", "get", longest.as_str()]),
+        WpClassification::ReadOnly
+    );
+    let over = format!("{longest}a");
+    let refused = refusal(&["option", "get", over.as_str()]);
+    assert_eq!(
+        refused,
+        Refusal::ArgumentTooLong {
+            index: 2,
+            bytes: max + 1
+        }
+    );
+    assert_eq!(refused.index(), Some(2));
+    // The message is short: the argument itself is not in it.
+    assert!(refused.to_string().len() < 200, "{refused}");
+    // A long argument is refused for its length even when it is also a
+    // refused global parameter.
+    let exec = format!("--exec={over}");
+    assert!(matches!(
+        refusal(&["eval", exec.as_str()]),
+        Refusal::ArgumentTooLong { index: 1, .. }
+    ));
+    // Each argument fits, but not all of them together.
+    let count = allowlist::WP_CLI_ARGS_MAX_BYTES / max;
+    let mut args = vec!["option", "get"];
+    args.extend(vec![longest.as_str(); count]);
+    assert!(
+        9 + count * max > allowlist::WP_CLI_ARGS_MAX_BYTES,
+        "the case is over"
+    );
+    let refused = refusal(&args);
+    assert!(
+        matches!(refused, Refusal::TooLong { bytes } if bytes == 9 + count * max),
+        "{refused}"
+    );
+    assert_eq!(refused.index(), None);
+}

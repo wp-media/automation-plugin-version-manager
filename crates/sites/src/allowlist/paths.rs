@@ -6,6 +6,15 @@ use crate::problem::Scope;
 
 /// Longest path accepted, in bytes (Linux `PATH_MAX`).
 const PATH_MAX_BYTES: usize = 4096;
+/// Longest WP-CLI argument accepted, in bytes: Linux's per-argument limit
+/// (`MAX_ARG_STRLEN`, 128 KiB with the final NUL). A longer one makes the
+/// remote `exec` fail (`Argument list too long`, exit 126), which would
+/// read as WP-CLI's own status.
+pub(crate) const WP_CLI_ARG_MAX_BYTES: usize = 128 * 1024 - 1;
+/// Most bytes all WP-CLI arguments of one command may take together: half
+/// of Linux's usual 2 MiB `ARG_MAX` (the default 8 MiB stack / 4), which
+/// leaves room for apvm's own arguments and the environment.
+pub(crate) const WP_CLI_ARGS_MAX_BYTES: usize = 1024 * 1024;
 /// Longest variant marker path accepted, in bytes.
 const MARKER_PATH_MAX_BYTES: usize = 1024;
 /// Longest variant marker needle accepted, in bytes.
@@ -330,13 +339,15 @@ pub(crate) fn wp_cli_option(arg: &str) -> Option<WpCliOption<'_>> {
 /// `--ssh` or `--http` would target another site, and `--no-skip-packages`
 /// would undo apvm's own setting. A `--url=…` value must be a valid site
 /// URL. A first argument starting with `@` (an
-/// alias) is refused too.
+/// alias) is refused too, and so is one longer than
+/// [`WP_CLI_ARG_MAX_BYTES`].
 ///
 /// # Arguments
 ///
 /// * `arg` - The argument
 /// * `first` - Whether it is the first argument after apvm's own
 pub(crate) fn wp_cli_arg(arg: &str, first: bool) -> Rule {
+    wp_cli_arg_len(arg.len())?;
     if arg.contains('\0') {
         return Err("contains U+0000 (NUL)".into());
     }
@@ -360,6 +371,38 @@ pub(crate) fn wp_cli_arg(arg: &str, first: bool) -> Rule {
         ));
     }
     url_override(arg)
+}
+
+/// A WP-CLI argument of `bytes` must fit one argument of a remote command
+/// ([`WP_CLI_ARG_MAX_BYTES`]).
+///
+/// # Arguments
+///
+/// * `bytes` - The argument's length in bytes
+pub(crate) fn wp_cli_arg_len(bytes: usize) -> Rule {
+    if bytes > WP_CLI_ARG_MAX_BYTES {
+        return Err(format!(
+            "is {bytes} bytes; at most {WP_CLI_ARG_MAX_BYTES} fit in one argument of a remote \
+             command"
+        ));
+    }
+    Ok(())
+}
+
+/// WP-CLI arguments of `bytes` together must fit one remote command
+/// ([`WP_CLI_ARGS_MAX_BYTES`]).
+///
+/// # Arguments
+///
+/// * `bytes` - The arguments' total length in bytes
+pub(crate) fn wp_cli_args_len(bytes: usize) -> Rule {
+    if bytes > WP_CLI_ARGS_MAX_BYTES {
+        return Err(format!(
+            "are {bytes} bytes together; at most {WP_CLI_ARGS_MAX_BYTES} fit in one remote \
+             command"
+        ));
+    }
+    Ok(())
 }
 
 /// The value of a `--url=…` override must pass the same rule as a site URL:
@@ -736,6 +779,26 @@ mod tests {
     /// [`wp_cli_arg`] as a rule for a later argument.
     fn later_wp_cli_arg(arg: &str) -> Rule {
         wp_cli_arg(arg, false)
+    }
+
+    #[test]
+    fn wp_cli_args_fit_one_remote_argument() {
+        let longest = "a".repeat(WP_CLI_ARG_MAX_BYTES);
+        assert_eq!(later_wp_cli_arg(&longest), Ok(()));
+        let reason = later_wp_cli_arg(&format!("{longest}a")).unwrap_err();
+        assert_eq!(
+            reason,
+            format!(
+                "is {} bytes; at most {WP_CLI_ARG_MAX_BYTES} fit in one argument of a remote \
+                 command",
+                WP_CLI_ARG_MAX_BYTES + 1
+            )
+        );
+        // Bytes, not characters: 'é' is two.
+        let wide = "é".repeat(WP_CLI_ARG_MAX_BYTES / 2 + 1);
+        assert!(later_wp_cli_arg(&wide).is_err());
+        assert_eq!(wp_cli_args_len(WP_CLI_ARGS_MAX_BYTES), Ok(()));
+        assert!(wp_cli_args_len(WP_CLI_ARGS_MAX_BYTES + 1).is_err());
     }
 
     #[test]

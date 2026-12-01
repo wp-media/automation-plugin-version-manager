@@ -500,7 +500,57 @@ fn may_write_without_a_terminal_needs_yes() {
         let failure = ran.result.unwrap_err();
         assert_eq!(failure.code(), "confirmation_required");
         assert!(failure.to_string().contains("pass -y"), "{failure}");
+        // Nobody was asked, so nothing about the question was printed.
+        assert!(ran.console.err.is_empty(), "{}", ran.console.err);
     }
+    let json = run_with(
+        &fixture,
+        &["-g", "qa", "--json", "--", "cache", "flush"],
+        written(),
+        None,
+    );
+    assert_eq!(json.exit(), 1);
+    assert!(json.console.err.is_empty(), "{}", json.console.err);
+    // `execute` prints the failure's document (print_json_failure).
+    assert_eq!(json.result.unwrap_err().code(), "confirmation_required");
+}
+
+#[test]
+fn a_question_names_at_most_ten_sites() {
+    assert_eq!(ids_text(&["a"]), "a");
+    let ten: Vec<String> = (1..=10).map(|n| format!("s{n}")).collect();
+    let ten: Vec<&str> = ten.iter().map(String::as_str).collect();
+    assert_eq!(ids_text(&ten), ten.join(", "));
+    let mut twelve = ten.clone();
+    twelve.extend(["s11", "s12"]);
+    assert_eq!(ids_text(&twelve), format!("{} and 2 more", ten.join(", ")));
+    let request = WpRun::new(&["cache", "flush"]).unwrap();
+    assert_eq!(
+        question(&request, &["shop"]),
+        "Run `wp cache flush` on 1 site: shop (may write)?"
+    );
+}
+
+#[test]
+fn an_argument_too_long_for_the_remote_command_is_refused_before_connecting() {
+    let fixture = Fixture::new();
+    let long = "a".repeat(140_000);
+    let ran = run_with(
+        &fixture,
+        &["-s", "shop", "--", "option", "get", &long],
+        report(Vec::new()),
+        None,
+    );
+    assert_eq!(ran.exit(), 255);
+    assert!(ran.calls.is_none());
+    let failure = ran.result.unwrap_err();
+    assert_eq!(failure.code(), "invalid_input");
+    let message = failure.to_string();
+    assert!(
+        message.contains("<WP-CLI ARGS>[2]: argument 2 is 140000 bytes"),
+        "{message}"
+    );
+    assert!(message.len() < 300, "the argument is not quoted back");
 }
 
 #[test]
@@ -526,16 +576,12 @@ fn may_write_runs_with_yes_or_a_yes_at_the_terminal() {
         Some(true),
     );
     assert_eq!(asked.exit(), 0);
+    // The question names the targets; nothing else goes to stderr.
     assert_eq!(
         asked.console.asked,
-        ["Run `wp cache flush` on 2 sites (may write)? [y/N]"]
+        ["Run `wp cache flush` on 2 sites: shop, blog (may write)? [y/N]"]
     );
-    // The targets go to stderr, before the question.
-    assert!(
-        asked.console.err.contains("Targets  shop, blog\n"),
-        "{}",
-        asked.console.err
-    );
+    assert!(!asked.console.err.contains("shop"), "{}", asked.console.err);
     assert!(asked.calls.unwrap()[0].1, "writes allowed once confirmed");
     // The blocks go to stdout.
     assert!(
@@ -582,8 +628,8 @@ fn eval_says_it_runs_arbitrary_php() {
     assert_eq!(
         ran.console.asked,
         [
-            "Run `wp eval echo 1;\\u{a}exit;` on 1 site (runs arbitrary PHP as the site's owner: \
-          it may change anything)? [y/N]"
+            "Run `wp eval 'echo 1;\\u{a}exit;'` on 1 site: shop (runs arbitrary PHP as the site's \
+             owner: it may change anything)? [y/N]"
         ]
     );
     let request = WpRun::new(&["eval-file", "x.php"]).unwrap();

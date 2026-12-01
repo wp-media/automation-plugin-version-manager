@@ -130,6 +130,22 @@ pub enum Refusal {
         /// Why, as the rule says.
         reason: String,
     },
+    /// An argument longer than one remote argument may be (Linux's
+    /// per-argument limit): the remote `exec` would fail.
+    #[error("argument {index} is {bytes} bytes; at most {max} fit in one argument of a remote command", max = allowlist::WP_CLI_ARG_MAX_BYTES)]
+    ArgumentTooLong {
+        /// Its index in the arguments.
+        index: usize,
+        /// Its length in bytes.
+        bytes: usize,
+    },
+    /// The arguments together are longer than one remote command may
+    /// carry.
+    #[error("the arguments are {bytes} bytes together; at most {max} fit in one remote command", max = allowlist::WP_CLI_ARGS_MAX_BYTES)]
+    TooLong {
+        /// Their total length in bytes.
+        bytes: usize,
+    },
     /// The command waits for a terminal apvm never gives.
     #[error("'wp {command}' is interactive: apvm runs WP-CLI without a terminal")]
     Interactive {
@@ -168,7 +184,7 @@ impl Refusal {
     /// The argument's index, when one argument is refused.
     pub fn index(&self) -> Option<usize> {
         match self {
-            Self::Argument { index, .. } => Some(*index),
+            Self::Argument { index, .. } | Self::ArgumentTooLong { index, .. } => Some(*index),
             _ => None,
         }
     }
@@ -317,6 +333,10 @@ pub fn runs_php<S: AsRef<str>>(args: &[S]) -> bool {
 ///
 /// * `args` - The arguments
 fn refused_argument<S: AsRef<str>>(args: &[S]) -> Option<Refusal> {
+    // Lengths first, so a refusal never quotes a huge argument.
+    if let Some(refusal) = too_long(args) {
+        return Some(refusal);
+    }
     args.iter().enumerate().find_map(|(index, arg)| {
         let arg = arg.as_ref();
         allowlist::wp_cli_arg(arg, index == 0)
@@ -327,6 +347,27 @@ fn refused_argument<S: AsRef<str>>(args: &[S]) -> Option<Refusal> {
                 reason,
             })
     })
+}
+
+/// The first argument too long for one remote argument, else the
+/// arguments when too long together for one remote command.
+///
+/// # Arguments
+///
+/// * `args` - The arguments
+fn too_long<S: AsRef<str>>(args: &[S]) -> Option<Refusal> {
+    let lengths = args.iter().map(|arg| arg.as_ref().len());
+    if let Some((index, bytes)) = lengths
+        .clone()
+        .enumerate()
+        .find(|(_, bytes)| allowlist::wp_cli_arg_len(*bytes).is_err())
+    {
+        return Some(Refusal::ArgumentTooLong { index, bytes });
+    }
+    let bytes = lengths.sum();
+    allowlist::wp_cli_args_len(bytes)
+        .err()
+        .map(|_| Refusal::TooLong { bytes })
 }
 
 /// Why the command is refused, if it is (the module's list).

@@ -146,6 +146,19 @@ fn refused_arguments_exit_255_on_one_site_and_1_on_several() {
     );
     let several = run.wp_run(&["-g", "qa", "--", "shell"]);
     assert_exit(&several, 1);
+    // Over Linux's per-argument limit the remote exec would fail (126,
+    // read as WP-CLI's): refused instead. The longest allowed one runs.
+    let over = "a".repeat(131_072);
+    let refused = run.wp_run(&["-s", "single", "--", "option", "get", &over]);
+    assert_exit(&refused, 255);
+    assert!(stderr(&refused).contains("<WP-CLI ARGS>[2]: argument 2 is 131072 bytes"));
+    let longest = "a".repeat(131_071);
+    let ran = run.wp_run(&["-s", "single", "--", "option", "get", &longest]);
+    assert_exit(&ran, 1);
+    assert!(
+        stderr(&ran).starts_with("Error: Could not get '"),
+        "WP-CLI ran"
+    );
 }
 
 #[test]

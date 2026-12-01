@@ -652,12 +652,14 @@ identity (see the probe under `apvm site`). Full reference:
   `package`, editors (`invalid_input`, before connecting). Read-only
   commands (`plugin list|get|is-active…`, `option get`, `core version`,
   `search-replace --dry-run`, …) run directly; anything else (`eval`
-  included: `runs arbitrary PHP`) asks `Run `wp …` on N sites (may
+  included: `runs arbitrary PHP`) asks `Run `wp …` on N sites: <ids> (may
   write)? [y/N]`, `-y` without a terminal (`confirmation_required`).
+  Arguments over 131071 bytes (1 MiB together) are refused.
   Runs as the site's identity and WordPress user (`--user=<ID>` unless
   given); `--timeout` 1–1500 s. **One site:** WP-CLI's raw stdout/stderr
   and **its exit status**; 255 = apvm could not run it (refused, SSH,
-  probe, lock, no confirmation). **Several:** a block per site (`── shop ·
+  probe, lock, no confirmation) or did not see it end (timeout, lost
+  connection: it may have run in part, outcome unknown). **Several:** a block per site (`── shop ·
   exit 0`, `  | ` stdout, `  ! ` stderr, escaped), exit 0 only if every
   site exited 0, else 1. `--json`: `{schema, operation: "run", command,
   classification, ok, exit, sites: [{site, exit, ok, stdout, stderr,
@@ -820,7 +822,7 @@ Required for private repos and PR builds. Recommended for public repos
 | `Error: N of M sites could not be listed` / `site '<id>' could not be listed (<code>)` | `apvm wp list` showed every site it could list and a `✗ <site>: <code>: …` line for each one it could not, with its `diagnose:` line (`apvm site test <site>` for SSH, sudo and probe codes, which prints remedies; otherwise the run log). Exit 1. |
 | `Error: N of M items not done` (`apvm wp activate`/`deactivate`) | The `Results` table says why per item (`<code>: …`, `stopped at:`). `health_check_failed`: the plugin broke WordPress and is still active; run the printed `recover:` command (`apvm wp deactivate <slug> -s <site> --no-load`). `site_locked`: another run holds the site; wait, or raise `--lock-wait`. `variant_conflict`: add `--keep-siblings`. |
 | `` `wp …` needs a confirmation (may write), but stdin is not a terminal: pass -y to run it `` (`apvm wp run`) | The command is not read-only (`eval`: `runs arbitrary PHP …`). Nothing ran; with one site the exit is 255. Rerun with `-y` if it is meant to write. |
-| `Error: <site>: <code>: …` exit 255 / `Error: N of M sites exited non-zero` (`apvm wp run`) | One site: apvm could not run the command (its `diagnose:` line says where to look); any other exit is WP-CLI's own. Several: the blocks show each site's output; `not run` blocks give the code. |
+| `Error: <site>: <code>: …` exit 255 / `Error: N of M sites exited non-zero` (`apvm wp run`) | One site: apvm could not run the command (its `diagnose:` line says where to look), or with `timeout` / `ssh_connection_lost` did not see it end (it may have run in part: check the site before rerunning a write); any other exit is WP-CLI's own. Several: the blocks show each site's output; `not run` blocks give the code. |
 | `<WP-CLI ARGS>[<i>]: …` (`apvm wp run`) | That argument is refused (a WP-CLI global such as `--exec`/`--require`/`--path`, an interactive or long-running command). Remove it; `--url`, `--user`, `--skip-plugins`, `--skip-themes`, `--format`, `--debug`, `--quiet` are allowed. |
 | `this run needs a confirmation (…), but stdin is not a terminal: pass -y …` | A switch of BackWPup free/pro asks first; stdin is not a terminal. Review the printed plan, then rerun with `-y` (or `--dry-run`). |
 | `Error: N of M checks not met` / `… could not be made` (exit 1 / 3) | `apvm wp status`/`is-*`: the table's `✗` rows were definitively not met (exit 1), or only `?` rows remain (unreachable site, probe failed, `pro-?`: exit 3; rerun, or `apvm site test <site>`). With `--quiet` nothing is printed: read the exit code. |

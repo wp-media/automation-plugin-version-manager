@@ -1004,9 +1004,13 @@ identity with apvm's `--path`, the site's `--url` and its WordPress user
 user …`). Never retried. `--timeout` 1–1500 s (default: the site's
 command timeout; a longer site setting is used as 1500 with a `warn:`).
 A lost or timed-out call leaves the lock to expire (30 min). Each run
-writes `~/.apvm/logs/sites/<UTC time>-run.log`.
+writes `~/.apvm/logs/sites/<UTC time>-run.log` (mode `0600`), which keeps
+WP-CLI's arguments and output verbatim: a secret typed in the command or
+printed by it ends up there too.
 
 - **Refused before connecting** (`invalid_input`, `<WP-CLI ARGS>[<i>]: …`):
+  an argument over 131071 bytes (Linux's per-argument limit) or arguments
+  over 1 MiB together;
   WP-CLI global parameters except `--url=…` (a valid site URL),
   `--skip-plugins[=…]`, `--skip-themes[=…]`, `--user=…`, `--format=…`,
   `--debug[=…]`, `--quiet`; so `--exec`, `--require`, `--path`, `--ssh`,
@@ -1024,9 +1028,11 @@ writes `~/.apvm/logs/sites/<UTC time>-run.log`.
   list`, `role list`, `language core|plugin|theme list`, `cli
   version|info`, `help`, `search-replace … --dry-run` without
   `--export`/`--log`. **Everything else may write**, `eval` included.
-- **Confirmation** (may-write): `Targets  shop, blog` then `Run `wp cache
-  flush` on 2 sites (may write)? [y/N]` on stderr; `eval`/`eval-file` say
-  `(runs arbitrary PHP as the site's owner: it may change anything)`.
+- **Confirmation** (may-write): `Run `wp cache flush` on 2 sites: shop,
+  blog (may write)? [y/N]` on stderr (at most 10 ids, then `and N more`);
+  `eval`/`eval-file` say `(runs arbitrary PHP as the site's owner: it may
+  change anything)`. A word that is empty or holds a space or a quote is
+  shown in single quotes (`wp option update blogname 'My Blog'`).
   Without a terminal `-y` is required (`confirmation_required`; nothing
   ran). Declined → `Aborted. Nothing changed.` (exit 0; `--json`: the
   aborted document). The classifier is a guard against mistakes, not a
@@ -1035,13 +1041,13 @@ writes `~/.apvm/logs/sites/<UTC time>-run.log`.
 ### Output
 
 - **One site:** WP-CLI's stdout and stderr byte for byte (not escaped),
-  then any `warn:` lines on stderr; progress only on a terminal. apvm
-  exits with WP-CLI's status (`apvm wp run -s shop -- plugin is-active x
-  && …`). When apvm could not run it: `Error: <site>: <code>: …` +
-  `diagnose:`, exit 255.
+  then any warnings on stderr as apvm's `warn  <site>: …` lines; progress
+  only on a terminal. apvm exits with WP-CLI's status (`apvm wp run -s
+  shop -- plugin is-active x && …`). When apvm could not run it, or did
+  not see it end: `Error: <site>: <code>: …` + `diagnose:`, exit 255.
 - **Several sites:** one block per site on stdout, every byte from the
-  site escaped (`\u{1b}`; tabs kept), then batch `warn:` lines and the
-  summary:
+  site escaped (`\u{1b}`; tabs kept), then the run's `warn:` lines (a
+  same-install warning once, after the probes) and the summary:
 
 ```
 ── single · exit 0 · as admin (#1, picked)
@@ -1076,7 +1082,7 @@ when it did not run; invalid UTF-8 as U+FFFD). Warning kinds:
 |------|----------|---------------|
 | 0 | WP-CLI exited 0; declined | every site exited 0; declined |
 | 1–254 | WP-CLI's own status (its 255 arrives as 254) | 1: a site exited non-zero or did not run; refused input; `confirmation_required` |
-| 255 | apvm could not run it: refused arguments, unknown site, unreadable inventory, SSH, probe, lock, `confirmation_required` | — |
+| 255 | apvm could not run it: refused arguments, unknown site, unreadable inventory, SSH, probe, lock, `confirmation_required`; or did not see it end: a timeout or a lost connection (`timeout`, `ssh_connection_lost`), where the command may have run in part and its outcome is unknown | — |
 | 2 | clap: no target, no `--`, nothing after it, a bad `--timeout`/`-j`/`--lock-wait` | same |
 
 ```sh
