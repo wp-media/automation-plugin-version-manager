@@ -1043,13 +1043,13 @@ mod tests {
         async fn startup_files_that_eat_the_start_of_the_script_fail_the_framing() {
             let request = Request::script(framed("echo ran"), Duration::from_secs(3));
             // Reads the script's first 40 bytes, one at a time: the brace
-            // and the nonce line's start. What is left still parses, and
-            // its command may run (plan §6.1 item 2's known limit), but
-            // the nonce line never appears: the call fails, so a caller
+            // and the nonce line's start. Here the rest starts inside the
+            // nonce's quote: the shell waits for its close on the stdin the
+            // transport holds open, nothing runs (not even the guard) and
+            // the call times out. A cut elsewhere may leave text that
+            // parses and runs (plan §6.1 item 2's known limit), but the
+            // nonce line never appears: the call fails, so a caller
             // re-reads after a mutation instead of trusting the output.
-            // Or, from a shell that reads its script line by line, the
-            // guard's `cat` drains the unread rest, nothing more runs and
-            // the call times out (stdin stays open).
             let done = behind("dd bs=1 count=40 of=/dev/null 2>/dev/null", &request).await;
             let interrupted = PayloadError::Interrupted {
                 exit: Exit::TimedOut,

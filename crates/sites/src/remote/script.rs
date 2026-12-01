@@ -704,8 +704,8 @@ mod tests {
     /// The plan's framing tail.
     const TAIL: &str = r#"</dev/null; rc=$?; kill "$apvm_w" "$apvm_t" 2>/dev/null; [ "$rc" -eq 255 ] && rc=254; exit "$rc""#;
     /// The remote guard's lines with the default deadline (305 s).
-    const GUARD: &str = r#"exec 3<&0; (trap 'kill "$!"; exit 0' TERM; cat <&3 & wait "$!" && { trap '' TERM; kill -TERM 0; sleep 5; kill -KILL 0; }) </dev/null >/dev/null 2>&1 & apvm_w=$!
-(trap 'kill "$!"; exit 0' TERM; sleep 305 & wait "$!" && { trap '' TERM; kill -TERM 0; sleep 5; kill -KILL 0; }) </dev/null >/dev/null 2>&1 & apvm_t=$!"#;
+    const GUARD: &str = r#"exec 3<&0; (trap 'kill -KILL "$!"; exit 0' TERM; cat <&3 & wait "$!" && { trap '' TERM; kill -TERM 0; sleep 5; kill -KILL 0; }) </dev/null >/dev/null 2>&1 & apvm_w=$!
+(trap 'kill -KILL "$!"; exit 0' TERM; sleep 305 & wait "$!" && { trap '' TERM; kill -TERM 0; sleep 5; kill -KILL 0; }) </dev/null >/dev/null 2>&1 & apvm_t=$!"#;
     /// The hermetic `env` words every WP-CLI call starts with.
     const ENV: &str = "env -u EDITOR -u PHPRC -u PHP_INI_SCAN_DIR -u WP_CLI_ALLOW_ROOT \
                        -u WP_CLI_CACHE_DIR -u WP_CLI_CUSTOM_SHELL -u WP_CLI_EARLY_REQUIRE -u WP_CLI_FORCE_USER_LOGIN \
