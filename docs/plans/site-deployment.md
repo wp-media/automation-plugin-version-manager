@@ -965,7 +965,9 @@ Rules:
 ### 6.5 Two-phase removal
 
 ```
-Pass 0  read state; block must-use/dropin; family notes (§6.9)
+Pass 0  read state; block must-use/dropin; family notes (§6.9); owner pre-check of each [Own] target
+        (plan time, read-only: the §6.8 owner listing alone): a foreign owner (or a failed listing) blocks the
+        item, ownership_unfixable + the gated admin command, nothing of it runs (busybox/`off`: no block)
 Pass 1  each active target (and each sibling being switched off): wp plugin deactivate <slug> [--network]  → verify inactive
         failure ⇒ that item failed; family members' uninstall/reset in this batch stop (failed, their own
         deactivation done and listed in steps_done; blocked if nothing of them ran); nothing destructive ran for them
@@ -1039,7 +1041,7 @@ per site (lock held), per package, sequential:
   - Before the owner and group listings, `find /dev/null` must work (else exit 70: an error, never skipped) and `find /dev/null -uid 0 -gid 0` must too (else exit 65: no `-uid`, busybox 1.37 verified). A check before a removal whose owner listing is unsupported and whose group listing is clean or unsupported is skipped with a warning (`ItemWarning::OwnershipUnsupported`; the removal is safe without it); every other check fails closed, with no administrator commands (nothing is known to fix) and the advice to install GNU findutils and coreutils.
 - **When:**
   - after install/replace/reinstall: full check;
-  - before uninstall/delete/reinstall: owner/group only, since a foreign-owned tree cannot be deleted by the identity;
+  - before uninstall/delete/reinstall: owner/group only, since a foreign-owned tree cannot be deleted by the identity; first at plan time, the owner listing alone as a read-only pre-check (§6.5 pass 0: a foreign owner blocks the item before its deactivation, so an active plugin is not switched off for a removal that cannot succeed), then the step itself right before the removal (defense; repairs a group);
   - `apvm wp ownership`: on demand.
 - **Repair ladder** (each rung re-checked, stop when clean):
 
@@ -1855,17 +1857,9 @@ Tracks: **lib** = `apvm-sites`/core, **cli**, **napi**.
 - **For P7.3/P7.4:** same pattern (`Job` + `execute_or_refuse` + `PLUGIN_FLAGS`; `--allow-file-mods` goes on their args, not `RunArgs`); `lifecycle::run` refuses a request no site can satisfy (pure planner, no sites) before the run log or engine exists.
 - **Depends:** P7.1, P6.4 · **Parallel:** P6.3, P7.5, P8.1
 
-#### P7.3 — cli: `apvm wp uninstall | reset | delete`
-- **Goal:** two-phase removal from the CLI.
-- **Changes:** `commands/wp/{uninstall,reset,delete}.rs`; per-verb consequences in the confirmation; `SKILL.md`.
-- **Tests:** E2E:
-  - **regression for D9:** `guarded` + `guarded-pro`, one active, both uninstalled → both cleanups ran;
-  - a verify-only check shows WP-CLI's own `uninstall --deactivate` leaves the data;
-  - independent removal: uninstalling `guarded-pro` while `guarded` stays active succeeds and keeps the shared data (note shown); with `guarded` inactive, the shared data is removed (note shown); `guarded` keeps working in both cases;
-  - `reset` keeps files, clears data (`--activate` restores); `delete` keeps data;
-  - `reset --activate --keep-siblings` must be exposed (`OperationRequest::Reset::keep_siblings`, P6.1): without it, an inactive plugin's activation switches an active sibling off, and resetting both siblings with `--activate` is `variant_conflict`;
-  - foreign-owned dir repaired, then removed; `--all --exclude`; `--project`.
-- **Rev 15 note:** `wp plugin uninstall --skip-delete` deletes the plugin's translation files (`languages/plugins/<slug>-*.{po,mo,l10n.php,json}`) before its `--skip-delete` branch (verified, WP-CLI 2.12.0). So `reset` changes files (`CommandKind::changes_files`): it is blocked under `DISALLOW_FILE_MODS` like the other file changes, and its confirmation says the translations go.
+#### P7.3 — cli: `apvm wp uninstall | reset | delete` ✅ (implemented 2026-11-30)
+- **Result:** `commands/wp/{uninstall,reset,delete}.rs` (TARGETS, PLUGINS, RUN, `--allow-file-mods` = `args::FileModArgs` → `PlanOptions`, reusable by P8.3; `reset`: `--activate [--keep-siblings]` → `Reset { reactivate, keep_siblings }`, `--keep-siblings` requires `--activate`), each a `Job` → `lifecycle::execute_or_refuse`. Confirmation reasons per verb: `removes plugin data and files`, `removes plugin data and translations (files kept)` (rev 15), `deletes plugin files (data kept)`; plan step text `check/repair ownership`. Lib (audit): owner pre-check at plan time (§6.5 pass 0): `PendingReads::owners` → `SiteManager` reads the owner listing (`Ownership::precheck`, `ownership::precheck`) into `SiteInput::owners` (`OwnerPrecheck::{Clear, Foreign}`) → the planner blocks a foreign owner (`BlockReason::OwnershipUnfixable`); the pass-2 check stays.
+- **Tests:** lib: planner (pre-check pending, foreign blocked before any step, only uninstall/delete/reinstall take it), `ownership::precheck` (clear/busybox/foreign/failed), manager (plan-time owner listing blocks an active plugin, nothing sent at apply; `off` sends none); unit (args → request/options/run, clap refusals, refused slugs; `FileModArgs`); hermetic CLI (`cli_remote.rs`): uninstall refused without `-y`, dry-run footer, two-phase calls with `-y` (no `--deactivate`), shared-data note, repeat skipped; reset `--skip-delete` + restore, switch / `--keep-siblings`, absent → `not_installed`; `DISALLOW_FILE_MODS` blocks all three, `--allow-file-mods` deletes; refusals before connecting. E2E `cli_wp_remove_e2e.rs` (CI step "CLI uninstall/reset/delete E2E"; `Single`/fixtures moved to `tests/common/single.rs`): D9 both cleanups; WP-CLI `uninstall --deactivate` keeps data (verify only); one edition's removal keeps/removes the shared data, free keeps working; reset clears data + a `.po`/`.mo` translation, keeps files, `--activate` restores; delete keeps data; `reset --activate` switch (executed order: pro's routine, then free off), both → `variant_conflict`, `--keep-siblings`; foreign group repaired (`repair_ownership`) then removed, an active plugin with a foreign owner blocked at plan time (dry run too; gated command) and still active; `--project`; `--all --exclude`.
 - **Depends:** P7.2, P6.3 · **Parallel:** P7.4, P7.5, P8.1, P8.5
 
 #### P7.4 — cli: `apvm wp ownership` + `apvm site unlock`

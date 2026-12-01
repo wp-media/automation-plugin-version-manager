@@ -90,8 +90,12 @@ fn bound(
     let mut site_facts = PlanFacts::of(probe);
     facts(&mut site_facts);
     let mut input = SiteInput::new("single", site_facts, list(rows));
+    // Read already: no plugin needs anything, and no owner is foreign.
     for (name, _) in rows {
         input.requires.insert(slug(name), Vec::new());
+        input
+            .owners
+            .insert(slug(name), crate::ops::model::OwnerPrecheck::Clear);
     }
     let batch = plan(request, options, &hints(), &[input]).unwrap();
     assert!(batch.is_complete());
