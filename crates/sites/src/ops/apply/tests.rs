@@ -202,6 +202,8 @@ pub(crate) struct FakeState {
     pub(crate) ops: Vec<String>,
     /// The site lock (plan §6.13).
     pub(crate) lock: FakeLock,
+    /// How long each lifecycle command takes (tokio's clock).
+    pub(crate) slow: Duration,
 }
 
 /// A [`FakeSite`]'s site lock: who holds it, and its faults.
@@ -218,7 +220,11 @@ pub(crate) struct FakeLock {
     pub(crate) take_lost: bool,
     /// The release fails (exit 1).
     pub(crate) release_fails: bool,
-    /// Every lock command, in order (`take`, `release`, `read`).
+    /// Another run took the lock (broken as stale): the next refresh
+    /// finds its holder.
+    pub(crate) stolen: bool,
+    /// Every lock command, in order (`take`, `refresh`, `release`,
+    /// `read`).
     pub(crate) ops: Vec<String>,
 }
 
@@ -349,7 +355,7 @@ impl FakeSite {
 }
 
 impl FakeLock {
-    /// The reply to a lock script (`lock`, `remove` or `read`).
+    /// The reply to a lock script (`lock`, `refresh`, `remove` or `read`).
     ///
     /// # Arguments
     ///
@@ -384,16 +390,30 @@ impl FakeLock {
             }
             return step(0, "");
         }
+        if let Some(token) = after("refresh") {
+            self.ops.push("refresh".into());
+            if std::mem::take(&mut self.stolen) {
+                self.held = Some("0123456789abcdef0123456789abcdef".into());
+            }
+            return match (&self.held, token) {
+                (None, _) => step(67, ""),
+                (held, token) if *held == token => step(0, ""),
+                _ => step(68, OTHER_HOLDER),
+            };
+        }
         if let Some(token) = after("remove") {
             self.ops.push("release".into());
             if self.release_fails {
                 return Reply::Steps(vec![FakeStep::status(1, "", "apvm: cannot remove it\n")]);
             }
-            if self.held.is_some() && self.held == token {
-                self.held = None;
-                return step(0, "");
-            }
-            return step(67, "");
+            return match (&self.held, token) {
+                (None, _) => step(67, ""),
+                (held, token) if *held == token => {
+                    self.held = None;
+                    step(0, "")
+                }
+                _ => step(68, OTHER_HOLDER),
+            };
         }
         self.ops.push("read".into());
         step(67, "")
@@ -532,6 +552,13 @@ impl Transport for FakeSite {
                 other => panic!("not a stdin script: {other:?}"),
             };
             let reply = self.answer(&script);
+            let slow = self.state.lock().unwrap().slow;
+            let lifecycle = ["activate", "deactivate", "uninstall", "delete"]
+                .iter()
+                .any(|verb| script.contains(&format!("'plugin' '{verb}' '")));
+            if lifecycle && !slow.is_zero() {
+                tokio::time::sleep(slow).await;
+            }
             FakeTransport::new([reply]).execute(request).await
         })
     }
@@ -1780,4 +1807,145 @@ async fn planned_outcomes_pass_through_and_a_failed_first_read_blocks() {
         (Outcome::Blocked, Some(Code::SshConnectionLost))
     );
     assert_eq!(fake.ops(), ["list"]);
+}
+
+/// A site lock kept in memory: counts its beats and fails from beat
+/// `fails_at` on (1-based; `None`: never).
+struct MemoryLock {
+    /// Beats so far.
+    beats: Mutex<usize>,
+    /// The first beat that fails.
+    fails_at: Option<usize>,
+}
+
+impl MemoryLock {
+    /// A lock whose beat `fails_at` and later ones fail.
+    ///
+    /// # Arguments
+    ///
+    /// * `fails_at` - The first failing beat (`None`: never)
+    fn new(fails_at: Option<usize>) -> Self {
+        Self {
+            beats: Mutex::new(0),
+            fails_at,
+        }
+    }
+
+    /// Beats so far.
+    fn beats(&self) -> usize {
+        *self.beats.lock().unwrap()
+    }
+}
+
+impl Heartbeat for MemoryLock {
+    /// Count the beat; fail from `fails_at` on.
+    fn beat(&self) -> BoxFuture<'_, std::result::Result<(), String>> {
+        Box::pin(async move {
+            let mut beats = self.beats.lock().unwrap();
+            *beats += 1;
+            match self.fails_at {
+                Some(at) if *beats >= at => Err("the site lock '/tmp/x' is gone".into()),
+                _ => Ok(()),
+            }
+        })
+    }
+}
+
+/// Apply `request` on a site with `rows`, keeping `lock`: what ran, the
+/// site, and how many steps the plan had.
+///
+/// # Arguments
+///
+/// * `request` - What to do
+/// * `rows` - The plugins
+/// * `lock` - The site lock
+async fn apply_locked(
+    request: OperationRequest,
+    rows: &[(&str, &str)],
+    lock: &MemoryLock,
+) -> (Executed, FakeSite, usize) {
+    let probe = probed(None).await;
+    let plan = planned(request, rows, &probe);
+    let steps = plan.sites()[0].steps.len();
+    let fake = FakeSite::new(rows, Vec::new());
+    let session = Session::new(&fake, probe, Duration::from_secs(60));
+    let executed = Executor::new(
+        &session,
+        &plan.sites()[0],
+        plan.sources(),
+        &crate::progress::NullReporter,
+        Retries::NONE,
+    )
+    .with_heartbeat(lock)
+    .execute()
+    .await;
+    (executed, fake, steps)
+}
+
+#[tokio::test]
+async fn the_lock_is_kept_before_each_command_and_its_loss_stops_the_site() {
+    // Kept: one beat per step, and nothing reports a lost lock.
+    let rows = [("akismet", "active"), ("backwpup", "active")];
+    let lock = MemoryLock::new(None);
+    let (executed, fake, steps) =
+        apply_locked(uninstall(&["akismet", "backwpup"]), &rows, &lock).await;
+    assert!(executed.report.ok(), "{:?}", executed.report);
+    assert_eq!(executed.lock_lost, None);
+    assert_eq!(lock.beats(), steps);
+    let lifecycle = fake.ops().iter().filter(|op| *op != "list").count();
+    assert_eq!(lifecycle, 4, "{:?}", fake.ops());
+    // Lost before backwpup's deactivation: nothing more is sent, akismet
+    // (deactivated) is failed, backwpup blocked, both `site_locked`.
+    let lock = MemoryLock::new(Some(2));
+    let (executed, fake, _) = apply_locked(uninstall(&["akismet", "backwpup"]), &rows, &lock).await;
+    assert_eq!(lock.beats(), 2, "no beat after the loss");
+    assert_eq!(fake.ops(), ["list", "deactivate akismet", "list"]);
+    assert_eq!(fake.status("backwpup"), "active");
+    let report = &executed.report;
+    assert_eq!(
+        result(report, "akismet"),
+        (Outcome::Failed, Some(Code::SiteLocked))
+    );
+    assert_eq!(
+        result(report, "backwpup"),
+        (Outcome::Blocked, Some(Code::SiteLocked))
+    );
+    assert_eq!(
+        item(report, "akismet").message.as_deref(),
+        Some(
+            "stopped: the site lock '/tmp/x' is gone, so nothing more was changed on the \
+             site"
+        )
+    );
+    assert_eq!(
+        item(report, "backwpup").message.as_deref(),
+        Some(
+            "not attempted: the site lock '/tmp/x' is gone, so nothing more was changed on \
+             the site"
+        )
+    );
+    assert_eq!(
+        executed.lock_lost.as_deref(),
+        Some("the site lock '/tmp/x' is gone")
+    );
+    assert_eq!(executed.in_flight, None);
+    // Lost at once: nothing is sent at all.
+    let lock = MemoryLock::new(Some(1));
+    let (executed, fake, _) =
+        apply_locked(activate(&["akismet"]), &[("akismet", "inactive")], &lock).await;
+    assert!(fake.ops().is_empty(), "{:?}", fake.ops());
+    assert_eq!(
+        result(&executed.report, "akismet"),
+        (Outcome::Blocked, Some(Code::SiteLocked))
+    );
+}
+
+#[test]
+fn a_lost_lock_blocks_untouched_items_and_fails_started_ones() {
+    let ending = lock_lost("x", false);
+    assert_eq!(
+        (ending.outcome, ending.code),
+        (Outcome::Blocked, Code::SiteLocked)
+    );
+    assert_eq!(lock_lost("x", true).outcome, Outcome::Failed);
 }

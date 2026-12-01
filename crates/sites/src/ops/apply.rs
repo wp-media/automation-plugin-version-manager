@@ -4,7 +4,10 @@
 //!
 //! Per step, in [`SitePlan::steps`] order:
 //!
-//! 1. its item already ended → skipped;
+//! 1. its item already ended → skipped; else it first keeps the site lock
+//!    ([`Heartbeat`], refreshed only when due): a lock that is no longer this
+//!    run's (or cannot be confirmed) stops this and every later item,
+//!    `site_locked` ([`lock_lost`]): nothing more is changed under it;
 //! 2. a guard (a family member's pass-1 deactivation) did not end done →
 //!    the item stops with the guard's code (plan §6.3);
 //! 3. its precondition ([`expect_before`]) against the last read → else
@@ -30,7 +33,8 @@
 //!
 //! Mutations are never retried (plan §9 rule 5); only reads are.
 //! Decisions ([`decide`], [`boot_verdict`], [`guard_block`],
-//! [`stop_outcome`], [`in_flight_command`], [`halted`], [`not_sent`]) are
+//! [`stop_outcome`], [`in_flight_command`], [`halted`], [`lock_lost`],
+//! [`not_sent`]) are
 //! pure; the
 //! [`Executor`] is the I/O around them.
 //!
@@ -55,6 +59,7 @@ use crate::ops::report::{
 use crate::ops::runner::Retries;
 use crate::ops::verify::{Expect, Observed, expect_after, expect_before};
 use crate::progress::{SiteEvent, SiteReporter};
+use crate::remote::BoxFuture;
 use crate::session::{Read, Session, SitePlugins, SiteTarget, TargetOp};
 use crate::wp::Slug;
 use crate::wp::parse::{self, BootCheck};
@@ -580,6 +585,34 @@ pub(crate) fn halted(command: &str, started: bool) -> Ending {
     )
 }
 
+/// How an item ends when the site lock is no longer this run's (or a
+/// refresh could not confirm it): [`stop_outcome`] with `site_locked`.
+///
+/// # Arguments
+///
+/// * `reason` - Why, as [`Heartbeat::beat`] says
+/// * `started` - Whether a step of the item ran
+pub(crate) fn lock_lost(reason: &str, started: bool) -> Ending {
+    let what = if started { "stopped" } else { "not attempted" };
+    Ending::new(
+        stop_outcome(started),
+        Code::SiteLocked,
+        format!("{what}: {reason}, so nothing more was changed on the site"),
+    )
+}
+
+/// Keeps the site lock while a site's plan runs (plan §6.13): called
+/// before each step that is attempted.
+pub(crate) trait Heartbeat: Sync {
+    /// Confirm the lock is still this run's, refreshing it when due.
+    ///
+    /// # Returns
+    ///
+    /// `Err` with why the lock is not (or cannot be confirmed as) this
+    /// run's: nothing more may be changed under it.
+    fn beat(&self) -> BoxFuture<'_, std::result::Result<(), String>>;
+}
+
 /// Whether `error` proves a command was never sent, so nothing ran and
 /// nothing is in flight: the session refused it before any transport call
 /// (no WordPress user, an invalid command). Anything after the call
@@ -690,6 +723,9 @@ pub(crate) struct Executed {
     /// [`in_flight_command`] says: nothing more may be sent to the site in
     /// this run (plan §6.4 Always-run).
     pub(crate) in_flight: Option<String>,
+    /// Why the site lock stopped the site's remaining items, if it did
+    /// ([`lock_lost`]).
+    pub(crate) lock_lost: Option<String>,
 }
 
 /// Runs one site's plan through its session.
@@ -706,6 +742,8 @@ pub(crate) struct Executor<'a, 't> {
     commands: SiteCommands<'a>,
     /// When reads are tried again.
     retries: Retries,
+    /// Keeps the site lock (`None`: no lock, the executor's own tests).
+    heartbeat: Option<&'a dyn Heartbeat>,
 }
 
 impl<'a, 't> Executor<'a, 't> {
@@ -732,7 +770,20 @@ impl<'a, 't> Executor<'a, 't> {
             reporter,
             commands: SiteCommands::new(reporter, plan.site.clone()),
             retries,
+            heartbeat: None,
         }
+    }
+
+    /// The same executor, keeping the site lock through `heartbeat`
+    /// before each step it attempts.
+    ///
+    /// # Arguments
+    ///
+    /// * `heartbeat` - The held lock
+    #[must_use = "the builder returns the changed value"]
+    pub(crate) fn with_heartbeat(mut self, heartbeat: &'a dyn Heartbeat) -> Self {
+        self.heartbeat = Some(heartbeat);
+        self
     }
 
     /// Run every step and report each item (tests: the manager uses
@@ -752,6 +803,8 @@ impl<'a, 't> Executor<'a, 't> {
         let mut files_changed = false;
         // The command that may still be running on the site, once one is.
         let mut in_flight: Option<String> = None;
+        // Why the site lock is no longer this run's, once it is not.
+        let mut lost: Option<String> = None;
         for (index, step) in self.plan.steps.iter().enumerate() {
             let Some(item) = items.get_mut(step.item) else {
                 continue;
@@ -760,6 +813,14 @@ impl<'a, 't> Executor<'a, 't> {
                 && let Some(command) = &in_flight
             {
                 item.ending = Some(halted(command, item.started));
+            }
+            if item.ending.is_none() && lost.is_none() {
+                lost = self.beat().await;
+            }
+            if item.ending.is_none()
+                && let Some(reason) = &lost
+            {
+                item.ending = Some(lock_lost(reason, item.started));
             }
             if let Some(ending) = &item.ending {
                 ends[index] = Some(StepEnd::NotDone(ending.code));
@@ -792,7 +853,20 @@ impl<'a, 't> Executor<'a, 't> {
             files_changed,
             warnings: Vec::new(),
         };
-        Executed { report, in_flight }
+        Executed {
+            report,
+            in_flight,
+            lock_lost: lost,
+        }
+    }
+
+    /// Keep the site lock, if there is one.
+    ///
+    /// # Returns
+    ///
+    /// Why it is no longer this run's, if it is not.
+    async fn beat(&self) -> Option<String> {
+        self.heartbeat?.beat().await.err()
     }
 
     /// Items that need a step this build cannot run ([`Unavailable::of`]:

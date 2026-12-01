@@ -9,6 +9,11 @@
 //! - a stale lock of the identity (40 minutes old) is broken with a
 //!   warning; an old lock of another account (root) is reported, never
 //!   removed;
+//! - a held lock's heartbeat ([`SiteLock::keep`], made due by moving
+//!   tokio's clock past [`REFRESH_EVERY`]) makes a lock 40 minutes old
+//!   young again, so another run finds it busy instead of breaking it; a
+//!   lock another run took over is reported lost (`site_locked`) and
+//!   left alone by the release;
 //! - after an in-flight command (an activation that outlives the site's
 //!   command timeout, slowed by a must-use plugin), the lock is left in
 //!   place and the report says so.
@@ -26,7 +31,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use apvm_sites::ops::lock::{LockSite, LockWarning, SiteLock, local_holder};
+use apvm_sites::ops::lock::{LockSite, LockWarning, REFRESH_EVERY, SiteLock, local_holder};
 use apvm_sites::ops::model::{Activation, OperationRequest, PlanOptions, PluginSelection};
 use apvm_sites::ops::report::{Outcome, Report, SiteWarning};
 use apvm_sites::remote::{HostKeyPolicy, LockName, SshOptions, SshTransport};
@@ -451,4 +456,78 @@ async fn the_lock_is_left_after_an_in_flight_command() {
     let holder = harness.root(&format!("cat '{path}/holder'"));
     assert!(holder.contains("operation=activate"), "{holder}");
     assert!(!report.ok());
+}
+
+/// Make a held lock's refresh due: move tokio's clock past
+/// [`REFRESH_EVERY`] (no call is in flight; the real clock resumes).
+async fn refresh_due() {
+    tokio::time::pause();
+    tokio::time::advance(REFRESH_EVERY).await;
+    tokio::time::resume();
+}
+
+#[tokio::test]
+async fn a_refreshed_lock_stays_held_past_the_stale_age() {
+    let Some(harness) = Harness::get() else {
+        return;
+    };
+    let _serial = SERIAL.lock().await;
+    let target = Target::new(&harness, 120);
+    harness.set(false);
+    let _undo = Undo {
+        harness: &harness,
+        command: format!("rm -rf /tmp/apvm-lock-*; {}", set_command(false)),
+    };
+    let transport = target.transport();
+    let site = target.lock_site(&transport).await;
+    let path = site.path().to_string();
+    let held = SiteLock::acquire(
+        &transport,
+        site,
+        &local_holder("delete"),
+        Duration::ZERO,
+        &|_| {},
+    )
+    .await
+    .unwrap();
+    // Not due yet: nothing is sent, the age stays.
+    harness.root(&format!("touch -d '-40 minutes' '{path}'"));
+    held.keep().await.unwrap();
+    let old = format!("find '{path}' -prune -mmin +30");
+    assert_eq!(harness.root(&old), path);
+    // Due: refreshed by the identity, so another run finds it busy, not
+    // stale, and changes nothing.
+    refresh_due().await;
+    held.keep().await.unwrap();
+    assert_eq!(harness.root(&old), "");
+    assert_eq!(harness.root(&format!("stat -c '%U' '{path}'")), "www-data");
+    let report = target.apply(activate(), Duration::ZERO, |_| {}).await;
+    assert_eq!(outcome(&report), (Outcome::Blocked, Some(Code::SiteLocked)));
+    assert!(report.sites[0].warnings.is_empty(), "{report:?}");
+    assert_eq!(harness.status(), "inactive");
+    // Taken over (another token in its holder): the heartbeat says so,
+    // and the release leaves the other run's lock.
+    harness.root(&format!(
+        "sed -i 's/^token=.*/token=0123456789abcdef0123456789abcdef/' '{path}/holder'"
+    ));
+    refresh_due().await;
+    let lost = held.keep().await.unwrap_err();
+    assert_eq!(lost.code(), Code::SiteLocked);
+    assert!(
+        lost.to_string()
+            .contains("is no longer this run's: it is held by"),
+        "{lost}"
+    );
+    let warnings = held.release().await;
+    assert!(
+        matches!(
+            &warnings[..],
+            [LockWarning::Replaced {
+                holder: Some(_),
+                ..
+            }]
+        ),
+        "{warnings:?}"
+    );
+    assert!(harness.exists(&format!("{path}/holder")));
 }

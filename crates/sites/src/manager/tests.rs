@@ -713,6 +713,66 @@ async fn after_an_in_flight_command_the_lock_is_left_and_nothing_more_is_sent() 
     assert_eq!(one.status("hello"), "active");
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_long_run_refreshes_its_lock_and_stops_when_it_was_taken_over() {
+    let rows = [("akismet", "active"), ("hello", "active")];
+    let request = || OperationRequest::Deactivate {
+        plugins: named(&["akismet", "hello"]),
+        no_load: false,
+    };
+    // Each command takes 3 minutes: the second one's step refreshes the
+    // lock first, and the run ends with the lock released.
+    let one = Arc::new(FakeSite::new(&rows, probes(1)));
+    let sites = manager(&[("one", &one)]);
+    let (report, _) = apply_one(&sites, &one, request(), |state| {
+        state.slow = Duration::from_secs(180);
+    })
+    .await;
+    assert!(report.ok(), "{report:?}");
+    assert_eq!(lock_ops(&one), ["take", "refresh", "release"]);
+    assert!(report.sites[0].warnings.is_empty());
+    // Another run broke the lock meanwhile: the refresh sees its holder,
+    // hello is not attempted, and the release leaves the other's lock.
+    let one = Arc::new(FakeSite::new(&rows, probes(1)));
+    let sites = manager(&[("one", &one)]);
+    let (report, events) = apply_one(&sites, &one, request(), |state| {
+        state.slow = Duration::from_secs(180);
+        state.lock.stolen = true;
+    })
+    .await;
+    let site = &report.sites[0];
+    assert_eq!(result(site, "akismet").0, Outcome::Done);
+    assert_eq!(
+        result(site, "hello"),
+        (Outcome::Blocked, Some(Code::SiteLocked))
+    );
+    let message = item(site, "hello").message.clone().unwrap();
+    assert!(
+        message.starts_with("not attempted: the site lock ")
+            && message.contains("is no longer this run's: it is held by 'other@host'"),
+        "{message}"
+    );
+    assert_eq!(one.status("hello"), "active");
+    assert_eq!(lock_ops(&one), ["take", "refresh", "release"]);
+    assert!(
+        matches!(
+            &site.warnings[..],
+            [SiteWarning::Lock(LockWarning::Replaced {
+                holder: Some(_),
+                ..
+            })]
+        ),
+        "{:?}",
+        site.warnings
+    );
+    assert_eq!(warned(&events), [site.warnings[0].to_string()]);
+    assert_eq!(
+        one.state.lock().unwrap().lock.held.as_deref(),
+        Some("0123456789abcdef0123456789abcdef"),
+        "the other run's lock stays"
+    );
+}
+
 #[tokio::test]
 async fn a_take_that_loses_its_connection_may_leave_the_lock_and_stops_the_site() {
     let one = Arc::new(FakeSite::new(&[("akismet", "active")], probes(1)));

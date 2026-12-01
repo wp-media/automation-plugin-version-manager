@@ -103,6 +103,13 @@ fn command_goldens() {
             format!("{} 'apvm-lock-3b45ea6d50e5c651' ''", prefix("remove")),
         ),
         (
+            LockCommand::Refresh { token: &token },
+            format!(
+                "{} 'apvm-lock-3b45ea6d50e5c651' '{TOKEN}'",
+                prefix("refresh")
+            ),
+        ),
+        (
             LockCommand::Read,
             format!("{} 'apvm-lock-3b45ea6d50e5c651'", prefix("read")),
         ),
@@ -125,8 +132,13 @@ fn command_goldens() {
 fn the_script_is_one_constant_word_with_the_30_minute_rule() {
     assert!(LOCK.starts_with('\'') && LOCK.ends_with('\''));
     assert_eq!(LOCK.matches('\'').count(), 2);
-    // Staleness is the directory's age: 30 minutes (STALE_AFTER).
-    assert_eq!(LOCK.matches("-prune -mmin +30").count(), 2);
+    // Staleness is the directory's age: 30 minutes (STALE_AFTER), in one
+    // place (`old`), used by the description, the break and its recheck.
+    assert_eq!(LOCK.matches("-prune -mmin +30").count(), 1);
+    assert!(LOCK.contains("{ [ -z \"$2\" ] || old \"$w/l\"; }"));
+    // A put-back never clobbers: `-n`, checked by where the lock is.
+    assert!(LOCK.contains("mv -n -T -- \"$w/l\" \"$L\""));
+    assert!(!LOCK.contains("mv -T"));
     // Recursive removal: only the directory this script's own `mktemp -d`
     // holds, and a lock it just made whose holder it could not write.
     assert!(LOCK.contains("w=$(mktemp -d \"./apvm-lock-brk.XXXXXXXXXX\") || return 1"));
@@ -430,6 +442,30 @@ mod script {
         assert_eq!(parse(&taken.stdout).unwrap().broken.unwrap().token(), None);
     }
 
+    /// Run [`LOCK`]'s `action` in `tmp` with `shim` (shell functions that
+    /// stand in for a tool, to pause the script at one point and act as
+    /// another run there) defined first, as this user.
+    ///
+    /// # Arguments
+    ///
+    /// * `tmp` - The temporary directory
+    /// * `shim` - Shell function definitions
+    /// * `action` - The action and its parameters after the lock's name
+    fn shimmed(tmp: &Path, shim: &str, action: &[&str]) -> std::process::Output {
+        let body = LOCK.trim_matches('\'');
+        Command::new("sh")
+            .arg("-c")
+            .arg(format!("{shim}\n{body}"))
+            .args(["sh", &my_uid().to_string(), text(tmp), action[0]])
+            .arg(name().as_str())
+            .args(&action[1..])
+            .output()
+            .unwrap()
+    }
+
+    /// The `lock` action's parameters after the action, with `TOKEN`.
+    const TAKE: [&str; 5] = ["lock", TOKEN, "me@host", "1", "activate"];
+
     #[tokio::test]
     async fn a_lock_retaken_while_it_was_broken_is_put_back() {
         let root = safe_tempdir();
@@ -445,14 +481,7 @@ mod script {
         let shim = format!(
             "mktemp() {{ printf 'token={other}\\n' >\"$L/holder\"; command mktemp \"$@\"; }}"
         );
-        let body = LOCK.trim_matches('\'');
-        let out = Command::new("sh")
-            .arg("-c")
-            .arg(format!("{shim}\n{body}"))
-            .args(["sh", &my_uid().to_string(), text(tmp), "lock"])
-            .args([name().as_str(), TOKEN, "me@host", "1", "activate"])
-            .output()
-            .unwrap();
+        let out = shimmed(tmp, &shim, &TAKE);
         assert_eq!(out.status.code(), Some(LOCK_BUSY), "{out:?}");
         let output = parse(&out.stdout).unwrap();
         assert_eq!(output.broken, None);
@@ -460,6 +489,188 @@ mod script {
         assert_eq!(names(tmp), [name().as_str()], "the lock is back, alone");
         let file = std::fs::read_to_string(lock.join("holder")).unwrap();
         assert_eq!(file, format!("token={other}\n"));
+    }
+
+    #[tokio::test]
+    async fn a_fresh_holderless_lock_is_never_broken_for_a_stale_one() {
+        let root = safe_tempdir();
+        let tmp = root.path();
+        let lock = tmp.join(name().as_str());
+        // A stale lock without a holder (a run killed before writing it).
+        std::fs::create_dir(&lock).unwrap();
+        age(&lock, 40);
+        // Between its token read (none) and the move, another run breaks
+        // it and takes the name: its new lock has no holder yet either, so
+        // only its age tells it from the stale one.
+        let shim = "mktemp() { rmdir \"$L\"; mkdir -m 700 \"$L\"; command mktemp \"$@\"; }";
+        let out = shimmed(tmp, shim, &TAKE);
+        assert_eq!(out.status.code(), Some(LOCK_BUSY), "{out:?}");
+        let output = parse(&out.stdout).unwrap();
+        assert_eq!(output.broken, None, "{out:?}");
+        let current = output.current.unwrap();
+        assert!(!current.stale && current.token().is_none(), "{current:?}");
+        assert_eq!(names(tmp), [name().as_str()], "the new lock is back, alone");
+        assert!(names(&lock).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_lock_put_back_never_replaces_one_made_meanwhile() {
+        let root = safe_tempdir();
+        let tmp = root.path();
+        let lock = tmp.join(name().as_str());
+        let mine = LockToken::random();
+        assert!(take(tmp, &mine).await.success());
+        // A removal with another token moves the lock aside, then puts it
+        // back; just before the put-back (any `mv` to the name) another
+        // run makes a new, empty lock there. GNU `mv -T` replaces an empty
+        // directory: the moved lock must stay where it is instead.
+        let shim = "mv() { for a; do :; done; \
+                    if [ \"$a\" = \"$L\" ] && ! [ -e \"$L\" ]; then mkdir -m 700 \"$L\"; fi; \
+                    command mv \"$@\"; }";
+        let out = shimmed(tmp, shim, &["remove", "fedcba9876543210fedcba9876543210"]);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("apvm: left a lock in "), "{stderr}");
+        // The new lock is untouched (empty), the moved one kept aside.
+        assert!(names(&lock).is_empty(), "{:?}", names(&lock));
+        let aside: Vec<String> = names(tmp)
+            .into_iter()
+            .filter(|n| n.starts_with("apvm-lock-brk."))
+            .collect();
+        assert_eq!(aside.len(), 1, "{:?}", names(tmp));
+        let kept = tmp.join(&aside[0]).join("l/holder");
+        let file = std::fs::read_to_string(kept).unwrap();
+        assert!(file.starts_with(&format!("token={}\n", mine.as_str())));
+    }
+
+    /// Whether this machine's `mv` has `-T` (GNU, busybox; not BSD).
+    fn mv_has_t() -> bool {
+        let root = safe_tempdir();
+        let from = root.path().join("a");
+        std::fs::create_dir(&from).unwrap();
+        Command::new("mv")
+            .args(["-n", "-T", "--"])
+            .arg(&from)
+            .arg(root.path().join("b"))
+            .output()
+            .unwrap()
+            .status
+            .success()
+    }
+
+    #[tokio::test]
+    async fn a_put_back_without_t_reports_a_lock_moved_into_a_new_one() {
+        let root = safe_tempdir();
+        let tmp = root.path();
+        let lock = tmp.join(name().as_str());
+        let mine = LockToken::random();
+        assert!(take(tmp, &mine).await.success());
+        // Another run makes a lock at the name just before the plain `mv`
+        // (no `-T`) of a put-back: `mv` moves the lock into it.
+        let shim = "mv() { case $2 in -T) ;; *) for a; do :; done; \
+                    if [ \"$a\" = \"$L\" ] && ! [ -e \"$L\" ]; then mkdir -m 700 \"$L\"; fi ;; esac; \
+                    command mv \"$@\"; }";
+        let out = shimmed(tmp, shim, &["remove", "fedcba9876543210fedcba9876543210"]);
+        if mv_has_t() {
+            // `mv -n -T` put it back at once: the shimmed `mv` never ran.
+            assert_eq!(out.status.code(), Some(LOCK_CHANGED), "{out:?}");
+            assert_eq!(names(tmp), [name().as_str()]);
+            return;
+        }
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let at = format!("apvm: left a lock in {}/{}/l", text(tmp), name());
+        let physical = format!(
+            "apvm: left a lock in {}/{}/l",
+            text(&tmp.canonicalize().unwrap()),
+            name()
+        );
+        assert!(
+            stderr.contains(&at) || stderr.contains(&physical),
+            "{stderr}"
+        );
+        assert_eq!(names(&lock), ["l"]);
+        assert_eq!(names(tmp), [name().as_str()], "no private directory left");
+    }
+
+    #[tokio::test]
+    async fn a_lock_released_before_it_was_seen_is_taken() {
+        let root = safe_tempdir();
+        let tmp = root.path();
+        let lock = tmp.join(name().as_str());
+        let other = LockToken::random();
+        assert!(take(tmp, &other).await.success());
+        // The holder releases its lock right after this run's `mkdir`
+        // failed on it: the name is free when the script looks.
+        let once = root.path().join("released");
+        let shim = format!(
+            "mkdir() {{ command mkdir \"$@\"; s=$?; if ! [ -e '{}' ]; then : >'{}'; rm -rf \"$L\"; fi; return $s; }}",
+            once.display(),
+            once.display()
+        );
+        let out = shimmed(tmp, &shim, &TAKE);
+        assert!(out.status.success(), "{out:?}");
+        let file = std::fs::read_to_string(lock.join("holder")).unwrap();
+        assert!(file.starts_with(&format!("token={TOKEN}\n")), "{file}");
+    }
+
+    /// The age `path` has, in whole minutes.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - A directory
+    fn minutes_old(path: &Path) -> u64 {
+        let modified = std::fs::metadata(path).unwrap().modified().unwrap();
+        SystemTime::now()
+            .duration_since(modified)
+            .unwrap_or_default()
+            .as_secs()
+            / 60
+    }
+
+    #[tokio::test]
+    async fn a_refresh_keeps_only_its_own_lock_alive() {
+        let root = safe_tempdir();
+        let tmp = root.path();
+        let lock = tmp.join(name().as_str());
+        let mine = LockToken::random();
+        let refresh = |token| LockCommand::Refresh { token };
+        // No lock: absent.
+        assert_eq!(run(tmp, refresh(&mine)).await.status, LOCK_ABSENT);
+        assert!(take(tmp, &mine).await.success());
+        // 29 minutes without a refresh, then one: young again, so another
+        // run past the 30 minutes still finds it busy, not stale.
+        age(&lock, 29);
+        let done = run(tmp, refresh(&mine)).await;
+        assert!(done.success() && done.stdout.is_empty(), "{done:?}");
+        assert_eq!(minutes_old(&lock), 0);
+        age(&lock, 29);
+        assert!(run(tmp, refresh(&mine)).await.success());
+        let other = LockToken::random();
+        let busy = take(tmp, &other).await;
+        assert_eq!(busy.status, LOCK_BUSY, "{busy:?}");
+        assert!(!current(&busy).stale);
+        // Its own lock past 30 minutes is still its own: refreshed.
+        age(&lock, 45);
+        assert!(run(tmp, refresh(&mine)).await.success());
+        assert_eq!(minutes_old(&lock), 0);
+        // Another token's lock is described and left as it is.
+        age(&lock, 10);
+        let changed = run(tmp, refresh(&other)).await;
+        assert_eq!(changed.status, LOCK_CHANGED, "{changed:?}");
+        assert_eq!(current(&changed).token(), Some(&mine));
+        assert_eq!(minutes_old(&lock), 10);
+        // A holder-less lock is nobody's to refresh.
+        std::fs::remove_file(lock.join("holder")).unwrap();
+        age(&lock, 10);
+        assert_eq!(run(tmp, refresh(&mine)).await.status, LOCK_CHANGED);
+        assert_eq!(minutes_old(&lock), 10);
+        // Something else at the name: busy, untouched.
+        std::fs::remove_dir(&lock).unwrap();
+        std::fs::write(&lock, "").unwrap();
+        let foreign = run(tmp, refresh(&mine)).await;
+        assert_eq!(foreign.status, LOCK_BUSY, "{foreign:?}");
+        assert!(!current(&foreign).directory);
     }
 
     #[tokio::test]
