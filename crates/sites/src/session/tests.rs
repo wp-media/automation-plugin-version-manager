@@ -435,3 +435,34 @@ fn only_changes_carry_a_user() {
         assert_eq!(command_user(kind, None, true), Ok(None), "{kind:?}");
     }
 }
+
+#[tokio::test]
+async fn a_command_may_be_given_its_own_timeout_and_plugin_commands_still_need_run_on() {
+    let site = site(|_| {});
+    let (fake, probe) = user_session(&site, NOBODY, [Reply::ok(""), Reply::ok("")]).await;
+    let probes = fake.calls().len();
+    let session = Session::new(&fake, probe, Duration::from_secs(5));
+    let long = Duration::from_secs(900);
+    session
+        .run_with_timeout(&WpCommand::cli_version(), long)
+        .await
+        .unwrap();
+    session.run(&WpCommand::cli_version()).await.unwrap();
+    let timeouts: Vec<Duration> = fake.calls()[probes..]
+        .iter()
+        .map(crate::remote::Request::timeout)
+        .collect();
+    assert_eq!(timeouts, [long, Duration::from_secs(5)]);
+    // A plugin command is refused there as by `run`: nothing is sent.
+    let plugins =
+        crate::wp::parse::plugin_list(&crate::wp::CommandOutput::new(0, LIST.as_bytes(), b""))
+            .unwrap()
+            .value;
+    let row = plugins.resolve(&Slug::new("akismet").unwrap()).unwrap();
+    let error = session
+        .run_with_timeout(&WpCommand::delete(&row), long)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), crate::Code::InvalidInput);
+    assert_eq!(fake.calls().len(), probes + 2);
+}

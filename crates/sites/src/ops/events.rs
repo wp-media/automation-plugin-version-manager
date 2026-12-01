@@ -13,9 +13,9 @@ use crate::ops::runner::{Retries, retrying};
 use crate::progress::{CommandEvent, SiteEvent, SiteReporter};
 use crate::remote::call::call;
 use crate::remote::steps::{StepOutput, Steps, StepsError, split};
-use crate::remote::{BoxFuture, Execution, Exit, Nonce, Request, Script, Transport};
+use crate::remote::{BoxFuture, Execution, Exit, Nonce, Request, Script, StagedZip, Transport};
 use crate::session::{CommandRun, Read, Session, SitePlugins, SiteTarget, TargetOp};
-use crate::wp::{Slug, WpCommand, probe};
+use crate::wp::{InstallMode, Slug, WpCommand, probe};
 
 /// The label of the probe's scripts (several per probe, plan §6.2).
 pub(crate) const PROBE: &str = "probe";
@@ -44,6 +44,22 @@ pub(crate) fn target_label(op: TargetOp, slug: &Slug) -> String {
         TargetOp::Delete => ("plugin delete", ""),
     };
     format!("wp {command} {slug}{suffix}")
+}
+
+/// The label of an install of `zip` (`wp plugin install
+/// /tmp/apvm.Ab3dE6gH9k/package-1.zip --force`); the staged path is a
+/// typed staging value.
+///
+/// # Arguments
+///
+/// * `zip` - The staged package
+/// * `mode` - Fresh or replace
+pub(crate) fn install_label(zip: &StagedZip, mode: InstallMode) -> String {
+    let force = match mode {
+        InstallMode::Fresh => "",
+        InstallMode::Replace => " --force",
+    };
+    format!("wp plugin install {}{force}", zip.path())
 }
 
 /// The label of a plugin read.
@@ -157,6 +173,34 @@ impl<'r> SiteCommands<'r> {
     ) -> Result<CommandRun> {
         let label = target_label(op, target.slug());
         let run = self.reported(&label, session.run_on(target, op).await)?;
+        self.ran(&label, &run);
+        Ok(run)
+    }
+
+    /// Install the staged zip `zip` (`wp plugin install <zip> [--force]`,
+    /// plan §6.7), reported as `label`.
+    ///
+    /// # Arguments
+    ///
+    /// * `session` - The site's session
+    /// * `zip` - The staged package
+    /// * `mode` - Fresh or replace
+    /// * `timeout` - How long it may run (an install's, plan §6.1 item 7)
+    ///
+    /// # Errors
+    ///
+    /// [`Session::run`]'s errors.
+    pub(crate) async fn install(
+        &self,
+        session: &Session<'_>,
+        zip: &StagedZip,
+        mode: InstallMode,
+        timeout: Duration,
+    ) -> Result<CommandRun> {
+        let label = install_label(zip, mode);
+        let command = WpCommand::install(zip, mode);
+        let result = session.run_with_timeout(&command, timeout).await;
+        let run = self.reported(&label, result)?;
         self.ran(&label, &run);
         Ok(run)
     }

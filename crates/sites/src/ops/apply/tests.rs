@@ -2,7 +2,7 @@
 //! [`FakeSite`], a stateful fake WordPress behind the [`Transport`] seam
 //! (each answer framed by [`FakeTransport`]), with injected faults.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -80,6 +80,22 @@ pub(crate) fn hints() -> PluginHints {
 /// * `rows` - The plugins
 /// * `regular` - Shape it as the `REGULAR_PLUGINS` read (with `file_hex`)
 pub(crate) fn list_json(rows: &[(String, String)], regular: bool) -> String {
+    list_json_with(rows, regular, &HashMap::new())
+}
+
+/// [`list_json`] with each plugin's version from `versions` (`1.0` when
+/// absent).
+///
+/// # Arguments
+///
+/// * `rows` - The plugins
+/// * `regular` - Shape it as the `REGULAR_PLUGINS` read
+/// * `versions` - Versions by slug
+pub(crate) fn list_json_with(
+    rows: &[(String, String)],
+    regular: bool,
+    versions: &HashMap<String, String>,
+) -> String {
     let rows: Vec<String> = rows
         .iter()
         // `REGULAR_PLUGINS` never lists must-use plugins.
@@ -97,8 +113,9 @@ pub(crate) fn list_json(rows: &[(String, String)], regular: bool) -> String {
             } else {
                 String::new()
             };
+            let version = versions.get(slug).map_or("1.0", String::as_str);
             format!(
-                r#"{{"name":"{slug}","status":"{status}","version":"1.0","file":"{file}","title":"T"{extra}}}"#
+                r#"{{"name":"{slug}","status":"{status}","version":"{version}","file":"{file}","title":"T"{extra}}}"#
             )
         })
         .collect();
@@ -212,6 +229,34 @@ pub(crate) struct FakeState {
     /// Replies to the ownership scripts, in order; when empty, a check is
     /// clean and a repair exits 0.
     pub(crate) own: VecDeque<Reply>,
+    /// Each plugin's version (`1.0` when absent).
+    pub(crate) versions: HashMap<String, String>,
+    /// The staging directory and the packages uploaded into it.
+    pub(crate) staging: FakeStaging,
+}
+
+/// A [`FakeSite`]'s staging (plan §6.6): what was uploaded, and its
+/// faults.
+#[derive(Default)]
+pub(crate) struct FakeStaging {
+    /// The uploaded zips by remote path: size, SHA-256, slug, version.
+    pub(crate) zips: HashMap<String, (u64, String, String, Option<String>)>,
+    /// Whether the directory exists.
+    pub(crate) exists: bool,
+    /// `mktemp` fails (exit 1).
+    pub(crate) create_fails: bool,
+    /// The free space `df` reports, in KiB (default plenty).
+    pub(crate) free_kib: Option<u64>,
+    /// Uploads (1-based) whose remote SHA-256 differs.
+    pub(crate) corrupt: Vec<u32>,
+    /// The connection is lost during the upload of this package (1-based).
+    pub(crate) upload_lost: Option<u32>,
+    /// The removal fails (exit 1).
+    pub(crate) remove_fails: bool,
+    /// An install shows this version instead of the package's.
+    pub(crate) installs_version: Option<String>,
+    /// The version the running install sets, when it applies.
+    pending: Option<(String, Option<String>)>,
 }
 
 /// A [`FakeSite`]'s site lock: who holds it, and its faults.
@@ -235,6 +280,9 @@ pub(crate) struct FakeLock {
     /// `read`).
     pub(crate) ops: Vec<String>,
 }
+
+/// The staging directory [`FakeSite`]'s `mktemp` prints.
+pub(crate) const STAGING_DIR: &str = "/tmp/apvm.Ab3dE6gH9k";
 
 /// Another holder's lock, as the lock script describes it.
 pub(crate) const OTHER_HOLDER: &str = "lock 33\n| token=0123456789abcdef0123456789abcdef\n| by=other@host\n| pid=7\n| operation=delete\n| started=2026-11-30T10:00:00Z\n";
@@ -311,6 +359,12 @@ impl FakeSite {
             return state.lock.answer(script);
         }
         state.scripts.push(script.to_string());
+        if let Some(reply) = staging_answer(&mut state, script) {
+            return reply;
+        }
+        if let Some(path) = word_after(script, "'plugin' 'install' '") {
+            return install(&mut state, &path, script);
+        }
         if let Some(kind) = own_kind(script) {
             state.ops.push(format!("own {kind}"));
             if let Some(reply) = state.own.pop_front() {
@@ -346,7 +400,7 @@ impl FakeSite {
                 })
                 .cloned()
                 .collect();
-            return Reply::ok(list_json(&shown, regular));
+            return Reply::ok(list_json_with(&shown, regular, &state.versions));
         }
         if script.contains("'option' 'get' 'siteurl'") {
             state.ops.push("boot".into());
@@ -555,6 +609,116 @@ fn mutate(state: &mut FakeState, verb: &str, slug: &str, script: &str) -> Reply 
     }
 }
 
+/// The reply to a staging script (create, space, verify, remove), if
+/// `script` is one.
+///
+/// # Arguments
+///
+/// * `state` - The site
+/// * `script` - The script text
+fn staging_answer(state: &mut FakeState, script: &str) -> Option<Reply> {
+    let staging = &mut state.staging;
+    if script.contains(" mktemp </dev/null") {
+        state.ops.push("stage create".into());
+        if staging.create_fails {
+            let failed = FakeStep::status(1, "", "mktemp: failed\n");
+            return Some(Reply::Steps(vec![FakeStep::ok(""), failed]));
+        }
+        staging.exists = true;
+        let made = FakeStep::ok(format!("{STAGING_DIR}\n"));
+        return Some(Reply::Steps(vec![FakeStep::ok(""), made]));
+    }
+    if script.contains(" df -Pk '") {
+        state.ops.push("stage space".into());
+        let free = staging.free_kib.unwrap_or(10_000_000);
+        let df = format!(
+            "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/x 90000000 1 {free} 1% /\n"
+        );
+        let count = script.matches(" df -Pk '").count();
+        return Some(Reply::Steps(vec![FakeStep::ok(df); count]));
+    }
+    if script.contains(" wc -c -- '") {
+        let path = word_after(script, " wc -c -- '")?;
+        state.ops.push("stage verify".into());
+        let (size, sha, ..) = staging.zips.get(&path)?.clone();
+        return Some(Reply::Steps(vec![
+            FakeStep::ok(format!("{size} {path}\n")),
+            FakeStep::ok(format!("{sha}  {path}\n")),
+        ]));
+    }
+    if script.contains(&format!(" rm -rf -- '{STAGING_DIR}'")) {
+        state.ops.push("stage remove".into());
+        if staging.remove_fails {
+            return Some(Reply::status(1, "", "rm: cannot remove: busy\n"));
+        }
+        staging.exists = false;
+        staging.zips.clear();
+        return Some(Reply::ok(""));
+    }
+    None
+}
+
+/// Record an upload into `state`'s staging directory from the local zip
+/// at `local`; the reply.
+///
+/// # Arguments
+///
+/// * `state` - The site
+/// * `upload` - The upload script's text
+/// * `local` - The local zip
+fn upload(state: &mut FakeState, upload: &str, local: &std::path::Path) -> Reply {
+    let Some(remote) = word_after(upload, "tee -- '") else {
+        return Reply::status(1, "", "tee: no path\n");
+    };
+    let number: u32 = remote
+        .trim_end_matches(".zip")
+        .rsplit('-')
+        .next()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0);
+    state.ops.push(format!("stage upload {number}"));
+    if state.staging.upload_lost == Some(number) {
+        return Reply::status(255, "", LOST);
+    }
+    let package = crate::package::PluginPackage::inspect(local, &PluginHints::default()).unwrap();
+    let sha = if state.staging.corrupt.contains(&number) {
+        "0".repeat(64)
+    } else {
+        package.sha256().to_string()
+    };
+    let version = package.headers().version.clone();
+    let entry = (package.size(), sha, package.slug().to_string(), version);
+    state.staging.zips.insert(remote, entry);
+    Reply::ok("")
+}
+
+/// Run `wp plugin install <path> [--force]` on `state`: the package's
+/// slug, with its fault if any (verb `install`).
+///
+/// # Arguments
+///
+/// * `state` - The site
+/// * `path` - The staged zip
+/// * `script` - The script
+fn install(state: &mut FakeState, path: &str, script: &str) -> Reply {
+    let Some((_, _, slug, version)) = state.staging.zips.get(path).cloned() else {
+        return Reply::status(1, "", "Error: no such file\n");
+    };
+    let installed = state
+        .plugins
+        .iter()
+        .any(|(s, st)| *s == slug && st != "must-use");
+    if installed && !script.contains("'--force'") {
+        state.ops.push(format!("install {slug}"));
+        return Reply::status(1, "", "Error: Destination folder already exists.\n");
+    }
+    let version = state.staging.installs_version.clone().or(version);
+    state.staging.pending = Some((slug.clone(), version));
+    let reply = mutate(state, "install", &slug, script);
+    state.staging.pending = None;
+    reply
+}
+
 /// The effect of `op` on `slug`.
 ///
 /// # Arguments
@@ -564,6 +728,21 @@ fn mutate(state: &mut FakeState, verb: &str, slug: &str, script: &str) -> Reply 
 /// * `slug` - The plugin
 /// * `network` - `--network`
 fn change(state: &mut FakeState, op: &str, slug: &str, network: bool) {
+    if op == "install" {
+        if let Some((_, version)) = state.staging.pending.clone() {
+            match version {
+                Some(version) => state.versions.insert(slug.into(), version),
+                None => state.versions.remove(slug),
+            };
+        }
+        let status = state
+            .plugins
+            .iter()
+            .find(|(s, st)| s == slug && st != "must-use")
+            .map_or("inactive".to_string(), |(_, st)| st.clone());
+        set(state, slug, &status);
+        return;
+    }
     let status = match op {
         "activate" if network => "active-network",
         "activate" => "active",
@@ -602,7 +781,14 @@ impl Transport for FakeSite {
         Box::pin(async move {
             let script = match request.delivery() {
                 Delivery::Stdin(script) => script.text().to_string(),
-                other => panic!("not a stdin script: {other:?}"),
+                Delivery::Upload {
+                    script,
+                    payload: crate::remote::Payload::File(local),
+                } => {
+                    let reply = upload(&mut self.state.lock().unwrap(), script.script(), local);
+                    return FakeTransport::new([reply]).execute(request).await;
+                }
+                other => panic!("not a stdin script or a file upload: {other:?}"),
             };
             let reply = self.answer(&script);
             let slow = self.state.lock().unwrap().slow;
@@ -623,7 +809,7 @@ impl Transport for FakeSite {
 /// # Arguments
 ///
 /// * `wp_user` - The `wp_user` JSON
-async fn probed(wp_user: Option<&str>) -> SiteProbe {
+pub(crate) async fn probed(wp_user: Option<&str>) -> SiteProbe {
     let replies = match wp_user {
         Some(user) => happy_with_user(&Host::deploy(), user),
         None => happy(&Host::deploy()),
@@ -640,7 +826,7 @@ async fn probed(wp_user: Option<&str>) -> SiteProbe {
 /// * `request` - What to do
 /// * `rows` - `(slug, status)` pairs
 /// * `probe` - The site's probe (its facts)
-fn planned(
+pub(crate) fn planned(
     request: OperationRequest,
     rows: &[(&str, &str)],
     probe: &SiteProbe,
@@ -657,11 +843,11 @@ fn planned(
 
 /// The events of a run.
 #[derive(Default)]
-struct Events(Mutex<Vec<SiteEvent>>);
+pub(crate) struct Events(pub(crate) Mutex<Vec<SiteEvent>>);
 
 impl Events {
     /// The commands reported with their exits, in order.
-    fn exits(&self) -> Vec<(String, Exit)> {
+    pub(crate) fn exits(&self) -> Vec<(String, Exit)> {
         self.0
             .lock()
             .unwrap()
@@ -674,7 +860,7 @@ impl Events {
     }
 
     /// The commands reported, in order.
-    fn commands(&self) -> Vec<String> {
+    pub(crate) fn commands(&self) -> Vec<String> {
         self.0
             .lock()
             .unwrap()

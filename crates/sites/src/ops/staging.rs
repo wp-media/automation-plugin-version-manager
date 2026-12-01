@@ -408,6 +408,20 @@ pub enum StagingWarning {
         /// Why, escaped.
         reason: Option<String>,
     },
+    /// The staging directory was not removed: a command may still be
+    /// running on the site, so nothing more was sent to it (plan §6.4
+    /// Always-run); the next run's sweep removes it after 24 hours.
+    #[error(
+        "the staging directory {} was left in place: {command} may still be running on \
+         the site, so nothing more was sent to it; a later run removes it after 24 hours",
+        quoted(dir)
+    )]
+    LeftInFlight {
+        /// The staging directory.
+        dir: String,
+        /// The command that may still be running, quoted and escaped.
+        command: String,
+    },
 }
 
 /// `: <line>` when there is one.
@@ -550,6 +564,26 @@ impl<'t> Staging<'t> {
         self.send(package, &zip).await?;
         let verification = self.verify(package, &zip).await?;
         Ok(StagedPackage { zip, verification })
+    }
+
+    /// Leave the staging directory to the 24 h sweep, sending nothing:
+    /// `command` may still be running on the site (plan §6.4 Always-run).
+    ///
+    /// # Arguments
+    ///
+    /// * `command` - The command still running, quoted
+    ///
+    /// # Returns
+    ///
+    /// Every finding of this staging, with a
+    /// [`StagingWarning::LeftInFlight`] last.
+    pub fn leave(self, command: impl Into<String>) -> Vec<StagingWarning> {
+        let mut warnings = self.warnings;
+        warnings.push(StagingWarning::LeftInFlight {
+            dir: self.dir.path().to_string(),
+            command: command.into(),
+        });
+        warnings
     }
 
     /// Remove the staging directory (`rm -rf` as the identity).

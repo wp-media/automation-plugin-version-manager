@@ -139,18 +139,38 @@ impl Expect {
 }
 
 impl std::fmt::Display for Expect {
-    /// The state, as messages say it.
+    /// The state, as messages say it (a package's main file and version
+    /// quoted, as [`Observed`] shows the site's, so a mismatch reads side
+    /// by side).
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Absent => "not installed",
-            Self::Inactive => "inactive",
-            Self::Active(ActivationScope::Site) => "active",
-            Self::Active(ActivationScope::Network) => "network-active",
-            Self::AnyActive => "active",
-            Self::AnyRegular => "installed",
-            Self::Package { scope: None, .. } => "installed from the package, inactive",
-            Self::Package { scope: Some(_), .. } => "installed from the package, active",
-        })
+        let (status, package) = match self {
+            Self::Absent => ("not installed", None),
+            Self::Inactive => ("inactive", None),
+            Self::Active(ActivationScope::Site) | Self::AnyActive => ("active", None),
+            Self::Active(ActivationScope::Network) => ("network-active", None),
+            Self::AnyRegular => ("installed", None),
+            Self::Package {
+                scope,
+                file,
+                version,
+            } => {
+                let status = if scope.is_some() {
+                    "active"
+                } else {
+                    "inactive"
+                };
+                (status, Some((file, version)))
+            }
+        };
+        f.write_str(status)?;
+        let Some((file, version)) = package else {
+            return Ok(());
+        };
+        write!(f, " ({}", quoted(file))?;
+        match version {
+            Some(version) => write!(f, ", version {})", quoted(version)),
+            None => f.write_str(", no version)"),
+        }
     }
 }
 
@@ -290,6 +310,38 @@ mod tests {
             Observed::Undetermined(Undetermined::Ambiguous).to_string(),
             "undetermined: several plugins match the slug"
         );
+    }
+
+    #[test]
+    fn expected_states_are_described_like_observations() {
+        let package = |scope, version: Option<&str>| Expect::Package {
+            scope,
+            file: "a/a.php".into(),
+            version: version.map(str::to_string),
+        };
+        let table = [
+            (Expect::Absent, "not installed"),
+            (Expect::Inactive, "inactive"),
+            (Expect::Active(ActivationScope::Site), "active"),
+            (Expect::Active(ActivationScope::Network), "network-active"),
+            (Expect::AnyActive, "active"),
+            (Expect::AnyRegular, "installed"),
+            (
+                package(None, Some("2.0")),
+                "inactive ('a/a.php', version '2.0')",
+            ),
+            (
+                package(Some(ActivationScope::Site), None),
+                "active ('a/a.php', no version)",
+            ),
+            (
+                package(None, Some("2\u{1b}")),
+                "inactive ('a/a.php', version '2\\u{1b}')",
+            ),
+        ];
+        for (expect, text) in table {
+            assert_eq!(expect.to_string(), text, "{expect:?}");
+        }
     }
 
     #[test]

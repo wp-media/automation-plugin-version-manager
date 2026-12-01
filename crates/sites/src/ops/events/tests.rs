@@ -67,3 +67,16 @@ fn a_failed_call_is_reported_with_its_exit_and_a_local_failure_is_not() {
     assert!(command.stderr.text.contains("may have run in part"));
     assert!(command.stdout.text.is_empty());
 }
+
+#[test]
+fn an_install_is_labelled_with_its_staged_zip() {
+    let zip = crate::remote::StagedZip::new("/tmp", "apvm.Ab3dE6gH9k", 2).unwrap();
+    assert_eq!(
+        install_label(&zip, InstallMode::Fresh),
+        "wp plugin install /tmp/apvm.Ab3dE6gH9k/package-2.zip"
+    );
+    assert_eq!(
+        install_label(&zip, InstallMode::Replace),
+        "wp plugin install /tmp/apvm.Ab3dE6gH9k/package-2.zip --force"
+    );
+}

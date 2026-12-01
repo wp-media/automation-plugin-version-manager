@@ -11,6 +11,7 @@ use crate::error::{Code, Error};
 use crate::ops::lock::LockWarning;
 use crate::ops::model::{Disposition, OperationKind, PlanItem, SkipReason};
 use crate::ops::ownership::OwnershipReport;
+use crate::ops::staging::StagingWarning;
 use crate::ops::verify::Observed;
 use crate::wp::Slug;
 use crate::wp::probe::ResolvedWpUser;
@@ -426,6 +427,12 @@ pub enum SiteWarning {
     /// after an in-flight command, a release that did not happen.
     #[error("{0}")]
     Lock(LockWarning),
+    /// About an install's staging directory (plan §6.6): a sweep that
+    /// failed or was skipped, space that could not be read, a size-only
+    /// check, a removal that failed, a directory left after an in-flight
+    /// command.
+    #[error("{0}")]
+    Staging(StagingWarning),
 }
 
 impl SiteReport {
