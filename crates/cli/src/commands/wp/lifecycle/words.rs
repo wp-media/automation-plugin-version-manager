@@ -279,12 +279,31 @@ pub fn action_kind(action: &Action) -> &'static str {
     }
 }
 
+/// Which of two active sibling plugins WordPress loads first, so the one
+/// whose shared main-file guard wins (plan §6.9): WordPress sorts
+/// `active_plugins` by plugin file at each activation and loads them in
+/// that order. Family members are folder plugins (`<slug>/<file>.php`),
+/// and two distinct folders sort as `<slug>/` does, whatever the files
+/// (`backwpup-pro/` before `backwpup/`: `-` sorts before `/`).
+///
+/// # Arguments
+///
+/// * `a`, `b` - The two siblings' slugs
+fn loads_first<'a>(a: &'a Slug, b: &'a Slug) -> &'a Slug {
+    if format!("{a}/") <= format!("{b}/") {
+        a
+    } else {
+        b
+    }
+}
+
 /// A plan note (plan §6.9) in words, and its `--json` kind.
 ///
 /// # Arguments
 ///
 /// * `note` - The note
-pub fn note(note: &PlanNote) -> (&'static str, String) {
+/// * `plugin` - The item it belongs to
+pub fn note(note: &PlanNote, plugin: &Slug) -> (&'static str, String) {
     match note {
         PlanNote::Switch { sibling } => (
             "switch",
@@ -295,7 +314,11 @@ pub fn note(note: &PlanNote) -> (&'static str, String) {
         ),
         PlanNote::SiblingStaysActive { sibling } => (
             "sibling_stays_active",
-            format!("{sibling} stays active too: only one edition runs per request"),
+            format!(
+                "{sibling} stays active too: only one edition runs per request, {} (WordPress \
+                 loads it first)",
+                loads_first(plugin, sibling)
+            ),
         ),
         PlanNote::SharedDataKept { sibling } => (
             "shared_data_kept",

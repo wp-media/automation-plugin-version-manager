@@ -7,6 +7,7 @@
 //! - [`list`]: `apvm wp list`, read-only.
 //! - [`status`]: `apvm wp status`, `is-installed`, `is-active`, read-only
 //!   assertions (exit 0 met, 1 not met, 2 refused, 3 undetermined).
+//! - [`activate`], [`deactivate`]: `apvm wp activate | deactivate`.
 //! - [`lifecycle`]: what the commands that change sites share: plan,
 //!   confirmation, apply, plan and result renderers, `--json`.
 //!
@@ -14,12 +15,9 @@
 //! module parses arguments, renders, and picks the default locations
 //! (`~/.apvm/inventory.json`, `~/.apvm/ssh-mux`, `~/.apvm/logs/sites`).
 
+pub mod activate;
 pub mod args;
-// The commands that use it arrive with P7.2–P7.4.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by the lifecycle commands (P7.2–P7.4)")
-)]
+pub mod deactivate;
 pub mod lifecycle;
 pub mod list;
 pub mod render;
@@ -56,6 +54,12 @@ enum WpAction {
     /// Whether plugins are active (exit 0 yes, 1 no, 2 refused, 3 cannot
     /// tell)
     IsActive(status::IsActiveArgs),
+    /// Activate plugins, each verified, then check that WordPress boots (an
+    /// active sibling is switched off first unless --keep-siblings)
+    Activate(activate::ActivateArgs),
+    /// Deactivate plugins, each verified (--no-load for one that breaks
+    /// WordPress)
+    Deactivate(deactivate::DeactivateArgs),
 }
 
 impl WpArgs {
@@ -65,7 +69,10 @@ impl WpArgs {
         match &self.action {
             WpAction::IsInstalled(args) => args.is_quiet(),
             WpAction::IsActive(args) => args.is_quiet(),
-            WpAction::List(_) | WpAction::Status(_) => false,
+            WpAction::List(_)
+            | WpAction::Status(_)
+            | WpAction::Activate(_)
+            | WpAction::Deactivate(_) => false,
         }
     }
 
@@ -86,6 +93,8 @@ impl WpArgs {
             WpAction::Status(args) => args.execute(context, control_dir).await,
             WpAction::IsInstalled(args) => args.execute(context, control_dir).await,
             WpAction::IsActive(args) => args.execute(context, control_dir).await,
+            WpAction::Activate(args) => args.execute(context, control_dir).await,
+            WpAction::Deactivate(args) => args.execute(context, control_dir).await,
         }
     }
 }
