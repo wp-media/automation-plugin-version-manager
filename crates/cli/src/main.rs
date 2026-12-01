@@ -144,10 +144,8 @@ async fn run() -> ExitCode {
     let paths = Paths::new(defaults::default_apvm_dir().clone());
 
     // Start the background update check before running the command so the two
-    // overlap. `update` (does its own check) and `uninstall` (about to remove
-    // apvm) never trigger a notice.
-    let command_eligible = !matches!(cli.command, Commands::Update | Commands::Uninstall { .. });
-    let checker = update_check::maybe_start(&paths, command_eligible);
+    // overlap.
+    let checker = update_check::maybe_start(&paths, update_check_eligible(&cli.command));
 
     // Run the requested command.
     let result = dispatch(cli, &paths).await;
@@ -170,6 +168,21 @@ async fn run() -> ExitCode {
     }
 
     ExitCode::from(exit)
+}
+
+/// Whether `command` may show the update notice: not `update` (does its
+/// own check), `uninstall` (about to remove apvm), or a `--quiet` status
+/// query (`apvm wp is-active --quiet` prints nothing at all).
+///
+/// # Arguments
+///
+/// * `command` - The command parsed
+fn update_check_eligible(command: &Commands) -> bool {
+    match command {
+        Commands::Update | Commands::Uninstall { .. } => false,
+        Commands::Wp(args) => !args.is_quiet(),
+        _ => true,
+    }
 }
 
 /// The exit code of a command's `result` (plan §5.5: 0 on success; a
@@ -399,6 +412,31 @@ mod tests {
             Cli::try_parse_from(["apvm", "uninstall"]).map(|c| c.command),
             Ok(Commands::Uninstall { yes: false })
         ));
+    }
+
+    #[test]
+    fn update_notice_is_skipped_for_update_uninstall_and_quiet_queries() {
+        let eligible = |args: &[&str]| {
+            let argv = std::iter::once("apvm").chain(args.iter().copied());
+            update_check_eligible(&Cli::try_parse_from(argv).unwrap().command)
+        };
+        for quiet in [
+            &["wp", "is-active", "-s", "a", "x", "--quiet"][..],
+            &["wp", "is-installed", "-s", "a", "x", "--quiet"],
+            &["update"],
+            &["uninstall", "-y"],
+        ] {
+            assert!(!eligible(quiet), "{quiet:?}");
+        }
+        for shown in [
+            &["wp", "is-active", "-s", "a", "x"][..],
+            &["wp", "is-installed", "-s", "a", "x", "--json"],
+            &["wp", "status", "-s", "a", "x"],
+            &["wp", "list", "-s", "a"],
+            &["list"],
+        ] {
+            assert!(eligible(shown), "{shown:?}");
+        }
     }
 
     #[test]
