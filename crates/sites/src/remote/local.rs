@@ -1262,7 +1262,25 @@ mod tests {
             let check = move || assert_all_gone(&pids, "a descendant");
             tokio::task::spawn_blocking(check).await.unwrap();
             let done = call.await.unwrap().unwrap();
-            assert_eq!(done.exit(), Exit::Killed { signal: Some(9) });
+            // Killed, not timed out or exited. Usually by `kill_tree`'s
+            // SIGKILL; once on a CI macOS runner by SIGHUP (not reproduced
+            // in 350 local runs). apvm sends no SIGHUP, and a stopped root
+            // dies of one only if it is also continued: what the kernel
+            // does to an orphaned process group with stopped members. This
+            // stand-in leads its own group (as sshd's shell does) and keeps
+            // the guard's watchers in it, reparented out of the tree
+            // `kill_tree` stops; the production `ssh` stays in apvm's
+            // group. Any other signal still fails here.
+            assert!(
+                matches!(
+                    done.exit(),
+                    Exit::Killed {
+                        signal: Some(9 | 1)
+                    }
+                ),
+                "{:?}",
+                done.exit()
+            );
             // And the closed scope refuses the next call.
             let next = Request::script(framed("true"), LONG);
             let refused = scope.run(LocalShell::new("sh").execute(&next)).await;
