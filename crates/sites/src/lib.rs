@@ -53,7 +53,10 @@
 //! - [`SiteManager`]: preflight and plan a lifecycle operation on targeted
 //!   sites (pending reads included), then apply the bound plan, each step
 //!   verified by re-reading the site, into a [`ops::report::Report`] of
-//!   honest outcomes (done, no-op, skipped, blocked, failed, unknown).
+//!   honest outcomes (done, no-op, skipped, blocked, failed, unknown);
+//!   and `wp run` ([`SiteManager::run_wp`], [`ops::run`]): one WP-CLI
+//!   command on each site under its lock, classified first by
+//!   [`wp::classify()`] (read-only, may-write, or refused).
 //! - [`progress`]: the events of that work ([`SiteEvent`]), the
 //!   [`SiteReporter`]s that receive them, and the run log
 //!   ([`LogFileReporter`]: `0600`, the newest 50 kept).

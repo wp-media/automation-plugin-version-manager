@@ -2,7 +2,8 @@
 //! sites of an inventory (plan §4.4, §8.1): preflight and planning
 //! ([`SiteManager::plan`]), then applying a bound plan
 //! ([`SiteManager::apply`]); status queries ([`SiteManager::status`],
-//! read-only); the probe and the plugin list ([`SiteManager::probe`],
+//! read-only); one WP-CLI command passed through ([`SiteManager::run_wp`],
+//! plan §6.12, under the site lock); the probe and the plugin list ([`SiteManager::probe`],
 //! [`SiteManager::list`], read-only, in [`reads`]).
 //!
 //! - **Preflight** (per site, at most `jobs` at once, reads retried on
@@ -50,6 +51,7 @@ use crate::ops::model::{
 };
 use crate::ops::plan::{BatchPlan, Bound, MULTISITE_MUTATIONS, PlannedSource, Unbound, plan_gated};
 use crate::ops::report::{ItemReport, Report, SiteError, SiteFailure, SiteReport, SiteWarning};
+use crate::ops::run::{RunReport, SiteRunReport, WpRun, run_site};
 use crate::ops::runner::{DEFAULT_JOBS, Retries, Runner, fan_out};
 use crate::ops::status::{Query, SiteStatusRun, StatusReport, check_query, run_status};
 use crate::problem::quoted;
@@ -380,6 +382,88 @@ impl SiteManager {
         Ok(StatusReport {
             sites: runs.into_iter().map(SiteStatusRun::from).collect(),
             warnings: resolved.warnings,
+        })
+    }
+
+    /// Run one WP-CLI command on `targets` (plan §6.12, `wp run`): probe
+    /// every site (reads retried on connection failures), check which are
+    /// one install (as [`SiteManager::plan`] does),
+    /// then run on each site at once (at most `jobs`), never retried, under
+    /// the site lock ([`crate::ops::run`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `targets` - The sites
+    /// * `run` - The command; a may-write one must allow writes
+    /// * `reporter` - Receives the events
+    ///
+    /// # Returns
+    ///
+    /// Every site's run, in target order ([`RunReport::exit_code`]); a
+    /// site whose probe failed, or that is one install with another site
+    /// locking it elsewhere, never runs.
+    ///
+    /// # Errors
+    ///
+    /// A may-write command without [`WpRun::allow_writes`]
+    /// ([`WpRun::check_allowed`]) or bad targets
+    /// ([`Inventory::resolve_targets`]); nothing is reached then.
+    pub async fn run_wp(
+        &self,
+        targets: &Targets,
+        run: WpRun,
+        reporter: &dyn SiteReporter,
+    ) -> Result<RunReport> {
+        run.check_allowed()?;
+        let resolved = self.inventory.resolve_targets(targets)?;
+        let transports = self.transports_for(&resolved.sites);
+        let runner = Runner::new(self.jobs).with_retries(self.read_retries);
+        let probes = runner
+            .run(&resolved.sites, reporter, |site| {
+                open_site(transport_of(&transports, site), site, reporter)
+            })
+            .await;
+        let mut reports = Vec::new();
+        let mut open = HashMap::new();
+        let mut installs = Vec::new();
+        for probed in probes {
+            match probed.outcome {
+                Ok(session) => {
+                    installs.push(Install::of(probed.site, session.probe()));
+                    open.insert(probed.site.id.clone(), session);
+                }
+                Err(error) => reports.push(SiteRunReport::failed(
+                    &probed.site.id,
+                    SiteError::from(&error),
+                )),
+            }
+        }
+        let (batch_warnings, unsafe_installs) = check_installs(&installs, &resolved.sites);
+        for failure in unsafe_installs {
+            open.remove(&failure.site);
+            reports.push(SiteRunReport::failed(failure.site, failure.error));
+        }
+        let ready: Vec<ResolvedSite> = resolved
+            .sites
+            .iter()
+            .filter(|site| open.contains_key(&site.id))
+            .cloned()
+            .collect();
+        let runs = Runner::new(self.jobs)
+            .run(&ready, reporter, |site| {
+                run_one(open.get(&site.id), site, &run, reporter, self.lock_wait)
+            })
+            .await;
+        reports.extend(runs.into_iter().map(|run| match run.outcome {
+            Ok(report) => report,
+            Err(error) => SiteRunReport::failed(&run.site.id, SiteError::from(&error)),
+        }));
+        reports.sort_by_key(|report| resolved.sites.iter().position(|s| s.id == report.site));
+        Ok(RunReport {
+            classification: run.classification().clone(),
+            sites: reports,
+            warnings: resolved.warnings,
+            batch_warnings,
         })
     }
 
@@ -720,6 +804,53 @@ async fn preflight<'t>(
     Ok((session, plugins))
 }
 
+/// Probe `site` for a `wp run`.
+///
+/// # Arguments
+///
+/// * `transport` - The site's server
+/// * `site` - The site
+/// * `reporter` - Receives the events
+///
+/// # Errors
+///
+/// The probe's, or no transport (never expected).
+async fn open_site<'t>(
+    transport: Option<&'t dyn Transport>,
+    site: &ResolvedSite,
+    reporter: &dyn SiteReporter,
+) -> Result<Session<'t>> {
+    let transport = transport.ok_or_else(no_transport)?;
+    step(reporter, site, "probing");
+    SiteCommands::new(reporter, site.id.clone())
+        .open(transport, site)
+        .await
+}
+
+/// One probed site's `wp run` ([`run_site`]).
+///
+/// # Arguments
+///
+/// * `session` - The site's session ([`open_site`])
+/// * `site` - The site
+/// * `run` - The command
+/// * `reporter` - Receives the events
+/// * `lock_wait` - How long to wait for a busy lock
+///
+/// # Errors
+///
+/// [`run_site`]'s, or no session (never expected: only probed sites run).
+async fn run_one(
+    session: Option<&Session<'_>>,
+    site: &ResolvedSite,
+    run: &WpRun,
+    reporter: &dyn SiteReporter,
+    lock_wait: Duration,
+) -> Result<SiteRunReport> {
+    let session = session.ok_or_else(no_transport)?;
+    run_site(session, site, run, reporter, lock_wait).await
+}
+
 /// Report that `site` moved to `what`.
 ///
 /// # Arguments
@@ -992,7 +1123,7 @@ async fn apply_site(
 /// # Arguments
 ///
 /// * `holder` - The lock's holder, if read
-fn waiting_for(holder: Option<&LockHolder>) -> String {
+pub(crate) fn waiting_for(holder: Option<&LockHolder>) -> String {
     holder.map_or_else(
         || "waiting for the site lock".into(),
         |holder| format!("waiting for the site lock: {holder}"),
