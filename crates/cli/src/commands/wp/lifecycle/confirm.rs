@@ -10,14 +10,14 @@
 //! | a [`Reason`] | no | no | yes | [`Gate::Ask`]: declined → `Aborted. Nothing changed.` (exit 0) |
 //! | a [`Reason`] | no | no | no | [`Gate::Ask`], then `confirmation_required` (exit 1): pass `-y` |
 
-use apvm_sites::ops::model::{Action, Cause, Disposition, SitePlan};
+use apvm_sites::ops::model::{Action, Cause, Disposition, PlanWarning, SitePlan};
 use apvm_sites::ops::plan::BatchPlan;
 use apvm_sites::wp::InstallMode;
 
 use crate::commands::inventory::count;
 
 /// Why a plan asks before it is applied (plan §5.3: removals, replacing
-/// files, a variant switch).
+/// files, a variant switch; a restore widened to the whole network).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Reason {
     /// An active sibling is switched off first.
@@ -30,6 +30,9 @@ pub enum Reason {
     Delete,
     /// A plugin's files are replaced (`install` with `replace`).
     Replace,
+    /// A plugin active on one site of a multisite is re-activated
+    /// network-wide ([`PlanWarning::NetworkOnlyRestore`]).
+    NetworkRestore,
 }
 
 impl Reason {
@@ -41,6 +44,7 @@ impl Reason {
             Self::Reset => "removes plugin data",
             Self::Delete => "deletes plugin files",
             Self::Replace => "replaces plugin files",
+            Self::NetworkRestore => "re-activates a plugin network-wide",
         }
     }
 
@@ -52,6 +56,7 @@ impl Reason {
             Self::Reset => "reset",
             Self::Delete => "delete",
             Self::Replace => "replace",
+            Self::NetworkRestore => "network_restore",
         }
     }
 
@@ -165,15 +170,21 @@ fn changing_items(site: &SitePlan) -> usize {
         .count()
 }
 
-/// Why `site`'s steps ask first.
+/// Why `site`'s steps and warnings ask first.
 ///
 /// # Arguments
 ///
 /// * `site` - A site's plan
 fn site_reasons(site: &SitePlan) -> impl Iterator<Item = Reason> + '_ {
-    site.steps
+    let steps = site
+        .steps
         .iter()
-        .filter_map(|step| Reason::of(&step.action))
+        .filter_map(|step| Reason::of(&step.action));
+    let warnings = site.warnings.iter().filter_map(|warning| match warning {
+        PlanWarning::NetworkOnlyRestore { .. } => Some(Reason::NetworkRestore),
+        _ => None,
+    });
+    steps.chain(warnings)
 }
 
 /// What the flow does once the plan is shown.

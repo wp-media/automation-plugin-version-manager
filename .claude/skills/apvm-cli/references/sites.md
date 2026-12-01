@@ -456,6 +456,9 @@ arguments (no id or target, `-j 0`).
 them, and `N of M sites ready; K failed.` (`servers connected` for servers)
 when there are several. `site test` warns on stderr about selected groups or
 servers without sites, and sites that are the same WordPress install.
+On a multisite, subsites added as separate sites (same `--path`, each its
+own `--url`) get that warning on purpose: they share one plugins directory,
+so a plugin removed through one is gone for all.
 Unknown targets are refused before any connection, naming what you typed
 (`<ID>: unknown site 'x'`, `--site: …`, `--group: …`, `--server: …`).
 
