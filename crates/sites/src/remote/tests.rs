@@ -889,6 +889,20 @@ fn start_script(
     shell: &Installed,
     script: &Script,
 ) -> (std::process::Child, std::process::ChildStdin) {
+    start_text(shell, script.text())
+}
+
+/// [`start_script`] for raw script text.
+///
+/// # Arguments
+///
+/// * `shell` - The shell
+/// * `text` - The script's text
+///
+/// # Returns
+///
+/// The child (its pid is the group's) and its open stdin.
+fn start_text(shell: &Installed, text: &str) -> (std::process::Child, std::process::ChildStdin) {
     let argv = shell.with(&["-s"]);
     let mut child = own_group(Command::new(&argv[0]).args(&argv[1..]))
         .stdin(Stdio::piped())
@@ -897,7 +911,7 @@ fn start_script(
         .spawn()
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
-    stdin.write_all(script.text().as_bytes()).unwrap();
+    stdin.write_all(text.as_bytes()).unwrap();
     (child, stdin)
 }
 
@@ -921,22 +935,83 @@ fn each_shell_at_once(check: impl Fn(&Installed) + Sync) {
     });
 }
 
+/// Runs per shell of a builtin-only script in
+/// [`a_finished_script_leaves_no_process_behind`].
+const BUILTIN_RUNS: usize = 30;
+
+/// Run `script` under `shell` and check that it exits 0 and leaves its
+/// process group empty while stdin is still open.
+///
+/// # Arguments
+///
+/// * `shell` - The shell
+/// * `script` - The script's text
+/// * `label` - What ran, for messages
+fn assert_leaves_nothing(shell: &Installed, script: &str, label: &str) {
+    let (child, stdin) = start_text(shell, script);
+    let pgid = i32::try_from(child.id()).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}: {label}", shell.label);
+    // The watchers stop with the script, stdin still open.
+    assert!(
+        poll(Duration::from_secs(3), || !group_alive(pgid)),
+        "{}: {label}: the guard outlived the script",
+        shell.label
+    );
+    drop(stdin);
+}
+
 #[test]
 fn a_finished_script_leaves_no_process_behind() {
     let Some(fake) = FakeWp::new() else { return };
-    let script = Script::wp(Nonce::random(), &Identity::Login, &hostile_wp(&fake, &[]));
+    let wp = Script::wp(Nonce::random(), &Identity::Login, &hostile_wp(&fake, &[]));
+    // A builtin body ends at once, so the epilogue stops the watchers while
+    // they fork their `cat` and `sleep`: a lost race left the `sleep`
+    // running (dash, busybox ash). Repeated, as the race is timing-bound;
+    // `a_stopped_watcher_kills_a_child_that_ignores_sigterm` pins it.
+    let true_ = statement::Statement::as_identity(&Identity::Login, "true", Vec::new());
+    let builtin = Script::framed(Nonce::random(), &statement::Body::new(true_, []));
     each_shell_at_once(|shell| {
-        let (child, stdin) = start_script(shell, &script);
-        let pgid = i32::try_from(child.id()).unwrap();
-        let output = child.wait_with_output().unwrap();
-        assert_eq!(output.status.code(), Some(0), "{}", shell.label);
-        // The watchers stop with the script, stdin still open.
-        assert!(
-            poll(Duration::from_secs(3), || !group_alive(pgid)),
-            "{}: the guard outlived the script",
-            shell.label
-        );
-        drop(stdin);
+        assert_leaves_nothing(shell, wp.text(), "wp");
+        for run in 0..BUILTIN_RUNS {
+            assert_leaves_nothing(shell, builtin.text(), &format!("builtin run {run}"));
+        }
+    });
+}
+
+/// The [`guard`] alone, its deadline watcher's child made to ignore
+/// `SIGTERM` (a function named `sleep`), then the epilogue's stop once that
+/// child is ready: deterministically, the state a `SIGTERM` absorbed
+/// between the child's fork and exec leaves.
+///
+/// # Arguments
+///
+/// * `ready` - A FIFO the child opens once it ignores `SIGTERM`
+/// * `sleep` - The real `sleep` program
+fn guard_with_deaf_sleep(ready: &Path, sleep: &Path) -> String {
+    let ready = quote(text(ready)).unwrap();
+    let sleep = quote(text(sleep)).unwrap();
+    let start = guard::start(RemoteDeadline::for_timeout(Duration::from_secs(300)));
+    // One brace group, as every script is: the shell parses all of it
+    // before the guard's `cat` starts reading the same stdin.
+    format!(
+        "{{ sleep() {{ trap '' TERM; : >{ready}; exec {sleep} \"$@\"; }}\n\
+         {start}\n\
+         read -r _ <{ready}\n\
+         {stop}; exit 0\n}}\n",
+        stop = guard::STOP
+    )
+}
+
+#[test]
+fn a_stopped_watcher_kills_a_child_that_ignores_sigterm() {
+    let sleep = find("sleep").expect("sleep in PATH");
+    each_shell_at_once(|shell| {
+        let dir = safe_tempdir();
+        let ready = dir.path().join("ready");
+        let made = Command::new("mkfifo").arg(&ready).status().unwrap();
+        assert!(made.success(), "mkfifo: {made:?}");
+        assert_leaves_nothing(shell, &guard_with_deaf_sleep(&ready, &sleep), "deaf sleep");
     });
 }
 

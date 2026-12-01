@@ -25,8 +25,8 @@
 //! it to the command it runs as the identity (root and `runuser` reach
 //! every process). After [`KILL_GRACE_SECS`] it sends `SIGKILL` to what is
 //! left of the group (the watcher itself last). When the commands end, the
-//! epilogue ([`STOP`]) stops both watchers, which kill their own `cat` and
-//! `sleep` first, so a finished call leaves nothing behind.
+//! epilogue ([`STOP`]) stops both watchers, which `SIGKILL` their own
+//! `cat` and `sleep` first, so a finished call leaves nothing behind.
 //!
 //! A watcher fires only when its `cat` or `sleep` ended with status 0
 //! (EOF, the deadline): a login `PATH` without them leaves the script
@@ -93,20 +93,25 @@ fn end_group() -> String {
 /// Each watcher is a subshell whose `SIGTERM` trap (the epilogue's
 /// [`STOP`]) kills its own `cat` or `sleep` before it exits, and whose
 /// stdin, stdout and stderr are `/dev/null`, so sshd never waits for it.
-/// The first one reads the script's stdin through fd 3, a copy `exec
-/// 3<&0` makes (an asynchronous list's stdin is `/dev/null`, whatever it
-/// redirects, in dash and ksh). fd 3 stays open to the end: bash 3.2
-/// (macOS's `/bin/sh`) reads its script through it then, and a later
-/// close made it abort the commands of a large script (verified). The
-/// commands inherit it unless sudo closes it (its default `closefrom`);
-/// nothing more is ever written to it.
+/// The trap sends `SIGKILL`: a `SIGTERM` reaching the child between its
+/// fork and its exec runs the trap handler it inherited, which drops the
+/// signal, and the `sleep` then outlived the call (dash and busybox ash,
+/// verified). The first watcher reads the script's stdin through fd 3, a
+/// copy `exec 3<&0` makes (an asynchronous list's stdin is `/dev/null`,
+/// whatever it redirects, in dash and ksh). fd 3 stays open to the end,
+/// and the commands inherit it unless sudo closes it (its default
+/// `closefrom`); nothing more is ever written to it. bash 3.2 (macOS's
+/// `/bin/sh`) reads its script through it then: any redirection of fd 3
+/// (`exec 3<&-`, a command's own `3<&-` or `3</dev/null`, a subshell's
+/// `exec 3<&-`; with the copy on fd 9 too) made it abort (`SIGABRT`) a command of
+/// 100 words or more (verified).
 ///
 /// # Arguments
 ///
 /// * `deadline` - When the deadline watcher fires
 pub(crate) fn start(deadline: RemoteDeadline) -> String {
     let end = end_group();
-    let stop_child = r#"trap 'kill "$!"; exit 0' TERM"#;
+    let stop_child = r#"trap 'kill -KILL "$!"; exit 0' TERM"#;
     format!(
         "exec 3<&0; ({stop_child}; cat <&3 & wait \"$!\" && {end}) {QUIET} & apvm_w=$!\n\
          ({stop_child}; sleep {secs} & wait \"$!\" && {end}) {QUIET} & apvm_t=$!",
@@ -142,9 +147,9 @@ mod tests {
     fn the_watchers_golden() {
         assert_eq!(
             start(RemoteDeadline::for_timeout(Duration::from_secs(300))),
-            "exec 3<&0; (trap 'kill \"$!\"; exit 0' TERM; cat <&3 & wait \"$!\" && \
+            "exec 3<&0; (trap 'kill -KILL \"$!\"; exit 0' TERM; cat <&3 & wait \"$!\" && \
              { trap '' TERM; kill -TERM 0; sleep 5; kill -KILL 0; }) </dev/null >/dev/null 2>&1 & apvm_w=$!\n\
-             (trap 'kill \"$!\"; exit 0' TERM; sleep 305 & wait \"$!\" && \
+             (trap 'kill -KILL \"$!\"; exit 0' TERM; sleep 305 & wait \"$!\" && \
              { trap '' TERM; kill -TERM 0; sleep 5; kill -KILL 0; }) </dev/null >/dev/null 2>&1 & apvm_t=$!"
         );
         assert_eq!(STOP, "kill \"$apvm_w\" \"$apvm_t\" 2>/dev/null");
