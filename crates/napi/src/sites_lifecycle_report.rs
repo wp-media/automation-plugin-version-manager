@@ -9,7 +9,9 @@
 //! message }`, with the stable kinds and words of
 //! [`apvm_sites::ops::words`] (the CLI's), their site text escaped;
 //! selection warnings have kind `targets`, the run log's problems
-//! `run_log`. Commands, stderr lines and other raw site text stay
+//! `run_log`, an install's package warnings `package_*` with their `file`.
+//! An install's reports also list its inspected `packages` (the CLI shows
+//! them as text). Commands, stderr lines and other raw site text stay
 //! unescaped: escape them before showing them in a terminal.
 
 use apvm_sites::TargetWarning;
@@ -24,6 +26,7 @@ use apvm_sites::ops::words;
 use apvm_sites::wp::ActivationScope;
 use napi_derive::napi;
 
+use crate::sites_install::{JsPackage, RunInputs};
 use crate::sites_progress::count;
 use crate::sites_report::{JsSiteError, JsWpUser, LogOutcome};
 
@@ -48,6 +51,9 @@ pub struct JsNote {
     pub kind: String,
     /// In words (site text escaped).
     pub message: String,
+    /// The local file it is about (an install's package warnings: the zip,
+    /// absolute); absent otherwise.
+    pub file: Option<String>,
 }
 
 impl JsNote {
@@ -60,21 +66,25 @@ impl JsNote {
         Self {
             kind: kind.to_string(),
             message,
+            file: None,
         }
     }
 }
 
-/// The batch's warnings: the selection's, then the plan's, then the run
-/// log's problems.
+/// The batch's warnings: the selection's, then the plan's, then the
+/// call's own (an install's package warnings), then the run log's
+/// problems.
 ///
 /// # Arguments
 ///
 /// * `targets` - The selection's warnings
 /// * `plan` - The batch's plan warnings
+/// * `own` - The call's own warnings
 /// * `log` - The run log's problems
 fn batch_warnings(
     targets: &[TargetWarning],
     plan: &[PlanWarning],
+    own: &[JsNote],
     log: Vec<String>,
 ) -> Vec<JsNote> {
     let selection = targets
@@ -83,7 +93,11 @@ fn batch_warnings(
     let log = log
         .into_iter()
         .map(|message| JsNote::of((RUN_LOG, message)));
-    selection.chain(plan_warnings(plan)).chain(log).collect()
+    selection
+        .chain(plan_warnings(plan))
+        .chain(own.iter().cloned())
+        .chain(log)
+        .collect()
 }
 
 /// Plan warnings as notes.
@@ -252,8 +266,12 @@ pub struct JsPlanReport {
     pub sites: Vec<JsSitePlan>,
     /// Each site that failed its preflight.
     pub failed: Vec<JsFailedSite>,
-    /// About the selection of sites, the whole batch and the run log.
+    /// About the selection of sites, the whole batch, the packages and the
+    /// run log.
     pub warnings: Vec<JsNote>,
+    /// The packages an install inspected, in the order given (empty for
+    /// the other operations).
+    pub packages: Vec<JsPackage>,
     /// The run log, when one was written.
     pub log: Option<String>,
 }
@@ -265,8 +283,14 @@ impl JsPlanReport {
     ///
     /// * `plan` - The plan
     /// * `targets` - The selection's warnings
+    /// * `inputs` - The call's packages and their warnings
     /// * `log` - The run log's outcome
-    pub(crate) fn new<S>(plan: &BatchPlan<S>, targets: &[TargetWarning], log: LogOutcome) -> Self {
+    pub(crate) fn new<S>(
+        plan: &BatchPlan<S>,
+        targets: &[TargetWarning],
+        inputs: &RunInputs,
+        log: LogOutcome,
+    ) -> Self {
         Self {
             operation: plan.kind().as_str().to_string(),
             dry_run: true,
@@ -285,7 +309,8 @@ impl JsPlanReport {
                     message: failure.error.message.clone(),
                 })
                 .collect(),
-            warnings: batch_warnings(targets, plan.warnings(), log.notes),
+            warnings: batch_warnings(targets, plan.warnings(), &inputs.warnings, log.notes),
+            packages: inputs.packages.clone(),
             log: log.path,
         }
     }
@@ -640,9 +665,12 @@ pub struct JsReport {
     /// Each site: planned ones in plan order, then those that failed their
     /// preflight.
     pub sites: Vec<JsSiteResult>,
-    /// About the selection of sites, the whole batch (as planned) and the
-    /// run log.
+    /// About the selection of sites, the whole batch (as planned), the
+    /// packages and the run log.
     pub warnings: Vec<JsNote>,
+    /// The packages an install inspected, in the order given (empty for
+    /// the other operations).
+    pub packages: Vec<JsPackage>,
     /// The run log, when one was written.
     pub log: Option<String>,
 }
@@ -655,11 +683,13 @@ impl JsReport {
     /// * `report` - What happened
     /// * `plan` - The applied plan (steps, warnings and notes)
     /// * `targets` - The selection's warnings
+    /// * `inputs` - The call's packages and their warnings
     /// * `log` - The run log's outcome
     pub(crate) fn new(
         report: &Report,
         plan: &PlanRecord,
         targets: &[TargetWarning],
+        inputs: &RunInputs,
         log: LogOutcome,
     ) -> Self {
         Self {
@@ -672,7 +702,8 @@ impl JsReport {
                 .iter()
                 .map(|site| site_result(site, plan))
                 .collect(),
-            warnings: batch_warnings(targets, plan.warnings(), log.notes),
+            warnings: batch_warnings(targets, plan.warnings(), &inputs.warnings, log.notes),
+            packages: inputs.packages.clone(),
             log: log.path,
         }
     }

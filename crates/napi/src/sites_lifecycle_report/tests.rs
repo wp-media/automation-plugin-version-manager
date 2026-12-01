@@ -97,7 +97,7 @@ fn activate(slugs: &[&str]) -> OperationRequest {
 #[test]
 fn a_plan_shows_each_item_now_its_steps_and_notes() {
     let batch = planned(activate(&["backwpup-pro", "akismet", "ghost"]), &[shop()]);
-    let js = JsPlanReport::new(&batch, &[], LogOutcome::default());
+    let js = JsPlanReport::new(&batch, &[], &RunInputs::default(), LogOutcome::default());
     assert_eq!(js.operation, "activate");
     assert!(js.dry_run);
     assert!(!js.ok, "an item is blocked");
@@ -160,7 +160,7 @@ fn a_dry_run_is_ok_without_blocked_items_and_skips_say_why() {
         no_load: true,
     };
     let batch = planned(deactivate, &[shop()]);
-    let js = JsPlanReport::new(&batch, &[], LogOutcome::default());
+    let js = JsPlanReport::new(&batch, &[], &RunInputs::default(), LogOutcome::default());
     assert!(js.ok);
     assert_eq!(js.operation, "deactivate");
     let ghost = &js.sites[0].items[1];
@@ -184,12 +184,17 @@ fn batch_warnings_list_the_selection_then_the_plan_then_the_log() {
         slug: slug("a"),
         copies: 2,
     }];
-    let notes = batch_warnings(&targets, &plan, vec!["cannot start the run log".into()]);
+    let notes = batch_warnings(
+        &targets,
+        &plan,
+        &[],
+        vec!["cannot start the run log".into()],
+    );
     let kinds: Vec<&str> = notes.iter().map(|n| n.kind.as_str()).collect();
     assert_eq!(kinds, ["targets", "duplicate_source", "run_log"]);
     assert_eq!(notes[0].message, targets[0].to_string());
     assert_eq!(notes[2].message, "cannot start the run log");
-    assert!(batch_warnings(&[], &[], Vec::new()).is_empty());
+    assert!(batch_warnings(&[], &[], &[], Vec::new()).is_empty());
 }
 
 #[test]
@@ -218,7 +223,7 @@ fn a_result_names_each_step_from_the_applied_plan() {
         path: Some("/logs/x-activate.log".into()),
         notes: Vec::new(),
     };
-    let js = JsReport::new(&report, &record, &[], log);
+    let js = JsReport::new(&report, &record, &[], &RunInputs::default(), log);
     assert_eq!(js.operation, "activate");
     assert!(!js.dry_run && !js.ok && !js.files_changed);
     assert_eq!(js.log.as_deref(), Some("/logs/x-activate.log"));
@@ -266,7 +271,13 @@ fn a_step_the_plan_does_not_describe_has_no_action_and_failed_sites_keep_their_e
     let mut down = SiteReport::new("down");
     down.error = Some(SiteError::new(Code::SshUnreachable, "refused"));
     let report = Report::new(OperationKind::Activate, vec![site, down]);
-    let js = JsReport::new(&report, &record, &[], LogOutcome::default());
+    let js = JsReport::new(
+        &report,
+        &record,
+        &[],
+        &RunInputs::default(),
+        LogOutcome::default(),
+    );
     assert!(js.files_changed && !js.ok);
     let done = &js.sites[0].items[0].steps_done[0];
     assert_eq!((done.action.as_ref(), done.plugin.as_ref()), (None, None));
