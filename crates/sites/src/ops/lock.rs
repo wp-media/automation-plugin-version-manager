@@ -695,7 +695,7 @@ pub async fn remove(
 /// with `error`, so it may remain until it expires: its command was sent
 /// and may have run (a transport failure, output apvm cannot read), or
 /// the take reported a lock it left in place (a holder it could not
-/// write, [`LEFT_SUFFIX`]). Not after a refused value (nothing sent), a
+/// write: its line ends `; it expires after 30 minutes`). Not after a refused value (nothing sent), a
 /// busy lock, or any other failure the command reported.
 ///
 /// # Arguments
