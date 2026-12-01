@@ -4,7 +4,9 @@
 //! inventory points `defaults.ssh.binary` at `fake-ssh`, which runs the
 //! remote command on this machine with `PATH` set to a lab directory holding
 //! links to the real `sh`, `id`, `stat`, … plus `fake-sudo` as `sudo` and
-//! `fake-wp` as `wp` (`tests/support/fake-remote/`). Every ssh failure class
+//! `fake-wp` as `wp` (`tests/support/fake-remote/`); `apvm wp activate |
+//! deactivate` (P7.2) change fake-wp's `plugins` state file under the
+//! real site lock script. Every ssh failure class
 //! comes from fake-ssh's `fail` directive (OpenSSH's own messages).
 //!
 //! The site is a lab directory owned by the user running the tests, under
@@ -23,8 +25,12 @@ use std::process::Output;
 use common::{Sandbox, assert_exit, stderr, stdout};
 
 /// The real tools the "server" may run.
-const TOOLS: [&str; 9] = [
-    "sh", "id", "stat", "readlink", "printenv", "env", "test", "df", "grep",
+const TOOLS: [&str; 24] = [
+    "sh", "id", "stat", "readlink", "printenv", "env", "test", "df", "grep", "cat", "sleep",
+    // The site lock's script (`wp activate|deactivate`, plan §6.13).
+    "ls", "mkdir", "mv", "rm", "rmdir", "mktemp", "find", "sed", "head", "date", "touch",
+    // The ownership step (plan §6.8).
+    "chgrp", "chmod",
 ];
 
 /// A committed fake program.
@@ -1434,4 +1440,316 @@ fn wp_status_queries_refuse_a_missing_or_broken_inventory_with_exit_2() {
     assert!(doc["error"]["code"].is_string(), "{doc}");
     let out = sandbox.run(&["wp", "is-installed", "-s", "shop", "x"]);
     assert_exit(&out, 2);
+}
+
+// ── wp activate, deactivate ──────────────────────────────────────────────
+
+impl Lab {
+    /// Make the lab's site (`site/`) hold `plugins` (fake-wp's `SLUG
+    /// STATUS` lines), each a folder with its main file (`0755`/`0644`,
+    /// the user's group), with BackWPup Pro's pro-en license marker when
+    /// listed; its `remote_tmp_dir` (where the site lock goes) is the
+    /// lab's private `tmp/`.
+    fn lifecycle_site(&self, plugins: &str) {
+        let root = self.path("site");
+        fs::write(root.join(".fake-wp/plugins"), plugins).expect("plugins");
+        let gid: u32 = id("-g").parse().expect("gid");
+        for slug in plugins.lines().filter_map(|line| line.split(' ').next()) {
+            let folder = root.join("wp-content/plugins").join(slug);
+            fs::create_dir(&folder).expect("plugin folder");
+            let main = folder.join(format!("{slug}.php"));
+            fs::write(&main, "<?php\n").expect("main file");
+            for (path, mode) in [(&folder, 0o755), (&main, 0o644)] {
+                std::os::unix::fs::chown(path, None, Some(gid)).expect("chgrp");
+                set_mode(path, mode);
+            }
+        }
+        if plugins.contains("backwpup-pro ") {
+            let dir = root.join("wp-content/plugins/backwpup-pro/inc/Pro/License");
+            fs::create_dir_all(&dir).expect("license dir");
+            fs::write(
+                dir.join("License.php"),
+                "<?php $u = 'https://backwpup.com/';\n",
+            )
+            .expect("license");
+        }
+        let tmp = self.path("tmp");
+        fs::create_dir(&tmp).expect("tmp");
+        set_mode(&tmp, 0o700);
+        let site = self.site_json("lab", "site").replace(
+            r#""command_timeout_secs": 60"#,
+            &format!(
+                r#""command_timeout_secs": 60, "remote_tmp_dir": "{}""#,
+                self.text("tmp")
+            ),
+        );
+        self.write_inventory("", &site);
+    }
+
+    /// fake-wp's `plugins` state now.
+    fn wp_plugins(&self) -> String {
+        fs::read_to_string(self.path("site/.fake-wp/plugins")).expect("plugins")
+    }
+
+    /// The site lock's directory (named after the site's plugins
+    /// directory, plan §6.13).
+    fn lock_dir(&self) -> PathBuf {
+        let plugins = self.text("site/wp-content/plugins");
+        let name = apvm_sites::remote::LockName::of(&plugins);
+        self.path("tmp").join(name.as_str())
+    }
+
+    /// The `wp` calls fake-wp saw on the site, each as its arguments
+    /// joined by spaces (lock, probe and read calls included).
+    fn wp_calls(&self) -> Vec<String> {
+        let log = fs::read_to_string(self.path("site/.fake-wp/log")).unwrap_or_default();
+        log.split("end\n")
+            .filter(|call| !call.trim().is_empty())
+            .map(|call| {
+                call.lines()
+                    .filter_map(|line| line.strip_prefix("arg: "))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn wp_activate_switches_a_sibling_off_only_once_confirmed() {
+    let Some(lab) = Lab::new() else { return };
+    lab.lifecycle_site("backwpup active\nbackwpup-pro inactive\n");
+    let before = lab.wp_plugins();
+    // No terminal and no -y: the switch needs a confirmation; refused
+    // after the plan is shown, nothing changed.
+    let out = lab.run(&["wp", "activate", "-s", "lab", "backwpup-pro"]);
+    assert_exit(&out, 1);
+    let plan = stdout(&out);
+    assert!(
+        plan.contains("switch off backwpup → activate → boot check"),
+        "{plan}"
+    );
+    assert!(stderr(&out).contains("-y"), "{}", stderr(&out));
+    assert_eq!(lab.wp_plugins(), before);
+    // A dry run says why applying would ask, and changes nothing.
+    let out = lab.run(&["wp", "activate", "-s", "lab", "backwpup-pro", "--dry-run"]);
+    assert_exit(&out, 0);
+    assert!(
+        stdout(&out).ends_with(
+            "Dry run: nothing changed (applying asks: switches an active sibling off).\n"
+        ),
+        "{}",
+        stdout(&out)
+    );
+    assert_eq!(lab.wp_plugins(), before);
+    // With -y: the sibling is switched off, pro activated, the site boots;
+    // the lock is released and the run logged.
+    let out = lab.run(&["wp", "activate", "-s", "lab", "backwpup-pro", "-y"]);
+    assert_exit(&out, 0);
+    let text = stdout(&out);
+    assert!(
+        text.contains("✓ lab  backwpup-pro  done  backwpup switched off · activated · boots\n"),
+        "{text}"
+    );
+    assert_eq!(lab.wp_plugins(), "backwpup inactive\nbackwpup-pro active\n");
+    assert!(!lab.lock_dir().exists(), "the lock is released");
+    let mutations: Vec<String> = lab
+        .wp_calls()
+        .into_iter()
+        .filter(|call| call.starts_with("plugin activate") || call.starts_with("plugin deactivate"))
+        .collect();
+    assert_eq!(
+        mutations,
+        ["plugin deactivate backwpup", "plugin activate backwpup-pro"]
+    );
+    assert!(
+        lab.run_logs()
+            .iter()
+            .any(|log| log.display().to_string().ends_with("-activate.log")),
+        "{:?}",
+        lab.run_logs()
+    );
+    // Again: nothing to do, nothing to confirm.
+    let out = lab.run(&["wp", "activate", "-s", "lab", "backwpup-pro", "--json"]);
+    assert_exit(&out, 0);
+    let doc = json(&out);
+    assert_eq!(doc["schema"], 1);
+    assert_eq!(doc["ok"], true);
+    assert_eq!(doc["sites"][0]["items"][0]["outcome"], "no-op");
+}
+
+#[test]
+fn wp_activate_names_a_broken_site_and_deactivate_no_load_recovers_it() {
+    let Some(lab) = Lab::new() else { return };
+    lab.lifecycle_site("hello inactive\n");
+    fs::write(lab.path("site/.fake-wp/boot-fails"), "").expect("boot-fails");
+    // The activation is verified, then WordPress no longer boots: failed,
+    // left active (no rollback), and the result says how to recover.
+    let out = lab.run(&["wp", "activate", "-s", "lab", "hello"]);
+    assert_exit(&out, 1);
+    let text = stdout(&out);
+    assert!(
+        text.contains("✗ lab  hello  failed  health_check_failed: "),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "      recover: apvm wp deactivate hello -s lab --no-load (the plugin is not \
+             loaded, so its deactivation hook does not run)\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        stderr(&out).contains("1 of 1 item not done"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(lab.wp_plugins(), "hello active\n");
+    // The recovery: deactivated without loading the plugin.
+    let out = lab.run(&[
+        "wp",
+        "deactivate",
+        "-s",
+        "lab",
+        "hello",
+        "--no-load",
+        "--json",
+    ]);
+    assert_exit(&out, 0);
+    let doc = json(&out);
+    let item = &doc["sites"][0]["items"][0];
+    assert_eq!(item["outcome"], "done", "{doc}");
+    assert_eq!(item["steps_done"][0]["action"], "deactivate", "{doc}");
+    assert_eq!(lab.wp_plugins(), "hello inactive\n");
+    let calls = lab.wp_calls();
+    assert!(
+        calls
+            .iter()
+            .any(|call| call == "plugin deactivate hello --skip-plugins=hello"),
+        "{calls:?}"
+    );
+    // --no-health-check: activated and verified, never booted.
+    let booted = calls
+        .iter()
+        .filter(|call| call.starts_with("option get"))
+        .count();
+    let out = lab.run(&["wp", "activate", "-s", "lab", "hello", "--no-health-check"]);
+    assert_exit(&out, 0);
+    assert!(
+        stdout(&out).contains("✓ lab  hello  done  activated\n"),
+        "{}",
+        stdout(&out)
+    );
+    let calls = lab.wp_calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.starts_with("option get"))
+            .count(),
+        booted,
+        "{calls:?}"
+    );
+}
+
+#[test]
+fn wp_deactivate_skips_absent_plugins_and_waits_for_a_busy_lock_only_as_asked() {
+    let Some(lab) = Lab::new() else { return };
+    lab.lifecycle_site("akismet active\n");
+    // Another run holds the site: with --lock-wait 0 one try, then
+    // site_locked, nothing changed, the other lock kept.
+    let lock = lab.lock_dir();
+    fs::create_dir(&lock).expect("lock");
+    fs::write(
+        lock.join("holder"),
+        "token=0123456789abcdef0123456789abcdef\nby=x@y\n",
+    )
+    .expect("holder");
+    let started = std::time::Instant::now();
+    let out = lab.run(&[
+        "wp",
+        "deactivate",
+        "-s",
+        "lab",
+        "akismet",
+        "--lock-wait",
+        "0",
+        "--json",
+    ]);
+    assert_exit(&out, 1);
+    // The default wait is 60 s: this one did not wait.
+    assert!(started.elapsed() < std::time::Duration::from_secs(30));
+    let doc = json(&out);
+    let site = &doc["sites"][0];
+    assert_eq!(site["items"][0]["outcome"], "blocked", "{doc}");
+    assert_eq!(site["items"][0]["code"], "site_locked", "{doc}");
+    assert_eq!(lab.wp_plugins(), "akismet active\n");
+    assert!(lock.join("holder").exists());
+    fs::remove_dir_all(&lock).expect("unlock");
+    // Free: deactivated; a plugin that is not installed is skipped.
+    let out = lab.run(&["wp", "deactivate", "-s", "lab", "akismet", "missing"]);
+    assert_exit(&out, 0);
+    let text = stdout(&out);
+    assert!(
+        text.contains("✓ lab  akismet  done     deactivated\n"),
+        "{text}"
+    );
+    assert!(text.contains("– lab  missing  skipped  "), "{text}");
+    assert!(text.contains("1 done, 1 skipped. Log: "), "{text}");
+    assert_eq!(lab.wp_plugins(), "akismet inactive\n");
+}
+
+#[test]
+fn wp_activate_and_deactivate_refuse_bad_input_before_connecting() {
+    let Some(lab) = Lab::new() else { return };
+    lab.lifecycle_site("akismet active\n");
+    let refusals: [(&[&str], i32, &str); 7] = [
+        (
+            &["wp", "activate", "akismet"],
+            2,
+            "required arguments were not provided",
+        ),
+        (
+            &["wp", "deactivate", "-s", "lab", "akismet", "--lock-wait=-1"],
+            2,
+            "must be a whole number of seconds from 0 to 86400",
+        ),
+        (
+            &["wp", "deactivate", "-s", "lab", "akismet", "--network"],
+            2,
+            "unexpected argument '--network'",
+        ),
+        (
+            &["wp", "activate", "-s", "lab", "My Plugin"],
+            1,
+            "<SLUG>: 'My Plugin' ",
+        ),
+        (
+            &["wp", "activate", "-s", "lab", "--project", "nope"],
+            1,
+            "--project: unknown apvm project 'nope'",
+        ),
+        (
+            &["wp", "deactivate", "-s", "ghost", "akismet"],
+            1,
+            "--site: ",
+        ),
+        (
+            &["wp", "activate", "-s", "lab", "--all", "--exclude", "a b"],
+            1,
+            "--exclude: 'a b' ",
+        ),
+    ];
+    for (args, code, message) in refusals {
+        let out = lab.run(args);
+        assert_exit(&out, code);
+        assert!(stderr(&out).contains(message), "{args:?}: {}", stderr(&out));
+    }
+    let out = lab.run(&["wp", "activate", "-s", "lab", "My Plugin", "--json"]);
+    assert_exit(&out, 1);
+    assert_eq!(json(&out)["error"]["code"], "invalid_input");
+    // Only the planner's refusal (`--project`) comes after the run log
+    // is opened; none reached the site.
+    assert_eq!(lab.run_logs().len(), 1, "{:?}", lab.run_logs());
+    assert_eq!(lab.wp_calls(), Vec::<String>::new(), "no site was reached");
+    assert_eq!(lab.wp_plugins(), "akismet active\n");
 }

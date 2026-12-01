@@ -454,8 +454,9 @@ async fn pending_reads_are_tried_again_after_a_lost_connection() {
 }
 
 #[tokio::test]
-async fn bad_targets_and_requests_are_errors() {
-    let one = Arc::new(FakeSite::new(&[], Vec::new()));
+async fn bad_targets_and_requests_are_errors_before_any_site_is_contacted() {
+    let one = Arc::new(FakeSite::new(&[], probes(1)));
+    let queued = probes(1).len();
     let sites = manager(&[("one", &one)]);
     let targets = Targets {
         sites: vec!["nope".into()],
@@ -476,7 +477,19 @@ async fn bad_targets_and_requests_are_errors() {
         .await
         .unwrap_err();
     assert_eq!(error.code(), Code::InvalidInput);
-    assert!(one.ops().is_empty());
+    let project = OperationRequest::Deactivate {
+        plugins: crate::ops::model::PluginSelection::Project("nope".into()),
+        no_load: false,
+    };
+    let error = sites
+        .plan(project, PlanOptions::default(), &all(), &NullReporter)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::InvalidInput);
+    assert_eq!(error.problems()[0].location, "project");
+    // Not even probed.
+    assert_eq!(one.state.lock().unwrap().probes.len(), queued);
+    assert!(one.ops().is_empty() && one.scripts().is_empty());
 }
 
 #[test]

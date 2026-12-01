@@ -180,6 +180,7 @@ Results
       done before it stopped: backwpup switched off · activated
       stopped at: wp option get siteurl (exit 255): Error: There has been a critical error\\u{7}
       site shows: not installed
+      recover: apvm wp deactivate backwpup-pro -s blog --no-load (the plugin is not loaded, so its deactivation hook does not run)
       switched off, not turned back on: backwpup
       warn: PHP printed notices while booting: Deprecated: x
   ✓ blog  akismet       no-op
@@ -190,6 +191,31 @@ Results
 ";
     let text = result_text(&activation_report(), &PlanRecord::of(&plan), Some(&log()));
     assert_eq!(text, expected);
+}
+
+#[test]
+fn only_a_failed_boot_check_shows_how_to_recover() {
+    assert_eq!(
+        recovery("shop", &slug("fatal-load")),
+        "apvm wp deactivate fatal-load -s shop --no-load (the plugin is not loaded, so its \
+         deactivation hook does not run)"
+    );
+    // A boot check that did not complete is unknown, not failed: no
+    // recovery is suggested for what may not be broken.
+    let mut unknown = ItemReport::new(slug("a"), Outcome::Unknown);
+    unknown.code = Some(Code::OutcomeUnknown);
+    let mut fatal = ItemReport::new(slug("b"), Outcome::Failed);
+    fatal.code = Some(Code::WpCommandFailed);
+    for item in [&unknown, &fatal] {
+        let text = item_details("s", item, &PlanRecord::default());
+        assert!(!text.contains("recover"), "{text}");
+    }
+    let mut broke = ItemReport::new(slug("c"), Outcome::Failed);
+    broke.code = Some(Code::HealthCheckFailed);
+    assert_eq!(
+        item_details("s", &broke, &PlanRecord::default()),
+        format!("      recover: {}\n", recovery("s", &slug("c")))
+    );
 }
 
 #[test]

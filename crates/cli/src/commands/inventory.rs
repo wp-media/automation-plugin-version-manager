@@ -117,10 +117,6 @@ pub enum Failure {
     /// item is not done (blocked, failed, unknown) or some site failed:
     /// its report, `--json` included, is already printed with every item's
     /// outcome, so only this summary goes to stderr (exit 1, plan §5.5).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "made by the lifecycle commands (P7.2–P7.4)")
-    )]
     NotDone {
         /// How many items or sites were not done.
         message: String,

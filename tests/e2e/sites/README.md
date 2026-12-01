@@ -171,6 +171,12 @@ eval "$(tests/e2e/sites/harness.sh env)" && cargo test -p apvm-sites --test prob
 eval "$(tests/e2e/sites/harness.sh env)" && cargo test -p apvm --test cli_remote_e2e
 ```
 
+`crates/cli/tests/cli_wp_e2e.rs` runs `apvm wp activate | deactivate` (plan P7.2) the same way on `single`, with the fixture plugins copied in as root (`guarded`/`guarded-pro` under BackWPup's slugs, so apvm's family rules apply): hooks run once and repeats are no-ops, `Requires Plugins` order, a failing activation, a failed boot check and its `--no-load` recovery, the confirmed switch (pro's install routine runs at the boot check) and `--keep-siblings`. It changes `single`: its tests run one at a time and reset it before and after (the CLI's E2E files share `crates/cli/tests/common/harness.rs`):
+
+```sh
+eval "$(tests/e2e/sites/harness.sh env)" && cargo test -p apvm --test cli_wp_e2e
+```
+
 **Adding a check:**
 1. Write a `check_*` function. It returns 0 (PASS), 1 (FAIL), 2 (INFO: recorded, no expectation) or 3 (SKIP). It asserts with `expect_eq`, `expect_match` and `expect_ran`, and records observations with `note`.
 2. Register it in the file's `group_*` function.
