@@ -774,7 +774,8 @@ fn checked(site: &LockSite, step: &'static str, output: &StepOutput) -> Result<(
         })),
         0 | LOCK_BUSY | LOCK_ABSENT | LOCK_CHANGED => {
             let parsed = parse(&output.stdout)
-                .ok_or_else(|| unreadable(site, step, &excerpt(&output.stdout)))?;
+                .ok_or_else(|| unreadable(site, step, &excerpt(&output.stdout)))?
+                .identified(site.uid);
             Ok((output.status, parsed))
         }
         status => Err(fail(LockFailure::Failed {
