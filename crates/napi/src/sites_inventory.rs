@@ -128,6 +128,13 @@ pub struct SiteInventory {
     tracked: Option<Tracked>,
 }
 
+impl SiteInventory {
+    /// The inventory's records (for `SiteManager`, which copies them).
+    pub(crate) fn inventory(&self) -> &Inventory {
+        &self.inventory
+    }
+}
+
 #[napi]
 impl SiteInventory {
     /// Load the inventory file: `path`, else `APVM_INVENTORY`, else
