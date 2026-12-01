@@ -311,7 +311,7 @@ try {
 
 ### Site Manager
 
-`SiteManager` works on the inventory's WordPress sites over SSH (system OpenSSH), read-only: probe them, list their plugins, query and assert plugin states. It is the CLI's `apvm site test`, `apvm wp list`, `apvm wp status`, `is-installed` and `is-active`, through the same library (`apvm-sites`).
+`SiteManager` works on the inventory's WordPress sites over SSH (system OpenSSH): probe them, list their plugins, query and assert plugin states, run WP-CLI commands. It is the CLI's `apvm site test`, `apvm wp list`, `apvm wp status`, `is-installed`, `is-active` and `wp run`, through the same library (`apvm-sites`).
 
 ```ts
 import { JsExpectedState, SiteManager } from 'apvm-napi';
@@ -345,11 +345,14 @@ try {
 | `listPlugins(targets, filter?, onEvent?)` | Each site's plugins (`apvm wp list`), with `variant` (`pro-en`, or `pro-?` with `variantKnown: false`). `filter`: `{ slugs?, project?, status? }` |
 | `status(targets, plugins, options?, onEvent?)` | One row per site × plugin, absent ones included (`apvm wp status`). `plugins`: exactly one of `{ slugs }`, `{ project }`, `{ all: true, exclude? }`; `options`: `{ expect?, version?, variant? }` |
 | `isInstalled(site, slug)` / `isActive(site, slug, { network? })` | `true` / `false`; rejects `Undetermined` when the site cannot tell |
+| `SiteManager.classifyWp(args)` | What a WP-CLI command may do (`apvm wp run`'s classifier): `{ classification: 'read-only' \| 'may-write' \| 'refused', needsConfirmation, refusal: { message, index } \| null }`. Synchronous, pure |
+| `runWp(targets, args, options?, onEvent?)` | One WP-CLI command per site (`apvm wp run`), see below |
 
 - **Options:** `inventory` (a `SiteInventory`, whose records are copied, or a file path; default `APVM_INVENTORY`, else `~/.apvm/inventory.json`, read once), `controlDir` (shared SSH connections; default `~/.apvm/ssh-mux`, the CLI's), `jobs` (sites at once, 1–32, default 4; at most 4 per server), `logDir` (a directory: each call writes one `0600` run log `<time>-<operation>.log`, the newest 50 kept; default none). Read strictly, as the inventory's records. Create a new manager after editing the inventory.
 - **Targets:** `{ sites?, groups?, servers?, allSites? }`; at least one, every id known to the inventory.
 - **Resolve vs reject:** a promise resolves with a report whenever work ran: each site in inventory order, `ok`, `attempts`, and on failure `error: { code, message }` with the snake_case codes of the CLI's `--json` (`ssh_unreachable`, `not_wordpress`, …). Reads (`listPlugins`, `status`, `is*`) retry a connection failure twice (after 1 s and 3 s). Reports carry `warnings` (the selection's, and a run log that could not be written) and `log` (its path, or `null`). Text from the sites is their own: escape it before printing it to a terminal.
 - **Events:** `onEvent(err, event)` receives `{ type, … }`: `run_started` (`sites`), `site_started`, `site_step` (`step`), `site_retrying` (`code`, `attempt`, `attempts`, `delayMs`), `command` (`command`: `{ command, exit, exitCode, stdout, stderr, …Truncated, elapsedMs }`), `site_warning` (`message`), `site_finished` (`ok`, `code`, `message`), `run_finished` (`done`, `failed`). Best-effort: what the callback throws is ignored.
+- **`runWp`:** `args` are WP-CLI's arguments, verbatim (no shell; quotes, backslashes, newlines arrive as given; a lone UTF-16 surrogate is refused). Every WP-CLI global parameter except `--url=`, `--user=`, `--skip-plugins`, `--skip-themes`, `--debug`, `--quiet` is refused (`--exec`, `--require`, `--path`, …), as are interactive, editor, long-running and WP-CLI-changing commands (`classifyWp` says why). It runs as the site's identity with its WordPress user (`--user=<id>`, unless `args` carry `--user=`), under the site lock, never retried. `options`: `allowWrites` (required for a `may-write` command), `timeoutSecs` (1–1500; default the site's `commandTimeoutSecs`, clamped to 1500 with a `timeout_clamped` warning), `lockWaitSecs` (0–86400, default 60). The report is `apvm wp run --json` in camelCase: `{ operation: 'run', command, classification, ok, exit, sites: [{ site, exit, ok, stdout, stderr, truncated, elapsedMs, wpUser, error, warnings }], warnings, log }`. `exit` is WP-CLI's status (its 255 arrives as 254) or 255 with an `error` when apvm could not run the command or did not see it end (a `timeout` or a lost connection: the outcome is unknown, and a may-write command may have run in part); the report's `exit` is the one site's, else 0 when all are `ok`, else 1. Warnings are `{ kind, message }`: `wp_user_missing`, `timeout_clamped`, the site lock's (`lock_left_in_flight`, …), `same_install`, `targets`, `run_log`. `stdout`/`stderr` are raw: escape them before printing them to a terminal.
 - **Host keys:** Node never trusts a new SSH host key: first contact with an unknown server fails that site with `ssh_host_key_unknown`. Trust it once from the CLI (`apvm site test <id> --trust-new-host-key`), or pre-seed the server's known_hosts file (`ssh.knownHostsFile`, else ssh's own).
 - **Processes:** every `ssh` a call starts is killed when its worker exits or the process calls `process.exit()`.
 
@@ -357,7 +360,8 @@ try {
 
 | `err.code` | When |
 |---|---|
-| `InvalidArg` | A bad argument or option (wrong type, unknown key, refused slug, unknown project, variant, status or target id, `version`/`variant` with `expect: 'absent'`, `jobs` outside 1–32); nothing was reached and no log written |
+| `InvalidArg` | A bad argument or option (wrong type, unknown key, refused slug, unknown project, variant, status or target id, `version`/`variant` with `expect: 'absent'`, `jobs` outside 1–32, a refused WP-CLI command or argument); nothing was reached and no log written |
+| `ConfirmationRequired` | `runWp()`: a `may-write` command without `allowWrites: true`; nothing was reached and no log written |
 | `Undetermined` | `isInstalled()` / `isActive()`: the site could not be checked, or the plugin cannot be told; never answered `false`. The message names the cause and `probe()` to diagnose it |
 | `InventoryInvalid`, `InventoryUnsupported`, `InventoryIo` | `create()` / `sites()` loading the inventory file |
 
@@ -635,7 +639,7 @@ All errors from the Rust core are converted to JavaScript `Error` objects via N-
 | `Config`                          | `InvalidArg`      | Invalid configuration             |
 | `GitHub`, `Git`, `Build`, `Io`   | `GenericFailure`  | API, git, build, or I/O errors    |
 
-Errors are thrown as Promise rejections — they never crash the Node.js process. For the build methods, napi's own argument conversion is the exception: an argument of the wrong type, or an unknown enum value, throws synchronously. The cache maintenance methods read their arguments themselves and always reject, with their own codes (see [Cache Maintenance](#cache-maintenance)). `SiteInventory` is synchronous: it reads its arguments itself and throws, with its own codes (see [Site Inventory](#site-inventory)). `SiteManager`'s methods read their arguments themselves and always reject (see [Site Manager](#site-manager)).
+Errors are thrown as Promise rejections — they never crash the Node.js process. For the build methods, napi's own argument conversion is the exception: an argument of the wrong type, or an unknown enum value, throws synchronously. The cache maintenance methods read their arguments themselves and always reject, with their own codes (see [Cache Maintenance](#cache-maintenance)). `SiteInventory` is synchronous: it reads its arguments itself and throws, with its own codes (see [Site Inventory](#site-inventory)). `SiteManager`'s methods read their arguments themselves and always reject, also when reading an argument throws (a getter, a `Proxy` trap: `InvalidArg`, `an argument threw while it was read: …`); `classifyWp` throws the same (see [Site Manager](#site-manager)).
 
 ```ts
 try {
@@ -728,7 +732,7 @@ main().catch(console.error);
 - **`error.rs`** — Converts `apvm_core::Error` to `napi::Error` with appropriate status codes.
 - **`sites_inventory.rs`** — `SiteInventory`, over `apvm_sites::inventory::io` (tracked loads, guarded saves, locked updates).
 - **`sites_types.rs`** / **`sites_input.rs`** — The inventory's JS records, and the strict reading of JS arguments into them.
-- **`sites.rs`** — `SiteManager`, over `apvm_sites::SiteManager` (probe, list, status); **`sites_query.rs`** its arguments, **`sites_report.rs`** its reports, **`sites_progress.rs`** its events (`ThreadsafeFunction`).
+- **`sites.rs`** — `SiteManager`, over `apvm_sites::SiteManager` (probe, list, status); **`sites_query.rs`** its arguments, **`sites_report.rs`** its reports, **`sites_progress.rs`** its events (`ThreadsafeFunction`); **`sites_run.rs`** / **`sites_run_report.rs`** `runWp`'s and `classifyWp`'s arguments and report.
 
 ## Dependencies
 
