@@ -843,3 +843,159 @@ fn the_ownership_precaution_agrees_with_how_many_commands_there_are() {
         );
     }
 }
+
+/// Inspect a zip at `dir/<name>` holding `<slug>/<slug>.php` with
+/// `version_line` in its headers and the `extra` files.
+///
+/// # Arguments
+///
+/// * `dir` - Where the zip is written
+/// * `name` - The zip's file name
+/// * `slug` - The plugin folder
+/// * `version_line` - The `Version` header line, or `""` for none
+/// * `extra` - More files (`(path in the folder, content)`)
+/// * `hints` - Plugin hints, for variant markers
+fn package(
+    dir: &std::path::Path,
+    name: &str,
+    (slug, version_line): (&str, &str),
+    extra: &[(&str, &str)],
+    hints: &crate::PluginHints,
+) -> PluginPackage {
+    use std::io::Write;
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let main = format!("<?php\n/*\n * Plugin Name: {slug}\n{version_line} */\n");
+    let files = std::iter::once((format!("{slug}.php"), main)).chain(
+        extra
+            .iter()
+            .map(|(p, c)| ((*p).to_string(), (*c).to_string())),
+    );
+    for (path, content) in files {
+        writer
+            .start_file(
+                format!("{slug}/{path}"),
+                zip::write::SimpleFileOptions::default(),
+            )
+            .expect("entry");
+        writer.write_all(content.as_bytes()).expect("content");
+    }
+    let path = dir.join(name);
+    std::fs::write(&path, writer.finish().expect("zip").into_inner()).expect("write");
+    PluginPackage::inspect(&path, hints).expect("a valid package")
+}
+
+/// Hints with `multi`: two variants told apart by a marker file.
+fn marked_hints() -> crate::PluginHints {
+    use crate::{PluginHint, ProjectHints, VariantHint, VariantMarker};
+    let variant = |name: &str, needle: &str| VariantHint {
+        name: name.into(),
+        marker: Some(VariantMarker {
+            path: "edition.php".into(),
+            needle: needle.into(),
+        }),
+    };
+    crate::PluginHints::new(vec![ProjectHints {
+        name: "multi".into(),
+        plugins: vec![PluginHint {
+            slug: "multi".into(),
+            variants: vec![variant("de", "edition-de"), variant("en", "edition-en")],
+        }],
+        family: None,
+    }])
+    .expect("valid hints")
+}
+
+#[test]
+fn a_package_names_its_variant_or_says_it_cannot_or_has_none() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let hints = marked_hints();
+    let version = " * Version: 2.0\n";
+    let de = package(
+        dir.path(),
+        "de.zip",
+        ("multi", version),
+        &[("edition.php", "<?php // edition-de\n")],
+        &hints,
+    );
+    assert_eq!(package_variant_text(&de), "de");
+    let unmarked = package(dir.path(), "u.zip", ("multi", version), &[], &hints);
+    assert_eq!(package_variant_text(&unmarked), "?", "no marker matched");
+    let plain = package(dir.path(), "p.zip", ("plain", version), &[], &hints);
+    assert_eq!(package_variant_text(&plain), "—", "no variants");
+    assert_eq!(package_version_text(&plain), "2.0");
+    let bare = package(dir.path(), "b.zip", ("plain", ""), &[], &hints);
+    assert_eq!(package_version_text(&bare), "?", "no Version header");
+}
+
+#[test]
+fn a_package_record_quotes_its_path_and_lists_every_field() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let hints = marked_hints();
+    let zip = package(
+        dir.path(),
+        "a slug x.zip",
+        ("multi", " * Version: 2.0\n"),
+        &[("edition.php", "<?php // edition-en\n")],
+        &hints,
+    );
+    let path = zip.path().display().to_string();
+    assert_eq!(
+        package_record(&zip),
+        format!(
+            "'{path}' slug multi variant en version 2.0 size {} sha256 {}",
+            zip.size(),
+            zip.sha256()
+        )
+    );
+    // Escaped: a version header with a control character cannot forge
+    // another log field or line.
+    let odd = package(
+        dir.path(),
+        "odd.zip",
+        ("plain", " * Version: 1\u{1b}[2J\n"),
+        &[],
+        &hints,
+    );
+    let raw = odd.headers().version.as_deref().unwrap_or_default();
+    assert!(raw.contains('\u{1b}'), "the header keeps it: {raw:?}");
+    assert!(
+        !package_record(&odd).contains('\u{1b}'),
+        "{}",
+        package_record(&odd)
+    );
+}
+
+#[test]
+fn log_quoted_writes_a_quote_as_a_shell_reads_it() {
+    assert_eq!(log_quoted("a b"), "'a b'");
+    assert_eq!(log_quoted("it's"), "'it'\\''s'");
+    assert_eq!(log_quoted("x\ny"), "'x\\u{a}y'");
+    assert_eq!(log_quoted(""), "''");
+}
+
+#[test]
+fn a_package_record_escapes_a_quote_in_its_path() {
+    // Unescaped, `'` would close the quotes early: the path would end at
+    // `a` and ` slug evil.zip` would read as a field.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let zip = package(
+        dir.path(),
+        "a' slug evil.zip",
+        ("plain", " * Version: 1.0\n"),
+        &[],
+        &marked_hints(),
+    );
+    let quoted = dir
+        .path()
+        .join("a'\\'' slug evil.zip")
+        .display()
+        .to_string();
+    assert_eq!(
+        package_record(&zip),
+        format!(
+            "'{quoted}' slug plain variant — version 1.0 size {} sha256 {}",
+            zip.size(),
+            zip.sha256()
+        )
+    );
+}

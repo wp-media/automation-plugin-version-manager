@@ -19,7 +19,7 @@ use super::ownership::PRECAUTION;
 use super::plan::PlannedSource;
 use super::report::{ItemWarning, OWNERSHIP_OFF, SiteWarning};
 use super::staging::StagingWarning;
-use crate::package::PackageWarning;
+use crate::package::{PackageWarning, PluginPackage, VariantDetection};
 use crate::printable;
 use crate::wp::{ActivationScope, DeactivateMode, InstallMode, Slug};
 
@@ -570,6 +570,66 @@ pub fn package_warning_kind(warning: &PackageWarning) -> &'static str {
         PackageWarning::SeveralPluginFiles { .. } => "package_several_plugin_files",
         PackageWarning::AmbiguousVariant { .. } => "package_ambiguous_variant",
     }
+}
+
+/// A package's variant: its name, `?` when its markers cannot tell, `—`
+/// for a plugin without variants (escaped).
+///
+/// # Arguments
+///
+/// * `package` - The inspected zip
+pub fn package_variant_text(package: &PluginPackage) -> String {
+    match package.variant() {
+        VariantDetection::Detected(name) => printable(name),
+        VariantDetection::Undetermined => "?".into(),
+        _ => "—".into(),
+    }
+}
+
+/// A package's `Version` header, or `?` without one (escaped).
+///
+/// # Arguments
+///
+/// * `package` - The inspected zip
+pub fn package_version_text(package: &PluginPackage) -> String {
+    package
+        .headers()
+        .version
+        .as_deref()
+        .map_or_else(|| "?".to_string(), printable)
+}
+
+/// What a run log records of an inspected package: `'<file>' slug <slug>
+/// variant <variant> version <version> size <bytes> sha256 <hex>`, the
+/// path [`log_quoted`] so the fields stay unambiguous when it holds
+/// spaces, quotes or words such as ` slug x`. Each front end puts its
+/// source label before it (`--zip`, `zips[<i>]`).
+///
+/// # Arguments
+///
+/// * `package` - The inspected zip
+pub fn package_record(package: &PluginPackage) -> String {
+    format!(
+        "{} slug {} variant {} version {} size {} sha256 {}",
+        log_quoted(&package.path().display().to_string()),
+        printable(package.slug()),
+        package_variant_text(package),
+        package_version_text(package),
+        package.size(),
+        package.sha256()
+    )
+}
+
+/// `text` escaped ([`printable`]) and in single quotes, a `'` inside
+/// written `'\''` (as a POSIX shell reads it), so a run-log line's
+/// fields stay unambiguous when typed text holds spaces, quotes or words
+/// such as ` slug x` (a zip's path, a build's reference and version).
+///
+/// # Arguments
+///
+/// * `text` - Typed text
+pub fn log_quoted(text: &str) -> String {
+    format!("'{}'", printable(text).replace('\'', "'\\''"))
 }
 
 /// The precaution under an administrator's ownership commands (plan
