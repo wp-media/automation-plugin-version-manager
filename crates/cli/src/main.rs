@@ -83,7 +83,7 @@ enum Commands {
     Site(SiteArgs),
     /// Manage the groups of sites of the site inventory (never connects to them)
     Group(GroupArgs),
-    /// Plugins on the inventory's sites, over SSH (`wp list`, `status`, `is-installed`, `is-active`)
+    /// Plugins on the inventory's sites, over SSH (`wp list`, `status`, `is-installed`, `is-active`, `activate`, `deactivate`)
     Wp(WpArgs),
     /// Install or remove the Claude Code skill for apvm (project-local or global)
     Skill(SkillArgs),

@@ -226,7 +226,8 @@ fn notes_say_what_the_family_guards_do() {
                 sibling: sibling.clone(),
             },
             "sibling_stays_active",
-            "backwpup stays active too: only one edition runs per request",
+            "backwpup stays active too: only one edition runs per request, backwpup-pro \
+             (WordPress loads it first)",
         ),
         (
             PlanNote::SharedDataKept {
@@ -273,8 +274,30 @@ fn notes_say_what_the_family_guards_do() {
         ),
     ];
     for (planned, kind, text) in cases {
-        assert_eq!(note(&planned), (kind, text.to_string()));
+        assert_eq!(
+            note(&planned, &slug("backwpup-pro")),
+            (kind, text.to_string())
+        );
     }
+}
+
+#[test]
+fn the_sibling_wordpress_loads_first_is_the_first_folder() {
+    let (free, pro) = (slug("backwpup"), slug("backwpup-pro"));
+    // `-` sorts before `/`: pro's folder comes first, either way round.
+    assert_eq!(loads_first(&free, &pro), &pro);
+    assert_eq!(loads_first(&pro, &free), &pro);
+    let (a, b) = (slug("a"), slug("b"));
+    assert_eq!(loads_first(&b, &a), &a);
+    // A folder named like a prefix of the other: `/` sorts before letters.
+    let (short, long) = (slug("guard"), slug("guarded"));
+    assert_eq!(loads_first(&long, &short), &short);
+    let stays = PlanNote::SiblingStaysActive { sibling: free };
+    assert_eq!(
+        note(&stays, &pro).1,
+        "backwpup stays active too: only one edition runs per request, backwpup-pro \
+         (WordPress loads it first)"
+    );
 }
 
 #[test]

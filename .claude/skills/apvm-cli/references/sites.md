@@ -4,17 +4,19 @@ apvm keeps the WordPress sites it can deploy to in a **site inventory**: SSH
 **servers**, the WordPress **sites** on them, and **groups** of sites, plus
 default SSH settings every server inherits. This release ships the server,
 site and group commands (`apvm server …`, `apvm site …`, `apvm group …`)
-and the read-only plugin commands, `apvm wp list`, `apvm wp status`,
-`apvm wp is-installed` and `apvm wp is-active`; the commands that change
-plugins come later.
+the read-only plugin commands, `apvm wp list`, `apvm wp status`,
+`apvm wp is-installed` and `apvm wp is-active`, and `apvm wp activate` /
+`deactivate`, which change plugins; install and removal come later.
 
 Only the connection tests and `apvm wp` connect to your servers: `apvm
 server test`, `apvm site test`, the test `server add` / `site add` run
 before saving (see
-[Connection tests](#connection-tests--server-test-site-test-and-add)), and
-[`apvm wp list`](#apvm-wp-list--plugins-on-sites) and
-[`apvm wp status`](#apvm-wp-status--is-installed--is-active--assertions). They are read-only. Every other inventory command reads or edits the file
-only. Removing a site, a server or a group changes nothing on the machine
+[Connection tests](#connection-tests--server-test-site-test-and-add)),
+[`apvm wp list`](#apvm-wp-list--plugins-on-sites),
+[`apvm wp status`](#apvm-wp-status--is-installed--is-active--assertions)
+(all read-only) and
+[`apvm wp activate | deactivate`](#apvm-wp-activate--deactivate--change-plugins).
+Every other inventory command reads or edits the file only. Removing a site, a server or a group changes nothing on the machine
 itself. Like every apvm command run on a
 terminal, it may check GitHub for a newer apvm in the background
 (`APVM_NO_UPDATE_CHECK=1` turns that off).
@@ -852,4 +854,128 @@ apvm wp status -s shop --all --exclude akismet --expect active
 apvm wp is-active -s shop backwpup-pro --quiet && echo "pro is active"
 apvm wp is-active -s multi akismet --network
 apvm wp is-installed -g qa backwpup --json
+```
+
+## `apvm wp activate | deactivate` — change plugins
+
+```
+apvm wp activate TARGETS PLUGINS [--network] [--keep-siblings] [--no-health-check] RUN
+apvm wp deactivate TARGETS PLUGINS [--no-load] RUN
+PLUGINS: <SLUG>… | --project <NAME> | --all [--exclude <SLUG>[,<SLUG>…]]   (exactly one)
+RUN:     [--dry-run] [-y|--yes] [--json] [-j|--jobs <N>] [--lock-wait <SECS>]
+```
+
+**Plan → confirm (when needed) → apply → verify → report.** Per site
+(`-j` at once, default 4, at most 4 per server): probe + `wp plugin list`
+→ a plan, shown first (`SITE  PLUGIN  NOW  ACTIONS`, `note:`/`warn:`
+lines, failed sites with `diagnose:`); then, per site, the **site lock**
+(waits up to `--lock-wait` seconds, default 60, `0` = one try, at most
+86400; still busy → items `blocked` `site_locked`), each step in its own
+WP-CLI process as the site's identity and WordPress user (`--user=<ID>`),
+each verified by re-reading `wp plugin list`. Each run writes
+`~/.apvm/logs/sites/<UTC time>-activate|deactivate.log`.
+
+| Plugin is | `activate` | `deactivate` |
+|-----------|------------|--------------|
+| not installed | `blocked` (`not_installed`) | `skipped` |
+| inactive | activate → boot check | `no-op` |
+| active / network-active | `no-op` | deactivate (`--network` when network-active) |
+| must-use / drop-in | `blocked` (`unmanaged_plugin`) | same |
+
+- **Boot check** (`activate`, unless `--no-health-check`): after each
+  activation `wp option get siteurl` runs with plugins loaded; any
+  non-zero exit → `failed` `health_check_failed`. Nothing is rolled back:
+  the plugin stays active, and the result prints
+  `recover: apvm wp deactivate <slug> -s <site> --no-load (…)`.
+- **`--no-load`** (`deactivate`): runs with `--skip-plugins=<name>`, so a
+  plugin that breaks WordPress can still be deactivated; its deactivation
+  hook does not run. Every plugin sharing that WP-CLI name is skipped too
+  (`warn: … --no-load skips every plugin named …`). Without it a broken
+  plugin's deactivation fails.
+- **Order:** deactivations first, activations in `Requires Plugins` order
+  (`activate child parent` activates `parent` first; a cycle is
+  `dependency_cycle`; a missing dependency is a `warn:`).
+- **Siblings** (BackWPup `backwpup` / `backwpup-pro`, only one runs per
+  request): activating one while the other is active **switches** —
+  the active one is deactivated first (own process, verified), and is not
+  turned back on if the activation or its boot check fails (`switched off,
+  not turned back on: …`). A switch asks for confirmation. `--keep-siblings`
+  keeps both active (note: `… only one edition runs per request, <slug>
+  (WordPress loads it first)`) and is required to activate both in one
+  command (else both `blocked` `variant_conflict`; so is `--project
+  backwpup` while one is already active). A sibling whose state cannot be
+  read blocks the switch (`undetermined`). `deactivate` never touches
+  siblings.
+- **Multisite:** `--network` on a single site → every item on that site
+  `blocked` (`invalid_input`); mutations on a multisite are `blocked`
+  (`multisite_unsupported`) in this release.
+- **Confirmation:** only a switch asks: `Apply N changes on M sites
+  (switches an active sibling off)? [y/N]`. Without a terminal `-y` is
+  required (`confirmation_required`, exit 1, after the plan; nothing
+  changed); declined → `Aborted. Nothing changed.` (exit 0). `--dry-run`
+  never asks: it ends `Dry run: nothing changed (applying asks: …).` and
+  exits 1 if an item is blocked or a site failed.
+
+### Output
+
+```
+Results
+  ✓ single  basic       done     activated · boots
+  ✗ single  fatal-load  failed   health_check_failed: WordPress does not boot with the plugin active: exit 1 (…)
+      done before it stopped: activated
+      stopped at: wp option get siteurl (exit 1): Error: There has been a critical error on this website. …
+      recover: apvm wp deactivate fatal-load -s single --no-load (the plugin is not loaded, so its deactivation hook does not run)
+  ✗ single  hello2      blocked  not_installed: not installed
+1 done, 1 blocked, 1 failed. Log: /home/me/.apvm/logs/sites/2026-12-01T02-15-13Z-activate.log
+Error: 2 of 3 items not done
+```
+
+Done items list their verified steps (`backwpup switched off · activated ·
+boots`, `deactivated (not loaded)`); others `<code>: <message>`, then
+what they already changed, the command they stopped at (exit, stderr
+excerpt), what the site shows. Site lock warnings follow as `warn:
+<site>: …` lines.
+
+### `--json`
+
+stdout holds one document (`"schema": 1`); a confirmation's plan and
+question go to stderr.
+
+- dry run: `{schema, operation, dry_run: true, ok, confirmation: [reason]
+  | null, sites: [{site, wp_user: {id, login, source} | null, items:
+  [{plugin, now: {status, version, variant, variant_known}, disposition,
+  code, message, steps: [{action, plugin, network, text}], notes: [{kind,
+  message}]}], warnings: [{kind, message}]}], failed: [{site, code,
+  message}], warnings, log}`;
+- result: `{schema, operation, dry_run: false, ok, files_changed, sites:
+  [{site, ok, files_changed, wp_user, error: {code, message} | null,
+  items: [{plugin, outcome, code, message, steps_done: [{step, action,
+  plugin, command}], failure: {step, action, plugin, command, exit_code,
+  stderr, observed} | null, switched_off, notes, warnings}], warnings}],
+  warnings, log}`;
+- declined: `{schema, operation, dry_run: false, aborted: true, ok:
+  true}`.
+
+`outcome`: `done`, `no-op`, `skipped`, `blocked`, `failed`, `unknown`
+(the state after a lost connection or a boot check that did not finish is
+not known; the site's later steps stop). Step `action`: `activate`,
+`deactivate`, `switch_off`, `boot_check`, …; note kinds `switch`,
+`sibling_stays_active`, …; warning kinds `no_load_skips_others`,
+`missing_dependency`, `stale_lock_removed`, `lock_left_in_flight`, ….
+
+### Exit codes
+
+| Exit | When |
+|------|------|
+| 0 | every item `done` / `no-op` / `skipped`; a declined confirmation; a dry run with nothing blocked |
+| 1 | any item `blocked` / `failed` / `unknown`, or a site failed (`Error: N of M items not done`); refused input (unknown site/group/server or project, refused slug, unreadable inventory); `confirmation_required` |
+| 2 | invalid arguments (clap: no target, no PLUGINS or two forms, a bad `-j` or `--lock-wait`) |
+
+```sh
+apvm wp activate -s shop akismet                       # activate, boot check
+apvm wp activate -g qa backwpup-pro -y                 # switches backwpup off (confirmed by -y)
+apvm wp activate -s shop backwpup backwpup-pro --keep-siblings
+apvm wp activate --all-sites --project backwpup --dry-run --json
+apvm wp deactivate -s shop fatal-plugin --no-load      # recover a broken site
+apvm wp deactivate --server eu-1 --all --exclude akismet --lock-wait 300
 ```
