@@ -216,10 +216,10 @@ jobs:
         run: shellcheck -x tests/e2e/sites/*.sh tests/e2e/sites/lib/*.sh tests/e2e/sites/checks/*.sh tests/e2e/sites/target/*.sh tests/e2e/sites/qa/*.sh tests/e2e/sites/qa/tests/*.sh tests/support/fake-remote/fake-ssh tests/support/fake-remote/fake-sudo tests/support/fake-remote/fake-wp
       - uses: dtolnay/rust-toolchain@stable
       # Built before the harness starts, so a compile error fails fast.
-      - name: Build the SSH transport, probe, staging, ownership, lock, multisite and CLI E2E tests
+      - name: Build the SSH transport, probe, staging, ownership, lock, install, multisite, wp run and CLI E2E tests
         run: |
-          cargo test -p apvm-sites --locked --test ssh_e2e --test probe_e2e --test staging_e2e --test ownership_e2e --test lock_e2e --test multisite_e2e --no-run
-          cargo test -p apvm --locked --test cli_remote_e2e --test cli_wp_e2e --test cli_ownership_e2e --no-run
+          cargo test -p apvm-sites --locked --test ssh_e2e --test probe_e2e --test staging_e2e --test ownership_e2e --test lock_e2e --test install_e2e --test multisite_e2e --test run_e2e --no-run
+          cargo test -p apvm --locked --test cli_remote_e2e --test cli_wp_e2e --test cli_wp_remove_e2e --test cli_ownership_e2e --no-run
       - name: Start harness
         run: tests/e2e/sites/harness.sh up
       - name: Verify ground truth
@@ -283,6 +283,30 @@ jobs:
           eval "$harness_env"
           test "${APVM_E2E_SITES:-}" = 1
           cargo test -p apvm-sites --locked --test lock_e2e
+      # Install execution (plan P8.2): zips of the fixtures staged, installed
+      # and owned like the plugins dir on single and ftpsite; replace keeps
+      # an active plugin active, reinstall wipes its data, skip/fail change
+      # nothing; sibling switch and --keep-siblings; two members from one
+      # staging dir; an activation's side-effect file owned correctly; a
+      # newer Requires PHP blocked before anything runs (plugin and data
+      # kept on reinstall). Tests reset what they touch.
+      - name: Install E2E
+        run: |
+          harness_env=$(tests/e2e/sites/harness.sh env)
+          eval "$harness_env"
+          test "${APVM_E2E_SITES:-}" = 1
+          cargo test -p apvm-sites --locked --test install_e2e
+      # `wp run` (plan P9.1): a read-only command's output and exit code
+      # under the lock (site_locked while another run holds it), a may-write
+      # command's value arriving verbatim, the probed WordPress user, the
+      # arguments' own `--user=…`, none with `wp_user: false`. Tests undo
+      # what they change.
+      - name: wp run E2E
+        run: |
+          harness_env=$(tests/e2e/sites/harness.sh env)
+          eval "$harness_env"
+          test "${APVM_E2E_SITES:-}" = 1
+          cargo test -p apvm-sites --locked --test run_e2e
       # Multisite facts (plan P10.1) on `multi`: the network-only header and
       # each site's own activations as the snippets read them, a deactivation
       # on a subsite through `--url`, the URL WordPress routes (not `home`),
@@ -316,6 +340,19 @@ jobs:
           eval "$harness_env"
           test "${APVM_E2E_SITES:-}" = 1
           cargo test -p apvm --locked --test cli_wp_e2e
+      # `apvm wp uninstall | reset | delete` (plan P7.3) on `single`: both
+      # editions uninstalled run both cleanups (D9), WP-CLI's own
+      # `uninstall --deactivate` keeps the data (verify only), one edition's
+      # removal keeps or removes the shared data, reset clears data and
+      # translations (--activate restores, --keep-siblings), delete keeps
+      # data, a foreign group repaired / a foreign owner blocked, --project,
+      # --all --exclude. Each test resets `single` before and after.
+      - name: CLI uninstall/reset/delete E2E
+        run: |
+          harness_env=$(tests/e2e/sites/harness.sh env)
+          eval "$harness_env"
+          test "${APVM_E2E_SITES:-}" = 1
+          cargo test -p apvm --locked --test cli_wp_remove_e2e
       # `apvm wp ownership [--fix]`, `wp status --ownership` and `site unlock`
       # (plan P7.4): an FTP-style tree reported then repaired without root, a
       # foreign owner reported with the gated administrator command and its

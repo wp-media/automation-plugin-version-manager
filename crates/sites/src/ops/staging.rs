@@ -408,6 +408,20 @@ pub enum StagingWarning {
         /// Why, escaped.
         reason: Option<String>,
     },
+    /// The staging directory was not removed: a command may still be
+    /// running on the site, so nothing more was sent to it (plan §6.4
+    /// Always-run); the next run's sweep removes it after 24 hours.
+    #[error(
+        "the staging directory {} was left in place: {command} may still be running on \
+         the site, so nothing more was sent to it; a later run removes it after 24 hours",
+        quoted(dir)
+    )]
+    LeftInFlight {
+        /// The staging directory.
+        dir: String,
+        /// The command that may still be running, quoted and escaped.
+        command: String,
+    },
 }
 
 /// `: <line>` when there is one.
@@ -539,6 +553,25 @@ impl<'t> Staging<'t> {
     /// file that cannot be read ([`Error::InvalidInput`],
     /// [`Error::UploadSource`]).
     pub async fn upload(&mut self, package: &PluginPackage) -> Result<StagedPackage> {
+        let zip = self.prepare(package).await?;
+        self.send(package, &zip).await?;
+        self.verify(package, zip).await
+    }
+
+    /// The first of [`Staging::upload`]'s three calls, for a caller that
+    /// must act between them (the executor keeps the site lock): check the
+    /// space for `package` and claim its `package-<n>.zip`. Then
+    /// [`Staging::send`] and [`Staging::verify`].
+    ///
+    /// # Arguments
+    ///
+    /// * `package` - The inspected local zip
+    ///
+    /// # Errors
+    ///
+    /// `insufficient_space` (nothing claimed), a staging or transport
+    /// failure, [`Error::InvalidInput`] (no package number left).
+    pub(crate) async fn prepare(&mut self, package: &PluginPackage) -> Result<StagedZip> {
         let index = self
             .packages
             .checked_add(1)
@@ -547,9 +580,27 @@ impl<'t> Staging<'t> {
         self.check_space(package).await?;
         // A failed upload's number is not reused.
         self.packages = index;
-        self.send(package, &zip).await?;
-        let verification = self.verify(package, &zip).await?;
-        Ok(StagedPackage { zip, verification })
+        Ok(zip)
+    }
+
+    /// Leave the staging directory to the 24 h sweep, sending nothing:
+    /// `command` may still be running on the site (plan §6.4 Always-run).
+    ///
+    /// # Arguments
+    ///
+    /// * `command` - The command still running, quoted
+    ///
+    /// # Returns
+    ///
+    /// Every finding of this staging, with a
+    /// [`StagingWarning::LeftInFlight`] last.
+    pub fn leave(self, command: impl Into<String>) -> Vec<StagingWarning> {
+        let mut warnings = self.warnings;
+        warnings.push(StagingWarning::LeftInFlight {
+            dir: self.dir.path().to_string(),
+            command: command.into(),
+        });
+        warnings
     }
 
     /// Remove the staging directory (`rm -rf` as the identity).
@@ -602,13 +653,20 @@ impl<'t> Staging<'t> {
         Ok(())
     }
 
-    /// Stream `package` into `zip` as the identity.
+    /// Stream `package` into `zip` as the identity ([`Staging::upload`]'s
+    /// second call).
     ///
     /// # Arguments
     ///
     /// * `package` - The local zip
-    /// * `zip` - Where it goes
-    async fn send(&self, package: &PluginPackage, zip: &StagedZip) -> Result<()> {
+    /// * `zip` - Where it goes ([`Staging::prepare`])
+    ///
+    /// # Errors
+    ///
+    /// `staging_failed` (the upload command failed), a transport failure,
+    /// a local zip that cannot be read ([`Error::InvalidInput`],
+    /// [`Error::UploadSource`]).
+    pub(crate) async fn send(&self, package: &PluginPackage, zip: &StagedZip) -> Result<()> {
         let script = UploadScript::tee(Nonce::random(), &self.site.identity, zip);
         let payload = Payload::File(PathBuf::from(package.path()));
         let request = Request::upload(script, payload, self.site.upload_timeout);
@@ -624,13 +682,33 @@ impl<'t> Staging<'t> {
         }
     }
 
-    /// Compare the uploaded file with `package` (one round trip).
+    /// Compare the uploaded file with `package` (one round trip,
+    /// [`Staging::upload`]'s last call).
+    ///
+    /// # Arguments
+    ///
+    /// * `package` - The local zip
+    /// * `zip` - The uploaded file ([`Staging::send`])
+    ///
+    /// # Errors
+    ///
+    /// `upload_corrupted`, `staging_failed`, a transport failure.
+    pub(crate) async fn verify(
+        &mut self,
+        package: &PluginPackage,
+        zip: StagedZip,
+    ) -> Result<StagedPackage> {
+        let verification = self.check(package, &zip).await?;
+        Ok(StagedPackage { zip, verification })
+    }
+
+    /// Read the uploaded file's size (and SHA-256) and compare them.
     ///
     /// # Arguments
     ///
     /// * `package` - The local zip
     /// * `zip` - The uploaded file
-    async fn verify(&mut self, package: &PluginPackage, zip: &StagedZip) -> Result<Verification> {
+    async fn check(&mut self, package: &PluginPackage, zip: &StagedZip) -> Result<Verification> {
         let program = self.site.checksum.as_ref();
         let tool = program.map(ChecksumProgram::tool);
         let digest = program.map(|program| StagingCommand::Digest(program, zip));

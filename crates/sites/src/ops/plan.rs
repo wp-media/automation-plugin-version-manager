@@ -25,7 +25,14 @@
 //!    on its own is deactivated there first (`--url=<subsite>`, pass 1,
 //!    verified by `SUBSITE_ACTIVATIONS`), and so is the current site's own
 //!    activation of a network-active plugin;
-//! 6. order (`ops/order.rs`): deactivations, removals, installs,
+//! 6. a removal that checks owner and group first (uninstall, delete,
+//!    reinstall) whose owner pre-check ([`SiteInput::owners`], plan §6.5
+//!    pass 0) found another owner is blocked (`ownership_unfixable`), so
+//!    nothing of it runs; a pre-check not read yet is a pending read;
+//! 7. packages the site cannot run (`Requires PHP` / `Requires at least`
+//!    above the site's: `requirements_unmet`, checked again at bind for
+//!    builds);
+//! 8. order (`ops/order.rs`): deactivations, removals, installs,
 //!    activations in dependency order (a cycle blocks its plugins), with
 //!    pass-2 steps guarded by the family's pass-1 steps.
 //!
@@ -66,9 +73,10 @@ use std::num::NonZeroU64;
 
 use super::model::{
     Action, Activation, BlockReason, Cause, Disposition, IfInstalled, Installed, Now,
-    OperationKind, OperationRequest, OwnCheck, PackageSource, PendingReads, Phase, PlanFacts,
-    PlanItem, PlanNote, PlanOptions, PlanUser, PlanWarning, PluginSelection, SiteInput, SitePlan,
-    SkipReason, Step, SubsiteRef, Unavailable, Undetermined, VariantConflict, Verify,
+    OperationKind, OperationRequest, OwnCheck, OwnerPrecheck, PackageSource, PendingReads, Phase,
+    PlanFacts, PlanItem, PlanNote, PlanOptions, PlanUser, PlanWarning, PluginSelection,
+    Requirement, SiteInput, SitePlan, SkipReason, Step, SubsiteRef, Undetermined, VariantConflict,
+    Verify,
 };
 use super::order::{self, DepInfo};
 use super::report::SiteFailure;
@@ -147,6 +155,8 @@ pub struct BatchPlan<S> {
     kind: OperationKind,
     /// The install's sources (exact repeats dropped), by index.
     sources: Vec<PlannedSource>,
+    /// The run options it was planned with (apply gates on them again).
+    options: PlanOptions,
     /// One plan per site, in input order.
     sites: Vec<SitePlan>,
     /// Batch-level warnings.
@@ -174,6 +184,12 @@ impl<S> BatchPlan<S> {
     /// The install's sources, by index ([`Action::Install`]'s `source`).
     pub fn sources(&self) -> &[PlannedSource] {
         &self.sources
+    }
+
+    /// The run options it was planned with: apply checks the fresh probe
+    /// against them again (`DISALLOW_FILE_MODS`, plan §6.7).
+    pub fn options(&self) -> PlanOptions {
+        self.options
     }
 
     /// One plan per site, in input order.
@@ -224,42 +240,6 @@ impl BatchPlan<Unbound> {
         self.sources.iter().filter(|source| source.is_pending())
     }
 
-    /// The same plan, its items that need a step this build cannot run
-    /// ([`Unavailable::of`]) blocked with [`BlockReason::Unavailable`]
-    /// (their steps dropped, the plans finished again), so a dry run shows
-    /// them blocked and `bind` keeps them so. Run by
-    /// [`SiteManager::plan`](crate::SiteManager::plan), not by [`plan`]:
-    /// the planner itself plans every operation.
-    pub(crate) fn block_unavailable(mut self) -> Self {
-        for draft in &mut self.drafts {
-            let blocked: Vec<(usize, Unavailable)> = draft
-                .items
-                .iter()
-                .enumerate()
-                .filter(|(_, item)| item.disposition == Disposition::Act)
-                .filter_map(|(index, _)| {
-                    let actions = draft.steps.iter().filter(|step| step.item == index);
-                    Unavailable::of(actions.map(|step| &step.action)).map(|what| (index, what))
-                })
-                .collect();
-            for (index, what) in &blocked {
-                if let Some(item) = draft.items.get_mut(*index) {
-                    item.disposition = Disposition::Blocked(BlockReason::Unavailable(*what));
-                    drop_step_notes(&mut item.notes);
-                }
-            }
-            draft
-                .steps
-                .retain(|step| !blocked.iter().any(|(index, _)| *index == step.item));
-        }
-        self.sites = self
-            .drafts
-            .iter()
-            .map(|draft| finish(draft, &self.sources, &self.hints))
-            .collect();
-        self
-    }
-
     /// The same plan, the ownership checks asked for (`apvm wp
     /// ownership`: items whose every step is [`Phase::Ownership`]) on the
     /// sites `off` names skipped ([`SkipReason::OwnershipOff`], their
@@ -293,7 +273,6 @@ impl BatchPlan<Unbound> {
             .collect();
         self
     }
-
     /// The same plan with `warnings` added to its batch-level warnings.
     ///
     /// # Arguments
@@ -331,8 +310,9 @@ impl BatchPlan<Unbound> {
     /// package must have a pending source's slug, and its declared variant
     /// when one was declared. The plans are then finished again with the
     /// packages' headers: activation order (`Requires Plugins`; a new cycle
-    /// blocks its plugins) and requirement warnings. Nothing else changes,
-    /// so the confirmed plan cannot drift.
+    /// blocks its plugins) and requirements (a package the site cannot run
+    /// blocks its item, `requirements_unmet`). Nothing else changes, so the
+    /// confirmed plan cannot drift.
     ///
     /// # Arguments
     ///
@@ -364,6 +344,7 @@ impl BatchPlan<Unbound> {
         Ok(BatchPlan {
             kind: self.kind,
             sources: self.sources,
+            options: self.options,
             sites,
             warnings: self.warnings,
             hints: self.hints,
@@ -460,6 +441,7 @@ pub(crate) fn plan_gated(
     Ok(BatchPlan {
         kind,
         sources: planned,
+        options,
         sites: plans,
         warnings: check.warnings,
         hints: hints.clone(),
@@ -651,6 +633,19 @@ impl ItemDraft {
                 action,
                 Action::Uninstall { .. } | Action::Reset { .. } | Action::Delete { .. }
             )
+        })
+    }
+
+    /// The plugin whose removal checks owner and group first (uninstall,
+    /// delete, a reinstall; plan §6.8), if a step does.
+    fn owner_checked(&self) -> Option<&Slug> {
+        self.steps.iter().find_map(|(_, action, _)| match action {
+            Action::Own {
+                slug,
+                check: OwnCheck::OwnerGroup,
+                ..
+            } => Some(slug),
+            _ => None,
         })
     }
 
@@ -1003,6 +998,7 @@ fn draft_site(batch: &Batch<'_>, input: &SiteInput) -> SiteDraft {
     add_shared_data_notes(batch, input, &mut items);
     let (multisite, multisite_warnings) = multisite_rules(batch, input, &mut items);
     warnings.extend(multisite_warnings);
+    block_foreign_owners(input, &mut items);
     warnings.extend(no_load_warnings(input, &items));
     let regular = input.regular.is_none() && items.iter().any(ItemDraft::is_shadowed);
     let steps: Vec<Step> = items
@@ -1021,6 +1017,7 @@ fn draft_site(batch: &Batch<'_>, input: &SiteInput) -> SiteDraft {
         regular,
         headers: multisite.headers,
         subsites: multisite.subsites,
+        owners: missing_owners(input, &items),
     };
     SiteDraft {
         site: input.site.clone(),
@@ -1033,6 +1030,43 @@ fn draft_site(batch: &Batch<'_>, input: &SiteInput) -> SiteDraft {
         pending_reads,
         data_active,
     }
+}
+
+/// Block each acting item whose removal the owner pre-check says cannot
+/// succeed ([`OwnerPrecheck::Foreign`], plan §6.5 pass 0): nothing of it
+/// runs, so an active plugin is not deactivated for a removal that would
+/// then fail `ownership_unfixable`.
+///
+/// # Arguments
+///
+/// * `input` - What the site reports (its owner pre-checks)
+/// * `items` - The site's items
+fn block_foreign_owners(input: &SiteInput, items: &mut [ItemDraft]) {
+    for item in items.iter_mut().filter(|item| item.acts()) {
+        let foreign = match item.owner_checked().and_then(|slug| input.owners.get(slug)) {
+            Some(OwnerPrecheck::Foreign(message)) => message.clone(),
+            _ => continue,
+        };
+        item.block(BlockReason::OwnershipUnfixable(foreign));
+    }
+}
+
+/// The acting items' plugins whose removal checks owner and group first
+/// and whose owner pre-check has not been read ([`PendingReads::owners`]),
+/// in item order.
+///
+/// # Arguments
+///
+/// * `input` - What the site reports
+/// * `items` - The site's items
+fn missing_owners(input: &SiteInput, items: &[ItemDraft]) -> Vec<Slug> {
+    items
+        .iter()
+        .filter(|item| item.acts())
+        .filter_map(ItemDraft::owner_checked)
+        .filter(|slug| !input.owners.contains_key(*slug))
+        .cloned()
+        .collect()
 }
 
 /// A warning for each `--no-load` deactivation of an acting item whose
@@ -2371,7 +2405,9 @@ fn active_provides(list: &PluginList) -> BTreeSet<Slug> {
 }
 
 /// Order a site's draft and add the warnings that depend on the order and
-/// the packages.
+/// the packages. Items whose package the site cannot run are blocked
+/// first (`requirements_unmet`, [`unmet_requirements`]), so none of their
+/// steps is ordered.
 ///
 /// # Arguments
 ///
@@ -2379,9 +2415,21 @@ fn active_provides(list: &PluginList) -> BTreeSet<Slug> {
 /// * `sources` - The batch's sources
 /// * `hints` - Plugin knowledge (families)
 fn finish(draft: &SiteDraft, sources: &[PlannedSource], hints: &PluginHints) -> SitePlan {
-    let family = |slug: &Slug| variants::family(hints, slug).map(|f| f.name().to_string());
-    let sequenced = order::sequence(draft.steps.clone(), &draft.deps, &family);
     let mut items = draft.items.clone();
+    let unmet = unmet_requirements(&items, sources, &draft.facts);
+    for (index, requirements) in &unmet {
+        if let Some(item) = items.get_mut(*index) {
+            block_item(item, BlockReason::RequirementsUnmet(requirements.clone()));
+        }
+    }
+    let steps: Vec<Step> = draft
+        .steps
+        .iter()
+        .filter(|step| !unmet.contains_key(&step.item))
+        .cloned()
+        .collect();
+    let family = |slug: &Slug| variants::family(hints, slug).map(|f| f.name().to_string());
+    let sequenced = order::sequence(steps, &draft.deps, &family);
     let members: Vec<Slug> = sequenced
         .cycle
         .iter()
@@ -2389,15 +2437,12 @@ fn finish(draft: &SiteDraft, sources: &[PlannedSource], hints: &PluginHints) -> 
         .collect();
     for index in &sequenced.cycle {
         if let Some(item) = items.get_mut(*index) {
-            item.disposition = Disposition::Blocked(BlockReason::DependencyCycle {
-                members: members.clone(),
-            });
-            drop_step_notes(&mut item.notes);
+            let members = members.clone();
+            block_item(item, BlockReason::DependencyCycle { members });
         }
     }
     settle_shared_data_notes(&mut items, &sequenced.steps, &draft.data_active);
     let mut warnings = draft.warnings.clone();
-    warnings.extend(requirement_warnings(&items, sources, &draft.facts));
     warnings.extend(dependency_warnings(&sequenced.steps, draft));
     if !sequenced.deactivation_cycle.is_empty() {
         warnings.push(PlanWarning::DeactivationCycle {
@@ -2413,24 +2458,43 @@ fn finish(draft: &SiteDraft, sources: &[PlannedSource], hints: &PluginHints) -> 
     }
 }
 
-/// `Requires PHP` / `Requires at least` above the site's (plan §6.7), for
-/// the packages the plan installs.
+/// Block a finished item for `reason`: its steps are left out by the
+/// caller, so the notes that describe them go.
+///
+/// # Arguments
+///
+/// * `item` - The item
+/// * `reason` - Why
+fn block_item(item: &mut PlanItem, reason: BlockReason) {
+    item.disposition = Disposition::Blocked(reason);
+    drop_step_notes(&mut item.notes);
+}
+
+/// The acting items whose package's `Requires PHP` / `Requires at least`
+/// is above the site's (plan §6.7, WordPress's own checks): WordPress
+/// refuses such a package, and a reinstall would remove the plugin and its
+/// data before the refusal, so every install of one is blocked. A package
+/// not built yet is checked again at bind.
 ///
 /// # Arguments
 ///
 /// * `items` - The site's items
 /// * `sources` - The batch's sources
 /// * `facts` - The site's facts
-fn requirement_warnings(
+///
+/// # Returns
+///
+/// Each such item's index and what it does not meet.
+fn unmet_requirements(
     items: &[PlanItem],
     sources: &[PlannedSource],
     facts: &PlanFacts,
-) -> Vec<PlanWarning> {
-    let mut warnings = Vec::new();
-    for item in items
-        .iter()
-        .filter(|item| item.disposition == Disposition::Act)
-    {
+) -> BTreeMap<usize, Vec<Requirement>> {
+    let mut unmet = BTreeMap::new();
+    for (index, item) in items.iter().enumerate() {
+        if item.disposition != Disposition::Act {
+            continue;
+        }
         let Some(package) = item
             .source
             .and_then(|i| sources.get(i))
@@ -2438,31 +2502,39 @@ fn requirement_warnings(
         else {
             continue;
         };
-        let headers = package.headers();
-        if let Some(required) = headers
-            .requires_php
-            .as_deref()
-            .filter(|r| version::php_below(&facts.php_version, r))
-        {
-            warnings.push(PlanWarning::RequiresPhp {
-                slug: item.slug.clone(),
-                required: quoted(required),
-                site: quoted(&facts.php_version),
-            });
-        }
-        if let Some(required) = headers
-            .requires_wp
-            .as_deref()
-            .filter(|r| version::wp_below(&facts.wp_version, r))
-        {
-            warnings.push(PlanWarning::RequiresWordPress {
-                slug: item.slug.clone(),
-                required: quoted(required),
-                site: quoted(&facts.wp_version),
-            });
+        let requirements = package_requirements(package, facts);
+        if !requirements.is_empty() {
+            unmet.insert(index, requirements);
         }
     }
-    warnings
+    unmet
+}
+
+/// What `package` requires that the site in `facts` does not meet.
+///
+/// # Arguments
+///
+/// * `package` - The package
+/// * `facts` - The site's facts
+fn package_requirements(package: &PluginPackage, facts: &PlanFacts) -> Vec<Requirement> {
+    let headers = package.headers();
+    let php = headers
+        .requires_php
+        .as_deref()
+        .filter(|required| version::php_below(&facts.php_version, required))
+        .map(|required| Requirement::Php {
+            required: quoted(required),
+            site: quoted(&facts.php_version),
+        });
+    let wordpress = headers
+        .requires_wp
+        .as_deref()
+        .filter(|required| version::wp_below(&facts.wp_version, required))
+        .map(|required| Requirement::WordPress {
+            required: quoted(required),
+            site: quoted(&facts.wp_version),
+        });
+    php.into_iter().chain(wordpress).collect()
 }
 
 /// Activated plugins that require a plugin that is neither active after the

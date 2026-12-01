@@ -8,11 +8,12 @@
 use super::script::{self, ListKind};
 use super::{
     Allowed, Expected, Findings, LadderFacts, OwnershipReport, Repair, Rung, admin_commands,
-    next_rung,
+    next_rung, precheck,
 };
 use crate::error::Code;
 use crate::ops::apply::Heartbeat;
 use crate::ops::events::SiteCommands;
+use crate::ops::model::OwnerPrecheck;
 use crate::ops::report::SiteError;
 use crate::ops::runner::Retries;
 use crate::remote::steps::{StepOutput, Steps};
@@ -186,6 +187,40 @@ impl<'a, 't> Ownership<'a, 't> {
         }
         report.commands = admin_commands(&report.findings, &expected, &request.entry);
         OwnEnd::Unfixable(report)
+    }
+
+    /// The owner pre-check before a removal (plan §6.5 pass 0): the owner
+    /// listing of `entry` alone, read-only (tried again on transport
+    /// failures), with no lock (it runs at plan time; the check before the
+    /// removal runs again under the lock).
+    ///
+    /// # Arguments
+    ///
+    /// * `slug` - The plugin
+    /// * `entry` - Its folder or file
+    /// * `allowed` - What the site's policy allows (for the message)
+    ///
+    /// # Errors
+    ///
+    /// Why the listing could not be read.
+    pub(crate) async fn precheck(
+        &self,
+        slug: &Slug,
+        entry: &PluginEntry,
+        allowed: Allowed,
+    ) -> std::result::Result<OwnerPrecheck, SiteError> {
+        let expected = Expected::of(&self.session.probe().identity.reference);
+        let statement = script::list(self.session.identity(), entry, &expected, ListKind::Owner);
+        let label = format!("find (owner pre-check of '{slug}')");
+        let outputs = self.read(&label, vec![statement]).await?;
+        // Never let a missing listing read as clean.
+        let [output] = outputs.as_slice() else {
+            return Err(SiteError {
+                code: Code::ProbeFailed,
+                message: format!("'{label}' printed {} of 1 listing", outputs.len()),
+            });
+        };
+        Ok(precheck(script::listing(output), expected, entry, allowed))
     }
 
     /// One check: a listing per kind, in one script, as the identity.

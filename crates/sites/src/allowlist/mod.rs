@@ -22,8 +22,8 @@ pub(crate) use net::{proxy_jump, url};
 #[cfg(test)]
 pub(crate) use paths::upload_value;
 pub(crate) use paths::{
-    known_hosts_file, marker_path, needle, remote_path, remote_tmp_dir, ssh_path, wp_cli,
-    wp_cli_arg, wp_cli_program,
+    WpCliOption, known_hosts_file, marker_path, needle, remote_path, remote_tmp_dir, ssh_path,
+    wp_cli, wp_cli_arg, wp_cli_option, wp_cli_program,
 };
 
 /// A rule's verdict: `Err` holds the reason the value is refused.

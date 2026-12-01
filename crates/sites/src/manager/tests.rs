@@ -373,6 +373,168 @@ async fn an_ownership_check_on_a_site_whose_policy_is_off_is_skipped_unlocked() 
     assert!(report.ok());
 }
 
+/// `uninstall` of `names`.
+fn uninstall_of(names: &[&str]) -> OperationRequest {
+    OperationRequest::Uninstall {
+        plugins: named(names),
+    }
+}
+
+#[tokio::test]
+async fn a_foreign_owner_blocks_a_removal_at_plan_time_so_nothing_runs() {
+    // An active plugin owned by another account: the owner pre-check (one
+    // listing, at plan time) blocks the uninstall, so it is never
+    // deactivated for a removal that would fail.
+    let one = Arc::new(FakeSite::new(&[("akismet", "active")], probes(1)));
+    one.with(|state| {
+        state.own = vec![Reply::Steps(vec![crate::remote::fake::FakeStep::ok(
+            "/var/www/single/wp-content/plugins/akismet\n1\n",
+        )])]
+        .into();
+    });
+    let sites = manager(&[("one", &one)]);
+    let batch = sites
+        .plan(
+            uninstall_of(&["akismet"]),
+            PlanOptions::default(),
+            &all(),
+            &NullReporter,
+        )
+        .await
+        .unwrap();
+    assert!(batch.is_complete() && batch.failed().is_empty());
+    assert_eq!(one.ops(), ["list", "requires akismet", "own check"]);
+    let scripts = one.scripts();
+    let script = scripts.last().unwrap();
+    assert_eq!(script.matches("' sh owner '").count(), 1, "{script}");
+    assert_eq!(script.matches("' sh group '").count(), 0, "{script}");
+    let site = &batch.sites()[0];
+    let crate::ops::model::Disposition::Blocked(reason) = &site.items[0].disposition else {
+        panic!("{:?}", site.items[0].disposition);
+    };
+    assert_eq!(reason.code(), Code::OwnershipUnfixable);
+    let message = reason.to_string();
+    for part in [
+        "1 entries not owned by uid ",
+        "l=$(find ",
+        "-links +1 -print) && test -z \"$l\" && chown -R -P -h -- ",
+        "found before any step ran, so nothing was changed",
+    ] {
+        assert!(message.contains(part), "{part}: {message}");
+    }
+    assert!(site.steps.is_empty());
+    // Applying sends nothing to the site: the plugin stays active.
+    let report = sites
+        .apply(batch.bind(Vec::new()).unwrap(), &NullReporter)
+        .await;
+    assert_eq!(
+        result(&report.sites[0], "akismet"),
+        (Outcome::Blocked, Some(Code::OwnershipUnfixable))
+    );
+    assert_eq!(one.ops(), ["list", "requires akismet", "own check"]);
+    assert_eq!(one.status("akismet"), "active");
+}
+
+#[tokio::test]
+async fn a_foreign_owner_blocks_a_reinstall_before_any_staging_or_step() {
+    // A reinstall uninstalls first: the pre-check blocks it at plan time,
+    // so the apply neither deactivates the plugin nor stages its package.
+    let dir = tempfile::tempdir().unwrap();
+    let package = crate::ops::install::tests::package(dir.path(), "akismet", "2.0");
+    let request = OperationRequest::Install {
+        sources: vec![crate::ops::model::PackageSource::zip(package)],
+        policy: crate::ops::model::IfInstalled::Reinstall,
+        activate: None,
+        health_check: true,
+    };
+    let one = Arc::new(FakeSite::new(&[("akismet", "active")], probes(1)));
+    one.with(|state| {
+        state.own = vec![Reply::Steps(vec![crate::remote::fake::FakeStep::ok(
+            "/var/www/single/wp-content/plugins/akismet\n1\n",
+        )])]
+        .into();
+    });
+    let sites = manager(&[("one", &one)]);
+    let batch = sites
+        .plan(request, PlanOptions::default(), &all(), &NullReporter)
+        .await
+        .unwrap();
+    assert!(batch.is_complete() && batch.failed().is_empty());
+    assert_eq!(one.ops().last().map(String::as_str), Some("own check"));
+    let planned = one.ops();
+    let site = &batch.sites()[0];
+    let crate::ops::model::Disposition::Blocked(reason) = &site.items[0].disposition else {
+        panic!("{:?}", site.items[0].disposition);
+    };
+    assert_eq!(reason.code(), Code::OwnershipUnfixable);
+    assert!(site.steps.is_empty());
+    let report = sites
+        .apply(batch.bind(Vec::new()).unwrap(), &NullReporter)
+        .await;
+    assert_eq!(
+        result(&report.sites[0], "akismet"),
+        (Outcome::Blocked, Some(Code::OwnershipUnfixable))
+    );
+    // Nothing at apply: no lock, no staging, no command.
+    assert_eq!(one.ops(), planned);
+    assert!(lock_ops(&one).is_empty(), "{:?}", lock_ops(&one));
+    assert!(!report.files_changed());
+    assert_eq!(one.status("akismet"), "active");
+}
+
+#[tokio::test]
+async fn a_clear_owner_precheck_plans_the_removal_and_off_skips_it() {
+    // Clear (the fake's empty listing): planned as usual; the check before
+    // the removal still runs at apply.
+    let one = Arc::new(FakeSite::new(&[("akismet", "active")], probes(1)));
+    let sites = manager(&[("one", &one)]);
+    let batch = sites
+        .plan(
+            uninstall_of(&["akismet"]),
+            PlanOptions::default(),
+            &all(),
+            &NullReporter,
+        )
+        .await
+        .unwrap();
+    assert_eq!(one.ops(), ["list", "requires akismet", "own check"]);
+    assert_eq!(
+        batch.sites()[0].items[0].disposition,
+        crate::ops::model::Disposition::Act
+    );
+    // `ownership: off`: no pre-check is sent.
+    let mut inventory = Inventory::new();
+    inventory
+        .add_server(Server::new("srv-one", "203.0.113.1"))
+        .unwrap();
+    let mut site = Site::new("one", "srv-one", "/var/www/single");
+    site.url = Some("http://single.test".into());
+    site.ownership = Some(crate::inventory::OwnershipPolicy::Off);
+    inventory.add_site(site).unwrap();
+    let off = Arc::new(FakeSite::new(&[("akismet", "active")], probes(1)));
+    let fakes = HashMap::from([("srv-one".to_string(), Arc::clone(&off))]);
+    let batch = SiteManager::with_transports(
+        inventory,
+        hints(),
+        Box::new(Fakes(fakes)),
+        NonZeroUsize::MIN,
+    )
+    .plan(
+        uninstall_of(&["akismet"]),
+        PlanOptions::default(),
+        &all(),
+        &NullReporter,
+    )
+    .await
+    .unwrap();
+    assert_eq!(off.ops(), ["list", "requires akismet"]);
+    assert!(batch.is_complete());
+    assert_eq!(
+        batch.sites()[0].items[0].disposition,
+        crate::ops::model::Disposition::Act
+    );
+}
+
 /// Every event of a run.
 #[derive(Default)]
 pub(super) struct Events(pub(super) std::sync::Mutex<Vec<SiteEvent>>);
@@ -614,7 +776,39 @@ async fn multisite_reads_are_made_only_behind_the_open_gate() {
         .plan(uninstall(), PlanOptions::default(), &all(), &NullReporter)
         .await
         .unwrap();
-    assert_eq!(open.ops(), ["list", "subsites"]);
+    // The removal's owner pre-check follows the network read.
+    assert_eq!(open.ops(), ["list", "subsites", "own check"]);
+    // Every read at once (a shadowed active plugin on the open network):
+    // the regular list reveals the removal, whose requires, network and
+    // owner reads follow in one pass; the plan completes.
+    let shadowed = Arc::new(FakeSite::new(
+        &[("akismet", "must-use"), ("akismet", "active")],
+        multisite_probes(1),
+    ));
+    shadowed.with(|state| {
+        state.shadowing = true;
+        state.subsites = vec![(2, vec!["akismet".into()])];
+    });
+    let every = manager(&[("one", &shadowed)])
+        .with_multisite_mutations()
+        .plan(uninstall(), PlanOptions::default(), &all(), &NullReporter)
+        .await
+        .unwrap();
+    assert!(every.is_complete() && every.failed().is_empty());
+    assert_eq!(
+        shadowed.ops(),
+        [
+            "list",
+            "regular",
+            "requires akismet",
+            "subsites",
+            "own check"
+        ]
+    );
+    assert_eq!(
+        every.sites()[0].items[0].disposition,
+        crate::ops::model::Disposition::Act
+    );
     // Apply probes again.
     open.with(|state| state.probes.extend(multisite_probes(1)));
     let report = sites
@@ -1163,4 +1357,223 @@ async fn a_lock_is_read_then_removed_only_as_shown() {
     assert_eq!(lock_ops(&one), ["read", "release", "release"]);
     let error = sites.lock_holder("nope", &NullReporter).await.unwrap_err();
     assert_eq!(error.code(), Code::InvalidInput);
+}
+
+/// Install a zip of `akismet` 2.0 on site `one` (no plugins), `edit`
+/// applied to the fake before the apply; the report, the events, the fake.
+///
+/// # Arguments
+///
+/// * `edit` - Faults before the apply
+async fn install_one(
+    edit: impl FnOnce(&mut crate::ops::apply::tests::FakeState),
+) -> (Report, Vec<SiteEvent>, Arc<FakeSite>) {
+    let dir = tempfile::tempdir().unwrap();
+    let package = crate::ops::install::tests::package(dir.path(), "akismet", "2.0");
+    let request = OperationRequest::Install {
+        sources: vec![crate::ops::model::PackageSource::zip(package)],
+        policy: crate::ops::model::IfInstalled::Fail,
+        activate: None,
+        health_check: true,
+    };
+    let one = Arc::new(FakeSite::new(&[], probes(1)));
+    let sites = manager(&[("one", &one)]);
+    let (report, events) = apply_one(&sites, &one, request, edit).await;
+    (report, events, one)
+}
+
+/// The commands reported for site `one`, probes left out.
+///
+/// # Arguments
+///
+/// * `events` - Every event
+fn command_labels(events: &[SiteEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            SiteEvent::Command { command, .. } if command.command != "probe" => {
+                Some(command.command.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn disallow_file_mods_set_after_planning_blocks_the_install_at_apply() {
+    use crate::wp::probe::tests::happy_disallowing_file_mods;
+    for allow_file_mods in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let package = crate::ops::install::tests::package(dir.path(), "akismet", "2.0");
+        let request = OperationRequest::Install {
+            sources: vec![crate::ops::model::PackageSource::zip(package)],
+            policy: crate::ops::model::IfInstalled::Fail,
+            activate: None,
+            health_check: true,
+        };
+        // Planned on a site without the constant: the install acts.
+        let one = Arc::new(FakeSite::new(&[], probes(1)));
+        let sites = manager(&[("one", &one)]);
+        let options = PlanOptions { allow_file_mods };
+        let batch = sites
+            .plan(request, options, &all(), &NullReporter)
+            .await
+            .unwrap();
+        assert!(batch.mutates());
+        assert_eq!(batch.options(), options);
+        // The apply's fresh probe finds it.
+        one.with(|state| {
+            state
+                .probes
+                .extend(happy_disallowing_file_mods(&Host::deploy()));
+        });
+        let report = sites
+            .apply(batch.bind(Vec::new()).unwrap(), &NullReporter)
+            .await;
+        let site = &report.sites[0];
+        let staged = one.ops().iter().any(|op| op.starts_with("stage "));
+        if allow_file_mods {
+            assert_eq!(result(site, "akismet"), (Outcome::Done, None));
+            assert!(staged);
+            continue;
+        }
+        assert_eq!(
+            result(site, "akismet"),
+            (Outcome::Blocked, Some(Code::FileModsDisallowed)),
+            "{report:?}"
+        );
+        // Nothing staged, read or installed at apply (the one `list` is the
+        // plan's); the lock was taken and released.
+        assert_eq!(one.ops(), ["list"]);
+        assert_eq!(lock_ops(&one), ["take", "release"]);
+        assert!(!report.files_changed());
+    }
+}
+
+#[tokio::test]
+async fn an_install_is_planned_then_staged_run_and_cleaned_up_under_the_lock() {
+    let (report, events, one) = install_one(|_| {}).await;
+    assert!(report.ok(), "{report:?}");
+    assert!(report.files_changed());
+    assert_eq!(result(&report.sites[0], "akismet"), (Outcome::Done, None));
+    assert_eq!(one.status("akismet"), "inactive");
+    let install = format!(
+        "wp plugin install {}/package-1.zip",
+        crate::ops::apply::tests::STAGING_DIR
+    );
+    assert_eq!(
+        command_labels(&events),
+        [
+            "site lock",
+            "staging create",
+            "staging space",
+            "staging upload",
+            "staging verify",
+            "wp plugin list",
+            install.as_str(),
+            "wp plugin list",
+            "find (ownership check of 'akismet')",
+            "staging remove",
+            "site lock"
+        ]
+    );
+    assert_eq!(lock_ops(&one), ["take", "release"]);
+}
+
+#[tokio::test]
+async fn every_failed_install_cleans_up_its_staging_then_releases_the_lock() {
+    type Edit = fn(&mut crate::ops::apply::tests::FakeState);
+    let cases: [(Edit, Outcome, Code, bool); 4] = [
+        (
+            |state| state.staging.create_fails = true,
+            Outcome::Blocked,
+            Code::StagingFailed,
+            false,
+        ),
+        (
+            |state| state.staging.corrupt = vec![1],
+            Outcome::Blocked,
+            Code::UploadCorrupted,
+            true,
+        ),
+        (
+            |state| {
+                state.faults.push(crate::ops::apply::tests::Fault::Exit {
+                    verb: "install",
+                    slug: "akismet",
+                    exit: 1,
+                    stderr: "Error: Could not create directory.\n",
+                    applied: false,
+                });
+            },
+            Outcome::Failed,
+            Code::WpCommandFailed,
+            true,
+        ),
+        (
+            |state| state.staging.installs_version = Some("9.9".into()),
+            Outcome::Failed,
+            Code::VerificationFailed,
+            true,
+        ),
+    ];
+    for (index, (edit, outcome, code, created)) in cases.into_iter().enumerate() {
+        let (report, events, one) = install_one(edit).await;
+        let site = &report.sites[0];
+        assert_eq!(
+            result(site, "akismet"),
+            (outcome, Some(code)),
+            "case {index}"
+        );
+        assert!(!report.ok());
+        assert_eq!(lock_ops(&one), ["take", "release"], "case {index}");
+        assert_eq!(one.state.lock().unwrap().lock.held, None);
+        // A created directory is removed before the lock's release.
+        let labels = command_labels(&events);
+        let removed = one.ops().contains(&"stage remove".to_string());
+        assert_eq!(removed, created, "case {index}: {:?}", one.ops());
+        assert_eq!(labels.last().map(String::as_str), Some("site lock"));
+        if created {
+            assert_eq!(labels[labels.len() - 2], "staging remove", "case {index}");
+        }
+        assert!(
+            site.warnings.is_empty(),
+            "case {index}: {:?}",
+            site.warnings
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_install_in_flight_leaves_the_lock_and_the_staging_directory() {
+    let (report, events, one) = install_one(|state| {
+        state.faults.push(crate::ops::apply::tests::Fault::Lost {
+            verb: "install",
+            slug: "akismet",
+            applied: false,
+            reads_fail: 0,
+        });
+    })
+    .await;
+    let site = &report.sites[0];
+    assert_eq!(
+        result(site, "akismet"),
+        (Outcome::Unknown, Some(Code::OutcomeUnknown))
+    );
+    assert_eq!(lock_ops(&one), ["take"]);
+    assert!(!one.ops().contains(&"stage remove".to_string()));
+    let kinds: Vec<bool> = site
+        .warnings
+        .iter()
+        .map(|w| matches!(w, SiteWarning::Staging(_)))
+        .collect();
+    // The staging directory's warning first (the executor's), then the
+    // lock's.
+    assert_eq!(kinds, [true, false], "{:?}", site.warnings);
+    assert!(matches!(
+        &site.warnings[1],
+        SiteWarning::Lock(LockWarning::LeftInFlight { .. })
+    ));
+    let warnings: Vec<String> = site.warnings.iter().map(ToString::to_string).collect();
+    assert_eq!(warned(&events), warnings);
 }

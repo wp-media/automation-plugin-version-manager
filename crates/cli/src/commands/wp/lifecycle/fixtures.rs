@@ -4,7 +4,8 @@
 
 use apvm_sites::PluginHints;
 use apvm_sites::ops::model::{
-    OperationRequest, PlanFacts, PlanOptions, PluginSelection, SiteInput, SiteVariant,
+    OperationRequest, OwnerPrecheck, PlanFacts, PlanOptions, PluginSelection, SiteInput,
+    SiteVariant,
 };
 use apvm_sites::ops::plan::{BatchPlan, Unbound, plan};
 use apvm_sites::wp::{CommandOutput, PluginList, Slug, parse};
@@ -58,11 +59,12 @@ pub(crate) fn facts() -> PlanFacts {
 }
 
 /// Site `id` with `rows`, every `Requires Plugins` read answered (nothing
-/// required), so plans are complete.
+/// required) and every owner pre-check clear, so plans are complete.
 pub(crate) fn site(id: &str, rows: &[(&str, &str, &str)]) -> SiteInput {
     let mut input = SiteInput::new(id, facts(), list(rows));
     for row in input.plugins.rows().to_vec() {
         input.requires.insert(slug(row.name()), Vec::new());
+        input.owners.insert(slug(row.name()), OwnerPrecheck::Clear);
     }
     input
 }
