@@ -10,7 +10,7 @@ use super::*;
 use crate::hints::{FamilyTraits, PluginHint, PluginHints, ProjectHints, VariantHint};
 use crate::inventory::OwnershipPolicy;
 use crate::ops::model::{
-    Activation, OperationRequest, PlanFacts, PlanOptions, PluginSelection, SiteInput,
+    Activation, OperationRequest, PlanFacts, PlanOptions, PlanUser, PluginSelection, SiteInput,
 };
 use crate::ops::ownership::Rung;
 use crate::ops::plan::{BatchPlan, Bound, plan};
@@ -81,7 +81,7 @@ pub(crate) fn hints() -> PluginHints {
 ///
 /// * `rows` - The plugins
 /// * `regular` - Shape it as the `REGULAR_PLUGINS` read (with `file_hex`)
-fn list_json(rows: &[(String, String)], regular: bool) -> String {
+pub(crate) fn list_json(rows: &[(String, String)], regular: bool) -> String {
     let rows: Vec<String> = rows
         .iter()
         // `REGULAR_PLUGINS` never lists must-use plugins.
@@ -204,6 +204,13 @@ pub(crate) struct FakeState {
     /// Every command, as `verb slug` (`list`, `boot`, `regular`,
     /// `requires slug`, `own check`, `own chgrp`, `own chmod`).
     pub(crate) ops: Vec<String>,
+    /// The site lock (plan §6.13).
+    pub(crate) lock: FakeLock,
+    /// How long each lifecycle command takes (tokio's clock).
+    pub(crate) slow: Duration,
+    /// `plugin list` hides a regular plugin behind a must-use one of the
+    /// same name, as WP-CLI does (only `REGULAR_PLUGINS` shows it).
+    pub(crate) shadowing: bool,
     /// Replies to the ownership scripts, in order; when empty, a check is
     /// clean and a repair exits 0.
     pub(crate) own: VecDeque<Reply>,
@@ -217,6 +224,31 @@ pub(crate) struct FakeState {
     /// connection (`reads_fail` counts them too).
     pub(crate) subsite_reads_fail: usize,
 }
+
+/// A [`FakeSite`]'s site lock: who holds it, and its faults.
+#[derive(Default)]
+pub(crate) struct FakeLock {
+    /// The token of the holder, while held.
+    pub(crate) held: Option<String>,
+    /// How many of the next takes find another holder's lock.
+    pub(crate) busy: usize,
+    /// The next take finds a stale lock of the identity, breaks it and
+    /// takes the lock.
+    pub(crate) stale: bool,
+    /// The next take loses its connection after the lock was taken.
+    pub(crate) take_lost: bool,
+    /// The release fails (exit 1).
+    pub(crate) release_fails: bool,
+    /// Another run took the lock (broken as stale): the next refresh
+    /// finds its holder.
+    pub(crate) stolen: bool,
+    /// Every lock command, in order (`take`, `refresh`, `release`,
+    /// `read`).
+    pub(crate) ops: Vec<String>,
+}
+
+/// Another holder's lock, as the lock script describes it.
+pub(crate) const OTHER_HOLDER: &str = "lock 33\n| token=0123456789abcdef0123456789abcdef\n| by=other@host\n| pid=7\n| operation=delete\n| started=2026-11-30T10:00:00Z\n";
 
 /// A fake WordPress site: answers probes from a queue, then WP-CLI
 /// commands from its state.
@@ -286,6 +318,9 @@ impl FakeSite {
         if let Some(reply) = state.probes.pop_front() {
             return reply;
         }
+        if script.contains("'apvm-lock-") {
+            return state.lock.answer(script);
+        }
         state.scripts.push(script.to_string());
         if let Some(kind) = own_kind(script) {
             state.ops.push(format!("own {kind}"));
@@ -321,7 +356,21 @@ impl FakeSite {
                 state.reads_fail = state.reads_fail.saturating_sub(1);
                 return Reply::status(255, "", LOST);
             }
-            return Reply::ok(list_json(&state.plugins, regular));
+            let shown: Vec<(String, String)> = state
+                .plugins
+                .iter()
+                .filter(|(slug, status)| {
+                    regular
+                        || !state.shadowing
+                        || status == "must-use"
+                        || !state
+                            .plugins
+                            .iter()
+                            .any(|(s, st)| s == slug && st == "must-use")
+                })
+                .cloned()
+                .collect();
+            return Reply::ok(list_json(&shown, regular));
         }
         if script.contains("'option' 'get' 'siteurl'") {
             state.ops.push("boot".into());
@@ -356,6 +405,72 @@ impl FakeSite {
             }
         }
         Reply::status(1, "", "Error: unknown command\n")
+    }
+}
+
+impl FakeLock {
+    /// The reply to a lock script (`lock`, `refresh`, `remove` or `read`).
+    ///
+    /// # Arguments
+    ///
+    /// * `script` - The script's text
+    fn answer(&mut self, script: &str) -> Reply {
+        use crate::remote::fake::FakeStep;
+        let after = |action: &str| {
+            let at = script.find(&format!("' {action} '"))? + action.len() + 3;
+            let words: Vec<&str> = script[at..].split("' '").collect();
+            Some(
+                words
+                    .get(1)
+                    .and_then(|token| token.split('\'').next())
+                    .map(str::to_string),
+            )
+        };
+        let step =
+            |status: i32, stdout: &str| Reply::Steps(vec![FakeStep::status(status, stdout, "")]);
+        if let Some(token) = after("lock") {
+            self.ops.push("take".into());
+            if self.busy > 0 {
+                self.busy -= 1;
+                return step(66, OTHER_HOLDER);
+            }
+            self.held = token;
+            if std::mem::take(&mut self.take_lost) {
+                return Reply::status(255, "", LOST);
+            }
+            if std::mem::take(&mut self.stale) {
+                let old = "broken\nlock 33\nstale\n| by=old@host\n| pid=1\n";
+                return step(0, old);
+            }
+            return step(0, "");
+        }
+        if let Some(token) = after("refresh") {
+            self.ops.push("refresh".into());
+            if std::mem::take(&mut self.stolen) {
+                self.held = Some("0123456789abcdef0123456789abcdef".into());
+            }
+            return match (&self.held, token) {
+                (None, _) => step(67, ""),
+                (held, token) if *held == token => step(0, ""),
+                _ => step(68, OTHER_HOLDER),
+            };
+        }
+        if let Some(token) = after("remove") {
+            self.ops.push("release".into());
+            if self.release_fails {
+                return Reply::Steps(vec![FakeStep::status(1, "", "apvm: cannot remove it\n")]);
+            }
+            return match (&self.held, token) {
+                (None, _) => step(67, ""),
+                (held, token) if *held == token => {
+                    self.held = None;
+                    step(0, "")
+                }
+                _ => step(68, OTHER_HOLDER),
+            };
+        }
+        self.ops.push("read".into());
+        step(67, "")
     }
 }
 
@@ -500,9 +615,16 @@ fn change(state: &mut FakeState, op: &str, slug: &str, network: bool) {
 /// * `slug` - The plugin
 /// * `status` - Its new status
 fn set(state: &mut FakeState, slug: &str, status: &str) {
+    // A must-use plugin of the same name is never the one changed.
     if status == "absent" {
-        state.plugins.retain(|(s, _)| s != slug);
-    } else if let Some(row) = state.plugins.iter_mut().find(|(s, _)| s == slug) {
+        state
+            .plugins
+            .retain(|(s, st)| s != slug || st == "must-use");
+    } else if let Some(row) = state
+        .plugins
+        .iter_mut()
+        .find(|(s, st)| s == slug && st != "must-use")
+    {
         row.1 = status.into();
     } else {
         state.plugins.push((slug.into(), status.into()));
@@ -563,6 +685,13 @@ impl Transport for FakeSite {
                 other => panic!("not a stdin script: {other:?}"),
             };
             let reply = self.answer(&script);
+            let slow = self.state.lock().unwrap().slow;
+            let lifecycle = ["activate", "deactivate", "uninstall", "delete"]
+                .iter()
+                .any(|verb| script.contains(&format!("'plugin' '{verb}' '")));
+            if lifecycle && !slow.is_zero() {
+                tokio::time::sleep(slow).await;
+            }
             FakeTransport::new([reply]).execute(request).await
         })
     }
@@ -2256,8 +2385,12 @@ async fn a_re_check_that_cannot_be_read_after_a_repair_is_unknown_not_in_flight(
 
 #[tokio::test]
 async fn plan_facts_tell_a_missing_user_from_an_opted_out_site() {
-    assert!(!PlanFacts::of(&probed(None).await).wp_user_missing);
-    assert!(PlanFacts::of(&probed(Some(NO_USER)).await).wp_user_missing);
+    let picked = probed(None).await;
+    assert!(!PlanFacts::of(&picked).wp_user_missing);
+    assert!(matches!(PlanUser::of(&picked), PlanUser::User(user) if user.id.get() == 1));
+    let missing = probed(Some(NO_USER)).await;
+    assert!(PlanFacts::of(&missing).wp_user_missing);
+    assert_eq!(PlanUser::of(&missing), PlanUser::Missing);
     // `wp_user: false`: nobody is needed, so nothing is missing.
     let off = site(|site| site.wp_user = Some(crate::inventory::WpUser::None));
     let replies = happy_with_user(&Host::deploy(), NO_USER);
@@ -2265,6 +2398,7 @@ async fn plan_facts_tell_a_missing_user_from_an_opted_out_site() {
     assert!(probe.wp_user_off());
     let facts = PlanFacts::of(&probe);
     assert!(!facts.wp_user_missing);
+    assert_eq!(PlanUser::of(&probe), PlanUser::Off);
     assert_eq!(facts.php_version, probe.facts.php_version);
     assert_eq!(facts.multisite, probe.facts.multisite);
 }
@@ -2317,4 +2451,326 @@ async fn planned_outcomes_pass_through_and_a_failed_first_read_blocks() {
         (Outcome::Blocked, Some(Code::SshConnectionLost))
     );
     assert_eq!(fake.ops(), ["list"]);
+}
+
+/// A site lock kept in memory: counts its beats and fails from beat
+/// `fails_at` on (1-based; `None`: never).
+struct MemoryLock {
+    /// Beats so far.
+    beats: Mutex<usize>,
+    /// The first beat that fails.
+    fails_at: Option<usize>,
+}
+
+impl MemoryLock {
+    /// A lock whose beat `fails_at` and later ones fail.
+    ///
+    /// # Arguments
+    ///
+    /// * `fails_at` - The first failing beat (`None`: never)
+    fn new(fails_at: Option<usize>) -> Self {
+        Self {
+            beats: Mutex::new(0),
+            fails_at,
+        }
+    }
+
+    /// Beats so far.
+    fn beats(&self) -> usize {
+        *self.beats.lock().unwrap()
+    }
+}
+
+impl Heartbeat for MemoryLock {
+    /// Count the beat; fail from `fails_at` on.
+    fn beat(&self) -> BoxFuture<'_, std::result::Result<(), String>> {
+        Box::pin(async move {
+            let mut beats = self.beats.lock().unwrap();
+            *beats += 1;
+            match self.fails_at {
+                Some(at) if *beats >= at => Err("the site lock '/tmp/x' is gone".into()),
+                _ => Ok(()),
+            }
+        })
+    }
+}
+
+/// Apply `request` on a site with `rows`, keeping `lock`: what ran, the
+/// site, and how many steps the plan had.
+///
+/// # Arguments
+///
+/// * `request` - What to do
+/// * `rows` - The plugins
+/// * `lock` - The site lock
+async fn apply_locked(
+    request: OperationRequest,
+    rows: &[(&str, &str)],
+    lock: &MemoryLock,
+) -> (Executed, FakeSite, usize) {
+    let probe = probed(None).await;
+    let plan = planned(request, rows, &probe);
+    let steps = plan.sites()[0].steps.len();
+    let fake = FakeSite::new(rows, Vec::new());
+    let session = Session::new(&fake, probe, Duration::from_secs(60));
+    let executed = Executor::new(
+        &session,
+        &plan.sites()[0],
+        plan.sources(),
+        &crate::progress::NullReporter,
+        Retries::NONE,
+    )
+    .with_heartbeat(lock)
+    .execute()
+    .await;
+    (executed, fake, steps)
+}
+
+#[tokio::test]
+async fn the_lock_is_kept_before_each_command_and_its_loss_stops_the_site() {
+    // Kept: a beat when each step starts, again right before its check or
+    // command, before each command's verifying re-read and before each
+    // ownership command; nothing reports a lost lock.
+    let rows = [("akismet", "active"), ("backwpup", "active")];
+    let lock = MemoryLock::new(None);
+    let (executed, fake, steps) =
+        apply_locked(uninstall(&["akismet", "backwpup"]), &rows, &lock).await;
+    assert!(executed.report.ok(), "{:?}", executed.report);
+    assert_eq!(executed.lock_lost, None);
+    let ops = fake.ops();
+    let own = ops.iter().filter(|op| op.starts_with("own ")).count();
+    let lifecycle = ops.len() - own - ops.iter().filter(|op| *op == "list").count();
+    assert_eq!((lifecycle, own), (4, 2), "{ops:?}");
+    // Ownership checks keep the lock before each of their commands too.
+    assert_eq!(lock.beats(), 2 * steps + lifecycle + own);
+    // Lost between the pre-read and the first command: nothing is sent.
+    let lock = MemoryLock::new(Some(2));
+    let (executed, fake, _) = apply_locked(uninstall(&["akismet", "backwpup"]), &rows, &lock).await;
+    assert_eq!(fake.ops(), ["list"]);
+    assert_eq!(
+        result(&executed.report, "akismet"),
+        (Outcome::Blocked, Some(Code::SiteLocked))
+    );
+    // Lost while akismet's deactivation ran: it is still verified (done),
+    // then nothing more is sent: akismet failed, backwpup blocked, both
+    // `site_locked`.
+    let lock = MemoryLock::new(Some(3));
+    let (executed, fake, _) = apply_locked(uninstall(&["akismet", "backwpup"]), &rows, &lock).await;
+    assert_eq!(lock.beats(), 3, "no beat after the loss");
+    assert_eq!(fake.ops(), ["list", "deactivate akismet", "list"]);
+    assert_eq!(fake.status("backwpup"), "active");
+    let report = &executed.report;
+    assert_eq!(
+        result(report, "akismet"),
+        (Outcome::Failed, Some(Code::SiteLocked))
+    );
+    assert_eq!(
+        result(report, "backwpup"),
+        (Outcome::Blocked, Some(Code::SiteLocked))
+    );
+    assert_eq!(
+        item(report, "akismet").message.as_deref(),
+        Some(
+            "stopped: the site lock '/tmp/x' is gone, so nothing more was changed on the \
+             site"
+        )
+    );
+    assert_eq!(
+        item(report, "backwpup").message.as_deref(),
+        Some(
+            "not attempted: the site lock '/tmp/x' is gone, so nothing more was changed on \
+             the site"
+        )
+    );
+    assert_eq!(
+        executed.lock_lost.as_deref(),
+        Some("the site lock '/tmp/x' is gone")
+    );
+    assert_eq!(executed.in_flight, None);
+    // Lost at once: nothing is sent at all.
+    let lock = MemoryLock::new(Some(1));
+    let (executed, fake, _) =
+        apply_locked(activate(&["akismet"]), &[("akismet", "inactive")], &lock).await;
+    assert!(fake.ops().is_empty(), "{:?}", fake.ops());
+    assert_eq!(
+        result(&executed.report, "akismet"),
+        (Outcome::Blocked, Some(Code::SiteLocked))
+    );
+}
+
+#[test]
+fn a_lost_lock_blocks_untouched_items_and_fails_started_ones() {
+    let ending = lock_lost("x", false);
+    assert_eq!(
+        (ending.outcome, ending.code),
+        (Outcome::Blocked, Code::SiteLocked)
+    );
+    assert_eq!(lock_lost("x", true).outcome, Outcome::Failed);
+}
+
+#[tokio::test]
+async fn the_lock_is_kept_between_the_list_and_the_regular_read() {
+    // akismet is both a must-use file and a regular plugin: the list
+    // shadows it, so each observation reads `REGULAR_PLUGINS` after the
+    // list, with a keep between the two reads.
+    let rows = [("akismet", "must-use"), ("akismet", "inactive")];
+    let probe = probed(None).await;
+    let shown = list(&[("akismet", "must-use")]);
+    let mut input = SiteInput::new("single", PlanFacts::of(&probe), shown);
+    input.requires.insert(slug("akismet"), Vec::new());
+    let regular = list_json(&[("akismet".into(), "inactive".into())], true);
+    input.regular = Some(
+        parse::regular_plugins(&CommandOutput::new(0, regular.as_bytes(), b""))
+            .unwrap()
+            .value,
+    );
+    let batch = plan(
+        activate(&["akismet"]),
+        PlanOptions::default(),
+        &hints(),
+        &[input],
+    )
+    .unwrap();
+    assert!(batch.is_complete());
+    let plan = batch.bind(Vec::new()).unwrap();
+    let steps = plan.sites()[0].steps.len();
+    // Lost at the keep between the pre-read's two reads (or right before
+    // the command): nothing is sent, and no keep follows the loss.
+    let fake = FakeSite::new(&rows, Vec::new());
+    fake.with(|state| state.shadowing = true);
+    let session = Session::new(&fake, probe.clone(), Duration::from_secs(60));
+    let lock = MemoryLock::new(Some(2));
+    let run = |lock| {
+        Executor::new(
+            &session,
+            &plan.sites()[0],
+            plan.sources(),
+            &crate::progress::NullReporter,
+            Retries::NONE,
+        )
+        .with_heartbeat(lock)
+    };
+    let executed = run(&lock).execute().await;
+    assert_eq!(fake.ops(), ["list", "regular"]);
+    assert_eq!(lock.beats(), 2, "no beat after the loss");
+    assert_eq!(
+        result(&executed.report, "akismet"),
+        (Outcome::Blocked, Some(Code::SiteLocked))
+    );
+    // Kept: one more beat between the two reads of each observation (the
+    // pre-read and each command's re-read).
+    let fake = FakeSite::new(&rows, Vec::new());
+    fake.with(|state| state.shadowing = true);
+    let session = Session::new(&fake, probe, Duration::from_secs(60));
+    let lock = MemoryLock::new(None);
+    let executed = Executor::new(
+        &session,
+        &plan.sites()[0],
+        plan.sources(),
+        &crate::progress::NullReporter,
+        Retries::NONE,
+    )
+    .with_heartbeat(&lock)
+    .execute()
+    .await;
+    assert!(executed.report.ok(), "{:?}", executed.report);
+    let pairs = fake.ops().iter().filter(|op| *op == "regular").count();
+    // Lifecycle commands are re-read (a keep before each); the boot check
+    // is not.
+    let reread = fake
+        .ops()
+        .iter()
+        .filter(|op| !["list", "regular", "boot"].contains(&op.as_str()))
+        .count();
+    assert_eq!((pairs, reread), (2, 1), "{:?}", fake.ops());
+    assert_eq!(lock.beats(), 2 * steps + reread + pairs, "{:?}", fake.ops());
+}
+
+/// An ownership `request` on a site with `rows` (`mirror` policy), the
+/// ownership scripts answered with `own`, keeping `lock`.
+///
+/// # Arguments
+///
+/// * `request` - What to do
+/// * `rows` - The plugins
+/// * `own` - Replies to the ownership scripts, in order
+/// * `lock` - The site lock
+async fn own_locked(
+    request: OperationRequest,
+    rows: &[(&str, &str)],
+    own: Vec<Reply>,
+    lock: &MemoryLock,
+) -> (Executed, FakeSite) {
+    let probe = probed(None).await;
+    let plan = planned(request, rows, &probe);
+    let fake = FakeSite::new(rows, Vec::new());
+    fake.with(|s| s.own = own.into());
+    let session = Session::new(&fake, probe, Duration::from_secs(60));
+    let executed = Executor::new(
+        &session,
+        &plan.sites()[0],
+        plan.sources(),
+        &crate::progress::NullReporter,
+        Retries::NONE,
+    )
+    .with_ownership(OwnershipPolicy::Mirror)
+    .with_heartbeat(lock)
+    .execute()
+    .await;
+    (executed, fake)
+}
+
+#[tokio::test]
+async fn ownership_checks_and_repairs_keep_the_lock_before_each_command() {
+    let rows = [("akismet", "inactive"), ("backwpup", "inactive")];
+    let ladder = || {
+        vec![
+            check(&["", "/p/a\n1\n", "", "", ""]),
+            Reply::Steps(vec![FakeStep::ok("")]),
+            check(&["", "", "", "", ""]),
+        ]
+    };
+    let request = || ownership(&["akismet", "backwpup"], true);
+    // Beats: the step's start (1), before its command (2), before the
+    // check (3), before the chgrp (4), before the re-check (5).
+    // Lost before the repair: the check ran, nothing was changed.
+    let lock = MemoryLock::new(Some(4));
+    let (executed, fake) = own_locked(request(), &rows, ladder(), &lock).await;
+    assert_eq!(fake.ops(), ["list", "own check"]);
+    assert_eq!(lock.beats(), 4, "no beat after the loss");
+    assert_eq!(
+        result(&executed.report, "akismet"),
+        (Outcome::Blocked, Some(Code::SiteLocked))
+    );
+    assert_eq!(
+        result(&executed.report, "backwpup"),
+        (Outcome::Blocked, Some(Code::SiteLocked))
+    );
+    assert_eq!(executed.in_flight, None);
+    // Lost before the re-check: the repair changed the item, so failed.
+    let lock = MemoryLock::new(Some(5));
+    let (executed, fake) = own_locked(request(), &rows, ladder(), &lock).await;
+    assert_eq!(fake.ops(), ["list", "own check", "own chgrp"]);
+    let akismet = item(&executed.report, "akismet");
+    assert_eq!(
+        (akismet.outcome, akismet.code),
+        (Outcome::Failed, Some(Code::SiteLocked))
+    );
+    assert_eq!(akismet.ownership.as_ref().unwrap().repairs.len(), 1);
+    assert!(executed.lock_lost.is_some());
+    // A lost repair is in flight: nothing more is sent, no keep either.
+    let lock = MemoryLock::new(None);
+    let replies = vec![
+        check(&["", "/p/a\n1\n", "", "", ""]),
+        Reply::status(255, "", LOST),
+    ];
+    let (executed, fake) = own_locked(request(), &rows, replies, &lock).await;
+    assert_eq!(fake.ops(), ["list", "own check", "own chgrp"]);
+    assert_eq!(lock.beats(), 4);
+    assert!(executed.in_flight.is_some(), "{executed:?}");
+    assert_eq!(executed.lock_lost, None);
+    assert_eq!(
+        result(&executed.report, "backwpup"),
+        (Outcome::Blocked, Some(Code::OutcomeUnknown))
+    );
 }

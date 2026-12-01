@@ -4,7 +4,13 @@
 //!
 //! Per step, in [`SitePlan::steps`] order:
 //!
-//! 1. its item already ended → skipped;
+//! 1. its item already ended → skipped; else it first keeps the site lock
+//!    ([`Heartbeat`], refreshed only when due; kept again between a
+//!    read's `plugin list` and `REGULAR_PLUGINS`, right before the command
+//!    and before the verifying re-read, so no call starts more than one
+//!    call's time after a keep): a lock that is no longer this
+//!    run's (or cannot be confirmed) stops this and every later item,
+//!    `site_locked` ([`lock_lost`]): nothing more is changed under it;
 //! 2. a guard (a family member's pass-1 deactivation) did not end done →
 //!    the item stops with the guard's code (plan §6.3);
 //! 3. its precondition ([`expect_before`]) against the last read → else
@@ -35,7 +41,8 @@
 //!
 //! Mutations are never retried (plan §9 rule 5); only reads are.
 //! Decisions ([`decide`], [`boot_verdict`], [`guard_block`],
-//! [`stop_outcome`], [`in_flight_command`], [`halted`], [`not_sent`]) are
+//! [`stop_outcome`], [`in_flight_command`], [`halted`], [`lock_lost`],
+//! [`not_sent`]) are
 //! pure; the
 //! [`Executor`] is the I/O around them.
 //!
@@ -60,6 +67,8 @@
 //! time; the executor blocks them again before anything runs
 //! ([`Unavailable`]).
 
+use std::sync::{Mutex, PoisonError};
+
 use crate::error::{Code, Error};
 use crate::inventory::OwnershipPolicy;
 use crate::ops::events::{BOOT_CHECK, SiteCommands, subsite_label, target_label};
@@ -75,6 +84,7 @@ use crate::ops::report::{
 use crate::ops::runner::Retries;
 use crate::ops::verify::{Expect, Observed, expect_after, expect_before, subsite_before};
 use crate::progress::{SiteEvent, SiteReporter};
+use crate::remote::BoxFuture;
 use crate::session::{Read, Session, SitePlugins, SiteTarget, TargetOp};
 use crate::wp::parse::{self, BootCheck};
 use crate::wp::{ActivationScope, DeactivateMode, Slug};
@@ -600,6 +610,36 @@ pub(crate) fn halted(command: &str, started: bool) -> Ending {
     )
 }
 
+/// How an item ends when the site lock is no longer this run's (or a
+/// refresh could not confirm it): [`stop_outcome`] with `site_locked`.
+///
+/// # Arguments
+///
+/// * `reason` - Why, as [`Heartbeat::beat`] says
+/// * `started` - Whether a step of the item ran
+pub(crate) fn lock_lost(reason: &str, started: bool) -> Ending {
+    let what = if started { "stopped" } else { "not attempted" };
+    Ending::new(
+        stop_outcome(started),
+        Code::SiteLocked,
+        format!("{what}: {reason}, so nothing more was changed on the site"),
+    )
+}
+
+/// Keeps the site lock while a site's plan runs (plan §6.13): called
+/// when each step starts, between the two reads of an observation that
+/// needs `REGULAR_PLUGINS`, before its command and before the command's
+/// verifying re-read.
+pub(crate) trait Heartbeat: Sync {
+    /// Confirm the lock is still this run's, refreshing it when due.
+    ///
+    /// # Returns
+    ///
+    /// `Err` with why the lock is not (or cannot be confirmed as) this
+    /// run's: nothing more may be changed under it.
+    fn beat(&self) -> BoxFuture<'_, std::result::Result<(), String>>;
+}
+
 /// Whether `error` proves a command was never sent, so nothing ran and
 /// nothing is in flight: the session refused it before any transport call
 /// (no WordPress user, an invalid command). Anything after the call
@@ -702,6 +742,28 @@ impl Snapshot {
     }
 }
 
+/// What running one site's plan did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Executed {
+    /// Each item's report.
+    pub(crate) report: SiteReport,
+    /// The command that may still be running on the site (a lost or
+    /// timed-out one, or one whose start was not seen), quoted, as
+    /// [`in_flight_command`] says: nothing more may be sent to the site in
+    /// this run (plan §6.4 Always-run).
+    pub(crate) in_flight: Option<String>,
+    /// Why the site lock stopped the site's remaining items, if it did
+    /// ([`lock_lost`]).
+    pub(crate) lock_lost: Option<String>,
+}
+
+impl Heartbeat for Executor<'_, '_> {
+    /// [`Executor::beat`]: the loss is recorded for the rest of the site.
+    fn beat(&self) -> BoxFuture<'_, std::result::Result<(), String>> {
+        Box::pin(async move { Executor::beat(self).await.map_or(Ok(()), Err) })
+    }
+}
+
 /// Runs one site's plan through its session.
 pub(crate) struct Executor<'a, 't> {
     /// The probed site.
@@ -716,6 +778,10 @@ pub(crate) struct Executor<'a, 't> {
     commands: SiteCommands<'a>,
     /// When reads are tried again.
     retries: Retries,
+    /// Keeps the site lock (`None`: no lock, the executor's own tests).
+    heartbeat: Option<&'a dyn Heartbeat>,
+    /// Why the site lock is no longer this run's, once it is not.
+    lost: Mutex<Option<String>>,
     /// The site's `ownership` policy.
     policy: OwnershipPolicy,
 }
@@ -744,8 +810,22 @@ impl<'a, 't> Executor<'a, 't> {
             reporter,
             commands: SiteCommands::new(reporter, plan.site.clone()),
             retries,
+            heartbeat: None,
+            lost: Mutex::new(None),
             policy: OwnershipPolicy::default(),
         }
+    }
+
+    /// The same executor, keeping the site lock through `heartbeat`
+    /// ([`Heartbeat`] says when).
+    ///
+    /// # Arguments
+    ///
+    /// * `heartbeat` - The held lock
+    #[must_use = "the builder returns the changed value"]
+    pub(crate) fn with_heartbeat(mut self, heartbeat: &'a dyn Heartbeat) -> Self {
+        self.heartbeat = Some(heartbeat);
+        self
     }
 
     /// The same executor, its ownership steps run as `policy` allows
@@ -754,13 +834,22 @@ impl<'a, 't> Executor<'a, 't> {
     /// # Arguments
     ///
     /// * `policy` - The site's `ownership`
+    #[must_use = "the builder returns the changed value"]
     pub(crate) fn with_ownership(mut self, policy: OwnershipPolicy) -> Self {
         self.policy = policy;
         self
     }
 
-    /// Run every step and report each item.
+    /// Run every step and report each item (tests: the manager uses
+    /// [`Executor::execute`]).
+    #[cfg(test)]
     pub(crate) async fn run(&self) -> SiteReport {
+        self.execute().await.report
+    }
+
+    /// Run every step: each item's report, and the command left running
+    /// on the site, if any ([`Executed::in_flight`]).
+    pub(crate) async fn execute(&self) -> Executed {
         let mut items: Vec<ItemRun> = self.plan.items.iter().map(|_| ItemRun::default()).collect();
         self.block_unavailable(&mut items);
         let mut ends: Vec<Option<StepEnd>> = vec![None; self.plan.steps.len()];
@@ -776,6 +865,11 @@ impl<'a, 't> Executor<'a, 't> {
                 && let Some(command) = &in_flight
             {
                 item.ending = Some(halted(command, item.started));
+            }
+            if item.ending.is_none()
+                && let Some(reason) = self.beat().await
+            {
+                item.ending = Some(lock_lost(&reason, item.started));
             }
             if let Some(ending) = &item.ending {
                 ends[index] = Some(StepEnd::NotDone(ending.code));
@@ -795,7 +889,7 @@ impl<'a, 't> Executor<'a, 't> {
             in_flight = in_flight.or_else(|| in_flight_command(&verdict.0));
             ends[index] = Some(Self::record(item, index, step, verdict.0));
         }
-        SiteReport {
+        let report = SiteReport {
             site: self.plan.site.clone(),
             error: None,
             items: self
@@ -806,7 +900,40 @@ impl<'a, 't> Executor<'a, 't> {
                 .map(|(planned, run)| item_report(planned, run))
                 .collect(),
             files_changed,
+            warnings: Vec::new(),
+            // `apply_site` names the probe's user.
+            wp_user: None,
+        };
+        let lock_lost = self
+            .lost
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        Executed {
+            report,
+            in_flight,
+            lock_lost,
         }
+    }
+
+    /// Keep the site lock, if there is one; once it is lost, nothing more
+    /// is sent for it and the first reason is kept.
+    ///
+    /// # Returns
+    ///
+    /// Why it is no longer this run's, if it is not.
+    async fn beat(&self) -> Option<String> {
+        if let Some(reason) = self
+            .lost
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        {
+            return Some(reason);
+        }
+        let reason = self.heartbeat?.beat().await.err()?;
+        *self.lost.lock().unwrap_or_else(PoisonError::into_inner) = Some(reason.clone());
+        Some(reason)
     }
 
     /// Items that need a step this build cannot run ([`Unavailable::of`]:
@@ -919,6 +1046,11 @@ impl<'a, 't> Executor<'a, 't> {
                 format!("the site changed since the plan: it shows {observed}, not {before}"),
             );
         }
+        // The pre-read may have taken a while: keep the lock right before
+        // the command.
+        if let Some(reason) = self.beat().await {
+            return (Verdict::Ended(Box::new(lock_lost(&reason, started))), false);
+        }
         self.reporter.report(&SiteEvent::SiteStep {
             site: self.plan.site.clone(),
             step: describe(&step.action),
@@ -952,6 +1084,7 @@ impl<'a, 't> Executor<'a, 't> {
                     Err((code, message)) => return stop(code, message),
                 };
                 let end = Ownership::new(self.session, &self.commands, self.retries)
+                    .with_heartbeat(self)
                     .run(&request)
                     .await;
                 let place = OwnPlace {
@@ -1054,6 +1187,9 @@ impl<'a, 't> Executor<'a, 't> {
         let sent = self.sent(target_label(op, slug), result)?;
         *files_changed |= action.changes_files();
         *snapshot = None;
+        // Keep the lock after a long command; a loss stops the later steps,
+        // but this one is still verified (the command ran).
+        self.beat().await;
         let reread = self.observe(snapshot, slug).await;
         let before = expect_before(action, step.verify);
         Ok(decide(index, sent, reread, &before, &expect))
@@ -1217,6 +1353,10 @@ impl<'a, 't> Executor<'a, 't> {
             },
         };
         let current = if current.needs_regular(slug) {
+            // Two reads, each up to a call's time: keep the lock between
+            // them (a loss stops the step at its next keep, before any
+            // command).
+            self.beat().await;
             Snapshot {
                 regular: Some(self.read(Read::Regular).await?),
                 ..current
@@ -1299,6 +1439,12 @@ pub(crate) fn own_verdict(
         }
         OwnEnd::Unfixable(report) => (own_unfixable(place, &report, allowed), report),
         OwnEnd::Unread { report, error } => (own_unread(place, &report, &error), report),
+        OwnEnd::LockLost { report, reason } => {
+            // Repairs sent before the loss changed the item: `failed`.
+            let started = place.started || !report.repairs.is_empty();
+            let ending = lock_lost(&reason, started);
+            (Verdict::Ended(Box::new(ending)), report)
+        }
         OwnEnd::InFlight {
             report,
             command,

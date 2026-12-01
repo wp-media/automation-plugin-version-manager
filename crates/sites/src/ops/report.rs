@@ -1,16 +1,19 @@
 //! What an applied plan did (plan §4.5, §6.4, §9): one [`ItemReport`] per
 //! planned plugin with an honest [`Outcome`] (state decides it, never a
 //! guess), one [`SiteReport`] per site (with `files_changed` for the
-//! front ends' OPcache note), and the run's [`Report`].
+//! front ends' OPcache note, and [`SiteWarning`]s such as a site lock left
+//! after an in-flight command), and the run's [`Report`].
 //!
 //! Partial failures never hide successes: every site and item is listed,
 //! and [`Report::ok`] is false when anything is blocked, failed or unknown.
 
 use crate::error::{Code, Error};
+use crate::ops::lock::LockWarning;
 use crate::ops::model::{Disposition, OperationKind, PlanItem, SkipReason};
 use crate::ops::ownership::OwnershipReport;
 use crate::ops::verify::Observed;
 use crate::wp::Slug;
+use crate::wp::probe::ResolvedWpUser;
 
 /// How an item ended (plan §4.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -72,6 +75,25 @@ pub struct StepFailure {
     pub stderr: Option<String>,
     /// What re-reading the site showed, when it was read.
     pub observed: Option<Observed>,
+}
+
+impl StepFailure {
+    /// Step `step` failed running `command`, nothing else known (fields
+    /// are public: front ends' mappings and tests fill the rest).
+    ///
+    /// # Arguments
+    ///
+    /// * `step` - The step's index in the site's plan
+    /// * `command` - What it ran, for people
+    pub fn new(step: usize, command: impl Into<String>) -> Self {
+        Self {
+            step,
+            command: command.into(),
+            exit_code: None,
+            stderr: None,
+            observed: None,
+        }
+    }
 }
 
 /// Something about an item worth telling that does not change its outcome.
@@ -211,14 +233,30 @@ pub struct StepDone {
     pub command: String,
 }
 
+impl StepDone {
+    /// Step `step` ran `command` and was verified.
+    ///
+    /// # Arguments
+    ///
+    /// * `step` - Its index in the site's plan
+    /// * `command` - What ran, for people
+    pub fn new(step: usize, command: impl Into<String>) -> Self {
+        Self {
+            step,
+            command: command.into(),
+        }
+    }
+}
+
 impl ItemReport {
-    /// An item with `outcome`, nothing else said.
+    /// An item with `outcome`, nothing else said (fields are public:
+    /// front ends' mappings and tests fill the rest).
     ///
     /// # Arguments
     ///
     /// * `slug` - The plugin
     /// * `outcome` - How it ended
-    pub(crate) fn new(slug: Slug, outcome: Outcome) -> Self {
+    pub fn new(slug: Slug, outcome: Outcome) -> Self {
         Self {
             slug,
             outcome,
@@ -303,6 +341,21 @@ pub struct SiteError {
     pub message: String,
 }
 
+impl SiteError {
+    /// An error with `code` and `message`.
+    ///
+    /// # Arguments
+    ///
+    /// * `code` - The stable code
+    /// * `message` - The message
+    pub fn new(code: Code, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
 impl From<&Error> for SiteError {
     /// The code and message of `error`.
     fn from(error: &Error) -> Self {
@@ -331,7 +384,7 @@ impl SiteFailure {
     ///
     /// * `site` - The site's id
     /// * `error` - Why
-    pub(crate) fn new(site: impl Into<String>, error: SiteError) -> Self {
+    pub fn new(site: impl Into<String>, error: SiteError) -> Self {
         Self {
             site: site.into(),
             error,
@@ -355,9 +408,45 @@ pub struct SiteReport {
     /// (install, replace, reinstall, uninstall, reset, delete), whatever
     /// its outcome: front ends then remind about OPcache (plan §6.4, D24).
     pub files_changed: bool,
+    /// What the user should know about the site's run that does not fail
+    /// it (the site lock), in the order found.
+    pub warnings: Vec<SiteWarning>,
+    /// The WordPress user its changes acted as (`--user=<id>`, plan
+    /// §6.16), as the apply-time probe resolved it; `None` when the site
+    /// was not probed at apply (no steps, a failed probe or preflight) or
+    /// acts without one (`wp_user: false`).
+    pub wp_user: Option<ResolvedWpUser>,
+}
+
+/// Something about a site's run worth telling that does not fail it.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum SiteWarning {
+    /// About the site lock (plan §6.13): a stale lock removed, a lock left
+    /// after an in-flight command, a release that did not happen.
+    #[error("{0}")]
+    Lock(LockWarning),
 }
 
 impl SiteReport {
+    /// Site `site`'s report: no error, no item, no file changed, no warning,
+    /// no user (fields are public: front ends' mappings and tests fill the
+    /// rest).
+    ///
+    /// # Arguments
+    ///
+    /// * `site` - The site's id
+    pub fn new(site: impl Into<String>) -> Self {
+        Self {
+            site: site.into(),
+            error: None,
+            items: Vec::new(),
+            files_changed: false,
+            warnings: Vec::new(),
+            wp_user: None,
+        }
+    }
+
     /// A site that failed before any step: its items as planned, acting
     /// ones `blocked` with `error`.
     ///
@@ -375,6 +464,8 @@ impl SiteReport {
                 .collect(),
             error: Some(error),
             files_changed: false,
+            warnings: Vec::new(),
+            wp_user: None,
         }
     }
 
@@ -396,6 +487,16 @@ pub struct Report {
 }
 
 impl Report {
+    /// The report of `kind` over `sites`.
+    ///
+    /// # Arguments
+    ///
+    /// * `kind` - The operation
+    /// * `sites` - Each site's report
+    pub fn new(kind: OperationKind, sites: Vec<SiteReport>) -> Self {
+        Self { kind, sites }
+    }
+
     /// Whether everything succeeded: exit 0 (plan §4.4 Reported).
     pub fn ok(&self) -> bool {
         self.sites.iter().all(SiteReport::ok)
@@ -485,6 +586,8 @@ mod tests {
             error: None,
             items: vec![ItemReport::new(slug("a"), outcome)],
             files_changed: false,
+            warnings: Vec::new(),
+            wp_user: None,
         };
         let mut report = Report {
             kind: OperationKind::Activate,
@@ -504,6 +607,52 @@ mod tests {
             sites: vec![changed],
         };
         assert!(report.files_changed());
+        // A warning (a lock left to expire) never makes a site fail.
+        let mut warned = site(Outcome::Done);
+        warned
+            .warnings
+            .push(SiteWarning::Lock(LockWarning::Vanished {
+                path: "/tmp/apvm-lock-0123456789abcdef".into(),
+            }));
+        assert!(warned.ok());
+        assert_eq!(
+            warned.warnings[0].to_string(),
+            "the site lock '/tmp/apvm-lock-0123456789abcdef' was gone before its release"
+        );
+    }
+
+    #[test]
+    fn public_constructors_start_empty() {
+        let site = SiteReport::new("s");
+        assert_eq!(
+            (site.site.as_str(), &site.error, site.items.len()),
+            ("s", &None, 0)
+        );
+        assert!(!site.files_changed);
+        assert_eq!(site.wp_user, None);
+        assert!(site.ok(), "nothing failed");
+        let report = Report::new(OperationKind::Reset, vec![site]);
+        assert_eq!(report.kind, OperationKind::Reset);
+        assert!(report.ok());
+        let failure = StepFailure::new(2, "wp plugin delete a");
+        assert_eq!(
+            (failure.step, failure.command.as_str()),
+            (2, "wp plugin delete a")
+        );
+        assert_eq!(
+            (failure.exit_code, failure.stderr, failure.observed),
+            (None, None, None)
+        );
+        let done = StepDone::new(1, "wp plugin activate a");
+        assert_eq!(
+            (done.step, done.command.as_str()),
+            (1, "wp plugin activate a")
+        );
+        let error = SiteError::new(Code::SshTimeout, "late");
+        assert_eq!(
+            (error.code, error.message.as_str()),
+            (Code::SshTimeout, "late")
+        );
     }
 
     #[test]

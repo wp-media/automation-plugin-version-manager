@@ -1,0 +1,138 @@
+//! The confirmation matrix (plan §4.4, §5.3): which plans ask, and what
+//! `--dry-run`, `-y` and the terminal make of it.
+
+use super::*;
+use crate::commands::wp::lifecycle::fixtures::*;
+
+/// Why `request` on `sites` asks first.
+fn asks(
+    request: apvm_sites::ops::model::OperationRequest,
+    sites: &[apvm_sites::ops::model::SiteInput],
+) -> Option<Confirmation> {
+    Confirmation::of(&plan_of(request, sites))
+}
+
+#[test]
+fn removals_and_switches_ask_plain_changes_do_not() {
+    let rows = [("akismet/akismet.php", "active", "5.3")];
+    // A plain deactivation or activation asks nothing.
+    assert_eq!(asks(deactivate(&["akismet"]), &[site("s", &rows)]), None);
+    let inactive = [("akismet/akismet.php", "inactive", "5.3")];
+    assert_eq!(asks(activate(&["akismet"]), &[site("s", &inactive)]), None);
+    // Every removal asks, with its own reason.
+    for (request, reason) in [
+        (uninstall(&["akismet"]), Reason::Uninstall),
+        (reset(&["akismet"]), Reason::Reset),
+        (delete(&["akismet"]), Reason::Delete),
+    ] {
+        let confirmation = asks(request, &[site("s", &rows)]).expect("asks");
+        assert_eq!(confirmation.reasons, [reason]);
+        assert_eq!((confirmation.changes, confirmation.sites), (1, 1));
+    }
+    // A removal of an absent plugin is skipped: nothing changes, nothing
+    // asks.
+    assert_eq!(asks(uninstall(&["missing"]), &[site("s", &rows)]), None);
+}
+
+#[test]
+fn a_variant_switch_asks_and_keep_siblings_does_not() {
+    let rows = backwpup("inactive");
+    let switch = asks(
+        activate(&["backwpup-pro"]),
+        &[site("a", &rows), site("b", &rows)],
+    )
+    .expect("asks");
+    assert_eq!(switch.reasons, [Reason::Switch]);
+    assert_eq!((switch.changes, switch.sites), (2, 2));
+    let keep = apvm_sites::ops::model::OperationRequest::Activate {
+        plugins: slugs(&["backwpup-pro"]),
+        activation: apvm_sites::ops::model::Activation {
+            network: false,
+            keep_siblings: true,
+        },
+        health_check: true,
+    };
+    assert_eq!(asks(keep, &[site("a", &rows)]), None);
+}
+
+#[test]
+fn reasons_are_sorted_once_and_counts_only_take_changing_items() {
+    let rows = [
+        ("akismet/akismet.php", "active", "5.3"),
+        ("hello.php", "inactive", "1.7.2"),
+    ];
+    // hello is inactive (uninstalled without a deactivation), akismet is
+    // deactivated first; a missing plugin is skipped and does not count.
+    let confirmation = asks(
+        uninstall(&["hello", "akismet", "missing"]),
+        &[site("a", &rows), site("b", &[]), site("c", &rows)],
+    )
+    .expect("asks");
+    assert_eq!(confirmation.reasons, [Reason::Uninstall]);
+    assert_eq!((confirmation.changes, confirmation.sites), (4, 2));
+    assert_eq!(
+        confirmation.question(),
+        "Apply 4 changes on 2 sites (removes plugin data and files)?"
+    );
+    let several = Confirmation {
+        changes: 1,
+        sites: 1,
+        reasons: vec![Reason::Switch, Reason::Replace],
+    };
+    assert_eq!(
+        several.question(),
+        "Apply 1 change on 1 site (switches an active sibling off, replaces plugin files)?"
+    );
+    assert_eq!(
+        several.refusal(),
+        "this run needs a confirmation (switches an active sibling off, replaces plugin \
+         files), but stdin is not a terminal: pass -y to apply it, or --dry-run to see the \
+         plan only"
+    );
+}
+
+#[test]
+fn every_reason_has_words_and_a_json_kind() {
+    let all = [
+        (Reason::Switch, "switch", "switches an active sibling off"),
+        (
+            Reason::Uninstall,
+            "uninstall",
+            "removes plugin data and files",
+        ),
+        (Reason::Reset, "reset", "removes plugin data"),
+        (Reason::Delete, "delete", "deletes plugin files"),
+        (Reason::Replace, "replace", "replaces plugin files"),
+    ];
+    for (reason, kind, text) in all {
+        assert_eq!((reason.kind(), reason.text()), (kind, text));
+    }
+}
+
+#[test]
+fn the_gate_matrix() {
+    let confirmation = Confirmation {
+        changes: 1,
+        sites: 1,
+        reasons: vec![Reason::Delete],
+    };
+    // (asks, --dry-run, -y) → gate.
+    let cases = [
+        (false, false, false, Gate::Apply),
+        (false, false, true, Gate::Apply),
+        (false, true, false, Gate::DryRun),
+        (false, true, true, Gate::DryRun),
+        (true, false, false, Gate::Ask(confirmation.clone())),
+        (true, false, true, Gate::Apply),
+        (true, true, false, Gate::DryRun),
+        (true, true, true, Gate::DryRun),
+    ];
+    for (needed, dry_run, yes, gate) in cases {
+        let asked = needed.then(|| confirmation.clone());
+        assert_eq!(
+            Gate::of(asked, dry_run, yes),
+            gate,
+            "{needed} {dry_run} {yes}"
+        );
+    }
+}
