@@ -605,10 +605,8 @@ action and one `Verify` predicate each, with `guards`), notes and warnings.
 - **`--no-load`:** skips by WP-CLI's plugin name; when other plugins share
   it (`hello.php` and `hello/x.php`), the plan warns
   (`PlanWarning::NoLoadSkipsOthers`): they are not loaded either.
-- **Multisite (plan §6.11):** every change is `multisite_unsupported` until
-  P10.2 opens the gate (`MULTISITE_MUTATIONS`); behind it, a network-only
-  plugin (its package's `Network` header, else the `PLUGIN_HEADERS` read:
-  `pending_reads.headers`) is activated with `--network` and verified
+- **Multisite (plan §6.11, P10.2):** a network-only plugin (its package's
+  `Network` header, else the `PLUGIN_HEADERS` read: `pending_reads.headers`) is activated with `--network` and verified
   `active-network` (WP-CLI network-activates it anyway); a built package's
   header applies at `bind`. A restore of a site activation of such a
   plugin is never widened silently: `--network` plus
@@ -621,11 +619,32 @@ action and one `Verify` predicate each, with `guards`), notes and warnings.
   routes an unknown path to the main site) and shows it active there,
   verified by the same read (`Verify::InactiveOnSubsite`); a network-active
   plugin the current site also activated on its own is then deactivated
-  there too (the network step expects `active`). A reinstall notes the
-  sites whose own activation it does not restore
-  (`PlanNote::SubsiteActivationsNotRestored`). A site without a usable URL,
-  or a plugin the headers read does not list, is `undetermined`.
-  `--network` on a single site is `invalid_input`.
+  there too (the network step expects `active`). A reinstall or `reset
+  --activate` notes the sites whose own activation it does not restore
+  (`PlanNote::SubsiteActivationsNotRestored`). The executor reads
+  `SUBSITE_ACTIVATIONS` again right before every removal on a multisite
+  (`ops::apply::network_drift`): a site that activated the plugin since
+  the plan stops the item (`state_drifted`, nothing removed); one lock
+  keep's round trip remains between that read and the command (closing it
+  needs a remote-side guard). A site
+  without a usable URL, or a plugin the headers read does not list, is
+  `undetermined`. `--network` on a single site is `invalid_input`;
+  `--network` over a site activation is a network activation (precondition
+  inactive or site-active), for `activate` and for `install --activate`'s
+  `replace` and `reinstall` (on request, not a restore). Families (§6.9 on a network): a switch of a
+  network-active sibling also deactivates the current site's own
+  activation of it, and a network activation of a family member switches
+  each conflicting sibling off on the other sites that activated it
+  (`DeactivateSubsite` with `Cause::Switch`, right before the activation;
+  a built network-only package gains them at `bind`); `--keep-siblings`
+  and restores keep them. `PlanNote::{Switch, SiblingStaysActive}` carry a
+  `SiblingReach` (network-wide, this site, other sites, and `kept`: the
+  other sites whose own activation outlives a network-wide switch for a
+  site activation); front ends ask `network_switch` for a switch beyond
+  the site. Before a network activation whose item switches siblings, the
+  executor reads them again (this site's list, `SUBSITE_ACTIVATIONS`;
+  `ops::apply::sibling_drift`): one active since stops it
+  (`state_drifted`, nothing activated).
 - **Words (`ops::words`, `ops::record`):** how plans and results read —
   the single source for the CLI's text and `--json` and the Node reports:
   each step's text (to do, done; installs name what they replace and
@@ -804,9 +823,8 @@ before the first step (`SessionOptions::with_lock_wait`, default 60 s).
 - plan items' block codes (`BlockReason::code`): `not_installed`,
   `already_installed`, `unmanaged_plugin`, `undetermined`,
   `variant_conflict`, `file_mods_disallowed` (also at apply, when the
-  fresh probe finds the constant), `multisite_unsupported`,
-  `dependency_cycle`, `requirements_unmet`, `wp_user_missing`, and
-  `invalid_input` (`--network` on a single site).
+  fresh probe finds the constant), `dependency_cycle`,
+  `requirements_unmet`, `wp_user_missing`, and `invalid_input` (`--network` on a single site).
 - `ownership_unfixable`: a plugin's ownership still mismatches after the
   repairs apvm may run (§ Ownership).
 - `insufficient_space`, `upload_corrupted`, `staging_failed`: staging's
@@ -828,7 +846,8 @@ cargo test -p apvm-sites
 
 **For other crates' tests**, the `test-support` feature (dev-dependencies
 only) makes `test_support` public: `FakeSite` (the crate's own fake site:
-probe, list, lock, staging, install, lifecycle, ownership), `manager`
+probe, list, lock, staging, install, lifecycle, ownership; a single site,
+or with `FakeSite::multisite` a network's main site), `manager`
 (a real `SiteManager` over fake sites) and `Transports` /
 `SiteManager::with_transports`. Queue one probe right before each plan and
 apply (`FakeSite::queue_probes`).

@@ -12,9 +12,9 @@
 //! each activation WordPress must boot with the plugin loaded (`wp option
 //! get siteurl`); a failed boot check is `health_check_failed` and the
 //! result says how to recover (`wp deactivate --no-load`). `--network`
-//! needs a multisite, whose mutations stay blocked until P10.2. The flow
-//! (plan, confirmation, apply, report, `--json`) is
-//! [`super::lifecycle`]'s.
+//! needs a multisite (`invalid_input` on a single site); a network-only
+//! plugin is network-activated without it (plan §6.11). The flow (plan,
+//! confirmation, apply, report, `--json`) is [`super::lifecycle`]'s.
 
 use std::path::Path;
 

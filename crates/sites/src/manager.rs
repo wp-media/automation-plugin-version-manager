@@ -58,7 +58,7 @@ use crate::ops::model::{
 };
 use crate::ops::ownership::run::Ownership;
 use crate::ops::ownership::{Allowed, entry_of};
-use crate::ops::plan::{BatchPlan, Bound, MULTISITE_MUTATIONS, PlannedSource, Unbound, plan_gated};
+use crate::ops::plan::{BatchPlan, Bound, PlannedSource, Unbound, plan as plan_batch};
 use crate::ops::report::{Report, SiteError, SiteFailure, SiteReport, SiteWarning};
 use crate::ops::run::{RunReport, SiteRunReport, WpRun, run_site};
 use crate::ops::runner::{DEFAULT_JOBS, Retries, Runner, fan_out};
@@ -75,9 +75,12 @@ mod reads;
 
 pub use reads::{ListReport, ProbeReport, SiteResult, SitesReport};
 
-/// The most planning passes: P6.1's reads only grow, so 3 suffice; one
-/// more is a safety margin, never expected.
-const MAX_PASSES: usize = 4;
+/// The most planning passes. The reads only grow, and the longest chain is
+/// three rounds (`REGULAR_PLUGINS` uncovers a plugin, its `PLUGIN_HEADERS`
+/// say network-only, its family then needs `SUBSITE_ACTIVATIONS`: the plan
+/// test `the_longest_read_chain_plans_four_times`), so 4 passes suffice;
+/// the fifth is a safety margin, never expected.
+const MAX_PASSES: usize = 5;
 
 /// How a [`SiteManager`] reaches sites.
 #[derive(Debug, Clone)]
@@ -174,8 +177,6 @@ pub struct SiteManager {
     lock_wait: Duration,
     /// When reads are tried again.
     read_retries: Retries,
-    /// Whether plans may change a multisite ([`MULTISITE_MUTATIONS`]).
-    multisite_mutations: bool,
 }
 
 impl std::fmt::Debug for SiteManager {
@@ -208,7 +209,6 @@ impl SiteManager {
             jobs: options.jobs,
             lock_wait: options.lock_wait,
             read_retries: Retries::READS,
-            multisite_mutations: MULTISITE_MUTATIONS,
         }
     }
 
@@ -235,16 +235,7 @@ impl SiteManager {
             jobs,
             lock_wait: DEFAULT_LOCK_WAIT,
             read_retries: Retries::NONE,
-            multisite_mutations: MULTISITE_MUTATIONS,
         }
-    }
-
-    /// The same manager, its plans allowed to change a multisite (tests of
-    /// the multisite rules behind the gate P10.2 removes).
-    #[cfg(test)]
-    pub(crate) fn with_multisite_mutations(mut self) -> Self {
-        self.multisite_mutations = true;
-        self
     }
 
     /// The same manager, waiting up to `wait` for a busy lock (tests).
@@ -307,13 +298,7 @@ impl SiteManager {
         let resolved = self.inventory.resolve_targets(targets)?;
         // The planner refuses such a request (no slug, an unknown project,
         // a bad source) whatever the sites hold: ask it with none first.
-        plan_gated(
-            request.clone(),
-            options,
-            &self.hints,
-            &[],
-            self.multisite_mutations,
-        )?;
+        plan_batch(request.clone(), options, &self.hints, &[])?;
         let transports = self.transports_for(&resolved.sites);
         let runner = Runner::new(self.jobs).with_retries(self.read_retries);
         let runs = runner
@@ -679,13 +664,7 @@ impl SiteManager {
         let mut pass = 1;
         loop {
             let inputs: Vec<SiteInput> = open.iter().map(|site| site.input.clone()).collect();
-            let batch = plan_gated(
-                request.clone(),
-                options,
-                &self.hints,
-                &inputs,
-                self.multisite_mutations,
-            )?;
+            let batch = plan_batch(request.clone(), options, &self.hints, &inputs)?;
             if batch.is_complete() {
                 return Ok(batch);
             }
