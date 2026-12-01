@@ -6,13 +6,15 @@ use apvm_sites::ops::lock::LockWarning;
 use std::num::NonZeroU64;
 
 use apvm_sites::ops::model::{
-    Activation, Cause, OperationKind, OperationRequest, PlanFacts, PlanOptions, PluginSelection,
-    SiteInput, SiteVariant, SubsiteRef,
+    Activation, Cause, Disposition, OperationKind, OperationRequest, PlanFacts, PlanOptions,
+    PluginSelection, SiteInput, SiteVariant, SkipReason, SubsiteRef,
 };
+use apvm_sites::ops::ownership::Expected;
 use apvm_sites::ops::plan::{BatchPlan, Unbound, plan};
 use apvm_sites::ops::report::{
-    ItemWarning, Outcome, SiteError, SiteWarning, StepDone, StepFailure,
+    ItemWarning, OWNERSHIP_OFF, Outcome, SiteError, SiteWarning, StepDone, StepFailure,
 };
+use apvm_sites::remote::OwnerIds;
 use apvm_sites::wp::{CommandOutput, PluginList, Slug, parse};
 use apvm_sites::{Code, EntityKind, PluginHints};
 
@@ -306,4 +308,67 @@ fn network_and_subsite_steps_say_where_they_act() {
     let shown = js.subsite.unwrap();
     assert_eq!(shown.id, 2.0);
     assert_eq!(shown.url, "http://m.test/sub\u{1b}1/", "raw");
+}
+
+#[test]
+fn an_ownership_check_shows_its_policy_and_the_precaution_its_commands_need() {
+    let expected = Expected::new(OwnerIds { uid: 33, gid: 33 }, 0o2775);
+    let mut report = OwnershipReport::new("/srv/wp/plugins/akismet", expected);
+    let js = JsOwnership::from(&report);
+    assert_eq!(
+        js.expected,
+        JsExpectedOwnership {
+            uid: 33,
+            gid: 33,
+            dir_bits: "2070".into(),
+            file_bits: "0060".into(),
+        }
+    );
+    assert_eq!((js.repair_allowed, js.mirror_root), (false, false));
+    assert_eq!(js.precaution, None, "no command, no precaution");
+    report.findings.owner.count = 1;
+    report.findings.owner.entries = vec!["'/srv/wp/plugins/akismet'".into()];
+    report.commands = vec!["chown -R -- +33:+33 '/srv/wp/plugins/akismet'".into()];
+    report.repair_allowed = true;
+    report.mirror_root = true;
+    let js = JsOwnership::from(&report);
+    assert_eq!(js.findings.owner.count, 1.0);
+    assert_eq!(js.commands, report.commands);
+    assert_eq!((js.repair_allowed, js.mirror_root), (true, true));
+    assert_eq!(
+        js.precaution.as_deref(),
+        Some(words::ownership_precaution(1).as_str())
+    );
+    assert!(
+        js.precaution
+            .unwrap()
+            .starts_with("apvm never runs this as root")
+    );
+}
+
+#[test]
+fn an_ownership_check_on_a_site_whose_policy_is_off_is_skipped_in_the_plan_and_the_result() {
+    let request = OperationRequest::Ownership {
+        plugins: PluginSelection::Slugs(vec![slug("akismet")]),
+        fix: false,
+    };
+    let batch = planned(request, &[shop()]);
+    // What the manager makes of a site whose policy is off (plan §6.8):
+    // the item skipped, its steps dropped.
+    let mut site = batch.sites()[0].clone();
+    site.items[0].disposition = Disposition::Skipped(SkipReason::OwnershipOff);
+    site.steps.clear();
+    let item = planned_item(&site, 0, &site.items[0]);
+    assert_eq!(item.disposition, "skipped");
+    assert_eq!(item.code, None);
+    assert_eq!(item.message.as_deref(), Some(OWNERSHIP_OFF));
+    assert!(item.steps.is_empty());
+    let mut skipped = ItemReport::new(slug("akismet"), Outcome::Skipped);
+    skipped.message = Some(OWNERSHIP_OFF.into());
+    let record = PlanRecord::of(&batch);
+    let js = item_result("shop", &skipped, &record);
+    assert_eq!(js.outcome, "skipped");
+    assert_eq!(js.code, None);
+    assert_eq!(js.message.as_deref(), Some(OWNERSHIP_OFF));
+    assert_eq!(js.ownership, None, "nothing was checked");
 }

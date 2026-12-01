@@ -27,7 +27,7 @@ const FILTER_KEYS: &[&str] = &["slugs", "project", "status"];
 /// Keys of a plugin selection (`JsPluginSelection`).
 const SELECTION_KEYS: &[&str] = &["slugs", "project", "all", "exclude"];
 /// Keys of `status()`'s options (`JsStatusOptions`).
-const STATUS_KEYS: &[&str] = &["expect", "version", "variant"];
+const STATUS_KEYS: &[&str] = &["expect", "version", "variant", "ownership"];
 /// Keys of `isActive()`'s options (`JsIsActiveOptions`).
 const IS_ACTIVE_KEYS: &[&str] = &["network"];
 
@@ -199,6 +199,12 @@ pub struct JsStatusOptions {
     /// This variant (`pro-en`); an unknown one (`pro-?`) cannot be
     /// checked: the row is `undetermined`.
     pub variant: Option<String>,
+    /// Also check each installed regular plugin's files: owner, group and
+    /// group bits (as `apvm wp status --ownership`, plan §6.8; report only,
+    /// nothing is repaired). A mismatch is `not_met`; a check that cannot
+    /// run (the site's ownership policy is `off`, a must-use plugin, a
+    /// failed listing) is `undetermined`. Default `false`.
+    pub ownership: Option<bool>,
 }
 
 /// `isActive()`'s options.
@@ -356,6 +362,9 @@ pub fn read_status_options(value: Option<Unknown<'_>>) -> Result<Expectations, S
     }
     if let Some(variant) = fields.string("variant")? {
         expectations = expectations.with_variant(variant);
+    }
+    if let Some(ownership) = fields.bool("ownership")? {
+        expectations = expectations.with_ownership(ownership);
     }
     Ok(expectations)
 }

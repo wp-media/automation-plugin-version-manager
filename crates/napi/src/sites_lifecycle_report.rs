@@ -502,9 +502,9 @@ pub struct JsOwnershipRepair {
     pub error: Option<String>,
 }
 
-/// An item's last ownership check (plan §6.8): findings, repairs and what
-/// an administrator can run.
-#[napi(object)]
+/// A plugin's ownership check (plan §6.8): findings, repairs and what an
+/// administrator can run (as the CLI's `--json` `ownership`).
+#[napi(object, use_nullable = true)]
 #[derive(Debug, Clone, PartialEq)]
 pub struct JsOwnership {
     /// The plugin's folder or file.
@@ -519,6 +519,15 @@ pub struct JsOwnership {
     /// left (apvm never runs them): safe only while no process of another
     /// account can write the plugins directory, its parents or the plugin.
     pub commands: Vec<String>,
+    /// Whether the site's policy and the request allowed repairs (`false`:
+    /// check only, no `fix` or the policy is `check`).
+    pub repair_allowed: bool,
+    /// The site asked for the deprecated `mirror-root` policy, which acts
+    /// as `mirror`.
+    pub mirror_root: bool,
+    /// The precaution `commands` need (`apvm never runs this as root; …`);
+    /// `null` without commands.
+    pub precaution: Option<String>,
 }
 
 impl From<&OwnershipReport> for JsOwnership {
@@ -552,6 +561,10 @@ impl From<&OwnershipReport> for JsOwnership {
                 })
                 .collect(),
             commands: report.commands.clone(),
+            repair_allowed: report.repair_allowed,
+            mirror_root: report.mirror_root,
+            precaution: (!report.commands.is_empty())
+                .then(|| words::ownership_precaution(report.commands.len())),
         }
     }
 }
