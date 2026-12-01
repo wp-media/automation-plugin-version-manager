@@ -994,7 +994,10 @@ fn wp_list_never_blocks_on_or_guesses_from_an_irregular_or_unreadable_marker() {
     let Some(lab) = Lab::new() else { return };
     // `fifo`: a FIFO at the marker path, which a plain grep would wait on
     // until the site's timeout (audit F1); `locked`: a license no one may
-    // read (audit F3).
+    // read (audit F3). Non-blocking is proven by the FIFO's warning, not by
+    // a wall clock: "not a regular file" comes only from the check's guard,
+    // before grep opens the path; a check that blocked would instead end in
+    // the site's command timeout (60 s), with another outcome than this one.
     let license = |root: &str| {
         lab.path(&format!(
             "{root}/wp-content/plugins/backwpup-pro/inc/Pro/License/License.php"
@@ -1013,14 +1016,13 @@ fn wp_list_never_blocks_on_or_guesses_from_an_irregular_or_unreadable_marker() {
     set_mode(&license("locked"), 0o000);
     // root reads it all the same: that part is then not checked.
     let locked = fs::read(license("locked")).is_err();
-    let sites = [quick_site(&lab, "fifo"), quick_site(&lab, "locked")].join(", ");
+    let sites = [
+        lab.site_json("fifo", "fifo"),
+        lab.site_json("locked", "locked"),
+    ]
+    .join(", ");
     lab.write_inventory("", &sites);
-    let started = std::time::Instant::now();
     let out = lab.run(&["wp", "list", "-s", "fifo,locked", "backwpup-pro", "--json"]);
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(10),
-        "the FIFO blocked the check"
-    );
     assert_exit(&out, 0);
     let doc = json(&out);
     let site = |index: usize| &doc["sites"][index];
@@ -1044,15 +1046,6 @@ fn wp_list_never_blocks_on_or_guesses_from_an_irregular_or_unreadable_marker() {
         );
     }
     set_mode(&license("locked"), 0o600);
-}
-
-/// A site record `id` at the lab's root `id`, with a 10 s command
-/// timeout (a check that blocks fails fast).
-fn quick_site(lab: &Lab, id: &str) -> String {
-    lab.site_json(id, id).replace(
-        "\"command_timeout_secs\": 60",
-        "\"command_timeout_secs\": 10",
-    )
 }
 
 #[test]
