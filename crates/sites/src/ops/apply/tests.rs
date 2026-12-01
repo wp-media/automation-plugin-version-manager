@@ -8,12 +8,14 @@ use std::time::Duration;
 
 use super::*;
 use crate::hints::{FamilyTraits, PluginHint, PluginHints, ProjectHints, VariantHint};
+use crate::inventory::OwnershipPolicy;
 use crate::ops::model::{
     Activation, OperationRequest, PlanFacts, PlanOptions, PluginSelection, SiteInput,
 };
+use crate::ops::ownership::Rung;
 use crate::ops::plan::{BatchPlan, Bound, plan};
 use crate::progress::ClosureReporter;
-use crate::remote::fake::{FakeTransport, Reply};
+use crate::remote::fake::{FakeStep, FakeTransport, Reply};
 use crate::remote::{BoxFuture, Delivery, Execution, Exit, Request, Transport};
 use crate::wp::parse::{Notices, OutputDefect};
 use crate::wp::probe::tests::{Host, happy, happy_with_user, site};
@@ -198,7 +200,7 @@ pub(crate) struct FakeState {
     /// Every WP-CLI script after the probes, in order.
     pub(crate) scripts: Vec<String>,
     /// Every command, as `verb slug` (`list`, `boot`, `regular`,
-    /// `requires slug`).
+    /// `requires slug`, `own check`, `own chgrp`, `own chmod`).
     pub(crate) ops: Vec<String>,
     /// The site lock (plan §6.13).
     pub(crate) lock: FakeLock,
@@ -207,6 +209,9 @@ pub(crate) struct FakeState {
     /// `plugin list` hides a regular plugin behind a must-use one of the
     /// same name, as WP-CLI does (only `REGULAR_PLUGINS` shows it).
     pub(crate) shadowing: bool,
+    /// Replies to the ownership scripts, in order; when empty, a check is
+    /// clean and a repair exits 0.
+    pub(crate) own: VecDeque<Reply>,
 }
 
 /// A [`FakeSite`]'s site lock: who holds it, and its faults.
@@ -306,6 +311,14 @@ impl FakeSite {
             return state.lock.answer(script);
         }
         state.scripts.push(script.to_string());
+        if let Some(kind) = own_kind(script) {
+            state.ops.push(format!("own {kind}"));
+            if let Some(reply) = state.own.pop_front() {
+                return reply;
+            }
+            let count = script.matches(r#"%s\n' "$?""#).count();
+            return Reply::Steps(vec![FakeStep::ok(""); count]);
+        }
         if script.contains("'plugin' 'list'") || script.contains("'eval'") {
             let regular = script.contains("'eval'");
             state
@@ -435,6 +448,22 @@ impl FakeLock {
         self.ops.push("read".into());
         step(67, "")
     }
+}
+
+/// Which ownership script `script` is, if it is one.
+///
+/// # Arguments
+///
+/// * `script` - The script text
+pub(crate) fn own_kind(script: &str) -> Option<&'static str> {
+    [
+        ("case $k in", "check"),
+        (" chgrp -R -h ", "chgrp"),
+        ("-exec chmod ", "chmod"),
+    ]
+    .into_iter()
+    .find(|(needle, _)| script.contains(needle))
+    .map(|(_, kind)| kind)
 }
 
 /// The quoted word right after `prefix` in `script`.
@@ -1186,12 +1215,15 @@ async fn nothing_is_uninstalled_before_every_deactivation_is_verified() {
     assert_eq!(fake.status("backwpup"), "absent");
     assert_eq!(fake.status("akismet"), "absent");
     assert!(report.files_changed);
-    // The ownership step is not run by this build: said, never hidden.
-    assert!(
-        item(&report, "akismet")
-            .warnings
-            .contains(&ItemWarning::OwnershipNotChecked)
-    );
+    // P6.3: each removal's owner/group check runs right before it.
+    let checked = ops
+        .iter()
+        .enumerate()
+        .filter(|(_, op)| op.starts_with("uninstall"))
+        .all(|(index, _)| index > 0 && ops[index - 1] == "own check");
+    assert!(checked, "{ops:?}");
+    assert!(item(&report, "akismet").warnings.is_empty());
+    assert!(item(&report, "akismet").ownership.is_some());
 
     // A deactivation that does not take: its uninstall never runs.
     let (report, fake, _) = apply_with(uninstall(&["akismet"]), &[("akismet", "active")], |s| {
@@ -1743,29 +1775,532 @@ async fn without_a_wordpress_user_lifecycle_items_are_blocked_and_nothing_runs()
     assert_eq!(fake.ops(), ["list"]);
 }
 
+/// `apvm wp ownership` of `names` (`fix`: `--fix`).
+///
+/// # Arguments
+///
+/// * `names` - The plugins
+/// * `fix` - Repair
+fn ownership(names: &[&str], fix: bool) -> OperationRequest {
+    OperationRequest::Ownership {
+        plugins: named(names),
+        fix,
+    }
+}
+
+/// A check's reply: owner, group, dirs, files, open listings as `LIST`
+/// prints them (`""`: nothing found).
+///
+/// # Arguments
+///
+/// * `listings` - Each listing's stdout, in kind order
+fn check(listings: &[&str]) -> Reply {
+    Reply::Steps(listings.iter().map(|out| FakeStep::ok(*out)).collect())
+}
+
+/// Apply `request` on a site with `rows` whose `ownership` is `policy`,
+/// the ownership scripts answered with `own`.
+///
+/// # Arguments
+///
+/// * `request` - What to do
+/// * `rows` - The plugins
+/// * `policy` - The site's `ownership`
+/// * `own` - Replies to the ownership scripts, in order
+async fn own_with(
+    request: OperationRequest,
+    rows: &[(&str, &str)],
+    policy: OwnershipPolicy,
+    own: Vec<Reply>,
+) -> (SiteReport, FakeSite, Events) {
+    let probe = probed(None).await;
+    let plan = planned(request, rows, &probe);
+    let fake = FakeSite::new(rows, Vec::new());
+    fake.with(|s| s.own = own.into());
+    let events = Events::default();
+    let session = Session::new(&fake, probe, Duration::from_secs(60));
+    let reporter = ClosureReporter::new(|event: &SiteEvent| {
+        events.0.lock().unwrap().push(event.clone());
+    });
+    let report = Executor::new(
+        &session,
+        &plan.sites()[0],
+        plan.sources(),
+        &reporter,
+        Retries::NONE,
+    )
+    .with_ownership(policy)
+    .run()
+    .await;
+    (report, fake, events)
+}
+
 #[tokio::test]
-async fn a_lone_ownership_check_is_blocked_never_reported_done() {
-    // The pure planner plans it (`SiteManager::plan` would block it): the
-    // executor still runs nothing and never says it checked.
-    let check = OperationRequest::Ownership {
-        plugins: named(&["akismet"]),
-        fix: true,
-    };
+async fn a_clean_tree_is_done_without_repairs_and_open_entries_are_warned() {
     let rows = [("akismet", "active")];
-    let (report, fake, _) = apply_with(check, &rows, |_| {}).await;
+    let replies = vec![check(&["", "", "", "", "/p/akismet/x\n1\n"])];
+    let (report, fake, events) = own_with(
+        ownership(&["akismet"], true),
+        &rows,
+        OwnershipPolicy::Mirror,
+        replies,
+    )
+    .await;
+    let akismet = item(&report, "akismet");
+    assert_eq!((akismet.outcome, akismet.code), (Outcome::Done, None));
+    assert!(akismet.steps_done.is_empty(), "nothing changed");
+    assert_eq!(
+        akismet.warnings,
+        [ItemWarning::OpenToOthers {
+            count: 1,
+            entries: vec!["/p/akismet/x".into()]
+        }]
+    );
+    assert_eq!(fake.ops(), ["list", "own check"]);
+    // The check runs as the identity, on the plugin's folder, numeric ids.
+    let script = fake.scripts().pop().unwrap();
+    assert!(
+        script.contains(
+            "sudo -n -u 'www-data' -g 'www-data' -- env -u BASH_ENV -u ENV -u CDPATH sh -c"
+        ),
+        "{script}"
+    );
+    assert!(script.contains("sh owner '/var/www/single/wp-content/plugins/akismet' 33 33 '0000'"));
+    assert!(script.contains("sh dirs '/var/www/single/wp-content/plugins/akismet' 33 33 '0050'"));
+    assert!(
+        events
+            .commands()
+            .contains(&"find (ownership check of 'akismet')".to_string())
+    );
+    assert!(report.ok());
+}
+
+#[tokio::test]
+async fn the_ladder_repairs_group_then_modes_and_re_checks_after_each() {
+    let rows = [("akismet", "inactive")];
+    let replies = vec![
+        check(&["", "/p/a\n1\n", "", "/p/f\n1\n", ""]),
+        Reply::Steps(vec![FakeStep::ok("")]),
+        check(&["", "", "", "/p/f\n1\n", ""]),
+        Reply::Steps(vec![FakeStep::ok("")]),
+        check(&["", "", "", "", ""]),
+    ];
+    let (report, fake, _) = own_with(
+        ownership(&["akismet"], true),
+        &rows,
+        OwnershipPolicy::Mirror,
+        replies,
+    )
+    .await;
     let akismet = item(&report, "akismet");
     assert_eq!(
         (akismet.outcome, akismet.code),
-        (Outcome::Blocked, Some(Code::InvalidInput))
+        (Outcome::Done, None),
+        "{akismet:?}"
+    );
+    assert_eq!(
+        fake.ops(),
+        [
+            "list",
+            "own check",
+            "own chgrp",
+            "own check",
+            "own chmod",
+            "own check"
+        ]
+    );
+    let scripts = fake.scripts();
+    let path = "'/var/www/single/wp-content/plugins/akismet'";
+    assert!(scripts[2].contains(&format!(
+        "sudo -n -u 'www-data' -g 'www-data' -- chgrp -R -h -- +33 {path}"
+    )));
+    // Only the kind that misses bits.
+    assert!(!scripts[4].contains("-type d"));
+    assert!(scripts[4].contains(&format!("find {path} -type f -exec chmod g+r {{}} +")));
+    let owned = akismet.ownership.as_ref().unwrap();
+    assert_eq!(
+        owned.repairs.iter().map(|r| r.rung).collect::<Vec<_>>(),
+        [Rung::Group, Rung::Modes]
+    );
+    assert_eq!(akismet.steps_done.len(), 1, "one step, its repairs");
+    assert!(akismet.steps_done[0].command.contains("chgrp -R -h -- +33"));
+    assert!(!report.files_changed, "ownership is not plugin code");
+}
+
+#[tokio::test]
+async fn a_foreign_owner_is_unfixable_with_reviewed_admin_commands() {
+    let rows = [("akismet", "inactive")];
+    let foreign = "/p/akismet\n/p/akismet/a.php\n2\n";
+    let replies = vec![check(&[foreign, "", "", "", ""])];
+    let (report, fake, _) = own_with(
+        ownership(&["akismet"], true),
+        &rows,
+        OwnershipPolicy::Mirror,
+        replies,
+    )
+    .await;
+    let akismet = item(&report, "akismet");
+    assert_eq!(
+        (akismet.outcome, akismet.code),
+        (Outcome::Failed, Some(Code::OwnershipUnfixable))
+    );
+    assert_eq!(fake.ops(), ["list", "own check"], "no repair, no root");
+    let message = akismet.message.as_deref().unwrap();
+    assert!(
+        message.contains("2 entries not owned by uid 33: /p/akismet, /p/akismet/a.php"),
+        "{message}"
+    );
+    let path = "'/var/www/single/wp-content/plugins/akismet'";
+    assert_eq!(
+        akismet.ownership.as_ref().unwrap().commands,
+        [format!(
+            "l=$(find {path} ! -type d -links +1 -print) && test -z \"$l\" && \
+             chown -R -P -h -- +33:+33 {path}"
+        )]
+    );
+    assert!(
+        message.contains("apvm never runs this as root"),
+        "{message}"
+    );
+    assert!(
+        message.contains(crate::ops::ownership::PRECAUTION),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn no_policy_ever_sends_a_root_command_or_a_chown() {
+    let rows = [("akismet", "active")];
+    // Every mismatch at once: foreign owner, group, bits; then the same
+    // before a removal (deactivation, check, uninstall).
+    let all = || {
+        let mismatch = || check(&["/p/a\n1\n", "/p/b\n1\n", "/p/c\n1\n", "/p/d\n1\n", ""]);
+        vec![mismatch(), mismatch(), mismatch()]
+    };
+    for policy in OwnershipPolicy::ALL {
+        for fix in [true, false] {
+            let (report, fake, _) =
+                own_with(ownership(&["akismet"], fix), &rows, policy, all()).await;
+            let scripts = fake.scripts();
+            for script in &scripts {
+                assert!(!script.contains("-u root"), "{policy} {fix}: {script}");
+                assert!(!script.contains("chown"), "{policy} {fix}: {script}");
+            }
+            if policy != OwnershipPolicy::Off {
+                assert_eq!(
+                    result(&report, "akismet").1,
+                    Some(Code::OwnershipUnfixable),
+                    "{policy} {fix}"
+                );
+                let owned = item(&report, "akismet").ownership.clone().unwrap();
+                assert!(owned.repairs.is_empty(), "the identity owns nothing here");
+            }
+        }
+        let (_, fake, _) = own_with(uninstall(&["akismet"]), &rows, policy, all()).await;
+        for script in fake.scripts() {
+            assert!(
+                !script.contains("-u root") && !script.contains("chown"),
+                "{script}"
+            );
+        }
+    }
+    // `mirror-root` acts as `mirror`, and says so.
+    let (report, ..) = own_with(
+        ownership(&["akismet"], true),
+        &rows,
+        OwnershipPolicy::MirrorRoot,
+        all(),
+    )
+    .await;
+    let message = item(&report, "akismet").message.clone().unwrap();
+    assert!(
+        message.contains("'mirror-root' is deprecated and acts as 'mirror'"),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn before_a_removal_a_foreign_tree_blocks_the_removal() {
+    let rows = [("akismet", "inactive")];
+    let replies = vec![check(&["/p/akismet\n1\n", ""])];
+    let (report, fake, _) = own_with(
+        uninstall(&["akismet"]),
+        &rows,
+        OwnershipPolicy::Mirror,
+        replies,
+    )
+    .await;
+    // Nothing of the item ran or changed: blocked, not failed.
+    assert_eq!(
+        result(&report, "akismet"),
+        (Outcome::Blocked, Some(Code::OwnershipUnfixable))
+    );
+    assert!(item(&report, "akismet").failure.is_none());
+    assert_eq!(fake.ops(), ["list", "own check"], "never uninstalled");
+    assert_eq!(fake.status("akismet"), "inactive");
+    // Owner and group only before a removal.
+    let script = &fake.scripts()[1];
+    for (kind, listed) in [
+        ("owner", 1),
+        ("group", 1),
+        ("dirs", 0),
+        ("files", 0),
+        ("open", 0),
+    ] {
+        assert_eq!(
+            script.matches(&format!("' sh {kind} '")).count(),
+            listed,
+            "{kind}"
+        );
+    }
+    // After a deactivation of the same item ran: failed.
+    let rows = [("akismet", "active")];
+    let replies = vec![check(&["/p/akismet\n1\n", ""])];
+    let (report, fake, _) = own_with(
+        uninstall(&["akismet"]),
+        &rows,
+        OwnershipPolicy::Mirror,
+        replies,
+    )
+    .await;
+    assert_eq!(
+        result(&report, "akismet"),
+        (Outcome::Failed, Some(Code::OwnershipUnfixable))
+    );
+    assert_eq!(fake.status("akismet"), "inactive");
+    assert!(!fake.ops().iter().any(|op| op.starts_with("uninstall")));
+}
+
+#[tokio::test]
+async fn a_find_without_uid_skips_the_check_before_a_removal_only() {
+    let rows = [("akismet", "inactive")];
+    let busybox = || {
+        vec![Reply::Steps(vec![
+            FakeStep::status(65, "", ""),
+            FakeStep::status(65, "", ""),
+        ])]
+    };
+    let (report, fake, _) = own_with(
+        uninstall(&["akismet"]),
+        &rows,
+        OwnershipPolicy::Mirror,
+        busybox(),
+    )
+    .await;
+    let akismet = item(&report, "akismet");
+    assert_eq!((akismet.outcome, akismet.code), (Outcome::Done, None));
+    assert_eq!(akismet.warnings, [ItemWarning::OwnershipUnsupported]);
+    assert_eq!(
+        fake.ops(),
+        ["list", "own check", "uninstall akismet", "list"]
+    );
+    assert_eq!(fake.status("akismet"), "absent");
+    // A full check fails closed, with the reason.
+    let full = vec![Reply::Steps(vec![
+        FakeStep::status(65, "", ""),
+        FakeStep::status(65, "", ""),
+        FakeStep::ok(""),
+        FakeStep::ok(""),
+        FakeStep::ok(""),
+    ])];
+    let (report, ..) = own_with(
+        ownership(&["akismet"], true),
+        &rows,
+        OwnershipPolicy::Mirror,
+        full,
+    )
+    .await;
+    assert_eq!(
+        result(&report, "akismet"),
+        (Outcome::Failed, Some(Code::OwnershipUnfixable))
+    );
+    let message = item(&report, "akismet").message.clone().unwrap();
+    assert!(message.contains("has no -uid/-gid"), "{message}");
+    assert!(message.contains("install GNU findutils"), "{message}");
+    let owned = item(&report, "akismet").ownership.clone().unwrap();
+    assert!(owned.commands.is_empty(), "nothing is known to fix");
+    // Before a removal, a group listing that did find entries is a
+    // mismatch the server could tell: not skipped.
+    let group = vec![Reply::Steps(vec![
+        FakeStep::status(65, "", ""),
+        FakeStep::ok("/p/akismet/x\n1\n"),
+    ])];
+    let (report, fake, _) = own_with(
+        uninstall(&["akismet"]),
+        &rows,
+        OwnershipPolicy::Mirror,
+        group,
+    )
+    .await;
+    assert_eq!(
+        result(&report, "akismet"),
+        (Outcome::Blocked, Some(Code::OwnershipUnfixable))
+    );
+    assert_eq!(fake.status("akismet"), "inactive");
+    // A `find` that failed outright (exit 70) is never skipped.
+    let broken = vec![Reply::Steps(vec![
+        FakeStep::status(70, "", ""),
+        FakeStep::status(70, "", ""),
+    ])];
+    let (report, fake, _) = own_with(
+        uninstall(&["akismet"]),
+        &rows,
+        OwnershipPolicy::Mirror,
+        broken,
+    )
+    .await;
+    assert_eq!(result(&report, "akismet").1, Some(Code::OwnershipUnfixable));
+    assert_eq!(fake.status("akismet"), "inactive");
+}
+
+#[tokio::test]
+async fn policies_check_off_and_check_only_requests() {
+    let rows = [("akismet", "inactive")];
+    let group = || vec![check(&["", "/p/a\n1\n", "", "", ""])];
+    // `check`: reported, never repaired.
+    let (report, fake, _) = own_with(
+        ownership(&["akismet"], true),
+        &rows,
+        OwnershipPolicy::Check,
+        group(),
+    )
+    .await;
+    assert_eq!(
+        result(&report, "akismet"),
+        (Outcome::Failed, Some(Code::OwnershipUnfixable))
+    );
+    assert_eq!(fake.ops(), ["list", "own check"]);
+    // No `--fix`: the same on a `mirror-root` site.
+    let (report, fake, _) = own_with(
+        ownership(&["akismet"], false),
+        &rows,
+        OwnershipPolicy::MirrorRoot,
+        group(),
+    )
+    .await;
+    assert_eq!(result(&report, "akismet").1, Some(Code::OwnershipUnfixable));
+    assert_eq!(fake.ops(), ["list", "own check"]);
+    let message = item(&report, "akismet").message.clone().unwrap();
+    assert!(message.contains("not repaired"), "{message}");
+    // `off`: nothing at all, and the request says so; a removal is silent.
+    let (report, fake, _) = own_with(
+        ownership(&["akismet"], true),
+        &rows,
+        OwnershipPolicy::Off,
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(result(&report, "akismet"), (Outcome::Done, None));
+    assert_eq!(
+        item(&report, "akismet").warnings,
+        [ItemWarning::OwnershipNotChecked]
+    );
+    assert_eq!(fake.ops(), ["list"]);
+    let (report, fake, _) = own_with(
+        uninstall(&["akismet"]),
+        &rows,
+        OwnershipPolicy::Off,
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(result(&report, "akismet"), (Outcome::Done, None));
+    assert!(item(&report, "akismet").warnings.is_empty());
+    assert_eq!(fake.ops(), ["list", "uninstall akismet", "list"]);
+}
+
+#[tokio::test]
+async fn a_check_that_cannot_be_read_stops_the_item_and_a_lost_repair_is_in_flight() {
+    let rows = [("akismet", "inactive"), ("backwpup", "inactive")];
+    // The check's connection is lost: the item stops with that code,
+    // `blocked` since nothing of it ran; the next item runs.
+    let replies = vec![Reply::status(255, "", LOST)];
+    let (report, fake, _) = own_with(
+        ownership(&["akismet", "backwpup"], true),
+        &rows,
+        OwnershipPolicy::Mirror,
+        replies,
+    )
+    .await;
+    assert_eq!(
+        result(&report, "akismet"),
+        (Outcome::Blocked, Some(Code::SshConnectionLost))
+    );
+    assert_eq!(result(&report, "backwpup"), (Outcome::Done, None));
+    assert_eq!(fake.ops(), ["list", "own check", "own check"]);
+    // Output that cannot be split is never read as clean.
+    let replies = vec![Reply::ok("garbage")];
+    let (report, ..) = own_with(
+        ownership(&["akismet"], true),
+        &rows[..1],
+        OwnershipPolicy::Mirror,
+        replies,
+    )
+    .await;
+    assert_eq!(
+        result(&report, "akismet"),
+        (Outcome::Blocked, Some(Code::ProbeFailed))
+    );
+    // A repair whose connection is lost may still run: unknown, and the
+    // site's later steps stop.
+    let replies = vec![
+        check(&["", "/p/a\n1\n", "", "", ""]),
+        Reply::status(255, "", LOST),
+    ];
+    let (report, fake, _) = own_with(
+        ownership(&["akismet", "backwpup"], true),
+        &rows,
+        OwnershipPolicy::Mirror,
+        replies,
+    )
+    .await;
+    assert_eq!(
+        result(&report, "akismet"),
+        (Outcome::Unknown, Some(Code::OutcomeUnknown))
+    );
+    assert_eq!(
+        result(&report, "backwpup"),
+        (Outcome::Blocked, Some(Code::OutcomeUnknown))
+    );
+    assert_eq!(fake.ops(), ["list", "own check", "own chgrp"]);
+}
+
+#[tokio::test]
+async fn a_re_check_that_cannot_be_read_after_a_repair_is_unknown_not_in_flight() {
+    let rows = [("akismet", "inactive"), ("backwpup", "inactive")];
+    let replies = vec![
+        check(&["", "/p/a\n1\n", "", "", ""]),
+        Reply::Steps(vec![FakeStep::ok("")]),
+        Reply::status(255, "", LOST),
+    ];
+    let (report, fake, _) = own_with(
+        ownership(&["akismet", "backwpup"], true),
+        &rows,
+        OwnershipPolicy::Mirror,
+        replies,
+    )
+    .await;
+    let akismet = item(&report, "akismet");
+    assert_eq!(
+        (akismet.outcome, akismet.code),
+        (Outcome::Unknown, Some(Code::OutcomeUnknown))
     );
     let message = akismet.message.as_deref().unwrap();
     assert!(
-        message.contains("ownership checks are not available"),
+        message.contains("was repaired, but the check after 'sudo -n -u 'www-data'"),
         "{message}"
     );
-    assert!(akismet.warnings.is_empty());
-    assert!(fake.ops().is_empty(), "nothing ran");
-    assert!(!report.ok(), "not a success");
+    let failure = akismet.failure.as_ref().unwrap();
+    assert!(
+        failure.command.contains("chgrp -R -h -- +33"),
+        "{failure:?}"
+    );
+    assert_eq!(failure.exit_code, Some(0));
+    // The repair ended: the site's next item still runs.
+    assert_eq!(result(&report, "backwpup"), (Outcome::Done, None));
+    assert_eq!(
+        fake.ops(),
+        ["list", "own check", "own chgrp", "own check", "own check"]
+    );
 }
 
 #[tokio::test]
@@ -1909,17 +2444,20 @@ async fn apply_locked(
 #[tokio::test]
 async fn the_lock_is_kept_before_each_command_and_its_loss_stops_the_site() {
     // Kept: a beat when each step starts, again right before its check or
-    // command, and before each command's verifying re-read; nothing
-    // reports a lost lock.
+    // command, before each command's verifying re-read and before each
+    // ownership command; nothing reports a lost lock.
     let rows = [("akismet", "active"), ("backwpup", "active")];
     let lock = MemoryLock::new(None);
     let (executed, fake, steps) =
         apply_locked(uninstall(&["akismet", "backwpup"]), &rows, &lock).await;
     assert!(executed.report.ok(), "{:?}", executed.report);
     assert_eq!(executed.lock_lost, None);
-    let lifecycle = fake.ops().iter().filter(|op| *op != "list").count();
-    assert_eq!(lifecycle, 4, "{:?}", fake.ops());
-    assert_eq!(lock.beats(), 2 * steps + lifecycle);
+    let ops = fake.ops();
+    let own = ops.iter().filter(|op| op.starts_with("own ")).count();
+    let lifecycle = ops.len() - own - ops.iter().filter(|op| *op == "list").count();
+    assert_eq!((lifecycle, own), (4, 2), "{ops:?}");
+    // Ownership checks keep the lock before each of their commands too.
+    assert_eq!(lock.beats(), 2 * steps + lifecycle + own);
     // Lost between the pre-read and the first command: nothing is sent.
     let lock = MemoryLock::new(Some(2));
     let (executed, fake, _) = apply_locked(uninstall(&["akismet", "backwpup"]), &rows, &lock).await;
@@ -2061,4 +2599,93 @@ async fn the_lock_is_kept_between_the_list_and_the_regular_read() {
         .count();
     assert_eq!((pairs, reread), (2, 1), "{:?}", fake.ops());
     assert_eq!(lock.beats(), 2 * steps + reread + pairs, "{:?}", fake.ops());
+}
+
+/// An ownership `request` on a site with `rows` (`mirror` policy), the
+/// ownership scripts answered with `own`, keeping `lock`.
+///
+/// # Arguments
+///
+/// * `request` - What to do
+/// * `rows` - The plugins
+/// * `own` - Replies to the ownership scripts, in order
+/// * `lock` - The site lock
+async fn own_locked(
+    request: OperationRequest,
+    rows: &[(&str, &str)],
+    own: Vec<Reply>,
+    lock: &MemoryLock,
+) -> (Executed, FakeSite) {
+    let probe = probed(None).await;
+    let plan = planned(request, rows, &probe);
+    let fake = FakeSite::new(rows, Vec::new());
+    fake.with(|s| s.own = own.into());
+    let session = Session::new(&fake, probe, Duration::from_secs(60));
+    let executed = Executor::new(
+        &session,
+        &plan.sites()[0],
+        plan.sources(),
+        &crate::progress::NullReporter,
+        Retries::NONE,
+    )
+    .with_ownership(OwnershipPolicy::Mirror)
+    .with_heartbeat(lock)
+    .execute()
+    .await;
+    (executed, fake)
+}
+
+#[tokio::test]
+async fn ownership_checks_and_repairs_keep_the_lock_before_each_command() {
+    let rows = [("akismet", "inactive"), ("backwpup", "inactive")];
+    let ladder = || {
+        vec![
+            check(&["", "/p/a\n1\n", "", "", ""]),
+            Reply::Steps(vec![FakeStep::ok("")]),
+            check(&["", "", "", "", ""]),
+        ]
+    };
+    let request = || ownership(&["akismet", "backwpup"], true);
+    // Beats: the step's start (1), before its command (2), before the
+    // check (3), before the chgrp (4), before the re-check (5).
+    // Lost before the repair: the check ran, nothing was changed.
+    let lock = MemoryLock::new(Some(4));
+    let (executed, fake) = own_locked(request(), &rows, ladder(), &lock).await;
+    assert_eq!(fake.ops(), ["list", "own check"]);
+    assert_eq!(lock.beats(), 4, "no beat after the loss");
+    assert_eq!(
+        result(&executed.report, "akismet"),
+        (Outcome::Blocked, Some(Code::SiteLocked))
+    );
+    assert_eq!(
+        result(&executed.report, "backwpup"),
+        (Outcome::Blocked, Some(Code::SiteLocked))
+    );
+    assert_eq!(executed.in_flight, None);
+    // Lost before the re-check: the repair changed the item, so failed.
+    let lock = MemoryLock::new(Some(5));
+    let (executed, fake) = own_locked(request(), &rows, ladder(), &lock).await;
+    assert_eq!(fake.ops(), ["list", "own check", "own chgrp"]);
+    let akismet = item(&executed.report, "akismet");
+    assert_eq!(
+        (akismet.outcome, akismet.code),
+        (Outcome::Failed, Some(Code::SiteLocked))
+    );
+    assert_eq!(akismet.ownership.as_ref().unwrap().repairs.len(), 1);
+    assert!(executed.lock_lost.is_some());
+    // A lost repair is in flight: nothing more is sent, no keep either.
+    let lock = MemoryLock::new(None);
+    let replies = vec![
+        check(&["", "/p/a\n1\n", "", "", ""]),
+        Reply::status(255, "", LOST),
+    ];
+    let (executed, fake) = own_locked(request(), &rows, replies, &lock).await;
+    assert_eq!(fake.ops(), ["list", "own check", "own chgrp"]);
+    assert_eq!(lock.beats(), 4);
+    assert!(executed.in_flight.is_some(), "{executed:?}");
+    assert_eq!(executed.lock_lost, None);
+    assert_eq!(
+        result(&executed.report, "backwpup"),
+        (Outcome::Blocked, Some(Code::OutcomeUnknown))
+    );
 }
