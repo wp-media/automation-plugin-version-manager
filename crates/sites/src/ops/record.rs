@@ -1,12 +1,14 @@
-//! What a result needs of the plan it applied ([`PlanRecord`]): the
-//! report names steps by plan index and drops the plan's warnings and
-//! notes, so the renderers look them up here.
+//! What a result needs of the plan it applied ([`PlanRecord`]): a
+//! [`Report`](super::report::Report) names steps by plan index and drops
+//! the plan's warnings and notes, so the front ends' renderers look them up
+//! here. Take the record before [`SiteManager::apply`](crate::SiteManager::apply)
+//! consumes the plan.
 
 use std::collections::HashMap;
 
-use apvm_sites::ops::model::{Action, PlanItem, PlanNote, PlanWarning, SitePlan};
-use apvm_sites::ops::plan::{BatchPlan, PlannedSource};
-use apvm_sites::wp::Slug;
+use super::model::{Action, PlanItem, PlanNote, PlanWarning, SitePlan};
+use super::plan::{BatchPlan, PlannedSource};
+use crate::wp::Slug;
 
 /// The applied plan's batch warnings, package sources and each site's
 /// plan, by site id.
@@ -99,42 +101,4 @@ impl PlanRecord {
 }
 
 #[cfg(test)]
-mod tests {
-    use apvm_sites::ops::model::{Cause, OperationRequest, PlanWarning, PluginSelection};
-
-    use super::*;
-    use crate::commands::wp::lifecycle::fixtures::*;
-
-    #[test]
-    fn it_finds_steps_warnings_and_notes_of_the_applied_plan() {
-        let plan = plan_of(
-            activate(&["backwpup-pro"]),
-            &[site_with_pro("shop", &backwpup("inactive"), "pro-de")],
-        );
-        let record = PlanRecord::of(&plan);
-        assert!(matches!(
-            record.action("shop", 0),
-            Some(Action::Deactivate {
-                cause: Cause::Switch,
-                ..
-            })
-        ));
-        assert_eq!(record.action("shop", 99), None, "no such step");
-        assert_eq!(record.action("blog", 0), None, "no such site");
-        assert_eq!(record.notes("shop", &slug("backwpup-pro")).len(), 1);
-        assert!(record.notes("shop", &slug("akismet")).is_empty());
-        assert!(record.notes("blog", &slug("backwpup-pro")).is_empty());
-        assert!(record.site_warnings("blog").is_empty());
-        assert!(record.warnings().is_empty());
-        // Site warnings come from the site's plan.
-        let none = plan_of(
-            OperationRequest::Deactivate {
-                plugins: PluginSelection::Project("backwpup".into()),
-                no_load: false,
-            },
-            &[site("bare", &[("akismet/akismet.php", "active", "5.3")])],
-        );
-        let record = PlanRecord::of(&none);
-        assert_eq!(record.site_warnings("bare"), [PlanWarning::NothingSelected]);
-    }
-}
+mod tests;

@@ -39,8 +39,8 @@ use std::path::{Path, PathBuf};
 
 use apvm_core::projects::ProjectRegistry;
 use apvm_sites::ops::model::{Activation, IfInstalled, OperationRequest, PackageSource};
-use apvm_sites::ops::staging;
-use apvm_sites::{PackageWarning, PluginHints, PluginPackage, VariantDetection, printable};
+use apvm_sites::ops::{staging, words};
+use apvm_sites::{PluginHints, PluginPackage, VariantDetection, printable};
 use clap::{Args, ValueEnum};
 
 use self::build::{ApvmPackager, BuildContext, BuildEngine};
@@ -534,7 +534,7 @@ pub fn log_quoted(text: &str) -> String {
 /// A package warning, as shown (escaped).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ShownWarning {
-    /// Its stable kind ([`warning_kind`]).
+    /// Its stable kind ([`words::package_warning_kind`]).
     kind: &'static str,
     /// The zip's path, as given.
     file: String,
@@ -553,27 +553,12 @@ fn package_warnings(packages: &[PluginPackage]) -> Vec<ShownWarning> {
         .flat_map(|package| {
             let file = file_text(package);
             package.warnings().iter().map(move |warning| ShownWarning {
-                kind: warning_kind(warning),
+                kind: words::package_warning_kind(warning),
                 file: file.clone(),
                 message: printable(&warning.to_string()),
             })
         })
         .collect()
-}
-
-/// A package warning's `--json` kind.
-///
-/// # Arguments
-///
-/// * `warning` - The warning
-fn warning_kind(warning: &PackageWarning) -> &'static str {
-    match warning {
-        PackageWarning::Symlinks { .. } => "package_symlinks",
-        PackageWarning::SeveralPluginFiles { .. } => "package_several_plugin_files",
-        PackageWarning::AmbiguousVariant { .. } => "package_ambiguous_variant",
-        // A warning this build does not know (the library grows them).
-        _ => "package_warning",
-    }
 }
 
 #[cfg(test)]

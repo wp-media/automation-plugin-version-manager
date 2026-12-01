@@ -18,7 +18,7 @@
 //! `open`: `null` for an owner/group check), the bits in octal (`"2070"`),
 //! `precaution` `null` without commands.
 
-use apvm_sites::ops::ownership::{Listing, OwnershipReport, PRECAUTION, Repair};
+use apvm_sites::ops::ownership::{Listing, OwnershipReport, Repair};
 use apvm_sites::ops::report::ItemWarning;
 use apvm_sites::printable;
 use serde::Serialize;
@@ -32,19 +32,9 @@ const CHECK_ONLY: &str = "check only (no --fix, or the site's ownership policy i
 const BUSYBOX: &str = "this server's find has no -uid/-gid (busybox?): install GNU findutils \
     and coreutils so apvm can check ownership";
 
-/// The precaution line under an administrator's commands.
-///
-/// # Arguments
-///
-/// * `commands` - How many commands there are
-pub fn precaution(commands: usize) -> String {
-    let (this, them) = if commands == 1 {
-        ("this", "it")
-    } else {
-        ("these", "them")
-    };
-    format!("apvm never runs {this} as root; review {them}, then run {them} as root {PRECAUTION}")
-}
+/// The precaution line under an administrator's commands (the library's
+/// words, shared with the Node reports).
+pub use apvm_sites::ops::words::ownership_precaution as precaution;
 
 /// `N entries are writable by others (o+w): …` when the check found any
 /// (escaped); `None` otherwise. Reported, never a mismatch (plan §6.8).

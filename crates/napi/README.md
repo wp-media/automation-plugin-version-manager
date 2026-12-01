@@ -311,7 +311,7 @@ try {
 
 ### Site Manager
 
-`SiteManager` works on the inventory's WordPress sites over SSH (system OpenSSH): probe them, list their plugins, query and assert plugin states, run WP-CLI commands. It is the CLI's `apvm site test`, `apvm wp list`, `apvm wp status`, `is-installed`, `is-active` and `wp run`, through the same library (`apvm-sites`).
+`SiteManager` works on the inventory's WordPress sites over SSH (system OpenSSH): probe them, list their plugins, query and assert plugin states, activate, deactivate, uninstall, reset, delete or check the ownership of plugins, and run WP-CLI commands. It is the CLI's `apvm site test` and `apvm wp list|status|is-installed|is-active|activate|deactivate|uninstall|reset|delete|ownership|run`, through the same library (`apvm-sites`).
 
 ```ts
 import { JsExpectedState, SiteManager } from 'apvm-napi';
@@ -335,6 +335,12 @@ try {
 } catch (e) {
   if ((e as { code?: string }).code !== 'Undetermined') throw e; // the site could not be checked
 }
+
+const plan = await sites.activate({ sites: ['shop'] }, { slugs: ['backwpup-pro'] }, { dryRun: true });
+if (plan.dryRun && plan.ok) {
+  const result = await sites.activate({ sites: ['shop'] }, { slugs: ['backwpup-pro'] });
+  for (const site of result.sites) for (const item of site.items) console.log(site.site, item.plugin, item.outcome, item.code);
+}
 ```
 
 | Member | Does |
@@ -343,8 +349,13 @@ try {
 | `apvm.sites(options?)` | The same, with this instance's projects |
 | `probe(targets, onEvent?)` | Each site's probe (`apvm site test`): login user, who WP-CLI runs as, WordPress, the WordPress user (`wpUser`: `{ id, login, source: 'picked' \| 'configured' }` or `null`), capabilities, warnings. Never retried |
 | `listPlugins(targets, filter?, onEvent?)` | Each site's plugins (`apvm wp list`), with `variant` (`pro-en`, or `pro-?` with `variantKnown: false`). `filter`: `{ slugs?, project?, status? }` |
-| `status(targets, plugins, options?, onEvent?)` | One row per site × plugin, absent ones included (`apvm wp status`). `plugins`: exactly one of `{ slugs }`, `{ project }`, `{ all: true, exclude? }`; `options`: `{ expect?, version?, variant? }` |
+| `status(targets, plugins, options?, onEvent?)` | One row per site × plugin, absent ones included (`apvm wp status`). `plugins`: exactly one of `{ slugs }`, `{ project }`, `{ all: true, exclude? }`; `options`: `{ expect?, version?, variant?, ownership? }`; `ownership: true` also checks each installed plugin's files (`apvm wp status --ownership`, report only): a mismatch is `not_met`, a check that cannot run (policy `off`, …) `undetermined`; the row's `ownership` is the check (`null` when none ran) |
 | `isInstalled(site, slug)` / `isActive(site, slug, { network? })` | `true` / `false`; rejects `Undetermined` when the site cannot tell |
+| `activate(targets, plugins, options?, onEvent?)` | `apvm wp activate`. `options`: `{ network?, keepSiblings?, healthCheck? (default true), dryRun?, lockWaitSecs? }`; an active sibling is switched off first unless `keepSiblings` |
+| `deactivate(targets, plugins, options?, onEvent?)` | `apvm wp deactivate`. `options`: `{ noLoad?, dryRun?, lockWaitSecs? }` |
+| `uninstall(…)` / `deletePlugins(…)` | `apvm wp uninstall` (data and files) / `apvm wp delete` (files). `options`: `{ allowFileMods?, dryRun?, lockWaitSecs? }` |
+| `reset(…)` | `apvm wp reset` (data; files kept). `options`: `{ activate?, keepSiblings? (needs activate), allowFileMods?, dryRun?, lockWaitSecs? }` |
+| `ownership(…)` | `apvm wp ownership`. `options`: `{ fix?, dryRun?, lockWaitSecs? }`; each item's `ownership`: `{ entry, expected, findings, repairs, commands, repairAllowed, mirrorRoot, precaution }` (`precaution`: what `commands` need, `null` without any). On a site whose policy is `off` the items are `skipped` (no lock, no check) |
 | `SiteManager.classifyWp(args)` | What a WP-CLI command may do (`apvm wp run`'s classifier): `{ classification: 'read-only' \| 'may-write' \| 'refused', needsConfirmation, refusal: { message, index } \| null }`. Synchronous, pure |
 | `runWp(targets, args, options?, onEvent?)` | One WP-CLI command per site (`apvm wp run`), see below |
 
@@ -352,15 +363,16 @@ try {
 - **Targets:** `{ sites?, groups?, servers?, allSites? }`; at least one, every id known to the inventory.
 - **Resolve vs reject:** a promise resolves with a report whenever work ran: each site in inventory order, `ok`, `attempts`, and on failure `error: { code, message }` with the snake_case codes of the CLI's `--json` (`ssh_unreachable`, `not_wordpress`, …). Reads (`listPlugins`, `status`, `is*`) retry a connection failure twice (after 1 s and 3 s). Reports carry `warnings` (the selection's, and a run log that could not be written) and `log` (its path, or `null`). Text from the sites is their own: escape it before printing it to a terminal.
 - **Events:** `onEvent(err, event)` receives `{ type, … }`: `run_started` (`sites`), `site_started`, `site_step` (`step`), `site_retrying` (`code`, `attempt`, `attempts`, `delayMs`), `command` (`command`: `{ command, exit, exitCode, stdout, stderr, …Truncated, elapsedMs }`), `site_warning` (`message`), `site_finished` (`ok`, `code`, `message`), `run_finished` (`done`, `failed`). Best-effort: what the callback throws is ignored.
-- **`runWp`:** `args` are WP-CLI's arguments, verbatim (no shell; quotes, backslashes, newlines arrive as given; a lone UTF-16 surrogate is refused). Every WP-CLI global parameter except `--url=`, `--user=`, `--skip-plugins`, `--skip-themes`, `--debug`, `--quiet` is refused (`--exec`, `--require`, `--path`, …), as are interactive, editor, long-running and WP-CLI-changing commands (`classifyWp` says why). It runs as the site's identity with its WordPress user (`--user=<id>`, unless `args` carry `--user=`), under the site lock, never retried. `options`: `allowWrites` (required for a `may-write` command), `timeoutSecs` (1–1500; default the site's `commandTimeoutSecs`, clamped to 1500 with a `timeout_clamped` warning), `lockWaitSecs` (0–86400, default 60). The report is `apvm wp run --json` in camelCase: `{ operation: 'run', command, classification, ok, exit, sites: [{ site, exit, ok, stdout, stderr, truncated, elapsedMs, wpUser, error, warnings }], warnings, log }`. `exit` is WP-CLI's status (its 255 arrives as 254) or 255 with an `error` when apvm could not run the command or did not see it end (a `timeout` or a lost connection: the outcome is unknown, and a may-write command may have run in part); the report's `exit` is the one site's, else 0 when all are `ok`, else 1. Warnings are `{ kind, message }`: `wp_user_missing`, `timeout_clamped`, the site lock's (`lock_left_in_flight`, …), `same_install`, `targets`, `run_log`. `stdout`/`stderr` are raw: escape them before printing them to a terminal.
+- **Lifecycle methods:** plan (probe and read each site), then apply: each site under its site lock, every step verified, never retried. No method asks: the call is the intent, and `dryRun: true` resolves with the plan (`JsPlanReport`, `dryRun: true`: per site `wpUser` and `items` `{ plugin, now, disposition, code, message, steps, notes }`, then `failed` sites; `ok` = nothing blocked, no site failed) instead of the result (`JsReport`, `dryRun: false`; a literal `dryRun` narrows the promise's type: per site `ok`, `filesChanged`, `wpUser` (the acting user), `error`, `items` `{ plugin, outcome (done | no-op | skipped | blocked | failed | unknown), code, message, stepsDone, failure, switchedOff, notes, warnings, ownership }`). The shapes are the CLI's `--json` (schema 1) in camelCase, without `schema` and the plan's `confirmation`; notes and warnings are `{ kind, message }` (`targets` for the selection, `run_log` for the log). An item that could not be done is its `outcome`/`code`, never a rejection. `lockWaitSecs` (0–86400, default 60; the CLI's `--lock-wait`): how long a site waits for a busy site lock, else its items are `site_locked`. `filesChanged`: clear OPcache where PHP files are cached.
+- **`runWp`:** `args` are WP-CLI's arguments, verbatim (no shell; quotes, backslashes, newlines arrive as given; a lone UTF-16 surrogate is refused). Every WP-CLI global parameter except `--url=`, `--user=`, `--skip-plugins`, `--skip-themes`, `--debug`, `--quiet` is refused (`--exec`, `--require`, `--path`, …), as are interactive, editor, long-running and WP-CLI-changing commands (`classifyWp` says why). It runs as the site's identity with its WordPress user (`--user=<id>`, unless `args` carry `--user=`), under the site lock, never retried. `options`: `allowWrites` (required for a `may-write` command), `timeoutSecs` (1–1500; default the site's `commandTimeoutSecs`, clamped to 1500 with a `timeout_clamped` warning), `lockWaitSecs` (as the lifecycle methods'). The report is `apvm wp run --json` in camelCase: `{ operation: 'run', command, classification, ok, exit, sites: [{ site, exit, ok, stdout, stderr, truncated, elapsedMs, wpUser, error, warnings }], warnings, log }`. `exit` is WP-CLI's status (its 255 arrives as 254) or 255 with an `error` when apvm could not run the command or did not see it end (a `timeout` or a lost connection: the outcome is unknown, and a may-write command may have run in part); the report's `exit` is the one site's, else 0 when all are `ok`, else 1. Warnings are `{ kind, message }`: `wp_user_missing`, `timeout_clamped`, the site lock's (`lock_left_in_flight`, …), `same_install`, `targets`, `run_log`. `stdout`/`stderr` are raw: escape them before printing them to a terminal.
 - **Host keys:** Node never trusts a new SSH host key: first contact with an unknown server fails that site with `ssh_host_key_unknown`. Trust it once from the CLI (`apvm site test <id> --trust-new-host-key`), or pre-seed the server's known_hosts file (`ssh.knownHostsFile`, else ssh's own).
-- **Processes:** every `ssh` a call starts is killed when its worker exits or the process calls `process.exit()`.
+- **Processes:** every `ssh` a call starts is killed when its worker exits or the process calls `process.exit()`. A lifecycle command in flight then may still have run, and its site lock stays until it expires (30 minutes) or `apvm site unlock` clears it.
 
 **Error codes** (promises reject; `create()` and `sites()` throw):
 
 | `err.code` | When |
 |---|---|
-| `InvalidArg` | A bad argument or option (wrong type, unknown key, refused slug, unknown project, variant, status or target id, `version`/`variant` with `expect: 'absent'`, `jobs` outside 1–32, a refused WP-CLI command or argument); nothing was reached and no log written |
+| `InvalidArg` | A bad argument or option (wrong type, unknown key (another method's included), refused slug, unknown project, variant, status or target id, `version`/`variant` with `expect: 'absent'`, `keepSiblings` without `activate` on `reset()`, `jobs` outside 1–32, a refused WP-CLI command or argument); nothing was reached and no log written |
 | `ConfirmationRequired` | `runWp()`: a `may-write` command without `allowWrites: true`; nothing was reached and no log written |
 | `Undetermined` | `isInstalled()` / `isActive()`: the site could not be checked, or the plugin cannot be told; never answered `false`. The message names the cause and `probe()` to diagnose it |
 | `InventoryInvalid`, `InventoryUnsupported`, `InventoryIo` | `create()` / `sites()` loading the inventory file |
@@ -732,7 +744,7 @@ main().catch(console.error);
 - **`error.rs`** — Converts `apvm_core::Error` to `napi::Error` with appropriate status codes.
 - **`sites_inventory.rs`** — `SiteInventory`, over `apvm_sites::inventory::io` (tracked loads, guarded saves, locked updates).
 - **`sites_types.rs`** / **`sites_input.rs`** — The inventory's JS records, and the strict reading of JS arguments into them.
-- **`sites.rs`** — `SiteManager`, over `apvm_sites::SiteManager` (probe, list, status); **`sites_query.rs`** its arguments, **`sites_report.rs`** its reports, **`sites_progress.rs`** its events (`ThreadsafeFunction`); **`sites_run.rs`** / **`sites_run_report.rs`** `runWp`'s and `classifyWp`'s arguments and report.
+- **`sites.rs`** — `SiteManager`, over `apvm_sites::SiteManager` (probe, list, status, plan, apply, run); **`sites_query.rs`** / **`sites_lifecycle.rs`** its arguments, **`sites_report.rs`** / **`sites_lifecycle_report.rs`** its reports (lifecycle words and kinds from `apvm_sites::ops::words`), **`sites_progress.rs`** its events (`ThreadsafeFunction`); **`sites_run.rs`** / **`sites_run_report.rs`** `runWp`'s and `classifyWp`'s arguments and report (`JsNote` shared with the lifecycle reports).
 
 ## Dependencies
 

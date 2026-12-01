@@ -14,13 +14,14 @@ use std::path::Path;
 
 use apvm_sites::ops::list::{ListedPlugin, SiteListing};
 use apvm_sites::ops::model::{PluginSelection, SiteVariant};
-use apvm_sites::ops::status::{StatusLine, StatusReport, Verdict};
+use apvm_sites::ops::status::{RowOwnership, StatusLine, StatusReport, Verdict};
 use apvm_sites::remote::Account;
 use apvm_sites::wp::probe::ResolvedWpUser;
 use apvm_sites::wp::{ProbeWarning, SiteProbe};
 use apvm_sites::{Code, Error, SiteResult, SitesReport, TargetWarning};
 use napi_derive::napi;
 
+use crate::sites_lifecycle_report::JsOwnership;
 use crate::sites_progress::count;
 
 // =============================================================================
@@ -543,7 +544,7 @@ fn site_listing(site: &SiteResult<SiteListing>) -> JsSiteListing {
 
 /// One requested plugin on one site, checked.
 #[napi(object, use_nullable = true)]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct JsStatusRow {
     /// The site id.
     pub site: String,
@@ -569,6 +570,10 @@ pub struct JsStatusRow {
     pub code: Option<String>,
     /// Why it is not met or undetermined.
     pub message: Option<String>,
+    /// Its ownership check (`ownership: true`, an installed regular
+    /// plugin's that ran); `null` otherwise (why it did not run is in
+    /// `message`).
+    pub ownership: Option<JsOwnership>,
 }
 
 /// One site of a status query.
@@ -589,7 +594,7 @@ pub struct JsSiteStatus {
 
 /// `SiteManager.status()`'s result (plan §6.15).
 #[napi(object, use_nullable = true)]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct JsStatusReport {
     /// `met` (every row met, or told), `not_met` (an expectation is
     /// definitively not met), else `undetermined` (something could not be
@@ -661,6 +666,13 @@ fn status_row(site: &str, line: &StatusLine<'_>, assertion: bool) -> JsStatusRow
         check: text(fields.check.map(Verdict::as_str)),
         code: text(fields.code.map(Code::as_str)),
         message: fields.message,
+        ownership: match line {
+            StatusLine::Row(row) => match &row.ownership {
+                Some(RowOwnership::Checked(report)) => Some(JsOwnership::from(report.as_ref())),
+                _ => None,
+            },
+            _ => None,
+        },
     }
 }
 
@@ -687,11 +699,14 @@ mod tests {
     use std::time::Duration;
 
     use apvm_sites::ops::list::ListedVariant;
+    use apvm_sites::ops::ownership::{Expected, Listing, OwnershipReport};
+    use apvm_sites::ops::report::OWNERSHIP_OFF;
     use apvm_sites::ops::status::{
         Check, Expectations, ExpectedState, Mismatch, Observed, SiteStatus, SiteStatusRun,
         StatusRow,
     };
     use apvm_sites::remote::AccountName;
+    use apvm_sites::remote::OwnerIds;
     use apvm_sites::wp::PluginStatus;
     use apvm_sites::wp::Slug;
 
@@ -927,5 +942,71 @@ mod tests {
             Some("expected active, found 'inactive'; expected version '2.0', found '1.0'")
         );
         assert_eq!(js.version.as_deref(), Some("1.0"));
+    }
+
+    /// `akismet` installed, its ownership `checked` as given.
+    fn owned_row(ownership: RowOwnership) -> StatusRow {
+        let expectations = Expectations::new().with_ownership(true);
+        let observed = Observed::Installed(listed("akismet", "active", None));
+        let check = expectations
+            .evaluate(&observed)
+            .with_ownership(Some(&ownership));
+        StatusRow {
+            plugin: slug("akismet"),
+            check,
+            observed,
+            ownership: Some(ownership),
+        }
+    }
+
+    #[test]
+    fn an_ownership_check_is_met_not_met_or_undetermined_and_shows_its_findings() {
+        let expected = Expected::new(OwnerIds { uid: 501, gid: 20 }, 0o775);
+        let clean = OwnershipReport::new("/p/akismet", expected);
+        // Met: the findings come with the row.
+        let met = owned_row(RowOwnership::Checked(Box::new(clean.clone())));
+        let js = status_row("a", &StatusLine::Row(&met), true);
+        assert_eq!(js.check.as_deref(), Some("met"));
+        let ownership = js.ownership.expect("checked");
+        assert_eq!(ownership.entry, "/p/akismet");
+        assert_eq!(ownership.expected.dir_bits, "0070");
+        assert_eq!((ownership.commands.len(), ownership.precaution), (0, None));
+        // Not met: what mismatches, and what an administrator can run.
+        let mut mismatched = clean;
+        mismatched.findings.dirs = Some(Listing::default());
+        if let Some(dirs) = mismatched.findings.dirs.as_mut() {
+            dirs.count = 1;
+            dirs.entries = vec!["'/p/akismet'".into()];
+        }
+        mismatched.commands = vec!["chmod g+rwx -- '/p/akismet'".into()];
+        let not_met = owned_row(RowOwnership::Checked(Box::new(mismatched)));
+        let js = status_row("a", &StatusLine::Row(&not_met), true);
+        assert_eq!(js.check.as_deref(), Some("not_met"));
+        assert_eq!(js.code.as_deref(), Some("expectation_not_met"));
+        assert!(
+            js.message
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("ownership: "),
+            "{:?}",
+            js.message
+        );
+        let ownership = js.ownership.expect("checked");
+        assert_eq!(ownership.findings.dirs.map(|d| d.count), Some(1.0));
+        assert!(ownership.precaution.is_some());
+        // Undetermined: not checked (the site's policy is off), no findings.
+        let off = owned_row(RowOwnership::NotChecked(OWNERSHIP_OFF.into()));
+        let js = status_row("a", &StatusLine::Row(&off), true);
+        assert_eq!(js.check.as_deref(), Some("undetermined"));
+        assert_eq!(js.code.as_deref(), Some("undetermined"));
+        assert_eq!(
+            js.message,
+            Some(format!("ownership not checked: {OWNERSHIP_OFF}"))
+        );
+        assert_eq!(js.ownership, None);
+        let report = status_report(vec![off]);
+        let plugins = PluginSelection::Slugs(vec![slug("akismet")]);
+        let js = JsStatusReport::new(&report, &plugins, true, LogOutcome::default());
+        assert_eq!(js.verdict, "undetermined");
     }
 }
