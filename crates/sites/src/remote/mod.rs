@@ -133,6 +133,7 @@ pub(crate) mod identity;
 pub(crate) mod inspect;
 mod limits;
 mod local;
+pub(crate) mod lock;
 mod mux;
 mod quote;
 mod script;
@@ -140,6 +141,7 @@ mod ssh;
 pub(crate) mod staging;
 mod statement;
 pub(crate) mod steps;
+mod tmp_guard;
 mod transport;
 
 pub use capture::{Captured, PayloadError, STDERR_LIMIT, STDOUT_LIMIT, unframe};
@@ -150,6 +152,7 @@ pub use identity::{
     RootCommand, RootRole, SudoRefusal, SudoRefusalKind, SwitchTools, plan_identity,
 };
 pub use limits::ServerLimits;
+pub use lock::{HolderInfo, LockHolder, LockName, LockToken};
 #[cfg(unix)]
 pub(crate) use mux::ancestor_rule as shared_dir_rule;
 pub use mux::{CONTROL_PERSIST_SECS, Multiplexing, NoMultiplexing};

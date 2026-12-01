@@ -679,6 +679,18 @@ impl Snapshot {
     }
 }
 
+/// What running one site's plan did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Executed {
+    /// Each item's report.
+    pub(crate) report: SiteReport,
+    /// The command that may still be running on the site (a lost or
+    /// timed-out one, or one whose start was not seen), quoted, as
+    /// [`in_flight_command`] says: nothing more may be sent to the site in
+    /// this run (plan §6.4 Always-run).
+    pub(crate) in_flight: Option<String>,
+}
+
 /// Runs one site's plan through its session.
 pub(crate) struct Executor<'a, 't> {
     /// The probed site.
@@ -722,8 +734,16 @@ impl<'a, 't> Executor<'a, 't> {
         }
     }
 
-    /// Run every step and report each item.
+    /// Run every step and report each item (tests: the manager uses
+    /// [`Executor::execute`]).
+    #[cfg(test)]
     pub(crate) async fn run(&self) -> SiteReport {
+        self.execute().await.report
+    }
+
+    /// Run every step: each item's report, and the command left running
+    /// on the site, if any ([`Executed::in_flight`]).
+    pub(crate) async fn execute(&self) -> Executed {
         let mut items: Vec<ItemRun> = self.plan.items.iter().map(|_| ItemRun::default()).collect();
         self.block_unavailable(&mut items);
         let mut ends: Vec<Option<StepEnd>> = vec![None; self.plan.steps.len()];
@@ -758,7 +778,7 @@ impl<'a, 't> Executor<'a, 't> {
             in_flight = in_flight.or_else(|| in_flight_command(&verdict.0));
             ends[index] = Some(Self::record(item, index, step, verdict.0));
         }
-        SiteReport {
+        let report = SiteReport {
             site: self.plan.site.clone(),
             error: None,
             items: self
@@ -769,7 +789,9 @@ impl<'a, 't> Executor<'a, 't> {
                 .map(|(planned, run)| item_report(planned, run))
                 .collect(),
             files_changed,
-        }
+            warnings: Vec::new(),
+        };
+        Executed { report, in_flight }
     }
 
     /// Items that need a step this build cannot run ([`Unavailable::of`]:

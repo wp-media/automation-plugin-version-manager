@@ -727,6 +727,17 @@ pub enum PlanWarning {
         /// The other plugins' main files, quoted and escaped.
         files: Vec<String>,
     },
+    /// Batch level: sites of one server whose probes found the same
+    /// plugins directory (its physical path), so one WordPress install
+    /// under several names (plan §4.2, P6.4). They share the site lock, so
+    /// they are changed one after the other; the operation runs once per
+    /// site.
+    SameInstall {
+        /// The site ids, at least two, in target order.
+        sites: Vec<String>,
+        /// The plugins directory's physical path.
+        plugins_dir: String,
+    },
 }
 
 /// Why a deactivation or activation step is there.

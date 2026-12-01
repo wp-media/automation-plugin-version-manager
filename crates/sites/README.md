@@ -612,6 +612,32 @@ verification }`) → `remove(self)`, which callers run on every path after
   last stderr line, the `apvm: ` prefix dropped), `SweepSkipped`,
   `SpaceUnknown`, `NoChecksumTool`, `CleanupFailed`.
 
+## Site lock (`ops::lock`, `remote::lock`)
+
+Plan §6.13. `SiteManager::apply` takes it per site after the re-probe and
+before the first step (`SessionOptions::with_lock_wait`, default 60 s).
+
+- **Lock:** `<remote_tmp_dir>/apvm-lock-<16 hex of SHA-256(plugins dir)>`
+  (`LockName`), keyed on the probe's physical plugins directory, so sites
+  that are one install share it (they also get
+  `PlanWarning::SameInstall`). `mkdir -m 700` as the identity, behind the
+  staging guard (shared walk: `remote::tmp_guard`); a `holder` file with a
+  random token, local `user@host`, pid, operation, server start time.
+- **Busy:** polls (1, 2, 4, then 5 s) until the wait ends, each new holder
+  shown (a `SiteStep` event), then `site_locked`: the site's acting items
+  are blocked, nothing ran. Another account's entry or a non-directory at
+  the name is reported, never removed.
+- **Stale:** the identity's lock older than 30 min is broken
+  (`LockWarning::StaleRemoved`): moved into a private `apvm-lock-brk.*`
+  dir, removed only if its token is still the one read, else put back.
+- **Release:** only while the token is this run's (`Vanished`, `Replaced`,
+  `ReleaseFailed` warnings otherwise). After an in-flight command nothing
+  is sent: the lock is left to expire (`LeftInFlight`); a take whose call
+  failed after it was sent may leave it (`MayRemain`). Warnings land in
+  `SiteReport::warnings` and as `SiteWarning` events; never fatal.
+- **Manual** (P7.4's `site unlock`): `lock::read`, then `lock::remove` by
+  the shown holder's token.
+
 ## Errors
 
 `Error::code()` returns a stable `Code`:
@@ -666,6 +692,9 @@ verification }`) → `remove(self)`, which callers run on every path after
   `SiteManager::plan` blocks them, so a dry run shows them).
 - `insufficient_space`, `upload_corrupted`, `staging_failed`: staging's
   failures (`Error::Staging` with its `StagingFailure`);
+- `site_locked`: the site lock was busy for the whole wait, or a lock
+  command failed (`Error::Lock` with its `LockFailure`; an unsafe
+  `remote_tmp_dir` there is `staging_failed`);
 - `internal_error`: something that should not happen, such as a
   background task that panicked (`Error::Internal`; replaces a panic).
 
@@ -809,6 +838,11 @@ SHA-256 in a `0700` directory owned by the identity (`ftpuser:www-data` on
 the FTP site), removed after success and failure, the stale sweep in a tmp
 whose name holds `.` and `+`, unsafe tmp dirs refused before `mktemp`, and
 no sweep in an identity-owned tmp others may write.
+
+`tests/lock_e2e.rs` (same gate; CI runs it): another run's lock makes an
+apply fail with `site_locked` or wait and then run, a stale lock of the
+identity broken and root's kept, and the lock left after an in-flight
+activation (slowed by a must-use plugin past the command timeout).
 
 `tests/inventory.rs` loads the example document of the plan through the
 public API; `tests/targets.rs` resolves targets and settings on it.

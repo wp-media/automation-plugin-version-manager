@@ -81,7 +81,7 @@ which = "8"
 # portable `O_NONBLOCK` flag apvm-sites opens an upload's file with, so a
 # FIFO swapped in for it cannot block the open.
 # https://docs.rs/rustix/1 — SemVer stable since 1.0
-rustix = { version = "1.1.5", features = ["process", "fs"] }
+rustix = { version = "1.1.5", features = ["process", "fs", "system"] }
 
 # Progress indicators
 # https://docs.rs/indicatif/0.18 — pre-1.0, 0.18.x is compatible range

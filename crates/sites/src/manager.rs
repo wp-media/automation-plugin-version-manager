@@ -11,28 +11,40 @@
 //!   failed ([`BatchPlan::failed`]) and dropped from the inputs; the
 //!   others' plans do not change (each site is planned on its own input).
 //! - **Apply** (per site in parallel, never retried): a fresh probe (the
-//!   WordPress user is never reused from the plan's), then the executor
-//!   ([`crate::ops::apply`]); sites whose plan has no step need no
-//!   connection.
+//!   WordPress user is never reused from the plan's), the site lock
+//!   ([`SiteLock`], plan §6.13: waits up to `lock_wait`, else
+//!   `site_locked`), the executor ([`crate::ops::apply`]), then the lock's
+//!   release, except after an in-flight command: then nothing more is
+//!   sent to the site and the lock is left to expire (plan §6.4
+//!   Always-run); the site's report says so ([`SiteWarning`]). Sites whose
+//!   plan has no step need no connection.
+//! - **Same install:** sites of one server whose probes found the same
+//!   plugins directory share the lock (it is keyed on that directory) and
+//!   get a batch warning ([`PlanWarning::SameInstall`]).
 //!
-//! Marker detection of variants (P5.2), the site lock (P6.4) and staging
-//! (P8.2) plug in here.
+//! Marker detection of variants (P5.2) and staging (P8.2) plug in here.
 
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use crate::error::{Code, Result};
 use crate::hints::PluginHints;
 use crate::inventory::{Inventory, ResolvedServer, ResolvedSite, Targets};
 use crate::ops::apply::Executor;
-use crate::ops::events::SiteCommands;
-use crate::ops::model::{OperationRequest, PlanFacts, PlanOptions, SiteInput, SitePlan};
+use crate::ops::events::{SITE_LOCK, SiteCommands};
+use crate::ops::lock::{
+    DEFAULT_LOCK_WAIT, LockSite, LockWarning, Removal, SiteLock, local_holder, may_remain,
+};
+use crate::ops::model::{
+    OperationKind, OperationRequest, PlanFacts, PlanOptions, PlanWarning, SiteInput, SitePlan,
+};
 use crate::ops::plan::{BatchPlan, Bound, PlannedSource, Unbound, plan};
-use crate::ops::report::{ItemReport, Report, SiteError, SiteFailure, SiteReport};
+use crate::ops::report::{ItemReport, Report, SiteError, SiteFailure, SiteReport, SiteWarning};
 use crate::ops::runner::{DEFAULT_JOBS, Retries, Runner, fan_out};
 use crate::progress::{SiteEvent, SiteReporter};
-use crate::remote::{SshOptions, SshTransport, Transport};
+use crate::remote::{LockHolder, SshOptions, SshTransport, Transport};
 use crate::session::{Read, Session, SitePlugins, TargetOp};
 use crate::wp::Slug;
 use crate::wp::parse;
@@ -49,10 +61,13 @@ pub struct SessionOptions {
     ssh: SshOptions,
     /// Sites worked on at once.
     jobs: NonZeroUsize,
+    /// How long a site's apply waits for its busy lock.
+    lock_wait: Duration,
 }
 
 impl SessionOptions {
-    /// Options with these SSH settings and [`DEFAULT_JOBS`] sites at once.
+    /// Options with these SSH settings, [`DEFAULT_JOBS`] sites at once and
+    /// a [`DEFAULT_LOCK_WAIT`] wait for a busy site lock.
     ///
     /// # Arguments
     ///
@@ -61,7 +76,19 @@ impl SessionOptions {
         Self {
             ssh,
             jobs: NonZeroUsize::new(DEFAULT_JOBS).unwrap_or(NonZeroUsize::MIN),
+            lock_wait: DEFAULT_LOCK_WAIT,
         }
+    }
+
+    /// The same options, waiting up to `wait` for a busy site lock before
+    /// `site_locked` (plan §6.13, `--lock-wait`).
+    ///
+    /// # Arguments
+    ///
+    /// * `wait` - The wait (`ZERO`: one try)
+    pub fn with_lock_wait(mut self, wait: Duration) -> Self {
+        self.lock_wait = wait;
+        self
     }
 
     /// The same options, working on `jobs` sites at once.
@@ -115,6 +142,8 @@ pub struct SiteManager {
     transports: Box<dyn Transports>,
     /// Sites worked on at once.
     jobs: NonZeroUsize,
+    /// How long a site's apply waits for its busy lock.
+    lock_wait: Duration,
     /// When reads are tried again.
     read_retries: Retries,
 }
@@ -147,6 +176,7 @@ impl SiteManager {
             hints,
             transports: Box::new(transports),
             jobs: options.jobs,
+            lock_wait: options.lock_wait,
             read_retries: Retries::READS,
         }
     }
@@ -171,8 +201,20 @@ impl SiteManager {
             hints,
             transports,
             jobs,
+            lock_wait: DEFAULT_LOCK_WAIT,
             read_retries: Retries::NONE,
         }
+    }
+
+    /// The same manager, waiting up to `wait` for a busy lock (tests).
+    ///
+    /// # Arguments
+    ///
+    /// * `wait` - The wait
+    #[cfg(test)]
+    pub(crate) fn with_lock_wait(mut self, wait: Duration) -> Self {
+        self.lock_wait = wait;
+        self
     }
 
     /// The same manager, its reads tried again as `retries` says (tests).
@@ -231,9 +273,13 @@ impl SiteManager {
             .await;
         let mut failed = Vec::new();
         let mut open = Vec::new();
+        let mut installs = Vec::new();
         for run in runs {
             match run.outcome {
-                Ok((session, plugins)) => open.push(OpenSite::new(session, plugins)),
+                Ok((session, plugins)) => {
+                    installs.push(Install::of(run.site, session.probe()));
+                    open.push(OpenSite::new(session, plugins));
+                }
                 Err(error) => failed.push(SiteFailure::new(&run.site.id, SiteError::from(&error))),
             }
         }
@@ -242,7 +288,8 @@ impl SiteManager {
             .await?;
         Ok(batch
             .block_unavailable()
-            .with_failed(in_target_order(failed, &resolved.sites)))
+            .with_failed(in_target_order(failed, &resolved.sites))
+            .with_warnings(same_installs(&installs, &resolved.sites)))
     }
 
     /// Apply a bound plan (plan §4.4 Applying → Reported): every site with
@@ -279,7 +326,11 @@ impl SiteManager {
                     site_plan,
                     plan.sources(),
                     reporter,
-                    self.read_retries,
+                    Pacing {
+                        kind: plan.kind(),
+                        retries: self.read_retries,
+                        lock_wait: self.lock_wait,
+                    },
                 )
             })
             .await;
@@ -302,11 +353,78 @@ impl SiteManager {
             error: Some(failure.error.clone()),
             items: Vec::new(),
             files_changed: false,
+            warnings: Vec::new(),
         }));
         Report {
             kind: plan.kind(),
             sites,
         }
+    }
+
+    /// The site lock of `site` (plan §6.13): probe it, then read the lock
+    /// (as the identity; nothing is changed).
+    ///
+    /// # Arguments
+    ///
+    /// * `site` - The site's id
+    /// * `reporter` - Receives the events
+    ///
+    /// # Returns
+    ///
+    /// The lock, or `None` when the site has none.
+    ///
+    /// # Errors
+    ///
+    /// An unknown site, the probe's errors, [`crate::Error::Lock`], a
+    /// transport failure.
+    pub async fn lock_holder(
+        &self,
+        site: &str,
+        reporter: &dyn SiteReporter,
+    ) -> Result<Option<LockHolder>> {
+        let (resolved, transport) = self.one_site(site)?;
+        let commands = SiteCommands::new(reporter, site);
+        let session = commands.open(transport.as_ref(), &resolved).await?;
+        let lock_site = LockSite::new(session.probe(), &resolved)?;
+        let recorder = commands.recording(transport.as_ref(), SITE_LOCK);
+        crate::ops::lock::read(&recorder, &lock_site).await
+    }
+
+    /// Remove `site`'s lock if it is still the one `shown` (its token):
+    /// `apvm site unlock` after the confirmation (plan §6.13, P7.4).
+    ///
+    /// # Arguments
+    ///
+    /// * `site` - The site's id
+    /// * `shown` - The lock [`SiteManager::lock_holder`] returned
+    /// * `reporter` - Receives the events
+    ///
+    /// # Errors
+    ///
+    /// As [`SiteManager::lock_holder`].
+    pub async fn unlock(
+        &self,
+        site: &str,
+        shown: &LockHolder,
+        reporter: &dyn SiteReporter,
+    ) -> Result<Removal> {
+        let (resolved, transport) = self.one_site(site)?;
+        let commands = SiteCommands::new(reporter, site);
+        let session = commands.open(transport.as_ref(), &resolved).await?;
+        let lock_site = LockSite::new(session.probe(), &resolved)?;
+        let recorder = commands.recording(transport.as_ref(), SITE_LOCK);
+        crate::ops::lock::remove(&recorder, &lock_site, shown.token()).await
+    }
+
+    /// `site` resolved, and its server's transport.
+    ///
+    /// # Arguments
+    ///
+    /// * `site` - The site's id
+    fn one_site(&self, site: &str) -> Result<(ResolvedSite, Arc<dyn Transport>)> {
+        let resolved = self.inventory.resolve_site(site)?;
+        let transport = self.transports.transport(&resolved.server);
+        Ok((resolved, transport))
     }
 
     /// The sites of `plan` that have steps, resolved again from the
@@ -655,10 +773,25 @@ fn planned_only(site: &SitePlan) -> SiteReport {
             .map(|item| ItemReport::planned(item, None))
             .collect(),
         files_changed: false,
+        warnings: Vec::new(),
     }
 }
 
-/// Apply one site's plan: probe again, then run the executor.
+/// How a site's apply runs: the operation (the lock's holder), read
+/// retries and the lock's wait.
+#[derive(Debug, Clone, Copy)]
+struct Pacing {
+    /// The operation.
+    kind: OperationKind,
+    /// When reads are tried again.
+    retries: Retries,
+    /// How long to wait for a busy lock.
+    lock_wait: Duration,
+}
+
+/// Apply one site's plan: probe again, take the site lock, run the
+/// executor, then release the lock, or leave it when a command may still
+/// be running there (nothing more is sent, plan §6.4 Always-run).
 ///
 /// # Arguments
 ///
@@ -667,27 +800,173 @@ fn planned_only(site: &SitePlan) -> SiteReport {
 /// * `plan` - Its plan
 /// * `sources` - The batch's sources
 /// * `reporter` - Receives the events
-/// * `retries` - When reads are tried again
+/// * `pacing` - The operation, read retries and lock wait
+///
+/// # Returns
+///
+/// The site's report; a lock that could not be taken blocks every acting
+/// item with its code (`site_locked`, …), nothing else ran.
 ///
 /// # Errors
 ///
-/// A failed probe (nothing ran).
+/// A failed probe (nothing ran), a refused lock path.
 async fn apply_site(
     transport: Option<&dyn Transport>,
     site: &ResolvedSite,
     plan: Option<&SitePlan>,
     sources: &[PlannedSource],
     reporter: &dyn SiteReporter,
-    retries: Retries,
+    pacing: Pacing,
 ) -> Result<SiteReport> {
     let (transport, plan) = transport.zip(plan).ok_or_else(no_transport)?;
+    let commands = SiteCommands::new(reporter, site.id.clone());
     step(reporter, site, "probing");
-    let session = SiteCommands::new(reporter, site.id.clone())
-        .open(transport, site)
-        .await?;
-    Ok(Executor::new(&session, plan, sources, reporter, retries)
-        .run()
-        .await)
+    let session = commands.open(transport, site).await?;
+    let lock_site = LockSite::new(session.probe(), site)?;
+    let recorder = commands.recording(transport, SITE_LOCK);
+    step(reporter, site, "locking");
+    let waiting = |holder: Option<&LockHolder>| step(reporter, site, &waiting_for(holder));
+    let holder = local_holder(pacing.kind.as_str());
+    let path = lock_site.path().to_string();
+    let lock = SiteLock::acquire(&recorder, lock_site, &holder, pacing.lock_wait, &waiting).await;
+    let lock = match lock {
+        Ok(lock) => lock,
+        Err(error) => return Ok(not_locked(plan, &path, &error, reporter)),
+    };
+    warn_all(reporter, site, lock.warnings());
+    let executed = Executor::new(&session, plan, sources, reporter, pacing.retries)
+        .execute()
+        .await;
+    let found = lock.warnings().len();
+    let warnings = match executed.in_flight {
+        Some(command) => lock.leave(command),
+        None => lock.release().await,
+    };
+    warn_all(reporter, site, warnings.get(found..).unwrap_or_default());
+    let mut report = executed.report;
+    report
+        .warnings
+        .extend(warnings.into_iter().map(SiteWarning::Lock));
+    Ok(report)
+}
+
+/// The step shown while a site waits for its lock.
+///
+/// # Arguments
+///
+/// * `holder` - The lock's holder, if read
+fn waiting_for(holder: Option<&LockHolder>) -> String {
+    holder.map_or_else(
+        || "waiting for the site lock".into(),
+        |holder| format!("waiting for the site lock: {holder}"),
+    )
+}
+
+/// The report of a site whose lock was not taken: its acting items
+/// `blocked` with the error's code; when the lock may be this run's
+/// anyway ([`may_remain`]), a warning that it expires.
+///
+/// # Arguments
+///
+/// * `plan` - The site's plan
+/// * `path` - The lock's path
+/// * `error` - Why it was not taken
+/// * `reporter` - Receives the warning
+fn not_locked(
+    plan: &SitePlan,
+    path: &str,
+    error: &crate::Error,
+    reporter: &dyn SiteReporter,
+) -> SiteReport {
+    let mut report = SiteReport::failed(&plan.site, &plan.items, SiteError::from(error));
+    if may_remain(error) {
+        let warning = LockWarning::MayRemain {
+            path: path.to_string(),
+        };
+        reporter.report(&SiteEvent::SiteWarning {
+            site: plan.site.clone(),
+            message: warning.to_string(),
+        });
+        report.warnings.push(SiteWarning::Lock(warning));
+    }
+    report
+}
+
+/// Report each of `warnings` as a [`SiteEvent::SiteWarning`].
+///
+/// # Arguments
+///
+/// * `reporter` - Receives the events
+/// * `site` - The site
+/// * `warnings` - The warnings
+fn warn_all(reporter: &dyn SiteReporter, site: &ResolvedSite, warnings: &[LockWarning]) {
+    for warning in warnings {
+        reporter.report(&SiteEvent::SiteWarning {
+            site: site.id.clone(),
+            message: warning.to_string(),
+        });
+    }
+}
+
+/// What makes two probed sites one install: the inventory server and the
+/// physical path of the plugins directory (the lock's key).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Install {
+    /// The site id.
+    site: String,
+    /// Its server's id.
+    server: String,
+    /// The plugins directory, as the probe's walk found it.
+    plugins_dir: String,
+}
+
+impl Install {
+    /// The install of `site`, as `probe` found it.
+    ///
+    /// # Arguments
+    ///
+    /// * `site` - The site
+    /// * `probe` - Its probe
+    fn of(site: &ResolvedSite, probe: &crate::wp::probe::SiteProbe) -> Self {
+        Self {
+            site: site.id.clone(),
+            server: site.server.id.clone(),
+            plugins_dir: probe.plugins_dir.path.clone(),
+        }
+    }
+}
+
+/// [`PlanWarning::SameInstall`] for each set of at least two `installs`
+/// that are one install, sites in target order.
+///
+/// # Arguments
+///
+/// * `installs` - The probed sites
+/// * `sites` - The targets, in order
+fn same_installs(installs: &[Install], sites: &[ResolvedSite]) -> Vec<PlanWarning> {
+    let mut ordered: Vec<&Install> = installs.iter().collect();
+    ordered.sort_by_key(|install| sites.iter().position(|site| site.id == install.site));
+    let mut warnings = Vec::new();
+    let mut seen: Vec<(&str, &str)> = Vec::new();
+    for install in &ordered {
+        let key = (install.server.as_str(), install.plugins_dir.as_str());
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        let group: Vec<String> = ordered
+            .iter()
+            .filter(|other| (other.server.as_str(), other.plugins_dir.as_str()) == key)
+            .map(|other| other.site.clone())
+            .collect();
+        if group.len() > 1 {
+            warnings.push(PlanWarning::SameInstall {
+                sites: group,
+                plugins_dir: install.plugins_dir.clone(),
+            });
+        }
+    }
+    warnings
 }
 
 #[cfg(test)]
