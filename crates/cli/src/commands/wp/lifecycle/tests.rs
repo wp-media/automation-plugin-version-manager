@@ -798,3 +798,120 @@ fn the_real_engine_and_terminal_refuse_unknown_sites_without_connecting() {
     assert_eq!(failure.exit_code(), 1);
     assert!(!fixture.logs.exists(), "nothing started");
 }
+
+/// An [`Engine`] whose binding changes the plan (as a built package's
+/// headers can, plan P8.6): `plan` returns `plan`, `bind` returns `bound`.
+struct RebindEngine {
+    /// The plan `plan` returns.
+    plan: BatchPlan<Unbound>,
+    /// The plan `bind` returns.
+    bound: BatchPlan<Bound>,
+    /// What was asked.
+    calls: Calls,
+}
+
+impl Engine for RebindEngine {
+    async fn plan(
+        &self,
+        _request: OperationRequest,
+        _options: PlanOptions,
+        _targets: &Targets,
+        _reporter: &dyn SiteReporter,
+    ) -> apvm_sites::Result<BatchPlan<Unbound>> {
+        self.calls.borrow_mut().push("plan");
+        Ok(self.plan.clone())
+    }
+
+    async fn bind(&self, _plan: BatchPlan<Unbound>) -> Result<BatchPlan<Bound>, Failure> {
+        self.calls.borrow_mut().push("bind");
+        Ok(self.bound.clone())
+    }
+
+    async fn apply(&self, _plan: BatchPlan<Bound>, _reporter: &dyn SiteReporter) -> Report {
+        self.calls.borrow_mut().push("apply");
+        report_of(OperationKind::Uninstall, "akismet", Outcome::Done, true)
+    }
+}
+
+/// Run a plan that asks nothing (deactivate `akismet`) whose binding adds
+/// a reason (it binds to uninstalling it), with `run` and `answer`.
+fn run_rebound(run: RunArgs, answer: Option<bool>) -> Ran {
+    let rows = [("akismet/akismet.php", "active", "5.3")];
+    let sites = [site("shop", &rows)];
+    let fixture = Fixture::new();
+    let calls = Calls::default();
+    let engine = RebindEngine {
+        plan: plan_of(deactivate(&["akismet"]), &sites),
+        bound: plan_of(uninstall(&["akismet"]), &sites)
+            .bind(Vec::new())
+            .expect("bound"),
+        calls: Rc::clone(&calls),
+    };
+    let job = Job {
+        request: deactivate(&["akismet"]),
+        options: PlanOptions::default(),
+        targets: Targets::new().with_sites(["shop"]),
+        run,
+        flags: FLAGS,
+    };
+    let mut console = Recorder::new();
+    let context = fixture.context();
+    let result = console.run(answer, |console| {
+        block_on(super::run(job, &context, console, &NullReporter, |_| {
+            engine
+        }))
+    });
+    let calls = calls.borrow().clone();
+    Ran {
+        result,
+        console,
+        calls,
+    }
+}
+
+#[test]
+fn a_reason_binding_adds_is_asked_again_and_without_a_terminal_refused() {
+    const QUESTION: &str = "Apply 1 change on 1 site (removes plugin data and files)? [y/N]";
+    // Confirmed on the terminal: the changed plan is shown, then applied.
+    let ran = run_rebound(run_args(false, false, false), Some(true));
+    assert!(ran.result.is_ok(), "{:?}", ran.result);
+    assert_eq!(ran.calls, ["plan", "bind", "apply"]);
+    assert_eq!(ran.console.asked, [QUESTION]);
+    let out = &ran.console.out;
+    assert!(
+        out.contains(
+            "\nThe plan changed once its packages were ready (removes plugin data and files):\n"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains("deactivate → check/repair ownership → uninstall"),
+        "{out}"
+    );
+    // Declined: nothing applied.
+    let ran = run_rebound(run_args(false, false, false), Some(false));
+    assert!(ran.result.is_ok(), "{:?}", ran.result);
+    assert_eq!(ran.calls, ["plan", "bind"]);
+    assert!(ran.console.out.ends_with("Aborted. Nothing changed.\n"));
+    // No terminal: refused after the binding, before applying.
+    let ran = run_rebound(run_args(false, false, false), None);
+    let failure = ran.result.expect_err("refused");
+    assert_eq!(failure.code(), "confirmation_required");
+    assert_eq!(ran.calls, ["plan", "bind"]);
+    // -y: applied without asking.
+    let ran = run_rebound(run_args(false, true, false), None);
+    assert!(ran.result.is_ok(), "{:?}", ran.result);
+    assert!(ran.console.asked.is_empty());
+    assert_eq!(ran.calls, ["plan", "bind", "apply"]);
+    // --json: the changed plan goes to stderr with the question; stdout is
+    // the result document alone.
+    let ran = run_rebound(run_args(false, false, true), Some(true));
+    assert!(ran.result.is_ok(), "{:?}", ran.result);
+    assert!(
+        ran.console.err.contains("The plan changed once"),
+        "{}",
+        ran.console.err
+    );
+    let document: Value = serde_json::from_str(&ran.console.out).expect("one JSON document");
+    assert_eq!(document["operation"], "uninstall");
+}
