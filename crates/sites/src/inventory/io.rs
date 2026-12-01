@@ -807,10 +807,9 @@ impl InventoryLock {
     }
 }
 
-/// Retry `file.try_lock()` until it succeeds or `wait` has passed, pausing
-/// between attempts (from [`LOCK_POLL_MIN`], doubling up to
-/// [`LOCK_POLL_MAX`], never past the deadline). Polling, unlike a blocking
-/// `lock`, lets the wait end: std has no timed lock.
+/// Retry `file.try_lock()` until it succeeds or `wait` has passed
+/// ([`poll_lock`]). Polling, unlike a blocking `lock`, lets the wait end:
+/// std has no timed lock.
 ///
 /// # Arguments
 ///
@@ -820,13 +819,35 @@ impl InventoryLock {
 ///
 /// # Errors
 ///
-/// [`Error::InventoryLocked`] when the lock is still busy at the deadline;
-/// [`Error::InventoryIo`] when locking fails for another reason.
+/// As [`poll_lock`].
 fn wait_for_lock(file: &File, lock_path: &Path, wait: Duration) -> Result<()> {
+    poll_lock(|| file.try_lock(), lock_path, wait)
+}
+
+/// Call `try_lock` until it succeeds or `wait` has passed, pausing between
+/// attempts (from [`LOCK_POLL_MIN`], doubling up to [`LOCK_POLL_MAX`], never
+/// past the deadline). A zero `wait` makes exactly one attempt. Separate
+/// from the file so tests can count the attempts.
+///
+/// # Arguments
+///
+/// * `try_lock` - One attempt to take the lock
+/// * `lock_path` - The lock file's path, for errors
+/// * `wait` - The limit; one so large the deadline overflows means no limit
+///
+/// # Errors
+///
+/// [`Error::InventoryLocked`] when the lock is still busy at the deadline;
+/// [`Error::InventoryIo`] when an attempt fails for another reason.
+fn poll_lock(
+    mut try_lock: impl FnMut() -> std::result::Result<(), TryLockError>,
+    lock_path: &Path,
+    wait: Duration,
+) -> Result<()> {
     let deadline = Instant::now().checked_add(wait);
     let mut pause = LOCK_POLL_MIN;
     loop {
-        match file.try_lock() {
+        match try_lock() {
             Ok(()) => return Ok(()),
             Err(TryLockError::Error(source)) => {
                 return Err(io_error(LOCK_CONTEXT, lock_path, source));

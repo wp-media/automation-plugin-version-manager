@@ -9,6 +9,7 @@ import { removeBestEffort } from './cleanup.js';
 import { CLEAN_EXIT, exitOf, PROCESS_PRELUDE, runStrictNode, stopAll } from './processes.js';
 import {
   FAKES,
+  LAB_CALL_WORST_MS,
   Lab,
   RETRY_TEST_TIMEOUT_MS,
   missingTool,
@@ -21,15 +22,14 @@ import {
 // SiteManager — the read path from Node, hermetically (plan §12; the lab:
 // ./sites-lab.ts).
 
-/**
- * How long the throwing-onEvent child may run: it makes three remote calls
- * (probe, list, status) over fake-ssh, seconds each on a loaded machine, so
- * runStrictNode's 20 s default is too tight.
- */
-const ON_EVENT_CHILD_TIMEOUT_MS = 60_000;
+/** How long the throwing-onEvent child may run: three lab calls (probe, list, status). */
+const ON_EVENT_CHILD_TIMEOUT_MS = 3 * LAB_CALL_WORST_MS;
 
-/** The throwing-onEvent test's timeout: above its child's, which blocks the test while it runs. */
-const ON_EVENT_TEST_TIMEOUT_MS = 70_000;
+/**
+ * The throwing-onEvent test's timeout: the child blocks the test while it
+ * runs (spawnSync), so above its limit, with 10 s for Node's start and exit.
+ */
+const ON_EVENT_TEST_TIMEOUT_MS = ON_EVENT_CHILD_TIMEOUT_MS + 10_000;
 
 /** `plugin list` of a site with BackWPup free and pro, Akismet, a must-use plugin and a drop-in. */
 const PLUGINS = JSON.stringify([
@@ -203,16 +203,20 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
     RETRY_TEST_TIMEOUT_MS,
   );
 
-  it('listPlugins() filters by project, slug and status', async () => {
-    const sites = manager();
-    const byProject = await sites.listPlugins({ groups: ['qa'] }, { project: 'backwpup' });
-    expect(byProject.sites.map((s) => s.site)).toStrictEqual(['de', 'en']);
-    expect(byProject.sites[0].plugins!.map((p) => p.name)).toStrictEqual(['backwpup', 'backwpup-pro']);
-    const active = await sites.listPlugins({ sites: ['de'] }, { status: JsPluginStatus.Active });
-    expect(active.sites[0].plugins!.map((p) => p.name)).toStrictEqual(['backwpup']);
-    const bySlug = await sites.listPlugins({ sites: ['de'] }, { slugs: ['akismet'] });
-    expect(bySlug.sites[0].plugins!.map((p) => p.name)).toStrictEqual(['akismet']);
-  });
+  it(
+    'listPlugins() filters by project, slug and status',
+    async () => {
+      const sites = manager();
+      const byProject = await sites.listPlugins({ groups: ['qa'] }, { project: 'backwpup' });
+      expect(byProject.sites.map((s) => s.site)).toStrictEqual(['de', 'en']);
+      expect(byProject.sites[0].plugins!.map((p) => p.name)).toStrictEqual(['backwpup', 'backwpup-pro']);
+      const active = await sites.listPlugins({ sites: ['de'] }, { status: JsPluginStatus.Active });
+      expect(active.sites[0].plugins!.map((p) => p.name)).toStrictEqual(['backwpup']);
+      const bySlug = await sites.listPlugins({ sites: ['de'] }, { slugs: ['akismet'] });
+      expect(bySlug.sites[0].plugins!.map((p) => p.name)).toStrictEqual(['akismet']);
+    },
+    RETRY_TEST_TIMEOUT_MS,
+  );
 
   it('apvm.sites() uses the instance’s project hints', async () => {
     const apvm = await Apvm.create({});
