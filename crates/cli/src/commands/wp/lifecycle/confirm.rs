@@ -9,6 +9,10 @@
 //! | a [`Reason`] | no | yes | any | [`Gate::Apply`] |
 //! | a [`Reason`] | no | no | yes | [`Gate::Ask`]: declined → `Aborted. Nothing changed.` (exit 0) |
 //! | a [`Reason`] | no | no | no | [`Gate::Ask`], then `confirmation_required` (exit 1): pass `-y` |
+//!
+//! Binding can change a plan (a built package's headers, plan P8.6): a
+//! bound plan with a reason the confirmed plan lacked asks again
+//! ([`reconfirm`]), with the same rules.
 
 use apvm_sites::ops::model::{Action, Cause, Disposition, PlanWarning, SitePlan};
 use apvm_sites::ops::plan::BatchPlan;
@@ -216,6 +220,30 @@ impl Gate {
             _ => Self::Apply,
         }
     }
+}
+
+/// What to ask again once the plan is bound (plan P8.3, P8.6): the bound
+/// plan's confirmation when it has a reason the confirmed one lacked
+/// (`None` confirmed: nothing was asked, as nothing asked or `-y`), unless
+/// `-y` (which confirms any reason).
+///
+/// # Arguments
+///
+/// * `confirmed` - What the user confirmed before binding, if anything
+/// * `bound` - The bound plan's [`Confirmation`]
+/// * `yes` - `-y`/`--yes`
+pub fn reconfirm(
+    confirmed: Option<&Confirmation>,
+    bound: Option<Confirmation>,
+    yes: bool,
+) -> Option<Confirmation> {
+    let bound = bound.filter(|_| !yes)?;
+    let known = confirmed.map_or(&[][..], |confirmed| confirmed.reasons.as_slice());
+    bound
+        .reasons
+        .iter()
+        .any(|reason| !known.contains(reason))
+        .then_some(bound)
 }
 
 #[cfg(test)]

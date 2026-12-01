@@ -16,7 +16,7 @@ This crate produces the `apvm` binary. All heavy logic is delegated to [`apvm-co
 | `server`    | Manage the SSH servers of the site inventory, and test SSH to them          |
 | `site`      | Manage the WordPress sites of the site inventory, and probe them over SSH   |
 | `group`     | Manage the groups of sites of the site inventory (never connects to them)   |
-| `wp`        | Plugins on the inventory's sites, over SSH (`list`, `status`, `is-installed`, `is-active`, `activate`, `deactivate`, `uninstall`, `reset`, `delete`) |
+| `wp`        | Plugins on the inventory's sites, over SSH (`list`, `status`, `is-installed`, `is-active`, `install`, `activate`, `deactivate`, `uninstall`, `reset`, `delete`) |
 | `skill`     | Install or remove the Claude Code skill for apvm (project-local or global)  |
 | `update`    | Download and install the latest APVM release                                |
 | `uninstall` | Remove the APVM binary from this system                                     |
@@ -464,8 +464,8 @@ changes while you answer).
 
 Works on the plugins of the inventory's sites over SSH, as each site's
 identity (the probe of `site test`). `list`, `status`, `is-installed` and
-`is-active` are read-only; `activate`, `deactivate`, `uninstall`, `reset`
-and `delete` change plugins.
+`is-active` are read-only; `install`, `activate`, `deactivate`,
+`uninstall`, `reset` and `delete` change plugins.
 
 ```sh
 apvm wp list -s shop                              # every plugin, variants annotated
@@ -479,6 +479,8 @@ apvm wp deactivate -s shop broken-plugin --no-load
 apvm wp uninstall -g qa backwpup-pro -y           # deactivate, then data + files
 apvm wp reset -s shop backwpup --activate -y      # data only, then active again
 apvm wp delete -s shop --all --exclude akismet --dry-run
+apvm wp install -g qa --zip child.zip --zip parent.zip --activate   # parent activated first
+apvm wp install -s shop --zip backwpup-pro.zip --force -y           # replace files, data kept
 ```
 
 | Subcommand | Flags |
@@ -487,6 +489,7 @@ apvm wp delete -s shop --all --exclude akismet --dry-run
 | `status` | targets; exactly one of `<SLUG>…`, `--project <NAME>`, `--all [--exclude <SLUG>,…]`; `--expect installed\|absent\|active\|active-network\|inactive`, `--version <VERSION>`, `--variant <VARIANT>`, `--json`, `-j`/`--jobs <N>` |
 | `is-installed <SLUG>…` | targets; `--quiet` (prints nothing) or `--json` |
 | `is-active <SLUG>…` | targets; `--network` (network-active only), `--quiet` or `--json` |
+| `install` | targets; `--zip <FILE>` (repeatable, at least one); `--if-installed fail\|skip\|replace\|reinstall` or `--force` (= `replace`); `--activate [--network] [--keep-siblings]`, `--no-health-check`, `--allow-file-mods`; RUN |
 | `activate` | targets; PLUGINS (as `status`); `--network`, `--keep-siblings`, `--no-health-check`; RUN: `--dry-run`, `-y`/`--yes`, `--json`, `-j`/`--jobs <N>`, `--lock-wait <SECS>` (default 60, 0–86400) |
 | `deactivate` | targets; PLUGINS; `--no-load`; RUN |
 | `uninstall` | targets; PLUGINS; `--allow-file-mods`; RUN |
@@ -566,6 +569,26 @@ active sibling off unless `--keep-siblings`). Sites that set
 `DISALLOW_FILE_MODS` block all three (`file_mods_disallowed`) unless
 `--allow-file-mods`. Full reference:
 [`references/sites.md`](../../.claude/skills/apvm-cli/references/sites.md#apvm-wp-uninstall--reset--delete--remove-plugins).
+
+`install --zip` inspects each zip locally first (one top-level folder =
+the slug, a `Plugin Name` header, size and bomb limits; a refused zip is
+`package_invalid`, exit 1, before any site is reached) and lists it under
+`Packages` (slug, variant, version, file, warnings). Per site, under the
+lock, every package is uploaded to a private staging directory and
+verified (SHA-256, or size with a `no_checksum_tool` warning) before the
+first step, then installed with `wp plugin install <staged> [--force]`,
+verified (main file and version), owned like the plugins directory and,
+with `--activate`, activated in `Requires Plugins` order with a boot
+check; the staging directory is removed. Where the plugin is installed:
+`--if-installed fail` (default: `blocked` `already_installed`), `skip`,
+`replace`/`--force` (files; data and active state kept) or `reinstall`
+(data and files; re-activated if it was active); the last two and a
+sibling switch ask first, a fresh install does not. A zip whose `Requires
+PHP`/`Requires at least` the site does not meet is `blocked`
+(`requirements_unmet`); `DISALLOW_FILE_MODS` blocks unless
+`--allow-file-mods`. A plan that gains a confirmation reason once bound
+asks again. Full reference:
+[`references/sites.md`](../../.claude/skills/apvm-cli/references/sites.md#apvm-wp-install---zip--install-plugin-zips).
 
 ## Skill Command
 

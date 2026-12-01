@@ -5,9 +5,9 @@ apvm keeps the WordPress sites it can deploy to in a **site inventory**: SSH
 default SSH settings every server inherits. This release ships the server,
 site and group commands (`apvm server …`, `apvm site …`, `apvm group …`)
 the read-only plugin commands, `apvm wp list`, `apvm wp status`,
-`apvm wp is-installed` and `apvm wp is-active`, and `apvm wp activate` /
-`deactivate` / `uninstall` / `reset` / `delete`, which change plugins;
-install comes later.
+`apvm wp is-installed` and `apvm wp is-active`, and `apvm wp install
+--zip` / `activate` / `deactivate` / `uninstall` / `reset` / `delete`,
+which change plugins; installing apvm builds comes later.
 
 Only the connection tests and `apvm wp` connect to your servers: `apvm
 server test`, `apvm site test`, the test `server add` / `site add` run
@@ -17,7 +17,8 @@ before saving (see
 [`apvm wp status`](#apvm-wp-status--is-installed--is-active--assertions)
 (all read-only) and
 [`apvm wp activate | deactivate`](#apvm-wp-activate--deactivate--change-plugins),
-[`apvm wp uninstall | reset | delete`](#apvm-wp-uninstall--reset--delete--remove-plugins).
+[`apvm wp uninstall | reset | delete`](#apvm-wp-uninstall--reset--delete--remove-plugins),
+[`apvm wp install --zip`](#apvm-wp-install---zip--install-plugin-zips).
 Every other inventory command reads or edits the file only. Removing a site, a server or a group changes nothing on the machine
 itself. Like every apvm command run on a
 terminal, it may check GitHub for a newer apvm in the background
@@ -1057,4 +1058,78 @@ apvm wp reset -s shop backwpup --activate -y        # fresh data, active again
 apvm wp reset -s shop backwpup-pro --activate --keep-siblings -y
 apvm wp delete --all-sites --project backwpup -y    # files only
 apvm wp uninstall -s locked-site akismet --allow-file-mods -y
+```
+
+## `apvm wp install --zip` — install plugin zips
+
+```
+apvm wp install TARGETS --zip <FILE>… [--if-installed fail|skip|replace|reinstall | --force]
+                [--activate [--network] [--keep-siblings]] [--no-health-check]
+                [--allow-file-mods] RUN
+```
+
+The same flow, lock, output, `--json` and exit codes as
+[activate / deactivate](#apvm-wp-activate--deactivate--change-plugins)
+(run log `<UTC time>-install.log`). The plugins are the zips' (no
+PLUGINS group).
+
+- **Zips first, locally:** each `--zip` (repeatable, in order) must be a
+  regular `*.zip` file ≤ 256 MiB with exactly one top-level folder (the
+  slug) holding a PHP file with a `Plugin Name` header; bomb limits,
+  ambiguous archives, encrypted entries and unsafe paths are refused. A
+  refused zip stops the command before any site is reached (`Error:
+  invalid plugin package '<file>': <rule>`, exit 1, `package_invalid`).
+  The output starts with `Packages` (`<slug>  [<variant>] <version>
+  <file>`; `variant ?` when BackWPup Pro's edition cannot be told, `?`
+  without a `Version`) and `warn: <file>: …` lines (symlink entries,
+  several headered files, ambiguous variant); with `--json` only those
+  warnings, on stderr.
+- **Per site** (under its lock): every package is uploaded once to a
+  private staging directory (`<remote_tmp_dir>/apvm.XXXXXXXXXX`, `0700`,
+  as the identity) and verified **before the site's first step**
+  (SHA-256 with the server's `sha256sum`/`shasum`/`openssl`; size only,
+  with a `no_checksum_tool` warning, when it has none); free space is
+  checked first (`insufficient_space`); a mismatch is `upload_corrupted`.
+  A package that cannot be staged blocks only its items, before anything
+  runs. Then `wp plugin install <staged> [--force]` (never `--activate`),
+  verified (main file and version as the zip's), the folder owned like
+  the plugins directory, `--activate`'s activations in `Requires Plugins`
+  order with a boot check each. The staging directory is removed at the
+  end (else a warning; a later run's sweep removes it after 24 h).
+
+| Plugin is | `fail` (default) | `skip` | `replace` / `--force` | `reinstall` |
+|-----------|------------------|--------|-----------------------|-------------|
+| not installed | install | install | install | install |
+| inactive | `blocked` (`already_installed`) | `skipped` | `install --force` (files replaced, data kept) | uninstall → install |
+| active | `blocked` | `skipped` | `install --force`, stays active (no activation hook) | deactivate → uninstall → install → re-activate |
+
+- **Requirements:** a zip whose `Requires PHP` / `Requires at least` is
+  above the site's is `blocked` (`requirements_unmet`: `the package
+  requires PHP '99.0' (the site runs '8.4.26'), so WordPress would refuse
+  it`) under every policy, so a reinstall never removes the plugin first.
+- **`DISALLOW_FILE_MODS`:** blocks every item (`file_mods_disallowed`)
+  unless `--allow-file-mods`, at plan time and again before staging.
+- **Siblings** (`backwpup` / `backwpup-pro`): `--activate` next to an
+  active sibling switches it off first (asks) unless `--keep-siblings`;
+  replacing one edition with another notes `replaces pro-de 5.7.6 →
+  pro-en 5.7.7`; two zips of one slug are `variant_conflict`; the same
+  zip twice is installed once (`duplicate_source`).
+- **Confirmation:** a fresh install asks nothing; `replace` (`replaces
+  plugin files`), `reinstall` (`removes plugin data and files`) and a
+  switch ask first (`-y` without a terminal). A confirmed plan that
+  gains a reason once its packages are bound is asked again (same rules).
+- Results: `✓ shop  child  done  installed · activated · boots` (`files
+  replaced` for a replace); a replace that
+  leaves the same file and version is `done` with `warn: the installed
+  file and version are unchanged, so the replacement cannot be
+  confirmed`. `--json` step actions `install`, `replace`; item warning
+  kind `replace_unconfirmed`; site warning kinds `no_checksum_tool`,
+  `space_unknown`, `sweep_skipped`, `sweep_failed`,
+  `staging_cleanup_failed`, `staging_left_in_flight`.
+
+```sh
+apvm wp install -g qa --zip ./child.zip --zip ./parent.zip --activate   # parent activated first
+apvm wp install -s shop --zip backwpup-pro.zip --force -y               # replace files, data kept
+apvm wp install --all-sites --zip akismet.zip --if-installed skip --dry-run
+apvm wp install -s shop --zip my-plugin.zip --if-installed reinstall --activate -y
 ```

@@ -1,5 +1,6 @@
 //! The shared plumbing of the commands that change sites (`apvm wp
-//! activate | deactivate | uninstall | reset | delete | ownership`; each
+//! install | activate | deactivate | uninstall | reset | delete |
+//! ownership`; each
 //! command builds a [`Job`] and calls [`execute`]): plan → show → confirm
 //! → apply → report (plan §4.4), with one run log per run.
 //!
@@ -11,7 +12,8 @@
 //!           ─ needs confirmation, no -y ─ terminal: ask once; declined ► "Aborted. Nothing changed." (exit 0;
 //!                                         --json: the aborted document on stdout)
 //!                                       ─ no terminal ───────────────► confirmation_required (exit 1)
-//! Applying  ─ Engine::bind + Engine::apply
+//! Applying  ─ Engine::bind ─ a reason the confirmed plan lacked (unless -y) ─ ask again (same rules)
+//!           ─ Engine::apply
 //! Reported  ─ result (text or --json) + the OPcache note after file changes (text only)
 //!           ─ exit 0 when every item is done / no-op / skipped, else 1
 //! ```
@@ -39,7 +41,7 @@ use apvm_sites::{
     Fanout, Inventory, SessionOptions, SiteManager, SiteReporter, TargetWarning, Targets,
 };
 
-use self::confirm::{Confirmation, Gate};
+use self::confirm::{Confirmation, Gate, reconfirm};
 use self::record::PlanRecord;
 use self::text::{PlanParts, Users};
 use self::words::SiteUser;
@@ -99,8 +101,9 @@ pub trait Engine {
 }
 
 /// The real [`Engine`]: a [`SiteManager`] over SSH. It binds plans without
-/// building (the lifecycle verbs have no package sources; `wp install`
-/// brings its own binding, P8.3/P8.6).
+/// building: the lifecycle verbs have no package sources, and `wp install
+/// --zip`'s are inspected before planning (P8.3); builds bring their own
+/// binding (P8.6).
 pub struct ManagerEngine(SiteManager);
 
 impl ManagerEngine {
@@ -321,24 +324,90 @@ async fn plan_and_apply<E: Engine>(
     if !job.run.json {
         console.print(&shown);
     }
-    match Gate::of(confirmation.clone(), job.run.dry_run, job.run.yes) {
+    let confirmed = match Gate::of(confirmation.clone(), job.run.dry_run, job.run.yes) {
         Gate::DryRun => return Ok(Finish::DryRun(plan, users, confirmation)),
         Gate::Ask(confirmation) => {
-            if job.run.json {
-                // stdout holds only the JSON document: the person sees
-                // what they confirm on stderr, where the question goes.
-                (console.err)(&shown);
-            }
-            let refusal = || confirmation.refusal();
-            if !confirm_change(console, false, &confirmation.question(), refusal)? {
+            if !ask(console, job.run.json, &shown, &confirmation)? {
                 return Ok(Finish::Aborted);
             }
+            Some(confirmation)
         }
-        Gate::Apply => {}
-    }
+        Gate::Apply => None,
+    };
     let bound = engine.bind(plan).await?;
+    if !confirm_bound(&bound, confirmed.as_ref(), job, console, log)? {
+        return Ok(Finish::Aborted);
+    }
     let record = PlanRecord::of(&bound);
     Ok(Finish::Applied(engine.apply(bound, reporter).await, record))
+}
+
+/// Ask again when binding gave the plan a confirmation reason the
+/// confirmed plan lacked ([`reconfirm`]): show the bound plan, then ask
+/// (same rules: no terminal → `confirmation_required`).
+///
+/// # Arguments
+///
+/// * `bound` - The bound plan
+/// * `confirmed` - What the user confirmed before binding, if anything
+/// * `job` - What to do (`-y`, `--json`)
+/// * `console` - Where the plan and the question go
+/// * `log` - The run log's path, if one is written
+///
+/// # Returns
+///
+/// Whether to go ahead (`true` when nothing new asks).
+///
+/// # Errors
+///
+/// Those of [`confirm_change`].
+fn confirm_bound(
+    bound: &BatchPlan<Bound>,
+    confirmed: Option<&Confirmation>,
+    job: &Job<'_>,
+    console: &mut Console<'_>,
+    log: Option<&Path>,
+) -> Result<bool, Failure> {
+    let Some(again) = reconfirm(confirmed, Confirmation::of(bound), job.run.yes) else {
+        return Ok(true);
+    };
+    let changed = text::plan_text(PlanParts::of(bound), &users_of(bound), log);
+    let shown = format!(
+        "\nThe plan changed once its packages were ready ({}):\n{changed}",
+        again.reasons_text()
+    );
+    if !job.run.json {
+        console.print(&shown);
+    }
+    ask(console, job.run.json, &shown, &again)
+}
+
+/// Ask whether to apply what `confirmation` describes; with `--json` the
+/// plan `shown` goes to stderr first (stdout holds only the JSON
+/// document, and the person sees what they confirm where the question
+/// goes).
+///
+/// # Arguments
+///
+/// * `console` - Where the plan and the question go
+/// * `json` - `--json`
+/// * `shown` - The plan the question is about, in text
+/// * `confirmation` - What applying changes, and why it asks
+///
+/// # Errors
+///
+/// Those of [`confirm_change`] (no terminal: `confirmation_required`).
+fn ask(
+    console: &mut Console<'_>,
+    json: bool,
+    shown: &str,
+    confirmation: &Confirmation,
+) -> Result<bool, Failure> {
+    if json {
+        (console.err)(shown);
+    }
+    let refusal = || confirmation.refusal();
+    confirm_change(console, false, &confirmation.question(), refusal)
 }
 
 /// Print how the run ended and decide its exit.

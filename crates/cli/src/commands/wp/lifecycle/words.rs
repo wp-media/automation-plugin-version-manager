@@ -11,6 +11,7 @@ use apvm_sites::ops::model::{
     Action, Cause, Disposition, Now, PlanNote, PlanUser, PlanWarning, SiteVariant, SkipReason,
 };
 use apvm_sites::ops::report::{ItemWarning, SiteWarning};
+use apvm_sites::ops::staging::StagingWarning;
 use apvm_sites::printable;
 use apvm_sites::wp::{ActivationScope, DeactivateMode, InstallMode, Slug};
 
@@ -486,8 +487,9 @@ pub fn warning(warning: &PlanWarning) -> (&'static str, String) {
     }
 }
 
-/// An applied site's warning (the site lock, plan §6.13) in words and its
-/// `--json` kind. Remote text arrives quoted and escaped by the library.
+/// An applied site's warning (the site lock, plan §6.13; an install's
+/// staging directory, §6.6) in words and its `--json` kind. Remote text
+/// arrives quoted and escaped by the library.
 ///
 /// # Arguments
 ///
@@ -503,9 +505,28 @@ pub fn site_warning(warning: &SiteWarning) -> (&'static str, String) {
             LockWarning::Replaced { .. } => "lock_replaced",
             _ => "lock",
         },
+        SiteWarning::Staging(staging) => staging_kind(staging),
         _ => "other",
     };
     (kind, warning.to_string())
+}
+
+/// A staging warning's `--json` kind (plan §6.6).
+///
+/// # Arguments
+///
+/// * `warning` - The warning
+fn staging_kind(warning: &StagingWarning) -> &'static str {
+    match warning {
+        StagingWarning::SweepFailed { .. } => "sweep_failed",
+        StagingWarning::SweepSkipped { .. } => "sweep_skipped",
+        StagingWarning::SpaceUnknown { .. } => "space_unknown",
+        StagingWarning::NoChecksumTool => "no_checksum_tool",
+        StagingWarning::CleanupFailed { .. } => "staging_cleanup_failed",
+        StagingWarning::LeftInFlight { .. } => "staging_left_in_flight",
+        // A warning this build does not know (the library grows them).
+        _ => "staging",
+    }
 }
 
 /// An applied item's warning in words (escaped), and its `--json` kind.

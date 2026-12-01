@@ -530,6 +530,52 @@ fn site_lock_warnings_and_same_install_have_their_kinds() {
 }
 
 #[test]
+fn staging_warnings_have_their_kinds_and_the_librarys_words() {
+    use apvm_sites::ops::report::SiteWarning;
+    use apvm_sites::ops::staging::StagingWarning;
+    let dir = || "/tmp/apvm.AbCdEf0123".to_string();
+    let cases = [
+        (
+            StagingWarning::SweepFailed {
+                dir: "/tmp".into(),
+                line: Some("rm: x".into()),
+            },
+            "sweep_failed",
+        ),
+        (
+            StagingWarning::SweepSkipped { dir: "/tmp".into() },
+            "sweep_skipped",
+        ),
+        (StagingWarning::SpaceUnknown { dir: None }, "space_unknown"),
+        (StagingWarning::NoChecksumTool, "no_checksum_tool"),
+        (
+            StagingWarning::CleanupFailed {
+                dir: dir(),
+                reason: Some("busy".into()),
+            },
+            "staging_cleanup_failed",
+        ),
+        (
+            StagingWarning::LeftInFlight {
+                dir: dir(),
+                command: "'wp plugin install'".into(),
+            },
+            "staging_left_in_flight",
+        ),
+    ];
+    for (staging, kind) in cases {
+        let text = staging.to_string();
+        assert!(!text.is_empty());
+        assert_eq!(site_warning(&SiteWarning::Staging(staging)), (kind, text));
+    }
+    let (_, text) = site_warning(&SiteWarning::Staging(StagingWarning::NoChecksumTool));
+    assert_eq!(
+        text,
+        "the server has no sha256sum, shasum or openssl: uploads are checked by size only"
+    );
+}
+
+#[test]
 fn multisite_steps_notes_and_warnings_name_the_sites() {
     let subsite = apvm_sites::ops::model::SubsiteRef {
         id: NonZeroU64::new(2).unwrap(),
