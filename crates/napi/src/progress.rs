@@ -101,7 +101,7 @@ impl ProgressReporter for JsProgressReporter {
 ///
 /// * `returned` - What the callback returned
 /// * `env` - The env of the JS thread the callback just ran on
-fn discard_rejection(returned: &Unknown<'_>, env: &Env) {
+pub(crate) fn discard_rejection(returned: &Unknown<'_>, env: &Env) {
     let attached = returned.is_promise().and_then(|is_promise| {
         if !is_promise {
             return Ok(());

@@ -115,7 +115,7 @@ pub enum ProbeFailure {
          check who owns it, then pin the site's plugins_dir to it",
         found.as_deref().map_or_else(|| "(unresolved)".to_string(), quoted),
         quoted(expected),
-        identity_text(identity)
+        identity
     )]
     PluginsDirMismatch {
         /// The directory step H measured.
@@ -156,7 +156,7 @@ pub enum ProbeFailure {
     },
     /// The identity could not be switched to (`runuser` failed)
     /// (`probe_failed`).
-    #[error("{} failed{}", identity_text(identity), message_suffix(message))]
+    #[error("{} failed{}", identity, message_suffix(message))]
     SwitchFailed {
         /// The identity.
         identity: Identity,
@@ -215,24 +215,6 @@ fn message_suffix(message: &Option<String>) -> String {
         .as_ref()
         .map(|message| format!(": '{message}'"))
         .unwrap_or_default()
-}
-
-/// An identity in messages: `the login user`, or its prefix.
-///
-/// # Arguments
-///
-/// * `identity` - The identity
-pub(crate) fn identity_text(identity: &Identity) -> String {
-    match identity {
-        Identity::Login => "the login user".to_string(),
-        Identity::Sudo { user, group } => match group {
-            Some(group) => format!("sudo -u {} -g {}", user.as_str(), group.as_str()),
-            None => format!("sudo -u {}", user.as_str()),
-        },
-        Identity::Runuser { user, group } => {
-            format!("runuser -u {} -g {}", user.as_str(), group.as_str())
-        }
-    }
 }
 
 /// Something the probe found that does not stop reads, but that front
@@ -350,11 +332,9 @@ impl std::fmt::Display for ProbeWarning {
                 "the write and space checks printed output apvm cannot read ({reason}); \
                  the identity's capabilities are unknown"
             ),
-            Self::IdentityFallback { refused } => write!(
-                f,
-                "sudo refused {}; a fallback identity is used",
-                identity_text(refused)
-            ),
+            Self::IdentityFallback { refused } => {
+                write!(f, "sudo refused {}; a fallback identity is used", refused)
+            }
             Self::WpUserMissing => f.write_str(
                 "no WordPress user may act on plugins (an administrator whose capabilities \
                  grant activate_plugins, install_plugins and delete_plugins; on multisite, a \
@@ -508,9 +488,11 @@ mod tests {
             "'/var/www' holds no WordPress: 'Error: This does not seem to be a WordPress \
              installation.'"
         );
-        assert_eq!(identity_text(&Identity::Login), "the login user");
+        assert_eq!(Identity::Login.to_string(), "the login user");
         assert_eq!(
-            identity_text(&Identity::runuser("ftpuser", "www-data").unwrap()),
+            Identity::runuser("ftpuser", "www-data")
+                .unwrap()
+                .to_string(),
             "runuser -u ftpuser -g www-data"
         );
     }

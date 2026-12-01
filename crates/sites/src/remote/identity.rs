@@ -118,12 +118,41 @@ impl Identity {
         })
     }
 
+    /// How it switches users, as front ends name it: `login`, `sudo` or
+    /// `runuser`.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Login => "login",
+            Self::Sudo { .. } => "sudo",
+            Self::Runuser { .. } => "runuser",
+        }
+    }
+
     /// The prefix words, ending with `--` (none for [`Identity::Login`]).
     pub(crate) fn prefix(&self) -> Vec<Word> {
         match self {
             Self::Login => Vec::new(),
             Self::Sudo { user, group } => switch_words(&["sudo", "-n"], user, group.as_ref()),
             Self::Runuser { user, group } => switch_words(&["runuser"], user, Some(group)),
+        }
+    }
+}
+
+impl std::fmt::Display for Identity {
+    /// As shown to people: `the login user`, or the prefix without the
+    /// flags that never change (`sudo -u www-data -g www-data`).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Login => f.write_str("the login user"),
+            Self::Sudo { user, group } => {
+                write!(f, "sudo -u {}", user.as_str())?;
+                group
+                    .as_ref()
+                    .map_or(Ok(()), |group| write!(f, " -g {}", group.as_str()))
+            }
+            Self::Runuser { user, group } => {
+                write!(f, "runuser -u {} -g {}", user.as_str(), group.as_str())
+            }
         }
     }
 }
@@ -323,6 +352,21 @@ mod tests {
     /// * `command` - The root command
     fn render(command: &RootCommand) -> String {
         command.statement(RootAccess::RootLogin).render()
+    }
+
+    #[test]
+    fn identities_are_named_and_shown_without_their_fixed_flags() {
+        let sudo = Identity::sudo("www-data", Some("www-data")).unwrap();
+        assert_eq!(sudo.to_string(), "sudo -u www-data -g www-data");
+        assert_eq!(sudo.as_str(), "sudo");
+        let plain = Identity::sudo("ftpuser", None).unwrap();
+        assert_eq!(plain.to_string(), "sudo -u ftpuser");
+        assert_eq!(plain.as_str(), "sudo");
+        let runuser = Identity::runuser("ftpuser", "www-data").unwrap();
+        assert_eq!(runuser.to_string(), "runuser -u ftpuser -g www-data");
+        assert_eq!(runuser.as_str(), "runuser");
+        assert_eq!(Identity::Login.to_string(), "the login user");
+        assert_eq!(Identity::Login.as_str(), "login");
     }
 
     #[test]

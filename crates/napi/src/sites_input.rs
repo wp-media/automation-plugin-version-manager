@@ -105,7 +105,7 @@ const WP_USER_EXPECTED: &str = "false or a WordPress login, email or ID as a str
 
 /// The fields of one JS record, read with messages that name the call and
 /// the field's path (`ssh.port`).
-struct Fields<'env, 'a> {
+pub(crate) struct Fields<'env, 'a> {
     /// The record.
     object: Object<'env>,
     /// The call, for messages (`upsertServer()`).
@@ -128,7 +128,7 @@ impl<'env, 'a> Fields<'env, 'a> {
     ///
     /// A message when `value` is not an object, is an array or not plain, or
     /// has an unknown or a non-enumerable key.
-    fn read(
+    pub(crate) fn read(
         value: Unknown<'env>,
         what: &'a str,
         prefix: &'a str,
@@ -157,7 +157,7 @@ impl<'env, 'a> Fields<'env, 'a> {
     /// # Errors
     ///
     /// The message of a failed property read.
-    fn value(&self, key: &str) -> Result<Option<(Unknown<'env>, ValueType)>, String> {
+    pub(crate) fn value(&self, key: &str) -> Result<Option<(Unknown<'env>, ValueType)>, String> {
         Ok(match raw_field(&self.object, key)? {
             Field::Absent | Field::Empty => None,
             Field::Value(value) => Some(value),
@@ -169,7 +169,7 @@ impl<'env, 'a> Fields<'env, 'a> {
     /// # Errors
     ///
     /// A message when the value is not a string.
-    fn string(&self, key: &str) -> Result<Option<String>, String> {
+    pub(crate) fn string(&self, key: &str) -> Result<Option<String>, String> {
         self.value(key)?
             .map(|(value, kind)| string_value(value, kind, self.what, &self.label(key)))
             .transpose()
@@ -190,7 +190,7 @@ impl<'env, 'a> Fields<'env, 'a> {
     /// # Errors
     ///
     /// A message when the value is not a boolean.
-    fn bool(&self, key: &str) -> Result<Option<bool>, String> {
+    pub(crate) fn bool(&self, key: &str) -> Result<Option<bool>, String> {
         let Some((value, kind)) = self.value(key)? else {
             return Ok(None);
         };
@@ -206,20 +206,33 @@ impl<'env, 'a> Fields<'env, 'a> {
     ///
     /// A message when the value is not a number, or not a whole number from
     /// 0 to `max`.
-    fn integer(&self, key: &str, max: u32) -> Result<Option<u32>, String> {
+    pub(crate) fn integer(&self, key: &str, max: u32) -> Result<Option<u32>, String> {
+        let Some(number) = self.number(key)? else {
+            return Ok(None);
+        };
+        whole_number(number, max)
+            .map(Some)
+            .ok_or_else(|| not_whole(self.what, &self.label(key), number, max))
+    }
+
+    /// An optional number field, any value (`NaN` and infinities included):
+    /// the caller checks its range.
+    ///
+    /// # Errors
+    ///
+    /// A message when the value is not a number.
+    pub(crate) fn number(&self, key: &str) -> Result<Option<f64>, String> {
         let Some((value, kind)) = self.value(key)? else {
             return Ok(None);
         };
         if kind != ValueType::Number {
             return Err(wrong_type(self.what, &self.label(key), "a number", kind));
         }
-        let number = value
+        value
             .coerce_to_number()
             .and_then(|number| number.get_double())
-            .map_err(|e| e.to_string())?;
-        whole_number(number, max)
             .map(Some)
-            .ok_or_else(|| not_whole(self.what, &self.label(key), number, max))
+            .map_err(|e| e.to_string())
     }
 
     /// An optional list-of-strings field.
@@ -227,7 +240,7 @@ impl<'env, 'a> Fields<'env, 'a> {
     /// # Errors
     ///
     /// A message when the value is not an array, or an item is not a string.
-    fn string_list(&self, key: &str) -> Result<Option<Vec<String>>, String> {
+    pub(crate) fn string_list(&self, key: &str) -> Result<Option<Vec<String>>, String> {
         let Some((value, kind)) = self.value(key)? else {
             return Ok(None);
         };
@@ -528,20 +541,42 @@ pub fn read_flag(value: Option<Unknown<'_>>, what: &str, name: &str) -> Result<b
     value.coerce_to_bool().map_err(|e| e.to_string())
 }
 
-/// Read `update()`'s callback.
+/// Read a required callback argument.
+///
+/// # Arguments
+///
+/// * `value` - The argument
+/// * `what`, `name` - The call and the argument, for messages
 ///
 /// # Errors
 ///
-/// A message when it is not a function.
+/// A message naming `what` and `name` when it is not a function.
 pub fn read_callback<'env>(
     value: Unknown<'env>,
+    what: &str,
+    name: &str,
 ) -> Result<Function<'env, Object<'env>, Unknown<'env>>, String> {
-    const WHAT: &str = "SiteInventory.update()";
+    check_function(&value, what, name)?;
+    Function::from_unknown(value).map_err(|e| e.to_string())
+}
+
+/// Check that a callback argument is a function (napi's own conversion
+/// throws an uncoded "Create threadsafe function failed" otherwise).
+///
+/// # Arguments
+///
+/// * `value` - The argument
+/// * `what`, `name` - The call and the argument, for messages
+///
+/// # Errors
+///
+/// A message naming `what` and `name` when it is not a function.
+pub(crate) fn check_function(value: &Unknown<'_>, what: &str, name: &str) -> Result<(), String> {
     let kind = value.get_type().map_err(|e| e.to_string())?;
     if kind != ValueType::Function {
-        return Err(wrong_type(WHAT, "fn", "a function", kind));
+        return Err(wrong_type(what, name, "a function", kind));
     }
-    Function::from_unknown(value).map_err(|e| e.to_string())
+    Ok(())
 }
 
 /// `value` unless it is `undefined` or `null`.
@@ -549,7 +584,7 @@ pub fn read_callback<'env>(
 /// # Errors
 ///
 /// The message of a failed type check.
-fn present(value: Option<Unknown<'_>>) -> Result<Option<Unknown<'_>>, String> {
+pub(crate) fn present(value: Option<Unknown<'_>>) -> Result<Option<Unknown<'_>>, String> {
     let Some(value) = value else {
         return Ok(None);
     };
@@ -562,7 +597,11 @@ fn present(value: Option<Unknown<'_>>) -> Result<Option<Unknown<'_>>, String> {
 /// # Errors
 ///
 /// A message naming `what` and `name` when it is not a string.
-fn string_argument(value: Unknown<'_>, what: &str, name: &str) -> Result<String, String> {
+pub(crate) fn string_argument(
+    value: Unknown<'_>,
+    what: &str,
+    name: &str,
+) -> Result<String, String> {
     let kind = value.get_type().map_err(|e| e.to_string())?;
     string_value(value, kind, what, name)
 }
