@@ -805,7 +805,9 @@ impl Lab {
         self.write_inventory(&down, &sites);
     }
 
-    /// The run logs in the sandbox's `~/.apvm/logs/sites`.
+    /// The run logs in the sandbox's `~/.apvm/logs/sites`, by name. Not
+    /// creation order: runs in the same second sort by operation, and a
+    /// collision's `-2` sorts before the first log; use [`Lab::new_log`].
     fn run_logs(&self) -> Vec<PathBuf> {
         let dir = self.sandbox.home().join(".apvm/logs/sites");
         let mut logs: Vec<PathBuf> = fs::read_dir(dir)
@@ -813,6 +815,21 @@ impl Lab {
             .unwrap_or_default();
         logs.sort();
         logs
+    }
+
+    /// The one run log made since `before` (an earlier [`Lab::run_logs`]).
+    ///
+    /// # Panics
+    ///
+    /// Unless exactly one new log exists.
+    fn new_log(&self, before: &[PathBuf]) -> PathBuf {
+        let mut made: Vec<PathBuf> = self
+            .run_logs()
+            .into_iter()
+            .filter(|log| !before.contains(log))
+            .collect();
+        assert_eq!(made.len(), 1, "one new run log: {made:?}");
+        made.remove(0)
     }
 }
 
@@ -2569,6 +2586,7 @@ fn wp_install_of_a_build_plans_its_declared_slug_and_builds_only_when_a_site_run
         .into_iter()
         .chain(["--if-installed", "skip"])
         .collect();
+    let before = lab.run_logs();
     let out = lab.run(&skip);
     assert_exit(&out, 0);
     let text = stdout(&out);
@@ -2581,8 +2599,7 @@ fn wp_install_of_a_build_plans_its_declared_slug_and_builds_only_when_a_site_run
     assert_eq!(lab.wp_changes(), Vec::<String>::new());
     assert_eq!(lab.wp_plugins(), "imagify active\n");
     // The run log records the build's inputs.
-    let logs = lab.run_logs();
-    let log = fs::read_to_string(logs.last().expect("a run log")).expect("log");
+    let log = fs::read_to_string(lab.new_log(&before)).expect("log");
     assert!(
         log.contains("build: project imagify ref 'develop' variants - version - no-cache no"),
         "{log}"
@@ -2691,11 +2708,11 @@ fn wp_install_of_a_build_makes_no_apvm_instance_until_it_builds() {
     let err = stderr(&out);
     assert!(err.contains("Log: "), "{err}");
     let json_args: Vec<&str> = args.iter().copied().chain(["--json"]).collect();
+    let before = lab.run_logs();
     let out = lab.sandbox.run_with_env(&json_args, &env);
     assert_exit(&out, 1);
     assert_eq!(json(&out)["error"]["code"], "invalid_input");
-    let logs = lab.run_logs();
-    let log = fs::read_to_string(logs.last().expect("a run log")).expect("log");
+    let log = fs::read_to_string(lab.new_log(&before)).expect("log");
     let last = log.lines().last().unwrap_or_default();
     assert!(last.contains("failed: invalid_input: IO error: "), "{log}");
     assert_eq!(lab.wp_changes(), Vec::<String>::new());
