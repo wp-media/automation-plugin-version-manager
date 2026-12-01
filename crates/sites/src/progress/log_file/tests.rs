@@ -634,6 +634,77 @@ fn the_current_log_is_kept_whatever_its_rank() {
     assert_eq!(names(dir), [format!("{stem}-3.log"), format!("{stem}.log")]);
 }
 
+/// Start `count` runs of `operation` in one second in `dir`, each noting its
+/// number, and return their file names in start order.
+fn same_second_runs(dir: &Path, operation: &str, count: u32) -> Vec<String> {
+    (1..=count)
+        .map(|run| {
+            let log = LogFileReporter::create_at(dir, operation, sample_time(), fixed_clock)
+                .expect("log");
+            log.note(&format!("run {run}"));
+            let path = log.finish().expect("finished");
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .expect("name")
+                .to_string()
+        })
+        .collect()
+}
+
+#[test]
+fn same_second_runs_keep_every_log_with_its_own_lines() {
+    for count in [2, 3] {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = temp.path();
+        let made = same_second_runs(dir, "install", count);
+        let stem = file_stem(sample_time(), "install");
+        let mut expected = vec![format!("{stem}.log")];
+        expected.extend((2..=count).map(|n| format!("{stem}-{n}.log")));
+        assert_eq!(made, expected, "names in start order");
+        expected.sort();
+        assert_eq!(names(dir), expected, "{count} runs: every log kept");
+        for (run, name) in (1..).zip(&made) {
+            assert_eq!(
+                fs::read_to_string(dir.join(name)).expect("log"),
+                format!("2026-10-09T10:22:31.123Z run {run}\n"),
+                "{name} holds its own run only"
+            );
+        }
+    }
+}
+
+#[test]
+fn same_second_runs_at_the_limit_prune_only_older_logs() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path();
+    // Two short of the limit: only the third run deletes one (the oldest).
+    let old: Vec<String> = (0..LOG_RETENTION as u64 - 2)
+        .map(|index| old_log(index * 60, "list"))
+        .collect();
+    for name in &old {
+        fs::write(dir.join(name), "").expect("old log");
+    }
+    let made = same_second_runs(dir, "install", 3);
+    let names = names(dir);
+    assert_eq!(names.len(), LOG_RETENTION);
+    for name in &made {
+        assert!(names.contains(name), "{name} kept");
+    }
+    assert!(!names.contains(&old[0]), "the oldest log went");
+    assert!(names.contains(&old[1]), "only the oldest went");
+}
+
+#[test]
+fn a_same_second_run_past_ten_is_pruned_after_its_elders_never_itself() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path();
+    // `-10` sorts before `-2` by name; by rank it is the newest, and current.
+    let made = same_second_runs(dir, "install", 10);
+    let current = dir.join(&made[9]);
+    prune(dir, 2, &current);
+    assert_eq!(names(dir), [made[9].clone(), made[8].clone()]);
+}
+
 #[test]
 fn fewer_logs_than_the_limit_are_all_kept() {
     let temp = tempfile::tempdir().expect("tempdir");
