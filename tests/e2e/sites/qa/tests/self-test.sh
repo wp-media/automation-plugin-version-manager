@@ -2,8 +2,9 @@
 # shellcheck shell=sh
 #
 # self-test.sh — fixtures for capture.sh's self-check (plan P13.2) and unit tests of its
-# pure helpers. Fixtures run under every shell found among sh, dash and bash; the unit
-# tests run in the shell that runs this file (CI: /bin/sh). Every value below is fake.
+# pure helpers, plus offline tests of the pinned downloads (pins.sh). Fixtures run under
+# every shell found among sh, dash and bash; the unit tests run in the shell that runs
+# this file (CI: /bin/sh). Every value below is fake.
 # Exit 0 when all pass, 1 otherwise; prints one line per failure and a summary.
 
 set -u
@@ -450,6 +451,9 @@ baseline() {
 	done <"$_ignore"
 }
 
+# shellcheck source=pins.sh
+. "$HERE/pins.sh"
+
 SHELLS=''
 for _sh in sh dash bash; do
 	command -v "$_sh" >/dev/null 2>&1 && SHELLS="$SHELLS $_sh"
@@ -460,6 +464,7 @@ for _sh in $SHELLS; do
 	expect_error "$_sh" 'unknown fixture directive' '@bogus a b' 'contract.x=1'
 done
 baseline
+pins
 units
 # The subshell's counts come back through a file (it shares no variables).
 if [ -r "$WORK/units" ]; then

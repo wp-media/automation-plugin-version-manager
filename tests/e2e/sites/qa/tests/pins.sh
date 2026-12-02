@@ -1,0 +1,200 @@
+# shellcheck shell=sh
+#
+# pins.sh — offline tests of the QA mirror's pinned downloads: apvm-qa.sh's fetch and
+# check-pins. Sourced by self-test.sh, whose WORK, HERE
+# and assertion helpers (eq, truth, falsity, fail) it uses; entry point: pins.
+#
+# A stub curl serves $STUB_FILES/<the URL's last part> or fails like a network error
+# (exit 7), and hands file:// URLs to the real curl.
+
+APVM_QA="$HERE/../apvm-qa.sh"
+
+# sha FILE BITS — prints FILE's SHA-BITS hex digest (BITS: 256 or 512).
+sha() { "sha${2}sum" <"$1" | cut -d' ' -f1; }
+
+# zeros N DIGIT — prints N copies of DIGIT (a well-formed fake hex digest).
+zeros() { printf "%0${1}d" 0 | tr 0 "$2"; }
+
+# has TEXT NEEDLE — true when TEXT contains NEEDLE.
+has() {
+	case $1 in *"$2"*) return 0 ;; esac
+	return 1
+}
+
+# make_stubs — writes the stub curl into $WORK/bin and the files it serves.
+make_stubs() {
+	mkdir -p "$WORK/bin" "$WORK/files"
+	cat >"$WORK/bin/curl" <<'STUB'
+#!/bin/sh
+for url; do :; done
+case $url in file://*) exec "$REAL_CURL" "$@" ;; esac
+dest=
+while [ $# -gt 0 ]; do
+	case $1 in -o) dest=$2 && shift ;; esac
+	shift
+done
+[ -f "$STUB_FILES/${url##*/}" ] || { echo "stub curl: cannot reach $url" >&2; exit 7; }
+cp "$STUB_FILES/${url##*/}" "$dest"
+STUB
+	chmod +x "$WORK/bin/curl"
+	printf 'core\n' >"$WORK/files/wordpress-7.2.zip"
+	printf 'alpha\n' >"$WORK/files/alpha.1.0.zip"
+	printf 'phar\n' >"$WORK/files/wp-cli-9.9.9.phar"
+	# Computed once: tests move served files away to simulate a failed download.
+	H_CORE=sha256:$(sha "$WORK/files/wordpress-7.2.zip" 256)
+	H_ALPHA=sha256:$(sha "$WORK/files/alpha.1.0.zip" 256)
+	H_PHAR=$(sha "$WORK/files/wp-cli-9.9.9.phar" 512)
+	REAL_CURL=$(command -v curl)
+}
+
+# write_fixtures [ALPHA_PIN] — the fixture lock (core, a shipped plugin, a zip, a git row)
+# and Dockerfile; every pin matches the served file unless ALPHA_PIN replaces alpha's.
+write_fixtures() {
+	_alpha=${1:-$H_ALPHA}
+	{
+		echo '# comment'
+		echo "core    wordpress  7.2    -         https://example.test/wordpress-7.2.zip  $H_CORE"
+		echo 'plugin  akismet    5.7.2  inactive  core                                    -'
+		echo "plugin  alpha      1.0    active    https://example.test/alpha.1.0.zip      $_alpha"
+		echo "plugin  helper     1.2.0  active    git:HELPER_REPO:v1.2.0                  tree-sha256:$(zeros 64 0)"
+	} >"$WORK/lock"
+	printf '%s\n' 'FROM scratch' 'ARG WP_CLI_VERSION=9.9.9' \
+		"ARG WP_CLI_SHA512=$H_PHAR" >"$WORK/Dockerfile"
+}
+
+# run_cmd CMD… — runs CMD with the stub first in PATH; sets R_RC, R_OUT and R_ERR.
+run_cmd() {
+	REAL_CURL=$REAL_CURL PATH="$WORK/bin:$PATH" STUB_FILES="$WORK/files" "$@" >"$WORK/out" 2>"$WORK/err"
+	R_RC=$?
+	R_OUT=$(cat "$WORK/out")
+	R_ERR=$(cat "$WORK/err")
+}
+
+# run_lib FUNCTION ARG… — calls one apvm-qa.sh function (sourced, APVM_QA_LIB=1).
+run_lib() {
+	# shellcheck disable=SC2016 # $1 expands in the inner bash
+	run_cmd env APVM_QA_LIB=1 bash -c '. "$1"; shift; "$@"' _ "$APVM_QA" "$@"
+}
+
+# check_pins_run — runs check-pins on the fixtures.
+check_pins_run() {
+	run_cmd bash "$APVM_QA" check-pins "$WORK/lock" "$WORK/Dockerfile"
+}
+
+# fetch_tests — fetch_pinned's match, mismatch, failed download and refused pins; the
+# pure helpers.
+fetch_tests() {
+	printf 'data\n' >"$WORK/src"
+	_good=sha256:$(sha "$WORK/src" 256)
+	_bad=sha256:$(zeros 64 1)
+	run_lib fetch_pinned "file://$WORK/src" "$_good" "$WORK/dest"
+	eq 'fetch_pinned match: exit' "$R_RC" 0
+	truth 'fetch_pinned match: written' cmp -s "$WORK/src" "$WORK/dest"
+	falsity 'fetch_pinned match: no .part left' test -e "$WORK/dest.part"
+	rm -f "$WORK/dest"
+	run_lib fetch_pinned "file://$WORK/src" "$_bad" "$WORK/dest"
+	eq 'fetch_pinned mismatch: exit' "$R_RC" 1
+	eq 'fetch_pinned mismatch: URL and both digests' "$R_ERR" "apvm-qa: pin mismatch for file://$WORK/src
+apvm-qa:   expected: $_bad
+apvm-qa:   actual:   $_good"
+	falsity 'fetch_pinned mismatch: dest not written' test -e "$WORK/dest"
+	falsity 'fetch_pinned mismatch: no .part left' test -e "$WORK/dest.part"
+	run_lib fetch_pinned "file://$WORK/src" "sha512:$(zeros 128 1)" "$WORK/dest"
+	truth 'fetch_pinned sha512 mismatch: the sha512 digest' has "$R_ERR" "actual:   sha512:$(sha "$WORK/src" 512)"
+	run_lib fetch_pinned https://example.test/absent.zip "$_good" "$WORK/dest"
+	eq 'fetch_pinned download failure: exit' "$R_RC" 1
+	truth 'fetch_pinned download failure: message' has "$R_ERR" 'apvm-qa: download failed: https://example.test/absent.zip'
+	falsity 'fetch_pinned download failure: dest not written' test -e "$WORK/dest"
+	falsity 'fetch_pinned download failure: no .part left' test -e "$WORK/dest.part"
+	run_lib fetch_pinned "file://$WORK/src" "sha256:$(zeros 63 0)" "$WORK/dest"
+	truth 'fetch_pinned refuses a short pin' has "$R_RC:$R_ERR" '1:apvm-qa: bad pin'
+	run_lib fetch_pinned "file://$WORK/src" "sha1:$(zeros 40 0)" "$WORK/dest"
+	truth 'fetch_pinned refuses another algorithm' has "$R_RC:$R_ERR" '1:apvm-qa: bad pin'
+	falsity 'fetch_pinned refused pin: dest not written' test -e "$WORK/dest"
+	run_lib fetch_zip "file://$WORK/src" "sha512:$(zeros 128 1)" "$WORK/dest"
+	truth 'fetch_zip refuses a sha512 pin' has "$R_RC:$R_ERR" '1:apvm-qa: a zip needs a sha256: checksum'
+	run_lib digest_of sha256:x "$WORK/src"
+	eq 'digest_of' "$R_OUT" "$_good"
+	run_lib wp_cli_pin 2.12.0 "$(zeros 128 0)"
+	eq 'wp_cli_pin' "$R_OUT" "https://github.com/wp-cli/wp-cli/releases/download/v2.12.0/wp-cli-2.12.0.phar sha512:$(zeros 128 0)"
+	run_lib wp_cli_pin 2.12 "$(zeros 128 0)"
+	eq 'wp_cli_pin refuses a bad version' "$R_RC" 1
+	run_lib wp_cli_pin 2.12.0 "$(zeros 64 0)"
+	eq 'wp_cli_pin refuses a short SHA-512' "$R_RC" 1
+}
+
+# check_pins_tests — check-pins' result lines and exit codes on the fixtures, and the
+# real plugins.lock and Dockerfile parsed (no download).
+check_pins_tests() {
+	write_fixtures
+	check_pins_run
+	eq 'check-pins all match' "$R_RC:$R_OUT" "0:ok        wordpress https://example.test/wordpress-7.2.zip
+ok        alpha https://example.test/alpha.1.0.zip
+skip      helper (git source: its repository is a build ARG)
+ok        wp-cli https://github.com/wp-cli/wp-cli/releases/download/v9.9.9/wp-cli-9.9.9.phar
+check-pins: 0 mismatched, 0 failed to download"
+	_bad=sha256:$(zeros 64 2)
+	write_fixtures "$_bad"
+	check_pins_run
+	eq 'check-pins mismatch: exit' "$R_RC" 2
+	truth 'check-pins mismatch: URL and both digests, then the next pin' has "$R_OUT" "MISMATCH  alpha https://example.test/alpha.1.0.zip
+  expected: $_bad
+  actual:   $H_ALPHA
+skip      helper"
+	mv "$WORK/files/wordpress-7.2.zip" "$WORK/core.zip"
+	check_pins_run
+	eq 'check-pins mismatch and failed download: the mismatch wins' "$R_RC" 2
+	truth 'check-pins mismatch and failed download: both listed' has "$R_OUT" 'check-pins: 1 mismatched, 1 failed to download'
+	write_fixtures
+	check_pins_run
+	eq 'check-pins failed download only: exit' "$R_RC" 3
+	truth 'check-pins failed download: line' has "$R_OUT" 'FAILED    wordpress https://example.test/wordpress-7.2.zip (download failed, curl exit 7)'
+	truth 'check-pins failed download: summary' has "$R_OUT" 'check-pins: 0 mismatched, 1 failed to download'
+	falsity 'check-pins failed download: no MISMATCH' has "$R_OUT" MISMATCH
+	mv "$WORK/core.zip" "$WORK/files/wordpress-7.2.zip"
+	printf 'plugin  bad  1.0  active  https://example.test/x.zip\n' >>"$WORK/lock"
+	check_pins_run
+	truth 'check-pins refuses a malformed row' has "$R_RC:$R_ERR" '1:apvm-qa: lock row needs 6 columns'
+	write_fixtures
+	printf 'plugin  bad  1.0  active  https://example.test/x.zip  tree-sha256:%s\n' "$(zeros 64 0)" >>"$WORK/lock"
+	check_pins_run
+	truth 'check-pins refuses a zip without a sha256 pin' has "$R_RC:$R_ERR" '1:apvm-qa: a zip needs a sha256: checksum'
+	write_fixtures
+	printf 'ARG WP_CLI_VERSION=9.9.8\n' >>"$WORK/Dockerfile"
+	check_pins_run
+	truth 'check-pins refuses a repeated ARG' has "$R_RC:$R_ERR" "1:apvm-qa: $WORK/Dockerfile needs exactly one 'ARG WP_CLI_VERSION=<value>' line"
+	printf 'FROM scratch\n' >"$WORK/Dockerfile"
+	check_pins_run
+	truth 'check-pins refuses a missing ARG' has "$R_RC:$R_ERR" "1:apvm-qa: $WORK/Dockerfile needs exactly one 'ARG WP_CLI_VERSION=<value>' line"
+	run_cmd bash "$APVM_QA" check-pins "$WORK/lock"
+	truth 'check-pins refuses one argument' has "$R_RC:$R_ERR" '1:apvm-qa: usage: apvm-qa check-pins'
+	run_cmd bash "$APVM_QA" check-pins "$WORK/absent" "$WORK/Dockerfile"
+	truth 'check-pins refuses a missing lock' has "$R_RC:$R_ERR" "1:apvm-qa: missing lock $WORK/absent"
+	run_lib pins_of "$HERE/../plugins.lock" "$HERE/../Dockerfile"
+	_rows=$(sed 's/#.*//' "$HERE/../plugins.lock" | grep -c ' https://')
+	eq 'pins_of plugins.lock: every https row and WP-CLI' "$(printf '%s\n' "$R_OUT" | grep -c ' https://')" $((_rows + 1))
+	truth 'pins_of plugins.lock: WP-CLI from the Dockerfile' has "$R_OUT" 'wp-cli https://github.com/wp-cli/wp-cli/releases/download/'
+}
+
+# dockerfile_tests — the QA and target images carry the same WP-CLI pin (check-pins reads
+# only the QA one).
+dockerfile_tests() {
+	for _arg in WP_CLI_VERSION WP_CLI_SHA512; do
+		run_lib dockerfile_arg "$HERE/../Dockerfile" "$_arg"
+		_qa=$R_RC:$R_OUT
+		run_lib dockerfile_arg "$HERE/../../target/Dockerfile" "$_arg"
+		eq "target/Dockerfile $_arg equals qa/Dockerfile's" "$R_RC:$R_OUT" "$_qa"
+	done
+}
+
+# pins — runs every pinned-download test (they need bash, which apvm-qa.sh requires).
+pins() {
+	if ! command -v bash >/dev/null 2>&1; then
+		fail pins 'bash not found'
+		return
+	fi
+	make_stubs
+	fetch_tests
+	check_pins_tests
+	dockerfile_tests
+}

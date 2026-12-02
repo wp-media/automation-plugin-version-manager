@@ -13,6 +13,13 @@
 #                   timestamps).
 #   apvm-qa health  Exit 0 once started, sshd, nginx and php-fpm8.5 run and the site
 #                   answers 200.
+#   apvm-qa wp-cli  Build time: installs WP-CLI $WP_CLI_VERSION, checked against
+#                   $WP_CLI_SHA512 (the Dockerfile's ARGs).
+#   apvm-qa check-pins [LOCK DOCKERFILE]
+#                   Downloads every pinned zip of LOCK and the Dockerfile's WP-CLI and
+#                   compares them with their pins; writes nothing. Defaults: plugins.lock
+#                   and Dockerfile next to this script. Run on a host (CI: qa-pins.yml).
+#                   Exit 0 all match, 2 a mismatch, 3 only downloads failed, 1 error.
 set -euo pipefail
 
 readonly STATE_DIR=/var/lib/apvm-qa
@@ -60,13 +67,16 @@ random_secret() {
 # locks
 # ---------------------------------------------------------------------------
 
-# lock_rows — prints every row of both locks, comments and blank lines dropped.
+# lock_rows_of LOCK — prints LOCK's rows, comments and blank lines dropped.
+lock_rows_of() {
+	[[ -f $1 ]] || die "missing lock $1"
+	sed -e 's/#.*//' -e '/^[[:space:]]*$/d' "$1"
+}
+
+# lock_rows — prints every row of both locks.
 lock_rows() {
 	local lock
-	for lock in "${LOCKS[@]}"; do
-		[[ -f $lock ]] || die "missing lock $lock"
-		sed -e 's/#.*//' -e '/^[[:space:]]*$/d' "$lock"
-	done
+	for lock in "${LOCKS[@]}"; do lock_rows_of "$lock"; done
 }
 
 # parse_row ROW — sets KIND SLUG VERSION STATUS SOURCE CHECKSUM from a lock row; exits on
@@ -84,6 +94,120 @@ parse_row() {
 }
 
 # ---------------------------------------------------------------------------
+# pinned downloads
+# ---------------------------------------------------------------------------
+
+# download URL DEST — fetches URL to DEST with retries and timeouts; returns curl's status
+# (non-zero: the download failed, nothing was compared).
+download() {
+	curl -fsSL --retry 5 --retry-all-errors --connect-timeout 30 --max-time 600 -o "$2" "$1"
+}
+
+# pin_ok PIN — true when PIN is `sha256:<64 hex>` or `sha512:<128 hex>`.
+pin_ok() {
+	[[ $1 =~ ^sha256:[0-9a-f]{64}$ || $1 =~ ^sha512:[0-9a-f]{128}$ ]]
+}
+
+# digest_of PIN FILE — prints FILE's digest in PIN's form (`<algo>:<hex>`).
+digest_of() {
+	local algo=${1%%:*}
+	printf '%s:%s\n' "$algo" "$("${algo}sum" <"$2" | cut -d' ' -f1)"
+}
+
+# pin_lines PIN ACTUAL — prints the expected and actual digests of a mismatch.
+pin_lines() {
+	printf '  expected: %s\n  actual:   %s\n' "$1" "$2"
+}
+
+# fetch_pinned URL PIN DEST — downloads URL and moves it to DEST only when its digest
+# equals PIN; otherwise exits 1 naming the URL and both digests (DEST is never written).
+fetch_pinned() {
+	local part="$3.part" actual
+	pin_ok "$2" || die "bad pin '$2' for $1"
+	download "$1" "$part" || {
+		rm -f -- "$part"
+		die "download failed: $1"
+	}
+	actual=$(digest_of "$2" "$part")
+	if [[ $actual != "$2" ]]; then
+		rm -f -- "$part"
+		{ echo "pin mismatch for $1" && pin_lines "$2" "$actual"; } | sed 's/^/apvm-qa: /' >&2
+		exit 1
+	fi
+	mv -- "$part" "$3"
+}
+
+# fetch_zip URL CHECKSUM DEST — fetch_pinned for a lock zip, whose pin must be sha256.
+fetch_zip() {
+	[[ $2 =~ ^sha256: ]] || die "a zip needs a sha256: checksum ($1)"
+	fetch_pinned "$@"
+}
+
+# wp_cli_url VERSION — the WP-CLI release phar's URL.
+wp_cli_url() {
+	printf 'https://github.com/wp-cli/wp-cli/releases/download/v%s/wp-cli-%s.phar\n' "$1" "$1"
+}
+
+# wp_cli_pin VERSION SHA512 — prints `<url> sha512:<hex>`; exits on a malformed value.
+wp_cli_pin() {
+	[[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "bad WP-CLI version '$1'"
+	[[ $2 =~ ^[0-9a-f]{128}$ ]] || die "bad WP-CLI SHA-512 '$2'"
+	printf '%s sha512:%s\n' "$(wp_cli_url "$1")" "$2"
+}
+
+# dockerfile_arg DOCKERFILE NAME — prints the default of the one `ARG NAME=…` line.
+dockerfile_arg() {
+	local values
+	values=$(sed -n "s/^ARG $2=//p" "$1")
+	[[ -n $values && $values != *$'\n'* ]] || die "$1 needs exactly one 'ARG $2=<value>' line"
+	printf '%s\n' "$values"
+}
+
+# pins_of LOCK DOCKERFILE — prints `NAME URL PIN` per pinned download: LOCK's https rows
+# (core zip included), then the Dockerfile's WP-CLI; a git row prints `NAME - -` (its
+# repository is a build ARG, unknown here). Exits on a malformed row or ARG.
+pins_of() {
+	local row version sha
+	[[ -f $1 ]] || die "missing lock $1"
+	while IFS= read -r row; do
+		parse_row "$row"
+		case $SOURCE in
+		https://*)
+			[[ $CHECKSUM =~ ^sha256:[0-9a-f]{64}$ ]] || die "a zip needs a sha256: checksum ($SOURCE)"
+			printf '%s %s %s\n' "$SLUG" "$SOURCE" "$CHECKSUM"
+			;;
+		git:*) printf '%s - -\n' "$SLUG" ;;
+		core) ;;
+		*) die "unknown source '$SOURCE' for $SLUG" ;;
+		esac
+	done < <(lock_rows_of "$1")
+	# Called in $(…), which does not inherit errexit: stop on a bad ARG explicitly.
+	version=$(dockerfile_arg "$2" WP_CLI_VERSION) || exit 1
+	sha=$(dockerfile_arg "$2" WP_CLI_SHA512) || exit 1
+	printf 'wp-cli %s\n' "$(wp_cli_pin "$version" "$sha")"
+}
+
+# check_pin NAME URL PIN DIR — downloads URL into DIR and prints one result line (and the
+# digests of a mismatch). Returns 0 match, 2 mismatch, 3 download failed.
+check_pin() {
+	local file="$4/download" actual rc=0
+	rm -f -- "$file"
+	download "$2" "$file" || rc=$?
+	if ((rc != 0)); then
+		printf 'FAILED    %s %s (download failed, curl exit %s)\n' "$1" "$2" "$rc"
+		return 3
+	fi
+	actual=$(digest_of "$3" "$file")
+	if [[ $actual == "$3" ]]; then
+		printf 'ok        %s %s\n' "$1" "$2"
+		return 0
+	fi
+	printf 'MISMATCH  %s %s\n' "$1" "$2"
+	pin_lines "$3" "$actual"
+	return 2
+}
+
+# ---------------------------------------------------------------------------
 # image stage
 # ---------------------------------------------------------------------------
 
@@ -94,13 +218,6 @@ setup_login_user() {
 	groupadd -f lxd
 	groupadd -f netdev
 	usermod -aG root,www-data,lxd,netdev "$LOGIN_USER"
-}
-
-# fetch_zip URL CHECKSUM DEST — downloads URL to DEST and checks its `sha256:<hex>`.
-fetch_zip() {
-	[[ $2 =~ ^sha256:[0-9a-f]{64}$ ]] || die "a zip needs a sha256: checksum ($1)"
-	curl -fsSL --retry 5 --retry-all-errors -o "$3" "$1"
-	echo "${2#sha256:}  $3" | sha256sum -c --quiet - || die "SHA-256 mismatch for $1"
 }
 
 # install_core ROW_URL CHECKSUM — lays the WordPress core zip out as the site root.
@@ -435,6 +552,47 @@ cmd_health() {
 			-H "Host: 127.0.0.1:${APVM_E2E_QA_HTTP_PORT:-}" http://127.0.0.1/) == 200 ]]
 }
 
+# ---------------------------------------------------------------------------
+# wp-cli, check-pins
+# ---------------------------------------------------------------------------
+
+# cmd_wp_cli — installs WP-CLI from the build ARGs WP_CLI_VERSION and WP_CLI_SHA512.
+cmd_wp_cli() {
+	local pin
+	pin=$(wp_cli_pin "${WP_CLI_VERSION:-}" "${WP_CLI_SHA512:-}")
+	fetch_pinned "${pin% *}" "${pin#* }" /usr/local/bin/wp
+	chmod 0755 /usr/local/bin/wp
+}
+
+# cmd_check_pins [LOCK DOCKERFILE] — checks every pin (pins_of) against upstream. Exit 0
+# all match, 2 any mismatch (download failures listed too), 3 only download failures.
+cmd_check_pins() {
+	local here pins tmp name url pin rc mismatched=0 failed=0
+	(($# == 0 || $# == 2)) || die "usage: apvm-qa check-pins [LOCK DOCKERFILE]"
+	here=$(dirname -- "${BASH_SOURCE[0]}")
+	pins=$(pins_of "${1:-$here/plugins.lock}" "${2:-$here/Dockerfile}")
+	tmp=$(mktemp -d)
+	# shellcheck disable=SC2064 # expand now: tmp is local
+	trap "rm -rf -- $(printf '%q' "$tmp")" EXIT
+	while read -r name url pin; do
+		if [[ $url == - ]]; then
+			printf 'skip      %s (git source: its repository is a build ARG)\n' "$name"
+			continue
+		fi
+		rc=0
+		check_pin "$name" "$url" "$pin" "$tmp" || rc=$?
+		case $rc in
+		0) ;;
+		2) mismatched=$((mismatched + 1)) ;;
+		3) failed=$((failed + 1)) ;;
+		*) die "check_pin returned $rc" ;;
+		esac
+	done <<<"$pins"
+	printf 'check-pins: %s mismatched, %s failed to download\n' "$mismatched" "$failed"
+	if ((mismatched)); then return 2; fi
+	if ((failed)); then return 3; fi
+}
+
 main() {
 	local command=${1:-}
 	[[ $# -gt 0 ]] && shift
@@ -443,8 +601,11 @@ main() {
 	start) cmd_start ;;
 	reset) cmd_reset ;;
 	health) cmd_health ;;
-	*) die "usage: apvm-qa image | start | reset | health" ;;
+	wp-cli) cmd_wp_cli ;;
+	check-pins) cmd_check_pins "$@" ;;
+	*) die "usage: apvm-qa image | start | reset | health | wp-cli | check-pins [LOCK DOCKERFILE]" ;;
 	esac
 }
 
-main "$@"
+# Tests source this file with APVM_QA_LIB=1 to call single functions.
+[[ ${APVM_QA_LIB:-} == 1 ]] || main "$@"
