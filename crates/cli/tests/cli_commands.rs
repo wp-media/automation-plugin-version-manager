@@ -7,6 +7,9 @@
 
 mod common;
 
+use std::path::Path;
+use std::process::Command;
+
 use common::{Sandbox, assert_exit, stderr, stdout};
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -256,6 +259,179 @@ fn build_rejects_warm_cache_combined_with_no_cache() {
         "{}",
         stderr(&out)
     );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// build --repo — local repositories, up to the point a real build would start
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Run `git` with `args` in `dir`, isolated from the developer's git
+/// configuration, and require success.
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "init.defaultBranch=main",
+        ])
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .expect("git runs");
+    assert!(out.status.success(), "git {args:?}: {}", stderr(&out));
+}
+
+/// A repository at `dir` with one commit (a `README` and `sub/f`), and
+/// `origin` set to `origin` when given. Not a plugin: it has none of a
+/// builder's identity files, so a build that gets that far stops there.
+fn scratch_repo(dir: &Path, origin: Option<&str>) {
+    std::fs::create_dir_all(dir.join("sub")).expect("repo dirs");
+    std::fs::write(dir.join("README"), "fixture\n").expect("README");
+    std::fs::write(dir.join("sub").join("f"), "f\n").expect("sub/f");
+    git(dir, &["init", "-q"]);
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-q", "-m", "init"]);
+    if let Some(url) = origin {
+        git(dir, &["remote", "add", "origin", url]);
+    }
+}
+
+/// Require that the sandbox's cache holds no build: at most the empty
+/// database and lock file `apvm` creates at startup, no artifact.
+fn assert_no_cached_builds(sandbox: &Sandbox) {
+    let Ok(entries) = std::fs::read_dir(sandbox.cache_env_dir()) else {
+        return;
+    };
+    for entry in entries {
+        let name = entry.expect("cache entry").file_name();
+        let name = name.to_string_lossy();
+        assert!(
+            name == ".apvm.lock" || name.starts_with("apvm.db"),
+            "local builds are never cached, found {name}"
+        );
+    }
+}
+
+#[test]
+fn build_repo_flag_rules_are_usage_errors() {
+    for args in [
+        &["build", "wp-rocket", "HEAD", "--repo", ".", "--warm-cache"][..],
+        &["build", "wp-rocket", "HEAD", "--uncommitted"][..],
+    ] {
+        let out = Sandbox::new().run(args);
+        assert_exit(&out, 2);
+        assert!(stdout(&out).is_empty(), "{args:?}: {}", stdout(&out));
+    }
+}
+
+#[test]
+fn build_repo_outside_a_repository_fails_before_anything_runs() {
+    let sandbox = Sandbox::new();
+    let plain = sandbox.scratch().join("plain");
+    std::fs::create_dir(&plain).expect("plain dir");
+    let plain_arg = plain.to_str().expect("UTF-8 temp path");
+    let out = sandbox.run(&["build", "wp-rocket", "HEAD", "out", "--repo", plain_arg]);
+    assert_exit(&out, 1);
+    let err = stderr(&out);
+    assert!(
+        err.contains("Local repository") && err.contains(plain_arg),
+        "{err}"
+    );
+    assert!(
+        !stdout(&out).contains("Building"),
+        "refused before the header: {}",
+        stdout(&out)
+    );
+    assert!(!sandbox.cwd().join("out").exists());
+    assert_no_cached_builds(&sandbox);
+}
+
+#[test]
+fn build_repo_untrusted_without_a_terminal_is_refused_naming_trust_fork() {
+    let sandbox = Sandbox::new();
+    let repo = sandbox.scratch().join("repo");
+    scratch_repo(&repo, Some("https://github.com/jay23606/wp-rocket.git"));
+    let repo_arg = repo.to_str().expect("UTF-8 temp path");
+    // git reports the root with symlinks resolved (macOS: /var → /private/var).
+    let root = repo.canonicalize().expect("root");
+    let root = root.to_str().expect("UTF-8 temp path");
+    let out = sandbox.run(&["build", "wp-rocket", "HEAD", "out", "--repo", repo_arg]);
+    assert_exit(&out, 1);
+    let err = stderr(&out);
+    assert!(
+        err.contains(&format!(
+            "Local repository '{root}' is not a clone of wp-media/wp-rocket \
+             (origin: https://github.com/jay23606/wp-rocket.git); re-run with --trust-fork \
+             to build it"
+        )),
+        "{err}"
+    );
+    assert!(!err.contains("Build it? [y/N]"), "never asked blind: {err}");
+    assert!(
+        stdout(&out).contains(&format!("(local: {root})")),
+        "{}",
+        stdout(&out)
+    );
+    assert!(!sandbox.cwd().join("out").exists(), "nothing was built");
+    assert_no_cached_builds(&sandbox);
+}
+
+#[test]
+fn build_repo_with_trust_fork_builds_without_asking() {
+    let sandbox = Sandbox::new();
+    let repo = sandbox.scratch().join("repo");
+    scratch_repo(&repo, None);
+    let repo_arg = repo.to_str().expect("UTF-8 temp path");
+    let root = repo.canonicalize().expect("root");
+    let root = root.to_str().expect("UTF-8 temp path");
+    let out = sandbox.run(&[
+        "build",
+        "wp-rocket",
+        "HEAD",
+        "out",
+        "--repo",
+        repo_arg,
+        "--uncommitted",
+        "--trust-fork",
+    ]);
+    // Approved: cloned and checked out, then stopped by the identity check
+    // (the fixture is not WP Rocket), so no plugin toolchain is needed.
+    assert_exit(&out, 1);
+    let err = stderr(&out);
+    assert!(err.contains("is not a wp-rocket repository"), "{err}");
+    assert!(!err.contains("--trust-fork"), "{err}");
+    assert!(
+        stdout(&out).contains(&format!("(local: {root}, + uncommitted changes)")),
+        "{}",
+        stdout(&out)
+    );
+    assert_no_cached_builds(&sandbox);
+}
+
+#[test]
+fn build_repo_relative_subdirectory_uses_and_shows_the_repository_root() {
+    let sandbox = Sandbox::new();
+    let repo = sandbox.cwd().join("repo");
+    scratch_repo(&repo, Some("https://github.com/wp-media/wp-rocket.git"));
+    let out = sandbox.run(&["build", "wp-rocket", "HEAD", "out", "--repo", "repo/sub"]);
+    // Trusted (the registry origin): no question, stopped by the identity
+    // check.
+    assert_exit(&out, 1);
+    let root = repo.canonicalize().expect("root");
+    let text = stdout(&out);
+    assert!(
+        text.contains("  Reference: commit ")
+            && text.contains(&format!("(local: {})", root.display())),
+        "{text}"
+    );
+    let err = stderr(&out);
+    assert!(err.contains("is not a wp-rocket repository"), "{err}");
+    assert!(!err.contains("--trust-fork"), "{err}");
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

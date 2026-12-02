@@ -49,7 +49,9 @@ source arguments `apvm wp install` shares to install a build on sites
 | `--variants <LIST>` |       | Comma-separated variants (e.g., `free,pro-en`)                             |
 | `--no-cache`        |       | Bypass the artifact cache for this build (still warms it)                  |
 | `--warm-cache`      |       | Prime the cache without writing to `[OUTPUT]` (conflicts with `--no-cache`) |
-| `--trust-fork`      |       | Build code that doesn't come from the registry repository (fork PRs) without asking |
+| `--trust-fork`      |       | Build code that doesn't come from the registry repository (fork PRs; `--repo` clones of another origin) without asking |
+| `--repo <DIR>`      |       | Build `<GIT_REF>` from a local clone instead of GitHub (never cached; conflicts with `--warm-cache`). See [Local repository builds](#local-repository-builds) |
+| `--uncommitted`     |       | With `--repo`: add staged, unstaged and untracked (not ignored) changes on top of `HEAD` (requires `--repo`) |
 | `--verbose`         |       | Show full command output instead of spinner                                |
 
 Each artifact's provenance is shown after a build (`built`, `cache`, or
@@ -116,6 +118,51 @@ resolved; building its current head <sha>`); a fork PR fails instead (`PR #N:
 the fetched refs/pull/N/head doesn't contain resolved commit <sha> (the PR was
 pushed to, or GitHub hasn't updated the ref yet); …`): only the resolved commit
 is ever built.
+
+### Local repository builds
+
+`--repo <DIR>` builds from a local clone: `<GIT_REF>` is resolved there
+(`HEAD`, `HEAD~2`, a branch, a tag, a SHA, `origin/x`; see
+[git-refs](../../.claude/skills/apvm-cli/references/git-refs.md#local-repository-refs---repo)),
+`pr:`/`release:` are refused. `<DIR>` may be any directory inside the clone
+(relative to the current directory); its repository's root is used and shown:
+`Reference: branch 'feature-x' @ abc1234 (local: /src/wp-rocket)`. The clone is
+only read: the build runs in a private temp clone, without a GitHub token, and
+it must hold the plugin (`Local repository '<root>' is not a wp-rocket
+repository: wp-rocket.php missing at the built commit …` otherwise). Local
+builds are **never cached** (no lookup, reuse or store): the summary says
+`Source: not cached (local build)`.
+
+`--uncommitted` adds staged, unstaged and untracked (not ignored) changes on
+top of `HEAD` (`<GIT_REF>` must resolve to `HEAD`'s commit), reported as
+`⚠ Building with uncommitted changes: N modified (P MB patch), M untracked
+files (U MB); this build is not reproducible and is not cached`. Untracked
+symlinks, nested git repositories and changed submodules are skipped with a
+warning; symlinks that resolve outside the repository (or into `.git`) refuse
+the build, **committed ones included**; files marked assume-unchanged or
+skip-worktree are built as committed (warning); only committed
+`.gitattributes` rules apply to line endings.
+
+**Trust:** building runs the clone's npm/composer scripts with your
+permissions, so a clone that may not hold the registry repository's code asks
+first, like a fork PR, before anything is cloned or run: no `origin`, an
+`origin` (after `insteadOf`) other than `github.com/<owner>/<repo>`, or a local
+branch at the built commit that tracks a PR ref (`gh pr checkout`) or a remote
+that is not the plugin's repository. apvm prints e.g. `⚠  /src/wp-rocket is not
+a clone of wp-media/wp-rocket (origin: https://github.com/jay23606/wp-rocket).`,
+what that means and the commit, then `Build it? [y/N]`; a yes approves that
+commit for this run (with `--uncommitted`: `HEAD`). Without a terminal it fails
+with `Local repository '<root>' <reason>; re-run with --trust-fork to build
+it`; `--trust-fork` builds without asking. An approved untrusted build runs
+without credential variables. Not detected (a heuristic, not a security
+boundary): fork code fetched by hand without tracking, merged into another
+branch, checked out as a detached `HEAD`, or an older commit of a PR branch. A
+renamed GitHub repository with an old `origin` URL asks (false positive).
+
+```sh
+apvm build wp-rocket HEAD ./out --repo ~/src/wp-rocket
+apvm build backwpup HEAD --repo . --uncommitted
+```
 
 ### Special Keyword Refs
 

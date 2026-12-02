@@ -3,10 +3,12 @@
 //! Handles building plugins from git references (PR, branch, tag, commit).
 //! Provides visual progress via an indicatif spinner in normal mode, or
 //! full output in verbose mode (`-v`/`--verbose`). Code that does not come
-//! from the plugin's registry repository (a fork PR) is built only once the
-//! user approves it ([`approval`]) or passes `--trust-fork`.
+//! from the plugin's registry repository (a fork PR, a `--repo` clone of
+//! another origin) is built only once the user approves it ([`approval`])
+//! or passes `--trust-fork`. `--repo` builds from a local clone ([`local`]).
 
 mod approval;
+mod local;
 
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -18,7 +20,8 @@ use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use apvm_core::build::plugins::VersionRequirement;
 use apvm_core::build::progress::{BuildEvent, ClosureReporter};
 use apvm_core::{
-    Apvm, ArtifactOrigin, ForkApproval, ProducedArtifact, RefSource, ResolvedRef, Result,
+    Apvm, ArtifactOrigin, ForkApproval, LocalOrigin, ProducedArtifact, RefSource, ResolvedRef,
+    Result,
 };
 use apvm_sites::printable;
 
@@ -76,6 +79,35 @@ pub use approval::BuildFailure;
   \x1b[1mAny (includes prereleases):\x1b[0m
     release:latest          Very latest non-draft release
     release:previous-latest Previous non-draft release
+
+\x1b[1;4mLocal repository (--repo <DIR>):\x1b[0m
+
+  Builds <GIT_REF> from a local clone instead of GitHub; the clone is only
+  read (the build runs in a temp clone). <DIR> may be any directory inside
+  it (relative to the current directory): its repository's root is used
+  and shown in the Reference line. Local builds are never cached.
+
+    HEAD, branch:x, tag:x, commit:abc1234, a SHA, origin/x, HEAD~2
+                      Resolved in the clone (bare name: tag, then branch,
+                      then commit); pr: and release: are refused
+    --uncommitted     Adds staged, unstaged and untracked (not ignored)
+                      changes on top of HEAD (<GIT_REF> must be HEAD's commit)
+
+  --uncommitted: untracked symlinks are skipped (warning); it refuses
+  symlinks that resolve outside the repository, including committed ones;
+  files marked assume-unchanged/skip-worktree are built as committed
+  (warning); only committed .gitattributes rules apply to line endings.
+
+  Trust: a clone whose 'origin' is missing or is not the plugin's GitHub
+  repository, or whose built commit is the tip of a branch tracking a PR
+  ref (gh pr checkout) or a remote that is not the plugin's repository,
+  asks first (see --trust-fork).
+  Not detected: fork code fetched without tracking, merged into another
+  branch, checked out detached, or an older commit of a PR branch.
+
+  Examples:
+    apvm build wp-rocket HEAD ./out --repo ~/src/wp-rocket
+    apvm build backwpup HEAD --repo . --uncommitted
 ")]
 pub struct BuildArgs {
     /// What to build: the plugin, the git reference, `--ver`,
@@ -103,8 +135,8 @@ pub struct BuildArgs {
     #[arg(long = "warm-cache", conflicts_with = "no_cache")]
     pub warm_cache: bool,
 
-    /// Build code that doesn't come from the registry repository (fork PRs)
-    /// without asking
+    /// Build code that doesn't come from the registry repository (fork PRs;
+    /// `--repo` clones of another origin) without asking
     ///
     /// Without it, apvm shows where such code comes from and its commit, and
     /// asks `[y/N]` before anything is cloned or run (default No); a yes
@@ -115,6 +147,27 @@ pub struct BuildArgs {
     /// (`GITHUB_TOKEN`, `SSH_AUTH_SOCK`, …), but it is not a sandbox.
     #[arg(long = "trust-fork")]
     pub trust_fork: bool,
+
+    /// Build from this local clone instead of GitHub (never cached)
+    ///
+    /// <GIT_REF> is resolved in the clone (`HEAD`, a branch, a tag, a SHA,
+    /// `origin/x`); the clone is only read. Any directory inside it works
+    /// (relative to the current directory): the repository's root is used
+    /// and shown. A clone that may not hold the registry repository's code
+    /// asks first (see `--trust-fork`). Conflicts with `--warm-cache`.
+    #[arg(long, value_name = "DIR", conflicts_with = "warm_cache")]
+    pub repo: Option<PathBuf>,
+
+    /// With `--repo`: add staged, unstaged and untracked (not ignored)
+    /// changes on top of HEAD
+    ///
+    /// <GIT_REF> must resolve to HEAD's commit. Untracked symlinks are
+    /// skipped; symlinks that resolve outside the repository, committed
+    /// ones included, refuse the build; assume-unchanged/skip-worktree
+    /// files are built as committed (warning); only committed
+    /// `.gitattributes` rules apply to line endings.
+    #[arg(long, requires = "repo")]
+    pub uncommitted: bool,
 }
 
 /// What one run of `apvm build` builds, fixed before the first attempt and
@@ -128,6 +181,8 @@ struct Job {
     git_ref: String,
     /// The absolute output directory (empty when warming).
     output_dir: PathBuf,
+    /// `--repo`: the local repository (its root), else `None`.
+    local: Option<LocalOrigin>,
 }
 
 /// What to build: the source arguments `apvm build` and `apvm wp install
@@ -238,12 +293,14 @@ impl BuildArgs {
     ///
     /// In normal mode, displays a spinner with step descriptions.
     /// In verbose mode (`-v`), prints full command details and output.
-    /// A fork PR is asked about first ([`approval::run_approved`]).
+    /// A fork PR or an untrusted `--repo` clone is asked about first
+    /// ([`approval::run_approved`]).
     ///
     /// # Errors
     ///
     /// [`BuildFailure::NotApproved`] when untrusted code was not approved;
-    /// [`BuildFailure::Core`] for any core error.
+    /// [`BuildFailure::Core`] for any core error (an unusable `--repo`
+    /// among them, before anything is printed).
     pub async fn execute(
         &self,
         apvm: &Apvm,
@@ -253,13 +310,19 @@ impl BuildArgs {
         let project = apvm.registry.get(&self.plugin)?;
         let builder = project.builder.as_ref();
 
-        // 2. Determine version: pass only the user's explicit --ver to core.
-        //    Builder defaults (e.g., 9.99.99) are handled by core's resolve_version()
-        //    so that download_release() can distinguish "user provided" from "no version".
-        let version = self.version.clone();
+        // 1b. `--repo`: its work-tree root, shown in the Reference line and
+        //     built as is (a parent repository found from a subdirectory is
+        //     therefore visible).
+        let local = match &self.repo {
+            Some(dir) => Some(local::open(dir, self.uncommitted).await?),
+            None => None,
+        };
 
-        // 3. Check for unnecessary version parameter. Captured as a bool (not
-        //    just a warning) so the header below can skip echoing a value that
+        // 2. What to build: version, variants, output and ref (`job`).
+        let job = self.job(builder, local);
+
+        // 3. Flag parameters the plugin ignores. Captured as bools (not just
+        //    warnings) so the header below can skip echoing a value that
         //    will not be honored.
         let version_ignored = self.version_ignored(builder);
         if version_ignored {
@@ -268,12 +331,6 @@ impl BuildArgs {
                 self.plugin
             );
         }
-
-        // 4. Determine variants (CLI arg > builder default > all)
-        let variants = self.resolve_variants(builder);
-
-        // 5. Check for unnecessary variants parameter (same treatment as
-        //    version above).
         let variants_ignored = self.variants_ignored(builder);
         if variants_ignored {
             eprintln!(
@@ -281,41 +338,26 @@ impl BuildArgs {
                 self.plugin
             );
         }
-
-        // 6. Resolve output directory to an absolute path. Warming delivers
-        //    nothing, so an explicitly passed output directory is accepted but
-        //    ignored — flagged with a warning rather than rejected outright.
-        //    canonicalize() expands "." to a full path and resolves symlinks.
+        // Warming delivers nothing, so an explicitly passed output directory
+        // is accepted but ignored — flagged with a warning rather than
+        // rejected outright.
         if self.warm_cache && self.output_was_explicit() {
             eprintln!(
                 "Note: output directory '{}' is ignored with --warm-cache (nothing is delivered)",
                 self.output.display()
             );
         }
-        let output_dir = if self.warm_cache {
-            PathBuf::new()
-        } else {
-            self.output.canonicalize().unwrap_or_else(|_| {
-                // If canonicalize fails (path doesn't exist), use absolute path
-                std::env::current_dir()
-                    .map(|cwd| cwd.join(&self.output))
-                    .unwrap_or_else(|_| self.output.clone())
-            })
-        };
 
-        // 7. Normalize the git ref
-        let git_ref = self.normalize_ref();
-
-        // 8. Show what we're doing.
+        // 4. Show what we're doing.
         if self.warm_cache {
-            println!("Warming cache for {} from {}", self.plugin, git_ref);
+            println!("Warming cache for {} from {}", self.plugin, job.git_ref);
         } else {
-            println!("Building {} from {}", self.plugin, git_ref);
+            println!("Building {} from {}", self.plugin, job.git_ref);
         }
         // Only echo parameters that will actually be honored — one that was
         // just flagged as ignored above must not then appear here as if it
         // were in effect.
-        if let Some(ref v) = version
+        if let Some(ref v) = job.version
             && !version_ignored
         {
             // Echoed before the core validates it, so escape: a newline or
@@ -323,24 +365,18 @@ impl BuildArgs {
             // TTY. Identity for every accepted version.
             println!("  Version: {}", v.escape_debug());
         }
-        if !variants.is_empty() && !variants_ignored {
-            println!("  Variants: {}", variants.join(", "));
+        if !job.variants.is_empty() && !variants_ignored {
+            println!("  Variants: {}", job.variants.join(", "));
         }
         // Warming has no output directory to report.
         if !self.warm_cache {
-            println!("  Output: {}", output_dir.display());
+            println!("  Output: {}", job.output_dir.display());
         }
         // The resolved reference (branch/tag/commit/PR/release) is printed once
         // it is known — inside the build, via the ReferenceResolved event — so
-        // it joins this header block above the spinner. A blank line is emitted
-        // before the results summary instead of here.
+        // it joins this header block above the spinner (with the `--repo`
+        // root). A blank line is emitted before the results summary instead.
 
-        let job = Job {
-            version,
-            variants,
-            git_ref,
-            output_dir,
-        };
         let registry = format!("{}/{}", project.owner, project.repo);
         let mut ask = |question: &str| {
             approval::ask_if_visible(std::io::stderr().is_terminal(), question, |question| {
@@ -355,7 +391,7 @@ impl BuildArgs {
         )
         .await?;
 
-        // 10. Show results. A blank line separates the live/header area from
+        // 5. Show results. A blank line separates the live/header area from
         //     the summary, which differs for a build vs. a cache warm.
         println!();
         if self.warm_cache {
@@ -365,6 +401,44 @@ impl BuildArgs {
         }
 
         Ok(())
+    }
+
+    /// What this run builds, the same way for registry and `--repo`
+    /// builds: only the explicit `--ver` (core applies the builder's default,
+    /// so a release download can tell "user provided" from "none"), the
+    /// variants ([`resolve_variants`](Self::resolve_variants)), the
+    /// normalized ref, and the absolute output directory (empty when
+    /// warming).
+    ///
+    /// # Arguments
+    ///
+    /// * `builder` - The plugin's builder (its default variants)
+    /// * `local` - The `--repo` repository, if any
+    fn job(
+        &self,
+        builder: &dyn apvm_core::build::plugins::Builder,
+        local: Option<LocalOrigin>,
+    ) -> Job {
+        Job {
+            version: self.version.clone(),
+            variants: self.resolve_variants(builder),
+            git_ref: self.normalize_ref(),
+            output_dir: self.absolute_output(),
+            local,
+        }
+    }
+
+    /// The output directory as an absolute path (symlinks resolved when it
+    /// exists, else joined to the current directory); empty when warming.
+    fn absolute_output(&self) -> PathBuf {
+        if self.warm_cache {
+            return PathBuf::new();
+        }
+        self.output.canonicalize().unwrap_or_else(|_| {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(&self.output))
+                .unwrap_or_else(|_| self.output.clone())
+        })
     }
 
     /// One attempt at the build under `approval`, with its progress display:
@@ -395,12 +469,15 @@ impl BuildArgs {
         let shown = move |event: &BuildEvent| {
             show_reference || !matches!(event, BuildEvent::ReferenceResolved { .. })
         };
+        let suffix = job.local.as_ref().map(local::suffix).unwrap_or_default();
         if verbose {
             // Verbose mode: print everything, no spinner
-            let reporter = ClosureReporter::new(move |event: &BuildEvent| {
-                if shown(event) {
-                    verbose_event(event);
+            let reporter = ClosureReporter::new(move |event: &BuildEvent| match event {
+                BuildEvent::ReferenceResolved { resolved } if shown(event) => {
+                    eprintln!("Reference: {}{suffix}", reference_line(resolved));
                 }
+                _ if shown(event) => verbose_event(event),
+                _ => {}
             });
             return self.dispatch(apvm, job, approval, &reporter).await;
         }
@@ -412,7 +489,7 @@ impl BuildArgs {
             let sp = spinner.clone();
             move |event: &BuildEvent| {
                 if shown(event) {
-                    spinner_event(&sp, event, &|line| println!("  Reference: {line}"));
+                    spinner_event(&sp, event, &|line| println!("  Reference: {line}{suffix}"));
                 }
             }
         });
@@ -426,8 +503,8 @@ impl BuildArgs {
     ///
     /// Warming builds a [`apvm_core::WarmRequest`] (no output directory, no
     /// `--no-cache`, version always pinned) and delivers nothing to
-    /// `output_dir`; a build builds a [`apvm_core::BuildRequest`] with the
-    /// per-invocation cache overrides. Both return a
+    /// `output_dir`; a build builds a [`apvm_core::BuildRequest`]
+    /// ([`build_request`](Self::build_request)). Both return a
     /// [`apvm_core::BuildOutput`].
     async fn dispatch(
         &self,
@@ -443,17 +520,31 @@ impl BuildArgs {
                 .fork_approval(approval);
             apvm.warm_cache(request, reporter).await
         } else {
-            let request = apvm_core::BuildRequest::new(
-                self.plugin.clone(),
-                job.git_ref.clone(),
-                job.output_dir.clone(),
-            )
-            .version(job.version.clone())
-            .variants(job.variants.clone())
-            .no_cache(self.no_cache)
-            .fork_approval(approval);
-            apvm.build(request, reporter).await
+            apvm.build(self.build_request(job, approval), reporter)
+                .await
         }
+    }
+
+    /// The core request of a build: the job's version, variants (the same
+    /// resolved set for registry and `--repo` builds) and output, the
+    /// per-invocation cache override, `approval`, and the local repository
+    /// for `--repo`.
+    ///
+    /// # Arguments
+    ///
+    /// * `job` - What to build
+    /// * `approval` - The approval of untrusted code
+    fn build_request(&self, job: &Job, approval: ForkApproval) -> apvm_core::BuildRequest {
+        apvm_core::BuildRequest::new(
+            self.plugin.clone(),
+            job.git_ref.clone(),
+            job.output_dir.clone(),
+        )
+        .version(job.version.clone())
+        .variants(job.variants.clone())
+        .no_cache(self.no_cache)
+        .fork_approval(approval)
+        .local(job.local.as_ref().map(local::source))
     }
 
     /// Print a one-line notice when the build rewrote the plugin's source
@@ -599,15 +690,21 @@ pub(crate) fn spinner_event(sp: &ProgressBar, event: &BuildEvent, reference: &dy
     }
 }
 
-/// The results summary of a normal build: `Build complete: <reference>`,
-/// commit, version, a version override, each artifact with its origin,
-/// then `Source: <provenance>` ([`source_summary`]); one line each.
+/// The results summary of a normal build: `Build complete: <reference>`
+/// (with ` (local: …)` for a `--repo` build), commit, version, a version
+/// override, each artifact with its origin, then `Source: <provenance>`
+/// ([`source_summary`]; `not cached (local build)` for `--repo`); one line
+/// each.
 ///
 /// # Arguments
 ///
 /// * `result` - The build's output
 pub(crate) fn build_summary(result: &apvm_core::BuildOutput) -> String {
-    let mut text = format!("Build complete: {}\n", printable(&result.description()));
+    let suffix = result.local.as_ref().map(local::suffix).unwrap_or_default();
+    let mut text = format!(
+        "Build complete: {}{suffix}\n",
+        printable(&result.description())
+    );
     text.push_str(&format!("  Commit:  {}\n", result.commit_short));
     text.push_str(&format!("  Version: {}\n", result.result.version));
     if let Some(line) = version_override_line(result) {
@@ -623,10 +720,11 @@ pub(crate) fn build_summary(result: &apvm_core::BuildOutput) -> String {
             artifact.filename
         ));
     }
-    text.push_str(&format!(
-        "  Source: {}\n",
-        source_summary(&result.result.artifacts)
-    ));
+    let source = match result.local {
+        Some(_) => local::SOURCE_SUMMARY.to_string(),
+        None => source_summary(&result.result.artifacts),
+    };
+    text.push_str(&format!("  Source: {source}\n"));
     text
 }
 
@@ -782,6 +880,8 @@ mod tests {
             output: PathBuf::from("."),
             warm_cache: false,
             trust_fork: false,
+            repo: None,
+            uncommitted: false,
         }
     }
 
@@ -923,6 +1023,104 @@ mod tests {
         ])
         .expect("--trust-fork with --warm-cache must parse");
         assert!(cli.args.trust_fork && cli.args.warm_cache);
+    }
+
+    #[test]
+    fn repo_conflicts_with_warm_cache_and_uncommitted_requires_repo() {
+        let res = WarmTestCli::try_parse_from([
+            "apvm",
+            "wp-rocket",
+            "HEAD",
+            "--repo",
+            ".",
+            "--warm-cache",
+        ]);
+        let error = res.err().expect("--repo must conflict with --warm-cache");
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        let res = WarmTestCli::try_parse_from(["apvm", "wp-rocket", "HEAD", "--uncommitted"]);
+        let error = res.err().expect("--uncommitted must require --repo");
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+    }
+
+    #[test]
+    fn repo_parses_with_uncommitted_output_and_trust_fork() {
+        let cli = WarmTestCli::try_parse_from([
+            "apvm",
+            "wp-rocket",
+            "HEAD",
+            "./out",
+            "--repo",
+            "../src/wp-rocket",
+            "--uncommitted",
+            "--trust-fork",
+            "--no-cache",
+        ])
+        .expect("a local build must parse");
+        assert_eq!(cli.args.repo, Some(PathBuf::from("../src/wp-rocket")));
+        assert!(cli.args.uncommitted && cli.args.trust_fork);
+        assert_eq!(cli.args.output, PathBuf::from("./out"));
+        let cli = WarmTestCli::try_parse_from(["apvm", "wp-rocket", "HEAD"])
+            .expect("a registry build must parse");
+        assert_eq!(cli.args.repo, None);
+        assert!(!cli.args.uncommitted);
+    }
+
+    /// The `--repo` origin in these tests.
+    fn local_origin(uncommitted: bool) -> LocalOrigin {
+        LocalOrigin {
+            repo_dir: PathBuf::from("/src/backwpup"),
+            uncommitted,
+        }
+    }
+
+    #[test]
+    fn a_repo_build_requests_the_builders_default_variants_like_a_registry_build() {
+        let builder = apvm_core::build::plugins::BackWPupBuilder;
+        let defaults: Vec<String> = apvm_core::build::plugins::Builder::default_variants(&builder)
+            .iter()
+            .map(|v| v.to_string())
+            .collect();
+        assert!(!defaults.is_empty(), "BackWPup has default variants");
+        let args = build_args("HEAD");
+        let registry = args.build_request(&args.job(&builder, None), ForkApproval::Deny);
+        let job = args.job(&builder, Some(local_origin(true)));
+        let request = args.build_request(&job, ForkApproval::Deny);
+        assert_eq!(request.variants, defaults);
+        assert_eq!(request.variants, registry.variants);
+        assert_eq!(
+            request.local,
+            Some(apvm_core::LocalSource::new("/src/backwpup").uncommitted(true))
+        );
+        assert_eq!(registry.local, None);
+        // Explicit variants win for both alike.
+        let mut args = build_args("HEAD");
+        args.variants = Some(vec!["pro-de".to_string()]);
+        let job = args.job(&builder, Some(local_origin(false)));
+        assert_eq!(
+            args.build_request(&job, ForkApproval::Deny).variants,
+            ["pro-de"]
+        );
+    }
+
+    #[test]
+    fn build_request_carries_the_approval_and_no_cache() {
+        let mut args = build_args("HEAD");
+        args.no_cache = true;
+        let job = args.job(
+            &apvm_core::build::plugins::WpRocketBuilder,
+            Some(local_origin(false)),
+        );
+        let request = args.build_request(&job, ForkApproval::Commit("abc".to_string()));
+        assert_eq!(
+            request.fork_approval,
+            ForkApproval::Commit("abc".to_string())
+        );
+        assert!(request.no_cache);
+        assert_eq!(request.git_ref, "HEAD");
+        assert!(request.output_dir.is_absolute());
     }
 
     #[test]
@@ -1164,6 +1362,50 @@ mod tests {
             line,
             "PR #7 (fork: evil:fix\\u{202e}gpj.exe\\u{1b}[31m) @ a219de9"
         );
+    }
+
+    /// A built output of `branch 'develop' @ 3fb4102` with one artifact,
+    /// from `local` when set.
+    fn output(local: Option<LocalOrigin>) -> apvm_core::BuildOutput {
+        let sha = "3fb4102e5967d1a088916fc8f70e8034765b8455";
+        apvm_core::BuildOutput {
+            result: apvm_core::build::BuildResult::new(
+                vec![artifact(ArtifactOrigin::Built)],
+                PathBuf::from("/out"),
+                "3.20.0".to_string(),
+                vec![],
+            ),
+            resolved_ref: resolved(RefSource::Branch("develop".into()), "develop", Some(sha)),
+            commit: sha.to_string(),
+            commit_short: "3fb4102".to_string(),
+            branch: "develop".to_string(),
+            version_override: None,
+            local,
+        }
+    }
+
+    #[test]
+    fn build_summary_of_a_local_build_names_the_repo_and_is_not_cached() {
+        let text = build_summary(&output(Some(local_origin(true))));
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines[0],
+            "Build complete: branch 'develop' @ 3fb4102 (local: /src/backwpup, + uncommitted changes)"
+        );
+        assert_eq!(lines.last(), Some(&"  Source: not cached (local build)"));
+        let text = build_summary(&output(Some(local_origin(false))));
+        assert!(
+            text.starts_with("Build complete: branch 'develop' @ 3fb4102 (local: /src/backwpup)\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn build_summary_of_a_registry_build_is_unchanged() {
+        let text = build_summary(&output(None));
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "Build complete: branch 'develop' @ 3fb4102");
+        assert_eq!(lines.last(), Some(&"  Source: all built"));
     }
 
     #[test]
