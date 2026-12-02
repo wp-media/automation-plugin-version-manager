@@ -79,8 +79,10 @@ pub use reads::{ListReport, ProbeReport, SiteResult, SitesReport};
 /// three rounds (`REGULAR_PLUGINS` uncovers a plugin, its `PLUGIN_HEADERS`
 /// say network-only, its family then needs `SUBSITE_ACTIVATIONS`: the plan
 /// test `the_longest_read_chain_plans_four_times`), so 4 passes suffice;
-/// the fifth is a safety margin, never expected.
-const MAX_PASSES: usize = 5;
+/// the fifth is a safety margin, never expected. In that test,
+/// `assert_eq!(passes, 4)` catches a longer chain and `passes < MAX_PASSES`
+/// catches this constant lowered below the margin.
+pub(crate) const MAX_PASSES: usize = 5;
 
 /// How a [`SiteManager`] reaches sites.
 #[derive(Debug, Clone)]
@@ -639,8 +641,8 @@ impl SiteManager {
     }
 
     /// Plan, read what the plan still needs, and plan again until it is
-    /// complete (P6.1: at most 3 passes). A site whose read fails moves to
-    /// `failed`.
+    /// complete (at most `MAX_PASSES` passes). A site whose read fails moves
+    /// to `failed`.
     ///
     /// # Arguments
     ///
