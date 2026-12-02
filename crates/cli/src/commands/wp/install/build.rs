@@ -26,7 +26,6 @@ use apvm_core::{Apvm, BuildPackageRequest, BuiltPackages};
 use apvm_sites::ops::model::{OperationRequest, PackageSource, PlanOptions};
 use apvm_sites::ops::plan::{BatchPlan, Bound, Unbound};
 use apvm_sites::ops::report::Report;
-use apvm_sites::ops::words::log_quoted;
 use apvm_sites::{SiteReporter, Targets, printable};
 
 use crate::commands::build::{
@@ -278,13 +277,39 @@ pub fn build_request(source: &SourceArgs) -> BuildPackageRequest {
 /// # Errors
 ///
 /// The variant rules' refusal (`invalid_input`, `variant_conflict`), an
-/// unknown project (`invalid_input`).
+/// unknown project (`invalid_input`); a `--ver` the build would refuse
+/// ([`check_version`], `invalid_input`).
 pub fn declared(
     registry: &ProjectRegistry,
     source: &SourceArgs,
 ) -> Result<Vec<PackageSource>, Failure> {
     let variants = source.variants.clone().unwrap_or_default();
-    Ok(registry.declared_packages(&source.plugin, &variants)?)
+    let declared = registry.declared_packages(&source.plugin, &variants)?;
+    check_version(source.version.as_deref())?;
+    Ok(declared)
+}
+
+/// Refuse a `--ver` the build would refuse ([`apvm_core::is_safe_version`])
+/// before any site is reached, rather than as `build_failed` after every
+/// site was probed. `apvm build` keeps its own check (in the build).
+///
+/// # Arguments
+///
+/// * `version` - The `--ver` given, if any
+///
+/// # Errors
+///
+/// [`Failure::Usage`] (`invalid_input`) naming `--ver` and what it may
+/// hold.
+fn check_version(version: Option<&str>) -> Result<(), Failure> {
+    match version {
+        Some(version) if !apvm_core::is_safe_version(version) => Err(Failure::Usage(format!(
+            "--ver '{}' must use {}",
+            printable(version),
+            apvm_core::SAFE_VERSION_CHARS
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// What a build installs, as the plan's header shows it (plan §5.6):
@@ -355,29 +380,6 @@ fn shown_ref(git_ref: &str) -> String {
         None if is_number(git_ref) => format!("PR #{git_ref} or branch {git_ref}"),
         _ => printable(git_ref),
     }
-}
-
-/// The run log's line for the build: `build: project <p> ref '<ref>'
-/// variants <v,…|-> version '<v>'|- no-cache <yes|no>` (the typed
-/// reference and version quoted, as they may hold spaces or words such
-/// as ` no-cache yes`; [`log_quoted`]).
-///
-/// # Arguments
-///
-/// * `request` - The build
-pub fn log_line(request: &BuildPackageRequest) -> String {
-    let variants = if request.variants.is_empty() {
-        "-".to_string()
-    } else {
-        printable(&request.variants.join(","))
-    };
-    let version = request.version.as_deref().map_or("-".into(), log_quoted);
-    let no_cache = if request.no_cache { "yes" } else { "no" };
-    format!(
-        "build: project {} ref {} variants {variants} version {version} no-cache {no_cache}",
-        printable(&request.project),
-        log_quoted(&request.git_ref),
-    )
 }
 
 #[cfg(test)]

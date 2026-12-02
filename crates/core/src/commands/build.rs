@@ -536,13 +536,17 @@ fn is_release_keyword(value: &str) -> bool {
 /// Deliberately broader than the semver shape builders detect, so inputs such as
 /// `v5.1.0` keep working; being an allowlist, anything unforeseen is refused
 /// rather than passed through.
-fn is_safe_version(version: &str) -> bool {
+pub fn is_safe_version(version: &str) -> bool {
     !version.is_empty()
         && version.len() <= 64
         && version
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
 }
+
+/// What [`is_safe_version`] accepts, for messages (front ends that check a
+/// version before a build: `apvm wp install --ver`, napi's `installBuild`).
+pub const SAFE_VERSION_CHARS: &str = "letters, digits, '.', '_', '+' or '-' (max 64 characters)";
 
 /// Reject `version` unless [`is_safe_version`] accepts it.
 ///
@@ -555,7 +559,7 @@ fn ensure_safe_version(project: &str, version: &str) -> Result<()> {
     }
     Err(Error::Build(format!(
         "Version '{}' for project '{project}' contains unsupported characters. \
-         Use letters, digits, '.', '_', '+' or '-' (max 64 characters).",
+         Use {SAFE_VERSION_CHARS}.",
         version.escape_debug()
     )))
 }

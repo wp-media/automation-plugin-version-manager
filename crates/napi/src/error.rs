@@ -125,10 +125,39 @@ fn describe_thrown(value: &Unknown<'_>) -> Option<String> {
 /// * `code` - The machine-readable `err.code` (e.g. `CacheCorrupted`)
 /// * `message` - The human-readable `err.message`
 pub(crate) fn js_error(env: &Env, code: &str, message: &str) -> napi::Error {
+    js_error_with(env, code, message, &[])
+}
+
+/// [`js_error`] with more string properties, defined as `code` is (e.g.
+/// `log`: the run log of a call that failed after it started).
+///
+/// # Arguments
+///
+/// * `env` - The env of the current JS thread
+/// * `code` - The machine-readable `err.code`
+/// * `message` - The human-readable `err.message`
+/// * `extra` - Each property's name and value
+pub(crate) fn js_error_with(
+    env: &Env,
+    code: &str,
+    message: &str,
+    extra: &[(&str, &str)],
+) -> napi::Error {
     let build = || -> napi::Result<napi::Error> {
         let mut error = env.create_error(napi::Error::new(Status::GenericFailure, message))?;
-        let code = env.create_string(code)?;
-        error.define_properties(&[Property::new().with_utf8_name("code")?.with_value(&code)])?;
+        let mut properties = vec![
+            Property::new()
+                .with_utf8_name("code")?
+                .with_napi_value(env, code)?,
+        ];
+        for (name, value) in extra {
+            properties.push(
+                Property::new()
+                    .with_utf8_name(name)?
+                    .with_napi_value(env, *value)?,
+            );
+        }
+        error.define_properties(&properties)?;
         Ok(napi::Error::from(error.to_unknown()))
     };
     // Creating the object can only fail if the VM is shutting down; keep the

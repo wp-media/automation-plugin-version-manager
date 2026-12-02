@@ -767,7 +767,9 @@ pub struct BuildOptions {
 
     /// Version to build.
     ///
-    /// - **BackWPup**: Required (e.g., `"5.1.0"`)
+    /// - **BackWPup**: Optional — defaults to `9.99.99` (a development
+    ///   version) when omitted; ignored for `release:` downloads (the
+    ///   release's own version is used)
     /// - **WP Rocket / Imagify**: Optional — auto-detected from source when
     ///   omitted, or, when provided and the build path is taken, rewritten into
     ///   the plugin's source so the artifact carries the requested version
@@ -856,7 +858,8 @@ pub struct WarmOptions {
 
     /// Version to warm.
     ///
-    /// - **BackWPup**: Required (e.g., `"5.1.0"`)
+    /// - **BackWPup**: Optional — defaults to `9.99.99` (a development
+    ///   version) when omitted
     /// - **WP Rocket / Imagify**: Optional, auto-detected from source if omitted
     ///
     /// Warming always pins this version exactly (there is no lenient fallback):

@@ -749,6 +749,47 @@ fn the_build_directory_is_private() {
     assert_eq!(mode & 0o777, 0o700);
 }
 
+#[test]
+fn errors_have_the_stable_code_of_their_cause() {
+    // Deploy and library refusals keep their own.
+    let conflict = Error::Deploy(DeployError::VariantConflict {
+        slug: "backwpup-pro".into(),
+        variants: vec!["pro-de".into(), "pro-en".into()],
+    });
+    assert_eq!(error_code(&conflict), "variant_conflict");
+    let confirm = Error::Deploy(DeployError::ConfirmationRequired {
+        reasons: Vec::new(),
+    });
+    assert_eq!(error_code(&confirm), "confirmation_required");
+    let changed = Error::Sites(apvm_sites::Error::InventoryChanged {
+        path: PathBuf::from("inventory.json"),
+    });
+    assert_eq!(error_code(&changed), "inventory_changed");
+    // What the user fixes in the arguments or the config.
+    let fixable = [
+        Error::ProjectNotFound("nope".into()),
+        Error::RefNotFound("Branch 'x' not found".into()),
+        Error::Config("invalid JSON".into()),
+        Error::ReleaseNotFound {
+            tag: "v9".into(),
+            repo: "o/r".into(),
+        },
+    ];
+    for error in &fixable {
+        assert_eq!(error_code(error), "invalid_input", "{error:?}");
+    }
+    // Every other failure of the build.
+    let failed = [
+        Error::Git("clone failed".into()),
+        Error::Build("composer failed".into()),
+        Error::Io(std::io::Error::other("disk")),
+    ];
+    for error in &failed {
+        assert_eq!(error_code(error), BUILD_FAILED, "{error:?}");
+    }
+    assert_eq!(BUILD_FAILED, "build_failed");
+}
+
 // ── re-confirm after bind (P8.3/P8.6) ───────────────────────────────────
 
 /// A network restore of `slug` on `site`.
@@ -1310,6 +1351,59 @@ async fn a_network_only_build_bound_on_a_multisite_is_refused_unless_allowed() {
     );
 }
 
+/// The real manager's plan of a WP Rocket reinstall on a multisite whose
+/// main site alone has it active.
+async fn multisite_reinstall_plan() -> (BatchPlan<Unbound>, FakeSite) {
+    let (manager, site) = real_multisite_manager(&[("wp-rocket", "active")]);
+    let request = rocket_request().policy(IfInstalled::Reinstall);
+    let plan = manager
+        .plan(
+            request.operation(rocket_sources()),
+            request.options,
+            &request.targets,
+            &apvm_sites::NullReporter,
+        )
+        .await
+        .expect("plan");
+    (plan, site)
+}
+
+#[tokio::test]
+async fn bind_gated_refuses_what_a_network_only_build_adds_unless_allowed() {
+    // The public gate napi's installBuild uses (P8.7), on the real planner's
+    // multisite plan: only the bound package says it is network-only.
+    let restores = |plan: &BatchPlan<Bound>| {
+        plan.sites()[0]
+            .warnings
+            .contains(&restore_warning("wp-rocket"))
+    };
+    let (plan, site) = multisite_reinstall_plan().await;
+    assert!(
+        !plan.sites()[0]
+            .warnings
+            .contains(&restore_warning("wp-rocket")),
+        "{:?}",
+        plan.sites()[0]
+    );
+    let network_only = network_only_built("wp-rocket");
+    let error = deploy_error(network_only.bind_gated(plan, false));
+    let DeployError::ConfirmationRequired { reasons } = error else {
+        panic!("expected confirmation_required, got {error:?}");
+    };
+    assert_eq!(reasons, [restore("shop", "wp-rocket")]);
+    assert_eq!(site.status("wp-rocket"), "active");
+    // Allowed: bound, the restore widened to the network in the plan.
+    let (plan, _site) = multisite_reinstall_plan().await;
+    let bound = network_only.bind_gated(plan, true).expect("bound");
+    assert!(restores(&bound), "{:?}", bound.sites()[0]);
+    // A package that is not network-only adds nothing: bound when not allowed.
+    let (plan, _site) = multisite_reinstall_plan().await;
+    let bound = built(&["wp-rocket"])
+        .bind_gated(plan, false)
+        .expect("bound");
+    assert!(!restores(&bound), "{:?}", bound.sites()[0]);
+}
+
 #[tokio::test]
 async fn install_build_checks_variants_and_targets_before_any_build() {
     let dir = tempfile::tempdir().expect("dir");
@@ -1375,4 +1469,31 @@ fn requests_default_to_the_safe_choices() {
     assert_eq!(build.variants, ["free"]);
     assert_eq!(build.version.as_deref(), Some("5.0.0"));
     assert!(build.no_cache);
+}
+
+#[test]
+fn the_log_line_records_every_build_input_quoted_and_escaped() {
+    let plain = BuildPackageRequest::new("imagify", "develop");
+    assert_eq!(
+        plain.log_line(),
+        "build: project imagify ref 'develop' variants - version - no-cache no"
+    );
+    let full = BuildPackageRequest::new("backwpup", "my branch")
+        .variants(vec!["pro-en".into(), "free".into()])
+        .version(Some("5.7.7".into()))
+        .no_cache(true);
+    assert_eq!(
+        full.log_line(),
+        "build: project backwpup ref 'my branch' variants pro-en,free version '5.7.7' no-cache yes"
+    );
+    // Typed text cannot pass for another field or forge a line.
+    let forged = BuildPackageRequest::new("imagify", "it's\nnext: line")
+        .version(Some("1 no-cache yes".into()));
+    let line = forged.log_line();
+    assert!(!line.contains('\n'), "{line:?}");
+    assert!(
+        line.contains("version '1 no-cache yes' no-cache no"),
+        "{line}"
+    );
+    assert!(line.contains("ref 'it'\\''s"), "{line}");
 }
