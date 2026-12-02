@@ -285,7 +285,7 @@ Effort: XS < 1 h · S ≈ half day · M ≈ 1 day · L ≈ 2–3 days. Every pha
 | Untrusted code in a `--repo` clone builds without asking | §4.1 check (D10), fail closed on unparseable URLs and git errors. Heuristic, not a boundary: hand-fetched/merged fork code isn't detected — help, skill and README say so. |
 | False prompts on legit clones (alias remotes, renamed repos) | `insteadOf` applied (V17), case-insensitive compare, `.git`/`/` tolerated; `--trust-fork` for scripts; a persisted trust list stays a later option (§7). |
 | Release coupling with site-deployment (both in 3.4.0, D8) | Each phase lands on `develop` independently and keeps it releasable; P3 is the only joint step. |
-| Merge conflicts with `feat/site-deployment`, which already changes `git/repository.rs`, `git/remote.rs`, `build/runner.rs` and adds `git/command.rs` (~210 lines, 2026-11-30) | Before P1.1/P1.3/P2.1, check whether site-deployment has merged to `develop`; if so, build on its `git/command.rs` instead of adding parallel git helpers; if not, merge `develop` into it after each Track A phase touching those files. |
+| Overlap with site-deployment, merged into `develop` at `9640d19` (2026-12-01): it changed `git/repository.rs`, `git/remote.rs`, `build/runner.rs` and added `git/command.rs` | Branch from current `develop` and build on its `git/command.rs` instead of adding parallel git helpers. |
 
 ## 7. Out of scope / later
 
