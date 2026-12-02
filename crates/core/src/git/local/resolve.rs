@@ -2,14 +2,17 @@
 //!
 //! Two steps, so the syntax is tested without git: [`classify_local_input`]
 //! (pure: prefixes, keywords, name validation) and [`LocalRepo::lookup`]
-//! (read-only `git rev-parse --verify --quiet --end-of-options <rev>^{commit}`
-//! through [`git_in`]; `--end-of-options` keeps any input from being read as
-//! an option). Prefix ideas come from [`crate::git::RefResolver`], but
+//! (read-only, through [`git_in`]: `show-ref --verify` for an exact
+//! `refs/heads/`/`refs/tags/` ref, object-only [`crate::git::expand_commit`]
+//! for `commit:`, and `rev-parse --verify --quiet --end-of-options
+//! <rev>^{commit}` to peel, where `--end-of-options` keeps any input from
+//! being read as an option). Prefix ideas come from [`crate::git::RefResolver`], but
 //! nothing here talks to GitHub: PRs, releases and tag keywords are refused.
 
 use super::{LocalRepo, git_in};
 use crate::git::RefSource;
 use crate::{Error, Result};
+use apvm_sites::printable;
 
 /// Appended to every refused input: where non-local refs are built.
 const NOT_LOCAL_HINT: &str = "`--repo` builds a local ref; for a PR use `pr:N` without \
@@ -58,11 +61,13 @@ impl LocalRepo {
     /// |---|---|
     /// | `branch:X` | `refs/heads/X` → `Branch(X)` |
     /// | `tag:X` | `refs/tags/X` → `Tag(X)` |
-    /// | `commit:X` (hex, 7–64) | the commit X abbreviates → `Commit(full)` |
+    /// | `commit:X` (hex, 7–64) | the commit object X abbreviates → `Commit(full)` |
     /// | bare `X` | `refs/tags/X` → `Tag`; else `refs/heads/X` → `Branch`; else `X^{commit}` → `Commit(full)` |
     ///
     /// A bare name that is both a tag and a branch is the **tag** (as in
-    /// remote builds). Prefixes are case-insensitive; surrounding whitespace
+    /// remote builds). Unlike remote builds (commit > tag > branch for a
+    /// hex-looking name), a bare short SHA is tried last; a full 40/64-hex
+    /// SHA is always the object, as in git. Prefixes are case-insensitive; surrounding whitespace
     /// is ignored.
     ///
     /// # Arguments
@@ -76,7 +81,7 @@ impl LocalRepo {
     ///   `release:`, a tag keyword, an unknown prefix, empty, a leading `-`,
     ///   a control character, an invalid branch/tag name, a non-hex
     ///   `commit:`), with a hint on where such refs are built; a `commit:`
-    ///   prefix git reads as a ref name; or `git` failed.
+    ///   prefix that is ambiguous or names no commit; or `git` failed.
     /// * [`Error::RefNotFound`] - the repository has no such ref; the
     ///   message names the repository.
     pub async fn resolve(&self, input: &str) -> Result<LocalRef> {
@@ -92,20 +97,21 @@ impl LocalRepo {
             LocalInput::Branch(name) => self
                 .named(&name, RefKind::Branch)
                 .await?
-                .ok_or_else(|| self.not_found(&format!("Branch '{name}'"))),
+                .ok_or_else(|| self.not_found(&format!("Branch '{}'", printable(&name)))),
             LocalInput::Tag(name) => self
                 .named(&name, RefKind::Tag)
                 .await?
-                .ok_or_else(|| self.not_found(&format!("Tag '{name}'"))),
+                .ok_or_else(|| self.not_found(&format!("Tag '{}'", printable(&name)))),
             LocalInput::Commit(prefix) => self.commit(&prefix).await,
             LocalInput::Name(name) => self.bare(&name).await,
         }
     }
 
     /// Resolves a bare name: tag, then branch (only for valid ref names,
-    /// so `HEAD~2` skips them), then any commit revision.
+    /// so `HEAD~2` skips them), then any commit revision. A full SHA skips
+    /// the ref lookups, as git itself reads it as an object name.
     async fn bare(&self, name: &str) -> Result<LocalRef> {
-        if is_ref_name(name) {
+        if is_ref_name(name) && !is_full_sha(name) {
             for kind in [RefKind::Tag, RefKind::Branch] {
                 if let Some(found) = self.named(name, kind).await? {
                     return Ok(found);
@@ -115,38 +121,64 @@ impl LocalRepo {
         match self.peel(name).await? {
             Some(sha) => Ok(commit_ref(sha)),
             None => Err(self.not_found(&format!(
-                "'{name}' (a tag, branch or commit){}",
+                "'{}' (a tag, branch or commit){}",
+                printable(name),
                 missing_name_note(name)
             ))),
         }
     }
 
-    /// Resolves `refs/heads/<name>` or `refs/tags/<name>`.
+    /// Resolves exactly `refs/heads/<name>` or `refs/tags/<name>`.
+    ///
+    /// The ref's existence is checked with `show-ref --verify` first:
+    /// `rev-parse` alone would also accept e.g. a branch literally named
+    /// `refs/tags/<name>` (git tries `refs/heads/<rev>` too).
     ///
     /// # Returns
     /// The ref, or `None` when it does not exist or leads to no commit.
     async fn named(&self, name: &str, kind: RefKind) -> Result<Option<LocalRef>> {
-        let sha = self.peel(&format!("{}{name}", kind.namespace())).await?;
+        let full = format!("{}{name}", kind.namespace());
+        if !self.ref_exists(&full).await? {
+            return Ok(None);
+        }
+        let sha = self.peel(&full).await?;
         Ok(sha.map(|sha| LocalRef {
             source: kind.source(name),
             sha,
         }))
     }
 
-    /// Resolves a `commit:` prefix, refusing a result that does not start
-    /// with it: git prefers a ref spelled like a short SHA over the object.
+    /// Resolves a `commit:` prefix among objects only
+    /// ([`crate::git::expand_commit`]), so a ref spelled like the prefix
+    /// never answers instead.
+    ///
+    /// # Errors
+    /// [`Error::RefNotFound`] (naming the repository) when no object
+    /// matches; [`Error::Git`] when the prefix is ambiguous, names no
+    /// commit, or git fails.
     async fn commit(&self, prefix: &str) -> Result<LocalRef> {
-        let Some(sha) = self.peel(prefix).await? else {
-            return Err(self.not_found(&format!("Commit '{prefix}'{}", missing_name_note(prefix))));
-        };
-        if !sha.starts_with(&prefix.to_ascii_lowercase()) {
-            return Err(Error::Git(format!(
-                "'{prefix}' is a branch or tag name in local repository '{}', not a commit \
-                 prefix; use the full SHA (or `branch:`/`tag:` for that ref)",
-                self.printable_root()
-            )));
+        match crate::git::expand_commit(&self.root, prefix).await {
+            Ok(sha) => Ok(commit_ref(sha.to_ascii_lowercase())),
+            Err(Error::RefNotFound(_)) => {
+                Err(self.not_found(&format!("Commit '{}'", printable(prefix))))
+            }
+            Err(e) => Err(e),
         }
-        Ok(commit_ref(sha))
+    }
+
+    /// Whether the fully-qualified ref `full` exists exactly, from
+    /// `show-ref --verify --quiet` (`full` starts with `refs/`, so it is
+    /// never read as an option).
+    ///
+    /// # Errors
+    /// [`Error::Git`] when git cannot run or fails other than "missing".
+    async fn ref_exists(&self, full: &str) -> Result<bool> {
+        let out = git_in(&self.root, &["show-ref", "--verify", "--quiet", full]).await?;
+        match out.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err(self.git_failure("show-ref", full, &out.stderr)),
+        }
     }
 
     /// The commit `rev` leads to, from
@@ -165,17 +197,25 @@ impl LocalRepo {
         match out.status.code() {
             Some(0) => parse_sha(&out.stdout).map(Some).ok_or_else(|| {
                 Error::Git(format!(
-                    "unexpected git rev-parse output for '{rev}': {:?}",
+                    "unexpected git rev-parse output for '{}': {:?}",
+                    printable(rev),
                     String::from_utf8_lossy(&out.stdout)
                 ))
             }),
             Some(1) => Ok(None),
-            _ => Err(Error::Git(format!(
-                "git rev-parse '{rev}' failed in local repository '{}': {}",
-                self.printable_root(),
-                apvm_sites::printable(String::from_utf8_lossy(&out.stderr).trim())
-            ))),
+            _ => Err(self.git_failure("rev-parse", rev, &out.stderr)),
         }
+    }
+
+    /// [`Error::Git`] for a failed `git <command>` on `target`, with git's
+    /// stderr; user text escaped.
+    fn git_failure(&self, command: &str, target: &str, stderr: &[u8]) -> Error {
+        Error::Git(format!(
+            "git {command} '{}' failed in local repository '{}': {}",
+            printable(target),
+            self.printable_root(),
+            printable(String::from_utf8_lossy(stderr).trim())
+        ))
     }
 
     /// [`Error::RefNotFound`] for `what`, naming this repository.
@@ -188,7 +228,7 @@ impl LocalRepo {
 
     /// The root for messages, control characters escaped.
     fn printable_root(&self) -> String {
-        apvm_sites::printable(&self.root.to_string_lossy())
+        printable(&self.root.to_string_lossy())
     }
 }
 
@@ -244,8 +284,12 @@ fn missing_name_note(name: &str) -> String {
 /// Parses `rev-parse` output: one full SHA (40 or 64 hex) and a newline.
 fn parse_sha(stdout: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(stdout).ok()?.trim_end();
-    let full = matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit());
-    full.then(|| text.to_ascii_lowercase())
+    is_full_sha(text).then(|| text.to_ascii_lowercase())
+}
+
+/// Whether `text` is a full object name: 40 (SHA-1) or 64 (SHA-256) hex.
+fn is_full_sha(text: &str) -> bool {
+    matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Classifies a local build's `GIT_REF` without git (see
@@ -336,7 +380,7 @@ fn is_ref_name(name: &str) -> bool {
 fn refused(input: &str, why: &str) -> Error {
     Error::Git(format!(
         "Invalid reference '{}' for a local build: {why}. {NOT_LOCAL_HINT}",
-        apvm_sites::printable(input)
+        printable(input)
     ))
 }
 
@@ -430,17 +474,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn commit_prefix_refuses_a_ref_spelled_like_a_sha() {
+    async fn a_commit_wins_over_a_branch_named_like_its_prefix() {
         let dir = repo();
-        git(dir.path(), &["branch", "deadbeef", "HEAD~1"], DATE);
-        let err = resolve_err(&dir, "commit:deadbeef").await;
-        assert!(
-            matches!(&err, Error::Git(m) if m.contains("is a branch or tag name")),
-            "{err:?}"
+        let first = sha(&dir, "HEAD~1");
+        let prefix = first[..8].to_owned();
+        let prefix = prefix.as_str();
+        git(dir.path(), &["branch", prefix, "HEAD"], DATE);
+        let got = resolve(&dir, &format!("commit:{prefix}")).await;
+        assert_eq!(got.expect("resolve"), commit_ref(first));
+        // Bare, the branch wins (tag > branch > commit).
+        let got = resolve(&dir, prefix).await.expect("resolve");
+        assert_eq!(
+            got,
+            expected(&dir, RefSource::Branch(prefix.into()), "HEAD")
         );
-        // Bare, it is the branch.
-        let got = resolve(&dir, "deadbeef").await.expect("resolve");
-        assert_eq!(got.source, RefSource::Branch("deadbeef".into()));
+    }
+
+    #[tokio::test]
+    async fn a_bare_full_sha_is_the_object_even_if_a_ref_has_its_name() {
+        let dir = repo();
+        let first = sha(&dir, "HEAD~1");
+        git(dir.path(), &["tag", &first, "HEAD"], DATE);
+        let got = resolve(&dir, &first).await.expect("resolve");
+        assert_eq!(got, commit_ref(first));
+    }
+
+    #[tokio::test]
+    async fn named_lookups_match_the_exact_ref_only() {
+        let dir = repo();
+        // refs/heads/refs/tags/v9 and refs/heads/refs/heads/zz: rev-parse
+        // alone would read them as refs/tags/v9 and refs/heads/zz.
+        git(dir.path(), &["branch", "refs/tags/v9"], DATE);
+        git(dir.path(), &["branch", "refs/heads/zz"], DATE);
+        for input in ["tag:v9", "branch:zz", "v9", "zz"] {
+            let err = resolve_err(&dir, input).await;
+            assert!(matches!(err, Error::RefNotFound(_)), "{input}: {err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn messages_escape_user_input() {
+        let dir = repo();
+        let err = resolve_err(&dir, "nope\u{202e}x").await.to_string();
+        assert!(err.contains("'nope\\u{202e}x'"), "{err}");
     }
 
     #[tokio::test]

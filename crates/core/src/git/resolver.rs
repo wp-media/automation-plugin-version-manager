@@ -960,6 +960,11 @@ pub(crate) async fn expand_commit(repo_path: &Path, prefix: &str) -> Result<Stri
     pick_commit(prefix, &candidates)
 }
 
+/// Keeps [`objects_with_prefix`] free of optional locks: [`expand_commit`]
+/// also runs on a developer's own repository (`--repo` builds), which apvm
+/// must never write to.
+const NO_OPTIONAL_LOCKS: (&str, &str) = ("GIT_OPTIONAL_LOCKS", "0");
+
 /// Every object whose name starts with `prefix`, as `(full SHA, type)`.
 ///
 /// `git rev-parse --disambiguate` lists object names only — unlike
@@ -982,6 +987,7 @@ pub(crate) async fn expand_commit(repo_path: &Path, prefix: &str) -> Result<Stri
 async fn objects_with_prefix(repo_path: &Path, prefix: &str) -> Result<Vec<(String, String)>> {
     let listed = crate::process::output(
         super::tokio_command()
+            .env(NO_OPTIONAL_LOCKS.0, NO_OPTIONAL_LOCKS.1)
             .args(["rev-parse", &format!("--disambiguate={prefix}")])
             .current_dir(repo_path),
     )
@@ -999,6 +1005,7 @@ async fn objects_with_prefix(repo_path: &Path, prefix: &str) -> Result<Vec<(Stri
     for oid in String::from_utf8_lossy(&listed.stdout).split_whitespace() {
         let typed = crate::process::output(
             super::tokio_command()
+                .env(NO_OPTIONAL_LOCKS.0, NO_OPTIONAL_LOCKS.1)
                 .args(["cat-file", "-t", oid])
                 .current_dir(repo_path),
         )
