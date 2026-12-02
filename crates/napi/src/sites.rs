@@ -4,7 +4,8 @@
 //! `activate`, `deactivate`, `uninstall`, `reset`, `deletePlugins` and
 //! `ownership` (P7.5), `install` of plugin zips (P8.4,
 //! [`crate::sites_install`]), and WP-CLI passthrough (`runWp`,
-//! `classifyWp`: P9.3, [`crate::sites_run`]).
+//! `classifyWp`: P9.3, [`crate::sites_run`]). `apvm.installBuild()` (P8.7,
+//! [`crate::sites_install_build`]) runs on a manager's [`Context`].
 //!
 //! A thin adapter over [`apvm_sites::SiteManager`], which owns every rule
 //! (targets, SSH, the probe, retries, variants, the status table, the
@@ -77,7 +78,8 @@ use apvm_sites::{
     Targets, layout, printable,
 };
 use napi::bindgen_prelude::{
-    ClassInstance, Either, FromNapiValue, JavaScriptClassExt, PromiseRaw, ToNapiValue, Unknown,
+    ClassInstance, Either, FromNapiValue, JavaScriptClassExt, JsValuesTupleIntoVec, PromiseRaw,
+    ToNapiValue, Unknown,
 };
 use napi::threadsafe_function::ThreadsafeFunction;
 use napi::{Env, Status, ValueType};
@@ -85,7 +87,7 @@ use napi_derive::napi;
 
 use crate::cache_input::type_name;
 use crate::error::{
-    OrInvalidArg, core_error_to_napi, invalid_arg, js_error, sites_error_code,
+    OrInvalidArg, core_error_to_napi, invalid_arg, js_error, js_error_with, sites_error_code,
     take_pending_exception,
 };
 use crate::sites_input::{
@@ -183,7 +185,7 @@ pub struct SiteManager {
 
 /// What a `SiteManager`'s calls work with (cheap to clone into a call).
 #[derive(Clone)]
-struct Context {
+pub(crate) struct Context {
     /// The library's manager.
     manager: Arc<apvm_sites::SiteManager>,
     /// What apvm knows about its plugins (filters and queries).
@@ -702,6 +704,39 @@ impl SiteManager {
         })
     }
 
+    /// The context of the `SiteManager` argument `value` (another call's
+    /// manager: `apvm.installBuild()`'s `sites`).
+    ///
+    /// # Arguments
+    ///
+    /// * `env` - The calling env
+    /// * `value` - The argument
+    /// * `what` - The call, for messages
+    ///
+    /// # Errors
+    ///
+    /// A message when it is missing or is not a `SiteManager`.
+    pub(crate) fn context_of(
+        env: &Env,
+        value: Option<Unknown<'_>>,
+        what: &str,
+    ) -> Result<Context, String> {
+        let value = present(value)?.ok_or_else(|| format!("{what}: `sites` is required"))?;
+        let kind = value.get_type().map_err(|e| e.to_string())?;
+        let is_manager = kind == ValueType::Object
+            && Self::instance_of(env, &value).map_err(|e| e.to_string())?;
+        if !is_manager {
+            return Err(format!(
+                "{what}: `sites` must be a SiteManager (apvm.sites() or SiteManager.create()), \
+                 got {}",
+                type_name(kind)
+            ));
+        }
+        // Checked to be a `SiteManager` (napi checks its type tag too).
+        let instance = ClassInstance::<Self>::from_unknown(value).map_err(|e| e.to_string())?;
+        Ok(instance.context.clone())
+    }
+
     /// Run lifecycle method `verb`: read its arguments (a refusal rejects
     /// before anything starts), then plan and apply ([`run_operation`]).
     ///
@@ -928,14 +963,38 @@ fn default_control_dir() -> Option<PathBuf> {
 /// # Errors
 ///
 /// A message when it is given but is not a function.
-fn read_on_event(
+pub(crate) fn read_on_event(
     value: Option<Unknown<'_>>,
     what: &str,
 ) -> Result<Option<ThreadsafeFunction<JsSiteEvent>>, String> {
+    read_threadsafe(value, what, "onEvent")
+}
+
+/// An optional callback argument `name`, made callable from any thread
+/// with events of type `T`.
+///
+/// # Arguments
+///
+/// * `value` - The argument
+/// * `what` - The call, for messages
+/// * `name` - The argument's name (`onBuild`)
+///
+/// # Errors
+///
+/// A message when it is given but is not a function.
+pub(crate) fn read_threadsafe<T>(
+    value: Option<Unknown<'_>>,
+    what: &str,
+    name: &str,
+) -> Result<Option<ThreadsafeFunction<T>>, String>
+where
+    T: 'static + JsValuesTupleIntoVec,
+    ThreadsafeFunction<T>: FromNapiValue,
+{
     let Some(value) = present(value)? else {
         return Ok(None);
     };
-    check_function(&value, what, "onEvent")?;
+    check_function(&value, what, name)?;
     ThreadsafeFunction::from_unknown(value)
         .map(Some)
         .map_err(|e| e.to_string())
@@ -961,13 +1020,23 @@ fn read_answer(site: Unknown<'_>, slug: Unknown<'_>, what: &str) -> Result<(Stri
 
 /// Why a call's promise rejects.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Rejection {
+pub(crate) enum Rejection {
     /// A JS `Error` with this `code` and message.
     Coded {
         /// The `err.code`.
         code: String,
         /// The message.
         message: String,
+    },
+    /// A [`Self::Coded`] rejection of a call that failed after its run log
+    /// started: the log's path is `err.log` too ([`Self::with_log`]).
+    Logged {
+        /// The `err.code`.
+        code: String,
+        /// The message.
+        message: String,
+        /// The `err.log`: the run log's path.
+        log: String,
     },
     /// The env was torn down (no JavaScript sees it).
     Cancelled,
@@ -993,6 +1062,29 @@ impl Rejection {
         }
     }
 
+    /// This rejection with what its run log became (a call that failed
+    /// after its log started): the log's path as `err.log` when it was
+    /// written whole; why it was not (cannot start, incomplete: a report's
+    /// `run_log` warnings) appended to the message, `(run log: …)`, as a
+    /// rejection has no warnings. Unchanged when it is not a
+    /// [`Self::Coded`] one.
+    ///
+    /// # Arguments
+    ///
+    /// * `log` - The run log's outcome
+    pub(crate) fn with_log(self, log: LogOutcome) -> Self {
+        let Self::Coded { code, mut message } = self else {
+            return self;
+        };
+        if !log.notes.is_empty() {
+            message = format!("{message} (run log: {})", log.notes.join("; "));
+        }
+        match log.path {
+            Some(log) => Self::Logged { code, message, log },
+            None => Self::Coded { code, message },
+        }
+    }
+
     /// The JS error.
     ///
     /// # Arguments
@@ -1001,6 +1093,9 @@ impl Rejection {
     fn into_napi(self, env: &Env) -> napi::Error {
         match self {
             Self::Coded { code, message } => js_error(env, &code, &message),
+            Self::Logged { code, message, log } => {
+                js_error_with(env, &code, &message, &[("log", log.as_str())])
+            }
             Self::Cancelled => Cancelled.into(),
         }
     }
@@ -1011,7 +1106,7 @@ impl Rejection {
 /// # Arguments
 ///
 /// * `error` - The library's error
-fn sites(error: apvm_sites::Error) -> Rejection {
+pub(crate) fn sites(error: apvm_sites::Error) -> Rejection {
     Rejection::Coded {
         code: sites_error_code(error.code()),
         message: error.to_string(),
@@ -1030,7 +1125,10 @@ fn sites(error: apvm_sites::Error) -> Rejection {
 /// # Errors
 ///
 /// When the call cannot be registered or the promise created.
-fn spawn<'env, V, F>(env: &'env Env, work: Result<F, String>) -> napi::Result<PromiseRaw<'env, V>>
+pub(crate) fn spawn<'env, V, F>(
+    env: &'env Env,
+    work: Result<F, String>,
+) -> napi::Result<PromiseRaw<'env, V>>
 where
     V: ToNapiValue + Send + 'static,
     F: Future<Output = Result<V, Rejection>> + Send + 'static,
@@ -1113,16 +1211,7 @@ async fn run_operation(
     on_event: Option<ThreadsafeFunction<JsSiteEvent>>,
     inputs: RunInputs,
 ) -> Result<Lifecycle, Rejection> {
-    let selection = check_targets(&context.manager, targets)?;
-    // The planner refuses such a request (no slug, an unknown project)
-    // whatever the sites hold: ask it with none, before the log starts.
-    plan(
-        operation.request.clone(),
-        operation.options,
-        &context.hints,
-        &[],
-    )
-    .map_err(sites)?;
+    let selection = precheck(context, targets, &operation)?;
     let kind = operation.request.kind();
     let run = Run::start(context.log_dir.as_deref(), kind.as_str(), on_event);
     inputs.log.iter().for_each(|line| run.note(line));
@@ -1136,7 +1225,46 @@ async fn run_operation(
     })
 }
 
+/// Refuse, before a run log starts or any site is reached, targets the
+/// inventory cannot resolve and a request no site can satisfy (no slug,
+/// an unknown project: the planner refuses it whatever the sites hold, so
+/// it is asked with none).
+///
+/// # Arguments
+///
+/// * `context` - The manager and hints
+/// * `targets` - The sites
+/// * `operation` - What to do
+///
+/// # Returns
+///
+/// What to know about the selection (an empty group, …).
+///
+/// # Errors
+///
+/// The library's refusal (`InvalidArg`).
+pub(crate) fn precheck(
+    context: &Context,
+    targets: &Targets,
+    operation: &Operation,
+) -> Result<Vec<TargetWarning>, Rejection> {
+    let selection = check_targets(&context.manager, targets)?;
+    plan(
+        operation.request.clone(),
+        operation.options,
+        &context.hints,
+        &[],
+    )
+    .map_err(sites)?;
+    Ok(selection)
+}
+
 impl Context {
+    /// Where run logs go, if anywhere.
+    pub(crate) fn log_dir(&self) -> Option<&Path> {
+        self.log_dir.as_deref()
+    }
+
     /// The manager a call works with: the shared one, or, for a call with
     /// its own lock wait, a new one over the same inventory, hints and
     /// SSH options (their per-server limits are shared by every clone).
@@ -1144,7 +1272,7 @@ impl Context {
     /// # Arguments
     ///
     /// * `lock_wait` - The call's `lockWaitSecs`, if given
-    fn manager_for(&self, lock_wait: Option<Duration>) -> Arc<apvm_sites::SiteManager> {
+    pub(crate) fn manager_for(&self, lock_wait: Option<Duration>) -> Arc<apvm_sites::SiteManager> {
         let Some(wait) = lock_wait else {
             return Arc::clone(&self.manager);
         };
@@ -1200,7 +1328,7 @@ async fn plan_and_apply(
 }
 
 /// One call's event receivers: the JS callback and the run log.
-struct Run {
+pub(crate) struct Run {
     /// The JS callback, if one was given.
     events: Option<JsSiteReporter>,
     /// The run log.
@@ -1215,7 +1343,7 @@ impl Run {
     /// * `dir` - The run-log directory
     /// * `operation` - The log's name (`list`)
     /// * `on_event` - The JS callback
-    fn start(
+    pub(crate) fn start(
         dir: Option<&Path>,
         operation: &str,
         on_event: Option<ThreadsafeFunction<JsSiteEvent>>,
@@ -1227,7 +1355,7 @@ impl Run {
     }
 
     /// The reporter that passes each event to the callback, then the log.
-    fn reporter(&self) -> Fanout<'_> {
+    pub(crate) fn reporter(&self) -> Fanout<'_> {
         let mut reporters: Vec<&dyn SiteReporter> = Vec::new();
         if let Some(events) = &self.events {
             reporters.push(events);
@@ -1244,14 +1372,14 @@ impl Run {
     /// # Arguments
     ///
     /// * `line` - The text
-    fn note(&self, line: &str) {
+    pub(crate) fn note(&self, line: &str) {
         if let Some(log) = &self.log.file {
             log.note(line);
         }
     }
 
     /// End the run: the log's outcome (the callback is released).
-    fn finish(self) -> LogOutcome {
+    pub(crate) fn finish(self) -> LogOutcome {
         self.log.finish()
     }
 }
@@ -1553,6 +1681,48 @@ mod tests {
         };
         assert_eq!((code.as_str(), message.as_str()), ("InvalidArg", "nope"));
         assert_eq!(Rejection::from(Cancelled), Rejection::Cancelled);
+    }
+
+    #[test]
+    fn a_coded_rejection_carries_what_its_run_log_became() {
+        let refused = || Rejection::invalid("nope".into());
+        let log = |path: Option<&str>, notes: &[&str]| LogOutcome {
+            path: path.map(str::to_string),
+            notes: notes.iter().map(|note| (*note).to_string()).collect(),
+        };
+        // Written whole: its path is `err.log`.
+        assert_eq!(
+            refused().with_log(log(Some("/logs/a-install.log"), &[])),
+            Rejection::Logged {
+                code: "InvalidArg".into(),
+                message: "nope".into(),
+                log: "/logs/a-install.log".into(),
+            }
+        );
+        // No log asked for: unchanged.
+        assert_eq!(refused().with_log(log(None, &[])), refused());
+        // Not written, or incomplete: why is in the message, never lost.
+        let incomplete = "the run log '/logs/a.log' is incomplete: disk full";
+        assert_eq!(
+            refused().with_log(log(None, &[incomplete])),
+            Rejection::Coded {
+                code: "InvalidArg".into(),
+                message: format!("nope (run log: {incomplete})"),
+            }
+        );
+        assert_eq!(
+            refused().with_log(log(Some("/logs/b.log"), &["a", "b"])),
+            Rejection::Logged {
+                code: "InvalidArg".into(),
+                message: "nope (run log: a; b)".into(),
+                log: "/logs/b.log".into(),
+            }
+        );
+        // A cancelled call has no error to carry it.
+        assert_eq!(
+            Rejection::Cancelled.with_log(log(Some("/logs/a.log"), &["x"])),
+            Rejection::Cancelled
+        );
     }
 
     #[test]

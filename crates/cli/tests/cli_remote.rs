@@ -2512,8 +2512,9 @@ fn wp_install_honors_disallow_file_mods_and_refuses_bad_input_before_connecting(
 fn wp_install_of_a_build_plans_its_declared_slug_and_builds_only_when_a_site_runs_a_step() {
     let Some(lab) = Lab::new() else { return };
     lab.lifecycle_site("imagify active\n");
-    // The variant rules refuse before any site is reached (exit 1).
-    let refusals: [(&[&str], &str); 3] = [
+    // The variant rules, and a version the build would refuse, are refused
+    // before any site is reached (exit 1).
+    let refusals: [(&[&str], &str); 4] = [
         (
             &["wp", "install", "-s", "lab", "backwpup", "1"],
             "invalid_input",
@@ -2535,6 +2536,19 @@ fn wp_install_of_a_build_plans_its_declared_slug_and_builds_only_when_a_site_run
             &["wp", "install", "-s", "lab", "nope", "1"],
             "invalid_input",
         ),
+        (
+            &[
+                "wp",
+                "install",
+                "-s",
+                "lab",
+                "imagify",
+                "develop",
+                "--ver",
+                "1; touch x",
+            ],
+            "invalid_input",
+        ),
     ];
     for (args, code) in refusals {
         let out = lab.run(args);
@@ -2547,6 +2561,21 @@ fn wp_install_of_a_build_plans_its_declared_slug_and_builds_only_when_a_site_run
     let out = lab.run(&["wp", "install", "-s", "lab", "backwpup", "1"]);
     assert!(
         stderr(&out).contains("free, pro-de, pro-en"),
+        "{}",
+        stderr(&out)
+    );
+    let out = lab.run(&[
+        "wp",
+        "install",
+        "-s",
+        "lab",
+        "imagify",
+        "develop",
+        "--ver",
+        "1; touch x",
+    ]);
+    assert!(
+        stderr(&out).contains("--ver '1; touch x' must use letters, digits"),
         "{}",
         stderr(&out)
     );
