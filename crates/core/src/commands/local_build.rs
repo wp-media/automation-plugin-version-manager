@@ -90,6 +90,9 @@ pub struct LocalOrigin {
 ///   ref that is not `HEAD`, a partial clone missing objects, an unsafe
 ///   symlink in the overlay, or the checkout is not the project's
 ///   repository.
+/// * [`Error::LocalApprovalStale`] - a [`ForkApproval::Commit`] of another
+///   commit than the ref resolves to, trusted repository or not (nothing
+///   cloned or run).
 /// * [`Error::LocalRepoNotTrusted`] - an untrusted repository the request
 ///   does not approve (nothing cloned or run).
 /// * [`Error::RefNotFound`] / [`Error::Git`] - the ref is missing or refused,
@@ -241,10 +244,11 @@ async fn snapshot(
     if !uncommitted {
         return Ok(None);
     }
-    // Again, right before the snapshot: the changes are diffed against
-    // the HEAD of this moment.
+    // Again, right before the snapshot: HEAD may have moved since the
+    // first check (the trust check ran in between). The diff is taken
+    // against `sha` itself, so a later move can't mix states either.
     ensure_head(repo, sha).await?;
-    let overlay = repo.snapshot().await?;
+    let overlay = repo.snapshot(sha).await?;
     for warning in overlay.warnings() {
         reporter.report(&BuildEvent::Warning(warning.to_string()));
     }
@@ -527,6 +531,39 @@ mod tests {
     use crate::git::RefSource;
 
     const SHA: &str = "c45bc8f0e1d2c3b4a5968778695a4b3c2d1e0f9a";
+
+    #[tokio::test]
+    async fn uncommitted_is_refused_when_head_moved_after_the_first_check() {
+        use crate::build::progress::NullReporter;
+        use crate::git::testutil::{git, git_stdout};
+        const DATE: &str = "2024-01-01T10:00:00";
+        let dir = tempfile::tempdir().expect("temp dir");
+        let p = dir.path();
+        git(p, &["init", "--quiet"], DATE);
+        git(p, &["commit", "--quiet", "--allow-empty", "-m", "c1"], DATE);
+        let repo = LocalRepo::open(p).await.expect("open");
+        let built = git_stdout(p, &["rev-parse", "HEAD"]);
+        // The first check (before the trust check) passes...
+        ensure_head(&repo, &built)
+            .await
+            .expect("HEAD is the built commit");
+        // ...then HEAD moves, e.g. while the user reads the trust question.
+        git(p, &["commit", "--quiet", "--allow-empty", "-m", "c2"], DATE);
+        let moved = git_stdout(p, &["rev-parse", "HEAD"]);
+
+        let err = snapshot(&repo, true, &built, &NullReporter)
+            .await
+            .expect_err("HEAD moved");
+
+        assert_eq!(
+            err.to_string(),
+            not_head(repo.root(), &built, &moved).to_string()
+        );
+        assert!(
+            snapshot(&repo, true, &moved, &NullReporter).await.is_ok(),
+            "control: the current HEAD snapshots"
+        );
+    }
 
     #[test]
     fn a_warm_is_refused_and_a_build_is_not() {

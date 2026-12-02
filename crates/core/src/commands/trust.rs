@@ -63,7 +63,9 @@ pub enum ForkApproval {
     /// Approved for exactly this commit: the full SHA (40 or 64 hex digits,
     /// either case; no prefix). Any other commit, or an unknown one, fails
     /// with [`Error::ForkApprovalStale`], so a push after approval is never
-    /// built unapproved.
+    /// built unapproved. A local build checks it strictly against the
+    /// resolved commit, trusted repository or not, else
+    /// [`Error::LocalApprovalStale`].
     Commit(String),
     /// Approved whatever the commit (scripts and CI that opted in).
     Any,
