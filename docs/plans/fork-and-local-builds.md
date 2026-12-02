@@ -1,6 +1,6 @@
 # Fork PR builds and local-repository builds
 
-Status: **approved, not implemented** (2026-11-30; decisions D1–D11 accepted, §8) · Target: **3.4.0**, both tracks, released together with [site-deployment](site-deployment.md) · Author: Sandy Figueroa
+Status: **implemented through P2.7**; P3's version bump and release notes are prepared, the tag and release are pending the maintainer (2026-12-02; decisions D1–D11 accepted 2026-11-30, §8) · Target: **3.4.0**, both tracks, released together with [site-deployment](site-deployment.md) · Author: Sandy Figueroa
 
 ---
 

@@ -9,8 +9,8 @@
 //! |---|---|
 //! | `remote.origin.url` is not set | [`UntrustedReason::NoOrigin`] |
 //! | `origin` (after `insteadOf`) is not `github.com/<owner>/<repo>` | [`UntrustedReason::ForeignOrigin`] |
-//! | a local branch at the built commit tracks `refs/pull/<N>/head` or `/merge` (`gh pr checkout` of a PR) | [`UntrustedReason::PullRequestCheckout`] |
-//! | a local branch at the built commit tracks another remote whose URL (after `insteadOf`) is not the registry repository | [`UntrustedReason::ForeignTracking`] |
+//! | a local branch at the built commit tracks `refs/pull/<N>/head` or `/merge` (a fork PR's `gh pr checkout` before gh 2.106, or by hand) | [`UntrustedReason::PullRequestCheckout`] |
+//! | a local branch at the built commit tracks another remote whose URL (after `insteadOf`) is not the registry repository (incl. a fork PR's `gh pr checkout` with gh ≥ 2.106: the fork's URL as remote) | [`UntrustedReason::ForeignTracking`] |
 //!
 //! `origin` decides the repository (fork clones usually also have
 //! `upstream` = the registry repository, which is fine to track). The
@@ -81,7 +81,8 @@ pub enum UntrustedReason {
         url: String,
     },
     /// A local branch at the built commit tracks a GitHub PR ref, as
-    /// `gh pr checkout` sets up for a fork PR.
+    /// `gh pr checkout` of a fork PR sets up before gh 2.106 (gh ≥ 2.106
+    /// tracks the fork's URL instead: [`Self::ForeignTracking`]), or by hand.
     PullRequestCheckout {
         /// The branch name.
         branch: String,
@@ -90,7 +91,8 @@ pub enum UntrustedReason {
     },
     /// A local branch at the built commit tracks a remote other than
     /// `origin` that is not the registry repository (e.g. a fork added with
-    /// `git remote add`).
+    /// `git remote add`, or the fork URL `gh pr checkout` of a fork PR sets
+    /// with gh ≥ 2.106).
     ForeignTracking {
         /// The branch name.
         branch: String,
@@ -582,7 +584,7 @@ fn values_of<'a>(name: &'a str, values: &'a [(String, String)]) -> impl Iterator
 }
 
 /// The PR number of a GitHub PR ref, `refs/pull/<N>/head` (what
-/// `gh pr checkout` tracks) or `refs/pull/<N>/merge`; `N` must be decimal
+/// `gh pr checkout` of a fork PR tracks before gh 2.106) or `refs/pull/<N>/merge`; `N` must be decimal
 /// digits and not zero.
 ///
 /// # Returns
