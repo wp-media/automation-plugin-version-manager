@@ -285,7 +285,8 @@ pub(crate) fn pascal_case(snake: &str) -> String {
 ///   fork PR; retried with an approval of its current commit); their
 ///   `err.code` is their own name where [`core_error_code`] applies
 /// - `LocalRepoNotTrusted` → `InvalidArg` (an unapproved local repository;
-///   retried with an approval of its commit)
+///   retried with an approval of its commit); its `err.code` is its own
+///   name where [`core_error_code`] applies
 /// - `Config` → `InvalidArg`
 /// - `GitHub` → `GenericFailure`
 /// - `Git`, `RefNotFound`, `Build` → `GenericFailure`
@@ -321,8 +322,7 @@ pub fn core_error_status(err: &apvm_core::Error) -> Status {
         apvm_core::Error::ForkNotApproved { .. } | apvm_core::Error::ForkApprovalStale { .. } => {
             Status::InvalidArg
         }
-        // Fixed by retrying with an approval of the local commit (a custom
-        // `err.code` comes with the napi `repoPath` option, plan P2.6).
+        // Fixed by retrying with an approval of the local commit.
         apvm_core::Error::LocalRepoNotTrusted { .. } => Status::InvalidArg,
         apvm_core::Error::Config(_) => Status::InvalidArg,
         apvm_core::Error::GitHub(_)
@@ -383,8 +383,9 @@ fn deploy_status(err: &apvm_core::DeployError) -> Status {
 /// `ConfirmationRequired`, `VariantConflict` from either crate,
 /// `SshUnreachable`, …; `InvalidArg` for bad input, the other variant rules
 /// included), the variant's name for the errors a caller retries with an
-/// approval (`ForkNotApproved`, `ForkApprovalStale`: their details are
-/// [`core_error_props`]), else the [`core_error_status`] name.
+/// approval (`ForkNotApproved`, `ForkApprovalStale`, `LocalRepoNotTrusted`:
+/// their details are [`core_error_props`]), else the [`core_error_status`]
+/// name.
 ///
 /// # Arguments
 ///
@@ -404,6 +405,7 @@ pub(crate) fn core_error_code(err: &apvm_core::Error) -> String {
         apvm_core::Error::Deploy(inner) => pascal_case(inner.code()),
         apvm_core::Error::ForkNotApproved { .. } => FORK_NOT_APPROVED.to_string(),
         apvm_core::Error::ForkApprovalStale { .. } => FORK_APPROVAL_STALE.to_string(),
+        apvm_core::Error::LocalRepoNotTrusted { .. } => LOCAL_REPO_NOT_TRUSTED.to_string(),
         _ => status.as_ref().to_string(),
     }
 }
@@ -414,6 +416,35 @@ pub(crate) const FORK_NOT_APPROVED: &str = "ForkNotApproved";
 /// `err.code` of a fork PR approved for another commit than its head.
 pub(crate) const FORK_APPROVAL_STALE: &str = "ForkApprovalStale";
 
+/// `err.code` of an untrusted local repository (`repoPath`) the caller did
+/// not approve for its commit.
+pub(crate) const LOCAL_REPO_NOT_TRUSTED: &str = "LocalRepoNotTrusted";
+
+/// The JS `err.reason` of a `LocalRepoNotTrusted` error: the reason's
+/// variant name in camelCase (pure; exhaustive, so a new reason must be
+/// named here).
+///
+/// - `noOrigin`: no `origin` remote
+/// - `foreignOrigin`: `origin` is not the project's repository (or not a
+///   URL form apvm accepts)
+/// - `pullRequestCheckout`: a local branch at the built commit tracks a
+///   GitHub PR ref (`gh pr checkout`), which may come from a fork
+/// - `foreignTracking`: a local branch at the built commit tracks a
+///   remote other than `origin` that is not the project's repository
+///
+/// # Arguments
+///
+/// * `reason` - Why the repository is untrusted
+pub(crate) fn untrusted_reason_code(reason: &apvm_core::git::UntrustedReason) -> &'static str {
+    use apvm_core::git::UntrustedReason;
+    match reason {
+        UntrustedReason::NoOrigin => "noOrigin",
+        UntrustedReason::ForeignOrigin { .. } => "foreignOrigin",
+        UntrustedReason::PullRequestCheckout { .. } => "pullRequestCheckout",
+        UntrustedReason::ForeignTracking { .. } => "foreignTracking",
+    }
+}
+
 /// The extra JS `Error` properties of an [`apvm_core::Error`]: what a
 /// caller needs to retry it, raw (not escaped: they are data, not text to
 /// print), `null` when unknown. None for most errors.
@@ -423,6 +454,10 @@ pub(crate) const FORK_APPROVAL_STALE: &str = "ForkApprovalStale";
 ///   name).
 /// - `ForkApprovalStale`: `prNumber`, `approved` (as the caller gave it),
 ///   `current` (the PR's head SHA).
+/// - `LocalRepoNotTrusted`: `repoPath` (the repository's work-tree root),
+///   `origin` (its URL without credentials; `null` without an `origin`),
+///   `reason` ([`untrusted_reason_code`]), `commit` (the full SHA
+///   `approvedForkCommit` must name).
 ///
 /// # Arguments
 ///
@@ -448,6 +483,24 @@ pub(crate) fn core_error_props(err: &apvm_core::Error) -> ErrorProps {
             ("prNumber", ErrorProp::Number(*pr)),
             ("approved", ErrorProp::Text(approved.clone())),
             ("current", ErrorProp::text_or_null(current.as_deref())),
+        ],
+        apvm_core::Error::LocalRepoNotTrusted {
+            path,
+            origin,
+            reason,
+            commit,
+        } => vec![
+            // The core requires a UTF-8 root, so this is lossless.
+            (
+                "repoPath",
+                ErrorProp::Text(path.to_string_lossy().into_owned()),
+            ),
+            ("origin", ErrorProp::text_or_null(origin.as_deref())),
+            (
+                "reason",
+                ErrorProp::Text(untrusted_reason_code(reason).to_string()),
+            ),
+            ("commit", ErrorProp::Text(commit.clone())),
         ],
         _ => Vec::new(),
     }
@@ -530,39 +583,6 @@ mod tests {
             apvm_core::Error::PrivateRepoNoToken {
                 repo: "wp-media/backwpup-pro".to_string(),
             },
-            apvm_core::Error::LocalRepoNotTrusted {
-                path: PathBuf::from("/repo"),
-                origin: None,
-                reason: Box::new(apvm_core::git::UntrustedReason::NoOrigin),
-                commit: "c".repeat(40),
-            },
-            apvm_core::Error::LocalRepoNotTrusted {
-                path: PathBuf::from("/repo"),
-                origin: Some("https://github.com/someone/wp-rocket".to_string()),
-                reason: Box::new(apvm_core::git::UntrustedReason::ForeignOrigin {
-                    url: "https://github.com/someone/wp-rocket".to_string(),
-                }),
-                commit: "c".repeat(40),
-            },
-            apvm_core::Error::LocalRepoNotTrusted {
-                path: PathBuf::from("/repo"),
-                origin: Some("https://github.com/wp-media/wp-rocket".to_string()),
-                reason: Box::new(apvm_core::git::UntrustedReason::PullRequestCheckout {
-                    branch: "x".to_string(),
-                    pr: 7,
-                }),
-                commit: "c".repeat(40),
-            },
-            apvm_core::Error::LocalRepoNotTrusted {
-                path: PathBuf::from("/repo"),
-                origin: Some("https://github.com/wp-media/wp-rocket".to_string()),
-                reason: Box::new(apvm_core::git::UntrustedReason::ForeignTracking {
-                    branch: "x".to_string(),
-                    remote: "jay".to_string(),
-                    url: "https://github.com/someone/wp-rocket".to_string(),
-                }),
-                commit: "c".repeat(40),
-            },
             apvm_core::Error::Config("bad".to_string()),
             apvm_core::Error::ReleaseNotFound {
                 tag: "v9".to_string(),
@@ -633,9 +653,75 @@ mod tests {
         ]
     }
 
+    /// An untrusted local repository at `/repo` for `reason`, its origin
+    /// `origin`.
+    fn not_trusted(
+        origin: Option<&str>,
+        reason: apvm_core::git::UntrustedReason,
+    ) -> apvm_core::Error {
+        apvm_core::Error::LocalRepoNotTrusted {
+            path: PathBuf::from("/repo"),
+            origin: origin.map(str::to_string),
+            reason: Box::new(reason),
+            commit: "c".repeat(40),
+        }
+    }
+
+    /// Every untrusted-repository reason, its error and expected
+    /// `err.origin` and `err.reason`.
+    fn not_trusted_cases() -> Vec<(apvm_core::Error, ErrorProp, &'static str)> {
+        use apvm_core::git::UntrustedReason;
+        let ours = "https://github.com/wp-media/wp-rocket";
+        let theirs = "https://github.com/someone/wp-rocket";
+        let text = |value: &str| ErrorProp::Text(value.to_string());
+        vec![
+            (
+                not_trusted(None, UntrustedReason::NoOrigin),
+                ErrorProp::Null,
+                "noOrigin",
+            ),
+            (
+                not_trusted(
+                    Some(theirs),
+                    UntrustedReason::ForeignOrigin {
+                        url: theirs.to_string(),
+                    },
+                ),
+                text(theirs),
+                "foreignOrigin",
+            ),
+            (
+                not_trusted(
+                    Some(ours),
+                    UntrustedReason::PullRequestCheckout {
+                        branch: "x".to_string(),
+                        pr: 7,
+                    },
+                ),
+                text(ours),
+                "pullRequestCheckout",
+            ),
+            (
+                not_trusted(
+                    Some(ours),
+                    UntrustedReason::ForeignTracking {
+                        branch: "x".to_string(),
+                        remote: "jay".to_string(),
+                        url: theirs.to_string(),
+                    },
+                ),
+                text(ours),
+                "foreignTracking",
+            ),
+        ]
+    }
+
     #[test]
     fn approval_errors_are_invalid_arg_with_their_own_code() {
-        for (err, code) in approval_errors() {
+        let local = not_trusted_cases()
+            .into_iter()
+            .map(|(err, _, _)| (err, "LocalRepoNotTrusted"));
+        for (err, code) in approval_errors().into_iter().chain(local) {
             assert_eq!(core_error_status(&err), Status::InvalidArg, "{err}");
             assert_eq!(core_error_code(&err), code, "{err}");
         }
@@ -668,6 +754,56 @@ mod tests {
                 ("commit", ErrorProp::Null),
             ]
         );
+    }
+
+    #[test]
+    fn local_repo_not_trusted_carries_what_a_retry_needs() {
+        for (err, origin, reason) in not_trusted_cases() {
+            assert_eq!(
+                core_error_props(&err),
+                vec![
+                    ("repoPath", ErrorProp::Text("/repo".to_string())),
+                    ("origin", origin),
+                    ("reason", ErrorProp::Text(reason.to_string())),
+                    ("commit", ErrorProp::Text("c".repeat(40))),
+                ],
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_repo_not_trusted_props_are_raw() {
+        // Data for the caller, never escaped: the message escapes instead.
+        let err = apvm_core::Error::LocalRepoNotTrusted {
+            path: PathBuf::from("/re\u{1b}po"),
+            origin: Some("https://github.com/x\u{1b}/r".to_string()),
+            reason: Box::new(apvm_core::git::UntrustedReason::NoOrigin),
+            commit: "abc\u{1b}".to_string(),
+        };
+        let props = core_error_props(&err);
+        assert_eq!(props[0].1, ErrorProp::Text("/re\u{1b}po".to_string()));
+        assert_eq!(
+            props[1].1,
+            ErrorProp::Text("https://github.com/x\u{1b}/r".to_string())
+        );
+        assert_eq!(props[3].1, ErrorProp::Text("abc\u{1b}".to_string()));
+        let message = err.to_string();
+        assert!(!message.contains('\u{1b}'), "{message}");
+    }
+
+    #[test]
+    fn untrusted_reasons_have_distinct_camel_case_codes() {
+        let codes: Vec<_> = not_trusted_cases()
+            .into_iter()
+            .map(|(_, _, reason)| reason)
+            .collect();
+        let unique: std::collections::HashSet<_> = codes.iter().collect();
+        assert_eq!(unique.len(), codes.len());
+        for code in codes {
+            assert!(code.chars().next().is_some_and(|c| c.is_ascii_lowercase()));
+            assert!(code.chars().all(|c| c.is_ascii_alphabetic()), "{code}");
+        }
     }
 
     #[test]
