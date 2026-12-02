@@ -158,8 +158,8 @@ The repository is untrusted, and rejects with `LocalRepoNotTrusted` (after `refe
 |---|---|
 | `noOrigin` | has no `origin` remote |
 | `foreignOrigin` | has an `origin` that is not the project's GitHub repository (or not a URL form apvm accepts; `err.origin`) |
-| `pullRequestCheckout` | has a branch at the built commit that tracks a GitHub PR ref (older `gh pr checkout`, or by hand), which may come from a fork |
-| `foreignTracking` | has a branch at the built commit that tracks a remote other than `origin` that is not the project's repository (e.g. gh 2.106+'s `gh pr checkout` of a fork PR) |
+| `pullRequestCheckout` | has a branch at the built commit that tracks a GitHub PR ref (`gh pr checkout` of a fork PR that disallows maintainer edits, or by hand), which may come from a fork |
+| `foreignTracking` | has a branch at the built commit that tracks a remote other than `origin` that is not the project's repository (e.g. `gh pr checkout` of a fork PR that allows maintainer edits) |
 
 Not detected (not a security boundary): fork code fetched by hand without tracking, merged into another branch, a detached `HEAD` at a PR commit, an older commit of a PR branch.
 
