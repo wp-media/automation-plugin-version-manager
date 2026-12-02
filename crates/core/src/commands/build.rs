@@ -3,11 +3,13 @@
 //! This module provides the main build command that handles building a project
 //! from any git reference (PR, branch, tag, or commit) with automatic detection.
 
-use crate::build::plugins::{VersionOverride, VersionRequirement};
+use crate::build::plugins::VersionOverride;
 use crate::build::progress::{BuildEvent, BuildPhase, BuildStep, ProgressReporter};
-use crate::build::{ArtifactOrigin, BuildResult, BuildRunner, ProducedArtifact};
+use crate::build::{ArtifactOrigin, BuildResult, ProducedArtifact};
 use crate::cache_status::CacheStatus;
 use crate::commands::cache;
+use crate::commands::checked_out::{self, CheckedOut, Delivery, build_checked_out};
+use crate::commands::local_build::{self, LocalOrigin, LocalSource};
 use crate::commands::trust::{self, ForkApproval, ensure_fork_approved};
 use crate::error::{Error, Result};
 use crate::git::{
@@ -52,8 +54,13 @@ pub struct BuildRequest {
     /// caching is globally disabled) still warms the cache. Default `false`.
     pub no_cache: bool,
     /// Approval to build code that is not from the project's registry
-    /// repository (a fork PR). Default [`ForkApproval::Deny`].
+    /// repository (a fork PR, or an untrusted local repository). Default
+    /// [`ForkApproval::Deny`].
     pub fork_approval: ForkApproval,
+    /// Build from this local repository instead of the registry
+    /// repository: `git_ref` is resolved there, and the build never uses
+    /// the cache (see [`LocalSource`]). Default `None`.
+    pub local: Option<LocalSource>,
 }
 
 impl BuildRequest {
@@ -72,6 +79,7 @@ impl BuildRequest {
             output_dir: output_dir.into(),
             no_cache: false,
             fork_approval: ForkApproval::Deny,
+            local: None,
         }
     }
 
@@ -104,8 +112,16 @@ impl BuildRequest {
         self
     }
 
+    /// Build from a local repository (`None`: the registry repository).
+    /// See [`LocalSource`].
+    #[must_use]
+    pub fn local(mut self, local: Option<LocalSource>) -> Self {
+        self.local = local;
+        self
+    }
+
     /// Borrow the variants as `&str` slices for the builder API.
-    fn variant_refs(&self) -> Vec<&str> {
+    pub(super) fn variant_refs(&self) -> Vec<&str> {
         self.variants.iter().map(String::as_str).collect()
     }
 }
@@ -212,6 +228,7 @@ impl WarmRequest {
             output_dir: PathBuf::new(),
             no_cache: false,
             fork_approval: self.fork_approval,
+            local: None,
         }
     }
 }
@@ -258,6 +275,10 @@ pub struct BuildOutput {
     /// the cache (no build ran), the pinned version already matched source, or
     /// the builder does not support overrides.
     pub version_override: Option<VersionOverride>,
+    /// Set for a build from a local repository ([`BuildRequest::local`]):
+    /// which repository, and whether uncommitted changes were included.
+    /// `None` for registry builds.
+    pub local: Option<LocalOrigin>,
 }
 
 impl BuildOutput {
@@ -585,7 +606,7 @@ pub const SAFE_VERSION_CHARS: &str = "letters, digits, '.', '_', '+' or '-' (max
 /// The rejected value is rendered with [`str::escape_debug`]: it is untrusted and
 /// may carry newlines or terminal escapes, which must not reach a log line or a
 /// TTY verbatim.
-fn ensure_safe_version(project: &str, version: &str) -> Result<()> {
+pub(super) fn ensure_safe_version(project: &str, version: &str) -> Result<()> {
     if is_safe_version(version) {
         return Ok(());
     }
@@ -749,7 +770,7 @@ async fn pull_request_target(
 /// # Arguments
 ///
 /// * `sha` - A commit SHA (ASCII hex)
-fn short_sha(sha: &str) -> &str {
+pub(super) fn short_sha(sha: &str) -> &str {
     sha.get(..7).unwrap_or(sha)
 }
 
@@ -783,7 +804,7 @@ fn refuse_fork_warm(resolved: &ResolvedRef, warm_cache: bool) -> Result<()> {
 /// Human-readable branch label derived from the resolved source, used for
 /// storage metadata and display. Mirrors the `RefSource` → branch mapping so
 /// the fast-path (cache) and full-build paths agree.
-fn branch_label(resolved: &ResolvedRef) -> String {
+pub(super) fn branch_label(resolved: &ResolvedRef) -> String {
     match &resolved.source {
         RefSource::PullRequest(_) | RefSource::Branch(_) => resolved.git_ref.clone(),
         RefSource::Tag(tag) => format!("tag/{tag}"),
@@ -794,7 +815,7 @@ fn branch_label(resolved: &ResolvedRef) -> String {
 
 /// Distinct variant ids present among `artifacts`, in first-seen order.
 /// Variant-less (single-output) artifacts contribute nothing.
-fn variants_built(artifacts: &[ProducedArtifact]) -> Vec<String> {
+pub(super) fn variants_built(artifacts: &[ProducedArtifact]) -> Vec<String> {
     let mut seen: Vec<String> = Vec::new();
     for artifact in artifacts {
         if let Some(variant) = &artifact.variant_id
@@ -978,6 +999,10 @@ impl<'a> BuildCommand<'a> {
     ///    does post-checkout partial reuse and best-effort cache warming (both
     ///    skipped for an approved fork PR, which is never cached).
     ///
+    /// A request with [`BuildRequest::local`] leaves after step 1 for the
+    /// local-repository pipeline (`local_build::run_local_build`): no
+    /// private-repo token check, no GitHub resolution, no cache.
+    ///
     /// # Warm mode
     ///
     /// When `warm_cache` is `true` the pipeline runs identically but delivers
@@ -994,7 +1019,9 @@ impl<'a> BuildCommand<'a> {
     /// private and no GitHub token is configured. This check happens early to
     /// provide a clear error message before any git operations are attempted.
     /// Returns [`Error::ForkNotApproved`] / [`Error::ForkApprovalStale`] for a
-    /// fork PR the request does not approve (step 4).
+    /// fork PR the request does not approve (step 4). Local builds: see
+    /// `local_build::run_local_build` ([`Error::LocalRepo`],
+    /// [`Error::LocalRepoNotTrusted`], …).
     pub async fn execute(
         &self,
         request: BuildRequest,
@@ -1019,6 +1046,19 @@ impl<'a> BuildCommand<'a> {
         // better refused than silently ignored.
         if let Some(version) = request.version.as_deref() {
             ensure_safe_version(&request.project, version)?;
+        }
+
+        // A local-repository build takes its own pipeline from here: no
+        // token, no GitHub resolution, never the cache.
+        if let Some(source) = &request.local {
+            return local_build::run_local_build(
+                &request,
+                source,
+                project_info,
+                reporter,
+                warm_cache,
+            )
+            .await;
         }
 
         // 2. Validate authentication for private repositories (fail-fast),
@@ -1224,6 +1264,7 @@ impl<'a> BuildCommand<'a> {
             branch: branch_label(resolved),
             // A cache hit never builds, so no source rewrite happens.
             version_override: None,
+            local: None,
         })
     }
 
@@ -1531,53 +1572,27 @@ impl<'a> BuildCommand<'a> {
             let build_variant_strs: Vec<&str> =
                 to_build.iter().filter_map(|k| k.as_deref()).collect();
 
-            // When the caller pinned a version and we are about to build,
-            // rewrite it into the checked-out source (before packaging) so the
-            // artifact carries the requested version instead of the source's.
-            // A no-op for builders without an override or when the version
-            // already matches; a hard error if it was requested but could not
-            // be applied, so a mislabeled artifact is never shipped.
-            if request.version.is_some()
-                && let Some(applied) =
-                    builder.apply_version_override(repo.path(), &resolved_version)?
-            {
-                reporter.report(&BuildEvent::Warning(format!(
-                    "Overrode {} version {} → {} ({}) to match the requested --ver",
-                    applied.file,
-                    applied.from,
-                    applied.to,
-                    applied.sites.join(", ")
-                )));
-                version_override = Some(applied);
-            }
-
-            let build_context = workspace.to_build_context();
-            let mut runner = BuildRunner::with_reporter(build_context, reporter);
-            if trust::strips_credentials(&resolved) {
-                // Untrusted code: keep well-known credentials out of its
-                // scripts.
-                runner = runner.without_env(trust::CREDENTIAL_ENV_VARS);
-            }
-            let built = runner
-                .execute_build(builder, &resolved_version, &build_variant_strs)
-                .await?;
-
-            if warm_cache {
-                // Warm: deliver nothing. The freshly built files stay in the
-                // (still-live) workspace so the best-effort warm below can copy
-                // them into the cache; their paths are re-pointed to the cache
-                // afterwards. Origin stays `Built`.
-                artifacts.extend(built.artifacts);
+            // Rewrite a pinned version into the source, build (untrusted
+            // code without credentials), then deliver: to output_dir, or
+            // when warming kept in the (still-live) workspace so the
+            // best-effort warm below can copy them into the cache; their
+            // paths are re-pointed to the cache afterwards. Origin stays
+            // `Built`.
+            let spec = CheckedOut {
+                workspace: &workspace,
+                builder,
+                version: &resolved_version,
+                pinned: request.version.is_some(),
+                strip_credentials: trust::strips_credentials(&resolved),
+            };
+            let delivery = if warm_cache {
+                Delivery::KeepInWorkspace
             } else {
-                // Collect built artifacts to output_dir BEFORE workspace cleanup,
-                // then repoint their paths and merge (they keep origin `Built`).
-                let built_paths: Vec<_> = built.artifacts.iter().map(|a| a.path.clone()).collect();
-                workspace.collect_artifacts(&built_paths, output_dir)?;
-                for mut artifact in built.artifacts {
-                    artifact.path = output_dir.join(&artifact.filename);
-                    artifacts.push(artifact);
-                }
-            }
+                Delivery::Output(output_dir)
+            };
+            let built = build_checked_out(&spec, &build_variant_strs, delivery, reporter).await?;
+            version_override = built.version_override;
+            artifacts.extend(built.artifacts);
         }
 
         // Workspace is automatically cleaned up when it goes out of scope.
@@ -1594,6 +1609,7 @@ impl<'a> BuildCommand<'a> {
             commit_short,
             branch,
             version_override,
+            local: None,
         };
 
         // Best-effort warm: record the full delivered set under its
@@ -2246,6 +2262,7 @@ impl<'a> BuildCommand<'a> {
             branch: format!("release/{tag}"),
             // Release assets are pre-built; no source is checked out or rewritten.
             version_override: None,
+            local: None,
         };
 
         // Best-effort warm: cache the full delivered asset set under this tag.
@@ -2288,7 +2305,13 @@ impl<'a> BuildCommand<'a> {
         Ok(output)
     }
 
-    /// Resolve the version based on the builder's [`VersionRequirement`].
+    /// Resolve the version based on the builder's
+    /// [`VersionRequirement`](crate::build::plugins::VersionRequirement)
+    /// ([`checked_out::resolve_version`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`checked_out::resolve_version`].
     fn resolve_version(
         &self,
         project: &str,
@@ -2296,90 +2319,7 @@ impl<'a> BuildCommand<'a> {
         builder: &dyn crate::build::plugins::Builder,
         working_dir: &std::path::Path,
     ) -> Result<String> {
-        let requirement = builder.version_requirement();
-
-        let resolved = match (requirement, version) {
-            (VersionRequirement::Required, None) => {
-                // No explicit version provided — try the builder's default before erroring.
-                // This covers builders like BackWPup that define a development version
-                // (e.g., "9.99.99") so CLI users don't have to pass --ver every time
-                // for clone-build flows, while download_release() still sees None
-                // and correctly skips the "ignoring provided version" warning.
-                if let Some(default) = builder.default_version() {
-                    tracing::debug!(
-                        "Using builder default version '{}' for '{}'",
-                        default,
-                        project
-                    );
-                    Ok(default.to_string())
-                } else {
-                    Err(Error::Build(format!(
-                        "Project '{}' requires a version. Use: build(\"{}\", Some(\"X.Y.Z\"), ...)",
-                        project, project
-                    )))
-                }
-            }
-            (VersionRequirement::Required, Some(v)) => {
-                tracing::debug!("Using required version: {}", v);
-                Ok(v.to_string())
-            }
-
-            (VersionRequirement::Embedded, Some(v)) => {
-                tracing::warn!(
-                    "Project '{}' has embedded version; ignoring provided '{}' and detecting from source",
-                    project,
-                    v
-                );
-                self.detect_or_error(project, builder, working_dir)
-            }
-            (VersionRequirement::Embedded, None) => {
-                tracing::debug!("Detecting embedded version for '{}'", project);
-                self.detect_or_error(project, builder, working_dir)
-            }
-
-            (VersionRequirement::Optional, Some(v)) => {
-                tracing::debug!("Using provided version: {}", v);
-                Ok(v.to_string())
-            }
-            (VersionRequirement::Optional, None) => {
-                tracing::debug!("Auto-detecting version for '{}'", project);
-                self.detect_or_error(project, builder, working_dir)
-            }
-        }?;
-
-        // Builders interpolate this value into shell-executed build commands, so
-        // refuse anything outside the store's charset before that point. Covers
-        // every source — caller-supplied, builder default, and detected.
-        ensure_safe_version(project, &resolved)?;
-
-        Ok(resolved)
-    }
-
-    /// Try to detect version from source files, or return an error.
-    fn detect_or_error(
-        &self,
-        project: &str,
-        builder: &dyn crate::build::plugins::Builder,
-        working_dir: &std::path::Path,
-    ) -> Result<String> {
-        match builder.detect_version(working_dir) {
-            Ok(Some(detected)) => {
-                tracing::info!("Auto-detected version: {}", detected);
-                Ok(detected)
-            }
-            Ok(None) => Err(Error::Build(format!(
-                "Could not auto-detect version for '{}'.\n\n\
-                     The builder does not implement version detection, or the \
-                     version was not found in the expected location.\n\n\
-                     Please provide a version explicitly: build(\"{}\", Some(\"X.Y.Z\"), ...)",
-                project, project
-            ))),
-            Err(e) => Err(Error::Build(format!(
-                "Version detection failed for '{}': {}\n\n\
-                     Please provide a version explicitly: build(\"{}\", Some(\"X.Y.Z\"), ...)",
-                project, e, project
-            ))),
-        }
+        checked_out::resolve_version(project, version, builder, working_dir)
     }
 }
 
@@ -3498,6 +3438,7 @@ mod tests {
             commit_short: commit[..7].to_string(),
             branch: branch.to_string(),
             version_override: None,
+            local: None,
         }
     }
 

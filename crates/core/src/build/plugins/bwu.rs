@@ -81,6 +81,12 @@ impl Builder for BackWPupBuilder {
         Ok(None)
     }
 
+    /// `backwpup.php`, the main plugin file at the root of `backwpup-pro`
+    /// (BackWPup reads no version file, so the default would be empty).
+    fn identity_files(&self) -> Vec<&'static str> {
+        vec!["backwpup.php"]
+    }
+
     // =========================================================================
     // Commands and Setup
     // =========================================================================

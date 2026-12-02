@@ -140,6 +140,7 @@ fn output_with(artifacts: Vec<ProducedArtifact>) -> BuildOutput {
         commit_short: "0123456".into(),
         branch: "develop".into(),
         version_override: None,
+        local: None,
     }
 }
 
