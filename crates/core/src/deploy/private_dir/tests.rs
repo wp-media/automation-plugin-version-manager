@@ -316,3 +316,27 @@ fn create_in_makes_a_locked_private_dir_and_sweeps_beside_it() {
     assert!(!path.exists(), "dropping it removes it");
     drop(held);
 }
+
+/// Dropping a [`PrivateDir`] frees its lock even while another copy of
+/// its open file description lives on (as one a spawned child inherits
+/// until its `exec` does): closing a copy alone would not release a
+/// `flock`. A hard link outside the directory reaches the lock file after
+/// the directory is removed, through a new open file description.
+#[test]
+fn dropping_a_private_dir_unlocks_even_while_a_copy_stays_open() {
+    let root = TempDir::new().expect("root");
+    let made = create_in(root.path()).expect("made");
+    let link = root.path().join("lock-link");
+    fs::hard_link(made.path().join(LOCK_FILE), &link).expect("hard link");
+    let copy = made.lock.try_clone().expect("clone");
+    let probe = File::options()
+        .read(true)
+        .write(true)
+        .open(&link)
+        .expect("probe");
+    assert!(probe.try_lock().is_err(), "locked while it lives");
+
+    drop(made);
+    assert!(probe.try_lock().is_ok(), "free although `copy` is open");
+    drop(copy);
+}
