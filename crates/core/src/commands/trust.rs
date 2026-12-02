@@ -48,10 +48,12 @@ pub(crate) const CREDENTIAL_ENV_VARS: [&str; 8] = [
 /// does not come from the project's registry repository: a fork PR, or an
 /// untrusted local repository (`--repo`).
 ///
-/// Set on [`BuildRequest`](crate::BuildRequest) and
-/// [`WarmRequest`](crate::WarmRequest) with `.fork_approval(..)`; checked by
-/// the build pipeline before the cache and before anything is cloned or run
-/// (build and warm alike). Code from the registry repository needs none.
+/// Set on [`BuildRequest`](crate::BuildRequest) with `.fork_approval(..)`;
+/// checked by the build pipeline before the cache and before anything is
+/// cloned or run. Code from the registry repository needs none.
+/// [`WarmRequest`](crate::WarmRequest) keeps the setter for API
+/// compatibility only: a fork PR warm is always refused with
+/// [`Error::Cache`] (fork builds are never cached).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum ForkApproval {
     /// Not approved (default): such a build fails with
@@ -154,6 +156,18 @@ pub fn ensure_local_approved(trust: &LocalTrust, sha: &str, approval: &ForkAppro
 /// * `resolved` - The reference being built
 pub(crate) fn strips_credentials(resolved: &ResolvedRef) -> bool {
     resolved.fork.is_some()
+}
+
+/// Whether a build of `resolved` may use the cache after checkout (partial
+/// reuse) and be stored in it: never for a fork PR. Cache keys (project +
+/// commit + version) hold no trust, so a stored fork build would later be
+/// served unapproved (to `commit:<sha>`, or by partial reuse).
+///
+/// # Arguments
+///
+/// * `resolved` - The reference being built
+pub(crate) fn is_cacheable(resolved: &ResolvedRef) -> bool {
+    resolved.fork.is_none()
 }
 
 /// Whether an approval for `approved` covers the commit `current`: both the
@@ -553,6 +567,13 @@ mod tests {
             "{shown}"
         );
         assert!(shown.contains("'/src/\\u{1b}[2J'"), "{shown}");
+    }
+
+    #[test]
+    fn fork_builds_are_never_cacheable() {
+        assert!(!is_cacheable(&pr(true, Some(SHA))));
+        assert!(!is_cacheable(&pr(true, None)));
+        assert!(is_cacheable(&pr(false, Some(SHA))));
     }
 
     #[test]

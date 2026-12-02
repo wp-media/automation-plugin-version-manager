@@ -128,7 +128,7 @@ Returns registered project names (e.g., `["backwpup", "wp-rocket"]`).
 
 The primary build method. Accepts a flexible `gitRef` string.
 
-**Fork PRs need approval.** Building one runs that fork's npm/composer scripts on this machine with your permissions, so `build()` and `warmCache()` reject it (before the cache, before anything is cloned or run, even when cached) unless the options approve it: `approvedForkCommit: '<full sha>'` (that commit only: a later push rejects with `ForkApprovalStale`) or `trustFork: true` (any commit). Both together reject with `InvalidArg`; `null` counts as absent for either. `approvedForkCommit` is passed through as given: only the full 40/64-hex head SHA (any case) matches. It is ignored for code from the project's repository. Approved fork builds run without the credential variables (GitHub, npm and Composer tokens, `SSH_AUTH_SOCK`). Nothing is remembered: every call approves again. `buildFromPr()` and `installBuild()` take no approval (a fork PR rejects with `ForkNotApproved`). Interim, until fork checkouts are implemented: an approved fork PR builds only from a full cache hit, else rejects with `GenericFailure` (`… building fork PRs is not supported yet`).
+**Fork PRs need approval.** Building one runs that fork's npm/composer scripts on this machine with your permissions, so `build()` rejects it (before the cache, before anything is cloned or run, even when cached) unless the options approve it: `approvedForkCommit: '<full sha>'` (that commit only: a later push rejects with `ForkApprovalStale`) or `trustFork: true` (any commit). Both together reject with `InvalidArg`; `null` counts as absent for either. `approvedForkCommit` is passed through as given: only the full 40/64-hex head SHA (any case) matches. It is ignored for code from the project's repository. Approved fork builds run without the credential variables (GitHub, npm and Composer tokens, `SSH_AUTH_SOCK`). Nothing is remembered: every call approves again. `buildFromPr()` and `installBuild()` take no approval (a fork PR rejects with `ForkNotApproved`). An approved fork PR is built from `refs/pull/<N>/head` at exactly the approved commit (if the fetched ref doesn't contain it — a new push, or GitHub's ref lagging — it rejects with `GenericFailure`: `… doesn't contain resolved commit …`) and is never stored in the cache (a cached build of its commit is still served). So `warmCache()` of a fork PR rejects with `GenericFailure` (`… fork builds are never cached, so there is nothing to warm …`) before the approval check, whatever its options.
 
 | `err.code` | Properties (raw; `null` when unknown) |
 |---|---|
@@ -541,8 +541,8 @@ interface WarmOptions {
   gitRef: string;         // Any git ref (see above)
   version?: string;       // BackWPup: defaults to 9.99.99 when omitted (ignored for release: refs); WP Rocket / Imagify: auto-detected from source, rewritten into it when given
   variants?: string[];    // e.g., ["free", "pro-en"]. No-Op for WP Rocket / Imagify (No variants)
-  approvedForkCommit?: string | null; // As BuildOptions
-  trustFork?: boolean | null;    // As BuildOptions
+  approvedForkCommit?: string | null; // As BuildOptions, but a fork PR warm rejects whatever they say (never cached)
+  trustFork?: boolean | null;    // As BuildOptions (see approvedForkCommit)
 }
 ```
 

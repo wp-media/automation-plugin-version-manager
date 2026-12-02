@@ -84,7 +84,7 @@ The `<GIT_REF>` argument supports automatic detection or explicit prefixes:
 
 | Prefix             | Example              | Description                        |
 |--------------------|----------------------|------------------------------------|
-| `pr:`              | `pr:123`             | Force PR interpretation            |
+| `pr:`              | `pr:123`             | Force PR interpretation (forks, closed and merged PRs supported; built from `refs/pull/N/head`) |
 | `branch:`          | `branch:main`        | Force branch interpretation        |
 | `tag:`             | `tag:v1.0.0`         | Force tag interpretation           |
 | `commit:`          | `commit:abc1234`     | Force commit interpretation        |
@@ -93,7 +93,7 @@ The `<GIT_REF>` argument supports automatic detection or explicit prefixes:
 The build header's `Reference:` line shows what was resolved, e.g. `PR #123
 (branch: feature/x) @ abc1234`; a PR from a fork shows the fork's
 `owner:branch`: `PR #1177 (fork: mauroTabsSpaces:develop) @ a219de9`.
-A fork PR asks first, even when cached, before anything is cloned or run:
+A fork PR build asks first, even when cached, before anything is cloned or run:
 building it runs the fork's own npm/composer scripts with your permissions.
 apvm prints `⚠  PR #N comes from a fork (owner/repo), not from <owner/repo>.`,
 what that means and the commit, then `Build it? [y/N]` (default No; only `y`
@@ -101,10 +101,21 @@ or `yes` builds). A yes approves that commit for this run only: if the PR
 moved meanwhile, `PR #N changed since you approved it (abc1234 → def5678);
 run the command again`. Without a terminal (stdin or stderr redirected) it fails with `PR #N is from a
 fork; re-run with --trust-fork to build it`; `--trust-fork` builds without
-asking. For now an approved fork PR is only served from a cached build of its
-commit; otherwise it fails with `… comes from a fork (owner:branch); building
-fork PRs is not supported yet`. `apvm wp install` can't approve: a fork PR
-there fails with `build_failed`.
+asking. An approved fork build runs without credential variables and is
+never stored in the cache (a cached build of its commit is still served).
+`--warm-cache` of a fork PR is therefore refused before any question, whatever
+the cache holds: `Cache error: PR #N comes from a fork (owner:branch); fork
+builds are never cached, so there is nothing to warm: build it instead`.
+`apvm wp install` can't approve: a fork PR there fails with `build_failed`.
+
+Every PR (fork or not; open, closed or merged; branch deleted or not) is built
+from GitHub's `refs/pull/<N>/head`, at the head commit resolved before cloning,
+and HEAD is verified after checkout. A same-repo PR pushed to since it was
+resolved builds its new head with a warning (`PR #N moved since it was
+resolved; building its current head <sha>`); a fork PR fails instead (`PR #N:
+the fetched refs/pull/N/head doesn't contain resolved commit <sha> (the PR was
+pushed to, or GitHub hasn't updated the ref yet); …`): only the resolved commit
+is ever built.
 
 ### Special Keyword Refs
 
