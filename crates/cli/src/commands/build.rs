@@ -963,6 +963,7 @@ mod tests {
             source,
             git_ref: git_ref.to_string(),
             commit_sha: commit.map(str::to_string),
+            fork: None,
         }
     }
 
@@ -1011,6 +1012,25 @@ mod tests {
             Some("abc1234def56"),
         );
         assert_eq!(reference_line(&r), "PR #123 (branch: feature/x) @ abc1234");
+    }
+
+    #[test]
+    fn reference_line_fork_pr_shows_the_fork_label() {
+        let r = ResolvedRef {
+            fork: Some(apvm_core::ForkInfo {
+                head_repo: Some("mauroTabsSpaces/imagify-plugin".into()),
+                head_label: Some("mauroTabsSpaces:develop".into()),
+            }),
+            ..resolved(
+                RefSource::PullRequest(1177),
+                "mauroTabsSpaces:develop",
+                Some("a219de9f00000000000000000000000000000000"),
+            )
+        };
+        assert_eq!(
+            reference_line(&r),
+            "PR #1177 (fork: mauroTabsSpaces:develop) @ a219de9"
+        );
     }
 
     #[test]
