@@ -44,12 +44,13 @@ pub(super) const LOCK_FILE: &str = ".apvm-lock";
 pub(super) const STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// A private directory, locked while this value lives; dropping it
-/// releases the lock and removes the directory and its files.
+/// releases the lock (explicitly, see its `Drop`) and removes the
+/// directory and its files.
 #[derive(Debug)]
 pub(crate) struct PrivateDir {
     /// The held lock (declared first, so it is closed before the
     /// directory goes, which Windows needs to delete the file).
-    _lock: File,
+    lock: File,
     /// The directory.
     dir: TempDir,
 }
@@ -58,6 +59,19 @@ impl PrivateDir {
     /// The directory's path.
     pub(crate) fn path(&self) -> &Path {
         self.dir.path()
+    }
+}
+
+impl Drop for PrivateDir {
+    /// Release the lock before the fields drop. Closing the file alone
+    /// would not while a copy of its open file description lives on (one
+    /// a child spawned meanwhile holds until its `exec`), which lets a
+    /// concurrent sweep skip the directory; `unlock` frees it for every
+    /// copy. An error only leaves that late release.
+    fn drop(&mut self) {
+        if let Err(error) = self.lock.unlock() {
+            tracing::debug!("cannot unlock {}: {error}", self.dir.path().display());
+        }
     }
 }
 
@@ -87,7 +101,7 @@ pub(crate) fn create_in(root: &Path) -> Result<PrivateDir> {
     // Uncontended: nobody else knows the new name yet.
     lock.lock()?;
     sweep_beside(dir.path());
-    Ok(PrivateDir { _lock: lock, dir })
+    Ok(PrivateDir { lock, dir })
 }
 
 /// Open (creating it if needed) `dir`'s [`LOCK_FILE`].
