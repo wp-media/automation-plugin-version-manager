@@ -103,6 +103,13 @@ Build a plugin from a git reference. This is the primary command.
 > delivered to an output directory (e.g. pre-warming CI, or seeding the cache
 > for a later build). If you want the artifacts on disk, run a normal build.
 
+The header's `Reference:` line shows what the ref resolved to, e.g.
+`PR #123 (branch: feature/x) @ abc1234`; a PR from a fork shows the fork's
+`owner:branch`: `PR #1177 (fork: mauroTabsSpaces:develop) @ a219de9`.
+Fork PRs are refused for now (`PR #N comes from a fork (…); building fork PRs is
+not supported yet`), before any clone; only a fully cached build of that exact
+commit (every requested variant) is still served.
+
 After a build you get: `Build complete: ...`, `Commit: <short>`, `Version: ...`,
 a per-artifact provenance line (`built` / `cache` / `downloaded`), and a
 `Source:` summary (`all built` / `all from cache` / `1 built, 2 from cache` / ...).
@@ -939,6 +946,7 @@ Required for private repos and PR builds. Recommended for public repos
 | `⚠ the artifact cache at <dir> is unavailable: …` (during `build`) | The cache dir cannot be used (permissions, a file in the path, someone else's data, a newer apvm's DB). The build still succeeds, uncached. Fix or re-point the cache dir (see the next rows). |
 | `… refusing to use <dir> as an artifact store: it is not an apvm cache, yet already contains '<entry>' …` | The cache dir holds other data: anything at all when a cache would be created there, or store-shaped dirs without apvm's `.apvm.lock` file (whatever `apvm.db` holds). Nothing was changed. Point the cache at a new or empty directory (source: `APVM_CACHE_DIR` if set, else config `cache-dir`, else `~/.apvm/cache`). |
 | `Error: IO error: cannot access cache directory '<path>': …` / `… is a symbolic link to a missing target` | `<path>` is the effective cache dir (as above). One of its components is a regular file, a parent can't be traversed, or the dir is a dangling symlink. Fix or re-point it — note `apvm config get cache-dir` shows the config/default only, not `APVM_CACHE_DIR`. On Windows such a path may just print "Cache is empty". |
+| `Error: Git error: PR #N comes from a fork (…); building fork PRs is not supported yet` (`build`; `wp install`: `build_failed`) | The PR's code lives in another repository; fork PRs can't be built yet (only a fully cached build of that exact commit is still served). Nothing was cloned or run. |
 | `Error: Git error: Failed to fetch PR #N: …` / `… Failed to check commit '<ref>': …` (`build`, `wp install`, a bare reference) | GitHub failed without confirming the PR or commit is absent (network, token, rate limit, outage); retry or fix the token. A confirmed miss reads `Could not resolve '<ref>' …` (`invalid_input` in `wp install`). |
 | `Error: Cache error: cannot list store directory <dir>: …`      | The cache dir exists but can't be read (permissions). apvm refuses rather than mistake it for an empty cache. Fix its permissions. |
 | `✗ ssh_host_key_unknown: the server's host key is not known: …` (`server test`/`site test`/`add`) | ssh does not know the server's host key. Check its fingerprint with the server's administrator, then rerun with `--trust-new-host-key`. A ProxyCommand's own ssh is not reached by that flag. |

@@ -339,13 +339,15 @@ Resolves a user-provided ref string (e.g., `"pr:123"`, `"develop"`, `"tag:latest
 
 ```rust,ignore
 pub struct ResolvedRef {
-    pub source: RefSource,    // PR, Branch, Tag, Commit, Release
-    pub branch: String,       // The branch/ref checked out
-    pub commit: String,       // Full SHA
-    pub commit_short: String, // 7-char SHA
-    pub description: String,  // Human-readable (e.g., "PR #123 @ a1b2c3d")
+    pub input: String,              // As typed (e.g., "pr:123")
+    pub source: RefSource,          // PR, Branch, Tag, Commit, Release
+    pub git_ref: String,            // Branch/tag/SHA; a fork PR's `owner:branch` label
+    pub commit_sha: Option<String>, // Full SHA, when known before cloning
+    pub fork: Option<ForkInfo>,     // Fork PRs (or unknown head repo): head repo + label
 }
 ```
+
+`detailed_description()` reads `PR #123 (branch: feature/x)` or, for a fork, `PR #1177 (fork: owner:branch)`.
 
 ### Tag Keywords
 
@@ -423,7 +425,7 @@ pub struct BuildOutput {
 ```
 
 Helper methods: `description()` renders a human-readable summary (e.g.
-`PR #123 @ a1b2c3d`), and `from_cache()` is `true` when every delivered
+`PR #123 (branch: feature/x) @ a1b2c3d`), and `from_cache()` is `true` when every delivered
 artifact came from the cache (a partial build is `false`).
 
 ## Cache Maintenance
