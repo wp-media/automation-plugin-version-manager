@@ -465,7 +465,7 @@ aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\trefs/pull/12/head
     #[tokio::test]
     async fn ls_remote_unreachable_remote_fails_fast() {
         let missing = TempDir::new().unwrap();
-        let url = format!("file://{}/does-not-exist", missing.path().display());
+        let url = format!("{}/does-not-exist", file_url(&missing));
         let remote = RemoteGit::new(url, None);
 
         let err = remote.ls_remote().await.unwrap_err();
@@ -583,7 +583,7 @@ cccccccccccccccccccccccccccccccccccccccc\trefs/tags/v3^{}
     #[tokio::test]
     async fn tags_by_creatordate_unreachable_remote_fails() {
         let missing = TempDir::new().unwrap();
-        let url = format!("file://{}/does-not-exist", missing.path().display());
+        let url = format!("{}/does-not-exist", file_url(&missing));
 
         let err = RemoteGit::new(url, None)
             .tags_by_creatordate()

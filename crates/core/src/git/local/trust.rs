@@ -647,7 +647,7 @@ fn before_query(text: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::testutil::{git, git_stdout};
+    use crate::git::testutil::{file_url, git, git_stdout};
     use crate::projects::ProjectRegistry;
     use std::path::Path;
     use tempfile::TempDir;
@@ -1121,7 +1121,7 @@ mod tests {
     #[tokio::test]
     async fn a_local_path_origin_is_untrusted() {
         let source = repo(None);
-        let url = format!("file://{}", source.path().display());
+        let url = file_url(&source);
         for origin in [source.path().to_str().expect("utf-8"), url.as_str()] {
             let dir = repo(Some(origin));
             let got = untrusted(&dir, "HEAD").await;
