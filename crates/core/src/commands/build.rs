@@ -655,11 +655,8 @@ fn refuse_fork_pull_request(resolved: &ResolvedRef) -> Result<()> {
     let Some(fork) = &resolved.fork else {
         return Ok(());
     };
-    let origin = fork
-        .head_label
-        .as_deref()
-        .or(fork.head_repo.as_deref())
-        .unwrap_or("deleted or unknown repository");
+    // Escaped: the label and repo come from GitHub.
+    let origin = crate::error::fork_origin(fork.head_label.as_deref(), fork.head_repo.as_deref());
     Err(Error::Git(format!(
         "{} comes from a fork ({origin}); building fork PRs is not supported yet",
         resolved.source.description()
@@ -950,8 +947,9 @@ impl<'a> BuildCommand<'a> {
     ///
     /// The trust gate ([`ensure_fork_approved`]) runs right after
     /// [`BuildEvent::ReferenceResolved`] and **before** the cache fast path,
-    /// so build and warm share it and even a fully cached fork build needs
-    /// the request's approval. Interim (until PRs are checked out from
+    /// so build and warm share it and even a fully cached fork PR needs the
+    /// request's approval. The cache itself holds no trust: it is safe only
+    /// while fork builds are never stored (plan P1.6 requirement). Interim (until PRs are checked out from
     /// `refs/pull/<N>/head`): an approved fork PR is served only from a full
     /// cache hit; otherwise `run_clone_build` still refuses it before
     /// cloning.
@@ -976,9 +974,12 @@ impl<'a> BuildCommand<'a> {
             resolved: resolved.clone(),
         });
 
-        // Trust gate: code from a fork needs the caller's approval for
-        // this exact commit — even when cached, so a cache hit never stands
-        // in for an approval.
+        // Trust gate: a fork PR needs the caller's approval for this exact
+        // commit, even when that commit is cached. Fork-built code can't
+        // reach the cache by another path (`commit:<sha>`, partial reuse)
+        // only because fork builds are never stored (cache keys hold no
+        // trust; a hard requirement for plan P1.6, which first lets them
+        // build).
         ensure_fork_approved(&resolved, &request.fork_approval)?;
 
         // 5. Pre-clone cache fast path (cases A/B/C). On a full hit the
@@ -1243,7 +1244,7 @@ impl<'a> BuildCommand<'a> {
     /// (`refuse_fork_pull_request`; such a PR got here only approved);
     /// otherwise any clone, checkout, build, collect or cache error. Once
     /// fork PRs can be checked out, their build commands run without apvm's
-    /// GitHub tokens ([`trust::TOKEN_ENV_VARS`]).
+    /// credential variables ([`trust::CREDENTIAL_ENV_VARS`]).
     async fn run_clone_build(
         &self,
         request: &BuildRequest,
@@ -1407,9 +1408,10 @@ impl<'a> BuildCommand<'a> {
 
             let build_context = workspace.to_build_context();
             let mut runner = BuildRunner::with_reporter(build_context, reporter);
-            if trust::strips_tokens(&resolved) {
-                // Untrusted code: keep apvm's GitHub tokens out of its scripts.
-                runner = runner.without_env(trust::TOKEN_ENV_VARS);
+            if trust::strips_credentials(&resolved) {
+                // Untrusted code: keep well-known credentials out of its
+                // scripts.
+                runner = runner.without_env(trust::CREDENTIAL_ENV_VARS);
             }
             let built = runner
                 .execute_build(builder, &resolved_version, &build_variant_strs)
@@ -3846,6 +3848,9 @@ mod tests {
         };
         assert!(message(Some("me:develop"), Some("me/r")).contains("(me:develop)"));
         assert!(message(None, Some("me/r")).contains("(me/r)"));
+        // GitHub-controlled names are escaped (no terminal reordering).
+        let evil = message(Some("me:a\u{202e}b"), None);
+        assert!(evil.contains("(me:a\\u{202e}b)"), "{evil:?}");
         // Same-repo PRs and other sources pass.
         assert!(refuse_fork_pull_request(&unverified_commit("deadbeef")).is_ok());
         let same_repo = ResolvedRef {

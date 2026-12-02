@@ -190,7 +190,7 @@ Shared state for a build operation, carrying the plugin name, version, variants,
 
 ### `BuildRunner`
 
-Executes shell commands (npm, composer, gulp, etc.) through the [child-process layer](#child-processes), and build hooks, streams stdout/stderr to the progress reporter, and collects results. Commands inherit apvm's environment except the variables named with `without_env(names)` (the GitHub tokens for code not from the registry repository, see [Trust gate](#trust-gate-forkapproval)).
+Executes shell commands (npm, composer, gulp, etc.) through the [child-process layer](#child-processes), and build hooks, streams stdout/stderr to the progress reporter, and collects results. Commands inherit apvm's environment except the variables named with `without_env(names)` (credential variables for code not from the registry repository, see [Trust gate](#trust-gate-forkapproval)).
 
 ### `BuildResult` and `ProducedArtifact`
 
@@ -419,7 +419,7 @@ Building runs the repository's own scripts (npm, composer) as the user. Code fro
 | `Commit(sha)` | Builds only if `sha` is the PR's full resolved head SHA (40/64 hex, either case; no prefix); otherwise, or when the head SHA is unknown, `Error::ForkApprovalStale { pr, approved, current }` |
 | `Any` | Builds whatever the commit |
 
-`ensure_fork_approved(&resolved, &approval)` (pure) runs right after `ReferenceResolved` is reported and before the cache, so build and warm share it and a fully cached fork build needs approval too; on refusal nothing is served, cloned or run. Approvals are never stored. An approved fork PR's build commands run without `GITHUB_TOKEN`/`GH_TOKEN` (`BuildRunner::without_env`); this is not a sandbox (the scripts can still read the user's files, `~/.apvm/config.json` and `gh`'s login included). **Interim** (until PRs are checked out from `refs/pull/<N>/head`): an approved fork PR is served only from a full cache hit of its commit; otherwise it fails with `Error::Git` (`… comes from a fork (…); building fork PRs is not supported yet`) before cloning.
+`ensure_fork_approved(&resolved, &approval)` (pure) runs right after `ReferenceResolved` is reported and before the cache, so build and warm share it and a fully cached fork PR needs approval too; on refusal nothing is served, cloned or run. Approvals are never stored. The cache holds no trust (keys are project + commit + version), so fork builds must never be stored in it (enforced when they can build, plan P1.6); otherwise a `commit:<sha>` build or partial reuse could serve fork-built code unapproved. An approved fork PR's build commands run without the credential variables (`BuildRunner::without_env`): `GITHUB_TOKEN`, `GH_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`, `COMPOSER_AUTH`, `NPM_TOKEN`, `NODE_AUTH_TOKEN` and `SSH_AUTH_SOCK` (the SSH agent, also used for site deployment). Not a sandbox: the scripts run as the user, and every other environment variable (cloud credentials included) and the user's files stay reachable (SSH keys, `~/.apvm/config.json`, `~/.apvm/cache`, `gh`'s login). **Interim** (until PRs are checked out from `refs/pull/<N>/head`): an approved fork PR is served only from a full cache hit of its commit; otherwise it fails with `Error::Git` (`… comes from a fork (…); building fork PRs is not supported yet`) before cloning.
 
 ### `BuildOutput`
 
