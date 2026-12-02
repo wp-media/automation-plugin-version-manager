@@ -81,7 +81,8 @@ impl LocalRepo {
     ///   `release:`, a tag keyword, an unknown prefix, empty, a leading `-`,
     ///   a control character, an invalid branch/tag name, a non-hex
     ///   `commit:`), with a hint on where such refs are built; a `commit:`
-    ///   prefix that is ambiguous or names no commit; or `git` failed.
+    ///   prefix that is ambiguous or names no commit; a branch or tag that
+    ///   exists but does not point to a commit; or `git` failed.
     /// * [`Error::RefNotFound`] - the repository has no such ref; the
     ///   message names the repository.
     pub async fn resolve(&self, input: &str) -> Result<LocalRef> {
@@ -135,14 +136,25 @@ impl LocalRepo {
     /// `refs/tags/<name>` (git tries `refs/heads/<rev>` too).
     ///
     /// # Returns
-    /// The ref, or `None` when it does not exist or leads to no commit.
+    /// The ref, or `None` when it does not exist.
+    ///
+    /// # Errors
+    /// [`Error::Git`] when the ref exists but leads to no commit (e.g. a
+    /// tag on a tree), or git fails.
     async fn named(&self, name: &str, kind: RefKind) -> Result<Option<LocalRef>> {
         let full = format!("{}{name}", kind.namespace());
         if !self.ref_exists(&full).await? {
             return Ok(None);
         }
-        let sha = self.peel(&full).await?;
-        Ok(sha.map(|sha| LocalRef {
+        let Some(sha) = self.peel(&full).await? else {
+            return Err(Error::Git(format!(
+                "{} '{}' exists in local repository '{}' but does not point to a commit",
+                kind.label(),
+                printable(name),
+                self.printable_root()
+            )));
+        };
+        Ok(Some(LocalRef {
             source: kind.source(name),
             sha,
         }))
@@ -247,6 +259,14 @@ impl RefKind {
         match self {
             Self::Branch => "refs/heads/",
             Self::Tag => "refs/tags/",
+        }
+    }
+
+    /// The capitalized kind, for messages.
+    fn label(self) -> &'static str {
+        match self {
+            Self::Branch => "Branch",
+            Self::Tag => "Tag",
         }
     }
 
@@ -509,6 +529,53 @@ mod tests {
         for input in ["tag:v9", "branch:zz", "v9", "zz"] {
             let err = resolve_err(&dir, input).await;
             assert!(matches!(err, Error::RefNotFound(_)), "{input}: {err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tag_on_a_tree_exists_but_is_not_a_commit() {
+        let dir = repo();
+        let tree = git_stdout(dir.path(), &["rev-parse", "HEAD^{tree}"]);
+        git(dir.path(), &["tag", "on-tree", &tree], DATE);
+        for input in ["tag:on-tree", "on-tree"] {
+            let err = resolve_err(&dir, input).await;
+            assert!(
+                matches!(&err, Error::Git(m)
+                    if m.starts_with("Tag 'on-tree' exists in local repository '")
+                        && m.ends_with("but does not point to a commit")),
+                "{input}: {err:?}"
+            );
+        }
+    }
+
+    /// A SHA-256 repository: `commit:` and a bare full SHA take 64 hex.
+    /// Skipped when the local git cannot create one.
+    #[tokio::test]
+    async fn sha256_repositories_resolve_64_hex_names() {
+        let dir = TempDir::new().expect("temp dir");
+        let init = crate::git::command()
+            .args(["init", "--quiet", "--object-format=sha256"])
+            .current_dir(dir.path())
+            .output()
+            .expect("git must be runnable in tests");
+        if !init.status.success() {
+            eprintln!("skipped: git has no sha256 support");
+            return;
+        }
+        git(
+            dir.path(),
+            &["commit", "-q", "--allow-empty", "-m", "c1"],
+            DATE,
+        );
+        let full = sha(&dir, "HEAD");
+        assert_eq!(full.len(), 64);
+        for input in [
+            format!("commit:{full}"),
+            full.clone(),
+            format!("commit:{}", &full[..7]),
+        ] {
+            let got = resolve(&dir, &input).await.expect(&input);
+            assert_eq!(got, commit_ref(full.clone()), "{input}");
         }
     }
 

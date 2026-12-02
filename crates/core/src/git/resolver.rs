@@ -997,7 +997,7 @@ async fn objects_with_prefix(repo_path: &Path, prefix: &str) -> Result<Vec<(Stri
         let stderr = String::from_utf8_lossy(&listed.stderr);
         return Err(Error::Git(format!(
             "Failed to look up commit '{prefix}': {}",
-            stderr.trim()
+            apvm_sites::printable(stderr.trim())
         )));
     }
 
