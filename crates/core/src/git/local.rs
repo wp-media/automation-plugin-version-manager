@@ -9,12 +9,19 @@ use std::path::{Path, PathBuf};
 
 use crate::{Error, Result};
 
+mod resolve;
+pub use resolve::LocalRef;
+
 /// Environment that stops read-only git commands from taking optional locks
 /// (e.g. the index refresh `git status` would write).
 const NO_OPTIONAL_LOCKS: (&str, &str) = ("GIT_OPTIONAL_LOCKS", "0");
 
 /// Untranslated git messages, so [`failure_reason`] can match them.
 const C_LOCALE: (&str, &str) = ("LC_ALL", "C");
+
+/// Stops a partial (promisor) clone from fetching missing objects from its
+/// remote during a read (git 2.44+; older git ignores it).
+const NO_LAZY_FETCH: (&str, &str) = ("GIT_NO_LAZY_FETCH", "1");
 
 /// A local git work tree, validated by [`LocalRepo::open`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,8 +108,8 @@ async fn ensure_directory(path: &Path) -> Result<()> {
     }
 }
 
-/// Runs read-only `git -C <dir> <args>` with optional locks disabled and
-/// messages in the C locale.
+/// Runs read-only `git -C <dir> <args>` with optional locks and lazy
+/// fetches disabled and messages in the C locale.
 ///
 /// # Returns
 /// The process output, whatever its exit status.
@@ -114,6 +121,7 @@ async fn git_in(dir: &Path, args: &[&str]) -> Result<std::process::Output> {
         super::tokio_command()
             .env(NO_OPTIONAL_LOCKS.0, NO_OPTIONAL_LOCKS.1)
             .env(C_LOCALE.0, C_LOCALE.1)
+            .env(NO_LAZY_FETCH.0, NO_LAZY_FETCH.1)
             .arg("-C")
             .arg(dir)
             .args(args),

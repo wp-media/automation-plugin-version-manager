@@ -66,6 +66,7 @@ apvm-core/src/
 ├── git/            Git operations
 │   ├── command.rs      `git` isolated from the caller's repository (location variables such as GIT_DIR removed)
 │   ├── local.rs        LocalRepo: a developer's clone, opened read-only for local builds
+│   ├── local/resolve.rs  LocalRepo::resolve (local ref → LocalRef)
 │   ├── remote.rs       Remote queries without a clone (pre-clone ref resolution)
 │   ├── repository.rs   Low-level git commands
 │   ├── resolver.rs     RefResolver (ref → ResolvedRef), tag keywords, is_prerelease_tag
@@ -332,6 +333,8 @@ Operations: clone, fetch, checkout, get commit SHA, list tags, list branches.
 ### `LocalRepo`
 
 A developer's local clone, for local builds. `LocalRepo::open(path)` makes `path` absolute (`std::path::absolute`, no Windows `\\?\` prefix), requires a directory inside a git work tree (not bare, not inside `.git`) and returns its root (`rev-parse --show-toplevel`; a subdirectory or linked worktree resolves to its work-tree root), which must be absolute and valid UTF-8. Never writes to the repository: read-only plumbing with `GIT_OPTIONAL_LOCKS=0` (and `LC_ALL=C`, so git's messages can be matched: a `safe.directory` refusal keeps git's fix command). Errors: `Error::LocalRepo { path, reason }`.
+
+`LocalRepo::resolve(git_ref)` → `LocalRef { source, sha }` (full commit SHA; `source` is `RefSource::Branch`/`Tag`/`Commit`, never a PR or release). `branch:X` → exactly `refs/heads/X`; `tag:X` → exactly `refs/tags/X` (peeled); existence is checked with `show-ref --verify`, so a branch literally named `refs/tags/X` never answers. `commit:X` (7–64 hex) → the commit object (objects only, like remote builds: a ref spelled like it never answers). Bare `X` → tag, else branch, else any revision git resolves to a commit (`HEAD`, `HEAD~2`, `origin/x`, a short SHA): **tag > branch > commit**, while remote builds try a hex-looking name as a commit first; a full 40/64-hex SHA is always the object. Peeling is `rev-parse --verify --quiet --end-of-options <rev>^{commit}`; its `git` calls also set `GIT_NO_LAZY_FETCH=1` (`commit:` lists local objects only, so never fetches). Refused before git, as `Error::Git` with a hint to build PRs without the local repo: `pr:`, `release:`, `tag:` keywords, unknown prefixes, empty input, a leading `-`, control characters, invalid branch/tag names. A missing ref is `Error::RefNotFound`, naming the repository. User input in messages is escaped.
 
 ### `RefResolver`
 
