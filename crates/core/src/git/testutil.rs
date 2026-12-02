@@ -88,10 +88,12 @@ pub(crate) fn file_url(dir: &TempDir) -> String {
 /// `windows` is set (a parameter, so both forms are unit-tested anywhere).
 ///
 /// - Unix: `/tmp/x` → `file:///tmp/x`.
-/// - Windows: separators become `/` and a drive path gains the leading `/`
-///   of an empty host: `C:\tmp\x` → `file:///C:/tmp/x`; a UNC path keeps
-///   its server as the host (RFC 8089): `\\srv\share\x` →
-///   `file://srv/share/x`.
+/// - Windows: separators become `/`; a drive path gains the leading `/` of
+///   an empty host: `C:\tmp\x` → `file:///C:/tmp/x`; a UNC path keeps its
+///   `//server` in the path, because git ignores a `file://` URL's host:
+///   `\\srv\share\x` → `file:////srv/share/x`. Verbatim prefixes are
+///   dropped first: `\\?\C:\x` → `file:///C:/x`,
+///   `\\?\UNC\srv\share` → `file:////srv/share`.
 ///
 /// Git percent-decodes a `file://` path, so a literal `%` is written `%25`;
 /// nothing else needs encoding for git (it takes other characters as-is).
@@ -100,11 +102,20 @@ pub(crate) fn file_url_for(path: &str, windows: bool) -> String {
     if !windows {
         return format!("file://{path}");
     }
-    let path = path.replace('\\', "/");
-    match path.strip_prefix("//") {
-        Some(unc) => format!("file://{unc}"),
-        None => format!("file:///{}", path.trim_start_matches('/')),
+    let path = strip_verbatim_prefix(&path).replace('\\', "/");
+    if path.starts_with("//") {
+        return format!("file://{path}");
     }
+    format!("file:///{}", path.trim_start_matches('/'))
+}
+
+/// `path` without a Windows verbatim prefix: `\\?\UNC\srv\share` →
+/// `\\srv\share`, `\\?\C:\x` → `C:\x`; any other path unchanged.
+fn strip_verbatim_prefix(path: &str) -> String {
+    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{unc}");
+    }
+    path.strip_prefix(r"\\?\").unwrap_or(path).to_string()
 }
 
 /// Run a git command in `dir` and return its trimmed stdout; panics with
@@ -409,8 +420,25 @@ mod tests {
     }
 
     #[test]
-    fn file_url_for_windows_unc_path_keeps_the_server_as_host() {
-        assert_eq!(file_url_for(r"\\srv\share\x", true), "file://srv/share/x");
+    fn file_url_for_windows_unc_path_keeps_the_server_in_the_path() {
+        // Git drops a `file://` host, so the server must stay in the path.
+        assert_eq!(file_url_for(r"\\srv\share\x", true), "file:////srv/share/x");
+    }
+
+    #[test]
+    fn file_url_for_windows_drops_verbatim_prefixes() {
+        assert_eq!(file_url_for(r"\\?\C:\t\x", true), "file:///C:/t/x");
+        assert_eq!(
+            file_url_for(r"\\?\UNC\srv\share\x", true),
+            "file:////srv/share/x"
+        );
+    }
+
+    #[test]
+    fn strip_verbatim_prefix_leaves_plain_paths_unchanged() {
+        for path in [r"C:\t", r"\\srv\share", "/tmp/x"] {
+            assert_eq!(strip_verbatim_prefix(path), path);
+        }
     }
 
     #[test]
