@@ -27,6 +27,11 @@ pub struct Project {
     /// When `true`, build operations will fail early if no GitHub token
     /// is available, providing a clear error message instead of failing
     /// later during clone/fetch with a cryptic git error.
+    ///
+    /// It also decides whether git authenticates at all: the token is sent
+    /// to git only for a private project; a public one is cloned and fetched
+    /// anonymously, since GitHub refuses a bad token even on a public
+    /// repository.
     pub is_private: bool,
     /// Whether this project publishes GitHub Releases with downloadable assets.
     ///

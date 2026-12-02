@@ -918,7 +918,9 @@ Resolved in order on every build (cached after first hit):
 5. `~/.config/gh/hosts.yml`
 
 Required for private repos and PR builds. Recommended for public repos
-(5,000 vs 60 req/hr).
+(5,000 vs 60 req/hr). Git operations use it for private plugins only
+(passed through git's environment, never a URL or file; needs git ≥ 2.31),
+so a stale token never breaks a public build's clone.
 
 ---
 
@@ -948,6 +950,8 @@ Required for private repos and PR builds. Recommended for public repos
 | `Error: IO error: cannot access cache directory '<path>': …` / `… is a symbolic link to a missing target` | `<path>` is the effective cache dir (as above). One of its components is a regular file, a parent can't be traversed, or the dir is a dangling symlink. Fix or re-point it — note `apvm config get cache-dir` shows the config/default only, not `APVM_CACHE_DIR`. On Windows such a path may just print "Cache is empty". |
 | `Error: Git error: PR #N comes from a fork (…); building fork PRs is not supported yet` (`build`; `wp install`: `build_failed`) | The PR's code lives in another repository; fork PRs can't be built yet (only a fully cached build of that exact commit is still served). Nothing was cloned or run. |
 | `Error: Git error: Failed to fetch PR #N: …` / `… Failed to check commit '<ref>': …` (`build`, `wp install`, a bare reference) | GitHub failed without confirming the PR or commit is absent (network, token, rate limit, outage); retry or fix the token. A confirmed miss reads `Could not resolve '<ref>' …` (`invalid_input` in `wp install`). |
+| `… terminal prompts disabled` followed by `hint: the GitHub token was rejected (invalid or expired)` (`build` of a private plugin) | GitHub refused the token. Fix or refresh it (`apvm config set token …`, `GITHUB_TOKEN`, `gh auth login`). |
+| `Error: Git error: Private repositories need git >= 2.31: …` | The system git is too old to receive the token. Upgrade git. |
 | `Error: Cache error: cannot list store directory <dir>: …`      | The cache dir exists but can't be read (permissions). apvm refuses rather than mistake it for an empty cache. Fix its permissions. |
 | `✗ ssh_host_key_unknown: the server's host key is not known: …` (`server test`/`site test`/`add`) | ssh does not know the server's host key. Check its fingerprint with the server's administrator, then rerun with `--trust-new-host-key`. A ProxyCommand's own ssh is not reached by that flag. |
 | `✗ ssh_host_key_changed: …` | The server's key differs from the known one (or is revoked): possibly an attack. Once the new key is confirmed, run the printed `ssh-keygen -R '<name>'` and rerun with `--trust-new-host-key`; never remove a revoked key. |
