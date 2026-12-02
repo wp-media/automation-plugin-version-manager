@@ -9,8 +9,8 @@
 //! |---|---|
 //! | `remote.origin.url` is not set | [`UntrustedReason::NoOrigin`] |
 //! | `origin` (after `insteadOf`) is not `github.com/<owner>/<repo>` | [`UntrustedReason::ForeignOrigin`] |
-//! | a local branch at the built commit tracks `refs/pull/<N>/head` or `/merge` (`gh pr checkout` of a fork PR that disallows maintainer edits, or by hand) | [`UntrustedReason::PullRequestCheckout`] |
-//! | a local branch at the built commit tracks another remote whose URL (after `insteadOf`) is not the registry repository (incl. `gh pr checkout` of a fork PR that allows maintainer edits: the fork's URL as remote) | [`UntrustedReason::ForeignTracking`] |
+//! | a local branch at the built commit tracks `refs/pull/<N>/head` or `/merge` (`gh pr checkout` of a fork PR that disallows maintainer edits, when the fork isn't already a remote, or by hand) | [`UntrustedReason::PullRequestCheckout`] |
+//! | a local branch at the built commit tracks another remote whose URL (after `insteadOf`) is not the registry repository (incl. `gh pr checkout` of a fork PR that allows maintainer edits or whose fork is already a remote) | [`UntrustedReason::ForeignTracking`] |
 //!
 //! `origin` decides the repository (fork clones usually also have
 //! `upstream` = the registry repository, which is fine to track). The
@@ -82,7 +82,7 @@ pub enum UntrustedReason {
     },
     /// A local branch at the built commit tracks a GitHub PR ref, as
     /// `gh pr checkout` sets up for a fork PR that disallows maintainer edits
-    /// (one that allows them tracks the fork's URL instead:
+    /// when the fork isn't already a remote (otherwise gh tracks the fork:
     /// [`Self::ForeignTracking`]), or by hand.
     PullRequestCheckout {
         /// The branch name.
@@ -92,8 +92,8 @@ pub enum UntrustedReason {
     },
     /// A local branch at the built commit tracks a remote other than
     /// `origin` that is not the registry repository (e.g. a fork added with
-    /// `git remote add`, or the fork URL `gh pr checkout` sets for a fork PR
-    /// that allows maintainer edits).
+    /// `git remote add`, or what `gh pr checkout` tracks for a fork PR that
+    /// allows maintainer edits or whose fork is already a remote).
     ForeignTracking {
         /// The branch name.
         branch: String,
@@ -585,7 +585,8 @@ fn values_of<'a>(name: &'a str, values: &'a [(String, String)]) -> impl Iterator
 }
 
 /// The PR number of a GitHub PR ref, `refs/pull/<N>/head` (what
-/// `gh pr checkout` tracks for a fork PR that disallows maintainer edits)
+/// `gh pr checkout` tracks for a fork PR that disallows maintainer edits,
+/// when the fork isn't already a remote)
 /// or `refs/pull/<N>/merge`; `N` must be decimal digits and not zero.
 ///
 /// # Returns
