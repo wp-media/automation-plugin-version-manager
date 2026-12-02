@@ -177,3 +177,160 @@ pub(crate) fn set_pull_head(repo: &std::path::Path, number: u64, message: &str) 
     );
     sha
 }
+
+/// The files under `dir` (recursively) whose bytes contain `needle`.
+/// Used to prove a secret was written nowhere.
+pub(crate) fn files_containing(dir: &std::path::Path, needle: &str) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        if path.is_dir() {
+            for entry in std::fs::read_dir(&path).unwrap() {
+                pending.push(entry.unwrap().path());
+            }
+        } else if let Ok(bytes) = std::fs::read(&path)
+            && bytes
+                .windows(needle.len())
+                .any(|window| window == needle.as_bytes())
+        {
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// A dumb-HTTP git server on loopback serving one repository's git dir at
+/// `/repo.git`, recording each request's `Authorization` header — so token
+/// authentication runs end to end through a real `git` with no network.
+///
+/// Requests are served one at a time. With a required header, any request
+/// without exactly that header gets `401` and a Basic challenge, like a
+/// private GitHub repository. Run `git update-server-info` in the served
+/// repository after changing its refs (dumb HTTP reads `info/refs`).
+pub(crate) struct HttpGitServer {
+    /// Bound loopback address.
+    addr: std::net::SocketAddr,
+    /// `Authorization` header of every request, in order.
+    seen: std::sync::Arc<std::sync::Mutex<Vec<Option<String>>>>,
+    /// Asks the serving thread to exit.
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The serving thread, joined on drop.
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl HttpGitServer {
+    /// Starts serving `git_dir` (a bare repository or a work tree's `.git`).
+    ///
+    /// # Arguments
+    ///
+    /// * `git_dir` - The git dir to serve; `update-server-info` is run in it
+    /// * `required` - The exact `Authorization` header every request needs,
+    ///   or `None` to serve anyone
+    pub(crate) fn start(git_dir: &std::path::Path, required: Option<String>) -> Self {
+        use std::sync::atomic::Ordering;
+        git(git_dir, &["update-server-info"], "2025-01-01T00:00:00");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let root = git_dir.to_path_buf();
+        let (thread_seen, thread_stop) = (seen.clone(), stop.clone());
+        let thread = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if thread_stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                if let Ok(stream) = stream {
+                    serve_dumb_http(stream, &root, required.as_deref(), &thread_seen);
+                }
+            }
+        });
+        Self {
+            addr,
+            seen,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    /// The repository's URL: `http://127.0.0.1:<port>/repo.git`.
+    pub(crate) fn url(&self) -> String {
+        format!("http://{}/repo.git", self.addr)
+    }
+
+    /// The URL prefix a token's auth header must be scoped to.
+    pub(crate) fn scope(&self) -> String {
+        format!("http://{}/", self.addr)
+    }
+
+    /// The `Authorization` header of every request so far, in order.
+    pub(crate) fn authorizations(&self) -> Vec<Option<String>> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+impl Drop for HttpGitServer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Wake the blocking `accept` so the thread sees the flag.
+        let _ = std::net::TcpStream::connect(self.addr);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Answers one HTTP request on `stream` from the files of `root` (see
+/// [`HttpGitServer`]), recording its `Authorization` header in `seen`.
+fn serve_dumb_http(
+    mut stream: std::net::TcpStream,
+    root: &std::path::Path,
+    required: Option<&str>,
+    seen: &std::sync::Mutex<Vec<Option<String>>>,
+) {
+    use std::io::{BufRead, Write};
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+    let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).is_err() {
+        return;
+    }
+    let mut authorization = None;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("authorization")
+        {
+            authorization = Some(value.trim().to_string());
+        }
+    }
+    seen.lock().unwrap().push(authorization.clone());
+
+    let target = request_line.split_whitespace().nth(1).unwrap_or_default();
+    let path = target.split('?').next().unwrap_or_default();
+    let (status, body) = if required.is_some() && authorization.as_deref() != required {
+        (
+            "401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"test\"",
+            Vec::new(),
+        )
+    } else {
+        match path.strip_prefix("/repo.git/") {
+            Some(rest) if !rest.split('/').any(|part| part == "..") => {
+                match std::fs::read(root.join(rest)) {
+                    Ok(bytes) => ("200 OK", bytes),
+                    Err(_) => ("404 Not Found", Vec::new()),
+                }
+            }
+            _ => ("404 Not Found", Vec::new()),
+        }
+    };
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(&body);
+}
