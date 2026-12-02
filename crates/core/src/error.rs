@@ -401,6 +401,30 @@ mod tests {
             assets.to_string(),
             "No matching release assets found for tag 'v1.0' in o/r.\nAvailable assets: a.zip"
         );
+        // Each message cuts a flood and escapes an ESC on its own.
+        for (tag, shown) in [
+            (flood.clone(), cut.clone()),
+            ("v1\u{1b}".into(), "v1\\u{1b}".into()),
+        ] {
+            let none = Error::ReleasesNotAvailable {
+                project: "wp-rocket".into(),
+                tag: tag.clone(),
+            };
+            let text = none.to_string();
+            assert!(text.contains(&format!("- tag:{shown}       →")), "{text}");
+            assert!(!text.contains('\u{1b}') && text.len() < 1_000, "{text}");
+            let assets = Error::NoMatchingReleaseAssets {
+                tag,
+                repo: "o/r".into(),
+                available: "a.zip".into(),
+            };
+            assert_eq!(
+                assets.to_string(),
+                format!(
+                    "No matching release assets found for tag '{shown}' in o/r.\nAvailable assets: a.zip"
+                )
+            );
+        }
     }
 
     #[test]
