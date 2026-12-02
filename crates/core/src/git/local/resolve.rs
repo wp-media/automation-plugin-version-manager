@@ -10,6 +10,8 @@
 //! git 2.30). Prefix ideas come from [`crate::git::RefResolver`], but
 //! nothing here talks to GitHub: PRs, releases and tag keywords are refused.
 
+use std::path::Path;
+
 use super::{LocalRepo, git_in, source_git};
 use crate::git::RefSource;
 use crate::{Error, Result};
@@ -170,7 +172,7 @@ impl LocalRepo {
     /// matches; [`Error::Git`] when the prefix is ambiguous, names no
     /// commit, or git fails.
     async fn commit(&self, prefix: &str) -> Result<LocalRef> {
-        let git = || source_git(&self.root);
+        let git = commit_lookup_git(&self.root);
         match crate::git::expand_commit_with(prefix, &git).await {
             Ok(sha) => Ok(commit_ref(sha.to_ascii_lowercase())),
             Err(Error::RefNotFound(_)) => {
@@ -308,6 +310,15 @@ impl RefKind {
             Self::Tag => RefSource::Tag(name.to_owned()),
         }
     }
+}
+
+/// The `git` builder for `commit:` lookups in the repository at `root`:
+/// [`source_git`], like every other command run there. Routed for
+/// consistency only: its plumbing (`rev-parse --disambiguate`, `cat-file
+/// -t` on a listed object) invokes neither the fsmonitor hook nor lazy
+/// fetches.
+fn commit_lookup_git(root: &Path) -> impl Fn() -> tokio::process::Command + Sync + '_ {
+    move || source_git(root)
 }
 
 /// A [`LocalRef`] for a commit found by SHA or revision.
@@ -522,6 +533,20 @@ mod tests {
             resolve(&dir, &upper).await.expect("resolve"),
             commit_ref(full)
         );
+    }
+
+    /// `commit:` lookups use the source builder (fsmonitor off, no lazy
+    /// fetch), like every other command in the user's repository.
+    #[test]
+    fn commit_lookups_are_built_like_every_source_command() {
+        let cmd = commit_lookup_git(Path::new("/r"))();
+        let args: Vec<_> = cmd.as_std().get_args().collect();
+        assert!(args.contains(&std::ffi::OsStr::new("core.fsmonitor=false")));
+        let lazy = cmd
+            .as_std()
+            .get_envs()
+            .any(|(k, v)| k == "GIT_NO_LAZY_FETCH" && v == Some("1".as_ref()));
+        assert!(lazy, "{:?}", cmd.as_std());
     }
 
     #[tokio::test]
