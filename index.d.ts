@@ -173,6 +173,71 @@ export declare class Apvm {
    */
   cache(): ApvmCache
   /**
+   * A `SiteManager` for the inventory's sites that knows this instance's
+   * projects (their plugins' families and variants). Same options as
+   * `SiteManager.create()`.
+   *
+   * # Throws
+   *
+   * As `SiteManager.create()`; `GenericFailure` when a project declares
+   * inconsistent plugin hints.
+   *
+   * # TypeScript
+   *
+   * ```typescript
+   * const sites = apvm.sites({ logDir: '/var/log/apvm' });
+   * const report = await sites.listPlugins({ groups: ['qa'] }, { project: 'backwpup' });
+   * ```
+   */
+  sites(options?: JsSiteManagerOptions | undefined | null): SiteManager
+  /**
+   * Build `project` at `gitRef` and install the build's packages on
+   * `targets` (as `apvm wp install <PLUGIN> <GIT_REF>`, plan §11 and
+   * P8.7): plan, then build (cache-aware, into a private directory) only
+   * when some site runs a step, bind, apply, and remove the directory.
+   * `options` are `install()`'s but `zips`, plus `project`, `gitRef`,
+   * `variants`, `version`, `noCache` and `allowBindConfirmations`.
+   *
+   * Nothing is asked: the call accepts what the plan shows (a replace, a
+   * reinstall, a sibling's switch, `network_switch`, `network_restore`).
+   * A reason that only binding the built packages reveals (on a
+   * multisite, a network-only build's `network_restore` or
+   * `network_switch`, which `install()` accepts as its zips' headers are
+   * known at the plan) rejects with `ConfirmationRequired`, nothing
+   * changed, unless `allowBindConfirmations: true`. `dryRun: true`
+   * resolves with the plan and builds nothing (no cache, `gh` or network
+   * use). Site events go to `onEvent`, build events to `onBuild`. A
+   * rejection after the run log started carries its path as `err.log`
+   * when the log was written whole (it ends `failed: <code>:
+   * <message>`, a snake_case code); a log that could not be started or
+   * finished has no `err.log`, and why ends the message (`(run log:
+   * …)`).
+   *
+   * # Throws
+   *
+   * (Rejects; no site changed) `InvalidArg` for bad arguments (`sites`
+   * not a `SiteManager`, bad targets or options, an unknown project, a
+   * missing, unknown or repeated variant), before any build or
+   * connection; `VariantConflict` for two variants installing to one
+   * slug; `ConfirmationRequired` as above; the build's errors
+   * (`GenericFailure` for git/build failures, `InvalidArg` for a missing
+   * token or release, `PackageInvalid` for an artifact that is not the
+   * declared plugin).
+   *
+   * # TypeScript
+   *
+   * ```typescript
+   * const { report, build } = await apvm.installBuild(
+   *   apvm.sites(),
+   *   { groups: ['qa'] },
+   *   { project: 'backwpup', gitRef: 'pr:123', variants: ['pro-en'], activate: true },
+   * );
+   * if (!report.ok) console.table(report.sites);
+   * console.log(build?.description, build?.fromCache);
+   * ```
+   */
+  installBuild<O extends JsInstallBuildOptions>(sites: SiteManager, targets: JsTargets, options: O, onEvent?: (err: Error | null, event: JsSiteEvent) => void, onBuild?: (err: Error | null, event: JsBuildEvent) => void): Promise<O extends { dryRun: true } ? JsPlanReport : O extends { dryRun: false } ? JsInstallBuildResult : 'dryRun' extends keyof O ? JsPlanReport | JsInstallBuildResult : JsInstallBuildResult>
+  /**
    * Whether builds on this instance use the artifact cache right now:
    * `active`, `disabled` (`cacheEnabled: false`), `corrupted` (call
    * `cache().repair()`) or `unavailable`, with a `reason` for the last two.
@@ -627,6 +692,453 @@ export declare class ApvmCache {
 }
 
 /**
+ * The site inventory: servers, sites, groups and default SSH settings,
+ * always valid, plus the file it came from.
+ *
+ * Get one with `SiteInventory.load(path?)`, `SiteInventory.empty()` or
+ * `SiteInventory.update(fn, path?)`. Edits change only this object until
+ * `save()`. Records are plain objects in the camelCase form of
+ * `inventory.json`; an `upsert…()` replaces the whole record, so spread the
+ * current one to change a single field.
+ *
+ * The default file is `APVM_INVENTORY` (read from `process.env` at each
+ * call; set and non-empty), else `~/.apvm/inventory.json`, the CLI's.
+ *
+ * # TypeScript
+ *
+ * ```typescript
+ * const inventory = SiteInventory.load();
+ * inventory.upsertServer({ id: 'eu-1', host: '203.0.113.10' });
+ * inventory.upsertSite({ id: 'shop', server: 'eu-1', path: '/var/www/shop' });
+ * try {
+ *   inventory.save();
+ * } catch (e) {
+ *   if ((e as { code?: string }).code !== 'InventoryChanged') throw e;
+ *   // Another process saved meanwhile: reload, reapply, save.
+ * }
+ *
+ * // Or edit in one locked step, which never conflicts:
+ * SiteInventory.update((inv) => inv.upsertGroup({ id: 'qa', sites: ['shop'] }));
+ * ```
+ */
+export declare class SiteInventory {
+  /**
+   * Load the inventory file: `path`, else `APVM_INVENTORY`, else
+   * `~/.apvm/inventory.json`. A missing file is an empty inventory; nothing
+   * is created. The object remembers the file (made absolute, so a later
+   * `process.chdir()` changes nothing) and what it held, for `save()`.
+   *
+   * # Throws
+   *
+   * `InvalidArg` (`path` is not a string); `InventoryInvalid`,
+   * `InventoryUnsupported`, `InventoryIo` (also a path that names no
+   * file: empty, or ending with a separator, `.` or `..`; or a file name
+   * ending with `.` or a space).
+   */
+  static load(path?: string | undefined | null): SiteInventory
+  /**
+   * An empty inventory tied to no file. Its first `save()` creates the
+   * file and, unless forced, refuses to replace one that exists.
+   */
+  static empty(): SiteInventory
+  /**
+   * The file this object was loaded from or last saved to (absolute), or
+   * `null` for `empty()` before its first save.
+   */
+  get path(): string | null
+  /**
+   * Whether the inventory was written by a newer apvm: it can be read but
+   * not changed or saved (`InventoryReadOnly`).
+   */
+  get readOnly(): boolean
+  /** Settings every server inherits. */
+  defaults(): JsDefaults
+  /**
+   * Replace the default settings.
+   *
+   * # Throws
+   *
+   * `InvalidArg`; `InventoryReadOnly`.
+   */
+  setDefaults(defaults: JsDefaults): void
+  /** Every server, in inventory order. */
+  servers(): Array<JsServer>
+  /**
+   * Add a server, or replace the one with the same id.
+   *
+   * # Throws
+   *
+   * `InvalidArg` (including a value the inventory rules refuse);
+   * `InventoryReadOnly`.
+   */
+  upsertServer(server: JsServer): void
+  /**
+   * Remove a server. While sites are on it, the removal is refused unless
+   * `cascade` is `true`: then those sites go too, and leave their groups.
+   *
+   * # Returns
+   *
+   * `false` when there is no such server.
+   *
+   * # Throws
+   *
+   * `InvalidArg` (bad arguments, or sites still on the server);
+   * `InventoryReadOnly`.
+   */
+  removeServer(id: string, cascade?: boolean | undefined | null): boolean
+  /** Every site, in inventory order. */
+  sites(): Array<JsSite>
+  /**
+   * Add a site, or replace the one with the same id (it may move to
+   * another server). Its server must exist.
+   *
+   * # Throws
+   *
+   * `InvalidArg` (including a value the inventory rules refuse or an
+   * unknown server); `InventoryReadOnly`.
+   */
+  upsertSite(site: JsSite): void
+  /**
+   * Remove a site; it also leaves every group that lists it.
+   *
+   * # Returns
+   *
+   * `false` when there is no such site.
+   *
+   * # Throws
+   *
+   * `InvalidArg`; `InventoryReadOnly`.
+   */
+  removeSite(id: string): boolean
+  /** Every group, in inventory order. */
+  groups(): Array<JsGroup>
+  /**
+   * Add a group, or replace the one with the same id. Its sites must
+   * exist, each listed once.
+   *
+   * # Throws
+   *
+   * `InvalidArg`; `InventoryReadOnly`.
+   */
+  upsertGroup(group: JsGroup): void
+  /**
+   * Remove a group; its sites stay.
+   *
+   * # Returns
+   *
+   * `false` when there is no such group.
+   *
+   * # Throws
+   *
+   * `InvalidArg`; `InventoryReadOnly`.
+   */
+  removeGroup(id: string): boolean
+  /**
+   * Save the inventory to `path`, else to the file this object tracks,
+   * else to the default (`APVM_INVENTORY`, else `~/.apvm/inventory.json`).
+   *
+   * Without `force`, the save writes only if the file still holds what
+   * this object last loaded or saved there, or, for any other file, if
+   * it does not exist yet: `empty().save()` never replaces an inventory.
+   * Otherwise it throws `InventoryChanged`, writes no inventory data
+   * (see the module docs for the lock file), and the object keeps its
+   * changes: load again, reapply them, and save. Paths are compared once
+   * made absolute (see [`absolute`]), not resolved: another spelling of
+   * the tracked file (a symbolic link, `/tmp` vs `/private/tmp` on macOS)
+   * counts as another file, so its save is refused (safe).
+   *
+   * With `force: true` the file is replaced whatever it holds (e.g. to
+   * restore a backup over a damaged file), discarding any change another
+   * process made, except an inventory a newer apvm wrote: that one is
+   * never replaced, with the code `update()` gives for it
+   * (`InventoryReadOnly` when this build reads it, else
+   * `InventoryUnsupported`), and the message says to move the file aside
+   * by hand to restore a backup over it. The file is read first to
+   * check that, so one this process cannot read (no read permission) is
+   * refused too (`InventoryIo`; make it readable or move it aside). A
+   * `version` that is not a whole number (`"2"`, `2.0`, `-2`, larger
+   * than 4294967295) makes the file damaged, so it is replaced; with
+   * duplicate `version` keys the last one counts.
+   *
+   * On success the object tracks the file it wrote and what it wrote, so
+   * saves chain.
+   *
+   * # Returns
+   *
+   * The absolute path written.
+   *
+   * # Throws
+   *
+   * `InventoryChanged`; `InventoryReadOnly` (always, for an inventory
+   * written by a newer apvm; with `force`, also for a target holding
+   * one); `InventoryUnsupported` (with `force`, a target holding a newer
+   * inventory this build cannot read); `InventoryLocked`; `InventoryIo`
+   * (also a path that names no file: empty, or ending with a separator,
+   * `.` or `..`; a file name ending with `.` or a space; with `force`, a
+   * target that cannot be read); `InvalidArg`
+   * for bad arguments.
+   */
+  save(path?: string | undefined | null, options?: SaveOptions | undefined | null): string
+  /**
+   * Edit the inventory file in one locked step: load it (`path`, else
+   * `APVM_INVENTORY`, else `~/.apvm/inventory.json`), call `fn` with it,
+   * and save what `fn` left, all while holding the file's lock. Concurrent
+   * `update()`s from threads, workers or processes (the CLI included) all
+   * land, in turn; none conflicts.
+   *
+   * `fn` must be synchronous: a function that returns a promise (or any
+   * other thenable: an object or function with a callable `then`) is
+   * refused with `InvalidArg`. A rejection of that promise is handled
+   * (ignored), so an async `fn` that throws never becomes an unhandled
+   * rejection: the handler is attached with the `Promise.prototype.then`
+   * captured when the addon loaded, so a promise subclass overriding
+   * `then` or `catch`, or a later replaced `Promise.prototype.then`,
+   * cannot prevent it. Only a subclass whose species constructor throws
+   * can (see [`crate::intrinsics`]). The file is written only when `fn` returns and changed
+   * something. If `fn` throws, nothing is written and the exception
+   * propagates unchanged.
+   *
+   * When `update()` writes nothing (`fn` threw or was refused), the
+   * object `fn` received still holds whatever edits `fn` made, and
+   * tracks the file as `update()` read it: if `fn` kept it, its `save()`
+   * is guarded like any save (it writes only if the file still holds
+   * what `update()` read).
+   *
+   * Keep `fn` quick: other writers wait for it, for at most 10 s. Inside
+   * `fn`, saving or updating the same file (`inventory.save()`,
+   * `SiteInventory.update(…, samePath)`) waits for the lock `update` holds
+   * and throws `InventoryLocked` after 10 s; it never deadlocks.
+   *
+   * # Returns
+   *
+   * The object `fn` received, now tracking the saved file, ready for
+   * more edits and `save()`.
+   *
+   * # Throws
+   *
+   * What `fn` throws (and what reading the `then` of the value it
+   * returned throws); `InvalidArg` (`fn` is not a function, or returned
+   * a thenable; `path` is not a string); `InventoryLocked`;
+   * `InventoryReadOnly` (`fn` changed an inventory written by a newer
+   * apvm); `InventoryInvalid`, `InventoryUnsupported`, `InventoryIo`.
+   * Never `InventoryChanged`: the file is read and written under one
+   * lock.
+   */
+  static update(fn: (inventory: SiteInventory) => void, path?: string | undefined | null): SiteInventory
+}
+
+/**
+ * Read-only work on the inventory's sites: probe them, list their
+ * plugins, query and assert plugin states.
+ *
+ * Get one with `SiteManager.create(options?)` (apvm's own plugin
+ * knowledge: BackWPup's variants and family) or `apvm.sites(options?)`
+ * (this instance's projects). It works on a copy of the inventory taken
+ * then: create a new one after editing the inventory.
+ *
+ * # TypeScript
+ *
+ * ```typescript
+ * const manager = SiteManager.create();
+ * const report = await manager.status(
+ *   { groups: ['qa'] },
+ *   { slugs: ['backwpup-pro'] },
+ *   { expect: JsExpectedState.Active, variant: 'pro-en' },
+ * );
+ * if (!report.ok) console.table(report.rows);
+ *
+ * try {
+ *   if (await manager.isActive('shop', 'backwpup-pro')) console.log('active');
+ * } catch (e) {
+ *   if ((e as { code?: string }).code !== 'Undetermined') throw e;
+ *   // The site could not be checked (unreachable, probe failed, …).
+ * }
+ * ```
+ */
+export declare class SiteManager {
+  /**
+   * A manager of the inventory's sites with apvm's own plugin knowledge.
+   *
+   * # Throws
+   *
+   * `InvalidArg` (bad options: not a plain object, an unknown key, a
+   * wrong type, `jobs` outside 1–32, an empty path); the inventory's
+   * codes when it is loaded from a file (`InventoryInvalid`,
+   * `InventoryUnsupported`, `InventoryIo`).
+   */
+  static create(options?: JsSiteManagerOptions | undefined | null): SiteManager
+  /**
+   * Probe each targeted site (as `apvm site test`): login user, who
+   * WP-CLI runs as, WordPress, the WordPress user, what the identity
+   * can do. Read-only; a failure is never retried.
+   *
+   * # Throws
+   *
+   * (Rejects) `InvalidArg` for bad targets or a non-function `onEvent`.
+   */
+  probe(targets: JsTargets, onEvent?: (err: Error | null, event: JsSiteEvent) => void): Promise<JsProbeReport>
+  /**
+   * List the plugins of each targeted site, variants annotated (as
+   * `apvm wp list`). Read-only; connection failures are tried again.
+   *
+   * # Throws
+   *
+   * (Rejects) `InvalidArg` for bad targets or a bad filter (a refused
+   * slug, an unknown project or status) or a non-function `onEvent`.
+   */
+  listPlugins(targets: JsTargets, filter?: JsListFilter | undefined | null, onEvent?: (err: Error | null, event: JsSiteEvent) => void): Promise<JsListReport>
+  /**
+   * Show or assert whether plugins are installed or active, which
+   * version and variant (as `apvm wp status`): one row per site ×
+   * plugin, absent ones included. `report.verdict` is `met`, `not_met`
+   * or `undetermined` (an unreachable site is never "not installed").
+   * Read-only; connection failures are tried again.
+   *
+   * # Throws
+   *
+   * (Rejects) `InvalidArg` for bad targets, plugins or options (an
+   * unknown project or variant, a version or variant with
+   * `expect: 'absent'`) or a non-function `onEvent`.
+   */
+  status(targets: JsTargets, plugins: JsPluginSelection, options?: JsStatusOptions | undefined | null, onEvent?: (err: Error | null, event: JsSiteEvent) => void): Promise<JsStatusReport>
+  /**
+   * Whether `slug` is installed on `site` (as `apvm wp is-installed`).
+   *
+   * # Throws
+   *
+   * (Rejects) `InvalidArg` for an unknown site or a refused slug;
+   * `Undetermined` when the site cannot tell (unreachable, probe failed).
+   */
+  isInstalled(site: string, slug: string): Promise<boolean>
+  /**
+   * Whether `slug` is active on `site` (as `apvm wp is-active`):
+   * active or network-active, or with `network: true` network-active
+   * only.
+   *
+   * # Throws
+   *
+   * (Rejects) `InvalidArg` for an unknown site, a refused slug or bad
+   * options; `Undetermined` when the site cannot tell (unreachable,
+   * probe failed).
+   */
+  isActive(site: string, slug: string, options?: JsIsActiveOptions | undefined | null): Promise<boolean>
+  /**
+   * Install plugin zips (as `apvm wp install --zip`): each zip is
+   * inspected locally first (plan §6.10), then, per site under its lock,
+   * uploaded to a private staging directory and verified, installed
+   * (`wp plugin install <staged> [--force]`), verified (main file and
+   * version), owned like the plugins directory and, with `activate`,
+   * activated in `Requires Plugins` order and boot-checked. `ifInstalled`
+   * (default `fail`) decides what happens where the plugin is
+   * installed. Nothing is asked: the call accepts replacing files,
+   * a reinstall's removal and a sibling's switch-off ([`crate::sites_install`]);
+   * `dryRun: true` returns the plan and uploads nothing. The reports list
+   * the inspected `packages` and their warnings.
+   *
+   * # Throws
+   *
+   * (Rejects, before any site is reached or a run log started)
+   * `PackageInvalid` for a zip that breaks an inspection rule (the first
+   * one, naming its file and the rule); `InvalidArg` for bad targets or
+   * options (no zip, an unknown key, `network`/`keepSiblings` without
+   * `activate`, …) or a non-function `onEvent`.
+   */
+  install<O extends JsInstallOptions>(targets: JsTargets, options: O, onEvent?: (err: Error | null, event: JsSiteEvent) => void): Promise<O extends { dryRun: true } ? JsPlanReport : O extends { dryRun: false } ? JsReport : 'dryRun' extends keyof O ? JsPlanReport | JsReport : JsReport>
+  /**
+   * Activate plugins (as `apvm wp activate`): an active sibling
+   * (BackWPup free next to pro) is switched off first unless
+   * `keepSiblings`; WordPress must still boot after each activation
+   * unless `healthCheck: false`.
+   *
+   * # Throws
+   *
+   * (Rejects) `InvalidArg` for bad targets, plugins or options, a
+   * request no site can satisfy (an unknown project), or a non-function
+   * `onEvent`; nothing is reached then.
+   */
+  activate<O extends JsActivateOptions | undefined | null = undefined>(targets: JsTargets, plugins: JsPluginSelection, options?: O, onEvent?: (err: Error | null, event: JsSiteEvent) => void): Promise<O extends { dryRun: true } ? JsPlanReport : O extends { dryRun: false } ? JsReport : 'dryRun' extends keyof O ? JsPlanReport | JsReport : JsReport>
+  /**
+   * Deactivate plugins (as `apvm wp deactivate`); network-wide when
+   * the site shows them network-active. `noLoad` deactivates a plugin
+   * that crashes WordPress without loading it.
+   *
+   * # Throws
+   *
+   * (Rejects) `InvalidArg` as `activate()`.
+   */
+  deactivate<O extends JsDeactivateOptions | undefined | null = undefined>(targets: JsTargets, plugins: JsPluginSelection, options?: O, onEvent?: (err: Error | null, event: JsSiteEvent) => void): Promise<O extends { dryRun: true } ? JsPlanReport : O extends { dryRun: false } ? JsReport : 'dryRun' extends keyof O ? JsPlanReport | JsReport : JsReport>
+  /**
+   * Uninstall plugins: data and files (as `apvm wp uninstall`).
+   * Every active target is deactivated first (verified), then its
+   * uninstall routine runs in a process that did not load it.
+   *
+   * # Throws
+   *
+   * (Rejects) `InvalidArg` as `activate()`.
+   */
+  uninstall<O extends JsRemoveOptions | undefined | null = undefined>(targets: JsTargets, plugins: JsPluginSelection, options?: O, onEvent?: (err: Error | null, event: JsSiteEvent) => void): Promise<O extends { dryRun: true } ? JsPlanReport : O extends { dryRun: false } ? JsReport : 'dryRun' extends keyof O ? JsPlanReport | JsReport : JsReport>
+  /**
+   * Reset plugins: remove their data, keep their files (as `apvm wp
+   * reset`; WP-CLI also deletes their translation files). With
+   * `activate`, each is activated again afterwards: an inactive one
+   * next to an active sibling switches it off unless `keepSiblings`.
+   *
+   * # Throws
+   *
+   * (Rejects) `InvalidArg` as `activate()`, and
+   * `keepSiblings` without `activate`.
+   */
+  reset<O extends JsResetOptions | undefined | null = undefined>(targets: JsTargets, plugins: JsPluginSelection, options?: O, onEvent?: (err: Error | null, event: JsSiteEvent) => void): Promise<O extends { dryRun: true } ? JsPlanReport : O extends { dryRun: false } ? JsReport : 'dryRun' extends keyof O ? JsPlanReport | JsReport : JsReport>
+  /**
+   * Delete plugins' files, keeping their data (as `apvm wp delete`).
+   *
+   * # Throws
+   *
+   * (Rejects) `InvalidArg` as `activate()`.
+   */
+  deletePlugins<O extends JsRemoveOptions | undefined | null = undefined>(targets: JsTargets, plugins: JsPluginSelection, options?: O, onEvent?: (err: Error | null, event: JsSiteEvent) => void): Promise<O extends { dryRun: true } ? JsPlanReport : O extends { dryRun: false } ? JsReport : 'dryRun' extends keyof O ? JsPlanReport | JsReport : JsReport>
+  /**
+   * Check, and with `fix` repair, the owner, group and group bits of
+   * installed plugins' files (as `apvm wp ownership`, plan §6.8). Each
+   * item's `ownership` holds the findings, the repairs sent and, for a
+   * foreign owner (`ownership_unfixable`), the commands an
+   * administrator can run as root; apvm never runs root.
+   *
+   * # Throws
+   *
+   * (Rejects) `InvalidArg` as `activate()`.
+   */
+  ownership<O extends JsOwnershipOptions | undefined | null = undefined>(targets: JsTargets, plugins: JsPluginSelection, options?: O, onEvent?: (err: Error | null, event: JsSiteEvent) => void): Promise<O extends { dryRun: true } ? JsPlanReport : O extends { dryRun: false } ? JsReport : 'dryRun' extends keyof O ? JsPlanReport | JsReport : JsReport>
+  /**
+   * What a WP-CLI command may do, as `runWp()` sees it (plan §6.12):
+   * `read-only`, `may-write` (needs `allowWrites`) or `refused` (with
+   * why). Pure: reaches nothing.
+   *
+   * # Throws
+   *
+   * `InvalidArg` when `args` is not a plain array of strings (or an
+   * item holds a lone surrogate). A refused command is a result, not a
+   * throw.
+   */
+  static classifyWp(args: string[]): JsWpClassification
+  /**
+   * Run one WP-CLI command on each targeted site (as `apvm wp run`):
+   * the arguments verbatim (no shell), as the site's identity and
+   * WordPress user, under the site lock. Each site's `exit`, `stdout`
+   * and `stderr` are WP-CLI's; a site apvm could not run it on has
+   * `exit` 255 and an `error`. Never retried.
+   *
+   * # Throws
+   *
+   * (Rejects, before any site is reached or a run log started)
+   * `InvalidArg` for bad targets, arguments or options, or a refused
+   * command (`classifyWp()` says why); `ConfirmationRequired` for a
+   * `may-write` command without `allowWrites: true`.
+   */
+  runWp(targets: JsTargets, args: string[], options?: JsRunWpOptions | undefined | null, onEvent?: (err: Error | null, event: JsSiteEvent) => void): Promise<JsRunReport>
+}
+
+/**
  * Configuration options for creating an APVM instance.
  *
  * This is a plain JavaScript object (not a class) that you pass
@@ -753,7 +1265,9 @@ export interface BuildOptions {
   /**
    * Version to build.
    *
-   * - **BackWPup**: Required (e.g., `"5.1.0"`)
+   * - **BackWPup**: Optional — defaults to `9.99.99` (a development
+   *   version) when omitted; ignored for `release:` downloads (the
+   *   release's own version is used)
    * - **WP Rocket / Imagify**: Optional — auto-detected from source when
    *   omitted, or, when provided and the build path is taken, rewritten into
    *   the plugin's source so the artifact carries the requested version
@@ -828,6 +1342,49 @@ export interface GcOptions {
    * matches (slowest, most thorough). Default `false`: size check only.
    */
   checksum?: boolean
+}
+
+/** A user or group on the server. */
+export interface JsAccount {
+  /** The numeric id. */
+  id: number
+  /** The name, when it has one apvm can use. */
+  name: string | null
+}
+
+/**
+ * `activate()`'s options.
+ *
+ * # TypeScript
+ *
+ * ```typescript
+ * await manager.activate({ sites: ['shop'] }, { slugs: ['backwpup-pro'] }, { keepSiblings: true });
+ * ```
+ */
+export interface JsActivateOptions {
+  /**
+   * Network-activate (multisite only; on a single site every item is
+   * `invalid_input`). Default `false`.
+   */
+  network?: boolean
+  /**
+   * Keep an active sibling (BackWPup free next to pro) active instead
+   * of switching it off first, and allow activating siblings together.
+   * Default `false`: the sibling is switched off.
+   */
+  keepSiblings?: boolean
+  /**
+   * Check that WordPress still boots after each activation. Default
+   * `true`.
+   */
+  healthCheck?: boolean
+  /** Return the plan; change nothing. Default `false`. */
+  dryRun?: boolean
+  /**
+   * How long each site's apply waits for a busy site lock before
+   * `site_locked`, 0–86400 s (`0`: one try). Default 60.
+   */
+  lockWaitSecs?: number
 }
 
 /**
@@ -1123,6 +1680,22 @@ export interface JsCacheUsage {
   projects: Array<JsProjectUsage>
 }
 
+/** What the identity can do. */
+export interface JsCapabilities {
+  /** Whether it can write the plugins directory. */
+  pluginsDirWritable: boolean
+  /**
+   * WordPress's upgrade directory: `missing` means WordPress creates it
+   * (the content directory is writable), `missing_not_creatable` that
+   * it cannot.
+   */
+  upgradeDir: 'writable' | 'not_writable' | 'missing' | 'missing_not_creatable' | 'unknown'
+  /** Free KiB in the remote temporary directory, when known. */
+  tmpFreeKib: number | null
+  /** Free KiB in the content directory, when known. */
+  contentFreeKib: number | null
+}
+
 /**
  * What `ApvmCache.clean()` and `clear()` removed (or, with `dryRun`,
  * would remove).
@@ -1160,6 +1733,101 @@ export declare enum JsCleanTarget {
   Releases = 'Releases',
 }
 
+/** A remote command that ran on a site. */
+export interface JsCommandEvent {
+  /** What ran, for people (`wp plugin list`, `probe`). */
+  command: string
+  /** How it ended, for people (`exit status 0`, `timed out`). */
+  exit: string
+  /**
+   * The exit status, when the command returned one (a command's 255
+   * arrives as 254; a failed transport, a kill or a timeout has none).
+   */
+  exitCode: number | null
+  /** Its stdout, at most 4 KiB. */
+  stdout: string
+  /** Whether stdout was cut. */
+  stdoutTruncated: boolean
+  /** Its stderr, at most 4 KiB. */
+  stderr: string
+  /** Whether stderr was cut. */
+  stderrTruncated: boolean
+  /** How long it took, in milliseconds. */
+  elapsedMs: number
+}
+
+/** `deactivate()`'s options. */
+export interface JsDeactivateOptions {
+  /**
+   * Deactivate without loading the plugin (for one that crashes
+   * WordPress; its deactivation hook does not run). Default `false`.
+   */
+  noLoad?: boolean
+  /** Return the plan; change nothing. Default `false`. */
+  dryRun?: boolean
+  /**
+   * How long each site's apply waits for a busy site lock before
+   * `site_locked`, 0–86400 s (`0`: one try). Default 60.
+   */
+  lockWaitSecs?: number
+}
+
+/**
+ * Settings every server inherits unless it sets its own.
+ *
+ * # TypeScript
+ *
+ * ```typescript
+ * inventory.setDefaults({ ssh: { user: 'deploy', identityFile: '~/.ssh/id_ed25519' } });
+ * ```
+ */
+export interface JsDefaults {
+  /** Default SSH settings, applied field by field to every server. */
+  ssh?: JsSshSettings
+}
+
+/** The ownership a plugin's files must have. */
+export interface JsExpectedOwnership {
+  /** The owner's uid. */
+  uid: number
+  /** The group's gid. */
+  gid: number
+  /**
+   * The group bits (and setgid) every directory needs, four octal
+   * digits (`2070`).
+   */
+  dirBits: string
+  /** The group bits every file needs, four octal digits (`0060`). */
+  fileBits: string
+}
+
+/** The state `status()` asserts (plan §6.15). */
+export declare enum JsExpectedState {
+  /** Installed, whatever its status. */
+  Installed = 'installed',
+  /** Not installed. */
+  Absent = 'absent',
+  /** Active, or network-active. */
+  Active = 'active',
+  /** Network-active (multisite). */
+  ActiveNetwork = 'active-network',
+  /** Installed, not active. */
+  Inactive = 'inactive',
+}
+
+/**
+ * A site that failed its preflight (probe or reads): nothing is planned
+ * for it.
+ */
+export interface JsFailedSite {
+  /** The site id. */
+  site: string
+  /** The stable snake_case code (`ssh_unreachable`, …). */
+  code: string
+  /** What happened. */
+  message: string
+}
+
 /** What `ApvmCache.gc()` removed. */
 export interface JsGcReport {
   /**
@@ -1193,6 +1861,359 @@ export interface JsGcReport {
 }
 
 /**
+ * A named list of sites, for targeting several at once.
+ *
+ * # TypeScript
+ *
+ * ```typescript
+ * inventory.upsertGroup({ id: 'qa', sites: ['shop', 'blog'] });
+ * ```
+ */
+export interface JsGroup {
+  /** Unique group id: lowercase letters, digits, `.`, `_`, `-` (≤ 64). */
+  id: string
+  /** Ids of the member sites, each listed once. */
+  sites: Array<string>
+  /** Free-form notes. */
+  notes?: string
+}
+
+/** Who WP-CLI runs as on the site, and the ownership plugin files get. */
+export interface JsIdentity {
+  /** How it switches users. */
+  switch: 'login' | 'sudo' | 'runuser'
+  /**
+   * The command prefix, as shown (`sudo -u www-data -g www-data`, or
+   * `the login user`).
+   */
+  runsAs: string
+  /** The uid WP-CLI runs with. */
+  uid: number
+  /**
+   * `at_creation` when new files get the owner and group below,
+   * `check_after` when the post-install check repairs them.
+   */
+  creation: 'at_creation' | 'check_after'
+  /** The owner plugin files must have. */
+  owner: JsAccount
+  /** The group plugin files must have. */
+  group: JsAccount
+}
+
+/**
+ * What `install()` does where the plugin is already installed (the CLI's
+ * `--if-installed`).
+ */
+export declare enum JsIfInstalled {
+  /**
+   * Blocked (`already_installed`): nothing is replaced silently (the
+   * default).
+   */
+  Fail = 'fail',
+  /** Skipped on purpose. */
+  Skip = 'skip',
+  /**
+   * Files replaced (`wp plugin install --force`), data and active state
+   * kept.
+   */
+  Replace = 'replace',
+  /**
+   * Uninstalled (data and files), then installed fresh; re-activated
+   * when it was active.
+   */
+  Reinstall = 'reinstall',
+}
+
+/**
+ * `apvm.installBuild()`'s options: what to build, then `install()`'s
+ * options but `zips`.
+ *
+ * # TypeScript
+ *
+ * ```typescript
+ * await apvm.installBuild(apvm.sites(), { groups: ['qa'] }, {
+ *   project: 'backwpup',
+ *   gitRef: 'release:latest-stable',
+ *   variants: ['free'],
+ *   activate: true,
+ * });
+ * ```
+ */
+export interface JsInstallBuildOptions {
+  /** The apvm project (`backwpup`, `wp-rocket`, `imagify`). */
+  project: string
+  /**
+   * The git reference, as `build()` takes it (`pr:123`, `tag:v1.0`,
+   * `branch:develop`, `release:latest-stable`, …).
+   */
+  gitRef: string
+  /**
+   * The variants to install: required for a project with several
+   * (BackWPup: `free`, `pro-de`, `pro-en`; two installing to one slug
+   * are refused), optional for one with a single variant.
+   */
+  variants?: Array<string>
+  /** The version to build (as `build()`'s `version`). */
+  version?: string
+  /** Bypass the artifact cache for this build. Default `false`. */
+  noCache?: boolean
+  /** Where the plugin is already installed. Default `fail`. */
+  ifInstalled?: JsIfInstalled
+  /**
+   * Activate each plugin after installing it, then check that WordPress
+   * boots. Default `false`.
+   */
+  activate?: boolean
+  /** With `activate`: network-activate (multisite only). Default `false`. */
+  network?: boolean
+  /** With `activate`: keep an active sibling active. Default `false`. */
+  keepSiblings?: boolean
+  /**
+   * Check that WordPress still boots after each activation. Default
+   * `true`.
+   */
+  healthCheck?: boolean
+  /** Install on sites that set `DISALLOW_FILE_MODS`. Default `false`. */
+  allowFileMods?: boolean
+  /**
+   * Apply even when binding the built packages adds a confirmation
+   * reason the plan could not show (a network-only build on a
+   * multisite: `network_restore`, `network_switch`): the CLI's `-y` for
+   * that second question. Default `false`: such a call rejects with
+   * `ConfirmationRequired` and changes nothing.
+   */
+  allowBindConfirmations?: boolean
+  /** Return the plan; build nothing, change nothing. Default `false`. */
+  dryRun?: boolean
+  /**
+   * How long each site's apply waits for a busy site lock, 0–86400 s.
+   * Default 60.
+   */
+  lockWaitSecs?: number
+}
+
+/** An applied `apvm.installBuild()`: the run's report and what was built. */
+export interface JsInstallBuildResult {
+  /**
+   * The run's report; its `packages` are the built ones (their files
+   * were in a private directory, removed once the run ended).
+   */
+  report: JsReport
+  /**
+   * What was built: the resolved reference, commit, `fromCache`, the
+   * artifacts' origins (their paths are gone with the private
+   * directory). `null` when no site ran a step, so nothing was built.
+   */
+  build: JsBuildOutput | null
+}
+
+/**
+ * `install()`'s options.
+ *
+ * # TypeScript
+ *
+ * ```typescript
+ * await manager.install({ groups: ['qa'] }, {
+ *   zips: ['./backwpup-pro.zip'],
+ *   ifInstalled: JsIfInstalled.Replace,
+ *   activate: true,
+ * });
+ * ```
+ */
+export interface JsInstallOptions {
+  /**
+   * The plugin zips (at least one), inspected locally, in order, before
+   * any site is reached; relative paths are resolved against the current
+   * directory at the call.
+   */
+  zips: Array<string>
+  /** Where the plugin is already installed. Default `fail`. */
+  ifInstalled?: JsIfInstalled
+  /**
+   * Activate each plugin after installing it (in `Requires Plugins`
+   * order), then check that WordPress boots. Default `false`.
+   */
+  activate?: boolean
+  /** With `activate`: network-activate (multisite only). Default `false`. */
+  network?: boolean
+  /**
+   * With `activate`: keep an active sibling (BackWPup free next to pro)
+   * active instead of switching it off first, and allow activating
+   * siblings together. Default `false`.
+   */
+  keepSiblings?: boolean
+  /**
+   * Check that WordPress still boots after each activation. Default
+   * `true`.
+   */
+  healthCheck?: boolean
+  /**
+   * Install on sites that set `DISALLOW_FILE_MODS` (else their items
+   * are blocked, `file_mods_disallowed`). Default `false`.
+   */
+  allowFileMods?: boolean
+  /**
+   * Return the plan; change nothing (nothing is uploaded). Default
+   * `false`.
+   */
+  dryRun?: boolean
+  /**
+   * How long each site's apply waits for a busy site lock before
+   * `site_locked`, 0–86400 s (`0`: one try). Default 60.
+   */
+  lockWaitSecs?: number
+}
+
+/** `isActive()`'s options. */
+export interface JsIsActiveOptions {
+  /**
+   * Network-active only (multisite). Default `false`: active or
+   * network-active.
+   */
+  network?: boolean
+}
+
+/** An item's result. */
+export interface JsItemResult {
+  /** The slug. */
+  plugin: string
+  /** What happened (`done`, `no-op` and `skipped` are successes). */
+  outcome: 'done' | 'no-op' | 'skipped' | 'blocked' | 'failed' | 'unknown'
+  /**
+   * Why it is not a success (`health_check_failed`, `site_locked`,
+   * `outcome_unknown`, …).
+   */
+  code: string | null
+  /** What to know about its outcome. */
+  message: string | null
+  /** Its verified command steps, also when it stopped later. */
+  stepsDone: Array<JsStepDone>
+  /** Where it stopped. */
+  failure: JsStepFailure | null
+  /** Siblings switched off and not turned back on. */
+  switchedOff: Array<string>
+  /** Its plan notes (plan §6.9). */
+  notes: Array<JsNote>
+  /** What else to know about how it went. */
+  warnings: Array<JsNote>
+  /** Its last ownership check; `null` when none ran. */
+  ownership: JsOwnership | null
+}
+
+/** A plugin on a site. */
+export interface JsListedPlugin {
+  /** WP-CLI's name (`akismet`, `hello`, `advanced-cache.php`). */
+  name: string
+  /**
+   * WP-CLI's status (`active`, `inactive`, `active-network`,
+   * `must-use`, `dropin`, or one this build does not know).
+   */
+  status: string
+  /** The `Version` header, if any. */
+  version: string | null
+  /** The main file (`akismet/akismet.php`). */
+  file: string
+  /** The `Plugin Name` header, if any. */
+  title: string | null
+  /**
+   * The variant of an apvm plugin with variants: its name (`pro-en`),
+   * or the family's undetermined label (`pro-?`); `null` without
+   * variants.
+   */
+  variant: string | null
+  /**
+   * Whether `variant` names the variant (`false` for `pro-?`); `null`
+   * without variants.
+   */
+  variantKnown: boolean | null
+}
+
+/**
+ * Which plugins `listPlugins()` shows on each site. Omitted or empty:
+ * every plugin WP-CLI lists (must-use plugins and drop-ins included).
+ * `slugs` and `project` add up.
+ */
+export interface JsListFilter {
+  /**
+   * Only these plugins (WP-CLI slugs; a must-use plugin or drop-in that
+   * may hide one is shown too).
+   */
+  slugs?: Array<string>
+  /**
+   * Only the plugins of this apvm project (`backwpup`: `backwpup` and
+   * `backwpup-pro`).
+   */
+  project?: string
+  /** Only plugins with exactly this status. */
+  status?: JsPluginStatus
+}
+
+/** `SiteManager.listPlugins()`'s result. */
+export interface JsListReport {
+  /** Whether every site was listed. */
+  ok: boolean
+  /** Every site, in inventory order. */
+  sites: Array<JsSiteListing>
+  /** What to know about the selection of sites and the run log. */
+  warnings: Array<string>
+  /** The run log, when one was written. */
+  log: string | null
+}
+
+/** The SSH login user and the server's tools. */
+export interface JsLogin {
+  /** The login user. */
+  user: JsAccount
+  /** Its primary group. */
+  group: JsAccount
+  /** Every group id it belongs to. */
+  groups: Array<number>
+  /** `$SHELL`, when set. */
+  shell: string | null
+  /** Where `sudo` is, if installed. */
+  sudo: string | null
+  /** Where `runuser` is, if installed. */
+  runuser: string | null
+  /** The first checksum tool found (`sha256sum`, `shasum`, `openssl`). */
+  checksum: string | null
+  /** Where the login user finds the site's WP-CLI program. */
+  wpCli: string | null
+}
+
+/** A note or warning (the lifecycle reports' and `runWp()`'s). */
+export interface JsNote {
+  /**
+   * Its stable kind (`switch`, `missing_dependency`, `lock_left_in_flight`,
+   * `wp_user_missing`, `timeout_clamped`, `same_install`, …; `targets`
+   * for the selection's warnings, `run_log` for the run log's
+   * problems).
+   */
+  kind: string
+  /** In words (site text escaped). */
+  message: string
+  /**
+   * The local file it is about (an install's package warnings: the zip's
+   * absolute path as resolved at the call); absent otherwise.
+   */
+  file?: string
+}
+
+/** What a plugin is before the plan. */
+export interface JsNow {
+  /** `absent`, WP-CLI's status, or `null` when it cannot be told. */
+  status: string | null
+  /** The `Version` header, if any. */
+  version: string | null
+  /**
+   * The variant's name, for a plugin with variants (`null` when unknown
+   * or without variants).
+   */
+  variant: string | null
+  /** Whether the variant is known; `null` without variants. */
+  variantKnown: boolean | null
+}
+
+/**
  * Which output stream a command line came from.
  *
  * Used in `CommandOutput` events to distinguish between stdout and stderr.
@@ -1205,6 +2226,292 @@ export declare enum JsOutputStream {
   Stdout = 'Stdout',
   /** Standard error. */
   Stderr = 'Stderr',
+}
+
+/**
+ * A plugin's ownership check (plan §6.8): findings, repairs and what an
+ * administrator can run (as the CLI's `--json` `ownership`).
+ */
+export interface JsOwnership {
+  /** The plugin's folder or file. */
+  entry: string
+  /** What it must have. */
+  expected: JsExpectedOwnership
+  /** The last check's listings. */
+  findings: JsOwnershipFindings
+  /** The repairs sent, in order. */
+  repairs: Array<JsOwnershipRepair>
+  /**
+   * What an administrator can review and run as root to fix what is
+   * left (apvm never runs them): safe only while no process of another
+   * account can write the plugins directory, its parents or the plugin.
+   */
+  commands: Array<string>
+  /**
+   * Whether the site's policy and the request allowed repairs (`false`:
+   * check only, no `fix` or the policy is `check`).
+   */
+  repairAllowed: boolean
+  /**
+   * The site asked for the deprecated `mirror-root` policy, which acts
+   * as `mirror`.
+   */
+  mirrorRoot: boolean
+  /**
+   * The precaution `commands` need (`apvm never runs this as root; …`);
+   * `null` without commands.
+   */
+  precaution: string | null
+}
+
+/** What an ownership check's listings found. */
+export interface JsOwnershipFindings {
+  /** Entries of another owner. */
+  owner: JsOwnershipListing
+  /** The owner's entries in another group. */
+  group: JsOwnershipListing
+  /**
+   * Directories missing bits (`null`: not checked, an owner/group-only
+   * check).
+   */
+  dirs: JsOwnershipListing | null
+  /** Files missing bits (`null`: not checked). */
+  files: JsOwnershipListing | null
+  /**
+   * Entries others may write (`null`: not checked; reported, never a
+   * mismatch).
+   */
+  open: JsOwnershipListing | null
+}
+
+/** One listing of an ownership check. */
+export interface JsOwnershipListing {
+  /** How many entries were found. */
+  count: number
+  /** The first ones (at most 20), escaped. */
+  entries: Array<string>
+  /** Why it cannot be trusted (`find` failed), if so. */
+  error: string | null
+  /** The server's `find` cannot run it (busybox). */
+  unsupported: boolean
+}
+
+/** `ownership()`'s options. */
+export interface JsOwnershipOptions {
+  /**
+   * Repair as the site's identity (`chgrp`, `chmod g+…`), never as
+   * root; a foreign owner gets the commands an administrator can run.
+   * Default `false`: check only.
+   */
+  fix?: boolean
+  /** Return the plan; change nothing. Default `false`. */
+  dryRun?: boolean
+  /**
+   * How long each site's apply waits for a busy site lock before
+   * `site_locked`, 0–86400 s (`0`: one try). Default 60.
+   */
+  lockWaitSecs?: number
+}
+
+/**
+ * How a site's plugin ownership is checked and repaired. The values are
+ * the ones `inventory.json` and the CLI use.
+ *
+ * Members are plain enumerable properties, like a compiled TypeScript
+ * enum: `Object.values()` lists every value in declaration order.
+ */
+export declare enum JsOwnershipPolicy {
+  /** Check owner, group and group bits; repair without root (the default). */
+  Mirror = 'mirror',
+  /**
+   * Deprecated: acts as `mirror` (apvm never runs `chown` as root); kept
+   * so existing inventories load. Reports say so.
+   */
+  MirrorRoot = 'mirror-root',
+  /** Report only. */
+  Check = 'check',
+  /** Neither check nor repair. */
+  Off = 'off',
+}
+
+/** A repair that was sent. */
+export interface JsOwnershipRepair {
+  /** The ladder's rung. */
+  rung: 'chgrp' | 'chmod'
+  /** What ran. */
+  command: string
+  /** Its exit status (`null`: none). */
+  exitCode: number | null
+  /** Why it failed, if it did. */
+  error: string | null
+}
+
+/** An inspected zip, as an install's report lists it. */
+export interface JsPackage {
+  /** The plugin's slug (its folder). */
+  plugin: string
+  /** Its `Plugin Name` header (raw: escape before printing). */
+  name: string
+  /** Its `Version` header (raw: escape before printing), if any. */
+  version: string | null
+  /**
+   * The variant its markers name (`pro-de`); `null` when they cannot
+   * tell or the plugin has no variants.
+   */
+  variant: string | null
+  /** Whether the variant is known; `null` without variants. */
+  variantKnown: boolean | null
+  /**
+   * The zip's absolute path as resolved at the call (a relative one
+   * joined to the current directory; `..` and symlinks kept).
+   */
+  file: string
+  /** Its size in bytes. */
+  size: number
+  /** Its SHA-256, lowercase hex. */
+  sha256: string
+}
+
+/** A planned item: one plugin on one site. */
+export interface JsPlannedItem {
+  /** The slug. */
+  plugin: string
+  /** What it is now. */
+  now: JsNow
+  /** What happens to it. */
+  disposition: 'act' | 'no-op' | 'skipped' | 'blocked'
+  /** A block's code (`variant_conflict`, `not_installed`, …). */
+  code: string | null
+  /** A skip's or block's reason. */
+  message: string | null
+  /** Its steps, in order. */
+  steps: Array<JsPlannedStep>
+  /** What its family's guards will do (plan §6.9). */
+  notes: Array<JsNote>
+}
+
+/** A planned step. */
+export interface JsPlannedStep {
+  /**
+   * `deactivate`, `switch_off`, `activate`, `reactivate`, `uninstall`,
+   * `reset`, `delete`, `check_ownership`, `repair_ownership`,
+   * `boot_check`, `deactivate_subsite`, `install`, `replace`.
+   */
+  action: string
+  /** The plugin it acts on (a sibling for `switch_off`). */
+  plugin: string
+  /** Network-wide (multisite). */
+  network: boolean
+  /** The other site of the network it acts on (`deactivate_subsite`). */
+  subsite: JsSubsite | null
+  /** The step in words, as the CLI's plan shows it. */
+  text: string
+}
+
+/** A `dryRun`'s plan: nothing was changed. */
+export interface JsPlanReport {
+  /** The operation. */
+  operation: 'install' | 'activate' | 'deactivate' | 'uninstall' | 'reset' | 'delete' | 'ownership'
+  /** Always `true`: the plan of a dry run. */
+  dryRun: true
+  /**
+   * No item is blocked and no site failed its preflight (the CLI's exit
+   * 0).
+   */
+  ok: boolean
+  /** Each planned site, in inventory order. */
+  sites: Array<JsSitePlan>
+  /** Each site that failed its preflight. */
+  failed: Array<JsFailedSite>
+  /**
+   * About the selection of sites, the whole batch, the packages and the
+   * run log.
+   */
+  warnings: Array<JsNote>
+  /**
+   * The packages an install inspected, in the order given (empty for
+   * the other operations).
+   */
+  packages: Array<JsPackage>
+  /** The run log, when one was written. */
+  log: string | null
+}
+
+/** The plugins directory the probe measured. */
+export interface JsPluginsDir {
+  /** Its physical path. */
+  path: string
+  /** Its owner. */
+  owner: JsAccount
+  /** Its group. */
+  group: JsAccount
+  /** Its mode, four octal digits (`2775`). */
+  mode: string
+  /** Whether only root's `stat` could read it. */
+  readByRoot: boolean
+}
+
+/**
+ * Which plugins `status()` checks on each site: exactly one of `slugs`,
+ * `project` or `all: true` (`exclude` only with `all`).
+ *
+ * # TypeScript
+ *
+ * ```typescript
+ * { slugs: ['backwpup-pro'] }
+ * { project: 'backwpup' }          // every slug of the project, absent ones included
+ * { all: true, exclude: ['akismet'] } // every regular plugin installed
+ * ```
+ */
+export interface JsPluginSelection {
+  /** These WP-CLI slugs, in order. */
+  slugs?: Array<string>
+  /** Every slug of this apvm project. */
+  project?: string
+  /** Every regular plugin installed on each site. */
+  all?: boolean
+  /** With `all`: the slugs left out. */
+  exclude?: Array<string>
+}
+
+/**
+ * A WP-CLI plugin status, as `listPlugins()` filters by it (exact:
+ * `active` does not keep `active-network`).
+ */
+export declare enum JsPluginStatus {
+  /** Active on the site. */
+  Active = 'active',
+  /** Network-activated (multisite). */
+  ActiveNetwork = 'active-network',
+  /** Installed, not active. */
+  Inactive = 'inactive',
+  /** A must-use plugin. */
+  MustUse = 'must-use',
+  /** A drop-in. */
+  Dropin = 'dropin',
+}
+
+/** `SiteManager.probe()`'s result. */
+export interface JsProbeReport {
+  /** Whether every site's probe passed. */
+  ok: boolean
+  /** Every site, in inventory order. */
+  sites: Array<JsSiteProbeResult>
+  /** What to know about the selection of sites and the run log. */
+  warnings: Array<string>
+  /** The run log, when one was written. */
+  log: string | null
+}
+
+/** A finding of the probe that does not stop reads. */
+export interface JsProbeWarning {
+  /**
+   * Its stable code, when it has one (`plugins_dir_not_writable`,
+   * `wp_user_missing`).
+   */
+  code: string | null
+  /** What it means. */
+  message: string
 }
 
 /**
@@ -1345,6 +2652,22 @@ export declare enum JsReleaseSelector {
   PreviousLatest = 'PreviousLatest',
 }
 
+/** `uninstall()`'s and `deletePlugins()`'s options. */
+export interface JsRemoveOptions {
+  /**
+   * Change plugin files on sites that set `DISALLOW_FILE_MODS` (else
+   * their items are blocked, `file_mods_disallowed`). Default `false`.
+   */
+  allowFileMods?: boolean
+  /** Return the plan; change nothing. Default `false`. */
+  dryRun?: boolean
+  /**
+   * How long each site's apply waits for a busy site lock before
+   * `site_locked`, 0–86400 s (`0`: one try). Default 60.
+   */
+  lockWaitSecs?: number
+}
+
 /**
  * What `ApvmCache.repair()` did. All zero / absent / `false` = the cache
  * was healthy (or absent) and nothing was done.
@@ -1375,6 +2698,61 @@ export interface JsRepairReport {
   orphanReleaseDirs: number
 }
 
+/** An applied run's result. */
+export interface JsReport {
+  /** The operation. */
+  operation: 'install' | 'activate' | 'deactivate' | 'uninstall' | 'reset' | 'delete' | 'ownership'
+  /** Always `false`: the plan was applied. */
+  dryRun: false
+  /** Every item succeeded and no site failed (the CLI's exit 0). */
+  ok: boolean
+  /** A file-changing step was sent to some site. */
+  filesChanged: boolean
+  /**
+   * Each site: planned ones in plan order, then those that failed their
+   * preflight.
+   */
+  sites: Array<JsSiteResult>
+  /**
+   * About the selection of sites, the whole batch (as planned), the
+   * packages and the run log.
+   */
+  warnings: Array<JsNote>
+  /**
+   * The packages an install inspected, in the order given (empty for
+   * the other operations).
+   */
+  packages: Array<JsPackage>
+  /** The run log, when one was written. */
+  log: string | null
+}
+
+/** `reset()`'s options. */
+export interface JsResetOptions {
+  /**
+   * Activate each plugin again afterwards (then check that WordPress
+   * boots). Default `false`.
+   */
+  activate?: boolean
+  /**
+   * With `activate`: keep an active sibling active instead of switching
+   * it off, and allow activating siblings together. Default `false`.
+   */
+  keepSiblings?: boolean
+  /**
+   * Reset plugins on sites that set `DISALLOW_FILE_MODS` (a reset
+   * deletes the plugin's translation files). Default `false`.
+   */
+  allowFileMods?: boolean
+  /** Return the plan; change nothing. Default `false`. */
+  dryRun?: boolean
+  /**
+   * How long each site's apply waits for a busy site lock before
+   * `site_locked`, 0–86400 s (`0`: one try). Default 60.
+   */
+  lockWaitSecs?: number
+}
+
 /**
  * A resolved git reference with full metadata.
  *
@@ -1389,6 +2767,606 @@ export interface JsResolvedRef {
   gitRef: string
   /** Full commit SHA, if resolved. */
   commitSha?: string
+}
+
+/** `SiteManager.runWp()`'s result. */
+export interface JsRunReport {
+  /** Always `run`. */
+  operation: 'run'
+  /** WP-CLI's arguments, as given. */
+  command: Array<string>
+  /** What the command may do. */
+  classification: 'read-only' | 'may-write'
+  /** Whether every site ran the command and it exited 0. */
+  ok: boolean
+  /**
+   * The CLI's exit code: one site, its `exit`; several, 0 when every
+   * one is `ok`, else 1.
+   */
+  exit: number
+  /** Every site, in target order. */
+  sites: Array<JsSiteRun>
+  /**
+   * About the run as a whole: the selection's (`targets`), the probes'
+   * (`same_install`), the run log's problems (`run_log`).
+   */
+  warnings: Array<JsNote>
+  /** The run log, when one was written whole. */
+  log: string | null
+}
+
+/**
+ * `runWp()`'s options.
+ *
+ * # TypeScript
+ *
+ * ```typescript
+ * await manager.runWp({ sites: ['shop'] }, ['plugin', 'install', 'akismet'], {
+ *   allowWrites: true,
+ *   timeoutSecs: 300,
+ * });
+ * ```
+ */
+export interface JsRunWpOptions {
+  /**
+   * Run a `may-write` command (Node's confirmation). Without it such a
+   * command rejects with `ConfirmationRequired` before any site is
+   * reached. Default `false`.
+   */
+  allowWrites?: boolean
+  /**
+   * The command's timeout, 1–1500 s. Default: each site's
+   * `commandTimeoutSecs`, clamped to 1500 with a `timeout_clamped`
+   * warning (the call must end before the site lock may go stale).
+   */
+  timeoutSecs?: number
+  /**
+   * How long to wait for a busy site lock before the site fails with
+   * `site_locked`, 0–86400 s (0: one try). Default 60.
+   */
+  lockWaitSecs?: number
+}
+
+/**
+ * An SSH host that holds sites.
+ *
+ * # TypeScript
+ *
+ * ```typescript
+ * inventory.upsertServer({ id: 'eu-1', host: '203.0.113.10', ssh: { user: 'ubuntu' } });
+ * ```
+ */
+export interface JsServer {
+  /** Unique server id: lowercase letters, digits, `.`, `_`, `-` (≤ 64). */
+  id: string
+  /** Display name. */
+  name?: string
+  /** Host name, IP address, or an alias from the user's ssh_config. */
+  host: string
+  /**
+   * SSH settings for this server, over `defaults.ssh` (`binary` is not
+   * allowed here).
+   */
+  ssh?: JsSshSettings
+  /** Free-form notes. */
+  notes?: string
+}
+
+/**
+ * A WordPress install on a server, and how apvm works on it.
+ *
+ * # TypeScript
+ *
+ * ```typescript
+ * inventory.upsertSite({
+ *   id: 'shop',
+ *   server: 'eu-1',
+ *   path: '/var/www/shop/public',
+ *   url: 'https://shop.example.com',
+ *   ownership: JsOwnershipPolicy.Check,
+ * });
+ * ```
+ */
+export interface JsSite {
+  /** Unique site id: lowercase letters, digits, `.`, `_`, `-` (≤ 64). */
+  id: string
+  /** Display name. */
+  name?: string
+  /** Id of the server the site is on. */
+  server: string
+  /** The WordPress root on the server: absolute and canonical. */
+  path: string
+  /** The site URL, passed to WP-CLI as `--url` (needed on multisite). */
+  url?: string
+  /**
+   * The WP-CLI command (unset: `['wp']`): one program, or a PHP
+   * interpreter, its `-n`/`-q` options and the absolute WP-CLI script.
+   */
+  wpCli?: Array<string>
+  /** Who WP-CLI runs as: `auto` (unset), `login`, or a user name. */
+  runAs?: string
+  /**
+   * Who must own the plugin files: `auto` (unset), `user` or
+   * `user:group`.
+   */
+  owner?: string
+  /** How ownership is checked and repaired (unset: `mirror`). */
+  ownership?: JsOwnershipPolicy
+  /** Pins a plugins directory other than `<path>/wp-content/plugins`. */
+  pluginsDir?: string
+  /**
+   * Whether WP-CLI may run as root, or the files be owned by root
+   * (unset: `false`).
+   */
+  allowRoot?: boolean
+  /**
+   * Remote temporary directory for staging and the site lock (unset:
+   * `/tmp`).
+   */
+  remoteTmpDir?: string
+  /**
+   * Seconds a remote command may run, 1–86400 (unset: the operation's
+   * default).
+   */
+  commandTimeoutSecs?: number
+  /**
+   * The WordPress user WP-CLI acts as (`--user`): a login, email or ID
+   * as a string (`'7'`, not `7`), or `false` for none. Unset: apvm picks
+   * the lowest-ID eligible administrator on every run.
+   */
+  wpUser?: string | false
+  /** Free-form notes. */
+  notes?: string
+}
+
+/** Why a site could not be reached or read. */
+export interface JsSiteError {
+  /**
+   * The stable snake_case code (plan §4.5: `ssh_unreachable`,
+   * `sudo_password_required`, `not_wordpress`, …).
+   */
+  code: string
+  /** What happened, for people. */
+  message: string
+}
+
+/**
+ * Something that happened while `SiteManager` worked on sites.
+ *
+ * `type` says which fields are set:
+ *
+ * | `type` | fields |
+ * |---|---|
+ * | `run_started` | `sites` (ids, in report order) |
+ * | `site_started` | `site` |
+ * | `site_step` | `site`, `step` (`probing`, `reading plugins`, `checking variants`, …) |
+ * | `site_retrying` | `site`, `code`, `attempt` (2 for the first retry), `attempts`, `delayMs` |
+ * | `command` | `site`, `command` |
+ * | `site_warning` | `site`, `message` |
+ * | `site_finished` | `site`, `ok`, plus `code` and `message` when it failed |
+ * | `run_finished` | `done`, `failed` |
+ *
+ * Text from the sites (`message`, command output) is the sites' own:
+ * escape it before showing it in a terminal.
+ *
+ * # TypeScript
+ *
+ * ```typescript
+ * await manager.listPlugins({ allSites: true }, {}, (err, event) => {
+ *   if (err) return;
+ *   if (event.type === 'site_finished' && !event.ok) {
+ *     console.error(`${event.site}: ${event.code}`);
+ *   }
+ * });
+ * ```
+ */
+export interface JsSiteEvent {
+  /** The event type (see the table above). */
+  type: string
+  /** The site ids of the run (`run_started`). */
+  sites?: Array<string>
+  /** The site id. */
+  site?: string
+  /** What the site does now (`site_step`). */
+  step?: string
+  /**
+   * The stable snake_case code (plan §4.5) of the failure retried
+   * (`site_retrying`) or that failed the site (`site_finished`).
+   */
+  code?: string
+  /** The attempt about to start (`site_retrying`). */
+  attempt?: number
+  /** The attempts the site may make in all (`site_retrying`). */
+  attempts?: number
+  /** The wait before the retry, in milliseconds (`site_retrying`). */
+  delayMs?: number
+  /** The remote command that ran (`command`). */
+  command?: JsCommandEvent
+  /** The warning (`site_warning`), or the failure (`site_finished`). */
+  message?: string
+  /** Whether the site's work succeeded (`site_finished`). */
+  ok?: boolean
+  /** Sites whose work succeeded (`run_finished`). */
+  done?: number
+  /** Sites whose work failed (`run_finished`). */
+  failed?: number
+}
+
+/** One site's plugins. */
+export interface JsSiteListing {
+  /** The site id. */
+  site: string
+  /** Whether it was listed. */
+  ok: boolean
+  /** Attempts made (connection failures are tried again, at most 3). */
+  attempts: number
+  /**
+   * The plugins the filter kept, in WP-CLI's order; `null` when the
+   * site failed.
+   */
+  plugins: Array<JsListedPlugin> | null
+  /**
+   * Plugins WP-CLI listed without a name (a file name that is not
+   * valid UTF-8): they exist but are not shown; `null` when the site
+   * failed.
+   */
+  unnamed: number | null
+  /** What is worth telling about the site's plugins. */
+  warnings: Array<string>
+  /** Why it could not be listed; `null` when it was. */
+  error: JsSiteError | null
+}
+
+/**
+ * Options of `SiteManager.create()` and `apvm.sites()`.
+ *
+ * # TypeScript
+ *
+ * ```typescript
+ * const manager = SiteManager.create({ jobs: 8, logDir: '/var/log/apvm' });
+ * ```
+ */
+export interface JsSiteManagerOptions {
+  /**
+   * The inventory: a `SiteInventory` (its current records, copied), or
+   * the path of an inventory file. Default: `APVM_INVENTORY`, else
+   * `~/.apvm/inventory.json` (read once, now).
+   */
+  inventory?: SiteInventory | string
+  /**
+   * Where shared SSH connections' sockets go (a short absolute path,
+   * created `0700`). Default `~/.apvm/ssh-mux`, the CLI's.
+   */
+  controlDir?: string
+  /** Sites worked on at once, 1–32 (default 4; at most 4 per server). */
+  jobs?: number
+  /**
+   * A directory for run logs: each call writes one
+   * (`<time>-<operation>.log`, `0600`; `-2`, `-3`, … for a later
+   * same-second run of the same operation), and the newest 50 are kept.
+   * Default: no log.
+   */
+  logDir?: string
+}
+
+/** A planned site. */
+export interface JsSitePlan {
+  /** The site id. */
+  site: string
+  /**
+   * The WordPress user its changes act as (plan §6.16); `null` without
+   * one.
+   */
+  wpUser: JsWpUser | null
+  /** Its items, in plan order. */
+  items: Array<JsPlannedItem>
+  /** The site's plan warnings. */
+  warnings: Array<JsNote>
+}
+
+/** What a site's probe found (plan §6.2). */
+export interface JsSiteProbe {
+  /** The login user and tools. */
+  login: JsLogin
+  /** The plugins directory. */
+  pluginsDir: JsPluginsDir
+  /** Who WP-CLI runs as. */
+  identity: JsIdentity
+  /** WP-CLI. */
+  wpCli: JsWpCli
+  /** WordPress. */
+  wordpress: JsWordPress
+  /** What the identity can do. */
+  capabilities: JsCapabilities
+  /**
+   * The WordPress user plugin changes act as; `null` when the site's
+   * `wpUser` is `false`, or when no user is eligible (then `warnings`
+   * has `wp_user_missing`).
+   */
+  wpUser: JsWpUser | null
+  /** Findings that do not stop reads. */
+  warnings: Array<JsProbeWarning>
+  /** PHP notices printed around WordPress's facts (escaped excerpts). */
+  phpNotices: Array<string>
+}
+
+/** One site's probe. */
+export interface JsSiteProbeResult {
+  /** The site id. */
+  site: string
+  /** Whether the probe passed. */
+  ok: boolean
+  /** Attempts made (always 1: a probe is never retried). */
+  attempts: number
+  /** What it found; `null` when it failed. */
+  probe: JsSiteProbe | null
+  /** Why it failed; `null` when it passed. */
+  error: JsSiteError | null
+}
+
+/** A site's result. */
+export interface JsSiteResult {
+  /** The site id. */
+  site: string
+  /** The site and every item succeeded. */
+  ok: boolean
+  /**
+   * A file-changing step was sent to it: reload PHP-FPM if its OPcache
+   * does not check timestamps (`opcache.validate_timestamps=0`).
+   */
+  filesChanged: boolean
+  /**
+   * The WordPress user its changes acted as, from the apply-time probe
+   * (plan §6.16); `null` when it was not probed at apply or acts
+   * without one.
+   */
+  wpUser: JsWpUser | null
+  /** Why the site as a whole could not be worked on. */
+  error: JsSiteError | null
+  /** Its items, in plan order. */
+  items: Array<JsItemResult>
+  /** The site's plan warnings, then its run's (the site lock). */
+  warnings: Array<JsNote>
+}
+
+/** One site's `runWp()`. */
+export interface JsSiteRun {
+  /** The site id. */
+  site: string
+  /**
+   * WP-CLI's exit status (its 255 arrives as 254), or 255 when apvm
+   * could not run the command or did not see it end.
+   */
+  exit: number
+  /** Whether the command ran and exited 0. */
+  ok: boolean
+  /** What it printed on stdout; `null` when it did not run. */
+  stdout: string | null
+  /**
+   * What it printed on stderr (a login shell's noise included); `null`
+   * when it did not run.
+   */
+  stderr: string | null
+  /**
+   * Whether stdout (8 MiB) or stderr (1 MiB) was cut at the
+   * transport's limit.
+   */
+  truncated: boolean
+  /**
+   * How long the call took, in whole milliseconds; `null` when it did
+   * not run.
+   */
+  elapsedMs: number | null
+  /**
+   * The WordPress user apvm passed (`--user=<id>`); `null` when the
+   * arguments chose one, the site opts out (`wpUser: false`), none was
+   * resolved (`wp_user_missing` warning) or it did not run.
+   */
+  wpUser: JsWpUser | null
+  /**
+   * Why apvm could not run it or did not see it end (`site_locked`,
+   * `timeout`, `ssh_unreachable`, …); `null` when it ran.
+   */
+  error: JsSiteError | null
+  /** The site's warnings, in order. */
+  warnings: Array<JsNote>
+}
+
+/** One site of a status query. */
+export interface JsSiteStatus {
+  /** The site id. */
+  site: string
+  /** Whether it was read. */
+  ok: boolean
+  /** Attempts made (connection failures are tried again, at most 3). */
+  attempts: number
+  /** What is worth telling about its plugins. */
+  warnings: Array<string>
+  /** Why it could not be read; `null` when it was. */
+  error: JsSiteError | null
+}
+
+/**
+ * SSH connection settings, in `defaults.ssh` or a server's `ssh`. A
+ * server's value wins over the default field by field; anything neither
+ * sets is left to the user's ssh_config.
+ */
+export interface JsSshSettings {
+  /** Login user. */
+  user?: string
+  /** TCP port, 1–65535. */
+  port?: number
+  /** Private key file on this machine (`~/` is expanded when used). */
+  identityFile?: string
+  /** Seconds allowed to establish a connection, 1–3600. */
+  connectTimeoutSecs?: number
+  /**
+   * known_hosts file to use instead of the user's (never `none` or
+   * `/dev/null`).
+   */
+  knownHostsFile?: string
+  /** ssh_config file to use instead of the user's. */
+  sshConfigFile?: string
+  /**
+   * Jump hosts as `ssh -J` takes them: at most 8 comma-separated
+   * `[user@]host[:port]` hops.
+   */
+  proxyJump?: string
+  /** Whether to reuse one connection per server (Unix only). */
+  multiplex?: boolean
+  /** The ssh program to run. Only allowed in `defaults.ssh`. */
+  binary?: string
+}
+
+/**
+ * What `status()` asserts; omitted: nothing (a plain query, whose rows
+ * are only told).
+ */
+export interface JsStatusOptions {
+  /** This state. */
+  expect?: JsExpectedState
+  /** This exact version (the `Version` header). */
+  version?: string
+  /**
+   * This variant (`pro-en`); an unknown one (`pro-?`) cannot be
+   * checked: the row is `undetermined`.
+   */
+  variant?: string
+  /**
+   * Also check each installed regular plugin's files: owner, group and
+   * group bits (as `apvm wp status --ownership`, plan §6.8; report only,
+   * nothing is repaired). A mismatch is `not_met`; a check that cannot
+   * run (the site's ownership policy is `off`, a must-use plugin, a
+   * failed listing) is `undetermined`. Default `false`.
+   */
+  ownership?: boolean
+}
+
+/** `SiteManager.status()`'s result (plan §6.15). */
+export interface JsStatusReport {
+  /**
+   * `met` (every row met, or told), `not_met` (an expectation is
+   * definitively not met), else `undetermined` (something could not be
+   * checked: never reported as absent). The CLI's exit 0 / 1 / 3.
+   */
+  verdict: 'met' | 'not_met' | 'undetermined'
+  /** Whether the verdict is `met`. */
+  ok: boolean
+  /**
+   * One per site × requested plugin, absent ones included, in
+   * inventory order.
+   */
+  rows: Array<JsStatusRow>
+  /** Every site, in inventory order. */
+  sites: Array<JsSiteStatus>
+  /** What to know about the selection of sites and the run log. */
+  warnings: Array<string>
+  /** The run log, when one was written. */
+  log: string | null
+}
+
+/** One requested plugin on one site, checked. */
+export interface JsStatusRow {
+  /** The site id. */
+  site: string
+  /**
+   * The slug; `null` for a `project`/`all` selection on a site that
+   * failed, or a plugin `all` cannot select.
+   */
+  plugin: string | null
+  /** `absent`, WP-CLI's status, or `null` when it cannot be told. */
+  status: string | null
+  /** The `Version` header, if any. */
+  version: string | null
+  /** The variant (`pro-en`, `pro-?`), for plugins with variants. */
+  variant: string | null
+  /** Whether `variant` names the variant; `null` without one. */
+  variantKnown: boolean | null
+  /**
+   * The main file, when installed (or `all` cannot select it and WP-CLI
+   * printed it).
+   */
+  file: string | null
+  /**
+   * The row's check; `null` for a row told by a plain query (nothing
+   * asserted).
+   */
+  check: 'met' | 'not_met' | 'undetermined' | null
+  /** `expectation_not_met`, `undetermined`, or the site's failure code. */
+  code: string | null
+  /** Why it is not met or undetermined. */
+  message: string | null
+  /**
+   * Its ownership check (`ownership: true`, an installed regular
+   * plugin's that ran); `null` otherwise (why it did not run is in
+   * `message`).
+   */
+  ownership: JsOwnership | null
+}
+
+/** A verified step. */
+export interface JsStepDone {
+  /** Its index in the site's plan. */
+  step: number
+  /**
+   * Its action (as [`JsPlannedStep::action`]); `null` when the plan
+   * does not describe it.
+   */
+  action: string | null
+  /** The plugin it acted on; `null` as `action`. */
+  plugin: string | null
+  /** What ran. */
+  command: string
+}
+
+/** Where an item stopped. */
+export interface JsStepFailure {
+  /** The step's index in the site's plan. */
+  step: number
+  /** Its action; `null` when the plan does not describe it. */
+  action: string | null
+  /** The plugin it acted on; `null` as `action`. */
+  plugin: string | null
+  /** What ran. */
+  command: string
+  /** Its exit status, when it ran to its end. */
+  exitCode: number | null
+  /** The best explaining stderr line. */
+  stderr: string | null
+  /** What re-reading the site showed, in words. */
+  observed: string | null
+}
+
+/** Another site of a multisite network. */
+export interface JsSubsite {
+  /** Its blog ID. */
+  id: number
+  /** Its URL (raw). */
+  url: string
+}
+
+/**
+ * The sites a call works on: every site named, every site of each group
+ * and server named, or every site. At least one must be given; an id the
+ * inventory does not have rejects with `InvalidArg`. A site named twice
+ * (or also through a group) is worked on once.
+ *
+ * # TypeScript
+ *
+ * ```typescript
+ * await manager.probe({ sites: ['shop'], groups: ['qa'] });
+ * await manager.listPlugins({ allSites: true });
+ * ```
+ */
+export interface JsTargets {
+  /** Site ids. */
+  sites?: Array<string>
+  /** Group ids: every site of each group. */
+  groups?: Array<string>
+  /** Server ids: every site on each server. */
+  servers?: Array<string>
+  /** Every site of the inventory. */
+  allSites?: boolean
 }
 
 /**
@@ -1468,6 +3446,74 @@ export interface JsVersionOverride {
   sites: Array<string>
 }
 
+/** What WordPress reports (observations, never trusted for the identity). */
+export interface JsWordPress {
+  /** WordPress's version. */
+  version: string
+  /** PHP's version. */
+  phpVersion: string
+  /** Whether it is a multisite network. */
+  multisite: boolean
+  /** The `siteurl` option. */
+  siteurl: string
+  /** The `home` option. */
+  home: string
+  /** Whether `DISALLOW_FILE_MODS` is set. */
+  disallowFileMods: boolean
+}
+
+/** What a WP-CLI command may do (plan §6.12), as `apvm wp run` sees it. */
+export interface JsWpClassification {
+  /**
+   * `read-only` (runs as is), `may-write` (needs `allowWrites`) or
+   * `refused` (never runs).
+   */
+  classification: 'read-only' | 'may-write' | 'refused'
+  /** Whether `runWp()` needs `allowWrites: true` for it. */
+  needsConfirmation: boolean
+  /** Why it is refused; `null` unless `classification` is `refused`. */
+  refusal: JsWpRefusal | null
+}
+
+/** WP-CLI on the site. */
+export interface JsWpCli {
+  /** Its version (`cli version`). */
+  version: string
+  /** Where the login user finds the program, when it does. */
+  path: string | null
+}
+
+/** Why `classifyWp()` refuses a command. */
+export interface JsWpRefusal {
+  /** Why, for people (`argument 0 '--exec=…' …`). */
+  message: string
+  /** The refused argument's index, when one argument is refused. */
+  index: number | null
+}
+
+/** The WordPress user plugin changes act as (plan §6.16). */
+export interface JsWpUser {
+  /** Its ID (what apvm passes as `--user=<id>`). */
+  id: number
+  /** Its login, when WordPress gave a usable one. */
+  login: string | null
+  /** `picked` (the site sets no `wpUser`) or `configured`. */
+  source: 'picked' | 'configured'
+}
+
+/**
+ * Options for `SiteInventory.save()`. An unknown key or a wrong type
+ * throws `InvalidArg`.
+ */
+export interface SaveOptions {
+  /**
+   * Overwrite the file whatever it holds now, even when another process
+   * changed it since it was loaded (e.g. to restore a backup). Default
+   * `false`: such a save is refused with `InventoryChanged`.
+   */
+  force?: boolean
+}
+
 /**
  * Options for `ApvmCache.verify()`. An unknown key or a wrong type rejects
  * with `code: 'InvalidArg'`.
@@ -1541,7 +3587,8 @@ export interface WarmOptions {
   /**
    * Version to warm.
    *
-   * - **BackWPup**: Required (e.g., `"5.1.0"`)
+   * - **BackWPup**: Optional — defaults to `9.99.99` (a development
+   *   version) when omitted
    * - **WP Rocket / Imagify**: Optional, auto-detected from source if omitted
    *
    * Warming always pins this version exactly (there is no lenient fallback):
