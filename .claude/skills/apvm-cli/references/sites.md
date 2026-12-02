@@ -60,8 +60,8 @@ the site sets `--allow-root`:
 A group `G` that is gid 0 is never passed as `-g` without `--allow-root`:
 the identity keeps its own primary group (`sudo -n -u U`, or the login
 user alone), new files checked after. A root login then skips `runuser`
-(it needs `-g`) for that sudo, and without sudo is refused
-(`owner_is_root`).
+(it needs `-g`) for that sudo; without sudo it is refused
+(`owner_is_root` when runuser is installed, else `sudo_missing`).
 
 `--run-as login` (the SSH user, no sudo) or `--run-as <USER>`, and `--owner
 <USER>[:<GROUP>]`, override it. Unless a site's identity is root
@@ -1685,10 +1685,11 @@ directory; the newest 50 are kept. Each holds the targets, every site's
 steps, the remote commands with their exit status and output (at most
 4 KiB each, escaped; `wp run` keeps WP-CLI's arguments and output
 verbatim, so a secret in them lands there too), warnings and results.
-Each pass over the sites (probe and plan, then apply) opens with `pass: N
-site(s): <ids>` and closes with `pass: N done, N failed` (that pass's
-sites, not the run's result). Every report names its log (`Log: <path>`, `"log"` in `--json`); a run that
-fails before its report ends the log with `failed: <code>: <message>` and
+Each pass over the sites (one per phase: a change probes and plans, then
+applies) opens with `pass: N site(s): <ids>` and closes with `pass: N
+done, N failed` (that pass's sites, not the run's result). Every report
+names its log (`Log: <path>`, `"log"` in `--json`); a run that fails
+before its report ends the log with `failed: <code>: <message>` and
 prints `Log: <path>` on stderr. A log that cannot be written is a `warn`
 line; the run goes on. `HOME` decides where `~/.apvm` is.
 

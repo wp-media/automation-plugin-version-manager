@@ -68,7 +68,7 @@ apvm-core/src/
 │   ├── local_build.rs  Builds from a developer's local repository (`--repo`)
 │   └── trust.rs        Trust gate for code not from the project's registry repository
 ├── git/            Git operations
-│   ├── mod.rs          Re-exports
+│   ├── mod.rs          Re-exports, `is_full_sha`
 │   ├── auth.rs         Token auth for HTTPS git through the command's environment only
 │   ├── command.rs      `git` isolated from the caller's repository (location variables such as GIT_DIR removed)
 │   ├── local.rs        LocalRepo: a developer's clone, opened read-only for local builds
@@ -100,8 +100,9 @@ apvm-core/src/
 
 Unit tests sit inline (`#[cfg(test)] mod tests`) or, when large, in a `tests.rs` beside the module
 (`deploy/tests.rs`, `deploy/private_dir/tests.rs`, `git/local/clone/tests.rs`,
-`git/local/overlay/tests.rs`). End-to-end tests against local git repositories live in `tests/`
-(`build_e2e`, `cache_e2e`, `imagify_build_e2e`, `local_build_e2e`).
+`git/local/overlay/tests.rs`). End-to-end tests live in `tests/`: `build_e2e`, `cache_e2e` and
+`local_build_e2e` against local git repositories; `imagify_build_e2e` clones the real repository
+over the network and is `#[ignore]` (run explicitly).
 
 ## Main Entry Point: `Apvm`
 
