@@ -25,6 +25,21 @@ pub enum Error {
     #[error("Repository not found: {0}")]
     RepositoryNotFound(PathBuf),
 
+    /// A local repository (`--repo`) that cannot be built from: not a
+    /// directory, not a git work tree, a bare repository, a non-UTF-8 root,
+    /// …; `reason` reads after the path (`'/x' is not a directory`). The
+    /// path is shown with control characters escaped.
+    #[error(
+        "Local repository '{}' {reason}",
+        apvm_sites::printable(&path.to_string_lossy())
+    )]
+    LocalRepo {
+        /// The path as given, made absolute when possible.
+        path: PathBuf,
+        /// Why it is unusable, worded to follow the path.
+        reason: String,
+    },
+
     /// Configuration error.
     #[error("Configuration error: {0}")]
     Config(String),
