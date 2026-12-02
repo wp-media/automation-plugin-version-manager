@@ -129,7 +129,7 @@ BuildOutput { local: Some(LocalOrigin { repo_dir, uncommitted }), … }   (no ca
 | bare `X` | tag `refs/tags/X` → `Tag`; else `refs/heads/X` → `Branch`; else `X^{commit}` (covers `HEAD`, `HEAD~2`, `origin/x`, SHAs) → `Commit(full)` |
 | `pr:`, `release:`, tag/release keywords, empty, leading `-`, contains NUL | error with hint: "`--repo` builds a local ref; for a PR use `pr:N` without `--repo` (forks work), or `gh pr checkout N` then `--repo`" |
 
-All lookups: `git rev-parse --verify --quiet <fully-qualified-ref>^{commit}`.
+Lookups (read-only, `GIT_OPTIONAL_LOCKS=0`; `GIT_NO_LAZY_FETCH=1` except in `expand_commit`, which reads local objects only): `branch:`/`tag:` check the exact ref with `git show-ref --verify --quiet refs/<ns>/X` first (`rev-parse` alone DWIMs: a branch named `refs/tags/X` would answer `tag:X`), then peel with `git rev-parse --verify --quiet --end-of-options <ref>^{commit}`; `commit:` (7–64 hex) is object-only (`expand_commit`: `rev-parse --disambiguate` + `cat-file -t`); a bare full 40/64-hex SHA is the object (skips tag/branch). Bare names: tag > branch > commit (remote: commit > tag > branch for hex).
 
 **Uncommitted overlay** (`Overlay`):
 - `patch` = `git diff-index -p --binary --no-ext-diff --no-textconv --no-color HEAD` (plumbing: no index refresh, ignores `diff.noprefix`/`srcPrefix`; staged + unstaged, incl. deletes, mode changes, binaries). Stat-only changes give an empty hunk and are ignored. Applied with `git apply --whitespace=nowarn` in the clone; failure → error (no partial build).
@@ -174,9 +174,9 @@ Effort: XS < 1 h · S ≈ half day · M ≈ 1 day · L ≈ 2–3 days. Every pha
 ### Track A — fork / deleted-branch PRs
 
 #### P1.1 — Fetch a PR head ref · S · easy · Depends: — · Parallel: P2.1–P2.3 · ✅
-- **Result:** `Repository::fetch_pull_head` + `pull_head_ref`, `BuildWorkspace::fetch_pull_request`; `with_token_remote` now backs `fetch_with_token` and `pull_with_token` (token redacted from all their errors).
+- **Result:** `Repository::fetch_pull_head` + `pull_head_ref`, `BuildWorkspace::fetch_pull_request`; token redacted from all token-path errors. (The `with_token_remote` URL swap this phase added was later replaced: see §6 "Token leak".)
 - **Goal:** `Repository::fetch_pull_head(&self, number: u64, token: Option<&str>) -> Result<()>` fetching `+refs/pull/<N>/head:refs/apvm/pull/<N>`; `BuildWorkspace::fetch_pull_request(n)` passes the workspace token (HTTPS only, same rule as `fetch`).
-- **How:** generalize the existing token swap in `fetch_with_token` into a private helper `with_token_remote(token, || git fetch origin <refspec>)` so the URL is **always** restored (also on error) and stderr is **always** redacted (`replace(token, "[REDACTED]")`, as `clone_with_token` does; `fetch_with_token` doesn't today — fix it through the helper). Do not duplicate the swap.
+- **How (as built, superseded):** one token-swap helper with restore-on-error and redacted stderr. Now the token goes through the git command's environment only (`git::auth`; §6 "Token leak").
 - **Edge cases:** PR number `0` → error; missing ref → `Error::Git("PR #N head not found on origin")`; token never appears in errors/logs (existing tests cover `fetch_with_token`; add the same for the new path).
 - **Tests (`git/testutil.rs` + `repository.rs`):** bare `file://` remote with `git update-ref refs/pull/7/head <sha>` of a commit on no branch; fetch succeeds and `refs/apvm/pull/7` = sha; origin has a branch named `pull` → still succeeds (regression for the namespace choice); missing PR → error; re-fetch after the ref moved updates it (`+`); token path tested with the hermetic `insteadOf` pattern already used in `repository.rs` tests (a `file://` remote never takes the token path): token absent from error text and from the remote URL afterwards.
 - **Done:** tests green; no behavior change elsewhere.
@@ -230,7 +230,8 @@ Effort: XS < 1 h · S ≈ half day · M ≈ 1 day · L ≈ 2–3 days. Every pha
 - **Also:** add `Error::LocalRepo` here, plus its `Status::InvalidArg` arm in `crates/napi/src/error.rs` `core_error_status` and a test there (the match is exhaustive: without it the workspace doesn't compile).
 - **Done:** module compiled, `pub use` from `git/mod.rs`.
 
-#### P2.2 — `LocalRepo::resolve` · S · easy · Depends: P2.1 (same file; can be developed in parallel against a stub) · Parallel: P2.3
+#### P2.2 — `LocalRepo::resolve` · S · easy · Depends: P2.1 (same file; can be developed in parallel against a stub) · Parallel: P2.3 · ✅
+- **Result:** `git/local/resolve.rs`: `LocalRepo::resolve` → `LocalRef` (pure `classify_local_input` + `lookup`: exact-ref `show-ref` gate, then `rev-parse --verify --quiet --end-of-options` peel; `commit:` via object-only `expand_commit`); refused input → `Error::Git` with the hint, missing ref → `Error::RefNotFound` naming the repo; user input escaped in messages.
 - **Goal:** the table in §4 → `LocalRef { source: RefSource, sha: String }`.
 - **How:** reuse the prefix parsing ideas from `RefResolver` but not its code paths (they hit GitHub). Keep a pure `classify_local_input(input) -> Result<LocalInput>` (prefix/keyword/validation, unit-testable without git) + an async `lookup(LocalInput)`.
 - **Tests:** each table row; ambiguous name that is both tag and branch → `Tag` (documented); `HEAD` on detached HEAD; `origin/x`; short SHA expands; unknown ref → error naming the repo; `pr:1`, `release:x`, `tag:latest-stable`, `-x`, `""` → errors with the hint.
@@ -281,7 +282,7 @@ Effort: XS < 1 h · S ≈ half day · M ≈ 1 day · L ≈ 2–3 days. Every pha
 | Fork PR runs untrusted npm/composer scripts as the user (files, SSH keys, tokens) | Trust gate (P1.3–P1.5): y/N per commit, fail closed when unsure (unknown repo, non-TTY, stale approval); credential variables stripped from the build env; fork builds never cached. Not a sandbox: an approved fork can still read your files — the prompt says so. |
 | P1.6 changes how **every** PR is checked out | Pinned SHA + `verify_head`; hermetic regression tests (incl. V3); manual builds of a fork PR, a deleted-branch PR and a normal PR before release. |
 | `refs/pull/N/head` not served (non-GitHub remote, mirrors) | All registry repos are GitHub; missing ref → explicit error naming the ref. |
-| Token leak in the new fetch | One shared token-swap helper with restore-on-error; tests assert the token is absent from errors and the remote URL afterwards. |
+| Token leak in the new fetch | One shared token-swap helper with restore-on-error; tests assert the token is absent from errors and the remote URL afterwards. **Superseded** (fix/git-token-header): the swap could leave the token in `.git/config` (cancel/kill), exposed it in argv and handed it to credential helpers; the token now goes only in each git command's environment as an `extraheader` scoped to the configured host, with `followRedirects=false`, for private projects only, and git ≥ 2.31 checked (`git::auth`); no URL swap. |
 | apvm modifies the user's repo | Plumbing only (`diff-index`, not `diff`: V7), `GIT_OPTIONAL_LOCKS=0`, build in a temp clone; tests assert index bytes/mtime and status unchanged, incl. after `touch`. |
 | Shell injection / broken builds via the user's dir name | Clone dir named after the registry repo (`with_repo_name`, V11); test with `my repo;x`. |
 | Untracked secrets (`.env`, `auth.json` not in `.gitignore`) packaged into the zip with `--uncommitted` | Opt-in flag; warning lists counts; docs state that untracked, non-ignored files are included; untracked symlinks skipped (V12). Builders' zip exclusion lists still apply. |
