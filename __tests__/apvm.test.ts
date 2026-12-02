@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { Apvm, type JsBuildEvent } from '../index.js';
 import { execFileSync } from 'node:child_process';
 import { existsSync, realpathSync } from 'node:fs';
@@ -566,6 +566,15 @@ describe('build() from a local repository', () => {
     return execFileSync('git', ['-C', dir, ...isolated, ...args], { encoding: 'utf8' }).trim();
   }
 
+  /** Whether `dir` is inside a git work tree (git exits non-zero outside one). */
+  function insideWorkTree(dir: string): boolean {
+    try {
+      return git(dir, 'rev-parse', '--is-inside-work-tree') === 'true';
+    } catch {
+      return false;
+    }
+  }
+
   /** A temp git repository with one commit and no `origin`; its path and HEAD. */
   async function repoWithoutOrigin(): Promise<{ dir: string; sha: string }> {
     const dir = await mkdtemp(join(tmpdir(), 'apvm-local-repo-'));
@@ -611,9 +620,14 @@ describe('build() from a local repository', () => {
     }
   });
 
-  it('rejects a directory outside any git repository with InvalidArg', async () => {
+  it('rejects a directory outside any git repository with InvalidArg', async (context) => {
     const dir = await mkdtemp(join(tmpdir(), 'apvm-not-a-repo-'));
     try {
+      // A temp dir inside some repository (e.g. a dotfiles repo at `/`)
+      // would resolve to that repository: nothing to test then.
+      if (insideWorkTree(dir)) {
+        context.skip(`${tmpdir()} is inside a git work tree, so no directory there is outside one`);
+      }
       const apvm = await Apvm.create({ cacheEnabled: false });
       const err = await rejection(
         apvm.build({ project: 'wp-rocket', gitRef: 'HEAD', outputDir: join(dir, 'out'), repoPath: dir }),
@@ -649,10 +663,17 @@ describe('build() from a local repository', () => {
         expect(err.commit).toBe(sha);
         expect(err.message).toMatch(/^Local repository '.+' has no 'origin' remote, and was not approved/);
         expect(err.message.endsWith(`Commit: ${sha}${HINT}`)).toBe(true);
-        // Only the resolved reference was reported: nothing cloned, built or delivered.
-        await new Promise((done) => setTimeout(done, 50));
-        expect(events.map((event) => event.type)).toStrictEqual(['reference_resolved']);
+        // Nothing delivered (deterministic: the core has returned).
         expect(existsSync(outputDir)).toBe(false);
+        // Events reach JS through a threadsafe function, whose delivery is not
+        // ordered with the rejection: wait for the one the core reports before
+        // the trust check (deterministic), then assert it is the only one.
+        // "No other event" can't be proven deterministically: every event was
+        // queued before the rejection, in order, and one more event-loop turn
+        // gives any that would follow it the chance to arrive.
+        await vi.waitFor(() => expect(events.length).toBeGreaterThan(0), { timeout: 5_000 });
+        await new Promise((done) => setImmediate(done));
+        expect(events.map((event) => event.type)).toStrictEqual(['reference_resolved']);
       } finally {
         await removeBestEffort(dir, 'apvm local repo test');
       }
@@ -684,7 +705,8 @@ describe('build() from a local repository', () => {
     ['trustFork: true', () => ({ trustFork: true })],
   ])('an approval (%s) passes the trust check', async (_label, approval) => {
     // Approved, it is cloned and checked out, then refused as not a WP Rocket
-    // checkout (no build script runs).
+    // checkout. No build script runs only because this empty repository fails
+    // that identity check; a real wp-rocket checkout would go on to build.
     const { dir, sha } = await repoWithoutOrigin();
     try {
       const apvm = await Apvm.create({ cacheEnabled: false });
