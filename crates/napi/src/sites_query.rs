@@ -4,7 +4,7 @@
 //! Read as the inventory records are ([`crate::sites_input`]): plain
 //! objects only, unknown or non-enumerable keys refused, wrong types
 //! refused, `undefined`/`null` meaning "unset", every message naming the
-//! call and the field (`status(): \`plugins.slugs[1]\` …`). A refusal
+//! call and the field (`` status(): `plugins.slugs[1]` … ``). A refusal
 //! rejects the call's promise with `InvalidArg`; nothing is reached. The
 //! values' own rules (slugs, projects, variants, versions) are the
 //! library's.

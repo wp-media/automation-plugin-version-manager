@@ -6,7 +6,7 @@
 //! (read strictly, as [`crate::sites_input`] reads lists). A lone UTF-16
 //! surrogate is refused instead of becoming U+FFFD, which would change
 //! the command. Which arguments and commands are refused, and which are
-//! read-only, is the library's [`classify`]: Node and the CLI's
+//! read-only, is the library's [`classify()`]: Node and the CLI's
 //! `apvm wp run` cannot drift apart.
 
 use std::time::Duration;
@@ -117,7 +117,7 @@ impl From<&WpClassification> for JsWpClassification {
     }
 }
 
-/// Classify WP-CLI arguments ([`classify`]).
+/// Classify WP-CLI arguments ([`classify()`]).
 ///
 /// # Arguments
 ///

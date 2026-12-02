@@ -721,7 +721,8 @@ identity (see the probe under `apvm site`). Full reference:
   cache touched. Failed build: `build_failed`, nothing changed (missing
   branch/tag/commit, unknown release, unreadable config:
   `invalid_input`). A `--ver` the build would refuse (other than letters,
-  digits, `.`, `_`, `+`, `-`; max 64) is `invalid_input` before any site. A bare `N`/`#N` shows as `PR #N or branch N`. Ctrl-C
+  digits, `.`, `_`, `+`, `-`; max 64) is `invalid_input` before any
+  site. A bare `N`/`#N` shows as `PR #N or branch N`. Ctrl-C
   ends apvm at once; a temp dir it leaves is swept by a later build after
   a day. Binding that adds a reason asks again
   (`confirmation_required` without a terminal, unless `-y`). A run that
