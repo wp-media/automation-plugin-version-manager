@@ -1,0 +1,36 @@
+name: QA pins
+
+# Early warning for the QA mirror's pinned downloads (plugins.lock zips, WordPress core,
+# WP-CLI): daily, each is downloaded and compared with its pin, so an upstream re-pack
+# shows up here before it fails the `E2E QA mirror` job. A mismatch fails this run and
+# opens or updates one issue; a clean run closes it. Never re-pins, and does not stop a
+# develop push from failing on a fresh mismatch. Details: tests/e2e/sites/qa/README.md.
+
+on:
+  schedule:
+    - cron: "23 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  check-pins:
+    name: Check QA mirror pins
+    runs-on: ubuntu-24.04
+    # A run takes ~10 s; this bounds a hung download (curl: 5 retries, 600 s per try).
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check pins and sync the issue
+        run: bash tests/e2e/sites/qa/pin-watch.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
