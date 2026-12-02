@@ -13,6 +13,9 @@ use crate::{Error, Result};
 /// (e.g. the index refresh `git status` would write).
 const NO_OPTIONAL_LOCKS: (&str, &str) = ("GIT_OPTIONAL_LOCKS", "0");
 
+/// Untranslated git messages, so [`failure_reason`] can match them.
+const C_LOCALE: (&str, &str) = ("LC_ALL", "C");
+
 /// A local git work tree, validated by [`LocalRepo::open`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalRepo {
@@ -96,7 +99,8 @@ async fn ensure_directory(path: &Path) -> Result<()> {
     }
 }
 
-/// Runs read-only `git -C <dir> <args>` with optional locks disabled.
+/// Runs read-only `git -C <dir> <args>` with optional locks disabled and
+/// messages in the C locale.
 ///
 /// # Returns
 /// The process output, whatever its exit status.
@@ -107,6 +111,7 @@ async fn git_in(dir: &Path, args: &[&str]) -> Result<std::process::Output> {
     crate::process::output(
         super::tokio_command()
             .env(NO_OPTIONAL_LOCKS.0, NO_OPTIONAL_LOCKS.1)
+            .env(C_LOCALE.0, C_LOCALE.1)
             .arg("-C")
             .arg(dir)
             .args(args),
@@ -119,8 +124,8 @@ async fn git_in(dir: &Path, args: &[&str]) -> Result<std::process::Output> {
 /// (unlike `--show-toplevel`, it exits 0 in a bare repository).
 ///
 /// # Errors
-/// [`Error::LocalRepo`] when git exits non-zero (not a repository; git's
-/// first stderr line is kept, e.g. a `safe.directory` refusal), or
+/// [`Error::LocalRepo`] when git exits non-zero (reason from
+/// [`failure_reason`]), or
 /// [`Error::Git`] for output it does not recognize.
 async fn location(dir: &Path) -> Result<Location> {
     let out = git_in(
@@ -129,7 +134,7 @@ async fn location(dir: &Path) -> Result<Location> {
     )
     .await?;
     if !out.status.success() {
-        let reason = not_a_repo_reason(&String::from_utf8_lossy(&out.stderr));
+        let reason = failure_reason(&String::from_utf8_lossy(&out.stderr));
         return Err(local_error(dir, reason));
     }
     parse_location(&String::from_utf8_lossy(&out.stdout)).ok_or_else(|| {
@@ -140,16 +145,32 @@ async fn location(dir: &Path) -> Result<Location> {
     })
 }
 
-/// The reason for a failed `rev-parse`: git's first stderr line (e.g. a
-/// `safe.directory` refusal) in parentheses, control characters escaped.
-fn not_a_repo_reason(stderr: &str) -> String {
-    let detail = stderr.lines().next().unwrap_or("").trim();
-    if detail.is_empty() {
+/// The reason for a failed `rev-parse`, from git's (C-locale) stderr:
+/// "not in a git repository" only when git says so; for a repository owned
+/// by another user, git's `safe.directory` command; otherwise git's first
+/// line. git's text has control characters escaped.
+fn failure_reason(stderr: &str) -> String {
+    let mut lines = stderr.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines.next().unwrap_or("");
+    if first.contains("not a git repository") {
         return "is not in a git repository".into();
     }
+    if first.contains("detected dubious ownership") {
+        let reason = "is owned by another user, so git refuses it";
+        return match lines.find(|l| l.contains("safe.directory")) {
+            Some(fix) => format!(
+                "{reason}; if you trust it, run: {}",
+                apvm_sites::printable(fix)
+            ),
+            None => format!("{reason} (see git's safe.directory)"),
+        };
+    }
+    if first.is_empty() {
+        return "could not be opened by git".into();
+    }
     format!(
-        "is not in a git repository ({})",
-        apvm_sites::printable(detail)
+        "could not be opened by git ({})",
+        apvm_sites::printable(first)
     )
 }
 
@@ -172,7 +193,8 @@ fn parse_location(stdout: &str) -> Option<Location> {
 /// The work-tree root containing `dir`, from `rev-parse --show-toplevel`.
 ///
 /// # Errors
-/// [`Error::LocalRepo`] when the root is not valid UTF-8; [`Error::Git`]
+/// [`Error::LocalRepo`] when the root is not valid UTF-8 or not absolute
+/// (e.g. a Cygwin `/cygdrive/c/…` path on Windows); [`Error::Git`]
 /// when git fails or prints nothing.
 async fn top_level(dir: &Path) -> Result<PathBuf> {
     let out = git_in(dir, &["rev-parse", "--show-toplevel"]).await?;
@@ -185,6 +207,13 @@ async fn top_level(dir: &Path) -> Result<PathBuf> {
     parse_top_level(out.stdout).map_err(|e| match e {
         TopLevelError::NotUtf8 => local_error(dir, "has a work-tree root that is not valid UTF-8"),
         TopLevelError::Empty => Error::Git("git rev-parse --show-toplevel printed nothing".into()),
+        TopLevelError::NotAbsolute(root) => local_error(
+            dir,
+            format!(
+                "has a work-tree root git reports as a relative path ('{}')",
+                apvm_sites::printable(&root)
+            ),
+        ),
     })
 }
 
@@ -195,10 +224,12 @@ enum TopLevelError {
     NotUtf8,
     /// git printed no path.
     Empty,
+    /// The path is not absolute on this platform (the clone source must be).
+    NotAbsolute(String),
 }
 
-/// Parses `--show-toplevel` output: one path and a newline. Only the line
-/// ending is removed, so a root ending in spaces stays intact.
+/// Parses `--show-toplevel` output: one absolute path and a newline. Only
+/// the line ending is removed, so a root ending in spaces stays intact.
 fn parse_top_level(stdout: Vec<u8>) -> std::result::Result<PathBuf, TopLevelError> {
     let text = String::from_utf8(stdout).map_err(|_| TopLevelError::NotUtf8)?;
     let path = text.strip_suffix('\n').unwrap_or(&text);
@@ -206,7 +237,11 @@ fn parse_top_level(stdout: Vec<u8>) -> std::result::Result<PathBuf, TopLevelErro
     if path.is_empty() {
         return Err(TopLevelError::Empty);
     }
-    Ok(PathBuf::from(path))
+    let root = PathBuf::from(path);
+    if !root.is_absolute() {
+        return Err(TopLevelError::NotAbsolute(path.to_owned()));
+    }
+    Ok(root)
 }
 
 #[cfg(test)]
@@ -309,11 +344,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_a_directory_outside_any_repository() {
         let dir = TempDir::new().expect("temp dir");
-        let reason = open_reason(dir.path()).await;
-        assert!(
-            reason.starts_with("is not in a git repository ("),
-            "{reason}"
-        );
+        assert_eq!(open_reason(dir.path()).await, "is not in a git repository");
     }
 
     #[tokio::test]
@@ -440,33 +471,103 @@ mod tests {
     }
 
     #[test]
-    fn not_a_repo_reason_keeps_the_first_stderr_line() {
+    fn failure_reason_says_not_a_repository_only_when_git_does() {
         assert_eq!(
-            not_a_repo_reason("fatal: not a git repository\nStopping at x\n"),
-            "is not in a git repository (fatal: not a git repository)"
-        );
-        assert_eq!(not_a_repo_reason(""), "is not in a git repository");
-        assert_eq!(
-            not_a_repo_reason("a\u{1b}b"),
-            "is not in a git repository (a\\u{1b}b)"
+            failure_reason(
+                "fatal: not a git repository (or any parent up to mount point /)\n\
+                 Stopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).\n"
+            ),
+            "is not in a git repository"
         );
     }
 
     #[test]
+    fn failure_reason_keeps_the_safe_directory_command() {
+        let stderr = "fatal: detected dubious ownership in repository at '/r'\n\
+                      To add an exception for this directory, call:\n\
+                      \n\
+                      \tgit config --global --add safe.directory /r\u{1b}\n";
+        assert_eq!(
+            failure_reason(stderr),
+            "is owned by another user, so git refuses it; if you trust it, run: \
+             git config --global --add safe.directory /r\\u{1b}"
+        );
+        assert_eq!(
+            failure_reason("fatal: detected dubious ownership in repository at '/r'\n"),
+            "is owned by another user, so git refuses it (see git's safe.directory)"
+        );
+    }
+
+    #[test]
+    fn failure_reason_is_neutral_for_other_failures() {
+        assert_eq!(
+            failure_reason("fatal: cannot change to '/x': Permission denied\n"),
+            "could not be opened by git (fatal: cannot change to '/x': Permission denied)"
+        );
+        assert_eq!(
+            failure_reason("\n  \nboom\u{1b}\n"),
+            "could not be opened by git (boom\\u{1b})"
+        );
+        assert_eq!(failure_reason(""), "could not be opened by git");
+    }
+
+    /// git's real dubious-ownership message (forced by its test switch, run
+    /// as [`git_in`] runs git) yields the `safe.directory` command.
+    #[test]
+    fn failure_reason_reads_real_dubious_ownership_output() {
+        let dir = repo();
+        let out = crate::git::command()
+            .env(C_LOCALE.0, C_LOCALE.1)
+            .env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["rev-parse", "--is-bare-repository", "--is-inside-work-tree"])
+            .output()
+            .expect("git must be runnable in tests");
+        assert!(!out.status.success());
+        let reason = failure_reason(&String::from_utf8_lossy(&out.stderr));
+        assert!(
+            reason.starts_with(
+                "is owned by another user, so git refuses it; if you trust it, run: \
+                 git config --global --add safe.directory "
+            ),
+            "{reason}"
+        );
+    }
+
+    /// An absolute path on the test platform.
+    const ABS: &str = if cfg!(windows) { "C:/x" } else { "/x" };
+
+    #[test]
+    fn parse_top_level_rejects_a_relative_root() {
+        for root in ["x/y", "/cygdrive/c/x"] {
+            let expected = if cfg!(windows) || !root.starts_with('/') {
+                Err(TopLevelError::NotAbsolute(root.to_owned()))
+            } else {
+                Ok(PathBuf::from(root))
+            };
+            assert_eq!(
+                parse_top_level(format!("{root}\n").into_bytes()),
+                expected,
+                "{root}"
+            );
+        }
+    }
+
+    #[test]
     fn parse_top_level_strips_only_the_line_ending() {
-        assert_eq!(
-            parse_top_level(b"/a/b\n".to_vec()),
-            Ok(PathBuf::from("/a/b"))
-        );
-        assert_eq!(
-            parse_top_level(b"/a b \n".to_vec()),
-            Ok(PathBuf::from("/a b "))
-        );
-        assert_eq!(
-            parse_top_level(b"C:/x\r\n".to_vec()),
-            Ok(PathBuf::from("C:/x"))
-        );
-        assert_eq!(parse_top_level(b"/a".to_vec()), Ok(PathBuf::from("/a")));
+        let cases = [
+            (format!("{ABS}/b\n"), format!("{ABS}/b")),
+            (format!("{ABS}/a b \n"), format!("{ABS}/a b ")),
+            (format!("{ABS}\r\n"), ABS.to_owned()),
+            (ABS.to_owned(), ABS.to_owned()),
+        ];
+        for (stdout, root) in cases {
+            assert_eq!(
+                parse_top_level(stdout.into_bytes()),
+                Ok(PathBuf::from(root))
+            );
+        }
     }
 
     #[test]

@@ -34,7 +34,7 @@ pub enum Error {
         apvm_sites::printable(&path.to_string_lossy())
     )]
     LocalRepo {
-        /// The path as given, made absolute.
+        /// The path as given, made absolute when possible.
         path: PathBuf,
         /// Why it is unusable, worded to follow the path.
         reason: String,

@@ -331,7 +331,7 @@ Operations: clone, fetch, checkout, get commit SHA, list tags, list branches.
 
 ### `LocalRepo`
 
-A developer's local clone, for local builds. `LocalRepo::open(path)` makes `path` absolute (`std::path::absolute`, no Windows `\\?\` prefix), requires a directory inside a git work tree (not bare, not inside `.git`) and returns its root (`rev-parse --show-toplevel`; a subdirectory or linked worktree resolves to its work-tree root), which must be valid UTF-8. Never writes to the repository: read-only plumbing with `GIT_OPTIONAL_LOCKS=0`. Errors: `Error::LocalRepo { path, reason }`.
+A developer's local clone, for local builds. `LocalRepo::open(path)` makes `path` absolute (`std::path::absolute`, no Windows `\\?\` prefix), requires a directory inside a git work tree (not bare, not inside `.git`) and returns its root (`rev-parse --show-toplevel`; a subdirectory or linked worktree resolves to its work-tree root), which must be absolute and valid UTF-8. Never writes to the repository: read-only plumbing with `GIT_OPTIONAL_LOCKS=0` (and `LC_ALL=C`, so git's messages can be matched: a `safe.directory` refusal keeps git's fix command). Errors: `Error::LocalRepo { path, reason }`.
 
 ### `RefResolver`
 
