@@ -3,22 +3,25 @@
 //! Building runs the repository's scripts as the user, so a local build of
 //! code that may not come from the registry repository needs the caller's
 //! approval ([`crate::ensure_local_approved`]). [`LocalRepo::trust`] calls a
-//! repository untrusted when:
+//! repository untrusted when (first match wins):
 //!
 //! | Check | Reason |
 //! |---|---|
 //! | `remote.origin.url` is not set | [`UntrustedReason::NoOrigin`] |
 //! | `origin` (after `insteadOf`) is not `github.com/<owner>/<repo>` | [`UntrustedReason::ForeignOrigin`] |
-//! | a local branch at the built commit tracks `refs/pull/<N>/head` (`gh pr checkout` of a PR) | [`UntrustedReason::PullRequestCheckout`] |
+//! | a local branch at the built commit tracks `refs/pull/<N>/head` or `/merge` (`gh pr checkout` of a PR) | [`UntrustedReason::PullRequestCheckout`] |
+//! | a local branch at the built commit tracks another remote whose URL (after `insteadOf`) is not the registry repository | [`UntrustedReason::ForeignTracking`] |
 //!
-//! Only `origin` counts (fork clones usually also have `upstream` = the
-//! registry repository). The decisions are pure and git-free
-//! ([`parse_repo_url`], [`origin_matches`], [`pr_checkout_for`]); git is only
-//! read, through [`git_in`] (`GIT_OPTIONAL_LOCKS=0`), and any failed read is
-//! an error, never "trusted".
+//! `origin` decides the repository (fork clones usually also have
+//! `upstream` = the registry repository, which is fine to track). The
+//! decisions are pure and git-free ([`parse_repo_url`], [`origin_matches`],
+//! [`pr_checkout_for`], [`foreign_tracking_candidates`]); git is only read,
+//! through [`git_in`] (`GIT_OPTIONAL_LOCKS=0`), and any failed read is an
+//! error, never "trusted".
 //!
 //! A heuristic, not a security boundary: fork code fetched by hand without
-//! tracking, merged into another branch, or an older commit of a PR branch is
+//! tracking, merged into another branch, checked out as a detached `HEAD`
+//! (e.g. `git checkout <PR commit>`), or an older commit of a PR branch is
 //! not detected.
 
 use std::fmt;
@@ -33,12 +36,15 @@ use apvm_sites::printable;
 /// The host every registry repository lives on.
 const REGISTRY_HOST: &str = "github.com";
 
-/// URL schemes whose `host/owner/repo` names a GitHub-style repository.
-/// `http` (unauthenticated transport), `file` and anything else are refused.
-const URL_SCHEMES: [&str; 3] = ["https", "ssh", "git"];
+/// The remote whose URL decides the repository.
+const ORIGIN: &str = "origin";
 
 /// The `git config` exit status for a key (or regexp) with no value.
 const CONFIG_NOT_FOUND: i32 = 1;
+
+/// Shown in place of text dropped from a URL that is not a well-formed
+/// userinfo (it may hide the real host or a mangled credential).
+const HIDDEN: &str = "***";
 
 /// The outcome of [`LocalRepo::trust`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,21 +62,22 @@ pub struct UntrustedRepo {
     /// The repository's work-tree root.
     pub path: PathBuf,
     /// `origin`'s fetch URL after `insteadOf`, without credentials
-    /// (userinfo, query, fragment); `None` when there is no `origin`.
+    /// (userinfo removed, query and fragment cut); `None` when there is no
+    /// `origin`.
     pub origin: Option<String>,
     /// Why it is untrusted.
     pub reason: UntrustedReason,
 }
 
-/// Why a local repository is untrusted.
+/// Why a local repository is untrusted. URLs carry no credentials.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UntrustedReason {
     /// No `origin` remote.
     NoOrigin,
-    /// `origin` is not the project's registry repository (or its URL could
-    /// not be read as `host/owner/repo`).
+    /// `origin` is not the project's registry repository (or its URL is not
+    /// one of the accepted forms).
     ForeignOrigin {
-        /// `origin`'s URL, without credentials.
+        /// `origin`'s URL.
         url: String,
     },
     /// A local branch at the built commit tracks a GitHub PR ref, as
@@ -80,6 +87,17 @@ pub enum UntrustedReason {
         branch: String,
         /// The PR number.
         pr: u64,
+    },
+    /// A local branch at the built commit tracks a remote other than
+    /// `origin` that is not the registry repository (e.g. a fork added with
+    /// `git remote add`).
+    ForeignTracking {
+        /// The branch name.
+        branch: String,
+        /// The remote it tracks (`branch.<name>.remote`).
+        remote: String,
+        /// That remote's fetch URL after `insteadOf`.
+        url: String,
     },
 }
 
@@ -98,6 +116,17 @@ impl fmt::Display for UntrustedReason {
                 f,
                 "has branch '{}' checked out from PR #{pr}, which may come from a fork",
                 printable(branch)
+            ),
+            Self::ForeignTracking {
+                branch,
+                remote,
+                url,
+            } => write!(
+                f,
+                "has branch '{}' tracking remote '{}' ({}), which is not the project's repository",
+                printable(branch),
+                printable(remote),
+                printable(url)
             ),
         }
     }
@@ -138,20 +167,57 @@ impl LocalRepo {
         if !self.has_origin().await? {
             return Ok(self.untrusted(None, UntrustedReason::NoOrigin));
         }
-        let url = self.origin_url().await?;
+        let url = self.remote_url(ORIGIN).await?;
         let shown = display_url(&url);
-        if !origin_matches(parse_repo_url(&url).as_ref(), project) {
+        if !is_registry_url(&url, project) {
             let reason = UntrustedReason::ForeignOrigin { url: shown.clone() };
             return Ok(self.untrusted(Some(shown), reason));
         }
-        let (branches, merges) = (self.branch_tips().await?, self.branch_merges().await?);
-        Ok(match pr_checkout_for(sha, &branches, &merges) {
-            Some((branch, pr)) => {
-                let reason = UntrustedReason::PullRequestCheckout { branch, pr };
-                self.untrusted(Some(shown), reason)
-            }
+        Ok(match self.branch_reason(project, sha).await? {
+            Some(reason) => self.untrusted(Some(shown), reason),
             None => LocalTrust::Trusted,
         })
+    }
+
+    /// The first branch-based reason for `sha`: a PR checkout, else a
+    /// branch tracking a foreign remote.
+    ///
+    /// # Errors
+    /// [`Error::Git`] when a git read fails.
+    async fn branch_reason(&self, project: &Project, sha: &str) -> Result<Option<UntrustedReason>> {
+        let branches = self.branch_tips().await?;
+        let merges = self.branch_config("merge").await?;
+        if let Some((branch, pr)) = pr_checkout_for(sha, &branches, &merges) {
+            return Ok(Some(UntrustedReason::PullRequestCheckout { branch, pr }));
+        }
+        let remotes = self.branch_config("remote").await?;
+        for (branch, remote) in foreign_tracking_candidates(sha, &branches, &remotes) {
+            if let Some(url) = self.foreign_remote_url(&remote, project).await? {
+                return Ok(Some(UntrustedReason::ForeignTracking {
+                    branch,
+                    remote,
+                    url,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The display URL of `remote` when it is not the registry repository.
+    /// A name starting with `-` is never passed to git (it would read as an
+    /// option): it counts as foreign.
+    ///
+    /// # Returns
+    /// `Some(url)` for a foreign remote, `None` for the registry repository.
+    ///
+    /// # Errors
+    /// [`Error::Git`] when git fails.
+    async fn foreign_remote_url(&self, remote: &str, project: &Project) -> Result<Option<String>> {
+        if remote.starts_with('-') {
+            return Ok(Some(display_url(remote)));
+        }
+        let url = self.remote_url(remote).await?;
+        Ok((!is_registry_url(&url, project)).then(|| display_url(&url)))
     }
 
     /// [`LocalTrust::Untrusted`] for this repository.
@@ -177,16 +243,20 @@ impl LocalRepo {
         }
     }
 
-    /// `origin`'s fetch URL with `url.<base>.insteadOf` applied, from
+    /// `remote`'s fetch URL with `url.<base>.insteadOf` applied, from
     /// `ls-remote --get-url` (no network); the first URL when there are
-    /// several, as `git fetch` uses.
+    /// several, as `git fetch` uses. A name that is not a configured remote
+    /// comes back as is (a URL, or an unparseable name: foreign).
+    ///
+    /// # Arguments
+    /// * `remote` - A remote name or URL; must not start with `-`.
     ///
     /// # Errors
     /// [`Error::Git`] when git fails.
-    async fn origin_url(&self) -> Result<String> {
-        let out = git_in(&self.root, &["ls-remote", "--get-url", "origin"]).await?;
+    async fn remote_url(&self, remote: &str) -> Result<String> {
+        let out = git_in(&self.root, &["ls-remote", "--get-url", remote]).await?;
         if !out.status.success() {
-            return Err(read_failed("git ls-remote --get-url origin", &out));
+            return Err(read_failed("git ls-remote --get-url", &out));
         }
         let text = String::from_utf8_lossy(&out.stdout);
         let line = text.strip_suffix('\n').unwrap_or(&text);
@@ -212,19 +282,23 @@ impl LocalRepo {
             .ok_or_else(|| Error::Git("unexpected git for-each-ref output".into()))
     }
 
-    /// Every `branch.<name>.merge` value, from `config -z --get-regexp`.
+    /// Every `branch.<name>.<var>` value, from `config -z --get-regexp`.
+    ///
+    /// # Arguments
+    /// * `var` - The variable: `merge` or `remote` (a regexp-safe word).
     ///
     /// # Errors
     /// [`Error::Git`] when git fails other than "none set", or prints a
     /// record it should not.
-    async fn branch_merges(&self) -> Result<Vec<(String, String)>> {
-        let args = ["config", "-z", "--get-regexp", r"^branch\..*\.merge$"];
+    async fn branch_config(&self, var: &str) -> Result<Vec<(String, String)>> {
+        let pattern = format!(r"^branch\..*\.{var}$");
+        let args = ["config", "-z", "--get-regexp", pattern.as_str()];
         let out = git_in(&self.root, &args).await?;
         match out.status.code() {
-            Some(0) => parse_branch_merges(&String::from_utf8_lossy(&out.stdout))
+            Some(0) => parse_branch_config(&String::from_utf8_lossy(&out.stdout), var)
                 .ok_or_else(|| Error::Git("unexpected git config --get-regexp output".into())),
             Some(CONFIG_NOT_FOUND) => Ok(Vec::new()),
-            _ => Err(read_failed("git config --get-regexp branch.*.merge", &out)),
+            _ => Err(read_failed("git config --get-regexp", &out)),
         }
     }
 }
@@ -232,7 +306,7 @@ impl LocalRepo {
 /// [`Error::Git`] for a failed read, with git's stderr escaped.
 fn read_failed(command: &str, out: &std::process::Output) -> Error {
     Error::Git(format!(
-        "{command} failed while checking the repository's origin: {}",
+        "{command} failed while checking where the repository's code comes from: {}",
         printable(String::from_utf8_lossy(&out.stderr).trim())
     ))
 }
@@ -253,81 +327,121 @@ fn parse_branch_tips(stdout: &str) -> Option<Vec<(String, String)>> {
         .collect()
 }
 
-/// Parses `config -z --get-regexp` records `branch.<name>.merge\n<value>\0`.
-/// The name is what lies between the `branch.` prefix and `.merge` suffix,
+/// Parses `config -z --get-regexp` records `branch.<name>.<var>\n<value>\0`.
+/// The name is what lies between the `branch.` prefix and `.<var>` suffix,
 /// so dotted names (`release.1.x`) stay whole. A key set without a value
-/// (`merge` alone, a boolean) names no ref and is skipped.
+/// (a boolean) names nothing and is skipped.
 ///
 /// # Returns
-/// `(name, merge ref)` pairs, or `None` for a key of any other shape.
-fn parse_branch_merges(stdout: &str) -> Option<Vec<(String, String)>> {
-    let mut merges = Vec::new();
+/// `(name, value)` pairs, or `None` for a key of any other shape.
+fn parse_branch_config(stdout: &str, var: &str) -> Option<Vec<(String, String)>> {
+    let suffix = format!(".{var}");
+    let mut values = Vec::new();
     for record in stdout.split('\0').filter(|r| !r.is_empty()) {
         let Some((key, value)) = record.split_once('\n') else {
             continue;
         };
-        let name = key.strip_prefix("branch.")?.strip_suffix(".merge")?;
-        merges.push((name.to_owned(), value.to_owned()));
+        let name = key.strip_prefix("branch.")?.strip_suffix(suffix.as_str())?;
+        values.push((name.to_owned(), value.to_owned()));
     }
-    Some(merges)
+    Some(values)
 }
 
-/// Reads a git remote URL as `host/owner/repo` (ASCII-lowercased).
+/// Reads a git remote URL as `host/owner/repo` (ASCII-lowercased), with a
+/// strict positive grammar, so the host read here is the host git connects
+/// to:
 ///
-/// Accepted: `https://`, `ssh://` and `git://` URLs with an optional user
-/// (and password) and port, and scp-style `[user@]host:owner/repo`; the repo
-/// may end in `.git`, the URL in one `/`. Refused (`None`): any other scheme
-/// (`file://`, `http://`), local paths, empty parts, extra path segments,
-/// whitespace, control or percent-encoded characters, and names with
-/// characters GitHub does not allow.
+/// - `https://[userinfo@]host[:443]/owner/repo[.git][/]`
+/// - `ssh://[userinfo@]host[:22]/owner/repo[.git][/]`
+/// - `git://host[:9418]/owner/repo[.git][/]`
+/// - scp-style `[user@]host:owner/repo[.git][/]`
+///
+/// `userinfo` is RFC 3986 unreserved, sub-delims, `%` and `:` (no `@`);
+/// an scp `user` is unreserved only. Everything else is refused (`None`):
+/// any byte outside printable ASCII, whitespace, `?`, `#`, `\` (curl ends
+/// the host there: `https://evil.com#@github.com/…` connects to
+/// `evil.com`), other schemes (`file://`, `http://`), other ports, local
+/// paths, empty parts, extra path segments, and names with characters
+/// GitHub does not allow.
 ///
 /// # Arguments
 /// * `url` - The URL as git prints it.
 pub(crate) fn parse_repo_url(url: &str) -> Option<RepoId> {
-    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    if !url.bytes().all(is_url_byte) {
         return None;
     }
     let lower = url.to_ascii_lowercase();
-    let (host, path) = match lower.split_once("://") {
-        Some((scheme, rest)) => {
-            if !URL_SCHEMES.contains(&scheme) {
-                return None;
-            }
-            let (authority, path) = rest.split_once('/')?;
-            (url_host(authority)?, path)
-        }
-        None => {
-            let (authority, path) = lower.split_once(':')?;
-            (scp_host(authority)?, path)
-        }
+    match lower.split_once("://") {
+        Some((scheme, rest)) => parse_scheme_url(scheme, rest),
+        None => parse_scp_url(&lower),
+    }
+}
+
+/// Whether `byte` may appear in an accepted URL: printable ASCII except
+/// space, `?`, `#` and `\`.
+fn is_url_byte(byte: u8) -> bool {
+    byte.is_ascii_graphic() && !matches!(byte, b'?' | b'#' | b'\\')
+}
+
+/// Parses the part after `<scheme>://` (lowercase input).
+fn parse_scheme_url(scheme: &str, rest: &str) -> Option<RepoId> {
+    let default_port = match scheme {
+        "https" => "443",
+        "ssh" => "22",
+        "git" => "9418",
+        _ => return None,
     };
+    let (authority, path) = rest.split_once('/')?;
+    let host_port = match authority.split_once('@') {
+        Some((userinfo, host_port)) if scheme != "git" && is_userinfo(userinfo) => host_port,
+        Some(_) => return None,
+        None => authority,
+    };
+    let host = match host_port.split_once(':') {
+        Some((host, port)) => (port == default_port).then_some(host)?,
+        None => host_port,
+    };
+    repo_id(host, path)
+}
+
+/// Parses scp-style `[user@]host:path` (lowercase input).
+fn parse_scp_url(url: &str) -> Option<RepoId> {
+    let (authority, path) = url.split_once(':')?;
+    let host = match authority.split_once('@') {
+        Some((user, host)) if is_scp_user(user) => host,
+        Some(_) => return None,
+        None => authority,
+    };
+    repo_id(host, path)
+}
+
+/// The [`RepoId`] of a validated `host` and `owner/repo[.git][/]` path.
+fn repo_id(host: &str, path: &str) -> Option<RepoId> {
     let (owner, repo) = owner_and_repo(path)?;
-    Some(RepoId {
+    is_host(host).then(|| RepoId {
         host: host.to_owned(),
         owner: owner.to_owned(),
         repo: repo.to_owned(),
     })
 }
 
-/// The host of a URL authority `[userinfo@]host[:port]`.
-fn url_host(authority: &str) -> Option<&str> {
-    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let host = match host_port.split_once(':') {
-        Some((host, port)) => is_port(port).then_some(host)?,
-        None => host_port,
-    };
-    is_host(host).then_some(host)
+/// Whether `byte` is RFC 3986 unreserved: letters, digits, `-._~`.
+fn is_unreserved(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~')
 }
 
-/// The host of an scp-style `[user@]host` (no port in this form).
-fn scp_host(authority: &str) -> Option<&str> {
-    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    is_host(host).then_some(host)
+/// Whether `userinfo` is non-empty RFC 3986 userinfo: unreserved,
+/// sub-delims (`!$&'()*+,;=`), `%` and `:`.
+fn is_userinfo(userinfo: &str) -> bool {
+    !userinfo.is_empty()
+        && userinfo
+            .bytes()
+            .all(|b| is_unreserved(b) || b"!$&'()*+,;=%:".contains(&b))
 }
 
-/// Whether `port` is 1–5 ASCII digits.
-fn is_port(port: &str) -> bool {
-    (1..=5).contains(&port.len()) && port.bytes().all(|b| b.is_ascii_digit())
+/// Whether `user` is a non-empty scp-style user: unreserved only.
+fn is_scp_user(user: &str) -> bool {
+    !user.is_empty() && user.bytes().all(is_unreserved)
 }
 
 /// Whether `host` is a DNS name: dot-separated labels of `a-z`, `0-9` and
@@ -368,6 +482,11 @@ fn is_name(name: &str) -> bool {
         })
 }
 
+/// Whether the URL `url` names the project's registry repository.
+fn is_registry_url(url: &str, project: &Project) -> bool {
+    origin_matches(parse_repo_url(url).as_ref(), project)
+}
+
 /// Whether `origin` is the project's registry repository:
 /// `github.com/<owner>/<repo>`, ignoring ASCII case. Any other host
 /// (`www.github.com`, GitHub Enterprise, `ssh.github.com`) or an unparsed
@@ -400,16 +519,49 @@ pub(crate) fn pr_checkout_for(
     branches: &[(String, String)],
     merges: &[(String, String)],
 ) -> Option<(String, u64)> {
+    tips_at(sha, branches).find_map(|name| {
+        values_of(name, merges)
+            .find_map(pull_request_number)
+            .map(|pr| (name.to_owned(), pr))
+    })
+}
+
+/// The `(branch, remote)` pairs whose remote must be checked: branches at
+/// `sha` tracking a remote other than `origin` (checked already) and `.`
+/// (this repository itself).
+///
+/// # Arguments
+/// * `sha` - The built commit (compared ignoring ASCII case).
+/// * `branches` - `(name, tip)` of every local branch.
+/// * `remotes` - `(name, remote)` of every `branch.<name>.remote` value.
+pub(crate) fn foreign_tracking_candidates(
+    sha: &str,
+    branches: &[(String, String)],
+    remotes: &[(String, String)],
+) -> Vec<(String, String)> {
+    tips_at(sha, branches)
+        .flat_map(|name| {
+            values_of(name, remotes)
+                .filter(|remote| *remote != ORIGIN && *remote != ".")
+                .map(move |remote| (name.to_owned(), remote.to_owned()))
+        })
+        .collect()
+}
+
+/// The names of the branches whose tip is `sha` (ASCII case ignored).
+fn tips_at<'a>(sha: &'a str, branches: &'a [(String, String)]) -> impl Iterator<Item = &'a str> {
     branches
         .iter()
-        .filter(|(_, tip)| tip.eq_ignore_ascii_case(sha))
-        .find_map(|(name, _)| {
-            merges
-                .iter()
-                .filter(|(merge_branch, _)| merge_branch == name)
-                .find_map(|(_, merge)| pull_request_number(merge))
-                .map(|pr| (name.clone(), pr))
-        })
+        .filter(move |(_, tip)| tip.eq_ignore_ascii_case(sha))
+        .map(|(name, _)| name.as_str())
+}
+
+/// The values configured for branch `name`.
+fn values_of<'a>(name: &'a str, values: &'a [(String, String)]) -> impl Iterator<Item = &'a str> {
+    values
+        .iter()
+        .filter(move |(branch, _)| branch == name)
+        .map(|(_, value)| value.as_str())
 }
 
 /// The PR number of a GitHub PR ref, `refs/pull/<N>/head` (what
@@ -426,27 +578,43 @@ fn pull_request_number(merge: &str) -> Option<u64> {
     number.parse().ok().filter(|&n| n > 0)
 }
 
-/// A remote URL safe to show and return: userinfo (`user:token@`), query and
-/// fragment removed. For `scheme://` URLs everything up to the **last** `@`
-/// after the scheme goes (a password may itself contain `/` or `@`), so a
-/// path containing `@` is cut too: secrecy over fidelity. scp-style
-/// `user@host:path` loses the user. Not escaped: escape when displaying.
+/// A remote URL safe to show and return: no credentials, and no hidden
+/// host. Userinfo is removed **before** the query and fragment are cut
+/// (a password may contain `#`): for `scheme://` URLs everything up to the
+/// last `@` after the scheme, for scp-style `user@host:path` everything up
+/// to the last `@`. Removed text that is not a well-formed userinfo (it may
+/// hide the real host, as in `https://evil.com#@github.com/…`) is shown as
+/// `***@`. Then `?…` and `#…` are cut. Other text (a local path) is kept
+/// apart from that cut. Not escaped: escape when displaying.
 ///
 /// # Arguments
 /// * `url` - The URL as git printed it.
 pub(crate) fn display_url(url: &str) -> String {
-    let url = url.split(['?', '#']).next().unwrap_or_default();
     if let Some((scheme, rest)) = url.split_once("://") {
-        let rest = rest.rsplit_once('@').map_or(rest, |(_, after)| after);
-        return format!("{scheme}://{rest}");
+        let rest = without_userinfo(rest, is_userinfo);
+        return format!("{scheme}://{}", before_query(&rest));
     }
     match url.split_once(':') {
-        Some((authority, path)) if !authority.contains('/') => {
-            let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-            format!("{host}:{path}")
+        Some((authority, _)) if !authority.contains('/') => {
+            before_query(&without_userinfo(url, is_scp_user)).to_owned()
         }
-        _ => url.to_owned(),
+        _ => before_query(url).to_owned(),
     }
+}
+
+/// `text` without everything up to its last `@`; that part is replaced by
+/// `***@` unless `well_formed` accepts it.
+fn without_userinfo(text: &str, well_formed: fn(&str) -> bool) -> String {
+    match text.rsplit_once('@') {
+        Some((userinfo, after)) if well_formed(userinfo) => after.to_owned(),
+        Some((_, after)) => format!("{HIDDEN}@{after}"),
+        None => text.to_owned(),
+    }
+}
+
+/// `text` up to its first `?` or `#`.
+fn before_query(text: &str) -> &str {
+    text.split(['?', '#']).next().unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -495,7 +663,7 @@ mod tests {
             "https://github.com/wp-media/wp-rocket.git/",
             "https://user@github.com/wp-media/wp-rocket",
             "https://user:ghp_token@github.com/wp-media/wp-rocket.git",
-            "https://u:p@ss@github.com/wp-media/wp-rocket",
+            "https://u%40x:p!$&'()*+,;=~@github.com/wp-media/wp-rocket",
             "https://github.com:443/wp-media/wp-rocket",
             "HTTPS://GitHub.COM/WP-Media/WP-Rocket.GIT",
             "ssh://git@github.com/wp-media/wp-rocket.git",
@@ -564,6 +732,25 @@ mod tests {
             "https://github.com/wp-media/wp-rocket\u{1b}",
             "https://github.com/wp-médiá/wp-rocket",
             "ssh://git@github.com:wp-media/wp-rocket",
+            // curl ends the host at `#`, `?` or `\`: these connect to evil.com.
+            "https://evil.com#@github.com/wp-media/wp-rocket",
+            "https://evil.com?@github.com/wp-media/wp-rocket",
+            "git://evil.com#@github.com/wp-media/wp-rocket",
+            "ssh://evil.com#@github.com/wp-media/wp-rocket",
+            "https://a\\@github.com/wp-media/wp-rocket",
+            "https://evil.com\\@github.com/wp-media/wp-rocket",
+            "https://u:p@ss@github.com/wp-media/wp-rocket",
+            "https://u@evil.com@github.com/wp-media/wp-rocket",
+            "git@evil.com@github.com:wp-media/wp-rocket",
+            "https://@github.com/wp-media/wp-rocket",
+            "https://u/x@github.com/wp-media/wp-rocket",
+            "https://u\"@github.com/wp-media/wp-rocket",
+            "git://git@github.com/wp-media/wp-rocket",
+            "u:x@github.com:wp-media/wp-rocket",
+            "u!@github.com:wp-media/wp-rocket",
+            "https://github.com:8443/wp-media/wp-rocket",
+            "ssh://github.com:2222/wp-media/wp-rocket",
+            "https://github.com:22/wp-media/wp-rocket",
             "u:p@github.com:wp-media/wp-rocket",
             ":wp-media/wp-rocket",
         ] {
@@ -653,14 +840,14 @@ mod tests {
         let out = "branch.release.1.x.merge\nrefs/pull/7/head\0\
                    branch.Up.merge\nrefs/heads/u\0branch.flag.merge\0";
         assert_eq!(
-            parse_branch_merges(out),
+            parse_branch_config(out, "merge"),
             Some(pairs(&[
                 ("release.1.x", "refs/pull/7/head"),
                 ("Up", "refs/heads/u"),
             ]))
         );
-        assert_eq!(parse_branch_merges(""), Some(vec![]));
-        assert_eq!(parse_branch_merges("core.merge\nx\0"), None);
+        assert_eq!(parse_branch_config("", "merge"), Some(vec![]));
+        assert_eq!(parse_branch_config("core.merge\nx\0", "merge"), None);
     }
 
     #[test]
@@ -676,13 +863,57 @@ mod tests {
     }
 
     #[test]
+    fn foreign_tracking_candidates_skip_origin_this_repo_and_other_tips() {
+        let branches = pairs(&[("a", SHA), ("b", SHA), ("c", OTHER), ("d", SHA), ("e", SHA)]);
+        let remotes = pairs(&[
+            ("a", "jay"),
+            ("b", "origin"),
+            ("c", "jay"),
+            ("d", "."),
+            ("e", "upstream"),
+            ("e", "jay"),
+        ]);
+        assert_eq!(
+            foreign_tracking_candidates(&SHA.to_uppercase(), &branches, &remotes),
+            pairs(&[("a", "jay"), ("e", "upstream"), ("e", "jay")])
+        );
+    }
+
+    #[test]
+    fn parse_branch_config_reads_the_asked_variable() {
+        let out = "branch.release.1.x.remote\njay\0";
+        assert_eq!(
+            parse_branch_config(out, "remote"),
+            Some(pairs(&[("release.1.x", "jay")]))
+        );
+        assert_eq!(parse_branch_config(out, "merge"), None);
+    }
+
+    #[test]
     fn display_url_removes_credentials() {
         let cases = [
             (
                 "https://user:ghp_secret@github.com/a/b.git",
                 "https://github.com/a/b.git",
             ),
-            ("https://u:p/w@ss@github.com/a/b", "https://github.com/a/b"),
+            (
+                "https://u:p/w@ss@github.com/a/b",
+                "https://***@github.com/a/b",
+            ),
+            (
+                "https://user:s3cr#t@github.com/a/b",
+                "https://***@github.com/a/b",
+            ),
+            (
+                "https://user:s3cr?t@github.com/a/b",
+                "https://***@github.com/a/b",
+            ),
+            (
+                "https://evil.com#@github.com/a/b",
+                "https://***@github.com/a/b",
+            ),
+            ("user:tok@github.com:jay/r", "***@github.com:jay/r"),
+            ("git@github.com:jay/r?x#y", "github.com:jay/r"),
             ("https://token@host:8443/a/b", "https://host:8443/a/b"),
             (
                 "https://github.com/a/b?access_token=s#frag",
@@ -696,6 +927,9 @@ mod tests {
         ];
         for (url, shown) in cases {
             assert_eq!(display_url(url), shown, "{url}");
+            for secret in ["ghp_secret", "s3cr", "tok@", ":p"] {
+                assert!(!display_url(url).contains(secret), "{url}");
+            }
         }
     }
 
@@ -719,6 +953,16 @@ mod tests {
         assert_eq!(
             pr.to_string(),
             "has branch 'x\\u{7}' checked out from PR #7, which may come from a fork"
+        );
+        let tracking = UntrustedReason::ForeignTracking {
+            branch: "x\u{7}".into(),
+            remote: "j\u{7}".into(),
+            url: "https://github.com/jay/\u{7}".into(),
+        };
+        assert_eq!(
+            tracking.to_string(),
+            "has branch 'x\\u{7}' tracking remote 'j\\u{7}' (https://github.com/jay/\\u{7}), \
+             which is not the project's repository"
         );
     }
 
@@ -920,6 +1164,123 @@ mod tests {
             untrusted(&dir, "HEAD").await.reason,
             UntrustedReason::ForeignOrigin {
                 url: "https://evil.example/wp-rocket.git".into()
+            }
+        );
+    }
+
+    /// Makes `branch` at `rev` track `remote`/`feature`.
+    fn track(dir: &TempDir, branch: &str, rev: &str, remote: &str) {
+        let path = dir.path();
+        git(path, &["branch", branch, rev], DATE);
+        git(
+            path,
+            &["config", &format!("branch.{branch}.remote"), remote],
+            DATE,
+        );
+        git(
+            path,
+            &[
+                "config",
+                &format!("branch.{branch}.merge"),
+                "refs/heads/feature",
+            ],
+            DATE,
+        );
+    }
+
+    #[tokio::test]
+    async fn a_branch_tracking_a_fork_remote_is_untrusted_at_its_tip() {
+        let dir = repo(Some(ROCKET));
+        git(dir.path(), &["checkout", "-q", "--detach", "HEAD~1"], DATE);
+        git(
+            dir.path(),
+            &[
+                "remote",
+                "add",
+                "jay",
+                "https://me:tok@github.com/jay23606/wp-rocket.git",
+            ],
+            DATE,
+        );
+        track(&dir, "x", "HEAD", "jay");
+        let got = untrusted(&dir, "HEAD").await;
+        assert_eq!(
+            got.reason,
+            UntrustedReason::ForeignTracking {
+                branch: "x".into(),
+                remote: "jay".into(),
+                url: "https://github.com/jay23606/wp-rocket.git".into(),
+            }
+        );
+        assert_eq!(got.origin.as_deref(), Some(ROCKET));
+        assert_eq!(
+            trust_of(&dir, "main").await.expect("trust"),
+            LocalTrust::Trusted,
+            "another commit"
+        );
+    }
+
+    #[tokio::test]
+    async fn tracking_a_remote_that_is_the_registry_repository_is_trusted() {
+        let dir = repo(Some(ROCKET));
+        git(
+            dir.path(),
+            &[
+                "remote",
+                "add",
+                "upstream",
+                "git@github.com:WP-Media/wp-rocket.git",
+            ],
+            DATE,
+        );
+        track(&dir, "x", "HEAD", "upstream");
+        track(&dir, "y", "HEAD", ".");
+        assert_eq!(
+            trust_of(&dir, "HEAD").await.expect("trust"),
+            LocalTrust::Trusted
+        );
+    }
+
+    #[tokio::test]
+    async fn tracking_an_unknown_or_option_like_remote_is_untrusted() {
+        for remote in ["missing", "--upload-pack=touch /tmp/x"] {
+            let dir = repo(Some(ROCKET));
+            track(&dir, "x", "HEAD", remote);
+            let got = untrusted(&dir, "HEAD").await;
+            assert!(
+                matches!(&got.reason, UntrustedReason::ForeignTracking { remote: r, .. } if r == remote),
+                "{remote}: {got:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn insteadof_is_applied_to_tracked_remotes() {
+        let dir = repo(Some(ROCKET));
+        git(
+            dir.path(),
+            &["remote", "add", "up", "gh:wp-media/wp-rocket"],
+            DATE,
+        );
+        git(
+            dir.path(),
+            &["config", "url.https://github.com/.insteadOf", "gh:"],
+            DATE,
+        );
+        track(&dir, "x", "HEAD", "up");
+        assert_eq!(
+            trust_of(&dir, "HEAD").await.expect("trust"),
+            LocalTrust::Trusted
+        );
+    }
+
+    #[tokio::test]
+    async fn an_origin_hiding_its_host_is_untrusted() {
+        let dir = repo(Some("https://evil.com#@github.com/wp-media/wp-rocket"));
+        assert_eq!(
+            untrusted(&dir, "HEAD").await.reason,
+            UntrustedReason::ForeignOrigin {
+                url: "https://***@github.com/wp-media/wp-rocket".into()
             }
         );
     }

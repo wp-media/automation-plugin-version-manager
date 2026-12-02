@@ -140,7 +140,7 @@ pub fn ensure_local_approved(trust: &LocalTrust, sha: &str, approval: &ForkAppro
         ForkApproval::Commit(_) | ForkApproval::Deny => Err(Error::LocalRepoNotTrusted {
             path: repo.path.clone(),
             origin: repo.origin.clone(),
-            reason: repo.reason.clone(),
+            reason: Box::new(repo.reason.clone()),
             commit: sha.to_string(),
         }),
     }
@@ -414,7 +414,7 @@ mod tests {
     }
 
     /// Every untrusted reason, with its origin.
-    fn every_untrusted() -> [LocalTrust; 3] {
+    fn every_untrusted() -> [LocalTrust; 4] {
         let fork = "https://github.com/jay23606/wp-rocket";
         [
             untrusted(None, UntrustedReason::NoOrigin),
@@ -429,6 +429,14 @@ mod tests {
                 UntrustedReason::PullRequestCheckout {
                     branch: "x".to_string(),
                     pr: 7,
+                },
+            ),
+            untrusted(
+                Some("https://github.com/wp-media/wp-rocket"),
+                UntrustedReason::ForeignTracking {
+                    branch: "x".to_string(),
+                    remote: "jay".to_string(),
+                    url: fork.to_string(),
                 },
             ),
         ]
@@ -475,7 +483,7 @@ mod tests {
 
     #[test]
     fn local_not_trusted_carries_the_repository_and_the_commit_to_approve() {
-        let [no_origin, foreign, pr] = every_untrusted();
+        let [no_origin, foreign, pr, tracking] = every_untrusted();
         let err = ensure_local_approved(&foreign, SHA, &ForkApproval::Deny).unwrap_err();
         let Error::LocalRepoNotTrusted {
             path,
@@ -491,7 +499,7 @@ mod tests {
             origin.as_deref(),
             Some("https://github.com/jay23606/wp-rocket")
         );
-        assert!(matches!(reason, UntrustedReason::ForeignOrigin { .. }));
+        assert!(matches!(**reason, UntrustedReason::ForeignOrigin { .. }));
         assert_eq!(commit, SHA);
         assert_eq!(
             err.to_string(),
@@ -516,6 +524,14 @@ mod tests {
                 .contains("has branch 'x' checked out from PR #7, which may come from a fork, and"),
             "{}",
             shown(&pr)
+        );
+        assert!(
+            shown(&tracking).contains(
+                "has branch 'x' tracking remote 'jay' (https://github.com/jay23606/wp-rocket), \
+                 which is not the project's repository, and"
+            ),
+            "{}",
+            shown(&tracking)
         );
     }
 
