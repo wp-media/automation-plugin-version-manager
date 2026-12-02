@@ -680,9 +680,12 @@ tests use (strict host keys: record a new key with `apvm site test
 A site whose connection fails (`ssh_unreachable`, `ssh_timeout`,
 `ssh_connection_lost`) is tried again after 1 s and 3 s; other failures
 are final. Each run writes `~/.apvm/logs/sites/<UTC time>-list.log`
-(`0600`, the newest 50 run logs kept): each site's steps, the commands with
-their exit and output (at most 4 KiB each, escaped), warnings and results.
-A log that cannot be written is a `warn` line; the list goes on.
+(`0600`, the newest 50 run logs kept, by start time then same-second
+number; a run started in the same second as another gets `-2.log`,
+`-3.log`, … up to `-100`, like every `wp` run log): each site's steps,
+the commands with their exit and output (at most 4 KiB each, escaped),
+warnings and results. A log that cannot be written is a `warn` line; the
+list goes on.
 
 | Selection | Shown |
 |-----------|-------|

@@ -645,7 +645,7 @@ fn the_longest_read_chain_plans_four_times() {
     // uncovers it), then its activation needs PLUGIN_HEADERS (and its
     // `Requires Plugins`), which say network-only: the network
     // activation then needs SUBSITE_ACTIVATIONS for free on site 2. Three
-    // read rounds, four passes: the manager's MAX_PASSES (5) keeps one
+    // read rounds, four passes: the manager's MAX_PASSES must keep one
     // more as a margin.
     let input = multi(&[("backwpup-pro.php", "must-use"), (FREE, "inactive")]);
     let mut truth = family_net("inactive", "inactive", &[], &[(2, &[FREE])]);
@@ -654,6 +654,12 @@ fn the_longest_read_chain_plans_four_times() {
     let request = activate_net(&["backwpup-pro"], false, false);
     let (plan, passes) = plan_rounds(&request, input, &truth);
     assert_eq!(passes, 4);
+    // Past MAX_PASSES the manager fails the site ("still needs reads").
+    assert!(
+        passes < crate::manager::MAX_PASSES,
+        "the longest chain ({passes} passes) leaves no spare pass under MAX_PASSES ({})",
+        crate::manager::MAX_PASSES
+    );
     assert_eq!(
         steps(&plan),
         [
