@@ -192,7 +192,8 @@ async fn copies_untracked_files_into_new_nested_directories() {
     assert_eq!(read(&r.clone, "n/sp ace \u{fc}"), b"12");
     assert_eq!(r.stats.untracked, 2);
     assert_eq!(r.stats.modified, 0);
-    assert_eq!(r.stats.bytes, 11);
+    assert_eq!(r.stats.untracked_bytes, 11);
+    assert_eq!(r.stats.patch_bytes, 0);
     assert!(r.overlay.warnings().is_empty());
 }
 
@@ -296,7 +297,13 @@ async fn classify_untracked_handles_files_gone_and_unsafe_paths() {
         classify_untracked(dir.path(), b"gone").await.expect("gone"),
         Untracked::Gone
     );
-    for unsafe_path in [&b"../x"[..], b".git/config", b"/etc/passwd"] {
+    assert_eq!(
+        classify_untracked(dir.path(), b"a/.GIT/x")
+            .await
+            .expect("skip"),
+        Untracked::Skipped(OverlayWarning::GitMetadata(PathBuf::from("a/.GIT/x")))
+    );
+    for unsafe_path in [&b"../x"[..], b"a/../../x", b"/etc/passwd"] {
         let err = classify_untracked(dir.path(), unsafe_path)
             .await
             .expect_err("unsafe");
@@ -332,6 +339,146 @@ async fn display_config_cannot_break_the_patch() {
     let r = replay(src.path()).await;
     assert_eq!(read(&r.clone, "m"), b"a\nB\n");
     assert_eq!(read(&r.clone, "\u{e9}t\u{e9} r"), b"r1\nr2\nr3\nr4\n");
+}
+
+/// The [`Error::LocalRepo`] reason of a snapshot of `source`.
+async fn snapshot_refusal(source: &Path) -> String {
+    let repo = LocalRepo::open(source).await.expect("open");
+    match repo.snapshot().await {
+        Err(Error::LocalRepo { reason, .. }) => reason,
+        other => panic!("expected Error::LocalRepo, got {other:?}"),
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unstaged_typechange_to_an_absolute_link_is_refused() {
+    let src = source();
+    let outside = TempDir::new().expect("temp dir");
+    write(outside.path(), "id_rsa", b"key");
+    std::fs::remove_file(src.path().join("m")).expect("rm");
+    std::os::unix::fs::symlink(outside.path().join("id_rsa"), src.path().join("m"))
+        .expect("symlink");
+    let reason = snapshot_refusal(src.path()).await;
+    assert_eq!(
+        reason,
+        "has uncommitted symlinks pointing outside it or into .git: 'm' (the build would \
+         package their targets' content); commit, remove or replace them"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn staged_links_out_of_the_tree_or_into_git_are_refused() {
+    let src = source();
+    std::fs::create_dir(src.path().join("sub")).expect("mkdir");
+    for (link, target) in [
+        ("abs", "/etc/passwd"),
+        ("sub/esc", "../../outside"),
+        ("cfg", ".git/config"),
+    ] {
+        std::os::unix::fs::symlink(target, src.path().join(link)).expect("symlink");
+    }
+    git(src.path(), &["add", "abs", "sub/esc", "cfg"], DATE);
+    let reason = snapshot_refusal(src.path()).await;
+    assert!(
+        reason.starts_with(
+            "has uncommitted symlinks pointing outside it or into .git: 'abs', 'cfg', 'sub/esc' "
+        ),
+        "{reason}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn links_inside_the_tree_are_replayed() {
+    let src = source();
+    std::fs::create_dir(src.path().join("sub")).expect("mkdir");
+    std::os::unix::fs::symlink("m", src.path().join("lnk")).expect("symlink");
+    std::os::unix::fs::symlink("../m", src.path().join("sub/up")).expect("symlink");
+    git(src.path(), &["add", "lnk", "sub/up"], DATE);
+    let r = replay(src.path()).await;
+    assert_eq!(
+        std::fs::read_link(r.clone.join("lnk")).expect("link"),
+        Path::new("m")
+    );
+    assert_eq!(
+        std::fs::read_link(r.clone.join("sub/up")).expect("link"),
+        Path::new("../m")
+    );
+    assert_eq!(r.stats.modified, 2);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_typechange_counts_as_one_modified_path() {
+    let src = source();
+    std::fs::remove_file(src.path().join("m")).expect("rm");
+    std::os::unix::fs::symlink("d", src.path().join("m")).expect("symlink");
+    let r = replay(src.path()).await;
+    assert_eq!(
+        std::fs::read_link(r.clone.join("m")).expect("link"),
+        Path::new("d")
+    );
+    assert_eq!(r.stats.modified, 1);
+}
+
+#[tokio::test]
+async fn a_changed_submodule_is_left_out_with_a_warning() {
+    let src = source();
+    let sm = src.path().join("sm");
+    std::fs::create_dir(&sm).expect("mkdir");
+    git(&sm, &["init", "--quiet"], DATE);
+    git(&sm, &["commit", "-q", "--allow-empty", "-m", "s1"], DATE);
+    git(src.path(), &["add", "sm"], DATE);
+    git(src.path(), &["commit", "-qm", "c2"], DATE);
+    git(&sm, &["commit", "-q", "--allow-empty", "-m", "s2"], DATE);
+    write(src.path(), "m", b"a\nB\n");
+    let r = replay(src.path()).await;
+    assert_eq!(
+        r.overlay.warnings(),
+        [OverlayWarning::Submodule(PathBuf::from("sm"))]
+    );
+    assert_eq!(read(&r.clone, "m"), b"a\nB\n");
+    assert_eq!(r.stats.modified, 1, "the submodule is not counted");
+}
+
+#[test]
+fn content_git_drops_an_inherited_git_diff_opts() {
+    let cmd = tracked::content_git(Path::new("."));
+    let removed = cmd
+        .as_std()
+        .get_envs()
+        .any(|(key, value)| key == "GIT_DIFF_OPTS" && value.is_none());
+    assert!(removed);
+}
+
+/// Why [`tracked::content_git`] drops `GIT_DIFF_OPTS`: with `-u0` on the
+/// command, the patch has no context and `git apply` refuses it.
+#[tokio::test]
+async fn git_diff_opts_u0_would_break_the_patch() {
+    let src = source();
+    write(src.path(), "r", b"r1\nX\nr3\nr4\n");
+    let out = crate::git::command()
+        .env("GIT_DIFF_OPTS", "-u0")
+        .args(tracked::DIFF_INDEX_ARGS)
+        .current_dir(src.path())
+        .output()
+        .expect("git must be runnable in tests");
+    assert!(out.status.success());
+    let (holder, clone) = clone_of(src.path());
+    let patch = holder.path().join("u0.patch");
+    std::fs::write(&patch, &out.stdout).expect("write patch");
+    let applied = crate::git::command()
+        .arg("apply")
+        .arg(&patch)
+        .current_dir(&clone)
+        .output()
+        .expect("git must be runnable in tests");
+    assert!(!applied.status.success(), "a -u0 patch applied");
+    // The overlay's own patch applies.
+    let r = replay(src.path()).await;
+    assert_eq!(read(&r.clone, "r"), b"r1\nX\nr3\nr4\n");
 }
 
 #[tokio::test]
@@ -548,22 +695,6 @@ fn safe_relative_rejects_windows_roots_and_prefixes() {
 }
 
 #[test]
-fn count_patched_files_counts_file_headers_only() {
-    let patch = b"diff --git a/m b/m\n\
-                  index 1..2 100644\n\
-                  --- a/m\n\
-                  +++ b/m\n\
-                  @@ -1 +1 @@\n\
-                  -diff --git a/x b/x\n\
-                  + diff --git a/y b/y\n\
-                  diff --git a/s.sh b/s.sh\n\
-                  old mode 100644\n\
-                  new mode 100755\n";
-    assert_eq!(count_patched_files(patch), 2);
-    assert_eq!(count_patched_files(b""), 0);
-}
-
-#[test]
 fn nul_separated_skips_empty_entries() {
     let entries: Vec<&[u8]> = nul_separated(b"a\0b c\0\0nested/\0").collect();
     assert_eq!(entries, [&b"a"[..], b"b c", b"nested/"]);
@@ -572,43 +703,63 @@ fn nul_separated_skips_empty_entries() {
 
 #[test]
 fn large_overlays_are_flagged_above_the_limits() {
-    let stats = |untracked, bytes| OverlayStats {
+    let stats = |untracked, untracked_bytes| OverlayStats {
         modified: 0,
+        patch_bytes: 0,
         untracked,
-        bytes,
+        untracked_bytes,
     };
-    assert!(!stats(LARGE_UNTRACKED_FILES, LARGE_OVERLAY_BYTES).is_large());
+    assert!(!stats(LARGE_UNTRACKED_FILES, LARGE_UNTRACKED_BYTES).is_large());
     assert!(stats(LARGE_UNTRACKED_FILES + 1, 0).is_large());
-    assert!(stats(0, LARGE_OVERLAY_BYTES + 1).is_large());
+    assert!(stats(0, LARGE_UNTRACKED_BYTES + 1).is_large());
+    let huge_patch = OverlayStats {
+        patch_bytes: u64::MAX,
+        ..stats(0, 0)
+    };
+    assert!(
+        !huge_patch.is_large(),
+        "tracked changes are not a .gitignore matter"
+    );
 }
 
 #[test]
 fn summary_reports_counts_and_size() {
     let small = OverlayStats {
         modified: 2,
+        patch_bytes: 2_500_000,
         untracked: 1,
-        bytes: 150_000,
+        untracked_bytes: 150_000,
     };
     assert_eq!(
         small.summary(),
-        "Building with uncommitted changes: 2 modified, 1 untracked file (0.1 MB); \
-         this build is not reproducible and is not cached"
+        "Building with uncommitted changes: 2 modified (2.5 MB patch), 1 untracked file \
+         (0.1 MB); this build is not reproducible and is not cached"
     );
     let large = OverlayStats {
         modified: 0,
+        patch_bytes: 0,
         untracked: 6_000,
-        bytes: 1_500_000,
+        untracked_bytes: 1_500_000,
     };
     assert_eq!(
         large.summary(),
-        "Building with uncommitted changes: 0 modified, 6000 untracked files (1.5 MB); \
-         this build is not reproducible and is not cached; check your .gitignore"
+        "Building with uncommitted changes: 0 modified (0.0 MB patch), 6000 untracked \
+         files (1.5 MB); this build is not reproducible and is not cached; check your \
+         .gitignore"
     );
 }
 
 #[test]
 fn warnings_name_the_path_with_control_characters_escaped() {
     let cases = [
+        (
+            OverlayWarning::Submodule(PathBuf::from("lib/sm")),
+            "Skipped changed submodule 'lib/sm' (built at its committed state)",
+        ),
+        (
+            OverlayWarning::GitMetadata(PathBuf::from("a/.GIT/x")),
+            "Skipped untracked path 'a/.GIT/x' (it is inside a .git directory)",
+        ),
         (
             OverlayWarning::Symlink(PathBuf::from("a\u{1b}b")),
             "Skipped untracked symlink 'a\\u{1b}b' (the zip would hold its target's content)",

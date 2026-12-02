@@ -12,7 +12,7 @@ use crate::{Error, Result};
 mod overlay;
 
 pub use overlay::{
-    LARGE_OVERLAY_BYTES, LARGE_UNTRACKED_FILES, Overlay, OverlayStats, OverlayWarning,
+    LARGE_UNTRACKED_BYTES, LARGE_UNTRACKED_FILES, Overlay, OverlayStats, OverlayWarning,
     safe_relative,
 };
 
