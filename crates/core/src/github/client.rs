@@ -4,7 +4,7 @@ use octocrab::Octocrab;
 
 use crate::error::{Error, Result};
 
-use super::models::{PullRequest, Release, ReleaseAsset};
+use super::models::{PullRequest, Release, ReleaseAsset, cross_repository};
 
 /// GitHub API client.
 pub struct GitHubClient {
@@ -61,27 +61,7 @@ impl GitHubClient {
         pr_number: u64,
     ) -> Result<PullRequest> {
         let pr = self.inner.pulls(owner, repo).get(pr_number).await?;
-
-        let title = pr.title.clone().unwrap_or_default();
-
-        let base_branch = pr.base.ref_field.clone();
-
-        let head_branch = pr.head.ref_field.clone();
-        // `head.sha` is a required field on GitHub's PR payload (octocrab types
-        // it as a non-optional String); wrapped in `Some` to keep the model
-        // tolerant of a future absent value.
-        let head_sha = Some(pr.head.sha.clone());
-        let html_url = pr.html_url.map(|url| url.to_string());
-        Ok(PullRequest {
-            number: pr_number,
-            title,
-            base_branch,
-            head_branch,
-            head_sha,
-            owner: owner.to_string(),
-            repo: repo.to_string(),
-            html_url,
-        })
+        Ok(pull_request_from(pr, owner, repo, pr_number))
     }
 
     /// Resolve a commit reference (full or abbreviated SHA) to its full SHA.
@@ -536,6 +516,45 @@ pub(crate) fn is_not_found(error: &Error) -> bool {
     )
 }
 
+/// Map octocrab's pull request payload onto apvm's [`PullRequest`].
+///
+/// Pure (no I/O), so the fork-awareness mapping is unit-testable from a JSON
+/// payload.
+///
+/// # Arguments
+///
+/// * `pr` - The payload GitHub returned
+/// * `owner`, `repo` - The base repository the PR was requested from
+/// * `number` - The requested PR number
+fn pull_request_from(
+    pr: octocrab::models::pulls::PullRequest,
+    owner: &str,
+    repo: &str,
+    number: u64,
+) -> PullRequest {
+    let head_repo = pr.head.repo.as_ref();
+    let is_cross_repository = cross_repository(
+        head_repo.map(|r| r.id.into_inner()),
+        pr.base.repo.as_ref().map(|r| r.id.into_inner()),
+    );
+    PullRequest {
+        number,
+        title: pr.title.unwrap_or_default(),
+        base_branch: pr.base.ref_field.clone(),
+        head_branch: pr.head.ref_field.clone(),
+        // `head.sha` is a required field on GitHub's PR payload (octocrab
+        // types it as a non-optional String); wrapped in `Some` to keep the
+        // model tolerant of a future absent value.
+        head_sha: Some(pr.head.sha.clone()),
+        owner: owner.to_string(),
+        repo: repo.to_string(),
+        html_url: pr.html_url.map(|url| url.to_string()),
+        head_label: pr.head.label.clone(),
+        head_repo_full_name: head_repo.and_then(|r| r.full_name.clone()),
+        is_cross_repository,
+    }
+}
+
 /// The error of a failed [`GitHubClient::get_pull_request`], worded
 /// `Failed to fetch PR #N: <cause>` (as `apvm build` has always shown it):
 /// [`Error::RefNotFound`] when GitHub answered 404 (no such PR, the user's
@@ -557,6 +576,99 @@ pub(crate) fn pr_fetch_error(pr_number: u64, error: &Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An octocrab PR payload with only the fields GitHub always sends plus
+    /// the head/base repos under test (`None` = repo omitted).
+    fn pr_payload(
+        label: Option<&str>,
+        head_repo: Option<(u64, &str)>,
+        base_repo: Option<(u64, &str)>,
+    ) -> octocrab::models::pulls::PullRequest {
+        let repo = |r: Option<(u64, &str)>| {
+            r.map(|(id, full_name)| {
+                serde_json::json!({
+                    "id": id,
+                    "name": full_name.rsplit('/').next(),
+                    "full_name": full_name,
+                    "url": format!("https://api.github.com/repos/{full_name}"),
+                })
+            })
+        };
+        let payload = serde_json::json!({
+            "id": 1,
+            "number": 1177,
+            "url": "https://api.github.com/repos/wp-media/imagify-plugin/pulls/1177",
+            "title": "Fix",
+            "head": { "label": label, "ref": "develop", "sha": "a219de9", "repo": repo(head_repo) },
+            "base": { "label": "wp-media:develop", "ref": "develop", "sha": "f31d733", "repo": repo(base_repo) },
+        });
+        serde_json::from_value(payload).expect("valid PR payload")
+    }
+
+    const BASE: Option<(u64, &str)> = Some((10, "wp-media/imagify-plugin"));
+
+    #[test]
+    fn same_repo_pr_is_not_cross_repository() {
+        let pr = pull_request_from(
+            pr_payload(Some("wp-media:develop"), BASE, BASE),
+            "wp-media",
+            "imagify-plugin",
+            1177,
+        );
+        assert!(!pr.is_cross_repository);
+        assert_eq!(pr.head_label.as_deref(), Some("wp-media:develop"));
+        assert_eq!(
+            pr.head_repo_full_name.as_deref(),
+            Some("wp-media/imagify-plugin")
+        );
+        // The pre-existing fields keep their mapping.
+        assert_eq!(pr.number, 1177);
+        assert_eq!(pr.title, "Fix");
+        assert_eq!(pr.head_branch, "develop");
+        assert_eq!(pr.base_branch, "develop");
+        assert_eq!(pr.head_sha.as_deref(), Some("a219de9"));
+        assert_eq!(
+            (pr.owner.as_str(), pr.repo.as_str()),
+            ("wp-media", "imagify-plugin")
+        );
+    }
+
+    #[test]
+    fn fork_pr_is_cross_repository_with_its_label_and_repo() {
+        let fork = Some((20, "mauroTabsSpaces/imagify-plugin"));
+        let pr = pull_request_from(
+            pr_payload(Some("mauroTabsSpaces:develop"), fork, BASE),
+            "wp-media",
+            "imagify-plugin",
+            1177,
+        );
+        assert!(pr.is_cross_repository);
+        assert_eq!(pr.head_label.as_deref(), Some("mauroTabsSpaces:develop"));
+        assert_eq!(
+            pr.head_repo_full_name.as_deref(),
+            Some("mauroTabsSpaces/imagify-plugin")
+        );
+    }
+
+    #[test]
+    fn deleted_fork_is_cross_repository_and_keeps_its_label() {
+        let pr = pull_request_from(
+            pr_payload(Some("gone:develop"), None, BASE),
+            "wp-media",
+            "imagify-plugin",
+            1177,
+        );
+        assert!(pr.is_cross_repository);
+        assert_eq!(pr.head_label.as_deref(), Some("gone:develop"));
+        assert_eq!(pr.head_repo_full_name, None);
+    }
+
+    #[test]
+    fn missing_base_repo_fails_closed_to_cross_repository() {
+        let pr = pull_request_from(pr_payload(None, BASE, None), "o", "r", 1);
+        assert!(pr.is_cross_repository);
+        assert_eq!(pr.head_label, None);
+    }
 
     #[test]
     fn names_commit_rejects_a_branch_or_tag_the_api_resolved() {

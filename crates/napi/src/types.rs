@@ -267,6 +267,8 @@ pub struct JsResolvedRef {
     /// The detected source type and value.
     pub source: JsRefSource,
     /// The git ref that was checked out (branch name, tag, or commit SHA).
+    /// For a PR from a fork it is the head's `owner:branch` label instead
+    /// (e.g. `"jay23606:fix-x"`), which is not a branch of the base repo.
     pub git_ref: String,
     /// Full commit SHA, if resolved.
     pub commit_sha: Option<String>,
@@ -456,11 +458,13 @@ pub struct JsBuildOutput {
     pub commit: String,
     /// Short commit SHA (7 characters).
     pub commit_short: String,
-    /// Branch name that was checked out.
+    /// Branch name that was checked out (`owner:branch` for a fork PR, as
+    /// `resolvedRef.gitRef`).
     pub branch: String,
     /// Human-readable description of what was built.
     ///
-    /// Example: `"PR #123 @ a1b2c3d"`, `"branch 'develop' @ e4f5g6h"`
+    /// Example: `"PR #123 (branch: feature/x) @ a1b2c3d"`, `"PR #1177 (fork:
+    /// owner:develop) @ a219de9"`, `"branch 'develop' @ e4f5g6h"`
     pub description: String,
     /// `true` when every artifact was served from the cache (no build ran).
     ///
@@ -895,6 +899,7 @@ mod tests {
             source: RefSource::Branch("develop".to_string()),
             git_ref: "develop".to_string(),
             commit_sha: Some("abc1234def".to_string()),
+            fork: None,
         }
     }
 
@@ -1087,6 +1092,7 @@ mod tests {
             source: RefSource::PullRequest(12),
             git_ref: "feature/x".to_string(),
             commit_sha: None,
+            fork: None,
         };
         let mut built = output(pr, vec![artifact(None, 1, ArtifactOrigin::Built)]);
         built.version_override = Some(VersionOverride {
