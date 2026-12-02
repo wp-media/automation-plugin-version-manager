@@ -1,9 +1,12 @@
 //! `apvm.installBuild()`'s options → the core build request and the
-//! install, the variant rules and their `err.code`s, and the re-confirm
-//! gate after bind (`ConfirmationRequired`), with hand-built reasons: the
-//! multisite gate keeps the planner from making a plan that adds one until
-//! P10.2, and napi has no hook to inject a build (a real build needs the
-//! network: the gated `APVM_E2E_BUILD` vitest covers the flow).
+//! install, the variant rules and their `err.code`s, the
+//! `ConfirmationRequired` rejection (hand-built reasons: core tests
+//! `BuiltPackages::bind_gated` on a real multisite plan), and a failure's
+//! run-log note (`err.log`: `Rejection::with_log`'s test in `sites.rs`).
+//! No test builds a `Run`: its JS callback's drop glue needs N-API symbols
+//! a test binary cannot link. napi has no hook to inject a build (a real
+//! build needs the network: the gated `APVM_E2E_BUILD` vitest covers the
+//! flow, `ConfirmationRequired` on a multisite included).
 
 use apvm_core::BindConfirmation;
 use apvm_sites::ops::model::{Activation, IfInstalled, OperationKind, OperationRequest};
@@ -32,7 +35,7 @@ fn request(project: &str, variants: &[&str]) -> BuildPackageRequest {
 fn coded(rejection: Rejection) -> (String, String) {
     match rejection {
         Rejection::Coded { code, message } => (code, message),
-        Rejection::Cancelled => panic!("a coded rejection"),
+        other => panic!("a coded rejection, got {other:?}"),
     }
 }
 
@@ -183,20 +186,87 @@ fn the_variant_rules_reject_invalid_arg_but_a_conflict_variant_conflict() {
     assert_eq!(rocket.len(), 1);
 }
 
+/// A `ConfirmationRequired` core error naming `reasons`.
+fn confirmation(reasons: Vec<BindConfirmation>) -> apvm_core::Error {
+    DeployError::ConfirmationRequired { reasons }.into()
+}
+
 #[test]
-fn a_reason_binding_adds_rejects_confirmation_required_unless_allowed() {
-    assert_eq!(gate(Vec::new(), false), Ok(()));
-    assert_eq!(gate(vec![restore("shop", "a")], true), Ok(()));
-    // Every added reason is named.
-    let refused = gate(vec![restore("shop", "a"), restore("blog", "b")], false);
-    let (code, message) = coded(refused.expect_err("refused"));
+fn a_reason_binding_adds_rejects_confirmation_required_naming_the_option() {
+    let switch = BindConfirmation::NetworkSwitch {
+        site: "blog".into(),
+        sibling: Slug::new("b").expect("slug"),
+    };
+    let (code, message) = coded(core(&confirmation(vec![restore("shop", "a"), switch])));
     assert_eq!(code, "ConfirmationRequired");
+    // Every added reason is named, and what applies it.
     assert!(
         message.contains("site 'shop' re-activates 'a' network-wide")
-            && message.contains("site 'blog' re-activates 'b' network-wide"),
+            && message.contains("site 'blog' switches 'b' off beyond itself"),
         "{message}"
     );
     assert!(message.contains("nothing was changed"), "{message}");
+    assert!(
+        message.ends_with(": pass `allowBindConfirmations: true`"),
+        "{message}"
+    );
+    // Other core errors carry no such hint.
+    let (_, message) = coded(core(&apvm_core::Error::Build("broke".into())));
+    assert!(!message.contains("allowBindConfirmations"), "{message}");
+}
+
+#[test]
+fn a_failure_s_log_code_is_the_snake_case_one_and_its_rejection_the_js_one() {
+    let cases = [
+        (
+            Failure::Core(confirmation(vec![restore("shop", "a")])),
+            "confirmation_required",
+            "ConfirmationRequired",
+        ),
+        (
+            Failure::Core(apvm_core::Error::Build("broke".into())),
+            "build_failed",
+            "GenericFailure",
+        ),
+        (
+            Failure::Core(apvm_core::Error::ProjectNotFound("x".into())),
+            "invalid_input",
+            "InvalidArg",
+        ),
+        (
+            Failure::Sites(apvm_sites::Error::InventoryChanged {
+                path: "inventory.json".into(),
+            }),
+            "inventory_changed",
+            "InventoryChanged",
+        ),
+    ];
+    for (failure, log_code, js_code) in cases {
+        assert_eq!(failure.code(), log_code, "{failure:?}");
+        assert_eq!(coded(failure.rejection()).0, js_code, "{log_code}");
+    }
+}
+
+#[test]
+fn a_failure_is_noted_with_its_snake_case_code_and_the_rejection_s_message() {
+    let lines = std::cell::RefCell::new(Vec::<String>::new());
+    let note = |line: &str| lines.borrow_mut().push(line.to_string());
+    let failure = Failure::Core(confirmation(vec![restore("shop", "a")]));
+    let (code, message) = coded(noted(failure, note));
+    assert_eq!(code, "ConfirmationRequired");
+    assert_eq!(
+        lines.take(),
+        [format!("failed: confirmation_required: {message}")]
+    );
+    let failure = Failure::Sites(apvm_sites::Error::InventoryChanged {
+        path: "inventory.json".into(),
+    });
+    let (code, message) = coded(noted(failure, note));
+    assert_eq!(code, "InventoryChanged");
+    assert_eq!(
+        lines.take(),
+        [format!("failed: inventory_changed: {message}")]
+    );
 }
 
 #[test]
