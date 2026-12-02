@@ -123,8 +123,9 @@ impl Repository {
     /// * `core.attributesFile=` (empty: no global attributes file, on every
     ///   platform, unlike `/dev/null`): a global `* text eol=crlf`, from
     ///   `core.attributesFile` or the default `$XDG_CONFIG_HOME/git/attributes`,
-    ///   overrides both pins above. Only the repository's own attributes
-    ///   apply in the clone.
+    ///   overrides both pins above, so that file is ignored in the clone.
+    ///   The system attributes file and `$GIT_DIR/info/attributes` still
+    ///   apply (stock git's system file only sets diff drivers).
     ///
     /// # Errors
     ///
@@ -1020,7 +1021,8 @@ mod tests {
     /// [`clone_checks_out_lf_whatever_the_global_line_ending_config`]: the
     /// LF files `plain` (no attributes) and `auto` (`text=auto`) on `main`
     /// and on branch `eol` stay LF in apvm's clone and after checking out
-    /// `eol`, while a plain clone gets CRLF.
+    /// `eol`, while a plain clone gets CRLF, and so does one with only the
+    /// `autocrlf`/`eol` pins (proving git read the global attributes file).
     async fn check_clone_keeps_lf() {
         const DATE: &str = "2025-03-01T10:00:00";
         let origin = make_remote_repo();
@@ -1050,6 +1052,25 @@ mod tests {
         assert!(
             has_crlf(probe.path(), "plain") && has_crlf(probe.path(), "auto"),
             "fixture: the global config must give a plain clone CRLF"
+        );
+        let pinned_probe = TempDir::new().unwrap();
+        git(
+            pinned_probe.path(),
+            &[
+                "clone",
+                "--quiet",
+                "--config",
+                "core.autocrlf=false",
+                "--config",
+                "core.eol=lf",
+                &file_url(&origin),
+                ".",
+            ],
+            DATE,
+        );
+        assert!(
+            has_crlf(pinned_probe.path(), "plain") && has_crlf(pinned_probe.path(), "auto"),
+            "fixture: the global attributes file must give CRLF despite the eol pins"
         );
 
         let (_holder, repo) = clone_of(&origin).await;
