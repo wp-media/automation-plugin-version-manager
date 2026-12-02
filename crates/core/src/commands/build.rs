@@ -199,7 +199,8 @@ impl WarmRequest {
     ///   an output directory;
     /// - `no_cache = false` — warming must consult and populate the cache.
     ///
-    /// `fork_approval` carries over unchanged: warming is gated like a build.
+    /// `fork_approval` carries over unchanged, though a fork PR warm is
+    /// refused before the gate (fork builds are never cached).
     pub(crate) fn into_build_request(self) -> BuildRequest {
         BuildRequest {
             project: self.project,
@@ -690,8 +691,8 @@ async fn checkout_pull_request(
 /// The commit to build for PR `number` once its head ref is fetched:
 /// `head_sha` when the clone has it; otherwise the fetched head
 /// (`refs/apvm/pull/<N>`), with a [`BuildEvent::Warning`] when `head_sha`
-/// was known (the PR moved since it was resolved), and an error instead
-/// for a fork PR.
+/// was known (the PR moved since it was resolved, or GitHub's ref lags
+/// behind its API), and an error instead for a fork PR.
 ///
 /// # Arguments
 ///
@@ -723,9 +724,9 @@ async fn pull_request_target(
         }
         if is_fork {
             return Err(Error::Git(format!(
-                "PR #{number} moved since it was resolved: commit {} is no longer on origin; \
-                 a fork PR builds only the commit it was approved at, so run the command \
-                 again to review its current head",
+                "PR #{number}: the fetched refs/pull/{number}/head doesn't contain approved \
+                 commit {} (the PR was pushed to, or GitHub hasn't updated the ref yet); a \
+                 fork PR builds only the commit it was approved at: re-run to resolve it again",
                 short_sha(sha)
             )));
         }
@@ -749,10 +750,10 @@ fn short_sha(sha: &str) -> &str {
     sha.get(..7).unwrap_or(sha)
 }
 
-/// Refuse to warm the cache with a fork PR, before cloning: fork builds are
-/// never stored ([`trust::is_cacheable`]), so building one only to drop it
-/// would run its scripts for nothing. (A fork PR whose commit is already
-/// fully cached was served by the fast path before this point.)
+/// Refuse to warm the cache with a fork PR, before the trust gate: fork
+/// builds are never stored ([`trust::is_cacheable`]), so a fork warm gains
+/// nothing (anything cached at its commit came from a non-fork build) and
+/// asking for an approval first would only lead to this refusal.
 ///
 /// # Arguments
 ///
@@ -763,15 +764,15 @@ fn short_sha(sha: &str) -> &str {
 ///
 /// [`Error::Cache`] naming the PR and the fork when warming a fork PR;
 /// `Ok(())` otherwise.
-fn refuse_uncacheable_warm(resolved: &ResolvedRef, warm_cache: bool) -> Result<()> {
+fn refuse_fork_warm(resolved: &ResolvedRef, warm_cache: bool) -> Result<()> {
     let Some(fork) = resolved.fork.as_ref().filter(|_| warm_cache) else {
         return Ok(());
     };
     // Escaped: the label and repo come from GitHub.
     let origin = crate::error::fork_origin(fork.head_label.as_deref(), fork.head_repo.as_deref());
     Err(Error::Cache(format!(
-        "{} comes from a fork ({origin}); fork builds are never cached, so it can't be \
-         warmed: build it instead",
+        "{} comes from a fork ({origin}); fork builds are never cached, so there is \
+         nothing to warm: build it instead",
         resolved.source.description()
     )))
 }
@@ -964,15 +965,15 @@ impl<'a> BuildCommand<'a> {
     /// 2. Early GitHub resolution (`try_early_resolve_github_ref`).
     /// 3. Release refs short-circuit to `download_release`.
     /// 4. Reference resolution (`resolve_reference`), reported as
-    ///    [`BuildEvent::ReferenceResolved`], then the trust gate
+    ///    [`BuildEvent::ReferenceResolved`]; a fork PR warm is refused here
+    ///    (fork builds are never cached), then the trust gate
     ///    ([`ensure_fork_approved`] with the request's [`ForkApproval`]): an
     ///    unapproved fork PR stops here, before the cache.
     /// 5. Pre-clone cache fast path (`try_cache_fast_path`) — a full hit
     ///    returns here without cloning.
     /// 6. Clone → checkout → build → collect (`run_clone_build`), which also
     ///    does post-checkout partial reuse and best-effort cache warming (both
-    ///    skipped for an approved fork PR, which is never cached; warming
-    ///    one is refused before cloning).
+    ///    skipped for an approved fork PR, which is never cached).
     ///
     /// # Warm mode
     ///
@@ -1073,19 +1074,21 @@ impl<'a> BuildCommand<'a> {
     /// then serve it from the cache or clone and build it (steps 4–6 of
     /// [`execute`](Self::execute)).
     ///
-    /// The trust gate ([`ensure_fork_approved`]) runs right after
-    /// [`BuildEvent::ReferenceResolved`] and **before** the cache fast path,
-    /// so build and warm share it and even a fully cached fork PR needs the
-    /// request's approval. The cache itself holds no trust: reading a full
+    /// A fork PR warm is refused first ([`refuse_fork_warm`]: fork builds are
+    /// never cached). The trust gate ([`ensure_fork_approved`]) then runs
+    /// right after [`BuildEvent::ReferenceResolved`] and **before** the cache
+    /// fast path, so even a fully cached fork PR needs the request's
+    /// approval. The cache itself holds no trust: reading a full
     /// hit for an approved fork commit is safe only because fork builds are
     /// never stored (`run_clone_build`, [`trust::is_cacheable`]), so
     /// anything cached at that commit was built from the registry repo.
     ///
     /// # Errors
     ///
+    /// [`Error::Cache`] when warming a fork PR, and
     /// [`Error::ForkNotApproved`] / [`Error::ForkApprovalStale`] from the
-    /// gate (nothing served, cloned or run); otherwise any error of
-    /// `run_clone_build`.
+    /// gate (in both cases nothing served, cloned or run); otherwise any
+    /// error of `run_clone_build`.
     async fn build_resolved(
         &self,
         request: &BuildRequest,
@@ -1100,6 +1103,10 @@ impl<'a> BuildCommand<'a> {
         reporter.report(&BuildEvent::ReferenceResolved {
             resolved: resolved.clone(),
         });
+
+        // A fork warm could only be dropped: refuse it before asking for an
+        // approval that could not help.
+        refuse_fork_warm(&resolved, warm_cache)?;
 
         // Trust gate: a fork PR needs the caller's approval for this exact
         // commit, even when that commit is cached. Fork-built code can't
@@ -1374,10 +1381,8 @@ impl<'a> BuildCommand<'a> {
     ///
     /// # Errors
     ///
-    /// [`Error::Cache`] when warming a fork PR, before any clone or progress
-    /// event ([`refuse_uncacheable_warm`]); otherwise any clone, checkout
-    /// (including a HEAD that is not the commit to build), build, collect or
-    /// cache error.
+    /// Any clone, checkout (including a HEAD that is not the commit to
+    /// build), build, collect or cache error.
     async fn run_clone_build(
         &self,
         request: &BuildRequest,
@@ -1386,7 +1391,6 @@ impl<'a> BuildCommand<'a> {
         reporter: &dyn ProgressReporter,
         warm_cache: bool,
     ) -> Result<BuildOutput> {
-        refuse_uncacheable_warm(&resolved, warm_cache)?;
         let output_dir = request.output_dir.as_path();
         let builder = project_info.builder.as_ref();
         let variants = request.variant_refs();
@@ -2582,17 +2586,15 @@ mod tests {
 
     #[tokio::test]
     async fn the_fork_gate_runs_before_the_cache_fast_path() {
-        for warm in [false, true] {
-            let (result, events) = build_fork(ForkApproval::Deny, true, warm).await;
-            assert!(
-                matches!(&result, Err(Error::ForkNotApproved { pr: 9172, commit: Some(c), .. }) if c == TEST_SHA),
-                "a full cache hit must not stand in for an approval: {result:?}"
-            );
-            // The reference is reported first (front ends show which PR it
-            // is), and nothing after it: no cache check, no clone.
-            assert_eq!(events.len(), 1, "{events:?}");
-            assert!(matches!(events[0], BuildEvent::ReferenceResolved { .. }));
-        }
+        let (result, events) = build_fork(ForkApproval::Deny, true, false).await;
+        assert!(
+            matches!(&result, Err(Error::ForkNotApproved { pr: 9172, commit: Some(c), .. }) if c == TEST_SHA),
+            "a full cache hit must not stand in for an approval: {result:?}"
+        );
+        // The reference is reported first (front ends show which PR it
+        // is), and nothing after it: no cache check, no clone.
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(matches!(events[0], BuildEvent::ReferenceResolved { .. }));
     }
 
     #[tokio::test]
@@ -2613,41 +2615,44 @@ mod tests {
             ForkApproval::Commit(TEST_SHA.to_string()),
             ForkApproval::Any,
         ];
-        for (approval, warm) in approvals
-            .into_iter()
-            .flat_map(|a| [(a.clone(), false), (a, true)])
-        {
-            let (result, _) = build_fork(approval.clone(), true, warm).await;
-            let output = result.unwrap_or_else(|e| panic!("{approval:?} warm={warm}: {e}"));
-            assert!(output.from_cache(), "{approval:?} warm={warm}");
+        for approval in approvals {
+            let (result, _) = build_fork(approval.clone(), true, false).await;
+            let output = result.unwrap_or_else(|e| panic!("{approval:?}: {e}"));
+            assert!(output.from_cache(), "{approval:?}");
         }
     }
 
     #[tokio::test]
-    async fn warming_an_uncached_fork_is_refused_before_cloning() {
-        // Fork builds are never stored, so a warm would run the fork's
-        // scripts for nothing (a fully cached commit is served above).
-        let (result, events) = build_fork(ForkApproval::Any, false, true).await;
-        match result {
-            Err(Error::Cache(message)) => {
-                assert!(
-                    message.contains("PR #9172 comes from a fork (jay23606:feature)"),
-                    "{message}"
-                );
-                assert!(message.contains("can't be warmed"), "{message}");
-            }
-            other => panic!("expected the warm refusal, got {other:?}"),
-        }
-        let cloned = events.iter().any(|event| {
-            matches!(
-                event,
-                BuildEvent::PhaseStarted {
-                    phase: BuildPhase::Clone,
-                    ..
+    async fn every_fork_warm_is_refused_before_the_trust_gate() {
+        // Fork builds are never stored, so a warm gains nothing (a cached
+        // commit came from a non-fork build): refused whatever the approval
+        // and the cache, before asking for an approval or cloning.
+        let approvals = [
+            ForkApproval::Deny,
+            ForkApproval::Commit(TEST_SHA.to_string()),
+            ForkApproval::Any,
+        ];
+        for (approval, cached) in approvals
+            .into_iter()
+            .flat_map(|a| [(a.clone(), false), (a, true)])
+        {
+            let (result, events) = build_fork(approval.clone(), cached, true).await;
+            match result {
+                Err(Error::Cache(message)) => {
+                    assert!(
+                        message.contains("PR #9172 comes from a fork (jay23606:feature)"),
+                        "{message}"
+                    );
+                    assert!(message.contains("nothing to warm"), "{message}");
                 }
-            )
-        });
-        assert!(!cloned, "nothing may be cloned: {events:?}");
+                other => {
+                    panic!("{approval:?} cached={cached}: expected the warm refusal, got {other:?}")
+                }
+            }
+            // Only the reference was reported: no cache check, no clone.
+            assert_eq!(events.len(), 1, "{approval:?} cached={cached}: {events:?}");
+            assert!(matches!(events[0], BuildEvent::ReferenceResolved { .. }));
+        }
     }
 
     #[tokio::test]
@@ -4082,12 +4087,13 @@ mod tests {
         let message = err.to_string();
         assert!(
             message.contains(&format!(
-                "PR #7 moved since it was resolved: commit {} is no longer on origin",
+                "PR #7: the fetched refs/pull/7/head doesn't contain approved commit {} \
+                 (the PR was pushed to, or GitHub hasn't updated the ref yet)",
                 &resolved[..7]
             )),
             "{message}"
         );
-        assert!(message.contains("approved at"), "{message}");
+        assert!(message.contains("re-run to resolve it again"), "{message}");
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(repo.get_head_commit().await.unwrap(), head_before);
     }
@@ -4188,15 +4194,13 @@ mod tests {
     #[test]
     fn warming_is_refused_for_fork_prs_only() {
         let fork = pull_request(7, "a\u{202e}b", Some(TEST_SHA), true);
-        let err = refuse_uncacheable_warm(&fork, true)
-            .unwrap_err()
-            .to_string();
+        let err = refuse_fork_warm(&fork, true).unwrap_err().to_string();
         // GitHub-controlled names are escaped (no terminal reordering).
         assert!(err.contains("(me:a\\u{202e}b)"), "{err:?}");
-        assert!(refuse_uncacheable_warm(&fork, false).is_ok(), "a build");
+        assert!(refuse_fork_warm(&fork, false).is_ok(), "a build");
         let same_repo = pull_request(7, "x", Some(TEST_SHA), false);
-        assert!(refuse_uncacheable_warm(&same_repo, true).is_ok());
-        assert!(refuse_uncacheable_warm(&unverified_commit("deadbeef"), true).is_ok());
+        assert!(refuse_fork_warm(&same_repo, true).is_ok());
+        assert!(refuse_fork_warm(&unverified_commit("deadbeef"), true).is_ok());
     }
 
     #[test]
@@ -4344,6 +4348,95 @@ mod tests {
         );
         assert_eq!(paths_named(cache.path(), &head[..7]), Vec::<PathBuf>::new());
         assert!(!hit, "a later commit:<sha> request must miss");
+    }
+
+    /// Build PR 7 of `origin`, resolved without a head SHA (so the pre-clone
+    /// fast path can't run and only post-checkout partial reuse could use
+    /// the cache), approved with [`ForkApproval::Any`], over a store already
+    /// holding a reusable build of its fetched `tip`.
+    ///
+    /// # Returns
+    ///
+    /// The output and the delivered `plugin.zip`'s bytes.
+    async fn build_pr_over_a_cached_copy(
+        origin: &TempDir,
+        tip: &str,
+        fork: bool,
+    ) -> (BuildOutput, Vec<u8>) {
+        use crate::git::testutil::file_url;
+        let cache = TempDir::new().unwrap();
+        let store = Arc::new(ArtifactStore::open(cache.path()).unwrap());
+        let src = TempDir::new().unwrap();
+        let file = src.path().join("plugin.zip");
+        std::fs::write(&file, b"cached-plugin-bytes").unwrap();
+        let metadata = BuildMetadata::new(
+            "test",
+            "1.0.0",
+            apvm_storage::BuildSource::Commit(tip.to_string()),
+            tip,
+            None,
+        );
+        let artifact = SourceArtifact {
+            variant_id: None,
+            path: file,
+            target_name: "plugin.zip".to_string(),
+        };
+        store.store(&metadata, &[artifact]).unwrap();
+        let mut project = single_output_project("test", Box::new(SourceBuilder));
+        project.repo_url = file_url(origin);
+        let mut registry = ProjectRegistry::new();
+        registry.register(project);
+        let config = Config::new(cache.path().to_path_buf());
+        let github = GitHubClient::anonymous().unwrap();
+        let cmd = BuildCommand::new(&github, &registry, &config, Some(store));
+        let out = TempDir::new().unwrap();
+        let request = BuildRequest::new("test", "pr:7", out.path())
+            .version(Some("1.0.0".to_string()))
+            .fork_approval(ForkApproval::Any);
+
+        let output = cmd
+            .build_resolved(
+                &request,
+                registry.get("test").unwrap(),
+                pull_request(7, "feature", None, fork),
+                &NullReporter,
+                false,
+            )
+            .await
+            .unwrap();
+
+        let delivered = std::fs::read(out.path().join("plugin.zip")).unwrap();
+        (output, delivered)
+    }
+
+    #[tokio::test]
+    async fn an_approved_fork_build_never_reuses_cached_variants() {
+        // A cached build at the fork's commit came from a non-fork build,
+        // but a fork build must not touch the cache after checkout at all.
+        use crate::git::testutil::{make_bare_remote_repo, set_pull_head};
+        let origin = make_bare_remote_repo();
+        let tip = set_pull_head(origin.path(), 7, "fork work");
+
+        let (output, delivered) = build_pr_over_a_cached_copy(&origin, &tip, true).await;
+
+        assert_eq!(output.commit, tip);
+        let origins: Vec<_> = output.result.artifacts.iter().map(|a| a.origin).collect();
+        assert_eq!(origins, [ArtifactOrigin::Built]);
+        assert_ne!(delivered, b"cached-plugin-bytes", "built, not reused");
+    }
+
+    #[tokio::test]
+    async fn a_same_repo_pr_build_reuses_cached_variants() {
+        // Control for the test above: the cached copy is reusable.
+        use crate::git::testutil::{make_bare_remote_repo, set_pull_head};
+        let origin = make_bare_remote_repo();
+        let tip = set_pull_head(origin.path(), 7, "same-repo work");
+
+        let (output, delivered) = build_pr_over_a_cached_copy(&origin, &tip, false).await;
+
+        let origins: Vec<_> = output.result.artifacts.iter().map(|a| a.origin).collect();
+        assert_eq!(origins, [ArtifactOrigin::Cache]);
+        assert_eq!(delivered, b"cached-plugin-bytes");
     }
 
     #[tokio::test]

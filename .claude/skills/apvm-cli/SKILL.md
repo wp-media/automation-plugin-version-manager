@@ -107,7 +107,7 @@ Build a plugin from a git reference. This is the primary command.
 The header's `Reference:` line shows what the ref resolved to, e.g.
 `PR #123 (branch: feature/x) @ abc1234`; a PR from a fork shows the fork's
 `owner:branch`: `PR #1177 (fork: mauroTabsSpaces:develop) @ a219de9`.
-A fork PR asks first, even when cached, before anything is cloned or run:
+A fork PR build asks first, even when cached, before anything is cloned or run:
 building it runs the fork's own npm/composer scripts with your permissions.
 apvm prints `⚠  PR #N comes from a fork (owner/repo), not from <owner/repo>.`,
 what that means and the commit, then `Build it? [y/N]` (default No; only `y`
@@ -116,19 +116,20 @@ moved meanwhile, `PR #N changed since you approved it (abc1234 → def5678);
 run the command again`. Without a terminal (stdin or stderr redirected) it fails with `PR #N is from a
 fork; re-run with --trust-fork to build it`; `--trust-fork` builds without
 asking. An approved fork build runs without credential variables and is
-never stored in the cache (a cached build of its commit is still served), so
-`--warm-cache` of an uncached fork PR fails with `Cache error: PR #N comes from
-a fork (owner:branch); fork builds are never cached, so it can't be warmed:
-build it instead`. `apvm wp install` can't approve: a fork PR there fails with
-`build_failed`.
+never stored in the cache (a cached build of its commit is still served).
+`--warm-cache` of a fork PR is therefore refused before any question, whatever
+the cache holds: `Cache error: PR #N comes from a fork (owner:branch); fork
+builds are never cached, so there is nothing to warm: build it instead`.
+`apvm wp install` can't approve: a fork PR there fails with `build_failed`.
 
 Every PR (fork or not; open, closed or merged; branch deleted or not) is built
 from GitHub's `refs/pull/<N>/head`, at the head commit resolved before cloning,
 and HEAD is verified after checkout. A same-repo PR pushed to since it was
 resolved builds its new head with a warning (`PR #N moved since it was
-resolved; building its current head <sha>`); a fork PR fails instead (`PR #N
-moved since it was resolved: commit <sha> is no longer on origin; …`): only
-the approved commit is ever built.
+resolved; building its current head <sha>`); a fork PR fails instead (`PR #N:
+the fetched refs/pull/N/head doesn't contain approved commit <sha> (the PR was
+pushed to, or GitHub hasn't updated the ref yet); …`): only the approved commit
+is ever built.
 
 After a build you get: `Build complete: ...`, `Commit: <short>`, `Version: ...`,
 a per-artifact provenance line (`built` / `cache` / `downloaded`), and a
@@ -968,13 +969,13 @@ so a stale token never breaks a public build's clone.
 | `⚠ the artifact cache at <dir> is unavailable: …` (during `build`) | The cache dir cannot be used (permissions, a file in the path, someone else's data, a newer apvm's DB). The build still succeeds, uncached. Fix or re-point the cache dir (see the next rows). |
 | `… refusing to use <dir> as an artifact store: it is not an apvm cache, yet already contains '<entry>' …` | The cache dir holds other data: anything at all when a cache would be created there, or store-shaped dirs without apvm's `.apvm.lock` file (whatever `apvm.db` holds). Nothing was changed. Point the cache at a new or empty directory (source: `APVM_CACHE_DIR` if set, else config `cache-dir`, else `~/.apvm/cache`). |
 | `Error: IO error: cannot access cache directory '<path>': …` / `… is a symbolic link to a missing target` | `<path>` is the effective cache dir (as above). One of its components is a regular file, a parent can't be traversed, or the dir is a dangling symlink. Fix or re-point it — note `apvm config get cache-dir` shows the config/default only, not `APVM_CACHE_DIR`. On Windows such a path may just print "Cache is empty". |
-| `Error: PR #N is from a fork; re-run with --trust-fork to build it` (`build`, `--warm-cache`) | The PR's code lives in another repository and stdin is not a terminal, so nobody could approve it. Nothing was served, cloned or run. Pass `--trust-fork` only if you trust that code (it runs its npm/composer scripts as you). |
+| `Error: PR #N is from a fork; re-run with --trust-fork to build it` (`build`) | The PR's code lives in another repository and stdin is not a terminal, so nobody could approve it. Nothing was served, cloned or run. Pass `--trust-fork` only if you trust that code (it runs its npm/composer scripts as you). |
 | `Error: PR #N is from a fork and was not approved; nothing was built` | You answered anything but `y`/`yes` to `Build it? [y/N]`. |
 | `Error: PR #N is from a fork and its head commit is unknown, so it can't be approved for one commit; …` | GitHub gave no head commit; an approval binds one commit, so only `--trust-fork` builds it. |
 | `Error: PR #N changed since you approved it (abc1234 → def5678); run the command again` | The PR got a new push between your yes and the build; nothing unapproved was built. Re-run and review the new commit. |
 | `Error: PR #N comes from a fork (owner:branch), not from the project's repository, and was not approved: … Commit: <sha>` (`wp install`: `build_failed`) | `wp install` can't approve fork code (no `--trust-fork` there). Nothing was served, cloned or run. Build it with `apvm build … --trust-fork` and install the zip with `--zip`. |
-| `Error: Git error: PR #N moved since it was resolved: commit <sha> is no longer on origin; a fork PR builds only the commit it was approved at, …` | The fork PR was force-pushed between resolving (and approving) and fetching; the new head was not built. Re-run to review and approve it. (A same-repo PR builds its new head with a `⚠ PR #N moved …` warning instead.) |
-| `Error: Cache error: PR #N comes from a fork (owner:branch); fork builds are never cached, so it can't be warmed: build it instead` (`--warm-cache`) | Fork builds are never stored (the cache holds no trust), so warming one would run its scripts for nothing; nothing was cloned or run. Build it without `--warm-cache`. A commit already fully cached is served. |
+| `Error: Git error: PR #N: the fetched refs/pull/N/head doesn't contain approved commit <sha> (the PR was pushed to, or GitHub hasn't updated the ref yet); …` | The fork PR got a new push between resolving (and approving) and fetching, or GitHub's ref still lags behind its API; nothing was built. Re-run to resolve it again (and review a new head). (A same-repo PR builds the fetched head with a `⚠ PR #N moved …` warning instead.) |
+| `Error: Cache error: PR #N comes from a fork (owner:branch); fork builds are never cached, so there is nothing to warm: build it instead` (`--warm-cache`) | Fork builds are never stored (the cache holds no trust), so a fork warm gains nothing; it is refused before any approval question, nothing was cloned or run. Build it without `--warm-cache` (a cached build of its commit is still served). |
 | `Error: Git error: checked out <sha> but expected <sha>` (`build`, PR or commit ref) | After checkout HEAD was not the commit resolved (or approved), so nothing was built. Re-run; if it repeats, check the git setup (hooks, `core.hooksPath`). |
 | `Error: Git error: Failed to fetch PR #N: …` / `… Failed to check commit '<ref>': …` (`build`, `wp install`, a bare reference) | GitHub failed without confirming the PR or commit is absent (network, token, rate limit, outage); retry or fix the token. A confirmed miss reads `Could not resolve '<ref>' …` (`invalid_input` in `wp install`). |
 | `… terminal prompts disabled` followed by `hint: the GitHub token was rejected (invalid or expired)` (`build` of a private plugin) | GitHub refused the token. Fix or refresh it (`apvm config set token …`, `GITHUB_TOKEN`, `gh auth login`). |

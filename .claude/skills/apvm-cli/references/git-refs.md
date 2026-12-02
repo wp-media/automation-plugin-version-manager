@@ -131,7 +131,7 @@ For PRs it adds the source branch; a PR from a fork shows the fork's
   Reference: PR #1177 (fork: mauroTabsSpaces:develop) @ a219de9
 ```
 
-A fork PR asks first, even when cached, before anything is cloned or run:
+A fork PR build asks first, even when cached, before anything is cloned or run:
 building it runs the fork's own npm/composer scripts with your permissions.
 apvm prints `⚠  PR #N comes from a fork (owner/repo), not from <owner/repo>.`,
 what that means and the commit, then `Build it? [y/N]` (default No; only `y`
@@ -140,19 +140,20 @@ moved meanwhile, `PR #N changed since you approved it (abc1234 → def5678);
 run the command again`. Without a terminal (stdin or stderr redirected) it fails with `PR #N is from a
 fork; re-run with --trust-fork to build it`; `--trust-fork` builds without
 asking. An approved fork build runs without credential variables and is
-never stored in the cache (a cached build of its commit is still served), so
-`--warm-cache` of an uncached fork PR fails with `Cache error: PR #N comes from
-a fork (owner:branch); fork builds are never cached, so it can't be warmed:
-build it instead`. `apvm wp install` can't approve: a fork PR there fails with
-`build_failed`.
+never stored in the cache (a cached build of its commit is still served).
+`--warm-cache` of a fork PR is therefore refused before any question, whatever
+the cache holds: `Cache error: PR #N comes from a fork (owner:branch); fork
+builds are never cached, so there is nothing to warm: build it instead`.
+`apvm wp install` can't approve: a fork PR there fails with `build_failed`.
 
 Every PR (fork or not; open, closed or merged; branch deleted or not) is built
 from GitHub's `refs/pull/<N>/head`, at the head commit resolved before cloning,
 and HEAD is verified after checkout. A same-repo PR pushed to since it was
 resolved builds its new head with a warning (`PR #N moved since it was
-resolved; building its current head <sha>`); a fork PR fails instead (`PR #N
-moved since it was resolved: commit <sha> is no longer on origin; …`): only
-the approved commit is ever built.
+resolved; building its current head <sha>`); a fork PR fails instead (`PR #N:
+the fetched refs/pull/N/head doesn't contain approved commit <sha> (the PR was
+pushed to, or GitHub hasn't updated the ref yet); …`): only the approved commit
+is ever built.
 
 For releases (no commit yet):
 
