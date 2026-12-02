@@ -4,8 +4,9 @@
 # check-pins, pin-watch.sh's issue handling. Sourced by self-test.sh, whose WORK, HERE
 # and assertion helpers (eq, truth, falsity, fail) it uses; entry point: pins.
 #
-# A stub curl serves $STUB_FILES/<the URL's last part> or fails like a network error
-# (exit 7), and hands file:// URLs to the real curl; a stub gh logs its calls.
+# A stub curl logs its arguments, serves $STUB_FILES/<the URL's last part> or fails like
+# a network error (exit 7), and hands file:// URLs to the real curl; a stub gh logs its
+# calls and fails the one named by GH_FAIL (`issue list`, `issue edit`, …).
 
 APVM_QA="$HERE/../apvm-qa.sh"
 PIN_WATCH="$HERE/../pin-watch.sh"
@@ -28,6 +29,7 @@ make_stubs() {
 	mkdir -p "$WORK/bin" "$WORK/files"
 	cat >"$WORK/bin/curl" <<'STUB'
 #!/bin/sh
+printf '%s\n' "$*" >>"$CURL_LOG"
 for url; do :; done
 case $url in file://*) exec "$REAL_CURL" "$@" ;; esac
 dest=
@@ -41,6 +43,7 @@ STUB
 	cat >"$WORK/bin/gh" <<'STUB'
 #!/bin/sh
 printf '%s\n' "$*" >>"$GH_LOG"
+[ "$1 $2" != "$GH_FAIL" ] || { echo "stub gh: $GH_FAIL failed" >&2; exit 1; }
 case "$1 $2" in
 "issue list") [ -z "${STUB_ISSUE:-}" ] || echo "$STUB_ISSUE" ;;
 "issue view") cat "$STUB_BODY" ;;
@@ -55,6 +58,14 @@ STUB
 	H_ALPHA=sha256:$(sha "$WORK/files/alpha.1.0.zip" 256)
 	H_PHAR=$(sha "$WORK/files/wp-cli-9.9.9.phar" 512)
 	REAL_CURL=$(command -v curl)
+	GH_FAIL=''
+	# Hash tools that fail (after printing a well-formed digest), or succeed printing nothing.
+	mkdir -p "$WORK/hash-fails" "$WORK/hash-empty" "$WORK/hash-short"
+	for _bits in 256 512; do
+		printf '#!/bin/sh\necho "%s  -"\nexit 1\n' "$(zeros $((_bits / 4)) 0)" >"$WORK/hash-fails/sha${_bits}sum"
+		printf '#!/bin/sh\nexit 0\n' >"$WORK/hash-empty/sha${_bits}sum"
+	done
+	chmod +x "$WORK"/hash-fails/* "$WORK"/hash-empty/*
 }
 
 # write_fixtures [ALPHA_PIN] — the fixture lock (core, a shipped plugin, a zip, a git row)
@@ -74,22 +85,51 @@ write_fixtures() {
 
 # run_cmd CMD… — runs CMD with the stubs first in PATH; sets R_RC, R_OUT and R_ERR.
 run_cmd() {
+	: >"$WORK/curl.log"
 	REAL_CURL=$REAL_CURL PATH="$WORK/bin:$PATH" STUB_FILES="$WORK/files" GH_LOG="$WORK/gh.log" STUB_BODY="$WORK/body" \
-		"$@" >"$WORK/out" 2>"$WORK/err"
+		GH_FAIL=$GH_FAIL CURL_LOG="$WORK/curl.log" "$@" >"$WORK/out" 2>"$WORK/err"
 	R_RC=$?
 	R_OUT=$(cat "$WORK/out")
 	R_ERR=$(cat "$WORK/err")
 }
 
-# run_lib FUNCTION ARG… — calls one apvm-qa.sh function (sourced, APVM_QA_LIB=1).
-run_lib() {
+# run_lib_in DIR FUNCTION ARG… — calls one apvm-qa.sh function (sourced, APVM_QA_LIB=1),
+# DIR (fake hash tools; empty: none) first in PATH.
+run_lib_in() {
+	_dir=$1
+	shift
 	# shellcheck disable=SC2016 # $1 expands in the inner bash
-	run_cmd env APVM_QA_LIB=1 bash -c '. "$1"; shift; "$@"' _ "$APVM_QA" "$@"
+	run_cmd env PATH="${_dir:+$_dir:}$WORK/bin:$PATH" APVM_QA_LIB=1 bash -c '. "$1"; shift; "$@"' _ "$APVM_QA" "$@"
 }
 
-# check_pins_run — runs check-pins on the fixtures.
+# run_lib FUNCTION ARG… — run_lib_in with the real hash tools.
+run_lib() { run_lib_in '' "$@"; }
+
+# check_pins_run [DIR] — runs check-pins on the fixtures, DIR (fake hash tools) first in
+# PATH when given.
 check_pins_run() {
-	run_cmd bash "$APVM_QA" check-pins "$WORK/lock" "$WORK/Dockerfile"
+	run_cmd env PATH="${1:+$1:}$WORK/bin:$PATH" bash "$APVM_QA" check-pins "$WORK/lock" "$WORK/Dockerfile"
+}
+
+# curl_limits NAME — prints apvm-qa.sh's curl limit array NAME, space-separated.
+curl_limits() {
+	# shellcheck disable=SC2016 # expands in the inner bash
+	APVM_QA_LIB=1 bash -c '. "$1"; declare -n a=$2; printf "%s\n" "${a[*]}"' _ "$APVM_QA" "$1"
+}
+
+# limit_of LIMITS FLAG — prints the value after FLAG in LIMITS (space-separated).
+limit_of() {
+	# shellcheck disable=SC2086 # split on purpose
+	set -- "$2" $1
+	_flag=$1
+	shift
+	while [ $# -gt 1 ]; do
+		[ "$1" != "$_flag" ] || {
+			echo "$2"
+			return
+		}
+		shift
+	done
 }
 
 # fetch_tests — fetch_pinned's match, mismatch, failed download and refused pins; the
@@ -124,8 +164,25 @@ apvm-qa:   actual:   $_good"
 	falsity 'fetch_pinned refused pin: dest not written' test -e "$WORK/dest"
 	run_lib fetch_zip "file://$WORK/src" "sha512:$(zeros 128 1)" "$WORK/dest"
 	truth 'fetch_zip refuses a sha512 pin' has "$R_RC:$R_ERR" '1:apvm-qa: a zip needs a sha256: checksum'
+	run_lib_in "$WORK/hash-fails" fetch_pinned "file://$WORK/src" "$_good" "$WORK/dest"
+	truth 'fetch_pinned failing hash tool: refused' has "$R_RC:$R_ERR" "1:apvm-qa: cannot hash file://$WORK/src (sha256sum failed)"
+	falsity 'fetch_pinned failing hash tool: dest not written' test -e "$WORK/dest"
+	falsity 'fetch_pinned failing hash tool: no .part left' test -e "$WORK/dest.part"
+	run_lib fetch_pinned https://example.test/alpha.1.0.zip "$H_ALPHA" "$WORK/dest"
+	truth 'fetch_pinned passes the build curl limits' has "$(cat "$WORK/curl.log")" "$(curl_limits BUILD_CURL_LIMITS)"
+	rm -f "$WORK/dest"
 	run_lib digest_of sha256:x "$WORK/src"
 	eq 'digest_of' "$R_OUT" "$_good"
+	run_lib_in "$WORK/hash-fails" digest_of sha256:x "$WORK/src"
+	eq 'digest_of failing tool: status 1, no output' "$R_RC:$R_OUT" 1:
+	run_lib_in "$WORK/hash-empty" digest_of sha256:x "$WORK/src"
+	eq 'digest_of empty digest: status 1, no output' "$R_RC:$R_OUT" 1:
+	printf '#!/bin/sh\necho abc\n' >"$WORK/hash-short/sha256sum"
+	chmod +x "$WORK/hash-short/sha256sum"
+	run_lib_in "$WORK/hash-short" digest_of sha256:x "$WORK/src"
+	eq 'digest_of digest of the wrong length: status 1' "$R_RC:$R_OUT" 1:
+	run_lib digest_of md5:x "$WORK/src"
+	eq 'digest_of another algorithm: status 1' "$R_RC:$R_OUT" 1:
 	run_lib wp_cli_pin 2.12.0 "$(zeros 128 0)"
 	eq 'wp_cli_pin' "$R_OUT" "https://github.com/wp-cli/wp-cli/releases/download/v2.12.0/wp-cli-2.12.0.phar sha512:$(zeros 128 0)"
 	run_lib wp_cli_pin 2.12 "$(zeros 128 0)"
@@ -177,6 +234,28 @@ skip      helper"
 	printf 'FROM scratch\n' >"$WORK/Dockerfile"
 	check_pins_run
 	truth 'check-pins refuses a missing ARG' has "$R_RC:$R_ERR" "1:apvm-qa: $WORK/Dockerfile needs exactly one 'ARG WP_CLI_VERSION=<value>' line"
+	write_fixtures
+	sed 's/^ARG WP_CLI_VERSION=.*/ARG WP_CLI_VERSION=9.9/' "$WORK/Dockerfile" >"$WORK/D" && mv "$WORK/D" "$WORK/Dockerfile"
+	check_pins_run
+	eq 'check-pins bad WP-CLI version: an error, nothing downloaded' "$R_RC:$R_OUT:$(cat "$WORK/curl.log")" '1::'
+	truth 'check-pins bad WP-CLI version: message' has "$R_ERR" "apvm-qa: bad WP-CLI version '9.9'"
+	write_fixtures
+	sed 's/^ARG WP_CLI_SHA512=.*/ARG WP_CLI_SHA512=ABC/' "$WORK/Dockerfile" >"$WORK/D" && mv "$WORK/D" "$WORK/Dockerfile"
+	check_pins_run
+	eq 'check-pins bad WP-CLI SHA-512: an error, nothing downloaded' "$R_RC:$R_OUT:$(cat "$WORK/curl.log")" '1::'
+	truth 'check-pins bad WP-CLI SHA-512: message' has "$R_ERR" "apvm-qa: bad WP-CLI SHA-512 'ABC'"
+	write_fixtures
+	check_pins_run "$WORK/hash-fails"
+	eq 'check-pins failing hash tool: exit 1' "$R_RC" 1
+	truth 'check-pins failing hash tool: ERROR line' has "$R_OUT" 'ERROR     wordpress https://example.test/wordpress-7.2.zip (cannot hash it: sha256sum failed)'
+	falsity 'check-pins failing hash tool: never a MISMATCH' has "$R_OUT" MISMATCH
+	truth 'check-pins failing hash tool: message' has "$R_ERR" 'apvm-qa: 3 pin(s) could not be hashed'
+	check_pins_run "$WORK/hash-empty"
+	eq 'check-pins empty digest: exit 1' "$R_RC" 1
+	falsity 'check-pins empty digest: never a MISMATCH' has "$R_OUT" MISMATCH
+	check_pins_run
+	_limits=$(curl_limits CHECK_CURL_LIMITS)
+	eq 'check-pins passes its curl limits on every download' "$(grep -c -F -- "$_limits" "$WORK/curl.log")" 3
 	run_cmd bash "$APVM_QA" check-pins "$WORK/lock"
 	truth 'check-pins refuses one argument' has "$R_RC:$R_ERR" '1:apvm-qa: usage: apvm-qa check-pins'
 	run_cmd bash "$APVM_QA" check-pins "$WORK/absent" "$WORK/Dockerfile"
@@ -198,6 +277,21 @@ dockerfile_tests() {
 	done
 }
 
+# budget_tests — check-pins' curl limits keep a stall inside qa-pins.yml's job timeout:
+# per URL at most retry-max-time + max-time, for every pin of the real lock and WP-CLI,
+# plus two minutes for checkout and gh. A clean exit 3 then always beats the timeout.
+budget_tests() {
+	_limits=$(curl_limits CHECK_CURL_LIMITS)
+	_retry=$(limit_of "$_limits" --retry-max-time)
+	_max=$(limit_of "$_limits" --max-time)
+	truth 'CHECK_CURL_LIMITS sets --retry-max-time and --max-time' test -n "$_retry" -a -n "$_max"
+	_minutes=$(sed -n 's/^ *timeout-minutes: *\([0-9][0-9]*\)$/\1/p' "$HERE/../../../../../.github/workflows/qa-pins.yml")
+	run_lib pins_of "$HERE/../plugins.lock" "$HERE/../Dockerfile"
+	_urls=$(printf '%s\n' "$R_OUT" | grep -c ' https://')
+	truth "check-pins worst case ($_urls URLs x (${_retry:-?} + ${_max:-?}) s + 120 s) fits timeout-minutes ${_minutes:-?}" \
+		test $((_urls * (${_retry:-0} + ${_max:-0}) + 120)) -le $((${_minutes:-0} * 60)) -a -n "$_minutes"
+}
+
 # pin_watch_case ISSUE BODY [ALPHA_PIN] — runs pin-watch.sh on the fixtures, with an open
 # issue numbered ISSUE (empty: none) whose body is BODY; sets R_* and R_GH (gh's calls).
 pin_watch_case() {
@@ -213,7 +307,7 @@ pin_watch_tests() {
 	_bad=sha256:$(zeros 64 3)
 	pin_watch_case '' ''
 	eq 'pin-watch clean, no issue: exit' "$R_RC" 0
-	eq 'pin-watch clean, no issue: only the lookup' "$R_GH" "issue list --state open --search in:title \"$TITLE\" --json number,title --jq map(select(.title == \"$TITLE\")) | .[0].number // empty"
+	eq 'pin-watch clean, no issue: only the direct lookup' "$R_GH" 'issue list --state open --limit 500 --json number,title --jq map(select(.title == env.ISSUE_TITLE)) | .[0].number // empty'
 	pin_watch_case 7 ''
 	eq 'pin-watch clean, open issue: exit' "$R_RC" 0
 	truth 'pin-watch clean, open issue: closed with a comment' has "$R_GH" 'issue close 7 --comment Every pin matches upstream again'
@@ -231,7 +325,30 @@ pin_watch_tests() {
 	falsity 'pin-watch same report: no comment' has "$R_GH" 'issue comment'
 	falsity 'pin-watch same report: no new issue' has "$R_GH" 'issue create'
 	pin_watch_case 9 'an older report' "$_bad"
-	truth 'pin-watch new report: comment' has "$R_GH" 'issue comment 9 --body The mismatch report changed'
+	truth 'pin-watch new report: comment' has "$R_GH" 'issue comment 9 --body The mismatches changed'
+	# Old body: the same mismatch plus a transient failed download; no comment for that.
+	write_fixtures "$_bad"
+	mv "$WORK/files/wordpress-7.2.zip" "$WORK/core.zip"
+	check_pins_run
+	mv "$WORK/core.zip" "$WORK/files/wordpress-7.2.zip"
+	truth 'pin-watch fixture: the old report has a FAILED line' has "$R_OUT" 'FAILED    wordpress'
+	pin_watch_case 9 "$R_OUT" "$_bad"
+	truth 'pin-watch same mismatch, transient failure gone: body refreshed' has "$R_GH" 'issue edit 9 --body '
+	falsity 'pin-watch same mismatch, transient failure gone: no comment' has "$R_GH" 'issue comment'
+	# A gh failure stops the sync: never a second issue after a failed lookup.
+	GH_FAIL='issue list'
+	pin_watch_case '' '' "$_bad"
+	eq 'pin-watch failed lookup: exit 1' "$R_RC" 1
+	truth 'pin-watch failed lookup: error line' has "$R_OUT" '::error::issue sync failed'
+	falsity 'pin-watch failed lookup: no issue created' has "$R_GH" 'issue create'
+	GH_FAIL='issue edit'
+	pin_watch_case 9 'an older report' "$_bad"
+	eq 'pin-watch failed edit: exit 1' "$R_RC" 1
+	falsity 'pin-watch failed edit: no comment' has "$R_GH" 'issue comment'
+	GH_FAIL='issue close'
+	pin_watch_case 9 ''
+	eq 'pin-watch failed close: exit 1' "$R_RC:$(printf '%s\n' "$R_OUT" | grep -c '::error::issue sync failed')" 1:1
+	GH_FAIL=''
 	mv "$WORK/files/alpha.1.0.zip" "$WORK/alpha.zip"
 	pin_watch_case 9 ''
 	eq 'pin-watch failed download: exit' "$R_RC" 3
@@ -255,5 +372,6 @@ pins() {
 	fetch_tests
 	check_pins_tests
 	dockerfile_tests
+	budget_tests
 	pin_watch_tests
 }

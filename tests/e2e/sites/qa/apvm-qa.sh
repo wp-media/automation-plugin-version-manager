@@ -19,7 +19,8 @@
 #                   Downloads every pinned zip of LOCK and the Dockerfile's WP-CLI and
 #                   compares them with their pins; writes nothing. Defaults: plugins.lock
 #                   and Dockerfile next to this script. Run on a host (CI: qa-pins.yml).
-#                   Exit 0 all match, 2 a mismatch, 3 only downloads failed, 1 error.
+#                   Exit 0 all match, 2 a mismatch, 3 only downloads failed, 1 error
+#                   (bad input, a failing hash tool).
 set -euo pipefail
 
 readonly STATE_DIR=/var/lib/apvm-qa
@@ -97,10 +98,20 @@ parse_row() {
 # pinned downloads
 # ---------------------------------------------------------------------------
 
-# download URL DEST — fetches URL to DEST with retries and timeouts; returns curl's status
-# (non-zero: the download failed, nothing was compared).
+# curl limits. --max-time bounds one try and restarts on each retry; --retry-max-time
+# stops starting retries after that many seconds, so one URL takes at most about
+# retry-max-time + max-time. The build is generous (a slow mirror only slows the build);
+# check-pins is tight, so a stall ends as a clean "download failed" well inside
+# qa-pins.yml's timeout-minutes (self-test.sh checks the sum).
+readonly BUILD_CURL_LIMITS=(--retry 5 --retry-max-time 600 --connect-timeout 30 --max-time 600)
+readonly CHECK_CURL_LIMITS=(--retry 3 --retry-max-time 30 --connect-timeout 15 --max-time 60)
+
+# download URL DEST LIMIT… — fetches URL to DEST with retries and the curl LIMIT flags;
+# returns curl's status (non-zero: the download failed, nothing was compared).
 download() {
-	curl -fsSL --retry 5 --retry-all-errors --connect-timeout 30 --max-time 600 -o "$2" "$1"
+	local url=$1 dest=$2
+	shift 2
+	curl -fsSL --retry-all-errors "$@" -o "$dest" "$url"
 }
 
 # pin_ok PIN — true when PIN is `sha256:<64 hex>` or `sha512:<128 hex>`.
@@ -108,10 +119,20 @@ pin_ok() {
 	[[ $1 =~ ^sha256:[0-9a-f]{64}$ || $1 =~ ^sha512:[0-9a-f]{128}$ ]]
 }
 
-# digest_of PIN FILE — prints FILE's digest in PIN's form (`<algo>:<hex>`).
+# digest_of PIN FILE — prints FILE's digest with PIN's algorithm (`<algo>:<hex>`). Returns
+# 1, printing nothing, for another algorithm than sha256/sha512, or when the hash tool
+# fails or prints no digest of the algorithm's length.
 digest_of() {
-	local algo=${1%%:*}
-	printf '%s:%s\n' "$algo" "$("${algo}sum" <"$2" | cut -d' ' -f1)"
+	local algo=${1%%:*} hex len
+	case $algo in
+	sha256) len=64 ;;
+	sha512) len=128 ;;
+	*) return 1 ;;
+	esac
+	# pipefail (set above) carries the tool's failure through `cut`.
+	hex=$("${algo}sum" <"$2" | cut -d' ' -f1) || return 1
+	[[ $hex =~ ^[0-9a-f]+$ && ${#hex} == "$len" ]] || return 1
+	printf '%s:%s\n' "$algo" "$hex"
 }
 
 # pin_lines PIN ACTUAL — prints the expected and actual digests of a mismatch.
@@ -124,11 +145,14 @@ pin_lines() {
 fetch_pinned() {
 	local part="$3.part" actual
 	pin_ok "$2" || die "bad pin '$2' for $1"
-	download "$1" "$part" || {
+	download "$1" "$part" "${BUILD_CURL_LIMITS[@]}" || {
 		rm -f -- "$part"
 		die "download failed: $1"
 	}
-	actual=$(digest_of "$2" "$part")
+	actual=$(digest_of "$2" "$part") || {
+		rm -f -- "$part"
+		die "cannot hash $1 (${2%%:*}sum failed)"
+	}
 	if [[ $actual != "$2" ]]; then
 		rm -f -- "$part"
 		{ echo "pin mismatch for $1" && pin_lines "$2" "$actual"; } | sed 's/^/apvm-qa: /' >&2
@@ -167,7 +191,7 @@ dockerfile_arg() {
 # (core zip included), then the Dockerfile's WP-CLI; a git row prints `NAME - -` (its
 # repository is a build ARG, unknown here). Exits on a malformed row or ARG.
 pins_of() {
-	local row version sha
+	local row version sha pin
 	[[ -f $1 ]] || die "missing lock $1"
 	while IFS= read -r row; do
 		parse_row "$row"
@@ -184,20 +208,25 @@ pins_of() {
 	# Called in $(…), which does not inherit errexit: stop on a bad ARG explicitly.
 	version=$(dockerfile_arg "$2" WP_CLI_VERSION) || exit 1
 	sha=$(dockerfile_arg "$2" WP_CLI_SHA512) || exit 1
-	printf 'wp-cli %s\n' "$(wp_cli_pin "$version" "$sha")"
+	pin=$(wp_cli_pin "$version" "$sha") || exit 1
+	printf 'wp-cli %s\n' "$pin"
 }
 
 # check_pin NAME URL PIN DIR — downloads URL into DIR and prints one result line (and the
-# digests of a mismatch). Returns 0 match, 2 mismatch, 3 download failed.
+# digests of a mismatch). Returns 0 match, 2 mismatch, 3 download failed, 1 the hash tool
+# failed (an error, never reported as a mismatch).
 check_pin() {
 	local file="$4/download" actual rc=0
 	rm -f -- "$file"
-	download "$2" "$file" || rc=$?
+	download "$2" "$file" "${CHECK_CURL_LIMITS[@]}" || rc=$?
 	if ((rc != 0)); then
 		printf 'FAILED    %s %s (download failed, curl exit %s)\n' "$1" "$2" "$rc"
 		return 3
 	fi
-	actual=$(digest_of "$3" "$file")
+	if ! actual=$(digest_of "$3" "$file"); then
+		printf 'ERROR     %s %s (cannot hash it: %ssum failed)\n' "$1" "$2" "${3%%:*}"
+		return 1
+	fi
 	if [[ $actual == "$3" ]]; then
 		printf 'ok        %s %s\n' "$1" "$2"
 		return 0
@@ -564,10 +593,11 @@ cmd_wp_cli() {
 	chmod 0755 /usr/local/bin/wp
 }
 
-# cmd_check_pins [LOCK DOCKERFILE] — checks every pin (pins_of) against upstream. Exit 0
-# all match, 2 any mismatch (download failures listed too), 3 only download failures.
+# cmd_check_pins [LOCK DOCKERFILE] — checks every pin (pins_of) against upstream. Exit 1
+# any error (hash tool), else 2 any mismatch (download failures listed too), else 3 any
+# download failure, else 0.
 cmd_check_pins() {
-	local here pins tmp name url pin rc mismatched=0 failed=0
+	local here pins tmp name url pin rc mismatched=0 failed=0 errors=0
 	(($# == 0 || $# == 2)) || die "usage: apvm-qa check-pins [LOCK DOCKERFILE]"
 	here=$(dirname -- "${BASH_SOURCE[0]}")
 	pins=$(pins_of "${1:-$here/plugins.lock}" "${2:-$here/Dockerfile}")
@@ -583,12 +613,14 @@ cmd_check_pins() {
 		check_pin "$name" "$url" "$pin" "$tmp" || rc=$?
 		case $rc in
 		0) ;;
+		1) errors=$((errors + 1)) ;;
 		2) mismatched=$((mismatched + 1)) ;;
 		3) failed=$((failed + 1)) ;;
 		*) die "check_pin returned $rc" ;;
 		esac
 	done <<<"$pins"
 	printf 'check-pins: %s mismatched, %s failed to download\n' "$mismatched" "$failed"
+	if ((errors)); then die "$errors pin(s) could not be hashed"; fi
 	if ((mismatched)); then return 2; fi
 	if ((failed)); then return 3; fi
 }
