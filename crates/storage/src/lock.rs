@@ -61,8 +61,8 @@ impl StoreLock {
 
 impl Drop for StoreLock {
     fn drop(&mut self) {
-        // Closing the descriptor would release the lock anyway; unlocking
-        // explicitly just makes the release prompt and intentional.
+        // Unlock, not just close: the lock then goes even while a spawned
+        // child briefly holds a copy of the descriptor (until its exec).
         let _ = self.file.unlock();
     }
 }
