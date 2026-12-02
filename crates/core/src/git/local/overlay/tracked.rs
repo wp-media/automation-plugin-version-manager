@@ -17,8 +17,13 @@
 //!    are the `modified` count (a stat-only change, which the raw pass
 //!    lists, has no section), and every symlink it creates must be one
 //!    step 1 checked (a link made between the passes refuses the snapshot).
-//!    [`super::Overlay::apply`] re-checks those links in the clone, which
-//!    also catches one retargeted between the passes.
+//!    [`super::Overlay::apply`] scans the patch again and re-checks, in the
+//!    clone, every touched path that is a link there, which also catches a
+//!    link retargeted between the passes.
+//!
+//! Not refused: links that only point at each other in a loop
+//! (`a/l -> ../b`, `b/m -> ../a`) resolve inside the tree, so they can only
+//! add duplicate content to the zip, never leak outside files.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -107,8 +112,6 @@ pub(super) struct Tracked {
     pub patch: PatchFile,
     /// Distinct tracked paths the patch changes.
     pub modified: usize,
-    /// Paths the patch makes symlinks (re-checked after applying).
-    pub symlinks: HashSet<PathBuf>,
     /// Submodules left out of the patch.
     pub warnings: Vec<OverlayWarning>,
 }
@@ -149,7 +152,6 @@ pub(super) async fn capture(root: &Path) -> Result<Tracked> {
     Ok(Tracked {
         patch,
         modified: scan.paths.len(),
-        symlinks: scan.symlinks,
         warnings: submodules
             .into_iter()
             .map(OverlayWarning::Submodule)
