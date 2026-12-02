@@ -23,7 +23,7 @@ plugin  query-monitor          4.1.1    active    https://downloads.wordpress.or
 plugin  wordpress-beta-tester  4.0.1    active    https://downloads.wordpress.org/plugin/wordpress-beta-tester.4.0.1.zip  sha256:fa098aa121ea108a91500921e3e661d18cdb0c3bc3175b2e9f90d4a353969765
 plugin  transients-manager     2.0.7    active    https://downloads.wordpress.org/plugin/transients-manager.2.0.7.zip     sha256:2b1fde7fa77234ff27d59b8ab9b51f1a6ca659a8da7e2eb7ca882c755a59c543
 plugin  wp-rollback            3.4.0    active    https://downloads.wordpress.org/plugin/wp-rollback.3.4.0.zip            sha256:6b3fa64bf631d2a07c78090debb098a1650519e61d12dc56ca6716a22e4ee1da
-plugin  mainwp-child           6.5      inactive  https://downloads.wordpress.org/plugin/mainwp-child.6.5.zip             sha256:b68e5f70e0dab55c6c4673052e5165230cec45fe2d5e55734095cfe9644efe3f
+plugin  mainwp-child           6.5      inactive  https://downloads.wordpress.org/plugin/mainwp-child.6.5.zip             sha256:4c413d94940a688fb2c19115b28840f4b779b6258a0ef1b50b4857f112f0cf1d
 plugin  backwpup-helper        1.2.0    active    git:BACKWPUP_HELPER_REPO:v1.2.0                                         tree-sha256:8d50787e0701482162fcf55f4de9774867dac51261484557b414060e9950f4cc
 theme   twentytwentyfive       1.5      active    core                                                                    -
 theme   twentytwentyfour       1.6      inactive  core                                                                    -
