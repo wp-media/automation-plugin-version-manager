@@ -107,6 +107,82 @@ describe('fail-fast rejections carry a code and an actionable message', () => {
 });
 
 // =============================================================================
+// Fork approval options (a real fork PR needs the network: README shows the
+// ForkNotApproved shape; its properties are unit-tested in Rust)
+// =============================================================================
+
+describe('fork approval options', () => {
+  const sha = 'c'.repeat(40);
+  const both = { approvedForkCommit: sha, trustFork: true };
+  type OnProgress = (err: Error | null, event: JsBuildEvent) => void;
+  const calls: Array<[string, (apvm: Apvm, onProgress: OnProgress) => Promise<unknown>]> = [
+    ['build()', (apvm, p) => apvm.build({ project: 'wp-rocket', gitRef: 'pr:1', outputDir: OUT, ...both }, p)],
+    ['warmCache()', (apvm, p) => apvm.warmCache({ project: 'wp-rocket', gitRef: 'pr:1', ...both }, p)],
+  ];
+
+  it.each(calls)('%s rejects both approvals with InvalidArg before anything runs', async (_label, call) => {
+    const apvm = await Apvm.create({ cacheEnabled: false });
+    // A warm that started with caching off would warn: no event, nothing started.
+    const events: JsBuildEvent[] = [];
+    const err = await rejection(call(apvm, (_error, event) => events.push(event)));
+    expect(err).toBeInstanceOf(Error);
+    expect(err.code).toBe('InvalidArg');
+    expect(err.message).toBe(
+      '`approvedForkCommit` and `trustFork: true` cannot be combined: pass `approvedForkCommit` to ' +
+        'approve one commit of a fork PR, or `trustFork: true` to approve any',
+    );
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(events).toStrictEqual([]);
+  });
+
+  it('either approval alone, trustFork: false with a commit, or null options are accepted', async () => {
+    // The call reaches the core: its own fail-fast error, not the options'.
+    const apvm = await Apvm.create({});
+    for (const approval of [
+      { approvedForkCommit: sha },
+      { trustFork: true },
+      { approvedForkCommit: sha, trustFork: false },
+      { approvedForkCommit: 'not a sha' },
+      // null is absent (`err.commit` is null for an unknown commit).
+      { approvedForkCommit: null, trustFork: true },
+      { approvedForkCommit: sha, trustFork: null },
+      { approvedForkCommit: null, trustFork: null },
+    ]) {
+      const label = JSON.stringify(approval);
+      const built = await rejection(apvm.build({ project: 'nope', gitRef: 'pr:1', outputDir: OUT, ...approval }));
+      expect(built.message, label).toBe('Project not found: nope');
+      const warmed = await rejection(apvm.warmCache({ project: 'nope', gitRef: 'pr:1', ...approval }));
+      expect(warmed.message, label).toBe('Project not found: nope');
+    }
+  });
+
+  it('the rejection keeps its code from a worker thread', () => {
+    const child = runStrictNode(`
+      const { Worker } = require('node:worker_threads');
+      const worker = new Worker(\`
+        const { parentPort, workerData } = require('node:worker_threads');
+        const { Apvm } = require(workerData.addon);
+        (async () => {
+          const apvm = await Apvm.create({ cacheEnabled: false });
+          const options = { project: 'wp-rocket', gitRef: 'pr:1', approvedForkCommit: 'c', trustFork: true };
+          const codes = [];
+          for (const call of [() => apvm.build({ ...options, outputDir: '/nonexistent' }), () => apvm.warmCache(options)]) {
+            codes.push(await call().then(() => 'resolved', (err) => err.code));
+          }
+          parentPort.postMessage(codes);
+        })();
+      \`, { eval: true, workerData: { addon: ADDON } });
+      worker.once('message', (codes) => {
+        console.log(JSON.stringify(codes));
+        worker.terminate();
+      });
+    `);
+    expect(exitOf(child)).toStrictEqual(CLEAN_EXIT);
+    expect(JSON.parse(String(child.stdout))).toStrictEqual(['InvalidArg', 'InvalidArg']);
+  });
+});
+
+// =============================================================================
 // Argument conversion (napi's own checks, thrown synchronously)
 // =============================================================================
 

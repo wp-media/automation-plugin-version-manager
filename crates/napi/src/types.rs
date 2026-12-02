@@ -17,6 +17,7 @@
 //! | `ResolvedRef`      | Plain object            | Simple data transfer               |
 //! | `BuildEvent`       | Tagged union (object)   | Discriminated union pattern in TS  |
 
+use napi::bindgen_prelude::{Either, Null};
 use napi_derive::napi;
 
 // =============================================================================
@@ -799,6 +800,22 @@ pub struct BuildOptions {
     /// The build still runs and, unless caching is disabled at the instance
     /// level (`cacheEnabled: false`), still warms the cache.
     pub no_cache: Option<bool>,
+
+    /// Approve building this exact commit of a fork PR: the full SHA (40
+    /// or 64 hex digits) a `ForkNotApproved` rejection gives as
+    /// `err.commit`. Passed through unchecked: anything else (a prefix, an
+    /// older push) never matches, so a fork PR then rejects with
+    /// `ForkApprovalStale`. Ignored for code from the project's own
+    /// repository. Not with `trustFork: true` (`InvalidArg`). `null` is
+    /// absent (as `err.commit` of an unknown commit).
+    pub approved_fork_commit: Option<Either<String, Null>>,
+
+    /// Approve building a fork PR whatever its commit (scripts and CI that
+    /// opted in; defaults to `false`). Its build scripts run on this
+    /// machine with the user's permissions, without the credential
+    /// variables (GitHub, npm and Composer tokens, the SSH agent). Not with
+    /// `approvedForkCommit` (`InvalidArg`). `null` is absent.
+    pub trust_fork: Option<Either<bool, Null>>,
 }
 
 // =============================================================================
@@ -877,7 +894,72 @@ pub struct WarmOptions {
     /// - **BackWPup**: Supports `["free", "pro-de", "pro-en"]`
     /// - **WP Rocket / Imagify**: Have no variants (this field is ignored)
     pub variants: Option<Vec<String>>,
+
+    /// Approve building this exact commit of a fork PR: the full SHA (40
+    /// or 64 hex digits) a `ForkNotApproved` rejection gives as
+    /// `err.commit`. Passed through unchecked: anything else (a prefix, an
+    /// older push) never matches, so a fork PR then rejects with
+    /// `ForkApprovalStale`. Ignored for code from the project's own
+    /// repository. Not with `trustFork: true` (`InvalidArg`). `null` is
+    /// absent (as `err.commit` of an unknown commit).
+    pub approved_fork_commit: Option<Either<String, Null>>,
+
+    /// Approve building a fork PR whatever its commit (scripts and CI that
+    /// opted in; defaults to `false`). Its build scripts run on this
+    /// machine with the user's permissions, without the credential
+    /// variables (GitHub, npm and Composer tokens, the SSH agent). Not with
+    /// `approvedForkCommit` (`InvalidArg`). `null` is absent.
+    pub trust_fork: Option<Either<bool, Null>>,
 }
+
+/// The value of an option that may be `null`: `null` and absent are both
+/// `None` (a plain `Option` field throws on `null`).
+///
+/// # Arguments
+///
+/// * `value` - The option as napi read it
+pub(crate) fn given<T>(value: Option<Either<T, Null>>) -> Option<T> {
+    match value {
+        Some(Either::A(value)) => Some(value),
+        Some(Either::B(Null)) | None => None,
+    }
+}
+
+/// The core approval a call's `approvedForkCommit` and `trustFork` ask for
+/// (fork PRs need one: a `ForkNotApproved` rejection names the commit).
+///
+/// Pure, so the mapping is unit-tested. The commit is passed through
+/// unchecked: the core matches it against the full head SHA only.
+///
+/// # Arguments
+///
+/// * `approved_commit` - `approvedForkCommit`
+/// * `trust_fork` - `trustFork`
+///
+/// # Returns
+///
+/// [`ForkApproval::Commit`](apvm_core::ForkApproval::Commit) for a commit,
+/// [`ForkApproval::Any`](apvm_core::ForkApproval::Any) for
+/// `trustFork: true`, else [`ForkApproval::Deny`](apvm_core::ForkApproval::Deny).
+///
+/// # Errors
+///
+/// A message (an `InvalidArg` rejection) when both approve.
+pub(crate) fn fork_approval(
+    approved_commit: Option<String>,
+    trust_fork: Option<bool>,
+) -> Result<apvm_core::ForkApproval, String> {
+    match (approved_commit, trust_fork.unwrap_or(false)) {
+        (Some(_), true) => Err(BOTH_APPROVALS.to_string()),
+        (Some(commit), false) => Ok(apvm_core::ForkApproval::Commit(commit)),
+        (None, true) => Ok(apvm_core::ForkApproval::Any),
+        (None, false) => Ok(apvm_core::ForkApproval::Deny),
+    }
+}
+
+/// Why a call with both fork approvals is refused.
+const BOTH_APPROVALS: &str = "`approvedForkCommit` and `trustFork: true` cannot be combined: pass \
+     `approvedForkCommit` to approve one commit of a fork PR, or `trustFork: true` to approve any";
 
 #[cfg(test)]
 mod tests {
@@ -891,6 +973,59 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn fork_approval_maps_each_option_alone() {
+        let sha = "c".repeat(40);
+        assert_eq!(fork_approval(None, None), Ok(apvm_core::ForkApproval::Deny));
+        assert_eq!(
+            fork_approval(None, Some(false)),
+            Ok(apvm_core::ForkApproval::Deny)
+        );
+        assert_eq!(
+            fork_approval(None, Some(true)),
+            Ok(apvm_core::ForkApproval::Any)
+        );
+        assert_eq!(
+            fork_approval(Some(sha.clone()), None),
+            Ok(apvm_core::ForkApproval::Commit(sha.clone()))
+        );
+        assert_eq!(
+            fork_approval(Some(sha.clone()), Some(false)),
+            Ok(apvm_core::ForkApproval::Commit(sha))
+        );
+    }
+
+    #[test]
+    fn fork_approval_passes_any_commit_through() {
+        // The core matches the full SHA only: a prefix or junk is stale
+        // there, never refused here.
+        for commit in ["", "abc1234", "not a sha"] {
+            assert_eq!(
+                fork_approval(Some(commit.to_string()), None),
+                Ok(apvm_core::ForkApproval::Commit(commit.to_string()))
+            );
+        }
+    }
+
+    #[test]
+    fn null_options_are_absent() {
+        assert_eq!(given::<bool>(None), None);
+        assert_eq!(given::<bool>(Some(Either::B(Null))), None);
+        assert_eq!(given(Some(Either::A(true))), Some(true));
+        assert_eq!(
+            given(Some(Either::A("c".to_string()))),
+            Some("c".to_string())
+        );
+    }
+
+    #[test]
+    fn fork_approval_refuses_both_approvals() {
+        let both = fork_approval(Some("c".repeat(40)), Some(true));
+        assert_eq!(both, Err(BOTH_APPROVALS.to_string()));
+        let message = BOTH_APPROVALS;
+        assert!(message.contains("approvedForkCommit") && message.contains("trustFork: true"));
+    }
 
     /// A resolved branch ref at commit `abc1234…`.
     fn branch_ref() -> ResolvedRef {
