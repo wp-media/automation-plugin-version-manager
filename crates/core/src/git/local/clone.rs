@@ -69,7 +69,8 @@ impl LocalRepo {
     ///
     /// # Errors
     /// * [`Error::LocalRepo`] - the clone failed and the source is shallow
-    ///   and a partial clone (the cause), with the remedy.
+    ///   and a partial clone (the likely cause), with the remedy if git
+    ///   reports missing objects.
     /// * [`Error::Git`] - `dest` has no parent, git cannot be started, or
     ///   the clone (otherwise) or the remote removal exits non-zero (stderr
     ///   included, escaped).
@@ -157,14 +158,19 @@ impl LocalRepo {
     }
 
     /// The error for a failed `git clone` (`what`, with its escaped
-    /// `stderr`): [`Error::LocalRepo`] with [`SHALLOW_PARTIAL_HINT`] when
-    /// the source is shallow and a partial clone, the one case partiality
-    /// makes the clone fail (the transport git uses for a shallow source
-    /// can't send blobs it never fetched); otherwise, or when that can't be
+    /// `stderr`): [`Error::LocalRepo`] with [`SHALLOW_PARTIAL_HINT`],
+    /// worded as the likely cause only when git reports missing objects,
+    /// when the source is shallow and a partial clone, the one case
+    /// partiality makes the clone fail (the transport git uses for a shallow
+    /// source can't send blobs it never fetched), as the failure may still
+    /// be unrelated (e.g. a full disk); otherwise, or when that can't be
     /// told, the plain [`Error::Git`].
     async fn clone_failure(&self, what: &str, stderr: &str) -> Error {
         if self.is_shallow_and_partial().await {
-            let reason = format!("could not be cloned: {stderr}: {SHALLOW_PARTIAL_HINT}");
+            let reason = format!(
+                "could not be cloned: {stderr}; if that reports missing objects: \
+                 {SHALLOW_PARTIAL_HINT}"
+            );
             return local_error(&self.root, reason);
         }
         Error::Git(format!("{what} failed: {stderr}"))
@@ -243,11 +249,14 @@ impl LocalRepo {
 /// `origin`. `--config core.autocrlf=false`, `--config core.eol=lf` and
 /// `--config core.attributesFile=` (empty: no global attributes file, not
 /// even the default `$XDG_CONFIG_HOME/git/attributes`; portable, unlike
-/// `/dev/null`) are written into the clone's config, so a user's global
-/// `autocrlf=true`, `eol=crlf` (for `text`/`text=auto` paths) or
-/// attributes such as `* text eol=crlf` can't check text out with CRLF,
-/// which breaks shell build scripts and changes the artifact; a
-/// repository's own `.gitattributes` `eol=` rules still apply.
+/// `/dev/null`; the system `$(prefix)/etc/gitattributes` and
+/// `$GIT_DIR/info/attributes` are still read) are written into the clone's
+/// config, so a user's global `autocrlf=true`, `eol=crlf` (for
+/// `text`/`text=auto` paths) or attributes such as `* text eol=crlf` can't
+/// check text out with CRLF, which breaks shell build scripts and changes
+/// the artifact; a repository's committed `.gitattributes` `eol=` rules
+/// still apply (an uncommitted one doesn't: `git apply` writes the patch
+/// with the clone's committed attributes).
 /// The uncommitted patch matches, as `git diff-index` emits it in the
 /// committed (normalized) form.
 const CLONE_ARGS: [&str; 16] = [
