@@ -23,7 +23,9 @@ jobs:
   check-pins:
     name: Check QA mirror pins
     runs-on: ubuntu-24.04
-    # A run takes ~10 s; this bounds a hung download (curl: 5 retries, 600 s per try).
+    # A run takes ~10 s. check-pins caps each URL at ~90 s (curl --retry-max-time 30 +
+    # --max-time 60), so a stall ends as a clean "download failed" well before this;
+    # self-test.sh checks (URLs x 90 s + 120 s) <= this value.
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
