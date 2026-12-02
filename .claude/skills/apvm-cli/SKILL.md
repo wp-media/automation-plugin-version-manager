@@ -148,9 +148,9 @@ skip-worktree files are built as committed (warning); only committed
 `.gitattributes` rules apply to line endings.
 **Trust:** a clone with no `origin`, an `origin` other than
 `github.com/<owner>/<repo>` (after `insteadOf`), or a local branch at the built
-commit tracking a PR ref or a non-registry remote (`gh pr checkout` of a fork PR
-sets up either, by gh version: 2.106+ the fork's remote, older a
-`refs/pull/N/head` merge) asks
+commit tracking a PR ref or a non-registry remote (for `gh pr checkout` of a
+fork PR, which applies depends on the PR: if it allows edits by maintainers,
+gh tracks the fork's remote, otherwise `refs/pull/N/head`; both ask) asks
 `⚠  <root> is not a clone of <owner/repo> (origin: <url>).` … `Build it? [y/N]`
 (per reason: `has no 'origin' remote`, `has branch 'x' checked out from PR #N,
 which may come from a fork`, `has branch 'x' tracking remote 'r' (<url>), which

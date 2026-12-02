@@ -101,8 +101,9 @@ pub use approval::BuildFailure;
   Trust: a clone whose 'origin' is missing or is not the plugin's GitHub
   repository, or whose built commit is the tip of a branch tracking a PR
   ref or a remote that is not the plugin's repository, asks first (see
-  --trust-fork). gh pr checkout of a fork PR sets up either, by gh version
-  (2.106+: the fork's remote; older: a refs/pull/N/head merge).
+  --trust-fork). For gh pr checkout of a fork PR, which applies depends on
+  the PR: if it allows edits by maintainers, gh tracks the fork's remote,
+  otherwise refs/pull/N/head; both ask.
   Not detected: fork code fetched without tracking, merged into another
   branch, checked out detached, or an older commit of a PR branch.
 
