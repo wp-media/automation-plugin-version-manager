@@ -91,9 +91,10 @@ The `<GIT_REF>` argument supports automatic detection or explicit prefixes:
 The build header's `Reference:` line shows what was resolved, e.g. `PR #123
 (branch: feature/x) @ abc1234`; a PR from a fork shows the fork's
 `owner:branch`: `PR #1177 (fork: mauroTabsSpaces:develop) @ a219de9`.
-Fork PRs are refused for now (`PR #N comes from a fork (…); building fork PRs is
-not supported yet`), before any clone; only a fully cached build of that exact
-commit (every requested variant) is still served.
+Fork PRs are refused for now, even when cached, before any clone: building one
+runs the fork's own npm/composer scripts, which needs an approval the CLI can't
+give yet (`PR #N comes from a fork (owner:branch), not from the project's
+repository, and was not approved: … Commit: <sha>`).
 
 ### Special Keyword Refs
 

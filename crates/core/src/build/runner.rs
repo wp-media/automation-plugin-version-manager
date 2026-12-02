@@ -1,5 +1,6 @@
 //! Build script runner.
 
+use std::ffi::OsString;
 use std::process::Output;
 
 use which::which;
@@ -39,6 +40,9 @@ impl From<Output> for BuildOutput {
 pub struct BuildRunner<'r> {
     context: BuildContext,
     reporter: &'r dyn ProgressReporter,
+    /// Environment variables removed from every command it runs
+    /// ([`without_env`](Self::without_env)); empty by default.
+    removed_env: Vec<OsString>,
 }
 
 impl<'r> BuildRunner<'r> {
@@ -50,6 +54,7 @@ impl<'r> BuildRunner<'r> {
         BuildRunner {
             context,
             reporter: &NullReporter,
+            removed_env: Vec::new(),
         }
     }
 
@@ -58,7 +63,32 @@ impl<'r> BuildRunner<'r> {
     /// The reporter receives all build events (phase changes, step progress,
     /// command output). Consumers decide how to render them.
     pub fn with_reporter(context: BuildContext, reporter: &'r dyn ProgressReporter) -> Self {
-        Self { context, reporter }
+        Self {
+            context,
+            reporter,
+            removed_env: Vec::new(),
+        }
+    }
+
+    /// Run every command (setup, build, tool installs) without the
+    /// environment variables `names`, which apvm's own environment otherwise
+    /// passes on. Used when building code that is not from the project's
+    /// registry repository (a fork PR), so its scripts don't see the
+    /// credentials those variables hold (tokens, the SSH agent). Adds to
+    /// earlier calls; a name that is not set is
+    /// ignored. On Windows names match case-insensitively (as the OS does).
+    ///
+    /// # Arguments
+    ///
+    /// * `names` - The variable names to remove
+    #[must_use]
+    pub fn without_env<I, S>(mut self, names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<OsString>,
+    {
+        self.removed_env.extend(names.into_iter().map(Into::into));
+        self
     }
 
     /// Check if a command is available in PATH.
@@ -181,23 +211,29 @@ impl<'r> BuildRunner<'r> {
     ///
     /// Source (Unix):   <https://pubs.opengroup.org/onlinepubs/9699919799/utilities/sh.html>
     /// Source (Windows): <https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/cmd>
+    ///
+    /// Variables named with [`without_env`](Self::without_env) are removed
+    /// from its environment.
     pub async fn run(&self, command: &str) -> Result<BuildOutput> {
         #[cfg(unix)]
-        let output = crate::process::output(
-            crate::process::command("sh")
-                .arg("-c")
-                .arg(command)
-                .current_dir(self.context.repo_dir()),
-        )
-        .await?;
+        let mut shell = {
+            let mut shell = crate::process::command("sh");
+            shell.arg("-c").arg(command);
+            shell
+        };
 
         #[cfg(windows)]
-        let output = crate::process::output(
-            crate::process::command("cmd")
-                .args(["/C", command])
-                .current_dir(self.context.repo_dir()),
-        )
-        .await?;
+        let mut shell = {
+            let mut shell = crate::process::command("cmd");
+            shell.args(["/C", command]);
+            shell
+        };
+
+        shell.current_dir(self.context.repo_dir());
+        for name in &self.removed_env {
+            shell.env_remove(name);
+        }
+        let output = crate::process::output(&mut shell).await?;
 
         let build_output = BuildOutput::from(output);
 
@@ -741,6 +777,18 @@ mod tests {
     }
 
     #[test]
+    fn without_env_accumulates_names() {
+        let (_ws, context) = workspace();
+        let runner = BuildRunner::new(context)
+            .without_env(["A"])
+            .without_env(vec![String::from("B")]);
+        assert_eq!(
+            runner.removed_env,
+            [OsString::from("A"), OsString::from("B")]
+        );
+    }
+
+    #[test]
     fn command_exists_detects_present_and_missing_tools() {
         assert!(BuildRunner::command_exists("sh"));
         assert!(!BuildRunner::command_exists(MISSING_TOOL));
@@ -1134,5 +1182,106 @@ mod tests {
             stops_soon(&pid),
             "the step {pid} outlived its dropped build"
         );
+    }
+}
+
+/// `without_env` against variables the process really inherits, on every
+/// platform (the module above is Unix-only).
+#[cfg(test)]
+mod env_tests {
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::commands::trust::CREDENTIAL_ENV_VARS;
+
+    /// Set (to `1`) only in the child process that
+    /// `without_env_hides_credentials_from_commands` re-runs itself in.
+    const CHILD_ENV: &str = "APVM_TEST_RUNNER_ENV_CHILD";
+
+    /// The value the child gets for credential variable `name`.
+    fn fake_value(name: &str) -> String {
+        format!("apvm-test-{name}")
+    }
+
+    /// Setting env vars in this (multi-threaded) test process is unsound,
+    /// so the test re-runs itself as a child of the test binary with every
+    /// [`CREDENTIAL_ENV_VARS`] set, and the child does the checks.
+    #[tokio::test]
+    async fn without_env_hides_credentials_from_commands() {
+        if std::env::var_os(CHILD_ENV).is_some() {
+            check_visibility().await;
+            return;
+        }
+        let module = module_path!();
+        let module = module.split_once("::").map_or(module, |(_, rest)| rest);
+        let name = format!("{module}::without_env_hides_credentials_from_commands");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+            .env(CHILD_ENV, "1");
+        for var in CREDENTIAL_ENV_VARS {
+            child.env(var, fake_value(var));
+        }
+        let output = child.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}\n{stderr}");
+        // Guards against a filter that matched nothing (0 tests also passes).
+        assert!(stdout.contains("1 passed"), "{stdout}\n{stderr}");
+    }
+
+    /// A shell command that succeeds only when `name` is set to `value`.
+    #[cfg(unix)]
+    fn is_set_to(name: &str, value: &str) -> String {
+        format!(r#"test "${name}" = '{value}'"#)
+    }
+
+    /// A shell command that succeeds only when `name` is unset (not just
+    /// empty).
+    #[cfg(unix)]
+    fn is_unset(name: &str) -> String {
+        format!(r#"test -z "${{{name}+set}}""#)
+    }
+
+    /// A shell command that succeeds only when `name` is set to `value`.
+    #[cfg(windows)]
+    fn is_set_to(name: &str, value: &str) -> String {
+        // std passes the inner `"` to `cmd` as `\"`, which cmd keeps
+        // literally; both sides are mangled the same way, so `==` holds.
+        format!(r#"if not "%{name}%"=="{value}" exit 1"#)
+    }
+
+    /// A shell command that succeeds only when `name` is unset (`cmd` has
+    /// no empty variables: setting one to nothing deletes it).
+    #[cfg(windows)]
+    fn is_unset(name: &str) -> String {
+        format!("if defined {name} exit 1")
+    }
+
+    /// The child's checks: each credential reaches a plain runner's
+    /// commands and is unset for a runner without them, which still passes
+    /// every other variable on.
+    async fn check_visibility() {
+        let workspace = TempDir::new().unwrap();
+        let context = BuildContext::new(
+            workspace.path().to_path_buf(),
+            workspace.path().to_path_buf(),
+        );
+        let plain = BuildRunner::new(context.clone());
+        let stripped = BuildRunner::new(context).without_env(CREDENTIAL_ENV_VARS);
+        for var in CREDENTIAL_ENV_VARS {
+            plain
+                .run(&is_set_to(var, &fake_value(var)))
+                .await
+                .unwrap_or_else(|e| panic!("an unstripped runner passes {var} on: {e}"));
+            stripped
+                .run(&is_unset(var))
+                .await
+                .unwrap_or_else(|e| panic!("a stripped runner hides {var}: {e}"));
+        }
+        stripped
+            .run(&is_set_to(CHILD_ENV, "1"))
+            .await
+            .expect("other variables still pass");
     }
 }
