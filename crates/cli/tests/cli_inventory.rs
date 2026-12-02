@@ -576,6 +576,19 @@ fn remove_without_a_terminal_needs_yes_even_with_a_piped_answer() {
     );
 }
 
+/// Guards `common::write_input` (via `run_binary`): a child that exits
+/// without reading its piped input (as `remove` does without a terminal)
+/// must not fail the write. 1 MiB
+/// overflows the pipe buffer, so the write always meets the closed pipe
+/// whether `sh` exits before or during it: deterministic, no timing.
+#[test]
+fn run_binary_tolerates_a_child_that_never_reads_its_input() {
+    let sandbox = Sandbox::new();
+    let input = "y\n".repeat(512 * 1024);
+    let out = sandbox.run_binary(Path::new("/bin/sh"), &["-c", "exit 0"], &input);
+    assert_exit(&out, 0);
+}
+
 // ── APVM_INVENTORY ───────────────────────────────────────────────────────
 
 #[test]
