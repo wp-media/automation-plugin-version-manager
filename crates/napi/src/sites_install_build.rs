@@ -13,11 +13,19 @@
 //!   → apply → the private dir (and the zips) removed
 //! ```
 //!
-//! The call is the intent: it accepts the reasons the request implies
-//! (replace, reinstall, a sibling's switch), as `install()` does. Only a
-//! reason that binding the built packages adds — one the plan could not
-//! show (`network_restore`; any reason core's [`BindConfirmation`] grows)
-//! — rejects with `ConfirmationRequired` unless `allowBindConfirmations`.
+//! The call is the intent: it accepts the reasons the plan shows (replace,
+//! reinstall, a sibling's switch, `network_switch`, `network_restore`), as
+//! `install()` does. Only a reason that binding the built packages adds —
+//! one the plan could not show, as only the package says it is
+//! network-only (`network_restore`, `network_switch`: core's
+//! [`BindConfirmation`]) — rejects with `ConfirmationRequired` unless
+//! `allowBindConfirmations` ([`BuiltPackages::bind_gated`]). So a
+//! `network_switch` that `install()` accepts (a zip's headers are known at
+//! the plan) is refused here when binding reveals it.
+//!
+//! A failure after the run log started is noted in it (`failed: <code>:
+//! <message>`, the §4.5 snake_case code, as the CLI's), and the rejection
+//! carries the log's path as `err.log`.
 //!
 //! Cancellation: when the worker exits, the call's future is dropped (the
 //! build's processes killed, the private directory removed by its guard);
@@ -26,12 +34,12 @@
 
 use std::sync::Arc;
 
-use apvm_core::deploy::{check_added, runs_steps, unapplied};
+use apvm_core::deploy::{error_code, runs_steps, unapplied};
 use apvm_core::projects::ProjectRegistry;
-use apvm_core::{BuildOutput, BuildPackageRequest, BuiltPackages, ConfirmedReasons};
+use apvm_core::{BuildOutput, BuildPackageRequest, BuiltPackages, DeployError};
 use apvm_sites::Targets;
 use apvm_sites::ops::model::PackageSource;
-use apvm_sites::ops::plan::{BatchPlan, Bound, Unbound};
+use apvm_sites::ops::plan::{BatchPlan, Unbound};
 use apvm_sites::ops::record::PlanRecord;
 use apvm_sites::ops::report::Report;
 use napi::Env;
@@ -118,9 +126,10 @@ pub struct JsInstallBuildOptions {
     /// Install on sites that set `DISALLOW_FILE_MODS`. Default `false`.
     pub allow_file_mods: Option<bool>,
     /// Apply even when binding the built packages adds a confirmation
-    /// reason the plan could not show (`network_restore`): the CLI's `-y`
-    /// for that second question. Default `false`: such a call rejects
-    /// with `ConfirmationRequired` and changes nothing.
+    /// reason the plan could not show (a network-only build on a
+    /// multisite: `network_restore`, `network_switch`): the CLI's `-y` for
+    /// that second question. Default `false`: such a call rejects with
+    /// `ConfirmationRequired` and changes nothing.
     pub allow_bind_confirmations: Option<bool>,
     /// Return the plan; build nothing, change nothing. Default `false`.
     pub dry_run: Option<bool>,
@@ -237,16 +246,65 @@ fn build_request(given: BuildFields) -> Result<BuildPackageRequest, String> {
 
 /// A core error as a rejection, with its JS code ([`core_error_code`]:
 /// `InvalidArg`, `VariantConflict`, `ConfirmationRequired`,
-/// `PackageInvalid`, `GenericFailure`, …).
+/// `PackageInvalid`, `GenericFailure`, …). `ConfirmationRequired`'s message
+/// names the option that applies it.
 ///
 /// # Arguments
 ///
 /// * `error` - The core error
 fn core(error: &apvm_core::Error) -> Rejection {
+    let mut message = error.to_string();
+    if let apvm_core::Error::Deploy(DeployError::ConfirmationRequired { .. }) = error {
+        message.push_str(": pass `allowBindConfirmations: true`");
+    }
     Rejection::Coded {
         code: core_error_code(error),
-        message: error.to_string(),
+        message,
     }
+}
+
+/// Why a call failed once its run log started.
+#[derive(Debug)]
+enum Failure {
+    /// The library refused the plan.
+    Sites(apvm_sites::Error),
+    /// The build, `bind`, or a reason binding added (core).
+    Core(apvm_core::Error),
+}
+
+impl Failure {
+    /// The stable code (plan §4.5) the run log records, as the CLI's.
+    fn code(&self) -> &'static str {
+        match self {
+            Self::Sites(error) => error.code().as_str(),
+            Self::Core(error) => error_code(error),
+        }
+    }
+
+    /// The rejection, with its JS code ([`sites`], [`core`]).
+    fn rejection(self) -> Rejection {
+        match self {
+            Self::Sites(error) => sites(error),
+            Self::Core(error) => core(&error),
+        }
+    }
+}
+
+/// `failure` as a rejection, noted first with `note` (the run log's
+/// writer) as `failed: <code>: <message>`: the §4.5 code, as the CLI's,
+/// and the rejection's message.
+///
+/// # Arguments
+///
+/// * `failure` - Why the call failed
+/// * `note` - Writes a line to the run log
+fn noted(failure: Failure, note: impl Fn(&str)) -> Rejection {
+    let code = failure.code();
+    let rejection = failure.rejection();
+    if let Rejection::Coded { message, .. } = &rejection {
+        note(&format!("failed: {code}: {message}"));
+    }
+    rejection
 }
 
 /// The build sources of `request` (plan §6.9's variant rules, from the
@@ -268,21 +326,6 @@ fn declared(
     registry
         .declared_packages(&request.project, &request.variants)
         .map_err(|error| core(&error))
-}
-
-/// Refuse what binding added unless allowed ([`check_added`]), as a
-/// rejection (`ConfirmationRequired`, naming every reason).
-///
-/// # Arguments
-///
-/// * `added` - The reasons binding added
-/// * `allowed` - `allowBindConfirmations`
-///
-/// # Errors
-///
-/// `ConfirmationRequired` for new reasons not allowed.
-fn gate(added: Vec<apvm_core::BindConfirmation>, allowed: bool) -> Result<(), Rejection> {
-    check_added(added, allowed).map_err(|error| core(&error))
 }
 
 /// Run `apvm.installBuild()`: read its arguments (a refusal rejects
@@ -351,7 +394,8 @@ struct Applied {
 }
 
 /// The variant rules, the checks and the run log around [`steps`]; a
-/// failure after the log started is noted in it.
+/// failure after the log started is noted in it ([`noted`]) and carries
+/// its path ([`Rejection::with_log`]).
 ///
 /// # Arguments
 ///
@@ -361,7 +405,8 @@ struct Applied {
 /// # Errors
 ///
 /// The variant rules' and the library's refusals; the build's errors;
-/// `ConfirmationRequired`. No site changed in any case.
+/// `ConfirmationRequired` (with `err.log` once the log started). No site
+/// changed in any case.
 async fn run(apvm: Arc<apvm_core::Apvm>, input: Input) -> Result<InstallBuild, Rejection> {
     let Input {
         context,
@@ -381,12 +426,16 @@ async fn run(apvm: Arc<apvm_core::Apvm>, input: Input) -> Result<InstallBuild, R
         call: &call,
         on_build,
     };
-    let outcome = steps(&context, &targets, operation, &run, build).await;
-    if let Err(Rejection::Coded { code, message }) = &outcome {
-        run.note(&format!("failed: {code}: {message}"));
-    }
+    let outcome = steps(&context, &targets, operation, &run, build)
+        .await
+        .map_err(|failure| noted(failure, |line| run.note(line)));
     let log = run.finish();
-    Ok(match outcome? {
+    // A failure after the log started carries its path (`err.log`).
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(rejection) => return Err(rejection.with_log(log.path)),
+    };
+    Ok(match outcome {
         Outcome::DryRun(plan) => Either::A(JsPlanReport::new(
             &plan,
             &selection,
@@ -426,21 +475,20 @@ impl Build<'_> {
     /// The build's (`GenericFailure` for git or build failures,
     /// `InvalidArg` for a missing token or release, `PackageInvalid` for an
     /// artifact that is not the declared plugin).
-    async fn make(self) -> Result<BuiltPackages, Rejection> {
+    async fn make(self) -> Result<BuiltPackages, apvm_core::Error> {
         let Self {
             apvm,
             call,
             on_build,
         } = self;
         let request = call.build.clone();
-        let built = match on_build {
+        match on_build {
             Some(callback) => {
                 apvm.build_package(request, &JsProgressReporter::new(callback))
                     .await
             }
             None => apvm.build_package(request, &apvm_core::NullReporter).await,
-        };
-        built.map_err(|error| core(&error))
+        }
     }
 }
 
@@ -458,21 +506,22 @@ impl Build<'_> {
 /// # Errors
 ///
 /// The library's refusal; the build's errors; `bind`'s refusal;
-/// `ConfirmationRequired`. No site changed in any case.
+/// `ConfirmationRequired` ([`BuiltPackages::bind_gated`]). No site changed
+/// in any case.
 async fn steps(
     context: &Context,
     targets: &Targets,
     operation: Operation,
     run: &Run,
     build: Build<'_>,
-) -> Result<Outcome, Rejection> {
+) -> Result<Outcome, Failure> {
     let allowed = build.call.allow_bind_confirmations;
     let manager = context.manager_for(operation.lock_wait);
     let reporter = run.reporter();
     let planned = manager
         .plan(operation.request, operation.options, targets, &reporter)
         .await
-        .map_err(sites)?;
+        .map_err(Failure::Sites)?;
     if operation.dry_run {
         return Ok(Outcome::DryRun(planned));
     }
@@ -484,10 +533,10 @@ async fn steps(
             build: None,
         })));
     }
-    let built = build.make().await?;
+    let built = build.make().await.map_err(Failure::Core)?;
     let inputs = RunInputs::built(built.packages());
     inputs.log.iter().for_each(|line| run.note(line));
-    let bound = bind(&built, planned, allowed)?;
+    let bound = built.bind_gated(planned, allowed).map_err(Failure::Core)?;
     let record = PlanRecord::of(&bound);
     let report = manager.apply(bound, &reporter).await;
     // The zips were uploaded during the apply: their directory goes now.
@@ -497,29 +546,6 @@ async fn steps(
         inputs,
         build: Some(built.into_output()),
     })))
-}
-
-/// Bind `built` to `plan`, then refuse the reasons binding added unless
-/// `allowed` ([`gate`]).
-///
-/// # Arguments
-///
-/// * `built` - The packages
-/// * `plan` - The plan, unbound
-/// * `allowed` - `allowBindConfirmations`
-///
-/// # Errors
-///
-/// `bind`'s refusal; `ConfirmationRequired`.
-fn bind(
-    built: &BuiltPackages,
-    plan: BatchPlan<Unbound>,
-    allowed: bool,
-) -> Result<BatchPlan<Bound>, Rejection> {
-    let confirmed = ConfirmedReasons::of(&plan);
-    let bound = built.bind(plan).map_err(|error| core(&error))?;
-    gate(confirmed.added(&bound), allowed)?;
-    Ok(bound)
 }
 
 #[cfg(test)]

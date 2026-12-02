@@ -291,13 +291,17 @@ impl Apvm {
     /// `options` are `install()`'s but `zips`, plus `project`, `gitRef`,
     /// `variants`, `version`, `noCache` and `allowBindConfirmations`.
     ///
-    /// Nothing is asked: the call accepts what the request implies (a
-    /// replace, a reinstall, a sibling's switch). A reason that only binding
-    /// the built packages reveals (`network_restore`) rejects with
-    /// `ConfirmationRequired`, nothing changed, unless
-    /// `allowBindConfirmations: true`. `dryRun: true` resolves with the
-    /// plan and builds nothing (no cache, `gh` or network use). Site events
-    /// go to `onEvent`, build events to `onBuild`.
+    /// Nothing is asked: the call accepts what the plan shows (a replace, a
+    /// reinstall, a sibling's switch, `network_switch`, `network_restore`).
+    /// A reason that only binding the built packages reveals (on a
+    /// multisite, a network-only build's `network_restore` or
+    /// `network_switch`, which `install()` accepts as its zips' headers are
+    /// known at the plan) rejects with `ConfirmationRequired`, nothing
+    /// changed, unless `allowBindConfirmations: true`. `dryRun: true`
+    /// resolves with the plan and builds nothing (no cache, `gh` or network
+    /// use). Site events go to `onEvent`, build events to `onBuild`. A
+    /// rejection after the run log started carries its path as `err.log`
+    /// (the log ends `failed: <code>: <message>`, a snake_case code).
     ///
     /// # Throws
     ///

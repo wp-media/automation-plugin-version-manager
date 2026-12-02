@@ -87,7 +87,7 @@ use napi_derive::napi;
 
 use crate::cache_input::type_name;
 use crate::error::{
-    OrInvalidArg, core_error_to_napi, invalid_arg, js_error, sites_error_code,
+    OrInvalidArg, core_error_to_napi, invalid_arg, js_error, js_error_with, sites_error_code,
     take_pending_exception,
 };
 use crate::sites_input::{
@@ -1027,6 +1027,16 @@ pub(crate) enum Rejection {
         /// The message.
         message: String,
     },
+    /// A [`Self::Coded`] rejection of a call that failed after its run log
+    /// started: the log's path is `err.log` too ([`Self::with_log`]).
+    Logged {
+        /// The `err.code`.
+        code: String,
+        /// The message.
+        message: String,
+        /// The `err.log`: the run log's path.
+        log: String,
+    },
     /// The env was torn down (no JavaScript sees it).
     Cancelled,
 }
@@ -1051,6 +1061,20 @@ impl Rejection {
         }
     }
 
+    /// This rejection with the run log's path as `err.log` (a call that
+    /// failed after its log started); unchanged without a path, or when
+    /// it is not a [`Self::Coded`] one.
+    ///
+    /// # Arguments
+    ///
+    /// * `log` - The run log's path, when it was written
+    pub(crate) fn with_log(self, log: Option<String>) -> Self {
+        match (self, log) {
+            (Self::Coded { code, message }, Some(log)) => Self::Logged { code, message, log },
+            (rejection, _) => rejection,
+        }
+    }
+
     /// The JS error.
     ///
     /// # Arguments
@@ -1059,6 +1083,9 @@ impl Rejection {
     fn into_napi(self, env: &Env) -> napi::Error {
         match self {
             Self::Coded { code, message } => js_error(env, &code, &message),
+            Self::Logged { code, message, log } => {
+                js_error_with(env, &code, &message, &[("log", log.as_str())])
+            }
             Self::Cancelled => Cancelled.into(),
         }
     }
@@ -1644,6 +1671,25 @@ mod tests {
         };
         assert_eq!((code.as_str(), message.as_str()), ("InvalidArg", "nope"));
         assert_eq!(Rejection::from(Cancelled), Rejection::Cancelled);
+    }
+
+    #[test]
+    fn a_coded_rejection_carries_the_run_log_s_path_when_there_is_one() {
+        let refused = || Rejection::invalid("nope".into());
+        assert_eq!(
+            refused().with_log(Some("/logs/a-install.log".into())),
+            Rejection::Logged {
+                code: "InvalidArg".into(),
+                message: "nope".into(),
+                log: "/logs/a-install.log".into(),
+            }
+        );
+        // No log written: unchanged; a cancelled call has no error to carry it.
+        assert_eq!(refused().with_log(None), refused());
+        assert_eq!(
+            Rejection::Cancelled.with_log(Some("/logs/a.log".into())),
+            Rejection::Cancelled
+        );
     }
 
     #[test]

@@ -13,12 +13,12 @@ import { FAKES, LAB_CALL_WORST_MS, Lab, missingTool, recorder, rejection, settle
 // apvm.installBuild() (plan §11, P8.7). Hermetically (the lab, ./sites-lab.ts):
 // the refusals, a dry run and plans no site acts on, none of which may build
 // (the instance's cache directory is removed after create(): a build would
-// make it again). The build itself needs the network: the gated E2E at the
-// end (APVM_E2E_BUILD=1 with the E2E harness and a GitHub token).
-//
-// The ConfirmationRequired path (a reason binding adds, network_restore) is
-// unreachable until multisite mutations open (P10.2), and napi has no hook to
-// inject a build: it is unit-tested in Rust (sites_install_build/tests.rs).
+// make it again). The build itself needs the network: the gated E2Es at the
+// end (APVM_E2E_BUILD=1 with the E2E harness and a GitHub token), including
+// ConfirmationRequired: a reason only binding the built package reveals (a
+// network-only build on a multisite: network_restore). napi has no hook to
+// inject a build; Rust tests cover the rejection and its run-log note
+// (sites_install_build/tests.rs) and core's bind_gated on a fake multisite.
 
 /**
  * One lab-backed installBuild() call that builds nothing: the plan's probe
@@ -232,6 +232,52 @@ function resetSites(): void {
   if (reset.status !== 0) throw new Error(`harness.sh reset failed (${reset.status})`);
 }
 
+/** The harness variable `name` (set by `harness.sh env`). */
+function harnessEnv(name: string): string {
+  const value = process.env[name];
+  if (!value) throw new Error(`${name} is not set`);
+  return value;
+}
+
+/**
+ * An instance with the token and a manager over the harness's server
+ * `deploy` holding `sites` and `groups`, everything (inventory, known_hosts
+ * copy, cache, logs) in `scratch`.
+ */
+async function harnessApvm(
+  scratch: string,
+  sites: object[],
+  groups: object[] = [],
+): Promise<{ apvm: Apvm; manager: SiteManager }> {
+  const knownHosts = join(scratch, 'known_hosts');
+  copyFileSync(harnessEnv('APVM_E2E_KNOWN_HOSTS'), knownHosts);
+  const sshConfig = join(scratch, 'ssh_config');
+  await writeFile(sshConfig, '', { mode: 0o600 });
+  const inventory = join(scratch, 'inventory.json');
+  const doc = {
+    version: 1,
+    defaults: {
+      ssh: {
+        port: Number(harnessEnv('APVM_E2E_SSH_PORT')),
+        identity_file: harnessEnv('APVM_E2E_SSH_KEY'),
+        known_hosts_file: knownHosts,
+        ssh_config_file: sshConfig,
+        multiplex: false,
+      },
+    },
+    servers: [{ id: 'deploy', host: harnessEnv('APVM_E2E_SSH_HOST'), ssh: { user: 'deploy' } }],
+    sites,
+    groups,
+  };
+  await writeFile(inventory, JSON.stringify(doc, null, 2), { mode: 0o600 });
+  const saved = process.env.APVM_CACHE_DIR;
+  process.env.APVM_CACHE_DIR = join(scratch, 'cache');
+  const apvm = await Apvm.create({ githubToken: token });
+  process.env.APVM_CACHE_DIR = saved;
+  const manager = apvm.sites({ inventory, controlDir: join(scratch, 'mux'), logDir: join(scratch, 'logs') });
+  return { apvm, manager };
+}
+
 describe.skipIf(!e2e)('apvm.installBuild (E2E harness, network build)', () => {
   let scratch = '';
 
@@ -243,41 +289,15 @@ describe.skipIf(!e2e)('apvm.installBuild (E2E harness, network build)', () => {
   });
 
   it('installs a BackWPup release on both sites, then a skip rerun builds nothing', async () => {
-    const env = (name: string): string => {
-      const value = process.env[name];
-      if (!value) throw new Error(`${name} is not set`);
-      return value;
-    };
     scratch = realpathSync(await mkdtemp(join(tmpdir(), 'apvm-napi-install-build-e2e-')));
-    const knownHosts = join(scratch, 'known_hosts');
-    copyFileSync(env('APVM_E2E_KNOWN_HOSTS'), knownHosts);
-    const sshConfig = join(scratch, 'ssh_config');
-    await writeFile(sshConfig, '', { mode: 0o600 });
-    const inventory = join(scratch, 'inventory.json');
-    const doc = {
-      version: 1,
-      defaults: {
-        ssh: {
-          port: Number(env('APVM_E2E_SSH_PORT')),
-          identity_file: env('APVM_E2E_SSH_KEY'),
-          known_hosts_file: knownHosts,
-          ssh_config_file: sshConfig,
-          multiplex: false,
-        },
-      },
-      servers: [{ id: 'deploy', host: env('APVM_E2E_SSH_HOST'), ssh: { user: 'deploy' } }],
-      sites: [
+    const { apvm, manager } = await harnessApvm(
+      scratch,
+      [
         { id: 'single', server: 'deploy', path: '/var/www/single', url: 'http://single.test' },
         { id: 'ftpsite', server: 'deploy', path: '/home/ftpuser/public_html', url: 'http://ftpsite.test' },
       ],
-      groups: [{ id: 'qa', sites: E2E_SITES }],
-    };
-    await writeFile(inventory, JSON.stringify(doc, null, 2), { mode: 0o600 });
-    const saved = process.env.APVM_CACHE_DIR;
-    process.env.APVM_CACHE_DIR = join(scratch, 'cache');
-    const apvm = await Apvm.create({ githubToken: token });
-    process.env.APVM_CACHE_DIR = saved;
-    const manager = apvm.sites({ inventory, controlDir: join(scratch, 'mux'), logDir: join(scratch, 'logs') });
+      [{ id: 'qa', sites: E2E_SITES }],
+    );
     const qa = { groups: ['qa'] };
     const source = { project: 'backwpup', gitRef: 'release:latest-stable', variants: ['free'] };
     // Dry run: the plan; nothing built or changed.
@@ -307,5 +327,80 @@ describe.skipIf(!e2e)('apvm.installBuild (E2E harness, network build)', () => {
     const again = asResult(await apvm.installBuild(manager, qa, { ...source, ifInstalled: JsIfInstalled.Skip }));
     expect(again.build).toBeNull();
     expect(again.report.sites.flatMap((s) => s.items.map((i) => i.outcome))).toStrictEqual(['skipped', 'skipped']);
+  }, E2E_TIMEOUT_MS);
+});
+
+// ── Gated E2E: a bind-added reason on the harness's multisite ───────────────
+
+/** Restore `multi` to its snapshot (`harness.sh reset multi`). */
+function resetMulti(): void {
+  const reset = spawnSync(HARNESS, ['reset', 'multi'], { stdio: 'inherit' });
+  if (reset.status !== 0) throw new Error(`harness.sh reset multi failed (${reset.status})`);
+}
+
+/** Run `command` as root on the harness's target; it must succeed. Its trimmed stdout. */
+function root(command: string): string {
+  const out = spawnSync('ssh', ['-F', harnessEnv('APVM_E2E_SSH_CONFIG'), 'apvm-e2e-root', command], { encoding: 'utf8' });
+  if (out.status !== 0) throw new Error(`${command}: ${out.stderr}`);
+  return out.stdout.trim();
+}
+
+/** WP-CLI on `multi` as its owner, for setup and checks. */
+const MULTI_WP = 'cd / && sudo -u www-data wp --path=/var/www/multi --skip-plugins --skip-themes';
+
+/** BackWPup's status and version on `multi`. */
+function multiBackwpup(): [string, string] {
+  const field = (name: string): string => root(`${MULTI_WP} plugin get backwpup --field=${name}`);
+  return [field('status'), field('version')];
+}
+
+describe.skipIf(!e2e)('apvm.installBuild (E2E harness, multisite, network build)', () => {
+  let scratch = '';
+
+  beforeAll(() => resetMulti());
+
+  afterAll(async () => {
+    resetMulti();
+    if (scratch) await removeBestEffort(scratch, 'sites-install-build.test multisite e2e');
+  });
+
+  it('rejects ConfirmationRequired when the built package re-activates network-wide, applies with allowBindConfirmations', async () => {
+    // BackWPup 1.0.0 (not network-only) active on the main site alone: only
+    // the release's own header (`Network: true`) makes the reinstall restore
+    // it network-wide, so the plan cannot show it before the build.
+    root(
+      "cd /var/www/multi/wp-content/plugins && mkdir backwpup && printf '<?php\\n/*\\nPlugin Name: backwpup\\nVersion: 1.0.0\\n*/\\n' > backwpup/backwpup.php && chown -R www-data:www-data backwpup",
+    );
+    root(`${MULTI_WP} plugin activate backwpup`);
+    expect(multiBackwpup()).toStrictEqual(['active', '1.0.0']);
+    scratch = realpathSync(await mkdtemp(join(tmpdir(), 'apvm-napi-install-build-multi-')));
+    const { apvm, manager } = await harnessApvm(scratch, [
+      { id: 'multi', server: 'deploy', path: '/var/www/multi', url: 'http://multi.test' },
+    ]);
+    const multi = { sites: ['multi'] };
+    const source = { project: 'backwpup', gitRef: 'release:latest-stable', variants: ['free'], ifInstalled: JsIfInstalled.Reinstall };
+    // Built, bound, refused before the apply: nothing changed, the run log noted.
+    const { builds, onBuild } = buildRecorder();
+    const error = (await rejection(apvm.installBuild(manager, multi, source, undefined, onBuild))) as {
+      code?: string;
+      message: string;
+      log?: string;
+    };
+    expect(error.code).toBe('ConfirmationRequired');
+    expect(error.message).toContain("site 'multi' re-activates 'backwpup' network-wide");
+    expect(error.message).toMatch(/: pass `allowBindConfirmations: true`$/);
+    expect(typeof error.log).toBe('string');
+    expect(readFileSync(error.log!, 'utf8')).toContain(`failed: confirmation_required: ${error.message}`);
+    await settle();
+    expect(builds.map((e) => e.type)).toContain('build_succeeded');
+    expect(multiBackwpup()).toStrictEqual(['active', '1.0.0']);
+    // Allowed: reinstalled from the release, re-activated network-wide.
+    const result = asResult(await apvm.installBuild(manager, multi, { ...source, allowBindConfirmations: true }));
+    expect(result.report.ok).toBe(true);
+    expect(result.report.sites[0].items.map((i) => [i.plugin, i.outcome])).toStrictEqual([['backwpup', 'done']]);
+    expect(result.build).not.toBeNull();
+    const [status, version] = multiBackwpup();
+    expect(status).toBe('active-network');
+    expect(version).not.toBe('1.0.0');
   }, E2E_TIMEOUT_MS);
 });
