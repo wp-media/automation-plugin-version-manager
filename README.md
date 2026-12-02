@@ -353,7 +353,7 @@ apvm wp run -g qa -- cache flush        # any WP-CLI command; asks when it may w
 ```
 
 - **Safe by design:** each step is its own WP-CLI process, verified by re-reading WordPress; removals deactivate first, in a separate process, so the plugin's uninstall routine runs; activations end with a check that WordPress still boots; one lock per site; unreachable sites are reported, never counted as "not installed".
-- **Ownership:** WP-CLI runs as the plugins directory's owner and group (`sudo -n -u <owner> -g <group>`, e.g. `ftpuser:www-data` on FTP-owned sites), and group bits are repaired without root. apvm never changes anything as root.
+- **Ownership:** WP-CLI runs as the plugins directory's owner and group (`sudo -n -u <owner> -g <group>`, e.g. `ftpuser:www-data` on FTP-owned sites), and group bits are repaired without root. apvm never changes anything as root, unless a site opts in with `--allow-root` (see [setup](.claude/skills/apvm-cli/references/sites.md#who-wp-cli-runs-as-the-identity)).
 - **Variants:** BackWPup free and pro are independent plugins; activating one next to the other switches it off unless `--keep-siblings`; `pro-de`/`pro-en` are told apart on the site.
 - Every run writes a log to `~/.apvm/logs/sites/`. After file changes, a note reminds you to reload PHP-FPM if its OPcache does not check timestamps (apvm never resets caches).
 

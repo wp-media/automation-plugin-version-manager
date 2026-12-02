@@ -57,6 +57,8 @@ apvm-core/src/
 │       ├── wpr.rs          WP Rocket builder
 │       └── imagify.rs      Imagify builder
 ├── deploy.rs       Build → package → install on WordPress sites (declared_packages, build_package, install_build)
+├── deploy/
+│   └── private_dir.rs  A build's private `0700` directory (locked while held) and the sweep of abandoned ones
 ├── commands/       High-level command implementations
 │   ├── build.rs        BuildCommand + BuildRequest (full build orchestration)
 │   ├── cache.rs        Artifact-cache decisions (lookups, reuse, warming)
@@ -68,10 +70,12 @@ apvm-core/src/
 │   ├── resolver.rs     RefResolver (ref → ResolvedRef), tag keywords, is_prerelease_tag
 │   ├── workspace.rs    BuildWorkspace (temp dir management)
 │   ├── token.rs        GitHub token resolution from multiple sources
+│   ├── testutil.rs     Local `file://` repositories for tests (test-only)
 │   └── mod.rs          Re-exports
 ├── github/         GitHub API integration
 │   ├── client.rs       GitHubClient (octocrab wrapper)
 │   ├── models.rs       PullRequest, Release, ReleaseAsset
+│   ├── fake.rs         A local fake GitHub API for error-path tests (test-only)
 │   └── mod.rs          Re-exports
 └── projects/       Project management
     ├── registry.rs     ProjectRegistry, Project definitions, plugin_hints, project_for_slug
