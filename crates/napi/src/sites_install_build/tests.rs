@@ -115,6 +115,32 @@ fn an_empty_project_reference_or_version_is_refused() {
 }
 
 #[test]
+fn a_version_the_build_would_refuse_is_refused_before_anything_starts() {
+    let with_version = |version: &str| BuildFields {
+        version: Some(version.into()),
+        ..given("imagify", "develop")
+    };
+    let long = "9".repeat(65);
+    for bad in ["5.1.0\"; touch x; \"", "1 0", long.as_str()] {
+        let message = build_request(with_version(bad)).expect_err(bad);
+        assert!(
+            message.starts_with("apvm.installBuild(): `options.version` must use letters, digits"),
+            "{message}"
+        );
+        assert!(message.contains(apvm_core::SAFE_VERSION_CHARS), "{message}");
+    }
+    // The typed value is shown, control characters escaped.
+    let message = build_request(with_version("1\n\u{1b}")).expect_err("refused");
+    assert!(
+        !message.contains('\n') && !message.contains('\u{1b}'),
+        "{message:?}"
+    );
+    for good in ["5.1.0", "v5.1.0-beta.1+build_2"] {
+        assert!(build_request(with_version(good)).is_ok(), "{good}");
+    }
+}
+
+#[test]
 fn install_flags_are_checked_as_install_checks_them_naming_this_call() {
     let flags = Flags {
         network: true,
@@ -207,7 +233,7 @@ fn a_reason_binding_adds_rejects_confirmation_required_naming_the_option() {
     );
     assert!(message.contains("nothing was changed"), "{message}");
     assert!(
-        message.ends_with(": pass `allowBindConfirmations: true`"),
+        message.ends_with("; nothing was changed. Pass `allowBindConfirmations: true` to apply it"),
         "{message}"
     );
     // Other core errors carry no such hint.

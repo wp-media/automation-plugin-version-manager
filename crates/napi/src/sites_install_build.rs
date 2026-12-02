@@ -18,14 +18,15 @@
 //! `install()` does. Only a reason that binding the built packages adds —
 //! one the plan could not show, as only the package says it is
 //! network-only (`network_restore`, `network_switch`: core's
-//! [`BindConfirmation`]) — rejects with `ConfirmationRequired` unless
+//! [`apvm_core::BindConfirmation`]) — rejects with `ConfirmationRequired` unless
 //! `allowBindConfirmations` ([`BuiltPackages::bind_gated`]). So a
 //! `network_switch` that `install()` accepts (a zip's headers are known at
 //! the plan) is refused here when binding reveals it.
 //!
 //! A failure after the run log started is noted in it (`failed: <code>:
 //! <message>`, the §4.5 snake_case code, as the CLI's), and the rejection
-//! carries the log's path as `err.log`.
+//! carries the log's path as `err.log` when it was written whole, else
+//! why not in its message ([`Rejection::with_log`]).
 //!
 //! Cancellation: when the worker exits, the call's future is dropped (the
 //! build's processes killed, the private directory removed by its guard);
@@ -225,7 +226,10 @@ pub fn read_install_build(options: Option<Unknown<'_>>) -> Result<InstallBuildCa
 ///
 /// # Errors
 ///
-/// A message for an empty `project`, `gitRef` or `version`.
+/// A message for an empty `project`, `gitRef` or `version`, or a
+/// `version` the build would refuse ([`apvm_core::is_safe_version`]):
+/// refused here, before any site is reached, rather than as a failed
+/// build after every site was probed.
 fn build_request(given: BuildFields) -> Result<BuildPackageRequest, String> {
     for (text, key) in [
         (Some(&given.project), "project"),
@@ -237,6 +241,15 @@ fn build_request(given: BuildFields) -> Result<BuildPackageRequest, String> {
                 "{INSTALL_BUILD}: `options.{key}` must not be empty"
             ));
         }
+    }
+    if let Some(version) = given.version.as_deref()
+        && !apvm_core::is_safe_version(version)
+    {
+        return Err(format!(
+            "{INSTALL_BUILD}: `options.version` must use {}, got '{}'",
+            apvm_core::SAFE_VERSION_CHARS,
+            apvm_sites::printable(version)
+        ));
     }
     Ok(BuildPackageRequest::new(given.project, given.git_ref)
         .variants(given.variants.unwrap_or_default())
@@ -255,7 +268,7 @@ fn build_request(given: BuildFields) -> Result<BuildPackageRequest, String> {
 fn core(error: &apvm_core::Error) -> Rejection {
     let mut message = error.to_string();
     if let apvm_core::Error::Deploy(DeployError::ConfirmationRequired { .. }) = error {
-        message.push_str(": pass `allowBindConfirmations: true`");
+        message.push_str(". Pass `allowBindConfirmations: true` to apply it");
     }
     Rejection::Coded {
         code: core_error_code(error),
@@ -281,7 +294,7 @@ impl Failure {
         }
     }
 
-    /// The rejection, with its JS code ([`sites`], [`core`]).
+    /// The rejection, with its JS code ([`sites()`], [`core()`]).
     fn rejection(self) -> Rejection {
         match self {
             Self::Sites(error) => sites(error),
@@ -405,7 +418,7 @@ struct Applied {
 /// # Errors
 ///
 /// The variant rules' and the library's refusals; the build's errors;
-/// `ConfirmationRequired` (with `err.log` once the log started). No site
+/// `ConfirmationRequired` (with `err.log` once the log started and was written). No site
 /// changed in any case.
 async fn run(apvm: Arc<apvm_core::Apvm>, input: Input) -> Result<InstallBuild, Rejection> {
     let Input {
@@ -430,10 +443,10 @@ async fn run(apvm: Arc<apvm_core::Apvm>, input: Input) -> Result<InstallBuild, R
         .await
         .map_err(|failure| noted(failure, |line| run.note(line)));
     let log = run.finish();
-    // A failure after the log started carries its path (`err.log`).
+    // A failure after the log started carries what the log became.
     let outcome = match outcome {
         Ok(outcome) => outcome,
-        Err(rejection) => return Err(rejection.with_log(log.path)),
+        Err(rejection) => return Err(rejection.with_log(log)),
     };
     Ok(match outcome {
         Outcome::DryRun(plan) => Either::A(JsPlanReport::new(

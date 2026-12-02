@@ -1061,17 +1061,26 @@ impl Rejection {
         }
     }
 
-    /// This rejection with the run log's path as `err.log` (a call that
-    /// failed after its log started); unchanged without a path, or when
-    /// it is not a [`Self::Coded`] one.
+    /// This rejection with what its run log became (a call that failed
+    /// after its log started): the log's path as `err.log` when it was
+    /// written whole; why it was not (cannot start, incomplete: a report's
+    /// `run_log` warnings) appended to the message, `(run log: …)`, as a
+    /// rejection has no warnings. Unchanged when it is not a
+    /// [`Self::Coded`] one.
     ///
     /// # Arguments
     ///
-    /// * `log` - The run log's path, when it was written
-    pub(crate) fn with_log(self, log: Option<String>) -> Self {
-        match (self, log) {
-            (Self::Coded { code, message }, Some(log)) => Self::Logged { code, message, log },
-            (rejection, _) => rejection,
+    /// * `log` - The run log's outcome
+    pub(crate) fn with_log(self, log: LogOutcome) -> Self {
+        let Self::Coded { code, mut message } = self else {
+            return self;
+        };
+        if !log.notes.is_empty() {
+            message = format!("{message} (run log: {})", log.notes.join("; "));
+        }
+        match log.path {
+            Some(log) => Self::Logged { code, message, log },
+            None => Self::Coded { code, message },
         }
     }
 
@@ -1674,20 +1683,43 @@ mod tests {
     }
 
     #[test]
-    fn a_coded_rejection_carries_the_run_log_s_path_when_there_is_one() {
+    fn a_coded_rejection_carries_what_its_run_log_became() {
         let refused = || Rejection::invalid("nope".into());
+        let log = |path: Option<&str>, notes: &[&str]| LogOutcome {
+            path: path.map(str::to_string),
+            notes: notes.iter().map(|note| (*note).to_string()).collect(),
+        };
+        // Written whole: its path is `err.log`.
         assert_eq!(
-            refused().with_log(Some("/logs/a-install.log".into())),
+            refused().with_log(log(Some("/logs/a-install.log"), &[])),
             Rejection::Logged {
                 code: "InvalidArg".into(),
                 message: "nope".into(),
                 log: "/logs/a-install.log".into(),
             }
         );
-        // No log written: unchanged; a cancelled call has no error to carry it.
-        assert_eq!(refused().with_log(None), refused());
+        // No log asked for: unchanged.
+        assert_eq!(refused().with_log(log(None, &[])), refused());
+        // Not written, or incomplete: why is in the message, never lost.
+        let incomplete = "the run log '/logs/a.log' is incomplete: disk full";
         assert_eq!(
-            Rejection::Cancelled.with_log(Some("/logs/a.log".into())),
+            refused().with_log(log(None, &[incomplete])),
+            Rejection::Coded {
+                code: "InvalidArg".into(),
+                message: format!("nope (run log: {incomplete})"),
+            }
+        );
+        assert_eq!(
+            refused().with_log(log(Some("/logs/b.log"), &["a", "b"])),
+            Rejection::Logged {
+                code: "InvalidArg".into(),
+                message: "nope (run log: a; b)".into(),
+                log: "/logs/b.log".into(),
+            }
+        );
+        // A cancelled call has no error to carry it.
+        assert_eq!(
+            Rejection::Cancelled.with_log(log(Some("/logs/a.log"), &["x"])),
             Rejection::Cancelled
         );
     }
