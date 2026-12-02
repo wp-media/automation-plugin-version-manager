@@ -119,6 +119,7 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('apvm
       ['no gitRef', 'InvalidArg', () => apvm.installBuild(manager, shop, { project: 'imagify' } as never), /`options\.gitRef` is required$/],
       ['empty gitRef', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, gitRef: '' }), /`options\.gitRef` must not be empty$/],
       ['empty version', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, version: '' }), /`options\.version` must not be empty$/],
+      ['unsafe version', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, version: '1; touch x' }), /^apvm\.installBuild\(\): `options\.version` must use letters, digits, '\.', '_', '\+' or '-' \(max 64 characters\), got '1; touch x'$/],
       ['zips (install()’s)', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, zips: ['a.zip'] } as never), /^apvm\.installBuild\(\): unknown field `options\.zips` \(expected ifInstalled, activate, network, keepSiblings, healthCheck, allowFileMods, dryRun, lockWaitSecs, project, gitRef, variants, version, noCache, allowBindConfirmations\)$/],
       ['variants not a list', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, variants: 'free' } as never), /`options\.variants` must be an array of strings/],
       ['non-boolean noCache', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, noCache: 1 } as never), /`options\.noCache` must be a boolean/],
@@ -388,7 +389,7 @@ describe.skipIf(!e2e)('apvm.installBuild (E2E harness, multisite, network build)
     };
     expect(error.code).toBe('ConfirmationRequired');
     expect(error.message).toContain("site 'multi' re-activates 'backwpup' network-wide");
-    expect(error.message).toMatch(/: pass `allowBindConfirmations: true`$/);
+    expect(error.message).toMatch(/; nothing was changed\. Pass `allowBindConfirmations: true` to apply it$/);
     expect(typeof error.log).toBe('string');
     expect(readFileSync(error.log!, 'utf8')).toContain(`failed: confirmation_required: ${error.message}`);
     await settle();

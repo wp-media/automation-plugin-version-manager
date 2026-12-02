@@ -130,9 +130,11 @@ pub enum DeployError {
         found: String,
     },
     /// Binding the built packages added confirmation reasons the confirmed
-    /// plan did not show, and the request did not allow them.
+    /// plan did not show, and the request did not allow them
+    /// ([`InstallBuildRequest::allow_bind_confirmations`]; each front end
+    /// names its own way to allow them).
     #[error(
-        "the built packages change the plan: {}; nothing was changed (allow it to apply)",
+        "the built packages change the plan: {}; nothing was changed",
         reasons_text(reasons)
     )]
     ConfirmationRequired {

@@ -277,13 +277,39 @@ pub fn build_request(source: &SourceArgs) -> BuildPackageRequest {
 /// # Errors
 ///
 /// The variant rules' refusal (`invalid_input`, `variant_conflict`), an
-/// unknown project (`invalid_input`).
+/// unknown project (`invalid_input`); a `--ver` the build would refuse
+/// ([`check_version`], `invalid_input`).
 pub fn declared(
     registry: &ProjectRegistry,
     source: &SourceArgs,
 ) -> Result<Vec<PackageSource>, Failure> {
     let variants = source.variants.clone().unwrap_or_default();
-    Ok(registry.declared_packages(&source.plugin, &variants)?)
+    let declared = registry.declared_packages(&source.plugin, &variants)?;
+    check_version(source.version.as_deref())?;
+    Ok(declared)
+}
+
+/// Refuse a `--ver` the build would refuse ([`apvm_core::is_safe_version`])
+/// before any site is reached, rather than as `build_failed` after every
+/// site was probed. `apvm build` keeps its own check (in the build).
+///
+/// # Arguments
+///
+/// * `version` - The `--ver` given, if any
+///
+/// # Errors
+///
+/// [`Failure::Usage`] (`invalid_input`) naming `--ver` and what it may
+/// hold.
+fn check_version(version: Option<&str>) -> Result<(), Failure> {
+    match version {
+        Some(version) if !apvm_core::is_safe_version(version) => Err(Failure::Usage(format!(
+            "--ver '{}' must use {}",
+            printable(version),
+            apvm_core::SAFE_VERSION_CHARS
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// What a build installs, as the plan's header shows it (plan §5.6):

@@ -177,6 +177,34 @@ fn declaring_applies_the_variant_rules_before_any_site() {
     assert_eq!(imagify.len(), 1);
 }
 
+#[test]
+fn a_version_the_build_would_refuse_is_invalid_input_before_any_site() {
+    let apvm = ProjectRegistry::with_known_projects();
+    let with_version = |version: &str| {
+        let mut args = source("imagify", "develop", None);
+        args.version = Some(version.into());
+        args
+    };
+    let long = "9".repeat(65);
+    for bad in ["5.1.0\"; touch x; \"", "1 0", "", long.as_str()] {
+        let failure = declared(&apvm, &with_version(bad)).expect_err(bad);
+        assert_eq!(failure.code(), "invalid_input", "{bad}");
+        assert_eq!(failure.exit_code(), 1, "{bad}");
+        let text = failure.to_string();
+        assert!(text.starts_with("--ver '"), "{text}");
+        assert!(text.ends_with(apvm_core::SAFE_VERSION_CHARS), "{text}");
+    }
+    // Typed control characters are escaped.
+    let text = declared(&apvm, &with_version("1\n\u{1b}[31m"))
+        .expect_err("refused")
+        .to_string();
+    assert!(!text.contains('\n') && !text.contains('\u{1b}'), "{text:?}");
+    // What the build accepts passes.
+    for good in ["5.1.0", "v5.1.0-beta.1+build_2"] {
+        assert!(declared(&apvm, &with_version(good)).is_ok(), "{good}");
+    }
+}
+
 /// What the fakes were asked, in order.
 type Calls = Rc<RefCell<Vec<&'static str>>>;
 

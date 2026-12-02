@@ -301,7 +301,10 @@ impl Apvm {
     /// resolves with the plan and builds nothing (no cache, `gh` or network
     /// use). Site events go to `onEvent`, build events to `onBuild`. A
     /// rejection after the run log started carries its path as `err.log`
-    /// (the log ends `failed: <code>: <message>`, a snake_case code).
+    /// when the log was written whole (it ends `failed: <code>:
+    /// <message>`, a snake_case code); a log that could not be started or
+    /// finished has no `err.log`, and why ends the message (`(run log:
+    /// …)`).
     ///
     /// # Throws
     ///
