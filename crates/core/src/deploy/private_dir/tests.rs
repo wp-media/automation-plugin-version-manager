@@ -202,8 +202,44 @@ fn a_regular_0700_file_named_as_a_private_dir_is_kept() {
     assert!(!twin.exists());
 }
 
+/// Set (to `1`) only in the child process that
+/// [`a_locked_old_directory_is_kept_until_its_lock_is_free`] re-runs
+/// itself in.
+const LOCK_CHILD_ENV: &str = "APVM_TEST_PRIVATE_DIR_LOCK_CHILD";
+
+/// A `flock` belongs to the open file description, and every child that
+/// another test of this (multi-threaded) binary spawns shares `held`'s
+/// until its `exec` closes it (`O_CLOEXEC`). The lock can so outlive
+/// `drop(held)` for a moment, and the sweep right after it fail its
+/// `try_lock` (seen on macOS CI). The test therefore re-runs itself alone
+/// in a child of the test binary, where nothing else spawns, and that
+/// child does the checks ([`kept_while_locked_then_removed`]).
 #[test]
 fn a_locked_old_directory_is_kept_until_its_lock_is_free() {
+    if std::env::var_os(LOCK_CHILD_ENV).is_some() {
+        kept_while_locked_then_removed();
+        return;
+    }
+    let module = module_path!();
+    let module = module.split_once("::").map_or(module, |(_, rest)| rest);
+    let name = format!("{module}::a_locked_old_directory_is_kept_until_its_lock_is_free");
+    let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+        .env(LOCK_CHILD_ENV, "1")
+        .output()
+        .expect("run the child");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    // Guards against a filter that matched nothing (0 tests also passes).
+    assert!(stdout.contains("1 passed"), "{stdout}\n{stderr}");
+}
+
+/// The checks of [`a_locked_old_directory_is_kept_until_its_lock_is_free`]:
+/// an old private directory is kept while another open file description
+/// holds its lock, and the first sweep after that lock is released
+/// removes it.
+fn kept_while_locked_then_removed() {
     let root = TempDir::new().expect("root");
     let uid = my_uid(root.path());
     let old = root.path().join("apvm-deploy-locked");
