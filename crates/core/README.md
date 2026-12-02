@@ -417,7 +417,7 @@ override `no_cache`, and `fork_approval`). It:
 
 ### Trust gate (`ForkApproval`)
 
-Building runs the repository's own scripts (npm, composer) as the user. Code from the project's registry repository (branches, tags, commits, same-repo PRs) is trusted; code that is not (today a fork PR, `ResolvedRef::fork`; later `--repo` clones) needs the caller's approval, set with `.fork_approval(..)` on `BuildRequest` and `WarmRequest`:
+Building runs the repository's own scripts (npm, composer) as the user. Code from the project's registry repository (branches, tags, commits, same-repo PRs) is trusted; code that is not (today a fork PR, `ResolvedRef::fork`; later `--repo` clones) needs the caller's approval, set with `.fork_approval(..)` on `BuildRequest` (`WarmRequest` keeps the setter for API compatibility only: a fork PR warm is always refused with `Error::Cache`, since fork builds are never cached):
 
 | `ForkApproval` | Fork PR outcome |
 |---|---|

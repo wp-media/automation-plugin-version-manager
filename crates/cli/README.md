@@ -113,8 +113,8 @@ from GitHub's `refs/pull/<N>/head`, at the head commit resolved before cloning,
 and HEAD is verified after checkout. A same-repo PR pushed to since it was
 resolved builds its new head with a warning (`PR #N moved since it was
 resolved; building its current head <sha>`); a fork PR fails instead (`PR #N:
-the fetched refs/pull/N/head doesn't contain approved commit <sha> (the PR was
-pushed to, or GitHub hasn't updated the ref yet); …`): only the approved commit
+the fetched refs/pull/N/head doesn't contain resolved commit <sha> (the PR was
+pushed to, or GitHub hasn't updated the ref yet); …`): only the resolved commit
 is ever built.
 
 ### Special Keyword Refs

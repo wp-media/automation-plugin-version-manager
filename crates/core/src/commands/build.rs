@@ -148,8 +148,9 @@ pub struct WarmRequest {
     pub git_ref: String,
     /// Variants to warm; empty means the builder's default set (all).
     pub variants: Vec<String>,
-    /// Approval to warm code that is not from the project's registry
-    /// repository (a fork PR). Default [`ForkApproval::Deny`].
+    /// Kept for API compatibility; no effect for a fork PR, whose warm is
+    /// always refused with [`Error::Cache`] (fork builds are never cached).
+    /// Default [`ForkApproval::Deny`].
     pub fork_approval: ForkApproval,
 }
 
@@ -180,8 +181,9 @@ impl WarmRequest {
         self
     }
 
-    /// Approve (or not) warming code that is not from the project's
-    /// registry repository (see [`ForkApproval`]).
+    /// Set [`fork_approval`](Self::fork_approval). Kept for API
+    /// compatibility: a fork PR warm is always refused with
+    /// [`Error::Cache`], whatever the approval.
     #[must_use]
     pub fn fork_approval(mut self, approval: ForkApproval) -> Self {
         self.fork_approval = approval;
@@ -724,9 +726,10 @@ async fn pull_request_target(
         }
         if is_fork {
             return Err(Error::Git(format!(
-                "PR #{number}: the fetched refs/pull/{number}/head doesn't contain approved \
+                "PR #{number}: the fetched refs/pull/{number}/head doesn't contain resolved \
                  commit {} (the PR was pushed to, or GitHub hasn't updated the ref yet); a \
-                 fork PR builds only the commit it was approved at: re-run to resolve it again",
+                 fork PR builds only the commit it was resolved and approved at: re-run to \
+                 resolve it again",
                 short_sha(sha)
             )));
         }
@@ -4087,7 +4090,7 @@ mod tests {
         let message = err.to_string();
         assert!(
             message.contains(&format!(
-                "PR #7: the fetched refs/pull/7/head doesn't contain approved commit {} \
+                "PR #7: the fetched refs/pull/7/head doesn't contain resolved commit {} \
                  (the PR was pushed to, or GitHub hasn't updated the ref yet)",
                 &resolved[..7]
             )),
