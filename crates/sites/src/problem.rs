@@ -236,6 +236,35 @@ pub fn printable(text: &str) -> String {
     out
 }
 
+/// The most characters of a value [`printable_clipped`] shows.
+pub const MAX_PRINTED_CHARS: usize = 64;
+
+/// `text` cut to its first [`MAX_PRINTED_CHARS`] characters (never inside
+/// one), and the mark of a cut: `…`, or empty when nothing was cut. Escape
+/// the kept part afterwards, so an escape is never split.
+///
+/// # Arguments
+///
+/// * `text` - A value from elsewhere, of any length
+pub fn clipped(text: &str) -> (&str, &'static str) {
+    match text.char_indices().nth(MAX_PRINTED_CHARS) {
+        Some((end, _)) => (&text[..end], "…"),
+        None => (text, ""),
+    }
+}
+
+/// [`printable`] for a value of any length: cut to [`MAX_PRINTED_CHARS`]
+/// characters first ([`clipped`], `…` marks a cut), then escaped, so a
+/// huge or hostile value cannot flood a terminal or a log line.
+///
+/// # Arguments
+///
+/// * `text` - A value from elsewhere, of any length
+pub fn printable_clipped(text: &str) -> String {
+    let (kept, cut) = clipped(text);
+    format!("{}{cut}", printable(kept))
+}
+
 /// A local path or program in single quotes, for messages: control and
 /// invisible formatting characters escaped as by [`printable`], backslashes
 /// kept single so a Windows path reads as the platform shows it. Use it,
@@ -312,6 +341,28 @@ mod tests {
         assert_eq!(quoted("\u{202e}txt"), "'\\u{202e}txt'");
         assert_eq!(quoted("tag\u{e0041}"), "'tag\\u{e0041}'");
         assert_eq!(quoted("zw\u{200b}sp"), "'zw\\u{200b}sp'");
+    }
+
+    #[test]
+    fn clipped_cuts_at_the_limit_on_a_character_boundary() {
+        assert_eq!(clipped(""), ("", ""));
+        let at_limit = "é".repeat(MAX_PRINTED_CHARS);
+        assert_eq!(clipped(&at_limit), (at_limit.as_str(), ""));
+        let over = format!("{at_limit}x");
+        assert_eq!(clipped(&over), (at_limit.as_str(), "…"));
+    }
+
+    #[test]
+    fn printable_clipped_cuts_then_escapes() {
+        assert_eq!(printable_clipped("1.0"), "1.0");
+        assert_eq!(printable_clipped("1\n\u{1b}"), "1\\u{a}\\u{1b}");
+        let long = "9".repeat(10_000);
+        let cut = format!("{}…", "9".repeat(MAX_PRINTED_CHARS));
+        assert_eq!(printable_clipped(&long), cut);
+        // An escape right at the limit is kept whole, never split.
+        let edge = format!("{}\u{1b}{}", "a".repeat(MAX_PRINTED_CHARS - 1), "b");
+        let shown = format!("{}\\u{{1b}}…", "a".repeat(MAX_PRINTED_CHARS - 1));
+        assert_eq!(printable_clipped(&edge), shown);
     }
 
     #[test]

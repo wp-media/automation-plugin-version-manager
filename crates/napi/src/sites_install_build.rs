@@ -247,7 +247,7 @@ fn build_request(given: BuildFields) -> Result<BuildPackageRequest, String> {
         return Err(format!(
             "{INSTALL_BUILD}: `options.version` must use {}, got '{}'",
             apvm_core::SAFE_VERSION_CHARS,
-            apvm_core::echoed(version)
+            apvm_sites::printable_clipped(version)
         ));
     }
     Ok(BuildPackageRequest::new(given.project, given.git_ref)

@@ -206,7 +206,7 @@ fn a_version_the_build_would_refuse_is_invalid_input_before_any_site() {
         .to_string();
     let shown = format!(
         "--ver '{}…' must use ",
-        "9".repeat(apvm_core::MAX_ECHOED_CHARS)
+        "9".repeat(apvm_sites::MAX_PRINTED_CHARS)
     );
     assert!(text.starts_with(&shown), "{text}");
     assert!(text.len() < 300, "{text}");
