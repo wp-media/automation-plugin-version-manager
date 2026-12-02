@@ -235,7 +235,7 @@ pub(crate) fn pascal_case(snake: &str) -> String {
 ///
 /// Maps each error variant to an appropriate N-API status code:
 ///
-/// - `ProjectNotFound`, `RepositoryNotFound` → `InvalidArg`
+/// - `ProjectNotFound`, `RepositoryNotFound`, `LocalRepo` → `InvalidArg`
 /// - `PrivateRepoNoToken` → `InvalidArg` (with descriptive message)
 /// - `Config` → `InvalidArg`
 /// - `GitHub` → `GenericFailure`
@@ -265,6 +265,8 @@ pub fn core_error_status(err: &apvm_core::Error) -> Status {
     match err {
         apvm_core::Error::ProjectNotFound(_) => Status::InvalidArg,
         apvm_core::Error::RepositoryNotFound(_) => Status::InvalidArg,
+        // The caller passed an unusable repository path.
+        apvm_core::Error::LocalRepo { .. } => Status::InvalidArg,
         apvm_core::Error::PrivateRepoNoToken { .. } => Status::InvalidArg,
         apvm_core::Error::Config(_) => Status::InvalidArg,
         apvm_core::Error::GitHub(_)
@@ -410,6 +412,10 @@ mod tests {
         vec![
             apvm_core::Error::ProjectNotFound("nope".to_string()),
             apvm_core::Error::RepositoryNotFound(PathBuf::from("/repo")),
+            apvm_core::Error::LocalRepo {
+                path: PathBuf::from("/repo"),
+                reason: "is a bare repository (no work tree)".to_string(),
+            },
             apvm_core::Error::PrivateRepoNoToken {
                 repo: "wp-media/backwpup-pro".to_string(),
             },

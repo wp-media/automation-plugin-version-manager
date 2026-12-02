@@ -65,6 +65,7 @@ apvm-core/src/
 │   └── mod.rs          Re-exports
 ├── git/            Git operations
 │   ├── command.rs      `git` isolated from the caller's repository (location variables such as GIT_DIR removed)
+│   ├── local.rs        LocalRepo: a developer's clone, opened read-only for local builds
 │   ├── remote.rs       Remote queries without a clone (pre-clone ref resolution)
 │   ├── repository.rs   Low-level git commands
 │   ├── resolver.rs     RefResolver (ref → ResolvedRef), tag keywords, is_prerelease_tag
@@ -328,6 +329,10 @@ Low-level git command wrapper. Executes `git` through the [child-process layer](
 
 Operations: clone, fetch, checkout, get commit SHA, list tags, list branches.
 
+### `LocalRepo`
+
+A developer's local clone, for local builds. `LocalRepo::open(path)` makes `path` absolute (`std::path::absolute`, no Windows `\\?\` prefix), requires a directory inside a git work tree (not bare, not inside `.git`) and returns its root (`rev-parse --show-toplevel`; a subdirectory or linked worktree resolves to its work-tree root), which must be absolute and valid UTF-8. Never writes to the repository: read-only plumbing with `GIT_OPTIONAL_LOCKS=0` (and `LC_ALL=C`, so git's messages can be matched: a `safe.directory` refusal keeps git's fix command). Errors: `Error::LocalRepo { path, reason }`.
+
 ### `RefResolver`
 
 Resolves a user-provided ref string (e.g., `"pr:123"`, `"develop"`, `"tag:latest-stable"`) into a concrete `ResolvedRef`:
@@ -537,6 +542,7 @@ All errors use the `Error` enum derived with [thiserror](https://docs.rs/thiserr
 | `Config(String)`           | Invalid configuration                          |
 | `Project(String)`          | Project-level errors                           |
 | `ProjectNotFound(String)`  | Unknown project name                           |
+| `LocalRepo { path, reason }` | Unusable local repository (missing, not a work tree, bare, non-UTF-8 root) |
 | `PrivateRepoNoToken`       | Private repo without authentication            |
 | `ReleaseNotFound`          | No release for given tag                       |
 | `ReleasesNotAvailable`     | Plugin doesn't support releases                |

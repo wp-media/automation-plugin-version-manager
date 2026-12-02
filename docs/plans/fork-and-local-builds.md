@@ -161,7 +161,7 @@ Run after `resolve`, before `snapshot`/clone. All reads are plumbing with `GIT_O
   `PullRequestCheckout` says "branch 'x' was checked out from PR #N, which may come from a fork"; `NoOrigin` says "has no 'origin' remote".
 - **Known gaps (documented in help/skill, not a security boundary):** fork code fetched by hand without tracking (`git fetch origin pull/N/head:x`), merged into another branch, or an older commit of a PR branch is not detected. A renamed/transferred GitHub repo with an old `origin` URL asks once per run (false positive, safe).
 
-**Errors**: reuse `Error::Git` for git failures; add one variant `Error::LocalRepo { path: PathBuf, reason: String }` for validation (not a dir, not a git work tree, bare repo, non-UTF-8 path, identity mismatch, `--uncommitted` ref ≠ HEAD, partial clone). The napi crate's `core_error_status` (`crates/napi/src/error.rs`) matches every core error exhaustively, so the variant and its `Status::InvalidArg` mapping land together (P2.1). `crates/core/src/error.rs` has no generic invalid-input variant today (`RepositoryNotFound(PathBuf)` exists but means "no repo" only — reuse it for that case).
+**Errors**: reuse `Error::Git` for git failures; add one variant `Error::LocalRepo { path: PathBuf, reason: String }` for validation (not a dir, not a git work tree, bare repo, non-UTF-8 path, identity mismatch, `--uncommitted` ref ≠ HEAD, partial clone). The napi crate's `core_error_status` (`crates/napi/src/error.rs`) matches every core error exhaustively, so the variant and its `Status::InvalidArg` mapping land together (P2.1). A path that is not in a git repository is `Error::LocalRepo` too (not `RepositoryNotFound`), so every unusable `--repo` path gets one variant with a reason.
 
 ---
 
@@ -217,7 +217,8 @@ Effort: XS < 1 h · S ≈ half day · M ≈ 1 day · L ≈ 2–3 days. Every pha
 
 ### Track B — local repository builds
 
-#### P2.1 — `LocalRepo::open` · S · easy · Depends: — · Parallel: P1.x, P2.2, P2.3
+#### P2.1 — `LocalRepo::open` · S · easy · Depends: — · Parallel: P1.x, P2.2, P2.3 · ✅
+- **Result:** `git/local.rs` (`LocalRepo::open`, async, on `git/command.rs`), `Error::LocalRepo` (reason worded after the path: `Local repository '<path>' is a bare repository …`; non-repo dirs use it too, not `RepositoryNotFound`), napi `InvalidArg`.
 - **Goal:** new `crates/core/src/git/local.rs`: `LocalRepo { root: PathBuf }`, `open(path) -> Result<Self>`.
 - **How:** `std::path::absolute` (not `canonicalize`: avoids Windows `\\?\` paths that git mishandles) → must be a directory → `git -C <abs> rev-parse --is-bare-repository --is-inside-work-tree` (non-zero exit → not a repo; `true …` → bare; `… false` → e.g. inside `.git`) → `git -C <abs> rev-parse --show-toplevel` → `root`; all with env `GIT_OPTIONAL_LOCKS=0`; root must be valid UTF-8 (it becomes the clone "URL"; error otherwise).
 - **Tests:** dir OK; subdir → root; linked worktree → worktree root; file path, missing path, non-repo dir, bare repo → `Error::LocalRepo` with the right reason.
