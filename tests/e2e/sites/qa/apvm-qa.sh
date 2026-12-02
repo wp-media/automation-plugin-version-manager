@@ -114,6 +114,13 @@ download() {
 	curl -fsSL --retry-all-errors "$@" -o "$dest" "$url"
 }
 
+# got_data FILE — true when the download left a non-empty FILE. curl can exit 0 without
+# one (8.18 stops at --retry-max-time on a Retry-After reply); a pinned file is never
+# empty, so either way it is a failed download, not a digest to compare.
+got_data() {
+	[[ -s $1 ]]
+}
+
 # pin_ok PIN — true when PIN is `sha256:<64 hex>` or `sha512:<128 hex>`.
 pin_ok() {
 	[[ $1 =~ ^sha256:[0-9a-f]{64}$ || $1 =~ ^sha512:[0-9a-f]{128}$ ]]
@@ -145,10 +152,10 @@ pin_lines() {
 fetch_pinned() {
 	local part="$3.part" actual
 	pin_ok "$2" || die "bad pin '$2' for $1"
-	download "$1" "$part" "${BUILD_CURL_LIMITS[@]}" || {
+	if ! download "$1" "$part" "${BUILD_CURL_LIMITS[@]}" || ! got_data "$part"; then
 		rm -f -- "$part"
 		die "download failed: $1"
-	}
+	fi
 	actual=$(digest_of "$2" "$part") || {
 		rm -f -- "$part"
 		die "cannot hash $1 (${2%%:*}sum failed)"
@@ -221,6 +228,10 @@ check_pin() {
 	download "$2" "$file" "${CHECK_CURL_LIMITS[@]}" || rc=$?
 	if ((rc != 0)); then
 		printf 'FAILED    %s %s (download failed, curl exit %s)\n' "$1" "$2" "$rc"
+		return 3
+	fi
+	if ! got_data "$file"; then
+		printf 'FAILED    %s %s (download failed, curl exit 0 without data)\n' "$1" "$2"
 		return 3
 	fi
 	if ! actual=$(digest_of "$3" "$file"); then
