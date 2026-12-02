@@ -13,7 +13,10 @@ mod workspace;
 
 pub(crate) use command::tokio_command;
 pub use command::{REPOSITORY_ENV_VARS, command, isolate};
-pub use local::{LocalRef, LocalRepo};
+pub use local::{
+    LARGE_UNTRACKED_BYTES, LARGE_UNTRACKED_FILES, LocalRef, LocalRepo, Overlay, OverlayStats,
+    OverlayWarning, safe_relative,
+};
 pub use remote::{RemoteGit, RemoteRefs};
 pub use repository::Repository;
 pub(crate) use resolver::expand_commit;
