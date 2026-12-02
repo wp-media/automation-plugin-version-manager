@@ -1,5 +1,6 @@
 //! Build script runner.
 
+use std::ffi::OsString;
 use std::process::Output;
 
 use which::which;
@@ -39,6 +40,9 @@ impl From<Output> for BuildOutput {
 pub struct BuildRunner<'r> {
     context: BuildContext,
     reporter: &'r dyn ProgressReporter,
+    /// Environment variables removed from every command it runs
+    /// ([`without_env`](Self::without_env)); empty by default.
+    removed_env: Vec<OsString>,
 }
 
 impl<'r> BuildRunner<'r> {
@@ -50,6 +54,7 @@ impl<'r> BuildRunner<'r> {
         BuildRunner {
             context,
             reporter: &NullReporter,
+            removed_env: Vec::new(),
         }
     }
 
@@ -58,7 +63,31 @@ impl<'r> BuildRunner<'r> {
     /// The reporter receives all build events (phase changes, step progress,
     /// command output). Consumers decide how to render them.
     pub fn with_reporter(context: BuildContext, reporter: &'r dyn ProgressReporter) -> Self {
-        Self { context, reporter }
+        Self {
+            context,
+            reporter,
+            removed_env: Vec::new(),
+        }
+    }
+
+    /// Run every command (setup, build, tool installs) without the
+    /// environment variables `names`, which apvm's own environment otherwise
+    /// passes on. Used when building code that is not from the project's
+    /// registry repository (a fork PR), so its scripts don't see apvm's
+    /// GitHub tokens. Adds to earlier calls; a name that is not set is
+    /// ignored. On Windows names match case-insensitively (as the OS does).
+    ///
+    /// # Arguments
+    ///
+    /// * `names` - The variable names to remove
+    #[must_use]
+    pub fn without_env<I, S>(mut self, names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<OsString>,
+    {
+        self.removed_env.extend(names.into_iter().map(Into::into));
+        self
     }
 
     /// Check if a command is available in PATH.
@@ -181,23 +210,29 @@ impl<'r> BuildRunner<'r> {
     ///
     /// Source (Unix):   <https://pubs.opengroup.org/onlinepubs/9699919799/utilities/sh.html>
     /// Source (Windows): <https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/cmd>
+    ///
+    /// Variables named with [`without_env`](Self::without_env) are removed
+    /// from its environment.
     pub async fn run(&self, command: &str) -> Result<BuildOutput> {
         #[cfg(unix)]
-        let output = crate::process::output(
-            crate::process::command("sh")
-                .arg("-c")
-                .arg(command)
-                .current_dir(self.context.repo_dir()),
-        )
-        .await?;
+        let mut shell = {
+            let mut shell = crate::process::command("sh");
+            shell.arg("-c").arg(command);
+            shell
+        };
 
         #[cfg(windows)]
-        let output = crate::process::output(
-            crate::process::command("cmd")
-                .args(["/C", command])
-                .current_dir(self.context.repo_dir()),
-        )
-        .await?;
+        let mut shell = {
+            let mut shell = crate::process::command("cmd");
+            shell.args(["/C", command]);
+            shell
+        };
+
+        shell.current_dir(self.context.repo_dir());
+        for name in &self.removed_env {
+            shell.env_remove(name);
+        }
+        let output = crate::process::output(&mut shell).await?;
 
         let build_output = BuildOutput::from(output);
 
@@ -738,6 +773,79 @@ mod tests {
         assert!(message.contains("echo boom >&2; exit 3"), "{message}");
         assert!(message.contains("exit code Some(3)"), "{message}");
         assert!(message.contains("boom"), "{message}");
+    }
+
+    /// Set (to `1`) only in the child process that
+    /// `without_env_hides_the_github_tokens_from_commands` re-runs itself in.
+    const TOKEN_CHILD_ENV: &str = "APVM_TEST_RUNNER_TOKEN_CHILD";
+
+    /// Proves `without_env` against tokens apvm really inherits. Setting env
+    /// vars in this (multi-threaded) test process is unsound, so the test
+    /// re-runs itself as a child of the test binary with `GITHUB_TOKEN` and
+    /// `GH_TOKEN` set, and the child does the checks.
+    #[tokio::test]
+    async fn without_env_hides_the_github_tokens_from_commands() {
+        if std::env::var_os(TOKEN_CHILD_ENV).is_some() {
+            check_token_visibility().await;
+            return;
+        }
+        let module = module_path!();
+        let module = module.split_once("::").map_or(module, |(_, rest)| rest);
+        let name = format!("{module}::without_env_hides_the_github_tokens_from_commands");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+            .env(TOKEN_CHILD_ENV, "1")
+            .env("GITHUB_TOKEN", "ghp_parent_token")
+            .env("GH_TOKEN", "gho_parent_token")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}\n{stderr}");
+        // Guards against a filter that matched nothing (0 tests also passes).
+        assert!(stdout.contains("1 passed"), "{stdout}\n{stderr}");
+    }
+
+    /// The child's checks: the tokens reach a plain runner's commands and
+    /// are unset (not just empty) for a runner without them, which still
+    /// passes every other variable on.
+    async fn check_token_visibility() {
+        let (_ws, context) = workspace();
+
+        let plain = BuildRunner::new(context.clone());
+        plain
+            .run(
+                r#"test "$GITHUB_TOKEN" = ghp_parent_token && test "$GH_TOKEN" = gho_parent_token"#,
+            )
+            .await
+            .expect("an unstripped runner passes the tokens on");
+
+        let stripped =
+            BuildRunner::new(context).without_env(crate::commands::trust::TOKEN_ENV_VARS);
+        stripped
+            .run(r#"test -z "$GITHUB_TOKEN" && test -z "$GH_TOKEN""#)
+            .await
+            .expect("a stripped runner hides the tokens");
+        stripped
+            .run(r#"test -z "${GITHUB_TOKEN+set}" && test -z "${GH_TOKEN+set}""#)
+            .await
+            .expect("the tokens are unset, not merely empty");
+        stripped
+            .run(&format!(r#"test "${TOKEN_CHILD_ENV}" = 1"#))
+            .await
+            .expect("other variables still pass");
+    }
+
+    #[test]
+    fn without_env_accumulates_names() {
+        let (_ws, context) = workspace();
+        let runner = BuildRunner::new(context)
+            .without_env(["A"])
+            .without_env(vec![String::from("B")]);
+        assert_eq!(
+            runner.removed_env,
+            [OsString::from("A"), OsString::from("B")]
+        );
     }
 
     #[test]
