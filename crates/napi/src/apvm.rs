@@ -30,10 +30,12 @@ use crate::config::{ApvmConfig, resolve_config};
 use crate::error::{core_error_to_napi, core_js_error};
 use crate::progress::JsProgressReporter;
 use crate::single_copy::ensure_single_copy;
-use crate::sites::SiteManager;
+use crate::sites::{Rejection, SiteManager, spawn};
 use crate::sites_install_build::{InstallBuild, install_build};
 use crate::teardown;
-use crate::types::{BuildOptions, JsBuildEvent, JsBuildOutput, JsReleaseSelector, WarmOptions};
+use crate::types::{
+    BuildOptions, JsBuildEvent, JsBuildOutput, JsReleaseSelector, WarmOptions, fork_approval,
+};
 
 /// Main APVM instance for building WordPress plugins.
 ///
@@ -314,8 +316,9 @@ impl Apvm {
     /// connection; `VariantConflict` for two variants installing to one
     /// slug; `ConfirmationRequired` as above; the build's errors
     /// (`GenericFailure` for git/build failures, `InvalidArg` for a missing
-    /// token or release, `PackageInvalid` for an artifact that is not the
-    /// declared plugin).
+    /// token or release, `ForkNotApproved` for a fork PR, which no option
+    /// here approves, with `build()`'s properties, `PackageInvalid` for an
+    /// artifact that is not the declared plugin).
     ///
     /// # TypeScript
     ///
@@ -434,10 +437,21 @@ impl Apvm {
     ///   Called with Node.js error-first callback shape:
     ///   `(err, event) => void`, where `event` is a [`JsBuildEvent`].
     ///
+    /// A fork PR builds only when approved (its scripts run on this
+    /// machine): `approvedForkCommit` (that commit) or `trustFork: true`.
+    ///
     /// # Throws
     ///
-    /// - `InvalidArg` if the project is not found
-    /// - `InvalidArg` if a private repo has no token
+    /// (Rejects)
+    /// - `InvalidArg` if the project is not found, a private repo has no
+    ///   token, or both `approvedForkCommit` and `trustFork: true` are set
+    /// - `ForkNotApproved` for an unapproved fork PR (nothing cloned or
+    ///   run), with `err.prNumber`, `err.headRepo`, `err.headLabel` and
+    ///   `err.commit` (each `null` when unknown): retry with
+    ///   `approvedForkCommit: err.commit`
+    /// - `ForkApprovalStale` when `approvedForkCommit` is not the PR's
+    ///   current head (a newer push), with `err.prNumber`, `err.approved`
+    ///   and `err.current` (`null` when unknown)
     /// - `GenericFailure` for git, build, or I/O errors
     ///
     /// # TypeScript
@@ -477,14 +491,9 @@ impl Apvm {
         options: BuildOptions,
         on_progress: Option<ThreadsafeFunction<JsBuildEvent>>,
     ) -> napi::Result<PromiseRaw<'env, JsBuildOutput>> {
-        // Assemble the core build request, including per-call cache overrides.
-        let request =
-            apvm_core::BuildRequest::new(options.project, options.git_ref, options.output_dir)
-                .version(options.version)
-                .variants(options.variants.unwrap_or_default())
-                .no_cache(options.no_cache.unwrap_or(false));
-        let call = teardown::begin_call(env)?;
-        env.spawn_future(call.run(run_build(Arc::clone(&self.inner), request, on_progress)))
+        let apvm = Arc::clone(&self.inner);
+        let work = build_request(options).map(|request| run_build(apvm, request, on_progress));
+        spawn(env, work)
     }
 
     /// Warm the artifact cache for a project without producing any output.
@@ -506,9 +515,10 @@ impl Apvm {
     ///
     /// # Throws
     ///
-    /// - `InvalidArg` if the project is not found
-    /// - `InvalidArg` if a private repo has no token
-    /// - `GenericFailure` for git, build, or I/O errors
+    /// (Rejects) as `build()`: `InvalidArg` (unknown project, private repo
+    /// without a token, both fork approvals), `ForkNotApproved` /
+    /// `ForkApprovalStale` for a fork PR (approve it with the same
+    /// options), `GenericFailure` for git, build, or I/O errors.
     ///
     /// # Returns
     ///
@@ -542,19 +552,16 @@ impl Apvm {
         options: WarmOptions,
         on_progress: Option<ThreadsafeFunction<JsBuildEvent>>,
     ) -> napi::Result<PromiseRaw<'env, JsBuildOutput>> {
-        // Assemble the core warm request. There is intentionally no output
-        // directory and no cache-bypass knob here — warming always delivers
-        // nothing and consults + populates the cache.
-        let request = apvm_core::WarmRequest::new(options.project, options.git_ref)
-            .version(options.version)
-            .variants(options.variants.unwrap_or_default());
-        let call = teardown::begin_call(env)?;
-        env.spawn_future(call.run(run_warm(Arc::clone(&self.inner), request, on_progress)))
+        let apvm = Arc::clone(&self.inner);
+        let work = warm_request(options).map(|request| run_warm(apvm, request, on_progress));
+        spawn(env, work)
     }
 
     /// Build a project from a pull request number.
     ///
     /// Convenience method equivalent to `build({ gitRef: 'pr:{prNumber}', ... })`.
+    /// A fork PR rejects with `ForkNotApproved`: approve it through
+    /// `build()` (`approvedForkCommit` or `trustFork`).
     ///
     /// # Arguments
     ///
@@ -602,6 +609,8 @@ impl Apvm {
                 variants,
                 output_dir,
                 no_cache: None,
+                approved_fork_commit: None,
+                trust_fork: None,
             },
             on_progress,
         )
@@ -652,6 +661,8 @@ impl Apvm {
                 variants,
                 output_dir,
                 no_cache: None,
+                approved_fork_commit: None,
+                trust_fork: None,
             },
             on_progress,
         )
@@ -702,6 +713,8 @@ impl Apvm {
                 variants,
                 output_dir,
                 no_cache: None,
+                approved_fork_commit: None,
+                trust_fork: None,
             },
             on_progress,
         )
@@ -752,6 +765,8 @@ impl Apvm {
                 variants,
                 output_dir,
                 no_cache: None,
+                approved_fork_commit: None,
+                trust_fork: None,
             },
             on_progress,
         )
@@ -816,6 +831,8 @@ impl Apvm {
                 variants,
                 output_dir,
                 no_cache: None,
+                approved_fork_commit: None,
+                trust_fork: None,
             },
             on_progress,
         )
@@ -888,10 +905,54 @@ impl Apvm {
                 variants,
                 output_dir,
                 no_cache: None,
+                approved_fork_commit: None,
+                trust_fork: None,
             },
             on_progress,
         )
     }
+}
+
+/// The core build request of `options`, including per-call cache
+/// overrides and the fork approval ([`fork_approval`]).
+///
+/// # Arguments
+///
+/// * `options` - The JS build options
+///
+/// # Errors
+///
+/// The message of an `InvalidArg` rejection: both fork approvals.
+fn build_request(options: BuildOptions) -> Result<apvm_core::BuildRequest, String> {
+    let approval = fork_approval(options.approved_fork_commit, options.trust_fork)?;
+    Ok(
+        apvm_core::BuildRequest::new(options.project, options.git_ref, options.output_dir)
+            .version(options.version)
+            .variants(options.variants.unwrap_or_default())
+            .no_cache(options.no_cache.unwrap_or(false))
+            .fork_approval(approval),
+    )
+}
+
+/// The core warm request of `options`. There is intentionally no output
+/// directory and no cache-bypass knob — warming always delivers nothing
+/// and consults + populates the cache.
+///
+/// # Arguments
+///
+/// * `options` - The JS warm options
+///
+/// # Errors
+///
+/// The message of an `InvalidArg` rejection: both fork approvals.
+fn warm_request(options: WarmOptions) -> Result<apvm_core::WarmRequest, String> {
+    let approval = fork_approval(options.approved_fork_commit, options.trust_fork)?;
+    Ok(
+        apvm_core::WarmRequest::new(options.project, options.git_ref)
+            .version(options.version)
+            .variants(options.variants.unwrap_or_default())
+            .fork_approval(approval),
+    )
 }
 
 /// Run a build to completion, reporting progress to `on_progress` if given.
@@ -911,12 +972,12 @@ impl Apvm {
 ///
 /// # Errors
 ///
-/// The core error, converted for JS ([`core_error_to_napi`]).
+/// The core error, as a rejection ([`rejection`]).
 async fn run_build(
     apvm: Arc<apvm_core::Apvm>,
     request: apvm_core::BuildRequest,
     on_progress: Option<ThreadsafeFunction<JsBuildEvent>>,
-) -> napi::Result<JsBuildOutput> {
+) -> Result<JsBuildOutput, Rejection> {
     let output = match on_progress {
         Some(callback) => {
             apvm.build(request, &JsProgressReporter::new(callback))
@@ -924,7 +985,9 @@ async fn run_build(
         }
         None => apvm.build(request, &apvm_core::NullReporter).await,
     };
-    output.map(JsBuildOutput::from).map_err(core_error_to_napi)
+    output
+        .map(JsBuildOutput::from)
+        .map_err(|err| rejection(&err))
 }
 
 /// Warm the cache to completion, reporting progress to `on_progress` if
@@ -938,12 +1001,12 @@ async fn run_build(
 ///
 /// # Errors
 ///
-/// The core error, converted for JS ([`core_error_to_napi`]).
+/// The core error, as a rejection ([`rejection`]).
 async fn run_warm(
     apvm: Arc<apvm_core::Apvm>,
     request: apvm_core::WarmRequest,
     on_progress: Option<ThreadsafeFunction<JsBuildEvent>>,
-) -> napi::Result<JsBuildOutput> {
+) -> Result<JsBuildOutput, Rejection> {
     let output = match on_progress {
         Some(callback) => {
             apvm.warm_cache(request, &JsProgressReporter::new(callback))
@@ -951,7 +1014,49 @@ async fn run_warm(
         }
         None => apvm.warm_cache(request, &apvm_core::NullReporter).await,
     };
-    output.map(JsBuildOutput::from).map_err(core_error_to_napi)
+    output
+        .map(JsBuildOutput::from)
+        .map_err(|err| rejection(&err))
+}
+
+/// A failed build or warm as its rejection ([`Rejection::core`]: the JS
+/// code and details), a `ForkNotApproved` message ending with how to
+/// approve it ([`retry_hint`]).
+///
+/// # Arguments
+///
+/// * `err` - The core error
+fn rejection(err: &apvm_core::Error) -> Rejection {
+    let mut rejection = Rejection::core(err);
+    if let (Some(hint), Rejection::Coded { message, .. }) = (retry_hint(err), &mut rejection) {
+        message.push_str(hint);
+    }
+    rejection
+}
+
+/// How to approve the fork PR of a `ForkNotApproved` error (pure, so it is
+/// unit-tested): by its commit when known, else only `trustFork` can.
+///
+/// # Arguments
+///
+/// * `err` - The core error
+///
+/// # Returns
+///
+/// The text the message ends with; `None` for any other error.
+fn retry_hint(err: &apvm_core::Error) -> Option<&'static str> {
+    match err {
+        apvm_core::Error::ForkNotApproved {
+            commit: Some(_), ..
+        } => Some(
+            ". To build it, retry with `approvedForkCommit` set to `err.commit` (this commit \
+             only) or `trustFork: true` (any commit)",
+        ),
+        apvm_core::Error::ForkNotApproved { commit: None, .. } => {
+            Some(". Its commit is unknown: only `trustFork: true` approves it")
+        }
+        _ => None,
+    }
 }
 
 /// The `release:` keyword the core resolves for `selector` (see the core's
@@ -968,6 +1073,121 @@ fn release_keyword(selector: &JsReleaseSelector) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Build options for `pr:7` with these fork approvals.
+    fn build_options(commit: Option<&str>, trust: Option<bool>) -> BuildOptions {
+        BuildOptions {
+            project: "wp-rocket".to_string(),
+            git_ref: "pr:7".to_string(),
+            version: Some("1.2.3".to_string()),
+            variants: Some(vec!["x".to_string()]),
+            output_dir: "/out".to_string(),
+            no_cache: Some(true),
+            approved_fork_commit: commit.map(str::to_string),
+            trust_fork: trust,
+        }
+    }
+
+    /// Warm options for `pr:7` with these fork approvals.
+    fn warm_options(commit: Option<&str>, trust: Option<bool>) -> WarmOptions {
+        WarmOptions {
+            project: "wp-rocket".to_string(),
+            git_ref: "pr:7".to_string(),
+            version: None,
+            variants: None,
+            approved_fork_commit: commit.map(str::to_string),
+            trust_fork: trust,
+        }
+    }
+
+    #[test]
+    fn build_options_map_onto_the_core_request() {
+        let sha = "c".repeat(40);
+        let request = build_request(build_options(Some(&sha), None)).unwrap();
+        assert_eq!(request.project, "wp-rocket");
+        assert_eq!(request.git_ref, "pr:7");
+        assert_eq!(request.version.as_deref(), Some("1.2.3"));
+        assert_eq!(request.variants, ["x"]);
+        assert_eq!(request.output_dir, std::path::PathBuf::from("/out"));
+        assert!(request.no_cache);
+        assert_eq!(request.fork_approval, apvm_core::ForkApproval::Commit(sha));
+        let trusted = build_request(build_options(None, Some(true))).unwrap();
+        assert_eq!(trusted.fork_approval, apvm_core::ForkApproval::Any);
+        let plain = build_request(build_options(None, None)).unwrap();
+        assert_eq!(plain.fork_approval, apvm_core::ForkApproval::Deny);
+        let both = build_request(build_options(Some("c"), Some(true)));
+        assert!(both.unwrap_err().contains("cannot be combined"));
+    }
+
+    #[test]
+    fn warm_options_map_onto_the_core_request() {
+        let sha = "c".repeat(40);
+        let request = warm_request(warm_options(Some(&sha), Some(false))).unwrap();
+        assert_eq!(
+            (request.project.as_str(), request.git_ref.as_str()),
+            ("wp-rocket", "pr:7")
+        );
+        assert_eq!(request.fork_approval, apvm_core::ForkApproval::Commit(sha));
+        let trusted = warm_request(warm_options(None, Some(true))).unwrap();
+        assert_eq!(trusted.fork_approval, apvm_core::ForkApproval::Any);
+        let plain = warm_request(warm_options(None, None)).unwrap();
+        assert_eq!(plain.fork_approval, apvm_core::ForkApproval::Deny);
+        let both = warm_request(warm_options(Some("c"), Some(true)));
+        assert!(both.unwrap_err().contains("cannot be combined"));
+    }
+
+    /// A fork PR without approval, its commit known or not.
+    fn fork_pr(commit: Option<String>) -> apvm_core::Error {
+        apvm_core::Error::ForkNotApproved {
+            pr: 7,
+            head_repo: Some("someone/r".to_string()),
+            head_label: Some("someone:x".to_string()),
+            commit,
+        }
+    }
+
+    #[test]
+    fn a_fork_pr_rejection_says_how_to_approve_it() {
+        let known = fork_pr(Some("c".repeat(40)));
+        let Rejection::Coded {
+            code,
+            message,
+            props,
+        } = rejection(&known)
+        else {
+            panic!("a coded rejection");
+        };
+        assert_eq!(code, "ForkNotApproved");
+        assert!(message.starts_with(&known.to_string()), "{message}");
+        assert!(
+            message.ends_with("or `trustFork: true` (any commit)"),
+            "{message}"
+        );
+        assert!(message.contains("`approvedForkCommit` set to `err.commit`"));
+        assert_eq!(props, crate::error::core_error_props(&known));
+        let unknown = fork_pr(None);
+        let Rejection::Coded { message, .. } = rejection(&unknown) else {
+            panic!("a coded rejection");
+        };
+        assert!(
+            message.ends_with("only `trustFork: true` approves it"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn other_rejections_keep_the_core_message() {
+        let stale = apvm_core::Error::ForkApprovalStale {
+            pr: 7,
+            approved: "a".repeat(40),
+            current: Some("c".repeat(40)),
+        };
+        let missing = apvm_core::Error::ProjectNotFound("nope".to_string());
+        for err in [stale, missing] {
+            assert_eq!(rejection(&err), Rejection::core(&err), "{err}");
+            assert_eq!(retry_hint(&err), None, "{err}");
+        }
+    }
 
     #[test]
     fn every_selector_maps_to_a_distinct_core_keyword() {

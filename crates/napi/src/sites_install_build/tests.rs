@@ -34,7 +34,7 @@ fn request(project: &str, variants: &[&str]) -> BuildPackageRequest {
 /// The rejection's code and message.
 fn coded(rejection: Rejection) -> (String, String) {
     match rejection {
-        Rejection::Coded { code, message } => (code, message),
+        Rejection::Coded { code, message, .. } => (code, message),
         other => panic!("a coded rejection, got {other:?}"),
     }
 }
@@ -302,6 +302,34 @@ fn core_errors_keep_their_js_code() {
     let (code, message) = coded(core(&apvm_core::Error::Build("broke".into())));
     assert_eq!(code, "GenericFailure");
     assert!(message.contains("broke"), "{message}");
+}
+
+#[test]
+fn a_fork_pr_rejects_with_its_code_and_details() {
+    // No option approves one here: the caller branches on the same code and
+    // properties as `build()`'s, and the run log records a failed build.
+    let lines = std::cell::RefCell::new(Vec::<String>::new());
+    let note = |line: &str| lines.borrow_mut().push(line.to_string());
+    let fork = || apvm_core::Error::ForkNotApproved {
+        pr: 7,
+        head_repo: Some("someone/r".into()),
+        head_label: None,
+        commit: None,
+    };
+    let error = fork();
+    let rejection = noted(Failure::Core(fork()), note);
+    let Rejection::Coded {
+        code,
+        message,
+        props,
+    } = rejection
+    else {
+        panic!("a coded rejection, got {rejection:?}");
+    };
+    assert_eq!(code, "ForkNotApproved");
+    assert_eq!(message, error.to_string());
+    assert_eq!(props, crate::error::core_error_props(&error));
+    assert_eq!(lines.take(), [format!("failed: build_failed: {message}")]);
 }
 
 #[test]

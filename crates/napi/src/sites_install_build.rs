@@ -48,7 +48,6 @@ use napi::bindgen_prelude::{Either, PromiseRaw, Unknown};
 use napi::threadsafe_function::ThreadsafeFunction;
 use napi_derive::napi;
 
-use crate::error::core_error_code;
 use crate::progress::JsProgressReporter;
 use crate::sites::{
     Context, Rejection, Run, SiteManager, precheck, read_on_event, read_threadsafe, sites, spawn,
@@ -257,23 +256,25 @@ fn build_request(given: BuildFields) -> Result<BuildPackageRequest, String> {
         .no_cache(given.no_cache))
 }
 
-/// A core error as a rejection, with its JS code ([`core_error_code`]:
+/// A core error as a rejection ([`Rejection::core`]: its JS code,
 /// `InvalidArg`, `VariantConflict`, `ConfirmationRequired`,
-/// `PackageInvalid`, `GenericFailure`, …). `ConfirmationRequired`'s message
+/// `PackageInvalid`, `ForkNotApproved` (no option here approves a fork PR),
+/// `GenericFailure`, …, and its details). `ConfirmationRequired`'s message
 /// names the option that applies it.
 ///
 /// # Arguments
 ///
 /// * `error` - The core error
 fn core(error: &apvm_core::Error) -> Rejection {
-    let mut message = error.to_string();
-    if let apvm_core::Error::Deploy(DeployError::ConfirmationRequired { .. }) = error {
+    let mut rejection = Rejection::core(error);
+    if let (
+        apvm_core::Error::Deploy(DeployError::ConfirmationRequired { .. }),
+        Rejection::Coded { message, .. },
+    ) = (error, &mut rejection)
+    {
         message.push_str(". Pass `allowBindConfirmations: true` to apply it");
     }
-    Rejection::Coded {
-        code: core_error_code(error),
-        message,
-    }
+    rejection
 }
 
 /// Why a call failed once its run log started.
