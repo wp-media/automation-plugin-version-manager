@@ -120,6 +120,11 @@ impl Repository {
     ///   one commit's artifacts differ by machine, poisoning the shared cache.
     ///   A repository's own `eol` attributes still apply. `core.safecrlf` is
     ///   left alone: it only checks conversions when files are added.
+    /// * `core.attributesFile=` (empty: no global attributes file, on every
+    ///   platform, unlike `/dev/null`): a global `* text eol=crlf`, from
+    ///   `core.attributesFile` or the default `$XDG_CONFIG_HOME/git/attributes`,
+    ///   overrides both pins above. Only the repository's own attributes
+    ///   apply in the clone.
     ///
     /// # Errors
     ///
@@ -129,6 +134,7 @@ impl Repository {
         let mut cmd = authenticated(super::tokio_command(), auth);
         cmd.args(["clone", "--origin", "origin"])
             .args(["--config", "core.autocrlf=false", "--config", "core.eol=lf"])
+            .args(["--config", "core.attributesFile="])
             .arg(url)
             .arg(path);
         let output = crate::process::output(&mut cmd)
@@ -930,14 +936,23 @@ mod tests {
     }
 
     /// Re-run test `test` (its name within this module) as a child of the
-    /// test binary whose global git config is exactly `config`, and assert
-    /// it passed. Setting `GIT_CONFIG_GLOBAL` in this multi-threaded test
-    /// process would leak into other tests (and is `unsafe`), so the child,
-    /// seeing [`in_global_git_config_child`], does the checks.
-    fn rerun_with_global_git_config(test: &str, config: &str) {
-        let config_dir = TempDir::new().unwrap();
-        let config_path = config_dir.path().join("gitconfig");
-        std::fs::write(&config_path, config).unwrap();
+    /// test binary with a private global git environment, and assert it
+    /// passed. Setting these variables in this multi-threaded test process
+    /// would leak into other tests (and is `unsafe`), so the child, seeing
+    /// [`in_global_git_config_child`], does the checks.
+    ///
+    /// The child's `HOME` is `<dir>/home` and its `XDG_CONFIG_HOME`
+    /// `<dir>/xdg`, so no real user file (`~/.gitconfig`, the default
+    /// global attributes) is read; its `GIT_CONFIG_GLOBAL` holds what
+    /// `setup` returns. `setup` gets `<dir>` (both subdirectories exist) and
+    /// may write files there, e.g. `xdg/git/attributes`.
+    fn rerun_with_global_git_config(test: &str, setup: impl FnOnce(&Path) -> String) {
+        let dir = TempDir::new().unwrap();
+        let (home, xdg) = (dir.path().join("home"), dir.path().join("xdg"));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&xdg).unwrap();
+        let config_path = dir.path().join("gitconfig");
+        std::fs::write(&config_path, setup(dir.path())).unwrap();
         let module = module_path!();
         let module = module.split_once("::").map_or(module, |(_, rest)| rest);
         let name = format!("{module}::{test}");
@@ -945,6 +960,8 @@ mod tests {
             .args(["--exact", &name, "--nocapture", "--test-threads=1"])
             .env(GLOBAL_GIT_CONFIG_CHILD_ENV, "1")
             .env("GIT_CONFIG_GLOBAL", &config_path)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &xdg)
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -964,24 +981,39 @@ mod tests {
         }
         rerun_with_global_git_config(
             "clone_names_its_remote_origin_whatever_the_global_default",
-            "[clone]\n\tdefaultRemoteName = upstream\n",
+            |_| "[clone]\n\tdefaultRemoteName = upstream\n".to_string(),
         );
     }
 
-    /// A global `core.autocrlf=true` or `core.eol=crlf` must not check text
-    /// files out with CRLF, at clone or at a later checkout. The config sets
-    /// both: `autocrlf=true` converts every text file, and once the clone
-    /// pins `autocrlf=false`, `eol=crlf` would still convert `text=auto` ones.
+    /// A global `core.autocrlf=true` or `core.eol=crlf`, or a global
+    /// attributes file with `* text eol=crlf`, must not check text files out
+    /// with CRLF, at clone or at a later checkout. Each config sets both:
+    /// `autocrlf=true` converts every text file, and once the clone pins
+    /// `autocrlf=false`, `eol=crlf` would still convert `text=auto` ones.
+    /// The attributes file comes from `core.attributesFile` in one run and
+    /// from the default `$XDG_CONFIG_HOME/git/attributes` in the other.
     #[tokio::test]
     async fn clone_checks_out_lf_whatever_the_global_line_ending_config() {
         if in_global_git_config_child() {
             check_clone_keeps_lf().await;
             return;
         }
-        rerun_with_global_git_config(
-            "clone_checks_out_lf_whatever_the_global_line_ending_config",
-            "[core]\n\tautocrlf = true\n\teol = crlf\n",
-        );
+        const TEST: &str = "clone_checks_out_lf_whatever_the_global_line_ending_config";
+        const CONFIG: &str = "[core]\n\tautocrlf = true\n\teol = crlf\n";
+        const CRLF_ATTRIBUTES: &str = "* text eol=crlf\n";
+        rerun_with_global_git_config(TEST, |dir| {
+            let attributes = dir.join("attributes");
+            std::fs::write(&attributes, CRLF_ATTRIBUTES).unwrap();
+            // Forward slashes: a backslash starts an escape in a config value.
+            let attributes = attributes.display().to_string().replace('\\', "/");
+            format!("{CONFIG}\tattributesFile = \"{attributes}\"\n")
+        });
+        rerun_with_global_git_config(TEST, |dir| {
+            let git_dir = dir.join("xdg").join("git");
+            std::fs::create_dir_all(&git_dir).unwrap();
+            std::fs::write(git_dir.join("attributes"), CRLF_ATTRIBUTES).unwrap();
+            CONFIG.to_string()
+        });
     }
 
     /// The child side of
