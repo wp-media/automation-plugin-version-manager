@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use crate::{Error, Result};
 
 mod resolve;
+mod trust;
 pub use resolve::LocalRef;
+pub use trust::{LocalTrust, UntrustedReason, UntrustedRepo};
 
 /// Environment that stops read-only git commands from taking optional locks
 /// (e.g. the index refresh `git status` would write).
