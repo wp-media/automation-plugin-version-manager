@@ -269,7 +269,7 @@ impl InstallArgs {
             if !self.run.json {
                 console.print(&build::source_text(&request));
             }
-            notes.log.push(build::log_line(&request));
+            notes.log.push(request.log_line());
             builds = declared;
         }
         Ok((self.job(packages, builds), notes))

@@ -5,7 +5,7 @@
 //! | What a build installs | [`Apvm::declared_packages`]: one build source per variant, with the slug its builder declares; the variant rules (§6.9) |
 //! | Build | [`Apvm::build_package`]: one build into a private temporary directory (locked while held; abandoned ones of earlier runs swept first); each zip inspected, its slug checked against the declaration |
 //! | Bind | [`BuiltPackages::bind`] |
-//! | Re-confirm after bind | [`ConfirmedReasons::added`]: what `bind` asks that the confirmed plan did not ([`BindConfirmation`]) |
+//! | Re-confirm after bind | [`ConfirmedReasons::added`]: what `bind` asks that the confirmed plan did not ([`BindConfirmation`]); [`BuiltPackages::bind_gated`] refuses it unless allowed (front ends that do not ask) |
 //! | All of it, no prompts | [`Apvm::install_build`]: plan → build → bind → apply |
 //!
 //! A front end that confirms (the CLI) runs the steps itself:
@@ -35,6 +35,7 @@ use apvm_sites::ops::model::{
 use apvm_sites::ops::plan::{BatchPlan, Bound, Unbound};
 use apvm_sites::ops::report::Report;
 use apvm_sites::ops::staging;
+use apvm_sites::ops::words::log_quoted;
 use apvm_sites::wp::Slug;
 use apvm_sites::{
     PluginHints, PluginPackage, ProjectHints, SiteEvent, SiteManager, SiteReporter, Targets,
@@ -129,9 +130,11 @@ pub enum DeployError {
         found: String,
     },
     /// Binding the built packages added confirmation reasons the confirmed
-    /// plan did not show, and the request did not allow them.
+    /// plan did not show, and the request did not allow them
+    /// ([`InstallBuildRequest::allow_bind_confirmations`]; each front end
+    /// names its own way to allow them).
     #[error(
-        "the built packages change the plan: {}; nothing was changed (allow it to apply)",
+        "the built packages change the plan: {}; nothing was changed",
         reasons_text(reasons)
     )]
     ConfirmationRequired {
@@ -156,6 +159,37 @@ impl DeployError {
             | Self::SlugMismatch { .. } => "package_invalid",
             Self::ConfirmationRequired { .. } => "confirmation_required",
         }
+    }
+}
+
+/// The code of a build that failed (plan §4.5, P8.6).
+pub const BUILD_FAILED: &str = "build_failed";
+
+/// An apvm error's stable code (plan §4.5), as front ends report a failed
+/// build-and-install (the CLI's `--json` and run log, napi's run log): the
+/// deploy refusal's own ([`DeployError::code`]) and the library's
+/// ([`apvm_sites::Error::code`]); `invalid_input` for what the user can fix
+/// in the arguments or the config (an unknown project, repository, release
+/// or git reference, a private repository without a token, a release
+/// without the assets); [`BUILD_FAILED`] for every other failure of the
+/// build (git, GitHub, the build's own commands, the cache, I/O).
+///
+/// # Arguments
+///
+/// * `error` - The error
+pub fn error_code(error: &Error) -> &'static str {
+    match error {
+        Error::Deploy(error) => error.code(),
+        Error::Sites(error) => error.code().as_str(),
+        Error::ProjectNotFound(_)
+        | Error::RepositoryNotFound(_)
+        | Error::PrivateRepoNoToken { .. }
+        | Error::Config(_)
+        | Error::RefNotFound(_)
+        | Error::ReleaseNotFound { .. }
+        | Error::NoMatchingReleaseAssets { .. }
+        | Error::ReleasesNotAvailable { .. } => apvm_sites::Code::InvalidInput.as_str(),
+        _ => BUILD_FAILED,
     }
 }
 
@@ -351,7 +385,8 @@ fn added(
         .collect()
 }
 
-/// `Ok` when nothing was added or the request allows it.
+/// `Ok` when nothing was added or the request allows it. Generic over
+/// every [`BindConfirmation`] binding can add.
 ///
 /// # Arguments
 ///
@@ -360,7 +395,8 @@ fn added(
 ///
 /// # Errors
 ///
-/// [`DeployError::ConfirmationRequired`] otherwise.
+/// [`DeployError::ConfirmationRequired`] naming every added reason
+/// otherwise.
 fn check_added(added: Vec<BindConfirmation>, allowed: bool) -> Result<()> {
     if added.is_empty() || allowed {
         return Ok(());
@@ -449,6 +485,26 @@ impl BuildPackageRequest {
     pub fn no_cache(mut self, no_cache: bool) -> Self {
         self.no_cache = no_cache;
         self
+    }
+
+    /// The run log's line for this build: `build: project <p> ref '<ref>'
+    /// variants <v,…|-> version '<v>'|- no-cache <yes|no>`. Typed text is
+    /// escaped, and the reference and version are quoted
+    /// ([`log_quoted`]): they may hold spaces or words such as
+    /// ` no-cache yes`, which must not pass for another field.
+    pub fn log_line(&self) -> String {
+        let variants = if self.variants.is_empty() {
+            "-".to_string()
+        } else {
+            printable(&self.variants.join(","))
+        };
+        let version = self.version.as_deref().map_or("-".into(), log_quoted);
+        let no_cache = if self.no_cache { "yes" } else { "no" };
+        format!(
+            "build: project {} ref {} variants {variants} version {version} no-cache {no_cache}",
+            printable(&self.project),
+            log_quoted(&self.git_ref),
+        )
     }
 }
 
@@ -592,6 +648,26 @@ impl BuiltPackages {
     /// [`Error::Sites`] with `bind`'s refusal.
     pub fn bind(&self, plan: BatchPlan<Unbound>) -> Result<BatchPlan<Bound>> {
         Ok(plan.bind(self.packages.clone())?)
+    }
+
+    /// [`Self::bind`], then refuse the confirmation reasons binding added
+    /// (a network-only package on a multisite: [`BindConfirmation`]) unless
+    /// `allowed`: the re-confirm gate of a front end that does not ask
+    /// (napi's `installBuild`, P8.7; [`Apvm::install_build`]). A front end
+    /// that asks again compares [`ConfirmedReasons`] itself.
+    ///
+    /// # Arguments
+    ///
+    /// * `plan` - The confirmed plan
+    /// * `allowed` - Whether new reasons are allowed (the CLI's `-y`)
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Sites`] with `bind`'s refusal;
+    /// [`DeployError::ConfirmationRequired`] naming every reason binding
+    /// added, when not `allowed`. Nothing on a site changed in either case.
+    pub fn bind_gated(&self, plan: BatchPlan<Unbound>, allowed: bool) -> Result<BatchPlan<Bound>> {
+        bind_gated(plan, |plan| self.bind(plan), site_reasons, allowed)
     }
 }
 
@@ -1147,8 +1223,7 @@ async fn install<E: Engine, P: Packager>(
         });
     }
     let built = packager.make().await?;
-    let allowed = request.allow_bind_confirmations;
-    let bound = bind_gated(plan, |plan| built.bind(plan), site_reasons, allowed)?;
+    let bound = built.bind_gated(plan, request.allow_bind_confirmations)?;
     let report = engine.apply(bound, reporter).await;
     // The zips are uploaded during the apply: the directory goes only now.
     Ok(InstallBuildOutcome {
