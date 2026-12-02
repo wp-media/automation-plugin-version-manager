@@ -131,6 +131,10 @@ For PRs it adds the source branch; a PR from a fork shows the fork's
   Reference: PR #1177 (fork: mauroTabsSpaces:develop) @ a219de9
 ```
 
+Fork PRs are refused for now (`PR #N comes from a fork (…); building fork PRs is
+not supported yet`), before any clone; a cached build of that exact commit is
+still served.
+
 For releases (no commit yet):
 
 ```
