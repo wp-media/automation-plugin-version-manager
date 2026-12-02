@@ -1246,6 +1246,8 @@ mod env_tests {
     /// A shell command that succeeds only when `name` is set to `value`.
     #[cfg(windows)]
     fn is_set_to(name: &str, value: &str) -> String {
+        // std passes the inner `"` to `cmd` as `\"`, which cmd keeps
+        // literally; both sides are mangled the same way, so `==` holds.
         format!(r#"if not "%{name}%"=="{value}" exit 1"#)
     }
 
