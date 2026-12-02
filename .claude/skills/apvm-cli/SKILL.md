@@ -95,6 +95,7 @@ Build a plugin from a git reference. This is the primary command.
 | `--variants <LIST>` | Comma-separated variants to build (BackWPup defaults: `free,pro-en`). Ignored when the plugin has no variants. |
 | `--no-cache`        | Bypass the artifact cache for this build (still warms it unless `cache` is off in config).          |
 | `--warm-cache`      | Prime the cache **without producing output** — same build, but no artifacts are written to `[OUTPUT]`. **Conflicts with `--no-cache`** (warming *is* caching). |
+| `--trust-fork`      | Build code that doesn't come from the registry repository (fork PRs) **without asking** (scripts, CI). Without it a fork PR asks `[y/N]` on a terminal and fails without one. Its build runs without credential variables (`GITHUB_TOKEN`, `SSH_AUTH_SOCK`, …); not a sandbox. |
 
 > **A normal build already caches.** You do **not** need `--warm-cache` to
 > persist what you built — every successful `apvm build` writes its artifacts to
@@ -106,10 +107,18 @@ Build a plugin from a git reference. This is the primary command.
 The header's `Reference:` line shows what the ref resolved to, e.g.
 `PR #123 (branch: feature/x) @ abc1234`; a PR from a fork shows the fork's
 `owner:branch`: `PR #1177 (fork: mauroTabsSpaces:develop) @ a219de9`.
-Fork PRs are refused for now, even when cached, before any clone: building one
-runs the fork's own npm/composer scripts, which needs an approval the CLI can't
-give yet (`PR #N comes from a fork (owner:branch), not from the project's
-repository, and was not approved: … Commit: <sha>`).
+A fork PR asks first, even when cached, before anything is cloned or run:
+building it runs the fork's own npm/composer scripts with your permissions.
+apvm prints `⚠  PR #N comes from a fork (owner/repo), not from <owner/repo>.`,
+what that means and the commit, then `Build it? [y/N]` (default No; only `y`
+or `yes` builds). A yes approves that commit for this run only: if the PR
+moved meanwhile, `PR #N changed since you approved it (abc1234 → def5678);
+run the command again`. Without a terminal it fails with `PR #N is from a
+fork; re-run with --trust-fork to build it`; `--trust-fork` builds without
+asking. For now an approved fork PR is only served from a cached build of its
+commit; otherwise it fails with `… comes from a fork (owner:branch); building
+fork PRs is not supported yet`. `apvm wp install` can't approve: a fork PR
+there fails with `build_failed`.
 
 After a build you get: `Build complete: ...`, `Commit: <short>`, `Version: ...`,
 a per-artifact provenance line (`built` / `cache` / `downloaded`), and a
@@ -949,7 +958,12 @@ so a stale token never breaks a public build's clone.
 | `⚠ the artifact cache at <dir> is unavailable: …` (during `build`) | The cache dir cannot be used (permissions, a file in the path, someone else's data, a newer apvm's DB). The build still succeeds, uncached. Fix or re-point the cache dir (see the next rows). |
 | `… refusing to use <dir> as an artifact store: it is not an apvm cache, yet already contains '<entry>' …` | The cache dir holds other data: anything at all when a cache would be created there, or store-shaped dirs without apvm's `.apvm.lock` file (whatever `apvm.db` holds). Nothing was changed. Point the cache at a new or empty directory (source: `APVM_CACHE_DIR` if set, else config `cache-dir`, else `~/.apvm/cache`). |
 | `Error: IO error: cannot access cache directory '<path>': …` / `… is a symbolic link to a missing target` | `<path>` is the effective cache dir (as above). One of its components is a regular file, a parent can't be traversed, or the dir is a dangling symlink. Fix or re-point it — note `apvm config get cache-dir` shows the config/default only, not `APVM_CACHE_DIR`. On Windows such a path may just print "Cache is empty". |
-| `Error: PR #N comes from a fork (owner:branch), not from the project's repository, and was not approved: … Commit: <sha>` (`build`, `--warm-cache`; `wp install`: `build_failed`) | The PR's code lives in another repository, and building it would run that code's scripts on this machine. The CLI can't approve fork builds yet, so fork PRs can't be built for now (even when cached). Nothing was served, cloned or run. |
+| `Error: PR #N is from a fork; re-run with --trust-fork to build it` (`build`, `--warm-cache`) | The PR's code lives in another repository and stdin is not a terminal, so nobody could approve it. Nothing was served, cloned or run. Pass `--trust-fork` only if you trust that code (it runs its npm/composer scripts as you). |
+| `Error: PR #N is from a fork and was not approved; nothing was built` | You answered anything but `y`/`yes` to `Build it? [y/N]`. |
+| `Error: PR #N is from a fork and its head commit is unknown, so it can't be approved for one commit; …` | GitHub gave no head commit; an approval binds one commit, so only `--trust-fork` builds it. |
+| `Error: PR #N changed since you approved it (abc1234 → def5678); run the command again` | The PR got a new push between your yes and the build; nothing unapproved was built. Re-run and review the new commit. |
+| `Error: PR #N comes from a fork (owner:branch), not from the project's repository, and was not approved: … Commit: <sha>` (`wp install`: `build_failed`) | `wp install` can't approve fork code (no `--trust-fork` there). Nothing was served, cloned or run. Build it with `apvm build … --trust-fork` and install the zip with `--zip`. |
+| `Error: Git error: PR #N comes from a fork (owner:branch); building fork PRs is not supported yet` | Approved (or `--trust-fork`), but fork PRs can't be checked out yet; only a cached build of that commit is served. |
 | `Error: Git error: Failed to fetch PR #N: …` / `… Failed to check commit '<ref>': …` (`build`, `wp install`, a bare reference) | GitHub failed without confirming the PR or commit is absent (network, token, rate limit, outage); retry or fix the token. A confirmed miss reads `Could not resolve '<ref>' …` (`invalid_input` in `wp install`). |
 | `… terminal prompts disabled` followed by `hint: the GitHub token was rejected (invalid or expired)` (`build` of a private plugin) | GitHub refused the token. Fix or refresh it (`apvm config set token …`, `GITHUB_TOKEN`, `gh auth login`). |
 | `Error: Git error: Private repositories need git >= 2.31: …` | The system git is too old to receive the token. Upgrade git. |

@@ -87,7 +87,8 @@ pub fn confirm_on_terminal(prompt: &str) -> io::Result<Option<bool>> {
 }
 
 /// [`ask`] with [`WORDING`], then end the line when the answer did not
-/// (end of input): the core of [`confirm_on_terminal`], for tests.
+/// (end of input): the core of [`confirm_on_terminal`], for tests (here
+/// and of the commands that inject their prompt, such as `apvm build`'s).
 ///
 /// # Arguments
 ///
@@ -103,7 +104,7 @@ pub fn confirm_on_terminal(prompt: &str) -> io::Result<Option<bool>> {
 ///
 /// Those of [`ask`]. Writing the closing newline is best effort: the
 /// answer is already known, and a refusal must stay one.
-fn ask_ending_line(
+pub(crate) fn ask_ending_line(
     prompt: &str,
     input: &mut impl BufRead,
     output: &mut impl Write,

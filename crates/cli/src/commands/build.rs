@@ -2,7 +2,11 @@
 //!
 //! Handles building plugins from git references (PR, branch, tag, commit).
 //! Provides visual progress via an indicatif spinner in normal mode, or
-//! full output in verbose mode (`-v`/`--verbose`).
+//! full output in verbose mode (`-v`/`--verbose`). Code that does not come
+//! from the plugin's registry repository (a fork PR) is built only once the
+//! user approves it ([`approval`]) or passes `--trust-fork`.
+
+mod approval;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -12,10 +16,15 @@ use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 
 use apvm_core::build::plugins::VersionRequirement;
 use apvm_core::build::progress::{BuildEvent, ClosureReporter};
-use apvm_core::{Apvm, ArtifactOrigin, ProducedArtifact, RefSource, ResolvedRef, Result};
+use apvm_core::{
+    Apvm, ArtifactOrigin, ForkApproval, ProducedArtifact, RefSource, ResolvedRef, Result,
+};
 use apvm_sites::printable;
 
 use crate::color::{self, Color};
+use crate::prompt;
+
+pub use approval::BuildFailure;
 
 /// Arguments for the build command.
 #[derive(Args, Debug)]
@@ -89,6 +98,32 @@ pub struct BuildArgs {
     /// output directory is accepted but ignored (with a warning).
     #[arg(long = "warm-cache", conflicts_with = "no_cache")]
     pub warm_cache: bool,
+
+    /// Build code that doesn't come from the registry repository (fork PRs;
+    /// `--repo` clones of another origin) without asking
+    ///
+    /// Without it, apvm shows where such code comes from and its commit, and
+    /// asks `[y/N]` before anything is cloned or run (default No); a yes
+    /// approves that commit only, for this run. Without a terminal (scripts,
+    /// CI) nothing can be asked, so the build is refused unless this flag is
+    /// passed. Building runs that code's own npm/composer scripts with your
+    /// permissions: it runs without well-known credential variables
+    /// (`GITHUB_TOKEN`, `SSH_AUTH_SOCK`, …), but it is not a sandbox.
+    #[arg(long = "trust-fork")]
+    pub trust_fork: bool,
+}
+
+/// What one run of `apvm build` builds, fixed before the first attempt and
+/// shared by its retry ([`BuildArgs::attempt`]).
+struct Job {
+    /// The explicit `--ver`, if any (core applies the builder's default).
+    version: Option<String>,
+    /// The variants to build.
+    variants: Vec<String>,
+    /// The normalized git reference.
+    git_ref: String,
+    /// The absolute output directory (empty when warming).
+    output_dir: PathBuf,
 }
 
 /// What to build: the source arguments `apvm build` and `apvm wp install
@@ -199,7 +234,17 @@ impl BuildArgs {
     ///
     /// In normal mode, displays a spinner with step descriptions.
     /// In verbose mode (`-v`), prints full command details and output.
-    pub async fn execute(&self, apvm: &Apvm, verbose: bool) -> Result<()> {
+    /// A fork PR is asked about first ([`approval::run_approved`]).
+    ///
+    /// # Errors
+    ///
+    /// [`BuildFailure::NotApproved`] when untrusted code was not approved;
+    /// [`BuildFailure::Core`] for any core error.
+    pub async fn execute(
+        &self,
+        apvm: &Apvm,
+        verbose: bool,
+    ) -> std::result::Result<(), BuildFailure> {
         // 1. Look up the project to access builder defaults
         let project = apvm.registry.get(&self.plugin)?;
         let builder = project.builder.as_ref();
@@ -286,45 +331,23 @@ impl BuildArgs {
         // it joins this header block above the spinner. A blank line is emitted
         // before the results summary instead of here.
 
-        let result = if verbose {
-            // Verbose mode: print everything, no spinner
-            let reporter = ClosureReporter::new(verbose_event);
-
-            self.dispatch(
-                apvm,
-                version.clone(),
-                variants.clone(),
-                git_ref.clone(),
-                output_dir.clone(),
-                &reporter,
-            )
-            .await?
-        } else {
-            // Normal mode: spinner with step descriptions. With `RUST_LOG` set
-            // the log lines are the progress display: a drawn spinner would
-            // share their stderr lines and garble both.
-            let spinner = build_spinner();
-            let reporter = ClosureReporter::new({
-                let sp = spinner.clone();
-                move |event: &BuildEvent| {
-                    spinner_event(&sp, event, &|line| println!("  Reference: {line}"));
-                }
-            });
-
-            let result = self
-                .dispatch(
-                    apvm,
-                    version.clone(),
-                    variants.clone(),
-                    git_ref.clone(),
-                    output_dir.clone(),
-                    &reporter,
-                )
-                .await;
-
-            spinner.finish_and_clear();
-            result?
+        let job = Job {
+            version,
+            variants,
+            git_ref,
+            output_dir,
         };
+        let registry = format!("{}/{}", project.owner, project.repo);
+        let mut ask = |question: &str| {
+            prompt::confirm_on_terminal(&color::paint_stderr(question, Color::Yellow))
+        };
+        let result = approval::run_approved(
+            self.trust_fork,
+            &registry,
+            &mut ask,
+            |approval, show_reference| self.attempt(apvm, &job, approval, verbose, show_reference),
+        )
+        .await?;
 
         // 10. Show results. A blank line separates the live/header area from
         //     the summary, which differs for a build vs. a cache warm.
@@ -338,6 +361,60 @@ impl BuildArgs {
         Ok(())
     }
 
+    /// One attempt at the build under `approval`, with its progress display:
+    /// every event on stderr in verbose mode, else a spinner, cleared when
+    /// the attempt ends (so a question asked after it starts on a clean
+    /// line).
+    ///
+    /// # Arguments
+    ///
+    /// * `apvm` - The APVM instance
+    /// * `job` - What to build
+    /// * `approval` - The approval of untrusted code
+    /// * `verbose` - Whether `--verbose` was passed
+    /// * `show_reference` - Whether to print the resolved reference (`false`
+    ///   on a retry: the first attempt already printed it)
+    ///
+    /// # Errors
+    ///
+    /// Those of [`dispatch`](Self::dispatch).
+    async fn attempt(
+        &self,
+        apvm: &Apvm,
+        job: &Job,
+        approval: ForkApproval,
+        verbose: bool,
+        show_reference: bool,
+    ) -> Result<apvm_core::BuildOutput> {
+        let shown = move |event: &BuildEvent| {
+            show_reference || !matches!(event, BuildEvent::ReferenceResolved { .. })
+        };
+        if verbose {
+            // Verbose mode: print everything, no spinner
+            let reporter = ClosureReporter::new(move |event: &BuildEvent| {
+                if shown(event) {
+                    verbose_event(event);
+                }
+            });
+            return self.dispatch(apvm, job, approval, &reporter).await;
+        }
+        // Normal mode: spinner with step descriptions. With `RUST_LOG` set
+        // the log lines are the progress display: a drawn spinner would
+        // share their stderr lines and garble both.
+        let spinner = build_spinner();
+        let reporter = ClosureReporter::new({
+            let sp = spinner.clone();
+            move |event: &BuildEvent| {
+                if shown(event) {
+                    spinner_event(&sp, event, &|line| println!("  Reference: {line}"));
+                }
+            }
+        });
+        let result = self.dispatch(apvm, job, approval, &reporter).await;
+        spinner.finish_and_clear();
+        result
+    }
+
     /// Run the requested operation — a normal build, or a cache warm when
     /// `--warm-cache` was passed — sharing the caller's progress reporter.
     ///
@@ -349,22 +426,26 @@ impl BuildArgs {
     async fn dispatch(
         &self,
         apvm: &Apvm,
-        version: Option<String>,
-        variants: Vec<String>,
-        git_ref: String,
-        output_dir: PathBuf,
+        job: &Job,
+        approval: ForkApproval,
         reporter: &dyn apvm_core::build::progress::ProgressReporter,
     ) -> Result<apvm_core::BuildOutput> {
         if self.warm_cache {
-            let request = apvm_core::WarmRequest::new(self.plugin.clone(), git_ref)
-                .version(version)
-                .variants(variants);
+            let request = apvm_core::WarmRequest::new(self.plugin.clone(), job.git_ref.clone())
+                .version(job.version.clone())
+                .variants(job.variants.clone())
+                .fork_approval(approval);
             apvm.warm_cache(request, reporter).await
         } else {
-            let request = apvm_core::BuildRequest::new(self.plugin.clone(), git_ref, output_dir)
-                .version(version)
-                .variants(variants)
-                .no_cache(self.no_cache);
+            let request = apvm_core::BuildRequest::new(
+                self.plugin.clone(),
+                job.git_ref.clone(),
+                job.output_dir.clone(),
+            )
+            .version(job.version.clone())
+            .variants(job.variants.clone())
+            .no_cache(self.no_cache)
+            .fork_approval(approval);
             apvm.build(request, reporter).await
         }
     }
@@ -694,6 +775,7 @@ mod tests {
             },
             output: PathBuf::from("."),
             warm_cache: false,
+            trust_fork: false,
         }
     }
 
@@ -819,6 +901,22 @@ mod tests {
                 .expect("--warm-cache with an explicit output directory must parse");
         assert!(cli.args.warm_cache);
         assert_eq!(cli.args.output, PathBuf::from("./out"));
+    }
+
+    #[test]
+    fn trust_fork_is_off_by_default_and_combines_with_warm_cache() {
+        let cli = WarmTestCli::try_parse_from(["apvm", "wp-rocket", "pr:9172"])
+            .expect("a plain build must parse");
+        assert!(!cli.args.trust_fork, "fork PRs are asked about by default");
+        let cli = WarmTestCli::try_parse_from([
+            "apvm",
+            "wp-rocket",
+            "pr:9172",
+            "--warm-cache",
+            "--trust-fork",
+        ])
+        .expect("--trust-fork with --warm-cache must parse");
+        assert!(cli.args.trust_fork && cli.args.warm_cache);
     }
 
     #[test]
