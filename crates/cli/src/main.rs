@@ -7,19 +7,30 @@ mod color;
 mod commands;
 mod defaults;
 mod paths;
+mod prompt;
 mod sanitize;
 mod status;
 mod update_check;
+
+// `openssl` is a dependency only to turn on its `vendored` feature (OpenSSL
+// built from source and linked statically, for the Linux cross builds);
+// naming it marks it used for Cargo's `unused_dependencies` lint.
+#[cfg(feature = "vendored-openssl")]
+use openssl as _;
 
 use std::io::Write;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
+use apvm_core::Apvm;
 use apvm_core::config_io::load_config_file;
-use apvm_core::{Apvm, Result};
+use apvm_sites::inventory::io as inventory_io;
 
-use crate::commands::{BuildArgs, CacheArgs, ConfigArgs, InfoArgs, SkillArgs};
+use crate::commands::{
+    BuildArgs, CacheArgs, ConfigArgs, Failure, GroupArgs, InfoArgs, ServerArgs, SiteArgs,
+    SkillArgs, WpArgs,
+};
 use crate::paths::Paths;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -66,6 +77,14 @@ enum Commands {
     Cache(CacheArgs),
     /// View or change configuration settings
     Config(ConfigArgs),
+    /// Manage the SSH servers of the site inventory, and test SSH to them
+    Server(ServerArgs),
+    /// Manage the WordPress sites of the site inventory, and probe them over SSH
+    Site(SiteArgs),
+    /// Manage the groups of sites of the site inventory (never connects to them)
+    Group(GroupArgs),
+    /// Manage plugins on the inventory's sites over SSH: list, check, install, activate, deactivate, remove, ownership, any WP-CLI command
+    Wp(WpArgs),
     /// Install or remove the Claude Code skill for apvm (project-local or global)
     Skill(SkillArgs),
     /// Update apvm to the latest version
@@ -125,18 +144,20 @@ async fn run() -> ExitCode {
     let paths = Paths::new(defaults::default_apvm_dir().clone());
 
     // Start the background update check before running the command so the two
-    // overlap. `update` (does its own check) and `uninstall` (about to remove
-    // apvm) never trigger a notice.
-    let command_eligible = !matches!(cli.command, Commands::Update | Commands::Uninstall { .. });
-    let checker = update_check::maybe_start(&paths, command_eligible);
+    // overlap.
+    let checker = update_check::maybe_start(&paths, update_check_eligible(&cli.command));
 
     // Run the requested command.
     let result = dispatch(cli, &paths).await;
 
     // Report the command's own error first... Written without panicking:
-    // the command already failed, and that exit status (1) must survive a
-    // closed stderr instead of becoming the broken-pipe status.
-    if let Err(e) = &result {
+    // the command already failed, and that exit status must survive a
+    // closed stderr instead of becoming the broken-pipe status. A quiet
+    // status query (`apvm wp is-active --quiet`) prints nothing at all.
+    let (exit, silent) = exit_status(&result);
+    if let Err(e) = &result
+        && !silent
+    {
         let _ = writeln!(std::io::stderr(), "Error: {e}");
     }
 
@@ -146,68 +167,100 @@ async fn run() -> ExitCode {
         checker.finish_and_report().await;
     }
 
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(_) => ExitCode::FAILURE,
+    ExitCode::from(exit)
+}
+
+/// Whether `command` may show the update notice: not `update` (does its
+/// own check), `uninstall` (about to remove apvm), or a `--quiet` status
+/// query (`apvm wp is-active --quiet` prints nothing at all).
+///
+/// # Arguments
+///
+/// * `command` - The command parsed
+fn update_check_eligible(command: &Commands) -> bool {
+    match command {
+        Commands::Update | Commands::Uninstall { .. } => false,
+        Commands::Wp(args) => !args.is_quiet(),
+        _ => true,
     }
 }
+
+/// The exit code of a command's `result` (plan §5.5: 0 on success; a
+/// status query's [`Failure::Unmet`] 1 or 3, its [`Failure::Refused`] 2;
+/// any other error 1), and
+/// whether its error must not be printed (`--quiet`).
+///
+/// # Arguments
+///
+/// * `result` - The command's result
+fn exit_status(result: &std::result::Result<(), CommandError>) -> (u8, bool) {
+    let Err(error) = result else {
+        return (0, false);
+    };
+    match error.downcast_ref::<Failure>() {
+        Some(failure) => (failure.exit_code(), failure.is_silent()),
+        None => (1, false),
+    }
+}
+
+/// Why a command failed: an `apvm-core` error, or an inventory command's
+/// own failure (which renders its problems one per line). [`run`] prints it
+/// after `Error: ` and exits with [`exit_status`]'s code.
+type CommandError = Box<dyn std::error::Error>;
 
 /// Dispatch to the appropriate command handler.
 ///
 /// Separated from [`run`] so the update-notifier orchestration stays free of
 /// per-command branching. Each handler owns its user-facing success output;
 /// this returns the command's `Result` for [`run`] to map to an exit code.
-async fn dispatch(cli: Cli, paths: &Paths) -> Result<()> {
-    // Default configuration derived from the standard paths.
-    let default_config = paths.to_config();
-
+async fn dispatch(cli: Cli, paths: &Paths) -> std::result::Result<(), CommandError> {
     // Config command doesn't need APVM instance — handle it early
     if let Commands::Config(args) = &cli.command {
-        return args.execute(paths);
+        return Ok(args.execute(paths)?);
     }
 
     // Update command has its own GitHub client — handle it early
     if matches!(cli.command, Commands::Update) {
-        return commands::update::execute(paths).await;
+        return Ok(commands::update::execute(paths).await?);
     }
 
     // Skill command is self-contained (embedded files, no network) — handle
     // it early
     if let Commands::Skill(args) = &cli.command {
-        return args.execute(cli.verbose);
+        return Ok(args.execute(cli.verbose)?);
     }
 
     // Uninstall command is self-contained — handle it early
     if let Commands::Uninstall { yes } = &cli.command {
-        return commands::uninstall::execute(*yes);
+        return Ok(commands::uninstall::execute(*yes)?);
     }
 
-    // Load config: file values override defaults, missing fields use defaults.
-    // Then let APVM_CACHE_DIR (if set) override the cache directory — applied
-    // here, before any command runs, so both the `cache` command (which uses
-    // the directory directly) and builds see the same effective location.
-    let config = apvm_core::config_io::apply_env_overrides(load_config_file(
-        paths.config_file(),
-        &default_config,
-    )?);
+    // Inventory commands need neither the config file nor a GitHub client;
+    // only `server test|add` and `site test|add` connect (SSH, with shared
+    // connections in ~/.apvm/ssh-mux). APVM_INVENTORY (when set and not
+    // empty) replaces the default ~/.apvm/inventory.json.
+    let inventory = || paths.inventory_file(inventory_io::env_override());
+    let control_dir = paths.ssh_control_dir();
+    match &cli.command {
+        Commands::Server(args) => return Ok(args.execute(&inventory(), control_dir).await?),
+        Commands::Site(args) => return Ok(args.execute(&inventory(), control_dir).await?),
+        Commands::Group(args) => return Ok(args.execute(&inventory())?),
+        Commands::Wp(args) => {
+            return wp(args, paths, &inventory(), control_dir, cli.verbose).await;
+        }
+        _ => {}
+    }
+
+    let config = load_config(paths)?;
 
     // Cache maintenance operates on the resolved cache directory and needs no
     // GitHub client — handle it before creating the APVM instance. It works
     // regardless of the `cache` on/off setting.
     if let Commands::Cache(args) = &cli.command {
-        return args.execute(&config.cache_dir);
+        return Ok(args.execute(&config.cache_dir)?);
     }
 
-    // Create APVM instance with automatic token resolution
-    // This will try: config → GITHUB_TOKEN → GH_TOKEN → gh CLI
-    let apvm = Apvm::new_with_token_resolution(config).await?;
-
-    // Log token source for debugging
-    if let Some(source) = apvm.token_source() {
-        tracing::info!("GitHub token from: {}", source);
-    } else {
-        tracing::debug!("No GitHub token found, using anonymous mode");
-    }
+    let apvm = connect(config).await?;
 
     // Dispatch to the appropriate command
     match cli.command {
@@ -222,12 +275,105 @@ async fn dispatch(cli: Cli, paths: &Paths) -> Result<()> {
         }
         Commands::Cache(_) => unreachable!("handled above"),
         Commands::Config(_) => unreachable!("handled above"),
+        Commands::Server(_) => unreachable!("handled above"),
+        Commands::Site(_) => unreachable!("handled above"),
+        Commands::Group(_) => unreachable!("handled above"),
+        Commands::Wp(_) => unreachable!("handled above"),
         Commands::Skill(_) => unreachable!("handled above"),
         Commands::Update => unreachable!("handled above"),
         Commands::Uninstall { .. } => unreachable!("handled above"),
     }
 
     Ok(())
+}
+
+/// The effective configuration: the config file's values over the
+/// defaults, then `APVM_CACHE_DIR` (if set) over the cache directory —
+/// applied before any command runs, so both the `cache` command (which
+/// uses the directory directly) and builds see the same location.
+///
+/// # Arguments
+///
+/// * `paths` - The APVM home's paths
+///
+/// # Errors
+///
+/// The config file cannot be read or parsed.
+fn load_config(paths: &Paths) -> apvm_core::Result<apvm_core::Config> {
+    let file = load_config_file(paths.config_file(), &paths.to_config())?;
+    Ok(apvm_core::config_io::apply_env_overrides(file))
+}
+
+/// The apvm instance of `config`, with automatic token resolution
+/// (config → `GITHUB_TOKEN` → `GH_TOKEN` → gh CLI); the token's source
+/// is logged for debugging.
+///
+/// # Arguments
+///
+/// * `config` - The effective configuration ([`load_config`])
+///
+/// # Errors
+///
+/// The instance cannot be made.
+async fn connect(config: apvm_core::Config) -> apvm_core::Result<Apvm> {
+    let apvm = Apvm::new_with_token_resolution(config).await?;
+    if let Some(source) = apvm.token_source() {
+        tracing::info!("GitHub token from: {}", source);
+    } else {
+        tracing::debug!("No GitHub token found, using anonymous mode");
+    }
+    Ok(apvm)
+}
+
+/// Run an `apvm wp` command: the plugin hints come from apvm's own
+/// builders (no config file or GitHub client needed), the run logs go to
+/// `~/.apvm/logs/sites`. Only `wp install <PLUGIN> <GIT_REF>` builds, so
+/// only it loads the config and makes an apvm instance, and only once its
+/// build runs (its failure is the command's, `--json` included).
+///
+/// # Arguments
+///
+/// * `args` - The command
+/// * `paths` - The APVM home's paths
+/// * `inventory` - The inventory file
+/// * `control_dir` - Where shared SSH connections' sockets go
+/// * `verbose` - `--verbose` (a build's commands and output)
+///
+/// # Errors
+///
+/// Invalid builder hints (not expected), or the command's failure.
+async fn wp(
+    args: &WpArgs,
+    paths: &Paths,
+    inventory: &std::path::Path,
+    control_dir: &std::path::Path,
+    verbose: bool,
+) -> std::result::Result<(), CommandError> {
+    let hints = apvm_core::projects::ProjectRegistry::with_known_projects().plugin_hints()?;
+    let context = commands::wp::Context {
+        inventory,
+        log_dir: paths.sites_logs_dir(),
+        hints: &hints,
+    };
+    let build = args.builds().then(|| commands::wp::BuildContext {
+        connect: build_connect(paths.clone()),
+        verbose,
+    });
+    Ok(args.execute(&context, control_dir, build).await?)
+}
+
+/// What makes `wp install`'s apvm instance once its build runs: the
+/// effective config ([`load_config`]; a failure is [`Failure::Config`],
+/// `invalid_input`), then [`connect`].
+///
+/// # Arguments
+///
+/// * `paths` - The APVM home's paths
+fn build_connect(paths: Paths) -> commands::wp::Connect {
+    Box::new(move || {
+        let config = load_config(&paths).map_err(Failure::Config);
+        Box::pin(async move { Ok(connect(config?).await?) })
+    })
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -310,6 +456,54 @@ mod tests {
             Cli::try_parse_from(["apvm", "uninstall"]).map(|c| c.command),
             Ok(Commands::Uninstall { yes: false })
         ));
+    }
+
+    #[test]
+    fn update_notice_is_skipped_for_update_uninstall_and_quiet_queries() {
+        let eligible = |args: &[&str]| {
+            let argv = std::iter::once("apvm").chain(args.iter().copied());
+            update_check_eligible(&Cli::try_parse_from(argv).unwrap().command)
+        };
+        for quiet in [
+            &["wp", "is-active", "-s", "a", "x", "--quiet"][..],
+            &["wp", "is-installed", "-s", "a", "x", "--quiet"],
+            &["update"],
+            &["uninstall", "-y"],
+        ] {
+            assert!(!eligible(quiet), "{quiet:?}");
+        }
+        for shown in [
+            &["wp", "is-active", "-s", "a", "x"][..],
+            &["wp", "is-installed", "-s", "a", "x", "--json"],
+            &["wp", "status", "-s", "a", "x"],
+            &["wp", "list", "-s", "a"],
+            &["list"],
+        ] {
+            assert!(eligible(shown), "{shown:?}");
+        }
+    }
+
+    #[test]
+    fn exit_codes_are_0_1_or_a_status_querys_own_and_quiet_ones_print_nothing() {
+        let unmet = |exit, quiet| -> std::result::Result<(), CommandError> {
+            Err(Box::new(Failure::Unmet {
+                message: "m".into(),
+                code: "undetermined",
+                exit,
+                quiet,
+            }))
+        };
+        assert_eq!(exit_status(&Ok(())), (0, false));
+        assert_eq!(exit_status(&unmet(3, true)), (3, true));
+        assert_eq!(exit_status(&unmet(1, false)), (1, false));
+        let other: std::result::Result<(), CommandError> = Err("boom".into());
+        assert_eq!(exit_status(&other), (1, false));
+        let usage: std::result::Result<(), CommandError> =
+            Err(Box::new(Failure::Usage("bad".into())));
+        assert_eq!(exit_status(&usage), (1, false));
+        let refused: std::result::Result<(), CommandError> =
+            Err(Box::new(Failure::Usage("bad".into()).refused()));
+        assert_eq!(exit_status(&refused), (2, false));
     }
 
     #[test]

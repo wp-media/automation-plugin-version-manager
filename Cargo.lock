@@ -76,6 +76,7 @@ version = "3.3.0"
 dependencies = [
  "apvm-config",
  "apvm-core",
+ "apvm-sites",
  "apvm-storage",
  "chrono",
  "clap",
@@ -92,6 +93,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "zip",
 ]
 
 [[package]]
@@ -107,6 +109,8 @@ name = "apvm-core"
 version = "3.3.0"
 dependencies = [
  "apvm-config",
+ "apvm-process",
+ "apvm-sites",
  "apvm-storage",
  "chrono",
  "directories",
@@ -114,7 +118,6 @@ dependencies = [
  "octocrab",
  "reqwest",
  "rusqlite",
- "rustix",
  "serde",
  "serde_json",
  "tempfile",
@@ -132,6 +135,7 @@ version = "3.3.0"
 dependencies = [
  "apvm-config",
  "apvm-core",
+ "apvm-sites",
  "apvm-storage",
  "chrono",
  "directories",
@@ -140,7 +144,33 @@ dependencies = [
  "napi-derive",
  "openssl",
  "rusqlite",
+ "tempfile",
  "tokio",
+ "zip",
+]
+
+[[package]]
+name = "apvm-process"
+version = "3.3.0"
+dependencies = [
+ "rustix",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "apvm-sites"
+version = "3.3.0"
+dependencies = [
+ "apvm-process",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "zip",
 ]
 
 [[package]]
@@ -1871,9 +1901,9 @@ dependencies = [
 
 [[package]]
 name = "rustix"
-version = "1.1.5"
+version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "891efababe418670775f199f0d233d84843c227a0949a883ce15b37c78d6629d"
+checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
 dependencies = [
  "bitflags",
  "errno",

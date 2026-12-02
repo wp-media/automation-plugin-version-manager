@@ -2,9 +2,9 @@
 
 [![CI](https://github.com/wp-media/automation-plugin-version-manager/actions/workflows/ci.yml/badge.svg)](https://github.com/wp-media/automation-plugin-version-manager/actions/workflows/ci.yml)
 
-A Rust CLI tool and library for building and managing multiple versions of WordPress plugins from any git reference (branch, tag, commit, PR, or GitHub Release).
+A Rust CLI tool and library for building and managing multiple versions of WordPress plugins from any git reference (branch, tag, commit, PR, or GitHub Release), and for deploying them to WordPress sites over SSH.
 
-Built for developers and QA engineers who need to quickly build plugins from specific PRs, switch between versions, and automate version management.
+Built for developers and QA engineers who need to quickly build plugins from specific PRs, put them on test sites, switch between versions, and automate version management.
 
 # Available commands
 
@@ -15,6 +15,10 @@ Built for developers and QA engineers who need to quickly build plugins from spe
 | `info`      | Show detailed information about a plugin             |
 | `cache`     | Inspect and maintain the artifact cache              |
 | `config`    | View or change configuration settings                |
+| `server`    | Manage the SSH servers of the site inventory, and test SSH to them |
+| `site`      | Manage the WordPress sites on those servers, and probe them (read-only) |
+| `group`     | Manage named groups of sites                         |
+| `wp`        | Manage plugins on those sites: list, check, install (zips and builds), activate, deactivate, uninstall, reset, delete, ownership, any WP-CLI command |
 | `skill`     | Install or remove the Claude Code skill for apvm     |
 | `update`    | Update apvm to the latest version                    |
 | `uninstall` | Uninstall apvm from this system                      |
@@ -32,6 +36,7 @@ For extended CLI documentation, see the [CLI crate README](crates/cli/README.md)
 - **Multi-variant builds** — e.g., BackWPup produces `free`, `pro-de`, and `pro-en` variants. You can choose which ones to build (`free` and `pro-en` are the defaults for BackWPup)
 - **Persistent artifact cache** — builds and release downloads are cached (SQLite-indexed, on by default): rebuilding the same commit **at the same version** is served from the cache, and a partial request reuses cached variants and builds only the rest. Per-artifact provenance (`built`/`cache`/`downloaded`), a `--no-cache` override, a `--warm-cache` mode that primes the cache without producing output, and an `apvm cache` maintenance command
 - **Version handling** — required or optional per plugin (BackWPup passes a version to its build and defaults to `9.99.99` when `--ver` is omitted; WP Rocket and Imagify auto-detect it from source, and when you pass `--ver` the requested version is rewritten into the plugin's source so the built artifact actually carries it)
+- **Site deployment** — keep servers, WordPress sites and groups in an inventory (`~/.apvm/inventory.json`), then install apvm builds or any plugin zip on one site or many over SSH, activate, deactivate, uninstall, reset or delete them, assert their state in scripts (`apvm wp is-active … --quiet`), and run any WP-CLI command. Every change is planned, confirmed, verified by re-reading WordPress, and logged; WP-CLI runs as the plugins directory's owner and group, so files keep the site's ownership (see [Manage plugins on WordPress sites](#manage-plugins-on-wordpress-sites))
 - **Claude Code skill** — `apvm skill install` installs the bundled [Claude Code skill](https://code.claude.com/docs/en/skills) (`apvm-cli`) into the current project (`./.claude/skills/`) or globally with `-g` (`~/.claude/skills/`), so Claude knows the full CLI surface. The skill is embedded in the binary — no network needed, always version-matched
 - **Self-update** — `apvm update` downloads and replaces the binary with the latest release, verifying SHA-256 checksums (and refreshes the installed global Claude Code skill, when present)
 - **Automatic update notice** — every other command runs a non-blocking, background version check (throttled to once per hour) and, when a newer release exists, prints a concise notice suggesting `apvm update`. It never self-updates, never affects the exit code, and can be disabled with `APVM_NO_UPDATE_CHECK`
@@ -56,6 +61,7 @@ version from its tag instead, e.g. `apvm build imagify tag:v2.3.0`.
 - **Git** installed and in `PATH`
 - **GitHub authentication** for private repositories (optional for public). The tool auto-detects tokens from multiple sources (config file, environment variables, `gh` CLI)
 - Plugin-specific build tools (npm, composer, gulp, rsync, zip, etc.) as needed (try `apvm info [plugin-name]` to learn more about a specific plugin)
+- For site deployment: the OpenSSH client, and on each server key-based SSH, POSIX `sh`, WP-CLI and, when the plugin files belong to another user, password-less `sudo` ([details](.claude/skills/apvm-cli/references/sites.md#requirements))
 
 ## Installation
 
@@ -142,6 +148,8 @@ const cache = apvm.cache(); // or ApvmCache.open({ cacheDir }) — no GitHub cli
 await cache.clean({ olderThan: '30d' });
 const issues = await cache.verify(); // [] = healthy; rejections carry err.code ('CacheCorrupted' → cache.repair())
 ```
+
+Sites are managed from Node too: `SiteInventory` edits the same inventory file as the CLI, and `apvm.sites()` returns a `SiteManager` that probes, lists, checks and changes plugins on them (see [Site Inventory](crates/napi/README.md#site-inventory) and [Site Manager](crates/napi/README.md#site-manager)).
 
 For extended documentation about the Node.js bindings, see the [NAPI crate README](crates/napi/README.md).
 
@@ -265,7 +273,9 @@ apvm info backwpup
 apvm info wp-rocket
 ```
 
-Shows repository, version requirement, available variants, and required build tools.
+Shows repository, the WordPress plugin slug(s) its builds install to, version
+requirement, available variants (with their slug, and the marker that tells
+same-slug variants apart), plugin family traits, and required build tools.
 
 ### Configuration
 
@@ -299,6 +309,9 @@ apvm config path
   `~/.apvm/cache`. Honored by both the build commands and `apvm cache`.
 - **`GITHUB_TOKEN`** / **`GH_TOKEN`** — GitHub token used when none is set in
   config (part of token auto-resolution).
+- **`APVM_INVENTORY`** — Uses another site inventory file instead of
+  `~/.apvm/inventory.json` for this run (an empty value means the default).
+- **`NO_COLOR`** — Set to any non-empty value to disable colored output.
 - **`RUST_LOG`** — Enables logging output (`debug`, `trace`, …), written to stderr.
 - **`APVM_NO_UPDATE_CHECK`** — Set to any non-empty value to disable the
   automatic background update check and its notice (see
@@ -314,6 +327,37 @@ APVM_CACHE_DIR="$(mktemp -d)" apvm build imagify develop ./out
 
 It is honored by both the build commands and `apvm cache` (so maintenance
 targets the same directory the build used).
+
+### Manage plugins on WordPress sites
+
+```sh
+# Inventory: SSH defaults, a server (tested on add), sites (probed on add), a group
+apvm server defaults --user deploy --key ~/.ssh/id_ed25519
+apvm server add eu-1 --host 203.0.113.10
+apvm site add shop --server eu-1 --path /var/www/shop --url https://shop.example.com
+apvm site add blog --server eu-1 --path /var/www/blog --url https://blog.example.com
+apvm group add qa shop blog
+apvm site test -g qa                    # read-only probe: who WP-CLI runs as, WordPress, the WordPress user
+
+# Read and assert
+apvm wp list -g qa
+apvm wp is-active -s shop backwpup-pro --quiet && echo active   # exit 0 yes, 1 no, 3 cannot tell
+
+# Change (plan → confirm → apply → verify → report; --dry-run, -y, --json)
+apvm wp install -g qa backwpup pr:123 --variants pro-en --activate   # builds once, after you confirm
+apvm wp install -s shop --zip ./akismet.zip --force
+apvm wp deactivate -g qa backwpup-pro
+apvm wp uninstall -s blog backwpup-pro -y
+apvm wp ownership -g qa --project backwpup --fix
+apvm wp run -g qa -- cache flush        # any WP-CLI command; asks when it may write
+```
+
+- **Safe by design:** each step is its own WP-CLI process, verified by re-reading WordPress; removals deactivate first, in a separate process, so the plugin's uninstall routine runs; activations end with a check that WordPress still boots; one lock per site; unreachable sites are reported, never counted as "not installed".
+- **Ownership:** WP-CLI runs as the plugins directory's owner and group (`sudo -n -u <owner> -g <group>`, e.g. `ftpuser:www-data` on FTP-owned sites), and group bits are repaired without root. apvm never changes anything as root, unless a site opts in with `--allow-root` (see [setup](.claude/skills/apvm-cli/references/sites.md#who-wp-cli-runs-as-the-identity)).
+- **Variants:** BackWPup free and pro are independent plugins; activating one next to the other switches it off unless `--keep-siblings`; `pro-de`/`pro-en` are told apart on the site.
+- Every run writes a log to `~/.apvm/logs/sites/`. After file changes, a note reminds you to reload PHP-FPM if its OPcache does not check timestamps (apvm never resets caches).
+
+Setup (server requirements, sudoers recipes, the WordPress user, multisite) and the full command reference: [`references/sites.md`](.claude/skills/apvm-cli/references/sites.md); summary per command: [CLI crate README](crates/cli/README.md#server-command).
 
 ### Cache Maintenance
 
@@ -413,6 +457,8 @@ crates/
 ├── config/     Pure configuration types (no I/O, no defaults)
 ├── core/       Core library: building, git, GitHub API, version detection
 ├── napi/       Node.js N-API bindings (napi-rs cdylib)
+├── process/    Child processes that never outlive their work (shared)
+├── sites/      Site inventory and plugin management over SSH
 └── storage/    SQLite-backed artifact cache (builds + release assets)
 ```
 
@@ -421,6 +467,8 @@ crates/
 - **Config** — pure `serde` types for configuration. No file I/O, no hardcoded paths.
 - **Core** — orchestrates builds (resolve ref → cache fast path → clone → checkout → detect version → build → collect artifacts), downloads from GitHub Releases, integrates the artifact cache (serve on hit, reuse partial variants, warm after builds), implements the cache-maintenance actions behind `apvm cache` (one implementation, built to be shared by every front end), git operations, and GitHub API via [octocrab](https://docs.rs/octocrab/0.54). For extended documentation, see the [Core crate README](crates/core/README.md).
 - **Storage** — the SQLite-backed artifact cache: one embedded database indexes builds (keyed by project/version/commit, per-variant artifacts) and release assets (keyed by tag/filename), with health-checked lookups, LRU-style aging, and maintenance operations (clean, gc, verify, repair) that never touch files the store did not create. For extended documentation, see the [Storage crate README](crates/storage/README.md).
+- **Process** — the one way apvm starts child processes (git, build steps, `ssh`): a cancelled call kills the child and every process it started, and a `ProcessScope` lets the Node bindings kill a whole environment's processes at exit. For extended documentation, see the [Process crate README](crates/process/README.md).
+- **Sites** — the site inventory (servers, sites, groups) and everything that runs on WordPress sites over the system OpenSSH client: the read-only probe that picks who WP-CLI runs as, typed WP-CLI commands and strict parsers, the planner and verified executor, uploads, ownership checks, the site lock, `wp run`, and run logs. Core uses it to install its builds. For extended documentation, see the [Sites crate README](crates/sites/README.md).
 - **NAPI** — Node.js bindings via [napi-rs](https://napi.rs/). Exposes the core library as a native addon with async support on the tokio runtime. For extended documentation, see the [NAPI crate README](crates/napi/README.md).
 - **CLI** — owns default paths (`~/.apvm`, `~/.apvm/cache`), provides progress display via [indicatif](https://docs.rs/indicatif/0.18), and delegates all logic to core. For extended documentation, see the [CLI crate README](crates/cli/README.md).
 
@@ -433,6 +481,8 @@ cargo test
 # Specific crate
 cargo test -p apvm-core
 cargo test -p apvm-storage
+cargo test -p apvm-process
+cargo test -p apvm-sites
 cargo test -p apvm-config
 cargo test -p apvm
 
@@ -470,6 +520,8 @@ The project uses GitHub Actions for continuous integration ([ci.yml](.github/wor
 | **Check** | `cargo fmt --check`, `cargo clippy -D warnings`, `cargo doc -D warnings` |
 | **Build NAPI** | Builds native `.node` binaries for 5 targets (macOS ARM64/x64, Linux x64/ARM64, Windows x64) |
 | **Test** | Runs `cargo test --workspace` + `npm test` on Linux, macOS, and Windows |
+| **E2E sites harness** | Starts the Docker sites harness ([tests/e2e/sites](tests/e2e/sites/README.md): sshd, sudo, WordPress single site, multisite and an FTP-owned site) and runs the SSH, probe, staging, ownership, lock, install, multisite and `wp run` E2E tests of `apvm-sites` and the CLI |
+| **E2E QA mirror** | Builds a Docker copy of the shared QA site and checks it against its recorded facts and `apvm site test` |
 | **Commit Artifacts** | Auto-commits updated `.node` binaries on push to `develop` |
 | **CI (gate)** | Single required status check for branch protection |
 

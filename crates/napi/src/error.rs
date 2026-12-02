@@ -8,7 +8,8 @@
 //! directly. Instead, we provide conversion functions that are used at call sites
 //! via `.map_err()`.
 
-use napi::{Env, Status};
+use napi::bindgen_prelude::{JsObjectValue, JsValue, Unknown};
+use napi::{Env, Property, Status, ValueType};
 
 /// Whether a JS exception is pending in `env`.
 ///
@@ -47,6 +48,189 @@ pub(crate) fn clear_pending_exception(env: &Env) {
     }
 }
 
+/// Take the JS exception pending in `env` (it is cleared) and describe it:
+/// its `message` when it is a string, or the value itself when it is a
+/// string; a generic description otherwise, or when reading `message`
+/// throws again (that exception is cleared too).
+///
+/// # Arguments
+///
+/// * `env` - The env of the current JS thread
+///
+/// # Returns
+///
+/// `None` when nothing was pending.
+pub(crate) fn take_pending_exception(env: &Env) -> Option<String> {
+    if !exception_pending(env) {
+        return None;
+    }
+    let mut exception = std::ptr::null_mut();
+    // SAFETY: `env.raw()` is the live env of the JS thread this runs on, and
+    // `exception` is a valid out-pointer for the call's duration.
+    let status = unsafe { napi::sys::napi_get_and_clear_last_exception(env.raw(), &mut exception) };
+    if status != napi::sys::Status::napi_ok || exception.is_null() {
+        clear_pending_exception(env);
+        return Some(THROWN.to_string());
+    }
+    // SAFETY: a value `napi_get_and_clear_last_exception` just returned in
+    // this env, used only within this call.
+    let value = unsafe { Unknown::from_raw_unchecked(env.raw(), exception) };
+    let described = describe_thrown(&value);
+    // A throwing `message` getter leaves its own exception: never surface it.
+    clear_pending_exception(env);
+    Some(described.unwrap_or_else(|| THROWN.to_string()))
+}
+
+/// How a thrown value that cannot be described is described.
+const THROWN: &str = "a value that is not an Error";
+
+/// A thrown value's text: a string, or an object's string `message`.
+///
+/// # Arguments
+///
+/// * `value` - The thrown value
+fn describe_thrown(value: &Unknown<'_>) -> Option<String> {
+    let text = |value: &Unknown<'_>| {
+        value
+            .coerce_to_string()
+            .and_then(|s| s.into_utf8())
+            .and_then(|s| s.into_owned())
+            .ok()
+    };
+    match value.get_type().ok()? {
+        ValueType::String => text(value),
+        ValueType::Object | ValueType::Function => {
+            let message: Unknown<'_> = value
+                .coerce_to_object()
+                .ok()?
+                .get_named_property("message")
+                .ok()?;
+            (message.get_type().ok()? == ValueType::String)
+                .then(|| text(&message))
+                .flatten()
+        }
+        _ => None,
+    }
+}
+
+/// A JS `Error` with `message` and a custom `code`, as a `napi::Error` that
+/// throws (or rejects a promise with) that very object, so `code` survives.
+///
+/// `code` is defined as an own property, not assigned, so an accessor or a
+/// read-only `code` on `Error.prototype` cannot swallow it.
+///
+/// # Arguments
+///
+/// * `env` - The env of the current JS thread
+/// * `code` - The machine-readable `err.code` (e.g. `CacheCorrupted`)
+/// * `message` - The human-readable `err.message`
+pub(crate) fn js_error(env: &Env, code: &str, message: &str) -> napi::Error {
+    js_error_with(env, code, message, &[])
+}
+
+/// [`js_error`] with more string properties, defined as `code` is (e.g.
+/// `log`: the run log of a call that failed after it started).
+///
+/// # Arguments
+///
+/// * `env` - The env of the current JS thread
+/// * `code` - The machine-readable `err.code`
+/// * `message` - The human-readable `err.message`
+/// * `extra` - Each property's name and value
+pub(crate) fn js_error_with(
+    env: &Env,
+    code: &str,
+    message: &str,
+    extra: &[(&str, &str)],
+) -> napi::Error {
+    let build = || -> napi::Result<napi::Error> {
+        let mut error = env.create_error(napi::Error::new(Status::GenericFailure, message))?;
+        let mut properties = vec![
+            Property::new()
+                .with_utf8_name("code")?
+                .with_napi_value(env, code)?,
+        ];
+        for (name, value) in extra {
+            properties.push(
+                Property::new()
+                    .with_utf8_name(name)?
+                    .with_napi_value(env, *value)?,
+            );
+        }
+        error.define_properties(&properties)?;
+        Ok(napi::Error::from(error.to_unknown()))
+    };
+    // Creating the object can only fail if the VM is shutting down; keep the
+    // message and the closest status code then.
+    build().unwrap_or_else(|_| napi::Error::new(Status::GenericFailure, message.to_string()))
+}
+
+/// An `InvalidArg` JS `Error` with `message`: the error of every argument
+/// the bindings read themselves.
+///
+/// # Arguments
+///
+/// * `env` - The env of the current JS thread
+/// * `message` - The human-readable `err.message`
+pub(crate) fn invalid_arg(env: &Env, message: &str) -> napi::Error {
+    js_error(env, Status::InvalidArg.as_ref(), message)
+}
+
+/// `.or_invalid_arg(env)` on the result of reading a JS argument, whose
+/// error is a message: the message becomes an `InvalidArg` JS `Error`.
+pub(crate) trait OrInvalidArg<T> {
+    /// The value, or an `InvalidArg` JS `Error` with the message.
+    ///
+    /// # Arguments
+    ///
+    /// * `env` - The env of the current JS thread
+    ///
+    /// # Errors
+    ///
+    /// The `InvalidArg` error when `self` is an error.
+    fn or_invalid_arg(self, env: &Env) -> napi::Result<T>;
+}
+
+impl<T> OrInvalidArg<T> for Result<T, String> {
+    fn or_invalid_arg(self, env: &Env) -> napi::Result<T> {
+        self.map_err(|message| invalid_arg(env, &message))
+    }
+}
+
+/// The `err.code` of an `apvm-sites` error code: `InvalidArg` for bad
+/// input, like every other binding; otherwise the code in PascalCase
+/// (`inventory_changed` → `InventoryChanged`), so later library codes map
+/// without changes here (plan §11: rejection codes are PascalCase).
+///
+/// # Arguments
+///
+/// * `code` - The library's stable code
+///
+/// # Returns
+///
+/// The JS `err.code`.
+pub(crate) fn sites_error_code(code: apvm_sites::Code) -> String {
+    if code == apvm_sites::Code::InvalidInput {
+        return Status::InvalidArg.as_ref().to_string();
+    }
+    pascal_case(code.as_str())
+}
+
+/// `snake_case` → `PascalCase` (`inventory_read_only` →
+/// `InventoryReadOnly`); empty words vanish (`a__b` → `AB`).
+pub(crate) fn pascal_case(snake: &str) -> String {
+    snake
+        .split('_')
+        .map(|word| {
+            let mut chars = word.chars();
+            chars
+                .next()
+                .map(|first| first.to_ascii_uppercase().to_string() + chars.as_str())
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
 /// Convert an [`apvm_core::Error`] into a [`napi::Error`].
 ///
 /// Maps each error variant to an appropriate N-API status code:
@@ -55,9 +239,19 @@ pub(crate) fn clear_pending_exception(env: &Env) {
 /// - `PrivateRepoNoToken` → `InvalidArg` (with descriptive message)
 /// - `Config` → `InvalidArg`
 /// - `GitHub` → `GenericFailure`
-/// - `Git`, `Build` → `GenericFailure`
+/// - `Git`, `RefNotFound`, `Build` → `GenericFailure`
 /// - `PlatformUnsupported` → `GenericFailure`
 /// - `Io`, `Json` → `GenericFailure`
+/// - `Sites` → `InvalidArg` for the library's `invalid_input` (bad input),
+///   except invalid builder plugin hints (Rust declarations no JS argument
+///   fixes); `GenericFailure` otherwise
+/// - `Deploy` → `InvalidArg` for the variant rules but a conflict;
+///   `GenericFailure` for a variant conflict (as from `apvm-sites`), a
+///   build that does not match its declaration or a confirmation binding
+///   added
+///
+/// [`core_error_code`] refines `err.code` further (the library's codes in
+/// PascalCase) where an `Env` is at hand ([`core_js_error`]).
 ///
 /// The full error message (including any chained context) is preserved
 /// in the JavaScript `Error.message` property.
@@ -75,6 +269,8 @@ pub fn core_error_status(err: &apvm_core::Error) -> Status {
         apvm_core::Error::Config(_) => Status::InvalidArg,
         apvm_core::Error::GitHub(_)
         | apvm_core::Error::Git(_)
+        // Kept as `Git` was before the variant existed (napi codes unchanged).
+        | apvm_core::Error::RefNotFound(_)
         | apvm_core::Error::Build(_)
         | apvm_core::Error::Project(_)
         // Not an argument the caller can fix — it's a host-environment limit —
@@ -88,6 +284,8 @@ pub fn core_error_status(err: &apvm_core::Error) -> Status {
         // A storage error carries an inner `apvm_storage::Error`; classify it
         // with the same rules a direct storage call would use.
         apvm_core::Error::Storage(inner) => storage_error_status(inner),
+        apvm_core::Error::Sites(inner) => sites_status(inner),
+        apvm_core::Error::Deploy(inner) => deploy_status(inner),
         apvm_core::Error::Cache(_) => Status::GenericFailure,
         apvm_core::Error::Update(_) => Status::GenericFailure,
         apvm_core::Error::Uninstall(_) => Status::GenericFailure,
@@ -95,6 +293,68 @@ pub fn core_error_status(err: &apvm_core::Error) -> Status {
         // but mapped anyway so the conversion stays total.
         apvm_core::Error::Skill(_) => Status::GenericFailure,
     }
+}
+
+/// The N-API [`Status`] of an `apvm-sites` error inside a core error:
+/// `InvalidArg` for bad input (`invalid_input`), except invalid builder
+/// plugin hints, which are Rust declarations no JS argument fixes;
+/// `GenericFailure` otherwise.
+fn sites_status(err: &apvm_sites::Error) -> Status {
+    let hints = matches!(err, apvm_sites::Error::InvalidHints { .. });
+    if err.code() == apvm_sites::Code::InvalidInput && !hints {
+        Status::InvalidArg
+    } else {
+        Status::GenericFailure
+    }
+}
+
+/// The N-API [`Status`] of a deploy error: `InvalidArg` for the library's
+/// `invalid_input` (the variant rules but a conflict); `GenericFailure`
+/// otherwise, `variant_conflict` included, as the same code from
+/// `apvm-sites` ([`sites_status`]).
+fn deploy_status(err: &apvm_core::DeployError) -> Status {
+    if err.code() == apvm_sites::Code::InvalidInput.as_str() {
+        Status::InvalidArg
+    } else {
+        Status::GenericFailure
+    }
+}
+
+/// The JS `err.code` of an [`apvm_core::Error`]: the library's own code
+/// for site and deploy errors (PascalCase, plan §11: `PackageInvalid`,
+/// `ConfirmationRequired`, `VariantConflict` from either crate,
+/// `SshUnreachable`, …; `InvalidArg` for bad input, the other variant rules
+/// included), else the [`core_error_status`] name.
+///
+/// # Arguments
+///
+/// * `err` - The core error
+pub(crate) fn core_error_code(err: &apvm_core::Error) -> String {
+    let status = core_error_status(err);
+    match err {
+        apvm_core::Error::Sites(_) | apvm_core::Error::Deploy(_)
+            if status == Status::InvalidArg =>
+        {
+            status.as_ref().to_string()
+        }
+        apvm_core::Error::Sites(apvm_sites::Error::InvalidHints { .. }) => {
+            status.as_ref().to_string()
+        }
+        apvm_core::Error::Sites(inner) => sites_error_code(inner.code()),
+        apvm_core::Error::Deploy(inner) => pascal_case(inner.code()),
+        _ => status.as_ref().to_string(),
+    }
+}
+
+/// An [`apvm_core::Error`] as a JS `Error` whose `code` is
+/// [`core_error_code`] and whose message is the error's.
+///
+/// # Arguments
+///
+/// * `env` - The env of the current JS thread
+/// * `err` - The core error
+pub(crate) fn core_js_error(env: &Env, err: &apvm_core::Error) -> napi::Error {
+    js_error(env, &core_error_code(err), &err.to_string())
 }
 
 /// Classify an [`apvm_storage::Error`] into an N-API [`Status`].
@@ -117,6 +377,33 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+
+    #[test]
+    fn sites_codes_map_to_pascal_case_js_codes() {
+        use apvm_sites::Code;
+        let cases = [
+            (Code::InvalidInput, "InvalidArg"),
+            (Code::InventoryInvalid, "InventoryInvalid"),
+            (Code::InventoryUnsupported, "InventoryUnsupported"),
+            (Code::InventoryReadOnly, "InventoryReadOnly"),
+            (Code::InventoryIo, "InventoryIo"),
+            (Code::InventoryLocked, "InventoryLocked"),
+            (Code::InventoryChanged, "InventoryChanged"),
+            (Code::PackageInvalid, "PackageInvalid"),
+        ];
+        for (code, js) in cases {
+            assert_eq!(sites_error_code(code), js, "{code}");
+        }
+    }
+
+    #[test]
+    fn pascal_case_capitalizes_each_word() {
+        assert_eq!(pascal_case("inventory_read_only"), "InventoryReadOnly");
+        assert_eq!(pascal_case("ssh_missing"), "SshMissing");
+        assert_eq!(pascal_case("word"), "Word");
+        assert_eq!(pascal_case(""), "");
+        assert_eq!(pascal_case("a__b"), "AB");
+    }
 
     /// Errors the caller fixes by changing an argument: a JS `InvalidArg`.
     fn caller_errors() -> Vec<apvm_core::Error> {
@@ -156,6 +443,7 @@ mod tests {
     fn environment_errors() -> Vec<apvm_core::Error> {
         vec![
             apvm_core::Error::Git("clone failed".to_string()),
+            apvm_core::Error::RefNotFound("Branch 'x' not found".to_string()),
             apvm_core::Error::Build("step failed".to_string()),
             apvm_core::Error::Project("x".to_string()),
             apvm_core::Error::PlatformUnsupported {
@@ -171,7 +459,28 @@ mod tests {
             apvm_core::Error::Update("x".to_string()),
             apvm_core::Error::Uninstall("x".to_string()),
             apvm_core::Error::Skill("x".to_string()),
+            invalid_hints(),
         ]
+    }
+
+    /// The error invalid builder declarations produce: a family with one
+    /// slug.
+    fn invalid_hints() -> apvm_core::Error {
+        let project = apvm_core::ProjectHints {
+            name: "solo".to_string(),
+            plugins: vec![apvm_core::PluginHint {
+                slug: "solo".to_string(),
+                variants: Vec::new(),
+            }],
+            family: Some(apvm_core::FamilyTraits {
+                conflicts_when_active: true,
+                shared_data: true,
+            }),
+        };
+        match apvm_core::PluginHints::new(vec![project]) {
+            Ok(_) => panic!("a one-slug family must be refused"),
+            Err(err) => apvm_core::Error::Sites(err),
+        }
     }
 
     #[test]
@@ -185,6 +494,122 @@ mod tests {
     fn environment_errors_are_generic_failures() {
         for err in environment_errors() {
             assert_eq!(core_error_status(&err), Status::GenericFailure, "{err}");
+        }
+    }
+
+    /// A sites error of each kind the mapping tells apart: bad input, an
+    /// invalid package, an invalid inventory.
+    fn sites_errors() -> [apvm_sites::Error; 3] {
+        let invalid = match apvm_sites::wp::Slug::new("") {
+            Err(err) => err,
+            Ok(_) => panic!("an empty slug must be refused"),
+        };
+        let hints = apvm_sites::PluginHints::default();
+        let package = match apvm_sites::PluginPackage::inspect("/missing/plugin.zip", &hints) {
+            Err(err) => err,
+            Ok(_) => panic!("a missing zip must be refused"),
+        };
+        let inventory = match apvm_sites::Inventory::from_json("{") {
+            Err(err) => err,
+            Ok(_) => panic!("broken JSON must be refused"),
+        };
+        [invalid, package, inventory]
+    }
+
+    /// One deploy error per code.
+    fn deploy_errors() -> Vec<apvm_core::DeployError> {
+        use apvm_core::DeployError;
+        vec![
+            DeployError::NotInstallable {
+                project: "bare".into(),
+            },
+            DeployError::VariantsRequired {
+                project: "backwpup".into(),
+                available: vec!["free".into(), "pro-en".into()],
+            },
+            DeployError::UnknownVariant {
+                project: "backwpup".into(),
+                variant: "pro".into(),
+                available: Vec::new(),
+            },
+            DeployError::DuplicateVariant {
+                variant: "free".into(),
+            },
+            DeployError::VariantConflict {
+                slug: "backwpup-pro".into(),
+                variants: vec!["pro-de".into(), "pro-en".into()],
+            },
+            DeployError::MissingPackage { what: "x".into() },
+            DeployError::AmbiguousPackage {
+                what: "x".into(),
+                count: 2,
+            },
+            DeployError::SlugMismatch {
+                what: "x".into(),
+                declared: "a".into(),
+                found: "b".into(),
+            },
+            DeployError::ConfirmationRequired {
+                reasons: Vec::new(),
+            },
+        ]
+    }
+
+    #[test]
+    fn deploy_errors_map_by_code() {
+        // A variant conflict is `VariantConflict` whichever crate finds it
+        // (it was `InvalidArg` before the manager's decision on P8.5's audit).
+        let expected = [
+            "InvalidArg",
+            "InvalidArg",
+            "InvalidArg",
+            "InvalidArg",
+            "VariantConflict",
+            "PackageInvalid",
+            "PackageInvalid",
+            "PackageInvalid",
+            "ConfirmationRequired",
+        ];
+        for (err, code) in deploy_errors().into_iter().zip(expected) {
+            let err = apvm_core::Error::Deploy(err);
+            let status = if code == "InvalidArg" {
+                Status::InvalidArg
+            } else {
+                Status::GenericFailure
+            };
+            assert_eq!(core_error_status(&err), status, "{err}");
+            assert_eq!(core_error_code(&err), code, "{err}");
+        }
+        let conflict = sites_error_code(apvm_sites::Code::VariantConflict);
+        assert_eq!(conflict, "VariantConflict");
+    }
+
+    #[test]
+    fn sites_errors_map_by_code() {
+        let expected = [
+            (Status::InvalidArg, "InvalidArg"),
+            (Status::GenericFailure, "PackageInvalid"),
+            (Status::GenericFailure, "InventoryInvalid"),
+        ];
+        for (err, (status, code)) in sites_errors().into_iter().zip(expected) {
+            let err = apvm_core::Error::Sites(err);
+            assert_eq!(core_error_status(&err), status, "{err}");
+            assert_eq!(core_error_code(&err), code, "{err}");
+        }
+        // Builder declarations are no argument: never `InvalidArg`, though
+        // the library files them under `invalid_input`.
+        let hints = invalid_hints();
+        assert_eq!(core_error_status(&hints), Status::GenericFailure);
+        assert_eq!(core_error_code(&hints), "GenericFailure");
+    }
+
+    #[test]
+    fn other_core_errors_keep_their_status_name_as_code() {
+        for err in caller_errors() {
+            assert_eq!(core_error_code(&err), "InvalidArg", "{err}");
+        }
+        for err in environment_errors() {
+            assert_eq!(core_error_code(&err), "GenericFailure", "{err}");
         }
     }
 

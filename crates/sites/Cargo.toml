@@ -1,0 +1,50 @@
+[package]
+name = "apvm-sites"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Site inventory and WordPress plugin management over SSH for APVM"
+license = "MIT"
+
+# No `apvm-*` dependencies but apvm-process (plan D1): apvm-core depends on
+# this crate, and zip installs or `wp run` need no GitHub/build stack.
+# apvm-process is a leaf crate (no apvm dependencies) both share. A unit test
+# enforces it.
+[dependencies]
+# Serialization of the inventory document (`inventory.json`)
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+# Error handling
+thiserror = { workspace = true }
+
+# Plugin zip inspection (package/): read archives in memory, hash them
+zip = { workspace = true }
+sha2 = { workspace = true }
+
+# Transports (remote/): child processes, their pipes, timeouts
+tokio = { workspace = true }
+# Every child process starts here, so a cancelled or timed-out call kills
+# its whole tree and joins the caller's ProcessScope (shared with apvm-core;
+# itself free of apvm dependencies)
+apvm-process = { workspace = true }
+# The private, self-deleting ssh_config file of each SSH call (remote/ssh.rs)
+tempfile = { workspace = true }
+
+# `O_NONBLOCK` for opening an upload's file (remote/local.rs); `access(2)`
+# for the known_hosts check (remote/ssh/files.rs); `geteuid(2)` for the
+# control directory's owner and the `/tmp/apvm-mux-<uid>` name (remote/mux.rs)
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true }
+
+[features]
+# A fake WordPress site and the manager's transport seam for other crates'
+# tests (`test_support`); never enabled in release builds.
+test-support = []
+
+[dev-dependencies]
+# PID-file and heartbeat helpers for the transport's kill tests
+apvm-process = { workspace = true, features = ["test-support"] }
+# tokio's paused clock (`start_paused`): the runner's retry delays are
+# checked exactly, without real waits. Dev-only, never in release builds.
+tokio = { workspace = true, features = ["test-util"] }

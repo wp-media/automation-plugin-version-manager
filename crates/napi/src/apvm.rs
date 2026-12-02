@@ -20,16 +20,18 @@
 use std::sync::Arc;
 
 use napi::Env;
-use napi::bindgen_prelude::PromiseRaw;
+use napi::bindgen_prelude::{PromiseRaw, Unknown};
 use napi::threadsafe_function::ThreadsafeFunction;
 use napi_derive::napi;
 
 use crate::cache::ApvmCache;
 use crate::cache_types::JsCacheStatus;
 use crate::config::{ApvmConfig, resolve_config};
-use crate::error::core_error_to_napi;
+use crate::error::{core_error_to_napi, core_js_error};
 use crate::progress::JsProgressReporter;
 use crate::single_copy::ensure_single_copy;
+use crate::sites::SiteManager;
+use crate::sites_install_build::{InstallBuild, install_build};
 use crate::teardown;
 use crate::types::{BuildOptions, JsBuildEvent, JsBuildOutput, JsReleaseSelector, WarmOptions};
 
@@ -256,6 +258,95 @@ impl Apvm {
     #[napi]
     pub fn cache(&self) -> ApvmCache {
         ApvmCache::new(apvm_core::CacheMaintenance::new(self.inner.cache_dir()))
+    }
+
+    /// A `SiteManager` for the inventory's sites that knows this instance's
+    /// projects (their plugins' families and variants). Same options as
+    /// `SiteManager.create()`.
+    ///
+    /// # Throws
+    ///
+    /// As `SiteManager.create()`; `GenericFailure` when a project declares
+    /// inconsistent plugin hints.
+    ///
+    /// # TypeScript
+    ///
+    /// ```typescript
+    /// const sites = apvm.sites({ logDir: '/var/log/apvm' });
+    /// const report = await sites.listPlugins({ groups: ['qa'] }, { project: 'backwpup' });
+    /// ```
+    #[napi(ts_args_type = "options?: JsSiteManagerOptions | undefined | null")]
+    pub fn sites(&self, env: &Env, options: Option<Unknown<'_>>) -> napi::Result<SiteManager> {
+        let hints = self
+            .inner
+            .plugin_hints()
+            .map_err(|err| core_js_error(env, &err))?;
+        SiteManager::build(env, options, hints, "apvm.sites()")
+    }
+
+    /// Build `project` at `gitRef` and install the build's packages on
+    /// `targets` (as `apvm wp install <PLUGIN> <GIT_REF>`, plan §11 and
+    /// P8.7): plan, then build (cache-aware, into a private directory) only
+    /// when some site runs a step, bind, apply, and remove the directory.
+    /// `options` are `install()`'s but `zips`, plus `project`, `gitRef`,
+    /// `variants`, `version`, `noCache` and `allowBindConfirmations`.
+    ///
+    /// Nothing is asked: the call accepts what the plan shows (a replace, a
+    /// reinstall, a sibling's switch, `network_switch`, `network_restore`).
+    /// A reason that only binding the built packages reveals (on a
+    /// multisite, a network-only build's `network_restore` or
+    /// `network_switch`, which `install()` accepts as its zips' headers are
+    /// known at the plan) rejects with `ConfirmationRequired`, nothing
+    /// changed, unless `allowBindConfirmations: true`. `dryRun: true`
+    /// resolves with the plan and builds nothing (no cache, `gh` or network
+    /// use). Site events go to `onEvent`, build events to `onBuild`. A
+    /// rejection after the run log started carries its path as `err.log`
+    /// when the log was written whole (it ends `failed: <code>:
+    /// <message>`, a snake_case code); a log that could not be started or
+    /// finished has no `err.log`, and why ends the message (`(run log:
+    /// …)`).
+    ///
+    /// # Throws
+    ///
+    /// (Rejects; no site changed) `InvalidArg` for bad arguments (`sites`
+    /// not a `SiteManager`, bad targets or options, an unknown project, a
+    /// missing, unknown or repeated variant), before any build or
+    /// connection; `VariantConflict` for two variants installing to one
+    /// slug; `ConfirmationRequired` as above; the build's errors
+    /// (`GenericFailure` for git/build failures, `InvalidArg` for a missing
+    /// token or release, `PackageInvalid` for an artifact that is not the
+    /// declared plugin).
+    ///
+    /// # TypeScript
+    ///
+    /// ```typescript
+    /// const { report, build } = await apvm.installBuild(
+    ///   apvm.sites(),
+    ///   { groups: ['qa'] },
+    ///   { project: 'backwpup', gitRef: 'pr:123', variants: ['pro-en'], activate: true },
+    /// );
+    /// if (!report.ok) console.table(report.sites);
+    /// console.log(build?.description, build?.fromCache);
+    /// ```
+    #[napi(
+        ts_generic_types = "O extends JsInstallBuildOptions",
+        ts_args_type = "sites: SiteManager, targets: JsTargets, options: O, onEvent?: (err: Error | null, event: JsSiteEvent) => void, onBuild?: (err: Error | null, event: JsBuildEvent) => void",
+        ts_return_type = "Promise<O extends { dryRun: true } ? JsPlanReport : O extends { dryRun: false } ? JsInstallBuildResult : 'dryRun' extends keyof O ? JsPlanReport | JsInstallBuildResult : JsInstallBuildResult>"
+    )]
+    pub fn install_build<'env>(
+        &self,
+        env: &'env Env,
+        sites: Option<Unknown<'_>>,
+        targets: Option<Unknown<'_>>,
+        options: Option<Unknown<'_>>,
+        on_event: Option<Unknown<'_>>,
+        on_build: Option<Unknown<'_>>,
+    ) -> napi::Result<PromiseRaw<'env, InstallBuild>> {
+        install_build(
+            env,
+            Arc::clone(&self.inner),
+            [sites, targets, options, on_event, on_build],
+        )
     }
 
     /// Whether builds on this instance use the artifact cache right now:
