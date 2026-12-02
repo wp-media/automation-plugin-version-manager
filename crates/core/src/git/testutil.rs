@@ -199,19 +199,44 @@ pub(crate) fn files_containing(dir: &std::path::Path, needle: &str) -> Vec<std::
     found
 }
 
+/// Who an [`HttpGitServer`] serves, modelled on GitHub over HTTPS.
+pub(crate) enum Access {
+    /// A private repository: only requests carrying exactly this
+    /// `Authorization` header are served.
+    Private(String),
+    /// A public repository: anonymous requests are served, and so are
+    /// requests with exactly this header; any other `Authorization` header is
+    /// refused, as GitHub refuses a bad token even on a public repository.
+    Public(String),
+    /// Every request is answered `301` to this base URL plus the request's
+    /// path and query.
+    RedirectTo(String),
+}
+
+impl Access {
+    /// Whether a request carrying `headers` (its `Authorization` values) is
+    /// served; never true for a redirect.
+    fn admits(&self, headers: &[String]) -> bool {
+        match self {
+            Self::Private(good) => headers == std::slice::from_ref(good),
+            Self::Public(good) => headers.is_empty() || headers == std::slice::from_ref(good),
+            Self::RedirectTo(_) => false,
+        }
+    }
+}
+
 /// A dumb-HTTP git server on loopback serving one repository's git dir at
-/// `/repo.git`, recording each request's `Authorization` header — so token
+/// `/repo.git`, recording every request's `Authorization` headers — so token
 /// authentication runs end to end through a real `git` with no network.
 ///
-/// Requests are served one at a time. With a required header, any request
-/// without exactly that header gets `401` and a Basic challenge, like a
-/// private GitHub repository. Run `git update-server-info` in the served
+/// Requests are served one at a time; refused ones get `401` and a Basic
+/// challenge (see [`Access`]). Run `git update-server-info` in the served
 /// repository after changing its refs (dumb HTTP reads `info/refs`).
 pub(crate) struct HttpGitServer {
     /// Bound loopback address.
     addr: std::net::SocketAddr,
-    /// `Authorization` header of every request, in order.
-    seen: std::sync::Arc<std::sync::Mutex<Vec<Option<String>>>>,
+    /// Every `Authorization` header of every request, per request, in order.
+    seen: std::sync::Arc<std::sync::Mutex<Vec<Vec<String>>>>,
     /// Asks the serving thread to exit.
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The serving thread, joined on drop.
@@ -219,16 +244,13 @@ pub(crate) struct HttpGitServer {
 }
 
 impl HttpGitServer {
-    /// Starts serving `git_dir` (a bare repository or a work tree's `.git`).
-    ///
-    /// # Arguments
-    ///
-    /// * `git_dir` - The git dir to serve; `update-server-info` is run in it
-    /// * `required` - The exact `Authorization` header every request needs,
-    ///   or `None` to serve anyone
-    pub(crate) fn start(git_dir: &std::path::Path, required: Option<String>) -> Self {
+    /// Starts serving `git_dir` (a bare repository or a work tree's `.git`;
+    /// `update-server-info` is run in it unless `access` redirects).
+    pub(crate) fn start(git_dir: &std::path::Path, access: Access) -> Self {
         use std::sync::atomic::Ordering;
-        git(git_dir, &["update-server-info"], "2025-01-01T00:00:00");
+        if !matches!(access, Access::RedirectTo(_)) {
+            git(git_dir, &["update-server-info"], "2025-01-01T00:00:00");
+        }
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -241,7 +263,7 @@ impl HttpGitServer {
                     break;
                 }
                 if let Ok(stream) = stream {
-                    serve_dumb_http(stream, &root, required.as_deref(), &thread_seen);
+                    serve_dumb_http(stream, &root, &access, &thread_seen);
                 }
             }
         });
@@ -263,8 +285,8 @@ impl HttpGitServer {
         format!("http://{}/", self.addr)
     }
 
-    /// The `Authorization` header of every request so far, in order.
-    pub(crate) fn authorizations(&self) -> Vec<Option<String>> {
+    /// Every `Authorization` header of every request so far, per request.
+    pub(crate) fn authorizations(&self) -> Vec<Vec<String>> {
         self.seen.lock().unwrap().clone()
     }
 }
@@ -280,13 +302,13 @@ impl Drop for HttpGitServer {
     }
 }
 
-/// Answers one HTTP request on `stream` from the files of `root` (see
-/// [`HttpGitServer`]), recording its `Authorization` header in `seen`.
+/// Answers one HTTP request on `stream` per `access` from the files of
+/// `root` (see [`HttpGitServer`]), recording its `Authorization` headers.
 fn serve_dumb_http(
     mut stream: std::net::TcpStream,
     root: &std::path::Path,
-    required: Option<&str>,
-    seen: &std::sync::Mutex<Vec<Option<String>>>,
+    access: &Access,
+    seen: &std::sync::Mutex<Vec<Vec<String>>>,
 ) {
     use std::io::{BufRead, Write};
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
@@ -295,7 +317,7 @@ fn serve_dumb_http(
     if reader.read_line(&mut request_line).is_err() {
         return;
     }
-    let mut authorization = None;
+    let mut authorizations = Vec::new();
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
@@ -304,28 +326,22 @@ fn serve_dumb_http(
         if let Some((name, value)) = line.split_once(':')
             && name.eq_ignore_ascii_case("authorization")
         {
-            authorization = Some(value.trim().to_string());
+            authorizations.push(value.trim().to_string());
         }
     }
-    seen.lock().unwrap().push(authorization.clone());
+    seen.lock().unwrap().push(authorizations.clone());
 
     let target = request_line.split_whitespace().nth(1).unwrap_or_default();
-    let path = target.split('?').next().unwrap_or_default();
-    let (status, body) = if required.is_some() && authorization.as_deref() != required {
-        (
-            "401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"test\"",
+    let (status, body) = match access {
+        Access::RedirectTo(base) => (
+            format!("301 Moved Permanently\r\nLocation: {base}{target}"),
             Vec::new(),
-        )
-    } else {
-        match path.strip_prefix("/repo.git/") {
-            Some(rest) if !rest.split('/').any(|part| part == "..") => {
-                match std::fs::read(root.join(rest)) {
-                    Ok(bytes) => ("200 OK", bytes),
-                    Err(_) => ("404 Not Found", Vec::new()),
-                }
-            }
-            _ => ("404 Not Found", Vec::new()),
-        }
+        ),
+        _ if !access.admits(&authorizations) => (
+            "401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"test\"".to_string(),
+            Vec::new(),
+        ),
+        _ => serve_file(root, target),
     };
     let head = format!(
         "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -333,4 +349,18 @@ fn serve_dumb_http(
     );
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(&body);
+}
+
+/// The status line and body for request `target` (`/repo.git/<file>`) from
+/// the files of `root`; `..` components are refused.
+fn serve_file(root: &std::path::Path, target: &str) -> (String, Vec<u8>) {
+    let path = target.split('?').next().unwrap_or_default();
+    let file = path
+        .strip_prefix("/repo.git/")
+        .filter(|rest| !rest.split('/').any(|part| part == ".."))
+        .and_then(|rest| std::fs::read(root.join(rest)).ok());
+    match file {
+        Some(bytes) => ("200 OK".to_string(), bytes),
+        None => ("404 Not Found".to_string(), Vec::new()),
+    }
 }

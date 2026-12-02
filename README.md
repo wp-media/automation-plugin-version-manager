@@ -58,7 +58,7 @@ version from its tag instead, e.g. `apvm build imagify tag:v2.3.0`.
 ## Requirements
 
 - [**Rust**](https://www.rust-lang.org/tools/install) ≥ 1.96.1 (2024 edition)
-- **Git** installed and in `PATH`
+- **Git** installed and in `PATH` (≥ 2.31 for private repositories: apvm passes the token through `GIT_CONFIG_COUNT`)
 - **GitHub authentication** for private repositories (optional for public). The tool auto-detects tokens from multiple sources (config file, environment variables, `gh` CLI)
 - Plugin-specific build tools (npm, composer, gulp, rsync, zip, etc.) as needed (try `apvm info [plugin-name]` to learn more about a specific plugin)
 - For site deployment: the OpenSSH client, and on each server key-based SSH, POSIX `sh`, WP-CLI and, when the plugin files belong to another user, password-less `sudo` ([details](.claude/skills/apvm-cli/references/sites.md#requirements))

@@ -64,7 +64,7 @@ impl Repository {
     ///
     /// Use this for private repositories when you have a GitHub token. The
     /// token reaches git only through the clone command's environment, as an
-    /// auth header limited to the URL's host (see `git::auth`).
+    /// auth header for the URL's host with redirects refused (see `git::auth`).
     ///
     /// # Arguments
     ///
@@ -99,7 +99,7 @@ impl Repository {
                 "Token authentication requires HTTPS URL (not SSH)".to_string(),
             ));
         }
-        let auth = TokenAuth::for_https_url(url, token)?;
+        let auth = TokenAuth::for_https_url(url, token).await?;
 
         tracing::info!("Cloning {} into {} (with token auth)", url, path.display());
         Self::run_clone(url, path, Some(&auth))
@@ -273,7 +273,7 @@ impl Repository {
                 "Token authentication requires HTTPS remote URL".to_string(),
             ));
         }
-        TokenAuth::for_https_url(&url, token)
+        TokenAuth::for_https_url(&url, token).await
     }
 
     /// Checkout a specific ref (branch, tag, or commit).
@@ -459,10 +459,11 @@ impl Repository {
     }
 
     /// Get the URL of `remote` as configured (`remote.<name>.url`), before
-    /// any `url.*.insteadOf` rewrite.
+    /// any `url.*.insteadOf` rewrite. With several `url` values, the first
+    /// one: the one `git fetch` uses.
     ///
     /// The token is scoped to this URL's host, so a rewrite to another host
-    /// never receives it.
+    /// does not receive it.
     ///
     /// # Errors
     ///
@@ -471,7 +472,7 @@ impl Repository {
         let key = format!("remote.{remote}.url");
         let output = crate::process::output(
             super::tokio_command()
-                .args(["config", "--get", &key])
+                .args(["config", "--get-all", &key])
                 .current_dir(&self.path),
         )
         .await
@@ -484,7 +485,8 @@ impl Repository {
             )));
         }
 
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        Ok(stdout.lines().next().unwrap_or_default().trim().to_string())
     }
 
     /// Get the full commit SHA of the current HEAD.
@@ -674,7 +676,7 @@ mod tests {
     // =========================================================================
 
     use crate::git::testutil::{
-        HttpGitServer, commit_change, file_url, files_containing, git, git_stdout,
+        Access, HttpGitServer, commit_change, file_url, files_containing, git, git_stdout,
         make_bare_remote_repo, make_remote_repo, set_pull_head,
     };
     use tempfile::TempDir;
@@ -1286,8 +1288,10 @@ mod tests {
     #[tokio::test]
     async fn token_clone_fetch_pull_and_pull_head_send_the_header_and_store_nothing() {
         let origin = make_remote_repo();
-        let server =
-            HttpGitServer::start(&origin.path().join(".git"), Some(expected_header(TOKEN)));
+        let server = HttpGitServer::start(
+            &origin.path().join(".git"),
+            Access::Private(expected_header(TOKEN)),
+        );
         let auth = server_auth(&server, TOKEN);
         let holder = TempDir::new().unwrap();
 
@@ -1316,7 +1320,7 @@ mod tests {
         assert_eq!(repo.get_remote_url("origin").await.unwrap(), server.url());
         // Every authenticated request carried exactly the header.
         let headers = server.authorizations();
-        let expected = Some(expected_header(TOKEN));
+        let expected = vec![expected_header(TOKEN)];
         let (clone, rest) = headers.split_at(cloned);
         let (control, authenticated) = rest.split_at(controlled - cloned);
         assert!(
@@ -1324,7 +1328,7 @@ mod tests {
             "{headers:?}"
         );
         assert!(
-            !control.is_empty() && control.iter().all(Option::is_none),
+            !control.is_empty() && control.iter().all(Vec::is_empty),
             "{headers:?}"
         );
         assert!(
@@ -1339,7 +1343,7 @@ mod tests {
         let origin = make_remote_repo();
         let server = HttpGitServer::start(
             &origin.path().join(".git"),
-            Some(expected_header("the-right-token")),
+            Access::Private(expected_header("the-right-token")),
         );
         let auth = server_auth(&server, TOKEN);
         let holder = TempDir::new().unwrap();
@@ -1366,8 +1370,10 @@ mod tests {
         // inherited): an `insteadOf` rewrite that must keep working, and a
         // `store` helper the token must never reach.
         let origin = make_remote_repo();
-        let server =
-            HttpGitServer::start(&origin.path().join(".git"), Some(expected_header(TOKEN)));
+        let server = HttpGitServer::start(
+            &origin.path().join(".git"),
+            Access::Private(expected_header(TOKEN)),
+        );
         let holder = TempDir::new().unwrap();
         let store = holder.path().join("credentials");
         let alias = "https://example.invalid/org/repo.git";
@@ -1401,7 +1407,7 @@ mod tests {
             server
                 .authorizations()
                 .iter()
-                .all(|h| h.as_deref() == Some(expected_header(TOKEN).as_str()))
+                .all(|h| *h == [expected_header(TOKEN)])
         );
         assert_eq!(git_stdout(&dest, &["remote", "get-url", "origin"]), alias);
         assert!(files_containing(holder.path(), TOKEN).is_empty());
@@ -1414,7 +1420,7 @@ mod tests {
         let origin = make_remote_repo();
         let server = HttpGitServer::start(
             &origin.path().join(".git"),
-            Some(expected_header("the-right-token")),
+            Access::Private(expected_header("the-right-token")),
         );
         let holder = TempDir::new().unwrap();
         let log = holder.path().join("helper.log");
@@ -1445,5 +1451,114 @@ mod tests {
         let out = crate::process::output(&mut clone(None, "b")).await.unwrap();
         assert!(!out.status.success());
         assert!(log.exists(), "fixture: the helper should run");
+    }
+
+    #[tokio::test]
+    async fn a_public_repository_never_sees_the_token_but_a_bad_one_would_break_it() {
+        // GitHub serves a public repository anonymously but refuses a bad
+        // `Authorization` header (checked live: 200 vs 401), so a stale token
+        // must only be sent for private repositories.
+        let origin = make_remote_repo();
+        let server = HttpGitServer::start(
+            &origin.path().join(".git"),
+            Access::Public(expected_header("the-right-token")),
+        );
+        let holder = TempDir::new().unwrap();
+
+        // Public build: no token is passed, the clone succeeds.
+        Repository::run_clone(&server.url(), &holder.path().join("public"), None)
+            .await
+            .unwrap();
+        assert!(server.authorizations().iter().all(Vec::is_empty));
+
+        // With the stale token the same clone fails, with the hint.
+        let auth = server_auth(&server, TOKEN);
+        let err = Repository::run_clone(&server.url(), &holder.path().join("private"), Some(&auth))
+            .await
+            .map_err(|e| auth.redact_error(e))
+            .err()
+            .expect("must fail");
+        assert!(
+            err.to_string().contains("the GitHub token was rejected"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_redirect_never_carries_the_header_to_another_host() {
+        let origin = make_remote_repo();
+        // Serves anyone: once redirected there, git keeps sending its extra
+        // headers with every later request (curl drops them only on the
+        // redirected request itself).
+        let target = HttpGitServer::start(
+            &origin.path().join(".git"),
+            Access::Public(expected_header(TOKEN)),
+        );
+        let base = target.scope();
+        let redirector = HttpGitServer::start(
+            &origin.path().join(".git"),
+            Access::RedirectTo(base.trim_end_matches('/').to_string()),
+        );
+        let holder = TempDir::new().unwrap();
+
+        let auth = server_auth(&redirector, TOKEN);
+        let err = Repository::run_clone(&redirector.url(), &holder.path().join("a"), Some(&auth))
+            .await
+            .err()
+            .expect("a redirect must fail");
+        assert!(err.to_string().contains("git clone failed"), "{err}");
+        assert!(target.authorizations().is_empty(), "redirect followed");
+
+        // Control: the header alone (no followRedirects=false) follows the
+        // redirect and reaches the other host.
+        let mut cmd = crate::git::tokio_command();
+        cmd.env("GIT_CONFIG_COUNT", "1")
+            .env(
+                "GIT_CONFIG_KEY_0",
+                format!("http.{}.extraheader", redirector.scope()),
+            )
+            .env(
+                "GIT_CONFIG_VALUE_0",
+                format!("Authorization: {}", expected_header(TOKEN)),
+            )
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .arg("clone")
+            .arg(redirector.url())
+            .arg(holder.path().join("b"));
+        crate::process::output(&mut cmd).await.unwrap();
+        assert!(
+            target
+                .authorizations()
+                .iter()
+                .any(|h| *h == [expected_header(TOKEN)]),
+            "fixture: git follows the redirect with the header: {:?}",
+            target.authorizations()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_token_goes_to_the_first_of_several_origin_urls() {
+        // `git fetch` uses the first `remote.origin.url`; `config --get` would
+        // return the last one.
+        let origin = make_remote_repo();
+        let (_holder, repo) = clone_of(&origin).await;
+        set_origin(&repo, "https://github.com/org/repo.git");
+        git(
+            repo.path(),
+            &[
+                "config",
+                "--add",
+                "remote.origin.url",
+                "https://other.invalid/o/r.git",
+            ],
+            "2025-01-01T00:00:00",
+        );
+
+        assert_eq!(
+            repo.get_remote_url("origin").await.unwrap(),
+            "https://github.com/org/repo.git"
+        );
+        let auth = repo.origin_auth(TOKEN).await.unwrap();
+        assert_eq!(header_key(&auth), "http.https://github.com/.extraheader");
     }
 }
