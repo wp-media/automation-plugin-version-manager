@@ -261,8 +261,8 @@ impl LocalRepo {
             return Err(read_failed("git ls-remote --get-url", &out));
         }
         let text = String::from_utf8_lossy(&out.stdout);
-        let line = text.strip_suffix('\n').unwrap_or(&text);
-        Ok(line.strip_suffix('\r').unwrap_or(line).to_owned())
+        // Only git's line feed: a `\r` in the URL stays and is refused.
+        Ok(text.strip_suffix('\n').unwrap_or(&text).to_owned())
     }
 
     /// Every local branch and its tip, from `for-each-ref` (full ref names:
@@ -397,7 +397,15 @@ fn parse_scheme_url(scheme: &str, rest: &str) -> Option<RepoId> {
     };
     let (authority, path) = rest.split_once('/')?;
     let host_port = match authority.split_once('@') {
-        Some((userinfo, host_port)) if scheme != "git" && is_userinfo(userinfo) => host_port,
+        // ssh has no password field, and git splits host and port at the
+        // first `:` of `user:x@host`: refuse `:` there.
+        Some((userinfo, host_port))
+            if scheme != "git"
+                && is_userinfo(userinfo)
+                && !(scheme == "ssh" && userinfo.contains(':')) =>
+        {
+            host_port
+        }
         Some(_) => return None,
         None => authority,
     };
@@ -599,7 +607,7 @@ fn pull_request_number(merge: &str) -> Option<u64> {
 /// # Arguments
 /// * `url` - The URL as git printed it.
 pub(crate) fn display_url(url: &str) -> String {
-    if let Some((scheme, rest)) = url.split_once("://") {
+    if let Some((scheme, rest)) = url.split_once("://").filter(|(s, _)| is_scheme(s)) {
         let rest = without_userinfo(rest, is_userinfo);
         return format!("{scheme}://{}", before_query(&rest));
     }
@@ -609,6 +617,16 @@ pub(crate) fn display_url(url: &str) -> String {
         }
         _ => before_query(url).to_owned(),
     }
+}
+
+/// Whether `scheme` is a URL scheme, `[a-z][a-z0-9+.-]*` (so
+/// `user:pw@host:x://y` is not read as one and keeps its userinfo hidden).
+fn is_scheme(scheme: &str) -> bool {
+    let mut bytes = scheme.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_lowercase())
+        && bytes.all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'+' | b'.' | b'-')
+        })
 }
 
 /// `text` without everything up to its last `@`; that part is replaced by
@@ -773,6 +791,11 @@ mod tests {
             // git refuses an uppercase scheme.
             "HTTPS://github.com/wp-media/wp-rocket",
             "Ssh://git@github.com/wp-media/wp-rocket",
+            // ssh has no password; git splits host:port at the first `:`.
+            "ssh://u:@github.com:22/wp-media/wp-rocket",
+            "ssh://u:x@github.com/wp-media/wp-rocket",
+            // A carriage return git might print is never trimmed away.
+            "https://github.com/wp-media/wp-rocket\r",
             "u:p@github.com:wp-media/wp-rocket",
             ":wp-media/wp-rocket",
         ] {
@@ -944,6 +967,7 @@ mod tests {
                 "https://***@github.com/a/b",
             ),
             ("git@github.com:jay/r?x#y", "github.com:jay/r"),
+            ("alice:pw@example.com:x://y", "***@example.com:x://y"),
             ("https://token@host:8443/a/b", "https://host:8443/a/b"),
             (
                 "https://github.com/a/b?access_token=s#frag",
@@ -957,7 +981,7 @@ mod tests {
         ];
         for (url, shown) in cases {
             assert_eq!(display_url(url), shown, "{url}");
-            for secret in ["ghp_secret", "s3cr", "tok@", ":p", "evil", "%3a"] {
+            for secret in ["ghp_secret", "s3cr", "tok@", ":p", "evil", "%3a", "pw"] {
                 assert!(!display_url(url).contains(secret), "{url}");
             }
         }
@@ -1336,6 +1360,20 @@ mod tests {
                 url: "https://***@github.com/wp-media/wp-rocket".into()
             }
         );
+    }
+
+    #[tokio::test]
+    async fn a_carriage_return_in_origin_is_not_trimmed() {
+        let dir = repo(Some(ROCKET));
+        git(
+            dir.path(),
+            &["config", "remote.origin.url", &format!("{ROCKET}\r")],
+            DATE,
+        );
+        assert!(matches!(
+            untrusted(&dir, "HEAD").await.reason,
+            UntrustedReason::ForeignOrigin { .. }
+        ));
     }
 
     #[tokio::test]
