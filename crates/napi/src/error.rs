@@ -289,11 +289,13 @@ pub(crate) fn pascal_case(snake: &str) -> String {
 ///   its ref resolves to now; retried with an approval of its current
 ///   commit); their `err.code` is their own name where [`core_error_code`]
 ///   applies
-/// - `Config` → `InvalidArg`
-/// - `GitHub` → `GenericFailure`
-/// - `Git`, `RefNotFound`, `Build` → `GenericFailure`
+/// - `Config`, `ReleaseNotFound`, `NoMatchingReleaseAssets`,
+///   `ReleasesNotAvailable` → `InvalidArg`
+/// - `GitHub`, `Git`, `RefNotFound`, `Build`, `Project` → `GenericFailure`
 /// - `PlatformUnsupported` → `GenericFailure`
-/// - `Io`, `Json` → `GenericFailure`
+/// - `Io`, `Json`, `Cache`, `Update`, `Uninstall`, `Skill` → `GenericFailure`
+/// - `Storage` → `InvalidArg` for `InvalidInput`/`SourceFileMissing`,
+///   `GenericFailure` otherwise
 /// - `Sites` → `InvalidArg` for the library's `invalid_input` (bad input),
 ///   except invalid builder plugin hints (Rust declarations no JS argument
 ///   fixes); `GenericFailure` otherwise

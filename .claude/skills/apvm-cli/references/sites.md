@@ -57,6 +57,12 @@ the site sets `--allow-root`:
 | another user `U`, group `G` | `sudo -n -u U -g G`, else `sudo -n -u U` with new files checked after; a root login uses `runuser -u U -g G` instead whenever runuser is installed and `G` has a name (sudo is then the fallback) |
 | root | refused (`owner_is_root`) unless `--allow-root` |
 
+A group `G` that is gid 0 is never passed as `-g` without `--allow-root`:
+the identity keeps its own primary group (`sudo -n -u U`, or the login
+user alone), new files checked after. A root login then skips `runuser`
+(it needs `-g`) for that sudo, and without sudo is refused
+(`owner_is_root`).
+
 `--run-as login` (the SSH user, no sudo) or `--run-as <USER>`, and `--owner
 <USER>[:<GROUP>]`, override it. Unless a site's identity is root
 (`--allow-root`), apvm's only root command is an optional read-only `stat`

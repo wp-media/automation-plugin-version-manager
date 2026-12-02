@@ -709,6 +709,7 @@ All errors from the Rust core are converted to JavaScript `Error` objects via N-
 | Rust Error                        | N-API Status      | When                              |
 |-----------------------------------|-------------------|-----------------------------------|
 | `ProjectNotFound`                 | `InvalidArg`      | Unknown project name              |
+| `RepositoryNotFound`             | `InvalidArg`      | Repository path not found         |
 | `PrivateRepoNoToken`             | `InvalidArg`      | Private repo without token        |
 | `ForkNotApproved`, `ForkApprovalStale` | `InvalidArg` | Fork PR without an approval of its current commit; `err.code` is the variant's name, with the [retry properties](#build-methods) |
 | `LocalRepo`                      | `InvalidArg`      | Unusable `repoPath` (not a directory, not a git work tree, bare, not the project's code, …) |
@@ -718,7 +719,12 @@ All errors from the Rust core are converted to JavaScript `Error` objects via N-
 | `NoMatchingReleaseAssets`        | `InvalidArg`      | No matching variant assets        |
 | `ReleasesNotAvailable`           | `InvalidArg`      | Plugin doesn't support releases   |
 | `Config`                          | `InvalidArg`      | Invalid configuration             |
-| `GitHub`, `Git`, `Build`, `Io`   | `GenericFailure`  | API, git, build, or I/O errors    |
+| `Storage`                        | `InvalidArg` for invalid input or a missing source file; `GenericFailure` otherwise | Artifact store errors |
+| `Sites`                          | `InvalidArg` for `invalid_input` (but invalid builder plugin hints); `GenericFailure` otherwise | Site errors; `err.code` is the library's code in PascalCase (`SshUnreachable`, …), `InvalidArg` for bad input |
+| `Deploy`                         | `InvalidArg` for the variant rules (`NotInstallable`, `VariantsRequired`, `UnknownVariant`, `DuplicateVariant`); `GenericFailure` otherwise | Build → install refusals; `err.code` is `InvalidArg`, or the library's code in PascalCase (`VariantConflict`, `PackageInvalid`, `ConfirmationRequired`) |
+| `GitHub`, `Git`, `RefNotFound`, `Build`, `Project`, `Io`, `Json` | `GenericFailure` | API, git (an unknown ref included), build, project, I/O or JSON errors |
+| `PlatformUnsupported`            | `GenericFailure`  | Host platform not supported       |
+| `Cache`, `Update`, `Uninstall`, `Skill` | `GenericFailure` | Cache maintenance; the last three are CLI-only, mapped for completeness |
 
 Errors are thrown as Promise rejections — they never crash the Node.js process. For the build methods, napi's own argument conversion is the exception: an argument of the wrong type, or an unknown enum value, throws synchronously. The cache maintenance methods read their arguments themselves and always reject, with their own codes (see [Cache Maintenance](#cache-maintenance)). `SiteInventory` is synchronous: it reads its arguments itself and throws, with its own codes (see [Site Inventory](#site-inventory)). `SiteManager`'s methods read their arguments themselves and always reject, also when reading an argument throws (a getter, a `Proxy` trap: `InvalidArg`, `an argument threw while it was read: …`); `classifyWp` throws the same (see [Site Manager](#site-manager)).
 
