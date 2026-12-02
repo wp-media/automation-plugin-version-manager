@@ -1720,6 +1720,10 @@ mod tests {
             RefSource::Commit("\u{1b}abcdef".into()).description(),
             "commit \\u{1b}abcdef"
         );
+        assert_eq!(
+            RefSource::Branch("dev\u{1b}[31m".into()).description(),
+            "branch 'dev\\u{1b}[31m'"
+        );
         let pr = ResolvedRef {
             input: "pr:1".into(),
             source: RefSource::PullRequest(1),
@@ -1729,6 +1733,11 @@ mod tests {
         };
         assert_eq!(pr.detailed_description(), format!("PR #1 (branch: {cut})"));
         assert_eq!(pr.git_ref, flood);
+        let pr = ResolvedRef {
+            git_ref: "fix\u{1b}[31m".into(),
+            ..pr
+        };
+        assert_eq!(pr.detailed_description(), "PR #1 (branch: fix\\u{1b}[31m)");
     }
 
     #[test]
