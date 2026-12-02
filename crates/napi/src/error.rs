@@ -436,9 +436,11 @@ pub(crate) const LOCAL_APPROVAL_STALE: &str = "LocalApprovalStale";
 /// - `foreignOrigin`: `origin` is not the project's repository (or not a
 ///   URL form apvm accepts)
 /// - `pullRequestCheckout`: a local branch at the built commit tracks a
-///   GitHub PR ref (`gh pr checkout`), which may come from a fork
+///   GitHub PR ref (a fork PR's `gh pr checkout` before gh 2.106, or by
+///   hand), which may come from a fork
 /// - `foreignTracking`: a local branch at the built commit tracks a
 ///   remote other than `origin` that is not the project's repository
+///   (e.g. a fork PR's `gh pr checkout` with gh ≥ 2.106)
 ///
 /// # Arguments
 ///

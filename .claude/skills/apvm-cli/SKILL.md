@@ -149,7 +149,8 @@ skip-worktree files are built as committed (warning); only committed
 **Trust:** a clone with no `origin`, an `origin` other than
 `github.com/<owner>/<repo>` (after `insteadOf`), or a local branch at the built
 commit tracking a PR ref or a non-registry remote (`gh pr checkout` of a fork PR
-gives either, by gh version) asks
+sets up either, by gh version: 2.106+ the fork's remote, older a
+`refs/pull/N/head` merge) asks
 `⚠  <root> is not a clone of <owner/repo> (origin: <url>).` … `Build it? [y/N]`
 (per reason: `has no 'origin' remote`, `has branch 'x' checked out from PR #N,
 which may come from a fork`, `has branch 'x' tracking remote 'r' (<url>), which
