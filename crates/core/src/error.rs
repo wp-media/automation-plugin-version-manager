@@ -141,6 +141,32 @@ pub enum Error {
         current: Option<String>,
     },
 
+    /// A local repository (`--repo`) whose code may not come from the
+    /// project's registry repository
+    /// ([`LocalRepo::trust`](crate::git::LocalRepo::trust)), built without an
+    /// approval of `commit` ([`crate::ensure_local_approved`]): nothing was
+    /// cloned or run. Retry with
+    /// [`ForkApproval::Commit`](crate::ForkApproval::Commit) of `commit` (or
+    /// `Any`). Repository text (path, origin URL, branch) is shown escaped;
+    /// the origin carries no credentials.
+    #[error(
+        "Local repository '{}' {reason}, and was not approved: building it would run that \
+         code's own scripts (npm, composer) on this machine with your permissions. Commit: {}",
+        apvm_sites::printable(&path.to_string_lossy()),
+        apvm_sites::printable(commit)
+    )]
+    LocalRepoNotTrusted {
+        /// The repository's work-tree root.
+        path: PathBuf,
+        /// `origin`'s fetch URL (after `insteadOf`, without credentials);
+        /// `None` when there is no `origin`.
+        origin: Option<String>,
+        /// Why it is untrusted (displayed escaped).
+        reason: crate::git::UntrustedReason,
+        /// The full commit SHA an approval must name.
+        commit: String,
+    },
+
     /// Build error.
     #[error("Build error: {0}")]
     Build(String),
