@@ -1,10 +1,12 @@
 //! The uncommitted overlay of a `--repo --uncommitted` build: the user's
 //! staged, unstaged and untracked (not ignored) changes, captured from their
-//! repository and replayed on a clean temporary clone of its `HEAD`.
+//! repository against the commit being built (`HEAD`'s, checked by the
+//! caller) and replayed on a clean temporary clone of that commit.
 //!
 //! The source repository is only read, with plumbing that never refreshes or
 //! writes the index (`GIT_OPTIONAL_LOCKS=0`):
-//! - tracked changes ([`tracked`]): `git diff-index -p --binary … HEAD`,
+//! - tracked changes ([`tracked`]): `git diff-index -p --binary … <base>`
+//!   (the full SHA, never the name `HEAD`, which may move meanwhile),
 //!   compared with the working tree and streamed to a temporary file.
 //!   Porcelain `git diff`/`git status` would rewrite `.git/index` and honor
 //!   display config (`diff.noprefix`, `color.ui`, `diff.external`) that
@@ -67,7 +69,7 @@ pub const LARGE_UNTRACKED_FILES: usize = 5_000;
 pub const LARGE_UNTRACKED_BYTES: u64 = 200_000_000;
 
 /// Uncommitted changes captured by [`LocalRepo::snapshot`], ready to be
-/// replayed on a clone of the same `HEAD` with [`Overlay::apply`].
+/// replayed on a clone of the same base commit with [`Overlay::apply`].
 ///
 /// The tracked changes are held as a patch in a private temporary file
 /// (removed when the overlay is dropped); untracked files are listed and
@@ -76,7 +78,8 @@ pub const LARGE_UNTRACKED_BYTES: u64 = 200_000_000;
 pub struct Overlay {
     /// The source work-tree root the untracked paths are relative to.
     root: PathBuf,
-    /// Staged + unstaged changes against `HEAD`, as a binary git patch.
+    /// Staged + unstaged changes against the base commit, as a binary git
+    /// patch.
     patch: tracked::PatchFile,
     /// Distinct tracked paths the patch changes.
     modified: usize,
@@ -125,11 +128,17 @@ pub struct OverlayStats {
 }
 
 impl LocalRepo {
-    /// Captures the work tree's uncommitted changes against `HEAD`: staged
-    /// and unstaged edits, deletions, mode changes and binaries (as a
+    /// Captures the work tree's uncommitted changes against the commit
+    /// `base` (the full SHA the build checks out; the caller checks it is
+    /// `HEAD`'s, right before): staged and unstaged edits, deletions, mode changes and binaries (as a
     /// patch), and untracked, non-ignored files. The index is never
     /// written; the only possible write is by a clean filter the user
     /// configured (e.g. git-lfs under `.git/lfs`, see the module docs).
+    ///
+    /// # Arguments
+    /// * `base` - The full commit SHA (40 or 64 hex digits) the overlay
+    ///   applies to. Diffing against it, not against the name `HEAD`, keeps
+    ///   the patch consistent with the clone if `HEAD` moves meanwhile.
     ///
     /// # Returns
     /// The overlay; empty for a clean tree. Left-out paths (submodules,
@@ -139,12 +148,19 @@ impl LocalRepo {
     /// * [`Error::LocalRepo`] - an uncommitted symlink doesn't resolve
     ///   (links followed) to an existing path inside the work tree and
     ///   outside `.git`, or one appeared while reading.
-    /// * [`Error::Git`] - a git command fails (e.g. `HEAD` is unborn) or
-    ///   lists a path that could escape the root.
+    /// * [`Error::Git`] - `base` is not a full SHA, a git command fails
+    ///   (e.g. `base` is not in the repository) or lists a path that could
+    ///   escape the root.
     /// * [`Error::Io`] - the patch file or a path's type cannot be written
     ///   or read.
-    pub async fn snapshot(&self) -> Result<Overlay> {
-        let tracked = tracked::capture(&self.root).await?;
+    pub async fn snapshot(&self, base: &str) -> Result<Overlay> {
+        if !crate::commands::trust::is_full_sha(base) {
+            return Err(Error::Git(format!(
+                "an uncommitted snapshot needs a full commit SHA as its base, not '{}'",
+                apvm_sites::printable(base)
+            )));
+        }
+        let tracked = tracked::capture(&self.root, base).await?;
         let (untracked, untracked_warnings) = untracked_files(&self.root).await?;
         let mut warnings = tracked.warnings;
         warnings.extend(untracked_warnings);
@@ -230,7 +246,7 @@ impl Overlay {
     }
 
     /// Replays the overlay on `clone_root`, a clean clone checked out at the
-    /// source's `HEAD`: applies the patch with `git apply`, copies the
+    /// snapshot's base commit: applies the patch with `git apply`, copies the
     /// untracked files (with their permissions), creating directories as
     /// needed, then checks that every symlink in the clone, committed ones
     /// included, resolves safely (walking the clone, so
@@ -247,7 +263,7 @@ impl Overlay {
     ///
     /// # Errors
     /// * [`Error::Git`] - the patch does not apply (the clone is not at the
-    ///   source's `HEAD`).
+    ///   base commit).
     /// * [`Error::LocalRepo`] - a symlink in the clone, committed or not,
     ///   doesn't resolve safely (see
     ///   [`LocalRepo::snapshot`]), or an untracked file is no longer a
