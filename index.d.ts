@@ -307,11 +307,18 @@ export declare class Apvm {
    * A fork PR builds only when approved (its scripts run on this
    * machine): `approvedForkCommit` (that commit) or `trustFork: true`.
    *
+   * With `repoPath`, `gitRef` is built from that local repository
+   * (never cached; `includeUncommitted` adds its uncommitted changes);
+   * an untrusted one needs the same approval.
+   *
    * # Throws
    *
    * (Rejects)
    * - `InvalidArg` if the project is not found, a private repo has no
-   *   token, or both `approvedForkCommit` and `trustFork: true` are set
+   *   token, both `approvedForkCommit` and `trustFork: true` are set,
+   *   `repoPath` is relative or unusable (not a directory, not in a git
+   *   work tree, a bare repository, not the project's code, …), or
+   *   `includeUncommitted: true` comes without `repoPath`
    * - `ForkNotApproved` for an unapproved fork PR (nothing cloned or
    *   run), with `err.prNumber`, `err.headRepo`, `err.headLabel` and
    *   `err.commit` (each `null` when unknown): retry with
@@ -319,6 +326,15 @@ export declare class Apvm {
    * - `ForkApprovalStale` when `approvedForkCommit` is not the PR's
    *   current head (a newer push), with `err.prNumber`, `err.approved`
    *   and `err.current` (`null` when unknown)
+   * - `LocalRepoNotTrusted` for an unapproved untrusted `repoPath`
+   *   (nothing cloned or run), with `err.repoPath` (its root),
+   *   `err.origin` (`null` without one), `err.reason` (`'noOrigin'`,
+   *   `'foreignOrigin'`, `'pullRequestCheckout'` or `'foreignTracking'`)
+   *   and `err.commit`: retry with `approvedForkCommit: err.commit`
+   * - `LocalApprovalStale` when `approvedForkCommit` is not the commit
+   *   `gitRef` resolves to now in `repoPath` (e.g. `HEAD` moved; trusted
+   *   repository or not; nothing cloned or run), with `err.repoPath`,
+   *   `err.approved` (as given) and `err.current`
    * - `GenericFailure` for git, build, or I/O errors
    *
    * # TypeScript
@@ -1313,23 +1329,50 @@ export interface BuildOptions {
    */
   noCache?: boolean
   /**
-   * Approve building this exact commit of a fork PR: the full SHA (40
-   * or 64 hex digits) a `ForkNotApproved` rejection gives as
+   * Approve building this exact commit of a fork PR, or of an untrusted
+   * local repository (`repoPath`): the full SHA (40 or 64 hex digits) a
+   * `ForkNotApproved` or `LocalRepoNotTrusted` rejection gives as
    * `err.commit`. Passed through unchecked: anything else (a prefix, an
-   * older push) never matches, so a fork PR then rejects with
-   * `ForkApprovalStale`. Ignored for code from the project's own
+   * older push, a moved `HEAD`) never matches, so a fork PR then rejects
+   * with `ForkApprovalStale` and a local repository, trusted or not,
+   * with `LocalApprovalStale`. Ignored for a PR from the project's own
    * repository. Not with `trustFork: true` (`InvalidArg`). `null` is
    * absent (as `err.commit` of an unknown commit).
    */
   approvedForkCommit?: string | null
   /**
-   * Approve building a fork PR whatever its commit (scripts and CI that
-   * opted in; defaults to `false`). Its build scripts run on this
-   * machine with the user's permissions, without the credential
-   * variables (GitHub, npm and Composer tokens, the SSH agent). Not with
+   * Approve building a fork PR, or an untrusted local repository
+   * (`repoPath`), whatever its commit (scripts and CI that opted in;
+   * defaults to `false`). Its build scripts run on this machine with
+   * the user's permissions, without the credential variables (GitHub,
+   * npm and Composer tokens, the SSH agent). Not with
    * `approvedForkCommit` (`InvalidArg`). `null` is absent.
    */
   trustFork?: boolean | null
+  /**
+   * Build from this local git repository instead of the project's
+   * GitHub repository: an absolute path (`InvalidArg` otherwise) to a
+   * directory inside it (its work-tree root is used). `gitRef` is
+   * resolved there (`branch:`/`tag:`/`commit:` prefixes, or a bare
+   * name, `HEAD`, `HEAD~2`, `origin/x`, a SHA; no `pr:`/`release:`).
+   * Never cached (`noCache` is irrelevant). A repository whose `origin`
+   * is not the project's repository, or whose branch at the built
+   * commit tracks a PR or a foreign remote, rejects with
+   * `LocalRepoNotTrusted` (`err.repoPath`, `err.origin`, `err.reason`:
+   * `'noOrigin' | 'foreignOrigin' | 'pullRequestCheckout' |
+   * 'foreignTracking'`, `err.commit`) unless `approvedForkCommit` or
+   * `trustFork` approves it. An unusable path (not a directory, not in
+   * a git work tree, a bare repository, …) rejects with `InvalidArg`.
+   * `null` is absent.
+   */
+  repoPath?: string | null
+  /**
+   * With `repoPath`, add the repository's staged, unstaged and untracked
+   * (not ignored) changes on top of `HEAD` (defaults to `false`);
+   * `gitRef` must then resolve to `HEAD`'s commit. `true` without
+   * `repoPath` rejects with `InvalidArg`. `null` is absent.
+   */
+  includeUncommitted?: boolean | null
 }
 
 /**
@@ -1564,6 +1607,12 @@ export interface JsBuildOutput {
    * already matched source, or the plugin does not support overrides.
    */
   versionOverride?: JsVersionOverride
+  /**
+   * Set for a build from a local repository (`repoPath`): its root and
+   * whether uncommitted changes were included. Absent (`undefined`) for
+   * builds from the project's repository (and for `warmCache()`).
+   */
+  local?: JsLocalOrigin
 }
 
 /**
@@ -2195,6 +2244,28 @@ export interface JsListReport {
   warnings: Array<string>
   /** The run log, when one was written. */
   log: string | null
+}
+
+/**
+ * What a local repository build (`BuildOptions.repoPath`) was built from.
+ *
+ * # TypeScript
+ *
+ * ```typescript
+ * if (output.local) {
+ *   console.log(`Built from ${output.local.repoPath}`, output.local.uncommitted ? '(+ uncommitted)' : '');
+ * }
+ * ```
+ */
+export interface JsLocalOrigin {
+  /**
+   * The repository's absolute work-tree root (as git reports it: the
+   * root of the repository containing `repoPath`, `/` separators on
+   * Windows).
+   */
+  repoPath: string
+  /** Whether uncommitted changes were included (`includeUncommitted`). */
+  uncommitted: boolean
 }
 
 /** The SSH login user and the server's tools. */
