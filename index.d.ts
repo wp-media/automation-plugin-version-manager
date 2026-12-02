@@ -1505,12 +1505,16 @@ export interface JsBuildOutput {
   commit: string
   /** Short commit SHA (7 characters). */
   commitShort: string
-  /** Branch name that was checked out. */
+  /**
+   * Branch name that was checked out (`owner:branch` for a fork PR, as
+   * `resolvedRef.gitRef`).
+   */
   branch: string
   /**
    * Human-readable description of what was built.
    *
-   * Example: `"PR #123 @ a1b2c3d"`, `"branch 'develop' @ e4f5g6h"`
+   * Example: `"PR #123 (branch: feature/x) @ a1b2c3d"`, `"PR #1177 (fork:
+   * owner:develop) @ a219de9"`, `"branch 'develop' @ e4f5g6h"`
    */
   description: string
   /**
@@ -2763,7 +2767,11 @@ export interface JsResolvedRef {
   input: string
   /** The detected source type and value. */
   source: JsRefSource
-  /** The git ref that was checked out (branch name, tag, or commit SHA). */
+  /**
+   * The git ref that was checked out (branch name, tag, or commit SHA).
+   * For a PR from a fork it is the head's `owner:branch` label instead
+   * (e.g. `"jay23606:fix-x"`), which is not a branch of the base repo.
+   */
   gitRef: string
   /** Full commit SHA, if resolved. */
   commitSha?: string
