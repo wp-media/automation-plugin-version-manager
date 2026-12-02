@@ -37,8 +37,7 @@ Companion to [site-deployment.md](site-deployment.md) (the spec). Written 2026-1
 3. Fresh recheck → merge `--no-ff` into the base → push → CI.
 
 ### b. Small follow-ups (fold into P11 or a `fix/` branch)
-- P10.2 nit: no test guards the `MAX_PASSES` value (5).
-- Docs: the same-second run-log suffix `<UTC>-<op>-2.log` is undocumented in [references/sites.md](../../.claude/skills/apvm-cli/references/sites.md) and the [CLI README](../../crates/cli/README.md).
+- Done (`fix/sd-followups`): `MAX_PASSES` margin test, same-second run-log suffix docs, and the failed-upload `tee` test made coreutils-independent (uutils `tee` omits the `tee:` prefix).
 - Only if it reappears on the VM or CI: a `cli_remote` test exceeded its 10 s fake-ssh `-G` bound under heavy load (seen only on an overloaded Mac; test name not recorded). Fix by design (markers), not by load runs.
 
 ### c. P11 — docs and release 3.4.0

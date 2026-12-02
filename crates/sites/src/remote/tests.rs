@@ -770,8 +770,11 @@ fn a_failed_upload_reports_the_tee_status_after_the_nonce() {
     let output = run(&["sh", "-c", &upload.remote_command()], b"data", &[]);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert_eq!(output.stdout, format!("\n{}\n", upload.nonce()).as_bytes());
+    // tee names the file it could not open; only tee is given that path,
+    // so this ties the failure to the write. Not the program name: GNU says
+    // `tee: <path>: …`, uutils (Ubuntu 26.04) just `<path>: …`.
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("tee"), "{stderr}");
+    assert!(stderr.contains(missing.path()), "{stderr}");
     assert!(!Path::new(missing.path()).exists());
 }
 
