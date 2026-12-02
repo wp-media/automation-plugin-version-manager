@@ -107,6 +107,15 @@ fn only_pr_n_reads_as_a_pr_a_bare_number_as_pr_or_branch_and_else_as_typed() {
         let request = build_request(&source("imagify", typed, None));
         assert_eq!(shown_ref(&request.git_ref), request.git_ref, "{typed}");
     }
+    // Typed parts of any length are cut (and escaped).
+    let max = apvm_core::git::MAX_SHOWN_REF_CHARS;
+    let digits = "9".repeat(5_000);
+    let cut = format!("{}…", "9".repeat(max));
+    assert_eq!(shown_ref(&format!("pr:{digits}")), format!("PR #{cut}"));
+    assert_eq!(shown_ref(&digits), format!("PR #{cut} or branch {cut}"));
+    let flood = "b".repeat(5_000);
+    assert_eq!(shown_ref(&flood), format!("{}…", "b".repeat(max)));
+    assert_eq!(shown_ref("dev\u{1b}x"), "dev\\u{1b}x");
 }
 
 #[test]

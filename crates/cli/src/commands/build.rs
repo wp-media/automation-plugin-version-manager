@@ -348,15 +348,17 @@ impl BuildArgs {
         if self.warm_cache && self.output_was_explicit() {
             eprintln!(
                 "Note: output directory '{}' is ignored with --warm-cache (nothing is delivered)",
-                self.output.display()
+                printable(&self.output.to_string_lossy())
             );
         }
 
-        // 4. Show what we're doing.
+        // 4. Show what we're doing. Typed values are shown cut and escaped
+        //    (the reference is not resolved yet, the variants not checked).
+        let shown_ref = apvm_core::git::shown_ref(&job.git_ref);
         if self.warm_cache {
-            println!("Warming cache for {} from {}", self.plugin, job.git_ref);
+            println!("Warming cache for {} from {shown_ref}", self.plugin);
         } else {
-            println!("Building {} from {}", self.plugin, job.git_ref);
+            println!("Building {} from {shown_ref}", self.plugin);
         }
         // Only echo parameters that will actually be honored — one that was
         // just flagged as ignored above must not then appear here as if it
@@ -371,11 +373,16 @@ impl BuildArgs {
             println!("  Version: {}", apvm_sites::printable_clipped(v));
         }
         if !job.variants.is_empty() && !variants_ignored {
-            println!("  Variants: {}", job.variants.join(", "));
+            let shown: Vec<String> = job
+                .variants
+                .iter()
+                .map(|variant| apvm_sites::printable_clipped(variant))
+                .collect();
+            println!("  Variants: {}", shown.join(", "));
         }
         // Warming has no output directory to report.
         if !self.warm_cache {
-            println!("  Output: {}", job.output_dir.display());
+            println!("  Output: {}", printable(&job.output_dir.to_string_lossy()));
         }
         // The resolved reference (branch/tag/commit/PR/release) is printed once
         // it is known — inside the build, via the ReferenceResolved event — so

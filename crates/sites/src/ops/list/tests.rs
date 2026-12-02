@@ -482,6 +482,16 @@ fn an_unknown_project_is_refused_naming_the_known_ones() {
         .with_project(&PluginHints::default(), "x")
         .unwrap_err();
     assert!(error.to_string().ends_with("(known: none)"), "{error}");
+    // A typed name of any length is shown cut and escaped.
+    let typed = format!("a\u{1b}{}", "x".repeat(5_000));
+    let error = ListFilter::new()
+        .with_project(&hints(), &typed)
+        .unwrap_err();
+    let shown = format!(
+        "project 'a\\u{{1b}}{}…' (known:",
+        "x".repeat(crate::MAX_PRINTED_CHARS - 2)
+    );
+    assert!(error.to_string().contains(&shown), "{error}");
 }
 
 #[tokio::test]

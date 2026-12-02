@@ -133,7 +133,10 @@ pub use inventory::{
 };
 pub use manager::{ListReport, ProbeReport, SessionOptions, SiteManager, SiteResult, SitesReport};
 pub use package::{PackageDefect, PackageWarning, PluginHeaders, PluginPackage, VariantDetection};
-pub use problem::{MAX_PRINTED_CHARS, Problem, clipped, printable, printable_clipped};
+pub use problem::{
+    MAX_PRINTED_CHARS, Problem, clipped, clipped_to, printable, printable_clipped,
+    printable_clipped_to,
+};
 pub use progress::{
     ClosureReporter, Fanout, LogFileReporter, NullReporter, SiteEvent, SiteOutcome, SiteReporter,
 };

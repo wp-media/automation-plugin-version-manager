@@ -1372,7 +1372,10 @@ impl<'a> BuildCommand<'a> {
             None => {
                 reporter.report(&BuildEvent::PhaseStarted {
                     phase: BuildPhase::Preflight,
-                    message: format!("Resolving '{git_ref}' against remote"),
+                    message: format!(
+                        "Resolving '{}' against remote",
+                        crate::git::shown_ref(git_ref)
+                    ),
                 });
                 let remote = RemoteGit::new(
                     &project_info.repo_url,
@@ -1699,9 +1702,12 @@ impl<'a> BuildCommand<'a> {
             Some((prefix, value)) if !value.is_empty() => {
                 match prefix.to_lowercase().as_str() {
                     "pr" => {
-                        let num = value
-                            .parse::<u64>()
-                            .map_err(|_| Error::Git(format!("Invalid PR number: '{value}'")))?;
+                        let num = value.parse::<u64>().map_err(|_| {
+                            Error::Git(format!(
+                                "Invalid PR number: '{}'",
+                                crate::git::shown_ref(value)
+                            ))
+                        })?;
                         (num, true)
                     }
                     "release" => {
@@ -1821,7 +1827,10 @@ impl<'a> BuildCommand<'a> {
     ) -> Result<Option<ResolvedRef>> {
         reporter.report(&BuildEvent::PhaseStarted {
             phase: BuildPhase::Preflight,
-            message: format!("Checking for release matching '{input}'"),
+            message: format!(
+                "Checking for release matching '{}'",
+                crate::git::shown_ref(input)
+            ),
         });
 
         // 1. Try exact match (e.g., input="v5.6.8" → tag "v5.6.8")
@@ -1933,8 +1942,9 @@ impl<'a> BuildCommand<'a> {
                     phase: BuildPhase::Preflight,
                 });
                 return Err(Error::Git(format!(
-                    "Unknown release keyword '{keyword}'. \
-                     Valid keywords: latest-stable, previous-stable, latest, previous-latest"
+                    "Unknown release keyword '{}'. \
+                     Valid keywords: latest-stable, previous-stable, latest, previous-latest",
+                    crate::git::shown_ref(keyword)
                 )));
             }
         };
@@ -2026,7 +2036,10 @@ impl<'a> BuildCommand<'a> {
         // Fetch the release from GitHub
         reporter.report(&BuildEvent::PhaseStarted {
             phase: BuildPhase::Preflight,
-            message: format!("Fetching release '{tag}' from {owner}/{repo}"),
+            message: format!(
+                "Fetching release '{}' from {owner}/{repo}",
+                crate::git::shown_ref(tag)
+            ),
         });
 
         let release = self

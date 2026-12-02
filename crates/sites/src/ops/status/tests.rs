@@ -505,6 +505,22 @@ fn queries_are_checked_before_any_site_is_reached() {
             "expect: an absent plugin has no version or variant to expect",
         ]
     );
+    // Typed names of any length are shown cut and escaped.
+    let typed = format!("a\u{1b}{}", "x".repeat(5_000));
+    let cut = format!("'a\\u{{1b}}{}…'", "x".repeat(crate::MAX_PRINTED_CHARS - 2));
+    let huge = Expectations::new().with_variant(typed.clone());
+    assert_eq!(
+        problems(&named, &huge),
+        [format!(
+            "variant: unknown variant {cut} (known: free, pro-de, pro-en)"
+        )]
+    );
+    assert_eq!(
+        problems(&PluginSelection::Project(typed), &none),
+        [format!(
+            "project: unknown apvm project {cut} (known: backwpup, akismet)"
+        )]
+    );
     let long = "9".repeat(65);
     for (version, message) in [
         ("1\u{7}", r"version: '1\u{7}' holds a control character"),

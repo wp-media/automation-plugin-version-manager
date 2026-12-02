@@ -35,6 +35,10 @@ Binary path (after install): `~/.apvm/bin/apvm`. Version in this repo: **3.4.0**
   that had already failed keeps `1`; `apvm cache` subcommands write their
   output best-effort and finish regardless. `apvm wp status|is-*` differ:
   `1` only "not met", `2` any refusal, `3` undetermined.
+- Typed values shown back in output or errors (project, git ref, version,
+  variants, slug, target ids) are escaped (control and invisible characters
+  as `\u{…}`) and cut, `…` marking a cut: a git ref after 256 characters,
+  anything else after 64. Values of a normal length show unchanged.
 - `RUST_LOG=debug|trace` — enable tracing (`tracing-subscriber` `EnvFilter`).
   Log lines go to **stderr** (stdout keeps only the command's output), and
   follow the same color rules as other stderr output.
