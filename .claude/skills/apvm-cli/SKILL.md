@@ -73,7 +73,7 @@ Binary path (after install): `~/.apvm/bin/apvm`. Version in this repo: **3.3.0**
 | `~/.apvm/cache/`           | Default artifact cache store (SQLite)       |
 | `~/.apvm/inventory.json`   | Site inventory: servers, sites, groups (`0600`; `APVM_INVENTORY` overrides) |
 | `~/.apvm/ssh-mux/`         | Shared SSH connections' sockets (`0700`)    |
-| `~/.apvm/logs/sites/`      | Run logs of `apvm wp` commands (`<UTC time>-<command>.log`, `-2.log`, `-3.log`, … for runs started in the same second; `0600`, newest 50 kept) |
+| `~/.apvm/logs/sites/`      | Run logs of `apvm wp` commands (`<UTC time>-<command>.log`; a later run of the same command in the same second gets `-2`, `-3`, … up to `-100`; `0600`, newest 50 kept) |
 
 ---
 

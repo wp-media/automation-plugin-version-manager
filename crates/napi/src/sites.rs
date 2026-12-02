@@ -143,7 +143,8 @@ pub struct JsSiteManagerOptions {
     /// Sites worked on at once, 1–32 (default 4; at most 4 per server).
     pub jobs: Option<u32>,
     /// A directory for run logs: each call writes one
-    /// (`<time>-<operation>.log`, `0600`), and the newest 50 are kept.
+    /// (`<time>-<operation>.log`, `0600`; `-2`, `-3`, … for a later
+    /// same-second run of the same operation), and the newest 50 are kept.
     /// Default: no log.
     pub log_dir: Option<String>,
 }

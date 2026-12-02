@@ -523,9 +523,9 @@ report is one `SITE PLUGIN STATUS VERSION NAME` table, a `✗ <site>:
 (`apvm site test <site>` for SSH, sudo and probe codes, else the run log),
 and `N of M sites
 listed; K failed. Log: <path>`; the run log is
-`~/.apvm/logs/sites/<UTC time>-list.log` (`0600`, newest 50 kept; every
-`wp` run log started in the same second as another gets `-2.log`,
-`-3.log`, … up to `-100`). Exit 1
+`~/.apvm/logs/sites/<UTC time>-list.log` (`0600`, newest 50 kept; for
+every `wp` command, a later run of the same command in the same second
+gets `<UTC time>-<command>-2.log`, `-3`, … up to `-100`). Exit 1
 when any site could not be listed (the others are still shown), 2 for
 invalid arguments. `--json`: `{"schema": 1, "ok", "sites": [{"site", "ok",
 "attempts", "plugins": [{"name", "status", "version", "file", "title",
