@@ -12,7 +12,7 @@ mod workspace;
 
 pub(crate) use command::tokio_command;
 pub use command::{REPOSITORY_ENV_VARS, command, isolate};
-pub use local::LocalRepo;
+pub use local::{LocalRef, LocalRepo};
 pub use remote::{RemoteGit, RemoteRefs};
 pub use repository::Repository;
 pub(crate) use resolver::expand_commit;

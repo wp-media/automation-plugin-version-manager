@@ -127,7 +127,7 @@ BuildOutput { local: Some(LocalOrigin { repo_dir, uncommitted }), … }   (no ca
 | bare `X` | tag `refs/tags/X` → `Tag`; else `refs/heads/X` → `Branch`; else `X^{commit}` (covers `HEAD`, `HEAD~2`, `origin/x`, SHAs) → `Commit(full)` |
 | `pr:`, `release:`, tag/release keywords, empty, leading `-`, contains NUL | error with hint: "`--repo` builds a local ref; for a PR use `pr:N` without `--repo` (forks work), or `gh pr checkout N` then `--repo`" |
 
-All lookups: `git rev-parse --verify --quiet <fully-qualified-ref>^{commit}`.
+Lookups (read-only, `GIT_OPTIONAL_LOCKS=0`; `GIT_NO_LAZY_FETCH=1` except in `expand_commit`, which reads local objects only): `branch:`/`tag:` check the exact ref with `git show-ref --verify --quiet refs/<ns>/X` first (`rev-parse` alone DWIMs: a branch named `refs/tags/X` would answer `tag:X`), then peel with `git rev-parse --verify --quiet --end-of-options <ref>^{commit}`; `commit:` (7–64 hex) is object-only (`expand_commit`: `rev-parse --disambiguate` + `cat-file -t`); a bare full 40/64-hex SHA is the object (skips tag/branch). Bare names: tag > branch > commit (remote: commit > tag > branch for hex).
 
 **Uncommitted overlay** (`Overlay`):
 - `patch` = `git diff-index -p --binary --no-ext-diff --no-textconv --no-color HEAD` (plumbing: no index refresh, ignores `diff.noprefix`/`srcPrefix`; staged + unstaged, incl. deletes, mode changes, binaries). Stat-only changes give an empty hunk and are ignored. Applied with `git apply --whitespace=nowarn` in the clone; failure → error (no partial build).
@@ -226,7 +226,8 @@ Effort: XS < 1 h · S ≈ half day · M ≈ 1 day · L ≈ 2–3 days. Every pha
 - **Also:** add `Error::LocalRepo` here, plus its `Status::InvalidArg` arm in `crates/napi/src/error.rs` `core_error_status` and a test there (the match is exhaustive: without it the workspace doesn't compile).
 - **Done:** module compiled, `pub use` from `git/mod.rs`.
 
-#### P2.2 — `LocalRepo::resolve` · S · easy · Depends: P2.1 (same file; can be developed in parallel against a stub) · Parallel: P2.3
+#### P2.2 — `LocalRepo::resolve` · S · easy · Depends: P2.1 (same file; can be developed in parallel against a stub) · Parallel: P2.3 · ✅
+- **Result:** `git/local/resolve.rs`: `LocalRepo::resolve` → `LocalRef` (pure `classify_local_input` + `lookup`: exact-ref `show-ref` gate, then `rev-parse --verify --quiet --end-of-options` peel; `commit:` via object-only `expand_commit`); refused input → `Error::Git` with the hint, missing ref → `Error::RefNotFound` naming the repo; user input escaped in messages.
 - **Goal:** the table in §4 → `LocalRef { source: RefSource, sha: String }`.
 - **How:** reuse the prefix parsing ideas from `RefResolver` but not its code paths (they hit GitHub). Keep a pure `classify_local_input(input) -> Result<LocalInput>` (prefix/keyword/validation, unit-testable without git) + an async `lookup(LocalInput)`.
 - **Tests:** each table row; ambiguous name that is both tag and branch → `Tag` (documented); `HEAD` on detached HEAD; `origin/x`; short SHA expands; unknown ref → error naming the repo; `pr:1`, `release:x`, `tag:latest-stable`, `-x`, `""` → errors with the hint.
