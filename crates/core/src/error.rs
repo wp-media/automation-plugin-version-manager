@@ -48,8 +48,9 @@ pub enum Error {
     #[error("Project error: {0}")]
     Project(String),
 
-    /// Project not found error.
-    #[error("Project not found: {0}")]
+    /// Project not found error. The name comes from the caller: shown
+    /// cut and escaped ([`apvm_sites::printable_clipped`]).
+    #[error("Project not found: {}", apvm_sites::printable_clipped(.0))]
     ProjectNotFound(String),
 
     /// Private repository requires authentication.
@@ -314,40 +315,10 @@ pub(crate) fn fork_origin(head_label: Option<&str>, head_repo: Option<&str>) -> 
     )
 }
 
-/// The most characters of a caller's value (a non-SHA commit, a refused
-/// version) a message echoes.
-pub const MAX_ECHOED_CHARS: usize = 64;
-
-/// `text` cut to its first [`MAX_ECHOED_CHARS`] characters (never inside
-/// one), and the mark of a cut: `…`, or empty when nothing was cut. Escape
-/// the kept part afterwards, so an escape is never split.
-///
-/// # Arguments
-///
-/// * `text` - A value from the caller, of any length
-pub(crate) fn clipped(text: &str) -> (&str, &'static str) {
-    match text.char_indices().nth(MAX_ECHOED_CHARS) {
-        Some((end, _)) => (&text[..end], "…"),
-        None => (text, ""),
-    }
-}
-
-/// A caller's value for messages: control and invisible characters
-/// escaped ([`apvm_sites::printable`]), cut to [`MAX_ECHOED_CHARS`]
-/// characters plus `…`, so a huge or hostile value cannot flood a
-/// terminal or a log line.
-///
-/// # Arguments
-///
-/// * `text` - A value from the caller, of any length
-pub fn echoed(text: &str) -> String {
-    let (kept, cut) = clipped(text);
-    format!("{}{cut}", apvm_sites::printable(kept))
-}
-
 /// A commit for messages: a full SHA as its first 7 digits; anything else
-/// (a prefix, a typo) as given, so it reads as what was passed, [`echoed`]
-/// (the value comes from the caller, of any length).
+/// (a prefix, a typo) as given, so it reads as what was passed,
+/// [`apvm_sites::printable_clipped`] (the value comes from the caller, of
+/// any length).
 ///
 /// # Arguments
 ///
@@ -358,7 +329,7 @@ fn short_commit(commit: &str) -> String {
     {
         return prefix.to_string();
     }
-    echoed(commit)
+    apvm_sites::printable_clipped(commit)
 }
 
 #[cfg(test)]
@@ -396,20 +367,17 @@ mod tests {
     }
 
     #[test]
-    fn clipped_cuts_at_the_limit_on_a_character_boundary() {
-        assert_eq!(clipped(""), ("", ""));
-        let at_limit = "é".repeat(MAX_ECHOED_CHARS);
-        assert_eq!(clipped(&at_limit), (at_limit.as_str(), ""));
-        let over = format!("{at_limit}x");
-        assert_eq!(clipped(&over), (at_limit.as_str(), "…"));
-    }
-
-    #[test]
-    fn echoed_escapes_and_caps_a_value() {
-        assert_eq!(echoed("1.0"), "1.0");
-        assert_eq!(echoed("1\n\u{1b}"), "1\\u{a}\\u{1b}");
-        let long = "9".repeat(10_000);
-        assert_eq!(echoed(&long), format!("{}…", "9".repeat(MAX_ECHOED_CHARS)));
+    fn project_not_found_shows_the_name_escaped_and_cut() {
+        let plain = Error::ProjectNotFound("nope".into()).to_string();
+        assert_eq!(plain, "Project not found: nope");
+        let hostile = Error::ProjectNotFound("ab\u{1b}[31mc".into()).to_string();
+        assert_eq!(hostile, "Project not found: ab\\u{1b}[31mc");
+        let long = Error::ProjectNotFound("x".repeat(5_000)).to_string();
+        let cut = format!(
+            "Project not found: {}…",
+            "x".repeat(apvm_sites::MAX_PRINTED_CHARS)
+        );
+        assert_eq!(long, cut);
     }
 
     #[test]

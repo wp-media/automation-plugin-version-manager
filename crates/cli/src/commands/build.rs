@@ -364,10 +364,11 @@ impl BuildArgs {
         if let Some(ref v) = job.version
             && !version_ignored
         {
-            // Echoed before the core validates it, so escape: a newline or
-            // terminal escape in `--ver` must not forge output lines or drive the
-            // TTY. Identity for every accepted version.
-            println!("  Version: {}", v.escape_debug());
+            // Echoed before the core validates it, so cut and escape: a newline
+            // or terminal escape in `--ver` must not forge output lines or drive
+            // the TTY, nor a huge value flood it. Identity for every accepted
+            // version (at most 64 safe characters).
+            println!("  Version: {}", apvm_sites::printable_clipped(v));
         }
         if !job.variants.is_empty() && !variants_ignored {
             println!("  Variants: {}", job.variants.join(", "));

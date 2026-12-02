@@ -299,13 +299,13 @@ pub fn declared(
 ///
 /// # Errors
 ///
-/// [`Failure::Usage`] (`invalid_input`) naming `--ver` ([`apvm_core::echoed`]:
+/// [`Failure::Usage`] (`invalid_input`) naming `--ver` ([`apvm_sites::printable_clipped`]:
 /// escaped, cut) and what it may hold.
 fn check_version(version: Option<&str>) -> Result<(), Failure> {
     match version {
         Some(version) if !apvm_core::is_safe_version(version) => Err(Failure::Usage(format!(
             "--ver '{}' must use {}",
-            apvm_core::echoed(version),
+            apvm_sites::printable_clipped(version),
             apvm_core::SAFE_VERSION_CHARS
         ))),
         _ => Ok(()),

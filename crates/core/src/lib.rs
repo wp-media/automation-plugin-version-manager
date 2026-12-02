@@ -70,7 +70,7 @@ use apvm_process as process;
 
 // Re-export Config from apvm-config
 pub use apvm_config::Config;
-pub use error::{Error, MAX_ECHOED_CHARS, Result, echoed};
+pub use error::{Error, Result};
 
 // Re-export key types for convenience
 pub use apvm_process::ProcessScope;

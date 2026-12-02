@@ -137,7 +137,7 @@ fn a_version_the_build_would_refuse_is_refused_before_anything_starts() {
     );
     // A huge value is echoed cut to the first characters, `…` marking the cut.
     let message = build_request(with_version(&"9".repeat(100_000))).expect_err("refused");
-    let shown = format!(", got '{}…'", "9".repeat(apvm_core::MAX_ECHOED_CHARS));
+    let shown = format!(", got '{}…'", "9".repeat(apvm_sites::MAX_PRINTED_CHARS));
     assert!(message.ends_with(&shown), "{message}");
     assert!(message.len() < 300, "{message}");
     for good in ["5.1.0", "v5.1.0-beta.1+build_2"] {

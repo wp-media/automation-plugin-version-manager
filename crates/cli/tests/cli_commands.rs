@@ -235,6 +235,32 @@ fn info_unknown_plugin_fails_with_exit_1() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[test]
+fn build_shows_a_typed_project_and_version_escaped_and_cut() {
+    let sandbox = Sandbox::new();
+    let out = sandbox.run(&["build", "ab\u{1b}[31mc", "develop", "out"]);
+    assert_exit(&out, 1);
+    let all = format!("{}{}", stdout(&out), stderr(&out));
+    assert!(!all.contains('\u{1b}'), "{all:?}");
+    assert!(all.contains(r"Project not found: ab\u{1b}[31mc"), "{all}");
+    let huge = format!("1;{}", "9".repeat(5_000));
+    let args = [
+        "build",
+        "wp-rocket",
+        "develop",
+        "out",
+        "--ver",
+        huge.as_str(),
+    ];
+    let out = sandbox.run(&args);
+    assert_exit(&out, 1);
+    let shown = format!("  Version: 1;{}…\n", "9".repeat(62));
+    assert!(stdout(&out).contains(&shown), "{}", stdout(&out));
+    let all = format!("{}{}", stdout(&out), stderr(&out));
+    assert!(all.contains("unsupported characters"), "{all}");
+    assert!(all.len() < 2_000, "{all}");
+}
+
+#[test]
 fn build_unknown_plugin_fails_before_resolving_the_reference() {
     let sandbox = Sandbox::new();
     let out = sandbox.run(&["build", "no-such-plugin", "develop", "out"]);

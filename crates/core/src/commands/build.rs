@@ -605,13 +605,13 @@ pub const SAFE_VERSION_CHARS: &str = "letters, digits, '.', '_', '+' or '-' (max
 ///
 /// The rejected value is untrusted: it may carry newlines or terminal escapes,
 /// which must not reach a log line or a TTY verbatim, and be of any length. It
-/// is cut to [`crate::error::MAX_ECHOED_CHARS`] characters (`…` marks a cut),
+/// is cut to [`apvm_sites::MAX_PRINTED_CHARS`] characters (`…` marks a cut),
 /// then rendered with [`str::escape_debug`].
 pub(super) fn ensure_safe_version(project: &str, version: &str) -> Result<()> {
     if is_safe_version(version) {
         return Ok(());
     }
-    let (kept, cut) = crate::error::clipped(version);
+    let (kept, cut) = apvm_sites::clipped(version);
     Err(Error::Build(format!(
         "Version '{}{cut}' for project '{project}' contains unsupported characters. \
          Use {SAFE_VERSION_CHARS}.",
