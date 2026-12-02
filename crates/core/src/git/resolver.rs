@@ -1002,7 +1002,27 @@ async fn peeled_commit(repo_path: &Path, full_ref: &str) -> Result<Option<String
 /// several commits match; [`Error::RefNotFound`] when nothing matches (see
 /// [`pick_commit`]).
 pub(crate) async fn expand_commit(repo_path: &Path, prefix: &str) -> Result<String> {
-    let candidates = objects_with_prefix(repo_path, prefix).await?;
+    let git = || {
+        let mut cmd = super::tokio_command();
+        cmd.env(NO_OPTIONAL_LOCKS.0, NO_OPTIONAL_LOCKS.1)
+            .current_dir(repo_path);
+        cmd
+    };
+    expand_commit_with(prefix, &git).await
+}
+
+/// [`expand_commit`] with every `git` built by `git` (which sets the
+/// repository and environment; arguments are appended), so a local
+/// repository's lookups run with its own read-only settings.
+///
+/// # Errors
+///
+/// As [`expand_commit`].
+pub(crate) async fn expand_commit_with(
+    prefix: &str,
+    git: &(dyn Fn() -> tokio::process::Command + Sync),
+) -> Result<String> {
+    let candidates = objects_with_prefix(prefix, git).await?;
     pick_commit(prefix, &candidates)
 }
 
@@ -1020,8 +1040,8 @@ const NO_OPTIONAL_LOCKS: (&str, &str) = ("GIT_OPTIONAL_LOCKS", "0");
 ///
 /// # Arguments
 ///
-/// * `repo_path` - The local repository
 /// * `prefix` - Hex SHA prefix (validated as hex, 7–64 chars, by the caller)
+/// * `git` - Builds a `git` command for the repository
 ///
 /// # Returns
 ///
@@ -1030,15 +1050,14 @@ const NO_OPTIONAL_LOCKS: (&str, &str) = ("GIT_OPTIONAL_LOCKS", "0");
 /// # Errors
 ///
 /// [`Error::Git`] when git cannot be started or the lookup fails.
-async fn objects_with_prefix(repo_path: &Path, prefix: &str) -> Result<Vec<(String, String)>> {
-    let listed = crate::process::output(
-        super::tokio_command()
-            .env(NO_OPTIONAL_LOCKS.0, NO_OPTIONAL_LOCKS.1)
-            .args(["rev-parse", &format!("--disambiguate={prefix}")])
-            .current_dir(repo_path),
-    )
-    .await
-    .map_err(|e| Error::Git(format!("Failed to look up commit '{prefix}': {e}")))?;
+async fn objects_with_prefix(
+    prefix: &str,
+    git: &(dyn Fn() -> tokio::process::Command + Sync),
+) -> Result<Vec<(String, String)>> {
+    let listed =
+        crate::process::output(git().args(["rev-parse", &format!("--disambiguate={prefix}")]))
+            .await
+            .map_err(|e| Error::Git(format!("Failed to look up commit '{prefix}': {e}")))?;
     if !listed.status.success() {
         let stderr = String::from_utf8_lossy(&listed.stderr);
         return Err(Error::Git(format!(
@@ -1049,14 +1068,9 @@ async fn objects_with_prefix(repo_path: &Path, prefix: &str) -> Result<Vec<(Stri
 
     let mut objects = Vec::new();
     for oid in String::from_utf8_lossy(&listed.stdout).split_whitespace() {
-        let typed = crate::process::output(
-            super::tokio_command()
-                .env(NO_OPTIONAL_LOCKS.0, NO_OPTIONAL_LOCKS.1)
-                .args(["cat-file", "-t", oid])
-                .current_dir(repo_path),
-        )
-        .await
-        .map_err(|e| Error::Git(format!("Failed to read object '{oid}': {e}")))?;
+        let typed = crate::process::output(git().args(["cat-file", "-t", oid]))
+            .await
+            .map_err(|e| Error::Git(format!("Failed to read object '{oid}': {e}")))?;
         if typed.status.success() {
             let kind = String::from_utf8_lossy(&typed.stdout).trim().to_string();
             objects.push((oid.to_string(), kind));

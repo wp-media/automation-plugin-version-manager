@@ -2,7 +2,7 @@
 //! temporary directories.
 
 use super::*;
-use crate::git::testutil::{git, git_stdout};
+use crate::git::testutil::{file_url, git, git_stdout};
 use tempfile::TempDir;
 
 const DATE: &str = "2024-01-01T10:00:00";
@@ -166,7 +166,7 @@ async fn a_partial_source_missing_blobs_is_refused_with_the_remedy() {
     let first = git_stdout(upstream.path(), &["rev-parse", "main~2"]);
     let holder = TempDir::new().expect("temp dir");
     let partial = holder.path().join("partial");
-    let url = format!("file://{}", upstream.path().display());
+    let url = file_url(&upstream);
     git(
         holder.path(),
         &["clone", "-q", "--filter=blob:none", &url, "partial"],
@@ -282,7 +282,7 @@ async fn a_commit_a_shallow_source_does_not_hand_over_gets_the_shallow_hint() {
     let upstream = source();
     let holder = TempDir::new().expect("temp dir");
     let shallow = holder.path().join("shallow");
-    let url = format!("file://{}", upstream.path().display());
+    let url = file_url(&upstream);
     git(
         holder.path(),
         &["clone", "-q", "--depth", "1", &url, "shallow"],
@@ -315,6 +315,81 @@ async fn a_commit_a_shallow_source_does_not_hand_over_gets_the_shallow_hint() {
     // The branch tip is handed over and builds.
     let tip = git_stdout(&shallow, &["rev-parse", "main"]);
     repo.check_out_in(&clone, &tip).await.expect("checkout");
+}
+
+/// A shallow *and* partial source can't hand over blobs it never fetched:
+/// the clone fails, and the hint covers both causes.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_shallow_partial_source_gets_both_remedies() {
+    let upstream = source();
+    git(
+        upstream.path(),
+        &["config", "uploadpack.allowFilter", "true"],
+        DATE,
+    );
+    git(upstream.path(), &["branch", "other", "main~1"], DATE);
+    let holder = TempDir::new().expect("temp dir");
+    let sp = holder.path().join("sp");
+    let url = file_url(&upstream);
+    let args = [
+        "clone",
+        "-q",
+        "--depth",
+        "1",
+        "--no-single-branch",
+        "--filter=blob:none",
+    ];
+    git(
+        holder.path(),
+        &[&args[..], &[url.as_str(), "sp"]].concat(),
+        DATE,
+    );
+    // A local branch at a commit whose blobs were never fetched.
+    git(&sp, &["branch", "other", "origin/other"], DATE);
+    let repo = open(&sp).await;
+    let dest = TempDir::new().expect("temp dir");
+
+    let Err(err) = repo.clone_into(&dest.path().join("clone")).await else {
+        panic!("the transport can't send missing blobs");
+    };
+
+    let Error::LocalRepo { reason, .. } = &err else {
+        panic!("expected LocalRepo, got {err:?}");
+    };
+    assert!(reason.contains("could not be cloned"), "{reason}");
+    assert!(
+        reason.contains("--unshallow") && reason.contains("--refetch"),
+        "{reason}"
+    );
+}
+
+#[tokio::test]
+async fn partial_and_shallow_checks_read_the_config() {
+    let dir = source();
+    let repo = open(dir.path()).await;
+    assert!(!repo.is_partial().await.unwrap());
+    assert!(!repo.is_shallow().await.unwrap());
+    git(
+        dir.path(),
+        &["config", "remote.origin.promisor", "false"],
+        DATE,
+    );
+    assert!(!repo.is_partial().await.unwrap(), "false is not a promisor");
+    git(
+        dir.path(),
+        &["config", "remote.fork.promisor", "true"],
+        DATE,
+    );
+    assert!(repo.is_partial().await.unwrap());
+    let other = source();
+    git(
+        other.path(),
+        &["config", "extensions.partialClone", "origin"],
+        DATE,
+    );
+    assert!(open(other.path()).await.is_partial().await.unwrap());
+    assert_eq!(repo.missing_hint().await.unwrap(), PARTIAL_CLONE_HINT);
 }
 
 #[test]

@@ -10,7 +10,7 @@
 //! git 2.30). Prefix ideas come from [`crate::git::RefResolver`], but
 //! nothing here talks to GitHub: PRs, releases and tag keywords are refused.
 
-use super::{LocalRepo, git_in};
+use super::{LocalRepo, git_in, source_git};
 use crate::git::RefSource;
 use crate::{Error, Result};
 use apvm_sites::printable;
@@ -170,7 +170,8 @@ impl LocalRepo {
     /// matches; [`Error::Git`] when the prefix is ambiguous, names no
     /// commit, or git fails.
     async fn commit(&self, prefix: &str) -> Result<LocalRef> {
-        match crate::git::expand_commit(&self.root, prefix).await {
+        let git = || source_git(&self.root);
+        match crate::git::expand_commit_with(prefix, &git).await {
             Ok(sha) => Ok(commit_ref(sha.to_ascii_lowercase())),
             Err(Error::RefNotFound(_)) => {
                 Err(self.not_found(&format!("Commit '{}'", printable(prefix))))

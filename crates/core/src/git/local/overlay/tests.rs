@@ -1406,7 +1406,7 @@ fn parse_hidden_keeps_assume_unchanged_and_skip_worktree_paths() {
 }
 
 /// A `core.fsmonitor` hook in the user's config never runs: opening,
-/// resolving and snapshotting all disable it.
+/// resolving (`commit:` included) and snapshotting all disable it.
 #[cfg(unix)]
 #[tokio::test]
 async fn the_users_fsmonitor_hook_never_runs() {
@@ -1425,6 +1425,10 @@ async fn the_users_fsmonitor_hook_never_runs() {
 
     let repo = LocalRepo::open(src.path()).await.expect("open");
     repo.resolve("HEAD").await.expect("resolve");
+    let head = crate::git::testutil::git_stdout(src.path(), &["rev-parse", "HEAD"]);
+    repo.resolve(&format!("commit:{}", &head[..10]))
+        .await
+        .expect("resolve commit:");
     repo.snapshot().await.expect("snapshot");
     assert!(!marker.exists(), "the fsmonitor hook ran");
 
