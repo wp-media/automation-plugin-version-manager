@@ -131,10 +131,18 @@ For PRs it adds the source branch; a PR from a fork shows the fork's
   Reference: PR #1177 (fork: mauroTabsSpaces:develop) @ a219de9
 ```
 
-Fork PRs are refused for now, even when cached, before any clone: building one
-runs the fork's own npm/composer scripts, which needs an approval the CLI can't
-give yet (`PR #N comes from a fork (owner:branch), not from the project's
-repository, and was not approved: … Commit: <sha>`).
+A fork PR asks first, even when cached, before anything is cloned or run:
+building it runs the fork's own npm/composer scripts with your permissions.
+apvm prints `⚠  PR #N comes from a fork (owner/repo), not from <owner/repo>.`,
+what that means and the commit, then `Build it? [y/N]` (default No; only `y`
+or `yes` builds). A yes approves that commit for this run only: if the PR
+moved meanwhile, `PR #N changed since you approved it (abc1234 → def5678);
+run the command again`. Without a terminal it fails with `PR #N is from a
+fork; re-run with --trust-fork to build it`; `--trust-fork` builds without
+asking. For now an approved fork PR is only served from a cached build of its
+commit; otherwise it fails with `… comes from a fork (owner:branch); building
+fork PRs is not supported yet`. `apvm wp install` can't approve: a fork PR
+there fails with `build_failed`.
 
 For releases (no commit yet):
 

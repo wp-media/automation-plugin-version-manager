@@ -1,0 +1,593 @@
+//! `apvm build`'s trust prompt: code that does not come from the plugin's
+//! registry repository (today a fork PR) is built only once the user
+//! approved its exact commit, or passed `--trust-fork` (plan §3.1, D9, D11).
+//!
+//! The flow ([`run_approved`]): run with [`ForkApproval::Deny`]; on
+//! [`Error::ForkNotApproved`] ask (only on a terminal, default No) and, on
+//! yes, run again with [`ForkApproval::Commit`] of the commit shown. The
+//! core gate does the checking, so a push between the question and the
+//! retry fails with [`Error::ForkApprovalStale`] instead of building
+//! unapproved code. Approvals are never stored: every run asks again.
+
+use std::fmt;
+use std::future::Future;
+use std::io;
+
+use apvm_core::{Error, ForkApproval};
+use apvm_sites::printable;
+
+/// Asks a yes/no question: `None` when nobody can be asked (stdin is not a
+/// terminal), else whether the answer is yes (the shape of the inventory
+/// commands' `Console::ask`). Injected so tests can script the answer.
+pub type Ask<'a> = &'a mut dyn FnMut(&str) -> io::Result<Option<bool>>;
+
+/// Why `apvm build` failed.
+#[derive(Debug)]
+pub enum BuildFailure {
+    /// An `apvm-core` error, shown as is.
+    Core(Error),
+    /// Untrusted code was not built: declined, not askable (no terminal),
+    /// not bindable to a commit, or changed since approved. The message
+    /// says what to do.
+    NotApproved(String),
+}
+
+impl fmt::Display for BuildFailure {
+    /// The core error's message, or the refusal's.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Core(error) => error.fmt(f),
+            Self::NotApproved(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for BuildFailure {
+    /// The core error's own cause (as if it were returned directly).
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Core(error) => error.source(),
+            Self::NotApproved(_) => None,
+        }
+    }
+}
+
+impl From<Error> for BuildFailure {
+    /// Wrap an `apvm-core` error.
+    fn from(error: Error) -> Self {
+        Self::Core(error)
+    }
+}
+
+/// What follows an attempt ([`next_step`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Step<T> {
+    /// Finished: the attempt's output.
+    Done(T),
+    /// Run again with this approval (the user said yes).
+    Retry(ForkApproval),
+}
+
+/// What a refused fork PR is: the fields of [`Error::ForkNotApproved`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Fork {
+    /// The PR number.
+    pr: u64,
+    /// `owner/repo` of the fork, when known.
+    head_repo: Option<String>,
+    /// `owner:branch` of its head, when known.
+    head_label: Option<String>,
+}
+
+/// Run `attempt` under the user's approval of untrusted code: the whole
+/// prompt/approve/retry flow (see the module docs). At most one retry: a
+/// refusal under any approval but [`ForkApproval::Deny`] is final.
+///
+/// # Arguments
+///
+/// * `trust` - `--trust-fork`: start with [`ForkApproval::Any`], never ask
+/// * `registry` - The plugin's registry repository (`owner/repo`)
+/// * `ask` - Asks the question ([`Ask`])
+/// * `attempt` - Runs the build with an approval; its `bool` is `true` on
+///   the first run only (a retry must not repeat what the first one showed)
+///
+/// # Returns
+///
+/// The successful attempt's output.
+///
+/// # Errors
+///
+/// [`BuildFailure::NotApproved`] when the code was not approved (see
+/// [`next_step`]); [`BuildFailure::Core`] for any other error, and when the
+/// question cannot be asked or answered (I/O).
+pub async fn run_approved<T, F, Fut>(
+    trust: bool,
+    registry: &str,
+    ask: Ask<'_>,
+    mut attempt: F,
+) -> Result<T, BuildFailure>
+where
+    F: FnMut(ForkApproval, bool) -> Fut,
+    Fut: Future<Output = apvm_core::Result<T>>,
+{
+    let mut approval = initial_approval(trust);
+    let mut first = true;
+    loop {
+        let result = attempt(approval.clone(), first).await;
+        match next_step(result, &approval, registry, &mut *ask)? {
+            Step::Done(output) => return Ok(output),
+            Step::Retry(next) => {
+                approval = next;
+                first = false;
+            }
+        }
+    }
+}
+
+/// The approval a run starts with: [`ForkApproval::Any`] with
+/// `--trust-fork`, else [`ForkApproval::Deny`] (so the core names the
+/// commit to approve).
+///
+/// # Arguments
+///
+/// * `trust` - Whether `--trust-fork` was passed
+fn initial_approval(trust: bool) -> ForkApproval {
+    if trust {
+        ForkApproval::Any
+    } else {
+        ForkApproval::Deny
+    }
+}
+
+/// Decide what follows an attempt run under `approval`.
+///
+/// # Arguments
+///
+/// * `result` - The attempt's result
+/// * `approval` - The approval it ran with
+/// * `registry` - The plugin's registry repository (`owner/repo`)
+/// * `ask` - Asks the question ([`Ask`])
+///
+/// # Returns
+///
+/// [`Step::Done`] on success; [`Step::Retry`] with the approved commit when
+/// a fork PR refused under [`ForkApproval::Deny`] was approved.
+///
+/// # Errors
+///
+/// See [`approve`]; [`ForkApprovalStale`](Error::ForkApprovalStale) becomes
+/// [`BuildFailure::NotApproved`] ([`stale_message`]); any other error, or a
+/// fork refusal under another approval, is [`BuildFailure::Core`].
+fn next_step<T>(
+    result: apvm_core::Result<T>,
+    approval: &ForkApproval,
+    registry: &str,
+    ask: Ask<'_>,
+) -> Result<Step<T>, BuildFailure> {
+    match result {
+        Ok(output) => Ok(Step::Done(output)),
+        Err(Error::ForkNotApproved {
+            pr,
+            head_repo,
+            head_label,
+            commit,
+        }) if *approval == ForkApproval::Deny => {
+            let fork = Fork {
+                pr,
+                head_repo,
+                head_label,
+            };
+            approve(&fork, commit, registry, ask).map(Step::Retry)
+        }
+        Err(Error::ForkApprovalStale {
+            pr,
+            approved,
+            current,
+        }) => Err(BuildFailure::NotApproved(stale_message(
+            pr,
+            &approved,
+            current.as_deref(),
+        ))),
+        Err(other) => Err(BuildFailure::Core(other)),
+    }
+}
+
+/// Ask the user to approve `fork` at `commit`.
+///
+/// # Arguments
+///
+/// * `fork` - The refused fork PR
+/// * `commit` - Its full head SHA; `None` when unknown
+/// * `registry` - The plugin's registry repository (`owner/repo`)
+/// * `ask` - Asks the question ([`Ask`])
+///
+/// # Returns
+///
+/// [`ForkApproval::Commit`] of `commit` when the answer is yes.
+///
+/// # Errors
+///
+/// [`BuildFailure::NotApproved`] when `commit` is unknown (an approval
+/// can't be bound to it: only `--trust-fork` builds it; nothing is asked),
+/// stdin is not a terminal, or the answer is no; [`BuildFailure::Core`]
+/// ([`Error::Io`]) when the question fails.
+fn approve(
+    fork: &Fork,
+    commit: Option<String>,
+    registry: &str,
+    ask: Ask<'_>,
+) -> Result<ForkApproval, BuildFailure> {
+    let Some(commit) = commit else {
+        return Err(BuildFailure::NotApproved(unknown_commit_message(fork.pr)));
+    };
+    match ask(&fork_prompt(fork, &commit, registry)).map_err(Error::Io)? {
+        Some(true) => Ok(ForkApproval::Commit(commit)),
+        Some(false) => Err(BuildFailure::NotApproved(declined_message(fork.pr))),
+        None => Err(BuildFailure::NotApproved(non_interactive_message(fork.pr))),
+    }
+}
+
+/// The question for a fork PR (plan §3.1): where the code comes from, what
+/// building it means, the commit approved, then `Build it? [y/N] `.
+/// GitHub-controlled text (the fork's repository or label, the commit) is
+/// escaped ([`printable`]), so it cannot forge lines or drive the terminal.
+///
+/// # Arguments
+///
+/// * `fork` - The refused fork PR
+/// * `commit` - The commit a yes approves (shown shortened)
+/// * `registry` - The plugin's registry repository (`owner/repo`)
+fn fork_prompt(fork: &Fork, commit: &str, registry: &str) -> String {
+    format!(
+        "⚠  PR #{pr} comes from a fork ({origin}), not from {registry}.\n   \
+         Building it runs that fork's npm/composer scripts on this machine, with your\n   \
+         permissions (files, SSH keys, tokens). Continue only if you trust this code.\n   \
+         Commit: {commit}\n\
+         Build it? [y/N] ",
+        pr = fork.pr,
+        origin = fork_origin(fork),
+        commit = short(commit),
+    )
+}
+
+/// Where a fork PR's code lives, escaped: its repository (`owner/repo`),
+/// else its head label (`owner:branch`), else that it is unknown (a
+/// deleted fork).
+///
+/// # Arguments
+///
+/// * `fork` - The refused fork PR
+fn fork_origin(fork: &Fork) -> String {
+    fork.head_repo
+        .as_deref()
+        .or(fork.head_label.as_deref())
+        .map_or_else(|| "deleted or unknown repository".to_string(), printable)
+}
+
+/// The refusal when stdin is not a terminal (scripts, CI): nobody can
+/// approve, so the user must opt in up front.
+///
+/// # Arguments
+///
+/// * `pr` - The PR number
+fn non_interactive_message(pr: u64) -> String {
+    format!("PR #{pr} is from a fork; re-run with --trust-fork to build it")
+}
+
+/// The refusal when the user answered anything but yes.
+///
+/// # Arguments
+///
+/// * `pr` - The PR number
+fn declined_message(pr: u64) -> String {
+    format!("PR #{pr} is from a fork and was not approved; nothing was built")
+}
+
+/// The refusal for a fork PR whose head commit is unknown: an approval is
+/// bound to one commit, so only `--trust-fork` (any commit) can build it.
+///
+/// # Arguments
+///
+/// * `pr` - The PR number
+fn unknown_commit_message(pr: u64) -> String {
+    format!(
+        "PR #{pr} is from a fork and its head commit is unknown, so it can't be approved \
+         for one commit; re-run with --trust-fork to build it"
+    )
+}
+
+/// The refusal when the PR moved between the approval and the build.
+///
+/// # Arguments
+///
+/// * `pr` - The PR number
+/// * `approved` - The commit approved
+/// * `current` - The PR's head commit now; `None` when unknown
+fn stale_message(pr: u64, approved: &str, current: Option<&str>) -> String {
+    format!(
+        "PR #{pr} changed since you approved it ({} → {}); run the command again",
+        short(approved),
+        current.map_or_else(|| "unknown".to_string(), short)
+    )
+}
+
+/// A commit for messages: its first 7 characters, escaped (it comes from
+/// GitHub).
+///
+/// # Arguments
+///
+/// * `commit` - The commit SHA
+fn short(commit: &str) -> String {
+    printable(&commit.chars().take(7).collect::<String>())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+    use crate::prompt;
+
+    /// The head commit of the fork PR in these tests.
+    const SHA: &str = "c45bc8f0123456789abcdef0123456789abcdef0";
+    /// The registry repository in these tests.
+    const REGISTRY: &str = "wp-media/wp-rocket";
+
+    /// The core's refusal of PR #9172 from a fork at `commit`.
+    fn not_approved(commit: Option<&str>) -> Error {
+        Error::ForkNotApproved {
+            pr: 9172,
+            head_repo: Some("jay23606/wp-rocket".to_string()),
+            head_label: Some("jay23606:fix".to_string()),
+            commit: commit.map(str::to_string),
+        }
+    }
+
+    /// Run [`run_approved`] against a fake core gate: it refuses with
+    /// `refusal` under [`ForkApproval::Deny`] and builds under any other
+    /// approval. Returns the result, each attempt's arguments, and every
+    /// question asked.
+    async fn run(
+        trust: bool,
+        refusal: fn() -> Error,
+        ask: &mut dyn FnMut(&str) -> io::Result<Option<bool>>,
+    ) -> (
+        Result<&'static str, BuildFailure>,
+        Vec<(ForkApproval, bool)>,
+        Vec<String>,
+    ) {
+        let attempts = RefCell::new(Vec::new());
+        let questions = RefCell::new(Vec::new());
+        let mut recording = |question: &str| {
+            questions.borrow_mut().push(question.to_string());
+            ask(question)
+        };
+        let result = run_approved(trust, REGISTRY, &mut recording, |approval, first| {
+            attempts.borrow_mut().push((approval.clone(), first));
+            async move {
+                match approval {
+                    ForkApproval::Deny => Err(refusal()),
+                    _ => Ok("built"),
+                }
+            }
+        })
+        .await;
+        (result, attempts.into_inner(), questions.into_inner())
+    }
+
+    /// [`run`] of a fork PR with a known commit, answering `answer` on a
+    /// terminal through the real prompt reader.
+    async fn run_answering(
+        answer: &str,
+    ) -> (
+        Result<&'static str, BuildFailure>,
+        Vec<(ForkApproval, bool)>,
+        Vec<String>,
+    ) {
+        let mut ask = |question: &str| {
+            prompt::ask_ending_line(question, &mut answer.as_bytes(), &mut io::sink()).map(Some)
+        };
+        run(false, || not_approved(Some(SHA)), &mut ask).await
+    }
+
+    /// The message of a [`BuildFailure::NotApproved`], else a test failure.
+    fn refusal(result: Result<&'static str, BuildFailure>) -> String {
+        match result {
+            Err(BuildFailure::NotApproved(message)) => message,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fork_prompt_names_the_fork_the_registry_and_the_commit() {
+        let fork = Fork {
+            pr: 9172,
+            head_repo: Some("jay23606/wp-rocket".to_string()),
+            head_label: Some("jay23606:fix".to_string()),
+        };
+        assert_eq!(
+            fork_prompt(&fork, SHA, REGISTRY),
+            "⚠  PR #9172 comes from a fork (jay23606/wp-rocket), not from wp-media/wp-rocket.\n   \
+             Building it runs that fork's npm/composer scripts on this machine, with your\n   \
+             permissions (files, SSH keys, tokens). Continue only if you trust this code.\n   \
+             Commit: c45bc8f\n\
+             Build it? [y/N] "
+        );
+    }
+
+    #[test]
+    fn fork_origin_prefers_the_repo_then_the_label_and_escapes_them() {
+        let fork = |head_repo: Option<&str>, head_label: Option<&str>| Fork {
+            pr: 1,
+            head_repo: head_repo.map(str::to_string),
+            head_label: head_label.map(str::to_string),
+        };
+        assert_eq!(fork_origin(&fork(Some("a/r"), Some("a:b"))), "a/r");
+        assert_eq!(fork_origin(&fork(None, Some("a:b"))), "a:b");
+        assert_eq!(
+            fork_origin(&fork(None, None)),
+            "deleted or unknown repository"
+        );
+        // A forged line or a terminal escape in a GitHub name stays visible text.
+        let prompt = fork_prompt(&fork(Some("a/r\n\u{1b}[2J"), None), "\u{202e}x", REGISTRY);
+        assert!(prompt.contains("(a/r\\u{a}\\u{1b}[2J)"), "{prompt}");
+        assert!(prompt.contains("Commit: \\u{202e}x\n"), "{prompt}");
+    }
+
+    #[tokio::test]
+    async fn only_y_and_yes_build_and_the_retry_is_bound_to_the_commit() {
+        for answer in ["y\n", "yes\n", " YES \n", "Y"] {
+            let (result, attempts, questions) = run_answering(answer).await;
+            assert_eq!(result.expect("approved"), "built", "{answer:?}");
+            assert_eq!(
+                attempts,
+                [
+                    (ForkApproval::Deny, true),
+                    (ForkApproval::Commit(SHA.to_string()), false)
+                ],
+                "{answer:?}"
+            );
+            assert_eq!(questions.len(), 1, "{answer:?}");
+            assert!(questions[0].ends_with("Build it? [y/N] "), "{answer:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn any_other_answer_or_end_of_input_builds_nothing() {
+        for answer in ["n\n", "no\n", "\n", "", "ye\n", "nope\ny\n"] {
+            let (result, attempts, questions) = run_answering(answer).await;
+            assert_eq!(
+                refusal(result),
+                "PR #9172 is from a fork and was not approved; nothing was built",
+                "{answer:?}"
+            );
+            assert_eq!(attempts, [(ForkApproval::Deny, true)], "{answer:?}");
+            assert_eq!(questions.len(), 1, "{answer:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_terminal_it_refuses_naming_trust_fork() {
+        let (result, attempts, questions) =
+            run(false, || not_approved(Some(SHA)), &mut |_| Ok(None)).await;
+        assert_eq!(
+            refusal(result),
+            "PR #9172 is from a fork; re-run with --trust-fork to build it"
+        );
+        assert_eq!(attempts, [(ForkApproval::Deny, true)]);
+        assert_eq!(questions.len(), 1, "asked, but nobody could answer");
+    }
+
+    #[tokio::test]
+    async fn trust_fork_builds_without_asking() {
+        let (result, attempts, questions) =
+            run(true, || not_approved(Some(SHA)), &mut |_| Ok(Some(false))).await;
+        assert_eq!(result.expect("trusted"), "built");
+        assert_eq!(attempts, [(ForkApproval::Any, true)]);
+        assert!(questions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unknown_commit_is_never_asked_about() {
+        let (result, attempts, questions) =
+            run(false, || not_approved(None), &mut |_| Ok(Some(true))).await;
+        let message = refusal(result);
+        assert!(message.starts_with("PR #9172 is from a fork and its head commit is unknown"));
+        assert!(message.ends_with("re-run with --trust-fork to build it"));
+        assert_eq!(attempts, [(ForkApproval::Deny, true)]);
+        assert!(questions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_pr_that_moved_after_the_approval_is_refused() {
+        let stale = || Error::ForkApprovalStale {
+            pr: 9172,
+            approved: SHA.to_string(),
+            current: Some("def5678".repeat(5) + "abcde"),
+        };
+        let mut attempts = 0;
+        let mut yes = |_: &str| Ok(Some(true));
+        let result: Result<(), _> = run_approved(false, REGISTRY, &mut yes, |approval, _| {
+            attempts += 1;
+            async move {
+                match approval {
+                    ForkApproval::Deny => Err(not_approved(Some(SHA))),
+                    _ => Err(stale()),
+                }
+            }
+        })
+        .await;
+        assert_eq!(attempts, 2);
+        let Err(BuildFailure::NotApproved(message)) = result else {
+            panic!("expected a refusal, got {result:?}");
+        };
+        assert_eq!(
+            message,
+            "PR #9172 changed since you approved it (c45bc8f → def5678); run the command again"
+        );
+    }
+
+    #[test]
+    fn stale_message_says_when_the_current_commit_is_unknown() {
+        assert_eq!(
+            stale_message(3, SHA, None),
+            "PR #3 changed since you approved it (c45bc8f → unknown); run the command again"
+        );
+    }
+
+    #[tokio::test]
+    async fn other_errors_pass_through_unasked() {
+        let (result, attempts, questions) =
+            run(false, || Error::Git("boom".to_string()), &mut |_| {
+                Ok(Some(true))
+            })
+            .await;
+        let Err(BuildFailure::Core(Error::Git(message))) = result else {
+            panic!("expected the core error, got {result:?}");
+        };
+        assert_eq!(message, "boom");
+        assert_eq!(attempts, [(ForkApproval::Deny, true)]);
+        assert!(questions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_question_is_an_io_error() {
+        let (result, _, _) = run(false, || not_approved(Some(SHA)), &mut |_| {
+            Err(io::Error::other("closed"))
+        })
+        .await;
+        let Err(BuildFailure::Core(Error::Io(error))) = result else {
+            panic!("expected an I/O error, got {result:?}");
+        };
+        assert_eq!(error.to_string(), "closed");
+    }
+
+    #[test]
+    fn a_refusal_under_an_approval_is_final() {
+        // The core never refuses a `Commit`/`Any` run with ForkNotApproved;
+        // if it did, asking again could loop, so it is reported instead.
+        for approval in [ForkApproval::Any, ForkApproval::Commit(SHA.to_string())] {
+            let mut asked = false;
+            let mut ask = |_: &str| {
+                asked = true;
+                Ok(Some(true))
+            };
+            let step = next_step::<()>(Err(not_approved(Some(SHA))), &approval, REGISTRY, &mut ask);
+            assert!(
+                matches!(step, Err(BuildFailure::Core(Error::ForkNotApproved { .. }))),
+                "{approval:?}"
+            );
+            assert!(!asked, "{approval:?}");
+        }
+    }
+
+    #[test]
+    fn build_failure_shows_the_core_message_or_the_refusal() {
+        let core = BuildFailure::from(Error::Git("boom".to_string()));
+        assert_eq!(core.to_string(), Error::Git("boom".to_string()).to_string());
+        assert_eq!(
+            BuildFailure::NotApproved("no".to_string()).to_string(),
+            "no"
+        );
+    }
+}
