@@ -1,0 +1,231 @@
+//! Tests of the local build clone: real source repositories cloned into
+//! temporary directories.
+
+use super::*;
+use crate::git::testutil::{git, git_stdout};
+use tempfile::TempDir;
+
+const DATE: &str = "2024-01-01T10:00:00";
+
+/// A source repository on `main` with commits `one`, `two` (`f` = the
+/// message), packed, then `three` as loose objects, so both object kinds
+/// exist.
+fn source() -> TempDir {
+    let dir = TempDir::new().expect("temp dir");
+    let p = dir.path();
+    git(p, &["init", "--quiet", "--initial-branch=main"], DATE);
+    for (i, content) in ["one", "two", "three"].into_iter().enumerate() {
+        std::fs::write(p.join("f"), content).expect("write");
+        git(p, &["add", "f"], DATE);
+        git(p, &["commit", "-qm", content], DATE);
+        if i == 1 {
+            git(p, &["repack", "-a", "-d", "-q"], DATE);
+        }
+    }
+    dir
+}
+
+/// Opens `dir` as a local repository.
+async fn open(dir: &Path) -> LocalRepo {
+    LocalRepo::open(dir).await.expect("open")
+}
+
+/// Clones `source` into a fresh holder directory; returns both.
+async fn clone_of(source: &LocalRepo) -> (TempDir, Repository) {
+    let holder = TempDir::new().expect("temp dir");
+    let clone = source
+        .clone_into(&holder.path().join("clone"))
+        .await
+        .expect("clone");
+    (holder, clone)
+}
+
+#[tokio::test]
+async fn checks_out_the_commit_and_verifies_head() {
+    let dir = source();
+    let first = git_stdout(dir.path(), &["rev-parse", "main~2"]);
+    let repo = open(dir.path()).await;
+    let (_holder, clone) = clone_of(&repo).await;
+
+    // Nothing checked out before `check_out_in`.
+    assert!(!clone.path().join("f").exists());
+    repo.check_out_in(&clone, &first).await.expect("checkout");
+
+    assert_eq!(
+        std::fs::read_to_string(clone.path().join("f")).unwrap(),
+        "one"
+    );
+    assert_eq!(clone.get_head_commit().await.unwrap(), first);
+}
+
+#[tokio::test]
+async fn a_commit_only_a_detached_head_reaches_is_cloned() {
+    let dir = source();
+    git(dir.path(), &["checkout", "-q", "--detach"], DATE);
+    std::fs::write(dir.path().join("f"), "detached").expect("write");
+    git(dir.path(), &["commit", "-qam", "detached"], DATE);
+    let detached = git_stdout(dir.path(), &["rev-parse", "HEAD"]);
+    let repo = open(dir.path()).await;
+    let (_holder, clone) = clone_of(&repo).await;
+
+    repo.check_out_in(&clone, &detached)
+        .await
+        .expect("checkout");
+    assert_eq!(
+        std::fs::read_to_string(clone.path().join("f")).unwrap(),
+        "detached"
+    );
+}
+
+/// Without `--no-hardlinks`, git links the source's object files into the
+/// clone: a build writing to them would change the user's repository.
+#[cfg(unix)]
+#[tokio::test]
+async fn object_files_are_copied_never_hardlinked() {
+    use std::collections::HashSet;
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = source();
+    let repo = open(dir.path()).await;
+    let (_holder, clone) = clone_of(&repo).await;
+
+    let inodes = |root: &Path| -> HashSet<(u64, u64)> {
+        files_under(&root.join(".git/objects"))
+            .iter()
+            .map(|f| {
+                let meta = std::fs::metadata(f).expect("stat");
+                (meta.dev(), meta.ino())
+            })
+            .collect()
+    };
+    let source_files = files_under(&dir.path().join(".git/objects"));
+    let clone_files = files_under(&clone.path().join(".git/objects"));
+    assert!(
+        source_files
+            .iter()
+            .any(|f| f.extension().is_some_and(|e| e == "pack"))
+            && clone_files.len() > 1,
+        "fixture has packed and loose objects: {source_files:?} / {clone_files:?}"
+    );
+    let shared: Vec<_> = inodes(dir.path())
+        .intersection(&inodes(clone.path()))
+        .copied()
+        .collect();
+    assert!(shared.is_empty(), "hardlinked objects: {shared:?}");
+    for file in &clone_files {
+        assert_eq!(std::fs::metadata(file).unwrap().nlink(), 1, "{file:?}");
+    }
+}
+
+/// Every regular file under `dir`, recursively.
+#[cfg(unix)]
+fn files_under(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).expect("read dir") {
+        let path = entry.expect("entry").path();
+        if path.is_dir() {
+            files.extend(files_under(&path));
+        } else {
+            files.push(path);
+        }
+    }
+    files
+}
+
+#[tokio::test]
+async fn cloning_never_writes_to_the_source() {
+    let dir = source();
+    // A stat-dirty tracked file: what an index refresh would rewrite.
+    std::fs::write(dir.path().join("f"), "three").expect("touch");
+    let index = dir.path().join(".git/index");
+    let before = (
+        std::fs::read(&index).unwrap(),
+        std::fs::metadata(&index).unwrap().modified().unwrap(),
+    );
+    let head = git_stdout(dir.path(), &["rev-parse", "HEAD"]);
+    let repo = open(dir.path()).await;
+    let (_holder, clone) = clone_of(&repo).await;
+    repo.check_out_in(&clone, &head).await.expect("checkout");
+
+    let after = (
+        std::fs::read(&index).unwrap(),
+        std::fs::metadata(&index).unwrap().modified().unwrap(),
+    );
+    assert!(before == after, "the source's index changed");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_partial_source_missing_blobs_is_refused_with_the_remedy() {
+    let upstream = source();
+    git(
+        upstream.path(),
+        &["config", "uploadpack.allowFilter", "true"],
+        DATE,
+    );
+    let first = git_stdout(upstream.path(), &["rev-parse", "main~2"]);
+    let holder = TempDir::new().expect("temp dir");
+    let partial = holder.path().join("partial");
+    let url = format!("file://{}", upstream.path().display());
+    git(
+        holder.path(),
+        &["clone", "-q", "--filter=blob:none", &url, "partial"],
+        DATE,
+    );
+    let repo = open(&partial).await;
+    let (_clone_holder, clone) = clone_of(&repo).await;
+
+    let err = repo
+        .check_out_in(&clone, &first)
+        .await
+        .expect_err("blobs of an old commit are missing");
+    let Error::LocalRepo { reason, .. } = &err else {
+        panic!("expected LocalRepo, got {err:?}");
+    };
+    assert!(reason.contains("partial clone"), "{reason}");
+    assert!(reason.contains("git fetch --refetch"), "{reason}");
+    assert!(reason.contains(&first[..7]), "{reason}");
+    // Refused before checking out: nothing was written to the work tree.
+    assert!(!clone.path().join("f").exists());
+}
+
+#[tokio::test]
+async fn a_failed_clone_is_an_error() {
+    let dir = source();
+    let repo = open(dir.path()).await;
+    let holder = TempDir::new().expect("temp dir");
+    let dest = holder.path().join("taken");
+    std::fs::create_dir(&dest).expect("mkdir");
+    std::fs::write(dest.join("x"), "x").expect("write");
+
+    let Err(err) = repo.clone_into(&dest).await else {
+        panic!("a clone into a non-empty directory must fail");
+    };
+    assert!(
+        matches!(&err, Error::Git(m) if m.contains("git clone of local repository")),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn check_out_in_refuses_anything_but_a_full_sha() {
+    let dir = source();
+    let repo = open(dir.path()).await;
+    let (_holder, clone) = clone_of(&repo).await;
+    let head = git_stdout(dir.path(), &["rev-parse", "HEAD"]);
+
+    for bad in [&head[..7], "main", "--all", ""] {
+        let err = repo.check_out_in(&clone, bad).await.expect_err(bad);
+        assert!(
+            matches!(&err, Error::Git(m) if m.contains("is not a full commit SHA")),
+            "{bad:?}: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn count_missing_counts_marked_lines_only() {
+    assert_eq!(count_missing(""), 0);
+    assert_eq!(count_missing("abc\ndef f\n"), 0);
+    assert_eq!(count_missing("abc\n?def\n?123\nfed x?\n"), 2);
+}

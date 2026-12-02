@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use crate::{Error, Result};
 
+mod clone;
 mod overlay;
 mod resolve;
 mod trust;

@@ -1,0 +1,515 @@
+//! Builds from a developer's local repository ([`BuildRequest::local`],
+//! plan §4).
+//!
+//! ```text
+//! LocalRepo::open → resolve(git_ref) → ReferenceResolved
+//!   → trust + ensure_local_approved      (nothing cloned or run before)
+//!   → [uncommitted] ref == HEAD, snapshot
+//!   → clone --no-hardlinks into a 0700 temp dir, clone dir named after the registry repo
+//!   → check out the commit detached, verify HEAD → [uncommitted] apply → identity check
+//!   → resolve version → build → collect to output_dir
+//! ```
+//!
+//! The user's repository is only read. Local builds never touch the cache
+//! (no lookup, no reuse, no store): a path is no stable identity and an
+//! uncommitted tree is not reproducible. An approved untrusted repository
+//! builds without [`crate::commands::trust::CREDENTIAL_ENV_VARS`], as a
+//! fork PR does.
+
+use std::path::{Path, PathBuf};
+
+use apvm_sites::printable;
+
+use crate::build::BuildResult;
+use crate::build::plugins::Builder;
+use crate::build::progress::{BuildEvent, BuildPhase, ProgressReporter};
+use crate::commands::build::{BuildOutput, BuildRequest, branch_label, short_sha, variants_built};
+use crate::commands::cache;
+use crate::commands::checked_out::{self, CheckedOut, Delivery, build_checked_out};
+use crate::commands::trust::ensure_local_approved;
+use crate::error::{Error, Result};
+use crate::git::{BuildWorkspace, LocalRef, LocalRepo, LocalTrust, Overlay, ResolvedRef};
+use crate::projects::Project;
+
+/// Where a local build's code comes from (set on
+/// [`BuildRequest::local`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalSource {
+    /// A directory inside the repository (its work-tree root is used);
+    /// relative paths resolve against the current directory.
+    pub repo_dir: PathBuf,
+    /// Add the staged, unstaged and untracked (not ignored) changes on top
+    /// of `HEAD`; the request's ref must then resolve to `HEAD`'s commit.
+    pub uncommitted: bool,
+}
+
+impl LocalSource {
+    /// A source for `repo_dir`, committed code only.
+    pub fn new(repo_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            repo_dir: repo_dir.into(),
+            uncommitted: false,
+        }
+    }
+
+    /// Include uncommitted changes (see [`LocalSource::uncommitted`]).
+    #[must_use]
+    pub fn uncommitted(mut self, uncommitted: bool) -> Self {
+        self.uncommitted = uncommitted;
+        self
+    }
+}
+
+/// What a local build was built from (set on [`BuildOutput::local`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalOrigin {
+    /// The repository's absolute work-tree root.
+    pub repo_dir: PathBuf,
+    /// Whether uncommitted changes were included.
+    pub uncommitted: bool,
+}
+
+/// Build `request` from the local repository `source` (see the module
+/// docs for the pipeline).
+///
+/// # Arguments
+///
+/// * `request` - The build request (its `git_ref` is resolved locally;
+///   `no_cache` is irrelevant: nothing is cached)
+/// * `source` - The local repository
+/// * `project` - The registry project being built
+/// * `reporter` - Receives the build events
+/// * `warm_cache` - Must be `false`: a local build can't warm the cache
+///
+/// # Errors
+///
+/// * [`Error::Cache`] - `warm_cache` is set (nothing done).
+/// * [`Error::LocalRepo`] - the directory is unusable, `uncommitted` with a
+///   ref that is not `HEAD`, a partial clone missing objects, an unsafe
+///   symlink in the overlay, or the checkout is not the project's
+///   repository.
+/// * [`Error::LocalRepoNotTrusted`] - an untrusted repository the request
+///   does not approve (nothing cloned or run).
+/// * [`Error::RefNotFound`] / [`Error::Git`] - the ref is missing or refused,
+///   or a git command fails.
+/// * Any version, build or collect error.
+pub(crate) async fn run_local_build(
+    request: &BuildRequest,
+    source: &LocalSource,
+    project: &Project,
+    reporter: &dyn ProgressReporter,
+    warm_cache: bool,
+) -> Result<BuildOutput> {
+    refuse_warm(warm_cache)?;
+    let repo = LocalRepo::open(&source.repo_dir).await?;
+    let local_ref = repo.resolve(&request.git_ref).await?;
+    let resolved = resolved_ref(&request.git_ref, &local_ref);
+    reporter.report(&BuildEvent::ReferenceResolved {
+        resolved: resolved.clone(),
+    });
+    let untrusted = approve(&repo, project, &local_ref.sha, request).await?;
+    let overlay = snapshot(&repo, source.uncommitted, &local_ref.sha, reporter).await?;
+    let workspace = clone(&repo, project, reporter).await?;
+    check_out(&repo, &workspace, &resolved, overlay.as_ref(), reporter).await?;
+    ensure_identity(&repo, project, &workspace.repo_path())?;
+    let origin = LocalOrigin {
+        repo_dir: repo.root().to_path_buf(),
+        uncommitted: source.uncommitted,
+    };
+    build(
+        request, project, &workspace, resolved, untrusted, origin, reporter,
+    )
+    .await
+}
+
+/// Refuse a warm: local builds are never cached.
+///
+/// # Errors
+///
+/// [`Error::Cache`] when `warm_cache` is set.
+fn refuse_warm(warm_cache: bool) -> Result<()> {
+    if warm_cache {
+        return Err(Error::Cache(
+            "local repository builds are never cached, so there is nothing to warm".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The [`ResolvedRef`] reported for a local ref: its kind, its name (a
+/// branch or tag) or full SHA, and the commit. Never a fork.
+///
+/// # Arguments
+///
+/// * `input` - The ref as the user wrote it
+/// * `local` - What it resolved to
+fn resolved_ref(input: &str, local: &LocalRef) -> ResolvedRef {
+    use crate::git::RefSource;
+    let git_ref = match &local.source {
+        RefSource::Branch(name) | RefSource::Tag(name) => name.clone(),
+        _ => local.sha.clone(),
+    };
+    ResolvedRef {
+        input: input.to_string(),
+        source: local.source.clone(),
+        git_ref,
+        commit_sha: Some(local.sha.clone()),
+        fork: None,
+    }
+}
+
+/// Run the trust check and require the request's approval for an
+/// untrusted repository, before anything is cloned or run.
+///
+/// # Returns
+///
+/// Whether the repository is untrusted (approved): its build then runs
+/// without the credential variables.
+///
+/// # Errors
+///
+/// [`Error::LocalRepoNotTrusted`] when untrusted and not approved for
+/// `sha`; [`Error::Git`] when a git read fails (never "trusted").
+async fn approve(
+    repo: &LocalRepo,
+    project: &Project,
+    sha: &str,
+    request: &BuildRequest,
+) -> Result<bool> {
+    let trust = repo.trust(project, sha).await?;
+    ensure_local_approved(&trust, sha, &request.fork_approval)?;
+    Ok(matches!(trust, LocalTrust::Untrusted(_)))
+}
+
+/// With `uncommitted`, check that `sha` is `HEAD`'s commit (the changes
+/// are relative to it), snapshot the changes, and report the paths left
+/// out as [`BuildEvent::Warning`]s.
+///
+/// # Returns
+///
+/// The overlay, or `None` without `uncommitted`.
+///
+/// # Errors
+///
+/// [`Error::LocalRepo`] when `sha` is not `HEAD`'s commit or the snapshot
+/// refuses a symlink; [`Error::Git`] / [`Error::Io`] from the snapshot.
+async fn snapshot(
+    repo: &LocalRepo,
+    uncommitted: bool,
+    sha: &str,
+    reporter: &dyn ProgressReporter,
+) -> Result<Option<Overlay>> {
+    if !uncommitted {
+        return Ok(None);
+    }
+    let head = repo.head_sha().await?;
+    if !head.eq_ignore_ascii_case(sha) {
+        return Err(not_head(repo.root(), sha, &head));
+    }
+    let overlay = repo.snapshot().await?;
+    for warning in overlay.warnings() {
+        reporter.report(&BuildEvent::Warning(warning.to_string()));
+    }
+    Ok(Some(overlay))
+}
+
+/// The [`Error::LocalRepo`] for uncommitted changes asked on top of a ref
+/// that is not `HEAD`.
+fn not_head(root: &Path, sha: &str, head: &str) -> Error {
+    Error::LocalRepo {
+        path: root.to_path_buf(),
+        reason: format!(
+            "has uncommitted changes relative to HEAD ({}), but the ref to build is commit \
+             {}: uncommitted changes can only be built on top of HEAD (build HEAD, or drop \
+             the uncommitted option)",
+            short_sha(head),
+            short_sha(sha)
+        ),
+    }
+}
+
+/// Create the private temp workspace (clone dir named after the registry
+/// repository, never the user's directory) and clone `repo` into it.
+///
+/// # Errors
+///
+/// [`Error::Io`] when the workspace can't be created or restricted;
+/// [`Error::Git`] when the clone fails.
+async fn clone(
+    repo: &LocalRepo,
+    project: &Project,
+    reporter: &dyn ProgressReporter,
+) -> Result<BuildWorkspace> {
+    let root = repo.root().to_string_lossy();
+    let workspace = BuildWorkspace::with_repo_name(&project.name, &root, &project.repo, None)?;
+    workspace.restrict_to_owner()?;
+    reporter.report(&BuildEvent::PhaseStarted {
+        phase: BuildPhase::Clone,
+        message: format!("Cloning local repository '{}'", printable(&root)),
+    });
+    workspace.clone_local(repo).await?;
+    reporter.report(&BuildEvent::PhaseCompleted {
+        phase: BuildPhase::Clone,
+    });
+    Ok(workspace)
+}
+
+/// Check out the resolved commit detached in the clone (verified), then
+/// apply the overlay when there is one (always, even empty: it re-checks
+/// every symlink in the clone).
+///
+/// # Errors
+///
+/// As [`LocalRepo::check_out_in`] and [`Overlay::apply`].
+async fn check_out(
+    repo: &LocalRepo,
+    workspace: &BuildWorkspace,
+    resolved: &ResolvedRef,
+    overlay: Option<&Overlay>,
+    reporter: &dyn ProgressReporter,
+) -> Result<()> {
+    reporter.report(&BuildEvent::PhaseStarted {
+        phase: BuildPhase::Checkout,
+        message: format!(
+            "Checking out {}",
+            printable(&resolved.detailed_description())
+        ),
+    });
+    let clone = workspace.cloned_repository("local check_out()")?;
+    repo.check_out_in(clone, &resolved_sha(resolved)?).await?;
+    if let Some(overlay) = overlay {
+        let stats = overlay.apply(clone.path()).await?;
+        reporter.report(&BuildEvent::Warning(stats.summary()));
+    }
+    reporter.report(&BuildEvent::PhaseCompleted {
+        phase: BuildPhase::Checkout,
+    });
+    Ok(())
+}
+
+/// The commit a locally resolved ref names.
+///
+/// # Errors
+///
+/// [`Error::Git`] when it has none (never for [`resolved_ref`]'s output).
+fn resolved_sha(resolved: &ResolvedRef) -> Result<String> {
+    resolved
+        .commit_sha
+        .clone()
+        .ok_or_else(|| Error::Git("local reference resolved without a commit".into()))
+}
+
+/// Check that the checkout at `checkout` holds the project's identity
+/// files ([`Builder::identity_files`]), so another plugin's repository is
+/// never built as `project`.
+///
+/// # Errors
+///
+/// [`Error::LocalRepo`] (naming `repo`) when the builder declares no
+/// identity files or one is missing (not a regular file).
+fn ensure_identity(repo: &LocalRepo, project: &Project, checkout: &Path) -> Result<()> {
+    let files = project.builder.identity_files();
+    if files.is_empty() {
+        return Err(local_error(
+            repo,
+            format!(
+                "can't be checked: the '{}' builder declares no identity files",
+                project.name
+            ),
+        ));
+    }
+    let missing = missing_files(checkout, &files);
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(local_error(
+        repo,
+        format!(
+            "is not a {} repository: {} missing at the built commit (is it the right \
+             directory?)",
+            project.name,
+            missing.join(", ")
+        ),
+    ))
+}
+
+/// The entries of `files` (repo-relative) that are not regular files under
+/// `root` (symlinks followed).
+fn missing_files<'f>(root: &Path, files: &[&'f str]) -> Vec<&'f str> {
+    files
+        .iter()
+        .copied()
+        .filter(|file| !root.join(file).is_file())
+        .collect()
+}
+
+/// [`Error::LocalRepo`] for `repo`'s root.
+fn local_error(repo: &LocalRepo, reason: String) -> Error {
+    Error::LocalRepo {
+        path: repo.root().to_path_buf(),
+        reason,
+    }
+}
+
+/// Resolve the version from the checkout, build the requested variants
+/// (without credentials when `untrusted`), deliver them to the output
+/// directory and assemble the output (no cache I/O).
+///
+/// # Errors
+///
+/// Any version, build or collect error.
+async fn build(
+    request: &BuildRequest,
+    project: &Project,
+    workspace: &BuildWorkspace,
+    resolved: ResolvedRef,
+    untrusted: bool,
+    origin: LocalOrigin,
+    reporter: &dyn ProgressReporter,
+) -> Result<BuildOutput> {
+    let builder: &dyn Builder = project.builder.as_ref();
+    let checkout = workspace.repo_path();
+    let (commit, commit_short) = workspace
+        .cloned_repository("local build()")?
+        .get_head_commit_pair()
+        .await?;
+    let version = checked_out::resolve_version(
+        &request.project,
+        request.version.as_deref(),
+        builder,
+        &checkout,
+    )?;
+    tracing::info!(
+        "Building {} v{} from {} (local: {})",
+        request.project,
+        version,
+        printable(&resolved.detailed_description()),
+        printable(&origin.repo_dir.to_string_lossy())
+    );
+    let keys = cache::variant_keys(builder, &request.variant_refs());
+    let variants: Vec<&str> = keys.iter().filter_map(|k| k.as_deref()).collect();
+    let spec = CheckedOut {
+        workspace,
+        builder,
+        version: &version,
+        pinned: request.version.is_some(),
+        strip_credentials: untrusted,
+    };
+    let output_dir = request.output_dir.as_path();
+    let built = build_checked_out(&spec, &variants, Delivery::Output(output_dir), reporter).await?;
+    let variants_built = variants_built(&built.artifacts);
+    Ok(BuildOutput {
+        result: BuildResult::new(
+            built.artifacts,
+            output_dir.to_path_buf(),
+            version,
+            variants_built,
+        ),
+        branch: branch_label(&resolved),
+        resolved_ref: resolved,
+        commit,
+        commit_short,
+        version_override: built.version_override,
+        local: Some(origin),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::RefSource;
+
+    const SHA: &str = "c45bc8f0e1d2c3b4a5968778695a4b3c2d1e0f9a";
+
+    #[test]
+    fn a_warm_is_refused_and_a_build_is_not() {
+        assert!(refuse_warm(false).is_ok());
+        let err = refuse_warm(true).unwrap_err();
+        assert!(
+            matches!(&err, Error::Cache(m) if m.contains("never cached")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn resolved_refs_name_branches_and_tags_and_carry_the_commit() {
+        let cases = [
+            (
+                RefSource::Branch("feature/x".into()),
+                "feature/x",
+                "branch 'feature/x'",
+            ),
+            (RefSource::Tag("v1.0".into()), "v1.0", "tag 'v1.0'"),
+            (RefSource::Commit(SHA.into()), SHA, "commit c45bc8f"),
+        ];
+        for (source, git_ref, description) in cases {
+            let local = LocalRef {
+                source: source.clone(),
+                sha: SHA.into(),
+            };
+            let resolved = resolved_ref("input", &local);
+            assert_eq!(resolved.input, "input");
+            assert_eq!(resolved.source, source);
+            assert_eq!(resolved.git_ref, git_ref);
+            assert_eq!(resolved.commit_sha.as_deref(), Some(SHA));
+            assert!(resolved.fork.is_none());
+            assert_eq!(resolved.detailed_description(), description);
+            assert_eq!(resolved_sha(&resolved).unwrap(), SHA);
+        }
+    }
+
+    #[test]
+    fn a_ref_without_a_commit_is_an_error() {
+        let resolved = ResolvedRef {
+            input: "x".into(),
+            source: RefSource::Branch("x".into()),
+            git_ref: "x".into(),
+            commit_sha: None,
+            fork: None,
+        };
+        assert!(matches!(resolved_sha(&resolved), Err(Error::Git(_))));
+    }
+
+    #[test]
+    fn not_head_names_both_commits_and_the_rule() {
+        let other = "a219de90e1d2c3b4a5968778695a4b3c2d1e0f9a";
+        let err = not_head(Path::new("/r"), other, SHA).to_string();
+        assert!(
+            err.starts_with("Local repository '/r' has uncommitted changes"),
+            "{err}"
+        );
+        assert!(err.contains("HEAD (c45bc8f)"), "{err}");
+        assert!(err.contains("commit a219de9"), "{err}");
+    }
+
+    #[test]
+    fn missing_files_lists_what_is_not_a_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("plugin.php"), "x").unwrap();
+        std::fs::create_dir(dir.path().join("dir.php")).unwrap();
+
+        let missing = missing_files(dir.path(), &["plugin.php", "dir.php", "gone.php"]);
+
+        assert_eq!(missing, ["dir.php", "gone.php"]);
+        assert!(missing_files(dir.path(), &["plugin.php"]).is_empty());
+    }
+
+    #[test]
+    fn local_source_defaults_to_committed_code() {
+        let source = LocalSource::new("/r");
+        assert_eq!(source.repo_dir, PathBuf::from("/r"));
+        assert!(!source.uncommitted);
+        assert!(source.uncommitted(true).uncommitted);
+    }
+
+    #[test]
+    fn requests_build_from_the_registry_unless_given_a_local_source() {
+        let request = BuildRequest::new("p", "HEAD", "/out");
+        assert_eq!(request.local, None);
+        let local = request.local(Some(LocalSource::new("/r").uncommitted(true)));
+        assert_eq!(local.local, Some(LocalSource::new("/r").uncommitted(true)));
+        // A warm can't name a local repository.
+        let warm = crate::commands::build::WarmRequest::new("p", "develop").into_build_request();
+        assert_eq!(warm.local, None);
+    }
+}

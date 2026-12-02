@@ -81,8 +81,8 @@ pub use build::progress::{
 pub use build::{ArtifactOrigin, ProducedArtifact, VersionOverride};
 pub use cache_status::CacheStatus;
 pub use commands::{
-    BuildOutput, BuildRequest, ForkApproval, SAFE_VERSION_CHARS, WarmRequest, ensure_fork_approved,
-    ensure_local_approved, is_safe_version,
+    BuildOutput, BuildRequest, ForkApproval, LocalOrigin, LocalSource, SAFE_VERSION_CHARS,
+    WarmRequest, ensure_fork_approved, ensure_local_approved, is_safe_version,
 };
 // Build → package → install (plan §8.1).
 pub use deploy::{
@@ -387,7 +387,9 @@ impl Apvm {
     ///
     /// This is the primary entry point; the `build_from_*` helpers are thin
     /// wrappers over it. See [`BuildRequest`] for the available options
-    /// (version pin, variants, cache control).
+    /// (version pin, variants, cache control, fork approval, and
+    /// [`BuildRequest::local`] to build from a local repository, never
+    /// cached).
     ///
     /// # Returns
     ///
@@ -452,12 +454,20 @@ impl Apvm {
     /// as it is now: opened afresh (see [`Apvm::cache_status`]), with its
     /// status, so an unusable cache is reported as a warning by the build —
     /// then let go of it, so the instance holds no handle between builds.
+    /// A local-repository build ([`BuildRequest::local`]) never opens the
+    /// cache: it neither reads nor writes it, so the cache directory is not
+    /// even created.
     async fn run(
         &self,
         request: BuildRequest,
         reporter: &dyn build::progress::ProgressReporter,
         warm_cache: bool,
     ) -> Result<commands::BuildOutput> {
+        if request.local.is_some() {
+            return commands::BuildCommand::new(&self.github, &self.registry, &self.config, None)
+                .execute(request, reporter, warm_cache)
+                .await;
+        }
         let (store, status) = cache_status::open_cache_async(&self.config).await;
         let outcome =
             commands::BuildCommand::new(&self.github, &self.registry, &self.config, store.clone())
