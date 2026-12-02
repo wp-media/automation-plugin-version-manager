@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use crate::{Error, Result};
 
+mod clone;
 mod overlay;
 mod resolve;
 mod trust;
@@ -33,6 +34,11 @@ const NO_LAZY_FETCH: (&str, &str) = ("GIT_NO_LAZY_FETCH", "1");
 
 /// Config overriding a user's `core.ignoreStat=true` for one command.
 const IGNORE_STAT_OFF: [&str; 2] = ["-c", "core.ignoreStat=false"];
+/// Config keeping a `core.fsmonitor` hook (a command in the repository's
+/// config, which `diff-index` and `ls-files` would run) from running: the
+/// user approves a commit's build scripts, not their config's commands.
+/// Clean/smudge filters stay on (git-lfs needs them).
+const FSMONITOR_OFF: [&str; 2] = ["-c", "core.fsmonitor=false"];
 
 /// A local git work tree, validated by [`LocalRepo::open`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,10 +141,15 @@ fn git_at(dir: &Path) -> tokio::process::Command {
 }
 
 /// [`git_at`] for reading the user's repository: lazy fetches are disabled
-/// too, so a partial clone's missing objects are never fetched into it.
+/// too, so a partial clone's missing objects are never fetched into it, and
+/// so is its `core.fsmonitor` hook ([`FSMONITOR_OFF`]). Every git command
+/// apvm runs in the user's repository is built here, `commit:` lookups
+/// included for consistency (their plumbing, `rev-parse --disambiguate`
+/// and `cat-file -t`, invokes neither the hook nor lazy fetches).
 fn source_git(dir: &Path) -> tokio::process::Command {
     let mut cmd = git_at(dir);
-    cmd.env(NO_LAZY_FETCH.0, NO_LAZY_FETCH.1);
+    cmd.env(NO_LAZY_FETCH.0, NO_LAZY_FETCH.1)
+        .args(FSMONITOR_OFF);
     cmd
 }
 
@@ -376,6 +387,23 @@ mod tests {
         assert!(set.contains(&("GIT_OPTIONAL_LOCKS".into(), Some("0".into()))));
         assert!(set.contains(&("LC_ALL".into(), Some("C".into()))));
         assert!(set.contains(&("GIT_NO_LAZY_FETCH".into(), Some("1".into()))));
+    }
+
+    #[test]
+    fn source_git_also_disables_the_fsmonitor_hook() {
+        let cmd = source_git(Path::new("/r"));
+        let args: Vec<_> = cmd.as_std().get_args().collect();
+        assert_eq!(
+            args,
+            [
+                "-c",
+                "core.ignoreStat=false",
+                "-C",
+                "/r",
+                "-c",
+                "core.fsmonitor=false"
+            ]
+        );
     }
 
     const DATE: &str = "2024-01-01T10:00:00";

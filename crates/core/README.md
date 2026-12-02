@@ -187,6 +187,12 @@ Preflight → Cache → ReleaseDownload
 
 (`ReleaseDownload` is skipped entirely when every requested asset is cached.)
 
+A [local-repository build](#local-repository-builds) never uses the cache or GitHub:
+
+```
+Clone → Checkout → DependencyCheck → PreBuild → Setup → Build → BuildHook → PostBuild → CollectArtifacts
+```
+
 ### `BuildContext`
 
 Shared state for a build operation, carrying the plugin name, version, variants, output directory, and workspace reference.
@@ -265,6 +271,9 @@ pub trait Builder: Send + Sync {
     fn plugin_slug(&self, variant: Option<&str>) -> Option<&'static str>;
     fn variant_marker(&self, variant: &str) -> Option<VariantMarker>;
     fn family_traits(&self) -> Option<FamilyTraits>;
+    // Files a local-repository build requires in its checkout (default: the
+    // version source files; BackWPup: backwpup.php). Empty = local builds refused.
+    fn identity_files(&self) -> Vec<&'static str>;
     // ... build hooks, dependency checks, etc.
 }
 ```
@@ -338,7 +347,9 @@ Operations: clone, fetch, checkout, get commit SHA, list tags, list branches.
 
 A developer's local clone, for local builds. `LocalRepo::open(path)` makes `path` absolute (`std::path::absolute`, no Windows `\\?\` prefix), requires a directory inside a git work tree (not bare, not inside `.git`) and returns its root (`rev-parse --show-toplevel`; a subdirectory or linked worktree resolves to its work-tree root), which must be absolute and valid UTF-8. Never writes to the repository: read-only plumbing with `GIT_OPTIONAL_LOCKS=0` (and `LC_ALL=C`, so git's messages can be matched: a `safe.directory` refusal keeps git's fix command). Errors: `Error::LocalRepo { path, reason }`.
 
-`LocalRepo::resolve(git_ref)` → `LocalRef { source, sha }` (full commit SHA; `source` is `RefSource::Branch`/`Tag`/`Commit`, never a PR or release). `branch:X` → exactly `refs/heads/X`; `tag:X` → exactly `refs/tags/X` (peeled); existence is checked with `show-ref --verify`, so a branch literally named `refs/tags/X` never answers. `commit:X` (7–64 hex) → the commit object (objects only, like remote builds: a ref spelled like it never answers). Bare `X` → tag, else branch, else any revision git resolves to a commit (`HEAD`, `HEAD~2`, `origin/x`, a short SHA): **tag > branch > commit**, while remote builds try a hex-looking name as a commit first; a full 40/64-hex SHA is always the object. Peeling is `rev-parse --verify --quiet --end-of-options <rev>^{commit}`; its `git` calls also set `GIT_NO_LAZY_FETCH=1` (`commit:` lists local objects only, so never fetches). Refused before git, as `Error::Git` with a hint to build PRs without the local repo: `pr:`, `release:`, `tag:` keywords, unknown prefixes, empty input, a leading `-`, control characters, invalid branch/tag names. A missing ref is `Error::RefNotFound`, naming the repository. User input in messages is escaped.
+`LocalRepo::resolve(git_ref)` → `LocalRef { source, sha }` (full commit SHA; `source` is `RefSource::Branch`/`Tag`/`Commit`, never a PR or release). `branch:X` → exactly `refs/heads/X`; `tag:X` → exactly `refs/tags/X` (peeled); existence is checked with `show-ref --verify`, so a branch literally named `refs/tags/X` never answers. `commit:X` (7–64 hex) → the commit object (objects only, like remote builds: a ref spelled like it never answers). Bare `X` → tag, else branch, else any revision git resolves to a commit (`HEAD`, `HEAD~2`, `origin/x`, a short SHA): **tag > branch > commit**, while remote builds try a hex-looking name as a commit first; a full 40/64-hex SHA is always the object. Peeling is `rev-parse --verify --quiet <rev>^{commit}` (no `--end-of-options`, which needs git ≥ 2.30: a revision starting with `-` is refused before git); its `git` calls also set `GIT_NO_LAZY_FETCH=1` (`commit:` lists local objects only, so never fetches). Refused before git, as `Error::Git` with a hint to build PRs without the local repo: `pr:`, `release:`, `tag:` keywords, unknown prefixes, empty input, a leading `-`, control characters, invalid branch/tag names. A missing ref is `Error::RefNotFound`, naming the repository. User input in messages is escaped.
+
+`LocalRepo::clone_into(dest)` makes the build's temporary clone: `git -c clone.rejectShallow=false clone --config core.autocrlf=false --config core.eol=lf --config core.attributesFile= --no-hardlinks --dissociate --no-checkout --origin origin -- <root> <dest>` (overriding a user's `clone.rejectShallow`, which would refuse a shallow source, as a `-c` key that a git without the setting ignores; `core.autocrlf=false`/`core.eol=lf`/`core.attributesFile=` (empty: no global attributes file, XDG default included; the system `$(prefix)/etc/gitattributes` and `$GIT_DIR/info/attributes` are still read) persist in the clone, so a global `autocrlf=true`, `eol=crlf` or `* text eol=crlf` attribute can't build text with CRLF (committed `.gitattributes` `eol=` rules still win; an uncommitted one doesn't, as `git apply` writes the `--uncommitted` patch with the clone's committed attributes; only global config is neutralized: `GIT_CONFIG_COUNT`/`GIT_CONFIG_PARAMETERS` in apvm's environment override these pins) and the normalized uncommitted patch applies; `--origin` overrides a `clone.defaultRemoteName`) (no token, `GIT_NO_LAZY_FETCH=1`, exit status checked), then `git remote remove origin`. The clone shares nothing writable with the user's repository: objects are copied, never hardlinked, no `alternates` is inherited from a `--shared`/`--reference` source, and no remote points back (a build can't `git push` into it). From a **shallow** source git clones through its transport, which copies only what its branches, tags and `HEAD` reach. `check_out_in(clone, sha)` first requires the commit and all its objects (`has_commit`, then `rev-list --objects --no-walk --missing=print`): anything missing is `Error::LocalRepo` with a hint: for a shallow source (`rev-parse --is-shallow-repository`) "build a branch or tag, or run `git fetch --unshallow`", for a shallow partial one (`extensions.partialClone` or a `remote.*.promisor` true; its clone already fails, as the transport can't send unfetched blobs, so any clone failure of such a source keeps git's error plus the same hint, worded "if that reports missing objects" as the failure may be unrelated; for other sources it keeps git's error alone) both `--unshallow` and `--refetch`, else "probably a partial clone; run `git fetch --refetch` or use a full clone" (a partial commit's checkout would silently drop files). Then `checkout --detach <sha>` and `Repository::verify_head`. Every git command in the user's repository runs with `-c core.fsmonitor=false`, so a hook configured there never runs (`commit:` lookups are routed the same way via `expand_commit_with` for consistency; their `rev-parse --disambiguate`/`cat-file -t` never invoke it) (clean/smudge filters stay on, for git-lfs).
 
 ### `RefResolver`
 
@@ -371,7 +382,7 @@ pub struct ResolvedRef {
 
 ### `BuildWorkspace`
 
-Manages a temporary directory for build operations using [`tempfile::TempDir`](https://docs.rs/tempfile/3/tempfile/struct.TempDir.html). The directory is automatically cleaned up when dropped.
+Manages a temporary directory for build operations using [`tempfile::TempDir`](https://docs.rs/tempfile/3/tempfile/struct.TempDir.html). The directory is automatically cleaned up when dropped. `new(namespace, url, token)` names the clone directory after the URL's last segment; `with_repo_name(namespace, source, repo_name, token)` takes the name explicitly (one normal path component, else `Error::Build`): local builds pass the registry repository's name, never the user's directory name, which builders splice into shell commands. `restrict_to_owner()` makes the temp directory `0700` (Unix; `tempfile` creates it with the umask's default, e.g. `0755`); `clone_local(&LocalRepo)` clones through `LocalRepo::clone_into`.
 
 ### Token Resolution
 
@@ -408,7 +419,9 @@ The shared `get_nth_release(owner, repo, index, stable_only)` method underpins t
 
 The high-level build orchestrator, driven by a `BuildRequest` (project, git
 ref, output directory, optional version/variants, the per-call cache
-override `no_cache`, and `fork_approval`). It:
+override `no_cache`, `fork_approval`, and `local: Option<LocalSource>`). A
+request with `local` takes the [local pipeline](#local-repository-builds)
+right after the project/platform/version checks. Otherwise it:
 
 1. Validates the project exists in the registry
 2. Checks if the ref is a release keyword and resolves it via the GitHub API
@@ -430,7 +443,7 @@ Building runs the repository's own scripts (npm, composer) as the user. Code fro
 
 #### Local trust check
 
-`LocalRepo::trust(&project, sha)` → `LocalTrust::Trusted` or `Untrusted(UntrustedRepo { path, origin, reason })` (plan §4.1); not wired into a build yet (plan P2.4). First match wins:
+`LocalRepo::trust(&project, sha)` → `LocalTrust::Trusted` or `Untrusted(UntrustedRepo { path, origin, reason })` (plan §4.1); every [local build](#local-repository-builds) runs it before anything is cloned or run. First match wins:
 
 | Check (read-only git, `GIT_OPTIONAL_LOCKS=0`) | `UntrustedReason` |
 |---|---|
@@ -442,6 +455,19 @@ Building runs the repository's own scripts (npm, composer) as the user. Code fro
 URLs read, with a strict grammar so the host is the one git connects to: `https://[userinfo@]host[:443]/owner/repo`, `ssh://[userinfo@]host[:22]/owner/repo`, `git://host[:9418]/owner/repo`, scp-style `[user@]host:owner/repo`; optional `.git` and trailing `/`; lowercase scheme; userinfo is RFC 3986 unreserved, sub-delims, `:` (not for `ssh://`: no password there, and git splits host:port at its first `:`; scp user: unreserved), never starting with `-`; a `\r` in git's output is kept, so refused. Anything else is foreign (a false prompt is safe): `?`, `#`, `\`, whitespace or non-ASCII anywhere (`https://evil.com#@github.com/…` connects to evil.com), `%` in userinfo (git decodes `ssh://` URLs first: `ssh://evil.com%2f@github.com/…` reaches evil.com), a second `@`, other schemes (`http://`, `file://`) or ports, local paths, extra path segments, other hosts incl. `www.github.com` and GitHub Enterprise. URLs in `origin`/`url` carry no credentials: userinfo is removed before the query and fragment are cut, and a removed part that is not plain userinfo (e.g. contains `%`) shows as `***@`; a tracked remote given as a URL is shown the same way. A short `sha` or any failed git read is `Error::Git`, never trusted. A heuristic, not a boundary: fork code fetched by hand without tracking, merged into another branch, checked out as a detached `HEAD` (`git checkout <PR commit>`), or an older commit of a PR branch is not detected.
 
 `ensure_local_approved(&trust, sha, &approval)` (pure) reuses `ForkApproval`: `Trusted` always passes; untrusted passes with `Any` or `Commit` of exactly `sha` (full, either case; with uncommitted changes still `HEAD`'s commit), else `Error::LocalRepoNotTrusted { path, origin, reason: Box<UntrustedReason>, commit }`. Its message escapes the path, origin, remote and branch.
+
+### Local repository builds
+
+`BuildRequest::new(project, git_ref, out).local(Some(LocalSource::new(dir).uncommitted(bool)))` builds `git_ref` from a local clone (`commands::local_build`, plan §4):
+
+1. `LocalRepo::open(dir)` → `resolve(git_ref)` (local refs only) → `ReferenceResolved` (a `Branch`/`Tag`/`Commit` `ResolvedRef`, never a fork).
+2. `trust` + `ensure_local_approved` with the request's `fork_approval`: an unapproved untrusted repository is `Error::LocalRepoNotTrusted`, before anything is cloned or run.
+3. With `uncommitted`: the ref must be `HEAD`'s commit (else `Error::LocalRepo`, nothing cloned), then `snapshot()`; skipped paths are reported as `Warning`s.
+4. `BuildWorkspace::with_repo_name(project, root, project.repo, None)` + `restrict_to_owner()` + `clone_local` (`Clone` phase), then `check_out_in` (`Checkout` phase), `Overlay::apply` (always with `uncommitted`, even empty: it re-checks every symlink) with its `OverlayStats::summary()` `Warning`.
+5. Identity check: every `Builder::identity_files()` must be a file in the checkout, else `Error::LocalRepo` "…is not a <project> repository"; an empty list is refused too.
+6. Version resolution, optional version override, build and collect to `output_dir` (shared with registry builds: `commands::checked_out`). An approved untrusted repository builds without `CREDENTIAL_ENV_VARS`.
+
+The user's repository is only read. Never cached: no lookup, reuse or store; `Apvm::build` doesn't even open the cache, and `BuildCommand::execute(…, warm_cache = true)` with `local` is `Error::Cache`. No GitHub call and no token (a private project builds without one). `BuildOutput::local = Some(LocalOrigin { repo_dir, uncommitted })` (the work-tree root).
 
 ### `BuildOutput`
 
@@ -455,8 +481,11 @@ pub struct BuildOutput {
     pub commit_short: String,               // 7-char SHA
     pub branch: String,                     // Checked-out branch
     pub version_override: Option<VersionOverride>, // Set if the source version was rewritten
+    pub local: Option<LocalOrigin>,         // Local-repository builds only
 }
 ```
+
+`BuildRequest` and `BuildOutput` are not `#[non_exhaustive]`: struct literals outside the crate must list the 3.4.0 fields (`local`), so prefer `BuildRequest::new` and the setters.
 
 Helper methods: `description()` renders a human-readable summary (e.g.
 `PR #123 (branch: feature/x) @ a1b2c3d`), and `from_cache()` is `true` when every delivered
@@ -578,7 +607,7 @@ All errors use the `Error` enum derived with [thiserror](https://docs.rs/thiserr
 | `Config(String)`           | Invalid configuration                          |
 | `Project(String)`          | Project-level errors                           |
 | `ProjectNotFound(String)`  | Unknown project name                           |
-| `LocalRepo { path, reason }` | Unusable local repository (missing, not a work tree, bare, non-UTF-8 root) |
+| `LocalRepo { path, reason }` | Unusable local repository (missing, not a work tree, bare, non-UTF-8 root), uncommitted changes on a ref that is not `HEAD`, a partial clone missing objects, an unsafe overlay symlink, or not the project's repository (identity files) |
 | `PrivateRepoNoToken`       | Private repo without authentication            |
 | `ForkNotApproved { pr, head_repo, head_label, commit }` | Fork PR without approval ([trust gate](#trust-gate-forkapproval)) |
 | `ForkApprovalStale { pr, approved, current }` | Fork PR approved for another (or an unknown) commit |

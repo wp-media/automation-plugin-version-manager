@@ -4,12 +4,15 @@
 //! (pure: prefixes, keywords, name validation) and [`LocalRepo::lookup`]
 //! (read-only, through [`git_in`]: `show-ref --verify` for an exact
 //! `refs/heads/`/`refs/tags/` ref, object-only [`crate::git::expand_commit`]
-//! for `commit:`, and `rev-parse --verify --quiet --end-of-options
-//! <rev>^{commit}` to peel, where `--end-of-options` keeps any input from
-//! being read as an option). Prefix ideas come from [`crate::git::RefResolver`], but
+//! for `commit:`, and `rev-parse --verify --quiet <rev>^{commit}` to peel;
+//! a revision starting with `-` never reaches git, so it can't be read as an
+//! option without `--end-of-options`, which `rev-parse` only accepts from
+//! git 2.30). Prefix ideas come from [`crate::git::RefResolver`], but
 //! nothing here talks to GitHub: PRs, releases and tag keywords are refused.
 
-use super::{LocalRepo, git_in};
+use std::path::Path;
+
+use super::{LocalRepo, git_in, source_git};
 use crate::git::RefSource;
 use crate::{Error, Result};
 use apvm_sites::printable;
@@ -169,7 +172,8 @@ impl LocalRepo {
     /// matches; [`Error::Git`] when the prefix is ambiguous, names no
     /// commit, or git fails.
     async fn commit(&self, prefix: &str) -> Result<LocalRef> {
-        match crate::git::expand_commit(&self.root, prefix).await {
+        let git = commit_lookup_git(&self.root);
+        match crate::git::expand_commit_with(prefix, &git).await {
             Ok(sha) => Ok(commit_ref(sha.to_ascii_lowercase())),
             Err(Error::RefNotFound(_)) => {
                 Err(self.not_found(&format!("Commit '{}'", printable(prefix))))
@@ -193,19 +197,48 @@ impl LocalRepo {
         }
     }
 
+    /// The full SHA of the commit `HEAD` points at (read-only).
+    ///
+    /// Unlike [`LocalRepo::resolve`]`("HEAD")`, a tag or branch literally
+    /// named `HEAD` never answers.
+    ///
+    /// # Errors
+    /// [`Error::Git`] when `HEAD` names no commit (an unborn branch) or git
+    /// fails.
+    pub(crate) async fn head_sha(&self) -> Result<String> {
+        self.peel("HEAD").await?.ok_or_else(|| {
+            Error::Git(format!(
+                "HEAD of local repository '{}' names no commit (no commits yet?)",
+                self.printable_root()
+            ))
+        })
+    }
+
     /// The commit `rev` leads to, from
-    /// `rev-parse --verify --quiet --end-of-options <rev>^{commit}`.
+    /// `rev-parse --verify --quiet <rev>^{commit}`.
+    ///
+    /// No `--end-of-options` (git ≥ 2.30 only): every caller passes a
+    /// `refs/…` name, `HEAD`, or a bare name [`classify_local_input`]
+    /// accepted (never starting with `-`), and a `rev` starting with `-` is
+    /// refused here anyway, so git never reads it as an option.
     ///
     /// # Returns
     /// The full SHA, or `None` when git reports no such commit (exit 1:
     /// missing, not a commit, or an ambiguous short SHA).
     ///
     /// # Errors
-    /// [`Error::Git`] when git cannot run, fails otherwise, or prints no SHA.
+    /// [`Error::Git`] when `rev` is empty or starts with `-`, git cannot
+    /// run, fails otherwise, or prints no SHA.
     async fn peel(&self, rev: &str) -> Result<Option<String>> {
+        if rev.is_empty() || rev.starts_with('-') {
+            return Err(Error::Git(format!(
+                "refusing to resolve '{}': not a revision",
+                printable(rev)
+            )));
+        }
         let target = format!("{rev}^{{commit}}");
-        let args = ["rev-parse", "--verify", "--quiet", "--end-of-options"];
-        let out = git_in(&self.root, &[&args[..], &[target.as_str()]].concat()).await?;
+        let args = ["rev-parse", "--verify", "--quiet", target.as_str()];
+        let out = git_in(&self.root, &args).await?;
         match out.status.code() {
             Some(0) => parse_sha(&out.stdout).map(Some).ok_or_else(|| {
                 Error::Git(format!(
@@ -277,6 +310,15 @@ impl RefKind {
             Self::Tag => RefSource::Tag(name.to_owned()),
         }
     }
+}
+
+/// The `git` builder for `commit:` lookups in the repository at `root`:
+/// [`source_git`], like every other command run there. Routed for
+/// consistency only: its plumbing (`rev-parse --disambiguate`, `cat-file
+/// -t` on a listed object) invokes neither the fsmonitor hook nor lazy
+/// fetches.
+fn commit_lookup_git(root: &Path) -> impl Fn() -> tokio::process::Command + Sync + '_ {
+    move || source_git(root)
 }
 
 /// A [`LocalRef`] for a commit found by SHA or revision.
@@ -493,6 +535,20 @@ mod tests {
         );
     }
 
+    /// `commit:` lookups use the source builder (fsmonitor off, no lazy
+    /// fetch), like every other command in the user's repository.
+    #[test]
+    fn commit_lookups_are_built_like_every_source_command() {
+        let cmd = commit_lookup_git(Path::new("/r"))();
+        let args: Vec<_> = cmd.as_std().get_args().collect();
+        assert!(args.contains(&std::ffi::OsStr::new("core.fsmonitor=false")));
+        let lazy = cmd
+            .as_std()
+            .get_envs()
+            .any(|(k, v)| k == "GIT_NO_LAZY_FETCH" && v == Some("1".as_ref()));
+        assert!(lazy, "{:?}", cmd.as_std());
+    }
+
     #[tokio::test]
     async fn a_commit_wins_over_a_branch_named_like_its_prefix() {
         let dir = repo();
@@ -625,6 +681,44 @@ mod tests {
         git(dir.path(), &["checkout", "-q", "--detach", "HEAD~1"], DATE);
         let got = resolve(&dir, "HEAD").await.expect("resolve");
         assert_eq!(got, commit_ref(sha(&dir, "main~1")));
+    }
+
+    #[tokio::test]
+    async fn head_sha_ignores_refs_named_head() {
+        let dir = repo();
+        // `git tag HEAD` refuses the name; plumbing writes it anyway.
+        let older = sha(&dir, "HEAD~1");
+        git(dir.path(), &["update-ref", "refs/tags/HEAD", &older], DATE);
+        let opened = LocalRepo::open(dir.path()).await.expect("open");
+        let got = opened.head_sha().await.expect("head");
+        assert_eq!(got, sha(&dir, "main"));
+    }
+
+    #[tokio::test]
+    async fn head_sha_of_an_unborn_branch_is_an_error() {
+        let dir = TempDir::new().expect("temp dir");
+        git(dir.path(), &["init", "--quiet"], DATE);
+        let opened = LocalRepo::open(dir.path()).await.expect("open");
+        let err = opened.head_sha().await.expect_err("unborn");
+        assert!(
+            matches!(&err, Error::Git(m) if m.contains("names no commit")),
+            "{err:?}"
+        );
+    }
+
+    /// `peel` runs without `--end-of-options`, so it must refuse what git
+    /// would read as an option itself, whoever calls it.
+    #[tokio::test]
+    async fn peel_refuses_option_like_revisions_before_git() {
+        let dir = repo();
+        let opened = LocalRepo::open(dir.path()).await.expect("open");
+        for rev in ["-h", "--all", "--output=x", ""] {
+            let err = opened.peel(rev).await.expect_err(rev);
+            assert!(
+                matches!(&err, Error::Git(m) if m.contains("not a revision")),
+                "{rev:?}: {err:?}"
+            );
+        }
     }
 
     #[tokio::test]
