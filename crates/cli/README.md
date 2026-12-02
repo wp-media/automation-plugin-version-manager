@@ -147,8 +147,10 @@ skip-worktree are built as committed (warning); only committed
 permissions, so a clone that may not hold the registry repository's code asks
 first, like a fork PR, before anything is cloned or run: no `origin`, an
 `origin` (after `insteadOf`) other than `github.com/<owner>/<repo>`, or a local
-branch at the built commit that tracks a PR ref (`gh pr checkout`) or a remote
-that is not the plugin's repository. apvm prints e.g. `⚠  /src/wp-rocket is not
+branch at the built commit that tracks a PR ref or a remote that is not the
+plugin's repository (`gh pr checkout` of a fork PR sets up the second if the fork
+is already a remote or the PR allows edits by maintainers, else the first; both
+ask). apvm prints e.g. `⚠  /src/wp-rocket is not
 a clone of wp-media/wp-rocket (origin: https://github.com/jay23606/wp-rocket).`,
 what that means and the commit, then `Build it? [y/N]`; a yes approves that
 commit for this run (with `--uncommitted`: `HEAD`); if the ref moved meanwhile,
