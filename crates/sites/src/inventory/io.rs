@@ -870,8 +870,8 @@ fn poll_lock(
 }
 
 impl Drop for InventoryLock {
-    /// Release the lock (closing the file would too; this makes it prompt
-    /// and explicit).
+    /// Release the lock. Closing the file alone would not while a spawned
+    /// child briefly holds a copy of the descriptor (until its exec).
     fn drop(&mut self) {
         let _ = self.file.unlock();
     }
