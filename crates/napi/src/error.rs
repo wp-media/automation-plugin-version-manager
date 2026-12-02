@@ -8,7 +8,7 @@
 //! directly. Instead, we provide conversion functions that are used at call sites
 //! via `.map_err()`.
 
-use napi::bindgen_prelude::{JsObjectValue, JsValue, Unknown};
+use napi::bindgen_prelude::{JsObjectValue, JsValue, Null, Unknown};
 use napi::{Env, Property, Status, ValueType};
 
 /// Whether a JS exception is pending in `env`.
@@ -113,6 +113,53 @@ fn describe_thrown(value: &Unknown<'_>) -> Option<String> {
     }
 }
 
+/// The value of an extra property of a JS `Error` ([`js_error_with`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ErrorProp {
+    /// A string.
+    Text(String),
+    /// A number (exact up to 2^53, as every JS number).
+    Number(u64),
+    /// `null`: a value that is unknown.
+    Null,
+}
+
+impl ErrorProp {
+    /// A string, or `null` for `None`.
+    ///
+    /// # Arguments
+    ///
+    /// * `value` - The string, when known
+    pub(crate) fn text_or_null(value: Option<&str>) -> Self {
+        value.map_or(Self::Null, |text| Self::Text(text.to_string()))
+    }
+
+    /// This value as the property of `name`.
+    ///
+    /// # Arguments
+    ///
+    /// * `env` - The env of the current JS thread
+    /// * `name` - The property's name
+    ///
+    /// # Errors
+    ///
+    /// When the JS value cannot be created (a VM shutting down).
+    fn property(&self, env: &Env, name: &str) -> napi::Result<Property> {
+        let property = Property::new().with_utf8_name(name)?;
+        match self {
+            Self::Text(text) => property.with_napi_value(env, text.as_str()),
+            // Never a JS `BigInt` (napi's `u64`): a plain number, exact for
+            // every value a property here holds (PR numbers).
+            Self::Number(number) => property.with_napi_value(env, *number as f64),
+            Self::Null => property.with_napi_value(env, Null),
+        }
+    }
+}
+
+/// The extra properties of a JS `Error`: each one's camelCase name (never
+/// `code` or `message`) and value.
+pub(crate) type ErrorProps = Vec<(&'static str, ErrorProp)>;
+
 /// A JS `Error` with `message` and a custom `code`, as a `napi::Error` that
 /// throws (or rejects a promise with) that very object, so `code` survives.
 ///
@@ -128,8 +175,9 @@ pub(crate) fn js_error(env: &Env, code: &str, message: &str) -> napi::Error {
     js_error_with(env, code, message, &[])
 }
 
-/// [`js_error`] with more string properties, defined as `code` is (e.g.
-/// `log`: the run log of a call that failed after it started).
+/// [`js_error`] with more properties, defined as `code` is (e.g. `log`:
+/// the run log of a call that failed after it started; `prNumber`: the
+/// fork PR of a `ForkNotApproved`).
 ///
 /// # Arguments
 ///
@@ -141,7 +189,7 @@ pub(crate) fn js_error_with(
     env: &Env,
     code: &str,
     message: &str,
-    extra: &[(&str, &str)],
+    extra: &[(&str, ErrorProp)],
 ) -> napi::Error {
     let build = || -> napi::Result<napi::Error> {
         let mut error = env.create_error(napi::Error::new(Status::GenericFailure, message))?;
@@ -151,11 +199,7 @@ pub(crate) fn js_error_with(
                 .with_napi_value(env, code)?,
         ];
         for (name, value) in extra {
-            properties.push(
-                Property::new()
-                    .with_utf8_name(name)?
-                    .with_napi_value(env, *value)?,
-            );
+            properties.push(value.property(env, name)?);
         }
         error.define_properties(&properties)?;
         Ok(napi::Error::from(error.to_unknown()))
@@ -238,7 +282,8 @@ pub(crate) fn pascal_case(snake: &str) -> String {
 /// - `ProjectNotFound`, `RepositoryNotFound`, `LocalRepo` → `InvalidArg`
 /// - `PrivateRepoNoToken` → `InvalidArg` (with descriptive message)
 /// - `ForkNotApproved`, `ForkApprovalStale` → `InvalidArg` (an unapproved
-///   fork PR; retried with an approval of its current commit)
+///   fork PR; retried with an approval of its current commit); their
+///   `err.code` is their own name where [`core_error_code`] applies
 /// - `Config` → `InvalidArg`
 /// - `GitHub` → `GenericFailure`
 /// - `Git`, `RefNotFound`, `Build` → `GenericFailure`
@@ -332,7 +377,9 @@ fn deploy_status(err: &apvm_core::DeployError) -> Status {
 /// for site and deploy errors (PascalCase, plan §11: `PackageInvalid`,
 /// `ConfirmationRequired`, `VariantConflict` from either crate,
 /// `SshUnreachable`, …; `InvalidArg` for bad input, the other variant rules
-/// included), else the [`core_error_status`] name.
+/// included), the variant's name for the errors a caller retries with an
+/// approval (`ForkNotApproved`, `ForkApprovalStale`: their details are
+/// [`core_error_props`]), else the [`core_error_status`] name.
 ///
 /// # Arguments
 ///
@@ -350,19 +397,72 @@ pub(crate) fn core_error_code(err: &apvm_core::Error) -> String {
         }
         apvm_core::Error::Sites(inner) => sites_error_code(inner.code()),
         apvm_core::Error::Deploy(inner) => pascal_case(inner.code()),
+        apvm_core::Error::ForkNotApproved { .. } => FORK_NOT_APPROVED.to_string(),
+        apvm_core::Error::ForkApprovalStale { .. } => FORK_APPROVAL_STALE.to_string(),
         _ => status.as_ref().to_string(),
     }
 }
 
+/// `err.code` of a fork PR the caller did not approve.
+pub(crate) const FORK_NOT_APPROVED: &str = "ForkNotApproved";
+
+/// `err.code` of a fork PR approved for another commit than its head.
+pub(crate) const FORK_APPROVAL_STALE: &str = "ForkApprovalStale";
+
+/// The extra JS `Error` properties of an [`apvm_core::Error`]: what a
+/// caller needs to retry it, raw (not escaped: they are data, not text to
+/// print), `null` when unknown. None for most errors.
+///
+/// - `ForkNotApproved`: `prNumber`, `headRepo` (`owner/repo`), `headLabel`
+///   (`owner:branch`), `commit` (the full SHA `approvedForkCommit` must
+///   name).
+/// - `ForkApprovalStale`: `prNumber`, `approved` (as the caller gave it),
+///   `current` (the PR's head SHA).
+///
+/// # Arguments
+///
+/// * `err` - The core error
+pub(crate) fn core_error_props(err: &apvm_core::Error) -> ErrorProps {
+    match err {
+        apvm_core::Error::ForkNotApproved {
+            pr,
+            head_repo,
+            head_label,
+            commit,
+        } => vec![
+            ("prNumber", ErrorProp::Number(*pr)),
+            ("headRepo", ErrorProp::text_or_null(head_repo.as_deref())),
+            ("headLabel", ErrorProp::text_or_null(head_label.as_deref())),
+            ("commit", ErrorProp::text_or_null(commit.as_deref())),
+        ],
+        apvm_core::Error::ForkApprovalStale {
+            pr,
+            approved,
+            current,
+        } => vec![
+            ("prNumber", ErrorProp::Number(*pr)),
+            ("approved", ErrorProp::Text(approved.clone())),
+            ("current", ErrorProp::text_or_null(current.as_deref())),
+        ],
+        _ => Vec::new(),
+    }
+}
+
 /// An [`apvm_core::Error`] as a JS `Error` whose `code` is
-/// [`core_error_code`] and whose message is the error's.
+/// [`core_error_code`], whose message is the error's and whose other
+/// properties are [`core_error_props`].
 ///
 /// # Arguments
 ///
 /// * `env` - The env of the current JS thread
 /// * `err` - The core error
 pub(crate) fn core_js_error(env: &Env, err: &apvm_core::Error) -> napi::Error {
-    js_error(env, &core_error_code(err), &err.to_string())
+    js_error_with(
+        env,
+        &core_error_code(err),
+        &err.to_string(),
+        &core_error_props(err),
+    )
 }
 
 /// Classify an [`apvm_storage::Error`] into an N-API [`Status`].
@@ -425,28 +525,6 @@ mod tests {
             apvm_core::Error::PrivateRepoNoToken {
                 repo: "wp-media/backwpup-pro".to_string(),
             },
-            apvm_core::Error::ForkNotApproved {
-                pr: 9172,
-                head_repo: Some("someone/wp-rocket".to_string()),
-                head_label: Some("someone:feature".to_string()),
-                commit: Some("c".repeat(40)),
-            },
-            apvm_core::Error::ForkNotApproved {
-                pr: 9172,
-                head_repo: None,
-                head_label: None,
-                commit: None,
-            },
-            apvm_core::Error::ForkApprovalStale {
-                pr: 9172,
-                approved: "a".repeat(40),
-                current: Some("c".repeat(40)),
-            },
-            apvm_core::Error::ForkApprovalStale {
-                pr: 9172,
-                approved: "a".repeat(40),
-                current: None,
-            },
             apvm_core::Error::Config("bad".to_string()),
             apvm_core::Error::ReleaseNotFound {
                 tag: "v9".to_string(),
@@ -470,6 +548,130 @@ mod tests {
                 path: PathBuf::from("/missing.zip"),
             }),
         ]
+    }
+
+    /// A fork PR without approval, its details known.
+    fn fork_not_approved() -> apvm_core::Error {
+        apvm_core::Error::ForkNotApproved {
+            pr: 9172,
+            head_repo: Some("someone/wp-rocket".to_string()),
+            head_label: Some("someone:feature".to_string()),
+            commit: Some("c".repeat(40)),
+        }
+    }
+
+    /// A fork PR approved for an older commit, its head known.
+    fn fork_approval_stale() -> apvm_core::Error {
+        apvm_core::Error::ForkApprovalStale {
+            pr: 9172,
+            approved: "a".repeat(40),
+            current: Some("c".repeat(40)),
+        }
+    }
+
+    /// Errors fixed by retrying with an approval: status `InvalidArg`, a
+    /// code of their own.
+    fn approval_errors() -> Vec<(apvm_core::Error, &'static str)> {
+        vec![
+            (fork_not_approved(), "ForkNotApproved"),
+            (
+                apvm_core::Error::ForkNotApproved {
+                    pr: 9172,
+                    head_repo: None,
+                    head_label: None,
+                    commit: None,
+                },
+                "ForkNotApproved",
+            ),
+            (fork_approval_stale(), "ForkApprovalStale"),
+            (
+                apvm_core::Error::ForkApprovalStale {
+                    pr: 9172,
+                    approved: "a".repeat(40),
+                    current: None,
+                },
+                "ForkApprovalStale",
+            ),
+        ]
+    }
+
+    #[test]
+    fn approval_errors_are_invalid_arg_with_their_own_code() {
+        for (err, code) in approval_errors() {
+            assert_eq!(core_error_status(&err), Status::InvalidArg, "{err}");
+            assert_eq!(core_error_code(&err), code, "{err}");
+        }
+    }
+
+    #[test]
+    fn fork_not_approved_carries_what_a_retry_needs() {
+        let text = |value: &str| ErrorProp::Text(value.to_string());
+        assert_eq!(
+            core_error_props(&fork_not_approved()),
+            vec![
+                ("prNumber", ErrorProp::Number(9172)),
+                ("headRepo", text("someone/wp-rocket")),
+                ("headLabel", text("someone:feature")),
+                ("commit", text(&"c".repeat(40))),
+            ]
+        );
+        let unknown = apvm_core::Error::ForkNotApproved {
+            pr: 1,
+            head_repo: None,
+            head_label: None,
+            commit: None,
+        };
+        assert_eq!(
+            core_error_props(&unknown),
+            vec![
+                ("prNumber", ErrorProp::Number(1)),
+                ("headRepo", ErrorProp::Null),
+                ("headLabel", ErrorProp::Null),
+                ("commit", ErrorProp::Null),
+            ]
+        );
+    }
+
+    #[test]
+    fn fork_approval_stale_carries_both_commits() {
+        assert_eq!(
+            core_error_props(&fork_approval_stale()),
+            vec![
+                ("prNumber", ErrorProp::Number(9172)),
+                ("approved", ErrorProp::Text("a".repeat(40))),
+                ("current", ErrorProp::Text("c".repeat(40))),
+            ]
+        );
+        // Raw, as given: data for the caller, never escaped or shortened.
+        let stale = apvm_core::Error::ForkApprovalStale {
+            pr: 2,
+            approved: "abc\u{1b}".to_string(),
+            current: None,
+        };
+        assert_eq!(
+            core_error_props(&stale),
+            vec![
+                ("prNumber", ErrorProp::Number(2)),
+                ("approved", ErrorProp::Text("abc\u{1b}".to_string())),
+                ("current", ErrorProp::Null),
+            ]
+        );
+    }
+
+    #[test]
+    fn other_errors_have_no_extra_properties() {
+        for err in caller_errors().iter().chain(&environment_errors()) {
+            assert!(core_error_props(err).is_empty(), "{err}");
+        }
+    }
+
+    #[test]
+    fn text_or_null_maps_unknown_to_null() {
+        assert_eq!(ErrorProp::text_or_null(None), ErrorProp::Null);
+        assert_eq!(
+            ErrorProp::text_or_null(Some("")),
+            ErrorProp::Text(String::new())
+        );
     }
 
     /// Errors only reportable or retryable: a JS `GenericFailure`.
