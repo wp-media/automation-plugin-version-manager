@@ -148,8 +148,9 @@ pub struct WarmRequest {
     pub git_ref: String,
     /// Variants to warm; empty means the builder's default set (all).
     pub variants: Vec<String>,
-    /// Approval to warm code that is not from the project's registry
-    /// repository (a fork PR). Default [`ForkApproval::Deny`].
+    /// Kept for API compatibility; no effect for a fork PR, whose warm is
+    /// always refused with [`Error::Cache`] (fork builds are never cached).
+    /// Default [`ForkApproval::Deny`].
     pub fork_approval: ForkApproval,
 }
 
@@ -180,8 +181,9 @@ impl WarmRequest {
         self
     }
 
-    /// Approve (or not) warming code that is not from the project's
-    /// registry repository (see [`ForkApproval`]).
+    /// Set [`fork_approval`](Self::fork_approval). Kept for API
+    /// compatibility: a fork PR warm is always refused with
+    /// [`Error::Cache`], whatever the approval.
     #[must_use]
     pub fn fork_approval(mut self, approval: ForkApproval) -> Self {
         self.fork_approval = approval;
@@ -199,7 +201,8 @@ impl WarmRequest {
     ///   an output directory;
     /// - `no_cache = false` — warming must consult and populate the cache.
     ///
-    /// `fork_approval` carries over unchanged: warming is gated like a build.
+    /// `fork_approval` carries over unchanged, though a fork PR warm is
+    /// refused before the gate (fork builds are never cached).
     pub(crate) fn into_build_request(self) -> BuildRequest {
         BuildRequest {
             project: self.project,
@@ -606,59 +609,173 @@ fn storable_version(version: &str) -> Option<String> {
 ///
 /// A bare `git checkout <name>` prefers a tag over a same-named branch that
 /// exists only on origin, so `branch:v1.0` would build tag `v1.0`'s commit.
-/// Branches (including a PR's head branch) and tags are therefore checked
-/// out by their fully qualified refs. A commit is first expanded among the
-/// clone's commit objects (never refs): its pre-clone resolution trusts the
-/// input unverified when the GitHub API is unavailable, and `git checkout
-/// deadbeef` would otherwise build a branch or tag of that name.
+/// Branches and tags are therefore checked out by their fully qualified
+/// refs. A commit is first expanded among the clone's commit objects (never
+/// refs): its pre-clone resolution trusts the input unverified when the
+/// GitHub API is unavailable, and `git checkout deadbeef` would otherwise
+/// build a branch or tag of that name. A PR is checked out from
+/// `refs/pull/<N>/head`, never by its head branch name
+/// ([`checkout_pull_request`]). Commit and PR checkouts are verified
+/// ([`Repository::verify_head`]); a branch or tag may legitimately move
+/// between resolving and fetching, so it is not pinned.
 ///
 /// # Arguments
 ///
-/// * `repo` - The cloned (and fetched) repository
+/// * `workspace` - The workspace holding the cloned (and fetched) repository
+///   (its token authenticates the PR fetch)
 /// * `resolved` - The reference resolved before cloning
+/// * `reporter` - Receives the warning when a same-repo PR moved
 ///
 /// # Errors
 ///
-/// [`Error::Git`] when the ref is missing or the checkout fails, or when
-/// `resolved` is a fork PR ([`refuse_fork_pull_request`]).
-async fn checkout_resolved(repo: &Repository, resolved: &ResolvedRef) -> Result<()> {
-    refuse_fork_pull_request(resolved)?;
+/// [`Error::Git`] when the repository is not cloned, the ref is missing,
+/// the checkout fails, or HEAD is not the commit to build.
+async fn checkout_resolved(
+    workspace: &BuildWorkspace,
+    resolved: &ResolvedRef,
+    reporter: &dyn ProgressReporter,
+) -> Result<()> {
+    let repo = workspace.cloned_repository("checkout_resolved()")?;
     match &resolved.source {
-        RefSource::Branch(_) | RefSource::PullRequest(_) => {
-            repo.checkout_origin_branch(&resolved.git_ref).await
+        RefSource::Branch(_) => repo.checkout_origin_branch(&resolved.git_ref).await,
+        RefSource::PullRequest(number) => {
+            let head_sha = resolved.commit_sha.as_deref();
+            let is_fork = resolved.fork.is_some();
+            checkout_pull_request(workspace, *number, head_sha, is_fork, reporter).await
         }
         RefSource::Tag(_) => repo.checkout_tag(&resolved.git_ref).await,
         RefSource::Commit(_) => {
             let full_sha = expand_commit(repo.path(), &resolved.git_ref).await?;
-            repo.checkout_detached(&full_sha).await
+            repo.checkout_detached(&full_sha).await?;
+            repo.verify_head(&full_sha).await
         }
         // Releases are downloaded, never cloned; kept total for safety.
         RefSource::Release(_) => repo.checkout(&resolved.git_ref).await,
     }
 }
 
-/// Refuse to check out a fork PR (`resolved.fork` set).
+/// Check out PR `number` detached, from `refs/pull/<N>/head` (which GitHub
+/// keeps on the base repo for every PR: fork or not, open, closed or
+/// merged, branch deleted or not), and verify HEAD.
 ///
-/// Its head branch is not on origin, and checking out a same-named origin
-/// branch would build the wrong code under the PR's name. Interim guard until
-/// PRs are checked out from `refs/pull/<N>/head`: called at the top of
-/// `run_clone_build` (before cloning) and again in `checkout_resolved`.
-/// Reached only by a fork PR the caller approved (the trust gate,
-/// [`ensure_fork_approved`], refuses the others before the cache) whose
-/// build is not fully cached.
+/// Fetches the head ref ([`BuildWorkspace::fetch_pull_request`]), picks the
+/// commit ([`pull_request_target`]), checks it out and verifies HEAD is that
+/// commit, so nothing is built from a lookalike.
+///
+/// # Arguments
+///
+/// * `workspace` - The workspace holding the cloned repository
+/// * `number` - The PR number
+/// * `head_sha` - The PR's head commit as resolved (and, for a fork,
+///   approved), when known
+/// * `is_fork` - Whether the PR comes from a fork
+/// * `reporter` - Receives the warning when a same-repo PR moved
 ///
 /// # Errors
 ///
-/// [`Error::Git`] naming the PR and the fork (label, else repo) when
-/// `resolved` is a fork PR; `Ok(())` otherwise.
-fn refuse_fork_pull_request(resolved: &ResolvedRef) -> Result<()> {
-    let Some(fork) = &resolved.fork else {
+/// [`Error::Git`] when the fetch or checkout fails, when a fork PR's
+/// `head_sha` is not available (never build an unapproved commit), or when
+/// HEAD is not the picked commit.
+async fn checkout_pull_request(
+    workspace: &BuildWorkspace,
+    number: u64,
+    head_sha: Option<&str>,
+    is_fork: bool,
+    reporter: &dyn ProgressReporter,
+) -> Result<()> {
+    workspace.fetch_pull_request(number).await?;
+    let repo = workspace.cloned_repository("checkout_pull_request()")?;
+    let target = pull_request_target(repo, number, head_sha, is_fork, reporter).await?;
+    repo.checkout_detached(&target).await?;
+    repo.verify_head(&target).await
+}
+
+/// The commit to build for PR `number` once its head ref is fetched:
+/// `head_sha` when the clone has it; otherwise the fetched head
+/// (`refs/apvm/pull/<N>`), with a [`BuildEvent::Warning`] when `head_sha`
+/// was known (the PR moved since it was resolved, or GitHub's ref lags
+/// behind its API), and an error instead for a fork PR.
+///
+/// # Arguments
+///
+/// * `repo` - The clone, with the PR's head ref fetched
+/// * `number` - The PR number
+/// * `head_sha` - The PR's head commit as resolved, when known
+/// * `is_fork` - Whether the PR comes from a fork
+/// * `reporter` - Receives the warning
+///
+/// # Returns
+///
+/// The full SHA to check out.
+///
+/// # Errors
+///
+/// [`Error::Git`] when `head_sha` is not a full SHA, when a fork PR's
+/// `head_sha` is missing from the clone (its approval is bound to that
+/// commit), or when the fetched ref names no commit.
+async fn pull_request_target(
+    repo: &Repository,
+    number: u64,
+    head_sha: Option<&str>,
+    is_fork: bool,
+    reporter: &dyn ProgressReporter,
+) -> Result<String> {
+    if let Some(sha) = head_sha {
+        if repo.has_commit(sha).await? {
+            return Ok(sha.to_string());
+        }
+        if is_fork {
+            return Err(Error::Git(format!(
+                "PR #{number}: the fetched refs/pull/{number}/head doesn't contain resolved \
+                 commit {} (the PR was pushed to, or GitHub hasn't updated the ref yet); a \
+                 fork PR builds only the commit it was resolved and approved at: re-run to \
+                 resolve it again",
+                short_sha(sha)
+            )));
+        }
+    }
+    let tip = repo.commit_of(&Repository::pull_head_ref(number)).await?;
+    if head_sha.is_some() {
+        reporter.report(&BuildEvent::Warning(format!(
+            "PR #{number} moved since it was resolved; building its current head {}",
+            short_sha(&tip)
+        )));
+    }
+    Ok(tip)
+}
+
+/// The first 7 characters of a SHA (the whole value when shorter).
+///
+/// # Arguments
+///
+/// * `sha` - A commit SHA (ASCII hex)
+fn short_sha(sha: &str) -> &str {
+    sha.get(..7).unwrap_or(sha)
+}
+
+/// Refuse to warm the cache with a fork PR, before the trust gate: fork
+/// builds are never stored ([`trust::is_cacheable`]), so a fork warm gains
+/// nothing (anything cached at its commit came from a non-fork build) and
+/// asking for an approval first would only lead to this refusal.
+///
+/// # Arguments
+///
+/// * `resolved` - The reference to build
+/// * `warm_cache` - Whether this run only warms the cache
+///
+/// # Errors
+///
+/// [`Error::Cache`] naming the PR and the fork when warming a fork PR;
+/// `Ok(())` otherwise.
+fn refuse_fork_warm(resolved: &ResolvedRef, warm_cache: bool) -> Result<()> {
+    let Some(fork) = resolved.fork.as_ref().filter(|_| warm_cache) else {
         return Ok(());
     };
     // Escaped: the label and repo come from GitHub.
     let origin = crate::error::fork_origin(fork.head_label.as_deref(), fork.head_repo.as_deref());
-    Err(Error::Git(format!(
-        "{} comes from a fork ({origin}); building fork PRs is not supported yet",
+    Err(Error::Cache(format!(
+        "{} comes from a fork ({origin}); fork builds are never cached, so there is \
+         nothing to warm: build it instead",
         resolved.source.description()
     )))
 }
@@ -851,15 +968,15 @@ impl<'a> BuildCommand<'a> {
     /// 2. Early GitHub resolution (`try_early_resolve_github_ref`).
     /// 3. Release refs short-circuit to `download_release`.
     /// 4. Reference resolution (`resolve_reference`), reported as
-    ///    [`BuildEvent::ReferenceResolved`], then the trust gate
+    ///    [`BuildEvent::ReferenceResolved`]; a fork PR warm is refused here
+    ///    (fork builds are never cached), then the trust gate
     ///    ([`ensure_fork_approved`] with the request's [`ForkApproval`]): an
     ///    unapproved fork PR stops here, before the cache.
     /// 5. Pre-clone cache fast path (`try_cache_fast_path`) — a full hit
     ///    returns here without cloning.
     /// 6. Clone → checkout → build → collect (`run_clone_build`), which also
-    ///    does post-checkout partial reuse and best-effort cache warming. An
-    ///    approved fork PR is still refused there before cloning (interim,
-    ///    until PRs are checked out from `refs/pull/<N>/head`).
+    ///    does post-checkout partial reuse and best-effort cache warming (both
+    ///    skipped for an approved fork PR, which is never cached).
     ///
     /// # Warm mode
     ///
@@ -960,20 +1077,21 @@ impl<'a> BuildCommand<'a> {
     /// then serve it from the cache or clone and build it (steps 4–6 of
     /// [`execute`](Self::execute)).
     ///
-    /// The trust gate ([`ensure_fork_approved`]) runs right after
-    /// [`BuildEvent::ReferenceResolved`] and **before** the cache fast path,
-    /// so build and warm share it and even a fully cached fork PR needs the
-    /// request's approval. The cache itself holds no trust: it is safe only
-    /// while fork builds are never stored (plan P1.6 requirement). Interim (until PRs are checked out from
-    /// `refs/pull/<N>/head`): an approved fork PR is served only from a full
-    /// cache hit; otherwise `run_clone_build` still refuses it before
-    /// cloning.
+    /// A fork PR warm is refused first ([`refuse_fork_warm`]: fork builds are
+    /// never cached). The trust gate ([`ensure_fork_approved`]) then runs
+    /// right after [`BuildEvent::ReferenceResolved`] and **before** the cache
+    /// fast path, so even a fully cached fork PR needs the request's
+    /// approval. The cache itself holds no trust: reading a full
+    /// hit for an approved fork commit is safe only because fork builds are
+    /// never stored (`run_clone_build`, [`trust::is_cacheable`]), so
+    /// anything cached at that commit was built from the registry repo.
     ///
     /// # Errors
     ///
+    /// [`Error::Cache`] when warming a fork PR, and
     /// [`Error::ForkNotApproved`] / [`Error::ForkApprovalStale`] from the
-    /// gate (nothing served, cloned or run); otherwise any error of
-    /// `run_clone_build`.
+    /// gate (in both cases nothing served, cloned or run); otherwise any
+    /// error of `run_clone_build`.
     async fn build_resolved(
         &self,
         request: &BuildRequest,
@@ -989,12 +1107,14 @@ impl<'a> BuildCommand<'a> {
             resolved: resolved.clone(),
         });
 
+        // A fork warm could only be dropped: refuse it before asking for an
+        // approval that could not help.
+        refuse_fork_warm(&resolved, warm_cache)?;
+
         // Trust gate: a fork PR needs the caller's approval for this exact
         // commit, even when that commit is cached. Fork-built code can't
         // reach the cache by another path (`commit:<sha>`, partial reuse)
-        // only because fork builds are never stored (cache keys hold no
-        // trust; a hard requirement for plan P1.6, which first lets them
-        // build).
+        // because fork builds are never stored (cache keys hold no trust).
         ensure_fork_approved(&resolved, &request.fork_approval)?;
 
         // 5. Pre-clone cache fast path (cases A/B/C). On a full hit the
@@ -1202,7 +1322,7 @@ impl<'a> BuildCommand<'a> {
                 tracing::debug!(
                     "Using early-resolved ref: {} → {}",
                     resolved.source.description(),
-                    resolved.git_ref
+                    apvm_sites::printable(&resolved.git_ref)
                 );
                 Ok(resolved)
             }
@@ -1224,8 +1344,9 @@ impl<'a> BuildCommand<'a> {
                 });
                 let resolved = result?;
                 tracing::info!(
-                    "Resolved '{git_ref}' to {} without cloning{}",
-                    resolved.detailed_description(),
+                    "Resolved '{}' to {} without cloning{}",
+                    apvm_sites::printable(git_ref),
+                    apvm_sites::printable(&resolved.detailed_description()),
                     resolved
                         .commit_sha
                         .as_deref()
@@ -1255,13 +1376,16 @@ impl<'a> BuildCommand<'a> {
     /// to copy them into the cache, and the returned artifacts are then
     /// re-pointed at their canonical in-cache paths.
     ///
+    /// An (approved) fork PR is built from the exact commit it was approved
+    /// at ([`checkout_resolved`] verifies HEAD before anything else), without
+    /// apvm's credential variables ([`trust::CREDENTIAL_ENV_VARS`]), and
+    /// never touches the cache after checkout: no partial reuse, no store
+    /// ([`trust::is_cacheable`]).
+    ///
     /// # Errors
     ///
-    /// [`Error::Git`] for a fork PR, before any clone or progress event
-    /// (`refuse_fork_pull_request`; such a PR got here only approved);
-    /// otherwise any clone, checkout, build, collect or cache error. Once
-    /// fork PRs can be checked out, their build commands run without apvm's
-    /// credential variables ([`trust::CREDENTIAL_ENV_VARS`]).
+    /// Any clone, checkout (including a HEAD that is not the commit to
+    /// build), build, collect or cache error.
     async fn run_clone_build(
         &self,
         request: &BuildRequest,
@@ -1270,9 +1394,6 @@ impl<'a> BuildCommand<'a> {
         reporter: &dyn ProgressReporter,
         warm_cache: bool,
     ) -> Result<BuildOutput> {
-        // Fail before cloning; `checkout_resolved` checks again (defense in
-        // depth).
-        refuse_fork_pull_request(&resolved)?;
         let output_dir = request.output_dir.as_path();
         let builder = project_info.builder.as_ref();
         let variants = request.variant_refs();
@@ -1294,14 +1415,18 @@ impl<'a> BuildCommand<'a> {
             phase: BuildPhase::Clone,
         });
 
-        let repo = workspace.repository();
+        let repo = workspace.cloned_repository("run_clone_build()")?;
 
         // Prepare repository for checkout (clean state). Reset FIRST to avoid
         // checkout failures due to uncommitted changes.
         // https://git-scm.com/docs/git-checkout#_description
         reporter.report(&BuildEvent::PhaseStarted {
             phase: BuildPhase::Checkout,
-            message: format!("Checking out {}", resolved.detailed_description()),
+            // Escaped: a PR's label comes from GitHub (the CLI prints raw).
+            message: format!(
+                "Checking out {}",
+                apvm_sites::printable(&resolved.detailed_description())
+            ),
         });
         tracing::debug!(
             "Resetting repository and switching to default branch '{}'",
@@ -1312,8 +1437,9 @@ impl<'a> BuildCommand<'a> {
         repo.reset_hard().await?;
         workspace.pull().await?;
 
-        // Checkout the resolved ref (by its exact kind, never a lookalike).
-        checkout_resolved(repo, &resolved).await?;
+        // Checkout the resolved ref (by its exact kind, never a lookalike;
+        // commits and PRs verified), before any cache reuse or build step.
+        checkout_resolved(&workspace, &resolved, reporter).await?;
 
         // Commit SHA after checkout — authoritative record of what was built.
         let (commit, commit_short) = repo.get_head_commit_pair().await?;
@@ -1333,7 +1459,7 @@ impl<'a> BuildCommand<'a> {
             "Building {} v{} from {}",
             request.project,
             resolved_version,
-            resolved.detailed_description()
+            apvm_sites::printable(&resolved.detailed_description())
         );
         if variants.is_empty() {
             tracing::info!("Building all variants");
@@ -1344,14 +1470,16 @@ impl<'a> BuildCommand<'a> {
         let branch = branch_label(&resolved);
         tracing::debug!(
             "Checked out {} at commit {}",
-            resolved.git_ref,
+            apvm_sites::printable(&resolved.git_ref),
             commit_short
         );
 
         // Post-checkout partial reuse (behavior-matrix cases D/E/F). Now that
         // the authoritative version + commit are known, copy whichever
         // requested variants are already cached and build only the rest.
-        let caching = self.caching_enabled(request);
+        // Never for a fork PR: its build must not touch the cache.
+        let cacheable = trust::is_cacheable(&resolved);
+        let caching = cacheable && self.caching_enabled(request);
         let keys = cache::variant_keys(builder, &variants);
         let (reused, to_build) = if let (true, Some(store)) = (caching, self.store.clone()) {
             reporter.report(&BuildEvent::PhaseStarted {
@@ -1479,7 +1607,11 @@ impl<'a> BuildCommand<'a> {
         // in the workspace and copied in here), and the returned build lets us
         // re-point the delivered artifacts at their stable in-cache paths before
         // the workspace is dropped.
-        if let Some(store) = self.store.clone() {
+        //
+        // A fork PR's build is never stored (cache keys hold no trust).
+        if !cacheable {
+            tracing::debug!("fork PR build: not stored in the cache");
+        } else if let Some(store) = self.store.clone() {
             let stored = cache::store_build(
                 store,
                 output.to_build_metadata(&request.project),
@@ -1615,7 +1747,12 @@ impl<'a> BuildCommand<'a> {
         match pr_result {
             Ok(pr) => {
                 let resolved = ResolvedRef::from_pull_request(&pr, trimmed);
-                tracing::info!("{} found: '{}'", resolved.detailed_description(), pr.title);
+                // Escaped: the label and title come from GitHub.
+                tracing::info!(
+                    "{} found: '{}'",
+                    apvm_sites::printable(&resolved.detailed_description()),
+                    apvm_sites::printable(&pr.title)
+                );
                 Ok(Some(resolved))
             }
             Err(e) => {
@@ -2452,17 +2589,15 @@ mod tests {
 
     #[tokio::test]
     async fn the_fork_gate_runs_before_the_cache_fast_path() {
-        for warm in [false, true] {
-            let (result, events) = build_fork(ForkApproval::Deny, true, warm).await;
-            assert!(
-                matches!(&result, Err(Error::ForkNotApproved { pr: 9172, commit: Some(c), .. }) if c == TEST_SHA),
-                "a full cache hit must not stand in for an approval: {result:?}"
-            );
-            // The reference is reported first (front ends show which PR it
-            // is), and nothing after it: no cache check, no clone.
-            assert_eq!(events.len(), 1, "{events:?}");
-            assert!(matches!(events[0], BuildEvent::ReferenceResolved { .. }));
-        }
+        let (result, events) = build_fork(ForkApproval::Deny, true, false).await;
+        assert!(
+            matches!(&result, Err(Error::ForkNotApproved { pr: 9172, commit: Some(c), .. }) if c == TEST_SHA),
+            "a full cache hit must not stand in for an approval: {result:?}"
+        );
+        // The reference is reported first (front ends show which PR it
+        // is), and nothing after it: no cache check, no clone.
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(matches!(events[0], BuildEvent::ReferenceResolved { .. }));
     }
 
     #[tokio::test]
@@ -2483,36 +2618,44 @@ mod tests {
             ForkApproval::Commit(TEST_SHA.to_string()),
             ForkApproval::Any,
         ];
-        for (approval, warm) in approvals
-            .into_iter()
-            .flat_map(|a| [(a.clone(), false), (a, true)])
-        {
-            let (result, _) = build_fork(approval.clone(), true, warm).await;
-            let output = result.unwrap_or_else(|e| panic!("{approval:?} warm={warm}: {e}"));
-            assert!(output.from_cache(), "{approval:?} warm={warm}");
+        for approval in approvals {
+            let (result, _) = build_fork(approval.clone(), true, false).await;
+            let output = result.unwrap_or_else(|e| panic!("{approval:?}: {e}"));
+            assert!(output.from_cache(), "{approval:?}");
         }
     }
 
     #[tokio::test]
-    async fn an_approved_uncached_fork_is_still_refused_before_cloning() {
-        // Interim, until PRs are checked out from `refs/pull/<N>/head`.
-        let (result, events) = build_fork(ForkApproval::Any, false, false).await;
-        match result {
-            Err(Error::Git(message)) => {
-                assert!(message.contains("not supported yet"), "{message}");
-            }
-            other => panic!("expected the interim refusal, got {other:?}"),
-        }
-        let cloned = events.iter().any(|event| {
-            matches!(
-                event,
-                BuildEvent::PhaseStarted {
-                    phase: BuildPhase::Clone,
-                    ..
+    async fn every_fork_warm_is_refused_before_the_trust_gate() {
+        // Fork builds are never stored, so a warm gains nothing (a cached
+        // commit came from a non-fork build): refused whatever the approval
+        // and the cache, before asking for an approval or cloning.
+        let approvals = [
+            ForkApproval::Deny,
+            ForkApproval::Commit(TEST_SHA.to_string()),
+            ForkApproval::Any,
+        ];
+        for (approval, cached) in approvals
+            .into_iter()
+            .flat_map(|a| [(a.clone(), false), (a, true)])
+        {
+            let (result, events) = build_fork(approval.clone(), cached, true).await;
+            match result {
+                Err(Error::Cache(message)) => {
+                    assert!(
+                        message.contains("PR #9172 comes from a fork (jay23606:feature)"),
+                        "{message}"
+                    );
+                    assert!(message.contains("nothing to warm"), "{message}");
                 }
-            )
-        });
-        assert!(!cloned, "nothing may be cloned: {events:?}");
+                other => {
+                    panic!("{approval:?} cached={cached}: expected the warm refusal, got {other:?}")
+                }
+            }
+            // Only the reference was reported: no cache check, no clone.
+            assert_eq!(events.len(), 1, "{approval:?} cached={cached}: {events:?}");
+            assert!(matches!(events[0], BuildEvent::ReferenceResolved { .. }));
+        }
     }
 
     #[tokio::test]
@@ -3721,10 +3864,19 @@ mod tests {
     // Checking out the resolved ref in the clone
     // =========================================================================
 
+    /// A cloned and fetched workspace of `origin` (a `file://` remote).
+    async fn cloned_workspace(origin: &TempDir) -> BuildWorkspace {
+        use crate::git::testutil::file_url;
+        let workspace = BuildWorkspace::new("test", &file_url(origin), None).unwrap();
+        workspace.clone_repo().await.unwrap();
+        workspace.fetch().await.unwrap();
+        workspace
+    }
+
     /// A fresh clone of a fixture origin with a branch named `deadbeef` — a
     /// SHA-looking name that no object in the repo starts with.
-    async fn clone_with_hex_named_branch() -> (TempDir, TempDir, crate::git::Repository) {
-        use crate::git::testutil::{file_url, git, git_stdout, make_remote_repo};
+    async fn clone_with_hex_named_branch() -> (TempDir, BuildWorkspace) {
+        use crate::git::testutil::{git, git_stdout, make_remote_repo};
         let origin = make_remote_repo();
         git(
             origin.path(),
@@ -3736,11 +3888,8 @@ mod tests {
             git_stdout(origin.path(), &["rev-parse", "--disambiguate=deadbeef"]).is_empty(),
             "fixture precondition: no object starts with deadbeef"
         );
-        let holder = TempDir::new().unwrap();
-        let repo = crate::git::Repository::clone(&file_url(&origin), &holder.path().join("c"))
-            .await
-            .unwrap();
-        (origin, holder, repo)
+        let workspace = cloned_workspace(&origin).await;
+        (origin, workspace)
     }
 
     /// A `Commit` source as pre-clone resolution yields it when the GitHub API
@@ -3759,10 +3908,11 @@ mod tests {
     async fn an_unverified_commit_never_checks_out_a_same_named_branch() {
         // `git checkout deadbeef` would happily create and build the branch;
         // a commit source must match a commit object or fail.
-        let (_origin, _holder, repo) = clone_with_hex_named_branch().await;
+        let (_origin, workspace) = clone_with_hex_named_branch().await;
+        let repo = workspace.repository();
         let head_before = repo.get_head_commit().await.unwrap();
 
-        let err = checkout_resolved(&repo, &unverified_commit("deadbeef"))
+        let err = checkout_resolved(&workspace, &unverified_commit("deadbeef"), &NullReporter)
             .await
             .unwrap_err();
 
@@ -3773,133 +3923,543 @@ mod tests {
         assert_eq!(repo.get_head_commit().await.unwrap(), head_before);
     }
 
-    /// A fork PR resolved without a label: its `git_ref` is the head branch
-    /// name, which here also names an origin branch (`deadbeef`).
-    fn fork_pr_named_like_origin_branch(fork: crate::git::ForkInfo) -> ResolvedRef {
-        ResolvedRef {
-            input: "pr:1177".to_string(),
-            source: RefSource::PullRequest(1177),
-            git_ref: "deadbeef".to_string(),
-            commit_sha: Some("a219de9".to_string()),
-            fork: Some(fork),
-        }
-    }
-
-    #[tokio::test]
-    async fn a_fork_pr_never_checks_out_a_same_named_origin_branch() {
-        // V3: origin's `deadbeef` branch must not be built as the fork's PR.
-        use crate::git::testutil::git_stdout;
-        let (_origin, _holder, repo) = clone_with_hex_named_branch().await;
-        let head_before = repo.get_head_commit().await.unwrap();
-        assert_ne!(
-            git_stdout(repo.path(), &["rev-parse", "refs/remotes/origin/deadbeef"]),
-            head_before,
-            "fixture precondition: the branch is not HEAD's commit"
-        );
-        let resolved = fork_pr_named_like_origin_branch(crate::git::ForkInfo {
-            head_repo: None,
-            head_label: None,
-        });
-
-        let err = checkout_resolved(&repo, &resolved).await.unwrap_err();
-
-        assert!(matches!(err, Error::Git(_)), "{err:?}");
-        assert_eq!(
-            err.to_string(),
-            "Git error: PR #1177 comes from a fork (deleted or unknown repository); \
-             building fork PRs is not supported yet"
-        );
-        assert_eq!(repo.get_head_commit().await.unwrap(), head_before);
-        assert_ne!(repo.current_branch().await.unwrap(), "deadbeef");
-    }
-
-    /// Counts reported events, to prove nothing started.
-    #[derive(Default)]
-    struct CountingReporter(std::sync::atomic::AtomicUsize);
-
-    impl ProgressReporter for CountingReporter {
-        fn report(&self, _: &BuildEvent) {
-            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
-    }
-
-    #[tokio::test]
-    async fn run_clone_build_refuses_a_fork_pr_before_cloning() {
-        // The repo URL doesn't exist: reaching the clone would fail with a
-        // clone error and report a `Clone` phase first.
-        let missing = TempDir::new().unwrap();
-        let mut project = single_output_project("test", Box::new(TestBuilder));
-        project.repo_url = format!("file://{}/nope.git", missing.path().display());
-        let mut registry = ProjectRegistry::new();
-        registry.register(project);
-        let config = Config::new(missing.path().join("cache"));
-        let github = GitHubClient::anonymous().unwrap();
-        let cmd = BuildCommand::new(&github, &registry, &config, None);
-        let out = TempDir::new().unwrap();
-        let request = BuildRequest::new("test", "pr:1177", out.path());
-        let resolved = fork_pr_named_like_origin_branch(crate::git::ForkInfo {
-            head_repo: None,
-            head_label: Some("me:develop".to_string()),
-        });
-        let reporter = CountingReporter::default();
-
-        let err = cmd
-            .run_clone_build(
-                &request,
-                registry.get("test").unwrap(),
-                resolved,
-                &reporter,
-                false,
-            )
-            .await
-            .unwrap_err();
-
-        assert!(
-            err.to_string().contains("comes from a fork (me:develop)"),
-            "{err}"
-        );
-        assert_eq!(reporter.0.load(std::sync::atomic::Ordering::SeqCst), 0);
-    }
-
-    #[test]
-    fn refuse_fork_pull_request_names_the_label_else_the_repo() {
-        let message = |head_label: Option<&str>, head_repo: Option<&str>| {
-            let fork = crate::git::ForkInfo {
-                head_label: head_label.map(str::to_string),
-                head_repo: head_repo.map(str::to_string),
-            };
-            refuse_fork_pull_request(&fork_pr_named_like_origin_branch(fork))
-                .unwrap_err()
-                .to_string()
-        };
-        assert!(message(Some("me:develop"), Some("me/r")).contains("(me:develop)"));
-        assert!(message(None, Some("me/r")).contains("(me/r)"));
-        // GitHub-controlled names are escaped (no terminal reordering).
-        let evil = message(Some("me:a\u{202e}b"), None);
-        assert!(evil.contains("(me:a\\u{202e}b)"), "{evil:?}");
-        // Same-repo PRs and other sources pass.
-        assert!(refuse_fork_pull_request(&unverified_commit("deadbeef")).is_ok());
-        let same_repo = ResolvedRef {
-            fork: None,
-            ..fork_pr_named_like_origin_branch(crate::git::ForkInfo {
-                head_repo: None,
-                head_label: None,
-            })
-        };
-        assert!(refuse_fork_pull_request(&same_repo).is_ok());
-    }
-
     #[tokio::test]
     async fn an_abbreviated_commit_is_checked_out_detached_at_the_full_sha() {
         use crate::git::testutil::git_stdout;
-        let (_origin, _holder, repo) = clone_with_hex_named_branch().await;
+        let (_origin, workspace) = clone_with_hex_named_branch().await;
+        let repo = workspace.repository();
         let full = git_stdout(repo.path(), &["rev-parse", "v1.0.0"]);
 
-        checkout_resolved(&repo, &unverified_commit(&full[..8]))
+        checkout_resolved(&workspace, &unverified_commit(&full[..8]), &NullReporter)
             .await
             .unwrap();
 
         assert_eq!(repo.get_head_commit().await.unwrap(), full);
         assert_eq!(repo.current_branch().await.unwrap(), "HEAD", "detached");
+    }
+
+    /// PR `number` resolved at `head_sha`, from a fork (labelled
+    /// `me:<git_ref>`) or from the base repo, as `from_pull_request` builds
+    /// it.
+    fn pull_request(number: u64, git_ref: &str, head_sha: Option<&str>, fork: bool) -> ResolvedRef {
+        ResolvedRef {
+            input: format!("pr:{number}"),
+            source: RefSource::PullRequest(number),
+            git_ref: git_ref.to_string(),
+            commit_sha: head_sha.map(str::to_string),
+            fork: fork.then(|| crate::git::ForkInfo {
+                head_repo: Some("me/repo".to_string()),
+                head_label: Some(format!("me:{git_ref}")),
+            }),
+        }
+    }
+
+    /// Records every reported event.
+    #[derive(Default)]
+    struct Recorder(std::sync::Mutex<Vec<BuildEvent>>);
+
+    impl ProgressReporter for Recorder {
+        fn report(&self, event: &BuildEvent) {
+            self.0.lock().unwrap().push(event.clone());
+        }
+    }
+
+    impl Recorder {
+        /// The text of every reported [`BuildEvent::Warning`].
+        fn warnings(&self) -> Vec<String> {
+            let events = self.0.lock().unwrap();
+            let warnings = events.iter().filter_map(|event| match event {
+                BuildEvent::Warning(text) => Some(text.clone()),
+                _ => None,
+            });
+            warnings.collect()
+        }
+    }
+
+    /// `checkout_resolved` of `resolved` in `workspace`, with its warnings.
+    async fn check_out(
+        workspace: &BuildWorkspace,
+        resolved: &ResolvedRef,
+    ) -> (Result<()>, Vec<String>) {
+        let reporter = Recorder::default();
+        let result = checkout_resolved(workspace, resolved, &reporter).await;
+        (result, reporter.warnings())
+    }
+
+    #[tokio::test]
+    async fn a_pr_on_no_branch_is_checked_out_detached_at_its_head() {
+        // (a) A fork's head is on no origin branch, only on refs/pull/N/head.
+        use crate::git::testutil::{make_bare_remote_repo, set_pull_head};
+        for fork in [true, false] {
+            let origin = make_bare_remote_repo();
+            let head = set_pull_head(origin.path(), 7, "fork work");
+            let workspace = cloned_workspace(&origin).await;
+
+            let (result, warnings) =
+                check_out(&workspace, &pull_request(7, "feature", Some(&head), fork)).await;
+
+            result.unwrap_or_else(|e| panic!("fork={fork}: {e}"));
+            assert!(warnings.is_empty(), "{warnings:?}");
+            let repo = workspace.repository();
+            assert_eq!(repo.get_head_commit().await.unwrap(), head);
+            assert_eq!(repo.current_branch().await.unwrap(), "HEAD", "detached");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pr_named_like_an_origin_branch_builds_the_pr_commit() {
+        // (b) V3: fork branch `develop` must not build origin's `develop`.
+        use crate::git::testutil::{git, git_stdout, make_bare_remote_repo, set_pull_head};
+        let origin = make_bare_remote_repo();
+        git(
+            origin.path(),
+            &["branch", "develop", "v1.0.0"],
+            "2025-01-01T00:00:00",
+        );
+        let head = set_pull_head(origin.path(), 1177, "fork develop");
+        let workspace = cloned_workspace(&origin).await;
+        let repo = workspace.repository();
+        let origin_develop = git_stdout(repo.path(), &["rev-parse", "origin/develop"]);
+        assert_ne!(origin_develop, head, "fixture");
+
+        let (result, _) = check_out(
+            &workspace,
+            &pull_request(1177, "develop", Some(&head), true),
+        )
+        .await;
+
+        result.unwrap();
+        assert_eq!(repo.get_head_commit().await.unwrap(), head);
+        assert_ne!(repo.current_branch().await.unwrap(), "develop");
+    }
+
+    /// An origin whose PR 7 was force-pushed after it was resolved: the
+    /// resolved head (`.1`) is on no ref, so no clone has it; the current
+    /// head is `.2`.
+    fn force_pushed_pr_origin() -> (TempDir, String, String) {
+        use crate::git::testutil::{make_bare_remote_repo, set_pull_head};
+        let origin = make_bare_remote_repo();
+        let resolved = set_pull_head(origin.path(), 7, "first push");
+        let current = set_pull_head(origin.path(), 7, "force push");
+        (origin, resolved, current)
+    }
+
+    #[tokio::test]
+    async fn a_moved_same_repo_pr_builds_its_current_head_with_one_warning() {
+        // (c) Same-repo PR: the resolved head is gone; build the fetched tip.
+        let (origin, resolved, current) = force_pushed_pr_origin();
+        let workspace = cloned_workspace(&origin).await;
+
+        let (result, warnings) = check_out(
+            &workspace,
+            &pull_request(7, "feature", Some(&resolved), false),
+        )
+        .await;
+
+        result.unwrap();
+        assert_eq!(
+            workspace.repository().get_head_commit().await.unwrap(),
+            current
+        );
+        assert_eq!(
+            warnings,
+            [format!(
+                "PR #7 moved since it was resolved; building its current head {}",
+                &current[..7]
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_moved_fork_pr_is_refused_not_built_at_its_current_head() {
+        // (c) Fork PR: the approval is bound to the resolved head; the
+        // fetched tip is unapproved code.
+        let (origin, resolved, _) = force_pushed_pr_origin();
+        let workspace = cloned_workspace(&origin).await;
+        let repo = workspace.repository();
+        let head_before = repo.get_head_commit().await.unwrap();
+
+        let (result, warnings) = check_out(
+            &workspace,
+            &pull_request(7, "feature", Some(&resolved), true),
+        )
+        .await;
+
+        let err = result.unwrap_err();
+        assert!(matches!(err, Error::Git(_)), "{err:?}");
+        let message = err.to_string();
+        assert!(
+            message.contains(&format!(
+                "PR #7: the fetched refs/pull/7/head doesn't contain resolved commit {} \
+                 (the PR was pushed to, or GitHub hasn't updated the ref yet)",
+                &resolved[..7]
+            )),
+            "{message}"
+        );
+        assert!(message.contains("re-run to resolve it again"), "{message}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(repo.get_head_commit().await.unwrap(), head_before);
+    }
+
+    #[tokio::test]
+    async fn a_pr_without_a_known_head_builds_the_fetched_tip_silently() {
+        // (d) Defensive: octocrab's `sha` is required, but stay total.
+        let (origin, _, current) = force_pushed_pr_origin();
+        for fork in [false, true] {
+            let workspace = cloned_workspace(&origin).await;
+
+            let (result, warnings) =
+                check_out(&workspace, &pull_request(7, "feature", None, fork)).await;
+
+            result.unwrap_or_else(|e| panic!("fork={fork}: {e}"));
+            assert!(warnings.is_empty(), "fork={fork}: {warnings:?}");
+            assert_eq!(
+                workspace.repository().get_head_commit().await.unwrap(),
+                current
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_missing_pr_head_ref_or_a_short_head_sha_fails() {
+        use crate::git::testutil::{make_bare_remote_repo, set_pull_head};
+        let origin = make_bare_remote_repo();
+        let head = set_pull_head(origin.path(), 7, "fork work");
+        let workspace = cloned_workspace(&origin).await;
+
+        let (result, _) = check_out(&workspace, &pull_request(8, "x", Some(&head), true)).await;
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("PR #8 head not found on origin"), "{err}");
+
+        // A prefix could name another object: never trusted as the head.
+        let (result, _) =
+            check_out(&workspace, &pull_request(7, "x", Some(&head[..7]), false)).await;
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("is not a full commit SHA"), "{err}");
+    }
+
+    /// Install a `post-checkout` hook in `repo` that moves HEAD to `commit`
+    /// behind git's back (a stand-in for anything that makes the checkout
+    /// end elsewhere). Written by `sh`, so this process never holds the
+    /// executable open for writing (Linux `ETXTBSY`).
+    #[cfg(unix)]
+    fn move_head_after_checkout(repo: &Repository, commit: &str) {
+        let hook = repo.path().join(".git/hooks/post-checkout");
+        let script = format!("#!/bin/sh\ngit update-ref --no-deref HEAD {commit}\n");
+        let status = std::process::Command::new("sh")
+            .args(["-c", r#"printf '%s' "$1" > "$2" && chmod +x "$2""#, "sh"])
+            .arg(script)
+            .arg(&hook)
+            .status()
+            .unwrap();
+        assert!(status.success(), "hook not installed");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_checkout_that_ends_elsewhere_fails_verification() {
+        // (e) `verify_head` stops a PR or commit build on a lookalike: the
+        // error comes from the checkout step, before any reuse or build.
+        use crate::git::testutil::{git_stdout, make_bare_remote_repo, set_pull_head};
+        let origin = make_bare_remote_repo();
+        let head = set_pull_head(origin.path(), 7, "fork work");
+        let workspace = cloned_workspace(&origin).await;
+        let repo = workspace.repository();
+        let lookalike = git_stdout(repo.path(), &["rev-parse", "v1.0.0^{commit}"]);
+        move_head_after_checkout(repo, &lookalike);
+        let commit = git_stdout(repo.path(), &["rev-parse", "v2.0.0^{commit}"]);
+
+        let cases = [
+            (pull_request(7, "feature", Some(&head), true), head.clone()),
+            (unverified_commit(&commit), commit.clone()),
+        ];
+        for (resolved, expected) in cases {
+            let (result, _) = check_out(&workspace, &resolved).await;
+
+            let err = result.unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("Git error: checked out {lookalike} but expected {expected}")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_checkout_needs_a_cloned_workspace() {
+        let workspace = BuildWorkspace::new("test", "file:///nowhere", None).unwrap();
+
+        let (result, _) = check_out(&workspace, &unverified_commit("deadbeef")).await;
+
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("called before clone_repo()"), "{err}");
+    }
+
+    #[test]
+    fn warming_is_refused_for_fork_prs_only() {
+        let fork = pull_request(7, "a\u{202e}b", Some(TEST_SHA), true);
+        let err = refuse_fork_warm(&fork, true).unwrap_err().to_string();
+        // GitHub-controlled names are escaped (no terminal reordering).
+        assert!(err.contains("(me:a\\u{202e}b)"), "{err:?}");
+        assert!(refuse_fork_warm(&fork, false).is_ok(), "a build");
+        let same_repo = pull_request(7, "x", Some(TEST_SHA), false);
+        assert!(refuse_fork_warm(&same_repo, true).is_ok());
+        assert!(refuse_fork_warm(&unverified_commit("deadbeef"), true).is_ok());
+    }
+
+    #[test]
+    fn short_sha_keeps_seven_characters_at_most() {
+        assert_eq!(short_sha(TEST_SHA), "a1b2c3d");
+        assert_eq!(short_sha("abc"), "abc");
+    }
+
+    // =========================================================================
+    // Fork builds never reach the cache
+    // =========================================================================
+
+    /// Packages the checked-out `f` file as the artifact.
+    struct SourceBuilder;
+
+    impl Builder for SourceBuilder {
+        fn version_requirement(&self) -> VersionRequirement {
+            VersionRequirement::Required
+        }
+        fn setup_commands(&self) -> Vec<BuildStep> {
+            vec![]
+        }
+        fn build_commands(&self, _: &BuildContext, _: &str, _: &[&str]) -> Vec<BuildStep> {
+            vec![BuildStep::new("package", "cp f plugin.zip")]
+        }
+        fn artifacts(
+            &self,
+            _: &BuildContext,
+            _: &str,
+            _: &[&str],
+        ) -> crate::Result<Vec<BuildArtifact>> {
+            Ok(vec![BuildArtifact {
+                variant_id: None,
+                source_path: "plugin.zip".to_string(),
+                target_name: "plugin.zip".to_string(),
+            }])
+        }
+    }
+
+    /// Every path under `dir` (recursively) whose file name contains
+    /// `needle`.
+    fn paths_named(dir: &std::path::Path, needle: &str) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let mut pending = vec![dir.to_path_buf()];
+        while let Some(next) = pending.pop() {
+            for entry in std::fs::read_dir(&next).unwrap() {
+                let path = entry.unwrap().path();
+                if path
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().contains(needle))
+                {
+                    found.push(path.clone());
+                }
+                if path.is_dir() {
+                    pending.push(path);
+                }
+            }
+        }
+        found
+    }
+
+    /// Build PR 7 of `origin` (resolved at `head`, from a fork or not,
+    /// approved with [`ForkApproval::Any`]) through `build_resolved` with a
+    /// store in `cache`, then ask for `commit:<head>` through the fast path.
+    ///
+    /// # Returns
+    ///
+    /// The PR build's output, the store, and whether the commit request hit.
+    async fn build_pr_then_request_its_commit(
+        origin: &TempDir,
+        head: &str,
+        fork: bool,
+        cache: &TempDir,
+    ) -> (BuildOutput, Arc<ArtifactStore>, bool) {
+        use crate::git::testutil::file_url;
+        let store = Arc::new(ArtifactStore::open(cache.path()).unwrap());
+        let mut project = single_output_project("test", Box::new(SourceBuilder));
+        project.repo_url = file_url(origin);
+        let mut registry = ProjectRegistry::new();
+        registry.register(project);
+        let config = Config::new(cache.path().to_path_buf());
+        let github = GitHubClient::anonymous().unwrap();
+        let cmd = BuildCommand::new(&github, &registry, &config, Some(Arc::clone(&store)));
+        let project_info = registry.get("test").unwrap();
+        let version = Some("1.0.0".to_string());
+
+        let out = TempDir::new().unwrap();
+        let request = BuildRequest::new("test", "pr:7", out.path())
+            .version(version.clone())
+            .fork_approval(ForkApproval::Any);
+        let resolved = pull_request(7, "feature", Some(head), fork);
+        let output = cmd
+            .build_resolved(&request, project_info, resolved, &NullReporter, false)
+            .await
+            .unwrap();
+        assert!(out.path().join("plugin.zip").is_file(), "delivered");
+
+        let later = TempDir::new().unwrap();
+        let commit_request =
+            BuildRequest::new("test", format!("commit:{head}"), later.path()).version(version);
+        let commit_ref = ResolvedRef {
+            input: format!("commit:{head}"),
+            source: RefSource::Commit(head.to_string()),
+            git_ref: head.to_string(),
+            commit_sha: Some(head.to_string()),
+            fork: None,
+        };
+        let hit = cmd
+            .try_cache_fast_path(
+                &commit_request,
+                project_info,
+                &commit_ref,
+                &NullReporter,
+                false,
+            )
+            .await
+            .is_some();
+        (output, store, hit)
+    }
+
+    #[tokio::test]
+    async fn an_approved_fork_build_is_never_stored_in_the_cache() {
+        // (f) A stored fork build would be served unapproved to
+        // `commit:<sha>` (no fork, no gate) or by partial reuse.
+        use crate::git::testutil::{make_bare_remote_repo, set_pull_head};
+        let origin = make_bare_remote_repo();
+        let head = set_pull_head(origin.path(), 7, "fork work");
+        let cache = TempDir::new().unwrap();
+
+        let (output, store, hit) =
+            build_pr_then_request_its_commit(&origin, &head, true, &cache).await;
+
+        assert_eq!(output.commit, head, "built the approved commit");
+        assert!(!output.from_cache());
+        assert!(
+            store
+                .find_by_commit("test", "1.0.0", &head)
+                .unwrap()
+                .is_none(),
+            "no cache row"
+        );
+        assert!(
+            store.list_builds(None, None).unwrap().is_empty(),
+            "no row at all"
+        );
+        assert_eq!(paths_named(cache.path(), &head[..7]), Vec::<PathBuf>::new());
+        assert!(!hit, "a later commit:<sha> request must miss");
+    }
+
+    /// Build PR 7 of `origin`, resolved without a head SHA (so the pre-clone
+    /// fast path can't run and only post-checkout partial reuse could use
+    /// the cache), approved with [`ForkApproval::Any`], over a store already
+    /// holding a reusable build of its fetched `tip`.
+    ///
+    /// # Returns
+    ///
+    /// The output and the delivered `plugin.zip`'s bytes.
+    async fn build_pr_over_a_cached_copy(
+        origin: &TempDir,
+        tip: &str,
+        fork: bool,
+    ) -> (BuildOutput, Vec<u8>) {
+        use crate::git::testutil::file_url;
+        let cache = TempDir::new().unwrap();
+        let store = Arc::new(ArtifactStore::open(cache.path()).unwrap());
+        let src = TempDir::new().unwrap();
+        let file = src.path().join("plugin.zip");
+        std::fs::write(&file, b"cached-plugin-bytes").unwrap();
+        let metadata = BuildMetadata::new(
+            "test",
+            "1.0.0",
+            apvm_storage::BuildSource::Commit(tip.to_string()),
+            tip,
+            None,
+        );
+        let artifact = SourceArtifact {
+            variant_id: None,
+            path: file,
+            target_name: "plugin.zip".to_string(),
+        };
+        store.store(&metadata, &[artifact]).unwrap();
+        let mut project = single_output_project("test", Box::new(SourceBuilder));
+        project.repo_url = file_url(origin);
+        let mut registry = ProjectRegistry::new();
+        registry.register(project);
+        let config = Config::new(cache.path().to_path_buf());
+        let github = GitHubClient::anonymous().unwrap();
+        let cmd = BuildCommand::new(&github, &registry, &config, Some(store));
+        let out = TempDir::new().unwrap();
+        let request = BuildRequest::new("test", "pr:7", out.path())
+            .version(Some("1.0.0".to_string()))
+            .fork_approval(ForkApproval::Any);
+
+        let output = cmd
+            .build_resolved(
+                &request,
+                registry.get("test").unwrap(),
+                pull_request(7, "feature", None, fork),
+                &NullReporter,
+                false,
+            )
+            .await
+            .unwrap();
+
+        let delivered = std::fs::read(out.path().join("plugin.zip")).unwrap();
+        (output, delivered)
+    }
+
+    #[tokio::test]
+    async fn an_approved_fork_build_never_reuses_cached_variants() {
+        // A cached build at the fork's commit came from a non-fork build,
+        // but a fork build must not touch the cache after checkout at all.
+        use crate::git::testutil::{make_bare_remote_repo, set_pull_head};
+        let origin = make_bare_remote_repo();
+        let tip = set_pull_head(origin.path(), 7, "fork work");
+
+        let (output, delivered) = build_pr_over_a_cached_copy(&origin, &tip, true).await;
+
+        assert_eq!(output.commit, tip);
+        let origins: Vec<_> = output.result.artifacts.iter().map(|a| a.origin).collect();
+        assert_eq!(origins, [ArtifactOrigin::Built]);
+        assert_ne!(delivered, b"cached-plugin-bytes", "built, not reused");
+    }
+
+    #[tokio::test]
+    async fn a_same_repo_pr_build_reuses_cached_variants() {
+        // Control for the test above: the cached copy is reusable.
+        use crate::git::testutil::{make_bare_remote_repo, set_pull_head};
+        let origin = make_bare_remote_repo();
+        let tip = set_pull_head(origin.path(), 7, "same-repo work");
+
+        let (output, delivered) = build_pr_over_a_cached_copy(&origin, &tip, false).await;
+
+        let origins: Vec<_> = output.result.artifacts.iter().map(|a| a.origin).collect();
+        assert_eq!(origins, [ArtifactOrigin::Cache]);
+        assert_eq!(delivered, b"cached-plugin-bytes");
+    }
+
+    #[tokio::test]
+    async fn a_same_repo_pr_build_is_still_stored_in_the_cache() {
+        // Control for the test above: the same build, not from a fork.
+        use crate::git::testutil::{make_bare_remote_repo, set_pull_head};
+        let origin = make_bare_remote_repo();
+        let head = set_pull_head(origin.path(), 7, "same-repo work");
+        let cache = TempDir::new().unwrap();
+
+        let (output, store, hit) =
+            build_pr_then_request_its_commit(&origin, &head, false, &cache).await;
+
+        assert_eq!(output.commit, head);
+        assert!(
+            store
+                .find_by_commit("test", "1.0.0", &head)
+                .unwrap()
+                .is_some()
+        );
+        assert!(hit, "the stored build serves commit:<sha>");
     }
 }

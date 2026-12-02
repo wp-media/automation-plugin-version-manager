@@ -338,6 +338,105 @@ impl Repository {
         self.run_checkout(&["--detach", revision, "--"]).await
     }
 
+    /// Whether the repository holds commit `sha`
+    /// (`git cat-file -e <sha>^{commit}`, local objects only).
+    ///
+    /// # Arguments
+    ///
+    /// * `sha` - A full commit SHA (40 or 64 hex digits, any case)
+    ///
+    /// # Returns
+    ///
+    /// `true` when `sha` names a commit object here; `false` when it is
+    /// missing or not a commit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Git`] when `sha` is not a full SHA (refused before git sees
+    /// it: a prefix could match another object, a name could be an option or
+    /// a ref) or git cannot be started.
+    pub async fn has_commit(&self, sha: &str) -> Result<bool> {
+        if !crate::commands::trust::is_full_sha(sha) {
+            return Err(Error::Git(format!(
+                "'{}' is not a full commit SHA",
+                apvm_sites::printable(sha)
+            )));
+        }
+        let output = crate::process::output(
+            super::tokio_command()
+                .args(["cat-file", "-e", &format!("{sha}^{{commit}}")])
+                // Never fetch a missing object (a partial clone would).
+                .env("GIT_NO_LAZY_FETCH", "1")
+                .current_dir(&self.path),
+        )
+        .await
+        .map_err(|e| Error::Git(format!("Failed to execute git cat-file: {e}")))?;
+        Ok(output.status.success())
+    }
+
+    /// The full SHA of the commit the fully qualified ref `reference` points
+    /// at, peeled (`git rev-parse --verify --quiet <reference>^{commit}`).
+    ///
+    /// # Arguments
+    ///
+    /// * `reference` - A fully qualified ref (`refs/…`), e.g.
+    ///   [`pull_head_ref`](Self::pull_head_ref)
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Git`] when `reference` does not start with `refs/` (refused
+    /// before git), names no commit, git cannot be started, or its answer is
+    /// not a full SHA.
+    pub async fn commit_of(&self, reference: &str) -> Result<String> {
+        // The `refs/` prefix guarantees the argument can't be read as an
+        // option, so no `--end-of-options` (which `rev-parse` only accepts
+        // from git 2.30; public builds don't require a newer git).
+        if !reference.starts_with("refs/") {
+            return Err(Error::Git(format!(
+                "'{}' is not a fully qualified ref",
+                apvm_sites::printable(reference)
+            )));
+        }
+        let output = crate::process::output(
+            super::tokio_command()
+                .args(["rev-parse", "--verify", "--quiet"])
+                .arg(format!("{reference}^{{commit}}"))
+                .current_dir(&self.path),
+        )
+        .await
+        .map_err(|e| Error::Git(format!("Failed to execute git rev-parse: {e}")))?;
+        let sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !output.status.success() || !crate::commands::trust::is_full_sha(&sha) {
+            return Err(Error::Git(format!(
+                "'{}' names no commit",
+                apvm_sites::printable(reference)
+            )));
+        }
+        Ok(sha)
+    }
+
+    /// Check that HEAD is commit `expected`, so a build never runs on a
+    /// lookalike of what was resolved (or approved).
+    ///
+    /// # Arguments
+    ///
+    /// * `expected` - The full SHA HEAD must be (compared ignoring ASCII case)
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Git`] `checked out <head> but expected <expected>` on a
+    /// mismatch, or when HEAD cannot be read.
+    pub async fn verify_head(&self, expected: &str) -> Result<()> {
+        let head = self.get_head_commit().await?;
+        if head.eq_ignore_ascii_case(expected) {
+            return Ok(());
+        }
+        Err(Error::Git(format!(
+            "checked out {head} but expected {}",
+            apvm_sites::printable(expected)
+        )))
+    }
+
     /// Run `git checkout <args>` in this repository.
     ///
     /// # Errors
@@ -1268,6 +1367,93 @@ mod tests {
         assert_eq!(repo.get_remote_url("origin").await.unwrap(), clean_url);
 
         assert_no_token_stored(&repo, TOKEN);
+    }
+
+    // -------------------------------------------------------------------------
+    // Commit checks (`has_commit`, `commit_of`, `verify_head`)
+    // -------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn has_commit_finds_only_local_commit_objects() {
+        let origin = make_bare_remote_repo();
+        let pull_head = set_pull_head(origin.path(), 7, "fork work");
+        let (_holder, repo) = clone_of(&origin).await;
+        let head = repo.get_head_commit().await.unwrap();
+        let tree = git_stdout(repo.path(), &["rev-parse", "HEAD^{tree}"]);
+
+        assert!(repo.has_commit(&head).await.unwrap());
+        assert!(
+            repo.has_commit(&head.to_ascii_uppercase()).await.unwrap(),
+            "any case"
+        );
+        assert!(
+            !repo.has_commit(&tree).await.unwrap(),
+            "a tree is no commit"
+        );
+        assert!(
+            !repo.has_commit(&pull_head).await.unwrap(),
+            "not fetched yet"
+        );
+        repo.fetch_pull_head(7, None).await.unwrap();
+        assert!(repo.has_commit(&pull_head).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn has_commit_refuses_anything_but_a_full_sha() {
+        let origin = make_remote_repo();
+        let (_holder, repo) = clone_of(&origin).await;
+        let head = repo.get_head_commit().await.unwrap();
+
+        for bad in [&head[..7], "main", "HEAD", "--all", "", &format!("{head}x")] {
+            let err = repo.has_commit(bad).await.unwrap_err();
+            assert!(
+                err.to_string().contains("is not a full commit SHA"),
+                "{err}"
+            );
+        }
+        let err = repo.has_commit("a\u{1b}b").await.unwrap_err();
+        assert!(err.to_string().contains("a\\u{1b}b"), "escaped: {err}");
+    }
+
+    #[tokio::test]
+    async fn commit_of_peels_a_ref_to_its_full_sha() {
+        let origin = make_remote_repo();
+        let (_holder, repo) = clone_of(&origin).await;
+        let tagged = git_stdout(repo.path(), &["rev-parse", "v2.0.0^{commit}"]);
+
+        // An annotated tag peels to its commit.
+        assert_eq!(repo.commit_of("refs/tags/v2.0.0").await.unwrap(), tagged);
+        let err = repo.commit_of("refs/apvm/pull/7").await.unwrap_err();
+        assert!(err.to_string().contains("names no commit"), "{err}");
+        // Anything but a fully qualified ref is refused before git, so an
+        // option-looking or DWIM name never reaches it.
+        for bad in ["--all", "HEAD", "main", "v2.0.0"] {
+            let err = repo.commit_of(bad).await.unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains(&format!("'{bad}' is not a fully qualified ref")),
+                "{err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn verify_head_names_both_commits_on_a_mismatch() {
+        let origin = make_remote_repo();
+        let (_holder, repo) = clone_of(&origin).await;
+        let head = repo.get_head_commit().await.unwrap();
+        let other = git_stdout(repo.path(), &["rev-parse", "v1.0.0"]);
+
+        repo.verify_head(&head).await.unwrap();
+        repo.verify_head(&head.to_ascii_uppercase()).await.unwrap();
+        let err = repo.verify_head(&other).await.unwrap_err();
+        assert!(matches!(err, Error::Git(_)), "{err:?}");
+        assert_eq!(
+            err.to_string(),
+            format!("Git error: checked out {head} but expected {other}")
+        );
+        // A prefix is not the commit.
+        assert!(repo.verify_head(&head[..7]).await.is_err());
     }
 
     // -------------------------------------------------------------------------

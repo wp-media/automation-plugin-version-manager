@@ -516,9 +516,9 @@ impl Apvm {
     /// # Throws
     ///
     /// (Rejects) as `build()`: `InvalidArg` (unknown project, private repo
-    /// without a token, both fork approvals), `ForkNotApproved` /
-    /// `ForkApprovalStale` for a fork PR (approve it with the same
-    /// options), `GenericFailure` for git, build, or I/O errors.
+    /// without a token, both fork approvals), `GenericFailure` for git,
+    /// build, or I/O errors, and for any fork PR, whatever its approval
+    /// options (fork builds are never cached, so there is nothing to warm).
     ///
     /// # Returns
     ///
@@ -1056,7 +1056,7 @@ fn retry_hint(err: &apvm_core::Error) -> Option<&'static str> {
         apvm_core::Error::ForkNotApproved {
             commit: Some(_), ..
         } => Some(
-            ". To build it, retry `build()`/`warmCache()` with `approvedForkCommit` set to \
+            ". To build it, retry `build()` with `approvedForkCommit` set to \
              `err.commit` (this commit only) or `trustFork: true` (any commit)",
         ),
         // The core's message ends "approve its current commit to build it".
@@ -1064,7 +1064,7 @@ fn retry_hint(err: &apvm_core::Error) -> Option<&'static str> {
             current: Some(_), ..
         } => Some(" (`err.current`)"),
         apvm_core::Error::ForkNotApproved { commit: None, .. } => {
-            Some(". Only `trustFork: true` approves it (in `build()`/`warmCache()`)")
+            Some(". Only `trustFork: true` approves it (in `build()`)")
         }
         _ => None,
     }
@@ -1198,14 +1198,14 @@ mod tests {
             message.ends_with("or `trustFork: true` (any commit)"),
             "{message}"
         );
-        assert!(message.contains("retry `build()`/`warmCache()` with `approvedForkCommit` set to"));
+        assert!(message.contains("retry `build()` with `approvedForkCommit` set to"));
         assert_eq!(props, crate::error::core_error_props(&known));
         let unknown = fork_pr(None);
         let Rejection::Coded { message, .. } = rejection(&unknown) else {
             panic!("a coded rejection");
         };
         assert!(
-            message.ends_with(". Only `trustFork: true` approves it (in `build()`/`warmCache()`)"),
+            message.ends_with(". Only `trustFork: true` approves it (in `build()`)"),
             "{message}"
         );
     }

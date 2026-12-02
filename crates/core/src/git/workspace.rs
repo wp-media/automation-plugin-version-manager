@@ -216,10 +216,25 @@ impl BuildWorkspace {
     /// [`Error::Git`] when [`clone_repo`](Self::clone_repo) has not run yet,
     /// or as [`Repository::fetch_pull_head`].
     pub async fn fetch_pull_request(&self, number: u64) -> Result<()> {
-        let repo = self.repository.get().ok_or_else(|| {
-            Error::Git("fetch_pull_request() called before clone_repo()".to_string())
-        })?;
+        let repo = self.cloned_repository("fetch_pull_request()")?;
         repo.fetch_pull_head(number, self.https_token()).await
+    }
+
+    /// The cloned repository handle, without panicking: the fallible
+    /// counterpart of [`repository`](Self::repository).
+    ///
+    /// # Arguments
+    ///
+    /// * `caller` - What needs the repository, named in the error
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Git`] `<caller> called before clone_repo()` when
+    /// [`clone_repo`](Self::clone_repo) has not succeeded yet.
+    pub(crate) fn cloned_repository(&self, caller: &str) -> Result<&Repository> {
+        self.repository
+            .get()
+            .ok_or_else(|| Error::Git(format!("{caller} called before clone_repo()")))
     }
 
     /// Get the GitHub token if available.
