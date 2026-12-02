@@ -284,6 +284,8 @@ pub(crate) fn pascal_case(snake: &str) -> String {
 /// - `ForkNotApproved`, `ForkApprovalStale` → `InvalidArg` (an unapproved
 ///   fork PR; retried with an approval of its current commit); their
 ///   `err.code` is their own name where [`core_error_code`] applies
+/// - `LocalRepoNotTrusted` → `InvalidArg` (an unapproved local repository;
+///   retried with an approval of its commit)
 /// - `Config` → `InvalidArg`
 /// - `GitHub` → `GenericFailure`
 /// - `Git`, `RefNotFound`, `Build` → `GenericFailure`
@@ -319,6 +321,9 @@ pub fn core_error_status(err: &apvm_core::Error) -> Status {
         apvm_core::Error::ForkNotApproved { .. } | apvm_core::Error::ForkApprovalStale { .. } => {
             Status::InvalidArg
         }
+        // Fixed by retrying with an approval of the local commit (a custom
+        // `err.code` comes with the napi `repoPath` option, plan P2.6).
+        apvm_core::Error::LocalRepoNotTrusted { .. } => Status::InvalidArg,
         apvm_core::Error::Config(_) => Status::InvalidArg,
         apvm_core::Error::GitHub(_)
         | apvm_core::Error::Git(_)
@@ -524,6 +529,39 @@ mod tests {
             },
             apvm_core::Error::PrivateRepoNoToken {
                 repo: "wp-media/backwpup-pro".to_string(),
+            },
+            apvm_core::Error::LocalRepoNotTrusted {
+                path: PathBuf::from("/repo"),
+                origin: None,
+                reason: Box::new(apvm_core::git::UntrustedReason::NoOrigin),
+                commit: "c".repeat(40),
+            },
+            apvm_core::Error::LocalRepoNotTrusted {
+                path: PathBuf::from("/repo"),
+                origin: Some("https://github.com/someone/wp-rocket".to_string()),
+                reason: Box::new(apvm_core::git::UntrustedReason::ForeignOrigin {
+                    url: "https://github.com/someone/wp-rocket".to_string(),
+                }),
+                commit: "c".repeat(40),
+            },
+            apvm_core::Error::LocalRepoNotTrusted {
+                path: PathBuf::from("/repo"),
+                origin: Some("https://github.com/wp-media/wp-rocket".to_string()),
+                reason: Box::new(apvm_core::git::UntrustedReason::PullRequestCheckout {
+                    branch: "x".to_string(),
+                    pr: 7,
+                }),
+                commit: "c".repeat(40),
+            },
+            apvm_core::Error::LocalRepoNotTrusted {
+                path: PathBuf::from("/repo"),
+                origin: Some("https://github.com/wp-media/wp-rocket".to_string()),
+                reason: Box::new(apvm_core::git::UntrustedReason::ForeignTracking {
+                    branch: "x".to_string(),
+                    remote: "jay".to_string(),
+                    url: "https://github.com/someone/wp-rocket".to_string(),
+                }),
+                commit: "c".repeat(40),
             },
             apvm_core::Error::Config("bad".to_string()),
             apvm_core::Error::ReleaseNotFound {
