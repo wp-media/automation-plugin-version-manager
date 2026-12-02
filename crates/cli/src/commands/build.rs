@@ -49,6 +49,9 @@ pub use approval::BuildFailure;
     commit:abc1234    Force commit interpretation
     release:v5.6.8    Download pre-built assets from a specific GitHub Release
 
+  PRs (fork, closed or merged too) build from GitHub's refs/pull/<N>/head at
+  the PR's head commit; a fork PR asks first (see --trust-fork).
+
 \x1b[1;4mSpecial Keywords (tags):\x1b[0m
 
   Tags are sorted by creation date (most recent first).

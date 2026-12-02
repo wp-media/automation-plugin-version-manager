@@ -26,7 +26,7 @@ branch named `v1.0.0` and want the tag instead).
 
 | Prefix      | Example              | Description                        |
 |-------------|----------------------|------------------------------------|
-| `pr:`       | `pr:123`             | Force PR interpretation            |
+| `pr:`       | `pr:123`             | Force PR interpretation (forks, closed and merged PRs supported; built from `refs/pull/N/head`) |
 | `branch:`   | `branch:main`        | Force branch interpretation        |
 | `tag:`      | `tag:v1.0.0`         | Force tag interpretation           |
 | `commit:`   | `commit:abc1234`     | Force commit interpretation        |
@@ -139,10 +139,20 @@ or `yes` builds). A yes approves that commit for this run only: if the PR
 moved meanwhile, `PR #N changed since you approved it (abc1234 → def5678);
 run the command again`. Without a terminal (stdin or stderr redirected) it fails with `PR #N is from a
 fork; re-run with --trust-fork to build it`; `--trust-fork` builds without
-asking. For now an approved fork PR is only served from a cached build of its
-commit; otherwise it fails with `… comes from a fork (owner:branch); building
-fork PRs is not supported yet`. `apvm wp install` can't approve: a fork PR
-there fails with `build_failed`.
+asking. An approved fork build runs without credential variables and is
+never stored in the cache (a cached build of its commit is still served), so
+`--warm-cache` of an uncached fork PR fails with `Cache error: PR #N comes from
+a fork (owner:branch); fork builds are never cached, so it can't be warmed:
+build it instead`. `apvm wp install` can't approve: a fork PR there fails with
+`build_failed`.
+
+Every PR (fork or not; open, closed or merged; branch deleted or not) is built
+from GitHub's `refs/pull/<N>/head`, at the head commit resolved before cloning,
+and HEAD is verified after checkout. A same-repo PR pushed to since it was
+resolved builds its new head with a warning (`PR #N moved since it was
+resolved; building its current head <sha>`); a fork PR fails instead (`PR #N
+moved since it was resolved: commit <sha> is no longer on origin; …`): only
+the approved commit is ever built.
 
 For releases (no commit yet):
 

@@ -116,6 +116,18 @@ pub(crate) fn strips_credentials(resolved: &ResolvedRef) -> bool {
     resolved.fork.is_some()
 }
 
+/// Whether a build of `resolved` may use the cache after checkout (partial
+/// reuse) and be stored in it: never for a fork PR. Cache keys (project +
+/// commit + version) hold no trust, so a stored fork build would later be
+/// served unapproved (to `commit:<sha>`, or by partial reuse).
+///
+/// # Arguments
+///
+/// * `resolved` - The reference being built
+pub(crate) fn is_cacheable(resolved: &ResolvedRef) -> bool {
+    resolved.fork.is_none()
+}
+
 /// Whether an approval for `approved` covers the commit `current`: both the
 /// same full SHA, compared ignoring ASCII case (hex digits name the same
 /// object either way). A prefix, an unknown or a non-SHA `current` never
@@ -361,6 +373,13 @@ mod tests {
         assert!(strips_credentials(&pr(true, Some(SHA))));
         assert!(strips_credentials(&pr(true, None)));
         assert!(!strips_credentials(&pr(false, Some(SHA))));
+    }
+
+    #[test]
+    fn fork_builds_are_never_cacheable() {
+        assert!(!is_cacheable(&pr(true, Some(SHA))));
+        assert!(!is_cacheable(&pr(true, None)));
+        assert!(is_cacheable(&pr(false, Some(SHA))));
     }
 
     #[test]
