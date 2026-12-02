@@ -130,3 +130,50 @@ pub(crate) fn make_repo_with_tags(tags: &[&str]) -> TempDir {
     }
     dir
 }
+
+/// A bare copy of [`make_remote_repo`]: an origin shaped like GitHub's
+/// (no work tree), for refs such as `refs/pull/<N>/head`.
+pub(crate) fn make_bare_remote_repo() -> TempDir {
+    let source = make_remote_repo();
+    let dir = TempDir::new().unwrap();
+    git(
+        dir.path(),
+        &["clone", "--quiet", "--bare", &file_url(&source), "."],
+        "2025-01-01T00:00:00",
+    );
+    dir
+}
+
+/// Point `refs/pull/<number>/head` of `repo` (bare or not) at a new commit
+/// on top of `main` that no branch contains, like a fork PR's head on
+/// GitHub. Each `message` yields a distinct commit.
+///
+/// # Returns
+///
+/// The new commit's full SHA.
+pub(crate) fn set_pull_head(repo: &std::path::Path, number: u64, message: &str) -> String {
+    let date = "2025-03-01T10:00:00";
+    let out = crate::git::command()
+        .args(["commit-tree", "-p", "main", "-m", message, "main^{tree}"])
+        .env("GIT_AUTHOR_NAME", "test")
+        .env("GIT_AUTHOR_EMAIL", "test@test")
+        .env("GIT_COMMITTER_NAME", "test")
+        .env("GIT_COMMITTER_EMAIL", "test@test")
+        .env("GIT_AUTHOR_DATE", date)
+        .env("GIT_COMMITTER_DATE", date)
+        .current_dir(repo)
+        .output()
+        .expect("git must be runnable in tests");
+    assert!(
+        out.status.success(),
+        "git commit-tree failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    git(
+        repo,
+        &["update-ref", &format!("refs/pull/{number}/head"), &sha],
+        date,
+    );
+    sha
+}

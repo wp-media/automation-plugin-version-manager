@@ -171,7 +171,8 @@ Effort: XS < 1 h · S ≈ half day · M ≈ 1 day · L ≈ 2–3 days. Every pha
 
 ### Track A — fork / deleted-branch PRs
 
-#### P1.1 — Fetch a PR head ref · S · easy · Depends: — · Parallel: P2.1–P2.3
+#### P1.1 — Fetch a PR head ref · S · easy · Depends: — · Parallel: P2.1–P2.3 · ✅
+- **Result:** `Repository::fetch_pull_head` + `pull_head_ref`, `BuildWorkspace::fetch_pull_request`; `with_token_remote` now backs `fetch_with_token` and `pull_with_token` (token redacted from all their errors).
 - **Goal:** `Repository::fetch_pull_head(&self, number: u64, token: Option<&str>) -> Result<()>` fetching `+refs/pull/<N>/head:refs/apvm/pull/<N>`; `BuildWorkspace::fetch_pull_request(n)` passes the workspace token (HTTPS only, same rule as `fetch`).
 - **How:** generalize the existing token swap in `fetch_with_token` into a private helper `with_token_remote(token, || git fetch origin <refspec>)` so the URL is **always** restored (also on error) and stderr is **always** redacted (`replace(token, "[REDACTED]")`, as `clone_with_token` does; `fetch_with_token` doesn't today — fix it through the helper). Do not duplicate the swap.
 - **Edge cases:** PR number `0` → error; missing ref → `Error::Git("PR #N head not found on origin")`; token never appears in errors/logs (existing tests cover `fetch_with_token`; add the same for the new path).
