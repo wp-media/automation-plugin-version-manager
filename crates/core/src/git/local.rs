@@ -9,6 +9,13 @@ use std::path::{Path, PathBuf};
 
 use crate::{Error, Result};
 
+mod overlay;
+
+pub use overlay::{
+    LARGE_OVERLAY_BYTES, LARGE_UNTRACKED_FILES, Overlay, OverlayStats, OverlayWarning,
+    safe_relative,
+};
+
 /// Environment that stops read-only git commands from taking optional locks
 /// (e.g. the index refresh `git status` would write).
 const NO_OPTIONAL_LOCKS: (&str, &str) = ("GIT_OPTIONAL_LOCKS", "0");

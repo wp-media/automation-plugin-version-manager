@@ -1,0 +1,647 @@
+//! Tests of the uncommitted overlay: real source repositories, snapshots
+//! replayed on real clones, and the pure helpers.
+
+use super::*;
+use crate::git::testutil::git;
+use std::time::{Duration, SystemTime};
+use tempfile::TempDir;
+
+const DATE: &str = "2024-01-01T10:00:00";
+
+/// Bytes of the committed binary file (NULs make git treat it as binary).
+const BINARY_V1: &[u8] = b"\x00\x01\x02bin\xff";
+
+/// A source repository with one commit: text files `m`, `d`, `r`, script
+/// `s.sh`, binary `b.bin`, and a `.gitignore` ignoring `*.log`. Line-ending
+/// conversion is off, so Windows runners keep the bytes as written.
+fn source() -> TempDir {
+    let dir = TempDir::new().expect("temp dir");
+    let p = dir.path();
+    git(p, &["init", "--quiet"], DATE);
+    git(p, &["config", "core.autocrlf", "false"], DATE);
+    write(p, "m", b"a\nb\n");
+    write(p, "d", b"x\n");
+    write(p, "r", b"r1\nr2\nr3\nr4\n");
+    write(p, "s.sh", b"echo hi\n");
+    write(p, "b.bin", BINARY_V1);
+    write(p, ".gitignore", b"*.log\n");
+    git(p, &["add", "."], DATE);
+    git(p, &["commit", "-qm", "c1"], DATE);
+    dir
+}
+
+/// Writes `bytes` to `root/relative`, creating parent directories.
+fn write(root: &Path, relative: &str, bytes: &[u8]) {
+    let path = root.join(relative);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("mkdir");
+    }
+    std::fs::write(path, bytes).expect("write");
+}
+
+/// The bytes of `root/relative`.
+fn read(root: &Path, relative: &str) -> Vec<u8> {
+    std::fs::read(root.join(relative)).expect("read")
+}
+
+/// A fresh clone of `source` at its `HEAD` (line-ending conversion off);
+/// returns the temp dir holding it and the clone's root.
+fn clone_of(source: &Path) -> (TempDir, PathBuf) {
+    let parent = TempDir::new().expect("temp dir");
+    let clone = parent.path().join("clone");
+    let src = source.to_str().expect("utf-8 temp path");
+    let dst = clone.to_str().expect("utf-8 temp path");
+    git(
+        parent.path(),
+        &["clone", "-q", "--config", "core.autocrlf=false", src, dst],
+        DATE,
+    );
+    (parent, clone)
+}
+
+/// The result of [`replay`]: the overlay, what applying it did, and the
+/// clone it was applied to (kept alive by `_holder`).
+struct Replayed {
+    overlay: Overlay,
+    stats: OverlayStats,
+    clone: PathBuf,
+    _holder: TempDir,
+}
+
+/// Snapshots `source` and applies the overlay to a fresh clone of it.
+async fn replay(source: &Path) -> Replayed {
+    let overlay = LocalRepo::open(source)
+        .await
+        .expect("open")
+        .snapshot()
+        .await
+        .expect("snapshot");
+    let (holder, clone) = clone_of(source);
+    let stats = overlay.apply(&clone).await.expect("apply");
+    Replayed {
+        overlay,
+        stats,
+        clone,
+        _holder: holder,
+    }
+}
+
+/// `git status --porcelain` of `dir`, without the optional index refresh.
+fn status(dir: &Path) -> String {
+    let out = crate::git::command()
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args(["status", "--porcelain"])
+        .current_dir(dir)
+        .output()
+        .expect("git must be runnable in tests");
+    assert!(out.status.success());
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[tokio::test]
+async fn replays_an_unstaged_modification() {
+    let src = source();
+    write(src.path(), "m", b"a\nB\n");
+    let r = replay(src.path()).await;
+    assert_eq!(read(&r.clone, "m"), b"a\nB\n");
+    assert_eq!(r.stats.modified, 1);
+    assert_eq!(r.stats.untracked, 0);
+    assert_eq!(status(&r.clone), status(src.path()));
+}
+
+#[tokio::test]
+async fn replays_staged_changes() {
+    let src = source();
+    write(src.path(), "m", b"staged\n");
+    write(src.path(), "new", b"added\n");
+    git(src.path(), &["add", "m", "new"], DATE);
+    let r = replay(src.path()).await;
+    assert_eq!(read(&r.clone, "m"), b"staged\n");
+    assert_eq!(read(&r.clone, "new"), b"added\n");
+    assert_eq!(r.stats.modified, 2);
+}
+
+#[tokio::test]
+async fn replays_a_staged_change_edited_again() {
+    let src = source();
+    write(src.path(), "m", b"staged\n");
+    git(src.path(), &["add", "m"], DATE);
+    write(src.path(), "m", b"worktree\n");
+    let r = replay(src.path()).await;
+    assert_eq!(read(&r.clone, "m"), b"worktree\n");
+}
+
+#[tokio::test]
+async fn replays_deletions() {
+    let src = source();
+    std::fs::remove_file(src.path().join("d")).expect("rm");
+    git(src.path(), &["rm", "-q", "r"], DATE);
+    let r = replay(src.path()).await;
+    assert!(!r.clone.join("d").exists());
+    assert!(!r.clone.join("r").exists());
+    assert_eq!(r.stats.modified, 2);
+}
+
+#[tokio::test]
+async fn replays_a_rename() {
+    let src = source();
+    git(src.path(), &["mv", "r", "renamed"], DATE);
+    let r = replay(src.path()).await;
+    assert!(!r.clone.join("r").exists());
+    assert_eq!(read(&r.clone, "renamed"), b"r1\nr2\nr3\nr4\n");
+    assert_eq!(r.stats.modified, 2, "a rename is a delete and an add");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn replays_a_mode_change() {
+    use std::os::unix::fs::PermissionsExt;
+    let src = source();
+    let script = src.path().join("s.sh");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let r = replay(src.path()).await;
+    let mode = std::fs::metadata(r.clone.join("s.sh"))
+        .expect("stat")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o111, 0o111, "{mode:o}");
+    assert_eq!(r.stats.modified, 1);
+}
+
+#[tokio::test]
+async fn replays_binary_files() {
+    let src = source();
+    let changed: &[u8] = b"\x00\xfe\x00changed";
+    let added: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00";
+    write(src.path(), "b.bin", changed);
+    write(src.path(), "img.png", added);
+    git(src.path(), &["add", "img.png"], DATE);
+    let r = replay(src.path()).await;
+    assert_eq!(read(&r.clone, "b.bin"), changed);
+    assert_eq!(read(&r.clone, "img.png"), added);
+    assert_eq!(r.stats.modified, 2);
+}
+
+#[tokio::test]
+async fn copies_untracked_files_into_new_nested_directories() {
+    let src = source();
+    write(src.path(), "n/e/u.txt", b"untracked");
+    write(src.path(), "n/sp ace \u{fc}", b"12");
+    let r = replay(src.path()).await;
+    assert_eq!(read(&r.clone, "n/e/u.txt"), b"untracked");
+    assert_eq!(read(&r.clone, "n/sp ace \u{fc}"), b"12");
+    assert_eq!(r.stats.untracked, 2);
+    assert_eq!(r.stats.modified, 0);
+    assert_eq!(r.stats.bytes, 11);
+    assert!(r.overlay.warnings().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn untracked_files_keep_their_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let src = source();
+    write(src.path(), "tool", b"#!/bin/sh\n");
+    let tool = src.path().join("tool");
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o750)).expect("chmod");
+    let r = replay(src.path()).await;
+    let mode = std::fs::metadata(r.clone.join("tool"))
+        .expect("stat")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o750);
+}
+
+#[tokio::test]
+async fn ignored_files_are_left_out() {
+    let src = source();
+    write(src.path(), "debug.log", b"secret");
+    write(src.path(), "sub/trace.log", b"secret");
+    let r = replay(src.path()).await;
+    assert!(r.overlay.is_empty());
+    assert!(!r.clone.join("debug.log").exists());
+    assert!(!r.clone.join("sub").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn untracked_symlinks_are_skipped_with_a_warning() {
+    let src = source();
+    let outside = TempDir::new().expect("temp dir");
+    write(outside.path(), "auth.json", b"token");
+    std::os::unix::fs::symlink(
+        outside.path().join("auth.json"),
+        src.path().join("auth.json"),
+    )
+    .expect("symlink");
+    let r = replay(src.path()).await;
+    assert_eq!(
+        r.overlay.warnings(),
+        [OverlayWarning::Symlink(PathBuf::from("auth.json"))]
+    );
+    assert!(
+        r.overlay.warnings()[0]
+            .to_string()
+            .starts_with("Skipped untracked symlink 'auth.json'")
+    );
+    assert!(std::fs::symlink_metadata(r.clone.join("auth.json")).is_err());
+    assert!(r.overlay.is_empty());
+}
+
+#[tokio::test]
+async fn untracked_nested_repositories_are_skipped_with_a_warning() {
+    let src = source();
+    let nested = src.path().join("vendor/lib");
+    std::fs::create_dir_all(&nested).expect("mkdir");
+    git(&nested, &["init", "--quiet"], DATE);
+    write(&nested, "code.php", b"<?php");
+    let r = replay(src.path()).await;
+    assert_eq!(
+        r.overlay.warnings(),
+        [OverlayWarning::NestedRepository(PathBuf::from(
+            "vendor/lib"
+        ))]
+    );
+    assert!(!r.clone.join("vendor").exists());
+}
+
+/// git never lists special files, but one can replace a listed file before
+/// it is classified.
+#[cfg(unix)]
+#[tokio::test]
+async fn special_files_are_skipped_with_a_warning() {
+    let dir = TempDir::new().expect("temp dir");
+    let made = std::process::Command::new("mkfifo")
+        .arg(dir.path().join("pipe"))
+        .status()
+        .expect("mkfifo must be runnable");
+    assert!(made.success());
+    assert_eq!(
+        classify_untracked(dir.path(), b"pipe")
+            .await
+            .expect("classify"),
+        Untracked::Skipped(OverlayWarning::SpecialFile(PathBuf::from("pipe")))
+    );
+}
+
+#[tokio::test]
+async fn classify_untracked_handles_files_gone_and_unsafe_paths() {
+    let dir = TempDir::new().expect("temp dir");
+    write(dir.path(), "a/f", b"x");
+    assert_eq!(
+        classify_untracked(dir.path(), b"a/f").await.expect("file"),
+        Untracked::File(PathBuf::from("a/f"))
+    );
+    assert_eq!(
+        classify_untracked(dir.path(), b"gone").await.expect("gone"),
+        Untracked::Gone
+    );
+    for unsafe_path in [&b"../x"[..], b".git/config", b"/etc/passwd"] {
+        let err = classify_untracked(dir.path(), unsafe_path)
+            .await
+            .expect_err("unsafe");
+        assert!(
+            matches!(&err, Error::Git(msg) if msg.starts_with("git ls-files listed an unsafe path")),
+            "{err:?}"
+        );
+    }
+}
+
+/// Display config that would break a porcelain `git diff` patch (no
+/// prefixes, color codes, an external diff driver that fails) is set in the
+/// repository's own config, which overrides any global config (the
+/// snapshot inherits the test process's environment, so a per-test
+/// `GIT_CONFIG_GLOBAL` cannot be injected safely).
+#[tokio::test]
+async fn display_config_cannot_break_the_patch() {
+    let src = source();
+    for (key, value) in [
+        ("diff.noprefix", "true"),
+        ("diff.mnemonicPrefix", "true"),
+        ("diff.relative", "true"),
+        ("diff.renames", "copies"),
+        ("diff.external", "false"),
+        ("color.ui", "always"),
+        ("color.diff", "always"),
+        ("core.quotePath", "true"),
+    ] {
+        git(src.path(), &["config", key, value], DATE);
+    }
+    write(src.path(), "m", b"a\nB\n");
+    git(src.path(), &["mv", "r", "\u{e9}t\u{e9} r"], DATE);
+    let r = replay(src.path()).await;
+    assert_eq!(read(&r.clone, "m"), b"a\nB\n");
+    assert_eq!(read(&r.clone, "\u{e9}t\u{e9} r"), b"r1\nr2\nr3\nr4\n");
+}
+
+#[tokio::test]
+async fn a_clean_tree_gives_an_empty_overlay() {
+    let src = source();
+    let r = replay(src.path()).await;
+    assert!(r.overlay.is_empty());
+    assert!(r.overlay.warnings().is_empty());
+    assert_eq!(r.stats, OverlayStats::default());
+    assert_eq!(status(&r.clone), "");
+}
+
+/// Sets `path`'s mtime an hour ahead: its stat data no longer matches the
+/// index although its content does (what `touch` does, minus racy-git
+/// timing).
+fn touch(path: &Path) {
+    let file = std::fs::File::options()
+        .write(true)
+        .open(path)
+        .expect("open");
+    file.set_modified(SystemTime::now() + Duration::from_secs(3600))
+        .expect("set mtime");
+}
+
+#[tokio::test]
+async fn a_stat_only_change_is_not_a_modification() {
+    let src = source();
+    touch(&src.path().join("m"));
+    let r = replay(src.path()).await;
+    assert!(r.overlay.is_empty());
+}
+
+/// The index's bytes and mtime, the names in `.git`, and the status.
+fn observe(repo: &Path) -> (Vec<u8>, SystemTime, Vec<std::ffi::OsString>, String) {
+    let index = repo.join(".git/index");
+    let mut names: Vec<_> = std::fs::read_dir(repo.join(".git"))
+        .expect("read .git")
+        .map(|e| e.expect("entry").file_name())
+        .collect();
+    names.sort();
+    (
+        std::fs::read(&index).expect("index"),
+        std::fs::metadata(&index)
+            .and_then(|m| m.modified())
+            .expect("mtime"),
+        names,
+        status(repo),
+    )
+}
+
+#[tokio::test]
+async fn snapshot_never_writes_to_the_source_repository() {
+    let src = source();
+    write(src.path(), "m", b"edited\n");
+    write(src.path(), "d", b"staged\n");
+    git(src.path(), &["add", "d"], DATE);
+    write(src.path(), "new/file", b"untracked");
+    // The case a porcelain `git diff` would rewrite the index for.
+    touch(&src.path().join("r"));
+    let before = observe(src.path());
+    let repo = LocalRepo::open(src.path()).await.expect("open");
+    let overlay = repo.snapshot().await.expect("snapshot");
+    assert!(!overlay.is_empty());
+    assert_eq!(observe(src.path()), before);
+}
+
+#[tokio::test]
+async fn a_patch_that_does_not_apply_is_an_error() {
+    let src = source();
+    write(src.path(), "m", b"a\nB\n");
+    let overlay = LocalRepo::open(src.path())
+        .await
+        .expect("open")
+        .snapshot()
+        .await
+        .expect("snapshot");
+    let (_holder, clone) = clone_of(src.path());
+    write(&clone, "m", b"diverged\n");
+    let err = overlay.apply(&clone).await.expect_err("diverged clone");
+    assert!(
+        matches!(&err, Error::Git(msg) if msg.starts_with("git apply failed: ")),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_untracked_file_gone_before_apply_is_an_error() {
+    let src = source();
+    write(src.path(), "u", b"x");
+    let overlay = LocalRepo::open(src.path())
+        .await
+        .expect("open")
+        .snapshot()
+        .await
+        .expect("snapshot");
+    std::fs::remove_file(src.path().join("u")).expect("rm");
+    let (_holder, clone) = clone_of(src.path());
+    match overlay.apply(&clone).await {
+        Err(Error::LocalRepo { reason, .. }) => assert_eq!(
+            reason,
+            "changed during the build: 'u' is no longer a regular file"
+        ),
+        other => panic!("expected Error::LocalRepo, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_unborn_head_is_an_error() {
+    let dir = TempDir::new().expect("temp dir");
+    git(dir.path(), &["init", "--quiet"], DATE);
+    let repo = LocalRepo::open(dir.path()).await.expect("open");
+    let err = repo.snapshot().await.expect_err("no HEAD");
+    assert!(
+        matches!(&err, Error::Git(msg) if msg.starts_with("git diff-index failed: ")),
+        "{err:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn destination_through_a_symlinked_directory_is_refused() {
+    let clone = TempDir::new().expect("temp dir");
+    let outside = TempDir::new().expect("temp dir");
+    std::os::unix::fs::symlink(outside.path(), clone.path().join("out")).expect("symlink");
+    let err = prepare_destination(clone.path(), &clone.path().join("out/f"))
+        .await
+        .expect_err("leads outside");
+    assert!(
+        matches!(&err, Error::Build(msg) if msg.contains("leads outside")),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn destination_that_is_a_directory_is_refused() {
+    let clone = TempDir::new().expect("temp dir");
+    std::fs::create_dir(clone.path().join("d")).expect("mkdir");
+    let err = prepare_destination(clone.path(), &clone.path().join("d"))
+        .await
+        .expect_err("a directory");
+    assert!(
+        matches!(&err, Error::Build(msg) if msg.contains("is not a file")),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn destination_that_is_a_file_or_absent_is_accepted() {
+    let clone = TempDir::new().expect("temp dir");
+    write(clone.path(), "f", b"x");
+    prepare_destination(clone.path(), &clone.path().join("f"))
+        .await
+        .expect("existing file");
+    prepare_destination(clone.path(), &clone.path().join("a/b/new"))
+        .await
+        .expect("new file");
+    assert!(clone.path().join("a/b").is_dir());
+}
+
+#[test]
+fn safe_relative_accepts_plain_relative_paths() {
+    for path in [
+        "f",
+        "a/b/c.txt",
+        "nested/",
+        "sp ace/\u{fc}",
+        ".gitignore",
+        "a/.github/x",
+        "..a",
+        "a..",
+    ] {
+        assert_eq!(
+            safe_relative(Path::new(path)),
+            Some(Path::new(path)),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn safe_relative_rejects_escapes_and_git_metadata() {
+    for path in [
+        "",
+        ".",
+        "./a",
+        "..",
+        "../x",
+        "a/../b",
+        "a/..",
+        "/etc/passwd",
+        ".git",
+        ".git/config",
+        ".GIT/hooks/pre-commit",
+        "sub/.git/config",
+        "sub/.Git",
+    ] {
+        assert_eq!(safe_relative(Path::new(path)), None, "{path}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn safe_relative_rejects_windows_roots_and_prefixes() {
+    for path in [
+        r"C:\x",
+        r"C:x",
+        r"\x",
+        r"\\server\share\x",
+        r"a\..\b",
+        r".git\config",
+    ] {
+        assert_eq!(safe_relative(Path::new(path)), None, "{path}");
+    }
+}
+
+#[test]
+fn count_patched_files_counts_file_headers_only() {
+    let patch = b"diff --git a/m b/m\n\
+                  index 1..2 100644\n\
+                  --- a/m\n\
+                  +++ b/m\n\
+                  @@ -1 +1 @@\n\
+                  -diff --git a/x b/x\n\
+                  + diff --git a/y b/y\n\
+                  diff --git a/s.sh b/s.sh\n\
+                  old mode 100644\n\
+                  new mode 100755\n";
+    assert_eq!(count_patched_files(patch), 2);
+    assert_eq!(count_patched_files(b""), 0);
+}
+
+#[test]
+fn nul_separated_skips_empty_entries() {
+    let entries: Vec<&[u8]> = nul_separated(b"a\0b c\0\0nested/\0").collect();
+    assert_eq!(entries, [&b"a"[..], b"b c", b"nested/"]);
+    assert_eq!(nul_separated(b"").count(), 0);
+}
+
+#[test]
+fn large_overlays_are_flagged_above_the_limits() {
+    let stats = |untracked, bytes| OverlayStats {
+        modified: 0,
+        untracked,
+        bytes,
+    };
+    assert!(!stats(LARGE_UNTRACKED_FILES, LARGE_OVERLAY_BYTES).is_large());
+    assert!(stats(LARGE_UNTRACKED_FILES + 1, 0).is_large());
+    assert!(stats(0, LARGE_OVERLAY_BYTES + 1).is_large());
+}
+
+#[test]
+fn summary_reports_counts_and_size() {
+    let small = OverlayStats {
+        modified: 2,
+        untracked: 1,
+        bytes: 150_000,
+    };
+    assert_eq!(
+        small.summary(),
+        "Building with uncommitted changes: 2 modified, 1 untracked file (0.1 MB); \
+         this build is not reproducible and is not cached"
+    );
+    let large = OverlayStats {
+        modified: 0,
+        untracked: 6_000,
+        bytes: 1_500_000,
+    };
+    assert_eq!(
+        large.summary(),
+        "Building with uncommitted changes: 0 modified, 6000 untracked files (1.5 MB); \
+         this build is not reproducible and is not cached; check your .gitignore"
+    );
+}
+
+#[test]
+fn warnings_name_the_path_with_control_characters_escaped() {
+    let cases = [
+        (
+            OverlayWarning::Symlink(PathBuf::from("a\u{1b}b")),
+            "Skipped untracked symlink 'a\\u{1b}b' (the zip would hold its target's content)",
+        ),
+        (
+            OverlayWarning::NestedRepository(PathBuf::from("vendor/lib")),
+            "Skipped untracked nested git repository 'vendor/lib' (its files are not included)",
+        ),
+        (
+            OverlayWarning::SpecialFile(PathBuf::from("pipe")),
+            "Skipped untracked 'pipe' (not a regular file)",
+        ),
+        (
+            OverlayWarning::InvalidPath("x\u{fffd}".into()),
+            "Skipped untracked path 'x\u{fffd}' (not valid UTF-8)",
+        ),
+    ];
+    for (warning, text) in cases {
+        assert_eq!(warning.to_string(), text);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn entry_path_keeps_non_utf8_bytes_on_unix() {
+    use std::os::unix::ffi::OsStrExt;
+    let path = entry_path(b"bad\xff").expect("any bytes");
+    assert_eq!(path.as_os_str().as_bytes(), b"bad\xff");
+}
+
+#[cfg(not(unix))]
+#[test]
+fn entry_path_rejects_non_utf8_elsewhere() {
+    assert_eq!(entry_path(b"bad\xff"), None);
+    assert_eq!(entry_path(b"a/b"), Some(PathBuf::from("a/b")));
+}
