@@ -161,8 +161,9 @@ pub enum Error {
         /// `origin`'s fetch URL (after `insteadOf`, without credentials);
         /// `None` when there is no `origin`.
         origin: Option<String>,
-        /// Why it is untrusted (displayed escaped).
-        reason: crate::git::UntrustedReason,
+        /// Why it is untrusted (displayed escaped); boxed to keep
+        /// [`Error`] small.
+        reason: Box<crate::git::UntrustedReason>,
         /// The full commit SHA an approval must name.
         commit: String,
     },

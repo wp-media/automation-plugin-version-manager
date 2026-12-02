@@ -455,24 +455,34 @@ mod tests {
             apvm_core::Error::LocalRepoNotTrusted {
                 path: PathBuf::from("/repo"),
                 origin: None,
-                reason: apvm_core::git::UntrustedReason::NoOrigin,
+                reason: Box::new(apvm_core::git::UntrustedReason::NoOrigin),
                 commit: "c".repeat(40),
             },
             apvm_core::Error::LocalRepoNotTrusted {
                 path: PathBuf::from("/repo"),
                 origin: Some("https://github.com/someone/wp-rocket".to_string()),
-                reason: apvm_core::git::UntrustedReason::ForeignOrigin {
+                reason: Box::new(apvm_core::git::UntrustedReason::ForeignOrigin {
                     url: "https://github.com/someone/wp-rocket".to_string(),
-                },
+                }),
                 commit: "c".repeat(40),
             },
             apvm_core::Error::LocalRepoNotTrusted {
                 path: PathBuf::from("/repo"),
                 origin: Some("https://github.com/wp-media/wp-rocket".to_string()),
-                reason: apvm_core::git::UntrustedReason::PullRequestCheckout {
+                reason: Box::new(apvm_core::git::UntrustedReason::PullRequestCheckout {
                     branch: "x".to_string(),
                     pr: 7,
-                },
+                }),
+                commit: "c".repeat(40),
+            },
+            apvm_core::Error::LocalRepoNotTrusted {
+                path: PathBuf::from("/repo"),
+                origin: Some("https://github.com/wp-media/wp-rocket".to_string()),
+                reason: Box::new(apvm_core::git::UntrustedReason::ForeignTracking {
+                    branch: "x".to_string(),
+                    remote: "jay".to_string(),
+                    url: "https://github.com/someone/wp-rocket".to_string(),
+                }),
                 commit: "c".repeat(40),
             },
             apvm_core::Error::Config("bad".to_string()),
