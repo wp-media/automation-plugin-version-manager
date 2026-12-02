@@ -3,17 +3,26 @@
 //! repository and replayed on a clean temporary clone of its `HEAD`.
 //!
 //! The source repository is only read, with plumbing that never refreshes or
-//! writes the index (`GIT_OPTIONAL_LOCKS=0`, through [`super::git_in`]):
-//! - tracked changes: `git diff-index -p --binary … HEAD`, compared with the
-//!   working tree. Porcelain `git diff`/`git status` would rewrite
-//!   `.git/index` and honor display config (`diff.noprefix`, `color.ui`,
-//!   `diff.external`) that breaks `git apply`, so every format choice is
-//!   passed as a flag. A file whose stat data changed but whose content did
-//!   not yields no patch entry.
+//! writes the index (`GIT_OPTIONAL_LOCKS=0`):
+//! - tracked changes ([`tracked`]): `git diff-index -p --binary … HEAD`,
+//!   compared with the working tree and streamed to a temporary file.
+//!   Porcelain `git diff`/`git status` would rewrite `.git/index` and honor
+//!   display config (`diff.noprefix`, `color.ui`, `diff.external`) that
+//!   breaks `git apply`, so every format choice is passed as a flag. A file
+//!   whose stat data changed but whose content did not yields no entry.
+//!   Uncommitted symlinks pointing outside the work tree refuse the
+//!   snapshot; submodule changes are left out with a warning.
 //! - untracked files: `git ls-files -z --others --exclude-standard`.
 //!   Symlinks are skipped (zipping packages a link's target content, e.g. a
 //!   `auth.json` link to `~/.composer/auth.json`), and so are nested git
-//!   repositories and special files; each skip is an [`OverlayWarning`].
+//!   repositories, special files and paths with a `.git` component; each
+//!   skip is an [`OverlayWarning`].
+//!
+//! **Exception to "only read":** git runs a path's configured clean filter
+//! (`filter.<driver>.clean` from `.gitattributes`, e.g. git-lfs) on modified
+//! work-tree files while diffing them, and has no flag to turn that off. Such
+//! a filter is the user's own program and may write under `.git` (git-lfs
+//! stores objects in `.git/lfs/objects`); the index is still never written.
 //!
 //! **Warnings:** core reports non-fatal problems as
 //! [`crate::BuildEvent::Warning`] through the build's reporter, which
@@ -27,63 +36,49 @@ use std::path::{Component, Path, PathBuf};
 use super::{C_LOCALE, LocalRepo, NO_OPTIONAL_LOCKS, git_in, local_error};
 use crate::{Error, Result};
 
-/// `git diff-index` arguments for a patch that `git apply` accepts whatever
-/// the user's config: binary-safe, full blob ids, no external or textconv
-/// drivers, no color, no rename detection, whole-tree paths, `a/`/`b/`
-/// prefixes (the output of `diff.noprefix`/`diff.mnemonicPrefix` would not
-/// apply).
-const DIFF_INDEX_ARGS: &[&str] = &[
-    "diff-index",
-    "-p",
-    "--binary",
-    "--full-index",
-    "--no-ext-diff",
-    "--no-textconv",
-    "--no-color",
-    "--no-renames",
-    "--no-relative",
-    "--src-prefix=a/",
-    "--dst-prefix=b/",
-    "HEAD",
-    "--",
-];
+mod tracked;
 
 /// `git ls-files` arguments listing untracked, non-ignored paths, relative
 /// to the work-tree root (where it runs), NUL-separated and unquoted. A
 /// nested repository is listed once, as `dir/`.
 const LS_UNTRACKED_ARGS: &[&str] = &["ls-files", "-z", "--others", "--exclude-standard"];
 
-/// The line that starts each file's section of a git patch.
-const PATCH_FILE_HEADER: &[u8] = b"diff --git ";
-
 /// More untracked files than this make [`OverlayStats::summary`] suggest
 /// checking `.gitignore`.
 pub const LARGE_UNTRACKED_FILES: usize = 5_000;
 
-/// More overlay bytes than this (200 MB) make [`OverlayStats::summary`]
+/// More untracked bytes than this (200 MB) make [`OverlayStats::summary`]
 /// suggest checking `.gitignore`.
-pub const LARGE_OVERLAY_BYTES: u64 = 200_000_000;
+pub const LARGE_UNTRACKED_BYTES: u64 = 200_000_000;
 
 /// Uncommitted changes captured by [`LocalRepo::snapshot`], ready to be
 /// replayed on a clone of the same `HEAD` with [`Overlay::apply`].
 ///
-/// The tracked changes are held as a patch; untracked files are listed and
+/// The tracked changes are held as a patch in a private temporary file
+/// (removed when the overlay is dropped); untracked files are listed and
 /// read from the source repository when applied.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct Overlay {
     /// The source work-tree root the untracked paths are relative to.
     root: PathBuf,
     /// Staged + unstaged changes against `HEAD`, as a binary git patch.
-    patch: Vec<u8>,
+    patch: tracked::PatchFile,
+    /// Distinct tracked paths the patch changes.
+    modified: usize,
     /// Untracked regular files, relative to `root` (validated).
     untracked: Vec<PathBuf>,
-    /// Untracked paths that were skipped, and why.
+    /// Paths that were left out, and why.
     warnings: Vec<OverlayWarning>,
 }
 
-/// An untracked path [`LocalRepo::snapshot`] leaves out of the overlay.
+/// A path [`LocalRepo::snapshot`] leaves out of the overlay.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OverlayWarning {
+    /// A changed submodule (tracked): its new commit is not applied.
+    Submodule(PathBuf),
+    /// An untracked path with a `.git` component (git would refuse to add
+    /// it too).
+    GitMetadata(PathBuf),
     /// A symbolic link: zipping would package its target's content.
     Symlink(PathBuf),
     /// A directory git lists as one entry: a nested git repository.
@@ -98,57 +93,77 @@ pub enum OverlayWarning {
 /// What [`Overlay::apply`] did to the clone.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct OverlayStats {
-    /// Tracked files the patch changed (a rename counts as a delete and an
-    /// add).
+    /// Distinct tracked paths the patch changed (a typechange is one path,
+    /// a rename two: the old and the new).
     pub modified: usize,
+    /// Size of the patch.
+    pub patch_bytes: u64,
     /// Untracked files copied.
     pub untracked: usize,
-    /// Patch size plus the bytes of the copied untracked files.
-    pub bytes: u64,
+    /// Bytes of the copied untracked files.
+    pub untracked_bytes: u64,
 }
 
 impl LocalRepo {
     /// Captures the work tree's uncommitted changes against `HEAD`: staged
     /// and unstaged edits, deletions, mode changes and binaries (as a
-    /// patch), and untracked, non-ignored files. Nothing in the repository
-    /// is written.
+    /// patch), and untracked, non-ignored files. The index is never
+    /// written; the only possible write is by a clean filter the user
+    /// configured (e.g. git-lfs under `.git/lfs`, see the module docs).
     ///
     /// # Returns
-    /// The overlay; empty for a clean tree. Skipped untracked paths are in
-    /// [`Overlay::warnings`].
+    /// The overlay; empty for a clean tree. Left-out paths (submodules,
+    /// untracked symlinks, …) are in [`Overlay::warnings`].
     ///
     /// # Errors
-    /// [`Error::Git`] when a git command fails (e.g. `HEAD` is unborn) or
-    /// lists an unsafe path (see [`safe_relative`]).
+    /// * [`Error::LocalRepo`] - an uncommitted symlink points outside the
+    ///   work tree or into `.git`.
+    /// * [`Error::Git`] - a git command fails (e.g. `HEAD` is unborn) or
+    ///   lists a path that could escape the root.
+    /// * [`Error::Io`] - the patch file or a path's type cannot be written
+    ///   or read.
     pub async fn snapshot(&self) -> Result<Overlay> {
-        let patch = tracked_patch(&self.root).await?;
-        let listing = git_stdout(&self.root, LS_UNTRACKED_ARGS).await?;
-        let mut untracked = Vec::new();
-        let mut warnings = Vec::new();
-        for raw in nul_separated(&listing) {
-            match classify_untracked(&self.root, raw).await? {
-                Untracked::File(path) => untracked.push(path),
-                Untracked::Skipped(warning) => warnings.push(warning),
-                Untracked::Gone => {}
-            }
-        }
+        let tracked = tracked::capture(&self.root).await?;
+        let (untracked, untracked_warnings) = untracked_files(&self.root).await?;
+        let mut warnings = tracked.warnings;
+        warnings.extend(untracked_warnings);
         Ok(Overlay {
             root: self.root.clone(),
-            patch,
+            patch: tracked.patch,
+            modified: tracked.modified,
             untracked,
             warnings,
         })
     }
 }
 
+/// The untracked, non-ignored regular files of the work tree at `root`, and
+/// the untracked paths left out.
+///
+/// # Errors
+/// As [`classify_untracked`], or [`Error::Git`] when `git ls-files` fails.
+async fn untracked_files(root: &Path) -> Result<(Vec<PathBuf>, Vec<OverlayWarning>)> {
+    let listing = git_stdout(root, LS_UNTRACKED_ARGS).await?;
+    let mut files = Vec::new();
+    let mut warnings = Vec::new();
+    for raw in nul_separated(&listing) {
+        match classify_untracked(root, raw).await? {
+            Untracked::File(path) => files.push(path),
+            Untracked::Skipped(warning) => warnings.push(warning),
+            Untracked::Gone => {}
+        }
+    }
+    Ok((files, warnings))
+}
+
 impl Overlay {
     /// Whether there is nothing to apply (a clean tree). Skipped paths
     /// don't count.
     pub fn is_empty(&self) -> bool {
-        self.patch.is_empty() && self.untracked.is_empty()
+        self.patch.bytes == 0 && self.untracked.is_empty()
     }
 
-    /// The untracked paths left out of the overlay, for the build to report.
+    /// The paths left out of the overlay, for the build to report.
     pub fn warnings(&self) -> &[OverlayWarning] {
         &self.warnings
     }
@@ -174,39 +189,44 @@ impl Overlay {
     ///   the clone or not a file.
     /// * [`Error::Io`] - a file cannot be read, written or created.
     pub async fn apply(&self, clone_root: &Path) -> Result<OverlayStats> {
-        apply_patch(clone_root, &self.patch).await?;
-        let mut bytes = self.patch.len() as u64;
+        if self.patch.bytes > 0 {
+            apply_patch(clone_root, &self.patch.path).await?;
+        }
+        let mut untracked_bytes = 0;
         for path in &self.untracked {
-            bytes += copy_untracked(&self.root, clone_root, path).await?;
+            untracked_bytes += copy_untracked(&self.root, clone_root, path).await?;
         }
         Ok(OverlayStats {
-            modified: count_patched_files(&self.patch),
+            modified: self.modified,
+            patch_bytes: self.patch.bytes,
             untracked: self.untracked.len(),
-            bytes,
+            untracked_bytes,
         })
     }
 }
 
 impl OverlayStats {
-    /// Whether the overlay is big enough to suggest a missing `.gitignore`
-    /// entry (more than [`LARGE_UNTRACKED_FILES`] untracked files or
-    /// [`LARGE_OVERLAY_BYTES`] bytes).
+    /// Whether the untracked part is big enough to suggest a missing
+    /// `.gitignore` entry (more than [`LARGE_UNTRACKED_FILES`] files or
+    /// [`LARGE_UNTRACKED_BYTES`] bytes). The patch doesn't count: tracked
+    /// changes are not a `.gitignore` matter.
     pub fn is_large(&self) -> bool {
-        self.untracked > LARGE_UNTRACKED_FILES || self.bytes > LARGE_OVERLAY_BYTES
+        self.untracked > LARGE_UNTRACKED_FILES || self.untracked_bytes > LARGE_UNTRACKED_BYTES
     }
 
     /// The warning a build with this overlay reports, e.g. `Building with
-    /// uncommitted changes: 2 modified, 1 untracked file (0.1 MB); this
-    /// build is not reproducible and is not cached`, plus `; check your
-    /// .gitignore` when [`Self::is_large`].
+    /// uncommitted changes: 2 modified (0.0 MB patch), 1 untracked file
+    /// (0.1 MB); this build is not reproducible and is not cached`, plus
+    /// `; check your .gitignore` when [`Self::is_large`].
     pub fn summary(&self) -> String {
         let plural = if self.untracked == 1 { "" } else { "s" };
         let mut text = format!(
-            "Building with uncommitted changes: {} modified, {} untracked file{plural} \
-             ({:.1} MB); this build is not reproducible and is not cached",
+            "Building with uncommitted changes: {} modified ({} patch), {} untracked \
+             file{plural} ({}); this build is not reproducible and is not cached",
             self.modified,
+            megabytes(self.patch_bytes),
             self.untracked,
-            self.bytes as f64 / 1_000_000.0
+            megabytes(self.untracked_bytes)
         );
         if self.is_large() {
             text.push_str("; check your .gitignore");
@@ -215,9 +235,24 @@ impl OverlayStats {
     }
 }
 
+/// `bytes` as decimal megabytes with one decimal (`1.5 MB`).
+fn megabytes(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / 1_000_000.0)
+}
+
 impl fmt::Display for OverlayWarning {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Submodule(path) => write!(
+                f,
+                "Skipped changed submodule {} (built at its committed state)",
+                shown(path)
+            ),
+            Self::GitMetadata(path) => write!(
+                f,
+                "Skipped untracked path {} (it is inside a .git directory)",
+                shown(path)
+            ),
             Self::Symlink(path) => write!(
                 f,
                 "Skipped untracked symlink {} (the zip would hold its target's content)",
@@ -266,6 +301,13 @@ pub fn safe_relative(path: &Path) -> Option<&Path> {
     safe.then_some(path)
 }
 
+/// Whether `path` is non-empty and made of plain components only (no `..`,
+/// `.`, root or prefix); unlike [`safe_relative`], `.git` is allowed.
+fn is_plain_relative(path: &Path) -> bool {
+    path.components().next().is_some()
+        && path.components().all(|c| matches!(c, Component::Normal(_)))
+}
+
 /// How one `ls-files --others` entry is handled.
 #[derive(Debug, PartialEq, Eq)]
 enum Untracked {
@@ -281,14 +323,17 @@ enum Untracked {
 /// followed).
 ///
 /// # Errors
-/// [`Error::Git`] for an unsafe path; [`Error::Io`] when its type cannot be
-/// read.
+/// [`Error::Git`] for a path that could escape the root (`..`, absolute;
+/// git never lists one); [`Error::Io`] when its type cannot be read.
 async fn classify_untracked(root: &Path, raw: &[u8]) -> Result<Untracked> {
     let Some(path) = entry_path(raw) else {
         return Ok(Untracked::Skipped(OverlayWarning::InvalidPath(
             String::from_utf8_lossy(raw).into_owned(),
         )));
     };
+    if is_plain_relative(&path) && safe_relative(&path).is_none() {
+        return Ok(Untracked::Skipped(OverlayWarning::GitMetadata(path)));
+    }
     let Some(path) = safe_relative(&path).map(Path::to_path_buf) else {
         return Err(Error::Git(format!(
             "git ls-files listed an unsafe path: {}",
@@ -333,25 +378,6 @@ fn nul_separated(output: &[u8]) -> impl Iterator<Item = &[u8]> {
     output.split(|b| *b == 0).filter(|entry| !entry.is_empty())
 }
 
-/// The number of files a git patch changes: its `diff --git ` lines. No
-/// other patch line can start so: content lines start with ` `, `+`, `-`
-/// or `\`, base85 binary lines contain no space, and git quotes paths
-/// with newlines.
-fn count_patched_files(patch: &[u8]) -> usize {
-    patch
-        .split(|b| *b == b'\n')
-        .filter(|line| line.starts_with(PATCH_FILE_HEADER))
-        .count()
-}
-
-/// The staged + unstaged changes of the work tree at `root` against `HEAD`.
-///
-/// # Errors
-/// [`Error::Git`] when `git diff-index` fails.
-async fn tracked_patch(root: &Path) -> Result<Vec<u8>> {
-    git_stdout(root, DIFF_INDEX_ARGS).await
-}
-
 /// Runs read-only `git <args>` in `dir` (see [`git_in`]).
 ///
 /// # Returns
@@ -377,21 +403,13 @@ fn git_failure(args: &[&str], stderr: &[u8]) -> Error {
     ))
 }
 
-/// Applies `patch` to the work tree at `clone_root` with `git apply`
-/// (nothing to do for an empty patch, which `git apply` refuses). The patch
-/// goes through a temporary file outside the clone, so it never becomes
-/// part of the build tree; its path is passed as an `OsStr` (not lossily).
+/// Applies the non-empty patch file `patch` (outside the clone, so it never
+/// becomes part of the build tree) to the work tree at `clone_root` with
+/// `git apply`; the path is passed as an `OsStr` (not lossily).
 ///
 /// # Errors
-/// [`Error::Git`] when git cannot run or the patch does not apply;
-/// [`Error::Io`] when the temporary file cannot be written.
-async fn apply_patch(clone_root: &Path, patch: &[u8]) -> Result<()> {
-    if patch.is_empty() {
-        return Ok(());
-    }
-    let dir = tempfile::Builder::new().prefix("apvm-overlay-").tempdir()?;
-    let file = dir.path().join("uncommitted.patch");
-    tokio::fs::write(&file, patch).await?;
+/// [`Error::Git`] when git cannot run or the patch does not apply.
+async fn apply_patch(clone_root: &Path, patch: &Path) -> Result<()> {
     let out = crate::process::output(
         crate::git::tokio_command()
             .env(NO_OPTIONAL_LOCKS.0, NO_OPTIONAL_LOCKS.1)
@@ -399,7 +417,7 @@ async fn apply_patch(clone_root: &Path, patch: &[u8]) -> Result<()> {
             .arg("-C")
             .arg(clone_root)
             .args(["apply", "--whitespace=nowarn", "--"])
-            .arg(&file),
+            .arg(patch),
     )
     .await
     .map_err(|e| Error::Git(format!("Failed to execute git: {e}")))?;
