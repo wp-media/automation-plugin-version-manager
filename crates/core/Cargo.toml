@@ -52,6 +52,11 @@ tempfile = { workspace = true }
 # HTTP client (for release asset downloads)
 reqwest = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+# Opening untracked files without following symlinks (`O_NOFOLLOW`), for
+# `--repo --uncommitted` overlays
+rustix = { workspace = true }
+
 [dev-dependencies]
 # A fake WordPress site behind the real SiteManager, for the deploy tests
 apvm-sites = { workspace = true, features = ["test-support"] }

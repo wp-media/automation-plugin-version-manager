@@ -7,7 +7,8 @@
 //!    side) are excluded from the patch with a warning. An uncommitted
 //!    symlink (new mode `120000`) refuses the snapshot unless it resolves,
 //!    physically in the work tree (every link on the way followed), to an
-//!    existing path inside it and outside `.git`: `git apply` recreates it
+//!    existing path inside it, outside `.git` and not the link's own
+//!    directory or an ancestor (zipping would recurse): `git apply` recreates it
 //!    and zipping without `-y` packages its target's content. Checking each
 //!    link lexically is not enough: `d -> .` then `x -> d/../secret`.
 //! 2. `git diff-index -p --binary …` streams the patch to a file in a
@@ -16,6 +17,8 @@
 //!    are the `modified` count (a stat-only change, which the raw pass
 //!    lists, has no section), and every symlink it creates must be one
 //!    step 1 checked (a link made between the passes refuses the snapshot).
+//!    [`super::Overlay::apply`] re-checks those links in the clone, which
+//!    also catches one retargeted between the passes.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -104,6 +107,8 @@ pub(super) struct Tracked {
     pub patch: PatchFile,
     /// Distinct tracked paths the patch changes.
     pub modified: usize,
+    /// Paths the patch makes symlinks (re-checked after applying).
+    pub symlinks: HashSet<PathBuf>,
     /// Submodules left out of the patch.
     pub warnings: Vec<OverlayWarning>,
 }
@@ -144,6 +149,7 @@ pub(super) async fn capture(root: &Path) -> Result<Tracked> {
     Ok(Tracked {
         patch,
         modified: scan.paths.len(),
+        symlinks: scan.symlinks,
         warnings: submodules
             .into_iter()
             .map(OverlayWarning::Submodule)
@@ -226,7 +232,8 @@ async fn refuse_escaping_links(root: &Path, entries: &[RawEntry]) -> Result<Hash
     Err(local_error(
         root,
         format!(
-            "has uncommitted symlinks pointing outside it, into .git or nowhere: {} \
+            "has uncommitted symlinks pointing outside it, into .git, at their own \
+             directory or nowhere: {} \
              (the build would package their targets' content); commit, remove or \
              replace them",
             names(&escaping)
@@ -268,16 +275,25 @@ fn names(paths: &[PathBuf]) -> String {
 }
 
 /// Whether the symlink at `root/relative` resolves, following every link
-/// on the way, to an existing path inside `canonical_root` (see
-/// [`inside_root`]). Where links are checked out as plain files
-/// (`core.symlinks=false`), git stores the target as the file's content,
-/// which is then resolved from the link's directory. A dangling, unreadable
-/// or oversized target is outside (fail closed).
+/// on the way, to a safe target (see [`safe_link_target`]): an existing
+/// path inside `canonical_root`, outside `.git`, and not the link's own
+/// directory or one of its ancestors. Where links are checked out as plain
+/// files (`core.symlinks=false`), git stores the target as the file's
+/// content, which is then resolved from the link's directory. A dangling,
+/// unreadable or oversized target is unsafe (fail closed). Used on the
+/// source at snapshot time and on the clone after applying.
 ///
 /// # Errors
 /// [`Error::Io`] when the entry's type cannot be read.
-async fn link_resolves_inside(root: &Path, canonical_root: &Path, relative: &Path) -> Result<bool> {
+pub(super) async fn link_resolves_inside(
+    root: &Path,
+    canonical_root: &Path,
+    relative: &Path,
+) -> Result<bool> {
     let path = root.join(relative);
+    let Ok(link_dir) = tokio::fs::canonicalize(path.parent().unwrap_or(root)).await else {
+        return Ok(false);
+    };
     let meta = tokio::fs::symlink_metadata(&path).await?;
     let resolved = if meta.file_type().is_symlink() {
         tokio::fs::canonicalize(&path).await
@@ -291,7 +307,14 @@ async fn link_resolves_inside(root: &Path, canonical_root: &Path, relative: &Pat
         let base = path.parent().unwrap_or(root);
         tokio::fs::canonicalize(base.join(target)).await
     };
-    Ok(resolved.is_ok_and(|target| inside_root(canonical_root, &target)))
+    Ok(resolved.is_ok_and(|target| safe_link_target(canonical_root, &link_dir, &target)))
+}
+
+/// Whether a link in the canonical directory `link_dir` may point at the
+/// canonical path `target`: [`inside_root`], and not `link_dir` or one of
+/// its ancestors (the root included), which zipping would recurse into.
+pub(super) fn safe_link_target(canonical_root: &Path, link_dir: &Path, target: &Path) -> bool {
+    inside_root(canonical_root, target) && !link_dir.starts_with(target)
 }
 
 /// Whether the canonical path `target` is `canonical_root` or below it, and
@@ -468,6 +491,20 @@ mod tests {
             root,
             Path::new(if cfg!(windows) { r"C:\" } else { "/" })
         ));
+    }
+
+    #[test]
+    fn safe_link_targets_exclude_the_link_directory_and_its_ancestors() {
+        let root = Path::new(if cfg!(windows) { r"C:\r" } else { "/r" });
+        let dir = root.join("a/b");
+        assert!(safe_link_target(root, &dir, &root.join("a/c")));
+        assert!(safe_link_target(root, &dir, &root.join("a/b/c")));
+        assert!(safe_link_target(root, &dir, &root.join("m")));
+        assert!(!safe_link_target(root, &dir, &dir));
+        assert!(!safe_link_target(root, &dir, &root.join("a")));
+        assert!(!safe_link_target(root, &dir, root));
+        assert!(!safe_link_target(root, &dir, &root.join(".git")));
+        assert!(!safe_link_target(root, root, root));
     }
 
     #[test]

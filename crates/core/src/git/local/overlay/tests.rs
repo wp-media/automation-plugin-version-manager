@@ -362,8 +362,9 @@ async fn an_unstaged_typechange_to_an_absolute_link_is_refused() {
     let reason = snapshot_refusal(src.path()).await;
     assert_eq!(
         reason,
-        "has uncommitted symlinks pointing outside it, into .git or nowhere: 'm' (the \
-         build would package their targets' content); commit, remove or replace them"
+        "has uncommitted symlinks pointing outside it, into .git, at their own directory \
+         or nowhere: 'm' (the build would package their targets' content); commit, remove \
+         or replace them"
     );
 }
 
@@ -383,8 +384,8 @@ async fn staged_links_out_of_the_tree_or_into_git_are_refused() {
     let reason = snapshot_refusal(src.path()).await;
     assert!(
         reason.starts_with(
-            "has uncommitted symlinks pointing outside it, into .git or nowhere: 'abs', \
-             'cfg', 'sub/esc' "
+            "has uncommitted symlinks pointing outside it, into .git, at their own \
+             directory or nowhere: 'abs', 'cfg', 'sub/esc' "
         ),
         "{reason}"
     );
@@ -492,9 +493,11 @@ async fn a_chain_of_links_escaping_through_a_dot_link_is_refused() {
     std::os::unix::fs::symlink("d/../secret", root.join("x")).expect("symlink");
     git(&root, &["add", "d", "x"], DATE);
     let reason = snapshot_refusal(&root).await;
-    assert!(reason.contains(" nowhere: 'x' "), "{reason}");
+    assert!(reason.contains(" nowhere: 'd', 'x' "), "{reason}");
 }
 
+/// `d -> .` is refused itself when uncommitted (it points at the root);
+/// committed, only the physical resolution of `x` catches the chain.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_link_escaping_through_a_committed_dot_link_is_refused() {
@@ -516,7 +519,7 @@ async fn a_deep_chain_escaping_the_tree_is_refused() {
     std::os::unix::fs::symlink("d/d/d/d/../../../../secret", root.join("x")).expect("symlink");
     git(&root, &["add", "d", "x"], DATE);
     let reason = snapshot_refusal(&root).await;
-    assert!(reason.contains(" nowhere: 'x' "), "{reason}");
+    assert!(reason.contains(" nowhere: 'd', 'x' "), "{reason}");
 }
 
 #[cfg(unix)]
@@ -529,17 +532,119 @@ async fn a_dangling_link_is_refused() {
     assert!(reason.contains(" nowhere: 'dangling' "), "{reason}");
 }
 
+/// Zipping a link to its own directory or an ancestor would recurse.
 #[cfg(unix)]
 #[tokio::test]
-async fn a_link_to_the_root_itself_is_replayed() {
+async fn links_to_their_own_directory_or_an_ancestor_are_refused() {
     let src = source();
-    std::os::unix::fs::symlink(".", src.path().join("here")).expect("symlink");
-    git(src.path(), &["add", "here"], DATE);
-    let r = replay(src.path()).await;
-    assert_eq!(
-        std::fs::read_link(r.clone.join("here")).expect("link"),
-        Path::new(".")
+    std::fs::create_dir_all(src.path().join("sub/deep")).expect("mkdir");
+    for (link, target) in [
+        ("here", "."),
+        ("sub/up", ".."),
+        ("sub/deep/parent", ".."),
+        ("sub/self", "."),
+    ] {
+        std::os::unix::fs::symlink(target, src.path().join(link)).expect("symlink");
+    }
+    git(
+        src.path(),
+        &["add", "here", "sub/up", "sub/deep/parent", "sub/self"],
+        DATE,
     );
+    let reason = snapshot_refusal(src.path()).await;
+    assert!(
+        reason.contains(" nowhere: 'here', 'sub/deep/parent', 'sub/self', 'sub/up' "),
+        "{reason}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_to_a_sibling_directory_is_replayed() {
+    let src = source();
+    std::fs::create_dir_all(src.path().join("a/b")).expect("mkdir");
+    write(src.path(), "a/b/f", b"x");
+    git(src.path(), &["add", "a/b/f"], DATE);
+    git(src.path(), &["commit", "-qm", "c2"], DATE);
+    std::os::unix::fs::symlink("a/b", src.path().join("lib")).expect("symlink");
+    git(src.path(), &["add", "lib"], DATE);
+    let r = replay(src.path()).await;
+    assert_eq!(read(&r.clone, "lib/f"), b"x");
+}
+
+/// A link checked by the snapshot but retargeted before the patch was
+/// written (reproduced by rewriting the overlay's patch from the retargeted
+/// source) is caught in the clone after applying.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_retargeted_after_its_check_is_refused_after_applying() {
+    let src = source();
+    std::os::unix::fs::symlink("m", src.path().join("x")).expect("symlink");
+    git(src.path(), &["add", "x"], DATE);
+    let overlay = LocalRepo::open(src.path())
+        .await
+        .expect("open")
+        .snapshot()
+        .await
+        .expect("snapshot");
+    let outside = TempDir::new().expect("temp dir");
+    write(outside.path(), "secret", b"key");
+    std::fs::remove_file(src.path().join("x")).expect("rm");
+    std::os::unix::fs::symlink(outside.path().join("secret"), src.path().join("x"))
+        .expect("symlink");
+    let patch = crate::git::command()
+        .args(tracked::DIFF_INDEX_ARGS)
+        .current_dir(src.path())
+        .output()
+        .expect("git must be runnable in tests");
+    assert!(patch.status.success());
+    std::fs::write(&overlay.patch.path, &patch.stdout).expect("rewrite patch");
+    let (_holder, clone) = clone_of(src.path());
+    match overlay.apply(&clone).await {
+        Err(Error::LocalRepo { reason, .. }) => assert_eq!(
+            reason,
+            "changed during the build: symlinks 'x' now point outside it, into .git, at \
+             their own directory or nowhere; run the build again"
+        ),
+        other => panic!("expected Error::LocalRepo, got {other:?}"),
+    }
+}
+
+/// An untracked file swapped for a symlink (or a FIFO) after the snapshot
+/// is refused, never followed (or blocked on).
+#[cfg(unix)]
+#[tokio::test]
+async fn an_untracked_file_swapped_after_the_snapshot_is_refused() {
+    for swap in ["symlink", "fifo"] {
+        let src = source();
+        write(src.path(), "u", b"x");
+        let overlay = LocalRepo::open(src.path())
+            .await
+            .expect("open")
+            .snapshot()
+            .await
+            .expect("snapshot");
+        let u = src.path().join("u");
+        std::fs::remove_file(&u).expect("rm");
+        if swap == "symlink" {
+            std::os::unix::fs::symlink("/etc/hostname", &u).expect("symlink");
+        } else {
+            let made = std::process::Command::new("mkfifo")
+                .arg(&u)
+                .status()
+                .expect("mkfifo must be runnable");
+            assert!(made.success());
+        }
+        let (_holder, clone) = clone_of(src.path());
+        match overlay.apply(&clone).await {
+            Err(Error::LocalRepo { reason, .. }) => assert_eq!(
+                reason, "changed during the build: 'u' is no longer a regular file",
+                "{swap}"
+            ),
+            other => panic!("{swap}: expected Error::LocalRepo, got {other:?}"),
+        }
+        assert!(!clone.join("u").exists(), "{swap}");
+    }
 }
 
 #[cfg(unix)]

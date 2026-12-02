@@ -30,8 +30,11 @@
 //! [`Overlay::warnings`] and [`OverlayStats::summary`] words the size
 //! report; the build pipeline reports both as `BuildEvent::Warning`.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
+
+use tokio::io::AsyncWriteExt;
 
 use super::{LocalRepo, git_at, git_in, local_error, source_git};
 use crate::{Error, Result};
@@ -66,6 +69,9 @@ pub struct Overlay {
     patch: tracked::PatchFile,
     /// Distinct tracked paths the patch changes.
     modified: usize,
+    /// Paths the patch makes symlinks, re-checked in the clone after
+    /// applying (a link retargeted between the snapshot's passes).
+    symlinks: HashSet<PathBuf>,
     /// Untracked regular files, relative to `root` (validated).
     untracked: Vec<PathBuf>,
     /// Paths that were left out, and why.
@@ -133,6 +139,7 @@ impl LocalRepo {
             root: self.root.clone(),
             patch: tracked.patch,
             modified: tracked.modified,
+            symlinks: tracked.symlinks,
             untracked,
             warnings,
         })
@@ -185,14 +192,16 @@ impl Overlay {
     /// # Errors
     /// * [`Error::Git`] - the patch does not apply (the clone is not at the
     ///   source's `HEAD`).
-    /// * [`Error::LocalRepo`] - an untracked file is no longer a regular
-    ///   file.
+    /// * [`Error::LocalRepo`] - a symlink the patch made doesn't resolve
+    ///   safely in the clone (see [`LocalRepo::snapshot`]), or an untracked
+    ///   file is no longer a regular file.
     /// * [`Error::Build`] - an untracked file's destination is not inside
     ///   the clone or not a file.
     /// * [`Error::Io`] - a file cannot be read, written or created.
     pub async fn apply(&self, clone_root: &Path) -> Result<OverlayStats> {
         if self.patch.bytes > 0 {
             apply_patch(clone_root, &self.patch.path).await?;
+            self.check_applied_links(clone_root).await?;
         }
         let mut untracked_bytes = 0;
         for path in &self.untracked {
@@ -204,6 +213,39 @@ impl Overlay {
             untracked: self.untracked.len(),
             untracked_bytes,
         })
+    }
+}
+
+impl Overlay {
+    /// Re-checks, in the clone, every symlink the patch made: the patch is
+    /// what gets built, and a link can be retargeted after the snapshot
+    /// checked it in the source. Only these links: committed ones are part
+    /// of the repository, as in any build.
+    ///
+    /// # Errors
+    /// [`Error::LocalRepo`] naming the unsafe links; [`Error::Io`] when the
+    /// clone or a link cannot be read.
+    async fn check_applied_links(&self, clone_root: &Path) -> Result<()> {
+        let canonical = tokio::fs::canonicalize(clone_root).await?;
+        let mut unsafe_links = Vec::new();
+        for link in &self.symlinks {
+            if !tracked::link_resolves_inside(clone_root, &canonical, link).await? {
+                unsafe_links.push(link.clone());
+            }
+        }
+        if unsafe_links.is_empty() {
+            return Ok(());
+        }
+        unsafe_links.sort();
+        let names: Vec<String> = unsafe_links.iter().map(|l| shown(l)).collect();
+        Err(local_error(
+            &self.root,
+            format!(
+                "changed during the build: symlinks {} now point outside it, into .git, \
+                 at their own directory or nowhere; run the build again",
+                names.join(", ")
+            ),
+        ))
     }
 }
 
@@ -436,22 +478,75 @@ async fn apply_patch(clone_root: &Path, patch: &Path) -> Result<()> {
 /// [`Error::Build`] when the destination resolves outside the clone or is
 /// not a file; [`Error::Io`] on I/O failure.
 async fn copy_untracked(source_root: &Path, clone_root: &Path, relative: &Path) -> Result<u64> {
-    let source = source_root.join(relative);
-    let is_file = tokio::fs::symlink_metadata(&source)
-        .await
-        .is_ok_and(|meta| meta.file_type().is_file());
-    if !is_file {
-        return Err(local_error(
+    let changed = || {
+        local_error(
             source_root,
             format!(
                 "changed during the build: {} is no longer a regular file",
                 shown(relative)
             ),
-        ));
+        )
+    };
+    // Opened without following a final symlink and checked on the handle,
+    // so a file swapped for a link after the snapshot is never read.
+    let Ok(source) = open_no_follow(&source_root.join(relative)) else {
+        return Err(changed());
+    };
+    let meta = source.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(changed());
     }
     let dest = clone_root.join(relative);
     prepare_destination(clone_root, &dest).await?;
-    Ok(tokio::fs::copy(&source, &dest).await?)
+    let mut reader = tokio::fs::File::from_std(source);
+    let mut writer = tokio::fs::File::create(&dest).await?;
+    let copied = tokio::io::copy(&mut reader, &mut writer).await?;
+    writer.flush().await?;
+    tokio::fs::set_permissions(&dest, meta.permissions()).await?;
+    Ok(copied)
+}
+
+/// Opens `path` read-only without following it if it is a symlink: the
+/// open fails (`O_NOFOLLOW`; `O_NONBLOCK` so a FIFO can't block it).
+///
+/// # Errors
+/// When `path` is a symlink or cannot be opened.
+#[cfg(unix)]
+fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+    use rustix::fs::{Mode, OFlags};
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    Ok(std::fs::File::from(rustix::fs::open(
+        path,
+        flags,
+        Mode::empty(),
+    )?))
+}
+
+/// Opens `path` read-only; a symlink (reparse point) is opened itself, not
+/// its target (`FILE_FLAG_OPEN_REPARSE_POINT`), so the caller's file-type
+/// check on the handle refuses it.
+///
+/// # Errors
+/// When `path` cannot be opened.
+#[cfg(windows)]
+fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    /// Win32 `FILE_FLAG_OPEN_REPARSE_POINT` (winbase.h).
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
+/// Opens `path` read-only. No portable no-follow open here: the caller's
+/// check on the handle sees the target's type, not the link's.
+///
+/// # Errors
+/// When `path` cannot be opened.
+#[cfg(not(any(unix, windows)))]
+fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(path)
 }
 
 /// Creates `dest`'s parent directories and checks that they resolve inside
