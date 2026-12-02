@@ -769,6 +769,100 @@ async fn unchanged_committed_links_are_left_as_committed() {
     );
 }
 
+/// Assume-unchanged bits in the clone's index (what a global
+/// `core.ignoreStat=true` sets at checkout) don't hide a retargeted
+/// committed link: "unchanged" compares the link with its blob.
+#[cfg(unix)]
+#[tokio::test]
+async fn assume_unchanged_bits_in_the_clone_do_not_hide_a_retargeted_link() {
+    let src = source_with_committed_link();
+    write(src.path(), "m", b"edited\n");
+    let overlay = LocalRepo::open(src.path())
+        .await
+        .expect("open")
+        .snapshot()
+        .await
+        .expect("snapshot");
+    let outside = TempDir::new().expect("temp dir");
+    write(outside.path(), "secret", b"key");
+    retarget(src.path(), "l", &outside.path().join("secret"));
+    let patch = crate::git::command()
+        .args(tracked::DIFF_INDEX_ARGS)
+        .current_dir(src.path())
+        .output()
+        .expect("git must be runnable in tests");
+    std::fs::write(&overlay.patch.path, &patch.stdout).expect("rewrite patch");
+    let (_holder, clone) = clone_of(src.path());
+    git(
+        &clone,
+        &["update-index", "--assume-unchanged", "l", "m"],
+        DATE,
+    );
+    match overlay.apply(&clone).await {
+        Err(Error::LocalRepo { reason, .. }) => assert!(
+            reason.starts_with("changed during the build: symlinks 'l' now point outside"),
+            "{reason}"
+        ),
+        other => panic!("expected Error::LocalRepo, got {other:?}"),
+    }
+}
+
+/// A staged directory-to-link replacement can send an unchanged committed
+/// link out of the tree, so once any link is new or changed, all are
+/// checked.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_new_link_redirecting_a_committed_one_out_of_the_tree_is_refused() {
+    let src = source();
+    write(src.path(), "other/f", b"o");
+    write(src.path(), "sub/d/f", b"d");
+    std::os::unix::fs::symlink("d/../../m", src.path().join("sub/l")).expect("symlink");
+    git(src.path(), &["add", "other", "sub"], DATE);
+    git(src.path(), &["commit", "-qm", "layout"], DATE);
+    git(src.path(), &["rm", "-r", "-q", "sub/d"], DATE);
+    std::os::unix::fs::symlink("../other", src.path().join("sub/d")).expect("symlink");
+    git(src.path(), &["add", "sub/d"], DATE);
+    let overlay = LocalRepo::open(src.path())
+        .await
+        .expect("open")
+        .snapshot()
+        .await
+        .expect("snapshot: sub/d itself is safe");
+    let (_holder, clone) = clone_of(src.path());
+    match overlay.apply(&clone).await {
+        Err(Error::LocalRepo { reason, .. }) => assert!(
+            reason.starts_with("changed during the build: symlinks 'sub/l' now point outside"),
+            "{reason}"
+        ),
+        other => panic!("expected Error::LocalRepo, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn files_hidden_from_git_are_reported() {
+    let src = source();
+    git(
+        src.path(),
+        &["update-index", "--assume-unchanged", "m"],
+        DATE,
+    );
+    git(src.path(), &["update-index", "--skip-worktree", "d"], DATE);
+    write(src.path(), "m", b"hidden edit\n");
+    let r = replay(src.path()).await;
+    assert_eq!(
+        r.overlay.warnings(),
+        [OverlayWarning::HiddenFromGit(vec![
+            PathBuf::from("d"),
+            PathBuf::from("m")
+        ])]
+    );
+    assert_eq!(
+        read(&r.clone, "m"),
+        b"a\nb\n",
+        "the hidden edit is not built"
+    );
+}
+
 /// An untracked file swapped for a symlink (or a FIFO) after the snapshot
 /// is refused, never followed (or blocked on).
 #[cfg(unix)]
@@ -1000,6 +1094,17 @@ async fn destination_inside_the_clone_git_directory_is_refused() {
 }
 
 #[tokio::test]
+async fn a_missing_destination_under_git_is_refused_before_creating_it() {
+    let clone = TempDir::new().expect("temp dir");
+    std::fs::create_dir(clone.path().join(".git")).expect("mkdir");
+    let err = prepare_destination(clone.path(), &clone.path().join(".git/new/dir/x"))
+        .await
+        .expect_err("inside .git");
+    assert!(matches!(&err, Error::Build(_)), "{err:?}");
+    assert!(!clone.path().join(".git/new").exists(), "nothing created");
+}
+
+#[tokio::test]
 async fn destination_that_is_a_directory_is_refused() {
     let clone = TempDir::new().expect("temp dir");
     std::fs::create_dir(clone.path().join("d")).expect("mkdir");
@@ -1138,6 +1243,17 @@ fn summary_reports_counts_and_size() {
 
 #[test]
 fn warnings_name_the_path_with_control_characters_escaped() {
+    let many: Vec<PathBuf> = (1..=7).map(|i| PathBuf::from(format!("f{i}"))).collect();
+    assert_eq!(
+        OverlayWarning::HiddenFromGit(many).to_string(),
+        "7 tracked file(s) are marked assume-unchanged or skip-worktree, so any changes \
+         to them are not included: 'f1', 'f2', 'f3', 'f4', 'f5' and 2 more"
+    );
+    assert_eq!(
+        OverlayWarning::HiddenFromGit(vec![PathBuf::from("m")]).to_string(),
+        "1 tracked file(s) are marked assume-unchanged or skip-worktree, so any changes \
+         to them are not included: 'm'"
+    );
     let cases = [
         (
             OverlayWarning::Submodule(PathBuf::from("lib/sm")),
@@ -1182,4 +1298,19 @@ fn entry_path_keeps_non_utf8_bytes_on_unix() {
 fn entry_path_rejects_non_utf8_elsewhere() {
     assert_eq!(entry_path(b"bad\xff"), None);
     assert_eq!(entry_path(b"a/b"), Some(PathBuf::from("a/b")));
+}
+
+#[test]
+fn parse_hidden_keeps_assume_unchanged_and_skip_worktree_paths() {
+    let out = b"H m\0h a\0S s p\0M x\0c y\0";
+    assert_eq!(
+        parse_hidden(out),
+        Some(vec![
+            PathBuf::from("a"),
+            PathBuf::from("s p"),
+            PathBuf::from("y")
+        ])
+    );
+    assert_eq!(parse_hidden(b""), Some(Vec::new()));
+    assert_eq!(parse_hidden(b"Hm\0"), None);
 }

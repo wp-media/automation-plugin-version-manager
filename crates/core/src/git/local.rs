@@ -29,6 +29,9 @@ const C_LOCALE: (&str, &str) = ("LC_ALL", "C");
 /// remote during a read (git 2.44+; older git ignores it).
 const NO_LAZY_FETCH: (&str, &str) = ("GIT_NO_LAZY_FETCH", "1");
 
+/// Config overriding a user's `core.ignoreStat=true` for one command.
+const IGNORE_STAT_OFF: [&str; 2] = ["-c", "core.ignoreStat=false"];
+
 /// A local git work tree, validated by [`LocalRepo::open`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalRepo {
@@ -117,11 +120,13 @@ async fn ensure_directory(path: &Path) -> Result<()> {
 /// The base of every `git` this module runs: `git -C <dir>`, isolated from
 /// the caller's repository ([`super::tokio_command`]), with optional locks
 /// disabled and messages in the C locale (so [`failure_reason`] can match
-/// them). Callers add arguments and any extra environment.
+/// them), and `core.ignoreStat` off (a user's `true` would trust stale
+/// index stat data). Callers add arguments and any extra environment.
 fn git_at(dir: &Path) -> tokio::process::Command {
     let mut cmd = super::tokio_command();
     cmd.env(NO_OPTIONAL_LOCKS.0, NO_OPTIONAL_LOCKS.1)
         .env(C_LOCALE.0, C_LOCALE.1)
+        .args(IGNORE_STAT_OFF)
         .arg("-C")
         .arg(dir);
     cmd
@@ -360,7 +365,7 @@ mod tests {
         assert!(set.contains(&("LC_ALL".into(), Some("C".into()))));
         assert!(!set.iter().any(|(k, _)| k == "GIT_NO_LAZY_FETCH"));
         let args: Vec<_> = cmd.as_std().get_args().collect();
-        assert_eq!(args, ["-C", "/r"]);
+        assert_eq!(args, ["-c", "core.ignoreStat=false", "-C", "/r"]);
     }
 
     #[test]
