@@ -44,6 +44,7 @@ apvm-core/src/
 ├── error.rs        Error types (thiserror-based)
 ├── config_io.rs    Configuration file load/save helpers
 ├── maintenance.rs  CacheMaintenance — the `apvm cache` actions, shared by every front end
+├── cache_status.rs CacheStatus — whether the cache is usable, and how a build opens it
 ├── build/          Build system
 │   ├── context.rs      BuildContext (shared build state)
 │   ├── runner.rs       BuildRunner (command execution)
@@ -53,21 +54,28 @@ apvm-core/src/
 │   └── plugins/        Per-plugin builder implementations
 │       ├── mod.rs          Builder trait, VersionRequirement
 │       ├── bwu.rs          BackWPup builder
-│       └── wpr.rs          WP Rocket builder
+│       ├── wpr.rs          WP Rocket builder
+│       └── imagify.rs      Imagify builder
 ├── deploy.rs       Build → package → install on WordPress sites (declared_packages, build_package, install_build)
+├── deploy/
+│   └── private_dir.rs  A build's private `0700` directory (locked while held) and the sweep of abandoned ones
 ├── commands/       High-level command implementations
 │   ├── build.rs        BuildCommand + BuildRequest (full build orchestration)
 │   ├── cache.rs        Artifact-cache decisions (lookups, reuse, warming)
 │   └── mod.rs          Re-exports
 ├── git/            Git operations
+│   ├── command.rs      `git` isolated from the caller's repository (location variables such as GIT_DIR removed)
+│   ├── remote.rs       Remote queries without a clone (pre-clone ref resolution)
 │   ├── repository.rs   Low-level git commands
 │   ├── resolver.rs     RefResolver (ref → ResolvedRef), tag keywords, is_prerelease_tag
 │   ├── workspace.rs    BuildWorkspace (temp dir management)
 │   ├── token.rs        GitHub token resolution from multiple sources
+│   ├── testutil.rs     Local `file://` repositories for tests (test-only)
 │   └── mod.rs          Re-exports
 ├── github/         GitHub API integration
 │   ├── client.rs       GitHubClient (octocrab wrapper)
 │   ├── models.rs       PullRequest, Release, ReleaseAsset
+│   ├── fake.rs         A local fake GitHub API for error-path tests (test-only)
 │   └── mod.rs          Re-exports
 └── projects/       Project management
     ├── registry.rs     ProjectRegistry, Project definitions, plugin_hints, project_for_slug
@@ -299,9 +307,13 @@ inspects each zip (slug must match the declaration); keep the returned
 applied. `Apvm::install_build(&SiteManager, …)` runs plan → build → bind →
 apply without prompts and returns `InstallBuildOutcome { report, build }`;
 when no site would run a step it builds nothing (`build: None`, the plan's
-report). A confirmation reason binding adds (a network-wide restore,
-`ConfirmedReasons::added`) stops it with `confirmation_required` unless
-`allow_bind_confirmations`. Front ends that confirm run the steps
+report). A confirmation reason binding adds (`ConfirmedReasons::added`: a
+network-wide restore, `network_restore`, or a sibling switch beyond the
+site, `network_switch`, both from a built package's `Network` header)
+stops it with `confirmation_required` unless
+`allow_bind_confirmations` (`BuiltPackages::bind_gated(plan, allowed)`
+is that gate, public for front ends that do not ask, such as napi's
+`installBuild`). Front ends that confirm run the steps
 themselves (the CLI's `wp install <PLUGIN> <GIT_REF>`), skipping the build
 when `deploy::runs_steps(&plan)` is false and reporting
 `deploy::unapplied(&plan, reporter)` instead. Errors: `Error::Deploy(DeployError)`, with `code()`. Tests run

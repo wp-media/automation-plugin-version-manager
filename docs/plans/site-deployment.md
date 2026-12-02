@@ -1,6 +1,6 @@
 # Site deployment — manage WordPress plugins on remote sites
 
-Status: **in progress** (2026-12-01): 49 of 52 phases merged into `feat/site-deployment` (all but P8.7, P11, P12); P8.7 is implemented and audited on its branch, not merged. Rewritten 2026-10-09; revisions 2 and 3 (review feedback), 4 (P0 results), 5 (adversarial audit, 2026-10-11), 6 (CI on the branch), 7 (P1.1), 8 (P1.1 audit), 9 (P1.2–P1.5), 10 (P1.2–P1.5 audit), 11 (decisions after P1), 12 (no lost edits from Node) and 13 (P1.6 and its audit), 14 (P2.1, P2.4, P3.1), 15 (P2.2, P3.2, P4.1, and the shared `apvm-process` crate), 16 (P2.3, P3.3 and their audits), 17 (P3.4 and its audits; P4.2 is recorded in its phase) 18 (P4.3), 19 (WordPress user, OPcache note; 2026-11-23) and 20 (P13: QA-site mirror; 2026-11-30). · Target version: **3.4.0** (from 3.3.0) · Author: Sandy Figueroa
+Status: **in progress** (2026-12-01): 50 of 52 phases merged into `feat/site-deployment` (all but P11 and P12); P11's docs are done (version bump and tag left). Rewritten 2026-10-09; revisions 2 and 3 (review feedback), 4 (P0 results), 5 (adversarial audit, 2026-10-11), 6 (CI on the branch), 7 (P1.1), 8 (P1.1 audit), 9 (P1.2–P1.5), 10 (P1.2–P1.5 audit), 11 (decisions after P1), 12 (no lost edits from Node) and 13 (P1.6 and its audit), 14 (P2.1, P2.4, P3.1), 15 (P2.2, P3.2, P4.1, and the shared `apvm-process` crate), 16 (P2.3, P3.3 and their audits), 17 (P3.4 and its audits; P4.2 is recorded in its phase) 18 (P4.3), 19 (WordPress user, OPcache note; 2026-11-23) and 20 (P13: QA-site mirror; 2026-11-30). · Target version: **3.4.0** (from 3.3.0) · Author: Sandy Figueroa
 
 **Current state / how to continue: see [site-deployment-handoff.md](site-deployment-handoff.md).**
 
@@ -682,7 +682,7 @@ Stable codes (CLI `--json`, NAPI `code`):
 | WordPress | `wp_cli_missing`, `not_wordpress`, `wp_not_installed`, `plugins_dir_not_writable`, `wp_user_missing` (no eligible administrator, §6.16), `wp_user_invalid` (the site's `wp_user` does not exist or is not eligible) |
 | Execution | `site_locked`, `insufficient_space`, `upload_corrupted`, `staging_failed` (P8.1: a staging command failed or printed what apvm cannot read, the temporary directory is one another account could change, or the probe's checksum tool is not an absolute path), `wp_command_failed`, `verification_failed`, `state_drifted`, `outcome_unknown`, `health_check_failed`, `timeout`, `file_mods_disallowed`, `build_failed` (P8.6: an apvm build failed: git, GitHub, the build's commands, the cache) |
 | Ownership / variants | `ownership_unfixable`, `variant_conflict` (two variants of one slug, or two siblings activated together without `--keep-siblings`) |
-| Input | `package_invalid`, `refused_command`, `confirmation_required`, `invalid_input` (P8.6 also: a missing git reference, an unreadable config file), `inventory_invalid`, `inventory_unsupported` (a newer inventory this build cannot read), `inventory_read_only` (a change to a newer inventory), `inventory_io` (the inventory file, its lock or its directory cannot be read, written, locked or created, or is not a regular file), `inventory_locked` (another process held the inventory lock for the whole 10 s wait), `inventory_changed` (the file changed since it was loaded; a guarded save wrote nothing; or a `server remove` whose server, sites or their groups changed during the confirmation), `internal_error` (a JSON document could not be built, or a background task panicked; not expected to happen, it replaces a panic) |
+| Input | `package_invalid`, `confirmation_required`, `invalid_input` (P8.6 also: a missing git reference, an unreadable config file; `wp run`: a refused argument or command (napi `InvalidArg`), and in the library a may-write command without `allow_writes` (napi rejects it first with `ConfirmationRequired`)), `inventory_invalid`, `inventory_unsupported` (a newer inventory this build cannot read), `inventory_read_only` (a change to a newer inventory), `inventory_io` (the inventory file, its lock or its directory cannot be read, written, locked or created, or is not a regular file), `inventory_locked` (another process held the inventory lock for the whole 10 s wait), `inventory_changed` (the file changed since it was loaded; a guarded save wrote nothing; or a `server remove` whose server, sites or their groups changed during the confirmation), `internal_error` (a JSON document could not be built, or a background task panicked; not expected to happen, it replaces a panic) |
 | Plan (P6.1) | `not_installed` (activate/reset of an absent plugin), `already_installed` (`--if-installed fail`), `unmanaged_plugin` (a must-use plugin or drop-in named), `dependency_cycle` (activated plugins require each other in a cycle), `requirements_unmet` (P8.2: a package's `Requires PHP` / `Requires at least` above the site's, §6.7) |
 | Status | `expectation_not_met`, `undetermined` (also: a switch whose sibling's state cannot be read) |
 
@@ -1542,7 +1542,7 @@ Rules: `APVM_CACHE_DIR` and `APVM_INVENTORY` point at temp locations; the full v
 | napi / napi-derive / napi-build | 3 (3.14.2) / 3.6.12 / 2 | |
 | @napi-rs/cli · vitest · typescript | 3.10.8 · 5.0.3 · 7.0.2 | |
 | **New crates.io deps** | **none** | `apvm-sites` is a workspace crate in the root `Cargo.toml` |
-| Remote | POSIX `sh`, coreutils/findutils (`mktemp`, `tee`, `stat`, `find`, `chgrp`, `chmod`, `df`), WP-CLI ≥ 2.12.0 (the version P0 verified; older ones get a probe warning), `sudo` when owner/group ≠ the SSH user's, optional `runuser` | documented |
+| Remote | POSIX `sh`, coreutils/findutils (`mktemp`, `tee`, `stat`, `find`, `chgrp`, `chmod`, `df`), WP-CLI 2.12.0 (the version P0 verified and the tests use; apvm checks no version), `sudo` when owner/group ≠ the SSH user's, optional `runuser` | documented |
 | Local | OpenSSH client (≥ 7.6 for `--trust-new-host-key`) | Windows 10+ ships one |
 | E2E | Docker Engine ≥ 25 + Compose ≥ 2.23.1 (`configs.content`); `wordpress:7.1.3-php8.4-apache`, `mariadb:12.3.3` (LTS) and the Dockerfile frontend 1.27.1, pinned by digest; WP-CLI 2.12.0 (SHA-512); host side: bash ≥ 3.2, OpenSSH, python3 ≥ 3.9 | PHP 8.4, not 8.5: WP-CLI 2.12.0 raises deprecations on 8.5 (§3.5) |
 | E2E, QA mirror (P13) | `ubuntu:24.04` by digest (`sha256:562111b8…29e6b` on 2026-11-30; re-check at implementation); Ubuntu nginx 1.24 and MySQL 8.0; `ppa:ondrej/php` PHP-FPM 8.5 + CLI 8.3 (key pinned by fingerprint); WordPress 7.2-RC3 (core zip SHA-256) and plugin zips by SHA-256; WP-CLI 2.12.0 (SHA-512) | Matches QA (§3.7), not latest: WordPress 7.1.5 is the latest stable. APT versions unpinned; `qa.facts` fails on major.minor drift only |
@@ -1984,10 +1984,9 @@ Tracks: **lib** = `apvm-sites`/core, **cli**, **napi**.
 
 ### P11 — Docs and release 3.4.0
 - **Goal:** ship.
-- **Changes:**
-  - root `README.md`; `crates/{sites,cli,core,napi}/README.md`;
-  - final `SKILL.md` + `references/sites.md` (sudoers recipes incl. FTP-owned sites, requirements, codes, the WordPress user, the OPcache limitation, D24);
-  - version 3.4.0 in `Cargo.toml`/`Cargo.lock`/`package.json`/`package-lock.json`/`SKILL.md`;
+- **Docs ✅ (2026-12-01):** root `README.md` (site deployment overview, quick start, commands, CI jobs); `crates/{sites,cli,core,napi}/README.md`; `SKILL.md` + `references/sites.md`, whose new "Setup" chapter holds the requirements, sudoers recipes (FTP-owned sites included), the WordPress user, multisite and the OPcache note (D24), plus "Run logs", "All exit codes" and "All error codes". Also `apvm wp`'s stale `--help` summary.
+- **Left:**
+  - version 3.4.0 in `Cargo.toml`/`Cargo.lock`/`package.json`/`package-lock.json`/`SKILL.md`, combined with fork-and-local-builds (handoff §2c);
   - tag `v3.4.0` after CI is green.
 - **Depends:** P0–P10 · **Parallel:** —
 
