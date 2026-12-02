@@ -13,13 +13,15 @@
 use std::path::Path;
 
 use super::{LocalRepo, git_in, source_git};
-use crate::git::RefSource;
+use crate::git::{RefSource, is_full_sha};
 use crate::{Error, Result};
 use apvm_sites::printable;
 
 /// Appended to every refused input: where non-local refs are built.
-const NOT_LOCAL_HINT: &str = "`--repo` builds a local ref; for a PR use `pr:N` without \
-                              `--repo` (forks work), or `gh pr checkout N` then `--repo`";
+/// Worded for every front end (the CLI's `--repo`, napi's `repoPath`).
+const NOT_LOCAL_HINT: &str = "a local repository build takes a local ref; for a PR, build `pr:N` \
+                              from the registry repository (forks work), or `gh pr checkout N` \
+                              first";
 
 /// `tag:` keywords, which pick among GitHub's tags (as in `RefResolver`).
 const TAG_KEYWORDS: [&str; 4] = [
@@ -347,11 +349,6 @@ fn missing_name_note(name: &str) -> String {
 fn parse_sha(stdout: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(stdout).ok()?.trim_end();
     is_full_sha(text).then(|| text.to_ascii_lowercase())
-}
-
-/// Whether `text` is a full object name: 40 (SHA-1) or 64 (SHA-256) hex.
-fn is_full_sha(text: &str) -> bool {
-    matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Classifies a local build's `GIT_REF` without git (see

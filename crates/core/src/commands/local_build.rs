@@ -3,8 +3,10 @@
 //!
 //! ```text
 //! LocalRepo::open → resolve(git_ref) → ReferenceResolved
+//!   → [uncommitted] ref == HEAD          (read-only, before any question)
+//!   → a Commit approval names this commit (strict, trusted or not)
 //!   → trust + ensure_local_approved      (nothing cloned or run before)
-//!   → [uncommitted] ref == HEAD, snapshot
+//!   → [uncommitted] ref == HEAD again, snapshot
 //!   → clone --no-hardlinks into a 0700 temp dir, clone dir named after the registry repo
 //!   → check out the commit detached, verify HEAD → [uncommitted] apply → identity check
 //!   → resolve version → build → collect to output_dir
@@ -26,7 +28,7 @@ use crate::build::progress::{BuildEvent, BuildPhase, ProgressReporter};
 use crate::commands::build::{BuildOutput, BuildRequest, branch_label, short_sha, variants_built};
 use crate::commands::cache;
 use crate::commands::checked_out::{self, Built, CheckedOut, Delivery, build_checked_out};
-use crate::commands::trust::ensure_local_approved;
+use crate::commands::trust::{ForkApproval, approves, ensure_local_approved};
 use crate::error::{Error, Result};
 use crate::git::{BuildWorkspace, LocalRef, LocalRepo, LocalTrust, Overlay, ResolvedRef};
 use crate::projects::Project;
@@ -88,6 +90,9 @@ pub struct LocalOrigin {
 ///   ref that is not `HEAD`, a partial clone missing objects, an unsafe
 ///   symlink in the overlay, or the checkout is not the project's
 ///   repository.
+/// * [`Error::LocalApprovalStale`] - a [`ForkApproval::Commit`] of another
+///   commit than the ref resolves to, trusted repository or not (nothing
+///   cloned or run).
 /// * [`Error::LocalRepoNotTrusted`] - an untrusted repository the request
 ///   does not approve (nothing cloned or run).
 /// * [`Error::RefNotFound`] / [`Error::Git`] - the ref is missing or refused,
@@ -107,6 +112,10 @@ pub(crate) async fn run_local_build(
     reporter.report(&BuildEvent::ReferenceResolved {
         resolved: resolved.clone(),
     });
+    if source.uncommitted {
+        ensure_head(&repo, &local_ref.sha).await?;
+    }
+    ensure_approved_commit(repo.root(), &local_ref.sha, &request.fork_approval)?;
     let untrusted = approve(&repo, project, &local_ref.sha, request).await?;
     let overlay = snapshot(&repo, source.uncommitted, &local_ref.sha, reporter).await?;
     let workspace = clone(&repo, project, reporter).await?;
@@ -185,6 +194,35 @@ async fn approve(
     Ok(matches!(trust, LocalTrust::Untrusted(_)))
 }
 
+/// Refuse a [`ForkApproval::Commit`] that does not name `sha`, whether the
+/// repository is trusted or not: the caller approved that commit only, so
+/// a ref that moved since (e.g. `HEAD`, checked out elsewhere between a
+/// question and its answer) is never built in its place. Pure.
+///
+/// # Arguments
+///
+/// * `root` - The repository's work-tree root (for the error)
+/// * `sha` - The full commit SHA the ref resolves to now
+/// * `approval` - The request's approval
+///
+/// # Errors
+///
+/// [`Error::LocalApprovalStale`] when `approval` is a `Commit` of another
+/// (or a partial) SHA; nothing is cloned or run.
+fn ensure_approved_commit(root: &Path, sha: &str, approval: &ForkApproval) -> Result<()> {
+    let ForkApproval::Commit(approved) = approval else {
+        return Ok(());
+    };
+    if approves(approved, Some(sha)) {
+        return Ok(());
+    }
+    Err(Error::LocalApprovalStale {
+        path: root.to_path_buf(),
+        approved: approved.clone(),
+        current: sha.to_string(),
+    })
+}
+
 /// With `uncommitted`, check that `sha` is `HEAD`'s commit (the changes
 /// are relative to it), snapshot the changes, and report the paths left
 /// out as [`BuildEvent::Warning`]s.
@@ -206,15 +244,30 @@ async fn snapshot(
     if !uncommitted {
         return Ok(None);
     }
-    let head = repo.head_sha().await?;
-    if !head.eq_ignore_ascii_case(sha) {
-        return Err(not_head(repo.root(), sha, &head));
-    }
-    let overlay = repo.snapshot().await?;
+    // Again, right before the snapshot: HEAD may have moved since the
+    // first check (the trust check ran in between). The diff is taken
+    // against `sha` itself, so a later move can't mix states either.
+    ensure_head(repo, sha).await?;
+    let overlay = repo.snapshot(sha).await?;
     for warning in overlay.warnings() {
         reporter.report(&BuildEvent::Warning(warning.to_string()));
     }
     Ok(Some(overlay))
+}
+
+/// Check that `sha` is `HEAD`'s commit, as building uncommitted changes
+/// requires (they are relative to `HEAD`). Read-only.
+///
+/// # Errors
+///
+/// [`Error::LocalRepo`] ([`not_head`]) when it is not; [`Error::Git`] when
+/// `HEAD` can't be read.
+async fn ensure_head(repo: &LocalRepo, sha: &str) -> Result<()> {
+    let head = repo.head_sha().await?;
+    if head.eq_ignore_ascii_case(sha) {
+        return Ok(());
+    }
+    Err(not_head(repo.root(), sha, &head))
 }
 
 /// The [`Error::LocalRepo`] for uncommitted changes asked on top of a ref
@@ -223,9 +276,8 @@ fn not_head(root: &Path, sha: &str, head: &str) -> Error {
     Error::LocalRepo {
         path: root.to_path_buf(),
         reason: format!(
-            "has uncommitted changes relative to HEAD ({}), but the ref to build is commit \
-             {}: uncommitted changes can only be built on top of HEAD (build HEAD, or drop \
-             the uncommitted option)",
+            "can build uncommitted changes only on top of HEAD's commit ({}), but the ref \
+             to build is commit {} (build HEAD, or drop the uncommitted option)",
             short_sha(head),
             short_sha(sha)
         ),
@@ -480,6 +532,39 @@ mod tests {
 
     const SHA: &str = "c45bc8f0e1d2c3b4a5968778695a4b3c2d1e0f9a";
 
+    #[tokio::test]
+    async fn uncommitted_is_refused_when_head_moved_after_the_first_check() {
+        use crate::build::progress::NullReporter;
+        use crate::git::testutil::{git, git_stdout};
+        const DATE: &str = "2024-01-01T10:00:00";
+        let dir = tempfile::tempdir().expect("temp dir");
+        let p = dir.path();
+        git(p, &["init", "--quiet"], DATE);
+        git(p, &["commit", "--quiet", "--allow-empty", "-m", "c1"], DATE);
+        let repo = LocalRepo::open(p).await.expect("open");
+        let built = git_stdout(p, &["rev-parse", "HEAD"]);
+        // The first check (before the trust check) passes...
+        ensure_head(&repo, &built)
+            .await
+            .expect("HEAD is the built commit");
+        // ...then HEAD moves, e.g. while the user reads the trust question.
+        git(p, &["commit", "--quiet", "--allow-empty", "-m", "c2"], DATE);
+        let moved = git_stdout(p, &["rev-parse", "HEAD"]);
+
+        let err = snapshot(&repo, true, &built, &NullReporter)
+            .await
+            .expect_err("HEAD moved");
+
+        assert_eq!(
+            err.to_string(),
+            not_head(repo.root(), &built, &moved).to_string()
+        );
+        assert!(
+            snapshot(&repo, true, &moved, &NullReporter).await.is_ok(),
+            "control: the current HEAD snapshots"
+        );
+    }
+
     #[test]
     fn a_warm_is_refused_and_a_build_is_not() {
         assert!(refuse_warm(false).is_ok());
@@ -533,12 +618,50 @@ mod tests {
     fn not_head_names_both_commits_and_the_rule() {
         let other = "a219de90e1d2c3b4a5968778695a4b3c2d1e0f9a";
         let err = not_head(Path::new("/r"), other, SHA).to_string();
-        assert!(
-            err.starts_with("Local repository '/r' has uncommitted changes"),
-            "{err}"
+        assert_eq!(
+            err,
+            "Local repository '/r' can build uncommitted changes only on top of HEAD's \
+             commit (c45bc8f), but the ref to build is commit a219de9 (build HEAD, or drop \
+             the uncommitted option)"
         );
-        assert!(err.contains("HEAD (c45bc8f)"), "{err}");
-        assert!(err.contains("commit a219de9"), "{err}");
+    }
+
+    #[test]
+    fn a_commit_approval_must_name_the_resolved_commit() {
+        let root = Path::new("/r");
+        let other = "a219de90e1d2c3b4a5968778695a4b3c2d1e0f9a";
+        for approval in [
+            ForkApproval::Deny,
+            ForkApproval::Any,
+            ForkApproval::Commit(SHA.to_string()),
+            ForkApproval::Commit(SHA.to_uppercase()),
+        ] {
+            assert!(
+                ensure_approved_commit(root, SHA, &approval).is_ok(),
+                "{approval:?}"
+            );
+        }
+        for approved in [other, "c45bc8f", "\u{1b}[2J"] {
+            let err = ensure_approved_commit(root, SHA, &ForkApproval::Commit(approved.into()))
+                .expect_err("another commit");
+            let Error::LocalApprovalStale {
+                path,
+                approved: given,
+                current,
+            } = &err
+            else {
+                panic!("expected LocalApprovalStale, got {err:?}");
+            };
+            assert_eq!(path, root);
+            assert_eq!(given, approved, "as given");
+            assert_eq!(current, SHA);
+            let message = err.to_string();
+            assert!(
+                message.ends_with(" → c45bc8f); run the command again"),
+                "{message}"
+            );
+            assert!(!message.contains('\u{1b}'), "escaped: {message}");
+        }
     }
 
     #[test]

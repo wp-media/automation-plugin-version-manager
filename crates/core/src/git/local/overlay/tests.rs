@@ -30,6 +30,19 @@ fn source() -> TempDir {
     dir
 }
 
+/// Snapshots against the repository's current `HEAD` commit, as the build
+/// does once it checked that commit is the one it builds.
+trait SnapshotHead {
+    /// [`LocalRepo::snapshot`] with `HEAD`'s full SHA as its base.
+    async fn snapshot_head(&self) -> Result<Overlay>;
+}
+
+impl SnapshotHead for LocalRepo {
+    async fn snapshot_head(&self) -> Result<Overlay> {
+        self.snapshot(&self.head_sha().await?).await
+    }
+}
+
 /// Writes `bytes` to `root/relative`, creating parent directories.
 fn write(root: &Path, relative: &str, bytes: &[u8]) {
     let path = root.join(relative);
@@ -73,7 +86,7 @@ async fn replay(source: &Path) -> Replayed {
     let overlay = LocalRepo::open(source)
         .await
         .expect("open")
-        .snapshot()
+        .snapshot_head()
         .await
         .expect("snapshot");
     let (holder, clone) = clone_of(source);
@@ -344,7 +357,7 @@ async fn display_config_cannot_break_the_patch() {
 /// The [`Error::LocalRepo`] reason of a snapshot of `source`.
 async fn snapshot_refusal(source: &Path) -> String {
     let repo = LocalRepo::open(source).await.expect("open");
-    match repo.snapshot().await {
+    match repo.snapshot_head().await {
         Err(Error::LocalRepo { reason, .. }) => reason,
         other => panic!("expected Error::LocalRepo, got {other:?}"),
     }
@@ -584,7 +597,7 @@ async fn a_link_retargeted_after_its_check_is_refused_after_applying() {
     let overlay = LocalRepo::open(src.path())
         .await
         .expect("open")
-        .snapshot()
+        .snapshot_head()
         .await
         .expect("snapshot");
     let outside = TempDir::new().expect("temp dir");
@@ -593,7 +606,7 @@ async fn a_link_retargeted_after_its_check_is_refused_after_applying() {
     std::os::unix::fs::symlink(outside.path().join("secret"), src.path().join("x"))
         .expect("symlink");
     let patch = crate::git::command()
-        .args(tracked::DIFF_INDEX_ARGS)
+        .args(tracked::diff_index_args("HEAD"))
         .current_dir(src.path())
         .output()
         .expect("git must be runnable in tests");
@@ -650,14 +663,14 @@ async fn a_committed_link_retargeted_after_the_snapshot_is_refused_after_applyin
     let overlay = LocalRepo::open(src.path())
         .await
         .expect("open")
-        .snapshot()
+        .snapshot_head()
         .await
         .expect("snapshot");
     let outside = TempDir::new().expect("temp dir");
     write(outside.path(), "secret", b"key");
     retarget(src.path(), "l", &outside.path().join("secret"));
     let patch = crate::git::command()
-        .args(tracked::DIFF_INDEX_ARGS)
+        .args(tracked::diff_index_args("HEAD"))
         .current_dir(src.path())
         .output()
         .expect("git must be runnable in tests");
@@ -686,7 +699,7 @@ async fn an_untracked_file_under_a_parent_swapped_for_a_link_is_refused() {
     let overlay = LocalRepo::open(src.path())
         .await
         .expect("open")
-        .snapshot()
+        .snapshot_head()
         .await
         .expect("snapshot");
     let outside = TempDir::new().expect("temp dir");
@@ -731,7 +744,7 @@ async fn a_plain_hunk_retargeting_a_committed_link_is_refused_after_applying() {
     let overlay = LocalRepo::open(src.path())
         .await
         .expect("open")
-        .snapshot()
+        .snapshot_head()
         .await
         .expect("snapshot");
     let outside = TempDir::new().expect("temp dir");
@@ -792,7 +805,7 @@ async fn apply_refusal(source: &Path) -> String {
     let overlay = LocalRepo::open(source)
         .await
         .expect("open")
-        .snapshot()
+        .snapshot_head()
         .await
         .expect("snapshot");
     let (_holder, clone) = clone_of(source);
@@ -866,14 +879,14 @@ async fn assume_unchanged_bits_in_the_clone_do_not_hide_a_retargeted_link() {
     let overlay = LocalRepo::open(src.path())
         .await
         .expect("open")
-        .snapshot()
+        .snapshot_head()
         .await
         .expect("snapshot");
     let outside = TempDir::new().expect("temp dir");
     write(outside.path(), "secret", b"key");
     retarget(src.path(), "l", &outside.path().join("secret"));
     let patch = crate::git::command()
-        .args(tracked::DIFF_INDEX_ARGS)
+        .args(tracked::diff_index_args("HEAD"))
         .current_dir(src.path())
         .output()
         .expect("git must be runnable in tests");
@@ -910,7 +923,7 @@ async fn a_new_link_redirecting_a_committed_one_out_of_the_tree_is_refused() {
     let overlay = LocalRepo::open(src.path())
         .await
         .expect("open")
-        .snapshot()
+        .snapshot_head()
         .await
         .expect("snapshot: sub/d itself is safe");
     let (_holder, clone) = clone_of(src.path());
@@ -959,7 +972,7 @@ async fn an_untracked_file_swapped_after_the_snapshot_is_refused() {
         let overlay = LocalRepo::open(src.path())
             .await
             .expect("open")
-            .snapshot()
+            .snapshot_head()
             .await
             .expect("snapshot");
         let u = src.path().join("u");
@@ -994,7 +1007,7 @@ async fn the_patch_is_private_to_its_owner() {
     let overlay = LocalRepo::open(src.path())
         .await
         .expect("open")
-        .snapshot()
+        .snapshot_head()
         .await
         .expect("snapshot");
     let file = &overlay.patch.path;
@@ -1014,7 +1027,7 @@ async fn git_diff_opts_u0_would_break_the_patch() {
     write(src.path(), "r", b"r1\nX\nr3\nr4\n");
     let out = crate::git::command()
         .env("GIT_DIFF_OPTS", "-u0")
-        .args(tracked::DIFF_INDEX_ARGS)
+        .args(tracked::diff_index_args("HEAD"))
         .current_dir(src.path())
         .output()
         .expect("git must be runnable in tests");
@@ -1093,7 +1106,7 @@ async fn snapshot_never_writes_to_the_source_repository() {
     touch(&src.path().join("r"));
     let before = observe(src.path());
     let repo = LocalRepo::open(src.path()).await.expect("open");
-    let overlay = repo.snapshot().await.expect("snapshot");
+    let overlay = repo.snapshot_head().await.expect("snapshot");
     assert!(!overlay.is_empty());
     assert_eq!(observe(src.path()), before);
 }
@@ -1105,7 +1118,7 @@ async fn a_patch_that_does_not_apply_is_an_error() {
     let overlay = LocalRepo::open(src.path())
         .await
         .expect("open")
-        .snapshot()
+        .snapshot_head()
         .await
         .expect("snapshot");
     let (_holder, clone) = clone_of(src.path());
@@ -1124,7 +1137,7 @@ async fn an_untracked_file_gone_before_apply_is_an_error() {
     let overlay = LocalRepo::open(src.path())
         .await
         .expect("open")
-        .snapshot()
+        .snapshot_head()
         .await
         .expect("snapshot");
     std::fs::remove_file(src.path().join("u")).expect("rm");
@@ -1139,15 +1152,68 @@ async fn an_untracked_file_gone_before_apply_is_an_error() {
 }
 
 #[tokio::test]
-async fn an_unborn_head_is_an_error() {
-    let dir = TempDir::new().expect("temp dir");
-    git(dir.path(), &["init", "--quiet"], DATE);
-    let repo = LocalRepo::open(dir.path()).await.expect("open");
-    let err = repo.snapshot().await.expect_err("no HEAD");
+async fn a_base_missing_from_the_repository_is_an_error() {
+    let src = source();
+    let repo = LocalRepo::open(src.path()).await.expect("open");
+    let err = repo
+        .snapshot(&"0".repeat(40))
+        .await
+        .expect_err("no such commit");
     assert!(
         matches!(&err, Error::Git(msg) if msg.starts_with("git diff-index failed: ")),
         "{err:?}"
     );
+}
+
+#[tokio::test]
+async fn a_base_that_is_not_a_full_sha_is_refused_before_git_runs() {
+    let src = source();
+    let repo = LocalRepo::open(src.path()).await.expect("open");
+    let head = crate::git::testutil::git_stdout(src.path(), &["rev-parse", "HEAD"]);
+    for base in ["HEAD", &head[..10], "--output=/tmp/x", "", "main\u{1b}"] {
+        let err = repo.snapshot(base).await.expect_err("not a full SHA");
+        assert!(
+            matches!(&err, Error::Git(msg)
+                if msg.starts_with("an uncommitted snapshot needs a full commit SHA")
+                    && !msg.contains('\u{1b}')),
+            "{base:?}: {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_patch_is_taken_against_the_base_even_after_head_moved() {
+    // HEAD moves after the build checked it: the patch is still relative to
+    // the commit being built, so applied to a clone of that commit it gives
+    // the work tree as it is now, not a mix of two commits. Both passes use
+    // the base: the moved-to commit adds a submodule, a change only a raw
+    // pass against the base sees (and must leave out with a warning).
+    let src = source();
+    let base = crate::git::testutil::git_stdout(src.path(), &["rev-parse", "HEAD"]);
+    let sm = src.path().join("sm");
+    std::fs::create_dir(&sm).expect("mkdir");
+    git(&sm, &["init", "--quiet"], DATE);
+    git(&sm, &["commit", "-q", "--allow-empty", "-m", "s1"], DATE);
+    write(src.path(), "m", b"committed later\n");
+    git(src.path(), &["add", "m", "sm"], DATE);
+    git(src.path(), &["commit", "-qm", "c2"], DATE);
+    write(src.path(), "d", b"uncommitted\n");
+    let repo = LocalRepo::open(src.path()).await.expect("open");
+
+    let overlay = repo.snapshot(&base).await.expect("snapshot");
+
+    let (_holder, clone) = clone_of(src.path());
+    git(&clone, &["checkout", "-q", "--detach", &base], DATE);
+    let stats = overlay.apply(&clone).await.expect("apply");
+    // Raw pass against the name `HEAD`: the submodule unseen, no warning.
+    assert_eq!(
+        overlay.warnings(),
+        [OverlayWarning::Submodule(PathBuf::from("sm"))]
+    );
+    // Patch against the name `HEAD`: `m` unchanged here (modified 1).
+    assert_eq!(stats.modified, 2, "m and d; the submodule is not counted");
+    assert_eq!(read(&clone, "m"), b"committed later\n");
+    assert_eq!(read(&clone, "d"), b"uncommitted\n");
 }
 
 #[cfg(unix)]
@@ -1432,7 +1498,7 @@ async fn the_users_fsmonitor_hook_never_runs() {
     repo.resolve(&format!("commit:{}", &head[..10]))
         .await
         .expect("resolve commit:");
-    repo.snapshot().await.expect("snapshot");
+    repo.snapshot_head().await.expect("snapshot");
     assert!(!marker.exists(), "the fsmonitor hook ran");
 
     // The fixture is live: plain git runs the hook.

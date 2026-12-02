@@ -134,6 +134,8 @@ The primary build method. Accepts a flexible `gitRef` string.
 |---|---|
 | `ForkNotApproved` | `prNumber`, `headRepo` (`owner/repo`), `headLabel` (`owner:branch`), `commit` (the full SHA to approve) |
 | `ForkApprovalStale` | `prNumber`, `approved` (as given), `current` (the PR's head SHA now) |
+| `LocalRepoNotTrusted` | `repoPath` (the repository's root), `origin` (its URL, no credentials; `null` without an `origin`), `reason` (below), `commit` (the full SHA to approve) |
+| `LocalApprovalStale` | `repoPath` (the repository's root), `approved` (as given), `current` (the full SHA `gitRef` resolves to now) |
 
 ```ts
 const options = { project: 'wp-rocket', gitRef: 'pr:9172', outputDir: '/tmp/output' };
@@ -146,6 +148,33 @@ try {
   output = await apvm.build({ ...options, approvedForkCommit: err.commit });
   // A push in between rejects with err.code === 'ForkApprovalStale' (err.current): ask again.
 }
+```
+
+**Local repositories.** `repoPath: '<absolute dir>'` builds `gitRef` from that local git repository instead of GitHub: the directory's work-tree root is cloned to a temp dir (your checkout is never modified), so `gitRef` is a local ref (`branch:`/`tag:`/`commit:`, or a bare tag, branch, `HEAD`, `HEAD~2`, `origin/x`, SHA; `pr:`/`release:` reject with `GenericFailure` and a hint: build a PR without `repoPath`, e.g. with `buildFromPr()`). `includeUncommitted: true` adds the staged, unstaged and untracked (not ignored) changes on top of `HEAD` (`gitRef` must resolve to `HEAD`'s commit): untracked symlinks are skipped and assume-unchanged/skip-worktree files are built as committed (a `warning` event each); a symlink that resolves outside the repository (committed ones too) rejects with `InvalidArg`. A local build is **never cached** (not read, not stored; `noCache` is irrelevant; `warmCache()` has no `repoPath`), and `output.local` is `{ repoPath, uncommitted }` (absent otherwise). Rejected with `InvalidArg` before anything runs: a relative `repoPath`, `includeUncommitted: true` without `repoPath`, both approvals, and an unusable path (`Local repository '<path>' …`: not a directory, not in a git work tree, a bare repository). Rejected with `InvalidArg` after the clone and checkout (`phase_*` events first) but before any build script runs: code that is not the project's (`… is not a wp-rocket repository: … missing at the built commit`); an untrusted repository reaches this check only once approved, so it rejects with `LocalRepoNotTrusted` first.
+
+The repository is untrusted, and rejects with `LocalRepoNotTrusted` (after `reference_resolved`, before anything is cloned or run), unless its code comes from the project's repository. Approve it as a fork PR: `approvedForkCommit: err.commit` (that commit only) or `trustFork: true`; approved builds run without the credential variables. An `approvedForkCommit` that is not the commit `gitRef` resolves to now (e.g. `HEAD` moved after the rejection, or a prefix) rejects with `LocalApprovalStale` before the trust check, so even a now-trusted repository is not built in its place: nothing is cloned or run. `err.reason`:
+
+| `reason` | The repository… |
+|---|---|
+| `noOrigin` | has no `origin` remote |
+| `foreignOrigin` | has an `origin` that is not the project's GitHub repository (or not a URL form apvm accepts; `err.origin`) |
+| `pullRequestCheckout` | has a branch at the built commit that tracks a GitHub PR ref (`gh pr checkout`), which may come from a fork |
+| `foreignTracking` | has a branch at the built commit that tracks a remote other than `origin` that is not the project's repository |
+
+Not detected (not a security boundary): fork code fetched by hand without tracking, merged into another branch, a detached `HEAD` at a PR commit, an older commit of a PR branch.
+
+```ts
+const options = { project: 'wp-rocket', gitRef: 'HEAD', outputDir: '/tmp/output', repoPath: '/home/me/src/wp-rocket' };
+let output;
+try {
+  output = await apvm.build(options);
+} catch (err) {
+  if (err.code !== 'LocalRepoNotTrusted') throw err;
+  // Show the user err.repoPath, err.reason, err.origin and err.commit, then, if they trust it:
+  output = await apvm.build({ ...options, approvedForkCommit: err.commit });
+  // HEAD moved in between: rejects with err.code === 'LocalApprovalStale' (err.current): ask again.
+}
+console.log(output.local); // { repoPath: '/home/me/src/wp-rocket', uncommitted: false }
 ```
 
 ```ts
@@ -528,6 +557,8 @@ interface BuildOptions {
   noCache?: boolean;      // Bypass the artifact cache for this build (default false)
   approvedForkCommit?: string | null; // Approve this full commit SHA of a fork PR (see Build Methods); null = absent
   trustFork?: boolean | null;    // Approve a fork PR whatever its commit (default false); not with approvedForkCommit; null = absent
+  repoPath?: string | null;      // Build from this local git repository (absolute path; never cached; see Build Methods); null = absent
+  includeUncommitted?: boolean | null; // With repoPath: add its uncommitted changes (default false); true without repoPath = InvalidArg
 }
 ```
 
@@ -558,6 +589,7 @@ interface JsBuildOutput {
   description: string;          // e.g., "PR #123 (branch: feature/x) @ a1b2c3d", "PR #1177 (fork: owner:develop) @ a219de9", "branch 'develop' @ e4f5g6h"
   fromCache: boolean;           // true when every artifact came from the cache
   versionOverride?: JsVersionOverride; // set if the source version was rewritten
+  local?: JsLocalOrigin;        // set for a repoPath build: { repoPath (the repository's root), uncommitted }
 }
 ```
 
@@ -679,6 +711,9 @@ All errors from the Rust core are converted to JavaScript `Error` objects via N-
 | `ProjectNotFound`                 | `InvalidArg`      | Unknown project name              |
 | `PrivateRepoNoToken`             | `InvalidArg`      | Private repo without token        |
 | `ForkNotApproved`, `ForkApprovalStale` | `InvalidArg` | Fork PR without an approval of its current commit; `err.code` is the variant's name, with the [retry properties](#build-methods) |
+| `LocalRepo`                      | `InvalidArg`      | Unusable `repoPath` (not a directory, not a git work tree, bare, not the project's code, …) |
+| `LocalRepoNotTrusted`            | `InvalidArg`      | Untrusted `repoPath` without an approval of its commit; `err.code` is the variant's name, with the [retry properties](#build-methods) |
+| `LocalApprovalStale`             | `InvalidArg`      | `repoPath` build approved for another commit than `gitRef` resolves to now; `err.code` is the variant's name, with the [retry properties](#build-methods) |
 | `ReleaseNotFound`                | `InvalidArg`      | No release for given tag          |
 | `NoMatchingReleaseAssets`        | `InvalidArg`      | No matching variant assets        |
 | `ReleasesNotAvailable`           | `InvalidArg`      | Plugin doesn't support releases   |
