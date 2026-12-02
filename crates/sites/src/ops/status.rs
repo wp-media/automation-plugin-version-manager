@@ -35,7 +35,7 @@ use super::runner::{Retries, Runner, SiteRun};
 use crate::error::{Code, Error, Result};
 use crate::hints::PluginHints;
 use crate::inventory::{ResolvedServer, ResolvedSite, TargetWarning};
-use crate::problem::{Problem, quoted};
+use crate::problem::{Problem, quoted, quoted_clipped};
 use crate::progress::{SiteEvent, SiteReporter};
 use crate::remote::Transport;
 use crate::session::Read;
@@ -376,7 +376,10 @@ fn unknown_variant(hints: &PluginHints, variant: &str) -> String {
     } else {
         known.join(", ")
     };
-    format!("unknown variant {} (known: {known})", quoted(variant))
+    format!(
+        "unknown variant {} (known: {known})",
+        quoted_clipped(variant)
+    )
 }
 
 /// What a site shows for a requested plugin.

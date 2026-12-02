@@ -194,8 +194,12 @@ pub enum Error {
     #[error("Build error: {0}")]
     Build(String),
 
-    /// No release found for a given tag.
-    #[error("No GitHub release found for tag '{tag}' in {repo}")]
+    /// No release found for a given tag (shown as typed: cut and escaped,
+    /// [`crate::git::shown_ref`]).
+    #[error(
+        "No GitHub release found for tag '{}' in {repo}",
+        crate::git::shown_ref(tag)
+    )]
     ReleaseNotFound {
         /// The tag that was looked up.
         tag: String,
@@ -209,9 +213,10 @@ pub enum Error {
          \n\
          Use a git reference instead:\n\
          \n\
-         - tag:{tag}       → Build from tag\n\
+         - tag:{}       → Build from tag\n\
          - branch:develop  → Build from branch\n\
-         - pr:123          → Build from pull request"
+         - pr:123          → Build from pull request",
+        crate::git::shown_ref(tag)
     )]
     ReleasesNotAvailable {
         /// The project name.
@@ -222,7 +227,8 @@ pub enum Error {
 
     /// No matching release assets found for the requested variants.
     #[error(
-        "No matching release assets found for tag '{tag}' in {repo}.\nAvailable assets: {available}"
+        "No matching release assets found for tag '{}' in {repo}.\nAvailable assets: {available}",
+        crate::git::shown_ref(tag)
     )]
     NoMatchingReleaseAssets {
         /// The tag that was looked up.
@@ -363,6 +369,37 @@ mod tests {
         assert_eq!(
             short_commit(&wide),
             format!("{}\\u{{202e}}…", "é".repeat(63))
+        );
+    }
+
+    #[test]
+    fn release_errors_show_the_typed_tag_cut_and_escaped() {
+        let flood = "v".repeat(5_000);
+        let cut = format!("{}…", "v".repeat(crate::git::MAX_SHOWN_REF_CHARS));
+        let missing = Error::ReleaseNotFound {
+            tag: flood.clone(),
+            repo: "o/r".into(),
+        };
+        assert_eq!(
+            missing.to_string(),
+            format!("No GitHub release found for tag '{cut}' in o/r")
+        );
+        let none = Error::ReleasesNotAvailable {
+            project: "wp-rocket".into(),
+            tag: "v1\u{1b}".into(),
+        };
+        assert!(
+            none.to_string().contains("- tag:v1\\u{1b}       →"),
+            "{none}"
+        );
+        let assets = Error::NoMatchingReleaseAssets {
+            tag: "v1.0".into(),
+            repo: "o/r".into(),
+            available: "a.zip".into(),
+        };
+        assert_eq!(
+            assets.to_string(),
+            "No matching release assets found for tag 'v1.0' in o/r.\nAvailable assets: a.zip"
         );
     }
 

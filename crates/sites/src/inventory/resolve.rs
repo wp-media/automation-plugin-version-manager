@@ -37,7 +37,7 @@ use super::model::{
     Defaults, EntityKind, Owner, OwnershipPolicy, RunAs, Server, Site, SshSettings, WpUser,
 };
 use crate::error::{Error, Result};
-use crate::problem::{Problem, quoted};
+use crate::problem::{Problem, quoted, quoted_clipped};
 
 /// Built-in SSH connect timeout, in seconds (plan §6.1: `ConnectTimeout`
 /// 15 s).
@@ -770,7 +770,7 @@ fn unknown_message<'k>(
     known: impl IntoIterator<Item = &'k str>,
 ) -> String {
     let wanted = id.trim().to_ascii_lowercase();
-    let message = format!("unknown {kind} {}", quoted(id));
+    let message = format!("unknown {kind} {}", quoted_clipped(id));
     match known.into_iter().find(|candidate| *candidate == wanted) {
         Some(candidate) => format!("{message}; did you mean {}?", quoted(candidate)),
         None => message,

@@ -479,6 +479,17 @@ fn unknown_and_repeated_variants_are_refused() {
     // A control character in a user value is escaped in the message.
     let shown = deploy_error(select_in(&known_hints(), "backwpup", &["a\u{1b}b"]));
     assert!(!shown.to_string().contains('\u{1b}'), "{shown}");
+    // A typed variant of any length is shown cut.
+    let cut = format!("{}…", "z".repeat(apvm_sites::MAX_PRINTED_CHARS));
+    let huge = "z".repeat(5_000);
+    let unknown = deploy_error(select_in(&known_hints(), "backwpup", &[huge.as_str()]));
+    let text = unknown.to_string();
+    assert!(
+        text.contains(&format!("has no variant '{cut}' (")),
+        "{text}"
+    );
+    let twice = DeployError::DuplicateVariant { variant: huge };
+    assert_eq!(twice.to_string(), format!("variant '{cut}' is given twice"));
 }
 
 #[test]

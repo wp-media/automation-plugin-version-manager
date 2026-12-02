@@ -1148,6 +1148,10 @@ fn an_install_request_needs_sources_its_projects_declare() {
         ),
         (no_variant("nope", "nope"), "unknown apvm project 'nope'"),
         (
+            no_variant(&"n".repeat(5_000), "nope"),
+            "unknown apvm project 'nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn…'",
+        ),
+        (
             no_variant("backwpup", "backwpup-pro"),
             "needs a variant: one of pro-de, pro-en",
         ),
