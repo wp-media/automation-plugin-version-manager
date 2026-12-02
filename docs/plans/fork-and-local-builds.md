@@ -179,7 +179,7 @@ Effort: XS < 1 h · S ≈ half day · M ≈ 1 day · L ≈ 2–3 days. Every pha
 - **Done:** tests green; no behavior change elsewhere.
 
 #### P1.2 — PR model: fork awareness · S · easy · Depends: — · Parallel: P1.1 · ✅
-- **Result:** `PullRequest` fork fields + pure `cross_repository` (fails closed), `ResolvedRef.fork`/`ForkInfo`, `Reference: PR #N (fork: owner:branch)`; until P1.6 a fork PR checkout fails on the label instead of building origin's same-named branch.
+- **Result:** `PullRequest` fork fields + pure `cross_repository` (fails closed), `ResolvedRef.fork`/`ForkInfo`, `Reference: PR #N (fork: owner:branch)`; until P1.6 `checkout_resolved` refuses fork PRs (`refuse_fork_pull_request`: "…comes from a fork…; not supported yet") instead of checking out by name; a cache hit (exact commit, no code run) is still served.
 - **Goal:** `PullRequest { head_label, head_repo_full_name, is_cross_repository }` (V5) filled in `GitHubClient::get_pull_request`; `ResolvedRef` gains `fork: Option<ForkInfo { head_repo: Option<String>, head_label: Option<String> }>` (set by `from_pull_request` for cross-repo PRs; the trust gate in P1.3 reads it); `detailed_description` per §3. `ResolvedRef` has ~41 struct literals (mostly tests): add `fork: None` mechanically (no assertion changes).
 - **Edge cases:** deleted fork (`head.repo == None`) → cross-repo, label may still be present; missing label → fall back to `head_branch`.
 - **Tests:** pure unit tests on a `cross_repository(head_repo_id: Option<u64>, base_repo_id: Option<u64>) -> bool` helper (extract it so it's testable without octocrab structs); `from_pull_request` for same-repo/fork/deleted-fork; description strings. Update existing `from_pull_request_*` tests' fixture builder for the new fields (fixture change only, not assertions).
@@ -206,7 +206,7 @@ Effort: XS < 1 h · S ≈ half day · M ≈ 1 day · L ≈ 2–3 days. Every pha
 - **Tests:** Rust option-mapping tests; Node: both options set → `InvalidArg`; error shape documented in `crates/napi/README.md` with a retry example (a real fork build isn't run in the Node suite).
 
 #### P1.6 — Check out PRs from `refs/pull` · M · medium · Depends: P1.1–P1.5
-- **Goal:** `checkout_resolved` for `RefSource::PullRequest(n)`: `fetch_pull_request(n)` → pick target (`head_sha` if `git cat-file -e <sha>^{commit}` succeeds, else the fetched ref + `Warning`) → `checkout_detached(target)` → `verify_head(expected)`.
+- **Goal:** replace P1.2's interim `refuse_fork_pull_request` guard; `checkout_resolved` for `RefSource::PullRequest(n)`: `fetch_pull_request(n)` → pick target (`head_sha` if `git cat-file -e <sha>^{commit}` succeeds, else the fetched ref + `Warning`) → `checkout_detached(target)` → `verify_head(expected)`.
 - **How:** `checkout_resolved` needs the workspace (for the token) — pass `&BuildWorkspace` instead of `&Repository`, or add a `pr_fetcher` argument; keep the function small by extracting `checkout_pull_request(workspace, n, head_sha, reporter)`. Add `Repository::has_commit(sha)` and `Repository::verify_head(expected_sha)` (returns `Error::Git("checked out <a> but expected <b>")`).
 - **Fixtures:** the two existing tests calling `checkout_resolved(&repo, …)` (`commands/build.rs`, `unverified_commit` cases) are updated for the new signature (argument change only, assertions untouched).
 - **Also:** apply `verify_head` to `Commit` checkouts (cheap, same guarantee). Branch/tag checkouts are not pinned (their SHA can legitimately move between resolve and fetch) — leave them.

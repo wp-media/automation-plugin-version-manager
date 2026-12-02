@@ -463,7 +463,8 @@ pub struct JsBuildOutput {
     pub branch: String,
     /// Human-readable description of what was built.
     ///
-    /// Example: `"PR #123 @ a1b2c3d"`, `"branch 'develop' @ e4f5g6h"`
+    /// Example: `"PR #123 (branch: feature/x) @ a1b2c3d"`, `"PR #1177 (fork:
+    /// owner:develop) @ a219de9"`, `"branch 'develop' @ e4f5g6h"`
     pub description: String,
     /// `true` when every artifact was served from the cache (no build ran).
     ///

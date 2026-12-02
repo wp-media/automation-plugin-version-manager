@@ -1015,6 +1015,25 @@ mod tests {
     }
 
     #[test]
+    fn reference_line_fork_pr_shows_the_fork_label() {
+        let r = ResolvedRef {
+            fork: Some(apvm_core::ForkInfo {
+                head_repo: Some("mauroTabsSpaces/imagify-plugin".into()),
+                head_label: Some("mauroTabsSpaces:develop".into()),
+            }),
+            ..resolved(
+                RefSource::PullRequest(1177),
+                "mauroTabsSpaces:develop",
+                Some("a219de9f00000000000000000000000000000000"),
+            )
+        };
+        assert_eq!(
+            reference_line(&r),
+            "PR #1177 (fork: mauroTabsSpaces:develop) @ a219de9"
+        );
+    }
+
+    #[test]
     fn test_normalize_ref_hash_pr() {
         assert_eq!(build_args("#123").normalize_ref(), "123");
         assert_eq!(build_args("#1").normalize_ref(), "1");

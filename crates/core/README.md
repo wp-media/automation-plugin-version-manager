@@ -420,7 +420,7 @@ pub struct BuildOutput {
 ```
 
 Helper methods: `description()` renders a human-readable summary (e.g.
-`PR #123 @ a1b2c3d`), and `from_cache()` is `true` when every delivered
+`PR #123 (branch: feature/x) @ a1b2c3d`), and `from_cache()` is `true` when every delivered
 artifact came from the cache (a partial build is `false`).
 
 ## Cache Maintenance
