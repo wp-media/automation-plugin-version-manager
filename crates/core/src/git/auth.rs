@@ -252,7 +252,8 @@ fn parse_config_count(raw: Option<&OsStr>) -> Result<u64> {
 }
 
 /// Fails unless the system git reads `GIT_CONFIG_COUNT` (git ≥ 2.31); the
-/// probe runs once per process and only a completed probe is remembered.
+/// probe runs once per process and only a conclusive answer is remembered
+/// (a probe that failed for another reason runs again next time).
 ///
 /// # Errors
 ///
@@ -270,7 +271,8 @@ async fn ensure_git_reads_config_env() -> Result<()> {
 ///
 /// # Errors
 ///
-/// [`Error::Git`] when git cannot be started.
+/// [`Error::Git`] when git cannot be started or the probe is inconclusive
+/// (see [`probe_verdict`]).
 async fn probe_config_env() -> Result<bool> {
     let mut cmd = super::tokio_command();
     cmd.args(["config", "--get", PROBE_KEY])
@@ -281,16 +283,36 @@ async fn probe_config_env() -> Result<bool> {
     let output = crate::process::output(&mut cmd)
         .await
         .map_err(|e| Error::Git(format!("Failed to execute git: {e}")))?;
-    Ok(probe_says_supported(
-        output.status.success(),
-        &output.stdout,
-    ))
+    probe_verdict(output.status.code(), &output.stdout, &output.stderr)
 }
 
-/// Whether the probe's result shows git read the `GIT_CONFIG_COUNT` pair: an
-/// older git exits 1 with no output (the key is unset).
-fn probe_says_supported(success: bool, stdout: &[u8]) -> bool {
-    success && stdout.trim_ascii() == b"1"
+/// Reads the probe's outcome: exit 0 printing `1` means git read the
+/// `GIT_CONFIG_COUNT` pair; exit 1 with no output means the key is unset, so
+/// git ignored the variables (git < 2.31).
+///
+/// # Arguments
+///
+/// * `code` - The probe's exit code (`None`: killed by a signal)
+/// * `stdout`, `stderr` - Its output
+///
+/// # Errors
+///
+/// [`Error::Git`] with git's stderr (escaped) for any other outcome, e.g. a
+/// broken `~/.gitconfig` (exit 128): no conclusion about the version.
+fn probe_verdict(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> Result<bool> {
+    let stdout = stdout.trim_ascii();
+    match code {
+        Some(0) if stdout == b"1" => Ok(true),
+        Some(1) if stdout.is_empty() => Ok(false),
+        _ => {
+            let status = code.map_or_else(|| "a signal".to_string(), |c| format!("exit {c}"));
+            let stderr = String::from_utf8_lossy(stderr);
+            Err(Error::Git(format!(
+                "Could not check whether git reads GIT_CONFIG_COUNT ({status}): {}",
+                stderr.trim().escape_debug()
+            )))
+        }
+    }
 }
 
 /// The `GIT_CONFIG_*` variables adding `entries` after the first `first`.
@@ -521,12 +543,39 @@ mod tests {
     }
 
     #[test]
-    fn the_probe_accepts_only_git_echoing_the_injected_value() {
-        assert!(probe_says_supported(true, b"1\n"));
+    fn the_probe_concludes_only_on_a_clear_answer() {
+        assert!(probe_verdict(Some(0), b"1\n", b"").unwrap());
         // git < 2.31: the key is unset, `config --get` exits 1 silently.
-        assert!(!probe_says_supported(false, b""));
-        assert!(!probe_says_supported(true, b""));
-        assert!(!probe_says_supported(true, b"0\n"));
+        assert!(!probe_verdict(Some(1), b"", b"").unwrap());
+    }
+
+    #[test]
+    fn an_inconclusive_probe_is_an_error_with_escaped_stderr() {
+        // A broken ~/.gitconfig: exit 128, nothing about the version.
+        let err = probe_verdict(Some(128), b"", b"fatal: bad config line 1\x1b[0m\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("(exit 128): fatal: bad config line 1\\u{1b}[0m"),
+            "{err}"
+        );
+        for (code, stdout) in [
+            (Some(0), &b""[..]),
+            (Some(0), b"0\n"),
+            (Some(1), b"x"),
+            (None, b""),
+        ] {
+            assert!(
+                probe_verdict(code, stdout, b"").is_err(),
+                "{code:?} {stdout:?}"
+            );
+        }
+        assert!(
+            probe_verdict(None, b"", b"")
+                .unwrap_err()
+                .to_string()
+                .contains("a signal")
+        );
     }
 
     #[tokio::test]
