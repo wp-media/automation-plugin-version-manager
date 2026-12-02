@@ -168,6 +168,27 @@ pub enum Error {
         commit: String,
     },
 
+    /// A local repository build approved
+    /// ([`ForkApproval::Commit`](crate::ForkApproval::Commit)) for another
+    /// commit than the one its ref resolves to now (e.g. `HEAD` moved
+    /// between a question and its answer, or a prefix), trusted or not:
+    /// nothing was cloned or run. The path and the approved value are
+    /// shown escaped.
+    #[error(
+        "Local repository '{}' changed since you approved it ({} → {}); run the command again",
+        apvm_sites::printable(&path.to_string_lossy()),
+        short_commit(approved),
+        short_commit(current)
+    )]
+    LocalApprovalStale {
+        /// The repository's work-tree root.
+        path: PathBuf,
+        /// The commit the caller approved, as given.
+        approved: String,
+        /// The full commit SHA the ref resolves to now.
+        current: String,
+    },
+
     /// Build error.
     #[error("Build error: {0}")]
     Build(String),
@@ -350,6 +371,32 @@ mod tests {
         assert_eq!(
             short_commit(&wide),
             format!("{}\\u{{202e}}…", "é".repeat(63))
+        );
+    }
+
+    #[test]
+    fn local_approval_stale_names_both_commits_escaped() {
+        let err = Error::LocalApprovalStale {
+            path: PathBuf::from("/src/wp-rocket"),
+            approved: "c45bc8f".repeat(5) + "c45bc",
+            current: "869d030".repeat(5) + "869d0",
+        };
+        assert_eq!(
+            err.to_string(),
+            "Local repository '/src/wp-rocket' changed since you approved it \
+             (c45bc8f → 869d030); run the command again"
+        );
+        // The path and the approved value come from the caller: escaped,
+        // so they cannot forge lines or drive a terminal.
+        let forged = Error::LocalApprovalStale {
+            path: PathBuf::from("/x\n\u{1b}[2J"),
+            approved: "c45\u{202e}".to_string(),
+            current: "869d030".repeat(5) + "869d0",
+        };
+        assert_eq!(
+            forged.to_string(),
+            "Local repository '/x\\u{a}\\u{1b}[2J' changed since you approved it \
+             (c45\\u{202e} → 869d030); run the command again"
         );
     }
 

@@ -548,6 +548,8 @@ describe('build() from a local repository', () => {
     origin?: string | null;
     reason?: string;
     commit?: string;
+    approved?: string;
+    current?: string;
   };
 
   /** The rejection of `promise` (fails the test if it resolves). */
@@ -680,21 +682,40 @@ describe('build() from a local repository', () => {
     },
   );
 
-  it('an approval of another commit is still refused', async () => {
+  it.each([
+    ['untrusted (no origin)', null],
+    ['trusted (the project\'s origin)', 'https://github.com/wp-media/wp-rocket'],
+  ])('an approval of another commit rejects with LocalApprovalStale, %s', async (_label, origin) => {
+    // E.g. HEAD moved between the rejection and the retry: the approval
+    // binds one commit, so even a trusted repository is not built in its place.
     const { dir, sha } = await repoWithoutOrigin();
+    if (origin) git(dir, 'remote', 'add', 'origin', origin);
     try {
       const apvm = await Apvm.create({ cacheEnabled: false });
+      const outputDir = join(dir, 'out');
+      const approved = 'a'.repeat(40);
+      const events: JsBuildEvent[] = [];
       const err = await rejection(
-        apvm.build({
-          project: 'wp-rocket',
-          gitRef: 'HEAD',
-          outputDir: join(dir, 'out'),
-          repoPath: dir,
-          approvedForkCommit: 'a'.repeat(40),
-        }),
+        apvm.build(
+          { project: 'wp-rocket', gitRef: 'HEAD', outputDir, repoPath: dir, approvedForkCommit: approved },
+          (_error, event) => events.push(event),
+        ),
       );
-      expect(err.code).toBe('LocalRepoNotTrusted');
-      expect(err.commit).toBe(sha);
+      expect(err).toBeInstanceOf(Error);
+      expect(err.code).toBe('LocalApprovalStale');
+      expect(realpathSync.native(err.repoPath as string)).toBe(realpathSync.native(dir));
+      expect(err.approved).toBe(approved);
+      expect(err.current).toBe(sha);
+      expect(err.commit).toBeUndefined();
+      expect(err.message).toMatch(
+        new RegExp(`^Local repository '.+' changed since you approved it \\(aaaaaaa → ${sha.slice(0, 7)}\\); run the command again`),
+      );
+      expect(
+        err.message.endsWith('. To build the new commit, review it and retry `build()` with `approvedForkCommit` set to `err.current`'),
+      ).toBe(true);
+      // Refused before anything is cloned or run.
+      expect(events.some((event) => event.type.startsWith('phase_'))).toBe(false);
+      expect(existsSync(outputDir)).toBe(false);
     } finally {
       await removeBestEffort(dir, 'apvm local repo test');
     }

@@ -8,7 +8,9 @@
 //! on a terminal, default No) and, on yes, run again with
 //! [`ForkApproval::Commit`] of the commit shown. The core gate does the
 //! checking, so a push (or a moved local `HEAD`) between the question and
-//! the retry fails instead of building unapproved code. Approvals are never
+//! the retry fails ([`Error::ForkApprovalStale`],
+//! [`Error::LocalApprovalStale`]: refused, never asked again) instead of
+//! building unapproved code. Approvals are never
 //! stored: every run asks again.
 
 mod local;
@@ -223,8 +225,9 @@ fn initial_approval(trust: bool) -> ForkApproval {
 /// # Errors
 ///
 /// See [`approve`]; a fork PR without a head commit, and
-/// [`ForkApprovalStale`](Error::ForkApprovalStale) or a local refusal under
-/// [`ForkApproval::Commit`] (the ref moved), become
+/// [`ForkApprovalStale`](Error::ForkApprovalStale),
+/// [`LocalApprovalStale`](Error::LocalApprovalStale) or a local refusal
+/// under [`ForkApproval::Commit`] (the ref moved), become
 /// [`BuildFailure::NotApproved`]; any other error, or a refusal under
 /// [`ForkApproval::Any`], is [`BuildFailure::Core`].
 fn next_step<T>(
@@ -263,6 +266,13 @@ fn next_step<T>(
             &approved,
             current.as_deref(),
         ))),
+        Err(Error::LocalApprovalStale {
+            path,
+            approved,
+            current,
+        }) => Err(BuildFailure::NotApproved(local::stale_message(
+            &path, &approved, &current,
+        ))),
         Err(other) => Err(BuildFailure::Core(other)),
     }
 }
@@ -270,8 +280,8 @@ fn next_step<T>(
 /// Handle a local repository the core refused under `approval`: under
 /// [`ForkApproval::Deny`] ask; under [`ForkApproval::Commit`] the ref now
 /// resolves to another commit than the one approved. (The core reports a
-/// moved ref itself, as [`Error::LocalRepo`] "changed since you approved
-/// it", trusted or not, before this refusal; the arm is a fallback.)
+/// moved ref itself, as [`Error::LocalApprovalStale`], trusted or not,
+/// before this refusal; the arm is a fallback.)
 ///
 /// # Arguments
 ///
@@ -314,7 +324,9 @@ fn local_step(
     };
     match approval {
         ForkApproval::Commit(approved) => Err(BuildFailure::NotApproved(local::stale_message(
-            &refusal, approved, &commit,
+            &refusal.path,
+            approved,
+            &commit,
         ))),
         _ => approve(&Untrusted::Local(refusal), commit, registry, ask),
     }
@@ -833,11 +845,11 @@ mod tests {
     async fn a_head_moved_to_a_trusted_commit_after_the_approval_is_not_built() {
         // The question showed one commit; HEAD then moved to a commit the
         // core would trust. The core refuses the stale approval anyway and
-        // the refusal is shown as is, asked once, never built.
-        let moved = || Error::LocalRepo {
+        // the refusal is shown, asked once, never built.
+        let moved = || Error::LocalApprovalStale {
             path: std::path::PathBuf::from("/src/wp-rocket"),
-            reason: "changed since you approved it (c45bc8f → 869d030); run the command again"
-                .to_string(),
+            approved: SHA.to_string(),
+            current: "869d030".repeat(5) + "869d0",
         };
         let mut attempts = Vec::new();
         let mut asked = 0;
@@ -861,14 +873,14 @@ mod tests {
             [ForkApproval::Deny, ForkApproval::Commit(SHA.to_string())]
         );
         assert_eq!(asked, 1);
-        let Err(BuildFailure::Core(error @ Error::LocalRepo { .. })) = result else {
-            panic!("expected the core refusal, got {result:?}");
+        let Err(BuildFailure::NotApproved(message)) = result else {
+            panic!("expected a refusal, got {result:?}");
         };
-        assert_eq!(
-            error.to_string(),
-            "Local repository '/src/wp-rocket' changed since you approved it \
-             (c45bc8f → 869d030); run the command again"
-        );
+        let expected = "Local repository '/src/wp-rocket' changed since you approved it \
+                        (c45bc8f → 869d030); run the command again";
+        assert_eq!(message, expected);
+        // The same text as the core's own message for it.
+        assert_eq!(moved().to_string(), expected);
     }
 
     #[test]
@@ -887,6 +899,39 @@ mod tests {
             "{step:?}"
         );
         assert!(!asked);
+    }
+
+    #[test]
+    fn a_stale_local_approval_is_refused_without_asking() {
+        // Whatever the attempt ran with, a stale approval is never re-asked:
+        // the user reviews the new commit by running the command again.
+        for approval in [
+            ForkApproval::Deny,
+            ForkApproval::Commit(SHA.to_string()),
+            ForkApproval::Any,
+        ] {
+            let mut asked = false;
+            let mut ask = |_: &str| {
+                asked = true;
+                Ok(Some(true))
+            };
+            let stale = Error::LocalApprovalStale {
+                path: std::path::PathBuf::from("/src/x\n\u{1b}[2J"),
+                approved: SHA.to_string(),
+                current: "869d030".repeat(5) + "869d0",
+            };
+            let step = next_step::<()>(Err(stale), &approval, REGISTRY, &mut ask);
+            let Err(BuildFailure::NotApproved(message)) = step else {
+                panic!("{approval:?}: expected a refusal, got {step:?}");
+            };
+            assert_eq!(
+                message,
+                "Local repository '/src/x\\u{a}\\u{1b}[2J' changed since you approved it \
+                 (c45bc8f → 869d030); run the command again",
+                "{approval:?}"
+            );
+            assert!(!asked, "{approval:?}");
+        }
     }
 
     #[test]

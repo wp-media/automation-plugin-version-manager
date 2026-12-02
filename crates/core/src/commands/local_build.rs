@@ -204,9 +204,8 @@ async fn approve(
 ///
 /// # Errors
 ///
-/// [`Error::LocalRepo`] "changed since you approved it (a → b); run the
-/// command again" when `approval` is a `Commit` of another (or a partial)
-/// SHA; nothing is cloned or run.
+/// [`Error::LocalApprovalStale`] when `approval` is a `Commit` of another
+/// (or a partial) SHA; nothing is cloned or run.
 fn ensure_approved_commit(root: &Path, sha: &str, approval: &ForkApproval) -> Result<()> {
     let ForkApproval::Commit(approved) = approval else {
         return Ok(());
@@ -214,13 +213,10 @@ fn ensure_approved_commit(root: &Path, sha: &str, approval: &ForkApproval) -> Re
     if approves(approved, Some(sha)) {
         return Ok(());
     }
-    Err(Error::LocalRepo {
+    Err(Error::LocalApprovalStale {
         path: root.to_path_buf(),
-        reason: format!(
-            "changed since you approved it ({} → {}); run the command again",
-            printable(short_sha(approved)),
-            short_sha(sha)
-        ),
+        approved: approved.clone(),
+        current: sha.to_string(),
     })
 }
 
@@ -611,19 +607,23 @@ mod tests {
         for approved in [other, "c45bc8f", "\u{1b}[2J"] {
             let err = ensure_approved_commit(root, SHA, &ForkApproval::Commit(approved.into()))
                 .expect_err("another commit");
-            let Error::LocalRepo { path, reason } = &err else {
-                panic!("expected LocalRepo, got {err:?}");
+            let Error::LocalApprovalStale {
+                path,
+                approved: given,
+                current,
+            } = &err
+            else {
+                panic!("expected LocalApprovalStale, got {err:?}");
             };
             assert_eq!(path, root);
+            assert_eq!(given, approved, "as given");
+            assert_eq!(current, SHA);
+            let message = err.to_string();
             assert!(
-                reason.starts_with("changed since you approved it ("),
-                "{reason}"
+                message.ends_with(" → c45bc8f); run the command again"),
+                "{message}"
             );
-            assert!(
-                reason.ends_with(" → c45bc8f); run the command again"),
-                "{reason}"
-            );
-            assert!(!reason.contains('\u{1b}'), "escaped: {reason}");
+            assert!(!message.contains('\u{1b}'), "escaped: {message}");
         }
     }
 

@@ -465,6 +465,10 @@ impl Apvm {
     ///   `err.origin` (`null` without one), `err.reason` (`'noOrigin'`,
     ///   `'foreignOrigin'`, `'pullRequestCheckout'` or `'foreignTracking'`)
     ///   and `err.commit`: retry with `approvedForkCommit: err.commit`
+    /// - `LocalApprovalStale` when `approvedForkCommit` is not the commit
+    ///   `gitRef` resolves to now in `repoPath` (e.g. `HEAD` moved; trusted
+    ///   repository or not; nothing cloned or run), with `err.repoPath`,
+    ///   `err.approved` (as given) and `err.current`
     /// - `GenericFailure` for git, build, or I/O errors
     ///
     /// # TypeScript
@@ -1055,8 +1059,8 @@ async fn run_warm(
 }
 
 /// A failed build or warm as its rejection ([`Rejection::core`]: the JS
-/// code and details), the message of a fork PR or an untrusted local
-/// repository ending with how to approve it ([`retry_hint`]).
+/// code and details), the message of a fork PR or a local repository that
+/// needs an approval ending with how to approve it ([`retry_hint`]).
 ///
 /// # Arguments
 ///
@@ -1072,8 +1076,10 @@ fn rejection(err: &apvm_core::Error) -> Rejection {
 /// How to approve the fork PR of a `ForkNotApproved` error or the local
 /// repository of a `LocalRepoNotTrusted` one (pure, so it is unit-tested):
 /// by its commit when known, else only `trustFork` can; for a
-/// `ForkApprovalStale` one with a known head, where that commit is. Static
-/// text only: the core's message already shows the (escaped) details.
+/// `ForkApprovalStale` one with a known head, where that commit is; for a
+/// `LocalApprovalStale` one, how to approve the commit its ref resolves to
+/// now. Static text only: the core's message already shows the (escaped)
+/// details.
 ///
 /// # Arguments
 ///
@@ -1095,6 +1101,10 @@ fn retry_hint(err: &apvm_core::Error) -> Option<&'static str> {
         apvm_core::Error::ForkApprovalStale {
             current: Some(_), ..
         } => Some(" (`err.current`)"),
+        apvm_core::Error::LocalApprovalStale { .. } => Some(
+            ". To build the new commit, review it and retry `build()` with \
+             `approvedForkCommit` set to `err.current`",
+        ),
         apvm_core::Error::ForkNotApproved { commit: None, .. } => {
             Some(". Only `trustFork: true` approves it (in `build()`)")
         }
@@ -1333,6 +1343,32 @@ mod tests {
         };
         assert_eq!(message, format!("{known} (`err.current`)"));
         assert_eq!(retry_hint(&stale(None)), None);
+    }
+
+    #[test]
+    fn a_stale_local_approval_says_how_to_approve_the_new_commit() {
+        let err = apvm_core::Error::LocalApprovalStale {
+            path: std::path::PathBuf::from("/repo"),
+            approved: "a".repeat(40),
+            current: "c".repeat(40),
+        };
+        let Rejection::Coded {
+            code,
+            message,
+            props,
+        } = rejection(&err)
+        else {
+            panic!("a coded rejection");
+        };
+        assert_eq!(code, "LocalApprovalStale");
+        assert_eq!(
+            message,
+            format!(
+                "{err}. To build the new commit, review it and retry `build()` with \
+                 `approvedForkCommit` set to `err.current`"
+            )
+        );
+        assert_eq!(props, crate::error::core_error_props(&err));
     }
 
     #[test]

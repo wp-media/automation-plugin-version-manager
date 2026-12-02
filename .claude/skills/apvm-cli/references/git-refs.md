@@ -47,7 +47,7 @@ no GitHub call):
 | `tag:X` | tag `refs/tags/X` |
 | `commit:X` | commit (7–64 hex, object only) |
 | bare `X` | tag `X`, else branch `X`, else any commit expression: `HEAD`, `HEAD~2`, `origin/x`, a SHA (a full SHA is always the commit) |
-| `pr:`, `release:`, tag/release keywords, empty, leading `-` | refused: "`--repo` builds a local ref; for a PR use `pr:N` without `--repo` (forks work), or `gh pr checkout N` then `--repo`" |
+| `pr:`, `release:`, tag/release keywords, empty, leading `-` | refused: "a local repository build takes a local ref; for a PR, build `pr:N` from the registry repository (forks work), or `gh pr checkout N` first" |
 
 `--uncommitted` (requires `--repo`) adds staged, unstaged and untracked (not
 ignored) changes on top of `HEAD`, so the ref must resolve to `HEAD`'s commit.

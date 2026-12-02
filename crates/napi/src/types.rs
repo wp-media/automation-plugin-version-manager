@@ -844,11 +844,11 @@ pub struct BuildOptions {
     /// local repository (`repoPath`): the full SHA (40 or 64 hex digits) a
     /// `ForkNotApproved` or `LocalRepoNotTrusted` rejection gives as
     /// `err.commit`. Passed through unchecked: anything else (a prefix, an
-    /// older push) never matches, so a fork PR then rejects with
-    /// `ForkApprovalStale` (a local repository with `LocalRepoNotTrusted`
-    /// again). Ignored for code from the project's own repository. Not with
-    /// `trustFork: true` (`InvalidArg`). `null` is absent (as `err.commit`
-    /// of an unknown commit).
+    /// older push, a moved `HEAD`) never matches, so a fork PR then rejects
+    /// with `ForkApprovalStale` and a local repository, trusted or not,
+    /// with `LocalApprovalStale`. Ignored for a PR from the project's own
+    /// repository. Not with `trustFork: true` (`InvalidArg`). `null` is
+    /// absent (as `err.commit` of an unknown commit).
     pub approved_fork_commit: Option<Either<String, Null>>,
 
     /// Approve building a fork PR, or an untrusted local repository

@@ -1,12 +1,14 @@
 //! The texts of the trust prompt for a `--repo` clone the core refused
 //! ([`Error::LocalRepoNotTrusted`](apvm_core::Error::LocalRepoNotTrusted),
-//! plan §4.1): the question, and the refusals when it is not approved.
+//! plan §4.1): the question, and the refusals when it is not approved or
+//! the approval went stale
+//! ([`Error::LocalApprovalStale`](apvm_core::Error::LocalApprovalStale)).
 //!
 //! Repository-controlled text (the path, `origin`'s URL, branch and remote
 //! names) is escaped with [`printable`], so it cannot forge lines or drive
 //! the terminal.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use apvm_core::git::UntrustedReason;
 use apvm_sites::printable;
@@ -77,13 +79,13 @@ pub(super) fn declined_message(refusal: &LocalRefusal) -> String {
 ///
 /// # Arguments
 ///
-/// * `refusal` - The refused repository
+/// * `path` - The repository's work-tree root
 /// * `approved` - The commit approved
 /// * `current` - The commit the ref resolves to now
-pub(super) fn stale_message(refusal: &LocalRefusal, approved: &str, current: &str) -> String {
+pub(super) fn stale_message(path: &Path, approved: &str, current: &str) -> String {
     format!(
         "Local repository '{}' changed since you approved it ({} → {}); run the command again",
-        path_text(refusal),
+        printable(&path.to_string_lossy()),
         short(approved),
         short(current)
     )
@@ -210,7 +212,7 @@ mod tests {
             prompt(&forged, "\u{1b}abc", REGISTRY),
             non_interactive_message(&forged, REGISTRY),
             declined_message(&forged),
-            stale_message(&forged, SHA, "\u{202e}def"),
+            stale_message(&forged.path, SHA, "\u{202e}def"),
         ];
         for text in texts {
             // The prompt's own line breaks stay; no forged one, no escape.
@@ -243,7 +245,11 @@ mod tests {
             "Local repository '/home/me/src/wp-rocket' was not approved; nothing was built"
         );
         assert_eq!(
-            stale_message(&foreign, SHA, "def5678def5678def5678def5678def5678def56"),
+            stale_message(
+                &foreign.path,
+                SHA,
+                "def5678def5678def5678def5678def5678def56"
+            ),
             "Local repository '/home/me/src/wp-rocket' changed since you approved it \
              (c45bc8f → def5678); run the command again"
         );
