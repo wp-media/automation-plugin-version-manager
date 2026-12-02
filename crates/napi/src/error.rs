@@ -284,9 +284,11 @@ pub(crate) fn pascal_case(snake: &str) -> String {
 /// - `ForkNotApproved`, `ForkApprovalStale` → `InvalidArg` (an unapproved
 ///   fork PR; retried with an approval of its current commit); their
 ///   `err.code` is their own name where [`core_error_code`] applies
-/// - `LocalRepoNotTrusted` → `InvalidArg` (an unapproved local repository;
-///   retried with an approval of its commit); its `err.code` is its own
-///   name where [`core_error_code`] applies
+/// - `LocalRepoNotTrusted`, `LocalApprovalStale` → `InvalidArg` (an
+///   unapproved local repository, or one approved for another commit than
+///   its ref resolves to now; retried with an approval of its current
+///   commit); their `err.code` is their own name where [`core_error_code`]
+///   applies
 /// - `Config` → `InvalidArg`
 /// - `GitHub` → `GenericFailure`
 /// - `Git`, `RefNotFound`, `Build` → `GenericFailure`
@@ -323,7 +325,8 @@ pub fn core_error_status(err: &apvm_core::Error) -> Status {
             Status::InvalidArg
         }
         // Fixed by retrying with an approval of the local commit.
-        apvm_core::Error::LocalRepoNotTrusted { .. } => Status::InvalidArg,
+        apvm_core::Error::LocalRepoNotTrusted { .. }
+        | apvm_core::Error::LocalApprovalStale { .. } => Status::InvalidArg,
         apvm_core::Error::Config(_) => Status::InvalidArg,
         apvm_core::Error::GitHub(_)
         | apvm_core::Error::Git(_)
@@ -383,9 +386,9 @@ fn deploy_status(err: &apvm_core::DeployError) -> Status {
 /// `ConfirmationRequired`, `VariantConflict` from either crate,
 /// `SshUnreachable`, …; `InvalidArg` for bad input, the other variant rules
 /// included), the variant's name for the errors a caller retries with an
-/// approval (`ForkNotApproved`, `ForkApprovalStale`, `LocalRepoNotTrusted`:
-/// their details are [`core_error_props`]), else the [`core_error_status`]
-/// name.
+/// approval (`ForkNotApproved`, `ForkApprovalStale`, `LocalRepoNotTrusted`,
+/// `LocalApprovalStale`: their details are [`core_error_props`]), else the
+/// [`core_error_status`] name.
 ///
 /// # Arguments
 ///
@@ -406,6 +409,7 @@ pub(crate) fn core_error_code(err: &apvm_core::Error) -> String {
         apvm_core::Error::ForkNotApproved { .. } => FORK_NOT_APPROVED.to_string(),
         apvm_core::Error::ForkApprovalStale { .. } => FORK_APPROVAL_STALE.to_string(),
         apvm_core::Error::LocalRepoNotTrusted { .. } => LOCAL_REPO_NOT_TRUSTED.to_string(),
+        apvm_core::Error::LocalApprovalStale { .. } => LOCAL_APPROVAL_STALE.to_string(),
         _ => status.as_ref().to_string(),
     }
 }
@@ -419,6 +423,10 @@ pub(crate) const FORK_APPROVAL_STALE: &str = "ForkApprovalStale";
 /// `err.code` of an untrusted local repository (`repoPath`) the caller did
 /// not approve for its commit.
 pub(crate) const LOCAL_REPO_NOT_TRUSTED: &str = "LocalRepoNotTrusted";
+
+/// `err.code` of a local repository (`repoPath`) approved for another
+/// commit than its ref resolves to now (e.g. `HEAD` moved).
+pub(crate) const LOCAL_APPROVAL_STALE: &str = "LocalApprovalStale";
 
 /// The JS `err.reason` of a `LocalRepoNotTrusted` error: the reason's
 /// variant name in camelCase (pure; exhaustive, so a new reason must be
@@ -458,6 +466,9 @@ pub(crate) fn untrusted_reason_code(reason: &apvm_core::git::UntrustedReason) ->
 ///   `origin` (its URL without credentials; `null` without an `origin`),
 ///   `reason` ([`untrusted_reason_code`]), `commit` (the full SHA
 ///   `approvedForkCommit` must name).
+/// - `LocalApprovalStale`: `repoPath` (the repository's work-tree root),
+///   `approved` (as the caller gave it), `current` (the full SHA the ref
+///   resolves to now).
 ///
 /// # Arguments
 ///
@@ -501,6 +512,19 @@ pub(crate) fn core_error_props(err: &apvm_core::Error) -> ErrorProps {
                 ErrorProp::Text(untrusted_reason_code(reason).to_string()),
             ),
             ("commit", ErrorProp::Text(commit.clone())),
+        ],
+        apvm_core::Error::LocalApprovalStale {
+            path,
+            approved,
+            current,
+        } => vec![
+            // The core requires a UTF-8 root, so this is lossless.
+            (
+                "repoPath",
+                ErrorProp::Text(path.to_string_lossy().into_owned()),
+            ),
+            ("approved", ErrorProp::Text(approved.clone())),
+            ("current", ErrorProp::Text(current.clone())),
         ],
         _ => Vec::new(),
     }
@@ -650,7 +674,18 @@ mod tests {
                 },
                 "ForkApprovalStale",
             ),
+            (local_approval_stale("a".repeat(40)), "LocalApprovalStale"),
         ]
+    }
+
+    /// A local repository at `/repo` approved for `approved`, its ref now
+    /// at `c…c`.
+    fn local_approval_stale(approved: String) -> apvm_core::Error {
+        apvm_core::Error::LocalApprovalStale {
+            path: PathBuf::from("/repo"),
+            approved,
+            current: "c".repeat(40),
+        }
     }
 
     /// An untrusted local repository at `/repo` for `reason`, its origin
@@ -788,6 +823,27 @@ mod tests {
             ErrorProp::Text("https://github.com/x\u{1b}/r".to_string())
         );
         assert_eq!(props[3].1, ErrorProp::Text("abc\u{1b}".to_string()));
+        let message = err.to_string();
+        assert!(!message.contains('\u{1b}'), "{message}");
+    }
+
+    #[test]
+    fn local_approval_stale_carries_both_commits_raw() {
+        assert_eq!(
+            core_error_props(&local_approval_stale("a".repeat(40))),
+            vec![
+                ("repoPath", ErrorProp::Text("/repo".to_string())),
+                ("approved", ErrorProp::Text("a".repeat(40))),
+                ("current", ErrorProp::Text("c".repeat(40))),
+            ]
+        );
+        // As given (a prefix, a control character): data, never escaped;
+        // the message escapes instead.
+        let err = local_approval_stale("abc\u{1b}".to_string());
+        assert_eq!(
+            core_error_props(&err)[1],
+            ("approved", ErrorProp::Text("abc\u{1b}".to_string()))
+        );
         let message = err.to_string();
         assert!(!message.contains('\u{1b}'), "{message}");
     }

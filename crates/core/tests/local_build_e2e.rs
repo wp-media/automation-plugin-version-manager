@@ -720,16 +720,26 @@ async fn an_approval_of_another_commit_is_refused_trusted_or_not() {
             .await
             .expect_err("stale approval");
 
-        let Error::LocalRepo { path, reason } = &err else {
-            panic!("trusted={trusted}: expected LocalRepo, got {err:?}");
+        let Error::LocalApprovalStale {
+            path,
+            approved,
+            current,
+        } = &err
+        else {
+            panic!("trusted={trusted}: expected LocalApprovalStale, got {err:?}");
         };
-        assert_eq!(*path, root_of(&fx.repo));
+        let root = root_of(&fx.repo);
+        assert_eq!(*path, root);
         let head = sha_of(&fx.repo, "HEAD");
         let feature = sha_of(&fx.repo, "feature");
+        assert_eq!(*approved, feature, "as given");
+        assert_eq!(*current, head);
         assert_eq!(
-            *reason,
+            err.to_string(),
             format!(
-                "changed since you approved it ({} → {}); run the command again",
+                "Local repository '{}' changed since you approved it ({} → {}); run the \
+                 command again",
+                root.display(),
                 &feature[..7],
                 &head[..7]
             ),

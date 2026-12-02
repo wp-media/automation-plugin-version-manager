@@ -18,8 +18,10 @@ use crate::{Error, Result};
 use apvm_sites::printable;
 
 /// Appended to every refused input: where non-local refs are built.
-const NOT_LOCAL_HINT: &str = "`--repo` builds a local ref; for a PR use `pr:N` without \
-                              `--repo` (forks work), or `gh pr checkout N` then `--repo`";
+/// Worded for every front end (the CLI's `--repo`, napi's `repoPath`).
+const NOT_LOCAL_HINT: &str = "a local repository build takes a local ref; for a PR, build `pr:N` \
+                              from the registry repository (forks work), or `gh pr checkout N` \
+                              first";
 
 /// `tag:` keywords, which pick among GitHub's tags (as in `RefResolver`).
 const TAG_KEYWORDS: [&str; 4] = [
