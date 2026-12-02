@@ -234,7 +234,8 @@ pub struct JsRefSource {
     /// - For `commit`: the commit SHA (e.g., `"a1b2c3d"`)
     /// - For `release`: the release tag (e.g., `"5.6.8"`)
     pub value: String,
-    /// A human-readable description (e.g., `"PR #123"`, `"branch 'develop'"`)
+    /// A human-readable description (e.g., `"PR #123"`, `"branch 'develop'"`):
+    /// the name escaped and cut at 256 characters (`…`); `value` is exact.
     pub description: String,
 }
 
@@ -499,7 +500,9 @@ pub struct JsBuildOutput {
     /// Human-readable description of what was built.
     ///
     /// Example: `"PR #123 (branch: feature/x) @ a1b2c3d"`, `"PR #1177 (fork:
-    /// owner:develop) @ a219de9"`, `"branch 'develop' @ e4f5g6h"`
+    /// owner:develop) @ a219de9"`, `"branch 'develop' @ e4f5g6h"`. The name
+    /// is escaped and cut at 256 characters (`…`); `resolvedRef.gitRef` and
+    /// `resolvedRef.source.value` are exact.
     pub description: String,
     /// `true` when every artifact was served from the cache (no build ran).
     ///

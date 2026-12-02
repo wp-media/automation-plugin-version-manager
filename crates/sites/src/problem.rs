@@ -236,6 +236,69 @@ pub fn printable(text: &str) -> String {
     out
 }
 
+/// The most characters of a value [`printable_clipped`] shows.
+pub const MAX_PRINTED_CHARS: usize = 64;
+
+/// `text` cut to its first [`MAX_PRINTED_CHARS`] characters (never inside
+/// one), and the mark of a cut: `…`, or empty when nothing was cut. Escape
+/// the kept part afterwards, so an escape is never split.
+///
+/// # Arguments
+///
+/// * `text` - A value from elsewhere, of any length
+pub fn clipped(text: &str) -> (&str, &'static str) {
+    clipped_to(text, MAX_PRINTED_CHARS)
+}
+
+/// [`clipped`] at `max` characters, for values whose valid form may be
+/// longer than [`MAX_PRINTED_CHARS`] (a git reference).
+///
+/// # Arguments
+///
+/// * `text` - A value from elsewhere, of any length
+/// * `max` - The most characters kept
+pub fn clipped_to(text: &str, max: usize) -> (&str, &'static str) {
+    match text.char_indices().nth(max) {
+        Some((end, _)) => (&text[..end], "…"),
+        None => (text, ""),
+    }
+}
+
+/// [`printable`] for a value of any length: cut to [`MAX_PRINTED_CHARS`]
+/// characters first ([`clipped`], `…` marks a cut), then escaped, so a
+/// huge or hostile value cannot flood a terminal or a log line.
+///
+/// # Arguments
+///
+/// * `text` - A value from elsewhere, of any length
+pub fn printable_clipped(text: &str) -> String {
+    printable_clipped_to(text, MAX_PRINTED_CHARS)
+}
+
+/// [`printable_clipped`] at `max` characters ([`clipped_to`]).
+///
+/// # Arguments
+///
+/// * `text` - A value from elsewhere, of any length
+/// * `max` - The most characters kept
+pub fn printable_clipped_to(text: &str, max: usize) -> String {
+    let (kept, cut) = clipped_to(text, max);
+    format!("{}{cut}", printable(kept))
+}
+
+/// [`quoted`] for a typed value of any length: cut first ([`clipped`]),
+/// `…` inside the quotes marking a cut (`'abc…'`).
+///
+/// # Arguments
+///
+/// * `value` - A value from the caller, of any length
+pub(crate) fn quoted_clipped(value: &str) -> String {
+    let (kept, cut) = clipped(value);
+    let mut out = quoted(kept);
+    out.insert_str(out.len() - 1, cut);
+    out
+}
+
 /// A local path or program in single quotes, for messages: control and
 /// invisible formatting characters escaped as by [`printable`], backslashes
 /// kept single so a Windows path reads as the platform shows it. Use it,
@@ -312,6 +375,42 @@ mod tests {
         assert_eq!(quoted("\u{202e}txt"), "'\\u{202e}txt'");
         assert_eq!(quoted("tag\u{e0041}"), "'tag\\u{e0041}'");
         assert_eq!(quoted("zw\u{200b}sp"), "'zw\\u{200b}sp'");
+    }
+
+    #[test]
+    fn clipped_cuts_at_the_limit_on_a_character_boundary() {
+        assert_eq!(clipped(""), ("", ""));
+        let at_limit = "é".repeat(MAX_PRINTED_CHARS);
+        assert_eq!(clipped(&at_limit), (at_limit.as_str(), ""));
+        let over = format!("{at_limit}x");
+        assert_eq!(clipped(&over), (at_limit.as_str(), "…"));
+    }
+
+    #[test]
+    fn printable_clipped_cuts_then_escapes() {
+        assert_eq!(printable_clipped("1.0"), "1.0");
+        assert_eq!(printable_clipped("1\n\u{1b}"), "1\\u{a}\\u{1b}");
+        let long = "9".repeat(10_000);
+        let cut = format!("{}…", "9".repeat(MAX_PRINTED_CHARS));
+        assert_eq!(printable_clipped(&long), cut);
+        // An escape right at the limit is kept whole, never split.
+        let edge = format!("{}\u{1b}{}", "a".repeat(MAX_PRINTED_CHARS - 1), "b");
+        let shown = format!("{}\\u{{1b}}…", "a".repeat(MAX_PRINTED_CHARS - 1));
+        assert_eq!(printable_clipped(&edge), shown);
+    }
+
+    #[test]
+    fn clipped_to_and_quoted_clipped_cut_at_their_limits() {
+        assert_eq!(clipped_to("abcd", 3), ("abc", "…"));
+        assert_eq!(clipped_to("abc", 3), ("abc", ""));
+        assert_eq!(printable_clipped_to("a\u{1b}bc", 2), "a\\u{1b}…");
+        assert_eq!(quoted_clipped("x'y"), r"'x\'y'");
+        let long = "z".repeat(5_000);
+        let shown = format!("'{}…'", "z".repeat(MAX_PRINTED_CHARS));
+        assert_eq!(quoted_clipped(&long), shown);
+        let edge = format!("{}\u{1b}x", "a".repeat(MAX_PRINTED_CHARS - 1));
+        let shown = format!("'{}\\u{{1b}}…'", "a".repeat(MAX_PRINTED_CHARS - 1));
+        assert_eq!(quoted_clipped(&edge), shown);
     }
 
     #[test]

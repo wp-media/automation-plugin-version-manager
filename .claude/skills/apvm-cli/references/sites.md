@@ -57,6 +57,12 @@ the site sets `--allow-root`:
 | another user `U`, group `G` | `sudo -n -u U -g G`, else `sudo -n -u U` with new files checked after; a root login uses `runuser -u U -g G` instead whenever runuser is installed and `G` has a name (sudo is then the fallback) |
 | root | refused (`owner_is_root`) unless `--allow-root` |
 
+A group `G` that is gid 0 is never passed as `-g` without `--allow-root`:
+the identity keeps its own primary group (`sudo -n -u U`, or the login
+user alone), new files checked after. A root login then skips `runuser`
+(it needs `-g`) for that sudo; without sudo it is refused
+(`owner_is_root` when runuser is installed, else `sudo_missing`).
+
 `--run-as login` (the SSH user, no sudo) or `--run-as <USER>`, and `--owner
 <USER>[:<GROUP>]`, override it. Unless a site's identity is root
 (`--allow-root`), apvm's only root command is an optional read-only `stat`
@@ -1324,7 +1330,8 @@ PLUGINS group): the zips', then the build's.
   `variant_conflict` (one slug); a variant the plugin lacks, or variants
   for a plugin without them, is `invalid_input`, as is a `--ver` the
   build would refuse (`--ver '<v>' must use letters, digits, '.', '_',
-  '+' or '-' (max 64 characters)`). These are checked before
+  '+' or '-' (max 64 characters)`; `<v>` cut to its first 64 characters
+  (`…` marks a cut), then escaped). These are checked before
   any site is reached (exit 1), from apvm's registry alone (no config,
   token, cache or `gh`), as is a `--zip` whose slug the build installs
   too (`variant_conflict`, naming the zip and the build); a `<PLUGIN>`
@@ -1678,8 +1685,12 @@ directory; the newest 50 are kept. Each holds the targets, every site's
 steps, the remote commands with their exit status and output (at most
 4 KiB each, escaped; `wp run` keeps WP-CLI's arguments and output
 verbatim, so a secret in them lands there too), warnings and results.
-Every report names its log (`Log: <path>`, `"log"` in `--json`); a run that
-fails before its report ends the log with `failed: <code>: <message>` and
+Each pass over the sites (one per phase: a change probes and plans, then
+applies; `wp run` probes, then runs) opens with `pass: N site(s): <ids>`
+and closes with `pass: N done, N failed` (that pass's sites, not the
+run's result). Every report
+names its log (`Log: <path>`, `"log"` in `--json`); a run that fails
+before its report ends the log with `failed: <code>: <message>` and
 prints `Log: <path>` on stderr. A log that cannot be written is a `warn`
 line; the run goes on. `HOME` decides where `~/.apvm` is.
 

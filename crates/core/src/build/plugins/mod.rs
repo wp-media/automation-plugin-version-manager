@@ -856,7 +856,7 @@ pub trait Builder: Send + Sync {
             if !available.contains(variant) {
                 return Err(Error::Build(format!(
                     "Unknown variant '{}'. Available: {}",
-                    variant,
+                    apvm_sites::printable_clipped(variant),
                     available.join(", ")
                 )));
             }
@@ -1540,6 +1540,17 @@ mod tests {
         let err = result.unwrap_err().to_string();
         assert!(err.contains("Unknown variant"));
         assert!(err.contains("nonexistent"));
+        // A typed variant of any length is shown cut and escaped.
+        let typed = format!("a\u{1b}{}", "z".repeat(5_000));
+        let err = b
+            .validate_variants(&[typed.as_str()])
+            .unwrap_err()
+            .to_string();
+        let shown = format!(
+            "Unknown variant 'a\\u{{1b}}{}…'. Available:",
+            "z".repeat(apvm_sites::MAX_PRINTED_CHARS - 2)
+        );
+        assert!(err.contains(&shown), "{err}");
     }
 
     #[test]

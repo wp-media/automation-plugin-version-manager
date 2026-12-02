@@ -31,6 +31,7 @@ use tokio::sync::OnceCell;
 
 use crate::error::{Error, Result};
 use crate::git::remote::{RemoteGit, RemoteRefs};
+use crate::git::shown_ref;
 use crate::github::GitHubClient;
 use crate::github::client::pr_fetch_error;
 
@@ -111,6 +112,9 @@ impl ResolvedRef {
     /// - Branch → `"branch 'develop'"`
     /// - Tag → `"tag 'v1.0.0'"`
     /// - Commit → `"commit a1b2c3d"`
+    ///
+    /// Names are cut and escaped ([`shown_ref`]), as in
+    /// [`RefSource::description`]; [`Self::git_ref`] stays exact.
     pub fn detailed_description(&self) -> String {
         match &self.source {
             RefSource::PullRequest(num) => {
@@ -119,7 +123,7 @@ impl ResolvedRef {
                 } else {
                     "branch"
                 };
-                format!("PR #{num} ({kind}: {})", self.git_ref)
+                format!("PR #{num} ({kind}: {})", shown_ref(&self.git_ref))
             }
             _ => self.source.description(),
         }
@@ -159,18 +163,28 @@ pub enum RefSource {
 }
 
 impl RefSource {
-    /// Get a human-readable description.
+    /// A human-readable description for messages, e.g. `"PR #123"`,
+    /// `"branch 'develop'"`, `"release 'v3.0.0'"`, `"commit a1b2c3d"`.
+    ///
+    /// The one place every display of a reference goes through, so the
+    /// name is cut and escaped here ([`shown_ref`]): a `release:<tag>` is
+    /// shown before the release is known to exist, at any length the user
+    /// typed. A normal name shows unchanged; the variant's value stays
+    /// exact.
     pub fn description(&self) -> String {
         match self {
             Self::PullRequest(num) => format!("PR #{num}"),
-            Self::Tag(tag) => format!("tag '{tag}'"),
-            Self::Branch(branch) => format!("branch '{branch}'"),
+            Self::Tag(tag) => format!("tag '{}'", shown_ref(tag)),
+            Self::Branch(branch) => format!("branch '{}'", shown_ref(branch)),
             // chars() (not byte slicing) so a non-hex value containing
             // multibyte characters can never panic on a char boundary.
             Self::Commit(sha) => {
-                format!("commit {}", sha.chars().take(7).collect::<String>())
+                format!(
+                    "commit {}",
+                    shown_ref(&sha.chars().take(7).collect::<String>())
+                )
             }
-            Self::Release(tag) => format!("release '{tag}'"),
+            Self::Release(tag) => format!("release '{}'", shown_ref(tag)),
         }
     }
 
@@ -378,9 +392,9 @@ impl<'a> RefResolver<'a> {
 
         match prefix.as_str() {
             "pr" => {
-                let pr_number = value
-                    .parse::<u64>()
-                    .map_err(|_| Error::Git(format!("Invalid PR number: '{value}'")))?;
+                let pr_number = value.parse::<u64>().map_err(|_| {
+                    Error::Git(format!("Invalid PR number: '{}'", super::shown_ref(value)))
+                })?;
                 self.resolve_pr(input, pr_number).await.map(Some)
             }
             "tag" => {
@@ -408,11 +422,12 @@ impl<'a> RefResolver<'a> {
         // Since ':' is forbidden in git ref names, reject it early.
         if input.contains(':') {
             return Err(Error::Git(format!(
-                "Invalid reference '{input}'. Unknown prefix or ':' is not allowed in git refs. \
+                "Invalid reference '{}'. Unknown prefix or ':' is not allowed in git refs. \
                  Valid prefixes are: pr:, tag:, branch:, commit:, release:\n\
                  Special keywords: tag:latest-stable, tag:previous-stable, tag:latest, \
                  tag:previous-latest, release:latest-stable, release:previous-stable, \
-                 release:latest, release:previous-latest"
+                 release:latest, release:previous-latest",
+                super::shown_ref(input)
             )));
         }
 
@@ -470,8 +485,10 @@ impl<'a> RefResolver<'a> {
                         tracing::debug!(
                             "Commit check for '{input}' failed ({e}), trying other types"
                         );
-                        unconfirmed =
-                            Some(Error::Git(format!("Failed to check commit '{input}': {e}")));
+                        unconfirmed = Some(Error::Git(format!(
+                            "Failed to check commit '{}': {e}",
+                            super::shown_ref(input)
+                        )));
                     }
                 }
             }
@@ -502,8 +519,9 @@ impl<'a> RefResolver<'a> {
         // branch (last-resort behavior for standalone resolver use).
         if self.repo_path.is_none() && self.remote.is_none() {
             tracing::warn!(
-                "No local repo or remote available, assuming '{input}' is a branch. \
-                 Use explicit prefix (tag:, commit:) if needed."
+                "No local repo or remote available, assuming '{}' is a branch. \
+                 Use explicit prefix (tag:, commit:) if needed.",
+                super::shown_ref(input)
             );
             return Ok(ResolvedRef {
                 input: input.to_string(),
@@ -518,11 +536,12 @@ impl<'a> RefResolver<'a> {
             return Err(error);
         }
         Err(Error::RefNotFound(format!(
-            "Could not resolve '{input}' as PR, release, tag, branch, or commit. \
+            "Could not resolve '{}' as PR, release, tag, branch, or commit. \
              Use explicit prefix (pr:, tag:, branch:, commit:, release:) to specify type. \
              Special keywords: tag:latest-stable, tag:previous-stable, tag:latest, \
              tag:previous-latest, release:latest-stable, release:previous-stable, \
-             release:latest, release:previous-latest."
+             release:latest, release:previous-latest.",
+            super::shown_ref(input)
         )))
     }
 
@@ -561,7 +580,10 @@ impl<'a> RefResolver<'a> {
         if let Some(repo_path) = self.repo_path {
             let exists = self.ref_exists_as_tag(tag).await?;
             if !exists {
-                return Err(Error::RefNotFound(format!("Tag '{tag}' not found")));
+                return Err(Error::RefNotFound(format!(
+                    "Tag '{}' not found",
+                    super::shown_ref(tag)
+                )));
             }
 
             // Peel to the commit checkout lands on (an annotated tag's own
@@ -588,8 +610,10 @@ impl<'a> RefResolver<'a> {
                     fork: None,
                 }),
                 None => Err(Error::RefNotFound(format!(
-                    "Tag '{tag}' not found on remote {}/{}",
-                    self.owner, self.repo
+                    "Tag '{}' not found on remote {}/{}",
+                    super::shown_ref(tag),
+                    self.owner,
+                    self.repo
                 ))),
             }
         } else {
@@ -612,7 +636,10 @@ impl<'a> RefResolver<'a> {
 
         if let Some(repo_path) = self.repo_path {
             let Some(branch_ref) = local_branch_ref(repo_path, branch).await? else {
-                return Err(Error::RefNotFound(format!("Branch '{branch}' not found")));
+                return Err(Error::RefNotFound(format!(
+                    "Branch '{}' not found",
+                    super::shown_ref(branch)
+                )));
             };
 
             // Fully qualified, so a same-named tag can't answer instead.
@@ -636,8 +663,10 @@ impl<'a> RefResolver<'a> {
                     fork: None,
                 }),
                 None => Err(Error::RefNotFound(format!(
-                    "Branch '{branch}' not found on remote {}/{}",
-                    self.owner, self.repo
+                    "Branch '{}' not found on remote {}/{}",
+                    super::shown_ref(branch),
+                    self.owner,
+                    self.repo
                 ))),
             }
         } else {
@@ -664,7 +693,10 @@ impl<'a> RefResolver<'a> {
 
         // Validate it's a valid hex string
         if !sha.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Err(Error::Git(format!("Invalid commit SHA: '{sha}'")));
+            return Err(Error::Git(format!(
+                "Invalid commit SHA: '{}'",
+                super::shown_ref(sha)
+            )));
         }
 
         if sha.len() < 7 {
@@ -677,7 +709,8 @@ impl<'a> RefResolver<'a> {
         // prefixes instead of reporting them missing.
         if sha.len() > 64 {
             return Err(Error::Git(format!(
-                "Commit SHA too long (maximum 64 characters): '{sha}'"
+                "Commit SHA too long (maximum 64 characters): '{}'",
+                super::shown_ref(sha)
             )));
         }
 
@@ -933,7 +966,12 @@ async fn local_branch_ref(repo_path: &Path, name: &str) -> Result<Option<String>
                 .current_dir(repo_path),
         )
         .await
-        .map_err(|e| Error::Git(format!("Failed to check branch '{name}': {e}")))?;
+        .map_err(|e| {
+            Error::Git(format!(
+                "Failed to check branch '{}': {e}",
+                super::shown_ref(name)
+            ))
+        })?;
         if output.status.success() {
             return Ok(Some(full_ref));
         }
@@ -1657,6 +1695,52 @@ mod tests {
     }
 
     #[test]
+    fn descriptions_cut_and_escape_names_but_keep_values_exact() {
+        let flood = "r".repeat(5_000);
+        let cut = format!("{}…", "r".repeat(crate::git::MAX_SHOWN_REF_CHARS));
+        let named = [
+            (RefSource::Release(flood.clone()), "release"),
+            (RefSource::Tag(flood.clone()), "tag"),
+            (RefSource::Branch(flood.clone()), "branch"),
+        ];
+        for (source, kind) in named {
+            assert_eq!(source.description(), format!("{kind} '{cut}'"));
+            // The value itself is never cut: builds and napi read it exact.
+            assert_eq!(RefSource::from(&BuildSource::from(&source)), source);
+        }
+        assert_eq!(
+            RefSource::Release("v1\u{1b}[31m".into()).description(),
+            "release 'v1\\u{1b}[31m'"
+        );
+        assert_eq!(
+            RefSource::Tag("v1\u{1b}[31m".into()).description(),
+            "tag 'v1\\u{1b}[31m'"
+        );
+        assert_eq!(
+            RefSource::Commit("\u{1b}abcdef".into()).description(),
+            "commit \\u{1b}abcdef"
+        );
+        assert_eq!(
+            RefSource::Branch("dev\u{1b}[31m".into()).description(),
+            "branch 'dev\\u{1b}[31m'"
+        );
+        let pr = ResolvedRef {
+            input: "pr:1".into(),
+            source: RefSource::PullRequest(1),
+            git_ref: flood.clone(),
+            commit_sha: None,
+            fork: None,
+        };
+        assert_eq!(pr.detailed_description(), format!("PR #1 (branch: {cut})"));
+        assert_eq!(pr.git_ref, flood);
+        let pr = ResolvedRef {
+            git_ref: "fix\u{1b}[31m".into(),
+            ..pr
+        };
+        assert_eq!(pr.detailed_description(), "PR #1 (branch: fix\\u{1b}[31m)");
+    }
+
+    #[test]
     fn commit_description_never_panics_on_multibyte_input() {
         // Byte slicing at 7 would split "é"; chars() must be used.
         let source = RefSource::Commit("abcdeéfgh".into());
@@ -1721,6 +1805,45 @@ mod tests {
             assert!(msg.contains("Invalid reference"), "{input}: {msg}");
             assert!(msg.contains("Valid prefixes"), "{input}: {msg}");
         }
+    }
+
+    /// A typed reference reaches messages cut ([`super::super::shown_ref`])
+    /// and escaped, whichever lookup refuses it.
+    #[tokio::test]
+    async fn refused_refs_are_shown_cut_and_escaped() {
+        let origin = make_remote_repo();
+        let clone = local_clone(&origin);
+        let local = local_resolver(clone.path());
+        let flood = "b".repeat(5_000);
+        let cut = format!("{}…", "b".repeat(crate::git::MAX_SHOWN_REF_CHARS));
+        let cases = [
+            ("dev\u{1b}[31mX".to_string(), "dev\\u{1b}[31mX".to_string()),
+            (
+                "branch:dev\u{1b}X".to_string(),
+                "Branch 'dev\\u{1b}X'".to_string(),
+            ),
+            (format!("tag:{flood}"), format!("Tag '{cut}'")),
+            (flood.clone(), format!("Could not resolve '{cut}'")),
+            (format!("pr:{flood}"), format!("Invalid PR number: '{cut}'")),
+            (
+                "x:\u{1b}".to_string(),
+                "Invalid reference 'x:\\u{1b}'".to_string(),
+            ),
+        ];
+        for (input, shown) in cases {
+            let message = local.resolve(&input).await.unwrap_err().to_string();
+            assert!(message.contains(&shown), "{message}");
+            assert!(
+                !message.contains('\u{1b}') && message.len() < 1_000,
+                "{message}"
+            );
+        }
+        let long_sha = format!("commit:{}", "a".repeat(5_000));
+        let message = local.resolve(&long_sha).await.unwrap_err().to_string();
+        assert!(
+            message.contains("too long") && message.len() < 1_000,
+            "{message}"
+        );
     }
 
     #[tokio::test]

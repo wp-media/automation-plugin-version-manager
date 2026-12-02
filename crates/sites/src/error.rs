@@ -13,7 +13,7 @@ use crate::inventory::io::FileKind;
 use crate::ops::lock::LockFailure;
 use crate::ops::staging::StagingFailure;
 use crate::package::PackageDefect;
-use crate::problem::{Problem, printable, quoted, quoted_path};
+use crate::problem::{Problem, printable, quoted, quoted_clipped, quoted_path};
 use crate::remote::{Exit, SshFailure};
 use crate::wp::{OutputDefect, ProbeFailure};
 
@@ -334,7 +334,7 @@ pub enum Error {
     },
 
     /// No record has this id.
-    #[error("{kind} {} does not exist", quoted(id))]
+    #[error("{kind} {} does not exist", quoted_clipped(id))]
     NotFound {
         /// The kind of record.
         kind: EntityKind,

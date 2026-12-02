@@ -451,7 +451,8 @@ fn expected_state(text: &str) -> Result<ExpectedState, String> {
         })
 }
 
-/// The message for a string outside `allowed`.
+/// The message for a string outside `allowed`, `got` cut and escaped
+/// ([`apvm_sites::printable_clipped`]).
 ///
 /// # Arguments
 ///
@@ -461,9 +462,9 @@ fn expected_state(text: &str) -> Result<ExpectedState, String> {
 pub(crate) fn one_of(what: &str, label: &str, allowed: &[&str], got: &str) -> String {
     let allowed: Vec<String> = allowed.iter().map(|value| format!("'{value}'")).collect();
     format!(
-        "{what}: `{label}` must be one of {}, got {}",
+        "{what}: `{label}` must be one of {}, got '{}'",
         allowed.join(", "),
-        apvm_sites::printable(&format!("'{got}'"))
+        apvm_sites::printable_clipped(got)
     )
 }
 
@@ -544,5 +545,8 @@ mod tests {
         let refused = expected_state("on\u{1b}").unwrap_err();
         assert!(refused.contains("'installed', 'absent'"), "{refused}");
         assert!(refused.ends_with(r"got 'on\u{1b}'"), "{refused}");
+        let refused = expected_state(&"x".repeat(5_000)).unwrap_err();
+        let cut = format!("got '{}…'", "x".repeat(apvm_sites::MAX_PRINTED_CHARS));
+        assert!(refused.ends_with(&cut), "{refused}");
     }
 }

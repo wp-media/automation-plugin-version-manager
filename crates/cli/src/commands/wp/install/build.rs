@@ -299,13 +299,13 @@ pub fn declared(
 ///
 /// # Errors
 ///
-/// [`Failure::Usage`] (`invalid_input`) naming `--ver` and what it may
-/// hold.
+/// [`Failure::Usage`] (`invalid_input`) naming `--ver` ([`apvm_sites::printable_clipped`]:
+/// escaped, cut) and what it may hold.
 fn check_version(version: Option<&str>) -> Result<(), Failure> {
     match version {
         Some(version) if !apvm_core::is_safe_version(version) => Err(Failure::Usage(format!(
             "--ver '{}' must use {}",
-            printable(version),
+            apvm_sites::printable_clipped(version),
             apvm_core::SAFE_VERSION_CHARS
         ))),
         _ => Ok(()),
@@ -365,20 +365,24 @@ fn build_subject(request: &BuildPackageRequest) -> String {
 /// resolving: `PR #<n>` for `pr:<n>`; `PR #<n> or branch <n>` for a bare
 /// number (`<n>`, or `#<n>`, which normalizing makes `<n>`: it names a PR
 /// first and a branch of that name only when no such PR exists, which the
-/// build's `Reference:` line then shows); else the reference as typed,
-/// escaped.
+/// build's `Reference:` line then shows); else the reference as typed.
+/// Every typed part is cut and escaped ([`apvm_core::git::shown_ref`]).
 ///
 /// # Arguments
 ///
 /// * `git_ref` - The normalized reference ([`SourceArgs::normalize_ref`])
 fn shown_ref(git_ref: &str) -> String {
     let is_number = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    let shown = apvm_core::git::shown_ref;
     match git_ref.split_once(':') {
         Some((prefix, number)) if prefix.eq_ignore_ascii_case("pr") && is_number(number) => {
-            format!("PR #{number}")
+            format!("PR #{}", shown(number))
         }
-        None if is_number(git_ref) => format!("PR #{git_ref} or branch {git_ref}"),
-        _ => printable(git_ref),
+        None if is_number(git_ref) => {
+            let number = shown(git_ref);
+            format!("PR #{number} or branch {number}")
+        }
+        _ => shown(git_ref),
     }
 }
 

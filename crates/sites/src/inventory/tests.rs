@@ -400,6 +400,14 @@ fn updating_or_removing_a_missing_id_is_refused() {
         inventory.remove_site("nope").unwrap_err().to_string(),
         "site 'nope' does not exist"
     );
+    let typed = format!("a\u{1b}{}", "x".repeat(5_000));
+    assert_eq!(
+        inventory.remove_site(&typed).unwrap_err().to_string(),
+        format!(
+            "site 'a\\u{{1b}}{}…' does not exist",
+            "x".repeat(crate::MAX_PRINTED_CHARS - 2)
+        )
+    );
     assert_eq!(inventory, before);
 }
 

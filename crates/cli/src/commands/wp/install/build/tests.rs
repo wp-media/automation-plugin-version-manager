@@ -107,6 +107,15 @@ fn only_pr_n_reads_as_a_pr_a_bare_number_as_pr_or_branch_and_else_as_typed() {
         let request = build_request(&source("imagify", typed, None));
         assert_eq!(shown_ref(&request.git_ref), request.git_ref, "{typed}");
     }
+    // Typed parts of any length are cut (and escaped).
+    let max = apvm_core::git::MAX_SHOWN_REF_CHARS;
+    let digits = "9".repeat(5_000);
+    let cut = format!("{}…", "9".repeat(max));
+    assert_eq!(shown_ref(&format!("pr:{digits}")), format!("PR #{cut}"));
+    assert_eq!(shown_ref(&digits), format!("PR #{cut} or branch {cut}"));
+    let flood = "b".repeat(5_000);
+    assert_eq!(shown_ref(&flood), format!("{}…", "b".repeat(max)));
+    assert_eq!(shown_ref("dev\u{1b}x"), "dev\\u{1b}x");
 }
 
 #[test]
@@ -199,6 +208,17 @@ fn a_version_the_build_would_refuse_is_invalid_input_before_any_site() {
         .expect_err("refused")
         .to_string();
     assert!(!text.contains('\n') && !text.contains('\u{1b}'), "{text:?}");
+    // A huge value is echoed cut to the first characters, `…` marking the cut.
+    let huge = "9".repeat(100_000);
+    let text = declared(&apvm, &with_version(&huge))
+        .expect_err("refused")
+        .to_string();
+    let shown = format!(
+        "--ver '{}…' must use ",
+        "9".repeat(apvm_sites::MAX_PRINTED_CHARS)
+    );
+    assert!(text.starts_with(&shown), "{text}");
+    assert!(text.len() < 300, "{text}");
     // What the build accepts passes.
     for good in ["5.1.0", "v5.1.0-beta.1+build_2"] {
         assert!(declared(&apvm, &with_version(good)).is_ok(), "{good}");
