@@ -1,5 +1,7 @@
 import { describe, it, expect } from 'vitest';
-import { Apvm } from '../index.js';
+import { Apvm, type JsBuildEvent } from '../index.js';
+import { execFileSync } from 'node:child_process';
+import { existsSync, realpathSync } from 'node:fs';
 import { mkdtemp, readdir, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -530,5 +532,169 @@ describe('warmCache() error handling', () => {
         variants: ['free'],
       }),
     ).rejects.toThrow();
+  });
+});
+
+// =============================================================================
+// Local repository builds (repoPath / includeUncommitted) — offline: every
+// call is refused before any build step runs
+// =============================================================================
+
+describe('build() from a local repository', () => {
+  /** A rejection with napi's `code` and the core's extra properties. */
+  type LocalError = Error & {
+    code?: string;
+    repoPath?: string;
+    origin?: string | null;
+    reason?: string;
+    commit?: string;
+  };
+
+  /** The rejection of `promise` (fails the test if it resolves). */
+  async function rejection(promise: Promise<unknown>): Promise<LocalError> {
+    try {
+      await promise;
+    } catch (err) {
+      return err as LocalError;
+    }
+    throw new Error('expected the promise to reject');
+  }
+
+  /** Run git in `dir`, isolated from signing and hooks; its trimmed stdout. */
+  function git(dir: string, ...args: string[]): string {
+    const isolated = ['-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=', '-c', 'user.name=apvm', '-c', 'user.email=apvm@example.invalid'];
+    return execFileSync('git', ['-C', dir, ...isolated, ...args], { encoding: 'utf8' }).trim();
+  }
+
+  /** A temp git repository with one commit and no `origin`; its path and HEAD. */
+  async function repoWithoutOrigin(): Promise<{ dir: string; sha: string }> {
+    const dir = await mkdtemp(join(tmpdir(), 'apvm-local-repo-'));
+    git(dir, 'init', '--quiet');
+    git(dir, 'commit', '--quiet', '--allow-empty', '-m', 'init');
+    return { dir, sha: git(dir, 'rev-parse', 'HEAD') };
+  }
+
+  /** The approval hint the message ends with. */
+  const HINT =
+    '. To build it, retry `build()` with `approvedForkCommit` set to `err.commit` (this commit only) ' +
+    'or `trustFork: true` (any commit)';
+
+  it('rejects a relative repoPath with InvalidArg', async () => {
+    const apvm = await Apvm.create({ cacheEnabled: false });
+    for (const repoPath of ['repo', './repo', '../repo', '']) {
+      const err = await rejection(
+        apvm.build({ project: 'wp-rocket', gitRef: 'HEAD', outputDir: join(tmpdir(), 'apvm-unused'), repoPath }),
+      );
+      expect(err.code, repoPath).toBe('InvalidArg');
+      expect(err.message, repoPath).toBe(
+        '`repoPath` must be an absolute path to a directory inside a local git repository',
+      );
+    }
+  });
+
+  it('rejects includeUncommitted without repoPath with InvalidArg', async () => {
+    const apvm = await Apvm.create({ cacheEnabled: false });
+    for (const repoPath of [undefined, null]) {
+      const err = await rejection(
+        apvm.build({
+          project: 'wp-rocket',
+          gitRef: 'HEAD',
+          outputDir: join(tmpdir(), 'apvm-unused'),
+          repoPath,
+          includeUncommitted: true,
+        }),
+      );
+      expect(err.code).toBe('InvalidArg');
+      expect(err.message).toBe(
+        '`includeUncommitted: true` requires `repoPath`: uncommitted changes come from a local repository',
+      );
+    }
+  });
+
+  it('rejects a directory outside any git repository with InvalidArg', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'apvm-not-a-repo-'));
+    try {
+      const apvm = await Apvm.create({ cacheEnabled: false });
+      const err = await rejection(
+        apvm.build({ project: 'wp-rocket', gitRef: 'HEAD', outputDir: join(dir, 'out'), repoPath: dir }),
+      );
+      expect(err.code).toBe('InvalidArg');
+      expect(err.message).toMatch(/^Local repository '.+' is not in a git repository/);
+      expect(err.repoPath).toBeUndefined();
+    } finally {
+      await removeBestEffort(dir, 'apvm local repo test');
+    }
+  });
+
+  it.each([false, true])(
+    'rejects a repository without origin with LocalRepoNotTrusted before any build (includeUncommitted: %s)',
+    async (includeUncommitted) => {
+      const { dir, sha } = await repoWithoutOrigin();
+      try {
+        const apvm = await Apvm.create({ cacheEnabled: false });
+        const outputDir = join(dir, 'out');
+        const events: JsBuildEvent[] = [];
+        const err = await rejection(
+          apvm.build(
+            { project: 'wp-rocket', gitRef: 'HEAD', outputDir, repoPath: dir, includeUncommitted },
+            (_error, event) => events.push(event),
+          ),
+        );
+        expect(err).toBeInstanceOf(Error);
+        expect(err.code).toBe('LocalRepoNotTrusted');
+        // git reports the root (long names, `/` on Windows): compare canonically.
+        expect(realpathSync.native(err.repoPath as string)).toBe(realpathSync.native(dir));
+        expect(err.origin).toBeNull();
+        expect(err.reason).toBe('noOrigin');
+        expect(err.commit).toBe(sha);
+        expect(err.message).toMatch(/^Local repository '.+' has no 'origin' remote, and was not approved/);
+        expect(err.message.endsWith(`Commit: ${sha}${HINT}`)).toBe(true);
+        // Only the resolved reference was reported: nothing cloned, built or delivered.
+        await new Promise((done) => setTimeout(done, 50));
+        expect(events.map((event) => event.type)).toStrictEqual(['reference_resolved']);
+        expect(existsSync(outputDir)).toBe(false);
+      } finally {
+        await removeBestEffort(dir, 'apvm local repo test');
+      }
+    },
+  );
+
+  it('an approval of another commit is still refused', async () => {
+    const { dir, sha } = await repoWithoutOrigin();
+    try {
+      const apvm = await Apvm.create({ cacheEnabled: false });
+      const err = await rejection(
+        apvm.build({
+          project: 'wp-rocket',
+          gitRef: 'HEAD',
+          outputDir: join(dir, 'out'),
+          repoPath: dir,
+          approvedForkCommit: 'a'.repeat(40),
+        }),
+      );
+      expect(err.code).toBe('LocalRepoNotTrusted');
+      expect(err.commit).toBe(sha);
+    } finally {
+      await removeBestEffort(dir, 'apvm local repo test');
+    }
+  });
+
+  it.each([
+    ['approvedForkCommit: err.commit', (sha: string) => ({ approvedForkCommit: sha })],
+    ['trustFork: true', () => ({ trustFork: true })],
+  ])('an approval (%s) passes the trust check', async (_label, approval) => {
+    // Approved, it is cloned and checked out, then refused as not a WP Rocket
+    // checkout (no build script runs).
+    const { dir, sha } = await repoWithoutOrigin();
+    try {
+      const apvm = await Apvm.create({ cacheEnabled: false });
+      const err = await rejection(
+        apvm.build({ project: 'wp-rocket', gitRef: 'HEAD', outputDir: join(dir, 'out'), repoPath: dir, ...approval(sha) }),
+      );
+      expect(err.code).toBe('InvalidArg');
+      expect(err.message).toMatch(/^Local repository '.+' is not a wp-rocket repository: .+ missing at the built commit/);
+    } finally {
+      await removeBestEffort(dir, 'apvm local repo test');
+    }
   });
 });
