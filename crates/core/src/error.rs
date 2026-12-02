@@ -14,6 +14,13 @@ pub enum Error {
     #[error("Git error: {0}")]
     Git(String),
 
+    /// A git reference the repository does not have: a tag, branch or
+    /// commit that resolution found missing, or a name that is none of
+    /// them. Shown as [`Error::Git`] is (`Git error: …`); typed so callers
+    /// can tell a mistyped reference (the user's to fix) from a git failure.
+    #[error("Git error: {0}")]
+    RefNotFound(String),
+
     /// Repository not found error.
     #[error("Repository not found: {0}")]
     RepositoryNotFound(PathBuf),
@@ -126,6 +133,27 @@ pub enum Error {
     /// failures as non-fatal and never lets this variant escape.
     #[error("Storage error: {0}")]
     Storage(#[from] apvm_storage::Error),
+
+    /// Site management (apvm-sites) error.
+    ///
+    /// From [`ProjectRegistry::plugin_hints`] (the builders' slug, marker
+    /// and family declarations break a hint rule) and from
+    /// [`crate::deploy`] (a refused plan or bind, an invalid package, a
+    /// site error); [`apvm_sites::Error::code`] is its stable code and
+    /// [`apvm_sites::Error::problems`] lists every located problem.
+    ///
+    /// [`ProjectRegistry::plugin_hints`]: crate::projects::ProjectRegistry::plugin_hints
+    #[error("Sites error: {0}")]
+    Sites(#[from] apvm_sites::Error),
+
+    /// A build cannot be installed as asked ([`crate::deploy`]): the
+    /// variant rules, a build that does not match its declaration, or a
+    /// confirmation that binding added. [`DeployError::code`] is its
+    /// stable code.
+    ///
+    /// [`DeployError::code`]: crate::deploy::DeployError::code
+    #[error("{0}")]
+    Deploy(#[from] crate::deploy::DeployError),
 
     /// IO error.
     #[error("IO error: {0}")]

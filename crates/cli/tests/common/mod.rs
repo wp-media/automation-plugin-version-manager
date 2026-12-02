@@ -20,7 +20,8 @@
 // Each integration-test binary uses a different subset of these helpers.
 #![allow(dead_code)]
 
-use std::io::Write;
+use std::ffi::OsStr;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 
@@ -100,6 +101,12 @@ impl Sandbox {
         self.home().join(".apvm").join("config.json")
     }
 
+    /// `~/.apvm/inventory.json` inside the fake home: the default site
+    /// inventory.
+    pub fn inventory_file(&self) -> PathBuf {
+        self.home().join(".apvm").join("inventory.json")
+    }
+
     /// `~/.claude/skills/apvm-cli` inside the fake home.
     pub fn global_skill_dir(&self) -> PathBuf {
         self.home().join(".claude").join("skills").join("apvm-cli")
@@ -139,7 +146,30 @@ impl Sandbox {
         self.run_binary(Path::new(APVM), args, "")
     }
 
+    /// Run the test's `apvm` binary with `args`, empty stdin, and the extra
+    /// environment variables `env` (e.g. `APVM_INVENTORY`).
+    pub fn run_with_env(&self, args: &[&str], env: &[(&str, &OsStr)]) -> Output {
+        spawn_retrying_busy(|| {
+            self.command_for(Path::new(APVM))
+                .args(args)
+                .envs(env.iter().copied())
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+        })
+        .expect("apvm must be spawnable")
+        .wait_with_output()
+        .expect("apvm must finish")
+    }
+
     /// Run `binary` with `args`, feeding `stdin` and then closing it.
+    ///
+    /// The child may exit without reading `stdin` (see [`write_input`]);
+    /// judge that from its output. `stdin` is written before the output is
+    /// read, so keep it under the pipe buffer (64 KiB on Linux, as little as
+    /// 16 KiB on macOS) whenever the child reads it and also writes a lot, or
+    /// both sides block.
     pub fn run_binary(&self, binary: &Path, args: &[&str], stdin: &str) -> Output {
         let mut child = spawn_retrying_busy(|| {
             self.command_for(binary)
@@ -151,12 +181,10 @@ impl Sandbox {
         })
         .expect("apvm must be spawnable");
         // Dropping the handle closes stdin, so a prompt sees EOF after `stdin`.
-        child
-            .stdin
-            .take()
-            .expect("piped stdin")
-            .write_all(stdin.as_bytes())
-            .expect("write stdin");
+        write_input(
+            &mut child.stdin.take().expect("piped stdin"),
+            stdin.as_bytes(),
+        );
         child.wait_with_output().expect("apvm must finish")
     }
 
@@ -169,6 +197,27 @@ impl Sandbox {
         let copy = bin_dir.join("apvm");
         std::fs::copy(APVM, &copy).expect("copy apvm binary");
         copy
+    }
+}
+
+/// Write `input` to a child's stdin, treating a closed pipe as "not read".
+///
+/// A child may legitimately exit without reading its input (e.g. `apvm`
+/// refusing a confirmation without a terminal), so the write races with its
+/// exit and fails with `EPIPE` when the exit wins. Rust ignores `SIGPIPE` in
+/// every binary it builds, test harnesses included, so that arrives as
+/// [`ErrorKind::BrokenPipe`] instead of killing the test; it is ignored, and
+/// the test judges the child by its output and exit status. Any other write
+/// error panics.
+///
+/// # Arguments
+///
+/// * `stdin` - The child's piped stdin
+/// * `input` - The bytes to write
+pub fn write_input(stdin: &mut impl Write, input: &[u8]) {
+    match stdin.write_all(input) {
+        Err(error) if error.kind() != ErrorKind::BrokenPipe => panic!("write stdin: {error}"),
+        _ => {}
     }
 }
 

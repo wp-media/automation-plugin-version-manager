@@ -1,6 +1,8 @@
 //! GitHub API integration.
 
 pub mod client;
+#[cfg(test)]
+pub(crate) mod fake;
 mod models;
 
 pub use client::GitHubClient;

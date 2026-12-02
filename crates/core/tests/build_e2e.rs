@@ -23,7 +23,6 @@
 #![cfg(unix)]
 
 use std::path::Path;
-use std::process::Command;
 use std::sync::Mutex;
 
 use apvm_core::build::plugins::{BuildArtifact, Builder, VersionRequirement};
@@ -150,7 +149,7 @@ impl Recorder {
 /// Run git in `dir` with a fixed identity and `date`, so tag creation dates —
 /// which order the tag keywords — are deterministic.
 fn git(dir: &Path, args: &[&str], date: &str) -> String {
-    let out = Command::new("git")
+    let out = apvm_core::git::command()
         .args([
             "-c",
             "user.email=test@apvm.dev",
@@ -519,9 +518,15 @@ async fn a_missing_branch_fails_before_cloning() {
         )
         .await;
 
-    let Err(Error::Git(message)) = result else {
-        panic!("expected a git error, got {result:?}");
+    // A missing ref is typed (`RefNotFound`), its message still a git error.
+    let Err(error) = result else {
+        panic!("expected a missing-ref error, got {result:?}");
     };
+    let Error::RefNotFound(message) = &error else {
+        panic!("expected a missing-ref error, got {error:?}");
+    };
+    // The real error's text, as `apvm build` prints it.
+    assert_eq!(error.to_string(), format!("Git error: {message}"));
     assert!(message.contains("no-such-branch"), "{message}");
     assert!(recorder.started(BuildPhase::Preflight));
     assert!(

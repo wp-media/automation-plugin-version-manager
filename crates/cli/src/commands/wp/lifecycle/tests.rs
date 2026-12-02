@@ -1,0 +1,1013 @@
+//! The lifecycle flow end to end over a fake [`Engine`] and a recording
+//! console: the confirmation matrix as the user meets it (dry run, `-y`,
+//! terminal or not, declined), what is printed where (text, `--json`, the
+//! OPcache note), the exit decisions, and the `--json` documents' shape.
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use apvm_sites::inventory::io;
+use apvm_sites::ops::model::{OperationKind, SiteInput};
+use apvm_sites::ops::report::{
+    ItemReport, ItemWarning, Outcome, SiteReport, StepDone, StepFailure,
+};
+use apvm_sites::wp::probe::{ResolvedWpUser, WpUserSource};
+use apvm_sites::{Code, NullReporter, PluginHints, Server, Site};
+use serde_json::Value;
+use tempfile::TempDir;
+
+use super::text::OPCACHE_NOTE;
+use super::*;
+use crate::commands::inventory::Recorder;
+use crate::commands::remote::tests::block_on;
+use crate::commands::wp::args::default_jobs;
+use crate::commands::wp::lifecycle::fixtures::*;
+
+/// What the fake engine was asked, in order.
+type Calls = Rc<RefCell<Vec<&'static str>>>;
+
+/// An [`Engine`] that returns a canned plan and report.
+struct FakeEngine {
+    /// The plan `plan` returns.
+    plan: BatchPlan<Unbound>,
+    /// The report `apply` returns.
+    report: Report,
+    /// What was asked.
+    calls: Calls,
+}
+
+impl Engine for FakeEngine {
+    async fn plan(
+        &self,
+        _request: OperationRequest,
+        _options: PlanOptions,
+        _targets: &Targets,
+        _reporter: &dyn SiteReporter,
+    ) -> apvm_sites::Result<BatchPlan<Unbound>> {
+        self.calls.borrow_mut().push("plan");
+        Ok(self.plan.clone())
+    }
+
+    async fn bind(&self, plan: BatchPlan<Unbound>) -> Result<BatchPlan<Bound>, Failure> {
+        self.calls.borrow_mut().push("bind");
+        Ok(plan.bind(Vec::new())?)
+    }
+
+    async fn apply(&self, _plan: BatchPlan<Bound>, _reporter: &dyn SiteReporter) -> Report {
+        self.calls.borrow_mut().push("apply");
+        self.report.clone()
+    }
+}
+
+/// An inventory file with sites `shop` and `blog`, and a log directory.
+struct Fixture {
+    /// Keeps the directory alive.
+    _dir: TempDir,
+    /// The inventory file.
+    inventory: PathBuf,
+    /// The run-log directory (made by the first run log).
+    logs: PathBuf,
+    /// The hints.
+    hints: PluginHints,
+}
+
+impl Fixture {
+    /// The fixture.
+    fn new() -> Self {
+        let dir = TempDir::new().expect("temp dir");
+        let inventory = dir.path().join("inventory.json");
+        let mut sites = Inventory::new();
+        sites
+            .add_server(Server::new("srv", "203.0.113.1"))
+            .expect("server");
+        for id in ["shop", "blog"] {
+            sites
+                .add_site(Site::new(id, "srv", format!("/var/www/{id}")))
+                .expect("site");
+        }
+        io::save(&inventory, &sites).expect("save");
+        let logs = dir.path().join("logs");
+        Self {
+            _dir: dir,
+            inventory,
+            logs,
+            hints: hints(),
+        }
+    }
+
+    /// The command's context.
+    fn context(&self) -> Context<'_> {
+        Context {
+            inventory: &self.inventory,
+            log_dir: &self.logs,
+            hints: &self.hints,
+        }
+    }
+}
+
+/// `--dry-run`, `-y`, `--json` as given.
+fn run_args(dry_run: bool, yes: bool, json: bool) -> RunArgs {
+    RunArgs {
+        dry_run,
+        yes,
+        json,
+        jobs: default_jobs(),
+        lock_wait: apvm_sites::ops::lock::DEFAULT_LOCK_WAIT,
+    }
+}
+
+/// The library's locations, as flags.
+const FLAGS: &FlagMap = &[("project", "--project")];
+
+/// What a run printed and returned.
+struct Ran {
+    /// Its result.
+    result: Result<(), Failure>,
+    /// The recorded console.
+    console: Recorder,
+    /// What the engine was asked.
+    calls: Vec<&'static str>,
+}
+
+/// Run `request` (planned on `sites`, reported as `report`) on `shop`
+/// with `run`, the terminal answering `answer` (`None`: no terminal).
+fn run_with(
+    request: OperationRequest,
+    sites: &[SiteInput],
+    report: Report,
+    run: RunArgs,
+    answer: Option<bool>,
+) -> Ran {
+    let fixture = Fixture::new();
+    let calls = Calls::default();
+    let engine = FakeEngine {
+        plan: plan_of(request.clone(), sites),
+        report,
+        calls: Rc::clone(&calls),
+    };
+    let job = Job {
+        request,
+        options: PlanOptions::default(),
+        targets: Targets::new().with_sites(["shop"]),
+        run,
+        flags: FLAGS,
+    };
+    let mut console = Recorder::new();
+    let context = fixture.context();
+    let result = console.run(answer, |console| {
+        block_on(super::run(job, &context, console, &NullReporter, |_| {
+            engine
+        }))
+    });
+    let calls = calls.borrow().clone();
+    Ran {
+        result,
+        console,
+        calls,
+    }
+}
+
+/// `shop`: pro inactive next to an active free.
+fn shop() -> Vec<SiteInput> {
+    vec![site_with_pro("shop", &backwpup("inactive"), "pro-de")]
+}
+
+/// `shop`, its item `slug` ending as `outcome`, files changed or not.
+fn report_of(kind: OperationKind, slug_text: &str, outcome: Outcome, files: bool) -> Report {
+    let mut item = ItemReport::new(slug(slug_text), outcome);
+    if outcome == Outcome::Done {
+        item.steps_done = vec![StepDone::new(0, "wp plugin deactivate backwpup")];
+    } else {
+        item.code = Some(Code::WpCommandFailed);
+    }
+    let mut site = SiteReport::new("shop");
+    site.items = vec![item];
+    site.files_changed = files;
+    Report::new(kind, vec![site])
+}
+
+/// A switch: `activate backwpup-pro` (asks first).
+fn switch() -> (OperationRequest, Report) {
+    let report = report_of(
+        OperationKind::Activate,
+        "backwpup-pro",
+        Outcome::Done,
+        false,
+    );
+    (activate(&["backwpup-pro"]), report)
+}
+
+#[test]
+fn a_dry_run_prints_the_plan_and_never_asks_or_applies() {
+    let (request, report) = switch();
+    for yes in [false, true] {
+        let ran = run_with(
+            request.clone(),
+            &shop(),
+            report.clone(),
+            run_args(true, yes, false),
+            None,
+        );
+        assert!(ran.result.is_ok(), "{:?}", ran.result);
+        assert_eq!(ran.calls, ["plan"]);
+        assert!(ran.console.asked.is_empty());
+        assert!(
+            ran.console.out.starts_with("Sites\n"),
+            "{}",
+            ran.console.out
+        );
+        assert!(
+            ran.console
+                .out
+                .contains("switch off backwpup → activate → boot check")
+        );
+        assert!(!ran.console.out.contains("Results"));
+    }
+}
+
+#[test]
+fn a_text_dry_run_ends_saying_nothing_changed_and_what_applying_asks() {
+    let (request, report) = switch();
+    let ran = run_with(request, &shop(), report, run_args(true, false, false), None);
+    assert!(
+        ran.console.out.ends_with(
+            "Dry run: nothing changed (applying asks: switches an active sibling off).\n"
+        ),
+        "{}",
+        ran.console.out
+    );
+    // Nothing would ask: no parenthesis.
+    let rows = [("akismet/akismet.php", "active", "5.3")];
+    let report = report_of(OperationKind::Deactivate, "akismet", Outcome::Done, false);
+    let ran = run_with(
+        deactivate(&["akismet"]),
+        &[site("shop", &rows)],
+        report,
+        run_args(true, false, false),
+        None,
+    );
+    assert!(ran.console.out.ends_with("\nDry run: nothing changed.\n"));
+    // With --json, stdout is the document alone.
+    let (request, report) = switch();
+    let ran = run_with(request, &shop(), report, run_args(true, false, true), None);
+    assert!(!ran.console.out.contains("Dry run:"));
+    assert!(!ran.console.err.contains("Dry run:"));
+}
+
+#[test]
+fn a_dry_run_with_a_blocked_item_exits_1_after_the_plan() {
+    let report = report_of(OperationKind::Activate, "missing", Outcome::Blocked, false);
+    let ran = run_with(
+        activate(&["missing"]),
+        &shop(),
+        report,
+        run_args(true, false, false),
+        None,
+    );
+    let failure = ran.result.expect_err("blocked");
+    assert!(matches!(failure, Failure::NotDone { .. }), "{failure:?}");
+    assert_eq!((failure.exit_code(), failure.code()), (1, "not_installed"));
+    assert_eq!(failure.to_string(), "dry run: 1 of 1 item blocked");
+    assert!(
+        ran.console
+            .out
+            .contains("blocked: not installed (not_installed)")
+    );
+    assert!(ran.console.out.ends_with("Dry run: nothing changed.\n"));
+    // The report is the output: with --json no error document follows it.
+    let mut json = Recorder::new();
+    json.run(None, |console| {
+        crate::commands::inventory::print_json_failure(&Err(failure), true, console)
+    });
+    assert_eq!(json.out, "");
+}
+
+#[test]
+fn a_confirmation_without_a_terminal_is_refused_before_anything_changes() {
+    let (request, report) = switch();
+    let ran = run_with(
+        request,
+        &shop(),
+        report,
+        run_args(false, false, false),
+        None,
+    );
+    let failure = ran.result.expect_err("refused");
+    assert!(
+        matches!(failure, Failure::ConfirmationRequired(_)),
+        "{failure:?}"
+    );
+    assert_eq!(
+        (failure.exit_code(), failure.code()),
+        (1, "confirmation_required")
+    );
+    assert!(
+        failure.to_string().contains("pass -y to apply it"),
+        "{failure}"
+    );
+    assert_eq!(ran.calls, ["plan"], "never bound or applied");
+    assert_eq!(
+        ran.console.asked,
+        ["Apply 1 change on 1 site (switches an active sibling off)? [y/N]"]
+    );
+    // The plan was shown first, so the refusal can be understood.
+    assert!(ran.console.out.contains("switch off backwpup"));
+}
+
+#[test]
+fn a_declined_confirmation_changes_nothing_and_exits_0() {
+    let (request, report) = switch();
+    let ran = run_with(
+        request,
+        &shop(),
+        report,
+        run_args(false, false, false),
+        Some(false),
+    );
+    assert!(ran.result.is_ok(), "{:?}", ran.result);
+    assert_eq!(ran.calls, ["plan"]);
+    assert_eq!(ran.console.asked.len(), 1);
+    assert!(ran.console.out.ends_with("Aborted. Nothing changed.\n"));
+    assert!(!ran.console.out.contains("Results"));
+}
+
+#[test]
+fn a_confirmed_or_yes_run_applies_and_reports() {
+    let (request, report) = switch();
+    for (yes, answer, questions) in [(false, Some(true), 1), (true, None, 0)] {
+        let ran = run_with(
+            request.clone(),
+            &shop(),
+            report.clone(),
+            run_args(false, yes, false),
+            answer,
+        );
+        assert!(ran.result.is_ok(), "{:?}", ran.result);
+        assert_eq!(ran.calls, ["plan", "bind", "apply"]);
+        assert_eq!(ran.console.asked.len(), questions);
+        let out = &ran.console.out;
+        assert!(
+            out.contains("\nResults\n  ✓ shop  backwpup-pro  done  backwpup switched off\n"),
+            "{out}"
+        );
+        assert!(out.contains("1 done. Log: "), "{out}");
+        assert!(!out.contains("OPcache"), "no file changed");
+    }
+}
+
+#[test]
+fn a_plan_that_needs_no_confirmation_is_applied_without_asking() {
+    let rows = [("akismet/akismet.php", "active", "5.3")];
+    let report = report_of(OperationKind::Deactivate, "akismet", Outcome::Done, false);
+    let ran = run_with(
+        deactivate(&["akismet"]),
+        &[site("shop", &rows)],
+        report,
+        run_args(false, false, false),
+        None,
+    );
+    assert!(ran.result.is_ok(), "{:?}", ran.result);
+    assert!(ran.console.asked.is_empty());
+    assert_eq!(ran.calls, ["plan", "bind", "apply"]);
+}
+
+#[test]
+fn the_opcache_note_follows_a_run_that_changed_files_once() {
+    let rows = [("akismet/akismet.php", "inactive", "5.3")];
+    let report = report_of(OperationKind::Delete, "akismet", Outcome::Done, true);
+    let ran = run_with(
+        delete(&["akismet"]),
+        &[site("shop", &rows)],
+        report.clone(),
+        run_args(false, true, false),
+        None,
+    );
+    assert!(ran.result.is_ok(), "{:?}", ran.result);
+    assert_eq!(ran.console.out.matches(OPCACHE_NOTE).count(), 1);
+    assert!(ran.console.out.ends_with(OPCACHE_NOTE), "last");
+    // --json: the note is never printed; `files_changed` says it.
+    let json = ran_json(delete(&["akismet"]), &[site("shop", &rows)], report);
+    assert!(!json.console.out.contains("OPcache"));
+    assert!(!json.console.err.contains("OPcache"));
+    let document: Value = serde_json::from_str(&json.console.out).expect("one JSON document");
+    assert_eq!(document["files_changed"], true);
+}
+
+/// Run `request` with `-y --json`.
+fn ran_json(request: OperationRequest, sites: &[SiteInput], report: Report) -> Ran {
+    run_with(request, sites, report, run_args(false, true, true), None)
+}
+
+#[test]
+fn a_run_with_an_item_not_done_exits_1_after_its_report() {
+    let rows = [("akismet/akismet.php", "inactive", "5.3")];
+    let report = report_of(OperationKind::Delete, "akismet", Outcome::Failed, true);
+    let ran = run_with(
+        delete(&["akismet"]),
+        &[site("shop", &rows)],
+        report,
+        run_args(false, true, false),
+        None,
+    );
+    let failure = ran.result.expect_err("not done");
+    assert_eq!(
+        (failure.exit_code(), failure.code()),
+        (1, "wp_command_failed")
+    );
+    assert_eq!(failure.to_string(), "1 of 1 item not done");
+    assert!(
+        ran.console
+            .out
+            .contains("✗ shop  akismet  failed  wp_command_failed")
+    );
+    // A failed delete may have changed files: the note still follows.
+    assert!(ran.console.out.ends_with(OPCACHE_NOTE));
+}
+
+#[test]
+fn json_keeps_stdout_to_one_document_and_asks_on_stderr() {
+    let (request, report) = switch();
+    let ran = run_with(
+        request,
+        &shop(),
+        report,
+        run_args(false, false, true),
+        Some(true),
+    );
+    assert!(ran.result.is_ok(), "{:?}", ran.result);
+    // The plan the person confirms is on stderr, with the question.
+    assert!(ran.console.err.contains("switch off backwpup → activate"));
+    assert_eq!(ran.console.asked.len(), 1);
+    let document: Value = serde_json::from_str(&ran.console.out).expect("one JSON document");
+    assert_eq!(document["schema"], 1);
+    assert_eq!(document["operation"], "activate");
+    assert_eq!(document["dry_run"], false);
+    assert_eq!(document["ok"], true);
+    assert_eq!(document["files_changed"], false);
+    let site = &document["sites"][0];
+    assert_eq!(site["site"], "shop");
+    assert_eq!(site["ok"], true);
+    assert_eq!(site["error"], Value::Null);
+    let item = &site["items"][0];
+    assert_eq!(item["plugin"], "backwpup-pro");
+    assert_eq!(item["outcome"], "done");
+    assert_eq!(item["code"], Value::Null);
+    assert_eq!(
+        item["steps_done"],
+        serde_json::json!([{
+            "step": 0,
+            "action": "switch_off",
+            "plugin": "backwpup",
+            "command": "wp plugin deactivate backwpup"
+        }])
+    );
+    assert_eq!(item["failure"], Value::Null);
+    assert_eq!(item["switched_off"], Value::Array(Vec::new()));
+    // The plan's note on the switch, as the dry run showed it.
+    assert_eq!(item["notes"][0]["kind"], "switch");
+    assert_eq!(item["warnings"], Value::Array(Vec::new()));
+    assert_eq!(site["warnings"], Value::Array(Vec::new()));
+    assert_eq!(site["wp_user"], Value::Null, "the fake report names none");
+}
+
+#[test]
+fn a_declined_json_run_prints_the_aborted_document() {
+    let (request, report) = switch();
+    let declined = run_with(
+        request,
+        &shop(),
+        report,
+        run_args(false, false, true),
+        Some(false),
+    );
+    assert!(declined.result.is_ok(), "exit 0");
+    assert_eq!(declined.calls, ["plan"]);
+    let document: Value = serde_json::from_str(&declined.console.out).expect("one JSON document");
+    assert_eq!(
+        document,
+        serde_json::json!({
+            "schema": 1,
+            "operation": "activate",
+            "dry_run": false,
+            "aborted": true,
+            "ok": true
+        })
+    );
+    // The person still reads the notice, on stderr.
+    assert!(
+        declined
+            .console
+            .err
+            .ends_with("Aborted. Nothing changed.\n")
+    );
+}
+
+#[test]
+fn a_json_dry_run_prints_the_plan_document() {
+    let (request, report) = switch();
+    let ran = run_with(request, &shop(), report, run_args(true, false, true), None);
+    assert!(ran.result.is_ok(), "{:?}", ran.result);
+    assert_eq!(ran.calls, ["plan"]);
+    let document: Value = serde_json::from_str(&ran.console.out).expect("one JSON document");
+    assert_eq!(document["schema"], 1);
+    assert_eq!(document["operation"], "activate");
+    assert_eq!(document["dry_run"], true);
+    assert_eq!(document["ok"], true);
+    assert_eq!(document["confirmation"], serde_json::json!(["switch"]));
+    assert_eq!(document["failed"], Value::Array(Vec::new()));
+    assert!(
+        document["log"]
+            .as_str()
+            .is_some_and(|log| log.ends_with("-activate.log"))
+    );
+    let site = &document["sites"][0];
+    assert_eq!(site["site"], "shop");
+    // A plan the manager did not make has no user (the manager's plan
+    // names it, see `the_wordpress_user_reads_as_in_site_test`).
+    assert_eq!(site["wp_user"], Value::Null);
+    let item = &site["items"][0];
+    assert_eq!(item["plugin"], "backwpup-pro");
+    assert_eq!(
+        item["now"],
+        serde_json::json!({"status": "inactive", "version": "5.7.7", "variant": "pro-de", "variant_known": true})
+    );
+    assert_eq!(item["disposition"], "act");
+    let steps: Vec<&str> = item["steps"]
+        .as_array()
+        .expect("steps")
+        .iter()
+        .filter_map(|step| step["action"].as_str())
+        .collect();
+    assert_eq!(steps, ["switch_off", "activate", "boot_check"]);
+    assert_eq!(item["steps"][0]["plugin"], "backwpup");
+    assert_eq!(item["steps"][0]["network"], false);
+    assert_eq!(item["steps"][0]["text"], "switch off backwpup");
+    assert_eq!(item["notes"][0]["kind"], "switch");
+}
+
+#[test]
+fn the_json_plan_names_users_blocks_failures_and_warnings() {
+    let [free, pro] = backwpup("inactive");
+    let plan = plan_of(
+        activate(&["missing", "backwpup-pro"]),
+        &[site_with_pro("shop", &[free, pro], "pro-en")],
+    );
+    let users = Users::from([("shop".to_string(), SiteUser::Missing)]);
+    let failed = [apvm_sites::ops::report::SiteFailure::new(
+        "blog",
+        apvm_sites::ops::report::SiteError::new(Code::SshTimeout, "late"),
+    )];
+    let parts = PlanParts {
+        failed: &failed,
+        ..PlanParts::of(&plan)
+    };
+    let text = json::plan_json(
+        OperationKind::Activate,
+        parts,
+        &users,
+        None,
+        (&[], &[]),
+        None,
+    )
+    .expect("a document");
+    let document: Value = serde_json::from_str(&text).expect("JSON");
+    assert_eq!(document["ok"], false);
+    assert_eq!(document["confirmation"], Value::Null);
+    assert_eq!(document["log"], Value::Null);
+    assert_eq!(
+        document["failed"],
+        serde_json::json!([{"site": "blog", "code": "ssh_timeout", "message": "late"}])
+    );
+    let item = &document["sites"][0]["items"][0];
+    assert_eq!(item["disposition"], "blocked");
+    assert_eq!(item["code"], "not_installed");
+    assert_eq!(item["message"], "not installed");
+    assert_eq!(item["now"]["status"], "absent");
+    assert_eq!(item["steps"], Value::Array(Vec::new()));
+}
+
+/// The index of `site`'s first step whose action is `kind` on `plugin`.
+fn step_index(plan: &BatchPlan<Unbound>, site: &str, kind: &str, plugin: &str) -> usize {
+    let site = plan.sites().iter().find(|s| s.site == site).expect("site");
+    site.steps
+        .iter()
+        .position(|step| {
+            words::action_kind(&step.action) == kind && step.action.slug().as_str() == plugin
+        })
+        .expect("step")
+}
+
+#[test]
+fn the_json_result_carries_plan_notes_warnings_steps_and_the_acting_user() {
+    // `shop`: the pro switch (a note) and akismet, which requires an
+    // absent plugin (a site warning).
+    let [free, pro] = backwpup("inactive");
+    let mut shop = site_with_pro(
+        "shop",
+        &[free, pro, ("akismet/akismet.php", "inactive", "5.3")],
+        "pro-de",
+    );
+    shop.requires.insert(slug("akismet"), vec![slug("jetpack")]);
+    let plan = plan_of(activate(&["backwpup-pro", "akismet"]), &[shop]);
+    let activate_akismet = step_index(&plan, "shop", "activate", "akismet");
+    let mut pro = ItemReport::new(slug("backwpup-pro"), Outcome::Done);
+    pro.steps_done = vec![StepDone::new(0, "wp plugin deactivate backwpup")];
+    pro.warnings = vec![ItemWarning::BootNotices {
+        lines: vec!["Deprecated: x\u{7}".into()],
+    }];
+    let mut akismet = ItemReport::new(slug("akismet"), Outcome::Failed);
+    akismet.code = Some(Code::WpCommandFailed);
+    let mut failure = StepFailure::new(activate_akismet, "wp plugin activate akismet");
+    failure.exit_code = Some(1);
+    akismet.failure = Some(failure);
+    // A step the plan does not describe (not expected) still serializes.
+    akismet.steps_done = vec![StepDone::new(99, "wp something")];
+    let mut site = SiteReport::new("shop");
+    site.items = vec![pro, akismet];
+    site.warnings = vec![apvm_sites::ops::report::SiteWarning::Lock(
+        apvm_sites::ops::lock::LockWarning::Vanished {
+            path: "/tmp/apvm-lock-0123456789abcdef".into(),
+        },
+    )];
+    site.wp_user = Some(ResolvedWpUser::new(
+        std::num::NonZeroU64::MIN.saturating_add(6),
+        Some("ops".into()),
+        WpUserSource::Configured,
+    ));
+    let mut unreached = SiteReport::new("blog");
+    unreached.error = Some(apvm_sites::ops::report::SiteError::new(
+        Code::SshTimeout,
+        "late",
+    ));
+    let report = Report::new(OperationKind::Activate, vec![site, unreached]);
+    let text = json::result_json(&report, &PlanRecord::of(&plan), (&[], &[]), None).expect("JSON");
+    let document: Value = serde_json::from_str(&text).expect("JSON");
+    let shop = &document["sites"][0];
+    assert_eq!(
+        shop["wp_user"],
+        serde_json::json!({"id": 7, "login": "ops", "source": "configured"})
+    );
+    assert_eq!(
+        shop["warnings"],
+        serde_json::json!([{
+            "kind": "missing_dependency",
+            "message": "akismet requires jetpack, which is neither active nor activated by \
+                        this run: WordPress may refuse the activation"
+        }, {
+            "kind": "lock_vanished",
+            "message": "the site lock '/tmp/apvm-lock-0123456789abcdef' was gone before its \
+                        release"
+        }])
+    );
+    let pro = &shop["items"][0];
+    assert_eq!(pro["notes"][0]["kind"], "switch");
+    assert_eq!(
+        pro["warnings"],
+        serde_json::json!([{
+            "kind": "boot_notices",
+            "message": "PHP printed notices while booting: Deprecated: x\\u{7}"
+        }])
+    );
+    let akismet = &shop["items"][1];
+    assert_eq!(akismet["notes"], Value::Array(Vec::new()));
+    assert_eq!(
+        akismet["failure"],
+        serde_json::json!({
+            "step": activate_akismet,
+            "action": "activate",
+            "plugin": "akismet",
+            "command": "wp plugin activate akismet",
+            "exit_code": 1,
+            "stderr": null,
+            "observed": null
+        })
+    );
+    assert_eq!(
+        akismet["steps_done"],
+        serde_json::json!([{"step": 99, "action": null, "plugin": null, "command": "wp something"}])
+    );
+    // A site that was not planned: no user, no warnings, its error.
+    let blog = &document["sites"][1];
+    assert_eq!(blog["wp_user"], Value::Null);
+    assert_eq!(blog["warnings"], Value::Array(Vec::new()));
+    assert_eq!(
+        blog["error"],
+        serde_json::json!({"code": "ssh_timeout", "message": "late"})
+    );
+    assert_eq!(document["warnings"], Value::Array(Vec::new()));
+    assert_eq!(document["ok"], false);
+}
+
+#[test]
+fn unknown_targets_are_refused_before_the_engine_is_made() {
+    let fixture = Fixture::new();
+    let made = RefCell::new(false);
+    let job = Job {
+        request: deactivate(&["akismet"]),
+        options: PlanOptions::default(),
+        targets: Targets::new().with_sites(["nope"]),
+        run: run_args(false, true, false),
+        flags: FLAGS,
+    };
+    let mut console = Recorder::new();
+    let context = fixture.context();
+    let result = console.run(None, |console| {
+        block_on(super::run(job, &context, console, &NullReporter, |_| {
+            *made.borrow_mut() = true;
+            FakeEngine {
+                plan: plan_of(deactivate(&["akismet"]), &[]),
+                report: Report::new(OperationKind::Deactivate, Vec::new()),
+                calls: Calls::default(),
+            }
+        }))
+    });
+    let failure = result.expect_err("refused");
+    assert_eq!((failure.exit_code(), failure.code()), (1, "invalid_input"));
+    assert!(failure.to_string().contains("--site"), "{failure}");
+    assert!(!*made.borrow(), "no engine, no connection");
+    assert!(!fixture.logs.exists(), "no run log either");
+}
+
+#[test]
+fn a_request_no_site_can_satisfy_is_refused_before_the_engine_or_log() {
+    let fixture = Fixture::new();
+    let made = RefCell::new(false);
+    let job = Job {
+        request: OperationRequest::Deactivate {
+            plugins: apvm_sites::ops::model::PluginSelection::Project("nope".into()),
+            no_load: false,
+        },
+        options: PlanOptions::default(),
+        targets: Targets::new().with_sites(["shop"]),
+        run: run_args(false, true, false),
+        flags: FLAGS,
+    };
+    let mut console = Recorder::new();
+    let context = fixture.context();
+    let result = console.run(None, |console| {
+        block_on(super::run(job, &context, console, &NullReporter, |_| {
+            *made.borrow_mut() = true;
+            FakeEngine {
+                plan: plan_of(deactivate(&["akismet"]), &[]),
+                report: Report::new(OperationKind::Deactivate, Vec::new()),
+                calls: Calls::default(),
+            }
+        }))
+    });
+    let failure = result.expect_err("refused");
+    assert_eq!((failure.exit_code(), failure.code()), (1, "invalid_input"));
+    assert!(
+        failure
+            .to_string()
+            .contains("--project: unknown apvm project 'nope'"),
+        "{failure}"
+    );
+    assert!(!*made.borrow(), "no engine, no connection");
+    assert!(!fixture.logs.exists(), "no run log either");
+}
+
+#[test]
+fn the_real_engine_and_terminal_refuse_unknown_sites_without_connecting() {
+    let fixture = Fixture::new();
+    let context = fixture.context();
+    let control = fixture.logs.join("mux");
+    let inventory = io::load(&fixture.inventory).expect("load");
+    let engine = ManagerEngine::new(
+        inventory,
+        &context,
+        &control,
+        default_jobs(),
+        apvm_sites::ops::lock::DEFAULT_LOCK_WAIT,
+    );
+    // The manager resolves targets before it connects.
+    let unknown = Targets::new().with_sites(["nope"]);
+    let planned = block_on(engine.plan(
+        deactivate(&["akismet"]),
+        PlanOptions::default(),
+        &unknown,
+        &NullReporter,
+    ));
+    assert!(planned.is_err(), "unknown site");
+    // A plan without package sources binds as is.
+    let plan = plan_of(deactivate(&["akismet"]), &[]);
+    let bound = block_on(engine.bind(plan)).expect("bound");
+    assert!(bound.sites().is_empty());
+    // The terminal entry point refuses before any engine or log exists.
+    let job = Job {
+        request: deactivate(&["akismet"]),
+        options: PlanOptions::default(),
+        targets: unknown,
+        run: run_args(false, true, false),
+        flags: FLAGS,
+    };
+    let failure = block_on(execute(job, &context, &control)).expect_err("refused");
+    assert_eq!(failure.exit_code(), 1);
+    assert!(!fixture.logs.exists(), "nothing started");
+}
+
+/// An [`Engine`] whose binding changes the plan (as a built package's
+/// headers can, plan P8.6): `plan` returns `plan`, `bind` returns `bound`.
+struct RebindEngine {
+    /// The plan `plan` returns.
+    plan: BatchPlan<Unbound>,
+    /// The plan `bind` returns.
+    bound: BatchPlan<Bound>,
+    /// What was asked.
+    calls: Calls,
+}
+
+impl Engine for RebindEngine {
+    async fn plan(
+        &self,
+        _request: OperationRequest,
+        _options: PlanOptions,
+        _targets: &Targets,
+        _reporter: &dyn SiteReporter,
+    ) -> apvm_sites::Result<BatchPlan<Unbound>> {
+        self.calls.borrow_mut().push("plan");
+        Ok(self.plan.clone())
+    }
+
+    async fn bind(&self, _plan: BatchPlan<Unbound>) -> Result<BatchPlan<Bound>, Failure> {
+        self.calls.borrow_mut().push("bind");
+        Ok(self.bound.clone())
+    }
+
+    async fn apply(&self, _plan: BatchPlan<Bound>, _reporter: &dyn SiteReporter) -> Report {
+        self.calls.borrow_mut().push("apply");
+        report_of(OperationKind::Uninstall, "akismet", Outcome::Done, true)
+    }
+}
+
+/// Run a plan that asks nothing (deactivate `akismet`) whose binding adds
+/// a reason (it binds to uninstalling it), with `run` and `answer`.
+fn run_rebound(run: RunArgs, answer: Option<bool>) -> Ran {
+    let rows = [("akismet/akismet.php", "active", "5.3")];
+    let sites = [site("shop", &rows)];
+    let fixture = Fixture::new();
+    let calls = Calls::default();
+    let engine = RebindEngine {
+        plan: plan_of(deactivate(&["akismet"]), &sites),
+        bound: plan_of(uninstall(&["akismet"]), &sites)
+            .bind(Vec::new())
+            .expect("bound"),
+        calls: Rc::clone(&calls),
+    };
+    let job = Job {
+        request: deactivate(&["akismet"]),
+        options: PlanOptions::default(),
+        targets: Targets::new().with_sites(["shop"]),
+        run,
+        flags: FLAGS,
+    };
+    let mut console = Recorder::new();
+    let context = fixture.context();
+    let result = console.run(answer, |console| {
+        block_on(super::run(job, &context, console, &NullReporter, |_| {
+            engine
+        }))
+    });
+    let calls = calls.borrow().clone();
+    Ran {
+        result,
+        console,
+        calls,
+    }
+}
+
+#[test]
+fn a_reason_binding_adds_is_asked_again_and_without_a_terminal_refused() {
+    const QUESTION: &str = "Apply 1 change on 1 site (removes plugin data and files)? [y/N]";
+    // Confirmed on the terminal: the changed plan is shown, then applied.
+    let ran = run_rebound(run_args(false, false, false), Some(true));
+    assert!(ran.result.is_ok(), "{:?}", ran.result);
+    assert_eq!(ran.calls, ["plan", "bind", "apply"]);
+    assert_eq!(ran.console.asked, [QUESTION]);
+    let out = &ran.console.out;
+    assert!(
+        out.contains(
+            "\nThe plan changed once its packages were ready (removes plugin data and files):\n"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains("deactivate → check/repair ownership → uninstall"),
+        "{out}"
+    );
+    // Declined: nothing applied.
+    let ran = run_rebound(run_args(false, false, false), Some(false));
+    assert!(ran.result.is_ok(), "{:?}", ran.result);
+    assert_eq!(ran.calls, ["plan", "bind"]);
+    assert!(ran.console.out.ends_with("Aborted. Nothing changed.\n"));
+    // No terminal: refused after the binding, before applying.
+    let ran = run_rebound(run_args(false, false, false), None);
+    let failure = ran.result.expect_err("refused");
+    assert_eq!(failure.code(), "confirmation_required");
+    assert_eq!(ran.calls, ["plan", "bind"]);
+    // -y: applied without asking.
+    let ran = run_rebound(run_args(false, true, false), None);
+    assert!(ran.result.is_ok(), "{:?}", ran.result);
+    assert!(ran.console.asked.is_empty());
+    assert_eq!(ran.calls, ["plan", "bind", "apply"]);
+    // --json: the changed plan goes to stderr with the question; stdout is
+    // the result document alone.
+    let ran = run_rebound(run_args(false, false, true), Some(true));
+    assert!(ran.result.is_ok(), "{:?}", ran.result);
+    assert!(
+        ran.console.err.contains("The plan changed once"),
+        "{}",
+        ran.console.err
+    );
+    let document: Value = serde_json::from_str(&ran.console.out).expect("one JSON document");
+    assert_eq!(document["operation"], "uninstall");
+}
+
+#[test]
+fn json_items_carry_their_ownership_report_only_when_they_have_one() {
+    use crate::commands::wp::ownership::render::{self, tests::report};
+    let owned = report(1);
+    let mut checked = ItemReport::new(slug("akismet"), Outcome::Failed);
+    checked.code = Some(Code::OwnershipUnfixable);
+    checked.ownership = Some(owned.clone());
+    let mut site = SiteReport::new("shop");
+    site.items = vec![checked, ItemReport::new(slug("hello"), Outcome::NoOp)];
+    let report = Report::new(OperationKind::Ownership, vec![site]);
+    let text = json::result_json(&report, &PlanRecord::default(), (&[], &[]), None).expect("JSON");
+    let document: Value = serde_json::from_str(&text).expect("JSON");
+    let items = &document["sites"][0]["items"];
+    assert_eq!(
+        items[0]["ownership"],
+        serde_json::to_value(render::json(&owned)).expect("JSON")
+    );
+    assert_eq!(items[0]["ownership"]["commands"][0], owned.commands[0]);
+    assert!(items[1].get("ownership").is_none(), "{document}");
+    assert_eq!(document["operation"], "ownership");
+}
+
+#[test]
+fn run_notes_open_the_run_log_and_join_the_json_warnings() {
+    let fixture = Fixture::new();
+    let (request, report) = switch();
+    for dry_run in [true, false] {
+        let engine = FakeEngine {
+            plan: plan_of(request.clone(), &shop()),
+            report: report.clone(),
+            calls: Calls::default(),
+        };
+        let job = Job {
+            request: request.clone(),
+            options: PlanOptions::default(),
+            targets: Targets::new().with_sites(["shop"]),
+            run: run_args(dry_run, true, true),
+            flags: FLAGS,
+        };
+        let notes = RunNotes {
+            warnings: vec![RunWarning {
+                kind: "package_symlinks",
+                file: Some("/z/a.zip".into()),
+                message: "entries stored as symbolic links".into(),
+            }],
+            log: vec!["package 1: --zip /z/a.zip slug a".into()],
+        };
+        let mut console = Recorder::new();
+        let context = fixture.context();
+        let result = console.run(None, |console| {
+            block_on(super::run_with(
+                job,
+                &notes,
+                &context,
+                console,
+                &NullReporter,
+                |_| engine,
+            ))
+        });
+        assert!(result.is_ok(), "{result:?}");
+        let document: Value = serde_json::from_str(&console.out).expect("one JSON document");
+        let warnings = document["warnings"].as_array().expect("warnings");
+        let last = warnings.last().expect("the run's warning");
+        assert_eq!(last["kind"], "package_symlinks", "{document}");
+        assert_eq!(last["file"], "/z/a.zip", "{document}");
+        assert_eq!(last["message"], "entries stored as symbolic links");
+        // Other warnings carry no `file` (additive field).
+        assert!(
+            warnings
+                .iter()
+                .rev()
+                .skip(1)
+                .all(|w| w.get("file").is_none())
+        );
+    }
+    let logs: Vec<String> = std::fs::read_dir(&fixture.logs)
+        .expect("logs")
+        .map(|entry| std::fs::read_to_string(entry.expect("entry").path()).expect("log"))
+        .collect();
+    assert_eq!(logs.len(), 2, "one log per run");
+    for log in logs {
+        let first = log.lines().next().expect("a first line");
+        assert!(
+            first.ends_with(" package 1: --zip /z/a.zip slug a"),
+            "{log}"
+        );
+    }
+}

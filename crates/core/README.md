@@ -44,7 +44,7 @@ apvm-core/src/
 ├── error.rs        Error types (thiserror-based)
 ├── config_io.rs    Configuration file load/save helpers
 ├── maintenance.rs  CacheMaintenance — the `apvm cache` actions, shared by every front end
-├── process.rs      Child processes: process-tree kill on cancellation, ProcessScope
+├── cache_status.rs CacheStatus — whether the cache is usable, and how a build opens it
 ├── build/          Build system
 │   ├── context.rs      BuildContext (shared build state)
 │   ├── runner.rs       BuildRunner (command execution)
@@ -54,23 +54,32 @@ apvm-core/src/
 │   └── plugins/        Per-plugin builder implementations
 │       ├── mod.rs          Builder trait, VersionRequirement
 │       ├── bwu.rs          BackWPup builder
-│       └── wpr.rs          WP Rocket builder
+│       ├── wpr.rs          WP Rocket builder
+│       └── imagify.rs      Imagify builder
+├── deploy.rs       Build → package → install on WordPress sites (declared_packages, build_package, install_build)
+├── deploy/
+│   └── private_dir.rs  A build's private `0700` directory (locked while held) and the sweep of abandoned ones
 ├── commands/       High-level command implementations
 │   ├── build.rs        BuildCommand + BuildRequest (full build orchestration)
 │   ├── cache.rs        Artifact-cache decisions (lookups, reuse, warming)
 │   └── mod.rs          Re-exports
 ├── git/            Git operations
+│   ├── command.rs      `git` isolated from the caller's repository (location variables such as GIT_DIR removed)
+│   ├── remote.rs       Remote queries without a clone (pre-clone ref resolution)
 │   ├── repository.rs   Low-level git commands
 │   ├── resolver.rs     RefResolver (ref → ResolvedRef), tag keywords, is_prerelease_tag
 │   ├── workspace.rs    BuildWorkspace (temp dir management)
 │   ├── token.rs        GitHub token resolution from multiple sources
+│   ├── testutil.rs     Local `file://` repositories for tests (test-only)
 │   └── mod.rs          Re-exports
 ├── github/         GitHub API integration
 │   ├── client.rs       GitHubClient (octocrab wrapper)
 │   ├── models.rs       PullRequest, Release, ReleaseAsset
+│   ├── fake.rs         A local fake GitHub API for error-path tests (test-only)
 │   └── mod.rs          Re-exports
 └── projects/       Project management
-    ├── registry.rs     ProjectRegistry, Project definitions
+    ├── registry.rs     ProjectRegistry, Project definitions, plugin_hints, project_for_slug
+    ├── hints.rs        Builder declarations → apvm-sites ProjectHints
     └── mod.rs          Re-exports
 ```
 
@@ -226,11 +235,11 @@ Built-in implementations:
 
 The `VersionRequirement` enum controls how each plugin handles versions:
 
-| Variant    | Behavior                                                         | Example        |
-|------------|------------------------------------------------------------------|----------------|
-| `Required` | Version **must** be provided via parameter                       | BackWPup       |
-| `Embedded` | Version is auto-detected from source code; parameter is ignored  | WP Rocket      |
-| `Optional` | Version can be provided to override, or auto-detected if omitted | (future use)   |
+| Variant    | Behavior                                                         | Example            |
+|------------|------------------------------------------------------------------|--------------------|
+| `Required` | Version **must** be provided via parameter                       | BackWPup           |
+| `Embedded` | Version is auto-detected from source code; parameter is ignored  | —                  |
+| `Optional` | Version can be provided to override, or auto-detected if omitted | WP Rocket, Imagify |
 
 Version detection helpers:
 
@@ -248,6 +257,10 @@ pub trait Builder: Send + Sync {
     fn has_variants(&self) -> bool;
     fn variants(&self) -> Vec<Variant>;
     fn default_variants(&self) -> Vec<String>;
+    // WordPress plugin identity (defaults declare nothing):
+    fn plugin_slug(&self, variant: Option<&str>) -> Option<&'static str>;
+    fn variant_marker(&self, variant: &str) -> Option<VariantMarker>;
+    fn family_traits(&self) -> Option<FamilyTraits>;
     // ... build hooks, dependency checks, etc.
 }
 ```
@@ -255,7 +268,57 @@ pub trait Builder: Send + Sync {
 Current implementations:
 
 - **`BackWPupBuilder`** (`bwu.rs`) — multi-variant (free, pro-de, pro-en), version required by its build (defaults to `9.99.99`), supports GitHub Releases
-- **`WpRocketBuilder`** (`wpr.rs`) — single output, version embedded (auto-detected from PHP header)
+- **`WpRocketBuilder`** (`wpr.rs`) — single output, version optional (detected from or rewritten into `wp-rocket.php`)
+- **`ImagifyBuilder`** (`imagify.rs`) — single output, version optional (detected from or rewritten into `imagify.php`)
+
+### Plugin hints (site deployment)
+
+Builders also declare what their zips install on a WordPress site: the plugin
+slug per variant (`free` → `backwpup`, `pro-de`/`pro-en` → `backwpup-pro`,
+`wp-rocket`, `imagify`), the marker file that tells same-slug variants apart
+(`inc/Pro/License/License.php` containing `https://backwpup.de/` or
+`https://backwpup.com/`), and the family traits of a multi-slug project
+(BackWPup: conflicts when both are active, shared data).
+
+`ProjectRegistry::plugin_hints()` (and `Apvm::plugin_hints()`) turns these
+into a validated `apvm_sites::PluginHints`, projects in name order; builders
+that keep the defaults are left out. `ProjectRegistry::project_for_slug(slug)`
+finds the project that installs a slug (`backwpup-pro` → `backwpup`), and
+`Project::plugin_slugs()` lists a project's slugs. The hint types are
+re-exported from the crate root.
+
+### Build → package → install (`deploy`)
+
+`Apvm::declared_packages(project, variants)` gives the `apvm_sites`
+build sources an install plans with (variant rules: a project with several
+variants needs explicit ones; two of one slug are `variant_conflict`; a
+single-variant project maps through its only variant);
+`ProjectRegistry::declared_packages` gives the same without an instance
+(no config, token or cache). A missing PR (GitHub 404), tag, branch or
+commit is `Error::RefNotFound` (shown as `Git error: …`); a bare name is
+only when every lookup confirmed it absent (a failed PR fetch or commit
+check is returned as `Error::Git`, as is a tag keyword with too few tags).
+`Apvm::build_package` builds once into a private temporary directory
+(locked while held; first sweeping this user's `0700` `apvm-deploy-*`
+dirs untouched for a day whose lock is free, which an interrupted run
+left; Unix, links never followed, off the async thread) and
+inspects each zip (slug must match the declaration); keep the returned
+`BuiltPackages` until the plan it is bound to (`BuiltPackages::bind`) is
+applied. `Apvm::install_build(&SiteManager, …)` runs plan → build → bind →
+apply without prompts and returns `InstallBuildOutcome { report, build }`;
+when no site would run a step it builds nothing (`build: None`, the plan's
+report). A confirmation reason binding adds (`ConfirmedReasons::added`: a
+network-wide restore, `network_restore`, or a sibling switch beyond the
+site, `network_switch`, both from a built package's `Network` header)
+stops it with `confirmation_required` unless
+`allow_bind_confirmations` (`BuiltPackages::bind_gated(plan, allowed)`
+is that gate, public for front ends that do not ask, such as napi's
+`installBuild`). Front ends that confirm run the steps
+themselves (the CLI's `wp install <PLUGIN> <GIT_REF>`), skipping the build
+when `deploy::runs_steps(&plan)` is false and reporting
+`deploy::unapplied(&plan, reporter)` instead. Errors: `Error::Deploy(DeployError)`, with `code()`. Tests run
+the real `SiteManager` over apvm-sites' fake site (its `test-support`
+feature, a dev-dependency only).
 
 ## Git Module
 
@@ -446,7 +509,7 @@ The `apvm-config` crate itself is pure types with no I/O — this module provide
 
 ## Child Processes
 
-Every program core runs — git, `gh`, a builder's shell steps — goes through one layer (`process.rs`). Its stdout and stderr are captured and its stdin is closed (end-of-file at once), so a program asking a question nobody could see fails or goes on instead of waiting forever. If the future awaiting it is dropped (a cancelled build, a Node.js worker exiting), the child **and every process it started** are killed, best-effort. On Unix the tree is frozen (`SIGSTOP`), then killed (`SIGKILL`), through the `kill` system call and the process table (`/proc` on Linux, `/bin/ps` elsewhere), so Linux needs no `kill` or `ps` program. On Windows only the child itself is killed: `taskkill /T` matches children by a parent PID that Windows never clears, so a recycled PID would make it kill unrelated processes. The tree is found by ancestry rather than by process group, so a terminal's Ctrl+C still reaches the children. A process that outlives its own parent (e.g. a daemon) has left the tree and is not found. The workspace `clippy.toml` forbids spawning through `tokio::process::Command` directly.
+Every program core runs — git, `gh`, a builder's shell steps — goes through one layer, the [`apvm-process`](../process/README.md) crate (shared with apvm-sites, whose `ssh` calls get the same guarantees and join the same `ProcessScope`). Its stdout and stderr are captured and its stdin is closed (end-of-file at once), so a program asking a question nobody could see fails or goes on instead of waiting forever. If the future awaiting it is dropped (a cancelled build, a Node.js worker exiting), the child **and every process it started** are killed, best-effort. On Unix the tree is frozen (`SIGSTOP`), then killed (`SIGKILL`), through the `kill` system call and the process table (`/proc` on Linux, `/bin/ps` elsewhere), so Linux needs no `kill` or `ps` program. On Windows only the child itself is killed: `taskkill /T` matches children by a parent PID that Windows never clears, so a recycled PID would make it kill unrelated processes. The tree is found by ancestry rather than by process group, so a terminal's Ctrl+C still reaches the children. A process that outlives its own parent (e.g. a daemon) has left the tree and is not found. The workspace `clippy.toml` forbids spawning through `tokio::process::Command` directly.
 
 Dropping is not always possible in time: Node.js `process.exit()` drops nothing. An embedder can run calls inside a `ProcessScope`, which records every process tree started within it. `kill_all()` then kills them synchronously and refuses new ones:
 
@@ -480,6 +543,8 @@ All errors use the `Error` enum derived with [thiserror](https://docs.rs/thiserr
 | `NoMatchingReleaseAssets`  | No variant-matching assets in release          |
 | `Io(io::Error)`            | Filesystem errors                              |
 | `Json(serde_json::Error)`  | JSON parse errors                              |
+| `Sites(apvm_sites::Error)` | Site-management errors (invalid plugin hints, refused plans/binds, invalid packages) |
+| `Deploy(DeployError)`      | Build-install rules: variants, a build not matching its declaration, a confirmation bind added |
 | `Update(String)`           | Self-update errors                             |
 | `Uninstall(String)`        | Self-uninstall errors                          |
 
@@ -505,6 +570,7 @@ All library code returns `Result<T>` (alias for `Result<T, Error>`). **No panics
 | [directories](https://docs.rs/directories/6)    | 6       | Platform directory resolution     |
 | [rustix](https://docs.rs/rustix/1)              | 1       | `kill(2)` for process trees (Unix) |
 | [apvm-config](../config/)                        | workspace | Configuration types             |
+| [apvm-sites](../sites/)                          | workspace | Plugin hints for site deployment |
 | [apvm-storage](../storage/)                      | workspace | Artifact storage                |
 
 ## Running Tests

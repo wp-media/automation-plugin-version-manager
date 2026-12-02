@@ -55,13 +55,9 @@ impl Repository {
     pub async fn clone(url: &str, path: &Path) -> Result<Self> {
         tracing::info!("Cloning {} into {}", url, path.display());
 
-        let output = crate::process::output(
-            crate::process::command("git")
-                .args(["clone", url])
-                .arg(path),
-        )
-        .await
-        .map_err(|e| Error::Git(format!("Failed to execute git: {e}")))?;
+        let output = crate::process::output(super::tokio_command().args(["clone", url]).arg(path))
+            .await
+            .map_err(|e| Error::Git(format!("Failed to execute git: {e}")))?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -118,7 +114,7 @@ impl Repository {
             url.replacen("https://", &format!("https://x-access-token:{token}@"), 1);
 
         let output = crate::process::output(
-            crate::process::command("git")
+            super::tokio_command()
                 .args(["clone", &authenticated_url])
                 .arg(path),
         )
@@ -156,7 +152,7 @@ impl Repository {
         tracing::debug!("Fetching updates in {}", self.path.display());
 
         let output = crate::process::output(
-            crate::process::command("git")
+            super::tokio_command()
                 .args(["fetch", "--all", "--prune"])
                 .current_dir(&self.path),
         )
@@ -274,7 +270,7 @@ impl Repository {
         tracing::debug!("git checkout {} in {}", args.join(" "), self.path.display());
 
         let output = crate::process::output(
-            crate::process::command("git")
+            super::tokio_command()
                 .arg("checkout")
                 .args(args)
                 .current_dir(&self.path),
@@ -293,7 +289,7 @@ impl Repository {
     /// Get the current branch name.
     pub async fn current_branch(&self) -> Result<String> {
         let output = crate::process::output(
-            crate::process::command("git")
+            super::tokio_command()
                 .args(["rev-parse", "--abbrev-ref", "HEAD"])
                 .current_dir(&self.path),
         )
@@ -313,7 +309,7 @@ impl Repository {
         tracing::debug!("Pulling latest changes in {}", self.path.display());
 
         let output = crate::process::output(
-            crate::process::command("git")
+            super::tokio_command()
                 .args(["pull", "--ff-only"])
                 .current_dir(&self.path),
         )
@@ -364,7 +360,7 @@ impl Repository {
         tracing::debug!("Resetting repository in {}", self.path.display());
 
         let output = crate::process::output(
-            crate::process::command("git")
+            super::tokio_command()
                 .args(["reset", "--hard", "HEAD"])
                 .current_dir(&self.path),
         )
@@ -378,7 +374,7 @@ impl Repository {
 
         // Also clean untracked files
         let output = crate::process::output(
-            crate::process::command("git")
+            super::tokio_command()
                 .args(["clean", "-fdx"])
                 .current_dir(&self.path),
         )
@@ -396,7 +392,7 @@ impl Repository {
     /// Set the URL for a remote.
     async fn set_remote_url(&self, remote: &str, url: &str) -> Result<()> {
         let output = crate::process::output(
-            crate::process::command("git")
+            super::tokio_command()
                 .args(["remote", "set-url", remote, url])
                 .current_dir(&self.path),
         )
@@ -414,7 +410,7 @@ impl Repository {
     /// Get the URL for a remote.
     async fn get_remote_url(&self, remote: &str) -> Result<String> {
         let output = crate::process::output(
-            crate::process::command("git")
+            super::tokio_command()
                 .args(["remote", "get-url", remote])
                 .current_dir(&self.path),
         )
@@ -449,7 +445,7 @@ impl Repository {
     /// - [git-rev-parse(1)](https://git-scm.com/docs/git-rev-parse)
     pub async fn get_head_commit(&self) -> Result<String> {
         let output = crate::process::output(
-            crate::process::command("git")
+            super::tokio_command()
                 .args(["rev-parse", "HEAD"])
                 .current_dir(&self.path),
         )

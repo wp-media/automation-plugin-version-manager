@@ -2,7 +2,12 @@ name: CI
 
 on:
   push:
-    branches: [develop]
+    branches:
+      - develop
+      # TEMPORARY: runs CI on the long-lived site-deployment branch before its
+      # PR exists. `commit-artifacts` stays develop-only. Removed by phase P12
+      # of docs/plans/site-deployment.md once the branch is merged.
+      - feat/site-deployment
   pull_request:
     branches: [develop]
 
@@ -194,6 +199,270 @@ jobs:
           # https://getcomposer.org/doc/articles/troubleshooting.md#memory-limit-errors
           COMPOSER_MEMORY_LIMIT: "-1"
 
+  # Site-deployment E2E harness: WordPress + WP-CLI behind OpenSSH and sudo in
+  # Docker (tests/e2e/sites). verify.sh re-checks the ground truth the plan's
+  # remote design relies on (docs/plans/site-deployment.md §3.5).
+  e2e-sites:
+    name: E2E sites harness
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Lint harness scripts
+        run: shellcheck -x tests/e2e/sites/*.sh tests/e2e/sites/lib/*.sh tests/e2e/sites/checks/*.sh tests/e2e/sites/target/*.sh tests/e2e/sites/qa/*.sh tests/e2e/sites/qa/tests/*.sh tests/support/fake-remote/fake-ssh tests/support/fake-remote/fake-sudo tests/support/fake-remote/fake-wp
+      - uses: dtolnay/rust-toolchain@stable
+      # Built before the harness starts, so a compile error fails fast.
+      - name: Build the SSH transport, probe, staging, ownership, lock, install, multisite, wp run and CLI E2E tests
+        run: |
+          cargo test -p apvm-sites --locked --test ssh_e2e --test probe_e2e --test staging_e2e --test ownership_e2e --test lock_e2e --test install_e2e --test multisite_e2e --test run_e2e --no-run
+          cargo test -p apvm --locked --test cli_remote_e2e --test cli_wp_e2e --test cli_wp_remove_e2e --test cli_wp_install_e2e --test cli_ownership_e2e --test cli_wp_run_e2e --test cli_wp_multisite_e2e --no-run
+      - name: Start harness
+        run: tests/e2e/sites/harness.sh up
+      - name: Verify ground truth
+        run: tests/e2e/sites/verify.sh
+        env:
+          # Outside the repo's dot-dirs: upload-artifact skips hidden paths.
+          APVM_E2E_RESULTS_DIR: ${{ runner.temp }}/e2e-sites-results
+      # apvm's SSH transport (plan P3.3) through this runner's OpenSSH client:
+      # connect, unknown host key, accept-new, changed key, revoked key, wrong
+      # key, a key file others can read, refused port, a jump host, a hostile
+      # ssh_config, a timed-out call through a jump host, the default
+      # ssh_config files (the runner's system one included). Gated on the
+      # variables `harness.sh env` prints.
+      # The assignment fails the step if `harness.sh env` fails; `eval "$(…)"`
+      # would not, and every test would then skip and pass.
+      - name: SSH transport E2E
+        run: |
+          harness_env=$(tests/e2e/sites/harness.sh env)
+          eval "$harness_env"
+          test "${APVM_E2E_SITES:-}" = 1
+          cargo test -p apvm-sites --locked --test ssh_e2e
+      # The probe (plan P4.2): every harness user's identity on each site,
+      # every sudo refusal, a moved WP_PLUGIN_DIR (pinned and not), an explicit
+      # owner, a hostile WP-CLI config and package, unusual login shells.
+      # Tests that change a site reset it with `harness.sh reset`.
+      - name: Probe E2E
+        run: |
+          harness_env=$(tests/e2e/sites/harness.sh env)
+          eval "$harness_env"
+          test "${APVM_E2E_SITES:-}" = 1
+          cargo test -p apvm-sites --locked --test probe_e2e
+      # Staging (plan P8.1): a 20 MB upload verified by SHA-256 in a private
+      # `0700` dir removed after success and failure, the stale sweep, and
+      # temporary dirs another account could change refused before `mktemp`.
+      # Tests remove what they create on the server.
+      - name: Staging E2E
+        run: |
+          harness_env=$(tests/e2e/sites/harness.sh env)
+          eval "$harness_env"
+          test "${APVM_E2E_SITES:-}" = 1
+          cargo test -p apvm-sites --locked --test staging_e2e
+      # Ownership (plan P6.3): the check and repair ladder through
+      # `SiteManager` as deploy (root only for chown/stat): mirror-root hands
+      # a foreign tree over (links and root files kept), refuses hardlinks
+      # and a symlinked slug; mirror reports with commands and runs no root;
+      # an FTP-style tree is repaired without root. Tests remove what they
+      # create on the server.
+      - name: Ownership E2E
+        run: |
+          harness_env=$(tests/e2e/sites/harness.sh env)
+          eval "$harness_env"
+          test "${APVM_E2E_SITES:-}" = 1
+          cargo test -p apvm-sites --locked --test ownership_e2e
+      # The site lock (plan P6.4): applies serialize on it (site_locked after
+      # the wait), a stale lock broken, another account's kept, a refreshed
+      # lock kept past the stale age, and the lock left after an in-flight
+      # command. Tests undo what they change.
+      - name: Site lock E2E
+        run: |
+          harness_env=$(tests/e2e/sites/harness.sh env)
+          eval "$harness_env"
+          test "${APVM_E2E_SITES:-}" = 1
+          cargo test -p apvm-sites --locked --test lock_e2e
+      # Install execution (plan P8.2): zips of the fixtures staged, installed
+      # and owned like the plugins dir on single and ftpsite; replace keeps
+      # an active plugin active, reinstall wipes its data, skip/fail change
+      # nothing; sibling switch and --keep-siblings; two members from one
+      # staging dir; an activation's side-effect file owned correctly; a
+      # newer Requires PHP blocked before anything runs (plugin and data
+      # kept on reinstall). Tests reset what they touch.
+      - name: Install E2E
+        run: |
+          harness_env=$(tests/e2e/sites/harness.sh env)
+          eval "$harness_env"
+          test "${APVM_E2E_SITES:-}" = 1
+          cargo test -p apvm-sites --locked --test install_e2e
+      # `wp run` (plan P9.1): a read-only command's output and exit code
+      # under the lock (site_locked while another run holds it), a may-write
+      # command's value arriving verbatim, the probed WordPress user, the
+      # arguments' own `--user=…`, none with `wp_user: false`. Tests undo
+      # what they change.
+      - name: wp run E2E
+        run: |
+          harness_env=$(tests/e2e/sites/harness.sh env)
+          eval "$harness_env"
+          test "${APVM_E2E_SITES:-}" = 1
+          cargo test -p apvm-sites --locked --test run_e2e
+      # Multisite facts (plan P10.1) on `multi`: the network-only header and
+      # each site's own activations as the snippets read them, a deactivation
+      # on a subsite through `--url`, the URL WordPress routes (not `home`),
+      # a network deactivation leaving the site's own activation, a site
+      # administrator refused as the WordPress user (not a super admin), a
+      # network-only plugin network-activated, an uninstall deactivating on
+      # sub1 first. Tests reset `multi` with `harness.sh reset`.
+      - name: Multisite E2E
+        run: |
+          harness_env=$(tests/e2e/sites/harness.sh env)
+          eval "$harness_env"
+          test "${APVM_E2E_SITES:-}" = 1
+          cargo test -p apvm-sites --locked --test multisite_e2e
+      # The CLI's connection tests (plan P4.3) through the real binary:
+      # `server test`, `site test` (identities, root stat, a missing sudoers
+      # rule), an unknown host key refused then recorded with
+      # --trust-new-host-key, and the probe on `site add`. Read-only.
+      - name: CLI connection tests E2E
+        run: |
+          harness_env=$(tests/e2e/sites/harness.sh env)
+          eval "$harness_env"
+          test "${APVM_E2E_SITES:-}" = 1
+          cargo test -p apvm --locked --test cli_remote_e2e
+      # `apvm wp activate | deactivate` (plan P7.2) on `single` with the
+      # fixture plugins: hooks run once, repeats are no-ops, Requires Plugins
+      # order, a failing activation, a boot check that fails and its
+      # `--no-load` recovery, the confirmed sibling switch and
+      # --keep-siblings. Each test resets `single` before and after.
+      - name: CLI activate/deactivate E2E
+        run: |
+          harness_env=$(tests/e2e/sites/harness.sh env)
+          eval "$harness_env"
+          test "${APVM_E2E_SITES:-}" = 1
+          cargo test -p apvm --locked --test cli_wp_e2e
+      # `apvm wp uninstall | reset | delete` (plan P7.3) on `single`: both
+      # editions uninstalled run both cleanups (D9), WP-CLI's own
+      # `uninstall --deactivate` keeps the data (verify only), one edition's
+      # removal keeps or removes the shared data, reset clears data and
+      # translations (--activate restores, --keep-siblings), delete keeps
+      # data, a foreign group repaired / a foreign owner blocked, --project,
+      # --all --exclude. Each test resets `single` before and after.
+      - name: CLI uninstall/reset/delete E2E
+        run: |
+          harness_env=$(tests/e2e/sites/harness.sh env)
+          eval "$harness_env"
+          test "${APVM_E2E_SITES:-}" = 1
+          cargo test -p apvm --locked --test cli_wp_remove_e2e
+      # `apvm wp install --zip` (plan P8.3) on group qa (single, ftpsite): a
+      # dry run sends nothing that changes a site; three fixture zips (child
+      # before parent, which it requires) installed and activated on both,
+      # parent first, staging removed. The test resets both sites before
+      # and after. Its build test (`wp install backwpup
+      # release:latest-stable`, P8.6) needs the network and a BackWPup token:
+      # it runs only with APVM_E2E_BUILD=1 and GITHUB_TOKEN/GH_TOKEN, so it
+      # is skipped here.
+      - name: CLI install E2E
+        run: |
+          harness_env=$(tests/e2e/sites/harness.sh env)
+          eval "$harness_env"
+          test "${APVM_E2E_SITES:-}" = 1
+          cargo test -p apvm --locked --test cli_wp_install_e2e
+      # `apvm wp` on the multisite `multi` (plan P10.2): a network-only plugin
+      # network-activated without --network, an uninstall deactivating on
+      # sub1 first (files and sub1's activation gone). Its build test (a
+      # network-only BackWPup release asked again once bound) needs the
+      # network and a token (APVM_E2E_BUILD=1), so it is skipped here. Each
+      # test resets `multi` before and after.
+      - name: CLI multisite E2E
+        run: |
+          harness_env=$(tests/e2e/sites/harness.sh env)
+          eval "$harness_env"
+          test "${APVM_E2E_SITES:-}" = 1
+          cargo test -p apvm --locked --test cli_wp_multisite_e2e
+      # `apvm wp ownership [--fix]`, `wp status --ownership` and `site unlock`
+      # (plan P7.4): an FTP-style tree reported then repaired without root, a
+      # foreign owner reported with the gated administrator command and its
+      # precaution (sudo's log shows no root but stat), status rows met / not
+      # met / undetermined, a lock shown then removed, another account's kept.
+      # Each test resets the sites it changes before and after.
+      - name: CLI ownership/unlock E2E
+        run: |
+          harness_env=$(tests/e2e/sites/harness.sh env)
+          eval "$harness_env"
+          test "${APVM_E2E_SITES:-}" = 1
+          cargo test -p apvm --locked --test cli_ownership_e2e
+      # `apvm wp run` (plan P9.2) through the real binary: one site's output
+      # and WP-CLI's exit status passed through raw (`plugin is-active` 0/1),
+      # `eval` refused without a terminal (exit 255) and its PHP arriving
+      # verbatim with -y, refused arguments, arguments too long for the
+      # remote command refused before any site (here: over 1 MiB together;
+      # Linux execs no single over-long one), several sites' blocks and
+      # --json. Each test resets `single` and
+      # `ftpsite` before and after.
+      - name: CLI wp run E2E
+        run: |
+          harness_env=$(tests/e2e/sites/harness.sh env)
+          eval "$harness_env"
+          test "${APVM_E2E_SITES:-}" = 1
+          cargo test -p apvm --locked --test cli_wp_run_e2e
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-sites-results
+          path: ${{ runner.temp }}/e2e-sites-results
+          if-no-files-found: warn
+      - name: Harness logs
+        if: failure()
+        run: tests/e2e/sites/harness.sh logs
+      - name: Stop harness
+        if: always()
+        run: tests/e2e/sites/harness.sh down
+
+  # The QA mirror (plan P13.3): a Docker copy of the shared QA site, checked
+  # against the committed baseline (qa/facts.txt), never against QA itself, so
+  # QA moving on never turns CI red. The helper plugin is left out (no
+  # APVM_E2E_BACKWPUP_HELPER_REPO here; facts.ignore's if-absent lines cover it).
+  # Estimate (not measured): image build 4-6 min, cargo build 3-5 min, checks
+  # about 1 min.
+  e2e-qa-mirror:
+    name: E2E QA mirror
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      # Built before the mirror starts, so a compile error fails fast.
+      - name: Build apvm
+        run: cargo build -p apvm --locked
+      - name: Start the QA mirror
+        run: tests/e2e/sites/harness.sh up --qa
+      # Self-check fixtures, the contract diff, apvm's `site test`, WP-CLI
+      # output with plugins loaded, the mirror's reset.
+      - name: Verify the QA mirror
+        run: APVM_BIN="$PWD/target/debug/apvm" tests/e2e/sites/verify.sh --qa
+        env:
+          # Outside the repo's dot-dirs: upload-artifact skips hidden paths.
+          APVM_E2E_RESULTS_DIR: ${{ runner.temp }}/e2e-qa-results
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-qa-results
+          path: ${{ runner.temp }}/e2e-qa-results
+          if-no-files-found: warn
+      - name: Mirror logs
+        if: failure()
+        run: tests/e2e/sites/harness.sh logs
+      - name: Stop the mirror
+        if: always()
+        run: tests/e2e/sites/harness.sh down
+
   commit-artifacts:
     name: Commit Artifacts
     if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
@@ -225,7 +494,7 @@ jobs:
   ci:
     name: CI
     if: always()
-    needs: [check, build-napi, test, commit-artifacts]
+    needs: [check, build-napi, test, e2e-sites, e2e-qa-mirror, commit-artifacts]
     runs-on: ubuntu-22.04
     timeout-minutes: 5
     steps:
@@ -234,6 +503,8 @@ jobs:
           needs.check.result != 'success' ||
           needs.build-napi.result != 'success' ||
           needs.test.result != 'success' ||
+          needs.e2e-sites.result != 'success' ||
+          needs.e2e-qa-mirror.result != 'success' ||
           (needs.commit-artifacts.result != 'success' &&
            needs.commit-artifacts.result != 'skipped')
         run: exit 1

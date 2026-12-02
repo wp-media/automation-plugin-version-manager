@@ -8,8 +8,9 @@ When the thread that made a call goes away first, the processes the call started
 
 ## Requirements
 
-- **Runtime**: Node.js ≥ 18 ([N-API 8](https://nodejs.org/docs/latest-v18.x/api/n-api.html))
-- **Build from source** (only if no prebuilt binary for your platform): Node.js ≥ 20 + Rust toolchain
+- **Runtime**: Node.js ≥ 22.22.1 (the package's `engines`; the addon uses [N-API 8](https://nodejs.org/api/n-api.html))
+- **Build from source** (only if no prebuilt binary for your platform): the same Node.js + Rust toolchain
+- **Sites** (`SiteInventory` needs nothing; `SiteManager` and `installBuild` do): the OpenSSH client and servers set up as the CLI's ([setup](../../.claude/skills/apvm-cli/references/sites.md#setup--requirements-sudo-wordpress-user): requirements, sudoers recipes, the WordPress user, multisite, OPcache)
 
 ## Prebuilt Binaries
 
@@ -25,7 +26,7 @@ Prebuilt `.node` binaries are shipped for these platforms and loaded automatical
 
 If your platform is not listed, the package install attempts to compile the addon locally. Building from source requires:
 
-- Node.js 20+ (build step only; the compiled addon runs on Node.js 18+)
+- Node.js ≥ 22.22.1
 - Rust toolchain (`rustup`, `cargo`, `rustc`) on `PATH`
 - C compiler and linker. On Debian/Ubuntu: `build-essential`, `pkg-config`, `libssl-dev`
 
@@ -246,6 +247,144 @@ const status = await apvm.cacheStatus(); // { state: 'active' | 'disabled' | 'co
 
 While caching is on but the cache is `corrupted` or `unavailable`, every build still succeeds, uncached, and emits one `warning` progress event with the reason.
 
+### Site Inventory
+
+`SiteInventory` reads and edits the site inventory — servers, the WordPress sites on them, groups of sites, default SSH settings — in the CLI's file, `~/.apvm/inventory.json`. `APVM_INVENTORY` (read from `process.env` at each call; set and non-empty) points it elsewhere, e.g. at a temp file in tests. The rules (allowlists, references, locking, atomic `0600` writes) are `apvm-sites`', shared with the CLI.
+
+```ts
+import { JsOwnershipPolicy, SiteInventory } from 'apvm-napi';
+
+// One locked step: load → fn → save. Concurrent updates (threads, workers,
+// processes, the CLI) all land; it never conflicts.
+SiteInventory.update((inventory) => {
+  inventory.upsertServer({ id: 'eu-1', host: '203.0.113.10', ssh: { user: 'ubuntu' } });
+  inventory.upsertSite({ id: 'shop', server: 'eu-1', path: '/var/www/shop', ownership: JsOwnershipPolicy.Check });
+  inventory.upsertGroup({ id: 'qa', sites: ['shop'] });
+});
+
+// Or keep it in memory: save() refuses to overwrite another process's edit.
+const inventory = SiteInventory.load();
+inventory.upsertServer({ ...inventory.servers()[0], notes: 'primary' });
+try {
+  inventory.save();
+} catch (e) {
+  if ((e as { code?: string }).code !== 'InventoryChanged') throw e;
+  // Someone saved meanwhile: load again, reapply the change, save.
+}
+```
+
+| Member | Does |
+|---|---|
+| `SiteInventory.load(path?)` | Load `path`, else `APVM_INVENTORY`, else `~/.apvm/inventory.json`. A missing file is empty; nothing is created |
+| `SiteInventory.empty()` | An empty inventory tied to no file |
+| `SiteInventory.update(fn, path?)` | Load, call `fn(inventory)`, save what it left, all under the file's lock; returns the object `fn` got, tracking the file |
+| `inventory.path` | The file it was loaded from or last saved to (absolute), or `null` |
+| `inventory.readOnly` | Written by a newer apvm: readable, never changed or saved |
+| `defaults()` / `setDefaults(d)` | Settings every server inherits (`{}` clears them) |
+| `servers()` / `upsertServer(s)` / `removeServer(id, cascade?)` | Servers; a server with sites is removed only with `cascade` (its sites go too) |
+| `sites()` / `upsertSite(s)` / `removeSite(id)` | Sites; a removed site leaves its groups |
+| `groups()` / `upsertGroup(g)` / `removeGroup(id)` | Groups; their sites stay |
+| `save(path?, { force? })` | Write the file; returns the absolute path. Without `force: true` (absent, `undefined`, `null` or `false`), the save is guarded |
+
+**Behavior**
+
+- **Records** are plain objects in the camelCase form of `inventory.json` (`identityFile`, `wpCli`, `commandTimeoutSecs`, …); unset settings are absent. `upsert…()` replaces the whole record: spread the current one to change a field. The accessors return copies. `remove…()` returns `false` when there is no such record.
+- **`wpUser`** (the WordPress user WP-CLI acts as): a login, email or ID as a string (`'7'`, not `7`), or `false` for none; unset, apvm picks the lowest-ID eligible administrator on every run. `true`, a number (a whole one up to `Number.MAX_SAFE_INTEGER` with the hint `quote it: "7"`) or any other type throws `InvalidArg`.
+- **Strict input:** a record must be a plain object; an unknown key (a typo such as `owenrship`), a non-enumerable own key (`Object.defineProperty` without `enumerable: true`), a wrong type, or a number that is not a whole number in the field's range (`port: 70000`, `22.5`) throws `InvalidArg` instead of being ignored or truncated. Symbol keys are ignored. A list field (`wpCli`, a group's `sites`) must be a plain array: an own property other than its items (`Object.assign(['wp'], { extra: 1 })`) throws `InvalidArg`. `undefined` / `null` leave an optional field unset. Then the library's rules apply (ids, hosts, paths, `wpCli` shape, …): `InvalidArg`, with every problem listed. A refused edit changes nothing.
+- **Strings** are converted to UTF-8 as Node-API does: a lone UTF-16 surrogate (`'\uD800'`) becomes U+FFFD (`�`). Fields limited to ASCII (ids, hosts, users, SSH paths, …) then refuse it; names, notes, remote paths, and an inventory path argument keep U+FFFD in its place.
+- **No lost edits:** an object remembers what its file held when it was loaded or last saved. `save()` writes only if the file still holds exactly that, or, for any other file (including `empty()`'s first save), only if it does not exist: otherwise it throws `InventoryChanged`, the file is left as it is, and the object keeps its changes: load again, reapply them, save. After a save the object tracks what it wrote, so saves chain. `save(path, { force: true })` replaces the file whatever it holds (restoring a backup over a damaged file), **discarding** any change another process made; it never replaces an inventory written by a newer apvm, with the code `update()` gives for that file (`InventoryReadOnly` when this apvm reads it, else `InventoryUnsupported`): to restore a backup over one, move the file aside by hand first. To check that, a forced save reads the file first: one this process cannot read (no read permission) is refused with `InventoryIo` (make it readable or move it aside). A `version` that is not a whole number up to 4294967295 (`"2"`, `2.0`, `-2`) makes the file damaged, so it is replaced; with duplicate `version` keys the last one counts. Paths are compared once made absolute, not resolved, so the same file through a symbolic link (`/tmp` vs `/private/tmp` on macOS) counts as another file: refused, never overwritten.
+- **`update(fn)`** must be synchronous: a function returning a promise, or any other thenable (an object or function with a callable `then`), throws `InvalidArg`; the promise's rejection is handled, so an `async` `fn` that throws never becomes an unhandled rejection. The handler is attached with the `Promise.prototype.then` captured when the addon was loaded (in each thread), so a promise subclass that overrides `then` or `catch`, or code that replaces `Promise.prototype.then` later, cannot prevent it; only a subclass whose constructor (`Symbol.species`) throws can, and a replacement made *before* the addon loaded is what gets captured. If `fn` throws, its exception propagates unchanged. The file is written only when `fn` returns, is not refused, and changed something; `update()` never throws `InventoryChanged` (it reads and writes under one lock). When `update()` writes nothing, the object `fn` received still holds `fn`'s edits and tracks the file as `update()` read it: if `fn` kept it, its `save()` is guarded like any save. Keep `fn` quick: other writers wait for it. Inside `fn`, saving or updating the **same** file waits for the lock `update()` holds and throws `InventoryLocked` after 10 s (never a deadlock; the message says why); other files are fine.
+- **Synchronous, by design:** `update(fn)` has to call `fn` on the JS thread while it holds the lock, and the file is a few kilobytes. A writer blocks the event loop while another process holds the lock: at most 10 s, which only a stuck process reaches.
+- **Paths** (an argument or `APVM_INVENTORY`) must name a file: empty, or ending with a separator, `.` or `..`, is refused (`InventoryIo`), checked as given, like the CLI. So is a file name ending with `.` or a space, on every platform: Windows drops those when opening the file but not from the lock file's name, so two spellings would lock different files. Relative paths are then made absolute, so a later `process.chdir()` changes nothing. Links are never resolved. On Unix, `.` components and doubled separators are dropped and `..` stays as written; on Windows the path is normalized (`.` and `..` resolved, `/` turned into `\`, and the current drive added to a path rooted without one). `~` is not expanded. A worker thread's `process.env` is its own: setting `APVM_INVENTORY` there affects that worker only.
+- **Files:** written atomically, `0600`, in directories created `0700`, under a lock file `inventory.json.lock` that is never removed. A symbolic link, a directory or a special file at the path, or a path that names no file, is refused (`InventoryIo`) before anything is created. Any other refused write leaves the inventory's content untouched, but the lock file and missing directories may already exist (a busy lock, or a change seen only once the lock is held).
+
+**Error codes** (thrown synchronously, as `Error`s with a `code`; an exception thrown by an argument itself while it is read, e.g. a getter, propagates unchanged):
+
+| `err.code` | When |
+|---|---|
+| `InvalidArg` | A bad argument or record, a value the inventory rules refuse, or a server still holding sites (without `cascade`) |
+| `InventoryChanged` | `save()`: the file changed since this object loaded or saved it; the file is left as it is |
+| `InventoryLocked` | Another writer held the lock for 10 s (or a same-file save/update inside an `update()` callback) |
+| `InventoryReadOnly` | A change to, or save of, an inventory written by a newer apvm, or a forced save over one |
+| `InventoryInvalid` | The file is not a valid inventory (each problem is listed with its location, e.g. `sites[0].server`) |
+| `InventoryUnsupported` | The file was written by a newer apvm in a form this one cannot read (also refusing a forced save over it): upgrade |
+| `InventoryIo` | The file, its lock or its directory cannot be read, written or created, or is not a regular file |
+
+### Site Manager
+
+`SiteManager` works on the inventory's WordPress sites over SSH (system OpenSSH): probe them, list their plugins, query and assert plugin states, install plugin zips (and, through `apvm.installBuild()`, apvm builds), activate, deactivate, uninstall, reset, delete or check the ownership of plugins, and run WP-CLI commands. It is the CLI's `apvm site test` and `apvm wp list|status|is-installed|is-active|install|activate|deactivate|uninstall|reset|delete|ownership|run`, through the same library (`apvm-sites`), so the CLI reference applies for behavior, codes and run logs: [`references/sites.md`](../../.claude/skills/apvm-cli/references/sites.md).
+
+```ts
+import { JsExpectedState, SiteManager } from 'apvm-napi';
+
+const sites = SiteManager.create({ logDir: '/var/log/apvm' }); // or apvm.sites({ … })
+const probe = await sites.probe({ sites: ['shop'] });
+console.log(probe.sites[0].probe?.wpUser); // { id: 1, login: 'admin', source: 'picked' } | null
+
+const list = await sites.listPlugins({ groups: ['qa'] }, { project: 'backwpup' }, (err, event) => {
+  if (!err && event.type === 'site_step') console.log(`${event.site}: ${event.step}`);
+});
+const status = await sites.status(
+  { allSites: true },
+  { slugs: ['backwpup-pro'] },
+  { expect: JsExpectedState.Active, variant: 'pro-en' },
+);
+if (!status.ok) console.table(status.rows); // verdict: 'met' | 'not_met' | 'undetermined'
+
+try {
+  if (await sites.isActive('shop', 'backwpup-pro')) console.log('active');
+} catch (e) {
+  if ((e as { code?: string }).code !== 'Undetermined') throw e; // the site could not be checked
+}
+
+const plan = await sites.activate({ sites: ['shop'] }, { slugs: ['backwpup-pro'] }, { dryRun: true });
+if (plan.dryRun && plan.ok) {
+  const result = await sites.activate({ sites: ['shop'] }, { slugs: ['backwpup-pro'] });
+  for (const site of result.sites) for (const item of site.items) console.log(site.site, item.plugin, item.outcome, item.code);
+}
+```
+
+| Member | Does |
+|---|---|
+| `SiteManager.create(options?)` | A manager with apvm's own plugin knowledge (BackWPup's variants and family). Synchronous |
+| `apvm.sites(options?)` | The same, with this instance's projects |
+| `apvm.installBuild(sites, targets, options, onEvent?, onBuild?)` | `apvm wp install <PLUGIN> <GIT_REF>`: build, then install the build's packages, see below |
+| `probe(targets, onEvent?)` | Each site's probe (`apvm site test`): login user, who WP-CLI runs as, WordPress, the WordPress user (`wpUser`: `{ id, login, source: 'picked' \| 'configured' }` or `null`), capabilities, warnings. Never retried |
+| `listPlugins(targets, filter?, onEvent?)` | Each site's plugins (`apvm wp list`), with `variant` (`pro-en`, or `pro-?` with `variantKnown: false`). `filter`: `{ slugs?, project?, status? }` |
+| `status(targets, plugins, options?, onEvent?)` | One row per site × plugin, absent ones included (`apvm wp status`). `plugins`: exactly one of `{ slugs }`, `{ project }`, `{ all: true, exclude? }`; `options`: `{ expect?, version?, variant?, ownership? }`; `ownership: true` also checks each installed plugin's files (`apvm wp status --ownership`, report only): a mismatch is `not_met`, a check that cannot run (policy `off`, …) `undetermined`; the row's `ownership` is the check (`null` when none ran) |
+| `isInstalled(site, slug)` / `isActive(site, slug, { network? })` | `true` / `false`; rejects `Undetermined` when the site cannot tell |
+| `install(targets, options, onEvent?)` | `apvm wp install --zip`. `options`: `{ zips (at least one path), ifInstalled? ('fail' (default) \| 'skip' \| 'replace' \| 'reinstall', `JsIfInstalled`), activate?, network? / keepSiblings? (need activate), healthCheck? (default true), allowFileMods?, dryRun?, lockWaitSecs? }`, see below |
+| `activate(targets, plugins, options?, onEvent?)` | `apvm wp activate`. `options`: `{ network?, keepSiblings?, healthCheck? (default true), dryRun?, lockWaitSecs? }`; an active sibling is switched off first unless `keepSiblings` |
+| `deactivate(targets, plugins, options?, onEvent?)` | `apvm wp deactivate`. `options`: `{ noLoad?, dryRun?, lockWaitSecs? }` |
+| `uninstall(…)` / `deletePlugins(…)` | `apvm wp uninstall` (data and files) / `apvm wp delete` (files). `options`: `{ allowFileMods?, dryRun?, lockWaitSecs? }` |
+| `reset(…)` | `apvm wp reset` (data; files kept). `options`: `{ activate?, keepSiblings? (needs activate), allowFileMods?, dryRun?, lockWaitSecs? }` |
+| `ownership(…)` | `apvm wp ownership`. `options`: `{ fix?, dryRun?, lockWaitSecs? }`; each item's `ownership`: `{ entry, expected, findings, repairs, commands, repairAllowed, mirrorRoot, precaution }` (`precaution`: what `commands` need, `null` without any). On a site whose policy is `off` the items are `skipped` (no lock, no check) |
+| `SiteManager.classifyWp(args)` | What a WP-CLI command may do (`apvm wp run`'s classifier): `{ classification: 'read-only' \| 'may-write' \| 'refused', needsConfirmation, refusal: { message, index } \| null }`. Synchronous, pure |
+| `runWp(targets, args, options?, onEvent?)` | One WP-CLI command per site (`apvm wp run`), see below |
+
+- **Options:** `inventory` (a `SiteInventory`, whose records are copied, or a file path; default `APVM_INVENTORY`, else `~/.apvm/inventory.json`, read once), `controlDir` (shared SSH connections; default `~/.apvm/ssh-mux`, the CLI's), `jobs` (sites at once, 1–32, default 4; at most 4 per server), `logDir` (a directory: each call writes one `0600` run log `<time>-<operation>.log` (`-2`, `-3`, … for a later same-second run of the same operation), the newest 50 kept; default none). Read strictly, as the inventory's records. Create a new manager after editing the inventory.
+- **Targets:** `{ sites?, groups?, servers?, allSites? }`; at least one, every id known to the inventory.
+- **Resolve vs reject:** a promise resolves with a report whenever work ran: each site in inventory order, `ok`, `attempts`, and on failure `error: { code, message }` with the snake_case codes of the CLI's `--json` (`ssh_unreachable`, `not_wordpress`, …; [all codes](../../.claude/skills/apvm-cli/references/sites.md#all-error-codes)). Rejections use PascalCase `err.code`s (below). Reads (`listPlugins`, `status`, `is*`) retry a connection failure twice (after 1 s and 3 s). Reports carry `warnings` (the selection's, and a run log that could not be written) and `log` (its path, or `null`). Text from the sites is their own, as are an install's package fields read from the zips (`packages[].name`/`version`, the package warnings): escape them before printing them to a terminal.
+- **Events:** `onEvent(err, event)` receives `{ type, … }`: `run_started` (`sites`), `site_started`, `site_step` (`step`), `site_retrying` (`code`, `attempt`, `attempts`, `delayMs`), `command` (`command`: `{ command, exit, exitCode, stdout, stderr, …Truncated, elapsedMs }`), `site_warning` (`message`), `site_finished` (`ok`, `code`, `message`), `run_finished` (`done`, `failed`). Best-effort: what the callback throws is ignored.
+- **Lifecycle methods:** plan (probe and read each site), then apply: each site under its site lock, every step verified, never retried. No method asks: the call is the intent, and `dryRun: true` resolves with the plan (`JsPlanReport`, `dryRun: true`: per site `wpUser` and `items` `{ plugin, now, disposition, code, message, steps, notes }`, then `failed` sites; `ok` = nothing blocked, no site failed) instead of the result (`JsReport`, `dryRun: false`; a literal `dryRun` narrows the promise's type: per site `ok`, `filesChanged`, `wpUser` (the acting user), `error`, `items` `{ plugin, outcome (done | no-op | skipped | blocked | failed | unknown), code, message, stepsDone, failure, switchedOff, notes, warnings, ownership }`). The shapes are the CLI's `--json` (schema 1) in camelCase, without `schema` and the plan's `confirmation`; notes and warnings are `{ kind, message }` (`targets` for the selection, `run_log` for the log). An item that could not be done is its `outcome`/`code`, never a rejection. `lockWaitSecs` (0–86400, default 60; the CLI's `--lock-wait`): how long a site waits for a busy site lock, else its items are `site_locked`. `filesChanged` (per site and report): a file-changing step ran; where PHP-FPM's OPcache does not check timestamps, reload PHP-FPM (the CLI prints this note; apvm never resets OPcache, [why](../../.claude/skills/apvm-cli/references/sites.md#opcache)).
+- **Multisite:** as the CLI: a network-only plugin is activated network-wide without `network: true` (`network: true` on a single site blocks every item, `invalid_input`); before `uninstall()`, `reset()`, `deletePlugins()` and an `install()` reinstall's uninstall, each other site of the network that activated the plugin on its own gets a `deactivate_subsite` step in the plan (`subsite: { id, url }`; run with that site's `--url`, then verified; a reinstall does not activate it there again). Right before each removal the network is read again (a site that activated the plugin since the plan: `state_drifted`, nothing removed). `network: true` over a site activation widens it (`activate()`, and `install()`'s `replace` and `reinstall`). A switch beyond this site (a network-active sibling, or a network activation's sibling on other sites, `deactivate_subsite` steps) is the CLI's `network_switch` confirmation reason, accepted by the call unless `keepSiblings`; the `switch` note names the sites that keep a network-wide switched sibling (their own activation). Before a network activation that switches siblings, they are read again (a sibling active since: `state_drifted`, nothing activated). A restore widened to the network (`reset({ activate: true })`, or a reinstall, of a network-only plugin active on this site alone) is the plan's warning `network_only_restore`. No method asks (a call is the intent). A zip's headers are known at the call, so an `install()` plan never changes once bound; only `installBuild()` binds packages the plan did not know (below).
+- **`install`:** each zip is inspected locally first, in order (one plugin folder, its headers, its variant: the CLI's rules); the first refused one rejects with `PackageInvalid` before any site is reached. Then per site, under its lock: every package is uploaded to a private staging directory and verified (SHA-256, or size with a `no_checksum_tool` site warning) before the first step, installed (`wp plugin install <staged> [--force]`), verified (main file and version), owned like the plugins directory, with `activate` activated in `Requires Plugins` order (an active sibling switched off first unless `keepSiblings`) and boot-checked; staging is removed afterwards (left, with a warning, after a command in flight). Where the plugin is installed: `fail` blocks (`already_installed`), `skip` skips, `replace` replaces files (data and active state kept; the same version is `done` with a `replace_unconfirmed` warning), `reinstall` deactivates, uninstalls (data and files), installs and re-activates. A package whose `Requires PHP` / `Requires at least` the site does not meet is blocked (`requirements_unmet`); `DISALLOW_FILE_MODS` blocks (`file_mods_disallowed`) unless `allowFileMods`. Nothing asks: the call accepts what the CLI confirms (`replace`, a reinstall's `uninstall`, a sibling's `switch`, a `network_switch`, a `network_restore`); `dryRun: true` shows them in the plan and uploads nothing. Both reports add `packages` (`[{ plugin, name, version, variant, variantKnown, file, size, sha256 }]`, empty for the other methods) and the packages' warnings to `warnings` (`package_symlinks`, `package_several_plugin_files`, `package_ambiguous_variant`, with `file`). Unlike the CLI's path as typed, both `file`s are the absolute path as resolved at the call: a relative one joined to `process.cwd()`, `..` and symlinks kept. The run log lists each package as the CLI does (`package <n>: zips[<i>] '<file>' slug … variant … version … size … sha256 …`, a `'` in the path written `'\''`).
+- **`installBuild`:** `sites` is a `SiteManager` (`apvm.sites()`); `options` are `install()`'s but `zips`, plus `project`, `gitRef` (as `build()` takes it), `variants` (required for a project with several: BackWPup's `free`, `pro-de`, `pro-en`), `version?`, `noCache?`, `allowBindConfirmations?`. The variant rules and `version` (letters, digits, `.`, `_`, `+`, `-`; max 64: what a build accepts) are checked before anything is reached (`InvalidArg`; two variants of one slug: `VariantConflict`). It plans; `dryRun: true` resolves with the plan and builds nothing (no cache, `gh` or network use). When no site runs a step (all skipped or blocked) it builds nothing and resolves with `{ report, build: null }`. Otherwise it builds once (cache-aware, into a private `0700` directory; build events to `onBuild`, as `build()`'s `onProgress`), binds the packages to the plan, applies it (site events to `onEvent`) and removes the directory: `{ report, build }` (`report`: `JsReport`, `packages` the built ones; `build`: `JsBuildOutput`, its artifact paths gone with the directory). Nothing asks: the call accepts what the plan shows (as `install()`: `replace`, `uninstall`, `switch`, `network_switch`, `network_restore`), but a reason only binding the built packages reveals (a network-only build on a multisite: `network_restore`, or `network_switch`, which `install()` accepts since a zip's headers are known at the plan) rejects with `ConfirmationRequired` (its message names each reason and `allowBindConfirmations: true`), nothing changed, unless `allowBindConfirmations: true` (the CLI asks again). A failed build rejects with the build's error (`GenericFailure`, or `InvalidArg` for a missing token or release), and a built zip that does not match its declaration (none, several, another slug) or breaks an inspection rule with `PackageInvalid`; no site changed. The run log records the build (`build: project … ref '…' variants … version … no-cache …`) and each built package (`package <n>: build …`); a call that fails after it started ends it with `failed: <code>: <message>` (the snake_case code, as the CLI's) and rejects with the log's path as `err.log` when the log was written whole (no `logDir`: no `err.log`; a log that could not be started or finished: no `err.log`, and why ends the message, `(run log: …)`).
+- **`runWp`:** `args` are WP-CLI's arguments, verbatim (no shell; quotes, backslashes, newlines arrive as given; a lone UTF-16 surrogate is refused). Every WP-CLI global parameter except `--url=`, `--user=`, `--skip-plugins`, `--skip-themes`, `--debug`, `--quiet` is refused (`--exec`, `--require`, `--path`, …), as are interactive, editor, long-running and WP-CLI-changing commands (`classifyWp` says why). It runs as the site's identity with its WordPress user (`--user=<id>`, unless `args` carry `--user=`), under the site lock, never retried. `options`: `allowWrites` (required for a `may-write` command), `timeoutSecs` (1–1500; default the site's `commandTimeoutSecs`, clamped to 1500 with a `timeout_clamped` warning), `lockWaitSecs` (as the lifecycle methods'). The report is `apvm wp run --json` in camelCase: `{ operation: 'run', command, classification, ok, exit, sites: [{ site, exit, ok, stdout, stderr, truncated, elapsedMs, wpUser, error, warnings }], warnings, log }`. `exit` is WP-CLI's status (its 255 arrives as 254) or 255 with an `error` when apvm could not run the command or did not see it end (a `timeout` or a lost connection: the outcome is unknown, and a may-write command may have run in part); the report's `exit` is the one site's, else 0 when all are `ok`, else 1. Warnings are `{ kind, message }`: `wp_user_missing`, `timeout_clamped`, the site lock's (`lock_left_in_flight`, …), `same_install`, `targets`, `run_log`. `stdout`/`stderr` are raw: escape them before printing them to a terminal.
+- **Host keys:** Node never trusts a new SSH host key: first contact with an unknown server fails that site with `ssh_host_key_unknown`. Trust it once from the CLI (`apvm site test <id> --trust-new-host-key`), or pre-seed the server's known_hosts file (`ssh.knownHostsFile`, else ssh's own).
+- **Processes:** every `ssh` a call starts is killed when its worker exits or the process calls `process.exit()`. A lifecycle command in flight then may still have run, and its site lock stays until it expires (30 minutes) or `apvm site unlock` clears it.
+
+**Error codes** (promises reject; `create()` and `sites()` throw):
+
+| `err.code` | When |
+|---|---|
+| `InvalidArg` | A bad argument or option (wrong type, unknown key (another method's included), refused slug, unknown project, variant, status or target id, `version`/`variant` with `expect: 'absent'`, `keepSiblings` without `activate` on `reset()`, `network`/`keepSiblings` without `activate` or no `zips` on `install()`, `installBuild()`'s variant rules, an unsafe `version` (outside letters, digits, `.`, `_`, `+`, `-`, or over 64 characters) or `sites` not a `SiteManager`, `jobs` outside 1–32, a refused WP-CLI command or argument); nothing was reached and no log written |
+| `PackageInvalid` | `install()`: a zip breaks an inspection rule (not a zip, missing, too large, several top-level folders, no plugin header, …; the message names the file and the rule); nothing was reached and no log written. `installBuild()`: a built zip breaks one, or does not match its declaration (none, several, another slug); no site changed |
+| `ConfirmationRequired` | `runWp()`: a `may-write` command without `allowWrites: true`; nothing was reached and no log written. `installBuild()`: binding the built packages added a confirmation reason (named in the message) without `allowBindConfirmations: true`; no site changed, and the run log (`err.log`, when written) ends `failed: confirmation_required: …` |
+| `VariantConflict` | `installBuild()`: two `variants` install to one slug (a site holds only one); nothing was reached |
+| `Undetermined` | `isInstalled()` / `isActive()`: the site could not be checked, or the plugin cannot be told; never answered `false`. The message names the cause and `probe()` to diagnose it |
+| `InventoryInvalid`, `InventoryUnsupported`, `InventoryIo` | `create()` / `sites()` loading the inventory file |
+
 ### Release Download Methods
 
 These methods download pre-built assets directly from GitHub Releases, bypassing the clone → build pipeline entirely. The version is always derived from the release tag — there is no `version` parameter.
@@ -348,7 +487,7 @@ interface ApvmConfig {
 > directory is made absolute then, so neither a later env change nor
 > `process.chdir()` moves an existing instance's cache. Handy in tests to
 > isolate the cache from the real `~/.apvm/cache` — this package's own test
-> suite uses it (see `__tests__/setup.ts`).
+> suite uses it (see the repository root's [`__tests__/setup.ts`](../../__tests__/setup.ts)).
 >
 > Unlike `ApvmCache.open()`, `Apvm.create()` reads its config leniently (as
 > napi does): an unknown key such as `cachedir` is ignored and
@@ -420,7 +559,7 @@ interface JsProducedArtifact {
 
 #### `JsReleaseSelector`
 
-String enum for selecting which GitHub Release to download. Used with [`downloadReleaseBySelector()`](#apvmdownloadreleaseselectorproject-selector-outputdir-variants-onprogress-promisejsbuildoutput).
+String enum for selecting which GitHub Release to download. Used with [`downloadReleaseBySelector()`](#apvmdownloadreleasebyselectorproject-selector-outputdir-variants-onprogress-promisejsbuildoutput).
 
 > All string enums (`JsBuildPhase`, `JsCleanTarget`, `JsOutputStream`, `JsReleaseSelector`) are runtime enums, so members such as `JsReleaseSelector.Latest` work under TypeScript's `isolatedModules`. Their members are plain enumerable properties, like a compiled TypeScript enum, so `Object.values(JsReleaseSelector)` lists every value in declaration order.
 
@@ -520,7 +659,7 @@ All errors from the Rust core are converted to JavaScript `Error` objects via N-
 | `Config`                          | `InvalidArg`      | Invalid configuration             |
 | `GitHub`, `Git`, `Build`, `Io`   | `GenericFailure`  | API, git, build, or I/O errors    |
 
-Errors are thrown as Promise rejections — they never crash the Node.js process. For the build methods, napi's own argument conversion is the exception: an argument of the wrong type, or an unknown enum value, throws synchronously. The cache maintenance methods read their arguments themselves and always reject, with their own codes (see [Cache Maintenance](#cache-maintenance)).
+Errors are thrown as Promise rejections — they never crash the Node.js process. For the build methods, napi's own argument conversion is the exception: an argument of the wrong type, or an unknown enum value, throws synchronously. The cache maintenance methods read their arguments themselves and always reject, with their own codes (see [Cache Maintenance](#cache-maintenance)). `SiteInventory` is synchronous: it reads its arguments itself and throws, with its own codes (see [Site Inventory](#site-inventory)). `SiteManager`'s methods read their arguments themselves and always reject, also when reading an argument throws (a getter, a `Proxy` trap: `InvalidArg`, `an argument threw while it was read: …`); `classifyWp` throws the same (see [Site Manager](#site-manager)).
 
 ```ts
 try {
@@ -611,6 +750,9 @@ main().catch(console.error);
 - **`types.rs`** — All JS-compatible types: `JsBuildOutput`, `JsBuildEvent`, `JsBuildPhase`, etc.
 - **`progress.rs`** — Bridges `ProgressReporter` trait to a JS callback via `ThreadsafeFunction`.
 - **`error.rs`** — Converts `apvm_core::Error` to `napi::Error` with appropriate status codes.
+- **`sites_inventory.rs`** — `SiteInventory`, over `apvm_sites::inventory::io` (tracked loads, guarded saves, locked updates).
+- **`sites_types.rs`** / **`sites_input.rs`** — The inventory's JS records, and the strict reading of JS arguments into them.
+- **`sites.rs`** — `SiteManager`, over `apvm_sites::SiteManager` (probe, list, status, plan, apply, run); **`sites_query.rs`** / **`sites_lifecycle.rs`** / **`sites_install.rs`** its arguments (`install`'s options and its `JsPackage`; zips inspected by `apvm_sites::ops::staging::inspect_all`, as the CLI's), **`sites_report.rs`** / **`sites_lifecycle_report.rs`** its reports (lifecycle words and kinds from `apvm_sites::ops::words`), **`sites_progress.rs`** its events (`ThreadsafeFunction`); **`sites_run.rs`** / **`sites_run_report.rs`** `runWp`'s and `classifyWp`'s arguments and report (`JsNote` shared with the lifecycle reports); **`sites_install_build.rs`** `apvm.installBuild()` (core's `deploy`: `declared_packages`, `build_package`, `BuiltPackages::bind_gated`).
 
 ## Dependencies
 
@@ -623,6 +765,7 @@ main().catch(console.error);
 | [apvm-core](../core/README.md)              | workspace | Core build and git logic          |
 | [apvm-config](../config/)                    | workspace | Configuration types               |
 | [apvm-storage](../storage/)                  | workspace | Artifact storage                  |
+| [apvm-sites](../sites/README.md)            | workspace | Site inventory and remote sites   |
 
 ## Building
 
@@ -640,6 +783,6 @@ npm run build:debug
 npm test
 ```
 
-Tests use [Vitest](https://vitest.dev/) and cover instance creation, token methods, project listing, build error handling, and a full end-to-end build of WP Rocket.
+Tests use [Vitest](https://vitest.dev/) and cover instance creation, token methods, project listing, build error handling, a full end-to-end build of WP Rocket, the cache, and the sites surface (`sites*.test.ts`: inventory, probe/list/status, lifecycle, install, `installBuild`, multisite, `runWp`) against hermetic fake sites ([`__tests__/sites-lab.ts`](../../__tests__/sites-lab.ts), at the repository root). [`__tests__/setup.ts`](../../__tests__/setup.ts) points `APVM_CACHE_DIR` and `APVM_INVENTORY` at temp paths for every file. Rust unit tests: `cargo test -p apvm-napi`.
 
 For full TypeScript type definitions, see [`index.d.ts`](../../index.d.ts) in the repository root.

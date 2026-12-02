@@ -1,0 +1,408 @@
+#!/bin/sh
+#
+# fake-ssh — a stand-in for the OpenSSH client in apvm's hermetic tests
+# (docs/plans/site-deployment.md §12, P3.3). Point `defaults.ssh.binary` at it.
+#
+# It takes the argv apvm's SSH transport builds and runs the remote command on
+# this machine, through `sh -c`, the way sshd runs it through the login shell:
+# in a new session (its own process group: a script's guard signals its whole
+# group, which must not reach the test runner), stdin, stdout and stderr pass
+# through, and the exit status is the command's. The session comes from
+# util-linux `setsid`, else python3 (macOS has no `setsid`).
+#
+#   fake-ssh -F CONFIG [-l USER] [-p PORT] [-J HOPS] -- HOST COMMAND
+#   fake-ssh -F CONFIG -N [-l USER] [-p PORT] [-J HOPS] -- HOST
+#                                a master's starter: with `ControlMaster auto`, starts a
+#                                stand-in master (python3) on CONFIG's expanded
+#                                `ControlPath` (`%C` read as FAKE_HASH), which says
+#                                hello to every connection as OpenSSH's does and ends
+#                                after 15 s without one (`ControlPersist 15s`), then
+#                                exits 0 once the socket is there; directives apply
+#                                as to a call (`fail`, `stall`, …)
+#   fake-ssh -F CONFIG -O CTL [-l USER] [-p PORT] [-J HOPS] -- HOST
+#                                a control command (`check`, `stop`, …) to a master:
+#                                with `log`, appends `control: CTL` and the argv as
+#                                received (`arg:` lines) to the log; `check` exits 0
+#                                when the master is marked live or `master live` is
+#                                set, never answers with `master stuck` (as OpenSSH
+#                                with a stopped master), else exits 255 (no master)
+#   fake-ssh -F CONFIG [-N] -G [-l USER] [-p PORT] [-J HOPS] -- HOST [COMMAND]
+#                                prints `user`, `hostname`, `port`, `controlpath`
+#                                (expanded as above), and `proxyjump HOPS` with `-J`,
+#                                `proxycommand CMD` with `#fake-ssh: proxy-command
+#                                CMD`; with a COMMAND and `#fake-ssh: command-host H`
+#                                (OpenSSH 10's `Match command`), `hostname H`
+#   fake-ssh [-T] -F none -G HOST
+#                                prints ssh's compiled-in defaults, as OpenSSH does:
+#                                those of 10.3p1, or, when run through a link whose
+#                                name ends in `-old`, those of a client like 8.2p1
+#                                (no `sessiontype`, `stdinnull`, `forkafterauthentication`,
+#                                `channeltimeout`; `updatehostkeys false`); through a
+#                                link whose name ends in `-sysconf`, the link's directory
+#                                is ssh's configuration directory (its `ssh_config` is
+#                                the system-wide one). Without `-T` it first prints
+#                                OpenSSH's pseudo-terminal notice on stderr, as ssh does
+#                                when stdin is not a terminal
+#
+# Behavior comes from `#fake-ssh: KEY VALUE` lines in CONFIG or in a file it
+# Includes (one level), so each test sets its own through its ssh_config_file:
+#
+#   #fake-ssh: log FILE      append the argv (`arg: …` lines), the directory it
+#                            runs in (`cwd: …`), CONFIG's mode (`mode: 600`), that
+#                            directory's mode and entries (`dir: 700 NAME…`) and
+#                            CONFIG's text (`config:` … `end`) to FILE
+#   #fake-ssh: env FILE      write the environment the command gets to FILE
+#   #fake-ssh: fail CLASS    print what OpenSSH prints for CLASS and exit 255,
+#                            running nothing: auth, host-key-unknown,
+#                            host-key-changed, refused, dns, timeout; `lost`
+#                            runs the command, then reports a dropped connection
+#   #fake-ssh: path DIR      run the remote command with PATH=DIR only, as a server's
+#                            login environment would give it (DIR holds the
+#                            programs a test lets the server have: fake-sudo as
+#                            `sudo`, fake-wp as `wp`, links to real tools)
+#   #fake-ssh: stall SECS    wait SECS seconds before anything runs, as a call
+#                            stalled on a dead master does
+#   #fake-ssh: master live   `-O check` finds a live master (exit 0)
+#   #fake-ssh: master stuck  a stopped master as 9.6+ meets it: `-O check` hangs,
+#                            and a call whose `ControlPath` is not `none` first
+#                            prints `muxclient: master hello exchange failed`
+#   #fake-ssh: master hang   a stopped master as OpenSSH before 9.6 meets it:
+#                            `-O check` hangs, and a call whose `ControlPath`
+#                            is not `none` hangs past any call's timeout
+#   #fake-ssh: race yes      a starter loses the race to another process's
+#                            master: prints OpenSSH's `ControlSocket … already
+#                            exists, disabling multiplexing`, marks the master
+#                            live and waits until killed, as a plain `ssh -N`
+#                            would
+#   #fake-ssh: host-key new  the host key is new: with `StrictHostKeyChecking
+#                            accept-new` it is recorded in the first
+#                            UserKnownHostsFile (with OpenSSH's notice), else
+#                            the call fails as host-key-unknown
+#
+# Messages are OpenSSH's (captured with 9.6p1–10.3p1), lines ended by CR LF as
+# ssh ends them. POSIX sh only; never edited by tests (exec'ing a file being
+# written fails with ETXTBSY on Linux).
+#
+# Speed matters: apvm bounds `ssh -G` and `ssh -O` with timeouts meant for the real
+# ssh, one quick process. So settings are read once with shell builtins: a busy
+# machine makes each extra subprocess cost tens of milliseconds.
+set -u
+
+nl='
+'
+received=""
+for arg in "$@"; do received="${received}arg: $arg$nl"; done
+received=${received%"$nl"}
+config="" user="" port="" jump="" print_defaults=0 no_tty=0 control="" no_command=0
+while [ $# -gt 0 ]; do
+	case $1 in
+	-T) no_tty=1; shift ;;
+	-F) config=$2; shift 2 ;;
+	-l) user=$2; shift 2 ;;
+	-p) port=$2; shift 2 ;;
+	-J) jump=$2; shift 2 ;;
+	-N) no_command=1; shift ;;
+	-o) shift 2 ;;
+	-O) control=$2; shift 2 ;;
+	-G) print_defaults=1; shift ;;
+	--) shift; break ;;
+	-*) printf 'fake-ssh: unknown option %s\r\n' "$1" >&2; exit 255 ;;
+	*) break ;;
+	esac
+done
+host=${1:-}
+[ $# -gt 0 ] && shift
+command=$*
+
+# say LINE... — prints each LINE to stderr, ended by CR LF.
+say() {
+	for line in "$@"; do printf '%s\r\n' "$line" >&2; done
+}
+
+if [ "$print_defaults" = 1 ] && [ "$config" = none ]; then
+	[ "$no_tty" = 1 ] || say "Pseudo-terminal will not be allocated because stdin is not a terminal."
+	printf 'user %s\nport 22\n' "$(id -un)"
+	case $0 in
+	*-old) printf 'updatehostkeys false\n' ;;
+	*) printf 'sessiontype default\nstdinnull no\nforkafterauthentication no\nchanneltimeout none\nupdatehostkeys true\n' ;;
+	esac
+	case $0 in
+	*-sysconf) printf 'globalknownhostsfile %s/ssh_known_hosts\n' "$(dirname -- "$0")" ;;
+	*) printf 'globalknownhostsfile /etc/ssh/ssh_known_hosts /etc/ssh/ssh_known_hosts2\n' ;;
+	esac
+	exit 0
+fi
+if [ -z "$config" ] || [ ! -f "$config" ]; then
+	say "Can't open user config file $config: No such file or directory"
+	exit 255
+fi
+
+# The directives (`d_KEY`, `-` read as `_`) and the options of CONFIG's the fake uses
+# (`o_NAME`); empty when not given.
+d_log="" d_env="" d_fail="" d_path="" d_stall="" d_master="" d_race="" d_host_key=""
+d_proxy_command="" d_command_host=""
+o_control_path="" o_control_master="" o_strict="" o_known_hosts=""
+
+# first VAR VALUE — sets VAR to VALUE unless a value came first (the first wins, as in
+# ssh). VAR is always one of the names above.
+first() {
+	eval "[ -n \"\$$1\" ] || $1=\$2"
+}
+
+# read_directives FILE — records FILE's `#fake-ssh: KEY VALUE` lines.
+read_directives() {
+	while IFS= read -r line || [ -n "$line" ]; do
+		case $line in
+		'#fake-ssh: '*' '*) ;;
+		*) continue ;;
+		esac
+		pair=${line#'#fake-ssh: '}
+		value=${pair#* }
+		case ${pair%% *} in
+		log) first d_log "$value" ;;
+		env) first d_env "$value" ;;
+		fail) first d_fail "$value" ;;
+		path) first d_path "$value" ;;
+		stall) first d_stall "$value" ;;
+		master) first d_master "$value" ;;
+		race) first d_race "$value" ;;
+		host-key) first d_host_key "$value" ;;
+		proxy-command) first d_proxy_command "$value" ;;
+		command-host) first d_command_host "$value" ;;
+		esac
+	done <"$1"
+}
+
+# read_config — records CONFIG's options, then the directives of CONFIG and of each
+# existing file it Includes, in that order.
+read_config() {
+	includes=""
+	while IFS= read -r line || [ -n "$line" ]; do
+		case $line in
+		'ControlPath '*) first o_control_path "${line#ControlPath }" ;;
+		'ControlMaster '*) first o_control_master "${line#ControlMaster }" ;;
+		'StrictHostKeyChecking '*) first o_strict "${line#StrictHostKeyChecking }" ;;
+		'UserKnownHostsFile '*) first o_known_hosts "${line#UserKnownHostsFile }" ;;
+		'Include "'*'"')
+			included=${line#'Include "'}
+			includes="$includes${included%'"'}$nl"
+			;;
+		esac
+	done <"$config"
+	read_directives "$config"
+	while [ -n "$includes" ]; do
+		included=${includes%%"$nl"*}
+		includes=${includes#*"$nl"}
+		if [ -f "$included" ]; then read_directives "$included"; fi
+	done
+}
+
+# unpercent TEXT — sets `unpercented` to TEXT with each `%%` read as `%`.
+unpercent() {
+	unpercented="" rest=$1
+	while :; do
+		case $rest in
+		*%%*)
+			unpercented="$unpercented${rest%%"%%"*}%"
+			rest=${rest#*"%%"}
+			;;
+		*) break ;;
+		esac
+	done
+	unpercented=$unpercented$rest
+}
+
+# mode_of PATH — prints PATH's permission bits in octal (GNU or BSD stat).
+mode_of() {
+	stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"
+}
+
+# entries — prints ` NAME` for each entry of the current directory. A pattern that
+# matches nothing stays as it is (`.*` too, in a bash 5.2+ /bin/sh, whose `.*` skips
+# `.` and `..`).
+entries() {
+	for entry in .* *; do
+		case $entry in
+		. | .. | '.*' | '*') ;;
+		*) printf ' %s' "$entry" ;;
+		esac
+	done
+}
+
+# The `%C` fake-ssh expands: 40 hex digits, like OpenSSH's SHA-1.
+FAKE_HASH=0123456789abcdef0123456789abcdef01234567
+
+read_config
+
+# The socket: CONFIG's `ControlPath`, unquoted and expanded (the first `%C`, then
+# every `%%`).
+socket=$o_control_path
+case $socket in '"'*'"')
+	socket=${socket#'"'}
+	socket=${socket%'"'}
+	;;
+esac
+case $socket in *%C*) socket=${socket%%"%C"*}$FAKE_HASH${socket#*"%C"} ;; esac
+unpercent "$socket"
+socket=$unpercented
+
+if [ "$print_defaults" = 1 ]; then
+	shown=$host
+	[ -n "$command" ] && [ -n "$d_command_host" ] && shown=$d_command_host
+	printf 'user %s\nhostname %s\nport %s\n' "${user:-$(id -un)}" "$shown" "${port:-22}"
+	printf 'controlpath %s\n' "$socket"
+	[ -n "$jump" ] && printf 'proxyjump %s\n' "$jump"
+	[ -n "$d_proxy_command" ] && printf 'proxycommand %s\n' "$d_proxy_command"
+	exit 0
+fi
+
+if [ -n "$control" ]; then
+	[ -n "$d_log" ] && printf 'control: %s\n%s\n' "$control" "$received" >>"$d_log"
+	[ "$control" != check ] && exit 0
+	case $d_master in
+	live) exit 0 ;;
+	stuck | hang) sleep 30; exit 255 ;;
+	esac
+	if [ -e "$socket" ]; then
+		say "Master running (pid=1)"
+		exit 0
+	fi
+	say "Control socket connect($socket): No such file or directory"
+	exit 255
+fi
+
+shown_host=$host
+[ -n "$port" ] && [ "$port" != 22 ] && shown_host="[$host]:$port"
+
+log=$d_log
+if [ -n "$log" ]; then
+	{
+		if [ "$no_command" = 1 ]; then printf 'run: -N\n'; else printf 'run: %s\n' "$command"; fi
+		for arg in -F "$config" ${user:+-l "$user"} ${port:+-p "$port"} -- "$host" "$command"; do
+			printf 'arg: %s\n' "$arg"
+		done
+		printf 'cwd: %s\n' "$(pwd -P)"
+		printf 'mode: %s\n' "$(mode_of "$config")"
+		printf 'dir: %s%s\n' "$(mode_of .)" "$(entries)"
+		echo "config:"
+		cat "$config"
+		echo "end"
+	} >>"$log"
+fi
+[ -n "$d_env" ] && env >"$d_env"
+
+if [ "$d_host_key" = new ]; then
+	if [ "$o_strict" = accept-new ]; then
+		# The first path, unquoted (as ssh reads a quoted one), `%%` read as `%`.
+		known=$o_known_hosts
+		case $known in '"'*'"'*)
+			known=${known#'"'}
+			known=${known%%'"'*}
+			;;
+		esac
+		unpercent "$known"
+		known=$unpercented
+		printf '%s ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeFakeFakeFakeFakeFakeFakeFakeFakeFake\n' \
+			"$shown_host" >>"$known" || { say "Failed to add the host to the list of known hosts ($known)."; }
+		say "Warning: Permanently added '$shown_host' (ED25519) to the list of known hosts."
+	else
+		say "No ED25519 host key is known for $shown_host and you have requested strict checking." \
+			"Host key verification failed."
+		exit 255
+	fi
+fi
+
+[ -n "$d_stall" ] && sleep "$d_stall"
+remote_path=$d_path
+fail_class=$d_fail
+
+# The program that starts the remote command in a new session, resolved before PATH
+# may change: `setsid` keeps the pid (the fake is never a group leader).
+if session=$(command -v setsid); then
+	set -- "$session"
+else
+	set -- "$(command -v python3)" -I -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])'
+fi
+
+# run_remote — runs the remote command in a new session, with PATH=DIR only under
+# `path DIR` (set here, not earlier, so the fake itself keeps its own tools).
+run_remote() {
+	[ -n "$remote_path" ] && PATH=$remote_path && export PATH
+	"$@" sh -c "$command"
+}
+
+case $fail_class in
+"") ;;
+auth) say "${user:-$(id -un)}@$host: Permission denied (publickey)."; exit 255 ;;
+host-key-unknown)
+	say "No ED25519 host key is known for $shown_host and you have requested strict checking." \
+		"Host key verification failed."
+	exit 255
+	;;
+host-key-changed)
+	say "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@" \
+		"@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @" \
+		"@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@" \
+		"IT IS POSSIBLE THAT SOMEONE IS DOING SOMETHING NASTY!" \
+		"Host key for $shown_host has changed and you have requested strict checking." \
+		"Host key verification failed."
+	exit 255
+	;;
+refused) say "ssh: connect to host $host port ${port:-22}: Connection refused"; exit 255 ;;
+dns) say "ssh: Could not resolve hostname $host: Name or service not known"; exit 255 ;;
+timeout) say "ssh: connect to host $host port ${port:-22}: Connection timed out"; exit 255 ;;
+lost)
+	run_remote "$@"
+	say "Connection to $host closed by remote host."
+	exit 255
+	;;
+*) say "fake-ssh: unknown failure class"; exit 255 ;;
+esac
+
+# serve_master PATH — a stand-in master on the Unix socket PATH, in the background: it
+# says hello (OpenSSH's first 4 bytes) to every connection, and ends, removing PATH,
+# after 15 s without one (`ControlPersist 15s`). Returns once PATH is a socket, as
+# ssh's starter exits once its master listens, or once the master is gone (it could
+# not start): never on a timer, which a busy machine would outrun.
+serve_master() {
+	python3 -I -c '
+import os, socket, sys
+path = sys.argv[1]
+server = socket.socket(socket.AF_UNIX)
+server.bind(path)
+server.listen(16)
+server.settimeout(15)
+while True:
+    try:
+        client, _ = server.accept()
+    except socket.timeout:
+        break
+    client.sendall(b"\0\0\0\x15")
+    client.close()
+os.unlink(path)' "$1" </dev/null >/dev/null 2>&1 &
+	master=$!
+	# `kill -0` fails once the shell has reaped an exited master.
+	while [ ! -S "$1" ] && kill -0 "$master" 2>/dev/null; do
+		sleep 0.02
+	done
+}
+
+if [ "$no_command" = 1 ]; then
+	if [ "$o_control_master" = auto ]; then
+		rm -f "$socket"
+		serve_master "$socket"
+	fi
+	if [ "$d_race" = yes ]; then
+		say "ControlSocket $socket already exists, disabling multiplexing"
+		# Until killed, as a plain `ssh -N` (apvm must stop it).
+		sleep 3600
+	fi
+	exit 0
+fi
+if [ "$o_control_path" != none ]; then
+	[ "$d_master" = stuck ] && say "muxclient: master hello exchange failed"
+	# Past any call's timeout, as OpenSSH before 9.6 hangs (apvm must bypass it).
+	[ "$d_master" = hang ] && sleep 3600
+fi
+[ -n "$remote_path" ] && PATH=$remote_path && export PATH
+exec "$@" sh -c "$command"

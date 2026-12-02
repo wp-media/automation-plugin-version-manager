@@ -1,0 +1,306 @@
+#!/bin/sh
+#
+# fake-wp — a stand-in for WP-CLI in apvm's hermetic tests
+# (docs/plans/site-deployment.md §12, P4.2), over a state directory in the site.
+# Link it as `wp` into the directory a test puts on the remote command's PATH
+# (fake-ssh's `path` directive).
+#
+#   wp [--skip-packages] [--exec=CODE] [--allow-root] --path=ROOT [--url=URL] [--user=USER] ARGS...
+#
+# `--user=USER` may also come anywhere in ARGS, as WP-CLI allows.
+#
+# State lives in ROOT/.fake-wp/:
+#
+#   facts.json        what `eval` prints (the site facts snippet's JSON without its `wp_user`
+#                     key, no newline); fake-wp adds `wp_user` from `users`
+#   users             one `ID LOGIN ELIGIBLE(0|1)` line per WordPress user, by ID (default:
+#                     `1 admin 1`); the pick is the first eligible line
+#   not-installed     `eval` fails as WP-CLI does without database tables
+#   plugins.json      what `plugin list` prints (one line, WP-CLI's JSON rows; default `[]`)
+#   version           the version `cli version` prints (default 2.12.0)
+#   plugins           one `SLUG STATUS` line per plugin (file SLUG/SLUG.php, version 1.0);
+#                     the plugin commands below read and change it
+#   network-only      one SLUG per line: the plugins whose header says `Network: true`
+#   subsites          one `ID SLUG…` line per other site of a multisite network (facts.json
+#                     `"multisite":true`; ID ≥ 2, URL http://lab.test/s<ID>/) with the slugs it
+#                     activated on its own; the main site (1) has the `active` ones
+#   boot-fails        `option get siteurl` fails as WordPress's fatal handler does
+#   log               every call's arguments are appended here, one `arg: …` line
+#                     each, then `user: …` (`--user`'s value, or `none`), `allow-root: …`,
+#                     `env: WP_CLI_CONFIG_PATH=… WP_CLI_REQUIRE=…` and `end`
+#
+# Commands (WP-CLI 2.12.0's messages and statuses, plan §3.5):
+#
+#   cli version       `WP-CLI <version>`
+#   eval CODE …       ROOT without wp-includes/version.php: "This does not seem to be a
+#                     WordPress installation." (exit 1); `not-installed`: "The site you
+#                     have requested is not installed." (exit 1); a `--user` that matches
+#                     no ID or login: "Invalid user ID, email or login: '<v>'" (exit 1);
+#                     else facts.json plus `wp_user` (`--user` is the current user); the
+#                     PLUGIN_HEADERS snippet (code with `is_network_only_plugin(`): one
+#                     `{file_hex, network}` row per `plugins` line; the SUBSITE_ACTIVATIONS
+#                     snippet (code with `$wpdb->blogs`): `Error: not a multisite` (exit 1) on
+#                     a single site, else site 1 and `subsites`, `current` the site `--url`
+#                     names (else 1)
+#   plugin list …     plugins.json and a newline when it exists, else the `plugins` lines
+#                     as `--format=json` rows, else `[]` (the arguments are only logged)
+#   plugin get S      `{"name":"S","requires_plugins":""}`; not installed: exit 1
+#   plugin activate|deactivate|uninstall [--skip-delete]|delete S [--network]
+#                     changes `plugins`; not installed: exit 1; `deactivate` with the `--url`
+#                     of a `subsites` site changes only that site's line (not active there:
+#                     WP-CLI's "isn't active" warning, exit 0)
+#   plugin install ZIP [--force]
+#                     adds `SLUG inactive` to `plugins` and writes ROOT's
+#                     wp-content/plugins/SLUG/SLUG.php (SLUG: the folder of the zip's first
+#                     entry, whose name its first local header holds verbatim); installed:
+#                     WP-CLI's refusal (exit 1) without --force, status kept with it
+#   option get siteurl
+#                     `http://lab.test`, or with `boot-fails` the critical error (exit 1)
+#   anything else     "'<command>' is not a registered wp command." (exit 1)
+#
+# As uid 0 without --allow-root it refuses to run, as WP-CLI does. POSIX sh only;
+# never edited by tests.
+#
+# Simplified on purpose (what apvm's hermetic tests do not need): every plugin is
+# SLUG/SLUG.php at version 1.0 requiring nothing; no plugin code or uninstall routine
+# runs; files are written only by `plugin install`, never removed. On a multisite the
+# main site's own activations are exactly its `active` lines (`active-network` ones are
+# not also in its own list), `--network` simply sets `active-network` (WP-CLI also drops
+# the site's own entry, so the outcome matches), a network-only plugin activated without
+# `--network` stays `active` (WP-CLI would network-activate it; apvm always passes the
+# flag), and only `deactivate` acts on a subsite's `--url` (any other command, or an
+# unknown site's URL, acts on the main site; WordPress would route an unknown path there
+# too).
+set -u
+
+PATH=/usr/bin:/bin
+root="" allow_root=0 user="" url=""
+while [ $# -gt 0 ]; do
+	case $1 in
+	--skip-packages | --exec=*) shift ;;
+	--allow-root) allow_root=1; shift ;;
+	--path=*) root=${1#--path=}; shift ;;
+	--url=*) url=${1#--url=}; shift ;;
+	--user=*) user=${1#--user=}; shift ;;
+	*) break ;;
+	esac
+done
+# WP-CLI reads global parameters anywhere, after the command too.
+for arg in "$@"; do
+	case $arg in
+	--user=*) user=${arg#--user=} ;;
+	--url=*) url=${arg#--url=} ;;
+	esac
+done
+# The other site `--url` names (`http://lab.test/s<ID>/` listed in `subsites`), else empty.
+subsite=""
+case $url in
+http://lab.test/s*/)
+	id=${url#http://lab.test/s}
+	id=${id%/}
+	case $id in
+	'' | *[!0-9]*) ;;
+	*) awk -v id="$id" '$1 == id { found = 1 } END { exit !found }' \
+		"$root/.fake-wp/subsites" 2>/dev/null && subsite=$id ;;
+	esac
+	;;
+esac
+
+# hex TEXT — TEXT's bytes in lowercase hexadecimal, as the multisite snippets print files.
+hex() {
+	printf '%s' "$1" | od -An -tx1 | tr -d ' \n'
+}
+
+# hex_files SLUG… — each SLUG/SLUG.php as a quoted hex JSON string, comma-separated.
+hex_files() {
+	sep=''
+	for slug in "$@"; do
+		printf '%s"%s"' "$sep" "$(hex "$slug/$slug.php")"
+		sep=','
+	done
+}
+
+state="$root/.fake-wp"
+if [ -d "$state" ]; then
+	{
+		for arg in "$@"; do printf 'arg: %s\n' "$arg"; done
+		printf 'user: %s\n' "${user:-none}"
+		printf 'allow-root: %s\n' "$allow_root"
+		printf 'env: WP_CLI_CONFIG_PATH=%s WP_CLI_REQUIRE=%s\n' \
+			"${WP_CLI_CONFIG_PATH-unset}" "${WP_CLI_REQUIRE-unset}"
+		echo end
+	} >>"$state/log"
+fi
+
+if [ "$(id -u)" = 0 ] && [ "$allow_root" = 0 ]; then
+	echo "Error: YIKES! It looks like you're running this as root." >&2
+	exit 1
+fi
+
+case "${1:-} ${2:-}" in
+"cli version")
+	version=2.12.0
+	[ -f "$state/version" ] && version=$(cat "$state/version")
+	printf 'WP-CLI %s\n' "$version"
+	;;
+eval\ *)
+	if [ ! -f "$root/wp-includes/version.php" ]; then
+		printf '%s\n' "Error: This does not seem to be a WordPress installation." \
+			"The used path is: $root/" \
+			"Pass --path=\`path/to/wordpress\` or run \`wp core download\`." >&2
+		exit 1
+	fi
+	if [ -f "$state/not-installed" ]; then
+		printf '%s\n' "Error: The site you have requested is not installed." \
+			"Run \`wp core install\` to create database tables." >&2
+		exit 1
+	fi
+	users=$(cat "$state/users" 2>/dev/null) || users='1 admin 1'
+	# The current user: an ID first, then a login (WP-CLI's order); 0 without --user.
+	current=$(printf '%s\n' "$users" | awk -v u="$user" '
+		u == "" { exit }
+		$1 == u { print; found = 1; exit }
+		{ by_login[$2] = $0 }
+		END { if (u != "" && !found) { if (u in by_login) print by_login[u]; else print "unknown" } }')
+	if [ "$current" = unknown ]; then
+		echo "Error: Invalid user ID, email or login: '$user'" >&2
+		exit 1
+	fi
+	# The snippets are told by their text (`$wpdb` is not an expansion here).
+	# shellcheck disable=SC2016
+	case ${2:-} in
+	*'is_network_only_plugin('*)
+		printf '['
+		sep=''
+		while read -r slug status; do
+			[ -n "$slug" ] || continue
+			network=false
+			grep -qx "$slug" "$state/network-only" 2>/dev/null && network=true
+			printf '%s{"file_hex":"%s","network":%s}' "$sep" "$(hex "$slug/$slug.php")" "$network"
+			sep=','
+		done <"$state/plugins"
+		printf ']'
+		exit 0
+		;;
+	*'$wpdb->blogs'*)
+		if ! grep -q '"multisite":true' "$state/facts.json"; then
+			echo "Error: not a multisite" >&2
+			exit 1
+		fi
+		# shellcheck disable=SC2046 # one word per slug
+		main=$(hex_files $(awk '$2 == "active" { print $1 }' "$state/plugins" 2>/dev/null))
+		printf '{"current":%s,"sites":[{"id":1,"url":"http://lab.test/","active_hex":[%s]}' \
+			"${subsite:-1}" "$main"
+		if [ -f "$state/subsites" ]; then
+			while read -r id slugs; do
+				[ -n "$id" ] || continue
+				# shellcheck disable=SC2086 # one word per slug
+				printf ',{"id":%s,"url":"http://lab.test/s%s/","active_hex":[%s]}' \
+					"$id" "$id" "$(hex_files $slugs)"
+			done <"$state/subsites"
+		fi
+		printf ']}'
+		exit 0
+		;;
+	esac
+	pick=$(printf '%s\n' "$users" | awk '$3 == 1 { print; exit }')
+	# `ID LOGIN ELIGIBLE` lines → the JSON fields; no line → no user.
+	cur=$(printf '%s\n' "$current" | awk 'NF == 3 { printf "\"current\":%s,\"current_login\":\"%s\",\"current_eligible\":%s", $1, $2, ($3 == 1 ? "true" : "false"); found = 1 }
+		END { if (!found) printf "\"current\":0,\"current_login\":null,\"current_eligible\":false" }')
+	pk=$(printf '%s\n' "$pick" | awk 'NF == 3 { printf "\"pick\":%s,\"pick_login\":\"%s\"", $1, $2; found = 1 }
+		END { if (!found) printf "\"pick\":null,\"pick_login\":null" }')
+	facts=$(cat "$state/facts.json")
+	printf '%s,"wp_user":{%s,%s}}' "${facts%\}}" "$cur" "$pk"
+	;;
+"plugin list")
+	if [ -f "$state/plugins.json" ]; then
+		cat "$state/plugins.json"
+		echo
+		exit 0
+	fi
+	printf '['
+	sep=''
+	if [ -f "$state/plugins" ]; then
+		while read -r slug status; do
+			[ -n "$slug" ] || continue
+			printf '%s{"name":"%s","status":"%s","version":"1.0","file":"%s/%s.php","title":"%s"}' \
+				"$sep" "$slug" "$status" "$slug" "$slug" "$slug"
+			sep=','
+		done <"$state/plugins"
+	fi
+	printf ']\n'
+	;;
+plugin\ get | plugin\ activate | plugin\ deactivate | plugin\ uninstall | plugin\ delete)
+	verb=$2 slug=${3:-}
+	if ! grep -q "^$slug " "$state/plugins" 2>/dev/null; then
+		echo "Error: The '$slug' plugin could not be found." >&2
+		exit 1
+	fi
+	network=0 skip_delete=0
+	for arg in "$@"; do
+		case $arg in
+		--network) network=1 ;;
+		--skip-delete) skip_delete=1 ;;
+		esac
+	done
+	if [ "$verb" = deactivate ] && [ -n "$subsite" ]; then
+		if ! awk -v id="$subsite" -v s="$slug" '$1 == id { for (i = 2; i <= NF; i++) if ($i == s) found = 1 } END { exit !found }' "$state/subsites"; then
+			echo "Success: Plugin already deactivated."
+			echo "Warning: Plugin '$slug' isn't active." >&2
+			exit 0
+		fi
+		awk -v id="$subsite" -v s="$slug" '$1 == id { line = $1; for (i = 2; i <= NF; i++) if ($i != s) line = line " " $i; print line; next } { print }' \
+			"$state/subsites" >"$state/subsites.new" && mv "$state/subsites.new" "$state/subsites"
+		echo "Success: Deactivated 1 of 1 plugins."
+		exit 0
+	fi
+	case $verb in
+	get) printf '{"name":"%s","requires_plugins":""}\n' "$slug"; exit 0 ;;
+	activate) new=active; [ "$network" = 1 ] && new=active-network ;;
+	deactivate) new=inactive ;;
+	uninstall) new=absent; [ "$skip_delete" = 1 ] && new=inactive ;;
+	delete) new=absent ;;
+	esac
+	awk -v s="$slug" -v n="$new" '$1 == s { if (n != "absent") print s, n; next } { print }' \
+		"$state/plugins" >"$state/plugins.new" && mv "$state/plugins.new" "$state/plugins"
+	echo "Success: $verb $slug."
+	;;
+"plugin install")
+	zip=${3:-}
+	force=0
+	for arg in "$@"; do
+		case $arg in --force) force=1 ;; esac
+	done
+	slug=$(LC_ALL=C grep -ao '[A-Za-z0-9_.-]*/' "$zip" 2>/dev/null | head -n 1)
+	slug=${slug%/}
+	if [ -z "$slug" ]; then
+		echo "Error: The package could not be installed. PCLZIP_ERR_BAD_FORMAT (-10)" >&2
+		exit 1
+	fi
+	echo "Unpacking the package..."
+	if grep -q "^$slug " "$state/plugins" 2>/dev/null; then
+		if [ "$force" = 0 ]; then
+			echo "Warning: Destination folder already exists. \"$root/wp-content/plugins/$slug/\"" >&2
+			echo "Error: No plugins installed." >&2
+			exit 1
+		fi
+	else
+		echo "$slug inactive" >>"$state/plugins"
+	fi
+	mkdir -p "$root/wp-content/plugins/$slug" &&
+		printf '<?php\n' >"$root/wp-content/plugins/$slug/$slug.php" || exit 1
+	echo "Plugin installed successfully."
+	echo "Success: Installed 1 of 1 plugins."
+	;;
+"option get")
+	if [ -f "$state/boot-fails" ]; then
+		echo "Error: There has been a critical error on this website." >&2
+		exit 1
+	fi
+	echo "http://lab.test"
+	;;
+*)
+	echo "Error: '${1:-}' is not a registered wp command. See 'wp help' for available commands." >&2
+	exit 1
+	;;
+esac
