@@ -1,33 +1,146 @@
-# apvm site inventory — servers, sites, groups
+# apvm sites — inventory, setup and `apvm wp`
 
-apvm keeps the WordPress sites it can deploy to in a **site inventory**: SSH
-**servers**, the WordPress **sites** on them, and **groups** of sites, plus
-default SSH settings every server inherits. This release ships the server,
-site and group commands (`apvm server …`, `apvm site …`, `apvm group …`)
-the read-only plugin commands, `apvm wp list`, `apvm wp status`,
-`apvm wp is-installed` and `apvm wp is-active`, `apvm wp install`
-(zips and apvm builds) / `activate` / `deactivate` / `uninstall` /
-`reset` / `delete`, which change plugins, `apvm wp ownership`, which
-checks and repairs plugin files' ownership, and `apvm wp run`, any
-WP-CLI command.
+apvm manages WordPress plugins on remote sites over SSH. It keeps them in a
+**site inventory**: SSH **servers**, the WordPress **sites** on them,
+**groups** of sites, and default SSH settings every server inherits
+(`apvm server …`, `apvm site …`, `apvm group …`). `apvm wp …` lists,
+checks, installs (zips and apvm builds), activates, deactivates,
+uninstalls, resets and deletes plugins there, checks and repairs their
+files' ownership, and runs any WP-CLI command.
 
-Only the connection tests and `apvm wp` connect to your servers: `apvm
-server test`, `apvm site test`, the test `server add` / `site add` run
-before saving (see
-[Connection tests](#connection-tests--server-test-site-test-and-add)),
-[`apvm wp list`](#apvm-wp-list--plugins-on-sites),
-[`apvm wp status`](#apvm-wp-status--is-installed--is-active--assertions)
-(all read-only),
-[`apvm wp activate | deactivate`](#apvm-wp-activate--deactivate--change-plugins),
-[`apvm wp uninstall | reset | delete`](#apvm-wp-uninstall--reset--delete--remove-plugins),
-[`apvm wp install`](#apvm-wp-install--install-plugin-zips-and-apvm-builds),
-[`apvm wp ownership`](#apvm-wp-ownership--owner-group-and-group-bits),
-[`apvm wp run`](#apvm-wp-run--any-wp-cli-command) and
-[`apvm site unlock`](#site-unlock).
-Every other inventory command reads or edits the file only. Removing a site, a server or a group changes nothing on the machine
-itself. Like every apvm command run on a
-terminal, it may check GitHub for a newer apvm in the background
-(`APVM_NO_UPDATE_CHECK=1` turns that off).
+Only these connect to your servers: the
+[connection tests](#connection-tests--server-test-site-test-and-add)
+(`server test`, `site test`, and the test `server add` / `site add` run
+before saving), [`apvm site unlock`](#site-unlock) and every `apvm wp`
+command: [`list`](#apvm-wp-list--plugins-on-sites) and
+[`status | is-installed | is-active`](#apvm-wp-status--is-installed--is-active--assertions)
+(read-only), [`activate | deactivate`](#apvm-wp-activate--deactivate--change-plugins),
+[`uninstall | reset | delete`](#apvm-wp-uninstall--reset--delete--remove-plugins),
+[`install`](#apvm-wp-install--install-plugin-zips-and-apvm-builds),
+[`ownership`](#apvm-wp-ownership--owner-group-and-group-bits) and
+[`run`](#apvm-wp-run--any-wp-cli-command). Every other inventory command
+reads or edits the file only; removing a site, server or group changes
+nothing on the server. Like every apvm command on a terminal, they may
+check GitHub for a newer apvm in the background (`APVM_NO_UPDATE_CHECK=1`
+turns that off).
+
+Also here: [setup](#setup--requirements-sudo-wordpress-user) (requirements,
+sudoers, the WordPress user, multisite, OPcache), [run logs](#run-logs),
+[all exit codes](#all-exit-codes) and [all error codes](#all-error-codes).
+
+## Setup — requirements, sudo, WordPress user
+
+### Requirements
+
+| Where | Needs |
+|-------|-------|
+| Your machine | The OpenSSH client (`ssh`; another program: `apvm server defaults --ssh-binary`); ≥ 7.6 for `--trust-new-host-key`. Key or agent login only: apvm runs ssh with `BatchMode`, so it never asks for a password or passphrase. Your `~/.ssh/config` applies (aliases, `ProxyJump`). Windows works, without shared connections (no multiplexing) |
+| Server | SSH login with a key; POSIX `sh` (any login shell: apvm sends its scripts on stdin to `sh -s`); coreutils/findutils (`id`, `stat`, `ls`, `readlink`, `mktemp`, `tee`, `df`, `find`, `sed`, `chgrp`, `chmod`, …); a checksum tool (`sha256sum`, `shasum` or `openssl`; without one uploads are checked by size, with a warning); password-less `sudo` when the plugin files' owner is not the login user (or `runuser` when you log in as root). Ownership checks need a `find` with `-uid`/`-gid` (GNU findutils; busybox's has none) |
+| Site | WP-CLI the identity can run (`--wp-cli` when it is not `wp` on the `PATH`; apvm is tested with WP-CLI 2.12); an installed WordPress at `--path`; `--url` on a multisite |
+
+Not supported: SSH passwords, interactive `sudo` passwords, FTP/SFTP-only
+hosts, Windows servers, hosts without POSIX `sh`. Run `apvm site test
+<ID>` after setup: it checks all of the above, read-only, and prints the
+fix for anything missing.
+
+### Who WP-CLI runs as (the identity)
+
+apvm runs WP-CLI as the **owner and group of the site's plugins
+directory** (`--run-as auto`, the default), so new files get the owner,
+group and group access the site already uses, and never as root unless
+the site sets `--allow-root`:
+
+| Plugins directory owned by | Runs as |
+|----------------------------|---------|
+| the login user, its primary group | the login user, no sudo |
+| the login user, another group `G` | `sudo -n -u <login> -g G` when sudoers allows it, else the login user (no sudo at all on a setgid directory whose group it is in); new files are then checked, and a wrong group repaired with `chgrp` |
+| another user `U`, group `G` | `sudo -n -u U -g G`, else `sudo -n -u U` with new files checked after; `runuser -u U -g G` when you log in as root without sudo |
+| root | refused (`owner_is_root`) unless `--allow-root` |
+
+`--run-as login` (the SSH user, no sudo) or `--run-as <USER>`, and `--owner
+<USER>[:<GROUP>]`, override it. Unless a site's identity is root
+(`--allow-root`), apvm's only root command is an optional read-only `stat`
+(below); it never runs `chown` or any other change as root, and ownership
+repairs run as the identity ([`apvm wp
+ownership`](#apvm-wp-ownership--owner-group-and-group-bits)).
+
+### sudoers recipes
+
+The login user (`deploy` below) needs a password-less rule for the
+identity. It must be `NOPASSWD: ALL` for that identity: apvm runs `env`
+and the WP-CLI command there, never a shell that parses data. Edit with
+`visudo` (or a file in `/etc/sudoers.d/`):
+
+```text
+# Sites whose files are www-data:www-data
+deploy ALL=(www-data : www-data) NOPASSWD: ALL
+
+# FTP-owned sites (files ftpuser:www-data, directories 2775): WP-CLI runs as
+# ftpuser with group www-data, so new files stay ftpuser:www-data and group-writable.
+# The plain form (ftpuser) is enough when ftpuser is a member of www-data.
+deploy ALL=(ftpuser : www-data) NOPASSWD: ALL
+
+# Optional: lets the probe read a plugins directory the login user cannot
+# enter (e.g. inside a 0750 home); use the path `command -v stat` prints there
+deploy ALL=(root) NOPASSWD: /usr/bin/stat
+
+# Only if sudoers sets requiretty
+Defaults:deploy !requiretty
+```
+
+When the FTP user itself is the SSH login, no rule is needed (it runs as
+itself); with umask `0002` and setgid directories its new files already
+get the group. A refused probe names the exact line to add
+(`sudo_not_allowed`, `sudo_password_required`, `sudo_requiretty`,
+`sudo_missing`). sudo logs every refused probe (syslog/journald): expect
+those entries while you set a server up.
+
+### The WordPress user
+
+Plugin changes (install, activate, deactivate, uninstall, reset, delete)
+and `wp run` pass WP-CLI `--user=<ID>`, so plugin code that runs then sees
+an administrator, as in the dashboard. Reads (`list`, `status`, probes,
+the boot check) never set a user.
+
+| Site setting | User |
+|--------------|------|
+| unset (default) | picked on **every run**, never saved: the lowest-ID user whose capabilities include `activate_plugins`, `install_plugins` and `delete_plugins` (single site), or the lowest-ID super admin (multisite). None eligible: `site test` warns `wp_user_missing` and plugin changes are blocked with that code; `wp run` runs without a user, with a warning |
+| `--wp-user <LOGIN\|EMAIL\|ID>` | that user, checked by every probe (`wp_user_invalid` when unknown or not eligible) |
+| `--no-wp-user` (`wp_user: false`) | none, on purpose |
+
+The user is shown by `site test` (`WordPress user  admin (#1, picked)`),
+in every plan before you confirm, and in `--json` (`"wp_user": {"id",
+"login", "source": "picked"|"configured"} | null`). Flag rules:
+[site flags](#flags-1).
+
+### Multisite
+
+Give each site its `--url` (`site test` warns when `siteurl` differs). A
+network-only plugin (`Network: true`) is always network-activated;
+`--network` network-activates (or widens a site activation) and is
+`invalid_input` on a single site. Removals first deactivate the plugin on
+every site of the network that activated it on its own, and stop
+(`state_drifted`) if one activated it again before the removal. A switch
+of BackWPup free/pro that reaches beyond the targeted site asks first
+(`network_switch`). Subsites added as separate inventory sites (same
+`--path`, own `--url`) share one plugins directory: `site test` warns
+about it. Details: [activate](#apvm-wp-activate--deactivate--change-plugins),
+[removals](#apvm-wp-uninstall--reset--delete--remove-plugins).
+
+### OPcache
+
+After a run that changed plugin files (install, replace, reinstall,
+uninstall, reset, delete) the text report ends with:
+
+```text
+Note: if PHP-FPM on these servers runs OPcache without timestamp checks (opcache.validate_timestamps=0), reload PHP-FPM to serve the new plugin code.
+```
+
+WP-CLI runs in its own PHP process, so it cannot clear PHP-FPM's OPcache,
+and apvm never resets it: that would need a web-reachable PHP file or a
+root reload of PHP-FPM. With the PHP default (`validate_timestamps=1`) new
+code is served after at most `opcache.revalidate_freq` seconds. Otherwise
+reload PHP-FPM yourself. `--json` omits the note.
 
 ## The inventory file
 
@@ -1548,3 +1661,49 @@ apvm wp run -g qa --json -- plugin list --format=json     # apvm flags before --
 apvm wp run -g qa -y -- cache flush                       # may write: -y without a terminal
 apvm wp run -s shop -y --timeout 600 -- eval 'echo get_bloginfo("name");'
 ```
+
+## Run logs
+
+Every `apvm wp` run writes `~/.apvm/logs/sites/<UTC time>-<command>.log`
+(`2026-12-01T10-22-31Z-install.log`; a later run of the same command in
+the same second gets `-2`, `-3`, … up to `-100`), mode `0600`, in a `0700`
+directory; the newest 50 are kept. Each holds the targets, every site's
+steps, the remote commands with their exit status and output (at most
+4 KiB each, escaped; `wp run` keeps WP-CLI's arguments and output
+verbatim, so a secret in them lands there too), warnings and results.
+Every report names its log (`Log: <path>`, `"log"` in `--json`); a run that
+fails before its report ends the log with `failed: <code>: <message>` and
+prints `Log: <path>` on stderr. A log that cannot be written is a `warn`
+line; the run goes on. `HOME` decides where `~/.apvm` is.
+
+## All exit codes
+
+| Exit | Inventory commands, `site test`, `server test` | `wp list` | `wp status`, `is-installed`, `is-active` | `wp install`, `activate`, `deactivate`, `uninstall`, `reset`, `delete`, `ownership` | `wp run` |
+|------|-----|-----|-----|-----|-----|
+| 0 | done; every test passed; declined removal | every site listed | every check met (plain query: everything read) | every item done, no-op or skipped; declined (`Aborted. Nothing changed.`) | one site: WP-CLI exited 0; several: all did; declined |
+| 1 | refused input, unknown id, invalid inventory, a failed test, no terminal without `-y` | a site could not be listed; refused input | a check **definitively not met** (only that) | anything blocked, failed or unknown; a site that failed its preflight; refused input; `confirmation_required`; a dry run with anything blocked | several sites: one exited non-zero or did not run; refused input |
+| 2 | invalid arguments (clap) | invalid arguments | any refusal before connecting (bad arguments, unknown targets, project or variant, unreadable inventory) | invalid arguments | invalid arguments |
+| 3 | — | — | nothing not met, but something could not be checked | — | — |
+| 1–254, 255 | — | — | — | — | one site: WP-CLI's own status (its 255 arrives as 254); 255 = apvm could not run it, or did not see it end (it may have run in part) |
+
+`141`: the reader of apvm's output went away (`apvm wp list … | head -1`).
+
+## All error codes
+
+Stable `snake_case` codes, shown as `✗ <code>: <message>` and in `--json`
+(`"code"`), the same in the Node bindings. Each command's section says
+which it returns and the remedy apvm prints.
+
+| Area | Codes |
+|------|-------|
+| SSH | `ssh_missing` (no usable OpenSSH client), `ssh_auth_failed`, `ssh_host_key_unknown`, `ssh_host_key_changed`, `ssh_unreachable`, `ssh_timeout`, `ssh_connection_lost` (dropped after the script started: it may have run in part), `ssh_failed` (any other ssh failure, an invalid host certificate, a login shell that did not run apvm's script) |
+| sudo, identity | `sudo_missing`, `sudo_password_required`, `sudo_not_allowed`, `sudo_requiretty` ([sudoers recipes](#sudoers-recipes)); `owner_is_root`; `plugins_dir_mismatch` (WordPress uses another plugins directory, a link the site could plant, or an `--owner` that does not own it); `probe_failed` (a probe step printed what apvm cannot read with certainty) |
+| WordPress | `wp_cli_missing`, `not_wordpress`, `wp_not_installed`, `wp_user_missing`, `wp_user_invalid` ([WordPress user](#the-wordpress-user)); `plugins_dir_not_writable` (a probe warning) |
+| Plan (item `blocked`) | `not_installed`, `already_installed` (`--if-installed fail`), `unmanaged_plugin` (a must-use plugin or drop-in), `undetermined` (the site cannot tell which plugin or which status), `variant_conflict` (two variants of one slug; siblings activated together without `--keep-siblings`), `dependency_cycle`, `requirements_unmet` (`Requires PHP` / `Requires at least` above the site's), `file_mods_disallowed` (`DISALLOW_FILE_MODS`; `--allow-file-mods`) |
+| Apply | `verification_failed` (a step ran, the re-read does not show its result), `state_drifted` (the site changed since the plan: nothing done for that step), `outcome_unknown` (the connection was lost during a change and the state could not be read back), `health_check_failed` (WordPress does not boot after an activation: run the printed `recover:` command), `wp_command_failed`, `timeout`, `site_locked`, `ownership_unfixable` |
+| Upload | `package_invalid` (a zip breaks an inspection rule, or changed since it was inspected), `insufficient_space`, `upload_corrupted`, `staging_failed` |
+| Build (`wp install <PLUGIN> <GIT_REF>`) | `build_failed` (git, GitHub, the build's commands, the cache); a missing git reference or unreadable config is `invalid_input` |
+| Status queries | `expectation_not_met`, `undetermined` |
+| Input, inventory | `invalid_input`, `confirmation_required` (no terminal and no `-y`), `inventory_invalid`, `inventory_unsupported` (written by a newer apvm, unreadable), `inventory_read_only` (newer, readable), `inventory_io`, `inventory_locked`, `inventory_changed` |
+| Other | `process_failed` (a local program, such as `ssh`, could not be started or read), `internal_error` (should not happen; replaces a crash) |
+

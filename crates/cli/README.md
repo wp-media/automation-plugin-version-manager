@@ -474,7 +474,10 @@ identity (the probe of `site test`). `list`, `status`, `is-installed` and
 `is-active` are read-only; `install`, `activate`, `deactivate`,
 `uninstall`, `reset` and `delete` change plugins; `ownership` checks (and
 with `--fix` repairs, never as root) plugin files' owner, group and group
-bits; `run` runs any WP-CLI command.
+bits; `run` runs any WP-CLI command. Server requirements, the sudoers
+rules (FTP-owned sites included), the WordPress user, multisite and the
+OPcache note: [setup](../../.claude/skills/apvm-cli/references/sites.md#setup--requirements-sudo-wordpress-user);
+run logs, every exit and error code: same reference.
 
 ```sh
 apvm wp list -s shop                              # every plugin, variants annotated
@@ -818,7 +821,9 @@ A token is **required** for private repositories and PR builds. It is optional f
 | `~/.apvm/config.json`       | Configuration file                            |
 | `~/.apvm/update-check.json` | Background update-notifier state (throttle)   |
 | `~/.apvm/cache/`            | Default artifact cache store                  |
-| `~/.apvm/inventory.json`    | Site inventory (`APVM_INVENTORY` overrides)   |
+| `~/.apvm/inventory.json`    | Site inventory (`0600`; `APVM_INVENTORY` overrides) |
+| `~/.apvm/ssh-mux/`          | Shared SSH connections' sockets (`0700`)      |
+| `~/.apvm/logs/sites/`       | Run logs of `apvm wp` commands (`0600`, newest 50 kept) |
 
 These defaults are determined using the [`directories`](https://docs.rs/directories/6) crate for cross-platform home directory resolution.
 
@@ -869,6 +874,7 @@ cargo build
 | [indicatif](https://docs.rs/indicatif/0.18)       | 0.18    | Progress bars and spinners        |
 | [tracing](https://docs.rs/tracing/0.1)            | 0.1     | Structured logging                |
 | [tracing-subscriber](https://docs.rs/tracing-subscriber/0.3) | 0.3 | Log formatting and filtering |
+| [chrono](https://docs.rs/chrono/0.4)              | 0.4     | Update-notifier timestamps        |
 | [semver](https://docs.rs/semver/1)                | 1       | Version comparison for updates    |
 | [self-replace](https://docs.rs/self-replace/1)    | 1       | Atomic binary self-replacement    |
 | [sha2](https://docs.rs/sha2/0.11)                 | 0.11    | SHA-256 checksum verification     |
@@ -876,7 +882,7 @@ cargo build
 | [tempfile](https://docs.rs/tempfile/3)             | 3       | Staging downloaded binaries       |
 | [apvm-core](../core/README.md)                    | workspace | Core build and git logic        |
 | [apvm-config](../config/)                          | workspace | Configuration types             |
-| [apvm-sites](../sites/README.md)                   | workspace | Site inventory (servers, sites, groups) |
+| [apvm-sites](../sites/README.md)                   | workspace | Site inventory and plugin management over SSH |
 | [apvm-storage](../storage/)                        | workspace | Artifact storage                |
 
 ## Running Tests
@@ -884,3 +890,8 @@ cargo build
 ```sh
 cargo test -p apvm
 ```
+
+`cli_remote.rs` drives the site commands hermetically (fake `ssh`, `sudo`
+and `wp`); the `*_e2e.rs` files run against the Docker sites harness and
+are skipped unless `APVM_E2E_SITES=1` (see
+[`tests/e2e/sites/README.md`](../../tests/e2e/sites/README.md)).

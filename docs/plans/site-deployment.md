@@ -1,6 +1,6 @@
 # Site deployment — manage WordPress plugins on remote sites
 
-Status: **in progress** (2026-12-01): 49 of 52 phases merged into `feat/site-deployment` (all but P8.7, P11, P12); P8.7 is implemented and audited on its branch, not merged. Rewritten 2026-10-09; revisions 2 and 3 (review feedback), 4 (P0 results), 5 (adversarial audit, 2026-10-11), 6 (CI on the branch), 7 (P1.1), 8 (P1.1 audit), 9 (P1.2–P1.5), 10 (P1.2–P1.5 audit), 11 (decisions after P1), 12 (no lost edits from Node) and 13 (P1.6 and its audit), 14 (P2.1, P2.4, P3.1), 15 (P2.2, P3.2, P4.1, and the shared `apvm-process` crate), 16 (P2.3, P3.3 and their audits), 17 (P3.4 and its audits; P4.2 is recorded in its phase) 18 (P4.3), 19 (WordPress user, OPcache note; 2026-11-23) and 20 (P13: QA-site mirror; 2026-11-30). · Target version: **3.4.0** (from 3.3.0) · Author: Sandy Figueroa
+Status: **in progress** (2026-12-01): 49 of 52 phases merged into `feat/site-deployment` (all but P8.7, P11, P12); P8.7 is implemented and audited on its branch, not merged; P11's docs part is done (napi README, version and tag left). Rewritten 2026-10-09; revisions 2 and 3 (review feedback), 4 (P0 results), 5 (adversarial audit, 2026-10-11), 6 (CI on the branch), 7 (P1.1), 8 (P1.1 audit), 9 (P1.2–P1.5), 10 (P1.2–P1.5 audit), 11 (decisions after P1), 12 (no lost edits from Node) and 13 (P1.6 and its audit), 14 (P2.1, P2.4, P3.1), 15 (P2.2, P3.2, P4.1, and the shared `apvm-process` crate), 16 (P2.3, P3.3 and their audits), 17 (P3.4 and its audits; P4.2 is recorded in its phase) 18 (P4.3), 19 (WordPress user, OPcache note; 2026-11-23) and 20 (P13: QA-site mirror; 2026-11-30). · Target version: **3.4.0** (from 3.3.0) · Author: Sandy Figueroa
 
 **Current state / how to continue: see [site-deployment-handoff.md](site-deployment-handoff.md).**
 
@@ -1982,10 +1982,10 @@ Tracks: **lib** = `apvm-sites`/core, **cli**, **napi**.
 
 ### P11 — Docs and release 3.4.0
 - **Goal:** ship.
-- **Changes:**
-  - root `README.md`; `crates/{sites,cli,core,napi}/README.md`;
-  - final `SKILL.md` + `references/sites.md` (sudoers recipes incl. FTP-owned sites, requirements, codes, the WordPress user, the OPcache limitation, D24);
-  - version 3.4.0 in `Cargo.toml`/`Cargo.lock`/`package.json`/`package-lock.json`/`SKILL.md`;
+- **Docs ✅ (2026-12-01):** root `README.md` (site deployment overview, quick start, commands, CI jobs); `crates/{sites,cli,core}/README.md`; `SKILL.md` + `references/sites.md`, whose new "Setup" chapter holds the requirements, sudoers recipes (FTP-owned sites included), the WordPress user, multisite and the OPcache note (D24), plus "Run logs", "All exit codes" and "All error codes". Also `apvm wp`'s stale `--help` summary.
+- **Left:**
+  - `crates/napi/README.md` pass, after P8.7 merges (it changes that file);
+  - version 3.4.0 in `Cargo.toml`/`Cargo.lock`/`package.json`/`package-lock.json`/`SKILL.md`, combined with fork-and-local-builds (handoff §2c);
   - tag `v3.4.0` after CI is green.
 - **Depends:** P0–P10 · **Parallel:** —
 

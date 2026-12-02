@@ -5,18 +5,21 @@ behind `apvm server|site|group` and `apvm wp`, the Node bindings, and
 apvm-core's build-and-install path. The design and the phase plan are in
 [`docs/plans/site-deployment.md`](../../docs/plans/site-deployment.md).
 
-**Status:** phase P1 (foundations): the data layer (P1.1), inventory
-persistence (P1.2), settings and targets (P1.3), the plugin hint types that
-apvm-core fills (P1.4) and local package inspection (P1.5); phase P3.1
-adds the remote script builder, P3.2 the transport contract that runs
-scripts (with a local-shell transport), P3.3 the SSH transport and the
-classification of ssh's failures, and P4.1 the WP-CLI commands and
-parsers. It has the inventory model and its
-validation, safe reading and writing of the inventory file, settings
-resolution and target selection, plugin hints, plugin zip inspection, the
-shared file names, the scripts apvm runs on servers, and the transport that
-runs them over SSH. Multiplexing and the plugin operations arrive in later
-phases.
+User-facing behavior (every command, setup, sudoers recipes, codes):
+[`references/sites.md`](../../.claude/skills/apvm-cli/references/sites.md).
+
+| Module | What it holds |
+|---|---|
+| `inventory`, `inventory::io` | Servers, sites, groups and SSH defaults; validation; the locked, atomic `0600` file |
+| `Targets`, `ResolvedSite` | Target selection and effective settings with their source |
+| `PluginHints` | What apvm's builders declare (slugs, variant markers, families), filled by apvm-core |
+| `PluginPackage` | Local zip inspection |
+| `remote` | Remote scripts, identity prefixes, the transport contract, the SSH transport |
+| `wp` | Typed WP-CLI commands, strict parsers, the probe, the `wp run` classifier |
+| `Session` | A probed site whose commands run as its identity |
+| `ops` | Planner, executor, ownership, staging, site lock, list, status, `wp run`, the fan-out runner, reports and their words |
+| `SiteManager` | The entry point front ends call ([Operations](#operations-sitemanager)) |
+| `progress` | Events, reporters, the run log |
 
 ## Design rules
 
@@ -568,6 +571,49 @@ same plugin on another site of the network). Commands that change plugins
 and `wp_user` not `false`, `Session` refuses them with `wp_user_missing`
 (`Error::WpUserMissing`) and nothing runs. Reads never carry a user.
 
+## Operations (`SiteManager`)
+
+`SiteManager::new(inventory, hints, SessionOptions::new(ssh))` (`with_jobs`,
+default 4 sites at once, at most 4 per server; `with_lock_wait`, default
+60 s) runs everything on targeted sites; each call takes a `&dyn
+SiteReporter` for its events. Bad targets fail before any site is reached.
+
+| Call | Does | Returns |
+|---|---|---|
+| `probe(targets)` | The read-only probe of [Probe](#probe-identity-and-sessions-wpprobe-session) (never retried) | `ProbeReport` |
+| `list(targets, &ListFilter)` | `plugin list` with plugins skipped, then variant markers (`grep -F` as the identity) | `ListReport` |
+| `status(targets, query)` | The same read, rows for absent plugins too, expectations (`ops::status`: met / not met / undetermined), optional ownership checks | `StatusReport` (`verdict()`; `Verdict::exit_code`: 0, 1, 3) |
+| `plan(request, options, targets)` | Preflight (probe + reads) and the [planner](#lifecycle-planner-ops), planned again until complete | `BatchPlan<Unbound>` (failed sites in `failed`) |
+| `apply(bound_plan)` | Per site: re-probe, take the [site lock](#site-lock-opslock-remotelock), stage packages, run each step and verify it by re-reading the site | `Report` |
+| `run_wp(&WpRun, targets)` | One WP-CLI command per site under its lock, as the identity and WordPress user; a may-write command needs `WpRun::allow_writes` | `RunReport` (`exit_code`) |
+| `lock_holder(site)`, `unlock(site, &shown)` | Read a site's lock holder; remove that lock only (by its token) | `Option<LockHolder>`, `Removal` |
+
+- **Plan → bind → apply:** `BatchPlan::bind(built)` matches built
+  packages (none for zip-only or lifecycle plans) by slug and variant; only
+  a `BatchPlan<Bound>` applies. Front ends show the plan and confirm
+  between `plan` and `apply`.
+- **Outcomes** (`ops::report::Outcome`): `done`, `no-op`, `skipped`,
+  `blocked` (no step ran), `failed` (a step ran; `steps_done` says what
+  changed), `unknown` (a mutation whose result could not be read back, or
+  a boot check that did not complete). A failed or unknown step stops its
+  site's later steps. Mutations are never retried; reads are retried on
+  connection failures (`ops::runner::Retries`: after 1 s and 3 s).
+- **`Report::files_changed()`** says whether a file-changing step ran
+  (install, replace, reinstall, uninstall, reset, delete), for the CLI's
+  OPcache note.
+- **`wp run`** (`ops::run`, `wp::classify`): arguments become WP-CLI argv
+  elements in a stdin script (no shell reads them); WP-CLI globals other
+  than `--url`, `--user`, `--skip-plugins`, `--skip-themes`, `--debug`,
+  `--quiet` and interactive or long-running commands are refused for every
+  caller (`invalid_input`); an allowlist decides read-only, everything else
+  (`eval` included) is may-write. A guard against mistakes, not a sandbox.
+- **Events and run log** (`progress`): `SiteEvent`s (run and site
+  started, steps, retries, commands with their exit and output, capped at
+  `EVENT_OUTPUT_LIMIT` = 4 KiB, warnings, site and run finished) go to any
+  `SiteReporter`; `LogFileReporter` writes them to the run log (`0600` in
+  a `0700` directory, escaped, the newest `LOG_RETENTION` = 50 kept, a
+  same-second suffix `-2` … `-100`).
+
 ## Lifecycle planner (`ops`)
 
 Pure, no I/O (plan §6.3, §6.7, §6.9). `ops::plan::plan(request, options,
@@ -827,6 +873,12 @@ before the first step (`SessionOptions::with_lock_wait`, default 60 s).
   `requirements_unmet`, `wp_user_missing`, and `invalid_input` (`--network` on a single site).
 - `ownership_unfixable`: a plugin's ownership still mismatches after the
   repairs apvm may run (§ Ownership).
+- apply (`ops::apply`): `verification_failed` (a step ran and the re-read
+  does not show its result), `state_drifted` (the site changed since the
+  plan; the step did not run), `outcome_unknown` (the connection was lost
+  during a change and the state could not be read back),
+  `health_check_failed` (WordPress does not boot after an activation);
+- status queries: `expectation_not_met`, `undetermined`;
 - `insufficient_space`, `upload_corrupted`, `staging_failed`: staging's
   failures (`Error::Staging` with its `StagingFailure`);
 - `site_locked`: the site lock was busy for the whole wait, or a lock
