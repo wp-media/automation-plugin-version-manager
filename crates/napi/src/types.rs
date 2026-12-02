@@ -13,6 +13,7 @@
 //! | `ProducedArtifact` | Plain object            | Simple data transfer               |
 //! | `BuildResult`      | Plain object            | Simple data transfer               |
 //! | `BuildOutput`      | Plain object            | Immutable result data              |
+//! | `LocalOrigin`      | Plain object            | Simple data transfer               |
 //! | `RefSource`        | Tagged union (object)   | Discriminated union pattern in TS  |
 //! | `ResolvedRef`      | Plain object            | Simple data transfer               |
 //! | `BuildEvent`       | Tagged union (object)   | Discriminated union pattern in TS  |
@@ -426,6 +427,39 @@ impl From<&apvm_core::VersionOverride> for JsVersionOverride {
 }
 
 // =============================================================================
+// Local Origin (Plain Object)
+// =============================================================================
+
+/// What a local repository build (`BuildOptions.repoPath`) was built from.
+///
+/// # TypeScript
+///
+/// ```typescript
+/// if (output.local) {
+///   console.log(`Built from ${output.local.repoPath}`, output.local.uncommitted ? '(+ uncommitted)' : '');
+/// }
+/// ```
+#[napi(object)]
+pub struct JsLocalOrigin {
+    /// The repository's absolute work-tree root (as git reports it: the
+    /// root of the repository containing `repoPath`, `/` separators on
+    /// Windows).
+    pub repo_path: String,
+    /// Whether uncommitted changes were included (`includeUncommitted`).
+    pub uncommitted: bool,
+}
+
+impl From<&apvm_core::LocalOrigin> for JsLocalOrigin {
+    fn from(origin: &apvm_core::LocalOrigin) -> Self {
+        Self {
+            // The core requires a UTF-8 root, so this is lossless.
+            repo_path: origin.repo_dir.to_string_lossy().into_owned(),
+            uncommitted: origin.uncommitted,
+        }
+    }
+}
+
+// =============================================================================
 // Build Output (Plain Object)
 // =============================================================================
 
@@ -477,6 +511,10 @@ pub struct JsBuildOutput {
     /// version was pinned, artifacts came from the cache, the pinned version
     /// already matched source, or the plugin does not support overrides.
     pub version_override: Option<JsVersionOverride>,
+    /// Set for a build from a local repository (`repoPath`): its root and
+    /// whether uncommitted changes were included. Absent (`undefined`) for
+    /// builds from the project's repository (and for `warmCache()`).
+    pub local: Option<JsLocalOrigin>,
 }
 
 impl From<apvm_core::BuildOutput> for JsBuildOutput {
@@ -495,6 +533,7 @@ impl From<apvm_core::BuildOutput> for JsBuildOutput {
                 .version_override
                 .as_ref()
                 .map(JsVersionOverride::from),
+            local: output.local.as_ref().map(JsLocalOrigin::from),
         }
     }
 }
@@ -801,21 +840,46 @@ pub struct BuildOptions {
     /// level (`cacheEnabled: false`), still warms the cache.
     pub no_cache: Option<bool>,
 
-    /// Approve building this exact commit of a fork PR: the full SHA (40
-    /// or 64 hex digits) a `ForkNotApproved` rejection gives as
+    /// Approve building this exact commit of a fork PR, or of an untrusted
+    /// local repository (`repoPath`): the full SHA (40 or 64 hex digits) a
+    /// `ForkNotApproved` or `LocalRepoNotTrusted` rejection gives as
     /// `err.commit`. Passed through unchecked: anything else (a prefix, an
     /// older push) never matches, so a fork PR then rejects with
-    /// `ForkApprovalStale`. Ignored for code from the project's own
-    /// repository. Not with `trustFork: true` (`InvalidArg`). `null` is
-    /// absent (as `err.commit` of an unknown commit).
+    /// `ForkApprovalStale` (a local repository with `LocalRepoNotTrusted`
+    /// again). Ignored for code from the project's own repository. Not with
+    /// `trustFork: true` (`InvalidArg`). `null` is absent (as `err.commit`
+    /// of an unknown commit).
     pub approved_fork_commit: Option<Either<String, Null>>,
 
-    /// Approve building a fork PR whatever its commit (scripts and CI that
-    /// opted in; defaults to `false`). Its build scripts run on this
-    /// machine with the user's permissions, without the credential
-    /// variables (GitHub, npm and Composer tokens, the SSH agent). Not with
+    /// Approve building a fork PR, or an untrusted local repository
+    /// (`repoPath`), whatever its commit (scripts and CI that opted in;
+    /// defaults to `false`). Its build scripts run on this machine with
+    /// the user's permissions, without the credential variables (GitHub,
+    /// npm and Composer tokens, the SSH agent). Not with
     /// `approvedForkCommit` (`InvalidArg`). `null` is absent.
     pub trust_fork: Option<Either<bool, Null>>,
+
+    /// Build from this local git repository instead of the project's
+    /// GitHub repository: an absolute path (`InvalidArg` otherwise) to a
+    /// directory inside it (its work-tree root is used). `gitRef` is
+    /// resolved there (`branch:`/`tag:`/`commit:` prefixes, or a bare
+    /// name, `HEAD`, `HEAD~2`, `origin/x`, a SHA; no `pr:`/`release:`).
+    /// Never cached (`noCache` is irrelevant). A repository whose `origin`
+    /// is not the project's repository, or whose branch at the built
+    /// commit tracks a PR or a foreign remote, rejects with
+    /// `LocalRepoNotTrusted` (`err.repoPath`, `err.origin`, `err.reason`:
+    /// `'noOrigin' | 'foreignOrigin' | 'pullRequestCheckout' |
+    /// 'foreignTracking'`, `err.commit`) unless `approvedForkCommit` or
+    /// `trustFork` approves it. An unusable path (not a directory, not in
+    /// a git work tree, a bare repository, …) rejects with `InvalidArg`.
+    /// `null` is absent.
+    pub repo_path: Option<Either<String, Null>>,
+
+    /// With `repoPath`, add the repository's staged, unstaged and untracked
+    /// (not ignored) changes on top of `HEAD` (defaults to `false`);
+    /// `gitRef` must then resolve to `HEAD`'s commit. `true` without
+    /// `repoPath` rejects with `InvalidArg`. `null` is absent.
+    pub include_uncommitted: Option<Either<bool, Null>>,
 }
 
 // =============================================================================
@@ -960,6 +1024,57 @@ pub(crate) fn fork_approval(
     }
 }
 
+/// The local repository a call's `repoPath` and `includeUncommitted` ask
+/// to build from.
+///
+/// Pure, so the validation is unit-tested. `repoPath` must be absolute by
+/// [`Path::is_absolute`](std::path::Path::is_absolute) on this platform
+/// (`C:\x` on Windows, `/x` elsewhere): a relative one would resolve
+/// against the Node process's current directory, which a library caller
+/// rarely means.
+///
+/// # Arguments
+///
+/// * `repo_path` - `repoPath`
+/// * `include_uncommitted` - `includeUncommitted`
+///
+/// # Returns
+///
+/// The core source for a `repoPath`, `None` without one.
+///
+/// # Errors
+///
+/// A message (an `InvalidArg` rejection) for a relative `repoPath`, or
+/// `includeUncommitted: true` without `repoPath`. Neither names the path:
+/// it is the caller's own, and raw text is never put in a message.
+pub(crate) fn local_source(
+    repo_path: Option<String>,
+    include_uncommitted: Option<bool>,
+) -> Result<Option<apvm_core::LocalSource>, String> {
+    let uncommitted = include_uncommitted.unwrap_or(false);
+    let Some(path) = repo_path else {
+        return if uncommitted {
+            Err(UNCOMMITTED_WITHOUT_REPO.to_string())
+        } else {
+            Ok(None)
+        };
+    };
+    if !std::path::Path::new(&path).is_absolute() {
+        return Err(RELATIVE_REPO_PATH.to_string());
+    }
+    Ok(Some(
+        apvm_core::LocalSource::new(path).uncommitted(uncommitted),
+    ))
+}
+
+/// Why a relative (or empty) `repoPath` is refused.
+const RELATIVE_REPO_PATH: &str = "`repoPath` must be an absolute path to a directory inside a \
+     local git repository";
+
+/// Why `includeUncommitted: true` without `repoPath` is refused.
+const UNCOMMITTED_WITHOUT_REPO: &str = "`includeUncommitted: true` requires `repoPath`: \
+     uncommitted changes come from a local repository";
+
 /// Why a call with both fork approvals is refused.
 const BOTH_APPROVALS: &str = "`approvedForkCommit` and `trustFork: true` cannot be combined: pass \
      `approvedForkCommit` to approve one commit of a fork PR, or `trustFork: true` to approve any";
@@ -1028,6 +1143,104 @@ mod tests {
         assert_eq!(both, Err(BOTH_APPROVALS.to_string()));
         let message = BOTH_APPROVALS;
         assert!(message.contains("approvedForkCommit") && message.contains("trustFork: true"));
+    }
+
+    /// An absolute path on this platform.
+    const ABS: &str = if cfg!(windows) {
+        "C:\\src\\repo"
+    } else {
+        "/src/repo"
+    };
+
+    #[test]
+    fn local_source_maps_repo_path_and_uncommitted() {
+        assert_eq!(local_source(None, None), Ok(None));
+        assert_eq!(local_source(None, Some(false)), Ok(None));
+        assert_eq!(
+            local_source(Some(ABS.to_string()), None),
+            Ok(Some(apvm_core::LocalSource::new(ABS)))
+        );
+        assert_eq!(
+            local_source(Some(ABS.to_string()), Some(false)),
+            Ok(Some(apvm_core::LocalSource::new(ABS)))
+        );
+        assert_eq!(
+            local_source(Some(ABS.to_string()), Some(true)),
+            Ok(Some(apvm_core::LocalSource::new(ABS).uncommitted(true)))
+        );
+    }
+
+    #[test]
+    fn local_source_refuses_relative_paths() {
+        // `/x` has no drive on Windows, so it is relative there too.
+        let mut relative = vec!["", ".", "repo", "./repo", "../repo", "repo/sub"];
+        if cfg!(windows) {
+            relative.extend(["/repo", "\\repo", "C:repo"]);
+        }
+        for path in relative {
+            for uncommitted in [None, Some(false), Some(true)] {
+                assert_eq!(
+                    local_source(Some(path.to_string()), uncommitted),
+                    Err(RELATIVE_REPO_PATH.to_string()),
+                    "{path:?}"
+                );
+            }
+        }
+        assert!(RELATIVE_REPO_PATH.contains("`repoPath` must be an absolute path"));
+    }
+
+    #[test]
+    fn local_source_accepts_platform_absolute_paths() {
+        let absolute: &[&str] = if cfg!(windows) {
+            &["C:\\x", "C:/x", "\\\\server\\share\\x"]
+        } else {
+            &["/", "/x", "/x/../y"]
+        };
+        for path in absolute {
+            assert_eq!(
+                local_source(Some((*path).to_string()), Some(true)),
+                Ok(Some(apvm_core::LocalSource::new(*path).uncommitted(true))),
+                "{path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_source_refuses_uncommitted_without_a_repo() {
+        assert_eq!(
+            local_source(None, Some(true)),
+            Err(UNCOMMITTED_WITHOUT_REPO.to_string())
+        );
+        assert!(
+            UNCOMMITTED_WITHOUT_REPO.contains("`includeUncommitted: true` requires `repoPath`")
+        );
+    }
+
+    #[test]
+    fn local_origins_keep_the_root_and_the_uncommitted_flag() {
+        for uncommitted in [false, true] {
+            let origin = JsLocalOrigin::from(&apvm_core::LocalOrigin {
+                repo_dir: PathBuf::from(ABS),
+                uncommitted,
+            });
+            assert_eq!(
+                (origin.repo_path.as_str(), origin.uncommitted),
+                (ABS, uncommitted)
+            );
+        }
+    }
+
+    #[test]
+    fn build_output_carries_its_local_origin() {
+        let registry = JsBuildOutput::from(output(branch_ref(), Vec::new()));
+        assert!(registry.local.is_none());
+        let mut local = output(branch_ref(), Vec::new());
+        local.local = Some(apvm_core::LocalOrigin {
+            repo_dir: PathBuf::from(ABS),
+            uncommitted: true,
+        });
+        let js = JsBuildOutput::from(local).local.expect("a local origin");
+        assert_eq!((js.repo_path.as_str(), js.uncommitted), (ABS, true));
     }
 
     /// A resolved branch ref at commit `abc1234…`.
