@@ -397,6 +397,11 @@ async fn a_shallow_partial_source_gets_both_remedies() {
         panic!("expected LocalRepo, got {err:?}");
     };
     assert!(reason.contains("could not be cloned"), "{reason}");
+    // A likely cause, not a certain one: the failure may be unrelated.
+    assert!(
+        reason.contains("if that reports missing objects"),
+        "{reason}"
+    );
     assert!(
         reason.contains("--unshallow") && reason.contains("--refetch"),
         "{reason}"

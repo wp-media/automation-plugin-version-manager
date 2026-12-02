@@ -761,15 +761,18 @@ async fn credentials_child() {
 fn credentials_in_a_child_process() {
     // A child process: setting variables in this one would race the other
     // tests (and is `unsafe`).
-    let status = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "credentials_child", "--test-threads=1"])
-        .env("APVM_LOCAL_E2E_CHILD", "1")
-        .env("GITHUB_TOKEN", "ghp_marker")
-        .env("NPM_TOKEN", "npm_marker")
-        .env("SSH_AUTH_SOCK", "/tmp/agent.sock")
-        .status()
-        .unwrap();
-    assert!(status.success(), "the credentials child failed");
+    run_child(
+        "credentials_child",
+        "APVM_LOCAL_E2E_CHILD",
+        ChildGit {
+            env: &[
+                ("GITHUB_TOKEN", "ghp_marker"),
+                ("NPM_TOKEN", "npm_marker"),
+                ("SSH_AUTH_SOCK", "/tmp/agent.sock"),
+            ],
+            ..ChildGit::default()
+        },
+    );
 }
 
 /// Runs in a child process ([`a_global_default_remote_name_in_a_child_process`])
@@ -794,39 +797,56 @@ async fn default_remote_name_child() {
 
 #[test]
 fn a_global_default_remote_name_in_a_child_process() {
-    let tmp = tempfile::tempdir().unwrap();
-    let config = tmp.path().join("gitconfig");
-    std::fs::write(&config, "[clone]\n\tdefaultRemoteName = upstream\n").unwrap();
-    let status = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "default_remote_name_child", "--test-threads=1"])
-        .env("APVM_LOCAL_E2E_REMOTE_CHILD", "1")
-        .env("GIT_CONFIG_GLOBAL", &config)
-        .status()
-        .unwrap();
-    assert!(status.success(), "the default-remote-name child failed");
+    run_child(
+        "default_remote_name_child",
+        "APVM_LOCAL_E2E_REMOTE_CHILD",
+        ChildGit {
+            config: "[clone]\n\tdefaultRemoteName = upstream\n",
+            ..ChildGit::default()
+        },
+    );
+}
+
+/// What a child process's git sees ([`run_child`]); the default is no
+/// global config, no global attributes and no extra variables.
+#[derive(Default)]
+struct ChildGit<'a> {
+    /// The global git config's content (`GIT_CONFIG_GLOBAL`).
+    config: &'a str,
+    /// The global attributes file at its default place
+    /// (`$XDG_CONFIG_HOME/git/attributes`), if any.
+    attributes: Option<&'a str>,
+    /// Extra environment variables.
+    env: &'a [(&'a str, &'a str)],
 }
 
 /// Runs the test `child` (a no-op unless `flag` is set) in a child process
-/// with `flag` set, a global git config of `config` and, with
-/// `attributes`, that global attributes file at its default place
-/// (`$XDG_CONFIG_HOME/git/attributes`), and requires it to run and pass.
-/// A child process, as setting variables in this one would race the other
-/// tests.
-fn run_child_with_global_config(child: &str, flag: &str, config: &str, attributes: Option<&str>) {
+/// with `flag` set and git isolated from this machine (`GIT_CONFIG_NOSYSTEM`,
+/// a temp `HOME` and `XDG_CONFIG_HOME`) apart from `git`, and requires it to
+/// run and pass: "1 passed", so a renamed child fails instead of running
+/// nothing. A child process, as setting variables in this one would race
+/// the other tests. The child is this test binary, which needs no
+/// `RUSTUP_HOME`/`CARGO_HOME`.
+fn run_child(child: &str, flag: &str, git: ChildGit) {
     let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("gitconfig");
-    std::fs::write(&path, config).unwrap();
-    let mut cmd = Command::new(std::env::current_exe().unwrap());
-    cmd.args(["--exact", child, "--test-threads=1"])
-        .env(flag, "1")
-        .env("GIT_CONFIG_GLOBAL", &path);
-    if let Some(attributes) = attributes {
-        let xdg = tmp.path().join("xdg");
-        std::fs::create_dir_all(xdg.join("git")).unwrap();
+    let config = tmp.path().join("gitconfig");
+    std::fs::write(&config, git.config).unwrap();
+    let (home, xdg) = (tmp.path().join("home"), tmp.path().join("xdg"));
+    std::fs::create_dir_all(xdg.join("git")).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    if let Some(attributes) = git.attributes {
         std::fs::write(xdg.join("git/attributes"), attributes).unwrap();
-        cmd.env("XDG_CONFIG_HOME", &xdg);
     }
-    let out = cmd.output().unwrap();
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", child, "--test-threads=1"])
+        .env(flag, "1")
+        .env("GIT_CONFIG_GLOBAL", &config)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .envs(git.env.iter().copied())
+        .output()
+        .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         out.status.success() && stdout.contains("1 passed"),
@@ -866,11 +886,13 @@ async fn reject_shallow_child() {
 
 #[test]
 fn a_global_reject_shallow_in_a_child_process() {
-    run_child_with_global_config(
+    run_child(
         "reject_shallow_child",
         "APVM_LOCAL_E2E_SHALLOW_CHILD",
-        "[clone]\n\trejectShallow = true\n",
-        None,
+        ChildGit {
+            config: "[clone]\n\trejectShallow = true\n",
+            ..ChildGit::default()
+        },
     );
 }
 
@@ -918,11 +940,14 @@ async fn autocrlf_child() {
 
 #[test]
 fn a_global_autocrlf_in_a_child_process() {
-    run_child_with_global_config(
+    run_child(
         "autocrlf_child",
         "APVM_LOCAL_E2E_AUTOCRLF_CHILD",
-        "[core]\n\tautocrlf = true\n\teol = crlf\n",
-        Some("* text eol=crlf\n"),
+        ChildGit {
+            config: "[core]\n\tautocrlf = true\n\teol = crlf\n",
+            attributes: Some("* text eol=crlf\n"),
+            ..ChildGit::default()
+        },
     );
 }
 
