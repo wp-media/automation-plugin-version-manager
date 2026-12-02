@@ -654,7 +654,8 @@ fn the_longest_read_chain_plans_four_times() {
     let request = activate_net(&["backwpup-pro"], false, false);
     let (plan, passes) = plan_rounds(&request, input, &truth);
     assert_eq!(passes, 4);
-    // Past MAX_PASSES the manager fails the site ("still needs reads").
+    // A site still incomplete at pass MAX_PASSES is failed ("still needs
+    // reads"): keep at least one spare pass.
     assert!(
         passes < crate::manager::MAX_PASSES,
         "the longest chain ({passes} passes) leaves no spare pass under MAX_PASSES ({})",

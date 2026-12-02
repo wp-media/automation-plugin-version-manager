@@ -79,8 +79,9 @@ pub use reads::{ListReport, ProbeReport, SiteResult, SitesReport};
 /// three rounds (`REGULAR_PLUGINS` uncovers a plugin, its `PLUGIN_HEADERS`
 /// say network-only, its family then needs `SUBSITE_ACTIVATIONS`: the plan
 /// test `the_longest_read_chain_plans_four_times`), so 4 passes suffice;
-/// the fifth is a safety margin, never expected. That test asserts the
-/// margin, so lowering this or lengthening the chain fails it.
+/// the fifth is a safety margin, never expected. In that test,
+/// `assert_eq!(passes, 4)` catches a longer chain and `passes < MAX_PASSES`
+/// catches this constant lowered below the margin.
 pub(crate) const MAX_PASSES: usize = 5;
 
 /// How a [`SiteManager`] reaches sites.
