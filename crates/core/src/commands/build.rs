@@ -656,6 +656,21 @@ fn detect_version_from_files(
     builder.detect_version(tmp.path()).ok().flatten()
 }
 
+/// The token git operations on `project` authenticate with: only for a
+/// private project.
+///
+/// Git sends the token on every request, and GitHub refuses a bad token even
+/// for a public repository (which it serves anonymously), so a stale token
+/// must not break public builds. The API client still uses the token.
+///
+/// # Arguments
+///
+/// * `project` - The project being built
+/// * `token` - The configured GitHub token, if any
+fn git_token<'t>(project: &Project, token: Option<&'t str>) -> Option<&'t str> {
+    token.filter(|_| project.is_private)
+}
+
 /// Re-point delivered artifacts at their canonical in-cache paths.
 ///
 /// Warm-cache runs keep no output directory, so once the artifacts are stored,
@@ -1093,8 +1108,10 @@ impl<'a> BuildCommand<'a> {
                     phase: BuildPhase::Preflight,
                     message: format!("Resolving '{git_ref}' against remote"),
                 });
-                let remote =
-                    RemoteGit::new(&project_info.repo_url, self.config.github_token.as_deref());
+                let remote = RemoteGit::new(
+                    &project_info.repo_url,
+                    git_token(project_info, self.config.github_token.as_deref()),
+                );
                 let resolver =
                     RefResolver::new(self.github, &project_info.owner, &project_info.repo)
                         .with_remote(remote);
@@ -1150,7 +1167,7 @@ impl<'a> BuildCommand<'a> {
         let workspace = BuildWorkspace::new(
             &project_info.name,
             &project_info.repo_url,
-            self.config.github_token.as_deref(),
+            git_token(project_info, self.config.github_token.as_deref()),
         )?;
 
         reporter.report(&BuildEvent::PhaseStarted {
@@ -2673,6 +2690,15 @@ mod tests {
             !request.no_cache,
             "warming must consult + populate the cache"
         );
+    }
+
+    #[test]
+    fn git_operations_get_the_token_for_private_projects_only() {
+        let mut project = single_output_project("p", Box::new(TestBuilder));
+        assert_eq!(git_token(&project, Some("ghp_x")), None, "public");
+        project.is_private = true;
+        assert_eq!(git_token(&project, Some("ghp_x")), Some("ghp_x"));
+        assert_eq!(git_token(&project, None), None);
     }
 
     #[tokio::test]

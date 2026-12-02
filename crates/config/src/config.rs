@@ -50,7 +50,7 @@ fn default_cache_enabled() -> bool {
 /// let config = Config::new(PathBuf::from("/var/lib/myapp/cache"));
 /// assert!(config.cache_enabled);
 /// ```
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(try_from = "RawConfig")]
 pub struct Config {
     /// GitHub Personal Access Token for API requests.
@@ -79,6 +79,34 @@ pub struct Config {
     /// nothing is written to the cache. Defaults to `true` when a document
     /// omits it.
     pub cache_enabled: bool,
+}
+
+/// Shown as `Some("[REDACTED]")` in `Debug` output, so a logged or printed
+/// config never reveals the token.
+fn masked(token: Option<&String>) -> Option<&'static str> {
+    token.map(|_| "[REDACTED]")
+}
+
+impl std::fmt::Debug for Config {
+    /// Like a derived `Debug`, with `github_token` masked.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("github_token", &masked(self.github_token.as_ref()))
+            .field("cache_dir", &self.cache_dir)
+            .field("cache_enabled", &self.cache_enabled)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for ConfigFile {
+    /// Like a derived `Debug`, with `github_token` masked.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConfigFile")
+            .field("github_token", &masked(self.github_token.as_ref()))
+            .field("cache_dir", &self.cache_dir)
+            .field("cache_enabled", &self.cache_enabled)
+            .finish()
+    }
 }
 
 /// Deserialization shape of [`Config`].
@@ -336,7 +364,7 @@ impl FromStr for ConfigKey {
 ///
 /// Fields absent from the file are silently loaded as `None` and resolved
 /// to defaults at runtime via [`ConfigFile::merge`].
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(from = "RawConfigFile")]
 pub struct ConfigFile {
     /// GitHub Personal Access Token (optional in file).
@@ -456,6 +484,26 @@ impl ConfigFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_output_masks_the_token() {
+        let config = Config::with_token("ghp_SECRET_debug", PathBuf::from("/c"));
+        let shown = format!("{config:?}");
+        assert!(!shown.contains("ghp_SECRET_debug"), "{shown}");
+        assert!(
+            shown.contains("github_token: Some(\"[REDACTED]\")"),
+            "{shown}"
+        );
+        assert!(shown.contains("cache_dir: \"/c\""), "{shown}");
+
+        let file = ConfigFile {
+            github_token: Some("ghp_SECRET_debug".to_string()),
+            ..ConfigFile::default()
+        };
+        let shown = format!("{file:?}");
+        assert!(!shown.contains("ghp_SECRET_debug"), "{shown}");
+        assert!(format!("{:?}", ConfigFile::default()).contains("github_token: None"));
+    }
 
     #[test]
     fn new_config_has_no_token() {

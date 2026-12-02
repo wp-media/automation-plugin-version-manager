@@ -118,14 +118,25 @@ impl RemoteRefs {
     }
 }
 
-/// Client for querying a git remote without a local repository.
-#[derive(Debug, Clone)]
+/// Client for querying a git remote without a local repository. Its `Debug`
+/// output masks the token.
+#[derive(Clone)]
 pub struct RemoteGit {
     /// Remote repository URL (HTTPS, SSH, or local path — anything the
     /// system git accepts).
     url: String,
     /// Optional token sent to HTTPS remotes per invocation (see `git::auth`).
     token: Option<String>,
+}
+
+impl std::fmt::Debug for RemoteGit {
+    /// Like a derived `Debug`, with `token` masked.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteGit")
+            .field("url", &self.url)
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 impl RemoteGit {
@@ -153,9 +164,10 @@ impl RemoteGit {
     pub async fn ls_remote(&self) -> Result<RemoteRefs> {
         tracing::debug!("Listing remote refs for {}", self.url);
 
-        let output = crate::process::output(self.git_command()?.args(["ls-remote", &self.url]))
-            .await
-            .map_err(|e| Error::Git(format!("Failed to execute git ls-remote: {e}")))?;
+        let output =
+            crate::process::output(self.git_command().await?.args(["ls-remote", &self.url]))
+                .await
+                .map_err(|e| Error::Git(format!("Failed to execute git ls-remote: {e}")))?;
 
         if !output.status.success() {
             let stderr = self.redact(&String::from_utf8_lossy(&output.stderr));
@@ -252,10 +264,13 @@ impl RemoteGit {
 
     /// Whether the remote advertises at least one tag (`ls-remote --tags`).
     async fn has_any_tags(&self) -> Result<bool> {
-        let output =
-            crate::process::output(self.git_command()?.args(["ls-remote", "--tags", &self.url]))
-                .await
-                .map_err(|e| Error::Git(format!("Failed to execute git ls-remote: {e}")))?;
+        let output = crate::process::output(self.git_command().await?.args([
+            "ls-remote",
+            "--tags",
+            &self.url,
+        ]))
+        .await
+        .map_err(|e| Error::Git(format!("Failed to execute git ls-remote: {e}")))?;
 
         if !output.status.success() {
             let stderr = self.redact(&String::from_utf8_lossy(&output.stderr));
@@ -270,7 +285,7 @@ impl RemoteGit {
 
     /// Run a git subcommand inside `dir`, returning stdout on success.
     async fn run_git_in(&self, dir: &Path, args: &[&str], what: &str) -> Result<String> {
-        let output = crate::process::output(self.git_command()?.args(args).current_dir(dir))
+        let output = crate::process::output(self.git_command().await?.args(args).current_dir(dir))
             .await
             .map_err(|e| Error::Git(format!("Failed to execute git while {what}: {e}")))?;
 
@@ -290,11 +305,13 @@ impl RemoteGit {
     /// # Errors
     ///
     /// [`Error::Git`] as `TokenAuth::for_https_url`.
-    fn git_command(&self) -> Result<Command> {
+    async fn git_command(&self) -> Result<Command> {
         let mut cmd = super::tokio_command();
         cmd.env("GIT_TERMINAL_PROMPT", "0");
         if let Some(token) = self.https_token() {
-            TokenAuth::for_https_url(&self.url, token)?.apply(&mut cmd);
+            TokenAuth::for_https_url(&self.url, token)
+                .await?
+                .apply(&mut cmd);
         }
         Ok(cmd)
     }
@@ -472,7 +489,7 @@ aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\trefs/pull/12/head
     #[tokio::test]
     async fn git_command_authenticates_https_through_the_environment_only() {
         let with = RemoteGit::new("https://github.com/o/r.git", Some("tok123"));
-        let cmd = with.git_command().unwrap();
+        let cmd = with.git_command().await.unwrap();
         let credential = crate::git::auth::credential("tok123");
         assert_eq!(command_holds(&cmd, "tok123"), (false, false));
         assert_eq!(command_holds(&cmd, &credential), (false, true));
@@ -486,7 +503,7 @@ aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\trefs/pull/12/head
             RemoteGit::new("git@github.com:o/r.git", Some("tok123")),
             RemoteGit::new("https://github.com/o/r.git", None),
         ] {
-            let cmd = remote.git_command().unwrap();
+            let cmd = remote.git_command().await.unwrap();
             assert_eq!(command_holds(&cmd, &credential), (false, false));
             assert_eq!(command_holds(&cmd, "extraheader"), (false, false));
         }
@@ -535,6 +552,19 @@ cccccccccccccccccccccccccccccccccccccccc\trefs/tags/v3^{}
             Some("cccccccccccccccccccccccccccccccccccccccc")
         );
         assert_eq!(refs.tag_count(), 1);
+    }
+
+    #[test]
+    fn debug_output_masks_the_token() {
+        let shown = format!(
+            "{:?}",
+            RemoteGit::new("https://h/o/r", Some("ghp_SECRET_debug"))
+        );
+        assert!(!shown.contains("ghp_SECRET_debug"), "{shown}");
+        assert!(
+            shown.contains("[REDACTED]") && shown.contains("https://h/o/r"),
+            "{shown}"
+        );
     }
 
     #[test]
