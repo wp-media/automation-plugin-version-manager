@@ -1170,6 +1170,9 @@ impl<'a> BuildCommand<'a> {
         reporter: &dyn ProgressReporter,
         warm_cache: bool,
     ) -> Result<BuildOutput> {
+        // Fail before cloning; `checkout_resolved` checks again (defense in
+        // depth).
+        refuse_fork_pull_request(&resolved)?;
         let output_dir = request.output_dir.as_path();
         let builder = project_info.builder.as_ref();
         let variants = request.variant_refs();
@@ -3479,7 +3482,8 @@ mod tests {
         let origin = make_remote_repo();
         git(
             origin.path(),
-            &["branch", "deadbeef", "main"],
+            // Not HEAD's commit, so a wrong checkout of it moves HEAD.
+            &["branch", "deadbeef", "v1.0.0"],
             "2025-01-01T00:00:00",
         );
         assert!(
@@ -3538,8 +3542,14 @@ mod tests {
     #[tokio::test]
     async fn a_fork_pr_never_checks_out_a_same_named_origin_branch() {
         // V3: origin's `deadbeef` branch must not be built as the fork's PR.
+        use crate::git::testutil::git_stdout;
         let (_origin, _holder, repo) = clone_with_hex_named_branch().await;
         let head_before = repo.get_head_commit().await.unwrap();
+        assert_ne!(
+            git_stdout(repo.path(), &["rev-parse", "refs/remotes/origin/deadbeef"]),
+            head_before,
+            "fixture precondition: the branch is not HEAD's commit"
+        );
         let resolved = fork_pr_named_like_origin_branch(crate::git::ForkInfo {
             head_repo: None,
             head_label: None,
@@ -3555,6 +3565,54 @@ mod tests {
         );
         assert_eq!(repo.get_head_commit().await.unwrap(), head_before);
         assert_ne!(repo.current_branch().await.unwrap(), "deadbeef");
+    }
+
+    /// Counts reported events, to prove nothing started.
+    #[derive(Default)]
+    struct CountingReporter(std::sync::atomic::AtomicUsize);
+
+    impl ProgressReporter for CountingReporter {
+        fn report(&self, _: &BuildEvent) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn run_clone_build_refuses_a_fork_pr_before_cloning() {
+        // The repo URL doesn't exist: reaching the clone would fail with a
+        // clone error and report a `Clone` phase first.
+        let missing = TempDir::new().unwrap();
+        let mut project = single_output_project("test", Box::new(TestBuilder));
+        project.repo_url = format!("file://{}/nope.git", missing.path().display());
+        let mut registry = ProjectRegistry::new();
+        registry.register(project);
+        let config = Config::new(missing.path().join("cache"));
+        let github = GitHubClient::anonymous().unwrap();
+        let cmd = BuildCommand::new(&github, &registry, &config, None);
+        let out = TempDir::new().unwrap();
+        let request = BuildRequest::new("test", "pr:1177", out.path());
+        let resolved = fork_pr_named_like_origin_branch(crate::git::ForkInfo {
+            head_repo: None,
+            head_label: Some("me:develop".to_string()),
+        });
+        let reporter = CountingReporter::default();
+
+        let err = cmd
+            .run_clone_build(
+                &request,
+                registry.get("test").unwrap(),
+                resolved,
+                &reporter,
+                false,
+            )
+            .await
+            .unwrap_err();
+
+        assert!(
+            err.to_string().contains("comes from a fork (me:develop)"),
+            "{err}"
+        );
+        assert_eq!(reporter.0.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[test]
