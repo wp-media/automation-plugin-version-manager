@@ -94,7 +94,8 @@ pub enum UntrustedReason {
     ForeignTracking {
         /// The branch name.
         branch: String,
-        /// The remote it tracks (`branch.<name>.remote`).
+        /// The remote it tracks (`branch.<name>.remote`; a URL there is
+        /// shown without credentials).
         remote: String,
         /// That remote's fetch URL after `insteadOf`.
         url: String,
@@ -195,7 +196,8 @@ impl LocalRepo {
             if let Some(url) = self.foreign_remote_url(&remote, project).await? {
                 return Ok(Some(UntrustedReason::ForeignTracking {
                     branch,
-                    remote,
+                    // May itself be a URL with credentials.
+                    remote: display_url(&remote),
                     url,
                 }));
             }
@@ -356,8 +358,10 @@ fn parse_branch_config(stdout: &str, var: &str) -> Option<Vec<(String, String)>>
 /// - `git://host[:9418]/owner/repo[.git][/]`
 /// - scp-style `[user@]host:owner/repo[.git][/]`
 ///
-/// `userinfo` is RFC 3986 unreserved, sub-delims, `%` and `:` (no `@`);
-/// an scp `user` is unreserved only. Everything else is refused (`None`):
+/// The scheme must be lowercase. `userinfo` is RFC 3986 unreserved,
+/// sub-delims and `:` (no `@`, no `%`: git decodes `ssh://` URLs before
+/// taking the host), an scp `user` unreserved only; neither may start with
+/// `-`. Everything else is refused (`None`):
 /// any byte outside printable ASCII, whitespace, `?`, `#`, `\` (curl ends
 /// the host there: `https://evil.com#@github.com/…` connects to
 /// `evil.com`), other schemes (`file://`, `http://`), other ports, local
@@ -370,10 +374,10 @@ pub(crate) fn parse_repo_url(url: &str) -> Option<RepoId> {
     if !url.bytes().all(is_url_byte) {
         return None;
     }
-    let lower = url.to_ascii_lowercase();
-    match lower.split_once("://") {
-        Some((scheme, rest)) => parse_scheme_url(scheme, rest),
-        None => parse_scp_url(&lower),
+    // The scheme is matched as written (git itself refuses `HTTPS://`).
+    match url.split_once("://") {
+        Some((scheme, rest)) => parse_scheme_url(scheme, &rest.to_ascii_lowercase()),
+        None => parse_scp_url(&url.to_ascii_lowercase()),
     }
 }
 
@@ -430,18 +434,23 @@ fn is_unreserved(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~')
 }
 
-/// Whether `userinfo` is non-empty RFC 3986 userinfo: unreserved,
-/// sub-delims (`!$&'()*+,;=`), `%` and `:`.
+/// Whether `userinfo` is plain RFC 3986 userinfo: non-empty, unreserved,
+/// sub-delims (`!$&'()*+,;=`) and `:`, not starting with `-`. No `%`: git
+/// percent-decodes `ssh://` URLs before taking the host, so
+/// `ssh://evil.com%2f@github.com/…` connects to `evil.com`. A leading `-`
+/// could reach `ssh` as an option (`-oProxyCommand=…`).
 fn is_userinfo(userinfo: &str) -> bool {
     !userinfo.is_empty()
+        && !userinfo.starts_with('-')
         && userinfo
             .bytes()
-            .all(|b| is_unreserved(b) || b"!$&'()*+,;=%:".contains(&b))
+            .all(|b| is_unreserved(b) || b"!$&'()*+,;=:".contains(&b))
 }
 
-/// Whether `user` is a non-empty scp-style user: unreserved only.
+/// Whether `user` is a scp-style user: non-empty, unreserved only, not
+/// starting with `-` (see [`is_userinfo`]).
 fn is_scp_user(user: &str) -> bool {
-    !user.is_empty() && user.bytes().all(is_unreserved)
+    !user.is_empty() && !user.starts_with('-') && user.bytes().all(is_unreserved)
 }
 
 /// Whether `host` is a DNS name: dot-separated labels of `a-z`, `0-9` and
@@ -663,9 +672,10 @@ mod tests {
             "https://github.com/wp-media/wp-rocket.git/",
             "https://user@github.com/wp-media/wp-rocket",
             "https://user:ghp_token@github.com/wp-media/wp-rocket.git",
-            "https://u%40x:p!$&'()*+,;=~@github.com/wp-media/wp-rocket",
+            "https://u-x:p!$&'()*+,;=~@github.com/wp-media/wp-rocket",
+            "ssh://git-user@github.com/wp-media/wp-rocket",
             "https://github.com:443/wp-media/wp-rocket",
-            "HTTPS://GitHub.COM/WP-Media/WP-Rocket.GIT",
+            "https://GitHub.COM/WP-Media/WP-Rocket.GIT",
             "ssh://git@github.com/wp-media/wp-rocket.git",
             "ssh://git@github.com:22/wp-media/wp-rocket",
             "ssh://github.com/wp-media/wp-rocket",
@@ -751,6 +761,18 @@ mod tests {
             "https://github.com:8443/wp-media/wp-rocket",
             "ssh://github.com:2222/wp-media/wp-rocket",
             "https://github.com:22/wp-media/wp-rocket",
+            // git percent-decodes ssh:// URLs before taking the host.
+            "ssh://evil.com%2f@github.com/wp-media/wp-rocket",
+            "ssh://git%40evil.com%2f@github.com/wp-media/wp-rocket",
+            "ssh://ssh%3a%2f%2fu%40evil.com%2f@github.com/wp-media/wp-rocket",
+            "https://u%40x@github.com/wp-media/wp-rocket",
+            // A leading `-` could reach ssh as an option.
+            "ssh://-oProxyCommand=x@github.com/wp-media/wp-rocket",
+            "-oProxyCommand=x@github.com:wp-media/wp-rocket",
+            "-x@github.com:wp-media/wp-rocket",
+            // git refuses an uppercase scheme.
+            "HTTPS://github.com/wp-media/wp-rocket",
+            "Ssh://git@github.com/wp-media/wp-rocket",
             "u:p@github.com:wp-media/wp-rocket",
             ":wp-media/wp-rocket",
         ] {
@@ -913,6 +935,14 @@ mod tests {
                 "https://***@github.com/a/b",
             ),
             ("user:tok@github.com:jay/r", "***@github.com:jay/r"),
+            (
+                "ssh://evil.com%2f@github.com/a/b",
+                "ssh://***@github.com/a/b",
+            ),
+            (
+                "https://u%3Atok@github.com/a/b",
+                "https://***@github.com/a/b",
+            ),
             ("git@github.com:jay/r?x#y", "github.com:jay/r"),
             ("https://token@host:8443/a/b", "https://host:8443/a/b"),
             (
@@ -927,7 +957,7 @@ mod tests {
         ];
         for (url, shown) in cases {
             assert_eq!(display_url(url), shown, "{url}");
-            for secret in ["ghp_secret", "s3cr", "tok@", ":p"] {
+            for secret in ["ghp_secret", "s3cr", "tok@", ":p", "evil", "%3a"] {
                 assert!(!display_url(url).contains(secret), "{url}");
             }
         }
@@ -1244,6 +1274,7 @@ mod tests {
     #[tokio::test]
     async fn tracking_an_unknown_or_option_like_remote_is_untrusted() {
         for remote in ["missing", "--upload-pack=touch /tmp/x"] {
+            // A non-URL name is shown as is.
             let dir = repo(Some(ROCKET));
             track(&dir, "x", "HEAD", remote);
             let got = untrusted(&dir, "HEAD").await;
@@ -1252,6 +1283,28 @@ mod tests {
                 "{remote}: {got:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_url_tracked_as_remote_is_shown_without_credentials() {
+        let dir = repo(Some(ROCKET));
+        track(
+            &dir,
+            "x",
+            "HEAD",
+            "https://me:ghp_tok@github.com/jay23606/wp-rocket.git",
+        );
+        let got = untrusted(&dir, "HEAD").await;
+        let shown = "https://github.com/jay23606/wp-rocket.git".to_string();
+        assert_eq!(
+            got.reason,
+            UntrustedReason::ForeignTracking {
+                branch: "x".into(),
+                remote: shown.clone(),
+                url: shown,
+            }
+        );
+        assert!(!got.reason.to_string().contains("ghp_tok"));
     }
 
     #[tokio::test]
