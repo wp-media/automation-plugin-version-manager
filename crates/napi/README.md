@@ -126,7 +126,7 @@ Returns registered project names (e.g., `["backwpup", "wp-rocket"]`).
 
 #### `apvm.build(options, onProgress?): Promise<JsBuildOutput>`
 
-The primary build method. Accepts a flexible `gitRef` string.
+The primary build method. Accepts a flexible `gitRef` string. Until fork support lands, a fork PR rejects (`GenericFailure`, message `Git error: PR #N comes from a fork (…); building fork PRs is not supported yet`) unless fully cached for its exact commit.
 
 ```ts
 const output = await apvm.build(

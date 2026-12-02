@@ -613,7 +613,8 @@ async fn checkout_resolved(repo: &Repository, resolved: &ResolvedRef) -> Result<
 ///
 /// Its head branch is not on origin, and checking out a same-named origin
 /// branch would build the wrong code under the PR's name. Interim guard until
-/// PRs are checked out from `refs/pull/<N>/head`.
+/// PRs are checked out from `refs/pull/<N>/head`: called at the top of
+/// `run_clone_build` (before cloning) and again in `checkout_resolved`.
 ///
 /// # Errors
 ///
@@ -810,7 +811,9 @@ impl<'a> BuildCommand<'a> {
     /// 5. Pre-clone cache fast path (`try_cache_fast_path`) — a full hit
     ///    returns here without cloning.
     /// 6. Clone → checkout → build → collect (`run_clone_build`), which also
-    ///    does post-checkout partial reuse and best-effort cache warming.
+    ///    does post-checkout partial reuse and best-effort cache warming. A
+    ///    fork PR is refused there before cloning (interim, until fork
+    ///    support lands).
     ///
     /// # Warm mode
     ///
@@ -1162,6 +1165,12 @@ impl<'a> BuildCommand<'a> {
     /// in the (still-live) workspace only long enough for the best-effort warm
     /// to copy them into the cache, and the returned artifacts are then
     /// re-pointed at their canonical in-cache paths.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Git`] for a fork PR, before any clone or progress event
+    /// (`refuse_fork_pull_request`); otherwise any clone, checkout, build,
+    /// collect or cache error.
     async fn run_clone_build(
         &self,
         request: &BuildRequest,
