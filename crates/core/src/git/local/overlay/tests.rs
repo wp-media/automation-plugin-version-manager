@@ -460,6 +460,14 @@ fn content_git_drops_inherited_diff_and_pathspec_settings() {
             .any(|(key, value)| key == var && value.is_none());
         assert!(removed, "{var} is kept");
     }
+    let kept = |var: &str, value: &str| {
+        cmd.as_std()
+            .get_envs()
+            .any(|(k, v)| k == var && v == Some(std::ffi::OsStr::new(value)))
+    };
+    assert!(kept("GIT_OPTIONAL_LOCKS", "0"));
+    assert!(kept("GIT_NO_LAZY_FETCH", "1"));
+    assert!(kept("LC_ALL", "C"));
 }
 
 /// `secret` next to the work tree, and the outside directory holding both.

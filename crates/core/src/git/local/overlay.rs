@@ -33,7 +33,7 @@
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
-use super::{C_LOCALE, LocalRepo, NO_OPTIONAL_LOCKS, git_in, local_error};
+use super::{LocalRepo, git_at, git_in, local_error, source_git};
 use crate::{Error, Result};
 
 mod patch_scan;
@@ -413,11 +413,7 @@ fn git_failure(args: &[&str], stderr: &[u8]) -> Error {
 /// [`Error::Git`] when git cannot run or the patch does not apply.
 async fn apply_patch(clone_root: &Path, patch: &Path) -> Result<()> {
     let out = crate::process::output(
-        crate::git::tokio_command()
-            .env(NO_OPTIONAL_LOCKS.0, NO_OPTIONAL_LOCKS.1)
-            .env(C_LOCALE.0, C_LOCALE.1)
-            .arg("-C")
-            .arg(clone_root)
+        git_at(clone_root)
             .args(["apply", "--whitespace=nowarn", "--"])
             .arg(patch),
     )

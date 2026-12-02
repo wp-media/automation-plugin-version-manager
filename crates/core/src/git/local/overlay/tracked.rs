@@ -25,8 +25,8 @@ use std::process::Stdio;
 use tokio::io::AsyncReadExt;
 
 use super::{
-    C_LOCALE, NO_OPTIONAL_LOCKS, OverlayWarning, entry_path, git_failure, git_stdout,
-    nul_separated, patch_scan, safe_relative, shown,
+    OverlayWarning, entry_path, git_failure, git_stdout, nul_separated, patch_scan, safe_relative,
+    shown, source_git,
 };
 use crate::git::local::local_error;
 use crate::{Error, Result};
@@ -73,10 +73,6 @@ const SUBMODULE_MODE: &str = "160000";
 /// The largest file read as a symlink's target where the work tree stores
 /// links as plain files (`core.symlinks=false`); a larger one is refused.
 const MAX_LINK_FILE: u64 = 4096;
-
-/// Stops git from fetching missing objects of a partial clone (it would
-/// write them into the user's object store).
-const NO_LAZY_FETCH: (&str, &str) = ("GIT_NO_LAZY_FETCH", "1");
 
 /// Environment variables removed from content-reading commands: default
 /// diff options (an inherited `-u0` makes a patch `git apply` refuses) and
@@ -310,16 +306,10 @@ pub(super) fn inside_root(canonical_root: &Path, target: &Path) -> bool {
 }
 
 /// A `git -C <dir>` command for reading content of the user's repository:
-/// the environment of [`super::git_in`] plus no lazy fetch (a partial
-/// clone's missing blobs are never fetched into it) and none of
-/// [`DROPPED_ENV_VARS`].
+/// [`super::source_git`] (no optional locks, C locale, no lazy fetch)
+/// without any of [`DROPPED_ENV_VARS`].
 pub(super) fn content_git(dir: &Path) -> tokio::process::Command {
-    let mut cmd = crate::git::tokio_command();
-    cmd.env(NO_OPTIONAL_LOCKS.0, NO_OPTIONAL_LOCKS.1)
-        .env(C_LOCALE.0, C_LOCALE.1)
-        .env(NO_LAZY_FETCH.0, NO_LAZY_FETCH.1)
-        .arg("-C")
-        .arg(dir);
+    let mut cmd = source_git(dir);
     for var in DROPPED_ENV_VARS {
         cmd.env_remove(var);
     }
