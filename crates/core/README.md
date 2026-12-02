@@ -46,6 +46,7 @@ apvm-core/src/
 ├── maintenance.rs  CacheMaintenance — the `apvm cache` actions, shared by every front end
 ├── cache_status.rs CacheStatus — whether the cache is usable, and how a build opens it
 ├── build/          Build system
+│   ├── mod.rs          Re-exports, VersionRequirement overview
 │   ├── context.rs      BuildContext (shared build state)
 │   ├── runner.rs       BuildRunner (command execution)
 │   ├── result.rs       BuildResult, ProducedArtifact
@@ -60,32 +61,47 @@ apvm-core/src/
 ├── deploy/
 │   └── private_dir.rs  A build's private `0700` directory (locked while held) and the sweep of abandoned ones
 ├── commands/       High-level command implementations
+│   ├── mod.rs          Re-exports
 │   ├── build.rs        BuildCommand + BuildRequest (full build orchestration)
 │   ├── cache.rs        Artifact-cache decisions (lookups, reuse, warming)
-│   └── mod.rs          Re-exports
+│   ├── checked_out.rs  Steps shared by builds with a checked-out tree (version, builder, artifacts)
+│   ├── local_build.rs  Builds from a developer's local repository (`--repo`)
+│   └── trust.rs        Trust gate for code not from the project's registry repository
 ├── git/            Git operations
+│   ├── mod.rs          Re-exports
 │   ├── auth.rs         Token auth for HTTPS git through the command's environment only
 │   ├── command.rs      `git` isolated from the caller's repository (location variables such as GIT_DIR removed)
 │   ├── local.rs        LocalRepo: a developer's clone, opened read-only for local builds
-│   ├── local/resolve.rs  LocalRepo::resolve (local ref → LocalRef)
-│   ├── local/trust.rs    LocalRepo::trust (is it the registry repo's code?)
+│   ├── local/
+│   │   ├── resolve.rs      LocalRepo::resolve (local ref → LocalRef)
+│   │   ├── trust.rs        LocalRepo::trust (is it the registry repo's code?)
+│   │   ├── clone.rs        The temporary clone a local build runs in
+│   │   ├── overlay.rs      `--uncommitted` overlay: captured changes replayed on the clone
+│   │   └── overlay/
+│   │       ├── tracked.rs      Staged + unstaged changes, written as a binary patch
+│   │       ├── patch_scan.rs   Bounded-memory scan of that patch (paths, symlinks)
+│   │       └── clone_links.rs  Final symlink check on the clone
 │   ├── remote.rs       Remote queries without a clone (pre-clone ref resolution)
 │   ├── repository.rs   Low-level git commands
 │   ├── resolver.rs     RefResolver (ref → ResolvedRef), tag keywords, is_prerelease_tag
 │   ├── workspace.rs    BuildWorkspace (temp dir management)
 │   ├── token.rs        GitHub token resolution from multiple sources
-│   ├── testutil.rs     Local `file://` repositories for tests (test-only)
-│   └── mod.rs          Re-exports
+│   └── testutil.rs     Local `file://` repositories for tests (test-only)
 ├── github/         GitHub API integration
+│   ├── mod.rs          Re-exports
 │   ├── client.rs       GitHubClient (octocrab wrapper)
 │   ├── models.rs       PullRequest, Release, ReleaseAsset
-│   ├── fake.rs         A local fake GitHub API for error-path tests (test-only)
-│   └── mod.rs          Re-exports
+│   └── fake.rs         A local fake GitHub API for error-path tests (test-only)
 └── projects/       Project management
+    ├── mod.rs          Re-exports
     ├── registry.rs     ProjectRegistry, Project definitions, plugin_hints, project_for_slug
-    ├── hints.rs        Builder declarations → apvm-sites ProjectHints
-    └── mod.rs          Re-exports
+    └── hints.rs        Builder declarations → apvm-sites ProjectHints
 ```
+
+Unit tests sit inline (`#[cfg(test)] mod tests`) or, when large, in a `tests.rs` beside the module
+(`deploy/tests.rs`, `deploy/private_dir/tests.rs`, `git/local/clone/tests.rs`,
+`git/local/overlay/tests.rs`). End-to-end tests against local git repositories live in `tests/`
+(`build_e2e`, `cache_e2e`, `imagify_build_e2e`, `local_build_e2e`).
 
 ## Main Entry Point: `Apvm`
 
