@@ -95,7 +95,7 @@ Build a plugin from a git reference. This is the primary command.
 | `--variants <LIST>` | Comma-separated variants to build (BackWPup defaults: `free,pro-en`). Ignored when the plugin has no variants. |
 | `--no-cache`        | Bypass the artifact cache for this build (still warms it unless `cache` is off in config).          |
 | `--warm-cache`      | Prime the cache **without producing output** — same build, but no artifacts are written to `[OUTPUT]`. **Conflicts with `--no-cache`** (warming *is* caching). |
-| `--trust-fork`      | Build code that doesn't come from the registry repository (fork PRs) **without asking** (scripts, CI). Without it a fork PR asks `[y/N]` on a terminal and fails without one. Its build runs without credential variables (`GITHUB_TOKEN`, `SSH_AUTH_SOCK`, …); not a sandbox. |
+| `--trust-fork`      | Build code that doesn't come from the registry repository (fork PRs) **without asking** (scripts, CI). Without it a fork PR asks `[y/N]` when stdin and stderr are terminals and fails otherwise. Its build runs without credential variables (`GITHUB_TOKEN`, `SSH_AUTH_SOCK`, …); not a sandbox. |
 
 > **A normal build already caches.** You do **not** need `--warm-cache` to
 > persist what you built — every successful `apvm build` writes its artifacts to
@@ -113,7 +113,7 @@ apvm prints `⚠  PR #N comes from a fork (owner/repo), not from <owner/repo>.`,
 what that means and the commit, then `Build it? [y/N]` (default No; only `y`
 or `yes` builds). A yes approves that commit for this run only: if the PR
 moved meanwhile, `PR #N changed since you approved it (abc1234 → def5678);
-run the command again`. Without a terminal it fails with `PR #N is from a
+run the command again`. Without a terminal (stdin or stderr redirected) it fails with `PR #N is from a
 fork; re-run with --trust-fork to build it`; `--trust-fork` builds without
 asking. For now an approved fork PR is only served from a cached build of its
 commit; otherwise it fails with `… comes from a fork (owner:branch); building
@@ -962,7 +962,7 @@ so a stale token never breaks a public build's clone.
 | `Error: PR #N is from a fork and was not approved; nothing was built` | You answered anything but `y`/`yes` to `Build it? [y/N]`. |
 | `Error: PR #N is from a fork and its head commit is unknown, so it can't be approved for one commit; …` | GitHub gave no head commit; an approval binds one commit, so only `--trust-fork` builds it. |
 | `Error: PR #N changed since you approved it (abc1234 → def5678); run the command again` | The PR got a new push between your yes and the build; nothing unapproved was built. Re-run and review the new commit. |
-| `Error: PR #N comes from a fork (owner:branch), not from the project's repository, and was not approved: … Commit: <sha>` (`wp install`: `build_failed`) | `wp install` can't approve fork code (no `--trust-fork` there). Nothing was served, cloned or run. Build it with `apvm build … --trust-fork` and install the zip with `--zip`. |
+| `Error: PR #N comes from a fork (owner:branch), not from the project's repository, and was not approved: … Commit: <sha>` (`wp install`: `build_failed`) | `wp install` can't approve fork code (no `--trust-fork` there). Nothing was served, cloned or run. Build it with `apvm build … --trust-fork` and install the zip with `--zip` (once fork checkout lands; for now only a fully cached commit builds). |
 | `Error: Git error: PR #N comes from a fork (owner:branch); building fork PRs is not supported yet` | Approved (or `--trust-fork`), but fork PRs can't be checked out yet; only a cached build of that commit is served. |
 | `Error: Git error: Failed to fetch PR #N: …` / `… Failed to check commit '<ref>': …` (`build`, `wp install`, a bare reference) | GitHub failed without confirming the PR or commit is absent (network, token, rate limit, outage); retry or fix the token. A confirmed miss reads `Could not resolve '<ref>' …` (`invalid_input` in `wp install`). |
 | `… terminal prompts disabled` followed by `hint: the GitHub token was rejected (invalid or expired)` (`build` of a private plugin) | GitHub refused the token. Fix or refresh it (`apvm config set token …`, `GITHUB_TOKEN`, `gh auth login`). |
