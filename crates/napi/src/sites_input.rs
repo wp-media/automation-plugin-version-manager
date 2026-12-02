@@ -182,7 +182,7 @@ impl<'env, 'a> Fields<'env, 'a> {
     /// # Errors
     ///
     /// A message when it is missing, `undefined` / `null`, or not a string.
-    fn required_string(&self, key: &str) -> Result<String, String> {
+    pub(crate) fn required_string(&self, key: &str) -> Result<String, String> {
         self.string(key)?
             .ok_or_else(|| format!("{}: `{}` is required", self.what, self.label(key)))
     }

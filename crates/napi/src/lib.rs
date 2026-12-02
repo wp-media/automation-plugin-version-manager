@@ -83,6 +83,7 @@ mod single_copy;
 mod sites;
 mod sites_input;
 mod sites_install;
+mod sites_install_build;
 mod sites_inventory;
 mod sites_lifecycle;
 mod sites_lifecycle_report;
