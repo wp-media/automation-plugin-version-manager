@@ -114,8 +114,29 @@ async fn ensure_directory(path: &Path) -> Result<()> {
     }
 }
 
-/// Runs read-only `git -C <dir> <args>` with optional locks and lazy
-/// fetches disabled and messages in the C locale.
+/// The base of every `git` this module runs: `git -C <dir>`, isolated from
+/// the caller's repository ([`super::tokio_command`]), with optional locks
+/// disabled and messages in the C locale (so [`failure_reason`] can match
+/// them). Callers add arguments and any extra environment.
+fn git_at(dir: &Path) -> tokio::process::Command {
+    let mut cmd = super::tokio_command();
+    cmd.env(NO_OPTIONAL_LOCKS.0, NO_OPTIONAL_LOCKS.1)
+        .env(C_LOCALE.0, C_LOCALE.1)
+        .arg("-C")
+        .arg(dir);
+    cmd
+}
+
+/// [`git_at`] for reading the user's repository: lazy fetches are disabled
+/// too, so a partial clone's missing objects are never fetched into it.
+fn source_git(dir: &Path) -> tokio::process::Command {
+    let mut cmd = git_at(dir);
+    cmd.env(NO_LAZY_FETCH.0, NO_LAZY_FETCH.1);
+    cmd
+}
+
+/// Runs read-only `git -C <dir> <args>` in the user's repository
+/// ([`source_git`]).
 ///
 /// # Returns
 /// The process output, whatever its exit status.
@@ -123,17 +144,9 @@ async fn ensure_directory(path: &Path) -> Result<()> {
 /// # Errors
 /// [`Error::Git`] when `git` cannot be started.
 async fn git_in(dir: &Path, args: &[&str]) -> Result<std::process::Output> {
-    crate::process::output(
-        super::tokio_command()
-            .env(NO_OPTIONAL_LOCKS.0, NO_OPTIONAL_LOCKS.1)
-            .env(C_LOCALE.0, C_LOCALE.1)
-            .env(NO_LAZY_FETCH.0, NO_LAZY_FETCH.1)
-            .arg("-C")
-            .arg(dir)
-            .args(args),
-    )
-    .await
-    .map_err(|e| Error::Git(format!("Failed to execute git: {e}")))
+    crate::process::output(source_git(dir).args(args))
+        .await
+        .map_err(|e| Error::Git(format!("Failed to execute git: {e}")))
 }
 
 /// Classifies `dir` with `rev-parse --is-bare-repository --is-inside-work-tree`
@@ -325,6 +338,38 @@ mod tests {
     use super::*;
     use crate::git::testutil::git;
     use tempfile::TempDir;
+
+    /// The environment `cmd` sets (`None` = removed).
+    fn envs(cmd: &tokio::process::Command) -> Vec<(String, Option<String>)> {
+        cmd.as_std()
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn git_at_sets_the_base_environment_and_directory() {
+        let cmd = git_at(Path::new("/r"));
+        let set = envs(&cmd);
+        assert!(set.contains(&("GIT_OPTIONAL_LOCKS".into(), Some("0".into()))));
+        assert!(set.contains(&("LC_ALL".into(), Some("C".into()))));
+        assert!(!set.iter().any(|(k, _)| k == "GIT_NO_LAZY_FETCH"));
+        let args: Vec<_> = cmd.as_std().get_args().collect();
+        assert_eq!(args, ["-C", "/r"]);
+    }
+
+    #[test]
+    fn source_git_also_disables_lazy_fetches() {
+        let set = envs(&source_git(Path::new("/r")));
+        assert!(set.contains(&("GIT_OPTIONAL_LOCKS".into(), Some("0".into()))));
+        assert!(set.contains(&("LC_ALL".into(), Some("C".into()))));
+        assert!(set.contains(&("GIT_NO_LAZY_FETCH".into(), Some("1".into()))));
+    }
 
     const DATE: &str = "2024-01-01T10:00:00";
 
