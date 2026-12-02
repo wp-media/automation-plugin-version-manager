@@ -10,8 +10,8 @@
 //!   display config (`diff.noprefix`, `color.ui`, `diff.external`) that
 //!   breaks `git apply`, so every format choice is passed as a flag. A file
 //!   whose stat data changed but whose content did not yields no entry.
-//!   Uncommitted symlinks pointing outside the work tree refuse the
-//!   snapshot; submodule changes are left out with a warning.
+//!   An uncommitted symlink that doesn't resolve inside the work tree
+//!   refuses the snapshot; submodule changes are left out with a warning.
 //! - untracked files: `git ls-files -z --others --exclude-standard`.
 //!   Symlinks are skipped (zipping packages a link's target content, e.g. a
 //!   `auth.json` link to `~/.composer/auth.json`), and so are nested git
@@ -36,6 +36,7 @@ use std::path::{Component, Path, PathBuf};
 use super::{C_LOCALE, LocalRepo, NO_OPTIONAL_LOCKS, git_in, local_error};
 use crate::{Error, Result};
 
+mod patch_scan;
 mod tracked;
 
 /// `git ls-files` arguments listing untracked, non-ignored paths, relative
@@ -116,8 +117,9 @@ impl LocalRepo {
     /// untracked symlinks, …) are in [`Overlay::warnings`].
     ///
     /// # Errors
-    /// * [`Error::LocalRepo`] - an uncommitted symlink points outside the
-    ///   work tree or into `.git`.
+    /// * [`Error::LocalRepo`] - an uncommitted symlink doesn't resolve
+    ///   (links followed) to an existing path inside the work tree and
+    ///   outside `.git`, or one appeared while reading.
     /// * [`Error::Git`] - a git command fails (e.g. `HEAD` is unborn) or
     ///   lists a path that could escape the root.
     /// * [`Error::Io`] - the patch file or a path's type cannot be written
