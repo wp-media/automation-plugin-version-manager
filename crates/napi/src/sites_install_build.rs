@@ -418,8 +418,8 @@ struct Applied {
 /// # Errors
 ///
 /// The variant rules' and the library's refusals; the build's errors;
-/// `ConfirmationRequired` (with `err.log` once the log started and was written). No site
-/// changed in any case.
+/// `ConfirmationRequired` (with `err.log` once the log started and was
+/// written). No site changed in any case.
 async fn run(apvm: Arc<apvm_core::Apvm>, input: Input) -> Result<InstallBuild, Rejection> {
     let Input {
         context,

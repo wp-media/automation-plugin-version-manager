@@ -4,8 +4,7 @@
 //! `apvm server|site|group` and `apvm wp`, the Node bindings, and apvm-core's
 //! build-and-install path (design: `docs/plans/site-deployment.md`).
 //!
-//! This version holds the data layer, the remote script builder, the
-//! SSH transport and the probe:
+//! It holds:
 //!
 //! - [`Inventory`]: servers, the WordPress sites on them, groups of sites,
 //!   and default SSH settings, read from and written to the

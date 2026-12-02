@@ -413,7 +413,10 @@ on, its WordPress root, and how apvm will work on it (WP-CLI command, who
 WP-CLI runs as, who owns the plugin files). Only `test`, `add` and `unlock`
 connect: `test`/`add` probe sites **read-only**; `unlock` removes a stuck
 site lock; `remove` only edits the inventory: nothing on the server
-changes. Full reference: [references/sites.md](references/sites.md).
+changes. Full reference: [references/sites.md](references/sites.md);
+server requirements, **sudoers recipes** (FTP-owned sites included), the
+WordPress user, multisite and OPcache:
+[setup](references/sites.md#setup--requirements-sudo-wordpress-user).
 
 Site flags (shared by `add` and `edit`): `[--url <URL>] [--wp-cli "<CMD>"]
 [--run-as auto|login|<USER>] [--owner auto|<USER>[:<GROUP>]]
@@ -718,7 +721,8 @@ identity (see the probe under `apvm site`). Full reference:
   cache touched. Failed build: `build_failed`, nothing changed (missing
   branch/tag/commit, unknown release, unreadable config:
   `invalid_input`). A `--ver` the build would refuse (other than letters,
-  digits, `.`, `_`, `+`, `-`; max 64) is `invalid_input` before any site. A bare `N`/`#N` shows as `PR #N or branch N`. Ctrl-C
+  digits, `.`, `_`, `+`, `-`; max 64) is `invalid_input` before any
+  site. A bare `N`/`#N` shows as `PR #N or branch N`. Ctrl-C
   ends apvm at once; a temp dir it leaves is swept by a later build after
   a day. Binding that adds a reason asks again
   (`confirmation_required` without a terminal, unless `-y`). A run that
@@ -727,7 +731,11 @@ identity (see the probe under `apvm site`). Full reference:
 - **Output:** the plan (`SITE  PLUGIN  NOW  ACTIONS`, `note:`/`warn:`),
   then `Results` (`✓ shop  backwpup-pro  done  backwpup switched off ·
   activated · boots`; failures with `stopped at:` command, exit, stderr),
-  then `N done, N failed. Log: <path>` (`<time>-<verb>.log`).
+  then `N done, N failed. Log: <path>` (`<time>-<verb>.log`), then, after
+  any file change (install, replace, uninstall, reset, delete; text only),
+  `Note: if PHP-FPM on these servers runs OPcache without timestamp checks
+  (opcache.validate_timestamps=0), reload PHP-FPM to serve the new plugin
+  code.` (apvm never resets OPcache; WP-CLI cannot).
   `--dry-run` ends `Dry run: nothing changed (applying asks: …).`;
   declined: `Aborted. Nothing changed.` (exit 0). **Exit:** 0 every item
   done/no-op/skipped; 1 anything blocked/failed/unknown, a failed site,
@@ -935,7 +943,7 @@ Required for private repos and PR builds. Recommended for public repos
 | `Error: Cache error: cannot list store directory <dir>: …`      | The cache dir exists but can't be read (permissions). apvm refuses rather than mistake it for an empty cache. Fix its permissions. |
 | `✗ ssh_host_key_unknown: the server's host key is not known: …` (`server test`/`site test`/`add`) | ssh does not know the server's host key. Check its fingerprint with the server's administrator, then rerun with `--trust-new-host-key`. A ProxyCommand's own ssh is not reached by that flag. |
 | `✗ ssh_host_key_changed: …` | The server's key differs from the known one (or is revoked): possibly an attack. Once the new key is confirmed, run the printed `ssh-keygen -R '<name>'` and rerun with `--trust-new-host-key`; never remove a revoked key. |
-| `✗ sudo_password_required` / `sudo_not_allowed` / `sudo_requiretty` | The login user cannot run WP-CLI as the site's identity without a password; the message names the sudoers line to add (`deploy ALL=(www-data : www-data) NOPASSWD: ALL`). |
+| `✗ sudo_password_required` / `sudo_not_allowed` / `sudo_requiretty` | The login user cannot run WP-CLI as the site's identity without a password; the message names the fix: the rule to add (`deploy ALL=(www-data : www-data) NOPASSWD: ALL`) or, for requiretty, `Defaults:deploy !requiretty` ([recipes](references/sites.md#sudoers-recipes)). |
 | `Error: <kind> '<id>' was not added: its test failed (<code>)…` | `server add`/`site add` tested the record, the test failed, and it was not saved (answered no, or stdin is not a terminal). Fix the problem, or pass `--no-test`. |
 | `Error: N of M sites failed the test` / `site '<id>' failed its test (<code>)` | `site test` (or `server test`) printed every result; at least one failed. Exit 1. With `--json` the report has `"ok": false`. |
 | `Error: N of M sites could not be listed` / `site '<id>' could not be listed (<code>)` | `apvm wp list` showed every site it could list and a `✗ <site>: <code>: …` line for each one it could not, with its `diagnose:` line (`apvm site test <site>` for SSH, sudo and probe codes, which prints remedies; otherwise the run log). Exit 1. |
@@ -982,11 +990,13 @@ apvm cache verify           # integrity check (exits 1 on issues)
 
 - [references/git-refs.md](references/git-refs.md) — full git reference format
   guide (auto-detection, explicit prefixes, `tag:` / `release:` keyword refs).
-- [references/sites.md](references/sites.md) — the site inventory,
-  `apvm server`, `apvm site` (incl. `unlock`), `apvm group`, `apvm wp
-  list`, `apvm wp status|is-installed|is-active`, `apvm wp
-  install|activate|deactivate|uninstall|reset|delete`, `apvm wp ownership` and
-  `apvm wp run` (flags, rules, output, `--json`, error codes).
+- [references/sites.md](references/sites.md) — setup (requirements,
+  sudoers recipes, the WordPress user, multisite, OPcache), the site
+  inventory, `apvm server`, `apvm site` (incl. `unlock`), `apvm group`,
+  `apvm wp list`, `apvm wp status|is-installed|is-active`, `apvm wp
+  install|activate|deactivate|uninstall|reset|delete`, `apvm wp ownership`
+  and `apvm wp run` (flags, rules, output, `--json`), run logs, every exit
+  and error code.
 - Source of truth: `crates/cli/src/main.rs`, `crates/cli/src/commands/*.rs`,
   and `crates/cli/README.md` in this repo.
 - Always trust `apvm <command> --help` over this file when they disagree —
