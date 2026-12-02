@@ -90,24 +90,123 @@ impl BuildWorkspace {
     /// // Creates: /tmp/backwpup-build-XXXXXX/backwpup/
     /// ```
     pub fn new(namespace: &str, repo_url: &str, github_token: Option<&str>) -> Result<Self> {
-        let prefix = format!("{}-", namespace);
+        // Not through `with_repo_name`'s validation: a URL-derived name has
+        // always been used as is.
+        Self::create(
+            namespace,
+            repo_url,
+            Self::repo_name_from_url(repo_url),
+            github_token,
+        )
+    }
 
+    /// Create a workspace whose clone directory is named `repo_name`
+    /// instead of being derived from `source`'s last path segment.
+    ///
+    /// Local builds clone a developer's directory, whose name may hold
+    /// spaces or shell metacharacters (`my repo;x`) that builders splice
+    /// into shell commands; they pass the registry repository's name
+    /// instead.
+    ///
+    /// # Arguments
+    ///
+    /// * `namespace` - Prefix for the temp directory
+    /// * `source` - What [`clone_repo`](Self::clone_repo) clones (a URL),
+    ///   or the local repository root, for logs
+    /// * `repo_name` - The clone directory's name inside the temp directory
+    /// * `github_token` - Optional token for cloning private repositories
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Build`] when `repo_name` is not a single normal path
+    /// component (empty, `.`, `..`, or containing a separator), so the clone
+    /// always lands directly inside the temp directory; [`Error::Io`] when
+    /// the temp directory cannot be created.
+    pub fn with_repo_name(
+        namespace: &str,
+        source: &str,
+        repo_name: &str,
+        github_token: Option<&str>,
+    ) -> Result<Self> {
+        if !Self::is_single_component(repo_name) {
+            return Err(Error::Build(format!(
+                "invalid clone directory name '{}'",
+                apvm_sites::printable(repo_name)
+            )));
+        }
+        Self::create(namespace, source, repo_name.to_string(), github_token)
+    }
+
+    /// Create the temp directory `{namespace}-XXXXXX` and the workspace
+    /// around it (the shared tail of [`new`](Self::new) and
+    /// [`with_repo_name`](Self::with_repo_name)).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`] when the temp directory cannot be created.
+    fn create(
+        namespace: &str,
+        source: &str,
+        repo_name: String,
+        github_token: Option<&str>,
+    ) -> Result<Self> {
         let temp_dir = Builder::new()
-            .prefix(&prefix)
+            .prefix(&format!("{namespace}-"))
             .tempdir()
-            .map_err(|e: std::io::Error| Error::Io(e))?;
-
-        let repo_name = Self::repo_name_from_url(repo_url);
+            .map_err(Error::Io)?;
 
         tracing::debug!("Created build workspace: {}", temp_dir.path().display());
 
         Ok(Self {
             temp_dir,
-            repo_url: repo_url.to_string(),
+            repo_url: source.to_string(),
             repo_name,
             github_token: github_token.map(String::from),
             repository: OnceCell::new(),
         })
+    }
+
+    /// Whether `name` is exactly one normal path component on this
+    /// platform (no separator, not `.` or `..`, not empty).
+    fn is_single_component(name: &str) -> bool {
+        let mut components = Path::new(name).components();
+        matches!(
+            (components.next(), components.next()),
+            (Some(std::path::Component::Normal(_)), None)
+        ) && !name.contains(['/', '\\'])
+    }
+
+    /// Restrict the temp directory to its owner (`0700` on Unix; a no-op
+    /// elsewhere), so other local users can't read the build tree. Local
+    /// builds call it before cloning, as the tree may hold uncommitted work.
+    ///
+    /// Needed: `tempfile` creates directories with the default mode
+    /// (`0777` minus the umask, e.g. `0755`), not `0700`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`] when the permissions cannot be changed.
+    pub fn restrict_to_owner(&self) -> Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(self.path(), fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(())
+    }
+
+    /// Clone the local repository `source` into this workspace
+    /// ([`LocalRepo::clone_into`](crate::git::LocalRepo::clone_into): no
+    /// hardlinks, no checkout, no token), caching the handle as
+    /// [`clone_repo`](Self::clone_repo) does.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Git`] when the clone fails.
+    pub async fn clone_local(&self, source: &super::LocalRepo) -> Result<&Repository> {
+        self.repository
+            .get_or_try_init(|| async { source.clone_into(&self.repo_path()).await })
+            .await
     }
 
     /// Clone the repository into this workspace.
@@ -769,5 +868,60 @@ mod tests {
         let err = workspace.fetch_pull_request(7).await.unwrap_err();
 
         assert!(err.to_string().contains("before clone_repo()"), "{err}");
+    }
+
+    // `with_repo_name`: cross-platform (Windows CI covers the naming).
+
+    #[test]
+    fn with_repo_name_ignores_a_windows_style_source_path() {
+        let source = r"C:\Users\me\src\my repo;x";
+        let workspace = BuildWorkspace::with_repo_name("t", source, "wp-rocket", None).unwrap();
+
+        assert_eq!(workspace.repo_path(), workspace.path().join("wp-rocket"));
+        assert_eq!(workspace.repo_path().parent(), Some(workspace.path()));
+    }
+
+    #[test]
+    fn with_repo_name_ignores_a_unix_source_with_shell_metacharacters() {
+        let workspace =
+            BuildWorkspace::with_repo_name("t", "/home/me/my repo;x", "imagify-plugin", None)
+                .unwrap();
+
+        assert_eq!(
+            workspace.repo_path(),
+            workspace.path().join("imagify-plugin")
+        );
+    }
+
+    #[test]
+    fn with_repo_name_refuses_names_that_are_not_one_component() {
+        for bad in ["", ".", "..", "a/b", r"a\b", "/abs", r"C:\x"] {
+            let err = BuildWorkspace::with_repo_name("t", "/src", bad, None)
+                .err()
+                .unwrap_or_else(|| panic!("{bad:?} accepted"));
+            assert!(
+                err.to_string().contains("invalid clone directory name"),
+                "{bad:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn new_still_names_the_clone_after_the_url() {
+        let workspace =
+            BuildWorkspace::new("t", "https://github.com/wp-media/wp-rocket.git", None).unwrap();
+        assert_eq!(workspace.repo_path(), workspace.path().join("wp-rocket"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restrict_to_owner_makes_the_temp_dir_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let workspace = BuildWorkspace::with_repo_name("t", "/src", "r", None).unwrap();
+
+        workspace.restrict_to_owner().unwrap();
+
+        let mode = fs::metadata(workspace.path()).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
     }
 }

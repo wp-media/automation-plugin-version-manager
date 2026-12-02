@@ -1066,6 +1066,7 @@ mod tests {
             commit_short: "abc1234".to_string(),
             branch: "develop".to_string(),
             version_override: None,
+            local: None,
         }
     }
 

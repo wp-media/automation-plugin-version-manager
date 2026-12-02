@@ -441,6 +441,22 @@ pub trait Builder: Send + Sync {
         Vec::new()
     }
 
+    /// Repo-relative files whose presence identifies a checkout of this
+    /// project. A local-repository build checks them in its clone (after
+    /// checkout and any uncommitted overlay) and refuses to build when one
+    /// is missing, so another plugin's repository (or a parent repository
+    /// the given directory resolved to) is never built as this project.
+    ///
+    /// # Default
+    ///
+    /// [`version_source_files`](Self::version_source_files) (the main plugin
+    /// file of WP Rocket and Imagify). A builder without version files must
+    /// override it: an empty list fails every local build of the project
+    /// rather than silently skipping the check.
+    fn identity_files(&self) -> Vec<&'static str> {
+        self.version_source_files()
+    }
+
     /// Rewrite the version embedded in the checked-out source to `version`.
     ///
     /// Called after checkout — and only when the caller pinned an explicit
@@ -1571,6 +1587,16 @@ mod tests {
         assert_eq!(BareBuilder.plugin_slug(Some("free")), None);
         assert_eq!(BareBuilder.variant_marker("free"), None);
         assert_eq!(BareBuilder.family_traits(), None);
+    }
+
+    #[test]
+    fn identity_files_default_to_the_version_files_and_are_never_empty_for_registry_builders() {
+        // The default follows `version_source_files`: empty for a builder
+        // without one, which local builds refuse.
+        assert!(BareBuilder.identity_files().is_empty());
+        assert_eq!(WpRocketBuilder.identity_files(), vec!["wp-rocket.php"]);
+        assert_eq!(ImagifyBuilder.identity_files(), vec!["imagify.php"]);
+        assert_eq!(BackWPupBuilder.identity_files(), vec!["backwpup.php"]);
     }
 
     // =========================================================================

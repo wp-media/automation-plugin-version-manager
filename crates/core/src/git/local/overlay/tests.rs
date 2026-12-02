@@ -1404,3 +1404,44 @@ fn parse_hidden_keeps_assume_unchanged_and_skip_worktree_paths() {
     assert_eq!(parse_hidden(b""), Some(Vec::new()));
     assert_eq!(parse_hidden(b"Hm\0"), None);
 }
+
+/// A `core.fsmonitor` hook in the user's config never runs: opening,
+/// resolving and snapshotting all disable it. (The `commit:` lookup's
+/// plumbing never calls the hook, so its line guards nothing by itself;
+/// `commit_lookups_are_built_like_every_source_command` in `resolve.rs`
+/// checks its routing.)
+#[cfg(unix)]
+#[tokio::test]
+async fn the_users_fsmonitor_hook_never_runs() {
+    let src = source();
+    let hooks = TempDir::new().expect("temp dir");
+    let marker = hooks.path().join("ran");
+    let script = hooks.path().join("fsmonitor.sh");
+    let body = format!("#!/bin/sh\ntouch '{}'\n", marker.display());
+    std::fs::write(&script, body).expect("write hook");
+    // Run through `sh` (git runs the hook with a shell): executing a file
+    // just written can fail with ETXTBSY on Linux.
+    let hook = format!("sh '{}'", script.display());
+    git(src.path(), &["config", "core.fsmonitor", &hook], DATE);
+    write(src.path(), "m", b"changed\n");
+    write(src.path(), "new", b"untracked\n");
+
+    let repo = LocalRepo::open(src.path()).await.expect("open");
+    repo.resolve("HEAD").await.expect("resolve");
+    let head = crate::git::testutil::git_stdout(src.path(), &["rev-parse", "HEAD"]);
+    repo.resolve(&format!("commit:{}", &head[..10]))
+        .await
+        .expect("resolve commit:");
+    repo.snapshot().await.expect("snapshot");
+    assert!(!marker.exists(), "the fsmonitor hook ran");
+
+    // The fixture is live: plain git runs the hook.
+    let out = crate::git::command()
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args(["diff-index", "--raw", "HEAD"])
+        .current_dir(src.path())
+        .output()
+        .expect("git");
+    assert!(out.status.success());
+    assert!(marker.exists(), "control: git without the override runs it");
+}
