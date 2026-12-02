@@ -259,10 +259,11 @@ Effort: XS < 1 h · S ≈ half day · M ≈ 1 day · L ≈ 2–3 days. Every pha
 #### P2.7 — Manual acceptance · XS · easy · Depends: P2.5
 - With isolated `HOME`/`APVM_CACHE_DIR`, in a `wp-media/wp-rocket` clone: `apvm build wp-rocket HEAD <tmp> --repo <clone>` on `develop` builds with no prompt; `gh pr checkout 9172` → same command asks (`PullRequestCheckout`), **n** builds nothing, **y** builds `c45bc8f`; edit a file → `--uncommitted` zip contains the edit; `git remote set-url origin https://github.com/jay23606/wp-rocket` → asks (`ForeignOrigin`), then restore it; the clone's `git status` is unchanged by apvm; cache dir has no new builds.
 
-#### P3 — Release 3.4.0 · XS · easy · Depends: P1.6, P2.5–P2.7 (+ site-deployment, released together)
+#### P3 — Release 3.4.0 · XS · easy · Depends: P1.6, P2.5–P2.7 (+ site-deployment, already on `develop` since 2026-12-01; released together)
 - **Goal:** version bump per the established checklist (Cargo.toml, Cargo.lock workspace crates, package.json, package-lock.json root fields, SKILL.md version line; the skill version test enforces it).
-- **Release notes** (hand-written, no co-author) must say: fork / deleted-branch PRs now build (fork PRs ask first; `--trust-fork`, NAPI `approvedForkCommit`/`trustFork`, `ForkNotApproved`); `resolvedRef.gitRef` is `owner:branch` for fork PRs; old mislabeled cache rows (§3); `--repo`/`--uncommitted` and when they ask (§4.1); new public fields on `BuildRequest`/`BuildOutput` (P2.4).
-- **Done:** validation suite + `npm test` green.
+- **Release notes** (hand-written, no co-author) must say: fork / deleted-branch PRs now build (fork PRs ask first; `--trust-fork`, NAPI `approvedForkCommit`/`trustFork`, `ForkNotApproved`); `resolvedRef.gitRef` is `owner:branch` for fork PRs; old mislabeled cache rows (§3); `--repo`/`--uncommitted` and when they ask (§4.1); new public fields on `BuildRequest`/`BuildOutput` (P2.4). They must also cover site-deployment (remote plugin management over SSH: `apvm server`/`site`/`group`/`wp`, napi `SiteInventory` and the site operations); source: [site-deployment.md](site-deployment.md) (TL;DR, §5, §11), the root and crate READMEs, `references/sites.md`.
+- **Release steps:** (1) after both plans are merged and CI on `develop` is green, tag `v3.4.0` (annotated) on `develop`'s CI-made "chore: update NAPI binaries" commit for the bump (`release-cli.yml` header) and push it; (2) let `release-cli.yml` create the release, then verify its assets (5 binaries match `checksums.txt`, a downloaded binary's `--version` prints 3.4.0); (3) replace the auto-generated body: `gh release edit v3.4.0 --notes-file <file>`, human-sounding: short intro, highlights by what users notice, other fixes, a Node/TypeScript section, "worth knowing before you upgrade", compare link `v3.3.0...v3.4.0`. Fact-check every "before/after" claim against the previous tag (`git show v3.3.0:<path>`). No co-author lines in commits or notes.
+- **Done:** validation suite + `npm test` green; release assets verified; notes edited.
 
 ---
 
@@ -284,7 +285,7 @@ Effort: XS < 1 h · S ≈ half day · M ≈ 1 day · L ≈ 2–3 days. Every pha
 | Untrusted code in a `--repo` clone builds without asking | §4.1 check (D10), fail closed on unparseable URLs and git errors. Heuristic, not a boundary: hand-fetched/merged fork code isn't detected — help, skill and README say so. |
 | False prompts on legit clones (alias remotes, renamed repos) | `insteadOf` applied (V17), case-insensitive compare, `.git`/`/` tolerated; `--trust-fork` for scripts; a persisted trust list stays a later option (§7). |
 | Release coupling with site-deployment (both in 3.4.0, D8) | Each phase lands on `develop` independently and keeps it releasable; P3 is the only joint step. |
-| Merge conflicts with `feat/site-deployment`, which already changes `git/repository.rs`, `git/remote.rs`, `build/runner.rs` and adds `git/command.rs` (~210 lines, 2026-11-30) | Before P1.1/P1.3/P2.1, check whether site-deployment has merged to `develop`; if so, build on its `git/command.rs` instead of adding parallel git helpers; if not, merge `develop` into it after each Track A phase touching those files. |
+| Overlap with site-deployment, merged into `develop` at `9640d19` (2026-12-01): it changed `git/repository.rs`, `git/remote.rs`, `build/runner.rs` and added `git/command.rs` | Branch from current `develop` and build on its `git/command.rs` instead of adding parallel git helpers. |
 
 ## 7. Out of scope / later
 
