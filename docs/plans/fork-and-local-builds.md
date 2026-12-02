@@ -127,7 +127,7 @@ BuildOutput { local: Some(LocalOrigin { repo_dir, uncommitted }), … }   (no ca
 | bare `X` | tag `refs/tags/X` → `Tag`; else `refs/heads/X` → `Branch`; else `X^{commit}` (covers `HEAD`, `HEAD~2`, `origin/x`, SHAs) → `Commit(full)` |
 | `pr:`, `release:`, tag/release keywords, empty, leading `-`, contains NUL | error with hint: "`--repo` builds a local ref; for a PR use `pr:N` without `--repo` (forks work), or `gh pr checkout N` then `--repo`" |
 
-All lookups: `git rev-parse --verify --quiet <fully-qualified-ref>^{commit}`.
+Lookups (read-only, `GIT_OPTIONAL_LOCKS=0`; `GIT_NO_LAZY_FETCH=1` except in `expand_commit`, which reads local objects only): `branch:`/`tag:` check the exact ref with `git show-ref --verify --quiet refs/<ns>/X` first (`rev-parse` alone DWIMs: a branch named `refs/tags/X` would answer `tag:X`), then peel with `git rev-parse --verify --quiet --end-of-options <ref>^{commit}`; `commit:` (7–64 hex) is object-only (`expand_commit`: `rev-parse --disambiguate` + `cat-file -t`); a bare full 40/64-hex SHA is the object (skips tag/branch). Bare names: tag > branch > commit (remote: commit > tag > branch for hex).
 
 **Uncommitted overlay** (`Overlay`):
 - `patch` = `git diff-index -p --binary --full-index --no-ext-diff --no-textconv --no-color --no-renames --no-relative --src-prefix=a/ --dst-prefix=b/ HEAD -- [:(exclude,literal)<submodule>…]`, env `GIT_DIFF_OPTS` and `GIT_{LITERAL,GLOB,NOGLOB,ICASE}_PATHSPECS` removed, `GIT_NO_LAZY_FETCH=1`, streamed to a private temp file (0700 dir, 0600 file on Unix; plumbing: no index refresh; staged + unstaged, incl. deletes, mode changes, binaries). Stat-only changes give no entry. A first `diff-index --raw -z` pass (no content read): changed submodules (mode `160000`) are excluded with a `Warning`; an uncommitted symlink (new mode `120000`, staged or not) that doesn't resolve physically (`canonicalize`, every link followed: lexical checks miss `d -> .` + `x -> d/../secret`) to an existing path inside the root and outside `.git` **refuses the snapshot** (`Error::LocalRepo`: commit, remove or replace it); in-repo links are applied. The written patch is scanned back: `modified` = its distinct paths, and a symlink it creates that the raw pass didn't check (made in between) refuses the snapshot. Applied with `git apply --whitespace=nowarn` in the clone; failure → error (no partial build).
@@ -171,14 +171,16 @@ Effort: XS < 1 h · S ≈ half day · M ≈ 1 day · L ≈ 2–3 days. Every pha
 
 ### Track A — fork / deleted-branch PRs
 
-#### P1.1 — Fetch a PR head ref · S · easy · Depends: — · Parallel: P2.1–P2.3
+#### P1.1 — Fetch a PR head ref · S · easy · Depends: — · Parallel: P2.1–P2.3 · ✅
+- **Result:** `Repository::fetch_pull_head` + `pull_head_ref`, `BuildWorkspace::fetch_pull_request`; token redacted from all token-path errors. (The `with_token_remote` URL swap this phase added was later replaced: see §6 "Token leak".)
 - **Goal:** `Repository::fetch_pull_head(&self, number: u64, token: Option<&str>) -> Result<()>` fetching `+refs/pull/<N>/head:refs/apvm/pull/<N>`; `BuildWorkspace::fetch_pull_request(n)` passes the workspace token (HTTPS only, same rule as `fetch`).
-- **How:** generalize the existing token swap in `fetch_with_token` into a private helper `with_token_remote(token, || git fetch origin <refspec>)` so the URL is **always** restored (also on error) and stderr is **always** redacted (`replace(token, "[REDACTED]")`, as `clone_with_token` does; `fetch_with_token` doesn't today — fix it through the helper). Do not duplicate the swap.
+- **How (as built, superseded):** one token-swap helper with restore-on-error and redacted stderr. Now the token goes through the git command's environment only (`git::auth`; §6 "Token leak").
 - **Edge cases:** PR number `0` → error; missing ref → `Error::Git("PR #N head not found on origin")`; token never appears in errors/logs (existing tests cover `fetch_with_token`; add the same for the new path).
 - **Tests (`git/testutil.rs` + `repository.rs`):** bare `file://` remote with `git update-ref refs/pull/7/head <sha>` of a commit on no branch; fetch succeeds and `refs/apvm/pull/7` = sha; origin has a branch named `pull` → still succeeds (regression for the namespace choice); missing PR → error; re-fetch after the ref moved updates it (`+`); token path tested with the hermetic `insteadOf` pattern already used in `repository.rs` tests (a `file://` remote never takes the token path): token absent from error text and from the remote URL afterwards.
 - **Done:** tests green; no behavior change elsewhere.
 
-#### P1.2 — PR model: fork awareness · S · easy · Depends: — · Parallel: P1.1
+#### P1.2 — PR model: fork awareness · S · easy · Depends: — · Parallel: P1.1 · ✅
+- **Result:** `PullRequest` fork fields + pure `cross_repository` (fails closed), `ResolvedRef.fork`/`ForkInfo`, `Reference: PR #N (fork: owner:branch)`; until P1.6 fork PRs are refused (`refuse_fork_pull_request`, top of `run_clone_build` before cloning + in `checkout_resolved`: "…comes from a fork…; not supported yet"; skill/READMEs say so); a cache hit (exact commit, no code run) is still served.
 - **Goal:** `PullRequest { head_label, head_repo_full_name, is_cross_repository }` (V5) filled in `GitHubClient::get_pull_request`; `ResolvedRef` gains `fork: Option<ForkInfo { head_repo: Option<String>, head_label: Option<String> }>` (set by `from_pull_request` for cross-repo PRs; the trust gate in P1.3 reads it); `detailed_description` per §3. `ResolvedRef` has ~41 struct literals (mostly tests): add `fork: None` mechanically (no assertion changes).
 - **Edge cases:** deleted fork (`head.repo == None`) → cross-repo, label may still be present; missing label → fall back to `head_branch`.
 - **Tests:** pure unit tests on a `cross_repository(head_repo_id: Option<u64>, base_repo_id: Option<u64>) -> bool` helper (extract it so it's testable without octocrab structs); `from_pull_request` for same-repo/fork/deleted-fork; description strings. Update existing `from_pull_request_*` tests' fixture builder for the new fields (fixture change only, not assertions).
@@ -205,7 +207,7 @@ Effort: XS < 1 h · S ≈ half day · M ≈ 1 day · L ≈ 2–3 days. Every pha
 - **Tests:** Rust option-mapping tests; Node: both options set → `InvalidArg`; error shape documented in `crates/napi/README.md` with a retry example (a real fork build isn't run in the Node suite).
 
 #### P1.6 — Check out PRs from `refs/pull` · M · medium · Depends: P1.1–P1.5
-- **Goal:** `checkout_resolved` for `RefSource::PullRequest(n)`: `fetch_pull_request(n)` → pick target (`head_sha` if `git cat-file -e <sha>^{commit}` succeeds, else the fetched ref + `Warning`) → `checkout_detached(target)` → `verify_head(expected)`.
+- **Goal:** replace P1.2's interim `refuse_fork_pull_request` guard; `checkout_resolved` for `RefSource::PullRequest(n)`: `fetch_pull_request(n)` → pick target (`head_sha` if `git cat-file -e <sha>^{commit}` succeeds, else the fetched ref + `Warning`) → `checkout_detached(target)` → `verify_head(expected)`.
 - **How:** `checkout_resolved` needs the workspace (for the token) — pass `&BuildWorkspace` instead of `&Repository`, or add a `pr_fetcher` argument; keep the function small by extracting `checkout_pull_request(workspace, n, head_sha, reporter)`. Add `Repository::has_commit(sha)` and `Repository::verify_head(expected_sha)` (returns `Error::Git("checked out <a> but expected <b>")`).
 - **Fixtures:** the two existing tests calling `checkout_resolved(&repo, …)` (`commands/build.rs`, `unverified_commit` cases) are updated for the new signature (argument change only, assertions untouched).
 - **Also:** apply `verify_head` to `Commit` checkouts (cheap, same guarantee). Branch/tag checkouts are not pinned (their SHA can legitimately move between resolve and fetch) — leave them.
@@ -224,7 +226,8 @@ Effort: XS < 1 h · S ≈ half day · M ≈ 1 day · L ≈ 2–3 days. Every pha
 - **Also:** add `Error::LocalRepo` here, plus its `Status::InvalidArg` arm in `crates/napi/src/error.rs` `core_error_status` and a test there (the match is exhaustive: without it the workspace doesn't compile).
 - **Done:** module compiled, `pub use` from `git/mod.rs`.
 
-#### P2.2 — `LocalRepo::resolve` · S · easy · Depends: P2.1 (same file; can be developed in parallel against a stub) · Parallel: P2.3
+#### P2.2 — `LocalRepo::resolve` · S · easy · Depends: P2.1 (same file; can be developed in parallel against a stub) · Parallel: P2.3 · ✅
+- **Result:** `git/local/resolve.rs`: `LocalRepo::resolve` → `LocalRef` (pure `classify_local_input` + `lookup`: exact-ref `show-ref` gate, then `rev-parse --verify --quiet --end-of-options` peel; `commit:` via object-only `expand_commit`); refused input → `Error::Git` with the hint, missing ref → `Error::RefNotFound` naming the repo; user input escaped in messages.
 - **Goal:** the table in §4 → `LocalRef { source: RefSource, sha: String }`.
 - **How:** reuse the prefix parsing ideas from `RefResolver` but not its code paths (they hit GitHub). Keep a pure `classify_local_input(input) -> Result<LocalInput>` (prefix/keyword/validation, unit-testable without git) + an async `lookup(LocalInput)`.
 - **Tests:** each table row; ambiguous name that is both tag and branch → `Tag` (documented); `HEAD` on detached HEAD; `origin/x`; short SHA expands; unknown ref → error naming the repo; `pr:1`, `release:x`, `tag:latest-stable`, `-x`, `""` → errors with the hint.
@@ -261,10 +264,11 @@ Effort: XS < 1 h · S ≈ half day · M ≈ 1 day · L ≈ 2–3 days. Every pha
 #### P2.7 — Manual acceptance · XS · easy · Depends: P2.5
 - With isolated `HOME`/`APVM_CACHE_DIR`, in a `wp-media/wp-rocket` clone: `apvm build wp-rocket HEAD <tmp> --repo <clone>` on `develop` builds with no prompt; `gh pr checkout 9172` → same command asks (`PullRequestCheckout`), **n** builds nothing, **y** builds `c45bc8f`; edit a file → `--uncommitted` zip contains the edit; `git remote set-url origin https://github.com/jay23606/wp-rocket` → asks (`ForeignOrigin`), then restore it; the clone's `git status` is unchanged by apvm; cache dir has no new builds.
 
-#### P3 — Release 3.4.0 · XS · easy · Depends: P1.6, P2.5–P2.7 (+ site-deployment, released together)
+#### P3 — Release 3.4.0 · XS · easy · Depends: P1.6, P2.5–P2.7 (+ site-deployment, already on `develop` since 2026-12-01; released together)
 - **Goal:** version bump per the established checklist (Cargo.toml, Cargo.lock workspace crates, package.json, package-lock.json root fields, SKILL.md version line; the skill version test enforces it).
-- **Release notes** (hand-written, no co-author) must say: fork / deleted-branch PRs now build (fork PRs ask first; `--trust-fork`, NAPI `approvedForkCommit`/`trustFork`, `ForkNotApproved`); `resolvedRef.gitRef` is `owner:branch` for fork PRs; old mislabeled cache rows (§3); `--repo`/`--uncommitted` and when they ask (§4.1); new public fields on `BuildRequest`/`BuildOutput` (P2.4).
-- **Done:** validation suite + `npm test` green.
+- **Release notes** (hand-written, no co-author) must say: fork / deleted-branch PRs now build (fork PRs ask first; `--trust-fork`, NAPI `approvedForkCommit`/`trustFork`, `ForkNotApproved`); `resolvedRef.gitRef` is `owner:branch` for fork PRs; old mislabeled cache rows (§3); `--repo`/`--uncommitted` and when they ask (§4.1); new public fields on `BuildRequest`/`BuildOutput` (P2.4). They must also cover site-deployment (remote plugin management over SSH: `apvm server`/`site`/`group`/`wp`, napi `SiteInventory` and the site operations); source: [site-deployment.md](site-deployment.md) (TL;DR, §5, §11), the root and crate READMEs, `references/sites.md`.
+- **Release steps:** (1) after both plans are merged and CI on `develop` is green, tag `v3.4.0` (annotated) on `develop`'s CI-made "chore: update NAPI binaries" commit for the bump (`release-cli.yml` header) and push it; (2) let `release-cli.yml` create the release, then verify its assets (5 binaries match `checksums.txt`, a downloaded binary's `--version` prints 3.4.0); (3) replace the auto-generated body: `gh release edit v3.4.0 --notes-file <file>`, human-sounding: short intro, highlights by what users notice, other fixes, a Node/TypeScript section, "worth knowing before you upgrade", compare link `v3.3.0...v3.4.0`. Fact-check every "before/after" claim against the previous tag (`git show v3.3.0:<path>`). No co-author lines in commits or notes.
+- **Done:** validation suite + `npm test` green; release assets verified; notes edited.
 
 ---
 
@@ -275,7 +279,7 @@ Effort: XS < 1 h · S ≈ half day · M ≈ 1 day · L ≈ 2–3 days. Every pha
 | Fork PR runs untrusted npm/composer scripts as the user (files, SSH keys, tokens) | Trust gate (P1.3–P1.5): y/N per commit, fail closed when unsure (unknown repo, non-TTY, stale approval); tokens stripped from the build env. Not a sandbox: an approved fork can still read your files — the prompt says so. |
 | P1.6 changes how **every** PR is checked out | Pinned SHA + `verify_head`; hermetic regression tests (incl. V3); manual builds of a fork PR, a deleted-branch PR and a normal PR before release. |
 | `refs/pull/N/head` not served (non-GitHub remote, mirrors) | All registry repos are GitHub; missing ref → explicit error naming the ref. |
-| Token leak in the new fetch | One shared token-swap helper with restore-on-error; tests assert the token is absent from errors and the remote URL afterwards. |
+| Token leak in the new fetch | One shared token-swap helper with restore-on-error; tests assert the token is absent from errors and the remote URL afterwards. **Superseded** (fix/git-token-header): the swap could leave the token in `.git/config` (cancel/kill), exposed it in argv and handed it to credential helpers; the token now goes only in each git command's environment as an `extraheader` scoped to the configured host, with `followRedirects=false`, for private projects only, and git ≥ 2.31 checked (`git::auth`); no URL swap. |
 | apvm modifies the user's repo | Plumbing only (`diff-index`, not `diff`: V7), `GIT_OPTIONAL_LOCKS=0`, build in a temp clone; tests assert index bytes/mtime and status unchanged, incl. after `touch`. |
 | Shell injection / broken builds via the user's dir name | Clone dir named after the registry repo (`with_repo_name`, V11); test with `my repo;x`. |
 | Untracked secrets (`.env`, `auth.json` not in `.gitignore`) packaged into the zip with `--uncommitted` | Opt-in flag; warning lists counts; docs state that untracked, non-ignored files are included; untracked symlinks skipped (V12). Builders' zip exclusion lists still apply. |
@@ -286,7 +290,7 @@ Effort: XS < 1 h · S ≈ half day · M ≈ 1 day · L ≈ 2–3 days. Every pha
 | Untrusted code in a `--repo` clone builds without asking | §4.1 check (D10), fail closed on unparseable URLs and git errors. Heuristic, not a boundary: hand-fetched/merged fork code isn't detected — help, skill and README say so. |
 | False prompts on legit clones (alias remotes, renamed repos) | `insteadOf` applied (V17), case-insensitive compare, `.git`/`/` tolerated; `--trust-fork` for scripts; a persisted trust list stays a later option (§7). |
 | Release coupling with site-deployment (both in 3.4.0, D8) | Each phase lands on `develop` independently and keeps it releasable; P3 is the only joint step. |
-| Merge conflicts with `feat/site-deployment`, which already changes `git/repository.rs`, `git/remote.rs`, `build/runner.rs` and adds `git/command.rs` (~210 lines, 2026-11-30) | Before P1.1/P1.3/P2.1, check whether site-deployment has merged to `develop`; if so, build on its `git/command.rs` instead of adding parallel git helpers; if not, merge `develop` into it after each Track A phase touching those files. |
+| Overlap with site-deployment, merged into `develop` at `9640d19` (2026-12-01): it changed `git/repository.rs`, `git/remote.rs`, `build/runner.rs` and added `git/command.rs` | Branch from current `develop` and build on its `git/command.rs` instead of adding parallel git helpers. |
 
 ## 7. Out of scope / later
 

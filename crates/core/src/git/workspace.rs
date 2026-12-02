@@ -207,6 +207,21 @@ impl BuildWorkspace {
         }
     }
 
+    /// Fetch PR `number`'s head into `refs/apvm/pull/<N>`
+    /// ([`Repository::fetch_pull_head`]). The workspace's token is used only
+    /// for an `https://` repository URL, exactly as in [`fetch`](Self::fetch).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Git`] when [`clone_repo`](Self::clone_repo) has not run yet,
+    /// or as [`Repository::fetch_pull_head`].
+    pub async fn fetch_pull_request(&self, number: u64) -> Result<()> {
+        let repo = self.repository.get().ok_or_else(|| {
+            Error::Git("fetch_pull_request() called before clone_repo()".to_string())
+        })?;
+        repo.fetch_pull_head(number, self.https_token()).await
+    }
+
     /// Get the GitHub token if available.
     pub fn github_token(&self) -> Option<&str> {
         self.github_token.as_deref()
@@ -537,7 +552,9 @@ mod tests {
     // =========================================================================
 
     #[cfg(unix)]
-    use crate::git::testutil::{commit_change, file_url, git_stdout, make_remote_repo};
+    use crate::git::testutil::{
+        commit_change, file_url, git_stdout, make_bare_remote_repo, make_remote_repo, set_pull_head,
+    };
 
     #[cfg(unix)]
     #[tokio::test]
@@ -649,5 +666,31 @@ mod tests {
 
         let err = workspace.clone_repo().await.err().expect("must fail");
         assert!(err.to_string().contains("git clone failed"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fetch_pull_request_fetches_the_pr_head() {
+        // With a token on a non-HTTPS URL: the plain path, as for `fetch`.
+        let origin = make_bare_remote_repo();
+        let head = set_pull_head(origin.path(), 7, "fork work");
+        let workspace = BuildWorkspace::new("test", &file_url(&origin), Some("ghp_x")).unwrap();
+        workspace.clone_repo().await.unwrap();
+
+        workspace.fetch_pull_request(7).await.unwrap();
+
+        assert_eq!(
+            git_stdout(&workspace.repo_path(), &["rev-parse", "refs/apvm/pull/7"]),
+            head
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_pull_request_before_clone_is_an_error_not_a_panic() {
+        let workspace = BuildWorkspace::new("test", "https://github.com/o/r.git", None).unwrap();
+
+        let err = workspace.fetch_pull_request(7).await.unwrap_err();
+
+        assert!(err.to_string().contains("before clone_repo()"), "{err}");
     }
 }

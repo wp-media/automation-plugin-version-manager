@@ -134,6 +134,7 @@ fn output_with(artifacts: Vec<ProducedArtifact>) -> BuildOutput {
             source: RefSource::Branch("develop".into()),
             git_ref: "develop".into(),
             commit_sha: None,
+            fork: None,
         },
         commit: "0123456789abcdef".into(),
         commit_short: "0123456".into(),

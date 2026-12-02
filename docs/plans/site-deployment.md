@@ -1,8 +1,6 @@
 # Site deployment — manage WordPress plugins on remote sites
 
-Status: **in progress** (2026-12-01): 50 of 52 phases merged into `feat/site-deployment` (all but P11 and P12); P11's docs are done (version bump and tag left). Rewritten 2026-10-09; revisions 2 and 3 (review feedback), 4 (P0 results), 5 (adversarial audit, 2026-10-11), 6 (CI on the branch), 7 (P1.1), 8 (P1.1 audit), 9 (P1.2–P1.5), 10 (P1.2–P1.5 audit), 11 (decisions after P1), 12 (no lost edits from Node) and 13 (P1.6 and its audit), 14 (P2.1, P2.4, P3.1), 15 (P2.2, P3.2, P4.1, and the shared `apvm-process` crate), 16 (P2.3, P3.3 and their audits), 17 (P3.4 and its audits; P4.2 is recorded in its phase) 18 (P4.3), 19 (WordPress user, OPcache note; 2026-11-23) and 20 (P13: QA-site mirror; 2026-11-30). · Target version: **3.4.0** (from 3.3.0) · Author: Sandy Figueroa
-
-**Current state / how to continue: see [site-deployment-handoff.md](site-deployment-handoff.md).**
+Status: **implemented** (2026-12-01): 52 of 52 phases merged into `develop` (`feat/site-deployment` merged at `9640d19`, then P12, pending the first `develop` CI run). Only P11's release part is left (version bump, release notes, `v3.4.0` tag): it ships with fork-and-local-builds' P3 ([fork-and-local-builds.md](fork-and-local-builds.md) §5). Rewritten 2026-10-09; revisions 2 and 3 (review feedback), 4 (P0 results), 5 (adversarial audit, 2026-10-11), 6 (CI on the branch), 7 (P1.1), 8 (P1.1 audit), 9 (P1.2–P1.5), 10 (P1.2–P1.5 audit), 11 (decisions after P1), 12 (no lost edits from Node) and 13 (P1.6 and its audit), 14 (P2.1, P2.4, P3.1), 15 (P2.2, P3.2, P4.1, and the shared `apvm-process` crate), 16 (P2.3, P3.3 and their audits), 17 (P3.4 and its audits; P4.2 is recorded in its phase) 18 (P4.3), 19 (WordPress user, OPcache note; 2026-11-23), 20 (P13: QA-site mirror; 2026-11-30) and 21 (merged into `develop`, P12; 2026-12-01). · Target version: **3.4.0** (from 3.3.0) · Author: Sandy Figueroa
 
 ---
 
@@ -27,6 +25,14 @@ Status: **in progress** (2026-12-01): 50 of 52 phases merged into `feat/site-dep
 ---
 
 ## 0. Change log
+
+### Revision 21 (merged into `develop`, P12, 2026-12-01)
+
+| Topic | Change |
+|---|---|
+| Merge | `feat/site-deployment` merged into `develop` (`9640d19`); P12 removed the temporary CI trigger and the handoff file (state notes for the manager agent during the build). |
+| Release | P11's left part (3.4.0 bump, release notes, `v3.4.0` tag on `develop`) moved to fork-and-local-builds' P3, the combined release; its notes must also cover this plan's features (TL;DR, §5, the READMEs, `references/sites.md`). |
+| Open follow-up | Only if it reappears on Linux or CI: a `cli_remote` test once exceeded the 10 s `ssh -G` config-read bound (`CONFIG_READ_TIMEOUT`, `remote/ssh/command.rs`) under heavy load on an overloaded Mac (test name not recorded). Fix by design (markers), not by load runs. |
 
 ### Revision 20 follow-up (P6.3 audit: no root `chown`, 2026-11-30)
 
@@ -1986,16 +1992,17 @@ Tracks: **lib** = `apvm-sites`/core, **cli**, **napi**.
 - **Goal:** ship.
 - **Docs ✅ (2026-12-01):** root `README.md` (site deployment overview, quick start, commands, CI jobs); `crates/{sites,cli,core,napi}/README.md`; `SKILL.md` + `references/sites.md`, whose new "Setup" chapter holds the requirements, sudoers recipes (FTP-owned sites included), the WordPress user, multisite and the OPcache note (D24), plus "Run logs", "All exit codes" and "All error codes". Also `apvm wp`'s stale `--help` summary.
 - **Left:**
-  - version 3.4.0 in `Cargo.toml`/`Cargo.lock`/`package.json`/`package-lock.json`/`SKILL.md`, combined with fork-and-local-builds (handoff §2c);
-  - tag `v3.4.0` after CI is green.
+  - version 3.4.0 in `Cargo.toml`/`Cargo.lock`/`package.json`/`package-lock.json`/`SKILL.md`, combined with fork-and-local-builds;
+  - release notes and the tag `v3.4.0` on `develop` after CI is green.
+
+  Both moved to [fork-and-local-builds.md](fork-and-local-builds.md) §5 P3 (revision 21).
 - **Depends:** P0–P10 · **Parallel:** —
 
-### P12 — Remove the temporary CI trigger
+### P12 — Remove the temporary CI trigger ✅ (2026-12-01; pending the first `develop` CI run)
 - **Goal:** CI triggers go back to `develop` pushes and PRs to `develop` only.
-- **When:** right after `feat/site-deployment` is merged into `develop`, as a one-file PR to `develop`. Until then, once a PR to `develop` is open, every push runs CI twice (`push` + `pull_request`); that is expected.
-- **Changes:** `.github/workflows/ci.yml`: drop the `feat/site-deployment` entry and its comment from `on.push.branches` (back to `branches: [develop]`); delete `site-deployment-handoff.md` and this plan's link to it; mark P12 done here.
-- **Tests:** none (workflow config only).
-- **Done when:** `grep -n 'feat/site-deployment' .github/workflows/ci.yml` finds nothing, the next CI run on `develop` passes, `test ! -e docs/plans/site-deployment-handoff.md`, and `grep -c site-deployment-handoff docs/plans/site-deployment.md` prints 0.
+- **Result:** `.github/workflows/ci.yml`: `on.push.branches` is `[develop]` again (the `feat/site-deployment` entry and its comment dropped; `pull_request` already `[develop]`). The handoff file and every link to it are gone: its release steps moved to fork-and-local-builds §5 P3, its open follow-up to revision 21.
+- **Tests:** none (workflow config only; YAML parsed).
+- **Done when:** `grep -n 'feat/site-deployment' .github/workflows/ci.yml` finds nothing, `test ! -e docs/plans/site-deployment-hand''off.md && ! grep -rq 'site-deployment-hand''off' docs/plans` succeeds (the `''` keeps this line from matching itself), and the next CI run on `develop` passes.
 - **Depends:** P11 (branch merged) · **Parallel:** —
 
 ### P13 — QA mirror: a Docker copy of the shared QA site
