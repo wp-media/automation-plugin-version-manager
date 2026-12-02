@@ -107,7 +107,10 @@ impl Repository {
             .map_err(|e| auth.redact_error(e))
     }
 
-    /// Run `git clone <url> <path>`, authenticated by `auth` when given.
+    /// Run `git clone --origin origin <url> <path>`, authenticated by `auth`
+    /// when given. The remote is named explicitly: a user's global
+    /// `clone.defaultRemoteName` would otherwise rename it, and every later
+    /// step (fetch, pull, token lookup, `refs/remotes/origin/…`) uses `origin`.
     ///
     /// # Errors
     ///
@@ -115,9 +118,10 @@ impl Repository {
     /// stderr is included, unredacted).
     async fn run_clone(url: &str, path: &Path, auth: Option<&TokenAuth>) -> Result<Self> {
         let mut cmd = authenticated(super::tokio_command(), auth);
-        let output = crate::process::output(cmd.args(["clone", url]).arg(path))
-            .await
-            .map_err(|e| Error::Git(format!("Failed to execute git: {e}")))?;
+        let output =
+            crate::process::output(cmd.args(["clone", "--origin", "origin", url]).arg(path))
+                .await
+                .map_err(|e| Error::Git(format!("Failed to execute git: {e}")))?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -903,6 +907,68 @@ mod tests {
         repo.checkout_tag("v1.0.0").await.unwrap();
         assert_eq!(repo.get_head_commit().await.unwrap(), tag_commit);
         assert_eq!(repo.current_branch().await.unwrap(), "HEAD", "detached");
+    }
+
+    /// Set in the child run of
+    /// [`clone_names_its_remote_origin_whatever_the_global_default`].
+    const REMOTE_NAME_CHILD_ENV: &str = "APVM_TEST_CLONE_REMOTE_NAME_CHILD";
+
+    /// A global `clone.defaultRemoteName` must not rename the clone's remote:
+    /// fetch, pull and origin-branch checkout all rely on `origin`. Setting
+    /// `GIT_CONFIG_GLOBAL` in this multi-threaded test process would leak into
+    /// other tests (and is `unsafe`), so the test re-runs itself as a child of
+    /// the test binary with it set, and the child does the checks.
+    #[tokio::test]
+    async fn clone_names_its_remote_origin_whatever_the_global_default() {
+        if std::env::var_os(REMOTE_NAME_CHILD_ENV).is_some() {
+            check_clone_remote_is_origin().await;
+            return;
+        }
+        let config_dir = TempDir::new().unwrap();
+        let config = config_dir.path().join("gitconfig");
+        std::fs::write(&config, "[clone]\n\tdefaultRemoteName = upstream\n").unwrap();
+        let module = module_path!();
+        let module = module.split_once("::").map_or(module, |(_, rest)| rest);
+        let name = format!("{module}::clone_names_its_remote_origin_whatever_the_global_default");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+            .env(REMOTE_NAME_CHILD_ENV, "1")
+            .env("GIT_CONFIG_GLOBAL", &config)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}\n{stderr}");
+        // Guards against a filter that matched nothing (0 tests also passes).
+        assert!(stdout.contains("1 passed"), "{stdout}\n{stderr}");
+    }
+
+    /// The child side of
+    /// [`clone_names_its_remote_origin_whatever_the_global_default`]: runs
+    /// with a global config renaming the default remote to `upstream`.
+    async fn check_clone_remote_is_origin() {
+        let origin = make_remote_repo();
+        let probe = TempDir::new().unwrap();
+        git(
+            probe.path(),
+            &["clone", "--quiet", &file_url(&origin), "."],
+            "2025-01-01T10:00:00",
+        );
+        assert_eq!(
+            git_stdout(probe.path(), &["remote"]),
+            "upstream",
+            "fixture: the global config must rename a plain clone's remote"
+        );
+
+        let (_holder, repo) = clone_of(&origin).await;
+        assert_eq!(git_stdout(repo.path(), &["remote"]), "origin");
+        repo.fetch().await.unwrap();
+        repo.pull().await.unwrap();
+        repo.checkout_origin_branch("feature/x").await.unwrap();
+        assert_eq!(
+            repo.get_head_commit().await.unwrap(),
+            git_stdout(origin.path(), &["rev-parse", "feature/x"])
+        );
     }
 
     #[tokio::test]
