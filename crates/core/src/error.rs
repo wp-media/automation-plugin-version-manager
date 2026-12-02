@@ -327,7 +327,7 @@ const MAX_ECHOED_CHARS: usize = 64;
 /// * `commit` - The commit as given
 fn short_commit(commit: &str) -> String {
     if let Some(prefix) = commit.get(..7)
-        && crate::commands::trust::is_full_sha(commit)
+        && crate::git::is_full_sha(commit)
     {
         return prefix.to_string();
     }

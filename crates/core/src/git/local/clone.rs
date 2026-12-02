@@ -24,8 +24,8 @@
 use std::path::Path;
 
 use super::{LocalRepo, git_at, git_in, local_error, source_git};
-use crate::commands::trust::is_full_sha;
 use crate::git::Repository;
+use crate::git::is_full_sha;
 use crate::{Error, Result};
 use apvm_sites::printable;
 
