@@ -51,13 +51,24 @@ impl std::fmt::Display for TokenSource {
     }
 }
 
-/// A resolved GitHub token with its source.
-#[derive(Debug, Clone)]
+/// A resolved GitHub token with its source. Its `Debug` output masks the
+/// token.
+#[derive(Clone)]
 pub struct ResolvedToken {
     /// The actual token value.
     pub token: String,
     /// Where the token was found.
     pub source: TokenSource,
+}
+
+impl std::fmt::Debug for ResolvedToken {
+    /// Like a derived `Debug`, with `token` masked.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedToken")
+            .field("token", &"[REDACTED]")
+            .field("source", &self.source)
+            .finish()
+    }
 }
 
 impl ResolvedToken {
@@ -208,10 +219,12 @@ fn parse_gh_auth_token_stdout(stdout: &[u8]) -> Option<String> {
 /// (`[A-Za-z0-9_]`), for tokens apvm discovers on its own (`gh auth token`,
 /// `hosts.yml`).
 ///
-/// Such a token is embedded in `https://x-access-token:<token>@…` URLs, so
-/// characters like `@`, `/`, `:` or `#` could redirect the credential to
-/// another host or path; whitespace, control or escape characters only mean
-/// the value is not a bare token.
+/// A bare token never holds anything else: characters like `@`, `/`, `:` or
+/// `#`, whitespace, control or escape characters mean the value is not a
+/// token (e.g. a wrapped `gh` printing extra text), and sending it would only
+/// cause confusing authentication failures. (Git receives the token base64
+/// encoded in a header, see `git::auth`, so no character can change where it
+/// goes.)
 fn has_token_alphabet(token: &str) -> bool {
     !token.is_empty() && token.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
@@ -443,6 +456,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn resolved_token_debug_masks_the_token() {
+        let resolved = ResolvedToken::new("ghp_SECRET_debug".to_string(), TokenSource::Config);
+        let shown = format!("{resolved:?}");
+        assert!(!shown.contains("ghp_SECRET_debug"), "{shown}");
+        assert!(shown.contains("Config"), "{shown}");
+    }
+
+    #[test]
     fn test_parse_gh_hosts_yaml_simple() {
         let yaml = r#"
 github.com:
@@ -653,9 +674,8 @@ enterprise.example.com:
 
     #[test]
     fn discovered_tokens_must_use_the_github_token_alphabet() {
-        // Auto-discovered tokens are embedded in `https://x-access-token:<t>@`
-        // URLs: `@`, `/`, `:` or `#` would move the credential to another
-        // host or path, and escape codes from a wrapped `gh` only cause
+        // A value with `@`, `/`, `:`, `#`, escape codes from a wrapped `gh`
+        // or other non-token characters is not a token and would only cause
         // confusing 401s. GitHub tokens use `[A-Za-z0-9_]` only.
         for stdout in [
             "gho_x@evil.example/",
