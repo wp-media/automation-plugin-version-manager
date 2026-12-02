@@ -167,8 +167,9 @@ impl Sandbox {
     ///
     /// The child may exit without reading `stdin` (see [`write_input`]);
     /// judge that from its output. `stdin` is written before the output is
-    /// read, so keep it under the pipe buffer (64 KiB on Linux) whenever the
-    /// child reads it and also writes a lot, or both sides block.
+    /// read, so keep it under the pipe buffer (64 KiB on Linux, as little as
+    /// 16 KiB on macOS) whenever the child reads it and also writes a lot, or
+    /// both sides block.
     pub fn run_binary(&self, binary: &Path, args: &[&str], stdin: &str) -> Output {
         let mut child = spawn_retrying_busy(|| {
             self.command_for(binary)

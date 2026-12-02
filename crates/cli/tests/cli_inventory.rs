@@ -576,8 +576,9 @@ fn remove_without_a_terminal_needs_yes_even_with_a_piped_answer() {
     );
 }
 
-/// The harness itself: a child that exits without reading its piped input
-/// (as `remove` does without a terminal) must not fail the write. 1 MiB
+/// Guards `common::write_input` (via `run_binary`): a child that exits
+/// without reading its piped input (as `remove` does without a terminal)
+/// must not fail the write. 1 MiB
 /// overflows the pipe buffer, so the write always meets the closed pipe
 /// whether `sh` exits before or during it: deterministic, no timing.
 #[test]
