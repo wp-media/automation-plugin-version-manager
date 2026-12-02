@@ -28,7 +28,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 use super::{LocalRepo, git_in};
-use crate::commands::trust::is_full_sha;
+use crate::git::is_full_sha;
 use crate::projects::Project;
 use crate::{Error, Result};
 use apvm_sites::printable;

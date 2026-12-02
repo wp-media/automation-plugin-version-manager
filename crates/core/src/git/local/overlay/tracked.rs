@@ -1,6 +1,8 @@
-//! The tracked half of the overlay: staged + unstaged changes against
-//! `HEAD`, checked with a raw pass and then written as a binary patch to a
-//! temporary file (streamed, never held in memory).
+//! The tracked half of the overlay: staged + unstaged changes against the
+//! base commit (the full SHA the build checks out, `HEAD`'s when checked;
+//! never the name `HEAD`, which may move meanwhile), checked with a raw
+//! pass and then written as a binary patch to a temporary file (streamed,
+//! never held in memory).
 //!
 //! 1. `git diff-index --raw -z` lists the changed paths with their modes,
 //!    without reading any content. Submodules (mode `160000` on either
@@ -39,12 +41,12 @@ use super::{
 use crate::git::local::local_error;
 use crate::{Error, Result};
 
-/// `git diff-index` arguments (before the pathspecs) for a patch that
-/// `git apply` accepts whatever the user's config: binary-safe, full blob
-/// ids, no external or textconv drivers, no color, no rename detection,
-/// whole-tree paths, `a/`/`b/` prefixes (the output of
-/// `diff.noprefix`/`diff.mnemonicPrefix` would not apply).
-pub(super) const DIFF_INDEX_ARGS: &[&str] = &[
+/// `git diff-index` options for a patch that `git apply` accepts whatever
+/// the user's config: binary-safe, full blob ids, no external or textconv
+/// drivers, no color, no rename detection, whole-tree paths, `a/`/`b/`
+/// prefixes (the output of `diff.noprefix`/`diff.mnemonicPrefix` would not
+/// apply). [`diff_index_args`] adds the base commit.
+const DIFF_INDEX_OPTS: &[&str] = &[
     "diff-index",
     "-p",
     "--binary",
@@ -56,21 +58,34 @@ pub(super) const DIFF_INDEX_ARGS: &[&str] = &[
     "--no-relative",
     "--src-prefix=a/",
     "--dst-prefix=b/",
-    "HEAD",
-    "--",
 ];
 
-/// `git diff-index` arguments listing changed paths and modes, NUL-separated,
-/// without reading content.
-const RAW_ARGS: &[&str] = &[
-    "diff-index",
-    "--raw",
-    "-z",
-    "--no-renames",
-    "--no-relative",
-    "HEAD",
-    "--",
-];
+/// `git diff-index` options listing changed paths and modes, NUL-separated,
+/// without reading content. [`raw_args`] adds the base commit.
+const RAW_OPTS: &[&str] = &["diff-index", "--raw", "-z", "--no-renames", "--no-relative"];
+
+/// The patch's `git diff-index` arguments ([`DIFF_INDEX_OPTS`]) against
+/// `base`, before the pathspecs.
+///
+/// # Arguments
+/// * `base` - The full commit SHA to diff against (checked by the caller:
+///   never an option or a moving name)
+pub(super) fn diff_index_args(base: &str) -> Vec<&str> {
+    with_base(DIFF_INDEX_OPTS, base)
+}
+
+/// The raw pass's `git diff-index` arguments ([`RAW_OPTS`]) against `base`.
+///
+/// # Arguments
+/// * `base` - As [`diff_index_args`]
+fn raw_args(base: &str) -> Vec<&str> {
+    with_base(RAW_OPTS, base)
+}
+
+/// `opts`, then `base`, then `--` (no pathspec read as a revision).
+fn with_base<'a>(opts: &[&'a str], base: &'a str) -> Vec<&'a str> {
+    opts.iter().copied().chain([base, "--"]).collect()
+}
 
 /// git's mode for a symbolic link.
 const SYMLINK_MODE: &str = "120000";
@@ -97,7 +112,7 @@ pub(super) const DROPPED_ENV_VARS: &[&str] = &[
 /// One record of `git diff-index --raw -z --no-renames`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct RawEntry {
-    /// Mode in `HEAD` (`000000` when added).
+    /// Mode in the base commit (`000000` when added).
     pub old_mode: String,
     /// Mode in the work tree (`000000` when deleted).
     pub new_mode: String,
@@ -128,16 +143,21 @@ pub(super) struct PatchFile {
     pub bytes: u64,
 }
 
-/// Captures the tracked changes of the work tree at `root` (see the module
-/// docs for the three passes).
+/// Captures the tracked changes of the work tree at `root` against the
+/// commit `base` (see the module docs for the three passes).
+///
+/// # Arguments
+/// * `root` - The work-tree root
+/// * `base` - The full commit SHA the patch applies to (both passes diff
+///   against it, so they agree even if `HEAD` moves meanwhile)
 ///
 /// # Errors
 /// [`Error::LocalRepo`] for an uncommitted symlink that doesn't resolve
 /// inside the work tree, or one made while reading; [`Error::Git`] when git
 /// fails or prints what isn't expected; [`Error::Io`] when the patch file
 /// cannot be written or read.
-pub(super) async fn capture(root: &Path) -> Result<Tracked> {
-    let raw = git_stdout(root, RAW_ARGS).await?;
+pub(super) async fn capture(root: &Path, base: &str) -> Result<Tracked> {
+    let raw = git_stdout(root, &raw_args(base)).await?;
     let entries = parse_raw(&raw)
         .ok_or_else(|| Error::Git("unexpected git diff-index --raw output".into()))?;
     let checked_links = refuse_escaping_links(root, &entries).await?;
@@ -146,7 +166,7 @@ pub(super) async fn capture(root: &Path) -> Result<Tracked> {
         .iter()
         .map(|p| exclude_pathspec(p))
         .collect::<Vec<_>>();
-    let patch = write_patch(root, &excludes).await?;
+    let patch = write_patch(root, base, &excludes).await?;
     let scan = patch_scan::scan_file(&patch.path).await?;
     refuse_unchecked_links(root, &scan.symlinks, &checked_links)?;
     Ok(Tracked {
@@ -341,18 +361,18 @@ pub(super) fn content_git(dir: &Path) -> tokio::process::Command {
     cmd
 }
 
-/// Streams the patch of the work tree at `root` (minus `excludes`) into a
-/// new private temporary file (see [`PatchFile`]).
+/// Streams the patch of the work tree at `root` against `base` (minus
+/// `excludes`) into a new private temporary file (see [`PatchFile`]).
 ///
 /// # Errors
 /// [`Error::Git`] when git cannot run or fails; [`Error::Io`] when the file
 /// cannot be created.
-async fn write_patch(root: &Path, excludes: &[OsString]) -> Result<PatchFile> {
+async fn write_patch(root: &Path, base: &str, excludes: &[OsString]) -> Result<PatchFile> {
     let dir = private_tempdir()?;
     let path = dir.path().join("uncommitted.patch");
     let file = create_private(&path).await?;
     let mut cmd = content_git(root);
-    cmd.args(DIFF_INDEX_ARGS).args(excludes);
+    cmd.args(diff_index_args(base)).args(excludes);
     run_to_file(cmd, file).await?;
     let bytes = tokio::fs::metadata(&path).await?.len();
     Ok(PatchFile {

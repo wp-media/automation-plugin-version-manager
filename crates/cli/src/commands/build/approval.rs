@@ -1,13 +1,19 @@
 //! `apvm build`'s trust prompt: code that does not come from the plugin's
-//! registry repository (today a fork PR) is built only once the user
-//! approved its exact commit, or passed `--trust-fork` (plan §3.1, D9, D11).
+//! registry repository (a fork PR, or a `--repo` clone the core does not
+//! trust) is built only once the user approved its exact commit, or passed
+//! `--trust-fork` (plan §3.1, §4.1, D9–D11).
 //!
 //! The flow ([`run_approved`]): run with [`ForkApproval::Deny`]; on
-//! [`Error::ForkNotApproved`] ask (only on a terminal, default No) and, on
-//! yes, run again with [`ForkApproval::Commit`] of the commit shown. The
-//! core gate does the checking, so a push between the question and the
-//! retry fails with [`Error::ForkApprovalStale`] instead of building
-//! unapproved code. Approvals are never stored: every run asks again.
+//! [`Error::ForkNotApproved`] or [`Error::LocalRepoNotTrusted`] ask (only
+//! on a terminal, default No) and, on yes, run again with
+//! [`ForkApproval::Commit`] of the commit shown. The core gate does the
+//! checking, so a push (or a moved local `HEAD`) between the question and
+//! the retry fails ([`Error::ForkApprovalStale`],
+//! [`Error::LocalApprovalStale`]: refused, never asked again) instead of
+//! building unapproved code. Approvals are never
+//! stored: every run asks again.
+
+mod local;
 
 use std::fmt;
 use std::future::Future;
@@ -94,6 +100,42 @@ enum Step<T> {
     Retry(ForkApproval),
 }
 
+/// What the core refused to build without an approval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Untrusted {
+    /// A fork PR.
+    Fork(Fork),
+    /// A `--repo` clone.
+    Local(local::LocalRefusal),
+}
+
+impl Untrusted {
+    /// The question asking to approve `commit` ([`fork_prompt`],
+    /// [`local::prompt`]).
+    fn prompt(&self, commit: &str, registry: &str) -> String {
+        match self {
+            Self::Fork(fork) => fork_prompt(fork, commit, registry),
+            Self::Local(refusal) => local::prompt(refusal, commit, registry),
+        }
+    }
+
+    /// The refusal when the answer is no.
+    fn declined(&self) -> String {
+        match self {
+            Self::Fork(fork) => declined_message(fork.pr),
+            Self::Local(refusal) => local::declined_message(refusal),
+        }
+    }
+
+    /// The refusal when nobody can be asked; names `--trust-fork`.
+    fn non_interactive(&self, registry: &str) -> String {
+        match self {
+            Self::Fork(fork) => non_interactive_message(fork.pr),
+            Self::Local(refusal) => local::non_interactive_message(refusal, registry),
+        }
+    }
+}
+
 /// What a refused fork PR is: the fields of [`Error::ForkNotApproved`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Fork {
@@ -177,13 +219,17 @@ fn initial_approval(trust: bool) -> ForkApproval {
 /// # Returns
 ///
 /// [`Step::Done`] on success; [`Step::Retry`] with the approved commit when
-/// a fork PR refused under [`ForkApproval::Deny`] was approved.
+/// a fork PR or local repository refused under [`ForkApproval::Deny`] was
+/// approved.
 ///
 /// # Errors
 ///
-/// See [`approve`]; [`ForkApprovalStale`](Error::ForkApprovalStale) becomes
-/// [`BuildFailure::NotApproved`] ([`stale_message`]); any other error, or a
-/// fork refusal under another approval, is [`BuildFailure::Core`].
+/// See [`approve`]; a fork PR without a head commit, and
+/// [`ForkApprovalStale`](Error::ForkApprovalStale),
+/// [`LocalApprovalStale`](Error::LocalApprovalStale) or a local refusal
+/// under [`ForkApproval::Commit`] (the ref moved), become
+/// [`BuildFailure::NotApproved`]; any other error, or a refusal under
+/// [`ForkApproval::Any`], is [`BuildFailure::Core`].
 fn next_step<T>(
     result: apvm_core::Result<T>,
     approval: &ForkApproval,
@@ -198,12 +244,18 @@ fn next_step<T>(
             head_label,
             commit,
         }) if *approval == ForkApproval::Deny => {
+            let Some(commit) = commit else {
+                return Err(BuildFailure::NotApproved(unknown_commit_message(pr)));
+            };
             let fork = Fork {
                 pr,
                 head_repo,
                 head_label,
             };
-            approve(&fork, commit, registry, ask).map(Step::Retry)
+            approve(&Untrusted::Fork(fork), commit, registry, ask).map(Step::Retry)
+        }
+        Err(error @ Error::LocalRepoNotTrusted { .. }) => {
+            local_step(error, approval, registry, ask).map(Step::Retry)
         }
         Err(Error::ForkApprovalStale {
             pr,
@@ -214,16 +266,78 @@ fn next_step<T>(
             &approved,
             current.as_deref(),
         ))),
+        Err(Error::LocalApprovalStale {
+            path,
+            approved,
+            current,
+        }) => Err(BuildFailure::NotApproved(local::stale_message(
+            &path, &approved, &current,
+        ))),
         Err(other) => Err(BuildFailure::Core(other)),
     }
 }
 
-/// Ask the user to approve `fork` at `commit`.
+/// Handle a local repository the core refused under `approval`: under
+/// [`ForkApproval::Deny`] ask; under [`ForkApproval::Commit`] the ref now
+/// resolves to another commit than the one approved. (The core reports a
+/// moved ref itself, as [`Error::LocalApprovalStale`], trusted or not,
+/// before this refusal; the arm is a fallback.)
 ///
 /// # Arguments
 ///
-/// * `fork` - The refused fork PR
-/// * `commit` - Its full head SHA; `None` when unknown
+/// * `error` - The core's [`Error::LocalRepoNotTrusted`]
+/// * `approval` - The approval the attempt ran with
+/// * `registry` - The plugin's registry repository (`owner/repo`)
+/// * `ask` - Asks the question ([`Ask`])
+///
+/// # Returns
+///
+/// The approval to retry with (see [`approve`]).
+///
+/// # Errors
+///
+/// See [`approve`]; [`BuildFailure::NotApproved`] ([`local::stale_message`])
+/// under [`ForkApproval::Commit`]; [`BuildFailure::Core`] when `error` is
+/// another error, or under [`ForkApproval::Any`].
+fn local_step(
+    error: Error,
+    approval: &ForkApproval,
+    registry: &str,
+    ask: Ask<'_>,
+) -> Result<ForkApproval, BuildFailure> {
+    // The core never refuses under `Any`; if it did, asking could loop.
+    if *approval == ForkApproval::Any {
+        return Err(BuildFailure::Core(error));
+    }
+    let Error::LocalRepoNotTrusted {
+        path,
+        reason,
+        commit,
+        ..
+    } = error
+    else {
+        return Err(BuildFailure::Core(error));
+    };
+    let refusal = local::LocalRefusal {
+        path,
+        reason: *reason,
+    };
+    match approval {
+        ForkApproval::Commit(approved) => Err(BuildFailure::NotApproved(local::stale_message(
+            &refusal.path,
+            approved,
+            &commit,
+        ))),
+        _ => approve(&Untrusted::Local(refusal), commit, registry, ask),
+    }
+}
+
+/// Ask the user to approve `untrusted` at `commit`.
+///
+/// # Arguments
+///
+/// * `untrusted` - The refused code
+/// * `commit` - The full commit SHA a yes approves
 /// * `registry` - The plugin's registry repository (`owner/repo`)
 /// * `ask` - Asks the question ([`Ask`])
 ///
@@ -233,23 +347,21 @@ fn next_step<T>(
 ///
 /// # Errors
 ///
-/// [`BuildFailure::NotApproved`] when `commit` is unknown (an approval
-/// can't be bound to it: only `--trust-fork` builds it; nothing is asked),
-/// stdin is not a terminal, or the answer is no; [`BuildFailure::Core`]
-/// ([`Error::Io`]) when the question fails.
+/// [`BuildFailure::NotApproved`] when nobody can be asked (no terminal) or
+/// the answer is no; [`BuildFailure::Core`] ([`Error::Io`]) when the
+/// question fails.
 fn approve(
-    fork: &Fork,
-    commit: Option<String>,
+    untrusted: &Untrusted,
+    commit: String,
     registry: &str,
     ask: Ask<'_>,
 ) -> Result<ForkApproval, BuildFailure> {
-    let Some(commit) = commit else {
-        return Err(BuildFailure::NotApproved(unknown_commit_message(fork.pr)));
-    };
-    match ask(&fork_prompt(fork, &commit, registry)).map_err(Error::Io)? {
+    match ask(&untrusted.prompt(&commit, registry)).map_err(Error::Io)? {
         Some(true) => Ok(ForkApproval::Commit(commit)),
-        Some(false) => Err(BuildFailure::NotApproved(declined_message(fork.pr))),
-        None => Err(BuildFailure::NotApproved(non_interactive_message(fork.pr))),
+        Some(false) => Err(BuildFailure::NotApproved(untrusted.declined())),
+        None => Err(BuildFailure::NotApproved(
+            untrusted.non_interactive(registry),
+        )),
     }
 }
 
@@ -394,6 +506,8 @@ mod tests {
         };
         let result = run_approved(trust, REGISTRY, &mut recording, |approval, first| {
             attempts.borrow_mut().push((approval.clone(), first));
+            // A regression that retries forever fails here instead of hanging.
+            assert!(attempts.borrow().len() <= 2, "more than one retry");
             async move {
                 match approval {
                     ForkApproval::Deny => Err(refusal()),
@@ -539,6 +653,8 @@ mod tests {
         let mut yes = |_: &str| Ok(Some(true));
         let result: Result<(), _> = run_approved(false, REGISTRY, &mut yes, |approval, _| {
             attempts += 1;
+            // A regression that retries forever fails here instead of hanging.
+            assert!(attempts <= 2, "more than one retry");
             async move {
                 match approval {
                     ForkApproval::Deny => Err(not_approved(Some(SHA))),
@@ -622,6 +738,196 @@ mod tests {
             let step = next_step::<()>(Err(not_approved(Some(SHA))), &approval, REGISTRY, &mut ask);
             assert!(
                 matches!(step, Err(BuildFailure::Core(Error::ForkNotApproved { .. }))),
+                "{approval:?}"
+            );
+            assert!(!asked, "{approval:?}");
+        }
+    }
+
+    /// The core's refusal of a `--repo` clone with a foreign `origin` at
+    /// [`SHA`].
+    fn local_refused() -> Error {
+        Error::LocalRepoNotTrusted {
+            path: std::path::PathBuf::from("/src/wp-rocket"),
+            origin: Some("https://github.com/jay23606/wp-rocket".to_string()),
+            reason: Box::new(apvm_core::git::UntrustedReason::ForeignOrigin {
+                url: "https://github.com/jay23606/wp-rocket".to_string(),
+            }),
+            commit: SHA.to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_approved_local_repository_is_retried_bound_to_its_commit() {
+        let (result, attempts, questions) =
+            run(false, local_refused, &mut |_| Ok(Some(true))).await;
+        assert_eq!(result.expect("approved"), "built");
+        assert_eq!(
+            attempts,
+            [
+                (ForkApproval::Deny, true),
+                (ForkApproval::Commit(SHA.to_string()), false)
+            ]
+        );
+        assert_eq!(questions.len(), 1);
+        assert!(
+            questions[0].starts_with(
+                "⚠  /src/wp-rocket is not a clone of wp-media/wp-rocket \
+                 (origin: https://github.com/jay23606/wp-rocket).\n"
+            ),
+            "{}",
+            questions[0]
+        );
+        assert!(questions[0].ends_with("Commit: c45bc8f\nBuild it? [y/N] "));
+    }
+
+    #[tokio::test]
+    async fn a_local_repository_is_refused_when_declined_or_not_askable() {
+        let (result, attempts, _) = run(false, local_refused, &mut |_| Ok(Some(false))).await;
+        assert_eq!(
+            refusal(result),
+            "Local repository '/src/wp-rocket' was not approved; nothing was built"
+        );
+        assert_eq!(attempts, [(ForkApproval::Deny, true)]);
+        let (result, attempts, _) = run(false, local_refused, &mut |_| Ok(None)).await;
+        assert_eq!(
+            refusal(result),
+            "Local repository '/src/wp-rocket' is not a clone of wp-media/wp-rocket \
+             (origin: https://github.com/jay23606/wp-rocket); re-run with --trust-fork to \
+             build it"
+        );
+        assert_eq!(attempts, [(ForkApproval::Deny, true)]);
+    }
+
+    #[tokio::test]
+    async fn trust_fork_builds_a_local_repository_without_asking() {
+        let (result, attempts, questions) =
+            run(true, local_refused, &mut |_| Ok(Some(false))).await;
+        assert_eq!(result.expect("trusted"), "built");
+        assert_eq!(attempts, [(ForkApproval::Any, true)]);
+        assert!(questions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_local_repository_that_moved_after_the_approval_is_refused() {
+        let mut attempts = 0;
+        let mut yes = |_: &str| Ok(Some(true));
+        let result: Result<(), _> = run_approved(false, REGISTRY, &mut yes, |approval, _| {
+            attempts += 1;
+            // A regression that retries forever fails here instead of hanging.
+            assert!(attempts <= 2, "more than one retry");
+            async move {
+                match approval {
+                    ForkApproval::Deny => Err(local_refused()),
+                    // HEAD moved: the core refuses the approval of the old commit.
+                    _ => Err(Error::LocalRepoNotTrusted {
+                        path: std::path::PathBuf::from("/src/wp-rocket"),
+                        origin: None,
+                        reason: Box::new(apvm_core::git::UntrustedReason::NoOrigin),
+                        commit: "def5678".repeat(5) + "abcde",
+                    }),
+                }
+            }
+        })
+        .await;
+        assert_eq!(attempts, 2);
+        let Err(BuildFailure::NotApproved(message)) = result else {
+            panic!("expected a refusal, got {result:?}");
+        };
+        assert_eq!(
+            message,
+            "Local repository '/src/wp-rocket' changed since you approved it \
+             (c45bc8f → def5678); run the command again"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_head_moved_to_a_trusted_commit_after_the_approval_is_not_built() {
+        // The question showed one commit; HEAD then moved to a commit the
+        // core would trust. The core refuses the stale approval anyway and
+        // the refusal is shown, asked once, never built.
+        let moved = || Error::LocalApprovalStale {
+            path: std::path::PathBuf::from("/src/wp-rocket"),
+            approved: SHA.to_string(),
+            current: "869d030".repeat(5) + "869d0",
+        };
+        let mut attempts = Vec::new();
+        let mut asked = 0;
+        let mut yes = |_: &str| {
+            asked += 1;
+            Ok(Some(true))
+        };
+        let result: Result<(), _> = run_approved(false, REGISTRY, &mut yes, |approval, _| {
+            attempts.push(approval.clone());
+            assert!(attempts.len() <= 2, "more than one retry");
+            async move {
+                match approval {
+                    ForkApproval::Deny => Err(local_refused()),
+                    _ => Err(moved()),
+                }
+            }
+        })
+        .await;
+        assert_eq!(
+            attempts,
+            [ForkApproval::Deny, ForkApproval::Commit(SHA.to_string())]
+        );
+        assert_eq!(asked, 1);
+        let Err(BuildFailure::NotApproved(message)) = result else {
+            panic!("expected a refusal, got {result:?}");
+        };
+        let expected = "Local repository '/src/wp-rocket' changed since you approved it \
+                        (c45bc8f → 869d030); run the command again";
+        assert_eq!(message, expected);
+        // The same text as the core's own message for it.
+        assert_eq!(moved().to_string(), expected);
+    }
+
+    #[test]
+    fn a_local_refusal_under_any_is_reported_unasked() {
+        let mut asked = false;
+        let mut ask = |_: &str| {
+            asked = true;
+            Ok(Some(true))
+        };
+        let step = next_step::<()>(Err(local_refused()), &ForkApproval::Any, REGISTRY, &mut ask);
+        assert!(
+            matches!(
+                step,
+                Err(BuildFailure::Core(Error::LocalRepoNotTrusted { .. }))
+            ),
+            "{step:?}"
+        );
+        assert!(!asked);
+    }
+
+    #[test]
+    fn a_stale_local_approval_is_refused_without_asking() {
+        // Whatever the attempt ran with, a stale approval is never re-asked:
+        // the user reviews the new commit by running the command again.
+        for approval in [
+            ForkApproval::Deny,
+            ForkApproval::Commit(SHA.to_string()),
+            ForkApproval::Any,
+        ] {
+            let mut asked = false;
+            let mut ask = |_: &str| {
+                asked = true;
+                Ok(Some(true))
+            };
+            let stale = Error::LocalApprovalStale {
+                path: std::path::PathBuf::from("/src/x\n\u{1b}[2J"),
+                approved: SHA.to_string(),
+                current: "869d030".repeat(5) + "869d0",
+            };
+            let step = next_step::<()>(Err(stale), &approval, REGISTRY, &mut ask);
+            let Err(BuildFailure::NotApproved(message)) = step else {
+                panic!("{approval:?}: expected a refusal, got {step:?}");
+            };
+            assert_eq!(
+                message,
+                "Local repository '/src/x\\u{a}\\u{1b}[2J' changed since you approved it \
+                 (c45bc8f → 869d030); run the command again",
                 "{approval:?}"
             );
             assert!(!asked, "{approval:?}");
