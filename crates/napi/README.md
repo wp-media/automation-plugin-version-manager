@@ -724,7 +724,8 @@ All errors from the Rust core are converted to JavaScript `Error` objects via N-
 | `Deploy`                         | `InvalidArg` for the variant rules (`NotInstallable`, `VariantsRequired`, `UnknownVariant`, `DuplicateVariant`); `GenericFailure` otherwise | Build → install refusals; `err.code` is `InvalidArg`, or the library's code in PascalCase (`VariantConflict`, `PackageInvalid`, `ConfirmationRequired`) |
 | `GitHub`, `Git`, `RefNotFound`, `Build`, `Project`, `Io`, `Json` | `GenericFailure` | API, git (an unknown ref included), build, project, I/O or JSON errors |
 | `PlatformUnsupported`            | `GenericFailure`  | Host platform not supported       |
-| `Cache`, `Update`, `Uninstall`, `Skill` | `GenericFailure` | Cache maintenance; the last three are CLI-only, mapped for completeness |
+| `Cache`                          | `GenericFailure`  | `warmCache()` of a fork PR (fork builds are never cached) |
+| `Update`, `Uninstall`, `Skill`   | `GenericFailure`  | CLI-only, mapped for completeness |
 
 Errors are thrown as Promise rejections — they never crash the Node.js process. For the build methods, napi's own argument conversion is the exception: an argument of the wrong type, or an unknown enum value, throws synchronously. The cache maintenance methods read their arguments themselves and always reject, with their own codes (see [Cache Maintenance](#cache-maintenance)). `SiteInventory` is synchronous: it reads its arguments itself and throws, with its own codes (see [Site Inventory](#site-inventory)). `SiteManager`'s methods read their arguments themselves and always reject, also when reading an argument throws (a getter, a `Proxy` trap: `InvalidArg`, `an argument threw while it was read: …`); `classifyWp` throws the same (see [Site Manager](#site-manager)).
 

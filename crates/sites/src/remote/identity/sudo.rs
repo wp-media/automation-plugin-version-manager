@@ -175,9 +175,9 @@ pub struct SudoRefusal {
     /// What the rule must allow: `ALL` for an identity (apvm runs many
     /// fixed-argv programs there: `env` with the WP-CLI argv, a checksum
     /// tool or apvm's fixed `sh -c` scripts (directory walk, site lock,
-    /// staging guard, ownership listing); `id`, `printenv`, `command`,
-    /// `stat`, `test`, `df`, `find` (with `-exec chmod`), `chgrp`, `tee`,
-    /// `wc` and `rm`; `env` alone already runs any program),
+    /// staging guard, ownership listing, variant marker check); `id`,
+    /// `test`, `df`, `find` (with `-exec chmod`), `chgrp`, `tee`, `wc` and
+    /// `rm`; `env` alone already runs any program),
     /// `/usr/bin/stat` for the probe's root `stat`.
     pub command: &'static str,
 }
