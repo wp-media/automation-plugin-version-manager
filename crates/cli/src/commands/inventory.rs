@@ -337,37 +337,18 @@ impl From<apvm_core::Error> for Failure {
     }
 }
 
-/// An apvm error's stable code (plan §4.5): the deploy refusal's own
-/// (`invalid_input`, `variant_conflict`, `package_invalid`,
-/// `confirmation_required`); `invalid_input` for what the user can fix in
-/// the arguments or the config (an unknown project, repository, release
-/// or git reference, a private repository without a token, a release
-/// without the assets); `build_failed` for every other failure of the
-/// build (git, GitHub, the build's own commands, the cache, I/O). A config
-/// file that cannot be read is [`Failure::Config`]'s.
+/// An apvm error's stable code (plan §4.5): core's
+/// [`apvm_core::deploy::error_code`], shared with napi (the deploy
+/// refusal's own, `invalid_input` for what the user can fix, `build_failed`
+/// for the rest). A config file that cannot be read is
+/// [`Failure::Config`]'s.
 ///
 /// # Arguments
 ///
 /// * `error` - The error
 pub fn core_code(error: &apvm_core::Error) -> &'static str {
-    use apvm_core::Error as E;
-    match error {
-        E::Deploy(error) => error.code(),
-        E::Sites(error) => error.code().as_str(),
-        E::ProjectNotFound(_)
-        | E::RepositoryNotFound(_)
-        | E::PrivateRepoNoToken { .. }
-        | E::Config(_)
-        | E::RefNotFound(_)
-        | E::ReleaseNotFound { .. }
-        | E::NoMatchingReleaseAssets { .. }
-        | E::ReleasesNotAvailable { .. } => Code::InvalidInput.as_str(),
-        _ => BUILD_FAILED,
-    }
+    apvm_core::deploy::error_code(error)
 }
-
-/// The code of a build that failed (plan §4.5, P8.6).
-pub const BUILD_FAILED: &str = "build_failed";
 
 /// `--json` body of a failure.
 #[derive(Serialize)]
@@ -928,7 +909,7 @@ mod tests {
             E::Io(io::Error::other("disk")),
         ];
         for error in &failed {
-            assert_eq!(core_code(error), BUILD_FAILED, "{error:?}");
+            assert_eq!(core_code(error), "build_failed", "{error:?}");
         }
         // The message stays the one `apvm build` prints.
         let missing = Failure::from(E::RefNotFound("Branch 'x' not found".into()));
