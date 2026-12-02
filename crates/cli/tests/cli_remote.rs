@@ -2744,6 +2744,10 @@ fn wp_install_of_a_build_makes_no_apvm_instance_until_it_builds() {
     let log = fs::read_to_string(lab.new_log(&before)).expect("log");
     let last = log.lines().last().unwrap_or_default();
     assert!(last.contains("failed: invalid_input: IO error: "), "{log}");
+    // The planning pass's end names the pass, not the run, so its `1 done`
+    // does not read as the install's result before that `failed:` line.
+    assert!(log.contains(" pass: 1 done, 0 failed\n"), "{log}");
+    assert!(!log.contains(" run: "), "{log}");
     assert_eq!(lab.wp_changes(), Vec::<String>::new());
     assert_eq!(lab.wp_plugins(), "imagify active\n");
 }

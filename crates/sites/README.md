@@ -612,7 +612,8 @@ SiteReporter` for its events. Bad targets fail before any site is reached.
   `EVENT_OUTPUT_LIMIT` = 4 KiB, warnings, site and run finished) go to any
   `SiteReporter`; `LogFileReporter` writes them to the run log (`0600` in
   a `0700` directory, escaped, the newest `LOG_RETENTION` = 50 kept, a
-  same-second suffix `-2` … `-100`).
+  same-second suffix `-2` … `-100`; a run's start and end are `pass:`
+  lines, as an operation makes one run per phase: probe and plan, apply).
 
 ## Lifecycle planner (`ops`)
 
