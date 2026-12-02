@@ -176,6 +176,9 @@ impl BuildWorkspace {
     /// elsewhere), so other local users can't read the build tree. Local
     /// builds call it before cloning, as the tree may hold uncommitted work.
     ///
+    /// Needed: `tempfile` creates directories with the default mode
+    /// (`0777` minus the umask, e.g. `0755`), not `0700`.
+    ///
     /// # Errors
     ///
     /// [`Error::Io`] when the permissions cannot be changed.

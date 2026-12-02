@@ -223,6 +223,100 @@ async fn check_out_in_refuses_anything_but_a_full_sha() {
     }
 }
 
+/// The clone keeps no way back to the user's repository: no remote (a
+/// build could otherwise `git push` into it) and no mention of its path.
+#[tokio::test]
+async fn the_clone_has_no_remote_and_no_trace_of_the_source_path() {
+    let dir = source();
+    let repo = open(dir.path()).await;
+    let (_holder, clone) = clone_of(&repo).await;
+
+    assert_eq!(git_stdout(clone.path(), &["remote"]), "");
+    let config = std::fs::read_to_string(clone.path().join(".git/config")).unwrap();
+    let root = repo.root().to_string_lossy().into_owned();
+    assert!(!config.contains(&root), "{config}");
+    // Still complete and buildable.
+    let head = git_stdout(dir.path(), &["rev-parse", "HEAD"]);
+    repo.check_out_in(&clone, &head).await.expect("checkout");
+}
+
+/// A source made with `--shared` borrows objects through `alternates`; the
+/// clone copies them instead (`--dissociate`).
+#[tokio::test]
+async fn a_source_with_alternates_gives_a_self_contained_clone() {
+    let upstream = source();
+    let holder = TempDir::new().expect("temp dir");
+    let shared = holder.path().join("shared");
+    let upstream_path = upstream.path().to_string_lossy().into_owned();
+    git(
+        holder.path(),
+        &["clone", "-q", "--shared", &upstream_path, "shared"],
+        DATE,
+    );
+    assert!(
+        shared.join(".git/objects/info/alternates").exists(),
+        "fixture"
+    );
+    let repo = open(&shared).await;
+    let (_clone_holder, clone) = clone_of(&repo).await;
+
+    assert!(!clone.path().join(".git/objects/info/alternates").exists());
+    git(
+        clone.path(),
+        &["fsck", "--no-dangling", "--no-progress"],
+        DATE,
+    );
+    let first = git_stdout(&shared, &["rev-parse", "main~2"]);
+    repo.check_out_in(&clone, &first).await.expect("checkout");
+    assert_eq!(
+        std::fs::read_to_string(clone.path().join("f")).unwrap(),
+        "one"
+    );
+}
+
+/// From a shallow source git clones through its transport: a commit no
+/// branch, tag or HEAD reaches is not copied, and the hint says why.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_commit_a_shallow_source_does_not_hand_over_gets_the_shallow_hint() {
+    let upstream = source();
+    let holder = TempDir::new().expect("temp dir");
+    let shallow = holder.path().join("shallow");
+    let url = format!("file://{}", upstream.path().display());
+    git(
+        holder.path(),
+        &["clone", "-q", "--depth", "1", &url, "shallow"],
+        DATE,
+    );
+    git(&shallow, &["checkout", "-q", "--detach"], DATE);
+    std::fs::write(shallow.join("f"), "dangling").expect("write");
+    git(&shallow, &["commit", "-qam", "dangling"], DATE);
+    let dangling = git_stdout(&shallow, &["rev-parse", "HEAD"]);
+    git(&shallow, &["checkout", "-q", "main"], DATE);
+    let repo = open(&shallow).await;
+    let (_clone_holder, clone) = clone_of(&repo).await;
+
+    let err = repo
+        .check_out_in(&clone, &dangling)
+        .await
+        .expect_err("the dangling commit was not cloned");
+    let Error::LocalRepo { reason, .. } = &err else {
+        panic!("expected LocalRepo, got {err:?}");
+    };
+    assert!(
+        reason.contains(&format!("lacks commit {}", &dangling[..7])),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("shallow") && reason.contains("--unshallow"),
+        "{reason}"
+    );
+    assert!(!reason.contains("--refetch"), "{reason}");
+    // The branch tip is handed over and builds.
+    let tip = git_stdout(&shallow, &["rev-parse", "main"]);
+    repo.check_out_in(&clone, &tip).await.expect("checkout");
+}
+
 #[test]
 fn count_missing_counts_marked_lines_only() {
     assert_eq!(count_missing(""), 0);
