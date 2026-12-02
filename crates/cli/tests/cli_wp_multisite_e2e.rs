@@ -432,7 +432,7 @@ fn run_on_terminal(lab: &Lab, args: &[&str], env: &[(&str, &OsStr)], input: &str
     // Kept open until the program ends: `script` may end the session at
     // the end of its input.
     let mut typed = child.stdin.take().expect("stdin");
-    typed.write_all(input.as_bytes()).expect("type");
+    common::write_input(&mut typed, input.as_bytes());
     typed.flush().expect("flush");
     let out = child.wait_with_output().expect("script ends");
     drop(typed);
