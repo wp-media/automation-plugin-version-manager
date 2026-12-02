@@ -42,25 +42,52 @@ pub struct ResolvedRef {
     /// The detected source type.
     pub source: RefSource,
     /// The git ref to checkout (branch name, tag, or commit SHA).
+    ///
+    /// For a fork PR this is the head's `owner:branch` label instead (not a
+    /// ref of the base repository): it names the code for display and the
+    /// stored `branch` metadata, never something to check out by name.
     pub git_ref: String,
     /// Full commit SHA (if resolved).
     pub commit_sha: Option<String>,
+    /// Set for a PR whose head comes from another repository (a fork), or
+    /// whose origin can't be told (fails closed); `None` otherwise.
+    pub fork: Option<ForkInfo>,
+}
+
+/// Where a fork PR's code comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForkInfo {
+    /// `owner/repo` of the fork; `None` when the fork was deleted.
+    pub head_repo: Option<String>,
+    /// GitHub's `owner:branch` label of the head, when known.
+    pub head_label: Option<String>,
 }
 
 impl ResolvedRef {
     /// Build a resolved reference from a fetched pull request.
     ///
     /// The PR's head SHA becomes [`commit_sha`](Self::commit_sha) so a cache
-    /// lookup can happen **before** cloning, and its head branch becomes the
-    /// [`git_ref`](Self::git_ref) that will be checked out. Shared by both the
+    /// lookup can happen **before** cloning. A same-repo PR's head branch
+    /// becomes the [`git_ref`](Self::git_ref); a cross-repository (fork) PR
+    /// gets its `owner:branch` label there (falling back to the head branch
+    /// when GitHub sent none) and a [`fork`](Self::fork). Shared by both the
     /// clone-free early-resolve path and the standard resolver so the mapping
     /// lives in exactly one place.
     pub(crate) fn from_pull_request(pr: &crate::github::PullRequest, input: &str) -> Self {
+        let fork = pr.is_cross_repository.then(|| ForkInfo {
+            head_repo: pr.head_repo_full_name.clone(),
+            head_label: pr.head_label.clone(),
+        });
+        let git_ref = fork
+            .as_ref()
+            .and_then(|fork| fork.head_label.clone())
+            .unwrap_or_else(|| pr.head_branch.clone());
         Self {
             input: input.to_string(),
             source: RefSource::PullRequest(pr.number),
-            git_ref: pr.head_branch.clone(),
+            git_ref,
             commit_sha: pr.head_sha.clone(),
+            fork,
         }
     }
 
@@ -76,17 +103,23 @@ impl ResolvedRef {
 
     /// Human-readable description including the resolved git ref.
     ///
-    /// For PRs this includes the resolved branch name so users can see
-    /// exactly which branch backs the pull request they requested:
+    /// For PRs this includes the resolved branch (a fork's `owner:branch`) so
+    /// users can see exactly what backs the pull request they requested:
     ///
     /// - PR → `"PR #123 (branch: feature/my-feature)"`
+    /// - Fork PR → `"PR #1177 (fork: mauroTabsSpaces:develop)"`
     /// - Branch → `"branch 'develop'"`
     /// - Tag → `"tag 'v1.0.0'"`
     /// - Commit → `"commit a1b2c3d"`
     pub fn detailed_description(&self) -> String {
         match &self.source {
             RefSource::PullRequest(num) => {
-                format!("PR #{num} (branch: {})", self.git_ref)
+                let kind = if self.fork.is_some() {
+                    "fork"
+                } else {
+                    "branch"
+                };
+                format!("PR #{num} ({kind}: {})", self.git_ref)
             }
             _ => self.source.description(),
         }
@@ -427,6 +460,7 @@ impl<'a> RefResolver<'a> {
                             source: RefSource::Commit(full_sha.clone()),
                             git_ref: full_sha.clone(),
                             commit_sha: Some(full_sha),
+                            fork: None,
                         });
                     }
                     Ok(None) => {
@@ -476,6 +510,7 @@ impl<'a> RefResolver<'a> {
                 source: RefSource::Branch(input.to_string()),
                 git_ref: input.to_string(),
                 commit_sha: None,
+                fork: None,
             });
         }
 
@@ -538,6 +573,7 @@ impl<'a> RefResolver<'a> {
                 source: RefSource::Tag(tag.to_string()),
                 git_ref: tag.to_string(),
                 commit_sha,
+                fork: None,
             })
         } else if self.remote.is_some() {
             // Clone-free: check the remote's advertised refs. The SHA from
@@ -549,6 +585,7 @@ impl<'a> RefResolver<'a> {
                     source: RefSource::Tag(tag.to_string()),
                     git_ref: tag.to_string(),
                     commit_sha: Some(sha.to_string()),
+                    fork: None,
                 }),
                 None => Err(Error::RefNotFound(format!(
                     "Tag '{tag}' not found on remote {}/{}",
@@ -562,6 +599,7 @@ impl<'a> RefResolver<'a> {
                 source: RefSource::Tag(tag.to_string()),
                 git_ref: tag.to_string(),
                 commit_sha: None,
+                fork: None,
             })
         }
     }
@@ -585,6 +623,7 @@ impl<'a> RefResolver<'a> {
                 source: RefSource::Branch(branch.to_string()),
                 git_ref: branch.to_string(),
                 commit_sha,
+                fork: None,
             })
         } else if self.remote.is_some() {
             let refs = self.remote_refs().await?;
@@ -594,6 +633,7 @@ impl<'a> RefResolver<'a> {
                     source: RefSource::Branch(branch.to_string()),
                     git_ref: branch.to_string(),
                     commit_sha: Some(sha.to_string()),
+                    fork: None,
                 }),
                 None => Err(Error::RefNotFound(format!(
                     "Branch '{branch}' not found on remote {}/{}",
@@ -607,6 +647,7 @@ impl<'a> RefResolver<'a> {
                 source: RefSource::Branch(branch.to_string()),
                 git_ref: branch.to_string(),
                 commit_sha: None,
+                fork: None,
             })
         }
     }
@@ -649,6 +690,7 @@ impl<'a> RefResolver<'a> {
                 source: RefSource::Commit(full_sha.clone()),
                 git_ref: full_sha.clone(),
                 commit_sha: Some(full_sha),
+                fork: None,
             })
         } else if self.remote.is_some() {
             match self.github.get_commit_sha(self.owner, self.repo, sha).await {
@@ -657,6 +699,7 @@ impl<'a> RefResolver<'a> {
                     source: RefSource::Commit(full_sha.clone()),
                     git_ref: full_sha.clone(),
                     commit_sha: Some(full_sha),
+                    fork: None,
                 }),
                 Ok(None) => Err(Error::RefNotFound(format!(
                     "Commit '{sha}' not found in {}/{} \
@@ -675,6 +718,7 @@ impl<'a> RefResolver<'a> {
                         source: RefSource::Commit(sha.to_string()),
                         git_ref: sha.to_string(),
                         commit_sha: Some(sha.to_string()),
+                        fork: None,
                     })
                 }
             }
@@ -685,6 +729,7 @@ impl<'a> RefResolver<'a> {
                 source: RefSource::Commit(sha.to_string()),
                 git_ref: sha.to_string(),
                 commit_sha: Some(sha.to_string()),
+                fork: None,
             })
         }
     }
@@ -701,6 +746,7 @@ impl<'a> RefResolver<'a> {
             source: RefSource::Release(tag.to_string()),
             git_ref: tag.to_string(),
             commit_sha: None,
+            fork: None,
         })
     }
 
@@ -960,6 +1006,11 @@ pub(crate) async fn expand_commit(repo_path: &Path, prefix: &str) -> Result<Stri
     pick_commit(prefix, &candidates)
 }
 
+/// Keeps [`objects_with_prefix`] free of optional locks: [`expand_commit`]
+/// also runs on a developer's own repository (`--repo` builds), which apvm
+/// must never write to.
+const NO_OPTIONAL_LOCKS: (&str, &str) = ("GIT_OPTIONAL_LOCKS", "0");
+
 /// Every object whose name starts with `prefix`, as `(full SHA, type)`.
 ///
 /// `git rev-parse --disambiguate` lists object names only — unlike
@@ -982,6 +1033,7 @@ pub(crate) async fn expand_commit(repo_path: &Path, prefix: &str) -> Result<Stri
 async fn objects_with_prefix(repo_path: &Path, prefix: &str) -> Result<Vec<(String, String)>> {
     let listed = crate::process::output(
         super::tokio_command()
+            .env(NO_OPTIONAL_LOCKS.0, NO_OPTIONAL_LOCKS.1)
             .args(["rev-parse", &format!("--disambiguate={prefix}")])
             .current_dir(repo_path),
     )
@@ -991,7 +1043,7 @@ async fn objects_with_prefix(repo_path: &Path, prefix: &str) -> Result<Vec<(Stri
         let stderr = String::from_utf8_lossy(&listed.stderr);
         return Err(Error::Git(format!(
             "Failed to look up commit '{prefix}': {}",
-            stderr.trim()
+            apvm_sites::printable(stderr.trim())
         )));
     }
 
@@ -999,6 +1051,7 @@ async fn objects_with_prefix(repo_path: &Path, prefix: &str) -> Result<Vec<(Stri
     for oid in String::from_utf8_lossy(&listed.stdout).split_whitespace() {
         let typed = crate::process::output(
             super::tokio_command()
+                .env(NO_OPTIONAL_LOCKS.0, NO_OPTIONAL_LOCKS.1)
                 .args(["cat-file", "-t", oid])
                 .current_dir(repo_path),
         )
@@ -1205,6 +1258,7 @@ mod tests {
             source: RefSource::PullRequest(42),
             git_ref: "feature/my-feature".to_string(),
             commit_sha: None,
+            fork: None,
         };
         assert_eq!(
             resolved.detailed_description(),
@@ -1219,6 +1273,7 @@ mod tests {
             source: RefSource::Branch("develop".to_string()),
             git_ref: "develop".to_string(),
             commit_sha: None,
+            fork: None,
         };
         assert_eq!(resolved.detailed_description(), "branch 'develop'");
     }
@@ -1241,7 +1296,81 @@ mod tests {
             owner: "wp-media".to_string(),
             repo: "wp-rocket".to_string(),
             html_url: None,
+            head_label: Some(format!("wp-media:{head_branch}")),
+            head_repo_full_name: Some("wp-media/wp-rocket".to_string()),
+            is_cross_repository: false,
         }
+    }
+
+    /// A fork PR (head in another repository) whose label and repo are
+    /// `label` / `head_repo` (`None` = omitted by GitHub).
+    fn make_fork_pr(label: Option<&str>, head_repo: Option<&str>) -> crate::github::PullRequest {
+        crate::github::PullRequest {
+            head_label: label.map(str::to_string),
+            head_repo_full_name: head_repo.map(str::to_string),
+            is_cross_repository: true,
+            ..make_pr(1177, "develop", Some("a219de9"))
+        }
+    }
+
+    #[test]
+    fn from_pull_request_same_repo_has_no_fork_and_keeps_the_branch() {
+        let resolved = ResolvedRef::from_pull_request(&make_pr(9187, "fix/x", None), "pr:9187");
+        assert_eq!(resolved.fork, None);
+        assert_eq!(resolved.git_ref, "fix/x");
+        assert_eq!(resolved.detailed_description(), "PR #9187 (branch: fix/x)");
+    }
+
+    #[test]
+    fn from_pull_request_fork_uses_the_label_and_records_the_fork() {
+        let pr = make_fork_pr(
+            Some("mauroTabsSpaces:develop"),
+            Some("mauroTabsSpaces/imagify-plugin"),
+        );
+        let resolved = ResolvedRef::from_pull_request(&pr, "pr:1177");
+        assert_eq!(
+            resolved.fork,
+            Some(ForkInfo {
+                head_repo: Some("mauroTabsSpaces/imagify-plugin".to_string()),
+                head_label: Some("mauroTabsSpaces:develop".to_string()),
+            })
+        );
+        // Never the bare `develop`, which names the base repo's branch.
+        assert_eq!(resolved.git_ref, "mauroTabsSpaces:develop");
+        assert_eq!(resolved.commit_sha.as_deref(), Some("a219de9"));
+        assert_eq!(
+            resolved.detailed_description(),
+            "PR #1177 (fork: mauroTabsSpaces:develop)"
+        );
+    }
+
+    #[test]
+    fn from_pull_request_deleted_fork_is_still_a_fork() {
+        let resolved =
+            ResolvedRef::from_pull_request(&make_fork_pr(Some("gone:develop"), None), "pr:1177");
+        let fork = resolved.fork.as_ref().expect("a deleted fork is a fork");
+        assert_eq!(fork.head_repo, None);
+        assert_eq!(resolved.git_ref, "gone:develop");
+        assert_eq!(
+            resolved.detailed_description(),
+            "PR #1177 (fork: gone:develop)"
+        );
+    }
+
+    #[test]
+    fn from_pull_request_fork_without_label_falls_back_to_the_head_branch() {
+        let resolved = ResolvedRef::from_pull_request(&make_fork_pr(None, None), "pr:1177");
+        assert_eq!(
+            resolved.fork,
+            Some(ForkInfo {
+                head_repo: None,
+                head_label: None
+            })
+        );
+        assert_eq!(resolved.git_ref, "develop");
+        // Still labelled a fork: the branch name alone must not read as the
+        // base repo's branch.
+        assert_eq!(resolved.detailed_description(), "PR #1177 (fork: develop)");
     }
 
     #[test]
@@ -1286,6 +1415,7 @@ mod tests {
             source: RefSource::Tag("v1.0.0".to_string()),
             git_ref: "v1.0.0".to_string(),
             commit_sha: None,
+            fork: None,
         };
         assert_eq!(resolved.detailed_description(), "tag 'v1.0.0'");
     }
@@ -1297,6 +1427,7 @@ mod tests {
             source: RefSource::Commit("a1b2c3d4e5f6".to_string()),
             git_ref: "a1b2c3d4e5f6".to_string(),
             commit_sha: Some("a1b2c3d4e5f6".to_string()),
+            fork: None,
         };
         assert_eq!(resolved.detailed_description(), "commit a1b2c3d");
     }
@@ -1525,6 +1656,7 @@ mod tests {
             source: RefSource::Tag("v1".into()),
             git_ref: "v1".into(),
             commit_sha: None,
+            fork: None,
         };
         assert_eq!(resolved.to_build_source(), BuildSource::Tag("v1".into()));
         assert_eq!(resolved.into_build_source(), BuildSource::Tag("v1".into()));

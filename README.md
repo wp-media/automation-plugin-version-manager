@@ -58,7 +58,7 @@ version from its tag instead, e.g. `apvm build imagify tag:v2.3.0`.
 ## Requirements
 
 - [**Rust**](https://www.rust-lang.org/tools/install) ≥ 1.96.1 (2024 edition)
-- **Git** installed and in `PATH`
+- **Git** installed and in `PATH` (≥ 2.31 for private repositories: apvm passes the token through `GIT_CONFIG_COUNT`)
 - **GitHub authentication** for private repositories (optional for public). The tool auto-detects tokens from multiple sources (config file, environment variables, `gh` CLI)
 - Plugin-specific build tools (npm, composer, gulp, rsync, zip, etc.) as needed (try `apvm info [plugin-name]` to learn more about a specific plugin)
 - For site deployment: the OpenSSH client, and on each server key-based SSH, POSIX `sh`, WP-CLI and, when the plugin files belong to another user, password-less `sudo` ([details](.claude/skills/apvm-cli/references/sites.md#requirements))
@@ -489,6 +489,19 @@ cargo test -p apvm
 # Node.js tests (Vitest)
 npm test
 ```
+
+### Local setup and pitfalls
+
+Beyond [Requirements](#requirements) and the [addon build prerequisites](crates/napi/README.md#requirements), a full local run needs:
+
+- **Native build:** `build-essential pkg-config libssl-dev`, plus `perl` and `make`: `--all-features` (as in the validation suite's clippy) turns on `vendored-openssl`, which compiles OpenSSL.
+- **Plugin builds** (live build tests; `gulp-cli` only for BackWPup builds): `composer` (`COMPOSER_MEMORY_LIMIT=-1` if it runs out of memory), `npm install --global gulp-cli`, `bash curl rsync zip unzip`, and PHP with `zip curl mbstring xml openssl`.
+- **E2E sites harness:** Docker Engine with the compose plugin, `shellcheck` (CI lints every harness script); details in [tests/e2e/sites](tests/e2e/sites/README.md). `sqlite3` helps to inspect a cache's `apvm.db`.
+
+Tests that build live from GitHub (napi [`__tests__/apvm.test.ts`](__tests__/apvm.test.ts): the wp-rocket and imagify builds and the wp-rocket `warmCache`; Rust `imagify_build_e2e`, `#[ignore]`d, run with `--ignored`):
+
+- A "Couldn't connect to server" is usually a network drop: probe (`curl --connect-timeout 6` to github.com and another host) and re-run before debugging.
+- Imagify's build resolves `roave/security-advisories` `dev-master`, which conflicts with unpatched PHP releases (at writing: needs ≥ 8.2.36, 8.3.37, 8.4.28 or 8.5.13; the bound moves with new advisories). The napi test takes ≈ 480 s of its 600 s limit, so it can time out under load: re-run it alone; never skip or loosen it.
 
 ## Key Dependencies
 

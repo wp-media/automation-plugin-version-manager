@@ -251,8 +251,9 @@ impl BuildOutput {
 
     /// Get a human-readable description of what was built.
     ///
-    /// For PRs this includes the resolved branch name:
+    /// For PRs this includes the resolved branch name (a fork's label):
     /// - `"PR #123 (branch: feature/foo) @ a1b2c3d"`
+    /// - `"PR #1177 (fork: owner:develop) @ a219de9"`
     /// - `"branch 'develop' @ e4f5g6h"`
     pub fn description(&self) -> String {
         format!(
@@ -590,8 +591,10 @@ fn storable_version(version: &str) -> Option<String> {
 ///
 /// # Errors
 ///
-/// [`Error::Git`] when the ref is missing or the checkout fails.
+/// [`Error::Git`] when the ref is missing or the checkout fails, or when
+/// `resolved` is a fork PR ([`refuse_fork_pull_request`]).
 async fn checkout_resolved(repo: &Repository, resolved: &ResolvedRef) -> Result<()> {
+    refuse_fork_pull_request(resolved)?;
     match &resolved.source {
         RefSource::Branch(_) | RefSource::PullRequest(_) => {
             repo.checkout_origin_branch(&resolved.git_ref).await
@@ -604,6 +607,32 @@ async fn checkout_resolved(repo: &Repository, resolved: &ResolvedRef) -> Result<
         // Releases are downloaded, never cloned; kept total for safety.
         RefSource::Release(_) => repo.checkout(&resolved.git_ref).await,
     }
+}
+
+/// Refuse to check out a fork PR (`resolved.fork` set).
+///
+/// Its head branch is not on origin, and checking out a same-named origin
+/// branch would build the wrong code under the PR's name. Interim guard until
+/// PRs are checked out from `refs/pull/<N>/head`: called at the top of
+/// `run_clone_build` (before cloning) and again in `checkout_resolved`.
+///
+/// # Errors
+///
+/// [`Error::Git`] naming the PR and the fork (label, else repo) when
+/// `resolved` is a fork PR; `Ok(())` otherwise.
+fn refuse_fork_pull_request(resolved: &ResolvedRef) -> Result<()> {
+    let Some(fork) = &resolved.fork else {
+        return Ok(());
+    };
+    let origin = fork
+        .head_label
+        .as_deref()
+        .or(fork.head_repo.as_deref())
+        .unwrap_or("deleted or unknown repository");
+    Err(Error::Git(format!(
+        "{} comes from a fork ({origin}); building fork PRs is not supported yet",
+        resolved.source.description()
+    )))
 }
 
 /// Human-readable branch label derived from the resolved source, used for
@@ -654,6 +683,21 @@ fn detect_version_from_files(
         std::fs::write(&dest, bytes).ok()?;
     }
     builder.detect_version(tmp.path()).ok().flatten()
+}
+
+/// The token git operations on `project` authenticate with: only for a
+/// private project.
+///
+/// Git sends the token on every request, and GitHub refuses a bad token even
+/// for a public repository (which it serves anonymously), so a stale token
+/// must not break public builds. The API client still uses the token.
+///
+/// # Arguments
+///
+/// * `project` - The project being built
+/// * `token` - The configured GitHub token, if any
+fn git_token<'t>(project: &Project, token: Option<&'t str>) -> Option<&'t str> {
+    token.filter(|_| project.is_private)
 }
 
 /// Re-point delivered artifacts at their canonical in-cache paths.
@@ -782,7 +826,9 @@ impl<'a> BuildCommand<'a> {
     /// 5. Pre-clone cache fast path (`try_cache_fast_path`) — a full hit
     ///    returns here without cloning.
     /// 6. Clone → checkout → build → collect (`run_clone_build`), which also
-    ///    does post-checkout partial reuse and best-effort cache warming.
+    ///    does post-checkout partial reuse and best-effort cache warming. A
+    ///    fork PR is refused there before cloning (interim, until fork
+    ///    support lands).
     ///
     /// # Warm mode
     ///
@@ -1093,8 +1139,10 @@ impl<'a> BuildCommand<'a> {
                     phase: BuildPhase::Preflight,
                     message: format!("Resolving '{git_ref}' against remote"),
                 });
-                let remote =
-                    RemoteGit::new(&project_info.repo_url, self.config.github_token.as_deref());
+                let remote = RemoteGit::new(
+                    &project_info.repo_url,
+                    git_token(project_info, self.config.github_token.as_deref()),
+                );
                 let resolver =
                     RefResolver::new(self.github, &project_info.owner, &project_info.repo)
                         .with_remote(remote);
@@ -1134,6 +1182,12 @@ impl<'a> BuildCommand<'a> {
     /// in the (still-live) workspace only long enough for the best-effort warm
     /// to copy them into the cache, and the returned artifacts are then
     /// re-pointed at their canonical in-cache paths.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Git`] for a fork PR, before any clone or progress event
+    /// (`refuse_fork_pull_request`); otherwise any clone, checkout, build,
+    /// collect or cache error.
     async fn run_clone_build(
         &self,
         request: &BuildRequest,
@@ -1142,6 +1196,9 @@ impl<'a> BuildCommand<'a> {
         reporter: &dyn ProgressReporter,
         warm_cache: bool,
     ) -> Result<BuildOutput> {
+        // Fail before cloning; `checkout_resolved` checks again (defense in
+        // depth).
+        refuse_fork_pull_request(&resolved)?;
         let output_dir = request.output_dir.as_path();
         let builder = project_info.builder.as_ref();
         let variants = request.variant_refs();
@@ -1150,7 +1207,7 @@ impl<'a> BuildCommand<'a> {
         let workspace = BuildWorkspace::new(
             &project_info.name,
             &project_info.repo_url,
-            self.config.github_token.as_deref(),
+            git_token(project_info, self.config.github_token.as_deref()),
         )?;
 
         reporter.report(&BuildEvent::PhaseStarted {
@@ -1434,6 +1491,7 @@ impl<'a> BuildCommand<'a> {
                             source: RefSource::Release(value.to_string()),
                             git_ref: value.to_string(),
                             commit_sha: None,
+                            fork: None,
                         }));
                     }
                     _ => {
@@ -1477,13 +1535,9 @@ impl<'a> BuildCommand<'a> {
 
         match pr_result {
             Ok(pr) => {
-                tracing::info!(
-                    "PR #{} found: '{}' (branch: {})",
-                    pr_number,
-                    pr.title,
-                    pr.head_branch
-                );
-                Ok(Some(ResolvedRef::from_pull_request(&pr, trimmed)))
+                let resolved = ResolvedRef::from_pull_request(&pr, trimmed);
+                tracing::info!("{} found: '{}'", resolved.detailed_description(), pr.title);
+                Ok(Some(resolved))
             }
             Err(e) => {
                 if is_explicit {
@@ -1548,6 +1602,7 @@ impl<'a> BuildCommand<'a> {
                     source: RefSource::Release(input.to_string()),
                     git_ref: input.to_string(),
                     commit_sha: None,
+                    fork: None,
                 }));
             }
             Ok(None) => {
@@ -1584,6 +1639,7 @@ impl<'a> BuildCommand<'a> {
                     source: RefSource::Release(variant.clone()),
                     git_ref: variant,
                     commit_sha: None,
+                    fork: None,
                 }))
             }
             Ok(None) => {
@@ -1668,6 +1724,7 @@ impl<'a> BuildCommand<'a> {
             source: RefSource::Release(release.tag_name.clone()),
             git_ref: release.tag_name,
             commit_sha: None,
+            fork: None,
         }))
     }
 
@@ -1728,6 +1785,7 @@ impl<'a> BuildCommand<'a> {
                 source: RefSource::Release(tag.to_string()),
                 git_ref: tag.to_string(),
                 commit_sha: None,
+                fork: None,
             },
         });
 
@@ -1948,6 +2006,7 @@ impl<'a> BuildCommand<'a> {
             source: RefSource::Release(tag.to_string()),
             git_ref: tag.to_string(),
             commit_sha: None,
+            fork: None,
         };
 
         let variants_built = variants_built(&artifacts);
@@ -2261,6 +2320,7 @@ mod tests {
             source: RefSource::Commit(TEST_SHA.to_string()),
             git_ref: TEST_SHA.to_string(),
             commit_sha: Some(TEST_SHA.to_string()),
+            fork: None,
         }
     }
 
@@ -2675,6 +2735,15 @@ mod tests {
         );
     }
 
+    #[test]
+    fn git_operations_get_the_token_for_private_projects_only() {
+        let mut project = single_output_project("p", Box::new(TestBuilder));
+        assert_eq!(git_token(&project, Some("ghp_x")), None, "public");
+        project.is_private = true;
+        assert_eq!(git_token(&project, Some("ghp_x")), Some("ghp_x"));
+        assert_eq!(git_token(&project, None), None);
+    }
+
     #[tokio::test]
     async fn test_private_repo_fails_without_token() {
         // Setup: Create registry with a PRIVATE project
@@ -3069,6 +3138,7 @@ mod tests {
                 source,
                 git_ref: branch.to_string(),
                 commit_sha: Some(commit.to_string()),
+                fork: None,
             },
             commit: commit.to_string(),
             commit_short: commit[..7].to_string(),
@@ -3279,6 +3349,7 @@ mod tests {
             source,
             git_ref: git_ref.to_string(),
             commit_sha: None,
+            fork: None,
         }
     }
 
@@ -3446,7 +3517,8 @@ mod tests {
         let origin = make_remote_repo();
         git(
             origin.path(),
-            &["branch", "deadbeef", "main"],
+            // Not HEAD's commit, so a wrong checkout of it moves HEAD.
+            &["branch", "deadbeef", "v1.0.0"],
             "2025-01-01T00:00:00",
         );
         assert!(
@@ -3468,6 +3540,7 @@ mod tests {
             source: RefSource::Commit(input.to_string()),
             git_ref: input.to_string(),
             commit_sha: Some(input.to_string()),
+            fork: None,
         }
     }
 
@@ -3487,6 +3560,119 @@ mod tests {
             "{err}"
         );
         assert_eq!(repo.get_head_commit().await.unwrap(), head_before);
+    }
+
+    /// A fork PR resolved without a label: its `git_ref` is the head branch
+    /// name, which here also names an origin branch (`deadbeef`).
+    fn fork_pr_named_like_origin_branch(fork: crate::git::ForkInfo) -> ResolvedRef {
+        ResolvedRef {
+            input: "pr:1177".to_string(),
+            source: RefSource::PullRequest(1177),
+            git_ref: "deadbeef".to_string(),
+            commit_sha: Some("a219de9".to_string()),
+            fork: Some(fork),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fork_pr_never_checks_out_a_same_named_origin_branch() {
+        // V3: origin's `deadbeef` branch must not be built as the fork's PR.
+        use crate::git::testutil::git_stdout;
+        let (_origin, _holder, repo) = clone_with_hex_named_branch().await;
+        let head_before = repo.get_head_commit().await.unwrap();
+        assert_ne!(
+            git_stdout(repo.path(), &["rev-parse", "refs/remotes/origin/deadbeef"]),
+            head_before,
+            "fixture precondition: the branch is not HEAD's commit"
+        );
+        let resolved = fork_pr_named_like_origin_branch(crate::git::ForkInfo {
+            head_repo: None,
+            head_label: None,
+        });
+
+        let err = checkout_resolved(&repo, &resolved).await.unwrap_err();
+
+        assert!(matches!(err, Error::Git(_)), "{err:?}");
+        assert_eq!(
+            err.to_string(),
+            "Git error: PR #1177 comes from a fork (deleted or unknown repository); \
+             building fork PRs is not supported yet"
+        );
+        assert_eq!(repo.get_head_commit().await.unwrap(), head_before);
+        assert_ne!(repo.current_branch().await.unwrap(), "deadbeef");
+    }
+
+    /// Counts reported events, to prove nothing started.
+    #[derive(Default)]
+    struct CountingReporter(std::sync::atomic::AtomicUsize);
+
+    impl ProgressReporter for CountingReporter {
+        fn report(&self, _: &BuildEvent) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn run_clone_build_refuses_a_fork_pr_before_cloning() {
+        // The repo URL doesn't exist: reaching the clone would fail with a
+        // clone error and report a `Clone` phase first.
+        let missing = TempDir::new().unwrap();
+        let mut project = single_output_project("test", Box::new(TestBuilder));
+        project.repo_url = format!("file://{}/nope.git", missing.path().display());
+        let mut registry = ProjectRegistry::new();
+        registry.register(project);
+        let config = Config::new(missing.path().join("cache"));
+        let github = GitHubClient::anonymous().unwrap();
+        let cmd = BuildCommand::new(&github, &registry, &config, None);
+        let out = TempDir::new().unwrap();
+        let request = BuildRequest::new("test", "pr:1177", out.path());
+        let resolved = fork_pr_named_like_origin_branch(crate::git::ForkInfo {
+            head_repo: None,
+            head_label: Some("me:develop".to_string()),
+        });
+        let reporter = CountingReporter::default();
+
+        let err = cmd
+            .run_clone_build(
+                &request,
+                registry.get("test").unwrap(),
+                resolved,
+                &reporter,
+                false,
+            )
+            .await
+            .unwrap_err();
+
+        assert!(
+            err.to_string().contains("comes from a fork (me:develop)"),
+            "{err}"
+        );
+        assert_eq!(reporter.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn refuse_fork_pull_request_names_the_label_else_the_repo() {
+        let message = |head_label: Option<&str>, head_repo: Option<&str>| {
+            let fork = crate::git::ForkInfo {
+                head_label: head_label.map(str::to_string),
+                head_repo: head_repo.map(str::to_string),
+            };
+            refuse_fork_pull_request(&fork_pr_named_like_origin_branch(fork))
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(message(Some("me:develop"), Some("me/r")).contains("(me:develop)"));
+        assert!(message(None, Some("me/r")).contains("(me/r)"));
+        // Same-repo PRs and other sources pass.
+        assert!(refuse_fork_pull_request(&unverified_commit("deadbeef")).is_ok());
+        let same_repo = ResolvedRef {
+            fork: None,
+            ..fork_pr_named_like_origin_branch(crate::git::ForkInfo {
+                head_repo: None,
+                head_label: None,
+            })
+        };
+        assert!(refuse_fork_pull_request(&same_repo).is_ok());
     }
 
     #[tokio::test]

@@ -1,5 +1,6 @@
 //! Git operations.
 
+mod auth;
 mod command;
 mod local;
 mod remote;
@@ -13,13 +14,13 @@ mod workspace;
 pub(crate) use command::tokio_command;
 pub use command::{REPOSITORY_ENV_VARS, command, isolate};
 pub use local::{
-    LARGE_UNTRACKED_BYTES, LARGE_UNTRACKED_FILES, LocalRepo, Overlay, OverlayStats, OverlayWarning,
-    safe_relative,
+    LARGE_UNTRACKED_BYTES, LARGE_UNTRACKED_FILES, LocalRef, LocalRepo, Overlay, OverlayStats,
+    OverlayWarning, safe_relative,
 };
 pub use remote::{RemoteGit, RemoteRefs};
 pub use repository::Repository;
 pub(crate) use resolver::expand_commit;
-pub use resolver::{RefResolver, RefSource, ResolvedRef, is_prerelease_tag};
+pub use resolver::{ForkInfo, RefResolver, RefSource, ResolvedRef, is_prerelease_tag};
 pub use token::{
     KNOWN_TOKEN_PREFIXES, ResolvedToken, TokenSource, is_valid_token_format, resolve_github_token,
 };

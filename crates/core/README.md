@@ -64,8 +64,10 @@ apvm-core/src/
 │   ├── cache.rs        Artifact-cache decisions (lookups, reuse, warming)
 │   └── mod.rs          Re-exports
 ├── git/            Git operations
+│   ├── auth.rs         Token auth for HTTPS git through the command's environment only
 │   ├── command.rs      `git` isolated from the caller's repository (location variables such as GIT_DIR removed)
 │   ├── local.rs        LocalRepo: a developer's clone, opened read-only for local builds
+│   ├── local/resolve.rs  LocalRepo::resolve (local ref → LocalRef)
 │   ├── remote.rs       Remote queries without a clone (pre-clone ref resolution)
 │   ├── repository.rs   Low-level git commands
 │   ├── resolver.rs     RefResolver (ref → ResolvedRef), tag keywords, is_prerelease_tag
@@ -329,9 +331,13 @@ Low-level git command wrapper. Executes `git` through the [child-process layer](
 
 Operations: clone, fetch, checkout, get commit SHA, list tags, list branches.
 
+**Token authentication** (`*_with_token`, `fetch_pull_head`, and `RemoteGit` with a token; HTTPS only; `BuildCommand` passes the token to git for private projects only, since GitHub refuses a bad token even on a public repository): the token is never put in a URL, a command argument or a file. Each git command gets it through its own environment as `GIT_CONFIG_COUNT` entries, which needs git ≥ 2.31 (probed once; an older git is refused): an `http.https://<host>/.extraheader` `Authorization: Basic base64(x-access-token:<token>)` header for the remote's configured host, `followRedirects=false` for that host (a redirect would carry the header to another host, so a redirected remote fails), and an empty `credential.helper` (no helper sees or stores it), with `GIT_TERMINAL_PROMPT=0` and an empty `GIT_ASKPASS` so a rejected token fails without prompting (with a "token was rejected" hint). Entries a caller already passes in `GIT_CONFIG_COUNT` are kept. Errors are redacted (raw and base64 token). Implemented in `git::auth`.
+
 ### `LocalRepo`
 
 A developer's local clone, for local builds. `LocalRepo::open(path)` makes `path` absolute (`std::path::absolute`, no Windows `\\?\` prefix), requires a directory inside a git work tree (not bare, not inside `.git`) and returns its root (`rev-parse --show-toplevel`; a subdirectory or linked worktree resolves to its work-tree root), which must be absolute and valid UTF-8. Never writes to the repository: read-only plumbing with `GIT_OPTIONAL_LOCKS=0` (and `LC_ALL=C`, so git's messages can be matched: a `safe.directory` refusal keeps git's fix command). Errors: `Error::LocalRepo { path, reason }`.
+
+`LocalRepo::resolve(git_ref)` → `LocalRef { source, sha }` (full commit SHA; `source` is `RefSource::Branch`/`Tag`/`Commit`, never a PR or release). `branch:X` → exactly `refs/heads/X`; `tag:X` → exactly `refs/tags/X` (peeled); existence is checked with `show-ref --verify`, so a branch literally named `refs/tags/X` never answers. `commit:X` (7–64 hex) → the commit object (objects only, like remote builds: a ref spelled like it never answers). Bare `X` → tag, else branch, else any revision git resolves to a commit (`HEAD`, `HEAD~2`, `origin/x`, a short SHA): **tag > branch > commit**, while remote builds try a hex-looking name as a commit first; a full 40/64-hex SHA is always the object. Peeling is `rev-parse --verify --quiet --end-of-options <rev>^{commit}`; its `git` calls also set `GIT_NO_LAZY_FETCH=1` (`commit:` lists local objects only, so never fetches). Refused before git, as `Error::Git` with a hint to build PRs without the local repo: `pr:`, `release:`, `tag:` keywords, unknown prefixes, empty input, a leading `-`, control characters, invalid branch/tag names. A missing ref is `Error::RefNotFound`, naming the repository. User input in messages is escaped.
 
 ### `RefResolver`
 
@@ -339,13 +345,15 @@ Resolves a user-provided ref string (e.g., `"pr:123"`, `"develop"`, `"tag:latest
 
 ```rust,ignore
 pub struct ResolvedRef {
-    pub source: RefSource,    // PR, Branch, Tag, Commit, Release
-    pub branch: String,       // The branch/ref checked out
-    pub commit: String,       // Full SHA
-    pub commit_short: String, // 7-char SHA
-    pub description: String,  // Human-readable (e.g., "PR #123 @ a1b2c3d")
+    pub input: String,              // As typed (e.g., "pr:123")
+    pub source: RefSource,          // PR, Branch, Tag, Commit, Release
+    pub git_ref: String,            // Branch/tag/SHA; a fork PR's `owner:branch` label
+    pub commit_sha: Option<String>, // Full SHA, when known before cloning
+    pub fork: Option<ForkInfo>,     // Fork PRs (or unknown head repo): head repo + label
 }
 ```
+
+`detailed_description()` reads `PR #123 (branch: feature/x)` or, for a fork, `PR #1177 (fork: owner:branch)`.
 
 ### Tag Keywords
 
@@ -423,7 +431,7 @@ pub struct BuildOutput {
 ```
 
 Helper methods: `description()` renders a human-readable summary (e.g.
-`PR #123 @ a1b2c3d`), and `from_cache()` is `true` when every delivered
+`PR #123 (branch: feature/x) @ a1b2c3d`), and `from_cache()` is `true` when every delivered
 artifact came from the cache (a partial build is `false`).
 
 ## Cache Maintenance
