@@ -21,7 +21,7 @@
 #![allow(dead_code)]
 
 use std::ffi::OsStr;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 
@@ -164,6 +164,11 @@ impl Sandbox {
     }
 
     /// Run `binary` with `args`, feeding `stdin` and then closing it.
+    ///
+    /// The child may exit without reading `stdin` (see [`write_input`]);
+    /// judge that from its output. `stdin` is written before the output is
+    /// read, so keep it under the pipe buffer (64 KiB on Linux) whenever the
+    /// child reads it and also writes a lot, or both sides block.
     pub fn run_binary(&self, binary: &Path, args: &[&str], stdin: &str) -> Output {
         let mut child = spawn_retrying_busy(|| {
             self.command_for(binary)
@@ -175,12 +180,10 @@ impl Sandbox {
         })
         .expect("apvm must be spawnable");
         // Dropping the handle closes stdin, so a prompt sees EOF after `stdin`.
-        child
-            .stdin
-            .take()
-            .expect("piped stdin")
-            .write_all(stdin.as_bytes())
-            .expect("write stdin");
+        write_input(
+            &mut child.stdin.take().expect("piped stdin"),
+            stdin.as_bytes(),
+        );
         child.wait_with_output().expect("apvm must finish")
     }
 
@@ -193,6 +196,27 @@ impl Sandbox {
         let copy = bin_dir.join("apvm");
         std::fs::copy(APVM, &copy).expect("copy apvm binary");
         copy
+    }
+}
+
+/// Write `input` to a child's stdin, treating a closed pipe as "not read".
+///
+/// A child may legitimately exit without reading its input (e.g. `apvm`
+/// refusing a confirmation without a terminal), so the write races with its
+/// exit and fails with `EPIPE` when the exit wins. Rust ignores `SIGPIPE` in
+/// every binary it builds, test harnesses included, so that arrives as
+/// [`ErrorKind::BrokenPipe`] instead of killing the test; it is ignored, and
+/// the test judges the child by its output and exit status. Any other write
+/// error panics.
+///
+/// # Arguments
+///
+/// * `stdin` - The child's piped stdin
+/// * `input` - The bytes to write
+pub fn write_input(stdin: &mut impl Write, input: &[u8]) {
+    match stdin.write_all(input) {
+        Err(error) if error.kind() != ErrorKind::BrokenPipe => panic!("write stdin: {error}"),
+        _ => {}
     }
 }
 
