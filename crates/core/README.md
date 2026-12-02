@@ -64,6 +64,7 @@ apvm-core/src/
 │   ├── cache.rs        Artifact-cache decisions (lookups, reuse, warming)
 │   └── mod.rs          Re-exports
 ├── git/            Git operations
+│   ├── auth.rs         Token auth for HTTPS git through the command's environment only
 │   ├── command.rs      `git` isolated from the caller's repository (location variables such as GIT_DIR removed)
 │   ├── remote.rs       Remote queries without a clone (pre-clone ref resolution)
 │   ├── repository.rs   Low-level git commands
@@ -327,6 +328,8 @@ feature, a dev-dependency only).
 Low-level git command wrapper. Executes `git` through the [child-process layer](#child-processes).
 
 Operations: clone, fetch, checkout, get commit SHA, list tags, list branches.
+
+**Token authentication** (`*_with_token`, `fetch_pull_head`, and `RemoteGit` with a token; HTTPS only): the token is never put in a URL, a command argument or a file. Each git command gets it through its own environment as `GIT_CONFIG_COUNT` entries (git ≥ 2.31): an `http.https://<host>/.extraheader` `Authorization: Basic base64(x-access-token:<token>)` header limited to the remote's configured host, plus an empty `credential.helper` (no helper sees or stores it), with `GIT_TERMINAL_PROMPT=0` and an empty `GIT_ASKPASS` so a rejected token fails without prompting. Entries a caller already passes in `GIT_CONFIG_COUNT` are kept. Errors are redacted (raw and base64 token). Implemented in `git::auth`.
 
 ### `RefResolver`
 

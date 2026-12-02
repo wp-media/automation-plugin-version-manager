@@ -1,5 +1,6 @@
 //! Git operations.
 
+mod auth;
 mod command;
 mod remote;
 mod repository;
