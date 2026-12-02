@@ -1406,7 +1406,10 @@ fn parse_hidden_keeps_assume_unchanged_and_skip_worktree_paths() {
 }
 
 /// A `core.fsmonitor` hook in the user's config never runs: opening,
-/// resolving (`commit:` included) and snapshotting all disable it.
+/// resolving and snapshotting all disable it. (The `commit:` lookup's
+/// plumbing never calls the hook, so its line guards nothing by itself;
+/// `commit_lookups_are_built_like_every_source_command` in `resolve.rs`
+/// checks its routing.)
 #[cfg(unix)]
 #[tokio::test]
 async fn the_users_fsmonitor_hook_never_runs() {

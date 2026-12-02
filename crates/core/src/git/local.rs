@@ -143,7 +143,9 @@ fn git_at(dir: &Path) -> tokio::process::Command {
 /// [`git_at`] for reading the user's repository: lazy fetches are disabled
 /// too, so a partial clone's missing objects are never fetched into it, and
 /// so is its `core.fsmonitor` hook ([`FSMONITOR_OFF`]). Every git command
-/// apvm runs in the user's repository is built here.
+/// apvm runs in the user's repository is built here, `commit:` lookups
+/// included for consistency (their plumbing, `rev-parse --disambiguate`
+/// and `cat-file -t`, invokes neither the hook nor lazy fetches).
 fn source_git(dir: &Path) -> tokio::process::Command {
     let mut cmd = git_at(dir);
     cmd.env(NO_LAZY_FETCH.0, NO_LAZY_FETCH.1)

@@ -95,6 +95,15 @@ test_builder!(
 );
 test_builder!(AnonymousBuilder, "cat f > plugin.zip", vec![]);
 test_builder!(
+    EolBuilder,
+    "cat f g > plugin.zip; if [ -f u ]; then cat u >> plugin.zip; fi",
+    vec!["f"]
+);
+
+/// Packages `f`, then `g`, then `u` (when present), to compare their line
+/// endings.
+struct EolBuilder;
+test_builder!(
     CommittingBuilder,
     "cat f > plugin.zip && git -c user.email=b@b -c user.name=b commit -q --allow-empty -m moved",
     vec!["f"]
@@ -795,6 +804,126 @@ fn a_global_default_remote_name_in_a_child_process() {
         .status()
         .unwrap();
     assert!(status.success(), "the default-remote-name child failed");
+}
+
+/// Runs the test `child` (a no-op unless `flag` is set) in a child process
+/// with `flag` set, a global git config of `config` and, with
+/// `attributes`, that global attributes file at its default place
+/// (`$XDG_CONFIG_HOME/git/attributes`), and requires it to run and pass.
+/// A child process, as setting variables in this one would race the other
+/// tests.
+fn run_child_with_global_config(child: &str, flag: &str, config: &str, attributes: Option<&str>) {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("gitconfig");
+    std::fs::write(&path, config).unwrap();
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", child, "--test-threads=1"])
+        .env(flag, "1")
+        .env("GIT_CONFIG_GLOBAL", &path);
+    if let Some(attributes) = attributes {
+        let xdg = tmp.path().join("xdg");
+        std::fs::create_dir_all(xdg.join("git")).unwrap();
+        std::fs::write(xdg.join("git/attributes"), attributes).unwrap();
+        cmd.env("XDG_CONFIG_HOME", &xdg);
+    }
+    let out = cmd.output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "{child} failed or did not run:\n{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Runs in a child process ([`a_global_reject_shallow_in_a_child_process`])
+/// whose global git config sets `clone.rejectShallow`: a shallow source
+/// still builds a branch. A no-op in a normal run.
+#[tokio::test]
+async fn reject_shallow_child() {
+    if std::env::var_os("APVM_LOCAL_E2E_SHALLOW_CHILD").is_none() {
+        return;
+    }
+    let fx = fixture("upstream", false);
+    let parent = fx.repo.parent().unwrap();
+    let url = format!("file://{}", fx.repo.display());
+    git(parent, &["clone", "-q", "--depth", "1", &url, "shallow"]);
+    let shallow = parent.join("shallow");
+    git(&shallow, &["remote", "set-url", "origin", REGISTRY_URL]);
+    let fx = Fixture {
+        repo: shallow,
+        ..fx
+    };
+    let output = build(
+        &fx,
+        Box::new(SourceBuilder),
+        request(&fx, "main", false),
+        &Recorder::default(),
+    )
+    .await
+    .expect("a global clone.rejectShallow must not refuse a shallow source");
+    assert_eq!(delivered(&output), "three");
+}
+
+#[test]
+fn a_global_reject_shallow_in_a_child_process() {
+    run_child_with_global_config(
+        "reject_shallow_child",
+        "APVM_LOCAL_E2E_SHALLOW_CHILD",
+        "[clone]\n\trejectShallow = true\n",
+        None,
+    );
+}
+
+/// Runs in a child process ([`a_global_autocrlf_in_a_child_process`])
+/// whose global git config sets `core.autocrlf=true` and `core.eol=crlf`,
+/// and whose global attributes file sets `* text eol=crlf`: committed LF
+/// text (`f`, and `g` marked `text=auto`) is built with LF,
+/// and so are uncommitted edits of a CRLF work tree (the patch is
+/// normalized) and an LF untracked file. A no-op in a normal run.
+#[tokio::test]
+async fn autocrlf_child() {
+    if std::env::var_os("APVM_LOCAL_E2E_AUTOCRLF_CHILD").is_none() {
+        return;
+    }
+    let fx = fixture("repo", true);
+    std::fs::write(fx.repo.join(".gitattributes"), "g text=auto\n").unwrap();
+    std::fs::write(fx.repo.join("g"), "x\ny\n").unwrap();
+    std::fs::write(fx.repo.join("f"), "a\nb\n").unwrap();
+    git(&fx.repo, &["add", ".gitattributes", "f", "g"]);
+    git(&fx.repo, &["commit", "-qm", "lf"]);
+    let committed = build(
+        &fx,
+        Box::new(EolBuilder),
+        request(&fx, "HEAD", false),
+        &Recorder::default(),
+    )
+    .await
+    .expect("committed build");
+    assert_eq!(delivered(&committed), "a\nb\nx\ny\n");
+
+    // A work tree as autocrlf checks it out, plus an added line.
+    std::fs::write(fx.repo.join("f"), "a\r\nb\r\nc\r\n").unwrap();
+    std::fs::write(fx.repo.join("u"), "u\n").unwrap();
+    std::fs::remove_dir_all(&fx.out).unwrap();
+    let uncommitted = build(
+        &fx,
+        Box::new(EolBuilder),
+        request(&fx, "HEAD", true),
+        &Recorder::default(),
+    )
+    .await
+    .expect("uncommitted build");
+    assert_eq!(delivered(&uncommitted), "a\nb\nc\nx\ny\nu\n");
+}
+
+#[test]
+fn a_global_autocrlf_in_a_child_process() {
+    run_child_with_global_config(
+        "autocrlf_child",
+        "APVM_LOCAL_E2E_AUTOCRLF_CHILD",
+        "[core]\n\tautocrlf = true\n\teol = crlf\n",
+        Some("* text eol=crlf\n"),
+    );
 }
 
 #[tokio::test]

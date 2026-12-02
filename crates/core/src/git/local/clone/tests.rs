@@ -207,6 +207,45 @@ async fn a_failed_clone_is_an_error() {
     );
 }
 
+/// A non-shallow partial source clones fine, so a clone failing for
+/// another reason (here a non-empty destination) keeps git's error, with
+/// no partial-clone remedy.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unrelated_clone_failure_of_a_partial_source_gets_no_partial_hint() {
+    let upstream = source();
+    git(
+        upstream.path(),
+        &["config", "uploadpack.allowFilter", "true"],
+        DATE,
+    );
+    let holder = TempDir::new().expect("temp dir");
+    let url = file_url(&upstream);
+    git(
+        holder.path(),
+        &["clone", "-q", "--filter=blob:none", &url, "partial"],
+        DATE,
+    );
+    let repo = open(&holder.path().join("partial")).await;
+    assert!(repo.is_partial().await.expect("is_partial"));
+    let dest = holder.path().join("taken");
+    std::fs::create_dir(&dest).expect("mkdir");
+    std::fs::write(dest.join("x"), "x").expect("write");
+
+    let Err(err) = repo.clone_into(&dest).await else {
+        panic!("a clone into a non-empty directory must fail");
+    };
+
+    let Error::Git(message) = &err else {
+        panic!("expected Git, got {err:?}");
+    };
+    assert!(
+        message.contains("git clone of local repository") && message.contains("already exists"),
+        "{message}"
+    );
+    assert!(!message.contains("--refetch"), "{message}");
+}
+
 #[tokio::test]
 async fn check_out_in_refuses_anything_but_a_full_sha() {
     let dir = source();
@@ -360,6 +399,13 @@ async fn a_shallow_partial_source_gets_both_remedies() {
     assert!(reason.contains("could not be cloned"), "{reason}");
     assert!(
         reason.contains("--unshallow") && reason.contains("--refetch"),
+        "{reason}"
+    );
+    // One path mention (the error's own), no nested error text.
+    let message = err.to_string();
+    assert!(!message.contains("Git error"), "{message}");
+    assert!(
+        !reason.contains("git clone of local repository"),
         "{reason}"
     );
 }

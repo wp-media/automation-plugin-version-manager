@@ -51,10 +51,14 @@ const SHALLOW_PARTIAL_HINT: &str = "the repository is shallow and a partial clon
 const MISSING_MARK: char = '?';
 
 impl LocalRepo {
-    /// Clones this repository into `dest` with `git clone --no-hardlinks
-    /// --dissociate --no-checkout -- <root> <dest>`, without a token and
-    /// without fetching missing objects (`GIT_NO_LAZY_FETCH=1`), then
-    /// removes the clone's `origin`. The repository is only read.
+    /// Clones this repository into `dest` with `git -c
+    /// clone.rejectShallow=false clone --config core.autocrlf=false
+    /// --config core.eol=lf --config core.attributesFile= --no-hardlinks
+    /// --dissociate --no-checkout --origin origin -- <root> <dest>` (why
+    /// each: `CLONE_ARGS`),
+    /// without a token and without fetching missing objects
+    /// (`GIT_NO_LAZY_FETCH=1`), then removes the clone's `origin`. The
+    /// repository is only read.
     ///
     /// # Arguments
     /// * `dest` - A path that does not exist yet, with an existing parent;
@@ -64,9 +68,12 @@ impl LocalRepo {
     /// The clone, with no work tree checked out yet and no remote.
     ///
     /// # Errors
-    /// [`Error::Git`] when `dest` has no parent, git cannot be started, or
-    /// the clone or the remote removal exits non-zero (stderr included,
-    /// escaped); [`Error::Io`] when `dest` cannot be made absolute.
+    /// * [`Error::LocalRepo`] - the clone failed and the source is shallow
+    ///   and a partial clone (the cause), with the remedy.
+    /// * [`Error::Git`] - `dest` has no parent, git cannot be started, or
+    ///   the clone (otherwise) or the remote removal exits non-zero (stderr
+    ///   included, escaped).
+    /// * [`Error::Io`] - `dest` cannot be made absolute.
     pub async fn clone_into(&self, dest: &Path) -> Result<Repository> {
         let dest = std::path::absolute(dest)?;
         let parent = dest
@@ -82,8 +89,9 @@ impl LocalRepo {
         let mut cmd = source_git(parent);
         cmd.args(CLONE_ARGS).arg(&self.root).arg(&dest);
         let what = format!("git clone of local repository '{}'", shown(&self.root));
-        if let Err(e) = run(&mut cmd, &what).await {
-            return Err(self.clone_failure(e).await);
+        let out = output_of(&mut cmd, &what).await?;
+        if !out.status.success() {
+            return Err(self.clone_failure(&what, &stderr_of(&out)).await);
         }
         // Also drops every `branch.*.remote` pointing at it.
         let mut remove = git_at(&dest);
@@ -138,8 +146,9 @@ impl LocalRepo {
     }
 
     /// [`Error::LocalRepo`] for a clone that `what` (lacks …), with the
-    /// remedy for a shallow source or else for a partial clone; a failure to
-    /// tell which is returned instead.
+    /// remedy for a shallow, a shallow partial or else a partial source
+    /// ([`missing_hint`](Self::missing_hint)); a failure to tell which is
+    /// returned instead.
     async fn incomplete(&self, what: &str) -> Error {
         match self.missing_hint().await {
             Ok(hint) => local_error(&self.root, format!("{what}: {hint}")),
@@ -147,21 +156,24 @@ impl LocalRepo {
         }
     }
 
-    /// `failure` of `git clone`, as [`Error::LocalRepo`] with the remedy
-    /// when the source is partial (its transport, used for a shallow
-    /// source, can't send blobs it never fetched); unchanged otherwise or
-    /// when that can't be told.
-    async fn clone_failure(&self, failure: Error) -> Error {
-        match self.is_partial().await {
-            Ok(true) => match self.missing_hint().await {
-                Ok(hint) => local_error(
-                    &self.root,
-                    format!("could not be cloned ({failure}): {hint}"),
-                ),
-                Err(e) => e,
-            },
-            _ => failure,
+    /// The error for a failed `git clone` (`what`, with its escaped
+    /// `stderr`): [`Error::LocalRepo`] with [`SHALLOW_PARTIAL_HINT`] when
+    /// the source is shallow and a partial clone, the one case partiality
+    /// makes the clone fail (the transport git uses for a shallow source
+    /// can't send blobs it never fetched); otherwise, or when that can't be
+    /// told, the plain [`Error::Git`].
+    async fn clone_failure(&self, what: &str, stderr: &str) -> Error {
+        if self.is_shallow_and_partial().await {
+            let reason = format!("could not be cloned: {stderr}: {SHALLOW_PARTIAL_HINT}");
+            return local_error(&self.root, reason);
         }
+        Error::Git(format!("{what} failed: {stderr}"))
+    }
+
+    /// Whether this repository is shallow and a partial clone; `false` when
+    /// either check fails (only a hint depends on it).
+    async fn is_shallow_and_partial(&self) -> bool {
+        matches!(self.is_shallow().await, Ok(true)) && matches!(self.is_partial().await, Ok(true))
     }
 
     /// The remedy for missing objects: shallow and/or partial source, or
@@ -221,12 +233,34 @@ impl LocalRepo {
     }
 }
 
-/// `git clone` arguments before the source and destination. `--origin
-/// origin` overrides a user's `clone.defaultRemoteName`, so the remote to
-/// remove is always `origin`.
-const CLONE_ARGS: [&str; 8] = [
+/// `git clone` arguments before the source and destination.
+///
+/// `-c clone.rejectShallow=false` overrides a user's `true`, which would
+/// refuse every shallow source; it is a config key rather than
+/// `--no-reject-shallow` because a git without that option rejects it,
+/// while an unknown `-c` key is ignored. `--origin origin` overrides a
+/// user's `clone.defaultRemoteName`, so the remote to remove is always
+/// `origin`. `--config core.autocrlf=false`, `--config core.eol=lf` and
+/// `--config core.attributesFile=` (empty: no global attributes file, not
+/// even the default `$XDG_CONFIG_HOME/git/attributes`; portable, unlike
+/// `/dev/null`) are written into the clone's config, so a user's global
+/// `autocrlf=true`, `eol=crlf` (for `text`/`text=auto` paths) or
+/// attributes such as `* text eol=crlf` can't check text out with CRLF,
+/// which breaks shell build scripts and changes the artifact; a
+/// repository's own `.gitattributes` `eol=` rules still apply.
+/// The uncommitted patch matches, as `git diff-index` emits it in the
+/// committed (normalized) form.
+const CLONE_ARGS: [&str; 16] = [
+    "-c",
+    "clone.rejectShallow=false",
     "clone",
     "--quiet",
+    "--config",
+    "core.autocrlf=false",
+    "--config",
+    "core.eol=lf",
+    "--config",
+    "core.attributesFile=",
     "--no-hardlinks",
     "--dissociate",
     "--no-checkout",
@@ -256,16 +290,27 @@ fn config_found(out: &std::process::Output, key: &str) -> Result<bool> {
 /// [`Error::Git`] when it can't be started or exits non-zero (stderr
 /// included, escaped).
 async fn run(cmd: &mut tokio::process::Command, what: &str) -> Result<()> {
-    let out = crate::process::output(cmd)
-        .await
-        .map_err(|e| Error::Git(format!("Failed to execute {what}: {e}")))?;
+    let out = output_of(cmd, what).await?;
     if out.status.success() {
         return Ok(());
     }
-    Err(Error::Git(format!(
-        "{what} failed: {}",
-        printable(String::from_utf8_lossy(&out.stderr).trim())
-    )))
+    Err(Error::Git(format!("{what} failed: {}", stderr_of(&out))))
+}
+
+/// The output of `cmd`, described as `what` in errors, whatever its exit
+/// status.
+///
+/// # Errors
+/// [`Error::Git`] when it can't be started.
+async fn output_of(cmd: &mut tokio::process::Command, what: &str) -> Result<std::process::Output> {
+    crate::process::output(cmd)
+        .await
+        .map_err(|e| Error::Git(format!("Failed to execute {what}: {e}")))
+}
+
+/// `out`'s stderr, trimmed and escaped for messages.
+fn stderr_of(out: &std::process::Output) -> String {
+    printable(String::from_utf8_lossy(&out.stderr).trim())
 }
 
 /// The number of objects of commit `sha` (present in `clone`) that are
