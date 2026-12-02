@@ -235,6 +235,84 @@ fn info_unknown_plugin_fails_with_exit_1() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[test]
+fn build_shows_a_typed_project_and_version_escaped_and_cut() {
+    let sandbox = Sandbox::new();
+    let out = sandbox.run(&["build", "ab\u{1b}[31mc", "develop", "out"]);
+    assert_exit(&out, 1);
+    let all = format!("{}{}", stdout(&out), stderr(&out));
+    assert!(!all.contains('\u{1b}'), "{all:?}");
+    assert!(all.contains(r"Project not found: ab\u{1b}[31mc"), "{all}");
+    let huge = format!("1;{}", "9".repeat(5_000));
+    let args = [
+        "build",
+        "wp-rocket",
+        "develop",
+        "out",
+        "--ver",
+        huge.as_str(),
+    ];
+    let out = sandbox.run(&args);
+    assert_exit(&out, 1);
+    let shown = format!("  Version: 1;{}…\n", "9".repeat(62));
+    assert!(stdout(&out).contains(&shown), "{}", stdout(&out));
+    let all = format!("{}{}", stdout(&out), stderr(&out));
+    assert!(all.contains("unsupported characters"), "{all}");
+    assert!(all.len() < 2_000, "{all}");
+}
+
+#[test]
+fn build_shows_a_typed_ref_and_variants_escaped_and_cut() {
+    let sandbox = Sandbox::new();
+    let flood = "b".repeat(5_000);
+    let cut = format!("{}…", "b".repeat(apvm_core::git::MAX_SHOWN_REF_CHARS));
+    // Refused before any network access (`:` is not allowed in a ref, a PR
+    // number must be a number); the header and the error both show it.
+    for (git_ref, shown) in [
+        (
+            "x:dev\u{1b}[31mX".to_string(),
+            r"x:dev\u{1b}[31mX".to_string(),
+        ),
+        (
+            format!("pr:{flood}"),
+            format!(
+                "pr:{}…",
+                "b".repeat(apvm_core::git::MAX_SHOWN_REF_CHARS - 3)
+            ),
+        ),
+    ] {
+        let out = sandbox.run(&["build", "wp-rocket", git_ref.as_str(), "out"]);
+        assert_exit(&out, 1);
+        let all = format!("{}{}", stdout(&out), stderr(&out));
+        assert!(!all.contains('\u{1b}'), "{all:?}");
+        assert!(all.len() < 3_000, "{all}");
+        let header = format!("Building wp-rocket from {shown}\n");
+        assert!(stdout(&out).contains(&header), "{}", stdout(&out));
+    }
+    let out = sandbox.run(&["build", "wp-rocket", &format!("pr:{flood}"), "out"]);
+    let wanted = format!("Invalid PR number: '{cut}'");
+    assert!(stderr(&out).contains(&wanted), "{}", stderr(&out));
+    let variant = format!("a\u{1b}[31m{}", "z".repeat(5_000));
+    let args = [
+        "build",
+        "backwpup",
+        "x:y",
+        "out",
+        "--variants",
+        variant.as_str(),
+    ];
+    let out = sandbox.run(&args);
+    assert_exit(&out, 1);
+    let all = format!("{}{}", stdout(&out), stderr(&out));
+    assert!(!all.contains('\u{1b}'), "{all:?}");
+    assert!(all.len() < 3_000, "{all}");
+    let line = format!(
+        "  Variants: a\\u{{1b}}[31m{}…\n",
+        "z".repeat(apvm_sites::MAX_PRINTED_CHARS - 6)
+    );
+    assert!(stdout(&out).contains(&line), "{}", stdout(&out));
+}
+
+#[test]
 fn build_unknown_plugin_fails_before_resolving_the_reference() {
     let sandbox = Sandbox::new();
     let out = sandbox.run(&["build", "no-such-plugin", "develop", "out"]);

@@ -86,7 +86,7 @@ use super::{variants, version};
 use crate::error::{Error, Result};
 use crate::hints::PluginHints;
 use crate::package::{PluginPackage, VariantDetection};
-use crate::problem::{Problem, quoted};
+use crate::problem::{Problem, quoted, quoted_clipped};
 use crate::wp::{
     ActivationScope, DeactivateMode, InstallMode, Lookup, PluginList, PluginRow, PluginStatus,
     Slug, Subsite, SubsiteActivations,
@@ -865,9 +865,10 @@ fn check_selection(op: &Op, hints: &PluginHints) -> Result<()> {
         Op::Lifecycle {
             plugins: PluginSelection::Project(name),
             ..
-        } if hints.project(name).is_none() => {
-            Problem::new("project", format!("unknown apvm project {}", quoted(name)))
-        }
+        } if hints.project(name).is_none() => Problem::new(
+            "project",
+            format!("unknown apvm project {}", quoted_clipped(name)),
+        ),
         _ => return Ok(()),
     };
     Err(invalid_request(vec![problem]))
@@ -934,7 +935,7 @@ fn declared_build(source: &PackageSource, hints: &PluginHints) -> std::result::R
         return Ok(());
     };
     let Some(hint) = hints.project(project) else {
-        return Err(format!("unknown apvm project {}", quoted(project)));
+        return Err(format!("unknown apvm project {}", quoted_clipped(project)));
     };
     let Some(plugin) = hint.plugin(slug.as_str()) else {
         return Err(format!(
@@ -951,7 +952,7 @@ fn declared_build(source: &PackageSource, hints: &PluginHints) -> std::result::R
         Some(name) => Err(format!(
             "{} has no variant {} installing to {}",
             quoted(project),
-            quoted(name),
+            quoted_clipped(name),
             quoted(slug.as_str())
         )),
     }

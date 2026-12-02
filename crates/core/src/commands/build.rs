@@ -603,17 +603,19 @@ pub const SAFE_VERSION_CHARS: &str = "letters, digits, '.', '_', '+' or '-' (max
 
 /// Reject `version` unless [`is_safe_version`] accepts it.
 ///
-/// The rejected value is rendered with [`str::escape_debug`]: it is untrusted and
-/// may carry newlines or terminal escapes, which must not reach a log line or a
-/// TTY verbatim.
+/// The rejected value is untrusted: it may carry newlines or terminal escapes,
+/// which must not reach a log line or a TTY verbatim, and be of any length. It
+/// is cut to [`apvm_sites::MAX_PRINTED_CHARS`] characters (`…` marks a cut),
+/// then rendered with [`str::escape_debug`].
 pub(super) fn ensure_safe_version(project: &str, version: &str) -> Result<()> {
     if is_safe_version(version) {
         return Ok(());
     }
+    let (kept, cut) = apvm_sites::clipped(version);
     Err(Error::Build(format!(
-        "Version '{}' for project '{project}' contains unsupported characters. \
+        "Version '{}{cut}' for project '{project}' contains unsupported characters. \
          Use {SAFE_VERSION_CHARS}.",
-        version.escape_debug()
+        kept.escape_debug()
     )))
 }
 
@@ -1370,7 +1372,10 @@ impl<'a> BuildCommand<'a> {
             None => {
                 reporter.report(&BuildEvent::PhaseStarted {
                     phase: BuildPhase::Preflight,
-                    message: format!("Resolving '{git_ref}' against remote"),
+                    message: format!(
+                        "Resolving '{}' against remote",
+                        crate::git::shown_ref(git_ref)
+                    ),
                 });
                 let remote = RemoteGit::new(
                     &project_info.repo_url,
@@ -1697,9 +1702,12 @@ impl<'a> BuildCommand<'a> {
             Some((prefix, value)) if !value.is_empty() => {
                 match prefix.to_lowercase().as_str() {
                     "pr" => {
-                        let num = value
-                            .parse::<u64>()
-                            .map_err(|_| Error::Git(format!("Invalid PR number: '{value}'")))?;
+                        let num = value.parse::<u64>().map_err(|_| {
+                            Error::Git(format!(
+                                "Invalid PR number: '{}'",
+                                crate::git::shown_ref(value)
+                            ))
+                        })?;
                         (num, true)
                     }
                     "release" => {
@@ -1819,7 +1827,10 @@ impl<'a> BuildCommand<'a> {
     ) -> Result<Option<ResolvedRef>> {
         reporter.report(&BuildEvent::PhaseStarted {
             phase: BuildPhase::Preflight,
-            message: format!("Checking for release matching '{input}'"),
+            message: format!(
+                "Checking for release matching '{}'",
+                crate::git::shown_ref(input)
+            ),
         });
 
         // 1. Try exact match (e.g., input="v5.6.8" → tag "v5.6.8")
@@ -1931,8 +1942,9 @@ impl<'a> BuildCommand<'a> {
                     phase: BuildPhase::Preflight,
                 });
                 return Err(Error::Git(format!(
-                    "Unknown release keyword '{keyword}'. \
-                     Valid keywords: latest-stable, previous-stable, latest, previous-latest"
+                    "Unknown release keyword '{}'. \
+                     Valid keywords: latest-stable, previous-stable, latest, previous-latest",
+                    crate::git::shown_ref(keyword)
                 )));
             }
         };
@@ -2024,7 +2036,10 @@ impl<'a> BuildCommand<'a> {
         // Fetch the release from GitHub
         reporter.report(&BuildEvent::PhaseStarted {
             phase: BuildPhase::Preflight,
-            message: format!("Fetching release '{tag}' from {owner}/{repo}"),
+            message: format!(
+                "Fetching release '{}' from {owner}/{repo}",
+                crate::git::shown_ref(tag)
+            ),
         });
 
         let release = self
@@ -3306,6 +3321,19 @@ mod tests {
             err.contains("1.0\\n\\u{1b}[31mRED"),
             "error should show the escaped value: {err}"
         );
+    }
+
+    /// A refused value of any length is echoed cut, so it cannot flood a
+    /// terminal or a log line; the cut never splits an escape.
+    #[test]
+    fn test_ensure_safe_version_caps_a_long_rejected_value() {
+        let long = format!("{}\n{}", "9".repeat(63), "9".repeat(10_000));
+        let err = ensure_safe_version("backwpup", &long)
+            .expect_err("a long version must be rejected")
+            .to_string();
+        let shown = format!("'{}\\n…'", "9".repeat(63));
+        assert!(err.contains(&shown), "{err}");
+        assert!(err.len() < 300, "{err}");
     }
 
     #[test]

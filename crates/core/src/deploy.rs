@@ -76,7 +76,7 @@ pub enum DeployError {
     /// A variant the project does not have.
     #[error(
         "project '{project}' has no variant '{}' ({})",
-        printable(variant),
+        apvm_sites::printable_clipped(variant),
         choices(available)
     )]
     UnknownVariant {
@@ -88,7 +88,7 @@ pub enum DeployError {
         available: Vec<String>,
     },
     /// A variant given twice.
-    #[error("variant '{}' is given twice", printable(variant))]
+    #[error("variant '{}' is given twice", apvm_sites::printable_clipped(variant))]
     DuplicateVariant {
         /// The variant.
         variant: String,

@@ -32,7 +32,7 @@ use super::variants::{
 use crate::error::{Error, Result};
 use crate::hints::{PluginHint, PluginHints};
 use crate::inventory::{ResolvedServer, ResolvedSite};
-use crate::problem::{Problem, quoted};
+use crate::problem::{Problem, quoted_clipped};
 use crate::progress::{CommandEvent, SiteEvent, SiteReporter};
 use crate::remote::call::call;
 use crate::remote::steps::{StepOutput, Steps, split};
@@ -188,7 +188,10 @@ pub(crate) fn unknown_project(hints: &PluginHints, project: &str) -> Error {
         subject: "plugin selection".into(),
         problems: vec![Problem::new(
             "project",
-            format!("unknown apvm project {} (known: {known})", quoted(project)),
+            format!(
+                "unknown apvm project {} (known: {known})",
+                quoted_clipped(project)
+            ),
         )],
     }
 }

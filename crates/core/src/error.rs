@@ -48,8 +48,9 @@ pub enum Error {
     #[error("Project error: {0}")]
     Project(String),
 
-    /// Project not found error.
-    #[error("Project not found: {0}")]
+    /// Project not found error. The name comes from the caller: shown
+    /// cut and escaped ([`apvm_sites::printable_clipped`]).
+    #[error("Project not found: {}", apvm_sites::printable_clipped(.0))]
     ProjectNotFound(String),
 
     /// Private repository requires authentication.
@@ -193,8 +194,12 @@ pub enum Error {
     #[error("Build error: {0}")]
     Build(String),
 
-    /// No release found for a given tag.
-    #[error("No GitHub release found for tag '{tag}' in {repo}")]
+    /// No release found for a given tag (shown as typed: cut and escaped,
+    /// [`crate::git::shown_ref`]).
+    #[error(
+        "No GitHub release found for tag '{}' in {repo}",
+        crate::git::shown_ref(tag)
+    )]
     ReleaseNotFound {
         /// The tag that was looked up.
         tag: String,
@@ -208,9 +213,10 @@ pub enum Error {
          \n\
          Use a git reference instead:\n\
          \n\
-         - tag:{tag}       → Build from tag\n\
+         - tag:{}       → Build from tag\n\
          - branch:develop  → Build from branch\n\
-         - pr:123          → Build from pull request"
+         - pr:123          → Build from pull request",
+        crate::git::shown_ref(tag)
     )]
     ReleasesNotAvailable {
         /// The project name.
@@ -221,7 +227,8 @@ pub enum Error {
 
     /// No matching release assets found for the requested variants.
     #[error(
-        "No matching release assets found for tag '{tag}' in {repo}.\nAvailable assets: {available}"
+        "No matching release assets found for tag '{}' in {repo}.\nAvailable assets: {available}",
+        crate::git::shown_ref(tag)
     )]
     NoMatchingReleaseAssets {
         /// The tag that was looked up.
@@ -314,13 +321,10 @@ pub(crate) fn fork_origin(head_label: Option<&str>, head_repo: Option<&str>) -> 
     )
 }
 
-/// The most characters of a non-SHA commit value a message echoes.
-const MAX_ECHOED_CHARS: usize = 64;
-
 /// A commit for messages: a full SHA as its first 7 digits; anything else
-/// (a prefix, a typo) as given, so it reads as what was passed: control
-/// characters escaped, and cut to [`MAX_ECHOED_CHARS`] characters plus `…`
-/// (the value comes from the caller, of any length).
+/// (a prefix, a typo) as given, so it reads as what was passed,
+/// [`apvm_sites::printable_clipped`] (the value comes from the caller, of
+/// any length).
 ///
 /// # Arguments
 ///
@@ -331,13 +335,7 @@ fn short_commit(commit: &str) -> String {
     {
         return prefix.to_string();
     }
-    let kept: String = commit.chars().take(MAX_ECHOED_CHARS).collect();
-    let cut = kept.len() < commit.len();
-    format!(
-        "{}{}",
-        apvm_sites::printable(&kept),
-        if cut { "…" } else { "" }
-    )
+    apvm_sites::printable_clipped(commit)
 }
 
 #[cfg(test)]
@@ -372,6 +370,75 @@ mod tests {
             short_commit(&wide),
             format!("{}\\u{{202e}}…", "é".repeat(63))
         );
+    }
+
+    #[test]
+    fn release_errors_show_the_typed_tag_cut_and_escaped() {
+        let flood = "v".repeat(5_000);
+        let cut = format!("{}…", "v".repeat(crate::git::MAX_SHOWN_REF_CHARS));
+        let missing = Error::ReleaseNotFound {
+            tag: flood.clone(),
+            repo: "o/r".into(),
+        };
+        assert_eq!(
+            missing.to_string(),
+            format!("No GitHub release found for tag '{cut}' in o/r")
+        );
+        let none = Error::ReleasesNotAvailable {
+            project: "wp-rocket".into(),
+            tag: "v1\u{1b}".into(),
+        };
+        assert!(
+            none.to_string().contains("- tag:v1\\u{1b}       →"),
+            "{none}"
+        );
+        let assets = Error::NoMatchingReleaseAssets {
+            tag: "v1.0".into(),
+            repo: "o/r".into(),
+            available: "a.zip".into(),
+        };
+        assert_eq!(
+            assets.to_string(),
+            "No matching release assets found for tag 'v1.0' in o/r.\nAvailable assets: a.zip"
+        );
+        // Each message cuts a flood and escapes an ESC on its own.
+        for (tag, shown) in [
+            (flood.clone(), cut.clone()),
+            ("v1\u{1b}".into(), "v1\\u{1b}".into()),
+        ] {
+            let none = Error::ReleasesNotAvailable {
+                project: "wp-rocket".into(),
+                tag: tag.clone(),
+            };
+            let text = none.to_string();
+            assert!(text.contains(&format!("- tag:{shown}       →")), "{text}");
+            assert!(!text.contains('\u{1b}') && text.len() < 1_000, "{text}");
+            let assets = Error::NoMatchingReleaseAssets {
+                tag,
+                repo: "o/r".into(),
+                available: "a.zip".into(),
+            };
+            assert_eq!(
+                assets.to_string(),
+                format!(
+                    "No matching release assets found for tag '{shown}' in o/r.\nAvailable assets: a.zip"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn project_not_found_shows_the_name_escaped_and_cut() {
+        let plain = Error::ProjectNotFound("nope".into()).to_string();
+        assert_eq!(plain, "Project not found: nope");
+        let hostile = Error::ProjectNotFound("ab\u{1b}[31mc".into()).to_string();
+        assert_eq!(hostile, "Project not found: ab\\u{1b}[31mc");
+        let long = Error::ProjectNotFound("x".repeat(5_000)).to_string();
+        let cut = format!(
+            "Project not found: {}…",
+            "x".repeat(apvm_sites::MAX_PRINTED_CHARS)
+        );
+        assert_eq!(long, cut);
     }
 
     #[test]

@@ -19,7 +19,7 @@ use apvm_sites::ops::lock::MAX_LOCK_WAIT_SECS;
 use apvm_sites::ops::model::{PlanOptions, PluginSelection};
 use apvm_sites::ops::runner::{self, MAX_JOBS};
 use apvm_sites::wp::Slug;
-use apvm_sites::{Error, Problem, Targets, printable};
+use apvm_sites::{Error, Problem, Targets, printable_clipped};
 use clap::Args;
 
 /// Which sites a command works on (plan §5.1 TARGETS). clap refuses a
@@ -213,7 +213,8 @@ pub fn slugs(typed: &[String]) -> Result<Vec<Slug>, Error> {
 ///
 /// # Errors
 ///
-/// [`Error::InvalidInput`] naming every refused slug as typed (escaped).
+/// [`Error::InvalidInput`] naming every refused slug as typed (cut and
+/// escaped: [`printable_clipped`]).
 fn slugs_at(typed: &[String], location: &str) -> Result<Vec<Slug>, Error> {
     let mut slugs = Vec::with_capacity(typed.len());
     let mut problems = Vec::new();
@@ -222,7 +223,7 @@ fn slugs_at(typed: &[String], location: &str) -> Result<Vec<Slug>, Error> {
             Ok(slug) => slugs.push(slug),
             Err(error) => problems.extend(error.problems().iter().map(|problem| Problem {
                 location: location.into(),
-                message: format!("'{}' {}", printable(text), problem.message),
+                message: format!("'{}' {}", printable_clipped(text), problem.message),
             })),
         }
     }
@@ -449,5 +450,12 @@ mod tests {
             problems[1].message.starts_with(r"'a\u{7}' "),
             "{problems:?}"
         );
+        // A huge refused slug is shown cut, `…` marking the cut.
+        let typed = [format!("a!{}", "x".repeat(5_000))];
+        let error = slugs(&typed).unwrap_err();
+        let shown = format!("'a!{}…' ", "x".repeat(apvm_sites::MAX_PRINTED_CHARS - 2));
+        let message = &error.problems()[0].message;
+        assert!(message.starts_with(&shown), "{message}");
+        assert!(message.len() < 300, "{message}");
     }
 }

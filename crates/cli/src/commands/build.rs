@@ -348,15 +348,17 @@ impl BuildArgs {
         if self.warm_cache && self.output_was_explicit() {
             eprintln!(
                 "Note: output directory '{}' is ignored with --warm-cache (nothing is delivered)",
-                self.output.display()
+                printable(&self.output.to_string_lossy())
             );
         }
 
-        // 4. Show what we're doing.
+        // 4. Show what we're doing. Typed values are shown cut and escaped
+        //    (the reference is not resolved yet, the variants not checked).
+        let shown_ref = apvm_core::git::shown_ref(&job.git_ref);
         if self.warm_cache {
-            println!("Warming cache for {} from {}", self.plugin, job.git_ref);
+            println!("Warming cache for {} from {shown_ref}", self.plugin);
         } else {
-            println!("Building {} from {}", self.plugin, job.git_ref);
+            println!("Building {} from {shown_ref}", self.plugin);
         }
         // Only echo parameters that will actually be honored — one that was
         // just flagged as ignored above must not then appear here as if it
@@ -364,17 +366,23 @@ impl BuildArgs {
         if let Some(ref v) = job.version
             && !version_ignored
         {
-            // Echoed before the core validates it, so escape: a newline or
-            // terminal escape in `--ver` must not forge output lines or drive the
-            // TTY. Identity for every accepted version.
-            println!("  Version: {}", v.escape_debug());
+            // Echoed before the core validates it, so cut and escape: a newline
+            // or terminal escape in `--ver` must not forge output lines or drive
+            // the TTY, nor a huge value flood it. Identity for every accepted
+            // version (at most 64 safe characters).
+            println!("  Version: {}", apvm_sites::printable_clipped(v));
         }
         if !job.variants.is_empty() && !variants_ignored {
-            println!("  Variants: {}", job.variants.join(", "));
+            let shown: Vec<String> = job
+                .variants
+                .iter()
+                .map(|variant| apvm_sites::printable_clipped(variant))
+                .collect();
+            println!("  Variants: {}", shown.join(", "));
         }
         // Warming has no output directory to report.
         if !self.warm_cache {
-            println!("  Output: {}", job.output_dir.display());
+            println!("  Output: {}", printable(&job.output_dir.to_string_lossy()));
         }
         // The resolved reference (branch/tag/commit/PR/release) is printed once
         // it is known — inside the build, via the ReferenceResolved event — so
@@ -774,7 +782,9 @@ fn summary_description(result: &apvm_core::BuildOutput) -> String {
 /// its SHA in the description, and a `release` carries no commit at this stage.
 /// Control and invisible formatting characters are escaped
 /// ([`printable`]): a branch or fork label comes from GitHub, so it could
-/// otherwise reorder (U+202E) or recolor the terminal line.
+/// otherwise reorder (U+202E) or recolor the terminal line. Names are also
+/// cut ([`RefSource::description`]): a typed `release:<tag>` shows here
+/// before the release is known to exist.
 fn reference_line(resolved: &ResolvedRef) -> String {
     let description = printable(&resolved.detailed_description());
     match (&resolved.source, resolved.commit_sha.as_deref()) {
@@ -1326,6 +1336,32 @@ mod tests {
     fn reference_line_release_without_commit() {
         let r = resolved(RefSource::Release("v2.3.0".into()), "v2.3.0", None);
         assert_eq!(reference_line(&r), "release 'v2.3.0'");
+    }
+
+    #[test]
+    fn reference_line_cuts_and_escapes_a_typed_release_tag() {
+        // `release:<tag>` is shown before the release is known to exist.
+        let flood = "r".repeat(5_000);
+        let r = resolved(RefSource::Release(flood.clone()), &flood, None);
+        let cut = "r".repeat(apvm_core::git::MAX_SHOWN_REF_CHARS);
+        assert_eq!(reference_line(&r), format!("release '{cut}…'"));
+        let r = resolved(RefSource::Release("v1\u{1b}[31m".into()), "v1", None);
+        assert_eq!(reference_line(&r), "release 'v1\\u{1b}[31m'");
+    }
+
+    #[test]
+    fn spinner_event_prints_the_cut_reference_line() {
+        // The spinner path (`apvm build`, `wp install`'s build) shares the line.
+        let flood = "r".repeat(5_000);
+        let event = BuildEvent::ReferenceResolved {
+            resolved: resolved(RefSource::Release(flood.clone()), &flood, None),
+        };
+        let printed = std::cell::RefCell::new(Vec::new());
+        spinner_event(&ProgressBar::hidden(), &event, &|line| {
+            printed.borrow_mut().push(line.to_string())
+        });
+        let cut = "r".repeat(apvm_core::git::MAX_SHOWN_REF_CHARS);
+        assert_eq!(printed.into_inner(), [format!("release '{cut}…'")]);
     }
 
     #[test]

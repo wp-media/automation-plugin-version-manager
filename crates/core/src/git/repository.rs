@@ -417,7 +417,7 @@ impl Repository {
         if !reference.starts_with("refs/") {
             return Err(Error::Git(format!(
                 "'{}' is not a fully qualified ref",
-                apvm_sites::printable(reference)
+                super::shown_ref(reference)
             )));
         }
         let output = crate::process::output(
@@ -432,7 +432,7 @@ impl Repository {
         if !output.status.success() || !crate::git::is_full_sha(&sha) {
             return Err(Error::Git(format!(
                 "'{}' names no commit",
-                apvm_sites::printable(reference)
+                super::shown_ref(reference)
             )));
         }
         Ok(sha)
