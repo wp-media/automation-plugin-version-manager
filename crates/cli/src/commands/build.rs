@@ -782,7 +782,9 @@ fn summary_description(result: &apvm_core::BuildOutput) -> String {
 /// its SHA in the description, and a `release` carries no commit at this stage.
 /// Control and invisible formatting characters are escaped
 /// ([`printable`]): a branch or fork label comes from GitHub, so it could
-/// otherwise reorder (U+202E) or recolor the terminal line.
+/// otherwise reorder (U+202E) or recolor the terminal line. Names are also
+/// cut ([`RefSource::description`]): a typed `release:<tag>` shows here
+/// before the release is known to exist.
 fn reference_line(resolved: &ResolvedRef) -> String {
     let description = printable(&resolved.detailed_description());
     match (&resolved.source, resolved.commit_sha.as_deref()) {
@@ -1334,6 +1336,32 @@ mod tests {
     fn reference_line_release_without_commit() {
         let r = resolved(RefSource::Release("v2.3.0".into()), "v2.3.0", None);
         assert_eq!(reference_line(&r), "release 'v2.3.0'");
+    }
+
+    #[test]
+    fn reference_line_cuts_and_escapes_a_typed_release_tag() {
+        // `release:<tag>` is shown before the release is known to exist.
+        let flood = "r".repeat(5_000);
+        let r = resolved(RefSource::Release(flood.clone()), &flood, None);
+        let cut = "r".repeat(apvm_core::git::MAX_SHOWN_REF_CHARS);
+        assert_eq!(reference_line(&r), format!("release '{cut}…'"));
+        let r = resolved(RefSource::Release("v1\u{1b}[31m".into()), "v1", None);
+        assert_eq!(reference_line(&r), "release 'v1\\u{1b}[31m'");
+    }
+
+    #[test]
+    fn spinner_event_prints_the_cut_reference_line() {
+        // The spinner path (`apvm build`, `wp install`'s build) shares the line.
+        let flood = "r".repeat(5_000);
+        let event = BuildEvent::ReferenceResolved {
+            resolved: resolved(RefSource::Release(flood.clone()), &flood, None),
+        };
+        let printed = std::cell::RefCell::new(Vec::new());
+        spinner_event(&ProgressBar::hidden(), &event, &|line| {
+            printed.borrow_mut().push(line.to_string())
+        });
+        let cut = "r".repeat(apvm_core::git::MAX_SHOWN_REF_CHARS);
+        assert_eq!(printed.into_inner(), [format!("release '{cut}…'")]);
     }
 
     #[test]

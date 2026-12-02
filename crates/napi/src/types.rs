@@ -234,7 +234,8 @@ pub struct JsRefSource {
     /// - For `commit`: the commit SHA (e.g., `"a1b2c3d"`)
     /// - For `release`: the release tag (e.g., `"5.6.8"`)
     pub value: String,
-    /// A human-readable description (e.g., `"PR #123"`, `"branch 'develop'"`)
+    /// A human-readable description (e.g., `"PR #123"`, `"branch 'develop'"`):
+    /// the name escaped and cut at 256 characters (`…`); `value` is exact.
     pub description: String,
 }
 
