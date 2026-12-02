@@ -4,9 +4,12 @@
 //! Building runs the repository's own scripts (`composer install`, npm
 //! scripts, `bin/build-zip.sh`) on this machine with the user's permissions.
 //! Registry repositories (and their same-repo PRs, branches, tags and
-//! commits) are trusted; a fork PR is not, so it is built only when the
-//! caller approved it ([`ForkApproval`]), and then without the credential
-//! variables in the build commands' environment ([`CREDENTIAL_ENV_VARS`]).
+//! commits) are trusted; a fork PR ([`ensure_fork_approved`]) and an
+//! untrusted local repository ([`ensure_local_approved`], see
+//! [`LocalRepo::trust`](crate::git::LocalRepo::trust)) are not, so they are
+//! built only when the caller approved them ([`ForkApproval`]), and then
+//! without the credential variables in the build commands' environment
+//! ([`CREDENTIAL_ENV_VARS`]).
 //!
 //! Approved untrusted builds must never be stored in the artifact cache
 //! (enforced once they can build: plan P1.6): the cache is keyed by
@@ -16,7 +19,7 @@
 //! Approvals are never stored: each request carries its own.
 
 use crate::error::{Error, Result};
-use crate::git::{ForkInfo, RefSource, ResolvedRef};
+use crate::git::{ForkInfo, LocalTrust, RefSource, ResolvedRef};
 
 /// Environment variables removed from the build commands of untrusted code
 /// (`BuildRunner::without_env`): well-known credentials such scripts could
@@ -42,7 +45,8 @@ pub(crate) const CREDENTIAL_ENV_VARS: [&str; 8] = [
 ];
 
 /// Whether, and for which commit, the caller approves building code that
-/// does not come from the project's registry repository (today: a fork PR).
+/// does not come from the project's registry repository: a fork PR, or an
+/// untrusted local repository (`--repo`).
 ///
 /// Set on [`BuildRequest`](crate::BuildRequest) and
 /// [`WarmRequest`](crate::WarmRequest) with `.fork_approval(..)`; checked by
@@ -106,6 +110,42 @@ pub fn ensure_fork_approved(resolved: &ResolvedRef, approval: &ForkApproval) -> 
     }
 }
 
+/// Refuse an untrusted local repository the caller did not approve (see
+/// [`ForkApproval`] and [`LocalRepo::trust`](crate::git::LocalRepo::trust)).
+///
+/// Pure. [`LocalTrust::Trusted`] always passes; an untrusted repository
+/// passes with [`ForkApproval::Any`] or a [`ForkApproval::Commit`] of
+/// exactly `sha` (full SHA, ASCII case ignored, as for fork PRs). With
+/// uncommitted changes, `sha` is still `HEAD`'s commit: the edits are the
+/// user's own.
+///
+/// # Arguments
+///
+/// * `trust` - The outcome of the trust check
+/// * `sha` - The full commit SHA being built
+/// * `approval` - The caller's approval
+///
+/// # Errors
+///
+/// [`Error::LocalRepoNotTrusted`] for an untrusted repository and
+/// [`ForkApproval::Deny`] or a [`ForkApproval::Commit`] of another (or a
+/// partial) SHA; it names the commit to approve.
+pub fn ensure_local_approved(trust: &LocalTrust, sha: &str, approval: &ForkApproval) -> Result<()> {
+    let LocalTrust::Untrusted(repo) = trust else {
+        return Ok(());
+    };
+    match approval {
+        ForkApproval::Any => Ok(()),
+        ForkApproval::Commit(approved) if approves(approved, Some(sha)) => Ok(()),
+        ForkApproval::Commit(_) | ForkApproval::Deny => Err(Error::LocalRepoNotTrusted {
+            path: repo.path.clone(),
+            origin: repo.origin.clone(),
+            reason: Box::new(repo.reason.clone()),
+            commit: sha.to_string(),
+        }),
+    }
+}
+
 /// Whether the build must run without the credential variables
 /// ([`CREDENTIAL_ENV_VARS`]): any fork PR, approved or not.
 ///
@@ -158,6 +198,7 @@ fn not_approved(pr: u64, fork: &ForkInfo, commit: Option<&str>) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::{UntrustedReason, UntrustedRepo};
 
     const SHA: &str = "c45bc8f0e1d2c3b4a5968778695a4b3c2d1e0f9a";
     const OTHER: &str = "a219de90e1d2c3b4a5968778695a4b3c2d1e0f9a";
@@ -361,6 +402,157 @@ mod tests {
         assert!(strips_credentials(&pr(true, Some(SHA))));
         assert!(strips_credentials(&pr(true, None)));
         assert!(!strips_credentials(&pr(false, Some(SHA))));
+    }
+
+    /// An untrusted local repository at `/src/wp-rocket` for `reason`.
+    fn untrusted(origin: Option<&str>, reason: UntrustedReason) -> LocalTrust {
+        LocalTrust::Untrusted(UntrustedRepo {
+            path: std::path::PathBuf::from("/src/wp-rocket"),
+            origin: origin.map(str::to_string),
+            reason,
+        })
+    }
+
+    /// Every untrusted reason, with its origin.
+    fn every_untrusted() -> [LocalTrust; 4] {
+        let fork = "https://github.com/jay23606/wp-rocket";
+        [
+            untrusted(None, UntrustedReason::NoOrigin),
+            untrusted(
+                Some(fork),
+                UntrustedReason::ForeignOrigin {
+                    url: fork.to_string(),
+                },
+            ),
+            untrusted(
+                Some("https://github.com/wp-media/wp-rocket"),
+                UntrustedReason::PullRequestCheckout {
+                    branch: "x".to_string(),
+                    pr: 7,
+                },
+            ),
+            untrusted(
+                Some("https://github.com/wp-media/wp-rocket"),
+                UntrustedReason::ForeignTracking {
+                    branch: "x".to_string(),
+                    remote: "jay".to_string(),
+                    url: fork.to_string(),
+                },
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_trusted_local_repository_passes_with_any_approval() {
+        for approval in every_approval() {
+            assert!(ensure_local_approved(&LocalTrust::Trusted, SHA, &approval).is_ok());
+        }
+    }
+
+    #[test]
+    fn an_untrusted_local_repository_passes_only_with_its_full_sha_or_any() {
+        let cases = [
+            (ForkApproval::Deny, false),
+            (ForkApproval::Commit(SHA.to_string()), true),
+            (ForkApproval::Commit(SHA.to_uppercase()), true),
+            (ForkApproval::Commit(OTHER.to_string()), false),
+            (ForkApproval::Commit("c45bc8f".to_string()), false),
+            (ForkApproval::Commit(format!(" {SHA}")), false),
+            (ForkApproval::Commit(String::new()), false),
+            (ForkApproval::Any, true),
+        ];
+        for trust in every_untrusted() {
+            for (approval, passes) in &cases {
+                match ensure_local_approved(&trust, SHA, approval) {
+                    Ok(()) => assert!(passes, "{trust:?} {approval:?}"),
+                    Err(Error::LocalRepoNotTrusted { .. }) => {
+                        assert!(!passes, "{trust:?} {approval:?}")
+                    }
+                    Err(other) => panic!("unexpected error: {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_non_sha_commit_never_matches_a_commit_approval() {
+        let trust = untrusted(None, UntrustedReason::NoOrigin);
+        let approval = ForkApproval::Commit("c45bc8f".to_string());
+        assert!(ensure_local_approved(&trust, "c45bc8f", &approval).is_err());
+    }
+
+    #[test]
+    fn local_not_trusted_carries_the_repository_and_the_commit_to_approve() {
+        let [no_origin, foreign, pr, tracking] = every_untrusted();
+        let err = ensure_local_approved(&foreign, SHA, &ForkApproval::Deny).unwrap_err();
+        let Error::LocalRepoNotTrusted {
+            path,
+            origin,
+            reason,
+            commit,
+        } = &err
+        else {
+            panic!("expected LocalRepoNotTrusted, got {err:?}");
+        };
+        assert_eq!(path, std::path::Path::new("/src/wp-rocket"));
+        assert_eq!(
+            origin.as_deref(),
+            Some("https://github.com/jay23606/wp-rocket")
+        );
+        assert!(matches!(**reason, UntrustedReason::ForeignOrigin { .. }));
+        assert_eq!(commit, SHA);
+        assert_eq!(
+            err.to_string(),
+            "Local repository '/src/wp-rocket' is not a clone of the project's repository \
+             (origin: https://github.com/jay23606/wp-rocket), and was not approved: building \
+             it would run that code's own scripts (npm, composer) on this machine with your \
+             permissions. Commit: c45bc8f0e1d2c3b4a5968778695a4b3c2d1e0f9a"
+        );
+        let shown = |trust: &LocalTrust| {
+            ensure_local_approved(trust, SHA, &ForkApproval::Deny)
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(
+            shown(&no_origin)
+                .starts_with("Local repository '/src/wp-rocket' has no 'origin' remote, and"),
+            "{}",
+            shown(&no_origin)
+        );
+        assert!(
+            shown(&pr)
+                .contains("has branch 'x' checked out from PR #7, which may come from a fork, and"),
+            "{}",
+            shown(&pr)
+        );
+        assert!(
+            shown(&tracking).contains(
+                "has branch 'x' tracking remote 'jay' (https://github.com/jay23606/wp-rocket), \
+                 which is not the project's repository, and"
+            ),
+            "{}",
+            shown(&tracking)
+        );
+    }
+
+    #[test]
+    fn local_not_trusted_escapes_repository_text() {
+        let trust = LocalTrust::Untrusted(UntrustedRepo {
+            path: std::path::PathBuf::from("/src/\u{1b}[2J"),
+            origin: None,
+            reason: UntrustedReason::PullRequestCheckout {
+                branch: "\u{202e}x".to_string(),
+                pr: 7,
+            },
+        });
+        let shown = ensure_local_approved(&trust, SHA, &ForkApproval::Deny)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !shown.contains('\u{1b}') && !shown.contains('\u{202e}'),
+            "{shown}"
+        );
+        assert!(shown.contains("'/src/\\u{1b}[2J'"), "{shown}");
     }
 
     #[test]

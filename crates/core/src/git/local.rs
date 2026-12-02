@@ -11,12 +11,14 @@ use crate::{Error, Result};
 
 mod overlay;
 mod resolve;
+mod trust;
 
 pub use overlay::{
     LARGE_UNTRACKED_BYTES, LARGE_UNTRACKED_FILES, Overlay, OverlayStats, OverlayWarning,
     safe_relative,
 };
 pub use resolve::LocalRef;
+pub use trust::{LocalTrust, UntrustedReason, UntrustedRepo};
 
 /// Environment that stops read-only git commands from taking optional locks
 /// (e.g. the index refresh `git status` would write).

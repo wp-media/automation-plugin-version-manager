@@ -68,6 +68,7 @@ apvm-core/src/
 │   ├── command.rs      `git` isolated from the caller's repository (location variables such as GIT_DIR removed)
 │   ├── local.rs        LocalRepo: a developer's clone, opened read-only for local builds
 │   ├── local/resolve.rs  LocalRepo::resolve (local ref → LocalRef)
+│   ├── local/trust.rs    LocalRepo::trust (is it the registry repo's code?)
 │   ├── remote.rs       Remote queries without a clone (pre-clone ref resolution)
 │   ├── repository.rs   Low-level git commands
 │   ├── resolver.rs     RefResolver (ref → ResolvedRef), tag keywords, is_prerelease_tag
@@ -417,7 +418,7 @@ override `no_cache`, and `fork_approval`). It:
 
 ### Trust gate (`ForkApproval`)
 
-Building runs the repository's own scripts (npm, composer) as the user. Code from the project's registry repository (branches, tags, commits, same-repo PRs) is trusted; code that is not (today a fork PR, `ResolvedRef::fork`; later `--repo` clones) needs the caller's approval, set with `.fork_approval(..)` on `BuildRequest` and `WarmRequest`:
+Building runs the repository's own scripts (npm, composer) as the user. Code from the project's registry repository (branches, tags, commits, same-repo PRs) is trusted; code that is not (a fork PR, `ResolvedRef::fork`; an untrusted local repository, [below](#local-trust-check)) needs the caller's approval, set with `.fork_approval(..)` on `BuildRequest` and `WarmRequest`:
 
 | `ForkApproval` | Fork PR outcome |
 |---|---|
@@ -426,6 +427,21 @@ Building runs the repository's own scripts (npm, composer) as the user. Code fro
 | `Any` | Builds whatever the commit |
 
 `ensure_fork_approved(&resolved, &approval)` (pure) runs right after `ReferenceResolved` is reported and before the cache, so build and warm share it and a fully cached fork PR needs approval too; on refusal nothing is served, cloned or run. Approvals are never stored. The cache holds no trust (keys are project + commit + version), so fork builds must never be stored in it (enforced when they can build, plan P1.6); otherwise a `commit:<sha>` build or partial reuse could serve fork-built code unapproved. An approved fork PR's build commands run without the credential variables (`BuildRunner::without_env`): `GITHUB_TOKEN`, `GH_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`, `COMPOSER_AUTH`, `NPM_TOKEN`, `NODE_AUTH_TOKEN` and `SSH_AUTH_SOCK` (the SSH agent, also used for site deployment). Not a sandbox: the scripts run as the user, and every other environment variable (cloud credentials included) and the user's files stay reachable (SSH keys, `~/.apvm/config.json`, `~/.apvm/cache`, `gh`'s login). **Interim** (until PRs are checked out from `refs/pull/<N>/head`): an approved fork PR is served only from a full cache hit of its commit; otherwise it fails with `Error::Git` (`… comes from a fork (…); building fork PRs is not supported yet`) before cloning.
+
+#### Local trust check
+
+`LocalRepo::trust(&project, sha)` → `LocalTrust::Trusted` or `Untrusted(UntrustedRepo { path, origin, reason })` (plan §4.1); not wired into a build yet (plan P2.4). First match wins:
+
+| Check (read-only git, `GIT_OPTIONAL_LOCKS=0`) | `UntrustedReason` |
+|---|---|
+| `git config --get remote.origin.url` exits 1 | `NoOrigin` |
+| `git ls-remote --get-url origin` (first URL, `insteadOf` applied, no network) is not `github.com/<owner>/<repo>` of the project, ASCII case ignored | `ForeignOrigin { url }` |
+| a local branch whose tip is `sha` (from `for-each-ref`, full `%(refname)`) has a `branch.<name>.merge` of `refs/pull/<N>/head` or `/merge` (`N` decimal, > 0), as `gh pr checkout` sets up | `PullRequestCheckout { branch, pr }` |
+| such a branch has a `branch.<name>.remote` other than `origin`/`.` whose `ls-remote --get-url` is not the registry repo (a name starting with `-` is never passed to git: foreign) | `ForeignTracking { branch, remote, url }` |
+
+URLs read, with a strict grammar so the host is the one git connects to: `https://[userinfo@]host[:443]/owner/repo`, `ssh://[userinfo@]host[:22]/owner/repo`, `git://host[:9418]/owner/repo`, scp-style `[user@]host:owner/repo`; optional `.git` and trailing `/`; lowercase scheme; userinfo is RFC 3986 unreserved, sub-delims, `:` (not for `ssh://`: no password there, and git splits host:port at its first `:`; scp user: unreserved), never starting with `-`; a `\r` in git's output is kept, so refused. Anything else is foreign (a false prompt is safe): `?`, `#`, `\`, whitespace or non-ASCII anywhere (`https://evil.com#@github.com/…` connects to evil.com), `%` in userinfo (git decodes `ssh://` URLs first: `ssh://evil.com%2f@github.com/…` reaches evil.com), a second `@`, other schemes (`http://`, `file://`) or ports, local paths, extra path segments, other hosts incl. `www.github.com` and GitHub Enterprise. URLs in `origin`/`url` carry no credentials: userinfo is removed before the query and fragment are cut, and a removed part that is not plain userinfo (e.g. contains `%`) shows as `***@`; a tracked remote given as a URL is shown the same way. A short `sha` or any failed git read is `Error::Git`, never trusted. A heuristic, not a boundary: fork code fetched by hand without tracking, merged into another branch, checked out as a detached `HEAD` (`git checkout <PR commit>`), or an older commit of a PR branch is not detected.
+
+`ensure_local_approved(&trust, sha, &approval)` (pure) reuses `ForkApproval`: `Trusted` always passes; untrusted passes with `Any` or `Commit` of exactly `sha` (full, either case; with uncommitted changes still `HEAD`'s commit), else `Error::LocalRepoNotTrusted { path, origin, reason: Box<UntrustedReason>, commit }`. Its message escapes the path, origin, remote and branch.
 
 ### `BuildOutput`
 
@@ -566,6 +582,7 @@ All errors use the `Error` enum derived with [thiserror](https://docs.rs/thiserr
 | `PrivateRepoNoToken`       | Private repo without authentication            |
 | `ForkNotApproved { pr, head_repo, head_label, commit }` | Fork PR without approval ([trust gate](#trust-gate-forkapproval)) |
 | `ForkApprovalStale { pr, approved, current }` | Fork PR approved for another (or an unknown) commit |
+| `LocalRepoNotTrusted { path, origin, reason, commit }` | Local repository not from the registry repo, without approval ([local trust check](#local-trust-check)) |
 | `ReleaseNotFound`          | No release for given tag                       |
 | `ReleasesNotAvailable`     | Plugin doesn't support releases                |
 | `NoMatchingReleaseAssets`  | No variant-matching assets in release          |
