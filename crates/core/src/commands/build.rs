@@ -603,17 +603,19 @@ pub const SAFE_VERSION_CHARS: &str = "letters, digits, '.', '_', '+' or '-' (max
 
 /// Reject `version` unless [`is_safe_version`] accepts it.
 ///
-/// The rejected value is rendered with [`str::escape_debug`]: it is untrusted and
-/// may carry newlines or terminal escapes, which must not reach a log line or a
-/// TTY verbatim.
+/// The rejected value is untrusted: it may carry newlines or terminal escapes,
+/// which must not reach a log line or a TTY verbatim, and be of any length. It
+/// is cut to [`crate::error::MAX_ECHOED_CHARS`] characters (`…` marks a cut),
+/// then rendered with [`str::escape_debug`].
 pub(super) fn ensure_safe_version(project: &str, version: &str) -> Result<()> {
     if is_safe_version(version) {
         return Ok(());
     }
+    let (kept, cut) = crate::error::clipped(version);
     Err(Error::Build(format!(
-        "Version '{}' for project '{project}' contains unsupported characters. \
+        "Version '{}{cut}' for project '{project}' contains unsupported characters. \
          Use {SAFE_VERSION_CHARS}.",
-        version.escape_debug()
+        kept.escape_debug()
     )))
 }
 
@@ -3306,6 +3308,19 @@ mod tests {
             err.contains("1.0\\n\\u{1b}[31mRED"),
             "error should show the escaped value: {err}"
         );
+    }
+
+    /// A refused value of any length is echoed cut, so it cannot flood a
+    /// terminal or a log line; the cut never splits an escape.
+    #[test]
+    fn test_ensure_safe_version_caps_a_long_rejected_value() {
+        let long = format!("{}\n{}", "9".repeat(63), "9".repeat(10_000));
+        let err = ensure_safe_version("backwpup", &long)
+            .expect_err("a long version must be rejected")
+            .to_string();
+        let shown = format!("'{}\\n…'", "9".repeat(63));
+        assert!(err.contains(&shown), "{err}");
+        assert!(err.len() < 300, "{err}");
     }
 
     #[test]
