@@ -530,7 +530,7 @@ interface JsBuildOutput {
   commit: string;               // Full commit SHA
   commitShort: string;          // Short SHA (7 chars)
   branch: string;               // Checked-out branch name (`owner:branch` for a fork PR, as `resolvedRef.gitRef`)
-  description: string;          // e.g., "PR #123 @ a1b2c3d"
+  description: string;          // e.g., "PR #123 (branch: feature/x) @ a1b2c3d", "branch 'develop' @ e4f5g6h"
   fromCache: boolean;           // true when every artifact came from the cache
   versionOverride?: JsVersionOverride; // set if the source version was rewritten
 }

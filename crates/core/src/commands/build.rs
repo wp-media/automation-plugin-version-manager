@@ -251,8 +251,9 @@ impl BuildOutput {
 
     /// Get a human-readable description of what was built.
     ///
-    /// For PRs this includes the resolved branch name:
+    /// For PRs this includes the resolved branch name (a fork's label):
     /// - `"PR #123 (branch: feature/foo) @ a1b2c3d"`
+    /// - `"PR #1177 (fork: owner:develop) @ a219de9"`
     /// - `"branch 'develop' @ e4f5g6h"`
     pub fn description(&self) -> String {
         format!(
@@ -590,12 +591,11 @@ fn storable_version(version: &str) -> Option<String> {
 ///
 /// # Errors
 ///
-/// [`Error::Git`] when the ref is missing or the checkout fails.
+/// [`Error::Git`] when the ref is missing or the checkout fails, or when
+/// `resolved` is a fork PR ([`refuse_fork_pull_request`]).
 async fn checkout_resolved(repo: &Repository, resolved: &ResolvedRef) -> Result<()> {
+    refuse_fork_pull_request(resolved)?;
     match &resolved.source {
-        // A fork PR's `git_ref` is its `owner:branch` label, which names no
-        // ref of origin: its checkout fails rather than building origin's
-        // same-named branch.
         RefSource::Branch(_) | RefSource::PullRequest(_) => {
             repo.checkout_origin_branch(&resolved.git_ref).await
         }
@@ -607,6 +607,31 @@ async fn checkout_resolved(repo: &Repository, resolved: &ResolvedRef) -> Result<
         // Releases are downloaded, never cloned; kept total for safety.
         RefSource::Release(_) => repo.checkout(&resolved.git_ref).await,
     }
+}
+
+/// Refuse to check out a fork PR (`resolved.fork` set).
+///
+/// Its head branch is not on origin, and checking out a same-named origin
+/// branch would build the wrong code under the PR's name. Interim guard until
+/// PRs are checked out from `refs/pull/<N>/head`.
+///
+/// # Errors
+///
+/// [`Error::Git`] naming the PR and the fork (label, else repo) when
+/// `resolved` is a fork PR; `Ok(())` otherwise.
+fn refuse_fork_pull_request(resolved: &ResolvedRef) -> Result<()> {
+    let Some(fork) = &resolved.fork else {
+        return Ok(());
+    };
+    let origin = fork
+        .head_label
+        .as_deref()
+        .or(fork.head_repo.as_deref())
+        .unwrap_or("deleted or unknown repository");
+    Err(Error::Git(format!(
+        "{} comes from a fork ({origin}); building fork PRs is not supported yet",
+        resolved.source.description()
+    )))
 }
 
 /// Human-readable branch label derived from the resolved source, used for
@@ -1481,13 +1506,9 @@ impl<'a> BuildCommand<'a> {
 
         match pr_result {
             Ok(pr) => {
-                tracing::info!(
-                    "PR #{} found: '{}' (branch: {})",
-                    pr_number,
-                    pr.title,
-                    pr.head_branch
-                );
-                Ok(Some(ResolvedRef::from_pull_request(&pr, trimmed)))
+                let resolved = ResolvedRef::from_pull_request(&pr, trimmed);
+                tracing::info!("{} found: '{}'", resolved.detailed_description(), pr.title);
+                Ok(Some(resolved))
             }
             Err(e) => {
                 if is_explicit {
@@ -3500,6 +3521,65 @@ mod tests {
             "{err}"
         );
         assert_eq!(repo.get_head_commit().await.unwrap(), head_before);
+    }
+
+    /// A fork PR resolved without a label: its `git_ref` is the head branch
+    /// name, which here also names an origin branch (`deadbeef`).
+    fn fork_pr_named_like_origin_branch(fork: crate::git::ForkInfo) -> ResolvedRef {
+        ResolvedRef {
+            input: "pr:1177".to_string(),
+            source: RefSource::PullRequest(1177),
+            git_ref: "deadbeef".to_string(),
+            commit_sha: Some("a219de9".to_string()),
+            fork: Some(fork),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fork_pr_never_checks_out_a_same_named_origin_branch() {
+        // V3: origin's `deadbeef` branch must not be built as the fork's PR.
+        let (_origin, _holder, repo) = clone_with_hex_named_branch().await;
+        let head_before = repo.get_head_commit().await.unwrap();
+        let resolved = fork_pr_named_like_origin_branch(crate::git::ForkInfo {
+            head_repo: None,
+            head_label: None,
+        });
+
+        let err = checkout_resolved(&repo, &resolved).await.unwrap_err();
+
+        assert!(matches!(err, Error::Git(_)), "{err:?}");
+        assert_eq!(
+            err.to_string(),
+            "Git error: PR #1177 comes from a fork (deleted or unknown repository); \
+             building fork PRs is not supported yet"
+        );
+        assert_eq!(repo.get_head_commit().await.unwrap(), head_before);
+        assert_ne!(repo.current_branch().await.unwrap(), "deadbeef");
+    }
+
+    #[test]
+    fn refuse_fork_pull_request_names_the_label_else_the_repo() {
+        let message = |head_label: Option<&str>, head_repo: Option<&str>| {
+            let fork = crate::git::ForkInfo {
+                head_label: head_label.map(str::to_string),
+                head_repo: head_repo.map(str::to_string),
+            };
+            refuse_fork_pull_request(&fork_pr_named_like_origin_branch(fork))
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(message(Some("me:develop"), Some("me/r")).contains("(me:develop)"));
+        assert!(message(None, Some("me/r")).contains("(me/r)"));
+        // Same-repo PRs and other sources pass.
+        assert!(refuse_fork_pull_request(&unverified_commit("deadbeef")).is_ok());
+        let same_repo = ResolvedRef {
+            fork: None,
+            ..fork_pr_named_like_origin_branch(crate::git::ForkInfo {
+                head_repo: None,
+                head_label: None,
+            })
+        };
+        assert!(refuse_fork_pull_request(&same_repo).is_ok());
     }
 
     #[tokio::test]
