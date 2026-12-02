@@ -25,7 +25,7 @@ use crate::build::plugins::Builder;
 use crate::build::progress::{BuildEvent, BuildPhase, ProgressReporter};
 use crate::commands::build::{BuildOutput, BuildRequest, branch_label, short_sha, variants_built};
 use crate::commands::cache;
-use crate::commands::checked_out::{self, CheckedOut, Delivery, build_checked_out};
+use crate::commands::checked_out::{self, Built, CheckedOut, Delivery, build_checked_out};
 use crate::commands::trust::ensure_local_approved;
 use crate::error::{Error, Result};
 use crate::git::{BuildWorkspace, LocalRef, LocalRepo, LocalTrust, Overlay, ResolvedRef};
@@ -112,14 +112,18 @@ pub(crate) async fn run_local_build(
     let workspace = clone(&repo, project, reporter).await?;
     check_out(&repo, &workspace, &resolved, overlay.as_ref(), reporter).await?;
     ensure_identity(&repo, project, &workspace.repo_path())?;
-    let origin = LocalOrigin {
-        repo_dir: repo.root().to_path_buf(),
-        uncommitted: source.uncommitted,
+    let ctx = LocalCheckout {
+        request,
+        project,
+        workspace: &workspace,
+        resolved,
+        untrusted,
+        origin: LocalOrigin {
+            repo_dir: repo.root().to_path_buf(),
+            uncommitted: source.uncommitted,
+        },
     };
-    build(
-        request, project, &workspace, resolved, untrusted, origin, reporter,
-    )
-    .await
+    build(ctx, reporter).await
 }
 
 /// Refuse a warm: local builds are never cached.
@@ -351,67 +355,120 @@ fn local_error(repo: &LocalRepo, reason: String) -> Error {
     }
 }
 
+/// A checked-out, identity-checked local build, ready to build.
+struct LocalCheckout<'a> {
+    /// The build request.
+    request: &'a BuildRequest,
+    /// The registry project being built.
+    project: &'a Project,
+    /// The workspace holding the checkout.
+    workspace: &'a BuildWorkspace,
+    /// The resolved local ref.
+    resolved: ResolvedRef,
+    /// Whether the repository is untrusted (approved): build without
+    /// credentials.
+    untrusted: bool,
+    /// What the build is built from, for [`BuildOutput::local`].
+    origin: LocalOrigin,
+}
+
+impl LocalCheckout<'_> {
+    /// The project's builder.
+    fn builder(&self) -> &dyn Builder {
+        self.project.builder.as_ref()
+    }
+}
+
 /// Resolve the version from the checkout, build the requested variants
-/// (without credentials when `untrusted`), deliver them to the output
+/// (without credentials when untrusted), deliver them to the output
 /// directory and assemble the output (no cache I/O).
 ///
 /// # Errors
 ///
 /// Any version, build or collect error.
-async fn build(
-    request: &BuildRequest,
-    project: &Project,
-    workspace: &BuildWorkspace,
-    resolved: ResolvedRef,
-    untrusted: bool,
-    origin: LocalOrigin,
-    reporter: &dyn ProgressReporter,
-) -> Result<BuildOutput> {
-    let builder: &dyn Builder = project.builder.as_ref();
-    let checkout = workspace.repo_path();
-    let (commit, commit_short) = workspace
+async fn build(ctx: LocalCheckout<'_>, reporter: &dyn ProgressReporter) -> Result<BuildOutput> {
+    let version = local_version(&ctx)?;
+    tracing::info!(
+        "Building {} v{} from {} (local: {})",
+        ctx.request.project,
+        version,
+        printable(&ctx.resolved.detailed_description()),
+        printable(&ctx.origin.repo_dir.to_string_lossy())
+    );
+    let built = build_variants(&ctx, &version, reporter).await?;
+    let head = ctx
+        .workspace
         .cloned_repository("local build()")?
         .get_head_commit_pair()
         .await?;
-    let version = checked_out::resolve_version(
-        &request.project,
-        request.version.as_deref(),
-        builder,
-        &checkout,
-    )?;
-    tracing::info!(
-        "Building {} v{} from {} (local: {})",
-        request.project,
-        version,
-        printable(&resolved.detailed_description()),
-        printable(&origin.repo_dir.to_string_lossy())
-    );
-    let keys = cache::variant_keys(builder, &request.variant_refs());
+    Ok(assemble(ctx, version, built, head))
+}
+
+/// The version to build, resolved against the checkout
+/// ([`checked_out::resolve_version`]).
+///
+/// # Errors
+///
+/// As [`checked_out::resolve_version`].
+fn local_version(ctx: &LocalCheckout<'_>) -> Result<String> {
+    checked_out::resolve_version(
+        &ctx.request.project,
+        ctx.request.version.as_deref(),
+        ctx.builder(),
+        &ctx.workspace.repo_path(),
+    )
+}
+
+/// Build the requested variants (all of a multi-variant builder's when
+/// none are requested, as registry builds do) at `version` and deliver
+/// them to the output directory.
+///
+/// # Errors
+///
+/// Any version-override, build or collect error.
+async fn build_variants(
+    ctx: &LocalCheckout<'_>,
+    version: &str,
+    reporter: &dyn ProgressReporter,
+) -> Result<Built> {
+    let keys = cache::variant_keys(ctx.builder(), &ctx.request.variant_refs());
     let variants: Vec<&str> = keys.iter().filter_map(|k| k.as_deref()).collect();
     let spec = CheckedOut {
-        workspace,
-        builder,
-        version: &version,
-        pinned: request.version.is_some(),
-        strip_credentials: untrusted,
+        workspace: ctx.workspace,
+        builder: ctx.builder(),
+        version,
+        pinned: ctx.request.version.is_some(),
+        strip_credentials: ctx.untrusted,
     };
-    let output_dir = request.output_dir.as_path();
-    let built = build_checked_out(&spec, &variants, Delivery::Output(output_dir), reporter).await?;
-    let variants_built = variants_built(&built.artifacts);
-    Ok(BuildOutput {
-        result: BuildResult::new(
-            built.artifacts,
-            output_dir.to_path_buf(),
-            version,
-            variants_built,
-        ),
-        branch: branch_label(&resolved),
-        resolved_ref: resolved,
+    let delivery = Delivery::Output(ctx.request.output_dir.as_path());
+    build_checked_out(&spec, &variants, delivery, reporter).await
+}
+
+/// The [`BuildOutput`] of a finished local build.
+///
+/// # Arguments
+///
+/// * `ctx` - The build
+/// * `version` - The version built
+/// * `built` - What [`build_variants`] produced
+/// * `(commit, commit_short)` - The clone's HEAD
+fn assemble(
+    ctx: LocalCheckout<'_>,
+    version: String,
+    built: Built,
+    (commit, commit_short): (String, String),
+) -> BuildOutput {
+    let variants = variants_built(&built.artifacts);
+    let output_dir = ctx.request.output_dir.clone();
+    BuildOutput {
+        result: BuildResult::new(built.artifacts, output_dir, version, variants),
+        branch: branch_label(&ctx.resolved),
+        resolved_ref: ctx.resolved,
         commit,
         commit_short,
         version_override: built.version_override,
-        local: Some(origin),
-    })
+        local: Some(ctx.origin),
+    }
 }
 
 #[cfg(test)]
