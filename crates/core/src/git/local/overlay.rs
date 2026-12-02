@@ -25,8 +25,9 @@
 //!   committed ones included, must resolve safely, whatever the patch
 //!   contained, so a repository with a committed link resolving outside it
 //!   can't be built with `--uncommitted`. Links that only point at each other in a loop
-//!   (`a/l -> ../b`, `b/m -> ../a`) stay inside the tree: at worst they
-//!   bloat the zip, like committed ones would; they never leak files.
+//!   (`a/l -> ../b`, `b/m -> ../a`) stay inside the tree: a zip that follows links may run very long or
+//!   exhaust resources on them, like on committed ones, but they never
+//!   pull in content from outside the tree.
 //!
 //! **Exception to "only read":** git runs a path's configured clean filter
 //! (`filter.<driver>.clean` from `.gitattributes`, e.g. git-lfs) on modified

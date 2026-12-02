@@ -22,8 +22,8 @@
 //!    link retargeted between the passes.
 //!
 //! Not refused: links that only point at each other in a loop
-//! (`a/l -> ../b`, `b/m -> ../a`) resolve inside the tree, so they can only
-//! add duplicate content to the zip, never leak outside files.
+//! (`a/l -> ../b`, `b/m -> ../a`) resolve inside the tree: a link-following zip may run very long or
+//! exhaust resources on them, but never reads content from outside it.
 
 use std::collections::HashSet;
 use std::ffi::OsString;

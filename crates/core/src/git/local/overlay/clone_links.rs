@@ -72,16 +72,23 @@ async fn symlinks_in(root: &Path) -> Result<Vec<PathBuf>> {
         .map_err(|e| Error::Io(std::io::Error::other(e)))?
 }
 
+/// Whether `entry` is a directory named `.git` (any case).
+fn is_git_dir(entry: &walkdir::DirEntry) -> bool {
+    entry.file_type().is_dir() && entry.file_name().eq_ignore_ascii_case(".git")
+}
+
 /// Blocking body of [`symlinks_in`].
 fn walk_symlinks(root: &Path) -> Result<Vec<PathBuf>> {
     let mut links = Vec::new();
     let entries = walkdir::WalkDir::new(root)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|e| !(e.file_type().is_dir() && e.file_name().eq_ignore_ascii_case(".git")));
+        // The root itself is never filtered (a clone may live at `x/.git`)
+        // nor checked (a symlinked root would be listed as `""`).
+        .filter_entry(|e| e.depth() == 0 || !is_git_dir(e));
     for entry in entries {
         let entry = entry.map_err(|e| Error::Io(std::io::Error::other(e)))?;
-        if entry.file_type().is_symlink() {
+        if entry.depth() > 0 && entry.file_type().is_symlink() {
             let relative = entry
                 .path()
                 .strip_prefix(root)
@@ -123,5 +130,29 @@ mod tests {
         let mut links = walk_symlinks(root).expect("walk");
         links.sort();
         assert_eq!(links, [PathBuf::from("a/b/l"), PathBuf::from("loop")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn walk_of_a_root_named_git_still_lists_its_links() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let root = dir.path().join(".git");
+        std::fs::create_dir_all(root.join(".git")).expect("mkdir");
+        std::os::unix::fs::symlink("/", root.join("l")).expect("symlink");
+        std::os::unix::fs::symlink("/", root.join(".git/hidden")).expect("symlink");
+        assert_eq!(walk_symlinks(&root).expect("walk"), [PathBuf::from("l")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn walk_of_a_symlinked_root_does_not_list_the_root() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).expect("mkdir");
+        std::os::unix::fs::symlink(&real, dir.path().join("root")).expect("symlink");
+        assert_eq!(
+            walk_symlinks(&dir.path().join("root")).expect("walk"),
+            Vec::<PathBuf>::new()
+        );
     }
 }
