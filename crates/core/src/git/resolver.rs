@@ -31,6 +31,7 @@ use tokio::sync::OnceCell;
 
 use crate::error::{Error, Result};
 use crate::git::remote::{RemoteGit, RemoteRefs};
+use crate::git::shown_ref;
 use crate::github::GitHubClient;
 use crate::github::client::pr_fetch_error;
 
@@ -111,6 +112,9 @@ impl ResolvedRef {
     /// - Branch → `"branch 'develop'"`
     /// - Tag → `"tag 'v1.0.0'"`
     /// - Commit → `"commit a1b2c3d"`
+    ///
+    /// Names are cut and escaped ([`shown_ref`]), as in
+    /// [`RefSource::description`]; [`Self::git_ref`] stays exact.
     pub fn detailed_description(&self) -> String {
         match &self.source {
             RefSource::PullRequest(num) => {
@@ -119,7 +123,7 @@ impl ResolvedRef {
                 } else {
                     "branch"
                 };
-                format!("PR #{num} ({kind}: {})", self.git_ref)
+                format!("PR #{num} ({kind}: {})", shown_ref(&self.git_ref))
             }
             _ => self.source.description(),
         }
@@ -159,18 +163,28 @@ pub enum RefSource {
 }
 
 impl RefSource {
-    /// Get a human-readable description.
+    /// A human-readable description for messages, e.g. `"PR #123"`,
+    /// `"branch 'develop'"`, `"release 'v3.0.0'"`, `"commit a1b2c3d"`.
+    ///
+    /// The one place every display of a reference goes through, so the
+    /// name is cut and escaped here ([`shown_ref`]): a `release:<tag>` is
+    /// shown before the release is known to exist, at any length the user
+    /// typed. A normal name shows unchanged; the variant's value stays
+    /// exact.
     pub fn description(&self) -> String {
         match self {
             Self::PullRequest(num) => format!("PR #{num}"),
-            Self::Tag(tag) => format!("tag '{tag}'"),
-            Self::Branch(branch) => format!("branch '{branch}'"),
+            Self::Tag(tag) => format!("tag '{}'", shown_ref(tag)),
+            Self::Branch(branch) => format!("branch '{}'", shown_ref(branch)),
             // chars() (not byte slicing) so a non-hex value containing
             // multibyte characters can never panic on a char boundary.
             Self::Commit(sha) => {
-                format!("commit {}", sha.chars().take(7).collect::<String>())
+                format!(
+                    "commit {}",
+                    shown_ref(&sha.chars().take(7).collect::<String>())
+                )
             }
-            Self::Release(tag) => format!("release '{tag}'"),
+            Self::Release(tag) => format!("release '{}'", shown_ref(tag)),
         }
     }
 
@@ -1678,6 +1692,43 @@ mod tests {
             assert_eq!(RefSource::from(&borrowed), source);
             assert_eq!(borrowed, BuildSource::from(source));
         }
+    }
+
+    #[test]
+    fn descriptions_cut_and_escape_names_but_keep_values_exact() {
+        let flood = "r".repeat(5_000);
+        let cut = format!("{}…", "r".repeat(crate::git::MAX_SHOWN_REF_CHARS));
+        let named = [
+            (RefSource::Release(flood.clone()), "release"),
+            (RefSource::Tag(flood.clone()), "tag"),
+            (RefSource::Branch(flood.clone()), "branch"),
+        ];
+        for (source, kind) in named {
+            assert_eq!(source.description(), format!("{kind} '{cut}'"));
+            // The value itself is never cut: builds and napi read it exact.
+            assert_eq!(RefSource::from(&BuildSource::from(&source)), source);
+        }
+        assert_eq!(
+            RefSource::Release("v1\u{1b}[31m".into()).description(),
+            "release 'v1\\u{1b}[31m'"
+        );
+        assert_eq!(
+            RefSource::Tag("v1\u{1b}[31m".into()).description(),
+            "tag 'v1\\u{1b}[31m'"
+        );
+        assert_eq!(
+            RefSource::Commit("\u{1b}abcdef".into()).description(),
+            "commit \\u{1b}abcdef"
+        );
+        let pr = ResolvedRef {
+            input: "pr:1".into(),
+            source: RefSource::PullRequest(1),
+            git_ref: flood.clone(),
+            commit_sha: None,
+            fork: None,
+        };
+        assert_eq!(pr.detailed_description(), format!("PR #1 (branch: {cut})"));
+        assert_eq!(pr.git_ref, flood);
     }
 
     #[test]
