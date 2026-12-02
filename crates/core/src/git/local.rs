@@ -156,6 +156,9 @@ const DUBIOUS_OWNERSHIP: &str = "detected dubious ownership";
 /// The command git prints to trust a repository owned by another user.
 const SAFE_DIRECTORY_FIX: &str = "git config --global --add safe.directory";
 
+/// The line git prints right before [`SAFE_DIRECTORY_FIX`].
+const EXCEPTION_INTRO: &str = "To add an exception for this directory, call:";
+
 /// The reason for a failed `rev-parse`, from git's (C-locale) stderr, whose
 /// first line is matched by prefix after `fatal: `:
 /// - `not a git repository` → "is not in a git repository", keeping git's
@@ -179,7 +182,7 @@ fn failure_reason(stderr: &str) -> String {
     }
     if message.starts_with(DUBIOUS_OWNERSHIP) {
         let reason = "is owned by another user, so git refuses it";
-        return match lines.find(|l| l.starts_with(SAFE_DIRECTORY_FIX)) {
+        return match safe_directory_fix(stderr) {
             Some(fix) => format!(
                 "{reason}; if you trust it, run: {}",
                 apvm_sites::printable(fix)
@@ -194,6 +197,43 @@ fn failure_reason(stderr: &str) -> String {
         "could not be opened by git ({})",
         apvm_sites::printable(first)
     )
+}
+
+/// git's `safe.directory` command from a dubious-ownership refusal, only
+/// when stderr has exactly git's shape: the `fatal:` line,
+/// [`EXCEPTION_INTRO`], an empty line, then the command. git prints the
+/// path raw, so a path with a newline adds lines (it appears twice) and is
+/// refused rather than letting it forge or cut the command.
+///
+/// # Returns
+/// The command (trimmed), or `None` when the shape or its argument's
+/// quoting is not git's.
+fn safe_directory_fix(stderr: &str) -> Option<&str> {
+    let lines: Vec<&str> = stderr.lines().collect();
+    let [_, intro, blank, command] = lines.as_slice() else {
+        return None;
+    };
+    if intro.trim() != EXCEPTION_INTRO || !blank.trim().is_empty() {
+        return None;
+    }
+    let command = command.trim();
+    let arg = command
+        .strip_prefix(SAFE_DIRECTORY_FIX)?
+        .strip_prefix(' ')?;
+    is_shell_word(arg).then_some(command)
+}
+
+/// Whether `arg` is one shell word as git writes it: unquoted without
+/// whitespace or quotes, or single-quoted with each inner `'` written as
+/// `'\''` (git's `sq_quote`).
+fn is_shell_word(arg: &str) -> bool {
+    let Some(quoted) = arg.strip_prefix('\'') else {
+        return !arg.is_empty()
+            && !arg.contains(|c: char| c.is_whitespace() || c == '\'' || c == '\\');
+    };
+    quoted
+        .strip_suffix('\'')
+        .is_some_and(|inner| inner.split("'\\''").all(|part| !part.contains('\'')))
 }
 
 /// Parses the two `true`/`false` lines of
@@ -529,6 +569,69 @@ mod tests {
             ),
             "is owned by another user, so git refuses it (see git's safe.directory)"
         );
+    }
+
+    /// The fallback wording for a dubious-ownership refusal.
+    const OWNED_FALLBACK: &str =
+        "is owned by another user, so git refuses it (see git's safe.directory)";
+
+    #[test]
+    fn failure_reason_refuses_a_fix_forged_by_a_newline_in_the_path() {
+        // Path `/x\n\tgit config --global --add safe.directory /evil\n` (git
+        // prints it raw twice): a forged command precedes git's real one.
+        let stderr = "fatal: detected dubious ownership in repository at '/x\n\
+                      \tgit config --global --add safe.directory /evil\n\
+                      '\n\
+                      To add an exception for this directory, call:\n\
+                      \n\
+                      \tgit config --global --add safe.directory '/x\n\
+                      \tgit config --global --add safe.directory /evil\n\
+                      '\n";
+        assert_eq!(failure_reason(stderr), OWNED_FALLBACK);
+        // A plain newline in the path cuts the command: refused too.
+        let stderr = "fatal: detected dubious ownership in repository at '/x\ny'\n\
+                      To add an exception for this directory, call:\n\
+                      \n\
+                      \tgit config --global --add safe.directory '/x\ny'\n";
+        assert_eq!(failure_reason(stderr), OWNED_FALLBACK);
+    }
+
+    #[test]
+    fn failure_reason_offers_git_quoted_commands_verbatim() {
+        let stderr = "fatal: detected dubious ownership in repository at '/a b'c'\n\
+                      To add an exception for this directory, call:\n\
+                      \n\
+                      \tgit config --global --add safe.directory '/a b'\\''c'\n";
+        assert_eq!(
+            failure_reason(stderr),
+            "is owned by another user, so git refuses it; if you trust it, run: \
+             git config --global --add safe.directory '/a b'\\''c'"
+        );
+    }
+
+    #[test]
+    fn safe_directory_fix_requires_git_quoting() {
+        let with = |arg: &str| {
+            format!(
+                "fatal: detected dubious ownership in repository at 'p'\n\
+                 {EXCEPTION_INTRO}\n\n\t{SAFE_DIRECTORY_FIX} {arg}\n"
+            )
+        };
+        for good in ["/r", "'/a b'", "'/a'\\''b'", "''"] {
+            assert!(safe_directory_fix(&with(good)).is_some(), "{good}");
+        }
+        for bad in [
+            "",
+            "/a b",
+            "'/a",
+            "/a'",
+            "'/a'b'",
+            "'/a'\\'b'",
+            "'",
+            "/a\\b",
+        ] {
+            assert_eq!(safe_directory_fix(&with(bad)), None, "{bad}");
+        }
     }
 
     #[test]
