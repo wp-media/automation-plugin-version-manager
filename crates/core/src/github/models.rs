@@ -23,6 +23,40 @@ pub struct PullRequest {
     pub repo: String,
     /// HTML URL of the pull request.
     pub html_url: Option<String>,
+    /// GitHub's `owner:branch` label of the head (e.g. `"jay23606:fix-x"`).
+    ///
+    /// Names the head across repositories, so it tells a fork's `develop`
+    /// apart from the base repo's. Can outlive a deleted fork.
+    pub head_label: Option<String>,
+    /// `owner/repo` of the head repository; `None` when GitHub omits it
+    /// (the fork was deleted).
+    pub head_repo_full_name: Option<String>,
+    /// `true` when the head comes from another repository than the base (a
+    /// fork), or when that can't be told (a repo id missing from the payload,
+    /// e.g. a deleted fork): compared by repository id, failing closed.
+    pub is_cross_repository: bool,
+}
+
+/// Whether a PR's head lives in another repository than its base.
+///
+/// Compares repository **ids**, not names: a name comparison is fragile
+/// (letter case, renames, transfers). Fails closed: a missing id (deleted fork, or a
+/// payload without the repo) counts as cross-repository, so untrusted code is
+/// never taken for the base repo's.
+///
+/// # Arguments
+///
+/// * `head_repo_id` - id of `head.repo`, if present
+/// * `base_repo_id` - id of `base.repo`, if present
+///
+/// # Returns
+///
+/// `false` only when both ids are known and equal.
+pub(crate) fn cross_repository(head_repo_id: Option<u64>, base_repo_id: Option<u64>) -> bool {
+    match (head_repo_id, base_repo_id) {
+        (Some(head), Some(base)) => head != base,
+        _ => true,
+    }
 }
 
 /// Simplified GitHub Release information.
@@ -57,4 +91,21 @@ pub struct ReleaseAsset {
     pub download_url: String,
     /// Content type (e.g., `"application/zip"`).
     pub content_type: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cross_repository;
+
+    #[test]
+    fn cross_repository_only_when_ids_differ_or_are_unknown() {
+        // Same repository: not a fork.
+        assert!(!cross_repository(Some(7), Some(7)));
+        // Different repositories: a fork.
+        assert!(cross_repository(Some(8), Some(7)));
+        // Unknown on either side (deleted fork, partial payload): fail closed.
+        assert!(cross_repository(None, Some(7)));
+        assert!(cross_repository(Some(7), None));
+        assert!(cross_repository(None, None));
+    }
 }

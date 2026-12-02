@@ -103,6 +103,10 @@ Build a plugin from a git reference. This is the primary command.
 > delivered to an output directory (e.g. pre-warming CI, or seeding the cache
 > for a later build). If you want the artifacts on disk, run a normal build.
 
+The header's `Reference:` line shows what the ref resolved to, e.g.
+`PR #123 (branch: feature/x) @ abc1234`; a PR from a fork shows the fork's
+`owner:branch`: `PR #1177 (fork: mauroTabsSpaces:develop) @ a219de9`.
+
 After a build you get: `Build complete: ...`, `Commit: <short>`, `Version: ...`,
 a per-artifact provenance line (`built` / `cache` / `downloaded`), and a
 `Source:` summary (`all built` / `all from cache` / `1 built, 2 from cache` / ...).

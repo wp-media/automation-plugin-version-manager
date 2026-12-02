@@ -963,6 +963,7 @@ mod tests {
             source,
             git_ref: git_ref.to_string(),
             commit_sha: commit.map(str::to_string),
+            fork: None,
         }
     }
 

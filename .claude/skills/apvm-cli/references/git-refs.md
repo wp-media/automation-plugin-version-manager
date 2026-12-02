@@ -123,10 +123,12 @@ Building backwpup from develop
   Reference: branch 'develop' @ 3fb4102
 ```
 
-For PRs it adds the source branch:
+For PRs it adds the source branch; a PR from a fork shows the fork's
+`owner:branch` instead (its branch is not one of the plugin repo's):
 
 ```
   Reference: PR #123 (branch: feature/x) @ abc1234
+  Reference: PR #1177 (fork: mauroTabsSpaces:develop) @ a219de9
 ```
 
 For releases (no commit yet):

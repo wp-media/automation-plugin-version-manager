@@ -593,6 +593,9 @@ fn storable_version(version: &str) -> Option<String> {
 /// [`Error::Git`] when the ref is missing or the checkout fails.
 async fn checkout_resolved(repo: &Repository, resolved: &ResolvedRef) -> Result<()> {
     match &resolved.source {
+        // A fork PR's `git_ref` is its `owner:branch` label, which names no
+        // ref of origin: its checkout fails rather than building origin's
+        // same-named branch.
         RefSource::Branch(_) | RefSource::PullRequest(_) => {
             repo.checkout_origin_branch(&resolved.git_ref).await
         }
@@ -1434,6 +1437,7 @@ impl<'a> BuildCommand<'a> {
                             source: RefSource::Release(value.to_string()),
                             git_ref: value.to_string(),
                             commit_sha: None,
+                            fork: None,
                         }));
                     }
                     _ => {
@@ -1548,6 +1552,7 @@ impl<'a> BuildCommand<'a> {
                     source: RefSource::Release(input.to_string()),
                     git_ref: input.to_string(),
                     commit_sha: None,
+                    fork: None,
                 }));
             }
             Ok(None) => {
@@ -1584,6 +1589,7 @@ impl<'a> BuildCommand<'a> {
                     source: RefSource::Release(variant.clone()),
                     git_ref: variant,
                     commit_sha: None,
+                    fork: None,
                 }))
             }
             Ok(None) => {
@@ -1668,6 +1674,7 @@ impl<'a> BuildCommand<'a> {
             source: RefSource::Release(release.tag_name.clone()),
             git_ref: release.tag_name,
             commit_sha: None,
+            fork: None,
         }))
     }
 
@@ -1728,6 +1735,7 @@ impl<'a> BuildCommand<'a> {
                 source: RefSource::Release(tag.to_string()),
                 git_ref: tag.to_string(),
                 commit_sha: None,
+                fork: None,
             },
         });
 
@@ -1948,6 +1956,7 @@ impl<'a> BuildCommand<'a> {
             source: RefSource::Release(tag.to_string()),
             git_ref: tag.to_string(),
             commit_sha: None,
+            fork: None,
         };
 
         let variants_built = variants_built(&artifacts);
@@ -2261,6 +2270,7 @@ mod tests {
             source: RefSource::Commit(TEST_SHA.to_string()),
             git_ref: TEST_SHA.to_string(),
             commit_sha: Some(TEST_SHA.to_string()),
+            fork: None,
         }
     }
 
@@ -3069,6 +3079,7 @@ mod tests {
                 source,
                 git_ref: branch.to_string(),
                 commit_sha: Some(commit.to_string()),
+                fork: None,
             },
             commit: commit.to_string(),
             commit_short: commit[..7].to_string(),
@@ -3279,6 +3290,7 @@ mod tests {
             source,
             git_ref: git_ref.to_string(),
             commit_sha: None,
+            fork: None,
         }
     }
 
@@ -3468,6 +3480,7 @@ mod tests {
             source: RefSource::Commit(input.to_string()),
             git_ref: input.to_string(),
             commit_sha: Some(input.to_string()),
+            fork: None,
         }
     }
 
