@@ -14,7 +14,9 @@
 //!
 //! A source can lack objects of the commit: a partial (blobless/treeless)
 //! clone has no blobs, and from a shallow source git clones through its
-//! transport, which copies only what the branches, tags and `HEAD` reach.
+//! transport, which copies only what the branches, tags and `HEAD` reach
+//! (and, from a source that is also partial, fails on blobs it never
+//! fetched).
 //! A checkout of an incomplete commit would silently leave files out (git
 //! 2.53 deletes them and exits 0), so the commit's objects are listed
 //! first and anything missing is an [`Error::LocalRepo`] with the remedy.
@@ -36,6 +38,13 @@ const PARTIAL_CLONE_HINT: &str = "it is probably a partial clone; run `git fetch
 const SHALLOW_HINT: &str = "the repository is shallow, so its clone gets only what its \
                             branches, tags and HEAD reach; build a branch or tag, or run \
                             `git fetch --unshallow`";
+
+/// The remedy when the source is both shallow and a partial clone.
+const SHALLOW_PARTIAL_HINT: &str = "the repository is shallow and a partial clone, so its \
+                                    clone gets only what its branches, tags and HEAD reach, \
+                                    without the blobs it never fetched; run \
+                                    `git fetch --unshallow` and `git fetch --refetch`, or use \
+                                    a full clone";
 
 /// The first character of a missing object in
 /// `rev-list --missing=print` output.
@@ -73,7 +82,9 @@ impl LocalRepo {
         let mut cmd = source_git(parent);
         cmd.args(CLONE_ARGS).arg(&self.root).arg(&dest);
         let what = format!("git clone of local repository '{}'", shown(&self.root));
-        run(&mut cmd, &what).await?;
+        if let Err(e) = run(&mut cmd, &what).await {
+            return Err(self.clone_failure(e).await);
+        }
         // Also drops every `branch.*.remote` pointing at it.
         let mut remove = git_at(&dest);
         remove.args(["remote", "remove", "origin"]);
@@ -130,12 +141,65 @@ impl LocalRepo {
     /// remedy for a shallow source or else for a partial clone; a failure to
     /// tell which is returned instead.
     async fn incomplete(&self, what: &str) -> Error {
-        let hint = match self.is_shallow().await {
-            Ok(true) => SHALLOW_HINT,
-            Ok(false) => PARTIAL_CLONE_HINT,
-            Err(e) => return e,
-        };
-        local_error(&self.root, format!("{what}: {hint}"))
+        match self.missing_hint().await {
+            Ok(hint) => local_error(&self.root, format!("{what}: {hint}")),
+            Err(e) => e,
+        }
+    }
+
+    /// `failure` of `git clone`, as [`Error::LocalRepo`] with the remedy
+    /// when the source is partial (its transport, used for a shallow
+    /// source, can't send blobs it never fetched); unchanged otherwise or
+    /// when that can't be told.
+    async fn clone_failure(&self, failure: Error) -> Error {
+        match self.is_partial().await {
+            Ok(true) => match self.missing_hint().await {
+                Ok(hint) => local_error(
+                    &self.root,
+                    format!("could not be cloned ({failure}): {hint}"),
+                ),
+                Err(e) => e,
+            },
+            _ => failure,
+        }
+    }
+
+    /// The remedy for missing objects: shallow and/or partial source, or
+    /// (neither detected) probably a partial clone.
+    ///
+    /// # Errors
+    /// [`Error::Git`] when either check fails.
+    async fn missing_hint(&self) -> Result<&'static str> {
+        Ok(match (self.is_shallow().await?, self.is_partial().await?) {
+            (true, true) => SHALLOW_PARTIAL_HINT,
+            (true, false) => SHALLOW_HINT,
+            (false, _) => PARTIAL_CLONE_HINT,
+        })
+    }
+
+    /// Whether this repository is a partial clone: `extensions.partialClone`
+    /// set or any `remote.<name>.promisor` true (read-only `git config`).
+    ///
+    /// # Errors
+    /// [`Error::Git`] when `git config` fails other than "not set".
+    async fn is_partial(&self) -> Result<bool> {
+        let extension = git_in(&self.root, &["config", "--get", "extensions.partialClone"]).await?;
+        if config_found(&extension, "extensions.partialClone")? {
+            return Ok(true);
+        }
+        let args = [
+            "config",
+            "--bool",
+            "--get-regexp",
+            r"^remote\..*\.promisor$",
+        ];
+        let promisors = git_in(&self.root, &args).await?;
+        if !config_found(&promisors, "remote.*.promisor")? {
+            return Ok(false);
+        }
+        Ok(String::from_utf8_lossy(&promisors.stdout)
+            .lines()
+            .any(|line| line.ends_with(" true")))
     }
 
     /// Whether this repository is shallow
@@ -157,15 +221,34 @@ impl LocalRepo {
     }
 }
 
-/// `git clone` arguments before the source and destination.
-const CLONE_ARGS: [&str; 6] = [
+/// `git clone` arguments before the source and destination. `--origin
+/// origin` overrides a user's `clone.defaultRemoteName`, so the remote to
+/// remove is always `origin`.
+const CLONE_ARGS: [&str; 8] = [
     "clone",
     "--quiet",
     "--no-hardlinks",
     "--dissociate",
     "--no-checkout",
+    "--origin",
+    "origin",
     "--",
 ];
+
+/// Whether a `git config --get…` found a value (exit 0) or none (exit 1).
+///
+/// # Errors
+/// [`Error::Git`] for any other exit, naming `key`.
+fn config_found(out: &std::process::Output, key: &str) -> Result<bool> {
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(Error::Git(format!(
+            "git config {key} failed: {}",
+            printable(String::from_utf8_lossy(&out.stderr).trim())
+        ))),
+    }
+}
 
 /// Runs `cmd`, described as `what` in errors.
 ///

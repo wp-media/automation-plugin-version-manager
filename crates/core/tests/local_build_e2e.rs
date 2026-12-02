@@ -94,6 +94,15 @@ test_builder!(
     vec!["f"]
 );
 test_builder!(AnonymousBuilder, "cat f > plugin.zip", vec![]);
+test_builder!(
+    CommittingBuilder,
+    "cat f > plugin.zip && git -c user.email=b@b -c user.name=b commit -q --allow-empty -m moved",
+    vec!["f"]
+);
+
+/// Commits in the clone while building, so a HEAD read afterwards would
+/// report that commit instead of the one checked out.
+struct CommittingBuilder;
 
 /// Reporter that keeps every event, for timeline assertions.
 #[derive(Default)]
@@ -752,6 +761,56 @@ fn credentials_in_a_child_process() {
         .status()
         .unwrap();
     assert!(status.success(), "the credentials child failed");
+}
+
+/// Runs in a child process ([`a_global_default_remote_name_in_a_child_process`])
+/// whose global git config renames the clone's default remote. A no-op in
+/// a normal run.
+#[tokio::test]
+async fn default_remote_name_child() {
+    if std::env::var_os("APVM_LOCAL_E2E_REMOTE_CHILD").is_none() {
+        return;
+    }
+    let fx = fixture("repo", true);
+    let output = build(
+        &fx,
+        Box::new(SourceBuilder),
+        request(&fx, "HEAD", false),
+        &Recorder::default(),
+    )
+    .await
+    .expect("a renamed default remote must not break local builds");
+    assert_eq!(delivered(&output), "three");
+}
+
+#[test]
+fn a_global_default_remote_name_in_a_child_process() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = tmp.path().join("gitconfig");
+    std::fs::write(&config, "[clone]\n\tdefaultRemoteName = upstream\n").unwrap();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "default_remote_name_child", "--test-threads=1"])
+        .env("APVM_LOCAL_E2E_REMOTE_CHILD", "1")
+        .env("GIT_CONFIG_GLOBAL", &config)
+        .status()
+        .unwrap();
+    assert!(status.success(), "the default-remote-name child failed");
+}
+
+#[tokio::test]
+async fn the_reported_commit_is_the_checked_out_one_whatever_the_build_does() {
+    let fx = fixture("repo", true);
+
+    let output = build(
+        &fx,
+        Box::new(CommittingBuilder),
+        request(&fx, "HEAD", false),
+        &Recorder::default(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(output.commit, sha_of(&fx.repo, "HEAD"));
 }
 
 #[tokio::test]

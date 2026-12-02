@@ -387,6 +387,13 @@ impl LocalCheckout<'_> {
 ///
 /// Any version, build or collect error.
 async fn build(ctx: LocalCheckout<'_>, reporter: &dyn ProgressReporter) -> Result<BuildOutput> {
+    // Read before building, as registry builds do: the record of what was
+    // built must not depend on what the build scripts do to `.git`.
+    let head = ctx
+        .workspace
+        .cloned_repository("local build()")?
+        .get_head_commit_pair()
+        .await?;
     let version = local_version(&ctx)?;
     tracing::info!(
         "Building {} v{} from {} (local: {})",
@@ -396,11 +403,6 @@ async fn build(ctx: LocalCheckout<'_>, reporter: &dyn ProgressReporter) -> Resul
         printable(&ctx.origin.repo_dir.to_string_lossy())
     );
     let built = build_variants(&ctx, &version, reporter).await?;
-    let head = ctx
-        .workspace
-        .cloned_repository("local build()")?
-        .get_head_commit_pair()
-        .await?;
     Ok(assemble(ctx, version, built, head))
 }
 
