@@ -99,7 +99,7 @@ apvm prints `⚠  PR #N comes from a fork (owner/repo), not from <owner/repo>.`,
 what that means and the commit, then `Build it? [y/N]` (default No; only `y`
 or `yes` builds). A yes approves that commit for this run only: if the PR
 moved meanwhile, `PR #N changed since you approved it (abc1234 → def5678);
-run the command again`. Without a terminal it fails with `PR #N is from a
+run the command again`. Without a terminal (stdin or stderr redirected) it fails with `PR #N is from a
 fork; re-run with --trust-fork to build it`; `--trust-fork` builds without
 asking. For now an approved fork PR is only served from a cached build of its
 commit; otherwise it fails with `… comes from a fork (owner:branch); building

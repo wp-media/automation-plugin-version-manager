@@ -59,6 +59,32 @@ impl From<Error> for BuildFailure {
     }
 }
 
+/// Ask `question` only if the user can see it: the question goes to stderr,
+/// so with stderr redirected (a log file, CI) nothing is asked and the build
+/// is refused like without a terminal on stdin (`None`). Other commands'
+/// prompts keep their stdin-only check (`prompt::confirm_on_terminal`):
+/// this one guards running untrusted code, so it never asks blind.
+///
+/// # Arguments
+///
+/// * `stderr_is_terminal` - Whether stderr is a terminal
+/// * `question` - The question
+/// * `ask` - Asks it (checking stdin itself)
+///
+/// # Errors
+///
+/// Those of `ask`.
+pub fn ask_if_visible(
+    stderr_is_terminal: bool,
+    question: &str,
+    ask: impl FnOnce(&str) -> io::Result<Option<bool>>,
+) -> io::Result<Option<bool>> {
+    if !stderr_is_terminal {
+        return Ok(None);
+    }
+    ask(question)
+}
+
 /// What follows an attempt ([`next_step`]).
 #[derive(Debug, PartialEq, Eq)]
 enum Step<T> {
@@ -253,6 +279,10 @@ fn fork_prompt(fork: &Fork, commit: &str, registry: &str) -> String {
 /// Where a fork PR's code lives, escaped: its repository (`owner/repo`),
 /// else its head label (`owner:branch`), else that it is unknown (a
 /// deleted fork).
+///
+/// Repository first on purpose, unlike the core errors (label first): the
+/// question names whose code runs (plan §3.1), while the `Reference:` line
+/// above it already shows the label.
 ///
 /// # Arguments
 ///
@@ -525,6 +555,23 @@ mod tests {
             message,
             "PR #9172 changed since you approved it (c45bc8f → def5678); run the command again"
         );
+    }
+
+    #[test]
+    fn ask_if_visible_asks_only_when_stderr_is_a_terminal() {
+        let mut asked = Vec::new();
+        let answer = ask_if_visible(false, "Go?", |q| {
+            asked.push(q.to_string());
+            Ok(Some(true))
+        });
+        assert_eq!(answer.expect("no I/O"), None, "hidden question: refused");
+        assert!(asked.is_empty());
+        let answer = ask_if_visible(true, "Go?", |q| {
+            asked.push(q.to_string());
+            Ok(Some(true))
+        });
+        assert_eq!(answer.expect("no I/O"), Some(true));
+        assert_eq!(asked, ["Go?"]);
     }
 
     #[test]

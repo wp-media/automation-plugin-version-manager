@@ -8,6 +8,7 @@
 
 mod approval;
 
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -99,14 +100,14 @@ pub struct BuildArgs {
     #[arg(long = "warm-cache", conflicts_with = "no_cache")]
     pub warm_cache: bool,
 
-    /// Build code that doesn't come from the registry repository (fork PRs;
-    /// `--repo` clones of another origin) without asking
+    /// Build code that doesn't come from the registry repository (fork PRs)
+    /// without asking
     ///
     /// Without it, apvm shows where such code comes from and its commit, and
     /// asks `[y/N]` before anything is cloned or run (default No); a yes
-    /// approves that commit only, for this run. Without a terminal (scripts,
-    /// CI) nothing can be asked, so the build is refused unless this flag is
-    /// passed. Building runs that code's own npm/composer scripts with your
+    /// approves that commit only, for this run. Unless stdin and stderr are
+    /// terminals (scripts, CI) nothing is asked, so the build is refused
+    /// unless this flag is passed. Building runs that code's own npm/composer scripts with your
     /// permissions: it runs without well-known credential variables
     /// (`GITHUB_TOKEN`, `SSH_AUTH_SOCK`, …), but it is not a sandbox.
     #[arg(long = "trust-fork")]
@@ -339,7 +340,9 @@ impl BuildArgs {
         };
         let registry = format!("{}/{}", project.owner, project.repo);
         let mut ask = |question: &str| {
-            prompt::confirm_on_terminal(&color::paint_stderr(question, Color::Yellow))
+            approval::ask_if_visible(std::io::stderr().is_terminal(), question, |question| {
+                prompt::confirm_on_terminal(&color::paint_stderr(question, Color::Yellow))
+            })
         };
         let result = approval::run_approved(
             self.trust_fork,
