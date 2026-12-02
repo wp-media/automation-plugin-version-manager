@@ -86,7 +86,7 @@ pub use deploy::{
     BindConfirmation, BuildPackageRequest, BuiltPackages, ConfirmedReasons, DeployError,
     InstallBuildOutcome, InstallBuildRequest,
 };
-pub use git::{BuildWorkspace, RefResolver, RefSource, ResolvedRef};
+pub use git::{BuildWorkspace, ForkInfo, RefResolver, RefSource, ResolvedRef};
 pub use maintenance::{CacheMaintenance, CleanRequest};
 // What builders declare about their WordPress plugins (`Apvm::plugin_hints`),
 // so consumers read the hints without a direct apvm-sites dependency.
