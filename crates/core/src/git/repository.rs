@@ -841,7 +841,7 @@ mod tests {
     #[tokio::test]
     async fn clone_of_missing_source_fails_with_git_error() {
         let missing = TempDir::new().unwrap();
-        let url = format!("file://{}/nope", missing.path().display());
+        let url = format!("{}/nope", file_url(&missing));
         let dest = missing.path().join("dest");
 
         let err = Repository::clone(&url, &dest)
@@ -1181,9 +1181,6 @@ mod tests {
         );
     }
 
-    // Unix-only: on Windows `file_url` embeds a backslash path, which would
-    // become the `url.<base>.insteadOf` config subsection — untested there.
-    #[cfg(unix)]
     #[tokio::test]
     async fn token_fetch_and_pull_run_on_the_clean_url_and_store_no_token() {
         let origin = make_remote_repo();
@@ -1342,9 +1339,6 @@ mod tests {
         assert_eq!(repo.get_remote_url("origin").await.unwrap(), DEAD_HTTPS_URL);
     }
 
-    // Unix-only for the same reason as
-    // `token_fetch_and_pull_run_on_the_clean_url_and_store_no_token`.
-    #[cfg(unix)]
     #[tokio::test]
     async fn token_pull_head_fetch_runs_on_the_clean_url_and_stores_no_token() {
         let origin = make_bare_remote_repo();

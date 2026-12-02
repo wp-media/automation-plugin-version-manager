@@ -1568,7 +1568,7 @@ mod tests {
     #[tokio::test]
     async fn remote_unreachable_fails_early_with_clear_error() {
         let missing = tempfile::TempDir::new().unwrap();
-        let url = format!("file://{}/nope", missing.path().display());
+        let url = format!("{}/nope", file_url(&missing));
 
         let err = remote_resolver(&url)
             .resolve("branch:main")
