@@ -585,7 +585,7 @@ SiteReporter` for its events. Bad targets fail before any site is reached.
 | `status(targets, query)` | The same read, rows for absent plugins too, expectations (`ops::status`: met / not met / undetermined), optional ownership checks | `StatusReport` (`verdict()`; `Verdict::exit_code`: 0, 1, 3) |
 | `plan(request, options, targets)` | Preflight (probe + reads) and the [planner](#lifecycle-planner-ops), planned again until complete | `BatchPlan<Unbound>` (failed sites in `failed`) |
 | `apply(bound_plan)` | Per site: re-probe, take the [site lock](#site-lock-opslock-remotelock), stage packages, run each step and verify it by re-reading the site | `Report` |
-| `run_wp(&WpRun, targets)` | One WP-CLI command per site under its lock, as the identity and WordPress user; a may-write command needs `WpRun::allow_writes` | `RunReport` (`exit_code`) |
+| `run_wp(targets, WpRun)` | One WP-CLI command per site under its lock, as the identity and WordPress user; a may-write command needs `WpRun::allow_writes` | `RunReport` (`exit_code`) |
 | `lock_holder(site)`, `unlock(site, &shown)` | Read a site's lock holder; remove that lock only (by its token) | `Option<LockHolder>`, `Removal` |
 
 - **Plan → bind → apply:** `BatchPlan::bind(built)` matches built

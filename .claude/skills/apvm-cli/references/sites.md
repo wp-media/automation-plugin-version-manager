@@ -54,7 +54,7 @@ the site sets `--allow-root`:
 |----------------------------|---------|
 | the login user, its primary group | the login user, no sudo |
 | the login user, another group `G` | `sudo -n -u <login> -g G` when sudoers allows it, else the login user (no sudo at all on a setgid directory whose group it is in); new files are then checked, and a wrong group repaired with `chgrp` |
-| another user `U`, group `G` | `sudo -n -u U -g G`, else `sudo -n -u U` with new files checked after; `runuser -u U -g G` when you log in as root without sudo |
+| another user `U`, group `G` | `sudo -n -u U -g G`, else `sudo -n -u U` with new files checked after; a root login uses `runuser -u U -g G` instead whenever runuser is installed and `G` has a name (sudo is then the fallback) |
 | root | refused (`owner_is_root`) unless `--allow-root` |
 
 `--run-as login` (the SSH user, no sudo) or `--run-as <USER>`, and `--owner
@@ -67,8 +67,10 @@ ownership`](#apvm-wp-ownership--owner-group-and-group-bits)).
 ### sudoers recipes
 
 The login user (`deploy` below) needs a password-less rule for the
-identity. It must be `NOPASSWD: ALL` for that identity: apvm runs `env`
-and the WP-CLI command there, never a shell that parses data. Edit with
+identity. It must be `NOPASSWD: ALL` for that identity: apvm runs many
+fixed-argv commands there (WP-CLI through `env`, `sh -c` scripts fixed in
+apvm that take data only as arguments, `stat`, `find`, `wc`, `sha256sum`,
+`tee`, `chgrp`, `rm`, …), never a shell that parses data. Edit with
 `visudo` (or a file in `/etc/sudoers.d/`):
 
 ```text
@@ -76,7 +78,9 @@ and the WP-CLI command there, never a shell that parses data. Edit with
 deploy ALL=(www-data : www-data) NOPASSWD: ALL
 
 # FTP-owned sites (files ftpuser:www-data, directories 2775): WP-CLI runs as
-# ftpuser with group www-data, so new files stay ftpuser:www-data and group-writable.
+# ftpuser with group www-data, so new files stay ftpuser:www-data. Their group
+# bits come from the umask and WordPress's FS_CHMOD_*; the site's default
+# ownership policy (mirror) adds any the plugins directory grants.
 # The plain form (ftpuser) is enough when ftpuser is a member of www-data.
 deploy ALL=(ftpuser : www-data) NOPASSWD: ALL
 
@@ -90,9 +94,10 @@ Defaults:deploy !requiretty
 
 When the FTP user itself is the SSH login, no rule is needed (it runs as
 itself); with umask `0002` and setgid directories its new files already
-get the group. A refused probe names the exact line to add
-(`sudo_not_allowed`, `sudo_password_required`, `sudo_requiretty`,
-`sudo_missing`). sudo logs every refused probe (syslog/journald): expect
+get the group. A refused probe names the fix: the rule to add
+(`sudo_not_allowed`, `sudo_password_required`), the `Defaults:<login>
+!requiretty` line (`sudo_requiretty`), or installing sudo with such a rule
+(`sudo_missing`). sudo logs every refused probe (syslog/journald): expect
 those entries while you set a server up.
 
 ### The WordPress user
@@ -576,7 +581,7 @@ authority).
 | `ssh_connection_lost` | The connection dropped during the test | run it again |
 | `ssh_missing` | No usable OpenSSH client | install one, or `apvm server defaults --ssh-binary <PATH>` |
 | `invalid_input` | A local SSH file is unusable (missing key, a group-writable ssh_config, a known_hosts path with `%`, a system ssh_config ssh would refuse to include, …) | the flag to fix, or `chmod go-w` |
-| `sudo_password_required`, `sudo_not_allowed`, `sudo_requiretty`, `sudo_missing` | sudo cannot run WP-CLI as the identity without a password | the message names the sudoers line to add (`deploy ALL=(www-data : www-data) NOPASSWD: ALL`; edit with `visudo`) |
+| `sudo_password_required`, `sudo_not_allowed`, `sudo_requiretty`, `sudo_missing` | sudo cannot run WP-CLI as the identity without a password | the message names the fix: the rule to add (`deploy ALL=(www-data : www-data) NOPASSWD: ALL`), `Defaults:deploy !requiretty`, or installing sudo; edit with `visudo` |
 | `owner_is_root` | root owns the plugins directory (or would run WP-CLI) | give it to the site's user, or `--allow-root` |
 | `plugins_dir_mismatch` | WordPress uses another plugins directory, a link the site could plant, or an `--owner` that does not own it | check who owns it, then `--plugins-dir <PATH>` (or `--owner`) |
 | `wp_cli_missing` | The WP-CLI command cannot run as the identity, or is not WP-CLI | `--wp-cli "<CMD>"` |
@@ -1683,7 +1688,7 @@ line; the run goes on. `HOME` decides where `~/.apvm` is.
 | Exit | Inventory commands, `site test`, `server test` | `wp list` | `wp status`, `is-installed`, `is-active` | `wp install`, `activate`, `deactivate`, `uninstall`, `reset`, `delete`, `ownership` | `wp run` |
 |------|-----|-----|-----|-----|-----|
 | 0 | done; every test passed; declined removal | every site listed | every check met (plain query: everything read) | every item done, no-op or skipped; declined (`Aborted. Nothing changed.`) | one site: WP-CLI exited 0; several: all did; declined |
-| 1 | refused input, unknown id, invalid inventory, a failed test, no terminal without `-y` | a site could not be listed; refused input | a check **definitively not met** (only that) | anything blocked, failed or unknown; a site that failed its preflight; refused input; `confirmation_required`; a dry run with anything blocked | several sites: one exited non-zero or did not run; refused input |
+| 1 | refused input, unknown id, invalid inventory, a failed test, no terminal without `-y` | a site could not be listed; refused input | a check **definitively not met** (only that) | anything blocked, failed or unknown; a site that failed its preflight; refused input; `confirmation_required`; a dry run with anything blocked | several sites: one exited non-zero or did not run; refused input; `confirmation_required` |
 | 2 | invalid arguments (clap) | invalid arguments | any refusal before connecting (bad arguments, unknown targets, project or variant, unreadable inventory) | invalid arguments | invalid arguments |
 | 3 | — | — | nothing not met, but something could not be checked | — | — |
 | 1–254, 255 | — | — | — | — | one site: WP-CLI's own status (its 255 arrives as 254); 255 = apvm could not run it, or did not see it end (it may have run in part) |
@@ -1693,7 +1698,8 @@ line; the run goes on. `HOME` decides where `~/.apvm` is.
 ## All error codes
 
 Stable `snake_case` codes, shown as `✗ <code>: <message>` and in `--json`
-(`"code"`), the same in the Node bindings. Each command's section says
+(`"code"`), and in the Node bindings' reports (their rejections use
+PascalCase `err.code`s instead, e.g. `InvalidArg`). Each command's section says
 which it returns and the remedy apvm prints.
 
 | Area | Codes |
