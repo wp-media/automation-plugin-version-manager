@@ -92,8 +92,8 @@ The build header's `Reference:` line shows what was resolved, e.g. `PR #123
 (branch: feature/x) @ abc1234`; a PR from a fork shows the fork's
 `owner:branch`: `PR #1177 (fork: mauroTabsSpaces:develop) @ a219de9`.
 Fork PRs are refused for now (`PR #N comes from a fork (…); building fork PRs is
-not supported yet`), before any clone; a cached build of that exact commit is
-still served.
+not supported yet`), before any clone; only a fully cached build of that exact
+commit (every requested variant) is still served.
 
 ### Special Keyword Refs
 

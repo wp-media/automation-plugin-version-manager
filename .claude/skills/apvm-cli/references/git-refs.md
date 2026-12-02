@@ -132,8 +132,8 @@ For PRs it adds the source branch; a PR from a fork shows the fork's
 ```
 
 Fork PRs are refused for now (`PR #N comes from a fork (…); building fork PRs is
-not supported yet`), before any clone; a cached build of that exact commit is
-still served.
+not supported yet`), before any clone; only a fully cached build of that exact
+commit (every requested variant) is still served.
 
 For releases (no commit yet):
 
