@@ -6,7 +6,8 @@
 #
 # A stub curl logs its arguments, serves $STUB_FILES/<the URL's last part> or fails like
 # a network error (exit 7), and hands file:// URLs to the real curl; a stub gh logs its
-# calls and fails the one named by GH_FAIL (`issue list`, `issue edit`, …).
+# calls and fails the one named by GH_FAIL (`issue list`, `issue edit`, …). With
+# CURL_NODATA set, curl exits 0 writing nothing (`missing`) or an empty file (`empty`).
 
 APVM_QA="$HERE/../apvm-qa.sh"
 PIN_WATCH="$HERE/../pin-watch.sh"
@@ -37,6 +38,10 @@ while [ $# -gt 0 ]; do
 	case $1 in -o) dest=$2 && shift ;; esac
 	shift
 done
+case ${CURL_NODATA:-} in
+missing) exit 0 ;;
+empty) : >"$dest" && exit 0 ;;
+esac
 [ -f "$STUB_FILES/${url##*/}" ] || { echo "stub curl: cannot reach $url" >&2; exit 7; }
 cp "$STUB_FILES/${url##*/}" "$dest"
 STUB
@@ -59,6 +64,7 @@ STUB
 	H_PHAR=$(sha "$WORK/files/wp-cli-9.9.9.phar" 512)
 	REAL_CURL=$(command -v curl)
 	GH_FAIL=''
+	CURL_NODATA=''
 	# Hash tools that fail (after printing a well-formed digest), or succeed printing nothing.
 	mkdir -p "$WORK/hash-fails" "$WORK/hash-empty" "$WORK/hash-short"
 	for _bits in 256 512; do
@@ -87,7 +93,7 @@ write_fixtures() {
 run_cmd() {
 	: >"$WORK/curl.log"
 	REAL_CURL=$REAL_CURL PATH="$WORK/bin:$PATH" STUB_FILES="$WORK/files" GH_LOG="$WORK/gh.log" STUB_BODY="$WORK/body" \
-		GH_FAIL=$GH_FAIL CURL_LOG="$WORK/curl.log" "$@" >"$WORK/out" 2>"$WORK/err"
+		GH_FAIL=$GH_FAIL CURL_NODATA=$CURL_NODATA CURL_LOG="$WORK/curl.log" "$@" >"$WORK/out" 2>"$WORK/err"
 	R_RC=$?
 	R_OUT=$(cat "$WORK/out")
 	R_ERR=$(cat "$WORK/err")
@@ -157,6 +163,13 @@ apvm-qa:   actual:   $_good"
 	truth 'fetch_pinned download failure: message' has "$R_ERR" 'apvm-qa: download failed: https://example.test/absent.zip'
 	falsity 'fetch_pinned download failure: dest not written' test -e "$WORK/dest"
 	falsity 'fetch_pinned download failure: no .part left' test -e "$WORK/dest.part"
+	for CURL_NODATA in missing empty; do
+		run_lib fetch_pinned https://example.test/alpha.1.0.zip "$H_ALPHA" "$WORK/dest"
+		truth "fetch_pinned curl exit 0, $CURL_NODATA file: download failed" has "$R_RC:$R_ERR" '1:apvm-qa: download failed: https://example.test/alpha.1.0.zip'
+		falsity "fetch_pinned curl exit 0, $CURL_NODATA file: dest not written" test -e "$WORK/dest"
+		falsity "fetch_pinned curl exit 0, $CURL_NODATA file: no .part left" test -e "$WORK/dest.part"
+	done
+	CURL_NODATA=''
 	run_lib fetch_pinned "file://$WORK/src" "sha256:$(zeros 63 0)" "$WORK/dest"
 	truth 'fetch_pinned refuses a short pin' has "$R_RC:$R_ERR" '1:apvm-qa: bad pin'
 	run_lib fetch_pinned "file://$WORK/src" "sha1:$(zeros 40 0)" "$WORK/dest"
@@ -219,6 +232,12 @@ skip      helper"
 	truth 'check-pins failed download: line' has "$R_OUT" 'FAILED    wordpress https://example.test/wordpress-7.2.zip (download failed, curl exit 7)'
 	truth 'check-pins failed download: summary' has "$R_OUT" 'check-pins: 0 mismatched, 1 failed to download'
 	falsity 'check-pins failed download: no MISMATCH' has "$R_OUT" MISMATCH
+	write_fixtures "sha256:$(zeros 64 2)"
+	for CURL_NODATA in missing empty; do
+		check_pins_run
+		eq "check-pins curl exit 0, $CURL_NODATA file: a failed download, never cannot-hash or MISMATCH" "$R_RC:$(printf '%s\n' "$R_OUT" | grep -c '^FAILED .*(download failed, curl exit 0 without data)$')" 3:3
+	done
+	CURL_NODATA=''
 	mv "$WORK/core.zip" "$WORK/files/wordpress-7.2.zip"
 	printf 'plugin  bad  1.0  active  https://example.test/x.zip\n' >>"$WORK/lock"
 	check_pins_run
@@ -345,6 +364,17 @@ pin_watch_tests() {
 	pin_watch_case 9 'an older report' "$_bad"
 	eq 'pin-watch failed edit: exit 1' "$R_RC" 1
 	falsity 'pin-watch failed edit: no comment' has "$R_GH" 'issue comment'
+	GH_FAIL='issue create'
+	pin_watch_case '' '' "$_bad"
+	eq 'pin-watch failed create: exit 1, error line' "$R_RC:$(printf '%s\n' "$R_OUT" | grep -c '::error::issue sync failed')" 1:1
+	GH_FAIL='issue view'
+	pin_watch_case 9 'an older report' "$_bad"
+	eq 'pin-watch failed view: exit 1, error line' "$R_RC:$(printf '%s\n' "$R_OUT" | grep -c '::error::issue sync failed')" 1:1
+	falsity 'pin-watch failed view: no edit' has "$R_GH" 'issue edit'
+	falsity 'pin-watch failed view: no comment' has "$R_GH" 'issue comment'
+	GH_FAIL='issue comment'
+	pin_watch_case 9 'an older report' "$_bad"
+	eq 'pin-watch failed comment: exit 1, error line' "$R_RC:$(printf '%s\n' "$R_OUT" | grep -c '::error::issue sync failed')" 1:1
 	GH_FAIL='issue close'
 	pin_watch_case 9 ''
 	eq 'pin-watch failed close: exit 1' "$R_RC:$(printf '%s\n' "$R_OUT" | grep -c '::error::issue sync failed')" 1:1
