@@ -560,7 +560,11 @@ fn civil(days: i64) -> (i64, u32, u32) {
 }
 
 /// The log lines of `event`, without time stamps: `<site>: <what>`, or
-/// `run: <what>`; every remote or caller text escaped ([`printable`]).
+/// `pass: <what>` for a run's start and end. An operation runs one or more
+/// passes over its sites (probe and plan, then apply), so `pass:`, never
+/// `run:`, keeps a planning pass's `1 done` from reading as the whole run's
+/// before a `failed: …` note. Every remote or caller text is escaped
+/// ([`printable`]).
 ///
 /// # Arguments
 ///
@@ -568,7 +572,7 @@ fn civil(days: i64) -> (i64, u32, u32) {
 pub(super) fn describe(event: &SiteEvent) -> Vec<String> {
     match event {
         SiteEvent::RunStarted { sites } => vec![format!(
-            "run: {} site(s): {}",
+            "pass: {} site(s): {}",
             sites.len(),
             printable(&sites.join(", "))
         )],
@@ -604,7 +608,7 @@ pub(super) fn describe(event: &SiteEvent) -> Vec<String> {
             }
         }],
         SiteEvent::RunFinished { done, failed } => {
-            vec![format!("run: {done} done, {failed} failed")]
+            vec![format!("pass: {done} done, {failed} failed")]
         }
     }
 }

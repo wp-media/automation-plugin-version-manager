@@ -1684,7 +1684,9 @@ directory; the newest 50 are kept. Each holds the targets, every site's
 steps, the remote commands with their exit status and output (at most
 4 KiB each, escaped; `wp run` keeps WP-CLI's arguments and output
 verbatim, so a secret in them lands there too), warnings and results.
-Every report names its log (`Log: <path>`, `"log"` in `--json`); a run that
+Each pass over the sites (probe and plan, then apply) opens with `pass: N
+site(s): <ids>` and closes with `pass: N done, N failed` (that pass's
+sites, not the run's result). Every report names its log (`Log: <path>`, `"log"` in `--json`); a run that
 fails before its report ends the log with `failed: <code>: <message>` and
 prints `Log: <path>` on stderr. A log that cannot be written is a `warn`
 line; the run goes on. `HOME` decides where `~/.apvm` is.

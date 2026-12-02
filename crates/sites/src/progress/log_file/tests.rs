@@ -190,7 +190,7 @@ fn every_event_has_its_lines() {
             SiteEvent::RunStarted {
                 sites: vec!["shop".into(), "blog".into()],
             },
-            vec!["run: 2 site(s): shop, blog"],
+            vec!["pass: 2 site(s): shop, blog"],
         ),
         (
             SiteEvent::SiteStarted {
@@ -241,7 +241,7 @@ fn every_event_has_its_lines() {
         ),
         (
             SiteEvent::RunFinished { done: 1, failed: 1 },
-            vec!["run: 1 done, 1 failed"],
+            vec!["pass: 1 done, 1 failed"],
         ),
     ];
     for (event, lines) in cases {
@@ -360,7 +360,7 @@ fn a_run_log_is_created_private_and_written_line_by_line() {
     let path = log.finish().expect("finished");
     assert_eq!(
         fs::read_to_string(&path).expect("read"),
-        "2026-10-09T10:22:31.123Z shop: started\n2026-10-09T10:22:31.123Z run: 1 done, 0 failed\n"
+        "2026-10-09T10:22:31.123Z shop: started\n2026-10-09T10:22:31.123Z pass: 1 done, 0 failed\n"
     );
     #[cfg(unix)]
     {
