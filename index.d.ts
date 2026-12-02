@@ -221,8 +221,9 @@ export declare class Apvm {
    * connection; `VariantConflict` for two variants installing to one
    * slug; `ConfirmationRequired` as above; the build's errors
    * (`GenericFailure` for git/build failures, `InvalidArg` for a missing
-   * token or release, `PackageInvalid` for an artifact that is not the
-   * declared plugin).
+   * token or release, `ForkNotApproved` for a fork PR, which no option
+   * here approves, with `build()`'s properties, `PackageInvalid` for an
+   * artifact that is not the declared plugin).
    *
    * # TypeScript
    *
@@ -303,10 +304,21 @@ export declare class Apvm {
    *   Called with Node.js error-first callback shape:
    *   `(err, event) => void`, where `event` is a [`JsBuildEvent`].
    *
+   * A fork PR builds only when approved (its scripts run on this
+   * machine): `approvedForkCommit` (that commit) or `trustFork: true`.
+   *
    * # Throws
    *
-   * - `InvalidArg` if the project is not found
-   * - `InvalidArg` if a private repo has no token
+   * (Rejects)
+   * - `InvalidArg` if the project is not found, a private repo has no
+   *   token, or both `approvedForkCommit` and `trustFork: true` are set
+   * - `ForkNotApproved` for an unapproved fork PR (nothing cloned or
+   *   run), with `err.prNumber`, `err.headRepo`, `err.headLabel` and
+   *   `err.commit` (each `null` when unknown): retry with
+   *   `approvedForkCommit: err.commit`
+   * - `ForkApprovalStale` when `approvedForkCommit` is not the PR's
+   *   current head (a newer push), with `err.prNumber`, `err.approved`
+   *   and `err.current` (`null` when unknown)
    * - `GenericFailure` for git, build, or I/O errors
    *
    * # TypeScript
@@ -358,9 +370,10 @@ export declare class Apvm {
    *
    * # Throws
    *
-   * - `InvalidArg` if the project is not found
-   * - `InvalidArg` if a private repo has no token
-   * - `GenericFailure` for git, build, or I/O errors
+   * (Rejects) as `build()`: `InvalidArg` (unknown project, private repo
+   * without a token, both fork approvals), `ForkNotApproved` /
+   * `ForkApprovalStale` for a fork PR (approve it with the same
+   * options), `GenericFailure` for git, build, or I/O errors.
    *
    * # Returns
    *
@@ -390,6 +403,8 @@ export declare class Apvm {
    * Build a project from a pull request number.
    *
    * Convenience method equivalent to `build({ gitRef: 'pr:{prNumber}', ... })`.
+   * A fork PR rejects with `ForkNotApproved`: approve it through
+   * `build()` (`approvedForkCommit` or `trustFork`).
    *
    * # Arguments
    *
@@ -1297,6 +1312,24 @@ export interface BuildOptions {
    * level (`cacheEnabled: false`), still warms the cache.
    */
   noCache?: boolean
+  /**
+   * Approve building this exact commit of a fork PR: the full SHA (40
+   * or 64 hex digits) a `ForkNotApproved` rejection gives as
+   * `err.commit`. Passed through unchecked: anything else (a prefix, an
+   * older push) never matches, so a fork PR then rejects with
+   * `ForkApprovalStale`. Ignored for code from the project's own
+   * repository. Not with `trustFork: true` (`InvalidArg`). `null` is
+   * absent (as `err.commit` of an unknown commit).
+   */
+  approvedForkCommit?: string | null
+  /**
+   * Approve building a fork PR whatever its commit (scripts and CI that
+   * opted in; defaults to `false`). Its build scripts run on this
+   * machine with the user's permissions, without the credential
+   * variables (GitHub, npm and Composer tokens, the SSH agent). Not with
+   * `approvedForkCommit` (`InvalidArg`). `null` is absent.
+   */
+  trustFork?: boolean | null
 }
 
 /**
@@ -3612,4 +3645,22 @@ export interface WarmOptions {
    * - **WP Rocket / Imagify**: Have no variants (this field is ignored)
    */
   variants?: Array<string>
+  /**
+   * Approve building this exact commit of a fork PR: the full SHA (40
+   * or 64 hex digits) a `ForkNotApproved` rejection gives as
+   * `err.commit`. Passed through unchecked: anything else (a prefix, an
+   * older push) never matches, so a fork PR then rejects with
+   * `ForkApprovalStale`. Ignored for code from the project's own
+   * repository. Not with `trustFork: true` (`InvalidArg`). `null` is
+   * absent (as `err.commit` of an unknown commit).
+   */
+  approvedForkCommit?: string | null
+  /**
+   * Approve building a fork PR whatever its commit (scripts and CI that
+   * opted in; defaults to `false`). Its build scripts run on this
+   * machine with the user's permissions, without the credential
+   * variables (GitHub, npm and Composer tokens, the SSH agent). Not with
+   * `approvedForkCommit` (`InvalidArg`). `null` is absent.
+   */
+  trustFork?: boolean | null
 }
