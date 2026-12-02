@@ -374,22 +374,33 @@ impl Repository {
         Ok(output.status.success())
     }
 
-    /// The full SHA of the commit `revision` names
-    /// (`git rev-parse --verify --end-of-options <revision>^{commit}`).
+    /// The full SHA of the commit the fully qualified ref `reference` points
+    /// at, peeled (`git rev-parse --verify --quiet <reference>^{commit}`).
     ///
     /// # Arguments
     ///
-    /// * `revision` - A full SHA or a fully qualified ref
+    /// * `reference` - A fully qualified ref (`refs/…`), e.g.
+    ///   [`pull_head_ref`](Self::pull_head_ref)
     ///
     /// # Errors
     ///
-    /// [`Error::Git`] when `revision` names no commit, git cannot be started,
-    /// or its answer is not a full SHA.
-    pub async fn commit_of(&self, revision: &str) -> Result<String> {
+    /// [`Error::Git`] when `reference` does not start with `refs/` (refused
+    /// before git), names no commit, git cannot be started, or its answer is
+    /// not a full SHA.
+    pub async fn commit_of(&self, reference: &str) -> Result<String> {
+        // The `refs/` prefix guarantees the argument can't be read as an
+        // option, so no `--end-of-options` (which `rev-parse` only accepts
+        // from git 2.30; public builds don't require a newer git).
+        if !reference.starts_with("refs/") {
+            return Err(Error::Git(format!(
+                "'{}' is not a fully qualified ref",
+                apvm_sites::printable(reference)
+            )));
+        }
         let output = crate::process::output(
             super::tokio_command()
-                .args(["rev-parse", "--verify", "--quiet", "--end-of-options"])
-                .arg(format!("{revision}^{{commit}}"))
+                .args(["rev-parse", "--verify", "--quiet"])
+                .arg(format!("{reference}^{{commit}}"))
                 .current_dir(&self.path),
         )
         .await
@@ -398,7 +409,7 @@ impl Repository {
         if !output.status.success() || !crate::commands::trust::is_full_sha(&sha) {
             return Err(Error::Git(format!(
                 "'{}' names no commit",
-                apvm_sites::printable(revision)
+                apvm_sites::printable(reference)
             )));
         }
         Ok(sha)
@@ -1414,9 +1425,16 @@ mod tests {
         assert_eq!(repo.commit_of("refs/tags/v2.0.0").await.unwrap(), tagged);
         let err = repo.commit_of("refs/apvm/pull/7").await.unwrap_err();
         assert!(err.to_string().contains("names no commit"), "{err}");
-        // Option-looking input is a revision, never an option.
-        let err = repo.commit_of("--all").await.unwrap_err();
-        assert!(err.to_string().contains("'--all' names no commit"), "{err}");
+        // Anything but a fully qualified ref is refused before git, so an
+        // option-looking or DWIM name never reaches it.
+        for bad in ["--all", "HEAD", "main", "v2.0.0"] {
+            let err = repo.commit_of(bad).await.unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains(&format!("'{bad}' is not a fully qualified ref")),
+                "{err}"
+            );
+        }
     }
 
     #[tokio::test]
