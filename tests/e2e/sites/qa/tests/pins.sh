@@ -1,13 +1,15 @@
 # shellcheck shell=sh
 #
 # pins.sh — offline tests of the QA mirror's pinned downloads: apvm-qa.sh's fetch and
-# check-pins. Sourced by self-test.sh, whose WORK, HERE
+# check-pins, pin-watch.sh's issue handling. Sourced by self-test.sh, whose WORK, HERE
 # and assertion helpers (eq, truth, falsity, fail) it uses; entry point: pins.
 #
 # A stub curl serves $STUB_FILES/<the URL's last part> or fails like a network error
-# (exit 7), and hands file:// URLs to the real curl.
+# (exit 7), and hands file:// URLs to the real curl; a stub gh logs its calls.
 
 APVM_QA="$HERE/../apvm-qa.sh"
+PIN_WATCH="$HERE/../pin-watch.sh"
+TITLE='QA mirror: a pinned download no longer matches upstream'
 
 # sha FILE BITS — prints FILE's SHA-BITS hex digest (BITS: 256 or 512).
 sha() { "sha${2}sum" <"$1" | cut -d' ' -f1; }
@@ -21,7 +23,7 @@ has() {
 	return 1
 }
 
-# make_stubs — writes the stub curl into $WORK/bin and the files it serves.
+# make_stubs — writes the stub curl and gh into $WORK/bin and the files curl serves.
 make_stubs() {
 	mkdir -p "$WORK/bin" "$WORK/files"
 	cat >"$WORK/bin/curl" <<'STUB'
@@ -36,7 +38,15 @@ done
 [ -f "$STUB_FILES/${url##*/}" ] || { echo "stub curl: cannot reach $url" >&2; exit 7; }
 cp "$STUB_FILES/${url##*/}" "$dest"
 STUB
-	chmod +x "$WORK/bin/curl"
+	cat >"$WORK/bin/gh" <<'STUB'
+#!/bin/sh
+printf '%s\n' "$*" >>"$GH_LOG"
+case "$1 $2" in
+"issue list") [ -z "${STUB_ISSUE:-}" ] || echo "$STUB_ISSUE" ;;
+"issue view") cat "$STUB_BODY" ;;
+esac
+STUB
+	chmod +x "$WORK/bin/curl" "$WORK/bin/gh"
 	printf 'core\n' >"$WORK/files/wordpress-7.2.zip"
 	printf 'alpha\n' >"$WORK/files/alpha.1.0.zip"
 	printf 'phar\n' >"$WORK/files/wp-cli-9.9.9.phar"
@@ -62,9 +72,10 @@ write_fixtures() {
 		"ARG WP_CLI_SHA512=$H_PHAR" >"$WORK/Dockerfile"
 }
 
-# run_cmd CMD… — runs CMD with the stub first in PATH; sets R_RC, R_OUT and R_ERR.
+# run_cmd CMD… — runs CMD with the stubs first in PATH; sets R_RC, R_OUT and R_ERR.
 run_cmd() {
-	REAL_CURL=$REAL_CURL PATH="$WORK/bin:$PATH" STUB_FILES="$WORK/files" "$@" >"$WORK/out" 2>"$WORK/err"
+	REAL_CURL=$REAL_CURL PATH="$WORK/bin:$PATH" STUB_FILES="$WORK/files" GH_LOG="$WORK/gh.log" STUB_BODY="$WORK/body" \
+		"$@" >"$WORK/out" 2>"$WORK/err"
 	R_RC=$?
 	R_OUT=$(cat "$WORK/out")
 	R_ERR=$(cat "$WORK/err")
@@ -187,6 +198,53 @@ dockerfile_tests() {
 	done
 }
 
+# pin_watch_case ISSUE BODY [ALPHA_PIN] — runs pin-watch.sh on the fixtures, with an open
+# issue numbered ISSUE (empty: none) whose body is BODY; sets R_* and R_GH (gh's calls).
+pin_watch_case() {
+	write_fixtures "${3:-}"
+	printf '%s' "$2" >"$WORK/body"
+	: >"$WORK/gh.log"
+	STUB_ISSUE=$1 run_cmd bash "$PIN_WATCH" "$WORK/lock" "$WORK/Dockerfile"
+	R_GH=$(cat "$WORK/gh.log")
+}
+
+# pin_watch_tests — pin-watch.sh's issue handling for each check-pins outcome.
+pin_watch_tests() {
+	_bad=sha256:$(zeros 64 3)
+	pin_watch_case '' ''
+	eq 'pin-watch clean, no issue: exit' "$R_RC" 0
+	eq 'pin-watch clean, no issue: only the lookup' "$R_GH" "issue list --state open --search in:title \"$TITLE\" --json number,title --jq map(select(.title == \"$TITLE\")) | .[0].number // empty"
+	pin_watch_case 7 ''
+	eq 'pin-watch clean, open issue: exit' "$R_RC" 0
+	truth 'pin-watch clean, open issue: closed with a comment' has "$R_GH" 'issue close 7 --comment Every pin matches upstream again'
+	pin_watch_case '' '' "$_bad"
+	eq 'pin-watch mismatch: exit' "$R_RC" 2
+	truth 'pin-watch mismatch: issue created' has "$R_GH" "issue create --title $TITLE --body "
+	truth 'pin-watch mismatch: body has the actual digest' has "$R_GH" "actual:   $H_ALPHA"
+	truth 'pin-watch mismatch: body says how to verify' has "$R_GH" 'compare its files with the SVN tag'
+	truth 'pin-watch mismatch: error annotation' has "$R_OUT" '::error::a pinned download no longer matches upstream'
+	falsity 'pin-watch mismatch: nothing closed' has "$R_GH" 'issue close'
+	write_fixtures "$_bad"
+	check_pins_run
+	pin_watch_case 9 "before $R_OUT after" "$_bad"
+	truth 'pin-watch same report: body refreshed' has "$R_GH" 'issue edit 9 --body '
+	falsity 'pin-watch same report: no comment' has "$R_GH" 'issue comment'
+	falsity 'pin-watch same report: no new issue' has "$R_GH" 'issue create'
+	pin_watch_case 9 'an older report' "$_bad"
+	truth 'pin-watch new report: comment' has "$R_GH" 'issue comment 9 --body The mismatch report changed'
+	mv "$WORK/files/alpha.1.0.zip" "$WORK/alpha.zip"
+	pin_watch_case 9 ''
+	eq 'pin-watch failed download: exit' "$R_RC" 3
+	eq 'pin-watch failed download: no gh call' "$R_GH" ''
+	truth 'pin-watch failed download: error annotation' has "$R_OUT" '::error::pinned downloads failed'
+	mv "$WORK/alpha.zip" "$WORK/files/alpha.1.0.zip"
+	printf 'FROM scratch\n' >"$WORK/Dockerfile.bad"
+	: >"$WORK/gh.log"
+	STUB_ISSUE=9 run_cmd bash "$PIN_WATCH" "$WORK/lock" "$WORK/Dockerfile.bad"
+	eq 'pin-watch check-pins error: exit' "$R_RC" 1
+	eq 'pin-watch check-pins error: no gh call' "$(cat "$WORK/gh.log")" ''
+}
+
 # pins — runs every pinned-download test (they need bash, which apvm-qa.sh requires).
 pins() {
 	if ! command -v bash >/dev/null 2>&1; then
@@ -197,4 +255,5 @@ pins() {
 	fetch_tests
 	check_pins_tests
 	dockerfile_tests
+	pin_watch_tests
 }

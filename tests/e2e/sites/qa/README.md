@@ -1,4 +1,4 @@
-# QA facts capture
+# QA mirror: facts capture, pins
 
 `capture.sh` records the shared QA site's facts that the mirror must match ([plan](../../../../docs/plans/site-deployment.md) §3.7, P13.2). The repo is public: nothing here may name the QA host, domain, site path, addresses or SSH alias.
 
@@ -7,7 +7,8 @@
 | `capture.sh` | Read-only, sanitized capture (POSIX `sh`, dash-safe). Prints sorted `class.key=value` lines after a self-check |
 | `facts.txt` | Baseline: the `contract.*` lines of QA's last capture (committed) |
 | `facts.ignore` | Contract keys the mirror may report differently, each with a reason; `if-absent:<slug>` lines apply only when that plugin is left out of the build |
-| `tests/self-test.sh` | Self-check fixtures, helper unit tests and baseline checks (no network) |
+| `tests/self-test.sh` | Self-check fixtures, helper unit tests and baseline checks; with `tests/pins.sh`, the pin tests (no network) |
+| `pin-watch.sh` | `apvm-qa.sh check-pins` plus the GitHub issue ([Pins](#pins)) |
 
 ## Usage
 
@@ -50,3 +51,11 @@ Before each release, and when a QA run and a mirror run disagree (the beta teste
 7. Update the pins (Dockerfile, `plugins.lock`, your `.state/qa.plugins.local`), rebuild, `verify.sh --qa`, update plan §3.7.
 
 A slug set change edits `QA_PLUGINS`/`QA_THEMES` in `capture.sh` and `plugins.lock` together; a web PHP move edits `WEB_FPM`/`WEB_POOL`.
+
+## Pins
+
+Pinned downloads: `plugins.lock`'s zips (WordPress core included, `sha256:`) and WP-CLI (the Dockerfile's `WP_CLI_VERSION`/`WP_CLI_SHA512`, equal to `../target/Dockerfile`'s, which the self-test checks). The build fetches each with `apvm-qa.sh`'s `fetch_pinned`: download to `<dest>.part`, compare, move. A mismatch fails the build with `pin mismatch for <URL>`, `expected:` and `actual:` and writes nothing. The git row (`tree-sha256:`) prints both digests, not its URL.
+
+- **Check now:** `bash tests/e2e/sites/qa/apvm-qa.sh check-pins [LOCK DOCKERFILE]` downloads every pin (≈ 10 s, nothing kept). Exit `0` all match, `2` a mismatch, `3` only downloads failed (network: nothing compared), `1` error. It skips the git row (its repository is a build ARG) and the local lock.
+- **Daily watch:** `.github/workflows/qa-pins.yml` (06:23 UTC and `workflow_dispatch`) runs `pin-watch.sh`. On a mismatch it fails and opens or updates one issue, titled `QA mirror: a pinned download no longer matches upstream`, with the report and the steps below. When everything matches again, it comments and closes the issue. Download failures fail the run but open no issue. It never re-pins, and it only warns early: a re-pack between runs still fails the next CI build.
+- **Re-pin (manual):** confirm the new digest, then compare the zip's files with the SVN tag (`svn export https://plugins.svn.wordpress.org/<slug>/tags/<version>`, `svn log -v` for what changed). The plugin header must keep the version. Record what you verified in the commit (example: `fix(e2e): re-pin mainwp-child 6.5 after wordpress.org re-packed its zip`).
