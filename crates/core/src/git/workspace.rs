@@ -13,6 +13,10 @@ use crate::error::{Error, Result};
 
 use super::repository::Repository;
 
+/// Clone directory name for a repository URL with no usable last segment
+/// (see `BuildWorkspace::repo_name_from_url`).
+const FALLBACK_REPO_NAME: &str = "repo";
+
 /// An isolated workspace for a single build operation.
 ///
 /// Uses a temporary directory that is automatically cleaned up when dropped.
@@ -337,19 +341,33 @@ impl BuildWorkspace {
         Ok(collected)
     }
 
-    /// Extract repository name from URL.
+    /// Extract the repository name from a URL: the clone's directory name
+    /// inside the workspace.
+    ///
+    /// The last segment after any `/`, `\` or `:` (trailing separators and
+    /// `.git` dropped): one component with no `/`, `\` or `:`, never empty,
+    /// `.` or `..`, so [`repo_path`](Self::repo_path) cannot escape the
+    /// workspace. Names special to a platform (Windows `CON`, `repo.`) pass
+    /// through, harmlessly. A URL without a usable segment gets
+    /// [`FALLBACK_REPO_NAME`].
     ///
     /// Examples:
     /// - `https://github.com/org/repo.git` → `repo`
     /// - `https://github.com/org/repo` → `repo`
     /// - `git@github.com:org/repo.git` → `repo`
+    /// - `file:///C:/tmp/.tmpX` and `file://C:\tmp\.tmpX` → `.tmpX`
     fn repo_name_from_url(url: &str) -> String {
-        url.trim_end_matches('/')
+        let is_separator = |c: char| matches!(c, '/' | '\\' | ':');
+        let name = url
+            .trim_end_matches(['/', '\\'])
             .trim_end_matches(".git")
-            .rsplit('/')
+            .rsplit(is_separator)
             .next()
-            .unwrap_or("repo")
-            .to_string()
+            .unwrap_or_default();
+        match name {
+            "" | "." | ".." => FALLBACK_REPO_NAME.to_string(),
+            name => name.to_string(),
+        }
     }
 }
 
@@ -446,6 +464,61 @@ mod tests {
             BuildWorkspace::repo_name_from_url("git@github.com:org/repo.git"),
             "repo"
         );
+    }
+
+    #[test]
+    fn repo_name_from_url_takes_the_last_segment_of_any_file_url_form() {
+        // Windows forms run on every platform: the name is pure string work.
+        for url in [
+            "file:///tmp/.tmpAb1",
+            "file:///C:/Users/RUNNER~1/AppData/Local/Temp/.tmpAb1",
+            r"file://C:\Users\RUNNER~1\AppData\Local\Temp\.tmpAb1",
+            r"file://C:\Temp\.tmpAb1\",
+        ] {
+            assert_eq!(BuildWorkspace::repo_name_from_url(url), ".tmpAb1", "{url}");
+        }
+    }
+
+    #[test]
+    fn repo_name_from_url_splits_on_a_colon_without_a_slash() {
+        assert_eq!(
+            BuildWorkspace::repo_name_from_url("git@host:repo.git"),
+            "repo"
+        );
+        assert_eq!(BuildWorkspace::repo_name_from_url("C:repo"), "repo");
+    }
+
+    #[test]
+    fn repo_name_from_url_falls_back_when_no_plain_segment_is_left() {
+        for url in [
+            "",
+            "/",
+            "file:///",
+            "https://github.com/org/.git",
+            "https://github.com/org/..",
+            "https://github.com/org/.",
+            r"C:\",
+            "C:",
+        ] {
+            assert_eq!(
+                BuildWorkspace::repo_name_from_url(url),
+                FALLBACK_REPO_NAME,
+                "{url:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn repo_path_stays_inside_the_workspace_for_an_absolute_windows_path_url() {
+        // The CI bug: the whole `C:\...` path as the name made `join` replace
+        // the workspace root (on Windows), cloning into the origin itself.
+        let workspace = BuildWorkspace::new(
+            "test",
+            r"file://C:\Users\RUNNER~1\AppData\Local\Temp\.tmpAb1",
+            None,
+        )
+        .unwrap();
+        assert_eq!(workspace.repo_path(), workspace.path().join(".tmpAb1"));
     }
 
     #[test]
@@ -560,18 +633,12 @@ mod tests {
 
     // =========================================================================
     // Clone / fetch / pull against a local origin (file:// — no network)
-    //
-    // Unix-only: the clone directory is named after the URL's last `/`
-    // segment, and a Windows `file://C:\…` URL has none — the derived name
-    // would be the whole origin path. Real remotes are `https://` URLs.
     // =========================================================================
 
-    #[cfg(unix)]
     use crate::git::testutil::{
         commit_change, file_url, git_stdout, make_bare_remote_repo, make_remote_repo, set_pull_head,
     };
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn clone_repo_clones_once_and_caches_the_handle() {
         let origin = make_remote_repo();
@@ -589,7 +656,6 @@ mod tests {
         assert_eq!(workspace.repository().path(), first);
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn concurrent_clone_repo_calls_share_one_clone() {
         // Two racing callers used to run two `git clone`s into the same
@@ -607,7 +673,6 @@ mod tests {
         assert_eq!(first.path(), workspace.repo_path());
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn clone_repo_with_token_on_non_https_url_uses_plain_clone() {
         // Tokens only apply to HTTPS; other transports (SSH, file) must
@@ -622,7 +687,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn fetch_and_pull_with_token_on_non_https_url_use_plain_git() {
         // Regression: clone ignored the token for a non-HTTPS URL, but
@@ -656,7 +720,6 @@ mod tests {
         assert_eq!(anonymous.https_token(), None);
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn fetch_and_pull_without_token_update_the_clone() {
         let origin = make_remote_repo();
@@ -676,14 +739,13 @@ mod tests {
     #[tokio::test]
     async fn clone_repo_failure_propagates() {
         let missing = tempfile::tempdir().unwrap();
-        let url = format!("file://{}/nope", missing.path().display());
+        let url = format!("{}/nope", file_url(&missing));
         let workspace = BuildWorkspace::new("test", &url, None).unwrap();
 
         let err = workspace.clone_repo().await.err().expect("must fail");
         assert!(err.to_string().contains("git clone failed"), "{err}");
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn fetch_pull_request_fetches_the_pr_head() {
         // With a token on a non-HTTPS URL: the plain path, as for `fetch`.
