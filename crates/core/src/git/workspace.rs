@@ -345,9 +345,11 @@ impl BuildWorkspace {
     /// inside the workspace.
     ///
     /// The last segment after any `/`, `\` or `:` (trailing separators and
-    /// `.git` dropped), so the result is always one plain path component and
-    /// [`repo_path`](Self::repo_path) stays inside the workspace. A URL
-    /// without a usable segment (empty, `.` or `..`) gets [`FALLBACK_REPO_NAME`].
+    /// `.git` dropped): one component with no `/`, `\` or `:`, never empty,
+    /// `.` or `..`, so [`repo_path`](Self::repo_path) cannot escape the
+    /// workspace. Names special to a platform (Windows `CON`, `repo.`) pass
+    /// through, harmlessly. A URL without a usable segment gets
+    /// [`FALLBACK_REPO_NAME`].
     ///
     /// Examples:
     /// - `https://github.com/org/repo.git` → `repo`
