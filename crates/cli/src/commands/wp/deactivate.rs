@@ -6,8 +6,9 @@
 //! ```
 //!
 //! `--network` is derived from what each site shows (a network-active
-//! plugin is deactivated network-wide; multisite mutations stay blocked
-//! until P10.2). A plugin that is not installed is skipped; siblings are
+//! plugin is deactivated network-wide; its activations on other sites of
+//! the network are left alone: only removals clear them, plan §6.11). A
+//! plugin that is not installed is skipped; siblings are
 //! never touched. `--no-load` recovers a site a plugin breaks (plan
 //! §6.14): WP-CLI runs with `--skip-plugins=<name>`, so the plugin is not
 //! loaded and its deactivation hook does not run; every plugin that

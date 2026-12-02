@@ -240,7 +240,9 @@ pub struct PlanOptions {
 /// [`SiteFacts`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanFacts {
-    /// A multisite: mutations are blocked until P10 (plan D14).
+    /// A multisite: the network rules of plan §6.11 apply (network-only
+    /// activations, other sites' activations before a removal or a
+    /// network-wide switch).
     pub multisite: bool,
     /// `DISALLOW_FILE_MODS` is set (plan §6.7).
     pub disallow_file_mods: bool,
@@ -356,8 +358,9 @@ pub struct SiteInput {
     /// plugin that may be network-only ([`PendingReads::headers`]).
     pub headers: Option<PluginHeaders>,
     /// `SUBSITE_ACTIVATIONS`, read when a multisite plan removes a plugin
-    /// ([`PendingReads::subsites`]): the other sites that activated it on
-    /// their own are deactivated first (plan §6.11).
+    /// or switches a sibling beyond this site ([`PendingReads::subsites`]):
+    /// the other sites that activated it on their own are deactivated
+    /// first (plan §6.9, §6.11).
     pub subsites: Option<SubsiteActivations>,
     /// The owner pre-check of each plugin a plan removes after an owner and
     /// group check ([`PendingReads::owners`], plan §6.5 pass 0): a slug
@@ -463,6 +466,16 @@ pub enum Undetermined {
         /// The site's blog ID.
         id: NonZeroU64,
     },
+    /// A sibling that conflicts when active is active on another site of
+    /// the network, which a network activation would reach, and apvm
+    /// cannot pass that site's URL to WP-CLI as `--url` to switch it off
+    /// there.
+    SiblingSubsiteUnreachable {
+        /// The sibling.
+        sibling: Slug,
+        /// The site's blog ID.
+        id: NonZeroU64,
+    },
     /// A must-use plugin or drop-in may hide it, and no `REGULAR_PLUGINS`
     /// read resolved it ([`SiteInput::regular`]).
     Shadowed,
@@ -493,6 +506,12 @@ impl std::fmt::Display for Undetermined {
             Self::SubsiteUnreachable { id } => write!(
                 f,
                 "it is active on site {id} of the network, whose URL apvm cannot pass to WP-CLI"
+            ),
+            Self::SiblingSubsiteUnreachable { sibling, id } => write!(
+                f,
+                "sibling {} is active on site {id} of the network, whose URL apvm cannot pass \
+                 to WP-CLI to switch it off there",
+                quoted(sibling.as_str())
             ),
             Self::Shadowed => f.write_str("a must-use plugin or drop-in may hide it"),
             Self::Unreadable => {
@@ -548,8 +567,6 @@ pub enum BlockReason {
     VariantConflict(VariantConflict),
     /// The site sets `DISALLOW_FILE_MODS`, and the item changes files.
     FileModsDisallowed,
-    /// The site is a multisite (mutations until P10).
-    MultisiteUnsupported,
     /// `--network` on a site that is not a multisite.
     NetworkOnSingleSite,
     /// The item runs WP-CLI lifecycle commands, and no WordPress user may
@@ -614,7 +631,6 @@ impl BlockReason {
             Self::Undetermined(_) => Code::Undetermined,
             Self::VariantConflict(_) => Code::VariantConflict,
             Self::FileModsDisallowed => Code::FileModsDisallowed,
-            Self::MultisiteUnsupported => Code::MultisiteUnsupported,
             Self::NetworkOnSingleSite => Code::InvalidInput,
             Self::WpUserMissing => Code::WpUserMissing,
             Self::DependencyCycle { .. } => Code::DependencyCycle,
@@ -650,7 +666,6 @@ impl std::fmt::Display for BlockReason {
                 join(slugs)
             ),
             Self::FileModsDisallowed => f.write_str("the site sets DISALLOW_FILE_MODS"),
-            Self::MultisiteUnsupported => f.write_str("changes on a multisite are not supported"),
             Self::NetworkOnSingleSite => f.write_str("network activation needs a multisite"),
             Self::WpUserMissing => f.write_str("no WordPress user may act on plugins"),
             Self::DependencyCycle { members } => {
@@ -707,18 +722,23 @@ pub enum Disposition {
 #[non_exhaustive]
 pub enum PlanNote {
     /// This active sibling is deactivated first (a switch; needs
-    /// confirmation). Not undone: if the switch is done and the activation
-    /// or its boot check then fails, the sibling stays off and the plugin
-    /// is not active (plan §6.9).
+    /// confirmation, `network_switch` when it reaches beyond this site).
+    /// Not undone: if the switch is done and the activation or its boot
+    /// check then fails, the sibling stays off and the plugin is not
+    /// active (plan §6.9).
     Switch {
         /// The sibling.
         sibling: Slug,
+        /// Where it is switched off.
+        reach: SiblingReach,
     },
-    /// This sibling stays active next to the plugin (`--keep-siblings`):
-    /// only one edition runs per request.
+    /// This sibling stays active next to the plugin (`--keep-siblings`, or
+    /// a restored activation): only one edition runs per request.
     SiblingStaysActive {
         /// The sibling.
         sibling: Slug,
+        /// Where it stays active next to the plugin.
+        reach: SiblingReach,
     },
     /// This sibling stays active, so the family's uninstall guard keeps the
     /// data both use.
@@ -752,13 +772,59 @@ pub enum PlanNote {
         /// The package's version (a build's once bound).
         to_version: Option<String>,
     },
-    /// A reinstall on a multisite deactivates the plugin on these sites of
-    /// the network, which had activated it on their own (plan §6.11); it
-    /// does not activate it there again.
+    /// A reinstall, or a removal that activates the plugin again (`reset
+    /// --activate`), on a multisite deactivates the plugin on these sites
+    /// of the network, which had activated it on their own (plan §6.11),
+    /// and does not activate it there again.
     SubsiteActivationsNotRestored {
         /// Their blog IDs, ascending.
         sites: Vec<NonZeroU64>,
     },
+}
+
+/// Where a conflicting sibling is active, as a family note names it (plan
+/// §6.9, §6.11): on a single site, always this site alone.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SiblingReach {
+    /// Network-active: on every site of the network.
+    pub network: bool,
+    /// Active on this site (its own `active_plugins`).
+    pub here: bool,
+    /// Other sites of the network that activated it on their own and that
+    /// the plugin's network activation reaches, by blog ID, ascending.
+    pub sites: Vec<NonZeroU64>,
+    /// `switch` of a network-active sibling for a site activation: the
+    /// other sites that also activated it on their own, by blog ID,
+    /// ascending. A network deactivation leaves their own activation on,
+    /// so the sibling stays active there.
+    pub kept: Vec<NonZeroU64>,
+}
+
+impl SiblingReach {
+    /// The reach of a sibling active in `scope` as the current site's
+    /// `plugin list` shows it (no other site known yet).
+    ///
+    /// # Arguments
+    ///
+    /// * `scope` - Where it is active
+    pub fn of(scope: ActivationScope) -> Self {
+        Self {
+            network: scope == ActivationScope::Network,
+            here: scope == ActivationScope::Site,
+            sites: Vec::new(),
+            kept: Vec::new(),
+        }
+    }
+
+    /// Whether it is this site alone (the single-site case).
+    pub fn is_here_only(&self) -> bool {
+        self.here && !self.network && self.sites.is_empty()
+    }
+
+    /// Whether it reaches beyond this site (network-wide, or other sites).
+    pub fn beyond_here(&self) -> bool {
+        self.network || !self.sites.is_empty()
+    }
 }
 
 /// Something about a site's plan worth telling the user; it blocks nothing.
@@ -882,15 +948,17 @@ pub enum OwnCheck {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Action {
-    /// `wp --url=<subsite> plugin deactivate <slug>`: pass 1 of a removal on
-    /// a multisite, for another site of the network that activated the
-    /// plugin on its own (plan §6.11).
+    /// `wp --url=<subsite> plugin deactivate <slug>`, for another site of
+    /// the network that activated the plugin on its own (plan §6.11): pass
+    /// 1 of a removal on a multisite, or a switch of a conflicting sibling
+    /// before a network activation (plan §6.9).
     DeactivateSubsite {
         /// The plugin.
         slug: Slug,
         /// Where it is active.
         subsite: SubsiteRef,
-        /// Why ([`Cause::Requested`], or [`Cause::Reinstall`]).
+        /// Why ([`Cause::Requested`], [`Cause::Reinstall`], or
+        /// [`Cause::Switch`]).
         cause: Cause,
     },
     /// `wp plugin deactivate <slug> [--network] [--skip-plugins=…]`.
@@ -1000,8 +1068,8 @@ impl Action {
         )
     }
 
-    /// Whether it changes the site (blocked on a multisite until P10): every
-    /// action but a check without repair and the health check.
+    /// Whether it changes the site: every action but a check without repair
+    /// and the health check.
     pub fn mutates(&self) -> bool {
         !matches!(
             self,
@@ -1158,7 +1226,10 @@ pub struct PendingReads {
     /// activates an installed plugin that may be network-only.
     pub headers: bool,
     /// `SUBSITE_ACTIVATIONS` ([`SiteInput::subsites`]): a multisite plan
-    /// removes a plugin other sites of the network may have activated.
+    /// removes a plugin other sites of the network may have activated, or
+    /// activates a family member whose conflicting siblings other sites
+    /// may have activated (a network activation, or a build that may be
+    /// network-only), or switches a network-active sibling off.
     pub subsites: bool,
     /// Acting plugins whose removal checks owner and group first
     /// (uninstall, delete, reinstall) and whose owner pre-check is not in

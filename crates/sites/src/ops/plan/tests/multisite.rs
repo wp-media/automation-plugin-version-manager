@@ -1,8 +1,9 @@
-//! Plan §6.11 behind the multisite gate ([`MULTISITE_MUTATIONS`], closed
-//! until P10.2): network-only activations, deactivations on the other
-//! sites of the network before a removal, and the reads they ask for.
+//! Plan §6.11: network-only activations, deactivations on the other sites
+//! of the network before a removal, and the reads they ask for.
 
 use super::*;
+
+mod family;
 
 /// `file` in lowercase hexadecimal, as the snippets print it.
 fn hex(file: &str) -> String {
@@ -63,12 +64,9 @@ fn x_on_2_and_3() -> crate::wp::SubsiteActivations {
     )
 }
 
-/// Plan `request` on `input` with the multisite gate open.
+/// Plan `request` on `input`.
 fn open(request: OperationRequest, input: SiteInput) -> SitePlan {
-    plan_gated(request, PlanOptions::default(), &hints(), &[input], true)
-        .unwrap()
-        .sites()[0]
-        .clone()
+    plan_on(request, input)
 }
 
 /// The predicates of a plan's steps.
@@ -88,20 +86,26 @@ fn id(n: u64) -> NonZeroU64 {
 }
 
 #[test]
-fn the_closed_gate_blocks_before_any_multisite_read_is_asked_for() {
+fn a_multisite_mutation_asks_for_its_multisite_reads() {
     let input = multi(&[("x/x.php", "active"), ("y/y.php", "inactive")]);
-    for request in [
-        uninstall_req(named(&["x", "y"])),
-        activate_req(named(&["x", "y"]), false),
-        OperationRequest::Delete {
-            plugins: named(&["x"]),
-        },
+    for (request, reads) in [
+        (uninstall_req(named(&["x", "y"])), (false, true)),
+        (activate_req(named(&["y"]), false), (true, false)),
+        (
+            OperationRequest::Delete {
+                plugins: named(&["y"]),
+            },
+            (false, true),
+        ),
     ] {
-        let plan = plan_on(request, input.clone());
-        assert!(plan.steps.is_empty());
-        assert!(plan.pending_reads.is_empty(), "{:?}", plan.pending_reads);
+        let plan = open(request, input.clone());
+        assert!(
+            plan.items
+                .iter()
+                .all(|item| item.disposition == Disposition::Act)
+        );
+        assert_eq!(multisite_reads(&plan), reads, "{:?}", plan.pending_reads);
     }
-    const { assert!(!MULTISITE_MUTATIONS, "P10.2 opens the gate") };
 }
 
 #[test]
@@ -270,14 +274,7 @@ fn a_built_network_only_package_is_network_activated_at_bind() {
         (multi(&[]), "activate wp-rocket --network"),
         (site(&[]), "activate wp-rocket"),
     ] {
-        let unbound = plan_gated(
-            request.clone(),
-            PlanOptions::default(),
-            &hints(),
-            &[input],
-            true,
-        )
-        .unwrap();
+        let unbound = plan(request.clone(), PlanOptions::default(), &hints(), &[input]).unwrap();
         assert_eq!(activation_of(&unbound.sites()[0]), "activate wp-rocket");
         let bound = unbound.bind(vec![network_only()]).unwrap();
         assert_eq!(activation_of(&bound.sites()[0]), expected);
@@ -514,7 +511,7 @@ fn a_reinstalled_build_that_is_network_only_restores_network_wide_with_a_warning
     ));
     input.requires.insert(slug("wp-rocket"), Vec::new());
     input.owners.insert(slug("wp-rocket"), OwnerPrecheck::Clear);
-    let unbound = plan_gated(request, PlanOptions::default(), &hints(), &[input], true).unwrap();
+    let unbound = plan(request, PlanOptions::default(), &hints(), &[input]).unwrap();
     let restore = |plan: &SitePlan| {
         steps(plan)
             .into_iter()

@@ -746,7 +746,7 @@ fn multisite_probes(n: usize) -> Vec<Reply> {
 }
 
 #[tokio::test]
-async fn multisite_reads_are_made_only_behind_the_open_gate() {
+async fn a_multisite_removal_reads_the_network_and_deactivates_other_sites_first() {
     let uninstall = || OperationRequest::Uninstall {
         plugins: named(&["akismet"]),
     };
@@ -758,29 +758,16 @@ async fn multisite_reads_are_made_only_behind_the_open_gate() {
         fake.with(|state| state.subsites = vec![(2, vec!["akismet".into()])]);
         fake
     };
-    // Closed (until P10.2): blocked, nothing more read.
-    let closed = fake();
-    let batch = manager(&[("one", &closed)])
-        .plan(uninstall(), PlanOptions::default(), &all(), &NullReporter)
-        .await
-        .unwrap();
-    assert_eq!(closed.ops(), ["list"]);
-    assert_eq!(
-        batch.sites()[0].items[0].disposition,
-        crate::ops::model::Disposition::Blocked(
-            crate::ops::model::BlockReason::MultisiteUnsupported
-        )
-    );
-    // Open: the network is read, site 2 deactivated before the uninstall.
+    // The network is read, site 2 deactivated before the uninstall.
     let open = fake();
-    let sites = manager(&[("one", &open)]).with_multisite_mutations();
+    let sites = manager(&[("one", &open)]);
     let batch = sites
         .plan(uninstall(), PlanOptions::default(), &all(), &NullReporter)
         .await
         .unwrap();
     // The removal's owner pre-check follows the network read.
     assert_eq!(open.ops(), ["list", "subsites", "own check"]);
-    // Every read at once (a shadowed active plugin on the open network):
+    // Every read at once (a shadowed active plugin on the network):
     // the regular list reveals the removal, whose requires, network and
     // owner reads follow in one pass; the plan completes.
     let shadowed = Arc::new(FakeSite::new(
@@ -792,7 +779,6 @@ async fn multisite_reads_are_made_only_behind_the_open_gate() {
         state.subsites = vec![(2, vec!["akismet".into()])];
     });
     let every = manager(&[("one", &shadowed)])
-        .with_multisite_mutations()
         .plan(uninstall(), PlanOptions::default(), &all(), &NullReporter)
         .await
         .unwrap();
@@ -830,7 +816,6 @@ async fn a_network_only_plugin_is_read_and_planned_network_wide() {
     ));
     two.with(|state| state.network_only = vec!["akismet".into()]);
     let batch = manager(&[("two", &two)])
-        .with_multisite_mutations()
         .plan(
             activate(&["akismet"]),
             PlanOptions::default(),
@@ -856,7 +841,6 @@ async fn a_failed_network_read_fails_its_site() {
     ));
     two.with(|state| state.subsite_reads_fail = 1);
     let batch = manager(&[("two", &two)])
-        .with_multisite_mutations()
         .plan(
             OperationRequest::Uninstall {
                 plugins: named(&["akismet"]),

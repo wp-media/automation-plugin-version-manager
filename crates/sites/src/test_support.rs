@@ -7,10 +7,13 @@
 //! lock, staging, `plugin install`, the lifecycle commands, ownership
 //! checks): it answers as a single site at `/var/www/single`
 //! (`http://single.test`) whose identity is `deploy` running WP-CLI as the
-//! plugins directory's owner through sudo. Each plan and each apply probes
-//! once (an apply probes only sites that run a step): queue one probe per call ([`FakeSite::queue_probes`]). Queued
-//! replies answer only the probe's own commands, and a fake dropped with
-//! replies left fails the test (it expected a probe that never ran).
+//! plugins directory's owner through sudo, or as the main site of a
+//! multisite network without other sites ([`FakeSite::multisite`]: the
+//! multisite reads and `--network` activations). Each plan and each apply
+//! probes once (an apply probes only sites that run a step): queue one
+//! probe per call ([`FakeSite::queue_probes`]). Queued replies answer only
+//! the probe's own commands, and a fake dropped with replies left fails
+//! the test (it expected a probe that never ran).
 
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
@@ -20,7 +23,7 @@ use crate::inventory::{Inventory, ResolvedServer, Server, Site};
 pub use crate::manager::Transports;
 use crate::ops::apply::tests as fake;
 use crate::remote::Transport;
-use crate::wp::probe::tests::{Host, happy};
+use crate::wp::probe::tests::{Host, happy, happy_multisite};
 use crate::{PluginHints, Result, SiteManager};
 
 /// The fake site's WordPress path.
@@ -31,12 +34,20 @@ const SITE_URL: &str = "http://single.test";
 
 /// A fake WordPress site (see the [module docs](self)).
 #[derive(Clone)]
-pub struct FakeSite(Arc<fake::FakeSite>);
+pub struct FakeSite {
+    /// The crate's fake site.
+    site: Arc<fake::FakeSite>,
+    /// Whether its probes report a multisite.
+    multisite: bool,
+}
 
 impl std::fmt::Debug for FakeSite {
     /// The commands run so far (the state has no `Debug`).
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("FakeSite").field(&self.ops()).finish()
+        f.debug_struct("FakeSite")
+            .field("multisite", &self.multisite)
+            .field("ops", &self.ops())
+            .finish()
     }
 }
 
@@ -48,7 +59,25 @@ impl FakeSite {
     ///
     /// * `plugins` - `(slug, status)` pairs (`active`, `inactive`, …)
     pub fn new(plugins: &[(&str, &str)]) -> Self {
-        Self(Arc::new(fake::FakeSite::new(plugins, Vec::new())))
+        Self {
+            site: Arc::new(fake::FakeSite::new(plugins, Vec::new())),
+            multisite: false,
+        }
+    }
+
+    /// [`FakeSite::new`] as the main site (1) of a multisite network with
+    /// no other site: its probes report a multisite, `SUBSITE_ACTIVATIONS`
+    /// lists only site 1, `PLUGIN_HEADERS` reports no plugin network-only,
+    /// and `--network` activations end `active-network`.
+    ///
+    /// # Arguments
+    ///
+    /// * `plugins` - `(slug, status)` pairs (`active`: on site 1 alone)
+    pub fn multisite(plugins: &[(&str, &str)]) -> Self {
+        Self {
+            multisite: true,
+            ..Self::new(plugins)
+        }
     }
 
     /// Queue `count` successful probes, one per plan and per apply to come
@@ -58,8 +87,13 @@ impl FakeSite {
     ///
     /// * `count` - How many
     pub fn queue_probes(&self, count: usize) {
-        let replies: Vec<_> = (0..count).flat_map(|_| happy(&Host::deploy())).collect();
-        self.0.with(|state| state.probes.extend(replies));
+        let probe: fn(&Host) -> Vec<_> = if self.multisite {
+            happy_multisite
+        } else {
+            happy
+        };
+        let replies: Vec<_> = (0..count).flat_map(|_| probe(&Host::deploy())).collect();
+        self.site.with(|state| state.probes.extend(replies));
     }
 
     /// The status of `slug` now (`absent` when not installed).
@@ -68,14 +102,14 @@ impl FakeSite {
     ///
     /// * `slug` - The plugin
     pub fn status(&self, slug: &str) -> String {
-        self.0.status(slug)
+        self.site.status(slug)
     }
 
     /// The commands run so far after the probes, in order (`list`,
     /// `requires <slug>`, `own check`, `stage create`, `stage upload 1`,
     /// `install <slug>`, `uninstall <slug>`, `activate <slug>`, `boot`, …).
     pub fn ops(&self) -> Vec<String> {
-        self.0.ops()
+        self.site.ops()
     }
 }
 
@@ -111,7 +145,7 @@ pub fn manager(sites: &[(&str, &FakeSite)], hints: PluginHints) -> Result<SiteMa
         let mut entry = Site::new(*id, &server, SITE_PATH);
         entry.url = Some(SITE_URL.into());
         inventory.add_site(entry)?;
-        fakes.insert(server, Arc::clone(&site.0));
+        fakes.insert(server, Arc::clone(&site.site));
     }
     let jobs = NonZeroUsize::MIN.saturating_add(1);
     Ok(SiteManager::with_transports(
@@ -163,6 +197,57 @@ mod tests {
         assert!(report.ok(), "{report:?}");
         assert_eq!(site.status("akismet"), "inactive");
         assert!(site.ops().contains(&"deactivate akismet".to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_multisite_fake_is_read_as_a_network_and_activates_network_wide() {
+        let site = FakeSite::multisite(&[("akismet", "inactive")]);
+        site.queue_probes(1);
+        let sites = manager(&[("one", &site)], PluginHints::default()).unwrap();
+        let activate = OperationRequest::Activate {
+            plugins: crate::ops::model::PluginSelection::Slugs(vec![Slug::new("akismet").unwrap()]),
+            activation: crate::ops::model::Activation {
+                network: true,
+                ..Default::default()
+            },
+            health_check: false,
+        };
+        let plan = sites
+            .plan(
+                activate,
+                PlanOptions::default(),
+                &Targets::all(),
+                &NullReporter,
+            )
+            .await
+            .unwrap();
+        // `--network` is refused only on a single site.
+        assert!(plan.failed().is_empty() && !plan.sites()[0].steps.is_empty());
+        site.queue_probes(1);
+        let report = sites
+            .apply(plan.bind(Vec::new()).unwrap(), &NullReporter)
+            .await;
+        assert!(report.ok(), "{report:?}");
+        assert_eq!(site.status("akismet"), "active-network");
+        // A removal reads the network first.
+        site.queue_probes(1);
+        let uninstall = OperationRequest::Uninstall {
+            plugins: crate::ops::model::PluginSelection::Slugs(vec![Slug::new("akismet").unwrap()]),
+        };
+        sites
+            .plan(
+                uninstall,
+                PlanOptions::default(),
+                &Targets::all(),
+                &NullReporter,
+            )
+            .await
+            .unwrap();
+        assert!(
+            site.ops().contains(&"subsites".to_string()),
+            "{:?}",
+            site.ops()
+        );
     }
 
     #[tokio::test]

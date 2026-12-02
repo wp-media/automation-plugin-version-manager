@@ -314,44 +314,45 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
     const logDir = lab.path('logs-refused');
     const sites = manager(logDir);
     const before = (await readFile(lab.path('site/.fake-wp/log'), 'utf8').catch(() => '')).length;
-    const refused: [string, Promise<unknown>, RegExp][] = [
-      ['no target', sites.probe({}), /name/],
-      ['unknown site', sites.probe({ sites: ['ghost'] }), /ghost/],
-      ['unknown key', sites.probe({ site: ['lab'] } as never), /unknown/],
-      ['missing targets', sites.probe(undefined as never), /`targets` is required/],
-      ['bad filter slug', sites.listPlugins({ sites: ['lab'] }, { slugs: ['My Plugin'] }), /filter\.slugs\[0\]/],
-      ['unknown project', sites.listPlugins({ sites: ['lab'] }, { project: 'nope' }), /unknown apvm project 'nope'/],
-      ['unknown status', sites.listPlugins({ sites: ['lab'] }, { status: 'on' as never }), /filter\.status/],
-      ['two selections', sites.status({ sites: ['lab'] }, { slugs: ['a'], project: 'backwpup' }), /exactly one/],
+    // Each call starts only when awaited: a rejection never waits unhandled.
+    const refused: [string, () => Promise<unknown>, RegExp][] = [
+      ['no target', () => sites.probe({}), /name/],
+      ['unknown site', () => sites.probe({ sites: ['ghost'] }), /ghost/],
+      ['unknown key', () => sites.probe({ site: ['lab'] } as never), /unknown/],
+      ['missing targets', () => sites.probe(undefined as never), /`targets` is required/],
+      ['bad filter slug', () => sites.listPlugins({ sites: ['lab'] }, { slugs: ['My Plugin'] }), /filter\.slugs\[0\]/],
+      ['unknown project', () => sites.listPlugins({ sites: ['lab'] }, { project: 'nope' }), /unknown apvm project 'nope'/],
+      ['unknown status', () => sites.listPlugins({ sites: ['lab'] }, { status: 'on' as never }), /filter\.status/],
+      ['two selections', () => sites.status({ sites: ['lab'] }, { slugs: ['a'], project: 'backwpup' }), /exactly one/],
       [
         'absent with a version',
-        sites.status({ sites: ['lab'] }, { slugs: ['a'] }, { expect: JsExpectedState.Absent, version: '1' }),
+        () => sites.status({ sites: ['lab'] }, { slugs: ['a'] }, { expect: JsExpectedState.Absent, version: '1' }),
         /absent/,
       ],
-      ['unknown variant', sites.status({ sites: ['lab'] }, { slugs: ['a'] }, { variant: 'pro-xx' }), /pro-xx/],
-      ['bad expect', sites.status({ sites: ['lab'] }, { slugs: ['a'] }, { expect: 'on' as never }), /expect/],
-      ['unknown answer site', sites.isActive('ghost', 'akismet'), /ghost/],
-      ['bad answer slug', sites.isInstalled('lab', 'Bad Slug'), /slug/],
-      ['non-string site', sites.isActive(7 as never, 'akismet'), /site/],
+      ['unknown variant', () => sites.status({ sites: ['lab'] }, { slugs: ['a'] }, { variant: 'pro-xx' }), /pro-xx/],
+      ['bad expect', () => sites.status({ sites: ['lab'] }, { slugs: ['a'] }, { expect: 'on' as never }), /expect/],
+      ['unknown answer site', () => sites.isActive('ghost', 'akismet'), /ghost/],
+      ['bad answer slug', () => sites.isInstalled('lab', 'Bad Slug'), /slug/],
+      ['non-string site', () => sites.isActive(7 as never, 'akismet'), /site/],
       [
         'non-function probe onEvent',
-        sites.probe({ sites: ['lab'] }, 5 as never),
+        () => sites.probe({ sites: ['lab'] }, 5 as never),
         /^probe\(\): `onEvent` must be a function, got a number$/,
       ],
       [
         'non-function listPlugins onEvent',
-        sites.listPlugins({ sites: ['lab'] }, null, {} as never),
+        () => sites.listPlugins({ sites: ['lab'] }, null, {} as never),
         /^listPlugins\(\): `onEvent` must be a function, got an object$/,
       ],
       [
         'non-function status onEvent',
-        sites.status({ sites: ['lab'] }, { slugs: ['akismet'] }, null, 'x' as never),
+        () => sites.status({ sites: ['lab'] }, { slugs: ['akismet'] }, null, 'x' as never),
         /^status\(\): `onEvent` must be a function, got a string$/,
       ],
-      ['bad isActive option', sites.isActive('lab', 'akismet', { net: true } as never), /unknown/],
+      ['bad isActive option', () => sites.isActive('lab', 'akismet', { net: true } as never), /unknown/],
     ];
-    for (const [name, promise, message] of refused) {
-      const error = await rejection(promise);
+    for (const [name, call, message] of refused) {
+      const error = await rejection(call());
       expect(error.code, name).toBe('InvalidArg');
       expect(error.message, name).toMatch(message);
     }

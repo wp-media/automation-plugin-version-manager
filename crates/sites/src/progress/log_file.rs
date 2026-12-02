@@ -21,8 +21,8 @@ use crate::problem::printable;
 #[cfg(test)]
 mod tests;
 
-/// How many run logs a directory keeps: the newest, by the start time in
-/// their names.
+/// How many run logs a directory keeps: the newest by the start time in
+/// their name (then their same-second number), not by file mtime.
 pub const LOG_RETENTION: usize = 50;
 
 /// The most characters of an operation name (`install`, `list`).
@@ -64,7 +64,8 @@ impl LogFileReporter {
     /// # Arguments
     ///
     /// * `dir` - The log directory (the CLI's `~/.apvm/logs/sites`)
-    /// * `operation` - What the run does: 1 to 32 of `a-z`, `0-9`, `-`
+    /// * `operation` - What the run does: 1 to 32 of `a-z`, `0-9`, `-`, not
+    ///   ending in `-<digits>` (that would read as a same-second suffix)
     ///
     /// # Errors
     ///
@@ -193,14 +194,16 @@ fn check_operation(operation: &str) -> io::Result<()> {
     let valid = (1..=OPERATION_MAX).contains(&operation.len())
         && operation
             .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        && split_attempt(operation).1.is_none();
     if valid {
         return Ok(());
     }
     Err(io::Error::new(
         io::ErrorKind::InvalidInput,
         format!(
-            "run log operation {}: must be 1 to {OPERATION_MAX} of a-z, 0-9 and '-'",
+            "run log operation {}: must be 1 to {OPERATION_MAX} of a-z, 0-9 and '-', not \
+             ending in '-<digits>'",
             crate::problem::quoted(operation)
         ),
     ))
@@ -329,8 +332,8 @@ fn create_private(path: &Path) -> io::Result<File> {
     options.open(path)
 }
 
-/// Delete the oldest run logs in `dir` beyond `keep` (by the start time in
-/// their names), never `current`. Best effort: what cannot be listed or
+/// Delete the oldest run logs in `dir` beyond `keep` (by [`LogRank`]),
+/// never `current`. Best effort: what cannot be listed or
 /// deleted stays.
 ///
 /// # Arguments
@@ -342,25 +345,89 @@ fn prune(dir: &Path, keep: usize, current: &Path) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    let mut logs: Vec<PathBuf> = entries
+    let mut logs: Vec<(LogRank, PathBuf)> = entries
         .filter_map(|entry| {
             let entry = entry.ok()?;
-            let regular = entry.file_type().ok()?.is_file();
-            let name = entry.file_name();
-            (regular && is_log_name(name.to_str()?)).then(|| entry.path())
+            if !entry.file_type().ok()?.is_file() {
+                return None;
+            }
+            let rank = LogRank::of(entry.file_name().to_str()?)?;
+            Some((rank, entry.path()))
         })
         .collect();
-    // Newest first: names start with their UTC start time.
-    logs.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+    // Newest first.
+    logs.sort_by(|a, b| b.0.cmp(&a.0));
     let keep_others = keep.saturating_sub(1);
     let old = logs
         .into_iter()
+        .map(|(_, path)| path)
         .filter(|path| path != current)
         .skip(keep_others);
     for path in old {
         // Best effort: a log someone else removed, or one we may not
         // delete, is left to the next run.
         let _ = fs::remove_file(path);
+    }
+}
+
+/// A run log's age, read from its name, ordered oldest first: its start
+/// second, then its same-second number (`-2`, `-3`, …; none is 1, so
+/// `-10` follows `-2`), then its operation. Plain name order gets the
+/// second wrong (`-2.log` sorts before `.log`, `-10` before `-2`). The
+/// name, not the file's mtime, is the source: mtime is the run's last
+/// write (not its start) and changes when a log is copied or edited.
+/// Runs of different operations in one second have no recorded order;
+/// they rank by operation, so the order is total and stable.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct LogRank {
+    /// The UTC start, `YYYY-MM-DDTHH-MM-SSZ` (fixed width: sorts as time).
+    stamp: String,
+    /// The same-second number, 1 for the first run.
+    attempt: u32,
+    /// The operation.
+    operation: String,
+}
+
+impl LogRank {
+    /// The rank of the run log named `name`; `None` for another name.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - A file name
+    fn of(name: &str) -> Option<Self> {
+        if !is_log_name(name) {
+            return None;
+        }
+        // `is_log_name` checked the shape: `<stamp>-<rest>.log`, ASCII.
+        let rest = name.get(STAMP_LEN + 1..name.len() - ".log".len())?;
+        let (operation, attempt) = split_attempt(rest);
+        Some(Self {
+            stamp: name.get(..STAMP_LEN)?.to_string(),
+            attempt: attempt.unwrap_or(1),
+            operation: operation.to_string(),
+        })
+    }
+}
+
+/// `<operation>-<n>` split into the operation and `n`; `(text, None)` when
+/// `text` does not end in `-<digits>` (or the number overflows).
+///
+/// # Arguments
+///
+/// * `text` - A name's part after its stamp, without `.log`
+fn split_attempt(text: &str) -> (&str, Option<u32>) {
+    match text.rsplit_once('-') {
+        Some((operation, digits))
+            if !operation.is_empty()
+                && !digits.is_empty()
+                && digits.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            match digits.parse() {
+                Ok(attempt) => (operation, Some(attempt)),
+                Err(_) => (text, None),
+            }
+        }
+        _ => (text, None),
     }
 }
 

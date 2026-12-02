@@ -587,7 +587,18 @@ whether that data is kept (sibling active) or removed. `reset --activate`
 activates again (restores an active plugin; an inactive one switches an
 active sibling off unless `--keep-siblings`). Sites that set
 `DISALLOW_FILE_MODS` block all three (`file_mods_disallowed`) unless
-`--allow-file-mods`. Full reference:
+`--allow-file-mods`. On a multisite, pass 1 also deactivates the plugin
+on each other site that activated it on its own (`deactivate on site 2
+(<url>)`, run with that site's `--url` and verified), and right before
+the removal reads the network again (a site that activated it since the
+plan: `state_drifted`, nothing removed); a network-only plugin is always
+activated with `--network`, and `activate --network` (or `install
+--activate --network` under `replace` / `reinstall`) widens a site
+activation. A switch beyond this site (a network-active sibling, or a
+network activation's sibling on other sites, switched off there too)
+asks `network_switch`; a network activation reads its switched siblings
+again first (active since: `state_drifted`, nothing activated). Full
+reference:
 [`references/sites.md`](../../.claude/skills/apvm-cli/references/sites.md#apvm-wp-uninstall--reset--delete--remove-plugins).
 
 `install --zip` inspects each zip locally first (one top-level folder =
@@ -613,7 +624,10 @@ pro-en 5.7.7`) and names versions (`install 1.2.0`, results `installed
 PHP`/`Requires at least` the site does not meet is `blocked`
 (`requirements_unmet`); `DISALLOW_FILE_MODS` blocks unless
 `--allow-file-mods`. A plan that gains a confirmation reason once bound
-asks again.
+asks again. On a multisite a reinstall that restores a site activation
+from a network-only package re-activates it network-wide (warning
+`network_only_restore`, confirmation reason `re-activates a plugin
+network-wide`) and leaves other sites' own activations off (note).
 
 `install <PLUGIN> <GIT_REF>` installs an apvm build (alone or with
 zips): the variant rules are checked before any site from apvm's
@@ -631,7 +645,7 @@ private temp dir until the apply ends. A failed build changes nothing
 unreadable config); a temp dir left by Ctrl-C is removed by a later build
 once a day old. A bare `N`/`#N` shows as `PR #N or branch N`. A run that fails before its report ends its log with
 `failed: <code>: <message>` and prints `Log: <path>`. If binding the built packages adds a
-confirmation reason (`network_restore`), it asks again
+confirmation reason (`network_restore`, `network_switch`), it asks again
 (`confirmation_required` without a terminal, unless `-y`). Full
 reference:
 [`references/sites.md`](../../.claude/skills/apvm-cli/references/sites.md#apvm-wp-install--install-plugin-zips-and-apvm-builds).
