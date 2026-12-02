@@ -1,0 +1,382 @@
+//! Trust gate for code that does not come from a project's registry
+//! repository.
+//!
+//! Building runs the repository's own scripts (`composer install`, npm
+//! scripts, `bin/build-zip.sh`) on this machine with the user's permissions.
+//! Registry repositories (and their same-repo PRs, branches, tags and
+//! commits) are trusted; a fork PR is not, so it is built only when the
+//! caller approved it ([`ForkApproval`]), and then without the credential
+//! variables in the build commands' environment ([`CREDENTIAL_ENV_VARS`]).
+//!
+//! Approved untrusted builds must never be stored in the artifact cache
+//! (enforced once they can build: plan P1.6): the cache is keyed by
+//! project, commit and version only, so a stored fork build could later be
+//! served as `commit:<sha>` (no fork, no gate) or reused, unapproved.
+//!
+//! Approvals are never stored: each request carries its own.
+
+use crate::error::{Error, Result};
+use crate::git::{ForkInfo, RefSource, ResolvedRef};
+
+/// Environment variables removed from the build commands of untrusted code
+/// (`BuildRunner::without_env`): well-known credentials such scripts could
+/// use or send away. The GitHub tokens apvm itself reads (`GITHUB_TOKEN`,
+/// `GH_TOKEN`) and GitHub Enterprise's (`GH_ENTERPRISE_TOKEN`,
+/// `GITHUB_ENTERPRISE_TOKEN`), Composer's (`COMPOSER_AUTH`) and npm's
+/// registry tokens (`NPM_TOKEN`, `NODE_AUTH_TOKEN`), and the SSH agent
+/// (`SSH_AUTH_SOCK`), which also serves the site-deployment `ssh`
+/// connections.
+///
+/// Not a sandbox: such code still runs as the user. Every other variable
+/// (cloud credentials included) and the user's files stay reachable: SSH
+/// keys, `~/.apvm/config.json`, `~/.apvm/cache`, `gh`'s own login.
+pub(crate) const CREDENTIAL_ENV_VARS: [&str; 8] = [
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+    "COMPOSER_AUTH",
+    "NPM_TOKEN",
+    "NODE_AUTH_TOKEN",
+    "SSH_AUTH_SOCK",
+];
+
+/// Whether, and for which commit, the caller approves building code that
+/// does not come from the project's registry repository (today: a fork PR).
+///
+/// Set on [`BuildRequest`](crate::BuildRequest) and
+/// [`WarmRequest`](crate::WarmRequest) with `.fork_approval(..)`; checked by
+/// the build pipeline before the cache and before anything is cloned or run
+/// (build and warm alike). Code from the registry repository needs none.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ForkApproval {
+    /// Not approved (default): such a build fails with
+    /// [`Error::ForkNotApproved`], which names the commit to approve.
+    #[default]
+    Deny,
+    /// Approved for exactly this commit: the full SHA (40 or 64 hex digits,
+    /// either case; no prefix). Any other commit, or an unknown one, fails
+    /// with [`Error::ForkApprovalStale`], so a push after approval is never
+    /// built unapproved.
+    Commit(String),
+    /// Approved whatever the commit (scripts and CI that opted in).
+    Any,
+}
+
+/// Refuse a fork PR the caller did not approve (see [`ForkApproval`]).
+///
+/// Pure: decides from the resolved reference alone. A reference without
+/// [`ResolvedRef::fork`] (same-repo PR, branch, tag, commit, release) always
+/// passes; a deleted fork or unknown repository ids are a fork already
+/// (fail closed when resolving).
+///
+/// # Arguments
+///
+/// * `resolved` - The reference resolved before cloning
+/// * `approval` - The caller's approval
+///
+/// # Errors
+///
+/// - [`Error::ForkNotApproved`] for a fork PR and [`ForkApproval::Deny`].
+/// - [`Error::ForkApprovalStale`] for a fork PR and a
+///   [`ForkApproval::Commit`] that is not its full resolved SHA, or when
+///   that SHA is unknown (the approval can't be bound to a commit).
+/// - [`Error::Git`] for fork details on a non-PR reference (an invariant
+///   violation, refused rather than built).
+pub fn ensure_fork_approved(resolved: &ResolvedRef, approval: &ForkApproval) -> Result<()> {
+    let Some(fork) = &resolved.fork else {
+        return Ok(());
+    };
+    let RefSource::PullRequest(pr) = resolved.source else {
+        return Err(Error::Git(format!(
+            "refusing to build {}: it carries fork details but is not a PR",
+            resolved.source.description()
+        )));
+    };
+    let current = resolved.commit_sha.as_deref();
+    match approval {
+        ForkApproval::Any => Ok(()),
+        ForkApproval::Commit(approved) if approves(approved, current) => Ok(()),
+        ForkApproval::Commit(approved) => Err(Error::ForkApprovalStale {
+            pr,
+            approved: approved.clone(),
+            current: current.map(str::to_string),
+        }),
+        ForkApproval::Deny => Err(not_approved(pr, fork, current)),
+    }
+}
+
+/// Whether the build must run without the credential variables
+/// ([`CREDENTIAL_ENV_VARS`]): any fork PR, approved or not.
+///
+/// # Arguments
+///
+/// * `resolved` - The reference being built
+pub(crate) fn strips_credentials(resolved: &ResolvedRef) -> bool {
+    resolved.fork.is_some()
+}
+
+/// Whether an approval for `approved` covers the commit `current`: both the
+/// same full SHA, compared ignoring ASCII case (hex digits name the same
+/// object either way). A prefix, an unknown or a non-SHA `current` never
+/// matches.
+///
+/// # Arguments
+///
+/// * `approved` - The approved commit, as the caller gave it
+/// * `current` - The resolved head commit, when known
+fn approves(approved: &str, current: Option<&str>) -> bool {
+    current.is_some_and(|current| is_full_sha(current) && approved.eq_ignore_ascii_case(current))
+}
+
+/// Whether `value` is a full commit SHA: 40 (SHA-1) or 64 (SHA-256) ASCII
+/// hex digits.
+///
+/// # Arguments
+///
+/// * `value` - The candidate
+pub(crate) fn is_full_sha(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// The [`Error::ForkNotApproved`] for fork PR `pr` at `commit`.
+///
+/// # Arguments
+///
+/// * `pr` - The PR number
+/// * `fork` - Where its code comes from
+/// * `commit` - Its head commit, when known
+fn not_approved(pr: u64, fork: &ForkInfo, commit: Option<&str>) -> Error {
+    Error::ForkNotApproved {
+        pr,
+        head_repo: fork.head_repo.clone(),
+        head_label: fork.head_label.clone(),
+        commit: commit.map(str::to_string),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SHA: &str = "c45bc8f0e1d2c3b4a5968778695a4b3c2d1e0f9a";
+    const OTHER: &str = "a219de90e1d2c3b4a5968778695a4b3c2d1e0f9a";
+
+    /// A resolved PR #9172 at `commit`, from a fork when `fork` is set.
+    fn pr(fork: bool, commit: Option<&str>) -> ResolvedRef {
+        ResolvedRef {
+            input: "pr:9172".to_string(),
+            source: RefSource::PullRequest(9172),
+            git_ref: "jay23606:pr-go/9171".to_string(),
+            commit_sha: commit.map(str::to_string),
+            fork: fork.then(|| ForkInfo {
+                head_repo: Some("jay23606/wp-rocket".to_string()),
+                head_label: Some("jay23606:pr-go/9171".to_string()),
+            }),
+        }
+    }
+
+    /// Every approval kind, for the cases where the outcome must not depend
+    /// on it.
+    fn every_approval() -> [ForkApproval; 5] {
+        [
+            ForkApproval::Deny,
+            ForkApproval::Commit(SHA.to_string()),
+            ForkApproval::Commit(OTHER.to_string()),
+            ForkApproval::Commit("c45bc8f".to_string()),
+            ForkApproval::Any,
+        ]
+    }
+
+    /// What a gate outcome is, for table comparisons.
+    #[derive(Debug, PartialEq)]
+    enum Outcome {
+        Pass,
+        NotApproved,
+        Stale,
+    }
+
+    fn outcome(resolved: &ResolvedRef, approval: &ForkApproval) -> Outcome {
+        match ensure_fork_approved(resolved, approval) {
+            Ok(()) => Outcome::Pass,
+            Err(Error::ForkNotApproved { .. }) => Outcome::NotApproved,
+            Err(Error::ForkApprovalStale { .. }) => Outcome::Stale,
+            Err(other) => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_default_approval_is_deny() {
+        assert_eq!(ForkApproval::default(), ForkApproval::Deny);
+    }
+
+    #[test]
+    fn a_same_repo_pr_passes_with_any_approval() {
+        for approval in every_approval() {
+            assert_eq!(outcome(&pr(false, Some(SHA)), &approval), Outcome::Pass);
+            assert_eq!(outcome(&pr(false, None), &approval), Outcome::Pass);
+        }
+    }
+
+    #[test]
+    fn trusted_refs_pass_with_any_approval() {
+        let refs = [
+            RefSource::Branch("develop".to_string()),
+            RefSource::Tag("v1.0.0".to_string()),
+            RefSource::Commit(SHA.to_string()),
+            RefSource::Release("v1.0.0".to_string()),
+        ];
+        for source in refs {
+            let resolved = ResolvedRef {
+                source,
+                fork: None,
+                ..pr(false, Some(SHA))
+            };
+            for approval in every_approval() {
+                assert_eq!(outcome(&resolved, &approval), Outcome::Pass);
+            }
+        }
+    }
+
+    #[test]
+    fn a_fork_pr_passes_only_with_its_full_sha_or_any() {
+        let fork = pr(true, Some(SHA));
+        let cases = [
+            (ForkApproval::Deny, Outcome::NotApproved),
+            (ForkApproval::Commit(SHA.to_string()), Outcome::Pass),
+            (ForkApproval::Commit(SHA.to_uppercase()), Outcome::Pass),
+            (ForkApproval::Commit(OTHER.to_string()), Outcome::Stale),
+            (ForkApproval::Commit("c45bc8f".to_string()), Outcome::Stale),
+            (ForkApproval::Commit(SHA[..39].to_string()), Outcome::Stale),
+            (ForkApproval::Commit(format!("{SHA}0")), Outcome::Stale),
+            (ForkApproval::Commit(format!(" {SHA}")), Outcome::Stale),
+            (ForkApproval::Commit(String::new()), Outcome::Stale),
+            (ForkApproval::Any, Outcome::Pass),
+        ];
+        for (approval, expected) in cases {
+            assert_eq!(outcome(&fork, &approval), expected, "{approval:?}");
+        }
+    }
+
+    #[test]
+    fn a_fork_pr_without_a_head_sha_can_only_pass_with_any() {
+        let fork = pr(true, None);
+        assert_eq!(outcome(&fork, &ForkApproval::Deny), Outcome::NotApproved);
+        assert_eq!(
+            outcome(&fork, &ForkApproval::Commit(SHA.to_string())),
+            Outcome::Stale
+        );
+        assert_eq!(outcome(&fork, &ForkApproval::Any), Outcome::Pass);
+    }
+
+    #[test]
+    fn a_non_sha_head_never_matches_a_commit_approval() {
+        // Equal strings, but not a full SHA: the approval can't be bound.
+        let fork = pr(true, Some("c45bc8f"));
+        let approval = ForkApproval::Commit("c45bc8f".to_string());
+        assert_eq!(outcome(&fork, &approval), Outcome::Stale);
+    }
+
+    #[test]
+    fn a_sha256_head_matches_its_full_sha() {
+        let sha256 = "ab".repeat(32);
+        let fork = pr(true, Some(&sha256));
+        assert_eq!(
+            outcome(&fork, &ForkApproval::Commit(sha256.clone())),
+            Outcome::Pass
+        );
+    }
+
+    #[test]
+    fn a_deleted_fork_is_gated_and_named_as_unknown() {
+        let mut fork = pr(true, Some(SHA));
+        fork.fork = Some(ForkInfo {
+            head_repo: None,
+            head_label: None,
+        });
+        let err = ensure_fork_approved(&fork, &ForkApproval::Deny).unwrap_err();
+        assert!(matches!(
+            &err,
+            Error::ForkNotApproved { pr: 9172, head_repo: None, head_label: None, commit: Some(c) }
+                if c == SHA
+        ));
+        assert!(
+            err.to_string().contains("deleted or unknown repository"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn not_approved_carries_the_fork_and_the_commit_to_approve() {
+        let err = ensure_fork_approved(&pr(true, Some(SHA)), &ForkApproval::Deny).unwrap_err();
+        let Error::ForkNotApproved {
+            pr,
+            head_repo,
+            head_label,
+            commit,
+        } = &err
+        else {
+            panic!("expected ForkNotApproved, got {err:?}");
+        };
+        assert_eq!(*pr, 9172);
+        assert_eq!(head_repo.as_deref(), Some("jay23606/wp-rocket"));
+        assert_eq!(head_label.as_deref(), Some("jay23606:pr-go/9171"));
+        assert_eq!(commit.as_deref(), Some(SHA));
+        assert_eq!(
+            err.to_string(),
+            "PR #9172 comes from a fork (jay23606:pr-go/9171), not from the project's \
+             repository, and was not approved: building it would run that fork's own \
+             scripts (npm, composer) on this machine with your permissions. \
+             Commit: c45bc8f0e1d2c3b4a5968778695a4b3c2d1e0f9a"
+        );
+    }
+
+    #[test]
+    fn stale_names_both_commits() {
+        let approval = ForkApproval::Commit(OTHER.to_string());
+        let err = ensure_fork_approved(&pr(true, Some(SHA)), &approval).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "PR #9172 changed since it was approved (a219de9 → c45bc8f); \
+             approve its current commit to build it"
+        );
+        let err = ensure_fork_approved(&pr(true, None), &approval).unwrap_err();
+        assert!(err.to_string().contains("(a219de9 → unknown)"), "{err}");
+    }
+
+    #[test]
+    fn fork_details_on_a_non_pr_reference_are_refused_whatever_the_approval() {
+        let resolved = ResolvedRef {
+            source: RefSource::Branch("develop".to_string()),
+            ..pr(true, Some(SHA))
+        };
+        for approval in every_approval() {
+            let err = ensure_fork_approved(&resolved, &approval).unwrap_err();
+            assert!(matches!(err, Error::Git(_)), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn only_fork_builds_strip_credentials() {
+        assert!(strips_credentials(&pr(true, Some(SHA))));
+        assert!(strips_credentials(&pr(true, None)));
+        assert!(!strips_credentials(&pr(false, Some(SHA))));
+    }
+
+    #[test]
+    fn credential_env_vars_cover_apvm_tokens_registries_and_the_ssh_agent() {
+        for var in [
+            "GITHUB_TOKEN",
+            "GH_TOKEN",
+            "COMPOSER_AUTH",
+            "NPM_TOKEN",
+            "SSH_AUTH_SOCK",
+        ] {
+            assert!(CREDENTIAL_ENV_VARS.contains(&var), "{var}");
+        }
+        let mut unique = CREDENTIAL_ENV_VARS.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), CREDENTIAL_ENV_VARS.len(), "no duplicates");
+    }
+}

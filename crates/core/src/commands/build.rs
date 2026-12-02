@@ -8,6 +8,7 @@ use crate::build::progress::{BuildEvent, BuildPhase, BuildStep, ProgressReporter
 use crate::build::{ArtifactOrigin, BuildResult, BuildRunner, ProducedArtifact};
 use crate::cache_status::CacheStatus;
 use crate::commands::cache;
+use crate::commands::trust::{self, ForkApproval, ensure_fork_approved};
 use crate::error::{Error, Result};
 use crate::git::{
     BuildWorkspace, RefResolver, RefSource, RemoteGit, Repository, ResolvedRef, expand_commit,
@@ -50,6 +51,9 @@ pub struct BuildRequest {
     /// Skip the artifact cache for this build. The build still runs and (unless
     /// caching is globally disabled) still warms the cache. Default `false`.
     pub no_cache: bool,
+    /// Approval to build code that is not from the project's registry
+    /// repository (a fork PR). Default [`ForkApproval::Deny`].
+    pub fork_approval: ForkApproval,
 }
 
 impl BuildRequest {
@@ -67,6 +71,7 @@ impl BuildRequest {
             variants: Vec::new(),
             output_dir: output_dir.into(),
             no_cache: false,
+            fork_approval: ForkApproval::Deny,
         }
     }
 
@@ -88,6 +93,14 @@ impl BuildRequest {
     #[must_use]
     pub fn no_cache(mut self, no_cache: bool) -> Self {
         self.no_cache = no_cache;
+        self
+    }
+
+    /// Approve (or not) building code that is not from the project's
+    /// registry repository (see [`ForkApproval`]).
+    #[must_use]
+    pub fn fork_approval(mut self, approval: ForkApproval) -> Self {
+        self.fork_approval = approval;
         self
     }
 
@@ -135,6 +148,9 @@ pub struct WarmRequest {
     pub git_ref: String,
     /// Variants to warm; empty means the builder's default set (all).
     pub variants: Vec<String>,
+    /// Approval to warm code that is not from the project's registry
+    /// repository (a fork PR). Default [`ForkApproval::Deny`].
+    pub fork_approval: ForkApproval,
 }
 
 impl WarmRequest {
@@ -146,6 +162,7 @@ impl WarmRequest {
             version: None,
             git_ref: git_ref.into(),
             variants: Vec::new(),
+            fork_approval: ForkApproval::Deny,
         }
     }
 
@@ -163,6 +180,14 @@ impl WarmRequest {
         self
     }
 
+    /// Approve (or not) warming code that is not from the project's
+    /// registry repository (see [`ForkApproval`]).
+    #[must_use]
+    pub fn fork_approval(mut self, approval: ForkApproval) -> Self {
+        self.fork_approval = approval;
+        self
+    }
+
     /// Lower a [`WarmRequest`] onto the [`BuildRequest`] the pipeline runs.
     ///
     /// The fields `WarmRequest` deliberately omits are filled with the only
@@ -173,6 +198,8 @@ impl WarmRequest {
     /// - `output_dir = ""` — never read in warm mode; warming copies nothing to
     ///   an output directory;
     /// - `no_cache = false` — warming must consult and populate the cache.
+    ///
+    /// `fork_approval` carries over unchanged: warming is gated like a build.
     pub(crate) fn into_build_request(self) -> BuildRequest {
         BuildRequest {
             project: self.project,
@@ -181,6 +208,7 @@ impl WarmRequest {
             variants: self.variants,
             output_dir: PathBuf::new(),
             no_cache: false,
+            fork_approval: self.fork_approval,
         }
     }
 }
@@ -615,6 +643,9 @@ async fn checkout_resolved(repo: &Repository, resolved: &ResolvedRef) -> Result<
 /// branch would build the wrong code under the PR's name. Interim guard until
 /// PRs are checked out from `refs/pull/<N>/head`: called at the top of
 /// `run_clone_build` (before cloning) and again in `checkout_resolved`.
+/// Reached only by a fork PR the caller approved (the trust gate,
+/// [`ensure_fork_approved`], refuses the others before the cache) whose
+/// build is not fully cached.
 ///
 /// # Errors
 ///
@@ -624,11 +655,8 @@ fn refuse_fork_pull_request(resolved: &ResolvedRef) -> Result<()> {
     let Some(fork) = &resolved.fork else {
         return Ok(());
     };
-    let origin = fork
-        .head_label
-        .as_deref()
-        .or(fork.head_repo.as_deref())
-        .unwrap_or("deleted or unknown repository");
+    // Escaped: the label and repo come from GitHub.
+    let origin = crate::error::fork_origin(fork.head_label.as_deref(), fork.head_repo.as_deref());
     Err(Error::Git(format!(
         "{} comes from a fork ({origin}); building fork PRs is not supported yet",
         resolved.source.description()
@@ -822,13 +850,16 @@ impl<'a> BuildCommand<'a> {
     ///    (all fail-fast, before any network or git work).
     /// 2. Early GitHub resolution (`try_early_resolve_github_ref`).
     /// 3. Release refs short-circuit to `download_release`.
-    /// 4. Reference resolution (`resolve_reference`).
+    /// 4. Reference resolution (`resolve_reference`), reported as
+    ///    [`BuildEvent::ReferenceResolved`], then the trust gate
+    ///    ([`ensure_fork_approved`] with the request's [`ForkApproval`]): an
+    ///    unapproved fork PR stops here, before the cache.
     /// 5. Pre-clone cache fast path (`try_cache_fast_path`) — a full hit
     ///    returns here without cloning.
     /// 6. Clone → checkout → build → collect (`run_clone_build`), which also
-    ///    does post-checkout partial reuse and best-effort cache warming. A
-    ///    fork PR is refused there before cloning (interim, until fork
-    ///    support lands).
+    ///    does post-checkout partial reuse and best-effort cache warming. An
+    ///    approved fork PR is still refused there before cloning (interim,
+    ///    until PRs are checked out from `refs/pull/<N>/head`).
     ///
     /// # Warm mode
     ///
@@ -845,6 +876,8 @@ impl<'a> BuildCommand<'a> {
     /// Returns [`Error::PrivateRepoNoToken`] if the project's repository is
     /// private and no GitHub token is configured. This check happens early to
     /// provide a clear error message before any git operations are attempted.
+    /// Returns [`Error::ForkNotApproved`] / [`Error::ForkApprovalStale`] for a
+    /// fork PR the request does not approve (step 4).
     pub async fn execute(
         &self,
         request: BuildRequest,
@@ -919,17 +952,56 @@ impl<'a> BuildCommand<'a> {
             .resolve_reference(early_resolved, project_info, &request.git_ref, reporter)
             .await?;
 
+        self.build_resolved(&request, project_info, resolved, reporter, warm_cache)
+            .await
+    }
+
+    /// Build (or warm) an already resolved reference: report it, gate it,
+    /// then serve it from the cache or clone and build it (steps 4–6 of
+    /// [`execute`](Self::execute)).
+    ///
+    /// The trust gate ([`ensure_fork_approved`]) runs right after
+    /// [`BuildEvent::ReferenceResolved`] and **before** the cache fast path,
+    /// so build and warm share it and even a fully cached fork PR needs the
+    /// request's approval. The cache itself holds no trust: it is safe only
+    /// while fork builds are never stored (plan P1.6 requirement). Interim (until PRs are checked out from
+    /// `refs/pull/<N>/head`): an approved fork PR is served only from a full
+    /// cache hit; otherwise `run_clone_build` still refuses it before
+    /// cloning.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ForkNotApproved`] / [`Error::ForkApprovalStale`] from the
+    /// gate (nothing served, cloned or run); otherwise any error of
+    /// `run_clone_build`.
+    async fn build_resolved(
+        &self,
+        request: &BuildRequest,
+        project_info: &Project,
+        resolved: ResolvedRef,
+        reporter: &dyn ProgressReporter,
+        warm_cache: bool,
+    ) -> Result<BuildOutput> {
         // Surface *what* was resolved (branch/tag/commit/PR) before any clone
-        // or cache work, so consumers can display it up front.
+        // or cache work, so consumers can display it up front (and show
+        // which PR a refused approval is about).
         reporter.report(&BuildEvent::ReferenceResolved {
             resolved: resolved.clone(),
         });
+
+        // Trust gate: a fork PR needs the caller's approval for this exact
+        // commit, even when that commit is cached. Fork-built code can't
+        // reach the cache by another path (`commit:<sha>`, partial reuse)
+        // only because fork builds are never stored (cache keys hold no
+        // trust; a hard requirement for plan P1.6, which first lets them
+        // build).
+        ensure_fork_approved(&resolved, &request.fork_approval)?;
 
         // 5. Pre-clone cache fast path (cases A/B/C). On a full hit the
         // artifacts are already delivered (or, when warming, already fully
         // cached) — no clone, no build.
         if let Some(output) = self
-            .try_cache_fast_path(&request, project_info, &resolved, reporter, warm_cache)
+            .try_cache_fast_path(request, project_info, &resolved, reporter, warm_cache)
             .await
         {
             return Ok(output);
@@ -937,7 +1009,7 @@ impl<'a> BuildCommand<'a> {
 
         // 6. Clone → checkout → build → collect (with post-checkout partial
         // reuse and best-effort cache warming inside).
-        self.run_clone_build(&request, project_info, resolved, reporter, warm_cache)
+        self.run_clone_build(request, project_info, resolved, reporter, warm_cache)
             .await
     }
 
@@ -1186,8 +1258,10 @@ impl<'a> BuildCommand<'a> {
     /// # Errors
     ///
     /// [`Error::Git`] for a fork PR, before any clone or progress event
-    /// (`refuse_fork_pull_request`); otherwise any clone, checkout, build,
-    /// collect or cache error.
+    /// (`refuse_fork_pull_request`; such a PR got here only approved);
+    /// otherwise any clone, checkout, build, collect or cache error. Once
+    /// fork PRs can be checked out, their build commands run without apvm's
+    /// credential variables ([`trust::CREDENTIAL_ENV_VARS`]).
     async fn run_clone_build(
         &self,
         request: &BuildRequest,
@@ -1351,6 +1425,11 @@ impl<'a> BuildCommand<'a> {
 
             let build_context = workspace.to_build_context();
             let mut runner = BuildRunner::with_reporter(build_context, reporter);
+            if trust::strips_credentials(&resolved) {
+                // Untrusted code: keep well-known credentials out of its
+                // scripts.
+                runner = runner.without_env(trust::CREDENTIAL_ENV_VARS);
+            }
             let built = runner
                 .execute_build(builder, &resolved_version, &build_variant_strs)
                 .await?;
@@ -2324,6 +2403,118 @@ mod tests {
         }
     }
 
+    /// A fork PR resolved at `TEST_SHA` (the seeded cache's commit).
+    fn resolved_fork_pr() -> ResolvedRef {
+        ResolvedRef {
+            input: "pr:9172".to_string(),
+            source: RefSource::PullRequest(9172),
+            git_ref: "jay23606:feature".to_string(),
+            commit_sha: Some(TEST_SHA.to_string()),
+            fork: Some(crate::git::ForkInfo {
+                head_repo: Some("jay23606/repo".to_string()),
+                head_label: Some("jay23606:feature".to_string()),
+            }),
+        }
+    }
+
+    /// `build_resolved` of [`resolved_fork_pr`] with `approval`, over a
+    /// store holding the full build of its commit (`cached`) or no store,
+    /// plus the events reported, as `(result, events)`.
+    async fn build_fork(
+        approval: ForkApproval,
+        cached: bool,
+        warm: bool,
+    ) -> (Result<BuildOutput>, Vec<BuildEvent>) {
+        let (cache, store) = seed_single_output("test", "1.0.0");
+        let mut registry = ProjectRegistry::new();
+        registry.register(single_output_project("test", Box::new(TestBuilder)));
+        let config = Config::new(cache.path().to_path_buf());
+        let github = GitHubClient::anonymous().unwrap();
+        let cmd = BuildCommand::new(&github, &registry, &config, cached.then_some(store));
+        let out = TempDir::new().unwrap();
+        let output_dir = if warm {
+            PathBuf::new()
+        } else {
+            out.path().to_path_buf()
+        };
+        let request = BuildRequest::new("test", "pr:9172", output_dir)
+            .version(Some("1.0.0".to_string()))
+            .fork_approval(approval);
+        let events = std::sync::Mutex::new(Vec::new());
+        let reporter =
+            crate::ClosureReporter::new(|event| events.lock().unwrap().push(event.clone()));
+        let project_info = registry.get("test").unwrap();
+        let result = cmd
+            .build_resolved(&request, project_info, resolved_fork_pr(), &reporter, warm)
+            .await;
+        (result, events.into_inner().unwrap())
+    }
+
+    #[tokio::test]
+    async fn the_fork_gate_runs_before_the_cache_fast_path() {
+        for warm in [false, true] {
+            let (result, events) = build_fork(ForkApproval::Deny, true, warm).await;
+            assert!(
+                matches!(&result, Err(Error::ForkNotApproved { pr: 9172, commit: Some(c), .. }) if c == TEST_SHA),
+                "a full cache hit must not stand in for an approval: {result:?}"
+            );
+            // The reference is reported first (front ends show which PR it
+            // is), and nothing after it: no cache check, no clone.
+            assert_eq!(events.len(), 1, "{events:?}");
+            assert!(matches!(events[0], BuildEvent::ReferenceResolved { .. }));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stale_fork_approval_is_refused_before_the_cache() {
+        let other = "b".repeat(40);
+        let (result, events) = build_fork(ForkApproval::Commit(other.clone()), true, false).await;
+        assert!(
+            matches!(&result, Err(Error::ForkApprovalStale { approved, current: Some(c), .. })
+                if *approved == other && c == TEST_SHA),
+            "{result:?}"
+        );
+        assert_eq!(events.len(), 1, "{events:?}");
+    }
+
+    #[tokio::test]
+    async fn an_approved_fork_is_served_from_a_full_cache_hit() {
+        let approvals = [
+            ForkApproval::Commit(TEST_SHA.to_string()),
+            ForkApproval::Any,
+        ];
+        for (approval, warm) in approvals
+            .into_iter()
+            .flat_map(|a| [(a.clone(), false), (a, true)])
+        {
+            let (result, _) = build_fork(approval.clone(), true, warm).await;
+            let output = result.unwrap_or_else(|e| panic!("{approval:?} warm={warm}: {e}"));
+            assert!(output.from_cache(), "{approval:?} warm={warm}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_approved_uncached_fork_is_still_refused_before_cloning() {
+        // Interim, until PRs are checked out from `refs/pull/<N>/head`.
+        let (result, events) = build_fork(ForkApproval::Any, false, false).await;
+        match result {
+            Err(Error::Git(message)) => {
+                assert!(message.contains("not supported yet"), "{message}");
+            }
+            other => panic!("expected the interim refusal, got {other:?}"),
+        }
+        let cloned = events.iter().any(|event| {
+            matches!(
+                event,
+                BuildEvent::PhaseStarted {
+                    phase: BuildPhase::Clone,
+                    ..
+                }
+            )
+        });
+        assert!(!cloned, "nothing may be cloned: {events:?}");
+    }
+
     #[tokio::test]
     async fn fast_path_full_hit_delivers_from_cache() {
         let (cache, store) = seed_single_output("test", "1.0.0");
@@ -2732,6 +2923,26 @@ mod tests {
         assert!(
             !request.no_cache,
             "warming must consult + populate the cache"
+        );
+        assert_eq!(request.fork_approval, ForkApproval::Deny, "deny by default");
+    }
+
+    #[test]
+    fn requests_deny_forks_by_default_and_carry_an_approval() {
+        assert_eq!(
+            BuildRequest::new("p", "pr:1", "/o").fork_approval,
+            ForkApproval::Deny
+        );
+        let approved = ForkApproval::Commit(TEST_SHA.to_string());
+        let build = BuildRequest::new("p", "pr:1", "/o").fork_approval(approved.clone());
+        assert_eq!(build.fork_approval, approved);
+        let warm = WarmRequest::new("p", "pr:1")
+            .fork_approval(ForkApproval::Any)
+            .into_build_request();
+        assert_eq!(
+            warm.fork_approval,
+            ForkApproval::Any,
+            "warm carries it over"
         );
     }
 
@@ -3663,6 +3874,9 @@ mod tests {
         };
         assert!(message(Some("me:develop"), Some("me/r")).contains("(me:develop)"));
         assert!(message(None, Some("me/r")).contains("(me/r)"));
+        // GitHub-controlled names are escaped (no terminal reordering).
+        let evil = message(Some("me:a\u{202e}b"), None);
+        assert!(evil.contains("(me:a\\u{202e}b)"), "{evil:?}");
         // Same-repo PRs and other sources pass.
         assert!(refuse_fork_pull_request(&unverified_commit("deadbeef")).is_ok());
         let same_repo = ResolvedRef {

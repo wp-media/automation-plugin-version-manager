@@ -98,6 +98,49 @@ pub enum Error {
         reason: String,
     },
 
+    /// A fork PR the caller did not approve
+    /// ([`ForkApproval::Deny`](crate::ForkApproval::Deny)): returned before
+    /// the cache, so nothing was served, cloned or run. Retry with
+    /// [`ForkApproval::Commit`](crate::ForkApproval::Commit) of `commit`
+    /// (or `Any`) to build it.
+    #[error(
+        "PR #{pr} comes from a fork ({}), not from the project's repository, and was not \
+         approved: building it would run that fork's own scripts (npm, composer) on this \
+         machine with your permissions. Commit: {}",
+        fork_origin(head_label.as_deref(), head_repo.as_deref()),
+        commit.as_deref().map_or_else(|| "unknown".to_string(), apvm_sites::printable)
+    )]
+    ForkNotApproved {
+        /// The PR number.
+        pr: u64,
+        /// `owner/repo` of the fork; `None` when it was deleted or unknown.
+        head_repo: Option<String>,
+        /// GitHub's `owner:branch` label of the head, when known.
+        head_label: Option<String>,
+        /// The full head SHA an approval must name; `None` when unknown
+        /// (only [`ForkApproval::Any`](crate::ForkApproval::Any) passes then).
+        commit: Option<String>,
+    },
+
+    /// A fork PR approved for another commit than its current head
+    /// ([`ForkApproval::Commit`](crate::ForkApproval::Commit) of an older
+    /// push, a prefix, or a head SHA that is unknown): nothing was served,
+    /// cloned or run.
+    #[error(
+        "PR #{pr} changed since it was approved ({} → {}); approve its current commit to \
+         build it",
+        short_commit(approved),
+        current.as_deref().map_or_else(|| "unknown".to_string(), short_commit)
+    )]
+    ForkApprovalStale {
+        /// The PR number.
+        pr: u64,
+        /// The commit the caller approved, as given.
+        approved: String,
+        /// The PR's current full head SHA; `None` when unknown.
+        current: Option<String>,
+    },
+
     /// Build error.
     #[error("Build error: {0}")]
     Build(String),
@@ -207,3 +250,90 @@ pub enum Error {
 
 /// Result type alias using our Error type.
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Where a fork's code comes from, for messages: its `owner:branch` label,
+/// else its `owner/repo`, else `deleted or unknown repository`; control
+/// characters escaped (the names come from GitHub).
+///
+/// # Arguments
+///
+/// * `head_label` - The head's `owner:branch`, when known
+/// * `head_repo` - The fork's `owner/repo`, when known
+pub(crate) fn fork_origin(head_label: Option<&str>, head_repo: Option<&str>) -> String {
+    head_label.or(head_repo).map_or_else(
+        || "deleted or unknown repository".to_string(),
+        apvm_sites::printable,
+    )
+}
+
+/// The most characters of a non-SHA commit value a message echoes.
+const MAX_ECHOED_CHARS: usize = 64;
+
+/// A commit for messages: a full SHA as its first 7 digits; anything else
+/// (a prefix, a typo) as given, so it reads as what was passed: control
+/// characters escaped, and cut to [`MAX_ECHOED_CHARS`] characters plus `…`
+/// (the value comes from the caller, of any length).
+///
+/// # Arguments
+///
+/// * `commit` - The commit as given
+fn short_commit(commit: &str) -> String {
+    if let Some(prefix) = commit.get(..7)
+        && crate::commands::trust::is_full_sha(commit)
+    {
+        return prefix.to_string();
+    }
+    let kept: String = commit.chars().take(MAX_ECHOED_CHARS).collect();
+    let cut = kept.len() < commit.len();
+    format!(
+        "{}{}",
+        apvm_sites::printable(&kept),
+        if cut { "…" } else { "" }
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fork_origin_prefers_the_label_then_the_repo() {
+        assert_eq!(fork_origin(Some("a:b"), Some("a/r")), "a:b");
+        assert_eq!(fork_origin(None, Some("a/r")), "a/r");
+        assert_eq!(fork_origin(None, None), "deleted or unknown repository");
+        assert_eq!(fork_origin(Some("a:\u{1b}x"), None), "a:\\u{1b}x");
+    }
+
+    #[test]
+    fn short_commit_shortens_only_full_shas() {
+        assert_eq!(short_commit(&"ab".repeat(20)), "abababa");
+        assert_eq!(short_commit(&"AB".repeat(32)), "ABABABA");
+        assert_eq!(short_commit("c45bc8f"), "c45bc8f");
+        assert_eq!(short_commit(&"g".repeat(40)), "g".repeat(40));
+        assert_eq!(short_commit("x\u{1b}"), "x\\u{1b}");
+    }
+
+    #[test]
+    fn short_commit_caps_a_long_value() {
+        let long = "z".repeat(200);
+        assert_eq!(short_commit(&long), format!("{}…", "z".repeat(64)));
+        assert_eq!(short_commit(&"z".repeat(64)), "z".repeat(64), "no cut");
+        // Counted in characters (never splits one), escaped after the cut.
+        let wide = format!("{}\u{202e}{}", "é".repeat(63), "x".repeat(10));
+        assert_eq!(
+            short_commit(&wide),
+            format!("{}\\u{{202e}}…", "é".repeat(63))
+        );
+    }
+
+    #[test]
+    fn fork_not_approved_with_an_unknown_commit_says_so() {
+        let err = Error::ForkNotApproved {
+            pr: 7,
+            head_repo: None,
+            head_label: None,
+            commit: None,
+        };
+        assert!(err.to_string().ends_with("Commit: unknown"), "{err}");
+    }
+}

@@ -784,6 +784,18 @@ fn errors_have_the_stable_code_of_their_cause() {
         Error::Git("clone failed".into()),
         Error::Build("composer failed".into()),
         Error::Io(std::io::Error::other("disk")),
+        // A fork PR nothing here can approve.
+        Error::ForkNotApproved {
+            pr: 7,
+            head_repo: None,
+            head_label: None,
+            commit: None,
+        },
+        Error::ForkApprovalStale {
+            pr: 7,
+            approved: "a".repeat(40),
+            current: None,
+        },
     ];
     for error in &failed {
         assert_eq!(error_code(error), BUILD_FAILED, "{error:?}");

@@ -13,6 +13,7 @@ use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use apvm_core::build::plugins::VersionRequirement;
 use apvm_core::build::progress::{BuildEvent, ClosureReporter};
 use apvm_core::{Apvm, ArtifactOrigin, ProducedArtifact, RefSource, ResolvedRef, Result};
+use apvm_sites::printable;
 
 use crate::color::{self, Color};
 
@@ -388,7 +389,7 @@ impl BuildArgs {
     /// now in the cache. The per-artifact label distinguishes what was already
     /// cached (`reused`) from what had to be `built` or `downloaded` to warm it.
     fn print_warm_summary(result: &apvm_core::BuildOutput) {
-        println!("Cache warmed: {}", result.description());
+        println!("Cache warmed: {}", printable(&result.description()));
         println!("  Commit:  {}", result.commit_short);
         println!("  Version: {}", result.result.version);
         Self::print_version_override(result);
@@ -519,7 +520,7 @@ pub(crate) fn spinner_event(sp: &ProgressBar, event: &BuildEvent, reference: &dy
 ///
 /// * `result` - The build's output
 pub(crate) fn build_summary(result: &apvm_core::BuildOutput) -> String {
-    let mut text = format!("Build complete: {}\n", result.description());
+    let mut text = format!("Build complete: {}\n", printable(&result.description()));
     text.push_str(&format!("  Commit:  {}\n", result.commit_short));
     text.push_str(&format!("  Version: {}\n", result.result.version));
     if let Some(line) = version_override_line(result) {
@@ -568,8 +569,11 @@ fn version_override_line(result: &apvm_core::BuildOutput) -> Option<String> {
 /// Mirrors the results summary's `description()` format. The short commit is
 /// appended only when it adds information: a `commit` reference already shows
 /// its SHA in the description, and a `release` carries no commit at this stage.
+/// Control and invisible formatting characters are escaped
+/// ([`printable`]): a branch or fork label comes from GitHub, so it could
+/// otherwise reorder (U+202E) or recolor the terminal line.
 fn reference_line(resolved: &ResolvedRef) -> String {
-    let description = resolved.detailed_description();
+    let description = printable(&resolved.detailed_description());
     match (&resolved.source, resolved.commit_sha.as_deref()) {
         (RefSource::Commit(_), _) | (_, None) => description,
         (_, Some(sha)) => {
@@ -1030,6 +1034,31 @@ mod tests {
         assert_eq!(
             reference_line(&r),
             "PR #1177 (fork: mauroTabsSpaces:develop) @ a219de9"
+        );
+    }
+
+    #[test]
+    fn reference_line_escapes_bidi_and_control_characters_in_labels() {
+        let label = "evil:fix\u{202e}gpj.exe\u{1b}[31m";
+        let r = ResolvedRef {
+            fork: Some(apvm_core::ForkInfo {
+                head_repo: Some("evil/repo".into()),
+                head_label: Some(label.into()),
+            }),
+            ..resolved(
+                RefSource::PullRequest(7),
+                label,
+                Some("a219de9f00000000000000000000000000000000"),
+            )
+        };
+        let line = reference_line(&r);
+        assert!(
+            !line.contains('\u{202e}') && !line.contains('\u{1b}'),
+            "{line:?}"
+        );
+        assert_eq!(
+            line,
+            "PR #7 (fork: evil:fix\\u{202e}gpj.exe\\u{1b}[31m) @ a219de9"
         );
     }
 
