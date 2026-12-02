@@ -379,7 +379,7 @@ impl Repository {
     /// it: a prefix could match another object, a name could be an option or
     /// a ref) or git cannot be started.
     pub async fn has_commit(&self, sha: &str) -> Result<bool> {
-        if !crate::commands::trust::is_full_sha(sha) {
+        if !crate::git::is_full_sha(sha) {
             return Err(Error::Git(format!(
                 "'{}' is not a full commit SHA",
                 apvm_sites::printable(sha)
@@ -429,7 +429,7 @@ impl Repository {
         .await
         .map_err(|e| Error::Git(format!("Failed to execute git rev-parse: {e}")))?;
         let sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if !output.status.success() || !crate::commands::trust::is_full_sha(&sha) {
+        if !output.status.success() || !crate::git::is_full_sha(&sha) {
             return Err(Error::Git(format!(
                 "'{}' names no commit",
                 apvm_sites::printable(reference)

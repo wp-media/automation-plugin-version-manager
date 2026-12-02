@@ -1185,11 +1185,18 @@ async fn a_base_that_is_not_a_full_sha_is_refused_before_git_runs() {
 async fn the_patch_is_taken_against_the_base_even_after_head_moved() {
     // HEAD moves after the build checked it: the patch is still relative to
     // the commit being built, so applied to a clone of that commit it gives
-    // the work tree as it is now, not a mix of two commits.
+    // the work tree as it is now, not a mix of two commits. Both passes use
+    // the base: the moved-to commit adds a submodule, a change only a raw
+    // pass against the base sees (and must leave out with a warning).
     let src = source();
     let base = crate::git::testutil::git_stdout(src.path(), &["rev-parse", "HEAD"]);
+    let sm = src.path().join("sm");
+    std::fs::create_dir(&sm).expect("mkdir");
+    git(&sm, &["init", "--quiet"], DATE);
+    git(&sm, &["commit", "-q", "--allow-empty", "-m", "s1"], DATE);
     write(src.path(), "m", b"committed later\n");
-    git(src.path(), &["commit", "-qam", "c2"], DATE);
+    git(src.path(), &["add", "m", "sm"], DATE);
+    git(src.path(), &["commit", "-qm", "c2"], DATE);
     write(src.path(), "d", b"uncommitted\n");
     let repo = LocalRepo::open(src.path()).await.expect("open");
 
@@ -1198,8 +1205,13 @@ async fn the_patch_is_taken_against_the_base_even_after_head_moved() {
     let (_holder, clone) = clone_of(src.path());
     git(&clone, &["checkout", "-q", "--detach", &base], DATE);
     let stats = overlay.apply(&clone).await.expect("apply");
-    // Against the name `HEAD`, `m` would be unchanged here (modified 1).
-    assert_eq!(stats.modified, 2);
+    // Raw pass against the name `HEAD`: the submodule unseen, no warning.
+    assert_eq!(
+        overlay.warnings(),
+        [OverlayWarning::Submodule(PathBuf::from("sm"))]
+    );
+    // Patch against the name `HEAD`: `m` unchanged here (modified 1).
+    assert_eq!(stats.modified, 2, "m and d; the submodule is not counted");
     assert_eq!(read(&clone, "m"), b"committed later\n");
     assert_eq!(read(&clone, "d"), b"uncommitted\n");
 }

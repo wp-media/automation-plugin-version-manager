@@ -130,10 +130,11 @@ pub struct OverlayStats {
 impl LocalRepo {
     /// Captures the work tree's uncommitted changes against the commit
     /// `base` (the full SHA the build checks out; the caller checks it is
-    /// `HEAD`'s, right before): staged and unstaged edits, deletions, mode changes and binaries (as a
-    /// patch), and untracked, non-ignored files. The index is never
-    /// written; the only possible write is by a clean filter the user
-    /// configured (e.g. git-lfs under `.git/lfs`, see the module docs).
+    /// `HEAD`'s, right before): staged and unstaged edits, deletions, mode
+    /// changes and binaries (as a patch), and untracked, non-ignored files.
+    /// The index is never written; the only possible write is by a clean
+    /// filter the user configured (e.g. git-lfs under `.git/lfs`, see the
+    /// module docs).
     ///
     /// # Arguments
     /// * `base` - The full commit SHA (40 or 64 hex digits) the overlay
@@ -154,7 +155,7 @@ impl LocalRepo {
     /// * [`Error::Io`] - the patch file or a path's type cannot be written
     ///   or read.
     pub async fn snapshot(&self, base: &str) -> Result<Overlay> {
-        if !crate::commands::trust::is_full_sha(base) {
+        if !crate::git::is_full_sha(base) {
             return Err(Error::Git(format!(
                 "an uncommitted snapshot needs a full commit SHA as its base, not '{}'",
                 apvm_sites::printable(base)

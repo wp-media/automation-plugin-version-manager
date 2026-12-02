@@ -19,7 +19,7 @@
 //! Approvals are never stored: each request carries its own.
 
 use crate::error::{Error, Result};
-use crate::git::{ForkInfo, LocalTrust, RefSource, ResolvedRef};
+use crate::git::{ForkInfo, LocalTrust, RefSource, ResolvedRef, is_full_sha};
 
 /// Environment variables removed from the build commands of untrusted code
 /// (`BuildRunner::without_env`): well-known credentials such scripts could
@@ -183,16 +183,6 @@ pub(crate) fn is_cacheable(resolved: &ResolvedRef) -> bool {
 /// * `current` - The resolved head commit, when known
 pub(crate) fn approves(approved: &str, current: Option<&str>) -> bool {
     current.is_some_and(|current| is_full_sha(current) && approved.eq_ignore_ascii_case(current))
-}
-
-/// Whether `value` is a full commit SHA: 40 (SHA-1) or 64 (SHA-256) ASCII
-/// hex digits.
-///
-/// # Arguments
-///
-/// * `value` - The candidate
-pub(crate) fn is_full_sha(value: &str) -> bool {
-    matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// The [`Error::ForkNotApproved`] for fork PR `pr` at `commit`.

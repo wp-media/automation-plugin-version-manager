@@ -1,7 +1,8 @@
 //! The tracked half of the overlay: staged + unstaged changes against the
 //! base commit (the full SHA the build checks out, `HEAD`'s when checked;
-//! never the name `HEAD`, which may move meanwhile), checked with a raw pass and then written as a binary patch to a
-//! temporary file (streamed, never held in memory).
+//! never the name `HEAD`, which may move meanwhile), checked with a raw
+//! pass and then written as a binary patch to a temporary file (streamed,
+//! never held in memory).
 //!
 //! 1. `git diff-index --raw -z` lists the changed paths with their modes,
 //!    without reading any content. Submodules (mode `160000` on either
