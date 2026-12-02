@@ -259,25 +259,37 @@ pub type Result<T> = std::result::Result<T, Error>;
 ///
 /// * `head_label` - The head's `owner:branch`, when known
 /// * `head_repo` - The fork's `owner/repo`, when known
-fn fork_origin(head_label: Option<&str>, head_repo: Option<&str>) -> String {
+pub(crate) fn fork_origin(head_label: Option<&str>, head_repo: Option<&str>) -> String {
     head_label.or(head_repo).map_or_else(
         || "deleted or unknown repository".to_string(),
         apvm_sites::printable,
     )
 }
 
+/// The most characters of a non-SHA commit value a message echoes.
+const MAX_ECHOED_CHARS: usize = 64;
+
 /// A commit for messages: a full SHA as its first 7 digits; anything else
-/// (a prefix, a typo) as given, control characters escaped, so it reads as
-/// what was passed.
+/// (a prefix, a typo) as given, so it reads as what was passed: control
+/// characters escaped, and cut to [`MAX_ECHOED_CHARS`] characters plus `…`
+/// (the value comes from the caller, of any length).
 ///
 /// # Arguments
 ///
 /// * `commit` - The commit as given
 fn short_commit(commit: &str) -> String {
-    match commit.get(..7) {
-        Some(prefix) if crate::commands::trust::is_full_sha(commit) => prefix.to_string(),
-        _ => apvm_sites::printable(commit),
+    if let Some(prefix) = commit.get(..7)
+        && crate::commands::trust::is_full_sha(commit)
+    {
+        return prefix.to_string();
     }
+    let kept: String = commit.chars().take(MAX_ECHOED_CHARS).collect();
+    let cut = kept.len() < commit.len();
+    format!(
+        "{}{}",
+        apvm_sites::printable(&kept),
+        if cut { "…" } else { "" }
+    )
 }
 
 #[cfg(test)]
@@ -299,6 +311,19 @@ mod tests {
         assert_eq!(short_commit("c45bc8f"), "c45bc8f");
         assert_eq!(short_commit(&"g".repeat(40)), "g".repeat(40));
         assert_eq!(short_commit("x\u{1b}"), "x\\u{1b}");
+    }
+
+    #[test]
+    fn short_commit_caps_a_long_value() {
+        let long = "z".repeat(200);
+        assert_eq!(short_commit(&long), format!("{}…", "z".repeat(64)));
+        assert_eq!(short_commit(&"z".repeat(64)), "z".repeat(64), "no cut");
+        // Counted in characters (never splits one), escaped after the cut.
+        let wide = format!("{}\u{202e}{}", "é".repeat(63), "x".repeat(10));
+        assert_eq!(
+            short_commit(&wide),
+            format!("{}\\u{{202e}}…", "é".repeat(63))
+        );
     }
 
     #[test]

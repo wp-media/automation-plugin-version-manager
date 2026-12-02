@@ -73,8 +73,9 @@ impl<'r> BuildRunner<'r> {
     /// Run every command (setup, build, tool installs) without the
     /// environment variables `names`, which apvm's own environment otherwise
     /// passes on. Used when building code that is not from the project's
-    /// registry repository (a fork PR), so its scripts don't see apvm's
-    /// GitHub tokens. Adds to earlier calls; a name that is not set is
+    /// registry repository (a fork PR), so its scripts don't see the
+    /// credentials those variables hold (tokens, the SSH agent). Adds to
+    /// earlier calls; a name that is not set is
     /// ignored. On Windows names match case-insensitively (as the OS does).
     ///
     /// # Arguments
@@ -775,67 +776,6 @@ mod tests {
         assert!(message.contains("boom"), "{message}");
     }
 
-    /// Set (to `1`) only in the child process that
-    /// `without_env_hides_the_github_tokens_from_commands` re-runs itself in.
-    const TOKEN_CHILD_ENV: &str = "APVM_TEST_RUNNER_TOKEN_CHILD";
-
-    /// Proves `without_env` against tokens apvm really inherits. Setting env
-    /// vars in this (multi-threaded) test process is unsound, so the test
-    /// re-runs itself as a child of the test binary with `GITHUB_TOKEN` and
-    /// `GH_TOKEN` set, and the child does the checks.
-    #[tokio::test]
-    async fn without_env_hides_the_github_tokens_from_commands() {
-        if std::env::var_os(TOKEN_CHILD_ENV).is_some() {
-            check_token_visibility().await;
-            return;
-        }
-        let module = module_path!();
-        let module = module.split_once("::").map_or(module, |(_, rest)| rest);
-        let name = format!("{module}::without_env_hides_the_github_tokens_from_commands");
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", &name, "--nocapture", "--test-threads=1"])
-            .env(TOKEN_CHILD_ENV, "1")
-            .env("GITHUB_TOKEN", "ghp_parent_token")
-            .env("GH_TOKEN", "gho_parent_token")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(output.status.success(), "{stdout}\n{stderr}");
-        // Guards against a filter that matched nothing (0 tests also passes).
-        assert!(stdout.contains("1 passed"), "{stdout}\n{stderr}");
-    }
-
-    /// The child's checks: the tokens reach a plain runner's commands and
-    /// are unset (not just empty) for a runner without them, which still
-    /// passes every other variable on.
-    async fn check_token_visibility() {
-        let (_ws, context) = workspace();
-
-        let plain = BuildRunner::new(context.clone());
-        plain
-            .run(
-                r#"test "$GITHUB_TOKEN" = ghp_parent_token && test "$GH_TOKEN" = gho_parent_token"#,
-            )
-            .await
-            .expect("an unstripped runner passes the tokens on");
-
-        let stripped =
-            BuildRunner::new(context).without_env(crate::commands::trust::TOKEN_ENV_VARS);
-        stripped
-            .run(r#"test -z "$GITHUB_TOKEN" && test -z "$GH_TOKEN""#)
-            .await
-            .expect("a stripped runner hides the tokens");
-        stripped
-            .run(r#"test -z "${GITHUB_TOKEN+set}" && test -z "${GH_TOKEN+set}""#)
-            .await
-            .expect("the tokens are unset, not merely empty");
-        stripped
-            .run(&format!(r#"test "${TOKEN_CHILD_ENV}" = 1"#))
-            .await
-            .expect("other variables still pass");
-    }
-
     #[test]
     fn without_env_accumulates_names() {
         let (_ws, context) = workspace();
@@ -1242,5 +1182,104 @@ mod tests {
             stops_soon(&pid),
             "the step {pid} outlived its dropped build"
         );
+    }
+}
+
+/// `without_env` against variables the process really inherits, on every
+/// platform (the module above is Unix-only).
+#[cfg(test)]
+mod env_tests {
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::commands::trust::CREDENTIAL_ENV_VARS;
+
+    /// Set (to `1`) only in the child process that
+    /// `without_env_hides_credentials_from_commands` re-runs itself in.
+    const CHILD_ENV: &str = "APVM_TEST_RUNNER_ENV_CHILD";
+
+    /// The value the child gets for credential variable `name`.
+    fn fake_value(name: &str) -> String {
+        format!("apvm-test-{name}")
+    }
+
+    /// Setting env vars in this (multi-threaded) test process is unsound,
+    /// so the test re-runs itself as a child of the test binary with every
+    /// [`CREDENTIAL_ENV_VARS`] set, and the child does the checks.
+    #[tokio::test]
+    async fn without_env_hides_credentials_from_commands() {
+        if std::env::var_os(CHILD_ENV).is_some() {
+            check_visibility().await;
+            return;
+        }
+        let module = module_path!();
+        let module = module.split_once("::").map_or(module, |(_, rest)| rest);
+        let name = format!("{module}::without_env_hides_credentials_from_commands");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+            .env(CHILD_ENV, "1");
+        for var in CREDENTIAL_ENV_VARS {
+            child.env(var, fake_value(var));
+        }
+        let output = child.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}\n{stderr}");
+        // Guards against a filter that matched nothing (0 tests also passes).
+        assert!(stdout.contains("1 passed"), "{stdout}\n{stderr}");
+    }
+
+    /// A shell command that succeeds only when `name` is set to `value`.
+    #[cfg(unix)]
+    fn is_set_to(name: &str, value: &str) -> String {
+        format!(r#"test "${name}" = '{value}'"#)
+    }
+
+    /// A shell command that succeeds only when `name` is unset (not just
+    /// empty).
+    #[cfg(unix)]
+    fn is_unset(name: &str) -> String {
+        format!(r#"test -z "${{{name}+set}}""#)
+    }
+
+    /// A shell command that succeeds only when `name` is set to `value`.
+    #[cfg(windows)]
+    fn is_set_to(name: &str, value: &str) -> String {
+        format!(r#"if not "%{name}%"=="{value}" exit 1"#)
+    }
+
+    /// A shell command that succeeds only when `name` is unset (`cmd` has
+    /// no empty variables: setting one to nothing deletes it).
+    #[cfg(windows)]
+    fn is_unset(name: &str) -> String {
+        format!("if defined {name} exit 1")
+    }
+
+    /// The child's checks: each credential reaches a plain runner's
+    /// commands and is unset for a runner without them, which still passes
+    /// every other variable on.
+    async fn check_visibility() {
+        let workspace = TempDir::new().unwrap();
+        let context = BuildContext::new(
+            workspace.path().to_path_buf(),
+            workspace.path().to_path_buf(),
+        );
+        let plain = BuildRunner::new(context.clone());
+        let stripped = BuildRunner::new(context).without_env(CREDENTIAL_ENV_VARS);
+        for var in CREDENTIAL_ENV_VARS {
+            plain
+                .run(&is_set_to(var, &fake_value(var)))
+                .await
+                .unwrap_or_else(|e| panic!("an unstripped runner passes {var} on: {e}"));
+            stripped
+                .run(&is_unset(var))
+                .await
+                .unwrap_or_else(|e| panic!("a stripped runner hides {var}: {e}"));
+        }
+        stripped
+            .run(&is_set_to(CHILD_ENV, "1"))
+            .await
+            .expect("other variables still pass");
     }
 }

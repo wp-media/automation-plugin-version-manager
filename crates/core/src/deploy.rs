@@ -189,6 +189,9 @@ pub fn error_code(error: &Error) -> &'static str {
         | Error::ReleaseNotFound { .. }
         | Error::NoMatchingReleaseAssets { .. }
         | Error::ReleasesNotAvailable { .. } => apvm_sites::Code::InvalidInput.as_str(),
+        // A fork PR: nothing in a build-and-install can approve it (no
+        // approval option yet), so it is a failed build, as documented.
+        Error::ForkNotApproved { .. } | Error::ForkApprovalStale { .. } => BUILD_FAILED,
         _ => BUILD_FAILED,
     }
 }

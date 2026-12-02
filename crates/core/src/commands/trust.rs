@@ -5,8 +5,13 @@
 //! scripts, `bin/build-zip.sh`) on this machine with the user's permissions.
 //! Registry repositories (and their same-repo PRs, branches, tags and
 //! commits) are trusted; a fork PR is not, so it is built only when the
-//! caller approved it ([`ForkApproval`]), and then without apvm's GitHub
-//! tokens in the build commands' environment ([`TOKEN_ENV_VARS`]).
+//! caller approved it ([`ForkApproval`]), and then without the credential
+//! variables in the build commands' environment ([`CREDENTIAL_ENV_VARS`]).
+//!
+//! Approved untrusted builds must never be stored in the artifact cache
+//! (enforced once they can build: plan P1.6): the cache is keyed by
+//! project, commit and version only, so a stored fork build could later be
+//! served as `commit:<sha>` (no fork, no gate) or reused, unapproved.
 //!
 //! Approvals are never stored: each request carries its own.
 
@@ -14,11 +19,27 @@ use crate::error::{Error, Result};
 use crate::git::{ForkInfo, RefSource, ResolvedRef};
 
 /// Environment variables removed from the build commands of untrusted code
-/// (`BuildRunner::without_env`): the GitHub tokens apvm itself reads
-/// (`GITHUB_TOKEN`, `GH_TOKEN`). Not a sandbox: such code still runs as the
-/// user and can read their files (`~/.apvm/config.json`, `gh`'s own login,
-/// SSH keys).
-pub(crate) const TOKEN_ENV_VARS: [&str; 2] = ["GITHUB_TOKEN", "GH_TOKEN"];
+/// (`BuildRunner::without_env`): well-known credentials such scripts could
+/// use or send away. The GitHub tokens apvm itself reads (`GITHUB_TOKEN`,
+/// `GH_TOKEN`) and GitHub Enterprise's (`GH_ENTERPRISE_TOKEN`,
+/// `GITHUB_ENTERPRISE_TOKEN`), Composer's (`COMPOSER_AUTH`) and npm's
+/// registry tokens (`NPM_TOKEN`, `NODE_AUTH_TOKEN`), and the SSH agent
+/// (`SSH_AUTH_SOCK`), which also serves the site-deployment `ssh`
+/// connections.
+///
+/// Not a sandbox: such code still runs as the user. Every other variable
+/// (cloud credentials included) and the user's files stay reachable: SSH
+/// keys, `~/.apvm/config.json`, `~/.apvm/cache`, `gh`'s own login.
+pub(crate) const CREDENTIAL_ENV_VARS: [&str; 8] = [
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+    "COMPOSER_AUTH",
+    "NPM_TOKEN",
+    "NODE_AUTH_TOKEN",
+    "SSH_AUTH_SOCK",
+];
 
 /// Whether, and for which commit, the caller approves building code that
 /// does not come from the project's registry repository (today: a fork PR).
@@ -85,13 +106,13 @@ pub fn ensure_fork_approved(resolved: &ResolvedRef, approval: &ForkApproval) -> 
     }
 }
 
-/// Whether the build of untrusted code must run without apvm's GitHub
-/// tokens ([`TOKEN_ENV_VARS`]): any fork PR, approved or not.
+/// Whether the build must run without the credential variables
+/// ([`CREDENTIAL_ENV_VARS`]): any fork PR, approved or not.
 ///
 /// # Arguments
 ///
 /// * `resolved` - The reference being built
-pub(crate) fn strips_tokens(resolved: &ResolvedRef) -> bool {
+pub(crate) fn strips_credentials(resolved: &ResolvedRef) -> bool {
     resolved.fork.is_some()
 }
 
@@ -336,14 +357,26 @@ mod tests {
     }
 
     #[test]
-    fn only_fork_builds_strip_tokens() {
-        assert!(strips_tokens(&pr(true, Some(SHA))));
-        assert!(strips_tokens(&pr(true, None)));
-        assert!(!strips_tokens(&pr(false, Some(SHA))));
+    fn only_fork_builds_strip_credentials() {
+        assert!(strips_credentials(&pr(true, Some(SHA))));
+        assert!(strips_credentials(&pr(true, None)));
+        assert!(!strips_credentials(&pr(false, Some(SHA))));
     }
 
     #[test]
-    fn token_env_vars_are_the_ones_apvm_reads() {
-        assert_eq!(TOKEN_ENV_VARS, ["GITHUB_TOKEN", "GH_TOKEN"]);
+    fn credential_env_vars_cover_apvm_tokens_registries_and_the_ssh_agent() {
+        for var in [
+            "GITHUB_TOKEN",
+            "GH_TOKEN",
+            "COMPOSER_AUTH",
+            "NPM_TOKEN",
+            "SSH_AUTH_SOCK",
+        ] {
+            assert!(CREDENTIAL_ENV_VARS.contains(&var), "{var}");
+        }
+        let mut unique = CREDENTIAL_ENV_VARS.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), CREDENTIAL_ENV_VARS.len(), "no duplicates");
     }
 }
