@@ -237,6 +237,8 @@ pub(crate) fn pascal_case(snake: &str) -> String {
 ///
 /// - `ProjectNotFound`, `RepositoryNotFound`, `LocalRepo` → `InvalidArg`
 /// - `PrivateRepoNoToken` → `InvalidArg` (with descriptive message)
+/// - `ForkNotApproved`, `ForkApprovalStale` → `InvalidArg` (an unapproved
+///   fork PR; retried with an approval of its current commit)
 /// - `Config` → `InvalidArg`
 /// - `GitHub` → `GenericFailure`
 /// - `Git`, `RefNotFound`, `Build` → `GenericFailure`
@@ -268,6 +270,10 @@ pub fn core_error_status(err: &apvm_core::Error) -> Status {
         // The caller passed an unusable repository path.
         apvm_core::Error::LocalRepo { .. } => Status::InvalidArg,
         apvm_core::Error::PrivateRepoNoToken { .. } => Status::InvalidArg,
+        // Fixed by retrying with an approval for the PR's current commit.
+        apvm_core::Error::ForkNotApproved { .. } | apvm_core::Error::ForkApprovalStale { .. } => {
+            Status::InvalidArg
+        }
         apvm_core::Error::Config(_) => Status::InvalidArg,
         apvm_core::Error::GitHub(_)
         | apvm_core::Error::Git(_)
@@ -418,6 +424,28 @@ mod tests {
             },
             apvm_core::Error::PrivateRepoNoToken {
                 repo: "wp-media/backwpup-pro".to_string(),
+            },
+            apvm_core::Error::ForkNotApproved {
+                pr: 9172,
+                head_repo: Some("someone/wp-rocket".to_string()),
+                head_label: Some("someone:feature".to_string()),
+                commit: Some("c".repeat(40)),
+            },
+            apvm_core::Error::ForkNotApproved {
+                pr: 9172,
+                head_repo: None,
+                head_label: None,
+                commit: None,
+            },
+            apvm_core::Error::ForkApprovalStale {
+                pr: 9172,
+                approved: "a".repeat(40),
+                current: Some("c".repeat(40)),
+            },
+            apvm_core::Error::ForkApprovalStale {
+                pr: 9172,
+                approved: "a".repeat(40),
+                current: None,
             },
             apvm_core::Error::Config("bad".to_string()),
             apvm_core::Error::ReleaseNotFound {

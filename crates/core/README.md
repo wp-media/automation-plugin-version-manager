@@ -190,7 +190,7 @@ Shared state for a build operation, carrying the plugin name, version, variants,
 
 ### `BuildRunner`
 
-Executes shell commands (npm, composer, gulp, etc.) through the [child-process layer](#child-processes), and build hooks, streams stdout/stderr to the progress reporter, and collects results.
+Executes shell commands (npm, composer, gulp, etc.) through the [child-process layer](#child-processes), and build hooks, streams stdout/stderr to the progress reporter, and collects results. Commands inherit apvm's environment except the variables named with `without_env(names)` (the GitHub tokens for code not from the registry repository, see [Trust gate](#trust-gate-forkapproval)).
 
 ### `BuildResult` and `ProducedArtifact`
 
@@ -400,14 +400,26 @@ The shared `get_nth_release(owner, repo, index, stable_only)` method underpins t
 ### `BuildCommand` and `BuildRequest`
 
 The high-level build orchestrator, driven by a `BuildRequest` (project, git
-ref, output directory, optional version/variants, and the per-call cache
-override `no_cache`). It:
+ref, output directory, optional version/variants, the per-call cache
+override `no_cache`, and `fork_approval`). It:
 
 1. Validates the project exists in the registry
 2. Checks if the ref is a release keyword and resolves it via the GitHub API
 3. Checks if the ref is a plain release tag and serves/downloads its assets (cache-aware)
-4. Resolves the ref to a commit **before** cloning and tries the cache fast path. A hit requires the commit **and** version to match; when the version isn't known statically (a source-versioned plugin built without `--ver`), it is detected pre-clone by fetching just the plugin's version file at the commit (no clone), so a repeat build of the same commit still hits the cache
+4. Resolves the ref to a commit **before** cloning, applies the [trust gate](#trust-gate-forkapproval), then tries the cache fast path. A hit requires the commit **and** version to match; when the version isn't known statically (a source-versioned plugin built without `--ver`), it is detected pre-clone by fetching just the plugin's version file at the commit (no clone), so a repeat build of the same commit still hits the cache
 5. Falls through to git-based builds (clone → checkout → build → collect), reusing any cached variants and warming the cache afterwards
+
+### Trust gate (`ForkApproval`)
+
+Building runs the repository's own scripts (npm, composer) as the user. Code from the project's registry repository (branches, tags, commits, same-repo PRs) is trusted; code that is not (today a fork PR, `ResolvedRef::fork`; later `--repo` clones) needs the caller's approval, set with `.fork_approval(..)` on `BuildRequest` and `WarmRequest`:
+
+| `ForkApproval` | Fork PR outcome |
+|---|---|
+| `Deny` (default) | `Error::ForkNotApproved { pr, head_repo, head_label, commit }` |
+| `Commit(sha)` | Builds only if `sha` is the PR's full resolved head SHA (40/64 hex, either case; no prefix); otherwise, or when the head SHA is unknown, `Error::ForkApprovalStale { pr, approved, current }` |
+| `Any` | Builds whatever the commit |
+
+`ensure_fork_approved(&resolved, &approval)` (pure) runs right after `ReferenceResolved` is reported and before the cache, so build and warm share it and a fully cached fork build needs approval too; on refusal nothing is served, cloned or run. Approvals are never stored. An approved fork PR's build commands run without `GITHUB_TOKEN`/`GH_TOKEN` (`BuildRunner::without_env`); this is not a sandbox (the scripts can still read the user's files, `~/.apvm/config.json` and `gh`'s login included). **Interim** (until PRs are checked out from `refs/pull/<N>/head`): an approved fork PR is served only from a full cache hit of its commit; otherwise it fails with `Error::Git` (`… comes from a fork (…); building fork PRs is not supported yet`) before cloning.
 
 ### `BuildOutput`
 
@@ -546,6 +558,8 @@ All errors use the `Error` enum derived with [thiserror](https://docs.rs/thiserr
 | `ProjectNotFound(String)`  | Unknown project name                           |
 | `LocalRepo { path, reason }` | Unusable local repository (missing, not a work tree, bare, non-UTF-8 root) |
 | `PrivateRepoNoToken`       | Private repo without authentication            |
+| `ForkNotApproved { pr, head_repo, head_label, commit }` | Fork PR without approval ([trust gate](#trust-gate-forkapproval)) |
+| `ForkApprovalStale { pr, approved, current }` | Fork PR approved for another (or an unknown) commit |
 | `ReleaseNotFound`          | No release for given tag                       |
 | `ReleasesNotAvailable`     | Plugin doesn't support releases                |
 | `NoMatchingReleaseAssets`  | No variant-matching assets in release          |

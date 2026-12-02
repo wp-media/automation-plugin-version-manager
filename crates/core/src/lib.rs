@@ -80,7 +80,10 @@ pub use build::progress::{
 };
 pub use build::{ArtifactOrigin, ProducedArtifact, VersionOverride};
 pub use cache_status::CacheStatus;
-pub use commands::{BuildOutput, BuildRequest, SAFE_VERSION_CHARS, WarmRequest, is_safe_version};
+pub use commands::{
+    BuildOutput, BuildRequest, ForkApproval, SAFE_VERSION_CHARS, WarmRequest, ensure_fork_approved,
+    is_safe_version,
+};
 // Build → package → install (plan §8.1).
 pub use deploy::{
     BindConfirmation, BuildPackageRequest, BuiltPackages, ConfirmedReasons, DeployError,
