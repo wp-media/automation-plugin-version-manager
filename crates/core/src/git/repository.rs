@@ -107,10 +107,19 @@ impl Repository {
             .map_err(|e| auth.redact_error(e))
     }
 
-    /// Run `git clone --origin origin <url> <path>`, authenticated by `auth`
-    /// when given. The remote is named explicitly: a user's global
-    /// `clone.defaultRemoteName` would otherwise rename it, and every later
-    /// step (fetch, pull, token lookup, `refs/remotes/origin/…`) uses `origin`.
+    /// Run `git clone` of `url` into `path`, authenticated by `auth` when
+    /// given, pinning what a user's global git config would otherwise change:
+    ///
+    /// * `--origin origin`: `clone.defaultRemoteName` would rename the remote,
+    ///   and every later step (fetch, pull, token lookup,
+    ///   `refs/remotes/origin/…`) uses `origin`.
+    /// * `core.autocrlf=false` and `core.eol=lf` (stored in the clone, so
+    ///   later checkouts keep them): `autocrlf=true` (Git for Windows'
+    ///   default) checks every text file out with CRLF, and `eol=crlf` does
+    ///   so for `text=auto` files. CRLF breaks shell build scripts and makes
+    ///   one commit's artifacts differ by machine, poisoning the shared cache.
+    ///   A repository's own `eol` attributes still apply. `core.safecrlf` is
+    ///   left alone: it only checks conversions when files are added.
     ///
     /// # Errors
     ///
@@ -118,10 +127,13 @@ impl Repository {
     /// stderr is included, unredacted).
     async fn run_clone(url: &str, path: &Path, auth: Option<&TokenAuth>) -> Result<Self> {
         let mut cmd = authenticated(super::tokio_command(), auth);
-        let output =
-            crate::process::output(cmd.args(["clone", "--origin", "origin", url]).arg(path))
-                .await
-                .map_err(|e| Error::Git(format!("Failed to execute git: {e}")))?;
+        cmd.args(["clone", "--origin", "origin"])
+            .args(["--config", "core.autocrlf=false", "--config", "core.eol=lf"])
+            .arg(url)
+            .arg(path);
+        let output = crate::process::output(&mut cmd)
+            .await
+            .map_err(|e| Error::Git(format!("Failed to execute git: {e}")))?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -909,31 +921,30 @@ mod tests {
         assert_eq!(repo.current_branch().await.unwrap(), "HEAD", "detached");
     }
 
-    /// Set in the child run of
-    /// [`clone_names_its_remote_origin_whatever_the_global_default`].
-    const REMOTE_NAME_CHILD_ENV: &str = "APVM_TEST_CLONE_REMOTE_NAME_CHILD";
+    /// Set in a child run of [`rerun_with_global_git_config`].
+    const GLOBAL_GIT_CONFIG_CHILD_ENV: &str = "APVM_TEST_GLOBAL_GIT_CONFIG_CHILD";
 
-    /// A global `clone.defaultRemoteName` must not rename the clone's remote:
-    /// fetch, pull and origin-branch checkout all rely on `origin`. Setting
-    /// `GIT_CONFIG_GLOBAL` in this multi-threaded test process would leak into
-    /// other tests (and is `unsafe`), so the test re-runs itself as a child of
-    /// the test binary with it set, and the child does the checks.
-    #[tokio::test]
-    async fn clone_names_its_remote_origin_whatever_the_global_default() {
-        if std::env::var_os(REMOTE_NAME_CHILD_ENV).is_some() {
-            check_clone_remote_is_origin().await;
-            return;
-        }
+    /// Whether this process is a child run of [`rerun_with_global_git_config`].
+    fn in_global_git_config_child() -> bool {
+        std::env::var_os(GLOBAL_GIT_CONFIG_CHILD_ENV).is_some()
+    }
+
+    /// Re-run test `test` (its name within this module) as a child of the
+    /// test binary whose global git config is exactly `config`, and assert
+    /// it passed. Setting `GIT_CONFIG_GLOBAL` in this multi-threaded test
+    /// process would leak into other tests (and is `unsafe`), so the child,
+    /// seeing [`in_global_git_config_child`], does the checks.
+    fn rerun_with_global_git_config(test: &str, config: &str) {
         let config_dir = TempDir::new().unwrap();
-        let config = config_dir.path().join("gitconfig");
-        std::fs::write(&config, "[clone]\n\tdefaultRemoteName = upstream\n").unwrap();
+        let config_path = config_dir.path().join("gitconfig");
+        std::fs::write(&config_path, config).unwrap();
         let module = module_path!();
         let module = module.split_once("::").map_or(module, |(_, rest)| rest);
-        let name = format!("{module}::clone_names_its_remote_origin_whatever_the_global_default");
+        let name = format!("{module}::{test}");
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &name, "--nocapture", "--test-threads=1"])
-            .env(REMOTE_NAME_CHILD_ENV, "1")
-            .env("GIT_CONFIG_GLOBAL", &config)
+            .env(GLOBAL_GIT_CONFIG_CHILD_ENV, "1")
+            .env("GIT_CONFIG_GLOBAL", &config_path)
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -941,6 +952,83 @@ mod tests {
         assert!(output.status.success(), "{stdout}\n{stderr}");
         // Guards against a filter that matched nothing (0 tests also passes).
         assert!(stdout.contains("1 passed"), "{stdout}\n{stderr}");
+    }
+
+    /// A global `clone.defaultRemoteName` must not rename the clone's remote:
+    /// fetch, pull and origin-branch checkout all rely on `origin`.
+    #[tokio::test]
+    async fn clone_names_its_remote_origin_whatever_the_global_default() {
+        if in_global_git_config_child() {
+            check_clone_remote_is_origin().await;
+            return;
+        }
+        rerun_with_global_git_config(
+            "clone_names_its_remote_origin_whatever_the_global_default",
+            "[clone]\n\tdefaultRemoteName = upstream\n",
+        );
+    }
+
+    /// A global `core.autocrlf=true` or `core.eol=crlf` must not check text
+    /// files out with CRLF, at clone or at a later checkout. The config sets
+    /// both: `autocrlf=true` converts every text file, and once the clone
+    /// pins `autocrlf=false`, `eol=crlf` would still convert `text=auto` ones.
+    #[tokio::test]
+    async fn clone_checks_out_lf_whatever_the_global_line_ending_config() {
+        if in_global_git_config_child() {
+            check_clone_keeps_lf().await;
+            return;
+        }
+        rerun_with_global_git_config(
+            "clone_checks_out_lf_whatever_the_global_line_ending_config",
+            "[core]\n\tautocrlf = true\n\teol = crlf\n",
+        );
+    }
+
+    /// The child side of
+    /// [`clone_checks_out_lf_whatever_the_global_line_ending_config`]: the
+    /// LF files `plain` (no attributes) and `auto` (`text=auto`) on `main`
+    /// and on branch `eol` stay LF in apvm's clone and after checking out
+    /// `eol`, while a plain clone gets CRLF.
+    async fn check_clone_keeps_lf() {
+        const DATE: &str = "2025-03-01T10:00:00";
+        let origin = make_remote_repo();
+        let dir = origin.path();
+        // The fixture is committed exactly as written (LF).
+        let commit_files = |message: &str| {
+            std::fs::write(dir.join("plain"), format!("{message}\nplain\n")).unwrap();
+            std::fs::write(dir.join("auto"), format!("{message}\nauto\n")).unwrap();
+            git(dir, &["-c", "core.autocrlf=false", "add", "-A"], DATE);
+            git(dir, &["commit", "-qm", message], DATE);
+        };
+        std::fs::write(dir.join(".gitattributes"), "auto text=auto\n").unwrap();
+        commit_files("main");
+        git(dir, &["checkout", "-q", "-b", "eol"], DATE);
+        commit_files("eol");
+        git(dir, &["checkout", "-q", "main"], DATE);
+        let has_crlf = |path: &std::path::Path, file: &str| {
+            std::fs::read(path.join(file)).unwrap().contains(&b'\r')
+        };
+
+        let probe = TempDir::new().unwrap();
+        git(
+            probe.path(),
+            &["clone", "--quiet", &file_url(&origin), "."],
+            DATE,
+        );
+        assert!(
+            has_crlf(probe.path(), "plain") && has_crlf(probe.path(), "auto"),
+            "fixture: the global config must give a plain clone CRLF"
+        );
+
+        let (_holder, repo) = clone_of(&origin).await;
+        for file in ["plain", "auto"] {
+            assert!(!has_crlf(repo.path(), file), "{file} on main has CRLF");
+        }
+        repo.checkout_origin_branch("eol").await.unwrap();
+        for file in ["plain", "auto"] {
+            let contents = std::fs::read_to_string(repo.path().join(file)).unwrap();
+            assert_eq!(contents, format!("eol\n{file}\n"), "{file} on eol");
+        }
     }
 
     /// The child side of
