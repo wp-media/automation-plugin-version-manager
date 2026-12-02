@@ -36,6 +36,29 @@ The build checks out exactly the kind of ref that was resolved, so
 `branch:v1.0.0` builds the branch even when a tag `v1.0.0` also exists, and
 `tag:v1.0.0` builds the tag.
 
+## Local repository refs (`--repo`)
+
+With `--repo <DIR>`, `<GIT_REF>` is resolved in that local clone (read-only,
+no GitHub call):
+
+| Input | Resolved as |
+|---|---|
+| `branch:X` | local branch `refs/heads/X` |
+| `tag:X` | tag `refs/tags/X` |
+| `commit:X` | commit (7–64 hex, object only) |
+| bare `X` | tag `X`, else branch `X`, else any commit expression: `HEAD`, `HEAD~2`, `origin/x`, a SHA (a full SHA is always the commit) |
+| `pr:`, `release:`, tag/release keywords, empty, leading `-` | refused: "`--repo` builds a local ref; for a PR use `pr:N` without `--repo` (forks work), or `gh pr checkout N` then `--repo`" |
+
+`--uncommitted` (requires `--repo`) adds staged, unstaged and untracked (not
+ignored) changes on top of `HEAD`, so the ref must resolve to `HEAD`'s commit.
+Untracked symlinks are skipped; symlinks resolving outside the repository
+refuse the build, committed ones included; assume-unchanged/skip-worktree
+files are built as committed (warning); only committed `.gitattributes` rules
+apply to line endings. Local builds are never cached. A clone whose `origin`
+is missing or not the plugin's repository, or whose built commit is a branch
+tip tracking a PR ref or a non-registry remote, asks first (`--trust-fork`
+skips it); see [SKILL.md](../SKILL.md) for the trust rule and its gaps.
+
 ## Special keyword refs — tags
 
 Tags are sorted by **creation date** (`git tag --sort=-creatordate`).
@@ -154,6 +177,13 @@ resolved; building its current head <sha>`); a fork PR fails instead (`PR #N:
 the fetched refs/pull/N/head doesn't contain resolved commit <sha> (the PR was
 pushed to, or GitHub hasn't updated the ref yet); …`): only the resolved commit
 is ever built.
+
+A `--repo` build appends the clone's root (`<DIR>` may be a subdirectory):
+
+```
+  Reference: branch 'feature-x' @ abc1234 (local: /src/wp-rocket)
+  Reference: commit a1b2c3d (local: /src/wp-rocket, + uncommitted changes)
+```
 
 For releases (no commit yet):
 
