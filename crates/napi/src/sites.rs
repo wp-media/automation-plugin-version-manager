@@ -87,8 +87,8 @@ use napi_derive::napi;
 
 use crate::cache_input::type_name;
 use crate::error::{
-    OrInvalidArg, core_error_to_napi, invalid_arg, js_error, js_error_with, sites_error_code,
-    take_pending_exception,
+    ErrorProp, ErrorProps, OrInvalidArg, core_error_code, core_error_props, core_error_to_napi,
+    invalid_arg, js_error_with, sites_error_code, take_pending_exception,
 };
 use crate::sites_input::{
     Fields, check_function, js_number, present, string_argument, whole_number,
@@ -649,10 +649,7 @@ impl SiteManager {
                 let run = request(&args, &options).map_err(sites)?;
                 check_targets(&context.manager, &targets)?;
                 if let Some(message) = unconfirmed(&run, options.allow_writes) {
-                    return Err(Rejection::Coded {
-                        code: CONFIRMATION_REQUIRED.to_string(),
-                        message,
-                    });
+                    return Err(Rejection::coded(CONFIRMATION_REQUIRED, message));
                 }
                 let manager = context.manager_for(options.lock_wait);
                 let log = Run::start(context.log_dir.as_deref(), "run", on_event);
@@ -1027,6 +1024,9 @@ pub(crate) enum Rejection {
         code: String,
         /// The message.
         message: String,
+        /// Its other properties (a core error's details:
+        /// [`core_error_props`]).
+        props: ErrorProps,
     },
     /// A [`Self::Coded`] rejection of a call that failed after its run log
     /// started: the log's path is `err.log` too ([`Self::with_log`]).
@@ -1037,6 +1037,8 @@ pub(crate) enum Rejection {
         message: String,
         /// The `err.log`: the run log's path.
         log: String,
+        /// Its other properties, as [`Self::Coded`]'s.
+        props: ErrorProps,
     },
     /// The env was torn down (no JavaScript sees it).
     Cancelled,
@@ -1050,15 +1052,40 @@ impl From<Cancelled> for Rejection {
 }
 
 impl Rejection {
+    /// A [`Self::Coded`] rejection with no other properties.
+    ///
+    /// # Arguments
+    ///
+    /// * `code` - The `err.code`
+    /// * `message` - The message
+    pub(crate) fn coded(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::Coded {
+            code: code.into(),
+            message: message.into(),
+            props: Vec::new(),
+        }
+    }
+
     /// A refused argument (`InvalidArg`).
     ///
     /// # Arguments
     ///
     /// * `message` - Why
     fn invalid(message: String) -> Self {
+        Self::coded(Status::InvalidArg.as_ref(), message)
+    }
+
+    /// A core error, with its JS code ([`core_error_code`]), message and
+    /// details ([`core_error_props`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `error` - The core error
+    pub(crate) fn core(error: &apvm_core::Error) -> Self {
         Self::Coded {
-            code: Status::InvalidArg.as_ref().to_string(),
-            message,
+            code: core_error_code(error),
+            message: error.to_string(),
+            props: core_error_props(error),
         }
     }
 
@@ -1073,15 +1100,29 @@ impl Rejection {
     ///
     /// * `log` - The run log's outcome
     pub(crate) fn with_log(self, log: LogOutcome) -> Self {
-        let Self::Coded { code, mut message } = self else {
+        let Self::Coded {
+            code,
+            mut message,
+            props,
+        } = self
+        else {
             return self;
         };
         if !log.notes.is_empty() {
             message = format!("{message} (run log: {})", log.notes.join("; "));
         }
         match log.path {
-            Some(log) => Self::Logged { code, message, log },
-            None => Self::Coded { code, message },
+            Some(log) => Self::Logged {
+                code,
+                message,
+                log,
+                props,
+            },
+            None => Self::Coded {
+                code,
+                message,
+                props,
+            },
         }
     }
 
@@ -1092,9 +1133,19 @@ impl Rejection {
     /// * `env` - The env the promise settles in
     fn into_napi(self, env: &Env) -> napi::Error {
         match self {
-            Self::Coded { code, message } => js_error(env, &code, &message),
-            Self::Logged { code, message, log } => {
-                js_error_with(env, &code, &message, &[("log", log.as_str())])
+            Self::Coded {
+                code,
+                message,
+                props,
+            } => js_error_with(env, &code, &message, &props),
+            Self::Logged {
+                code,
+                message,
+                log,
+                mut props,
+            } => {
+                props.push(("log", ErrorProp::Text(log)));
+                js_error_with(env, &code, &message, &props)
             }
             Self::Cancelled => Cancelled.into(),
         }
@@ -1107,10 +1158,7 @@ impl Rejection {
 ///
 /// * `error` - The library's error
 pub(crate) fn sites(error: apvm_sites::Error) -> Rejection {
-    Rejection::Coded {
-        code: sites_error_code(error.code()),
-        message: error.to_string(),
-    }
+    Rejection::coded(sites_error_code(error.code()), error.to_string())
 }
 
 /// Run `work` (or reject with its refusal) under the env's call guard,
@@ -1497,10 +1545,7 @@ fn answer(report: &StatusReport, log: Option<&str>) -> Result<bool, Rejection> {
     match report.verdict() {
         Verdict::Met => Ok(true),
         Verdict::NotMet => Ok(false),
-        Verdict::Undetermined => Err(Rejection::Coded {
-            code: UNDETERMINED.to_string(),
-            message: undetermined(report, log),
-        }),
+        Verdict::Undetermined => Err(Rejection::coded(UNDETERMINED, undetermined(report, log))),
     }
 }
 
@@ -1582,7 +1627,7 @@ mod tests {
         let unknown = Check::Undetermined(Unknown::Variant {
             label: "pro-?".into(),
         });
-        let Err(Rejection::Coded { code, message }) =
+        let Err(Rejection::Coded { code, message, .. }) =
             answer(&report(Ok(vec![row(unknown)])), Some("/l/x.log"))
         else {
             panic!("undetermined rejects");
@@ -1600,7 +1645,7 @@ mod tests {
             after: Duration::from_secs(10),
             started: false,
         };
-        let Err(Rejection::Coded { code, message }) = answer(&report(Err(unreachable)), None)
+        let Err(Rejection::Coded { code, message, .. }) = answer(&report(Err(unreachable)), None)
         else {
             panic!("a failed site rejects");
         };
@@ -1676,10 +1721,16 @@ mod tests {
             panic!("coded");
         };
         assert_eq!(code, "InvalidArg");
-        let Rejection::Coded { code, message } = Rejection::invalid("nope".into()) else {
+        let Rejection::Coded {
+            code,
+            message,
+            props,
+        } = Rejection::invalid("nope".into())
+        else {
             panic!("coded");
         };
         assert_eq!((code.as_str(), message.as_str()), ("InvalidArg", "nope"));
+        assert!(props.is_empty());
         assert_eq!(Rejection::from(Cancelled), Rejection::Cancelled);
     }
 
@@ -1697,6 +1748,7 @@ mod tests {
                 code: "InvalidArg".into(),
                 message: "nope".into(),
                 log: "/logs/a-install.log".into(),
+                props: Vec::new(),
             }
         );
         // No log asked for: unchanged.
@@ -1708,6 +1760,7 @@ mod tests {
             Rejection::Coded {
                 code: "InvalidArg".into(),
                 message: format!("nope (run log: {incomplete})"),
+                props: Vec::new(),
             }
         );
         assert_eq!(
@@ -1716,12 +1769,44 @@ mod tests {
                 code: "InvalidArg".into(),
                 message: "nope (run log: a; b)".into(),
                 log: "/logs/b.log".into(),
+                props: Vec::new(),
             }
         );
         // A cancelled call has no error to carry it.
         assert_eq!(
             Rejection::Cancelled.with_log(log(Some("/logs/a.log"), &["x"])),
             Rejection::Cancelled
+        );
+    }
+
+    #[test]
+    fn a_core_rejection_keeps_its_details_with_its_run_log() {
+        let error = apvm_core::Error::ForkApprovalStale {
+            pr: 3,
+            approved: "a".repeat(40),
+            current: None,
+        };
+        let props = core_error_props(&error);
+        assert_eq!(
+            Rejection::core(&error),
+            Rejection::Coded {
+                code: "ForkApprovalStale".into(),
+                message: error.to_string(),
+                props: props.clone(),
+            }
+        );
+        let logged = Rejection::core(&error).with_log(LogOutcome {
+            path: Some("/logs/a.log".into()),
+            notes: Vec::new(),
+        });
+        assert_eq!(
+            logged,
+            Rejection::Logged {
+                code: "ForkApprovalStale".into(),
+                message: error.to_string(),
+                log: "/logs/a.log".into(),
+                props,
+            }
         );
     }
 
