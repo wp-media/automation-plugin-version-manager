@@ -135,7 +135,7 @@ describe('fork approval options', () => {
     expect(events).toStrictEqual([]);
   });
 
-  it('either approval alone, or trustFork: false with a commit, is accepted', async () => {
+  it('either approval alone, trustFork: false with a commit, or null options are accepted', async () => {
     // The call reaches the core: its own fail-fast error, not the options'.
     const apvm = await Apvm.create({});
     for (const approval of [
@@ -143,6 +143,10 @@ describe('fork approval options', () => {
       { trustFork: true },
       { approvedForkCommit: sha, trustFork: false },
       { approvedForkCommit: 'not a sha' },
+      // null is absent (`err.commit` is null for an unknown commit).
+      { approvedForkCommit: null, trustFork: true },
+      { approvedForkCommit: sha, trustFork: null },
+      { approvedForkCommit: null, trustFork: null },
     ]) {
       const label = JSON.stringify(approval);
       const built = await rejection(apvm.build({ project: 'nope', gitRef: 'pr:1', outputDir: OUT, ...approval }));

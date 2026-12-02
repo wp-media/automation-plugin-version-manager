@@ -128,7 +128,7 @@ Returns registered project names (e.g., `["backwpup", "wp-rocket"]`).
 
 The primary build method. Accepts a flexible `gitRef` string.
 
-**Fork PRs need approval.** Building one runs that fork's npm/composer scripts on this machine with your permissions, so `build()` and `warmCache()` reject it (before the cache, before anything is cloned or run, even when cached) unless the options approve it: `approvedForkCommit: '<full sha>'` (that commit only: a later push rejects with `ForkApprovalStale`) or `trustFork: true` (any commit). Both together reject with `InvalidArg`. `approvedForkCommit` is passed through as given: only the full 40/64-hex head SHA (any case) matches. It is ignored for code from the project's repository. Approved fork builds run without the credential variables (GitHub, npm and Composer tokens, `SSH_AUTH_SOCK`). Nothing is remembered: every call approves again. `buildFromPr()` and `installBuild()` take no approval (a fork PR rejects with `ForkNotApproved`). Interim, until fork checkouts are implemented: an approved fork PR builds only from a full cache hit, else rejects with `GenericFailure` (`… building fork PRs is not supported yet`).
+**Fork PRs need approval.** Building one runs that fork's npm/composer scripts on this machine with your permissions, so `build()` and `warmCache()` reject it (before the cache, before anything is cloned or run, even when cached) unless the options approve it: `approvedForkCommit: '<full sha>'` (that commit only: a later push rejects with `ForkApprovalStale`) or `trustFork: true` (any commit). Both together reject with `InvalidArg`; `null` counts as absent for either. `approvedForkCommit` is passed through as given: only the full 40/64-hex head SHA (any case) matches. It is ignored for code from the project's repository. Approved fork builds run without the credential variables (GitHub, npm and Composer tokens, `SSH_AUTH_SOCK`). Nothing is remembered: every call approves again. `buildFromPr()` and `installBuild()` take no approval (a fork PR rejects with `ForkNotApproved`). Interim, until fork checkouts are implemented: an approved fork PR builds only from a full cache hit, else rejects with `GenericFailure` (`… building fork PRs is not supported yet`).
 
 | `err.code` | Properties (raw; `null` when unknown) |
 |---|---|
@@ -526,8 +526,8 @@ interface BuildOptions {
   variants?: string[];    // e.g., ["free", "pro-en"]. No-Op for WP Rocket / Imagify (No variants)
   outputDir: string;      // Absolute path for artifacts to be stored after build
   noCache?: boolean;      // Bypass the artifact cache for this build (default false)
-  approvedForkCommit?: string; // Approve this full commit SHA of a fork PR (see Build Methods)
-  trustFork?: boolean;    // Approve a fork PR whatever its commit (default false); not with approvedForkCommit
+  approvedForkCommit?: string | null; // Approve this full commit SHA of a fork PR (see Build Methods); null = absent
+  trustFork?: boolean | null;    // Approve a fork PR whatever its commit (default false); not with approvedForkCommit; null = absent
 }
 ```
 
@@ -541,8 +541,8 @@ interface WarmOptions {
   gitRef: string;         // Any git ref (see above)
   version?: string;       // BackWPup: defaults to 9.99.99 when omitted (ignored for release: refs); WP Rocket / Imagify: auto-detected from source, rewritten into it when given
   variants?: string[];    // e.g., ["free", "pro-en"]. No-Op for WP Rocket / Imagify (No variants)
-  approvedForkCommit?: string; // As BuildOptions
-  trustFork?: boolean;    // As BuildOptions
+  approvedForkCommit?: string | null; // As BuildOptions
+  trustFork?: boolean | null;    // As BuildOptions
 }
 ```
 

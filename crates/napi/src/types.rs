@@ -17,6 +17,7 @@
 //! | `ResolvedRef`      | Plain object            | Simple data transfer               |
 //! | `BuildEvent`       | Tagged union (object)   | Discriminated union pattern in TS  |
 
+use napi::bindgen_prelude::{Either, Null};
 use napi_derive::napi;
 
 // =============================================================================
@@ -805,15 +806,16 @@ pub struct BuildOptions {
     /// `err.commit`. Passed through unchecked: anything else (a prefix, an
     /// older push) never matches, so a fork PR then rejects with
     /// `ForkApprovalStale`. Ignored for code from the project's own
-    /// repository. Not with `trustFork: true` (`InvalidArg`).
-    pub approved_fork_commit: Option<String>,
+    /// repository. Not with `trustFork: true` (`InvalidArg`). `null` is
+    /// absent (as `err.commit` of an unknown commit).
+    pub approved_fork_commit: Option<Either<String, Null>>,
 
     /// Approve building a fork PR whatever its commit (scripts and CI that
     /// opted in; defaults to `false`). Its build scripts run on this
     /// machine with the user's permissions, without the credential
     /// variables (GitHub, npm and Composer tokens, the SSH agent). Not with
-    /// `approvedForkCommit` (`InvalidArg`).
-    pub trust_fork: Option<bool>,
+    /// `approvedForkCommit` (`InvalidArg`). `null` is absent.
+    pub trust_fork: Option<Either<bool, Null>>,
 }
 
 // =============================================================================
@@ -898,15 +900,29 @@ pub struct WarmOptions {
     /// `err.commit`. Passed through unchecked: anything else (a prefix, an
     /// older push) never matches, so a fork PR then rejects with
     /// `ForkApprovalStale`. Ignored for code from the project's own
-    /// repository. Not with `trustFork: true` (`InvalidArg`).
-    pub approved_fork_commit: Option<String>,
+    /// repository. Not with `trustFork: true` (`InvalidArg`). `null` is
+    /// absent (as `err.commit` of an unknown commit).
+    pub approved_fork_commit: Option<Either<String, Null>>,
 
     /// Approve building a fork PR whatever its commit (scripts and CI that
     /// opted in; defaults to `false`). Its build scripts run on this
     /// machine with the user's permissions, without the credential
     /// variables (GitHub, npm and Composer tokens, the SSH agent). Not with
-    /// `approvedForkCommit` (`InvalidArg`).
-    pub trust_fork: Option<bool>,
+    /// `approvedForkCommit` (`InvalidArg`). `null` is absent.
+    pub trust_fork: Option<Either<bool, Null>>,
+}
+
+/// The value of an option that may be `null`: `null` and absent are both
+/// `None` (a plain `Option` field throws on `null`).
+///
+/// # Arguments
+///
+/// * `value` - The option as napi read it
+pub(crate) fn given<T>(value: Option<Either<T, Null>>) -> Option<T> {
+    match value {
+        Some(Either::A(value)) => Some(value),
+        Some(Either::B(Null)) | None => None,
+    }
 }
 
 /// The core approval a call's `approvedForkCommit` and `trustFork` ask for
@@ -990,6 +1006,17 @@ mod tests {
                 Ok(apvm_core::ForkApproval::Commit(commit.to_string()))
             );
         }
+    }
+
+    #[test]
+    fn null_options_are_absent() {
+        assert_eq!(given::<bool>(None), None);
+        assert_eq!(given::<bool>(Some(Either::B(Null))), None);
+        assert_eq!(given(Some(Either::A(true))), Some(true));
+        assert_eq!(
+            given(Some(Either::A("c".to_string()))),
+            Some("c".to_string())
+        );
     }
 
     #[test]

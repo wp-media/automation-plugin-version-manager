@@ -34,7 +34,7 @@ use crate::sites::{Rejection, SiteManager, spawn};
 use crate::sites_install_build::{InstallBuild, install_build};
 use crate::teardown;
 use crate::types::{
-    BuildOptions, JsBuildEvent, JsBuildOutput, JsReleaseSelector, WarmOptions, fork_approval,
+    BuildOptions, JsBuildEvent, JsBuildOutput, JsReleaseSelector, WarmOptions, fork_approval, given,
 };
 
 /// Main APVM instance for building WordPress plugins.
@@ -924,7 +924,10 @@ impl Apvm {
 ///
 /// The message of an `InvalidArg` rejection: both fork approvals.
 fn build_request(options: BuildOptions) -> Result<apvm_core::BuildRequest, String> {
-    let approval = fork_approval(options.approved_fork_commit, options.trust_fork)?;
+    let approval = fork_approval(
+        given(options.approved_fork_commit),
+        given(options.trust_fork),
+    )?;
     Ok(
         apvm_core::BuildRequest::new(options.project, options.git_ref, options.output_dir)
             .version(options.version)
@@ -946,7 +949,10 @@ fn build_request(options: BuildOptions) -> Result<apvm_core::BuildRequest, Strin
 ///
 /// The message of an `InvalidArg` rejection: both fork approvals.
 fn warm_request(options: WarmOptions) -> Result<apvm_core::WarmRequest, String> {
-    let approval = fork_approval(options.approved_fork_commit, options.trust_fork)?;
+    let approval = fork_approval(
+        given(options.approved_fork_commit),
+        given(options.trust_fork),
+    )?;
     Ok(
         apvm_core::WarmRequest::new(options.project, options.git_ref)
             .version(options.version)
@@ -1020,8 +1026,8 @@ async fn run_warm(
 }
 
 /// A failed build or warm as its rejection ([`Rejection::core`]: the JS
-/// code and details), a `ForkNotApproved` message ending with how to
-/// approve it ([`retry_hint`]).
+/// code and details), a fork PR's message ending with how to approve it
+/// ([`retry_hint`]).
 ///
 /// # Arguments
 ///
@@ -1035,7 +1041,8 @@ fn rejection(err: &apvm_core::Error) -> Rejection {
 }
 
 /// How to approve the fork PR of a `ForkNotApproved` error (pure, so it is
-/// unit-tested): by its commit when known, else only `trustFork` can.
+/// unit-tested): by its commit when known, else only `trustFork` can; for
+/// a `ForkApprovalStale` one with a known head, where that commit is.
 ///
 /// # Arguments
 ///
@@ -1049,11 +1056,15 @@ fn retry_hint(err: &apvm_core::Error) -> Option<&'static str> {
         apvm_core::Error::ForkNotApproved {
             commit: Some(_), ..
         } => Some(
-            ". To build it, retry with `approvedForkCommit` set to `err.commit` (this commit \
-             only) or `trustFork: true` (any commit)",
+            ". To build it, retry `build()`/`warmCache()` with `approvedForkCommit` set to \
+             `err.commit` (this commit only) or `trustFork: true` (any commit)",
         ),
+        // The core's message ends "approve its current commit to build it".
+        apvm_core::Error::ForkApprovalStale {
+            current: Some(_), ..
+        } => Some(" (`err.current`)"),
         apvm_core::Error::ForkNotApproved { commit: None, .. } => {
-            Some(". Its commit is unknown: only `trustFork: true` approves it")
+            Some(". Only `trustFork: true` approves it (in `build()`/`warmCache()`)")
         }
         _ => None,
     }
@@ -1072,6 +1083,8 @@ fn release_keyword(selector: &JsReleaseSelector) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use napi::bindgen_prelude::{Either, Null};
+
     use super::*;
 
     /// Build options for `pr:7` with these fork approvals.
@@ -1083,8 +1096,8 @@ mod tests {
             variants: Some(vec!["x".to_string()]),
             output_dir: "/out".to_string(),
             no_cache: Some(true),
-            approved_fork_commit: commit.map(str::to_string),
-            trust_fork: trust,
+            approved_fork_commit: commit.map(|commit| Either::A(commit.to_string())),
+            trust_fork: trust.map(Either::A),
         }
     }
 
@@ -1095,8 +1108,8 @@ mod tests {
             git_ref: "pr:7".to_string(),
             version: None,
             variants: None,
-            approved_fork_commit: commit.map(str::to_string),
-            trust_fork: trust,
+            approved_fork_commit: commit.map(|commit| Either::A(commit.to_string())),
+            trust_fork: trust.map(Either::A),
         }
     }
 
@@ -1136,6 +1149,28 @@ mod tests {
         assert!(both.unwrap_err().contains("cannot be combined"));
     }
 
+    #[test]
+    fn null_fork_options_are_absent() {
+        // `err.commit` is `null` for an unknown commit: passing it on with
+        // `trustFork: true` must not count as both approvals.
+        let mut options = build_options(None, Some(true));
+        options.approved_fork_commit = Some(Either::B(Null));
+        let request = build_request(options).unwrap();
+        assert_eq!(request.fork_approval, apvm_core::ForkApproval::Any);
+        let mut options = warm_options(Some("c"), None);
+        options.trust_fork = Some(Either::B(Null));
+        let request = warm_request(options).unwrap();
+        assert_eq!(
+            request.fork_approval,
+            apvm_core::ForkApproval::Commit("c".into())
+        );
+        let mut options = build_options(None, None);
+        options.approved_fork_commit = Some(Either::B(Null));
+        options.trust_fork = Some(Either::B(Null));
+        let request = build_request(options).unwrap();
+        assert_eq!(request.fork_approval, apvm_core::ForkApproval::Deny);
+    }
+
     /// A fork PR without approval, its commit known or not.
     fn fork_pr(commit: Option<String>) -> apvm_core::Error {
         apvm_core::Error::ForkNotApproved {
@@ -1163,16 +1198,31 @@ mod tests {
             message.ends_with("or `trustFork: true` (any commit)"),
             "{message}"
         );
-        assert!(message.contains("`approvedForkCommit` set to `err.commit`"));
+        assert!(message.contains("retry `build()`/`warmCache()` with `approvedForkCommit` set to"));
         assert_eq!(props, crate::error::core_error_props(&known));
         let unknown = fork_pr(None);
         let Rejection::Coded { message, .. } = rejection(&unknown) else {
             panic!("a coded rejection");
         };
         assert!(
-            message.ends_with("only `trustFork: true` approves it"),
+            message.ends_with(". Only `trustFork: true` approves it (in `build()`/`warmCache()`)"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn a_stale_approval_names_where_the_current_commit_is() {
+        let stale = |current: Option<String>| apvm_core::Error::ForkApprovalStale {
+            pr: 7,
+            approved: "a".repeat(40),
+            current,
+        };
+        let known = stale(Some("c".repeat(40)));
+        let Rejection::Coded { message, .. } = rejection(&known) else {
+            panic!("a coded rejection");
+        };
+        assert_eq!(message, format!("{known} (`err.current`)"));
+        assert_eq!(retry_hint(&stale(None)), None);
     }
 
     #[test]
@@ -1180,7 +1230,7 @@ mod tests {
         let stale = apvm_core::Error::ForkApprovalStale {
             pr: 7,
             approved: "a".repeat(40),
-            current: Some("c".repeat(40)),
+            current: None,
         };
         let missing = apvm_core::Error::ProjectNotFound("nope".to_string());
         for err in [stale, missing] {
