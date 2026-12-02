@@ -26,16 +26,17 @@ pub use token::{
 };
 pub use workspace::BuildWorkspace;
 
-/// The most characters of a typed git reference that messages show: far
-/// above real branch and tag names, so a valid reference shows whole while
-/// a flood is cut.
+/// The most characters of a typed git reference that messages show. git
+/// allows longer names, but real branch and tag names are far shorter, so
+/// they show whole while a flood is cut.
 pub const MAX_SHOWN_REF_CHARS: usize = 256;
 
 /// A typed git reference for messages: cut to [`MAX_SHOWN_REF_CHARS`]
 /// characters (`…` marks a cut), then escaped
 /// ([`apvm_sites::printable_clipped_to`]), so it cannot drive the terminal
-/// or flood a line. Unchanged for every valid reference of that length:
-/// git refuses control characters in reference names.
+/// or flood a line. git refuses ASCII control characters in reference
+/// names; other control and invisible characters (C1 such as U+0085,
+/// U+200E, U+202E) are valid there and escaped here on purpose.
 ///
 /// # Arguments
 ///
