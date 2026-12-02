@@ -18,9 +18,12 @@
 //!   repositories, special files and paths with a `.git` component; each
 //!   skip is an [`OverlayWarning`]. Hard links are copied as regular files
 //!   (the same content `git add` would commit).
-//! - in the clone, after applying ([`clone_links`]): every symlink other
-//!   than an unchanged committed one must resolve safely, whatever the
-//!   patch contained. Links that only point at each other in a loop
+//! - tracked files marked assume-unchanged or skip-worktree: git reports no
+//!   changes to them, so they are built as committed and listed in one
+//!   [`OverlayWarning::HiddenFromGit`].
+//! - in the clone, after applying ([`clone_links`]): unless every symlink
+//!   is committed and unchanged, every symlink must resolve safely,
+//!   whatever the patch contained. Links that only point at each other in a loop
 //!   (`a/l -> ../b`, `b/m -> ../a`) stay inside the tree: at worst they
 //!   bloat the zip, like committed ones would; they never leak files.
 //!
@@ -98,6 +101,11 @@ pub enum OverlayWarning {
     /// A path that is not valid UTF-8 where the platform requires it
     /// (shown lossily).
     InvalidPath(String),
+    /// Tracked files marked assume-unchanged or skip-worktree in the
+    /// source's index: git reports no changes to them, so the build uses
+    /// their committed content (a sparse checkout lists its excluded files
+    /// here too).
+    HiddenFromGit(Vec<PathBuf>),
 }
 
 /// What [`Overlay::apply`] did to the clone.
@@ -138,6 +146,10 @@ impl LocalRepo {
         let (untracked, untracked_warnings) = untracked_files(&self.root).await?;
         let mut warnings = tracked.warnings;
         warnings.extend(untracked_warnings);
+        let hidden = hidden_paths(&self.root).await?;
+        if !hidden.is_empty() {
+            warnings.push(OverlayWarning::HiddenFromGit(hidden));
+        }
         Ok(Overlay {
             root: self.root.clone(),
             patch: tracked.patch,
@@ -146,6 +158,42 @@ impl LocalRepo {
             warnings,
         })
     }
+}
+
+/// `git ls-files` arguments tagging each tracked path (`-v`: lowercase for
+/// assume-unchanged, `S` for skip-worktree), NUL-terminated.
+const LS_TAGGED_ARGS: &[&str] = &["ls-files", "-v", "-z"];
+
+/// The tracked paths of the work tree at `root` that git hides changes of
+/// (assume-unchanged or skip-worktree), sorted.
+///
+/// # Errors
+/// [`Error::Git`] when `git ls-files` fails or prints what isn't expected.
+async fn hidden_paths(root: &Path) -> Result<Vec<PathBuf>> {
+    let listing = git_stdout(root, LS_TAGGED_ARGS).await?;
+    let mut hidden = parse_hidden(&listing)
+        .ok_or_else(|| Error::Git("unexpected git ls-files -v output".into()))?;
+    hidden.sort();
+    Ok(hidden)
+}
+
+/// The hidden paths of `git ls-files -v -z` output (`<tag> <path>`
+/// records): tag `S` (skip-worktree) or a lowercase letter
+/// (assume-unchanged).
+///
+/// # Returns
+/// The paths, or `None` for a record of another shape.
+fn parse_hidden(output: &[u8]) -> Option<Vec<PathBuf>> {
+    let mut hidden = Vec::new();
+    for record in nul_separated(output) {
+        let [tag, b' ', path @ ..] = record else {
+            return None;
+        };
+        if *tag == b'S' || tag.is_ascii_lowercase() {
+            hidden.push(entry_path(path)?);
+        }
+    }
+    Some(hidden)
 }
 
 /// The untracked, non-ignored regular files of the work tree at `root`, and
@@ -182,10 +230,10 @@ impl Overlay {
     /// Replays the overlay on `clone_root`, a clean clone checked out at the
     /// source's `HEAD`: applies the patch with `git apply`, copies the
     /// untracked files (with their permissions), creating directories as
-    /// needed, then checks every symlink in the clone other than an
-    /// unchanged committed one (walking the clone, so whatever the patch
-    /// contained, and after the copies, so a link may point at an
-    /// untracked file). Stops at
+    /// needed, then checks the clone's symlinks: unless all are committed
+    /// and unchanged, every one must resolve safely (walking the clone, so
+    /// whatever the patch contained, and after the copies, so a link may
+    /// point at an untracked file). Stops at
     /// the first failure, leaving the clone partly changed:
     /// callers discard it.
     ///
@@ -198,8 +246,8 @@ impl Overlay {
     /// # Errors
     /// * [`Error::Git`] - the patch does not apply (the clone is not at the
     ///   source's `HEAD`).
-    /// * [`Error::LocalRepo`] - a symlink in the clone (other than an
-    ///   unchanged committed one) doesn't resolve safely (see
+    /// * [`Error::LocalRepo`] - a symlink in the clone doesn't resolve
+    ///   safely while some link is new or changed (see
     ///   [`LocalRepo::snapshot`]), or an untracked file is no longer a
     ///   regular file.
     /// * [`Error::Build`] - an untracked file's destination is not inside
@@ -289,8 +337,31 @@ impl fmt::Display for OverlayWarning {
                 "Skipped untracked path '{}' (not valid UTF-8)",
                 apvm_sites::printable(path)
             ),
+            Self::HiddenFromGit(paths) => write_hidden(f, paths),
         }
     }
+}
+
+/// How many [`OverlayWarning::HiddenFromGit`] paths are named.
+const HIDDEN_SHOWN: usize = 5;
+
+/// Writes the [`OverlayWarning::HiddenFromGit`] message: the count and the
+/// first [`HIDDEN_SHOWN`] paths.
+fn write_hidden(f: &mut fmt::Formatter<'_>, paths: &[PathBuf]) -> fmt::Result {
+    let names: Vec<String> = paths.iter().take(HIDDEN_SHOWN).map(|p| shown(p)).collect();
+    let more = paths.len().saturating_sub(HIDDEN_SHOWN);
+    let more = if more > 0 {
+        format!(" and {more} more")
+    } else {
+        String::new()
+    };
+    write!(
+        f,
+        "{} tracked file(s) are marked assume-unchanged or skip-worktree, so any \
+         changes to them are not included: {}{more}",
+        paths.len(),
+        names.join(", ")
+    )
 }
 
 /// `path` in single quotes with control characters escaped, for messages.
@@ -543,6 +614,32 @@ fn open_no_follow(root: &Path, relative: &Path) -> std::io::Result<std::fs::File
     std::fs::File::open(root.join(relative))
 }
 
+/// `path` canonicalized as far as it exists: its nearest existing ancestor
+/// canonicalized, with the missing components appended.
+///
+/// # Errors
+/// [`Error::Io`] when an ancestor cannot be read or canonicalized.
+async fn would_be_canonical(path: &Path) -> Result<PathBuf> {
+    let mut missing = Vec::new();
+    let mut existing = path;
+    loop {
+        match tokio::fs::symlink_metadata(existing).await {
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else {
+                    return Err(e.into());
+                };
+                missing.push(name);
+                existing = parent;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let mut resolved = tokio::fs::canonicalize(existing).await?;
+    resolved.extend(missing.into_iter().rev());
+    Ok(resolved)
+}
+
 /// Creates `dest`'s parent directories and checks that they resolve inside
 /// `clone_root` and outside its `.git` (no symlinked directory leads out)
 /// and that `dest` is
@@ -552,14 +649,21 @@ fn open_no_follow(root: &Path, relative: &Path) -> std::io::Result<std::fs::File
 /// [`Error::Build`] when either check fails; [`Error::Io`] on I/O failure.
 async fn prepare_destination(clone_root: &Path, dest: &Path) -> Result<()> {
     let parent = dest.parent().unwrap_or(clone_root);
-    tokio::fs::create_dir_all(parent).await?;
     let root = tokio::fs::canonicalize(clone_root).await?;
-    if !tracked::inside_root(&root, &tokio::fs::canonicalize(parent).await?) {
-        return Err(Error::Build(format!(
+    let outside = || {
+        Error::Build(format!(
             "cannot copy an untracked file into the build clone: {} leads outside it or \
              into .git",
             shown(parent)
-        )));
+        ))
+    };
+    // Checked before creating anything, then again once it exists.
+    if !tracked::inside_root(&root, &would_be_canonical(parent).await?) {
+        return Err(outside());
+    }
+    tokio::fs::create_dir_all(parent).await?;
+    if !tracked::inside_root(&root, &tokio::fs::canonicalize(parent).await?) {
+        return Err(outside());
     }
     match tokio::fs::symlink_metadata(dest).await {
         Ok(meta) if !meta.file_type().is_file() => Err(Error::Build(format!(
