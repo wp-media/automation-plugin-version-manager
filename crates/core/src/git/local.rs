@@ -48,9 +48,11 @@ impl LocalRepo {
     /// The repository, rooted at its absolute work-tree root.
     ///
     /// # Errors
-    /// * [`Error::LocalRepo`] - `path` is empty, missing, not a directory,
-    ///   not in a git repository, in a bare repository, outside the work
-    ///   tree (e.g. inside `.git`), or its root is not valid UTF-8.
+    /// * [`Error::LocalRepo`] - `path` is empty, missing, unreadable, not a
+    ///   directory, not in a git repository, owned by another user (git's
+    ///   `safe.directory`), otherwise refused by git, in a bare repository,
+    ///   outside the work tree (e.g. inside `.git`), or its root is not
+    ///   valid UTF-8 or not absolute.
     /// * [`Error::Git`] - `git` could not be run or failed unexpectedly.
     pub async fn open(path: &Path) -> Result<Self> {
         let abs = std::path::absolute(path)
@@ -145,19 +147,39 @@ async fn location(dir: &Path) -> Result<Location> {
     })
 }
 
-/// The reason for a failed `rev-parse`, from git's (C-locale) stderr:
-/// "not in a git repository" only when git says so; for a repository owned
-/// by another user, git's `safe.directory` command; otherwise git's first
-/// line. git's text has control characters escaped.
+/// git's message for a directory outside any repository.
+const NOT_A_REPOSITORY: &str = "not a git repository";
+
+/// git's message for a repository owned by another user.
+const DUBIOUS_OWNERSHIP: &str = "detected dubious ownership";
+
+/// The command git prints to trust a repository owned by another user.
+const SAFE_DIRECTORY_FIX: &str = "git config --global --add safe.directory";
+
+/// The reason for a failed `rev-parse`, from git's (C-locale) stderr, whose
+/// first line is matched by prefix after `fatal: `:
+/// - `not a git repository` → "is not in a git repository", keeping git's
+///   detail for `not a git repository: <gitdir>` (a broken `.git` file);
+/// - `detected dubious ownership` → git's `safe.directory` command;
+/// - anything else → "could not be opened by git (<first line>)".
+///
+/// git's text has control characters escaped.
 fn failure_reason(stderr: &str) -> String {
     let mut lines = stderr.lines().map(str::trim).filter(|l| !l.is_empty());
     let first = lines.next().unwrap_or("");
-    if first.contains("not a git repository") {
+    let message = first.strip_prefix("fatal: ").unwrap_or(first);
+    if let Some(rest) = message.strip_prefix(NOT_A_REPOSITORY) {
+        if rest.starts_with(':') {
+            return format!(
+                "is not in a git repository (git: {})",
+                apvm_sites::printable(message)
+            );
+        }
         return "is not in a git repository".into();
     }
-    if first.contains("detected dubious ownership") {
+    if message.starts_with(DUBIOUS_OWNERSHIP) {
         let reason = "is owned by another user, so git refuses it";
-        return match lines.find(|l| l.contains("safe.directory")) {
+        return match lines.find(|l| l.starts_with(SAFE_DIRECTORY_FIX)) {
             Some(fix) => format!(
                 "{reason}; if you trust it, run: {}",
                 apvm_sites::printable(fix)
@@ -482,6 +504,34 @@ mod tests {
     }
 
     #[test]
+    fn failure_reason_keeps_the_detail_of_a_broken_git_file() {
+        assert_eq!(
+            failure_reason("fatal: not a git repository: /gone\u{1b}/.git/worktrees/x\n"),
+            "is not in a git repository (git: not a git repository: /gone\\u{1b}/.git/worktrees/x)"
+        );
+    }
+
+    #[test]
+    fn failure_reason_matches_prefixes_not_phrases_in_paths() {
+        assert_eq!(
+            failure_reason("fatal: cannot change to '/not a git repository': Permission denied\n"),
+            "could not be opened by git (fatal: cannot change to '/not a git repository': Permission denied)"
+        );
+        assert_eq!(
+            failure_reason("fatal: cannot change to '/detected dubious ownership': No such file\n"),
+            "could not be opened by git (fatal: cannot change to '/detected dubious ownership': No such file)"
+        );
+        // Only git's own command line is offered as the fix.
+        assert_eq!(
+            failure_reason(
+                "fatal: detected dubious ownership in repository at '/safe.directory'\n\
+                 To add an exception for this directory, call:\n"
+            ),
+            "is owned by another user, so git refuses it (see git's safe.directory)"
+        );
+    }
+
+    #[test]
     fn failure_reason_keeps_the_safe_directory_command() {
         let stderr = "fatal: detected dubious ownership in repository at '/r'\n\
                       To add an exception for this directory, call:\n\
@@ -511,13 +561,21 @@ mod tests {
         assert_eq!(failure_reason(""), "could not be opened by git");
     }
 
-    /// git's real dubious-ownership message (forced by its test switch, run
-    /// as [`git_in`] runs git) yields the `safe.directory` command.
+    /// git's real dubious-ownership message (forced by its test switch, with
+    /// [`git_in`]'s environment) yields the `safe.directory` command. The
+    /// global config is an empty file and the system one is skipped, so a
+    /// developer's `safe.directory = *` cannot hide the refusal.
     #[test]
     fn failure_reason_reads_real_dubious_ownership_output() {
         let dir = repo();
+        let config = TempDir::new().expect("temp dir");
+        let empty_config = config.path().join("gitconfig");
+        std::fs::write(&empty_config, "").expect("write config");
         let out = crate::git::command()
+            .env(NO_OPTIONAL_LOCKS.0, NO_OPTIONAL_LOCKS.1)
             .env(C_LOCALE.0, C_LOCALE.1)
+            .env("GIT_CONFIG_GLOBAL", &empty_config)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
             .arg("-C")
             .arg(dir.path())
