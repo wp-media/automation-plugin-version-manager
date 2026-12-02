@@ -21,9 +21,10 @@
 //! - tracked files marked assume-unchanged or skip-worktree: git reports no
 //!   changes to them, so they are built as committed and listed in one
 //!   [`OverlayWarning::HiddenFromGit`].
-//! - in the clone, after applying ([`clone_links`]): unless every symlink
-//!   is committed and unchanged, every symlink must resolve safely,
-//!   whatever the patch contained. Links that only point at each other in a loop
+//! - in the clone, after applying ([`clone_links`]): every symlink,
+//!   committed ones included, must resolve safely, whatever the patch
+//!   contained, so a repository with a committed link resolving outside it
+//!   can't be built with `--uncommitted`. Links that only point at each other in a loop
 //!   (`a/l -> ../b`, `b/m -> ../a`) stay inside the tree: at worst they
 //!   bloat the zip, like committed ones would; they never leak files.
 //!
@@ -230,8 +231,8 @@ impl Overlay {
     /// Replays the overlay on `clone_root`, a clean clone checked out at the
     /// source's `HEAD`: applies the patch with `git apply`, copies the
     /// untracked files (with their permissions), creating directories as
-    /// needed, then checks the clone's symlinks: unless all are committed
-    /// and unchanged, every one must resolve safely (walking the clone, so
+    /// needed, then checks that every symlink in the clone, committed ones
+    /// included, resolves safely (walking the clone, so
     /// whatever the patch contained, and after the copies, so a link may
     /// point at an untracked file). Stops at
     /// the first failure, leaving the clone partly changed:
@@ -246,8 +247,8 @@ impl Overlay {
     /// # Errors
     /// * [`Error::Git`] - the patch does not apply (the clone is not at the
     ///   source's `HEAD`).
-    /// * [`Error::LocalRepo`] - a symlink in the clone doesn't resolve
-    ///   safely while some link is new or changed (see
+    /// * [`Error::LocalRepo`] - a symlink in the clone, committed or not,
+    ///   doesn't resolve safely (see
     ///   [`LocalRepo::snapshot`]), or an untracked file is no longer a
     ///   regular file.
     /// * [`Error::Build`] - an untracked file's destination is not inside

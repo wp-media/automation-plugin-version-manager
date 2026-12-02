@@ -603,8 +603,9 @@ async fn a_link_retargeted_after_its_check_is_refused_after_applying() {
     match overlay.apply(&clone).await {
         Err(Error::LocalRepo { reason, .. }) => assert_eq!(
             reason,
-            "changed during the build: symlinks 'x' now point outside it, into .git, at \
-             their own directory or nowhere; run the build again"
+            "has symlinks that resolve outside it, into .git, at their own directory or \
+             nowhere: 'x'; --uncommitted builds refuse such links, committed ones included: \
+             remove or replace them"
         ),
         other => panic!("expected Error::LocalRepo, got {other:?}"),
     }
@@ -670,7 +671,7 @@ async fn a_committed_link_retargeted_after_the_snapshot_is_refused_after_applyin
     let (_holder, clone) = clone_of(src.path());
     match overlay.apply(&clone).await {
         Err(Error::LocalRepo { reason, .. }) => assert!(
-            reason.starts_with("changed during the build: symlinks 'l' now point outside"),
+            reason.starts_with("has symlinks that resolve outside it, into .git, at their own directory or nowhere: 'l';"),
             "{reason}"
         ),
         other => panic!("expected Error::LocalRepo, got {other:?}"),
@@ -745,7 +746,7 @@ async fn a_plain_hunk_retargeting_a_committed_link_is_refused_after_applying() {
     let (_holder, clone) = clone_of(src.path());
     match overlay.apply(&clone).await {
         Err(Error::LocalRepo { reason, .. }) => assert!(
-            reason.starts_with("changed during the build: symlinks 'l' now point outside"),
+            reason.starts_with("has symlinks that resolve outside it, into .git, at their own directory or nowhere: 'l';"),
             "{reason}"
         ),
         other => panic!("expected Error::LocalRepo, got {other:?}"),
@@ -753,25 +754,110 @@ async fn a_plain_hunk_retargeting_a_committed_link_is_refused_after_applying() {
     assert_eq!(std::fs::read_link(clone.join("l")).expect("link"), target);
 }
 
-/// Committed links left unchanged are not checked, as in any build.
+/// Committed links are checked too: one resolving outside refuses an
+/// `--uncommitted` build, even unchanged.
 #[cfg(unix)]
 #[tokio::test]
-async fn unchanged_committed_links_are_left_as_committed() {
+async fn an_unchanged_committed_escaping_link_is_refused() {
     let src = source();
     std::os::unix::fs::symlink("/etc/hostname", src.path().join("abs")).expect("symlink");
     git(src.path(), &["add", "abs"], DATE);
     git(src.path(), &["commit", "-qm", "abs link"], DATE);
     write(src.path(), "m", b"edited\n");
+    let reason = apply_refusal(src.path()).await;
+    assert_eq!(
+        reason,
+        "has symlinks that resolve outside it, into .git, at their own directory or nowhere: 'abs'; --uncommitted builds refuse such links, committed ones included: \
+         remove or replace them"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unchanged_committed_link_inside_the_tree_is_applied() {
+    let src = source_with_committed_link();
+    write(src.path(), "m", b"edited\n");
     let r = replay(src.path()).await;
     assert_eq!(
-        std::fs::read_link(r.clone.join("abs")).expect("link"),
-        Path::new("/etc/hostname")
+        std::fs::read_link(r.clone.join("l")).expect("link"),
+        Path::new("m")
     );
+    assert_eq!(read(&r.clone, "l"), b"edited\n");
+}
+
+/// Snapshots `source`, applies it to a fresh clone, and returns the
+/// [`Error::LocalRepo`] reason of the apply.
+#[cfg(unix)]
+async fn apply_refusal(source: &Path) -> String {
+    let overlay = LocalRepo::open(source)
+        .await
+        .expect("open")
+        .snapshot()
+        .await
+        .expect("snapshot");
+    let (_holder, clone) = clone_of(source);
+    match overlay.apply(&clone).await {
+        Err(Error::LocalRepo { reason, .. }) => reason,
+        other => panic!("expected Error::LocalRepo, got {other:?}"),
+    }
+}
+
+/// A committed dangling link that an untracked directory makes resolve
+/// outside the tree.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_committed_dangling_link_completed_by_an_untracked_dir_is_refused() {
+    let src = source();
+    let ups = "../".repeat(30);
+    std::os::unix::fs::symlink(format!("ud/../{ups}etc/hostname"), src.path().join("l"))
+        .expect("symlink");
+    git(src.path(), &["add", "l"], DATE);
+    git(src.path(), &["commit", "-qm", "dangling"], DATE);
+    write(src.path(), "ud/keep", b"k");
+    let reason = apply_refusal(src.path()).await;
+    assert!(reason.starts_with("has symlinks that resolve outside it, into .git, at their own directory or nowhere: 'l';"), "{reason}");
+}
+
+/// A committed file turned into a directory completes a committed link's
+/// path out of the tree.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_committed_file_turned_into_a_directory_is_refused() {
+    let src = source();
+    let ups = "../".repeat(30);
+    write(src.path(), "f", b"file");
+    std::os::unix::fs::symlink(format!("f/../{ups}etc/hostname"), src.path().join("l"))
+        .expect("symlink");
+    git(src.path(), &["add", "f", "l"], DATE);
+    git(src.path(), &["commit", "-qm", "file and link"], DATE);
+    git(src.path(), &["rm", "-q", "f"], DATE);
+    write(src.path(), "f/inner", b"now a dir");
+    git(src.path(), &["add", "f/inner"], DATE);
+    let reason = apply_refusal(src.path()).await;
+    assert!(reason.starts_with("has symlinks that resolve outside it, into .git, at their own directory or nowhere: 'l';"), "{reason}");
+}
+
+/// A committed link replaced by a real directory changes how another
+/// committed link resolves.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_committed_link_replaced_by_a_directory_is_refused() {
+    let src = source();
+    write(src.path(), "x/y", b"y");
+    std::os::unix::fs::symlink("x/y", src.path().join("b")).expect("symlink");
+    std::os::unix::fs::symlink("b/../../SECRET", src.path().join("l")).expect("symlink");
+    git(src.path(), &["add", "x", "b", "l"], DATE);
+    git(src.path(), &["commit", "-qm", "links"], DATE);
+    git(src.path(), &["rm", "-q", "b"], DATE);
+    write(src.path(), "b/inner", b"dir");
+    git(src.path(), &["add", "b/inner"], DATE);
+    let reason = apply_refusal(src.path()).await;
+    assert!(reason.starts_with("has symlinks that resolve outside it, into .git, at their own directory or nowhere: 'l';"), "{reason}");
 }
 
 /// Assume-unchanged bits in the clone's index (what a global
 /// `core.ignoreStat=true` sets at checkout) don't hide a retargeted
-/// committed link: "unchanged" compares the link with its blob.
+/// committed link: the clone check uses no index data.
 #[cfg(unix)]
 #[tokio::test]
 async fn assume_unchanged_bits_in_the_clone_do_not_hide_a_retargeted_link() {
@@ -800,7 +886,7 @@ async fn assume_unchanged_bits_in_the_clone_do_not_hide_a_retargeted_link() {
     );
     match overlay.apply(&clone).await {
         Err(Error::LocalRepo { reason, .. }) => assert!(
-            reason.starts_with("changed during the build: symlinks 'l' now point outside"),
+            reason.starts_with("has symlinks that resolve outside it, into .git, at their own directory or nowhere: 'l';"),
             "{reason}"
         ),
         other => panic!("expected Error::LocalRepo, got {other:?}"),
@@ -808,8 +894,7 @@ async fn assume_unchanged_bits_in_the_clone_do_not_hide_a_retargeted_link() {
 }
 
 /// A staged directory-to-link replacement can send an unchanged committed
-/// link out of the tree, so once any link is new or changed, all are
-/// checked.
+/// link out of the tree (every link is checked).
 #[cfg(unix)]
 #[tokio::test]
 async fn a_new_link_redirecting_a_committed_one_out_of_the_tree_is_refused() {
@@ -831,7 +916,7 @@ async fn a_new_link_redirecting_a_committed_one_out_of_the_tree_is_refused() {
     let (_holder, clone) = clone_of(src.path());
     match overlay.apply(&clone).await {
         Err(Error::LocalRepo { reason, .. }) => assert!(
-            reason.starts_with("changed during the build: symlinks 'sub/l' now point outside"),
+            reason.starts_with("has symlinks that resolve outside it, into .git, at their own directory or nowhere: 'sub/l';"),
             "{reason}"
         ),
         other => panic!("expected Error::LocalRepo, got {other:?}"),
@@ -1248,6 +1333,11 @@ fn warnings_name_the_path_with_control_characters_escaped() {
         OverlayWarning::HiddenFromGit(many).to_string(),
         "7 tracked file(s) are marked assume-unchanged or skip-worktree, so any changes \
          to them are not included: 'f1', 'f2', 'f3', 'f4', 'f5' and 2 more"
+    );
+    assert_eq!(
+        OverlayWarning::HiddenFromGit(vec![PathBuf::from("a\u{1b}b")]).to_string(),
+        "1 tracked file(s) are marked assume-unchanged or skip-worktree, so any changes \
+         to them are not included: 'a\\u{1b}b'"
     );
     assert_eq!(
         OverlayWarning::HiddenFromGit(vec![PathBuf::from("m")]).to_string(),
