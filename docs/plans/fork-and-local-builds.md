@@ -216,7 +216,8 @@ Effort: XS < 1 h · S ≈ half day · M ≈ 1 day · L ≈ 2–3 days. Every pha
 
 ### Track B — local repository builds
 
-#### P2.1 — `LocalRepo::open` · S · easy · Depends: — · Parallel: P1.x, P2.2, P2.3
+#### P2.1 — `LocalRepo::open` · S · easy · Depends: — · Parallel: P1.x, P2.2, P2.3 · ✅
+- **Result:** `git/local.rs` (`LocalRepo::open`, async, on `git/command.rs`), `Error::LocalRepo` (reason worded after the path: `Local repository '<path>' is a bare repository …`; non-repo dirs use it too, not `RepositoryNotFound`), napi `InvalidArg`.
 - **Goal:** new `crates/core/src/git/local.rs`: `LocalRepo { root: PathBuf }`, `open(path) -> Result<Self>`.
 - **How:** `std::path::absolute` (not `canonicalize`: avoids Windows `\\?\` paths that git mishandles) → must be a directory → `git -C <abs> rev-parse --is-bare-repository --is-inside-work-tree` (non-zero exit → not a repo; `true …` → bare; `… false` → e.g. inside `.git`) → `git -C <abs> rev-parse --show-toplevel` → `root`; all with env `GIT_OPTIONAL_LOCKS=0`; root must be valid UTF-8 (it becomes the clone "URL"; error otherwise).
 - **Tests:** dir OK; subdir → root; linked worktree → worktree root; file path, missing path, non-repo dir, bare repo → `Error::LocalRepo` with the right reason.
