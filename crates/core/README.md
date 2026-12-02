@@ -66,6 +66,7 @@ apvm-core/src/
 ├── git/            Git operations
 │   ├── command.rs      `git` isolated from the caller's repository (location variables such as GIT_DIR removed)
 │   ├── local.rs        LocalRepo: a developer's clone, opened read-only for local builds
+│   ├── local/resolve.rs  LocalRepo::resolve (local ref → LocalRef)
 │   ├── remote.rs       Remote queries without a clone (pre-clone ref resolution)
 │   ├── repository.rs   Low-level git commands
 │   ├── resolver.rs     RefResolver (ref → ResolvedRef), tag keywords, is_prerelease_tag
@@ -332,6 +333,8 @@ Operations: clone, fetch, checkout, get commit SHA, list tags, list branches.
 ### `LocalRepo`
 
 A developer's local clone, for local builds. `LocalRepo::open(path)` makes `path` absolute (`std::path::absolute`, no Windows `\\?\` prefix), requires a directory inside a git work tree (not bare, not inside `.git`) and returns its root (`rev-parse --show-toplevel`; a subdirectory or linked worktree resolves to its work-tree root), which must be absolute and valid UTF-8. Never writes to the repository: read-only plumbing with `GIT_OPTIONAL_LOCKS=0` (and `LC_ALL=C`, so git's messages can be matched: a `safe.directory` refusal keeps git's fix command). Errors: `Error::LocalRepo { path, reason }`.
+
+`LocalRepo::resolve(git_ref)` → `LocalRef { source, sha }` (full commit SHA; `source` is `RefSource::Branch`/`Tag`/`Commit`, never a PR or release). `branch:X` → `refs/heads/X`; `tag:X` → `refs/tags/X` (peeled); `commit:X` (7–64 hex) → that commit (a ref spelled like it is refused); bare `X` → tag, else branch, else any revision git resolves to a commit (`HEAD`, `HEAD~2`, `origin/x`, a short SHA), so a name that is both a tag and a branch is the tag. Each lookup is `rev-parse --verify --quiet --end-of-options <rev>^{commit}`. Refused before git, as `Error::Git` with a hint to build PRs without the local repo: `pr:`, `release:`, `tag:` keywords, unknown prefixes, empty input, a leading `-`, control characters, invalid branch/tag names. A missing ref is `Error::RefNotFound`, naming the repository.
 
 ### `RefResolver`
 

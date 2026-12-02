@@ -224,7 +224,8 @@ Effort: XS < 1 h · S ≈ half day · M ≈ 1 day · L ≈ 2–3 days. Every pha
 - **Also:** add `Error::LocalRepo` here, plus its `Status::InvalidArg` arm in `crates/napi/src/error.rs` `core_error_status` and a test there (the match is exhaustive: without it the workspace doesn't compile).
 - **Done:** module compiled, `pub use` from `git/mod.rs`.
 
-#### P2.2 — `LocalRepo::resolve` · S · easy · Depends: P2.1 (same file; can be developed in parallel against a stub) · Parallel: P2.3
+#### P2.2 — `LocalRepo::resolve` · S · easy · Depends: P2.1 (same file; can be developed in parallel against a stub) · Parallel: P2.3 · ✅
+- **Result:** `git/local/resolve.rs`: `LocalRepo::resolve` → `LocalRef` (pure `classify_local_input` + `lookup` via `rev-parse --verify --quiet --end-of-options`); refused input → `Error::Git` with the hint, missing ref → `Error::RefNotFound` naming the repo; `commit:` is 7–64 hex and refuses a ref spelled like a SHA.
 - **Goal:** the table in §4 → `LocalRef { source: RefSource, sha: String }`.
 - **How:** reuse the prefix parsing ideas from `RefResolver` but not its code paths (they hit GitHub). Keep a pure `classify_local_input(input) -> Result<LocalInput>` (prefix/keyword/validation, unit-testable without git) + an async `lookup(LocalInput)`.
 - **Tests:** each table row; ambiguous name that is both tag and branch → `Tag` (documented); `HEAD` on detached HEAD; `origin/x`; short SHA expands; unknown ref → error naming the repo; `pr:1`, `release:x`, `tag:latest-stable`, `-x`, `""` → errors with the hint.
