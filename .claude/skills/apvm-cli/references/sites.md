@@ -1330,7 +1330,8 @@ PLUGINS group): the zips', then the build's.
   `variant_conflict` (one slug); a variant the plugin lacks, or variants
   for a plugin without them, is `invalid_input`, as is a `--ver` the
   build would refuse (`--ver '<v>' must use letters, digits, '.', '_',
-  '+' or '-' (max 64 characters)`). These are checked before
+  '+' or '-' (max 64 characters)`; `<v>` escaped, cut to 64 characters
+  plus `…`). These are checked before
   any site is reached (exit 1), from apvm's registry alone (no config,
   token, cache or `gh`), as is a `--zip` whose slug the build installs
   too (`variant_conflict`, naming the zip and the build); a `<PLUGIN>`

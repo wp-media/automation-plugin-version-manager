@@ -199,6 +199,17 @@ fn a_version_the_build_would_refuse_is_invalid_input_before_any_site() {
         .expect_err("refused")
         .to_string();
     assert!(!text.contains('\n') && !text.contains('\u{1b}'), "{text:?}");
+    // A huge value is echoed cut to the first characters, `…` marking the cut.
+    let huge = "9".repeat(100_000);
+    let text = declared(&apvm, &with_version(&huge))
+        .expect_err("refused")
+        .to_string();
+    let shown = format!(
+        "--ver '{}…' must use ",
+        "9".repeat(apvm_core::MAX_ECHOED_CHARS)
+    );
+    assert!(text.starts_with(&shown), "{text}");
+    assert!(text.len() < 300, "{text}");
     // What the build accepts passes.
     for good in ["5.1.0", "v5.1.0-beta.1+build_2"] {
         assert!(declared(&apvm, &with_version(good)).is_ok(), "{good}");
