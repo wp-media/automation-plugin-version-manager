@@ -703,6 +703,72 @@ async fn an_untracked_file_under_a_parent_swapped_for_a_link_is_refused() {
     assert!(!clone.join("dir/u").exists());
 }
 
+/// The final check runs after the untracked copies, so a staged link may
+/// point at an untracked file or directory.
+#[cfg(unix)]
+#[tokio::test]
+async fn staged_links_to_untracked_targets_are_replayed() {
+    let src = source();
+    write(src.path(), "target.txt", b"t");
+    write(src.path(), "ud/f", b"f");
+    std::os::unix::fs::symlink("target.txt", src.path().join("link")).expect("symlink");
+    std::os::unix::fs::symlink("ud/", src.path().join("dl")).expect("symlink");
+    git(src.path(), &["add", "link", "dl"], DATE);
+    let r = replay(src.path()).await;
+    assert_eq!(read(&r.clone, "link"), b"t");
+    assert_eq!(read(&r.clone, "dl/f"), b"f");
+}
+
+/// A tampered patch with a plain text hunk (no `index`/mode line)
+/// retargeting a committed link is caught in the clone, whatever the
+/// patch looks like.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_plain_hunk_retargeting_a_committed_link_is_refused_after_applying() {
+    let src = source_with_committed_link();
+    write(src.path(), "m", b"edited\n");
+    let overlay = LocalRepo::open(src.path())
+        .await
+        .expect("open")
+        .snapshot()
+        .await
+        .expect("snapshot");
+    let outside = TempDir::new().expect("temp dir");
+    write(outside.path(), "secret", b"key");
+    let target = outside.path().join("secret");
+    let patch = format!(
+        "diff --git a/l b/l\n--- a/l\n+++ b/l\n@@ -1 +1 @@\n-m\n\\ No newline at end of file\n\
+         +{}\n\\ No newline at end of file\n",
+        target.display()
+    );
+    std::fs::write(&overlay.patch.path, patch).expect("rewrite patch");
+    let (_holder, clone) = clone_of(src.path());
+    match overlay.apply(&clone).await {
+        Err(Error::LocalRepo { reason, .. }) => assert!(
+            reason.starts_with("changed during the build: symlinks 'l' now point outside"),
+            "{reason}"
+        ),
+        other => panic!("expected Error::LocalRepo, got {other:?}"),
+    }
+    assert_eq!(std::fs::read_link(clone.join("l")).expect("link"), target);
+}
+
+/// Committed links left unchanged are not checked, as in any build.
+#[cfg(unix)]
+#[tokio::test]
+async fn unchanged_committed_links_are_left_as_committed() {
+    let src = source();
+    std::os::unix::fs::symlink("/etc/hostname", src.path().join("abs")).expect("symlink");
+    git(src.path(), &["add", "abs"], DATE);
+    git(src.path(), &["commit", "-qm", "abs link"], DATE);
+    write(src.path(), "m", b"edited\n");
+    let r = replay(src.path()).await;
+    assert_eq!(
+        std::fs::read_link(r.clone.join("abs")).expect("link"),
+        Path::new("/etc/hostname")
+    );
+}
+
 /// An untracked file swapped for a symlink (or a FIFO) after the snapshot
 /// is refused, never followed (or blocked on).
 #[cfg(unix)]
@@ -916,6 +982,19 @@ async fn destination_through_a_symlinked_directory_is_refused() {
         .expect_err("leads outside");
     assert!(
         matches!(&err, Error::Build(msg) if msg.contains("leads outside")),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn destination_inside_the_clone_git_directory_is_refused() {
+    let clone = TempDir::new().expect("temp dir");
+    std::fs::create_dir_all(clone.path().join(".git/hooks")).expect("mkdir");
+    let err = prepare_destination(clone.path(), &clone.path().join(".git/hooks/pre-commit"))
+        .await
+        .expect_err("inside .git");
+    assert!(
+        matches!(&err, Error::Build(msg) if msg.contains("leads outside it or into .git")),
         "{err:?}"
     );
 }

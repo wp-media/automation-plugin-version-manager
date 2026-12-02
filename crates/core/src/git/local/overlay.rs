@@ -16,7 +16,13 @@
 //!   Symlinks are skipped (zipping packages a link's target content, e.g. a
 //!   `auth.json` link to `~/.composer/auth.json`), and so are nested git
 //!   repositories, special files and paths with a `.git` component; each
-//!   skip is an [`OverlayWarning`].
+//!   skip is an [`OverlayWarning`]. Hard links are copied as regular files
+//!   (the same content `git add` would commit).
+//! - in the clone, after applying ([`clone_links`]): every symlink other
+//!   than an unchanged committed one must resolve safely, whatever the
+//!   patch contained. Links that only point at each other in a loop
+//!   (`a/l -> ../b`, `b/m -> ../a`) stay inside the tree: at worst they
+//!   bloat the zip, like committed ones would; they never leak files.
 //!
 //! **Exception to "only read":** git runs a path's configured clean filter
 //! (`filter.<driver>.clean` from `.gitattributes`, e.g. git-lfs) on modified
@@ -38,6 +44,7 @@ use tokio::io::AsyncWriteExt;
 use super::{LocalRepo, git_at, git_in, local_error, source_git};
 use crate::{Error, Result};
 
+mod clone_links;
 mod patch_scan;
 mod tracked;
 
@@ -173,9 +180,13 @@ impl Overlay {
     }
 
     /// Replays the overlay on `clone_root`, a clean clone checked out at the
-    /// source's `HEAD`: applies the patch with `git apply`, then copies the
+    /// source's `HEAD`: applies the patch with `git apply`, copies the
     /// untracked files (with their permissions), creating directories as
-    /// needed. Stops at the first failure, leaving the clone partly changed:
+    /// needed, then checks every symlink in the clone other than an
+    /// unchanged committed one (walking the clone, so whatever the patch
+    /// contained, and after the copies, so a link may point at an
+    /// untracked file). Stops at
+    /// the first failure, leaving the clone partly changed:
     /// callers discard it.
     ///
     /// # Arguments
@@ -187,79 +198,28 @@ impl Overlay {
     /// # Errors
     /// * [`Error::Git`] - the patch does not apply (the clone is not at the
     ///   source's `HEAD`).
-    /// * [`Error::LocalRepo`] - a symlink the patch made doesn't resolve
-    ///   safely in the clone (see [`LocalRepo::snapshot`]), or an untracked
-    ///   file is no longer a regular file.
+    /// * [`Error::LocalRepo`] - a symlink in the clone (other than an
+    ///   unchanged committed one) doesn't resolve safely (see
+    ///   [`LocalRepo::snapshot`]), or an untracked file is no longer a
+    ///   regular file.
     /// * [`Error::Build`] - an untracked file's destination is not inside
-    ///   the clone or not a file.
+    ///   the clone, is inside its `.git`, or is not a file.
     /// * [`Error::Io`] - a file cannot be read, written or created.
     pub async fn apply(&self, clone_root: &Path) -> Result<OverlayStats> {
         if self.patch.bytes > 0 {
             apply_patch(clone_root, &self.patch.path).await?;
-            self.check_applied_links(clone_root).await?;
         }
         let mut untracked_bytes = 0;
         for path in &self.untracked {
             untracked_bytes += copy_untracked(&self.root, clone_root, path).await?;
         }
+        clone_links::check(clone_root, &self.root).await?;
         Ok(OverlayStats {
             modified: self.modified,
             patch_bytes: self.patch.bytes,
             untracked: self.untracked.len(),
             untracked_bytes,
         })
-    }
-}
-
-impl Overlay {
-    /// Re-checks, in the clone, every path the applied patch touched that
-    /// is a symlink there (or that the patch marks as one): the patch is
-    /// what gets built, and a link can be created or retargeted after the
-    /// snapshot checked the source. The patch is scanned again here, so the
-    /// check follows the file `git apply` read. Untouched committed links
-    /// are part of the repository, as in any build.
-    ///
-    /// # Errors
-    /// [`Error::LocalRepo`] naming the unsafe links; [`Error::Git`] for a
-    /// malformed patch; [`Error::Io`] when the clone, the patch or a link
-    /// cannot be read.
-    async fn check_applied_links(&self, clone_root: &Path) -> Result<()> {
-        let scan = patch_scan::scan_file(&self.patch.path).await?;
-        let canonical = tokio::fs::canonicalize(clone_root).await?;
-        let mut unsafe_links = Vec::new();
-        for path in scan.paths.union(&scan.symlinks) {
-            let is_link =
-                scan.symlinks.contains(path) || is_symlink(&clone_root.join(path)).await?;
-            if is_link && !tracked::link_resolves_inside(clone_root, &canonical, path).await? {
-                unsafe_links.push(path.clone());
-            }
-        }
-        if unsafe_links.is_empty() {
-            return Ok(());
-        }
-        unsafe_links.sort();
-        let names: Vec<String> = unsafe_links.iter().map(|l| shown(l)).collect();
-        Err(local_error(
-            &self.root,
-            format!(
-                "changed during the build: symlinks {} now point outside it, into .git, \
-                 at their own directory or nowhere; run the build again",
-                names.join(", ")
-            ),
-        ))
-    }
-}
-
-/// Whether `path` is a symlink (not followed); a missing path (deleted by
-/// the patch) is not.
-///
-/// # Errors
-/// [`Error::Io`] when its type cannot be read.
-async fn is_symlink(path: &Path) -> Result<bool> {
-    match tokio::fs::symlink_metadata(path).await {
-        Ok(meta) => Ok(meta.file_type().is_symlink()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e.into()),
     }
 }
 
@@ -584,7 +544,8 @@ fn open_no_follow(root: &Path, relative: &Path) -> std::io::Result<std::fs::File
 }
 
 /// Creates `dest`'s parent directories and checks that they resolve inside
-/// `clone_root` (no symlinked directory leads out) and that `dest` is
+/// `clone_root` and outside its `.git` (no symlinked directory leads out)
+/// and that `dest` is
 /// absent or a regular file (copying onto a symlink would follow it).
 ///
 /// # Errors
@@ -593,9 +554,10 @@ async fn prepare_destination(clone_root: &Path, dest: &Path) -> Result<()> {
     let parent = dest.parent().unwrap_or(clone_root);
     tokio::fs::create_dir_all(parent).await?;
     let root = tokio::fs::canonicalize(clone_root).await?;
-    if !tokio::fs::canonicalize(parent).await?.starts_with(&root) {
+    if !tracked::inside_root(&root, &tokio::fs::canonicalize(parent).await?) {
         return Err(Error::Build(format!(
-            "cannot copy an untracked file into the build clone: {} leads outside it",
+            "cannot copy an untracked file into the build clone: {} leads outside it or \
+             into .git",
             shown(parent)
         )));
     }
