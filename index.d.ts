@@ -371,9 +371,9 @@ export declare class Apvm {
    * # Throws
    *
    * (Rejects) as `build()`: `InvalidArg` (unknown project, private repo
-   * without a token, both fork approvals), `ForkNotApproved` /
-   * `ForkApprovalStale` for a fork PR (approve it with the same
-   * options), `GenericFailure` for git, build, or I/O errors.
+   * without a token, both fork approvals), `GenericFailure` for git,
+   * build, or I/O errors, and for any fork PR, whatever its approval
+   * options (fork builds are never cached, so there is nothing to warm).
    *
    * # Returns
    *
@@ -3652,15 +3652,18 @@ export interface WarmOptions {
    * older push) never matches, so a fork PR then rejects with
    * `ForkApprovalStale`. Ignored for code from the project's own
    * repository. Not with `trustFork: true` (`InvalidArg`). `null` is
-   * absent (as `err.commit` of an unknown commit).
+   * absent (as `err.commit` of an unknown commit). Kept like
+   * `BuildOptions`' for compatibility, but a fork PR warm is refused
+   * before any approval is checked (`GenericFailure`: fork builds are
+   * never cached, so there is nothing to warm).
    */
   approvedForkCommit?: string | null
   /**
-   * Approve building a fork PR whatever its commit (scripts and CI that
-   * opted in; defaults to `false`). Its build scripts run on this
-   * machine with the user's permissions, without the credential
-   * variables (GitHub, npm and Composer tokens, the SSH agent). Not with
-   * `approvedForkCommit` (`InvalidArg`). `null` is absent.
+   * Approve building a fork PR whatever its commit (defaults to
+   * `false`). Not with `approvedForkCommit` (`InvalidArg`). `null` is
+   * absent. Kept like `BuildOptions`' for compatibility, but a fork PR
+   * warm is refused before any approval is checked (`GenericFailure`:
+   * fork builds are never cached, so there is nothing to warm).
    */
   trustFork?: boolean | null
 }
