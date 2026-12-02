@@ -32,10 +32,16 @@ RUN apt-get update \
       busybox fish mariadb-client openssh-server rsync sudo tcsh zsh \
  && rm -rf /var/lib/apt/lists/* /etc/ssh/ssh_host_*
 
-RUN curl -fsSL --retry 3 --retry-all-errors -o /usr/local/bin/wp \
-      "https://github.com/wp-cli/wp-cli/releases/download/v${WP_CLI_VERSION}/wp-cli-${WP_CLI_VERSION}.phar" \
- && echo "${WP_CLI_SHA512}  /usr/local/bin/wp" | sha512sum -c - \
- && chmod 0755 /usr/local/bin/wp
+# Checked before it reaches its path; a mismatch prints the URL and both digests.
+RUN url="https://github.com/wp-cli/wp-cli/releases/download/v${WP_CLI_VERSION}/wp-cli-${WP_CLI_VERSION}.phar" \
+ && curl -fsSL --retry 3 --retry-all-errors --connect-timeout 30 --max-time 600 -o /tmp/wp-cli.phar "$url" \
+ && actual=$(sha512sum /tmp/wp-cli.phar | cut -d' ' -f1) \
+ && if [ "$actual" != "$WP_CLI_SHA512" ]; then \
+      printf 'pin mismatch for %s\n  expected: sha512:%s\n  actual:   sha512:%s\n' "$url" "$WP_CLI_SHA512" "$actual" >&2; \
+      rm -f /tmp/wp-cli.phar; exit 1; \
+    fi \
+ && install -m 0755 /tmp/wp-cli.phar /usr/local/bin/wp \
+ && rm -f /tmp/wp-cli.phar
 
 COPY --chmod=0440 sudoers /etc/sudoers.d/apvm-e2e
 COPY --chmod=0644 sshd_config /etc/ssh/sshd_config.d/apvm-e2e.conf

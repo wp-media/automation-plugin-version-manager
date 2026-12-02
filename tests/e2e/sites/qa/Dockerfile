@@ -16,7 +16,8 @@ FROM ${UBUNTU_IMAGE}
 
 # ppa:ondrej/php signing key, as Launchpad publishes it (signing_key_fingerprint).
 ARG PHP_PPA_FINGERPRINT=B8DC7E53946656EFBCE4C1DD71DAEAAB4AD4CAB6
-# Same WP-CLI pin as ../target/Dockerfile.
+# Same WP-CLI pin as ../target/Dockerfile (self-test.sh checks it). Read by
+# `apvm-qa wp-cli` and `apvm-qa check-pins`: keep each ARG on one `ARG NAME=value` line.
 ARG WP_CLI_VERSION=2.12.0
 ARG WP_CLI_SHA512=be928f6b8ca1e8dfb9d2f4b75a13aa4aee0896f8a9a0a1c45cd5d2c98605e6172e6d014dda2e27f88c98befc16c040cbb2bd1bfa121510ea5cdf5f6a30fe8832
 
@@ -57,10 +58,10 @@ RUN apt-get update \
  && update-alternatives --set php /usr/bin/php8.3 \
  && rm -rf /var/lib/apt/lists/* /etc/ssh/ssh_host_*
 
-RUN curl -fsSL --retry 5 --retry-all-errors -o /usr/local/bin/wp \
-      "https://github.com/wp-cli/wp-cli/releases/download/v${WP_CLI_VERSION}/wp-cli-${WP_CLI_VERSION}.phar" \
- && echo "${WP_CLI_SHA512}  /usr/local/bin/wp" | sha512sum -c - \
- && chmod 0755 /usr/local/bin/wp
+# WP-CLI through apvm-qa's pinned fetch (a mismatch prints both digests). Copied here,
+# not with the other files below, because this step needs it.
+COPY --chmod=0755 apvm-qa.sh /usr/local/bin/apvm-qa
+RUN apvm-qa wp-cli
 
 # The site root (one variable on the host: APVM_E2E_QA_SITE_PATH, see ../lib/common.sh).
 ARG QA_SITE_PATH=/var/www/html/qa-site
@@ -75,7 +76,6 @@ COPY --chmod=0644 www.conf /etc/php/8.5/fpm/pool.d/www.conf
 COPY --chmod=0644 90-opcache-custom.ini 99-custom.ini /etc/php/8.5/fpm/conf.d/
 COPY --chmod=0644 plugins.lock /usr/local/share/apvm-qa/plugins.lock
 COPY --chmod=0644 .local/plugins.lock /usr/local/share/apvm-qa/plugins.local.lock
-COPY --chmod=0755 apvm-qa.sh /usr/local/bin/apvm-qa
 COPY --chmod=0755 entrypoint.sh /usr/local/bin/apvm-qa-entrypoint
 
 # Validate the configs, then provision the login user and the site files (downloads

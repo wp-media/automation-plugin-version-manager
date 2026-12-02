@@ -538,6 +538,8 @@ The project uses GitHub Actions for continuous integration ([ci.yml](.github/wor
 | **Commit Artifacts** | Auto-commits updated `.node` binaries on push to `develop` |
 | **CI (gate)** | Single required status check for branch protection |
 
+[qa-pins.yml](.github/workflows/qa-pins.yml) runs daily (and on demand): it compares the QA mirror's pinned downloads with upstream and keeps one issue open while one differs ([details](tests/e2e/sites/qa/README.md#pins)).
+
 ## Releasing
 
 Releases are cut by pushing a SemVer tag `vX.Y.Z` (e.g. `v3.3.0`), which runs [release-cli.yml](.github/workflows/release-cli.yml): it builds the CLI for all 5 platforms and publishes a GitHub Release with the binaries and `checksums.txt`.
