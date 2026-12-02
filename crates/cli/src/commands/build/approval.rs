@@ -269,7 +269,9 @@ fn next_step<T>(
 
 /// Handle a local repository the core refused under `approval`: under
 /// [`ForkApproval::Deny`] ask; under [`ForkApproval::Commit`] the ref now
-/// resolves to another commit than the one approved.
+/// resolves to another commit than the one approved. (The core reports a
+/// moved ref itself, as [`Error::LocalRepo`] "changed since you approved
+/// it", trusted or not, before this refusal; the arm is a fallback.)
 ///
 /// # Arguments
 ///
@@ -492,6 +494,8 @@ mod tests {
         };
         let result = run_approved(trust, REGISTRY, &mut recording, |approval, first| {
             attempts.borrow_mut().push((approval.clone(), first));
+            // A regression that retries forever fails here instead of hanging.
+            assert!(attempts.borrow().len() <= 2, "more than one retry");
             async move {
                 match approval {
                     ForkApproval::Deny => Err(refusal()),
@@ -637,6 +641,8 @@ mod tests {
         let mut yes = |_: &str| Ok(Some(true));
         let result: Result<(), _> = run_approved(false, REGISTRY, &mut yes, |approval, _| {
             attempts += 1;
+            // A regression that retries forever fails here instead of hanging.
+            assert!(attempts <= 2, "more than one retry");
             async move {
                 match approval {
                     ForkApproval::Deny => Err(not_approved(Some(SHA))),
@@ -796,6 +802,8 @@ mod tests {
         let mut yes = |_: &str| Ok(Some(true));
         let result: Result<(), _> = run_approved(false, REGISTRY, &mut yes, |approval, _| {
             attempts += 1;
+            // A regression that retries forever fails here instead of hanging.
+            assert!(attempts <= 2, "more than one retry");
             async move {
                 match approval {
                     ForkApproval::Deny => Err(local_refused()),
@@ -818,6 +826,48 @@ mod tests {
             message,
             "Local repository '/src/wp-rocket' changed since you approved it \
              (c45bc8f → def5678); run the command again"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_head_moved_to_a_trusted_commit_after_the_approval_is_not_built() {
+        // The question showed one commit; HEAD then moved to a commit the
+        // core would trust. The core refuses the stale approval anyway and
+        // the refusal is shown as is, asked once, never built.
+        let moved = || Error::LocalRepo {
+            path: std::path::PathBuf::from("/src/wp-rocket"),
+            reason: "changed since you approved it (c45bc8f → 869d030); run the command again"
+                .to_string(),
+        };
+        let mut attempts = Vec::new();
+        let mut asked = 0;
+        let mut yes = |_: &str| {
+            asked += 1;
+            Ok(Some(true))
+        };
+        let result: Result<(), _> = run_approved(false, REGISTRY, &mut yes, |approval, _| {
+            attempts.push(approval.clone());
+            assert!(attempts.len() <= 2, "more than one retry");
+            async move {
+                match approval {
+                    ForkApproval::Deny => Err(local_refused()),
+                    _ => Err(moved()),
+                }
+            }
+        })
+        .await;
+        assert_eq!(
+            attempts,
+            [ForkApproval::Deny, ForkApproval::Commit(SHA.to_string())]
+        );
+        assert_eq!(asked, 1);
+        let Err(BuildFailure::Core(error @ Error::LocalRepo { .. })) = result else {
+            panic!("expected the core refusal, got {result:?}");
+        };
+        assert_eq!(
+            error.to_string(),
+            "Local repository '/src/wp-rocket' changed since you approved it \
+             (c45bc8f → 869d030); run the command again"
         );
     }
 

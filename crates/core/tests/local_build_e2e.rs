@@ -485,7 +485,10 @@ async fn uncommitted_on_a_ref_that_is_not_head_is_refused_before_cloning() {
     let Error::LocalRepo { reason, .. } = &err else {
         panic!("expected LocalRepo, got {err:?}");
     };
-    assert!(reason.contains("only be built on top of HEAD"), "{reason}");
+    assert!(
+        reason.contains("can build uncommitted changes only on top of HEAD's commit"),
+        "{reason}"
+    );
     assert!(!rec.started(BuildPhase::Clone), "nothing may be cloned");
     assert!(!fx.out.exists());
 }
@@ -703,16 +706,69 @@ async fn an_untrusted_repository_is_refused_before_the_uncommitted_snapshot() {
 }
 
 #[tokio::test]
-async fn an_approval_of_another_commit_is_refused() {
-    let fx = fixture("repo", false);
-    let req = request(&fx, "HEAD", false)
-        .fork_approval(ForkApproval::Commit(sha_of(&fx.repo, "feature")));
+async fn an_approval_of_another_commit_is_refused_trusted_or_not() {
+    // The approved commit is no longer the ref's (e.g. HEAD moved between
+    // the question and the answer): refused, even when the repository is
+    // trusted now, so a commit the caller never saw is never built.
+    for trusted in [false, true] {
+        let fx = fixture("repo", trusted);
+        let approved = sha_of(&fx.repo, "feature");
+        let req = request(&fx, "HEAD", false).fork_approval(ForkApproval::Commit(approved));
+        let rec = Recorder::default();
 
-    let err = build(&fx, Box::new(SourceBuilder), req, &Recorder::default())
+        let err = build(&fx, Box::new(SourceBuilder), req, &rec)
+            .await
+            .expect_err("stale approval");
+
+        let Error::LocalRepo { path, reason } = &err else {
+            panic!("trusted={trusted}: expected LocalRepo, got {err:?}");
+        };
+        assert_eq!(*path, root_of(&fx.repo));
+        let head = sha_of(&fx.repo, "HEAD");
+        let feature = sha_of(&fx.repo, "feature");
+        assert_eq!(
+            *reason,
+            format!(
+                "changed since you approved it ({} → {}); run the command again",
+                &feature[..7],
+                &head[..7]
+            ),
+            "trusted={trusted}"
+        );
+        assert!(!rec.started(BuildPhase::Clone), "nothing may be cloned");
+        assert!(!fx.out.exists());
+    }
+}
+
+#[tokio::test]
+async fn an_approval_of_the_built_commit_builds_a_trusted_repository() {
+    let fx = fixture("repo", true);
+    let req =
+        request(&fx, "HEAD", false).fork_approval(ForkApproval::Commit(sha_of(&fx.repo, "HEAD")));
+    let output = build(&fx, Box::new(SourceBuilder), req, &Recorder::default())
         .await
-        .expect_err("stale approval");
+        .expect("the approval names the built commit");
+    assert_eq!(delivered(&output), "three");
+}
 
-    assert!(matches!(err, Error::LocalRepoNotTrusted { .. }), "{err:?}");
+#[tokio::test]
+async fn uncommitted_on_a_ref_that_is_not_head_is_refused_before_the_trust_check() {
+    // Untrusted (no origin) and not HEAD: the HEAD rule answers first, so
+    // nobody is asked to approve a build that could not run anyway.
+    let fx = fixture("repo", false);
+    let err = build(
+        &fx,
+        Box::new(SourceBuilder),
+        request(&fx, "HEAD~1", true),
+        &Recorder::default(),
+    )
+    .await
+    .expect_err("uncommitted changes apply to HEAD only");
+
+    let Error::LocalRepo { reason, .. } = &err else {
+        panic!("expected LocalRepo before LocalRepoNotTrusted, got {err:?}");
+    };
+    assert!(reason.contains("only on top of HEAD's commit"), "{reason}");
 }
 
 #[tokio::test]

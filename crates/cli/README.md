@@ -47,7 +47,7 @@ source arguments `apvm wp install` shares to install a build on sites
 |---------------------|-------|----------------------------------------------------------------------------|
 | `--ver <VERSION>`   | `-v`  | Package version (BackWPup default: `9.99.99`; others: from source)         |
 | `--variants <LIST>` |       | Comma-separated variants (e.g., `free,pro-en`)                             |
-| `--no-cache`        |       | Bypass the artifact cache for this build (still warms it)                  |
+| `--no-cache`        |       | Bypass the artifact cache for this build (still warms it; no effect with `--repo`, never cached) |
 | `--warm-cache`      |       | Prime the cache without writing to `[OUTPUT]` (conflicts with `--no-cache`) |
 | `--trust-fork`      |       | Build code that doesn't come from the registry repository (fork PRs; `--repo` clones of another origin) without asking |
 | `--repo <DIR>`      |       | Build `<GIT_REF>` from a local clone instead of GitHub (never cached; conflicts with `--warm-cache`). See [Local repository builds](#local-repository-builds) |
@@ -151,7 +151,9 @@ branch at the built commit that tracks a PR ref (`gh pr checkout`) or a remote
 that is not the plugin's repository. apvm prints e.g. `⚠  /src/wp-rocket is not
 a clone of wp-media/wp-rocket (origin: https://github.com/jay23606/wp-rocket).`,
 what that means and the commit, then `Build it? [y/N]`; a yes approves that
-commit for this run (with `--uncommitted`: `HEAD`). Without a terminal it fails
+commit for this run (with `--uncommitted`: `HEAD`); if the ref moved meanwhile,
+even to a trusted commit, it fails with `Local repository '<root>' changed since
+you approved it (abc1234 → def5678); run the command again`. Without a terminal it fails
 with `Local repository '<root>' <reason>; re-run with --trust-fork to build
 it`; `--trust-fork` builds without asking. An approved untrusted build runs
 without credential variables. Not detected (a heuristic, not a security

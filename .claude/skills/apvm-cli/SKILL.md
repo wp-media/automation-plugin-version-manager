@@ -93,7 +93,7 @@ Build a plugin from a git reference. This is the primary command.
 |---------------------|------------------------------------------------------------------------------------------------------|
 | `-v`, `--ver <VER>` | Package version. Optional for every plugin. BackWPup: defaults to `9.99.99` (dev version) when omitted, ignored for `release:` downloads (the release's own version is used). WP Rocket / Imagify: auto-detected from source; when given, rewritten into the source. |
 | `--variants <LIST>` | Comma-separated variants to build (BackWPup defaults: `free,pro-en`). Ignored when the plugin has no variants. |
-| `--no-cache`        | Bypass the artifact cache for this build (still warms it unless `cache` is off in config).          |
+| `--no-cache`        | Bypass the artifact cache for this build (still warms it unless `cache` is off in config). No effect with `--repo` (never cached). |
 | `--warm-cache`      | Prime the cache **without producing output** — same build, but no artifacts are written to `[OUTPUT]`. **Conflicts with `--no-cache`** (warming *is* caching). |
 | `--trust-fork`      | Build code that doesn't come from the registry repository (fork PRs; `--repo` clones of another origin) **without asking** (scripts, CI). Without it such code asks `[y/N]` when stdin and stderr are terminals and fails otherwise. Its build runs without credential variables (`GITHUB_TOKEN`, `SSH_AUTH_SOCK`, …); not a sandbox. |
 | `--repo <DIR>`      | Build `<GIT_REF>` from a **local clone** instead of GitHub (relative to the CWD; any dir inside it: its root is used and shown). **Never cached.** **Conflicts with `--warm-cache`.** |
@@ -153,7 +153,8 @@ commit tracking a PR ref (`gh pr checkout`) or a non-registry remote asks
 (per reason: `has no 'origin' remote`, `has branch 'x' checked out from PR #N,
 which may come from a fork`, `has branch 'x' tracking remote 'r' (<url>), which
 is not <owner/repo>`) before anything is cloned or run; a yes approves that
-commit (with `--uncommitted`: `HEAD`) for this run; non-interactive: refused
+commit (with `--uncommitted`: `HEAD`) for this run only (a ref moved meanwhile,
+even to a trusted commit: `… changed since you approved it`); non-interactive: refused
 unless `--trust-fork`; approved builds run without credential variables. Not
 detected (heuristic): fork code fetched without tracking, merged into another
 branch, checked out detached, or an older commit of a PR branch.
@@ -1003,10 +1004,10 @@ so a stale token never breaks a public build's clone.
 | `Error: IO error: cannot access cache directory '<path>': …` / `… is a symbolic link to a missing target` | `<path>` is the effective cache dir (as above). One of its components is a regular file, a parent can't be traversed, or the dir is a dangling symlink. Fix or re-point it — note `apvm config get cache-dir` shows the config/default only, not `APVM_CACHE_DIR`. On Windows such a path may just print "Cache is empty". |
 | `Error: PR #N is from a fork; re-run with --trust-fork to build it` (`build`) | The PR's code lives in another repository and stdin is not a terminal, so nobody could approve it. Nothing was served, cloned or run. Pass `--trust-fork` only if you trust that code (it runs its npm/composer scripts as you). |
 | `Error: Local repository '<root>' <reason>; re-run with --trust-fork to build it` (`build --repo`) | The clone may not hold the registry repository's code (no `origin`, a foreign `origin`, a branch tracking a PR ref or a foreign remote) and nobody could approve it (no terminal). Nothing was cloned or run. Pass `--trust-fork` only if you trust that code. |
-| `Error: Local repository '<root>' was not approved; nothing was built` / `… changed since you approved it (abc1234 → def5678); run the command again` | You answered anything but `y`/`yes`; or the ref (e.g. `HEAD`) moved between the question and the build. |
+| `Error: Local repository '<root>' was not approved; nothing was built` / `… changed since you approved it (abc1234 → def5678); run the command again` | You answered anything but `y`/`yes`; or the ref (e.g. `HEAD`) moved between the question and the build: the approved commit only is ever built, even if the new one would be trusted. Nothing was cloned or run; run the command again. |
 | `Error: Local repository '<path>' is not in a git repository` / `does not exist` / `is a bare repository (no work tree)` / `is outside the repository's work tree (e.g. inside .git)` | `--repo` must name a directory inside a clone's work tree. |
 | `Error: Local repository '<root>' is not a <plugin> repository: <file> missing at the built commit (is it the right directory?)` | The clone (or the parent repository `--repo` resolved to: check the `(local: …)` root) is not that plugin. |
-| `Error: Local repository '<root>' has uncommitted changes relative to HEAD (…), but the ref to build is commit …` | `--uncommitted` builds on top of `HEAD` only: build `HEAD`, or drop `--uncommitted`. |
+| `Error: Local repository '<root>' can build uncommitted changes only on top of HEAD's commit (…), but the ref to build is commit …` | `--uncommitted` builds on top of `HEAD` only (checked before any trust question): build `HEAD`, or drop `--uncommitted`. |
 | `Error: Local repository '<root>' has symlinks that resolve outside it, into .git, at their own directory or nowhere: …` | `--uncommitted` refuses such links, committed ones included. Remove or replace them, or build without `--uncommitted`. |
 | ``Error: Git error: … `--repo` builds a local ref; for a PR use `pr:N` without `--repo` …`` | `pr:`/`release:`/keyword refs don't apply to `--repo`. Use `pr:N` without `--repo` (forks work), or `gh pr checkout N` then `--repo`. |
 | ``… it is probably a partial clone; run `git fetch --refetch` or use a full clone`` / `… the repository is shallow …` | The clone lacks the commit's objects. Follow the hint. |
