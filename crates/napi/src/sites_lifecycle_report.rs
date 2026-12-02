@@ -631,8 +631,8 @@ pub struct JsSiteResult {
     pub site: String,
     /// The site and every item succeeded.
     pub ok: bool,
-    /// A file-changing step was sent to it (clear OPcache if the site
-    /// caches PHP files).
+    /// A file-changing step was sent to it: reload PHP-FPM if its OPcache
+    /// does not check timestamps (`opcache.validate_timestamps=0`).
     pub files_changed: bool,
     /// The WordPress user its changes acted as, from the apply-time probe
     /// (plan §6.16); `null` when it was not probed at apply or acts
