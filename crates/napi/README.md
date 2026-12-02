@@ -126,7 +126,7 @@ Returns registered project names (e.g., `["backwpup", "wp-rocket"]`).
 
 #### `apvm.build(options, onProgress?): Promise<JsBuildOutput>`
 
-The primary build method. Accepts a flexible `gitRef` string.
+The primary build method. Accepts a flexible `gitRef` string. Until fork support lands, a fork PR rejects (`GenericFailure`, message `Git error: PR #N comes from a fork (…); building fork PRs is not supported yet`) unless fully cached for its exact commit.
 
 ```ts
 const output = await apvm.build(
@@ -529,8 +529,8 @@ interface JsBuildOutput {
   resolvedRef: JsResolvedRef;   // Resolved git reference metadata
   commit: string;               // Full commit SHA
   commitShort: string;          // Short SHA (7 chars)
-  branch: string;               // Checked-out branch name
-  description: string;          // e.g., "PR #123 @ a1b2c3d"
+  branch: string;               // Checked-out branch name (`owner:branch` for a fork PR, as `resolvedRef.gitRef`)
+  description: string;          // e.g., "PR #123 (branch: feature/x) @ a1b2c3d", "PR #1177 (fork: owner:develop) @ a219de9", "branch 'develop' @ e4f5g6h"
   fromCache: boolean;           // true when every artifact came from the cache
   versionOverride?: JsVersionOverride; // set if the source version was rewritten
 }
