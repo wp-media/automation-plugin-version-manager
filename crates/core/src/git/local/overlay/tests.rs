@@ -610,6 +610,99 @@ async fn a_link_retargeted_after_its_check_is_refused_after_applying() {
     }
 }
 
+/// `source()` with a committed link `l -> m`.
+#[cfg(unix)]
+fn source_with_committed_link() -> TempDir {
+    let src = source();
+    std::os::unix::fs::symlink("m", src.path().join("l")).expect("symlink");
+    git(src.path(), &["add", "l"], DATE);
+    git(src.path(), &["commit", "-qm", "link"], DATE);
+    src
+}
+
+/// Points `root/link` at `target` (replacing it).
+#[cfg(unix)]
+fn retarget(root: &Path, link: &str, target: &Path) {
+    std::fs::remove_file(root.join(link)).expect("rm");
+    std::os::unix::fs::symlink(target, root.join(link)).expect("symlink");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_committed_link_retargeted_outside_is_refused() {
+    let src = source_with_committed_link();
+    let outside = TempDir::new().expect("temp dir");
+    write(outside.path(), "secret", b"key");
+    retarget(src.path(), "l", &outside.path().join("secret"));
+    let reason = snapshot_refusal(src.path()).await;
+    assert!(reason.contains(" nowhere: 'l' "), "{reason}");
+}
+
+/// A committed link unchanged at snapshot time and retargeted before the
+/// patch is written (the patch then has only an `index …  120000` line,
+/// no mode line) is caught in the clone after applying.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_committed_link_retargeted_after_the_snapshot_is_refused_after_applying() {
+    let src = source_with_committed_link();
+    write(src.path(), "m", b"edited\n");
+    let overlay = LocalRepo::open(src.path())
+        .await
+        .expect("open")
+        .snapshot()
+        .await
+        .expect("snapshot");
+    let outside = TempDir::new().expect("temp dir");
+    write(outside.path(), "secret", b"key");
+    retarget(src.path(), "l", &outside.path().join("secret"));
+    let patch = crate::git::command()
+        .args(tracked::DIFF_INDEX_ARGS)
+        .current_dir(src.path())
+        .output()
+        .expect("git must be runnable in tests");
+    assert!(patch.status.success());
+    let text = String::from_utf8_lossy(&patch.stdout);
+    assert!(
+        text.contains(" 120000\n") && !text.contains("new mode 120000"),
+        "{text}"
+    );
+    std::fs::write(&overlay.patch.path, &patch.stdout).expect("rewrite patch");
+    let (_holder, clone) = clone_of(src.path());
+    match overlay.apply(&clone).await {
+        Err(Error::LocalRepo { reason, .. }) => assert!(
+            reason.starts_with("changed during the build: symlinks 'l' now point outside"),
+            "{reason}"
+        ),
+        other => panic!("expected Error::LocalRepo, got {other:?}"),
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_untracked_file_under_a_parent_swapped_for_a_link_is_refused() {
+    let src = source();
+    write(src.path(), "dir/u", b"x");
+    let overlay = LocalRepo::open(src.path())
+        .await
+        .expect("open")
+        .snapshot()
+        .await
+        .expect("snapshot");
+    let outside = TempDir::new().expect("temp dir");
+    write(outside.path(), "u", b"secret");
+    std::fs::remove_dir_all(src.path().join("dir")).expect("rm");
+    std::os::unix::fs::symlink(outside.path(), src.path().join("dir")).expect("symlink");
+    let (_holder, clone) = clone_of(src.path());
+    match overlay.apply(&clone).await {
+        Err(Error::LocalRepo { reason, .. }) => assert_eq!(
+            reason,
+            "changed during the build: 'dir/u' is no longer a regular file"
+        ),
+        other => panic!("expected Error::LocalRepo, got {other:?}"),
+    }
+    assert!(!clone.join("dir/u").exists());
+}
+
 /// An untracked file swapped for a symlink (or a FIFO) after the snapshot
 /// is refused, never followed (or blocked on).
 #[cfg(unix)]

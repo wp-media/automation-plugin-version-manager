@@ -30,7 +30,6 @@
 //! [`Overlay::warnings`] and [`OverlayStats::summary`] words the size
 //! report; the build pipeline reports both as `BuildEvent::Warning`.
 
-use std::collections::HashSet;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
@@ -69,9 +68,6 @@ pub struct Overlay {
     patch: tracked::PatchFile,
     /// Distinct tracked paths the patch changes.
     modified: usize,
-    /// Paths the patch makes symlinks, re-checked in the clone after
-    /// applying (a link retargeted between the snapshot's passes).
-    symlinks: HashSet<PathBuf>,
     /// Untracked regular files, relative to `root` (validated).
     untracked: Vec<PathBuf>,
     /// Paths that were left out, and why.
@@ -139,7 +135,6 @@ impl LocalRepo {
             root: self.root.clone(),
             patch: tracked.patch,
             modified: tracked.modified,
-            symlinks: tracked.symlinks,
             untracked,
             warnings,
         })
@@ -217,20 +212,26 @@ impl Overlay {
 }
 
 impl Overlay {
-    /// Re-checks, in the clone, every symlink the patch made: the patch is
-    /// what gets built, and a link can be retargeted after the snapshot
-    /// checked it in the source. Only these links: committed ones are part
-    /// of the repository, as in any build.
+    /// Re-checks, in the clone, every path the applied patch touched that
+    /// is a symlink there (or that the patch marks as one): the patch is
+    /// what gets built, and a link can be created or retargeted after the
+    /// snapshot checked the source. The patch is scanned again here, so the
+    /// check follows the file `git apply` read. Untouched committed links
+    /// are part of the repository, as in any build.
     ///
     /// # Errors
-    /// [`Error::LocalRepo`] naming the unsafe links; [`Error::Io`] when the
-    /// clone or a link cannot be read.
+    /// [`Error::LocalRepo`] naming the unsafe links; [`Error::Git`] for a
+    /// malformed patch; [`Error::Io`] when the clone, the patch or a link
+    /// cannot be read.
     async fn check_applied_links(&self, clone_root: &Path) -> Result<()> {
+        let scan = patch_scan::scan_file(&self.patch.path).await?;
         let canonical = tokio::fs::canonicalize(clone_root).await?;
         let mut unsafe_links = Vec::new();
-        for link in &self.symlinks {
-            if !tracked::link_resolves_inside(clone_root, &canonical, link).await? {
-                unsafe_links.push(link.clone());
+        for path in scan.paths.union(&scan.symlinks) {
+            let is_link =
+                scan.symlinks.contains(path) || is_symlink(&clone_root.join(path)).await?;
+            if is_link && !tracked::link_resolves_inside(clone_root, &canonical, path).await? {
+                unsafe_links.push(path.clone());
             }
         }
         if unsafe_links.is_empty() {
@@ -246,6 +247,19 @@ impl Overlay {
                 names.join(", ")
             ),
         ))
+    }
+}
+
+/// Whether `path` is a symlink (not followed); a missing path (deleted by
+/// the patch) is not.
+///
+/// # Errors
+/// [`Error::Io`] when its type cannot be read.
+async fn is_symlink(path: &Path) -> Result<bool> {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(meta) => Ok(meta.file_type().is_symlink()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -487,9 +501,10 @@ async fn copy_untracked(source_root: &Path, clone_root: &Path, relative: &Path) 
             ),
         )
     };
-    // Opened without following a final symlink and checked on the handle,
-    // so a file swapped for a link after the snapshot is never read.
-    let Ok(source) = open_no_follow(&source_root.join(relative)) else {
+    // Opened without following any symlink on the way (see
+    // `open_no_follow`) and checked on the handle, so a file or parent
+    // directory swapped for a link after the snapshot is never read.
+    let Ok(source) = open_no_follow(source_root, relative) else {
         return Err(changed());
     };
     let meta = source.metadata()?;
@@ -506,47 +521,66 @@ async fn copy_untracked(source_root: &Path, clone_root: &Path, relative: &Path) 
     Ok(copied)
 }
 
-/// Opens `path` read-only without following it if it is a symlink: the
-/// open fails (`O_NOFOLLOW`; `O_NONBLOCK` so a FIFO can't block it).
+/// Opens `root/relative` read-only without following any symlink on the
+/// way: from a descriptor of `root`, each intermediate component is opened
+/// with `O_DIRECTORY | O_NOFOLLOW` and the last with `O_NOFOLLOW` (plus
+/// `O_NONBLOCK` and `O_NOCTTY`, so a FIFO or a terminal can't block or
+/// become the controlling terminal). A component swapped for a link fails
+/// the open. `relative` is validated ([`safe_relative`]): plain components.
 ///
 /// # Errors
-/// When `path` is a symlink or cannot be opened.
+/// When a component is a symlink, not a directory, or cannot be opened.
 #[cfg(unix)]
-fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+fn open_no_follow(root: &Path, relative: &Path) -> std::io::Result<std::fs::File> {
     use rustix::fs::{Mode, OFlags};
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    Ok(std::fs::File::from(rustix::fs::open(
-        path,
-        flags,
-        Mode::empty(),
-    )?))
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let mut dir = rustix::fs::open(root, dir_flags, Mode::empty())?;
+    let mut components = relative.components().peekable();
+    while let Some(component) = components.next() {
+        let Component::Normal(name) = component else {
+            return Err(std::io::Error::other("not a plain relative path"));
+        };
+        if components.peek().is_none() {
+            let file_flags = OFlags::RDONLY
+                | OFlags::NOFOLLOW
+                | OFlags::NONBLOCK
+                | OFlags::NOCTTY
+                | OFlags::CLOEXEC;
+            let file = rustix::fs::openat(&dir, name, file_flags, Mode::empty())?;
+            return Ok(std::fs::File::from(file));
+        }
+        dir = rustix::fs::openat(&dir, name, dir_flags | OFlags::NOFOLLOW, Mode::empty())?;
+    }
+    Err(std::io::Error::other("empty path"))
 }
 
-/// Opens `path` read-only; a symlink (reparse point) is opened itself, not
-/// its target (`FILE_FLAG_OPEN_REPARSE_POINT`), so the caller's file-type
-/// check on the handle refuses it.
+/// Opens `root/relative` read-only; a final symlink (reparse point) is
+/// opened itself, not its target (`FILE_FLAG_OPEN_REPARSE_POINT`), so the
+/// caller's file-type check on the handle refuses it. Gap: a parent
+/// directory swapped for a link or junction after the snapshot is still
+/// followed (std has no per-component no-follow open here).
 ///
 /// # Errors
-/// When `path` cannot be opened.
+/// When the file cannot be opened.
 #[cfg(windows)]
-fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+fn open_no_follow(root: &Path, relative: &Path) -> std::io::Result<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
     /// Win32 `FILE_FLAG_OPEN_REPARSE_POINT` (winbase.h).
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
+        .open(root.join(relative))
 }
 
-/// Opens `path` read-only. No portable no-follow open here: the caller's
-/// check on the handle sees the target's type, not the link's.
+/// Opens `root/relative` read-only. No portable no-follow open here: the
+/// caller's check on the handle sees the target's type, not the link's.
 ///
 /// # Errors
-/// When `path` cannot be opened.
+/// When the file cannot be opened.
 #[cfg(not(any(unix, windows)))]
-fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
-    std::fs::File::open(path)
+fn open_no_follow(root: &Path, relative: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(root.join(relative))
 }
 
 /// Creates `dest`'s parent directories and checks that they resolve inside

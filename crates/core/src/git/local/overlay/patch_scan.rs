@@ -4,10 +4,11 @@
 //!
 //! Only header lines matter. With `--no-renames` each file section starts
 //! with `diff --git a/<path> b/<path>` (the same path twice, C-quoted by git
-//! when it holds special bytes), and a symlink is created by a `new mode
-//! 120000` or `new file mode 120000` line. No other patch line can start
-//! like these: content lines start with ` `, `+`, `-` or `\`, and base85
-//! binary lines contain no space.
+//! when it holds special bytes). A section leaves a symlink when it has a
+//! `new mode 120000` or `new file mode 120000` line, or, for a link that
+//! stays a link (retargeted), an `index <old>..<new> 120000` line. No other
+//! patch line can start like these: content lines start with ` `, `+`, `-`
+//! or `\`, and base85 binary lines contain no space.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -23,6 +24,13 @@ const DIFF_HEADER: &[u8] = b"diff --git ";
 /// The mode lines that make the current file a symlink.
 const SYMLINK_MODE_LINES: [&[u8]; 2] = [b"new mode 120000", b"new file mode 120000"];
 
+/// The start of a blob-id line; it ends with the mode when the mode is
+/// unchanged.
+const INDEX_LINE: &[u8] = b"index ";
+
+/// The end of an `index` line of a link that stays a link.
+const SYMLINK_INDEX_SUFFIX: &[u8] = b" 120000";
+
 /// Longest header line accepted (a path is far shorter); longer content
 /// lines are only skipped.
 const MAX_LINE: usize = 64 * 1024;
@@ -36,7 +44,7 @@ pub(super) struct PatchScan {
     /// Distinct paths with a file section (a typechange's delete + add is
     /// one path).
     pub paths: HashSet<PathBuf>,
-    /// Paths the patch makes symlinks.
+    /// Paths the patch leaves as symlinks (created, or retargeted).
     pub symlinks: HashSet<PathBuf>,
 }
 
@@ -113,7 +121,7 @@ impl Scanner {
                 })?;
             self.scan.paths.insert(path.clone());
             self.current = Some(path);
-        } else if SYMLINK_MODE_LINES.contains(&line) {
+        } else if is_symlink_line(line) {
             let path = self
                 .current
                 .clone()
@@ -122,6 +130,13 @@ impl Scanner {
         }
         Ok(())
     }
+}
+
+/// Whether `line` says the current section leaves a symlink (see the
+/// module docs).
+fn is_symlink_line(line: &[u8]) -> bool {
+    SYMLINK_MODE_LINES.contains(&line)
+        || (line.starts_with(INDEX_LINE) && line.ends_with(SYMLINK_INDEX_SUFFIX))
 }
 
 /// Scans the patch file at `path`.
@@ -257,6 +272,12 @@ mod tests {
         diff --git \"a/sp ace\\303\\251\\t\" \"b/sp ace\\303\\251\\t\"\n\
         old mode 100644\n\
         new mode 120000\n\
+        diff --git a/l b/l\n\
+        index 2e65efe2a145dda7ee51d1741299f848e5bf752e..63d8dbd40c23542e740659a7168a0ce3138ea748 120000\n\
+        --- a/l\n\
+        +++ b/l\n\
+        diff --git a/f b/f\n\
+        index 2e65efe..63d8dbd 100644\n\
         diff --git a/s.sh b/s.sh\n\
         old mode 100644\n\
         new mode 100755";
@@ -267,10 +288,14 @@ mod tests {
             let scanned = scan(PATCH, size).expect("scan");
             assert_eq!(
                 scanned.paths,
-                set(&["m", "sp ace\u{e9}\t", "s.sh"]),
+                set(&["m", "sp ace\u{e9}\t", "l", "f", "s.sh"]),
                 "{size}"
             );
-            assert_eq!(scanned.symlinks, set(&["m", "sp ace\u{e9}\t"]), "{size}");
+            assert_eq!(
+                scanned.symlinks,
+                set(&["m", "sp ace\u{e9}\t", "l"]),
+                "{size}"
+            );
         }
     }
 
