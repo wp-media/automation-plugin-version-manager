@@ -7,9 +7,12 @@
 //! accepts every reason the CLI would ask about — `replace` (`ifInstalled:
 //! 'replace'` replaces files), `uninstall` (`'reinstall'` removes the
 //! plugin's data and files first), `switch` (`activate` switches an active
-//! sibling off unless `keepSiblings`) and `network_restore` (a reinstall
-//! re-activates network-wide a plugin that was active on one site of a
-//! multisite). `dryRun: true` returns the plan, which shows each of them.
+//! sibling off unless `keepSiblings`), `network_switch` (on a multisite, a
+//! switch beyond this site: a network-active sibling, or a network
+//! activation's sibling on the other sites that activated it) and
+//! `network_restore` (a reinstall re-activates network-wide a plugin that
+//! was active on one site of a multisite). `dryRun: true` returns the plan,
+//! which shows each of them.
 //!
 //! `apvm.installBuild()` (P8.7, [`crate::sites_install_build`]) reads the
 //! same flags ([`read_flags`], [`call_in`]) and installs a build's packages

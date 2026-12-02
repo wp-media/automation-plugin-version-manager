@@ -3,11 +3,11 @@ import { JsIfInstalled, SiteManager } from '../index.js';
 import type { JsPlanReport, JsReport } from '../index.js';
 import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { chmod, mkdir, writeFile } from 'node:fs/promises';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import { crc32 } from 'node:zlib';
 import { removeBestEffort } from './cleanup.js';
 import { CLEAN_EXIT, exitOf, PROCESS_PRELUDE, runStrictNode, stopAll } from './processes.js';
-import { FAKES, LAB_CALL_WORST_MS, Lab, missingTool, recorder, rejection, settle } from './sites-lab.js';
+import { FAKES, isRunLogOf, LAB_CALL_WORST_MS, Lab, missingTool, recorder, rejection, settle } from './sites-lab.js';
 
 // SiteManager.install() (plan §11, P8.4), hermetically: each test gets its
 // own site (fake-wp's `plugins` state, folders on disk) and its own lock and
@@ -208,7 +208,11 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
     const log = readFileSync(result.log!, 'utf8');
     expect(log).toContain(`package 1: zips[0] '${child}' slug child variant — version 1.0 size `);
     expect(log).toContain(`package 2: zips[1] '${parent}' slug parent variant — version 1.0 size `);
-    expect(readdirSync(logDir).filter((f) => f.endsWith('-install.log'))).toHaveLength(2);
+    // Each run kept its own log (a same-second second run's is `-install-2.log`).
+    const logs = [basename(plan.log!), basename(result.log!)];
+    expect(new Set(logs).size).toBe(2);
+    expect(logs.every((f) => isRunLogOf(f, 'install'))).toBe(true);
+    expect(readdirSync(logDir).sort()).toStrictEqual(logs.sort());
     await settle();
     expect(events[0].type).toBe('run_started');
     expect(events.at(-1)?.type).toBe('run_finished');
@@ -255,6 +259,28 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('Site
     expect(lab.wpPlugins(name)).toBe('alpha active\n');
     expect(readdirSync(tmp)).toStrictEqual([]);
   }, installTest(5));
+
+  it('activate with network: true widens a site activation on replace and on reinstall', async () => {
+    const shop = { sites: ['shop'] };
+    for (const ifInstalled of [JsIfInstalled.Replace, JsIfInstalled.Reinstall]) {
+      // The main site of a network, alpha active on it alone, no other site.
+      const { name, manager } = await fresh('alpha active\n', { multisite: true });
+      await writeFile(lab.path(`${name}/.fake-wp/network-only`), '');
+      await writeFile(lab.path(`${name}/.fake-wp/subsites`), '');
+      const zips = [await pluginZip('alpha')];
+      const options = { zips, ifInstalled, activate: true, network: true, healthCheck: false };
+      const result = asResult(await manager.install(shop, options));
+      expect(result.ok).toBe(true);
+      const item = result.sites[0].items[0];
+      expect(item.outcome).toBe('done');
+      // Activated on request, network-wide (not kept or restored on this site).
+      expect(changes(name).at(-1)).toMatch(/^plugin activate alpha .*--network/);
+      expect(lab.wpPlugins(name)).toBe('alpha active-network\n');
+    }
+    // Two installs, the reinstall with the multisite reads (the network
+    // before the plan and again before its uninstall): measured 107 s in
+    // all under load, so a third call's worth of margin.
+  }, installTest(3));
 
   it('DISALLOW_FILE_MODS blocks an install (file_mods_disallowed) unless allowFileMods', async () => {
     const { name, tmp, manager } = await fresh('', { disallow_file_mods: true });

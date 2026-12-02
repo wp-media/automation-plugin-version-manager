@@ -118,6 +118,9 @@ pub(crate) enum Expect {
     Active(ActivationScope),
     /// Active in any scope (before a boot check).
     AnyActive,
+    /// Inactive, or active on this site alone: what a network activation
+    /// may start from (`--network` over a site activation widens it).
+    BelowNetwork,
     /// Installed as a regular plugin, in any status.
     AnyRegular,
     /// Activated on its own by this site of the network.
@@ -164,6 +167,10 @@ impl Expect {
             Self::Inactive => *status == PluginStatus::Inactive,
             Self::Active(scope) => ActivationScope::of(status) == Some(*scope),
             Self::AnyActive => ActivationScope::of(status).is_some(),
+            Self::BelowNetwork => {
+                *status == PluginStatus::Inactive
+                    || ActivationScope::of(status) == Some(ActivationScope::Site)
+            }
             Self::AnyRegular => status.is_regular(),
             Self::ActiveOnSubsite(_) | Self::InactiveOnSubsite(_) => false,
             Self::Package {
@@ -192,6 +199,7 @@ impl std::fmt::Display for Expect {
             Self::Active(ActivationScope::Site) | Self::AnyActive => ("active", None),
             Self::Active(ActivationScope::Network) => ("network-active", None),
             Self::AnyRegular => ("installed", None),
+            Self::BelowNetwork => ("inactive or active", None),
             Self::ActiveOnSubsite(id) => return write!(f, "active on site {id}"),
             Self::InactiveOnSubsite(id) => return write!(f, "not active on site {id}"),
             Self::Package {
@@ -220,7 +228,9 @@ impl std::fmt::Display for Expect {
 }
 
 /// The state step `action` must find (plan §6.4 drift): the read that
-/// verified the previous step, or the apply's first read, must show it.
+/// verified the previous step, or the apply's first read, must show it. A
+/// network activation also starts from a site activation (`--network`
+/// widens it, P10.2).
 ///
 /// # Arguments
 ///
@@ -230,6 +240,10 @@ impl std::fmt::Display for Expect {
 pub(crate) fn expect_before(action: &Action, verify: Verify) -> Expect {
     match action {
         Action::Deactivate { scope, .. } => Expect::Active(*scope),
+        Action::Activate {
+            scope: ActivationScope::Network,
+            ..
+        } => Expect::BelowNetwork,
         Action::Activate { .. }
         | Action::Uninstall { .. }
         | Action::Reset { .. }

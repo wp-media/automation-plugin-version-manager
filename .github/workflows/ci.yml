@@ -219,7 +219,7 @@ jobs:
       - name: Build the SSH transport, probe, staging, ownership, lock, install, multisite, wp run and CLI E2E tests
         run: |
           cargo test -p apvm-sites --locked --test ssh_e2e --test probe_e2e --test staging_e2e --test ownership_e2e --test lock_e2e --test install_e2e --test multisite_e2e --test run_e2e --no-run
-          cargo test -p apvm --locked --test cli_remote_e2e --test cli_wp_e2e --test cli_wp_remove_e2e --test cli_wp_install_e2e --test cli_ownership_e2e --test cli_wp_run_e2e --no-run
+          cargo test -p apvm --locked --test cli_remote_e2e --test cli_wp_e2e --test cli_wp_remove_e2e --test cli_wp_install_e2e --test cli_ownership_e2e --test cli_wp_run_e2e --test cli_wp_multisite_e2e --no-run
       - name: Start harness
         run: tests/e2e/sites/harness.sh up
       - name: Verify ground truth
@@ -311,8 +311,9 @@ jobs:
       # each site's own activations as the snippets read them, a deactivation
       # on a subsite through `--url`, the URL WordPress routes (not `home`),
       # a network deactivation leaving the site's own activation, a site
-      # administrator refused as the WordPress user (not a super admin),
-      # mutations still blocked. Tests reset `multi` with `harness.sh reset`.
+      # administrator refused as the WordPress user (not a super admin), a
+      # network-only plugin network-activated, an uninstall deactivating on
+      # sub1 first. Tests reset `multi` with `harness.sh reset`.
       - name: Multisite E2E
         run: |
           harness_env=$(tests/e2e/sites/harness.sh env)
@@ -367,6 +368,18 @@ jobs:
           eval "$harness_env"
           test "${APVM_E2E_SITES:-}" = 1
           cargo test -p apvm --locked --test cli_wp_install_e2e
+      # `apvm wp` on the multisite `multi` (plan P10.2): a network-only plugin
+      # network-activated without --network, an uninstall deactivating on
+      # sub1 first (files and sub1's activation gone). Its build test (a
+      # network-only BackWPup release asked again once bound) needs the
+      # network and a token (APVM_E2E_BUILD=1), so it is skipped here. Each
+      # test resets `multi` before and after.
+      - name: CLI multisite E2E
+        run: |
+          harness_env=$(tests/e2e/sites/harness.sh env)
+          eval "$harness_env"
+          test "${APVM_E2E_SITES:-}" = 1
+          cargo test -p apvm --locked --test cli_wp_multisite_e2e
       # `apvm wp ownership [--fix]`, `wp status --ownership` and `site unlock`
       # (plan P7.4): an FTP-style tree reported then repaired without root, a
       # foreign owner reported with the gated administrator command and its

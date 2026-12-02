@@ -795,6 +795,131 @@ fn a_new_reason_stops_the_run_unless_allowed() {
     assert_eq!(restore("shop", "a").kind(), "network_restore");
 }
 
+#[test]
+fn switches_beyond_a_site_are_network_switch_reasons() {
+    // A multisite where BackWPup free is network-active: activating pro
+    // on the site switches free off network-wide.
+    let mut input = site(
+        "net",
+        &[
+            ("backwpup/backwpup.php", "active-network", "5.0"),
+            ("backwpup-pro/backwpup.php", "inactive", "5.0"),
+        ],
+    );
+    input.facts.multisite = true;
+    let output = |json: &'static str| CommandOutput::new(0, json.as_bytes(), b"");
+    let network = r#"{"current":1,"sites":[{"id":1,"url":"http://n.test/","active_hex":[]}]}"#;
+    input.subsites = Some(
+        parse::subsite_activations(&output(network))
+            .expect("read")
+            .value,
+    );
+    let request = OperationRequest::Activate {
+        plugins: apvm_sites::ops::model::PluginSelection::Slugs(vec![
+            Slug::new("backwpup-pro").expect("slug"),
+        ]),
+        activation: Activation {
+            network: false,
+            keep_siblings: false,
+        },
+        health_check: false,
+    };
+    let plan = apvm_sites::ops::plan::plan(
+        request,
+        PlanOptions::default(),
+        &known_hints(),
+        std::slice::from_ref(&input),
+    )
+    .expect("plan");
+    let switch = BindConfirmation::NetworkSwitch {
+        site: "net".into(),
+        sibling: Slug::new("backwpup").expect("slug"),
+    };
+    assert_eq!(
+        site_reasons(plan.sites()).into_iter().collect::<Vec<_>>(),
+        std::slice::from_ref(&switch)
+    );
+    assert_eq!(switch.kind(), "network_switch");
+    assert_eq!(
+        switch.to_string(),
+        "site 'net' switches 'backwpup' off beyond itself (network-wide, or on other sites \
+         of the network)"
+    );
+    // The same switch on a single site is not one.
+    input.facts.multisite = false;
+    input.plugins = list(&[
+        ("backwpup/backwpup.php", "active", "5.0"),
+        ("backwpup-pro/backwpup.php", "inactive", "5.0"),
+    ]);
+    let request = OperationRequest::Activate {
+        plugins: apvm_sites::ops::model::PluginSelection::Slugs(vec![
+            Slug::new("backwpup-pro").expect("slug"),
+        ]),
+        activation: Activation::default(),
+        health_check: false,
+    };
+    let plan =
+        apvm_sites::ops::plan::plan(request, PlanOptions::default(), &known_hints(), &[input])
+            .expect("plan");
+    assert!(site_reasons(plan.sites()).is_empty());
+}
+
+#[test]
+fn a_build_bound_network_only_adds_its_network_switch() {
+    // BackWPup free is active on its own on site 2 of the network; pro
+    // (pro-en) is installed from a build with `--activate`. Unbound, it is
+    // a site activation: no switch beyond the site. The bound package is
+    // network-only: its activation switches free off on site 2 too.
+    let mut input = site("net", &[("backwpup/backwpup.php", "inactive", "5.0")]);
+    input.facts.multisite = true;
+    let network = r#"{"current":1,"sites":[{"id":1,"url":"http://n.test/","active_hex":[]},{"id":2,"url":"http://n.test/two/","active_hex":["6261636b777075702f6261636b777075702e706870"]}]}"#;
+    input.subsites = Some(
+        parse::subsite_activations(&CommandOutput::new(0, network.as_bytes(), b""))
+            .expect("read")
+            .value,
+    );
+    let request = OperationRequest::Install {
+        sources: select_in(&known_hints(), "backwpup", &["pro-en"])
+            .expect("selection")
+            .sources,
+        policy: IfInstalled::Fail,
+        activate: Some(Activation::default()),
+        health_check: false,
+    };
+    let unbound = plan(request, PlanOptions::default(), &known_hints(), &[input]).expect("plan");
+    assert!(
+        unbound.is_complete(),
+        "{:?}",
+        unbound.sites()[0].pending_reads
+    );
+    let confirmed = ConfirmedReasons::of(&unbound);
+    assert_eq!(confirmed, ConfirmedReasons::default());
+    let dir = private_dir().expect("dir");
+    let path = dir.path().join("backwpup-pro.zip");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).expect("create zip"));
+    let main =
+        "<?php\n/**\n * Plugin Name: BackWPup Pro\n * Version: 5.1.0\n * Network: true\n */\n";
+    for (name, text) in [("backwpup.php", main), PRO_EN_MARKER] {
+        zip.start_file(format!("backwpup-pro/{name}"), SimpleFileOptions::default())
+            .expect("start file");
+        zip.write_all(text.as_bytes()).expect("write file");
+    }
+    zip.finish().expect("finish zip");
+    let package = PluginPackage::inspect(path, &known_hints()).expect("a package");
+    let bound = unbound.bind(vec![package]).expect("bound");
+    assert_eq!(
+        confirmed.added(&bound),
+        [BindConfirmation::NetworkSwitch {
+            site: "net".into(),
+            sibling: Slug::new("backwpup").expect("slug"),
+        }]
+    );
+    // The bind gate refuses it unless the request allows it.
+    let error = deploy_error(check_added(confirmed.added(&bound), false));
+    assert_eq!(error.code(), "confirmation_required");
+    assert!(check_added(confirmed.added(&bound), true).is_ok());
+}
+
 /// [`bind_gated`] of a real WP Rocket plan whose reasons are `before`
 /// while it is unbound and `after` once `bind` ran: by when it is asked,
 /// not by how often, so a gate reading both from the bound plan fails.
@@ -1008,6 +1133,38 @@ fn real_manager(plugins: &[(&str, &str)]) -> (SiteManager, FakeSite) {
     (manager, site)
 }
 
+/// [`real_manager`] over the main site of a multisite network.
+fn real_multisite_manager(plugins: &[(&str, &str)]) -> (SiteManager, FakeSite) {
+    let site = FakeSite::multisite(plugins);
+    site.queue_probes(1);
+    let manager = test_support::manager(&[("shop", &site)], known_hints()).expect("manager");
+    (manager, site)
+}
+
+/// Built packages of one network-only (`Network: true`) zip of `folder`,
+/// in a private directory.
+fn network_only_built(folder: &str) -> BuiltPackages {
+    let dir = private_dir().expect("dir");
+    let path = dir.path().join(format!("{folder}.zip"));
+    let file = std::fs::File::create(&path).expect("create zip");
+    let mut zip = zip::ZipWriter::new(file);
+    let main = "<?php\n/**\n * Plugin Name: Demo\n * Version: 1.0.0\n * Network: true\n */\n";
+    zip.start_file(
+        format!("{folder}/{folder}.php"),
+        SimpleFileOptions::default(),
+    )
+    .expect("start file");
+    zip.write_all(main.as_bytes()).expect("write file");
+    zip.finish().expect("finish zip");
+    let package = PluginPackage::inspect(path, &known_hints()).expect("a package");
+    assert!(package.headers().network, "network-only");
+    BuiltPackages {
+        packages: vec![package],
+        output: output_with(Vec::new()),
+        dir,
+    }
+}
+
 /// The position of `op` in `ops`.
 fn position(ops: &[String], op: &str) -> usize {
     let found = ops.iter().position(|seen| seen == op);
@@ -1109,6 +1266,48 @@ async fn a_reinstall_runs_through_the_real_manager_after_its_owner_check() {
     let uninstall = position(&ops, "uninstall wp-rocket");
     assert!(check < position(&ops, "stage create"), "{ops:?}");
     assert!(uninstall < position(&ops, "install wp-rocket"), "{ops:?}");
+}
+
+#[tokio::test]
+async fn a_network_only_build_bound_on_a_multisite_is_refused_unless_allowed() {
+    // WP Rocket is active on the main site alone; the reinstall restores
+    // the activation, and only the built package says it is network-only:
+    // binding adds `network_restore` after the plan was confirmed (P8.5).
+    let request = rocket_request().policy(IfInstalled::Reinstall);
+    let (manager, site) = real_multisite_manager(&[("wp-rocket", "active")]);
+    let calls = Calls::default();
+    let packager = FakePackager::returning(Ok(network_only_built("wp-rocket")), &calls);
+    let error = deploy_error(install_rocket(&manager, &packager, &request).await);
+    assert_eq!(error.code(), "confirmation_required");
+    let DeployError::ConfirmationRequired { reasons } = error else {
+        panic!("expected confirmation_required, got {error:?}");
+    };
+    assert_eq!(reasons, [restore("shop", "wp-rocket")]);
+    // Refused before the apply: nothing staged or changed.
+    assert_eq!(asked(&calls), ["make"]);
+    assert_eq!(site.status("wp-rocket"), "active");
+    let ops = site.ops();
+    assert!(
+        !ops.iter()
+            .any(|op| op.starts_with("stage") || op.starts_with("uninstall")),
+        "{ops:?}"
+    );
+    // Allowed: applied, the activation restored network-wide.
+    let (manager, site) = real_multisite_manager(&[("wp-rocket", "active")]);
+    let packager =
+        FakePackager::returning(Ok(network_only_built("wp-rocket")), &calls).probing(&site);
+    let request = request.allow_bind_confirmations(true);
+    let outcome = install_rocket(&manager, &packager, &request)
+        .await
+        .expect("outcome");
+    assert!(outcome.report.ok(), "{:?}", outcome.report);
+    assert_eq!(outcome.report.sites[0].items[0].outcome, Outcome::Done);
+    assert_eq!(site.status("wp-rocket"), "active-network");
+    let ops = site.ops();
+    assert!(
+        position(&ops, "uninstall wp-rocket") < position(&ops, "install wp-rocket"),
+        "{ops:?}"
+    );
 }
 
 #[tokio::test]
