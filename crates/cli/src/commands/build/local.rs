@@ -134,9 +134,26 @@ mod tests {
         relative
     }
 
+    /// Whether git sees `dir` inside a work tree (a temp dir under a
+    /// repository would make "outside any repository" tests meaningless).
+    fn inside_a_work_tree(dir: &Path) -> bool {
+        std::process::Command::new("git")
+            .args(["rev-parse", "--is-inside-work-tree"])
+            .current_dir(dir)
+            .output()
+            .is_ok_and(|out| out.status.success())
+    }
+
     #[tokio::test]
     async fn open_refuses_a_directory_outside_any_repository() {
         let dir = tempfile::TempDir::new().expect("temp dir");
+        if inside_a_work_tree(dir.path()) {
+            eprintln!(
+                "skipped: the temp dir {} is inside a git work tree",
+                dir.path().display()
+            );
+            return;
+        }
         let Err(error) = open(dir.path(), false).await else {
             panic!("a plain directory is not a repository");
         };

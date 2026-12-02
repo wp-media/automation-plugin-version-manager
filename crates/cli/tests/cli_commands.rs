@@ -334,6 +334,18 @@ fn build_repo_outside_a_repository_fails_before_anything_runs() {
     let sandbox = Sandbox::new();
     let plain = sandbox.scratch().join("plain");
     std::fs::create_dir(&plain).expect("plain dir");
+    let inside = Command::new("git")
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .current_dir(&plain)
+        .output()
+        .is_ok_and(|out| out.status.success());
+    if inside {
+        eprintln!(
+            "skipped: the temp dir {} is inside a git work tree",
+            plain.display()
+        );
+        return;
+    }
     let plain_arg = plain.to_str().expect("UTF-8 temp path");
     let out = sandbox.run(&["build", "wp-rocket", "HEAD", "out", "--repo", plain_arg]);
     assert_exit(&out, 1);

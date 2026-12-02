@@ -461,8 +461,8 @@ URLs read, with a strict grammar so the host is the one git connects to: `https:
 `BuildRequest::new(project, git_ref, out).local(Some(LocalSource::new(dir).uncommitted(bool)))` builds `git_ref` from a local clone (`commands::local_build`, plan §4):
 
 1. `LocalRepo::open(dir)` → `resolve(git_ref)` (local refs only) → `ReferenceResolved` (a `Branch`/`Tag`/`Commit` `ResolvedRef`, never a fork).
-2. `trust` + `ensure_local_approved` with the request's `fork_approval`: an unapproved untrusted repository is `Error::LocalRepoNotTrusted`, before anything is cloned or run.
-3. With `uncommitted`: the ref must be `HEAD`'s commit (else `Error::LocalRepo`, nothing cloned), then `snapshot()`; skipped paths are reported as `Warning`s.
+2. With `uncommitted`: the ref must be `HEAD`'s commit (else `Error::LocalRepo`), checked before any approval question. A `ForkApproval::Commit` must name the resolved commit even for a trusted repository (else `Error::LocalRepo` "changed since you approved it (a → b)": the ref moved after the approval).
+3. `trust` + `ensure_local_approved` with the request's `fork_approval`: an unapproved untrusted repository is `Error::LocalRepoNotTrusted`, before anything is cloned or run. With `uncommitted`: `HEAD` re-checked, then `snapshot()`; skipped paths are reported as `Warning`s.
 4. `BuildWorkspace::with_repo_name(project, root, project.repo, None)` + `restrict_to_owner()` + `clone_local` (`Clone` phase), then `check_out_in` (`Checkout` phase), `Overlay::apply` (always with `uncommitted`, even empty: it re-checks every symlink) with its `OverlayStats::summary()` `Warning`.
 5. Identity check: every `Builder::identity_files()` must be a file in the checkout, else `Error::LocalRepo` "…is not a <project> repository"; an empty list is refused too.
 6. Version resolution, optional version override, build and collect to `output_dir` (shared with registry builds: `commands::checked_out`). An approved untrusted repository builds without `CREDENTIAL_ENV_VARS`.

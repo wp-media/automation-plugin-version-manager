@@ -179,7 +179,7 @@ pub(crate) fn is_cacheable(resolved: &ResolvedRef) -> bool {
 ///
 /// * `approved` - The approved commit, as the caller gave it
 /// * `current` - The resolved head commit, when known
-fn approves(approved: &str, current: Option<&str>) -> bool {
+pub(crate) fn approves(approved: &str, current: Option<&str>) -> bool {
     current.is_some_and(|current| is_full_sha(current) && approved.eq_ignore_ascii_case(current))
 }
 

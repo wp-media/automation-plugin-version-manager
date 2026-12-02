@@ -220,7 +220,8 @@ pub struct SourceArgs {
     pub variants: Option<Vec<String>>,
 
     /// Bypass the artifact cache for this build (still builds and warms the
-    /// cache unless caching is disabled in config)
+    /// cache unless caching is disabled in config; no effect with `apvm
+    /// build --repo`, never cached)
     #[arg(long)]
     pub no_cache: bool,
 }
@@ -567,7 +568,7 @@ impl BuildArgs {
     /// now in the cache. The per-artifact label distinguishes what was already
     /// cached (`reused`) from what had to be `built` or `downloaded` to warm it.
     fn print_warm_summary(result: &apvm_core::BuildOutput) {
-        println!("Cache warmed: {}", printable(&result.description()));
+        println!("Cache warmed: {}", summary_description(result));
         println!("  Commit:  {}", result.commit_short);
         println!("  Version: {}", result.result.version);
         Self::print_version_override(result);
@@ -701,10 +702,7 @@ pub(crate) fn spinner_event(sp: &ProgressBar, event: &BuildEvent, reference: &dy
 /// * `result` - The build's output
 pub(crate) fn build_summary(result: &apvm_core::BuildOutput) -> String {
     let suffix = result.local.as_ref().map(local::suffix).unwrap_or_default();
-    let mut text = format!(
-        "Build complete: {}{suffix}\n",
-        printable(&result.description())
-    );
+    let mut text = format!("Build complete: {}{suffix}\n", summary_description(result));
     text.push_str(&format!("  Commit:  {}\n", result.commit_short));
     text.push_str(&format!("  Version: {}\n", result.result.version));
     if let Some(line) = version_override_line(result) {
@@ -745,6 +743,23 @@ fn version_override_line(result: &apvm_core::BuildOutput) -> Option<String> {
         vo.sites.join(", ")
     );
     Some(color::paint(&msg, Color::Cyan))
+}
+
+/// What was built, escaped, for the summary's first line:
+/// [`BuildOutput::description`](apvm_core::BuildOutput::description)
+/// (`branch 'develop' @ 3fb4102`), except that a commit reference, whose
+/// description already shows its SHA, gets no ` @ <sha>` again (`commit
+/// 3fb4102`, as [`reference_line`] does).
+///
+/// # Arguments
+///
+/// * `result` - The build's output
+fn summary_description(result: &apvm_core::BuildOutput) -> String {
+    let description = match result.resolved_ref.source {
+        RefSource::Commit(_) => result.resolved_ref.detailed_description(),
+        _ => result.description(),
+    };
+    printable(&description)
 }
 
 /// One-line, human-readable form of a resolved reference for the pre-build
@@ -1397,6 +1412,21 @@ mod tests {
         assert!(
             text.starts_with("Build complete: branch 'develop' @ 3fb4102 (local: /src/backwpup)\n"),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn build_summary_of_a_commit_shows_its_sha_once() {
+        let mut built = output(Some(local_origin(false)));
+        built.resolved_ref = resolved(
+            RefSource::Commit(built.commit.clone()),
+            &built.commit.clone(),
+            Some(&built.commit.clone()),
+        );
+        let text = build_summary(&built);
+        assert_eq!(
+            text.lines().next(),
+            Some("Build complete: commit 3fb4102 (local: /src/backwpup)")
         );
     }
 
