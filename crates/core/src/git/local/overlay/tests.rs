@@ -362,8 +362,8 @@ async fn an_unstaged_typechange_to_an_absolute_link_is_refused() {
     let reason = snapshot_refusal(src.path()).await;
     assert_eq!(
         reason,
-        "has uncommitted symlinks pointing outside it or into .git: 'm' (the build would \
-         package their targets' content); commit, remove or replace them"
+        "has uncommitted symlinks pointing outside it, into .git or nowhere: 'm' (the \
+         build would package their targets' content); commit, remove or replace them"
     );
 }
 
@@ -383,7 +383,8 @@ async fn staged_links_out_of_the_tree_or_into_git_are_refused() {
     let reason = snapshot_refusal(src.path()).await;
     assert!(
         reason.starts_with(
-            "has uncommitted symlinks pointing outside it or into .git: 'abs', 'cfg', 'sub/esc' "
+            "has uncommitted symlinks pointing outside it, into .git or nowhere: 'abs', \
+             'cfg', 'sub/esc' "
         ),
         "{reason}"
     );
@@ -444,13 +445,114 @@ async fn a_changed_submodule_is_left_out_with_a_warning() {
 }
 
 #[test]
-fn content_git_drops_an_inherited_git_diff_opts() {
+fn content_git_drops_inherited_diff_and_pathspec_settings() {
     let cmd = tracked::content_git(Path::new("."));
-    let removed = cmd
-        .as_std()
-        .get_envs()
-        .any(|(key, value)| key == "GIT_DIFF_OPTS" && value.is_none());
-    assert!(removed);
+    for var in [
+        "GIT_DIFF_OPTS",
+        "GIT_LITERAL_PATHSPECS",
+        "GIT_GLOB_PATHSPECS",
+        "GIT_NOGLOB_PATHSPECS",
+        "GIT_ICASE_PATHSPECS",
+    ] {
+        let removed = cmd
+            .as_std()
+            .get_envs()
+            .any(|(key, value)| key == var && value.is_none());
+        assert!(removed, "{var} is kept");
+    }
+}
+
+/// `secret` next to the work tree, and the outside directory holding both.
+fn source_beside_a_secret() -> (TempDir, PathBuf) {
+    let parent = TempDir::new().expect("temp dir");
+    let root = parent.path().join("repo");
+    std::fs::create_dir(&root).expect("mkdir");
+    write(parent.path(), "secret", b"key");
+    git(&root, &["init", "--quiet"], DATE);
+    git(&root, &["config", "core.autocrlf", "false"], DATE);
+    write(&root, "m", b"m\n");
+    git(&root, &["add", "m"], DATE);
+    git(&root, &["commit", "-qm", "c1"], DATE);
+    (parent, root)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_chain_of_links_escaping_through_a_dot_link_is_refused() {
+    let (_parent, root) = source_beside_a_secret();
+    std::os::unix::fs::symlink(".", root.join("d")).expect("symlink");
+    std::os::unix::fs::symlink("d/../secret", root.join("x")).expect("symlink");
+    git(&root, &["add", "d", "x"], DATE);
+    let reason = snapshot_refusal(&root).await;
+    assert!(reason.contains(" nowhere: 'x' "), "{reason}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_escaping_through_a_committed_dot_link_is_refused() {
+    let (_parent, root) = source_beside_a_secret();
+    std::os::unix::fs::symlink(".", root.join("d")).expect("symlink");
+    git(&root, &["add", "d"], DATE);
+    git(&root, &["commit", "-qm", "c2"], DATE);
+    std::os::unix::fs::symlink("d/../secret", root.join("x")).expect("symlink");
+    git(&root, &["add", "x"], DATE);
+    let reason = snapshot_refusal(&root).await;
+    assert!(reason.contains(" nowhere: 'x' "), "{reason}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_deep_chain_escaping_the_tree_is_refused() {
+    let (_parent, root) = source_beside_a_secret();
+    std::os::unix::fs::symlink(".", root.join("d")).expect("symlink");
+    std::os::unix::fs::symlink("d/d/d/d/../../../../secret", root.join("x")).expect("symlink");
+    git(&root, &["add", "d", "x"], DATE);
+    let reason = snapshot_refusal(&root).await;
+    assert!(reason.contains(" nowhere: 'x' "), "{reason}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_dangling_link_is_refused() {
+    let src = source();
+    std::os::unix::fs::symlink("missing", src.path().join("dangling")).expect("symlink");
+    git(src.path(), &["add", "dangling"], DATE);
+    let reason = snapshot_refusal(src.path()).await;
+    assert!(reason.contains(" nowhere: 'dangling' "), "{reason}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_to_the_root_itself_is_replayed() {
+    let src = source();
+    std::os::unix::fs::symlink(".", src.path().join("here")).expect("symlink");
+    git(src.path(), &["add", "here"], DATE);
+    let r = replay(src.path()).await;
+    assert_eq!(
+        std::fs::read_link(r.clone.join("here")).expect("link"),
+        Path::new(".")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_patch_is_private_to_its_owner() {
+    use std::os::unix::fs::PermissionsExt;
+    let src = source();
+    write(src.path(), "m", b"secret edit\n");
+    let overlay = LocalRepo::open(src.path())
+        .await
+        .expect("open")
+        .snapshot()
+        .await
+        .expect("snapshot");
+    let file = &overlay.patch.path;
+    let mode = |p: &Path| std::fs::metadata(p).expect("stat").permissions().mode() & 0o777;
+    assert_eq!(mode(file), 0o600);
+    assert_eq!(mode(file.parent().expect("dir")), 0o700);
+    let dir = file.parent().expect("dir").to_path_buf();
+    drop(overlay);
+    assert!(!dir.exists(), "dropping the overlay removes the patch");
 }
 
 /// Why [`tracked::content_git`] drops `GIT_DIFF_OPTS`: with `-u0` on the

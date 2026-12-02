@@ -4,13 +4,18 @@
 //!
 //! 1. `git diff-index --raw -z` lists the changed paths with their modes,
 //!    without reading any content. Submodules (mode `160000` on either
-//!    side) are excluded from the patch with a warning; an uncommitted
-//!    symlink (new mode `120000`) whose target is absolute, leaves the
-//!    work tree or enters `.git` refuses the snapshot (`git apply` would
-//!    recreate it, and zipping without `-y` packages its target's content).
-//! 2. `git diff-index -p --binary …` writes the patch to the file.
-//! 3. `git diff-index --numstat -z` counts the changed paths (a stat-only
-//!    change, which the raw pass lists, has no entry here or in the patch).
+//!    side) are excluded from the patch with a warning. An uncommitted
+//!    symlink (new mode `120000`) refuses the snapshot unless it resolves,
+//!    physically in the work tree (every link on the way followed), to an
+//!    existing path inside it and outside `.git`: `git apply` recreates it
+//!    and zipping without `-y` packages its target's content. Checking each
+//!    link lexically is not enough: `d -> .` then `x -> d/../secret`.
+//! 2. `git diff-index -p --binary …` streams the patch to a file in a
+//!    private temporary directory (0700, file 0600 on Unix).
+//! 3. The patch is scanned back ([`super::patch_scan`]): its distinct paths
+//!    are the `modified` count (a stat-only change, which the raw pass
+//!    lists, has no section), and every symlink it creates must be one
+//!    step 1 checked (a link made between the passes refuses the snapshot).
 
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -21,7 +26,7 @@ use tokio::io::AsyncReadExt;
 
 use super::{
     C_LOCALE, NO_OPTIONAL_LOCKS, OverlayWarning, entry_path, git_failure, git_stdout,
-    nul_separated, safe_relative, shown,
+    nul_separated, patch_scan, safe_relative, shown,
 };
 use crate::git::local::local_error;
 use crate::{Error, Result};
@@ -59,20 +64,6 @@ const RAW_ARGS: &[&str] = &[
     "--",
 ];
 
-/// `git diff-index` arguments (before the pathspecs) printing one
-/// `added\tdeleted\tpath` record per changed path, NUL-terminated.
-const NUMSTAT_ARGS: &[&str] = &[
-    "diff-index",
-    "--numstat",
-    "-z",
-    "--no-ext-diff",
-    "--no-textconv",
-    "--no-renames",
-    "--no-relative",
-    "HEAD",
-    "--",
-];
-
 /// git's mode for a symbolic link.
 const SYMLINK_MODE: &str = "120000";
 
@@ -87,9 +78,17 @@ const MAX_LINK_FILE: u64 = 4096;
 /// write them into the user's object store).
 const NO_LAZY_FETCH: (&str, &str) = ("GIT_NO_LAZY_FETCH", "1");
 
-/// Default diff options git reads from the environment; an inherited `-u0`
-/// makes a patch `git apply` refuses.
-const DIFF_OPTS_VAR: &str = "GIT_DIFF_OPTS";
+/// Environment variables removed from content-reading commands: default
+/// diff options (an inherited `-u0` makes a patch `git apply` refuses) and
+/// global pathspec modes (an inherited `GIT_LITERAL_PATHSPECS=1` turns the
+/// `:(exclude,literal)` submodule pathspecs into includes).
+pub(super) const DROPPED_ENV_VARS: &[&str] = &[
+    "GIT_DIFF_OPTS",
+    "GIT_LITERAL_PATHSPECS",
+    "GIT_GLOB_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
+];
 
 /// One record of `git diff-index --raw -z --no-renames`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,9 +115,10 @@ pub(super) struct Tracked {
 /// A patch in a private temporary directory, removed when dropped.
 #[derive(Debug)]
 pub(super) struct PatchFile {
-    /// Keeps the directory (mode 0700 on Unix) alive.
+    /// Keeps the directory alive (0700 on Unix; on Windows, in the user's
+    /// own temp directory).
     _dir: tempfile::TempDir,
-    /// The patch file inside it.
+    /// The patch file inside it (0600 on Unix).
     pub path: PathBuf,
     /// Its size.
     pub bytes: u64,
@@ -128,24 +128,26 @@ pub(super) struct PatchFile {
 /// docs for the three passes).
 ///
 /// # Errors
-/// [`Error::LocalRepo`] for an uncommitted symlink pointing outside the
-/// work tree; [`Error::Git`] when git fails or prints what isn't expected;
-/// [`Error::Io`] when the patch file cannot be written.
+/// [`Error::LocalRepo`] for an uncommitted symlink that doesn't resolve
+/// inside the work tree, or one made while reading; [`Error::Git`] when git
+/// fails or prints what isn't expected; [`Error::Io`] when the patch file
+/// cannot be written or read.
 pub(super) async fn capture(root: &Path) -> Result<Tracked> {
     let raw = git_stdout(root, RAW_ARGS).await?;
     let entries = parse_raw(&raw)
         .ok_or_else(|| Error::Git("unexpected git diff-index --raw output".into()))?;
-    refuse_escaping_links(root, &entries).await?;
+    let checked_links = refuse_escaping_links(root, &entries).await?;
     let submodules = submodule_paths(&entries);
     let excludes = submodules
         .iter()
         .map(|p| exclude_pathspec(p))
         .collect::<Vec<_>>();
     let patch = write_patch(root, &excludes).await?;
-    let modified = count_changed_paths(root, &excludes).await?;
+    let scan = patch_scan::scan_file(&patch.path).await?;
+    refuse_unchecked_links(root, &scan.symlinks, &checked_links)?;
     Ok(Tracked {
         patch,
-        modified,
+        modified: scan.paths.len(),
         warnings: submodules
             .into_iter()
             .map(OverlayWarning::Submodule)
@@ -193,13 +195,18 @@ fn exclude_pathspec(path: &Path) -> OsString {
     spec
 }
 
-/// Fails when an uncommitted symlink (not a submodule) points outside the
-/// work tree, naming every such link.
+/// Fails when an uncommitted symlink (not a submodule) doesn't resolve
+/// inside the work tree, naming every such link.
+///
+/// # Returns
+/// The checked symlink paths.
 ///
 /// # Errors
 /// [`Error::LocalRepo`] naming the links; [`Error::Git`] for an unsafe
-/// path; [`Error::Io`] when a link cannot be read.
-async fn refuse_escaping_links(root: &Path, entries: &[RawEntry]) -> Result<()> {
+/// path; [`Error::Io`] when the root or a link's type cannot be read.
+async fn refuse_escaping_links(root: &Path, entries: &[RawEntry]) -> Result<HashSet<PathBuf>> {
+    let canonical_root = tokio::fs::canonicalize(root).await?;
+    let mut checked = HashSet::new();
     let mut escaping = Vec::new();
     for entry in entries {
         if entry.new_mode != SYMLINK_MODE || entry.old_mode == SUBMODULE_MODE {
@@ -211,110 +218,124 @@ async fn refuse_escaping_links(root: &Path, entries: &[RawEntry]) -> Result<()> 
                 shown(&entry.path)
             )));
         };
-        let inside = link_target(root, path)
-            .await?
-            .is_some_and(|target| link_target_inside(path, &target));
-        if !inside {
+        if link_resolves_inside(root, &canonical_root, path).await? {
+            checked.insert(path.to_path_buf());
+        } else {
             escaping.push(path.to_path_buf());
         }
     }
     if escaping.is_empty() {
-        return Ok(());
+        return Ok(checked);
     }
-    Err(escaping_links_error(root, &escaping))
-}
-
-/// [`Error::LocalRepo`] for uncommitted symlinks pointing outside the work
-/// tree.
-fn escaping_links_error(root: &Path, links: &[PathBuf]) -> Error {
-    let names = links
-        .iter()
-        .map(|l| shown(l))
-        .collect::<Vec<_>>()
-        .join(", ");
-    local_error(
+    Err(local_error(
         root,
         format!(
-            "has uncommitted symlinks pointing outside it or into .git: {names} \
+            "has uncommitted symlinks pointing outside it, into .git or nowhere: {} \
              (the build would package their targets' content); commit, remove or \
-             replace them"
+             replace them",
+            names(&escaping)
         ),
-    )
+    ))
 }
 
-/// The target of the symlink at `root/relative`. Where links are checked
-/// out as plain files (`core.symlinks=false`), git stores the target as
-/// the file's content, so that is read instead.
-///
-/// # Returns
-/// The target, or `None` when the plain file is too large or its content
-/// is not a usable path (treated as escaping: fail closed).
+/// Fails when the patch creates a symlink step 1 did not check (made
+/// between the two passes).
 ///
 /// # Errors
-/// [`Error::Io`] when the entry cannot be read.
-async fn link_target(root: &Path, relative: &Path) -> Result<Option<PathBuf>> {
-    let path = root.join(relative);
-    let meta = tokio::fs::symlink_metadata(&path).await?;
-    if meta.file_type().is_symlink() {
-        return Ok(Some(tokio::fs::read_link(&path).await?));
+/// [`Error::LocalRepo`] naming those links.
+fn refuse_unchecked_links(
+    root: &Path,
+    created: &HashSet<PathBuf>,
+    checked: &HashSet<PathBuf>,
+) -> Result<()> {
+    let mut unchecked: Vec<PathBuf> = created.difference(checked).cloned().collect();
+    if unchecked.is_empty() {
+        return Ok(());
     }
-    if !meta.file_type().is_file() || meta.len() > MAX_LINK_FILE {
-        return Ok(None);
-    }
-    Ok(entry_path(&tokio::fs::read(&path).await?))
+    unchecked.sort();
+    Err(local_error(
+        root,
+        format!(
+            "changed while it was being read: {} became symlinks; run the build again",
+            names(&unchecked)
+        ),
+    ))
 }
 
-/// Whether the symlink `link` (relative to the work-tree root) with target
-/// `target` stays inside the work tree after lexical normalization (`..`
-/// resolved against the link's directory), and out of any `.git`
-/// directory. Absolute and rooted targets are outside. Lexical only: links
-/// the target path goes through are not followed (committed ones are
-/// already part of the repository; uncommitted ones are checked
-/// themselves).
-pub(super) fn link_target_inside(link: &Path, target: &Path) -> bool {
-    let mut resolved: Vec<&std::ffi::OsStr> = Vec::new();
-    let parent = link.parent().unwrap_or(Path::new(""));
-    for component in parent.components().chain(target.components()) {
-        match component {
-            Component::Normal(name) if name.eq_ignore_ascii_case(".git") => return false,
-            Component::Normal(name) => resolved.push(name),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if resolved.pop().is_none() {
-                    return false;
-                }
-            }
-            Component::RootDir | Component::Prefix(_) => return false,
+/// `paths` quoted and comma-separated, for messages.
+fn names(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|p| shown(p))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Whether the symlink at `root/relative` resolves, following every link
+/// on the way, to an existing path inside `canonical_root` (see
+/// [`inside_root`]). Where links are checked out as plain files
+/// (`core.symlinks=false`), git stores the target as the file's content,
+/// which is then resolved from the link's directory. A dangling, unreadable
+/// or oversized target is outside (fail closed).
+///
+/// # Errors
+/// [`Error::Io`] when the entry's type cannot be read.
+async fn link_resolves_inside(root: &Path, canonical_root: &Path, relative: &Path) -> Result<bool> {
+    let path = root.join(relative);
+    let meta = tokio::fs::symlink_metadata(&path).await?;
+    let resolved = if meta.file_type().is_symlink() {
+        tokio::fs::canonicalize(&path).await
+    } else {
+        if !meta.file_type().is_file() || meta.len() > MAX_LINK_FILE {
+            return Ok(false);
         }
-    }
-    true
+        let Some(target) = entry_path(&tokio::fs::read(&path).await?) else {
+            return Ok(false);
+        };
+        let base = path.parent().unwrap_or(root);
+        tokio::fs::canonicalize(base.join(target)).await
+    };
+    Ok(resolved.is_ok_and(|target| inside_root(canonical_root, &target)))
+}
+
+/// Whether the canonical path `target` is `canonical_root` or below it, and
+/// not in a `.git` directory (compared case-insensitively).
+pub(super) fn inside_root(canonical_root: &Path, target: &Path) -> bool {
+    target.strip_prefix(canonical_root).is_ok_and(|rest| {
+        rest.components().all(|c| match c {
+            Component::Normal(name) => !name.eq_ignore_ascii_case(".git"),
+            _ => false,
+        })
+    })
 }
 
 /// A `git -C <dir>` command for reading content of the user's repository:
 /// the environment of [`super::git_in`] plus no lazy fetch (a partial
-/// clone's missing blobs are never fetched into it) and no inherited
-/// [`DIFF_OPTS_VAR`].
+/// clone's missing blobs are never fetched into it) and none of
+/// [`DROPPED_ENV_VARS`].
 pub(super) fn content_git(dir: &Path) -> tokio::process::Command {
     let mut cmd = crate::git::tokio_command();
     cmd.env(NO_OPTIONAL_LOCKS.0, NO_OPTIONAL_LOCKS.1)
         .env(C_LOCALE.0, C_LOCALE.1)
         .env(NO_LAZY_FETCH.0, NO_LAZY_FETCH.1)
-        .env_remove(DIFF_OPTS_VAR)
         .arg("-C")
         .arg(dir);
+    for var in DROPPED_ENV_VARS {
+        cmd.env_remove(var);
+    }
     cmd
 }
 
 /// Streams the patch of the work tree at `root` (minus `excludes`) into a
-/// new private temporary file.
+/// new private temporary file (see [`PatchFile`]).
 ///
 /// # Errors
 /// [`Error::Git`] when git cannot run or fails; [`Error::Io`] when the file
 /// cannot be created.
 async fn write_patch(root: &Path, excludes: &[OsString]) -> Result<PatchFile> {
-    let dir = tempfile::Builder::new().prefix("apvm-overlay-").tempdir()?;
+    let dir = private_tempdir()?;
     let path = dir.path().join("uncommitted.patch");
-    let file = tokio::fs::File::create(&path).await?.into_std().await;
+    let file = create_private(&path).await?;
     let mut cmd = content_git(root);
     cmd.args(DIFF_INDEX_ARGS).args(excludes);
     run_to_file(cmd, file).await?;
@@ -324,6 +345,35 @@ async fn write_patch(root: &Path, excludes: &[OsString]) -> Result<PatchFile> {
         path,
         bytes,
     })
+}
+
+/// A new temporary directory only its owner can enter (0700 on Unix; on
+/// Windows the user's temp directory is already private).
+///
+/// # Errors
+/// When it cannot be created.
+fn private_tempdir() -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("apvm-overlay-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir()
+}
+
+/// Creates the new file `path`, readable and writable by its owner only on
+/// Unix (0600).
+///
+/// # Errors
+/// When it exists or cannot be created.
+async fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    Ok(options.open(path).await?.into_std().await)
 }
 
 /// Runs `cmd` with its stdout written to `file` and stdin closed.
@@ -349,32 +399,6 @@ async fn run_to_file(mut cmd: tokio::process::Command, file: std::fs::File) -> R
         return Err(git_failure(&["diff-index"], &stderr));
     }
     Ok(())
-}
-
-/// The number of distinct tracked paths with content or mode changes
-/// (minus `excludes`): a typechange is one path, a rename two.
-///
-/// # Errors
-/// [`Error::Git`] when git fails.
-async fn count_changed_paths(root: &Path, excludes: &[OsString]) -> Result<usize> {
-    let mut cmd = content_git(root);
-    cmd.args(NUMSTAT_ARGS).args(excludes);
-    let out = crate::process::output(&mut cmd)
-        .await
-        .map_err(|e| Error::Git(format!("Failed to execute git: {e}")))?;
-    if !out.status.success() {
-        return Err(git_failure(&["diff-index"], &out.stderr));
-    }
-    Ok(distinct_numstat_paths(&out.stdout))
-}
-
-/// Counts the distinct paths of `--numstat -z --no-renames` records
-/// (`added\tdeleted\tpath`).
-pub(super) fn distinct_numstat_paths(output: &[u8]) -> usize {
-    nul_separated(output)
-        .filter_map(|record| record.splitn(3, |b| *b == b'\t').nth(2))
-        .collect::<HashSet<_>>()
-        .len()
 }
 
 #[cfg(test)]
@@ -439,72 +463,34 @@ mod tests {
     }
 
     #[test]
-    fn link_targets_inside_the_tree_are_accepted() {
-        for (link, target) in [
-            ("l", "m"),
-            ("l", "./m"),
-            ("a/l", "../m"),
-            ("a/b/l", "../../m"),
-            ("a/l", "b/../c"),
-            ("l", "."),
-            ("l", "a/.github/x"),
-        ] {
-            assert!(
-                link_target_inside(Path::new(link), Path::new(target)),
-                "{link} -> {target}"
-            );
-        }
+    fn inside_root_requires_the_root_prefix_and_no_git_component() {
+        let root = Path::new(if cfg!(windows) { r"C:\r" } else { "/r" });
+        assert!(inside_root(root, root));
+        assert!(inside_root(root, &root.join("a/b")));
+        assert!(inside_root(root, &root.join("a/.github")));
+        assert!(!inside_root(root, &root.join(".git/config")));
+        assert!(!inside_root(root, &root.join("a/.GIT")));
+        assert!(!inside_root(
+            root,
+            Path::new(if cfg!(windows) { r"C:\rx" } else { "/rx" })
+        ));
+        assert!(!inside_root(
+            root,
+            Path::new(if cfg!(windows) { r"C:\" } else { "/" })
+        ));
     }
 
     #[test]
-    fn link_targets_outside_the_tree_or_into_git_are_refused() {
-        for (link, target) in [
-            ("l", "/etc/passwd"),
-            ("l", ".."),
-            ("l", "../x"),
-            ("a/l", "../../x"),
-            ("a/l", "b/../../../x"),
-            ("l", ".git/config"),
-            ("a/l", "../.GIT/hooks"),
-            ("l", "sub/.git"),
-        ] {
-            assert!(
-                !link_target_inside(Path::new(link), Path::new(target)),
-                "{link} -> {target}"
-            );
-        }
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn windows_rooted_link_targets_are_refused() {
-        for target in [r"C:\x", r"\x", r"\\server\share", r"C:x"] {
-            assert!(
-                !link_target_inside(Path::new("l"), Path::new(target)),
-                "{target}"
-            );
-        }
-    }
-
-    #[test]
-    fn numstat_paths_are_counted_once() {
-        let out = b"1\t1\tm\0-\t-\tb.bin\x000\t0\ts.sh\x001\t1\tm\0";
-        assert_eq!(distinct_numstat_paths(out), 3);
-        assert_eq!(distinct_numstat_paths(b""), 0);
-        assert_eq!(distinct_numstat_paths(b"1\t1\ttab\tname\0"), 1);
-    }
-
-    #[test]
-    fn escaping_links_error_names_every_link_escaped() {
-        let err = escaping_links_error(
-            Path::new("/r"),
-            &[PathBuf::from("a"), PathBuf::from("b\u{1b}")],
-        );
+    fn refuse_unchecked_links_names_links_made_between_passes() {
+        let set = |paths: &[&str]| paths.iter().map(PathBuf::from).collect::<HashSet<_>>();
+        let root = Path::new("/r");
+        refuse_unchecked_links(root, &set(&["a"]), &set(&["a", "b"])).expect("all checked");
+        let err = refuse_unchecked_links(root, &set(&["a", "z", "c\u{1b}"]), &set(&["a"]))
+            .expect_err("unchecked");
         assert_eq!(
             err.to_string(),
-            "Local repository '/r' has uncommitted symlinks pointing outside it or into \
-             .git: 'a', 'b\\u{1b}' (the build would package their targets' content); \
-             commit, remove or replace them"
+            "Local repository '/r' changed while it was being read: 'c\\u{1b}', 'z' \
+             became symlinks; run the build again"
         );
     }
 }
