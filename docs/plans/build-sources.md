@@ -29,17 +29,17 @@ Status: **draft — only P0 defined** (2026-12-08). P0 investigates and writes P
 |---|---|
 | Untrusted npm/composer scripts run on the user's machine through a new source | Every non-registry source goes through the existing gate (`ForkApproval`: per-commit, or the explicit any-commit opt-in `Any` that `--trust-fork`/`trustFork` set; fail closed), `CREDENTIAL_ENV_VARS` stripping and no caching; P0 lists, per item, where each check runs. |
 | Token sent to a repo or host that must not get it | Today `git::auth` sends it to any `https` host the URL names; P0 designs a host allowlist for C/E plus token-by-target-privacy, each with negative tests. |
-| Cache poisoning / mixed provenance | Non-registry builds never read or write the cache; P0 confirms the cache key cannot collide. |
+| Cache poisoning / mixed provenance | Non-registry builds never write the cache (`trust::is_cacheable`); an approved fork PR may still be served a registry-built entry at the same commit (fast path after the gate, `commands/build.rs`). P0 decides the read policy for C/E and confirms cache keys can't collide. |
 | Regressions in registry builds and installs | New behavior is opt-in; default paths unchanged; each phase keeps existing tests green and adds regression tests. |
-| Confirmation `-y` silently approving code | P0 decides how code trust relates to the install plan's confirmation (default: separate, as in `apvm build`). |
-| Advisory details leaking into this public repo | No advisory ids, private repo names or hosts in docs, tests or commits; tests use fakes and `file://` remotes. |
+| Confirmation `-y` silently approving code | Code trust only via the prompt or `--trust-fork`, never implied by `wp install -y`; P0 confirms. |
+| Advisory details leaking into this public repo | No advisory ids, private repo names or hosts in docs, tests or commits; tests use fakes and `file://` remotes (E refuses `file://`, so its e2e tests need a test seam or a local git server). |
 | GitHub advisory-fork behavior unverified or changing | P0 manual check; fail closed on anything unexpected. |
 | CLI/skill/README drift | `CLAUDE.md` "APVM CLI Skill Maintenance" updates in the same phase as each surface change. |
 | Overlap with pending 3.4.0 release work | Branch from current `develop`; small independent phases. |
 
 ## 4. Stack
 
-Rust 1.97 / edition 2024 (workspace `3.4.0`), tokio 1, clap 4, octocrab 0.54, napi 3.14.2 / napi-derive 3.6.12, system `git` (≥ 2.30; ≥ 2.31 for token-authenticated ops, checked by `git::auth`; matters for E). No new dependency expected; P0 justifies any it proposes (latest stable, safe).
+Rust 1.97 / edition 2024 (workspace `3.4.0`), tokio 1, clap 4, octocrab 0.54, napi 3.14.2 / napi-derive 3.6.12, system `git` (no minimum for public/local builds; ≥ 2.31 for token-authenticated ops, checked by `git::auth`). apvm avoids `--end-of-options` (git 2.30) on purpose, so E's refusal of option-like URLs must not rely on it. No new dependency expected; P0 justifies any it proposes (latest stable, safe).
 
 ## 5. Phases
 
@@ -49,7 +49,9 @@ Effort: XS < 1 h · S ≈ half day · M ≈ 1 day · L ≈ 2–3 days · XL > 3 
 
 **Goal:** verified facts, decisions and implementation phases for B–E, ready for user review.
 
-**Read first:** [fork-and-local-builds](fork-and-local-builds.md) §3.1 (fork gate), §4.1 (local trust check, D10), §2 (D11), §6; `crates/core/src/commands/{build,trust,local_build,checked_out}.rs`, `deploy.rs`, `git/{auth,workspace,repository,remote}.rs`, `github/client.rs`, `projects/registry.rs`; `crates/cli/src/commands/build/approval.rs`, `wp/install.rs`, `wp/install/build.rs`; `crates/napi/src/{sites_install_build,types,error}.rs`.
+**Read first:** [fork-and-local-builds](fork-and-local-builds.md) §3.1 (fork gate), §4.1 (local trust check, D10), §2 (D11), §6; under `crates/core/src/`: `commands/{build,trust,local_build,checked_out}.rs`, `deploy.rs`, `git/{auth,workspace,repository,remote,resolver}.rs`, `github/client.rs`, `projects/registry.rs`; under `crates/cli/src/commands/`: `build/approval.rs`, `wp/install.rs`, `wp/install/build.rs`; under `crates/napi/src/`: `{sites_install_build,types,error}.rs`.
+
+**Running apvm** (hermetic tests, manual advisory-fork check): throwaway `APVM_CACHE_DIR` and `APVM_INVENTORY` on each command (`CLAUDE.md`); no tokens in recorded output.
 
 **Tasks**
 
@@ -59,6 +61,7 @@ Effort: XS < 1 h · S ≈ half day · M ≈ 1 day · L ≈ 2–3 days · XL > 3 
    - The plan resolves nothing and shows no commit (`Source … (built after confirmation; …)`, `source_text` in `wp/install/build.rs`); fork status and commit are known only at build time. Decide: resolve the PR before the plan (API lookup) vs. prompt mid-run after confirmation; what `--dry-run`, `--json` and non-TTY show.
    - Decide: `--trust-fork` semantics (whether installs may use `ForkApproval::Any` or only a commit approval); whether `-y` may ever imply code trust (default no); napi `trustFork`/`approvedForkCommit` on `installBuild` and its error code (keep `build_failed` or a dedicated code).
    - Confirm credential stripping already applies on the deploy path.
+   - napi `buildFromPr()` takes no approval either (`crates/napi/README.md`): in or out of B's scope.
 2. **C**
    - How to override repo per build without `Clone` on `Project` (e.g. a repo override on `BuildRequest`); every place that reads `owner`/`repo`/`repo_url`/`is_private`.
    - Token scoping: privacy of the target repo from the API (fail closed if unknown); never send the token to a public target via git; decide whether the API client may use it for the target.
@@ -77,7 +80,7 @@ Effort: XS < 1 h · S ≈ half day · M ≈ 1 day · L ≈ 2–3 days · XL > 3 
    - Value vs. D (clone anywhere + `--repo`): recommend go, defer or drop.
 5. **Cross-cutting**
    - Security review of each item: token scoping, trust gates, cache isolation, host allowlist, argument/shell injection, Windows paths.
-   - Error mapping: new errors in napi `core_error_status` (exhaustive) and in `deploy::error_code`, whose `_ => build_failed` fallback would hide them (existing `LocalRepo` is user-fixable → `invalid_input`; `LocalRepoNotTrusted` too needs a decision).
+   - Error mapping: new errors in napi `core_error_status` (exhaustive) and in `deploy::error_code`, whose `_ => build_failed` fallback would hide them (today the existing `LocalRepo` falls back to `build_failed` though user-fixable, napi `InvalidArg`: should map to `invalid_input`; `LocalRepoNotTrusted` needs a decision too).
    - napi: new `installBuild` options must join `BUILD_KEYS` (`sites_install_build.rs`), or they are rejected; `.d.ts`/`index.js` are CI-generated, never edited.
    - Docs and skill per `CLAUDE.md` "APVM CLI Skill Maintenance": `.claude/skills/apvm-cli/SKILL.md`, `references/git-refs.md`, `references/sites.md`, `crates/cli/README.md`, `crates/core/README.md`, `crates/napi/README.md`, root `README.md`; release notes; public API/semver impact (new `BuildRequest`/napi fields, errors) and target version (precedent: fork-and-local-builds P3).
 
