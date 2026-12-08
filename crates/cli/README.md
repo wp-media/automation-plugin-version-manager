@@ -108,7 +108,8 @@ never stored in the cache (a cached build of its commit is still served).
 `--warm-cache` of a fork PR is therefore refused before any question, whatever
 the cache holds: `Cache error: PR #N comes from a fork (owner:branch); fork
 builds are never cached, so there is nothing to warm: build it instead`.
-`apvm wp install` can't approve: a fork PR there fails with `build_failed`.
+`apvm wp install` can't approve: a fork PR there fails with `build_failed`;
+build it, then install the zip ([recipe](../../.claude/skills/apvm-cli/references/git-refs.md#building-from-other-sources)).
 
 Every PR (fork or not; open, closed or merged; branch deleted or not) is built
 from GitHub's `refs/pull/<N>/head`, at the head commit resolved before cloning,
@@ -167,6 +168,10 @@ renamed GitHub repository with an old `origin` URL asks (false positive).
 apvm build wp-rocket HEAD ./out --repo ~/src/wp-rocket
 apvm build backwpup HEAD --repo . --uncommitted
 ```
+
+Code `<GIT_REF>` can't reach (a GitHub Security Advisory private fork, another
+repository, a non-GitHub remote): clone it yourself and build the clone with
+`--repo` ([recipe](../../.claude/skills/apvm-cli/references/git-refs.md#building-from-other-sources)).
 
 ### Special Keyword Refs
 

@@ -1367,6 +1367,10 @@ PLUGINS group): the zips', then the build's.
   failed build, no confirmation) ends its log with
   `failed: <code>: <message>` and prints `Log: <path>` on stderr. Private repositories (BackWPup, WP Rocket) need a
   GitHub token (`GITHUB_TOKEN`, `GH_TOKEN`, `gh`, or the config's).
+  A fork PR fails (`build_failed`: no `--trust-fork` here), and code the
+  plugin's repository doesn't hold (an advisory fork, another remote) can't be
+  named: build it with `apvm build` (`--trust-fork`, `--repo`) and install
+  the zip with `--zip` ([recipe](git-refs.md#building-from-other-sources)).
 
 - **Zips first, locally:** each `--zip` (repeatable, in order) must be a
   regular `*.zip` file ≤ 256 MiB with exactly one top-level folder (the
