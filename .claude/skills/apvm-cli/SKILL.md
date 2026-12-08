@@ -128,7 +128,8 @@ never stored in the cache (a cached build of its commit is still served).
 `--warm-cache` of a fork PR is therefore refused before any question, whatever
 the cache holds: `Cache error: PR #N comes from a fork (owner:branch); fork
 builds are never cached, so there is nothing to warm: build it instead`.
-`apvm wp install` can't approve: a fork PR there fails with `build_failed`.
+`apvm wp install` can't approve: a fork PR there fails with `build_failed`;
+build it, then install the zip ([recipe](references/git-refs.md#building-from-other-sources)).
 
 Every PR (fork or not; open, closed or merged; branch deleted or not) is built
 from GitHub's `refs/pull/<N>/head`, at the head commit resolved before cloning,
@@ -167,6 +168,9 @@ even to a trusted commit: `… changed since you approved it`); non-interactive:
 unless `--trust-fork`; approved builds run without credential variables. Not
 detected (heuristic): fork code fetched without tracking, merged into another
 branch, checked out detached, or an older commit of a PR branch.
+Code `<GIT_REF>` can't reach (a GitHub Security Advisory private fork, another
+repository, a non-GitHub remote): clone it yourself and build the clone with
+`--repo` ([recipe](references/git-refs.md#building-from-other-sources)).
 
 After a build you get: `Build complete: ...`, `Commit: <short>`, `Version: ...`,
 a per-artifact provenance line (`built` / `cache` / `downloaded`), and a
