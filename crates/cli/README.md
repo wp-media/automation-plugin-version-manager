@@ -834,7 +834,8 @@ A successful run also records the checked version and timestamp in
 
 ### Automatic background update check
 
-Every command **except** `update` and `uninstall` runs the same latest-release
+Every command **except** `update`, `uninstall` and a `--quiet`
+`wp is-installed`/`wp is-active` (which prints nothing) runs the same latest-release
 lookup **in the background**, without blocking, and — when a newer release is
 found — prints a compact colored notice to stderr as the last output,
 suggesting `apvm update`. It never self-updates and never changes the exit code

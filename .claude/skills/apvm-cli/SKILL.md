@@ -53,6 +53,7 @@ Binary path (after install): `~/.apvm/bin/apvm`. Version in this repo: **3.4.0**
   cache (e.g. developing/testing *apvm itself*, where a throwaway dir avoids
   warming the developer's real cache: `APVM_CACHE_DIR="$(mktemp -d)" apvm ...`).
 - **Automatic update check** — every command except `update`/`uninstall`
+  and a `--quiet` `wp is-installed`/`is-active`
   performs a **non-blocking, background** check for a newer release, at most
   **once per hour** (throttled via `~/.apvm/update-check.json`). It never
   updates anything; when a newer version is known it prints a boxed notice to
