@@ -59,6 +59,55 @@ is missing or not the plugin's repository, or whose built commit is a branch
 tip tracking a PR ref or a non-registry remote, asks first (`--trust-fork`
 skips it); see [SKILL.md](../SKILL.md) for the trust rule and its gaps.
 
+## Building from other sources
+
+Each plugin's repository is fixed (`apvm info <plugin>` shows it; no flag,
+config key or env var changes it), so `<GIT_REF>` only reaches that
+repository: its branches, tags, commits and PRs (fork PRs included). Code
+that lives elsewhere is built from a clone you make yourself, with `--repo`:
+
+- a GitHub Security Advisory temporary private fork (a separate repository,
+  typically named `<repo>-ghsa-xxxx-xxxx-xxxx`; not tested with apvm):
+  `pr:N`/`branch:X` resolve only in the plugin's repository, so a branch or PR
+  that exists only in the fork is out of reach;
+- another GitHub repository, or a non-GitHub remote (GitLab, any git URL).
+
+```sh
+git clone <url> ~/src/plugin-fork                   # with your own git credentials
+git -C ~/src/plugin-fork checkout <branch>          # or a PR, if GitHub exposes pull/N/head there:
+git -C ~/src/plugin-fork fetch origin pull/N/head:pr-N
+git -C ~/src/plugin-fork checkout pr-N
+apvm build <plugin> HEAD ./out --repo ~/src/plugin-fork               # asks [y/N]: answer y
+apvm build <plugin> HEAD ./out --repo ~/src/plugin-fork --trust-fork  # no terminal (scripts, CI)
+apvm wp install -s <site> --zip ./out/<zip>         # optional: deploy a zip listed under Artifacts:
+```
+
+- apvm makes no GitHub call for it (its build steps, e.g. `composer install`,
+  may still download packages from GitHub), needs no token and never caches
+  it: reaching the fork (e.g. as an advisory collaborator) is up to your
+  `git clone`.
+- The clone's `origin` is not the plugin's repository, so the build asks first
+  (`… is not a clone of <owner/repo> (origin: <url>)`), and the approved build
+  runs without credential variables (`GITHUB_TOKEN`, `GH_TOKEN`,
+  `COMPOSER_AUTH`, `NPM_TOKEN`, `NODE_AUTH_TOKEN`, `SSH_AUTH_SOCK`, …): a build
+  step that reads one of them (e.g. registry auth set through these variables,
+  a git dependency over the SSH agent) fails. Only these variables are
+  removed; it is not a sandbox: the scripts still run as you, with your files
+  (`~/.npmrc`, Composer's `auth.json`, SSH keys) reachable.
+- The clone must hold the same plugin (`… is not a <plugin> repository: <file>
+  missing at the built commit` otherwise).
+- napi: `repoPath` (absolute) with `approvedForkCommit` or `trustFork`.
+
+**A fork PR for `apvm wp install`.** `wp install <PLUGIN> <GIT_REF>` can't
+approve fork code (no `--trust-fork` there; it fails with `build_failed`).
+Build it with `apvm build`, then install the zip (napi: an approved `build()`,
+then `install()` the zip):
+
+```sh
+apvm build <plugin> pr:N ./out --trust-fork         # or without it, answer y
+apvm wp install -s <site> --zip ./out/<zip>
+```
+
 ## Special keyword refs — tags
 
 Tags are sorted by **creation date** (`git tag --sort=-creatordate`).
@@ -167,7 +216,8 @@ never stored in the cache (a cached build of its commit is still served).
 `--warm-cache` of a fork PR is therefore refused before any question, whatever
 the cache holds: `Cache error: PR #N comes from a fork (owner:branch); fork
 builds are never cached, so there is nothing to warm: build it instead`.
-`apvm wp install` can't approve: a fork PR there fails with `build_failed`.
+`apvm wp install` can't approve: a fork PR there fails with `build_failed`;
+build it, then install the zip ([recipe](#building-from-other-sources)).
 
 Every PR (fork or not; open, closed or merged; branch deleted or not) is built
 from GitHub's `refs/pull/<N>/head`, at the head commit resolved before cloning,
