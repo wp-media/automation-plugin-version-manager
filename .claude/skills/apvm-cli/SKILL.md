@@ -980,10 +980,11 @@ Resolved in order on every build (cached after first hit):
 4. `gh auth token` (requires `gh` CLI ≥ 2.17.0)
 5. `~/.config/gh/hosts.yml`
 
-Required for private repos only (a public repo's PRs build without one; `--repo` builds never use one). Recommended for public repos
-(5,000 vs 60 req/hr). Git operations use it for private plugins only
-(passed through git's environment, never a URL or file; needs git ≥ 2.31),
-so a stale token never breaks a public build's clone.
+Required for private repos only (a public repo's PRs build without one;
+`--repo` builds never use one). Recommended for public repos (5,000 vs 60
+req/hr). Git operations use it for private plugins only (passed through
+git's environment, never a URL or file; needs git ≥ 2.31), so a stale
+token never breaks a public build's clone.
 
 ---
 
