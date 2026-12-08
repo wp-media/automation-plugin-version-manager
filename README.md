@@ -30,16 +30,17 @@ For extended CLI documentation, see the [CLI crate README](crates/cli/README.md)
 ## Features
 
 - **Build from any git ref** — branch, tag, commit SHA, or PR number
+- **Local and fork builds** — `--repo <DIR>` builds from a local clone (never cached), `--uncommitted` adds its working-tree changes on top of `HEAD`. Code that may not come from the plugin's repository (a fork PR, a clone of another origin) asks `[y/N]` before anything is cloned or run; `--trust-fork` skips the question and is required without a terminal
 - **Download from GitHub Releases** — skip the build entirely and download pre-built assets from a GitHub Release (e.g., `release:5.6.8`). Currently available for BackWPup
 - **Special keyword refs** — use `tag:latest-stable`, `tag:latest`, `release:latest-stable`, `release:latest` (and their `previous-*` variants) to dynamically resolve the most recent tags or releases without knowing the exact version
 - **Automatic ref detection** — `v1.0.0` resolves to a tag, `develop` to a branch, `123` to PR #123, and version-like inputs (e.g., `5.6.8`) are checked against GitHub Releases first (when the plugin supports releases)
 - **Multi-variant builds** — e.g., BackWPup produces `free`, `pro-de`, and `pro-en` variants. You can choose which ones to build (`free` and `pro-en` are the defaults for BackWPup)
 - **Persistent artifact cache** — builds and release downloads are cached (SQLite-indexed, on by default): rebuilding the same commit **at the same version** is served from the cache, and a partial request reuses cached variants and builds only the rest. Per-artifact provenance (`built`/`cache`/`downloaded`), a `--no-cache` override, a `--warm-cache` mode that primes the cache without producing output, and an `apvm cache` maintenance command
 - **Version handling** — required or optional per plugin (BackWPup passes a version to its build and defaults to `9.99.99` when `--ver` is omitted; WP Rocket and Imagify auto-detect it from source, and when you pass `--ver` the requested version is rewritten into the plugin's source so the built artifact actually carries it)
-- **Site deployment** — keep servers, WordPress sites and groups in an inventory (`~/.apvm/inventory.json`), then install apvm builds or any plugin zip on one site or many over SSH, activate, deactivate, uninstall, reset or delete them, assert their state in scripts (`apvm wp is-active … --quiet`), and run any WP-CLI command. Every change is planned, confirmed, verified by re-reading WordPress, and logged; WP-CLI runs as the plugins directory's owner and group, so files keep the site's ownership (see [Manage plugins on WordPress sites](#manage-plugins-on-wordpress-sites))
+- **Site deployment** — keep servers, WordPress sites and groups in an inventory (`~/.apvm/inventory.json`), then install apvm builds or any plugin zip on one site or many over SSH, activate, deactivate, uninstall, reset or delete them, assert their state in scripts (`apvm wp is-active … --quiet`), and run any WP-CLI command. Plugin changes are planned (`--dry-run` shows the plan), verified by re-reading WordPress, and logged. Removing or replacing plugin files or data, or switching a sibling variant off, asks first (`-y` skips), as does a `wp run` that may write; WP-CLI runs as the plugins directory's owner and group, so files keep the site's ownership (see [Manage plugins on WordPress sites](#manage-plugins-on-wordpress-sites))
 - **Claude Code skill** — `apvm skill install` installs the bundled [Claude Code skill](https://code.claude.com/docs/en/skills) (`apvm-cli`) into the current project (`./.claude/skills/`) or globally with `-g` (`~/.claude/skills/`), so Claude knows the full CLI surface. The skill is embedded in the binary — no network needed, always version-matched
 - **Self-update** — `apvm update` downloads and replaces the binary with the latest release, verifying SHA-256 checksums (and refreshes the installed global Claude Code skill, when present)
-- **Automatic update notice** — every other command runs a non-blocking, background version check (throttled to once per hour) and, when a newer release exists, prints a concise notice suggesting `apvm update`. It never self-updates, never affects the exit code, and can be disabled with `APVM_NO_UPDATE_CHECK`
+- **Automatic update notice** — every other command (except a `--quiet` `wp is-installed`/`is-active`) runs a non-blocking, background version check (throttled to once per hour) and, when a newer release exists, prints a concise notice suggesting `apvm update`. It never self-updates, never affects the exit code, and can be disabled with `APVM_NO_UPDATE_CHECK`
 - **Self-uninstall** — `apvm uninstall` cleanly removes the binary and its directory (with `-y`/`--yes` to skip confirmation)
 - **GitHub token auto-resolution** — automatically finds tokens from config, `GITHUB_TOKEN`, `GH_TOKEN`, `gh auth token`, or the gh CLI config file
 
@@ -57,7 +58,7 @@ version from its tag instead, e.g. `apvm build imagify tag:v2.3.0`.
 
 ## Requirements
 
-- [**Rust**](https://www.rust-lang.org/tools/install) ≥ 1.96.1 (2024 edition)
+- [**Rust**](https://www.rust-lang.org/tools/install) ≥ 1.97.0 (2024 edition)
 - **Git** installed and in `PATH` (≥ 2.31 for private repositories: apvm passes the token through `GIT_CONFIG_COUNT`)
 - **GitHub authentication** for private repositories (optional for public). The tool auto-detects tokens from multiple sources (config file, environment variables, `gh` CLI)
 - Plugin-specific build tools (npm, composer, gulp, rsync, zip, etc.) as needed (try `apvm info [plugin-name]` to learn more about a specific plugin)
@@ -193,7 +194,17 @@ apvm build backwpup 123 -v 5.1.0 ./dist
 
 # Verbose output (shows commands and full output)
 apvm --verbose build backwpup 123 -v 5.1.0
+
+# Build from a local clone (never cached); --uncommitted adds working-tree changes on top of HEAD
+apvm build wp-rocket HEAD ./out --repo ~/src/wp-rocket
+apvm build backwpup HEAD --repo . --uncommitted
+
+# A fork PR asks [y/N] first: building runs its npm/composer scripts with your permissions.
+# --trust-fork builds without asking (required without a terminal: scripts, CI)
+apvm build imagify pr:123 --trust-fork
 ```
+
+`--repo` resolves `<GIT_REF>` in the clone (`HEAD`, a branch, a tag, a SHA, `origin/x`; not `pr:`/`release:`) and only reads it. A clone with no `origin` or another one, or whose built commit is the tip of a branch tracking a PR ref or another repository, asks first, like a fork PR. Fork builds are never stored in the cache. Details: [Local repository builds](crates/cli/README.md#local-repository-builds).
 
 For WP Rocket and Imagify the version lives in the plugin's source, so `-v` is
 optional: omit it and the version is auto-detected (the artifact is named
@@ -258,7 +269,7 @@ apvm build backwpup 123 -v 5.1.0 --variants free,pro-en --warm-cache
 apvm build backwpup release:5.6.8 --warm-cache
 ```
 
-The summary distinguishes what was already cached (`reused`) from what had to be `built` or `downloaded` to warm it — all of which are cached afterwards. `--warm-cache` cannot be combined with `--no-cache` (warming _is_ a cache operation — this is a hard error). An output directory is a no-op with `--warm-cache` rather than an error: passing one is accepted and simply ignored, with a note printed to explain why.
+The summary distinguishes what was already cached (`reused`) from what had to be `built` or `downloaded` to warm it — all of which are cached afterwards. `--warm-cache` cannot be combined with `--no-cache` (warming _is_ a cache operation — this is a hard error). An output directory is a no-op with `--warm-cache` rather than an error: passing one is accepted and simply ignored, with a note printed to explain why. `--warm-cache` is refused with `--repo` and for a fork PR: neither is ever cached.
 
 ### List Plugins
 
@@ -286,7 +297,7 @@ apvm config
 # Get a specific value
 apvm config get token
 
-# Set GitHub token (required for private repos and PR builds)
+# Set GitHub token (required for private repos)
 apvm config set token ghp_xxxxxxxxxxxx
 
 # Set custom cache directory
@@ -333,7 +344,7 @@ targets the same directory the build used).
 ```sh
 # Inventory: SSH defaults, a server (tested on add), sites (probed on add), a group
 apvm server defaults --user deploy --key ~/.ssh/id_ed25519
-apvm server add eu-1 --host 203.0.113.10
+apvm server add eu-1 --host 203.0.113.10   # a host ssh has never seen fails (ssh_host_key_unknown): check its fingerprint, pass --trust-new-host-key
 apvm site add shop --server eu-1 --path /var/www/shop --url https://shop.example.com
 apvm site add blog --server eu-1 --path /var/www/blog --url https://blog.example.com
 apvm group add qa shop blog
@@ -341,10 +352,10 @@ apvm site test -g qa                    # read-only probe: who WP-CLI runs as, W
 
 # Read and assert
 apvm wp list -g qa
-apvm wp is-active -s shop backwpup-pro --quiet && echo active   # exit 0 yes, 1 no, 3 cannot tell
+apvm wp is-active -s shop backwpup-pro --quiet && echo active   # exit 0 yes, 1 no, 2 refused, 3 cannot tell
 
-# Change (plan → confirm → apply → verify → report; --dry-run, -y, --json)
-apvm wp install -g qa backwpup pr:123 --variants pro-en --activate   # builds once, after you confirm
+# Change (plan → confirm if risky → apply → verify → report; --dry-run, -y, --json)
+apvm wp install -g qa backwpup pr:123 --variants pro-en --activate   # built once the plan is confirmed (or needs none) and a site acts; never with --dry-run
 apvm wp install -s shop --zip ./akismet.zip --force
 apvm wp deactivate -g qa backwpup-pro
 apvm wp uninstall -s blog backwpup-pro -y
@@ -407,7 +418,7 @@ Downloads the latest release from GitHub, verifies the SHA-256 checksum, and ato
 
 ### Automatic update notice
 
-Every command other than `update` and `uninstall` performs a **non-blocking, background** check for a newer release and — when one exists — prints a concise, colored notice to stderr as the last thing on screen, suggesting `apvm update`. Key properties:
+Every command other than `update`, `uninstall` and a `--quiet` `wp is-installed`/`wp is-active` (which prints nothing) performs a **non-blocking, background** check for a newer release and — when one exists — prints a concise, colored notice to stderr as the last thing on screen, suggesting `apvm update`. Key properties:
 
 - **Throttled** — the network check runs at most **once per hour**, tracked in `~/.apvm/update-check.json`. Repeated invocations within the hour reuse the cached result, so nearly every run does no network work and stays instant.
 - **Report-only** — it never downloads or replaces anything; upgrading is always an explicit `apvm update`.
@@ -438,7 +449,7 @@ The CLI and NAPI bindings resolve a GitHub token from multiple sources, checked 
 4. **`gh auth token`** command ([gh CLI](https://cli.github.com/) ≥ 2.17.0)
 5. **gh CLI config file** — `~/.config/gh/hosts.yml`
 
-A token is **required** for private repositories (e.g., BackWPup) and for building from PR numbers. It is optional for public repositories but recommended for higher API rate limits (5,000 vs 60 requests/hour).
+A token is **required** for private repositories (e.g., BackWPup), except for `--repo` builds, which never use one. It is optional for public repositories (their PRs included) but recommended for higher API rate limits (5,000 vs 60 requests/hour).
 
 ### Debug Logging
 
@@ -532,10 +543,10 @@ The project uses GitHub Actions for continuous integration ([ci.yml](.github/wor
 |-----|-------------|
 | **Check** | `cargo fmt --check`, `cargo clippy -D warnings`, `cargo doc -D warnings` |
 | **Build NAPI** | Builds native `.node` binaries for 5 targets (macOS ARM64/x64, Linux x64/ARM64, Windows x64) |
-| **Test** | Runs `cargo test --workspace` + `npm test` on Linux, macOS, and Windows |
-| **E2E sites harness** | Starts the Docker sites harness ([tests/e2e/sites](tests/e2e/sites/README.md): sshd, sudo, WordPress single site, multisite and an FTP-owned site) and runs the SSH, probe, staging, ownership, lock, install, multisite and `wp run` E2E tests of `apvm-sites` and the CLI |
+| **Test** | Runs `cargo test --workspace` + `npm test` on Linux x64, macOS ARM64 and Windows x64, plus `npm run typecheck` on Linux |
+| **E2E sites harness** | Lints the harness scripts (shellcheck), starts the Docker sites harness ([tests/e2e/sites](tests/e2e/sites/README.md): sshd, sudo, WordPress single site, multisite and an FTP-owned site) and runs the SSH, probe, staging, ownership, lock, install, multisite and `wp run` E2E tests of `apvm-sites` and the CLI |
 | **E2E QA mirror** | Builds a Docker copy of the shared QA site and checks it against its recorded facts and `apvm site test` |
-| **Commit Artifacts** | Auto-commits updated `.node` binaries on push to `develop` |
+| **Commit Artifacts** | Auto-commits updated `.node` binaries, `index.js` and `index.d.ts` on push to `develop` |
 | **CI (gate)** | Single required status check for branch protection |
 
 [qa-pins.yml](.github/workflows/qa-pins.yml) runs daily (and on demand): it compares the QA mirror's pinned downloads with upstream and keeps one issue open while one differs ([details](tests/e2e/sites/qa/README.md#pins)).
