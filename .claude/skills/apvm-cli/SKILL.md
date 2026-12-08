@@ -617,7 +617,7 @@ identity (see the probe under `apvm site`). Full reference:
 | `status` | `TARGETS (<SLUG>… \| --project <NAME> \| --all [--exclude <SLUG>,…]) [--expect installed\|absent\|active\|active-network\|inactive] [--version <VERSION>] [--variant <VARIANT>] [--ownership] [--json] [-j\|--jobs <N>]` — read-only: one row per site × plugin, **absent ones included**; with `--expect`/`--version`/`--variant`/`--ownership` an assertion |
 | `is-installed` | `TARGETS <SLUG>… [--quiet] [--json]` — `status --expect installed` |
 | `is-active` | `TARGETS <SLUG>… [--network] [--quiet] [--json]` — `status --expect active` (`active-network` with `--network`) |
-| `install` | `TARGETS SOURCES [--if-installed fail\|skip\|replace\|reinstall \| --force] [--activate [--network] [--keep-siblings]] [--no-health-check] [--allow-file-mods] RUN`; SOURCES (at least one) = `[<PLUGIN> <GIT_REF> [--variants <V>,…] [-v\|--ver <VERSION>] [--no-cache]] [--zip <FILE>]…` — zips inspected locally, a build built once confirmed; staged and verified, installed, owned like the plugins dir [→ activated + boot check] |
+| `install` | `TARGETS SOURCES [--if-installed fail\|skip\|replace\|reinstall \| --force] [--activate [--network] [--keep-siblings]] [--no-health-check] [--allow-file-mods] RUN`; SOURCES (at least one) = `[<PLUGIN> <GIT_REF> [--variants <V>,…] [-v\|--ver <VERSION>] [--no-cache]] [--zip <FILE>]…` — zips inspected locally, a build built after the plan and any confirmation (never with `--dry-run`); staged and verified, installed, owned like the plugins dir [→ activated + boot check] |
 | `activate` | `TARGETS PLUGINS [--network] [--keep-siblings] [--no-health-check] RUN` — each plugin activated in its own WP-CLI process, verified, then a boot check |
 | `deactivate` | `TARGETS PLUGINS [--no-load] RUN` — each verified; `--network` derived from the site |
 | `uninstall` | `TARGETS PLUGINS [--allow-file-mods] RUN` — deactivate, then data + files (asks first) |
@@ -980,7 +980,7 @@ Resolved in order on every build (cached after first hit):
 4. `gh auth token` (requires `gh` CLI ≥ 2.17.0)
 5. `~/.config/gh/hosts.yml`
 
-Required for private repos and PR builds. Recommended for public repos
+Required for private repos only (a public repo's PRs build without one). Recommended for public repos
 (5,000 vs 60 req/hr). Git operations use it for private plugins only
 (passed through git's environment, never a URL or file; needs git ≥ 2.31),
 so a stale token never breaks a public build's clone.

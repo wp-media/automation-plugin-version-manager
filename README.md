@@ -37,7 +37,7 @@ For extended CLI documentation, see the [CLI crate README](crates/cli/README.md)
 - **Multi-variant builds** — e.g., BackWPup produces `free`, `pro-de`, and `pro-en` variants. You can choose which ones to build (`free` and `pro-en` are the defaults for BackWPup)
 - **Persistent artifact cache** — builds and release downloads are cached (SQLite-indexed, on by default): rebuilding the same commit **at the same version** is served from the cache, and a partial request reuses cached variants and builds only the rest. Per-artifact provenance (`built`/`cache`/`downloaded`), a `--no-cache` override, a `--warm-cache` mode that primes the cache without producing output, and an `apvm cache` maintenance command
 - **Version handling** — required or optional per plugin (BackWPup passes a version to its build and defaults to `9.99.99` when `--ver` is omitted; WP Rocket and Imagify auto-detect it from source, and when you pass `--ver` the requested version is rewritten into the plugin's source so the built artifact actually carries it)
-- **Site deployment** — keep servers, WordPress sites and groups in an inventory (`~/.apvm/inventory.json`), then install apvm builds or any plugin zip on one site or many over SSH, activate, deactivate, uninstall, reset or delete them, assert their state in scripts (`apvm wp is-active … --quiet`), and run any WP-CLI command. Every change is planned (`--dry-run` shows it), verified by re-reading WordPress, and logged; risky ones (removing or replacing plugin files or data, switching a sibling variant off, a `wp run` that may write) ask first (`-y` skips); WP-CLI runs as the plugins directory's owner and group, so files keep the site's ownership (see [Manage plugins on WordPress sites](#manage-plugins-on-wordpress-sites))
+- **Site deployment** — keep servers, WordPress sites and groups in an inventory (`~/.apvm/inventory.json`), then install apvm builds or any plugin zip on one site or many over SSH, activate, deactivate, uninstall, reset or delete them, assert their state in scripts (`apvm wp is-active … --quiet`), and run any WP-CLI command. Every plugin change is planned (`--dry-run` shows it), verified by re-reading WordPress, and logged, and asks first (`-y` skips) when it removes or replaces plugin files or data or switches a sibling variant off; `wp run` asks when it may write; WP-CLI runs as the plugins directory's owner and group, so files keep the site's ownership (see [Manage plugins on WordPress sites](#manage-plugins-on-wordpress-sites))
 - **Claude Code skill** — `apvm skill install` installs the bundled [Claude Code skill](https://code.claude.com/docs/en/skills) (`apvm-cli`) into the current project (`./.claude/skills/`) or globally with `-g` (`~/.claude/skills/`), so Claude knows the full CLI surface. The skill is embedded in the binary — no network needed, always version-matched
 - **Self-update** — `apvm update` downloads and replaces the binary with the latest release, verifying SHA-256 checksums (and refreshes the installed global Claude Code skill, when present)
 - **Automatic update notice** — every other command (except a `--quiet` `wp is-installed`/`is-active`) runs a non-blocking, background version check (throttled to once per hour) and, when a newer release exists, prints a concise notice suggesting `apvm update`. It never self-updates, never affects the exit code, and can be disabled with `APVM_NO_UPDATE_CHECK`
@@ -204,7 +204,7 @@ apvm build backwpup HEAD --repo . --uncommitted
 apvm build imagify pr:123 --trust-fork
 ```
 
-`--repo` resolves `<GIT_REF>` in the clone (`HEAD`, a branch, a tag, a SHA, `origin/x`; not `pr:`/`release:`) and only reads it. A clone whose `origin` is not the plugin's repository asks first, like a fork PR. Fork builds are never stored in the cache. Details: [Local repository builds](crates/cli/README.md#local-repository-builds).
+`--repo` resolves `<GIT_REF>` in the clone (`HEAD`, a branch, a tag, a SHA, `origin/x`; not `pr:`/`release:`) and only reads it. A clone with no `origin` or another one, or whose built commit is the tip of a branch tracking a PR ref or another repository, asks first, like a fork PR. Fork builds are never stored in the cache. Details: [Local repository builds](crates/cli/README.md#local-repository-builds).
 
 For WP Rocket and Imagify the version lives in the plugin's source, so `-v` is
 optional: omit it and the version is auto-detected (the artifact is named
@@ -269,7 +269,7 @@ apvm build backwpup 123 -v 5.1.0 --variants free,pro-en --warm-cache
 apvm build backwpup release:5.6.8 --warm-cache
 ```
 
-The summary distinguishes what was already cached (`reused`) from what had to be `built` or `downloaded` to warm it — all of which are cached afterwards. `--warm-cache` cannot be combined with `--no-cache` (warming _is_ a cache operation — this is a hard error). An output directory is a no-op with `--warm-cache` rather than an error: passing one is accepted and simply ignored, with a note printed to explain why. It is refused with `--repo` and for a fork PR: neither is ever cached.
+The summary distinguishes what was already cached (`reused`) from what had to be `built` or `downloaded` to warm it — all of which are cached afterwards. `--warm-cache` cannot be combined with `--no-cache` (warming _is_ a cache operation — this is a hard error). An output directory is a no-op with `--warm-cache` rather than an error: passing one is accepted and simply ignored, with a note printed to explain why. `--warm-cache` is refused with `--repo` and for a fork PR: neither is ever cached.
 
 ### List Plugins
 
@@ -297,7 +297,7 @@ apvm config
 # Get a specific value
 apvm config get token
 
-# Set GitHub token (required for private repos and PR builds)
+# Set GitHub token (required for private repos)
 apvm config set token ghp_xxxxxxxxxxxx
 
 # Set custom cache directory
@@ -355,7 +355,7 @@ apvm wp list -g qa
 apvm wp is-active -s shop backwpup-pro --quiet && echo active   # exit 0 yes, 1 no, 2 refused, 3 cannot tell
 
 # Change (plan → confirm if risky → apply → verify → report; --dry-run, -y, --json)
-apvm wp install -g qa backwpup pr:123 --variants pro-en --activate   # builds once, only if the plan is applied
+apvm wp install -g qa backwpup pr:123 --variants pro-en --activate   # built once, after the plan and any confirmation; never with --dry-run
 apvm wp install -s shop --zip ./akismet.zip --force
 apvm wp deactivate -g qa backwpup-pro
 apvm wp uninstall -s blog backwpup-pro -y
@@ -449,7 +449,7 @@ The CLI and NAPI bindings resolve a GitHub token from multiple sources, checked 
 4. **`gh auth token`** command ([gh CLI](https://cli.github.com/) ≥ 2.17.0)
 5. **gh CLI config file** — `~/.config/gh/hosts.yml`
 
-A token is **required** for private repositories (e.g., BackWPup) and for building from PR numbers. It is optional for public repositories but recommended for higher API rate limits (5,000 vs 60 requests/hour).
+A token is **required** for private repositories (e.g., BackWPup). It is optional for public repositories (their PRs included) but recommended for higher API rate limits (5,000 vs 60 requests/hour).
 
 ### Debug Logging
 

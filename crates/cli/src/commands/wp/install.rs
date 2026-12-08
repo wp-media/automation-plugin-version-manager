@@ -102,7 +102,7 @@ pub struct InstallArgs {
     #[command(flatten)]
     targets: TargetArgs,
     /// An apvm build to install: `<PLUGIN> <GIT_REF>` (as `apvm build`),
-    /// built once the plan is confirmed
+    /// built after the plan and any confirmation (never with `--dry-run`)
     #[command(flatten)]
     build: Option<SourceArgs>,
     /// A plugin zip to install (repeatable); inspected locally before any
