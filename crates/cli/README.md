@@ -573,7 +573,7 @@ apvm wp reset -s shop backwpup --activate -y      # data only, then active again
 apvm wp delete -s shop --all --exclude akismet --dry-run
 apvm wp install -g qa --zip child.zip --zip parent.zip --activate   # parent activated first
 apvm wp install -s shop --zip backwpup-pro.zip --force -y           # replace files, data kept
-apvm wp install -g qa backwpup 123 --variants pro-en --activate     # build PR 123 once confirmed
+apvm wp install -g qa backwpup 123 --variants pro-en --activate     # build PR 123 after the plan and any confirmation
 apvm wp ownership -s ftpsite backwpup-pro --fix   # chgrp/chmod as the site's identity
 apvm wp status -g qa backwpup-pro --ownership     # assert ownership (exit 1 if not)
 apvm wp run -s shop -- option get siteurl         # WP-CLI's raw output and exit code
@@ -894,7 +894,7 @@ The CLI resolves a GitHub token from multiple sources, checked in order:
 4. **`gh auth token`** command ([gh CLI](https://cli.github.com/) ≥ 2.17.0)
 5. **gh CLI config file** — `~/.config/gh/hosts.yml`
 
-A token is **required** for private repositories and PR builds. It is optional for public repositories but recommended for higher API rate limits (5,000 vs 60 requests/hour).
+A token is **required** for private repositories. It is optional for public repositories (their PRs included) but recommended for higher API rate limits (5,000 vs 60 requests/hour).
 
 ## Default Paths
 

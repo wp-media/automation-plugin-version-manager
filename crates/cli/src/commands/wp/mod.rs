@@ -69,8 +69,8 @@ enum WpAction {
     /// Whether plugins are active (exit 0 yes, 1 no, 2 refused, 3 cannot
     /// tell)
     IsActive(status::IsActiveArgs),
-    /// Install plugin zips and apvm builds (PLUGIN GIT_REF, built once
-    /// confirmed), each uploaded, verified and owned like the plugins
+    /// Install plugin zips and apvm builds (PLUGIN GIT_REF, built after the
+    /// plan and any confirmation, never with --dry-run), each uploaded, verified and owned like the plugins
     /// directory (--activate to activate them; asks before replacing,
     /// reinstalling or switching)
     Install(install::InstallArgs),
