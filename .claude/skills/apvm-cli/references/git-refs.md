@@ -82,17 +82,18 @@ apvm build <plugin> HEAD ./out --repo ~/src/plugin-fork --trust-fork  # no termi
 apvm wp install -s <site> --zip ./out/<zip>         # optional: deploy a zip listed under Artifacts:
 ```
 
-- The build makes no GitHub call, needs no token and is never cached:
-  reaching the fork (e.g. as an advisory collaborator) is up to your
+- apvm makes no GitHub call for it (its build steps, e.g. `composer install`,
+  may still download packages from GitHub), needs no token and never caches
+  it: reaching the fork (e.g. as an advisory collaborator) is up to your
   `git clone`.
 - The clone's `origin` is not the plugin's repository, so the build asks first
   (`… is not a clone of <owner/repo> (origin: <url>)`), and the approved build
   runs without credential variables (`GITHUB_TOKEN`, `GH_TOKEN`,
   `COMPOSER_AUTH`, `NPM_TOKEN`, `NODE_AUTH_TOKEN`, `SSH_AUTH_SOCK`, …): a build
   step that reads one of them (e.g. registry auth set through these variables,
-  a git dependency over the SSH agent) fails. Only variables are removed, not
-  a sandbox: the scripts still run as you, with your files (`~/.npmrc`,
-  Composer's `auth.json`, SSH keys) reachable.
+  a git dependency over the SSH agent) fails. Only these variables are
+  removed; it is not a sandbox: the scripts still run as you, with your files
+  (`~/.npmrc`, Composer's `auth.json`, SSH keys) reachable.
 - The clone must hold the same plugin (`… is not a <plugin> repository: <file>
   missing at the built commit` otherwise).
 - napi: `repoPath` (absolute) with `approvedForkCommit` or `trustFork`.
