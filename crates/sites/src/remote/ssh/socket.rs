@@ -78,18 +78,67 @@ fn probe_now(socket: &Path, wait: Duration) -> Probe {
 /// * `wait` - How long to wait for the hello
 #[cfg(unix)]
 fn probe_stream(mut stream: std::os::unix::net::UnixStream, wait: Duration) -> Probe {
-    use std::io::{ErrorKind, Read};
-    if stream.set_read_timeout(Some(wait)).is_err() {
-        return buffered_hello(stream);
-    }
+    use std::io::Read;
     let mut byte = [0u8; 1];
-    match stream.read(&mut byte) {
-        Ok(1..) => Probe::Live,
-        Ok(0) => Probe::Absent,
-        Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-            Probe::Stuck
+    let waited = wait_for_hello(wait, |left| {
+        stream.set_read_timeout(Some(left)).ok()?;
+        Some(stream.read(&mut byte))
+    });
+    waited.unwrap_or_else(|| buffered_hello(stream))
+}
+
+/// Read a hello within `wait`, reading again when a signal interrupts.
+///
+/// A read with `SO_RCVTIMEO` set is never restarted after a signal
+/// handler, even with `SA_RESTART` (signal(7); verified on Linux): any
+/// signal the process handles (tokio's `SIGCHLD` when a child ends) cut
+/// the wait short and made a stuck or live master look absent.
+///
+/// # Arguments
+///
+/// * `wait` - How long the hello may take in all
+/// * `read` - Sets the read timeout to the time left and reads one byte;
+///   `None` when the timeout cannot be set
+///
+/// # Returns
+///
+/// The probe's result, or `None` when `read` could not set a timeout.
+#[cfg(unix)]
+fn wait_for_hello(
+    wait: Duration,
+    mut read: impl FnMut(Duration) -> Option<std::io::Result<usize>>,
+) -> Option<Probe> {
+    let deadline = std::time::Instant::now() + wait;
+    let mut left = wait;
+    loop {
+        if let Some(probe) = classify(read(left)?) {
+            return Some(probe);
         }
-        Err(_) => Probe::Absent,
+        // Interrupted: read again for the time left, if any.
+        left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Some(Probe::Stuck);
+        }
+    }
+}
+
+/// What one hello read says about the master; `None` when a signal
+/// interrupted it (read again).
+///
+/// # Arguments
+///
+/// * `read` - The read's result: bytes read, or its error
+#[cfg(unix)]
+fn classify(read: std::io::Result<usize>) -> Option<Probe> {
+    use std::io::ErrorKind;
+    match read {
+        Ok(1..) => Some(Probe::Live),
+        Ok(0) => Some(Probe::Absent),
+        Err(error) => match error.kind() {
+            ErrorKind::Interrupted => None,
+            ErrorKind::WouldBlock | ErrorKind::TimedOut => Some(Probe::Stuck),
+            _ => Some(Probe::Absent),
+        },
     }
 }
 
@@ -230,6 +279,75 @@ mod tests {
         let (probe_end, master) = std::os::unix::net::UnixStream::pair().unwrap();
         drop(master);
         assert_eq!(buffered_hello(probe_end), Probe::Absent, "closed silently");
+    }
+
+    /// An error of `kind`, as a read returns it.
+    fn failed(kind: std::io::ErrorKind) -> Option<std::io::Result<usize>> {
+        Some(Err(kind.into()))
+    }
+
+    #[test]
+    fn each_read_result_says_what_is_behind_or_to_read_again() {
+        use std::io::ErrorKind;
+        assert_eq!(classify(Ok(1)), Some(Probe::Live));
+        assert_eq!(classify(Ok(0)), Some(Probe::Absent));
+        assert_eq!(classify(Err(ErrorKind::Interrupted.into())), None);
+        assert_eq!(
+            classify(Err(ErrorKind::WouldBlock.into())),
+            Some(Probe::Stuck)
+        );
+        assert_eq!(
+            classify(Err(ErrorKind::TimedOut.into())),
+            Some(Probe::Stuck)
+        );
+        assert_eq!(
+            classify(Err(ErrorKind::ConnectionReset.into())),
+            Some(Probe::Absent)
+        );
+    }
+
+    #[test]
+    fn a_signal_during_the_wait_reads_again_for_the_time_left() {
+        let wait = Duration::from_secs(5);
+        let mut timeouts = Vec::new();
+        let mut reads = [failed(std::io::ErrorKind::Interrupted), Some(Ok(1))].into_iter();
+        let probe = wait_for_hello(wait, |left| {
+            timeouts.push(left);
+            reads.next().flatten()
+        });
+        assert_eq!(probe, Some(Probe::Live));
+        assert_eq!(timeouts.len(), 2);
+        assert_eq!(timeouts[0], wait);
+        assert!(timeouts[1] <= wait && !timeouts[1].is_zero());
+        // A master that stays silent after the signal is stuck, not absent.
+        let mut reads = [
+            failed(std::io::ErrorKind::Interrupted),
+            failed(std::io::ErrorKind::WouldBlock),
+        ]
+        .into_iter();
+        let probe = wait_for_hello(wait, |_| reads.next().flatten());
+        assert_eq!(probe, Some(Probe::Stuck));
+    }
+
+    #[test]
+    fn signals_until_the_deadline_end_the_wait_as_stuck() {
+        let mut reads = 0;
+        let probe = wait_for_hello(Duration::from_millis(50), |_| {
+            reads += 1;
+            std::thread::sleep(Duration::from_millis(10));
+            failed(std::io::ErrorKind::Interrupted)
+        });
+        assert_eq!(probe, Some(Probe::Stuck));
+        assert!((2..=10).contains(&reads), "{reads} reads");
+    }
+
+    #[test]
+    fn a_timeout_that_cannot_be_set_falls_back_at_once_or_after_a_signal() {
+        let probe = wait_for_hello(Duration::from_secs(5), |_| None);
+        assert_eq!(probe, None);
+        let mut reads = [failed(std::io::ErrorKind::Interrupted), None].into_iter();
+        let probe = wait_for_hello(Duration::from_secs(5), |_| reads.next().flatten());
+        assert_eq!(probe, None);
     }
 
     #[test]
