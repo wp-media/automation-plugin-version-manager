@@ -66,14 +66,15 @@ config key or env var changes it), so `<GIT_REF>` only reaches that
 repository: its branches, tags, commits and PRs (fork PRs included). Code
 that lives elsewhere is built from a clone you make yourself, with `--repo`:
 
-- a GitHub Security Advisory temporary private fork
-  (`<owner>/<repo>-ghsa-xxxx-xxxx-xxxx`): its branches and PRs belong to the
-  fork, not to the plugin's repository, so `pr:N`/`branch:X` can't reach them;
+- a GitHub Security Advisory temporary private fork (a separate repository,
+  typically named `<repo>-ghsa-xxxx-xxxx-xxxx`; not tested with apvm):
+  `pr:N`/`branch:X` resolve only in the plugin's repository, so a branch or PR
+  that exists only in the fork is out of reach;
 - another GitHub repository, or a non-GitHub remote (GitLab, any git URL).
 
 ```sh
 git clone <url> ~/src/plugin-fork                   # with your own git credentials
-git -C ~/src/plugin-fork checkout <branch>          # or a PR of that GitHub repo:
+git -C ~/src/plugin-fork checkout <branch>          # or a PR, if GitHub exposes pull/N/head there:
 git -C ~/src/plugin-fork fetch origin pull/N/head:pr-N
 git -C ~/src/plugin-fork checkout pr-N
 apvm build <plugin> HEAD ./out --repo ~/src/plugin-fork               # asks [y/N]: answer y
@@ -81,16 +82,19 @@ apvm build <plugin> HEAD ./out --repo ~/src/plugin-fork --trust-fork  # no termi
 apvm wp install -s <site> --zip ./out/<zip>         # optional: deploy a zip listed under Artifacts:
 ```
 
-- apvm never calls GitHub and uses no token for `--repo`: reaching the fork
-  (e.g. as an advisory collaborator) is up to your `git clone`.
+- The build makes no GitHub call, needs no token and is never cached:
+  reaching the fork (e.g. as an advisory collaborator) is up to your
+  `git clone`.
 - The clone's `origin` is not the plugin's repository, so the build asks first
   (`… is not a clone of <owner/repo> (origin: <url>)`), and the approved build
   runs without credential variables (`GITHUB_TOKEN`, `GH_TOKEN`,
   `COMPOSER_AUTH`, `NPM_TOKEN`, `NODE_AUTH_TOKEN`, `SSH_AUTH_SOCK`, …): a build
-  step that needs one (a private npm or Composer registry, a git dependency
-  over the SSH agent) fails. It is not a sandbox: the scripts still run as you.
+  step that reads one of them (e.g. registry auth set through these variables,
+  a git dependency over the SSH agent) fails. Only variables are removed, not
+  a sandbox: the scripts still run as you, with your files (`~/.npmrc`,
+  Composer's `auth.json`, SSH keys) reachable.
 - The clone must hold the same plugin (`… is not a <plugin> repository: <file>
-  missing at the built commit` otherwise). Never cached.
+  missing at the built commit` otherwise).
 - napi: `repoPath` (absolute) with `approvedForkCommit` or `trustFork`.
 
 **A fork PR for `apvm wp install`.** `wp install <PLUGIN> <GIT_REF>` can't

@@ -1365,7 +1365,7 @@ PLUGINS group): the zips', then the build's.
   <yes|no>` (typed text quoted, a `'` inside written `'\''`, as for the
   zip's file), and a run that fails before its report (a refused plan, a
   failed build, no confirmation) ends its log with
-  `failed: <code>: <message>` and prints `Log: <path>` on stderr. Private repositories (BackWPup, WP Rocket) need a
+  `failed: <code>: <message>` and prints `Log: <path>` on stderr. A private repository (BackWPup) needs a
   GitHub token (`GITHUB_TOKEN`, `GH_TOKEN`, `gh`, or the config's).
   A fork PR fails (`build_failed`: no `--trust-fork` here), and code the
   plugin's repository doesn't hold (an advisory fork, another remote) can't be
