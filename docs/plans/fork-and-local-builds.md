@@ -297,6 +297,8 @@ Effort: XS < 1 h · S ≈ half day · M ≈ 1 day · L ≈ 2–3 days. Every pha
 
 ## 7. Out of scope / later
 
+Follow-ups (fork approval and `--repo` for installs, other GitHub repos, non-GitHub remotes): [build-sources](build-sources.md).
+
 - Caching clean local commits (`commit:<sha>`), or `--warm-cache` with `--repo`.
 - Building from an arbitrary remote URL / fork remote (`--remote`), now unnecessary for PRs.
 - Submodules (not used by any registered project; remote builds don't init them either).
