@@ -355,7 +355,7 @@ apvm wp list -g qa
 apvm wp is-active -s shop backwpup-pro --quiet && echo active   # exit 0 yes, 1 no, 2 refused, 3 cannot tell
 
 # Change (plan → confirm if risky → apply → verify → report; --dry-run, -y, --json)
-apvm wp install -g qa backwpup pr:123 --variants pro-en --activate   # built once the plan is confirmed (or needs none) and a site acts
+apvm wp install -g qa backwpup pr:123 --variants pro-en --activate   # built once the plan is confirmed (or needs none) and a site acts; never with --dry-run
 apvm wp install -s shop --zip ./akismet.zip --force
 apvm wp deactivate -g qa backwpup-pro
 apvm wp uninstall -s blog backwpup-pro -y
