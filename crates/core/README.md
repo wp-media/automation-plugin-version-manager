@@ -346,7 +346,18 @@ is that gate, public for front ends that do not ask, such as napi's
 `installBuild`). Front ends that confirm run the steps
 themselves (the CLI's `wp install <PLUGIN> <GIT_REF>`), skipping the build
 when `deploy::runs_steps(&plan)` is false and reporting
-`deploy::unapplied(&plan, reporter)` instead. Errors: `Error::Deploy(DeployError)`, with `code()`. Tests run
+`deploy::unapplied(&plan, reporter)` instead. `BuildPackageRequest`
+(`new(project, git_ref)` + `variants`, `version`, `no_cache`,
+`fork_approval` setters) carries the build's [`ForkApproval`](#trust-gate-forkapproval)
+(default `Deny`) to the build; its `log_line()` is the run log's `build: …`
+line, ending ` approval any` / ` approval commit <sha7>` only when approved.
+Errors: `Error::Deploy(DeployError)`, with `code()`. `deploy::error_code(&Error)`
+is the stable code front ends report for a failed build-and-install:
+`DeployError::code()`, the sites error's code, `invalid_input` (unknown
+project, repository, release or reference, missing token, `LocalRepo`),
+`not_approved` (`deploy::NOT_APPROVED`: `ForkNotApproved`,
+`ForkApprovalStale`, `LocalRepoNotTrusted`, `LocalApprovalStale`), else
+`build_failed` (`deploy::BUILD_FAILED`). Tests run
 the real `SiteManager` over apvm-sites' fake site (its `test-support`
 feature, a dev-dependency only).
 

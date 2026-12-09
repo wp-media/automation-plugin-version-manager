@@ -611,6 +611,26 @@ fn the_build_gets_variants_only_for_a_multi_variant_project() {
 }
 
 #[test]
+fn the_build_carries_the_request_approval() {
+    let dir = Path::new("/private/out");
+    let selection = select_in(&solo_hints(), "solo", &["only"]).expect("ok");
+    let plain = BuildPackageRequest::new("solo", "pr:7");
+    assert_eq!(plain.fork_approval, ForkApproval::Deny);
+    assert_eq!(
+        build_request(&plain, &selection, dir).fork_approval,
+        ForkApproval::Deny
+    );
+    let sha = "c".repeat(40);
+    for approval in [ForkApproval::Any, ForkApproval::Commit(sha)] {
+        let request = BuildPackageRequest::new("solo", "pr:7").fork_approval(approval.clone());
+        assert_eq!(
+            build_request(&request, &selection, dir).fork_approval,
+            approval
+        );
+    }
+}
+
+#[test]
 fn artifacts_pair_with_their_sources_in_source_order() {
     let sources = [
         source("backwpup", "backwpup-pro", Some("pro-en")),
@@ -796,7 +816,13 @@ fn errors_have_the_stable_code_of_their_cause() {
         Error::Git("clone failed".into()),
         Error::Build("composer failed".into()),
         Error::Io(std::io::Error::other("disk")),
-        // A fork PR nothing here can approve.
+    ];
+    for error in &failed {
+        assert_eq!(error_code(error), BUILD_FAILED, "{error:?}");
+    }
+    assert_eq!(BUILD_FAILED, "build_failed");
+    // A fork PR the caller did not approve (S4).
+    let refused = [
         Error::ForkNotApproved {
             pr: 7,
             head_repo: None,
@@ -809,10 +835,32 @@ fn errors_have_the_stable_code_of_their_cause() {
             current: None,
         },
     ];
-    for error in &failed {
-        assert_eq!(error_code(error), BUILD_FAILED, "{error:?}");
+    for error in &refused {
+        assert_eq!(error_code(error), NOT_APPROVED, "{error:?}");
     }
-    assert_eq!(BUILD_FAILED, "build_failed");
+    assert_eq!(NOT_APPROVED, "not_approved");
+}
+
+#[test]
+fn unapproved_local_code_is_not_approved_and_an_unusable_repo_is_invalid_input() {
+    let untrusted = Error::LocalRepoNotTrusted {
+        path: PathBuf::from("/src/wp-rocket"),
+        origin: None,
+        reason: Box::new(crate::git::UntrustedReason::NoOrigin),
+        commit: "b".repeat(40),
+    };
+    assert_eq!(error_code(&untrusted), NOT_APPROVED);
+    let moved = Error::LocalApprovalStale {
+        path: PathBuf::from("/src/wp-rocket"),
+        approved: "a".repeat(40),
+        current: "b".repeat(40),
+    };
+    assert_eq!(error_code(&moved), NOT_APPROVED);
+    let unusable = Error::LocalRepo {
+        path: PathBuf::from("/nope"),
+        reason: "is not a directory".into(),
+    };
+    assert_eq!(error_code(&unusable), "invalid_input");
 }
 
 // ── re-confirm after bind (P8.3/P8.6) ───────────────────────────────────
@@ -1521,4 +1569,44 @@ fn the_log_line_records_every_build_input_quoted_and_escaped() {
         "{line}"
     );
     assert!(line.contains("ref 'it'\\''s"), "{line}");
+}
+
+#[test]
+fn the_log_line_names_an_approval_only_when_given() {
+    let base = "build: project imagify ref 'pr:7' variants - version - no-cache no";
+    let request = |approval| BuildPackageRequest::new("imagify", "pr:7").fork_approval(approval);
+    assert_eq!(request(ForkApproval::Deny).log_line(), base);
+    assert_eq!(
+        request(ForkApproval::Any).log_line(),
+        format!("{base} approval any")
+    );
+    // A full SHA (SHA-1 or SHA-256, either case) as its first 7 digits.
+    for sha in ["c45bc8f".repeat(5) + "c45bc", "ABCDEF1".repeat(9) + "A"] {
+        let short = sha[..7].to_string();
+        assert_eq!(
+            request(ForkApproval::Commit(sha)).log_line(),
+            format!("{base} approval commit {short}")
+        );
+    }
+}
+
+#[test]
+fn a_logged_approval_that_is_no_sha_is_quoted_escaped_and_cut() {
+    let line = |commit: &str| {
+        BuildPackageRequest::new("imagify", "pr:7")
+            .fork_approval(ForkApproval::Commit(commit.into()))
+            .log_line()
+    };
+    // A prefix stays whole, quoted like the line's other typed text.
+    assert!(line("c45bc8f").ends_with(" approval commit 'c45bc8f'"));
+    let forged = line("x' approval any\nnext: line");
+    assert!(!forged.contains('\n'), "{forged:?}");
+    assert!(
+        forged.ends_with(" approval commit 'x'\\'' approval any\\u{a}next: line'"),
+        "{forged}"
+    );
+    // Cut at 64 characters (the longest SHA), marked.
+    let long = "a".repeat(65);
+    assert!(line(&long).ends_with(&format!(" approval commit '{}…'", "a".repeat(64))));
+    assert!(line(&"g".repeat(64)).ends_with(&format!("'{}'", "g".repeat(64))));
 }

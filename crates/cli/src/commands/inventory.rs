@@ -339,9 +339,9 @@ impl From<apvm_core::Error> for Failure {
 
 /// An apvm error's stable code (plan §4.5): core's
 /// [`apvm_core::deploy::error_code`], shared with napi (the deploy
-/// refusal's own, `invalid_input` for what the user can fix, `build_failed`
-/// for the rest). A config file that cannot be read is
-/// [`Failure::Config`]'s.
+/// refusal's own, `invalid_input` for what the user can fix,
+/// `not_approved` for code not approved, `build_failed` for the rest). A
+/// config file that cannot be read is [`Failure::Config`]'s.
 ///
 /// # Arguments
 ///

@@ -1368,7 +1368,7 @@ PLUGINS group): the zips', then the build's.
   `failed: <code>: <message>` and prints `Log: <path>` on stderr. A
   private repository (BackWPup) needs a GitHub token (`GITHUB_TOKEN`,
   `GH_TOKEN`, `gh`, or the config's).
-  A fork PR fails (`build_failed`: no `--trust-fork` here), and code the
+  A fork PR fails (`not_approved`: no `--trust-fork` here), and code the
   plugin's repository doesn't hold (an advisory fork, another remote) can't be
   named: build it with `apvm build` (`--trust-fork`, `--repo`) and install
   the zip with `--zip` ([recipe](git-refs.md#building-from-other-sources)).
@@ -1726,7 +1726,7 @@ which it returns and the remedy apvm prints.
 | Plan (item `blocked`) | `not_installed`, `already_installed` (`--if-installed fail`), `unmanaged_plugin` (a must-use plugin or drop-in), `undetermined` (the site cannot tell which plugin or which status), `variant_conflict` (two variants of one slug; siblings activated together without `--keep-siblings`), `dependency_cycle`, `requirements_unmet` (`Requires PHP` / `Requires at least` above the site's), `file_mods_disallowed` (`DISALLOW_FILE_MODS`; `--allow-file-mods`) |
 | Apply | `verification_failed` (a step ran, the re-read does not show its result), `state_drifted` (the site changed since the plan: nothing done for that step), `outcome_unknown` (the connection was lost during a change and the state could not be read back), `health_check_failed` (WordPress does not boot after an activation: run the printed `recover:` command), `wp_command_failed`, `timeout`, `site_locked`, `ownership_unfixable` |
 | Upload | `package_invalid` (a zip breaks an inspection rule, or changed since it was inspected), `insufficient_space`, `upload_corrupted`, `staging_failed` |
-| Build (`wp install <PLUGIN> <GIT_REF>`) | `build_failed` (git, GitHub, the build's commands, the cache); a missing git reference or unreadable config is `invalid_input` |
+| Build (`wp install <PLUGIN> <GIT_REF>`) | `build_failed` (git, GitHub, the build's commands, the cache); `not_approved` (code not approved: a fork PR); a missing git reference or unreadable config is `invalid_input` |
 | Status queries | `expectation_not_met`, `undetermined` |
 | Input, inventory | `invalid_input`, `confirmation_required` (no terminal and no `-y`), `inventory_invalid`, `inventory_unsupported` (written by a newer apvm, unreadable), `inventory_read_only` (newer, readable), `inventory_io`, `inventory_locked`, `inventory_changed` |
 | Other | `process_failed` (a local program, such as `ssh`, could not be started or read), `internal_error` (should not happen; replaces a crash) |

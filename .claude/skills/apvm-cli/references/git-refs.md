@@ -99,7 +99,7 @@ apvm wp install -s <site> --zip ./out/<zip>         # optional: deploy a zip lis
 - napi: `repoPath` (absolute) with `approvedForkCommit` or `trustFork`.
 
 **A fork PR for `apvm wp install`.** `wp install <PLUGIN> <GIT_REF>` can't
-approve fork code (no `--trust-fork` there; it fails with `build_failed`).
+approve fork code (no `--trust-fork` there; it fails with `not_approved`).
 Build it with `apvm build`, then install the zip (napi: an approved `build()`,
 then `install()` the zip):
 
@@ -216,7 +216,7 @@ never stored in the cache (a cached build of its commit is still served).
 `--warm-cache` of a fork PR is therefore refused before any question, whatever
 the cache holds: `Cache error: PR #N comes from a fork (owner:branch); fork
 builds are never cached, so there is nothing to warm: build it instead`.
-`apvm wp install` can't approve: a fork PR there fails with `build_failed`;
+`apvm wp install` can't approve: a fork PR there fails with `not_approved`;
 build it, then install the zip ([recipe](#building-from-other-sources)).
 
 Every PR (fork or not; open, closed or merged; branch deleted or not) is built

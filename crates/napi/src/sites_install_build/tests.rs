@@ -312,7 +312,7 @@ fn core_errors_keep_their_js_code() {
 #[test]
 fn a_fork_pr_rejects_with_its_code_and_details() {
     // No option approves one here: the caller branches on the same code and
-    // properties as `build()`'s, and the run log records a failed build.
+    // properties as `build()`'s, and the run log records the refusal.
     let lines = std::cell::RefCell::new(Vec::<String>::new());
     let note = |line: &str| lines.borrow_mut().push(line.to_string());
     let fork = || apvm_core::Error::ForkNotApproved {
@@ -334,7 +334,7 @@ fn a_fork_pr_rejects_with_its_code_and_details() {
     assert_eq!(code, "ForkNotApproved");
     assert_eq!(message, error.to_string());
     assert_eq!(props, crate::error::core_error_props(&error));
-    assert_eq!(lines.take(), [format!("failed: build_failed: {message}")]);
+    assert_eq!(lines.take(), [format!("failed: not_approved: {message}")]);
 }
 
 #[test]
