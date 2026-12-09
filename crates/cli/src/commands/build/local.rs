@@ -1,14 +1,34 @@
-//! `apvm build --repo <DIR> [--uncommitted]`: build from a local clone
-//! (plan §4). The core does the work ([`apvm_core::LocalSource`]); this
-//! module resolves `--repo` to its work-tree root before the build, so the
-//! root (a parent repository found from a subdirectory too) is shown and
-//! is what the core builds, and words the display.
+//! `--repo <DIR> [--uncommitted]` of `apvm build` and `apvm wp install`:
+//! build from a local clone (plan §4). The core does the work
+//! ([`apvm_core::LocalSource`]); this module resolves `--repo` to its
+//! work-tree root before the build (before any site, for `wp install`), so
+//! the root (a parent repository found from a subdirectory too) is shown
+//! and is what the core builds, and words the display.
 
 use std::path::Path;
 
 use apvm_core::git::LocalRepo;
 use apvm_core::{LocalOrigin, LocalSource, Result};
 use apvm_sites::printable;
+
+use super::OriginArgs;
+
+/// The repository `origin`'s `--repo` names ([`open`]), `None` without
+/// `--repo`.
+///
+/// # Arguments
+///
+/// * `origin` - `--repo`, `--uncommitted`
+///
+/// # Errors
+///
+/// [`open`]'s.
+pub async fn open_origin(origin: &OriginArgs) -> Result<Option<LocalOrigin>> {
+    match &origin.repo {
+        Some(dir) => Ok(Some(open(dir, origin.uncommitted).await?)),
+        None => Ok(None),
+    }
+}
 
 /// The repository `--repo` names: its absolute work-tree root (a relative
 /// `dir` resolves against the current directory), and `--uncommitted`.
@@ -49,11 +69,31 @@ pub fn source(origin: &LocalOrigin) -> LocalSource {
 ///
 /// * `origin` - The repository built from
 pub fn suffix(origin: &LocalOrigin) -> String {
-    let path = printable(&origin.repo_dir.to_string_lossy());
-    if origin.uncommitted {
-        format!(" (local: {path}, + uncommitted changes)")
+    format!(" ({})", description(&origin.repo_dir, origin.uncommitted))
+}
+
+/// [`suffix`] of the repository a build request names (`wp install`).
+///
+/// # Arguments
+///
+/// * `source` - The request's local source (its root, [`open`])
+pub fn source_suffix(source: &LocalSource) -> String {
+    format!(" ({})", description(&source.repo_dir, source.uncommitted))
+}
+
+/// `local: /path` or `local: /path, + uncommitted changes`, the path
+/// escaped ([`printable`]; non-UTF-8 lossy).
+///
+/// # Arguments
+///
+/// * `repo_dir` - The repository's root
+/// * `uncommitted` - Whether uncommitted changes are built too
+pub fn description(repo_dir: &Path, uncommitted: bool) -> String {
+    let path = printable(&repo_dir.to_string_lossy());
+    if uncommitted {
+        format!("local: {path}, + uncommitted changes")
     } else {
-        format!(" (local: {path})")
+        format!("local: {path}")
     }
 }
 
@@ -89,6 +129,27 @@ mod tests {
             suffix(&origin("/src/a\n\u{1b}[2J\u{202e}", false)),
             " (local: /src/a\\u{a}\\u{1b}[2J\\u{202e})"
         );
+    }
+
+    #[test]
+    fn a_requests_suffix_reads_as_its_origins() {
+        for uncommitted in [false, true] {
+            let origin = origin("/src/a\u{1b}[2J", uncommitted);
+            assert_eq!(source_suffix(&source(&origin)), suffix(&origin));
+        }
+        assert_eq!(
+            description(Path::new("/src/wpr"), true),
+            "local: /src/wpr, + uncommitted changes"
+        );
+    }
+
+    #[tokio::test]
+    async fn without_repo_nothing_is_opened() {
+        let origin = OriginArgs {
+            uncommitted: true,
+            ..OriginArgs::default()
+        };
+        assert_eq!(open_origin(&origin).await.expect("no repository"), None);
     }
 
     #[test]

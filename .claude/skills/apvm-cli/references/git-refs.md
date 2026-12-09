@@ -66,7 +66,8 @@ rule and its gaps.
 Each plugin's repository is fixed (`apvm info <plugin>` shows it; no flag,
 config key or env var changes it), so `<GIT_REF>` only reaches that
 repository: its branches, tags, commits and PRs (fork PRs included). Code
-that lives elsewhere is built from a clone you make yourself, with `--repo`:
+that lives elsewhere is built from a clone you make yourself, with `--repo`
+(`apvm build`, or `apvm wp install` to install it on sites):
 
 - a GitHub Security Advisory temporary private fork (a separate repository,
   typically named `<repo>-ghsa-xxxx-xxxx-xxxx`; not tested with apvm):
@@ -81,7 +82,7 @@ git -C ~/src/plugin-fork fetch origin pull/N/head:pr-N
 git -C ~/src/plugin-fork checkout pr-N
 apvm build <plugin> HEAD ./out --repo ~/src/plugin-fork               # asks [y/N]: answer y
 apvm build <plugin> HEAD ./out --repo ~/src/plugin-fork --trust-fork  # no terminal (scripts, CI)
-apvm wp install -s <site> --zip ./out/<zip>         # optional: deploy a zip listed under Artifacts:
+apvm wp install -s <site> <plugin> HEAD --repo ~/src/plugin-fork      # or build and install on sites
 ```
 
 - apvm makes no GitHub call for it (its build steps, e.g. `composer install`,
@@ -101,6 +102,9 @@ apvm wp install -s <site> --zip ./out/<zip>         # optional: deploy a zip lis
   (`~/.npmrc`, Composer's `auth.json`, SSH keys) reachable.
 - The clone must hold the same plugin (`… is not a <plugin> repository: <file>
   missing at the built commit` otherwise).
+- `wp install --repo` asks once the plan is confirmed, before any site is
+  changed (`-y` never approves it; no terminal: `not_approved`), and refuses
+  a path that is no repository (`invalid_input`) before any site.
 - napi: `repoPath` (absolute) with `approvedForkCommit` or `trustFork`.
 
 **A fork PR for `apvm wp install`.** `wp install <PLUGIN> <GIT_REF>` asks

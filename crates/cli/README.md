@@ -29,8 +29,8 @@ The `build` command is the primary command. It accepts a plugin name, a git refe
 apvm build <PLUGIN> <GIT_REF> [OUTPUT] [OPTIONS]
 ```
 
-`<PLUGIN> <GIT_REF>`, `--ver`, `--variants`, `--no-cache` and `--trust-fork` are the
-source arguments `apvm wp install` shares to install a build on sites
+`<PLUGIN> <GIT_REF>`, `--ver`, `--variants`, `--no-cache`, `--trust-fork`, `--repo`
+and `--uncommitted` are the source arguments `apvm wp install` shares to install a build on sites
 (there `--variants` has no default).
 
 ### Arguments
@@ -183,7 +183,8 @@ apvm build backwpup HEAD --repo . --uncommitted
 
 Code `<GIT_REF>` can't reach (a GitHub Security Advisory private fork, another
 repository, a non-GitHub remote): clone it yourself and build the clone with
-`--repo` ([recipe](../../.claude/skills/apvm-cli/references/git-refs.md#building-from-other-sources)).
+`--repo` ([recipe](../../.claude/skills/apvm-cli/references/git-refs.md#building-from-other-sources)),
+or install it on sites with `apvm wp install … --repo`.
 
 ### Special Keyword Refs
 
@@ -592,6 +593,7 @@ apvm wp install -g qa --zip child.zip --zip parent.zip --activate   # parent act
 apvm wp install -s shop --zip backwpup-pro.zip --force -y           # replace files, data kept
 apvm wp install -g qa backwpup 123 --variants pro-en --activate     # build PR 123 once the plan is confirmed (or needs none) and a site acts
 apvm wp install -s shop wp-rocket pr:9172 --trust-fork -y          # a fork PR, unasked (scripts, CI)
+apvm wp install -s shop wp-rocket HEAD --repo ~/src/wp-rocket       # a local clone (never cached)
 apvm wp ownership -s ftpsite backwpup-pro --fix   # chgrp/chmod as the site's identity
 apvm wp status -g qa backwpup-pro --ownership     # assert ownership (exit 1 if not)
 apvm wp run -s shop -- option get siteurl         # WP-CLI's raw output and exit code
@@ -604,7 +606,7 @@ apvm wp run -g qa -y -- cache flush               # may write: asks, or -y
 | `status` | targets; exactly one of `<SLUG>…`, `--project <NAME>`, `--all [--exclude <SLUG>,…]`; `--expect installed\|absent\|active\|active-network\|inactive`, `--version <VERSION>`, `--variant <VARIANT>`, `--ownership`, `--json`, `-j`/`--jobs <N>` |
 | `is-installed <SLUG>…` | targets; `--quiet` (prints nothing) or `--json` |
 | `is-active <SLUG>…` | targets; `--network` (network-active only), `--quiet` or `--json` |
-| `install` | targets; SOURCES, at least one: `<PLUGIN> <GIT_REF>` (as `build`) with `--variants <V>,…` (required for a plugin with several), `-v`/`--ver <VERSION>`, `--no-cache`, `--trust-fork`, and/or `--zip <FILE>` (repeatable); `--if-installed fail\|skip\|replace\|reinstall` or `--force` (= `replace`); `--activate [--network] [--keep-siblings]`, `--no-health-check`, `--allow-file-mods`; RUN |
+| `install` | targets; SOURCES, at least one: `<PLUGIN> <GIT_REF>` (as `build`) with `--variants <V>,…` (required for a plugin with several), `-v`/`--ver <VERSION>`, `--no-cache`, `--repo <DIR> [--uncommitted]`, `--trust-fork`, and/or `--zip <FILE>` (repeatable); `--if-installed fail\|skip\|replace\|reinstall` or `--force` (= `replace`); `--activate [--network] [--keep-siblings]`, `--no-health-check`, `--allow-file-mods`; RUN |
 | `activate` | targets; PLUGINS (as `status`); `--network`, `--keep-siblings`, `--no-health-check`; RUN: `--dry-run`, `-y`/`--yes`, `--json`, `-j`/`--jobs <N>`, `--lock-wait <SECS>` (default 60, 0–86400) |
 | `deactivate` | targets; PLUGINS; `--no-load`; RUN |
 | `uninstall` | targets; PLUGINS; `--allow-file-mods`; RUN |
@@ -750,6 +752,15 @@ the build starts (stdin and stderr terminals; on stderr with `--json`), before
 any site is locked, or builds unasked with `--trust-fork` (needs `<PLUGIN>`;
 `-y` never approves it); declined, no terminal or moved since the yes:
 `not_approved`, nothing changed; a yes logs `build approved: commit <sha7>`;
+`--repo <DIR> [--uncommitted]` (needs `<PLUGIN>`) builds from a local clone
+as `apvm build --repo` does, never cached (`--no-cache` redundant): it is
+opened before any site (relative to the CWD, its root used), so a path that
+is no repository is `invalid_input` with nothing reached (`--dry-run`
+included); shown as `Source   wp-rocket · HEAD (local: /src/wp-rocket[, +
+uncommitted changes]; built after confirmation; not cached)`; an untrusted
+clone asks as a fork PR does (`not_approved` when refused); `--uncommitted`
+on a ref that is not `HEAD` is `invalid_input`; the run log's `build:` line
+ends ` local '<root>'[ +uncommitted]`;
 a `--ver`
 the build would refuse (other than letters, digits, `.`, `_`, `+`, `-`;
 max 64) is `invalid_input` before any site;

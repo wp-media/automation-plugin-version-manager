@@ -1271,7 +1271,13 @@ fn the_logged_request_starts_with_any_only_under_trust_fork() {
     let plain = approved_request(&source, &OriginArgs::default());
     assert_eq!(plain.fork_approval, ForkApproval::Deny);
     assert_eq!(plain.log_line(), build_request(&source).log_line());
-    let trusted = approved_request(&source, &OriginArgs { trust_fork: true });
+    let trusted = approved_request(
+        &source,
+        &OriginArgs {
+            trust_fork: true,
+            ..OriginArgs::default()
+        },
+    );
     assert_eq!(trusted.fork_approval, ForkApproval::Any);
     assert!(
         trusted.log_line().ends_with(" no-cache no approval any"),
@@ -1332,7 +1338,15 @@ fn the_packager_trusts_only_what_its_request_starts_with() {
         verbose: false,
     };
     let source = source("imagify", "pr:9172", None);
-    let trusted = ApvmPackager::new(context(), &source, &OriginArgs { trust_fork: true }, false);
+    let trusted = ApvmPackager::new(
+        context(),
+        &source,
+        &OriginArgs {
+            trust_fork: true,
+            ..OriginArgs::default()
+        },
+        false,
+    );
     assert_eq!(trusted.request.fork_approval, ForkApproval::Any);
     let asking = ApvmPackager::new(context(), &source, &OriginArgs::default(), true);
     assert_eq!(asking.request.fork_approval, ForkApproval::Deny);
@@ -1341,3 +1355,5 @@ fn the_packager_trusts_only_what_its_request_starts_with() {
     assert_eq!(failure.code(), "invalid_input");
     assert!(asking.take_log_notes().is_empty());
 }
+
+mod local;

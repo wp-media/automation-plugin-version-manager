@@ -1,0 +1,166 @@
+//! `apvm wp install <PLUGIN> <GIT_REF> --repo <DIR> [--uncommitted]`:
+//! clap's rules, and the clone opened once before anything else (a path
+//! that is no repository refused as `invalid_input` before the inventory,
+//! a site or apvm's instance is touched, `--dry-run` included; the root
+//! found goes to both the build and the run log).
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use clap::CommandFactory;
+
+use super::*;
+use crate::commands::wp::install::build::BuildContext;
+
+#[test]
+fn repo_and_uncommitted_parse_with_a_build_and_keep_the_path_as_typed() {
+    let args = parse(&[
+        "-s",
+        "shop",
+        "imagify",
+        "HEAD",
+        "--repo",
+        "../src/imagify",
+        "--uncommitted",
+        "--trust-fork",
+        "--no-cache",
+    ])
+    .expect("parses");
+    assert_eq!(args.origin.repo, Some(PathBuf::from("../src/imagify")));
+    assert!(args.origin.uncommitted && args.origin.trust_fork);
+    assert!(
+        args.build.as_ref().expect("a build").no_cache,
+        "redundant, accepted"
+    );
+    let args = parse(&["-s", "shop", "imagify", "HEAD"]).expect("parses");
+    assert_eq!(args.origin.repo, None);
+    assert!(!args.origin.uncommitted);
+}
+
+#[test]
+fn clap_ties_repo_to_a_build_and_uncommitted_to_repo() {
+    for args in [
+        &["-s", "shop", "--zip", "a.zip", "--repo", "."][..],
+        &["-s", "shop", "--repo", "."],
+    ] {
+        let error = parse(args).expect_err("refused");
+        assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument, "{args:?}");
+        assert!(error.to_string().contains("<PLUGIN>"), "{args:?}: {error}");
+    }
+    let error = parse(&["-s", "shop", "imagify", "HEAD", "--uncommitted"]).expect_err("refused");
+    assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+    assert!(error.to_string().contains("--repo"), "{error}");
+}
+
+#[test]
+fn repos_help_in_install_says_it_is_opened_before_any_site_and_never_cached() {
+    let help = Cli::command().render_long_help().to_string();
+    let at = help.find("--repo <DIR>").expect("listed");
+    let text = &help[at..];
+    assert!(text.contains("With <PLUGIN>"), "{text}");
+    assert!(text.contains("never cached"), "{text}");
+    assert!(text.contains("before any site is reached"), "{text}");
+    let entry = &text[..text.find("\n\n  ").unwrap_or(text.len())];
+    assert!(!entry.contains("--warm-cache"), "{entry}");
+}
+
+/// A build context whose instance is never made: `made` records a try.
+fn context_recording(made: &Rc<Cell<bool>>) -> BuildContext {
+    let made = Rc::clone(made);
+    BuildContext {
+        connect: Box::new(move || {
+            made.set(true);
+            Box::pin(async { Err(Failure::Usage("no apvm in tests".into())) })
+        }),
+        verbose: false,
+    }
+}
+
+#[test]
+fn a_path_that_is_no_repository_is_refused_before_anything_is_reached() {
+    let dir = TempDir::new().expect("dir");
+    // An unreadable inventory: reaching the run would fail on it instead.
+    let inventory = dir.path().join("inventory.json");
+    std::fs::write(&inventory, "not json").expect("inventory");
+    let logs = dir.path().join("logs");
+    let hints = hints();
+    let context = Context {
+        inventory: &inventory,
+        log_dir: &logs,
+        hints: &hints,
+    };
+    let missing = dir.path().join("missing");
+    let missing = missing.to_str().expect("UTF-8 temp path");
+    for extra in [&[][..], &["--dry-run"], &["--json"]] {
+        let mut argv = vec!["-s", "shop", "imagify", "HEAD", "--repo", missing];
+        argv.extend_from_slice(extra);
+        let args = parse(&argv).expect("parses");
+        let made = Rc::new(Cell::new(false));
+        let control = dir.path().join("control");
+        let result = block_on(args.execute(&context, &control, Some(context_recording(&made))));
+        let failure = result.expect_err("refused");
+        assert!(
+            matches!(failure, Failure::Core(apvm_core::Error::LocalRepo { .. })),
+            "{extra:?}: {failure:?}"
+        );
+        assert_eq!(failure.code(), "invalid_input", "{extra:?}");
+        assert_eq!(failure.exit_code(), 1, "{extra:?}");
+        assert!(!made.get(), "{extra:?}: apvm's instance was made");
+        assert!(!logs.exists(), "{extra:?}: a run log was started");
+        assert!(!control.exists(), "{extra:?}: a connection was prepared");
+    }
+}
+
+/// Run `git` with `args` in `dir`.
+fn git(dir: &Path, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .status()
+        .expect("git runs");
+    assert!(status.success(), "git {args:?}");
+}
+
+#[test]
+fn the_root_found_once_goes_to_the_build_and_the_run_log() {
+    let repo = TempDir::new().expect("repo");
+    git(repo.path(), &["init", "-q"]);
+    let sub = repo.path().join("inc");
+    std::fs::create_dir(&sub).expect("subdirectory");
+    let sub = sub.to_str().expect("UTF-8 temp path");
+    let args = parse(&[
+        "-s",
+        "shop",
+        "imagify",
+        "HEAD",
+        "--repo",
+        sub,
+        "--uncommitted",
+        "--dry-run",
+    ])
+    .expect("parses");
+    let dir = TempDir::new().expect("dir");
+    let (inventory, logs, hints) = (dir.path().join("i.json"), dir.path().join("l"), hints());
+    let context = Context {
+        inventory: &inventory,
+        log_dir: &logs,
+        hints: &hints,
+    };
+    let made = Rc::new(Cell::new(false));
+    let registry = ProjectRegistry::with_known_projects();
+    let prepared = block_on(args.prepared(&context, &registry, Some(context_recording(&made))));
+    let (_job, notes, packager) = prepared.expect("prepared");
+    assert!(!made.get(), "opening the clone makes no apvm instance");
+    let request = packager.expect("a build").request().clone();
+    let local = request.local.clone().expect("a local build");
+    assert!(local.repo_dir.is_absolute(), "{}", local.repo_dir.display());
+    assert_eq!(
+        local.repo_dir.canonicalize().expect("root"),
+        repo.path().canonicalize().expect("repo"),
+        "the subdirectory's repository root"
+    );
+    assert!(local.uncommitted);
+    // The run log records what is built: the same request, the same root.
+    assert_eq!(notes.log, [request.log_line()]);
+    assert!(notes.log[0].ends_with(" +uncommitted"), "{}", notes.log[0]);
+}

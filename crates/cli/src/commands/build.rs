@@ -8,7 +8,7 @@
 //! or passes `--trust-fork`. `--repo` builds from a local clone ([`local`]).
 
 pub(crate) mod approval;
-mod local;
+pub(crate) mod local;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -139,9 +139,30 @@ pub struct BuildArgs {
     pub warm_cache: bool,
 
     /// Where the code may come from and whether it is trusted
-    /// (`--trust-fork`; shared with `apvm wp install`)
+    /// (`--trust-fork`, `--repo`, `--uncommitted`; shared with `apvm wp
+    /// install`)
     #[command(flatten)]
     pub origin: OriginArgs,
+}
+
+/// Where a build's code may come from and whether it is trusted: the
+/// arguments `apvm build` and `apvm wp install <PLUGIN> <GIT_REF>` share
+/// besides [`SourceArgs`] (no conflict here names an argument only one of
+/// them has).
+#[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
+pub struct OriginArgs {
+    /// Build code that doesn't come from the registry repository (fork PRs;
+    /// `--repo` clones of another origin) without asking
+    ///
+    /// Without it, apvm shows where such code comes from and its commit, and
+    /// asks `[y/N]` before anything is cloned or run (default No); a yes
+    /// approves that commit only, for this run. Unless stdin and stderr are
+    /// terminals (scripts, CI) nothing is asked, so the build is refused
+    /// unless this flag is passed. Building runs that code's own npm/composer scripts with your
+    /// permissions: it runs without well-known credential variables
+    /// (`GITHUB_TOKEN`, `SSH_AUTH_SOCK`, …), but it is not a sandbox.
+    #[arg(long = "trust-fork")]
+    pub trust_fork: bool,
 
     /// Build from this local clone instead of GitHub (never cached)
     ///
@@ -163,26 +184,6 @@ pub struct BuildArgs {
     /// `.gitattributes` rules apply to line endings.
     #[arg(long, requires = "repo")]
     pub uncommitted: bool,
-}
-
-/// Where a build's code may come from and whether it is trusted: the
-/// arguments `apvm build` and `apvm wp install <PLUGIN> <GIT_REF>` share
-/// besides [`SourceArgs`] (no conflict here names an argument only one of
-/// them has).
-#[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
-pub struct OriginArgs {
-    /// Build code that doesn't come from the registry repository (fork PRs;
-    /// `--repo` clones of another origin) without asking
-    ///
-    /// Without it, apvm shows where such code comes from and its commit, and
-    /// asks `[y/N]` before anything is cloned or run (default No); a yes
-    /// approves that commit only, for this run. Unless stdin and stderr are
-    /// terminals (scripts, CI) nothing is asked, so the build is refused
-    /// unless this flag is passed. Building runs that code's own npm/composer scripts with your
-    /// permissions: it runs without well-known credential variables
-    /// (`GITHUB_TOKEN`, `SSH_AUTH_SOCK`, …), but it is not a sandbox.
-    #[arg(long = "trust-fork")]
-    pub trust_fork: bool,
 }
 
 /// What one run of `apvm build` builds, fixed before the first attempt and
@@ -329,10 +330,7 @@ impl BuildArgs {
         // 1b. `--repo`: its work-tree root, shown in the Reference line and
         //     built as is (a parent repository found from a subdirectory is
         //     therefore visible).
-        let local = match &self.repo {
-            Some(dir) => Some(local::open(dir, self.uncommitted).await?),
-            None => None,
-        };
+        let local = local::open_origin(&self.origin).await?;
 
         // 2. What to build: version, variants, output and ref (`job`).
         let job = self.job(builder, local);
@@ -792,7 +790,7 @@ fn summary_description(result: &apvm_core::BuildOutput) -> String {
 /// otherwise reorder (U+202E) or recolor the terminal line. Names are also
 /// cut ([`RefSource::description`]): a typed `release:<tag>` shows here
 /// before the release is known to exist.
-fn reference_line(resolved: &ResolvedRef) -> String {
+pub(crate) fn reference_line(resolved: &ResolvedRef) -> String {
     let description = printable(&resolved.detailed_description());
     match (&resolved.source, resolved.commit_sha.as_deref()) {
         (RefSource::Commit(_), _) | (_, None) => description,
@@ -914,9 +912,11 @@ mod tests {
             },
             output: PathBuf::from("."),
             warm_cache: false,
-            origin: OriginArgs { trust_fork: false },
-            repo: None,
-            uncommitted: false,
+            origin: OriginArgs {
+                trust_fork: false,
+                repo: None,
+                uncommitted: false,
+            },
         }
     }
 
@@ -1097,13 +1097,16 @@ mod tests {
             "--no-cache",
         ])
         .expect("a local build must parse");
-        assert_eq!(cli.args.repo, Some(PathBuf::from("../src/wp-rocket")));
-        assert!(cli.args.uncommitted && cli.args.origin.trust_fork);
+        assert_eq!(
+            cli.args.origin.repo,
+            Some(PathBuf::from("../src/wp-rocket"))
+        );
+        assert!(cli.args.origin.uncommitted && cli.args.origin.trust_fork);
         assert_eq!(cli.args.output, PathBuf::from("./out"));
         let cli = WarmTestCli::try_parse_from(["apvm", "wp-rocket", "HEAD"])
             .expect("a registry build must parse");
-        assert_eq!(cli.args.repo, None);
-        assert!(!cli.args.uncommitted);
+        assert_eq!(cli.args.origin.repo, None);
+        assert!(!cli.args.origin.uncommitted);
     }
 
     /// The `--repo` origin in these tests.
