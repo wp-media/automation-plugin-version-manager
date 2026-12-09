@@ -15,6 +15,7 @@ use crate::commands::trust::{self, ForkApproval, ensure_fork_approved};
 use crate::error::{Error, Result};
 use crate::git::{
     BuildWorkspace, RefResolver, RefSource, RemoteGit, Repository, ResolvedRef, expand_commit,
+    is_full_sha,
 };
 use crate::github::client::{download_asset_owned, pr_fetch_error};
 use crate::github::{GitHubClient, ReleaseAsset};
@@ -748,11 +749,9 @@ async fn pull_request_target(
     is_fork: bool,
     reporter: &dyn ProgressReporter,
 ) -> Result<String> {
+    // Defense in depth: `execute` already refused this (`refuse_unpinned_fork`).
     if is_fork && head_sha.is_none() {
-        return Err(Error::Git(format!(
-            "PR #{number} comes from a fork and its head commit is unknown; a fork PR \
-             builds only the commit it was resolved at, so it is not built"
-        )));
+        return Err(unpinned_fork(number));
     }
     if let Some(sha) = head_sha {
         if repo.has_commit(sha).await? {
@@ -776,6 +775,44 @@ async fn pull_request_target(
         )));
     }
     Ok(tip)
+}
+
+/// The [`Error::Git`] for fork PR `number` whose head commit is unknown:
+/// it can't be pinned, so it is never built.
+///
+/// # Arguments
+///
+/// * `number` - The PR number
+fn unpinned_fork(number: u64) -> Error {
+    Error::Git(format!(
+        "PR #{number} comes from a fork and its head commit is unknown; a fork PR \
+         builds only the commit it was resolved at, so it is not built"
+    ))
+}
+
+/// Refuse a fork PR (trusted owner or not) whose head commit is unknown
+/// (absent, or not a full SHA), right after resolving and before anything
+/// is reported, cached, cloned or run: a fork builds only its pinned,
+/// resolved head ([`pull_request_target`] checks again at checkout).
+///
+/// # Arguments
+///
+/// * `resolved` - The resolved reference
+///
+/// # Errors
+///
+/// [`Error::Git`] ([`unpinned_fork`]) for a fork PR without a full-SHA
+/// `commit_sha`; `Ok(())` otherwise.
+fn refuse_unpinned_fork(resolved: &ResolvedRef) -> Result<()> {
+    match resolved.source {
+        RefSource::PullRequest(number)
+            if resolved.fork.is_some()
+                && !resolved.commit_sha.as_deref().is_some_and(is_full_sha) =>
+        {
+            Err(unpinned_fork(number))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The first 7 characters of a SHA (the whole value when shorter).
@@ -810,7 +847,7 @@ fn refuse_fork_warm(resolved: &ResolvedRef, warm_cache: bool) -> Result<()> {
     // Escaped: the label and repo come from GitHub.
     let origin = crate::error::fork_origin(fork.head_label.as_deref(), fork.head_repo.as_deref());
     Err(Error::Cache(format!(
-        "{} comes from a fork ({origin}) of another owner; builds of other owners' forks \
+        "{} comes from a fork ({origin}) not owned by the registry owner; such builds \
          are never cached, so there is nothing to warm: build it instead",
         resolved.source.description()
     )))
@@ -993,7 +1030,9 @@ impl<'a> BuildCommand<'a> {
     /// 4. Reference resolution (`resolve_reference`); a fork PR of the
     ///    registry owner is marked trusted (`trust::mark_trusted_owner`,
     ///    plan S16: it then builds as a same-repo PR, but its checkout stays
-    ///    pinned). Reported as [`BuildEvent::ReferenceResolved`]; an
+    ///    pinned); any fork PR whose head commit is unknown is refused
+    ///    (`refuse_unpinned_fork`). Reported as
+    ///    [`BuildEvent::ReferenceResolved`]; an
     ///    untrusted fork PR warm is refused here (such builds are never
     ///    cached), then the trust gate ([`ensure_fork_approved`] with the
     ///    request's [`ForkApproval`]): an unapproved untrusted fork PR stops
@@ -1113,6 +1152,7 @@ impl<'a> BuildCommand<'a> {
             .resolve_reference(early_resolved, &target, &request.git_ref, reporter)
             .await?;
         trust::mark_trusted_owner(&mut resolved, project_info);
+        refuse_unpinned_fork(&resolved)?;
 
         self.build_resolved_on(
             &request,
@@ -2703,8 +2743,8 @@ mod tests {
 
     #[tokio::test]
     async fn every_fork_warm_is_refused_before_the_trust_gate() {
-        // Fork builds are never stored, so a warm gains nothing (a cached
-        // commit came from a non-fork build): refused whatever the approval
+        // Untrusted fork builds are never stored, so a warm gains nothing (a
+        // cached commit came from a trusted build): refused whatever the approval
         // and the cache, before asking for an approval or cloning.
         let approvals = [
             ForkApproval::Deny,

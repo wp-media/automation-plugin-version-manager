@@ -133,9 +133,9 @@ fork; re-run with --trust-fork to build it`; `--trust-fork` builds without
 asking. An approved untrusted fork build runs without credential variables and is
 never stored in the cache (a cached build of its commit is still served).
 `--warm-cache` of an untrusted fork PR is therefore refused before any question, whatever
-the cache holds: `Cache error: PR #N comes from a fork (owner:branch) of another
-owner; builds of other owners' forks are never cached, so there is nothing to
-warm: build it instead`.
+the cache holds: `Cache error: PR #N comes from a fork (owner:branch) not owned by
+the registry owner; such builds are never cached, so there is nothing to warm:
+build it instead`.
 `apvm wp install` can't approve: an untrusted fork PR there fails with `build_failed`;
 build it, then install the zip ([recipe](references/git-refs.md#building-from-other-sources)).
 
@@ -1040,7 +1040,7 @@ token never breaks a public build's clone.
 | `Error: PR #N changed since you approved it (abc1234 → def5678); run the command again` | The PR got a new push between your yes and the build; nothing unapproved was built. Re-run and review the new commit. |
 | `Error: PR #N comes from a fork (owner:branch), not from the project's repository, and was not approved: … Commit: <sha>` (`wp install`: `build_failed`) | `wp install` can't approve fork code (no `--trust-fork` there). Nothing was served, cloned or run. Build it with `apvm build … --trust-fork` and install the zip with `--zip`. |
 | `Error: Git error: PR #N: the fetched refs/pull/N/head doesn't contain resolved commit <sha> (the PR was pushed to, or GitHub hasn't updated the ref yet); …` | The fork PR got a new push between resolving (and approving) and fetching, or GitHub's ref still lags behind its API; nothing was built. Re-run to resolve it again (and review a new head). (A same-repo PR builds the fetched head with a `⚠ PR #N moved …` warning instead.) |
-| `Error: Cache error: PR #N comes from a fork (owner:branch) of another owner; builds of other owners' forks are never cached, so there is nothing to warm: build it instead` (`--warm-cache`) | Builds of forks the registry owner doesn't own are never stored (the cache holds no trust), so such a warm gains nothing (a fork of the owner warms normally); it is refused before any approval question, nothing was cloned or run. Build it without `--warm-cache` (a cached build of its commit is still served). |
+| `Error: Cache error: PR #N comes from a fork (owner:branch) not owned by the registry owner; such builds are never cached, so there is nothing to warm: build it instead` (`--warm-cache`) | Builds of forks the registry owner doesn't own are never stored (the cache holds no trust), so such a warm gains nothing (a fork of the owner warms normally); it is refused before any approval question, nothing was cloned or run. Build it without `--warm-cache` (a cached build of its commit is still served). |
 | `Error: Git error: checked out <sha> but expected <sha>` (`build`, PR or commit ref) | After checkout HEAD was not the commit resolved (or approved), so nothing was built. Re-run; if it repeats, check the git setup (hooks, `core.hooksPath`). |
 | `Error: Git error: Failed to fetch PR #N: …` / `… Failed to check commit '<ref>': …` (`build`, `wp install`, a bare reference) | GitHub failed without confirming the PR or commit is absent (network, token, rate limit, outage); a GitHub answer shows as `GitHub API error: <HTTP status>: <GitHub's message>` (e.g. `401 Unauthorized`, `403 Forbidden`); retry or fix the token. A confirmed miss reads `Could not resolve '<ref>' …` (`invalid_input` in `wp install`). |
 | `… terminal prompts disabled` followed by `hint: the GitHub token was rejected (invalid or expired)` (`build` of a private plugin) | GitHub refused the token. Fix or refresh it (`apvm config set token …`, `GITHUB_TOKEN`, `gh auth login`). |

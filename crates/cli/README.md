@@ -113,9 +113,9 @@ fork; re-run with --trust-fork to build it`; `--trust-fork` builds without
 asking. An approved untrusted fork build runs without credential variables and is
 never stored in the cache (a cached build of its commit is still served).
 `--warm-cache` of an untrusted fork PR is therefore refused before any question, whatever
-the cache holds: `Cache error: PR #N comes from a fork (owner:branch) of another
-owner; builds of other owners' forks are never cached, so there is nothing to
-warm: build it instead`.
+the cache holds: `Cache error: PR #N comes from a fork (owner:branch) not owned by
+the registry owner; such builds are never cached, so there is nothing to warm:
+build it instead`.
 `apvm wp install` can't approve: an untrusted fork PR there fails with `build_failed`;
 build it, then install the zip ([recipe](../../.claude/skills/apvm-cli/references/git-refs.md#building-from-other-sources)).
 

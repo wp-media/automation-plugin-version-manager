@@ -12,7 +12,7 @@ use apvm_config::Config;
 use apvm_storage::ArtifactStore;
 use tempfile::TempDir;
 
-use super::{BuildCommand, BuildRequest, refuse_fork_warm};
+use super::{BuildCommand, BuildRequest, refuse_fork_warm, refuse_unpinned_fork};
 use crate::build::BuildContext;
 use crate::build::plugins::{BuildArtifact, Builder, VersionRequirement};
 use crate::build::progress::{BuildEvent, BuildPhase, BuildStep, ProgressReporter};
@@ -253,6 +253,58 @@ async fn a_fork_pr_of_the_registry_owner_is_still_checked_out_strictly() {
     );
     assert!(!run.recorder.ran_a_step(), "nothing run");
     assert!(!cached(&run));
+}
+
+#[tokio::test]
+async fn a_fork_pr_with_an_unknown_head_is_refused_before_anything_is_cloned() {
+    // Whatever the owner and the approval: a fork builds only a pinned head.
+    for head_repo in [Some("test/other"), Some("jay/repo")] {
+        for claimed in ["", "a219de9"] {
+            let run = build_pr_claiming(head_repo, ForkApproval::Any, false, Some(claimed)).await;
+
+            let err = run.result.as_ref().expect_err("unpinned");
+            assert!(
+                matches!(err, Error::Git(m) if m.contains("PR #7 comes from a fork and its head commit is unknown")),
+                "{head_repo:?} {claimed:?}: {err:?}"
+            );
+            assert!(
+                !run.recorder.cloned(),
+                "{head_repo:?} {claimed:?}: nothing cloned"
+            );
+            assert!(
+                !run.recorder.ran_a_step(),
+                "{head_repo:?} {claimed:?}: nothing run"
+            );
+            assert!(
+                run.recorder.resolved().is_none(),
+                "refused before it is reported"
+            );
+            assert!(!cached(&run));
+        }
+    }
+}
+
+#[test]
+fn refuse_unpinned_fork_needs_a_full_head_sha_for_forks_only() {
+    let resolved = |fork: bool, commit: Option<&str>| ResolvedRef {
+        input: "pr:7".to_string(),
+        source: RefSource::PullRequest(7),
+        git_ref: "me:feature".to_string(),
+        commit_sha: commit.map(str::to_string),
+        fork: fork.then(|| ForkInfo {
+            head_repo: Some("me/repo".to_string()),
+            head_label: Some("me:feature".to_string()),
+            trusted_owner: true,
+        }),
+    };
+    let full = "a".repeat(40);
+    assert!(refuse_unpinned_fork(&resolved(true, Some(&full))).is_ok());
+    for commit in [None, Some(""), Some("aaaaaaa"), Some("not-a-sha")] {
+        let err = refuse_unpinned_fork(&resolved(true, commit)).unwrap_err();
+        assert!(matches!(err, Error::Git(_)), "{commit:?}: {err:?}");
+    }
+    // A same-repo PR may still build its fetched tip (with a warning).
+    assert!(refuse_unpinned_fork(&resolved(false, None)).is_ok());
 }
 
 #[tokio::test]
