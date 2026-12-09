@@ -356,7 +356,7 @@ repository) to the build: a local install build is a [local repository build](#l
 starts). Its `log_line()` is the run log's `build: …` line, ending
 ` approval any` / ` approval commit <sha7>` only when approved, then
 ` local '<dir>'[ +uncommitted]` only for a local build (the directory as
-given, quoted and escaped).
+given, cut at 256 characters, quoted and escaped).
 Errors: `Error::Deploy(DeployError)`, with `code()`. `deploy::error_code(&Error)`
 is the stable code front ends report for a failed build-and-install:
 `DeployError::code()`, the sites error's code, `invalid_input` (unknown

@@ -1653,6 +1653,25 @@ fn a_logged_local_directory_is_quoted_and_escaped() {
     assert!(line("/src/café/плагин").ends_with(" local '/src/café/плагин'"));
 }
 
+#[test]
+fn a_logged_local_directory_is_cut_at_256_characters() {
+    let line = |dir: &str, uncommitted: bool| {
+        BuildPackageRequest::new("imagify", "HEAD")
+            .local(Some(LocalSource::new(dir).uncommitted(uncommitted)))
+            .log_line()
+    };
+    // Exactly the limit stays whole; one more is cut and marked, counted
+    // in characters (never inside one), the flag kept after the quote.
+    let whole = "é".repeat(256);
+    assert!(line(&whole, false).ends_with(&format!(" local '{whole}'")));
+    let long = "é".repeat(257);
+    assert!(
+        line(&long, true).ends_with(&format!(" local '{whole}…' +uncommitted")),
+        "{}",
+        line(&long, true)
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn a_logged_local_directory_that_is_no_utf8_is_decoded_lossily() {

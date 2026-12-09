@@ -1358,6 +1358,8 @@ async fn an_install_build_of_an_untrusted_repository_is_not_approved() {
     let foreign = "https://github.com/someone-else/fixture.git";
     git(&fx.repo, &["remote", "add", "origin", foreign]);
     let apvm = apvm_for(&fx.cache, Box::new(PluginBuilder), false);
+    let before = cache_state(&fx.cache);
+    let head = sha_of(&fx.repo, "HEAD");
     let rec = Recorder::default();
 
     let request = package_request(&fx).fork_approval(ForkApproval::Deny);
@@ -1366,20 +1368,58 @@ async fn an_install_build_of_an_untrusted_repository_is_not_approved() {
         .await
         .expect_err("untrusted without approval");
 
-    let Error::LocalRepoNotTrusted { origin, commit, .. } = &err else {
+    let Error::LocalRepoNotTrusted {
+        origin,
+        reason,
+        commit,
+        ..
+    } = &err
+    else {
         panic!("expected LocalRepoNotTrusted, got {err:?}");
     };
     assert_eq!(origin.as_deref(), Some(foreign));
-    assert_eq!(*commit, sha_of(&fx.repo, "HEAD"));
+    assert!(
+        matches!(**reason, UntrustedReason::ForeignOrigin { .. }),
+        "{reason:?}"
+    );
+    assert_eq!(*commit, head);
     assert_eq!(apvm_core::deploy::error_code(&err), "not_approved");
     assert!(!rec.started(BuildPhase::Clone), "nothing may be cloned");
     assert!(!rec.ran_a_step(), "nothing may run");
+    assert_eq!(
+        cache_state(&fx.cache),
+        before,
+        "the refusal touched the cache"
+    );
 
-    // The request's approval reaches the build.
-    let approved = package_request(&fx).fork_approval(ForkApproval::Commit(commit.clone()));
+    // An approval of another commit is stale: refused the same way.
+    let other = sha_of(&fx.repo, "feature");
+    let stale = package_request(&fx).fork_approval(ForkApproval::Commit(other));
+    let rec = Recorder::default();
+    let err = apvm
+        .build_package(stale, &rec)
+        .await
+        .expect_err("approved another commit");
+    assert!(matches!(err, Error::LocalApprovalStale { .. }), "{err:?}");
+    assert_eq!(apvm_core::deploy::error_code(&err), "not_approved");
+    assert!(!rec.started(BuildPhase::Clone), "nothing may be cloned");
+    assert!(!rec.ran_a_step(), "nothing may run");
+    assert_eq!(
+        cache_state(&fx.cache),
+        before,
+        "the refusal touched the cache"
+    );
+
+    // The request's approval of the built commit reaches the build.
+    let approved = package_request(&fx).fork_approval(ForkApproval::Commit(head));
     let built = apvm
         .build_package(approved, &Recorder::default())
         .await
         .expect("approved at its commit");
     assert_eq!(built.packages().len(), 1);
+    assert_eq!(
+        cache_state(&fx.cache),
+        before,
+        "the build touched the cache"
+    );
 }

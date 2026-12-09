@@ -459,9 +459,10 @@ pub struct BuildPackageRequest {
     pub version: Option<String>,
     /// Skip the artifact cache for this build.
     pub no_cache: bool,
-    /// The approval of code not from the registry repository (a fork PR,
-    /// an untrusted [`Self::local`] repository); default [`ForkApproval::Deny`], which refuses it
-    /// ([`NOT_APPROVED`]).
+    /// The approval of code that does not come from the registry
+    /// repository's owner (a fork PR whose head repository another owner
+    /// holds, an untrusted [`Self::local`] repository); default
+    /// [`ForkApproval::Deny`], which refuses it ([`NOT_APPROVED`]).
     pub fork_approval: ForkApproval,
     /// Build from this local repository instead of cloning the registry
     /// repository (as [`BuildRequest::local`]: same trust check, gated by
@@ -511,8 +512,8 @@ impl BuildPackageRequest {
         self
     }
 
-    /// Approve code not from the registry repository (see
-    /// [`ForkApproval`]); `Deny` (the default) refuses it.
+    /// Approve code that does not come from the registry repository's
+    /// owner (see [`ForkApproval`]); `Deny` (the default) refuses it.
     #[must_use]
     pub fn fork_approval(mut self, approval: ForkApproval) -> Self {
         self.fork_approval = approval;
@@ -533,8 +534,8 @@ impl BuildPackageRequest {
     /// ` approval any` or ` approval commit <sha7>` when approved (a value
     /// that is no full SHA quoted, cut at 64 characters; with `Deny` the
     /// line is unchanged, S15), then ` local '<dir>'[ +uncommitted]` for a
-    /// local build (the directory as given: front ends pass its absolute
-    /// root). Typed text is escaped, and the reference, version and
+    /// local build (the directory as given, cut at 256 characters: front
+    /// ends pass its absolute root). Typed text is escaped, and the reference, version and
     /// directory are quoted ([`log_quoted`]): they may hold spaces or
     /// words such as ` no-cache yes`, which must not pass for another
     /// field.
@@ -592,15 +593,22 @@ fn logged_commit(commit: &str) -> String {
     log_quoted(&format!("{kept}{cut}"))
 }
 
+/// The most characters of a local directory the run log keeps: room for
+/// any real path while bounding the line a caller's value can produce.
+const LOCAL_DIR_LOG_MAX: usize = 256;
+
 /// The run log's local-source suffix: ` local '<dir>'`, then
 /// ` +uncommitted` when uncommitted changes are included. The directory is
-/// [`log_quoted`] (lossily decoded when it is not UTF-8).
+/// lossily decoded when it is not UTF-8, cut at [`LOCAL_DIR_LOG_MAX`]
+/// characters (`…`), and [`log_quoted`].
 ///
 /// # Arguments
 ///
 /// * `local` - The request's local source
 fn local_log(local: &LocalSource) -> String {
-    let dir = log_quoted(&local.repo_dir.to_string_lossy());
+    let path = local.repo_dir.to_string_lossy();
+    let (kept, cut) = apvm_sites::clipped_to(&path, LOCAL_DIR_LOG_MAX);
+    let dir = log_quoted(&format!("{kept}{cut}"));
     let uncommitted = if local.uncommitted {
         " +uncommitted"
     } else {
