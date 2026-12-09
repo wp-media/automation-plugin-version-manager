@@ -166,8 +166,9 @@ impl DeployError {
 pub const BUILD_FAILED: &str = "build_failed";
 
 /// The code of a build refused because its code is not approved
-/// (build-sources S4): a fork PR or an untrusted local repository without
-/// the caller's approval, or one whose commit moved since it was approved.
+/// (build-sources S4): a fork PR, an untrusted local repository or another
+/// owner's GitHub repository without the caller's approval, or one whose
+/// commit moved since it was approved.
 pub const NOT_APPROVED: &str = "not_approved";
 
 /// An apvm error's stable code (plan §4.5), as front ends report a failed
@@ -176,7 +177,8 @@ pub const NOT_APPROVED: &str = "not_approved";
 /// ([`apvm_sites::Error::code`]); `invalid_input` for what the user can fix
 /// in the arguments or the config (an unknown project, repository, release
 /// or git reference, a private repository without a token, a release
-/// without the assets, an unusable local repository); [`NOT_APPROVED`] for
+/// without the assets, an unusable local repository, a missing or unusable
+/// other GitHub repository); [`NOT_APPROVED`] for
 /// code the caller did not approve ([`BuildPackageRequest::fork_approval`]
 /// approves it); [`BUILD_FAILED`] for every other failure of the build
 /// (git, GitHub, the build's own commands, the cache, I/O).
@@ -196,12 +198,16 @@ pub fn error_code(error: &Error) -> &'static str {
         | Error::ReleaseNotFound { .. }
         | Error::NoMatchingReleaseAssets { .. }
         | Error::ReleasesNotAvailable { .. }
-        | Error::LocalRepo { .. } => apvm_sites::Code::InvalidInput.as_str(),
+        | Error::LocalRepo { .. }
+        | Error::SourceRepoNotFound { .. }
+        | Error::InvalidSourceRepo(_) => apvm_sites::Code::InvalidInput.as_str(),
         // Scripts tell "approve it" from a broken build (S4).
         Error::ForkNotApproved { .. }
         | Error::ForkApprovalStale { .. }
         | Error::LocalRepoNotTrusted { .. }
-        | Error::LocalApprovalStale { .. } => NOT_APPROVED,
+        | Error::LocalApprovalStale { .. }
+        | Error::SourceRepoNotTrusted { .. }
+        | Error::SourceRepoApprovalStale { .. } => NOT_APPROVED,
         _ => BUILD_FAILED,
     }
 }

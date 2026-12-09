@@ -934,6 +934,67 @@ mod tests {
         }
     }
 
+    /// The core's refusals of a build from another owner's repository
+    /// (build-sources P3.3): untrusted at [`SHA`], untrusted at an unknown
+    /// commit, and approved for a commit that moved.
+    const SOURCE_REPO_REFUSALS: [fn() -> Error; 3] = [
+        || Error::SourceRepoNotTrusted {
+            repo: "jay23606/wp-rocket".to_string(),
+            reference: "pr:1".to_string(),
+            commit: Some(SHA.to_string()),
+        },
+        || Error::SourceRepoNotTrusted {
+            repo: "jay23606/wp-rocket".to_string(),
+            reference: "pr:1".to_string(),
+            commit: None,
+        },
+        || Error::SourceRepoApprovalStale {
+            repo: "jay23606/wp-rocket".to_string(),
+            approved: SHA.to_string(),
+            current: None,
+        },
+    ];
+
+    #[tokio::test]
+    async fn a_source_repo_refusal_is_reported_unasked_and_not_retried() {
+        // Fail closed: `apvm build` cannot approve another repository yet
+        // (P3.5 adds the prompt), so it never asks nor retries broader.
+        for refusal in SOURCE_REPO_REFUSALS {
+            let (result, attempts, questions) = run(false, refusal, &mut |_| Ok(Some(true))).await;
+            let Err(BuildFailure::Core(error)) = &result else {
+                panic!("expected the core error, got {result:?}");
+            };
+            assert_eq!(error.to_string(), refusal().to_string());
+            assert_eq!(attempts, [(ForkApproval::Deny, true)]);
+            assert!(questions.is_empty(), "{questions:?}");
+        }
+    }
+
+    #[test]
+    fn a_source_repo_refusal_under_an_approval_is_final() {
+        for refusal in SOURCE_REPO_REFUSALS {
+            for approval in [ForkApproval::Any, ForkApproval::Commit(SHA.to_string())] {
+                let mut asked = false;
+                let mut ask = |_: &str| {
+                    asked = true;
+                    Ok(Some(true))
+                };
+                let step = next_step::<()>(Err(refusal()), &approval, REGISTRY, &mut ask);
+                assert!(
+                    matches!(
+                        step,
+                        Err(BuildFailure::Core(
+                            Error::SourceRepoNotTrusted { .. }
+                                | Error::SourceRepoApprovalStale { .. }
+                        ))
+                    ),
+                    "{approval:?}: {step:?}"
+                );
+                assert!(!asked, "{approval:?}");
+            }
+        }
+    }
+
     #[test]
     fn build_failure_shows_the_core_message_or_the_refusal() {
         let core = BuildFailure::from(Error::Git("boom".to_string()));

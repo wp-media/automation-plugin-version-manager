@@ -717,6 +717,9 @@ All errors from the Rust core are converted to JavaScript `Error` objects via N-
 | `LocalRepo`                      | `InvalidArg`      | Unusable `repoPath` (not a directory, not a git work tree, bare, not the project's code, …) |
 | `LocalRepoNotTrusted`            | `InvalidArg`      | Untrusted `repoPath` without an approval of its commit; `err.code` is the variant's name, with the [retry properties](#build-methods) |
 | `LocalApprovalStale`             | `InvalidArg`      | `repoPath` build approved for another commit than `gitRef` resolves to now; `err.code` is the variant's name, with the [retry properties](#build-methods) |
+| `SourceRepoNotFound`, `InvalidSourceRepo` | `InvalidArg` | Other GitHub repository to build from missing (or hidden from the token), or unusable as asked |
+| `SourceRepoNotTrusted`           | `InvalidArg`      | Other owner's GitHub repository without an approval of its commit; `err.code` is the variant's name, with `repo` and `commit` (`null` when unknown: only `trustFork` approves) |
+| `SourceRepoApprovalStale`        | `InvalidArg`      | Other GitHub repository approved for another commit; `err.code` is the variant's name, with `repo`, `approved`, `current` |
 | `ReleaseNotFound`                | `InvalidArg`      | No release for given tag          |
 | `NoMatchingReleaseAssets`        | `InvalidArg`      | No matching variant assets        |
 | `ReleasesNotAvailable`           | `InvalidArg`      | Plugin doesn't support releases   |

@@ -4,9 +4,10 @@
 //! Building runs the repository's own scripts (`composer install`, npm
 //! scripts, `bin/build-zip.sh`) on this machine with the user's permissions.
 //! Registry repositories (and their same-repo PRs, branches, tags and
-//! commits) are trusted; a fork PR ([`ensure_fork_approved`]) and an
+//! commits) are trusted; a fork PR ([`ensure_fork_approved`]), an
 //! untrusted local repository ([`ensure_local_approved`], see
-//! [`LocalRepo::trust`](crate::git::LocalRepo::trust)) are not, so they are
+//! [`LocalRepo::trust`](crate::git::LocalRepo::trust)) and another owner's
+//! GitHub repository ([`ensure_source_repo_approved`]) are not, so they are
 //! built only when the caller approved them ([`ForkApproval`]), and then
 //! without the credential variables in the build commands' environment
 //! ([`CREDENTIAL_ENV_VARS`]).
@@ -18,6 +19,7 @@
 //!
 //! Approvals are never stored: each request carries its own.
 
+use crate::commands::build_target::OtherRepo;
 use crate::error::{Error, Result};
 use crate::git::{ForkInfo, LocalTrust, RefSource, ResolvedRef, is_full_sha};
 
@@ -146,6 +148,55 @@ pub fn ensure_local_approved(trust: &LocalTrust, sha: &str, approval: &ForkAppro
             origin: repo.origin.clone(),
             reason: Box::new(repo.reason.clone()),
             commit: sha.to_string(),
+        }),
+    }
+}
+
+/// Refuse a build from another GitHub repository (build-sources C) the
+/// caller did not approve (see [`ForkApproval`]).
+///
+/// Pure. A repository of a trusted owner (`other.trusted`, S16) always
+/// passes; an untrusted one passes with [`ForkApproval::Any`] or a
+/// [`ForkApproval::Commit`] of exactly the resolved full SHA (ASCII case
+/// ignored, as for fork PRs). Covers only the repository: a fork PR inside
+/// it is still [`ensure_fork_approved`]'s to check.
+///
+/// # Arguments
+///
+/// * `other` - The repository the code comes from
+/// * `resolved` - The reference resolved in it, before cloning
+/// * `approval` - The caller's approval
+///
+/// # Errors
+///
+/// - [`Error::SourceRepoNotTrusted`] for an untrusted repository and
+///   [`ForkApproval::Deny`]; it names the commit to approve (`None` when
+///   unknown).
+/// - [`Error::SourceRepoApprovalStale`] for an untrusted repository and a
+///   [`ForkApproval::Commit`] that is not the resolved full SHA, or when
+///   that SHA is unknown (the approval can't be bound to a commit).
+#[cfg_attr(not(test), expect(dead_code, reason = "wired by build-sources P3.4"))]
+pub(crate) fn ensure_source_repo_approved(
+    other: &OtherRepo,
+    resolved: &ResolvedRef,
+    approval: &ForkApproval,
+) -> Result<()> {
+    if other.trusted {
+        return Ok(());
+    }
+    let current = resolved.commit_sha.as_deref();
+    match approval {
+        ForkApproval::Any => Ok(()),
+        ForkApproval::Commit(approved) if approves(approved, current) => Ok(()),
+        ForkApproval::Commit(approved) => Err(Error::SourceRepoApprovalStale {
+            repo: other.full_name.clone(),
+            approved: approved.clone(),
+            current: current.map(str::to_string),
+        }),
+        ForkApproval::Deny => Err(Error::SourceRepoNotTrusted {
+            repo: other.full_name.clone(),
+            reference: resolved.input.clone(),
+            commit: current.map(str::to_string),
         }),
     }
 }
@@ -566,6 +617,149 @@ mod tests {
         assert!(!is_cacheable(&pr(true, Some(SHA))));
         assert!(!is_cacheable(&pr(true, None)));
         assert!(is_cacheable(&pr(false, Some(SHA))));
+    }
+
+    /// `owner/repo` of another repository, trusted or not.
+    fn other(trusted: bool) -> OtherRepo {
+        OtherRepo {
+            full_name: "jay23606/wp-rocket".to_string(),
+            trusted,
+        }
+    }
+
+    /// The gate's outcome for an untrusted repository's `resolved`, for
+    /// table comparisons.
+    fn source_outcome(
+        other: &OtherRepo,
+        resolved: &ResolvedRef,
+        approval: &ForkApproval,
+    ) -> Outcome {
+        match ensure_source_repo_approved(other, resolved, approval) {
+            Ok(()) => Outcome::Pass,
+            Err(Error::SourceRepoNotTrusted { .. }) => Outcome::NotApproved,
+            Err(Error::SourceRepoApprovalStale { .. }) => Outcome::Stale,
+            Err(other) => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_trusted_source_repo_passes_with_any_approval_even_unresolved() {
+        // S16: a trusted owner needs no approval, whatever the reference.
+        for commit in [Some(SHA), None] {
+            for approval in every_approval() {
+                let resolved = pr(false, commit);
+                assert_eq!(
+                    source_outcome(&other(true), &resolved, &approval),
+                    Outcome::Pass,
+                    "{commit:?} {approval:?}"
+                );
+            }
+        }
+        // It covers the repository only: a fork PR inside it stays gated.
+        let fork = pr(true, Some(SHA));
+        assert_eq!(
+            source_outcome(&other(true), &fork, &ForkApproval::Deny),
+            Outcome::Pass
+        );
+        assert_eq!(outcome(&fork, &ForkApproval::Deny), Outcome::NotApproved);
+    }
+
+    #[test]
+    fn an_untrusted_source_repo_passes_only_with_its_full_sha_or_any() {
+        let cases = [
+            (ForkApproval::Deny, Outcome::NotApproved),
+            (ForkApproval::Commit(SHA.to_string()), Outcome::Pass),
+            (ForkApproval::Commit(SHA.to_uppercase()), Outcome::Pass),
+            (ForkApproval::Commit(OTHER.to_string()), Outcome::Stale),
+            (ForkApproval::Commit("c45bc8f".to_string()), Outcome::Stale),
+            (ForkApproval::Commit(format!(" {SHA}")), Outcome::Stale),
+            (ForkApproval::Commit(String::new()), Outcome::Stale),
+            (ForkApproval::Any, Outcome::Pass),
+        ];
+        // Every ref kind is gated alike: same-repo PRs, branches and tags of
+        // the repository are its code too.
+        let refs = [
+            RefSource::PullRequest(9172),
+            RefSource::Branch("develop".to_string()),
+            RefSource::Tag("v1.0.0".to_string()),
+            RefSource::Commit(SHA.to_string()),
+        ];
+        for source in refs {
+            let resolved = ResolvedRef {
+                source,
+                ..pr(false, Some(SHA))
+            };
+            for (approval, expected) in &cases {
+                assert_eq!(
+                    &source_outcome(&other(false), &resolved, approval),
+                    expected,
+                    "{:?} {approval:?}",
+                    resolved.source
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_untrusted_source_repo_at_an_unknown_commit_passes_only_with_any() {
+        let unknown = pr(false, None);
+        let cases = [
+            (ForkApproval::Deny, Outcome::NotApproved),
+            (ForkApproval::Commit(SHA.to_string()), Outcome::Stale),
+            (ForkApproval::Any, Outcome::Pass),
+        ];
+        for (approval, expected) in cases {
+            assert_eq!(source_outcome(&other(false), &unknown, &approval), expected);
+        }
+        // Equal strings, but not a full SHA: the approval can't be bound.
+        let short = pr(false, Some("c45bc8f"));
+        let approval = ForkApproval::Commit("c45bc8f".to_string());
+        assert_eq!(
+            source_outcome(&other(false), &short, &approval),
+            Outcome::Stale
+        );
+    }
+
+    #[test]
+    fn source_repo_not_trusted_carries_the_repo_reference_and_commit() {
+        let err =
+            ensure_source_repo_approved(&other(false), &pr(true, Some(SHA)), &ForkApproval::Deny)
+                .unwrap_err();
+        let Error::SourceRepoNotTrusted {
+            repo,
+            reference,
+            commit,
+        } = &err
+        else {
+            panic!("expected SourceRepoNotTrusted, got {err:?}");
+        };
+        assert_eq!(repo, "jay23606/wp-rocket");
+        assert_eq!(reference, "pr:9172", "the reference as the caller gave it");
+        assert_eq!(commit.as_deref(), Some(SHA));
+        let err = ensure_source_repo_approved(&other(false), &pr(false, None), &ForkApproval::Deny)
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::SourceRepoNotTrusted { commit: None, .. }),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn source_repo_stale_carries_both_commits() {
+        let approval = ForkApproval::Commit(OTHER.to_string());
+        let err = ensure_source_repo_approved(&other(false), &pr(false, Some(SHA)), &approval)
+            .unwrap_err();
+        let Error::SourceRepoApprovalStale {
+            repo,
+            approved,
+            current,
+        } = &err
+        else {
+            panic!("expected SourceRepoApprovalStale, got {err:?}");
+        };
+        assert_eq!(repo, "jay23606/wp-rocket");
+        assert_eq!(approved, OTHER);
+        assert_eq!(current.as_deref(), Some(SHA));
     }
 
     #[test]

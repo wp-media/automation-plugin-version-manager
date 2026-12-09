@@ -863,6 +863,39 @@ fn unapproved_local_code_is_not_approved_and_an_unusable_repo_is_invalid_input()
     assert_eq!(error_code(&unusable), "invalid_input");
 }
 
+#[test]
+fn source_repo_refusals_are_not_approved_and_bad_repos_invalid_input() {
+    // Build-sources S4/S8/S10: another repository needing an approval, or
+    // one the caller named wrong.
+    let refused = [
+        Error::SourceRepoNotTrusted {
+            repo: "o/r".into(),
+            reference: "pr:1".into(),
+            commit: Some("b".repeat(40)),
+        },
+        Error::SourceRepoNotTrusted {
+            repo: "o/r".into(),
+            reference: "develop".into(),
+            commit: None,
+        },
+        Error::SourceRepoApprovalStale {
+            repo: "o/r".into(),
+            approved: "a".repeat(40),
+            current: None,
+        },
+    ];
+    for error in &refused {
+        assert_eq!(error_code(error), NOT_APPROVED, "{error:?}");
+    }
+    let fixable = [
+        Error::SourceRepoNotFound { repo: "o/r".into() },
+        Error::InvalidSourceRepo("drop it".into()),
+    ];
+    for error in &fixable {
+        assert_eq!(error_code(error), "invalid_input", "{error:?}");
+    }
+}
+
 // ── re-confirm after bind (P8.3/P8.6) ───────────────────────────────────
 
 /// A network restore of `slug` on `site`.
