@@ -20,8 +20,8 @@ use apvm_core::build::progress::{BuildPhase, BuildStep};
 use apvm_core::git::UntrustedReason;
 use apvm_core::projects::Project;
 use apvm_core::{
-    Apvm, BuildContext, BuildEvent, BuildOutput, BuildRequest, Config, Error, ForkApproval,
-    LocalOrigin, LocalSource, ProgressReporter, RefSource,
+    Apvm, BuildContext, BuildEvent, BuildOutput, BuildPackageRequest, BuildRequest, Config, Error,
+    ForkApproval, LocalOrigin, LocalSource, ProgressReporter, RefSource,
 };
 
 /// The registry identity of the test project (`github.com/test/fixture`).
@@ -112,6 +112,40 @@ test_builder!(
 /// Commits in the clone while building, so a HEAD read afterwards would
 /// report that commit instead of the one checked out.
 struct CommittingBuilder;
+
+/// Delivers `f` as `plugin.zip` and declares the WordPress plugin `src`,
+/// so `Apvm::build_package` can inspect and bind it.
+struct PluginBuilder;
+
+impl Builder for PluginBuilder {
+    fn version_requirement(&self) -> VersionRequirement {
+        VersionRequirement::Required
+    }
+    fn identity_files(&self) -> Vec<&'static str> {
+        vec!["f"]
+    }
+    fn setup_commands(&self) -> Vec<BuildStep> {
+        vec![]
+    }
+    fn build_commands(&self, _: &BuildContext, _: &str, _: &[&str]) -> Vec<BuildStep> {
+        vec![BuildStep::new("package", "cat f > plugin.zip")]
+    }
+    fn artifacts(
+        &self,
+        _: &BuildContext,
+        _: &str,
+        _: &[&str],
+    ) -> apvm_core::Result<Vec<BuildArtifact>> {
+        Ok(vec![BuildArtifact {
+            variant_id: None,
+            source_path: "plugin.zip".to_string(),
+            target_name: "plugin.zip".to_string(),
+        }])
+    }
+    fn plugin_slug(&self, _: Option<&str>) -> Option<&'static str> {
+        Some("src")
+    }
+}
 
 /// Reporter that keeps every event, for timeline assertions.
 #[derive(Default)]
@@ -1245,5 +1279,147 @@ async fn a_non_repository_directory_is_a_local_repo_error() {
     assert!(
         matches!(&err, Error::LocalRepo { reason, .. } if reason.contains("not in a git repository")),
         "{err:?}"
+    );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Install builds (`Apvm::build_package` with `BuildPackageRequest::local`)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// The bytes of a WordPress plugin zip `src/src.php` (version 1.0.0).
+fn plugin_zip() -> Vec<u8> {
+    use std::io::Write;
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    zip.start_file("src/src.php", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    zip.write_all(b"<?php\n/**\n * Plugin Name: Src\n * Version: 1.0.0\n */\n")
+        .unwrap();
+    zip.finish().unwrap().into_inner()
+}
+
+/// Commit [`plugin_zip`] as `f` in `fx`'s repository (so [`PluginBuilder`]
+/// delivers it); returns its bytes.
+fn commit_plugin_zip(fx: &Fixture) -> Vec<u8> {
+    let bytes = plugin_zip();
+    std::fs::write(fx.repo.join("f"), &bytes).unwrap();
+    git(&fx.repo, &["add", "f"]);
+    git(&fx.repo, &["commit", "-qm", "plugin"]);
+    bytes
+}
+
+/// An install build of `HEAD` from `fx`'s repository.
+fn package_request(fx: &Fixture) -> BuildPackageRequest {
+    BuildPackageRequest::new("src", "HEAD")
+        .version(Some("1.0.0".to_string()))
+        .local(Some(LocalSource::new(&fx.repo)))
+}
+
+#[tokio::test]
+async fn an_install_build_packages_a_local_repository_without_the_cache() {
+    let fx = fixture("repo", true);
+    let zip = commit_plugin_zip(&fx);
+    let apvm = apvm_for(&fx.cache, Box::new(PluginBuilder), false);
+    let before = cache_state(&fx.cache);
+
+    let built = apvm
+        .build_package(package_request(&fx), &Recorder::default())
+        .await
+        .expect("a trusted local repository builds");
+
+    // The artifact is inspected and bound to the declared plugin.
+    let [package] = built.packages() else {
+        panic!("one package expected: {:?}", built.packages());
+    };
+    assert_eq!(package.slug(), "src");
+    assert!(package.path().starts_with(built.dir()));
+    assert_eq!(std::fs::read(package.path()).unwrap(), zip);
+    let output = built.output();
+    assert_eq!(output.commit, sha_of(&fx.repo, "HEAD"));
+    assert!(!output.from_cache());
+    assert_eq!(
+        output.local,
+        Some(LocalOrigin {
+            repo_dir: root_of(&fx.repo),
+            uncommitted: false,
+        })
+    );
+    assert_eq!(
+        cache_state(&fx.cache),
+        before,
+        "the build touched the cache"
+    );
+}
+
+#[tokio::test]
+async fn an_install_build_of_an_untrusted_repository_is_not_approved() {
+    let fx = fixture("repo", false);
+    commit_plugin_zip(&fx);
+    // Another owner's repository: untrusted, whatever the owner rule.
+    let foreign = "https://github.com/someone-else/fixture.git";
+    git(&fx.repo, &["remote", "add", "origin", foreign]);
+    let apvm = apvm_for(&fx.cache, Box::new(PluginBuilder), false);
+    let before = cache_state(&fx.cache);
+    let head = sha_of(&fx.repo, "HEAD");
+    let rec = Recorder::default();
+
+    let request = package_request(&fx).fork_approval(ForkApproval::Deny);
+    let err = apvm
+        .build_package(request, &rec)
+        .await
+        .expect_err("untrusted without approval");
+
+    let Error::LocalRepoNotTrusted {
+        origin,
+        reason,
+        commit,
+        ..
+    } = &err
+    else {
+        panic!("expected LocalRepoNotTrusted, got {err:?}");
+    };
+    assert_eq!(origin.as_deref(), Some(foreign));
+    assert!(
+        matches!(**reason, UntrustedReason::ForeignOrigin { .. }),
+        "{reason:?}"
+    );
+    assert_eq!(*commit, head);
+    assert_eq!(apvm_core::deploy::error_code(&err), "not_approved");
+    assert!(!rec.started(BuildPhase::Clone), "nothing may be cloned");
+    assert!(!rec.ran_a_step(), "nothing may run");
+    assert_eq!(
+        cache_state(&fx.cache),
+        before,
+        "the refusal touched the cache"
+    );
+
+    // An approval of another commit is stale: refused the same way.
+    let other = sha_of(&fx.repo, "feature");
+    let stale = package_request(&fx).fork_approval(ForkApproval::Commit(other));
+    let rec = Recorder::default();
+    let err = apvm
+        .build_package(stale, &rec)
+        .await
+        .expect_err("approved another commit");
+    assert!(matches!(err, Error::LocalApprovalStale { .. }), "{err:?}");
+    assert_eq!(apvm_core::deploy::error_code(&err), "not_approved");
+    assert!(!rec.started(BuildPhase::Clone), "nothing may be cloned");
+    assert!(!rec.ran_a_step(), "nothing may run");
+    assert_eq!(
+        cache_state(&fx.cache),
+        before,
+        "the refusal touched the cache"
+    );
+
+    // The request's approval of the built commit reaches the build.
+    let approved = package_request(&fx).fork_approval(ForkApproval::Commit(head));
+    let built = apvm
+        .build_package(approved, &Recorder::default())
+        .await
+        .expect("approved at its commit");
+    assert_eq!(built.packages().len(), 1);
+    assert_eq!(
+        cache_state(&fx.cache),
+        before,
+        "the build touched the cache"
     );
 }
