@@ -846,7 +846,7 @@ mod tests {
         }
     }
 
-    /// The gate's outcome for an untrusted repository's `resolved`, for
+    /// The gate's outcome for a repository's `resolved`, for
     /// table comparisons.
     fn source_outcome(
         other: &OtherRepo,

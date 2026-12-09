@@ -1083,8 +1083,8 @@ fn rejection(err: &apvm_core::Error) -> Rejection {
 /// `LocalApprovalStale` one, how to approve the commit its ref resolves to
 /// now; likewise for `SourceRepoNotTrusted` (by its commit when known, else
 /// `trustFork`) and `SourceRepoApprovalStale` (where its known current
-/// commit is). Static text only: the core's message already shows the (escaped)
-/// details.
+/// commit is, else `trustFork`). Static text only: the core's message
+/// already shows the (escaped) details.
 ///
 /// # Arguments
 ///
@@ -1128,6 +1128,10 @@ fn retry_hint(err: &apvm_core::Error) -> Option<&'static str> {
         apvm_core::Error::SourceRepoApprovalStale {
             current: Some(_), ..
         } => Some(" (`err.current`)"),
+        // The core's message ends "only an approval of any commit builds it".
+        apvm_core::Error::SourceRepoApprovalStale { current: None, .. } => {
+            Some(" (`trustFork: true` in `build()`)")
+        }
         _ => None,
     }
 }
@@ -1439,10 +1443,20 @@ mod tests {
         };
         assert_eq!(code, "SourceRepoApprovalStale");
         assert_eq!(message, format!("{known} (`err.current`)"));
-        // Nothing to point at: the core message alone.
+        // No commit to name: only `trustFork` approves it.
         let unknown = stale(None);
-        assert_eq!(retry_hint(&unknown), None);
-        assert_eq!(rejection(&unknown), Rejection::core(&unknown));
+        let Rejection::Coded { code, message, .. } = rejection(&unknown) else {
+            panic!("a coded rejection");
+        };
+        assert_eq!(code, "SourceRepoApprovalStale");
+        assert_eq!(
+            message,
+            format!("{unknown} (`trustFork: true` in `build()`)")
+        );
+        assert!(
+            message.contains("its commit is unknown: only an approval of any commit builds it"),
+            "{message}"
+        );
     }
 
     #[test]

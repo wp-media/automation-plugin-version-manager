@@ -242,12 +242,14 @@ pub enum Error {
     /// ([`ForkApproval::Commit`](crate::ForkApproval::Commit)) for another
     /// commit than its reference resolves to now (a push after approval, a
     /// prefix, or an unknown commit): nothing was served, cloned or run.
-    /// The repository and the approved value are shown cut and escaped.
+    /// The repository and the approved value are shown cut and escaped;
+    /// the message ends with how to approve ([`stale_source_end`]).
     #[error(
-        "{} changed since it was approved ({} → {}); approve its current commit to build it",
+        "{} changed since it was approved ({} → {}); {}",
         shown_repo(repo),
         short_commit(approved),
-        current.as_deref().map_or_else(|| "unknown".to_string(), short_commit)
+        current.as_deref().map_or_else(|| "unknown".to_string(), short_commit),
+        stale_source_end(current.as_deref())
     )]
     SourceRepoApprovalStale {
         /// The repository, `owner/repo` (GitHub's canonical name).
@@ -434,7 +436,25 @@ fn approve_commit_text(commit: Option<&str>) -> String {
             "Approve commit {} to build it",
             apvm_sites::printable_clipped(commit)
         ),
-        None => "Its commit is unknown: only an approval of any commit builds it".to_string(),
+        None => format!("Its {UNKNOWN_COMMIT_APPROVAL}"),
+    }
+}
+
+/// How an approval with an unknown commit works, shared by the
+/// source-repository messages (sentence case added by the caller).
+const UNKNOWN_COMMIT_APPROVAL: &str = "commit is unknown: only an approval of any commit builds it";
+
+/// How to approve again, the end of [`Error::SourceRepoApprovalStale`]'s
+/// message: its current commit when known, else only any commit (there is
+/// no commit to name).
+///
+/// # Arguments
+///
+/// * `current` - The commit the reference resolves to now, when known
+fn stale_source_end(current: Option<&str>) -> String {
+    match current {
+        Some(_) => "approve its current commit to build it".to_string(),
+        None => format!("its {UNKNOWN_COMMIT_APPROVAL}"),
     }
 }
 
@@ -698,7 +718,11 @@ mod tests {
             approved: "a1".into(),
             current: None,
         };
-        assert!(unknown.to_string().contains("(a1 → unknown)"), "{unknown}");
+        assert_eq!(
+            unknown.to_string(),
+            "o/r changed since it was approved (a1 → unknown); its commit is unknown: \
+             only an approval of any commit builds it"
+        );
         let missing = Error::SourceRepoNotFound { repo: "o/r".into() };
         assert_eq!(
             missing.to_string(),
