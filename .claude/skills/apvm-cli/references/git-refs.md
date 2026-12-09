@@ -110,8 +110,8 @@ apvm wp install -s <site> <plugin> HEAD --repo ~/src/plugin-fork      # or build
 **A fork PR for `apvm wp install`.** `wp install <PLUGIN> <GIT_REF>` asks
 `[y/N]` for an untrusted fork PR when the build starts (a terminal), or takes
 `--trust-fork` (scripts, CI); `-y` never approves it. Or build it with
-`apvm build`, then install the zip (napi: an approved `build()`, then
-`install()` the zip):
+`apvm build`, then install the zip (napi: `installBuild()` with
+`approvedForkCommit` or `trustFork`):
 
 ```sh
 apvm wp install -s <site> <plugin> pr:N --trust-fork  # or without it, answer y

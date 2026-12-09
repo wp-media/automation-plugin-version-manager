@@ -27,7 +27,7 @@ use napi_derive::napi;
 use crate::cache::ApvmCache;
 use crate::cache_types::JsCacheStatus;
 use crate::config::{ApvmConfig, resolve_config};
-use crate::error::{core_error_to_napi, core_js_error};
+use crate::error::{approval_hint, core_error_to_napi, core_js_error};
 use crate::progress::JsProgressReporter;
 use crate::single_copy::ensure_single_copy;
 use crate::sites::{Rejection, SiteManager, spawn};
@@ -292,7 +292,13 @@ impl Apvm {
     /// P8.7): plan, then build (cache-aware, into a private directory) only
     /// when some site runs a step, bind, apply, and remove the directory.
     /// `options` are `install()`'s but `zips`, plus `project`, `gitRef`,
-    /// `variants`, `version`, `noCache` and `allowBindConfirmations`.
+    /// `variants`, `version`, `noCache`, `allowBindConfirmations`,
+    /// `approvedForkCommit` and `trustFork`.
+    ///
+    /// A fork PR not owned by the project repository's owner builds only
+    /// when approved (its scripts run on this machine), as in `build()`:
+    /// `approvedForkCommit` (that commit) or `trustFork: true`. The build
+    /// starts after the plan, so a rejection names the commit only then.
     ///
     /// Nothing is asked: the call accepts what the plan shows (a replace, a
     /// reinstall, a sibling's switch, `network_switch`, `network_restore`).
@@ -314,12 +320,15 @@ impl Apvm {
     /// (Rejects; no site changed) `InvalidArg` for bad arguments (`sites`
     /// not a `SiteManager`, bad targets or options, an unknown project, a
     /// missing, unknown or repeated variant), before any build or
-    /// connection; `VariantConflict` for two variants installing to one
-    /// slug; `ConfirmationRequired` as above; the build's errors
-    /// (`GenericFailure` for git/build failures, `InvalidArg` for a missing
-    /// token or release, `ForkNotApproved` for a fork PR not owned by the
-    /// project repository's owner, which no option here approves, with `build()`'s properties, `PackageInvalid` for an
-    /// artifact that is not the declared plugin).
+    /// connection, both fork approvals included; `VariantConflict` for two
+    /// variants installing to one slug; `ConfirmationRequired` as above;
+    /// the build's errors (`GenericFailure` for git/build failures,
+    /// `InvalidArg` for a missing token or release, `ForkNotApproved` for
+    /// an unapproved fork PR not owned by the project repository's owner
+    /// and `ForkApprovalStale` for an `approvedForkCommit` that is not its
+    /// head, with `build()`'s properties and a message ending with how to
+    /// approve, `PackageInvalid` for an artifact that is not the declared
+    /// plugin).
     ///
     /// # TypeScript
     ///
@@ -579,9 +588,9 @@ impl Apvm {
     /// Build a project from a pull request number.
     ///
     /// Convenience method equivalent to `build({ gitRef: 'pr:{prNumber}', ... })`.
-    /// A fork PR not owned by the project repository's owner rejects with
-    /// `ForkNotApproved`: approve it through `build()` (`approvedForkCommit`
-    /// or `trustFork`).
+    /// It takes no approval: a fork PR not owned by the project
+    /// repository's owner rejects with `ForkNotApproved`; approve it
+    /// through `build()` (`approvedForkCommit` or `trustFork`).
     ///
     /// # Arguments
     ///
@@ -1071,20 +1080,14 @@ async fn run_warm(
 fn rejection(err: &apvm_core::Error) -> Rejection {
     let mut rejection = Rejection::core(err);
     if let (Some(hint), Rejection::Coded { message, .. }) = (retry_hint(err), &mut rejection) {
-        message.push_str(hint);
+        message.push_str(&hint);
     }
     rejection
 }
 
-/// How to approve the fork PR of a `ForkNotApproved` error or the local
-/// repository of a `LocalRepoNotTrusted` one (pure, so it is unit-tested):
-/// by its commit when known, else only `trustFork` can; for a
-/// `ForkApprovalStale` one with a known head, where that commit is; for a
-/// `LocalApprovalStale` one, how to approve the commit its ref resolves to
-/// now; likewise for `SourceRepoNotTrusted` (by its commit when known, else
-/// `trustFork`) and `SourceRepoApprovalStale` (where its known current
-/// commit is, else `trustFork`). Static text only: the core's message
-/// already shows the (escaped) details.
+/// How to approve, through `build()`'s options, the code of an approval
+/// rejection ([`approval_hint`]; `warmCache()` shares `build()`'s options
+/// and texts).
 ///
 /// # Arguments
 ///
@@ -1093,47 +1096,8 @@ fn rejection(err: &apvm_core::Error) -> Rejection {
 /// # Returns
 ///
 /// The text the message ends with; `None` for any other error.
-fn retry_hint(err: &apvm_core::Error) -> Option<&'static str> {
-    match err {
-        apvm_core::Error::ForkNotApproved {
-            commit: Some(_), ..
-        }
-        | apvm_core::Error::LocalRepoNotTrusted { .. } => Some(
-            ". To build it, retry `build()` with `approvedForkCommit` set to \
-             `err.commit` (this commit only) or `trustFork: true` (any commit)",
-        ),
-        // The core's message ends "approve its current commit to build it".
-        apvm_core::Error::ForkApprovalStale {
-            current: Some(_), ..
-        } => Some(" (`err.current`)"),
-        apvm_core::Error::LocalApprovalStale { .. } => Some(
-            ". To build the new commit, review it and retry `build()` with \
-             `approvedForkCommit` set to `err.current`",
-        ),
-        apvm_core::Error::ForkNotApproved { commit: None, .. } => {
-            Some(". Only `trustFork: true` approves it (in `build()`)")
-        }
-        // The core's message ends "Approve commit <sha> to build it".
-        apvm_core::Error::SourceRepoNotTrusted {
-            commit: Some(_), ..
-        } => Some(
-            ": retry `build()` with `approvedForkCommit` set to `err.commit` \
-             (this commit only) or `trustFork: true` (any commit)",
-        ),
-        // The core's message ends "only an approval of any commit builds it".
-        apvm_core::Error::SourceRepoNotTrusted { commit: None, .. } => {
-            Some(" (`trustFork: true` in `build()`)")
-        }
-        // The core's message ends "approve its current commit to build it".
-        apvm_core::Error::SourceRepoApprovalStale {
-            current: Some(_), ..
-        } => Some(" (`err.current`)"),
-        // The core's message ends "only an approval of any commit builds it".
-        apvm_core::Error::SourceRepoApprovalStale { current: None, .. } => {
-            Some(" (`trustFork: true` in `build()`)")
-        }
-        _ => None,
-    }
+fn retry_hint(err: &apvm_core::Error) -> Option<String> {
+    approval_hint(err, "build()")
 }
 
 /// The `release:` keyword the core resolves for `selector` (see the core's
