@@ -196,7 +196,13 @@ export declare class Apvm {
    * P8.7): plan, then build (cache-aware, into a private directory) only
    * when some site runs a step, bind, apply, and remove the directory.
    * `options` are `install()`'s but `zips`, plus `project`, `gitRef`,
-   * `variants`, `version`, `noCache` and `allowBindConfirmations`.
+   * `variants`, `version`, `noCache`, `allowBindConfirmations`,
+   * `approvedForkCommit` and `trustFork`.
+   *
+   * A fork PR not owned by the project repository's owner builds only
+   * when approved (its scripts run on this machine), as in `build()`:
+   * `approvedForkCommit` (that commit) or `trustFork: true`. The build
+   * starts after the plan, so a rejection names the commit only then.
    *
    * Nothing is asked: the call accepts what the plan shows (a replace, a
    * reinstall, a sibling's switch, `network_switch`, `network_restore`).
@@ -218,12 +224,15 @@ export declare class Apvm {
    * (Rejects; no site changed) `InvalidArg` for bad arguments (`sites`
    * not a `SiteManager`, bad targets or options, an unknown project, a
    * missing, unknown or repeated variant), before any build or
-   * connection; `VariantConflict` for two variants installing to one
-   * slug; `ConfirmationRequired` as above; the build's errors
-   * (`GenericFailure` for git/build failures, `InvalidArg` for a missing
-   * token or release, `ForkNotApproved` for a fork PR, which no option
-   * here approves, with `build()`'s properties, `PackageInvalid` for an
-   * artifact that is not the declared plugin).
+   * connection, both fork approvals included; `VariantConflict` for two
+   * variants installing to one slug; `ConfirmationRequired` as above;
+   * the build's errors (`GenericFailure` for git/build failures,
+   * `InvalidArg` for a missing token or release, `ForkNotApproved` for
+   * an unapproved fork PR not owned by the project repository's owner
+   * and `ForkApprovalStale` for an `approvedForkCommit` that is not its
+   * head, with `build()`'s properties and a message ending with how to
+   * approve, `PackageInvalid` for an artifact that is not the declared
+   * plugin).
    *
    * # TypeScript
    *
@@ -304,12 +313,17 @@ export declare class Apvm {
    *   Called with Node.js error-first callback shape:
    *   `(err, event) => void`, where `event` is a [`JsBuildEvent`].
    *
-   * A fork PR builds only when approved (its scripts run on this
-   * machine): `approvedForkCommit` (that commit) or `trustFork: true`.
+   * A fork PR not owned by the project repository's owner builds only
+   * when approved (its scripts run on this machine): `approvedForkCommit`
+   * (that commit) or `trustFork: true`. One of the owner needs none.
    *
    * With `repoPath`, `gitRef` is built from that local repository
    * (never cached; `includeUncommitted` adds its uncommitted changes);
-   * an untrusted one needs the same approval.
+   * an untrusted one needs the same approval. With `fromRepo`
+   * (`OWNER/REPO`), `gitRef` is built from that other github.com
+   * repository (never cached, pinned to the resolved commit); one of
+   * another owner than the project repository's needs the same
+   * approval.
    *
    * # Throws
    *
@@ -317,8 +331,11 @@ export declare class Apvm {
    * - `InvalidArg` if the project is not found, a private repo has no
    *   token, both `approvedForkCommit` and `trustFork: true` are set,
    *   `repoPath` is relative or unusable (not a directory, not in a git
-   *   work tree, a bare repository, not the project's code, …), or
-   *   `includeUncommitted: true` comes without `repoPath`
+   *   work tree, a bare repository, not the project's code, …),
+   *   `includeUncommitted: true` comes without `repoPath`, or
+   *   `fromRepo` is invalid, beside `repoPath`, beside a `release:`
+   *   `gitRef`, missing or hidden from the token, the project's own
+   *   repository or not the project's code
    * - `ForkNotApproved` for an unapproved fork PR (nothing cloned or
    *   run), with `err.prNumber`, `err.headRepo`, `err.headLabel` and
    *   `err.commit` (each `null` when unknown): retry with
@@ -335,6 +352,11 @@ export declare class Apvm {
    *   `gitRef` resolves to now in `repoPath` (e.g. `HEAD` moved; trusted
    *   repository or not; nothing cloned or run), with `err.repoPath`,
    *   `err.approved` (as given) and `err.current`
+   * - `SourceRepoNotTrusted` for an unapproved `fromRepo` of another
+   *   owner (nothing cloned or run), with `err.repo` and `err.commit`;
+   *   `SourceRepoApprovalStale` when `approvedForkCommit` is not the
+   *   commit `gitRef` resolves to there now, with `err.repo`,
+   *   `err.approved` and `err.current`
    * - `GenericFailure` for git, build, or I/O errors
    *
    * # TypeScript
@@ -387,9 +409,11 @@ export declare class Apvm {
    * # Throws
    *
    * (Rejects) as `build()`: `InvalidArg` (unknown project, private repo
-   * without a token, both fork approvals), `GenericFailure` for git,
-   * build, or I/O errors, and for any fork PR, whatever its approval
-   * options (fork builds are never cached, so there is nothing to warm).
+   * without a token, both fork approvals, a `fromRepo`: builds from
+   * another repository are never cached), `GenericFailure` for git,
+   * build, or I/O errors, and for a fork PR not owned by the project
+   * repository's owner, whatever its approval options (such builds are
+   * never cached, so there is nothing to warm).
    *
    * # Returns
    *
@@ -419,8 +443,9 @@ export declare class Apvm {
    * Build a project from a pull request number.
    *
    * Convenience method equivalent to `build({ gitRef: 'pr:{prNumber}', ... })`.
-   * A fork PR rejects with `ForkNotApproved`: approve it through
-   * `build()` (`approvedForkCommit` or `trustFork`).
+   * It takes no approval: a fork PR not owned by the project
+   * repository's owner rejects with `ForkNotApproved`; approve it
+   * through `build()` (`approvedForkCommit` or `trustFork`).
    *
    * # Arguments
    *
@@ -1335,13 +1360,15 @@ export interface BuildOptions {
    * `err.commit`. Passed through unchecked: anything else (a prefix, an
    * older push, a moved `HEAD`) never matches, so a fork PR then rejects
    * with `ForkApprovalStale` and a local repository, trusted or not,
-   * with `LocalApprovalStale`. Ignored for a PR from the project's own
-   * repository. Not with `trustFork: true` (`InvalidArg`). `null` is
+   * with `LocalApprovalStale`. Ignored for code of the project
+   * repository's owner (its own PRs, and forks it owns: those need no
+   * approval). Not with `trustFork: true` (`InvalidArg`). `null` is
    * absent (as `err.commit` of an unknown commit).
    */
   approvedForkCommit?: string | null
   /**
-   * Approve building a fork PR, or an untrusted local repository
+   * Approve building a fork PR not owned by the project repository's
+   * owner, or an untrusted local repository
    * (`repoPath`), whatever its commit (scripts and CI that opted in;
    * defaults to `false`). Its build scripts run on this machine with
    * the user's permissions, without the credential variables (GitHub,
@@ -1356,7 +1383,8 @@ export interface BuildOptions {
    * resolved there (`branch:`/`tag:`/`commit:` prefixes, or a bare
    * name, `HEAD`, `HEAD~2`, `origin/x`, a SHA; no `pr:`/`release:`).
    * Never cached (`noCache` is irrelevant). A repository whose `origin`
-   * is not the project's repository, or whose branch at the built
+   * is not a GitHub repository of the project repository's owner (any
+   * of its repositories is trusted), or whose branch at the built
    * commit tracks a PR or a foreign remote, rejects with
    * `LocalRepoNotTrusted` (`err.repoPath`, `err.origin`, `err.reason`:
    * `'noOrigin' | 'foreignOrigin' | 'pullRequestCheckout' |
@@ -1373,6 +1401,22 @@ export interface BuildOptions {
    * `repoPath` rejects with `InvalidArg`. `null` is absent.
    */
   includeUncommitted?: boolean | null
+  /**
+   * Build `gitRef` from this other github.com repository instead of the
+   * project's: `OWNER/REPO` (no URL or host; one trailing `.git` is
+   * dropped), e.g. a GitHub Security Advisory temporary private fork.
+   * `gitRef` (`pr:`, branch, tag, commit) is resolved there; a
+   * `release:` one rejects with `InvalidArg` (release assets are
+   * prebuilt, never built here), as do an invalid name, the project's
+   * own repository, and `repoPath` beside it. Never cached; the build is
+   * pinned to the resolved commit. A repository of another owner than
+   * the project repository's is untrusted: it rejects with
+   * `SourceRepoNotTrusted` (`err.repo`, `err.commit`) unless
+   * `approvedForkCommit` or `trustFork` approves it. The token is sent
+   * to git only for a private repository; a missing one (or one the
+   * token can't see) rejects with `InvalidArg`. `null` is absent.
+   */
+  fromRepo?: string | null
 }
 
 /**
@@ -1615,6 +1659,12 @@ export interface JsBuildOutput {
    * builds from the project's repository (and for `warmCache()`).
    */
   local?: JsLocalOrigin
+  /**
+   * Set for a build from another GitHub repository (`fromRepo`): its
+   * canonical `owner/repo` as GitHub names it (its case, after a rename
+   * or transfer), not as typed. `null` for every other build.
+   */
+  fromRepo: string | null
 }
 
 /**
@@ -2045,6 +2095,56 @@ export interface JsInstallBuildOptions {
   version?: string
   /** Bypass the artifact cache for this build. Default `false`. */
   noCache?: boolean
+  /**
+   * Approve building this exact commit of a fork PR not owned by the
+   * project repository's owner, as `build()`'s: the full SHA (40 or 64
+   * hex digits) a `ForkNotApproved` rejection gives as `err.commit`.
+   * Passed through unchecked: anything else (a prefix, an older push)
+   * never matches, so the call then rejects with `ForkApprovalStale`.
+   * Ignored for code of the project repository's owner (its own PRs,
+   * and forks it owns: those need no approval). Not with
+   * `trustFork: true` (`InvalidArg`). `null` is absent.
+   */
+  approvedForkCommit?: string | null
+  /**
+   * Approve building a fork PR not owned by the project repository's
+   * owner, whatever its commit, as `build()`'s. Its build scripts run on
+   * this machine with the user's permissions, without the credential
+   * variables. Default `false`. Not with `approvedForkCommit`
+   * (`InvalidArg`). `null` is absent.
+   */
+  trustFork?: boolean | null
+  /**
+   * Build `gitRef` from this local git repository instead of GitHub, as
+   * `build()`'s `repoPath`: an absolute path (a relative one rejects
+   * with `InvalidArg` before anything is reached), never cached. The
+   * repository is opened when the build starts, after the plan (a
+   * `dryRun` never opens it): an unusable path (not a directory, not in
+   * a git work tree, a bare repository, …) then rejects with
+   * `InvalidArg`, no site changed. An untrusted repository rejects with
+   * `LocalRepoNotTrusted` (or `LocalApprovalStale`), `build()`'s
+   * properties, unless `approvedForkCommit` / `trustFork` approves it.
+   * `null` is absent.
+   */
+  repoPath?: string | null
+  /**
+   * With `repoPath`, add the repository's staged, unstaged and untracked
+   * (not ignored) changes on top of `HEAD`, as `build()`'s (`gitRef`
+   * must then resolve to `HEAD`'s commit). Default `false`. `true`
+   * without `repoPath` rejects with `InvalidArg`. `null` is absent.
+   */
+  includeUncommitted?: boolean | null
+  /**
+   * Build `gitRef` from this other github.com repository, as `build()`'s
+   * `fromRepo` (`OWNER/REPO`; never cached; pinned to the resolved
+   * commit). An invalid name, `repoPath` beside it, or a `release:`
+   * `gitRef` rejects with `InvalidArg` before anything is reached. A
+   * repository of another owner than the project repository's rejects
+   * with `SourceRepoNotTrusted` (or `SourceRepoApprovalStale`),
+   * `build()`'s properties, when the build starts unless
+   * `approvedForkCommit` / `trustFork` approves it. `null` is absent.
+   */
+  fromRepo?: string | null
   /** Where the plugin is already installed. Default `fail`. */
   ifInstalled?: JsIfInstalled
   /**
@@ -3722,24 +3822,34 @@ export interface WarmOptions {
    */
   variants?: Array<string>
   /**
-   * Approve building this exact commit of a fork PR: the full SHA (40
+   * Approve building this exact commit of an untrusted fork PR: the full SHA (40
    * or 64 hex digits) a `ForkNotApproved` rejection gives as
    * `err.commit`. Passed through unchecked: anything else (a prefix, an
    * older push) never matches, so a fork PR then rejects with
-   * `ForkApprovalStale`. Ignored for code from the project's own
-   * repository. Not with `trustFork: true` (`InvalidArg`). `null` is
-   * absent (as `err.commit` of an unknown commit). Kept like
-   * `BuildOptions`' for compatibility, but a fork PR warm is refused
-   * before any approval is checked (`GenericFailure`: fork builds are
-   * never cached, so there is nothing to warm).
+   * `ForkApprovalStale`. Ignored for code of the project repository's
+   * owner. Not with `trustFork: true` (`InvalidArg`). `null` is absent
+   * (as `err.commit` of an unknown commit). Kept like `BuildOptions`'
+   * for compatibility, but a warm of a fork PR not owned by the project
+   * repository's owner is refused before any approval is checked
+   * (`GenericFailure`: such builds are never cached, so there is
+   * nothing to warm); one of the owner warms like a same-repo PR.
    */
   approvedForkCommit?: string | null
   /**
    * Approve building a fork PR whatever its commit (defaults to
    * `false`). Not with `approvedForkCommit` (`InvalidArg`). `null` is
-   * absent. Kept like `BuildOptions`' for compatibility, but a fork PR
-   * warm is refused before any approval is checked (`GenericFailure`:
-   * fork builds are never cached, so there is nothing to warm).
+   * absent. Kept like `BuildOptions`' for compatibility, but a warm of a
+   * fork PR not owned by the project repository's owner is refused
+   * before any approval is checked (`GenericFailure`: such builds are
+   * never cached, so there is nothing to warm).
    */
   trustFork?: boolean | null
+  /**
+   * Not a warm option: a build from another GitHub repository is never
+   * cached, so there is nothing to warm. Any value but `null` rejects
+   * with `InvalidArg` (instead of warming the project's repository).
+   * Typed `never`, so TypeScript refuses every value; `null` is
+   * accepted at runtime only (as absent).
+   */
+  fromRepo?: never
 }
