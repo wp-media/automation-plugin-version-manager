@@ -10,12 +10,13 @@ use crate::cache_status::CacheStatus;
 use crate::commands::build_target::BuildTarget;
 use crate::commands::cache;
 use crate::commands::checked_out::{self, CheckedOut, Delivery, build_checked_out};
+use crate::commands::from_repo;
 use crate::commands::local_build::{self, LocalOrigin, LocalSource};
 use crate::commands::trust::{self, ForkApproval, ensure_fork_approved};
 use crate::error::{Error, Result};
 use crate::git::{
-    BuildWorkspace, RefResolver, RefSource, RemoteGit, Repository, ResolvedRef, expand_commit,
-    is_full_sha,
+    BuildWorkspace, GitHubRepo, RefResolver, RefSource, RemoteGit, Repository, ResolvedRef,
+    expand_commit, is_full_sha,
 };
 use crate::github::client::{download_asset_owned, pr_fetch_error};
 use crate::github::{GitHubClient, ReleaseAsset};
@@ -63,6 +64,14 @@ pub struct BuildRequest {
     /// repository: `git_ref` is resolved there, and the build never uses
     /// the cache (see [`LocalSource`]). Default `None`.
     pub local: Option<LocalSource>,
+    /// Build from this github.com repository instead of the registry
+    /// repository (e.g. a GitHub Security Advisory's temporary private
+    /// fork): `git_ref` is resolved there (no `release:`), every checkout
+    /// is pinned to the resolved commit, and the build never uses the
+    /// cache. A repository of the registry repository's owner is trusted;
+    /// any other needs [`Self::fork_approval`]. Not with [`Self::local`].
+    /// Default `None`.
+    pub from_repo: Option<GitHubRepo>,
 }
 
 impl BuildRequest {
@@ -82,6 +91,7 @@ impl BuildRequest {
             no_cache: false,
             fork_approval: ForkApproval::Deny,
             local: None,
+            from_repo: None,
         }
     }
 
@@ -119,6 +129,14 @@ impl BuildRequest {
     #[must_use]
     pub fn local(mut self, local: Option<LocalSource>) -> Self {
         self.local = local;
+        self
+    }
+
+    /// Build from another github.com repository (`None`: the registry
+    /// repository). See [`BuildRequest::from_repo`](Self::from_repo).
+    #[must_use]
+    pub fn from_repo(mut self, repo: Option<GitHubRepo>) -> Self {
+        self.from_repo = repo;
         self
     }
 
@@ -233,6 +251,7 @@ impl WarmRequest {
             no_cache: false,
             fork_approval: self.fork_approval,
             local: None,
+            from_repo: None,
         }
     }
 }
@@ -283,6 +302,10 @@ pub struct BuildOutput {
     /// which repository, and whether uncommitted changes were included.
     /// `None` for registry builds.
     pub local: Option<LocalOrigin>,
+    /// Set for a build from another GitHub repository
+    /// ([`BuildRequest::from_repo`]): its canonical `owner/repo`, as
+    /// GitHub names it (after renames and transfers). `None` otherwise.
+    pub from_repo: Option<String>,
 }
 
 impl BuildOutput {
@@ -311,9 +334,15 @@ impl BuildOutput {
     /// - `"PR #123 (branch: feature/foo) @ a1b2c3d"`
     /// - `"PR #1177 (fork: owner:develop) @ a219de9"`
     /// - `"branch 'develop' @ e4f5g6h"`
+    /// - `"branch 'fix' @ e4f5g6h (repo: owner/repo)"` (another repository)
     pub fn description(&self) -> String {
+        let repo = self
+            .from_repo
+            .as_deref()
+            .map(|repo| format!(" (repo: {repo})"))
+            .unwrap_or_default();
         format!(
-            "{} @ {}",
+            "{} @ {}{repo}",
             self.resolved_ref.detailed_description(),
             self.commit_short
         )
@@ -643,33 +672,43 @@ fn storable_version(version: &str) -> Option<String> {
 /// build a branch or tag of that name. A PR is checked out from
 /// `refs/pull/<N>/head`, never by its head branch name
 /// ([`checkout_pull_request`]). Commit and PR checkouts are verified
-/// ([`Repository::verify_head`]); a branch or tag may legitimately move
-/// between resolving and fetching, so it is not pinned.
+/// ([`Repository::verify_head`]); a registry branch or tag may
+/// legitimately move between resolving and fetching, so it is not pinned.
+///
+/// With `pinned` (another repository, plan S11) **every** checkout is
+/// pinned to the resolved commit and verified: a branch, tag or commit by
+/// [`checkout_pinned`], any PR (same-repo or not) without the moved-tip
+/// fallback ([`PrPin::OtherRepo`]); a missing or unknown commit is an
+/// error, never the moved tip.
 ///
 /// # Arguments
 ///
 /// * `workspace` - The workspace holding the cloned (and fetched) repository
 ///   (its token authenticates the PR fetch)
 /// * `resolved` - The reference resolved before cloning
+/// * `pinned` - Pin every kind of ref to its resolved commit
 /// * `reporter` - Receives the warning when a same-repo PR moved
 ///
 /// # Errors
 ///
 /// [`Error::Git`] when the repository is not cloned, the ref is missing,
-/// the checkout fails, or HEAD is not the commit to build.
-async fn checkout_resolved(
+/// the checkout fails, HEAD is not the commit to build, or (pinned) the
+/// resolved commit is unknown or not in the clone.
+async fn checkout_resolved_on(
     workspace: &BuildWorkspace,
     resolved: &ResolvedRef,
+    pinned: bool,
     reporter: &dyn ProgressReporter,
 ) -> Result<()> {
     let repo = workspace.cloned_repository("checkout_resolved()")?;
     match &resolved.source {
-        RefSource::Branch(_) => repo.checkout_origin_branch(&resolved.git_ref).await,
         RefSource::PullRequest(number) => {
             let head_sha = resolved.commit_sha.as_deref();
-            let is_fork = resolved.fork.is_some();
-            checkout_pull_request(workspace, *number, head_sha, is_fork, reporter).await
+            let pin = PrPin::of(resolved.fork.is_some(), pinned);
+            checkout_pull_request(workspace, *number, head_sha, pin, reporter).await
         }
+        _ if pinned => checkout_pinned(repo, resolved).await,
+        RefSource::Branch(_) => repo.checkout_origin_branch(&resolved.git_ref).await,
         RefSource::Tag(_) => repo.checkout_tag(&resolved.git_ref).await,
         RefSource::Commit(_) => {
             let full_sha = expand_commit(repo.path(), &resolved.git_ref).await?;
@@ -678,6 +717,102 @@ async fn checkout_resolved(
         }
         // Releases are downloaded, never cloned; kept total for safety.
         RefSource::Release(_) => repo.checkout(&resolved.git_ref).await,
+    }
+}
+
+/// Check out the resolved commit of a branch, tag or commit of another
+/// repository detached, and verify HEAD (plan S11): the approval binds
+/// that commit, so a ref that moved since it was resolved builds the
+/// resolved commit when the clone still has it, and fails otherwise.
+///
+/// # Arguments
+///
+/// * `repo` - The clone, fetched
+/// * `resolved` - The reference resolved before cloning
+///
+/// # Errors
+///
+/// [`Error::Git`] when the resolved commit is unknown ([`pinned_sha`]),
+/// not in the clone ([`moved_since_resolved`]), or HEAD ends elsewhere.
+async fn checkout_pinned(repo: &Repository, resolved: &ResolvedRef) -> Result<()> {
+    let sha = pinned_sha(resolved)?;
+    if !repo.has_commit(sha).await? {
+        return Err(moved_since_resolved(resolved, sha));
+    }
+    repo.checkout_detached(sha).await?;
+    repo.verify_head(sha).await
+}
+
+/// The full commit SHA a pinned checkout builds: `resolved`'s commit.
+///
+/// # Arguments
+///
+/// * `resolved` - The reference resolved before cloning
+///
+/// # Errors
+///
+/// [`Error::Git`] when the commit is unknown or not a full SHA (never
+/// built: nothing binds it).
+fn pinned_sha(resolved: &ResolvedRef) -> Result<&str> {
+    match resolved.commit_sha.as_deref() {
+        Some(sha) if is_full_sha(sha) => Ok(sha),
+        _ => Err(Error::Git(format!(
+            "{} of another repository has no resolved commit; such a build builds only the \
+             commit its reference resolves to, so it is not built",
+            apvm_sites::printable(&resolved.source.description())
+        ))),
+    }
+}
+
+/// The [`Error::Git`] for a pinned ref whose resolved commit `sha` the
+/// clone lacks: it moved (e.g. a force push) since it was resolved.
+///
+/// # Arguments
+///
+/// * `resolved` - The reference resolved before cloning
+/// * `sha` - Its resolved full commit SHA
+fn moved_since_resolved(resolved: &ResolvedRef, sha: &str) -> Error {
+    Error::Git(format!(
+        "{} moved since it was resolved: the clone doesn't contain resolved commit {}; a \
+         build from another repository builds only the commit it was resolved (and \
+         approved) at: re-run to resolve it again",
+        apvm_sites::printable(&resolved.source.description()),
+        short_sha(sha)
+    ))
+}
+
+/// Why a PR checkout is pinned to its resolved head, with no fallback to
+/// the fetched tip when that head is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrPin {
+    /// A fork PR (trusted owner or not): its approval binds the head.
+    Fork,
+    /// Any PR of another repository (plan S11).
+    OtherRepo,
+}
+
+impl PrPin {
+    /// The pin of a PR from a fork (`is_fork`) or in another repository
+    /// (`pinned`); `None` for a same-repo PR of the registry repository.
+    ///
+    /// # Arguments
+    ///
+    /// * `is_fork` - Whether the PR comes from a fork
+    /// * `pinned` - Whether the build pins every checkout
+    fn of(is_fork: bool, pinned: bool) -> Option<Self> {
+        match (is_fork, pinned) {
+            (true, _) => Some(Self::Fork),
+            (false, true) => Some(Self::OtherRepo),
+            (false, false) => None,
+        }
+    }
+
+    /// What builds only its resolved head, for messages.
+    fn subject(self) -> &'static str {
+        match self {
+            Self::Fork => "a fork PR",
+            Self::OtherRepo => "a PR of another repository",
+        }
     }
 }
 
@@ -695,33 +830,35 @@ async fn checkout_resolved(
 /// * `number` - The PR number
 /// * `head_sha` - The PR's head commit as resolved (and, for a fork,
 ///   approved), when known
-/// * `is_fork` - Whether the PR comes from a fork
+/// * `pin` - Why the PR builds only `head_sha` (`None`: a same-repo PR of
+///   the registry repository, which may fall back to the fetched tip)
 /// * `reporter` - Receives the warning when a same-repo PR moved
 ///
 /// # Errors
 ///
-/// [`Error::Git`] when the fetch or checkout fails, when a fork PR's
+/// [`Error::Git`] when the fetch or checkout fails, when a pinned PR's
 /// `head_sha` is not available (never build an unapproved commit), or when
 /// HEAD is not the picked commit.
 async fn checkout_pull_request(
     workspace: &BuildWorkspace,
     number: u64,
     head_sha: Option<&str>,
-    is_fork: bool,
+    pin: Option<PrPin>,
     reporter: &dyn ProgressReporter,
 ) -> Result<()> {
     workspace.fetch_pull_request(number).await?;
     let repo = workspace.cloned_repository("checkout_pull_request()")?;
-    let target = pull_request_target(repo, number, head_sha, is_fork, reporter).await?;
+    let target = pull_request_target(repo, number, head_sha, pin, reporter).await?;
     repo.checkout_detached(&target).await?;
     repo.verify_head(&target).await
 }
 
 /// The commit to build for PR `number` once its head ref is fetched:
-/// `head_sha` when the clone has it; otherwise, for a same-repo PR only,
-/// the fetched head (`refs/apvm/pull/<N>`), with a [`BuildEvent::Warning`]
-/// when `head_sha` was known (the PR moved since it was resolved, or
-/// GitHub's ref lags behind its API). Any fork PR (trusted owner or not)
+/// `head_sha` when the clone has it; otherwise, for an unpinned same-repo
+/// PR only, the fetched head (`refs/apvm/pull/<N>`), with a
+/// [`BuildEvent::Warning`] when `head_sha` was known (the PR moved since
+/// it was resolved, or GitHub's ref lags behind its API). A pinned PR (any
+/// fork PR, trusted owner or not, and any PR of another repository)
 /// builds only its resolved head: a missing or unknown one is an error.
 ///
 /// # Arguments
@@ -729,7 +866,7 @@ async fn checkout_pull_request(
 /// * `repo` - The clone, with the PR's head ref fetched
 /// * `number` - The PR number
 /// * `head_sha` - The PR's head commit as resolved, when known
-/// * `is_fork` - Whether the PR comes from a fork
+/// * `pin` - Why the PR builds only `head_sha`, if it does
 /// * `reporter` - Receives the warning
 ///
 /// # Returns
@@ -738,32 +875,34 @@ async fn checkout_pull_request(
 ///
 /// # Errors
 ///
-/// [`Error::Git`] when `head_sha` is not a full SHA, when a fork PR's
+/// [`Error::Git`] when `head_sha` is not a full SHA, when a pinned PR's
 /// `head_sha` is unknown or missing from the clone (its approval is bound
-/// to that commit; an unpinned fork head is never built), or when the
-/// fetched ref names no commit.
+/// to that commit; an unpinned head is never built), or when the fetched
+/// ref names no commit.
 async fn pull_request_target(
     repo: &Repository,
     number: u64,
     head_sha: Option<&str>,
-    is_fork: bool,
+    pin: Option<PrPin>,
     reporter: &dyn ProgressReporter,
 ) -> Result<String> {
-    // Defense in depth: `execute` already refused this (`refuse_unpinned_fork`).
-    if is_fork && head_sha.is_none() {
-        return Err(unpinned_fork(number));
+    // Defense in depth: `execute` already refused this
+    // (`refuse_unpinned_fork`, `refuse_unpinned_target`).
+    if let (Some(pin), None) = (pin, head_sha) {
+        return Err(unpinned_pr(number, pin));
     }
     if let Some(sha) = head_sha {
         if repo.has_commit(sha).await? {
             return Ok(sha.to_string());
         }
-        if is_fork {
+        if let Some(pin) = pin {
             return Err(Error::Git(format!(
                 "PR #{number}: the fetched refs/pull/{number}/head doesn't contain resolved \
-                 commit {} (the PR was pushed to, or GitHub hasn't updated the ref yet); a \
-                 fork PR builds only the commit it was resolved and approved at: re-run to \
-                 resolve it again",
-                short_sha(sha)
+                 commit {} (the PR was pushed to, or GitHub hasn't updated the ref yet); {} \
+                 builds only the commit it was resolved and approved at: re-run to resolve \
+                 it again",
+                short_sha(sha),
+                pin.subject()
             )));
         }
     }
@@ -775,6 +914,24 @@ async fn pull_request_target(
         )));
     }
     Ok(tip)
+}
+
+/// The [`Error::Git`] for pinned PR `number` whose head commit is
+/// unknown: it can't be pinned, so it is never built.
+///
+/// # Arguments
+///
+/// * `number` - The PR number
+/// * `pin` - Why it is pinned
+fn unpinned_pr(number: u64, pin: PrPin) -> Error {
+    match pin {
+        PrPin::Fork => unpinned_fork(number),
+        PrPin::OtherRepo => Error::Git(format!(
+            "PR #{number} of another repository has no known head commit; {} builds only \
+             the commit it was resolved at, so it is not built",
+            pin.subject()
+        )),
+    }
 }
 
 /// The [`Error::Git`] for fork PR `number` whose head commit is unknown:
@@ -957,6 +1114,11 @@ pub struct BuildCommand<'a> {
     /// Why `store` is what it is, when the caller knows (see
     /// [`BuildCommand::with_cache_status`]).
     cache_status: Option<CacheStatus>,
+    /// Test seam: the URL another repository's target clones and
+    /// `ls-remote`s instead of `https://github.com/<full_name>.git` (a
+    /// `file://` fixture), so the pipeline runs without the network.
+    #[cfg(test)]
+    target_url: Option<String>,
 }
 
 impl<'a> BuildCommand<'a> {
@@ -976,7 +1138,17 @@ impl<'a> BuildCommand<'a> {
             config,
             store,
             cache_status: None,
+            #[cfg(test)]
+            target_url: None,
         }
+    }
+
+    /// Test seam: clone another repository's target from `url` (see
+    /// `target_url`).
+    #[cfg(test)]
+    pub(crate) fn with_target_url(mut self, url: impl Into<String>) -> Self {
+        self.target_url = Some(url.into());
+        self
     }
 
     /// Record why the cache is (un)available, so [`BuildCommand::execute`]
@@ -1047,6 +1219,16 @@ impl<'a> BuildCommand<'a> {
     /// local-repository pipeline (`local_build::run_local_build`): no
     /// private-repo token check, no GitHub resolution, no cache.
     ///
+    /// A request with [`BuildRequest::from_repo`] (another GitHub
+    /// repository, plan S7–S13) is refused with a local source, when
+    /// warming, or for a `release:` ref, before any network call; its
+    /// target comes from GitHub's metadata (`BuildTarget::from_repo`: the
+    /// canonical name decides trust, the token check and git token follow
+    /// its visibility). After resolving, a ref without a full commit is
+    /// refused (`from_repo::refuse_unpinned_target`), the source-repo gate
+    /// runs before the fork gate, the cache is never read nor written, and
+    /// every checkout is pinned to the resolved commit.
+    ///
     /// # Warm mode
     ///
     /// When `warm_cache` is `true` the pipeline runs identically but delivers
@@ -1065,7 +1247,11 @@ impl<'a> BuildCommand<'a> {
     /// Returns [`Error::ForkNotApproved`] / [`Error::ForkApprovalStale`] for an
     /// untrusted fork PR the request does not approve (step 4). Local builds: see
     /// `local_build::run_local_build` ([`Error::LocalRepo`],
-    /// [`Error::LocalRepoNotTrusted`], …).
+    /// [`Error::LocalRepoNotTrusted`], …). Another repository:
+    /// [`Error::InvalidSourceRepo`], [`Error::SourceRepoNotFound`],
+    /// [`Error::SourceRepoNotTrusted`], [`Error::SourceRepoApprovalStale`],
+    /// [`Error::Cache`] (warming), [`Error::GitHub`] (a metadata lookup
+    /// GitHub refused other than with 404).
     pub async fn execute(
         &self,
         request: BuildRequest,
@@ -1092,6 +1278,11 @@ impl<'a> BuildCommand<'a> {
             ensure_safe_version(&request.project, version)?;
         }
 
+        // Another repository: refuse what it can never do (with a local
+        // source, a warm, a release) before any network call.
+        from_repo::refuse_conflicts(&request, warm_cache)?;
+        from_repo::refuse_release_ref(&request)?;
+
         // A local-repository build takes its own pipeline from here: no
         // token, no GitHub resolution, never the cache.
         if let Some(source) = &request.local {
@@ -1107,8 +1298,10 @@ impl<'a> BuildCommand<'a> {
 
         // 2. Validate authentication for private repositories (fail-fast),
         // BEFORE any git operation, so users get a clear, actionable error
-        // instead of a cryptic "Authentication failed" from git.
-        let target = BuildTarget::registry(project_info);
+        // instead of a cryptic "Authentication failed" from git. For
+        // another repository, the target's visibility decides (not the
+        // registry project's).
+        let target = self.build_target(&request, project_info, reporter).await?;
         target.ensure_token(self.config.github_token.as_deref())?;
 
         self.warn_if_uncached(reporter, warm_cache);
@@ -1126,9 +1319,16 @@ impl<'a> BuildCommand<'a> {
             .await?;
 
         // 3b. Release refs download pre-built assets, skipping clone/build.
+        // Never another repository's (refused before; kept total).
         if let Some(resolved) = &early_resolved
             && let RefSource::Release(tag) = &resolved.source
         {
+            if let Some(other) = &target.other_repo {
+                return Err(from_repo::release_refused(
+                    &request.git_ref,
+                    &other.full_name,
+                ));
+            }
             let variants = request.variant_refs();
             return self
                 .download_release(
@@ -1153,6 +1353,7 @@ impl<'a> BuildCommand<'a> {
             .await?;
         trust::mark_trusted_owner(&mut resolved, project_info);
         refuse_unpinned_fork(&resolved)?;
+        from_repo::refuse_unpinned_target(&resolved, &target)?;
 
         self.build_resolved_on(
             &request,
@@ -1163,6 +1364,50 @@ impl<'a> BuildCommand<'a> {
             warm_cache,
         )
         .await
+    }
+
+    /// The repository this request builds from: the project's registry
+    /// repository, or [`BuildRequest::from_repo`]'s, looked up on GitHub
+    /// ([`GitHubClient::get_repository`]) and mapped by
+    /// [`BuildTarget::from_repo`] (canonical name, trust, visibility).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::SourceRepoNotFound`] when GitHub answers 404 (missing, or
+    /// private and hidden from the token); [`Error::GitHub`] /
+    /// [`Error::Git`] when the lookup fails or GitHub's answer is
+    /// unexpected; [`Error::InvalidSourceRepo`] for the project's own
+    /// repository.
+    async fn build_target(
+        &self,
+        request: &BuildRequest,
+        project_info: &Project,
+        reporter: &dyn ProgressReporter,
+    ) -> Result<BuildTarget> {
+        let Some(repo) = &request.from_repo else {
+            return Ok(BuildTarget::registry(project_info));
+        };
+        reporter.report(&BuildEvent::PhaseStarted {
+            phase: BuildPhase::Preflight,
+            message: format!("Looking up repository {repo}"),
+        });
+        let found = self.github.get_repository(repo).await;
+        reporter.report(&BuildEvent::PhaseCompleted {
+            phase: BuildPhase::Preflight,
+        });
+        let meta = found?.ok_or_else(|| Error::SourceRepoNotFound {
+            repo: repo.full_name(),
+        })?;
+        #[cfg_attr(
+            not(test),
+            expect(unused_mut, reason = "only the test seam rewrites it")
+        )]
+        let mut target = BuildTarget::from_repo(&meta, project_info)?;
+        #[cfg(test)]
+        if let Some(url) = &self.target_url {
+            target.repo_url = url.clone();
+        }
+        Ok(target)
     }
 
     /// Build (or warm) an already resolved reference: report it, gate it,
@@ -1210,11 +1455,16 @@ impl<'a> BuildCommand<'a> {
         // asking for an approval that could not help.
         refuse_fork_warm(&resolved, warm_cache)?;
 
-        // Trust gate: a fork PR not owned by the registry owner needs the
-        // caller's approval for this exact commit, even when that commit is
-        // cached. Its code can't reach the cache by another path
+        // Trust gates, in this order (plan S8, S16): another repository of
+        // an untrusted owner needs the caller's approval for this exact
+        // commit; then a fork PR not owned by the registry owner (also
+        // inside another repository) needs it too, even when that commit
+        // is cached. Its code can't reach the cache by another path
         // (`commit:<sha>`, partial reuse) because untrusted fork builds are
         // never stored (cache keys hold no trust).
+        if let Some(other) = &target.other_repo {
+            trust::ensure_source_repo_approved(other, &resolved, &request.fork_approval)?;
+        }
         ensure_fork_approved(&resolved, &request.fork_approval)?;
 
         // 5. Pre-clone cache fast path (cases A/B/C). On a full hit the
@@ -1266,6 +1516,7 @@ impl<'a> BuildCommand<'a> {
     /// clones and the post-checkout reuse path decides the hit instead.
     ///
     /// `target` is the repository the version file(s) are fetched from.
+    /// Another repository's target never reads the cache (plan S9): `None`.
     async fn try_cache_fast_path_on(
         &self,
         request: &BuildRequest,
@@ -1275,6 +1526,9 @@ impl<'a> BuildCommand<'a> {
         reporter: &dyn ProgressReporter,
         warm_cache: bool,
     ) -> Option<BuildOutput> {
+        if target.other_repo.is_some() {
+            return None;
+        }
         let store = match &self.store {
             Some(store) if !request.no_cache => Arc::clone(store),
             _ => return None,
@@ -1342,6 +1596,7 @@ impl<'a> BuildCommand<'a> {
             // A cache hit never builds, so no source rewrite happens.
             version_override: None,
             local: None,
+            from_repo: target.other_repo_name(),
         })
     }
 
@@ -1509,10 +1764,19 @@ impl<'a> BuildCommand<'a> {
     /// touches the cache after checkout: no partial reuse, no store
     /// ([`trust::is_cacheable`]).
     ///
+    /// Another repository's target ([`BuildTarget::from_repo`]) is cloned
+    /// into a private workspace with a registry-named clone directory
+    /// (`from_repo::target_workspace`), every ref is checked out pinned to
+    /// its resolved commit, the checkout must hold the project's identity
+    /// files ([`checked_out::ensure_identity`]) before anything runs, an
+    /// untrusted owner's code builds without the credential variables, and
+    /// the cache is never used ([`BuildTarget::caches`]).
+    ///
     /// # Errors
     ///
     /// Any clone, checkout (including a HEAD that is not the commit to
-    /// build), build, collect or cache error.
+    /// build), build, collect or cache error; [`Error::InvalidSourceRepo`]
+    /// when another repository's checkout is not the project's.
     ///
     /// `target` is the repository cloned (its default branch is checked out
     /// and pulled before the resolved ref); `project_info` names the
@@ -1531,11 +1795,8 @@ impl<'a> BuildCommand<'a> {
         let variants = request.variant_refs();
 
         // Create isolated build workspace (auto-cleaned on drop) and clone.
-        let workspace = BuildWorkspace::new(
-            &project_info.name,
-            &target.repo_url,
-            target.git_token(self.config.github_token.as_deref()),
-        )?;
+        let workspace =
+            from_repo::target_workspace(project_info, target, self.config.github_token.as_deref())?;
 
         reporter.report(&BuildEvent::PhaseStarted {
             phase: BuildPhase::Clone,
@@ -1571,10 +1832,18 @@ impl<'a> BuildCommand<'a> {
 
         // Checkout the resolved ref (by its exact kind, never a lookalike;
         // commits and PRs verified), before any cache reuse or build step.
-        checkout_resolved(&workspace, &resolved, reporter).await?;
+        checkout_resolved_on(&workspace, &resolved, target.pins_checkout(), reporter).await?;
 
         // Commit SHA after checkout — authoritative record of what was built.
         let (commit, commit_short) = repo.get_head_commit_pair().await?;
+
+        // Another repository's code must be this project's, checked before
+        // anything reads or runs it (as local builds do).
+        if let Some(other) = &target.other_repo {
+            checked_out::ensure_identity(project_info, repo.path(), &commit_short, |reason| {
+                from_repo::identity_error(other, reason)
+            })?;
+        }
         reporter.report(&BuildEvent::PhaseCompleted {
             phase: BuildPhase::Checkout,
         });
@@ -1609,8 +1878,9 @@ impl<'a> BuildCommand<'a> {
         // Post-checkout partial reuse (behavior-matrix cases D/E/F). Now that
         // the authoritative version + commit are known, copy whichever
         // requested variants are already cached and build only the rest.
-        // Never for a fork PR: its build must not touch the cache.
-        let cacheable = trust::is_cacheable(&resolved);
+        // Never for an untrusted fork PR nor another repository: such a
+        // build must not touch the cache (this gates the store below too).
+        let cacheable = target.caches(&resolved);
         let caching = cacheable && self.caching_enabled(request);
         let keys = cache::variant_keys(builder, &variants);
         let (reused, to_build) = if let (true, Some(store)) = (caching, self.store.clone()) {
@@ -1674,7 +1944,7 @@ impl<'a> BuildCommand<'a> {
                 builder,
                 version: &resolved_version,
                 pinned: request.version.is_some(),
-                strip_credentials: trust::strips_credentials(&resolved),
+                strip_credentials: target.strips_credentials(&resolved),
             };
             let delivery = if warm_cache {
                 Delivery::KeepInWorkspace
@@ -1701,6 +1971,7 @@ impl<'a> BuildCommand<'a> {
             branch,
             version_override,
             local: None,
+            from_repo: target.other_repo_name(),
         };
 
         // Best-effort warm: record the full delivered set under its
@@ -1715,9 +1986,10 @@ impl<'a> BuildCommand<'a> {
         // re-point the delivered artifacts at their stable in-cache paths before
         // the workspace is dropped.
         //
-        // A fork PR's build is never stored (cache keys hold no trust).
+        // An untrusted fork PR's or another repository's build is never
+        // stored (cache keys hold no trust, nor the repository).
         if !cacheable {
-            tracing::debug!("fork PR build: not stored in the cache");
+            tracing::debug!("untrusted fork PR or other-repository build: not stored in the cache");
         } else if let Some(store) = self.store.clone() {
             let stored = cache::store_build(
                 store,
@@ -2366,6 +2638,8 @@ impl<'a> BuildCommand<'a> {
             // Release assets are pre-built; no source is checked out or rewritten.
             version_override: None,
             local: None,
+            // Never another repository's (`from_repo::refuse_release_ref`).
+            from_repo: None,
         };
 
         // Best-effort warm: cache the full delivered asset set under this tag.
@@ -2430,6 +2704,9 @@ impl<'a> BuildCommand<'a> {
 #[cfg(all(test, unix))]
 mod owner_trust_tests;
 
+#[cfg(all(test, unix))]
+mod from_repo_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2447,6 +2724,16 @@ mod tests {
     /// [`BuildTarget::git_token`] of `project`'s registry target.
     fn git_token<'t>(project: &Project, token: Option<&'t str>) -> Option<&'t str> {
         BuildTarget::registry(project).git_token(token)
+    }
+
+    /// [`checkout_resolved_on`] of a registry build (nothing pinned beyond
+    /// commits and fork PRs).
+    async fn checkout_resolved(
+        workspace: &BuildWorkspace,
+        resolved: &ResolvedRef,
+        reporter: &dyn ProgressReporter,
+    ) -> Result<()> {
+        checkout_resolved_on(workspace, resolved, false, reporter).await
     }
 
     impl BuildCommand<'_> {
@@ -3628,6 +3915,7 @@ mod tests {
             branch: branch.to_string(),
             version_override: None,
             local: None,
+            from_repo: None,
         }
     }
 

@@ -64,7 +64,9 @@ apvm-core/src/
 │   ├── mod.rs          Re-exports
 │   ├── build.rs        BuildCommand + BuildRequest (full build orchestration)
 │   ├── cache.rs        Artifact-cache decisions (lookups, reuse, warming)
-│   ├── checked_out.rs  Steps shared by builds with a checked-out tree (version, builder, artifacts)
+│   ├── build_target.rs The repository a build clones (registry, or another GitHub repository)
+│   ├── checked_out.rs  Steps shared by builds with a checked-out tree (identity, version, builder, artifacts)
+│   ├── from_repo.rs    Guards of builds from another GitHub repository (`from_repo`)
 │   ├── local_build.rs  Builds from a developer's local repository (`--repo`)
 │   └── trust.rs        Trust gate for code not from the registry repository's owner
 ├── git/            Git operations
@@ -349,14 +351,16 @@ themselves (the CLI's `wp install <PLUGIN> <GIT_REF>`), skipping the build
 when `deploy::runs_steps(&plan)` is false and reporting
 `deploy::unapplied(&plan, reporter)` instead. `BuildPackageRequest`
 (`new(project, git_ref)` + `variants`, `version`, `no_cache`,
-`fork_approval`, `local` setters) carries the build's [`ForkApproval`](#trust-gate-forkapproval)
-(default `Deny`) and an optional `LocalSource` (default `None`: the registry
-repository) to the build: a local install build is a [local repository build](#local-repository-builds)
+`fork_approval`, `local`, `from_repo` setters) carries the build's [`ForkApproval`](#trust-gate-forkapproval)
+(default `Deny`), an optional `LocalSource` and an optional `GitHubRepo`
+(default `None`: the registry repository) to the build: a local install build is a [local repository build](#local-repository-builds)
 (same trust check, never cached; the repository is opened when the build
-starts). Its `log_line()` is the run log's `build: …` line, ending
+starts), a `from_repo` one a [build from another repository](#builds-from-another-github-repository).
+Its `log_line()` is the run log's `build: …` line, ending
 ` approval any` / ` approval commit <sha7>` only when approved, then
 ` local '<dir>'[ +uncommitted]` only for a local build (the directory as
-given, cut at 256 characters, quoted and escaped).
+given, cut at 256 characters, quoted and escaped), then ` repo '<owner/repo>'`
+only for another repository (as typed, quoted).
 Errors: `Error::Deploy(DeployError)`, with `code()`. `deploy::error_code(&Error)`
 is the stable code front ends report for a failed build-and-install:
 `DeployError::code()`, the sites error's code, `invalid_input` (unknown
@@ -463,9 +467,12 @@ The shared `get_nth_release(owner, repo, index, stable_only)` method underpins t
 
 The high-level build orchestrator, driven by a `BuildRequest` (project, git
 ref, output directory, optional version/variants, the per-call cache
-override `no_cache`, `fork_approval`, and `local: Option<LocalSource>`). A
+override `no_cache`, `fork_approval`, `local: Option<LocalSource>` and
+`from_repo: Option<GitHubRepo>`). A
 request with `local` takes the [local pipeline](#local-repository-builds)
-right after the project/platform/version checks. Otherwise it:
+right after the project/platform/version checks; one with `from_repo`
+[builds from that repository](#builds-from-another-github-repository).
+Otherwise it:
 
 1. Validates the project exists in the registry
 2. Checks if the ref is a release keyword and resolves it via the GitHub API
@@ -513,6 +520,19 @@ URLs read, with a strict grammar so the host is the one git connects to: `https:
 
 The user's repository is only read. Never cached: no lookup, reuse or store; `Apvm::build` doesn't even open the cache, and `BuildCommand::execute(…, warm_cache = true)` with `local` is `Error::Cache`. No GitHub call and no token (a private project builds without one). `BuildOutput::local = Some(LocalOrigin { repo_dir, uncommitted })` (the work-tree root).
 
+### Builds from another GitHub repository
+
+`BuildRequest::new(project, git_ref, out).from_repo(Some(GitHubRepo::parse("owner/repo")?))` builds a registered project from another github.com repository, e.g. a GitHub Security Advisory's temporary private fork (`commands::from_repo`, plan S7–S13):
+
+1. Refused before any network call: with `local` (`Error::InvalidSourceRepo`), when warming (`Error::Cache`), and a `release:` ref (`InvalidSourceRepo`; `is_release_ref(git_ref)` is the same check, public for front ends).
+2. `GitHubClient::get_repository`: 404 → `Error::SourceRepoNotFound` (missing, or private and hidden from the token); other failures propagate (`Error::GitHub`). The **canonical** `full_name` (after renames and transfers) makes the target: clone URL `https://github.com/<full_name>.git`, GitHub's default branch and visibility, no releases. The project's own repository (ASCII case ignored) is `InvalidSourceRepo` ("drop --from-repo"). Trusted only when the canonical owner is the registry owner (`trust::is_trusted_owner`, S16): a repository transferred out of the owner is untrusted. `PrivateRepoNoToken` is checked on the target, not the registry project; git gets the token only when GitHub says the target is private.
+3. The ref is resolved in the target (`pr:` numbers are the target's). A ref without a full commit SHA is refused (`Error::Git`) before it is reported. Gates after `ReferenceResolved`, in order: `ensure_source_repo_approved` (untrusted owner: `SourceRepoNotTrusted` / `SourceRepoApprovalStale`, same `ForkApproval`), then `ensure_fork_approved` (a fork PR inside the target whose head another owner holds). One `Commit(sha)` passes both. Nothing is cloned or run before.
+4. Never cached, trusted or not: no fast path, no partial reuse, no store (`BuildTarget::caches`); `Apvm::build` doesn't open the cache.
+5. `BuildWorkspace::with_repo_name(project, url, project.repo, token-if-private)` + `restrict_to_owner()`. **Every** checkout is pinned to the resolved commit and verified: a branch, tag or commit is checked out detached at it (a commit the clone lacks, e.g. after a force push, is `Error::Git`, never the moved tip); any PR (same-repo or fork) builds only its resolved head.
+6. Identity check after checkout (`checked_out::ensure_identity`, shared with local builds): `InvalidSourceRepo` "Repository '<owner/repo>' is not a <project> repository: … missing at <sha7>". An untrusted owner's code builds without `CREDENTIAL_ENV_VARS`; a trusted one keeps them.
+
+`BuildOutput::from_repo = Some(<canonical owner/repo>)`; `description()` ends with ` (repo: <owner/repo>)`.
+
 ### `BuildOutput`
 
 The return type of a successful build:
@@ -526,13 +546,15 @@ pub struct BuildOutput {
     pub branch: String,                     // Checked-out branch
     pub version_override: Option<VersionOverride>, // Set if the source version was rewritten
     pub local: Option<LocalOrigin>,         // Local-repository builds only
+    pub from_repo: Option<String>,          // Builds from another GitHub repository only
 }
 ```
 
-`BuildRequest` and `BuildOutput` are not `#[non_exhaustive]`: struct literals outside the crate must list the 3.4.0 fields (`local`), so prefer `BuildRequest::new` and the setters.
+`BuildRequest` and `BuildOutput` are not `#[non_exhaustive]`: struct literals outside the crate must list every field (`local` since 3.4.0, `from_repo` since 3.5.0), so prefer `BuildRequest::new` and the setters.
 
 Helper methods: `description()` renders a human-readable summary (e.g.
-`PR #123 (branch: feature/x) @ a1b2c3d`), and `from_cache()` is `true` when every delivered
+`PR #123 (branch: feature/x) @ a1b2c3d`; `… (repo: owner/repo)` for another
+repository), and `from_cache()` is `true` when every delivered
 artifact came from the cache (a partial build is `false`).
 
 ## Cache Maintenance

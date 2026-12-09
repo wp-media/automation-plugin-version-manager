@@ -185,7 +185,6 @@ pub fn ensure_local_approved(trust: &LocalTrust, sha: &str, approval: &ForkAppro
 /// - [`Error::SourceRepoApprovalStale`] for an untrusted repository and a
 ///   [`ForkApproval::Commit`] that is not the resolved full SHA, or when
 ///   that SHA is unknown (the approval can't be bound to a commit).
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by build-sources P3.4"))]
 pub(crate) fn ensure_source_repo_approved(
     other: &OtherRepo,
     resolved: &ResolvedRef,
