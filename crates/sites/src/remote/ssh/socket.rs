@@ -331,14 +331,22 @@ mod tests {
 
     #[test]
     fn signals_until_the_deadline_end_the_wait_as_stuck() {
-        let mut reads = 0;
-        let probe = wait_for_hello(Duration::from_millis(50), |_| {
-            reads += 1;
-            std::thread::sleep(Duration::from_millis(10));
+        // The first signal comes at once; the second at the end of the time
+        // left (the read sleeps all of it), so the deadline has passed and
+        // no third read happens, however slow the machine. (A machine that
+        // stalls the whole wait after the first read ends it there: also
+        // stuck. Reading again is shown by the test above.)
+        let mut timeouts = Vec::new();
+        let probe = wait_for_hello(Duration::from_millis(500), |left| {
+            if !timeouts.is_empty() {
+                std::thread::sleep(left);
+            }
+            timeouts.push(left);
             failed(std::io::ErrorKind::Interrupted)
         });
         assert_eq!(probe, Some(Probe::Stuck));
-        assert!((2..=10).contains(&reads), "{reads} reads");
+        assert!((1..=2).contains(&timeouts.len()), "{timeouts:?}");
+        assert!(timeouts.windows(2).all(|pair| pair[1] <= pair[0]));
     }
 
     #[test]
