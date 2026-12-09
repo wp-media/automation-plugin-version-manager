@@ -132,12 +132,60 @@ impl Repository {
     /// [`Error::Git`] when git cannot be started or the clone fails (its
     /// stderr is included, unredacted).
     async fn run_clone(url: &str, path: &Path, auth: Option<&TokenAuth>) -> Result<Self> {
+        Self::run_clone_as(url, path, auth, CloneTree::CheckedOut).await
+    }
+
+    /// Clone `url` into `path` without checking anything out: no file of
+    /// any commit reaches the work tree (nor a checkout filter such as
+    /// git-lfs' smudge) until a later, explicit checkout. For code that is
+    /// approved for one commit only (another repository's build): its
+    /// default branch's tip is never put on disk. The token, when given,
+    /// is handled as in [`clone_with_token`](Self::clone_with_token) (only
+    /// for an `https://` URL).
+    ///
+    /// # Arguments
+    ///
+    /// * `url` - Repository URL
+    /// * `path` - Local path to clone into
+    /// * `token` - Token for an `https://` URL (ignored otherwise)
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Git`] when the clone fails (the token redacted).
+    pub(crate) async fn clone_without_checkout(
+        url: &str,
+        path: &Path,
+        token: Option<&str>,
+    ) -> Result<Self> {
+        let Some(token) = token.filter(|_| url.starts_with("https://")) else {
+            return Self::run_clone_as(url, path, None, CloneTree::Empty).await;
+        };
+        let auth = TokenAuth::for_https_url(url, token).await?;
+        Self::run_clone_as(url, path, Some(&auth), CloneTree::Empty)
+            .await
+            .map_err(|e| auth.redact_error(e))
+    }
+
+    /// [`run_clone`](Self::run_clone), checking out the default branch or
+    /// not (`--no-checkout`) per `tree`.
+    ///
+    /// # Errors
+    ///
+    /// As [`run_clone`](Self::run_clone).
+    async fn run_clone_as(
+        url: &str,
+        path: &Path,
+        auth: Option<&TokenAuth>,
+        tree: CloneTree,
+    ) -> Result<Self> {
         let mut cmd = authenticated(super::tokio_command(), auth);
         cmd.args(["clone", "--origin", "origin"])
             .args(["--config", "core.autocrlf=false", "--config", "core.eol=lf"])
-            .args(["--config", "core.attributesFile="])
-            .arg(url)
-            .arg(path);
+            .args(["--config", "core.attributesFile="]);
+        if tree == CloneTree::Empty {
+            cmd.arg("--no-checkout");
+        }
+        cmd.arg(url).arg(path);
         let output = crate::process::output(&mut cmd)
             .await
             .map_err(|e| Error::Git(format!("Failed to execute git: {e}")))?;
@@ -705,6 +753,15 @@ impl Repository {
 /// # Returns
 ///
 /// `cmd`, ready for its arguments.
+/// What a fresh clone's work tree holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloneTree {
+    /// The default branch, checked out (git's default).
+    CheckedOut,
+    /// Nothing (`--no-checkout`).
+    Empty,
+}
+
 fn authenticated(
     mut cmd: tokio::process::Command,
     auth: Option<&TokenAuth>,

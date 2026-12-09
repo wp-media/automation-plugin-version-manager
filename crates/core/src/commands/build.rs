@@ -15,7 +15,9 @@ use crate::commands::from_repo;
 use crate::commands::local_build::{self, LocalOrigin, LocalSource};
 use crate::commands::trust::{self, ForkApproval, ensure_fork_approved};
 use crate::error::{Error, Result};
-use crate::git::{GitHubRepo, RefResolver, RefSource, RemoteGit, ResolvedRef, is_full_sha};
+use crate::git::{
+    BuildWorkspace, GitHubRepo, RefResolver, RefSource, RemoteGit, ResolvedRef, is_full_sha,
+};
 use crate::github::client::{download_asset_owned, pr_fetch_error};
 use crate::github::{GitHubClient, ReleaseAsset};
 use crate::projects::{Project, ProjectRegistry};
@@ -657,6 +659,45 @@ pub(super) fn ensure_safe_version(project: &str, version: &str) -> Result<()> {
 /// fail the whole cache-warm for the release's assets.
 fn storable_version(version: &str) -> Option<String> {
     is_safe_version(version).then(|| version.to_string())
+}
+
+/// Clone and fetch `target` into `workspace`. Another repository is
+/// cloned without a checkout ([`BuildWorkspace::clone_repo_without_checkout`]):
+/// its default branch's tip is unapproved code, so nothing of it reaches
+/// the work tree (nor a checkout filter); only the pinned commit is
+/// checked out later. A registry repository is cloned as always.
+///
+/// # Errors
+///
+/// [`Error::Git`] when the clone or the fetch fails.
+async fn clone_target(workspace: &BuildWorkspace, target: &BuildTarget) -> Result<()> {
+    if target.other_repo.is_some() {
+        workspace.clone_repo_without_checkout().await?;
+    } else {
+        workspace.clone_repo().await?;
+    }
+    workspace.fetch().await
+}
+
+/// Put a registry clone on its up-to-date default branch in a clean state
+/// before the resolved ref is checked out. Reset first, so the checkout
+/// can't fail on uncommitted changes
+/// (<https://git-scm.com/docs/git-checkout#_description>). Never for
+/// another repository: its default branch's tip is unapproved code.
+///
+/// # Errors
+///
+/// [`Error::Git`] when a reset, the checkout or the pull fails.
+async fn reset_to_default_branch(workspace: &BuildWorkspace, target: &BuildTarget) -> Result<()> {
+    let repo = workspace.cloned_repository("reset_to_default_branch()")?;
+    tracing::debug!(
+        "Resetting repository and switching to default branch '{}'",
+        apvm_sites::printable(&target.default_branch)
+    );
+    repo.reset_hard().await?;
+    repo.checkout(&target.default_branch).await?;
+    repo.reset_hard().await?;
+    workspace.pull().await
 }
 
 /// Refuse a fork PR (trusted owner or not) whose head commit is unknown
@@ -1426,10 +1467,8 @@ impl<'a> BuildCommand<'a> {
                         crate::git::shown_ref(git_ref)
                     ),
                 });
-                let remote = RemoteGit::new(
-                    &target.repo_url,
-                    target.git_token(self.config.github_token.as_deref()),
-                );
+                let token = target.git_token(self.config.github_token.as_deref());
+                let remote = RemoteGit::new(&target.repo_url, token);
                 let resolver =
                     RefResolver::new(self.github, &target.owner, &target.repo).with_remote(remote);
                 let result = resolver.resolve(git_ref).await;
@@ -1491,9 +1530,10 @@ impl<'a> BuildCommand<'a> {
     /// build), build, collect or cache error; [`Error::InvalidSourceRepo`]
     /// when another repository's checkout is not the project's.
     ///
-    /// `target` is the repository cloned (its default branch is checked out
-    /// and pulled before the resolved ref); `project_info` names the
-    /// workspace and supplies the builder.
+    /// `target` is the repository cloned (a registry clone's default branch
+    /// is checked out and pulled before the resolved ref; another
+    /// repository's clone has no checkout before the pinned one);
+    /// `project_info` names the workspace and supplies the builder.
     async fn run_clone_build(
         &self,
         request: &BuildRequest,
@@ -1515,17 +1555,15 @@ impl<'a> BuildCommand<'a> {
             phase: BuildPhase::Clone,
             message: format!("Cloning {}", target.repo_url),
         });
-        workspace.clone_repo().await?;
-        workspace.fetch().await?;
+        clone_target(&workspace, target).await?;
         reporter.report(&BuildEvent::PhaseCompleted {
             phase: BuildPhase::Clone,
         });
 
         let repo = workspace.cloned_repository("run_clone_build()")?;
 
-        // Prepare repository for checkout (clean state). Reset FIRST to avoid
-        // checkout failures due to uncommitted changes.
-        // https://git-scm.com/docs/git-checkout#_description
+        // A registry clone is reset onto its default branch first; another
+        // repository's empty clone goes straight to the pinned commit.
         reporter.report(&BuildEvent::PhaseStarted {
             phase: BuildPhase::Checkout,
             // Escaped: a PR's label comes from GitHub (the CLI prints raw).
@@ -1534,14 +1572,9 @@ impl<'a> BuildCommand<'a> {
                 apvm_sites::printable(&resolved.detailed_description())
             ),
         });
-        tracing::debug!(
-            "Resetting repository and switching to default branch '{}'",
-            target.default_branch
-        );
-        repo.reset_hard().await?;
-        repo.checkout(&target.default_branch).await?;
-        repo.reset_hard().await?;
-        workspace.pull().await?;
+        if target.other_repo.is_none() {
+            reset_to_default_branch(&workspace, target).await?;
+        }
 
         // Checkout the resolved ref (by its exact kind, never a lookalike;
         // commits and PRs verified), before any cache reuse or build step.
