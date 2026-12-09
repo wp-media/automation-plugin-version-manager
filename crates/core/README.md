@@ -349,9 +349,14 @@ themselves (the CLI's `wp install <PLUGIN> <GIT_REF>`), skipping the build
 when `deploy::runs_steps(&plan)` is false and reporting
 `deploy::unapplied(&plan, reporter)` instead. `BuildPackageRequest`
 (`new(project, git_ref)` + `variants`, `version`, `no_cache`,
-`fork_approval` setters) carries the build's [`ForkApproval`](#trust-gate-forkapproval)
-(default `Deny`) to the build; its `log_line()` is the run log's `build: …`
-line, ending ` approval any` / ` approval commit <sha7>` only when approved.
+`fork_approval`, `local` setters) carries the build's [`ForkApproval`](#trust-gate-forkapproval)
+(default `Deny`) and an optional `LocalSource` (default `None`: the registry
+repository) to the build: a local install build is a [local repository build](#local-repository-builds)
+(same trust check, never cached; the repository is opened when the build
+starts). Its `log_line()` is the run log's `build: …` line, ending
+` approval any` / ` approval commit <sha7>` only when approved, then
+` local '<dir>'[ +uncommitted]` only for a local build (the directory as
+given, cut at 256 characters, quoted and escaped).
 Errors: `Error::Deploy(DeployError)`, with `code()`. `deploy::error_code(&Error)`
 is the stable code front ends report for a failed build-and-install:
 `DeployError::code()`, the sites error's code, `invalid_input` (unknown
