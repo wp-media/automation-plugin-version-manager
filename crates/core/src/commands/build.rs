@@ -1518,11 +1518,12 @@ impl<'a> BuildCommand<'a> {
                     ),
                 });
                 let token = target.git_token(self.config.github_token.as_deref());
+                let remote = RemoteGit::new(&target.repo_url, token);
+                // Recorded from the built client: what it will really send.
                 #[cfg(test)]
                 if let Ok(mut seen) = self.git_seen.lock() {
-                    seen.remote_tokens.push(token.map(str::to_string));
+                    seen.remote_tokens.push(remote.token().map(str::to_string));
                 }
-                let remote = RemoteGit::new(&target.repo_url, token);
                 let resolver =
                     RefResolver::new(self.github, &target.owner, &target.repo).with_remote(remote);
                 let result = resolver.resolve(git_ref).await;

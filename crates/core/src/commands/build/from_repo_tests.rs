@@ -591,8 +591,19 @@ fn other_repo() -> OtherRepo {
     }
 }
 
-/// A cloned and fetched workspace of `origin`.
+/// A fetched workspace of `origin`, cloned as another repository's target
+/// is in production: without a checkout (nothing of its code is on disk
+/// before the pinned checkout).
 async fn cloned(origin: &TempDir) -> BuildWorkspace {
+    let workspace = BuildWorkspace::new("test", &file_url(origin), None).unwrap();
+    workspace.clone_repo_without_checkout().await.unwrap();
+    workspace.fetch().await.unwrap();
+    workspace
+}
+
+/// A fetched workspace of `origin`, cloned as a registry build's is: with
+/// its default branch checked out.
+async fn cloned_checked_out(origin: &TempDir) -> BuildWorkspace {
     let workspace = BuildWorkspace::new("test", &file_url(origin), None).unwrap();
     workspace.clone_repo().await.unwrap();
     workspace.fetch().await.unwrap();
@@ -666,11 +677,13 @@ async fn a_branch_that_moved_after_it_was_resolved_is_refused() {
             &approved[..7]
         )
     );
-    // Control: unpinned (a registry build), the moved tip is checked out.
-    checkout_resolved_on(&workspace, &branch, None, &Recorder::default())
+    // Control: unpinned, in a registry build's checked-out clone, the moved
+    // tip is checked out.
+    let registry = cloned_checked_out(&origin).await;
+    checkout_resolved_on(&registry, &branch, None, &Recorder::default())
         .await
         .unwrap();
-    let head = workspace.repository().get_head_commit().await.unwrap();
+    let head = registry.repository().get_head_commit().await.unwrap();
     assert_eq!(head, moved);
 }
 
