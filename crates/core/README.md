@@ -360,9 +360,11 @@ given, cut at 256 characters, quoted and escaped).
 Errors: `Error::Deploy(DeployError)`, with `code()`. `deploy::error_code(&Error)`
 is the stable code front ends report for a failed build-and-install:
 `DeployError::code()`, the sites error's code, `invalid_input` (unknown
-project, repository, release or reference, missing token, `LocalRepo`),
-`not_approved` (`deploy::NOT_APPROVED`: `ForkNotApproved`,
-`ForkApprovalStale`, `LocalRepoNotTrusted`, `LocalApprovalStale`), else
+project, repository, release or reference, missing token, `LocalRepo`,
+`SourceRepoNotFound`, `InvalidSourceRepo`), `not_approved`
+(`deploy::NOT_APPROVED`: `ForkNotApproved`, `ForkApprovalStale`,
+`LocalRepoNotTrusted`, `LocalApprovalStale`, `SourceRepoNotTrusted`,
+`SourceRepoApprovalStale`), else
 `build_failed` (`deploy::BUILD_FAILED`). Tests run
 the real `SiteManager` over apvm-sites' fake site (its `test-support`
 feature, a dev-dependency only).
@@ -655,6 +657,10 @@ All errors use the `Error` enum derived with [thiserror](https://docs.rs/thiserr
 | `ForkApprovalStale { pr, approved, current }` | Fork PR approved for another (or an unknown) commit |
 | `LocalRepoNotTrusted { path, origin, reason, commit }` | Local repository not from the registry owner, without approval ([local trust check](#local-trust-check)) |
 | `LocalApprovalStale { path, approved, current }` | Local repository build approved for another commit than its ref resolves to now (trusted or not) |
+| `SourceRepoNotFound { repo }` | Other GitHub repository to build from is missing or hidden from the token |
+| `InvalidSourceRepo(String)` | Other GitHub repository unusable as asked (invalid `owner/repo`: `From<InvalidGitHubRepo>`); the text is the whole message |
+| `SourceRepoNotTrusted { repo, reference, commit }` | Other owner's GitHub repository without approval; ends with how to approve (`commit` `None` → only `Any`) |
+| `SourceRepoApprovalStale { repo, approved, current }` | Other GitHub repository approved for another (or an unknown) commit |
 | `ReleaseNotFound`          | No release for given tag                       |
 | `ReleasesNotAvailable`     | Plugin doesn't support releases                |
 | `NoMatchingReleaseAssets`  | No variant-matching assets in release          |
