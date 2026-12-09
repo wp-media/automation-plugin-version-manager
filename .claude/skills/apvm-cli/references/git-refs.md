@@ -249,42 +249,9 @@ For PRs it adds the source branch; a PR from a fork shows the fork's
   Reference: PR #1177 (fork: mauroTabsSpaces:develop) @ a219de9
 ```
 
-A PR whose head repository belongs to the registry repository's owner
-(`wp-media`; exact login, case ignored: `wp-media-x` doesn't match), e.g. a
-GitHub Security Advisory temporary fork's PR or another `wp-media` repository,
-is trusted: it builds without asking, with credential variables, and is
-cached like a same-repo PR (its `Reference:` line still says `fork:`, and it is
-still pinned to its resolved head). Any other fork PR, or one whose head
-repository was deleted, is untrusted:
-an untrusted fork PR build asks first, even when cached, before anything is cloned or run:
-building it runs the fork's own npm/composer scripts with your permissions.
-apvm prints `⚠  PR #N comes from a fork (owner/repo), not from <owner/repo>.`,
-what that means and the commit, then `Build it? [y/N]` (default No; only `y`
-or `yes` builds; on Unix, keys typed before this (or `--repo`'s) question is shown are
-discarded, so a `y` typed ahead never answers it). A yes approves that commit for this run only: if the PR
-moved meanwhile, `PR #N changed since you approved it (abc1234 → def5678);
-run the command again`. Without a terminal (stdin or stderr redirected) it fails with `PR #N is from a
-fork; re-run with --trust-fork to build it`; `--trust-fork` builds without
-asking. An approved untrusted fork build runs without credential variables and is
-never stored in the cache (a cached build of its commit is still served).
-`--warm-cache` of an untrusted fork PR is therefore refused before any question, whatever
-the cache holds: `Cache error: PR #N comes from a fork (owner:branch) not owned by
-the registry owner; such builds are never cached, so there is nothing to warm:
-build it instead`.
-`apvm wp install <PLUGIN> <GIT_REF>` asks the same question, once the plan is
-confirmed and before any site is changed (`--dry-run` never asks), or takes
-`--trust-fork`; `-y` answers the plan's question, never this one. Declined or
-no terminal: it fails with `not_approved`, nothing changed (with `--json` the
-question goes to stderr). The run log records `build approved: commit <sha7>`.
-
-Every PR (fork or not; open, closed or merged; branch deleted or not) is built
-from GitHub's `refs/pull/<N>/head`, at the head commit resolved before cloning,
-and HEAD is verified after checkout. A same-repo PR pushed to since it was
-resolved builds its new head with a warning (`PR #N moved since it was
-resolved; building its current head <sha>`); any fork PR (trusted or not) fails instead (`PR #N:
-the fetched refs/pull/N/head doesn't contain resolved commit <sha> (the PR was
-pushed to, or GitHub hasn't updated the ref yet); …`): only the resolved commit
-is ever built.
+Which fork PRs are trusted, the `[y/N]` question, `--trust-fork`, the
+`--warm-cache` refusal and how every PR is pinned to its resolved head: see
+[SKILL.md](../SKILL.md#apvm-build-plugin-git_ref-output).
 
 A `--repo` build appends the clone's root (`<DIR>` may be a subdirectory):
 
