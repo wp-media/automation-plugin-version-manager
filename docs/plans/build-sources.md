@@ -1,6 +1,6 @@
 # Build sources: fork approval for installs, local clones for installs, other GitHub repos
 
-Status: **P0 done; decisions accepted, S16 (owner trust) added by your decision** (2026-12-09). Next: P1.0. Target **3.5.0** (3.4.0 was released 2026-12-09 UTC from `develop`'s HEAD: F1). Follows [fork-and-local-builds](fork-and-local-builds.md): C–E come from its [§7](fork-and-local-builds.md#7-out-of-scope--later); B from the documented limit "`apvm wp install` can't approve" (`crates/cli/README.md`).
+Status: **implemented; release pending** (P0–P4 done 2026-12-09; tag/GitHub release await your go). Target **3.5.0** (3.4.0 was released 2026-12-09 UTC from `develop`'s HEAD: F1). Follows [fork-and-local-builds](fork-and-local-builds.md): C–E come from its [§7](fork-and-local-builds.md#7-out-of-scope--later); B from the documented limit "`apvm wp install` can't approve" (`crates/cli/README.md`).
 
 ## TL;DR
 
@@ -204,7 +204,7 @@ Order and dependencies (each phase header repeats its own):
   - Only a `gh` OAuth token was available: classic/fine-grained PATs untested (A7).
 
 ### P4 — Release 3.5.0 · XS · easy · Depends: P1.1–P3.7
-- Version bump per the established checklist (Cargo.toml, Cargo.lock, package.json, package-lock.json, `SKILL.md` version line). Hand-written notes: owner trust (S16: what is trusted now, what stays gated), install approvals (`--trust-fork`, napi options), `not_approved` (was `build_failed`), `LocalRepo` → `invalid_input`, `wp install --repo`, `--from-repo`/`fromRepo` (what's verified for advisory forks), new public fields and `Error` variants. Tag/release only when you say so.
+- **Done (2026-12-09):** bump + notes ready; tag/release pending your go. Bump mirrors `ebf10b7` (3.4.0): `Cargo.toml`, `Cargo.lock` (workspace crates only, `cargo update -w`), `package.json`/`package-lock.json` (root fields), `SKILL.md` (both mentions). The repo keeps no release notes; the hand-written notes go into the GitHub release.
 
 ## 7. Out of scope / later
 

@@ -15,7 +15,7 @@ SQLite-indexed artifact cache. This skill is the authoritative reference for
 its command surface; treat the source-of-truth as `apvm <command> --help` and
 `crates/cli/src/commands/*.rs`.
 
-Binary path (after install): `~/.apvm/bin/apvm`. Version in this repo: **3.4.0**.
+Binary path (after install): `~/.apvm/bin/apvm`. Version in this repo: **3.5.0**.
 
 ---
 
@@ -1145,7 +1145,7 @@ token never breaks a public build's clone.
 ## Verification commands
 
 ```sh
-apvm --version              # 3.4.0 (or current)
+apvm --version              # 3.5.0 (or current)
 apvm list                   # registered plugins
 apvm info <plugin>          # slugs, version requirement, variants (+ markers), family, tool deps
 apvm config path            # config file location
