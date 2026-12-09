@@ -670,3 +670,5 @@ fn trust_forks_help_in_install_names_plugin_and_that_yes_never_approves() {
         "{text}"
     );
 }
+
+mod local;

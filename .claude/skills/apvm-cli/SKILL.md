@@ -184,7 +184,8 @@ detected (heuristic): fork code fetched without tracking, merged into another
 branch, checked out detached, or an older commit of a PR branch.
 Code `<GIT_REF>` can't reach (a GitHub Security Advisory private fork, another
 repository, a non-GitHub remote): clone it yourself and build the clone with
-`--repo` ([recipe](references/git-refs.md#building-from-other-sources)).
+`--repo` ([recipe](references/git-refs.md#building-from-other-sources)), or
+install it on sites with `apvm wp install … --repo`.
 
 After a build you get: `Build complete: ...`, `Commit: <short>`, `Version: ...`,
 a per-artifact provenance line (`built` / `cache` / `downloaded`), and a
@@ -635,7 +636,7 @@ identity (see the probe under `apvm site`). Full reference:
 | `status` | `TARGETS (<SLUG>… \| --project <NAME> \| --all [--exclude <SLUG>,…]) [--expect installed\|absent\|active\|active-network\|inactive] [--version <VERSION>] [--variant <VARIANT>] [--ownership] [--json] [-j\|--jobs <N>]` — read-only: one row per site × plugin, **absent ones included**; with `--expect`/`--version`/`--variant`/`--ownership` an assertion |
 | `is-installed` | `TARGETS <SLUG>… [--quiet] [--json]` — `status --expect installed` |
 | `is-active` | `TARGETS <SLUG>… [--network] [--quiet] [--json]` — `status --expect active` (`active-network` with `--network`) |
-| `install` | `TARGETS SOURCES [--if-installed fail\|skip\|replace\|reinstall \| --force] [--activate [--network] [--keep-siblings]] [--no-health-check] [--allow-file-mods] RUN`; SOURCES (at least one) = `[<PLUGIN> <GIT_REF> [--variants <V>,…] [-v\|--ver <VERSION>] [--no-cache] [--trust-fork]] [--zip <FILE>]…` — zips inspected locally, a build built once the plan is confirmed (or needs no confirmation) and some site acts, never with `--dry-run`; staged and verified, installed, owned like the plugins dir [→ activated + boot check] |
+| `install` | `TARGETS SOURCES [--if-installed fail\|skip\|replace\|reinstall \| --force] [--activate [--network] [--keep-siblings]] [--no-health-check] [--allow-file-mods] RUN`; SOURCES (at least one) = `[<PLUGIN> <GIT_REF> [--variants <V>,…] [-v\|--ver <VERSION>] [--no-cache] [--repo <DIR> [--uncommitted]] [--trust-fork]] [--zip <FILE>]…` — zips inspected locally, a build built once the plan is confirmed (or needs no confirmation) and some site acts, never with `--dry-run`; staged and verified, installed, owned like the plugins dir [→ activated + boot check] |
 | `activate` | `TARGETS PLUGINS [--network] [--keep-siblings] [--no-health-check] RUN` — each plugin activated in its own WP-CLI process, verified, then a boot check |
 | `deactivate` | `TARGETS PLUGINS [--no-load] RUN` — each verified; `--network` derived from the site |
 | `uninstall` | `TARGETS PLUGINS [--allow-file-mods] RUN` — deactivate, then data + files (asks first) |
@@ -812,7 +813,17 @@ identity (see the probe under `apvm site`). Full reference:
   starts (stdin and stderr terminals; stderr with `--json`), before any
   site is locked; `--trust-fork` builds it unasked; `-y` never approves
   it; declined / no terminal / moved since the yes: `not_approved`,
-  nothing changed; a yes logs `build approved: commit <sha7>`. A `--ver` the
+  nothing changed; a yes logs `build approved: commit <sha7>`.
+  `--repo <DIR> [--uncommitted]` (needs `<PLUGIN>`) builds from a local
+  clone as `apvm build --repo` does: opened first (relative to the CWD,
+  its root used), so a path that is no repository is `invalid_input`
+  before any site (`--dry-run` included; it builds nothing); shown as
+  `Source   wp-rocket · HEAD (local: /src/wp-rocket[, + uncommitted
+  changes]; built after confirmation; not cached)`; never cached
+  (`--no-cache` accepted, redundant); an untrusted clone asks as a fork PR
+  does (or `--trust-fork`); `--uncommitted` on a ref that is not `HEAD` is
+  `invalid_input`; the run log's `build:` line ends ` local '<root>'[
+  +uncommitted]`. A `--ver` the
   build would refuse (other than letters, digits, `.`, `_`, `+`, `-`;
   max 64) is `invalid_input` before any site. A bare `N`/`#N` shows as `PR #N or branch N`. Ctrl-C
   ends apvm at once; a temp dir it leaves is swept by a later build after
@@ -893,6 +904,7 @@ apvm wp uninstall -g qa backwpup-pro -y         # deactivate, then data + files
 apvm wp reset -s shop backwpup --activate -y    # fresh data, active again
 apvm wp delete -s shop --all --exclude akismet --dry-run
 apvm wp install -g qa backwpup 123 --variants pro-en --activate   # build, then install
+apvm wp install -s shop wp-rocket HEAD --repo ~/src/wp-rocket --uncommitted   # local clone
 apvm wp install -g qa --zip child.zip --zip parent.zip --activate   # parent first
 apvm wp install -s shop --zip backwpup-pro.zip --force -y           # replace files
 apvm wp ownership -g qa --project backwpup      # report only
@@ -1035,9 +1047,9 @@ token never breaks a public build's clone.
 | `… refusing to use <dir> as an artifact store: it is not an apvm cache, yet already contains '<entry>' …` | The cache dir holds other data: anything at all when a cache would be created there, or store-shaped dirs without apvm's `.apvm.lock` file (whatever `apvm.db` holds). Nothing was changed. Point the cache at a new or empty directory (source: `APVM_CACHE_DIR` if set, else config `cache-dir`, else `~/.apvm/cache`). |
 | `Error: IO error: cannot access cache directory '<path>': …` / `… is a symbolic link to a missing target` | `<path>` is the effective cache dir (as above). One of its components is a regular file, a parent can't be traversed, or the dir is a dangling symlink. Fix or re-point it — note `apvm config get cache-dir` shows the config/default only, not `APVM_CACHE_DIR`. On Windows such a path may just print "Cache is empty". |
 | `Error: PR #N is from a fork; re-run with --trust-fork to build it` (`build`, `wp install`: `not_approved`) | The PR's code lives in another owner's repository and stdin or stderr is not a terminal, so nobody could approve it (`-y` never does). Nothing was served, cloned or run. Pass `--trust-fork` only if you trust that code (it runs its npm/composer scripts as you). |
-| `Error: Local repository '<root>' <reason>; re-run with --trust-fork to build it` (`build --repo`) | The clone may not hold the registry repository's code (no `origin`, a foreign `origin`, a branch tracking a PR ref or a foreign remote) and nobody could approve it (no terminal). Nothing was cloned or run. Pass `--trust-fork` only if you trust that code. |
+| `Error: Local repository '<root>' <reason>; re-run with --trust-fork to build it` (`build --repo`, `wp install --repo`: `not_approved`) | The clone may not hold the registry repository's code (no `origin`, a foreign `origin`, a branch tracking a PR ref or a foreign remote) and nobody could approve it (no terminal). Nothing was cloned or run. Pass `--trust-fork` only if you trust that code. |
 | `Error: Local repository '<root>' was not approved; nothing was built` / `… changed since you approved it (abc1234 → def5678); run the command again` | You answered anything but `y`/`yes`; or the ref (e.g. `HEAD`) moved between the question and the build: the approved commit only is ever built, even if the new one would be trusted. Nothing was cloned or run; run the command again. |
-| `Error: Local repository '<path>' is not in a git repository` / `does not exist` / `is a bare repository (no work tree)` / `is outside the repository's work tree (e.g. inside .git)` | `--repo` must name a directory inside a clone's work tree. |
+| `Error: Local repository '<path>' is not in a git repository` / `does not exist` / `is a bare repository (no work tree)` / `is outside the repository's work tree (e.g. inside .git)` | `--repo` must name a directory inside a clone's work tree (`wp install`: `invalid_input`, before any site). |
 | `Error: Local repository '<root>' is not a <plugin> repository: <file> missing at the built commit (is it the right directory?)` | The clone (or the parent repository `--repo` resolved to: check the `(local: …)` root) is not that plugin. |
 | `Error: Local repository '<root>' can build uncommitted changes only on top of HEAD's commit (…), but the ref to build is commit …` | `--uncommitted` builds on top of `HEAD` only (checked before any trust question): build `HEAD`, or drop `--uncommitted`. |
 | `Error: Local repository '<root>' has symlinks that resolve outside it, into .git, at their own directory or nowhere: …` | `--uncommitted` refuses such links, committed ones included. Remove or replace them, or build without `--uncommitted`. |
