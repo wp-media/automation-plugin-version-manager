@@ -317,8 +317,8 @@ impl Apvm {
     /// connection; `VariantConflict` for two variants installing to one
     /// slug; `ConfirmationRequired` as above; the build's errors
     /// (`GenericFailure` for git/build failures, `InvalidArg` for a missing
-    /// token or release, `ForkNotApproved` for a fork PR, which no option
-    /// here approves, with `build()`'s properties, `PackageInvalid` for an
+    /// token or release, `ForkNotApproved` for a fork PR not owned by the
+    /// project repository's owner, which no option here approves, with `build()`'s properties, `PackageInvalid` for an
     /// artifact that is not the declared plugin).
     ///
     /// # TypeScript
@@ -438,8 +438,9 @@ impl Apvm {
     ///   Called with Node.js error-first callback shape:
     ///   `(err, event) => void`, where `event` is a [`JsBuildEvent`].
     ///
-    /// A fork PR builds only when approved (its scripts run on this
-    /// machine): `approvedForkCommit` (that commit) or `trustFork: true`.
+    /// A fork PR not owned by the project repository's owner builds only
+    /// when approved (its scripts run on this machine): `approvedForkCommit`
+    /// (that commit) or `trustFork: true`. One of the owner needs none.
     ///
     /// With `repoPath`, `gitRef` is built from that local repository
     /// (never cached; `includeUncommitted` adds its uncommitted changes);
@@ -534,8 +535,9 @@ impl Apvm {
     ///
     /// (Rejects) as `build()`: `InvalidArg` (unknown project, private repo
     /// without a token, both fork approvals), `GenericFailure` for git,
-    /// build, or I/O errors, and for any fork PR, whatever its approval
-    /// options (fork builds are never cached, so there is nothing to warm).
+    /// build, or I/O errors, and for a fork PR not owned by the project
+    /// repository's owner, whatever its approval options (such builds are
+    /// never cached, so there is nothing to warm).
     ///
     /// # Returns
     ///
@@ -577,8 +579,9 @@ impl Apvm {
     /// Build a project from a pull request number.
     ///
     /// Convenience method equivalent to `build({ gitRef: 'pr:{prNumber}', ... })`.
-    /// A fork PR rejects with `ForkNotApproved`: approve it through
-    /// `build()` (`approvedForkCommit` or `trustFork`).
+    /// A fork PR not owned by the project repository's owner rejects with
+    /// `ForkNotApproved`: approve it through `build()` (`approvedForkCommit`
+    /// or `trustFork`).
     ///
     /// # Arguments
     ///

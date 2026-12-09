@@ -99,11 +99,13 @@ pub(super) fn stale_message(path: &Path, approved: &str, current: &str) -> Strin
 /// * `reason` - The core's reason
 /// * `registry` - The plugin's registry repository (`owner/repo`)
 fn reason_text(reason: &UntrustedReason, registry: &str) -> String {
+    let owner = registry_owner(registry);
     match reason {
         UntrustedReason::NoOrigin => "has no 'origin' remote".to_string(),
-        UntrustedReason::ForeignOrigin { url } => {
-            format!("is not a clone of {registry} (origin: {})", printable(url))
-        }
+        UntrustedReason::ForeignOrigin { url } => format!(
+            "is not a repository of {owner} on github.com (origin: {})",
+            printable(url)
+        ),
         UntrustedReason::PullRequestCheckout { branch, pr } => format!(
             "has branch '{}' checked out from PR #{pr}, which may come from a fork",
             printable(branch)
@@ -113,12 +115,25 @@ fn reason_text(reason: &UntrustedReason, registry: &str) -> String {
             remote,
             url,
         } => format!(
-            "has branch '{}' tracking remote '{}' ({}), which is not {registry}",
+            "has branch '{}' tracking remote '{}' ({}), which is not a repository of {owner} \
+             on github.com",
             printable(branch),
             printable(remote),
             printable(url)
         ),
     }
+}
+
+/// The owner of the registry repository `owner/repo` (any repository of it
+/// is trusted, plan S16); `registry` itself when it has no `/`.
+///
+/// # Arguments
+///
+/// * `registry` - The plugin's registry repository (`owner/repo`)
+fn registry_owner(registry: &str) -> &str {
+    registry
+        .split_once('/')
+        .map_or(registry, |(owner, _)| owner)
 }
 
 /// The repository's path, escaped.
@@ -164,7 +179,7 @@ mod tests {
         );
         assert_eq!(
             question,
-            "⚠  /home/me/src/wp-rocket is not a clone of wp-media/wp-rocket \
+            "⚠  /home/me/src/wp-rocket is not a repository of wp-media on github.com \
              (origin: https://github.com/jay23606/wp-rocket).\n   \
              Building it runs that code's npm/composer scripts on this machine, with your\n   \
              permissions (files, SSH keys, tokens). Continue only if you trust this code.\n   \
@@ -194,8 +209,16 @@ mod tests {
                 url: "https://github.com/jay23606/wp-rocket".to_string(),
             }),
             "⚠  /home/me/src/wp-rocket has branch 'fix' tracking remote 'jay' \
-             (https://github.com/jay23606/wp-rocket), which is not wp-media/wp-rocket."
+             (https://github.com/jay23606/wp-rocket), which is not a repository of wp-media \
+             on github.com."
         );
+    }
+
+    #[test]
+    fn registry_owner_is_the_part_before_the_slash() {
+        assert_eq!(registry_owner("wp-media/wp-rocket"), "wp-media");
+        assert_eq!(registry_owner("wp-media"), "wp-media");
+        assert_eq!(registry_owner(""), "");
     }
 
     #[test]
@@ -231,8 +254,8 @@ mod tests {
         });
         assert_eq!(
             non_interactive_message(&foreign, REGISTRY),
-            "Local repository '/home/me/src/wp-rocket' is not a clone of wp-media/wp-rocket \
-             (origin: https://github.com/jay23606/wp-rocket); re-run with --trust-fork to \
+            "Local repository '/home/me/src/wp-rocket' is not a repository of wp-media on \
+             github.com (origin: https://github.com/jay23606/wp-rocket); re-run with --trust-fork to \
              build it"
         );
         assert_eq!(

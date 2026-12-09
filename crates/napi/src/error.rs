@@ -460,15 +460,15 @@ pub(crate) const SOURCE_REPO_APPROVAL_STALE: &str = "SourceRepoApprovalStale";
 /// named here).
 ///
 /// - `noOrigin`: no `origin` remote
-/// - `foreignOrigin`: `origin` is not the project's repository (or not a
-///   URL form apvm accepts)
+/// - `foreignOrigin`: `origin` is not a GitHub repository of the project
+///   repository's owner (or not a URL form apvm accepts)
 /// - `pullRequestCheckout`: a local branch at the built commit tracks a
 ///   GitHub PR ref (`gh pr checkout` of a fork PR that disallows
 ///   maintainer edits, fork not already a remote, or by hand), which may
 ///   come from a fork
 /// - `foreignTracking`: a local branch at the built commit tracks a
-///   remote other than `origin` that is not the project's repository
-///   (e.g. `gh pr checkout` of a fork PR that allows maintainer edits or
+///   remote other than `origin` that is not a repository of the project
+///   repository's owner (e.g. `gh pr checkout` of a fork PR that allows maintainer edits or
 ///   whose fork is already a remote)
 ///
 /// # Arguments

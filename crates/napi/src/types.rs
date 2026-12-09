@@ -849,12 +849,14 @@ pub struct BuildOptions {
     /// `err.commit`. Passed through unchecked: anything else (a prefix, an
     /// older push, a moved `HEAD`) never matches, so a fork PR then rejects
     /// with `ForkApprovalStale` and a local repository, trusted or not,
-    /// with `LocalApprovalStale`. Ignored for a PR from the project's own
-    /// repository. Not with `trustFork: true` (`InvalidArg`). `null` is
+    /// with `LocalApprovalStale`. Ignored for code of the project
+    /// repository's owner (its own PRs, and forks it owns: those need no
+    /// approval). Not with `trustFork: true` (`InvalidArg`). `null` is
     /// absent (as `err.commit` of an unknown commit).
     pub approved_fork_commit: Option<Either<String, Null>>,
 
-    /// Approve building a fork PR, or an untrusted local repository
+    /// Approve building a fork PR not owned by the project repository's
+    /// owner, or an untrusted local repository
     /// (`repoPath`), whatever its commit (scripts and CI that opted in;
     /// defaults to `false`). Its build scripts run on this machine with
     /// the user's permissions, without the credential variables (GitHub,
@@ -868,7 +870,8 @@ pub struct BuildOptions {
     /// resolved there (`branch:`/`tag:`/`commit:` prefixes, or a bare
     /// name, `HEAD`, `HEAD~2`, `origin/x`, a SHA; no `pr:`/`release:`).
     /// Never cached (`noCache` is irrelevant). A repository whose `origin`
-    /// is not the project's repository, or whose branch at the built
+    /// is not a GitHub repository of the project repository's owner (any
+    /// of its repositories is trusted), or whose branch at the built
     /// commit tracks a PR or a foreign remote, rejects with
     /// `LocalRepoNotTrusted` (`err.repoPath`, `err.origin`, `err.reason`:
     /// `'noOrigin' | 'foreignOrigin' | 'pullRequestCheckout' |
@@ -962,23 +965,25 @@ pub struct WarmOptions {
     /// - **WP Rocket / Imagify**: Have no variants (this field is ignored)
     pub variants: Option<Vec<String>>,
 
-    /// Approve building this exact commit of a fork PR: the full SHA (40
+    /// Approve building this exact commit of an untrusted fork PR: the full SHA (40
     /// or 64 hex digits) a `ForkNotApproved` rejection gives as
     /// `err.commit`. Passed through unchecked: anything else (a prefix, an
     /// older push) never matches, so a fork PR then rejects with
-    /// `ForkApprovalStale`. Ignored for code from the project's own
-    /// repository. Not with `trustFork: true` (`InvalidArg`). `null` is
-    /// absent (as `err.commit` of an unknown commit). Kept like
-    /// `BuildOptions`' for compatibility, but a fork PR warm is refused
-    /// before any approval is checked (`GenericFailure`: fork builds are
-    /// never cached, so there is nothing to warm).
+    /// `ForkApprovalStale`. Ignored for code of the project repository's
+    /// owner. Not with `trustFork: true` (`InvalidArg`). `null` is absent
+    /// (as `err.commit` of an unknown commit). Kept like `BuildOptions`'
+    /// for compatibility, but a warm of a fork PR not owned by the project
+    /// repository's owner is refused before any approval is checked
+    /// (`GenericFailure`: such builds are never cached, so there is
+    /// nothing to warm); one of the owner warms like a same-repo PR.
     pub approved_fork_commit: Option<Either<String, Null>>,
 
     /// Approve building a fork PR whatever its commit (defaults to
     /// `false`). Not with `approvedForkCommit` (`InvalidArg`). `null` is
-    /// absent. Kept like `BuildOptions`' for compatibility, but a fork PR
-    /// warm is refused before any approval is checked (`GenericFailure`:
-    /// fork builds are never cached, so there is nothing to warm).
+    /// absent. Kept like `BuildOptions`' for compatibility, but a warm of a
+    /// fork PR not owned by the project repository's owner is refused
+    /// before any approval is checked (`GenericFailure`: such builds are
+    /// never cached, so there is nothing to warm).
     pub trust_fork: Option<Either<bool, Null>>,
 }
 

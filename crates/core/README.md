@@ -66,7 +66,7 @@ apvm-core/src/
 │   ├── cache.rs        Artifact-cache decisions (lookups, reuse, warming)
 │   ├── checked_out.rs  Steps shared by builds with a checked-out tree (version, builder, artifacts)
 │   ├── local_build.rs  Builds from a developer's local repository (`--repo`)
-│   └── trust.rs        Trust gate for code not from the project's registry repository
+│   └── trust.rs        Trust gate for code not from the registry repository's owner
 ├── git/            Git operations
 │   ├── mod.rs          Re-exports, `is_full_sha`
 │   ├── auth.rs         Token auth for HTTPS git through the command's environment only
@@ -74,7 +74,7 @@ apvm-core/src/
 │   ├── local.rs        LocalRepo: a developer's clone, opened read-only for local builds
 │   ├── local/
 │   │   ├── resolve.rs      LocalRepo::resolve (local ref → LocalRef)
-│   │   ├── trust.rs        LocalRepo::trust (is it the registry repo's code?)
+│   │   ├── trust.rs        LocalRepo::trust (is it the registry owner's code?)
 │   │   ├── clone.rs        The temporary clone a local build runs in
 │   │   ├── overlay.rs      `--uncommitted` overlay: captured changes replayed on the clone
 │   │   └── overlay/
@@ -392,9 +392,11 @@ pub struct ResolvedRef {
     pub source: RefSource,          // PR, Branch, Tag, Commit, Release
     pub git_ref: String,            // Branch/tag/SHA; a fork PR's `owner:branch` label
     pub commit_sha: Option<String>, // Full SHA, when known before cloning
-    pub fork: Option<ForkInfo>,     // Fork PRs (or unknown head repo): head repo + label
+    pub fork: Option<ForkInfo>,     // Fork PRs (or unknown head repo): head repo + label + trusted_owner
 }
 ```
+
+`ForkInfo { head_repo, head_label, trusted_owner }`: `trusted_owner` is `false` when resolved; the build sets it (`trust::mark_trusted_owner`) when the API's `head.repo.full_name` is `<registry owner>/<repo>` ([trust gate](#trust-gate-forkapproval)).
 
 `detailed_description()` reads `PR #123 (branch: feature/x)` or, for a fork, `PR #1177 (fork: owner:branch)`.
 
@@ -468,26 +470,26 @@ right after the project/platform/version checks. Otherwise it:
 
 ### Trust gate (`ForkApproval`)
 
-Building runs the repository's own scripts (npm, composer) as the user. Code from the project's registry repository (branches, tags, commits, same-repo PRs) is trusted; code that is not (a fork PR, `ResolvedRef::fork`; an untrusted local repository, [below](#local-trust-check)) needs the caller's approval, set with `.fork_approval(..)` on `BuildRequest` (`WarmRequest` keeps the setter for API compatibility only: a fork PR warm is always refused with `Error::Cache`, since fork builds are never cached):
+Building runs the repository's own scripts (npm, composer) as the user. Code from the project's registry repository (branches, tags, commits, same-repo PRs) is trusted, and so is code from any other `github.com` repository of the registry repository's owner (`Project::owner`, `wp-media` today; exact login, ASCII case ignored, so `wp-media-x` doesn't match): a fork PR whose head repository (the API's `head.repo.full_name`: exactly `owner/repo`) it owns builds as a same-repo PR (no approval, credentials kept, cached and warmable), but its checkout stays pinned to the resolved head; a deleted head repository stays untrusted. Other code (a fork PR of another owner, `ResolvedRef::fork` without `trusted_owner`; an untrusted local repository, [below](#local-trust-check)) needs the caller's approval, set with `.fork_approval(..)` on `BuildRequest` (`WarmRequest` keeps the setter for API compatibility only: an untrusted fork PR warm is always refused with `Error::Cache`, since such builds are never cached):
 
-| `ForkApproval` | Fork PR outcome |
+| `ForkApproval` | Untrusted fork PR outcome |
 |---|---|
 | `Deny` (default) | `Error::ForkNotApproved { pr, head_repo, head_label, commit }` |
 | `Commit(sha)` | Builds only if `sha` is the PR's full resolved head SHA (40/64 hex, either case; no prefix); otherwise, or when the head SHA is unknown, `Error::ForkApprovalStale { pr, approved, current }` |
 | `Any` | Builds whatever the commit |
 
-`ensure_fork_approved(&resolved, &approval)` (pure) runs right after `ReferenceResolved` is reported and before the cache, so a fully cached fork PR needs approval too; on refusal nothing is served, cloned or run. Approvals are never stored. The cache holds no trust (keys are project + commit + version), so fork builds are never stored in it and skip post-checkout partial reuse (`trust::is_cacheable`); otherwise a `commit:<sha>` build or partial reuse could serve fork-built code unapproved. Warming a fork PR is refused with `Error::Cache` right after `ReferenceResolved`, before the gate (a fork warm gains nothing: anything cached at its commit came from a non-fork build). An approved fork PR's build commands run without the credential variables (`BuildRunner::without_env`): `GITHUB_TOKEN`, `GH_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`, `COMPOSER_AUTH`, `NPM_TOKEN`, `NODE_AUTH_TOKEN` and `SSH_AUTH_SOCK` (the SSH agent, also used for site deployment). Not a sandbox: the scripts run as the user, and every other environment variable (cloud credentials included) and the user's files stay reachable (SSH keys, `~/.apvm/config.json`, `~/.apvm/cache`, `gh`'s login). **Checkout:** every PR is fetched from `refs/pull/<N>/head` into `refs/apvm/pull/<N>` and checked out detached at the resolved head SHA if the clone has it (`Repository::has_commit`), else at the fetched tip with a `Warning` (same-repo PR) or `Error::Git` (fork PR: only the approved commit builds); `Repository::verify_head` then fails with `checked out <a> but expected <b>` before any reuse or build (commit refs are verified too).
+`ensure_fork_approved(&resolved, &approval)` (pure) runs right after `ReferenceResolved` is reported and before the cache, so a fully cached untrusted fork PR needs approval too; on refusal nothing is served, cloned or run. Approvals are never stored. The cache holds no trust (keys are project + commit + version), so untrusted fork builds are never stored in it and skip post-checkout partial reuse (`trust::is_cacheable`); otherwise a `commit:<sha>` build or partial reuse could serve fork-built code unapproved. Warming an untrusted fork PR is refused with `Error::Cache` right after `ReferenceResolved`, before the gate (such a warm gains nothing: anything cached at its commit came from a trusted build). An approved untrusted fork PR's build commands run without the credential variables (`BuildRunner::without_env`): `GITHUB_TOKEN`, `GH_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`, `COMPOSER_AUTH`, `NPM_TOKEN`, `NODE_AUTH_TOKEN` and `SSH_AUTH_SOCK` (the SSH agent, also used for site deployment). Not a sandbox: the scripts run as the user, and every other environment variable (cloud credentials included) and the user's files stay reachable (SSH keys, `~/.apvm/config.json`, `~/.apvm/cache`, `gh`'s login). **Checkout:** every PR is fetched from `refs/pull/<N>/head` into `refs/apvm/pull/<N>` and checked out detached at the resolved head SHA if the clone has it (`Repository::has_commit`), else at the fetched tip with a `Warning` (same-repo PR) or `Error::Git` (any fork PR, trusted owner or not: only the resolved, approved commit builds; a fork PR whose head commit is unknown is refused too); `Repository::verify_head` then fails with `checked out <a> but expected <b>` before any reuse or build (commit refs are verified too).
 
 #### Local trust check
 
-`LocalRepo::trust(&project, sha)` → `LocalTrust::Trusted` or `Untrusted(UntrustedRepo { path, origin, reason })` (plan §4.1); every [local build](#local-repository-builds) runs it before anything is cloned or run. First match wins:
+`LocalRepo::trust(&project, sha)` → `LocalTrust::Trusted` or `Untrusted(UntrustedRepo { path, origin, reason })` (plan §4.1); every [local build](#local-repository-builds) runs it before anything is cloned or run. A URL is trusted when it is `github.com/<registry owner>/<any repo>` (owner ASCII case ignored; any accepted form below). First match wins:
 
 | Check (read-only git, `GIT_OPTIONAL_LOCKS=0`) | `UntrustedReason` |
 |---|---|
 | `git config --get remote.origin.url` exits 1 | `NoOrigin` |
-| `git ls-remote --get-url origin` (first URL, `insteadOf` applied, no network) is not `github.com/<owner>/<repo>` of the project, ASCII case ignored | `ForeignOrigin { url }` |
-| a local branch whose tip is `sha` (from `for-each-ref`, full `%(refname)`) has a `branch.<name>.merge` of `refs/pull/<N>/head` or `/merge` (`N` decimal, > 0), as `gh pr checkout` of a fork PR that disallows maintainer edits, when the fork isn't already a remote (or a hand setup), leaves | `PullRequestCheckout { branch, pr }` |
-| such a branch has a `branch.<name>.remote` other than `origin`/`.` whose `ls-remote --get-url` is not the registry repo (a name starting with `-` is never passed to git: foreign), e.g. `gh pr checkout` of a fork PR that allows maintainer edits or whose fork is already a remote (remote = the fork) | `ForeignTracking { branch, remote, url }` |
+| `git ls-remote --get-url origin` (first URL, `insteadOf` applied, no network) is not `github.com/<registry owner>/*` | `ForeignOrigin { url }` |
+| a local branch whose tip is `sha` (from `for-each-ref`, full `%(refname)`) has a `branch.<name>.merge` of `refs/pull/<N>/head` or `/merge` (`N` decimal, > 0), as `gh pr checkout` of a fork PR that disallows maintainer edits, when the fork isn't already a remote (or a hand setup), leaves; even when `origin` is the owner's (its PR refs serve heads written in outside forks) | `PullRequestCheckout { branch, pr }` |
+| such a branch has a `branch.<name>.remote` other than `origin`/`.` whose `ls-remote --get-url` is not `github.com/<registry owner>/*` (a name starting with `-` is never passed to git: foreign), e.g. `gh pr checkout` of a fork PR that allows maintainer edits or whose fork is already a remote (remote = the fork) | `ForeignTracking { branch, remote, url }` |
 
 URLs read, with a strict grammar so the host is the one git connects to: `https://[userinfo@]host[:443]/owner/repo`, `ssh://[userinfo@]host[:22]/owner/repo`, `git://host[:9418]/owner/repo`, scp-style `[user@]host:owner/repo`; optional `.git` and trailing `/`; lowercase scheme; userinfo is RFC 3986 unreserved, sub-delims, `:` (not for `ssh://`: no password there, and git splits host:port at its first `:`; scp user: unreserved), never starting with `-`; a `\r` in git's output is kept, so refused. Anything else is foreign (a false prompt is safe): `?`, `#`, `\`, whitespace or non-ASCII anywhere (`https://evil.com#@github.com/…` connects to evil.com), `%` in userinfo (git decodes `ssh://` URLs first: `ssh://evil.com%2f@github.com/…` reaches evil.com), a second `@`, other schemes (`http://`, `file://`) or ports, local paths, extra path segments, other hosts incl. `www.github.com` and GitHub Enterprise. URLs in `origin`/`url` carry no credentials: userinfo is removed before the query and fragment are cut, and a removed part that is not plain userinfo (e.g. contains `%`) shows as `***@`; a tracked remote given as a URL is shown the same way. A short `sha` or any failed git read is `Error::Git`, never trusted. A heuristic, not a boundary: fork code fetched by hand without tracking, merged into another branch, checked out as a detached `HEAD` (`git checkout <PR commit>`), or an older commit of a PR branch is not detected.
 
@@ -648,7 +650,7 @@ All errors use the `Error` enum derived with [thiserror](https://docs.rs/thiserr
 | `PrivateRepoNoToken`       | Private repo without authentication            |
 | `ForkNotApproved { pr, head_repo, head_label, commit }` | Fork PR without approval ([trust gate](#trust-gate-forkapproval)) |
 | `ForkApprovalStale { pr, approved, current }` | Fork PR approved for another (or an unknown) commit |
-| `LocalRepoNotTrusted { path, origin, reason, commit }` | Local repository not from the registry repo, without approval ([local trust check](#local-trust-check)) |
+| `LocalRepoNotTrusted { path, origin, reason, commit }` | Local repository not from the registry owner, without approval ([local trust check](#local-trust-check)) |
 | `LocalApprovalStale { path, approved, current }` | Local repository build approved for another commit than its ref resolves to now (trusted or not) |
 | `SourceRepoNotFound { repo }` | Other GitHub repository to build from is missing or hidden from the token |
 | `InvalidSourceRepo(String)` | Other GitHub repository unusable as asked (invalid `owner/repo`: `From<InvalidGitHubRepo>`); the text is the whole message |

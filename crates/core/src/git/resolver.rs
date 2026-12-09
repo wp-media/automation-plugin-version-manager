@@ -62,6 +62,13 @@ pub struct ForkInfo {
     pub head_repo: Option<String>,
     /// GitHub's `owner:branch` label of the head, when known.
     pub head_label: Option<String>,
+    /// Whether [`head_repo`](Self::head_repo) belongs to the registry
+    /// repository's owner (plan S16), so the trust gate, credential
+    /// stripping and the cache treat the PR as a same-repo one. Always
+    /// `false` when resolved; the build sets it from the project
+    /// (`trust::mark_trusted_owner`). The checkout stays strict (pinned to
+    /// the resolved head) either way.
+    pub trusted_owner: bool,
 }
 
 impl ResolvedRef {
@@ -78,6 +85,8 @@ impl ResolvedRef {
         let fork = pr.is_cross_repository.then(|| ForkInfo {
             head_repo: pr.head_repo_full_name.clone(),
             head_label: pr.head_label.clone(),
+            // Decided later, from the project: `trust::mark_trusted_owner`.
+            trusted_owner: false,
         });
         let git_ref = fork
             .as_ref()
@@ -1385,6 +1394,7 @@ mod tests {
             Some(ForkInfo {
                 head_repo: Some("mauroTabsSpaces/imagify-plugin".to_string()),
                 head_label: Some("mauroTabsSpaces:develop".to_string()),
+                trusted_owner: false,
             })
         );
         // Never the bare `develop`, which names the base repo's branch.
@@ -1416,7 +1426,8 @@ mod tests {
             resolved.fork,
             Some(ForkInfo {
                 head_repo: None,
-                head_label: None
+                head_label: None,
+                trusted_owner: false,
             })
         );
         assert_eq!(resolved.git_ref, "develop");
