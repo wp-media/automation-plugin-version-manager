@@ -65,8 +65,9 @@ glob = "0.3"
 # Embedded SQLite with the C library compiled in (`bundled`) — no system
 # dependency, identical behavior on every platform. Used by apvm-storage as
 # the single metadata index for cached builds and release assets.
-# https://docs.rs/rusqlite/0.40 — pre-1.0, 0.40.x is compatible range
-rusqlite = { version = "0.40", features = ["bundled"] }
+# https://docs.rs/rusqlite/0.43 — pre-1.0, 0.43.x is compatible range.
+# >= 0.41 required: it bundles SQLite >= 3.54 (RUSTSEC-2026-0459).
+rusqlite = { version = "0.43", features = ["bundled"] }
 
 # ZIP archive creation
 # https://docs.rs/zip/8 — SemVer stable since 2.0, latest 8.x
