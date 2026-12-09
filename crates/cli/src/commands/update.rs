@@ -450,8 +450,10 @@ pub async fn execute(paths: &Paths) -> Result<()> {
     // skill on its own. Delegated to the NEW binary (spawned via the
     // pre-replacement `exe_path`, which now holds it) because this process
     // still runs the old code and embeds the old skill files. Non-fatal:
-    // the binary update above already succeeded.
-    if let Some(skill_dir) = super::skill::detect_global_installation() {
+    // the binary update above already succeeded. Only the Claude Code copy
+    // is refreshed: `SKILL_REFRESH_ARGS` names no target, and refreshing on
+    // an `.agents`-only install would create a missing `.claude` copy.
+    if let Some(skill_dir) = claude_dir_to_refresh(super::skill::detect_global_installations()) {
         eprintln!();
         info("Refreshing the installed Claude Code skill...");
         let refreshed = exe_path
@@ -479,6 +481,18 @@ pub async fn execute(paths: &Paths) -> Result<()> {
 // ─────────────────────────────────────────────────────────────────────────────
 // Skill refresh
 // ─────────────────────────────────────────────────────────────────────────────
+
+/// The global Claude Code skill directory to refresh, if detected among
+/// `installed` (other targets are ignored: `SKILL_REFRESH_ARGS` cannot
+/// refresh them without creating a missing Claude copy).
+fn claude_dir_to_refresh(
+    installed: Vec<(super::skill::SkillTarget, std::path::PathBuf)>,
+) -> Option<std::path::PathBuf> {
+    installed
+        .into_iter()
+        .find(|(target, _)| *target == super::skill::SkillTarget::Claude)
+        .map(|(_, dir)| dir)
+}
 
 /// Arguments passed to the new binary to refresh the global skill.
 const SKILL_REFRESH_ARGS: [&str; 3] = ["skill", "install", "--global"];
@@ -827,6 +841,29 @@ mod tests {
         assert_eq!(
             hash,
             "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        );
+    }
+
+    // ── claude_dir_to_refresh ────────────────────────────────────────────
+
+    #[test]
+    fn refresh_targets_only_the_claude_copy() {
+        use crate::commands::skill::SkillTarget::{Agents, Claude};
+        use std::path::PathBuf;
+        let claude = PathBuf::from("/h/.claude/skills/apvm-cli");
+        let agents = PathBuf::from("/h/.agents/skills/apvm-cli");
+
+        assert_eq!(claude_dir_to_refresh(vec![]), None);
+        assert_eq!(
+            claude_dir_to_refresh(vec![(Claude, claude.clone())]),
+            Some(claude.clone())
+        );
+        // An `.agents`-only install must not trigger a refresh (it would
+        // create the missing `.claude` copy).
+        assert_eq!(claude_dir_to_refresh(vec![(Agents, agents.clone())]), None);
+        assert_eq!(
+            claude_dir_to_refresh(vec![(Claude, claude.clone()), (Agents, agents)]),
+            Some(claude)
         );
     }
 

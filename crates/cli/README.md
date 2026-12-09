@@ -873,7 +873,10 @@ Behavior:
 
 - Missing directories are created; an existing installation is **replaced**
   (stale files are removed). The write is staged, so a mid-write failure
-  never leaves a half-written skill behind.
+  never leaves a half-written skill behind. A symlink at the destination
+  (even dangling) is replaced by a real copy, never followed; a directory
+  without a `SKILL.md` is **refused** (exit 1, nothing written) — move or
+  delete it manually.
 - A project-local install outside a git repository prints a warning but still
   proceeds — the check is informational only.
 - After `apvm update`, re-run `apvm skill install` to refresh installed
@@ -948,9 +951,9 @@ apvm uninstall --yes
 ```
 
 Removes the `apvm` binary and its containing `bin/` directory, plus the
-**global** Claude Code skill (`~/.claude/skills/apvm-cli/`) when installed —
-a leftover skill would keep steering Claude toward a CLI that no longer
-exists. Skill removal is non-fatal: if it is refused (symlink, stray file,
+**global** skill copies (`~/.claude/skills/apvm-cli/`,
+`~/.agents/skills/apvm-cli/`) when installed — a leftover skill would keep
+steering agents toward a CLI that no longer exists. Skill removal is non-fatal: if it is refused (symlink, stray file,
 no `SKILL.md`), the uninstall warns and continues. Uses
 [`self_replace::self_delete_outside_path`](https://docs.rs/self-replace/1/self_replace/fn.self_delete_outside_path.html) for cross-platform binary deletion:
 

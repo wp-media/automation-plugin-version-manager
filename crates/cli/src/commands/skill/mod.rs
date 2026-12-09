@@ -26,7 +26,7 @@ mod fs_ops;
 
 use fs_ops::SKILL_NAME;
 
-pub(crate) use fs_ops::UninstallOutcome;
+pub(crate) use fs_ops::{SkillTarget, UninstallOutcome};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Constants
@@ -100,7 +100,8 @@ impl SkillArgs {
 ///    `~/.claude/skills/apvm-cli`), creating the full path as needed.
 /// 2. For local installs, warn (without aborting) when the current directory
 ///    is not inside a git repository.
-/// 3. Write the embedded skill files, replacing any existing installation.
+/// 3. Write the embedded skill files, replacing an existing installation or
+///    symlink; a directory without `SKILL.md` there is refused (untouched).
 fn install(global: bool, verbose: bool) -> Result<()> {
     let (dest, local_cwd) = resolve_dest(global)?;
 
@@ -189,27 +190,41 @@ fn uninstall(global: bool, verbose: bool) -> Result<()> {
 // Hooks for `apvm uninstall` (binary self-uninstall)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Detect a **global** skill installation (`~/.claude/skills/apvm-cli`).
+/// Detect the **global** skill installations, one entry per target found
+/// (`~/.claude/skills/apvm-cli`, `~/.agents/skills/apvm-cli`), in
+/// [`SkillTarget::ALL`] order.
 ///
-/// Returns the path when *any* entry exists there (directory, stray file, or
-/// symlink — lstat-based, so dangling symlinks count too), letting the
-/// caller show it in a removal plan; [`remove_installation`] then applies
-/// the strict safety checks. Returns `None` when nothing exists or the home
-/// directory cannot be resolved.
-pub(crate) fn detect_global_installation() -> Option<PathBuf> {
-    let home = resolve_home_dir().ok()?;
-    detect_installation_in(&home)
+/// Empty when none exists or the home directory cannot be resolved. See
+/// [`detect_global_installations_in`] for what counts as installed.
+pub(crate) fn detect_global_installations() -> Vec<(SkillTarget, PathBuf)> {
+    resolve_home_dir()
+        .map(|home| detect_global_installations_in(&home))
+        .unwrap_or_default()
 }
 
-/// [`detect_global_installation`] with an explicit home directory
-/// (separated for unit testing).
-fn detect_installation_in(home: &Path) -> Option<PathBuf> {
-    let dir = fs_ops::resolve_dest_dir(true, home, Path::new(""));
-    std::fs::symlink_metadata(&dir).is_ok().then_some(dir)
+/// [`detect_global_installations`] with an explicit home directory (pure
+/// apart from lstat, for unit testing).
+///
+/// A target counts when *any* entry exists at its path (directory, stray
+/// file, or symlink — lstat-based, so dangling symlinks count too), letting
+/// the caller show it in a removal plan; [`remove_installation`] then
+/// applies the strict safety checks. An entry that cannot be inspected
+/// (e.g. permission denied) is not reported.
+fn detect_global_installations_in(home: &Path) -> Vec<(SkillTarget, PathBuf)> {
+    SkillTarget::ALL
+        .into_iter()
+        .map(|target| {
+            (
+                target,
+                fs_ops::resolve_dest_dir(target, true, home, Path::new("")),
+            )
+        })
+        .filter(|(_, dir)| std::fs::symlink_metadata(dir).is_ok())
+        .collect()
 }
 
 /// Remove the skill installation at `dir` (a path previously returned by
-/// [`detect_global_installation`]), with all of
+/// [`detect_global_installations`]), with all of
 /// [`fs_ops::uninstall_skill_dir`]'s safety guards.
 pub(crate) fn remove_installation(dir: &Path) -> Result<UninstallOutcome> {
     fs_ops::uninstall_skill_dir(dir)
@@ -219,7 +234,8 @@ pub(crate) fn remove_installation(dir: &Path) -> Result<UninstallOutcome> {
 // Helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Resolve the destination skill directory for the requested scope.
+/// Resolve the Claude Code skill directory for the requested scope (the
+/// only target `apvm skill` writes until `--target` exists).
 ///
 /// The current directory is consulted **only** for project-local operations
 /// (returned as `Some(cwd)` for the git-repository check) — global installs
@@ -232,14 +248,36 @@ pub(crate) fn remove_installation(dir: &Path) -> Result<UninstallOutcome> {
 /// Returns [`Error::Skill`] when the home directory cannot be determined,
 /// or — for local scope only — when the current directory cannot be read.
 fn resolve_dest(global: bool) -> Result<(PathBuf, Option<PathBuf>)> {
-    let home = resolve_home_dir()?;
+    resolve_dest_with(
+        SkillTarget::Claude,
+        global,
+        resolve_home_dir,
+        std::env::current_dir,
+    )
+}
+
+/// [`resolve_dest`] for any `target`, with injectable home/cwd lookups (for
+/// unit testing). `cwd` is called only when `global` is false.
+///
+/// # Errors
+///
+/// Returns [`Error::Skill`] when `home` fails, or — local scope only — when
+/// `cwd` fails.
+fn resolve_dest_with(
+    target: SkillTarget,
+    global: bool,
+    home: impl FnOnce() -> Result<PathBuf>,
+    cwd: impl FnOnce() -> std::io::Result<PathBuf>,
+) -> Result<(PathBuf, Option<PathBuf>)> {
+    let home = home()?;
     if global {
-        return Ok((fs_ops::resolve_dest_dir(true, &home, Path::new("")), None));
+        let dest = fs_ops::resolve_dest_dir(target, true, &home, Path::new(""));
+        return Ok((dest, None));
     }
 
-    let cwd = std::env::current_dir()
+    let cwd = cwd()
         .map_err(|e| Error::Skill(format!("Could not determine the current directory: {e}")))?;
-    let dest = fs_ops::resolve_dest_dir(false, &home, &cwd);
+    let dest = fs_ops::resolve_dest_dir(target, false, &home, &cwd);
     Ok((dest, Some(cwd)))
 }
 
@@ -345,21 +383,127 @@ mod tests {
         assert!(semver::Version::parse(CURRENT_VERSION).is_ok());
     }
 
-    // ── detect_installation_in ───────────────────────────────────────────
+    // ── resolve_dest_with ────────────────────────────────────────────────
+
+    /// A cwd lookup that fails, as when the working directory was deleted.
+    fn failing_cwd() -> std::io::Result<PathBuf> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "cwd deleted",
+        ))
+    }
+
+    #[test]
+    fn global_resolution_never_needs_the_cwd() {
+        for target in SkillTarget::ALL {
+            let (dest, cwd) =
+                resolve_dest_with(target, true, || Ok(PathBuf::from("/home/u")), failing_cwd)
+                    .unwrap();
+            let expected = Path::new("/home/u")
+                .join(target.dir_name())
+                .join("skills/apvm-cli");
+            assert_eq!(dest, expected);
+            assert_eq!(cwd, None);
+        }
+    }
+
+    #[test]
+    fn local_resolution_uses_the_cwd_per_target() {
+        for target in SkillTarget::ALL {
+            let (dest, cwd) = resolve_dest_with(
+                target,
+                false,
+                || Ok(PathBuf::from("/home/u")),
+                || Ok(PathBuf::from("/proj")),
+            )
+            .unwrap();
+            let expected = Path::new("/proj")
+                .join(target.dir_name())
+                .join("skills/apvm-cli");
+            assert_eq!(dest, expected);
+            assert_eq!(cwd, Some(PathBuf::from("/proj")));
+        }
+    }
+
+    #[test]
+    fn local_resolution_reports_an_unreadable_cwd() {
+        let err = resolve_dest_with(
+            SkillTarget::Claude,
+            false,
+            || Ok(PathBuf::from("/home/u")),
+            failing_cwd,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("current directory"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn resolution_reports_a_missing_home() {
+        let no_home = || Err(Error::Skill("no home".to_string()));
+        assert!(resolve_dest_with(SkillTarget::Agents, true, no_home, failing_cwd).is_err());
+    }
+
+    // ── detect_global_installations_in ───────────────────────────────────
+
+    /// The global skill directory of `target` under `home`.
+    fn global_dir(home: &Path, target: SkillTarget) -> PathBuf {
+        home.join(target.dir_name()).join("skills/apvm-cli")
+    }
 
     #[test]
     fn detect_installation_finds_installed_skill() {
         let home = tempfile::tempdir().unwrap();
-        let dir = home.path().join(".claude/skills/apvm-cli");
+        let dir = global_dir(home.path(), SkillTarget::Claude);
         std::fs::create_dir_all(&dir).unwrap();
 
-        assert_eq!(detect_installation_in(home.path()), Some(dir));
+        assert_eq!(
+            detect_global_installations_in(home.path()),
+            vec![(SkillTarget::Claude, dir)]
+        );
     }
 
     #[test]
     fn detect_installation_none_when_absent() {
         let home = tempfile::tempdir().unwrap();
-        assert_eq!(detect_installation_in(home.path()), None);
+        assert!(detect_global_installations_in(home.path()).is_empty());
+    }
+
+    #[test]
+    fn detect_installation_finds_agents_target_alone() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = global_dir(home.path(), SkillTarget::Agents);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert_eq!(
+            detect_global_installations_in(home.path()),
+            vec![(SkillTarget::Agents, dir)]
+        );
+    }
+
+    #[test]
+    fn detect_installation_lists_both_targets_in_order() {
+        let home = tempfile::tempdir().unwrap();
+        // Created in reverse order: the result follows `SkillTarget::ALL`.
+        for target in [SkillTarget::Agents, SkillTarget::Claude] {
+            std::fs::create_dir_all(global_dir(home.path(), target)).unwrap();
+        }
+
+        let found = detect_global_installations_in(home.path());
+
+        let expected: Vec<_> = SkillTarget::ALL
+            .into_iter()
+            .map(|t| (t, global_dir(home.path(), t)))
+            .collect();
+        assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn detect_installation_ignores_project_and_sibling_dirs() {
+        // Only `<home>/<dir>/skills/apvm-cli` counts, not other skills.
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".agents/skills/other-skill")).unwrap();
+        assert!(detect_global_installations_in(home.path()).is_empty());
     }
 
     #[test]
@@ -371,6 +515,33 @@ mod tests {
         std::fs::create_dir_all(&skills).unwrap();
         std::fs::write(skills.join("apvm-cli"), "stray").unwrap();
 
-        assert!(detect_installation_in(home.path()).is_some());
+        assert!(!detect_global_installations_in(home.path()).is_empty());
+    }
+
+    #[test]
+    fn detect_installation_reports_stray_entries_per_target() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = global_dir(home.path(), SkillTarget::Agents);
+        std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+        std::fs::write(&dir, "stray").unwrap();
+
+        assert_eq!(
+            detect_global_installations_in(home.path()),
+            vec![(SkillTarget::Agents, dir)]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detect_installation_reports_dangling_symlink() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = global_dir(home.path(), SkillTarget::Agents);
+        std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(home.path().join("gone"), &dir).unwrap();
+
+        assert_eq!(
+            detect_global_installations_in(home.path()),
+            vec![(SkillTarget::Agents, dir)]
+        );
     }
 }
