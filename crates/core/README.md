@@ -711,7 +711,7 @@ All library code returns `Result<T>` (alias for `Result<T, Error>`). **No panics
 | [which](https://docs.rs/which/8)                | 8       | Tool dependency checking          |
 | [glob](https://docs.rs/glob/0.3)                | 0.3     | File pattern matching             |
 | [walkdir](https://docs.rs/walkdir/2)            | 2       | Recursive directory traversal     |
-| [zip](https://docs.rs/zip/8)                    | 8       | ZIP archive creation (deflate)    |
+| [zip](https://docs.rs/zip/9)                    | 9       | ZIP archive creation (deflate)    |
 | [tempfile](https://docs.rs/tempfile/3)           | 3       | Temporary build directories       |
 | [directories](https://docs.rs/directories/6)    | 6       | Platform directory resolution     |
 | [rustix](https://docs.rs/rustix/1)              | 1       | `kill(2)` for process trees (Unix) |

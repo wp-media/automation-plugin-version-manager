@@ -1344,7 +1344,7 @@ mod tests {
         let file = std::fs::File::open(archive_path).unwrap();
         let mut archive = zip::ZipArchive::new(file).unwrap();
         (0..archive.len())
-            .map(|i| archive.by_index(i).unwrap().name().to_string())
+            .map(|i| archive.by_index(i).unwrap().name().unwrap().to_string())
             .collect()
     }
 
@@ -1358,7 +1358,7 @@ mod tests {
         let mut entries = Vec::new();
         for i in 0..archive.len() {
             let mut entry = archive.by_index(i).unwrap();
-            let name = entry.name().to_string();
+            let name = entry.name().unwrap().to_string();
             if name.ends_with('/') {
                 continue;
             }

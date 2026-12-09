@@ -532,7 +532,7 @@ Tests that build live from GitHub (napi [`__tests__/apvm.test.ts`](__tests__/apv
 | [tracing](https://docs.rs/tracing/0.1)     | 0.1     | Structured logging             |
 | [chrono](https://docs.rs/chrono/0.4)       | 0.4     | Date/time for manifests        |
 | [sha2](https://docs.rs/sha2/0.11)          | 0.11    | Artifact hashing               |
-| [zip](https://docs.rs/zip/8)               | 8       | ZIP archive creation           |
+| [zip](https://docs.rs/zip/9)               | 9       | ZIP archive creation           |
 | [which](https://docs.rs/which/8)           | 8       | Tool dependency checking       |
 | [walkdir](https://docs.rs/walkdir/2)       | 2       | Recursive directory traversal  |
 | [self-replace](https://docs.rs/self-replace/1) | 1   | Atomic binary self-replacement |

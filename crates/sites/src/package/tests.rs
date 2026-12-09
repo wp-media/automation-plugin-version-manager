@@ -523,23 +523,25 @@ fn unicode_names_inside_the_folder_are_fine() {
 #[test]
 fn names_that_are_not_utf8_are_decoded_without_panicking() {
     let dir = Dir::new();
-    // Flagged as UTF-8 but invalid, and legacy CP437 (no flag; 0x82 is 'é'):
-    // the reader decodes both, keeping every ASCII byte ('/', '.') as is, so
-    // the path rules see the real structure.
+    // Legacy CP437 (no flag; 0x82 is 'é') is decoded, keeping every ASCII
+    // byte ('/', '.') as is, so the path rules see the real structure. A
+    // name flagged as UTF-8 but invalid is refused: libzip refuses the zip.
     let mut invalid = Raw::file("", b"x");
     invalid.name = b"basic/\xff\xfe.txt".to_vec();
+    let mut entries = raw_files(&[("basic/basic.php", MAIN_PHP.as_bytes())]);
+    entries.push(invalid);
+    let path = dir.write("plugin.zip", &raw_zip(&entries));
+    assert!(matches!(refused(&path), PackageDefect::Ambiguous { .. }));
     let mut cp437 = Raw::file("", b"x");
     cp437.name = b"basic/caf\x82.txt".to_vec();
     cp437.flags = 0;
     let mut cp437_root = Raw::file("", MAIN_PHP.as_bytes());
     cp437_root.name = b"caf\x82/caf\x82.php".to_vec();
     cp437_root.flags = 0;
-    for extra in [invalid, cp437] {
-        let mut entries = raw_files(&[("basic/basic.php", MAIN_PHP.as_bytes())]);
-        entries.push(extra);
-        let path = dir.write("plugin.zip", &raw_zip(&entries));
-        assert_eq!(accepted(&path).slug(), "basic");
-    }
+    let mut entries = raw_files(&[("basic/basic.php", MAIN_PHP.as_bytes())]);
+    entries.push(cp437);
+    let path = dir.write("plugin.zip", &raw_zip(&entries));
+    assert_eq!(accepted(&path).slug(), "basic");
     let mut climbing = Raw::file("", b"x");
     climbing.name = b"basic/\xff/../../evil".to_vec();
     let mut entries = raw_files(&[("basic/basic.php", MAIN_PHP.as_bytes())]);
@@ -552,6 +554,36 @@ fn names_that_are_not_utf8_are_decoded_without_panicking() {
         refused(&path),
         PackageDefect::InvalidSlug { slug, .. } if slug == "caf\u{e9}"
     ));
+}
+
+#[test]
+fn a_name_flagged_utf8_that_is_not_utf8_is_refused_as_ambiguous() {
+    // libzip refuses the zip (ZIP_ER_INCONS) and WordPress falls back to
+    // PclZip, which writes the raw bytes: the readers disagree.
+    let dir = Dir::new();
+    let mut main = Raw::file("", MAIN_PHP.as_bytes());
+    main.name = b"basic/b\xe9sic.php".to_vec();
+    assert_eq!(main.flags, 0x0800);
+    match refused(&dir.write("plugin.zip", &raw_zip(&[main]))) {
+        PackageDefect::Ambiguous { detail } => assert_eq!(
+            detail,
+            "entry 'basic/b\u{fffd}sic.php' is flagged as UTF-8 but its name is not valid \
+             UTF-8; libzip refuses it and PclZip writes the raw bytes"
+        ),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn an_unflagged_cp437_name_is_accepted_as_decoded() {
+    // The same bytes without the flag are CP437 (0xE9 is 'Θ'), as libzip
+    // reads them.
+    let dir = Dir::new();
+    let mut main = Raw::file("", MAIN_PHP.as_bytes());
+    main.name = b"basic/b\xe9sic.php".to_vec();
+    main.flags = 0;
+    let package = accepted(&dir.write("plugin.zip", &raw_zip(&[main])));
+    assert_eq!(package.main_file(), "basic/b\u{398}sic.php");
 }
 
 #[test]
@@ -747,11 +779,10 @@ fn entries_must_hold_exactly_their_declared_bytes() {
     longer.declared = Some(10);
     entries.push(longer);
     let path = dir.write("plugin.zip", &raw_zip(&entries));
+    // zip 9 stops the read itself, with its own wording: only the defect
+    // and the entry are ours to check.
     match refused(&path) {
-        PackageDefect::CorruptEntry { entry, detail } => {
-            assert_eq!(entry, "basic/big.bin");
-            assert_eq!(detail, "holds more data than its declared 10 bytes");
-        }
+        PackageDefect::CorruptEntry { entry, .. } => assert_eq!(entry, "basic/big.bin"),
         other => panic!("{other:?}"),
     }
     // Less data than declared.
@@ -977,9 +1008,12 @@ fn data_before_the_zip_is_refused() {
 #[test]
 fn the_zip_crate_must_read_the_directory_the_end_record_declares() {
     // The last end record's directory has an entry whose Unicode path field
-    // has a wrong CRC: the zip crate rejects it and falls back to an earlier
-    // end record, more than 64 KiB before the end, which libzip and PclZip
-    // never look at.
+    // has a wrong CRC, and an earlier end record sits more than 64 KiB
+    // before the end, where libzip and PclZip never look. zip 8 rejected
+    // the entry and fell back to that hidden directory; zip 9 ignores a
+    // wrong-CRC field (as APPNOTE says) and never falls back past a
+    // directory that ends at its end record, so every reader sees `basic`.
+    // `Archive::same_directory` stays covered by unit tests in `archive`.
     let dir = Dir::new();
     let hidden = raw_zip(&raw_files(&[(
         "evil/evil.php",
@@ -991,10 +1025,9 @@ fn the_zip_crate_must_read_the_directory_the_end_record_declares() {
     broken.extra = unicode_path(b"something else", b"basic/basic.php");
     let last = raw_zip_at(&[broken], base, b"");
     let path = dir.write("plugin.zip", &[hidden, padding, last].concat());
-    assert!(matches!(
-        refused(&path),
-        PackageDefect::Ambiguous { detail } if detail.contains("different central directories")
-    ));
+    let package = accepted(&path);
+    assert_eq!(package.slug(), "basic");
+    assert_eq!(package.main_file(), "basic/basic.php");
 }
 
 #[test]
@@ -1301,7 +1334,7 @@ fn entries_sharing_their_data_exhaust_the_read_budget() {
 }
 
 #[test]
-fn fake_end_records_exhaust_the_read_budget_quickly() {
+fn fake_end_records_are_refused_quickly() {
     // Each end-of-directory record claims one entry at offset 0, and none is
     // there, so the reader would scan the whole file once per record.
     let dir = Dir::new();
@@ -1322,13 +1355,11 @@ fn fake_end_records_exhaust_the_read_budget_quickly() {
     // Inspection refuses the file before the zip crate sees it: it has more
     // than one end record.
     assert!(matches!(refused(&path), PackageDefect::Ambiguous { .. }));
-    // The read budget still stops the zip crate's own search, should
-    // anything reach it.
+    // The zip crate refuses it too, within the read budget. (zip 9 no
+    // longer rescans the file per record, so the budget is not spent.)
     let budget = archive::read_budget(bytes.len() as u64);
     let reader = archive::Budgeted::new(bytes, budget);
-    let left = reader.left();
     assert!(zip::ZipArchive::new(reader).is_err());
-    assert_eq!(left.get(), 0, "the budget is spent");
     assert!(started.elapsed() < std::time::Duration::from_secs(20));
 }
 

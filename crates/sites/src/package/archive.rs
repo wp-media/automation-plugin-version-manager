@@ -17,10 +17,11 @@
 //!
 //! Every byte the zip reader takes from the file counts against a read
 //! budget ([`read_budget`]). An honest zip is read about twice (directory,
-//! local headers, data); entries that share their data, or a file full of
-//! fake end-of-directory records (each of which the reader tries, scanning
-//! back through the file), would make it read the same bytes over and over.
-//! Those are zip-bomb shapes, refused with [`PackageDefect::ExcessiveReads`].
+//! local headers, data); entries that share their data would make it read
+//! the same bytes over and over. That is a zip-bomb shape, refused with
+//! [`PackageDefect::ExcessiveReads`]. (zip 9 searches for the end record
+//! once, within the last 64 KiB, so fake end records no longer multiply
+//! reads; [`Layout::read`] refuses them anyway.)
 
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -159,12 +160,14 @@ impl Archive {
             .zip
             .by_index_raw(index)
             .map_err(|err| over_budget(&left, budget).unwrap_or_else(|| not_zip(&err)))?;
-        let name = libzip_name(file.name_raw(), file.name());
+        let decoded = file.name().map_err(|err| not_zip(&err))?;
+        let name = libzip_name(file.name_raw(), utf8_flag(&file), &decoded);
         let record = self.layout.records.get(index);
         same_record(record, file.central_header_start(), file.name_raw(), &name)?;
         if let Some(defect) = refusal(&file, &name) {
             return Err(defect);
         }
+        mislabeled_utf8(file.name_raw(), utf8_flag(&file), &name)?;
         Ok(Entry {
             index,
             is_dir: file.is_dir(),
@@ -225,18 +228,59 @@ fn refusal(file: &ZipFile<'_, Budgeted>, name: &str) -> Option<PackageDefect> {
     })
 }
 
+/// Bit 11 of the general-purpose flags (APPNOTE 4.4.4): names are UTF-8.
+const UTF8_NAMES_FLAG: u16 = 0x0800;
+
+/// Whether `file` carries the UTF-8 names flag.
+fn utf8_flag(file: &ZipFile<'_, Budgeted>) -> bool {
+    file.flags().as_u16() & UTF8_NAMES_FLAG != 0
+}
+
 /// An entry name as WordPress's libzip reports it (`ZIP_FL_ENC_GUESS`), so
 /// it matches the file WordPress writes: stored bytes that are valid UTF-8
 /// are read as UTF-8 even without the UTF-8 flag (macOS `zip` and `ditto`
-/// write names that way); other names as the zip crate decoded them (CP437
-/// without the flag, invalid sequences replaced with it).
+/// write names that way); an unflagged name that is not UTF-8 is CP437, as
+/// the zip crate decoded it.
+///
+/// A flagged name that is not UTF-8 has no such reading (libzip refuses the
+/// zip); it gets its invalid sequences replaced, only so the path rules and
+/// messages have a name: [`mislabeled_utf8`] always refuses the entry.
 ///
 /// # Arguments
 ///
 /// * `raw` - The stored name
+/// * `utf8_flag` - Whether the entry carries the UTF-8 names flag
 /// * `decoded` - The zip crate's decoding of it
-fn libzip_name(raw: &[u8], decoded: &str) -> String {
-    std::str::from_utf8(raw).map_or_else(|_| decoded.to_string(), str::to_string)
+fn libzip_name(raw: &[u8], utf8_flag: bool, decoded: &str) -> String {
+    match std::str::from_utf8(raw) {
+        Ok(name) => name.to_string(),
+        Err(_) if utf8_flag => String::from_utf8_lossy(raw).into_owned(),
+        Err(_) => decoded.to_string(),
+    }
+}
+
+/// Refuse a name that carries the UTF-8 flag but is not valid UTF-8.
+///
+/// libzip 1.11.4 refuses such a zip (`ZIP_ER_INCONS`), so WordPress falls
+/// back to PclZip, which writes the raw bytes: the readers disagree.
+///
+/// # Arguments
+///
+/// * `raw` - The stored name
+/// * `utf8_flag` - Whether the entry carries the UTF-8 names flag
+/// * `name` - The name as [`libzip_name`] read it, for the message
+///
+/// # Errors
+///
+/// [`PackageDefect::Ambiguous`] for a flagged name that is not UTF-8.
+fn mislabeled_utf8(raw: &[u8], utf8_flag: bool, name: &str) -> Result<(), PackageDefect> {
+    if !utf8_flag || std::str::from_utf8(raw).is_ok() {
+        return Ok(());
+    }
+    Err(ambiguous(format!(
+        "entry {} is flagged as UTF-8 but its name is not valid UTF-8; libzip refuses it and PclZip writes the raw bytes",
+        quoted(name)
+    )))
 }
 
 /// Whether the zip crate's entry is the directory record `record` (same
@@ -457,6 +501,84 @@ mod tests {
         let mut tags = probe.found().to_vec();
         tags.sort_unstable();
         tags
+    }
+
+    /// An [`Archive`] over a valid one-file plugin zip.
+    fn opened() -> Archive {
+        use std::io::Write;
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        let written = writer
+            .start_file("basic/basic.php", options)
+            .and_then(|()| Ok(writer.write_all(b"<?php")?))
+            .and_then(|()| writer.finish());
+        let bytes = written.expect("write zip").into_inner();
+        Archive::open(bytes, Limits::PLAN).expect("open zip")
+    }
+
+    /// Whether `result` is the "different central directories" refusal.
+    fn different_directories(result: Result<Vec<Entry>, PackageDefect>) -> bool {
+        matches!(
+            result,
+            Err(PackageDefect::Ambiguous { detail }) if detail.contains("different central directories")
+        )
+    }
+
+    #[test]
+    fn the_same_directory_is_accepted() {
+        assert_eq!(opened().entries().expect("entries").len(), 1);
+    }
+
+    #[test]
+    fn a_directory_at_another_offset_is_refused() {
+        // The zip crate read a directory elsewhere than the end record says.
+        let mut archive = opened();
+        archive.layout.start += 1;
+        assert!(different_directories(archive.entries()));
+    }
+
+    #[test]
+    fn a_directory_with_another_record_count_is_refused() {
+        let mut archive = opened();
+        let extra = archive.layout.records[0].clone();
+        archive.layout.records.push(extra);
+        assert!(different_directories(archive.entries()));
+    }
+
+    #[test]
+    fn valid_utf8_names_are_read_as_utf8_with_or_without_the_flag() {
+        let raw = "caf\u{e9}.php".as_bytes();
+        assert_eq!(libzip_name(raw, true, "ignored"), "caf\u{e9}.php");
+        assert_eq!(libzip_name(raw, false, "ignored"), "caf\u{e9}.php");
+    }
+
+    #[test]
+    fn flagged_invalid_utf8_names_get_replacement_characters() {
+        let raw = b"bad\xff.php";
+        assert_eq!(libzip_name(raw, true, "ignored"), "bad\u{fffd}.php");
+    }
+
+    #[test]
+    fn flagged_invalid_utf8_names_are_ambiguous() {
+        let refused = mislabeled_utf8(b"bad\xff.php", true, "bad\u{fffd}.php");
+        assert!(matches!(
+            refused,
+            Err(PackageDefect::Ambiguous { detail })
+                if detail.contains("'bad\u{fffd}.php' is flagged as UTF-8 but its name is not valid UTF-8")
+        ));
+    }
+
+    #[test]
+    fn valid_or_unflagged_names_are_not_mislabeled() {
+        assert!(mislabeled_utf8("caf\u{e9}.php".as_bytes(), true, "").is_ok());
+        assert!(mislabeled_utf8(b"caf\x82.php", false, "").is_ok());
+        assert!(mislabeled_utf8(b"plain.php", false, "").is_ok());
+    }
+
+    #[test]
+    fn unflagged_invalid_utf8_names_use_the_crate_decoding() {
+        let raw = b"bad\xff.php";
+        assert_eq!(libzip_name(raw, false, "bad\u{a0}.php"), "bad\u{a0}.php");
     }
 
     #[test]
