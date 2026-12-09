@@ -126,14 +126,7 @@ Order and dependencies (each phase header repeats its own):
 - Untrusted-reason texts now read "is not a repository of <owner> on github.com" (CLI; core: "of the project's owner"); the message asserts changed with them (approved edit).
 
 #### P1.1 — Core: approval on `BuildPackageRequest`, `not_approved` code · S · easy · Depends: P0 · Parallel: P3.1, P3.2
-- **Goal:** the install path can carry an approval; refusals get their own code.
-- **How:**
-  - `BuildPackageRequest` (core `deploy.rs`, `#[non_exhaustive]`): `pub fork_approval: ForkApproval` (default `Deny`) + `.fork_approval(..)` setter; `build_request` passes it on. `log_line` appends ` approval any` / ` approval commit <sha7>` **only when not `Deny`** (S15).
-  - `pub const NOT_APPROVED: &str = "not_approved"` beside `BUILD_FAILED`; `error_code`: `ForkNotApproved | ForkApprovalStale | LocalRepoNotTrusted | LocalApprovalStale` → `NOT_APPROVED`; `LocalRepo` → `invalid_input`. Update the doc comment and drop "no approval option yet".
-  - grep for documented code lists (`apvm_sites::Code`, `codes_are_stable_strings`, `references/sites.md`, CLI README `--json` section) and add `not_approved` where codes are enumerated.
-- **Intended test change:** `deploy/tests.rs` (~799–813) moves the two fork errors from the `build_failed` list to a new `not_approved` list (behavior change S4).
-- **Tests:** `error_code` per mapped variant (incl. `LocalRepo` → `invalid_input`, `LocalApprovalStale`, `LocalRepoNotTrusted`); `build_request` keeps the approval; `log_line` for `Deny` (unchanged text), `Any`, `Commit`.
-- **Docs:** `crates/core/README.md`.
+- **Done (2026-12-09):** `BuildPackageRequest.fork_approval` (default `Deny`) + setter, passed on by `build_request`; `log_line` appends ` approval any` / ` approval commit <sha7>` only when not `Deny` (a non-SHA value is `log_quoted`, cut at 64 chars + `…`). `deploy::NOT_APPROVED`; `error_code`: fork/local approval errors → `not_approved`, `LocalRepo` → `invalid_input`. Note: `not_approved` is a core const beside `BUILD_FAILED`, **not** an `apvm_sites::Code` variant (that enum holds no deploy-level codes such as `build_failed`/`confirmation_required`), so `codes_are_stable_strings` is unchanged. The CLI (`core_code`) and napi's `installBuild` run log go through `error_code`, so both already report `not_approved` for an unapproved fork PR; napi's `a_fork_pr_rejects_with_its_code_and_details` (missed in §4) now expects `failed: not_approved:`; docs that said `build_failed` for it were updated (SKILL.md, `git-refs.md`, `sites.md`, CLI README, core README). P1.2/P1.3 still rewrite the "can't approve" texts.
 
 #### P1.2 — CLI: `wp install --trust-fork` and the prompt · M · medium · Depends: P1.1 · Parallel: P1.3, P2.1
 - **Goal:** `apvm wp install -s x wp-rocket pr:9172` asks `[y/N]` when the build starts (terminal), else refuses naming `--trust-fork`; `--trust-fork` builds without asking.

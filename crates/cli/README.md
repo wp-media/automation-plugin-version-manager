@@ -116,7 +116,7 @@ never stored in the cache (a cached build of its commit is still served).
 the cache holds: `Cache error: PR #N comes from a fork (owner:branch) not owned by
 the registry owner; such builds are never cached, so there is nothing to warm:
 build it instead`.
-`apvm wp install` can't approve: an untrusted fork PR there fails with `build_failed`;
+`apvm wp install` can't approve: an untrusted fork PR there fails with `not_approved`;
 build it, then install the zip ([recipe](../../.claude/skills/apvm-cli/references/git-refs.md#building-from-other-sources)).
 
 Every PR (fork or not; open, closed or merged; branch deleted or not) is built
@@ -742,8 +742,9 @@ confirmation and only when a site runs a step, never with `--dry-run`;
 only then are the config, token and cache touched; its zips live in a
 private temp dir until the apply ends. A failed build changes nothing
 (`build_failed`; `invalid_input` for a missing git reference or an
-unreadable config); a `--ver` the build would refuse (other than letters,
-digits, `.`, `_`, `+`, `-`; max 64) is `invalid_input` before any site;
+unreadable config; `not_approved` for an unapproved fork PR); a `--ver`
+the build would refuse (other than letters, digits, `.`, `_`, `+`, `-`;
+max 64) is `invalid_input` before any site;
 a temp dir left by Ctrl-C is removed by a later build once a day old. A
 bare `N`/`#N` shows as `PR #N or branch N`. A run that fails before its
 report ends its log with `failed: <code>: <message>` and prints `Log:

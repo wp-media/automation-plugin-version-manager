@@ -185,7 +185,9 @@ impl InstallArgs {
     ///
     /// A refused zip (`package_invalid`) or build declaration (the variant
     /// rules), exit 1, nothing reached; a failed build (`build_failed`,
-    /// nothing changed); or the run's [`Failure`].
+    /// nothing changed) or a refused one (`not_approved`: code not
+    /// approved, such as a fork PR; nothing changed); or the run's
+    /// [`Failure`].
     pub async fn execute(
         &self,
         context: &Context<'_>,

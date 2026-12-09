@@ -45,7 +45,7 @@ use self::private_dir::PrivateDir;
 use crate::Apvm;
 use crate::build::ProducedArtifact;
 use crate::build::progress::ProgressReporter;
-use crate::commands::{BuildOutput, BuildRequest};
+use crate::commands::{BuildOutput, BuildRequest, ForkApproval};
 use crate::error::{Error, Result};
 use crate::projects::ProjectRegistry;
 
@@ -165,14 +165,21 @@ impl DeployError {
 /// The code of a build that failed (plan §4.5, P8.6).
 pub const BUILD_FAILED: &str = "build_failed";
 
+/// The code of a build refused because its code is not approved
+/// (build-sources S4): a fork PR or an untrusted local repository without
+/// the caller's approval, or one whose commit moved since it was approved.
+pub const NOT_APPROVED: &str = "not_approved";
+
 /// An apvm error's stable code (plan §4.5), as front ends report a failed
 /// build-and-install (the CLI's `--json` and run log, napi's run log): the
 /// deploy refusal's own ([`DeployError::code`]) and the library's
 /// ([`apvm_sites::Error::code`]); `invalid_input` for what the user can fix
 /// in the arguments or the config (an unknown project, repository, release
 /// or git reference, a private repository without a token, a release
-/// without the assets); [`BUILD_FAILED`] for every other failure of the
-/// build (git, GitHub, the build's own commands, the cache, I/O).
+/// without the assets, an unusable local repository); [`NOT_APPROVED`] for
+/// code the caller did not approve ([`BuildPackageRequest::fork_approval`]
+/// approves it); [`BUILD_FAILED`] for every other failure of the build
+/// (git, GitHub, the build's own commands, the cache, I/O).
 ///
 /// # Arguments
 ///
@@ -188,10 +195,13 @@ pub fn error_code(error: &Error) -> &'static str {
         | Error::RefNotFound(_)
         | Error::ReleaseNotFound { .. }
         | Error::NoMatchingReleaseAssets { .. }
-        | Error::ReleasesNotAvailable { .. } => apvm_sites::Code::InvalidInput.as_str(),
-        // A fork PR: nothing in a build-and-install can approve it (no
-        // approval option yet), so it is a failed build, as documented.
-        Error::ForkNotApproved { .. } | Error::ForkApprovalStale { .. } => BUILD_FAILED,
+        | Error::ReleasesNotAvailable { .. }
+        | Error::LocalRepo { .. } => apvm_sites::Code::InvalidInput.as_str(),
+        // Scripts tell "approve it" from a broken build (S4).
+        Error::ForkNotApproved { .. }
+        | Error::ForkApprovalStale { .. }
+        | Error::LocalRepoNotTrusted { .. }
+        | Error::LocalApprovalStale { .. } => NOT_APPROVED,
         _ => BUILD_FAILED,
     }
 }
@@ -449,11 +459,15 @@ pub struct BuildPackageRequest {
     pub version: Option<String>,
     /// Skip the artifact cache for this build.
     pub no_cache: bool,
+    /// The approval of code not from the registry repository (a fork PR);
+    /// default [`ForkApproval::Deny`], which refuses it
+    /// ([`NOT_APPROVED`]).
+    pub fork_approval: ForkApproval,
 }
 
 impl BuildPackageRequest {
     /// A request for `project` at `git_ref`: no variant, no version pin,
-    /// cache on.
+    /// cache on, no approval.
     ///
     /// # Arguments
     ///
@@ -466,6 +480,7 @@ impl BuildPackageRequest {
             variants: Vec::new(),
             version: None,
             no_cache: false,
+            fork_approval: ForkApproval::Deny,
         }
     }
 
@@ -490,9 +505,20 @@ impl BuildPackageRequest {
         self
     }
 
+    /// Approve code not from the registry repository (see
+    /// [`ForkApproval`]); `Deny` (the default) refuses it.
+    #[must_use]
+    pub fn fork_approval(mut self, approval: ForkApproval) -> Self {
+        self.fork_approval = approval;
+        self
+    }
+
     /// The run log's line for this build: `build: project <p> ref '<ref>'
-    /// variants <v,…|-> version '<v>'|- no-cache <yes|no>`. Typed text is
-    /// escaped, and the reference and version are quoted
+    /// variants <v,…|-> version '<v>'|- no-cache <yes|no>`, then
+    /// ` approval any` or ` approval commit <sha7>` when approved (a value
+    /// that is no full SHA quoted, cut at 64 characters; with `Deny` the
+    /// line is unchanged, S15). Typed
+    /// text is escaped, and the reference and version are quoted
     /// ([`log_quoted`]): they may hold spaces or words such as
     /// ` no-cache yes`, which must not pass for another field.
     pub fn log_line(&self) -> String {
@@ -503,12 +529,49 @@ impl BuildPackageRequest {
         };
         let version = self.version.as_deref().map_or("-".into(), log_quoted);
         let no_cache = if self.no_cache { "yes" } else { "no" };
+        let approval = approval_log(&self.fork_approval).unwrap_or_default();
         format!(
-            "build: project {} ref {} variants {variants} version {version} no-cache {no_cache}",
+            "build: project {} ref {} variants {variants} version {version} no-cache {no_cache}{approval}",
             printable(&self.project),
             log_quoted(&self.git_ref),
         )
     }
+}
+
+/// The most characters of a non-SHA approval the run log keeps: the
+/// longest SHA (SHA-256's 64 hex digits), so a value cut here was never
+/// one.
+const APPROVAL_LOG_MAX: usize = 64;
+
+/// The run log's approval suffix (S15): `None` for `Deny`, ` approval any`,
+/// or ` approval commit <c>` where `<c>` is a full SHA's first 7 digits
+/// (lowercase), or any other value (a caller's typo; the build refuses it
+/// as stale) quoted ([`log_quoted`]) and cut at [`APPROVAL_LOG_MAX`]
+/// characters (`…`).
+///
+/// # Arguments
+///
+/// * `approval` - The request's approval
+fn approval_log(approval: &ForkApproval) -> Option<String> {
+    match approval {
+        ForkApproval::Deny => None,
+        ForkApproval::Any => Some(" approval any".into()),
+        ForkApproval::Commit(commit) => Some(format!(" approval commit {}", logged_commit(commit))),
+    }
+}
+
+/// An approved commit as the run log shows it (see [`approval_log`]): a
+/// full SHA's first 7 digits in lowercase (as git prints SHAs).
+///
+/// # Arguments
+///
+/// * `commit` - The approved commit, as the caller gave it
+fn logged_commit(commit: &str) -> String {
+    if crate::git::is_full_sha(commit) {
+        return commit.get(..7).unwrap_or(commit).to_ascii_lowercase();
+    }
+    let (kept, cut) = apvm_sites::clipped_to(commit, APPROVAL_LOG_MAX);
+    log_quoted(&format!("{kept}{cut}"))
 }
 
 /// What [`Apvm::install_build`] does.
@@ -1072,7 +1135,8 @@ pub fn unapplied<S>(plan: &BatchPlan<S>, reporter: &dyn SiteReporter) -> Report 
 }
 
 /// The build request of `request` into `dir`: the variants only for a
-/// project with several (a builder with fewer ignores them).
+/// project with several (a builder with fewer ignores them); the approval
+/// passed on as given.
 ///
 /// # Arguments
 ///
@@ -1084,6 +1148,7 @@ fn build_request(request: &BuildPackageRequest, selection: &Selection, dir: &Pat
         .version(request.version.clone())
         .variants(selection.build_variants.clone())
         .no_cache(request.no_cache)
+        .fork_approval(request.fork_approval.clone())
 }
 
 /// Turn a finished build in `dir` into its declared packages (plan §4.4
