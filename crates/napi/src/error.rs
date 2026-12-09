@@ -317,7 +317,7 @@ pub(crate) fn pascal_case(snake: &str) -> String {
 /// The full error message (including any chained context) is preserved
 /// in the JavaScript `Error.message` property.
 pub fn core_error_to_napi(err: apvm_core::Error) -> napi::Error {
-    napi::Error::new(core_error_status(&err), err.to_string())
+    napi::Error::new(core_error_status(&err), core_message(&err))
 }
 
 /// The N-API [`Status`] for an [`apvm_core::Error`] — the classification
@@ -579,8 +579,35 @@ pub(crate) fn core_error_props(err: &apvm_core::Error) -> ErrorProps {
     }
 }
 
+/// The JS message of a core error (pure): its text, except that the one
+/// CLI flag the core names in a message a napi call can reach, `--from-repo`
+/// in the refusal of the project's own repository as `fromRepo`
+/// ([`apvm_core::Error::InvalidSourceRepo`]), is named as the napi option.
+/// The core's text is left as is (the CLI shows it).
+///
+/// # Arguments
+///
+/// * `err` - The core error
+pub(crate) fn core_message(err: &apvm_core::Error) -> String {
+    let message = err.to_string();
+    match err {
+        // Repository names hold no spaces, so only the core's own advice
+        // can match.
+        apvm_core::Error::InvalidSourceRepo(_) => {
+            message.replace(CLI_DROP_FROM_REPO, DROP_FROM_REPO)
+        }
+        _ => message,
+    }
+}
+
+/// The core's advice for a `--from-repo` naming the project's own repository.
+const CLI_DROP_FROM_REPO: &str = "drop --from-repo";
+
+/// [`CLI_DROP_FROM_REPO`] for a napi caller.
+const DROP_FROM_REPO: &str = "drop `fromRepo`";
+
 /// An [`apvm_core::Error`] as a JS `Error` whose `code` is
-/// [`core_error_code`], whose message is the error's and whose other
+/// [`core_error_code`], whose message is [`core_message`] and whose other
 /// properties are [`core_error_props`].
 ///
 /// # Arguments
@@ -591,7 +618,7 @@ pub(crate) fn core_js_error(env: &Env, err: &apvm_core::Error) -> napi::Error {
     js_error_with(
         env,
         &core_error_code(err),
-        &err.to_string(),
+        &core_message(err),
         &core_error_props(err),
     )
 }
@@ -1284,6 +1311,35 @@ mod tests {
             }),
             Status::GenericFailure
         );
+    }
+
+    #[test]
+    fn a_core_message_names_from_repo_as_the_napi_option() {
+        let own = apvm_core::Error::InvalidSourceRepo(
+            "Repository 'o/r' is the imagify project's own repository: drop --from-repo to \
+             build from it"
+                .to_string(),
+        );
+        assert_eq!(
+            core_message(&own),
+            "Repository 'o/r' is the imagify project's own repository: drop `fromRepo` to \
+             build from it"
+        );
+        // Every other message is the core's, unchanged, the same text in
+        // another variant included.
+        let other = apvm_core::Error::InvalidSourceRepo("A build takes one source".to_string());
+        assert_eq!(core_message(&other), other.to_string());
+        let git = apvm_core::Error::Git("drop --from-repo".to_string());
+        assert_eq!(core_message(&git), git.to_string());
+    }
+
+    #[test]
+    fn the_core_still_says_drop_from_repo() {
+        // The core's text is not reachable from here (no build runs
+        // offline): its source is the guard that `core_message` still
+        // finds what it rewrites.
+        let core = include_str!("../../core/src/commands/build_target.rs");
+        assert!(core.contains(CLI_DROP_FROM_REPO));
     }
 
     #[test]
