@@ -77,6 +77,11 @@ pub enum Failure {
     /// declaration, the config file); a sites refusal it carries becomes
     /// [`Failure::Sites`] ([`From`]). Its code: [`core_code`].
     Core(apvm_core::Error),
+    /// Code not trusted by its source (a fork PR) was not built: declined
+    /// at the prompt, nobody to ask (no terminal), or changed since it was
+    /// approved (`wp install <PLUGIN> <GIT_REF>`, plan S4). The message
+    /// says what to do (`--trust-fork`, run again). Code `not_approved`.
+    NotApproved(String),
     /// apvm's config file cannot be read or parsed (`wp install <PLUGIN>
     /// <GIT_REF>`, when the build is about to run): `invalid_input`, the
     /// user's to fix; shown as `apvm build` shows it.
@@ -162,6 +167,7 @@ impl Failure {
             Self::Sites(error) | Self::Remedied { error, .. } => error.code().as_str(),
             Self::Usage(_) => Code::InvalidInput.as_str(),
             Self::Core(error) => core_code(error),
+            Self::NotApproved(_) => apvm_core::deploy::NOT_APPROVED,
             Self::Config(_) => Code::InvalidInput.as_str(),
             Self::SourceConflict(_) => Code::VariantConflict.as_str(),
             Self::ConfirmationRequired(_) | Self::Prompt(_) => CONFIRMATION_REQUIRED,
@@ -261,6 +267,7 @@ impl std::fmt::Display for Failure {
             Self::Sites(error) => f.write_str(&render(error)),
             Self::Remedied { error, remedy } => write!(f, "{}\n  {remedy}", render(error)),
             Self::Usage(message)
+            | Self::NotApproved(message)
             | Self::SourceConflict(message)
             | Self::ConfirmationRequired(message)
             | Self::Changed(message)
@@ -333,6 +340,19 @@ impl From<apvm_core::Error> for Failure {
         match error {
             apvm_core::Error::Sites(error) => Self::Sites(error),
             other => Self::Core(other),
+        }
+    }
+}
+
+impl From<crate::commands::build::BuildFailure> for Failure {
+    /// A build under the user's approval: a refusal of untrusted code as
+    /// [`Failure::NotApproved`], a core error as [`From<apvm_core::Error>`]
+    /// maps it.
+    fn from(failure: crate::commands::build::BuildFailure) -> Self {
+        use crate::commands::build::BuildFailure;
+        match failure {
+            BuildFailure::NotApproved(message) => Self::NotApproved(message),
+            BuildFailure::Core(error) => error.into(),
         }
     }
 }
@@ -926,6 +946,39 @@ mod tests {
         };
         assert_eq!(core_code(&fork), "not_approved");
         assert_eq!(Failure::from(fork).code(), "not_approved");
+    }
+
+    #[test]
+    fn a_build_not_approved_is_not_approved_exit_1_with_its_message() {
+        use crate::commands::build::BuildFailure;
+        let message = "PR #7 is from a fork; re-run with --trust-fork to build it";
+        let failure = Failure::from(BuildFailure::NotApproved(message.into()));
+        assert!(matches!(&failure, Failure::NotApproved(_)), "{failure:?}");
+        assert_eq!(failure.code(), "not_approved");
+        assert_eq!(failure.exit_code(), 1);
+        assert!(!failure.is_silent() && !failure.reported());
+        assert_eq!(failure.to_string(), message);
+        let json: serde_json::Value =
+            serde_json::from_str(&failure.to_json().expect("serializes")).expect("JSON");
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "schema": 1,
+                "error": {"code": "not_approved", "message": message, "problems": []}
+            })
+        );
+        // A core error keeps the mapping of `From<apvm_core::Error>`: a
+        // sites refusal it carries stays the library's.
+        let core = Failure::from(BuildFailure::Core(apvm_core::Error::Build("npm".into())));
+        assert!(matches!(&core, Failure::Core(_)), "{core:?}");
+        assert_eq!(core.code(), "build_failed");
+        let unknown = Error::NotFound {
+            kind: EntityKind::Site,
+            id: "x".into(),
+        };
+        let sites = Failure::from(BuildFailure::Core(apvm_core::Error::Sites(unknown)));
+        assert!(matches!(&sites, Failure::Sites(_)), "{sites:?}");
+        assert_eq!(sites.code(), "invalid_input");
     }
 
     #[test]

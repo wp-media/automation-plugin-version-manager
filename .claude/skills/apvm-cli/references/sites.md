@@ -1312,7 +1312,8 @@ apvm wp uninstall -s locked-site akismet --allow-file-mods -y
 apvm wp install TARGETS SOURCES [--if-installed fail|skip|replace|reinstall | --force]
                 [--activate [--network] [--keep-siblings]] [--no-health-check]
                 [--allow-file-mods] RUN
-SOURCES (at least one): [<PLUGIN> <GIT_REF> [--variants <V>[,<V>]] [-v|--ver <VERSION>] [--no-cache]]
+SOURCES (at least one): [<PLUGIN> <GIT_REF> [--variants <V>[,<V>]] [-v|--ver <VERSION>] [--no-cache]
+                         [--trust-fork]]
                         [--zip <FILE>]…
 ```
 
@@ -1368,10 +1369,24 @@ PLUGINS group): the zips', then the build's.
   `failed: <code>: <message>` and prints `Log: <path>` on stderr. A
   private repository (BackWPup) needs a GitHub token (`GITHUB_TOKEN`,
   `GH_TOKEN`, `gh`, or the config's).
-  A fork PR fails (`not_approved`: no `--trust-fork` here), and code the
-  plugin's repository doesn't hold (an advisory fork, another remote) can't be
-  named: build it with `apvm build` (`--trust-fork`, `--repo`) and install
-  the zip with `--zip` ([recipe](git-refs.md#building-from-other-sources)).
+  **Fork PRs:** a fork PR not owned by the registry owner asks as `apvm
+  build` does (`⚠  PR #N comes from a fork (owner/repo), not from
+  <owner/repo>.` … `Commit: <sha7>` `Build it? [y/N]`, default No) when
+  the build starts: after the plan's confirmation, before any site is
+  locked or changed, only when stdin and stderr are terminals (with
+  `--json` on stderr; stdout stays the JSON document). `--trust-fork`
+  (needs `<PLUGIN>`) builds it without asking; `-y` answers the plan's
+  question, never this one. A yes approves that commit only (moved since:
+  `PR #N changed since you approved it …`, not asked again). Declined:
+  `PR #N is from a fork and was not approved; nothing was built`; no
+  terminal: `PR #N is from a fork; re-run with --trust-fork to build it`;
+  both `not_approved`, exit 1, nothing changed, the run log ending
+  `failed: not_approved: …`. A yes adds `build approved: commit <sha7>`
+  to the run log (the `build:` line ends ` approval any` with
+  `--trust-fork`). Code the plugin's repository doesn't hold (an advisory
+  fork, another remote) can't be named: build it with `apvm build`
+  (`--trust-fork`, `--repo`) and install the zip with `--zip`
+  ([recipe](git-refs.md#building-from-other-sources)).
 
 - **Zips first, locally:** each `--zip` (repeatable, in order) must be a
   regular `*.zip` file ≤ 256 MiB with exactly one top-level folder (the

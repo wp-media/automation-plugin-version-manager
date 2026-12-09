@@ -29,7 +29,7 @@ The `build` command is the primary command. It accepts a plugin name, a git refe
 apvm build <PLUGIN> <GIT_REF> [OUTPUT] [OPTIONS]
 ```
 
-`<PLUGIN> <GIT_REF>`, `--ver`, `--variants` and `--no-cache` are the
+`<PLUGIN> <GIT_REF>`, `--ver`, `--variants`, `--no-cache` and `--trust-fork` are the
 source arguments `apvm wp install` shares to install a build on sites
 (there `--variants` has no default).
 
@@ -106,7 +106,8 @@ an untrusted fork PR build asks first, even when cached, before anything is clon
 building it runs the fork's own npm/composer scripts with your permissions.
 apvm prints `⚠  PR #N comes from a fork (owner/repo), not from <owner/repo>.`,
 what that means and the commit, then `Build it? [y/N]` (default No; only `y`
-or `yes` builds). A yes approves that commit for this run only: if the PR
+or `yes` builds; on Unix, keys typed before this (or `--repo`'s) question is shown are
+discarded, so a `y` typed ahead never answers it). A yes approves that commit for this run only: if the PR
 moved meanwhile, `PR #N changed since you approved it (abc1234 → def5678);
 run the command again`. Without a terminal (stdin or stderr redirected) it fails with `PR #N is from a
 fork; re-run with --trust-fork to build it`; `--trust-fork` builds without
@@ -116,8 +117,9 @@ never stored in the cache (a cached build of its commit is still served).
 the cache holds: `Cache error: PR #N comes from a fork (owner:branch) not owned by
 the registry owner; such builds are never cached, so there is nothing to warm:
 build it instead`.
-`apvm wp install` can't approve: an untrusted fork PR there fails with `not_approved`;
-build it, then install the zip ([recipe](../../.claude/skills/apvm-cli/references/git-refs.md#building-from-other-sources)).
+`apvm wp install <PLUGIN> <GIT_REF>` asks the same question when the build starts
+(after the plan's confirmation, before any site is changed) or takes `--trust-fork`;
+`-y` never approves it; declined or no terminal: `not_approved`, nothing changed.
 
 Every PR (fork or not; open, closed or merged; branch deleted or not) is built
 from GitHub's `refs/pull/<N>/head`, at the head commit resolved before cloning,
@@ -589,6 +591,7 @@ apvm wp delete -s shop --all --exclude akismet --dry-run
 apvm wp install -g qa --zip child.zip --zip parent.zip --activate   # parent activated first
 apvm wp install -s shop --zip backwpup-pro.zip --force -y           # replace files, data kept
 apvm wp install -g qa backwpup 123 --variants pro-en --activate     # build PR 123 once the plan is confirmed (or needs none) and a site acts
+apvm wp install -s shop wp-rocket pr:9172 --trust-fork -y          # a fork PR, unasked (scripts, CI)
 apvm wp ownership -s ftpsite backwpup-pro --fix   # chgrp/chmod as the site's identity
 apvm wp status -g qa backwpup-pro --ownership     # assert ownership (exit 1 if not)
 apvm wp run -s shop -- option get siteurl         # WP-CLI's raw output and exit code
@@ -601,7 +604,7 @@ apvm wp run -g qa -y -- cache flush               # may write: asks, or -y
 | `status` | targets; exactly one of `<SLUG>…`, `--project <NAME>`, `--all [--exclude <SLUG>,…]`; `--expect installed\|absent\|active\|active-network\|inactive`, `--version <VERSION>`, `--variant <VARIANT>`, `--ownership`, `--json`, `-j`/`--jobs <N>` |
 | `is-installed <SLUG>…` | targets; `--quiet` (prints nothing) or `--json` |
 | `is-active <SLUG>…` | targets; `--network` (network-active only), `--quiet` or `--json` |
-| `install` | targets; SOURCES, at least one: `<PLUGIN> <GIT_REF>` (as `build`) with `--variants <V>,…` (required for a plugin with several), `-v`/`--ver <VERSION>`, `--no-cache`, and/or `--zip <FILE>` (repeatable); `--if-installed fail\|skip\|replace\|reinstall` or `--force` (= `replace`); `--activate [--network] [--keep-siblings]`, `--no-health-check`, `--allow-file-mods`; RUN |
+| `install` | targets; SOURCES, at least one: `<PLUGIN> <GIT_REF>` (as `build`) with `--variants <V>,…` (required for a plugin with several), `-v`/`--ver <VERSION>`, `--no-cache`, `--trust-fork`, and/or `--zip <FILE>` (repeatable); `--if-installed fail\|skip\|replace\|reinstall` or `--force` (= `replace`); `--activate [--network] [--keep-siblings]`, `--no-health-check`, `--allow-file-mods`; RUN |
 | `activate` | targets; PLUGINS (as `status`); `--network`, `--keep-siblings`, `--no-health-check`; RUN: `--dry-run`, `-y`/`--yes`, `--json`, `-j`/`--jobs <N>`, `--lock-wait <SECS>` (default 60, 0–86400) |
 | `deactivate` | targets; PLUGINS; `--no-load`; RUN |
 | `uninstall` | targets; PLUGINS; `--allow-file-mods`; RUN |
@@ -742,7 +745,12 @@ confirmation and only when a site runs a step, never with `--dry-run`;
 only then are the config, token and cache touched; its zips live in a
 private temp dir until the apply ends. A failed build changes nothing
 (`build_failed`; `invalid_input` for a missing git reference or an
-unreadable config; `not_approved` for an unapproved fork PR); a `--ver`
+unreadable config); a fork PR not owned by the registry owner asks `[y/N]` when
+the build starts (stdin and stderr terminals; on stderr with `--json`), before
+any site is locked, or builds unasked with `--trust-fork` (needs `<PLUGIN>`;
+`-y` never approves it); declined, no terminal or moved since the yes:
+`not_approved`, nothing changed; a yes logs `build approved: commit <sha7>`;
+a `--ver`
 the build would refuse (other than letters, digits, `.`, `_`, `+`, `-`;
 max 64) is `invalid_input` before any site;
 a temp dir left by Ctrl-C is removed by a later build once a day old. A

@@ -42,7 +42,8 @@ use apvm_sites::ops::plan::{BatchPlan, Bound, Unbound, plan};
 use apvm_sites::ops::report::Report;
 use apvm_sites::remote::SshOptions;
 use apvm_sites::{
-    Fanout, Inventory, SessionOptions, SiteManager, SiteReporter, TargetWarning, Targets, printable,
+    Fanout, Inventory, LogFileReporter, SessionOptions, SiteManager, SiteReporter, TargetWarning,
+    Targets, printable,
 };
 
 use self::confirm::{Confirmation, Gate, reconfirm};
@@ -125,6 +126,13 @@ pub trait Engine {
 
     /// Apply a bound plan (plan §4.4 Applying).
     async fn apply(&self, plan: BatchPlan<Bound>, reporter: &dyn SiteReporter) -> Report;
+
+    /// Take the run log lines [`Self::bind`] produced (`wp install`: an
+    /// approval given at the build's prompt), whether it bound or failed;
+    /// none by default.
+    fn take_log_notes(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// The real [`Engine`]: a [`SiteManager`] over SSH. It binds plans without
@@ -435,8 +443,7 @@ pub async fn run_with<E: Engine>(
             reporters.push(log);
         }
         let reporter = Fanout::new(reporters);
-        let log_path = log.as_ref().map(|log| log.path());
-        plan_and_apply(&job, &engine, console, &reporter, log_path).await
+        plan_and_apply(&job, &engine, console, &reporter, log.as_ref()).await
     };
     if let (Err(failure), Some(log)) = (&finish, &log) {
         log.note(&failure_note(failure));
@@ -497,7 +504,8 @@ fn check_request(job: &Job<'_>, context: &Context<'_>) -> Result<(), Failure> {
 /// * `engine` - Plans and applies
 /// * `console` - Where the plan and the question go
 /// * `reporter` - Receives the events
-/// * `log` - The run log's path, if one is written
+/// * `run_log` - The run log, if one is written (binding's own lines,
+///   [`Engine::take_log_notes`], go there)
 ///
 /// # Errors
 ///
@@ -508,8 +516,9 @@ async fn plan_and_apply<E: Engine>(
     engine: &E,
     console: &mut Console<'_>,
     reporter: &dyn SiteReporter,
-    log: Option<&Path>,
+    run_log: Option<&LogFileReporter>,
 ) -> Result<Finish, Failure> {
+    let log = run_log.map(LogFileReporter::path);
     let plan = engine
         .plan(job.request.clone(), job.options, &job.targets, reporter)
         .await
@@ -534,7 +543,14 @@ async fn plan_and_apply<E: Engine>(
         let report = apvm_core::deploy::unapplied(&plan, reporter);
         return Ok(Finish::Applied(report, PlanRecord::of(&plan)));
     }
-    let bound = engine.bind(plan).await?;
+    let bound = engine.bind(plan).await;
+    if let Some(run_log) = run_log {
+        engine
+            .take_log_notes()
+            .iter()
+            .for_each(|line| run_log.note(line));
+    }
+    let bound = bound?;
     if !confirm_bound(&bound, confirmed.as_ref(), job, console, log)? {
         return Ok(Finish::Aborted);
     }
