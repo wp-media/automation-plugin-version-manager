@@ -125,7 +125,8 @@ pub struct JsInstallBuildOptions {
     /// hex digits) a `ForkNotApproved` rejection gives as `err.commit`.
     /// Passed through unchecked: anything else (a prefix, an older push)
     /// never matches, so the call then rejects with `ForkApprovalStale`.
-    /// Ignored for code from the project repository. Not with
+    /// Ignored for code of the project repository's owner (its own PRs,
+    /// and forks it owns: those need no approval). Not with
     /// `trustFork: true` (`InvalidArg`). `null` is absent.
     pub approved_fork_commit: Option<Either<String, Null>>,
     /// Approve building a fork PR not owned by the project repository's

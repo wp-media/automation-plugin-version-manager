@@ -1,20 +1,23 @@
-//! Whether a [`LocalRepo`] holds the project's own code (plan §4.1, D10).
+//! Whether a [`LocalRepo`] holds the project's own code (plan §4.1, D10),
+//! or code of the registry repository's owner (plan S16).
 //!
 //! Building runs the repository's scripts as the user, so a local build of
-//! code that may not come from the registry repository needs the caller's
-//! approval ([`crate::ensure_local_approved`]). [`LocalRepo::trust`] calls a
-//! repository untrusted when (first match wins):
+//! code that may not come from the registry owner needs the caller's
+//! approval ([`crate::ensure_local_approved`]). A repository is the
+//! owner's when its URL is `github.com/<owner>/<any repo>` (any accepted
+//! form: [`parse_repo_url`]). [`LocalRepo::trust`] calls a repository
+//! untrusted when (first match wins):
 //!
 //! | Check | Reason |
 //! |---|---|
 //! | `remote.origin.url` is not set | [`UntrustedReason::NoOrigin`] |
-//! | `origin` (after `insteadOf`) is not `github.com/<owner>/<repo>` | [`UntrustedReason::ForeignOrigin`] |
-//! | a local branch at the built commit tracks `refs/pull/<N>/head` or `/merge` (`gh pr checkout` of a fork PR that disallows maintainer edits, when the fork isn't already a remote, or by hand) | [`UntrustedReason::PullRequestCheckout`] |
-//! | a local branch at the built commit tracks another remote whose URL (after `insteadOf`) is not the registry repository (incl. `gh pr checkout` of a fork PR that allows maintainer edits or whose fork is already a remote) | [`UntrustedReason::ForeignTracking`] |
+//! | `origin` (after `insteadOf`) is not `github.com/<owner>/*` | [`UntrustedReason::ForeignOrigin`] |
+//! | a local branch at the built commit tracks `refs/pull/<N>/head` or `/merge` (`gh pr checkout` of a fork PR that disallows maintainer edits, when the fork isn't already a remote, or by hand); even in an owner's repository, whose PR refs serve heads written in outside forks | [`UntrustedReason::PullRequestCheckout`] |
+//! | a local branch at the built commit tracks another remote whose URL (after `insteadOf`) is not `github.com/<owner>/*` (incl. `gh pr checkout` of a fork PR that allows maintainer edits or whose fork is already a remote) | [`UntrustedReason::ForeignTracking`] |
 //!
 //! `origin` decides the repository (fork clones usually also have
 //! `upstream` = the registry repository, which is fine to track). The
-//! decisions are pure and git-free ([`parse_repo_url`], [`origin_matches`],
+//! decisions are pure and git-free ([`parse_repo_url`], [`owner_matches`],
 //! [`pr_checkout_for`], [`foreign_tracking_candidates`]); git is only read,
 //! through [`git_in`] (`GIT_OPTIONAL_LOCKS=0`), and any failed read is an
 //! error, never "trusted".
@@ -28,6 +31,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 use super::{LocalRepo, git_in};
+use crate::commands::trust::is_trusted_owner;
 use crate::git::is_full_sha;
 use crate::projects::Project;
 use crate::{Error, Result};
@@ -74,8 +78,8 @@ pub struct UntrustedRepo {
 pub enum UntrustedReason {
     /// No `origin` remote.
     NoOrigin,
-    /// `origin` is not the project's registry repository (or its URL is not
-    /// one of the accepted forms).
+    /// `origin` is not a `github.com` repository of the registry
+    /// repository's owner (or its URL is not one of the accepted forms).
     ForeignOrigin {
         /// `origin`'s URL.
         url: String,
@@ -91,7 +95,8 @@ pub enum UntrustedReason {
         pr: u64,
     },
     /// A local branch at the built commit tracks a remote other than
-    /// `origin` that is not the registry repository (e.g. a fork added with
+    /// `origin` that is not a `github.com` repository of the registry
+    /// repository's owner (e.g. a fork added with
     /// `git remote add`, or what `gh pr checkout` tracks for a fork PR that
     /// allows maintainer edits or whose fork is already a remote).
     ForeignTracking {
@@ -113,7 +118,7 @@ impl fmt::Display for UntrustedReason {
             Self::NoOrigin => f.write_str("has no 'origin' remote"),
             Self::ForeignOrigin { url } => write!(
                 f,
-                "is not a clone of the project's repository (origin: {})",
+                "is not a repository of the project's owner on github.com (origin: {})",
                 printable(url)
             ),
             Self::PullRequestCheckout { branch, pr } => write!(
@@ -127,7 +132,8 @@ impl fmt::Display for UntrustedReason {
                 url,
             } => write!(
                 f,
-                "has branch '{}' tracking remote '{}' ({}), which is not the project's repository",
+                "has branch '{}' tracking remote '{}' ({}), which is not a repository of the \
+                 project's owner on github.com",
                 printable(branch),
                 printable(remote),
                 printable(url)
@@ -152,8 +158,8 @@ impl LocalRepo {
     /// (see the module docs), reading git only.
     ///
     /// # Arguments
-    /// * `project` - The project being built (its `owner`/`repo` name the
-    ///   registry repository).
+    /// * `project` - The project being built (its `owner` is the trusted
+    ///   one).
     /// * `sha` - The full commit SHA to build (from [`LocalRepo::resolve`]).
     ///
     /// # Returns
@@ -173,7 +179,7 @@ impl LocalRepo {
         }
         let url = self.remote_url(ORIGIN).await?;
         let shown = display_url(&url);
-        if !is_registry_url(&url, project) {
+        if !is_trusted_url(&url, project) {
             let reason = UntrustedReason::ForeignOrigin { url: shown.clone() };
             return Ok(self.untrusted(Some(shown), reason));
         }
@@ -208,12 +214,14 @@ impl LocalRepo {
         Ok(None)
     }
 
-    /// The display URL of `remote` when it is not the registry repository.
+    /// The display URL of `remote` when it is not a repository of the
+    /// registry owner ([`is_trusted_url`]).
     /// A name starting with `-` is never passed to git (it would read as an
     /// option): it counts as foreign.
     ///
     /// # Returns
-    /// `Some(url)` for a foreign remote, `None` for the registry repository.
+    /// `Some(url)` for a foreign remote, `None` for a repository of the
+    /// registry owner.
     ///
     /// # Errors
     /// [`Error::Git`] when git fails.
@@ -222,7 +230,7 @@ impl LocalRepo {
             return Ok(Some(display_url(remote)));
         }
         let url = self.remote_url(remote).await?;
-        Ok((!is_registry_url(&url, project)).then(|| display_url(&url)))
+        Ok((!is_trusted_url(&url, project)).then(|| display_url(&url)))
     }
 
     /// [`LocalTrust::Untrusted`] for this repository.
@@ -502,25 +510,27 @@ fn is_name(name: &str) -> bool {
         })
 }
 
-/// Whether the URL `url` names the project's registry repository.
-fn is_registry_url(url: &str, project: &Project) -> bool {
-    origin_matches(parse_repo_url(url).as_ref(), project)
-}
-
-/// Whether `origin` is the project's registry repository:
-/// `github.com/<owner>/<repo>`, ignoring ASCII case. Any other host
-/// (`www.github.com`, GitHub Enterprise, `ssh.github.com`) or an unparsed
-/// URL (`None`) does not match: a false prompt is safe, a false trust is not.
+/// Whether the URL `url` names a `github.com` repository of the registry
+/// repository's owner ([`owner_matches`] of [`parse_repo_url`]).
 ///
 /// # Arguments
-/// * `origin` - `origin` as [`parse_repo_url`] read it.
+/// * `url` - A remote URL as git printed it (after `insteadOf`).
 /// * `project` - The project being built.
-pub(crate) fn origin_matches(origin: Option<&RepoId>, project: &Project) -> bool {
-    origin.is_some_and(|id| {
-        id.host == REGISTRY_HOST
-            && id.owner.eq_ignore_ascii_case(&project.owner)
-            && id.repo.eq_ignore_ascii_case(&project.repo)
-    })
+fn is_trusted_url(url: &str, project: &Project) -> bool {
+    owner_matches(parse_repo_url(url).as_ref(), project)
+}
+
+/// Whether `remote` is a repository of the registry repository's owner:
+/// `github.com/<owner>/<any repo>`, the owner compared ignoring ASCII case
+/// ([`is_trusted_owner`], plan S16). Any other host (`www.github.com`,
+/// GitHub Enterprise, `ssh.github.com`) or an unparsed URL (`None`) does
+/// not match: a false prompt is safe, a false trust is not.
+///
+/// # Arguments
+/// * `remote` - A remote's URL as [`parse_repo_url`] read it.
+/// * `project` - The project being built.
+pub(crate) fn owner_matches(remote: Option<&RepoId>, project: &Project) -> bool {
+    remote.is_some_and(|id| id.host == REGISTRY_HOST && is_trusted_owner(&id.owner, project))
 }
 
 /// The first local branch whose tip is `sha` and that tracks a GitHub PR
@@ -808,7 +818,7 @@ mod tests {
     }
 
     #[test]
-    fn origin_matches_only_the_registry_repository_on_github() {
+    fn owner_matches_only_repositories_of_the_registry_owner_on_github() {
         with_rocket(|rocket| {
             let cases = [
                 (id("github.com", "wp-media", "wp-rocket"), true),
@@ -817,7 +827,7 @@ mod tests {
                     true,
                 ),
                 (id("github.com", "jay23606", "wp-rocket"), false),
-                (id("github.com", "wp-media", "imagify-plugin"), false),
+                (id("github.com", "wp-media", "imagify-plugin"), true),
                 (id("gitlab.com", "wp-media", "wp-rocket"), false),
                 (id("www.github.com", "wp-media", "wp-rocket"), false),
                 (id("github.example.com", "wp-media", "wp-rocket"), false),
@@ -825,10 +835,43 @@ mod tests {
             ];
             for (origin, expected) in cases {
                 assert_eq!(
-                    origin_matches(origin.as_ref(), rocket),
+                    owner_matches(origin.as_ref(), rocket),
                     expected,
                     "{origin:?}"
                 );
+            }
+        });
+    }
+
+    #[test]
+    fn owner_matches_needs_the_exact_owner_on_github_com_in_any_url_form() {
+        with_rocket(|rocket| {
+            let trusted = [
+                "https://github.com/wp-media/other-repo.git",
+                "https://github.com/WP-Media/imagify-plugin",
+                "ssh://git@github.com/wp-media/backwpup-pro.git",
+                "git://github.com/wp-media/x.git",
+                "git@github.com:wp-media/wp-rocket-advisory-fork.git",
+            ];
+            for url in trusted {
+                assert!(is_trusted_url(url, rocket), "{url}");
+            }
+            let untrusted = [
+                "https://github.com/wp-media-x/wp-rocket",
+                "https://github.com/wp-mediax/wp-rocket",
+                "https://github.com/xwp-media/wp-rocket",
+                "https://github.com/wp-medi/wp-rocket",
+                "https://www.github.com/wp-media/wp-rocket",
+                "https://github.example.com/wp-media/wp-rocket",
+                "git@ssh.github.com:wp-media/wp-rocket.git",
+                "https://gitlab.com/wp-media/wp-rocket",
+                "https://evil.com#@github.com/wp-media/wp-rocket",
+                "https://github.com/wp-media",
+                "file:///src/wp-media/wp-rocket",
+                "",
+            ];
+            for url in untrusted {
+                assert!(!is_trusted_url(url, rocket), "{url}");
             }
         });
     }
@@ -1002,7 +1045,7 @@ mod tests {
         };
         assert_eq!(
             foreign.to_string(),
-            "is not a clone of the project's repository (origin: https://x/\\u{1b}[31m)"
+            "is not a repository of the project's owner on github.com (origin: https://x/\\u{1b}[31m)"
         );
         let pr = UntrustedReason::PullRequestCheckout {
             branch: "x\u{7}".into(),
@@ -1020,7 +1063,7 @@ mod tests {
         assert_eq!(
             tracking.to_string(),
             "has branch 'x\\u{7}' tracking remote 'j\\u{7}' (https://github.com/jay/\\u{7}), \
-             which is not the project's repository"
+             which is not a repository of the project's owner on github.com"
         );
     }
 
@@ -1352,6 +1395,97 @@ mod tests {
         assert_eq!(
             trust_of(&dir, "HEAD").await.expect("trust"),
             LocalTrust::Trusted
+        );
+    }
+
+    #[tokio::test]
+    async fn an_origin_of_another_repository_of_the_owner_is_trusted_in_any_form() {
+        // S16: any github.com repository of the registry owner.
+        for origin in [
+            "https://github.com/wp-media/imagify-plugin.git",
+            "ssh://git@github.com/WP-Media/wp-rocket-ghsa-fork.git",
+            "git://github.com/wp-media/other.git",
+            "git@github.com:wp-media/other.git",
+        ] {
+            let dir = repo(Some(origin));
+            assert_eq!(
+                trust_of(&dir, "HEAD").await.expect("trust"),
+                LocalTrust::Trusted,
+                "{origin}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_origin_of_a_lookalike_owner_or_host_is_untrusted() {
+        for origin in [
+            "https://github.com/wp-media-x/wp-rocket.git",
+            "https://github.com/wp-mediax/wp-rocket.git",
+            "https://www.github.com/wp-media/wp-rocket.git",
+            "git@github.example.com:wp-media/wp-rocket.git",
+        ] {
+            let dir = repo(Some(origin));
+            assert!(
+                matches!(
+                    untrusted(&dir, "HEAD").await.reason,
+                    UntrustedReason::ForeignOrigin { .. }
+                ),
+                "{origin}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn insteadof_rewriting_to_another_repository_of_the_owner_is_trusted() {
+        let dir = repo(Some("org:imagify-plugin"));
+        git(
+            dir.path(),
+            &["config", "url.git@github.com:wp-media/.insteadOf", "org:"],
+            DATE,
+        );
+        assert_eq!(
+            trust_of(&dir, "HEAD").await.expect("trust"),
+            LocalTrust::Trusted
+        );
+    }
+
+    #[tokio::test]
+    async fn tracking_another_repository_of_the_owner_is_trusted() {
+        let dir = repo(Some("git@github.com:wp-media/imagify-plugin.git"));
+        git(
+            dir.path(),
+            &[
+                "remote",
+                "add",
+                "adv",
+                "https://github.com/wp-media/wp-rocket-ghsa-fork.git",
+            ],
+            DATE,
+        );
+        track(&dir, "x", "HEAD", "adv");
+        assert_eq!(
+            trust_of(&dir, "HEAD").await.expect("trust"),
+            LocalTrust::Trusted
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pr_checkout_in_another_repository_of_the_owner_is_untrusted() {
+        // An owner's repository serves PR heads written in outside forks.
+        let origin = "git@github.com:wp-media/imagify-plugin.git";
+        let dir = repo(Some(origin));
+        pr_checkout(&dir, "x", "HEAD", "refs/pull/7/head");
+        let got = untrusted(&dir, "HEAD").await;
+        assert_eq!(
+            got.reason,
+            UntrustedReason::PullRequestCheckout {
+                branch: "x".into(),
+                pr: 7
+            }
+        );
+        assert_eq!(
+            got.origin.as_deref(),
+            Some("github.com:wp-media/imagify-plugin.git")
         );
     }
 

@@ -447,8 +447,9 @@ impl Apvm {
     ///   Called with Node.js error-first callback shape:
     ///   `(err, event) => void`, where `event` is a [`JsBuildEvent`].
     ///
-    /// A fork PR builds only when approved (its scripts run on this
-    /// machine): `approvedForkCommit` (that commit) or `trustFork: true`.
+    /// A fork PR not owned by the project repository's owner builds only
+    /// when approved (its scripts run on this machine): `approvedForkCommit`
+    /// (that commit) or `trustFork: true`. One of the owner needs none.
     ///
     /// With `repoPath`, `gitRef` is built from that local repository
     /// (never cached; `includeUncommitted` adds its uncommitted changes);
@@ -543,8 +544,9 @@ impl Apvm {
     ///
     /// (Rejects) as `build()`: `InvalidArg` (unknown project, private repo
     /// without a token, both fork approvals), `GenericFailure` for git,
-    /// build, or I/O errors, and for any fork PR, whatever its approval
-    /// options (fork builds are never cached, so there is nothing to warm).
+    /// build, or I/O errors, and for a fork PR not owned by the project
+    /// repository's owner, whatever its approval options (such builds are
+    /// never cached, so there is nothing to warm).
     ///
     /// # Returns
     ///

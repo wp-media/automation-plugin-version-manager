@@ -55,9 +55,11 @@ Untracked symlinks are skipped; symlinks resolving outside the repository
 refuse the build, committed ones included; assume-unchanged/skip-worktree
 files are built as committed (warning); only committed `.gitattributes` rules
 apply to line endings. Local builds are never cached. A clone whose `origin`
-is missing or not the plugin's repository, or whose built commit is a branch
-tip tracking a PR ref or a non-registry remote, asks first (`--trust-fork`
-skips it); see [SKILL.md](../SKILL.md) for the trust rule and its gaps.
+is missing or not a `github.com` repository of the plugin repository's owner
+(any repository of `wp-media`, any URL form, is trusted), or whose built commit
+is a branch tip tracking a PR ref or a remote that is not such a repository,
+asks first (`--trust-fork` skips it); see [SKILL.md](../SKILL.md) for the trust
+rule and its gaps.
 
 ## Building from other sources
 
@@ -86,8 +88,11 @@ apvm wp install -s <site> --zip ./out/<zip>         # optional: deploy a zip lis
   may still download packages from GitHub), needs no token and never caches
   it: reaching the fork (e.g. as an advisory collaborator) is up to your
   `git clone`.
-- The clone's `origin` is not the plugin's repository, so the build asks first
-  (`… is not a clone of <owner/repo> (origin: <url>)`), and the approved build
+- A clone whose `origin` is a repository of the plugin repository's owner
+  (e.g. a `wp-media` advisory fork) is trusted: no question, credentials kept
+  (unless the built commit's branch tracks a PR ref: that still asks).
+- Any other `origin` is untrusted, so the build asks first
+  (`… is not a repository of <owner> on github.com (origin: <url>)`), and the approved build
   runs without credential variables (`GITHUB_TOKEN`, `GH_TOKEN`,
   `COMPOSER_AUTH`, `NPM_TOKEN`, `NODE_AUTH_TOKEN`, `SSH_AUTH_SOCK`, …): a build
   step that reads one of them (e.g. registry auth set through these variables,
@@ -99,7 +104,7 @@ apvm wp install -s <site> --zip ./out/<zip>         # optional: deploy a zip lis
 - napi: `repoPath` (absolute) with `approvedForkCommit` or `trustFork`.
 
 **A fork PR for `apvm wp install`.** `wp install <PLUGIN> <GIT_REF>` can't
-approve fork code (no `--trust-fork` there; it fails with `not_approved`).
+approve an untrusted fork PR (no `--trust-fork` there; it fails with `not_approved`).
 Build it with `apvm build`, then install the zip (napi's `installBuild()`
 approves it itself: `approvedForkCommit` or `trustFork`):
 
@@ -203,7 +208,14 @@ For PRs it adds the source branch; a PR from a fork shows the fork's
   Reference: PR #1177 (fork: mauroTabsSpaces:develop) @ a219de9
 ```
 
-A fork PR build asks first, even when cached, before anything is cloned or run:
+A PR whose head repository belongs to the registry repository's owner
+(`wp-media`; exact login, case ignored: `wp-media-x` doesn't match), e.g. a
+GitHub Security Advisory temporary fork's PR or another `wp-media` repository,
+is trusted: it builds without asking, with credential variables, and is
+cached like a same-repo PR (its `Reference:` line still says `fork:`, and it is
+still pinned to its resolved head). Any other fork PR, or one whose head
+repository was deleted, is untrusted:
+an untrusted fork PR build asks first, even when cached, before anything is cloned or run:
 building it runs the fork's own npm/composer scripts with your permissions.
 apvm prints `⚠  PR #N comes from a fork (owner/repo), not from <owner/repo>.`,
 what that means and the commit, then `Build it? [y/N]` (default No; only `y`
@@ -211,19 +223,20 @@ or `yes` builds). A yes approves that commit for this run only: if the PR
 moved meanwhile, `PR #N changed since you approved it (abc1234 → def5678);
 run the command again`. Without a terminal (stdin or stderr redirected) it fails with `PR #N is from a
 fork; re-run with --trust-fork to build it`; `--trust-fork` builds without
-asking. An approved fork build runs without credential variables and is
+asking. An approved untrusted fork build runs without credential variables and is
 never stored in the cache (a cached build of its commit is still served).
-`--warm-cache` of a fork PR is therefore refused before any question, whatever
-the cache holds: `Cache error: PR #N comes from a fork (owner:branch); fork
-builds are never cached, so there is nothing to warm: build it instead`.
-`apvm wp install` can't approve: a fork PR there fails with `not_approved`;
+`--warm-cache` of an untrusted fork PR is therefore refused before any question, whatever
+the cache holds: `Cache error: PR #N comes from a fork (owner:branch) not owned by
+the registry owner; such builds are never cached, so there is nothing to warm:
+build it instead`.
+`apvm wp install` can't approve: an untrusted fork PR there fails with `not_approved`;
 build it, then install the zip ([recipe](#building-from-other-sources)).
 
 Every PR (fork or not; open, closed or merged; branch deleted or not) is built
 from GitHub's `refs/pull/<N>/head`, at the head commit resolved before cloning,
 and HEAD is verified after checkout. A same-repo PR pushed to since it was
 resolved builds its new head with a warning (`PR #N moved since it was
-resolved; building its current head <sha>`); a fork PR fails instead (`PR #N:
+resolved; building its current head <sha>`); any fork PR (trusted or not) fails instead (`PR #N:
 the fetched refs/pull/N/head doesn't contain resolved commit <sha> (the PR was
 pushed to, or GitHub hasn't updated the ref yet); …`): only the resolved commit
 is ever built.
