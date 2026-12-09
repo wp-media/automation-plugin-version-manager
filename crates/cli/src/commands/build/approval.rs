@@ -17,10 +17,13 @@ mod local;
 
 use std::fmt;
 use std::future::Future;
-use std::io;
+use std::io::{self, IsTerminal};
 
 use apvm_core::{Error, ForkApproval};
 use apvm_sites::printable;
+
+use crate::color::{self, Color};
+use crate::prompt;
 
 /// Asks a yes/no question: `None` when nobody can be asked (stdin is not a
 /// terminal), else whether the answer is yes (the shape of the inventory
@@ -89,6 +92,25 @@ pub fn ask_if_visible(
         return Ok(None);
     }
     ask(question)
+}
+
+/// The production [`Ask`] of `apvm build` and `apvm wp install`: the
+/// question, in yellow, on stderr, answered on stdin; `None` (nothing
+/// asked) unless stdin and stderr are both terminals ([`ask_if_visible`],
+/// [`prompt::confirm_on_terminal`]), so it never blocks a script or a
+/// pipe.
+///
+/// # Arguments
+///
+/// * `question` - The question
+///
+/// # Errors
+///
+/// Writing the question or reading the answer failed.
+pub fn ask_on_terminal(question: &str) -> io::Result<Option<bool>> {
+    ask_if_visible(io::stderr().is_terminal(), question, |question| {
+        prompt::confirm_on_terminal(&color::paint_stderr(question, Color::Yellow))
+    })
 }
 
 /// What follows an attempt ([`next_step`]).
@@ -459,7 +481,7 @@ fn stale_message(pr: u64, approved: &str, current: Option<&str>) -> String {
 /// # Arguments
 ///
 /// * `commit` - The commit SHA
-fn short(commit: &str) -> String {
+pub fn short(commit: &str) -> String {
     printable(&commit.chars().take(7).collect::<String>())
 }
 

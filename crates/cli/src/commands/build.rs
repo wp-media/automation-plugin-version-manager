@@ -7,10 +7,9 @@
 //! another origin) is built only once the user approves it ([`approval`])
 //! or passes `--trust-fork`. `--repo` builds from a local clone ([`local`]).
 
-mod approval;
+pub(crate) mod approval;
 mod local;
 
-use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -26,7 +25,6 @@ use apvm_core::{
 use apvm_sites::printable;
 
 use crate::color::{self, Color};
-use crate::prompt;
 
 pub use approval::BuildFailure;
 
@@ -135,21 +133,15 @@ pub struct BuildArgs {
     ///
     /// Cannot be combined with `--no-cache` (warming *is* a cache operation). An
     /// output directory is accepted but ignored (with a warning).
-    #[arg(long = "warm-cache", conflicts_with = "no_cache")]
+    // The conflicts live here, not on the shared `--repo`: `apvm wp install`
+    // flattens the same arguments and has no `warm_cache` to name.
+    #[arg(long = "warm-cache", conflicts_with_all = ["no_cache", "repo"])]
     pub warm_cache: bool,
 
-    /// Build code that doesn't come from the registry repository (fork PRs;
-    /// `--repo` clones of another origin) without asking
-    ///
-    /// Without it, apvm shows where such code comes from and its commit, and
-    /// asks `[y/N]` before anything is cloned or run (default No); a yes
-    /// approves that commit only, for this run. Unless stdin and stderr are
-    /// terminals (scripts, CI) nothing is asked, so the build is refused
-    /// unless this flag is passed. Building runs that code's own npm/composer scripts with your
-    /// permissions: it runs without well-known credential variables
-    /// (`GITHUB_TOKEN`, `SSH_AUTH_SOCK`, …), but it is not a sandbox.
-    #[arg(long = "trust-fork")]
-    pub trust_fork: bool,
+    /// Where the code may come from and whether it is trusted
+    /// (`--trust-fork`; shared with `apvm wp install`)
+    #[command(flatten)]
+    pub origin: OriginArgs,
 
     /// Build from this local clone instead of GitHub (never cached)
     ///
@@ -158,7 +150,7 @@ pub struct BuildArgs {
     /// (relative to the current directory): the repository's root is used
     /// and shown. A clone that may not hold the registry repository's code
     /// asks first (see `--trust-fork`). Conflicts with `--warm-cache`.
-    #[arg(long, value_name = "DIR", conflicts_with = "warm_cache")]
+    #[arg(long, value_name = "DIR")]
     pub repo: Option<PathBuf>,
 
     /// With `--repo`: add staged, unstaged and untracked (not ignored)
@@ -171,6 +163,26 @@ pub struct BuildArgs {
     /// `.gitattributes` rules apply to line endings.
     #[arg(long, requires = "repo")]
     pub uncommitted: bool,
+}
+
+/// Where a build's code may come from and whether it is trusted: the
+/// arguments `apvm build` and `apvm wp install <PLUGIN> <GIT_REF>` share
+/// besides [`SourceArgs`] (no conflict here names an argument only one of
+/// them has).
+#[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
+pub struct OriginArgs {
+    /// Build code that doesn't come from the registry repository (fork PRs;
+    /// `--repo` clones of another origin) without asking
+    ///
+    /// Without it, apvm shows where such code comes from and its commit, and
+    /// asks `[y/N]` before anything is cloned or run (default No); a yes
+    /// approves that commit only, for this run. Unless stdin and stderr are
+    /// terminals (scripts, CI) nothing is asked, so the build is refused
+    /// unless this flag is passed. Building runs that code's own npm/composer scripts with your
+    /// permissions: it runs without well-known credential variables
+    /// (`GITHUB_TOKEN`, `SSH_AUTH_SOCK`, …), but it is not a sandbox.
+    #[arg(long = "trust-fork")]
+    pub trust_fork: bool,
 }
 
 /// What one run of `apvm build` builds, fixed before the first attempt and
@@ -390,15 +402,10 @@ impl BuildArgs {
         // root). A blank line is emitted before the results summary instead.
 
         let registry = format!("{}/{}", project.owner, project.repo);
-        let mut ask = |question: &str| {
-            approval::ask_if_visible(std::io::stderr().is_terminal(), question, |question| {
-                prompt::confirm_on_terminal(&color::paint_stderr(question, Color::Yellow))
-            })
-        };
         let result = approval::run_approved(
-            self.trust_fork,
+            self.origin.trust_fork,
             &registry,
-            &mut ask,
+            &mut approval::ask_on_terminal,
             |approval, show_reference| self.attempt(apvm, &job, approval, verbose, show_reference),
         )
         .await?;
@@ -907,7 +914,7 @@ mod tests {
             },
             output: PathBuf::from("."),
             warm_cache: false,
-            trust_fork: false,
+            origin: OriginArgs { trust_fork: false },
             repo: None,
             uncommitted: false,
         }
@@ -1041,7 +1048,10 @@ mod tests {
     fn trust_fork_is_off_by_default_and_combines_with_warm_cache() {
         let cli = WarmTestCli::try_parse_from(["apvm", "wp-rocket", "pr:9172"])
             .expect("a plain build must parse");
-        assert!(!cli.args.trust_fork, "fork PRs are asked about by default");
+        assert!(
+            !cli.args.origin.trust_fork,
+            "fork PRs are asked about by default"
+        );
         let cli = WarmTestCli::try_parse_from([
             "apvm",
             "wp-rocket",
@@ -1050,7 +1060,7 @@ mod tests {
             "--trust-fork",
         ])
         .expect("--trust-fork with --warm-cache must parse");
-        assert!(cli.args.trust_fork && cli.args.warm_cache);
+        assert!(cli.args.origin.trust_fork && cli.args.warm_cache);
     }
 
     #[test]
@@ -1088,7 +1098,7 @@ mod tests {
         ])
         .expect("a local build must parse");
         assert_eq!(cli.args.repo, Some(PathBuf::from("../src/wp-rocket")));
-        assert!(cli.args.uncommitted && cli.args.trust_fork);
+        assert!(cli.args.uncommitted && cli.args.origin.trust_fork);
         assert_eq!(cli.args.output, PathBuf::from("./out"));
         let cli = WarmTestCli::try_parse_from(["apvm", "wp-rocket", "HEAD"])
             .expect("a registry build must parse");

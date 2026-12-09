@@ -5,7 +5,8 @@
 //! apvm wp install TARGETS SOURCES [--if-installed fail|skip|replace|reinstall | --force]
 //!                 [--activate [--network] [--keep-siblings]] [--no-health-check]
 //!                 [--allow-file-mods] RUN
-//! SOURCES (at least one): [<PLUGIN> <GIT_REF> [--variants <V>[,<V>]] [-v|--ver <VERSION>] [--no-cache]]
+//! SOURCES (at least one): [<PLUGIN> <GIT_REF> [--variants <V>[,<V>]] [-v|--ver <VERSION>] [--no-cache]
+//!                          [--trust-fork]]
 //!                         [--zip <FILE>]…
 //! ```
 //!
@@ -14,7 +15,8 @@
 //! variants needs `--variants`), shown as `Source  …`, planned with the
 //! slugs its builder declares, and built only once the plan is confirmed
 //! and some site runs a step ([`build`]: never with `--dry-run`; only
-//! then is apvm's instance made). A zip
+//! then is apvm's instance made; a fork PR asks `[y/N]` then, on a
+//! terminal, unless `--trust-fork`). A zip
 //! of a slug the build installs too is refused before any site.
 //!
 //! Each zip is inspected locally first (plan §6.10: one plugin folder, its
@@ -47,7 +49,7 @@ use self::build::{ApvmPackager, BuildContext, BuildEngine};
 use super::args::{FileModArgs, RunArgs, TargetArgs};
 use super::lifecycle::{self, Job, RunNotes, RunWarning};
 use super::list::Context;
-use crate::commands::build::SourceArgs;
+use crate::commands::build::{OriginArgs, SourceArgs};
 use crate::commands::inventory::{Console, Failure, FlagMap, Terminal, table};
 
 pub mod build;
@@ -96,6 +98,7 @@ impl From<Policy> for IfInstalled {
     mut_arg("pkg_version", |arg| arg.requires("plugin").value_name("VERSION")),
     mut_arg("variants", |arg| arg.requires("plugin").help(VARIANTS_HELP).long_help(None)),
     mut_arg("no_cache", |arg| arg.requires("plugin")),
+    mut_arg("trust_fork", |arg| arg.requires("plugin").help(TRUST_FORK_HELP).long_help(TRUST_FORK_LONG_HELP)),
 )]
 pub struct InstallArgs {
     /// The sites
@@ -106,6 +109,9 @@ pub struct InstallArgs {
     /// site acts; never with `--dry-run`
     #[command(flatten)]
     build: Option<SourceArgs>,
+    /// The build's `--trust-fork` (needs `<PLUGIN>`)
+    #[command(flatten)]
+    origin: OriginArgs,
     /// A plugin zip to install (repeatable); inspected locally before any
     /// site is reached
     #[arg(long = "zip", value_name = "FILE", required_unless_present = "plugin")]
@@ -158,6 +164,22 @@ fn plugin_name(value: &str) -> Result<String, String> {
     }
     Ok(value.to_string())
 }
+
+/// `--trust-fork`'s help in `wp install` (`apvm build`'s names `--repo`,
+/// which `wp install` does not take).
+const TRUST_FORK_HELP: &str = "With <PLUGIN>: build a fork PR without asking (scripts, CI); \
+     -y does not approve it";
+
+/// `--trust-fork`'s long help in `wp install`.
+const TRUST_FORK_LONG_HELP: &str = "With <PLUGIN>: build code that doesn't come from the \
+     plugin's registry repository (a fork PR) without asking (scripts, CI)\n\n\
+     Without it, such a build asks [y/N] once the plan is confirmed and before any site is \
+     changed, showing where the code comes from and its commit; a yes approves that commit \
+     only, for this run. Unless stdin and stderr are terminals nothing is asked and the \
+     install fails (not_approved); -y answers the plan's question, never this one. Building \
+     runs that code's own npm/composer scripts with your permissions: it runs without \
+     well-known credential variables (GITHUB_TOKEN, SSH_AUTH_SOCK, …), but it is not a \
+     sandbox.";
 
 /// `--variants`' help in `wp install` (`apvm build`'s defaults to the
 /// builder's variants; an install never chooses silently, plan §6.9).
@@ -229,7 +251,12 @@ impl InstallArgs {
                 reason: "no apvm instance was given".into(),
             }));
         };
-        Ok(Some(ApvmPackager::new(build, source, self.run.json)))
+        Ok(Some(ApvmPackager::new(
+            build,
+            source,
+            &self.origin,
+            self.run.json,
+        )))
     }
 
     /// Inspect the zips and declare the build (both refused before any
