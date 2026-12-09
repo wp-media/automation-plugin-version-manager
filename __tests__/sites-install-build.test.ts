@@ -120,7 +120,7 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('apvm
       ['empty gitRef', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, gitRef: '' }), /`options\.gitRef` must not be empty$/],
       ['empty version', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, version: '' }), /`options\.version` must not be empty$/],
       ['unsafe version', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, version: '1; touch x' }), /^apvm\.installBuild\(\): `options\.version` must use letters, digits, '\.', '_', '\+' or '-' \(max 64 characters\), got '1; touch x'$/],
-      ['zips (install()’s)', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, zips: ['a.zip'] } as never), /^apvm\.installBuild\(\): unknown field `options\.zips` \(expected ifInstalled, activate, network, keepSiblings, healthCheck, allowFileMods, dryRun, lockWaitSecs, project, gitRef, variants, version, noCache, allowBindConfirmations\)$/],
+      ['zips (install()’s)', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, zips: ['a.zip'] } as never), /^apvm\.installBuild\(\): unknown field `options\.zips` \(expected ifInstalled, activate, network, keepSiblings, healthCheck, allowFileMods, dryRun, lockWaitSecs, project, gitRef, variants, version, noCache, allowBindConfirmations, approvedForkCommit, trustFork\)$/],
       ['variants not a list', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, variants: 'free' } as never), /`options\.variants` must be an array of strings/],
       ['non-boolean noCache', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, noCache: 1 } as never), /`options\.noCache` must be a boolean/],
       ['non-boolean allowBindConfirmations', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, allowBindConfirmations: 'yes' } as never), /`options\.allowBindConfirmations` must be a boolean/],
@@ -135,6 +135,12 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('apvm
       ['unknown variant', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, variants: ['gold'] }), /has no variant 'gold'/],
       ['variant twice', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, variants: ['free', 'free'] }), /variant 'free' is given twice/],
       ['two variants of one slug', 'VariantConflict', () => apvm.installBuild(manager, shop, { ...ok, variants: ['pro-de', 'pro-en'] }, undefined, onBuild), /all install to 'backwpup-pro'/],
+      ['both fork approvals', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, approvedForkCommit: 'c'.repeat(40), trustFork: true }), /^apvm\.installBuild\(\): `approvedForkCommit` and `trustFork: true` cannot be combined/],
+      ['non-string approvedForkCommit', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, approvedForkCommit: 1 } as never), /`options\.approvedForkCommit` must be a string/],
+      ['non-boolean trustFork', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, trustFork: 'yes' } as never), /`options\.trustFork` must be a boolean/],
+      // `null` is absent (`err.commit` of an unknown commit is `null`): not both approvals, so the variant rules are reached.
+      ['null approvedForkCommit beside trustFork', 'VariantConflict', () => apvm.installBuild(manager, shop, { ...ok, variants: ['pro-de', 'pro-en'], approvedForkCommit: null, trustFork: true }, undefined, onBuild), /all install to 'backwpup-pro'/],
+      ['null trustFork beside approvedForkCommit', 'VariantConflict', () => apvm.installBuild(manager, shop, { ...ok, variants: ['pro-de', 'pro-en'], approvedForkCommit: 'c'.repeat(40), trustFork: null }, undefined, onBuild), /all install to 'backwpup-pro'/],
     ];
     for (const [label, code, call, message] of refused) {
       const error = await rejection(call());
