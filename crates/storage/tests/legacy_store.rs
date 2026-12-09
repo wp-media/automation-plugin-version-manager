@@ -54,8 +54,65 @@ fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
-/// A temp copy of fixture `name`; returns the guard and the store dir.
+/// `SQLITE_VERSION_NUMBER` of SQLite 3.53.2, bundled by libsqlite3-sys
+/// 0.38.2 (rusqlite 0.40.2): the old writer the fixtures must come from.
+const OLD_WRITER: u32 = 3_053_002;
+
+/// WAL file header length; each frame then has a 24-byte header + a page.
+const WAL_HEADER_LEN: usize = 32;
+
+/// WAL frame header length (page number, commit size, salts, checksums).
+const WAL_FRAME_HEADER_LEN: usize = 24;
+
+/// The "SQLite version that last wrote this file" stamp a database page 1
+/// carries at bytes 96..100 (big-endian); `None` if `page1` is too short.
+fn writer_stamp(page1: &[u8]) -> Option<u32> {
+    let bytes: [u8; 4] = page1.get(96..100)?.try_into().ok()?;
+    Some(u32::from_be_bytes(bytes))
+}
+
+/// Big-endian `u32` at `offset` of `bytes`; `None` if out of range.
+fn be_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice: [u8; 4] = bytes.get(offset..offset + 4)?.try_into().ok()?;
+    Some(u32::from_be_bytes(slice))
+}
+
+/// Every page-1 image in the WAL file `wal`, oldest first (a reader uses
+/// the newest committed one). Stops at the first incomplete frame.
+fn wal_page1_images(wal: &[u8]) -> Vec<&[u8]> {
+    let Some(page_size) = be_u32(wal, 8).and_then(|size| usize::try_from(size).ok()) else {
+        return Vec::new();
+    };
+    let frame_len = WAL_FRAME_HEADER_LEN + page_size;
+    let frames = wal.get(WAL_HEADER_LEN..).unwrap_or_default();
+    frames
+        .chunks_exact(frame_len)
+        .filter(|frame| be_u32(frame, 0) == Some(1))
+        .map(|frame| &frame[WAL_FRAME_HEADER_LEN..])
+        .collect()
+}
+
+/// Assert committed fixture `dir` was written by [`OLD_WRITER`]: the
+/// `apvm.db` header and, when a `-wal` exists, every page-1 image in it
+/// (the live header a reader sees). Guards against a regenerated fixture
+/// silently testing the new code against itself.
+fn assert_written_by_old_sqlite(dir: &Path) {
+    let db = std::fs::read(dir.join("apvm.db")).expect("read fixture db");
+    assert_eq!(writer_stamp(&db), Some(OLD_WRITER), "apvm.db writer");
+    let Ok(wal) = std::fs::read(dir.join("apvm.db-wal")) else {
+        return;
+    };
+    let pages = wal_page1_images(&wal);
+    assert!(!pages.is_empty(), "fixture WAL carries page 1");
+    for page in pages {
+        assert_eq!(writer_stamp(page), Some(OLD_WRITER), "WAL page 1 writer");
+    }
+}
+
+/// A temp copy of fixture `name` (checked to come from [`OLD_WRITER`]);
+/// returns the guard and the store dir.
 fn copy_of(name: &str) -> (tempfile::TempDir, PathBuf) {
+    assert_written_by_old_sqlite(&fixture(name));
     let root = tempfile::tempdir().expect("tempdir");
     let dir = root.path().join("store");
     copy_dir(&fixture(name), &dir);
@@ -156,6 +213,35 @@ fn assert_writable_and_durable(dir: &Path) {
         .find_by_commit("imagify", "2.3.0", "fedcba9")
         .expect("lookup succeeds");
     assert!(added.is_some(), "new build survives a reopen");
+}
+
+#[test]
+fn writer_stamp_reads_the_big_endian_version_at_offset_96() {
+    let mut page = vec![0_u8; 100];
+    page[96..100].copy_from_slice(&OLD_WRITER.to_be_bytes());
+    assert_eq!(writer_stamp(&page), Some(OLD_WRITER));
+    assert_eq!(writer_stamp(&page[..99]), None, "truncated header");
+}
+
+#[test]
+fn wal_page1_images_keeps_only_complete_page1_frames() {
+    let page_size = 128_usize;
+    let mut wal = vec![0_u8; WAL_HEADER_LEN];
+    wal[8..12].copy_from_slice(&u32::try_from(page_size).expect("small").to_be_bytes());
+    for (number, fill) in [(1_u32, 0xA1_u8), (2, 0xB2), (1, 0xC3)] {
+        let mut frame = vec![0_u8; WAL_FRAME_HEADER_LEN];
+        frame[0..4].copy_from_slice(&number.to_be_bytes());
+        wal.extend(frame);
+        wal.extend(vec![fill; page_size]);
+    }
+    let images = wal_page1_images(&wal);
+    assert_eq!(images.len(), 2);
+    assert!(images[0].iter().all(|&b| b == 0xA1));
+    assert!(images[1].iter().all(|&b| b == 0xC3));
+    // A torn trailing frame is ignored, as SQLite ignores it.
+    wal.extend([0, 0, 0, 1]);
+    assert_eq!(wal_page1_images(&wal).len(), 2);
+    assert!(wal_page1_images(&wal[..8]).is_empty(), "no page size");
 }
 
 #[test]

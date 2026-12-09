@@ -2,3 +2,7 @@
 # Windows checkout with core.autocrlf=true would turn their LF into CRLF, so
 # the parsers would see bytes WP-CLI never printed.
 crates/sites/tests/fixtures/** -text
+
+# Stores written by an older apvm (rusqlite 0.40 / SQLite 3.53.2) are binary
+# test inputs: the on-disk compatibility tests need them byte-exact.
+crates/storage/tests/fixtures/** -text
