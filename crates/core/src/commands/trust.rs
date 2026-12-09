@@ -49,15 +49,16 @@ pub(crate) const CREDENTIAL_ENV_VARS: [&str; 8] = [
 ];
 
 /// Whether, and for which commit, the caller approves building code that
-/// does not come from the project's registry repository: a fork PR, or an
-/// untrusted local repository (`--repo`).
+/// does not come from the registry repository's owner: a fork PR whose
+/// head repository another owner holds, or an untrusted local repository
+/// (`--repo`).
 ///
 /// Set on [`BuildRequest`](crate::BuildRequest) with `.fork_approval(..)`;
 /// checked by the build pipeline before the cache and before anything is
-/// cloned or run. Code from the registry repository needs none.
-/// [`WarmRequest`](crate::WarmRequest) keeps the setter for API
-/// compatibility only: a fork PR warm is always refused with
-/// [`Error::Cache`] (fork builds are never cached).
+/// cloned or run. Code from any `github.com` repository of the registry
+/// owner (plan S16) needs none. [`WarmRequest`](crate::WarmRequest) keeps
+/// the setter for API compatibility only: an untrusted fork PR warm is
+/// always refused with [`Error::Cache`] (such builds are never cached).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum ForkApproval {
     /// Not approved (default): such a build fails with
