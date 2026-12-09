@@ -13,6 +13,7 @@ use crate::build::{BuildRunner, ProducedArtifact};
 use crate::commands::trust;
 use crate::error::{Error, Result};
 use crate::git::BuildWorkspace;
+use crate::projects::Project;
 
 /// A checked-out workspace, ready to build.
 pub(crate) struct CheckedOut<'a> {
@@ -151,6 +152,63 @@ fn deliver(
             artifact
         })
         .collect())
+}
+
+/// Check that the checkout at `checkout` holds `project`'s identity files
+/// ([`Builder::identity_files`]), so another plugin's code is never built
+/// as `project`. Runs after checkout, before any build step: used by local
+/// builds and by builds from another GitHub repository.
+///
+/// # Arguments
+///
+/// * `project` - The registered project being built
+/// * `checkout` - The checked-out repository root
+/// * `at` - Where the files were looked for, ending the "missing" reason
+///   (e.g. a short commit SHA)
+/// * `error` - Builds the caller's error from the reason, a phrase that
+///   follows the repository's name (`is not a <project> repository: …`)
+///
+/// # Errors
+///
+/// `error`'s value when the builder declares no identity files (a builder
+/// can't silently skip the check) or one is missing (not a regular file).
+pub(crate) fn ensure_identity(
+    project: &Project,
+    checkout: &Path,
+    at: &str,
+    error: impl FnOnce(String) -> Error,
+) -> Result<()> {
+    let files = project.builder.identity_files();
+    if files.is_empty() {
+        return Err(error(format!(
+            "can't be checked: the '{}' builder declares no identity files",
+            project.name
+        )));
+    }
+    let missing = missing_files(checkout, &files);
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(error(format!(
+        "is not a {} repository: {} missing at {at}",
+        project.name,
+        missing.join(", ")
+    )))
+}
+
+/// The entries of `files` (repo-relative) that are not regular files under
+/// `root` (symlinks followed).
+///
+/// # Arguments
+///
+/// * `root` - The checked-out repository root
+/// * `files` - Repo-relative paths
+pub(crate) fn missing_files<'f>(root: &Path, files: &[&'f str]) -> Vec<&'f str> {
+    files
+        .iter()
+        .copied()
+        .filter(|file| !root.join(file).is_file())
+        .collect()
 }
 
 /// Resolve the version to build from the builder's [`VersionRequirement`],
@@ -447,6 +505,80 @@ mod tests {
 
         assert!(built.artifacts[0].path.starts_with(workspace.path()));
         assert!(built.artifacts[0].path.exists());
+    }
+
+    /// Declares `identity` as its identity files.
+    struct IdentityBuilder(Vec<&'static str>);
+
+    impl Builder for IdentityBuilder {
+        fn version_requirement(&self) -> VersionRequirement {
+            VersionRequirement::Required
+        }
+        fn identity_files(&self) -> Vec<&'static str> {
+            self.0.clone()
+        }
+        fn setup_commands(&self) -> Vec<BuildStep> {
+            vec![]
+        }
+        fn build_commands(&self, _: &BuildContext, _: &str, _: &[&str]) -> Vec<BuildStep> {
+            vec![]
+        }
+        fn artifacts(&self, _: &BuildContext, _: &str, _: &[&str]) -> Result<Vec<BuildArtifact>> {
+            Ok(vec![])
+        }
+    }
+
+    /// `ensure_identity` of a project `p` declaring `identity`, over a
+    /// checkout holding `plugin.php` and a `dir.php` directory; the error
+    /// is the reason, wrapped.
+    fn identity(identity: Vec<&'static str>) -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("plugin.php"), "x").unwrap();
+        std::fs::create_dir(dir.path().join("dir.php")).unwrap();
+        let project = Project {
+            name: "p".to_string(),
+            repo_url: "https://github.com/o/r.git".to_string(),
+            owner: "o".to_string(),
+            repo: "r".to_string(),
+            default_branch: "main".to_string(),
+            is_private: false,
+            has_releases: false,
+            builder: Box::new(IdentityBuilder(identity)),
+        };
+        ensure_identity(&project, dir.path(), "abc1234", |reason| {
+            Error::Build(format!("<{reason}>"))
+        })
+    }
+
+    #[test]
+    fn the_identity_files_must_all_be_regular_files() {
+        assert!(identity(vec!["plugin.php"]).is_ok());
+        let err = identity(vec!["plugin.php", "dir.php", "gone.php"]).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Build error: <is not a p repository: dir.php, gone.php missing at abc1234>"
+        );
+    }
+
+    #[test]
+    fn a_builder_without_identity_files_is_never_checked_as_passed() {
+        let err = identity(vec![]).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Build error: <can't be checked: the 'p' builder declares no identity files>"
+        );
+    }
+
+    #[test]
+    fn missing_files_lists_what_is_not_a_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("plugin.php"), "x").unwrap();
+        std::fs::create_dir(dir.path().join("dir.php")).unwrap();
+
+        let missing = missing_files(dir.path(), &["plugin.php", "dir.php", "gone.php"]);
+
+        assert_eq!(missing, ["dir.php", "gone.php"]);
+        assert!(missing_files(dir.path(), &["plugin.php"]).is_empty());
     }
 
     #[test]

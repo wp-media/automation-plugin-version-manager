@@ -141,6 +141,7 @@ fn output_with(artifacts: Vec<ProducedArtifact>) -> BuildOutput {
         branch: "develop".into(),
         version_override: None,
         local: None,
+        from_repo: None,
     }
 }
 
@@ -648,6 +649,42 @@ fn the_build_carries_the_request_local_source() {
         .local(Some(LocalSource::new("/src/solo")))
         .local(None);
     assert_eq!(build_request(&cleared, &selection, dir).local, None);
+}
+
+#[test]
+fn the_build_carries_the_request_other_repository() {
+    let dir = Path::new("/private/out");
+    let selection = select_in(&solo_hints(), "solo", &["only"]).expect("ok");
+    let plain = BuildPackageRequest::new("solo", "pr:7");
+    assert_eq!(plain.from_repo, None);
+    assert_eq!(build_request(&plain, &selection, dir).from_repo, None);
+    let repo = GitHubRepo::parse("o/r").unwrap();
+    let request = BuildPackageRequest::new("solo", "pr:7").from_repo(Some(repo.clone()));
+    assert_eq!(request.from_repo.as_ref(), Some(&repo));
+    assert_eq!(
+        build_request(&request, &selection, dir).from_repo,
+        Some(repo)
+    );
+}
+
+#[test]
+fn the_log_line_names_another_repository_only_when_set() {
+    let base = "build: project imagify ref 'pr:7' variants - version - no-cache no";
+    let request = |repo: Option<&str>| {
+        BuildPackageRequest::new("imagify", "pr:7")
+            .from_repo(repo.map(|r| GitHubRepo::parse(r).unwrap()))
+    };
+    assert_eq!(request(None).log_line(), base);
+    assert_eq!(
+        request(Some("Some-One/imagify.ghsa_1")).log_line(),
+        format!("{base} repo 'Some-One/imagify.ghsa_1'")
+    );
+    // After the approval, as typed (a trailing `.git` dropped).
+    let approved = request(Some("o/r.git")).fork_approval(ForkApproval::Any);
+    assert_eq!(
+        approved.log_line(),
+        format!("{base} approval any repo 'o/r'")
+    );
 }
 
 #[test]

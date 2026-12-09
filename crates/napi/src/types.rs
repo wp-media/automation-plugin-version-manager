@@ -1288,6 +1288,7 @@ mod tests {
             branch: "develop".to_string(),
             version_override: None,
             local: None,
+            from_repo: None,
         }
     }
 

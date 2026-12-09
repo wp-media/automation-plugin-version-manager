@@ -4,6 +4,8 @@ mod build;
 mod build_target;
 mod cache;
 mod checked_out;
+mod checkout;
+mod from_repo;
 mod local_build;
 pub(crate) mod trust;
 
@@ -11,5 +13,6 @@ pub use build::{
     BuildCommand, BuildMetadata, BuildOutput, BuildRequest, SAFE_VERSION_CHARS, SourceArtifact,
     WarmRequest, is_safe_version,
 };
+pub use from_repo::is_release_ref;
 pub use local_build::{LocalOrigin, LocalSource};
 pub use trust::{ForkApproval, ensure_fork_approved, ensure_local_approved};

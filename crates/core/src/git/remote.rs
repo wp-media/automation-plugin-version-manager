@@ -149,6 +149,13 @@ impl RemoteGit {
         }
     }
 
+    /// Test seam: the token this client holds (what it sends to HTTPS
+    /// remotes), so callers' tests check what was really handed over.
+    #[cfg(test)]
+    pub(crate) fn token(&self) -> Option<&str> {
+        self.token.as_deref()
+    }
+
     /// The remote URL this client queries (token-free).
     pub fn url(&self) -> &str {
         &self.url

@@ -47,6 +47,7 @@ use crate::build::ProducedArtifact;
 use crate::build::progress::ProgressReporter;
 use crate::commands::{BuildOutput, BuildRequest, ForkApproval, LocalSource};
 use crate::error::{Error, Result};
+use crate::git::GitHubRepo;
 use crate::projects::ProjectRegistry;
 
 mod private_dir;
@@ -475,6 +476,11 @@ pub struct BuildPackageRequest {
     /// [`Self::fork_approval`], never cached). The repository is opened
     /// when the build starts. Default `None`.
     pub local: Option<LocalSource>,
+    /// Build from this github.com repository instead of the registry
+    /// repository (as [`BuildRequest::from_repo`]: no `release:`, pinned
+    /// checkouts, never cached; another owner's repository is gated by
+    /// [`Self::fork_approval`]). Default `None`.
+    pub from_repo: Option<GitHubRepo>,
 }
 
 impl BuildPackageRequest {
@@ -494,6 +500,7 @@ impl BuildPackageRequest {
             no_cache: false,
             fork_approval: ForkApproval::Deny,
             local: None,
+            from_repo: None,
         }
     }
 
@@ -535,16 +542,26 @@ impl BuildPackageRequest {
         self
     }
 
+    /// Build from another github.com repository (see
+    /// [`BuildRequest::from_repo`]); `None` (the default) clones the
+    /// registry repository.
+    #[must_use]
+    pub fn from_repo(mut self, repo: Option<GitHubRepo>) -> Self {
+        self.from_repo = repo;
+        self
+    }
+
     /// The run log's line for this build: `build: project <p> ref '<ref>'
     /// variants <v,…|-> version '<v>'|- no-cache <yes|no>`, then
     /// ` approval any` or ` approval commit <sha7>` when approved (a value
     /// that is no full SHA quoted, cut at 64 characters; with `Deny` the
     /// line is unchanged, S15), then ` local '<dir>'[ +uncommitted]` for a
     /// local build (the directory as given, cut at 256 characters: front
-    /// ends pass its absolute root). Typed text is escaped, and the reference, version and
-    /// directory are quoted ([`log_quoted`]): they may hold spaces or
-    /// words such as ` no-cache yes`, which must not pass for another
-    /// field.
+    /// ends pass its absolute root), then ` repo '<owner/repo>'` for a
+    /// build from another repository (as typed). Typed text is escaped,
+    /// and the reference, version, directory and repository are quoted
+    /// ([`log_quoted`]): they may hold spaces or words such as
+    /// ` no-cache yes`, which must not pass for another field.
     pub fn log_line(&self) -> String {
         let variants = if self.variants.is_empty() {
             "-".to_string()
@@ -555,8 +572,13 @@ impl BuildPackageRequest {
         let no_cache = if self.no_cache { "yes" } else { "no" };
         let approval = approval_log(&self.fork_approval).unwrap_or_default();
         let local = self.local.as_ref().map(local_log).unwrap_or_default();
+        let repo = self
+            .from_repo
+            .as_ref()
+            .map(|repo| format!(" repo {}", log_quoted(&repo.full_name())))
+            .unwrap_or_default();
         format!(
-            "build: project {} ref {} variants {variants} version {version} no-cache {no_cache}{approval}{local}",
+            "build: project {} ref {} variants {variants} version {version} no-cache {no_cache}{approval}{local}{repo}",
             printable(&self.project),
             log_quoted(&self.git_ref),
         )
@@ -1184,8 +1206,8 @@ pub fn unapplied<S>(plan: &BatchPlan<S>, reporter: &dyn SiteReporter) -> Report 
 }
 
 /// The build request of `request` into `dir`: the variants only for a
-/// project with several (a builder with fewer ignores them); the approval
-/// and the local source passed on as given.
+/// project with several (a builder with fewer ignores them); the
+/// approval, the local source and the other repository passed on as given.
 ///
 /// # Arguments
 ///
@@ -1199,6 +1221,7 @@ fn build_request(request: &BuildPackageRequest, selection: &Selection, dir: &Pat
         .no_cache(request.no_cache)
         .fork_approval(request.fork_approval.clone())
         .local(request.local.clone())
+        .from_repo(request.from_repo.clone())
 }
 
 /// Turn a finished build in `dir` into its declared packages (plan §4.4

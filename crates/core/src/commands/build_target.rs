@@ -5,10 +5,18 @@
 //! clone URL, default branch, visibility and release support. A registry
 //! build's target mirrors its [`Project`] ([`BuildTarget::registry`]); a
 //! later source (another GitHub repository) swaps the target without
-//! touching the registered project, which keeps the name and builder.
+//! touching the registered project, which keeps the name and builder
+//! ([`BuildTarget::from_repo`]).
 
+use crate::commands::trust;
 use crate::error::{Error, Result};
+use crate::git::ResolvedRef;
+use crate::github::RepoMeta;
 use crate::projects::Project;
+
+/// The base of every clone URL of another repository: github.com over
+/// HTTPS only (plan S7), so no host choice reaches git or the token.
+const GITHUB_GIT_BASE: &str = "https://github.com/";
 
 /// Where a build fetches, resolves and clones its code from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,8 +38,8 @@ pub(crate) struct BuildTarget {
     pub(crate) other_repo: Option<OtherRepo>,
 }
 
-/// A build target that is not the project's registry repository (set by
-/// the `from_repo` pipeline, build-sources P3.4).
+/// A build target that is not the project's registry repository
+/// ([`BuildTarget::from_repo`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OtherRepo {
     /// The repository as `owner/repo`.
@@ -56,6 +64,77 @@ impl BuildTarget {
             has_releases: project.has_releases,
             other_repo: None,
         }
+    }
+
+    /// The target of a build from another GitHub repository: everything
+    /// comes from GitHub's metadata, never from the typed name (plan S7,
+    /// S8, S10). The clone URL is `https://github.com/<full_name>.git`, the
+    /// default branch and visibility are GitHub's, releases never apply
+    /// (S11), and the repository is trusted only when its canonical owner
+    /// is the registry repository's ([`trust::is_trusted_owner`], S16): a
+    /// repository transferred out of that owner is untrusted at once.
+    ///
+    /// # Arguments
+    ///
+    /// * `meta` - GitHub's metadata of the repository (canonical name)
+    /// * `project` - The registered project being built
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidSourceRepo`] when the canonical name is the
+    /// project's own repository (ASCII case ignored): a registry build,
+    /// which must not run as an uncached, pinned other-repository build.
+    pub(crate) fn from_repo(meta: &RepoMeta, project: &Project) -> Result<Self> {
+        let name = &meta.full_name;
+        if name.eq_ignore_case(&project.owner, &project.repo) {
+            return Err(Error::InvalidSourceRepo(format!(
+                "Repository '{name}' is the {} project's own repository: drop --from-repo to \
+                 build from it",
+                project.name
+            )));
+        }
+        Ok(Self {
+            owner: name.owner().to_string(),
+            repo: name.repo().to_string(),
+            repo_url: format!("{GITHUB_GIT_BASE}{name}.git"),
+            default_branch: meta.default_branch.clone(),
+            is_private: meta.private,
+            has_releases: false,
+            other_repo: Some(OtherRepo {
+                full_name: name.full_name(),
+                trusted: trust::is_trusted_owner(name.owner(), project),
+            }),
+        })
+    }
+
+    /// Whether a build of `resolved` on this target may use the cache
+    /// after checkout (partial reuse) and be stored in it: never for
+    /// another repository, trusted or not (plan S9), nor for an untrusted
+    /// fork PR ([`trust::is_cacheable`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `resolved` - The reference being built
+    pub(crate) fn caches(&self, resolved: &ResolvedRef) -> bool {
+        trust::is_cacheable(resolved) && self.other_repo.is_none()
+    }
+
+    /// Whether the build commands run without the credential variables
+    /// ([`trust::CREDENTIAL_ENV_VARS`]): for an untrusted fork PR
+    /// ([`trust::strips_credentials`]) and for any repository of an
+    /// untrusted owner (plan S12), approved or not.
+    ///
+    /// # Arguments
+    ///
+    /// * `resolved` - The reference being built
+    pub(crate) fn strips_credentials(&self, resolved: &ResolvedRef) -> bool {
+        trust::strips_credentials(resolved) || self.other_repo.as_ref().is_some_and(|o| !o.trusted)
+    }
+
+    /// The canonical `owner/repo` of another repository, for
+    /// `BuildOutput::from_repo`; `None` for a registry build.
+    pub(crate) fn other_repo_name(&self) -> Option<String> {
+        self.other_repo.as_ref().map(|o| o.full_name.clone())
     }
 
     /// The token git operations on this target authenticate with: only for
@@ -175,6 +254,137 @@ mod tests {
             other => panic!("expected PrivateRepoNoToken, got {other:?}"),
         }
         assert!(private.ensure_token(Some("ghp_x")).is_ok());
+    }
+
+    /// GitHub's metadata of `full_name`.
+    fn meta(full_name: &str, private: bool, default_branch: &str) -> RepoMeta {
+        RepoMeta {
+            full_name: crate::git::GitHubRepo::parse(full_name).unwrap(),
+            private,
+            default_branch: default_branch.to_string(),
+        }
+    }
+
+    /// A resolved reference, from an untrusted fork PR when `fork` is set.
+    fn resolved(fork: bool) -> ResolvedRef {
+        ResolvedRef {
+            input: "pr:7".to_string(),
+            source: crate::git::RefSource::PullRequest(7),
+            git_ref: "feature".to_string(),
+            commit_sha: Some("a".repeat(40)),
+            fork: fork.then(|| crate::git::ForkInfo {
+                head_repo: Some("jay/fork".to_string()),
+                head_label: Some("jay:feature".to_string()),
+                trusted_owner: false,
+            }),
+        }
+    }
+
+    #[test]
+    fn from_repo_takes_everything_from_githubs_metadata() {
+        let target = BuildTarget::from_repo(
+            &meta("Someone/the-fork", true, "dev/x"),
+            &project(false, true),
+        )
+        .unwrap();
+        assert_eq!(
+            target,
+            BuildTarget {
+                owner: "Someone".to_string(),
+                repo: "the-fork".to_string(),
+                repo_url: "https://github.com/Someone/the-fork.git".to_string(),
+                default_branch: "dev/x".to_string(),
+                is_private: true,
+                has_releases: false,
+                other_repo: Some(OtherRepo {
+                    full_name: "Someone/the-fork".to_string(),
+                    trusted: false,
+                }),
+            }
+        );
+        // A private target gets the token for git, a public one never does,
+        // whatever the registry project's visibility.
+        assert_eq!(target.git_token(Some("ghp_x")), Some("ghp_x"));
+        let public = BuildTarget::from_repo(&meta("o/r", false, "main"), &project(true, false));
+        assert_eq!(public.unwrap().git_token(Some("ghp_x")), None);
+    }
+
+    #[test]
+    fn from_repo_trusts_only_the_registry_owner_by_its_canonical_name() {
+        for (full_name, trusted) in [
+            ("the-owner/ghsa-fork", true),
+            ("THE-OWNER/other", true),
+            ("the-owner-x/repo", false),
+            ("someone/the-repo", false),
+        ] {
+            let target =
+                BuildTarget::from_repo(&meta(full_name, false, "main"), &project(false, false))
+                    .unwrap();
+            let other = target.other_repo.expect("another repository");
+            assert_eq!(other.trusted, trusted, "{full_name}");
+            assert_eq!(other.full_name, full_name);
+        }
+    }
+
+    #[test]
+    fn from_repo_refuses_the_registry_repository_in_any_case() {
+        for full_name in ["the-owner/the-repo", "The-Owner/THE-REPO"] {
+            let err =
+                BuildTarget::from_repo(&meta(full_name, false, "main"), &project(false, false))
+                    .unwrap_err();
+            let Error::InvalidSourceRepo(message) = &err else {
+                panic!("expected InvalidSourceRepo, got {err:?}");
+            };
+            assert_eq!(
+                *message,
+                format!(
+                    "Repository '{full_name}' is the name project's own repository: drop \
+                     --from-repo to build from it"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn another_repository_is_never_cached_and_named() {
+        let registry = BuildTarget::registry(&project(false, false));
+        assert!(registry.caches(&resolved(false)));
+        assert!(!registry.caches(&resolved(true)), "untrusted fork PR");
+        assert_eq!(registry.other_repo_name(), None);
+        for trusted in [true, false] {
+            let mut other = registry.clone();
+            other.other_repo = Some(OtherRepo {
+                full_name: "o/r".to_string(),
+                trusted,
+            });
+            assert!(!other.caches(&resolved(false)), "trusted: {trusted}");
+            assert_eq!(other.other_repo_name().as_deref(), Some("o/r"));
+        }
+    }
+
+    #[test]
+    fn credentials_are_stripped_for_untrusted_code_only() {
+        let registry = BuildTarget::registry(&project(false, false));
+        assert!(!registry.strips_credentials(&resolved(false)));
+        assert!(registry.strips_credentials(&resolved(true)));
+        let mut other = registry.clone();
+        other.other_repo = Some(OtherRepo {
+            full_name: "o/r".to_string(),
+            trusted: true,
+        });
+        assert!(!other.strips_credentials(&resolved(false)), "trusted owner");
+        assert!(
+            other.strips_credentials(&resolved(true)),
+            "its untrusted fork PR"
+        );
+        other.other_repo = Some(OtherRepo {
+            full_name: "o/r".to_string(),
+            trusted: false,
+        });
+        assert!(
+            other.strips_credentials(&resolved(false)),
+            "untrusted owner"
+        );
     }
 
     #[test]

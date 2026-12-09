@@ -553,10 +553,29 @@ pub(crate) fn is_not_found(error: &Error) -> bool {
     )
 }
 
+/// Whether `name` holds a character that hides or reorders text on a
+/// terminal: any control character (C0 or C1) or a Unicode bidirectional
+/// format character (marks, embeddings, overrides, isolates).
+///
+/// # Arguments
+///
+/// * `name` - Text from GitHub, e.g. a branch name
+fn has_hidden_chars(name: &str) -> bool {
+    name.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                u32::from(c),
+                0x061C | 0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069
+            )
+    })
+}
+
 /// Map octocrab's repository payload onto [`RepoMeta`], failing closed:
 /// a missing `full_name`, `private` or `default_branch`, a `full_name`
 /// [`GitHubRepo::parse`] refuses, or a `default_branch` that is not a valid
-/// branch name ([`is_ref_name`]) is an [`Error::Git`]. Pure (no I/O).
+/// branch name ([`is_ref_name`]) or holds a control or bidirectional
+/// format character ([`has_hidden_chars`]) is an [`Error::Git`]. Pure (no
+/// I/O).
 ///
 /// # Arguments
 ///
@@ -579,7 +598,7 @@ fn repo_meta_from(found: octocrab::models::Repository, asked: &GitHubRepo) -> Re
     let default_branch = found
         .default_branch
         .ok_or_else(|| unexpected("no default_branch".into()))?;
-    if !is_ref_name(&default_branch) {
+    if !is_ref_name(&default_branch) || has_hidden_chars(&default_branch) {
         return Err(unexpected(format!(
             "default_branch '{}' is not a valid branch name",
             apvm_sites::printable_clipped(&default_branch)
@@ -1066,6 +1085,45 @@ mod tests {
             let error = lookup(200, &body).await.expect_err("refused");
             assert!(matches!(error, Error::Git(_)), "{error:?}");
             assert!(error.to_string().contains(expected), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_default_branch_with_hidden_characters_is_refused() {
+        // Valid git branch names, but they hide or reorder text when shown.
+        for (raw, shown) in [
+            ("a\\u202eb", "a\\u{202e}b"),
+            ("a\\u2066b", "a\\u{2066}b"),
+            ("a\\u200fb", "a\\u{200f}b"),
+            ("a\\u0085b", "a\\u{85}b"),
+        ] {
+            let body = format!(
+                r#"{{"id":1,"name":"r","url":"https://api.github.com/repos/o/r","full_name":"o/r","private":false,"default_branch":"{raw}"}}"#
+            );
+            let error = lookup(200, &body).await.expect_err("refused");
+            assert!(matches!(error, Error::Git(_)), "{error:?}");
+            assert!(
+                error.to_string().contains(&format!(
+                    "default_branch '{shown}' is not a valid branch name"
+                )),
+                "{error}"
+            );
+        }
+        // Control: non-ASCII letters stay valid.
+        let body = r#"{"id":1,"name":"r","url":"https://api.github.com/repos/o/r","full_name":"o/r","private":false,"default_branch":"café"}"#;
+        assert!(lookup(200, body).await.expect("ok").is_some());
+    }
+
+    #[test]
+    fn hidden_characters_are_controls_and_bidi_formats_only() {
+        for c in [
+            '\u{1b}', '\u{85}', '\u{202a}', '\u{202e}', '\u{2066}', '\u{2069}', '\u{61c}',
+            '\u{200e}', '\u{200f}',
+        ] {
+            assert!(has_hidden_chars(&format!("x{c}y")), "{c:?}");
+        }
+        for name in ["develop", "feature/é", "中文", "a-b_c.d"] {
+            assert!(!has_hidden_chars(name), "{name}");
         }
     }
 
