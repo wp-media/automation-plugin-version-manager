@@ -868,7 +868,8 @@ pub struct BuildOptions {
     /// resolved there (`branch:`/`tag:`/`commit:` prefixes, or a bare
     /// name, `HEAD`, `HEAD~2`, `origin/x`, a SHA; no `pr:`/`release:`).
     /// Never cached (`noCache` is irrelevant). A repository whose `origin`
-    /// is not the project's repository, or whose branch at the built
+    /// is not a GitHub repository of the project repository's owner (any
+    /// of its repositories is trusted), or whose branch at the built
     /// commit tracks a PR or a foreign remote, rejects with
     /// `LocalRepoNotTrusted` (`err.repoPath`, `err.origin`, `err.reason`:
     /// `'noOrigin' | 'foreignOrigin' | 'pullRequestCheckout' |

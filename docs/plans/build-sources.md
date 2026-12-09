@@ -122,16 +122,8 @@ Order and dependencies (each phase header repeats its own):
 ### P1 — Owner trust (P1.0) and B: fork approval for install builds
 
 #### P1.0 — Core: owner trust (S16) · S · medium · Depends: P0 · Parallel: P1.1, P3.1, P3.2
-- **Goal:** code from any `github.com/<registry owner>/*` repo builds without approval on every existing path (`apvm build`, napi `build`/`warmCache`, `--repo`).
-- **How:**
-  - `trust::is_trusted_owner(owner: &str, project: &Project) -> bool` (pure; empty → false) and `owner_of(full_name) -> Option<&str>` (exactly one `/`, both parts non-empty; else `None` → untrusted).
-  - `ForkInfo` gains `pub trusted_owner: bool` (`false` from `from_pull_request`). `BuildCommand::execute` sets it right after resolving, before `refuse_fork_warm` and `ensure_fork_approved` (one helper, `mark_trusted_owner(&mut ResolvedRef, &Project)`). `ensure_fork_approved`, `strips_credentials`, `is_cacheable`, `refuse_fork_warm`: a fork with `trusted_owner` counts as no fork. `checkout_resolved`'s `is_fork` (strict PR checkout) is unchanged. The CLI `Reference:` line keeps `(fork: …)`.
-  - Local: `origin_matches` → `owner_matches` (host + owner); `is_registry_url` → `is_trusted_url`; module-doc table; `UntrustedReason` and CLI `approval/local.rs` texts say "not a repository of <owner> on github.com" instead of "not a clone of <owner/repo>". `PullRequestCheckout` unchanged.
-- **Edge cases:** head owner case differs (`WP-Media`) → trusted; `wp-media-x/…`, `wp-mediax`, deleted fork → untrusted; local origin `git@github.com:wp-media/other.git`, `ssh://…`, `git://…`, `insteadOf`-rewritten → trusted; `www.github.com`/GHE → untrusted; trusted origin + branch tracking `refs/pull/N/head` → untrusted.
-- **Intended test changes:** see §4 (P1.0).
-- **Tests:** `is_trusted_owner`/`owner_of` tables; gate, `strips_credentials`, `is_cacheable`, `refuse_fork_warm` with trusted/untrusted forks; `mark_trusted_owner`; a hermetic build of a same-owner fork PR with `Deny` builds, keeps credential vars and stores a cache row, while another owner's is refused before clone; local trust e2e (`tests/local_build_e2e.rs` helpers): another org repo as origin/tracking → trusted, PR-ref tracking → untrusted.
-- **Docs:** `crates/core/README.md`, `SKILL.md` + `references/git-refs.md` (fork and local-trust sections), `crates/cli/README.md`, `crates/napi/README.md` (trust wording).
-
+- **Done (2026-12-09):** `commands/trust.rs`: `is_trusted_owner`, `owner_of`, `mark_trusted_owner`, `untrusted_fork` (all `pub(crate)`); `ForkInfo.trusted_owner` (public field, `false` from `from_pull_request`); `BuildCommand::execute` calls `mark_trusted_owner` right after `resolve_reference` (P3.4 must call it on its target too, then `ensure_source_repo_approved`). `ensure_fork_approved` still refuses fork details on a non-PR ref before checking `trusted_owner`. Local: `owner_matches`/`is_trusted_url`. Fake GitHub: `github::fake::client_answering_json(&json)` (200 + one body for every request; enough for a `pr:N` build), used by `commands/build/owner_trust_tests.rs` (Unix).
+- Untrusted-reason texts now read "is not a repository of <owner> on github.com" (CLI; core: "of the project's owner"); the message asserts changed with them (approved edit).
 
 #### P1.1 — Core: approval on `BuildPackageRequest`, `not_approved` code · S · easy · Depends: P0 · Parallel: P3.1, P3.2
 - **Goal:** the install path can carry an approval; refusals get their own code.

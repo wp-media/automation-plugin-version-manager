@@ -776,10 +776,12 @@ pub(super) fn short_sha(sha: &str) -> &str {
     sha.get(..7).unwrap_or(sha)
 }
 
-/// Refuse to warm the cache with a fork PR, before the trust gate: fork
-/// builds are never stored ([`trust::is_cacheable`]), so a fork warm gains
-/// nothing (anything cached at its commit came from a non-fork build) and
-/// asking for an approval first would only lead to this refusal.
+/// Refuse to warm the cache with an untrusted fork PR, before the trust
+/// gate: such builds are never stored ([`trust::is_cacheable`]), so the
+/// warm gains nothing (anything cached at its commit came from a trusted
+/// build) and asking for an approval first would only lead to this
+/// refusal. A fork of the registry owner ([`trust::untrusted_fork`]) warms
+/// like a same-repo PR.
 ///
 /// # Arguments
 ///
@@ -788,10 +790,10 @@ pub(super) fn short_sha(sha: &str) -> &str {
 ///
 /// # Errors
 ///
-/// [`Error::Cache`] naming the PR and the fork when warming a fork PR;
-/// `Ok(())` otherwise.
+/// [`Error::Cache`] naming the PR and the fork when warming an untrusted
+/// fork PR; `Ok(())` otherwise.
 fn refuse_fork_warm(resolved: &ResolvedRef, warm_cache: bool) -> Result<()> {
-    let Some(fork) = resolved.fork.as_ref().filter(|_| warm_cache) else {
+    let Some(fork) = trust::untrusted_fork(resolved).filter(|_| warm_cache) else {
         return Ok(());
     };
     // Escaped: the label and repo come from GitHub.
@@ -990,16 +992,19 @@ impl<'a> BuildCommand<'a> {
     ///    (all fail-fast, before any network or git work).
     /// 2. Early GitHub resolution (`try_early_resolve_github_ref`).
     /// 3. Release refs short-circuit to `download_release`.
-    /// 4. Reference resolution (`resolve_reference`), reported as
-    ///    [`BuildEvent::ReferenceResolved`]; a fork PR warm is refused here
-    ///    (fork builds are never cached), then the trust gate
-    ///    ([`ensure_fork_approved`] with the request's [`ForkApproval`]): an
-    ///    unapproved fork PR stops here, before the cache.
+    /// 4. Reference resolution (`resolve_reference`); a fork PR of the
+    ///    registry owner is marked trusted (`trust::mark_trusted_owner`,
+    ///    plan S16: it then builds as a same-repo PR, but its checkout stays
+    ///    pinned). Reported as [`BuildEvent::ReferenceResolved`]; an
+    ///    untrusted fork PR warm is refused here (such builds are never
+    ///    cached), then the trust gate ([`ensure_fork_approved`] with the
+    ///    request's [`ForkApproval`]): an unapproved untrusted fork PR stops
+    ///    here, before the cache.
     /// 5. Pre-clone cache fast path (`try_cache_fast_path`) — a full hit
     ///    returns here without cloning.
     /// 6. Clone → checkout → build → collect (`run_clone_build`), which also
     ///    does post-checkout partial reuse and best-effort cache warming (both
-    ///    skipped for an approved fork PR, which is never cached).
+    ///    skipped for an approved untrusted fork PR, which is never cached).
     ///
     /// A request with [`BuildRequest::local`] leaves after step 1 for the
     /// local-repository pipeline (`local_build::run_local_build`): no
@@ -1106,10 +1111,12 @@ impl<'a> BuildCommand<'a> {
                 .await;
         }
 
-        // 4. Resolve the reference to a concrete commit before cloning.
-        let resolved = self
+        // 4. Resolve the reference to a concrete commit before cloning, and
+        // trust a fork PR of the registry owner (S16) before any gate.
+        let mut resolved = self
             .resolve_reference(early_resolved, project_info, &request.git_ref, reporter)
             .await?;
+        trust::mark_trusted_owner(&mut resolved, project_info);
 
         self.build_resolved(&request, project_info, resolved, reporter, warm_cache)
             .await
@@ -1119,14 +1126,17 @@ impl<'a> BuildCommand<'a> {
     /// then serve it from the cache or clone and build it (steps 4–6 of
     /// [`execute`](Self::execute)).
     ///
-    /// A fork PR warm is refused first ([`refuse_fork_warm`]: fork builds are
-    /// never cached). The trust gate ([`ensure_fork_approved`]) then runs
-    /// right after [`BuildEvent::ReferenceResolved`] and **before** the cache
-    /// fast path, so even a fully cached fork PR needs the request's
-    /// approval. The cache itself holds no trust: reading a full
-    /// hit for an approved fork commit is safe only because fork builds are
-    /// never stored (`run_clone_build`, [`trust::is_cacheable`]), so
-    /// anything cached at that commit was built from the registry repo.
+    /// `resolved` must already be marked (`trust::mark_trusted_owner`): a
+    /// fork of the registry owner counts as a same-repo PR below. An
+    /// untrusted fork PR warm is refused first ([`refuse_fork_warm`]: such
+    /// builds are never cached). The trust gate ([`ensure_fork_approved`])
+    /// then runs right after [`BuildEvent::ReferenceResolved`] and
+    /// **before** the cache fast path, so even a fully cached untrusted
+    /// fork PR needs the request's approval. The cache itself holds no
+    /// trust: reading a full hit for an approved fork commit is safe only
+    /// because untrusted fork builds are never stored (`run_clone_build`,
+    /// [`trust::is_cacheable`]), so anything cached at that commit was
+    /// built from trusted code.
     ///
     /// # Errors
     ///
@@ -1422,10 +1432,11 @@ impl<'a> BuildCommand<'a> {
     /// to copy them into the cache, and the returned artifacts are then
     /// re-pointed at their canonical in-cache paths.
     ///
-    /// An (approved) fork PR is built from the exact commit it was approved
-    /// at ([`checkout_resolved`] verifies HEAD before anything else), without
-    /// apvm's credential variables ([`trust::CREDENTIAL_ENV_VARS`]), and
-    /// never touches the cache after checkout: no partial reuse, no store
+    /// Any fork PR is built from the exact commit it was resolved (and, if
+    /// untrusted, approved) at ([`checkout_resolved`] verifies HEAD before
+    /// anything else). An untrusted one also builds without apvm's
+    /// credential variables ([`trust::CREDENTIAL_ENV_VARS`]) and never
+    /// touches the cache after checkout: no partial reuse, no store
     /// ([`trust::is_cacheable`]).
     ///
     /// # Errors
@@ -2338,6 +2349,10 @@ impl<'a> BuildCommand<'a> {
     }
 }
 
+// Unix: the hermetic builds run `sh` commands against `file://` remotes.
+#[cfg(all(test, unix))]
+mod owner_trust_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2505,6 +2520,7 @@ mod tests {
             fork: Some(crate::git::ForkInfo {
                 head_repo: Some("jay23606/repo".to_string()),
                 head_label: Some("jay23606:feature".to_string()),
+                trusted_owner: false,
             }),
         }
     }
@@ -3919,6 +3935,7 @@ mod tests {
             fork: fork.then(|| crate::git::ForkInfo {
                 head_repo: Some("me/repo".to_string()),
                 head_label: Some(format!("me:{git_ref}")),
+                trusted_owner: false,
             }),
         }
     }

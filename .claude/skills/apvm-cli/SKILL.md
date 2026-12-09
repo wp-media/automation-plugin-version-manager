@@ -101,7 +101,7 @@ Build a plugin from a git reference. This is the primary command.
 | `--variants <LIST>` | Comma-separated variants to build (BackWPup defaults: `free,pro-en`). Ignored when the plugin has no variants. |
 | `--no-cache`        | Bypass the artifact cache for this build (still warms it unless `cache` is off in config). No effect with `--repo` (never cached). |
 | `--warm-cache`      | Prime the cache **without producing output** — same build, but no artifacts are written to `[OUTPUT]`. **Conflicts with `--no-cache`** (warming *is* caching). |
-| `--trust-fork`      | Build code that doesn't come from the registry repository (fork PRs; `--repo` clones of another origin) **without asking** (scripts, CI). Without it such code asks `[y/N]` when stdin and stderr are terminals and fails otherwise. Its build runs without credential variables (`GITHUB_TOKEN`, `SSH_AUTH_SOCK`, …); not a sandbox. |
+| `--trust-fork`      | Build code that doesn't come from the registry repository's owner (other owners' fork PRs; `--repo` clones of another origin) **without asking** (scripts, CI). Without it such code asks `[y/N]` when stdin and stderr are terminals and fails otherwise. Its build runs without credential variables (`GITHUB_TOKEN`, `SSH_AUTH_SOCK`, …); not a sandbox. |
 | `--repo <DIR>`      | Build `<GIT_REF>` from a **local clone** instead of GitHub (relative to the CWD; any dir inside it: its root is used and shown). **Never cached.** **Conflicts with `--warm-cache`.** |
 | `--uncommitted`     | With `--repo` (**required**): add staged, unstaged and untracked (not ignored) changes on top of `HEAD`; `<GIT_REF>` must resolve to `HEAD`'s commit. |
 
@@ -115,7 +115,14 @@ Build a plugin from a git reference. This is the primary command.
 The header's `Reference:` line shows what the ref resolved to, e.g.
 `PR #123 (branch: feature/x) @ abc1234`; a PR from a fork shows the fork's
 `owner:branch`: `PR #1177 (fork: mauroTabsSpaces:develop) @ a219de9`.
-A fork PR build asks first, even when cached, before anything is cloned or run:
+A PR whose head repository belongs to the registry repository's owner
+(`wp-media`; exact login, case ignored: `wp-media-x` doesn't match), e.g. a
+GitHub Security Advisory temporary fork's PR or another `wp-media` repository,
+is trusted: it builds without asking, with credential variables, and is
+cached like a same-repo PR (its `Reference:` line still says `fork:`, and it is
+still pinned to its resolved head). Any other fork PR, or one whose head
+repository was deleted, is untrusted:
+an untrusted fork PR build asks first, even when cached, before anything is cloned or run:
 building it runs the fork's own npm/composer scripts with your permissions.
 apvm prints `⚠  PR #N comes from a fork (owner/repo), not from <owner/repo>.`,
 what that means and the commit, then `Build it? [y/N]` (default No; only `y`
@@ -123,19 +130,19 @@ or `yes` builds). A yes approves that commit for this run only: if the PR
 moved meanwhile, `PR #N changed since you approved it (abc1234 → def5678);
 run the command again`. Without a terminal (stdin or stderr redirected) it fails with `PR #N is from a
 fork; re-run with --trust-fork to build it`; `--trust-fork` builds without
-asking. An approved fork build runs without credential variables and is
+asking. An approved untrusted fork build runs without credential variables and is
 never stored in the cache (a cached build of its commit is still served).
-`--warm-cache` of a fork PR is therefore refused before any question, whatever
+`--warm-cache` of an untrusted fork PR is therefore refused before any question, whatever
 the cache holds: `Cache error: PR #N comes from a fork (owner:branch); fork
 builds are never cached, so there is nothing to warm: build it instead`.
-`apvm wp install` can't approve: a fork PR there fails with `build_failed`;
+`apvm wp install` can't approve: an untrusted fork PR there fails with `build_failed`;
 build it, then install the zip ([recipe](references/git-refs.md#building-from-other-sources)).
 
 Every PR (fork or not; open, closed or merged; branch deleted or not) is built
 from GitHub's `refs/pull/<N>/head`, at the head commit resolved before cloning,
 and HEAD is verified after checkout. A same-repo PR pushed to since it was
 resolved builds its new head with a warning (`PR #N moved since it was
-resolved; building its current head <sha>`); a fork PR fails instead (`PR #N:
+resolved; building its current head <sha>`); any fork PR (trusted or not) fails instead (`PR #N:
 the fetched refs/pull/N/head doesn't contain resolved commit <sha> (the PR was
 pushed to, or GitHub hasn't updated the ref yet); …`): only the resolved commit
 is ever built.
@@ -153,16 +160,18 @@ changed submodules are skipped (warning); symlinks resolving outside the
 repository refuse the build, **committed ones included**; assume-unchanged /
 skip-worktree files are built as committed (warning); only committed
 `.gitattributes` rules apply to line endings.
-**Trust:** a clone with no `origin`, an `origin` other than
-`github.com/<owner>/<repo>` (after `insteadOf`), or a local branch at the built
-commit tracking a PR ref or a non-registry remote (for `gh pr checkout` of a
+**Trust:** a clone with no `origin`, an `origin` (after `insteadOf`) that is
+not a `github.com/<owner>/*` repository (any repository of the registry owner,
+e.g. `wp-media`, in any URL form, is trusted), or a local branch at the built
+commit tracking a PR ref (even in an owner's repository) or a remote that is not
+such a repository (for `gh pr checkout` of a
 fork PR, which applies depends on the PR: if the fork is already a remote or
 the PR allows edits by maintainers, gh tracks the fork's remote, otherwise
 `refs/pull/N/head`; both ask) asks
-`⚠  <root> is not a clone of <owner/repo> (origin: <url>).` … `Build it? [y/N]`
+`⚠  <root> is not a repository of <owner> on github.com (origin: <url>).` … `Build it? [y/N]`
 (per reason: `has no 'origin' remote`, `has branch 'x' checked out from PR #N,
 which may come from a fork`, `has branch 'x' tracking remote 'r' (<url>), which
-is not <owner/repo>`) before anything is cloned or run; a yes approves that
+is not a repository of <owner> on github.com`) before anything is cloned or run; a yes approves that
 commit (with `--uncommitted`: `HEAD`) for this run only (a ref moved meanwhile,
 even to a trusted commit: `… changed since you approved it`); non-interactive: refused
 unless `--trust-fork`; approved builds run without credential variables. Not
