@@ -29,8 +29,8 @@ The `build` command is the primary command. It accepts a plugin name, a git refe
 apvm build <PLUGIN> <GIT_REF> [OUTPUT] [OPTIONS]
 ```
 
-`<PLUGIN> <GIT_REF>`, `--ver`, `--variants`, `--no-cache`, `--trust-fork`, `--repo`
-and `--uncommitted` are the source arguments `apvm wp install` shares to install a build on sites
+`<PLUGIN> <GIT_REF>`, `--ver`, `--variants`, `--no-cache`, `--trust-fork`, `--repo`,
+`--uncommitted` and `--from-repo` are the source arguments `apvm wp install` shares to install a build on sites
 (there `--variants` has no default).
 
 ### Arguments
@@ -47,11 +47,12 @@ and `--uncommitted` are the source arguments `apvm wp install` shares to install
 |---------------------|-------|----------------------------------------------------------------------------|
 | `--ver <VERSION>`   | `-v`  | Package version (BackWPup default: `9.99.99`; others: from source)         |
 | `--variants <LIST>` |       | Comma-separated variants (e.g., `free,pro-en`)                             |
-| `--no-cache`        |       | Bypass the artifact cache for this build (still warms it; no effect with `--repo`, never cached) |
+| `--no-cache`        |       | Bypass the artifact cache for this build (still warms it; no effect with `--repo`/`--from-repo`, never cached) |
 | `--warm-cache`      |       | Prime the cache without writing to `[OUTPUT]` (conflicts with `--no-cache`) |
-| `--trust-fork`      |       | Build code that doesn't come from the registry repository's owner (other owners' fork PRs; `--repo` clones of another origin) without asking |
+| `--trust-fork`      |       | Build code that doesn't come from the registry repository's owner (other owners' fork PRs; `--repo` clones of another origin; `--from-repo` repositories of another owner) without asking |
 | `--repo <DIR>`      |       | Build `<GIT_REF>` from a local clone instead of GitHub (never cached; conflicts with `--warm-cache`). See [Local repository builds](#local-repository-builds) |
 | `--uncommitted`     |       | With `--repo`: add staged, unstaged and untracked (not ignored) changes on top of `HEAD` (requires `--repo`) |
+| `--from-repo <OWNER/REPO>` | | Build `<GIT_REF>` from another github.com repository (never cached; not `release:`; conflicts with `--repo` and `--warm-cache`). See [Other GitHub repositories](#other-github-repositories) |
 | `--verbose`         |       | Show full command output instead of spinner                                |
 
 Each artifact's provenance is shown after a build (`built`, `cache`, or
@@ -181,10 +182,44 @@ apvm build wp-rocket HEAD ./out --repo ~/src/wp-rocket
 apvm build backwpup HEAD --repo . --uncommitted
 ```
 
-Code `<GIT_REF>` can't reach (a GitHub Security Advisory private fork, another
-repository, a non-GitHub remote): clone it yourself and build the clone with
+Code on a non-GitHub remote: clone it yourself and build the clone with
 `--repo` ([recipe](../../.claude/skills/apvm-cli/references/git-refs.md#building-from-other-sources)),
 or install it on sites with `apvm wp install … --repo`.
+
+### Other GitHub repositories
+
+`--from-repo <OWNER/REPO>` builds the plugin from another github.com
+repository, typically a GitHub Security Advisory temporary private fork (its
+PRs and branches aren't reachable from the registry repository). Only
+`OWNER/REPO` is accepted (no URL or host; one trailing `.git` dropped).
+`<GIT_REF>` (`pr:N`, a branch, a tag or tag keyword, a commit) resolves in that
+repository; `release:` refs are refused (another repository's release assets
+are prebuilt files nobody reviewed). Output: `Reference: … (repo: <owner/repo>
+as typed)`, `Build complete: … (repo: <GitHub's canonical name>)`, `Source: not
+cached (other repository)`: such builds are never cached, and every checkout is
+pinned to the resolved commit.
+
+**Trust:** a repository owned by the registry repository's owner (`wp-media`,
+decided from GitHub's canonical name) is trusted: no question. Any other
+owner's asks first, before anything is cloned or run: `⚠  This build uses code
+from <owner/repo>, not from <registry>.`, what that means and the commit, then
+`Build it? [y/N]` (one yes also covers a fork PR inside it); declined: `Code
+from <owner/repo> was not approved; nothing was built (--trust-fork builds it
+without asking)`; without a terminal: `Repository <owner/repo> is not
+<registry>'s own code; re-run with --trust-fork to build it`; moved after the
+yes: `Repository <owner/repo> changed since you approved it (…); run the
+command again`. Approved builds run without credential variables.
+
+**Token:** git gets the token only when GitHub says the repository is private;
+a private one needs a token that can read it (else `Repository '<owner/repo>'
+was not found on GitHub: …`). Advisory forks were verified only with a `gh`
+OAuth token (classic and fine-grained PATs unverified); per GitHub's docs,
+publishing the advisory deletes its fork. Details:
+[git-refs](../../.claude/skills/apvm-cli/references/git-refs.md#other-github-repositories---from-repo).
+
+```sh
+apvm build wp-rocket pr:3 ./out --from-repo <owner>/<repo>
+```
 
 ### Special Keyword Refs
 
@@ -594,6 +629,7 @@ apvm wp install -s shop --zip backwpup-pro.zip --force -y           # replace fi
 apvm wp install -g qa backwpup 123 --variants pro-en --activate     # build PR 123 once the plan is confirmed (or needs none) and a site acts
 apvm wp install -s shop wp-rocket pr:9172 --trust-fork -y          # a fork PR, unasked (scripts, CI)
 apvm wp install -s shop wp-rocket HEAD --repo ~/src/wp-rocket       # a local clone (never cached)
+apvm wp install -s shop wp-rocket pr:3 --from-repo <owner>/<repo>   # another GitHub repository (never cached)
 apvm wp ownership -s ftpsite backwpup-pro --fix   # chgrp/chmod as the site's identity
 apvm wp status -g qa backwpup-pro --ownership     # assert ownership (exit 1 if not)
 apvm wp run -s shop -- option get siteurl         # WP-CLI's raw output and exit code
@@ -606,7 +642,7 @@ apvm wp run -g qa -y -- cache flush               # may write: asks, or -y
 | `status` | targets; exactly one of `<SLUG>…`, `--project <NAME>`, `--all [--exclude <SLUG>,…]`; `--expect installed\|absent\|active\|active-network\|inactive`, `--version <VERSION>`, `--variant <VARIANT>`, `--ownership`, `--json`, `-j`/`--jobs <N>` |
 | `is-installed <SLUG>…` | targets; `--quiet` (prints nothing) or `--json` |
 | `is-active <SLUG>…` | targets; `--network` (network-active only), `--quiet` or `--json` |
-| `install` | targets; SOURCES, at least one: `<PLUGIN> <GIT_REF>` (as `build`) with `--variants <V>,…` (required for a plugin with several), `-v`/`--ver <VERSION>`, `--no-cache`, `--repo <DIR> [--uncommitted]`, `--trust-fork`, and/or `--zip <FILE>` (repeatable); `--if-installed fail\|skip\|replace\|reinstall` or `--force` (= `replace`); `--activate [--network] [--keep-siblings]`, `--no-health-check`, `--allow-file-mods`; RUN |
+| `install` | targets; SOURCES, at least one: `<PLUGIN> <GIT_REF>` (as `build`) with `--variants <V>,…` (required for a plugin with several), `-v`/`--ver <VERSION>`, `--no-cache`, `--repo <DIR> [--uncommitted]` or `--from-repo <OWNER/REPO>`, `--trust-fork`, and/or `--zip <FILE>` (repeatable); `--if-installed fail\|skip\|replace\|reinstall` or `--force` (= `replace`); `--activate [--network] [--keep-siblings]`, `--no-health-check`, `--allow-file-mods`; RUN |
 | `activate` | targets; PLUGINS (as `status`); `--network`, `--keep-siblings`, `--no-health-check`; RUN: `--dry-run`, `-y`/`--yes`, `--json`, `-j`/`--jobs <N>`, `--lock-wait <SECS>` (default 60, 0–86400) |
 | `deactivate` | targets; PLUGINS; `--no-load`; RUN |
 | `uninstall` | targets; PLUGINS; `--allow-file-mods`; RUN |
@@ -761,6 +797,13 @@ uncommitted changes]; built after confirmation; not cached)`; an untrusted
 clone asks as a fork PR does (`not_approved` when refused); `--uncommitted`
 on a ref that is not `HEAD` is `invalid_input`; the run log's `build:` line
 ends ` local '<root>'[ +uncommitted]`;
+`--from-repo <OWNER/REPO>` (needs `<PLUGIN>`, conflicts with `--repo`) builds
+from another GitHub repository as `apvm build --from-repo` does, never cached:
+a `release:` ref is `invalid_input` before any site (`--dry-run` included);
+shown as `Source   wp-rocket · pr:3 (repo: <owner/repo>; built after
+confirmation; not cached)`; another owner's repository asks as a fork PR does
+(`not_approved` when refused); not found is `invalid_input`; the run log's
+`build:` line ends ` repo '<owner/repo>'`;
 a `--ver`
 the build would refuse (other than letters, digits, `.`, `_`, `+`, `-`;
 max 64) is `invalid_input` before any site;
@@ -929,7 +972,7 @@ The CLI resolves a GitHub token from multiple sources, checked in order:
 4. **`gh auth token`** command ([gh CLI](https://cli.github.com/) ≥ 2.17.0)
 5. **gh CLI config file** — `~/.config/gh/hosts.yml`
 
-A token is **required** for private repositories (not for `--repo` builds). It is optional for public repositories (their PRs included) but recommended for higher API rate limits (5,000 vs 60 requests/hour).
+A token is **required** for private repositories (not for `--repo` builds; for `--from-repo`, when that repository is private). It is optional for public repositories (their PRs included) but recommended for higher API rate limits (5,000 vs 60 requests/hour).
 
 ## Default Paths
 

@@ -1356,4 +1356,5 @@ fn the_packager_trusts_only_what_its_request_starts_with() {
     assert!(asking.take_log_notes().is_empty());
 }
 
+mod from_repo;
 mod local;

@@ -1313,7 +1313,7 @@ apvm wp install TARGETS SOURCES [--if-installed fail|skip|replace|reinstall | --
                 [--activate [--network] [--keep-siblings]] [--no-health-check]
                 [--allow-file-mods] RUN
 SOURCES (at least one): [<PLUGIN> <GIT_REF> [--variants <V>[,<V>]] [-v|--ver <VERSION>] [--no-cache]
-                         [--repo <DIR> [--uncommitted]] [--trust-fork]]
+                         [--repo <DIR> [--uncommitted] | --from-repo <OWNER/REPO>] [--trust-fork]]
                         [--zip <FILE>]…
 ```
 
@@ -1363,7 +1363,7 @@ PLUGINS group): the zips', then the build's.
   confirmation reason (`network_restore`, `network_switch`), it asks again (no terminal:
   `confirmation_required`; `-y` applies). The run log records `build:
   project <p> ref '<ref>' variants <v,…|-> version '<v>'|- no-cache
-  <yes|no>[ approval any][ local '<root>'[ +uncommitted]]` (typed text
+  <yes|no>[ approval any][ local '<root>'[ +uncommitted]][ repo '<o/r>']` (typed text
   quoted, a `'` inside written `'\''`, as for the zip's file), and a run that fails before its report (a refused plan, a
   failed build, no confirmation) ends its log with
   `failed: <code>: <message>` and prints `Log: <path>` on stderr. A
@@ -1401,8 +1401,25 @@ PLUGINS group): the zips', then the build's.
   re-run with --trust-fork to build it`; declined: `… was not approved;
   nothing was built`; all `not_approved`). `--uncommitted` on a ref that
   is not `HEAD`'s commit is `invalid_input` (when the build starts).
-  Code the plugin's repository doesn't hold (an advisory fork, another
-  remote): clone it and install with `--repo`
+  **Other GitHub repositories (`--from-repo <OWNER/REPO>`, needs
+  `<PLUGIN>`, conflicts with `--repo`):** `apvm build --from-repo`'s
+  meaning ([refs](git-refs.md#other-github-repositories---from-repo)):
+  `<GIT_REF>` resolved in that repository (e.g. an advisory fork's PR),
+  never cached. A `release:` ref is `invalid_input` before the inventory
+  or any site (`--dry-run` included). The output starts with `Source
+  wp-rocket · pr:3 (repo: <o/r>; built after confirmation; not cached)`;
+  `Reference:` ends ` (repo: <o/r as typed>)`, `Build complete:` ` (repo:
+  <canonical>)`, `Source: not cached (other repository)`; the run log's
+  `build:` line ends ` repo '<o/r>'`. A repository of the registry
+  owner is trusted; another owner's asks as a fork PR does (`⚠  This
+  build uses code from <o/r>, not from <registry>.` …; no terminal:
+  `Repository <o/r> is not <registry>'s own code; re-run with
+  --trust-fork to build it`; declined: `Code from <o/r> was not approved;
+  nothing was built (…)`; moved since the yes: `Repository <o/r> changed
+  since you approved it …`; all `not_approved`). Not found (or a private
+  one the token can't read), the registry repository itself, or a
+  checkout without the plugin: `invalid_input` when the build starts.
+  Code on another remote: clone it and install with `--repo`
   ([recipe](git-refs.md#building-from-other-sources)).
 
 - **Zips first, locally:** each `--zip` (repeatable, in order) must be a
@@ -1758,7 +1775,7 @@ which it returns and the remedy apvm prints.
 | Plan (item `blocked`) | `not_installed`, `already_installed` (`--if-installed fail`), `unmanaged_plugin` (a must-use plugin or drop-in), `undetermined` (the site cannot tell which plugin or which status), `variant_conflict` (two variants of one slug; siblings activated together without `--keep-siblings`), `dependency_cycle`, `requirements_unmet` (`Requires PHP` / `Requires at least` above the site's), `file_mods_disallowed` (`DISALLOW_FILE_MODS`; `--allow-file-mods`) |
 | Apply | `verification_failed` (a step ran, the re-read does not show its result), `state_drifted` (the site changed since the plan: nothing done for that step), `outcome_unknown` (the connection was lost during a change and the state could not be read back), `health_check_failed` (WordPress does not boot after an activation: run the printed `recover:` command), `wp_command_failed`, `timeout`, `site_locked`, `ownership_unfixable` |
 | Upload | `package_invalid` (a zip breaks an inspection rule, or changed since it was inspected), `insufficient_space`, `upload_corrupted`, `staging_failed` |
-| Build (`wp install <PLUGIN> <GIT_REF>`) | `build_failed` (git, GitHub, the build's commands, the cache); `not_approved` (code not approved: a fork PR); a missing git reference or unreadable config is `invalid_input` |
+| Build (`wp install <PLUGIN> <GIT_REF>`) | `build_failed` (git, GitHub, the build's commands, the cache); `not_approved` (code not approved: a fork PR, an untrusted `--repo` clone, another owner's `--from-repo` repository); a missing git reference, unreadable config, or a `--from-repo` repository not found is `invalid_input` |
 | Status queries | `expectation_not_met`, `undetermined` |
 | Input, inventory | `invalid_input`, `confirmation_required` (no terminal and no `-y`), `inventory_invalid`, `inventory_unsupported` (written by a newer apvm, unreadable), `inventory_read_only` (newer, readable), `inventory_io`, `inventory_locked`, `inventory_changed` |
 | Other | `process_failed` (a local program, such as `ssh`, could not be started or read), `internal_error` (should not happen; replaces a crash) |
