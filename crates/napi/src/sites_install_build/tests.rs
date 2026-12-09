@@ -381,6 +381,7 @@ fn origin(commit: Option<&str>, trust: Option<bool>) -> OriginFields {
     OriginFields {
         approved_fork_commit: commit.map(str::to_string),
         trust_fork: trust,
+        ..OriginFields::default()
     }
 }
 
@@ -547,4 +548,162 @@ fn a_source_repo_rejection_says_how_to_approve_it_with_this_call() {
         // The run log records it as not approved.
         assert_eq!(Failure::Core(error).code(), "not_approved");
     }
+}
+
+/// Origin options with `repoPath` and `includeUncommitted` as given.
+fn local(path: Option<&str>, uncommitted: Option<bool>) -> OriginFields {
+    OriginFields {
+        repo_path: path.map(str::to_string),
+        include_uncommitted: uncommitted,
+        ..OriginFields::default()
+    }
+}
+
+/// An absolute path on this platform.
+#[cfg(windows)]
+const ABS: &str = r"C:\src\wp-rocket";
+/// An absolute path on this platform.
+#[cfg(not(windows))]
+const ABS: &str = "/src/wp-rocket";
+
+#[test]
+fn the_local_repository_options_map_as_build_s() {
+    let base = || BuildPackageRequest::new("wp-rocket", "HEAD").no_cache(true);
+    let source = |fields: OriginFields| fields.apply(base()).map(|r| r.local);
+    assert_eq!(source(OriginFields::default()), Ok(None));
+    // `includeUncommitted: false` alone is the default, not a refusal.
+    assert_eq!(source(local(None, Some(false))), Ok(None));
+    assert_eq!(
+        source(local(Some(ABS), None)),
+        Ok(Some(apvm_core::LocalSource::new(ABS)))
+    );
+    assert_eq!(
+        source(local(Some(ABS), Some(false))),
+        Ok(Some(apvm_core::LocalSource::new(ABS)))
+    );
+    assert_eq!(
+        source(local(Some(ABS), Some(true))),
+        Ok(Some(apvm_core::LocalSource::new(ABS).uncommitted(true)))
+    );
+    // Only the source changes: the rest of the request is kept, and the
+    // path is not opened (a missing directory passes: the build opens it).
+    assert_eq!(
+        local(Some(ABS), None).apply(base()),
+        Ok(base().local(Some(apvm_core::LocalSource::new(ABS))))
+    );
+}
+
+#[test]
+fn a_local_repository_combines_with_an_approval() {
+    let sha = "c".repeat(40);
+    let fields = OriginFields {
+        approved_fork_commit: Some(sha.clone()),
+        ..local(Some(ABS), Some(true))
+    };
+    let request = fields
+        .apply(BuildPackageRequest::new("wp-rocket", "HEAD"))
+        .unwrap();
+    assert_eq!(request.fork_approval, apvm_core::ForkApproval::Commit(sha));
+    assert_eq!(
+        request.local,
+        Some(apvm_core::LocalSource::new(ABS).uncommitted(true))
+    );
+}
+
+#[test]
+fn a_bad_local_repository_option_is_refused_naming_the_call() {
+    let refused = |fields: OriginFields, needle: &str| {
+        let message = fields
+            .apply(BuildPackageRequest::new("wp-rocket", "HEAD"))
+            .expect_err("refused");
+        assert!(message.starts_with("apvm.installBuild(): "), "{message}");
+        assert!(message.contains(needle), "{message}");
+    };
+    refused(
+        local(Some("wp-rocket"), None),
+        "`repoPath` must be an absolute path",
+    );
+    refused(local(Some(""), None), "`repoPath` must be an absolute path");
+    refused(
+        local(Some("./x"), Some(true)),
+        "`repoPath` must be an absolute path",
+    );
+    refused(
+        local(None, Some(true)),
+        "`includeUncommitted: true` requires `repoPath`",
+    );
+    // The path is the caller's own: never echoed.
+    let message = local(Some("secret-dir"), None)
+        .apply(BuildPackageRequest::new("wp-rocket", "HEAD"))
+        .expect_err("refused");
+    assert!(!message.contains("secret-dir"), "{message}");
+}
+
+#[test]
+fn the_local_repository_options_are_this_call_s_keys() {
+    let all = keys();
+    assert!(all.contains(&"repoPath"));
+    assert!(all.contains(&"includeUncommitted"));
+    // install() builds nothing: no local repository.
+    assert!(!KEYS.contains(&"repoPath") && !KEYS.contains(&"includeUncommitted"));
+}
+
+#[test]
+fn a_local_repository_rejection_keeps_its_code_and_says_how_to_approve() {
+    let sha = "c".repeat(40);
+    let untrusted = apvm_core::Error::LocalRepoNotTrusted {
+        path: std::path::PathBuf::from(ABS),
+        origin: None,
+        reason: Box::new(apvm_core::git::UntrustedReason::NoOrigin),
+        commit: sha.clone(),
+    };
+    let stale = apvm_core::Error::LocalApprovalStale {
+        path: std::path::PathBuf::from(ABS),
+        approved: "a".repeat(40),
+        current: sha,
+    };
+    let cases = [
+        (
+            untrusted,
+            "LocalRepoNotTrusted",
+            ". To build it, retry `installBuild()` with `approvedForkCommit` set to \
+             `err.commit` (this commit only) or `trustFork: true` (any commit)",
+        ),
+        (
+            stale,
+            "LocalApprovalStale",
+            ". To build the new commit, review it and retry `installBuild()` with \
+             `approvedForkCommit` set to `err.current`",
+        ),
+    ];
+    for (error, js_code, hint) in cases {
+        let rejection = core(&error);
+        let Rejection::Coded {
+            code,
+            message,
+            props,
+        } = rejection
+        else {
+            panic!("a coded rejection, got {rejection:?}");
+        };
+        assert_eq!(code, js_code, "{error}");
+        assert_eq!(message, format!("{error}{hint}"));
+        assert_eq!(props, crate::error::core_error_props(&error));
+        assert_eq!(Failure::Core(error).code(), "not_approved");
+    }
+}
+
+#[test]
+fn an_unusable_local_repository_rejects_invalid_arg_noted_invalid_input() {
+    let lines = std::cell::RefCell::new(Vec::<String>::new());
+    let note = |line: &str| lines.borrow_mut().push(line.to_string());
+    let unusable = || apvm_core::Error::LocalRepo {
+        path: std::path::PathBuf::from(ABS),
+        reason: "not a directory".into(),
+    };
+    let (code, message) = coded(noted(Failure::Core(unusable()), note));
+    assert_eq!(code, "InvalidArg");
+    // No approval hint: approving does not fix a path.
+    assert_eq!(message, unusable().to_string());
+    assert_eq!(lines.take(), [format!("failed: invalid_input: {message}")]);
 }
