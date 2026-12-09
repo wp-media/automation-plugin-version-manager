@@ -99,11 +99,26 @@ pub(crate) fn refuse_release_ref(request: &BuildRequest) -> Result<()> {
 /// * `git_ref` - The reference as typed
 /// * `repo` - The repository, `owner/repo`
 pub(crate) fn release_refused(git_ref: &str, repo: &str) -> Error {
-    Error::InvalidSourceRepo(format!(
+    Error::InvalidSourceRepo(release_refusal_text(git_ref, repo))
+}
+
+/// Why release reference `git_ref` can't be built from repository `repo`:
+/// the one text of the core's refusal ([`Error::InvalidSourceRepo`]) and of
+/// front ends that refuse it earlier (before any site is reached). The
+/// reference is cut and escaped ([`crate::git::shown_ref`]); `repo` is shown
+/// as given, so pass a validated name
+/// ([`GitHubRepo::full_name`](crate::git::GitHubRepo::full_name)).
+///
+/// # Arguments
+///
+/// * `git_ref` - The reference as typed
+/// * `repo` - The repository, `owner/repo`
+pub fn release_refusal_text(git_ref: &str, repo: &str) -> String {
+    format!(
         "'{}' is a release: a build from another repository ({repo}) can't download \
          prebuilt release assets; build a branch, tag, commit or PR of it instead",
         crate::git::shown_ref(git_ref)
-    ))
+    )
 }
 
 /// Refuse, before anything is reported, cached, cloned or run, a reference

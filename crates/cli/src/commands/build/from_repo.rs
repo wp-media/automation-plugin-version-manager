@@ -35,7 +35,7 @@ pub fn description(full_name: &str) -> String {
 /// ([`apvm_core::is_release_ref`]: `release:<tag>` or a `release:`
 /// keyword): another repository's release assets are prebuilt files the
 /// build gate never sees (S11). `None` for any other reference. The text
-/// matches the core's own refusal.
+/// is the core's own refusal ([`apvm_core::release_refusal_text`]).
 ///
 /// # Arguments
 ///
@@ -45,12 +45,7 @@ pub fn release_refusal(git_ref: &str, repo: &GitHubRepo) -> Option<String> {
     if !apvm_core::is_release_ref(git_ref) {
         return None;
     }
-    Some(format!(
-        "'{}' is a release: a build from another repository ({}) can't download prebuilt \
-         release assets; build a branch, tag, commit or PR of it instead",
-        apvm_core::git::shown_ref(git_ref),
-        printable(&repo.full_name())
-    ))
+    Some(apvm_core::release_refusal_text(git_ref, &repo.full_name()))
 }
 
 #[cfg(test)]

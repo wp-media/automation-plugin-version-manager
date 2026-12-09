@@ -14,6 +14,6 @@ pub use build::{
     WarmRequest, is_safe_version,
 };
 pub use build_target::DROP_FROM_REPO_ADVICE;
-pub use from_repo::is_release_ref;
+pub use from_repo::{is_release_ref, release_refusal_text};
 pub use local_build::{LocalOrigin, LocalSource};
 pub use trust::{ForkApproval, ensure_fork_approved, ensure_local_approved};

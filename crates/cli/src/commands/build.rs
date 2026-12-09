@@ -155,7 +155,8 @@ pub struct BuildArgs {
 #[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
 pub struct OriginArgs {
     /// Build code that doesn't come from the registry repository (fork PRs;
-    /// `--repo` clones of another origin) without asking
+    /// `--repo` clones of another origin; `--from-repo` repositories of
+    /// another owner) without asking
     ///
     /// Without it, apvm shows where such code comes from and its commit, and
     /// asks `[y/N]` before anything is cloned or run (default No); a yes
@@ -256,8 +257,8 @@ pub struct SourceArgs {
     pub variants: Option<Vec<String>>,
 
     /// Bypass the artifact cache for this build (still builds and warms the
-    /// cache unless caching is disabled in config; no effect with `apvm
-    /// build --repo`, never cached)
+    /// cache unless caching is disabled in config; no effect with `--repo`
+    /// or `--from-repo`, never cached)
     #[arg(long)]
     pub no_cache: bool,
 }
@@ -821,27 +822,25 @@ fn version_override_line(result: &apvm_core::BuildOutput) -> Option<String> {
     Some(color::paint(&msg, Color::Cyan))
 }
 
-/// What was built, escaped, for the summary's first line:
-/// [`BuildOutput::description`](apvm_core::BuildOutput::description)
-/// (`branch 'develop' @ 3fb4102`, ending ` (repo: <owner/repo>)` for
-/// another repository), except that a commit reference, whose description
-/// already shows its SHA, gets no ` @ <sha>` again (`commit 3fb4102`, as
-/// [`reference_line`] does) but keeps the repository.
+/// What was built, escaped, for the summary's first line, in the form of
+/// [`BuildOutput::description`](apvm_core::BuildOutput::description):
+/// `branch 'develop' @ 3fb4102`, then ` (repo: <owner/repo>)` for another
+/// repository ([`from_repo::suffix`], the `Reference:` line's helper),
+/// except that a commit reference, whose description already shows its
+/// SHA, gets no ` @ <sha>` again (`commit 3fb4102`, as [`reference_line`]
+/// does).
 ///
 /// # Arguments
 ///
 /// * `result` - The build's output
 fn summary_description(result: &apvm_core::BuildOutput) -> String {
-    let description = match result.resolved_ref.source {
-        RefSource::Commit(_) => {
-            // Raw, as `description()` writes it: escaped once, below.
-            let repo = result.from_repo.as_deref().map(|r| format!(" (repo: {r})"));
-            let repo = repo.unwrap_or_default();
-            format!("{}{repo}", result.resolved_ref.detailed_description())
-        }
-        _ => result.description(),
+    let reference = printable(&result.resolved_ref.detailed_description());
+    let at = match result.resolved_ref.source {
+        RefSource::Commit(_) => String::new(),
+        _ => format!(" @ {}", printable(&result.commit_short)),
     };
-    printable(&description)
+    let repo = result.from_repo.as_deref().map(from_repo::suffix);
+    format!("{reference}{at}{}", repo.unwrap_or_default())
 }
 
 /// One-line, human-readable form of a resolved reference for the pre-build

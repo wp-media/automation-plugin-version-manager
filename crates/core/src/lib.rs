@@ -83,7 +83,7 @@ pub use cache_status::CacheStatus;
 pub use commands::{
     BuildOutput, BuildRequest, DROP_FROM_REPO_ADVICE, ForkApproval, LocalOrigin, LocalSource,
     SAFE_VERSION_CHARS, WarmRequest, ensure_fork_approved, ensure_local_approved, is_release_ref,
-    is_safe_version,
+    is_safe_version, release_refusal_text,
 };
 // Build → package → install (plan §8.1).
 pub use deploy::{
