@@ -872,6 +872,24 @@ pub struct BuildCommand<'a> {
     /// `file://` fixture), so the pipeline runs without the network.
     #[cfg(test)]
     target_url: Option<String>,
+    /// Test seam: what git was handed (see [`GitSeen`]).
+    #[cfg(test)]
+    git_seen: std::sync::Mutex<GitSeen>,
+}
+
+/// Test seam: what a build handed git, recorded where it is handed over,
+/// so tests check the call sites (not only the helpers they call).
+#[cfg(test)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct GitSeen {
+    /// The token given to `RemoteGit` for `ls-remote` resolution, per
+    /// resolution.
+    pub(crate) remote_tokens: Vec<Option<String>>,
+    /// The token the clone's workspace holds, per clone.
+    pub(crate) workspace_tokens: Vec<Option<String>>,
+    /// The clone directory's name and its temp directory's permission
+    /// bits (`0` off Unix), per clone.
+    pub(crate) clone_dirs: Vec<(String, u32)>,
 }
 
 impl<'a> BuildCommand<'a> {
@@ -893,6 +911,38 @@ impl<'a> BuildCommand<'a> {
             cache_status: None,
             #[cfg(test)]
             target_url: None,
+            #[cfg(test)]
+            git_seen: std::sync::Mutex::default(),
+        }
+    }
+
+    /// Test seam: what this command handed git so far.
+    #[cfg(test)]
+    pub(crate) fn git_seen(&self) -> GitSeen {
+        self.git_seen
+            .lock()
+            .map(|seen| seen.clone())
+            .unwrap_or_default()
+    }
+
+    /// Test seam: record `workspace`'s token, clone directory and mode.
+    #[cfg(test)]
+    fn see_workspace(&self, workspace: &BuildWorkspace) {
+        let name = workspace
+            .repo_path()
+            .file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(workspace.path()).map_or(0, |m| m.permissions().mode() & 0o777)
+        };
+        #[cfg(not(unix))]
+        let mode = 0;
+        if let Ok(mut seen) = self.git_seen.lock() {
+            seen.workspace_tokens
+                .push(workspace.github_token().map(str::to_string));
+            seen.clone_dirs.push((name, mode));
         }
     }
 
@@ -1468,6 +1518,10 @@ impl<'a> BuildCommand<'a> {
                     ),
                 });
                 let token = target.git_token(self.config.github_token.as_deref());
+                #[cfg(test)]
+                if let Ok(mut seen) = self.git_seen.lock() {
+                    seen.remote_tokens.push(token.map(str::to_string));
+                }
                 let remote = RemoteGit::new(&target.repo_url, token);
                 let resolver =
                     RefResolver::new(self.github, &target.owner, &target.repo).with_remote(remote);
@@ -1550,6 +1604,8 @@ impl<'a> BuildCommand<'a> {
         // Create isolated build workspace (auto-cleaned on drop) and clone.
         let workspace =
             from_repo::target_workspace(project_info, target, self.config.github_token.as_deref())?;
+        #[cfg(test)]
+        self.see_workspace(&workspace);
 
         reporter.report(&BuildEvent::PhaseStarted {
             phase: BuildPhase::Clone,

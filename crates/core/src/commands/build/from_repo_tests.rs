@@ -179,6 +179,12 @@ struct Case {
     /// Seed the cache with a build of the target's `main` at version
     /// 1.0.0 first.
     seed: bool,
+    /// Force-push PR 7 after GitHub's answer was taken: GitHub reports the
+    /// first head, `refs/pull/7/head` serves another.
+    pr_moved: bool,
+    /// Build from this bare repository instead of a fresh
+    /// `make_bare_remote_repo` (it must have a `main` branch).
+    origin: Option<PathBuf>,
 }
 
 impl Case {
@@ -196,6 +202,8 @@ impl Case {
             identity: vec!["f"],
             pr_head_repo: None,
             seed: false,
+            pr_moved: false,
+            origin: None,
         }
     }
 }
@@ -212,6 +220,8 @@ struct Run {
     main: String,
     /// PR 7's head commit.
     pr_head: String,
+    /// What the build handed git.
+    seen: super::GitSeen,
     /// Keeps the origin, cache and output directories alive.
     _dirs: [TempDir; 3],
 }
@@ -268,8 +278,12 @@ fn seed(store: &ArtifactStore, commit: &str) {
 /// Run `case` through [`BuildCommand::execute`] (a build, not a warm).
 async fn run(case: Case) -> Run {
     let origin = make_bare_remote_repo();
-    let main = git_stdout(origin.path(), &["rev-parse", "main"]);
-    let pr_head = set_pull_head(origin.path(), 7, "pr work");
+    let origin_path = case.origin.clone().unwrap_or(origin.path().to_path_buf());
+    let main = git_stdout(&origin_path, &["rev-parse", "main"]);
+    let pr_head = set_pull_head(&origin_path, 7, "pr work");
+    if case.pr_moved {
+        set_pull_head(&origin_path, 7, "pushed after resolving");
+    }
     let cache = TempDir::new().unwrap();
     let out = TempDir::new().unwrap();
     let store = Arc::new(ArtifactStore::open(cache.path()).unwrap());
@@ -296,8 +310,10 @@ async fn run(case: Case) -> Run {
         .map(|(r, b)| (r.as_str(), 200, b.as_str()))
         .collect();
     let github = github::fake::client_routes(&routes);
-    let cmd = BuildCommand::new(&github, &registry, &config, Some(Arc::clone(&store)))
-        .with_target_url(file_url(&origin));
+    let cmd =
+        BuildCommand::new(&github, &registry, &config, Some(Arc::clone(&store))).with_target_url(
+            crate::git::testutil::file_url_for(&origin_path.to_string_lossy(), cfg!(windows)),
+        );
     let request = BuildRequest::new("test", case.git_ref, out.path())
         .version(Some("1.0.0".to_string()))
         .fork_approval(case.approval)
@@ -310,6 +326,7 @@ async fn run(case: Case) -> Run {
         store,
         main,
         pr_head,
+        seen: cmd.git_seen(),
         _dirs: [origin, cache, out],
     }
 }
@@ -887,4 +904,140 @@ fn requests_build_from_the_registry_unless_given_another_repository() {
     assert_eq!(other.from_repo, Some(repo));
     let warm = super::WarmRequest::new("p", "develop").into_build_request();
     assert_eq!(warm.from_repo, None, "a warm can't name another repository");
+}
+
+#[tokio::test]
+async fn a_pr_that_moved_after_it_was_resolved_is_refused_end_to_end() {
+    // GitHub resolved (and the trusted owner needs no approval for) the
+    // first head; `refs/pull/7/head` serves a later push. Unpinned, the
+    // build would take the moved tip with a warning.
+    let mut case = Case::new("pr:7");
+    case.typed = "test/ghsa";
+    case.canonical = Some("test/ghsa");
+    case.pr_head_repo = Some("test/ghsa");
+    case.pr_moved = true;
+    let run = run(case).await;
+
+    let message = run.result.as_ref().expect_err("pinned").to_string();
+    assert!(
+        message.contains(&format!(
+            "doesn't contain resolved commit {}",
+            &run.pr_head[..7]
+        )),
+        "{message}"
+    );
+    assert!(message.contains("a PR of another repository"), "{message}");
+    assert!(run.recorder.cloned(), "refused at checkout");
+    assert!(!run.recorder.ran_a_step(), "nothing run");
+    assert_eq!(run.cached_builds(), 0);
+}
+
+#[tokio::test]
+async fn git_gets_the_token_only_for_a_private_target_at_every_call_site() {
+    for private in [false, true] {
+        let mut case = Case::new("branch:main");
+        case.private = private;
+        case.token = Some("ghp_from_repo_seam");
+        case.approval = ForkApproval::Any;
+        let run = run(case).await;
+
+        assert!(run.result.is_ok(), "{private}: {:?}", run.result);
+        let expected = private.then(|| "ghp_from_repo_seam".to_string());
+        assert_eq!(
+            run.seen.remote_tokens,
+            std::slice::from_ref(&expected),
+            "ls-remote"
+        );
+        assert_eq!(run.seen.workspace_tokens, [expected], "clone and fetch");
+        // Named after the registry repository, private to its owner.
+        assert_eq!(run.seen.clone_dirs, [("repo".to_string(), 0o700)]);
+    }
+}
+
+/// Set only in the child process
+/// [`the_default_branch_tip_is_never_checked_out`] re-runs itself in: the
+/// bare repository to build from.
+const SPY_ORIGIN_ENV: &str = "APVM_TEST_FROM_REPO_SPY_ORIGIN";
+
+/// A bare repository whose tag `v1` holds `f`, `spied` and a
+/// `.gitattributes` putting `spied` and `marker` through the `spy`
+/// filter, and whose `main` (the default branch) adds `marker` on top.
+/// Built without any checkout, so no filter ever ran on it.
+fn spy_origin() -> TempDir {
+    let date = "2025-05-01T10:00:00";
+    let work = TempDir::new().unwrap();
+    let w = work.path();
+    git(w, &["init", "--quiet", "--initial-branch=main"], date);
+    std::fs::write(w.join("f"), "approved").unwrap();
+    std::fs::write(w.join("spied"), "spied").unwrap();
+    std::fs::write(
+        w.join(".gitattributes"),
+        "spied filter=spy\nmarker filter=spy\n",
+    )
+    .unwrap();
+    git(w, &["add", "."], date);
+    git(w, &["commit", "-qm", "approved"], date);
+    git(w, &["tag", "v1"], date);
+    std::fs::write(w.join("marker"), "unapproved").unwrap();
+    git(w, &["add", "marker"], date);
+    git(w, &["commit", "-qm", "default branch tip"], date);
+    let bare = TempDir::new().unwrap();
+    git(
+        bare.path(),
+        &["clone", "--quiet", "--bare", &file_url(&work), "."],
+        date,
+    );
+    bare
+}
+
+/// Runs in the child process [`the_default_branch_tip_is_never_checked_out`]
+/// starts (a `spy` smudge filter configured through git's environment); a
+/// no-op in a normal run.
+#[tokio::test]
+async fn spy_child() {
+    let Some(origin) = std::env::var_os(SPY_ORIGIN_ENV) else {
+        return;
+    };
+    let mut case = Case::new("tag:v1");
+    case.approval = ForkApproval::Any;
+    case.origin = Some(PathBuf::from(origin));
+    let run = run(case).await;
+    assert!(
+        run.delivered().starts_with("approved|"),
+        "{}",
+        run.delivered()
+    );
+}
+
+#[test]
+fn the_default_branch_tip_is_never_checked_out() {
+    // A user's checkout filter (here `spy`, standing in for git-lfs'
+    // smudge) runs on every file git checks out. Building tag `v1` must
+    // check out only `v1`: `marker`, on the default branch's unapproved
+    // tip only, must never be smudged. `spied` proves the filter works.
+    let origin = spy_origin();
+    let scratch = TempDir::new().unwrap();
+    let log = scratch.path().join("spy.log");
+    let module = module_path!();
+    let module = module.split_once("::").map_or(module, |(_, rest)| rest);
+    let name = format!("{module}::spy_child");
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+        .env(SPY_ORIGIN_ENV, origin.path())
+        .env("APVM_TEST_SPY_LOG", &log)
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "filter.spy.smudge")
+        .env(
+            "GIT_CONFIG_VALUE_0",
+            r#"sh -c 'printf "%s\n" "$1" >> "$APVM_TEST_SPY_LOG"; cat' spy %f"#,
+        )
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    assert!(stdout.contains("1 passed"), "{stdout}\n{stderr}");
+
+    let smudged = std::fs::read_to_string(&log).unwrap_or_default();
+    assert_eq!(smudged.lines().collect::<Vec<_>>(), ["spied"], "{smudged}");
 }
