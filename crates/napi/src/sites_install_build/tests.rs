@@ -729,11 +729,10 @@ fn the_other_repository_option_is_this_call_s_key() {
 
 #[test]
 fn the_project_s_own_repository_is_refused_naming_the_option() {
-    let own = apvm_core::Error::InvalidSourceRepo(
-        "Repository 'wp-media/wp-rocket' is the wp-rocket project's own repository: drop \
-         --from-repo to build from it"
-            .to_string(),
-    );
+    let own = apvm_core::Error::InvalidSourceRepo(format!(
+        "Repository 'wp-media/wp-rocket' is the wp-rocket project's own repository: {}",
+        apvm_core::DROP_FROM_REPO_ADVICE
+    ));
     let lines = std::cell::RefCell::new(Vec::<String>::new());
     let note = |line: &str| lines.borrow_mut().push(line.to_string());
     let rejection = noted(Failure::Core(own), note);

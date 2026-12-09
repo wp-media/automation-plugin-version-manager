@@ -190,7 +190,8 @@ Order and dependencies (each phase header repeats its own):
 #### P3.6 — napi: `fromRepo` · S · easy · Depends: P1.3, P2.3, P3.4 · Parallel: P3.5
 - **Done (2026-12-09):** pure `types::source_repo(fromRepo, gitRef, has_repo_path)` (`GitHubRepo::parse`, its refusal prefixed `` `fromRepo`: ``; then `repoPath` beside it; then `is_release_ref`; the last two never echo values), used by `build()`'s `build_request` and `installBuild`'s `OriginFields::apply` (`fromRepo` in `BUILD_KEYS`; checked against the request's `gitRef`, so before any site; prefixed `apvm.installBuild(): `); all `InvalidArg`; `null` is absent. `JsBuildOutput.fromRepo: string | null` (canonical). Notes:
   - `warmCache()`: `WarmOptions` is a napi object, which **ignores unknown keys**, so a `fromRepo` would have silently warmed the registry repo; it is now a `fromRepo?: never` field rejecting any non-`null` value with `InvalidArg` (fail closed).
-  - Core's "drop --from-repo" is rewritten to "drop `fromRepo`" by `error::core_message` (only `InvalidSourceRepo`; used by `Rejection::core`, `core_js_error`, `core_error_to_napi`, so the run log's `failed:` line too); core text unchanged; `the_core_still_says_drop_from_repo` guards it via `include_str!` of `build_target.rs`.
+  - Core's advice is the public const `apvm_core::DROP_FROM_REPO_ADVICE` (`drop --from-repo to build from it`, used by `BuildTarget::from_repo`); napi's `error::core_message` replaces that exact ending of an `InvalidSourceRepo` text with "drop `fromRepo` to build from it" (used by `Rejection::core`, `core_js_error`, `core_error_to_napi`, so the run log's `failed:` line too); core's text unchanged.
+  - `WarmOptions.fromRepo` is typed `never`; `null` is accepted at runtime only.
   - Test edits (shape only): Node "zips" key list gains `fromRepo`; `BuildOptions`/`WarmOptions` literals in `apvm.rs` tests gain `from_repo: None`.
 
 #### P3.7 — Manual acceptance (advisory fork) · XS · easy · Depends: P3.5

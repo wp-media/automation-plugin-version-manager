@@ -579,10 +579,10 @@ pub(crate) fn core_error_props(err: &apvm_core::Error) -> ErrorProps {
     }
 }
 
-/// The JS message of a core error (pure): its text, except that the one
-/// CLI flag the core names in a message a napi call can reach, `--from-repo`
-/// in the refusal of the project's own repository as `fromRepo`
-/// ([`apvm_core::Error::InvalidSourceRepo`]), is named as the napi option.
+/// The JS message of a core error (pure): its text, except that the
+/// refusal of the project's own repository as `fromRepo`
+/// ([`apvm_core::Error::InvalidSourceRepo`]) ends with the napi option
+/// instead of the core's CLI advice ([`apvm_core::DROP_FROM_REPO_ADVICE`]).
 /// The core's text is left as is (the CLI shows it).
 ///
 /// # Arguments
@@ -590,21 +590,20 @@ pub(crate) fn core_error_props(err: &apvm_core::Error) -> ErrorProps {
 /// * `err` - The core error
 pub(crate) fn core_message(err: &apvm_core::Error) -> String {
     let message = err.to_string();
-    match err {
-        // Repository names hold no spaces, so only the core's own advice
-        // can match.
-        apvm_core::Error::InvalidSourceRepo(_) => {
-            message.replace(CLI_DROP_FROM_REPO, DROP_FROM_REPO)
-        }
-        _ => message,
+    let apvm_core::Error::InvalidSourceRepo(_) = err else {
+        return message;
+    };
+    // Core builds every `InvalidSourceRepo` text from its own words and
+    // trusted or escaped parts, so a caller's input can't forge this
+    // exact ending; anything else is left untouched.
+    match message.strip_suffix(apvm_core::DROP_FROM_REPO_ADVICE) {
+        Some(head) => format!("{head}{DROP_FROM_REPO}"),
+        None => message,
     }
 }
 
-/// The core's advice for a `--from-repo` naming the project's own repository.
-const CLI_DROP_FROM_REPO: &str = "drop --from-repo";
-
-/// [`CLI_DROP_FROM_REPO`] for a napi caller.
-const DROP_FROM_REPO: &str = "drop `fromRepo`";
+/// [`apvm_core::DROP_FROM_REPO_ADVICE`] for a napi caller.
+const DROP_FROM_REPO: &str = "drop `fromRepo` to build from it";
 
 /// An [`apvm_core::Error`] as a JS `Error` whose `code` is
 /// [`core_error_code`], whose message is [`core_message`] and whose other
@@ -1315,31 +1314,25 @@ mod tests {
 
     #[test]
     fn a_core_message_names_from_repo_as_the_napi_option() {
-        let own = apvm_core::Error::InvalidSourceRepo(
-            "Repository 'o/r' is the imagify project's own repository: drop --from-repo to \
-             build from it"
-                .to_string(),
-        );
+        let own = apvm_core::Error::InvalidSourceRepo(format!(
+            "Repository 'o/r' is the imagify project's own repository: {}",
+            apvm_core::DROP_FROM_REPO_ADVICE
+        ));
         assert_eq!(
             core_message(&own),
             "Repository 'o/r' is the imagify project's own repository: drop `fromRepo` to \
              build from it"
         );
-        // Every other message is the core's, unchanged, the same text in
-        // another variant included.
+        // Only that exact ending of that variant is rewritten.
         let other = apvm_core::Error::InvalidSourceRepo("A build takes one source".to_string());
         assert_eq!(core_message(&other), other.to_string());
-        let git = apvm_core::Error::Git("drop --from-repo".to_string());
+        let inside = apvm_core::Error::InvalidSourceRepo(format!(
+            "{} and more",
+            apvm_core::DROP_FROM_REPO_ADVICE
+        ));
+        assert_eq!(core_message(&inside), inside.to_string());
+        let git = apvm_core::Error::Git(apvm_core::DROP_FROM_REPO_ADVICE.to_string());
         assert_eq!(core_message(&git), git.to_string());
-    }
-
-    #[test]
-    fn the_core_still_says_drop_from_repo() {
-        // The core's text is not reachable from here (no build runs
-        // offline): its source is the guard that `core_message` still
-        // finds what it rewrites.
-        let core = include_str!("../../core/src/commands/build_target.rs");
-        assert!(core.contains(CLI_DROP_FROM_REPO));
     }
 
     #[test]

@@ -1009,6 +1009,8 @@ pub struct WarmOptions {
     /// Not a warm option: a build from another GitHub repository is never
     /// cached, so there is nothing to warm. Any value but `null` rejects
     /// with `InvalidArg` (instead of warming the project's repository).
+    /// Typed `never`, so TypeScript refuses every value; `null` is
+    /// accepted at runtime only (as absent).
     #[napi(ts_type = "never")]
     pub from_repo: Option<Either<String, Null>>,
 }
