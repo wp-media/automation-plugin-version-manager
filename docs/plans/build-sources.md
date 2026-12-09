@@ -44,13 +44,13 @@ No advisory ids, private repo names or tokens are recorded here.
 
 | # | Fact |
 |---|---|
-| A1 | Temporary private forks exist for two of the three registry repos (draft and closed advisories). BackWPup's advisory list is not readable (404). |
+| A1 | Temporary private forks of registry repositories exist and are readable with a token that has access; not every registry repo's advisory list is readable (404). |
 | A2 | Repo metadata of the fork: `private: true`, `fork: false`, **no `parent`/`source`**, owner = the registry repo's owner, name = registry name + advisory id, `allow_forking: false`. So it can't be recognized as a fork of the registry repo from metadata; S16's owner rule trusts it (intended). |
 | A3 | Anonymous: repo API 404, HTTPS `ls-remote` refused. |
 | A4 | `GET /repos/{fork}/pulls/{n}` works; `base.repo` = the **registry** repo, `head.repo` = the fork, so `cross_repository` is true (the existing fork gate fires too). The same number on the registry repo is 404: PR numbers belong to the fork. |
 | A5 | The fork serves `refs/pull/{n}/head` = the API's `head.sha`, over SSH and over HTTPS with the token as the `x-access-token` Basic `extraheader` apvm uses (a `gh` OAuth token). |
 | A6 | The fork's commits and contents APIs answer for the PR head. Its branches API works; its **tags API returns 404**. |
-| A7 | Forks of **closed** advisories still exist and are readable. No published advisory with a fork was available: GitHub's docs say "Publishing a security advisory deletes the temporary private fork" (when is not stated) — unverified here. Docs: "integrations, including CI, cannot access temporary private forks"; nothing on classic vs fine-grained PATs. Verified only with a `gh` OAuth token (`repo` scope), which also builds an advisory fork end to end (P3.7); **classic and fine-grained PATs are unverified**. |
+| A7 | Closing an advisory without publishing it does not delete its fork (still readable). Deletion on publishing was not observed: GitHub's docs say "Publishing a security advisory deletes the temporary private fork" (when is not stated) — unverified here. Docs: "integrations, including CI, cannot access temporary private forks"; nothing on classic vs fine-grained PATs. Verified only with a `gh` OAuth token (`repo` scope), which also builds an advisory fork end to end (P3.7); **classic and fine-grained PATs are unverified**. |
 | A8 | The registry repo's commits API (anonymous) answers 422 for an unmerged advisory head (not exposed), and 200 for one already merged into the public network. A `git fetch <registry> <sha>` of such a merged commit works. apvm never fetches by SHA (F12). |
 | A9 | GitHub docs (2026-12-09): "collaborators on the security advisory can access the temporary private fork"; "Collaborators have write permissions to the security advisory"; "Anyone with write permissions to a security advisory can collaborate on a patch by committing changes to a temporary private fork". Users are added by name; whether non-members can be added is not stated (likely, e.g. the reporter): unverified. |
 
