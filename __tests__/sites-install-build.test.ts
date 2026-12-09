@@ -13,7 +13,8 @@ import { FAKES, LAB_CALL_WORST_MS, Lab, missingTool, recorder, rejection, settle
 // apvm.installBuild() (plan §11, P8.7). Hermetically (the lab, ./sites-lab.ts):
 // the refusals, a dry run and plans no site acts on, none of which may build
 // (the instance's cache directory is removed after create(): a build would
-// make it again). The build itself needs the network: the gated E2Es at the
+// make it again), and `repoPath` builds the build rejects offline (unusable,
+// untrusted). The build itself needs the network: the gated E2Es at the
 // end (APVM_E2E_BUILD=1 with the E2E harness and a GitHub token), including
 // ConfirmationRequired: a reason only binding the built package reveals (a
 // network-only build on a multisite: network_restore). napi has no hook to
@@ -120,7 +121,7 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('apvm
       ['empty gitRef', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, gitRef: '' }), /`options\.gitRef` must not be empty$/],
       ['empty version', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, version: '' }), /`options\.version` must not be empty$/],
       ['unsafe version', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, version: '1; touch x' }), /^apvm\.installBuild\(\): `options\.version` must use letters, digits, '\.', '_', '\+' or '-' \(max 64 characters\), got '1; touch x'$/],
-      ['zips (install()’s)', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, zips: ['a.zip'] } as never), /^apvm\.installBuild\(\): unknown field `options\.zips` \(expected ifInstalled, activate, network, keepSiblings, healthCheck, allowFileMods, dryRun, lockWaitSecs, project, gitRef, variants, version, noCache, allowBindConfirmations\)$/],
+      ['zips (install()’s)', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, zips: ['a.zip'] } as never), /^apvm\.installBuild\(\): unknown field `options\.zips` \(expected ifInstalled, activate, network, keepSiblings, healthCheck, allowFileMods, dryRun, lockWaitSecs, project, gitRef, variants, version, noCache, allowBindConfirmations, approvedForkCommit, trustFork, repoPath, includeUncommitted, fromRepo\)$/],
       ['variants not a list', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, variants: 'free' } as never), /`options\.variants` must be an array of strings/],
       ['non-boolean noCache', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, noCache: 1 } as never), /`options\.noCache` must be a boolean/],
       ['non-boolean allowBindConfirmations', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, allowBindConfirmations: 'yes' } as never), /`options\.allowBindConfirmations` must be a boolean/],
@@ -135,6 +136,26 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('apvm
       ['unknown variant', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, variants: ['gold'] }), /has no variant 'gold'/],
       ['variant twice', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, variants: ['free', 'free'] }), /variant 'free' is given twice/],
       ['two variants of one slug', 'VariantConflict', () => apvm.installBuild(manager, shop, { ...ok, variants: ['pro-de', 'pro-en'] }, undefined, onBuild), /all install to 'backwpup-pro'/],
+      ['both fork approvals', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, approvedForkCommit: 'c'.repeat(40), trustFork: true }), /^apvm\.installBuild\(\): `approvedForkCommit` and `trustFork: true` cannot be combined/],
+      ['non-string approvedForkCommit', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, approvedForkCommit: 1 } as never), /`options\.approvedForkCommit` must be a string/],
+      ['non-boolean trustFork', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, trustFork: 'yes' } as never), /`options\.trustFork` must be a boolean/],
+      // A local repository's shape is checked here; the repository itself is opened only when the build starts.
+      ['relative repoPath', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, repoPath: 'src/backwpup' }), /^apvm\.installBuild\(\): `repoPath` must be an absolute path to a directory inside a local git repository$/],
+      ['includeUncommitted without repoPath', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, includeUncommitted: true }), /^apvm\.installBuild\(\): `includeUncommitted: true` requires `repoPath`/],
+      ['non-string repoPath', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, repoPath: 1 } as never), /`options\.repoPath` must be a string/],
+      ['non-boolean includeUncommitted', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, includeUncommitted: 'yes' } as never), /`options\.includeUncommitted` must be a boolean/],
+      // `null` is absent (`err.commit` of an unknown commit is `null`): not both approvals, so the variant rules are reached.
+      ['null approvedForkCommit beside trustFork', 'VariantConflict', () => apvm.installBuild(manager, shop, { ...ok, variants: ['pro-de', 'pro-en'], approvedForkCommit: null, trustFork: true }, undefined, onBuild), /all install to 'backwpup-pro'/],
+      ['null trustFork beside approvedForkCommit', 'VariantConflict', () => apvm.installBuild(manager, shop, { ...ok, variants: ['pro-de', 'pro-en'], approvedForkCommit: 'c'.repeat(40), trustFork: null }, undefined, onBuild), /all install to 'backwpup-pro'/],
+      ['null repoPath beside includeUncommitted: true', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, repoPath: null, includeUncommitted: true }), /`includeUncommitted: true` requires `repoPath`/],
+      ['null repoPath beside includeUncommitted: false', 'VariantConflict', () => apvm.installBuild(manager, shop, { ...ok, variants: ['pro-de', 'pro-en'], repoPath: null, includeUncommitted: false }, undefined, onBuild), /all install to 'backwpup-pro'/],
+      // Another GitHub repository: its name, its conflict with repoPath and a release gitRef are refused here, before any site.
+      ['invalid fromRepo', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, gitRef: 'branch:develop', fromRepo: 'https://github.com/o/r' }), /^apvm\.installBuild\(\): `fromRepo`: Invalid repository 'https:\/\/github\.com\/o\/r': URLs and hosts are not accepted, only OWNER\/REPO$/],
+      ['fromRepo without a slash', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, gitRef: 'branch:develop', fromRepo: 'o' }), /^apvm\.installBuild\(\): `fromRepo`: Invalid repository 'o'/],
+      ['fromRepo with repoPath', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, gitRef: 'branch:develop', fromRepo: 'o/r', repoPath: lab.path('repo') }), /^apvm\.installBuild\(\): `fromRepo` and `repoPath` cannot be combined/],
+      ['fromRepo with a release gitRef', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, fromRepo: 'o/r' }), /^apvm\.installBuild\(\): `fromRepo` can't build a `release:` `gitRef`/],
+      ['non-string fromRepo', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, fromRepo: 1 } as never), /`options\.fromRepo` must be a string/],
+      ['null fromRepo beside a release gitRef', 'VariantConflict', () => apvm.installBuild(manager, shop, { ...ok, variants: ['pro-de', 'pro-en'], fromRepo: null }, undefined, onBuild), /all install to 'backwpup-pro'/],
     ];
     for (const [label, code, call, message] of refused) {
       const error = await rejection(call());
@@ -177,6 +198,96 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('apvm
     expect(changes(name)).toStrictEqual([]);
     expect(readdirSync(tmp)).toStrictEqual([]);
   }, PLAN_CALL_WORST_MS);
+
+  it('dryRun with repoPath records the local source and never opens the repository (opened when the build starts)', async () => {
+    const { name, tmp, manager } = await fresh('');
+    const { builds, onBuild } = buildRecorder();
+    // Absolute, but no repository: only the build would find out.
+    const repoPath = lab.path('no-such-repo');
+    const plan: JsPlanReport = await apvm.installBuild(
+      manager,
+      { sites: ['shop'] },
+      { ...BACKWPUP_FREE, variants: ['free'], dryRun: true, repoPath, includeUncommitted: true },
+      undefined,
+      onBuild,
+    );
+    expect(plan).toMatchObject({ operation: 'install', dryRun: true, ok: true, packages: [] });
+    expect(readFileSync(plan.log!, 'utf8')).toContain(`no-cache no local '${repoPath}' +uncommitted`);
+    await settle();
+    expect(builds).toStrictEqual([]);
+    expect(existsSync(repoPath)).toBe(false);
+    expect(existsSync(cacheDir)).toBe(false);
+    expect(changes(name)).toStrictEqual([]);
+    expect(readdirSync(tmp)).toStrictEqual([]);
+  }, PLAN_CALL_WORST_MS);
+
+  it('dryRun with fromRepo records the other repository and looks nothing up (looked up when the build starts)', async () => {
+    const { name, tmp, manager } = await fresh('');
+    const { builds, onBuild } = buildRecorder();
+    const plan: JsPlanReport = await apvm.installBuild(
+      manager,
+      { sites: ['shop'] },
+      { ...BACKWPUP_FREE, gitRef: 'branch:develop', variants: ['free'], dryRun: true, fromRepo: 'Some-Owner/backwpup.git' },
+      undefined,
+      onBuild,
+    );
+    expect(plan).toMatchObject({ operation: 'install', dryRun: true, ok: true, packages: [] });
+    // As typed, without its `.git`.
+    expect(readFileSync(plan.log!, 'utf8')).toContain("ref 'branch:develop' variants free version - no-cache no repo 'Some-Owner/backwpup'");
+    await settle();
+    expect(builds).toStrictEqual([]);
+    expect(existsSync(cacheDir)).toBe(false);
+    expect(changes(name)).toStrictEqual([]);
+    expect(readdirSync(tmp)).toStrictEqual([]);
+  }, PLAN_CALL_WORST_MS);
+
+  it('a repoPath build rejects when the build opens the repository (unusable: InvalidArg; no origin: LocalRepoNotTrusted), no site changed', async () => {
+    // A site with steps, so the call plans, then builds: offline, as a local build needs no network.
+    const { name, tmp, manager } = await fresh('');
+    const shop = { sites: ['shop'] };
+    const local = { project: 'backwpup', gitRef: 'HEAD', variants: ['free'] };
+    // The run log's last line, without its timestamp: the call's `failed: <code>: <message>`.
+    const lastLine = (log: string): string => (readFileSync(log, 'utf8').trimEnd().split('\n').at(-1) ?? '').replace(/^\S+ /, '');
+
+    // Absolute, but no repository there.
+    const unusable = (await rejection(
+      apvm.installBuild(manager, shop, { ...local, repoPath: lab.path('no-such-repo') }),
+    )) as { code?: string; message: string; log?: string };
+    expect(unusable.code).toBe('InvalidArg');
+    expect(unusable.message).toMatch(/^Local repository '/);
+    expect(lastLine(unusable.log!)).toBe(`failed: invalid_input: ${unusable.message}`);
+
+    // A repository with a commit but no `origin`: untrusted, rejected before anything is cloned or run.
+    const repoPath = lab.path('no-origin-repo');
+    await mkdir(repoPath);
+    const git = (...args: string[]): void => {
+      const run = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', ...args], { cwd: repoPath });
+      if (run.status !== 0) throw new Error(`git ${args.join(' ')}: ${run.stderr}`);
+    };
+    git('init', '-q');
+    await writeFile(join(repoPath, 'backwpup.php'), '<?php\n');
+    git('add', '.');
+    git('commit', '-q', '-m', 'init');
+    const head = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: repoPath, encoding: 'utf8' }).stdout.trim();
+    const untrusted = (await rejection(apvm.installBuild(manager, shop, { ...local, repoPath }))) as {
+      code?: string;
+      message: string;
+      log?: string;
+      reason?: string;
+      commit?: string;
+      origin?: string | null;
+    };
+    expect(untrusted.code).toBe('LocalRepoNotTrusted');
+    expect(untrusted).toMatchObject({ reason: 'noOrigin', commit: head, origin: null });
+    expect(untrusted.message).toContain('retry `installBuild()` with `approvedForkCommit`');
+    expect(lastLine(untrusted.log!)).toBe(`failed: not_approved: ${untrusted.message}`);
+
+    await settle();
+    expect(existsSync(cacheDir)).toBe(false);
+    expect(changes(name)).toStrictEqual([]);
+    expect(lab.wpPlugins(name)).toBe('');
+    expect(readdirSync(tmp)).toStrictEqual([]);
+  }, 2 * PLAN_CALL_WORST_MS);
 
   it('a plan no site acts on (skip, fail) resolves with build null and builds nothing', async () => {
     const { name, tmp, manager } = await fresh('backwpup active\n');

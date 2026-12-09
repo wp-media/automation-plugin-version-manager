@@ -30,7 +30,7 @@ For extended CLI documentation, see the [CLI crate README](crates/cli/README.md)
 ## Features
 
 - **Build from any git ref** — branch, tag, commit SHA, or PR number
-- **Local and fork builds** — `--repo <DIR>` builds from a local clone (never cached), `--uncommitted` adds its working-tree changes on top of `HEAD`. Code that may not come from the plugin's repository (a fork PR, a clone of another origin) asks `[y/N]` before anything is cloned or run; `--trust-fork` skips the question and is required without a terminal
+- **Local, fork and other-repository builds** — `--repo <DIR>` builds from a local clone (never cached), `--uncommitted` adds its working-tree changes on top of `HEAD`; `--from-repo <OWNER/REPO>` builds from another GitHub repository, e.g. a security advisory's private fork (never cached). Code that may not come from the plugin's repository owner (a fork PR, a clone of another origin, another owner's repository) asks `[y/N]` before anything is cloned or run; `--trust-fork` skips the question and is required without a terminal
 - **Download from GitHub Releases** — skip the build entirely and download pre-built assets from a GitHub Release (e.g., `release:5.6.8`). Currently available for BackWPup
 - **Special keyword refs** — use `tag:latest-stable`, `tag:latest`, `release:latest-stable`, `release:latest` (and their `previous-*` variants) to dynamically resolve the most recent tags or releases without knowing the exact version
 - **Automatic ref detection** — `v1.0.0` resolves to a tag, `develop` to a branch, `123` to PR #123, and version-like inputs (e.g., `5.6.8`) are checked against GitHub Releases first (when the plugin supports releases)
@@ -199,12 +199,15 @@ apvm --verbose build backwpup 123 -v 5.1.0
 apvm build wp-rocket HEAD ./out --repo ~/src/wp-rocket
 apvm build backwpup HEAD --repo . --uncommitted
 
-# A fork PR asks [y/N] first: building runs its npm/composer scripts with your permissions.
+# A fork PR of another owner asks [y/N] first: building runs its npm/composer scripts with your permissions.
 # --trust-fork builds without asking (required without a terminal: scripts, CI)
 apvm build imagify pr:123 --trust-fork
+
+# Build from another GitHub repository (e.g. an advisory's private fork; never cached)
+apvm build wp-rocket pr:3 ./out --from-repo <owner>/<repo>
 ```
 
-`--repo` resolves `<GIT_REF>` in the clone (`HEAD`, a branch, a tag, a SHA, `origin/x`; not `pr:`/`release:`) and only reads it. A clone with no `origin` or another one, or whose built commit is the tip of a branch tracking a PR ref or another repository, asks first, like a fork PR. Fork builds are never stored in the cache. Details: [Local repository builds](crates/cli/README.md#local-repository-builds). Advisory forks, other remotes, and fork PRs for `apvm wp install`: [Building from other sources](.claude/skills/apvm-cli/references/git-refs.md#building-from-other-sources).
+`--repo` resolves `<GIT_REF>` in the clone (`HEAD`, a branch, a tag, a SHA, `origin/x`; not `pr:`/`release:`) and only reads it. A clone with no `origin` or another one, or whose built commit is the tip of a branch tracking a PR ref or another repository, asks first, like a fork PR. Builds of other owners' forks are never stored in the cache. Details: [Local repository builds](crates/cli/README.md#local-repository-builds). `--from-repo` resolves `<GIT_REF>` in that repository (not `release:`); one of the registry owner (`wp-media`, e.g. an advisory fork) is trusted, another owner's asks first; a private one needs a token that can read it. Details: [Other GitHub repositories](crates/cli/README.md#other-github-repositories). Other remotes and fork PRs for `apvm wp install`: [Building from other sources](.claude/skills/apvm-cli/references/git-refs.md#building-from-other-sources).
 
 For WP Rocket and Imagify the version lives in the plugin's source, so `-v` is
 optional: omit it and the version is auto-detected (the artifact is named
@@ -269,7 +272,7 @@ apvm build backwpup 123 -v 5.1.0 --variants free,pro-en --warm-cache
 apvm build backwpup release:5.6.8 --warm-cache
 ```
 
-The summary distinguishes what was already cached (`reused`) from what had to be `built` or `downloaded` to warm it — all of which are cached afterwards. `--warm-cache` cannot be combined with `--no-cache` (warming _is_ a cache operation — this is a hard error). An output directory is a no-op with `--warm-cache` rather than an error: passing one is accepted and simply ignored, with a note printed to explain why. `--warm-cache` is refused with `--repo` and for a fork PR: neither is ever cached.
+The summary distinguishes what was already cached (`reused`) from what had to be `built` or `downloaded` to warm it — all of which are cached afterwards. `--warm-cache` cannot be combined with `--no-cache` (warming _is_ a cache operation — this is a hard error). An output directory is a no-op with `--warm-cache` rather than an error: passing one is accepted and simply ignored, with a note printed to explain why. `--warm-cache` is refused with `--repo`, `--from-repo` and for a fork PR of another owner: none is ever cached.
 
 ### List Plugins
 
@@ -449,7 +452,7 @@ The CLI and NAPI bindings resolve a GitHub token from multiple sources, checked 
 4. **`gh auth token`** command ([gh CLI](https://cli.github.com/) ≥ 2.17.0)
 5. **gh CLI config file** — `~/.config/gh/hosts.yml`
 
-A token is **required** for private repositories (e.g., BackWPup), except for `--repo` builds, which never use one. It is optional for public repositories (their PRs included) but recommended for higher API rate limits (5,000 vs 60 requests/hour).
+A token is **required** for private repositories (e.g., BackWPup, or a private `--from-repo` repository), except for `--repo` builds, which never use one. It is optional for public repositories (their PRs included) but recommended for higher API rate limits (5,000 vs 60 requests/hour).
 
 ### Debug Logging
 
@@ -529,7 +532,7 @@ Tests that build live from GitHub (napi [`__tests__/apvm.test.ts`](__tests__/apv
 | [tracing](https://docs.rs/tracing/0.1)     | 0.1     | Structured logging             |
 | [chrono](https://docs.rs/chrono/0.4)       | 0.4     | Date/time for manifests        |
 | [sha2](https://docs.rs/sha2/0.11)          | 0.11    | Artifact hashing               |
-| [zip](https://docs.rs/zip/8)               | 8       | ZIP archive creation           |
+| [zip](https://docs.rs/zip/9)               | 9       | ZIP archive creation           |
 | [which](https://docs.rs/which/8)           | 8       | Tool dependency checking       |
 | [walkdir](https://docs.rs/walkdir/2)       | 2       | Recursive directory traversal  |
 | [self-replace](https://docs.rs/self-replace/1) | 1   | Atomic binary self-replacement |

@@ -45,8 +45,9 @@ use self::private_dir::PrivateDir;
 use crate::Apvm;
 use crate::build::ProducedArtifact;
 use crate::build::progress::ProgressReporter;
-use crate::commands::{BuildOutput, BuildRequest};
+use crate::commands::{BuildOutput, BuildRequest, ForkApproval, LocalSource};
 use crate::error::{Error, Result};
+use crate::git::GitHubRepo;
 use crate::projects::ProjectRegistry;
 
 mod private_dir;
@@ -165,14 +166,23 @@ impl DeployError {
 /// The code of a build that failed (plan §4.5, P8.6).
 pub const BUILD_FAILED: &str = "build_failed";
 
+/// The code of a build refused because its code is not approved
+/// (build-sources S4): a fork PR, an untrusted local repository or another
+/// owner's GitHub repository without the caller's approval, or one whose
+/// commit moved since it was approved.
+pub const NOT_APPROVED: &str = "not_approved";
+
 /// An apvm error's stable code (plan §4.5), as front ends report a failed
 /// build-and-install (the CLI's `--json` and run log, napi's run log): the
 /// deploy refusal's own ([`DeployError::code`]) and the library's
 /// ([`apvm_sites::Error::code`]); `invalid_input` for what the user can fix
 /// in the arguments or the config (an unknown project, repository, release
 /// or git reference, a private repository without a token, a release
-/// without the assets); [`BUILD_FAILED`] for every other failure of the
-/// build (git, GitHub, the build's own commands, the cache, I/O).
+/// without the assets, an unusable local repository, a missing or unusable
+/// other GitHub repository); [`NOT_APPROVED`] for
+/// code the caller did not approve ([`BuildPackageRequest::fork_approval`]
+/// approves it); [`BUILD_FAILED`] for every other failure of the build
+/// (git, GitHub, the build's own commands, the cache, I/O).
 ///
 /// # Arguments
 ///
@@ -188,10 +198,17 @@ pub fn error_code(error: &Error) -> &'static str {
         | Error::RefNotFound(_)
         | Error::ReleaseNotFound { .. }
         | Error::NoMatchingReleaseAssets { .. }
-        | Error::ReleasesNotAvailable { .. } => apvm_sites::Code::InvalidInput.as_str(),
-        // A fork PR: nothing in a build-and-install can approve it (no
-        // approval option yet), so it is a failed build, as documented.
-        Error::ForkNotApproved { .. } | Error::ForkApprovalStale { .. } => BUILD_FAILED,
+        | Error::ReleasesNotAvailable { .. }
+        | Error::LocalRepo { .. }
+        | Error::SourceRepoNotFound { .. }
+        | Error::InvalidSourceRepo(_) => apvm_sites::Code::InvalidInput.as_str(),
+        // Scripts tell "approve it" from a broken build (S4).
+        Error::ForkNotApproved { .. }
+        | Error::ForkApprovalStale { .. }
+        | Error::LocalRepoNotTrusted { .. }
+        | Error::LocalApprovalStale { .. }
+        | Error::SourceRepoNotTrusted { .. }
+        | Error::SourceRepoApprovalStale { .. } => NOT_APPROVED,
         _ => BUILD_FAILED,
     }
 }
@@ -449,11 +466,26 @@ pub struct BuildPackageRequest {
     pub version: Option<String>,
     /// Skip the artifact cache for this build.
     pub no_cache: bool,
+    /// The approval of code that does not come from the registry
+    /// repository's owner (a fork PR whose head repository another owner
+    /// holds, an untrusted [`Self::local`] repository); default
+    /// [`ForkApproval::Deny`], which refuses it ([`NOT_APPROVED`]).
+    pub fork_approval: ForkApproval,
+    /// Build from this local repository instead of cloning the registry
+    /// repository (as [`BuildRequest::local`]: same trust check, gated by
+    /// [`Self::fork_approval`], never cached). The repository is opened
+    /// when the build starts. Default `None`.
+    pub local: Option<LocalSource>,
+    /// Build from this github.com repository instead of the registry
+    /// repository (as [`BuildRequest::from_repo`]: no `release:`, pinned
+    /// checkouts, never cached; another owner's repository is gated by
+    /// [`Self::fork_approval`]). Default `None`.
+    pub from_repo: Option<GitHubRepo>,
 }
 
 impl BuildPackageRequest {
     /// A request for `project` at `git_ref`: no variant, no version pin,
-    /// cache on.
+    /// cache on, no approval, from the registry repository.
     ///
     /// # Arguments
     ///
@@ -466,6 +498,9 @@ impl BuildPackageRequest {
             variants: Vec::new(),
             version: None,
             no_cache: false,
+            fork_approval: ForkApproval::Deny,
+            local: None,
+            from_repo: None,
         }
     }
 
@@ -490,9 +525,41 @@ impl BuildPackageRequest {
         self
     }
 
+    /// Approve code that does not come from the registry repository's
+    /// owner (see [`ForkApproval`]); `Deny` (the default) refuses it.
+    #[must_use]
+    pub fn fork_approval(mut self, approval: ForkApproval) -> Self {
+        self.fork_approval = approval;
+        self
+    }
+
+    /// Build from a local repository (see [`LocalSource`]; same trust
+    /// check, never cached); `None` (the default) clones the registry
+    /// repository.
+    #[must_use]
+    pub fn local(mut self, local: Option<LocalSource>) -> Self {
+        self.local = local;
+        self
+    }
+
+    /// Build from another github.com repository (see
+    /// [`BuildRequest::from_repo`]); `None` (the default) clones the
+    /// registry repository.
+    #[must_use]
+    pub fn from_repo(mut self, repo: Option<GitHubRepo>) -> Self {
+        self.from_repo = repo;
+        self
+    }
+
     /// The run log's line for this build: `build: project <p> ref '<ref>'
-    /// variants <v,…|-> version '<v>'|- no-cache <yes|no>`. Typed text is
-    /// escaped, and the reference and version are quoted
+    /// variants <v,…|-> version '<v>'|- no-cache <yes|no>`, then
+    /// ` approval any` or ` approval commit <sha7>` when approved (a value
+    /// that is no full SHA quoted, cut at 64 characters; with `Deny` the
+    /// line is unchanged, S15), then ` local '<dir>'[ +uncommitted]` for a
+    /// local build (the directory as given, cut at 256 characters: front
+    /// ends pass its absolute root), then ` repo '<owner/repo>'` for a
+    /// build from another repository (as typed). Typed text is escaped,
+    /// and the reference, version, directory and repository are quoted
     /// ([`log_quoted`]): they may hold spaces or words such as
     /// ` no-cache yes`, which must not pass for another field.
     pub fn log_line(&self) -> String {
@@ -503,12 +570,79 @@ impl BuildPackageRequest {
         };
         let version = self.version.as_deref().map_or("-".into(), log_quoted);
         let no_cache = if self.no_cache { "yes" } else { "no" };
+        let approval = approval_log(&self.fork_approval).unwrap_or_default();
+        let local = self.local.as_ref().map(local_log).unwrap_or_default();
+        let repo = self
+            .from_repo
+            .as_ref()
+            .map(|repo| format!(" repo {}", log_quoted(&repo.full_name())))
+            .unwrap_or_default();
         format!(
-            "build: project {} ref {} variants {variants} version {version} no-cache {no_cache}",
+            "build: project {} ref {} variants {variants} version {version} no-cache {no_cache}{approval}{local}{repo}",
             printable(&self.project),
             log_quoted(&self.git_ref),
         )
     }
+}
+
+/// The most characters of a non-SHA approval the run log keeps: the
+/// longest SHA (SHA-256's 64 hex digits), so a value cut here was never
+/// one.
+const APPROVAL_LOG_MAX: usize = 64;
+
+/// The run log's approval suffix (S15): `None` for `Deny`, ` approval any`,
+/// or ` approval commit <c>` where `<c>` is a full SHA's first 7 digits
+/// (lowercase), or any other value (a caller's typo; the build refuses it
+/// as stale) quoted ([`log_quoted`]) and cut at [`APPROVAL_LOG_MAX`]
+/// characters (`…`).
+///
+/// # Arguments
+///
+/// * `approval` - The request's approval
+fn approval_log(approval: &ForkApproval) -> Option<String> {
+    match approval {
+        ForkApproval::Deny => None,
+        ForkApproval::Any => Some(" approval any".into()),
+        ForkApproval::Commit(commit) => Some(format!(" approval commit {}", logged_commit(commit))),
+    }
+}
+
+/// An approved commit as the run log shows it (see [`approval_log`]): a
+/// full SHA's first 7 digits in lowercase (as git prints SHAs).
+///
+/// # Arguments
+///
+/// * `commit` - The approved commit, as the caller gave it
+fn logged_commit(commit: &str) -> String {
+    if crate::git::is_full_sha(commit) {
+        return commit.get(..7).unwrap_or(commit).to_ascii_lowercase();
+    }
+    let (kept, cut) = apvm_sites::clipped_to(commit, APPROVAL_LOG_MAX);
+    log_quoted(&format!("{kept}{cut}"))
+}
+
+/// The most characters of a local directory the run log keeps: room for
+/// any real path while bounding the line a caller's value can produce.
+const LOCAL_DIR_LOG_MAX: usize = 256;
+
+/// The run log's local-source suffix: ` local '<dir>'`, then
+/// ` +uncommitted` when uncommitted changes are included. The directory is
+/// lossily decoded when it is not UTF-8, cut at [`LOCAL_DIR_LOG_MAX`]
+/// characters (`…`), and [`log_quoted`].
+///
+/// # Arguments
+///
+/// * `local` - The request's local source
+fn local_log(local: &LocalSource) -> String {
+    let path = local.repo_dir.to_string_lossy();
+    let (kept, cut) = apvm_sites::clipped_to(&path, LOCAL_DIR_LOG_MAX);
+    let dir = log_quoted(&format!("{kept}{cut}"));
+    let uncommitted = if local.uncommitted {
+        " +uncommitted"
+    } else {
+        ""
+    };
+    format!(" local {dir}{uncommitted}")
 }
 
 /// What [`Apvm::install_build`] does.
@@ -1072,7 +1206,8 @@ pub fn unapplied<S>(plan: &BatchPlan<S>, reporter: &dyn SiteReporter) -> Report 
 }
 
 /// The build request of `request` into `dir`: the variants only for a
-/// project with several (a builder with fewer ignores them).
+/// project with several (a builder with fewer ignores them); the
+/// approval, the local source and the other repository passed on as given.
 ///
 /// # Arguments
 ///
@@ -1084,6 +1219,9 @@ fn build_request(request: &BuildPackageRequest, selection: &Selection, dir: &Pat
         .version(request.version.clone())
         .variants(selection.build_variants.clone())
         .no_cache(request.no_cache)
+        .fork_approval(request.fork_approval.clone())
+        .local(request.local.clone())
+        .from_repo(request.from_repo.clone())
 }
 
 /// Turn a finished build in `dir` into its declared packages (plan §4.4

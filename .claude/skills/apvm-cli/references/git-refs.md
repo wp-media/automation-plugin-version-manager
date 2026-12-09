@@ -55,22 +55,60 @@ Untracked symlinks are skipped; symlinks resolving outside the repository
 refuse the build, committed ones included; assume-unchanged/skip-worktree
 files are built as committed (warning); only committed `.gitattributes` rules
 apply to line endings. Local builds are never cached. A clone whose `origin`
-is missing or not the plugin's repository, or whose built commit is a branch
-tip tracking a PR ref or a non-registry remote, asks first (`--trust-fork`
-skips it); see [SKILL.md](../SKILL.md) for the trust rule and its gaps.
+is missing or not a `github.com` repository of the plugin repository's owner
+(any repository of `wp-media`, any URL form, is trusted), or whose built commit
+is a branch tip tracking a PR ref or a remote that is not such a repository,
+asks first (`--trust-fork` skips it); see [SKILL.md](../SKILL.md) for the trust
+rule and its gaps.
+
+## Other GitHub repositories (`--from-repo`)
+
+Each plugin's registry repository is fixed (`apvm info <plugin>` shows it),
+so `<GIT_REF>` alone reaches only it. `--from-repo <OWNER/REPO>` (`apvm
+build`, `apvm wp install`; napi `fromRepo`) resolves `<GIT_REF>` in another
+github.com repository instead, typically a GitHub Security Advisory temporary
+private fork, whose PRs and branches the registry repository can't reach (its
+PR numbers are its own):
+
+```sh
+apvm build <plugin> pr:N ./out --from-repo <owner>/<repo>
+apvm build <plugin> branch:fix ./out --from-repo <owner>/<repo> --trust-fork
+apvm wp install -s <site> <plugin> pr:N --from-repo <owner>/<repo>
+```
+
+- Input: `OWNER/REPO` only (no URL, host or spaces; one trailing `.git`
+  dropped). `pr:`, branches, tags (and tag keywords) and commits resolve in
+  that repository; a bare number is a PR first, then a branch; a bare
+  version is a tag/branch (never a release). `release:` refs are refused
+  (another repository's release assets are prebuilt files nobody reviewed).
+- **Trust (owner rule):** a repository owned by the registry repository's
+  owner (`wp-media`; exact login, case ignored, decided from GitHub's
+  canonical name, never the typed one) is trusted: no question, credentials
+  kept. Any other owner's asks `[y/N]` first, naming the repository and the
+  commit (or takes `--trust-fork`), and its approved build runs without
+  credential variables. A PR in a trusted repository whose head lives in
+  another owner's repository still asks, as a fork PR; one yes covers both.
+- Never cached (no read, no write); every checkout is pinned to the resolved
+  (approved) commit; the clone's directory is named after the registry
+  repository, and the checkout must hold the plugin's files.
+- **Token:** the GitHub API uses the configured token as usual; git gets it
+  only when GitHub says the repository is private. A private repository needs
+  a token that can read it, otherwise GitHub hides it: `Repository '<o/r>'
+  was not found on GitHub: …`.
+- **Advisory forks:** they are private, so they need a token that can read
+  them (the advisory's collaborators can). Verified only with a `gh` OAuth
+  token (`gh auth login`); classic and fine-grained personal access tokens
+  are unverified, and GitHub's docs say integrations, including CI, can't
+  access them. Per GitHub's docs, publishing the advisory deletes its fork
+  (then: not found): build the fix from the registry repository after
+  that. Advisory forks belong to the registry owner, so they are trusted.
 
 ## Building from other sources
 
-Each plugin's repository is fixed (`apvm info <plugin>` shows it; no flag,
-config key or env var changes it), so `<GIT_REF>` only reaches that
-repository: its branches, tags, commits and PRs (fork PRs included). Code
-that lives elsewhere is built from a clone you make yourself, with `--repo`:
-
-- a GitHub Security Advisory temporary private fork (a separate repository,
-  typically named `<repo>-ghsa-xxxx-xxxx-xxxx`; not tested with apvm):
-  `pr:N`/`branch:X` resolve only in the plugin's repository, so a branch or PR
-  that exists only in the fork is out of reach;
-- another GitHub repository, or a non-GitHub remote (GitLab, any git URL).
+Code on a non-GitHub remote (GitLab, any git URL), or code you want to build
+as checked out locally, is built from a clone you make yourself, with `--repo`
+(`apvm build`, or `apvm wp install` to install it on sites). Another GitHub
+repository is simpler with [`--from-repo`](#other-github-repositories---from-repo).
 
 ```sh
 git clone <url> ~/src/plugin-fork                   # with your own git credentials
@@ -79,15 +117,18 @@ git -C ~/src/plugin-fork fetch origin pull/N/head:pr-N
 git -C ~/src/plugin-fork checkout pr-N
 apvm build <plugin> HEAD ./out --repo ~/src/plugin-fork               # asks [y/N]: answer y
 apvm build <plugin> HEAD ./out --repo ~/src/plugin-fork --trust-fork  # no terminal (scripts, CI)
-apvm wp install -s <site> --zip ./out/<zip>         # optional: deploy a zip listed under Artifacts:
+apvm wp install -s <site> <plugin> HEAD --repo ~/src/plugin-fork      # or build and install on sites
 ```
 
 - apvm makes no GitHub call for it (its build steps, e.g. `composer install`,
   may still download packages from GitHub), needs no token and never caches
   it: reaching the fork (e.g. as an advisory collaborator) is up to your
   `git clone`.
-- The clone's `origin` is not the plugin's repository, so the build asks first
-  (`… is not a clone of <owner/repo> (origin: <url>)`), and the approved build
+- A clone whose `origin` is a repository of the plugin repository's owner
+  (e.g. a `wp-media` advisory fork) is trusted: no question, credentials kept
+  (unless the built commit's branch tracks a PR ref: that still asks).
+- Any other `origin` is untrusted, so the build asks first
+  (`… is not a repository of <owner> on github.com (origin: <url>)`), and the approved build
   runs without credential variables (`GITHUB_TOKEN`, `GH_TOKEN`,
   `COMPOSER_AUTH`, `NPM_TOKEN`, `NODE_AUTH_TOKEN`, `SSH_AUTH_SOCK`, …): a build
   step that reads one of them (e.g. registry auth set through these variables,
@@ -96,16 +137,21 @@ apvm wp install -s <site> --zip ./out/<zip>         # optional: deploy a zip lis
   (`~/.npmrc`, Composer's `auth.json`, SSH keys) reachable.
 - The clone must hold the same plugin (`… is not a <plugin> repository: <file>
   missing at the built commit` otherwise).
+- `wp install --repo` asks once the plan is confirmed, before any site is
+  changed (`-y` never approves it; no terminal: `not_approved`), and refuses
+  a path that is no repository (`invalid_input`) before any site.
 - napi: `repoPath` (absolute) with `approvedForkCommit` or `trustFork`.
 
-**A fork PR for `apvm wp install`.** `wp install <PLUGIN> <GIT_REF>` can't
-approve fork code (no `--trust-fork` there; it fails with `build_failed`).
-Build it with `apvm build`, then install the zip (napi: an approved `build()`,
-then `install()` the zip):
+**A fork PR for `apvm wp install`.** `wp install <PLUGIN> <GIT_REF>` asks
+`[y/N]` for an untrusted fork PR when the build starts (a terminal), or takes
+`--trust-fork` (scripts, CI); `-y` never approves it. Or build it with
+`apvm build`, then install the zip (napi: `installBuild()` with
+`approvedForkCommit` or `trustFork`):
 
 ```sh
-apvm build <plugin> pr:N ./out --trust-fork         # or without it, answer y
-apvm wp install -s <site> --zip ./out/<zip>
+apvm wp install -s <site> <plugin> pr:N --trust-fork  # or without it, answer y
+apvm build <plugin> pr:N ./out --trust-fork           # or: build, then
+apvm wp install -s <site> --zip ./out/<zip>           #     install the zip
 ```
 
 ## Special keyword refs — tags
@@ -203,36 +249,22 @@ For PRs it adds the source branch; a PR from a fork shows the fork's
   Reference: PR #1177 (fork: mauroTabsSpaces:develop) @ a219de9
 ```
 
-A fork PR build asks first, even when cached, before anything is cloned or run:
-building it runs the fork's own npm/composer scripts with your permissions.
-apvm prints `⚠  PR #N comes from a fork (owner/repo), not from <owner/repo>.`,
-what that means and the commit, then `Build it? [y/N]` (default No; only `y`
-or `yes` builds). A yes approves that commit for this run only: if the PR
-moved meanwhile, `PR #N changed since you approved it (abc1234 → def5678);
-run the command again`. Without a terminal (stdin or stderr redirected) it fails with `PR #N is from a
-fork; re-run with --trust-fork to build it`; `--trust-fork` builds without
-asking. An approved fork build runs without credential variables and is
-never stored in the cache (a cached build of its commit is still served).
-`--warm-cache` of a fork PR is therefore refused before any question, whatever
-the cache holds: `Cache error: PR #N comes from a fork (owner:branch); fork
-builds are never cached, so there is nothing to warm: build it instead`.
-`apvm wp install` can't approve: a fork PR there fails with `build_failed`;
-build it, then install the zip ([recipe](#building-from-other-sources)).
-
-Every PR (fork or not; open, closed or merged; branch deleted or not) is built
-from GitHub's `refs/pull/<N>/head`, at the head commit resolved before cloning,
-and HEAD is verified after checkout. A same-repo PR pushed to since it was
-resolved builds its new head with a warning (`PR #N moved since it was
-resolved; building its current head <sha>`); a fork PR fails instead (`PR #N:
-the fetched refs/pull/N/head doesn't contain resolved commit <sha> (the PR was
-pushed to, or GitHub hasn't updated the ref yet); …`): only the resolved commit
-is ever built.
+Which fork PRs are trusted, the `[y/N]` question, `--trust-fork`, the
+`--warm-cache` refusal and how every PR is pinned to its resolved head: see
+[SKILL.md](../SKILL.md#apvm-build-plugin-git_ref-output).
 
 A `--repo` build appends the clone's root (`<DIR>` may be a subdirectory):
 
 ```
   Reference: branch 'feature-x' @ abc1234 (local: /src/wp-rocket)
   Reference: commit a1b2c3d (local: /src/wp-rocket, + uncommitted changes)
+```
+
+A `--from-repo` build appends the repository as typed (the summary shows
+GitHub's canonical name):
+
+```
+  Reference: branch 'fix' @ abc1234 (repo: <owner>/<repo>)
 ```
 
 For releases (no commit yet):

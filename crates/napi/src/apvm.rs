@@ -27,15 +27,15 @@ use napi_derive::napi;
 use crate::cache::ApvmCache;
 use crate::cache_types::JsCacheStatus;
 use crate::config::{ApvmConfig, resolve_config};
-use crate::error::{core_error_to_napi, core_js_error};
+use crate::error::{approval_hint, core_error_to_napi, core_js_error};
 use crate::progress::JsProgressReporter;
 use crate::single_copy::ensure_single_copy;
 use crate::sites::{Rejection, SiteManager, spawn};
 use crate::sites_install_build::{InstallBuild, install_build};
 use crate::teardown;
 use crate::types::{
-    BuildOptions, JsBuildEvent, JsBuildOutput, JsReleaseSelector, WarmOptions, fork_approval,
-    given, local_source,
+    BuildOptions, FROM_REPO_WARM, JsBuildEvent, JsBuildOutput, JsReleaseSelector, WarmOptions,
+    build_sources, fork_approval, given,
 };
 
 /// Main APVM instance for building WordPress plugins.
@@ -292,7 +292,13 @@ impl Apvm {
     /// P8.7): plan, then build (cache-aware, into a private directory) only
     /// when some site runs a step, bind, apply, and remove the directory.
     /// `options` are `install()`'s but `zips`, plus `project`, `gitRef`,
-    /// `variants`, `version`, `noCache` and `allowBindConfirmations`.
+    /// `variants`, `version`, `noCache`, `allowBindConfirmations`,
+    /// `approvedForkCommit` and `trustFork`.
+    ///
+    /// A fork PR not owned by the project repository's owner builds only
+    /// when approved (its scripts run on this machine), as in `build()`:
+    /// `approvedForkCommit` (that commit) or `trustFork: true`. The build
+    /// starts after the plan, so a rejection names the commit only then.
     ///
     /// Nothing is asked: the call accepts what the plan shows (a replace, a
     /// reinstall, a sibling's switch, `network_switch`, `network_restore`).
@@ -314,12 +320,15 @@ impl Apvm {
     /// (Rejects; no site changed) `InvalidArg` for bad arguments (`sites`
     /// not a `SiteManager`, bad targets or options, an unknown project, a
     /// missing, unknown or repeated variant), before any build or
-    /// connection; `VariantConflict` for two variants installing to one
-    /// slug; `ConfirmationRequired` as above; the build's errors
-    /// (`GenericFailure` for git/build failures, `InvalidArg` for a missing
-    /// token or release, `ForkNotApproved` for a fork PR, which no option
-    /// here approves, with `build()`'s properties, `PackageInvalid` for an
-    /// artifact that is not the declared plugin).
+    /// connection, both fork approvals included; `VariantConflict` for two
+    /// variants installing to one slug; `ConfirmationRequired` as above;
+    /// the build's errors (`GenericFailure` for git/build failures,
+    /// `InvalidArg` for a missing token or release, `ForkNotApproved` for
+    /// an unapproved fork PR not owned by the project repository's owner
+    /// and `ForkApprovalStale` for an `approvedForkCommit` that is not its
+    /// head, with `build()`'s properties and a message ending with how to
+    /// approve, `PackageInvalid` for an artifact that is not the declared
+    /// plugin).
     ///
     /// # TypeScript
     ///
@@ -438,12 +447,17 @@ impl Apvm {
     ///   Called with Node.js error-first callback shape:
     ///   `(err, event) => void`, where `event` is a [`JsBuildEvent`].
     ///
-    /// A fork PR builds only when approved (its scripts run on this
-    /// machine): `approvedForkCommit` (that commit) or `trustFork: true`.
+    /// A fork PR not owned by the project repository's owner builds only
+    /// when approved (its scripts run on this machine): `approvedForkCommit`
+    /// (that commit) or `trustFork: true`. One of the owner needs none.
     ///
     /// With `repoPath`, `gitRef` is built from that local repository
     /// (never cached; `includeUncommitted` adds its uncommitted changes);
-    /// an untrusted one needs the same approval.
+    /// an untrusted one needs the same approval. With `fromRepo`
+    /// (`OWNER/REPO`), `gitRef` is built from that other github.com
+    /// repository (never cached, pinned to the resolved commit); one of
+    /// another owner than the project repository's needs the same
+    /// approval.
     ///
     /// # Throws
     ///
@@ -451,8 +465,11 @@ impl Apvm {
     /// - `InvalidArg` if the project is not found, a private repo has no
     ///   token, both `approvedForkCommit` and `trustFork: true` are set,
     ///   `repoPath` is relative or unusable (not a directory, not in a git
-    ///   work tree, a bare repository, not the project's code, …), or
-    ///   `includeUncommitted: true` comes without `repoPath`
+    ///   work tree, a bare repository, not the project's code, …),
+    ///   `includeUncommitted: true` comes without `repoPath`, or
+    ///   `fromRepo` is invalid, beside `repoPath`, beside a `release:`
+    ///   `gitRef`, missing or hidden from the token, the project's own
+    ///   repository or not the project's code
     /// - `ForkNotApproved` for an unapproved fork PR (nothing cloned or
     ///   run), with `err.prNumber`, `err.headRepo`, `err.headLabel` and
     ///   `err.commit` (each `null` when unknown): retry with
@@ -469,6 +486,11 @@ impl Apvm {
     ///   `gitRef` resolves to now in `repoPath` (e.g. `HEAD` moved; trusted
     ///   repository or not; nothing cloned or run), with `err.repoPath`,
     ///   `err.approved` (as given) and `err.current`
+    /// - `SourceRepoNotTrusted` for an unapproved `fromRepo` of another
+    ///   owner (nothing cloned or run), with `err.repo` and `err.commit`;
+    ///   `SourceRepoApprovalStale` when `approvedForkCommit` is not the
+    ///   commit `gitRef` resolves to there now, with `err.repo`,
+    ///   `err.approved` and `err.current`
     /// - `GenericFailure` for git, build, or I/O errors
     ///
     /// # TypeScript
@@ -533,9 +555,11 @@ impl Apvm {
     /// # Throws
     ///
     /// (Rejects) as `build()`: `InvalidArg` (unknown project, private repo
-    /// without a token, both fork approvals), `GenericFailure` for git,
-    /// build, or I/O errors, and for any fork PR, whatever its approval
-    /// options (fork builds are never cached, so there is nothing to warm).
+    /// without a token, both fork approvals, a `fromRepo`: builds from
+    /// another repository are never cached), `GenericFailure` for git,
+    /// build, or I/O errors, and for a fork PR not owned by the project
+    /// repository's owner, whatever its approval options (such builds are
+    /// never cached, so there is nothing to warm).
     ///
     /// # Returns
     ///
@@ -577,8 +601,9 @@ impl Apvm {
     /// Build a project from a pull request number.
     ///
     /// Convenience method equivalent to `build({ gitRef: 'pr:{prNumber}', ... })`.
-    /// A fork PR rejects with `ForkNotApproved`: approve it through
-    /// `build()` (`approvedForkCommit` or `trustFork`).
+    /// It takes no approval: a fork PR not owned by the project
+    /// repository's owner rejects with `ForkNotApproved`; approve it
+    /// through `build()` (`approvedForkCommit` or `trustFork`).
     ///
     /// # Arguments
     ///
@@ -630,6 +655,7 @@ impl Apvm {
                 trust_fork: None,
                 repo_path: None,
                 include_uncommitted: None,
+                from_repo: None,
             },
             on_progress,
         )
@@ -684,6 +710,7 @@ impl Apvm {
                 trust_fork: None,
                 repo_path: None,
                 include_uncommitted: None,
+                from_repo: None,
             },
             on_progress,
         )
@@ -738,6 +765,7 @@ impl Apvm {
                 trust_fork: None,
                 repo_path: None,
                 include_uncommitted: None,
+                from_repo: None,
             },
             on_progress,
         )
@@ -792,6 +820,7 @@ impl Apvm {
                 trust_fork: None,
                 repo_path: None,
                 include_uncommitted: None,
+                from_repo: None,
             },
             on_progress,
         )
@@ -860,6 +889,7 @@ impl Apvm {
                 trust_fork: None,
                 repo_path: None,
                 include_uncommitted: None,
+                from_repo: None,
             },
             on_progress,
         )
@@ -936,6 +966,7 @@ impl Apvm {
                 trust_fork: None,
                 repo_path: None,
                 include_uncommitted: None,
+                from_repo: None,
             },
             on_progress,
         )
@@ -943,8 +974,9 @@ impl Apvm {
 }
 
 /// The core build request of `options`, including per-call cache
-/// overrides, the fork approval ([`fork_approval`]) and the local
-/// repository ([`local_source`]).
+/// overrides, the fork approval ([`fork_approval`]), then the local
+/// repository and the other GitHub repository ([`build_sources`], which
+/// `installBuild()` shares, so both refuse in the same order).
 ///
 /// # Arguments
 ///
@@ -953,20 +985,28 @@ impl Apvm {
 /// # Errors
 ///
 /// The message of an `InvalidArg` rejection: both fork approvals, a
-/// relative `repoPath`, or `includeUncommitted: true` without `repoPath`.
+/// relative `repoPath`, `includeUncommitted: true` without `repoPath`, an
+/// invalid `fromRepo`, `fromRepo` with `repoPath`, or `fromRepo` with a
+/// `release:` `gitRef`.
 fn build_request(options: BuildOptions) -> Result<apvm_core::BuildRequest, String> {
     let approval = fork_approval(
         given(options.approved_fork_commit),
         given(options.trust_fork),
     )?;
-    let local = local_source(given(options.repo_path), given(options.include_uncommitted))?;
+    let (local, from_repo) = build_sources(
+        given(options.repo_path),
+        given(options.include_uncommitted),
+        given(options.from_repo),
+        &options.git_ref,
+    )?;
     Ok(
         apvm_core::BuildRequest::new(options.project, options.git_ref, options.output_dir)
             .version(options.version)
             .variants(options.variants.unwrap_or_default())
             .no_cache(options.no_cache.unwrap_or(false))
             .fork_approval(approval)
-            .local(local),
+            .local(local)
+            .from_repo(from_repo),
     )
 }
 
@@ -980,8 +1020,12 @@ fn build_request(options: BuildOptions) -> Result<apvm_core::BuildRequest, Strin
 ///
 /// # Errors
 ///
-/// The message of an `InvalidArg` rejection: both fork approvals.
+/// The message of an `InvalidArg` rejection: both fork approvals, or a
+/// `fromRepo` (not `null`): such builds are never cached.
 fn warm_request(options: WarmOptions) -> Result<apvm_core::WarmRequest, String> {
+    if given(options.from_repo).is_some() {
+        return Err(FROM_REPO_WARM.to_string());
+    }
     let approval = fork_approval(
         given(options.approved_fork_commit),
         given(options.trust_fork),
@@ -1068,18 +1112,14 @@ async fn run_warm(
 fn rejection(err: &apvm_core::Error) -> Rejection {
     let mut rejection = Rejection::core(err);
     if let (Some(hint), Rejection::Coded { message, .. }) = (retry_hint(err), &mut rejection) {
-        message.push_str(hint);
+        message.push_str(&hint);
     }
     rejection
 }
 
-/// How to approve the fork PR of a `ForkNotApproved` error or the local
-/// repository of a `LocalRepoNotTrusted` one (pure, so it is unit-tested):
-/// by its commit when known, else only `trustFork` can; for a
-/// `ForkApprovalStale` one with a known head, where that commit is; for a
-/// `LocalApprovalStale` one, how to approve the commit its ref resolves to
-/// now. Static text only: the core's message already shows the (escaped)
-/// details.
+/// How to approve, through `build()`'s options, the code of an approval
+/// rejection ([`approval_hint`]; `warmCache()` shares `build()`'s options
+/// and texts).
 ///
 /// # Arguments
 ///
@@ -1088,28 +1128,8 @@ fn rejection(err: &apvm_core::Error) -> Rejection {
 /// # Returns
 ///
 /// The text the message ends with; `None` for any other error.
-fn retry_hint(err: &apvm_core::Error) -> Option<&'static str> {
-    match err {
-        apvm_core::Error::ForkNotApproved {
-            commit: Some(_), ..
-        }
-        | apvm_core::Error::LocalRepoNotTrusted { .. } => Some(
-            ". To build it, retry `build()` with `approvedForkCommit` set to \
-             `err.commit` (this commit only) or `trustFork: true` (any commit)",
-        ),
-        // The core's message ends "approve its current commit to build it".
-        apvm_core::Error::ForkApprovalStale {
-            current: Some(_), ..
-        } => Some(" (`err.current`)"),
-        apvm_core::Error::LocalApprovalStale { .. } => Some(
-            ". To build the new commit, review it and retry `build()` with \
-             `approvedForkCommit` set to `err.current`",
-        ),
-        apvm_core::Error::ForkNotApproved { commit: None, .. } => {
-            Some(". Only `trustFork: true` approves it (in `build()`)")
-        }
-        _ => None,
-    }
+fn retry_hint(err: &apvm_core::Error) -> Option<String> {
+    approval_hint(err, "build()")
 }
 
 /// The `release:` keyword the core resolves for `selector` (see the core's
@@ -1142,6 +1162,7 @@ mod tests {
             trust_fork: trust.map(Either::A),
             repo_path: None,
             include_uncommitted: None,
+            from_repo: None,
         }
     }
 
@@ -1154,6 +1175,7 @@ mod tests {
             variants: None,
             approved_fork_commit: commit.map(|commit| Either::A(commit.to_string())),
             trust_fork: trust.map(Either::A),
+            from_repo: None,
         }
     }
 
@@ -1223,6 +1245,89 @@ mod tests {
                 .unwrap_err()
                 .contains("cannot be combined")
         );
+    }
+
+    #[test]
+    fn build_options_map_the_other_repository() {
+        assert_eq!(
+            build_request(build_options(None, None)).unwrap().from_repo,
+            None
+        );
+        let mut options = build_options(None, Some(true));
+        options.from_repo = Some(Either::A("Owner/Repo.git".to_string()));
+        let request = build_request(options).unwrap();
+        assert_eq!(
+            request.from_repo.map(|repo| repo.full_name()).as_deref(),
+            Some("Owner/Repo")
+        );
+        // The approval options approve another owner's repository too.
+        assert_eq!(request.fork_approval, apvm_core::ForkApproval::Any);
+        // `null` is absent.
+        let mut options = build_options(None, None);
+        options.from_repo = Some(Either::B(Null));
+        assert_eq!(build_request(options).unwrap().from_repo, None);
+    }
+
+    #[test]
+    fn build_options_refuse_an_unusable_other_repository() {
+        let refused = |from_repo: &str, edit: fn(&mut BuildOptions)| {
+            let mut options = build_options(None, None);
+            options.from_repo = Some(Either::A(from_repo.to_string()));
+            edit(&mut options);
+            build_request(options).unwrap_err()
+        };
+        let err = refused("https://github.com/o/r", |_| {});
+        assert!(err.starts_with("`fromRepo`: Invalid repository"), "{err}");
+        let err = refused("o/r", |o| {
+            o.repo_path = Some(Either::A("/repo".to_string()))
+        });
+        assert!(
+            err.contains("`fromRepo` and `repoPath` cannot be combined"),
+            "{err}"
+        );
+        let err = refused("o/r", |o| o.git_ref = "release:latest-stable".to_string());
+        assert!(err.contains("can't build a `release:` `gitRef`"), "{err}");
+        // A `null` repoPath is absent: no conflict.
+        let mut options = build_options(None, None);
+        options.from_repo = Some(Either::A("o/r".to_string()));
+        options.repo_path = Some(Either::B(Null));
+        assert!(build_request(options).is_ok());
+    }
+
+    #[test]
+    fn build_options_report_the_other_repository_conflict_before_the_path() {
+        // A path relative on every platform: the conflict is reported, not
+        // the path, as `installBuild()` does.
+        for path in ["repo", ""] {
+            let mut options = build_options(None, None);
+            options.from_repo = Some(Either::A("o/r".to_string()));
+            options.repo_path = Some(Either::A(path.to_string()));
+            let err = build_request(options).unwrap_err();
+            assert!(
+                err.starts_with("`fromRepo` and `repoPath` cannot be combined"),
+                "{path:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn warm_options_refuse_another_repository() {
+        let mut options = warm_options(None, None);
+        options.from_repo = Some(Either::A("o/r".to_string()));
+        assert_eq!(
+            warm_request(options).unwrap_err(),
+            FROM_REPO_WARM.to_string()
+        );
+        // Even an invalid name: it is not a warm option at all.
+        let mut options = warm_options(None, None);
+        options.from_repo = Some(Either::A(String::new()));
+        assert_eq!(
+            warm_request(options).unwrap_err(),
+            FROM_REPO_WARM.to_string()
+        );
+        let mut options = warm_options(None, None);
+        options.from_repo = Some(Either::B(Null));
+        assert!(warm_request(options).is_ok());
     }
 
     #[test]
@@ -1369,6 +1474,70 @@ mod tests {
             )
         );
         assert_eq!(props, crate::error::core_error_props(&err));
+    }
+
+    #[test]
+    fn a_source_repo_rejection_says_how_to_approve_it() {
+        let not_trusted = |commit: Option<String>| apvm_core::Error::SourceRepoNotTrusted {
+            repo: "someone/wp-rocket".to_string(),
+            reference: "pr:1".to_string(),
+            commit,
+        };
+        let known = not_trusted(Some("c".repeat(40)));
+        let Rejection::Coded {
+            code,
+            message,
+            props,
+        } = rejection(&known)
+        else {
+            panic!("a coded rejection");
+        };
+        assert_eq!(code, "SourceRepoNotTrusted");
+        assert_eq!(
+            message,
+            format!(
+                "{known}: retry `build()` with `approvedForkCommit` set to `err.commit` \
+                 (this commit only) or `trustFork: true` (any commit)"
+            )
+        );
+        assert_eq!(props, crate::error::core_error_props(&known));
+        let unknown = not_trusted(None);
+        let Rejection::Coded { message, .. } = rejection(&unknown) else {
+            panic!("a coded rejection");
+        };
+        assert_eq!(
+            message,
+            format!("{unknown} (`trustFork: true` in `build()`)")
+        );
+    }
+
+    #[test]
+    fn a_stale_source_repo_approval_names_where_the_current_commit_is() {
+        let stale = |current: Option<String>| apvm_core::Error::SourceRepoApprovalStale {
+            repo: "someone/wp-rocket".to_string(),
+            approved: "a".repeat(40),
+            current,
+        };
+        let known = stale(Some("c".repeat(40)));
+        let Rejection::Coded { code, message, .. } = rejection(&known) else {
+            panic!("a coded rejection");
+        };
+        assert_eq!(code, "SourceRepoApprovalStale");
+        assert_eq!(message, format!("{known} (`err.current`)"));
+        // No commit to name: only `trustFork` approves it.
+        let unknown = stale(None);
+        let Rejection::Coded { code, message, .. } = rejection(&unknown) else {
+            panic!("a coded rejection");
+        };
+        assert_eq!(code, "SourceRepoApprovalStale");
+        assert_eq!(
+            message,
+            format!("{unknown} (`trustFork: true` in `build()`)")
+        );
+        assert!(
+            message.contains("its commit is unknown: only an approval of any commit builds it"),
+            "{message}"
+        );
     }
 
     #[test]

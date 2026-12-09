@@ -5,7 +5,8 @@
 //! apvm wp install TARGETS SOURCES [--if-installed fail|skip|replace|reinstall | --force]
 //!                 [--activate [--network] [--keep-siblings]] [--no-health-check]
 //!                 [--allow-file-mods] RUN
-//! SOURCES (at least one): [<PLUGIN> <GIT_REF> [--variants <V>[,<V>]] [-v|--ver <VERSION>] [--no-cache]]
+//! SOURCES (at least one): [<PLUGIN> <GIT_REF> [--variants <V>[,<V>]] [-v|--ver <VERSION>] [--no-cache]
+//!                          [--repo <DIR> [--uncommitted] | --from-repo <OWNER/REPO>] [--trust-fork]]
 //!                         [--zip <FILE>]…
 //! ```
 //!
@@ -14,8 +15,15 @@
 //! variants needs `--variants`), shown as `Source  …`, planned with the
 //! slugs its builder declares, and built only once the plan is confirmed
 //! and some site runs a step ([`build`]: never with `--dry-run`; only
-//! then is apvm's instance made). A zip
-//! of a slug the build installs too is refused before any site.
+//! then is apvm's instance made; a fork PR, an untrusted `--repo` clone or
+//! another owner's `--from-repo` repository asks `[y/N]` then, on a
+//! terminal, unless `--trust-fork`). `--repo` builds from a local clone
+//! (as `apvm build --repo`, never cached): it is opened first, so a path
+//! that is no repository is refused (`invalid_input`) before anything
+//! else. `--from-repo` builds from another GitHub repository (never
+//! cached); a release reference is refused before any site
+//! (`invalid_input`). A zip of a slug the build installs too is refused
+//! before any site.
 //!
 //! Each zip is inspected locally first (plan §6.10: one plugin folder, its
 //! headers, its variant; a refused zip stops the command, nothing
@@ -38,6 +46,7 @@
 use std::path::{Path, PathBuf};
 
 use apvm_core::projects::ProjectRegistry;
+use apvm_core::{BuildPackageRequest, LocalSource};
 use apvm_sites::ops::model::{Activation, IfInstalled, OperationRequest, PackageSource};
 use apvm_sites::ops::{staging, words};
 use apvm_sites::{PluginPackage, printable};
@@ -47,7 +56,7 @@ use self::build::{ApvmPackager, BuildContext, BuildEngine};
 use super::args::{FileModArgs, RunArgs, TargetArgs};
 use super::lifecycle::{self, Job, RunNotes, RunWarning};
 use super::list::Context;
-use crate::commands::build::SourceArgs;
+use crate::commands::build::{OriginArgs, SourceArgs, local};
 use crate::commands::inventory::{Console, Failure, FlagMap, Terminal, table};
 
 pub mod build;
@@ -96,6 +105,9 @@ impl From<Policy> for IfInstalled {
     mut_arg("pkg_version", |arg| arg.requires("plugin").value_name("VERSION")),
     mut_arg("variants", |arg| arg.requires("plugin").help(VARIANTS_HELP).long_help(None)),
     mut_arg("no_cache", |arg| arg.requires("plugin")),
+    mut_arg("trust_fork", |arg| arg.requires("plugin").help(TRUST_FORK_HELP).long_help(TRUST_FORK_LONG_HELP)),
+    mut_arg("repo", |arg| arg.requires("plugin").help(REPO_HELP).long_help(REPO_LONG_HELP)),
+    mut_arg("from_repo", |arg| arg.requires("plugin").help(FROM_REPO_HELP).long_help(FROM_REPO_LONG_HELP)),
 )]
 pub struct InstallArgs {
     /// The sites
@@ -106,6 +118,10 @@ pub struct InstallArgs {
     /// site acts; never with `--dry-run`
     #[command(flatten)]
     build: Option<SourceArgs>,
+    /// The build's `--trust-fork`, `--repo`, `--uncommitted`,
+    /// `--from-repo` (need `<PLUGIN>`)
+    #[command(flatten)]
+    origin: OriginArgs,
     /// A plugin zip to install (repeatable); inspected locally before any
     /// site is reached
     #[arg(long = "zip", value_name = "FILE", required_unless_present = "plugin")]
@@ -159,6 +175,53 @@ fn plugin_name(value: &str) -> Result<String, String> {
     Ok(value.to_string())
 }
 
+/// `--trust-fork`'s help in `wp install` (`apvm build`'s does not say
+/// that `-y` never approves; "local clone" is `--repo`'s, "another
+/// owner's repository" `--from-repo`'s).
+const TRUST_FORK_HELP: &str = "With <PLUGIN>: build a fork PR or repository of another owner or \
+     an untrusted local clone without asking (scripts, CI); -y does not approve it";
+
+/// `--trust-fork`'s long help in `wp install`.
+const TRUST_FORK_LONG_HELP: &str = "With <PLUGIN>: build code that doesn't come from the \
+     plugin's registry owner (a fork PR of another owner, a local clone of another origin, \
+     another owner's GitHub repository) without asking (scripts, CI)\n\n\
+     Without it, such a build asks [y/N] once the plan is confirmed and before any site is \
+     changed, showing where the code comes from and its commit; a yes approves that commit \
+     only, for this run. Unless stdin and stderr are terminals nothing is asked and the \
+     install fails (not_approved); -y answers the plan's question, never this one. Building \
+     runs that code's own npm/composer scripts with your permissions: it runs without \
+     well-known credential variables (GITHUB_TOKEN, SSH_AUTH_SOCK, …), but it is not a \
+     sandbox.";
+
+/// `--repo`'s help in `wp install` (`apvm build`'s names `--warm-cache`,
+/// which `wp install` does not take).
+const REPO_HELP: &str = "With <PLUGIN>: build from this local clone instead of GitHub (never \
+     cached)";
+
+/// `--repo`'s long help in `wp install`.
+const REPO_LONG_HELP: &str = "With <PLUGIN>: build from this local clone instead of GitHub \
+     (never cached)\n\n\
+     <GIT_REF> is resolved in the clone (HEAD, a branch, a tag, a SHA, origin/x); the clone \
+     is only read. Any directory inside it works (relative to the current directory): the \
+     repository's root is used and shown. It is opened before any site is reached: a path \
+     that is no repository is refused (invalid_input). A clone that may not hold the \
+     registry repository's code asks first once the plan is confirmed (see --trust-fork). \
+     --no-cache is accepted but changes nothing.";
+
+/// `--from-repo`'s help in `wp install` (`apvm build`'s names
+/// `--warm-cache`, which `wp install` does not take).
+const FROM_REPO_HELP: &str = "With <PLUGIN>: build from another GitHub repository, OWNER/REPO \
+     (never cached)";
+
+/// `--from-repo`'s long help in `wp install`.
+const FROM_REPO_LONG_HELP: &str = "With <PLUGIN>: build from another GitHub repository, \
+     OWNER/REPO (never cached)\n\n\
+     <GIT_REF> (a PR, branch, tag or commit) is resolved in that repository and built at the \
+     commit it resolves to; a release (release:…) is refused before any site is reached \
+     (invalid_input). A repository of the registry repository's owner is trusted; another \
+     owner's asks first once the plan is confirmed (see --trust-fork). A private one needs a \
+     token that can read it. Conflicts with --repo.";
+
 /// `--variants`' help in `wp install` (`apvm build`'s defaults to the
 /// builder's variants; an install never chooses silently, plan §6.9).
 const VARIANTS_HELP: &str = "With <PLUGIN>: comma-separated variants to install, required for a \
@@ -183,41 +246,84 @@ impl InstallArgs {
     ///
     /// # Errors
     ///
-    /// A refused zip (`package_invalid`) or build declaration (the variant
+    /// A `--repo` that is no usable repository (`invalid_input`), a
+    /// refused zip (`package_invalid`) or build declaration (the variant
     /// rules), exit 1, nothing reached; a failed build (`build_failed`,
-    /// nothing changed); or the run's [`Failure`].
+    /// nothing changed) or a refused one (`not_approved`: code not
+    /// approved, such as a fork PR; nothing changed); or the run's
+    /// [`Failure`].
     pub async fn execute(
         &self,
         context: &Context<'_>,
         control_dir: &Path,
         build: Option<BuildContext>,
     ) -> Result<(), Failure> {
-        let json = self.run.json;
         let registry = ProjectRegistry::with_known_projects();
-        let job = match self.packager(build) {
-            Ok(packager) => {
-                (self.prepare(context, &registry).await).map(|(job, notes)| (job, notes, packager))
-            }
-            Err(failure) => Err(failure),
-        };
+        let job = self.prepared(context, &registry, build).await;
         let job = job.map(|(job, notes, packager)| {
             let wrap = move |sites| BuildEngine::new(sites, packager);
             (job, notes, wrap)
         });
-        lifecycle::execute_or_refuse_with(job, json, context, control_dir).await
+        lifecycle::execute_or_refuse_with(job, self.run.json, context, control_dir).await
     }
 
-    /// The build's packager (`None` without a build), which makes apvm's
-    /// instance only when the build starts.
+    /// Everything the run needs before any site is reached: `--repo`
+    /// opened (once: its root goes to the build and to the run log), the
+    /// packager, then the job and its notes ([`Self::prepare`]).
     ///
     /// # Arguments
     ///
+    /// * `context` - The plugin hints
+    /// * `registry` - apvm's projects (the build's declaration)
     /// * `build` - What the caller made for [`Self::builds`]
     ///
     /// # Errors
     ///
+    /// [`Self::local_source`]'s, [`Self::packager`]'s, [`Self::prepare`]'s.
+    async fn prepared(
+        &self,
+        context: &Context<'_>,
+        registry: &ProjectRegistry,
+        build: Option<BuildContext>,
+    ) -> Result<(Job<'static>, RunNotes, Option<ApvmPackager>), Failure> {
+        let local = self.local_source().await?;
+        let build = self.packager(build, local)?;
+        let shown = (build.as_ref()).map(|(source, packager)| (*source, packager.request()));
+        let (job, notes) = self.prepare(context, registry, shown).await?;
+        Ok((job, notes, build.map(|(_, packager)| packager)))
+    }
+
+    /// The build's local clone (`--repo`, its absolute root; a relative
+    /// path resolves against the current directory), opened read-only;
+    /// `None` without `--repo` (clap ties `--repo` to `<PLUGIN>`).
+    ///
+    /// # Errors
+    ///
+    /// [`Failure::Core`]: [`apvm_core::Error::LocalRepo`]
+    /// (`invalid_input`) for a path that is no usable repository;
+    /// [`apvm_core::Error::Git`] when `git` can't be run.
+    async fn local_source(&self) -> Result<Option<LocalSource>, Failure> {
+        let origin = local::open_origin(&self.origin).await?;
+        Ok(origin.as_ref().map(local::source))
+    }
+
+    /// The build's arguments and its packager (`None` without a build),
+    /// which makes apvm's instance only when the build starts: one value,
+    /// so a build always has the request it is shown and logged with.
+    ///
+    /// # Arguments
+    ///
+    /// * `build` - What the caller made for [`Self::builds`]
+    /// * `local` - The opened `--repo` ([`Self::local_source`])
+    ///
+    /// # Errors
+    ///
     /// An internal error when a build has no context (not expected).
-    fn packager(&self, build: Option<BuildContext>) -> Result<Option<ApvmPackager>, Failure> {
+    fn packager(
+        &self,
+        build: Option<BuildContext>,
+        local: Option<LocalSource>,
+    ) -> Result<Option<(&SourceArgs, ApvmPackager)>, Failure> {
         let Some(source) = &self.build else {
             return Ok(None);
         };
@@ -227,7 +333,8 @@ impl InstallArgs {
                 reason: "no apvm instance was given".into(),
             }));
         };
-        Ok(Some(ApvmPackager::new(build, source, self.run.json)))
+        let packager = ApvmPackager::new(build, source, &self.origin, self.run.json);
+        Ok(Some((source, packager.local(local))))
     }
 
     /// Inspect the zips and declare the build (both refused before any
@@ -239,22 +346,29 @@ impl InstallArgs {
     ///
     /// * `context` - The plugin hints
     /// * `registry` - apvm's projects (the build's declaration)
+    /// * `build` - The build's arguments and the packager's request (shown
+    ///   as `Source` and logged), when the command has a build
     ///
     /// # Errors
     ///
-    /// The first refused zip; the build's declaration refused; a zip and
-    /// the build of one slug (`variant_conflict`).
+    /// The first refused zip; a release reference with `--from-repo`
+    /// (`invalid_input`); the build's declaration refused; a zip and the
+    /// build of one slug (`variant_conflict`).
     async fn prepare(
         &self,
         context: &Context<'_>,
         registry: &ProjectRegistry,
+        build: Option<(&SourceArgs, &BuildPackageRequest)>,
     ) -> Result<(Job<'static>, RunNotes), Failure> {
         let packages = staging::inspect_all(&self.zips, context.hints).await?;
-        let build = match &self.build {
-            Some(source) => Some((source, build::declared(registry, source)?)),
+        let build = match build {
+            Some((source, request)) => {
+                build::refuse_release_from_repo(request)?;
+                Some((source, request, build::declared(registry, source)?))
+            }
             None => None,
         };
-        if let Some((source, declared)) = &build {
+        if let Some((source, _, declared)) = &build {
             refuse_zip_of_built_slug(&packages, source, declared)?;
         }
         let mut terminal = Terminal::new();
@@ -264,11 +378,10 @@ impl InstallArgs {
         }
         let mut notes = run_notes(&packages);
         let mut builds = Vec::new();
-        if let Some((source, declared)) = build {
+        if let Some((source, request, declared)) = build {
             warn_ignored_version(registry, source, console);
-            let request = build::build_request(source);
             if !self.run.json {
-                console.print(&build::source_text(&request));
+                console.print(&build::source_text(request));
             }
             notes.log.push(request.log_line());
             builds = declared;

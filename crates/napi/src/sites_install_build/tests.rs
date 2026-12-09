@@ -311,8 +311,9 @@ fn core_errors_keep_their_js_code() {
 
 #[test]
 fn a_fork_pr_rejects_with_its_code_and_details() {
-    // No option approves one here: the caller branches on the same code and
-    // properties as `build()`'s, and the run log records a failed build.
+    // The caller branches on the same code and properties as `build()`'s,
+    // the message says how to approve it here, and the run log records the
+    // refusal.
     let lines = std::cell::RefCell::new(Vec::<String>::new());
     let note = |line: &str| lines.borrow_mut().push(line.to_string());
     let fork = || apvm_core::Error::ForkNotApproved {
@@ -332,9 +333,12 @@ fn a_fork_pr_rejects_with_its_code_and_details() {
         panic!("a coded rejection, got {rejection:?}");
     };
     assert_eq!(code, "ForkNotApproved");
-    assert_eq!(message, error.to_string());
+    assert_eq!(
+        message,
+        format!("{error}. Only `trustFork: true` approves it (in `installBuild()`)")
+    );
     assert_eq!(props, crate::error::core_error_props(&error));
-    assert_eq!(lines.take(), [format!("failed: build_failed: {message}")]);
+    assert_eq!(lines.take(), [format!("failed: not_approved: {message}")]);
 }
 
 #[test]
@@ -370,4 +374,446 @@ fn built_packages_are_logged_as_the_build_s() {
         "{}",
         zips.log[0]
     );
+}
+
+/// Origin options with `approvedForkCommit` and `trustFork` as given.
+fn origin(commit: Option<&str>, trust: Option<bool>) -> OriginFields {
+    OriginFields {
+        approved_fork_commit: commit.map(str::to_string),
+        trust_fork: trust,
+        ..OriginFields::default()
+    }
+}
+
+#[test]
+fn the_fork_approval_options_map_as_build_s() {
+    let sha = "c".repeat(40);
+    let base = || {
+        BuildPackageRequest::new("wp-rocket", "pr:7")
+            .version(Some("3.1".into()))
+            .no_cache(true)
+    };
+    let approval = |fields: OriginFields| fields.apply(base()).map(|r| r.fork_approval);
+    assert_eq!(
+        approval(OriginFields::default()),
+        Ok(apvm_core::ForkApproval::Deny)
+    );
+    assert_eq!(
+        approval(origin(None, Some(false))),
+        Ok(apvm_core::ForkApproval::Deny)
+    );
+    assert_eq!(
+        approval(origin(None, Some(true))),
+        Ok(apvm_core::ForkApproval::Any)
+    );
+    assert_eq!(
+        approval(origin(Some(&sha), None)),
+        Ok(apvm_core::ForkApproval::Commit(sha.clone()))
+    );
+    assert_eq!(
+        approval(origin(Some(&sha), Some(false))),
+        Ok(apvm_core::ForkApproval::Commit(sha.clone()))
+    );
+    // Passed through unchecked (the core matches the full head SHA only).
+    assert_eq!(
+        approval(origin(Some("abc"), None)),
+        Ok(apvm_core::ForkApproval::Commit("abc".into()))
+    );
+    // Only the approval changes: the rest of the request is kept.
+    assert_eq!(
+        origin(None, Some(true)).apply(base()),
+        Ok(base().fork_approval(apvm_core::ForkApproval::Any))
+    );
+}
+
+#[test]
+fn both_fork_approvals_are_refused_naming_the_call() {
+    let message = origin(Some(&"c".repeat(40)), Some(true))
+        .apply(BuildPackageRequest::new("wp-rocket", "pr:7"))
+        .expect_err("both refused");
+    assert!(message.starts_with("apvm.installBuild(): "), "{message}");
+    assert!(message.contains("cannot be combined"), "{message}");
+    assert!(
+        message.contains("approvedForkCommit") && message.contains("trustFork: true"),
+        "{message}"
+    );
+}
+
+#[test]
+fn the_approval_options_are_this_call_s_keys() {
+    let all = keys();
+    assert!(all.contains(&"approvedForkCommit"));
+    assert!(all.contains(&"trustFork"));
+    // install() has no approval: it installs zips, builds nothing.
+    assert!(!KEYS.contains(&"approvedForkCommit") && !KEYS.contains(&"trustFork"));
+}
+
+#[test]
+fn an_approval_rejection_says_how_to_approve_it_with_this_call() {
+    let known = apvm_core::Error::ForkNotApproved {
+        pr: 7,
+        head_repo: Some("someone/r".into()),
+        head_label: Some("someone:x".into()),
+        commit: Some("c".repeat(40)),
+    };
+    let rejection = core(&known);
+    let Rejection::Coded {
+        code,
+        message,
+        props,
+    } = rejection
+    else {
+        panic!("a coded rejection, got {rejection:?}");
+    };
+    assert_eq!(code, "ForkNotApproved");
+    assert_eq!(
+        message,
+        format!(
+            "{known}. To build it, retry `installBuild()` with `approvedForkCommit` set to \
+             `err.commit` (this commit only) or `trustFork: true` (any commit)"
+        )
+    );
+    assert_eq!(props, crate::error::core_error_props(&known));
+    // A stale approval keeps its code and properties, and names where the
+    // current commit is when known.
+    let stale = |current: Option<String>| apvm_core::Error::ForkApprovalStale {
+        pr: 7,
+        approved: "a".repeat(40),
+        current,
+    };
+    let now = stale(Some("c".repeat(40)));
+    let rejection = core(&now);
+    let Rejection::Coded {
+        code,
+        message,
+        props,
+    } = rejection
+    else {
+        panic!("a coded rejection, got {rejection:?}");
+    };
+    assert_eq!(code, "ForkApprovalStale");
+    assert_eq!(message, format!("{now} (`err.current`)"));
+    assert_eq!(props, crate::error::core_error_props(&now));
+    let unknown = stale(None);
+    assert_eq!(core(&unknown), Rejection::core(&unknown));
+    // Other errors get no approval hint.
+    assert_eq!(retry_hint(&apvm_core::Error::Build("broke".into())), None);
+}
+
+#[test]
+fn a_source_repo_rejection_says_how_to_approve_it_with_this_call() {
+    let not_trusted = |commit: Option<String>| apvm_core::Error::SourceRepoNotTrusted {
+        repo: "someone/wp-rocket".into(),
+        reference: "pr:1".into(),
+        commit,
+    };
+    let stale = |current: Option<String>| apvm_core::Error::SourceRepoApprovalStale {
+        repo: "someone/wp-rocket".into(),
+        approved: "a".repeat(40),
+        current,
+    };
+    let sha = || Some("c".repeat(40));
+    let cases = [
+        (
+            not_trusted(sha()),
+            "SourceRepoNotTrusted",
+            ": retry `installBuild()` with `approvedForkCommit` set to `err.commit` \
+             (this commit only) or `trustFork: true` (any commit)",
+        ),
+        (
+            not_trusted(None),
+            "SourceRepoNotTrusted",
+            " (`trustFork: true` in `installBuild()`)",
+        ),
+        (stale(sha()), "SourceRepoApprovalStale", " (`err.current`)"),
+        (
+            stale(None),
+            "SourceRepoApprovalStale",
+            " (`trustFork: true` in `installBuild()`)",
+        ),
+    ];
+    for (error, js_code, hint) in cases {
+        let rejection = core(&error);
+        let Rejection::Coded {
+            code,
+            message,
+            props,
+        } = rejection
+        else {
+            panic!("a coded rejection, got {rejection:?}");
+        };
+        assert_eq!(code, js_code, "{error}");
+        assert_eq!(message, format!("{error}{hint}"));
+        assert_eq!(props, crate::error::core_error_props(&error));
+        // The run log records it as not approved.
+        assert_eq!(Failure::Core(error).code(), "not_approved");
+    }
+}
+
+/// Origin options with `repoPath` and `includeUncommitted` as given.
+fn local(path: Option<&str>, uncommitted: Option<bool>) -> OriginFields {
+    OriginFields {
+        repo_path: path.map(str::to_string),
+        include_uncommitted: uncommitted,
+        ..OriginFields::default()
+    }
+}
+
+/// An absolute path on this platform.
+#[cfg(windows)]
+const ABS: &str = r"C:\src\wp-rocket";
+/// An absolute path on this platform.
+#[cfg(not(windows))]
+const ABS: &str = "/src/wp-rocket";
+
+#[test]
+fn the_local_repository_options_map_as_build_s() {
+    let base = || BuildPackageRequest::new("wp-rocket", "HEAD").no_cache(true);
+    let source = |fields: OriginFields| fields.apply(base()).map(|r| r.local);
+    assert_eq!(source(OriginFields::default()), Ok(None));
+    // `includeUncommitted: false` alone is the default, not a refusal.
+    assert_eq!(source(local(None, Some(false))), Ok(None));
+    assert_eq!(
+        source(local(Some(ABS), None)),
+        Ok(Some(apvm_core::LocalSource::new(ABS)))
+    );
+    assert_eq!(
+        source(local(Some(ABS), Some(false))),
+        Ok(Some(apvm_core::LocalSource::new(ABS)))
+    );
+    assert_eq!(
+        source(local(Some(ABS), Some(true))),
+        Ok(Some(apvm_core::LocalSource::new(ABS).uncommitted(true)))
+    );
+    // Only the source changes: the rest of the request is kept, and the
+    // path is not opened (a missing directory passes: the build opens it).
+    assert_eq!(
+        local(Some(ABS), None).apply(base()),
+        Ok(base().local(Some(apvm_core::LocalSource::new(ABS))))
+    );
+}
+
+#[test]
+fn a_local_repository_combines_with_an_approval() {
+    let sha = "c".repeat(40);
+    let fields = OriginFields {
+        approved_fork_commit: Some(sha.clone()),
+        ..local(Some(ABS), Some(true))
+    };
+    let request = fields
+        .apply(BuildPackageRequest::new("wp-rocket", "HEAD"))
+        .unwrap();
+    assert_eq!(request.fork_approval, apvm_core::ForkApproval::Commit(sha));
+    assert_eq!(
+        request.local,
+        Some(apvm_core::LocalSource::new(ABS).uncommitted(true))
+    );
+}
+
+#[test]
+fn a_bad_local_repository_option_is_refused_naming_the_call() {
+    let refused = |fields: OriginFields, needle: &str| {
+        let message = fields
+            .apply(BuildPackageRequest::new("wp-rocket", "HEAD"))
+            .expect_err("refused");
+        assert!(message.starts_with("apvm.installBuild(): "), "{message}");
+        assert!(message.contains(needle), "{message}");
+    };
+    refused(
+        local(Some("wp-rocket"), None),
+        "`repoPath` must be an absolute path",
+    );
+    refused(local(Some(""), None), "`repoPath` must be an absolute path");
+    refused(
+        local(Some("./x"), Some(true)),
+        "`repoPath` must be an absolute path",
+    );
+    refused(
+        local(None, Some(true)),
+        "`includeUncommitted: true` requires `repoPath`",
+    );
+    // The path is the caller's own: never echoed.
+    let message = local(Some("secret-dir"), None)
+        .apply(BuildPackageRequest::new("wp-rocket", "HEAD"))
+        .expect_err("refused");
+    assert!(!message.contains("secret-dir"), "{message}");
+}
+
+#[test]
+fn the_local_repository_options_are_this_call_s_keys() {
+    let all = keys();
+    assert!(all.contains(&"repoPath"));
+    assert!(all.contains(&"includeUncommitted"));
+    // install() builds nothing: no local repository.
+    assert!(!KEYS.contains(&"repoPath") && !KEYS.contains(&"includeUncommitted"));
+}
+
+/// Origin options with `fromRepo` and `repoPath` as given.
+fn other(from_repo: &str, path: Option<&str>) -> OriginFields {
+    OriginFields {
+        from_repo: Some(from_repo.to_string()),
+        ..local(path, None)
+    }
+}
+
+#[test]
+fn the_other_repository_option_maps_as_build_s() {
+    let base = |git_ref: &str| BuildPackageRequest::new("wp-rocket", git_ref).no_cache(true);
+    let request = other("Owner/Repo.git", None).apply(base("pr:7")).unwrap();
+    assert_eq!(
+        request
+            .from_repo
+            .as_ref()
+            .map(|repo| repo.full_name())
+            .as_deref(),
+        Some("Owner/Repo")
+    );
+    // Only the source changes, and the approval applies to it too.
+    let parsed = apvm_core::git::GitHubRepo::parse("Owner/Repo").ok();
+    assert_eq!(request, base("pr:7").from_repo(parsed));
+    let approved = OriginFields {
+        trust_fork: Some(true),
+        ..other("o/r", None)
+    };
+    let request = approved.apply(base("branch:x")).unwrap();
+    assert_eq!(request.fork_approval, apvm_core::ForkApproval::Any);
+    assert!(request.from_repo.is_some());
+    assert_eq!(
+        OriginFields::default()
+            .apply(base("pr:7"))
+            .unwrap()
+            .from_repo,
+        None
+    );
+}
+
+#[test]
+fn a_bad_other_repository_option_is_refused_naming_the_call() {
+    let refused = |fields: OriginFields, git_ref: &str, needle: &str| {
+        let message = fields
+            .apply(BuildPackageRequest::new("wp-rocket", git_ref))
+            .expect_err("refused");
+        assert!(message.starts_with("apvm.installBuild(): "), "{message}");
+        assert!(message.contains(needle), "{message}");
+    };
+    refused(
+        other("o", None),
+        "pr:1",
+        "`fromRepo`: Invalid repository 'o'",
+    );
+    refused(
+        other("git@github.com:o/r.git", None),
+        "pr:1",
+        "`fromRepo`: Invalid repository",
+    );
+    refused(
+        other("o/r", Some(ABS)),
+        "pr:1",
+        "`fromRepo` and `repoPath` cannot be combined",
+    );
+    // The conflict is reported before the path, as `build()` does: a path
+    // relative on every platform.
+    refused(
+        other("o/r", Some("wp-rocket")),
+        "pr:1",
+        "`fromRepo` and `repoPath` cannot be combined",
+    );
+    // The release is refused from the request's reference, before any site.
+    refused(
+        other("o/r", None),
+        "release:latest-stable",
+        "can't build a `release:` `gitRef`",
+    );
+    refused(other("o/r", None), "Release:5.0", "`release:`");
+}
+
+#[test]
+fn the_other_repository_option_is_this_call_s_key() {
+    assert!(keys().contains(&"fromRepo"));
+    // install() builds nothing: no other repository.
+    assert!(!KEYS.contains(&"fromRepo"));
+}
+
+#[test]
+fn the_project_s_own_repository_is_refused_naming_the_option() {
+    let own = apvm_core::Error::InvalidSourceRepo(format!(
+        "Repository 'wp-media/wp-rocket' is the wp-rocket project's own repository: {}",
+        apvm_core::DROP_FROM_REPO_ADVICE
+    ));
+    let lines = std::cell::RefCell::new(Vec::<String>::new());
+    let note = |line: &str| lines.borrow_mut().push(line.to_string());
+    let rejection = noted(Failure::Core(own), note);
+    let Rejection::Coded { code, message, .. } = rejection else {
+        panic!("a coded rejection, got {rejection:?}");
+    };
+    assert_eq!(code, "InvalidArg");
+    assert!(
+        message.contains("drop `fromRepo` to build from it"),
+        "{message}"
+    );
+    assert!(!message.contains("--from-repo"), "{message}");
+    assert_eq!(
+        lines.into_inner(),
+        [format!("failed: invalid_input: {message}")]
+    );
+}
+
+#[test]
+fn a_local_repository_rejection_keeps_its_code_and_says_how_to_approve() {
+    let sha = "c".repeat(40);
+    let untrusted = apvm_core::Error::LocalRepoNotTrusted {
+        path: std::path::PathBuf::from(ABS),
+        origin: None,
+        reason: Box::new(apvm_core::git::UntrustedReason::NoOrigin),
+        commit: sha.clone(),
+    };
+    let stale = apvm_core::Error::LocalApprovalStale {
+        path: std::path::PathBuf::from(ABS),
+        approved: "a".repeat(40),
+        current: sha,
+    };
+    let cases = [
+        (
+            untrusted,
+            "LocalRepoNotTrusted",
+            ". To build it, retry `installBuild()` with `approvedForkCommit` set to \
+             `err.commit` (this commit only) or `trustFork: true` (any commit)",
+        ),
+        (
+            stale,
+            "LocalApprovalStale",
+            ". To build the new commit, review it and retry `installBuild()` with \
+             `approvedForkCommit` set to `err.current`",
+        ),
+    ];
+    for (error, js_code, hint) in cases {
+        let rejection = core(&error);
+        let Rejection::Coded {
+            code,
+            message,
+            props,
+        } = rejection
+        else {
+            panic!("a coded rejection, got {rejection:?}");
+        };
+        assert_eq!(code, js_code, "{error}");
+        assert_eq!(message, format!("{error}{hint}"));
+        assert_eq!(props, crate::error::core_error_props(&error));
+        assert_eq!(Failure::Core(error).code(), "not_approved");
+    }
+}
+
+#[test]
+fn an_unusable_local_repository_rejects_invalid_arg_noted_invalid_input() {
+    let lines = std::cell::RefCell::new(Vec::<String>::new());
+    let note = |line: &str| lines.borrow_mut().push(line.to_string());
+    let unusable = || apvm_core::Error::LocalRepo {
+        path: std::path::PathBuf::from(ABS),
+        reason: "not a directory".into(),
+    };
+    let (code, message) = coded(noted(Failure::Core(unusable()), note));
+    assert_eq!(code, "InvalidArg");
+    // No approval hint: approving does not fix a path.
+    assert_eq!(message, unusable().to_string());
+    assert_eq!(lines.take(), [format!("failed: invalid_input: {message}")]);
 }

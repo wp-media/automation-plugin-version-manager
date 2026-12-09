@@ -230,6 +230,28 @@ impl BuildWorkspace {
         self.repository.get_or_try_init(|| self.clone_now()).await
     }
 
+    /// Clone the repository like [`clone_repo`](Self::clone_repo) (same
+    /// token rule, same cached handle), but check nothing out
+    /// ([`Repository::clone_without_checkout`]): the work tree stays empty
+    /// until the caller checks out the one commit it means to build.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Git`] when the clone fails.
+    pub(crate) async fn clone_repo_without_checkout(&self) -> Result<&Repository> {
+        self.repository
+            .get_or_try_init(|| async {
+                let path = self.repo_path();
+                tracing::debug!(
+                    "Cloning {} into {} (no checkout)",
+                    self.repo_url,
+                    path.display()
+                );
+                Repository::clone_without_checkout(&self.repo_url, &path, self.https_token()).await
+            })
+            .await
+    }
+
     /// Clone the repository into [`repo_path`](Self::repo_path), with the
     /// token only for an HTTPS URL ([`clone_repo`](Self::clone_repo) caches
     /// the result).

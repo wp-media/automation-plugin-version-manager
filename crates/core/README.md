@@ -64,9 +64,12 @@ apvm-core/src/
 │   ├── mod.rs          Re-exports
 │   ├── build.rs        BuildCommand + BuildRequest (full build orchestration)
 │   ├── cache.rs        Artifact-cache decisions (lookups, reuse, warming)
-│   ├── checked_out.rs  Steps shared by builds with a checked-out tree (version, builder, artifacts)
+│   ├── build_target.rs The repository a build clones (registry, or another GitHub repository)
+│   ├── checked_out.rs  Steps shared by builds with a checked-out tree (identity, version, builder, artifacts)
+│   ├── checkout.rs     Checking out a resolved ref by its exact kind, verified (pinned for another repository)
+│   ├── from_repo.rs    Guards of builds from another GitHub repository (`from_repo`)
 │   ├── local_build.rs  Builds from a developer's local repository (`--repo`)
-│   └── trust.rs        Trust gate for code not from the project's registry repository
+│   └── trust.rs        Trust gate for code not from the registry repository's owner
 ├── git/            Git operations
 │   ├── mod.rs          Re-exports, `is_full_sha`
 │   ├── auth.rs         Token auth for HTTPS git through the command's environment only
@@ -74,13 +77,14 @@ apvm-core/src/
 │   ├── local.rs        LocalRepo: a developer's clone, opened read-only for local builds
 │   ├── local/
 │   │   ├── resolve.rs      LocalRepo::resolve (local ref → LocalRef)
-│   │   ├── trust.rs        LocalRepo::trust (is it the registry repo's code?)
+│   │   ├── trust.rs        LocalRepo::trust (is it the registry owner's code?)
 │   │   ├── clone.rs        The temporary clone a local build runs in
 │   │   ├── overlay.rs      `--uncommitted` overlay: captured changes replayed on the clone
 │   │   └── overlay/
 │   │       ├── tracked.rs      Staged + unstaged changes, written as a binary patch
 │   │       ├── patch_scan.rs   Bounded-memory scan of that patch (paths, symlinks)
 │   │       └── clone_links.rs  Final symlink check on the clone
+│   ├── github_repo.rs  GitHubRepo: strict `OWNER/REPO` (github.com only, no URLs)
 │   ├── remote.rs       Remote queries without a clone (pre-clone ref resolution)
 │   ├── repository.rs   Low-level git commands
 │   ├── resolver.rs     RefResolver (ref → ResolvedRef), tag keywords, is_prerelease_tag
@@ -90,8 +94,8 @@ apvm-core/src/
 ├── github/         GitHub API integration
 │   ├── mod.rs          Re-exports
 │   ├── client.rs       GitHubClient (octocrab wrapper)
-│   ├── models.rs       PullRequest, Release, ReleaseAsset
-│   └── fake.rs         A local fake GitHub API for error-path tests (test-only)
+│   ├── models.rs       PullRequest, Release, ReleaseAsset, RepoMeta
+│   └── fake.rs         A local fake GitHub API for tests: one status, or routes (test-only)
 └── projects/       Project management
     ├── mod.rs          Re-exports
     ├── registry.rs     ProjectRegistry, Project definitions, plugin_hints, project_for_slug
@@ -346,7 +350,27 @@ is that gate, public for front ends that do not ask, such as napi's
 `installBuild`). Front ends that confirm run the steps
 themselves (the CLI's `wp install <PLUGIN> <GIT_REF>`), skipping the build
 when `deploy::runs_steps(&plan)` is false and reporting
-`deploy::unapplied(&plan, reporter)` instead. Errors: `Error::Deploy(DeployError)`, with `code()`. Tests run
+`deploy::unapplied(&plan, reporter)` instead. `BuildPackageRequest`
+(`new(project, git_ref)` + `variants`, `version`, `no_cache`,
+`fork_approval`, `local`, `from_repo` setters) carries the build's [`ForkApproval`](#trust-gate-forkapproval)
+(default `Deny`), an optional `LocalSource` and an optional `GitHubRepo`
+(default `None`: the registry repository) to the build: a local install build is a [local repository build](#local-repository-builds)
+(same trust check, never cached; the repository is opened when the build
+starts), a `from_repo` one a [build from another repository](#builds-from-another-github-repository).
+Its `log_line()` is the run log's `build: …` line, ending
+` approval any` / ` approval commit <sha7>` only when approved, then
+` local '<dir>'[ +uncommitted]` only for a local build (the directory as
+given, cut at 256 characters, quoted and escaped), then ` repo '<owner/repo>'`
+only for another repository (as typed, quoted).
+Errors: `Error::Deploy(DeployError)`, with `code()`. `deploy::error_code(&Error)`
+is the stable code front ends report for a failed build-and-install:
+`DeployError::code()`, the sites error's code, `invalid_input` (unknown
+project, repository, release or reference, missing token, `LocalRepo`,
+`SourceRepoNotFound`, `InvalidSourceRepo`), `not_approved`
+(`deploy::NOT_APPROVED`: `ForkNotApproved`, `ForkApprovalStale`,
+`LocalRepoNotTrusted`, `LocalApprovalStale`, `SourceRepoNotTrusted`,
+`SourceRepoApprovalStale`), else
+`build_failed` (`deploy::BUILD_FAILED`). Tests run
 the real `SiteManager` over apvm-sites' fake site (its `test-support`
 feature, a dev-dependency only).
 
@@ -378,9 +402,11 @@ pub struct ResolvedRef {
     pub source: RefSource,          // PR, Branch, Tag, Commit, Release
     pub git_ref: String,            // Branch/tag/SHA; a fork PR's `owner:branch` label
     pub commit_sha: Option<String>, // Full SHA, when known before cloning
-    pub fork: Option<ForkInfo>,     // Fork PRs (or unknown head repo): head repo + label
+    pub fork: Option<ForkInfo>,     // Fork PRs (or unknown head repo): head repo + label + trusted_owner
 }
 ```
+
+`ForkInfo { head_repo, head_label, trusted_owner }`: `trusted_owner` is `false` when resolved; the build sets it (`trust::mark_trusted_owner`) when the API's `head.repo.full_name` is `<registry owner>/<repo>` ([trust gate](#trust-gate-forkapproval)).
 
 `detailed_description()` reads `PR #123 (branch: feature/x)` or, for a fork, `PR #1177 (fork: owner:branch)`.
 
@@ -401,6 +427,10 @@ pub struct ResolvedRef {
 
 Manages a temporary directory for build operations using [`tempfile::TempDir`](https://docs.rs/tempfile/3/tempfile/struct.TempDir.html). The directory is automatically cleaned up when dropped. `new(namespace, url, token)` names the clone directory after the URL's last segment; `with_repo_name(namespace, source, repo_name, token)` takes the name explicitly (one normal path component, else `Error::Build`): local builds pass the registry repository's name, never the user's directory name, which builders splice into shell commands. `restrict_to_owner()` makes the temp directory `0700` (Unix; `tempfile` creates it with the umask's default, e.g. `0755`); `clone_local(&LocalRepo)` clones through `LocalRepo::clone_into`.
 
+### `GitHubRepo`
+
+A github.com repository typed as `OWNER/REPO` (to build from another repository). `parse` is strict: no URL, host or spaces; exactly one `/`; `OWNER` 1–39 of `[A-Za-z0-9-]`, not starting with `-`; `REPO` 1–100 of `[A-Za-z0-9._-]` after one trailing `.git` is dropped, not `.`/`..`. A refusal (`InvalidGitHubRepo`) shows the input cut and escaped. `full_name()`, `eq_ignore_case(owner, repo)`.
+
 ### Token Resolution
 
 `resolve_github_token()` implements the 5-source token resolution chain (see above).
@@ -416,6 +446,7 @@ Wraps [octocrab](https://docs.rs/octocrab/0.54) with methods for:
 | Method                        | Description                                          | API Endpoint |
 |-------------------------------|------------------------------------------------------|-------------|
 | `get_pull_request()`          | Fetch PR metadata                                    | [`GET /repos/{owner}/{repo}/pulls/{pull_number}`](https://docs.github.com/en/rest/pulls/pulls#get-a-pull-request) |
+| `get_repository()`            | `RepoMeta` (canonical `full_name`, `private`, `default_branch`); `None` on 404; a missing or invalid field is an error | [`GET /repos/{owner}/{repo}`](https://docs.github.com/en/rest/repos/repos#get-a-repository) |
 | `get_release_by_tag()`        | Fetch release by tag, returns `None` on 404          | [`GET /repos/{owner}/{repo}/releases/tags/{tag}`](https://docs.github.com/en/rest/releases/releases#get-a-release-by-tag-name) |
 | `get_latest_stable_release()` | Latest non-prerelease, non-draft release             | [`GET /repos/{owner}/{repo}/releases/latest`](https://docs.github.com/en/rest/releases/releases#get-the-latest-release) |
 | `get_previous_stable_release()` | Second stable release                              | [`GET /repos/{owner}/{repo}/releases`](https://docs.github.com/en/rest/releases/releases#list-releases) (filtered) |
@@ -429,6 +460,7 @@ The shared `get_nth_release(owner, repo, index, stable_only)` method underpins t
 - **`PullRequest`** — number, title, base/head branches, URL
 - **`Release`** — tag name, assets list, prerelease/draft flags
 - **`ReleaseAsset`** — name, download URL, size
+- **`RepoMeta`** — canonical `full_name` (`GitHubRepo`), `private`, `default_branch` (a valid branch name)
 
 ## Commands Module
 
@@ -436,9 +468,12 @@ The shared `get_nth_release(owner, repo, index, stable_only)` method underpins t
 
 The high-level build orchestrator, driven by a `BuildRequest` (project, git
 ref, output directory, optional version/variants, the per-call cache
-override `no_cache`, `fork_approval`, and `local: Option<LocalSource>`). A
+override `no_cache`, `fork_approval`, `local: Option<LocalSource>` and
+`from_repo: Option<GitHubRepo>`). A
 request with `local` takes the [local pipeline](#local-repository-builds)
-right after the project/platform/version checks. Otherwise it:
+right after the project/platform/version checks; one with `from_repo`
+[builds from that repository](#builds-from-another-github-repository).
+Otherwise it:
 
 1. Validates the project exists in the registry
 2. Checks if the ref is a release keyword and resolves it via the GitHub API
@@ -448,26 +483,26 @@ right after the project/platform/version checks. Otherwise it:
 
 ### Trust gate (`ForkApproval`)
 
-Building runs the repository's own scripts (npm, composer) as the user. Code from the project's registry repository (branches, tags, commits, same-repo PRs) is trusted; code that is not (a fork PR, `ResolvedRef::fork`; an untrusted local repository, [below](#local-trust-check)) needs the caller's approval, set with `.fork_approval(..)` on `BuildRequest` (`WarmRequest` keeps the setter for API compatibility only: a fork PR warm is always refused with `Error::Cache`, since fork builds are never cached):
+Building runs the repository's own scripts (npm, composer) as the user. Code from the project's registry repository (branches, tags, commits, same-repo PRs) is trusted, and so is code from any other `github.com` repository of the registry repository's owner (`Project::owner`, `wp-media` today; exact login, ASCII case ignored, so `wp-media-x` doesn't match): a fork PR whose head repository (the API's `head.repo.full_name`: exactly `owner/repo`) it owns builds as a same-repo PR (no approval, credentials kept, cached and warmable), but its checkout stays pinned to the resolved head; a deleted head repository stays untrusted. Other code (a fork PR of another owner, `ResolvedRef::fork` without `trusted_owner`; an untrusted local repository, [below](#local-trust-check)) needs the caller's approval, set with `.fork_approval(..)` on `BuildRequest` (`WarmRequest` keeps the setter for API compatibility only: an untrusted fork PR warm is always refused with `Error::Cache`, since such builds are never cached):
 
-| `ForkApproval` | Fork PR outcome |
+| `ForkApproval` | Untrusted fork PR outcome |
 |---|---|
 | `Deny` (default) | `Error::ForkNotApproved { pr, head_repo, head_label, commit }` |
 | `Commit(sha)` | Builds only if `sha` is the PR's full resolved head SHA (40/64 hex, either case; no prefix); otherwise, or when the head SHA is unknown, `Error::ForkApprovalStale { pr, approved, current }` |
 | `Any` | Builds whatever the commit |
 
-`ensure_fork_approved(&resolved, &approval)` (pure) runs right after `ReferenceResolved` is reported and before the cache, so a fully cached fork PR needs approval too; on refusal nothing is served, cloned or run. Approvals are never stored. The cache holds no trust (keys are project + commit + version), so fork builds are never stored in it and skip post-checkout partial reuse (`trust::is_cacheable`); otherwise a `commit:<sha>` build or partial reuse could serve fork-built code unapproved. Warming a fork PR is refused with `Error::Cache` right after `ReferenceResolved`, before the gate (a fork warm gains nothing: anything cached at its commit came from a non-fork build). An approved fork PR's build commands run without the credential variables (`BuildRunner::without_env`): `GITHUB_TOKEN`, `GH_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`, `COMPOSER_AUTH`, `NPM_TOKEN`, `NODE_AUTH_TOKEN` and `SSH_AUTH_SOCK` (the SSH agent, also used for site deployment). Not a sandbox: the scripts run as the user, and every other environment variable (cloud credentials included) and the user's files stay reachable (SSH keys, `~/.apvm/config.json`, `~/.apvm/cache`, `gh`'s login). **Checkout:** every PR is fetched from `refs/pull/<N>/head` into `refs/apvm/pull/<N>` and checked out detached at the resolved head SHA if the clone has it (`Repository::has_commit`), else at the fetched tip with a `Warning` (same-repo PR) or `Error::Git` (fork PR: only the approved commit builds); `Repository::verify_head` then fails with `checked out <a> but expected <b>` before any reuse or build (commit refs are verified too).
+`ensure_fork_approved(&resolved, &approval)` (pure) runs right after `ReferenceResolved` is reported and before the cache, so a fully cached untrusted fork PR needs approval too; on refusal nothing is served, cloned or run. Approvals are never stored. The cache holds no trust (keys are project + commit + version), so untrusted fork builds are never stored in it and skip post-checkout partial reuse (`trust::is_cacheable`); otherwise a `commit:<sha>` build or partial reuse could serve fork-built code unapproved. Warming an untrusted fork PR is refused with `Error::Cache` right after `ReferenceResolved`, before the gate (such a warm gains nothing: anything cached at its commit came from a trusted build). An approved untrusted fork PR's build commands run without the credential variables (`BuildRunner::without_env`): `GITHUB_TOKEN`, `GH_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`, `COMPOSER_AUTH`, `NPM_TOKEN`, `NODE_AUTH_TOKEN` and `SSH_AUTH_SOCK` (the SSH agent, also used for site deployment). Not a sandbox: the scripts run as the user, and every other environment variable (cloud credentials included) and the user's files stay reachable (SSH keys, `~/.apvm/config.json`, `~/.apvm/cache`, `gh`'s login). **Checkout:** every PR is fetched from `refs/pull/<N>/head` into `refs/apvm/pull/<N>` and checked out detached at the resolved head SHA if the clone has it (`Repository::has_commit`), else at the fetched tip with a `Warning` (same-repo PR) or `Error::Git` (any fork PR, trusted owner or not: only the resolved, approved commit builds; a fork PR whose head commit is unknown is refused too); `Repository::verify_head` then fails with `checked out <a> but expected <b>` before any reuse or build (commit refs are verified too).
 
 #### Local trust check
 
-`LocalRepo::trust(&project, sha)` → `LocalTrust::Trusted` or `Untrusted(UntrustedRepo { path, origin, reason })` (plan §4.1); every [local build](#local-repository-builds) runs it before anything is cloned or run. First match wins:
+`LocalRepo::trust(&project, sha)` → `LocalTrust::Trusted` or `Untrusted(UntrustedRepo { path, origin, reason })` (plan §4.1); every [local build](#local-repository-builds) runs it before anything is cloned or run. A URL is trusted when it is `github.com/<registry owner>/<any repo>` (owner ASCII case ignored; any accepted form below). First match wins:
 
 | Check (read-only git, `GIT_OPTIONAL_LOCKS=0`) | `UntrustedReason` |
 |---|---|
 | `git config --get remote.origin.url` exits 1 | `NoOrigin` |
-| `git ls-remote --get-url origin` (first URL, `insteadOf` applied, no network) is not `github.com/<owner>/<repo>` of the project, ASCII case ignored | `ForeignOrigin { url }` |
-| a local branch whose tip is `sha` (from `for-each-ref`, full `%(refname)`) has a `branch.<name>.merge` of `refs/pull/<N>/head` or `/merge` (`N` decimal, > 0), as `gh pr checkout` of a fork PR that disallows maintainer edits, when the fork isn't already a remote (or a hand setup), leaves | `PullRequestCheckout { branch, pr }` |
-| such a branch has a `branch.<name>.remote` other than `origin`/`.` whose `ls-remote --get-url` is not the registry repo (a name starting with `-` is never passed to git: foreign), e.g. `gh pr checkout` of a fork PR that allows maintainer edits or whose fork is already a remote (remote = the fork) | `ForeignTracking { branch, remote, url }` |
+| `git ls-remote --get-url origin` (first URL, `insteadOf` applied, no network) is not `github.com/<registry owner>/*` | `ForeignOrigin { url }` |
+| a local branch whose tip is `sha` (from `for-each-ref`, full `%(refname)`) has a `branch.<name>.merge` of `refs/pull/<N>/head` or `/merge` (`N` decimal, > 0), as `gh pr checkout` of a fork PR that disallows maintainer edits, when the fork isn't already a remote (or a hand setup), leaves; even when `origin` is the owner's (its PR refs serve heads written in outside forks) | `PullRequestCheckout { branch, pr }` |
+| such a branch has a `branch.<name>.remote` other than `origin`/`.` whose `ls-remote --get-url` is not `github.com/<registry owner>/*` (a name starting with `-` is never passed to git: foreign), e.g. `gh pr checkout` of a fork PR that allows maintainer edits or whose fork is already a remote (remote = the fork) | `ForeignTracking { branch, remote, url }` |
 
 URLs read, with a strict grammar so the host is the one git connects to: `https://[userinfo@]host[:443]/owner/repo`, `ssh://[userinfo@]host[:22]/owner/repo`, `git://host[:9418]/owner/repo`, scp-style `[user@]host:owner/repo`; optional `.git` and trailing `/`; lowercase scheme; userinfo is RFC 3986 unreserved, sub-delims, `:` (not for `ssh://`: no password there, and git splits host:port at its first `:`; scp user: unreserved), never starting with `-`; a `\r` in git's output is kept, so refused. Anything else is foreign (a false prompt is safe): `?`, `#`, `\`, whitespace or non-ASCII anywhere (`https://evil.com#@github.com/…` connects to evil.com), `%` in userinfo (git decodes `ssh://` URLs first: `ssh://evil.com%2f@github.com/…` reaches evil.com), a second `@`, other schemes (`http://`, `file://`) or ports, local paths, extra path segments, other hosts incl. `www.github.com` and GitHub Enterprise. URLs in `origin`/`url` carry no credentials: userinfo is removed before the query and fragment are cut, and a removed part that is not plain userinfo (e.g. contains `%`) shows as `***@`; a tracked remote given as a URL is shown the same way. A short `sha` or any failed git read is `Error::Git`, never trusted. A heuristic, not a boundary: fork code fetched by hand without tracking, merged into another branch, checked out as a detached `HEAD` (`git checkout <PR commit>`), or an older commit of a PR branch is not detected.
 
@@ -486,6 +521,19 @@ URLs read, with a strict grammar so the host is the one git connects to: `https:
 
 The user's repository is only read. Never cached: no lookup, reuse or store; `Apvm::build` doesn't even open the cache, and `BuildCommand::execute(…, warm_cache = true)` with `local` is `Error::Cache`. No GitHub call and no token (a private project builds without one). `BuildOutput::local = Some(LocalOrigin { repo_dir, uncommitted })` (the work-tree root).
 
+### Builds from another GitHub repository
+
+`BuildRequest::new(project, git_ref, out).from_repo(Some(GitHubRepo::parse("owner/repo")?))` builds a registered project from another github.com repository, e.g. a GitHub Security Advisory's temporary private fork (`commands::from_repo`, plan S7–S13):
+
+1. Refused before any network call: with `local` (`Error::InvalidSourceRepo`), when warming (`Error::Cache`), and a `release:` ref (`InvalidSourceRepo`; `is_release_ref(git_ref)` is the same check, public for front ends).
+2. `GitHubClient::get_repository`: 404 → `Error::SourceRepoNotFound` (missing, or private and hidden from the token); other failures propagate (`Error::GitHub`). The **canonical** `full_name` (after renames and transfers) makes the target: clone URL `https://github.com/<full_name>.git`, GitHub's default branch and visibility, no releases. The project's own repository (ASCII case ignored) is `InvalidSourceRepo` ("drop --from-repo"). Trusted only when the canonical owner is the registry owner (`trust::is_trusted_owner`, S16): a repository transferred out of the owner is untrusted. `PrivateRepoNoToken` is checked on the target, not the registry project; git gets the token only when GitHub says the target is private.
+3. The ref is resolved in the target (`pr:` numbers are the target's). A `tag:` keyword (`tag:latest`, …) downloads the target's tags (`RemoteGit::tags_by_creatordate`: a shallow tags-only fetch into a temporary bare repository) before any approval; nothing of it is checked out or run. A ref without a full commit SHA is refused (`Error::Git`) before it is reported. Gates after `ReferenceResolved`, in order: `ensure_source_repo_approved` (untrusted owner: `SourceRepoNotTrusted` / `SourceRepoApprovalStale`, same `ForkApproval`), then `ensure_fork_approved` (a fork PR inside the target whose head another owner holds). One `Commit(sha)` passes both. Nothing is cloned or run before.
+4. Never cached, trusted or not: no fast path, no partial reuse, no store (`BuildTarget::caches`); `Apvm::build` doesn't open the cache.
+5. `BuildWorkspace::with_repo_name(project, url, project.repo, token-if-private)` + `restrict_to_owner()`, cloned with `--no-checkout` (`clone_repo_without_checkout`): the default branch's tip, unapproved, never reaches the work tree nor a checkout filter (git-lfs' smudge); no default-branch checkout or pull either. **Every** checkout is pinned to the resolved commit and verified: a branch, tag or commit is checked out detached at it (a commit the clone lacks, e.g. after a force push, is `Error::Git`, never the moved tip); any PR (same-repo or fork) builds only its resolved head.
+6. Identity check after checkout (`checked_out::ensure_identity`, shared with local builds): `InvalidSourceRepo` "Repository '<owner/repo>' is not a <project> repository: … missing at <sha7>". An untrusted owner's code builds without `CREDENTIAL_ENV_VARS`; a trusted one keeps them.
+
+`BuildOutput::from_repo = Some(<canonical owner/repo>)`; `description()` ends with ` (repo: <owner/repo>)`.
+
 ### `BuildOutput`
 
 The return type of a successful build:
@@ -499,13 +547,15 @@ pub struct BuildOutput {
     pub branch: String,                     // Checked-out branch
     pub version_override: Option<VersionOverride>, // Set if the source version was rewritten
     pub local: Option<LocalOrigin>,         // Local-repository builds only
+    pub from_repo: Option<String>,          // Builds from another GitHub repository only
 }
 ```
 
-`BuildRequest` and `BuildOutput` are not `#[non_exhaustive]`: struct literals outside the crate must list the 3.4.0 fields (`local`), so prefer `BuildRequest::new` and the setters.
+`BuildRequest` and `BuildOutput` are not `#[non_exhaustive]`: struct literals outside the crate must list every field (`local` since 3.4.0, `from_repo` since 3.5.0), so prefer `BuildRequest::new` and the setters.
 
 Helper methods: `description()` renders a human-readable summary (e.g.
-`PR #123 (branch: feature/x) @ a1b2c3d`), and `from_cache()` is `true` when every delivered
+`PR #123 (branch: feature/x) @ a1b2c3d`; `… (repo: owner/repo)` for another
+repository), and `from_cache()` is `true` when every delivered
 artifact came from the cache (a partial build is `false`).
 
 ## Cache Maintenance
@@ -618,7 +668,7 @@ All errors use the `Error` enum derived with [thiserror](https://docs.rs/thiserr
 
 | Variant                    | Description                                   |
 |----------------------------|-----------------------------------------------|
-| `GitHub(octocrab::Error)`  | GitHub API errors (rate limit, auth, network)  |
+| `GitHub(octocrab::Error)`  | GitHub API errors (rate limit, auth, network); an HTTP error shows its status and GitHub's message |
 | `Git(String)`              | Git command failures                           |
 | `Build(String)`            | Build process failures                         |
 | `Config(String)`           | Invalid configuration                          |
@@ -628,8 +678,12 @@ All errors use the `Error` enum derived with [thiserror](https://docs.rs/thiserr
 | `PrivateRepoNoToken`       | Private repo without authentication            |
 | `ForkNotApproved { pr, head_repo, head_label, commit }` | Fork PR without approval ([trust gate](#trust-gate-forkapproval)) |
 | `ForkApprovalStale { pr, approved, current }` | Fork PR approved for another (or an unknown) commit |
-| `LocalRepoNotTrusted { path, origin, reason, commit }` | Local repository not from the registry repo, without approval ([local trust check](#local-trust-check)) |
+| `LocalRepoNotTrusted { path, origin, reason, commit }` | Local repository not from the registry owner, without approval ([local trust check](#local-trust-check)) |
 | `LocalApprovalStale { path, approved, current }` | Local repository build approved for another commit than its ref resolves to now (trusted or not) |
+| `SourceRepoNotFound { repo }` | Other GitHub repository to build from is missing or hidden from the token |
+| `InvalidSourceRepo(String)` | Other GitHub repository unusable as asked (invalid `owner/repo`: `From<InvalidGitHubRepo>`); the text is the whole message |
+| `SourceRepoNotTrusted { repo, reference, commit }` | Other owner's GitHub repository without approval; ends with how to approve (`commit` `None` → only `Any`) |
+| `SourceRepoApprovalStale { repo, approved, current }` | Other GitHub repository approved for another (or an unknown) commit |
 | `ReleaseNotFound`          | No release for given tag                       |
 | `ReleasesNotAvailable`     | Plugin doesn't support releases                |
 | `NoMatchingReleaseAssets`  | No variant-matching assets in release          |
@@ -657,7 +711,7 @@ All library code returns `Result<T>` (alias for `Result<T, Error>`). **No panics
 | [which](https://docs.rs/which/8)                | 8       | Tool dependency checking          |
 | [glob](https://docs.rs/glob/0.3)                | 0.3     | File pattern matching             |
 | [walkdir](https://docs.rs/walkdir/2)            | 2       | Recursive directory traversal     |
-| [zip](https://docs.rs/zip/8)                    | 8       | ZIP archive creation (deflate)    |
+| [zip](https://docs.rs/zip/9)                    | 9       | ZIP archive creation (deflate)    |
 | [tempfile](https://docs.rs/tempfile/3)           | 3       | Temporary build directories       |
 | [directories](https://docs.rs/directories/6)    | 6       | Platform directory resolution     |
 | [rustix](https://docs.rs/rustix/1)              | 1       | `kill(2)` for process trees (Unix) |

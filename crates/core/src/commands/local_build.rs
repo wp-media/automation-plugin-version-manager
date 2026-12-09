@@ -355,48 +355,16 @@ fn resolved_sha(resolved: &ResolvedRef) -> Result<String> {
         .ok_or_else(|| Error::Git("local reference resolved without a commit".into()))
 }
 
-/// Check that the checkout at `checkout` holds the project's identity
-/// files ([`Builder::identity_files`]), so another plugin's repository is
-/// never built as `project`.
+/// Check that the checkout at `checkout` is `project`'s
+/// ([`checked_out::ensure_identity`]).
 ///
 /// # Errors
 ///
 /// [`Error::LocalRepo`] (naming `repo`) when the builder declares no
-/// identity files or one is missing (not a regular file).
+/// identity files or one is missing.
 fn ensure_identity(repo: &LocalRepo, project: &Project, checkout: &Path) -> Result<()> {
-    let files = project.builder.identity_files();
-    if files.is_empty() {
-        return Err(local_error(
-            repo,
-            format!(
-                "can't be checked: the '{}' builder declares no identity files",
-                project.name
-            ),
-        ));
-    }
-    let missing = missing_files(checkout, &files);
-    if missing.is_empty() {
-        return Ok(());
-    }
-    Err(local_error(
-        repo,
-        format!(
-            "is not a {} repository: {} missing at the built commit (is it the right \
-             directory?)",
-            project.name,
-            missing.join(", ")
-        ),
-    ))
-}
-
-/// The entries of `files` (repo-relative) that are not regular files under
-/// `root` (symlinks followed).
-fn missing_files<'f>(root: &Path, files: &[&'f str]) -> Vec<&'f str> {
-    files
-        .iter()
-        .copied()
-        .filter(|file| !root.join(file).is_file())
-        .collect()
+    let at = "the built commit (is it the right directory?)";
+    checked_out::ensure_identity(project, checkout, at, |reason| local_error(repo, reason))
 }
 
 /// [`Error::LocalRepo`] for `repo`'s root.
@@ -522,6 +490,7 @@ fn assemble(
         commit_short,
         version_override: built.version_override,
         local: Some(ctx.origin),
+        from_repo: None,
     }
 }
 
@@ -662,18 +631,6 @@ mod tests {
             );
             assert!(!message.contains('\u{1b}'), "escaped: {message}");
         }
-    }
-
-    #[test]
-    fn missing_files_lists_what_is_not_a_regular_file() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("plugin.php"), "x").unwrap();
-        std::fs::create_dir(dir.path().join("dir.php")).unwrap();
-
-        let missing = missing_files(dir.path(), &["plugin.php", "dir.php", "gone.php"]);
-
-        assert_eq!(missing, ["dir.php", "gone.php"]);
-        assert!(missing_files(dir.path(), &["plugin.php"]).is_empty());
     }
 
     #[test]

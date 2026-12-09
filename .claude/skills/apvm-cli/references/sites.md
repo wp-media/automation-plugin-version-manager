@@ -1312,7 +1312,8 @@ apvm wp uninstall -s locked-site akismet --allow-file-mods -y
 apvm wp install TARGETS SOURCES [--if-installed fail|skip|replace|reinstall | --force]
                 [--activate [--network] [--keep-siblings]] [--no-health-check]
                 [--allow-file-mods] RUN
-SOURCES (at least one): [<PLUGIN> <GIT_REF> [--variants <V>[,<V>]] [-v|--ver <VERSION>] [--no-cache]]
+SOURCES (at least one): [<PLUGIN> <GIT_REF> [--variants <V>[,<V>]] [-v|--ver <VERSION>] [--no-cache]
+                         [--repo <DIR> [--uncommitted] | --from-repo <OWNER/REPO>] [--trust-fork]]
                         [--zip <FILE>]…
 ```
 
@@ -1353,7 +1354,8 @@ PLUGINS group): the zips', then the build's.
   inspected and must install to its declared slug and variant. A build
   that fails changes nothing (`build_failed`, exit 1; `invalid_input` for
   a missing branch, tag or commit, an unknown release, a missing token, an
-  unreadable config file, …). Ctrl-C ends apvm at once, as for any
+  unreadable config file, …; `not_approved` for code not approved: a fork
+  PR, a clone or a repository, below). Ctrl-C ends apvm at once, as for any
   command (no site is locked or staged during the build); a temp dir it
   leaves behind is removed by a later build once a day old (only this
   user's `0700` `apvm-deploy-*` directories no run still holds locked,
@@ -1362,16 +1364,64 @@ PLUGINS group): the zips', then the build's.
   confirmation reason (`network_restore`, `network_switch`), it asks again (no terminal:
   `confirmation_required`; `-y` applies). The run log records `build:
   project <p> ref '<ref>' variants <v,…|-> version '<v>'|- no-cache
-  <yes|no>` (typed text quoted, a `'` inside written `'\''`, as for the
-  zip's file), and a run that fails before its report (a refused plan, a
+  <yes|no>[ approval any][ local '<root>'[ +uncommitted]][ repo '<o/r>']` (typed text
+  quoted, a `'` inside written `'\''`, as for the zip's file), and a run that fails before its report (a refused plan, a
   failed build, no confirmation) ends its log with
   `failed: <code>: <message>` and prints `Log: <path>` on stderr. A
   private repository (BackWPup) needs a GitHub token (`GITHUB_TOKEN`,
   `GH_TOKEN`, `gh`, or the config's).
-  A fork PR fails (`build_failed`: no `--trust-fork` here), and code the
-  plugin's repository doesn't hold (an advisory fork, another remote) can't be
-  named: build it with `apvm build` (`--trust-fork`, `--repo`) and install
-  the zip with `--zip` ([recipe](git-refs.md#building-from-other-sources)).
+  **Fork PRs:** a fork PR not owned by the registry owner asks as `apvm
+  build` does (`⚠  PR #N comes from a fork (owner/repo), not from
+  <owner/repo>.` … `Commit: <sha7>` `Build it? [y/N]`, default No) when
+  the build starts: after the plan's confirmation, before any site is
+  locked or changed, only when stdin and stderr are terminals (with
+  `--json` on stderr; stdout stays the JSON document). `--trust-fork`
+  (needs `<PLUGIN>`) builds it without asking; `-y` answers the plan's
+  question, never this one. A yes approves that commit only (moved since:
+  `PR #N changed since you approved it …`, not asked again). Declined:
+  `PR #N is from a fork and was not approved; nothing was built`; no
+  terminal: `PR #N is from a fork; re-run with --trust-fork to build it`;
+  both `not_approved`, exit 1, nothing changed, the run log ending
+  `failed: not_approved: …`. A yes adds `build approved: commit <sha7>`
+  to the run log (the `build:` line ends ` approval any` with
+  `--trust-fork`).
+  **Local clones (`--repo <DIR> [--uncommitted]`, need `<PLUGIN>`):**
+  `apvm build --repo`'s meaning ([refs](git-refs.md#local-repository-refs---repo)):
+  `<GIT_REF>` resolved in the clone, never cached (`--no-cache` accepted,
+  redundant). The clone is opened first, before the zips, the inventory
+  or any site (relative to the CWD; any directory inside it: its root is
+  used): one that is no usable repository is `invalid_input`, exit 1,
+  nothing reached, `--dry-run` included (which opens it and builds
+  nothing). The output starts with `Source   wp-rocket · HEAD (local:
+  /src/wp-rocket[, + uncommitted changes]; built after confirmation; not
+  cached)` (the root escaped); `Reference:` and `Build complete:` end
+  ` (local: …)`, `Source: not cached (local build)`; the run log's
+  `build:` line ends ` local '<root>'[ +uncommitted]`. An untrusted clone
+  asks as a fork PR does (`⚠  <root> is not a repository of <owner> on
+  github.com …`; no terminal: `Local repository '<root>' <reason>;
+  re-run with --trust-fork to build it`; declined: `… was not approved;
+  nothing was built`; all `not_approved`). `--uncommitted` on a ref that
+  is not `HEAD`'s commit is `invalid_input` (when the build starts).
+  **Other GitHub repositories (`--from-repo <OWNER/REPO>`, needs
+  `<PLUGIN>`, conflicts with `--repo`):** `apvm build --from-repo`'s
+  meaning ([refs](git-refs.md#other-github-repositories---from-repo)):
+  `<GIT_REF>` resolved in that repository (e.g. an advisory fork's PR),
+  never cached. A `release:` ref is `invalid_input` before the inventory
+  or any site (`--dry-run` included). The output starts with `Source
+  wp-rocket · PR #3 (repo: <o/r>; built after confirmation; not cached)`;
+  `Reference:` ends ` (repo: <o/r as typed>)`, `Build complete:` ` (repo:
+  <canonical>)`, `Source: not cached (other repository)`; the run log's
+  `build:` line ends ` repo '<o/r>'`. A repository of the registry
+  owner is trusted; another owner's asks as a fork PR does (`⚠  This
+  build uses code from <o/r>, not from <registry>.` …; no terminal:
+  `Repository <o/r> is not <registry>'s own code; re-run with
+  --trust-fork to build it`; declined: `Code from <o/r> was not approved;
+  nothing was built (…)`; moved since the yes: `Repository <o/r> changed
+  since you approved it …`; all `not_approved`). Not found (or a private
+  one the token can't read), the registry repository itself, or a
+  checkout without the plugin: `invalid_input` when the build starts.
+  Code on another remote: clone it and install with `--repo`
+  ([recipe](git-refs.md#building-from-other-sources)).
 
 - **Zips first, locally:** each `--zip` (repeatable, in order) must be a
   regular `*.zip` file ≤ 256 MiB with exactly one top-level folder (the
@@ -1726,7 +1776,7 @@ which it returns and the remedy apvm prints.
 | Plan (item `blocked`) | `not_installed`, `already_installed` (`--if-installed fail`), `unmanaged_plugin` (a must-use plugin or drop-in), `undetermined` (the site cannot tell which plugin or which status), `variant_conflict` (two variants of one slug; siblings activated together without `--keep-siblings`), `dependency_cycle`, `requirements_unmet` (`Requires PHP` / `Requires at least` above the site's), `file_mods_disallowed` (`DISALLOW_FILE_MODS`; `--allow-file-mods`) |
 | Apply | `verification_failed` (a step ran, the re-read does not show its result), `state_drifted` (the site changed since the plan: nothing done for that step), `outcome_unknown` (the connection was lost during a change and the state could not be read back), `health_check_failed` (WordPress does not boot after an activation: run the printed `recover:` command), `wp_command_failed`, `timeout`, `site_locked`, `ownership_unfixable` |
 | Upload | `package_invalid` (a zip breaks an inspection rule, or changed since it was inspected), `insufficient_space`, `upload_corrupted`, `staging_failed` |
-| Build (`wp install <PLUGIN> <GIT_REF>`) | `build_failed` (git, GitHub, the build's commands, the cache); a missing git reference or unreadable config is `invalid_input` |
+| Build (`wp install <PLUGIN> <GIT_REF>`) | `build_failed` (git, GitHub, the build's commands, the cache); `not_approved` (code not approved: a fork PR, an untrusted `--repo` clone, another owner's `--from-repo` repository); a missing git reference, unreadable config, or a `--from-repo` repository not found is `invalid_input` |
 | Status queries | `expectation_not_met`, `undetermined` |
 | Input, inventory | `invalid_input`, `confirmation_required` (no terminal and no `-y`), `inventory_invalid`, `inventory_unsupported` (written by a newer apvm, unreadable), `inventory_read_only` (newer, readable), `inventory_io`, `inventory_locked`, `inventory_changed` |
 | Other | `process_failed` (a local program, such as `ssh`, could not be started or read), `internal_error` (should not happen; replaces a crash) |

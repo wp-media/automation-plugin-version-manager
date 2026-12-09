@@ -1,26 +1,34 @@
 //! `apvm build`'s trust prompt: code that does not come from the plugin's
-//! registry repository (a fork PR, or a `--repo` clone the core does not
-//! trust) is built only once the user approved its exact commit, or passed
-//! `--trust-fork` (plan §3.1, §4.1, D9–D11).
+//! registry repository (a fork PR, a `--repo` clone or a `--from-repo`
+//! repository the core does not trust) is built only once the user
+//! approved its exact commit, or passed `--trust-fork` (plan §3.1, §4.1,
+//! D9–D11; build-sources S8).
 //!
 //! The flow ([`run_approved`]): run with [`ForkApproval::Deny`]; on
-//! [`Error::ForkNotApproved`] or [`Error::LocalRepoNotTrusted`] ask (only
-//! on a terminal, default No) and, on yes, run again with
-//! [`ForkApproval::Commit`] of the commit shown. The core gate does the
-//! checking, so a push (or a moved local `HEAD`) between the question and
-//! the retry fails ([`Error::ForkApprovalStale`],
-//! [`Error::LocalApprovalStale`]: refused, never asked again) instead of
-//! building unapproved code. Approvals are never
-//! stored: every run asks again.
+//! [`Error::ForkNotApproved`], [`Error::LocalRepoNotTrusted`] or
+//! [`Error::SourceRepoNotTrusted`] ask (only on a terminal, default No)
+//! and, on yes, run again with [`ForkApproval::Commit`] of the commit
+//! shown. The core gate does the checking, so a push (or a moved local
+//! `HEAD`) between the question and the retry fails
+//! ([`Error::ForkApprovalStale`], [`Error::LocalApprovalStale`],
+//! [`Error::SourceRepoApprovalStale`]: refused, never asked again) instead
+//! of building unapproved code. One yes covers a fork PR inside a
+//! `--from-repo` repository too: both core gates check the same commit.
+//! Approvals are never stored: every run asks again.
 
 mod local;
+mod source_repo;
 
 use std::fmt;
 use std::future::Future;
-use std::io;
+use std::io::{self, IsTerminal};
 
+use apvm_core::projects::Project;
 use apvm_core::{Error, ForkApproval};
 use apvm_sites::printable;
+
+use crate::color::{self, Color};
+use crate::prompt;
 
 /// Asks a yes/no question: `None` when nobody can be asked (stdin is not a
 /// terminal), else whether the answer is yes (the shape of the inventory
@@ -91,6 +99,83 @@ pub fn ask_if_visible(
     ask(question)
 }
 
+/// The production [`Ask`] of `apvm build` and `apvm wp install`: the
+/// question, in yellow, on stderr, answered on stdin; `None` (nothing
+/// asked) unless stdin and stderr are both terminals ([`ask_if_visible`],
+/// [`prompt::confirm_on_terminal`]), so it never blocks a script or a
+/// pipe.
+///
+/// # Arguments
+///
+/// * `question` - The question
+///
+/// # Errors
+///
+/// Writing the question or reading the answer failed.
+pub fn ask_on_terminal(question: &str) -> io::Result<Option<bool>> {
+    ask_fresh(
+        io::stderr().is_terminal(),
+        question,
+        discard_typed_ahead,
+        |question| prompt::confirm_on_terminal(&color::paint_stderr(question, Color::Yellow)),
+    )
+}
+
+/// Ask a code-trust question only on fresh input: when it is visible
+/// ([`ask_if_visible`]), `flush` discards what was typed before it is
+/// shown, then `ask` asks it. A line typed ahead (a `y⏎` meant for the
+/// plan's question, keys pressed while the reference resolved) could
+/// otherwise approve code its user never saw named. Nothing is flushed
+/// when nothing is asked.
+///
+/// # Arguments
+///
+/// * `stderr_is_terminal` - Whether stderr is a terminal
+/// * `question` - The question
+/// * `flush` - Discards pending input (best effort: it cannot fail)
+/// * `ask` - Asks it (checking stdin itself)
+///
+/// # Errors
+///
+/// Those of `ask`.
+fn ask_fresh(
+    stderr_is_terminal: bool,
+    question: &str,
+    flush: impl FnOnce(),
+    ask: impl FnOnce(&str) -> io::Result<Option<bool>>,
+) -> io::Result<Option<bool>> {
+    ask_if_visible(stderr_is_terminal, question, |question| {
+        flush();
+        ask(question)
+    })
+}
+
+/// Discard input typed on the terminal but not read yet (Unix: `tcflush`
+/// of stdin's input queue), only when stdin is a terminal. Best effort:
+/// a failure is ignored, as the question is asked anyway and only `y` or
+/// `yes` typed after it approves. Elsewhere a no-op (no portable way;
+/// the question then reads what was typed ahead, as other prompts do).
+fn discard_typed_ahead() {
+    let stdin = io::stdin();
+    if !stdin.is_terminal() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let _ = rustix::termios::tcflush(&stdin, rustix::termios::QueueSelector::IFlush);
+    }
+}
+
+/// The plugin's registry repository as questions and refusals name it:
+/// `owner/repo`.
+///
+/// # Arguments
+///
+/// * `project` - The plugin's project
+pub fn registry_name(project: &Project) -> String {
+    format!("{}/{}", project.owner, project.repo)
+}
+
 /// What follows an attempt ([`next_step`]).
 #[derive(Debug, PartialEq, Eq)]
 enum Step<T> {
@@ -107,6 +192,9 @@ enum Untrusted {
     Fork(Fork),
     /// A `--repo` clone.
     Local(local::LocalRefusal),
+    /// A `--from-repo` repository: its `owner/repo` (GitHub's canonical
+    /// name).
+    SourceRepo(String),
 }
 
 impl Untrusted {
@@ -116,6 +204,7 @@ impl Untrusted {
         match self {
             Self::Fork(fork) => fork_prompt(fork, commit, registry),
             Self::Local(refusal) => local::prompt(refusal, commit, registry),
+            Self::SourceRepo(repo) => source_repo::prompt(repo, commit, registry),
         }
     }
 
@@ -124,6 +213,7 @@ impl Untrusted {
         match self {
             Self::Fork(fork) => declined_message(fork.pr),
             Self::Local(refusal) => local::declined_message(refusal),
+            Self::SourceRepo(repo) => source_repo::declined_message(repo),
         }
     }
 
@@ -132,6 +222,7 @@ impl Untrusted {
         match self {
             Self::Fork(fork) => non_interactive_message(fork.pr),
             Self::Local(refusal) => local::non_interactive_message(refusal, registry),
+            Self::SourceRepo(repo) => source_repo::non_interactive_message(repo, registry),
         }
     }
 }
@@ -199,7 +290,7 @@ where
 /// # Arguments
 ///
 /// * `trust` - Whether `--trust-fork` was passed
-fn initial_approval(trust: bool) -> ForkApproval {
+pub fn initial_approval(trust: bool) -> ForkApproval {
     if trust {
         ForkApproval::Any
     } else {
@@ -219,17 +310,18 @@ fn initial_approval(trust: bool) -> ForkApproval {
 /// # Returns
 ///
 /// [`Step::Done`] on success; [`Step::Retry`] with the approved commit when
-/// a fork PR or local repository refused under [`ForkApproval::Deny`] was
-/// approved.
+/// a fork PR, local repository or other repository refused under
+/// [`ForkApproval::Deny`] was approved.
 ///
 /// # Errors
 ///
-/// See [`approve`]; a fork PR without a head commit, and
+/// See [`approve`]; a fork PR or other repository without a commit, and
 /// [`ForkApprovalStale`](Error::ForkApprovalStale),
-/// [`LocalApprovalStale`](Error::LocalApprovalStale) or a local refusal
-/// under [`ForkApproval::Commit`] (the ref moved), become
-/// [`BuildFailure::NotApproved`]; any other error, or a refusal under
-/// [`ForkApproval::Any`], is [`BuildFailure::Core`].
+/// [`LocalApprovalStale`](Error::LocalApprovalStale),
+/// [`SourceRepoApprovalStale`](Error::SourceRepoApprovalStale) or a local
+/// refusal under [`ForkApproval::Commit`] (the ref moved), become
+/// [`BuildFailure::NotApproved`]; any other error, or a fork or
+/// other-repository refusal under an approval, is [`BuildFailure::Core`].
 fn next_step<T>(
     result: apvm_core::Result<T>,
     approval: &ForkApproval,
@@ -257,6 +349,27 @@ fn next_step<T>(
         Err(error @ Error::LocalRepoNotTrusted { .. }) => {
             local_step(error, approval, registry, ask).map(Step::Retry)
         }
+        Err(Error::SourceRepoNotTrusted {
+            repo,
+            reference,
+            commit,
+        }) if *approval == ForkApproval::Deny => {
+            let Some(commit) = commit else {
+                return Err(BuildFailure::NotApproved(
+                    source_repo::unknown_commit_message(&repo, &reference),
+                ));
+            };
+            approve(&Untrusted::SourceRepo(repo), commit, registry, ask).map(Step::Retry)
+        }
+        Err(Error::SourceRepoApprovalStale {
+            repo,
+            approved,
+            current,
+        }) => Err(BuildFailure::NotApproved(source_repo::stale_message(
+            &repo,
+            &approved,
+            current.as_deref(),
+        ))),
         Err(Error::ForkApprovalStale {
             pr,
             approved,
@@ -459,7 +572,7 @@ fn stale_message(pr: u64, approved: &str, current: Option<&str>) -> String {
 /// # Arguments
 ///
 /// * `commit` - The commit SHA
-fn short(commit: &str) -> String {
+pub fn short(commit: &str) -> String {
     printable(&commit.chars().take(7).collect::<String>())
 }
 
@@ -691,6 +804,49 @@ mod tests {
     }
 
     #[test]
+    fn a_code_trust_question_discards_typed_ahead_input_before_reading() {
+        let calls = RefCell::new(Vec::new());
+        let flush = || calls.borrow_mut().push("flush".to_string());
+        let ask = |question: &str| {
+            calls.borrow_mut().push(format!("read {question}"));
+            Ok(Some(true))
+        };
+        let answer = ask_fresh(true, "Build it?", flush, ask).expect("no I/O");
+        assert_eq!(answer, Some(true));
+        assert_eq!(calls.take(), ["flush", "read Build it?"]);
+        // Not asked (stderr hidden): nothing flushed, nothing read.
+        let flush = || calls.borrow_mut().push("flush".to_string());
+        let ask = |_: &str| {
+            calls.borrow_mut().push("read".to_string());
+            Ok(Some(true))
+        };
+        assert_eq!(
+            ask_fresh(false, "Build it?", flush, ask).expect("no I/O"),
+            None
+        );
+        assert!(calls.take().is_empty());
+        // A failed read stays an error, never an approval.
+        let failed = ask_fresh(
+            true,
+            "Build it?",
+            || {},
+            |_| Err(io::Error::other("closed")),
+        );
+        assert!(failed.is_err());
+    }
+
+    #[test]
+    fn registry_name_is_owner_slash_repo() {
+        let registry = apvm_core::projects::ProjectRegistry::with_known_projects();
+        let project = registry.get("imagify").expect("known");
+        assert_eq!(
+            registry_name(project),
+            format!("{}/{}", project.owner, project.repo)
+        );
+        assert_eq!(registry_name(project), "wp-media/imagify-plugin");
+    }
+
+    #[test]
     fn stale_message_says_when_the_current_commit_is_unknown() {
         assert_eq!(
             stale_message(3, SHA, None),
@@ -772,7 +928,7 @@ mod tests {
         assert_eq!(questions.len(), 1);
         assert!(
             questions[0].starts_with(
-                "⚠  /src/wp-rocket is not a clone of wp-media/wp-rocket \
+                "⚠  /src/wp-rocket is not a repository of wp-media on github.com \
                  (origin: https://github.com/jay23606/wp-rocket).\n"
             ),
             "{}",
@@ -792,7 +948,7 @@ mod tests {
         let (result, attempts, _) = run(false, local_refused, &mut |_| Ok(None)).await;
         assert_eq!(
             refusal(result),
-            "Local repository '/src/wp-rocket' is not a clone of wp-media/wp-rocket \
+            "Local repository '/src/wp-rocket' is not a repository of wp-media on github.com \
              (origin: https://github.com/jay23606/wp-rocket); re-run with --trust-fork to \
              build it"
         );
@@ -932,6 +1088,200 @@ mod tests {
             );
             assert!(!asked, "{approval:?}");
         }
+    }
+
+    /// The other repository of these tests (GitHub's canonical name).
+    const OTHER: &str = "jay23606/wp-rocket";
+
+    /// The core's refusal of `pr:1` of [`OTHER`] at `commit`.
+    fn source_refused(commit: Option<&str>) -> Error {
+        Error::SourceRepoNotTrusted {
+            repo: OTHER.to_string(),
+            reference: "pr:1".to_string(),
+            commit: commit.map(str::to_string),
+        }
+    }
+
+    /// The core's refusal of an approval of [`SHA`] in [`OTHER`] that now
+    /// resolves to `current`.
+    fn source_stale(current: Option<&str>) -> Error {
+        Error::SourceRepoApprovalStale {
+            repo: OTHER.to_string(),
+            approved: SHA.to_string(),
+            current: current.map(str::to_string),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_approved_source_repo_is_retried_bound_to_its_commit() {
+        let (result, attempts, questions) =
+            run(false, || source_refused(Some(SHA)), &mut |_| Ok(Some(true))).await;
+        assert_eq!(result.expect("approved"), "built");
+        assert_eq!(
+            attempts,
+            [
+                (ForkApproval::Deny, true),
+                (ForkApproval::Commit(SHA.to_string()), false)
+            ]
+        );
+        assert_eq!(questions.len(), 1);
+        assert!(
+            questions[0].starts_with(
+                "⚠  This build uses code from jay23606/wp-rocket, not from wp-media/wp-rocket.\n"
+            ),
+            "{}",
+            questions[0]
+        );
+        assert!(questions[0].ends_with("Commit: c45bc8f\nBuild it? [y/N] "));
+    }
+
+    #[tokio::test]
+    async fn a_source_repo_is_refused_naming_trust_fork_when_declined_or_not_askable() {
+        let (result, attempts, questions) = run(false, || source_refused(Some(SHA)), &mut |_| {
+            Ok(Some(false))
+        })
+        .await;
+        assert_eq!(
+            refusal(result),
+            "Code from jay23606/wp-rocket was not approved; nothing was built (--trust-fork \
+             builds it without asking)"
+        );
+        assert_eq!(attempts, [(ForkApproval::Deny, true)]);
+        assert_eq!(questions.len(), 1);
+        let (result, attempts, _) =
+            run(false, || source_refused(Some(SHA)), &mut |_| Ok(None)).await;
+        assert_eq!(
+            refusal(result),
+            "Repository jay23606/wp-rocket is not wp-media/wp-rocket's own code; re-run with \
+             --trust-fork to build it"
+        );
+        assert_eq!(attempts, [(ForkApproval::Deny, true)]);
+    }
+
+    #[tokio::test]
+    async fn trust_fork_builds_a_source_repo_without_asking() {
+        let (result, attempts, questions) =
+            run(true, || source_refused(Some(SHA)), &mut |_| Ok(Some(false))).await;
+        assert_eq!(result.expect("trusted"), "built");
+        assert_eq!(attempts, [(ForkApproval::Any, true)]);
+        assert!(questions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_source_repo_with_an_unknown_commit_is_never_asked_about() {
+        let (result, attempts, questions) =
+            run(false, || source_refused(None), &mut |_| Ok(Some(true))).await;
+        assert_eq!(
+            refusal(result),
+            "'pr:1' of jay23606/wp-rocket has no known commit, so it can't be approved for one \
+             commit; re-run with --trust-fork to build it"
+        );
+        assert_eq!(attempts, [(ForkApproval::Deny, true)]);
+        assert!(questions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_source_repo_that_moved_after_the_approval_is_refused() {
+        let mut attempts = 0;
+        let mut yes = |_: &str| Ok(Some(true));
+        let result: Result<(), _> = run_approved(false, REGISTRY, &mut yes, |approval, _| {
+            attempts += 1;
+            // A regression that retries forever fails here instead of hanging.
+            assert!(attempts <= 2, "more than one retry");
+            async move {
+                match approval {
+                    ForkApproval::Deny => Err(source_refused(Some(SHA))),
+                    _ => Err(source_stale(Some(&("def5678".repeat(5) + "abcde")))),
+                }
+            }
+        })
+        .await;
+        assert_eq!(attempts, 2);
+        let Err(BuildFailure::NotApproved(message)) = result else {
+            panic!("expected a refusal, got {result:?}");
+        };
+        assert_eq!(
+            message,
+            "Repository jay23606/wp-rocket changed since you approved it (c45bc8f → def5678); \
+             run the command again"
+        );
+    }
+
+    #[test]
+    fn a_stale_source_repo_approval_is_refused_without_asking() {
+        for approval in [
+            ForkApproval::Deny,
+            ForkApproval::Commit(SHA.to_string()),
+            ForkApproval::Any,
+        ] {
+            for current in [Some("869d030".repeat(5) + "869d0"), None] {
+                let mut asked = false;
+                let mut ask = |_: &str| {
+                    asked = true;
+                    Ok(Some(true))
+                };
+                let stale = source_stale(current.as_deref());
+                let step = next_step::<()>(Err(stale), &approval, REGISTRY, &mut ask);
+                assert!(
+                    matches!(&step, Err(BuildFailure::NotApproved(message))
+                        if message.starts_with("Repository jay23606/wp-rocket changed since")),
+                    "{approval:?} {current:?}: {step:?}"
+                );
+                assert!(!asked, "{approval:?} {current:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_untrusted_source_repo_under_an_approval_is_final() {
+        // The core never refuses a `Commit`/`Any` run as untrusted (a moved
+        // commit is `SourceRepoApprovalStale`); if it did, asking again
+        // could loop, so it is reported instead.
+        for approval in [ForkApproval::Any, ForkApproval::Commit(SHA.to_string())] {
+            for commit in [Some(SHA), None] {
+                let mut asked = false;
+                let mut ask = |_: &str| {
+                    asked = true;
+                    Ok(Some(true))
+                };
+                let refused = Err(source_refused(commit));
+                let step = next_step::<()>(refused, &approval, REGISTRY, &mut ask);
+                assert!(
+                    matches!(
+                        step,
+                        Err(BuildFailure::Core(Error::SourceRepoNotTrusted { .. }))
+                    ),
+                    "{approval:?}: {step:?}"
+                );
+                assert!(!asked, "{approval:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn one_yes_passes_both_gates_of_a_fork_pr_in_another_repository() {
+        // The core checks the source repository, then the fork PR, against
+        // the same approval and the same resolved commit (`trust.rs`): a
+        // `Commit` of the head approved at the first question passes both,
+        // so no fork question follows.
+        let gates = |approval: &ForkApproval| match approval {
+            ForkApproval::Deny => Err(source_refused(Some(SHA))),
+            ForkApproval::Commit(approved) if approved != SHA => Err(source_stale(Some(SHA))),
+            _ => Ok("built"),
+        };
+        let mut questions = Vec::new();
+        let mut yes = |question: &str| {
+            questions.push(question.to_string());
+            Ok(Some(true))
+        };
+        let result = run_approved(false, REGISTRY, &mut yes, |approval, _| {
+            let outcome = gates(&approval);
+            async move { outcome }
+        })
+        .await;
+        assert_eq!(result.expect("approved once"), "built");
+        assert_eq!(questions.len(), 1, "{questions:?}");
+        assert!(questions[0].contains("code from jay23606/wp-rocket"));
     }
 
     #[test]

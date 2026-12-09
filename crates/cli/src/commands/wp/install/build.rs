@@ -6,7 +6,11 @@
 //!   → plan → confirm
 //!   → no site runs a step: reported as planned, nothing built
 //!   → apvm instance (config, token, cache) → build_package (spinner;
-//!     cache-aware; private temp dir) → bind
+//!     cache-aware, or never cached from a --repo clone or a --from-repo
+//!     repository; private temp dir; code its source does not trust, such
+//!     as a fork PR, a clone of another origin or another owner's
+//!     repository, asks [y/N] first unless --trust-fork:
+//!     [`build_approved`]) → bind
 //!   → a reason binding added: ask again (lifecycle) → apply → temp dir removed
 //! ```
 //!
@@ -15,21 +19,30 @@
 //! the built zips until the apply ends. [`Packager`] is the build: apvm's
 //! ([`ApvmPackager`], which makes the apvm instance only then) or a fake
 //! in tests.
+//!
+//! The approval question is asked while binding, so after the plan's
+//! confirmation and before any site is locked (locks are taken in the
+//! apply), only when stdin and stderr are terminals (else the build is
+//! refused, `not_approved`, naming `--trust-fork`); `-y` answers the
+//! plan's question, never this one.
 
 use std::cell::RefCell;
 use std::future::Future;
+use std::io::Write;
 use std::pin::Pin;
 
 use apvm_core::build::progress::{BuildEvent, ClosureReporter};
 use apvm_core::projects::ProjectRegistry;
-use apvm_core::{Apvm, BuildPackageRequest, BuiltPackages};
+use apvm_core::{Apvm, BuildPackageRequest, BuiltPackages, ForkApproval, LocalOrigin, LocalSource};
 use apvm_sites::ops::model::{OperationRequest, PackageSource, PlanOptions};
 use apvm_sites::ops::plan::{BatchPlan, Bound, Unbound};
 use apvm_sites::ops::report::Report;
 use apvm_sites::{SiteReporter, Targets, printable};
 
+use crate::commands::build::approval::{self, Ask};
 use crate::commands::build::{
-    SourceArgs, build_spinner, build_summary, spinner_event, verbose_event,
+    OriginArgs, SourceArgs, build_spinner, build_summary, from_repo, local, spinner_event,
+    spinner_reference, verbose_event,
 };
 use crate::commands::inventory::Failure;
 use crate::commands::wp::lifecycle::Engine;
@@ -71,6 +84,12 @@ pub trait Packager {
     ///
     /// The binding's refusal (a package that matches no source).
     fn bind(built: &Self::Built, plan: BatchPlan<Unbound>) -> Result<BatchPlan<Bound>, Failure>;
+
+    /// Take the run log lines [`Self::make`] produced (an approval given
+    /// at the prompt), whether it built or failed; none by default.
+    fn take_log_notes(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// The lifecycle [`Engine`] of `wp install`: `sites` plans and applies;
@@ -137,6 +156,11 @@ impl<E: Engine, P: Packager> Engine for BuildEngine<E, P> {
         self.built.take();
         report
     }
+
+    fn take_log_notes(&self) -> Vec<String> {
+        let notes = self.packager.as_ref().map(P::take_log_notes);
+        notes.unwrap_or_default()
+    }
 }
 
 /// An apvm build of one `<PLUGIN> <GIT_REF>`, shown as `apvm build` shows
@@ -148,12 +172,15 @@ impl<E: Engine, P: Packager> Engine for BuildEngine<E, P> {
 pub struct ApvmPackager {
     /// Makes the instance.
     connect: Connect,
-    /// What to build.
+    /// What to build; its approval ([`approved_request`]) is the one the
+    /// build starts with ([`ForkApproval::Any`]: `--trust-fork`).
     request: BuildPackageRequest,
     /// `--verbose`.
     verbose: bool,
     /// `--json`.
     json: bool,
+    /// Run log lines of the build ([`Packager::take_log_notes`]).
+    notes: RefCell<Vec<String>>,
 }
 
 impl ApvmPackager {
@@ -164,41 +191,86 @@ impl ApvmPackager {
     /// * `context` - Makes the instance; `--verbose`
     /// * `source` - `<PLUGIN> <GIT_REF>`, `--variants`, `--ver`,
     ///   `--no-cache`
+    /// * `origin` - `--trust-fork`, `--from-repo` (`--repo` is opened
+    ///   first and given to [`Self::local`])
     /// * `json` - `--json`
-    pub fn new(context: BuildContext, source: &SourceArgs, json: bool) -> Self {
+    pub fn new(
+        context: BuildContext,
+        source: &SourceArgs,
+        origin: &OriginArgs,
+        json: bool,
+    ) -> Self {
         Self {
             connect: context.connect,
-            request: build_request(source),
+            request: approved_request(source, origin),
             verbose: context.verbose,
             json,
+            notes: RefCell::new(Vec::new()),
         }
     }
 
-    /// Build with `apvm`, with `apvm build`'s spinner or `--verbose`
-    /// reporter (the spinner is cleared even when the build is dropped).
+    /// This packager building from the local clone `local` (`--repo`,
+    /// already opened: its absolute root), or from GitHub with `None`.
+    ///
+    /// # Arguments
+    ///
+    /// * `local` - The clone, if any
+    #[must_use]
+    pub fn local(mut self, local: Option<LocalSource>) -> Self {
+        self.request = self.request.local(local);
+        self
+    }
+
+    /// What it builds: the request the plan's `Source` line and the run
+    /// log show ([`source_text`], [`BuildPackageRequest::log_line`]).
+    pub fn request(&self) -> &BuildPackageRequest {
+        &self.request
+    }
+
+    /// One attempt at the build under `approval`, with `apvm build`'s
+    /// spinner (its own, cleared when the attempt ends, even when dropped,
+    /// so a question asked after it starts on a clean line) or `--verbose`
+    /// reporter.
     ///
     /// # Arguments
     ///
     /// * `apvm` - The instance
+    /// * `approval` - The approval of untrusted code
+    /// * `show_reference` - Whether to print the resolved reference (`false`
+    ///   on a retry: the first attempt printed it)
     ///
     /// # Errors
     ///
     /// The build's.
-    async fn build(&self, apvm: &Apvm) -> apvm_core::Result<BuiltPackages> {
+    async fn attempt(
+        &self,
+        apvm: &Apvm,
+        approval: ForkApproval,
+        show_reference: bool,
+    ) -> apvm_core::Result<BuiltPackages> {
+        let request = self.request.clone().fork_approval(approval);
+        let shown = move |event: &BuildEvent| shows_event(show_reference, event);
+        let suffix = reference_suffix(&self.request);
         if self.verbose {
-            let reporter = ClosureReporter::new(verbose_event);
-            return apvm.build_package(self.request.clone(), &reporter).await;
+            let reporter = ClosureReporter::new(move |event: &BuildEvent| {
+                if shown(event) {
+                    verbose_event(event, &suffix);
+                }
+            });
+            return apvm.build_package(request, &reporter).await;
         }
         let spinner = ClearOnDrop(build_spinner());
         let json = self.json;
         let reporter = ClosureReporter::new({
             let sp = spinner.0.clone();
             move |event: &BuildEvent| {
-                let reference = |line: &str| show(json, &format!("  Reference: {line}"));
-                spinner_event(&sp, event, &reference);
+                let reference = |line: &str| show(json, &spinner_reference(line, &suffix));
+                if shown(event) {
+                    spinner_event(&sp, event, &reference);
+                }
             }
         });
-        apvm.build_package(self.request.clone(), &reporter).await
+        apvm.build_package(request, &reporter).await
     }
 
     /// Print `text` (a line) where this command's text goes.
@@ -211,18 +283,60 @@ impl ApvmPackager {
     }
 }
 
-/// Print `text` on stdout, or on stderr with `--json`.
+/// Print `text` on stdout, or on stderr with `--json` ([`write_shown`]).
 ///
 /// # Arguments
 ///
 /// * `json` - `--json`
 /// * `text` - The line
 fn show(json: bool, text: &str) {
-    if json {
-        eprintln!("{text}");
-    } else {
-        println!("{text}");
-    }
+    write_shown(json, text, &mut std::io::stdout(), &mut std::io::stderr());
+}
+
+/// Write `text` and a line end to `out`, or to `err` with `--json`
+/// (stdout holds only the JSON document). Best effort, as `println!`
+/// would be without its panic: a closed stream loses the line only.
+///
+/// # Arguments
+///
+/// * `json` - `--json`
+/// * `text` - The line
+/// * `out` - The command's output (stdout)
+/// * `err` - The diagnostics (stderr)
+fn write_shown(json: bool, text: &str, out: &mut dyn Write, err: &mut dyn Write) {
+    let target: &mut dyn Write = if json { err } else { out };
+    let _ = writeln!(target, "{text}").and_then(|()| target.flush());
+}
+
+/// What follows the resolved reference in a build's `Reference:` line, as
+/// `apvm build` shows it ([`build::reference_suffix`]): ` (local:
+/// <root>[, + uncommitted changes])` for a request with a local clone,
+/// ` (repo: <owner/repo>)` (as typed) for one from another repository,
+/// else nothing.
+///
+/// [`build::reference_suffix`]: crate::commands::build::reference_suffix
+///
+/// # Arguments
+///
+/// * `request` - The build
+fn reference_suffix(request: &BuildPackageRequest) -> String {
+    let local = request.local.as_ref().map(|source| LocalOrigin {
+        repo_dir: source.repo_dir.clone(),
+        uncommitted: source.uncommitted,
+    });
+    crate::commands::build::reference_suffix(local.as_ref(), request.from_repo.as_ref())
+}
+
+/// Whether an attempt shows `event`: all of them, but the resolved
+/// reference only when `show_reference` (the first attempt), so a retry
+/// after the approval does not print `Reference:` twice.
+///
+/// # Arguments
+///
+/// * `show_reference` - Whether this attempt prints the reference
+/// * `event` - The build's event
+fn shows_event(show_reference: bool, event: &BuildEvent) -> bool {
+    show_reference || !matches!(event, BuildEvent::ReferenceResolved { .. })
 }
 
 /// Clears the spinner when dropped: at the build's end, whether it built
@@ -240,8 +354,18 @@ impl Packager for ApvmPackager {
 
     async fn make(&self) -> Result<BuiltPackages, Failure> {
         let apvm = (self.connect)().await?;
+        let project = apvm.registry.get(&self.request.project)?;
+        let registry = approval::registry_name(project);
         self.show(&format!("\n{}", build_header(&self.request)));
-        let built = self.build(&apvm).await?;
+        let note = |line: &str| self.notes.borrow_mut().push(line.to_string());
+        let built = build_approved(
+            self.request.fork_approval == ForkApproval::Any,
+            &registry,
+            &mut approval::ask_on_terminal,
+            &note,
+            |approval, first| self.attempt(&apvm, approval, first),
+        )
+        .await?;
         self.show(&format!("\n{}", build_summary(built.output()).trim_end()));
         Ok(built)
     }
@@ -249,6 +373,68 @@ impl Packager for ApvmPackager {
     fn bind(built: &BuiltPackages, plan: BatchPlan<Unbound>) -> Result<BatchPlan<Bound>, Failure> {
         Ok(built.bind(plan)?)
     }
+
+    fn take_log_notes(&self) -> Vec<String> {
+        self.notes.take()
+    }
+}
+
+/// Run `build` under the user's approval of untrusted code, as `apvm
+/// build` does ([`approval::run_approved`]): first with
+/// [`ForkApproval::Any`] under `--trust-fork` (never asks), else with
+/// [`ForkApproval::Deny`]; a fork PR the core refuses is asked about
+/// (`ask`) and, on yes, built again bound to the commit shown, `note`
+/// getting `build approved: commit <sha7>` for the run log first (plan
+/// S15). `-y` plays no part: only the answer or `--trust-fork` approves.
+///
+/// # Arguments
+///
+/// * `trust` - `--trust-fork`
+/// * `registry` - The plugin's registry repository (`owner/repo`)
+/// * `ask` - Asks the question ([`Ask`]; `None`: nobody can answer)
+/// * `note` - Takes a run log line
+/// * `build` - Runs one attempt with an approval; its `bool` is `true` on
+///   the first attempt only
+///
+/// # Returns
+///
+/// The successful attempt's output.
+///
+/// # Errors
+///
+/// [`Failure::NotApproved`] (`not_approved`) when the code was not
+/// approved: declined, nobody to ask (the message names `--trust-fork`),
+/// no commit to bind, or changed since approved (never asked again); the
+/// build's error otherwise ([`Failure::from`]).
+pub async fn build_approved<T, F, Fut>(
+    trust: bool,
+    registry: &str,
+    ask: Ask<'_>,
+    note: &dyn Fn(&str),
+    mut build: F,
+) -> Result<T, Failure>
+where
+    F: FnMut(ForkApproval, bool) -> Fut,
+    Fut: Future<Output = apvm_core::Result<T>>,
+{
+    let attempt = |approval: ForkApproval, first: bool| {
+        // Only a yes at the prompt makes a `Commit` approval here.
+        if let ForkApproval::Commit(commit) = &approval {
+            note(&approved_note(commit));
+        }
+        build(approval, first)
+    };
+    Ok(approval::run_approved(trust, registry, ask, attempt).await?)
+}
+
+/// The run log line of an approval given at the prompt: `build approved:
+/// commit <sha7>` (plan S15).
+///
+/// # Arguments
+///
+/// * `commit` - The approved commit
+fn approved_note(commit: &str) -> String {
+    format!("build approved: commit {}", approval::short(commit))
 }
 
 /// The core request of `source`: its reference normalized (`#123` →
@@ -263,6 +449,46 @@ pub fn build_request(source: &SourceArgs) -> BuildPackageRequest {
         .variants(source.variants.clone().unwrap_or_default())
         .version(source.version.clone())
         .no_cache(source.no_cache)
+}
+
+/// [`build_request`] with the approval a run starts with
+/// ([`approval::initial_approval`]: [`ForkApproval::Any`] under
+/// `--trust-fork`, else [`ForkApproval::Deny`]), so the run log's `build:`
+/// line ends ` approval any` with `--trust-fork` (plan S15), and the
+/// `--from-repo` repository (the line then ends ` repo '<owner/repo>'`).
+///
+/// # Arguments
+///
+/// * `source` - The build arguments
+/// * `origin` - `--trust-fork`, `--from-repo`
+pub fn approved_request(source: &SourceArgs, origin: &OriginArgs) -> BuildPackageRequest {
+    build_request(source)
+        .fork_approval(approval::initial_approval(origin.trust_fork))
+        .from_repo(origin.from_repo.clone())
+}
+
+/// Refuse, before any site is reached, a release reference
+/// (`release:<tag>`, `release:latest`, …) of a build from another
+/// repository ([`from_repo::release_refusal`], plan S11): such a build
+/// can only build source, and the core would refuse it only after every
+/// site was probed.
+///
+/// # Arguments
+///
+/// * `request` - The build
+///
+/// # Errors
+///
+/// [`Failure::Usage`] (`invalid_input`) naming the reference and the
+/// repository.
+pub fn refuse_release_from_repo(request: &BuildPackageRequest) -> Result<(), Failure> {
+    let Some(repo) = &request.from_repo else {
+        return Ok(());
+    };
+    match from_repo::release_refusal(&request.git_ref, repo) {
+        Some(message) => Err(Failure::Usage(message)),
+        None => Ok(()),
+    }
 }
 
 /// The declared build sources of `source` in `registry`
@@ -314,22 +540,30 @@ fn check_version(version: Option<&str>) -> Result<(), Failure> {
 
 /// What a build installs, as the plan's header shows it (plan §5.6):
 /// `Source   <plugin> [<variants>] · <ref>[ · version <v>] (built after
-/// confirmation; cache used when possible | cache bypassed)`, then a
-/// blank line. Everything typed is escaped.
+/// confirmation; cache used when possible | cache bypassed)`, or from a
+/// `--repo` clone `… (local: <root>[, + uncommitted changes]; built after
+/// confirmation; not cached)`, or from another repository `… (repo:
+/// <owner/repo>; built after confirmation; not cached)` (`--no-cache`
+/// changes nothing for either), then a blank line. Everything typed is
+/// escaped.
 ///
 /// # Arguments
 ///
 /// * `request` - The build
 pub fn source_text(request: &BuildPackageRequest) -> String {
-    let cache = if request.no_cache {
-        "cache bypassed"
-    } else {
-        "cache used when possible"
+    let details = match (&request.local, &request.from_repo) {
+        (Some(local), _) => format!(
+            "{}; built after confirmation; not cached",
+            local::description(&local.repo_dir, local.uncommitted)
+        ),
+        (None, Some(repo)) => format!(
+            "{}; built after confirmation; not cached",
+            from_repo::description(&repo.full_name())
+        ),
+        (None, None) if request.no_cache => "built after confirmation; cache bypassed".into(),
+        (None, None) => "built after confirmation; cache used when possible".into(),
     };
-    format!(
-        "Source   {} (built after confirmation; {cache})\n\n",
-        build_subject(request)
-    )
+    format!("Source   {} ({details})\n\n", build_subject(request))
 }
 
 /// `Building <plugin> [<variants>] · <ref>[ · version <v>]`, the line that

@@ -64,6 +64,11 @@ tempfile = { workspace = true }
 # Compiles OpenSSL from source; statically linked into the binary.
 openssl = { workspace = true, optional = true }
 
+[target.'cfg(unix)'.dependencies]
+# Discarding typed-ahead terminal input (`tcflush`) before a code-trust
+# question, so a line typed earlier can't answer it
+rustix = { workspace = true }
+
 [dev-dependencies]
 # `test-util` enables tokio's virtual clock (`start_paused`), used to test the
 # background update-check timeout deterministically (no real 1.5s wait). Kept a

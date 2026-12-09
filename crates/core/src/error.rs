@@ -6,8 +6,9 @@ use std::path::PathBuf;
 /// Main error type for APVM operations.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// GitHub API error.
-    #[error("GitHub API error: {0}")]
+    /// GitHub API error. An HTTP error answer shows its status and
+    /// GitHub's message, control characters escaped.
+    #[error("GitHub API error: {}", github_error_text(.0))]
     GitHub(#[from] octocrab::Error),
 
     /// Git operation error.
@@ -190,6 +191,77 @@ pub enum Error {
         current: String,
     },
 
+    /// The GitHub repository a build was asked to use instead of the
+    /// project's (build-sources C) does not exist, or the token cannot
+    /// see it (GitHub answers 404 for a private repository it hides).
+    /// The name is shown cut and escaped.
+    #[error(
+        "Repository '{}' was not found on GitHub: check the name; a private repository \
+         needs a GitHub token with access to it",
+        shown_repo(repo)
+    )]
+    SourceRepoNotFound {
+        /// The repository as given, `owner/repo`.
+        repo: String,
+    },
+
+    /// The GitHub repository a build was asked to use instead of the
+    /// project's (build-sources C) cannot be used as asked: an invalid
+    /// `owner/repo` ([`InvalidGitHubRepo`](crate::git::InvalidGitHubRepo)
+    /// converts into it), the project's own repository, a ref kind it
+    /// refuses, or code that is not the project's. The text is a whole
+    /// message, shown with control characters escaped.
+    #[error("{}", apvm_sites::printable(.0))]
+    InvalidSourceRepo(String),
+
+    /// A build from another GitHub repository (build-sources C) whose owner
+    /// is not trusted, built without an approval: nothing was served,
+    /// cloned or run. Retry with
+    /// [`ForkApproval::Commit`](crate::ForkApproval::Commit) of `commit` (or
+    /// `Any`). The repository, reference and commit are shown cut and
+    /// escaped (they come from the caller and from GitHub).
+    #[error(
+        "'{}' of {} is not from the project's repository and was not approved: building it \
+         would run that repository's own scripts (npm, composer) on this machine with your \
+         permissions. {}",
+        crate::git::shown_ref(reference),
+        shown_repo(repo),
+        approve_commit_text(commit.as_deref())
+    )]
+    SourceRepoNotTrusted {
+        /// The repository, `owner/repo` (GitHub's canonical name).
+        repo: String,
+        /// The reference as the caller gave it (e.g. `pr:12`, `develop`).
+        reference: String,
+        /// The full commit SHA an approval must name; `None` when unknown
+        /// (only [`ForkApproval::Any`](crate::ForkApproval::Any) passes then).
+        commit: Option<String>,
+    },
+
+    /// A build from another GitHub repository (build-sources C) approved
+    /// ([`ForkApproval::Commit`](crate::ForkApproval::Commit)) for another
+    /// commit than its reference resolves to now (a push after approval, a
+    /// prefix, or an unknown commit): nothing was served, cloned or run.
+    /// The repository and the approved value are shown cut and escaped;
+    /// the message ends with how to approve (its current commit when known,
+    /// else any commit).
+    #[error(
+        "{} changed since it was approved ({} → {}); {}",
+        shown_repo(repo),
+        short_commit(approved),
+        current.as_deref().map_or_else(|| "unknown".to_string(), short_commit),
+        stale_source_end(current.as_deref())
+    )]
+    SourceRepoApprovalStale {
+        /// The repository, `owner/repo` (GitHub's canonical name).
+        repo: String,
+        /// The commit the caller approved, as given.
+        approved: String,
+        /// The full commit SHA the reference resolves to now; `None` when
+        /// unknown.
+        current: Option<String>,
+    },
+
     /// Build error.
     #[error("Build error: {0}")]
     Build(String),
@@ -338,6 +410,89 @@ fn short_commit(commit: &str) -> String {
     apvm_sites::printable_clipped(commit)
 }
 
+/// The most characters of a repository name messages show: the longest
+/// valid `owner/repo` (39 + 1 + 100), so a valid name is never cut.
+const MAX_SHOWN_REPO_CHARS: usize = 140;
+
+/// An `owner/repo` for messages: cut to [`MAX_SHOWN_REPO_CHARS`] (`…`
+/// marks a cut) and escaped; it comes from the caller or from GitHub.
+///
+/// # Arguments
+///
+/// * `repo` - The repository name, of any length and content
+fn shown_repo(repo: &str) -> String {
+    apvm_sites::printable_clipped_to(repo, MAX_SHOWN_REPO_CHARS)
+}
+
+/// How to approve a source-repository build, the end of
+/// [`Error::SourceRepoNotTrusted`]'s message: by its full commit (cut and
+/// escaped, it comes from GitHub) when known, else only for any commit.
+///
+/// # Arguments
+///
+/// * `commit` - The commit an approval must name, when known
+fn approve_commit_text(commit: Option<&str>) -> String {
+    match commit {
+        Some(commit) => format!(
+            "Approve commit {} to build it",
+            apvm_sites::printable_clipped(commit)
+        ),
+        None => format!("Its {UNKNOWN_COMMIT_APPROVAL}"),
+    }
+}
+
+/// How an approval with an unknown commit works, shared by the
+/// source-repository messages (sentence case added by the caller).
+const UNKNOWN_COMMIT_APPROVAL: &str = "commit is unknown: only an approval of any commit builds it";
+
+/// How to approve again, the end of [`Error::SourceRepoApprovalStale`]'s
+/// message: its current commit when known, else only any commit (there is
+/// no commit to name).
+///
+/// # Arguments
+///
+/// * `current` - The commit the reference resolves to now, when known
+fn stale_source_end(current: Option<&str>) -> String {
+    match current {
+        Some(_) => "approve its current commit to build it".to_string(),
+        None => format!("its {UNKNOWN_COMMIT_APPROVAL}"),
+    }
+}
+
+impl From<crate::git::InvalidGitHubRepo> for Error {
+    /// An invalid `owner/repo` as [`Error::InvalidSourceRepo`]: its message
+    /// already shows the input cut and escaped.
+    fn from(error: crate::git::InvalidGitHubRepo) -> Self {
+        Self::InvalidSourceRepo(error.to_string())
+    }
+}
+
+/// The most characters of GitHub's error message [`github_error_text`]
+/// shows: GitHub's own messages are far shorter, but octocrab takes a
+/// non-JSON body whole (an HTML 502 page from GitHub or a proxy).
+const MAX_GITHUB_MESSAGE_CHARS: usize = 200;
+
+/// An octocrab error for messages. octocrab shows an HTTP error answer
+/// only as `GitHub`, so that one is shown as its status and GitHub's
+/// message, cut to [`MAX_GITHUB_MESSAGE_CHARS`] (`…` marks a cut) and
+/// escaped (the text comes from the server), e.g.
+/// `403 Forbidden: API rate limit exceeded`; any other error as octocrab
+/// shows it.
+///
+/// # Arguments
+///
+/// * `error` - The octocrab error
+fn github_error_text(error: &octocrab::Error) -> String {
+    match error {
+        octocrab::Error::GitHub { source, .. } => format!(
+            "{}: {}",
+            source.status_code,
+            apvm_sites::printable_clipped_to(&source.message, MAX_GITHUB_MESSAGE_CHARS)
+        ),
+        other => other.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -465,6 +620,131 @@ mod tests {
             "Local repository '/x\\u{a}\\u{1b}[2J' changed since you approved it \
              (c45\\u{202e} → 869d030); run the command again"
         );
+    }
+
+    #[test]
+    fn source_repo_not_trusted_ends_with_how_to_approve() {
+        let sha = "c45bc8f".repeat(5) + "c45bc";
+        let err = Error::SourceRepoNotTrusted {
+            repo: "jay23606/wp-rocket".into(),
+            reference: "pr:12".into(),
+            commit: Some(sha.clone()),
+        };
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "'pr:12' of jay23606/wp-rocket is not from the project's repository and was \
+                 not approved: building it would run that repository's own scripts (npm, \
+                 composer) on this machine with your permissions. Approve commit {sha} to \
+                 build it"
+            )
+        );
+        let unknown = Error::SourceRepoNotTrusted {
+            repo: "jay23606/wp-rocket".into(),
+            reference: "develop".into(),
+            commit: None,
+        };
+        assert!(
+            unknown
+                .to_string()
+                .ends_with("Its commit is unknown: only an approval of any commit builds it"),
+            "{unknown}"
+        );
+    }
+
+    #[test]
+    fn source_repo_errors_escape_and_cut_what_they_show() {
+        let hostile = "x\n\u{1b}[2J\u{202e}";
+        let not_trusted = Error::SourceRepoNotTrusted {
+            repo: format!("o/{hostile}"),
+            reference: format!("pr:{hostile}"),
+            commit: Some(hostile.into()),
+        };
+        let stale = Error::SourceRepoApprovalStale {
+            repo: format!("o/{hostile}"),
+            approved: hostile.into(),
+            current: Some(hostile.into()),
+        };
+        let missing = Error::SourceRepoNotFound {
+            repo: format!("o/{hostile}"),
+        };
+        let invalid = Error::InvalidSourceRepo(format!("bad {hostile}"));
+        for err in [not_trusted, stale, missing, invalid] {
+            let text = err.to_string();
+            for raw in ['\n', '\u{1b}', '\u{202e}'] {
+                assert!(!text.contains(raw), "{raw:?} in {text}");
+            }
+            assert!(text.contains("x\\u{a}\\u{1b}[2J\\u{202e}"), "{text}");
+        }
+        // A flood is cut; the longest valid name (39 + 1 + 100) is not.
+        let longest = format!("{}/{}", "o".repeat(39), "r".repeat(100));
+        let missing = Error::SourceRepoNotFound {
+            repo: longest.clone(),
+        };
+        assert!(
+            missing.to_string().contains(&format!("'{longest}'")),
+            "{missing}"
+        );
+        let flood = Error::SourceRepoNotFound {
+            repo: "r".repeat(5_000),
+        };
+        assert!(
+            flood
+                .to_string()
+                .contains(&format!("'{}…'", "r".repeat(MAX_SHOWN_REPO_CHARS))),
+            "{flood}"
+        );
+        let flood = Error::SourceRepoNotTrusted {
+            repo: "o/r".into(),
+            reference: "b".repeat(5_000),
+            commit: Some("c".repeat(5_000)),
+        };
+        assert!(flood.to_string().len() < 1_000, "{flood}");
+    }
+
+    #[test]
+    fn source_repo_stale_and_not_found_messages() {
+        let stale = Error::SourceRepoApprovalStale {
+            repo: "jay23606/wp-rocket".into(),
+            approved: "a219de9".repeat(5) + "a219d",
+            current: Some("c45bc8f".repeat(5) + "c45bc"),
+        };
+        assert_eq!(
+            stale.to_string(),
+            "jay23606/wp-rocket changed since it was approved (a219de9 → c45bc8f); \
+             approve its current commit to build it"
+        );
+        let unknown = Error::SourceRepoApprovalStale {
+            repo: "o/r".into(),
+            approved: "a1".into(),
+            current: None,
+        };
+        assert_eq!(
+            unknown.to_string(),
+            "o/r changed since it was approved (a1 → unknown); its commit is unknown: \
+             only an approval of any commit builds it"
+        );
+        let missing = Error::SourceRepoNotFound { repo: "o/r".into() };
+        assert_eq!(
+            missing.to_string(),
+            "Repository 'o/r' was not found on GitHub: check the name; a private \
+             repository needs a GitHub token with access to it"
+        );
+    }
+
+    #[test]
+    fn an_invalid_github_repo_becomes_invalid_source_repo() {
+        let Err(invalid) = crate::git::GitHubRepo::parse("https://x\u{1b}") else {
+            panic!("a URL must be refused");
+        };
+        let shown = invalid.to_string();
+        let err = Error::from(invalid);
+        assert!(
+            matches!(&err, Error::InvalidSourceRepo(text) if *text == shown),
+            "{err:?}"
+        );
+        assert_eq!(err.to_string(), shown, "already escaped: shown unchanged");
+        assert!(!shown.contains('\u{1b}'), "{shown}");
     }
 
     #[test]

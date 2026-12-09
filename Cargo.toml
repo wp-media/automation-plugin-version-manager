@@ -5,7 +5,7 @@ members = ["crates/*"]
 resolver = "3"
 
 [workspace.package]
-version = "3.4.0"
+version = "3.5.0"
 edition = "2024"
 rust-version = "1.97.0"
 authors = ["Sandy Figueroa <sandy@wp-media.me>"]
@@ -65,13 +65,15 @@ glob = "0.3"
 # Embedded SQLite with the C library compiled in (`bundled`) — no system
 # dependency, identical behavior on every platform. Used by apvm-storage as
 # the single metadata index for cached builds and release assets.
-# https://docs.rs/rusqlite/0.40 — pre-1.0, 0.40.x is compatible range
-rusqlite = { version = "0.40", features = ["bundled"] }
+# https://docs.rs/rusqlite/0.43 — pre-1.0, 0.43.x is compatible range.
+# >= 0.41 required: it bundles SQLite >= 3.54 (RUSTSEC-2026-0459).
+rusqlite = { version = "0.43", features = ["bundled"] }
 
 # ZIP archive creation
-# https://docs.rs/zip/8 — SemVer stable since 2.0, latest 8.x
+# https://docs.rs/zip/9 — 9.x fixes RUSTSEC-2026-0367/0368/0369/0429/0545/0546/0547 (9.0.0)
+# and RUSTSEC-2026-0548 (9.0.5); latest 9.9.0
 # default-features = false: only include deflate (no aes, bzip2, lzma, xz, zstd, time)
-zip = { version = "8", default-features = false, features = ["deflate"] }
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 
 # Process utilities
 # https://docs.rs/which/8 — SemVer stable since 8.0
@@ -82,7 +84,7 @@ which = "8"
 # FIFO swapped in for it cannot block the open. "system": `uname`, the
 # host name a site lock's holder records.
 # https://docs.rs/rustix/1 — SemVer stable since 1.0
-rustix = { version = "1.1.6", features = ["process", "fs", "system"] }
+rustix = { version = "1.1.6", features = ["process", "fs", "system", "termios"] }
 
 # Progress indicators
 # https://docs.rs/indicatif/0.18 — pre-1.0, 0.18.x is compatible range

@@ -11,7 +11,7 @@
 //! only Rust standard library and well-established crates:
 //!
 //! - [`walkdir`](https://docs.rs/walkdir/2) for recursive directory traversal
-//! - [`zip`](https://docs.rs/zip/8) for ZIP archive creation
+//! - [`zip`](https://docs.rs/zip/9) for ZIP archive creation
 //!
 //! # Functions
 //!
@@ -346,9 +346,9 @@ pub fn copy_dir_with_exclusions(src: &Path, dst: &Path, exclude_names: &[&str]) 
 ///   level of the archive only.
 /// - Uses Deflate compression ([`CompressionMethod::Deflated`]), matching
 ///   the default behavior of the `zip` command-line tool.
-///   Source: <https://docs.rs/zip/8/zip/enum.CompressionMethod.html>
+///   Source: <https://docs.rs/zip/9/zip/enum.CompressionMethod.html>
 /// - Path separators are normalized to `/` for ZIP compatibility on all platforms.
-///   Source: <https://docs.rs/zip/8/zip/write/struct.ZipWriter.html#method.start_file>
+///   Source: <https://docs.rs/zip/9/zip/write/struct.ZipWriter.html#method.start_file>
 ///
 /// # Arguments
 ///
@@ -438,7 +438,7 @@ pub fn create_zip_archive(
 
         if entry.file_type().is_dir() {
             // ZIP spec requires trailing slash for directories.
-            // Source: https://docs.rs/zip/8/zip/write/struct.ZipWriter.html#method.add_directory
+            // Source: https://docs.rs/zip/9/zip/write/struct.ZipWriter.html#method.add_directory
             zip_writer
                 .add_directory(format!("{zip_path}/"), options)
                 .map_err(|e| {
@@ -687,7 +687,7 @@ mod tests {
         let mut archive = zip::ZipArchive::new(file).unwrap();
 
         let mut names: Vec<String> = (0..archive.len())
-            .map(|i| archive.by_index(i).unwrap().name().to_string())
+            .map(|i| archive.by_index(i).unwrap().name().unwrap().to_string())
             .collect();
         names.sort();
 
@@ -711,7 +711,7 @@ mod tests {
         let file = std::fs::File::open(archive_path).unwrap();
         let mut archive = zip::ZipArchive::new(file).unwrap();
         (0..archive.len())
-            .map(|i| archive.by_index(i).unwrap().name().to_string())
+            .map(|i| archive.by_index(i).unwrap().name().unwrap().to_string())
             .collect()
     }
 
@@ -820,7 +820,7 @@ mod tests {
         let mut archive = zip::ZipArchive::new(file).unwrap();
 
         let names: Vec<String> = (0..archive.len())
-            .map(|i| archive.by_index(i).unwrap().name().to_string())
+            .map(|i| archive.by_index(i).unwrap().name().unwrap().to_string())
             .collect();
 
         assert!(

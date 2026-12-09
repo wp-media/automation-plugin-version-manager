@@ -848,3 +848,513 @@ fn a_network_only_build_that_switches_beyond_the_site_asks_again() {
     assert!(ran.console.asked.is_empty());
     assert_eq!(ran.calls, ["plan", "build", "apply (kept)"]);
 }
+
+// ─────────────────────────────────────────────────────────────────────────
+// Fork approval (`--trust-fork` and the prompt, build-sources P1.2)
+// ─────────────────────────────────────────────────────────────────────────
+
+/// The fork PR's head commit in these tests.
+const SHA: &str = "c45bc8f0123456789abcdef0123456789abcdef0";
+
+/// The registry repository in these tests.
+const REGISTRY: &str = "wp-media/imagify-plugin";
+
+/// The core's refusal of fork PR #9172 at `commit`.
+fn fork_refused(commit: Option<&str>) -> apvm_core::Error {
+    apvm_core::Error::ForkNotApproved {
+        pr: 9172,
+        head_repo: Some("someone/imagify-plugin".into()),
+        head_label: Some("someone:fix".into()),
+        commit: commit.map(str::to_string),
+    }
+}
+
+/// What [`approve_with`] saw.
+struct Approved {
+    /// Its result (the build's output on success).
+    result: Result<&'static str, Failure>,
+    /// Each attempt's approval and first-attempt flag.
+    attempts: Vec<(ForkApproval, bool)>,
+    /// Every question asked.
+    questions: Vec<String>,
+    /// The run log lines noted.
+    notes: Vec<String>,
+}
+
+/// Run [`build_approved`] (`--trust-fork` = `trust`) over a fake core
+/// gate: `under_deny` answers a [`ForkApproval::Deny`] attempt,
+/// `under_approval` any other; `answer` answers each question (`None`:
+/// nobody can be asked).
+fn approve_with(
+    trust: bool,
+    answer: Option<bool>,
+    under_deny: fn() -> apvm_core::Result<&'static str>,
+    under_approval: fn() -> apvm_core::Result<&'static str>,
+) -> Approved {
+    let attempts = RefCell::new(Vec::new());
+    let questions = RefCell::new(Vec::new());
+    let notes = RefCell::new(Vec::new());
+    let mut ask = |question: &str| {
+        questions.borrow_mut().push(question.to_string());
+        Ok(answer)
+    };
+    let note = |line: &str| notes.borrow_mut().push(line.to_string());
+    let result = block_on(build_approved(
+        trust,
+        REGISTRY,
+        &mut ask,
+        &note,
+        |approval, first| {
+            attempts.borrow_mut().push((approval.clone(), first));
+            // A regression that retries forever fails here instead of hanging.
+            assert!(attempts.borrow().len() <= 2, "more than one retry");
+            async move {
+                match approval {
+                    ForkApproval::Deny => under_deny(),
+                    _ => under_approval(),
+                }
+            }
+        },
+    ));
+    Approved {
+        result,
+        attempts: attempts.into_inner(),
+        questions: questions.into_inner(),
+        notes: notes.into_inner(),
+    }
+}
+
+/// The message of a `not_approved` refusal, else a test failure.
+fn not_approved(result: Result<&'static str, Failure>) -> String {
+    match result {
+        Err(failure @ Failure::NotApproved(_)) => {
+            assert_eq!(failure.code(), "not_approved");
+            assert_eq!(failure.exit_code(), 1);
+            failure.to_string()
+        }
+        other => panic!("expected not_approved, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_yes_retries_bound_to_the_commit_shown_and_logs_the_approval() {
+    let ran = approve_with(
+        false,
+        Some(true),
+        || Err(fork_refused(Some(SHA))),
+        || Ok("built"),
+    );
+    assert_eq!(ran.result.expect("approved"), "built");
+    assert_eq!(
+        ran.attempts,
+        [
+            (ForkApproval::Deny, true),
+            (ForkApproval::Commit(SHA.into()), false)
+        ]
+    );
+    assert_eq!(ran.questions.len(), 1);
+    let question = &ran.questions[0];
+    assert!(
+        question.contains("PR #9172 comes from a fork"),
+        "{question}"
+    );
+    assert!(question.contains(REGISTRY), "{question}");
+    assert!(
+        question.ends_with("Commit: c45bc8f\nBuild it? [y/N] "),
+        "{question}"
+    );
+    assert_eq!(ran.notes, ["build approved: commit c45bc8f"]);
+}
+
+#[test]
+fn a_no_or_nobody_to_ask_builds_nothing_more_and_is_not_approved() {
+    // No (an empty answer and end of input read as no: `prompt` tests).
+    let ran = approve_with(
+        false,
+        Some(false),
+        || Err(fork_refused(Some(SHA))),
+        || Ok("built"),
+    );
+    assert_eq!(
+        not_approved(ran.result),
+        "PR #9172 is from a fork and was not approved; nothing was built"
+    );
+    assert_eq!(ran.attempts, [(ForkApproval::Deny, true)]);
+    assert_eq!(ran.questions.len(), 1);
+    assert!(ran.notes.is_empty());
+    // No terminal (or stderr not one): refused, naming --trust-fork.
+    let ran = approve_with(false, None, || Err(fork_refused(Some(SHA))), || Ok("built"));
+    let message = not_approved(ran.result);
+    assert!(message.contains("--trust-fork"), "{message}");
+    assert_eq!(ran.attempts, [(ForkApproval::Deny, true)]);
+    assert!(ran.notes.is_empty());
+}
+
+#[test]
+fn an_answer_read_from_the_terminal_only_approves_on_y_or_yes() {
+    for (typed, approved) in [
+        ("y\n", true),
+        ("yes\n", true),
+        ("n\n", false),
+        ("\n", false),
+        ("", false),
+    ] {
+        let notes = RefCell::new(Vec::new());
+        let mut ask = |question: &str| {
+            crate::prompt::ask_ending_line(question, &mut typed.as_bytes(), &mut std::io::sink())
+                .map(Some)
+        };
+        let note = |line: &str| notes.borrow_mut().push(line.to_string());
+        let result = block_on(build_approved(
+            false,
+            REGISTRY,
+            &mut ask,
+            &note,
+            |approval, _| async move {
+                match approval {
+                    ForkApproval::Deny => Err(fork_refused(Some(SHA))),
+                    _ => Ok("built"),
+                }
+            },
+        ));
+        assert_eq!(result.is_ok(), approved, "{typed:?}: {result:?}");
+        assert_eq!(notes.into_inner().len(), usize::from(approved), "{typed:?}");
+    }
+}
+
+#[test]
+fn trust_fork_builds_under_any_without_asking_or_logging_an_approval() {
+    let ran = approve_with(
+        true,
+        Some(false),
+        || Err(fork_refused(Some(SHA))),
+        || Ok("built"),
+    );
+    assert_eq!(ran.result.expect("trusted"), "built");
+    assert_eq!(ran.attempts, [(ForkApproval::Any, true)]);
+    assert!(ran.questions.is_empty());
+    assert!(
+        ran.notes.is_empty(),
+        "the request's line already says `approval any`"
+    );
+}
+
+#[test]
+fn a_pr_that_moved_after_the_yes_is_not_approved_and_never_asked_again() {
+    let stale = || {
+        Err(apvm_core::Error::ForkApprovalStale {
+            pr: 9172,
+            approved: SHA.into(),
+            current: Some("def5678".repeat(5) + "abcde"),
+        })
+    };
+    let ran = approve_with(false, Some(true), || Err(fork_refused(Some(SHA))), stale);
+    assert_eq!(
+        not_approved(ran.result),
+        "PR #9172 changed since you approved it (c45bc8f → def5678); run the command again"
+    );
+    assert_eq!(ran.attempts.len(), 2);
+    assert_eq!(ran.questions.len(), 1, "asked once at most");
+    // The approval was given (and logged) before the core refused it.
+    assert_eq!(ran.notes, ["build approved: commit c45bc8f"]);
+}
+
+#[test]
+fn an_unknown_head_commit_is_refused_unasked() {
+    let ran = approve_with(
+        false,
+        Some(true),
+        || Err(fork_refused(None)),
+        || Ok("built"),
+    );
+    let message = not_approved(ran.result);
+    assert!(message.contains("--trust-fork"), "{message}");
+    assert!(ran.questions.is_empty());
+    assert_eq!(ran.attempts, [(ForkApproval::Deny, true)]);
+}
+
+#[test]
+fn trusted_code_and_other_failures_are_never_asked_about() {
+    // A same-repo PR, a branch, a release: the core builds under Deny.
+    let ran = approve_with(false, Some(true), || Ok("built"), || Ok("never"));
+    assert_eq!(ran.result.expect("built"), "built");
+    assert_eq!(ran.attempts, [(ForkApproval::Deny, true)]);
+    assert!(ran.questions.is_empty() && ran.notes.is_empty());
+    // Another error keeps its own code.
+    let failed = || Err(apvm_core::Error::Build("npm install failed".into()));
+    let ran = approve_with(false, Some(true), failed, || Ok("never"));
+    let failure = ran.result.expect_err("failed");
+    assert_eq!(failure.code(), "build_failed");
+    assert!(ran.questions.is_empty());
+}
+
+/// A [`Packager`] that builds through [`build_approved`] (as
+/// [`ApvmPackager`] does) over a fake core gate refusing fork PR #9172
+/// under [`ForkApproval::Deny`]; the build's question is answered
+/// `answer`.
+struct ApprovingPackager {
+    /// `--trust-fork`.
+    trust: bool,
+    /// The answer to the build's question (`None`: no terminal).
+    answer: Option<bool>,
+    /// What an approved build makes.
+    packages: Vec<PluginPackage>,
+    /// The fakes' calls (`build` per attempt, `ask` per question).
+    calls: Calls,
+    /// Run log lines, as [`ApvmPackager`] keeps them.
+    notes: RefCell<Vec<String>>,
+}
+
+impl Packager for ApprovingPackager {
+    type Built = Vec<PluginPackage>;
+
+    async fn make(&self) -> Result<Self::Built, Failure> {
+        let mut ask = |_: &str| {
+            self.calls.borrow_mut().push("ask");
+            Ok(self.answer)
+        };
+        let note = |line: &str| self.notes.borrow_mut().push(line.to_string());
+        build_approved(self.trust, REGISTRY, &mut ask, &note, |approval, _| {
+            self.calls.borrow_mut().push("build");
+            let packages = self.packages.clone();
+            async move {
+                match approval {
+                    ForkApproval::Deny => Err(fork_refused(Some(SHA))),
+                    _ => Ok(packages),
+                }
+            }
+        })
+        .await
+    }
+
+    fn bind(built: &Self::Built, plan: BatchPlan<Unbound>) -> Result<BatchPlan<Bound>, Failure> {
+        Ok(plan.bind(built.clone())?)
+    }
+
+    fn take_log_notes(&self) -> Vec<String> {
+        self.notes.take()
+    }
+}
+
+/// Install imagify's fork PR build on a fresh `shop` with `run`
+/// (`--trust-fork` = `trust`, the build's question answered `answer`).
+fn run_fork_install(trust: bool, answer: Option<bool>, run: RunArgs) -> Ran {
+    let fixture = Fixture::new();
+    let dir = TempDir::new().expect("dir");
+    let calls = Calls::default();
+    let dropped = Rc::new(Cell::new(false));
+    let request = install(vec![imagify()], IfInstalled::Fail);
+    let engine = FakeSites {
+        plan: plan_of(request.clone(), &[site("shop", &[])]),
+        calls: Rc::clone(&calls),
+        dropped: Rc::clone(&dropped),
+    };
+    let packager = ApprovingPackager {
+        trust,
+        answer,
+        packages: vec![imagify_zip(dir.path(), "2.2.7")],
+        calls: Rc::clone(&calls),
+        notes: RefCell::new(Vec::new()),
+    };
+    let job = Job {
+        request,
+        options: PlanOptions::default(),
+        targets: Targets::new().with_sites(["shop"]),
+        run,
+        flags: INSTALL_FLAGS,
+    };
+    let mut console = Recorder::new();
+    let context = fixture.context();
+    let notes = RunNotes {
+        log: vec!["build: project imagify ref 'pr:9172'".into()],
+        ..RunNotes::default()
+    };
+    // The plan's own question (none for a fresh install) answers yes.
+    let result = console.run(Some(true), |console| {
+        block_on(run_with(
+            job,
+            &notes,
+            &context,
+            console,
+            &NullReporter,
+            |_| BuildEngine::new(engine, Some(packager)),
+        ))
+    });
+    let calls = calls.borrow().clone();
+    let log = std::fs::read_dir(&fixture.logs)
+        .ok()
+        .and_then(|mut entries| {
+            let path = entries.next()?.ok()?.path();
+            std::fs::read_to_string(path).ok()
+        });
+    Ran {
+        result,
+        console,
+        calls,
+        dropped: dropped.get(),
+        log,
+    }
+}
+
+#[test]
+fn a_fork_pr_approved_at_the_prompt_is_installed_and_the_approval_logged() {
+    let ran = run_fork_install(false, Some(true), run_args(false, false, false));
+    assert!(ran.result.is_ok(), "{:?}", ran.result);
+    // Asked once, between two attempts, all before the apply.
+    assert_eq!(ran.calls, ["plan", "build", "ask", "build", "apply (kept)"]);
+    let log = ran.log.expect("a run log");
+    let request = log.find("build: project imagify").expect("request line");
+    let approved = log
+        .find("build approved: commit c45bc8f")
+        .expect("approval line");
+    assert!(request < approved, "{log}");
+    assert!(!log.contains("failed:"), "{log}");
+}
+
+#[test]
+fn a_declined_or_unaskable_fork_pr_changes_nothing_even_with_yes() {
+    // -y answers the plan's question, never the build's.
+    for (answer, yes) in [(Some(false), false), (None, false), (None, true)] {
+        let ran = run_fork_install(false, answer, run_args(false, yes, false));
+        let failure = ran.result.expect_err("refused");
+        assert_eq!(failure.code(), "not_approved", "{answer:?} {yes}");
+        assert_eq!(failure.exit_code(), 1);
+        assert!(
+            !ran.calls.iter().any(|call| call.starts_with("apply")),
+            "{:?}",
+            ran.calls
+        );
+        let log = ran.log.expect("a run log");
+        let last = log.lines().last().expect("a line");
+        assert!(last.contains("failed: not_approved: PR #9172"), "{log}");
+        assert!(!log.contains("build approved"), "{log}");
+        if answer.is_none() {
+            assert!(failure.to_string().contains("--trust-fork"), "{failure}");
+        }
+    }
+}
+
+#[test]
+fn trust_fork_installs_without_asking() {
+    let ran = run_fork_install(true, Some(false), run_args(false, false, false));
+    assert!(ran.result.is_ok(), "{:?}", ran.result);
+    assert_eq!(ran.calls, ["plan", "build", "apply (kept)"]);
+    assert!(!ran.log.expect("a run log").contains("build approved"));
+}
+
+#[test]
+fn with_json_stdout_holds_only_the_document_whatever_the_answer() {
+    // Approved: the result document.
+    let ran = run_fork_install(false, Some(true), run_args(false, true, true));
+    assert!(ran.result.is_ok(), "{:?}", ran.result);
+    let document: Value = serde_json::from_str(&ran.console.out).expect("one JSON document");
+    assert_eq!(document["operation"], "install");
+    // Refused: nothing on stdout; the error document is the caller's
+    // (`print_json_failure`), with the stable code.
+    let ran = run_fork_install(false, None, run_args(false, true, true));
+    assert!(ran.console.out.is_empty(), "{}", ran.console.out);
+    let failure = ran.result.expect_err("refused");
+    let json: Value = serde_json::from_str(&failure.to_json().expect("JSON")).expect("JSON");
+    assert_eq!(json["error"]["code"], "not_approved", "{json}");
+}
+
+#[test]
+fn a_dry_run_never_asks_about_a_fork() {
+    let ran = run_fork_install(false, Some(true), run_args(true, false, false));
+    assert!(ran.result.is_ok(), "{:?}", ran.result);
+    assert_eq!(ran.calls, ["plan"]);
+}
+
+#[test]
+fn the_logged_request_starts_with_any_only_under_trust_fork() {
+    let source = source("imagify", "pr:9172", None);
+    let plain = approved_request(&source, &OriginArgs::default());
+    assert_eq!(plain.fork_approval, ForkApproval::Deny);
+    assert_eq!(plain.log_line(), build_request(&source).log_line());
+    let trusted = approved_request(
+        &source,
+        &OriginArgs {
+            trust_fork: true,
+            ..OriginArgs::default()
+        },
+    );
+    assert_eq!(trusted.fork_approval, ForkApproval::Any);
+    assert!(
+        trusted.log_line().ends_with(" no-cache no approval any"),
+        "{}",
+        trusted.log_line()
+    );
+}
+
+#[test]
+fn a_retry_shows_every_event_but_the_reference_again() {
+    let reference = BuildEvent::ReferenceResolved {
+        resolved: apvm_core::ResolvedRef {
+            input: "pr:9172".into(),
+            source: apvm_core::RefSource::PullRequest(9172),
+            git_ref: "someone:fix".into(),
+            commit_sha: Some(SHA.into()),
+            fork: None,
+        },
+    };
+    let warning = BuildEvent::Warning("w".into());
+    assert!(shows_event(true, &reference), "the first attempt prints it");
+    assert!(!shows_event(false, &reference), "a retry does not");
+    assert!(shows_event(true, &warning) && shows_event(false, &warning));
+}
+
+#[test]
+fn shown_text_goes_to_stdout_or_with_json_to_stderr() {
+    for json in [false, true] {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        write_shown(json, "  Reference: PR #1 @ c45bc8f", &mut out, &mut err);
+        let (written, untouched) = if json { (err, out) } else { (out, err) };
+        assert_eq!(written, b"  Reference: PR #1 @ c45bc8f\n", "json {json}");
+        assert!(untouched.is_empty(), "json {json}");
+    }
+}
+
+#[test]
+fn a_closed_stream_loses_the_line_without_failing() {
+    /// A writer whose every write fails.
+    struct Closed;
+    impl std::io::Write for Closed {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("closed"))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut err = Vec::new();
+    write_shown(false, "line", &mut Closed, &mut err);
+    assert!(err.is_empty());
+}
+
+#[test]
+fn the_packager_trusts_only_what_its_request_starts_with() {
+    let context = || BuildContext {
+        connect: Box::new(|| Box::pin(async { Err(Failure::Usage("no apvm in tests".into())) })),
+        verbose: false,
+    };
+    let source = source("imagify", "pr:9172", None);
+    let trusted = ApvmPackager::new(
+        context(),
+        &source,
+        &OriginArgs {
+            trust_fork: true,
+            ..OriginArgs::default()
+        },
+        false,
+    );
+    assert_eq!(trusted.request.fork_approval, ForkApproval::Any);
+    let asking = ApvmPackager::new(context(), &source, &OriginArgs::default(), true);
+    assert_eq!(asking.request.fork_approval, ForkApproval::Deny);
+    // Nothing is built (nor asked) when the instance can't be made.
+    let failure = block_on(asking.make()).expect_err("no instance");
+    assert_eq!(failure.code(), "invalid_input");
+    assert!(asking.take_log_notes().is_empty());
+}
+
+mod from_repo;
+mod local;

@@ -141,6 +141,7 @@ fn output_with(artifacts: Vec<ProducedArtifact>) -> BuildOutput {
         branch: "develop".into(),
         version_override: None,
         local: None,
+        from_repo: None,
     }
 }
 
@@ -611,6 +612,82 @@ fn the_build_gets_variants_only_for_a_multi_variant_project() {
 }
 
 #[test]
+fn the_build_carries_the_request_approval() {
+    let dir = Path::new("/private/out");
+    let selection = select_in(&solo_hints(), "solo", &["only"]).expect("ok");
+    let plain = BuildPackageRequest::new("solo", "pr:7");
+    assert_eq!(plain.fork_approval, ForkApproval::Deny);
+    assert_eq!(
+        build_request(&plain, &selection, dir).fork_approval,
+        ForkApproval::Deny
+    );
+    let sha = "c".repeat(40);
+    for approval in [ForkApproval::Any, ForkApproval::Commit(sha)] {
+        let request = BuildPackageRequest::new("solo", "pr:7").fork_approval(approval.clone());
+        assert_eq!(
+            build_request(&request, &selection, dir).fork_approval,
+            approval
+        );
+    }
+}
+
+#[test]
+fn the_build_carries_the_request_local_source() {
+    let dir = Path::new("/private/out");
+    let selection = select_in(&solo_hints(), "solo", &["only"]).expect("ok");
+    let plain = BuildPackageRequest::new("solo", "pr:7");
+    assert_eq!(plain.local, None);
+    assert_eq!(build_request(&plain, &selection, dir).local, None);
+    for uncommitted in [false, true] {
+        let local = LocalSource::new("/src/solo").uncommitted(uncommitted);
+        let request = BuildPackageRequest::new("solo", "HEAD").local(Some(local.clone()));
+        assert_eq!(request.local.as_ref(), Some(&local));
+        assert_eq!(build_request(&request, &selection, dir).local, Some(local));
+    }
+    // `None` clears a source set before.
+    let cleared = BuildPackageRequest::new("solo", "HEAD")
+        .local(Some(LocalSource::new("/src/solo")))
+        .local(None);
+    assert_eq!(build_request(&cleared, &selection, dir).local, None);
+}
+
+#[test]
+fn the_build_carries_the_request_other_repository() {
+    let dir = Path::new("/private/out");
+    let selection = select_in(&solo_hints(), "solo", &["only"]).expect("ok");
+    let plain = BuildPackageRequest::new("solo", "pr:7");
+    assert_eq!(plain.from_repo, None);
+    assert_eq!(build_request(&plain, &selection, dir).from_repo, None);
+    let repo = GitHubRepo::parse("o/r").unwrap();
+    let request = BuildPackageRequest::new("solo", "pr:7").from_repo(Some(repo.clone()));
+    assert_eq!(request.from_repo.as_ref(), Some(&repo));
+    assert_eq!(
+        build_request(&request, &selection, dir).from_repo,
+        Some(repo)
+    );
+}
+
+#[test]
+fn the_log_line_names_another_repository_only_when_set() {
+    let base = "build: project imagify ref 'pr:7' variants - version - no-cache no";
+    let request = |repo: Option<&str>| {
+        BuildPackageRequest::new("imagify", "pr:7")
+            .from_repo(repo.map(|r| GitHubRepo::parse(r).unwrap()))
+    };
+    assert_eq!(request(None).log_line(), base);
+    assert_eq!(
+        request(Some("Some-One/imagify.ghsa_1")).log_line(),
+        format!("{base} repo 'Some-One/imagify.ghsa_1'")
+    );
+    // After the approval, as typed (a trailing `.git` dropped).
+    let approved = request(Some("o/r.git")).fork_approval(ForkApproval::Any);
+    assert_eq!(
+        approved.log_line(),
+        format!("{base} approval any repo 'o/r'")
+    );
+}
+
+#[test]
 fn artifacts_pair_with_their_sources_in_source_order() {
     let sources = [
         source("backwpup", "backwpup-pro", Some("pro-en")),
@@ -796,7 +873,13 @@ fn errors_have_the_stable_code_of_their_cause() {
         Error::Git("clone failed".into()),
         Error::Build("composer failed".into()),
         Error::Io(std::io::Error::other("disk")),
-        // A fork PR nothing here can approve.
+    ];
+    for error in &failed {
+        assert_eq!(error_code(error), BUILD_FAILED, "{error:?}");
+    }
+    assert_eq!(BUILD_FAILED, "build_failed");
+    // A fork PR the caller did not approve (S4).
+    let refused = [
         Error::ForkNotApproved {
             pr: 7,
             head_repo: None,
@@ -809,10 +892,65 @@ fn errors_have_the_stable_code_of_their_cause() {
             current: None,
         },
     ];
-    for error in &failed {
-        assert_eq!(error_code(error), BUILD_FAILED, "{error:?}");
+    for error in &refused {
+        assert_eq!(error_code(error), NOT_APPROVED, "{error:?}");
     }
-    assert_eq!(BUILD_FAILED, "build_failed");
+    assert_eq!(NOT_APPROVED, "not_approved");
+}
+
+#[test]
+fn unapproved_local_code_is_not_approved_and_an_unusable_repo_is_invalid_input() {
+    let untrusted = Error::LocalRepoNotTrusted {
+        path: PathBuf::from("/src/wp-rocket"),
+        origin: None,
+        reason: Box::new(crate::git::UntrustedReason::NoOrigin),
+        commit: "b".repeat(40),
+    };
+    assert_eq!(error_code(&untrusted), NOT_APPROVED);
+    let moved = Error::LocalApprovalStale {
+        path: PathBuf::from("/src/wp-rocket"),
+        approved: "a".repeat(40),
+        current: "b".repeat(40),
+    };
+    assert_eq!(error_code(&moved), NOT_APPROVED);
+    let unusable = Error::LocalRepo {
+        path: PathBuf::from("/nope"),
+        reason: "is not a directory".into(),
+    };
+    assert_eq!(error_code(&unusable), "invalid_input");
+}
+
+#[test]
+fn source_repo_refusals_are_not_approved_and_bad_repos_invalid_input() {
+    // Build-sources S4/S8/S10: another repository needing an approval, or
+    // one the caller named wrong.
+    let refused = [
+        Error::SourceRepoNotTrusted {
+            repo: "o/r".into(),
+            reference: "pr:1".into(),
+            commit: Some("b".repeat(40)),
+        },
+        Error::SourceRepoNotTrusted {
+            repo: "o/r".into(),
+            reference: "develop".into(),
+            commit: None,
+        },
+        Error::SourceRepoApprovalStale {
+            repo: "o/r".into(),
+            approved: "a".repeat(40),
+            current: None,
+        },
+    ];
+    for error in &refused {
+        assert_eq!(error_code(error), NOT_APPROVED, "{error:?}");
+    }
+    let fixable = [
+        Error::SourceRepoNotFound { repo: "o/r".into() },
+        Error::InvalidSourceRepo("drop it".into()),
+    ];
+    for error in &fixable {
+        assert_eq!(error_code(error), "invalid_input", "{error:?}");
+    }
 }
 
 // ── re-confirm after bind (P8.3/P8.6) ───────────────────────────────────
@@ -1521,4 +1659,117 @@ fn the_log_line_records_every_build_input_quoted_and_escaped() {
         "{line}"
     );
     assert!(line.contains("ref 'it'\\''s"), "{line}");
+}
+
+#[test]
+fn the_log_line_names_an_approval_only_when_given() {
+    let base = "build: project imagify ref 'pr:7' variants - version - no-cache no";
+    let request = |approval| BuildPackageRequest::new("imagify", "pr:7").fork_approval(approval);
+    assert_eq!(request(ForkApproval::Deny).log_line(), base);
+    assert_eq!(
+        request(ForkApproval::Any).log_line(),
+        format!("{base} approval any")
+    );
+    // A full SHA (SHA-1 or SHA-256, either case) as its first 7 digits,
+    // lowercase.
+    let shas = [
+        ("c45bc8f".repeat(5) + "c45bc", "c45bc8f"),
+        ("ABCDEF1".repeat(9) + "A", "abcdef1"),
+        ("C45bC8F".repeat(5) + "c45bc", "c45bc8f"),
+    ];
+    for (sha, short) in shas {
+        assert_eq!(
+            request(ForkApproval::Commit(sha)).log_line(),
+            format!("{base} approval commit {short}")
+        );
+    }
+}
+
+#[test]
+fn the_log_line_names_a_local_source_only_when_set() {
+    let base = "build: project imagify ref 'HEAD' variants - version - no-cache no";
+    let request = |local| BuildPackageRequest::new("imagify", "HEAD").local(local);
+    assert_eq!(request(None).log_line(), base);
+    assert_eq!(
+        request(Some(LocalSource::new("/src/imagify"))).log_line(),
+        format!("{base} local '/src/imagify'")
+    );
+    assert_eq!(
+        request(Some(LocalSource::new("/src/imagify").uncommitted(true))).log_line(),
+        format!("{base} local '/src/imagify' +uncommitted")
+    );
+    // After the approval, both present.
+    let both = BuildPackageRequest::new("imagify", "HEAD")
+        .fork_approval(ForkApproval::Any)
+        .local(Some(LocalSource::new("/r")));
+    assert_eq!(both.log_line(), format!("{base} approval any local '/r'"));
+}
+
+#[test]
+fn a_logged_local_directory_is_quoted_and_escaped() {
+    let line = |dir: &str| {
+        BuildPackageRequest::new("imagify", "HEAD")
+            .local(Some(LocalSource::new(dir)))
+            .log_line()
+    };
+    // A quote cannot end the field; a newline cannot forge a line.
+    let forged = line("/src/it's\nnext: line +uncommitted");
+    assert!(!forged.contains('\n'), "{forged:?}");
+    assert!(
+        forged.ends_with(" local '/src/it'\\''s\\u{a}next: line +uncommitted'"),
+        "{forged}"
+    );
+    // Non-ASCII text stays readable.
+    assert!(line("/src/café/плагин").ends_with(" local '/src/café/плагин'"));
+}
+
+#[test]
+fn a_logged_local_directory_is_cut_at_256_characters() {
+    let line = |dir: &str, uncommitted: bool| {
+        BuildPackageRequest::new("imagify", "HEAD")
+            .local(Some(LocalSource::new(dir).uncommitted(uncommitted)))
+            .log_line()
+    };
+    // Exactly the limit stays whole; one more is cut and marked, counted
+    // in characters (never inside one), the flag kept after the quote.
+    let whole = "é".repeat(256);
+    assert!(line(&whole, false).ends_with(&format!(" local '{whole}'")));
+    let long = "é".repeat(257);
+    assert!(
+        line(&long, true).ends_with(&format!(" local '{whole}…' +uncommitted")),
+        "{}",
+        line(&long, true)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_logged_local_directory_that_is_no_utf8_is_decoded_lossily() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = std::ffi::OsStr::from_bytes(b"/src/\xffx");
+    let line = BuildPackageRequest::new("imagify", "HEAD")
+        .local(Some(LocalSource::new(dir)))
+        .log_line();
+    assert!(line.ends_with(" local '/src/\u{fffd}x'"), "{line}");
+}
+
+#[test]
+fn a_logged_approval_that_is_no_sha_is_quoted_escaped_and_cut() {
+    let line = |commit: &str| {
+        BuildPackageRequest::new("imagify", "pr:7")
+            .fork_approval(ForkApproval::Commit(commit.into()))
+            .log_line()
+    };
+    // A prefix stays whole, quoted like the line's other typed text.
+    assert!(line("c45bc8f").ends_with(" approval commit 'c45bc8f'"));
+    let forged = line("x' approval any\nnext: line");
+    assert!(!forged.contains('\n'), "{forged:?}");
+    assert!(
+        forged.ends_with(" approval commit 'x'\\'' approval any\\u{a}next: line'"),
+        "{forged}"
+    );
+    // Cut at 64 characters (the longest SHA), marked.
+    let long = "a".repeat(65);
+    assert!(line(&long).ends_with(&format!(" approval commit '{}…'", "a".repeat(64))));
+    assert!(line(&"g".repeat(64)).ends_with(&format!("'{}'", "g".repeat(64))));
 }

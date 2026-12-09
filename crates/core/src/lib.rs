@@ -81,8 +81,9 @@ pub use build::progress::{
 pub use build::{ArtifactOrigin, ProducedArtifact, VersionOverride};
 pub use cache_status::CacheStatus;
 pub use commands::{
-    BuildOutput, BuildRequest, ForkApproval, LocalOrigin, LocalSource, SAFE_VERSION_CHARS,
-    WarmRequest, ensure_fork_approved, ensure_local_approved, is_safe_version,
+    BuildOutput, BuildRequest, DROP_FROM_REPO_ADVICE, ForkApproval, LocalOrigin, LocalSource,
+    SAFE_VERSION_CHARS, WarmRequest, ensure_fork_approved, ensure_local_approved, is_release_ref,
+    is_safe_version, release_refusal_text,
 };
 // Build → package → install (plan §8.1).
 pub use deploy::{
@@ -454,16 +455,17 @@ impl Apvm {
     /// as it is now: opened afresh (see [`Apvm::cache_status`]), with its
     /// status, so an unusable cache is reported as a warning by the build —
     /// then let go of it, so the instance holds no handle between builds.
-    /// A local-repository build ([`BuildRequest::local`]) never opens the
-    /// cache: it neither reads nor writes it, so the cache directory is not
-    /// even created.
+    /// A local-repository build ([`BuildRequest::local`]) and a build from
+    /// another GitHub repository ([`BuildRequest::from_repo`]) never open
+    /// the cache: they neither read nor write it, so the cache directory is
+    /// not even created.
     async fn run(
         &self,
         request: BuildRequest,
         reporter: &dyn build::progress::ProgressReporter,
         warm_cache: bool,
     ) -> Result<commands::BuildOutput> {
-        if request.local.is_some() {
+        if request.local.is_some() || request.from_repo.is_some() {
             return commands::BuildCommand::new(&self.github, &self.registry, &self.config, None)
                 .execute(request, reporter, warm_cache)
                 .await;
