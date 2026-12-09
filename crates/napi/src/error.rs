@@ -289,6 +289,13 @@ pub(crate) fn pascal_case(snake: &str) -> String {
 ///   its ref resolves to now; retried with an approval of its current
 ///   commit); their `err.code` is their own name where [`core_error_code`]
 ///   applies
+/// - `SourceRepoNotFound`, `InvalidSourceRepo` → `InvalidArg` (another
+///   GitHub repository that is missing, hidden from the token, or unusable
+///   as asked)
+/// - `SourceRepoNotTrusted`, `SourceRepoApprovalStale` → `InvalidArg` (an
+///   unapproved repository of another owner, or one approved for another
+///   commit; retried with an approval of its current commit); their
+///   `err.code` is their own name where [`core_error_code`] applies
 /// - `Config`, `ReleaseNotFound`, `NoMatchingReleaseAssets`,
 ///   `ReleasesNotAvailable` → `InvalidArg`
 /// - `GitHub`, `Git`, `RefNotFound`, `Build`, `Project` → `GenericFailure`
@@ -329,6 +336,13 @@ pub fn core_error_status(err: &apvm_core::Error) -> Status {
         // Fixed by retrying with an approval of the local commit.
         apvm_core::Error::LocalRepoNotTrusted { .. }
         | apvm_core::Error::LocalApprovalStale { .. } => Status::InvalidArg,
+        // The caller named a repository that is missing or unusable as asked.
+        apvm_core::Error::SourceRepoNotFound { .. } | apvm_core::Error::InvalidSourceRepo(_) => {
+            Status::InvalidArg
+        }
+        // Fixed by retrying with an approval of the repository's commit.
+        apvm_core::Error::SourceRepoNotTrusted { .. }
+        | apvm_core::Error::SourceRepoApprovalStale { .. } => Status::InvalidArg,
         apvm_core::Error::Config(_) => Status::InvalidArg,
         apvm_core::Error::GitHub(_)
         | apvm_core::Error::Git(_)
@@ -389,7 +403,8 @@ fn deploy_status(err: &apvm_core::DeployError) -> Status {
 /// `SshUnreachable`, …; `InvalidArg` for bad input, the other variant rules
 /// included), the variant's name for the errors a caller retries with an
 /// approval (`ForkNotApproved`, `ForkApprovalStale`, `LocalRepoNotTrusted`,
-/// `LocalApprovalStale`: their details are [`core_error_props`]), else the
+/// `LocalApprovalStale`, `SourceRepoNotTrusted`, `SourceRepoApprovalStale`:
+/// their details are [`core_error_props`]), else the
 /// [`core_error_status`] name.
 ///
 /// # Arguments
@@ -412,6 +427,8 @@ pub(crate) fn core_error_code(err: &apvm_core::Error) -> String {
         apvm_core::Error::ForkApprovalStale { .. } => FORK_APPROVAL_STALE.to_string(),
         apvm_core::Error::LocalRepoNotTrusted { .. } => LOCAL_REPO_NOT_TRUSTED.to_string(),
         apvm_core::Error::LocalApprovalStale { .. } => LOCAL_APPROVAL_STALE.to_string(),
+        apvm_core::Error::SourceRepoNotTrusted { .. } => SOURCE_REPO_NOT_TRUSTED.to_string(),
+        apvm_core::Error::SourceRepoApprovalStale { .. } => SOURCE_REPO_APPROVAL_STALE.to_string(),
         _ => status.as_ref().to_string(),
     }
 }
@@ -429,6 +446,14 @@ pub(crate) const LOCAL_REPO_NOT_TRUSTED: &str = "LocalRepoNotTrusted";
 /// `err.code` of a local repository (`repoPath`) approved for another
 /// commit than its ref resolves to now (e.g. `HEAD` moved).
 pub(crate) const LOCAL_APPROVAL_STALE: &str = "LocalApprovalStale";
+
+/// `err.code` of a build from another owner's GitHub repository the caller
+/// did not approve for its commit.
+pub(crate) const SOURCE_REPO_NOT_TRUSTED: &str = "SourceRepoNotTrusted";
+
+/// `err.code` of a build from another GitHub repository approved for
+/// another commit than its reference resolves to now.
+pub(crate) const SOURCE_REPO_APPROVAL_STALE: &str = "SourceRepoApprovalStale";
 
 /// The JS `err.reason` of a `LocalRepoNotTrusted` error: the reason's
 /// variant name in camelCase (pure; exhaustive, so a new reason must be
@@ -475,6 +500,11 @@ pub(crate) fn untrusted_reason_code(reason: &apvm_core::git::UntrustedReason) ->
 /// - `LocalApprovalStale`: `repoPath` (the repository's work-tree root),
 ///   `approved` (as the caller gave it), `current` (the full SHA the ref
 ///   resolves to now).
+/// - `SourceRepoNotTrusted`: `repo` (`owner/repo`), `commit` (the full SHA
+///   `approvedForkCommit` must name).
+/// - `SourceRepoApprovalStale`: `repo` (`owner/repo`), `approved` (as the
+///   caller gave it), `current` (the full SHA the reference resolves to
+///   now).
 ///
 /// # Arguments
 ///
@@ -532,6 +562,19 @@ pub(crate) fn core_error_props(err: &apvm_core::Error) -> ErrorProps {
             ("approved", ErrorProp::Text(approved.clone())),
             ("current", ErrorProp::Text(current.clone())),
         ],
+        apvm_core::Error::SourceRepoNotTrusted { repo, commit, .. } => vec![
+            ("repo", ErrorProp::Text(repo.clone())),
+            ("commit", ErrorProp::text_or_null(commit.as_deref())),
+        ],
+        apvm_core::Error::SourceRepoApprovalStale {
+            repo,
+            approved,
+            current,
+        } => vec![
+            ("repo", ErrorProp::Text(repo.clone())),
+            ("approved", ErrorProp::Text(approved.clone())),
+            ("current", ErrorProp::text_or_null(current.as_deref())),
+        ],
         _ => Vec::new(),
     }
 }
@@ -558,8 +601,10 @@ pub(crate) fn core_js_error(env: &Env, err: &apvm_core::Error) -> napi::Error {
 /// `LocalRepoNotTrusted` repository, by its commit when known, else only
 /// `trustFork` can; for a `ForkApprovalStale` one with a known head, where
 /// that commit is; for a `LocalApprovalStale` one, how to approve the
-/// commit its ref resolves to now. Static text and `call` only: the core's
-/// message already shows the (escaped) details.
+/// commit its ref resolves to now; likewise for `SourceRepoNotTrusted` (by
+/// its commit when known, else `trustFork`) and `SourceRepoApprovalStale`
+/// (where its known current commit is, else `trustFork`). Static text and
+/// `call` only: the core's message already shows the (escaped) details.
 ///
 /// # Arguments
 ///
@@ -590,6 +635,22 @@ pub(crate) fn approval_hint(err: &apvm_core::Error, call: &str) -> Option<String
         apvm_core::Error::ForkNotApproved { commit: None, .. } => Some(format!(
             ". Only `trustFork: true` approves it (in `{call}`)"
         )),
+        // The core's message ends "Approve commit <sha> to build it".
+        apvm_core::Error::SourceRepoNotTrusted {
+            commit: Some(_), ..
+        } => Some(format!(
+            ": retry `{call}` with `approvedForkCommit` set to `err.commit` \
+             (this commit only) or `trustFork: true` (any commit)"
+        )),
+        // The core's message ends "approve its current commit to build it".
+        apvm_core::Error::SourceRepoApprovalStale {
+            current: Some(_), ..
+        } => Some(" (`err.current`)".to_string()),
+        // The core's message ends "only an approval of any commit builds it".
+        apvm_core::Error::SourceRepoNotTrusted { commit: None, .. }
+        | apvm_core::Error::SourceRepoApprovalStale { current: None, .. } => {
+            Some(format!(" (`trustFork: true` in `{call}`)"))
+        }
         _ => None,
     }
 }
@@ -895,6 +956,86 @@ mod tests {
         assert!(!message.contains('\u{1b}'), "{message}");
     }
 
+    /// Errors of a build from another GitHub repository (build-sources C).
+    fn source_repo_errors() -> [apvm_core::Error; 4] {
+        [
+            apvm_core::Error::SourceRepoNotTrusted {
+                repo: "someone/wp-rocket".to_string(),
+                reference: "pr:1".to_string(),
+                commit: Some("c".repeat(40)),
+            },
+            apvm_core::Error::SourceRepoApprovalStale {
+                repo: "someone/wp-rocket".to_string(),
+                approved: "a".repeat(40),
+                current: Some("c".repeat(40)),
+            },
+            apvm_core::Error::SourceRepoNotFound {
+                repo: "someone/nope".to_string(),
+            },
+            apvm_core::Error::InvalidSourceRepo("bad".to_string()),
+        ]
+    }
+
+    #[test]
+    fn source_repo_errors_are_invalid_arg_and_approvals_have_their_own_code() {
+        let codes = [
+            "SourceRepoNotTrusted",
+            "SourceRepoApprovalStale",
+            "InvalidArg",
+            "InvalidArg",
+        ];
+        for (err, code) in source_repo_errors().iter().zip(codes) {
+            assert_eq!(core_error_status(err), Status::InvalidArg, "{err}");
+            assert_eq!(core_error_code(err), code, "{err}");
+        }
+    }
+
+    #[test]
+    fn source_repo_approval_errors_carry_what_a_retry_needs_raw() {
+        let text = |value: &str| ErrorProp::Text(value.to_string());
+        let [not_trusted, stale, missing, invalid] = source_repo_errors();
+        assert_eq!(
+            core_error_props(&not_trusted),
+            vec![
+                ("repo", text("someone/wp-rocket")),
+                ("commit", text(&"c".repeat(40))),
+            ]
+        );
+        assert_eq!(
+            core_error_props(&stale),
+            vec![
+                ("repo", text("someone/wp-rocket")),
+                ("approved", text(&"a".repeat(40))),
+                ("current", text(&"c".repeat(40))),
+            ]
+        );
+        assert!(core_error_props(&missing).is_empty());
+        assert!(core_error_props(&invalid).is_empty());
+        // Unknown commits are `null`; values are data, never escaped.
+        let unknown = apvm_core::Error::SourceRepoNotTrusted {
+            repo: "o/r\u{1b}".to_string(),
+            reference: "x".to_string(),
+            commit: None,
+        };
+        assert_eq!(
+            core_error_props(&unknown),
+            vec![("repo", text("o/r\u{1b}")), ("commit", ErrorProp::Null)]
+        );
+        let unknown = apvm_core::Error::SourceRepoApprovalStale {
+            repo: "o/r".to_string(),
+            approved: "abc\u{1b}".to_string(),
+            current: None,
+        };
+        assert_eq!(
+            core_error_props(&unknown),
+            vec![
+                ("repo", text("o/r")),
+                ("approved", text("abc\u{1b}")),
+                ("current", ErrorProp::Null),
+            ]
+        );
+    }
+
     #[test]
     fn untrusted_reasons_have_distinct_camel_case_codes() {
         let codes: Vec<_> = not_trusted_cases()
@@ -1197,6 +1338,31 @@ mod tests {
                 approval_hint(&stale(Some(sha.clone())), call),
                 Some(" (`err.current`)".to_string())
             );
+            let source = |commit: Option<String>| apvm_core::Error::SourceRepoNotTrusted {
+                repo: "someone/wp-rocket".into(),
+                reference: "pr:1".into(),
+                commit,
+            };
+            let source_stale =
+                |current: Option<String>| apvm_core::Error::SourceRepoApprovalStale {
+                    repo: "someone/wp-rocket".into(),
+                    approved: "a".repeat(40),
+                    current,
+                };
+            assert_eq!(
+                approval_hint(&source(Some(sha.clone())), call),
+                Some(format!(
+                    ": retry `{call}` with `approvedForkCommit` set to `err.commit` \
+                     (this commit only) or `trustFork: true` (any commit)"
+                ))
+            );
+            assert_eq!(
+                approval_hint(&source_stale(Some(sha.clone())), call),
+                Some(" (`err.current`)".to_string())
+            );
+            let any = Some(format!(" (`trustFork: true` in `{call}`)"));
+            assert_eq!(approval_hint(&source(None), call), any);
+            assert_eq!(approval_hint(&source_stale(None), call), any);
             // No current commit to point at; other errors need no approval.
             assert_eq!(approval_hint(&stale(None), call), None);
             assert_eq!(

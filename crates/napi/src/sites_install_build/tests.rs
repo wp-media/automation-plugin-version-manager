@@ -498,3 +498,53 @@ fn an_approval_rejection_says_how_to_approve_it_with_this_call() {
     // Other errors get no approval hint.
     assert_eq!(retry_hint(&apvm_core::Error::Build("broke".into())), None);
 }
+
+#[test]
+fn a_source_repo_rejection_says_how_to_approve_it_with_this_call() {
+    let not_trusted = |commit: Option<String>| apvm_core::Error::SourceRepoNotTrusted {
+        repo: "someone/wp-rocket".into(),
+        reference: "pr:1".into(),
+        commit,
+    };
+    let stale = |current: Option<String>| apvm_core::Error::SourceRepoApprovalStale {
+        repo: "someone/wp-rocket".into(),
+        approved: "a".repeat(40),
+        current,
+    };
+    let sha = || Some("c".repeat(40));
+    let cases = [
+        (
+            not_trusted(sha()),
+            "SourceRepoNotTrusted",
+            ": retry `installBuild()` with `approvedForkCommit` set to `err.commit` \
+             (this commit only) or `trustFork: true` (any commit)",
+        ),
+        (
+            not_trusted(None),
+            "SourceRepoNotTrusted",
+            " (`trustFork: true` in `installBuild()`)",
+        ),
+        (stale(sha()), "SourceRepoApprovalStale", " (`err.current`)"),
+        (
+            stale(None),
+            "SourceRepoApprovalStale",
+            " (`trustFork: true` in `installBuild()`)",
+        ),
+    ];
+    for (error, js_code, hint) in cases {
+        let rejection = core(&error);
+        let Rejection::Coded {
+            code,
+            message,
+            props,
+        } = rejection
+        else {
+            panic!("a coded rejection, got {rejection:?}");
+        };
+        assert_eq!(code, js_code, "{error}");
+        assert_eq!(message, format!("{error}{hint}"));
+        assert_eq!(props, crate::error::core_error_props(&error));
+        // The run log records it as not approved.
+        assert_eq!(Failure::Core(error).code(), "not_approved");
+    }
+}

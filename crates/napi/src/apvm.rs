@@ -1360,6 +1360,70 @@ mod tests {
     }
 
     #[test]
+    fn a_source_repo_rejection_says_how_to_approve_it() {
+        let not_trusted = |commit: Option<String>| apvm_core::Error::SourceRepoNotTrusted {
+            repo: "someone/wp-rocket".to_string(),
+            reference: "pr:1".to_string(),
+            commit,
+        };
+        let known = not_trusted(Some("c".repeat(40)));
+        let Rejection::Coded {
+            code,
+            message,
+            props,
+        } = rejection(&known)
+        else {
+            panic!("a coded rejection");
+        };
+        assert_eq!(code, "SourceRepoNotTrusted");
+        assert_eq!(
+            message,
+            format!(
+                "{known}: retry `build()` with `approvedForkCommit` set to `err.commit` \
+                 (this commit only) or `trustFork: true` (any commit)"
+            )
+        );
+        assert_eq!(props, crate::error::core_error_props(&known));
+        let unknown = not_trusted(None);
+        let Rejection::Coded { message, .. } = rejection(&unknown) else {
+            panic!("a coded rejection");
+        };
+        assert_eq!(
+            message,
+            format!("{unknown} (`trustFork: true` in `build()`)")
+        );
+    }
+
+    #[test]
+    fn a_stale_source_repo_approval_names_where_the_current_commit_is() {
+        let stale = |current: Option<String>| apvm_core::Error::SourceRepoApprovalStale {
+            repo: "someone/wp-rocket".to_string(),
+            approved: "a".repeat(40),
+            current,
+        };
+        let known = stale(Some("c".repeat(40)));
+        let Rejection::Coded { code, message, .. } = rejection(&known) else {
+            panic!("a coded rejection");
+        };
+        assert_eq!(code, "SourceRepoApprovalStale");
+        assert_eq!(message, format!("{known} (`err.current`)"));
+        // No commit to name: only `trustFork` approves it.
+        let unknown = stale(None);
+        let Rejection::Coded { code, message, .. } = rejection(&unknown) else {
+            panic!("a coded rejection");
+        };
+        assert_eq!(code, "SourceRepoApprovalStale");
+        assert_eq!(
+            message,
+            format!("{unknown} (`trustFork: true` in `build()`)")
+        );
+        assert!(
+            message.contains("its commit is unknown: only an approval of any commit builds it"),
+            "{message}"
+        );
+    }
+
+    #[test]
     fn other_rejections_keep_the_core_message() {
         let stale = apvm_core::Error::ForkApprovalStale {
             pr: 7,
