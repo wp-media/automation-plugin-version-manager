@@ -44,13 +44,13 @@ No advisory ids, private repo names or tokens are recorded here.
 
 | # | Fact |
 |---|---|
-| A1 | Temporary private forks exist for two of the three registry repos (draft and closed advisories). BackWPup's advisory list is not readable (404). |
+| A1 | Temporary private forks of registry repositories exist and are readable with a token that has access; not every registry repo's advisory list is readable (404). |
 | A2 | Repo metadata of the fork: `private: true`, `fork: false`, **no `parent`/`source`**, owner = the registry repo's owner, name = registry name + advisory id, `allow_forking: false`. So it can't be recognized as a fork of the registry repo from metadata; S16's owner rule trusts it (intended). |
 | A3 | Anonymous: repo API 404, HTTPS `ls-remote` refused. |
 | A4 | `GET /repos/{fork}/pulls/{n}` works; `base.repo` = the **registry** repo, `head.repo` = the fork, so `cross_repository` is true (the existing fork gate fires too). The same number on the registry repo is 404: PR numbers belong to the fork. |
 | A5 | The fork serves `refs/pull/{n}/head` = the API's `head.sha`, over SSH and over HTTPS with the token as the `x-access-token` Basic `extraheader` apvm uses (a `gh` OAuth token). |
 | A6 | The fork's commits and contents APIs answer for the PR head. Its branches API works; its **tags API returns 404**. |
-| A7 | Forks of **closed** advisories still exist and are readable. No published advisory with a fork was available: GitHub's docs say "Publishing a security advisory deletes the temporary private fork" (when is not stated) — unverified here. Docs: "integrations, including CI, cannot access temporary private forks"; nothing on classic vs fine-grained PATs. Verified only with a `gh` OAuth token; **classic and fine-grained PATs are unverified**. |
+| A7 | Closing an advisory without publishing it does not delete its fork (still readable). Deletion on publishing was not observed: GitHub's docs say "Publishing a security advisory deletes the temporary private fork" (when is not stated) — unverified here. Docs: "integrations, including CI, cannot access temporary private forks"; nothing on classic vs fine-grained PATs. Verified only with a `gh` OAuth token (`repo` scope), which also builds an advisory fork end to end (P3.7); **classic and fine-grained PATs are unverified**. |
 | A8 | The registry repo's commits API (anonymous) answers 422 for an unmerged advisory head (not exposed), and 200 for one already merged into the public network. A `git fetch <registry> <sha>` of such a merged commit works. apvm never fetches by SHA (F12). |
 | A9 | GitHub docs (2026-12-09): "collaborators on the security advisory can access the temporary private fork"; "Collaborators have write permissions to the security advisory"; "Anyone with write permissions to a security advisory can collaborate on a patch by committing changes to a temporary private fork". Users are added by name; whether non-members can be added is not stated (likely, e.g. the reporter): unverified. |
 
@@ -195,7 +195,13 @@ Order and dependencies (each phase header repeats its own):
   - Test edits (shape only): Node "zips" key list gains `fromRepo`; `BuildOptions`/`WarmOptions` literals in `apvm.rs` tests gain `from_repo: None`.
 
 #### P3.7 — Manual acceptance (advisory fork) · XS · easy · Depends: P3.5
-- Isolated `HOME`/`APVM_CACHE_DIR`/`APVM_INVENTORY`; a token that can read an advisory fork: `apvm build <plugin> pr:<n> <tmp> --from-repo <advisory fork>` builds the PR head **without asking** (S16); a fork branch builds; another owner's public fork asks, **n** builds nothing, **y** builds; no token → `SourceRepoNotFound`; a public fork builds and `GIT_TRACE_CURL=1` shows no `Authorization:` header (git redacts values; delete the trace after checking); cache dir has no row. Record results here as facts, no identifiers; try classic and fine-grained PATs if available (A7).
+- **Done (2026-12-09):** all pass; debug binary of this branch, each run with its own `HOME`/`APVM_CACHE_DIR`/`APVM_INVENTORY`, the `gh` OAuth token passed as `GITHUB_TOKEN` on the command only; one registered plugin throughout.
+  - An advisory fork with an open PR: `pr:<n>` builds the PR head (= the API's `head.sha`) **without asking**, stdin not a terminal (S16); `Reference:` shows `PR #n (fork: <owner>:<branch>) … (repo: …)` (A4: cross-repository). Its default branch builds too (tip = branches API). Both end `Source: not cached (other repository)`.
+  - Another owner's public fork, no terminal: `Reference:` line, then the refusal naming `--trust-fork`, exit 1, no output dir. In a pty (`script -qec`): the warning names repo and commit; **n** → "was not approved; nothing was built", no output dir; **y** → builds (an older fork's own build script failed after approval, as expected; a current fork built the zip). `--trust-fork` builds without asking.
+  - No token (`GITHUB_TOKEN`/`GH_TOKEN` unset, fresh `HOME`): PR and branch both `SourceRepoNotFound` ("was not found on GitHub: … a private repository needs a GitHub token with access to it"), nothing built.
+  - `GIT_TRACE_CURL` (public fork, `--trust-fork` and approved-at-prompt runs, token set): only `github.com`, 75–95 sent headers, **no `Authorization:`**. Control: the advisory-fork build's trace has `Authorization: Basic` (redacted) headers, so the check detects it. Traces deleted.
+  - Every isolated cache: all tables (`builds`, `build_artifacts`, `build_sources`, `releases`, `release_assets`) 0 rows, no artifact file; `apvm cache info` "(cache is empty)".
+  - Only a `gh` OAuth token was available: classic/fine-grained PATs untested (A7).
 
 ### P4 — Release 3.5.0 · XS · easy · Depends: P1.1–P3.7
 - Version bump per the established checklist (Cargo.toml, Cargo.lock, package.json, package-lock.json, `SKILL.md` version line). Hand-written notes: owner trust (S16: what is trusted now, what stays gated), install approvals (`--trust-fork`, napi options), `not_approved` (was `build_failed`), `LocalRepo` → `invalid_input`, `wp install --repo`, `--from-repo`/`fromRepo` (what's verified for advisory forks), new public fields and `Error` variants. Tag/release only when you say so.
