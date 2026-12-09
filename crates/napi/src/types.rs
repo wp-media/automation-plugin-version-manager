@@ -1147,6 +1147,47 @@ pub(crate) fn source_repo(
     Ok(Some(repo))
 }
 
+/// The build sources a call asks for: the local repository and the other
+/// GitHub repository, as `build()` and `installBuild()` both read them.
+///
+/// Pure. `fromRepo` is checked first ([`source_repo`]: name, then not with
+/// a given `repoPath`, then no release), and only then `repoPath` itself
+/// ([`local_source`]): the two never combine, whatever the path, so the
+/// conflict is reported before the path's own checks, the same on every
+/// platform (what is absolute differs between them).
+///
+/// # Arguments
+///
+/// * `repo_path` - `repoPath` (`None`: absent or `null`)
+/// * `include_uncommitted` - `includeUncommitted`
+/// * `from_repo` - `fromRepo` (`None`: absent or `null`)
+/// * `git_ref` - `gitRef`, as typed
+///
+/// # Returns
+///
+/// The local source and the other repository; at most one is `Some`.
+///
+/// # Errors
+///
+/// The refusal of [`source_repo`], else of [`local_source`].
+pub(crate) fn build_sources(
+    repo_path: Option<String>,
+    include_uncommitted: Option<bool>,
+    from_repo: Option<String>,
+    git_ref: &str,
+) -> Result<BuildSources, String> {
+    let other = source_repo(from_repo, git_ref, repo_path.is_some())?;
+    let local = local_source(repo_path, include_uncommitted)?;
+    Ok((local, other))
+}
+
+/// What [`build_sources`] returns: the local repository, the other GitHub
+/// repository.
+pub(crate) type BuildSources = (
+    Option<apvm_core::LocalSource>,
+    Option<apvm_core::git::GitHubRepo>,
+);
+
 /// Why `fromRepo` beside `repoPath` is refused.
 const FROM_REPO_WITH_REPO_PATH: &str = "`fromRepo` and `repoPath` cannot be combined: a build \
      takes one source, a local repository or another GitHub repository";
@@ -1361,6 +1402,76 @@ mod tests {
         // The name is checked first: an invalid one says so.
         let err = source_repo(Some("bad".to_string()), "HEAD", true).unwrap_err();
         assert!(err.starts_with("`fromRepo`: Invalid repository"), "{err}");
+    }
+
+    /// `build_sources` with `includeUncommitted` absent.
+    fn sources(
+        repo_path: Option<&str>,
+        from_repo: Option<&str>,
+        git_ref: &str,
+    ) -> Result<BuildSources, String> {
+        build_sources(
+            repo_path.map(str::to_string),
+            None,
+            from_repo.map(str::to_string),
+            git_ref,
+        )
+    }
+
+    #[test]
+    fn build_sources_maps_each_source_alone() {
+        assert_eq!(sources(None, None, "pr:1"), Ok((None, None)));
+        assert_eq!(
+            sources(Some(ABS), None, "HEAD"),
+            Ok((Some(apvm_core::LocalSource::new(ABS)), None))
+        );
+        assert_eq!(
+            build_sources(Some(ABS.to_string()), Some(true), None, "HEAD"),
+            Ok((
+                Some(apvm_core::LocalSource::new(ABS).uncommitted(true)),
+                None
+            ))
+        );
+        assert_eq!(
+            sources(None, Some("o/r"), "pr:1"),
+            Ok((None, apvm_core::git::GitHubRepo::parse("o/r").ok()))
+        );
+    }
+
+    #[test]
+    fn build_sources_reports_the_conflict_before_the_path() {
+        // Relative on every platform: the conflict wins whatever the path.
+        for path in ["", "repo", "./repo", ABS] {
+            assert_eq!(
+                sources(Some(path), Some("o/r"), "pr:1"),
+                Err(FROM_REPO_WITH_REPO_PATH.to_string()),
+                "{path:?}"
+            );
+        }
+        // The conflict wins over a release reference too.
+        assert_eq!(
+            sources(Some("repo"), Some("o/r"), "release:latest"),
+            Err(FROM_REPO_WITH_REPO_PATH.to_string())
+        );
+        // An invalid name is reported first.
+        let err = sources(Some("repo"), Some("bad"), "pr:1").unwrap_err();
+        assert!(err.starts_with("`fromRepo`: Invalid repository"), "{err}");
+    }
+
+    #[test]
+    fn build_sources_checks_each_source_s_own_rules() {
+        assert_eq!(
+            sources(Some("repo"), None, "HEAD"),
+            Err(RELATIVE_REPO_PATH.to_string())
+        );
+        assert_eq!(
+            build_sources(None, Some(true), Some("o/r".to_string()), "pr:1"),
+            Err(UNCOMMITTED_WITHOUT_REPO.to_string())
+        );
+        assert_eq!(
+            sources(None, Some("o/r"), "release:latest"),
+            Err(FROM_REPO_RELEASE.to_string())
+        );
     }
 
     #[test]

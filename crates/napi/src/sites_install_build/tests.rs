@@ -711,6 +711,13 @@ fn a_bad_other_repository_option_is_refused_naming_the_call() {
         "pr:1",
         "`fromRepo` and `repoPath` cannot be combined",
     );
+    // The conflict is reported before the path, as `build()` does: a path
+    // relative on every platform.
+    refused(
+        other("o/r", Some("wp-rocket")),
+        "pr:1",
+        "`fromRepo` and `repoPath` cannot be combined",
+    );
     // The release is refused from the request's reference, before any site.
     refused(
         other("o/r", None),

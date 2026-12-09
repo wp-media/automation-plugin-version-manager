@@ -78,7 +78,7 @@ use crate::sites_lifecycle::Operation;
 use crate::sites_lifecycle_report::{JsPlanReport, JsReport};
 use crate::sites_progress::JsSiteEvent;
 use crate::sites_query::read_targets;
-use crate::types::{JsBuildEvent, JsBuildOutput, fork_approval, local_source, source_repo};
+use crate::types::{JsBuildEvent, JsBuildOutput, build_sources, fork_approval};
 
 /// The method, for messages.
 pub const INSTALL_BUILD: &str = "apvm.installBuild()";
@@ -281,10 +281,10 @@ impl OriginFields {
     /// `request` with these options applied (pure), each mapped as
     /// `build()` maps it: the fork approval ([`fork_approval`]; the commit
     /// passed through unchecked, matched by the core against the full head
-    /// SHA only), the local repository ([`local_source`]; not opened
-    /// here: the build opens it) and the other GitHub repository
-    /// ([`source_repo`]; checked against the request's `gitRef`, so a
-    /// release is refused before any site).
+    /// SHA only), then the local repository (not opened here: the build
+    /// opens it) and the other GitHub repository (checked against the
+    /// request's `gitRef`, so a release is refused before any site), both
+    /// by [`build_sources`], in its order.
     ///
     /// # Arguments
     ///
@@ -298,9 +298,13 @@ impl OriginFields {
     /// `release:` `gitRef`.
     fn apply(self, request: BuildPackageRequest) -> Result<BuildPackageRequest, String> {
         let approval = fork_approval(self.approved_fork_commit, self.trust_fork).map_err(named)?;
-        let local = local_source(self.repo_path, self.include_uncommitted).map_err(named)?;
-        let from_repo =
-            source_repo(self.from_repo, &request.git_ref, local.is_some()).map_err(named)?;
+        let (local, from_repo) = build_sources(
+            self.repo_path,
+            self.include_uncommitted,
+            self.from_repo,
+            &request.git_ref,
+        )
+        .map_err(named)?;
         Ok(request
             .fork_approval(approval)
             .local(local)
@@ -312,7 +316,7 @@ impl OriginFields {
 ///
 /// # Arguments
 ///
-/// * `message` - A shared helper's refusal ([`fork_approval`], [`local_source`])
+/// * `message` - A shared helper's refusal ([`fork_approval`], [`build_sources`])
 fn named(message: String) -> String {
     format!("{INSTALL_BUILD}: {message}")
 }
