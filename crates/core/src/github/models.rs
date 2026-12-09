@@ -1,5 +1,7 @@
 //! Simplified GitHub models for APVM.
 
+use crate::git::GitHubRepo;
+
 /// Simplified Pull Request information.
 #[derive(Debug, Clone)]
 pub struct PullRequest {
@@ -91,6 +93,22 @@ pub struct ReleaseAsset {
     pub download_url: String,
     /// Content type (e.g., `"application/zip"`).
     pub content_type: String,
+}
+
+/// What apvm needs of a GitHub repository's metadata
+/// ([`GitHubClient::get_repository`](super::GitHubClient::get_repository)).
+/// Every field is required in GitHub's answer: one that is missing fails
+/// the lookup, never defaults.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RepoMeta {
+    /// The canonical `owner/repo` (GitHub's `full_name`, after renames and
+    /// transfers), validated by [`GitHubRepo::parse`].
+    pub full_name: GitHubRepo,
+    /// Whether the repository is private.
+    pub private: bool,
+    /// The default branch, a valid git branch name.
+    pub default_branch: String,
 }
 
 #[cfg(test)]

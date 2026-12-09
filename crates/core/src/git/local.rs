@@ -19,6 +19,7 @@ pub use overlay::{
     safe_relative,
 };
 pub use resolve::LocalRef;
+pub(crate) use resolve::is_ref_name;
 pub use trust::{LocalTrust, UntrustedReason, UntrustedRepo};
 
 /// Environment that stops read-only git commands from taking optional locks
