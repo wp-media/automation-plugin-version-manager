@@ -100,8 +100,8 @@ apvm wp install -s <site> --zip ./out/<zip>         # optional: deploy a zip lis
 
 **A fork PR for `apvm wp install`.** `wp install <PLUGIN> <GIT_REF>` can't
 approve fork code (no `--trust-fork` there; it fails with `not_approved`).
-Build it with `apvm build`, then install the zip (napi: an approved `build()`,
-then `install()` the zip):
+Build it with `apvm build`, then install the zip (napi's `installBuild()`
+approves it itself: `approvedForkCommit` or `trustFork`):
 
 ```sh
 apvm build <plugin> pr:N ./out --trust-fork         # or without it, answer y

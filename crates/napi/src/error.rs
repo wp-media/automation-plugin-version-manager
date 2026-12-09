@@ -553,6 +553,47 @@ pub(crate) fn core_js_error(env: &Env, err: &apvm_core::Error) -> napi::Error {
     )
 }
 
+/// How to approve, through `call`'s options, the code a rejection refused
+/// (pure, so it is unit-tested): for a `ForkNotApproved` fork PR or a
+/// `LocalRepoNotTrusted` repository, by its commit when known, else only
+/// `trustFork` can; for a `ForkApprovalStale` one with a known head, where
+/// that commit is; for a `LocalApprovalStale` one, how to approve the
+/// commit its ref resolves to now. Static text and `call` only: the core's
+/// message already shows the (escaped) details.
+///
+/// # Arguments
+///
+/// * `err` - The core error
+/// * `call` - The method whose options approve, as the text names it
+///   (`build()`, `installBuild()`)
+///
+/// # Returns
+///
+/// The text the message ends with; `None` for any other error.
+pub(crate) fn approval_hint(err: &apvm_core::Error, call: &str) -> Option<String> {
+    match err {
+        apvm_core::Error::ForkNotApproved {
+            commit: Some(_), ..
+        }
+        | apvm_core::Error::LocalRepoNotTrusted { .. } => Some(format!(
+            ". To build it, retry `{call}` with `approvedForkCommit` set to \
+             `err.commit` (this commit only) or `trustFork: true` (any commit)"
+        )),
+        // The core's message ends "approve its current commit to build it".
+        apvm_core::Error::ForkApprovalStale {
+            current: Some(_), ..
+        } => Some(" (`err.current`)".to_string()),
+        apvm_core::Error::LocalApprovalStale { .. } => Some(format!(
+            ". To build the new commit, review it and retry `{call}` with \
+             `approvedForkCommit` set to `err.current`"
+        )),
+        apvm_core::Error::ForkNotApproved { commit: None, .. } => Some(format!(
+            ". Only `trustFork: true` approves it (in `{call}`)"
+        )),
+        _ => None,
+    }
+}
+
 /// Classify an [`apvm_storage::Error`] into an N-API [`Status`].
 ///
 /// Validation failures (`InvalidInput`, `SourceFileMissing`) map to
@@ -1102,5 +1143,66 @@ mod tests {
             }),
             Status::GenericFailure
         );
+    }
+
+    #[test]
+    fn an_approval_hint_names_the_call_whose_options_approve() {
+        let sha = "c".repeat(40);
+        let untrusted = apvm_core::Error::LocalRepoNotTrusted {
+            path: PathBuf::from("/repo"),
+            origin: None,
+            reason: Box::new(apvm_core::git::UntrustedReason::NoOrigin),
+            commit: sha.clone(),
+        };
+        let local_stale = apvm_core::Error::LocalApprovalStale {
+            path: PathBuf::from("/repo"),
+            approved: "a".repeat(40),
+            current: sha.clone(),
+        };
+        let fork = |commit: Option<String>| apvm_core::Error::ForkNotApproved {
+            pr: 7,
+            head_repo: None,
+            head_label: None,
+            commit,
+        };
+        let stale = |current: Option<String>| apvm_core::Error::ForkApprovalStale {
+            pr: 7,
+            approved: "a".repeat(40),
+            current,
+        };
+        for call in ["build()", "installBuild()"] {
+            let retry = format!(
+                ". To build it, retry `{call}` with `approvedForkCommit` set to `err.commit` \
+                 (this commit only) or `trustFork: true` (any commit)"
+            );
+            assert_eq!(
+                approval_hint(&fork(Some(sha.clone())), call),
+                Some(retry.clone())
+            );
+            assert_eq!(approval_hint(&untrusted, call), Some(retry));
+            assert_eq!(
+                approval_hint(&fork(None), call),
+                Some(format!(
+                    ". Only `trustFork: true` approves it (in `{call}`)"
+                ))
+            );
+            assert_eq!(
+                approval_hint(&local_stale, call),
+                Some(format!(
+                    ". To build the new commit, review it and retry `{call}` with \
+                     `approvedForkCommit` set to `err.current`"
+                ))
+            );
+            assert_eq!(
+                approval_hint(&stale(Some(sha.clone())), call),
+                Some(" (`err.current`)".to_string())
+            );
+            // No current commit to point at; other errors need no approval.
+            assert_eq!(approval_hint(&stale(None), call), None);
+            assert_eq!(
+                approval_hint(&apvm_core::Error::Build("broke".into()), call),
+                None
+            );
+        }
     }
 }

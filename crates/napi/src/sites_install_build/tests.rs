@@ -311,8 +311,9 @@ fn core_errors_keep_their_js_code() {
 
 #[test]
 fn a_fork_pr_rejects_with_its_code_and_details() {
-    // No option approves one here: the caller branches on the same code and
-    // properties as `build()`'s, and the run log records the refusal.
+    // The caller branches on the same code and properties as `build()`'s,
+    // the message says how to approve it here, and the run log records the
+    // refusal.
     let lines = std::cell::RefCell::new(Vec::<String>::new());
     let note = |line: &str| lines.borrow_mut().push(line.to_string());
     let fork = || apvm_core::Error::ForkNotApproved {
@@ -332,7 +333,10 @@ fn a_fork_pr_rejects_with_its_code_and_details() {
         panic!("a coded rejection, got {rejection:?}");
     };
     assert_eq!(code, "ForkNotApproved");
-    assert_eq!(message, error.to_string());
+    assert_eq!(
+        message,
+        format!("{error}. Only `trustFork: true` approves it (in `installBuild()`)")
+    );
     assert_eq!(props, crate::error::core_error_props(&error));
     assert_eq!(lines.take(), [format!("failed: not_approved: {message}")]);
 }
@@ -370,4 +374,127 @@ fn built_packages_are_logged_as_the_build_s() {
         "{}",
         zips.log[0]
     );
+}
+
+/// Origin options with `approvedForkCommit` and `trustFork` as given.
+fn origin(commit: Option<&str>, trust: Option<bool>) -> OriginFields {
+    OriginFields {
+        approved_fork_commit: commit.map(str::to_string),
+        trust_fork: trust,
+    }
+}
+
+#[test]
+fn the_fork_approval_options_map_as_build_s() {
+    let sha = "c".repeat(40);
+    let base = || {
+        BuildPackageRequest::new("wp-rocket", "pr:7")
+            .version(Some("3.1".into()))
+            .no_cache(true)
+    };
+    let approval = |fields: OriginFields| fields.apply(base()).map(|r| r.fork_approval);
+    assert_eq!(
+        approval(OriginFields::default()),
+        Ok(apvm_core::ForkApproval::Deny)
+    );
+    assert_eq!(
+        approval(origin(None, Some(false))),
+        Ok(apvm_core::ForkApproval::Deny)
+    );
+    assert_eq!(
+        approval(origin(None, Some(true))),
+        Ok(apvm_core::ForkApproval::Any)
+    );
+    assert_eq!(
+        approval(origin(Some(&sha), None)),
+        Ok(apvm_core::ForkApproval::Commit(sha.clone()))
+    );
+    assert_eq!(
+        approval(origin(Some(&sha), Some(false))),
+        Ok(apvm_core::ForkApproval::Commit(sha.clone()))
+    );
+    // Passed through unchecked (the core matches the full head SHA only).
+    assert_eq!(
+        approval(origin(Some("abc"), None)),
+        Ok(apvm_core::ForkApproval::Commit("abc".into()))
+    );
+    // Only the approval changes: the rest of the request is kept.
+    assert_eq!(
+        origin(None, Some(true)).apply(base()),
+        Ok(base().fork_approval(apvm_core::ForkApproval::Any))
+    );
+}
+
+#[test]
+fn both_fork_approvals_are_refused_naming_the_call() {
+    let message = origin(Some(&"c".repeat(40)), Some(true))
+        .apply(BuildPackageRequest::new("wp-rocket", "pr:7"))
+        .expect_err("both refused");
+    assert!(message.starts_with("apvm.installBuild(): "), "{message}");
+    assert!(message.contains("cannot be combined"), "{message}");
+    assert!(
+        message.contains("approvedForkCommit") && message.contains("trustFork: true"),
+        "{message}"
+    );
+}
+
+#[test]
+fn the_approval_options_are_this_call_s_keys() {
+    let all = keys();
+    assert!(all.contains(&"approvedForkCommit"));
+    assert!(all.contains(&"trustFork"));
+    // install() has no approval: it installs zips, builds nothing.
+    assert!(!KEYS.contains(&"approvedForkCommit") && !KEYS.contains(&"trustFork"));
+}
+
+#[test]
+fn an_approval_rejection_says_how_to_approve_it_with_this_call() {
+    let known = apvm_core::Error::ForkNotApproved {
+        pr: 7,
+        head_repo: Some("someone/r".into()),
+        head_label: Some("someone:x".into()),
+        commit: Some("c".repeat(40)),
+    };
+    let rejection = core(&known);
+    let Rejection::Coded {
+        code,
+        message,
+        props,
+    } = rejection
+    else {
+        panic!("a coded rejection, got {rejection:?}");
+    };
+    assert_eq!(code, "ForkNotApproved");
+    assert_eq!(
+        message,
+        format!(
+            "{known}. To build it, retry `installBuild()` with `approvedForkCommit` set to \
+             `err.commit` (this commit only) or `trustFork: true` (any commit)"
+        )
+    );
+    assert_eq!(props, crate::error::core_error_props(&known));
+    // A stale approval keeps its code and properties, and names where the
+    // current commit is when known.
+    let stale = |current: Option<String>| apvm_core::Error::ForkApprovalStale {
+        pr: 7,
+        approved: "a".repeat(40),
+        current,
+    };
+    let now = stale(Some("c".repeat(40)));
+    let rejection = core(&now);
+    let Rejection::Coded {
+        code,
+        message,
+        props,
+    } = rejection
+    else {
+        panic!("a coded rejection, got {rejection:?}");
+    };
+    assert_eq!(code, "ForkApprovalStale");
+    assert_eq!(message, format!("{now} (`err.current`)"));
+    assert_eq!(props, crate::error::core_error_props(&now));
+    let unknown = stale(None);
+    assert_eq!(core(&unknown), Rejection::core(&unknown));
+    // Other errors get no approval hint.
+    assert_eq!(retry_hint(&apvm_core::Error::Build("broke".into())), None);
 }
