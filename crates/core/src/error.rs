@@ -339,9 +339,15 @@ fn short_commit(commit: &str) -> String {
     apvm_sites::printable_clipped(commit)
 }
 
+/// The most characters of GitHub's error message [`github_error_text`]
+/// shows: GitHub's own messages are far shorter, but octocrab takes a
+/// non-JSON body whole (an HTML 502 page from GitHub or a proxy).
+const MAX_GITHUB_MESSAGE_CHARS: usize = 200;
+
 /// An octocrab error for messages. octocrab shows an HTTP error answer
 /// only as `GitHub`, so that one is shown as its status and GitHub's
-/// message (escaped: the text comes from the server), e.g.
+/// message, cut to [`MAX_GITHUB_MESSAGE_CHARS`] (`…` marks a cut) and
+/// escaped (the text comes from the server), e.g.
 /// `403 Forbidden: API rate limit exceeded`; any other error as octocrab
 /// shows it.
 ///
@@ -353,7 +359,7 @@ fn github_error_text(error: &octocrab::Error) -> String {
         octocrab::Error::GitHub { source, .. } => format!(
             "{}: {}",
             source.status_code,
-            apvm_sites::printable(&source.message)
+            apvm_sites::printable_clipped_to(&source.message, MAX_GITHUB_MESSAGE_CHARS)
         ),
         other => other.to_string(),
     }

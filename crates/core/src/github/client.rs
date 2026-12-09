@@ -985,6 +985,19 @@ mod tests {
         }
     }
 
+    /// A non-JSON error body (an HTML 502 page) becomes octocrab's whole
+    /// message: it is cut to 200 characters, then escaped.
+    #[tokio::test]
+    async fn a_huge_non_json_error_body_is_cut_and_escaped() {
+        let page = format!("<html>\u{1b}[2J{}</html>", "x".repeat(5_000));
+        let error = lookup(502, &page).await.expect_err("an error");
+        let kept = format!("<html>\\u{{1b}}[2J{}…", "x".repeat(200 - 6 - 4));
+        assert_eq!(
+            error.to_string(),
+            format!("GitHub API error: 502 Bad Gateway: {kept}")
+        );
+    }
+
     /// GitHub's message comes from the server: control characters in it
     /// are escaped.
     #[tokio::test]

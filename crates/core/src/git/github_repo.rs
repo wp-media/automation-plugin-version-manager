@@ -2,9 +2,13 @@
 //! a caller types to build from another repository (`--from-repo`).
 //!
 //! Only the name is accepted, never a URL or a host, so no host choice
-//! reaches the token or git; a valid name holds only ASCII letters,
-//! digits, `-`, `.` and `_`, so it can never read as a git option or a
-//! path.
+//! reaches the token or git. A valid name holds only ASCII letters,
+//! digits, `-`, `.` and `_`, and the owner never starts with `-`, so
+//! [`GitHubRepo::full_name`] and the clone URL built from it
+//! (`https://github.com/<owner>/<repo>.git`) can never read as a git option
+//! or a path. The repository part alone may start with `-` (`a/-x`, as
+//! GitHub allows): never put [`GitHubRepo::repo`] alone into an argument
+//! list.
 
 use std::fmt;
 
@@ -254,15 +258,18 @@ mod tests {
 
     #[test]
     fn refuses_bad_repository_names() {
-        for input in ["a/", "a/.", "a/..", "a/b c", "a/b ", "a/b~", "a/é", "a/b@c"] {
-            let reason = refusal(input);
-            assert!(
-                reason == BAD_REPO || reason == DOT_REPO,
-                "{input:?}: {reason}"
-            );
+        for (input, reason) in [
+            ("a/", BAD_REPO),
+            ("a/.", DOT_REPO),
+            ("a/..", DOT_REPO),
+            ("a/b c", BAD_REPO),
+            ("a/b ", BAD_REPO),
+            ("a/b~", BAD_REPO),
+            ("a/é", BAD_REPO),
+            ("a/b@c", BAD_REPO),
+        ] {
+            assert_eq!(refusal(input), reason, "{input:?}");
         }
-        assert_eq!(refusal("a/."), DOT_REPO);
-        assert_eq!(refusal("a/.."), DOT_REPO);
     }
 
     #[test]
