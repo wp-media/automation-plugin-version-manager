@@ -17,10 +17,11 @@
 //!
 //! Every byte the zip reader takes from the file counts against a read
 //! budget ([`read_budget`]). An honest zip is read about twice (directory,
-//! local headers, data); entries that share their data, or a file full of
-//! fake end-of-directory records (each of which the reader tries, scanning
-//! back through the file), would make it read the same bytes over and over.
-//! Those are zip-bomb shapes, refused with [`PackageDefect::ExcessiveReads`].
+//! local headers, data); entries that share their data would make it read
+//! the same bytes over and over. That is a zip-bomb shape, refused with
+//! [`PackageDefect::ExcessiveReads`]. (zip 9 searches for the end record
+//! once, within the last 64 KiB, so fake end records no longer multiply
+//! reads; [`Layout::read`] refuses them anyway.)
 
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -166,6 +167,7 @@ impl Archive {
         if let Some(defect) = refusal(&file, &name) {
             return Err(defect);
         }
+        mislabeled_utf8(file.name_raw(), utf8_flag(&file), &name)?;
         Ok(Entry {
             index,
             is_dir: file.is_dir(),
@@ -237,12 +239,12 @@ fn utf8_flag(file: &ZipFile<'_, Budgeted>) -> bool {
 /// An entry name as WordPress's libzip reports it (`ZIP_FL_ENC_GUESS`), so
 /// it matches the file WordPress writes: stored bytes that are valid UTF-8
 /// are read as UTF-8 even without the UTF-8 flag (macOS `zip` and `ditto`
-/// write names that way); invalid UTF-8 under the flag has its invalid
-/// sequences replaced; any other name is CP437, as the zip crate decoded it.
+/// write names that way); an unflagged name that is not UTF-8 is CP437, as
+/// the zip crate decoded it.
 ///
-/// zip 9 decodes every non-UTF-8 name as CP437, flag or not; the flagged
-/// case is handled here so names keep the zip 8 reading the rules were
-/// written against.
+/// A flagged name that is not UTF-8 has no such reading (libzip refuses the
+/// zip); it gets its invalid sequences replaced, only so the path rules and
+/// messages have a name: [`mislabeled_utf8`] always refuses the entry.
 ///
 /// # Arguments
 ///
@@ -255,6 +257,30 @@ fn libzip_name(raw: &[u8], utf8_flag: bool, decoded: &str) -> String {
         Err(_) if utf8_flag => String::from_utf8_lossy(raw).into_owned(),
         Err(_) => decoded.to_string(),
     }
+}
+
+/// Refuse a name that carries the UTF-8 flag but is not valid UTF-8.
+///
+/// libzip 1.11.4 refuses such a zip (`ZIP_ER_INCONS`), so WordPress falls
+/// back to PclZip, which writes the raw bytes: the readers disagree.
+///
+/// # Arguments
+///
+/// * `raw` - The stored name
+/// * `utf8_flag` - Whether the entry carries the UTF-8 names flag
+/// * `name` - The name as [`libzip_name`] read it, for the message
+///
+/// # Errors
+///
+/// [`PackageDefect::Ambiguous`] for a flagged name that is not UTF-8.
+fn mislabeled_utf8(raw: &[u8], utf8_flag: bool, name: &str) -> Result<(), PackageDefect> {
+    if !utf8_flag || std::str::from_utf8(raw).is_ok() {
+        return Ok(());
+    }
+    Err(ambiguous(format!(
+        "entry {} is flagged as UTF-8 but its name is not valid UTF-8; libzip refuses it and PclZip writes the raw bytes",
+        quoted(name)
+    )))
 }
 
 /// Whether the zip crate's entry is the directory record `record` (same
@@ -530,6 +556,23 @@ mod tests {
     fn flagged_invalid_utf8_names_get_replacement_characters() {
         let raw = b"bad\xff.php";
         assert_eq!(libzip_name(raw, true, "ignored"), "bad\u{fffd}.php");
+    }
+
+    #[test]
+    fn flagged_invalid_utf8_names_are_ambiguous() {
+        let refused = mislabeled_utf8(b"bad\xff.php", true, "bad\u{fffd}.php");
+        assert!(matches!(
+            refused,
+            Err(PackageDefect::Ambiguous { detail })
+                if detail.contains("'bad\u{fffd}.php' is flagged as UTF-8 but its name is not valid UTF-8")
+        ));
+    }
+
+    #[test]
+    fn valid_or_unflagged_names_are_not_mislabeled() {
+        assert!(mislabeled_utf8("caf\u{e9}.php".as_bytes(), true, "").is_ok());
+        assert!(mislabeled_utf8(b"caf\x82.php", false, "").is_ok());
+        assert!(mislabeled_utf8(b"plain.php", false, "").is_ok());
     }
 
     #[test]

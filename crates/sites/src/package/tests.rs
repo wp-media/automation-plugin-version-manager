@@ -523,23 +523,25 @@ fn unicode_names_inside_the_folder_are_fine() {
 #[test]
 fn names_that_are_not_utf8_are_decoded_without_panicking() {
     let dir = Dir::new();
-    // Flagged as UTF-8 but invalid, and legacy CP437 (no flag; 0x82 is 'é'):
-    // the reader decodes both, keeping every ASCII byte ('/', '.') as is, so
-    // the path rules see the real structure.
+    // Legacy CP437 (no flag; 0x82 is 'é') is decoded, keeping every ASCII
+    // byte ('/', '.') as is, so the path rules see the real structure. A
+    // name flagged as UTF-8 but invalid is refused: libzip refuses the zip.
     let mut invalid = Raw::file("", b"x");
     invalid.name = b"basic/\xff\xfe.txt".to_vec();
+    let mut entries = raw_files(&[("basic/basic.php", MAIN_PHP.as_bytes())]);
+    entries.push(invalid);
+    let path = dir.write("plugin.zip", &raw_zip(&entries));
+    assert!(matches!(refused(&path), PackageDefect::Ambiguous { .. }));
     let mut cp437 = Raw::file("", b"x");
     cp437.name = b"basic/caf\x82.txt".to_vec();
     cp437.flags = 0;
     let mut cp437_root = Raw::file("", MAIN_PHP.as_bytes());
     cp437_root.name = b"caf\x82/caf\x82.php".to_vec();
     cp437_root.flags = 0;
-    for extra in [invalid, cp437] {
-        let mut entries = raw_files(&[("basic/basic.php", MAIN_PHP.as_bytes())]);
-        entries.push(extra);
-        let path = dir.write("plugin.zip", &raw_zip(&entries));
-        assert_eq!(accepted(&path).slug(), "basic");
-    }
+    let mut entries = raw_files(&[("basic/basic.php", MAIN_PHP.as_bytes())]);
+    entries.push(cp437);
+    let path = dir.write("plugin.zip", &raw_zip(&entries));
+    assert_eq!(accepted(&path).slug(), "basic");
     let mut climbing = Raw::file("", b"x");
     climbing.name = b"basic/\xff/../../evil".to_vec();
     let mut entries = raw_files(&[("basic/basic.php", MAIN_PHP.as_bytes())]);
@@ -552,6 +554,36 @@ fn names_that_are_not_utf8_are_decoded_without_panicking() {
         refused(&path),
         PackageDefect::InvalidSlug { slug, .. } if slug == "caf\u{e9}"
     ));
+}
+
+#[test]
+fn a_name_flagged_utf8_that_is_not_utf8_is_refused_as_ambiguous() {
+    // libzip refuses the zip (ZIP_ER_INCONS) and WordPress falls back to
+    // PclZip, which writes the raw bytes: the readers disagree.
+    let dir = Dir::new();
+    let mut main = Raw::file("", MAIN_PHP.as_bytes());
+    main.name = b"basic/b\xe9sic.php".to_vec();
+    assert_eq!(main.flags, 0x0800);
+    match refused(&dir.write("plugin.zip", &raw_zip(&[main]))) {
+        PackageDefect::Ambiguous { detail } => assert_eq!(
+            detail,
+            "entry 'basic/b\u{fffd}sic.php' is flagged as UTF-8 but its name is not valid \
+             UTF-8; libzip refuses it and PclZip writes the raw bytes"
+        ),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn an_unflagged_cp437_name_is_accepted_as_decoded() {
+    // The same bytes without the flag are CP437 (0xE9 is 'Θ'), as libzip
+    // reads them.
+    let dir = Dir::new();
+    let mut main = Raw::file("", MAIN_PHP.as_bytes());
+    main.name = b"basic/b\xe9sic.php".to_vec();
+    main.flags = 0;
+    let package = accepted(&dir.write("plugin.zip", &raw_zip(&[main])));
+    assert_eq!(package.main_file(), "basic/b\u{398}sic.php");
 }
 
 #[test]
@@ -1302,7 +1334,7 @@ fn entries_sharing_their_data_exhaust_the_read_budget() {
 }
 
 #[test]
-fn fake_end_records_exhaust_the_read_budget_quickly() {
+fn fake_end_records_are_refused_quickly() {
     // Each end-of-directory record claims one entry at offset 0, and none is
     // there, so the reader would scan the whole file once per record.
     let dir = Dir::new();
