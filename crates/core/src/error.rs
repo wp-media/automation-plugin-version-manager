@@ -243,7 +243,8 @@ pub enum Error {
     /// commit than its reference resolves to now (a push after approval, a
     /// prefix, or an unknown commit): nothing was served, cloned or run.
     /// The repository and the approved value are shown cut and escaped;
-    /// the message ends with how to approve ([`stale_source_end`]).
+    /// the message ends with how to approve (its current commit when known,
+    /// else any commit).
     #[error(
         "{} changed since it was approved ({} → {}); {}",
         shown_repo(repo),
