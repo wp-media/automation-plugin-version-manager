@@ -1,6 +1,7 @@
 //! Command implementations.
 
 mod build;
+mod build_target;
 mod cache;
 mod checked_out;
 mod local_build;

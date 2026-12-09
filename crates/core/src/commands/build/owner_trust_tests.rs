@@ -2,7 +2,7 @@
 //! head repository belongs to the registry repository's owner builds like a
 //! same-repo PR (no approval, credential variables kept, cached), while
 //! another owner's fork PR stays gated. Hermetic: GitHub is a local fake
-//! answering the PR ([`crate::github::fake::client_answering_json`]) and
+//! answering only the PR's route ([`crate::github::fake::client_routes`]) and
 //! the repository a `file://` bare clone serving `refs/pull/7/head`.
 
 use std::path::PathBuf;
@@ -176,7 +176,8 @@ async fn build_pr_claiming(
         builder: Box::new(EnvBuilder),
     });
     let config = Config::new(cache.path().to_path_buf());
-    let github = github::fake::client_answering_json(&pr_payload(head_repo, claimed));
+    let payload = pr_payload(head_repo, claimed).to_string();
+    let github = github::fake::client_routes(&[("/repos/test/repo/pulls/7", 200, &payload)]);
     let cmd = BuildCommand::new(&github, &registry, &config, Some(Arc::clone(&store)));
     // A warm delivers nothing: its request carries no output directory.
     let output_dir = if warm {

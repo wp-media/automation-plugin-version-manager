@@ -81,6 +81,7 @@ apvm-core/src/
 │   │       ├── tracked.rs      Staged + unstaged changes, written as a binary patch
 │   │       ├── patch_scan.rs   Bounded-memory scan of that patch (paths, symlinks)
 │   │       └── clone_links.rs  Final symlink check on the clone
+│   ├── github_repo.rs  GitHubRepo: strict `OWNER/REPO` (github.com only, no URLs)
 │   ├── remote.rs       Remote queries without a clone (pre-clone ref resolution)
 │   ├── repository.rs   Low-level git commands
 │   ├── resolver.rs     RefResolver (ref → ResolvedRef), tag keywords, is_prerelease_tag
@@ -90,8 +91,8 @@ apvm-core/src/
 ├── github/         GitHub API integration
 │   ├── mod.rs          Re-exports
 │   ├── client.rs       GitHubClient (octocrab wrapper)
-│   ├── models.rs       PullRequest, Release, ReleaseAsset
-│   └── fake.rs         A local fake GitHub API for error-path tests (test-only)
+│   ├── models.rs       PullRequest, Release, ReleaseAsset, RepoMeta
+│   └── fake.rs         A local fake GitHub API for tests: one status, or routes (test-only)
 └── projects/       Project management
     ├── mod.rs          Re-exports
     ├── registry.rs     ProjectRegistry, Project definitions, plugin_hints, project_for_slug
@@ -403,6 +404,10 @@ pub struct ResolvedRef {
 
 Manages a temporary directory for build operations using [`tempfile::TempDir`](https://docs.rs/tempfile/3/tempfile/struct.TempDir.html). The directory is automatically cleaned up when dropped. `new(namespace, url, token)` names the clone directory after the URL's last segment; `with_repo_name(namespace, source, repo_name, token)` takes the name explicitly (one normal path component, else `Error::Build`): local builds pass the registry repository's name, never the user's directory name, which builders splice into shell commands. `restrict_to_owner()` makes the temp directory `0700` (Unix; `tempfile` creates it with the umask's default, e.g. `0755`); `clone_local(&LocalRepo)` clones through `LocalRepo::clone_into`.
 
+### `GitHubRepo`
+
+A github.com repository typed as `OWNER/REPO` (to build from another repository). `parse` is strict: no URL, host or spaces; exactly one `/`; `OWNER` 1–39 of `[A-Za-z0-9-]`, not starting with `-`; `REPO` 1–100 of `[A-Za-z0-9._-]` after one trailing `.git` is dropped, not `.`/`..`. A refusal (`InvalidGitHubRepo`) shows the input cut and escaped. `full_name()`, `eq_ignore_case(owner, repo)`.
+
 ### Token Resolution
 
 `resolve_github_token()` implements the 5-source token resolution chain (see above).
@@ -418,6 +423,7 @@ Wraps [octocrab](https://docs.rs/octocrab/0.54) with methods for:
 | Method                        | Description                                          | API Endpoint |
 |-------------------------------|------------------------------------------------------|-------------|
 | `get_pull_request()`          | Fetch PR metadata                                    | [`GET /repos/{owner}/{repo}/pulls/{pull_number}`](https://docs.github.com/en/rest/pulls/pulls#get-a-pull-request) |
+| `get_repository()`            | `RepoMeta` (canonical `full_name`, `private`, `default_branch`); `None` on 404; a missing or invalid field is an error | [`GET /repos/{owner}/{repo}`](https://docs.github.com/en/rest/repos/repos#get-a-repository) |
 | `get_release_by_tag()`        | Fetch release by tag, returns `None` on 404          | [`GET /repos/{owner}/{repo}/releases/tags/{tag}`](https://docs.github.com/en/rest/releases/releases#get-a-release-by-tag-name) |
 | `get_latest_stable_release()` | Latest non-prerelease, non-draft release             | [`GET /repos/{owner}/{repo}/releases/latest`](https://docs.github.com/en/rest/releases/releases#get-the-latest-release) |
 | `get_previous_stable_release()` | Second stable release                              | [`GET /repos/{owner}/{repo}/releases`](https://docs.github.com/en/rest/releases/releases#list-releases) (filtered) |
@@ -431,6 +437,7 @@ The shared `get_nth_release(owner, repo, index, stable_only)` method underpins t
 - **`PullRequest`** — number, title, base/head branches, URL
 - **`Release`** — tag name, assets list, prerelease/draft flags
 - **`ReleaseAsset`** — name, download URL, size
+- **`RepoMeta`** — canonical `full_name` (`GitHubRepo`), `private`, `default_branch` (a valid branch name)
 
 ## Commands Module
 
@@ -620,7 +627,7 @@ All errors use the `Error` enum derived with [thiserror](https://docs.rs/thiserr
 
 | Variant                    | Description                                   |
 |----------------------------|-----------------------------------------------|
-| `GitHub(octocrab::Error)`  | GitHub API errors (rate limit, auth, network)  |
+| `GitHub(octocrab::Error)`  | GitHub API errors (rate limit, auth, network); an HTTP error shows its status and GitHub's message |
 | `Git(String)`              | Git command failures                           |
 | `Build(String)`            | Build process failures                         |
 | `Config(String)`           | Invalid configuration                          |
