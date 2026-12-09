@@ -82,7 +82,7 @@ which = "8"
 # FIFO swapped in for it cannot block the open. "system": `uname`, the
 # host name a site lock's holder records.
 # https://docs.rs/rustix/1 — SemVer stable since 1.0
-rustix = { version = "1.1.6", features = ["process", "fs", "system"] }
+rustix = { version = "1.1.6", features = ["process", "fs", "system", "termios"] }
 
 # Progress indicators
 # https://docs.rs/indicatif/0.18 — pre-1.0, 0.18.x is compatible range

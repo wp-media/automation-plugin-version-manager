@@ -84,6 +84,7 @@ dependencies = [
  "indicatif",
  "openssl",
  "rusqlite",
+ "rustix",
  "self-replace",
  "semver",
  "serde",
