@@ -1408,7 +1408,7 @@ PLUGINS group): the zips', then the build's.
   `<GIT_REF>` resolved in that repository (e.g. an advisory fork's PR),
   never cached. A `release:` ref is `invalid_input` before the inventory
   or any site (`--dry-run` included). The output starts with `Source
-  wp-rocket · pr:3 (repo: <o/r>; built after confirmation; not cached)`;
+  wp-rocket · PR #3 (repo: <o/r>; built after confirmation; not cached)`;
   `Reference:` ends ` (repo: <o/r as typed>)`, `Build complete:` ` (repo:
   <canonical>)`, `Source: not cached (other repository)`; the run log's
   `build:` line ends ` repo '<o/r>'`. A repository of the registry

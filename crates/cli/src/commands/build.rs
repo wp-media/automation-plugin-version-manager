@@ -54,7 +54,8 @@ pub use approval::BuildFailure;
     release:v5.6.8    Download pre-built assets from a specific GitHub Release
 
   PRs (fork, closed or merged too) build from GitHub's refs/pull/<N>/head at
-  the PR's head commit; a fork PR asks first (see --trust-fork).
+  the PR's head commit; a fork PR of another owner asks first (see
+  --trust-fork).
 
 \x1b[1;4mSpecial Keywords (tags):\x1b[0m
 
@@ -99,12 +100,12 @@ pub use approval::BuildFailure;
   files marked assume-unchanged/skip-worktree are built as committed
   (warning); only committed .gitattributes rules apply to line endings.
 
-  Trust: a clone whose 'origin' is missing or is not the plugin's GitHub
-  repository, or whose built commit is the tip of a branch tracking a PR
-  ref or a remote that is not the plugin's repository, asks first (see
-  --trust-fork). For gh pr checkout of a fork PR, which applies depends on
-  the PR: if the fork is already a remote or the PR allows edits by
-  maintainers, gh tracks the fork's remote, otherwise refs/pull/N/head;
+  Trust: a clone whose 'origin' is missing or is not a repository of the
+  plugin's owner on github.com, or whose built commit is the tip of a
+  branch tracking a PR ref or a remote that is not such a repository, asks
+  first (see --trust-fork). For gh pr checkout of a fork PR, which applies
+  depends on the PR: if the fork is already a remote or the PR allows edits
+  by maintainers, gh tracks the fork's remote, otherwise refs/pull/N/head;
   both ask.
   Not detected: fork code fetched without tracking, merged into another
   branch, checked out detached, or an older commit of a PR branch.
@@ -112,6 +113,12 @@ pub use approval::BuildFailure;
   Examples:
     apvm build wp-rocket HEAD ./out --repo ~/src/wp-rocket
     apvm build backwpup HEAD --repo . --uncommitted
+
+\x1b[1;4mOther GitHub repository (--from-repo <OWNER/REPO>):\x1b[0m
+
+  Builds <GIT_REF> (PR, branch, tag or commit; not a release) from that
+  repository; never cached. Asks first unless the plugin's owner owns it
+  (see --trust-fork).
 ")]
 pub struct BuildArgs {
     /// What to build: the plugin, the git reference, `--ver`,

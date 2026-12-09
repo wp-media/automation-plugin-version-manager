@@ -859,7 +859,7 @@ identity (see the probe under `apvm site`). Full reference:
   +uncommitted]`. `--from-repo <OWNER/REPO>` (needs `<PLUGIN>`; conflicts
   with `--repo`) builds from another GitHub repository as `apvm build
   --from-repo` does: a `release:` ref is `invalid_input` before any site;
-  shown as `Source   wp-rocket · pr:3 (repo: <o/r>; built after
+  shown as `Source   wp-rocket · PR #3 (repo: <o/r>; built after
   confirmation; not cached)`; another owner's repository asks as a fork
   PR does (or `--trust-fork`); not found: `invalid_input`; the run log's
   `build:` line ends ` repo '<o/r>'`. A `--ver` the
@@ -1100,7 +1100,7 @@ token never breaks a public build's clone.
 | `Error: Repository <o/r> is not <registry>'s own code; re-run with --trust-fork to build it` / `Code from <o/r> was not approved; nothing was built (…)` (`build --from-repo`, `wp install --from-repo`: `not_approved`) | Another owner's repository and nobody could approve it (no terminal; `-y` never does), or you answered anything but `y`/`yes`. Nothing was cloned or run. Pass `--trust-fork` only if you trust that code. |
 | `Error: Repository <o/r> changed since you approved it (abc1234 → def5678); run the command again` (`not_approved`) | The ref got a new push between your yes and the build; nothing unapproved was built. Re-run and review the new commit. |
 | `Error: Repository '<o/r>' was not found on GitHub: check the name; a private repository needs a GitHub token with access to it` (`--from-repo`; `wp install`: `invalid_input`) | Typo, or a private repository (e.g. an advisory fork) your token can't read, or a published advisory's deleted fork. Check the name and the token (`apvm config get token`, `gh auth status`). |
-| `Error: '<ref>' is a release: a build from another repository (<o/r>) can't download prebuilt release assets; …` / `Repository '<o/r>' is the <plugin> project's own repository: drop --from-repo to build from it` (`invalid_input`) | `--from-repo` builds source only; and the registry repository is built without it. |
+| `Error: '<ref>' is a release: a build from another repository (<o/r>) can't download prebuilt release assets; …` / `Repository '<o/r>' is the <plugin> project's own repository: drop --from-repo to build from it` (`wp install`: `invalid_input`) | `--from-repo` builds source only; and the registry repository is built without it. |
 | `Error: Git error: PR #N comes from a fork and its head commit is unknown; a fork PR builds only the commit it was resolved at, so it is not built` / `Git error: <ref> of <o/r> resolved to no full commit SHA; …` (`--from-repo`) | GitHub gave no full commit for the fork PR (or the other repository's ref), so it can't be pinned (nor approved for one commit); refused before anything is asked, cloned or run, `--trust-fork` included. Retry later; if it persists, check the PR on GitHub. |
 | `Error: PR #N changed since you approved it (abc1234 → def5678); run the command again` | The PR got a new push between your yes and the build; nothing unapproved was built. Re-run and review the new commit. |
 | `Error: Git error: PR #N: the fetched refs/pull/N/head doesn't contain resolved commit <sha> (the PR was pushed to, or GitHub hasn't updated the ref yet); …` | The fork PR got a new push between resolving (and approving) and fetching, or GitHub's ref still lags behind its API; nothing was built. Re-run to resolve it again (and review a new head). (A same-repo PR builds the fetched head with a `⚠ PR #N moved …` warning instead.) |
