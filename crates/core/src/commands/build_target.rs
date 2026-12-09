@@ -131,14 +131,6 @@ impl BuildTarget {
         trust::strips_credentials(resolved) || self.other_repo.as_ref().is_some_and(|o| !o.trusted)
     }
 
-    /// Whether every checkout is pinned to the resolved commit (plan S11):
-    /// for another repository, whose approval binds that commit; a branch
-    /// or tag of the registry repository may move between resolving and
-    /// fetching.
-    pub(crate) fn pins_checkout(&self) -> bool {
-        self.other_repo.is_some()
-    }
-
     /// The canonical `owner/repo` of another repository, for
     /// `BuildOutput::from_repo`; `None` for a registry build.
     pub(crate) fn other_repo_name(&self) -> Option<String> {
@@ -354,11 +346,10 @@ mod tests {
     }
 
     #[test]
-    fn another_repository_is_never_cached_and_always_pinned() {
+    fn another_repository_is_never_cached_and_named() {
         let registry = BuildTarget::registry(&project(false, false));
         assert!(registry.caches(&resolved(false)));
         assert!(!registry.caches(&resolved(true)), "untrusted fork PR");
-        assert!(!registry.pins_checkout());
         assert_eq!(registry.other_repo_name(), None);
         for trusted in [true, false] {
             let mut other = registry.clone();
@@ -367,7 +358,6 @@ mod tests {
                 trusted,
             });
             assert!(!other.caches(&resolved(false)), "trusted: {trusted}");
-            assert!(other.pins_checkout());
             assert_eq!(other.other_repo_name().as_deref(), Some("o/r"));
         }
     }

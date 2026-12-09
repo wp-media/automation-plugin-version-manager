@@ -128,12 +128,25 @@ pub(crate) fn refuse_unpinned_target(resolved: &ResolvedRef, target: &BuildTarge
     if resolved.commit_sha.as_deref().is_some_and(is_full_sha) {
         return Ok(());
     }
-    Err(Error::Git(format!(
+    Err(unpinned(&resolved.source.description(), other))
+}
+
+/// The [`Error::Git`] for a reference of `other` without a full commit
+/// SHA: nothing binds it, so it is never built. The one text for the
+/// early refusal ([`refuse_unpinned_target`]) and the checkout's
+/// defense-in-depth checks.
+///
+/// # Arguments
+///
+/// * `what` - The reference, described (`branch 'x'`, `PR #7`; escaped)
+/// * `other` - The repository being built
+pub(crate) fn unpinned(what: &str, other: &OtherRepo) -> Error {
+    Error::Git(format!(
         "{} of {} resolved to no full commit SHA; a build from another repository builds \
          only the commit its reference resolves to, so it is not built",
-        apvm_sites::printable(&resolved.source.description()),
+        apvm_sites::printable(what),
         other.full_name
-    )))
+    ))
 }
 
 /// The workspace `target` is cloned into, with the git token only for a

@@ -10,14 +10,12 @@ use crate::cache_status::CacheStatus;
 use crate::commands::build_target::BuildTarget;
 use crate::commands::cache;
 use crate::commands::checked_out::{self, CheckedOut, Delivery, build_checked_out};
+use crate::commands::checkout::{checkout_resolved_on, unpinned_fork};
 use crate::commands::from_repo;
 use crate::commands::local_build::{self, LocalOrigin, LocalSource};
 use crate::commands::trust::{self, ForkApproval, ensure_fork_approved};
 use crate::error::{Error, Result};
-use crate::git::{
-    BuildWorkspace, GitHubRepo, RefResolver, RefSource, RemoteGit, Repository, ResolvedRef,
-    expand_commit, is_full_sha,
-};
+use crate::git::{GitHubRepo, RefResolver, RefSource, RemoteGit, ResolvedRef, is_full_sha};
 use crate::github::client::{download_asset_owned, pr_fetch_error};
 use crate::github::{GitHubClient, ReleaseAsset};
 use crate::projects::{Project, ProjectRegistry};
@@ -659,292 +657,6 @@ pub(super) fn ensure_safe_version(project: &str, version: &str) -> Result<()> {
 /// fail the whole cache-warm for the release's assets.
 fn storable_version(version: &str) -> Option<String> {
     is_safe_version(version).then(|| version.to_string())
-}
-
-/// Check out exactly what `resolved` names in a fresh clone.
-///
-/// A bare `git checkout <name>` prefers a tag over a same-named branch that
-/// exists only on origin, so `branch:v1.0` would build tag `v1.0`'s commit.
-/// Branches and tags are therefore checked out by their fully qualified
-/// refs. A commit is first expanded among the clone's commit objects (never
-/// refs): its pre-clone resolution trusts the input unverified when the
-/// GitHub API is unavailable, and `git checkout deadbeef` would otherwise
-/// build a branch or tag of that name. A PR is checked out from
-/// `refs/pull/<N>/head`, never by its head branch name
-/// ([`checkout_pull_request`]). Commit and PR checkouts are verified
-/// ([`Repository::verify_head`]); a registry branch or tag may
-/// legitimately move between resolving and fetching, so it is not pinned.
-///
-/// With `pinned` (another repository, plan S11) **every** checkout is
-/// pinned to the resolved commit and verified: a branch, tag or commit by
-/// [`checkout_pinned`], any PR (same-repo or not) without the moved-tip
-/// fallback ([`PrPin::OtherRepo`]); a missing or unknown commit is an
-/// error, never the moved tip.
-///
-/// # Arguments
-///
-/// * `workspace` - The workspace holding the cloned (and fetched) repository
-///   (its token authenticates the PR fetch)
-/// * `resolved` - The reference resolved before cloning
-/// * `pinned` - Pin every kind of ref to its resolved commit
-/// * `reporter` - Receives the warning when a same-repo PR moved
-///
-/// # Errors
-///
-/// [`Error::Git`] when the repository is not cloned, the ref is missing,
-/// the checkout fails, HEAD is not the commit to build, or (pinned) the
-/// resolved commit is unknown or not in the clone.
-async fn checkout_resolved_on(
-    workspace: &BuildWorkspace,
-    resolved: &ResolvedRef,
-    pinned: bool,
-    reporter: &dyn ProgressReporter,
-) -> Result<()> {
-    let repo = workspace.cloned_repository("checkout_resolved()")?;
-    match &resolved.source {
-        RefSource::PullRequest(number) => {
-            let head_sha = resolved.commit_sha.as_deref();
-            let pin = PrPin::of(resolved.fork.is_some(), pinned);
-            checkout_pull_request(workspace, *number, head_sha, pin, reporter).await
-        }
-        _ if pinned => checkout_pinned(repo, resolved).await,
-        RefSource::Branch(_) => repo.checkout_origin_branch(&resolved.git_ref).await,
-        RefSource::Tag(_) => repo.checkout_tag(&resolved.git_ref).await,
-        RefSource::Commit(_) => {
-            let full_sha = expand_commit(repo.path(), &resolved.git_ref).await?;
-            repo.checkout_detached(&full_sha).await?;
-            repo.verify_head(&full_sha).await
-        }
-        // Releases are downloaded, never cloned; kept total for safety.
-        RefSource::Release(_) => repo.checkout(&resolved.git_ref).await,
-    }
-}
-
-/// Check out the resolved commit of a branch, tag or commit of another
-/// repository detached, and verify HEAD (plan S11): the approval binds
-/// that commit, so a ref that moved since it was resolved builds the
-/// resolved commit when the clone still has it, and fails otherwise.
-///
-/// # Arguments
-///
-/// * `repo` - The clone, fetched
-/// * `resolved` - The reference resolved before cloning
-///
-/// # Errors
-///
-/// [`Error::Git`] when the resolved commit is unknown ([`pinned_sha`]),
-/// not in the clone ([`moved_since_resolved`]), or HEAD ends elsewhere.
-async fn checkout_pinned(repo: &Repository, resolved: &ResolvedRef) -> Result<()> {
-    let sha = pinned_sha(resolved)?;
-    if !repo.has_commit(sha).await? {
-        return Err(moved_since_resolved(resolved, sha));
-    }
-    repo.checkout_detached(sha).await?;
-    repo.verify_head(sha).await
-}
-
-/// The full commit SHA a pinned checkout builds: `resolved`'s commit.
-///
-/// # Arguments
-///
-/// * `resolved` - The reference resolved before cloning
-///
-/// # Errors
-///
-/// [`Error::Git`] when the commit is unknown or not a full SHA (never
-/// built: nothing binds it).
-fn pinned_sha(resolved: &ResolvedRef) -> Result<&str> {
-    match resolved.commit_sha.as_deref() {
-        Some(sha) if is_full_sha(sha) => Ok(sha),
-        _ => Err(Error::Git(format!(
-            "{} of another repository has no resolved commit; such a build builds only the \
-             commit its reference resolves to, so it is not built",
-            apvm_sites::printable(&resolved.source.description())
-        ))),
-    }
-}
-
-/// The [`Error::Git`] for a pinned ref whose resolved commit `sha` the
-/// clone lacks: it moved (e.g. a force push) since it was resolved.
-///
-/// # Arguments
-///
-/// * `resolved` - The reference resolved before cloning
-/// * `sha` - Its resolved full commit SHA
-fn moved_since_resolved(resolved: &ResolvedRef, sha: &str) -> Error {
-    Error::Git(format!(
-        "{} moved since it was resolved: the clone doesn't contain resolved commit {}; a \
-         build from another repository builds only the commit it was resolved (and \
-         approved) at: re-run to resolve it again",
-        apvm_sites::printable(&resolved.source.description()),
-        short_sha(sha)
-    ))
-}
-
-/// Why a PR checkout is pinned to its resolved head, with no fallback to
-/// the fetched tip when that head is gone.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PrPin {
-    /// A fork PR (trusted owner or not): its approval binds the head.
-    Fork,
-    /// Any PR of another repository (plan S11).
-    OtherRepo,
-}
-
-impl PrPin {
-    /// The pin of a PR from a fork (`is_fork`) or in another repository
-    /// (`pinned`); `None` for a same-repo PR of the registry repository.
-    ///
-    /// # Arguments
-    ///
-    /// * `is_fork` - Whether the PR comes from a fork
-    /// * `pinned` - Whether the build pins every checkout
-    fn of(is_fork: bool, pinned: bool) -> Option<Self> {
-        match (is_fork, pinned) {
-            (true, _) => Some(Self::Fork),
-            (false, true) => Some(Self::OtherRepo),
-            (false, false) => None,
-        }
-    }
-
-    /// What builds only its resolved head, for messages.
-    fn subject(self) -> &'static str {
-        match self {
-            Self::Fork => "a fork PR",
-            Self::OtherRepo => "a PR of another repository",
-        }
-    }
-}
-
-/// Check out PR `number` detached, from `refs/pull/<N>/head` (which GitHub
-/// keeps on the base repo for every PR: fork or not, open, closed or
-/// merged, branch deleted or not), and verify HEAD.
-///
-/// Fetches the head ref ([`BuildWorkspace::fetch_pull_request`]), picks the
-/// commit ([`pull_request_target`]), checks it out and verifies HEAD is that
-/// commit, so nothing is built from a lookalike.
-///
-/// # Arguments
-///
-/// * `workspace` - The workspace holding the cloned repository
-/// * `number` - The PR number
-/// * `head_sha` - The PR's head commit as resolved (and, for a fork,
-///   approved), when known
-/// * `pin` - Why the PR builds only `head_sha` (`None`: a same-repo PR of
-///   the registry repository, which may fall back to the fetched tip)
-/// * `reporter` - Receives the warning when a same-repo PR moved
-///
-/// # Errors
-///
-/// [`Error::Git`] when the fetch or checkout fails, when a pinned PR's
-/// `head_sha` is not available (never build an unapproved commit), or when
-/// HEAD is not the picked commit.
-async fn checkout_pull_request(
-    workspace: &BuildWorkspace,
-    number: u64,
-    head_sha: Option<&str>,
-    pin: Option<PrPin>,
-    reporter: &dyn ProgressReporter,
-) -> Result<()> {
-    workspace.fetch_pull_request(number).await?;
-    let repo = workspace.cloned_repository("checkout_pull_request()")?;
-    let target = pull_request_target(repo, number, head_sha, pin, reporter).await?;
-    repo.checkout_detached(&target).await?;
-    repo.verify_head(&target).await
-}
-
-/// The commit to build for PR `number` once its head ref is fetched:
-/// `head_sha` when the clone has it; otherwise, for an unpinned same-repo
-/// PR only, the fetched head (`refs/apvm/pull/<N>`), with a
-/// [`BuildEvent::Warning`] when `head_sha` was known (the PR moved since
-/// it was resolved, or GitHub's ref lags behind its API). A pinned PR (any
-/// fork PR, trusted owner or not, and any PR of another repository)
-/// builds only its resolved head: a missing or unknown one is an error.
-///
-/// # Arguments
-///
-/// * `repo` - The clone, with the PR's head ref fetched
-/// * `number` - The PR number
-/// * `head_sha` - The PR's head commit as resolved, when known
-/// * `pin` - Why the PR builds only `head_sha`, if it does
-/// * `reporter` - Receives the warning
-///
-/// # Returns
-///
-/// The full SHA to check out.
-///
-/// # Errors
-///
-/// [`Error::Git`] when `head_sha` is not a full SHA, when a pinned PR's
-/// `head_sha` is unknown or missing from the clone (its approval is bound
-/// to that commit; an unpinned head is never built), or when the fetched
-/// ref names no commit.
-async fn pull_request_target(
-    repo: &Repository,
-    number: u64,
-    head_sha: Option<&str>,
-    pin: Option<PrPin>,
-    reporter: &dyn ProgressReporter,
-) -> Result<String> {
-    // Defense in depth: `execute` already refused this
-    // (`refuse_unpinned_fork`, `refuse_unpinned_target`).
-    if let (Some(pin), None) = (pin, head_sha) {
-        return Err(unpinned_pr(number, pin));
-    }
-    if let Some(sha) = head_sha {
-        if repo.has_commit(sha).await? {
-            return Ok(sha.to_string());
-        }
-        if let Some(pin) = pin {
-            return Err(Error::Git(format!(
-                "PR #{number}: the fetched refs/pull/{number}/head doesn't contain resolved \
-                 commit {} (the PR was pushed to, or GitHub hasn't updated the ref yet); {} \
-                 builds only the commit it was resolved and approved at: re-run to resolve \
-                 it again",
-                short_sha(sha),
-                pin.subject()
-            )));
-        }
-    }
-    let tip = repo.commit_of(&Repository::pull_head_ref(number)).await?;
-    if head_sha.is_some() {
-        reporter.report(&BuildEvent::Warning(format!(
-            "PR #{number} moved since it was resolved; building its current head {}",
-            short_sha(&tip)
-        )));
-    }
-    Ok(tip)
-}
-
-/// The [`Error::Git`] for pinned PR `number` whose head commit is
-/// unknown: it can't be pinned, so it is never built.
-///
-/// # Arguments
-///
-/// * `number` - The PR number
-/// * `pin` - Why it is pinned
-fn unpinned_pr(number: u64, pin: PrPin) -> Error {
-    match pin {
-        PrPin::Fork => unpinned_fork(number),
-        PrPin::OtherRepo => Error::Git(format!(
-            "PR #{number} of another repository has no known head commit; {} builds only \
-             the commit it was resolved at, so it is not built",
-            pin.subject()
-        )),
-    }
-}
-
-/// The [`Error::Git`] for fork PR `number` whose head commit is unknown:
-/// it can't be pinned, so it is never built.
-///
-/// # Arguments
-///
-/// * `number` - The PR number
-fn unpinned_fork(number: u64) -> Error {
-    Error::Git(format!(
-        "PR #{number} comes from a fork and its head commit is unknown; a fork PR \
-         builds only the commit it was resolved at, so it is not built"
-    ))
 }
 
 /// Refuse a fork PR (trusted owner or not) whose head commit is unknown
@@ -1596,7 +1308,8 @@ impl<'a> BuildCommand<'a> {
             // A cache hit never builds, so no source rewrite happens.
             version_override: None,
             local: None,
-            from_repo: target.other_repo_name(),
+            // Another repository never gets here (returned `None` above).
+            from_repo: None,
         })
     }
 
@@ -1832,7 +1545,7 @@ impl<'a> BuildCommand<'a> {
 
         // Checkout the resolved ref (by its exact kind, never a lookalike;
         // commits and PRs verified), before any cache reuse or build step.
-        checkout_resolved_on(&workspace, &resolved, target.pins_checkout(), reporter).await?;
+        checkout_resolved_on(&workspace, &resolved, target.other_repo.as_ref(), reporter).await?;
 
         // Commit SHA after checkout — authoritative record of what was built.
         let (commit, commit_short) = repo.get_head_commit_pair().await?;
@@ -2710,9 +2423,11 @@ mod from_repo_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Moved out of the parent with the checkout code (`commands::checkout`).
     use crate::build::BuildContext;
     use crate::build::plugins::{BuildArtifact, Builder, VersionRequirement};
     use crate::build::progress::{BuildStep, NullReporter};
+    use crate::git::{BuildWorkspace, Repository};
     use crate::projects::Project;
     use std::path::PathBuf;
     use tempfile::TempDir;
@@ -2733,7 +2448,7 @@ mod tests {
         resolved: &ResolvedRef,
         reporter: &dyn ProgressReporter,
     ) -> Result<()> {
-        checkout_resolved_on(workspace, resolved, false, reporter).await
+        checkout_resolved_on(workspace, resolved, None, reporter).await
     }
 
     impl BuildCommand<'_> {

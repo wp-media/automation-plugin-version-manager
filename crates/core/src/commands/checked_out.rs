@@ -570,6 +570,18 @@ mod tests {
     }
 
     #[test]
+    fn missing_files_lists_what_is_not_a_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("plugin.php"), "x").unwrap();
+        std::fs::create_dir(dir.path().join("dir.php")).unwrap();
+
+        let missing = missing_files(dir.path(), &["plugin.php", "dir.php", "gone.php"]);
+
+        assert_eq!(missing, ["dir.php", "gone.php"]);
+        assert!(missing_files(dir.path(), &["plugin.php"]).is_empty());
+    }
+
+    #[test]
     fn a_pinned_version_is_rewritten_and_reported() {
         let workspace = workspace_with_source();
         let mut builder = FakeBuilder::new(VersionRequirement::Optional);

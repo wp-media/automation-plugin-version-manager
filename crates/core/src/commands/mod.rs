@@ -4,6 +4,7 @@ mod build;
 mod build_target;
 mod cache;
 mod checked_out;
+mod checkout;
 mod from_repo;
 mod local_build;
 pub(crate) mod trust;

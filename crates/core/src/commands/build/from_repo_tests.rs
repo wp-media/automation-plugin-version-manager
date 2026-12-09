@@ -12,11 +12,12 @@ use apvm_config::Config;
 use apvm_storage::{ArtifactStore, BuildMetadata, BuildSource, SourceArtifact};
 use tempfile::TempDir;
 
-use super::{BuildCommand, BuildRequest, PrPin, checkout_resolved_on, pinned_sha};
+use super::{BuildCommand, BuildRequest};
 use crate::build::plugins::{BuildArtifact, Builder, VersionRequirement};
 use crate::build::progress::{BuildEvent, BuildPhase, BuildStep, ProgressReporter};
 use crate::build::{ArtifactOrigin, BuildContext};
 use crate::commands::build_target::{BuildTarget, OtherRepo};
+use crate::commands::checkout::{PrPin, checkout_resolved_on, pinned_sha};
 use crate::commands::trust::ForkApproval;
 use crate::error::{Error, Result};
 use crate::git::testutil::{file_url, git, git_stdout, make_bare_remote_repo, set_pull_head};
@@ -565,6 +566,14 @@ async fn a_same_repo_pr_of_a_trusted_repository_builds_its_resolved_head() {
 // Pinned checkouts (plan S11), past the gates
 // ---------------------------------------------------------------------------
 
+/// The other repository `o/r` (untrusted) a pinned checkout builds.
+fn other_repo() -> OtherRepo {
+    OtherRepo {
+        full_name: "o/r".to_string(),
+        trusted: false,
+    }
+}
+
 /// A cloned and fetched workspace of `origin`.
 async fn cloned(origin: &TempDir) -> BuildWorkspace {
     let workspace = BuildWorkspace::new("test", &file_url(origin), None).unwrap();
@@ -622,9 +631,14 @@ async fn a_branch_that_moved_after_it_was_resolved_is_refused() {
     let workspace = cloned(&origin).await;
     let branch = resolved(RefSource::Branch("main".into()), "main", Some(&approved));
 
-    let err = checkout_resolved_on(&workspace, &branch, true, &Recorder::default())
-        .await
-        .expect_err("pinned");
+    let err = checkout_resolved_on(
+        &workspace,
+        &branch,
+        Some(&other_repo()),
+        &Recorder::default(),
+    )
+    .await
+    .expect_err("pinned");
 
     assert_eq!(
         err.to_string(),
@@ -636,7 +650,7 @@ async fn a_branch_that_moved_after_it_was_resolved_is_refused() {
         )
     );
     // Control: unpinned (a registry build), the moved tip is checked out.
-    checkout_resolved_on(&workspace, &branch, false, &Recorder::default())
+    checkout_resolved_on(&workspace, &branch, None, &Recorder::default())
         .await
         .unwrap();
     let head = workspace.repository().get_head_commit().await.unwrap();
@@ -655,9 +669,14 @@ async fn a_pinned_branch_or_tag_builds_its_resolved_commit_even_behind_the_tip()
     ] {
         let reference = resolved(source.clone(), "x", Some(&old));
 
-        checkout_resolved_on(&workspace, &reference, true, &Recorder::default())
-            .await
-            .unwrap();
+        checkout_resolved_on(
+            &workspace,
+            &reference,
+            Some(&other_repo()),
+            &Recorder::default(),
+        )
+        .await
+        .unwrap();
 
         let repo = workspace.repository();
         assert_eq!(repo.get_head_commit().await.unwrap(), old, "{source:?}");
@@ -674,7 +693,7 @@ async fn a_same_repo_pr_force_pushed_after_approval_is_refused_when_pinned() {
     let pr = resolved(RefSource::PullRequest(7), "feature", Some(&approved));
     let reporter = Recorder::default();
 
-    let err = checkout_resolved_on(&workspace, &pr, true, &reporter)
+    let err = checkout_resolved_on(&workspace, &pr, Some(&other_repo()), &reporter)
         .await
         .expect_err("pinned");
 
@@ -704,23 +723,35 @@ async fn a_pinned_pr_or_ref_without_a_commit_is_never_checked_out() {
     let before = workspace.repository().get_head_commit().await.unwrap();
 
     let pr = resolved(RefSource::PullRequest(7), "feature", None);
-    let err = checkout_resolved_on(&workspace, &pr, true, &Recorder::default())
+    let err = checkout_resolved_on(&workspace, &pr, Some(&other_repo()), &Recorder::default())
         .await
         .expect_err("unknown head");
     assert!(
         err.to_string()
-            .contains("PR #7 of another repository has no known head commit"),
+            .contains("PR #7 of o/r resolved to no full commit SHA"),
         "{err}"
     );
     for commit in [None, Some("abc1234")] {
         let branch = resolved(RefSource::Branch("main".into()), "main", commit);
-        let err = checkout_resolved_on(&workspace, &branch, true, &Recorder::default())
-            .await
-            .expect_err("unknown commit");
-        assert!(err.to_string().contains("has no resolved commit"), "{err}");
+        let err = checkout_resolved_on(
+            &workspace,
+            &branch,
+            Some(&other_repo()),
+            &Recorder::default(),
+        )
+        .await
+        .expect_err("unknown commit");
+        assert!(
+            err.to_string()
+                .contains("branch 'main' of o/r resolved to no full commit SHA"),
+            "{err}"
+        );
     }
     let release = resolved(RefSource::Release("v1".into()), "v1", None);
-    assert!(pinned_sha(&release).is_err(), "a release is never pinned");
+    assert!(
+        pinned_sha(&release, &other_repo()).is_err(),
+        "a release is never pinned"
+    );
     assert_eq!(
         workspace.repository().get_head_commit().await.unwrap(),
         before,
@@ -730,10 +761,14 @@ async fn a_pinned_pr_or_ref_without_a_commit_is_never_checked_out() {
 
 #[test]
 fn prs_are_pinned_for_forks_and_other_repositories() {
-    assert_eq!(PrPin::of(false, false), None);
-    assert_eq!(PrPin::of(true, false), Some(PrPin::Fork));
-    assert_eq!(PrPin::of(true, true), Some(PrPin::Fork));
-    assert_eq!(PrPin::of(false, true), Some(PrPin::OtherRepo));
+    let other = other_repo();
+    assert_eq!(PrPin::of(false, None), None);
+    assert_eq!(PrPin::of(true, None), Some(PrPin::Fork));
+    assert_eq!(PrPin::of(true, Some(&other)), Some(PrPin::Fork));
+    assert_eq!(
+        PrPin::of(false, Some(&other)),
+        Some(PrPin::OtherRepo(&other))
+    );
 }
 
 #[tokio::test]

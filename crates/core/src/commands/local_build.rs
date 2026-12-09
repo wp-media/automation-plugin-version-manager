@@ -28,9 +28,6 @@ use crate::build::progress::{BuildEvent, BuildPhase, ProgressReporter};
 use crate::commands::build::{BuildOutput, BuildRequest, branch_label, short_sha, variants_built};
 use crate::commands::cache;
 use crate::commands::checked_out::{self, Built, CheckedOut, Delivery, build_checked_out};
-// Only its unit test here uses it: `ensure_identity` moved to `checked_out`.
-#[cfg(test)]
-use crate::commands::checked_out::missing_files;
 use crate::commands::trust::{ForkApproval, approves, ensure_local_approved};
 use crate::error::{Error, Result};
 use crate::git::{BuildWorkspace, LocalRef, LocalRepo, LocalTrust, Overlay, ResolvedRef};
@@ -634,18 +631,6 @@ mod tests {
             );
             assert!(!message.contains('\u{1b}'), "escaped: {message}");
         }
-    }
-
-    #[test]
-    fn missing_files_lists_what_is_not_a_regular_file() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("plugin.php"), "x").unwrap();
-        std::fs::create_dir(dir.path().join("dir.php")).unwrap();
-
-        let missing = missing_files(dir.path(), &["plugin.php", "dir.php", "gone.php"]);
-
-        assert_eq!(missing, ["dir.php", "gone.php"]);
-        assert!(missing_files(dir.path(), &["plugin.php"]).is_empty());
     }
 
     #[test]
