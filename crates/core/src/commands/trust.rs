@@ -4,22 +4,26 @@
 //! Building runs the repository's own scripts (`composer install`, npm
 //! scripts, `bin/build-zip.sh`) on this machine with the user's permissions.
 //! Registry repositories (and their same-repo PRs, branches, tags and
-//! commits) are trusted; a fork PR ([`ensure_fork_approved`]) and an
+//! commits) are trusted, and so is every other `github.com` repository of
+//! the registry repository's owner ([`is_trusted_owner`], plan S16): a fork
+//! PR whose head repository it owns ([`mark_trusted_owner`]) and a local
+//! clone of one. Any other fork PR ([`ensure_fork_approved`]) and an
 //! untrusted local repository ([`ensure_local_approved`], see
 //! [`LocalRepo::trust`](crate::git::LocalRepo::trust)) are not, so they are
 //! built only when the caller approved them ([`ForkApproval`]), and then
 //! without the credential variables in the build commands' environment
 //! ([`CREDENTIAL_ENV_VARS`]).
 //!
-//! Approved untrusted builds must never be stored in the artifact cache
-//! (enforced once they can build: plan P1.6): the cache is keyed by
-//! project, commit and version only, so a stored fork build could later be
-//! served as `commit:<sha>` (no fork, no gate) or reused, unapproved.
+//! Approved untrusted builds are never stored in the artifact cache: the
+//! cache is keyed by project, commit and version only, so a stored fork
+//! build could later be served as `commit:<sha>` (no fork, no gate) or
+//! reused, unapproved.
 //!
 //! Approvals are never stored: each request carries its own.
 
 use crate::error::{Error, Result};
 use crate::git::{ForkInfo, LocalTrust, RefSource, ResolvedRef, is_full_sha};
+use crate::projects::Project;
 
 /// Environment variables removed from the build commands of untrusted code
 /// (`BuildRunner::without_env`): well-known credentials such scripts could
@@ -45,15 +49,16 @@ pub(crate) const CREDENTIAL_ENV_VARS: [&str; 8] = [
 ];
 
 /// Whether, and for which commit, the caller approves building code that
-/// does not come from the project's registry repository: a fork PR, or an
-/// untrusted local repository (`--repo`).
+/// does not come from the registry repository's owner: a fork PR whose
+/// head repository another owner holds, or an untrusted local repository
+/// (`--repo`).
 ///
 /// Set on [`BuildRequest`](crate::BuildRequest) with `.fork_approval(..)`;
 /// checked by the build pipeline before the cache and before anything is
-/// cloned or run. Code from the registry repository needs none.
-/// [`WarmRequest`](crate::WarmRequest) keeps the setter for API
-/// compatibility only: a fork PR warm is always refused with
-/// [`Error::Cache`] (fork builds are never cached).
+/// cloned or run. Code from any `github.com` repository of the registry
+/// owner (plan S16) needs none. [`WarmRequest`](crate::WarmRequest) keeps
+/// the setter for API compatibility only: an untrusted fork PR warm is
+/// always refused with [`Error::Cache`] (such builds are never cached).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum ForkApproval {
     /// Not approved (default): such a build fails with
@@ -74,9 +79,11 @@ pub enum ForkApproval {
 /// Refuse a fork PR the caller did not approve (see [`ForkApproval`]).
 ///
 /// Pure: decides from the resolved reference alone. A reference without
-/// [`ResolvedRef::fork`] (same-repo PR, branch, tag, commit, release) always
-/// passes; a deleted fork or unknown repository ids are a fork already
-/// (fail closed when resolving).
+/// [`ResolvedRef::fork`] (same-repo PR, branch, tag, commit, release) or
+/// with a fork of the registry owner ([`ForkInfo::trusted_owner`], set by
+/// the build right after resolving) always passes; a deleted fork or unknown
+/// repository ids are an untrusted fork already (fail closed when
+/// resolving).
 ///
 /// # Arguments
 ///
@@ -101,6 +108,9 @@ pub fn ensure_fork_approved(resolved: &ResolvedRef, approval: &ForkApproval) -> 
             resolved.source.description()
         )));
     };
+    if fork.trusted_owner {
+        return Ok(());
+    }
     let current = resolved.commit_sha.as_deref();
     match approval {
         ForkApproval::Any => Ok(()),
@@ -151,25 +161,89 @@ pub fn ensure_local_approved(trust: &LocalTrust, sha: &str, approval: &ForkAppro
 }
 
 /// Whether the build must run without the credential variables
-/// ([`CREDENTIAL_ENV_VARS`]): any fork PR, approved or not.
+/// ([`CREDENTIAL_ENV_VARS`]): any untrusted fork PR ([`untrusted_fork`]),
+/// approved or not.
 ///
 /// # Arguments
 ///
 /// * `resolved` - The reference being built
 pub(crate) fn strips_credentials(resolved: &ResolvedRef) -> bool {
-    resolved.fork.is_some()
+    untrusted_fork(resolved).is_some()
 }
 
 /// Whether a build of `resolved` may use the cache after checkout (partial
-/// reuse) and be stored in it: never for a fork PR. Cache keys (project +
-/// commit + version) hold no trust, so a stored fork build would later be
-/// served unapproved (to `commit:<sha>`, or by partial reuse).
+/// reuse) and be stored in it: never for an untrusted fork PR
+/// ([`untrusted_fork`]). Cache keys (project + commit + version) hold no
+/// trust, so a stored fork build would later be served unapproved (to
+/// `commit:<sha>`, or by partial reuse). A fork of the registry owner is
+/// trusted code, cached like a same-repo PR.
 ///
 /// # Arguments
 ///
 /// * `resolved` - The reference being built
 pub(crate) fn is_cacheable(resolved: &ResolvedRef) -> bool {
-    resolved.fork.is_none()
+    untrusted_fork(resolved).is_none()
+}
+
+/// The fork details of `resolved` when it is a fork PR whose head is not a
+/// repository of the registry owner ([`ForkInfo::trusted_owner`] unset);
+/// `None` for a trusted fork and for any non-fork reference.
+///
+/// # Arguments
+///
+/// * `resolved` - The reference being built
+pub(crate) fn untrusted_fork(resolved: &ResolvedRef) -> Option<&ForkInfo> {
+    resolved.fork.as_ref().filter(|fork| !fork.trusted_owner)
+}
+
+/// Mark a fork PR whose head repository belongs to the registry
+/// repository's owner as trusted (plan S16), and any other fork as
+/// untrusted: sets [`ForkInfo::trusted_owner`] from the head's `full_name`
+/// as GitHub's API reported it ([`owner_of`], [`is_trusted_owner`]). A
+/// deleted head repository (`None`) or a malformed name stays untrusted.
+/// No-op for a reference without fork details.
+///
+/// Called by the build right after resolving, before any gate reads the
+/// flag; it overwrites whatever value the reference carried.
+///
+/// # Arguments
+///
+/// * `resolved` - The resolved reference to mark
+/// * `project` - The project being built (its `owner` is the trusted one)
+pub(crate) fn mark_trusted_owner(resolved: &mut ResolvedRef, project: &Project) {
+    if let Some(fork) = resolved.fork.as_mut() {
+        fork.trusted_owner = fork
+            .head_repo
+            .as_deref()
+            .and_then(owner_of)
+            .is_some_and(|owner| is_trusted_owner(owner, project));
+    }
+}
+
+/// Whether `owner` is the registry repository's owner ([`Project::owner`]):
+/// the same GitHub login, ASCII case ignored (GitHub logins are
+/// case-insensitive ASCII). An empty `owner` never matches. The caller
+/// guarantees the repository is on `github.com` (the API's answer, or a
+/// parsed URL's host).
+///
+/// # Arguments
+///
+/// * `owner` - A repository owner's login
+/// * `project` - The project being built
+pub(crate) fn is_trusted_owner(owner: &str, project: &Project) -> bool {
+    !owner.is_empty() && owner.eq_ignore_ascii_case(&project.owner)
+}
+
+/// The owner of a GitHub `owner/repo` full name: exactly one `/`, with a
+/// non-empty part on each side; `None` otherwise (never trusted).
+///
+/// # Arguments
+///
+/// * `full_name` - A repository's `owner/repo`, as GitHub's API names it
+pub(crate) fn owner_of(full_name: &str) -> Option<&str> {
+    let (owner, repo) = full_name.split_once('/')?;
+    let well_formed = !owner.is_empty() && !repo.is_empty() && !repo.contains('/');
+    well_formed.then_some(owner)
 }
 
 /// Whether an approval for `approved` covers the commit `current`: both the
@@ -219,6 +293,7 @@ mod tests {
             fork: fork.then(|| ForkInfo {
                 head_repo: Some("jay23606/wp-rocket".to_string()),
                 head_label: Some("jay23606:pr-go/9171".to_string()),
+                trusted_owner: false,
             }),
         }
     }
@@ -340,6 +415,7 @@ mod tests {
         fork.fork = Some(ForkInfo {
             head_repo: None,
             head_label: None,
+            trusted_owner: false,
         });
         let err = ensure_fork_approved(&fork, &ForkApproval::Deny).unwrap_err();
         assert!(matches!(
@@ -509,8 +585,8 @@ mod tests {
         assert_eq!(commit, SHA);
         assert_eq!(
             err.to_string(),
-            "Local repository '/src/wp-rocket' is not a clone of the project's repository \
-             (origin: https://github.com/jay23606/wp-rocket), and was not approved: building \
+            "Local repository '/src/wp-rocket' is not a repository of the project's owner on \
+             github.com (origin: https://github.com/jay23606/wp-rocket), and was not approved: building \
              it would run that code's own scripts (npm, composer) on this machine with your \
              permissions. Commit: c45bc8f0e1d2c3b4a5968778695a4b3c2d1e0f9a"
         );
@@ -534,7 +610,7 @@ mod tests {
         assert!(
             shown(&tracking).contains(
                 "has branch 'x' tracking remote 'jay' (https://github.com/jay23606/wp-rocket), \
-                 which is not the project's repository, and"
+                 which is not a repository of the project's owner on github.com, and"
             ),
             "{}",
             shown(&tracking)
@@ -566,6 +642,149 @@ mod tests {
         assert!(!is_cacheable(&pr(true, Some(SHA))));
         assert!(!is_cacheable(&pr(true, None)));
         assert!(is_cacheable(&pr(false, Some(SHA))));
+    }
+
+    /// A project of `owner` (`<owner>/wp-rocket`).
+    fn project_of(owner: &str) -> Project {
+        Project {
+            name: "wp-rocket".to_string(),
+            repo_url: format!("https://github.com/{owner}/wp-rocket.git"),
+            owner: owner.to_string(),
+            repo: "wp-rocket".to_string(),
+            default_branch: "develop".to_string(),
+            is_private: false,
+            has_releases: false,
+            builder: Box::new(crate::build::plugins::WpRocketBuilder),
+        }
+    }
+
+    /// A fork PR of [`pr`] whose head repository is `head_repo`, with
+    /// `trusted_owner` as given.
+    fn fork_of(head_repo: Option<&str>, trusted_owner: bool) -> ResolvedRef {
+        let mut resolved = pr(true, Some(SHA));
+        resolved.fork = Some(ForkInfo {
+            head_repo: head_repo.map(str::to_string),
+            head_label: Some("x:feature".to_string()),
+            trusted_owner,
+        });
+        resolved
+    }
+
+    #[test]
+    fn owner_of_needs_exactly_one_slash_between_non_empty_parts() {
+        let cases = [
+            ("wp-media/wp-rocket", Some("wp-media")),
+            ("WP-Media/x", Some("WP-Media")),
+            ("a/b", Some("a")),
+            ("", None),
+            ("wp-media", None),
+            ("/wp-rocket", None),
+            ("wp-media/", None),
+            ("/", None),
+            ("wp-media/wp-rocket/extra", None),
+            ("wp-media//wp-rocket", None),
+            ("a/b/", None),
+        ];
+        for (full_name, expected) in cases {
+            assert_eq!(owner_of(full_name), expected, "{full_name:?}");
+        }
+    }
+
+    #[test]
+    fn is_trusted_owner_is_the_exact_login_ignoring_ascii_case() {
+        let project = project_of("wp-media");
+        let cases = [
+            ("wp-media", true),
+            ("WP-Media", true),
+            ("WP-MEDIA", true),
+            ("", false),
+            ("wp-media-x", false),
+            ("wp-mediax", false),
+            ("xwp-media", false),
+            ("wp-medi", false),
+            ("wp_media", false),
+            (" wp-media", false),
+            ("wp-media ", false),
+            // Not an ASCII case fold: a different login.
+            ("wp-medİa", false),
+        ];
+        for (owner, expected) in cases {
+            assert_eq!(is_trusted_owner(owner, &project), expected, "{owner:?}");
+        }
+        let ownerless = project_of("");
+        assert!(!is_trusted_owner("", &ownerless), "empty never matches");
+        assert!(!is_trusted_owner("wp-media", &ownerless));
+    }
+
+    #[test]
+    fn mark_trusted_owner_trusts_only_a_head_repository_of_the_owner() {
+        let project = project_of("wp-media");
+        let cases = [
+            (Some("wp-media/wp-rocket-ghsa-x"), true),
+            (Some("WP-Media/other"), true),
+            (Some("jay23606/wp-rocket"), false),
+            (Some("wp-media-x/wp-rocket"), false),
+            (Some("wp-media"), false),
+            (Some("wp-media/a/b"), false),
+            (Some("/wp-rocket"), false),
+            // A deleted head repository stays untrusted.
+            (None, false),
+        ];
+        for (head_repo, expected) in cases {
+            // Recomputed whatever the reference carried.
+            for carried in [false, true] {
+                let mut resolved = fork_of(head_repo, carried);
+                mark_trusted_owner(&mut resolved, &project);
+                let fork = resolved.fork.as_ref().expect("still a fork");
+                assert_eq!(fork.trusted_owner, expected, "{head_repo:?} {carried}");
+                assert_eq!(fork.head_repo.as_deref(), head_repo, "nothing else changes");
+            }
+        }
+        let mut same_repo = pr(false, Some(SHA));
+        mark_trusted_owner(&mut same_repo, &project);
+        assert_eq!(same_repo.fork, None, "no fork, nothing to mark");
+    }
+
+    #[test]
+    fn a_fork_of_the_registry_owner_passes_the_gate_with_any_approval() {
+        for approval in every_approval() {
+            let trusted = fork_of(Some("wp-media/x"), true);
+            assert_eq!(outcome(&trusted, &approval), Outcome::Pass, "{approval:?}");
+            let mut unknown_head = trusted.clone();
+            unknown_head.commit_sha = None;
+            assert_eq!(outcome(&unknown_head, &approval), Outcome::Pass);
+        }
+        // The same fork, not marked: gated as before.
+        let untrusted = fork_of(Some("wp-media/x"), false);
+        assert_eq!(
+            outcome(&untrusted, &ForkApproval::Deny),
+            Outcome::NotApproved
+        );
+    }
+
+    #[test]
+    fn trusted_fork_details_on_a_non_pr_reference_are_still_refused() {
+        let resolved = ResolvedRef {
+            source: RefSource::Branch("develop".to_string()),
+            ..fork_of(Some("wp-media/x"), true)
+        };
+        for approval in every_approval() {
+            let err = ensure_fork_approved(&resolved, &approval).unwrap_err();
+            assert!(matches!(err, Error::Git(_)), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn a_fork_of_the_registry_owner_keeps_credentials_and_is_cacheable() {
+        let trusted = fork_of(Some("wp-media/x"), true);
+        assert!(!strips_credentials(&trusted));
+        assert!(is_cacheable(&trusted));
+        assert!(untrusted_fork(&trusted).is_none());
+        let untrusted = fork_of(Some("wp-media/x"), false);
+        assert!(strips_credentials(&untrusted));
+        assert!(!is_cacheable(&untrusted));
+        assert_eq!(untrusted_fork(&untrusted), untrusted.fork.as_ref());
+        assert!(untrusted_fork(&pr(false, Some(SHA))).is_none());
     }
 
     #[test]

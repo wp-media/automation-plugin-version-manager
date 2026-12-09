@@ -794,7 +794,7 @@ mod tests {
         assert_eq!(questions.len(), 1);
         assert!(
             questions[0].starts_with(
-                "⚠  /src/wp-rocket is not a clone of wp-media/wp-rocket \
+                "⚠  /src/wp-rocket is not a repository of wp-media on github.com \
                  (origin: https://github.com/jay23606/wp-rocket).\n"
             ),
             "{}",
@@ -814,7 +814,7 @@ mod tests {
         let (result, attempts, _) = run(false, local_refused, &mut |_| Ok(None)).await;
         assert_eq!(
             refusal(result),
-            "Local repository '/src/wp-rocket' is not a clone of wp-media/wp-rocket \
+            "Local repository '/src/wp-rocket' is not a repository of wp-media on github.com \
              (origin: https://github.com/jay23606/wp-rocket); re-run with --trust-fork to \
              build it"
         );

@@ -199,12 +199,12 @@ apvm --verbose build backwpup 123 -v 5.1.0
 apvm build wp-rocket HEAD ./out --repo ~/src/wp-rocket
 apvm build backwpup HEAD --repo . --uncommitted
 
-# A fork PR asks [y/N] first: building runs its npm/composer scripts with your permissions.
+# A fork PR of another owner asks [y/N] first: building runs its npm/composer scripts with your permissions.
 # --trust-fork builds without asking (required without a terminal: scripts, CI)
 apvm build imagify pr:123 --trust-fork
 ```
 
-`--repo` resolves `<GIT_REF>` in the clone (`HEAD`, a branch, a tag, a SHA, `origin/x`; not `pr:`/`release:`) and only reads it. A clone with no `origin` or another one, or whose built commit is the tip of a branch tracking a PR ref or another repository, asks first, like a fork PR. Fork builds are never stored in the cache. Details: [Local repository builds](crates/cli/README.md#local-repository-builds). Advisory forks, other remotes, and fork PRs for `apvm wp install`: [Building from other sources](.claude/skills/apvm-cli/references/git-refs.md#building-from-other-sources).
+`--repo` resolves `<GIT_REF>` in the clone (`HEAD`, a branch, a tag, a SHA, `origin/x`; not `pr:`/`release:`) and only reads it. A clone with no `origin` or another one, or whose built commit is the tip of a branch tracking a PR ref or another repository, asks first, like a fork PR. Builds of other owners' forks are never stored in the cache. Details: [Local repository builds](crates/cli/README.md#local-repository-builds). Advisory forks, other remotes, and fork PRs for `apvm wp install`: [Building from other sources](.claude/skills/apvm-cli/references/git-refs.md#building-from-other-sources).
 
 For WP Rocket and Imagify the version lives in the plugin's source, so `-v` is
 optional: omit it and the version is auto-detected (the artifact is named

@@ -49,7 +49,7 @@ source arguments `apvm wp install` shares to install a build on sites
 | `--variants <LIST>` |       | Comma-separated variants (e.g., `free,pro-en`)                             |
 | `--no-cache`        |       | Bypass the artifact cache for this build (still warms it; no effect with `--repo`, never cached) |
 | `--warm-cache`      |       | Prime the cache without writing to `[OUTPUT]` (conflicts with `--no-cache`) |
-| `--trust-fork`      |       | Build code that doesn't come from the registry repository (fork PRs; `--repo` clones of another origin) without asking |
+| `--trust-fork`      |       | Build code that doesn't come from the registry repository's owner (other owners' fork PRs; `--repo` clones of another origin) without asking |
 | `--repo <DIR>`      |       | Build `<GIT_REF>` from a local clone instead of GitHub (never cached; conflicts with `--warm-cache`). See [Local repository builds](#local-repository-builds) |
 | `--uncommitted`     |       | With `--repo`: add staged, unstaged and untracked (not ignored) changes on top of `HEAD` (requires `--repo`) |
 | `--verbose`         |       | Show full command output instead of spinner                                |
@@ -95,7 +95,14 @@ The `<GIT_REF>` argument supports automatic detection or explicit prefixes:
 The build header's `Reference:` line shows what was resolved, e.g. `PR #123
 (branch: feature/x) @ abc1234`; a PR from a fork shows the fork's
 `owner:branch`: `PR #1177 (fork: mauroTabsSpaces:develop) @ a219de9`.
-A fork PR build asks first, even when cached, before anything is cloned or run:
+A PR whose head repository belongs to the registry repository's owner
+(`wp-media`; exact login, case ignored: `wp-media-x` doesn't match), e.g. a
+GitHub Security Advisory temporary fork's PR or another `wp-media` repository,
+is trusted: it builds without asking, with credential variables, and is
+cached like a same-repo PR (its `Reference:` line still says `fork:`, and it is
+still pinned to its resolved head). Any other fork PR, or one whose head
+repository was deleted, is untrusted:
+an untrusted fork PR build asks first, even when cached, before anything is cloned or run:
 building it runs the fork's own npm/composer scripts with your permissions.
 apvm prints `⚠  PR #N comes from a fork (owner/repo), not from <owner/repo>.`,
 what that means and the commit, then `Build it? [y/N]` (default No; only `y`
@@ -103,19 +110,20 @@ or `yes` builds). A yes approves that commit for this run only: if the PR
 moved meanwhile, `PR #N changed since you approved it (abc1234 → def5678);
 run the command again`. Without a terminal (stdin or stderr redirected) it fails with `PR #N is from a
 fork; re-run with --trust-fork to build it`; `--trust-fork` builds without
-asking. An approved fork build runs without credential variables and is
+asking. An approved untrusted fork build runs without credential variables and is
 never stored in the cache (a cached build of its commit is still served).
-`--warm-cache` of a fork PR is therefore refused before any question, whatever
-the cache holds: `Cache error: PR #N comes from a fork (owner:branch); fork
-builds are never cached, so there is nothing to warm: build it instead`.
-`apvm wp install` can't approve: a fork PR there fails with `not_approved`;
+`--warm-cache` of an untrusted fork PR is therefore refused before any question, whatever
+the cache holds: `Cache error: PR #N comes from a fork (owner:branch) not owned by
+the registry owner; such builds are never cached, so there is nothing to warm:
+build it instead`.
+`apvm wp install` can't approve: an untrusted fork PR there fails with `not_approved`;
 build it, then install the zip ([recipe](../../.claude/skills/apvm-cli/references/git-refs.md#building-from-other-sources)).
 
 Every PR (fork or not; open, closed or merged; branch deleted or not) is built
 from GitHub's `refs/pull/<N>/head`, at the head commit resolved before cloning,
 and HEAD is verified after checkout. A same-repo PR pushed to since it was
 resolved builds its new head with a warning (`PR #N moved since it was
-resolved; building its current head <sha>`); a fork PR fails instead (`PR #N:
+resolved; building its current head <sha>`); any fork PR (trusted or not) fails instead (`PR #N:
 the fetched refs/pull/N/head doesn't contain resolved commit <sha> (the PR was
 pushed to, or GitHub hasn't updated the ref yet); …`): only the resolved commit
 is ever built.
@@ -145,14 +153,16 @@ skip-worktree are built as committed (warning); only committed
 `.gitattributes` rules apply to line endings.
 
 **Trust:** building runs the clone's npm/composer scripts with your
-permissions, so a clone that may not hold the registry repository's code asks
-first, like a fork PR, before anything is cloned or run: no `origin`, an
-`origin` (after `insteadOf`) other than `github.com/<owner>/<repo>`, or a local
-branch at the built commit that tracks a PR ref or a remote that is not the
-plugin's repository (`gh pr checkout` of a fork PR sets up the second if the fork
+permissions, so a clone that may not hold code of the registry repository's
+owner asks first, like a fork PR, before anything is cloned or run: no `origin`,
+an `origin` (after `insteadOf`) other than a `github.com/<owner>/*` repository
+(any repository of the registry owner, e.g. `wp-media`, in any URL form:
+HTTPS, `ssh://`, `git@github.com:`, `git://`), or a local branch at the built
+commit that tracks a PR ref (even in an owner's repository: its PR refs may hold
+outside forks' code) or a remote that is not such a repository (`gh pr checkout` of a fork PR sets up the second if the fork
 is already a remote or the PR allows edits by maintainers, else the first; both
 ask). apvm prints e.g. `⚠  /src/wp-rocket is not
-a clone of wp-media/wp-rocket (origin: https://github.com/jay23606/wp-rocket).`,
+a repository of wp-media on github.com (origin: https://github.com/jay23606/wp-rocket).`,
 what that means and the commit, then `Build it? [y/N]`; a yes approves that
 commit for this run (with `--uncommitted`: `HEAD`); if the ref moved meanwhile,
 even to a trusted commit, it fails with `Local repository '<root>' changed since

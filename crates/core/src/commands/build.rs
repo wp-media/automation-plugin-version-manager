@@ -15,6 +15,7 @@ use crate::commands::trust::{self, ForkApproval, ensure_fork_approved};
 use crate::error::{Error, Result};
 use crate::git::{
     BuildWorkspace, RefResolver, RefSource, RemoteGit, Repository, ResolvedRef, expand_commit,
+    is_full_sha,
 };
 use crate::github::client::{download_asset_owned, pr_fetch_error};
 use crate::github::{GitHubClient, ReleaseAsset};
@@ -165,9 +166,10 @@ pub struct WarmRequest {
     pub git_ref: String,
     /// Variants to warm; empty means the builder's default set (all).
     pub variants: Vec<String>,
-    /// Kept for API compatibility; no effect for a fork PR, whose warm is
-    /// always refused with [`Error::Cache`] (fork builds are never cached).
-    /// Default [`ForkApproval::Deny`].
+    /// Kept for API compatibility; no effect: a fork PR of another owner
+    /// than the registry repository's is always refused with
+    /// [`Error::Cache`] (such builds are never cached), and one of the
+    /// owner needs no approval. Default [`ForkApproval::Deny`].
     pub fork_approval: ForkApproval,
 }
 
@@ -199,8 +201,9 @@ impl WarmRequest {
     }
 
     /// Set [`fork_approval`](Self::fork_approval). Kept for API
-    /// compatibility: a fork PR warm is always refused with
-    /// [`Error::Cache`], whatever the approval.
+    /// compatibility: an untrusted fork PR warm (not owned by the registry
+    /// owner) is always refused with [`Error::Cache`], whatever the
+    /// approval.
     #[must_use]
     pub fn fork_approval(mut self, approval: ForkApproval) -> Self {
         self.fork_approval = approval;
@@ -218,8 +221,8 @@ impl WarmRequest {
     ///   an output directory;
     /// - `no_cache = false` — warming must consult and populate the cache.
     ///
-    /// `fork_approval` carries over unchanged, though a fork PR warm is
-    /// refused before the gate (fork builds are never cached).
+    /// `fork_approval` carries over unchanged, though an untrusted fork PR
+    /// warm is refused before the gate (such builds are never cached).
     pub(crate) fn into_build_request(self) -> BuildRequest {
         BuildRequest {
             project: self.project,
@@ -715,10 +718,11 @@ async fn checkout_pull_request(
 }
 
 /// The commit to build for PR `number` once its head ref is fetched:
-/// `head_sha` when the clone has it; otherwise the fetched head
-/// (`refs/apvm/pull/<N>`), with a [`BuildEvent::Warning`] when `head_sha`
-/// was known (the PR moved since it was resolved, or GitHub's ref lags
-/// behind its API), and an error instead for a fork PR.
+/// `head_sha` when the clone has it; otherwise, for a same-repo PR only,
+/// the fetched head (`refs/apvm/pull/<N>`), with a [`BuildEvent::Warning`]
+/// when `head_sha` was known (the PR moved since it was resolved, or
+/// GitHub's ref lags behind its API). Any fork PR (trusted owner or not)
+/// builds only its resolved head: a missing or unknown one is an error.
 ///
 /// # Arguments
 ///
@@ -735,8 +739,9 @@ async fn checkout_pull_request(
 /// # Errors
 ///
 /// [`Error::Git`] when `head_sha` is not a full SHA, when a fork PR's
-/// `head_sha` is missing from the clone (its approval is bound to that
-/// commit), or when the fetched ref names no commit.
+/// `head_sha` is unknown or missing from the clone (its approval is bound
+/// to that commit; an unpinned fork head is never built), or when the
+/// fetched ref names no commit.
 async fn pull_request_target(
     repo: &Repository,
     number: u64,
@@ -744,6 +749,10 @@ async fn pull_request_target(
     is_fork: bool,
     reporter: &dyn ProgressReporter,
 ) -> Result<String> {
+    // Defense in depth: `execute` already refused this (`refuse_unpinned_fork`).
+    if is_fork && head_sha.is_none() {
+        return Err(unpinned_fork(number));
+    }
     if let Some(sha) = head_sha {
         if repo.has_commit(sha).await? {
             return Ok(sha.to_string());
@@ -768,6 +777,44 @@ async fn pull_request_target(
     Ok(tip)
 }
 
+/// The [`Error::Git`] for fork PR `number` whose head commit is unknown:
+/// it can't be pinned, so it is never built.
+///
+/// # Arguments
+///
+/// * `number` - The PR number
+fn unpinned_fork(number: u64) -> Error {
+    Error::Git(format!(
+        "PR #{number} comes from a fork and its head commit is unknown; a fork PR \
+         builds only the commit it was resolved at, so it is not built"
+    ))
+}
+
+/// Refuse a fork PR (trusted owner or not) whose head commit is unknown
+/// (absent, or not a full SHA), right after resolving and before anything
+/// is reported, cached, cloned or run: a fork builds only its pinned,
+/// resolved head ([`pull_request_target`] checks again at checkout).
+///
+/// # Arguments
+///
+/// * `resolved` - The resolved reference
+///
+/// # Errors
+///
+/// [`Error::Git`] ([`unpinned_fork`]) for a fork PR without a full-SHA
+/// `commit_sha`; `Ok(())` otherwise.
+fn refuse_unpinned_fork(resolved: &ResolvedRef) -> Result<()> {
+    match resolved.source {
+        RefSource::PullRequest(number)
+            if resolved.fork.is_some()
+                && !resolved.commit_sha.as_deref().is_some_and(is_full_sha) =>
+        {
+            Err(unpinned_fork(number))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// The first 7 characters of a SHA (the whole value when shorter).
 ///
 /// # Arguments
@@ -777,10 +824,12 @@ pub(super) fn short_sha(sha: &str) -> &str {
     sha.get(..7).unwrap_or(sha)
 }
 
-/// Refuse to warm the cache with a fork PR, before the trust gate: fork
-/// builds are never stored ([`trust::is_cacheable`]), so a fork warm gains
-/// nothing (anything cached at its commit came from a non-fork build) and
-/// asking for an approval first would only lead to this refusal.
+/// Refuse to warm the cache with an untrusted fork PR, before the trust
+/// gate: such builds are never stored ([`trust::is_cacheable`]), so the
+/// warm gains nothing (anything cached at its commit came from a trusted
+/// build) and asking for an approval first would only lead to this
+/// refusal. A fork of the registry owner ([`trust::untrusted_fork`]) warms
+/// like a same-repo PR.
 ///
 /// # Arguments
 ///
@@ -789,17 +838,17 @@ pub(super) fn short_sha(sha: &str) -> &str {
 ///
 /// # Errors
 ///
-/// [`Error::Cache`] naming the PR and the fork when warming a fork PR;
-/// `Ok(())` otherwise.
+/// [`Error::Cache`] naming the PR and the fork when warming an untrusted
+/// fork PR; `Ok(())` otherwise.
 fn refuse_fork_warm(resolved: &ResolvedRef, warm_cache: bool) -> Result<()> {
-    let Some(fork) = resolved.fork.as_ref().filter(|_| warm_cache) else {
+    let Some(fork) = trust::untrusted_fork(resolved).filter(|_| warm_cache) else {
         return Ok(());
     };
     // Escaped: the label and repo come from GitHub.
     let origin = crate::error::fork_origin(fork.head_label.as_deref(), fork.head_repo.as_deref());
     Err(Error::Cache(format!(
-        "{} comes from a fork ({origin}); fork builds are never cached, so there is \
-         nothing to warm: build it instead",
+        "{} comes from a fork ({origin}) not owned by the registry owner; such builds \
+         are never cached, so there is nothing to warm: build it instead",
         resolved.source.description()
     )))
 }
@@ -978,16 +1027,21 @@ impl<'a> BuildCommand<'a> {
     ///    project's registry repository, `BuildTarget::registry`).
     /// 2. Early GitHub resolution (`try_early_resolve_github_ref`).
     /// 3. Release refs short-circuit to `download_release`.
-    /// 4. Reference resolution (`resolve_reference`), reported as
-    ///    [`BuildEvent::ReferenceResolved`]; a fork PR warm is refused here
-    ///    (fork builds are never cached), then the trust gate
-    ///    ([`ensure_fork_approved`] with the request's [`ForkApproval`]): an
-    ///    unapproved fork PR stops here, before the cache.
+    /// 4. Reference resolution (`resolve_reference`); a fork PR of the
+    ///    registry owner is marked trusted (`trust::mark_trusted_owner`,
+    ///    plan S16: it then builds as a same-repo PR, but its checkout stays
+    ///    pinned); any fork PR whose head commit is unknown is refused
+    ///    (`refuse_unpinned_fork`). Reported as
+    ///    [`BuildEvent::ReferenceResolved`]; an
+    ///    untrusted fork PR warm is refused here (such builds are never
+    ///    cached), then the trust gate ([`ensure_fork_approved`] with the
+    ///    request's [`ForkApproval`]): an unapproved untrusted fork PR stops
+    ///    here, before the cache.
     /// 5. Pre-clone cache fast path (`try_cache_fast_path_on`) — a full hit
     ///    returns here without cloning.
     /// 6. Clone → checkout → build → collect (`run_clone_build`), which also
     ///    does post-checkout partial reuse and best-effort cache warming (both
-    ///    skipped for an approved fork PR, which is never cached).
+    ///    skipped for an approved untrusted fork PR, which is never cached).
     ///
     /// A request with [`BuildRequest::local`] leaves after step 1 for the
     /// local-repository pipeline (`local_build::run_local_build`): no
@@ -1008,8 +1062,8 @@ impl<'a> BuildCommand<'a> {
     /// Returns [`Error::PrivateRepoNoToken`] if the project's repository is
     /// private and no GitHub token is configured. This check happens early to
     /// provide a clear error message before any git operations are attempted.
-    /// Returns [`Error::ForkNotApproved`] / [`Error::ForkApprovalStale`] for a
-    /// fork PR the request does not approve (step 4). Local builds: see
+    /// Returns [`Error::ForkNotApproved`] / [`Error::ForkApprovalStale`] for an
+    /// untrusted fork PR the request does not approve (step 4). Local builds: see
     /// `local_build::run_local_build` ([`Error::LocalRepo`],
     /// [`Error::LocalRepoNotTrusted`], …).
     pub async fn execute(
@@ -1092,10 +1146,13 @@ impl<'a> BuildCommand<'a> {
                 .await;
         }
 
-        // 4. Resolve the reference to a concrete commit before cloning.
-        let resolved = self
+        // 4. Resolve the reference to a concrete commit before cloning, and
+        // trust a fork PR of the registry owner (S16) before any gate.
+        let mut resolved = self
             .resolve_reference(early_resolved, &target, &request.git_ref, reporter)
             .await?;
+        trust::mark_trusted_owner(&mut resolved, project_info);
+        refuse_unpinned_fork(&resolved)?;
 
         self.build_resolved_on(
             &request,
@@ -1112,18 +1169,21 @@ impl<'a> BuildCommand<'a> {
     /// then serve it from the cache or clone and build it (steps 4–6 of
     /// [`execute`](Self::execute)).
     ///
-    /// A fork PR warm is refused first ([`refuse_fork_warm`]: fork builds are
-    /// never cached). The trust gate ([`ensure_fork_approved`]) then runs
-    /// right after [`BuildEvent::ReferenceResolved`] and **before** the cache
-    /// fast path, so even a fully cached fork PR needs the request's
-    /// approval. The cache itself holds no trust: reading a full
-    /// hit for an approved fork commit is safe only because fork builds are
-    /// never stored (`run_clone_build`, [`trust::is_cacheable`]), so
-    /// anything cached at that commit was built from the registry repo.
+    /// `resolved` must already be marked (`trust::mark_trusted_owner`): a
+    /// fork of the registry owner counts as a same-repo PR below. An
+    /// untrusted fork PR warm is refused first ([`refuse_fork_warm`]: such
+    /// builds are never cached). The trust gate ([`ensure_fork_approved`])
+    /// then runs right after [`BuildEvent::ReferenceResolved`] and
+    /// **before** the cache fast path, so even a fully cached untrusted
+    /// fork PR needs the request's approval. The cache itself holds no
+    /// trust: reading a full hit for an approved fork commit is safe only
+    /// because untrusted fork builds are never stored (`run_clone_build`,
+    /// [`trust::is_cacheable`]), so anything cached at that commit was
+    /// built from trusted code.
     ///
     /// # Errors
     ///
-    /// [`Error::Cache`] when warming a fork PR, and
+    /// [`Error::Cache`] when warming an untrusted fork PR, and
     /// [`Error::ForkNotApproved`] / [`Error::ForkApprovalStale`] from the
     /// gate (in both cases nothing served, cloned or run); otherwise any
     /// error of `run_clone_build`.
@@ -1146,14 +1206,15 @@ impl<'a> BuildCommand<'a> {
             resolved: resolved.clone(),
         });
 
-        // A fork warm could only be dropped: refuse it before asking for an
-        // approval that could not help.
+        // An untrusted fork warm could only be dropped: refuse it before
+        // asking for an approval that could not help.
         refuse_fork_warm(&resolved, warm_cache)?;
 
-        // Trust gate: a fork PR needs the caller's approval for this exact
-        // commit, even when that commit is cached. Fork-built code can't
-        // reach the cache by another path (`commit:<sha>`, partial reuse)
-        // because fork builds are never stored (cache keys hold no trust).
+        // Trust gate: a fork PR not owned by the registry owner needs the
+        // caller's approval for this exact commit, even when that commit is
+        // cached. Its code can't reach the cache by another path
+        // (`commit:<sha>`, partial reuse) because untrusted fork builds are
+        // never stored (cache keys hold no trust).
         ensure_fork_approved(&resolved, &request.fork_approval)?;
 
         // 5. Pre-clone cache fast path (cases A/B/C). On a full hit the
@@ -1441,10 +1502,11 @@ impl<'a> BuildCommand<'a> {
     /// to copy them into the cache, and the returned artifacts are then
     /// re-pointed at their canonical in-cache paths.
     ///
-    /// An (approved) fork PR is built from the exact commit it was approved
-    /// at ([`checkout_resolved`] verifies HEAD before anything else), without
-    /// apvm's credential variables ([`trust::CREDENTIAL_ENV_VARS`]), and
-    /// never touches the cache after checkout: no partial reuse, no store
+    /// Any fork PR is built from the exact commit it was resolved (and, if
+    /// untrusted, approved) at ([`checkout_resolved`] verifies HEAD before
+    /// anything else). An untrusted one also builds without apvm's
+    /// credential variables ([`trust::CREDENTIAL_ENV_VARS`]) and never
+    /// touches the cache after checkout: no partial reuse, no store
     /// ([`trust::is_cacheable`]).
     ///
     /// # Errors
@@ -2364,6 +2426,10 @@ impl<'a> BuildCommand<'a> {
     }
 }
 
+// Unix: the hermetic builds run `sh` commands against `file://` remotes.
+#[cfg(all(test, unix))]
+mod owner_trust_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2599,6 +2665,7 @@ mod tests {
             fork: Some(crate::git::ForkInfo {
                 head_repo: Some("jay23606/repo".to_string()),
                 head_label: Some("jay23606:feature".to_string()),
+                trusted_owner: false,
             }),
         }
     }
@@ -2676,8 +2743,8 @@ mod tests {
 
     #[tokio::test]
     async fn every_fork_warm_is_refused_before_the_trust_gate() {
-        // Fork builds are never stored, so a warm gains nothing (a cached
-        // commit came from a non-fork build): refused whatever the approval
+        // Untrusted fork builds are never stored, so a warm gains nothing (a
+        // cached commit came from a trusted build): refused whatever the approval
         // and the cache, before asking for an approval or cloning.
         let approvals = [
             ForkApproval::Deny,
@@ -4013,6 +4080,7 @@ mod tests {
             fork: fork.then(|| crate::git::ForkInfo {
                 head_repo: Some("me/repo".to_string()),
                 head_label: Some(format!("me:{git_ref}")),
+                trusted_owner: false,
             }),
         }
     }
@@ -4166,21 +4234,44 @@ mod tests {
 
     #[tokio::test]
     async fn a_pr_without_a_known_head_builds_the_fetched_tip_silently() {
-        // (d) Defensive: octocrab's `sha` is required, but stay total.
+        // (d) Defensive: octocrab's `sha` is required, but stay total. Only
+        // for a same-repo PR: a fork's unknown head is refused (below).
         let (origin, _, current) = force_pushed_pr_origin();
-        for fork in [false, true] {
-            let workspace = cloned_workspace(&origin).await;
+        let workspace = cloned_workspace(&origin).await;
 
-            let (result, warnings) =
-                check_out(&workspace, &pull_request(7, "feature", None, fork)).await;
+        let (result, warnings) =
+            check_out(&workspace, &pull_request(7, "feature", None, false)).await;
 
-            result.unwrap_or_else(|e| panic!("fork={fork}: {e}"));
-            assert!(warnings.is_empty(), "fork={fork}: {warnings:?}");
-            assert_eq!(
-                workspace.repository().get_head_commit().await.unwrap(),
-                current
-            );
-        }
+        result.unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            workspace.repository().get_head_commit().await.unwrap(),
+            current
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fork_pr_without_a_known_head_is_never_built_unpinned() {
+        // Fail closed: whatever its owner (trusted or not, the checkout is
+        // the same), a fork PR builds only its resolved head.
+        let (origin, _, _) = force_pushed_pr_origin();
+        let workspace = cloned_workspace(&origin).await;
+        let head_before = workspace.repository().get_head_commit().await.unwrap();
+
+        let (result, warnings) =
+            check_out(&workspace, &pull_request(7, "feature", None, true)).await;
+
+        let message = result.unwrap_err().to_string();
+        assert!(
+            message.contains("PR #7 comes from a fork and its head commit is unknown"),
+            "{message}"
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            workspace.repository().get_head_commit().await.unwrap(),
+            head_before,
+            "nothing checked out"
+        );
     }
 
     #[tokio::test]
@@ -4416,10 +4507,10 @@ mod tests {
         assert!(!hit, "a later commit:<sha> request must miss");
     }
 
-    /// Build PR 7 of `origin`, resolved without a head SHA (so the pre-clone
-    /// fast path can't run and only post-checkout partial reuse could use
-    /// the cache), approved with [`ForkApproval::Any`], over a store already
-    /// holding a reusable build of its fetched `tip`.
+    /// Build PR 7 of `origin`, resolved at its fetched `tip`, through
+    /// `run_clone_build` (past the gate and the pre-clone fast path, so only
+    /// post-checkout partial reuse could use the cache), over a store
+    /// already holding a reusable build of `tip`.
     ///
     /// # Returns
     ///
@@ -4460,11 +4551,13 @@ mod tests {
             .version(Some("1.0.0".to_string()))
             .fork_approval(ForkApproval::Any);
 
+        let project_info = registry.get("test").unwrap();
         let output = cmd
-            .build_resolved(
+            .run_clone_build(
                 &request,
-                registry.get("test").unwrap(),
-                pull_request(7, "feature", None, fork),
+                project_info,
+                &BuildTarget::registry(project_info),
+                pull_request(7, "feature", Some(tip), fork),
                 &NullReporter,
                 false,
             )

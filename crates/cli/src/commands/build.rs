@@ -1390,6 +1390,7 @@ mod tests {
             fork: Some(apvm_core::ForkInfo {
                 head_repo: Some("mauroTabsSpaces/imagify-plugin".into()),
                 head_label: Some("mauroTabsSpaces:develop".into()),
+                trusted_owner: false,
             }),
             ..resolved(
                 RefSource::PullRequest(1177),
@@ -1410,6 +1411,7 @@ mod tests {
             fork: Some(apvm_core::ForkInfo {
                 head_repo: Some("evil/repo".into()),
                 head_label: Some(label.into()),
+                trusted_owner: false,
             }),
             ..resolved(
                 RefSource::PullRequest(7),
