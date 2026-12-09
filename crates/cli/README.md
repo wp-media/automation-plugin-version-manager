@@ -732,8 +732,9 @@ confirmation and only when a site runs a step, never with `--dry-run`;
 only then are the config, token and cache touched; its zips live in a
 private temp dir until the apply ends. A failed build changes nothing
 (`build_failed`; `invalid_input` for a missing git reference or an
-unreadable config; `not_approved` for an unapproved fork PR); a `--ver` the build would refuse (other than letters,
-digits, `.`, `_`, `+`, `-`; max 64) is `invalid_input` before any site;
+unreadable config; `not_approved` for an unapproved fork PR); a `--ver`
+the build would refuse (other than letters, digits, `.`, `_`, `+`, `-`;
+max 64) is `invalid_input` before any site;
 a temp dir left by Ctrl-C is removed by a later build once a day old. A
 bare `N`/`#N` shows as `PR #N or branch N`. A run that fails before its
 report ends its log with `failed: <code>: <message>` and prints `Log:

@@ -917,6 +917,18 @@ mod tests {
     }
 
     #[test]
+    fn unapproved_code_is_not_approved() {
+        let fork = apvm_core::Error::ForkNotApproved {
+            pr: 7,
+            head_repo: Some("someone/r".into()),
+            head_label: None,
+            commit: None,
+        };
+        assert_eq!(core_code(&fork), "not_approved");
+        assert_eq!(Failure::from(fork).code(), "not_approved");
+    }
+
+    #[test]
     fn an_unreadable_config_is_invalid_input() {
         let unreadable = Failure::Config(apvm_core::Error::Io(io::Error::from(
             io::ErrorKind::PermissionDenied,

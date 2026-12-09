@@ -1580,9 +1580,14 @@ fn the_log_line_names_an_approval_only_when_given() {
         request(ForkApproval::Any).log_line(),
         format!("{base} approval any")
     );
-    // A full SHA (SHA-1 or SHA-256, either case) as its first 7 digits.
-    for sha in ["c45bc8f".repeat(5) + "c45bc", "ABCDEF1".repeat(9) + "A"] {
-        let short = sha[..7].to_string();
+    // A full SHA (SHA-1 or SHA-256, either case) as its first 7 digits,
+    // lowercase.
+    let shas = [
+        ("c45bc8f".repeat(5) + "c45bc", "c45bc8f"),
+        ("ABCDEF1".repeat(9) + "A", "abcdef1"),
+        ("C45bC8F".repeat(5) + "c45bc", "c45bc8f"),
+    ];
+    for (sha, short) in shas {
         assert_eq!(
             request(ForkApproval::Commit(sha)).log_line(),
             format!("{base} approval commit {short}")

@@ -544,9 +544,10 @@ impl BuildPackageRequest {
 const APPROVAL_LOG_MAX: usize = 64;
 
 /// The run log's approval suffix (S15): `None` for `Deny`, ` approval any`,
-/// or ` approval commit <c>` where `<c>` is a full SHA's first 7 digits, or
-/// any other value (a caller's typo; the build refuses it as stale) quoted
-/// ([`log_quoted`]) and cut at [`APPROVAL_LOG_MAX`] characters (`…`).
+/// or ` approval commit <c>` where `<c>` is a full SHA's first 7 digits
+/// (lowercase), or any other value (a caller's typo; the build refuses it
+/// as stale) quoted ([`log_quoted`]) and cut at [`APPROVAL_LOG_MAX`]
+/// characters (`…`).
 ///
 /// # Arguments
 ///
@@ -559,20 +560,18 @@ fn approval_log(approval: &ForkApproval) -> Option<String> {
     }
 }
 
-/// An approved commit as the run log shows it (see [`approval_log`]).
+/// An approved commit as the run log shows it (see [`approval_log`]): a
+/// full SHA's first 7 digits in lowercase (as git prints SHAs).
 ///
 /// # Arguments
 ///
 /// * `commit` - The approved commit, as the caller gave it
 fn logged_commit(commit: &str) -> String {
     if crate::git::is_full_sha(commit) {
-        return commit.chars().take(7).collect();
+        return commit.get(..7).unwrap_or(commit).to_ascii_lowercase();
     }
-    let mut kept: String = commit.chars().take(APPROVAL_LOG_MAX).collect();
-    if commit.chars().nth(APPROVAL_LOG_MAX).is_some() {
-        kept.push('…');
-    }
-    log_quoted(&kept)
+    let (kept, cut) = apvm_sites::clipped_to(commit, APPROVAL_LOG_MAX);
+    log_quoted(&format!("{kept}{cut}"))
 }
 
 /// What [`Apvm::install_build`] does.
