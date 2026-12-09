@@ -631,6 +631,26 @@ fn the_build_carries_the_request_approval() {
 }
 
 #[test]
+fn the_build_carries_the_request_local_source() {
+    let dir = Path::new("/private/out");
+    let selection = select_in(&solo_hints(), "solo", &["only"]).expect("ok");
+    let plain = BuildPackageRequest::new("solo", "pr:7");
+    assert_eq!(plain.local, None);
+    assert_eq!(build_request(&plain, &selection, dir).local, None);
+    for uncommitted in [false, true] {
+        let local = LocalSource::new("/src/solo").uncommitted(uncommitted);
+        let request = BuildPackageRequest::new("solo", "HEAD").local(Some(local.clone()));
+        assert_eq!(request.local.as_ref(), Some(&local));
+        assert_eq!(build_request(&request, &selection, dir).local, Some(local));
+    }
+    // `None` clears a source set before.
+    let cleared = BuildPackageRequest::new("solo", "HEAD")
+        .local(Some(LocalSource::new("/src/solo")))
+        .local(None);
+    assert_eq!(build_request(&cleared, &selection, dir).local, None);
+}
+
+#[test]
 fn artifacts_pair_with_their_sources_in_source_order() {
     let sources = [
         source("backwpup", "backwpup-pro", Some("pro-en")),
@@ -1593,6 +1613,74 @@ fn the_log_line_names_an_approval_only_when_given() {
             format!("{base} approval commit {short}")
         );
     }
+}
+
+#[test]
+fn the_log_line_names_a_local_source_only_when_set() {
+    let base = "build: project imagify ref 'HEAD' variants - version - no-cache no";
+    let request = |local| BuildPackageRequest::new("imagify", "HEAD").local(local);
+    assert_eq!(request(None).log_line(), base);
+    assert_eq!(
+        request(Some(LocalSource::new("/src/imagify"))).log_line(),
+        format!("{base} local '/src/imagify'")
+    );
+    assert_eq!(
+        request(Some(LocalSource::new("/src/imagify").uncommitted(true))).log_line(),
+        format!("{base} local '/src/imagify' +uncommitted")
+    );
+    // After the approval, both present.
+    let both = BuildPackageRequest::new("imagify", "HEAD")
+        .fork_approval(ForkApproval::Any)
+        .local(Some(LocalSource::new("/r")));
+    assert_eq!(both.log_line(), format!("{base} approval any local '/r'"));
+}
+
+#[test]
+fn a_logged_local_directory_is_quoted_and_escaped() {
+    let line = |dir: &str| {
+        BuildPackageRequest::new("imagify", "HEAD")
+            .local(Some(LocalSource::new(dir)))
+            .log_line()
+    };
+    // A quote cannot end the field; a newline cannot forge a line.
+    let forged = line("/src/it's\nnext: line +uncommitted");
+    assert!(!forged.contains('\n'), "{forged:?}");
+    assert!(
+        forged.ends_with(" local '/src/it'\\''s\\u{a}next: line +uncommitted'"),
+        "{forged}"
+    );
+    // Non-ASCII text stays readable.
+    assert!(line("/src/café/плагин").ends_with(" local '/src/café/плагин'"));
+}
+
+#[test]
+fn a_logged_local_directory_is_cut_at_256_characters() {
+    let line = |dir: &str, uncommitted: bool| {
+        BuildPackageRequest::new("imagify", "HEAD")
+            .local(Some(LocalSource::new(dir).uncommitted(uncommitted)))
+            .log_line()
+    };
+    // Exactly the limit stays whole; one more is cut and marked, counted
+    // in characters (never inside one), the flag kept after the quote.
+    let whole = "é".repeat(256);
+    assert!(line(&whole, false).ends_with(&format!(" local '{whole}'")));
+    let long = "é".repeat(257);
+    assert!(
+        line(&long, true).ends_with(&format!(" local '{whole}…' +uncommitted")),
+        "{}",
+        line(&long, true)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_logged_local_directory_that_is_no_utf8_is_decoded_lossily() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = std::ffi::OsStr::from_bytes(b"/src/\xffx");
+    let line = BuildPackageRequest::new("imagify", "HEAD")
+        .local(Some(LocalSource::new(dir)))
+        .log_line();
+    assert!(line.ends_with(" local '/src/\u{fffd}x'"), "{line}");
 }
 
 #[test]
