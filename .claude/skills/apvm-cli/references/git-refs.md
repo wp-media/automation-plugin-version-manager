@@ -103,14 +103,16 @@ apvm wp install -s <site> --zip ./out/<zip>         # optional: deploy a zip lis
   missing at the built commit` otherwise).
 - napi: `repoPath` (absolute) with `approvedForkCommit` or `trustFork`.
 
-**A fork PR for `apvm wp install`.** `wp install <PLUGIN> <GIT_REF>` can't
-approve an untrusted fork PR (no `--trust-fork` there; it fails with `not_approved`).
-Build it with `apvm build`, then install the zip (napi: an approved `build()`,
-then `install()` the zip):
+**A fork PR for `apvm wp install`.** `wp install <PLUGIN> <GIT_REF>` asks
+`[y/N]` for an untrusted fork PR when the build starts (a terminal), or takes
+`--trust-fork` (scripts, CI); `-y` never approves it. Or build it with
+`apvm build`, then install the zip (napi: `installBuild()` with
+`approvedForkCommit` or `trustFork`):
 
 ```sh
-apvm build <plugin> pr:N ./out --trust-fork         # or without it, answer y
-apvm wp install -s <site> --zip ./out/<zip>
+apvm wp install -s <site> <plugin> pr:N --trust-fork  # or without it, answer y
+apvm build <plugin> pr:N ./out --trust-fork           # or: build, then
+apvm wp install -s <site> --zip ./out/<zip>           #     install the zip
 ```
 
 ## Special keyword refs — tags
@@ -219,7 +221,8 @@ an untrusted fork PR build asks first, even when cached, before anything is clon
 building it runs the fork's own npm/composer scripts with your permissions.
 apvm prints `⚠  PR #N comes from a fork (owner/repo), not from <owner/repo>.`,
 what that means and the commit, then `Build it? [y/N]` (default No; only `y`
-or `yes` builds). A yes approves that commit for this run only: if the PR
+or `yes` builds; on Unix, keys typed before this (or `--repo`'s) question is shown are
+discarded, so a `y` typed ahead never answers it). A yes approves that commit for this run only: if the PR
 moved meanwhile, `PR #N changed since you approved it (abc1234 → def5678);
 run the command again`. Without a terminal (stdin or stderr redirected) it fails with `PR #N is from a
 fork; re-run with --trust-fork to build it`; `--trust-fork` builds without
@@ -229,8 +232,11 @@ never stored in the cache (a cached build of its commit is still served).
 the cache holds: `Cache error: PR #N comes from a fork (owner:branch) not owned by
 the registry owner; such builds are never cached, so there is nothing to warm:
 build it instead`.
-`apvm wp install` can't approve: an untrusted fork PR there fails with `not_approved`;
-build it, then install the zip ([recipe](#building-from-other-sources)).
+`apvm wp install <PLUGIN> <GIT_REF>` asks the same question, once the plan is
+confirmed and before any site is changed (`--dry-run` never asks), or takes
+`--trust-fork`; `-y` answers the plan's question, never this one. Declined or
+no terminal: it fails with `not_approved`, nothing changed (with `--json` the
+question goes to stderr). The run log records `build approved: commit <sha7>`.
 
 Every PR (fork or not; open, closed or merged; branch deleted or not) is built
 from GitHub's `refs/pull/<N>/head`, at the head commit resolved before cloning,

@@ -23,6 +23,12 @@
 //! `network_switch` that `install()` accepts (a zip's headers are known at
 //! the plan) is refused here when binding reveals it.
 //!
+//! A fork PR not owned by the project repository's owner builds only when
+//! the options approve it, as in `build()` (`approvedForkCommit`,
+//! `trustFork`: [`OriginFields`]); else the build rejects with
+//! `ForkNotApproved` / `ForkApprovalStale`, its message ending with how to
+//! approve ([`retry_hint`]). The approval is in the run log's `build:` line.
+//!
 //! A failure after the run log started is noted in it (`failed: <code>:
 //! <message>`, the §4.5 snake_case code, as the CLI's), and the rejection
 //! carries the log's path as `err.log` when it was written whole, else
@@ -44,10 +50,11 @@ use apvm_sites::ops::plan::{BatchPlan, Unbound};
 use apvm_sites::ops::record::PlanRecord;
 use apvm_sites::ops::report::Report;
 use napi::Env;
-use napi::bindgen_prelude::{Either, PromiseRaw, Unknown};
+use napi::bindgen_prelude::{Either, Null, PromiseRaw, Unknown};
 use napi::threadsafe_function::ThreadsafeFunction;
 use napi_derive::napi;
 
+use crate::error::approval_hint;
 use crate::progress::JsProgressReporter;
 use crate::sites::{
     Context, Rejection, Run, SiteManager, precheck, read_on_event, read_threadsafe, sites, spawn,
@@ -58,7 +65,7 @@ use crate::sites_lifecycle::Operation;
 use crate::sites_lifecycle_report::{JsPlanReport, JsReport};
 use crate::sites_progress::JsSiteEvent;
 use crate::sites_query::read_targets;
-use crate::types::{JsBuildEvent, JsBuildOutput};
+use crate::types::{JsBuildEvent, JsBuildOutput, fork_approval};
 
 /// The method, for messages.
 pub const INSTALL_BUILD: &str = "apvm.installBuild()";
@@ -72,6 +79,8 @@ const BUILD_KEYS: &[&str] = &[
     "version",
     "noCache",
     "allowBindConfirmations",
+    "approvedForkCommit",
+    "trustFork",
 ];
 
 /// What `apvm.installBuild()` resolves with: a `dryRun`'s plan, else the
@@ -111,6 +120,21 @@ pub struct JsInstallBuildOptions {
     pub version: Option<String>,
     /// Bypass the artifact cache for this build. Default `false`.
     pub no_cache: Option<bool>,
+    /// Approve building this exact commit of a fork PR not owned by the
+    /// project repository's owner, as `build()`'s: the full SHA (40 or 64
+    /// hex digits) a `ForkNotApproved` rejection gives as `err.commit`.
+    /// Passed through unchecked: anything else (a prefix, an older push)
+    /// never matches, so the call then rejects with `ForkApprovalStale`.
+    /// Ignored for code of the project repository's owner (its own PRs,
+    /// and forks it owns: those need no approval). Not with
+    /// `trustFork: true` (`InvalidArg`). `null` is absent.
+    pub approved_fork_commit: Option<Either<String, Null>>,
+    /// Approve building a fork PR not owned by the project repository's
+    /// owner, whatever its commit, as `build()`'s. Its build scripts run on
+    /// this machine with the user's permissions, without the credential
+    /// variables. Default `false`. Not with `approvedForkCommit`
+    /// (`InvalidArg`). `null` is absent.
+    pub trust_fork: Option<Either<bool, Null>>,
     /// Where the plugin is already installed. Default `fail`.
     pub if_installed: Option<JsIfInstalled>,
     /// Activate each plugin after installing it, then check that WordPress
@@ -176,6 +200,52 @@ struct BuildFields {
     no_cache: bool,
 }
 
+/// Where the build's code may come from and what approves it, as read
+/// (pure input of [`OriginFields::apply`]): `build()`'s options of the
+/// same names. One place for the source options, so later ones join here.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct OriginFields {
+    /// `approvedForkCommit` (`None`: absent or `null`).
+    approved_fork_commit: Option<String>,
+    /// `trustFork` (`None`: absent or `null`).
+    trust_fork: Option<bool>,
+}
+
+impl OriginFields {
+    /// Read the source options of `fields` (`null` is absent).
+    ///
+    /// # Arguments
+    ///
+    /// * `fields` - The options, checked against [`keys`]
+    ///
+    /// # Errors
+    ///
+    /// A message for a wrong type.
+    fn read(fields: &Fields<'_, '_>) -> Result<Self, String> {
+        Ok(Self {
+            approved_fork_commit: fields.string("approvedForkCommit")?,
+            trust_fork: fields.bool("trustFork")?,
+        })
+    }
+
+    /// `request` with these options applied (pure): the fork approval
+    /// ([`fork_approval`], as `build()` maps it; the commit passed through
+    /// unchecked, matched by the core against the full head SHA only).
+    ///
+    /// # Arguments
+    ///
+    /// * `request` - The build request ([`build_request`])
+    ///
+    /// # Errors
+    ///
+    /// A message naming the call when both approvals are given.
+    fn apply(self, request: BuildPackageRequest) -> Result<BuildPackageRequest, String> {
+        let approval = fork_approval(self.approved_fork_commit, self.trust_fork)
+            .map_err(|message| format!("{INSTALL_BUILD}: {message}"))?;
+        Ok(request.fork_approval(approval))
+    }
+}
+
 /// The keys `apvm.installBuild()`'s options may have.
 fn keys() -> Vec<&'static str> {
     KEYS.iter()
@@ -194,8 +264,8 @@ fn keys() -> Vec<&'static str> {
 /// # Errors
 ///
 /// A message for missing options, a non-record, an unknown key (`zips`
-/// included), a wrong type, an empty `project` / `gitRef` / `version`, or
-/// one of `install()`'s flag refusals.
+/// included), a wrong type, an empty `project` / `gitRef` / `version`,
+/// both fork approvals, or one of `install()`'s flag refusals.
 pub fn read_install_build(options: Option<Unknown<'_>>) -> Result<InstallBuildCall, String> {
     let value =
         present(options)?.ok_or_else(|| format!("{INSTALL_BUILD}: `options` is required"))?;
@@ -207,6 +277,7 @@ pub fn read_install_build(options: Option<Unknown<'_>>) -> Result<InstallBuildCa
         version: fields.string("version")?,
         no_cache: fields.bool("noCache")?.unwrap_or(false),
     };
+    let origin = OriginFields::read(&fields)?;
     let allow = fields.bool("allowBindConfirmations")?.unwrap_or(false);
     let install = call_in(
         INSTALL_BUILD,
@@ -214,7 +285,7 @@ pub fn read_install_build(options: Option<Unknown<'_>>) -> Result<InstallBuildCa
         read_flags(&fields, INSTALL_BUILD)?,
     )?;
     Ok(InstallBuildCall {
-        build: build_request(build)?,
+        build: origin.apply(build_request(build)?)?,
         install,
         allow_bind_confirmations: allow,
     })
@@ -258,23 +329,40 @@ fn build_request(given: BuildFields) -> Result<BuildPackageRequest, String> {
 
 /// A core error as a rejection ([`Rejection::core`]: its JS code,
 /// `InvalidArg`, `VariantConflict`, `ConfirmationRequired`,
-/// `PackageInvalid`, `ForkNotApproved` (no option here approves a fork PR),
-/// `GenericFailure`, …, and its details). `ConfirmationRequired`'s message
-/// names the option that applies it.
+/// `PackageInvalid`, `ForkNotApproved`, `ForkApprovalStale`,
+/// `GenericFailure`, …, and its details), its message ending with the
+/// option that gets past it ([`retry_hint`]).
 ///
 /// # Arguments
 ///
 /// * `error` - The core error
 fn core(error: &apvm_core::Error) -> Rejection {
     let mut rejection = Rejection::core(error);
-    if let (
-        apvm_core::Error::Deploy(DeployError::ConfirmationRequired { .. }),
-        Rejection::Coded { message, .. },
-    ) = (error, &mut rejection)
-    {
-        message.push_str(". Pass `allowBindConfirmations: true` to apply it");
+    if let (Some(hint), Rejection::Coded { message, .. }) = (retry_hint(error), &mut rejection) {
+        message.push_str(&hint);
     }
     rejection
+}
+
+/// What ends the message of `error`'s rejection (pure): for
+/// `ConfirmationRequired`, the option that applies it; for an approval
+/// rejection, how to approve through this call's options
+/// ([`approval_hint`]).
+///
+/// # Arguments
+///
+/// * `error` - The core error
+///
+/// # Returns
+///
+/// The text; `None` for any other error.
+fn retry_hint(error: &apvm_core::Error) -> Option<String> {
+    match error {
+        apvm_core::Error::Deploy(DeployError::ConfirmationRequired { .. }) => {
+            Some(". Pass `allowBindConfirmations: true` to apply it".to_string())
+        }
+        _ => approval_hint(error, "installBuild()"),
+    }
 }
 
 /// Why a call failed once its run log started.

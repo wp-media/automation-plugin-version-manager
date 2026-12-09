@@ -636,3 +636,37 @@ fn the_version_is_named_version_in_installs_help() {
     let help = Cli::command().render_long_help().to_string();
     assert!(help.contains("-v, --ver <VERSION>"), "{help}");
 }
+
+#[test]
+fn trust_fork_needs_a_build_and_is_off_by_default() {
+    let args = parse(&["-s", "shop", "imagify", "pr:9172"]).expect("parses");
+    assert!(!args.origin.trust_fork, "a fork PR asks by default");
+    let args = parse(&["-s", "shop", "imagify", "pr:9172", "--trust-fork", "-y"]).expect("parses");
+    assert!(args.origin.trust_fork && args.run.yes);
+    // Without <PLUGIN> it would approve nothing: refused, even next to a zip.
+    for args in [
+        &["-s", "shop", "--zip", "a.zip", "--trust-fork"][..],
+        &["-s", "shop", "--trust-fork"],
+    ] {
+        let error = parse(args).expect_err("refused");
+        assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument, "{args:?}");
+        assert!(error.to_string().contains("<PLUGIN>"), "{args:?}: {error}");
+    }
+}
+
+#[test]
+fn trust_forks_help_in_install_names_plugin_and_that_yes_never_approves() {
+    let mut command = <Cli as clap::CommandFactory>::command();
+    let help = command.render_long_help().to_string();
+    let at = help.find("--trust-fork").expect("listed");
+    let text = &help[at..];
+    assert!(text.contains("With <PLUGIN>"), "{text}");
+    assert!(
+        text.contains("-y answers the plan's question, never this one"),
+        "{text}"
+    );
+    assert!(
+        !text[..text.find("\n\n  ").unwrap_or(text.len())].contains("--repo"),
+        "{text}"
+    );
+}

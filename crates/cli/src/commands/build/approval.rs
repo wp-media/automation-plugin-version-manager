@@ -17,10 +17,14 @@ mod local;
 
 use std::fmt;
 use std::future::Future;
-use std::io;
+use std::io::{self, IsTerminal};
 
+use apvm_core::projects::Project;
 use apvm_core::{Error, ForkApproval};
 use apvm_sites::printable;
+
+use crate::color::{self, Color};
+use crate::prompt;
 
 /// Asks a yes/no question: `None` when nobody can be asked (stdin is not a
 /// terminal), else whether the answer is yes (the shape of the inventory
@@ -89,6 +93,83 @@ pub fn ask_if_visible(
         return Ok(None);
     }
     ask(question)
+}
+
+/// The production [`Ask`] of `apvm build` and `apvm wp install`: the
+/// question, in yellow, on stderr, answered on stdin; `None` (nothing
+/// asked) unless stdin and stderr are both terminals ([`ask_if_visible`],
+/// [`prompt::confirm_on_terminal`]), so it never blocks a script or a
+/// pipe.
+///
+/// # Arguments
+///
+/// * `question` - The question
+///
+/// # Errors
+///
+/// Writing the question or reading the answer failed.
+pub fn ask_on_terminal(question: &str) -> io::Result<Option<bool>> {
+    ask_fresh(
+        io::stderr().is_terminal(),
+        question,
+        discard_typed_ahead,
+        |question| prompt::confirm_on_terminal(&color::paint_stderr(question, Color::Yellow)),
+    )
+}
+
+/// Ask a code-trust question only on fresh input: when it is visible
+/// ([`ask_if_visible`]), `flush` discards what was typed before it is
+/// shown, then `ask` asks it. A line typed ahead (a `y⏎` meant for the
+/// plan's question, keys pressed while the reference resolved) could
+/// otherwise approve code its user never saw named. Nothing is flushed
+/// when nothing is asked.
+///
+/// # Arguments
+///
+/// * `stderr_is_terminal` - Whether stderr is a terminal
+/// * `question` - The question
+/// * `flush` - Discards pending input (best effort: it cannot fail)
+/// * `ask` - Asks it (checking stdin itself)
+///
+/// # Errors
+///
+/// Those of `ask`.
+fn ask_fresh(
+    stderr_is_terminal: bool,
+    question: &str,
+    flush: impl FnOnce(),
+    ask: impl FnOnce(&str) -> io::Result<Option<bool>>,
+) -> io::Result<Option<bool>> {
+    ask_if_visible(stderr_is_terminal, question, |question| {
+        flush();
+        ask(question)
+    })
+}
+
+/// Discard input typed on the terminal but not read yet (Unix: `tcflush`
+/// of stdin's input queue), only when stdin is a terminal. Best effort:
+/// a failure is ignored, as the question is asked anyway and only `y` or
+/// `yes` typed after it approves. Elsewhere a no-op (no portable way;
+/// the question then reads what was typed ahead, as other prompts do).
+fn discard_typed_ahead() {
+    let stdin = io::stdin();
+    if !stdin.is_terminal() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let _ = rustix::termios::tcflush(&stdin, rustix::termios::QueueSelector::IFlush);
+    }
+}
+
+/// The plugin's registry repository as questions and refusals name it:
+/// `owner/repo`.
+///
+/// # Arguments
+///
+/// * `project` - The plugin's project
+pub fn registry_name(project: &Project) -> String {
+    format!("{}/{}", project.owner, project.repo)
 }
 
 /// What follows an attempt ([`next_step`]).
@@ -199,7 +280,7 @@ where
 /// # Arguments
 ///
 /// * `trust` - Whether `--trust-fork` was passed
-fn initial_approval(trust: bool) -> ForkApproval {
+pub fn initial_approval(trust: bool) -> ForkApproval {
     if trust {
         ForkApproval::Any
     } else {
@@ -459,7 +540,7 @@ fn stale_message(pr: u64, approved: &str, current: Option<&str>) -> String {
 /// # Arguments
 ///
 /// * `commit` - The commit SHA
-fn short(commit: &str) -> String {
+pub fn short(commit: &str) -> String {
     printable(&commit.chars().take(7).collect::<String>())
 }
 
@@ -688,6 +769,49 @@ mod tests {
         });
         assert_eq!(answer.expect("no I/O"), Some(true));
         assert_eq!(asked, ["Go?"]);
+    }
+
+    #[test]
+    fn a_code_trust_question_discards_typed_ahead_input_before_reading() {
+        let calls = RefCell::new(Vec::new());
+        let flush = || calls.borrow_mut().push("flush".to_string());
+        let ask = |question: &str| {
+            calls.borrow_mut().push(format!("read {question}"));
+            Ok(Some(true))
+        };
+        let answer = ask_fresh(true, "Build it?", flush, ask).expect("no I/O");
+        assert_eq!(answer, Some(true));
+        assert_eq!(calls.take(), ["flush", "read Build it?"]);
+        // Not asked (stderr hidden): nothing flushed, nothing read.
+        let flush = || calls.borrow_mut().push("flush".to_string());
+        let ask = |_: &str| {
+            calls.borrow_mut().push("read".to_string());
+            Ok(Some(true))
+        };
+        assert_eq!(
+            ask_fresh(false, "Build it?", flush, ask).expect("no I/O"),
+            None
+        );
+        assert!(calls.take().is_empty());
+        // A failed read stays an error, never an approval.
+        let failed = ask_fresh(
+            true,
+            "Build it?",
+            || {},
+            |_| Err(io::Error::other("closed")),
+        );
+        assert!(failed.is_err());
+    }
+
+    #[test]
+    fn registry_name_is_owner_slash_repo() {
+        let registry = apvm_core::projects::ProjectRegistry::with_known_projects();
+        let project = registry.get("imagify").expect("known");
+        assert_eq!(
+            registry_name(project),
+            format!("{}/{}", project.owner, project.repo)
+        );
+        assert_eq!(registry_name(project), "wp-media/imagify-plugin");
     }
 
     #[test]
