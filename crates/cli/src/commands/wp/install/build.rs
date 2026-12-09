@@ -6,9 +6,10 @@
 //!   → plan → confirm
 //!   → no site runs a step: reported as planned, nothing built
 //!   → apvm instance (config, token, cache) → build_package (spinner;
-//!     cache-aware, or never cached from a --repo clone; private temp dir;
-//!     code its source does not trust, such as a fork PR or a clone of
-//!     another origin, asks [y/N] first unless --trust-fork:
+//!     cache-aware, or never cached from a --repo clone or a --from-repo
+//!     repository; private temp dir; code its source does not trust, such
+//!     as a fork PR, a clone of another origin or another owner's
+//!     repository, asks [y/N] first unless --trust-fork:
 //!     [`build_approved`]) → bind
 //!   → a reason binding added: ask again (lifecycle) → apply → temp dir removed
 //! ```
@@ -39,10 +40,9 @@ use apvm_sites::ops::report::Report;
 use apvm_sites::{SiteReporter, Targets, printable};
 
 use crate::commands::build::approval::{self, Ask};
-use crate::commands::build::local;
 use crate::commands::build::{
-    OriginArgs, SourceArgs, build_spinner, build_summary, spinner_event, spinner_reference,
-    verbose_event,
+    OriginArgs, SourceArgs, build_spinner, build_summary, from_repo, local, spinner_event,
+    spinner_reference, verbose_event,
 };
 use crate::commands::inventory::Failure;
 use crate::commands::wp::lifecycle::Engine;
@@ -191,7 +191,8 @@ impl ApvmPackager {
     /// * `context` - Makes the instance; `--verbose`
     /// * `source` - `<PLUGIN> <GIT_REF>`, `--variants`, `--ver`,
     ///   `--no-cache`
-    /// * `origin` - `--trust-fork`
+    /// * `origin` - `--trust-fork`, `--from-repo` (`--repo` is opened
+    ///   first and given to [`Self::local`])
     /// * `json` - `--json`
     pub fn new(
         context: BuildContext,
@@ -308,21 +309,22 @@ fn write_shown(json: bool, text: &str, out: &mut dyn Write, err: &mut dyn Write)
 }
 
 /// What follows the resolved reference in a build's `Reference:` line, as
-/// `apvm build --repo` shows it: ` (local: <root>[, + uncommitted
-/// changes])` for a request with a local clone ([`local::suffix`]), else
-/// nothing.
+/// `apvm build` shows it ([`build::reference_suffix`]): ` (local:
+/// <root>[, + uncommitted changes])` for a request with a local clone,
+/// ` (repo: <owner/repo>)` (as typed) for one from another repository,
+/// else nothing.
+///
+/// [`build::reference_suffix`]: crate::commands::build::reference_suffix
 ///
 /// # Arguments
 ///
 /// * `request` - The build
 fn reference_suffix(request: &BuildPackageRequest) -> String {
-    let Some(source) = &request.local else {
-        return String::new();
-    };
-    local::suffix(&LocalOrigin {
+    let local = request.local.as_ref().map(|source| LocalOrigin {
         repo_dir: source.repo_dir.clone(),
         uncommitted: source.uncommitted,
-    })
+    });
+    crate::commands::build::reference_suffix(local.as_ref(), request.from_repo.as_ref())
 }
 
 /// Whether an attempt shows `event`: all of them, but the resolved
@@ -452,14 +454,41 @@ pub fn build_request(source: &SourceArgs) -> BuildPackageRequest {
 /// [`build_request`] with the approval a run starts with
 /// ([`approval::initial_approval`]: [`ForkApproval::Any`] under
 /// `--trust-fork`, else [`ForkApproval::Deny`]), so the run log's `build:`
-/// line ends ` approval any` with `--trust-fork` (plan S15).
+/// line ends ` approval any` with `--trust-fork` (plan S15), and the
+/// `--from-repo` repository (the line then ends ` repo '<owner/repo>'`).
 ///
 /// # Arguments
 ///
 /// * `source` - The build arguments
-/// * `origin` - `--trust-fork`
+/// * `origin` - `--trust-fork`, `--from-repo`
 pub fn approved_request(source: &SourceArgs, origin: &OriginArgs) -> BuildPackageRequest {
-    build_request(source).fork_approval(approval::initial_approval(origin.trust_fork))
+    build_request(source)
+        .fork_approval(approval::initial_approval(origin.trust_fork))
+        .from_repo(origin.from_repo.clone())
+}
+
+/// Refuse, before any site is reached, a release reference
+/// (`release:<tag>`, `release:latest`, …) of a build from another
+/// repository ([`from_repo::release_refusal`], plan S11): such a build
+/// can only build source, and the core would refuse it only after every
+/// site was probed.
+///
+/// # Arguments
+///
+/// * `request` - The build
+///
+/// # Errors
+///
+/// [`Failure::Usage`] (`invalid_input`) naming the reference and the
+/// repository.
+pub fn refuse_release_from_repo(request: &BuildPackageRequest) -> Result<(), Failure> {
+    let Some(repo) = &request.from_repo else {
+        return Ok(());
+    };
+    match from_repo::release_refusal(&request.git_ref, repo) {
+        Some(message) => Err(Failure::Usage(message)),
+        None => Ok(()),
+    }
 }
 
 /// The declared build sources of `source` in `registry`
@@ -513,20 +542,26 @@ fn check_version(version: Option<&str>) -> Result<(), Failure> {
 /// `Source   <plugin> [<variants>] · <ref>[ · version <v>] (built after
 /// confirmation; cache used when possible | cache bypassed)`, or from a
 /// `--repo` clone `… (local: <root>[, + uncommitted changes]; built after
-/// confirmation; not cached)` (`--no-cache` changes nothing there), then
-/// a blank line. Everything typed is escaped.
+/// confirmation; not cached)`, or from another repository `… (repo:
+/// <owner/repo>; built after confirmation; not cached)` (`--no-cache`
+/// changes nothing for either), then a blank line. Everything typed is
+/// escaped.
 ///
 /// # Arguments
 ///
 /// * `request` - The build
 pub fn source_text(request: &BuildPackageRequest) -> String {
-    let details = match &request.local {
-        Some(local) => format!(
+    let details = match (&request.local, &request.from_repo) {
+        (Some(local), _) => format!(
             "{}; built after confirmation; not cached",
             local::description(&local.repo_dir, local.uncommitted)
         ),
-        None if request.no_cache => "built after confirmation; cache bypassed".into(),
-        None => "built after confirmation; cache used when possible".into(),
+        (None, Some(repo)) => format!(
+            "{}; built after confirmation; not cached",
+            from_repo::description(&repo.full_name())
+        ),
+        (None, None) if request.no_cache => "built after confirmation; cache bypassed".into(),
+        (None, None) => "built after confirmation; cache used when possible".into(),
     };
     format!("Source   {} ({details})\n\n", build_subject(request))
 }

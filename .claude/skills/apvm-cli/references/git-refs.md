@@ -61,19 +61,54 @@ is a branch tip tracking a PR ref or a remote that is not such a repository,
 asks first (`--trust-fork` skips it); see [SKILL.md](../SKILL.md) for the trust
 rule and its gaps.
 
+## Other GitHub repositories (`--from-repo`)
+
+Each plugin's registry repository is fixed (`apvm info <plugin>` shows it),
+so `<GIT_REF>` alone reaches only it. `--from-repo <OWNER/REPO>` (`apvm
+build`, `apvm wp install`; napi `fromRepo`) resolves `<GIT_REF>` in another
+github.com repository instead, typically a GitHub Security Advisory temporary
+private fork, whose PRs and branches the registry repository can't reach (its
+PR numbers are its own):
+
+```sh
+apvm build <plugin> pr:N ./out --from-repo <owner>/<repo>
+apvm build <plugin> branch:fix ./out --from-repo <owner>/<repo> --trust-fork
+apvm wp install -s <site> <plugin> pr:N --from-repo <owner>/<repo>
+```
+
+- Input: `OWNER/REPO` only (no URL, host or spaces; one trailing `.git`
+  dropped). `pr:`, branches, tags (and tag keywords) and commits resolve in
+  that repository; a bare number is a PR first, then a branch; a bare
+  version is a tag/branch (never a release). `release:` refs are refused
+  (another repository's release assets are prebuilt files nobody reviewed).
+- **Trust (owner rule):** a repository owned by the registry repository's
+  owner (`wp-media`; exact login, case ignored, decided from GitHub's
+  canonical name, never the typed one) is trusted: no question, credentials
+  kept. Any other owner's asks `[y/N]` first, naming the repository and the
+  commit (or takes `--trust-fork`), and its approved build runs without
+  credential variables. A PR in a trusted repository whose head lives in
+  another owner's repository still asks, as a fork PR; one yes covers both.
+- Never cached (no read, no write); every checkout is pinned to the resolved
+  (approved) commit; the clone's directory is named after the registry
+  repository, and the checkout must hold the plugin's files.
+- **Token:** the GitHub API uses the configured token as usual; git gets it
+  only when GitHub says the repository is private. A private repository needs
+  a token that can read it, otherwise GitHub hides it: `Repository '<o/r>'
+  was not found on GitHub: …`.
+- **Advisory forks:** they are private, so they need a token that can read
+  them (the advisory's collaborators can). Verified only with a `gh` OAuth
+  token (`gh auth login`); classic and fine-grained personal access tokens
+  are unverified, and GitHub's docs say integrations, including CI, can't
+  access them. Per GitHub's docs, publishing the advisory deletes its fork
+  (then: not found): build the fix from the registry repository after
+  that. Advisory forks belong to the registry owner, so they are trusted.
+
 ## Building from other sources
 
-Each plugin's repository is fixed (`apvm info <plugin>` shows it; no flag,
-config key or env var changes it), so `<GIT_REF>` only reaches that
-repository: its branches, tags, commits and PRs (fork PRs included). Code
-that lives elsewhere is built from a clone you make yourself, with `--repo`
-(`apvm build`, or `apvm wp install` to install it on sites):
-
-- a GitHub Security Advisory temporary private fork (a separate repository,
-  typically named `<repo>-ghsa-xxxx-xxxx-xxxx`; not tested with apvm):
-  `pr:N`/`branch:X` resolve only in the plugin's repository, so a branch or PR
-  that exists only in the fork is out of reach;
-- another GitHub repository, or a non-GitHub remote (GitLab, any git URL).
+Code on a non-GitHub remote (GitLab, any git URL), or code you want to build
+as checked out locally, is built from a clone you make yourself, with `--repo`
+(`apvm build`, or `apvm wp install` to install it on sites). Another GitHub
+repository is simpler with [`--from-repo`](#other-github-repositories---from-repo).
 
 ```sh
 git clone <url> ~/src/plugin-fork                   # with your own git credentials
@@ -256,6 +291,13 @@ A `--repo` build appends the clone's root (`<DIR>` may be a subdirectory):
 ```
   Reference: branch 'feature-x' @ abc1234 (local: /src/wp-rocket)
   Reference: commit a1b2c3d (local: /src/wp-rocket, + uncommitted changes)
+```
+
+A `--from-repo` build appends the repository as typed (the summary shows
+GitHub's canonical name):
+
+```
+  Reference: branch 'fix' @ abc1234 (repo: <owner>/<repo>)
 ```
 
 For releases (no commit yet):

@@ -6,7 +6,7 @@
 //!                 [--activate [--network] [--keep-siblings]] [--no-health-check]
 //!                 [--allow-file-mods] RUN
 //! SOURCES (at least one): [<PLUGIN> <GIT_REF> [--variants <V>[,<V>]] [-v|--ver <VERSION>] [--no-cache]
-//!                          [--repo <DIR> [--uncommitted]] [--trust-fork]]
+//!                          [--repo <DIR> [--uncommitted] | --from-repo <OWNER/REPO>] [--trust-fork]]
 //!                         [--zip <FILE>]…
 //! ```
 //!
@@ -15,12 +15,15 @@
 //! variants needs `--variants`), shown as `Source  …`, planned with the
 //! slugs its builder declares, and built only once the plan is confirmed
 //! and some site runs a step ([`build`]: never with `--dry-run`; only
-//! then is apvm's instance made; a fork PR or an untrusted `--repo` clone
-//! asks `[y/N]` then, on a terminal, unless `--trust-fork`). `--repo`
-//! builds from a local clone (as `apvm build --repo`, never cached): it is
-//! opened first, so a path that is no repository is refused
-//! (`invalid_input`) before anything else. A zip
-//! of a slug the build installs too is refused before any site.
+//! then is apvm's instance made; a fork PR, an untrusted `--repo` clone or
+//! another owner's `--from-repo` repository asks `[y/N]` then, on a
+//! terminal, unless `--trust-fork`). `--repo` builds from a local clone
+//! (as `apvm build --repo`, never cached): it is opened first, so a path
+//! that is no repository is refused (`invalid_input`) before anything
+//! else. `--from-repo` builds from another GitHub repository (never
+//! cached); a release reference is refused before any site
+//! (`invalid_input`). A zip of a slug the build installs too is refused
+//! before any site.
 //!
 //! Each zip is inspected locally first (plan §6.10: one plugin folder, its
 //! headers, its variant; a refused zip stops the command, nothing
@@ -104,6 +107,7 @@ impl From<Policy> for IfInstalled {
     mut_arg("no_cache", |arg| arg.requires("plugin")),
     mut_arg("trust_fork", |arg| arg.requires("plugin").help(TRUST_FORK_HELP).long_help(TRUST_FORK_LONG_HELP)),
     mut_arg("repo", |arg| arg.requires("plugin").help(REPO_HELP).long_help(REPO_LONG_HELP)),
+    mut_arg("from_repo", |arg| arg.requires("plugin").help(FROM_REPO_HELP).long_help(FROM_REPO_LONG_HELP)),
 )]
 pub struct InstallArgs {
     /// The sites
@@ -114,8 +118,8 @@ pub struct InstallArgs {
     /// site acts; never with `--dry-run`
     #[command(flatten)]
     build: Option<SourceArgs>,
-    /// The build's `--trust-fork`, `--repo`, `--uncommitted` (need
-    /// `<PLUGIN>`)
+    /// The build's `--trust-fork`, `--repo`, `--uncommitted`,
+    /// `--from-repo` (need `<PLUGIN>`)
     #[command(flatten)]
     origin: OriginArgs,
     /// A plugin zip to install (repeatable); inspected locally before any
@@ -172,14 +176,15 @@ fn plugin_name(value: &str) -> Result<String, String> {
 }
 
 /// `--trust-fork`'s help in `wp install` (`apvm build`'s does not say
-/// that `-y` never approves; "local clone" is `--repo`'s).
-const TRUST_FORK_HELP: &str = "With <PLUGIN>: build a fork PR of another owner or an untrusted \
-     local clone without asking (scripts, CI); -y does not approve it";
+/// that `-y` never approves; "local clone" is `--repo`'s, "another
+/// owner's repository" `--from-repo`'s).
+const TRUST_FORK_HELP: &str = "With <PLUGIN>: build a fork PR or repository of another owner or \
+     an untrusted local clone without asking (scripts, CI); -y does not approve it";
 
 /// `--trust-fork`'s long help in `wp install`.
 const TRUST_FORK_LONG_HELP: &str = "With <PLUGIN>: build code that doesn't come from the \
-     plugin's registry owner (a fork PR of another owner, a local clone of another origin) \
-     without asking (scripts, CI)\n\n\
+     plugin's registry owner (a fork PR of another owner, a local clone of another origin, \
+     another owner's GitHub repository) without asking (scripts, CI)\n\n\
      Without it, such a build asks [y/N] once the plan is confirmed and before any site is \
      changed, showing where the code comes from and its commit; a yes approves that commit \
      only, for this run. Unless stdin and stderr are terminals nothing is asked and the \
@@ -202,6 +207,20 @@ const REPO_LONG_HELP: &str = "With <PLUGIN>: build from this local clone instead
      that is no repository is refused (invalid_input). A clone that may not hold the \
      registry repository's code asks first once the plan is confirmed (see --trust-fork). \
      --no-cache is accepted but changes nothing.";
+
+/// `--from-repo`'s help in `wp install` (`apvm build`'s names
+/// `--warm-cache`, which `wp install` does not take).
+const FROM_REPO_HELP: &str = "With <PLUGIN>: build from another GitHub repository, OWNER/REPO \
+     (never cached)";
+
+/// `--from-repo`'s long help in `wp install`.
+const FROM_REPO_LONG_HELP: &str = "With <PLUGIN>: build from another GitHub repository, \
+     OWNER/REPO (never cached)\n\n\
+     <GIT_REF> (a PR, branch, tag or commit) is resolved in that repository and built at the \
+     commit it resolves to; a release (release:…) is refused before any site is reached \
+     (invalid_input). A repository of the registry repository's owner is trusted; another \
+     owner's asks first once the plan is confirmed (see --trust-fork). A private one needs a \
+     token that can read it. Conflicts with --repo.";
 
 /// `--variants`' help in `wp install` (`apvm build`'s defaults to the
 /// builder's variants; an install never chooses silently, plan §6.9).
@@ -332,8 +351,9 @@ impl InstallArgs {
     ///
     /// # Errors
     ///
-    /// The first refused zip; the build's declaration refused; a zip and
-    /// the build of one slug (`variant_conflict`).
+    /// The first refused zip; a release reference with `--from-repo`
+    /// (`invalid_input`); the build's declaration refused; a zip and the
+    /// build of one slug (`variant_conflict`).
     async fn prepare(
         &self,
         context: &Context<'_>,
@@ -342,7 +362,10 @@ impl InstallArgs {
     ) -> Result<(Job<'static>, RunNotes), Failure> {
         let packages = staging::inspect_all(&self.zips, context.hints).await?;
         let build = match build {
-            Some((source, request)) => Some((source, request, build::declared(registry, source)?)),
+            Some((source, request)) => {
+                build::refuse_release_from_repo(request)?;
+                Some((source, request, build::declared(registry, source)?))
+            }
             None => None,
         };
         if let Some((source, _, declared)) = &build {

@@ -5,9 +5,11 @@
 //! full output in verbose mode (`-v`/`--verbose`). Code that does not come
 //! from the plugin's registry repository (a fork PR, a `--repo` clone of
 //! another origin) is built only once the user approves it ([`approval`])
-//! or passes `--trust-fork`. `--repo` builds from a local clone ([`local`]).
+//! or passes `--trust-fork`. `--repo` builds from a local clone ([`local`]),
+//! `--from-repo` from another GitHub repository ([`from_repo`]).
 
 pub(crate) mod approval;
+pub(crate) mod from_repo;
 pub(crate) mod local;
 
 use std::path::PathBuf;
@@ -18,6 +20,7 @@ use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 
 use apvm_core::build::plugins::VersionRequirement;
 use apvm_core::build::progress::{BuildEvent, ClosureReporter};
+use apvm_core::git::GitHubRepo;
 use apvm_core::{
     Apvm, ArtifactOrigin, ForkApproval, LocalOrigin, ProducedArtifact, RefSource, ResolvedRef,
     Result,
@@ -135,12 +138,12 @@ pub struct BuildArgs {
     /// output directory is accepted but ignored (with a warning).
     // The conflicts live here, not on the shared `--repo`: `apvm wp install`
     // flattens the same arguments and has no `warm_cache` to name.
-    #[arg(long = "warm-cache", conflicts_with_all = ["no_cache", "repo"])]
+    #[arg(long = "warm-cache", conflicts_with_all = ["no_cache", "repo", "from_repo"])]
     pub warm_cache: bool,
 
     /// Where the code may come from and whether it is trusted
-    /// (`--trust-fork`, `--repo`, `--uncommitted`; shared with `apvm wp
-    /// install`)
+    /// (`--trust-fork`, `--repo`, `--uncommitted`, `--from-repo`; shared
+    /// with `apvm wp install`)
     #[command(flatten)]
     pub origin: OriginArgs,
 }
@@ -184,6 +187,21 @@ pub struct OriginArgs {
     /// `.gitattributes` rules apply to line endings.
     #[arg(long, requires = "repo")]
     pub uncommitted: bool,
+
+    /// Build from another GitHub repository, OWNER/REPO (never cached)
+    ///
+    /// <GIT_REF> (a PR, branch, tag or commit; not a release) is resolved
+    /// in that repository and built at the commit it resolves to. A
+    /// repository of the registry repository's owner is trusted; another
+    /// owner's asks first (see `--trust-fork`). A private one needs a
+    /// token that can read it. Conflicts with `--repo` and `--warm-cache`.
+    #[arg(
+        long,
+        value_name = "OWNER/REPO",
+        value_parser = GitHubRepo::parse,
+        conflicts_with = "repo"
+    )]
+    pub from_repo: Option<GitHubRepo>,
 }
 
 /// What one run of `apvm build` builds, fixed before the first attempt and
@@ -199,6 +217,8 @@ struct Job {
     output_dir: PathBuf,
     /// `--repo`: the local repository (its root), else `None`.
     local: Option<LocalOrigin>,
+    /// `--from-repo`: the other GitHub repository, as typed, else `None`.
+    from_repo: Option<GitHubRepo>,
 }
 
 /// What to build: the source arguments `apvm build` and `apvm wp install
@@ -420,12 +440,13 @@ impl BuildArgs {
         Ok(())
     }
 
-    /// What this run builds, the same way for registry and `--repo`
-    /// builds: only the explicit `--ver` (core applies the builder's default,
-    /// so a release download can tell "user provided" from "none"), the
-    /// variants ([`resolve_variants`](Self::resolve_variants)), the
-    /// normalized ref, and the absolute output directory (empty when
-    /// warming).
+    /// What this run builds, the same way for registry, `--repo` and
+    /// `--from-repo` builds: only the explicit `--ver` (core applies the
+    /// builder's default, so a release download can tell "user provided"
+    /// from "none"), the variants
+    /// ([`resolve_variants`](Self::resolve_variants)), the normalized ref,
+    /// the absolute output directory (empty when warming) and where the
+    /// code comes from.
     ///
     /// # Arguments
     ///
@@ -442,6 +463,7 @@ impl BuildArgs {
             git_ref: self.normalize_ref(),
             output_dir: self.absolute_output(),
             local,
+            from_repo: self.origin.from_repo.clone(),
         }
     }
 
@@ -486,7 +508,7 @@ impl BuildArgs {
         let shown = move |event: &BuildEvent| {
             show_reference || !matches!(event, BuildEvent::ReferenceResolved { .. })
         };
-        let suffix = job.local.as_ref().map(local::suffix).unwrap_or_default();
+        let suffix = reference_suffix(job.local.as_ref(), job.from_repo.as_ref());
         if verbose {
             // Verbose mode: print everything, no spinner
             let reporter = ClosureReporter::new(move |event: &BuildEvent| {
@@ -544,8 +566,8 @@ impl BuildArgs {
 
     /// The core request of a build: the job's version, variants (the same
     /// resolved set for registry and `--repo` builds) and output, the
-    /// per-invocation cache override, `approval`, and the local repository
-    /// for `--repo`.
+    /// per-invocation cache override, `approval`, the local repository for
+    /// `--repo` and the other repository for `--from-repo`.
     ///
     /// # Arguments
     ///
@@ -562,6 +584,7 @@ impl BuildArgs {
         .no_cache(self.no_cache)
         .fork_approval(approval)
         .local(job.local.as_ref().map(local::source))
+        .from_repo(job.from_repo.clone())
     }
 
     /// Print a one-line notice when the build rewrote the plugin's source
@@ -612,6 +635,26 @@ impl BuildArgs {
                 .map(|s| s.to_string())
                 .collect()
         })
+    }
+}
+
+/// What follows the resolved reference in the `Reference:` line: a
+/// `--repo` build's ` (local: …)` ([`local::suffix`]), a `--from-repo`
+/// build's ` (repo: <owner/repo>)` as typed ([`from_repo::suffix`]), else
+/// nothing (the two are exclusive; `local` wins if both were given).
+///
+/// # Arguments
+///
+/// * `local` - The `--repo` repository, if any
+/// * `from_repo` - The `--from-repo` repository, if any
+pub(crate) fn reference_suffix(
+    local: Option<&LocalOrigin>,
+    from_repo: Option<&GitHubRepo>,
+) -> String {
+    match (local, from_repo) {
+        (Some(origin), _) => local::suffix(origin),
+        (None, Some(repo)) => from_repo::suffix(&repo.full_name()),
+        (None, None) => String::new(),
     }
 }
 
@@ -723,10 +766,11 @@ pub(crate) fn spinner_event(sp: &ProgressBar, event: &BuildEvent, reference: &dy
 }
 
 /// The results summary of a normal build: `Build complete: <reference>`
-/// (with ` (local: …)` for a `--repo` build), commit, version, a version
+/// (with ` (local: …)` for a `--repo` build, ` (repo: <owner/repo>)`,
+/// GitHub's canonical name, for `--from-repo`), commit, version, a version
 /// override, each artifact with its origin, then `Source: <provenance>`
-/// ([`source_summary`]; `not cached (local build)` for `--repo`); one line
-/// each.
+/// ([`source_summary`]; `not cached (local build)` for `--repo`, `not
+/// cached (other repository)` for `--from-repo`); one line each.
 ///
 /// # Arguments
 ///
@@ -749,9 +793,10 @@ pub(crate) fn build_summary(result: &apvm_core::BuildOutput) -> String {
             artifact.filename
         ));
     }
-    let source = match result.local {
-        Some(_) => local::SOURCE_SUMMARY.to_string(),
-        None => source_summary(&result.result.artifacts),
+    let source = match (&result.local, &result.from_repo) {
+        (Some(_), _) => local::SOURCE_SUMMARY.to_string(),
+        (None, Some(_)) => from_repo::SOURCE_SUMMARY.to_string(),
+        (None, None) => source_summary(&result.result.artifacts),
     };
     text.push_str(&format!("  Source: {source}\n"));
     text
@@ -778,16 +823,22 @@ fn version_override_line(result: &apvm_core::BuildOutput) -> Option<String> {
 
 /// What was built, escaped, for the summary's first line:
 /// [`BuildOutput::description`](apvm_core::BuildOutput::description)
-/// (`branch 'develop' @ 3fb4102`), except that a commit reference, whose
-/// description already shows its SHA, gets no ` @ <sha>` again (`commit
-/// 3fb4102`, as [`reference_line`] does).
+/// (`branch 'develop' @ 3fb4102`, ending ` (repo: <owner/repo>)` for
+/// another repository), except that a commit reference, whose description
+/// already shows its SHA, gets no ` @ <sha>` again (`commit 3fb4102`, as
+/// [`reference_line`] does) but keeps the repository.
 ///
 /// # Arguments
 ///
 /// * `result` - The build's output
 fn summary_description(result: &apvm_core::BuildOutput) -> String {
     let description = match result.resolved_ref.source {
-        RefSource::Commit(_) => result.resolved_ref.detailed_description(),
+        RefSource::Commit(_) => {
+            // Raw, as `description()` writes it: escaped once, below.
+            let repo = result.from_repo.as_deref().map(|r| format!(" (repo: {r})"));
+            let repo = repo.unwrap_or_default();
+            format!("{}{repo}", result.resolved_ref.detailed_description())
+        }
         _ => result.description(),
     };
     printable(&description)
@@ -931,6 +982,7 @@ mod tests {
                 trust_fork: false,
                 repo: None,
                 uncommitted: false,
+                from_repo: None,
             },
         }
     }
@@ -1122,6 +1174,81 @@ mod tests {
             .expect("a registry build must parse");
         assert_eq!(cli.args.origin.repo, None);
         assert!(!cli.args.origin.uncommitted);
+    }
+
+    #[test]
+    fn from_repo_conflicts_with_repo_and_warm_cache() {
+        for extra in [&["--repo", "."][..], &["--warm-cache"]] {
+            let argv: Vec<&str> = ["apvm", "wp-rocket", "pr:1", "--from-repo", "o/r"]
+                .into_iter()
+                .chain(extra.iter().copied())
+                .collect();
+            let error = WarmTestCli::try_parse_from(argv).err().expect("refused");
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{extra:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn from_repo_parses_strictly_and_combines_with_trust_fork_and_no_cache() {
+        let cli = WarmTestCli::try_parse_from([
+            "apvm",
+            "wp-rocket",
+            "pr:1",
+            "./out",
+            "--from-repo",
+            "Jay23606/wp-rocket.git",
+            "--trust-fork",
+            "--no-cache",
+        ])
+        .expect("parses");
+        let repo = cli.args.origin.from_repo.as_ref().expect("a repository");
+        assert_eq!(repo.full_name(), "Jay23606/wp-rocket");
+        assert!(cli.args.origin.trust_fork && cli.args.no_cache);
+        for value in ["https://github.com/o/r", "o", "o/r/x", "-o/r", "o/.", ""] {
+            let flag = format!("--from-repo={value}");
+            let error = WarmTestCli::try_parse_from(["apvm", "wp-rocket", "HEAD", &flag])
+                .err()
+                .expect("refused");
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ValueValidation,
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_from_repo_build_requests_the_typed_repository() {
+        let mut args = build_args("pr:1");
+        args.origin.from_repo = Some(GitHubRepo::parse("Jay23606/wp-rocket").expect("valid"));
+        let job = args.job(&apvm_core::build::plugins::WpRocketBuilder, None);
+        let request = args.build_request(&job, ForkApproval::Deny);
+        assert_eq!(request.from_repo, args.origin.from_repo);
+        assert_eq!(request.local, None);
+        let plain = build_args("pr:1");
+        let job = plain.job(&apvm_core::build::plugins::WpRocketBuilder, None);
+        assert_eq!(
+            plain.build_request(&job, ForkApproval::Deny).from_repo,
+            None
+        );
+    }
+
+    #[test]
+    fn reference_suffix_names_the_local_clone_or_the_typed_repository() {
+        let repo = GitHubRepo::parse("Jay23606/wp-rocket").expect("valid");
+        assert_eq!(
+            reference_suffix(None, Some(&repo)),
+            " (repo: Jay23606/wp-rocket)"
+        );
+        assert_eq!(
+            reference_suffix(Some(&local_origin(false)), None),
+            " (local: /src/backwpup)"
+        );
+        assert_eq!(reference_suffix(None, None), "");
     }
 
     /// The `--repo` origin in these tests.
@@ -1534,6 +1661,32 @@ mod tests {
         assert_eq!(
             text.lines().next(),
             Some("Build complete: commit 3fb4102 (local: /src/backwpup)")
+        );
+    }
+
+    #[test]
+    fn build_summary_of_a_from_repo_build_names_the_canonical_repo_and_is_not_cached() {
+        let mut built = output(None);
+        built.from_repo = Some("jay23606/wp-rocket".to_string());
+        let text = build_summary(&built);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines[0],
+            "Build complete: branch 'develop' @ 3fb4102 (repo: jay23606/wp-rocket)"
+        );
+        assert_eq!(
+            lines.last(),
+            Some(&"  Source: not cached (other repository)")
+        );
+        // A commit reference keeps the repository (its SHA shown once).
+        built.resolved_ref = resolved(
+            RefSource::Commit(built.commit.clone()),
+            &built.commit.clone(),
+            Some(&built.commit.clone()),
+        );
+        assert_eq!(
+            build_summary(&built).lines().next(),
+            Some("Build complete: commit 3fb4102 (repo: jay23606/wp-rocket)")
         );
     }
 
