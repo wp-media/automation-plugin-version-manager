@@ -6,8 +6,9 @@
 //!   → plan → confirm
 //!   → no site runs a step: reported as planned, nothing built
 //!   → apvm instance (config, token, cache) → build_package (spinner;
-//!     cache-aware; private temp dir; code its source does not trust, such
-//!     as a fork PR, asks [y/N] first unless --trust-fork:
+//!     cache-aware, or never cached from a --repo clone; private temp dir;
+//!     code its source does not trust, such as a fork PR or a clone of
+//!     another origin, asks [y/N] first unless --trust-fork:
 //!     [`build_approved`]) → bind
 //!   → a reason binding added: ask again (lifecycle) → apply → temp dir removed
 //! ```
@@ -31,15 +32,17 @@ use std::pin::Pin;
 
 use apvm_core::build::progress::{BuildEvent, ClosureReporter};
 use apvm_core::projects::ProjectRegistry;
-use apvm_core::{Apvm, BuildPackageRequest, BuiltPackages, ForkApproval};
+use apvm_core::{Apvm, BuildPackageRequest, BuiltPackages, ForkApproval, LocalOrigin, LocalSource};
 use apvm_sites::ops::model::{OperationRequest, PackageSource, PlanOptions};
 use apvm_sites::ops::plan::{BatchPlan, Bound, Unbound};
 use apvm_sites::ops::report::Report;
 use apvm_sites::{SiteReporter, Targets, printable};
 
 use crate::commands::build::approval::{self, Ask};
+use crate::commands::build::local;
 use crate::commands::build::{
-    OriginArgs, SourceArgs, build_spinner, build_summary, spinner_event, verbose_event,
+    OriginArgs, SourceArgs, build_spinner, build_summary, spinner_event, spinner_reference,
+    verbose_event,
 };
 use crate::commands::inventory::Failure;
 use crate::commands::wp::lifecycle::Engine;
@@ -205,6 +208,24 @@ impl ApvmPackager {
         }
     }
 
+    /// This packager building from the local clone `local` (`--repo`,
+    /// already opened: its absolute root), or from GitHub with `None`.
+    ///
+    /// # Arguments
+    ///
+    /// * `local` - The clone, if any
+    #[must_use]
+    pub fn local(mut self, local: Option<LocalSource>) -> Self {
+        self.request = self.request.local(local);
+        self
+    }
+
+    /// What it builds: the request the plan's `Source` line and the run
+    /// log show ([`source_text`], [`BuildPackageRequest::log_line`]).
+    pub fn request(&self) -> &BuildPackageRequest {
+        &self.request
+    }
+
     /// One attempt at the build under `approval`, with `apvm build`'s
     /// spinner (its own, cleared when the attempt ends, even when dropped,
     /// so a question asked after it starts on a clean line) or `--verbose`
@@ -228,10 +249,11 @@ impl ApvmPackager {
     ) -> apvm_core::Result<BuiltPackages> {
         let request = self.request.clone().fork_approval(approval);
         let shown = move |event: &BuildEvent| shows_event(show_reference, event);
+        let suffix = reference_suffix(&self.request);
         if self.verbose {
             let reporter = ClosureReporter::new(move |event: &BuildEvent| {
                 if shown(event) {
-                    verbose_event(event);
+                    verbose_event(event, &suffix);
                 }
             });
             return apvm.build_package(request, &reporter).await;
@@ -241,7 +263,7 @@ impl ApvmPackager {
         let reporter = ClosureReporter::new({
             let sp = spinner.0.clone();
             move |event: &BuildEvent| {
-                let reference = |line: &str| show(json, &format!("  Reference: {line}"));
+                let reference = |line: &str| show(json, &spinner_reference(line, &suffix));
                 if shown(event) {
                     spinner_event(&sp, event, &reference);
                 }
@@ -283,6 +305,24 @@ fn show(json: bool, text: &str) {
 fn write_shown(json: bool, text: &str, out: &mut dyn Write, err: &mut dyn Write) {
     let target: &mut dyn Write = if json { err } else { out };
     let _ = writeln!(target, "{text}").and_then(|()| target.flush());
+}
+
+/// What follows the resolved reference in a build's `Reference:` line, as
+/// `apvm build --repo` shows it: ` (local: <root>[, + uncommitted
+/// changes])` for a request with a local clone ([`local::suffix`]), else
+/// nothing.
+///
+/// # Arguments
+///
+/// * `request` - The build
+fn reference_suffix(request: &BuildPackageRequest) -> String {
+    let Some(source) = &request.local else {
+        return String::new();
+    };
+    local::suffix(&LocalOrigin {
+        repo_dir: source.repo_dir.clone(),
+        uncommitted: source.uncommitted,
+    })
 }
 
 /// Whether an attempt shows `event`: all of them, but the resolved
@@ -471,22 +511,24 @@ fn check_version(version: Option<&str>) -> Result<(), Failure> {
 
 /// What a build installs, as the plan's header shows it (plan §5.6):
 /// `Source   <plugin> [<variants>] · <ref>[ · version <v>] (built after
-/// confirmation; cache used when possible | cache bypassed)`, then a
-/// blank line. Everything typed is escaped.
+/// confirmation; cache used when possible | cache bypassed)`, or from a
+/// `--repo` clone `… (local: <root>[, + uncommitted changes]; built after
+/// confirmation; not cached)` (`--no-cache` changes nothing there), then
+/// a blank line. Everything typed is escaped.
 ///
 /// # Arguments
 ///
 /// * `request` - The build
 pub fn source_text(request: &BuildPackageRequest) -> String {
-    let cache = if request.no_cache {
-        "cache bypassed"
-    } else {
-        "cache used when possible"
+    let details = match &request.local {
+        Some(local) => format!(
+            "{}; built after confirmation; not cached",
+            local::description(&local.repo_dir, local.uncommitted)
+        ),
+        None if request.no_cache => "built after confirmation; cache bypassed".into(),
+        None => "built after confirmation; cache used when possible".into(),
     };
-    format!(
-        "Source   {} (built after confirmation; {cache})\n\n",
-        build_subject(request)
-    )
+    format!("Source   {} ({details})\n\n", build_subject(request))
 }
 
 /// `Building <plugin> [<variants>] · <ref>[ · version <v>]`, the line that

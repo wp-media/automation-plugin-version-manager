@@ -8,7 +8,7 @@
 //! or passes `--trust-fork`. `--repo` builds from a local clone ([`local`]).
 
 pub(crate) mod approval;
-mod local;
+pub(crate) mod local;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -139,9 +139,30 @@ pub struct BuildArgs {
     pub warm_cache: bool,
 
     /// Where the code may come from and whether it is trusted
-    /// (`--trust-fork`; shared with `apvm wp install`)
+    /// (`--trust-fork`, `--repo`, `--uncommitted`; shared with `apvm wp
+    /// install`)
     #[command(flatten)]
     pub origin: OriginArgs,
+}
+
+/// Where a build's code may come from and whether it is trusted: the
+/// arguments `apvm build` and `apvm wp install <PLUGIN> <GIT_REF>` share
+/// besides [`SourceArgs`] (no conflict here names an argument only one of
+/// them has).
+#[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
+pub struct OriginArgs {
+    /// Build code that doesn't come from the registry repository (fork PRs;
+    /// `--repo` clones of another origin) without asking
+    ///
+    /// Without it, apvm shows where such code comes from and its commit, and
+    /// asks `[y/N]` before anything is cloned or run (default No); a yes
+    /// approves that commit only, for this run. Unless stdin and stderr are
+    /// terminals (scripts, CI) nothing is asked, so the build is refused
+    /// unless this flag is passed. Building runs that code's own npm/composer scripts with your
+    /// permissions: it runs without well-known credential variables
+    /// (`GITHUB_TOKEN`, `SSH_AUTH_SOCK`, …), but it is not a sandbox.
+    #[arg(long = "trust-fork")]
+    pub trust_fork: bool,
 
     /// Build from this local clone instead of GitHub (never cached)
     ///
@@ -163,26 +184,6 @@ pub struct BuildArgs {
     /// `.gitattributes` rules apply to line endings.
     #[arg(long, requires = "repo")]
     pub uncommitted: bool,
-}
-
-/// Where a build's code may come from and whether it is trusted: the
-/// arguments `apvm build` and `apvm wp install <PLUGIN> <GIT_REF>` share
-/// besides [`SourceArgs`] (no conflict here names an argument only one of
-/// them has).
-#[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
-pub struct OriginArgs {
-    /// Build code that doesn't come from the registry repository (fork PRs;
-    /// `--repo` clones of another origin) without asking
-    ///
-    /// Without it, apvm shows where such code comes from and its commit, and
-    /// asks `[y/N]` before anything is cloned or run (default No); a yes
-    /// approves that commit only, for this run. Unless stdin and stderr are
-    /// terminals (scripts, CI) nothing is asked, so the build is refused
-    /// unless this flag is passed. Building runs that code's own npm/composer scripts with your
-    /// permissions: it runs without well-known credential variables
-    /// (`GITHUB_TOKEN`, `SSH_AUTH_SOCK`, …), but it is not a sandbox.
-    #[arg(long = "trust-fork")]
-    pub trust_fork: bool,
 }
 
 /// What one run of `apvm build` builds, fixed before the first attempt and
@@ -329,10 +330,7 @@ impl BuildArgs {
         // 1b. `--repo`: its work-tree root, shown in the Reference line and
         //     built as is (a parent repository found from a subdirectory is
         //     therefore visible).
-        let local = match &self.repo {
-            Some(dir) => Some(local::open(dir, self.uncommitted).await?),
-            None => None,
-        };
+        let local = local::open_origin(&self.origin).await?;
 
         // 2. What to build: version, variants, output and ref (`job`).
         let job = self.job(builder, local);
@@ -491,12 +489,10 @@ impl BuildArgs {
         let suffix = job.local.as_ref().map(local::suffix).unwrap_or_default();
         if verbose {
             // Verbose mode: print everything, no spinner
-            let reporter = ClosureReporter::new(move |event: &BuildEvent| match event {
-                BuildEvent::ReferenceResolved { resolved } if shown(event) => {
-                    eprintln!("Reference: {}{suffix}", reference_line(resolved));
+            let reporter = ClosureReporter::new(move |event: &BuildEvent| {
+                if shown(event) {
+                    verbose_event(event, &suffix);
                 }
-                _ if shown(event) => verbose_event(event),
-                _ => {}
             });
             return self.dispatch(apvm, job, approval, &reporter).await;
         }
@@ -508,7 +504,9 @@ impl BuildArgs {
             let sp = spinner.clone();
             move |event: &BuildEvent| {
                 if shown(event) {
-                    spinner_event(&sp, event, &|line| println!("  Reference: {line}{suffix}"));
+                    spinner_event(&sp, event, &|line| {
+                        println!("{}", spinner_reference(line, &suffix))
+                    });
                 }
             }
         });
@@ -617,40 +615,55 @@ impl BuildArgs {
     }
 }
 
-/// Print a build event in verbose mode (`--verbose`): every phase, step,
-/// command output line and warning, on stderr.
+/// Print a build event in verbose mode (`--verbose`) on stderr
+/// ([`verbose_line`]).
 ///
 /// # Arguments
 ///
 /// * `event` - The build's event
-pub(crate) fn verbose_event(event: &BuildEvent) {
-    match event {
-        BuildEvent::ReferenceResolved { resolved } => {
-            eprintln!("Reference: {}", reference_line(resolved));
-        }
-        BuildEvent::PhaseStarted { phase, message } => {
-            eprintln!("[{}] {}", phase, message);
-        }
-        BuildEvent::StepStarted { step } => {
-            eprintln!("  > {} ({})", step.label, step.command);
-        }
-        BuildEvent::StepCompleted { step } => {
-            eprintln!("  ✓ {}", step.label);
-        }
-        BuildEvent::CommandOutput { stream, line } => {
-            eprintln!("  [{}] {}", stream, line);
-        }
-        BuildEvent::Warning(msg) => {
-            eprintln!("  ⚠ {}", msg);
-        }
-        BuildEvent::BuildSucceeded { .. } => {
-            eprintln!("[Done] Build succeeded");
-        }
-        BuildEvent::BuildFailed { reason } => {
-            eprintln!("[FAIL] {}", reason);
-        }
-        _ => {}
+/// * `suffix` - What follows the resolved reference (a `--repo` build's
+///   ` (local: …)`, else empty)
+pub(crate) fn verbose_event(event: &BuildEvent, suffix: &str) {
+    if let Some(line) = verbose_line(event, suffix) {
+        eprintln!("{line}");
     }
+}
+
+/// A build event's line in verbose mode: the resolved reference
+/// (`Reference: <reference><suffix>`), every phase, step, command output
+/// line and warning; `None` for the events it doesn't show.
+///
+/// # Arguments
+///
+/// * `event` - The build's event
+/// * `suffix` - What follows the resolved reference
+fn verbose_line(event: &BuildEvent, suffix: &str) -> Option<String> {
+    let line = match event {
+        BuildEvent::ReferenceResolved { resolved } => {
+            format!("Reference: {}{suffix}", reference_line(resolved))
+        }
+        BuildEvent::PhaseStarted { phase, message } => format!("[{}] {}", phase, message),
+        BuildEvent::StepStarted { step } => format!("  > {} ({})", step.label, step.command),
+        BuildEvent::StepCompleted { step } => format!("  ✓ {}", step.label),
+        BuildEvent::CommandOutput { stream, line } => format!("  [{}] {}", stream, line),
+        BuildEvent::Warning(msg) => format!("  ⚠ {}", msg),
+        BuildEvent::BuildSucceeded { .. } => "[Done] Build succeeded".to_string(),
+        BuildEvent::BuildFailed { reason } => format!("[FAIL] {}", reason),
+        _ => return None,
+    };
+    Some(line)
+}
+
+/// The spinner mode's reference line: `  Reference: <line><suffix>`
+/// (`line` from [`spinner_event`]).
+///
+/// # Arguments
+///
+/// * `line` - The reference ([`reference_line`])
+/// * `suffix` - What follows it (a `--repo` build's ` (local: …)`, else
+///   empty)
+pub(crate) fn spinner_reference(line: &str, suffix: &str) -> String {
+    format!("  Reference: {line}{suffix}")
 }
 
 /// The build spinner (stderr), ticking, at `Starting build...`. With
@@ -914,9 +927,11 @@ mod tests {
             },
             output: PathBuf::from("."),
             warm_cache: false,
-            origin: OriginArgs { trust_fork: false },
-            repo: None,
-            uncommitted: false,
+            origin: OriginArgs {
+                trust_fork: false,
+                repo: None,
+                uncommitted: false,
+            },
         }
     }
 
@@ -1097,13 +1112,16 @@ mod tests {
             "--no-cache",
         ])
         .expect("a local build must parse");
-        assert_eq!(cli.args.repo, Some(PathBuf::from("../src/wp-rocket")));
-        assert!(cli.args.uncommitted && cli.args.origin.trust_fork);
+        assert_eq!(
+            cli.args.origin.repo,
+            Some(PathBuf::from("../src/wp-rocket"))
+        );
+        assert!(cli.args.origin.uncommitted && cli.args.origin.trust_fork);
         assert_eq!(cli.args.output, PathBuf::from("./out"));
         let cli = WarmTestCli::try_parse_from(["apvm", "wp-rocket", "HEAD"])
             .expect("a registry build must parse");
-        assert_eq!(cli.args.repo, None);
-        assert!(!cli.args.uncommitted);
+        assert_eq!(cli.args.origin.repo, None);
+        assert!(!cli.args.origin.uncommitted);
     }
 
     /// The `--repo` origin in these tests.
@@ -1357,6 +1375,43 @@ mod tests {
         assert_eq!(reference_line(&r), format!("release '{cut}…'"));
         let r = resolved(RefSource::Release("v1\u{1b}[31m".into()), "v1", None);
         assert_eq!(reference_line(&r), "release 'v1\\u{1b}[31m'");
+    }
+
+    #[test]
+    fn verbose_and_spinner_reference_lines_end_with_the_suffix() {
+        let event = BuildEvent::ReferenceResolved {
+            resolved: resolved(
+                RefSource::Branch("develop".into()),
+                "develop",
+                Some("c45bc8f0"),
+            ),
+        };
+        assert_eq!(
+            verbose_line(&event, " (local: /src/wpr)").as_deref(),
+            Some("Reference: branch 'develop' @ c45bc8f (local: /src/wpr)")
+        );
+        assert_eq!(
+            verbose_line(&event, "").as_deref(),
+            Some("Reference: branch 'develop' @ c45bc8f")
+        );
+        assert_eq!(
+            spinner_reference("branch 'develop' @ c45bc8f", " (local: /src/wpr)"),
+            "  Reference: branch 'develop' @ c45bc8f (local: /src/wpr)"
+        );
+        assert_eq!(spinner_reference("tag 'v1'", ""), "  Reference: tag 'v1'");
+    }
+
+    #[test]
+    fn verbose_lines_keep_their_format_and_skip_silent_events() {
+        let warning = BuildEvent::Warning("w".into());
+        assert_eq!(verbose_line(&warning, " (x)").as_deref(), Some("  ⚠ w"));
+        let failed = BuildEvent::BuildFailed { reason: "r".into() };
+        assert_eq!(verbose_line(&failed, "").as_deref(), Some("[FAIL] r"));
+        let output = BuildEvent::CommandOutput {
+            stream: apvm_core::build::progress::OutputStream::Stdout,
+            line: "l".into(),
+        };
+        assert_eq!(verbose_line(&output, "").as_deref(), Some("  [stdout] l"));
     }
 
     #[test]

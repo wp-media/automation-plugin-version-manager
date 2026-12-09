@@ -1313,7 +1313,7 @@ apvm wp install TARGETS SOURCES [--if-installed fail|skip|replace|reinstall | --
                 [--activate [--network] [--keep-siblings]] [--no-health-check]
                 [--allow-file-mods] RUN
 SOURCES (at least one): [<PLUGIN> <GIT_REF> [--variants <V>[,<V>]] [-v|--ver <VERSION>] [--no-cache]
-                         [--trust-fork]]
+                         [--repo <DIR> [--uncommitted]] [--trust-fork]]
                         [--zip <FILE>]…
 ```
 
@@ -1363,8 +1363,8 @@ PLUGINS group): the zips', then the build's.
   confirmation reason (`network_restore`, `network_switch`), it asks again (no terminal:
   `confirmation_required`; `-y` applies). The run log records `build:
   project <p> ref '<ref>' variants <v,…|-> version '<v>'|- no-cache
-  <yes|no>` (typed text quoted, a `'` inside written `'\''`, as for the
-  zip's file), and a run that fails before its report (a refused plan, a
+  <yes|no>[ approval any][ local '<root>'[ +uncommitted]]` (typed text
+  quoted, a `'` inside written `'\''`, as for the zip's file), and a run that fails before its report (a refused plan, a
   failed build, no confirmation) ends its log with
   `failed: <code>: <message>` and prints `Log: <path>` on stderr. A
   private repository (BackWPup) needs a GitHub token (`GITHUB_TOKEN`,
@@ -1383,9 +1383,26 @@ PLUGINS group): the zips', then the build's.
   both `not_approved`, exit 1, nothing changed, the run log ending
   `failed: not_approved: …`. A yes adds `build approved: commit <sha7>`
   to the run log (the `build:` line ends ` approval any` with
-  `--trust-fork`). Code the plugin's repository doesn't hold (an advisory
-  fork, another remote) can't be named: build it with `apvm build`
-  (`--trust-fork`, `--repo`) and install the zip with `--zip`
+  `--trust-fork`).
+  **Local clones (`--repo <DIR> [--uncommitted]`, need `<PLUGIN>`):**
+  `apvm build --repo`'s meaning ([refs](git-refs.md#local-repository-refs---repo)):
+  `<GIT_REF>` resolved in the clone, never cached (`--no-cache` accepted,
+  redundant). The clone is opened first, before the zips, the inventory
+  or any site (relative to the CWD; any directory inside it: its root is
+  used): one that is no usable repository is `invalid_input`, exit 1,
+  nothing reached, `--dry-run` included (which opens it and builds
+  nothing). The output starts with `Source   wp-rocket · HEAD (local:
+  /src/wp-rocket[, + uncommitted changes]; built after confirmation; not
+  cached)` (the root escaped); `Reference:` and `Build complete:` end
+  ` (local: …)`, `Source: not cached (local build)`; the run log's
+  `build:` line ends ` local '<root>'[ +uncommitted]`. An untrusted clone
+  asks as a fork PR does (`⚠  <root> is not a repository of <owner> on
+  github.com …`; no terminal: `Local repository '<root>' <reason>;
+  re-run with --trust-fork to build it`; declined: `… was not approved;
+  nothing was built`; all `not_approved`). `--uncommitted` on a ref that
+  is not `HEAD`'s commit is `invalid_input` (when the build starts).
+  Code the plugin's repository doesn't hold (an advisory fork, another
+  remote): clone it and install with `--repo`
   ([recipe](git-refs.md#building-from-other-sources)).
 
 - **Zips first, locally:** each `--zip` (repeatable, in order) must be a
