@@ -81,8 +81,9 @@ pub use build::progress::{
 pub use build::{ArtifactOrigin, ProducedArtifact, VersionOverride};
 pub use cache_status::CacheStatus;
 pub use commands::{
-    BuildOutput, BuildRequest, ForkApproval, LocalOrigin, LocalSource, SAFE_VERSION_CHARS,
-    WarmRequest, ensure_fork_approved, ensure_local_approved, is_release_ref, is_safe_version,
+    BuildOutput, BuildRequest, DROP_FROM_REPO_ADVICE, ForkApproval, LocalOrigin, LocalSource,
+    SAFE_VERSION_CHARS, WarmRequest, ensure_fork_approved, ensure_local_approved, is_release_ref,
+    is_safe_version,
 };
 // Build → package → install (plan §8.1).
 pub use deploy::{
