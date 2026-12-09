@@ -35,7 +35,7 @@ use crate::sites_install_build::{InstallBuild, install_build};
 use crate::teardown;
 use crate::types::{
     BuildOptions, FROM_REPO_WARM, JsBuildEvent, JsBuildOutput, JsReleaseSelector, WarmOptions,
-    fork_approval, given, local_source, source_repo,
+    build_sources, fork_approval, given,
 };
 
 /// Main APVM instance for building WordPress plugins.
@@ -974,9 +974,9 @@ impl Apvm {
 }
 
 /// The core build request of `options`, including per-call cache
-/// overrides, the fork approval ([`fork_approval`]), the local
-/// repository ([`local_source`]) and the other GitHub repository
-/// ([`source_repo`]).
+/// overrides, the fork approval ([`fork_approval`]), then the local
+/// repository and the other GitHub repository ([`build_sources`], which
+/// `installBuild()` shares, so both refuse in the same order).
 ///
 /// # Arguments
 ///
@@ -993,8 +993,12 @@ fn build_request(options: BuildOptions) -> Result<apvm_core::BuildRequest, Strin
         given(options.approved_fork_commit),
         given(options.trust_fork),
     )?;
-    let local = local_source(given(options.repo_path), given(options.include_uncommitted))?;
-    let from_repo = source_repo(given(options.from_repo), &options.git_ref, local.is_some())?;
+    let (local, from_repo) = build_sources(
+        given(options.repo_path),
+        given(options.include_uncommitted),
+        given(options.from_repo),
+        &options.git_ref,
+    )?;
     Ok(
         apvm_core::BuildRequest::new(options.project, options.git_ref, options.output_dir)
             .version(options.version)
@@ -1288,6 +1292,22 @@ mod tests {
         options.from_repo = Some(Either::A("o/r".to_string()));
         options.repo_path = Some(Either::B(Null));
         assert!(build_request(options).is_ok());
+    }
+
+    #[test]
+    fn build_options_report_the_other_repository_conflict_before_the_path() {
+        // A path relative on every platform: the conflict is reported, not
+        // the path, as `installBuild()` does.
+        for path in ["repo", ""] {
+            let mut options = build_options(None, None);
+            options.from_repo = Some(Either::A("o/r".to_string()));
+            options.repo_path = Some(Either::A(path.to_string()));
+            let err = build_request(options).unwrap_err();
+            assert!(
+                err.starts_with("`fromRepo` and `repoPath` cannot be combined"),
+                "{path:?}: {err}"
+            );
+        }
     }
 
     #[test]
