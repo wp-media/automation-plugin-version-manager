@@ -158,9 +158,7 @@ Order and dependencies (each phase header repeats its own):
 ### P2 — D: local clones for install builds
 
 #### P2.1 — Core: `BuildPackageRequest.local` · S · easy · Depends: P1.1 · Parallel: P1.2, P1.3
-- **How:** `pub local: Option<LocalSource>` + setter, passed by `build_request`; `log_line` appends ` local '<root>'[ +uncommitted]` only when set (quoted, escaped).
-- **Tests:** unit (passes through; log line); a `build_package` test on a scratch repo (helpers of `tests/local_build_e2e.rs`): artifacts bound, no cache row; untrusted repo, `Deny` → `LocalRepoNotTrusted` (`not_approved`).
-- **Docs:** `crates/core/README.md`.
+- **Done (2026-12-09):** `BuildPackageRequest.local: Option<LocalSource>` (default `None`) + `local()` setter, passed on by `build_request`; the repo is opened when the build starts (front ends wanting an early check open it themselves, P2.2). `log_line` appends ` local '<dir>'[ +uncommitted]` after the approval suffix, only when set; `<dir>` is `repo_dir` **as given** (`log_quoted`, non-UTF-8 lossy), so P2.2/P2.3 should pass the absolute root. E2E in `tests/local_build_e2e.rs` (`PluginBuilder`): trusted → packaged, cache untouched; foreign origin + `Deny` → `LocalRepoNotTrusted` / `not_approved`, nothing cloned or run; `Commit(sha)` then builds.
 
 #### P2.2 — CLI: `wp install --repo/--uncommitted` · S · easy · Depends: P1.2, P2.1 · Parallel: P2.3
 - **How:** move `repo`/`uncommitted` into `OriginArgs` (`--uncommitted` `requires = "repo"`; `--warm-cache` conflicts with `repo`, set in P1.2). In `wp install`, `--repo` requires a build source. `execute` builds the packager before `prepare`: open the repo (`LocalRepo::open`, absolute root) **once** before the packager is created and pass the `LocalSource` into both the request and the log line, so no site is probed on a bad path (`invalid_input`). `Source` line: `Source   <plugin> · <ref> (local: <root>[, + uncommitted changes]; built after confirmation; not cached)`. `--no-cache` accepted, redundant.
