@@ -126,7 +126,8 @@ an untrusted fork PR build asks first, even when cached, before anything is clon
 building it runs the fork's own npm/composer scripts with your permissions.
 apvm prints `⚠  PR #N comes from a fork (owner/repo), not from <owner/repo>.`,
 what that means and the commit, then `Build it? [y/N]` (default No; only `y`
-or `yes` builds). A yes approves that commit for this run only: if the PR
+or `yes` builds; on Unix, keys typed before this (or `--repo`'s) question is shown are
+discarded, so a `y` typed ahead never answers it). A yes approves that commit for this run only: if the PR
 moved meanwhile, `PR #N changed since you approved it (abc1234 → def5678);
 run the command again`. Without a terminal (stdin or stderr redirected) it fails with `PR #N is from a
 fork; re-run with --trust-fork to build it`; `--trust-fork` builds without

@@ -26,6 +26,7 @@
 
 use std::cell::RefCell;
 use std::future::Future;
+use std::io::Write;
 use std::pin::Pin;
 
 use apvm_core::build::progress::{BuildEvent, ClosureReporter};
@@ -168,10 +169,9 @@ impl<E: Engine, P: Packager> Engine for BuildEngine<E, P> {
 pub struct ApvmPackager {
     /// Makes the instance.
     connect: Connect,
-    /// What to build.
+    /// What to build; its approval ([`approved_request`]) is the one the
+    /// build starts with ([`ForkApproval::Any`]: `--trust-fork`).
     request: BuildPackageRequest,
-    /// `--trust-fork`: build untrusted code without asking.
-    trust_fork: bool,
     /// `--verbose`.
     verbose: bool,
     /// `--json`.
@@ -199,7 +199,6 @@ impl ApvmPackager {
         Self {
             connect: context.connect,
             request: approved_request(source, origin),
-            trust_fork: origin.trust_fork,
             verbose: context.verbose,
             json,
             notes: RefCell::new(Vec::new()),
@@ -228,9 +227,7 @@ impl ApvmPackager {
         show_reference: bool,
     ) -> apvm_core::Result<BuiltPackages> {
         let request = self.request.clone().fork_approval(approval);
-        let shown = move |event: &BuildEvent| {
-            show_reference || !matches!(event, BuildEvent::ReferenceResolved { .. })
-        };
+        let shown = move |event: &BuildEvent| shows_event(show_reference, event);
         if self.verbose {
             let reporter = ClosureReporter::new(move |event: &BuildEvent| {
                 if shown(event) {
@@ -263,18 +260,41 @@ impl ApvmPackager {
     }
 }
 
-/// Print `text` on stdout, or on stderr with `--json`.
+/// Print `text` on stdout, or on stderr with `--json` ([`write_shown`]).
 ///
 /// # Arguments
 ///
 /// * `json` - `--json`
 /// * `text` - The line
 fn show(json: bool, text: &str) {
-    if json {
-        eprintln!("{text}");
-    } else {
-        println!("{text}");
-    }
+    write_shown(json, text, &mut std::io::stdout(), &mut std::io::stderr());
+}
+
+/// Write `text` and a line end to `out`, or to `err` with `--json`
+/// (stdout holds only the JSON document). Best effort, as `println!`
+/// would be without its panic: a closed stream loses the line only.
+///
+/// # Arguments
+///
+/// * `json` - `--json`
+/// * `text` - The line
+/// * `out` - The command's output (stdout)
+/// * `err` - The diagnostics (stderr)
+fn write_shown(json: bool, text: &str, out: &mut dyn Write, err: &mut dyn Write) {
+    let target: &mut dyn Write = if json { err } else { out };
+    let _ = writeln!(target, "{text}").and_then(|()| target.flush());
+}
+
+/// Whether an attempt shows `event`: all of them, but the resolved
+/// reference only when `show_reference` (the first attempt), so a retry
+/// after the approval does not print `Reference:` twice.
+///
+/// # Arguments
+///
+/// * `show_reference` - Whether this attempt prints the reference
+/// * `event` - The build's event
+fn shows_event(show_reference: bool, event: &BuildEvent) -> bool {
+    show_reference || !matches!(event, BuildEvent::ReferenceResolved { .. })
 }
 
 /// Clears the spinner when dropped: at the build's end, whether it built
@@ -293,11 +313,11 @@ impl Packager for ApvmPackager {
     async fn make(&self) -> Result<BuiltPackages, Failure> {
         let apvm = (self.connect)().await?;
         let project = apvm.registry.get(&self.request.project)?;
-        let registry = format!("{}/{}", project.owner, project.repo);
+        let registry = approval::registry_name(project);
         self.show(&format!("\n{}", build_header(&self.request)));
         let note = |line: &str| self.notes.borrow_mut().push(line.to_string());
         let built = build_approved(
-            self.trust_fork,
+            self.request.fork_approval == ForkApproval::Any,
             &registry,
             &mut approval::ask_on_terminal,
             &note,

@@ -133,6 +133,8 @@ Order and dependencies (each phase header repeats its own):
   - The run log's `build approved: commit <sha7>` flows through defaulted `Packager::take_log_notes` / `Engine::take_log_notes`; `lifecycle::plan_and_apply` now takes the `LogFileReporter` and writes them right after `bind` (built or failed), before any `failed:` line.
   - Test edits (shape only): the §4 `BuildArgs` literal, plus three `cli.args.trust_fork` → `cli.args.origin.trust_fork` reads in the same test module (same move; not listed in §4).
   - The "head commit is unknown" CLI refusal stays as defense in depth; since P1.0 core refuses an unpinned fork earlier (`Error::Git`), and SKILL.md's row now shows that message.
+  - Every code-trust question (fork and `--repo`, `apvm build` and `wp install`; not the plan's question) first discards typed-ahead terminal input (`approval::ask_on_terminal` → `ask_fresh`; Unix `rustix::termios::tcflush` IFlush, workspace rustix gained the `termios` feature; best effort; no-op elsewhere).
+  - F2's planned "hermetic test of that path" can't run from the CLI (core's GitHub fake is `#[cfg(test)]`): the lifecycle tests with a packager running `build_approved`, plus unit tests of `ApvmPackager`'s pieces (`shows_event`, `write_shown` routing, `approval::registry_name`, the trust taken from `request.fork_approval`), replace it.
   - Not verified live (no test site here): the real terminal prompt during `wp install` against a fork PR (asks, **n** changes nothing; no TTY refuses; `--trust-fork` builds the head). Covered hermetically through the lifecycle with a packager running `build_approved`.
 
 #### P1.3 — napi: `installBuild` approval · S · easy · Depends: P1.1 · Parallel: P1.2, P2.1

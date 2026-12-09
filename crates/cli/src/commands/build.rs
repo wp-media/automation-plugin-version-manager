@@ -401,7 +401,7 @@ impl BuildArgs {
         // it joins this header block above the spinner (with the `--repo`
         // root). A blank line is emitted before the results summary instead.
 
-        let registry = format!("{}/{}", project.owner, project.repo);
+        let registry = approval::registry_name(project);
         let result = approval::run_approved(
             self.origin.trust_fork,
             &registry,

@@ -1279,3 +1279,65 @@ fn the_logged_request_starts_with_any_only_under_trust_fork() {
         trusted.log_line()
     );
 }
+
+#[test]
+fn a_retry_shows_every_event_but_the_reference_again() {
+    let reference = BuildEvent::ReferenceResolved {
+        resolved: apvm_core::ResolvedRef {
+            input: "pr:9172".into(),
+            source: apvm_core::RefSource::PullRequest(9172),
+            git_ref: "someone:fix".into(),
+            commit_sha: Some(SHA.into()),
+            fork: None,
+        },
+    };
+    let warning = BuildEvent::Warning("w".into());
+    assert!(shows_event(true, &reference), "the first attempt prints it");
+    assert!(!shows_event(false, &reference), "a retry does not");
+    assert!(shows_event(true, &warning) && shows_event(false, &warning));
+}
+
+#[test]
+fn shown_text_goes_to_stdout_or_with_json_to_stderr() {
+    for json in [false, true] {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        write_shown(json, "  Reference: PR #1 @ c45bc8f", &mut out, &mut err);
+        let (written, untouched) = if json { (err, out) } else { (out, err) };
+        assert_eq!(written, b"  Reference: PR #1 @ c45bc8f\n", "json {json}");
+        assert!(untouched.is_empty(), "json {json}");
+    }
+}
+
+#[test]
+fn a_closed_stream_loses_the_line_without_failing() {
+    /// A writer whose every write fails.
+    struct Closed;
+    impl std::io::Write for Closed {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("closed"))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut err = Vec::new();
+    write_shown(false, "line", &mut Closed, &mut err);
+    assert!(err.is_empty());
+}
+
+#[test]
+fn the_packager_trusts_only_what_its_request_starts_with() {
+    let context = || BuildContext {
+        connect: Box::new(|| Box::pin(async { Err(Failure::Usage("no apvm in tests".into())) })),
+        verbose: false,
+    };
+    let source = source("imagify", "pr:9172", None);
+    let trusted = ApvmPackager::new(context(), &source, &OriginArgs { trust_fork: true }, false);
+    assert_eq!(trusted.request.fork_approval, ForkApproval::Any);
+    let asking = ApvmPackager::new(context(), &source, &OriginArgs::default(), true);
+    assert_eq!(asking.request.fork_approval, ForkApproval::Deny);
+    // Nothing is built (nor asked) when the instance can't be made.
+    let failure = block_on(asking.make()).expect_err("no instance");
+    assert_eq!(failure.code(), "invalid_input");
+    assert!(asking.take_log_notes().is_empty());
+}

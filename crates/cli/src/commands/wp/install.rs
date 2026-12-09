@@ -167,12 +167,12 @@ fn plugin_name(value: &str) -> Result<String, String> {
 
 /// `--trust-fork`'s help in `wp install` (`apvm build`'s names `--repo`,
 /// which `wp install` does not take).
-const TRUST_FORK_HELP: &str = "With <PLUGIN>: build a fork PR without asking (scripts, CI); \
-     -y does not approve it";
+const TRUST_FORK_HELP: &str = "With <PLUGIN>: build a fork PR of another owner without asking \
+     (scripts, CI); -y does not approve it";
 
 /// `--trust-fork`'s long help in `wp install`.
 const TRUST_FORK_LONG_HELP: &str = "With <PLUGIN>: build code that doesn't come from the \
-     plugin's registry repository (a fork PR) without asking (scripts, CI)\n\n\
+     plugin's registry owner (a fork PR of another owner) without asking (scripts, CI)\n\n\
      Without it, such a build asks [y/N] once the plan is confirmed and before any site is \
      changed, showing where the code comes from and its commit; a yes approves that commit \
      only, for this run. Unless stdin and stderr are terminals nothing is asked and the \
