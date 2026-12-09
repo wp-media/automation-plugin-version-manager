@@ -1,10 +1,11 @@
 //! Self-uninstall command implementation.
 //!
-//! Removes the APVM binary from disk, plus the **global** Claude Code skill
-//! (`~/.claude/skills/apvm-cli`) when installed — a leftover skill would
-//! keep steering Claude toward a CLI that no longer exists. Project-local
-//! skills live in arbitrary repositories and cannot be discovered from here;
-//! they are removed per project with `apvm skill uninstall`.
+//! Removes the APVM binary from disk, plus every **global** skill copy
+//! (`~/.claude/skills/apvm-cli`, `~/.agents/skills/apvm-cli`) installed — a
+//! leftover skill would keep steering agents toward a CLI that no longer
+//! exists. Project-local skills live in arbitrary repositories and cannot be
+//! discovered from here; they are removed per project with
+//! `apvm skill uninstall`.
 //!
 //! On Unix the binary file is unlinked immediately; on Windows a helper
 //! process deletes it after the current process exits.
@@ -95,12 +96,12 @@ fn resolve_bin_dir(exe_path: &std::path::Path) -> Result<PathBuf> {
 ///
 /// # Steps
 ///
-/// 1. Resolve the path of the running binary and detect the global
-///    Claude Code skill installation (if any)
+/// 1. Resolve the path of the running binary and detect the global skill
+///    installations (one per target found)
 /// 2. Show what will be removed and what will be kept
 /// 3. Ask the user for confirmation (unless `--yes`)
-/// 4. Remove the global Claude Code skill (non-fatal: a refusal — symlink,
-///    stray file, no `SKILL.md` — only warns, the uninstall continues)
+/// 4. Remove each global skill copy (non-fatal: a refusal — symlink, stray
+///    file, no `SKILL.md` — only warns, the uninstall continues)
 /// 5. Delete the binary via `self_replace::self_delete_outside_path`
 /// 6. Attempt to remove the now-empty `bin/` directory
 /// 7. Print success message
@@ -112,7 +113,7 @@ pub fn execute(skip_confirm: bool) -> Result<()> {
     // ── 1. Resolve paths ─────────────────────────────────────────────────
     let exe_path = resolve_exe_path()?;
     let bin_dir = resolve_bin_dir(&exe_path)?;
-    let global_skill = super::skill::detect_global_installation();
+    let global_skills = super::skill::detect_global_installations();
 
     // ── 2. Display plan ──────────────────────────────────────────────────
     eprintln!();
@@ -126,12 +127,12 @@ pub fn execute(skip_confirm: bool) -> Result<()> {
     eprintln!("  The following will be {}:", bold("removed"));
     eprintln!();
     eprintln!("    {}  {}", dim("Binary :"), exe_path.display());
-    if let Some(skill_dir) = &global_skill {
+    for (target, skill_dir) in &global_skills {
         eprintln!(
             "    {}  {}  {}",
             dim("Skill  :"),
             skill_dir.display(),
-            dim("(global Claude Code skill)")
+            dim(&format!("(global skill for {})", target.label()))
         );
     }
     eprintln!();
@@ -185,23 +186,26 @@ pub fn execute(skip_confirm: bool) -> Result<()> {
         }
     }
 
-    // ── 4. Remove the global Claude Code skill ───────────────────────────
+    // ── 4. Remove the global skill copies ────────────────────────────────
     //
     // Done *before* the binary goes away so a failure can still be retried
     // with `apvm skill uninstall -g`. Non-fatal: the guarded removal refuses
     // symlinks, stray files, and directories without a SKILL.md — in those
     // cases the uninstall proceeds and the user is pointed at manual cleanup.
-    if let Some(skill_dir) = &global_skill {
+    if !global_skills.is_empty() {
         eprintln!();
+    }
+    for (target, skill_dir) in &global_skills {
+        let label = target.label();
         match super::skill::remove_installation(skill_dir) {
             Ok(super::skill::UninstallOutcome::Removed) => {
-                success("Removed the global Claude Code skill.");
+                success(&format!("Removed the global skill for {label}."));
             }
             // Disappeared between the plan display and now — nothing to do.
             Ok(super::skill::UninstallOutcome::NotInstalled) => {}
             Err(e) => {
                 warn(&format!(
-                    "Could not remove the global Claude Code skill: {e}\n      \
+                    "Could not remove the global skill for {label}: {e}\n      \
                      Continuing with the uninstall."
                 ));
             }

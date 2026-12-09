@@ -409,7 +409,7 @@ apvm skill uninstall
 apvm skill uninstall -g
 ```
 
-Installs the bundled `apvm-cli` [Claude Code skill](https://code.claude.com/docs/en/skills) so Claude knows the full CLI surface. The skill files are embedded in the binary at compile time, so the command works offline and the installed skill always matches the binary version. Existing installations are replaced; `uninstall` removes only the `apvm-cli` skill directory, never `.claude/` or other skills. See the [CLI crate README](crates/cli/README.md#skill-command) for details.
+Installs the bundled `apvm-cli` [Claude Code skill](https://code.claude.com/docs/en/skills) so Claude knows the full CLI surface. The skill files are embedded in the binary at compile time, so the command works offline and the installed skill always matches the binary version. Existing installations are replaced (a directory without `SKILL.md` is refused, never deleted); `uninstall` removes only the `apvm-cli` skill directory, never `.claude/` or other skills. See the [CLI crate README](crates/cli/README.md#skill-command) for details.
 
 ### Update
 
@@ -440,7 +440,7 @@ apvm uninstall
 apvm uninstall -y
 ```
 
-Removes the `apvm` binary and its `bin/` directory, plus the global Claude Code skill (`~/.claude/skills/apvm-cli/`) if installed. Does not remove configuration, build artifacts, or project-local skills (use `apvm skill uninstall` inside each project first).
+Removes the `apvm` binary and its `bin/` directory, plus the global skill copies (`~/.claude/skills/apvm-cli/`, `~/.agents/skills/apvm-cli/`) if installed. Does not remove configuration, build artifacts, or project-local skills (use `apvm skill uninstall` inside each project first).
 
 ### GitHub Token Resolution
 

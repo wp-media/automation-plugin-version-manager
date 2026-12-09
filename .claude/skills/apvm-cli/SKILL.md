@@ -964,7 +964,7 @@ humans setting up a machine or project — but run it if the user asks.
 
 | Subcommand  | Effect on `./.claude/skills/apvm-cli/` (default) or `~/.claude/skills/apvm-cli/` (`-g`/`--global`) |
 |-------------|------------------------------------------------------------------------------|
-| `install`   | Write the skill there (directories created, existing install replaced)       |
+| `install`   | Write the skill there (directories created, existing install or symlink replaced; a directory without `SKILL.md` is refused) |
 | `uninstall` | Remove exactly that directory — parents and other skills are never touched   |
 
 Behavior notes:
@@ -974,6 +974,9 @@ Behavior notes:
   installed skill always matches the binary version exactly.
 - A project `install` outside a git repository prints a **warning** but still
   installs (informational only).
+- `install` **refuses** (exit 1, nothing written) to replace a directory
+  without a `SKILL.md` — move or delete it manually. A symlink there (even
+  dangling) is replaced by a real copy; its target is never touched.
 - `uninstall` succeeds (exit 0) when the skill is not installed — idempotent.
   It **refuses** (exit 1) to remove a path that is a symlink, a file, or a
   directory without a `SKILL.md`, telling you to delete it manually.
@@ -1026,8 +1029,8 @@ it never self-updates.
 ### `apvm uninstall [-y|--yes]`
 
 Removes the `apvm` binary and its containing `bin/` directory
-(`~/.apvm/bin/`), plus the **global** Claude Code skill
-(`~/.claude/skills/apvm-cli/`) when installed (non-fatal: a refusal —
+(`~/.apvm/bin/`), plus each **global** skill copy installed
+(`~/.claude/skills/apvm-cli/`, `~/.agents/skills/apvm-cli/`) (non-fatal: a refusal —
 symlink, stray file, no `SKILL.md` — only warns). Does **not** remove
 `config.json`, the cache, or **project-local** skills
 (`./.claude/skills/apvm-cli` in individual repos) — remove those per project
