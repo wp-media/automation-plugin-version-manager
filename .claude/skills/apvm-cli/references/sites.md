@@ -1354,7 +1354,8 @@ PLUGINS group): the zips', then the build's.
   inspected and must install to its declared slug and variant. A build
   that fails changes nothing (`build_failed`, exit 1; `invalid_input` for
   a missing branch, tag or commit, an unknown release, a missing token, an
-  unreadable config file, …; `not_approved` for an unapproved fork PR). Ctrl-C ends apvm at once, as for any
+  unreadable config file, …; `not_approved` for code not approved: a fork
+  PR, a clone or a repository, below). Ctrl-C ends apvm at once, as for any
   command (no site is locked or staged during the build); a temp dir it
   leaves behind is removed by a later build once a day old (only this
   user's `0700` `apvm-deploy-*` directories no run still holds locked,

@@ -127,8 +127,9 @@ an untrusted fork PR build asks first, even when cached, before anything is clon
 building it runs the fork's own npm/composer scripts with your permissions.
 apvm prints `⚠  PR #N comes from a fork (owner/repo), not from <owner/repo>.`,
 what that means and the commit, then `Build it? [y/N]` (default No; only `y`
-or `yes` builds; on Unix, keys typed before this (or `--repo`'s) question is shown are
-discarded, so a `y` typed ahead never answers it). A yes approves that commit for this run only: if the PR
+or `yes` builds; on Unix, keys typed before any code-trust question (fork,
+`--repo`, `--from-repo`) is shown are discarded, so a `y` typed ahead never
+answers it). A yes approves that commit for this run only: if the PR
 moved meanwhile, `PR #N changed since you approved it (abc1234 → def5678);
 run the command again`. Without a terminal (stdin or stderr redirected) it fails with `PR #N is from a
 fork; re-run with --trust-fork to build it`; `--trust-fork` builds without
@@ -1100,7 +1101,7 @@ token never breaks a public build's clone.
 | `Error: Repository <o/r> changed since you approved it (abc1234 → def5678); run the command again` (`not_approved`) | The ref got a new push between your yes and the build; nothing unapproved was built. Re-run and review the new commit. |
 | `Error: Repository '<o/r>' was not found on GitHub: check the name; a private repository needs a GitHub token with access to it` (`--from-repo`; `wp install`: `invalid_input`) | Typo, or a private repository (e.g. an advisory fork) your token can't read, or a published advisory's deleted fork. Check the name and the token (`apvm config get token`, `gh auth status`). |
 | `Error: '<ref>' is a release: a build from another repository (<o/r>) can't download prebuilt release assets; …` / `Repository '<o/r>' is the <plugin> project's own repository: drop --from-repo to build from it` (`invalid_input`) | `--from-repo` builds source only; and the registry repository is built without it. |
-| `Error: Git error: PR #N comes from a fork and its head commit is unknown; a fork PR builds only the commit it was resolved at, so it is not built` | GitHub gave no full head commit for the fork PR, so it can't be pinned (nor approved for one commit); refused before anything is asked, cloned or run, `--trust-fork` included. Retry later; if it persists, check the PR on GitHub. |
+| `Error: Git error: PR #N comes from a fork and its head commit is unknown; a fork PR builds only the commit it was resolved at, so it is not built` / `Git error: <ref> of <o/r> resolved to no full commit SHA; …` (`--from-repo`) | GitHub gave no full commit for the fork PR (or the other repository's ref), so it can't be pinned (nor approved for one commit); refused before anything is asked, cloned or run, `--trust-fork` included. Retry later; if it persists, check the PR on GitHub. |
 | `Error: PR #N changed since you approved it (abc1234 → def5678); run the command again` | The PR got a new push between your yes and the build; nothing unapproved was built. Re-run and review the new commit. |
 | `Error: Git error: PR #N: the fetched refs/pull/N/head doesn't contain resolved commit <sha> (the PR was pushed to, or GitHub hasn't updated the ref yet); …` | The fork PR got a new push between resolving (and approving) and fetching, or GitHub's ref still lags behind its API; nothing was built. Re-run to resolve it again (and review a new head). (A same-repo PR builds the fetched head with a `⚠ PR #N moved …` warning instead.) |
 | `Error: Cache error: PR #N comes from a fork (owner:branch) not owned by the registry owner; such builds are never cached, so there is nothing to warm: build it instead` (`--warm-cache`) | Builds of forks the registry owner doesn't own are never stored (the cache holds no trust), so such a warm gains nothing (a fork of the owner warms normally); it is refused before any approval question, nothing was cloned or run. Build it without `--warm-cache` (a cached build of its commit is still served). |
