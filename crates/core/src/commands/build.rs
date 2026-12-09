@@ -703,7 +703,8 @@ async fn reset_to_default_branch(workspace: &BuildWorkspace, target: &BuildTarge
 /// Refuse a fork PR (trusted owner or not) whose head commit is unknown
 /// (absent, or not a full SHA), right after resolving and before anything
 /// is reported, cached, cloned or run: a fork builds only its pinned,
-/// resolved head ([`pull_request_target`] checks again at checkout).
+/// resolved head ([`checkout_resolved_on`]'s `pull_request_target` checks
+/// again at checkout).
 ///
 /// # Arguments
 ///
@@ -882,8 +883,8 @@ pub struct BuildCommand<'a> {
 #[cfg(test)]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct GitSeen {
-    /// The token given to `RemoteGit` for `ls-remote` resolution, per
-    /// resolution.
+    /// The token the `ls-remote` client (`RemoteGit`) holds, read from
+    /// the built client, per resolution.
     pub(crate) remote_tokens: Vec<Option<String>>,
     /// The token the clone's workspace holds, per clone.
     pub(crate) workspace_tokens: Vec<Option<String>>,
@@ -1565,7 +1566,7 @@ impl<'a> BuildCommand<'a> {
     /// re-pointed at their canonical in-cache paths.
     ///
     /// Any fork PR is built from the exact commit it was resolved (and, if
-    /// untrusted, approved) at ([`checkout_resolved`] verifies HEAD before
+    /// untrusted, approved) at ([`checkout_resolved_on`] verifies HEAD before
     /// anything else). An untrusted one also builds without apvm's
     /// credential variables ([`trust::CREDENTIAL_ENV_VARS`]) and never
     /// touches the cache after checkout: no partial reuse, no store
@@ -2513,10 +2514,10 @@ mod from_repo_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    // Moved out of the parent with the checkout code (`commands::checkout`).
     use crate::build::BuildContext;
     use crate::build::plugins::{BuildArtifact, Builder, VersionRequirement};
     use crate::build::progress::{BuildStep, NullReporter};
+    // Moved out of the parent with the checkout code (`commands::checkout`).
     use crate::git::{BuildWorkspace, Repository};
     use crate::projects::Project;
     use std::path::PathBuf;

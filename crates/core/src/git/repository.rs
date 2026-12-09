@@ -748,11 +748,6 @@ impl Repository {
     }
 }
 
-/// `cmd` with `auth`'s environment set, when given.
-///
-/// # Returns
-///
-/// `cmd`, ready for its arguments.
 /// What a fresh clone's work tree holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CloneTree {
@@ -762,6 +757,11 @@ enum CloneTree {
     Empty,
 }
 
+/// `cmd` with `auth`'s environment set, when given.
+///
+/// # Returns
+///
+/// `cmd`, ready for its arguments.
 fn authenticated(
     mut cmd: tokio::process::Command,
     auth: Option<&TokenAuth>,
