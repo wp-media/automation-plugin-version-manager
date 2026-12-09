@@ -518,6 +518,10 @@ pub struct JsBuildOutput {
     /// whether uncommitted changes were included. Absent (`undefined`) for
     /// builds from the project's repository (and for `warmCache()`).
     pub local: Option<JsLocalOrigin>,
+    /// Set for a build from another GitHub repository (`fromRepo`): its
+    /// canonical `owner/repo` as GitHub names it (its case, after a rename
+    /// or transfer), not as typed. `null` for every other build.
+    pub from_repo: Either<String, Null>,
 }
 
 impl From<apvm_core::BuildOutput> for JsBuildOutput {
@@ -537,6 +541,7 @@ impl From<apvm_core::BuildOutput> for JsBuildOutput {
                 .as_ref()
                 .map(JsVersionOverride::from),
             local: output.local.as_ref().map(JsLocalOrigin::from),
+            from_repo: output.from_repo.map_or(Either::B(Null), Either::A),
         }
     }
 }
@@ -886,6 +891,21 @@ pub struct BuildOptions {
     /// `gitRef` must then resolve to `HEAD`'s commit. `true` without
     /// `repoPath` rejects with `InvalidArg`. `null` is absent.
     pub include_uncommitted: Option<Either<bool, Null>>,
+
+    /// Build `gitRef` from this other github.com repository instead of the
+    /// project's: `OWNER/REPO` (no URL or host; one trailing `.git` is
+    /// dropped), e.g. a GitHub Security Advisory temporary private fork.
+    /// `gitRef` (`pr:`, branch, tag, commit) is resolved there; a
+    /// `release:` one rejects with `InvalidArg` (release assets are
+    /// prebuilt, never built here), as do an invalid name, the project's
+    /// own repository, and `repoPath` beside it. Never cached; the build is
+    /// pinned to the resolved commit. A repository of another owner than
+    /// the project repository's is untrusted: it rejects with
+    /// `SourceRepoNotTrusted` (`err.repo`, `err.commit`) unless
+    /// `approvedForkCommit` or `trustFork` approves it. The token is sent
+    /// to git only for a private repository; a missing one (or one the
+    /// token can't see) rejects with `InvalidArg`. `null` is absent.
+    pub from_repo: Option<Either<String, Null>>,
 }
 
 // =============================================================================
@@ -985,6 +1005,14 @@ pub struct WarmOptions {
     /// before any approval is checked (`GenericFailure`: such builds are
     /// never cached, so there is nothing to warm).
     pub trust_fork: Option<Either<bool, Null>>,
+
+    /// Not a warm option: a build from another GitHub repository is never
+    /// cached, so there is nothing to warm. Any value but `null` rejects
+    /// with `InvalidArg` (instead of warming the project's repository).
+    /// Typed `never`, so TypeScript refuses every value; `null` is
+    /// accepted at runtime only (as absent).
+    #[napi(ts_type = "never")]
+    pub from_repo: Option<Either<String, Null>>,
 }
 
 /// The value of an option that may be `null`: `null` and absent are both
@@ -1074,6 +1102,63 @@ pub(crate) fn local_source(
         apvm_core::LocalSource::new(path).uncommitted(uncommitted),
     ))
 }
+
+/// The other GitHub repository a call's `fromRepo` asks to build from.
+///
+/// Pure, so the validation is unit-tested. Checked in this order: the name
+/// ([`GitHubRepo::parse`](apvm_core::git::GitHubRepo::parse): strict
+/// `OWNER/REPO`, its refusal cut and escaped), one source per build (not
+/// with `repoPath`), then no release reference
+/// ([`apvm_core::is_release_ref`]: release assets of another repository
+/// are prebuilt binaries no build gate sees). The core refuses the last
+/// two again; refusing here rejects before any site is reached.
+///
+/// # Arguments
+///
+/// * `from_repo` - `fromRepo` (`None`: absent or `null`)
+/// * `git_ref` - `gitRef`, as typed
+/// * `has_repo_path` - Whether `repoPath` is given
+///
+/// # Returns
+///
+/// The parsed repository, `None` without `fromRepo`.
+///
+/// # Errors
+///
+/// A message (an `InvalidArg` rejection) for an invalid name, `repoPath`
+/// beside it, or a `release:` `gitRef`. Neither of the last two echoes the
+/// caller's values.
+pub(crate) fn source_repo(
+    from_repo: Option<String>,
+    git_ref: &str,
+    has_repo_path: bool,
+) -> Result<Option<apvm_core::git::GitHubRepo>, String> {
+    let Some(input) = from_repo else {
+        return Ok(None);
+    };
+    let repo =
+        apvm_core::git::GitHubRepo::parse(&input).map_err(|err| format!("`fromRepo`: {err}"))?;
+    if has_repo_path {
+        return Err(FROM_REPO_WITH_REPO_PATH.to_string());
+    }
+    if apvm_core::is_release_ref(git_ref) {
+        return Err(FROM_REPO_RELEASE.to_string());
+    }
+    Ok(Some(repo))
+}
+
+/// Why `fromRepo` beside `repoPath` is refused.
+const FROM_REPO_WITH_REPO_PATH: &str = "`fromRepo` and `repoPath` cannot be combined: a build \
+     takes one source, a local repository or another GitHub repository";
+
+/// Why a `release:` `gitRef` with `fromRepo` is refused.
+const FROM_REPO_RELEASE: &str = "`fromRepo` can't build a `release:` `gitRef`: release assets \
+     are prebuilt, never built here; build a branch, tag, commit or PR of that repository \
+     instead";
+
+/// Why `warmCache()` refuses `fromRepo`.
+pub(crate) const FROM_REPO_WARM: &str = "`fromRepo` is not a `warmCache()` option: builds \
+     from another GitHub repository are never cached, so there is nothing to warm";
 
 /// Why a relative (or empty) `repoPath` is refused.
 const RELATIVE_REPO_PATH: &str = "`repoPath` must be an absolute path to a directory inside a \
@@ -1222,6 +1307,89 @@ mod tests {
         assert!(
             UNCOMMITTED_WITHOUT_REPO.contains("`includeUncommitted: true` requires `repoPath`")
         );
+    }
+
+    /// `source_repo` of `from_repo` for `git_ref`, no `repoPath`.
+    fn source(from_repo: &str, git_ref: &str) -> Result<Option<String>, String> {
+        source_repo(Some(from_repo.to_string()), git_ref, false)
+            .map(|repo| repo.map(|repo| repo.full_name()))
+    }
+
+    #[test]
+    fn source_repo_parses_owner_slash_repo() {
+        assert_eq!(source_repo(None, "pr:1", false), Ok(None));
+        // Absent with `repoPath`, or with a release: nothing to refuse.
+        assert_eq!(source_repo(None, "release:latest", true), Ok(None));
+        assert_eq!(source("o/r", "pr:7"), Ok(Some("o/r".to_string())));
+        // One trailing `.git` dropped, case kept.
+        assert_eq!(
+            source("Some-Owner/Re.po_x.git", "branch:develop"),
+            Ok(Some("Some-Owner/Re.po_x".to_string()))
+        );
+        // A tag, a commit, a bare name or number are built there.
+        for git_ref in ["tag:v1", "commit:abc1234", "develop", "123", "releases/x"] {
+            assert!(source("o/r", git_ref).is_ok(), "{git_ref}");
+        }
+    }
+
+    #[test]
+    fn source_repo_refuses_an_invalid_name_escaped() {
+        for input in [
+            "",
+            "o",
+            "o/r/x",
+            "https://github.com/o/r",
+            "github.com/o/r",
+            "-o/r",
+            "o/.",
+            "o/..",
+            " o/r",
+            "o/r\u{1b}[31m",
+        ] {
+            let err = source(input, "pr:1").expect_err(input);
+            assert!(err.starts_with("`fromRepo`: Invalid repository '"), "{err}");
+            assert!(!err.contains('\u{1b}'), "{err}");
+        }
+    }
+
+    #[test]
+    fn source_repo_refuses_a_local_repository_beside_it() {
+        assert_eq!(
+            source_repo(Some("o/r".to_string()), "HEAD", true),
+            Err(FROM_REPO_WITH_REPO_PATH.to_string())
+        );
+        // The name is checked first: an invalid one says so.
+        let err = source_repo(Some("bad".to_string()), "HEAD", true).unwrap_err();
+        assert!(err.starts_with("`fromRepo`: Invalid repository"), "{err}");
+    }
+
+    #[test]
+    fn source_repo_refuses_a_release_without_echoing_it() {
+        for git_ref in [
+            "release:latest-stable",
+            "release:5.6.8",
+            "RELEASE:latest",
+            " release:x",
+            "release:secret-tag",
+        ] {
+            assert_eq!(
+                source("o/r", git_ref),
+                Err(FROM_REPO_RELEASE.to_string()),
+                "{git_ref}"
+            );
+        }
+        assert!(!FROM_REPO_RELEASE.contains("secret-tag"));
+        assert!(FROM_REPO_RELEASE.contains("`release:`"));
+    }
+
+    #[test]
+    fn build_output_names_its_other_repository_or_null() {
+        let registry = JsBuildOutput::from(output(branch_ref(), Vec::new()));
+        assert!(matches!(registry.from_repo, Either::B(Null)));
+        let mut other = output(branch_ref(), Vec::new());
+        other.from_repo = Some("Owner/Repo".to_string());
+        let js = JsBuildOutput::from(other);
+        assert!(matches!(js.from_repo, Either::A(ref name) if name == "Owner/Repo"));
     }
 
     #[test]

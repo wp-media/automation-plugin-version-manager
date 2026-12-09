@@ -121,7 +121,7 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('apvm
       ['empty gitRef', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, gitRef: '' }), /`options\.gitRef` must not be empty$/],
       ['empty version', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, version: '' }), /`options\.version` must not be empty$/],
       ['unsafe version', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, version: '1; touch x' }), /^apvm\.installBuild\(\): `options\.version` must use letters, digits, '\.', '_', '\+' or '-' \(max 64 characters\), got '1; touch x'$/],
-      ['zips (install()’s)', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, zips: ['a.zip'] } as never), /^apvm\.installBuild\(\): unknown field `options\.zips` \(expected ifInstalled, activate, network, keepSiblings, healthCheck, allowFileMods, dryRun, lockWaitSecs, project, gitRef, variants, version, noCache, allowBindConfirmations, approvedForkCommit, trustFork, repoPath, includeUncommitted\)$/],
+      ['zips (install()’s)', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, zips: ['a.zip'] } as never), /^apvm\.installBuild\(\): unknown field `options\.zips` \(expected ifInstalled, activate, network, keepSiblings, healthCheck, allowFileMods, dryRun, lockWaitSecs, project, gitRef, variants, version, noCache, allowBindConfirmations, approvedForkCommit, trustFork, repoPath, includeUncommitted, fromRepo\)$/],
       ['variants not a list', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, variants: 'free' } as never), /`options\.variants` must be an array of strings/],
       ['non-boolean noCache', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, noCache: 1 } as never), /`options\.noCache` must be a boolean/],
       ['non-boolean allowBindConfirmations', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, allowBindConfirmations: 'yes' } as never), /`options\.allowBindConfirmations` must be a boolean/],
@@ -149,6 +149,13 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('apvm
       ['null trustFork beside approvedForkCommit', 'VariantConflict', () => apvm.installBuild(manager, shop, { ...ok, variants: ['pro-de', 'pro-en'], approvedForkCommit: 'c'.repeat(40), trustFork: null }, undefined, onBuild), /all install to 'backwpup-pro'/],
       ['null repoPath beside includeUncommitted: true', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, repoPath: null, includeUncommitted: true }), /`includeUncommitted: true` requires `repoPath`/],
       ['null repoPath beside includeUncommitted: false', 'VariantConflict', () => apvm.installBuild(manager, shop, { ...ok, variants: ['pro-de', 'pro-en'], repoPath: null, includeUncommitted: false }, undefined, onBuild), /all install to 'backwpup-pro'/],
+      // Another GitHub repository: its name, its conflict with repoPath and a release gitRef are refused here, before any site.
+      ['invalid fromRepo', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, gitRef: 'branch:develop', fromRepo: 'https://github.com/o/r' }), /^apvm\.installBuild\(\): `fromRepo`: Invalid repository 'https:\/\/github\.com\/o\/r': URLs and hosts are not accepted, only OWNER\/REPO$/],
+      ['fromRepo without a slash', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, gitRef: 'branch:develop', fromRepo: 'o' }), /^apvm\.installBuild\(\): `fromRepo`: Invalid repository 'o'/],
+      ['fromRepo with repoPath', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, gitRef: 'branch:develop', fromRepo: 'o/r', repoPath: lab.path('repo') }), /^apvm\.installBuild\(\): `fromRepo` and `repoPath` cannot be combined/],
+      ['fromRepo with a release gitRef', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, fromRepo: 'o/r' }), /^apvm\.installBuild\(\): `fromRepo` can't build a `release:` `gitRef`/],
+      ['non-string fromRepo', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, fromRepo: 1 } as never), /`options\.fromRepo` must be a string/],
+      ['null fromRepo beside a release gitRef', 'VariantConflict', () => apvm.installBuild(manager, shop, { ...ok, variants: ['pro-de', 'pro-en'], fromRepo: null }, undefined, onBuild), /all install to 'backwpup-pro'/],
     ];
     for (const [label, code, call, message] of refused) {
       const error = await rejection(call());
@@ -209,6 +216,26 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('apvm
     await settle();
     expect(builds).toStrictEqual([]);
     expect(existsSync(repoPath)).toBe(false);
+    expect(existsSync(cacheDir)).toBe(false);
+    expect(changes(name)).toStrictEqual([]);
+    expect(readdirSync(tmp)).toStrictEqual([]);
+  }, PLAN_CALL_WORST_MS);
+
+  it('dryRun with fromRepo records the other repository and looks nothing up (looked up when the build starts)', async () => {
+    const { name, tmp, manager } = await fresh('');
+    const { builds, onBuild } = buildRecorder();
+    const plan: JsPlanReport = await apvm.installBuild(
+      manager,
+      { sites: ['shop'] },
+      { ...BACKWPUP_FREE, gitRef: 'branch:develop', variants: ['free'], dryRun: true, fromRepo: 'Some-Owner/backwpup.git' },
+      undefined,
+      onBuild,
+    );
+    expect(plan).toMatchObject({ operation: 'install', dryRun: true, ok: true, packages: [] });
+    // As typed, without its `.git`.
+    expect(readFileSync(plan.log!, 'utf8')).toContain("ref 'branch:develop' variants free version - no-cache no repo 'Some-Owner/backwpup'");
+    await settle();
+    expect(builds).toStrictEqual([]);
     expect(existsSync(cacheDir)).toBe(false);
     expect(changes(name)).toStrictEqual([]);
     expect(readdirSync(tmp)).toStrictEqual([]);

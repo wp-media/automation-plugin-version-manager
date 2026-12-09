@@ -648,6 +648,109 @@ fn the_local_repository_options_are_this_call_s_keys() {
     assert!(!KEYS.contains(&"repoPath") && !KEYS.contains(&"includeUncommitted"));
 }
 
+/// Origin options with `fromRepo` and `repoPath` as given.
+fn other(from_repo: &str, path: Option<&str>) -> OriginFields {
+    OriginFields {
+        from_repo: Some(from_repo.to_string()),
+        ..local(path, None)
+    }
+}
+
+#[test]
+fn the_other_repository_option_maps_as_build_s() {
+    let base = |git_ref: &str| BuildPackageRequest::new("wp-rocket", git_ref).no_cache(true);
+    let request = other("Owner/Repo.git", None).apply(base("pr:7")).unwrap();
+    assert_eq!(
+        request
+            .from_repo
+            .as_ref()
+            .map(|repo| repo.full_name())
+            .as_deref(),
+        Some("Owner/Repo")
+    );
+    // Only the source changes, and the approval applies to it too.
+    let parsed = apvm_core::git::GitHubRepo::parse("Owner/Repo").ok();
+    assert_eq!(request, base("pr:7").from_repo(parsed));
+    let approved = OriginFields {
+        trust_fork: Some(true),
+        ..other("o/r", None)
+    };
+    let request = approved.apply(base("branch:x")).unwrap();
+    assert_eq!(request.fork_approval, apvm_core::ForkApproval::Any);
+    assert!(request.from_repo.is_some());
+    assert_eq!(
+        OriginFields::default()
+            .apply(base("pr:7"))
+            .unwrap()
+            .from_repo,
+        None
+    );
+}
+
+#[test]
+fn a_bad_other_repository_option_is_refused_naming_the_call() {
+    let refused = |fields: OriginFields, git_ref: &str, needle: &str| {
+        let message = fields
+            .apply(BuildPackageRequest::new("wp-rocket", git_ref))
+            .expect_err("refused");
+        assert!(message.starts_with("apvm.installBuild(): "), "{message}");
+        assert!(message.contains(needle), "{message}");
+    };
+    refused(
+        other("o", None),
+        "pr:1",
+        "`fromRepo`: Invalid repository 'o'",
+    );
+    refused(
+        other("git@github.com:o/r.git", None),
+        "pr:1",
+        "`fromRepo`: Invalid repository",
+    );
+    refused(
+        other("o/r", Some(ABS)),
+        "pr:1",
+        "`fromRepo` and `repoPath` cannot be combined",
+    );
+    // The release is refused from the request's reference, before any site.
+    refused(
+        other("o/r", None),
+        "release:latest-stable",
+        "can't build a `release:` `gitRef`",
+    );
+    refused(other("o/r", None), "Release:5.0", "`release:`");
+}
+
+#[test]
+fn the_other_repository_option_is_this_call_s_key() {
+    assert!(keys().contains(&"fromRepo"));
+    // install() builds nothing: no other repository.
+    assert!(!KEYS.contains(&"fromRepo"));
+}
+
+#[test]
+fn the_project_s_own_repository_is_refused_naming_the_option() {
+    let own = apvm_core::Error::InvalidSourceRepo(format!(
+        "Repository 'wp-media/wp-rocket' is the wp-rocket project's own repository: {}",
+        apvm_core::DROP_FROM_REPO_ADVICE
+    ));
+    let lines = std::cell::RefCell::new(Vec::<String>::new());
+    let note = |line: &str| lines.borrow_mut().push(line.to_string());
+    let rejection = noted(Failure::Core(own), note);
+    let Rejection::Coded { code, message, .. } = rejection else {
+        panic!("a coded rejection, got {rejection:?}");
+    };
+    assert_eq!(code, "InvalidArg");
+    assert!(
+        message.contains("drop `fromRepo` to build from it"),
+        "{message}"
+    );
+    assert!(!message.contains("--from-repo"), "{message}");
+    assert_eq!(
+        lines.into_inner(),
+        [format!("failed: invalid_input: {message}")]
+    );
+}
+
 #[test]
 fn a_local_repository_rejection_keeps_its_code_and_says_how_to_approve() {
     let sha = "c".repeat(40);

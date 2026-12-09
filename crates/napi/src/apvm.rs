@@ -34,8 +34,8 @@ use crate::sites::{Rejection, SiteManager, spawn};
 use crate::sites_install_build::{InstallBuild, install_build};
 use crate::teardown;
 use crate::types::{
-    BuildOptions, JsBuildEvent, JsBuildOutput, JsReleaseSelector, WarmOptions, fork_approval,
-    given, local_source,
+    BuildOptions, FROM_REPO_WARM, JsBuildEvent, JsBuildOutput, JsReleaseSelector, WarmOptions,
+    fork_approval, given, local_source, source_repo,
 };
 
 /// Main APVM instance for building WordPress plugins.
@@ -453,7 +453,11 @@ impl Apvm {
     ///
     /// With `repoPath`, `gitRef` is built from that local repository
     /// (never cached; `includeUncommitted` adds its uncommitted changes);
-    /// an untrusted one needs the same approval.
+    /// an untrusted one needs the same approval. With `fromRepo`
+    /// (`OWNER/REPO`), `gitRef` is built from that other github.com
+    /// repository (never cached, pinned to the resolved commit); one of
+    /// another owner than the project repository's needs the same
+    /// approval.
     ///
     /// # Throws
     ///
@@ -461,8 +465,11 @@ impl Apvm {
     /// - `InvalidArg` if the project is not found, a private repo has no
     ///   token, both `approvedForkCommit` and `trustFork: true` are set,
     ///   `repoPath` is relative or unusable (not a directory, not in a git
-    ///   work tree, a bare repository, not the project's code, …), or
-    ///   `includeUncommitted: true` comes without `repoPath`
+    ///   work tree, a bare repository, not the project's code, …),
+    ///   `includeUncommitted: true` comes without `repoPath`, or
+    ///   `fromRepo` is invalid, beside `repoPath`, beside a `release:`
+    ///   `gitRef`, missing or hidden from the token, the project's own
+    ///   repository or not the project's code
     /// - `ForkNotApproved` for an unapproved fork PR (nothing cloned or
     ///   run), with `err.prNumber`, `err.headRepo`, `err.headLabel` and
     ///   `err.commit` (each `null` when unknown): retry with
@@ -479,6 +486,11 @@ impl Apvm {
     ///   `gitRef` resolves to now in `repoPath` (e.g. `HEAD` moved; trusted
     ///   repository or not; nothing cloned or run), with `err.repoPath`,
     ///   `err.approved` (as given) and `err.current`
+    /// - `SourceRepoNotTrusted` for an unapproved `fromRepo` of another
+    ///   owner (nothing cloned or run), with `err.repo` and `err.commit`;
+    ///   `SourceRepoApprovalStale` when `approvedForkCommit` is not the
+    ///   commit `gitRef` resolves to there now, with `err.repo`,
+    ///   `err.approved` and `err.current`
     /// - `GenericFailure` for git, build, or I/O errors
     ///
     /// # TypeScript
@@ -543,7 +555,8 @@ impl Apvm {
     /// # Throws
     ///
     /// (Rejects) as `build()`: `InvalidArg` (unknown project, private repo
-    /// without a token, both fork approvals), `GenericFailure` for git,
+    /// without a token, both fork approvals, a `fromRepo`: builds from
+    /// another repository are never cached), `GenericFailure` for git,
     /// build, or I/O errors, and for a fork PR not owned by the project
     /// repository's owner, whatever its approval options (such builds are
     /// never cached, so there is nothing to warm).
@@ -642,6 +655,7 @@ impl Apvm {
                 trust_fork: None,
                 repo_path: None,
                 include_uncommitted: None,
+                from_repo: None,
             },
             on_progress,
         )
@@ -696,6 +710,7 @@ impl Apvm {
                 trust_fork: None,
                 repo_path: None,
                 include_uncommitted: None,
+                from_repo: None,
             },
             on_progress,
         )
@@ -750,6 +765,7 @@ impl Apvm {
                 trust_fork: None,
                 repo_path: None,
                 include_uncommitted: None,
+                from_repo: None,
             },
             on_progress,
         )
@@ -804,6 +820,7 @@ impl Apvm {
                 trust_fork: None,
                 repo_path: None,
                 include_uncommitted: None,
+                from_repo: None,
             },
             on_progress,
         )
@@ -872,6 +889,7 @@ impl Apvm {
                 trust_fork: None,
                 repo_path: None,
                 include_uncommitted: None,
+                from_repo: None,
             },
             on_progress,
         )
@@ -948,6 +966,7 @@ impl Apvm {
                 trust_fork: None,
                 repo_path: None,
                 include_uncommitted: None,
+                from_repo: None,
             },
             on_progress,
         )
@@ -955,8 +974,9 @@ impl Apvm {
 }
 
 /// The core build request of `options`, including per-call cache
-/// overrides, the fork approval ([`fork_approval`]) and the local
-/// repository ([`local_source`]).
+/// overrides, the fork approval ([`fork_approval`]), the local
+/// repository ([`local_source`]) and the other GitHub repository
+/// ([`source_repo`]).
 ///
 /// # Arguments
 ///
@@ -965,20 +985,24 @@ impl Apvm {
 /// # Errors
 ///
 /// The message of an `InvalidArg` rejection: both fork approvals, a
-/// relative `repoPath`, or `includeUncommitted: true` without `repoPath`.
+/// relative `repoPath`, `includeUncommitted: true` without `repoPath`, an
+/// invalid `fromRepo`, `fromRepo` with `repoPath`, or `fromRepo` with a
+/// `release:` `gitRef`.
 fn build_request(options: BuildOptions) -> Result<apvm_core::BuildRequest, String> {
     let approval = fork_approval(
         given(options.approved_fork_commit),
         given(options.trust_fork),
     )?;
     let local = local_source(given(options.repo_path), given(options.include_uncommitted))?;
+    let from_repo = source_repo(given(options.from_repo), &options.git_ref, local.is_some())?;
     Ok(
         apvm_core::BuildRequest::new(options.project, options.git_ref, options.output_dir)
             .version(options.version)
             .variants(options.variants.unwrap_or_default())
             .no_cache(options.no_cache.unwrap_or(false))
             .fork_approval(approval)
-            .local(local),
+            .local(local)
+            .from_repo(from_repo),
     )
 }
 
@@ -992,8 +1016,12 @@ fn build_request(options: BuildOptions) -> Result<apvm_core::BuildRequest, Strin
 ///
 /// # Errors
 ///
-/// The message of an `InvalidArg` rejection: both fork approvals.
+/// The message of an `InvalidArg` rejection: both fork approvals, or a
+/// `fromRepo` (not `null`): such builds are never cached.
 fn warm_request(options: WarmOptions) -> Result<apvm_core::WarmRequest, String> {
+    if given(options.from_repo).is_some() {
+        return Err(FROM_REPO_WARM.to_string());
+    }
     let approval = fork_approval(
         given(options.approved_fork_commit),
         given(options.trust_fork),
@@ -1130,6 +1158,7 @@ mod tests {
             trust_fork: trust.map(Either::A),
             repo_path: None,
             include_uncommitted: None,
+            from_repo: None,
         }
     }
 
@@ -1142,6 +1171,7 @@ mod tests {
             variants: None,
             approved_fork_commit: commit.map(|commit| Either::A(commit.to_string())),
             trust_fork: trust.map(Either::A),
+            from_repo: None,
         }
     }
 
@@ -1211,6 +1241,73 @@ mod tests {
                 .unwrap_err()
                 .contains("cannot be combined")
         );
+    }
+
+    #[test]
+    fn build_options_map_the_other_repository() {
+        assert_eq!(
+            build_request(build_options(None, None)).unwrap().from_repo,
+            None
+        );
+        let mut options = build_options(None, Some(true));
+        options.from_repo = Some(Either::A("Owner/Repo.git".to_string()));
+        let request = build_request(options).unwrap();
+        assert_eq!(
+            request.from_repo.map(|repo| repo.full_name()).as_deref(),
+            Some("Owner/Repo")
+        );
+        // The approval options approve another owner's repository too.
+        assert_eq!(request.fork_approval, apvm_core::ForkApproval::Any);
+        // `null` is absent.
+        let mut options = build_options(None, None);
+        options.from_repo = Some(Either::B(Null));
+        assert_eq!(build_request(options).unwrap().from_repo, None);
+    }
+
+    #[test]
+    fn build_options_refuse_an_unusable_other_repository() {
+        let refused = |from_repo: &str, edit: fn(&mut BuildOptions)| {
+            let mut options = build_options(None, None);
+            options.from_repo = Some(Either::A(from_repo.to_string()));
+            edit(&mut options);
+            build_request(options).unwrap_err()
+        };
+        let err = refused("https://github.com/o/r", |_| {});
+        assert!(err.starts_with("`fromRepo`: Invalid repository"), "{err}");
+        let err = refused("o/r", |o| {
+            o.repo_path = Some(Either::A("/repo".to_string()))
+        });
+        assert!(
+            err.contains("`fromRepo` and `repoPath` cannot be combined"),
+            "{err}"
+        );
+        let err = refused("o/r", |o| o.git_ref = "release:latest-stable".to_string());
+        assert!(err.contains("can't build a `release:` `gitRef`"), "{err}");
+        // A `null` repoPath is absent: no conflict.
+        let mut options = build_options(None, None);
+        options.from_repo = Some(Either::A("o/r".to_string()));
+        options.repo_path = Some(Either::B(Null));
+        assert!(build_request(options).is_ok());
+    }
+
+    #[test]
+    fn warm_options_refuse_another_repository() {
+        let mut options = warm_options(None, None);
+        options.from_repo = Some(Either::A("o/r".to_string()));
+        assert_eq!(
+            warm_request(options).unwrap_err(),
+            FROM_REPO_WARM.to_string()
+        );
+        // Even an invalid name: it is not a warm option at all.
+        let mut options = warm_options(None, None);
+        options.from_repo = Some(Either::A(String::new()));
+        assert_eq!(
+            warm_request(options).unwrap_err(),
+            FROM_REPO_WARM.to_string()
+        );
+        let mut options = warm_options(None, None);
+        options.from_repo = Some(Either::B(Null));
+        assert!(warm_request(options).is_ok());
     }
 
     #[test]
