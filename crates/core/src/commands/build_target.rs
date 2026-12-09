@@ -1,4 +1,4 @@
-//! The repository a registry build's code comes from.
+//! The repository a build's code comes from.
 //!
 //! [`BuildTarget`] is the single value the build pipeline
 //! (`commands/build.rs`) reads the repository identity from: owner, name,

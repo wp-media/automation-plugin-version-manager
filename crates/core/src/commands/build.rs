@@ -4525,4 +4525,76 @@ mod tests {
         );
         assert!(hit, "the stored build serves commit:<sha>");
     }
+
+    // =========================================================================
+    // The pipeline reads the build target, not the project
+    // =========================================================================
+
+    /// A repository whose only branch is `trunk` (no `main`), with `f`
+    /// holding `marker`, returning it and its HEAD commit.
+    fn trunk_only_origin(marker: &str) -> (TempDir, String) {
+        use crate::git::testutil::{git, git_stdout};
+        let dir = TempDir::new().unwrap();
+        let date = "2025-03-01T10:00:00";
+        git(
+            dir.path(),
+            &["init", "--quiet", "--initial-branch=trunk"],
+            date,
+        );
+        std::fs::write(dir.path().join("f"), marker).unwrap();
+        git(dir.path(), &["add", "f"], date);
+        git(dir.path(), &["commit", "-qm", "target"], date);
+        let head = git_stdout(dir.path(), &["rev-parse", "HEAD"]);
+        (dir, head)
+    }
+
+    #[tokio::test]
+    async fn a_build_clones_and_checks_out_the_target_not_the_project_repo() {
+        // P3.4 swaps the target for another repository: the clone URL, the
+        // "Cloning" message and the default-branch checkout must all come
+        // from it. The project's own origin has `main` and no `trunk`; the
+        // target's has `trunk` and no `main`, so reading either field from
+        // the project fails the build (or delivers the project's code).
+        use crate::git::testutil::{file_url, make_remote_repo};
+        let project_origin = make_remote_repo();
+        let (target_origin, target_head) = trunk_only_origin("target-marker");
+        let mut project = single_output_project("test", Box::new(SourceBuilder));
+        project.repo_url = file_url(&project_origin);
+        let mut registry = ProjectRegistry::new();
+        registry.register(project);
+        let project_info = registry.get("test").unwrap();
+        let mut target = BuildTarget::registry(project_info);
+        target.repo_url = file_url(&target_origin);
+        target.default_branch = "trunk".to_string();
+        let config = Config::new(PathBuf::from("/nonexistent-apvm-cache"));
+        let github = GitHubClient::anonymous().unwrap();
+        let cmd = BuildCommand::new(&github, &registry, &config, None);
+        let out = TempDir::new().unwrap();
+        let request =
+            BuildRequest::new("test", "branch:trunk", out.path()).version(Some("1.0.0".into()));
+        let resolved = ResolvedRef {
+            input: "branch:trunk".to_string(),
+            source: RefSource::Branch("trunk".to_string()),
+            git_ref: "trunk".to_string(),
+            commit_sha: None,
+            fork: None,
+        };
+        let events = std::sync::Mutex::new(Vec::new());
+        let reporter =
+            crate::ClosureReporter::new(|event| events.lock().unwrap().push(event.clone()));
+
+        let output = cmd
+            .build_resolved_on(&request, project_info, &target, resolved, &reporter, false)
+            .await
+            .unwrap();
+
+        assert_eq!(output.commit, target_head, "built the target's commit");
+        let delivered = std::fs::read(out.path().join("plugin.zip")).unwrap();
+        assert_eq!(delivered, b"target-marker", "built the target's code");
+        let cloning = format!("Cloning {}", target.repo_url);
+        let announced = events.into_inner().unwrap().iter().any(|event| {
+            matches!(event, BuildEvent::PhaseStarted { message, .. } if *message == cloning)
+        });
+        assert!(announced, "the clone message names the target's URL");
+    }
 }
