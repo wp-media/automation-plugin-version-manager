@@ -747,11 +747,10 @@ fn entries_must_hold_exactly_their_declared_bytes() {
     longer.declared = Some(10);
     entries.push(longer);
     let path = dir.write("plugin.zip", &raw_zip(&entries));
+    // zip 9 stops the read itself, with its own wording: only the defect
+    // and the entry are ours to check.
     match refused(&path) {
-        PackageDefect::CorruptEntry { entry, detail } => {
-            assert_eq!(entry, "basic/big.bin");
-            assert_eq!(detail, "holds more data than its declared 10 bytes");
-        }
+        PackageDefect::CorruptEntry { entry, .. } => assert_eq!(entry, "basic/big.bin"),
         other => panic!("{other:?}"),
     }
     // Less data than declared.
@@ -977,9 +976,12 @@ fn data_before_the_zip_is_refused() {
 #[test]
 fn the_zip_crate_must_read_the_directory_the_end_record_declares() {
     // The last end record's directory has an entry whose Unicode path field
-    // has a wrong CRC: the zip crate rejects it and falls back to an earlier
-    // end record, more than 64 KiB before the end, which libzip and PclZip
-    // never look at.
+    // has a wrong CRC, and an earlier end record sits more than 64 KiB
+    // before the end, where libzip and PclZip never look. zip 8 rejected
+    // the entry and fell back to that hidden directory; zip 9 ignores a
+    // wrong-CRC field (as APPNOTE says) and never falls back past a
+    // directory that ends at its end record, so every reader sees `basic`.
+    // `Archive::same_directory` stays covered by unit tests in `archive`.
     let dir = Dir::new();
     let hidden = raw_zip(&raw_files(&[(
         "evil/evil.php",
@@ -991,10 +993,9 @@ fn the_zip_crate_must_read_the_directory_the_end_record_declares() {
     broken.extra = unicode_path(b"something else", b"basic/basic.php");
     let last = raw_zip_at(&[broken], base, b"");
     let path = dir.write("plugin.zip", &[hidden, padding, last].concat());
-    assert!(matches!(
-        refused(&path),
-        PackageDefect::Ambiguous { detail } if detail.contains("different central directories")
-    ));
+    let package = accepted(&path);
+    assert_eq!(package.slug(), "basic");
+    assert_eq!(package.main_file(), "basic/basic.php");
 }
 
 #[test]
@@ -1322,13 +1323,11 @@ fn fake_end_records_exhaust_the_read_budget_quickly() {
     // Inspection refuses the file before the zip crate sees it: it has more
     // than one end record.
     assert!(matches!(refused(&path), PackageDefect::Ambiguous { .. }));
-    // The read budget still stops the zip crate's own search, should
-    // anything reach it.
+    // The zip crate refuses it too, within the read budget. (zip 9 no
+    // longer rescans the file per record, so the budget is not spent.)
     let budget = archive::read_budget(bytes.len() as u64);
     let reader = archive::Budgeted::new(bytes, budget);
-    let left = reader.left();
     assert!(zip::ZipArchive::new(reader).is_err());
-    assert_eq!(left.get(), 0, "the budget is spent");
     assert!(started.elapsed() < std::time::Duration::from_secs(20));
 }
 
