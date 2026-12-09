@@ -741,3 +741,78 @@ describe('build() from a local repository', () => {
     }
   });
 });
+
+// =============================================================================
+// Builds from another GitHub repository (fromRepo) — offline: every call is
+// refused before anything is looked up
+// =============================================================================
+
+describe('build() from another GitHub repository', () => {
+  /** The rejection of `promise` (fails the test if it resolves). */
+  async function rejection(promise: Promise<unknown>): Promise<Error & { code?: string }> {
+    try {
+      await promise;
+    } catch (err) {
+      return err as Error & { code?: string };
+    }
+    throw new Error('expected the promise to reject');
+  }
+
+  const outputDir = join(tmpdir(), 'apvm-unused');
+
+  it.each([
+    ['', /^`fromRepo`: Invalid repository '': it is empty$/],
+    ['o', /^`fromRepo`: Invalid repository 'o': it must be OWNER\/REPO, with exactly one '\/'$/],
+    ['https://github.com/o/r', /^`fromRepo`: Invalid repository 'https:\/\/github\.com\/o\/r': URLs and hosts are not accepted/],
+    ['git@github.com:o/r.git', /^`fromRepo`: Invalid repository 'git@github\.com:o\/r\.git'/],
+    ['-o/r', /^`fromRepo`: Invalid repository '-o\/r': the owner must be/],
+    ['o/..', /^`fromRepo`: Invalid repository 'o\/\.\.': the repository name cannot be/],
+    ['o/r\u001b[31m', /^`fromRepo`: Invalid repository 'o\/r\\u\{1b\}\[31m'/],
+  ])('rejects an invalid fromRepo %j with InvalidArg', async (fromRepo, message) => {
+    const apvm = await Apvm.create({ cacheEnabled: false });
+    const err = await rejection(apvm.build({ project: 'wp-rocket', gitRef: 'pr:1', outputDir, fromRepo }));
+    expect(err.code).toBe('InvalidArg');
+    expect(err.message).toMatch(message);
+  });
+
+  it('rejects fromRepo with repoPath with InvalidArg', async () => {
+    const apvm = await Apvm.create({ cacheEnabled: false });
+    const err = await rejection(
+      apvm.build({ project: 'wp-rocket', gitRef: 'HEAD', outputDir, fromRepo: 'o/r', repoPath: join(tmpdir(), 'repo') }),
+    );
+    expect(err.code).toBe('InvalidArg');
+    expect(err.message).toBe(
+      '`fromRepo` and `repoPath` cannot be combined: a build takes one source, a local repository or another GitHub repository',
+    );
+  });
+
+  it.each(['release:latest-stable', 'release:5.6.8', 'RELEASE:latest'])(
+    'rejects fromRepo with the release gitRef %j with InvalidArg, before any lookup',
+    async (gitRef) => {
+      const apvm = await Apvm.create({ cacheEnabled: false });
+      const err = await rejection(apvm.build({ project: 'wp-rocket', gitRef, outputDir, fromRepo: 'o/r' }));
+      expect(err.code).toBe('InvalidArg');
+      expect(err.message).toMatch(/^`fromRepo` can't build a `release:` `gitRef`: release assets are prebuilt/);
+    },
+  );
+
+  it('treats a null fromRepo as absent', async () => {
+    const apvm = await Apvm.create({ cacheEnabled: false });
+    // No conflict with repoPath: the build starts and opens the (missing) repository.
+    const repoPath = join(tmpdir(), `apvm-no-such-repo-${process.pid}`);
+    const err = await rejection(apvm.build({ project: 'wp-rocket', gitRef: 'HEAD', outputDir, fromRepo: null, repoPath }));
+    expect(err.code).toBe('InvalidArg');
+    expect(err.message).toMatch(/^Local repository '.+'/);
+  });
+
+  it('rejects fromRepo in warmCache() with InvalidArg (never cached: nothing to warm)', async () => {
+    const apvm = await Apvm.create({ cacheEnabled: false });
+    const err = await rejection(
+      apvm.warmCache({ project: 'wp-rocket', gitRef: 'branch:develop', fromRepo: 'o/r' } as never),
+    );
+    expect(err.code).toBe('InvalidArg');
+    expect(err.message).toBe(
+      '`fromRepo` is not a `warmCache()` option: builds from another GitHub repository are never cached, so there is nothing to warm',
+    );
+  });
+});

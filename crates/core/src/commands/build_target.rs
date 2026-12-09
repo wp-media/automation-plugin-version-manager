@@ -18,6 +18,12 @@ use crate::projects::Project;
 /// HTTPS only (plan S7), so no host choice reaches git or the token.
 const GITHUB_GIT_BASE: &str = "https://github.com/";
 
+/// The advice ending the refusal of a build from another repository that
+/// is the project's own ([`Error::InvalidSourceRepo`]). It names the CLI
+/// flag; other front ends (napi) find this exact text and name their own
+/// option instead.
+pub const DROP_FROM_REPO_ADVICE: &str = "drop --from-repo to build from it";
+
 /// Where a build fetches, resolves and clones its code from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BuildTarget {
@@ -88,8 +94,8 @@ impl BuildTarget {
         let name = &meta.full_name;
         if name.eq_ignore_case(&project.owner, &project.repo) {
             return Err(Error::InvalidSourceRepo(format!(
-                "Repository '{name}' is the {} project's own repository: drop --from-repo to \
-                 build from it",
+                "Repository '{name}' is the {} project's own repository: \
+                 {DROP_FROM_REPO_ADVICE}",
                 project.name
             )));
         }

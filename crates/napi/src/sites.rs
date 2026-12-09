@@ -88,7 +88,7 @@ use napi_derive::napi;
 use crate::cache_input::type_name;
 use crate::error::{
     ErrorProp, ErrorProps, OrInvalidArg, core_error_code, core_error_props, core_error_to_napi,
-    invalid_arg, js_error_with, sites_error_code, take_pending_exception,
+    core_message, invalid_arg, js_error_with, sites_error_code, take_pending_exception,
 };
 use crate::sites_input::{
     Fields, check_function, js_number, present, string_argument, whole_number,
@@ -1075,8 +1075,8 @@ impl Rejection {
         Self::coded(Status::InvalidArg.as_ref(), message)
     }
 
-    /// A core error, with its JS code ([`core_error_code`]), message and
-    /// details ([`core_error_props`]).
+    /// A core error, with its JS code ([`core_error_code`]), message
+    /// ([`core_message`]) and details ([`core_error_props`]).
     ///
     /// # Arguments
     ///
@@ -1084,7 +1084,7 @@ impl Rejection {
     pub(crate) fn core(error: &apvm_core::Error) -> Self {
         Self::Coded {
             code: core_error_code(error),
-            message: error.to_string(),
+            message: core_message(error),
             props: core_error_props(error),
         }
     }
