@@ -221,7 +221,7 @@ where
 /// # Arguments
 ///
 /// * `trust` - Whether `--trust-fork` was passed
-fn initial_approval(trust: bool) -> ForkApproval {
+pub fn initial_approval(trust: bool) -> ForkApproval {
     if trust {
         ForkApproval::Any
     } else {

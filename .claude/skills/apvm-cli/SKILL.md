@@ -136,8 +136,11 @@ never stored in the cache (a cached build of its commit is still served).
 the cache holds: `Cache error: PR #N comes from a fork (owner:branch) not owned by
 the registry owner; such builds are never cached, so there is nothing to warm:
 build it instead`.
-`apvm wp install` can't approve: an untrusted fork PR there fails with `not_approved`;
-build it, then install the zip ([recipe](references/git-refs.md#building-from-other-sources)).
+`apvm wp install <PLUGIN> <GIT_REF>` asks the same question, once the plan is
+confirmed and before any site is changed (`--dry-run` never asks), or takes
+`--trust-fork`; `-y` answers the plan's question, never this one. Declined or
+no terminal: it fails with `not_approved`, nothing changed (with `--json` the
+question goes to stderr). The run log records `build approved: commit <sha7>`.
 
 Every PR (fork or not; open, closed or merged; branch deleted or not) is built
 from GitHub's `refs/pull/<N>/head`, at the head commit resolved before cloning,
@@ -631,7 +634,7 @@ identity (see the probe under `apvm site`). Full reference:
 | `status` | `TARGETS (<SLUG>… \| --project <NAME> \| --all [--exclude <SLUG>,…]) [--expect installed\|absent\|active\|active-network\|inactive] [--version <VERSION>] [--variant <VARIANT>] [--ownership] [--json] [-j\|--jobs <N>]` — read-only: one row per site × plugin, **absent ones included**; with `--expect`/`--version`/`--variant`/`--ownership` an assertion |
 | `is-installed` | `TARGETS <SLUG>… [--quiet] [--json]` — `status --expect installed` |
 | `is-active` | `TARGETS <SLUG>… [--network] [--quiet] [--json]` — `status --expect active` (`active-network` with `--network`) |
-| `install` | `TARGETS SOURCES [--if-installed fail\|skip\|replace\|reinstall \| --force] [--activate [--network] [--keep-siblings]] [--no-health-check] [--allow-file-mods] RUN`; SOURCES (at least one) = `[<PLUGIN> <GIT_REF> [--variants <V>,…] [-v\|--ver <VERSION>] [--no-cache]] [--zip <FILE>]…` — zips inspected locally, a build built once the plan is confirmed (or needs no confirmation) and some site acts, never with `--dry-run`; staged and verified, installed, owned like the plugins dir [→ activated + boot check] |
+| `install` | `TARGETS SOURCES [--if-installed fail\|skip\|replace\|reinstall \| --force] [--activate [--network] [--keep-siblings]] [--no-health-check] [--allow-file-mods] RUN`; SOURCES (at least one) = `[<PLUGIN> <GIT_REF> [--variants <V>,…] [-v\|--ver <VERSION>] [--no-cache] [--trust-fork]] [--zip <FILE>]…` — zips inspected locally, a build built once the plan is confirmed (or needs no confirmation) and some site acts, never with `--dry-run`; staged and verified, installed, owned like the plugins dir [→ activated + boot check] |
 | `activate` | `TARGETS PLUGINS [--network] [--keep-siblings] [--no-health-check] RUN` — each plugin activated in its own WP-CLI process, verified, then a boot check |
 | `deactivate` | `TARGETS PLUGINS [--no-load] RUN` — each verified; `--network` derived from the site |
 | `uninstall` | `TARGETS PLUGINS [--allow-file-mods] RUN` — deactivate, then data + files (asks first) |
@@ -804,7 +807,11 @@ identity (see the probe under `apvm site`). Full reference:
   step — never with `--dry-run`; only then are the config, token and
   cache touched. Failed build: `build_failed`, nothing changed (missing
   branch/tag/commit, unknown release, unreadable config:
-  `invalid_input`; unapproved fork PR: `not_approved`). A `--ver` the
+  `invalid_input`). An untrusted fork PR asks `[y/N]` when the build
+  starts (stdin and stderr terminals; stderr with `--json`), before any
+  site is locked; `--trust-fork` builds it unasked; `-y` never approves
+  it; declined / no terminal / moved since the yes: `not_approved`,
+  nothing changed; a yes logs `build approved: commit <sha7>`. A `--ver` the
   build would refuse (other than letters, digits, `.`, `_`, `+`, `-`;
   max 64) is `invalid_input` before any site. A bare `N`/`#N` shows as `PR #N or branch N`. Ctrl-C
   ends apvm at once; a temp dir it leaves is swept by a later build after
@@ -1026,7 +1033,7 @@ token never breaks a public build's clone.
 | `⚠ the artifact cache at <dir> is unavailable: …` (during `build`) | The cache dir cannot be used (permissions, a file in the path, someone else's data, a newer apvm's DB). The build still succeeds, uncached. Fix or re-point the cache dir (see the next rows). |
 | `… refusing to use <dir> as an artifact store: it is not an apvm cache, yet already contains '<entry>' …` | The cache dir holds other data: anything at all when a cache would be created there, or store-shaped dirs without apvm's `.apvm.lock` file (whatever `apvm.db` holds). Nothing was changed. Point the cache at a new or empty directory (source: `APVM_CACHE_DIR` if set, else config `cache-dir`, else `~/.apvm/cache`). |
 | `Error: IO error: cannot access cache directory '<path>': …` / `… is a symbolic link to a missing target` | `<path>` is the effective cache dir (as above). One of its components is a regular file, a parent can't be traversed, or the dir is a dangling symlink. Fix or re-point it — note `apvm config get cache-dir` shows the config/default only, not `APVM_CACHE_DIR`. On Windows such a path may just print "Cache is empty". |
-| `Error: PR #N is from a fork; re-run with --trust-fork to build it` (`build`) | The PR's code lives in another repository and stdin is not a terminal, so nobody could approve it. Nothing was served, cloned or run. Pass `--trust-fork` only if you trust that code (it runs its npm/composer scripts as you). |
+| `Error: PR #N is from a fork; re-run with --trust-fork to build it` (`build`, `wp install`: `not_approved`) | The PR's code lives in another owner's repository and stdin or stderr is not a terminal, so nobody could approve it (`-y` never does). Nothing was served, cloned or run. Pass `--trust-fork` only if you trust that code (it runs its npm/composer scripts as you). |
 | `Error: Local repository '<root>' <reason>; re-run with --trust-fork to build it` (`build --repo`) | The clone may not hold the registry repository's code (no `origin`, a foreign `origin`, a branch tracking a PR ref or a foreign remote) and nobody could approve it (no terminal). Nothing was cloned or run. Pass `--trust-fork` only if you trust that code. |
 | `Error: Local repository '<root>' was not approved; nothing was built` / `… changed since you approved it (abc1234 → def5678); run the command again` | You answered anything but `y`/`yes`; or the ref (e.g. `HEAD`) moved between the question and the build: the approved commit only is ever built, even if the new one would be trusted. Nothing was cloned or run; run the command again. |
 | `Error: Local repository '<path>' is not in a git repository` / `does not exist` / `is a bare repository (no work tree)` / `is outside the repository's work tree (e.g. inside .git)` | `--repo` must name a directory inside a clone's work tree. |
@@ -1036,9 +1043,8 @@ token never breaks a public build's clone.
 | ``Error: Git error: … a local repository build takes a local ref; for a PR, build `pr:N` from the registry repository …`` | `pr:`/`release:`/keyword refs don't apply to `--repo`. Use `pr:N` without `--repo` (forks work), or `gh pr checkout N` then `--repo`. |
 | ``… it is probably a partial clone; run `git fetch --refetch` or use a full clone`` / `… the repository is shallow …` | The clone lacks the commit's objects. Follow the hint. |
 | `Error: PR #N is from a fork and was not approved; nothing was built` | You answered anything but `y`/`yes` to `Build it? [y/N]`. |
-| `Error: PR #N is from a fork and its head commit is unknown, so it can't be approved for one commit; …` | GitHub gave no head commit; an approval binds one commit, so only `--trust-fork` builds it. |
+| `Error: Git error: PR #N comes from a fork and its head commit is unknown; a fork PR builds only the commit it was resolved at, so it is not built` | GitHub gave no full head commit for the fork PR, so it can't be pinned (nor approved for one commit); refused before anything is asked, cloned or run, `--trust-fork` included. Retry later; if it persists, check the PR on GitHub. |
 | `Error: PR #N changed since you approved it (abc1234 → def5678); run the command again` | The PR got a new push between your yes and the build; nothing unapproved was built. Re-run and review the new commit. |
-| `Error: PR #N comes from a fork (owner:branch), not from the project's repository, and was not approved: … Commit: <sha>` (`wp install`: `not_approved`) | `wp install` can't approve fork code (no `--trust-fork` there). Nothing was served, cloned or run. Build it with `apvm build … --trust-fork` and install the zip with `--zip`. |
 | `Error: Git error: PR #N: the fetched refs/pull/N/head doesn't contain resolved commit <sha> (the PR was pushed to, or GitHub hasn't updated the ref yet); …` | The fork PR got a new push between resolving (and approving) and fetching, or GitHub's ref still lags behind its API; nothing was built. Re-run to resolve it again (and review a new head). (A same-repo PR builds the fetched head with a `⚠ PR #N moved …` warning instead.) |
 | `Error: Cache error: PR #N comes from a fork (owner:branch) not owned by the registry owner; such builds are never cached, so there is nothing to warm: build it instead` (`--warm-cache`) | Builds of forks the registry owner doesn't own are never stored (the cache holds no trust), so such a warm gains nothing (a fork of the owner warms normally); it is refused before any approval question, nothing was cloned or run. Build it without `--warm-cache` (a cached build of its commit is still served). |
 | `Error: Git error: checked out <sha> but expected <sha>` (`build`, PR or commit ref) | After checkout HEAD was not the commit resolved (or approved), so nothing was built. Re-run; if it repeats, check the git setup (hooks, `core.hooksPath`). |

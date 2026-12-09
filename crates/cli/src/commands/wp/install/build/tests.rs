@@ -1264,3 +1264,18 @@ fn a_dry_run_never_asks_about_a_fork() {
     assert!(ran.result.is_ok(), "{:?}", ran.result);
     assert_eq!(ran.calls, ["plan"]);
 }
+
+#[test]
+fn the_logged_request_starts_with_any_only_under_trust_fork() {
+    let source = source("imagify", "pr:9172", None);
+    let plain = approved_request(&source, &OriginArgs::default());
+    assert_eq!(plain.fork_approval, ForkApproval::Deny);
+    assert_eq!(plain.log_line(), build_request(&source).log_line());
+    let trusted = approved_request(&source, &OriginArgs { trust_fork: true });
+    assert_eq!(trusted.fork_approval, ForkApproval::Any);
+    assert!(
+        trusted.log_line().ends_with(" no-cache no approval any"),
+        "{}",
+        trusted.log_line()
+    );
+}

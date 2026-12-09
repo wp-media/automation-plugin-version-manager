@@ -198,7 +198,7 @@ impl ApvmPackager {
     ) -> Self {
         Self {
             connect: context.connect,
-            request: build_request(source),
+            request: approved_request(source, origin),
             trust_fork: origin.trust_fork,
             verbose: context.verbose,
             json,
@@ -387,6 +387,19 @@ pub fn build_request(source: &SourceArgs) -> BuildPackageRequest {
         .variants(source.variants.clone().unwrap_or_default())
         .version(source.version.clone())
         .no_cache(source.no_cache)
+}
+
+/// [`build_request`] with the approval a run starts with
+/// ([`approval::initial_approval`]: [`ForkApproval::Any`] under
+/// `--trust-fork`, else [`ForkApproval::Deny`]), so the run log's `build:`
+/// line ends ` approval any` with `--trust-fork` (plan S15).
+///
+/// # Arguments
+///
+/// * `source` - The build arguments
+/// * `origin` - `--trust-fork`
+pub fn approved_request(source: &SourceArgs, origin: &OriginArgs) -> BuildPackageRequest {
+    build_request(source).fork_approval(approval::initial_approval(origin.trust_fork))
 }
 
 /// The declared build sources of `source` in `registry`

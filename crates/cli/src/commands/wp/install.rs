@@ -295,7 +295,7 @@ impl InstallArgs {
         let mut builds = Vec::new();
         if let Some((source, declared)) = build {
             warn_ignored_version(registry, source, console);
-            let request = build::build_request(source);
+            let request = build::approved_request(source, &self.origin);
             if !self.run.json {
                 console.print(&build::source_text(&request));
             }
