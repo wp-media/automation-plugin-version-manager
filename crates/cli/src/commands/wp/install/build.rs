@@ -32,7 +32,7 @@ use std::pin::Pin;
 
 use apvm_core::build::progress::{BuildEvent, ClosureReporter};
 use apvm_core::projects::ProjectRegistry;
-use apvm_core::{Apvm, BuildPackageRequest, BuiltPackages, ForkApproval, LocalSource};
+use apvm_core::{Apvm, BuildPackageRequest, BuiltPackages, ForkApproval, LocalOrigin, LocalSource};
 use apvm_sites::ops::model::{OperationRequest, PackageSource, PlanOptions};
 use apvm_sites::ops::plan::{BatchPlan, Bound, Unbound};
 use apvm_sites::ops::report::Report;
@@ -41,7 +41,7 @@ use apvm_sites::{SiteReporter, Targets, printable};
 use crate::commands::build::approval::{self, Ask};
 use crate::commands::build::local;
 use crate::commands::build::{
-    OriginArgs, SourceArgs, build_spinner, build_summary, reference_line, spinner_event,
+    OriginArgs, SourceArgs, build_spinner, build_summary, spinner_event, spinner_reference,
     verbose_event,
 };
 use crate::commands::inventory::Failure;
@@ -249,17 +249,12 @@ impl ApvmPackager {
     ) -> apvm_core::Result<BuiltPackages> {
         let request = self.request.clone().fork_approval(approval);
         let shown = move |event: &BuildEvent| shows_event(show_reference, event);
-        // `apvm build --repo`'s `Reference:` line names the clone too.
-        let suffix = (self.request.local.as_ref())
-            .map(local::source_suffix)
-            .unwrap_or_default();
+        let suffix = reference_suffix(&self.request);
         if self.verbose {
-            let reporter = ClosureReporter::new(move |event: &BuildEvent| match event {
-                BuildEvent::ReferenceResolved { resolved } if shown(event) => {
-                    eprintln!("Reference: {}{suffix}", reference_line(resolved));
+            let reporter = ClosureReporter::new(move |event: &BuildEvent| {
+                if shown(event) {
+                    verbose_event(event, &suffix);
                 }
-                _ if shown(event) => verbose_event(event),
-                _ => {}
             });
             return apvm.build_package(request, &reporter).await;
         }
@@ -268,7 +263,7 @@ impl ApvmPackager {
         let reporter = ClosureReporter::new({
             let sp = spinner.0.clone();
             move |event: &BuildEvent| {
-                let reference = |line: &str| show(json, &format!("  Reference: {line}{suffix}"));
+                let reference = |line: &str| show(json, &spinner_reference(line, &suffix));
                 if shown(event) {
                     spinner_event(&sp, event, &reference);
                 }
@@ -310,6 +305,24 @@ fn show(json: bool, text: &str) {
 fn write_shown(json: bool, text: &str, out: &mut dyn Write, err: &mut dyn Write) {
     let target: &mut dyn Write = if json { err } else { out };
     let _ = writeln!(target, "{text}").and_then(|()| target.flush());
+}
+
+/// What follows the resolved reference in a build's `Reference:` line, as
+/// `apvm build --repo` shows it: ` (local: <root>[, + uncommitted
+/// changes])` for a request with a local clone ([`local::suffix`]), else
+/// nothing.
+///
+/// # Arguments
+///
+/// * `request` - The build
+fn reference_suffix(request: &BuildPackageRequest) -> String {
+    let Some(source) = &request.local else {
+        return String::new();
+    };
+    local::suffix(&LocalOrigin {
+        repo_dir: source.repo_dir.clone(),
+        uncommitted: source.uncommitted,
+    })
 }
 
 /// Whether an attempt shows `event`: all of them, but the resolved

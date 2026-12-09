@@ -113,14 +113,14 @@ fn an_untrusted_clone_asks_and_a_yes_builds_that_commit_and_logs_it() {
 }
 
 #[test]
-fn an_untrusted_clone_declined_or_unaskable_is_not_approved_even_with_yes() {
+fn an_untrusted_clone_is_refused_when_declined_or_unaskable_and_built_under_trust_fork() {
     let ran = approve_with(false, Some(false), || Err(clone_refused()), || Ok("built"));
     assert_eq!(
         not_approved(ran.result),
         "Local repository '/src/imagify' was not approved; nothing was built"
     );
     assert_eq!(ran.attempts, [(ForkApproval::Deny, true)]);
-    // No terminal: refused, naming --trust-fork (`-y` plays no part here).
+    // No terminal: refused, naming --trust-fork.
     let ran = approve_with(false, None, || Err(clone_refused()), || Ok("built"));
     let message = not_approved(ran.result);
     assert!(message.contains("--trust-fork"), "{message}");
@@ -147,4 +147,32 @@ fn uncommitted_on_a_ref_that_is_not_head_is_invalid_input_never_asked() {
     assert_eq!(failure.exit_code(), 1);
     assert!(ran.questions.is_empty());
     assert_eq!(ran.attempts, [(ForkApproval::Deny, true)]);
+}
+
+#[test]
+fn the_reference_line_names_the_clone_in_spinner_and_verbose_modes() {
+    assert_eq!(
+        reference_suffix(&local_request(false)),
+        " (local: /src/imagify)"
+    );
+    assert_eq!(
+        reference_suffix(&local_request(true)),
+        " (local: /src/imagify, + uncommitted changes)"
+    );
+    // A registry build adds nothing.
+    let registry = build_request(&source("imagify", "develop", None));
+    assert_eq!(reference_suffix(&registry), "");
+    // The spinner's line, as `attempt` prints it.
+    let suffix = reference_suffix(&local_request(true));
+    assert_eq!(
+        spinner_reference("branch 'develop' @ c45bc8f", &suffix),
+        "  Reference: branch 'develop' @ c45bc8f (local: /src/imagify, + uncommitted changes)"
+    );
+    // The path is escaped.
+    let hostile = build_request(&source("imagify", "HEAD", None))
+        .local(Some(LocalSource::new("/src/a\n\u{1b}[2J")));
+    assert_eq!(
+        reference_suffix(&hostile),
+        " (local: /src/a\\u{a}\\u{1b}[2J)"
+    );
 }

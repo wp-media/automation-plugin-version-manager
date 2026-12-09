@@ -489,12 +489,10 @@ impl BuildArgs {
         let suffix = job.local.as_ref().map(local::suffix).unwrap_or_default();
         if verbose {
             // Verbose mode: print everything, no spinner
-            let reporter = ClosureReporter::new(move |event: &BuildEvent| match event {
-                BuildEvent::ReferenceResolved { resolved } if shown(event) => {
-                    eprintln!("Reference: {}{suffix}", reference_line(resolved));
+            let reporter = ClosureReporter::new(move |event: &BuildEvent| {
+                if shown(event) {
+                    verbose_event(event, &suffix);
                 }
-                _ if shown(event) => verbose_event(event),
-                _ => {}
             });
             return self.dispatch(apvm, job, approval, &reporter).await;
         }
@@ -506,7 +504,9 @@ impl BuildArgs {
             let sp = spinner.clone();
             move |event: &BuildEvent| {
                 if shown(event) {
-                    spinner_event(&sp, event, &|line| println!("  Reference: {line}{suffix}"));
+                    spinner_event(&sp, event, &|line| {
+                        println!("{}", spinner_reference(line, &suffix))
+                    });
                 }
             }
         });
@@ -615,40 +615,55 @@ impl BuildArgs {
     }
 }
 
-/// Print a build event in verbose mode (`--verbose`): every phase, step,
-/// command output line and warning, on stderr.
+/// Print a build event in verbose mode (`--verbose`) on stderr
+/// ([`verbose_line`]).
 ///
 /// # Arguments
 ///
 /// * `event` - The build's event
-pub(crate) fn verbose_event(event: &BuildEvent) {
-    match event {
-        BuildEvent::ReferenceResolved { resolved } => {
-            eprintln!("Reference: {}", reference_line(resolved));
-        }
-        BuildEvent::PhaseStarted { phase, message } => {
-            eprintln!("[{}] {}", phase, message);
-        }
-        BuildEvent::StepStarted { step } => {
-            eprintln!("  > {} ({})", step.label, step.command);
-        }
-        BuildEvent::StepCompleted { step } => {
-            eprintln!("  ✓ {}", step.label);
-        }
-        BuildEvent::CommandOutput { stream, line } => {
-            eprintln!("  [{}] {}", stream, line);
-        }
-        BuildEvent::Warning(msg) => {
-            eprintln!("  ⚠ {}", msg);
-        }
-        BuildEvent::BuildSucceeded { .. } => {
-            eprintln!("[Done] Build succeeded");
-        }
-        BuildEvent::BuildFailed { reason } => {
-            eprintln!("[FAIL] {}", reason);
-        }
-        _ => {}
+/// * `suffix` - What follows the resolved reference (a `--repo` build's
+///   ` (local: …)`, else empty)
+pub(crate) fn verbose_event(event: &BuildEvent, suffix: &str) {
+    if let Some(line) = verbose_line(event, suffix) {
+        eprintln!("{line}");
     }
+}
+
+/// A build event's line in verbose mode: the resolved reference
+/// (`Reference: <reference><suffix>`), every phase, step, command output
+/// line and warning; `None` for the events it doesn't show.
+///
+/// # Arguments
+///
+/// * `event` - The build's event
+/// * `suffix` - What follows the resolved reference
+fn verbose_line(event: &BuildEvent, suffix: &str) -> Option<String> {
+    let line = match event {
+        BuildEvent::ReferenceResolved { resolved } => {
+            format!("Reference: {}{suffix}", reference_line(resolved))
+        }
+        BuildEvent::PhaseStarted { phase, message } => format!("[{}] {}", phase, message),
+        BuildEvent::StepStarted { step } => format!("  > {} ({})", step.label, step.command),
+        BuildEvent::StepCompleted { step } => format!("  ✓ {}", step.label),
+        BuildEvent::CommandOutput { stream, line } => format!("  [{}] {}", stream, line),
+        BuildEvent::Warning(msg) => format!("  ⚠ {}", msg),
+        BuildEvent::BuildSucceeded { .. } => "[Done] Build succeeded".to_string(),
+        BuildEvent::BuildFailed { reason } => format!("[FAIL] {}", reason),
+        _ => return None,
+    };
+    Some(line)
+}
+
+/// The spinner mode's reference line: `  Reference: <line><suffix>`
+/// (`line` from [`spinner_event`]).
+///
+/// # Arguments
+///
+/// * `line` - The reference ([`reference_line`])
+/// * `suffix` - What follows it (a `--repo` build's ` (local: …)`, else
+///   empty)
+pub(crate) fn spinner_reference(line: &str, suffix: &str) -> String {
+    format!("  Reference: {line}{suffix}")
 }
 
 /// The build spinner (stderr), ticking, at `Starting build...`. With
@@ -790,7 +805,7 @@ fn summary_description(result: &apvm_core::BuildOutput) -> String {
 /// otherwise reorder (U+202E) or recolor the terminal line. Names are also
 /// cut ([`RefSource::description`]): a typed `release:<tag>` shows here
 /// before the release is known to exist.
-pub(crate) fn reference_line(resolved: &ResolvedRef) -> String {
+fn reference_line(resolved: &ResolvedRef) -> String {
     let description = printable(&resolved.detailed_description());
     match (&resolved.source, resolved.commit_sha.as_deref()) {
         (RefSource::Commit(_), _) | (_, None) => description,
@@ -1360,6 +1375,43 @@ mod tests {
         assert_eq!(reference_line(&r), format!("release '{cut}…'"));
         let r = resolved(RefSource::Release("v1\u{1b}[31m".into()), "v1", None);
         assert_eq!(reference_line(&r), "release 'v1\\u{1b}[31m'");
+    }
+
+    #[test]
+    fn verbose_and_spinner_reference_lines_end_with_the_suffix() {
+        let event = BuildEvent::ReferenceResolved {
+            resolved: resolved(
+                RefSource::Branch("develop".into()),
+                "develop",
+                Some("c45bc8f0"),
+            ),
+        };
+        assert_eq!(
+            verbose_line(&event, " (local: /src/wpr)").as_deref(),
+            Some("Reference: branch 'develop' @ c45bc8f (local: /src/wpr)")
+        );
+        assert_eq!(
+            verbose_line(&event, "").as_deref(),
+            Some("Reference: branch 'develop' @ c45bc8f")
+        );
+        assert_eq!(
+            spinner_reference("branch 'develop' @ c45bc8f", " (local: /src/wpr)"),
+            "  Reference: branch 'develop' @ c45bc8f (local: /src/wpr)"
+        );
+        assert_eq!(spinner_reference("tag 'v1'", ""), "  Reference: tag 'v1'");
+    }
+
+    #[test]
+    fn verbose_lines_keep_their_format_and_skip_silent_events() {
+        let warning = BuildEvent::Warning("w".into());
+        assert_eq!(verbose_line(&warning, " (x)").as_deref(), Some("  ⚠ w"));
+        let failed = BuildEvent::BuildFailed { reason: "r".into() };
+        assert_eq!(verbose_line(&failed, "").as_deref(), Some("[FAIL] r"));
+        let output = BuildEvent::CommandOutput {
+            stream: apvm_core::build::progress::OutputStream::Stdout,
+            line: "l".into(),
+        };
+        assert_eq!(verbose_line(&output, "").as_deref(), Some("  [stdout] l"));
     }
 
     #[test]

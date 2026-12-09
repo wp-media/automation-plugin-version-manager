@@ -72,15 +72,6 @@ pub fn suffix(origin: &LocalOrigin) -> String {
     format!(" ({})", description(&origin.repo_dir, origin.uncommitted))
 }
 
-/// [`suffix`] of the repository a build request names (`wp install`).
-///
-/// # Arguments
-///
-/// * `source` - The request's local source (its root, [`open`])
-pub fn source_suffix(source: &LocalSource) -> String {
-    format!(" ({})", description(&source.repo_dir, source.uncommitted))
-}
-
 /// `local: /path` or `local: /path, + uncommitted changes`, the path
 /// escaped ([`printable`]; non-UTF-8 lossy).
 ///
@@ -132,14 +123,11 @@ mod tests {
     }
 
     #[test]
-    fn a_requests_suffix_reads_as_its_origins() {
-        for uncommitted in [false, true] {
-            let origin = origin("/src/a\u{1b}[2J", uncommitted);
-            assert_eq!(source_suffix(&source(&origin)), suffix(&origin));
-        }
+    fn description_names_the_root_and_uncommitted_changes() {
+        assert_eq!(description(Path::new("/src/wpr"), false), "local: /src/wpr");
         assert_eq!(
-            description(Path::new("/src/wpr"), true),
-            "local: /src/wpr, + uncommitted changes"
+            description(Path::new("/src/a\u{1b}[2J"), true),
+            "local: /src/a\\u{1b}[2J, + uncommitted changes"
         );
     }
 

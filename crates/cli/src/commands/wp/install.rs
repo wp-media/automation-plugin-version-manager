@@ -268,10 +268,10 @@ impl InstallArgs {
         build: Option<BuildContext>,
     ) -> Result<(Job<'static>, RunNotes, Option<ApvmPackager>), Failure> {
         let local = self.local_source().await?;
-        let packager = self.packager(build, local)?;
-        let request = packager.as_ref().map(ApvmPackager::request);
-        let (job, notes) = self.prepare(context, registry, request).await?;
-        Ok((job, notes, packager))
+        let build = self.packager(build, local)?;
+        let shown = (build.as_ref()).map(|(source, packager)| (*source, packager.request()));
+        let (job, notes) = self.prepare(context, registry, shown).await?;
+        Ok((job, notes, build.map(|(_, packager)| packager)))
     }
 
     /// The build's local clone (`--repo`, its absolute root; a relative
@@ -288,8 +288,9 @@ impl InstallArgs {
         Ok(origin.as_ref().map(local::source))
     }
 
-    /// The build's packager (`None` without a build), which makes apvm's
-    /// instance only when the build starts.
+    /// The build's arguments and its packager (`None` without a build),
+    /// which makes apvm's instance only when the build starts: one value,
+    /// so a build always has the request it is shown and logged with.
     ///
     /// # Arguments
     ///
@@ -303,7 +304,7 @@ impl InstallArgs {
         &self,
         build: Option<BuildContext>,
         local: Option<LocalSource>,
-    ) -> Result<Option<ApvmPackager>, Failure> {
+    ) -> Result<Option<(&SourceArgs, ApvmPackager)>, Failure> {
         let Some(source) = &self.build else {
             return Ok(None);
         };
@@ -314,7 +315,7 @@ impl InstallArgs {
             }));
         };
         let packager = ApvmPackager::new(build, source, &self.origin, self.run.json);
-        Ok(Some(packager.local(local)))
+        Ok(Some((source, packager.local(local))))
     }
 
     /// Inspect the zips and declare the build (both refused before any
@@ -326,8 +327,8 @@ impl InstallArgs {
     ///
     /// * `context` - The plugin hints
     /// * `registry` - apvm's projects (the build's declaration)
-    /// * `request` - The packager's build request (shown as `Source` and
-    ///   logged), when the command has a build
+    /// * `build` - The build's arguments and the packager's request (shown
+    ///   as `Source` and logged), when the command has a build
     ///
     /// # Errors
     ///
@@ -337,14 +338,14 @@ impl InstallArgs {
         &self,
         context: &Context<'_>,
         registry: &ProjectRegistry,
-        request: Option<&BuildPackageRequest>,
+        build: Option<(&SourceArgs, &BuildPackageRequest)>,
     ) -> Result<(Job<'static>, RunNotes), Failure> {
         let packages = staging::inspect_all(&self.zips, context.hints).await?;
-        let build = match &self.build {
-            Some(source) => Some((source, build::declared(registry, source)?)),
+        let build = match build {
+            Some((source, request)) => Some((source, request, build::declared(registry, source)?)),
             None => None,
         };
-        if let Some((source, declared)) = &build {
+        if let Some((source, _, declared)) = &build {
             refuse_zip_of_built_slug(&packages, source, declared)?;
         }
         let mut terminal = Terminal::new();
@@ -354,14 +355,12 @@ impl InstallArgs {
         }
         let mut notes = run_notes(&packages);
         let mut builds = Vec::new();
-        if let Some((source, declared)) = build {
+        if let Some((source, request, declared)) = build {
             warn_ignored_version(registry, source, console);
-            if let Some(request) = request {
-                if !self.run.json {
-                    console.print(&build::source_text(request));
-                }
-                notes.log.push(request.log_line());
+            if !self.run.json {
+                console.print(&build::source_text(request));
             }
+            notes.log.push(request.log_line());
             builds = declared;
         }
         Ok((self.job(packages, builds), notes))
