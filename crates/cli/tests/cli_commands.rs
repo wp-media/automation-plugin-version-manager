@@ -455,7 +455,7 @@ fn build_repo_untrusted_without_a_terminal_is_refused_naming_trust_fork() {
     let err = stderr(&out);
     assert!(
         err.contains(&format!(
-            "Local repository '{root}' is not a clone of wp-media/wp-rocket \
+            "Local repository '{root}' is not a repository of wp-media on github.com \
              (origin: https://github.com/jay23606/wp-rocket.git); re-run with --trust-fork \
              to build it"
         )),
