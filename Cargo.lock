@@ -72,7 +72,7 @@ dependencies = [
 
 [[package]]
 name = "apvm"
-version = "3.4.0"
+version = "3.5.0"
 dependencies = [
  "apvm-config",
  "apvm-core",
@@ -99,7 +99,7 @@ dependencies = [
 
 [[package]]
 name = "apvm-config"
-version = "3.4.0"
+version = "3.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -107,7 +107,7 @@ dependencies = [
 
 [[package]]
 name = "apvm-core"
-version = "3.4.0"
+version = "3.5.0"
 dependencies = [
  "apvm-config",
  "apvm-process",
@@ -133,7 +133,7 @@ dependencies = [
 
 [[package]]
 name = "apvm-napi"
-version = "3.4.0"
+version = "3.5.0"
 dependencies = [
  "apvm-config",
  "apvm-core",
@@ -153,7 +153,7 @@ dependencies = [
 
 [[package]]
 name = "apvm-process"
-version = "3.4.0"
+version = "3.5.0"
 dependencies = [
  "rustix",
  "tempfile",
@@ -162,7 +162,7 @@ dependencies = [
 
 [[package]]
 name = "apvm-sites"
-version = "3.4.0"
+version = "3.5.0"
 dependencies = [
  "apvm-process",
  "rustix",
@@ -177,7 +177,7 @@ dependencies = [
 
 [[package]]
 name = "apvm-storage"
-version = "3.4.0"
+version = "3.5.0"
 dependencies = [
  "chrono",
  "rusqlite",
