@@ -29,6 +29,13 @@
 //! `ForkNotApproved` / `ForkApprovalStale`, its message ending with how to
 //! approve ([`retry_hint`]). The approval is in the run log's `build:` line.
 //!
+//! `repoPath` (absolute) / `includeUncommitted` build from a local clone,
+//! as `build()`'s (never cached; same trust check and approvals:
+//! `LocalRepoNotTrusted` / `LocalApprovalStale`). Only their shape is
+//! checked when the call is read: the repository is opened when the build
+//! starts, after the plan (plan S6, as `build()` opens it), so an unusable
+//! path rejects (`InvalidArg`) only then, and a `dryRun` never opens it.
+//!
 //! A failure after the run log started is noted in it (`failed: <code>:
 //! <message>`, the §4.5 snake_case code, as the CLI's), and the rejection
 //! carries the log's path as `err.log` when it was written whole, else
@@ -65,7 +72,7 @@ use crate::sites_lifecycle::Operation;
 use crate::sites_lifecycle_report::{JsPlanReport, JsReport};
 use crate::sites_progress::JsSiteEvent;
 use crate::sites_query::read_targets;
-use crate::types::{JsBuildEvent, JsBuildOutput, fork_approval};
+use crate::types::{JsBuildEvent, JsBuildOutput, fork_approval, local_source};
 
 /// The method, for messages.
 pub const INSTALL_BUILD: &str = "apvm.installBuild()";
@@ -81,6 +88,8 @@ const BUILD_KEYS: &[&str] = &[
     "allowBindConfirmations",
     "approvedForkCommit",
     "trustFork",
+    "repoPath",
+    "includeUncommitted",
 ];
 
 /// What `apvm.installBuild()` resolves with: a `dryRun`'s plan, else the
@@ -135,6 +144,22 @@ pub struct JsInstallBuildOptions {
     /// variables. Default `false`. Not with `approvedForkCommit`
     /// (`InvalidArg`). `null` is absent.
     pub trust_fork: Option<Either<bool, Null>>,
+    /// Build `gitRef` from this local git repository instead of GitHub, as
+    /// `build()`'s `repoPath`: an absolute path (a relative one rejects
+    /// with `InvalidArg` before anything is reached), never cached. The
+    /// repository is opened when the build starts, after the plan (a
+    /// `dryRun` never opens it): an unusable path (not a directory, not in
+    /// a git work tree, a bare repository, …) then rejects with
+    /// `InvalidArg`, no site changed. An untrusted repository rejects with
+    /// `LocalRepoNotTrusted` (or `LocalApprovalStale`), `build()`'s
+    /// properties, unless `approvedForkCommit` / `trustFork` approves it.
+    /// `null` is absent.
+    pub repo_path: Option<Either<String, Null>>,
+    /// With `repoPath`, add the repository's staged, unstaged and untracked
+    /// (not ignored) changes on top of `HEAD`, as `build()`'s (`gitRef`
+    /// must then resolve to `HEAD`'s commit). Default `false`. `true`
+    /// without `repoPath` rejects with `InvalidArg`. `null` is absent.
+    pub include_uncommitted: Option<Either<bool, Null>>,
     /// Where the plugin is already installed. Default `fail`.
     pub if_installed: Option<JsIfInstalled>,
     /// Activate each plugin after installing it, then check that WordPress
@@ -209,6 +234,10 @@ struct OriginFields {
     approved_fork_commit: Option<String>,
     /// `trustFork` (`None`: absent or `null`).
     trust_fork: Option<bool>,
+    /// `repoPath` (`None`: absent or `null`).
+    repo_path: Option<String>,
+    /// `includeUncommitted` (`None`: absent or `null`).
+    include_uncommitted: Option<bool>,
 }
 
 impl OriginFields {
@@ -225,12 +254,16 @@ impl OriginFields {
         Ok(Self {
             approved_fork_commit: fields.string("approvedForkCommit")?,
             trust_fork: fields.bool("trustFork")?,
+            repo_path: fields.string("repoPath")?,
+            include_uncommitted: fields.bool("includeUncommitted")?,
         })
     }
 
-    /// `request` with these options applied (pure): the fork approval
-    /// ([`fork_approval`], as `build()` maps it; the commit passed through
-    /// unchecked, matched by the core against the full head SHA only).
+    /// `request` with these options applied (pure), each mapped as
+    /// `build()` maps it: the fork approval ([`fork_approval`]; the commit
+    /// passed through unchecked, matched by the core against the full head
+    /// SHA only) and the local repository ([`local_source`]; not opened
+    /// here: the build opens it).
     ///
     /// # Arguments
     ///
@@ -238,12 +271,22 @@ impl OriginFields {
     ///
     /// # Errors
     ///
-    /// A message naming the call when both approvals are given.
+    /// A message naming the call for both approvals, a relative
+    /// `repoPath`, or `includeUncommitted: true` without `repoPath`.
     fn apply(self, request: BuildPackageRequest) -> Result<BuildPackageRequest, String> {
-        let approval = fork_approval(self.approved_fork_commit, self.trust_fork)
-            .map_err(|message| format!("{INSTALL_BUILD}: {message}"))?;
-        Ok(request.fork_approval(approval))
+        let approval = fork_approval(self.approved_fork_commit, self.trust_fork).map_err(named)?;
+        let local = local_source(self.repo_path, self.include_uncommitted).map_err(named)?;
+        Ok(request.fork_approval(approval).local(local))
     }
+}
+
+/// `message` naming this call, as its other refusals do (pure).
+///
+/// # Arguments
+///
+/// * `message` - A shared helper's refusal ([`fork_approval`], [`local_source`])
+fn named(message: String) -> String {
+    format!("{INSTALL_BUILD}: {message}")
 }
 
 /// The keys `apvm.installBuild()`'s options may have.
@@ -265,7 +308,8 @@ fn keys() -> Vec<&'static str> {
 ///
 /// A message for missing options, a non-record, an unknown key (`zips`
 /// included), a wrong type, an empty `project` / `gitRef` / `version`,
-/// both fork approvals, or one of `install()`'s flag refusals.
+/// both fork approvals, a relative `repoPath`, `includeUncommitted: true`
+/// without `repoPath`, or one of `install()`'s flag refusals.
 pub fn read_install_build(options: Option<Unknown<'_>>) -> Result<InstallBuildCall, String> {
     let value =
         present(options)?.ok_or_else(|| format!("{INSTALL_BUILD}: `options` is required"))?;
@@ -575,8 +619,9 @@ impl Build<'_> {
     /// # Errors
     ///
     /// The build's (`GenericFailure` for git or build failures,
-    /// `InvalidArg` for a missing token or release, `PackageInvalid` for an
-    /// artifact that is not the declared plugin).
+    /// `InvalidArg` for a missing token or release or an unusable
+    /// `repoPath`, `PackageInvalid` for an artifact that is not the
+    /// declared plugin, an approval rejection for untrusted code).
     async fn make(self) -> Result<BuiltPackages, apvm_core::Error> {
         let Self {
             apvm,

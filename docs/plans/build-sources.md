@@ -152,9 +152,7 @@ Order and dependencies (each phase header repeats its own):
 - **Docs:** `SKILL.md`, `references/sites.md`, `references/git-refs.md` (workarounds now `wp install --repo`), `crates/cli/README.md`.
 
 #### P2.3 — napi: `installBuild` `repoPath`/`includeUncommitted` · S · easy · Depends: P1.3, P2.1 · Parallel: P2.2
-- **How:** both in `BUILD_KEYS`; reuse `types`' local-source helper (absolute, `includeUncommitted` needs `repoPath`). The repo is opened at build time (S6).
-- **Tests:** option reading; Node offline: relative path / `includeUncommitted` alone → `InvalidArg`.
-- **Docs:** `crates/napi/README.md`.
+- **Done (2026-12-09):** `repoPath`/`includeUncommitted` in `BUILD_KEYS` and `OriginFields` (`apply`: `fork_approval` then `types::local_source`, both errors via `named()` → `apvm.installBuild(): …`, `InvalidArg`); `null` is absent. Repo opened at build time (S6): a `dryRun` never opens it (Node test: absent absolute path → plan, log ` local '<path>' +uncommitted`); `LocalRepo` → `InvalidArg` / `failed: invalid_input`; `LocalRepoNotTrusted`/`LocalApprovalStale` keep code/props, hint from `approval_hint` names `installBuild()`. **P3.6:** add `from_repo` to `OriginFields` (+ its conflict with `repo_path` in `apply`) and to `BUILD_KEYS`; the Node "zips" row lists every key. Test edits: Node "zips" key list; the Rust `origin()` helper gained `..OriginFields::default()` (new fields).
 
 ### P3 — C: other GitHub repositories
 
