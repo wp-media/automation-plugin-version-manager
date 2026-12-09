@@ -128,7 +128,7 @@ never stored in the cache (a cached build of its commit is still served).
 `--warm-cache` of a fork PR is therefore refused before any question, whatever
 the cache holds: `Cache error: PR #N comes from a fork (owner:branch); fork
 builds are never cached, so there is nothing to warm: build it instead`.
-`apvm wp install` can't approve: a fork PR there fails with `build_failed`;
+`apvm wp install` can't approve: a fork PR there fails with `not_approved`;
 build it, then install the zip ([recipe](references/git-refs.md#building-from-other-sources)).
 
 Every PR (fork or not; open, closed or merged; branch deleted or not) is built
@@ -794,9 +794,9 @@ identity (see the probe under `apvm site`). Full reference:
   step — never with `--dry-run`; only then are the config, token and
   cache touched. Failed build: `build_failed`, nothing changed (missing
   branch/tag/commit, unknown release, unreadable config:
-  `invalid_input`). A `--ver` the build would refuse (other than letters,
-  digits, `.`, `_`, `+`, `-`; max 64) is `invalid_input` before any
-  site. A bare `N`/`#N` shows as `PR #N or branch N`. Ctrl-C
+  `invalid_input`; unapproved fork PR: `not_approved`). A `--ver` the
+  build would refuse (other than letters, digits, `.`, `_`, `+`, `-`;
+  max 64) is `invalid_input` before any site. A bare `N`/`#N` shows as `PR #N or branch N`. Ctrl-C
   ends apvm at once; a temp dir it leaves is swept by a later build after
   a day. Binding that adds a reason asks again
   (`confirmation_required` without a terminal, unless `-y`). A run that
@@ -1028,7 +1028,7 @@ token never breaks a public build's clone.
 | `Error: PR #N is from a fork and was not approved; nothing was built` | You answered anything but `y`/`yes` to `Build it? [y/N]`. |
 | `Error: PR #N is from a fork and its head commit is unknown, so it can't be approved for one commit; …` | GitHub gave no head commit; an approval binds one commit, so only `--trust-fork` builds it. |
 | `Error: PR #N changed since you approved it (abc1234 → def5678); run the command again` | The PR got a new push between your yes and the build; nothing unapproved was built. Re-run and review the new commit. |
-| `Error: PR #N comes from a fork (owner:branch), not from the project's repository, and was not approved: … Commit: <sha>` (`wp install`: `build_failed`) | `wp install` can't approve fork code (no `--trust-fork` there). Nothing was served, cloned or run. Build it with `apvm build … --trust-fork` and install the zip with `--zip`. |
+| `Error: PR #N comes from a fork (owner:branch), not from the project's repository, and was not approved: … Commit: <sha>` (`wp install`: `not_approved`) | `wp install` can't approve fork code (no `--trust-fork` there). Nothing was served, cloned or run. Build it with `apvm build … --trust-fork` and install the zip with `--zip`. |
 | `Error: Git error: PR #N: the fetched refs/pull/N/head doesn't contain resolved commit <sha> (the PR was pushed to, or GitHub hasn't updated the ref yet); …` | The fork PR got a new push between resolving (and approving) and fetching, or GitHub's ref still lags behind its API; nothing was built. Re-run to resolve it again (and review a new head). (A same-repo PR builds the fetched head with a `⚠ PR #N moved …` warning instead.) |
 | `Error: Cache error: PR #N comes from a fork (owner:branch); fork builds are never cached, so there is nothing to warm: build it instead` (`--warm-cache`) | Fork builds are never stored (the cache holds no trust), so a fork warm gains nothing; it is refused before any approval question, nothing was cloned or run. Build it without `--warm-cache` (a cached build of its commit is still served). |
 | `Error: Git error: checked out <sha> but expected <sha>` (`build`, PR or commit ref) | After checkout HEAD was not the commit resolved (or approved), so nothing was built. Re-run; if it repeats, check the git setup (hooks, `core.hooksPath`). |

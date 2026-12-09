@@ -339,9 +339,9 @@ impl From<apvm_core::Error> for Failure {
 
 /// An apvm error's stable code (plan §4.5): core's
 /// [`apvm_core::deploy::error_code`], shared with napi (the deploy
-/// refusal's own, `invalid_input` for what the user can fix, `build_failed`
-/// for the rest). A config file that cannot be read is
-/// [`Failure::Config`]'s.
+/// refusal's own, `invalid_input` for what the user can fix,
+/// `not_approved` for code not approved, `build_failed` for the rest). A
+/// config file that cannot be read is [`Failure::Config`]'s.
 ///
 /// # Arguments
 ///
@@ -914,6 +914,18 @@ mod tests {
         // The message stays the one `apvm build` prints.
         let missing = Failure::from(E::RefNotFound("Branch 'x' not found".into()));
         assert_eq!(missing.to_string(), "Git error: Branch 'x' not found");
+    }
+
+    #[test]
+    fn unapproved_code_is_not_approved() {
+        let fork = apvm_core::Error::ForkNotApproved {
+            pr: 7,
+            head_repo: Some("someone/r".into()),
+            head_label: None,
+            commit: None,
+        };
+        assert_eq!(core_code(&fork), "not_approved");
+        assert_eq!(Failure::from(fork).code(), "not_approved");
     }
 
     #[test]
