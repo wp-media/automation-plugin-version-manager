@@ -1079,6 +1079,118 @@ async fn a_foreign_origin_is_untrusted() {
     );
 }
 
+/// A fixture whose `origin` is `origin` (instead of the registry URL).
+fn fixture_with_origin(origin: &str) -> Fixture {
+    let fx = fixture("repo", false);
+    git(&fx.repo, &["remote", "add", "origin", origin]);
+    fx
+}
+
+#[tokio::test]
+async fn another_repository_of_the_owner_needs_no_approval() {
+    // S16: any github.com repository of the registry owner, any URL form.
+    for origin in [
+        "git@github.com:test/fixture-ghsa-fork.git",
+        "ssh://git@github.com/TEST/other.git",
+        "https://github.com/test/other",
+    ] {
+        let fx = fixture_with_origin(origin);
+        let output = build(
+            &fx,
+            Box::new(SourceBuilder),
+            request(&fx, "HEAD", false),
+            &Recorder::default(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{origin}: {e}"));
+        assert_eq!(delivered(&output), "three", "{origin}");
+    }
+}
+
+#[tokio::test]
+async fn a_branch_tracking_another_repository_of_the_owner_needs_no_approval() {
+    let fx = fixture("repo", true);
+    git(
+        &fx.repo,
+        &[
+            "remote",
+            "add",
+            "adv",
+            "https://github.com/test/fixture-ghsa-fork.git",
+        ],
+    );
+    git(&fx.repo, &["config", "branch.main.remote", "adv"]);
+    git(&fx.repo, &["config", "branch.main.merge", "refs/heads/fix"]);
+
+    let output = build(
+        &fx,
+        Box::new(SourceBuilder),
+        request(&fx, "HEAD", false),
+        &Recorder::default(),
+    )
+    .await
+    .expect("tracking an owner's repository is trusted");
+    assert_eq!(delivered(&output), "three");
+}
+
+#[tokio::test]
+async fn a_pr_checkout_of_another_repository_of_the_owner_is_untrusted() {
+    // The owner's repository may serve a PR head written in an outside fork.
+    let fx = fixture_with_origin("git@github.com:test/other.git");
+    git(&fx.repo, &["config", "branch.main.remote", "origin"]);
+    git(
+        &fx.repo,
+        &["config", "branch.main.merge", "refs/pull/7/head"],
+    );
+    let rec = Recorder::default();
+
+    let err = build(
+        &fx,
+        Box::new(SourceBuilder),
+        request(&fx, "HEAD", false),
+        &rec,
+    )
+    .await
+    .expect_err("a PR checkout");
+
+    let Error::LocalRepoNotTrusted { reason, .. } = &err else {
+        panic!("expected LocalRepoNotTrusted, got {err:?}");
+    };
+    assert_eq!(
+        **reason,
+        UntrustedReason::PullRequestCheckout {
+            branch: "main".to_string(),
+            pr: 7
+        }
+    );
+    assert!(!rec.started(BuildPhase::Clone), "nothing may be cloned");
+    assert!(!rec.ran_a_step(), "nothing may run");
+}
+
+#[tokio::test]
+async fn a_lookalike_owner_is_untrusted() {
+    for origin in [
+        "https://github.com/test-x/fixture.git",
+        "https://github.com/testx/fixture.git",
+        "https://www.github.com/test/fixture.git",
+    ] {
+        let fx = fixture_with_origin(origin);
+        let err = build(
+            &fx,
+            Box::new(SourceBuilder),
+            request(&fx, "HEAD", false),
+            &Recorder::default(),
+        )
+        .await
+        .expect_err(origin);
+        assert!(
+            matches!(&err, Error::LocalRepoNotTrusted { reason, .. }
+                if matches!(**reason, UntrustedReason::ForeignOrigin { .. })),
+            "{origin}: {err:?}"
+        );
+    }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // The user's repository and the cache
 // ─────────────────────────────────────────────────────────────────────────────
