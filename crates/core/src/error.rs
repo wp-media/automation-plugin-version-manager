@@ -6,8 +6,9 @@ use std::path::PathBuf;
 /// Main error type for APVM operations.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// GitHub API error.
-    #[error("GitHub API error: {0}")]
+    /// GitHub API error. An HTTP error answer shows its status and
+    /// GitHub's message, control characters escaped.
+    #[error("GitHub API error: {}", github_error_text(.0))]
     GitHub(#[from] octocrab::Error),
 
     /// Git operation error.
@@ -336,6 +337,26 @@ fn short_commit(commit: &str) -> String {
         return prefix.to_string();
     }
     apvm_sites::printable_clipped(commit)
+}
+
+/// An octocrab error for messages. octocrab shows an HTTP error answer
+/// only as `GitHub`, so that one is shown as its status and GitHub's
+/// message (escaped: the text comes from the server), e.g.
+/// `403 Forbidden: API rate limit exceeded`; any other error as octocrab
+/// shows it.
+///
+/// # Arguments
+///
+/// * `error` - The octocrab error
+fn github_error_text(error: &octocrab::Error) -> String {
+    match error {
+        octocrab::Error::GitHub { source, .. } => format!(
+            "{}: {}",
+            source.status_code,
+            apvm_sites::printable(&source.message)
+        ),
+        other => other.to_string(),
+    }
 }
 
 #[cfg(test)]

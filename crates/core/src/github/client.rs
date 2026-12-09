@@ -3,8 +3,9 @@
 use octocrab::Octocrab;
 
 use crate::error::{Error, Result};
+use crate::git::{GitHubRepo, is_ref_name};
 
-use super::models::{PullRequest, Release, ReleaseAsset, cross_repository};
+use super::models::{PullRequest, Release, ReleaseAsset, RepoMeta, cross_repository};
 
 /// GitHub API client.
 pub struct GitHubClient {
@@ -62,6 +63,42 @@ impl GitHubClient {
     ) -> Result<PullRequest> {
         let pr = self.inner.pulls(owner, repo).get(pr_number).await?;
         Ok(pull_request_from(pr, owner, repo, pr_number))
+    }
+
+    /// Fetch a repository's metadata: its canonical name, visibility and
+    /// default branch. octocrab follows GitHub's redirect for a renamed or
+    /// transferred repository, so `full_name` is the current name.
+    ///
+    /// # Arguments
+    ///
+    /// * `repo` - The repository, as typed (validated, so it is safe in
+    ///   the URL)
+    ///
+    /// # Returns
+    ///
+    /// - `Ok(Some(meta))` - the repository exists and the client can see it
+    /// - `Ok(None)` - HTTP 404: no such repository, or a private one the
+    ///   client's token (if any) can't read
+    /// - `Err(_)` - [`Error::GitHub`] with GitHub's message for any other
+    ///   failure (401 bad token, 403 rate limit or SSO, outage, transport);
+    ///   [`Error::Git`] when the answer lacks `full_name`, `private` or
+    ///   `default_branch`, or holds an invalid one (fail closed)
+    ///
+    /// # Sources
+    ///
+    /// - GitHub REST API - Get a repository:
+    ///   <https://docs.github.com/en/rest/repos/repos#get-a-repository>
+    /// - octocrab `repos().get()`:
+    ///   <https://docs.rs/octocrab/0.54/octocrab/repos/struct.RepoHandler.html#method.get>
+    pub async fn get_repository(&self, repo: &GitHubRepo) -> Result<Option<RepoMeta>> {
+        let result = self.inner.repos(repo.owner(), repo.repo()).get().await;
+        match result {
+            Ok(found) => repo_meta_from(found, repo).map(Some),
+            Err(octocrab::Error::GitHub { source, .. }) if source.status_code.as_u16() == 404 => {
+                Ok(None)
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Resolve a commit reference (full or abbreviated SHA) to its full SHA.
@@ -516,6 +553,45 @@ pub(crate) fn is_not_found(error: &Error) -> bool {
     )
 }
 
+/// Map octocrab's repository payload onto [`RepoMeta`], failing closed:
+/// a missing `full_name`, `private` or `default_branch`, a `full_name`
+/// [`GitHubRepo::parse`] refuses, or a `default_branch` that is not a valid
+/// branch name ([`is_ref_name`]) is an [`Error::Git`]. Pure (no I/O).
+///
+/// # Arguments
+///
+/// * `found` - The payload GitHub returned
+/// * `asked` - The repository that was requested (named in errors)
+fn repo_meta_from(found: octocrab::models::Repository, asked: &GitHubRepo) -> Result<RepoMeta> {
+    let unexpected = |what: String| {
+        Error::Git(format!(
+            "Unexpected GitHub answer for repository '{asked}': {what}"
+        ))
+    };
+    let full_name = found
+        .full_name
+        .ok_or_else(|| unexpected("no full_name".into()))?;
+    let full_name =
+        GitHubRepo::parse(&full_name).map_err(|e| unexpected(format!("full_name: {e}")))?;
+    let private = found
+        .private
+        .ok_or_else(|| unexpected("no private flag".into()))?;
+    let default_branch = found
+        .default_branch
+        .ok_or_else(|| unexpected("no default_branch".into()))?;
+    if !is_ref_name(&default_branch) {
+        return Err(unexpected(format!(
+            "default_branch '{}' is not a valid branch name",
+            apvm_sites::printable_clipped(&default_branch)
+        )));
+    }
+    Ok(RepoMeta {
+        full_name,
+        private,
+        default_branch,
+    })
+}
+
 /// Map octocrab's pull request payload onto apvm's [`PullRequest`].
 ///
 /// Pure (no I/O), so the fork-awareness mapping is unit-testable from a JSON
@@ -814,6 +890,170 @@ mod tests {
         }
         // Not a GitHub answer at all.
         assert!(!is_not_found(&Error::Git("x".into())));
+    }
+
+    /// GitHub's "Get a repository" answer with only the fields octocrab
+    /// requires (`id`, `name`, `url`) plus the ones under test (`None` =
+    /// omitted).
+    fn repo_json(
+        full_name: Option<&str>,
+        private: Option<bool>,
+        default_branch: Option<&str>,
+    ) -> String {
+        let mut json = serde_json::json!({
+            "id": 1,
+            "name": "r",
+            "url": "https://api.github.com/repos/o/r",
+        });
+        if let Some(full_name) = full_name {
+            json["full_name"] = full_name.into();
+        }
+        if let Some(private) = private {
+            json["private"] = private.into();
+        }
+        if let Some(default_branch) = default_branch {
+            json["default_branch"] = default_branch.into();
+        }
+        json.to_string()
+    }
+
+    /// `input` parsed, for tests.
+    fn github_repo(input: &str) -> GitHubRepo {
+        GitHubRepo::parse(input).expect("a valid repository")
+    }
+
+    /// What `get_repository("o/r")` returns when GitHub answers
+    /// `/repos/o/r` with `status` and `body`.
+    async fn lookup(status: u16, body: &str) -> Result<Option<RepoMeta>> {
+        let client = super::super::fake::client_routes(&[("/repos/o/r", status, body)]);
+        client.get_repository(&github_repo("o/r")).await
+    }
+
+    #[tokio::test]
+    async fn get_repository_maps_a_found_repository() {
+        for private in [true, false] {
+            let body = repo_json(Some("O/R"), Some(private), Some("main"));
+            let meta = lookup(200, &body).await.expect("found").expect("Some");
+            assert_eq!(
+                meta,
+                RepoMeta {
+                    full_name: github_repo("O/R"),
+                    private,
+                    default_branch: "main".into(),
+                }
+            );
+        }
+    }
+
+    /// The canonical name is GitHub's, not the typed one (a transfer or a
+    /// rename answers with the new name).
+    #[tokio::test]
+    async fn get_repository_keeps_the_canonical_full_name() {
+        let body = repo_json(Some("New-Owner/new.name"), Some(false), Some("trunk/x"));
+        let meta = lookup(200, &body).await.expect("found").expect("Some");
+        assert_eq!(meta.full_name.full_name(), "New-Owner/new.name");
+        assert_eq!(meta.default_branch, "trunk/x");
+    }
+
+    #[tokio::test]
+    async fn get_repository_is_none_only_for_404() {
+        assert_eq!(
+            lookup(404, r#"{"message":"Not Found"}"#).await.expect("ok"),
+            None
+        );
+        // No route for `/repos/x/y`: the fake answers 404 too.
+        let client = super::super::fake::client_routes(&[]);
+        let missing = client.get_repository(&github_repo("x/y")).await;
+        assert_eq!(missing.expect("ok"), None);
+    }
+
+    #[tokio::test]
+    async fn get_repository_propagates_other_statuses_with_githubs_message() {
+        for (status, reason) in [
+            (401, "401 Unauthorized"),
+            (403, "403 Forbidden"),
+            (500, "500 Internal Server Error"),
+        ] {
+            let body = format!(r#"{{"message":"answer {status}"}}"#);
+            let error = lookup(status, &body).await.expect_err("an error");
+            assert!(matches!(error, Error::GitHub(_)), "{status}: {error:?}");
+            assert!(!is_not_found(&error), "{status}");
+            assert_eq!(
+                error.to_string(),
+                format!("GitHub API error: {reason}: answer {status}")
+            );
+        }
+    }
+
+    /// GitHub's message comes from the server: control characters in it
+    /// are escaped.
+    #[tokio::test]
+    async fn githubs_message_is_shown_escaped() {
+        let error = lookup(403, r#"{"message":"no\u001b[2J"}"#)
+            .await
+            .expect_err("an error");
+        assert_eq!(
+            error.to_string(),
+            "GitHub API error: 403 Forbidden: no\\u{1b}[2J"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_repository_fails_closed_on_a_missing_field() {
+        for (body, missing) in [
+            (repo_json(None, Some(true), Some("main")), "no full_name"),
+            (
+                repo_json(Some("o/r"), None, Some("main")),
+                "no private flag",
+            ),
+            (
+                repo_json(Some("o/r"), Some(true), None),
+                "no default_branch",
+            ),
+        ] {
+            let error = lookup(200, &body).await.expect_err("fails closed");
+            assert_eq!(
+                error.to_string(),
+                format!("Git error: Unexpected GitHub answer for repository 'o/r': {missing}")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn get_repository_refuses_an_invalid_full_name_or_branch() {
+        for (full_name, default_branch, expected) in [
+            ("o/r/x", "main", "full_name: Invalid repository 'o/r/x'"),
+            (
+                "https://github.com/o/r",
+                "main",
+                "full_name: Invalid repository",
+            ),
+            (
+                "o\\u001b/r",
+                "main",
+                "full_name: Invalid repository 'o\\u{1b}/r'",
+            ),
+            (
+                "o/r",
+                "-x",
+                "default_branch '-x' is not a valid branch name",
+            ),
+            ("o/r", "", "default_branch '' is not a valid branch name"),
+            (
+                "o/r",
+                "a\\u001bb",
+                "default_branch 'a\\u{1b}b' is not a valid",
+            ),
+        ] {
+            // `full_name`/`default_branch` are spliced raw into JSON so the
+            // `\u001b` escapes reach the parser as a control character.
+            let body = format!(
+                r#"{{"id":1,"name":"r","url":"https://api.github.com/repos/o/r","full_name":"{full_name}","private":false,"default_branch":"{default_branch}"}}"#
+            );
+            let error = lookup(200, &body).await.expect_err("refused");
+            assert!(matches!(error, Error::Git(_)), "{error:?}");
+            assert!(error.to_string().contains(expected), "{error}");
+        }
     }
 
     #[tokio::test]

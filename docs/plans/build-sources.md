@@ -183,11 +183,11 @@ Order and dependencies (each phase header repeats its own):
 ### P3 — C: other GitHub repositories
 
 #### P3.1 — Core: `GitHubRepo` input and repository metadata · S · easy · Depends: P0 · Parallel: P1.x, P2.x, P3.2
-- **How:**
-  - Pure `git::GitHubRepo { owner, repo }`: `parse(&str)` (S7; strip one `.git` then validate), `full_name()`, `eq_ignore_case(&self, owner, repo)`.
-  - `GitHubClient::get_repository(owner, repo) -> Result<Option<RepoMeta>>` via octocrab 0.54 `repos(o, r).get()`; `RepoMeta { full_name: GitHubRepo, private: bool, default_branch: String }`: `full_name`, `private` or `default_branch` missing → error (fail closed); `full_name` re-parsed with `GitHubRepo::parse`. 404 → `Ok(None)`; 401/403/other → error with GitHub's message (S10).
-  - `fake.rs`: add `client_routes(&[(path, status, json)])` (exact path, else 404), keep `client_answering`.
-- **Tests:** `parse` table: valid; `a/b.git`; `a/.git` and `a/..git` (refused); `-a/b`; `a/.`, `a/..`; `a//b`; `a/b/c`; URL; empty; 39/40-char owner; 100/101-char repo; non-ASCII; control chars (escaped in the message). `get_repository`: 200 private/public, 404 → `None`, 401, 403, 500 → error, missing `private`/`full_name`/`default_branch` → error, a `full_name` that fails `parse` → error.
+- **Done (2026-12-09):** `apvm_core::git::{GitHubRepo, InvalidGitHubRepo}` (pub: P3.5's clap `value_parser`, P3.6; private fields, `owner()`/`repo()`/`full_name()`/`eq_ignore_case`/`Display`); `GitHubClient::get_repository(&GitHubRepo) -> Result<Option<RepoMeta>>` and `apvm_core::github::RepoMeta` (pub like the client's other methods, `#[non_exhaustive]`); test-only `github::fake::client_routes(&[(target, status, json)])`. Notes for later phases:
+  - Takes `&GitHubRepo`, not two strings: only validated names reach the URL.
+  - An unexpected answer (missing field, `full_name` refused by `parse`, `default_branch` not a valid branch name per `git::is_ref_name`, now `pub(crate)`) is `Error::Git`; P3.3 maps `InvalidGitHubRepo` with its `to_string()` (input already cut and escaped).
+  - Fixed on the way (verified): octocrab displays an HTTP error only as `GitHub`, so `Error::GitHub` lost GitHub's message (S10); it now reads `GitHub API error: <status>: <message>` (escaped) for every caller.
+  - octocrab follows redirects, so a renamed/transferred repo answers with its new `full_name` (S8 decides trust from it).
 
 #### P3.2 — Core: build target refactor (no behavior change) · M · medium · Depends: P0 · Parallel: P3.1, P1.x, P2.x
 - **Goal:** every read in F10 goes through one value, so P3.4 can swap the repo without cloning `Project`.

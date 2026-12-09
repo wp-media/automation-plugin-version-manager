@@ -6,4 +6,4 @@ pub(crate) mod fake;
 mod models;
 
 pub use client::GitHubClient;
-pub use models::{PullRequest, Release, ReleaseAsset};
+pub use models::{PullRequest, Release, ReleaseAsset, RepoMeta};

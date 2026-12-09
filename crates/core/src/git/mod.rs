@@ -2,6 +2,7 @@
 
 mod auth;
 mod command;
+mod github_repo;
 mod local;
 mod remote;
 mod repository;
@@ -13,6 +14,8 @@ mod workspace;
 
 pub(crate) use command::tokio_command;
 pub use command::{REPOSITORY_ENV_VARS, command, isolate};
+pub use github_repo::{GitHubRepo, InvalidGitHubRepo};
+pub(crate) use local::is_ref_name;
 pub use local::{
     LARGE_UNTRACKED_BYTES, LARGE_UNTRACKED_FILES, LocalRef, LocalRepo, LocalTrust, Overlay,
     OverlayStats, OverlayWarning, UntrustedReason, UntrustedRepo, safe_relative,

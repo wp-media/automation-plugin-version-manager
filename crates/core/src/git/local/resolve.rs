@@ -419,7 +419,7 @@ fn is_sha_prefix(value: &str) -> bool {
 /// Whether `name` can follow `refs/heads/` or `refs/tags/`: git's
 /// `check-ref-format` rules, plus no leading `-` (as `git branch`). A
 /// revision such as `HEAD~2` or `main^` is not a ref name.
-fn is_ref_name(name: &str) -> bool {
+pub(crate) fn is_ref_name(name: &str) -> bool {
     const FORBIDDEN: &[char] = &[' ', '~', '^', ':', '?', '*', '[', '\\'];
     if name.is_empty() || name == "@" || name.starts_with('-') || name.ends_with('.') {
         return false;
