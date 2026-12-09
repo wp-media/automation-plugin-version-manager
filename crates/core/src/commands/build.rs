@@ -7,6 +7,7 @@ use crate::build::plugins::VersionOverride;
 use crate::build::progress::{BuildEvent, BuildPhase, BuildStep, ProgressReporter};
 use crate::build::{ArtifactOrigin, BuildResult, ProducedArtifact};
 use crate::cache_status::CacheStatus;
+use crate::commands::build_target::BuildTarget;
 use crate::commands::cache;
 use crate::commands::checked_out::{self, CheckedOut, Delivery, build_checked_out};
 use crate::commands::local_build::{self, LocalOrigin, LocalSource};
@@ -853,21 +854,6 @@ fn detect_version_from_files(
     builder.detect_version(tmp.path()).ok().flatten()
 }
 
-/// The token git operations on `project` authenticate with: only for a
-/// private project.
-///
-/// Git sends the token on every request, and GitHub refuses a bad token even
-/// for a public repository (which it serves anonymously), so a stale token
-/// must not break public builds. The API client still uses the token.
-///
-/// # Arguments
-///
-/// * `project` - The project being built
-/// * `token` - The configured GitHub token, if any
-fn git_token<'t>(project: &Project, token: Option<&'t str>) -> Option<&'t str> {
-    token.filter(|_| project.is_private)
-}
-
 /// Re-point delivered artifacts at their canonical in-cache paths.
 ///
 /// Warm-cache runs keep no output directory, so once the artifacts are stored,
@@ -987,7 +973,9 @@ impl<'a> BuildCommand<'a> {
     ///
     /// Orchestrates the phases and delegates the work (all private helpers):
     /// 1. Registry lookup + platform-support check + private-repo auth check
-    ///    (all fail-fast, before any network or git work).
+    ///    (all fail-fast, before any network or git work). Every later step
+    ///    reads the repository identity from one `BuildTarget` (the
+    ///    project's registry repository, `BuildTarget::registry`).
     /// 2. Early GitHub resolution (`try_early_resolve_github_ref`).
     /// 3. Release refs short-circuit to `download_release`.
     /// 4. Reference resolution (`resolve_reference`), reported as
@@ -995,7 +983,7 @@ impl<'a> BuildCommand<'a> {
     ///    (fork builds are never cached), then the trust gate
     ///    ([`ensure_fork_approved`] with the request's [`ForkApproval`]): an
     ///    unapproved fork PR stops here, before the cache.
-    /// 5. Pre-clone cache fast path (`try_cache_fast_path`) — a full hit
+    /// 5. Pre-clone cache fast path (`try_cache_fast_path_on`) — a full hit
     ///    returns here without cloning.
     /// 6. Clone → checkout → build → collect (`run_clone_build`), which also
     ///    does post-checkout partial reuse and best-effort cache warming (both
@@ -1066,11 +1054,8 @@ impl<'a> BuildCommand<'a> {
         // 2. Validate authentication for private repositories (fail-fast),
         // BEFORE any git operation, so users get a clear, actionable error
         // instead of a cryptic "Authentication failed" from git.
-        if project_info.is_private && self.config.github_token.is_none() {
-            return Err(Error::PrivateRepoNoToken {
-                repo: format!("{}/{}", project_info.owner, project_info.repo),
-            });
-        }
+        let target = BuildTarget::registry(project_info);
+        target.ensure_token(self.config.github_token.as_deref())?;
 
         self.warn_if_uncached(reporter, warm_cache);
 
@@ -1079,9 +1064,9 @@ impl<'a> BuildCommand<'a> {
         let early_resolved = self
             .try_early_resolve_github_ref(
                 &request.git_ref,
-                &project_info.owner,
-                &project_info.repo,
-                project_info.has_releases,
+                &target.owner,
+                &target.repo,
+                target.has_releases,
                 reporter,
             )
             .await?;
@@ -1094,6 +1079,7 @@ impl<'a> BuildCommand<'a> {
             return self
                 .download_release(
                     project_info,
+                    &target,
                     tag,
                     &request.git_ref,
                     request.version.as_deref(),
@@ -1108,11 +1094,18 @@ impl<'a> BuildCommand<'a> {
 
         // 4. Resolve the reference to a concrete commit before cloning.
         let resolved = self
-            .resolve_reference(early_resolved, project_info, &request.git_ref, reporter)
+            .resolve_reference(early_resolved, &target, &request.git_ref, reporter)
             .await?;
 
-        self.build_resolved(&request, project_info, resolved, reporter, warm_cache)
-            .await
+        self.build_resolved_on(
+            &request,
+            project_info,
+            &target,
+            resolved,
+            reporter,
+            warm_cache,
+        )
+        .await
     }
 
     /// Build (or warm) an already resolved reference: report it, gate it,
@@ -1134,10 +1127,14 @@ impl<'a> BuildCommand<'a> {
     /// [`Error::ForkNotApproved`] / [`Error::ForkApprovalStale`] from the
     /// gate (in both cases nothing served, cloned or run); otherwise any
     /// error of `run_clone_build`.
-    async fn build_resolved(
+    ///
+    /// `project_info` supplies the name and builder; `target` the repository
+    /// the code is fetched and cloned from.
+    async fn build_resolved_on(
         &self,
         request: &BuildRequest,
         project_info: &Project,
+        target: &BuildTarget,
         resolved: ResolvedRef,
         reporter: &dyn ProgressReporter,
         warm_cache: bool,
@@ -1163,7 +1160,14 @@ impl<'a> BuildCommand<'a> {
         // artifacts are already delivered (or, when warming, already fully
         // cached) — no clone, no build.
         if let Some(output) = self
-            .try_cache_fast_path(request, project_info, &resolved, reporter, warm_cache)
+            .try_cache_fast_path_on(
+                request,
+                project_info,
+                target,
+                &resolved,
+                reporter,
+                warm_cache,
+            )
             .await
         {
             return Ok(output);
@@ -1171,8 +1175,15 @@ impl<'a> BuildCommand<'a> {
 
         // 6. Clone → checkout → build → collect (with post-checkout partial
         // reuse and best-effort cache warming inside).
-        self.run_clone_build(request, project_info, resolved, reporter, warm_cache)
-            .await
+        self.run_clone_build(
+            request,
+            project_info,
+            target,
+            resolved,
+            reporter,
+            warm_cache,
+        )
+        .await
     }
 
     /// Pre-clone cache fast path (behavior-matrix cases A/B).
@@ -1188,14 +1199,17 @@ impl<'a> BuildCommand<'a> {
     /// version to build cannot be determined before checkout**. A hit requires
     /// an exact `(commit, version)` match, so the version must be known here.
     /// When it isn't predictable statically (a source-versioned builder with no
-    /// `--ver`), [`detect_version_pre_clone`](Self::detect_version_pre_clone)
+    /// `--ver`), [`detect_version_pre_clone_on`](Self::detect_version_pre_clone_on)
     /// fetches the source version file(s) at the commit and reads it without
     /// cloning; only if that also fails is the fast path skipped so the build
     /// clones and the post-checkout reuse path decides the hit instead.
-    async fn try_cache_fast_path(
+    ///
+    /// `target` is the repository the version file(s) are fetched from.
+    async fn try_cache_fast_path_on(
         &self,
         request: &BuildRequest,
         project_info: &Project,
+        target: &BuildTarget,
         resolved: &ResolvedRef,
         reporter: &dyn ProgressReporter,
         warm_cache: bool,
@@ -1218,7 +1232,7 @@ impl<'a> BuildCommand<'a> {
         let predicted = match cache::predicted_version(builder, request.version.as_deref()) {
             Some(version) => version,
             None => {
-                self.detect_version_pre_clone(project_info, &commit, reporter)
+                self.detect_version_pre_clone_on(project_info, target, &commit, reporter)
                     .await?
             }
         };
@@ -1285,9 +1299,12 @@ impl<'a> BuildCommand<'a> {
     /// or on any fetch/parse failure (missing file, network/auth error), and the
     /// caller falls back to cloning. It never errors — a detection miss must
     /// never break a build.
-    async fn detect_version_pre_clone(
+    ///
+    /// `target` is the repository the version file(s) are fetched from.
+    async fn detect_version_pre_clone_on(
         &self,
         project_info: &Project,
+        target: &BuildTarget,
         commit: &str,
         reporter: &dyn ProgressReporter,
     ) -> Option<String> {
@@ -1304,7 +1321,7 @@ impl<'a> BuildCommand<'a> {
             ),
         });
         let detected = self
-            .fetch_and_detect_version(project_info, commit, &files)
+            .fetch_and_detect_version(project_info, target, commit, &files)
             .await;
         reporter.report(&BuildEvent::PhaseCompleted {
             phase: BuildPhase::Preflight,
@@ -1317,12 +1334,14 @@ impl<'a> BuildCommand<'a> {
     }
 
     /// Fetch `files` at `commit` and detect the version from them. Split from
-    /// [`detect_version_pre_clone`](Self::detect_version_pre_clone) so the fetch
+    /// [`detect_version_pre_clone_on`](Self::detect_version_pre_clone_on) so the fetch
     /// (network) and the parsing (pure, unit-tested via
-    /// [`detect_version_from_files`]) stay separable.
+    /// [`detect_version_from_files`]) stay separable. The files come from
+    /// `target`'s repository; `project_info`'s builder parses them.
     async fn fetch_and_detect_version(
         &self,
         project_info: &Project,
+        target: &BuildTarget,
         commit: &str,
         files: &[&str],
     ) -> Option<String> {
@@ -1330,7 +1349,7 @@ impl<'a> BuildCommand<'a> {
         for path in files {
             match self
                 .github
-                .get_file_content(&project_info.owner, &project_info.repo, path, commit)
+                .get_file_content(&target.owner, &target.repo, path, commit)
                 .await
             {
                 Ok(Some(bytes)) => fetched.push((path, bytes)),
@@ -1353,10 +1372,11 @@ impl<'a> BuildCommand<'a> {
     /// remote-enabled [`RefResolver`] (`git ls-remote` + commits API) so an
     /// unresolvable reference fails here — before any repository is cloned —
     /// and a resolvable one carries its commit SHA, ready for a cache lookup.
+    /// The reference is resolved against `target`'s repository.
     async fn resolve_reference(
         &self,
         early_resolved: Option<ResolvedRef>,
-        project_info: &Project,
+        target: &BuildTarget,
         git_ref: &str,
         reporter: &dyn ProgressReporter,
     ) -> Result<ResolvedRef> {
@@ -1378,12 +1398,11 @@ impl<'a> BuildCommand<'a> {
                     ),
                 });
                 let remote = RemoteGit::new(
-                    &project_info.repo_url,
-                    git_token(project_info, self.config.github_token.as_deref()),
+                    &target.repo_url,
+                    target.git_token(self.config.github_token.as_deref()),
                 );
                 let resolver =
-                    RefResolver::new(self.github, &project_info.owner, &project_info.repo)
-                        .with_remote(remote);
+                    RefResolver::new(self.github, &target.owner, &target.repo).with_remote(remote);
                 let result = resolver.resolve(git_ref).await;
                 reporter.report(&BuildEvent::PhaseCompleted {
                     phase: BuildPhase::Preflight,
@@ -1432,10 +1451,15 @@ impl<'a> BuildCommand<'a> {
     ///
     /// Any clone, checkout (including a HEAD that is not the commit to
     /// build), build, collect or cache error.
+    ///
+    /// `target` is the repository cloned (its default branch is checked out
+    /// and pulled before the resolved ref); `project_info` names the
+    /// workspace and supplies the builder.
     async fn run_clone_build(
         &self,
         request: &BuildRequest,
         project_info: &Project,
+        target: &BuildTarget,
         resolved: ResolvedRef,
         reporter: &dyn ProgressReporter,
         warm_cache: bool,
@@ -1447,13 +1471,13 @@ impl<'a> BuildCommand<'a> {
         // Create isolated build workspace (auto-cleaned on drop) and clone.
         let workspace = BuildWorkspace::new(
             &project_info.name,
-            &project_info.repo_url,
-            git_token(project_info, self.config.github_token.as_deref()),
+            &target.repo_url,
+            target.git_token(self.config.github_token.as_deref()),
         )?;
 
         reporter.report(&BuildEvent::PhaseStarted {
             phase: BuildPhase::Clone,
-            message: format!("Cloning {}", project_info.repo_url),
+            message: format!("Cloning {}", target.repo_url),
         });
         workspace.clone_repo().await?;
         workspace.fetch().await?;
@@ -1476,10 +1500,10 @@ impl<'a> BuildCommand<'a> {
         });
         tracing::debug!(
             "Resetting repository and switching to default branch '{}'",
-            project_info.default_branch
+            target.default_branch
         );
         repo.reset_hard().await?;
-        repo.checkout(&project_info.default_branch).await?;
+        repo.checkout(&target.default_branch).await?;
         repo.reset_hard().await?;
         workspace.pull().await?;
 
@@ -1983,7 +2007,8 @@ impl<'a> BuildCommand<'a> {
     ///
     /// # Arguments
     ///
-    /// * `project_info` - Project information from registry
+    /// * `project_info` - Project information from registry (name, builder)
+    /// * `target` - The repository the release is fetched from
     /// * `tag` - Release tag name (e.g., `"v5.6.8"`)
     /// * `user_input` - The user's original input string (e.g., `"5.6.8"`, `"release:v5.6.8"`)
     /// * `version` - User-provided version override (will be ignored with a warning)
@@ -1999,6 +2024,7 @@ impl<'a> BuildCommand<'a> {
     async fn download_release(
         &self,
         project_info: &crate::projects::Project,
+        target: &BuildTarget,
         tag: &str,
         user_input: &str,
         version: Option<&str>,
@@ -2008,12 +2034,12 @@ impl<'a> BuildCommand<'a> {
         warm_cache: bool,
         reporter: &dyn ProgressReporter,
     ) -> Result<BuildOutput> {
-        let owner = &project_info.owner;
-        let repo = &project_info.repo;
+        let owner = &target.owner;
+        let repo = &target.repo;
         let builder = project_info.builder.as_ref();
 
         // Validate that the project supports releases
-        if !project_info.has_releases {
+        if !target.has_releases {
             return Err(Error::ReleasesNotAvailable {
                 project: project_info.name.clone(),
                 tag: tag.to_string(),
@@ -2347,6 +2373,74 @@ mod tests {
     use crate::projects::Project;
     use std::path::PathBuf;
     use tempfile::TempDir;
+
+    // Registry-target adapters: the pipeline takes a `BuildTarget` next to
+    // the `Project`; these keep the project-only call shape for the tests,
+    // building the target exactly as `execute` does for a registry build.
+
+    /// [`BuildTarget::git_token`] of `project`'s registry target.
+    fn git_token<'t>(project: &Project, token: Option<&'t str>) -> Option<&'t str> {
+        BuildTarget::registry(project).git_token(token)
+    }
+
+    impl BuildCommand<'_> {
+        /// [`BuildCommand::build_resolved_on`] for `project_info`'s registry
+        /// target.
+        async fn build_resolved(
+            &self,
+            request: &BuildRequest,
+            project_info: &Project,
+            resolved: ResolvedRef,
+            reporter: &dyn ProgressReporter,
+            warm_cache: bool,
+        ) -> Result<BuildOutput> {
+            let target = BuildTarget::registry(project_info);
+            self.build_resolved_on(
+                request,
+                project_info,
+                &target,
+                resolved,
+                reporter,
+                warm_cache,
+            )
+            .await
+        }
+
+        /// [`BuildCommand::try_cache_fast_path_on`] for `project_info`'s
+        /// registry target.
+        async fn try_cache_fast_path(
+            &self,
+            request: &BuildRequest,
+            project_info: &Project,
+            resolved: &ResolvedRef,
+            reporter: &dyn ProgressReporter,
+            warm_cache: bool,
+        ) -> Option<BuildOutput> {
+            let target = BuildTarget::registry(project_info);
+            self.try_cache_fast_path_on(
+                request,
+                project_info,
+                &target,
+                resolved,
+                reporter,
+                warm_cache,
+            )
+            .await
+        }
+
+        /// [`BuildCommand::detect_version_pre_clone_on`] for
+        /// `project_info`'s registry target.
+        async fn detect_version_pre_clone(
+            &self,
+            project_info: &Project,
+            commit: &str,
+            reporter: &dyn ProgressReporter,
+        ) -> Option<String> {
+            let target = BuildTarget::registry(project_info);
+            self.detect_version_pre_clone_on(project_info, &target, commit, reporter)
+                .await
+        }
+    }
 
     /// Minimal builder for testing purposes.
     struct TestBuilder;
@@ -4430,5 +4524,77 @@ mod tests {
                 .is_some()
         );
         assert!(hit, "the stored build serves commit:<sha>");
+    }
+
+    // =========================================================================
+    // The pipeline reads the build target, not the project
+    // =========================================================================
+
+    /// A repository whose only branch is `trunk` (no `main`), with `f`
+    /// holding `marker`, returning it and its HEAD commit.
+    fn trunk_only_origin(marker: &str) -> (TempDir, String) {
+        use crate::git::testutil::{git, git_stdout};
+        let dir = TempDir::new().unwrap();
+        let date = "2025-03-01T10:00:00";
+        git(
+            dir.path(),
+            &["init", "--quiet", "--initial-branch=trunk"],
+            date,
+        );
+        std::fs::write(dir.path().join("f"), marker).unwrap();
+        git(dir.path(), &["add", "f"], date);
+        git(dir.path(), &["commit", "-qm", "target"], date);
+        let head = git_stdout(dir.path(), &["rev-parse", "HEAD"]);
+        (dir, head)
+    }
+
+    #[tokio::test]
+    async fn a_build_clones_and_checks_out_the_target_not_the_project_repo() {
+        // P3.4 swaps the target for another repository: the clone URL, the
+        // "Cloning" message and the default-branch checkout must all come
+        // from it. The project's own origin has `main` and no `trunk`; the
+        // target's has `trunk` and no `main`, so reading either field from
+        // the project fails the build (or delivers the project's code).
+        use crate::git::testutil::{file_url, make_remote_repo};
+        let project_origin = make_remote_repo();
+        let (target_origin, target_head) = trunk_only_origin("target-marker");
+        let mut project = single_output_project("test", Box::new(SourceBuilder));
+        project.repo_url = file_url(&project_origin);
+        let mut registry = ProjectRegistry::new();
+        registry.register(project);
+        let project_info = registry.get("test").unwrap();
+        let mut target = BuildTarget::registry(project_info);
+        target.repo_url = file_url(&target_origin);
+        target.default_branch = "trunk".to_string();
+        let config = Config::new(PathBuf::from("/nonexistent-apvm-cache"));
+        let github = GitHubClient::anonymous().unwrap();
+        let cmd = BuildCommand::new(&github, &registry, &config, None);
+        let out = TempDir::new().unwrap();
+        let request =
+            BuildRequest::new("test", "branch:trunk", out.path()).version(Some("1.0.0".into()));
+        let resolved = ResolvedRef {
+            input: "branch:trunk".to_string(),
+            source: RefSource::Branch("trunk".to_string()),
+            git_ref: "trunk".to_string(),
+            commit_sha: None,
+            fork: None,
+        };
+        let events = std::sync::Mutex::new(Vec::new());
+        let reporter =
+            crate::ClosureReporter::new(|event| events.lock().unwrap().push(event.clone()));
+
+        let output = cmd
+            .build_resolved_on(&request, project_info, &target, resolved, &reporter, false)
+            .await
+            .unwrap();
+
+        assert_eq!(output.commit, target_head, "built the target's commit");
+        let delivered = std::fs::read(out.path().join("plugin.zip")).unwrap();
+        assert_eq!(delivered, b"target-marker", "built the target's code");
+        let cloning = format!("Cloning {}", target.repo_url);
+        let announced = events.into_inner().unwrap().iter().any(|event| {
+            matches!(event, BuildEvent::PhaseStarted { message, .. } if *message == cloning)
+        });
+        assert!(announced, "the clone message names the target's URL");
     }
 }
