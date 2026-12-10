@@ -18,10 +18,12 @@ use super::embedded::EmbeddedFile;
 /// Name of the skill (and of the directory it is installed into).
 pub const SKILL_NAME: &str = "apvm-cli";
 
-/// The one file every valid Claude Code skill must contain.
+/// The one file every valid agent skill must contain.
 ///
-/// Source: <https://code.claude.com/docs/en/skills> — "The `SKILL.md` contains
-/// the main instructions and is required. Other files are optional."
+/// Sources: the [Agent Skills specification](https://agentskills.io/specification)
+/// (a skill is a directory with a `SKILL.md`); Claude Code
+/// (<https://code.claude.com/docs/en/skills>): "The `SKILL.md` contains the
+/// main instructions and is required. Other files are optional."
 pub const SKILL_MANIFEST: &str = "SKILL.md";
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -30,7 +32,7 @@ pub const SKILL_MANIFEST: &str = "SKILL.md";
 
 /// A place the skill is installed to, named after the agents that read it.
 ///
-/// - [`SkillTarget::Claude`]: `.claude/skills/` — read only by Claude Code
+/// - [`SkillTarget::Claude`]: `.claude/skills/` — the only location Claude Code reads
 ///   (<https://code.claude.com/docs/en/skills>: "Personal:
 ///   `~/.claude/skills/<skill-name>/SKILL.md`; Project:
 ///   `.claude/skills/<skill-name>/SKILL.md`").
