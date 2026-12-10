@@ -113,9 +113,22 @@ impl Sandbox {
         self.home().join(".claude").join("skills").join("apvm-cli")
     }
 
-    /// `./.claude/skills/apvm-cli` inside the working directory.
+    /// The working directory with symlinks resolved — what the child sees
+    /// as its current directory (`getcwd`). On macOS the temp dir lives
+    /// under `/var`, a symlink to `/private/var`, so paths apvm builds from
+    /// its cwd differ textually from [`Sandbox::cwd`]; output assertions
+    /// must use this.
+    pub fn canonical_cwd(&self) -> PathBuf {
+        self.cwd().canonicalize().expect("canonical cwd")
+    }
+
+    /// `./.claude/skills/apvm-cli` inside the working directory, as apvm
+    /// prints it (built on [`Sandbox::canonical_cwd`]).
     pub fn local_skill_dir(&self) -> PathBuf {
-        self.cwd().join(".claude").join("skills").join("apvm-cli")
+        self.canonical_cwd()
+            .join(".claude")
+            .join("skills")
+            .join("apvm-cli")
     }
 
     /// `~/.agents/skills/apvm-cli` inside the fake home: the global skill
@@ -125,9 +138,13 @@ impl Sandbox {
     }
 
     /// `./.agents/skills/apvm-cli` inside the working directory: the
-    /// project-local skill for other agents.
+    /// project-local skill for other agents, as apvm prints it (built on
+    /// [`Sandbox::canonical_cwd`]).
     pub fn local_agents_skill_dir(&self) -> PathBuf {
-        self.cwd().join(".agents").join("skills").join("apvm-cli")
+        self.canonical_cwd()
+            .join(".agents")
+            .join("skills")
+            .join("apvm-cli")
     }
 
     /// Build a hermetic command for `binary` (see the module docs).
