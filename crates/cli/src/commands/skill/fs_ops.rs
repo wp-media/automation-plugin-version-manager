@@ -316,6 +316,37 @@ fn inspect_dest(dest: &Path) -> Result<ExistingDest> {
     })
 }
 
+/// What occupies a skill directory path, for callers outside this module
+/// (`apvm update` decides what it may refresh from it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkillDirStatus {
+    /// A real directory containing `SKILL.md`: an installed skill.
+    Installed,
+    /// Nothing there.
+    Absent,
+    /// A symbolic link (live or dangling), never followed.
+    Symlink,
+    /// A real directory without `SKILL.md`: not apvm's.
+    NoManifest,
+    /// A regular file or other non-directory entry.
+    NotDirectory,
+    /// The entry could not be inspected (e.g. permission denied).
+    Uninspectable,
+}
+
+/// Classify `dir` with lstat (see [`inspect_dest`]); an inspection error
+/// is [`SkillDirStatus::Uninspectable`].
+pub fn skill_dir_status(dir: &Path) -> SkillDirStatus {
+    match inspect_dest(dir) {
+        Ok(ExistingDest::Skill) => SkillDirStatus::Installed,
+        Ok(ExistingDest::Absent) => SkillDirStatus::Absent,
+        Ok(ExistingDest::Symlink { .. }) => SkillDirStatus::Symlink,
+        Ok(ExistingDest::ForeignDir) => SkillDirStatus::NoManifest,
+        Ok(ExistingDest::Other) => SkillDirStatus::NotDirectory,
+        Err(_) => SkillDirStatus::Uninspectable,
+    }
+}
+
 /// Whether a symlink's file type is a directory link. Only Windows
 /// distinguishes them (they must be removed with `remove_dir`).
 #[cfg(windows)]
@@ -1012,6 +1043,36 @@ mod tests {
                 inspect_dest(&link).unwrap(),
                 ExistingDest::Symlink { dir_link: false }
             );
+        }
+    }
+
+    #[test]
+    fn skill_dir_status_classifies_each_kind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let skill = tmp.path().join("skill");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(skill.join(SKILL_MANIFEST), "m").unwrap();
+        let foreign = tmp.path().join("foreign");
+        std::fs::create_dir_all(&foreign).unwrap();
+        let file = tmp.path().join("file");
+        std::fs::write(&file, "x").unwrap();
+
+        assert_eq!(skill_dir_status(&skill), SkillDirStatus::Installed);
+        assert_eq!(skill_dir_status(&foreign), SkillDirStatus::NoManifest);
+        assert_eq!(skill_dir_status(&file), SkillDirStatus::NotDirectory);
+        assert_eq!(
+            skill_dir_status(&tmp.path().join("absent")),
+            SkillDirStatus::Absent
+        );
+        #[cfg(unix)]
+        {
+            // A link to a real skill is still a link: never followed.
+            let link = tmp.path().join("link");
+            std::os::unix::fs::symlink(&skill, &link).unwrap();
+            assert_eq!(skill_dir_status(&link), SkillDirStatus::Symlink);
+            let dangling = tmp.path().join("dangling");
+            std::os::unix::fs::symlink(tmp.path().join("gone"), &dangling).unwrap();
+            assert_eq!(skill_dir_status(&dangling), SkillDirStatus::Symlink);
         }
     }
 

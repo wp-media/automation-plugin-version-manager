@@ -895,7 +895,7 @@ Behavior:
   there) — move or delete it manually.
 - A project-local install outside a git repository prints a warning but still
   proceeds — the check is informational only.
-- `apvm update` refreshes the global copies itself (see
+- `apvm update` refreshes the installed global copies itself (see
   [Update Command](#update-command)); re-run `apvm skill install` inside a
   project to refresh its copy.
 - OpenCode (`~/.claude/skills`, `~/.agents/skills`) and GitHub Copilot
@@ -923,12 +923,20 @@ Self-updates the `apvm` binary:
 3. Downloads the platform-appropriate binary
 4. Verifies its SHA-256 checksum against `checksums.txt`
 5. Atomically replaces the running binary via [self-replace](https://docs.rs/self-replace/1)
-6. Refreshes the **installed global** skill when — and only when — the
-   Claude Code copy (`~/.claude/skills/apvm-cli/`) is present, by running
-   `skill install --global` (both global targets: `~/.claude` and
-   `~/.agents`) with the freshly installed binary (the
-   running process still embeds the old skill files). Non-fatal: a failure
-   warns and suggests the manual command.
+6. Refreshes **exactly the installed global** skill targets
+   (`~/.claude/skills/apvm-cli/`, `~/.agents/skills/apvm-cli/`) by running
+   `skill install --global --target <all|claude|agents>` with the freshly
+   installed binary (the running process still embeds the old skill files),
+   then prints `<label>: refreshed <path>` per target (labels `Claude Code`,
+   `other agents (.agents)`). It never creates a missing target; only a real
+   directory holding `SKILL.md` counts as installed. Anything else there (a
+   symlink, even dangling; a directory without `SKILL.md`; a file) is never
+   written and gets a dim line: `<label>: <path> is not an apvm-installed
+   skill (symlink|no SKILL.md|not a directory|cannot be inspected) — not
+   refreshed`.
+   When exactly one target is installed and the other's path is empty, a dim
+   hint follows: `Other agents can use it too: apvm skill install -g --target
+   <missing>`. Non-fatal: a failure warns and suggests the same command.
 
 Project-local skill copies (`./.claude/skills/apvm-cli`,
 `./.agents/skills/apvm-cli` in individual repositories) are not discoverable from here — re-run `apvm skill install`
