@@ -994,11 +994,13 @@ Behavior notes:
   installed (`nothing to do`) — idempotent. It **refuses** (that target fails)
   to remove a path that is a symlink, a file, or a directory without a
   `SKILL.md`, telling you to delete it manually.
-- **Duplicates:** OpenCode reads both `~/.claude/skills` and
-  `~/.agents/skills`, and GitHub Copilot reads both `.claude/skills` and
-  `.agents/skills` in a project, so they may list `apvm-cli` twice (identical
-  content). To keep one copy, install with `--target claude` or
-  `--target agents`, or `apvm skill uninstall --target <the other>`.
+- **Duplicates** (identical content): GitHub Copilot reads both
+  `.claude/skills` and `.agents/skills` in a project, so it may list
+  `apvm-cli` twice — to keep one copy, install with `--target claude` or
+  `--target agents`, or `apvm skill uninstall --target <the other>`. Codex
+  lists it twice when it is installed both globally and in the project
+  (`.agents`): uninstall one scope. OpenCode reads `~/.claude/skills` too but
+  shows one entry.
 - If `~/.agents/skills` (the **parent**) is a symlink to `~/.claude/skills`,
   both targets are the same directory: `--target agents` then also changes the
   Claude Code copy (and vice versa).

@@ -365,7 +365,7 @@ pub enum Error {
     #[error("Uninstall error: {0}")]
     Uninstall(String),
 
-    /// Claude Code skill management error (only CLI).
+    /// Agent skill management error (only CLI).
     ///
     /// Used by `apvm skill` subcommands for user-facing failures: an
     /// unresolvable home or current directory, a refused destination

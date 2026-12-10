@@ -40,7 +40,8 @@ const REPO_SKILL_DIR: &str = "../../.claude/skills/apvm-cli";
 /// The complete `apvm-cli` skill, as shipped in this binary.
 ///
 /// The first entry is the skill manifest (`SKILL.md`), required by the
-/// [Claude Code skill layout](https://code.claude.com/docs/en/skills).
+/// [Agent Skills specification](https://agentskills.io/specification) and by
+/// [Claude Code](https://code.claude.com/docs/en/skills).
 pub const SKILL_FILES: &[EmbeddedFile] = &[
     EmbeddedFile {
         rel_path: "SKILL.md",
@@ -179,7 +180,7 @@ mod tests {
 
     #[test]
     fn manifest_has_frontmatter() {
-        // A Claude Code SKILL.md starts with a `---` YAML frontmatter fence.
+        // An agent skill's SKILL.md starts with a `---` YAML frontmatter fence.
         assert!(
             SKILL_FILES[0].contents.starts_with("---"),
             "SKILL.md does not start with YAML frontmatter"

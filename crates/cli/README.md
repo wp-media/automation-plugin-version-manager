@@ -898,9 +898,10 @@ Behavior:
 - `apvm update` refreshes the installed global copies itself (see
   [Update Command](#update-command)); re-run `apvm skill install` inside a
   project to refresh its copy.
-- OpenCode (`~/.claude/skills`, `~/.agents/skills`) and GitHub Copilot
-  (`.claude/skills`, `.agents/skills` in a project) read both locations and
+- GitHub Copilot reads `.claude/skills` and `.agents/skills` in a project and
   may list the skill twice (identical content); use `--target` to keep one.
+  Codex lists it twice when installed both globally and in the project
+  (`.agents`); OpenCode reads `~/.claude/skills` too but shows one entry.
 - If `~/.agents/skills` is a symlink to `~/.claude/skills`, both targets are
   the same directory (`--target agents` also changes the Claude Code copy).
 - `uninstall` removes **exactly** the `apvm-cli` skill directory of each

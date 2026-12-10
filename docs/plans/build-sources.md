@@ -204,7 +204,7 @@ Order and dependencies (each phase header repeats its own):
   - Only a `gh` OAuth token was available: classic/fine-grained PATs untested (A7).
 
 ### P4 — Release 3.5.0 · XS · easy · Depends: P1.1–P3.7
-- **Done (2026-12-09):** bump + notes ready; tag/release pending your go. Bump mirrors `ebf10b7` (3.4.0): `Cargo.toml`, `Cargo.lock` (workspace crates only, `cargo update -w`), `package.json`/`package-lock.json` (root fields), `SKILL.md` (both mentions). The repo keeps no release notes; the hand-written notes go into the GitHub release.
+- **Done (2026-12-09):** bump + notes ready; tag/release pending your go. Bump mirrors `ebf10b7` (3.4.0): `Cargo.toml`, `Cargo.lock` (workspace crates only, `cargo update -w`), `package.json`/`package-lock.json` (root fields), `SKILL.md` (both mentions). The repo keeps no release notes; the hand-written notes go into the GitHub release. They must also cover [agent-skill-targets](agent-skill-targets.md) (same release): `apvm skill --target all|claude|agents` (default `all`: `.claude/skills` and the shared `.agents/skills`); `apvm update` from 3.4.0 creates `~/.agents/skills/apvm-cli` once for users with a global `~/.claude/skills/apvm-cli` (a directory there without `SKILL.md` is refused, never deleted).
 
 ## 7. Out of scope / later
 
