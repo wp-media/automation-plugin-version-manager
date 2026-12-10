@@ -23,6 +23,7 @@
 //! - The repository owner/name is hardcoded — no user-controlled redirect.
 
 use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
@@ -30,7 +31,9 @@ use apvm_core::error::{Error, Result};
 use apvm_core::github::{GitHubClient, Release, ReleaseAsset};
 
 use crate::paths::Paths;
-use crate::status::{self, info, success, warn};
+use crate::status::{self, dim, info, success, warn};
+
+use super::skill::{SkillDirStatus, SkillTarget};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Constants
@@ -286,11 +289,10 @@ pub(crate) async fn fetch_latest_version() -> Result<semver::Version> {
 /// 4. Download the binary and checksums
 /// 5. Verify SHA-256 integrity
 /// 6. Atomically replace the running binary via `self-replace`
-/// 7. Refresh the **installed global** skill when — and only when — the
-///    Claude Code copy (`~/.claude/skills/apvm-cli`) is present, by running
-///    `skill install --global` (default `--target all`) with the **new** binary (this
-///    process still executes the old code and embeds the old skill files).
-///    Non-fatal: a failure warns and suggests the manual command.
+/// 7. Refresh exactly the **installed global** skill targets (never create
+///    a missing one) with the **new** binary — this process still executes
+///    the old code and embeds the old skill files. Non-fatal: a failure
+///    warns and suggests the manual command. See [`refresh_global_skill`].
 ///
 /// # Errors
 ///
@@ -444,35 +446,11 @@ pub async fn execute(paths: &Paths) -> Result<()> {
 
     success(&format!("Updated successfully: {current} → {latest}"));
 
-    // ── 7. Refresh the installed global Claude Code skill ────────────────
-    //
-    // Only when one is already installed — updating never installs the
-    // skill on its own. Delegated to the NEW binary (spawned via the
-    // pre-replacement `exe_path`, which now holds it) because this process
-    // still runs the old code and embeds the old skill files. Non-fatal:
-    // the binary update above already succeeded. Triggered only by the
-    // Claude Code copy: `SKILL_REFRESH_ARGS` names no target, so the new
-    // binary installs its default targets (both global copies since
-    // `--target` exists), and triggering on an `.agents`-only install would
-    // create a missing `.claude` copy.
-    if let Some(skill_dir) = claude_dir_to_refresh(super::skill::detect_global_installations()) {
-        eprintln!();
-        info("Refreshing the installed Claude Code skill...");
-        let refreshed = exe_path
-            .as_deref()
-            .map_err(|e| format!("could not locate the binary path: {e}"))
-            .and_then(run_skill_refresh);
-        match refreshed {
-            Ok(()) => success(&format!(
-                "Claude Code skill refreshed ({})",
-                skill_dir.display()
-            )),
-            Err(e) => warn(&format!(
-                "Could not refresh the installed Claude Code skill: {e}\n      \
-                 Run 'apvm skill install --global' to refresh it manually."
-            )),
-        }
-    }
+    // ── 7. Refresh the installed global agent skill ─────────────────────
+    refresh_global_skill(
+        &super::skill::detect_global_installations(),
+        exe_path.as_deref(),
+    );
 
     eprintln!();
     info("Restart your shell or run 'apvm --version' to verify.");
@@ -484,22 +462,296 @@ pub async fn execute(paths: &Paths) -> Result<()> {
 // Skill refresh
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// The global Claude Code skill directory to refresh, if detected among
-/// `installed` (other targets are ignored: `SKILL_REFRESH_ARGS` cannot
-/// refresh them without creating a missing Claude copy).
-fn claude_dir_to_refresh(
-    installed: Vec<(super::skill::SkillTarget, std::path::PathBuf)>,
-) -> Option<std::path::PathBuf> {
-    installed
-        .into_iter()
-        .find(|(target, _)| *target == super::skill::SkillTarget::Claude)
-        .map(|(_, dir)| dir)
+/// Step 7 of [`execute`]: refresh exactly the installed global skill
+/// targets (D6) by spawning the new binary, then report each refreshed and
+/// skipped target and the missing-target hint, if any.
+///
+/// Delegated to the NEW binary (spawned via the pre-replacement path, which
+/// now holds it) because this process still runs the old code and embeds
+/// the old skill files. Never installs the skill on its own. Non-fatal: the
+/// binary update already succeeded, so a failure only warns. All text comes
+/// from [`refresh_intro_lines`] and [`refresh_report_lines`]; this only runs
+/// the child and prints.
+///
+/// # Arguments
+///
+/// * `detected` - The global targets with any entry at their path
+///   ([`super::skill::detect_global_installations`])
+/// * `new_binary` - The path of the freshly installed binary, or why it is
+///   unknown
+fn refresh_global_skill(
+    detected: &[(SkillTarget, PathBuf)],
+    new_binary: std::result::Result<&Path, &std::io::Error>,
+) {
+    let plan = plan_refresh(detected, super::skill::skill_dir_status);
+    print_lines(&refresh_intro_lines(&plan));
+    let outcome = plan.args.map(|args| {
+        new_binary
+            .map_err(|e| format!("could not locate the binary path: {e}"))
+            .and_then(|binary| run_skill_refresh(binary, &args))
+    });
+    print_lines(&refresh_report_lines(&plan, outcome.as_ref()));
 }
 
-/// Arguments passed to the new binary to refresh the global skill.
-const SKILL_REFRESH_ARGS: [&str; 3] = ["skill", "install", "--global"];
+/// A detected target that is not refreshed, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SkippedTarget {
+    /// The target.
+    target: SkillTarget,
+    /// Its global skill path.
+    dir: PathBuf,
+    /// Why it is not an apvm-installed skill ([`skip_reason`]).
+    reason: &'static str,
+}
 
-/// Run `<new_binary> skill install --global` and report the result.
+/// What step 7 does, decided from the detected global targets.
+#[derive(Debug, PartialEq, Eq)]
+struct RefreshPlan {
+    /// The installed targets to refresh with their directories, at most one
+    /// per target, in [`SkillTarget::ALL`] order.
+    refresh: Vec<(SkillTarget, PathBuf)>,
+    /// Detected targets left untouched because they are not an installed
+    /// skill, in [`SkillTarget::ALL`] order.
+    skipped: Vec<SkippedTarget>,
+    /// The new binary's arguments ([`skill_refresh_args`]); `None` = no refresh.
+    args: Option<[&'static str; 5]>,
+    /// The missing-target hint ([`missing_target_hint`]).
+    hint: Option<String>,
+}
+
+/// Decide step 7 from the detected global targets.
+///
+/// A detected entry is refreshed only when `classify` reports it as an
+/// installed skill (a real directory holding `SKILL.md`). Detection counts
+/// *any* entry at the path, but a directory without `SKILL.md` is not
+/// apvm's (the refresh would be refused and reported as a failure) and a
+/// symlink is the user's own setup (the refresh would replace it with a
+/// copy): update never writes there. Such a target is listed in
+/// [`RefreshPlan::skipped`] (reported, never written) and never suggested
+/// by the hint. An entry gone since detection is neither.
+///
+/// # Arguments
+///
+/// * `detected` - Targets with an entry at their path; duplicates and order
+///   are ignored (the first entry of a target is used)
+/// * `classify` - What occupies a directory (lstat-based in production)
+fn plan_refresh(
+    detected: &[(SkillTarget, PathBuf)],
+    classify: impl Fn(&Path) -> SkillDirStatus,
+) -> RefreshPlan {
+    let mut refresh = Vec::new();
+    let mut skipped = Vec::new();
+    let firsts = SkillTarget::ALL
+        .into_iter()
+        .filter_map(|target| detected.iter().find(|(found, _)| *found == target));
+    for (target, dir) in firsts {
+        let status = classify(dir);
+        if status == SkillDirStatus::Installed {
+            refresh.push((*target, dir.clone()));
+        } else if let Some(reason) = skip_reason(status) {
+            skipped.push(SkippedTarget {
+                target: *target,
+                dir: dir.clone(),
+                reason,
+            });
+        }
+    }
+    let installed: Vec<SkillTarget> = refresh.iter().map(|(target, _)| *target).collect();
+    let present: Vec<SkillTarget> = detected.iter().map(|(target, _)| *target).collect();
+    RefreshPlan {
+        args: skill_refresh_args(&installed),
+        hint: missing_target_hint(&installed, &present),
+        refresh,
+        skipped,
+    }
+}
+
+/// Why a path with `status` is not refreshed, for the skipped line; `None`
+/// for an installed skill (refreshed) or an absent path (nothing to report).
+const fn skip_reason(status: SkillDirStatus) -> Option<&'static str> {
+    match status {
+        SkillDirStatus::Installed | SkillDirStatus::Absent => None,
+        SkillDirStatus::Symlink => Some("symlink"),
+        SkillDirStatus::NoManifest => Some("no SKILL.md"),
+        SkillDirStatus::NotDirectory => Some("not a directory"),
+        SkillDirStatus::Uninspectable => Some("cannot be inspected"),
+    }
+}
+
+/// One line of step 7's output, styled when printed ([`print_lines`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Line {
+    /// An empty separator line.
+    Blank,
+    /// `info  …`
+    Info(String),
+    /// `  ✓  …`
+    Success(String),
+    /// `warn  …`
+    Warn(String),
+    /// A dim, indented note under the previous lines.
+    Dim(String),
+}
+
+/// Print `lines` to stderr with their status styles.
+fn print_lines(lines: &[Line]) {
+    for line in lines {
+        match line {
+            Line::Blank => eprintln!(),
+            Line::Info(text) => info(text),
+            Line::Success(text) => success(text),
+            Line::Warn(text) => warn(text),
+            Line::Dim(text) => eprintln!("     {}", dim(text)),
+        }
+    }
+}
+
+/// The lines printed before the refresh runs: a separator when step 7 has
+/// anything to say, and the progress line when a refresh will run.
+fn refresh_intro_lines(plan: &RefreshPlan) -> Vec<Line> {
+    let mut lines = Vec::new();
+    if plan.args.is_some() || !plan.skipped.is_empty() || plan.hint.is_some() {
+        lines.push(Line::Blank);
+    }
+    if plan.args.is_some() {
+        lines.push(Line::Info(
+            "Refreshing the installed agent skill...".to_string(),
+        ));
+    }
+    lines
+}
+
+/// The lines printed after the refresh: one success line per target in
+/// [`RefreshPlan::refresh`] (or the failure warning), one dim line per
+/// skipped target, then the hint.
+///
+/// # Arguments
+///
+/// * `plan` - The step 7 plan
+/// * `outcome` - The refresh result; `None` when no refresh ran
+fn refresh_report_lines(
+    plan: &RefreshPlan,
+    outcome: Option<&std::result::Result<(), String>>,
+) -> Vec<Line> {
+    let mut lines = Vec::new();
+    match (outcome, plan.args) {
+        (Some(Ok(())), _) => lines.extend(
+            plan.refresh
+                .iter()
+                .map(|(target, dir)| Line::Success(refreshed_line(*target, dir))),
+        ),
+        (Some(Err(e)), Some(args)) => lines.push(Line::Warn(refresh_failure_message(e, &args))),
+        _ => {}
+    }
+    lines.extend(plan.skipped.iter().map(|s| Line::Dim(skipped_line(s))));
+    lines.extend(plan.hint.iter().cloned().map(Line::Dim));
+    lines
+}
+
+/// The dim line for a target that is not refreshed.
+fn skipped_line(skipped: &SkippedTarget) -> String {
+    format!(
+        "{}: {} is not an apvm-installed skill ({}) — not refreshed",
+        skipped.target.label(),
+        skipped.dir.display(),
+        skipped.reason
+    )
+}
+
+/// Which global targets are installed, `installed` being read as a set:
+/// order and duplicates are ignored, so [`Installed::Both`] means both
+/// *distinct* targets (`[Claude, Claude]` is Claude only — never `all`,
+/// which would create the `.agents` copy).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Installed {
+    /// No target.
+    None,
+    /// Exactly this target.
+    One(SkillTarget),
+    /// Both targets.
+    Both,
+}
+
+impl Installed {
+    /// Classify a list of installed targets (see [`Installed`]).
+    fn of(installed: &[SkillTarget]) -> Self {
+        let claude = installed.contains(&SkillTarget::Claude);
+        let agents = installed.contains(&SkillTarget::Agents);
+        match (claude, agents) {
+            (true, true) => Installed::Both,
+            (true, false) => Installed::One(SkillTarget::Claude),
+            (false, true) => Installed::One(SkillTarget::Agents),
+            (false, false) => Installed::None,
+        }
+    }
+}
+
+/// The `--target` value naming exactly `target`.
+const fn target_value(target: SkillTarget) -> &'static str {
+    match target {
+        SkillTarget::Claude => "claude",
+        SkillTarget::Agents => "agents",
+    }
+}
+
+/// Arguments passed to the new binary to refresh exactly the `installed`
+/// global targets: `skill install --global --target <all|claude|agents>`
+/// (a permanent contract, D9: an old binary always spawns the newest one).
+/// `None` when nothing is installed. `installed` is read as a set (see
+/// [`Installed`]).
+fn skill_refresh_args(installed: &[SkillTarget]) -> Option<[&'static str; 5]> {
+    let target = match Installed::of(installed) {
+        Installed::None => return None,
+        Installed::One(target) => target_value(target),
+        Installed::Both => "all",
+    };
+    Some(["skill", "install", "--global", "--target", target])
+}
+
+/// The hint printed when exactly one of the two global targets is installed
+/// and nothing occupies the other's path (D6); `None` otherwise.
+///
+/// A missing target whose path holds something else (in `present`, e.g. a
+/// foreign directory or a symlink) gets no hint: installing there would be
+/// refused, or would replace the user's own link.
+///
+/// # Arguments
+///
+/// * `installed` - The installed targets (read as a set, see [`Installed`])
+/// * `present` - Every target with any entry at its path
+fn missing_target_hint(installed: &[SkillTarget], present: &[SkillTarget]) -> Option<String> {
+    let Installed::One(only) = Installed::of(installed) else {
+        return None;
+    };
+    let missing = SkillTarget::ALL
+        .into_iter()
+        .find(|target| *target != only)?;
+    if present.contains(&missing) {
+        return None;
+    }
+    Some(format!(
+        "Other agents can use it too: apvm skill install -g --target {}",
+        target_value(missing)
+    ))
+}
+
+/// The success line for one refreshed target.
+fn refreshed_line(target: SkillTarget, dir: &Path) -> String {
+    format!("{}: refreshed {}", target.label(), dir.display())
+}
+
+/// The warning for a failed refresh: the reason, then the manual command
+/// built from the same `args` (so it never suggests creating a missing
+/// target).
+fn refresh_failure_message(err: &str, args: &[&str]) -> String {
+    format!(
+        "Could not refresh the installed agent skill: {err}\n      \
+         Run 'apvm {}' to refresh it manually.",
+        args.join(" ")
+    )
+}
+
+/// Run `<new_binary> <args>` and report the result.
 ///
 /// The child's output is captured (not shown): on success the update flow
 /// prints its own confirmation, and on failure the child's stderr is folded
@@ -509,9 +761,9 @@ const SKILL_REFRESH_ARGS: [&str; 3] = ["skill", "install", "--global"];
 ///
 /// Returns a human-readable description when the child cannot be spawned or
 /// exits non-zero.
-fn run_skill_refresh(new_binary: &std::path::Path) -> std::result::Result<(), String> {
+fn run_skill_refresh(new_binary: &Path, args: &[&str]) -> std::result::Result<(), String> {
     let output = std::process::Command::new(new_binary)
-        .args(SKILL_REFRESH_ARGS)
+        .args(args)
         .stdin(std::process::Stdio::null())
         .output()
         .map_err(|e| format!("failed to run the new binary: {e}"))?;
@@ -846,63 +1098,421 @@ mod tests {
         );
     }
 
-    // ── claude_dir_to_refresh ────────────────────────────────────────────
+    // ── skill_refresh_args / missing_target_hint / plan_refresh ─────────
+
+    use crate::commands::skill::SkillTarget::{Agents, Claude};
 
     #[test]
-    fn refresh_targets_only_the_claude_copy() {
-        use crate::commands::skill::SkillTarget::{Agents, Claude};
-        use std::path::PathBuf;
-        let claude = PathBuf::from("/h/.claude/skills/apvm-cli");
-        let agents = PathBuf::from("/h/.agents/skills/apvm-cli");
+    fn skill_refresh_args_name_exactly_the_installed_targets() {
+        assert_eq!(skill_refresh_args(&[]), None);
+        assert_eq!(
+            skill_refresh_args(&[Claude]),
+            Some(["skill", "install", "--global", "--target", "claude"])
+        );
+        assert_eq!(
+            skill_refresh_args(&[Agents]),
+            Some(["skill", "install", "--global", "--target", "agents"])
+        );
+        let all = Some(["skill", "install", "--global", "--target", "all"]);
+        assert_eq!(skill_refresh_args(&[Claude, Agents]), all);
+        assert_eq!(skill_refresh_args(&[Agents, Claude]), all);
+    }
 
-        assert_eq!(claude_dir_to_refresh(vec![]), None);
+    #[test]
+    fn skill_refresh_args_read_duplicates_as_one_target() {
+        // A repeated target is still one target: never `all`, which would
+        // create the missing copy.
         assert_eq!(
-            claude_dir_to_refresh(vec![(Claude, claude.clone())]),
-            Some(claude.clone())
+            skill_refresh_args(&[Claude, Claude]),
+            Some(["skill", "install", "--global", "--target", "claude"])
         );
-        // An `.agents`-only install must not trigger a refresh (it would
-        // create the missing `.claude` copy).
-        assert_eq!(claude_dir_to_refresh(vec![(Agents, agents.clone())]), None);
         assert_eq!(
-            claude_dir_to_refresh(vec![(Claude, claude.clone()), (Agents, agents)]),
-            Some(claude)
+            skill_refresh_args(&[Agents, Agents, Agents]),
+            Some(["skill", "install", "--global", "--target", "agents"])
         );
+        assert_eq!(
+            skill_refresh_args(&[Agents, Claude, Agents]),
+            Some(["skill", "install", "--global", "--target", "all"])
+        );
+    }
+
+    #[test]
+    fn missing_target_hint_only_when_exactly_one_is_installed() {
+        assert_eq!(missing_target_hint(&[], &[]), None);
+        assert_eq!(
+            missing_target_hint(&[Claude], &[Claude]).as_deref(),
+            Some("Other agents can use it too: apvm skill install -g --target agents")
+        );
+        assert_eq!(
+            missing_target_hint(&[Agents], &[Agents]).as_deref(),
+            Some("Other agents can use it too: apvm skill install -g --target claude")
+        );
+        assert_eq!(
+            missing_target_hint(&[Claude, Agents], &[Claude, Agents]),
+            None
+        );
+        assert_eq!(
+            missing_target_hint(&[Claude, Claude], &[Claude]).as_deref(),
+            Some("Other agents can use it too: apvm skill install -g --target agents")
+        );
+    }
+
+    #[test]
+    fn missing_target_hint_skips_an_occupied_path() {
+        // Something that is not an installed skill sits at the missing
+        // target's path: suggesting an install there would be refused (or
+        // replace the user's link).
+        assert_eq!(missing_target_hint(&[Claude], &[Claude, Agents]), None);
+        assert_eq!(missing_target_hint(&[Agents], &[Claude, Agents]), None);
+    }
+
+    /// The two global skill directories under `home`.
+    fn global_dirs(home: &Path) -> (PathBuf, PathBuf) {
+        (
+            home.join(".claude/skills/apvm-cli"),
+            home.join(".agents/skills/apvm-cli"),
+        )
+    }
+
+    /// A classifier reporting every path as `status`.
+    fn all_are(status: SkillDirStatus) -> impl Fn(&Path) -> SkillDirStatus {
+        move |_| status
+    }
+
+    /// A plan with nothing to do.
+    fn empty_plan() -> RefreshPlan {
+        RefreshPlan {
+            refresh: vec![],
+            skipped: vec![],
+            args: None,
+            hint: None,
+        }
+    }
+
+    #[test]
+    fn plan_refresh_follows_the_classifier() {
+        let (claude, agents) = global_dirs(Path::new("/h"));
+        let both = vec![(Claude, claude.clone()), (Agents, agents.clone())];
+
+        assert_eq!(
+            plan_refresh(&[], all_are(SkillDirStatus::Installed)),
+            empty_plan()
+        );
+        let plan = plan_refresh(&both, all_are(SkillDirStatus::Installed));
+        assert_eq!(plan.refresh, both);
+        assert_eq!(plan.skipped, vec![]);
+        assert_eq!(plan.args, skill_refresh_args(&[Claude, Agents]));
+        assert_eq!(plan.hint, None);
+
+        // Gone since detection: neither refreshed nor reported.
+        assert_eq!(
+            plan_refresh(&both, all_are(SkillDirStatus::Absent)),
+            empty_plan()
+        );
+
+        // An `.agents`-only install is refreshed alone, with the hint.
+        let plan = plan_refresh(
+            &[(Agents, agents.clone())],
+            all_are(SkillDirStatus::Installed),
+        );
+        assert_eq!(plan.refresh, vec![(Agents, agents)]);
+        assert_eq!(plan.args, skill_refresh_args(&[Agents]));
+        assert!(plan.hint.is_some_and(|h| h.ends_with("--target claude")));
+    }
+
+    #[test]
+    fn plan_refresh_skips_every_non_skill_with_its_reason() {
+        let (claude, agents) = global_dirs(Path::new("/h"));
+        let both = vec![(Claude, claude.clone()), (Agents, agents.clone())];
+        for (status, reason) in [
+            (SkillDirStatus::Symlink, "symlink"),
+            (SkillDirStatus::NoManifest, "no SKILL.md"),
+            (SkillDirStatus::NotDirectory, "not a directory"),
+            (SkillDirStatus::Uninspectable, "cannot be inspected"),
+        ] {
+            let skipped = |target, dir: &PathBuf| SkippedTarget {
+                target,
+                dir: dir.clone(),
+                reason,
+            };
+            assert_eq!(
+                plan_refresh(&both, all_are(status)),
+                RefreshPlan {
+                    refresh: vec![],
+                    skipped: vec![skipped(Claude, &claude), skipped(Agents, &agents)],
+                    args: None,
+                    hint: None,
+                },
+                "{status:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn skip_reason_is_none_only_for_installed_or_absent() {
+        assert_eq!(skip_reason(SkillDirStatus::Installed), None);
+        assert_eq!(skip_reason(SkillDirStatus::Absent), None);
+        assert_eq!(skip_reason(SkillDirStatus::Symlink), Some("symlink"));
+        assert_eq!(skip_reason(SkillDirStatus::NoManifest), Some("no SKILL.md"));
+        assert_eq!(
+            skip_reason(SkillDirStatus::NotDirectory),
+            Some("not a directory")
+        );
+        assert_eq!(
+            skip_reason(SkillDirStatus::Uninspectable),
+            Some("cannot be inspected")
+        );
+    }
+
+    #[test]
+    fn plan_refresh_dedupes_and_orders_targets() {
+        let (claude, agents) = global_dirs(Path::new("/h"));
+        let detected = vec![
+            (Agents, agents.clone()),
+            (Claude, claude.clone()),
+            (Claude, PathBuf::from("/elsewhere")),
+        ];
+        let plan = plan_refresh(&detected, all_are(SkillDirStatus::Installed));
+        assert_eq!(plan.refresh, vec![(Claude, claude), (Agents, agents)]);
+        assert_eq!(plan.args, skill_refresh_args(&[Claude, Agents]));
+    }
+
+    #[test]
+    fn plan_refresh_never_targets_a_foreign_agents_dir() {
+        // Audit case: the Claude copy is installed and `~/.agents/skills/
+        // apvm-cli` is a directory apvm does not own (no SKILL.md), on a
+        // real filesystem with the production classifier. Detection counts
+        // it (any entry), but it is not an installed skill: only the Claude
+        // copy is refreshed (`--target all` would make the child refuse it
+        // and exit 1, reported as a failed refresh), it is reported as
+        // skipped, and no hint suggests installing over it.
+        let home = tempfile::tempdir().unwrap();
+        let (claude, agents) = global_dirs(home.path());
+        std::fs::create_dir_all(&claude).unwrap();
+        std::fs::write(claude.join("SKILL.md"), "skill").unwrap();
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(agents.join("notes.txt"), "user data").unwrap();
+        let detected = vec![(Claude, claude.clone()), (Agents, agents.clone())];
+
+        let plan = plan_refresh(&detected, crate::commands::skill::skill_dir_status);
+
+        assert_eq!(
+            plan,
+            RefreshPlan {
+                refresh: vec![(Claude, claude)],
+                skipped: vec![SkippedTarget {
+                    target: Agents,
+                    dir: agents,
+                    reason: "no SKILL.md",
+                }],
+                args: Some(["skill", "install", "--global", "--target", "claude"]),
+                hint: None,
+            }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plan_refresh_never_targets_a_symlinked_target() {
+        // `~/.agents/skills/apvm-cli` linked to the Claude copy: refreshing
+        // the Claude copy updates what the link shows; the link itself is
+        // the user's setup: reported, never replaced (no `all`, no hint).
+        let home = tempfile::tempdir().unwrap();
+        let (claude, agents) = global_dirs(home.path());
+        std::fs::create_dir_all(&claude).unwrap();
+        std::fs::write(claude.join("SKILL.md"), "skill").unwrap();
+        std::fs::create_dir_all(agents.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&claude, &agents).unwrap();
+        let detected = vec![(Claude, claude.clone()), (Agents, agents.clone())];
+
+        let plan = plan_refresh(&detected, crate::commands::skill::skill_dir_status);
+
+        assert_eq!(plan.refresh, vec![(Claude, claude)]);
+        assert_eq!(
+            plan.skipped,
+            vec![SkippedTarget {
+                target: Agents,
+                dir: agents,
+                reason: "symlink",
+            }]
+        );
+        assert_eq!(plan.args, skill_refresh_args(&[Claude]));
+        assert_eq!(plan.hint, None);
+    }
+
+    // ── rendered output ──────────────────────────────────────────────────
+
+    #[test]
+    fn intro_lines_depend_on_what_step_7_will_say() {
+        let (claude, agents) = global_dirs(Path::new("/h"));
+        let refreshing = vec![
+            Line::Blank,
+            Line::Info("Refreshing the installed agent skill...".to_string()),
+        ];
+
+        assert_eq!(refresh_intro_lines(&empty_plan()), vec![]);
+        let plan = plan_refresh(&[(Claude, claude)], all_are(SkillDirStatus::Installed));
+        assert_eq!(refresh_intro_lines(&plan), refreshing);
+        // Only skipped targets: a separator, no progress line.
+        let plan = plan_refresh(&[(Agents, agents)], all_are(SkillDirStatus::Symlink));
+        assert_eq!(refresh_intro_lines(&plan), vec![Line::Blank]);
+    }
+
+    #[test]
+    fn report_success_lines_come_from_the_plan_not_the_detection() {
+        // Both detected, `.agents` a symlink: one success line (Claude Code),
+        // one skipped line (`.agents`), never a success for the link.
+        let (claude, agents) = global_dirs(Path::new("/h"));
+        let detected = vec![(Claude, claude.clone()), (Agents, agents.clone())];
+        let plan = plan_refresh(&detected, |dir: &Path| {
+            if dir == claude {
+                SkillDirStatus::Installed
+            } else {
+                SkillDirStatus::Symlink
+            }
+        });
+
+        assert_eq!(
+            refresh_report_lines(&plan, Some(&Ok(()))),
+            vec![
+                Line::Success("Claude Code: refreshed /h/.claude/skills/apvm-cli".to_string()),
+                Line::Dim(
+                    "other agents (.agents): /h/.agents/skills/apvm-cli is not an \
+                     apvm-installed skill (symlink) — not refreshed"
+                        .to_string()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn report_failure_warns_with_the_same_args_then_skipped_and_hint() {
+        let (claude, _) = global_dirs(Path::new("/h"));
+        let plan = plan_refresh(&[(Claude, claude)], all_are(SkillDirStatus::Installed));
+
+        assert_eq!(
+            refresh_report_lines(&plan, Some(&Err("exit status: 1: boom".to_string()))),
+            vec![
+                Line::Warn(refresh_failure_message(
+                    "exit status: 1: boom",
+                    &["skill", "install", "--global", "--target", "claude"]
+                )),
+                Line::Dim(
+                    "Other agents can use it too: apvm skill install -g --target agents"
+                        .to_string()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn report_without_a_refresh_lists_only_skipped_targets() {
+        let (_, agents) = global_dirs(Path::new("/h"));
+        let plan = plan_refresh(&[(Agents, agents)], all_are(SkillDirStatus::NoManifest));
+
+        assert_eq!(
+            refresh_report_lines(&plan, None),
+            vec![Line::Dim(
+                "other agents (.agents): /h/.agents/skills/apvm-cli is not an \
+                 apvm-installed skill (no SKILL.md) — not refreshed"
+                    .to_string()
+            )]
+        );
+        assert_eq!(refresh_report_lines(&empty_plan(), None), vec![]);
+    }
+
+    #[test]
+    fn refreshed_line_names_the_target_and_path() {
+        let (claude, agents) = global_dirs(Path::new("/h"));
+        assert_eq!(
+            refreshed_line(Claude, &claude),
+            "Claude Code: refreshed /h/.claude/skills/apvm-cli"
+        );
+        assert_eq!(
+            refreshed_line(Agents, &agents),
+            "other agents (.agents): refreshed /h/.agents/skills/apvm-cli"
+        );
+    }
+
+    #[test]
+    fn refresh_failure_message_suggests_the_same_args() {
+        let args = ["skill", "install", "--global", "--target", "agents"];
+        assert_eq!(
+            refresh_failure_message("exit status: 1: boom", &args),
+            "Could not refresh the installed agent skill: exit status: 1: boom\n      \
+             Run 'apvm skill install --global --target agents' to refresh it manually."
+        );
+    }
+
+    // ── D9: refresh arguments are a permanent contract ───────────────────
+    //
+    // PERMANENT CONTRACT — never edit these tests to make them pass. An old
+    // apvm binary always spawns the NEWEST one with its own refresh
+    // arguments, so every argument list ever sent must keep parsing, with
+    // the same meaning, with the real top-level CLI forever. A failure here
+    // means the CLI broke the contract: fix the CLI, not the test.
+
+    /// The arguments apvm 3.4.0's update passes to the new binary.
+    const LEGACY_3_4_0_SKILL_REFRESH_ARGS: [&str; 3] = ["skill", "install", "--global"];
+
+    /// Parse `args` (after the program name) with the real top-level CLI and
+    /// return the `skill install` scope and target.
+    fn parse_skill_install(args: &[&str]) -> (bool, crate::commands::skill::SkillTargetArg) {
+        let argv = std::iter::once("apvm").chain(args.iter().copied());
+        let cli = <crate::Cli as clap::Parser>::try_parse_from(argv)
+            .expect("refresh arguments must parse with the real CLI");
+        match cli.command {
+            crate::Commands::Skill(crate::commands::SkillArgs {
+                action: crate::commands::skill::SkillAction::Install { global, target },
+            }) => (global, target),
+            other => panic!("refresh must be a skill install, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn d9_legacy_3_4_0_refresh_args_are_a_global_install_of_all_targets() {
+        use crate::commands::skill::SkillTargetArg;
+        assert_eq!(
+            parse_skill_install(&LEGACY_3_4_0_SKILL_REFRESH_ARGS),
+            (true, SkillTargetArg::All)
+        );
+    }
+
+    #[test]
+    fn d9_targeted_refresh_args_are_a_global_install_of_that_target() {
+        use crate::commands::skill::SkillTargetArg;
+        for (value, expected) in [
+            ("all", SkillTargetArg::All),
+            ("claude", SkillTargetArg::Claude),
+            ("agents", SkillTargetArg::Agents),
+        ] {
+            let args = ["skill", "install", "--global", "--target", value];
+            assert_eq!(parse_skill_install(&args), (true, expected), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn d9_every_generated_refresh_arg_list_is_a_global_install_of_its_targets() {
+        use crate::commands::skill::SkillTargetArg;
+        for (installed, expected) in [
+            (&[Claude][..], SkillTargetArg::Claude),
+            (&[Agents][..], SkillTargetArg::Agents),
+            (&[Claude, Agents][..], SkillTargetArg::All),
+        ] {
+            let args = skill_refresh_args(installed).expect("something is installed");
+            assert_eq!(parse_skill_install(&args), (true, expected), "{args:?}");
+            assert_eq!(expected.targets(), installed);
+        }
     }
 
     // ── run_skill_refresh ────────────────────────────────────────────────
-
-    #[test]
-    fn skill_refresh_args_target_the_global_install() {
-        assert_eq!(SKILL_REFRESH_ARGS, ["skill", "install", "--global"]);
-    }
-
-    #[test]
-    fn skill_refresh_args_are_a_valid_global_skill_install() {
-        // The refresh spawns the NEW binary with these exact arguments; if the
-        // `skill` command or its `--global` flag is ever renamed, every update
-        // would silently fail to refresh the skill. Parse them with the real
-        // top-level CLI to catch that at test time.
-        let argv = std::iter::once("apvm").chain(SKILL_REFRESH_ARGS);
-        let cli = <crate::Cli as clap::Parser>::try_parse_from(argv)
-            .expect("refresh arguments must parse with the real CLI");
-        assert!(
-            matches!(
-                cli.command,
-                crate::Commands::Skill(crate::commands::SkillArgs {
-                    action: crate::commands::skill::SkillAction::Install { global: true, .. }
-                })
-            ),
-            "refresh must be a *global* skill install, got {:?}",
-            cli.command
-        );
-    }
 
     #[test]
     fn run_skill_refresh_errors_on_missing_binary() {
         let tmp = tempfile::tempdir().unwrap();
         let missing = tmp.path().join("no-such-binary");
 
-        let err = run_skill_refresh(&missing).unwrap_err();
+        let err = run_skill_refresh(&missing, &["skill"]).unwrap_err();
         assert!(
             err.contains("failed to run the new binary"),
             "unexpected error: {err}"
@@ -931,15 +1541,19 @@ mod tests {
     /// # Arguments
     ///
     /// * `script` - The executable to run as the "new binary"
+    /// * `args` - The arguments passed to it
     ///
     /// # Returns
     ///
     /// [`run_skill_refresh`]'s result, after up to 20 attempts while busy.
     #[cfg(unix)]
-    fn refresh_retrying_busy(script: &std::path::Path) -> std::result::Result<(), String> {
+    fn refresh_retrying_busy(
+        script: &std::path::Path,
+        args: &[&str],
+    ) -> std::result::Result<(), String> {
         let mut attempt = 1;
         loop {
-            match run_skill_refresh(script) {
+            match run_skill_refresh(script, args) {
                 Err(e) if e.contains("(os error 26)") && attempt < 20 => {
                     std::thread::sleep(std::time::Duration::from_millis(10 * attempt));
                     attempt += 1;
@@ -953,14 +1567,17 @@ mod tests {
     #[test]
     fn run_skill_refresh_succeeds_on_zero_exit() {
         let tmp = tempfile::tempdir().unwrap();
-        // Also prove the expected arguments are forwarded to the child.
+        // Also prove the generated arguments are forwarded to the child,
+        // exactly and in order.
         let script = write_script(
             tmp.path(),
-            r#"[ "$1 $2 $3" = "skill install --global" ] || exit 9
+            r#"[ "$#" = 5 ] || exit 8
+[ "$1 $2 $3 $4 $5" = "skill install --global --target claude" ] || exit 9
 exit 0"#,
         );
+        let args = skill_refresh_args(&[Claude]).unwrap();
 
-        assert_eq!(refresh_retrying_busy(&script), Ok(()));
+        assert_eq!(refresh_retrying_busy(&script, &args), Ok(()));
     }
 
     #[cfg(unix)]
@@ -969,7 +1586,9 @@ exit 0"#,
         let tmp = tempfile::tempdir().unwrap();
         let script = write_script(tmp.path(), "echo 'boom' >&2\nexit 1");
 
-        let err = refresh_retrying_busy(&script).unwrap_err();
+        let args = skill_refresh_args(&[Claude, Agents]).unwrap();
+
+        let err = refresh_retrying_busy(&script, &args).unwrap_err();
         assert!(err.contains("boom"), "stderr not surfaced: {err}");
     }
 

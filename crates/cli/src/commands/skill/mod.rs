@@ -32,7 +32,7 @@ mod fs_ops;
 
 use fs_ops::SKILL_NAME;
 
-pub(crate) use fs_ops::{SkillTarget, UninstallOutcome};
+pub(crate) use fs_ops::{SkillDirStatus, SkillTarget, UninstallOutcome, skill_dir_status};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Constants

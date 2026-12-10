@@ -1037,11 +1037,22 @@ Supported artifact names:
 For an unsupported `(os, arch)` pair, the command tells you to install from
 source: `cargo install --path crates/cli`.
 
-When the **global** Claude Code skill (`~/.claude/skills/apvm-cli/`) is
-installed, a successful update also refreshes the global skill (via the new
-binary's `skill install --global`, which writes every default target:
-`~/.claude/skills/apvm-cli/` and `~/.agents/skills/apvm-cli/`; non-fatal — a
-failure only warns). Project-local copies are not touched: re-run
+A successful update also refreshes **exactly the installed global** skill
+targets (`~/.claude/skills/apvm-cli/`, `~/.agents/skills/apvm-cli/`) via the
+new binary's `skill install --global --target <all|claude|agents>`, printing
+`<label>: refreshed <path>` per target (labels `Claude Code`, `other agents
+(.agents)`). It never creates a missing target, and only a real directory
+holding `SKILL.md` counts as installed. Anything else at a target's path (a
+symlink, even dangling — e.g. a dotfiles link; a directory without `SKILL.md`;
+a file) is never written and is reported with a dim line: `<label>: <path> is
+not an apvm-installed skill (symlink|no SKILL.md|not a directory|cannot be
+inspected) — not refreshed` (refresh it yourself, or replace it with `apvm skill install -g
+--target <claude|agents>`). With nothing at either path, nothing is printed.
+When exactly one is installed (and nothing occupies the other's path), a dim
+hint follows on every update: `Other agents can use it too: apvm skill install
+-g --target <missing>`. Non-fatal: a failure only
+warns `Could not refresh the installed agent skill: …` and suggests the same
+command to run manually. Project-local copies are not touched: re-run
 `apvm skill install` inside each project.
 
 A successful run also records the checked version and timestamp in
