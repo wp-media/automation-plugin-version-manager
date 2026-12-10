@@ -19,7 +19,7 @@ Built for developers and QA engineers who need to quickly build plugins from spe
 | `site`      | Manage the WordPress sites on those servers, and probe them (read-only) |
 | `group`     | Manage named groups of sites                         |
 | `wp`        | Manage plugins on those sites: list, check, install (zips and builds), activate, deactivate, uninstall, reset, delete, ownership, any WP-CLI command |
-| `skill`     | Install or remove the Claude Code skill for apvm     |
+| `skill`     | Install or remove the apvm agent skill (Claude Code and other agents) |
 | `update`    | Update apvm to the latest version                    |
 | `uninstall` | Uninstall apvm from this system                      |
 
@@ -38,8 +38,8 @@ For extended CLI documentation, see the [CLI crate README](crates/cli/README.md)
 - **Persistent artifact cache** — builds and release downloads are cached (SQLite-indexed, on by default): rebuilding the same commit **at the same version** is served from the cache, and a partial request reuses cached variants and builds only the rest. Per-artifact provenance (`built`/`cache`/`downloaded`), a `--no-cache` override, a `--warm-cache` mode that primes the cache without producing output, and an `apvm cache` maintenance command
 - **Version handling** — required or optional per plugin (BackWPup passes a version to its build and defaults to `9.99.99` when `--ver` is omitted; WP Rocket and Imagify auto-detect it from source, and when you pass `--ver` the requested version is rewritten into the plugin's source so the built artifact actually carries it)
 - **Site deployment** — keep servers, WordPress sites and groups in an inventory (`~/.apvm/inventory.json`), then install apvm builds or any plugin zip on one site or many over SSH, activate, deactivate, uninstall, reset or delete them, assert their state in scripts (`apvm wp is-active … --quiet`), and run any WP-CLI command. Plugin changes are planned (`--dry-run` shows the plan), verified by re-reading WordPress, and logged. Removing or replacing plugin files or data, or switching a sibling variant off, asks first (`-y` skips), as does a `wp run` that may write; WP-CLI runs as the plugins directory's owner and group, so files keep the site's ownership (see [Manage plugins on WordPress sites](#manage-plugins-on-wordpress-sites))
-- **Claude Code skill** — `apvm skill install` installs the bundled [Claude Code skill](https://code.claude.com/docs/en/skills) (`apvm-cli`) into the current project (`./.claude/skills/`) or globally with `-g` (`~/.claude/skills/`), so Claude knows the full CLI surface. The skill is embedded in the binary — no network needed, always version-matched
-- **Self-update** — `apvm update` downloads and replaces the binary with the latest release, verifying SHA-256 checksums (and refreshes the installed global Claude Code skill, when present)
+- **Agent skill** — `apvm skill install` installs the bundled [agent skill](https://agentskills.io/specification) (`apvm-cli`) for Claude Code (`.claude/skills/`) and for Codex, OpenCode, Gemini CLI and GitHub Copilot (`.agents/skills/`), into the current project (`./`) or globally with `-g` (`~/`), so the agent knows the full CLI surface; `--target claude|agents` picks one. The skill is embedded in the binary — no network needed, always version-matched
+- **Self-update** — `apvm update` downloads and replaces the binary with the latest release, verifying SHA-256 checksums (and refreshes the installed global skill when the Claude Code copy is present)
 - **Automatic update notice** — every other command (except a `--quiet` `wp is-installed`/`is-active`) runs a non-blocking, background version check (throttled to once per hour) and, when a newer release exists, prints a concise notice suggesting `apvm update`. It never self-updates, never affects the exit code, and can be disabled with `APVM_NO_UPDATE_CHECK`
 - **Self-uninstall** — `apvm uninstall` cleanly removes the binary and its directory (with `-y`/`--yes` to skip confirmation)
 - **GitHub token auto-resolution** — automatically finds tokens from config, `GITHUB_TOKEN`, `GH_TOKEN`, `gh auth token`, or the gh CLI config file
@@ -395,21 +395,24 @@ apvm cache clear -y
 See the [CLI crate README](crates/cli/README.md#cache-command) for the full
 cache command reference.
 
-### Install the Claude Code Skill
+### Install the Agent Skill
 
 ```sh
-# Into the current project (./.claude/skills/apvm-cli/)
+# Into the current project (./.claude/skills/apvm-cli/ and ./.agents/skills/apvm-cli/)
 apvm skill install
 
-# Globally, for all projects (~/.claude/skills/apvm-cli/)
+# Globally, for all projects (~/.claude/skills/apvm-cli/ and ~/.agents/skills/apvm-cli/)
 apvm skill install -g
 
-# Remove it again (same -g/--global scoping; only the apvm-cli skill is removed)
+# One target only: claude (Claude Code) or agents (Codex, OpenCode, Gemini CLI, GitHub Copilot)
+apvm skill install --target agents
+
+# Remove it again (same -g/--global and --target scoping; only the apvm-cli skill is removed)
 apvm skill uninstall
 apvm skill uninstall -g
 ```
 
-Installs the bundled `apvm-cli` [Claude Code skill](https://code.claude.com/docs/en/skills) so Claude knows the full CLI surface. The skill files are embedded in the binary at compile time, so the command works offline and the installed skill always matches the binary version. Existing installations are replaced (a directory without `SKILL.md` is refused, never deleted); `uninstall` removes only the `apvm-cli` skill directory, never `.claude/` or other skills. See the [CLI crate README](crates/cli/README.md#skill-command) for details.
+Installs the bundled `apvm-cli` [agent skill](https://agentskills.io/specification) so your coding agent knows the full CLI surface: `.claude/skills/` for Claude Code, `.agents/skills/` for Codex, OpenCode, Gemini CLI and GitHub Copilot (default `--target all`: both, same content; OpenCode and Copilot read both and may list it twice — `--target` keeps one). The skill files are embedded in the binary at compile time, so the command works offline and the installed skill always matches the binary version. Every target is tried; the command fails naming any target that failed. Existing installations are replaced (a directory without `SKILL.md` is refused, never deleted); `uninstall` removes only the `apvm-cli` skill directory, never `.claude/`, `.agents/` or other skills. See the [CLI crate README](crates/cli/README.md#skill-command) for details.
 
 ### Update
 
@@ -417,7 +420,7 @@ Installs the bundled `apvm-cli` [Claude Code skill](https://code.claude.com/docs
 apvm update
 ```
 
-Downloads the latest release from GitHub, verifies the SHA-256 checksum, and atomically replaces the running binary. If the global Claude Code skill (`~/.claude/skills/apvm-cli/`) is installed, it is refreshed to match the new version (project-local copies: re-run `apvm skill install` per project). Supports macOS (arm64/x64), Linux (x64/arm64), and Windows (x64).
+Downloads the latest release from GitHub, verifies the SHA-256 checksum, and atomically replaces the running binary. If the global Claude Code skill (`~/.claude/skills/apvm-cli/`) is installed, the global skill is refreshed to match the new version, for both targets (`~/.claude` and `~/.agents`) (project-local copies: re-run `apvm skill install` per project). Supports macOS (arm64/x64), Linux (x64/arm64), and Windows (x64).
 
 ### Automatic update notice
 

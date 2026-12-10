@@ -286,9 +286,9 @@ pub(crate) async fn fetch_latest_version() -> Result<semver::Version> {
 /// 4. Download the binary and checksums
 /// 5. Verify SHA-256 integrity
 /// 6. Atomically replace the running binary via `self-replace`
-/// 7. Refresh the **installed global** Claude Code skill
-///    (`~/.claude/skills/apvm-cli`) when — and only when — one is present,
-///    by running `skill install --global` with the **new** binary (this
+/// 7. Refresh the **installed global** skill when — and only when — the
+///    Claude Code copy (`~/.claude/skills/apvm-cli`) is present, by running
+///    `skill install --global` (default `--target all`) with the **new** binary (this
 ///    process still executes the old code and embeds the old skill files).
 ///    Non-fatal: a failure warns and suggests the manual command.
 ///
@@ -450,9 +450,11 @@ pub async fn execute(paths: &Paths) -> Result<()> {
     // skill on its own. Delegated to the NEW binary (spawned via the
     // pre-replacement `exe_path`, which now holds it) because this process
     // still runs the old code and embeds the old skill files. Non-fatal:
-    // the binary update above already succeeded. Only the Claude Code copy
-    // is refreshed: `SKILL_REFRESH_ARGS` names no target, and refreshing on
-    // an `.agents`-only install would create a missing `.claude` copy.
+    // the binary update above already succeeded. Triggered only by the
+    // Claude Code copy: `SKILL_REFRESH_ARGS` names no target, so the new
+    // binary installs its default targets (both global copies since
+    // `--target` exists), and triggering on an `.agents`-only install would
+    // create a missing `.claude` copy.
     if let Some(skill_dir) = claude_dir_to_refresh(super::skill::detect_global_installations()) {
         eprintln!();
         info("Refreshing the installed Claude Code skill...");
@@ -887,7 +889,7 @@ mod tests {
             matches!(
                 cli.command,
                 crate::Commands::Skill(crate::commands::SkillArgs {
-                    action: crate::commands::skill::SkillAction::Install { global: true }
+                    action: crate::commands::skill::SkillAction::Install { global: true, .. }
                 })
             ),
             "refresh must be a *global* skill install, got {:?}",

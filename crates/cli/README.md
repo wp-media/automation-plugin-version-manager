@@ -17,7 +17,7 @@ This crate produces the `apvm` binary. All heavy logic is delegated to [`apvm-co
 | `site`      | Manage the WordPress sites of the site inventory, and probe them over SSH   |
 | `group`     | Manage the groups of sites of the site inventory (never connects to them)   |
 | `wp`        | Plugins on the inventory's sites, over SSH (`list`, `status`, `is-installed`, `is-active`, `install`, `activate`, `deactivate`, `uninstall`, `reset`, `delete`, `ownership`, `run`) |
-| `skill`     | Install or remove the Claude Code skill for apvm (project-local or global)  |
+| `skill`     | Install or remove the apvm agent skill (Claude Code, other agents; project-local or global) |
 | `update`    | Download and install the latest APVM release                                |
 | `uninstall` | Remove the APVM binary from this system                                     |
 
@@ -846,24 +846,37 @@ site, exit 0 only if every site exited 0. `--json`: `{"schema": 1,
 
 ## Skill Command
 
-APVM ships a [Claude Code skill](https://code.claude.com/docs/en/skills)
-(`apvm-cli`) that teaches Claude the full CLI surface. The skill files are
+APVM ships an [agent skill](https://agentskills.io/specification)
+(`apvm-cli`) that teaches coding agents the full CLI surface. The skill files are
 **embedded in the binary at compile time** ([`include_str!`](https://doc.rust-lang.org/std/macro.include_str.html)
 in `src/commands/skill/embedded.rs`), so the command is fully self-contained:
 no network access, works offline, and the installed skill always matches the
 binary version exactly — both come from the same commit.
 
+`--target` picks where it goes (default `all`; same bytes in each):
+
+| `--target` | Project (default)            | Global (`-g`/`--global`)     | Read by |
+|------------|------------------------------|------------------------------|---------|
+| `claude`   | `./.claude/skills/apvm-cli/` | `~/.claude/skills/apvm-cli/` | Claude Code |
+| `agents`   | `./.agents/skills/apvm-cli/` | `~/.agents/skills/apvm-cli/` | Codex, OpenCode, Gemini CLI, GitHub Copilot |
+| `all`      | both                         | both                         | all of them |
+
 ```sh
-# Install for the current project → ./.claude/skills/apvm-cli/
+# Install for the current project → ./.claude/… and ./.agents/skills/apvm-cli/
 apvm skill install
 
-# Install globally (all projects) → ~/.claude/skills/apvm-cli/
+# Install globally (all projects) → ~/.claude/… and ~/.agents/skills/apvm-cli/
 apvm skill install -g
 apvm skill install --global
 
-# Remove it again (same -g/--global scoping)
+# One target only
+apvm skill install --target claude
+apvm skill install -g --target agents
+
+# Remove it again (same -g/--global and --target scoping)
 apvm skill uninstall
 apvm skill uninstall -g
+apvm skill uninstall --target agents
 
 # Also list the embedded files
 apvm --verbose skill install
@@ -871,18 +884,28 @@ apvm --verbose skill install
 
 Behavior:
 
+- Every selected target is tried, even after one fails, and reported on its
+  own line (`Claude Code: …`, `other agents (.agents): …`); the command then
+  exits 1 naming each failed target.
 - Missing directories are created; an existing installation is **replaced**
   (stale files are removed). The write is staged, so a mid-write failure
   never leaves a half-written skill behind. A symlink at the destination
   (even dangling) is replaced by a real copy, never followed; a directory
-  without a `SKILL.md` is **refused** (exit 1, nothing written) — move or
-  delete it manually.
+  without a `SKILL.md` is **refused** (that target fails, nothing written
+  there) — move or delete it manually.
 - A project-local install outside a git repository prints a warning but still
   proceeds — the check is informational only.
-- After `apvm update`, re-run `apvm skill install` to refresh installed
-  copies: the new binary carries the skill matching its version.
-- `uninstall` removes **exactly** the `apvm-cli` skill directory — never its
-  parents (`.claude/`, `skills/`) or sibling skills. It succeeds when the
+- `apvm update` refreshes the global copies itself (see
+  [Update Command](#update-command)); re-run `apvm skill install` inside a
+  project to refresh its copy.
+- OpenCode (`~/.claude/skills`, `~/.agents/skills`) and GitHub Copilot
+  (`.claude/skills`, `.agents/skills` in a project) read both locations and
+  may list the skill twice (identical content); use `--target` to keep one.
+- If `~/.agents/skills` is a symlink to `~/.claude/skills`, both targets are
+  the same directory (`--target agents` also changes the Claude Code copy).
+- `uninstall` removes **exactly** the `apvm-cli` skill directory of each
+  target — never its parents (`.claude/`, `.agents/`, `skills/`) or sibling
+  skills. It succeeds when the
   skill is not installed (idempotent), and refuses to remove a path that is a
   symlink, a plain file, or a directory without a `SKILL.md` (it points you
   to delete such content manually instead of guessing).
@@ -900,14 +923,15 @@ Self-updates the `apvm` binary:
 3. Downloads the platform-appropriate binary
 4. Verifies its SHA-256 checksum against `checksums.txt`
 5. Atomically replaces the running binary via [self-replace](https://docs.rs/self-replace/1)
-6. Refreshes the **installed global** Claude Code skill
-   (`~/.claude/skills/apvm-cli/`) when — and only when — one is present, by
-   running `skill install --global` with the freshly installed binary (the
+6. Refreshes the **installed global** skill when — and only when — the
+   Claude Code copy (`~/.claude/skills/apvm-cli/`) is present, by running
+   `skill install --global` (both global targets: `~/.claude` and
+   `~/.agents`) with the freshly installed binary (the
    running process still embeds the old skill files). Non-fatal: a failure
    warns and suggests the manual command.
 
-Project-local skill copies (`./.claude/skills/apvm-cli` in individual
-repositories) are not discoverable from here — re-run `apvm skill install`
+Project-local skill copies (`./.claude/skills/apvm-cli`,
+`./.agents/skills/apvm-cli` in individual repositories) are not discoverable from here — re-run `apvm skill install`
 inside a project to refresh its copy.
 
 A successful run also records the checked version and timestamp in
@@ -962,7 +986,7 @@ no `SKILL.md`), the uninstall warns and continues. Uses
 
 Does **not** remove configuration files (`~/.apvm/config.json`), the artifact
 cache (`~/.apvm/cache/`), or **project-local** skills
-(`./.claude/skills/apvm-cli` in individual repositories) — remove those per
+(`./.claude/skills/apvm-cli`, `./.agents/skills/apvm-cli` in individual repositories) — remove those per
 project with `apvm skill uninstall` before uninstalling the binary.
 
 ## GitHub Token Resolution

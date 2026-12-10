@@ -3,8 +3,9 @@
 //! Every spawned process gets a **cleared environment** plus a small
 //! allow-list, so nothing from the developer's machine leaks in:
 //!
-//! - `HOME`/`USERPROFILE` → a temp dir (redirects `~/.apvm` and `~/.claude`;
-//!   verified empirically — the `directories` crate honors `HOME` on Unix);
+//! - `HOME`/`USERPROFILE` → a temp dir (redirects `~/.apvm`, `~/.claude` and
+//!   `~/.agents`; verified empirically — the `directories` crate honors
+//!   `HOME` on Unix);
 //! - the working directory → a temp dir (project-local skill installs);
 //! - `PATH=/usr/bin:/bin` (no Homebrew `gh` handing out a real token);
 //! - `APVM_NO_UPDATE_CHECK=1` and `NO_COLOR=1`; no `GITHUB_TOKEN`/`GH_TOKEN`.
@@ -32,7 +33,7 @@ pub const APVM: &str = env!("CARGO_BIN_EXE_apvm");
 
 /// Isolated home, working directory and cache location for one test.
 pub struct Sandbox {
-    /// Fake `$HOME` (holds `.apvm/` and `.claude/`).
+    /// Fake `$HOME` (holds `.apvm/`, `.claude/` and `.agents/`).
     home: TempDir,
     /// Working directory for every spawned command.
     cwd: TempDir,
@@ -115,6 +116,18 @@ impl Sandbox {
     /// `./.claude/skills/apvm-cli` inside the working directory.
     pub fn local_skill_dir(&self) -> PathBuf {
         self.cwd().join(".claude").join("skills").join("apvm-cli")
+    }
+
+    /// `~/.agents/skills/apvm-cli` inside the fake home: the global skill
+    /// for other agents.
+    pub fn global_agents_skill_dir(&self) -> PathBuf {
+        self.home().join(".agents").join("skills").join("apvm-cli")
+    }
+
+    /// `./.agents/skills/apvm-cli` inside the working directory: the
+    /// project-local skill for other agents.
+    pub fn local_agents_skill_dir(&self) -> PathBuf {
+        self.cwd().join(".agents").join("skills").join("apvm-cli")
     }
 
     /// Build a hermetic command for `binary` (see the module docs).

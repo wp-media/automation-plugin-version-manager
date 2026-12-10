@@ -1,4 +1,4 @@
-//! The Claude Code skill files, embedded into the binary at compile time.
+//! The agent skill files, embedded into the binary at compile time.
 //!
 //! Every file under `.claude/skills/apvm-cli/` in this repository is included
 //! with [`include_str!`], so `apvm skill install` is fully self-contained: no
