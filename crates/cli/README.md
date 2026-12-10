@@ -977,8 +977,13 @@ apvm uninstall --yes
 Removes the `apvm` binary and its containing `bin/` directory, plus the
 **global** skill copies (`~/.claude/skills/apvm-cli/`,
 `~/.agents/skills/apvm-cli/`) when installed — a leftover skill would keep
-steering agents toward a CLI that no longer exists. Skill removal is non-fatal: if it is refused (symlink, stray file,
-no `SKILL.md`), the uninstall warns and continues. Uses
+steering agents toward a CLI that no longer exists. The plan lists one
+`Skill  :` row per global copy found, labelled with its target (`Claude Code`,
+`other agents (.agents)`). Skill removal is non-fatal: if it is refused
+(symlink, stray file, no `SKILL.md`), the uninstall warns, still removes the
+other copy and the binary, and exits 0. When `~/.agents/skills` is a symlink
+to `~/.claude/skills`, both paths name one directory: the plan marks the
+second `same directory as above` and it is removed once. Uses
 [`self_replace::self_delete_outside_path`](https://docs.rs/self-replace/1/self_replace/fn.self_delete_outside_path.html) for cross-platform binary deletion:
 
 - **Unix**: `unlink(2)` — the kernel keeps the inode alive until the process exits.
@@ -987,7 +992,8 @@ no `SKILL.md`), the uninstall warns and continues. Uses
 Does **not** remove configuration files (`~/.apvm/config.json`), the artifact
 cache (`~/.apvm/cache/`), or **project-local** skills
 (`./.claude/skills/apvm-cli`, `./.agents/skills/apvm-cli` in individual repositories) — remove those per
-project with `apvm skill uninstall` before uninstalling the binary.
+project with `apvm skill uninstall` (both targets by default) before
+uninstalling the binary.
 
 ## GitHub Token Resolution
 

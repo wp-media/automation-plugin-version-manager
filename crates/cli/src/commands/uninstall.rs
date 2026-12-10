@@ -7,6 +7,12 @@
 //! discovered from here; they are removed per project with
 //! `apvm skill uninstall`.
 //!
+//! Each global copy is removed with the skill module's guards; a refusal or
+//! failure only warns, so the binary is still removed. When a parent symlink
+//! makes both target paths name one directory (e.g. `~/.agents/skills` →
+//! `~/.claude/skills`), the plan lists both paths (the second marked "same
+//! directory as above") and the directory is removed once.
+//!
 //! On Unix the binary file is unlinked immediately; on Windows a helper
 //! process deletes it after the current process exits.
 //!
@@ -28,9 +34,12 @@
 //! inside the `bin/` directory, which lets us remove that directory too.
 //! Source: <https://docs.rs/self-replace/1.5.0/self_replace/fn.self_delete_outside_path.html>
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use apvm_core::error::{Error, Result};
+
+use super::skill::{SkillTarget, UninstallOutcome};
+use crate::color::{Color, Stream, colors_enabled, paint_if};
 
 use crate::prompt::confirm;
 // The unit tests below check the shared answer rule this command relies on.
@@ -76,11 +85,252 @@ fn resolve_exe_path() -> Result<PathBuf> {
 ///
 /// - [`std::path::Path::parent`]: returns the parent directory.
 ///   <https://doc.rust-lang.org/std/path/struct.Path.html#method.parent>
-fn resolve_bin_dir(exe_path: &std::path::Path) -> Result<PathBuf> {
+fn resolve_bin_dir(exe_path: &Path) -> Result<PathBuf> {
     exe_path
         .parent()
         .map(|p| p.to_path_buf())
         .ok_or_else(|| Error::Uninstall("Binary path has no parent directory".into()))
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Global skill copies
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// One physical global skill directory and every target path that reaches it.
+///
+/// Usually one entry per directory. Two entries share one directory when the
+/// user symlinked a **parent** (e.g. `~/.agents/skills` → `~/.claude/skills`):
+/// both paths then name the same entry, which is removed once.
+///
+/// Never empty by construction: `first` always exists, `also` holds the
+/// later paths that name the same directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GlobalSkill {
+    /// The first `(target, path)` detected; its path is the one removed.
+    first: (SkillTarget, PathBuf),
+    /// Later `(target, path)` pairs naming the same directory, in order.
+    also: Vec<(SkillTarget, PathBuf)>,
+}
+
+impl GlobalSkill {
+    /// A group holding only `target` at `dir`.
+    fn new(target: SkillTarget, dir: PathBuf) -> Self {
+        Self {
+            first: (target, dir),
+            also: Vec::new(),
+        }
+    }
+
+    /// The path removal acts on: the first entry's.
+    fn dir(&self) -> &Path {
+        &self.first.1
+    }
+
+    /// Every `(target, path)` pair, first one first.
+    fn entries(&self) -> impl Iterator<Item = &(SkillTarget, PathBuf)> {
+        std::iter::once(&self.first).chain(&self.also)
+    }
+
+    /// Every target's label, joined with " and " (e.g. `Claude Code and
+    /// other agents (.agents)`).
+    fn labels(&self) -> String {
+        let labels: Vec<&str> = self.entries().map(|(t, _)| t.label()).collect();
+        labels.join(" and ")
+    }
+}
+
+/// Group detected `(target, path)` pairs by the physical entry they name.
+///
+/// # Arguments
+///
+/// * `found` - Detected installations, in [`SkillTarget::ALL`] order
+/// * `identity` - Maps a path to a key equal for paths naming the same entry;
+///   `None` (unresolvable) never merges (see [`entry_identity`])
+///
+/// # Returns
+///
+/// One [`GlobalSkill`] per physical entry, in first-seen order.
+fn group_by_identity(
+    found: Vec<(SkillTarget, PathBuf)>,
+    identity: impl Fn(&Path) -> Option<PathBuf>,
+) -> Vec<GlobalSkill> {
+    let mut groups: Vec<(Option<PathBuf>, GlobalSkill)> = Vec::new();
+    for (target, dir) in found {
+        let key = identity(&dir);
+        let existing = groups.iter_mut().find(|(k, _)| key.is_some() && *k == key);
+        match existing {
+            Some((_, group)) => group.also.push((target, dir)),
+            None => groups.push((key, GlobalSkill::new(target, dir))),
+        }
+    }
+    groups.into_iter().map(|(_, group)| group).collect()
+}
+
+/// Identity of the entry at `path`: its canonical **parent** joined with its
+/// file name.
+///
+/// Parent symlinks are resolved but the last component is not, so a symlinked
+/// skill directory (which removal refuses) never merges with the directory it
+/// points to. `None` when the parent cannot be resolved.
+fn entry_identity(path: &Path) -> Option<PathBuf> {
+    let parent = std::fs::canonicalize(path.parent()?).ok()?;
+    Some(parent.join(path.file_name()?))
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Plan
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// The "removed" / "kept" part of the uninstall plan, one string per line.
+///
+/// # Arguments
+///
+/// * `exe_path` - The binary to remove
+/// * `skills` - The global skill copies found (one `Skill  :` row per path)
+/// * `styled` - Whether to emit ANSI styling (stderr is a color TTY)
+fn plan_lines(exe_path: &Path, skills: &[GlobalSkill], styled: bool) -> Vec<String> {
+    let dim = |text: &str| paint_if(text, Color::Dim, styled);
+    let bold = |text: &str| paint_if(text, Color::Bold, styled);
+
+    let mut lines = vec![
+        format!("  The following will be {}:", bold("removed")),
+        String::new(),
+        format!("    {}  {}", dim("Binary :"), exe_path.display()),
+    ];
+    lines.extend(skills.iter().flat_map(|skill| skill_rows(skill, &dim)));
+    lines.extend([
+        String::new(),
+        format!(
+            "  The following will be {} {}:",
+            bold("kept"),
+            dim("(harmless, safe to leave)")
+        ),
+        String::new(),
+        format!(
+            "    {}  Shell PATH entries in rc files (e.g. ~/.zshrc, ~/.bashrc)",
+            dim("PATH   :")
+        ),
+        format!(
+            "    {}  Configuration directory (~/.apvm/)",
+            dim("Config :")
+        ),
+        format!(
+            "    {}  Project-local agent skills ({PROJECT_SKILL_DIRS})",
+            dim("Skills :")
+        ),
+        String::new(),
+    ]);
+    lines.extend(KEPT_NOTE.iter().map(|text| format!("  {}", dim(text))));
+    lines
+}
+
+/// Project-local skill directories, relative to each project (kept).
+const PROJECT_SKILL_DIRS: &str = "./.claude/skills/apvm-cli, ./.agents/skills/apvm-cli";
+
+/// Why the kept entries are harmless and how to remove project-local skills.
+const KEPT_NOTE: [&str; 4] = [
+    "These leftover entries are harmless — shells silently ignore",
+    "PATH entries that point to non-existent directories. Project-local",
+    "skills can be removed per project with 'apvm skill uninstall'",
+    "(both targets by default; run it before uninstalling the binary).",
+];
+
+/// The `Skill  :` plan rows of one physical skill directory: one per path,
+/// later paths marked as the same directory.
+fn skill_rows(skill: &GlobalSkill, dim: &impl Fn(&str) -> String) -> Vec<String> {
+    skill
+        .entries()
+        .enumerate()
+        .map(|(i, (target, dir))| {
+            let shared = if i > 0 {
+                "; same directory as above"
+            } else {
+                ""
+            };
+            format!(
+                "    {}  {}  {}",
+                dim("Skill  :"),
+                dir.display(),
+                dim(&format!(
+                    "(global agent skill for {}{shared})",
+                    target.label()
+                ))
+            )
+        })
+        .collect()
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Removal
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// What to print after one global skill removal attempt.
+#[derive(Debug, PartialEq, Eq)]
+enum RemovalMessage {
+    /// Removed: a success line.
+    Removed(String),
+    /// Refused or failed: a warning; the uninstall continues.
+    Failed(String),
+}
+
+/// The message for one removal `result` of `skill`; `None` when the
+/// directory vanished after the plan was shown (nothing to report).
+fn removal_message(
+    skill: &GlobalSkill,
+    result: &Result<UninstallOutcome>,
+) -> Option<RemovalMessage> {
+    let labels = skill.labels();
+    let dir = skill.dir().display();
+    match result {
+        Ok(UninstallOutcome::Removed) => Some(RemovalMessage::Removed(format!(
+            "Removed the global agent skill for {labels}: {dir}"
+        ))),
+        Ok(UninstallOutcome::NotInstalled) => None,
+        Err(e) => Some(RemovalMessage::Failed(format!(
+            "Could not remove the global agent skill for {labels}: {e}\n      \
+             Continuing with the uninstall."
+        ))),
+    }
+}
+
+/// Try to remove every global skill directory, each once, in order.
+///
+/// A failure never stops the loop: every group is attempted.
+///
+/// # Arguments
+///
+/// * `skills` - The groups to remove
+/// * `remove` - Removes one directory (injected for unit testing)
+///
+/// # Returns
+///
+/// One message per attempt that has something to report, in order.
+fn removal_messages(
+    skills: &[GlobalSkill],
+    mut remove: impl FnMut(&Path) -> Result<UninstallOutcome>,
+) -> Vec<RemovalMessage> {
+    skills
+        .iter()
+        .filter_map(|skill| removal_message(skill, &remove(skill.dir())))
+        .collect()
+}
+
+/// Remove every global skill copy with the skill module's guards and print
+/// each result.
+///
+/// Never fails: the guarded removal refuses symlinks, stray files, and
+/// directories without a `SKILL.md`; such a refusal (or an I/O error) only
+/// warns, so the binary is still uninstalled.
+fn remove_global_skills(skills: &[GlobalSkill]) {
+    if !skills.is_empty() {
+        eprintln!();
+    }
+    for message in removal_messages(skills, super::skill::remove_installation) {
+        match message {
+            RemovalMessage::Removed(msg) => success(&msg),
+            RemovalMessage::Failed(msg) => warn(&msg),
+        }
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -97,11 +347,11 @@ fn resolve_bin_dir(exe_path: &std::path::Path) -> Result<PathBuf> {
 /// # Steps
 ///
 /// 1. Resolve the path of the running binary and detect the global skill
-///    installations (one per target found)
+///    installations, grouped by physical directory
 /// 2. Show what will be removed and what will be kept
 /// 3. Ask the user for confirmation (unless `--yes`)
-/// 4. Remove each global skill copy (non-fatal: a refusal — symlink, stray
-///    file, no `SKILL.md` — only warns, the uninstall continues)
+/// 4. Remove each global skill directory once (non-fatal: a refusal —
+///    symlink, stray file, no `SKILL.md` — only warns, the uninstall continues)
 /// 5. Delete the binary via `self_replace::self_delete_outside_path`
 /// 6. Attempt to remove the now-empty `bin/` directory
 /// 7. Print success message
@@ -113,7 +363,8 @@ pub fn execute(skip_confirm: bool) -> Result<()> {
     // ── 1. Resolve paths ─────────────────────────────────────────────────
     let exe_path = resolve_exe_path()?;
     let bin_dir = resolve_bin_dir(&exe_path)?;
-    let global_skills = super::skill::detect_global_installations();
+    let global_skills =
+        group_by_identity(super::skill::detect_global_installations(), entry_identity);
 
     // ── 2. Display plan ──────────────────────────────────────────────────
     eprintln!();
@@ -123,52 +374,9 @@ pub fn execute(skip_confirm: bool) -> Result<()> {
         bold(CURRENT_VERSION)
     ));
     eprintln!();
-
-    eprintln!("  The following will be {}:", bold("removed"));
-    eprintln!();
-    eprintln!("    {}  {}", dim("Binary :"), exe_path.display());
-    for (target, skill_dir) in &global_skills {
-        eprintln!(
-            "    {}  {}  {}",
-            dim("Skill  :"),
-            skill_dir.display(),
-            dim(&format!("(global skill for {})", target.label()))
-        );
+    for line in plan_lines(&exe_path, &global_skills, colors_enabled(Stream::Stderr)) {
+        eprintln!("{line}");
     }
-    eprintln!();
-
-    eprintln!(
-        "  The following will be {} {}:",
-        bold("kept"),
-        dim("(harmless, safe to leave)")
-    );
-    eprintln!();
-    eprintln!(
-        "    {}  Shell PATH entries in rc files (e.g. ~/.zshrc, ~/.bashrc)",
-        dim("PATH   :"),
-    );
-    eprintln!(
-        "    {}  Configuration directory (~/.apvm/)",
-        dim("Config :"),
-    );
-    eprintln!(
-        "    {}  Project-local Claude Code skills (./.claude/skills/apvm-cli)",
-        dim("Skills :"),
-    );
-    eprintln!();
-    eprintln!(
-        "  {}",
-        dim("These leftover entries are harmless — shells silently ignore")
-    );
-    eprintln!(
-        "  {}",
-        dim("PATH entries that point to non-existent directories. Project-local")
-    );
-    eprintln!(
-        "  {}",
-        dim("skills can be removed per project with 'apvm skill uninstall'")
-    );
-    eprintln!("  {}", dim("(before uninstalling the binary)."));
 
     // ── 3. Confirm ───────────────────────────────────────────────────────
     if !skip_confirm {
@@ -189,28 +397,8 @@ pub fn execute(skip_confirm: bool) -> Result<()> {
     // ── 4. Remove the global skill copies ────────────────────────────────
     //
     // Done *before* the binary goes away so a failure can still be retried
-    // with `apvm skill uninstall -g`. Non-fatal: the guarded removal refuses
-    // symlinks, stray files, and directories without a SKILL.md — in those
-    // cases the uninstall proceeds and the user is pointed at manual cleanup.
-    if !global_skills.is_empty() {
-        eprintln!();
-    }
-    for (target, skill_dir) in &global_skills {
-        let label = target.label();
-        match super::skill::remove_installation(skill_dir) {
-            Ok(super::skill::UninstallOutcome::Removed) => {
-                success(&format!("Removed the global skill for {label}."));
-            }
-            // Disappeared between the plan display and now — nothing to do.
-            Ok(super::skill::UninstallOutcome::NotInstalled) => {}
-            Err(e) => {
-                warn(&format!(
-                    "Could not remove the global skill for {label}: {e}\n      \
-                     Continuing with the uninstall."
-                ));
-            }
-        }
-    }
+    // with `apvm skill uninstall -g`. Non-fatal: see `remove_global_skills`.
+    remove_global_skills(&global_skills);
 
     // ── 5. Delete the binary ─────────────────────────────────────────────
     //
@@ -409,6 +597,254 @@ mod tests {
         for no in ["", "\n", "n", "no", "ye", "yess", "y es", "maybe", "1"] {
             assert!(!is_affirmative(no), "{no:?} must not confirm");
         }
+    }
+
+    // ── group_by_identity / entry_identity ───────────────────────────────
+
+    /// A global skill of one `(target, path)` entry.
+    fn one(target: SkillTarget, dir: &str) -> GlobalSkill {
+        GlobalSkill::new(target, PathBuf::from(dir))
+    }
+
+    /// Both targets merged into one directory (parent-symlink case).
+    fn shared() -> GlobalSkill {
+        GlobalSkill {
+            first: (SkillTarget::Claude, PathBuf::from(CLAUDE_DIR)),
+            also: vec![(SkillTarget::Agents, PathBuf::from(AGENTS_DIR))],
+        }
+    }
+
+    const CLAUDE_DIR: &str = "/h/.claude/skills/apvm-cli";
+    const AGENTS_DIR: &str = "/h/.agents/skills/apvm-cli";
+
+    /// Both targets' detected `(target, path)` pairs.
+    fn both_found() -> Vec<(SkillTarget, PathBuf)> {
+        vec![
+            (SkillTarget::Claude, PathBuf::from(CLAUDE_DIR)),
+            (SkillTarget::Agents, PathBuf::from(AGENTS_DIR)),
+        ]
+    }
+
+    #[test]
+    fn group_by_identity_keeps_distinct_entries_apart() {
+        let groups = group_by_identity(both_found(), |p| Some(p.to_path_buf()));
+        assert_eq!(
+            groups,
+            [
+                one(SkillTarget::Claude, CLAUDE_DIR),
+                one(SkillTarget::Agents, AGENTS_DIR)
+            ]
+        );
+    }
+
+    #[test]
+    fn group_by_identity_merges_paths_naming_the_same_entry() {
+        let groups = group_by_identity(both_found(), |_| Some(PathBuf::from("/same")));
+        assert_eq!(groups, [shared()]);
+        assert_eq!(
+            groups[0].entries().cloned().collect::<Vec<_>>(),
+            both_found()
+        );
+        assert_eq!(groups[0].dir(), Path::new(CLAUDE_DIR));
+        assert_eq!(groups[0].labels(), "Claude Code and other agents (.agents)");
+    }
+
+    #[test]
+    fn group_by_identity_never_merges_unresolvable_paths() {
+        assert_eq!(group_by_identity(both_found(), |_| None).len(), 2);
+        assert!(group_by_identity(Vec::new(), |_| None).is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn entry_identity_resolves_parent_symlinks_only() {
+        let home = tempfile::tempdir().unwrap();
+        let claude_skills = home.path().join(".claude/skills");
+        std::fs::create_dir_all(claude_skills.join("apvm-cli")).unwrap();
+        std::fs::create_dir_all(home.path().join(".agents")).unwrap();
+        let claude = claude_skills.join("apvm-cli");
+
+        // Parent symlink: `~/.agents/skills` → `~/.claude/skills` merges.
+        std::os::unix::fs::symlink(&claude_skills, home.path().join(".agents/skills")).unwrap();
+        let via_parent = home.path().join(".agents/skills/apvm-cli");
+        assert_eq!(entry_identity(&via_parent), entry_identity(&claude));
+        assert!(entry_identity(&claude).is_some());
+
+        // Leaf symlink: a link named `apvm-cli` stays its own entry.
+        let other = home.path().join("other/skills");
+        std::fs::create_dir_all(&other).unwrap();
+        let leaf = other.join("apvm-cli");
+        std::os::unix::fs::symlink(&claude, &leaf).unwrap();
+        assert_ne!(entry_identity(&leaf), entry_identity(&claude));
+
+        assert_eq!(entry_identity(&home.path().join("missing/apvm-cli")), None);
+    }
+
+    // ── plan_lines ───────────────────────────────────────────────────────
+
+    /// The `Skill  :` rows of the plan for `skills`.
+    fn skill_rows_of(skills: &[GlobalSkill]) -> Vec<String> {
+        plan_lines(Path::new("/h/.apvm/bin/apvm"), skills, false)
+            .into_iter()
+            .filter(|l| l.contains("Skill  :"))
+            .collect()
+    }
+
+    #[test]
+    fn plan_lines_without_global_skills_list_only_the_binary() {
+        let lines = plan_lines(Path::new("/h/.apvm/bin/apvm"), &[], false);
+        assert!(lines.contains(&"    Binary :  /h/.apvm/bin/apvm".to_string()));
+        assert!(skill_rows_of(&[]).is_empty());
+    }
+
+    #[test]
+    fn plan_lines_list_each_found_target() {
+        let claude = one(SkillTarget::Claude, CLAUDE_DIR);
+        let agents = one(SkillTarget::Agents, AGENTS_DIR);
+        let claude_row =
+            format!("    Skill  :  {CLAUDE_DIR}  (global agent skill for Claude Code)");
+        let agents_row =
+            format!("    Skill  :  {AGENTS_DIR}  (global agent skill for other agents (.agents))");
+
+        assert_eq!(
+            skill_rows_of(std::slice::from_ref(&claude)),
+            std::slice::from_ref(&claude_row)
+        );
+        assert_eq!(
+            skill_rows_of(std::slice::from_ref(&agents)),
+            std::slice::from_ref(&agents_row)
+        );
+        assert_eq!(skill_rows_of(&[claude, agents]), [claude_row, agents_row]);
+    }
+
+    #[test]
+    fn plan_lines_mark_a_shared_directory() {
+        let shared = shared();
+        let rows = skill_rows_of(&[shared]);
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows[1].ends_with(
+                "(global agent skill for other agents (.agents); same directory as above)"
+            )
+        );
+    }
+
+    #[test]
+    fn plan_lines_keep_both_project_local_targets() {
+        let lines = plan_lines(Path::new("/b/apvm"), &[], false);
+        assert!(
+            lines.contains(
+                &"    Skills :  Project-local agent skills \
+              (./.claude/skills/apvm-cli, ./.agents/skills/apvm-cli)"
+                    .to_string()
+            )
+        );
+        let text = lines.join("\n");
+        assert!(text.contains("'apvm skill uninstall'"), "{text}");
+        assert!(text.contains("both targets by default"), "{text}");
+        assert!(!text.contains("Claude Code skill"), "{text}");
+    }
+
+    #[test]
+    fn plan_lines_are_plain_unless_styled() {
+        let skills = [one(SkillTarget::Claude, CLAUDE_DIR)];
+        let plain = plan_lines(Path::new("/b/apvm"), &skills, false).join("\n");
+        let styled = plan_lines(Path::new("/b/apvm"), &skills, true).join("\n");
+        assert!(!plain.contains('\x1b'));
+        assert!(styled.contains('\x1b'));
+    }
+
+    // ── removal_message ──────────────────────────────────────────────────
+
+    #[test]
+    fn removal_message_names_the_target_and_directory() {
+        let claude = one(SkillTarget::Claude, CLAUDE_DIR);
+        assert_eq!(
+            removal_message(&claude, &Ok(UninstallOutcome::Removed)),
+            Some(RemovalMessage::Removed(format!(
+                "Removed the global agent skill for Claude Code: {CLAUDE_DIR}"
+            )))
+        );
+        let shared = shared();
+        assert_eq!(
+            removal_message(&shared, &Ok(UninstallOutcome::Removed)),
+            Some(RemovalMessage::Removed(format!(
+                "Removed the global agent skill for Claude Code and other agents (.agents): \
+                 {CLAUDE_DIR}"
+            )))
+        );
+    }
+
+    #[test]
+    fn removal_message_is_silent_when_the_skill_vanished() {
+        let agents = one(SkillTarget::Agents, AGENTS_DIR);
+        assert_eq!(
+            removal_message(&agents, &Ok(UninstallOutcome::NotInstalled)),
+            None
+        );
+    }
+
+    #[test]
+    fn removal_message_warns_and_continues_on_error() {
+        let agents = one(SkillTarget::Agents, AGENTS_DIR);
+        let err = Err(Error::Skill("refused".into()));
+        let Some(RemovalMessage::Failed(msg)) = removal_message(&agents, &err) else {
+            panic!("expected a failure message");
+        };
+        assert!(
+            msg.contains("global agent skill for other agents (.agents)"),
+            "{msg}"
+        );
+        assert!(msg.contains("refused"), "{msg}");
+        assert!(msg.contains("Continuing with the uninstall."), "{msg}");
+    }
+
+    // ── removal_messages ─────────────────────────────────────────────────
+
+    #[test]
+    fn removal_messages_attempt_every_group_after_a_failure() {
+        let skills = [
+            one(SkillTarget::Claude, CLAUDE_DIR),
+            one(SkillTarget::Agents, AGENTS_DIR),
+        ];
+        let mut attempted = Vec::new();
+        let messages = removal_messages(&skills, |dir| {
+            attempted.push(dir.to_path_buf());
+            if dir == Path::new(CLAUDE_DIR) {
+                Err(Error::Skill("refused".into()))
+            } else {
+                Ok(UninstallOutcome::Removed)
+            }
+        });
+
+        assert_eq!(
+            attempted,
+            [PathBuf::from(CLAUDE_DIR), PathBuf::from(AGENTS_DIR)]
+        );
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert!(
+            matches!(&messages[0], RemovalMessage::Failed(m) if m.contains("Claude Code")),
+            "{messages:?}"
+        );
+        assert_eq!(
+            messages[1],
+            RemovalMessage::Removed(format!(
+                "Removed the global agent skill for other agents (.agents): {AGENTS_DIR}"
+            ))
+        );
+    }
+
+    #[test]
+    fn removal_messages_remove_a_shared_directory_once_and_skip_vanished_ones() {
+        let skills = [shared()];
+        let mut calls = 0;
+        let messages = removal_messages(&skills, |_| {
+            calls += 1;
+            Ok(UninstallOutcome::NotInstalled)
+        });
+        assert_eq!(calls, 1);
+        assert!(messages.is_empty(), "{messages:?}");
+        assert!(removal_messages(&[], |_| Ok(UninstallOutcome::Removed)).is_empty());
     }
 
     #[test]
