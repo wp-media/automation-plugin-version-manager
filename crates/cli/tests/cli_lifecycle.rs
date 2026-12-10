@@ -480,6 +480,189 @@ fn uninstall_keeps_a_non_empty_bin_directory() {
     assert!(neighbour.exists(), "unrelated files in bin/ must survive");
 }
 
+#[test]
+fn uninstall_removes_both_global_targets_keeps_siblings_and_project_copies() {
+    let sandbox = Sandbox::new();
+    let binary = sandbox.installed_copy();
+    assert_exit(&sandbox.run(&["skill", "install", "-g"]), 0);
+    assert_exit(&sandbox.run(&["skill", "install"]), 0);
+    let siblings: Vec<PathBuf> = target_dirs(&sandbox, true)
+        .into_iter()
+        .map(|(_, _, dir)| dir.with_file_name("other-skill").join("SKILL.md"))
+        .collect();
+    for sibling in &siblings {
+        std::fs::create_dir_all(sibling.parent().unwrap()).unwrap();
+        std::fs::write(sibling, "someone else's skill").unwrap();
+    }
+
+    let out = sandbox.run_binary(&binary, &["uninstall", "-y"], "");
+    assert_exit(&out, 0);
+    let err = stderr(&out);
+
+    for (_, label, dir) in target_dirs(&sandbox, true) {
+        assert!(!dir.exists(), "{} kept", dir.display());
+        let shown = dir.display().to_string();
+        assert!(
+            err.contains(&format!("{shown}  (global agent skill for {label})")),
+            "plan row missing: {err}"
+        );
+        assert!(
+            err.contains(&format!(
+                "Removed the global agent skill for {label}: {shown}"
+            )),
+            "{err}"
+        );
+    }
+    for sibling in &siblings {
+        assert_eq!(std::fs::read(sibling).unwrap(), b"someone else's skill");
+    }
+    // Project-local copies are kept, and the plan says so.
+    for (_, _, dir) in target_dirs(&sandbox, false) {
+        assert_skill_installed(&dir);
+    }
+    assert!(
+        err.contains("./.claude/skills/apvm-cli, ./.agents/skills/apvm-cli"),
+        "{err}"
+    );
+    assert!(!err.contains("Claude Code skill"), "{err}");
+    assert!(!binary.exists(), "binary must be deleted");
+}
+
+#[test]
+fn uninstall_refusing_a_symlinked_target_still_removes_the_other_and_the_binary() {
+    let sandbox = Sandbox::new();
+    let binary = sandbox.installed_copy();
+    assert_exit(
+        &sandbox.run(&["skill", "install", "-g", "--target", "claude"]),
+        0,
+    );
+    // `~/.agents/skills/apvm-cli` → a user's own skill directory elsewhere.
+    let linked = sandbox.scratch().join("my-skill");
+    std::fs::create_dir_all(&linked).unwrap();
+    std::fs::write(linked.join("SKILL.md"), "mine").unwrap();
+    let link = sandbox.global_agents_skill_dir();
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&linked, &link).unwrap();
+
+    let out = sandbox.run_binary(&binary, &["uninstall", "-y"], "");
+    // Current semantics: a skill-removal refusal only warns.
+    assert_exit(&out, 0);
+    let err = stderr(&out);
+    assert!(
+        err.contains("Could not remove the global agent skill for other agents (.agents)"),
+        "{err}"
+    );
+    assert!(err.contains("symbolic link"), "{err}");
+    assert!(err.contains("Continuing with the uninstall."), "{err}");
+    assert!(err.contains("has been uninstalled"), "{err}");
+
+    assert!(!sandbox.global_skill_dir().exists(), "Claude copy kept");
+    assert!(!binary.exists(), "binary must be deleted");
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "the refused link must be left in place"
+    );
+    assert_eq!(std::fs::read(linked.join("SKILL.md")).unwrap(), b"mine");
+}
+
+#[test]
+fn uninstall_refusing_the_first_target_still_removes_the_agents_copy_and_the_binary() {
+    // Claude comes first in detection order: a refusal there must not stop
+    // the removal of the later agents copy.
+    let sandbox = Sandbox::new();
+    let binary = sandbox.installed_copy();
+    assert_exit(
+        &sandbox.run(&["skill", "install", "-g", "--target", "agents"]),
+        0,
+    );
+    // `~/.claude/skills/apvm-cli` → a user's own skill directory elsewhere.
+    let linked = sandbox.scratch().join("my-skill");
+    std::fs::create_dir_all(&linked).unwrap();
+    std::fs::write(linked.join("SKILL.md"), "mine").unwrap();
+    let link = sandbox.global_skill_dir();
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&linked, &link).unwrap();
+
+    let out = sandbox.run_binary(&binary, &["uninstall", "-y"], "");
+    assert_exit(&out, 0);
+    let err = stderr(&out);
+    assert!(
+        err.contains("Could not remove the global agent skill for Claude Code:"),
+        "{err}"
+    );
+    assert!(err.contains("symbolic link"), "{err}");
+    assert!(
+        err.contains(&format!(
+            "Removed the global agent skill for other agents (.agents): {}",
+            sandbox.global_agents_skill_dir().display()
+        )),
+        "{err}"
+    );
+    assert!(err.contains("has been uninstalled"), "{err}");
+
+    assert!(
+        !sandbox.global_agents_skill_dir().exists(),
+        "agents copy kept"
+    );
+    assert!(!binary.exists(), "binary must be deleted");
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "the refused link must be left in place"
+    );
+    assert_eq!(std::fs::read(linked.join("SKILL.md")).unwrap(), b"mine");
+}
+
+#[test]
+fn uninstall_through_a_symlinked_agents_skills_parent_removes_the_directory_once() {
+    // `~/.agents/skills` → `~/.claude/skills`: both targets name one directory.
+    let sandbox = Sandbox::new();
+    let binary = sandbox.installed_copy();
+    let claude_skills = sandbox.home().join(".claude/skills");
+    std::fs::create_dir_all(&claude_skills).unwrap();
+    std::fs::create_dir_all(sandbox.home().join(".agents")).unwrap();
+    std::os::unix::fs::symlink(&claude_skills, sandbox.home().join(".agents/skills")).unwrap();
+    assert_exit(&sandbox.run(&["skill", "install", "-g"]), 0);
+
+    let out = sandbox.run_binary(&binary, &["uninstall", "-y"], "");
+    assert_exit(&out, 0);
+    let err = stderr(&out);
+
+    assert!(
+        err.contains(&format!(
+            "{}  (global agent skill for other agents (.agents); same directory as above)",
+            sandbox.global_agents_skill_dir().display()
+        )),
+        "{err}"
+    );
+    assert_eq!(
+        err.matches("Removed the global agent skill").count(),
+        1,
+        "{err}"
+    );
+    assert!(
+        err.contains(&format!(
+            "Removed the global agent skill for Claude Code and other agents (.agents): {}",
+            sandbox.global_skill_dir().display()
+        )),
+        "{err}"
+    );
+    assert!(!err.contains("Could not remove"), "{err}");
+    assert!(!sandbox.global_skill_dir().exists());
+    assert!(
+        std::fs::symlink_metadata(sandbox.home().join(".agents/skills"))
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "the user's parent symlink must be kept"
+    );
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Background update check
 // ─────────────────────────────────────────────────────────────────────────────

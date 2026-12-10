@@ -1057,11 +1057,19 @@ it never self-updates.
 
 Removes the `apvm` binary and its containing `bin/` directory
 (`~/.apvm/bin/`), plus each **global** skill copy installed
-(`~/.claude/skills/apvm-cli/`, `~/.agents/skills/apvm-cli/`) (non-fatal: a refusal —
-symlink, stray file, no `SKILL.md` — only warns). Does **not** remove
+(`~/.claude/skills/apvm-cli/`, `~/.agents/skills/apvm-cli/`). The plan lists
+one `Skill  :` row per copy found (`(global agent skill for Claude Code)`,
+`(… for other agents (.agents))`); each removal prints
+`Removed the global agent skill for <label>: <path>`. Skill removal is
+non-fatal: a refusal (symlink, stray file, no `SKILL.md`) prints
+`warn  Could not remove the global agent skill for <label>: …`, the other
+copy and the binary are still removed, exit 0. If `~/.agents/skills` is a
+symlink to `~/.claude/skills`, both rows name one directory (the second marked
+`same directory as above`), removed once. Does **not** remove
 `config.json`, the cache, or **project-local** skills
 (`./.claude/skills/apvm-cli`, `./.agents/skills/apvm-cli` in individual repos) — remove those per project
-with `apvm skill uninstall` *before* uninstalling the binary.
+with `apvm skill uninstall` (both targets by default) *before* uninstalling
+the binary.
 
 - **Unix:** `unlink(2)` — kernel keeps the inode alive until the process exits.
 - **Windows:** renames the `.exe` aside and spawns a helper with

@@ -443,7 +443,7 @@ apvm uninstall
 apvm uninstall -y
 ```
 
-Removes the `apvm` binary and its `bin/` directory, plus the global skill copies (`~/.claude/skills/apvm-cli/`, `~/.agents/skills/apvm-cli/`) if installed. Does not remove configuration, build artifacts, or project-local skills (use `apvm skill uninstall` inside each project first).
+Removes the `apvm` binary and its `bin/` directory, plus the global skill copies (`~/.claude/skills/apvm-cli/`, `~/.agents/skills/apvm-cli/`) if installed; the plan lists each one found. A skill copy it refuses to delete (e.g. a symlink) only warns: the rest is still removed. Does not remove configuration, build artifacts, or project-local skills (`./.claude/skills/apvm-cli`, `./.agents/skills/apvm-cli`; run `apvm skill uninstall` inside each project first, which removes both).
 
 ### GitHub Token Resolution
 
