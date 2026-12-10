@@ -1,25 +1,31 @@
-//! Claude Code skill management: `apvm skill <action>`.
+//! Agent skill management: `apvm skill <action>`.
 //!
-//! APVM ships a [Claude Code skill](https://code.claude.com/docs/en/skills)
-//! (`apvm-cli`) that teaches Claude the full CLI surface. The skill files are
-//! **embedded in the binary at compile time** (see [`embedded`]), so
-//! installing them is fully self-contained — no network access, and the
+//! APVM ships an [agent skill](https://agentskills.io/specification)
+//! (`apvm-cli`) that teaches coding agents the full CLI surface. The skill
+//! files are **embedded in the binary at compile time** (see [`embedded`]),
+//! so installing them is fully self-contained — no network access, and the
 //! installed skill always matches the binary version exactly.
 //!
-//! `apvm skill install` writes the skill where Claude Code looks for it, and
-//! `apvm skill uninstall` removes exactly that directory again (never its
-//! parents or sibling skills):
+//! `apvm skill install` writes the same files to every requested target
+//! ([`SkillTarget`]; `--target all|claude|agents`, default `all`), and
+//! `apvm skill uninstall` removes exactly those directories again (never
+//! their parents or sibling skills):
 //!
-//! - **Project** (default): `./.claude/skills/apvm-cli/`
-//! - **Global** (`-g`/`--global`): `~/.claude/skills/apvm-cli/`
+//! | Target | Project (default) | Global (`-g`/`--global`) |
+//! |---|---|---|
+//! | `claude` (Claude Code) | `./.claude/skills/apvm-cli/` | `~/.claude/skills/apvm-cli/` |
+//! | `agents` (other agents) | `./.agents/skills/apvm-cli/` | `~/.agents/skills/apvm-cli/` |
+//!
+//! Every requested target is tried even when an earlier one fails; the
+//! command then fails naming each failed target.
 
 use std::path::{Path, PathBuf};
 
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
 
 use apvm_core::error::{Error, Result};
 
-use crate::status::{info, success, warn};
+use crate::status::{error, info, success, warn};
 
 mod embedded;
 mod fs_ops;
@@ -52,20 +58,51 @@ pub struct SkillArgs {
 /// Skill subcommands.
 #[derive(Subcommand, Debug)]
 pub enum SkillAction {
-    /// Install the apvm Claude Code skill for the current project (or globally)
+    /// Install the apvm agent skill for the current project (or globally)
     Install {
-        /// Install for all projects (~/.claude/skills) instead of the
-        /// current directory (./.claude/skills)
+        /// Install for all projects (~/.claude/skills, ~/.agents/skills)
+        /// instead of the current directory (./.claude/skills,
+        /// ./.agents/skills)
         #[arg(short = 'g', long = "global")]
         global: bool,
+        /// Which agents to install the skill for
+        #[arg(long, value_enum, default_value_t = SkillTargetArg::All)]
+        target: SkillTargetArg,
     },
-    /// Remove the apvm Claude Code skill from the current project (or globally)
+    /// Remove the apvm agent skill from the current project (or globally)
     Uninstall {
-        /// Remove the all-projects installation (~/.claude/skills) instead
-        /// of the current directory's (./.claude/skills)
+        /// Remove the all-projects installation (~/.claude/skills,
+        /// ~/.agents/skills) instead of the current directory's
+        /// (./.claude/skills, ./.agents/skills)
         #[arg(short = 'g', long = "global")]
         global: bool,
+        /// Which agents to remove the skill for
+        #[arg(long, value_enum, default_value_t = SkillTargetArg::All)]
+        target: SkillTargetArg,
     },
+}
+
+/// The `--target` value of `apvm skill install|uninstall`: which
+/// [`SkillTarget`]s the action applies to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum SkillTargetArg {
+    /// Every target: Claude Code and other agents (.agents)
+    All,
+    /// Claude Code only (.claude/skills)
+    Claude,
+    /// Other agents only (.agents/skills: Codex, OpenCode, Gemini CLI, GitHub Copilot)
+    Agents,
+}
+
+impl SkillTargetArg {
+    /// The targets this value selects, in [`SkillTarget::ALL`] order.
+    pub const fn targets(self) -> &'static [SkillTarget] {
+        match self {
+            SkillTargetArg::All => &SkillTarget::ALL,
+            SkillTargetArg::Claude => &[SkillTarget::Claude],
+            SkillTargetArg::Agents => &[SkillTarget::Agents],
+        }
+    }
 }
 
 impl SkillArgs {
@@ -73,19 +110,76 @@ impl SkillArgs {
     ///
     /// # Arguments
     ///
-    /// * `verbose` - Global `--verbose` flag: print the destination and
-    ///   per-file detail.
+    /// * `verbose` - Global `--verbose` flag: print the embedded files.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Skill`] for skill-specific failures (unresolvable
-    /// home/current directory, filesystem errors while writing).
+    /// Returns [`Error::Skill`] when the home/current directory cannot be
+    /// resolved, or when any requested target failed (after trying all).
     pub fn execute(&self, verbose: bool) -> Result<()> {
         match self.action {
-            SkillAction::Install { global } => install(global, verbose),
-            SkillAction::Uninstall { global } => uninstall(global, verbose),
+            SkillAction::Install { global, target } => install(global, target.targets(), verbose),
+            SkillAction::Uninstall { global, target } => uninstall(global, target.targets()),
         }
     }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Per-target results
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// What one action did to each target it was run for, in the order run.
+#[derive(Debug)]
+struct TargetResults<T>(Vec<(SkillTarget, Result<T>)>);
+
+impl<T> TargetResults<T> {
+    /// Run `action` for **every** `(target, dest)` pair — a failure never
+    /// stops the remaining targets (D5) — and collect each result.
+    fn run(
+        dests: &[(SkillTarget, PathBuf)],
+        mut action: impl FnMut(SkillTarget, &Path) -> Result<T>,
+    ) -> Self {
+        Self(
+            dests
+                .iter()
+                .map(|(target, dest)| (*target, action(*target, dest)))
+                .collect(),
+        )
+    }
+
+    /// The targets whose action failed, in the order run.
+    fn failed_targets(&self) -> Vec<SkillTarget> {
+        self.0
+            .iter()
+            .filter(|(_, result)| result.is_err())
+            .map(|(target, _)| *target)
+            .collect()
+    }
+
+    /// `Ok` when every target succeeded, else an [`Error::Skill`] naming
+    /// each failed target (their own errors were already printed).
+    ///
+    /// # Arguments
+    ///
+    /// * `verb` - What was attempted, e.g. `install` or `remove`
+    fn into_result(self, verb: &str) -> Result<()> {
+        let failed = self.failed_targets();
+        if failed.is_empty() {
+            return Ok(());
+        }
+        let labels: Vec<&str> = failed.iter().map(|t| t.label()).collect();
+        Err(Error::Skill(format!(
+            "Could not {verb} the skill for {} of {} target(s): {}",
+            failed.len(),
+            self.0.len(),
+            labels.join(", ")
+        )))
+    }
+}
+
+/// The error line printed for a target whose action failed.
+fn failure_line(target: SkillTarget, dest: &Path, err: &Error) -> String {
+    format!("{}: {} — {err}", target.label(), dest.display())
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -96,55 +190,87 @@ impl SkillArgs {
 ///
 /// # Steps
 ///
-/// 1. Resolve the destination (`./.claude/skills/apvm-cli` or
-///    `~/.claude/skills/apvm-cli`), creating the full path as needed.
-/// 2. For local installs, warn (without aborting) when the current directory
-///    is not inside a git repository.
-/// 3. Write the embedded skill files, replacing an existing installation or
-///    symlink; a directory without `SKILL.md` there is refused (untouched).
-fn install(global: bool, verbose: bool) -> Result<()> {
-    let (dest, local_cwd) = resolve_dest(global)?;
+/// 1. Resolve each target's destination (`<cwd|home>/<.claude|.agents>/
+///    skills/apvm-cli`); parents are created as needed.
+/// 2. For local installs, warn once (without aborting) when the current
+///    directory is not inside a git repository.
+/// 3. Per target: write the embedded skill files, replacing an existing
+///    installation or symlink; a directory without `SKILL.md` there is
+///    refused (untouched). Every target is tried; the outcome is printed.
+///
+/// # Errors
+///
+/// Returns [`Error::Skill`] when the destinations cannot be resolved, or
+/// naming every target that failed.
+fn install(global: bool, targets: &[SkillTarget], verbose: bool) -> Result<()> {
+    let resolved = resolve_dests(targets, global)?;
 
-    let scope = if global {
-        "globally"
-    } else {
-        "for this project"
-    };
     info(&format!(
-        "Installing the Claude Code skill '{SKILL_NAME}' {scope}..."
+        "Installing the agent skill '{SKILL_NAME}' {}...",
+        scope_text(global)
     ));
     if verbose {
-        info(&format!("Destination: {}", dest.display()));
-        for file in embedded::SKILL_FILES {
-            info(&format!(
-                "Embedded file: {} ({} bytes)",
-                file.rel_path,
-                file.contents.len()
-            ));
-        }
+        print_embedded_files();
+    }
+    if let Some(cwd) = &resolved.local_cwd {
+        warn_outside_git(cwd);
     }
 
-    // Informational only — a missing repository never cancels the install.
-    if let Some(cwd) = &local_cwd
-        && fs_ops::find_git_root(cwd).is_none()
-    {
+    let results = TargetResults::run(&resolved.dests, |target, dest| {
+        let outcome = fs_ops::install_skill_files(dest, embedded::SKILL_FILES);
+        match &outcome {
+            Ok(()) => success(&installed_line(target, dest, embedded::SKILL_FILES.len())),
+            Err(e) => error(&failure_line(target, dest, e)),
+        }
+        outcome
+    });
+
+    if results.failed_targets().len() < results.0.len() {
+        eprintln!();
+        info("Agents reading these directories pick up the skill automatically.");
+    }
+    results.into_result("install")
+}
+
+/// The success line printed for a target the skill was installed to.
+fn installed_line(target: SkillTarget, dest: &Path, file_count: usize) -> String {
+    format!(
+        "{}: installed {file_count} file(s) to {} (bundled with apvm {CURRENT_VERSION})",
+        target.label(),
+        dest.display()
+    )
+}
+
+/// Print each embedded skill file and its size (`--verbose`).
+fn print_embedded_files() {
+    for file in embedded::SKILL_FILES {
+        info(&format!(
+            "Embedded file: {} ({} bytes)",
+            file.rel_path,
+            file.contents.len()
+        ));
+    }
+}
+
+/// Warn — informational only, never cancelling the install — when `cwd` is
+/// not inside a git repository.
+fn warn_outside_git(cwd: &Path) {
+    if fs_ops::find_git_root(cwd).is_none() {
         warn(&format!(
             "{} does not appear to be inside a git repository — \
              installing the project-local skill anyway.",
             cwd.display()
         ));
     }
+}
 
-    fs_ops::install_skill_files(&dest, embedded::SKILL_FILES)?;
-
-    success(&format!(
-        "Installed {} file(s) to {} (bundled with apvm {CURRENT_VERSION})",
-        embedded::SKILL_FILES.len(),
-        dest.display()
-    ));
-    eprintln!();
-    info("Claude Code picks up skills from this directory automatically.");
-    Ok(())
+/// `globally` or `for this project`, for the progress line.
+fn scope_text(global: bool) -> &'static str {
+    if global {
+        "globally"
+    } else {
+        "for this project"
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -153,37 +279,47 @@ fn install(global: bool, verbose: bool) -> Result<()> {
 
 /// Execute `apvm skill uninstall`.
 ///
-/// Removes `./.claude/skills/apvm-cli` (or `~/.claude/skills/apvm-cli` with
-/// `--global`) and nothing else — parent directories and other skills are
-/// left untouched. Running it when the skill is not installed is a no-op
-/// that still succeeds (the desired state is already reached).
-fn uninstall(global: bool, verbose: bool) -> Result<()> {
-    let (dest, _local_cwd) = resolve_dest(global)?;
+/// Removes each target's `apvm-cli` directory for the scope and nothing
+/// else — parent directories and other skills are left untouched. A target
+/// where the skill is not installed is a no-op that still succeeds (the
+/// desired state is already reached). Every target is tried.
+///
+/// # Errors
+///
+/// Returns [`Error::Skill`] when the destinations cannot be resolved, or
+/// naming every target whose removal was refused or failed.
+fn uninstall(global: bool, targets: &[SkillTarget]) -> Result<()> {
+    let resolved = resolve_dests(targets, global)?;
 
-    let scope = if global {
-        "globally"
-    } else {
-        "for this project"
-    };
     info(&format!(
-        "Removing the Claude Code skill '{SKILL_NAME}' {scope}..."
+        "Removing the agent skill '{SKILL_NAME}' {}...",
+        scope_text(global)
     ));
-    if verbose {
-        info(&format!("Destination: {}", dest.display()));
-    }
 
-    match fs_ops::uninstall_skill_dir(&dest)? {
-        fs_ops::UninstallOutcome::Removed => {
-            success(&format!("Removed {}", dest.display()));
+    TargetResults::run(&resolved.dests, |target, dest| {
+        let outcome = fs_ops::uninstall_skill_dir(dest);
+        match &outcome {
+            Ok(done @ UninstallOutcome::Removed) => success(&uninstalled_line(target, dest, *done)),
+            Ok(done @ UninstallOutcome::NotInstalled) => {
+                info(&uninstalled_line(target, dest, *done))
+            }
+            Err(e) => error(&failure_line(target, dest, e)),
         }
-        fs_ops::UninstallOutcome::NotInstalled => {
-            info(&format!(
-                "The skill is not installed at {} — nothing to do.",
-                dest.display()
-            ));
-        }
+        outcome
+    })
+    .into_result("remove")
+}
+
+/// The line printed for a target after a successful uninstall `outcome`.
+fn uninstalled_line(target: SkillTarget, dest: &Path, outcome: UninstallOutcome) -> String {
+    match outcome {
+        UninstallOutcome::Removed => format!("{}: removed {}", target.label(), dest.display()),
+        UninstallOutcome::NotInstalled => format!(
+            "{}: the skill is not installed at {} — nothing to do.",
+            target.label(),
+            dest.display()
+        ),
     }
-    Ok(())
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -234,30 +370,56 @@ pub(crate) fn remove_installation(dir: &Path) -> Result<UninstallOutcome> {
 // Helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Resolve the Claude Code skill directory for the requested scope (the
-/// only target `apvm skill` writes until `--target` exists).
+/// Each requested target's skill directory for one scope, plus — for local
+/// scope only — the current directory (for the git-repository check).
+#[derive(Debug, PartialEq, Eq)]
+struct ResolvedDests {
+    /// `(target, .../skills/apvm-cli)`, in the requested order.
+    dests: Vec<(SkillTarget, PathBuf)>,
+    /// The current directory when local, `None` when global.
+    local_cwd: Option<PathBuf>,
+}
+
+/// Resolve the skill directory of every target in `targets` for the
+/// requested scope.
 ///
 /// The current directory is consulted **only** for project-local operations
-/// (returned as `Some(cwd)` for the git-repository check) — global installs
-/// and uninstalls must keep working even when the working directory has been
-/// deleted or is unreadable (e.g. `apvm update` spawning
+/// — global installs and uninstalls must keep working even when the working
+/// directory has been deleted or is unreadable (e.g. `apvm update` spawning
 /// `skill install --global` from an arbitrary cwd).
 ///
 /// # Errors
 ///
 /// Returns [`Error::Skill`] when the home directory cannot be determined,
 /// or — for local scope only — when the current directory cannot be read.
-fn resolve_dest(global: bool) -> Result<(PathBuf, Option<PathBuf>)> {
-    resolve_dest_with(
-        SkillTarget::Claude,
-        global,
-        resolve_home_dir,
-        std::env::current_dir,
-    )
+fn resolve_dests(targets: &[SkillTarget], global: bool) -> Result<ResolvedDests> {
+    resolve_dests_with(targets, global, resolve_home_dir, std::env::current_dir)
 }
 
-/// [`resolve_dest`] for any `target`, with injectable home/cwd lookups (for
-/// unit testing). `cwd` is called only when `global` is false.
+/// [`resolve_dests`] with injectable home/cwd lookups (for unit testing).
+///
+/// # Errors
+///
+/// As [`resolve_dest_with`], for the first target that fails.
+fn resolve_dests_with(
+    targets: &[SkillTarget],
+    global: bool,
+    home: impl Fn() -> Result<PathBuf>,
+    cwd: impl Fn() -> std::io::Result<PathBuf>,
+) -> Result<ResolvedDests> {
+    let mut dests = Vec::with_capacity(targets.len());
+    let mut local_cwd = None;
+    for &target in targets {
+        let (dest, target_cwd) = resolve_dest_with(target, global, &home, &cwd)?;
+        dests.push((target, dest));
+        local_cwd = target_cwd;
+    }
+    Ok(ResolvedDests { dests, local_cwd })
+}
+
+/// The skill directory of one `target` for a scope, with injectable
+/// home/cwd lookups. `cwd` is called only when `global` is false, and is
+/// returned as `Some(cwd)` then.
 ///
 /// # Errors
 ///
@@ -316,7 +478,7 @@ mod tests {
         let h = Harness::try_parse_from(["skill", "install"]).unwrap();
         assert!(matches!(
             h.args.action,
-            SkillAction::Install { global: false }
+            SkillAction::Install { global: false, .. }
         ));
     }
 
@@ -325,7 +487,7 @@ mod tests {
         let h = Harness::try_parse_from(["skill", "install", "-g"]).unwrap();
         assert!(matches!(
             h.args.action,
-            SkillAction::Install { global: true }
+            SkillAction::Install { global: true, .. }
         ));
     }
 
@@ -334,7 +496,7 @@ mod tests {
         let h = Harness::try_parse_from(["skill", "install", "--global"]).unwrap();
         assert!(matches!(
             h.args.action,
-            SkillAction::Install { global: true }
+            SkillAction::Install { global: true, .. }
         ));
     }
 
@@ -343,7 +505,7 @@ mod tests {
         let h = Harness::try_parse_from(["skill", "uninstall"]).unwrap();
         assert!(matches!(
             h.args.action,
-            SkillAction::Uninstall { global: false }
+            SkillAction::Uninstall { global: false, .. }
         ));
     }
 
@@ -352,7 +514,7 @@ mod tests {
         let h = Harness::try_parse_from(["skill", "uninstall", "-g"]).unwrap();
         assert!(matches!(
             h.args.action,
-            SkillAction::Uninstall { global: true }
+            SkillAction::Uninstall { global: true, .. }
         ));
     }
 
@@ -361,7 +523,7 @@ mod tests {
         let h = Harness::try_parse_from(["skill", "uninstall", "--global"]).unwrap();
         assert!(matches!(
             h.args.action,
-            SkillAction::Uninstall { global: true }
+            SkillAction::Uninstall { global: true, .. }
         ));
     }
 
@@ -376,6 +538,167 @@ mod tests {
         // embedded design removed it. Guard against accidental resurrection
         // in help/dispatch without a deliberate decision.
         assert!(Harness::try_parse_from(["skill", "vendor"]).is_err());
+    }
+
+    // ── --target ─────────────────────────────────────────────────────────
+
+    /// The `(global, target)` an install/uninstall command line parses to.
+    fn parsed(argv: &[&str]) -> (&'static str, bool, SkillTargetArg) {
+        let h = Harness::try_parse_from(argv).unwrap();
+        match h.args.action {
+            SkillAction::Install { global, target } => ("install", global, target),
+            SkillAction::Uninstall { global, target } => ("uninstall", global, target),
+        }
+    }
+
+    #[test]
+    fn target_defaults_to_all_in_both_scopes() {
+        for action in ["install", "uninstall"] {
+            for scope in [&[][..], &["-g"][..], &["--global"][..]] {
+                let argv: Vec<&str> = ["skill", action].iter().chain(scope).copied().collect();
+                let (parsed_action, global, target) = parsed(&argv);
+                assert_eq!(parsed_action, action);
+                assert_eq!(global, !scope.is_empty(), "{argv:?}");
+                assert_eq!(target, SkillTargetArg::All, "{argv:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn parses_every_target_value_with_and_without_global() {
+        let values = [
+            ("all", SkillTargetArg::All),
+            ("claude", SkillTargetArg::Claude),
+            ("agents", SkillTargetArg::Agents),
+        ];
+        for action in ["install", "uninstall"] {
+            for (value, expected) in values {
+                let local = parsed(&["skill", action, "--target", value]);
+                assert_eq!(local, (action, false, expected));
+                // Flag order must not matter, and `=` syntax works too.
+                let global = parsed(&["skill", action, &format!("--target={value}"), "-g"]);
+                assert_eq!(global, (action, true, expected));
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_an_invalid_or_missing_target_value() {
+        for action in ["install", "uninstall"] {
+            for argv in [
+                vec!["skill", action, "--target", "cursor"],
+                vec!["skill", action, "-g", "--target", "Claude Code"],
+                vec!["skill", action, "--target", ""],
+                vec!["skill", action, "--target"],
+            ] {
+                assert!(Harness::try_parse_from(&argv).is_err(), "{argv:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn target_arg_selects_targets_in_install_order() {
+        assert_eq!(SkillTargetArg::All.targets(), &SkillTarget::ALL);
+        assert_eq!(SkillTargetArg::Claude.targets(), &[SkillTarget::Claude]);
+        assert_eq!(SkillTargetArg::Agents.targets(), &[SkillTarget::Agents]);
+    }
+
+    // ── TargetResults ────────────────────────────────────────────────────
+
+    /// Both targets with fake destinations.
+    fn both_dests() -> Vec<(SkillTarget, PathBuf)> {
+        SkillTarget::ALL
+            .into_iter()
+            .map(|t| {
+                (
+                    t,
+                    PathBuf::from(format!("/x/{}/skills/apvm-cli", t.dir_name())),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn target_results_try_every_target_after_a_failure() {
+        let mut seen = Vec::new();
+        let results = TargetResults::run(&both_dests(), |target, dest| {
+            seen.push((target, dest.to_path_buf()));
+            match target {
+                SkillTarget::Claude => Err(Error::Skill("boom".to_string())),
+                SkillTarget::Agents => Ok(()),
+            }
+        });
+
+        assert_eq!(
+            seen,
+            both_dests(),
+            "every target must be attempted in order"
+        );
+        assert_eq!(results.failed_targets(), vec![SkillTarget::Claude]);
+        let err = results.into_result("install").unwrap_err().to_string();
+        assert!(
+            err.contains("Could not install the skill for 1 of 2 target(s): Claude Code"),
+            "{err}"
+        );
+        assert!(!err.contains("other agents"), "{err}");
+    }
+
+    #[test]
+    fn target_results_name_every_failed_target() {
+        let results: TargetResults<()> =
+            TargetResults::run(&both_dests(), |_, _| Err(Error::Skill("boom".to_string())));
+        let err = results.into_result("remove").unwrap_err().to_string();
+        assert!(
+            err.contains("Could not remove the skill for 2 of 2 target(s): Claude Code, other agents (.agents)"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn target_results_succeed_when_every_target_succeeds() {
+        let results = TargetResults::run(&both_dests(), |_, _| Ok(()));
+        assert!(results.failed_targets().is_empty());
+        assert!(results.into_result("install").is_ok());
+    }
+
+    #[test]
+    fn target_results_of_no_targets_succeed() {
+        let results: TargetResults<()> = TargetResults::run(&[], |_, _| unreachable!());
+        assert!(results.into_result("install").is_ok());
+    }
+
+    // ── output lines ─────────────────────────────────────────────────────
+
+    #[test]
+    fn output_lines_name_the_target_and_destination() {
+        let dest = Path::new("/p/.agents/skills/apvm-cli");
+        let target = SkillTarget::Agents;
+
+        assert_eq!(
+            installed_line(target, dest, 3),
+            format!(
+                "other agents (.agents): installed 3 file(s) to {} (bundled with apvm {CURRENT_VERSION})",
+                dest.display()
+            )
+        );
+        assert_eq!(
+            uninstalled_line(target, dest, UninstallOutcome::Removed),
+            "other agents (.agents): removed /p/.agents/skills/apvm-cli"
+        );
+        assert_eq!(
+            uninstalled_line(SkillTarget::Claude, dest, UninstallOutcome::NotInstalled),
+            "Claude Code: the skill is not installed at /p/.agents/skills/apvm-cli — nothing to do."
+        );
+        assert_eq!(
+            failure_line(target, dest, &Error::Skill("refused".to_string())),
+            "other agents (.agents): /p/.agents/skills/apvm-cli — Skill error: refused"
+        );
+    }
+
+    #[test]
+    fn scope_text_per_scope() {
+        assert_eq!(scope_text(true), "globally");
+        assert_eq!(scope_text(false), "for this project");
     }
 
     #[test]
@@ -442,6 +765,64 @@ mod tests {
     fn resolution_reports_a_missing_home() {
         let no_home = || Err(Error::Skill("no home".to_string()));
         assert!(resolve_dest_with(SkillTarget::Agents, true, no_home, failing_cwd).is_err());
+    }
+
+    // ── resolve_dests_with ───────────────────────────────────────────────
+
+    #[test]
+    fn resolve_dests_lists_each_target_for_global_scope_without_the_cwd() {
+        let resolved = resolve_dests_with(
+            &SkillTarget::ALL,
+            true,
+            || Ok(PathBuf::from("/home/u")),
+            failing_cwd,
+        )
+        .unwrap();
+        assert_eq!(
+            resolved,
+            ResolvedDests {
+                dests: vec![
+                    (
+                        SkillTarget::Claude,
+                        PathBuf::from("/home/u/.claude/skills/apvm-cli")
+                    ),
+                    (
+                        SkillTarget::Agents,
+                        PathBuf::from("/home/u/.agents/skills/apvm-cli")
+                    ),
+                ],
+                local_cwd: None,
+            }
+        );
+    }
+
+    #[test]
+    fn resolve_dests_uses_the_cwd_for_local_scope() {
+        let resolved = resolve_dests_with(
+            &[SkillTarget::Agents],
+            false,
+            || Ok(PathBuf::from("/home/u")),
+            || Ok(PathBuf::from("/proj")),
+        )
+        .unwrap();
+        assert_eq!(
+            resolved,
+            ResolvedDests {
+                dests: vec![(
+                    SkillTarget::Agents,
+                    PathBuf::from("/proj/.agents/skills/apvm-cli")
+                )],
+                local_cwd: Some(PathBuf::from("/proj")),
+            }
+        );
+    }
+
+    #[test]
+    fn resolve_dests_fails_on_an_unreadable_cwd_or_missing_home() {
+        let home = || Ok(PathBuf::from("/home/u"));
+        assert!(resolve_dests_with(&SkillTarget::ALL, false, home, failing_cwd).is_err());
+        let no_home = || Err(Error::Skill("no home".to_string()));
+        assert!(resolve_dests_with(&SkillTarget::ALL, true, no_home, failing_cwd).is_err());
     }
 
     // ── detect_global_installations_in ───────────────────────────────────

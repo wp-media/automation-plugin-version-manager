@@ -956,37 +956,62 @@ apvm wp run -g qa -y -- cache flush             # may write: -y without a termin
 
 ---
 
-### `apvm skill <SUBCMD> [-g|--global]`
+### `apvm skill <SUBCMD> [-g|--global] [--target all|claude|agents]`
 
-Installs or removes **this very skill** (`apvm-cli`) as a
-[Claude Code skill](https://code.claude.com/docs/en/skills). Mostly for
-humans setting up a machine or project — but run it if the user asks.
+Installs or removes **this very skill** (`apvm-cli`) as an
+[agent skill](https://agentskills.io/specification), for Claude Code and
+other agents. Mostly for humans setting up a machine or project — but run it
+if the user asks.
 
-| Subcommand  | Effect on `./.claude/skills/apvm-cli/` (default) or `~/.claude/skills/apvm-cli/` (`-g`/`--global`) |
-|-------------|------------------------------------------------------------------------------|
+| `--target` (default `all`) | Project (default)           | Global (`-g`/`--global`)    | Read by |
+|----------------------------|-----------------------------|-----------------------------|---------|
+| `claude`                   | `./.claude/skills/apvm-cli/` | `~/.claude/skills/apvm-cli/` | Claude Code |
+| `agents`                   | `./.agents/skills/apvm-cli/` | `~/.agents/skills/apvm-cli/` | Codex, OpenCode, Gemini CLI, GitHub Copilot |
+| `all`                      | both of the above           | both of the above           | all of them |
+
+| Subcommand  | Effect on each selected target directory |
+|-------------|------------------------------------------|
 | `install`   | Write the skill there (directories created, existing install or symlink replaced; a directory without `SKILL.md` is refused) |
-| `uninstall` | Remove exactly that directory — parents and other skills are never touched   |
+| `uninstall` | Remove exactly that directory — parents and other skills are never touched |
 
 Behavior notes:
 
 - The skill files are **embedded in the binary at compile time** — the
   command is fully self-contained (no network, works offline) and the
-  installed skill always matches the binary version exactly.
-- A project `install` outside a git repository prints a **warning** but still
-  installs (informational only).
-- `install` **refuses** (exit 1, nothing written) to replace a directory
-  without a `SKILL.md` — move or delete it manually. A symlink there (even
-  dangling) is replaced by a real copy; its target is never touched.
-- `uninstall` succeeds (exit 0) when the skill is not installed — idempotent.
-  It **refuses** (exit 1) to remove a path that is a symlink, a file, or a
-  directory without a `SKILL.md`, telling you to delete it manually.
+  installed skill always matches the binary version exactly. Every target
+  gets the same bytes.
+- Each target is reported on its own line (`Claude Code: …`,
+  `other agents (.agents): …`). **Every** selected target is tried, even after
+  one fails; the command then exits 1 with
+  `Could not install|remove the skill for N of M target(s): <labels>`.
+- A project `install` outside a git repository prints one **warning** but
+  still installs (informational only).
+- `install` **refuses** (that target fails, nothing written there) to replace
+  a directory without a `SKILL.md` — move or delete it manually. A symlink
+  there (even dangling) is replaced by a real copy; its target is never
+  touched.
+- `uninstall` succeeds (exit 0) for a target where the skill is not
+  installed (`nothing to do`) — idempotent. It **refuses** (that target fails)
+  to remove a path that is a symlink, a file, or a directory without a
+  `SKILL.md`, telling you to delete it manually.
+- **Duplicates:** OpenCode reads both `~/.claude/skills` and
+  `~/.agents/skills`, and GitHub Copilot reads both `.claude/skills` and
+  `.agents/skills` in a project, so they may list `apvm-cli` twice (identical
+  content). To keep one copy, install with `--target claude` or
+  `--target agents`, or `apvm skill uninstall --target <the other>`.
+- If `~/.agents/skills` (the **parent**) is a symlink to `~/.claude/skills`,
+  both targets are the same directory: `--target agents` then also changes the
+  Claude Code copy (and vice versa).
 
 ```sh
-apvm skill install              # this project (./.claude/skills/apvm-cli)
-apvm skill install -g           # all projects (~/.claude/skills/apvm-cli)
-apvm skill uninstall            # remove from this project
-apvm skill uninstall --global   # remove the all-projects installation
-apvm --verbose skill install    # also list the embedded files
+apvm skill install                      # this project, both targets
+apvm skill install -g                   # all projects (~/.claude and ~/.agents)
+apvm skill install --target claude      # this project, Claude Code only
+apvm skill install -g --target agents   # all projects, other agents only
+apvm skill uninstall                    # remove both from this project
+apvm skill uninstall --global           # remove both all-projects copies
+apvm skill uninstall --target agents    # remove only ./.agents/skills/apvm-cli
+apvm --verbose skill install            # also list the embedded files
 ```
 
 ---
@@ -1013,9 +1038,11 @@ For an unsupported `(os, arch)` pair, the command tells you to install from
 source: `cargo install --path crates/cli`.
 
 When the **global** Claude Code skill (`~/.claude/skills/apvm-cli/`) is
-installed, a successful update also refreshes it (via the new binary's
-`skill install --global`; non-fatal — a failure only warns). Project-local
-copies are not touched: re-run `apvm skill install` inside each project.
+installed, a successful update also refreshes the global skill (via the new
+binary's `skill install --global`, which writes every default target:
+`~/.claude/skills/apvm-cli/` and `~/.agents/skills/apvm-cli/`; non-fatal — a
+failure only warns). Project-local copies are not touched: re-run
+`apvm skill install` inside each project.
 
 A successful run also records the checked version and timestamp in
 `~/.apvm/update-check.json`, keeping the background update notice (see
@@ -1033,7 +1060,7 @@ Removes the `apvm` binary and its containing `bin/` directory
 (`~/.claude/skills/apvm-cli/`, `~/.agents/skills/apvm-cli/`) (non-fatal: a refusal —
 symlink, stray file, no `SKILL.md` — only warns). Does **not** remove
 `config.json`, the cache, or **project-local** skills
-(`./.claude/skills/apvm-cli` in individual repos) — remove those per project
+(`./.claude/skills/apvm-cli`, `./.agents/skills/apvm-cli` in individual repos) — remove those per project
 with `apvm skill uninstall` *before* uninstalling the binary.
 
 - **Unix:** `unlink(2)` — kernel keeps the inode alive until the process exits.

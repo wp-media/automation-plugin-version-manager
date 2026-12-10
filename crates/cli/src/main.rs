@@ -85,7 +85,7 @@ enum Commands {
     Group(GroupArgs),
     /// Manage plugins on the inventory's sites over SSH: list, check, install, activate, deactivate, remove, ownership, any WP-CLI command
     Wp(WpArgs),
-    /// Install or remove the Claude Code skill for apvm (project-local or global)
+    /// Install or remove the apvm agent skill (Claude Code and other agents; project-local or global)
     Skill(SkillArgs),
     /// Update apvm to the latest version
     Update,
