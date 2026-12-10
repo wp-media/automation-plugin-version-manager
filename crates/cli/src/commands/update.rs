@@ -1166,7 +1166,10 @@ mod tests {
         assert_eq!(missing_target_hint(&[Agents], &[Claude, Agents]), None);
     }
 
-    /// The two global skill directories under `home`.
+    /// The two global skill directories under `home`. Output assertions
+    /// must build the expected path text from these with `.display()`:
+    /// `join` inserts the platform separator (`\` on Windows), so a
+    /// hardcoded `/h/.claude/...` would not match there.
     fn global_dirs(home: &Path) -> (PathBuf, PathBuf) {
         (
             home.join(".claude/skills/apvm-cli"),
@@ -1375,12 +1378,12 @@ mod tests {
         assert_eq!(
             refresh_report_lines(&plan, Some(&Ok(()))),
             vec![
-                Line::Success("Claude Code: refreshed /h/.claude/skills/apvm-cli".to_string()),
-                Line::Dim(
-                    "other agents (.agents): /h/.agents/skills/apvm-cli is not an \
-                     apvm-installed skill (symlink) — not refreshed"
-                        .to_string()
-                ),
+                Line::Success(format!("Claude Code: refreshed {}", claude.display())),
+                Line::Dim(format!(
+                    "other agents (.agents): {} is not an apvm-installed skill \
+                     (symlink) — not refreshed",
+                    agents.display()
+                )),
             ]
         );
     }
@@ -1408,15 +1411,18 @@ mod tests {
     #[test]
     fn report_without_a_refresh_lists_only_skipped_targets() {
         let (_, agents) = global_dirs(Path::new("/h"));
-        let plan = plan_refresh(&[(Agents, agents)], all_are(SkillDirStatus::NoManifest));
+        let plan = plan_refresh(
+            &[(Agents, agents.clone())],
+            all_are(SkillDirStatus::NoManifest),
+        );
 
         assert_eq!(
             refresh_report_lines(&plan, None),
-            vec![Line::Dim(
-                "other agents (.agents): /h/.agents/skills/apvm-cli is not an \
-                 apvm-installed skill (no SKILL.md) — not refreshed"
-                    .to_string()
-            )]
+            vec![Line::Dim(format!(
+                "other agents (.agents): {} is not an apvm-installed skill \
+                 (no SKILL.md) — not refreshed",
+                agents.display()
+            ))]
         );
         assert_eq!(refresh_report_lines(&empty_plan(), None), vec![]);
     }
@@ -1426,11 +1432,11 @@ mod tests {
         let (claude, agents) = global_dirs(Path::new("/h"));
         assert_eq!(
             refreshed_line(Claude, &claude),
-            "Claude Code: refreshed /h/.claude/skills/apvm-cli"
+            format!("Claude Code: refreshed {}", claude.display())
         );
         assert_eq!(
             refreshed_line(Agents, &agents),
-            "other agents (.agents): refreshed /h/.agents/skills/apvm-cli"
+            format!("other agents (.agents): refreshed {}", agents.display())
         );
     }
 
