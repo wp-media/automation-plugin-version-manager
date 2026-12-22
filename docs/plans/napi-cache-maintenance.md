@@ -1,6 +1,6 @@
 # NAPI cache maintenance — parity with `apvm cache`
 
-Status: **Phases 1–3.1 implemented** (Phases 1, 2 and 3 audited; cumulative audit of 1–3.1 done, its fixes committed in `21f4c13`; Phase 4 version bump done, awaiting CI) · Target version: **3.3.0** (from 3.2.0; the site-deployment plan moved to 3.4.0) · Author: Sandy Figueroa
+Status: **done, released in 3.3.0** (2026-10-10 UTC) (Phases 1, 2 and 3 audited; cumulative audit of 1–3.1 done, its fixes committed in `21f4c13`) · Target version: **3.3.0** (from 3.2.0; the site-deployment plan moved to 3.4.0) · Author: Sandy Figueroa
 
 ---
 

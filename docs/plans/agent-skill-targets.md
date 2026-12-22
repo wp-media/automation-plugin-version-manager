@@ -1,6 +1,6 @@
 # Agent skill targets — install the `apvm-cli` skill for every agent, not only Claude Code
 
-Status: **implemented** (2026-12-09): P1.1–P3 merged into `develop`; P4 cross-agent check recorded in §4. Ships in 3.5.0, alongside [build-sources](build-sources.md) (no separate version bump).
+Status: **done, released in 3.5.0** (implemented 2026-12-09, released 2026-12-22 UTC): P1.1–P3 merged into `develop`; P4 cross-agent check recorded in §4. Shipped alongside [build-sources](build-sources.md) (no separate version bump).
 
 ---
 
@@ -54,7 +54,7 @@ Status: **implemented** (2026-12-09): P1.1–P3 merged into `develop`; P4 cross-
 |---|---|
 | An agent rejects/mis-parses `when_to_use`/`allowed-tools` (F4). | Codex and OpenCode accept them (§4). Gemini CLI/Copilot not checked: a rejection there → D4 follow-up plan. |
 | Duplicate listing (F5; Codex across scopes, §4). | Identical content; `--target` or uninstalling one scope keeps one. Documented in SKILL.md and both READMEs. |
-| 3.4.0→3.5.0 creates `~/.agents/skills/apvm-cli` for users who had the global Claude copy. | Intended one-time migration; D7 guarantees it never deletes foreign data. To be listed in the 3.5.0 GitHub release notes ([build-sources P4](build-sources.md#p4--release-350--xs--easy--depends-p11p37); the repo keeps no changelog). |
+| 3.4.0→3.5.0 creates `~/.agents/skills/apvm-cli` for users who had the global Claude copy. | Intended one-time migration; D7 guarantees it never deletes foreign data. Listed in the 3.5.0 GitHub release notes ([build-sources P4](build-sources.md#p4--release-350--xs--easy--depends-p11p37); the repo keeps no changelog). |
 | D6 hint repeats every update for users who removed a target on purpose. | One dim line, accepted. Revisit if users complain. |
 | User symlinked `~/.agents/skills` (the **parent**) → `~/.claude/skills`: both targets are the same dir. | Targets run sequentially, result is one valid copy; `apvm uninstall` groups both paths and removes the dir once. Documented in SKILL.md/READMEs. |
 | User symlinked `~/.agents/skills/apvm-cli` → the `.claude` copy; uninstall removes `.claude` and refuses the link → dangling. | D7: next install replaces the dangling link; update reports it and never writes there; uninstall's refusal tells the user to delete the link. |
