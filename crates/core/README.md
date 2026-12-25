@@ -120,6 +120,9 @@ use apvm_core::Apvm;
 // Synchronous constructor (uses only config token)
 let apvm = Apvm::new(config)?;
 
+// The same for async code (never blocks the runtime)
+let apvm = Apvm::new_async(config).await?;
+
 // Async constructor (resolves token from env/gh CLI)
 let apvm = Apvm::new_with_token_resolution(config).await?;
 
@@ -127,6 +130,8 @@ let apvm = Apvm::new_with_token_resolution(config).await?;
 apvm.has_token();            // bool
 apvm.token_source();         // Option<&str>
 ```
+
+The async constructors wait at most 10 s for a missing cache that another process has locked (the first build then creates it), and need a runtime with I/O and time enabled; `Apvm::new` waits without a limit.
 
 ### `Apvm::download_release()`
 
@@ -180,7 +185,7 @@ When using `new_with_token_resolution`, the token is resolved in this order:
 1. `config.github_token` (explicit)
 2. `GITHUB_TOKEN` environment variable
 3. `GH_TOKEN` environment variable
-4. `gh auth token` command ([gh CLI](https://cli.github.com/) ≥ 2.17.0)
+4. `gh auth token` command ([gh CLI](https://cli.github.com/) ≥ 2.17.0), killed and skipped after 10 s
 5. gh CLI config file (`~/.config/gh/hosts.yml`)
 
 Implemented in `git::token::resolve_github_token()`.

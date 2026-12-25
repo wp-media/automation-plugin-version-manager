@@ -91,7 +91,9 @@ impl Apvm {
     /// `createWithTokenResolution()` instead.
     ///
     /// This method is async because the underlying HTTP client (octocrab)
-    /// requires a Tokio runtime during initialization.
+    /// requires a Tokio runtime during initialization. It waits at most 10 s
+    /// for a missing cache that another process has locked; the first build
+    /// then creates it.
     ///
     /// # Arguments
     ///
@@ -131,11 +133,11 @@ impl Apvm {
         let rust_config = resolve_config(env, config);
         let call = teardown::begin_call(env)?;
         // Octocrab (HTTP client) requires a Tokio runtime during
-        // initialization, which is why creation is async. It runs on the
-        // blocking pool (still inside the runtime): opening the cache may
-        // wait for a repair running meanwhile.
+        // initialization, which is why creation is async. It runs in a task
+        // of its own because octocrab panics on a token that cannot be an
+        // HTTP header: the task turns that into a rejection.
         env.spawn_future(call.run(async move {
-            let inner = tokio::task::spawn_blocking(move || apvm_core::Apvm::new(rust_config))
+            let inner = tokio::spawn(apvm_core::Apvm::new_async(rust_config))
                 .await
                 .map_err(|join| {
                     napi::Error::new(
@@ -161,7 +163,8 @@ impl Apvm {
     /// 5. gh CLI config file (`~/.config/gh/hosts.yml`)
     ///
     /// This method is async because it may need to execute `gh auth token`
-    /// as a subprocess.
+    /// as a subprocess, killed and skipped after 10 s. The wait for a locked
+    /// cache is limited as in `create()`.
     ///
     /// # Arguments
     ///

@@ -92,6 +92,8 @@ const apvm = await Apvm.create({
 
 > **Why is `create()` async?** The underlying HTTP client ([octocrab](https://docs.rs/octocrab/0.54)) requires a [Tokio](https://docs.rs/tokio/1) runtime during initialization.
 
+Both factory methods wait at most 10 s for a missing cache that another process has locked; the first build then creates it.
+
 #### `Apvm.createWithTokenResolution(config?): Promise<Apvm>`
 
 Creates an instance with automatic GitHub token resolution. Tries these sources in order:
@@ -99,7 +101,7 @@ Creates an instance with automatic GitHub token resolution. Tries these sources 
 1. `githubToken` field in the config (if provided)
 2. `GITHUB_TOKEN` environment variable
 3. `GH_TOKEN` environment variable
-4. `gh auth token` command ([gh CLI](https://cli.github.com/) ≥ 2.17.0)
+4. `gh auth token` command ([gh CLI](https://cli.github.com/) ≥ 2.17.0), killed and skipped after 10 s
 5. gh CLI config file (`~/.config/gh/hosts.yml`)
 
 ```ts
