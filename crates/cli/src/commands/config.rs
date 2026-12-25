@@ -10,9 +10,11 @@
 //! apvm config path                # Show config file path
 //! ```
 
+use std::path::Path;
+
 use clap::{Args, Subcommand};
 
-use apvm_config::ConfigKey;
+use apvm_config::{ConfigFile, ConfigKey};
 use apvm_core::config_io::{load_config_file_raw, save_config_file};
 
 use crate::defaults;
@@ -157,6 +159,7 @@ fn set_value(key: &str, value: &str, paths: &Paths) -> apvm_core::Result<()> {
         clean_value
     };
     println!("Set '{}' = {}", key, display);
+    warn_if_exposed(&config_file, paths.config_file());
 
     Ok(())
 }
@@ -203,9 +206,61 @@ fn unset_value(key: &str, paths: &Paths) -> apvm_core::Result<()> {
             key,
             default_for_key(key)
         );
+        warn_if_exposed(&config_file, paths.config_file());
     }
 
     Ok(())
+}
+
+/// Print a warning on stderr when [`exposure_warning`] has one.
+fn warn_if_exposed(saved: &ConfigFile, path: &Path) {
+    if let Some(message) = exposure_warning(saved, path) {
+        status::warn(&message);
+    }
+}
+
+/// The warning due after a save that could not make the file private: it
+/// belongs to another user, or its file system ignores modes.
+///
+/// # Arguments
+///
+/// * `saved` - What was saved
+/// * `path` - Where; its real mode is read
+///
+/// # Returns
+///
+/// The message, which never holds the token. `None` when no token is stored,
+/// only the owner has access, or the mode is unknown (always on Windows).
+fn exposure_warning(saved: &ConfigFile, path: &Path) -> Option<String> {
+    saved.get(ConfigKey::Token)?;
+    let mode = file_mode(path).filter(|mode| is_shared(*mode))?;
+    Some(format!(
+        "Other users may be able to read the GitHub token in '{}': apvm could not make the file private (mode {mode:04o})",
+        path.display()
+    ))
+}
+
+/// Whether a Unix mode gives the group or others any access.
+fn is_shared(mode: u32) -> bool {
+    mode & 0o077 != 0
+}
+
+/// Permission bits of the regular file at `path`, symlinks followed; `None` if
+/// it is something else or cannot be read.
+#[cfg(unix)]
+fn file_mode(path: &Path) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let metadata = std::fs::metadata(path).ok()?;
+    metadata
+        .is_file()
+        .then(|| metadata.permissions().mode() & 0o777)
+}
+
+/// Windows and others have no Unix mode.
+#[cfg(not(unix))]
+fn file_mode(_path: &Path) -> Option<u32> {
+    None
 }
 
 /// Show the config file path.
@@ -361,5 +416,46 @@ mod tests {
     #[test]
     fn validate_key_unknown() {
         assert!(validate_key("bad-key").is_err());
+    }
+
+    #[test]
+    fn a_mode_is_shared_when_the_group_or_others_have_any_access() {
+        for private in [0o600, 0o400, 0o700] {
+            assert!(!is_shared(private), "{private:o}");
+        }
+        for shared in [0o640, 0o604, 0o644, 0o620, 0o777] {
+            assert!(is_shared(shared), "{shared:o}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_stored_token_in_a_shared_file_is_warned_about() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let set_mode = |mode| {
+            std::fs::set_permissions(file.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let mut with_token = ConfigFile::default();
+        with_token.set(ConfigKey::Token, "ghp_ABCDEFGHIJKLMNOP".to_string());
+        let mut without_token = ConfigFile::default();
+        without_token.set(ConfigKey::Cache, "false".to_string());
+
+        set_mode(0o644);
+        assert_eq!(exposure_warning(&without_token, file.path()), None);
+        assert_eq!(
+            exposure_warning(&with_token, file.path()),
+            Some(format!(
+                "Other users may be able to read the GitHub token in '{}': apvm could not make the file private (mode 0644)",
+                file.path().display()
+            ))
+        );
+
+        set_mode(0o600);
+        assert_eq!(exposure_warning(&with_token, file.path()), None);
+        // Not a regular file, or no file at all: nothing to say.
+        assert_eq!(exposure_warning(&with_token, Path::new("/dev/null")), None);
+        assert_eq!(exposure_warning(&with_token, Path::new("/no/such")), None);
     }
 }

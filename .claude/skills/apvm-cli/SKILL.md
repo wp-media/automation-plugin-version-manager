@@ -74,7 +74,7 @@ Binary path (after install): `~/.apvm/bin/apvm`. Version in this repo: **3.5.0**
 | Path                       | Purpose                                     |
 |----------------------------|---------------------------------------------|
 | `~/.apvm/`                 | APVM home                                   |
-| `~/.apvm/config.json`      | Configuration file                          |
+| `~/.apvm/config.json`      | Configuration file (saved as `0600` wherever the system allows it, else `config set`/`unset` warn `Other users may be able to read the GitHub token in …`) |
 | `~/.apvm/update-check.json`| Background update-notifier state (throttle) |
 | `~/.apvm/cache/`           | Default artifact cache store (SQLite)       |
 | `~/.apvm/inventory.json`   | Site inventory: servers, sites, groups (`0600`; `APVM_INVENTORY` overrides) |

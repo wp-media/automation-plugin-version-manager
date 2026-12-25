@@ -378,7 +378,7 @@ builds use the cache again.
 
 ## Config Command
 
-Manages the APVM configuration file (`~/.apvm/config.json`).
+Manages the APVM configuration file (`~/.apvm/config.json`). It can hold a token, so a save makes it private (`0600` on Linux and macOS) wherever the system allows it, else `set`/`unset` warn on stderr that other users may read the token. If the file is hard-linked, its other names keep the old content.
 
 ```sh
 # Show all current settings
