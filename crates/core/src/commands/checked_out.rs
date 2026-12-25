@@ -135,7 +135,7 @@ fn override_pinned_version(
 /// # Errors
 ///
 /// [`Error::Io`] / [`Error::Build`] when collecting fails.
-fn deliver(
+pub(crate) fn deliver(
     workspace: &BuildWorkspace,
     artifacts: Vec<ProducedArtifact>,
     delivery: Delivery<'_>,

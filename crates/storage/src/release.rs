@@ -19,8 +19,8 @@ use crate::fsx;
 use crate::lock::StoreLock;
 use crate::paths;
 use crate::store::{
-    ArtifactStore, case_variants, check_record_filename, record_dir, validate_artifact_inputs,
-    write_dir,
+    ArtifactStore, case_variants, check_record_filename, copy_into_store, record_dir,
+    validate_artifact_inputs, write_dir,
 };
 use crate::types::{
     ReleaseMetadata, SourceArtifact, StoreReleaseResult, StoredArtifact, StoredRelease,
@@ -98,7 +98,7 @@ impl ArtifactStore {
                     records.push((asset.target_name.clone(), digest));
                 }
                 None => {
-                    let digest = fsx::copy_file_hashed(&asset.path, &dest)?;
+                    let digest = copy_into_store(&asset.path, &dest)?;
                     newly_stored.push(asset.target_name.clone());
                     records.push((asset.target_name.clone(), digest));
                 }

@@ -59,7 +59,7 @@ Status: **decided** (2026-12-24), not started. Target **3.6.0**, together with [
 | D1 | E11 uses `find_header_version_span` on the whole file, decoded with `from_utf8_lossy`. | One parser for reading and rewriting; the first `Version:` line wins, as in WordPress. |
 | D2 | E10: a saved config is always `0600` on Unix, also if it was `0640`, for the public `save_config` too. A read-only file is still refused. Directory modes stay. | It holds a token. `~/.apvm` is shared with `bin/` and `cache/`. |
 | D3 | E10: where an atomic replace is impossible (dangling symlink, `EBUSY`, no write access to the directory), write in place as today, then set `0600`. | These setups work today (F3). |
-| D4 | Detached cache work never touches a path the caller knows: cache-to-output copies move into the build's own future, and the store reads from a private copy. | An "abandoned" flag cannot close it alone: between checking it and renaming, the caller may already have written its new zip. This needs no new `apvm-storage` API. Price: one more copy of the zips. Tried: F7's case then caches the right zip. |
+| D4 | Detached cache work never touches a path the caller knows: cache-to-output copies move into the build's own future, and the store reads from a private copy, or from the cache for reused files. | An "abandoned" flag cannot close it alone: between checking it and renaming, the caller may already have written its new zip. This needs no new `apvm-storage` API (only a guard, see P1.5). Price: one more copy of the zips. Tried: F7's case then caches the right zip. |
 | D5 | Core gets one field, `limits: BuildLimits { build, step }` (`Option<Duration>` each, `None` = no limit), on `BuildRequest` and `WarmRequest`. Rust callers cancel by dropping the future (documented). | One place for the defaults. |
 | D6 | The signal is read by our own code with `addEventListener`. | F11. |
 | D7 | Codes `BuildCancelled` and `BuildTimedOut` (with `err.timeoutMs`, and `err.step`: the step's name, or `null` for the build limit). `AbortSignal.timeout()` gives `BuildCancelled`. Install code: `build_timed_out`. | #2 asks to tell them apart from a failed build. |
@@ -143,18 +143,20 @@ J phases not named share no file with these. J3 waits for P2.3.
 
 ### P1.5 — Detached cache work is harmless
 
-- **Files:** `core/src/commands/cache.rs`, `core/src/commands/build.rs` (call sites).
-- **Do:**
-  - `fast_path_lookup_and_copy`, `reuse_and_copy`, `reuse_release_assets`: the `spawn_blocking` closure only looks up and returns paths inside the cache (what `deliver = false` does today). After `.await`, the function itself creates the output directory and copies, synchronously, like `deliver()` in `checked_out.rs`. Same fallbacks as today when a copy fails.
-  - `store_build`, `store_release`: for a delivering build, first copy the delivered zips synchronously into a new temp directory (`apvm-store-…`), pass those paths, and move the `TempDir` into the closure. If that copy fails: the "could not be stored" warning. A warm needs no copy: its files are in its own workspace, and if that disappears the store fails without a record.
-- **Tests** (hold `.apvm.lock` through a second file handle): drop a build waiting to store, build another commit into the same directory, release the lock → the first commit's cache entry holds the first zip; the same for a release; a dropped warm leaves no record; no `apvm-store-*` directory left. Existing cache tests pass unedited.
+- **Rule:** a cache record is only made from bytes no other build can change, never from the output directory.
+- **Files:** `core/src/commands/{cache,build,checked_out}.rs`, `storage/src/{store,release}.rs`.
+- **Built:**
+  - Lookups (`spawn_blocking`) only return the stored record; the build's own future copies to the output directory, with the same fallbacks as before.
+  - `FilesToStore` holds what a write reads. New files: a private copy (`apvm-store-…` temp directory, owned by the write task), taken from the workspace **before** delivery or from the downloaded bytes. Reused files: their path in the cache. A warm reads its own temp directory in place.
+  - A reused file that left the cache or was resized is left out with a warning (`only partly in the artifact cache`); a failed copy gives the "could not be stored" warning.
+  - Storage guard: `store` and `store_release` refuse a source that is the destination itself, so a damaged cached file is never recorded as healthy.
 - **Done:** no `spawn_blocking` closure in `commands/` receives the output directory.
 
 ### P1.6 — Deliver, then cache
 
 - **Files:** `core/src/commands/{build,cache}.rs`, `core/src/lib.rs`, `core/src/cache_status.rs`.
-- **Do:** `BuildCommand::produce` (new, `pub(crate)`) does everything up to delivery and returns the output plus `Option<StoreJob>`: P1.5's private copy, metadata and store. Only delivering builds have one; a warm still stores inside `produce`, since its workspace must outlive the write. `StoreJob::finish(reporter)` stores, waiting at most `CACHE_WRITE_WAIT` (60 s), then warns: `this build is still being written to the artifact cache; it may not be cached`. `execute` = `produce` + `finish` (public, unchanged for its callers). `Apvm::run` calls the two itself. `close_async` waits at most 10 s.
-- **Edge cases:** an error from `produce` still closes the store off the async thread; a failed store stays a warning.
+- **Do:** `BuildCommand::produce` (new, `pub(crate)`) does everything up to delivery and returns the output plus `Option<StoreJob>`: P1.5's `FilesToStore`, metadata and store. Only delivering builds have one; a warm still stores inside `produce`, since its workspace must outlive the write. `StoreJob::finish(reporter)` stores, waiting at most `CACHE_WRITE_WAIT` (60 s), then warns: `this build is still being written to the artifact cache; it may not be cached`. `execute` = `produce` + `finish` (public, unchanged for its callers). `Apvm::run` calls the two itself. `close_async` waits at most 10 s.
+- **Edge cases:** an error from `produce` still closes the store off the async thread; a failed store stays a warning. When the 60 s wait gives up, the CLI ends about 2 s later, so the private copy can be left in the temp directory: this phase must remove or sweep `apvm-store-*`.
 - **Tests:** lock held → `Ok`, one warning, and the entry appears once the lock is released (take the wait as a parameter); a normal build is cached when `build()` returns.
 
 ### P2.1A — Build limit

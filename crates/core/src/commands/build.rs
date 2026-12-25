@@ -8,8 +8,8 @@ use crate::build::progress::{BuildEvent, BuildPhase, BuildStep, ProgressReporter
 use crate::build::{ArtifactOrigin, BuildResult, ProducedArtifact};
 use crate::cache_status::CacheStatus;
 use crate::commands::build_target::BuildTarget;
-use crate::commands::cache;
-use crate::commands::checked_out::{self, CheckedOut, Delivery, build_checked_out};
+use crate::commands::cache::{self, FilesToStore, ReleaseReuseOutcome, ReuseOutcome};
+use crate::commands::checked_out::{self, CheckedOut, Delivery, build_checked_out, deliver};
 use crate::commands::checkout::{checkout_resolved_on, unpinned_fork};
 use crate::commands::from_repo;
 use crate::commands::local_build::{self, LocalOrigin, LocalSource};
@@ -1687,7 +1687,7 @@ impl<'a> BuildCommand<'a> {
         let cacheable = target.caches(&resolved);
         let caching = cacheable && self.caching_enabled(request);
         let keys = cache::variant_keys(builder, &variants);
-        let (reused, to_build) = if let (true, Some(store)) = (caching, self.store.clone()) {
+        let reuse = if let (true, Some(store)) = (caching, self.store.clone()) {
             reporter.report(&BuildEvent::PhaseStarted {
                 phase: BuildPhase::Cache,
                 message: format!("Checking cache for v{resolved_version} @ {commit_short}"),
@@ -1705,13 +1705,24 @@ impl<'a> BuildCommand<'a> {
             reporter.report(&BuildEvent::PhaseCompleted {
                 phase: BuildPhase::Cache,
             });
-            (outcome.reused, outcome.to_build)
+            outcome
         } else {
-            (Vec::new(), keys)
+            ReuseOutcome {
+                to_build: keys,
+                ..ReuseOutcome::default()
+            }
         };
+        let ReuseOutcome {
+            reused,
+            in_cache,
+            to_build,
+        } = reuse;
 
         // Records a source version rewrite when it happens in the build path.
         let mut version_override: Option<VersionOverride> = None;
+
+        // The files for the cache write below; empty when nothing is stored.
+        let mut files = FilesToStore::default();
 
         // Build only the variants not served from the cache (if any).
         let mut artifacts = reused;
@@ -1737,12 +1748,12 @@ impl<'a> BuildCommand<'a> {
             let build_variant_strs: Vec<&str> =
                 to_build.iter().filter_map(|k| k.as_deref()).collect();
 
-            // Rewrite a pinned version into the source, build (untrusted
-            // code without credentials), then deliver: to output_dir, or
-            // when warming kept in the (still-live) workspace so the
-            // best-effort warm below can copy them into the cache; their
-            // paths are re-pointed to the cache afterwards. Origin stays
-            // `Built`.
+            // Rewrite a pinned version into the source and build (untrusted
+            // code without credentials). The artifacts stay in the (still
+            // live) workspace until the cache write has its own copy: once in
+            // output_dir, another build may replace them. Warming never
+            // delivers them; their paths are re-pointed to the cache
+            // afterwards. Origin stays `Built`.
             let spec = CheckedOut {
                 workspace: &workspace,
                 builder,
@@ -1750,14 +1761,18 @@ impl<'a> BuildCommand<'a> {
                 pinned: request.version.is_some(),
                 strip_credentials: target.strips_credentials(&resolved),
             };
+            let keep = Delivery::KeepInWorkspace;
+            let built = build_checked_out(&spec, &build_variant_strs, keep, reporter).await?;
+            version_override = built.version_override;
+            if cacheable && self.store.is_some() {
+                files = FilesToStore::of_workspace(&built.artifacts, warm_cache);
+            }
             let delivery = if warm_cache {
-                Delivery::KeepInWorkspace
+                keep
             } else {
                 Delivery::Output(output_dir)
             };
-            let built = build_checked_out(&spec, &build_variant_strs, delivery, reporter).await?;
-            version_override = built.version_override;
-            artifacts.extend(built.artifacts);
+            artifacts.extend(deliver(&workspace, built.artifacts, delivery)?);
         }
 
         // Workspace is automatically cleaned up when it goes out of scope.
@@ -1798,7 +1813,7 @@ impl<'a> BuildCommand<'a> {
             let stored = cache::store_build(
                 store,
                 output.to_build_metadata(&request.project),
-                output.to_source_artifacts(),
+                files.reusing(in_cache),
                 reporter,
             )
             .await;
@@ -2268,8 +2283,7 @@ impl<'a> BuildCommand<'a> {
         // which still need downloading (full hit, partial, or full miss —
         // mirroring the build cache).
         let caching = self.store.is_some() && !no_cache;
-        let (cached, to_download_names) = if let (true, Some(store)) = (caching, self.store.clone())
-        {
+        let reuse = if let (true, Some(store)) = (caching, self.store.clone()) {
             reporter.report(&BuildEvent::PhaseStarted {
                 phase: BuildPhase::Cache,
                 message: format!("Checking cache for release '{tag}'"),
@@ -2286,10 +2300,18 @@ impl<'a> BuildCommand<'a> {
             reporter.report(&BuildEvent::PhaseCompleted {
                 phase: BuildPhase::Cache,
             });
-            (outcome.cached, outcome.to_download)
+            outcome
         } else {
-            (Vec::new(), requested_names)
+            ReleaseReuseOutcome {
+                to_download: requested_names,
+                ..ReleaseReuseOutcome::default()
+            }
         };
+        let ReleaseReuseOutcome {
+            cached,
+            in_cache,
+            to_download: to_download_names,
+        } = reuse;
 
         // Warming delivers nothing to the output directory: freshly downloaded
         // assets land in a throwaway temp dir just long enough for the cache to
@@ -2326,6 +2348,8 @@ impl<'a> BuildCommand<'a> {
             .collect();
 
         let mut artifacts: Vec<ProducedArtifact> = Vec::with_capacity(matched_assets.len());
+        // The files for the cache write below; stays empty without a cache.
+        let mut files = FilesToStore::default();
 
         // Cache-origin artifacts: copied into output_dir by the reuse helper
         // for a normal download, or referenced in place in the cache when
@@ -2377,9 +2401,15 @@ impl<'a> BuildCommand<'a> {
                 let (asset_name, bytes) = download_result?;
 
                 // Warming writes to the temp dir; a normal download to the
-                // output dir (both are `download_dir`).
+                // output dir (both are `download_dir`), where another build
+                // may replace it: the cache write gets its own copy.
                 let dest = download_dir.join(&asset_name);
-                std::fs::write(&dest, &bytes).map_err(|e| {
+                let saved = if self.store.is_some() {
+                    files.save_download(&asset_name, &bytes, &dest, warm_cache)
+                } else {
+                    std::fs::write(&dest, &bytes)
+                };
+                saved.map_err(|e| {
                     Error::Build(format!("Failed to write asset '{}': {e}", dest.display()))
                 })?;
 
@@ -2462,22 +2492,13 @@ impl<'a> BuildCommand<'a> {
             metadata.version = storable_version(&output.result.version);
             metadata.prerelease = release.prerelease;
             metadata.draft = release.draft;
-            // `variant_id` is left `None`: release assets are cached by
+            // The files carry no `variant_id`: release assets are cached by
             // filename (the variant is encoded in the filename, e.g.
             // `backwpup-pro-en-5.6.8.zip`), and `store_release` ignores it. The
             // delivered `output` artifacts still carry the resolved variant for
             // provenance display.
-            let assets: Vec<SourceArtifact> = output
-                .result
-                .artifacts
-                .iter()
-                .map(|a| SourceArtifact {
-                    variant_id: None,
-                    path: a.path.clone(),
-                    target_name: a.filename.clone(),
-                })
-                .collect();
-            let stored = cache::store_release(store, metadata, assets, reporter).await;
+            let files = files.reusing(in_cache);
+            let stored = cache::store_release(store, metadata, files, reporter).await;
             if warm_cache && let Some(stored) = stored {
                 repoint_to_cache(&mut output.result.artifacts, &stored.assets);
             }
@@ -4783,5 +4804,417 @@ mod tests {
             matches!(event, BuildEvent::PhaseStarted { message, .. } if *message == cloning)
         });
         assert!(announced, "the clone message names the target's URL");
+    }
+
+    // =========================================================================
+    // A stopped build's detached cache write is harmless
+    // =========================================================================
+
+    /// Start `build`, run `meanwhile` once its cache write waits (the cache
+    /// must be locked), then drop the build.
+    async fn stop_once_built(
+        build: impl AsyncFnOnce(&dyn ProgressReporter) -> Result<BuildOutput>,
+        meanwhile: impl FnOnce(),
+    ) {
+        // Nothing is awaited between this event and the cache write, so
+        // whoever sees it finds the build waiting for the write.
+        let built = tokio::sync::Notify::new();
+        let reporter = crate::ClosureReporter::new(|event| {
+            if matches!(event, BuildEvent::BuildSucceeded { .. }) {
+                built.notify_one();
+            }
+        });
+        tokio::select! {
+            biased;
+            result = build(&reporter) => {
+                panic!("ended although the cache is locked: {:?}", result.map(|o| o.commit));
+            }
+            () = built.notified() => meanwhile(),
+        }
+    }
+
+    /// A `test` project over [`crate::git::testutil::make_remote_repo`] and
+    /// an open cache, for builds stopped while their cache write waits.
+    struct StoppableBuilds {
+        origin: TempDir,
+        cache: TempDir,
+        out: TempDir,
+        store: Arc<ArtifactStore>,
+        registry: ProjectRegistry,
+        config: Config,
+        github: GitHubClient,
+    }
+
+    impl StoppableBuilds {
+        /// The origin, an empty cache and an empty output directory.
+        fn new() -> Self {
+            Self::with_builder(Box::new(SourceBuilder))
+        }
+
+        /// [`Self::new`], built with `builder`.
+        fn with_builder(builder: Box<dyn Builder>) -> Self {
+            use crate::git::testutil::{file_url, make_remote_repo};
+            let origin = make_remote_repo();
+            let cache = TempDir::new().unwrap();
+            let mut project = single_output_project("test", builder);
+            project.repo_url = file_url(&origin);
+            let mut registry = ProjectRegistry::new();
+            registry.register(project);
+            Self {
+                store: Arc::new(ArtifactStore::open(cache.path()).unwrap()),
+                config: Config::new(cache.path().to_path_buf()),
+                github: GitHubClient::anonymous().unwrap(),
+                out: TempDir::new().unwrap(),
+                origin,
+                cache,
+                registry,
+            }
+        }
+
+        /// Commit `content` to the origin; the commit's SHA.
+        fn commit(&self, content: &str) -> String {
+            crate::git::testutil::commit_change(self.origin.path(), content, "2025-05-01T10:00:00")
+        }
+
+        /// Clone and build `commit` into the shared output directory (or
+        /// warm the cache with it).
+        async fn build(
+            &self,
+            commit: &str,
+            reporter: &dyn ProgressReporter,
+            warm_cache: bool,
+        ) -> Result<BuildOutput> {
+            let store = Some(Arc::clone(&self.store));
+            let cmd = BuildCommand::new(&self.github, &self.registry, &self.config, store);
+            let project = self.registry.get("test").unwrap();
+            let request = BuildRequest::new("test", format!("commit:{commit}"), self.out.path())
+                .version(Some("1.0.0".to_string()));
+            let resolved = ResolvedRef {
+                input: format!("commit:{commit}"),
+                source: RefSource::Commit(commit.to_string()),
+                git_ref: commit.to_string(),
+                commit_sha: Some(commit.to_string()),
+                fork: None,
+            };
+            let target = BuildTarget::registry(project);
+            cmd.run_clone_build(&request, project, &target, resolved, reporter, warm_cache)
+                .await
+        }
+
+        /// Start building `commit`, run `meanwhile` once its cache write
+        /// waits (the cache must be locked), then drop the build.
+        async fn stop_while_storing(
+            &self,
+            commit: &str,
+            warm_cache: bool,
+            meanwhile: impl FnOnce(),
+        ) {
+            let build = async |reporter: &dyn ProgressReporter| {
+                self.build(commit, reporter, warm_cache).await
+            };
+            stop_once_built(build, meanwhile).await;
+        }
+
+        /// The cached zip of `commit`, if there is a healthy one.
+        fn cached(&self, commit: &str) -> Option<String> {
+            let build = self
+                .store
+                .find_by_commit("test", "1.0.0", commit)
+                .unwrap()?;
+            Some(std::fs::read_to_string(&build.artifacts[0].path).unwrap())
+        }
+
+        /// The `plugin.zip` in the shared output directory.
+        fn delivered(&self) -> String {
+            std::fs::read_to_string(self.out.path().join("plugin.zip")).unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stopped_build_caches_its_own_zip_not_the_next_builds() {
+        use crate::commands::cache::testutil::{
+            detached_work_ended, lock_cache, private_copies_of, private_copy_removed,
+            unique_content,
+        };
+        let builds = StoppableBuilds::new();
+        let (first, second) = (unique_content("first"), unique_content("second"));
+        let first_commit = builds.commit(&first);
+        let second_commit = builds.commit(&second);
+
+        let lock = lock_cache(builds.cache.path());
+        builds
+            .stop_while_storing(&first_commit, false, || {
+                assert_eq!(builds.delivered(), first);
+                assert_eq!(private_copies_of(&first).len(), 1, "the store's copy");
+            })
+            .await;
+        builds
+            .stop_while_storing(&second_commit, false, || {
+                assert_eq!(builds.delivered(), second);
+            })
+            .await;
+        drop(lock);
+        detached_work_ended(&builds.store, 1).await;
+
+        assert_eq!(builds.cached(&first_commit), Some(first.clone()));
+        assert_eq!(builds.cached(&second_commit), Some(second.clone()));
+        assert_eq!(builds.delivered(), second, "the output is left alone");
+        private_copy_removed(&first).await;
+        private_copy_removed(&second).await;
+    }
+
+    #[tokio::test]
+    async fn a_stopped_warm_leaves_no_record() {
+        // Its files are in its own workspace, removed when it was dropped.
+        use crate::commands::cache::testutil::{
+            detached_work_ended, lock_cache, private_copies_of, unique_content,
+        };
+        let builds = StoppableBuilds::new();
+        let content = unique_content("warm");
+        let commit = builds.commit(&content);
+
+        let lock = lock_cache(builds.cache.path());
+        let no_copy = || assert!(private_copies_of(&content).is_empty());
+        builds.stop_while_storing(&commit, true, no_copy).await;
+        drop(lock);
+        detached_work_ended(&builds.store, 1).await;
+
+        assert_eq!(builds.cached(&commit), None);
+        assert!(builds.store.list_builds(None, None).unwrap().is_empty());
+        assert_eq!(std::fs::read_dir(builds.out.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_build_served_from_the_cache_makes_no_private_copy() {
+        // Its store only refreshes the record, so there is nothing to copy.
+        use crate::commands::cache::testutil::{
+            detached_work_ended, lock_cache, private_copies_of, unique_content,
+        };
+        let builds = StoppableBuilds::new();
+        let content = unique_content("reused");
+        let commit = builds.commit(&content);
+        builds.build(&commit, &NullReporter, false).await.unwrap();
+        assert!(private_copies_of(&content).is_empty(), "removed once built");
+
+        let lock = lock_cache(builds.cache.path());
+        builds
+            .stop_while_storing(&commit, false, || {
+                assert_eq!(builds.delivered(), content);
+                assert!(private_copies_of(&content).is_empty());
+                std::fs::write(builds.out.path().join("plugin.zip"), "a later build").unwrap();
+            })
+            .await;
+        drop(lock);
+        detached_work_ended(&builds.store, 1).await;
+
+        assert_eq!(builds.cached(&commit), Some(content));
+        assert_eq!(builds.delivered(), "a later build");
+    }
+
+    /// Packages the checked-out `f` file as `free.zip` and `pro.zip`.
+    struct TwoVariantBuilder;
+
+    impl Builder for TwoVariantBuilder {
+        fn version_requirement(&self) -> VersionRequirement {
+            VersionRequirement::Required
+        }
+        fn variants(&self) -> Vec<crate::build::plugins::BuildVariant> {
+            ["free", "pro"]
+                .map(|id| crate::build::plugins::BuildVariant {
+                    id,
+                    name: id,
+                    description: id,
+                })
+                .to_vec()
+        }
+        fn setup_commands(&self) -> Vec<BuildStep> {
+            vec![]
+        }
+        fn build_commands(&self, _: &BuildContext, _: &str, variants: &[&str]) -> Vec<BuildStep> {
+            variants
+                .iter()
+                .map(|v| BuildStep::new("package", format!("cp f {v}.zip")))
+                .collect()
+        }
+        fn artifacts(
+            &self,
+            _: &BuildContext,
+            _: &str,
+            variants: &[&str],
+        ) -> crate::Result<Vec<BuildArtifact>> {
+            Ok(variants
+                .iter()
+                .map(|v| BuildArtifact {
+                    variant_id: Some((*v).to_string()),
+                    source_path: format!("{v}.zip"),
+                    target_name: format!("{v}.zip"),
+                })
+                .collect())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_partly_reused_build_never_caches_what_another_build_delivered() {
+        // `free` is reused, `pro` built. While the cache write waits, `free`
+        // leaves the cache and another build delivers both names.
+        use crate::commands::cache::testutil::{detached_work_ended, lock_cache, unique_content};
+        let builds = StoppableBuilds::with_builder(Box::new(TwoVariantBuilder));
+        let content = unique_content("partly-reused");
+        let commit = builds.commit(&content);
+        let src = TempDir::new().unwrap();
+        let free = src.path().join("free.zip");
+        std::fs::write(&free, "cached free").unwrap();
+        let source = apvm_storage::BuildSource::Commit(commit.clone());
+        let seeded = builds
+            .store
+            .store(
+                &BuildMetadata::new("test", "1.0.0", source, commit.as_str(), None),
+                &[SourceArtifact {
+                    variant_id: Some("free".to_string()),
+                    path: free,
+                    target_name: "free.zip".to_string(),
+                }],
+            )
+            .unwrap();
+        let cached_free = seeded.build.artifacts[0].path.clone();
+
+        let lock = lock_cache(builds.cache.path());
+        builds
+            .stop_while_storing(&commit, false, || {
+                let out = |name: &str| builds.out.path().join(name);
+                let delivered = |name| std::fs::read_to_string(out(name)).unwrap();
+                assert_eq!(delivered("free.zip"), "cached free");
+                assert_eq!(delivered("pro.zip"), content);
+                std::fs::write(out("free.zip"), "another build").unwrap();
+                std::fs::write(out("pro.zip"), "another build").unwrap();
+                std::fs::remove_file(&cached_free).unwrap();
+            })
+            .await;
+        drop(lock);
+        detached_work_ended(&builds.store, 1).await;
+
+        assert!(!cached_free.exists(), "not stored again from the output");
+        let build = &builds.store.list_builds(None, None).unwrap()[0];
+        let pro = build.artifact(Some("pro")).expect("the new variant");
+        assert_eq!(std::fs::read_to_string(&pro.path).unwrap(), content);
+    }
+
+    /// Provides every `.zip` asset of a release.
+    struct ReleaseBuilder;
+
+    impl Builder for ReleaseBuilder {
+        fn version_requirement(&self) -> VersionRequirement {
+            VersionRequirement::Embedded
+        }
+        fn setup_commands(&self) -> Vec<BuildStep> {
+            vec![]
+        }
+        fn build_commands(&self, _: &BuildContext, _: &str, _: &[&str]) -> Vec<BuildStep> {
+            vec![]
+        }
+        fn artifacts(
+            &self,
+            _: &BuildContext,
+            _: &str,
+            _: &[&str],
+        ) -> crate::Result<Vec<BuildArtifact>> {
+            Ok(vec![])
+        }
+        fn matches_release_asset(&self, asset_name: &str) -> bool {
+            asset_name.ends_with(".zip")
+        }
+    }
+
+    /// GitHub's JSON for release `v1.0.0` of `test/repo` with `plugin.zip`.
+    fn release_json() -> String {
+        let api = "https://api.github.com/repos/test/repo/releases";
+        serde_json::json!({
+            "url": format!("{api}/1"),
+            "html_url": "https://github.com/test/repo/releases/tag/v1.0.0",
+            "assets_url": format!("{api}/1/assets"),
+            "upload_url": format!("{api}/1/assets"),
+            "id": 1,
+            "node_id": "R1",
+            "tag_name": "v1.0.0",
+            "target_commitish": "main",
+            "draft": false,
+            "prerelease": false,
+            "assets": [{
+                "url": format!("{api}/assets/77"),
+                "browser_download_url": "https://github.com/test/repo/plugin.zip",
+                "id": 77,
+                "node_id": "A77",
+                "name": "plugin.zip",
+                "state": "uploaded",
+                "content_type": "application/zip",
+                "size": 5,
+                "download_count": 0,
+                "created_at": "2025-01-01T00:00:00Z",
+                "updated_at": "2025-01-01T00:00:00Z",
+            }],
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn a_reused_release_never_caches_what_another_build_delivered() {
+        // The real download pipeline against a fake GitHub, the asset cached.
+        // While the cache write waits, the asset leaves the cache and another
+        // build delivers the same name.
+        use crate::commands::cache::testutil::{detached_work_ended, lock_cache};
+        let (cache, out) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let store = Arc::new(ArtifactStore::open(cache.path()).unwrap());
+        let file = out.path().join("plugin.zip");
+        std::fs::write(&file, "asset").unwrap();
+        let asset = SourceArtifact {
+            variant_id: None,
+            path: file.clone(),
+            target_name: "plugin.zip".to_string(),
+        };
+        let seeded = store
+            .store_release(&ReleaseMetadata::new("test", "v1.0.0"), &[asset])
+            .unwrap();
+        let cached = seeded.release.assets[0].path.clone();
+        std::fs::remove_file(&file).unwrap();
+        let mut registry = ProjectRegistry::new();
+        let mut project = single_output_project("test", Box::new(ReleaseBuilder));
+        project.has_releases = true;
+        registry.register(project);
+        let project = registry.get("test").unwrap();
+        let target = BuildTarget::registry(project);
+        let config = Config::new(cache.path().to_path_buf());
+        let json = release_json();
+        let route = "/repos/test/repo/releases/tags/v1.0.0";
+        let github = crate::github::fake::client_routes(&[(route, 200, &json)]);
+        let cmd = BuildCommand::new(&github, &registry, &config, Some(Arc::clone(&store)));
+        let holders = Arc::strong_count(&store);
+
+        let lock = lock_cache(cache.path());
+        let download = async |reporter: &dyn ProgressReporter| {
+            let (tag, input, dir) = ("v1.0.0", "release:v1.0.0", out.path());
+            cmd.download_release(
+                project,
+                &target,
+                tag,
+                input,
+                None,
+                &[],
+                dir,
+                false,
+                false,
+                reporter,
+            )
+            .await
+        };
+        stop_once_built(download, || {
+            assert_eq!(std::fs::read(&file).unwrap(), b"asset", "delivered");
+            std::fs::write(&file, "another build").unwrap();
+            std::fs::remove_file(&cached).unwrap();
+        })
+        .await;
+        drop(lock);
+        detached_work_ended(&store, holders).await;
+
+        assert!(!cached.exists(), "not stored again from the output");
     }
 }

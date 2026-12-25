@@ -367,6 +367,81 @@ async fn partial_reuse_builds_only_missing_variants() {
     assert_eq!(origin_of(&build3, Some("pro")), ArtifactOrigin::Cache);
 }
 
+/// The file called `name` somewhere under `dir`.
+fn find_file(dir: &Path, name: &str) -> Option<std::path::PathBuf> {
+    std::fs::read_dir(dir).ok()?.flatten().find_map(|entry| {
+        let path = entry.path();
+        if path.is_dir() {
+            return find_file(&path, name);
+        }
+        (entry.file_name() == name).then_some(path)
+    })
+}
+
+/// A cached file damaged while the build that reuses it waits to store must
+/// not be recorded as healthy: the build warns, and the next one builds the
+/// file again instead of delivering the damaged one.
+#[tokio::test]
+async fn a_cached_file_damaged_while_the_store_waits_is_built_again() {
+    let repo = init_repo();
+    let cache = tempfile::tempdir().unwrap();
+    let store_dir = cache.path().join("store");
+    let apvm = apvm_for(repo.path(), &store_dir, "multi", Box::new(MultiBuilder));
+    let request = |out: &Path, variants: &[&str]| {
+        BuildRequest::new("multi", "branch:main", out)
+            .version(Some("2.0.0".to_string()))
+            .variants(variants.iter().map(|v| v.to_string()).collect())
+    };
+    let out = tempfile::tempdir().unwrap();
+    apvm.build(request(out.path(), &["free"]), &NullReporter)
+        .await
+        .expect("cache free");
+    let cached_free = find_file(&store_dir, "free.zip").expect("cached free");
+
+    // Another process holds the store lock until the file is damaged.
+    let lock = std::fs::File::open(store_dir.join(".apvm.lock")).expect("lock file");
+    lock.lock().expect("hold the store lock");
+    let built = tokio::sync::Notify::new();
+    let warnings = std::sync::Mutex::new(Vec::new());
+    let reporter = ClosureReporter::new(|event| match event {
+        BuildEvent::BuildSucceeded { .. } => built.notify_one(),
+        BuildEvent::Warning(message) => warnings.lock().unwrap().push(message.clone()),
+        _ => {}
+    });
+    let damage = async {
+        built.notified().await;
+        // Let the write get past its own checks, up to the lock.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        std::fs::write(&cached_free, "cut").expect("damage the cached file");
+        lock.unlock().expect("release the store lock");
+    };
+    let (partial, ()) = tokio::join!(
+        apvm.build(request(out.path(), &["free", "pro"]), &reporter),
+        damage
+    );
+    let partial = partial.expect("the build itself succeeds");
+    assert_eq!(origin_of(&partial, Some("free")), ArtifactOrigin::Cache);
+    let read = |name: &str| std::fs::read_to_string(out.path().join(name)).unwrap();
+    assert_eq!(read("free.zip"), "free-2.0.0");
+    assert_eq!(
+        *warnings.lock().unwrap(),
+        ["this build is only partly in the artifact cache; removed from it meanwhile: free.zip"]
+    );
+
+    let next = apvm
+        .build(request(out.path(), &["free", "pro"]), &NullReporter)
+        .await
+        .expect("next build");
+    assert_eq!(origin_of(&next, Some("free")), ArtifactOrigin::Built);
+    assert_eq!(read("free.zip"), "free-2.0.0");
+    assert_eq!(read("pro.zip"), "pro-2.0.0");
+    let healed = apvm
+        .build(request(out.path(), &["free", "pro"]), &NullReporter)
+        .await
+        .expect("healed build");
+    assert!(healed.from_cache(), "the next build healed the entry");
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // warm_cache: same pipeline, delivers nothing to an output directory
 // ─────────────────────────────────────────────────────────────────────────────
