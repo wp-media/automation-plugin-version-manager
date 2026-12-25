@@ -10,7 +10,7 @@ Status: **decided** (2026-12-24). Target **3.6.0**, together with [build-cancel-
 - Warnings and hints also go into one optional key, `notices`, the same for every command. What has no JSON form is one short rule (D16).
 - **Default output does not change by a byte.** One exception: with no home directory, a clean error (exit 1; status queries 2, one-site `wp run` 255) replaces today's panic (exit 101).
 - **Guarantee:** the compiler refuses a new command without a JSON path, and a test runs the real binary: one successful JSON run per command, found by walking the command tree.
-- No new dependency. 24 small phases, up to 3 workers in parallel, no file shared between lanes of a wave.
+- No new dependency. 25 small phases, up to 3 workers in parallel, no file shared between lanes of a wave.
 
 ## 1. Inventory
 
@@ -123,7 +123,7 @@ What they print as text or on stderr that their document **lacks**:
 
 **`--help`/`--version`:** `--help --json` and `--json help <cmd>` → help document; `--version --json` → version document. `help <cmd> --json` is refused by clap ("unrecognized subcommand '--json'"): it gives an error document. Documented.
 
-**Limits, documented:** a panic (a bug, exit 101) or a signal gives no document. `apvm <secret>` with no command repeats the secret, as `config` is not involved. `config set cache-dir <secret>` shows it, as it is a valid path. A `wp` change refused with `confirmation_required` does not hold the plan: `--dry-run --json` gives it.
+**Limits, documented:** a panic (a bug, exit 101) or a signal gives no document. `apvm <secret>` with no command repeats the secret, as `config` is not involved. `config set cache-dir <secret>` shows it, as it is a valid path. A `wp` change that ends before its report (`confirmation_required`, aborted, `build_failed`, `not_approved`) does not hold the plan: `--dry-run --json` gives it.
 
 ## 4. Documents (the contract)
 
@@ -231,7 +231,8 @@ Limit: a new *line of text* in an existing command cannot be detected automatica
 | J0.3 | Share the fake server of the tests | XS | easy | none | all but J1.5 |
 | J1.1A | Notices: mechanism, `server`/`site`/`group` | S | medium | none | J0.1–J0.3, J1.4 |
 | J1.1B | Notices: `wp` | S | medium | J1.1A | J0.1–J0.3, J1.4 |
-| J1.2A | Global flag and dispatch, with `list` | M | medium | J0.2, J1.1B | J0.3, J1.4 |
+| J1.1C | Notices: hints on how to fix a problem | S | medium | J1.1B | J0.1–J0.3, J1.4 |
+| J1.2A | Global flag and dispatch, with `list` | M | medium | J0.2, J1.1C | J0.3, J1.4 |
 | J1.2B | Entry point in each module | XS | easy | J1.2A | J0.3, J1.4 |
 | J1.3 | Argument errors, help, version | S | medium | J1.2B | J0.3, J1.4 |
 | J1.4 | Documented contract | S | easy | none | all but J7 |
@@ -257,7 +258,7 @@ Limit: a new *line of text* in an existing command cannot be detected automatica
 
 | Wave | Lane 1 | Lane 2 | Lane 3 |
 |---|---|---|---|
-| 1 | J0.1 → J0.2 → BC P1.4 | J1.1A → J1.1B | BC P1.1 → P1.2 → P1.3 → P1.5 → P1.6 |
+| 1 | J0.1 → J0.2 → BC P1.4 | J1.1A → J1.1B → J1.1C | BC P1.1 → P1.2 → P1.3 → P1.5 → P1.6 |
 | 2 | J1.2A → J1.2B → J1.3 → J1.5 | J0.3 → J1.4 | BC P2.1A → P2.1B → P2.1C → P2.2A |
 | 3 | J4.1 → J4.2 | J2.1 → J2.2 | BC P2.2B → P2.3 → J3 |
 | 4 | J4.3 → J4.4 → J4.5 | J6 → J2.3 | BC P2.4 → P2.5A → P2.5B |
@@ -295,6 +296,12 @@ J1.5 starts once J0.3 is merged. Rule if the order changes: one lane at a time o
 - **Files:** `wp/{list,status,run,lifecycle,install}.rs` and their tests.
 - **Do:** print documents through `show`; `start_log` → `run_log_unavailable`, `finish_log` → `run_log_incomplete` (G7). In `run_with`, a failure before the report adds `run_log` (path unescaped; the stderr line stays) and the run's own `RunNotes.warnings` as notices (G6). `--ver` ignored joins `RunNotes.warnings` as `version_ignored` (G8): `prepare` has its own console, so a notice there would be lost.
 - **Tests:** a log directory that cannot be created, for a read and for a change; `confirmation_required` holds `run_log`; `--quiet` still prints nothing; documents without notices are byte-identical (existing tests).
+
+### J1.1C — Notices: hints
+- **Files:** `commands/inventory.rs`, `wp/{list,status,run,lifecycle}.rs` and their tests.
+- **Why:** advice printed for people is an output too (D16), but no document holds it: the remedy after an `Error:` line, `diagnose: …` for a site that cannot be reached, `recover: …` after a failed health check.
+- **Do:** note each as kind `hint` before the document is shown: remedies in `print_json_failure`, `diagnose` and `recover` where the report is printed. Reuse the functions that make the text, so both say the same. One notice per distinct hint. What reaches stderr today stays as it is.
+- **Tests:** a broken inventory, an unreachable site (read, status, change, `wp run`), a failed health check; text output unchanged; a document without advice unchanged.
 
 ### J1.2A — Global flag and dispatch, with `list`
 - **Files:** `main.rs`, `status.rs`, `commands/{mod,inventory,list}.rs`, new `commands/json.rs`; `pub` on `json()` in `commands/{server,site,group}.rs`; test edits below.
@@ -413,6 +420,7 @@ J1.5 starts once J0.3 is merged. Rule if the order changes: one lane at a time o
 - **Files:** `wp/install.rs`, `wp/install/build.rs`, `wp/lifecycle.rs`, `wp/lifecycle/json.rs`, `wp/install/tests.rs`, `tests/cli_json/wp.rs`.
 - **Do:** carry the inspected zips in `RunNotes` and print `packages` in plan and result, for `install` only (`skip_serializing_if` elsewhere, so other lifecycle documents do not change). For a build, list the declared plugin and variant with `source: "build"`; `version` and `file` are null when not built (dry run, or nothing to do). `build`: `BuildEngine::bind` has the finished `BuiltPackages` (`output()`, `packages()`), but `apply` drops them, so copy what the document needs in `bind` and hand it over through a new `Engine` method with an empty default, like `take_log_notes`. Reuse J3's body. Collect the build's warnings as J3 does.
 - **Tests:** zip, build, both, dry run; a build with J3's fixture on `Lab`; a failed build keeps its notices; exact documents of `activate` unchanged.
+- **Also:** a failed build holds the `reference` notice of J3; a build that finished and was then declined at the second question still reports the build.
 
 ### J7 — Close the gate, final docs
 - **Files:** `main.rs`, `commands/json.rs`, `tests/cli_json/*`, `references/json.md`, README, `SKILL.md`, `CLAUDE.md`, this plan.
