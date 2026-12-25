@@ -13,6 +13,14 @@
 //!   treat **every** failure as a cache miss (or a skipped warm). A cache
 //!   problem must never fail a build whose artifacts are otherwise fine.
 //!
+//! # Detached work
+//!
+//! A blocking task outlives a dropped build, so it never gets a path the
+//! caller can write to: lookups return paths inside the cache and the build's
+//! own future copies them out, and a store reads [`FilesToStore`], which never
+//! come from the output directory. So a stopped or parallel build can neither
+//! overwrite another build's output late nor cache it under its own commit.
+//!
 //! # `deliver` (build) vs. warm-only
 //!
 //! The reuse helpers take a `deliver` flag. When `true` (a normal build) a
@@ -27,8 +35,9 @@ use std::sync::Arc;
 
 use apvm_storage::{
     ArtifactStore, BuildMetadata, LookupKey, LookupRequest, LookupResult, ReleaseMetadata,
-    SourceArtifact, StoredBuild, StoredRelease,
+    SourceArtifact, StoredArtifact, StoredBuild, StoredRelease,
 };
+use tempfile::TempDir;
 
 use crate::build::plugins::Builder;
 use crate::build::progress::{BuildEvent, ProgressReporter};
@@ -131,50 +140,52 @@ pub(crate) async fn fast_path_lookup_and_copy(
     output_dir: PathBuf,
     deliver: bool,
 ) -> Option<FastPathHit> {
-    let task = tokio::task::spawn_blocking(move || -> std::io::Result<Option<FastPathHit>> {
+    let required = keys.clone();
+    let task = tokio::task::spawn_blocking(move || {
         let mut request = LookupRequest::new(&project, LookupKey::Commit(&commit));
         if let Some(v) = &version {
             request = request.version(v);
         }
-        request = request.require_variants(&keys);
+        request = request.require_variants(&required);
 
-        let hit = match store.lookup_build(&request) {
-            Ok(LookupResult::Hit(hit)) => hit,
+        match store.lookup_build(&request) {
+            Ok(LookupResult::Hit(hit)) => Some(hit.build),
             Ok(LookupResult::Miss(reason)) => {
                 tracing::debug!(commit = %commit, ?reason, "cache miss (fast path)");
-                return Ok(None);
+                None
             }
             Err(e) => {
                 tracing::warn!(error = %e, "cache lookup failed; treating as miss");
-                return Ok(None);
+                None
             }
-        };
-
-        let artifacts = collect_variants(&hit.build, &keys, &output_dir, deliver)?;
-        Ok(Some(FastPathHit {
-            commit: hit.build.commit.clone(),
-            version: hit.build.version.clone(),
-            artifacts,
-        }))
+        }
     });
 
-    match task.await {
-        Ok(Ok(hit)) => hit,
-        Ok(Err(e)) => {
-            tracing::warn!(error = %e, "failed to copy cached artifacts; rebuilding");
-            None
-        }
+    let build = task.await.unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "cache task failed; rebuilding");
+        None
+    })?;
+    // Copied here, not in the task above: see the module's "Detached work".
+    match collect_variants(&build, &keys, &output_dir, deliver) {
+        Ok(artifacts) => Some(FastPathHit {
+            commit: build.commit,
+            version: build.version,
+            artifacts,
+        }),
         Err(e) => {
-            tracing::warn!(error = %e, "cache task failed; rebuilding");
+            tracing::warn!(error = %e, "failed to copy cached artifacts; rebuilding");
             None
         }
     }
 }
 
 /// Outcome of post-checkout partial-reuse planning + copy.
+#[derive(Default)]
 pub(crate) struct ReuseOutcome {
     /// Cache-origin artifacts already copied into the output directory.
     pub reused: Vec<ProducedArtifact>,
+    /// The same artifacts as the cache holds them.
+    pub in_cache: Vec<StoredArtifact>,
     /// Variant keys still needing a build.
     pub to_build: Vec<Option<String>>,
 }
@@ -199,66 +210,327 @@ pub(crate) async fn reuse_and_copy(
     output_dir: PathBuf,
     deliver: bool,
 ) -> ReuseOutcome {
-    let fallback = keys.clone();
-    let task = tokio::task::spawn_blocking(move || {
-        let build = match store.find_by_commit(&project, &version, &commit) {
-            Ok(Some(build)) => build,
-            Ok(None) => {
-                return ReuseOutcome {
-                    reused: Vec::new(),
-                    to_build: keys,
-                };
+    let task =
+        tokio::task::spawn_blocking(move || store.find_by_commit(&project, &version, &commit));
+    let build = match task.await {
+        Ok(Ok(build)) => build,
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "cache lookup failed; building all variants");
+            None
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "cache reuse task failed; building all variants");
+            None
+        }
+    };
+    match build {
+        // Copied here, not in the task above: see the module's "Detached work".
+        Some(build) => reuse_variants(&build, keys, &output_dir, deliver),
+        None => ReuseOutcome {
+            to_build: keys,
+            ..ReuseOutcome::default()
+        },
+    }
+}
+
+/// Split `keys` into the variants reused from the cached `build` (copied into
+/// `output_dir` with `deliver`, else referenced in place) and those to build:
+/// absent ones, and those whose copy fails (e.g. the cache was cleaned since
+/// the lookup).
+fn reuse_variants(
+    build: &StoredBuild,
+    keys: Vec<Option<String>>,
+    output_dir: &Path,
+    deliver: bool,
+) -> ReuseOutcome {
+    let mut outcome = ReuseOutcome::default();
+    // Only a delivering build needs the output directory; warming never
+    // writes there.
+    if deliver && let Err(e) = std::fs::create_dir_all(output_dir) {
+        tracing::warn!(error = %e, "failed to prepare output dir; building all variants");
+        outcome.to_build = keys;
+        return outcome;
+    }
+    for key in keys {
+        let Some(artifact) = build.artifact(key.as_deref()) else {
+            outcome.to_build.push(key);
+            continue;
+        };
+        match hand_out(artifact, output_dir, deliver) {
+            Ok(path) => {
+                outcome.reused.push(cache_artifact(artifact, path));
+                outcome.in_cache.push(artifact.clone());
             }
             Err(e) => {
-                tracing::warn!(error = %e, "cache lookup failed; building all variants");
-                return ReuseOutcome {
-                    reused: Vec::new(),
-                    to_build: keys,
-                };
+                tracing::warn!(error = %e, variant = ?key, "failed to copy cached variant; rebuilding it");
+                outcome.to_build.push(key);
+            }
+        }
+    }
+    outcome
+}
+
+/// Where the caller finds a cached file: its copy in `output_dir` (which must
+/// exist) with `deliver`, else the file inside the cache.
+///
+/// # Errors
+///
+/// The copy's error, e.g. when the cached file is gone.
+fn hand_out(
+    artifact: &StoredArtifact,
+    output_dir: &Path,
+    deliver: bool,
+) -> std::io::Result<PathBuf> {
+    if !deliver {
+        return Ok(artifact.path.clone());
+    }
+    let dest = output_dir.join(&artifact.filename);
+    std::fs::copy(&artifact.path, &dest)?;
+    Ok(dest)
+}
+
+/// The files a cache write reads. None is ever read from the output directory:
+/// another build may replace a file there at any moment.
+///
+/// Collecting never fails: a private copy that cannot be made is reported by
+/// the write as "could not be stored".
+#[derive(Default)]
+pub(crate) struct FilesToStore {
+    /// Made by this run, at paths only this run writes.
+    made: Vec<SourceArtifact>,
+    /// Reused from the cache, read there.
+    reused: Vec<StoredArtifact>,
+    /// Holds the private copies among `made`; removed on drop.
+    copies: Option<TempDir>,
+    /// Why a private copy failed.
+    failure: Option<String>,
+}
+
+impl FilesToStore {
+    /// Read `made` in place, without a copy: only for files in a directory
+    /// private to this run (a warm's), never the output directory. If they
+    /// disappear, the write fails without a record.
+    fn private_in_place(made: Vec<SourceArtifact>) -> Self {
+        Self {
+            made,
+            ..Self::default()
+        }
+    }
+
+    /// Freshly built `artifacts` still in the build's workspace: read in
+    /// place when warming (the workspace outlives the write), else copied,
+    /// since they are about to be moved to the output directory.
+    pub(crate) fn of_workspace(artifacts: &[ProducedArtifact], warm_cache: bool) -> Self {
+        let made = artifacts.iter().map(|artifact| SourceArtifact {
+            variant_id: artifact.variant_id.clone(),
+            path: artifact.path.clone(),
+            target_name: artifact.filename.clone(),
+        });
+        if warm_cache {
+            return Self::private_in_place(made.collect());
+        }
+        let mut files = Self::default();
+        for artifact in made {
+            files.add_copy(artifact.variant_id, artifact.target_name, |copy| {
+                std::fs::copy(&artifact.path, copy).map(drop)
+            });
+        }
+        files
+    }
+
+    /// Write a downloaded asset to `dest` and add it to the files: from
+    /// `dest` itself when warming (a temporary directory), else as a private
+    /// copy of `bytes`.
+    ///
+    /// # Errors
+    ///
+    /// When `dest` cannot be written.
+    pub(crate) fn save_download(
+        &mut self,
+        name: &str,
+        bytes: &[u8],
+        dest: &Path,
+        warm_cache: bool,
+    ) -> std::io::Result<()> {
+        if warm_cache {
+            self.made.push(SourceArtifact {
+                variant_id: None,
+                path: dest.to_path_buf(),
+                target_name: name.to_string(),
+            });
+        } else {
+            self.add_copy(None, name.to_string(), |copy| std::fs::write(copy, bytes));
+        }
+        std::fs::write(dest, bytes)
+    }
+
+    /// The same files plus those `reused` from the cache.
+    pub(crate) fn reusing(mut self, reused: Vec<StoredArtifact>) -> Self {
+        self.reused = reused;
+        self
+    }
+
+    /// Add a private copy, filled by `write`. The copies are named by
+    /// position, because a target name is only validated by the store. After
+    /// a failure nothing more is copied and the copies made are removed.
+    fn add_copy(
+        &mut self,
+        variant_id: Option<String>,
+        target_name: String,
+        write: impl FnOnce(&Path) -> std::io::Result<()>,
+    ) {
+        if self.failure.is_some() {
+            return;
+        }
+        let position = self.made.len().to_string();
+        let copied = self.copies_dir().and_then(|dir| {
+            let path = dir.join(position);
+            write(&path).map(|()| path)
+        });
+        match copied {
+            Ok(path) => self.made.push(SourceArtifact {
+                variant_id,
+                path,
+                target_name,
+            }),
+            Err(e) => {
+                self.failure = Some(format!("failed to copy {target_name} for the cache: {e}"));
+                self.copies = None;
+            }
+        }
+    }
+
+    /// The directory of the private copies, created on first use; on Unix for
+    /// the owner only, as the zips may come from a private repository.
+    ///
+    /// # Errors
+    ///
+    /// When it cannot be created.
+    fn copies_dir(&mut self) -> std::io::Result<&Path> {
+        let dir = match self.copies.take() {
+            Some(dir) => dir,
+            None => {
+                let mut builder = tempfile::Builder::new();
+                builder.prefix("apvm-store-");
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    builder.permissions(std::fs::Permissions::from_mode(0o700));
+                }
+                builder.tempdir()?
             }
         };
-        // Only a delivering build needs the output directory; warming never
-        // writes there.
-        if deliver && let Err(e) = std::fs::create_dir_all(&output_dir) {
-            tracing::warn!(error = %e, "failed to prepare output dir; building all variants");
-            return ReuseOutcome {
-                reused: Vec::new(),
-                to_build: keys,
-            };
-        }
+        Ok(self.copies.insert(dir).path())
+    }
 
-        let mut reused = Vec::new();
-        let mut to_build = Vec::new();
-        for key in keys {
-            match build.artifact(key.as_deref()) {
-                Some(artifact) if !deliver => {
-                    // Warm: the file is already in the cache; reference it in
-                    // place without copying anything to an output directory.
-                    reused.push(cache_artifact(artifact, artifact.path.clone()));
-                }
-                Some(artifact) => {
-                    let dest = output_dir.join(&artifact.filename);
-                    match std::fs::copy(&artifact.path, &dest) {
-                        Ok(_) => reused.push(cache_artifact(artifact, dest)),
-                        Err(e) => {
-                            tracing::warn!(error = %e, variant = ?key, "failed to copy cached variant; rebuilding it");
-                            to_build.push(key);
-                        }
-                    }
-                }
-                None => to_build.push(key),
+    /// Whether there is nothing to store (nor a failure to report).
+    fn is_empty(&self) -> bool {
+        self.made.is_empty() && self.reused.is_empty() && self.failure.is_none()
+    }
+
+    /// Run `write` on the files, without the reused ones that left the cache
+    /// since they were looked up: one cleaned file must not cost the others.
+    ///
+    /// # Returns
+    ///
+    /// `write`'s value and the names left out.
+    ///
+    /// # Errors
+    ///
+    /// Why nothing was stored, as text for the user.
+    fn store_with<T>(
+        &self,
+        write: impl Fn(&[SourceArtifact]) -> apvm_storage::Result<T>,
+    ) -> Result<(T, Vec<String>), String> {
+        if let Some(failure) = &self.failure {
+            return Err(failure.clone());
+        }
+        let mut reused = still_cached(self.reused.iter().collect());
+        loop {
+            let files: Vec<_> = reused
+                .iter()
+                .map(|artifact| in_cache(artifact))
+                .chain(self.made.iter().cloned())
+                .collect();
+            if files.is_empty() {
+                return Err("its files were removed from it meanwhile".to_string());
             }
+            let error = match write(&files) {
+                Ok(stored) => return Ok((stored, self.left_out(&reused))),
+                Err(error) => error,
+            };
+            // `write` waits for the store lock, maybe held by a `cache clean`:
+            // look again, and give up unless that explains the error. The
+            // store also refuses a cached file its record no longer matches.
+            let mut present = still_cached(reused.clone());
+            if let apvm_storage::Error::SourceFileMissing { path } = &error {
+                present.retain(|artifact| artifact.path != *path);
+            }
+            if present.len() == reused.len() {
+                return Err(error.detail());
+            }
+            reused = present;
         }
-        ReuseOutcome { reused, to_build }
-    });
+    }
 
-    task.await.unwrap_or_else(|e| {
-        tracing::warn!(error = %e, "cache reuse task failed; building all variants");
-        ReuseOutcome {
-            reused: Vec::new(),
-            to_build: fallback,
+    /// Names of the reused files that are not in `kept`.
+    fn left_out(&self, kept: &[&StoredArtifact]) -> Vec<String> {
+        self.reused
+            .iter()
+            .filter(|artifact| !kept.contains(artifact))
+            .map(|artifact| artifact.filename.clone())
+            .collect()
+    }
+}
+
+/// Those of `artifacts` whose file is still in the cache at its recorded size.
+fn still_cached(artifacts: Vec<&StoredArtifact>) -> Vec<&StoredArtifact> {
+    let intact = |artifact: &&StoredArtifact| {
+        std::fs::metadata(&artifact.path)
+            .is_ok_and(|meta| meta.is_file() && meta.len() == artifact.size_bytes)
+    };
+    artifacts.into_iter().filter(intact).collect()
+}
+
+/// A cached file as input for storing it again under its own record.
+fn in_cache(artifact: &StoredArtifact) -> SourceArtifact {
+    SourceArtifact {
+        variant_id: artifact.variant_id.clone(),
+        path: artifact.path.clone(),
+        target_name: artifact.filename.clone(),
+    }
+}
+
+/// Run `write` on `files` in the blocking pool, reporting a failure and any
+/// file left out as a warning about `what` (build, release download). The
+/// write finishes even if the caller is dropped, and only then are the
+/// private copies removed.
+///
+/// # Returns
+///
+/// `write`'s value, or `None` when there was nothing to store or it failed.
+async fn store_detached<T: Send + 'static>(
+    files: FilesToStore,
+    write: impl Fn(&[SourceArtifact]) -> apvm_storage::Result<T> + Send + 'static,
+    reporter: &dyn ProgressReporter,
+    what: &str,
+) -> Option<T> {
+    if files.is_empty() {
+        return None;
+    }
+    let task = tokio::task::spawn_blocking(move || files.store_with(write));
+    match task.await.unwrap_or_else(|e| Err(e.to_string())) {
+        Ok((stored, left_out)) => {
+            if !left_out.is_empty() {
+                report_partly_cached(reporter, what, &left_out);
+            }
+            Some(stored)
         }
-    })
+        Err(reason) => {
+            report_not_cached(reporter, what, &reason);
+            None
+        }
+    }
 }
 
 /// Best-effort warm: store the delivered artifacts under their authoritative
@@ -278,31 +550,17 @@ pub(crate) async fn reuse_and_copy(
 pub(crate) async fn store_build(
     store: Arc<ArtifactStore>,
     metadata: BuildMetadata,
-    artifacts: Vec<SourceArtifact>,
+    files: FilesToStore,
     reporter: &dyn ProgressReporter,
 ) -> Option<StoredBuild> {
-    if artifacts.is_empty() {
-        return None;
-    }
-    let task = tokio::task::spawn_blocking(move || store.store(&metadata, &artifacts));
-    match task.await {
-        Ok(Ok(outcome)) => {
-            tracing::debug!(
-                newly_stored = outcome.newly_stored.len(),
-                reused = outcome.reused.len(),
-                "warmed artifact cache"
-            );
-            Some(outcome.build)
-        }
-        Ok(Err(e)) => {
-            report_not_cached(reporter, "build", &e.detail());
-            None
-        }
-        Err(e) => {
-            report_not_cached(reporter, "build", &e.to_string());
-            None
-        }
-    }
+    let write = move |files: &[SourceArtifact]| store.store(&metadata, files);
+    let outcome = store_detached(files, write, reporter, "build").await?;
+    tracing::debug!(
+        newly_stored = outcome.newly_stored.len(),
+        reused = outcome.reused.len(),
+        "warmed artifact cache"
+    );
+    Some(outcome.build)
 }
 
 // ============================================================================
@@ -328,9 +586,12 @@ pub(crate) struct CachedAsset {
 }
 
 /// Outcome of release-asset reuse.
+#[derive(Default)]
 pub(crate) struct ReleaseReuseOutcome {
     /// Assets copied from the cache into the output directory.
     pub cached: Vec<CachedAsset>,
+    /// The same assets as the cache holds them.
+    pub in_cache: Vec<StoredArtifact>,
     /// Requested asset filenames still needing a download.
     pub to_download: Vec<String>,
 }
@@ -355,76 +616,65 @@ pub(crate) async fn reuse_release_assets(
     output_dir: PathBuf,
     deliver: bool,
 ) -> ReleaseReuseOutcome {
-    let fallback = requested.clone();
-    let task = tokio::task::spawn_blocking(move || {
-        let release = match store.find_release(&project, &tag) {
-            Ok(Some(release)) => release,
-            Ok(None) => {
-                return ReleaseReuseOutcome {
-                    cached: Vec::new(),
-                    to_download: requested,
-                };
+    let task = tokio::task::spawn_blocking(move || store.find_release(&project, &tag));
+    let release = match task.await {
+        Ok(Ok(release)) => release,
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "release cache lookup failed; downloading all assets");
+            None
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "release reuse task failed; downloading all assets");
+            None
+        }
+    };
+    match release {
+        // Copied here, not in the task above: see the module's "Detached work".
+        Some(release) => reuse_assets(&release, requested, &output_dir, deliver),
+        None => ReleaseReuseOutcome {
+            to_download: requested,
+            ..ReleaseReuseOutcome::default()
+        },
+    }
+}
+
+/// Split `requested` into the assets reused from the cached `release` and
+/// those to download, as [`reuse_variants`] does for a build.
+fn reuse_assets(
+    release: &StoredRelease,
+    requested: Vec<String>,
+    output_dir: &Path,
+    deliver: bool,
+) -> ReleaseReuseOutcome {
+    let mut outcome = ReleaseReuseOutcome::default();
+    // Only a delivering download needs the output directory; warming never
+    // writes there.
+    if deliver && let Err(e) = std::fs::create_dir_all(output_dir) {
+        tracing::warn!(error = %e, "failed to prepare output dir; downloading all assets");
+        outcome.to_download = requested;
+        return outcome;
+    }
+    for name in requested {
+        let Some(asset) = release.assets.iter().find(|asset| asset.filename == name) else {
+            outcome.to_download.push(name);
+            continue;
+        };
+        match hand_out(asset, output_dir, deliver) {
+            Ok(path) => {
+                outcome.cached.push(CachedAsset {
+                    filename: asset.filename.clone(),
+                    path,
+                    size: asset.size_bytes,
+                });
+                outcome.in_cache.push(asset.clone());
             }
             Err(e) => {
-                tracing::warn!(error = %e, "release cache lookup failed; downloading all assets");
-                return ReleaseReuseOutcome {
-                    cached: Vec::new(),
-                    to_download: requested,
-                };
-            }
-        };
-        // Only a delivering download needs the output directory; warming never
-        // writes there.
-        if deliver && let Err(e) = std::fs::create_dir_all(&output_dir) {
-            tracing::warn!(error = %e, "failed to prepare output dir; downloading all assets");
-            return ReleaseReuseOutcome {
-                cached: Vec::new(),
-                to_download: requested,
-            };
-        }
-
-        let mut cached = Vec::new();
-        let mut to_download = Vec::new();
-        for name in requested {
-            match release.assets.iter().find(|asset| asset.filename == name) {
-                Some(asset) if !deliver => {
-                    // Warm: the asset is already cached; reference it in place.
-                    cached.push(CachedAsset {
-                        filename: asset.filename.clone(),
-                        path: asset.path.clone(),
-                        size: asset.size_bytes,
-                    });
-                }
-                Some(asset) => {
-                    let dest = output_dir.join(&asset.filename);
-                    match std::fs::copy(&asset.path, &dest) {
-                        Ok(_) => cached.push(CachedAsset {
-                            filename: asset.filename.clone(),
-                            path: dest,
-                            size: asset.size_bytes,
-                        }),
-                        Err(e) => {
-                            tracing::warn!(error = %e, asset = %name, "failed to copy cached asset; downloading it");
-                            to_download.push(name);
-                        }
-                    }
-                }
-                None => to_download.push(name),
+                tracing::warn!(error = %e, asset = %name, "failed to copy cached asset; downloading it");
+                outcome.to_download.push(name);
             }
         }
-        ReleaseReuseOutcome {
-            cached,
-            to_download,
-        }
-    });
-
-    task.await.unwrap_or_else(|e| {
-        tracing::warn!(error = %e, "release reuse task failed; downloading all assets");
-        ReleaseReuseOutcome {
-            cached: Vec::new(),
-            to_download: fallback,
-        }
-    })
+    }
+    outcome
 }
 
 /// Best-effort warm: cache a release's delivered assets under its tag.
@@ -440,31 +690,17 @@ pub(crate) async fn reuse_release_assets(
 pub(crate) async fn store_release(
     store: Arc<ArtifactStore>,
     metadata: ReleaseMetadata,
-    assets: Vec<SourceArtifact>,
+    files: FilesToStore,
     reporter: &dyn ProgressReporter,
 ) -> Option<StoredRelease> {
-    if assets.is_empty() {
-        return None;
-    }
-    let task = tokio::task::spawn_blocking(move || store.store_release(&metadata, &assets));
-    match task.await {
-        Ok(Ok(outcome)) => {
-            tracing::debug!(
-                newly_stored = outcome.newly_stored.len(),
-                reused = outcome.reused.len(),
-                "warmed release cache"
-            );
-            Some(outcome.release)
-        }
-        Ok(Err(e)) => {
-            report_not_cached(reporter, "release download", &e.detail());
-            None
-        }
-        Err(e) => {
-            report_not_cached(reporter, "release download", &e.to_string());
-            None
-        }
-    }
+    let write = move |files: &[SourceArtifact]| store.store_release(&metadata, files);
+    let outcome = store_detached(files, write, reporter, "release download").await?;
+    tracing::debug!(
+        newly_stored = outcome.newly_stored.len(),
+        reused = outcome.reused.len(),
+        "warmed release cache"
+    );
+    Some(outcome.release)
 }
 
 /// Log and report that a `what` (build, release download) was not cached.
@@ -472,6 +708,16 @@ fn report_not_cached(reporter: &dyn ProgressReporter, what: &str, reason: &str) 
     tracing::warn!(reason, "failed to store {what} in the artifact cache");
     reporter.report(&BuildEvent::Warning(format!(
         "this {what} could not be stored in the artifact cache ({reason}); it is not cached"
+    )));
+}
+
+/// Log and report that `left_out`, files of a `what` that were reused from the
+/// cache, are no longer in it.
+fn report_partly_cached(reporter: &dyn ProgressReporter, what: &str, left_out: &[String]) {
+    let names = left_out.join(", ");
+    tracing::warn!(files = names, "reused files left the artifact cache");
+    reporter.report(&BuildEvent::Warning(format!(
+        "this {what} is only partly in the artifact cache; removed from it meanwhile: {names}"
     )));
 }
 
@@ -503,13 +749,7 @@ fn collect_variants(
                 format!("cached build is missing variant {key:?}"),
             )
         })?;
-        let path = if deliver {
-            let dest = output_dir.join(&artifact.filename);
-            std::fs::copy(&artifact.path, &dest)?;
-            dest
-        } else {
-            artifact.path.clone()
-        };
+        let path = hand_out(artifact, output_dir, deliver)?;
         produced.push(cache_artifact(artifact, path));
     }
     Ok(produced)
@@ -517,7 +757,7 @@ fn collect_variants(
 
 /// Build a cache-origin [`ProducedArtifact`] for a stored artifact copied to
 /// `dest`.
-fn cache_artifact(artifact: &apvm_storage::StoredArtifact, dest: PathBuf) -> ProducedArtifact {
+fn cache_artifact(artifact: &StoredArtifact, dest: PathBuf) -> ProducedArtifact {
     ProducedArtifact::new(
         artifact.variant_id.clone(),
         dest,
@@ -525,6 +765,78 @@ fn cache_artifact(artifact: &apvm_storage::StoredArtifact, dest: PathBuf) -> Pro
         artifact.size_bytes,
     )
     .with_origin(ArtifactOrigin::Cache)
+}
+
+/// Helpers for tests that stop a build while its cache write waits.
+#[cfg(test)]
+pub(crate) mod testutil {
+    use std::fs::File;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use apvm_storage::ArtifactStore;
+
+    /// Hold the store lock of the cache at `base` through a handle of its
+    /// own, as another apvm process would, until the file is dropped.
+    pub(crate) fn lock_cache(base: &Path) -> File {
+        let lock = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(base.join(".apvm.lock"))
+            .unwrap();
+        lock.lock().unwrap();
+        lock
+    }
+
+    /// Wait until `store` has only `holders` handles left: every detached
+    /// cache task is done with it.
+    pub(crate) async fn detached_work_ended(store: &Arc<ArtifactStore>, holders: usize) {
+        for _ in 0..1000 {
+            if Arc::strong_count(store) == holders {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("detached cache work still runs after 10 s");
+    }
+
+    /// File content no other test (or concurrent test run) uses.
+    pub(crate) fn unique_content(name: &str) -> String {
+        format!("{name}-{}", std::process::id())
+    }
+
+    /// Wait until no private copy holds `content`: a store's copy goes just
+    /// after the store itself is done.
+    pub(crate) async fn private_copy_removed(content: &str) {
+        for _ in 0..1000 {
+            if private_copies_of(content).is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("left behind: {:?}", private_copies_of(content));
+    }
+
+    /// The private copies in the system's temp directory that hold a file
+    /// with exactly `content`.
+    pub(crate) fn private_copies_of(content: &str) -> Vec<PathBuf> {
+        let holds = |dir: &PathBuf| {
+            std::fs::read_dir(dir).is_ok_and(|entries| {
+                entries
+                    .flatten()
+                    .any(|e| std::fs::read(e.path()).is_ok_and(|b| b == content.as_bytes()))
+            })
+        };
+        std::fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("apvm-store-"))
+            .map(|e| e.path())
+            .filter(holds)
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -895,7 +1207,7 @@ mod tests {
         store_build(
             Arc::clone(&store),
             metadata,
-            artifacts,
+            FilesToStore::private_in_place(artifacts),
             &crate::NullReporter,
         )
         .await;
@@ -1049,7 +1361,8 @@ mod tests {
             target_name: "free.zip".to_string(),
         }];
 
-        store_release(Arc::clone(&store), metadata, assets, &crate::NullReporter).await;
+        let files = FilesToStore::private_in_place(assets);
+        store_release(Arc::clone(&store), metadata, files, &crate::NullReporter).await;
 
         assert!(store.has_release("backwpup", "v5.6.8").unwrap());
     }
@@ -1080,12 +1393,18 @@ mod tests {
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "main".to_string(),
         );
-        let stored = store_build(Arc::clone(&store), metadata, vec![gone.clone()], &reporter).await;
+        let stored = store_build(
+            Arc::clone(&store),
+            metadata,
+            FilesToStore::private_in_place(vec![gone.clone()]),
+            &reporter,
+        )
+        .await;
         assert!(stored.is_none());
         let release = store_release(
             Arc::clone(&store),
             ReleaseMetadata::new("test", "v1.0.0"),
-            vec![gone],
+            FilesToStore::private_in_place(vec![gone]),
             &reporter,
         )
         .await;
@@ -1379,11 +1698,17 @@ mod tests {
             "main".to_string(),
         );
 
-        let build = store_build(Arc::clone(&store), metadata, vec![], &reporter).await;
+        let build = store_build(
+            Arc::clone(&store),
+            metadata,
+            FilesToStore::private_in_place(vec![]),
+            &reporter,
+        )
+        .await;
         let release = store_release(
             Arc::clone(&store),
             ReleaseMetadata::new("test", "v1.0.0"),
-            vec![],
+            FilesToStore::private_in_place(vec![]),
             &reporter,
         )
         .await;
@@ -1397,5 +1722,442 @@ mod tests {
                 .is_none()
         );
         assert!(store.find_release("test", "v1.0.0").unwrap().is_none());
+    }
+
+    // ---- Detached work: a stopped build's store is harmless ----------------
+
+    /// Poll `work`, which must be waiting for the cache, for a moment, then
+    /// drop it as a stopped build does.
+    async fn stop_while_waiting<T>(work: impl Future<Output = T>) {
+        let patience = std::time::Duration::from_millis(300);
+        let ended = tokio::time::timeout(patience, work).await.is_ok();
+        assert!(!ended, "the work must wait for the cache");
+    }
+
+    #[tokio::test]
+    async fn a_stopped_release_download_caches_its_own_asset() {
+        // The store outlives the dropped download and reads its files only
+        // once it has the cache lock; by then another download may have
+        // written the same output path.
+        use super::testutil::{
+            detached_work_ended, lock_cache, private_copy_removed, unique_content,
+        };
+        let base = tempfile::tempdir().unwrap();
+        let store = Arc::new(ArtifactStore::open(base.path()).unwrap());
+        let out = tempfile::tempdir().unwrap();
+        let zip = out.path().join(FREE);
+        let first = unique_content("first-release");
+        let mut files = FilesToStore::default();
+        files
+            .save_download(FREE, first.as_bytes(), &zip, false)
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&zip).unwrap(), first, "delivered");
+        // Already before the store starts: the other assets may still be
+        // downloading.
+        std::fs::write(&zip, "second release").unwrap();
+        let lock = lock_cache(base.path());
+
+        let metadata = ReleaseMetadata::new("backwpup", "v5.6.8");
+        let storing = store_release(Arc::clone(&store), metadata, files, &crate::NullReporter);
+        stop_while_waiting(storing).await;
+        drop(lock);
+        detached_work_ended(&store, 1).await;
+
+        let release = store.find_release("backwpup", "v5.6.8").unwrap().unwrap();
+        assert_eq!(release.assets[0].filename, FREE);
+        assert_eq!(
+            std::fs::read_to_string(&release.assets[0].path).unwrap(),
+            first
+        );
+        private_copy_removed(&first).await;
+    }
+
+    /// Hold the database's write lock of the cache at `base`, so that a
+    /// lookup waits while it records the use of what it found.
+    fn block_lookups(base: &Path) -> rusqlite::Connection {
+        let db = rusqlite::Connection::open(base.join("apvm.db")).unwrap();
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        db
+    }
+
+    #[tokio::test]
+    async fn a_stopped_fast_path_never_writes_to_the_output_directory() {
+        let (base, store) = seed_store(&[(Some("free"), "free.zip")], "5.6.0", SHA);
+        let out = tempfile::tempdir().unwrap();
+        let blocker = block_lookups(base.path());
+
+        stop_while_waiting(fast_path_lookup_and_copy(
+            Arc::clone(&store),
+            "backwpup".to_string(),
+            SHA.to_string(),
+            Some("5.6.0".to_string()),
+            vec![Some("free".to_string())],
+            out.path().to_path_buf(),
+            true,
+        ))
+        .await;
+        drop(blocker);
+        super::testutil::detached_work_ended(&store, 1).await;
+
+        assert_output_empty(out.path());
+    }
+
+    #[tokio::test]
+    async fn a_stopped_variant_reuse_never_writes_to_the_output_directory() {
+        let (base, store) = seed_store(&[(Some("free"), "free.zip")], "5.6.0", SHA);
+        let out = tempfile::tempdir().unwrap();
+        let blocker = block_lookups(base.path());
+
+        stop_while_waiting(reuse_and_copy(
+            Arc::clone(&store),
+            "backwpup".to_string(),
+            "5.6.0".to_string(),
+            SHA.to_string(),
+            vec![Some("free".to_string())],
+            out.path().to_path_buf(),
+            true,
+        ))
+        .await;
+        drop(blocker);
+        super::testutil::detached_work_ended(&store, 1).await;
+
+        assert_output_empty(out.path());
+    }
+
+    #[tokio::test]
+    async fn a_stopped_asset_reuse_never_writes_to_the_output_directory() {
+        let (base, store) = seed_release("backwpup", "v5.6.8", &[FREE]);
+        let out = tempfile::tempdir().unwrap();
+        let blocker = block_lookups(base.path());
+
+        stop_while_waiting(reuse_release_assets(
+            Arc::clone(&store),
+            "backwpup".to_string(),
+            "v5.6.8".to_string(),
+            vec![FREE.to_string()],
+            out.path().to_path_buf(),
+            true,
+        ))
+        .await;
+        drop(blocker);
+        super::testutil::detached_work_ended(&store, 1).await;
+
+        assert_output_empty(out.path());
+    }
+
+    /// The warnings `run` reports, and its value.
+    async fn with_warnings<T>(
+        run: impl AsyncFnOnce(&dyn ProgressReporter) -> T,
+    ) -> (T, Vec<String>) {
+        let warnings = std::sync::Mutex::new(Vec::new());
+        let reporter = crate::ClosureReporter::new(|event| {
+            if let BuildEvent::Warning(message) = event {
+                warnings.lock().unwrap().push(message.clone());
+            }
+        });
+        let value = run(&reporter).await;
+        (value, warnings.lock().unwrap().clone())
+    }
+
+    /// Metadata of the build [`seed_store`] stores at `5.6.0` and [`SHA`].
+    fn seeded_metadata() -> BuildMetadata {
+        BuildMetadata::new(
+            "backwpup",
+            "5.6.0",
+            BuildSource::PullRequest(123),
+            SHA,
+            "develop".to_string(),
+        )
+    }
+
+    /// Reuse the seeded `free` variant, then lose it to `lose` and to another
+    /// build's delivery, and store it with a newly built `pro-en`: the
+    /// build's variants in the cache, and the warnings.
+    async fn store_after_losing_free(
+        lose: impl FnOnce(&ArtifactStore),
+    ) -> (Vec<Option<String>>, Vec<String>) {
+        let (_base, store) = seed_store(&[(Some("free"), "free.zip")], "5.6.0", SHA);
+        let (out, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let keys = vec![Some("free".to_string()), Some("pro-en".to_string())];
+        let outcome = reuse_and_copy(
+            Arc::clone(&store),
+            "backwpup".to_string(),
+            "5.6.0".to_string(),
+            SHA.to_string(),
+            keys,
+            out.path().to_path_buf(),
+            true,
+        )
+        .await;
+        assert_eq!(outcome.reused[0].path, out.path().join("free.zip"));
+        std::fs::write(out.path().join("free.zip"), "another commit's zip").unwrap();
+        let pro = work.path().join("pro-en.zip");
+        std::fs::write(&pro, "pro").unwrap();
+        let built = ProducedArtifact::new(Some("pro-en".into()), pro, "pro-en.zip".into(), 3);
+        let files = FilesToStore::of_workspace(&[built], false).reusing(outcome.in_cache);
+        lose(&store);
+
+        let (stored, warnings) = with_warnings(async |reporter: &dyn ProgressReporter| {
+            store_build(Arc::clone(&store), seeded_metadata(), files, reporter).await
+        })
+        .await;
+
+        assert!(stored.is_some(), "the new variant is stored: {warnings:?}");
+        let builds = store.list_builds(None, None).unwrap();
+        for artifact in &builds[0].artifacts {
+            if let Ok(content) = std::fs::read_to_string(&artifact.path) {
+                assert_ne!(content, "another commit's zip");
+            }
+        }
+        let variants = store.get_existing_variants("backwpup", "5.6.0", SHA);
+        (variants.unwrap(), warnings)
+    }
+
+    #[tokio::test]
+    async fn a_reused_variant_is_never_stored_again_from_the_output_directory() {
+        let (mut variants, warnings) = store_after_losing_free(|_| {}).await;
+        variants.sort();
+        let both = [Some("free".to_string()), Some("pro-en".to_string())];
+        assert_eq!(variants, both, "nothing was lost");
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        let (variants, warnings) = store_after_losing_free(|store| {
+            assert!(store.delete_build("backwpup", "5.6.0", SHA).unwrap());
+        })
+        .await;
+        assert_eq!(variants, [Some("pro-en".to_string())]);
+        assert_eq!(
+            warnings,
+            [
+                "this build is only partly in the artifact cache; removed from it meanwhile: \
+              free.zip"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reused_file_resized_in_the_cache_is_left_out() {
+        // Stored again from its own path, it would be recorded as healthy.
+        let (variants, warnings) = store_after_losing_free(|store| {
+            let build = store.find_by_commit("backwpup", "5.6.0", SHA).unwrap();
+            std::fs::write(&build.unwrap().artifacts[0].path, "cut").unwrap();
+        })
+        .await;
+        assert_eq!(variants, [Some("pro-en".to_string())]);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+    }
+
+    #[test]
+    fn a_file_cleaned_while_the_write_waits_costs_only_itself() {
+        let (_base, store) = seed_store(&[(Some("free"), "free.zip")], "5.6.0", SHA);
+        let build = store.find_by_commit("backwpup", "5.6.0", SHA);
+        let reused = build.unwrap().unwrap().artifacts;
+        let made = source(Some("pro-en"), "/work/pro-en.zip".into(), "pro-en.zip");
+        let files = FilesToStore::private_in_place(vec![made]).reusing(reused);
+        let attempts = std::cell::Cell::new(0);
+        let write = |files: &[SourceArtifact]| {
+            attempts.set(attempts.get() + 1);
+            if attempts.get() == 1 {
+                std::fs::remove_file(&files[0].path).unwrap();
+                let path = files[0].path.clone();
+                return Err(apvm_storage::Error::SourceFileMissing { path });
+            }
+            Ok(files.len())
+        };
+
+        let result = files.store_with(write);
+
+        assert_eq!(result, Ok((1, vec!["free.zip".to_string()])));
+        // So does a file still there that the store refuses.
+        let (_base, store) = seed_store(&[(Some("free"), "free.zip")], "5.6.0", SHA);
+        let build = store.find_by_commit("backwpup", "5.6.0", SHA);
+        let files = files.reusing(build.unwrap().unwrap().artifacts);
+        let refuse = |files: &[SourceArtifact]| match files {
+            [made] => Ok(made.target_name.clone()),
+            _ => Err(apvm_storage::Error::SourceFileMissing {
+                path: files[0].path.clone(),
+            }),
+        };
+        let left_out = vec!["free.zip".to_string()];
+        assert_eq!(
+            files.store_with(refuse),
+            Ok(("pro-en.zip".to_string(), left_out))
+        );
+        // An error no reused file explains is final.
+        let fail = |_: &[SourceArtifact]| -> apvm_storage::Result<()> {
+            attempts.set(attempts.get() + 1);
+            Err(apvm_storage::Error::SourceFileMissing { path: "/x".into() })
+        };
+        attempts.set(0);
+        assert!(files.store_with(fail).is_err());
+        assert_eq!(attempts.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_fully_reused_build_that_left_the_cache_is_reported_not_cached() {
+        let (_base, store) = seed_store(&[(Some("free"), "free.zip")], "5.6.0", SHA);
+        let build = store.find_by_commit("backwpup", "5.6.0", SHA);
+        let reused = build.unwrap().unwrap().artifacts;
+        store.delete_build("backwpup", "5.6.0", SHA).unwrap();
+
+        let (stored, warnings) = with_warnings(async |reporter: &dyn ProgressReporter| {
+            let files = FilesToStore::default().reusing(reused);
+            store_build(Arc::clone(&store), seeded_metadata(), files, reporter).await
+        })
+        .await;
+
+        assert!(stored.is_none());
+        assert_eq!(
+            warnings,
+            [
+                "this build could not be stored in the artifact cache (its files were removed \
+              from it meanwhile); it is not cached"
+            ]
+        );
+        assert!(store.list_builds(None, None).unwrap().is_empty());
+    }
+
+    /// A source artifact of `variant` at `path`, stored as `target_name`.
+    fn source(variant: Option<&str>, path: PathBuf, target_name: &str) -> SourceArtifact {
+        SourceArtifact {
+            variant_id: variant.map(str::to_string),
+            path,
+            target_name: target_name.to_string(),
+        }
+    }
+
+    /// A built artifact of `variant` at `path`, named `name`.
+    fn built(variant: Option<&str>, path: &Path, name: &str) -> ProducedArtifact {
+        ProducedArtifact::new(
+            variant.map(str::to_string),
+            path.to_path_buf(),
+            name.to_string(),
+            1,
+        )
+    }
+
+    #[test]
+    fn a_private_copy_keeps_names_and_variants_and_goes_when_dropped() {
+        let work = tempfile::tempdir().unwrap();
+        let paths = [work.path().join("free.zip"), work.path().join("pro.zip")];
+        std::fs::write(&paths[0], "free").unwrap();
+        std::fs::write(&paths[1], "pro").unwrap();
+        let artifacts = [
+            built(Some("free"), &paths[0], "free.zip"),
+            // A name the store refuses must not lead the copy elsewhere.
+            built(Some("pro-en"), &paths[1], "../pro.zip"),
+        ];
+
+        let files = FilesToStore::of_workspace(&artifacts, false);
+
+        let dir = files.copies.as_ref().unwrap().path().to_path_buf();
+        assert_eq!(files.made.len(), 2);
+        for (artifact, (variant, name, content)) in files.made.iter().zip([
+            ("free", "free.zip", "free"),
+            ("pro-en", "../pro.zip", "pro"),
+        ]) {
+            assert_eq!(artifact.variant_id.as_deref(), Some(variant));
+            assert_eq!(artifact.target_name, name);
+            assert_eq!(artifact.path.parent(), Some(dir.as_path()));
+            assert_eq!(std::fs::read_to_string(&artifact.path).unwrap(), content);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "readable by the owner only");
+        }
+        drop(files);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn a_warm_reads_its_files_in_place() {
+        let work = tempfile::tempdir().unwrap();
+        let zip = work.path().join("a.zip");
+        std::fs::write(&zip, "a").unwrap();
+
+        let built = FilesToStore::of_workspace(&[built(None, &zip, "a.zip")], true);
+        let mut downloaded = FilesToStore::default();
+        downloaded.save_download("a.zip", b"a", &zip, true).unwrap();
+
+        for files in [built, downloaded] {
+            assert_eq!(files.made[0].path, zip);
+            assert!(files.copies.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_private_copy_only_warns_and_leaves_nothing_behind() {
+        use super::testutil::{private_copies_of, unique_content};
+        let (base, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let store = Arc::new(ArtifactStore::open(base.path()).unwrap());
+        let content = unique_content("half-copied");
+        let zip = work.path().join("a.zip");
+        std::fs::write(&zip, &content).unwrap();
+        let artifacts = [
+            built(None, &zip, "a.zip"),
+            built(None, &work.path().join("gone.zip"), "gone.zip"),
+            built(None, &zip, "b.zip"),
+        ];
+
+        let files = FilesToStore::of_workspace(&artifacts, false);
+
+        assert!(private_copies_of(&content).is_empty());
+        let (stored, warnings) = with_warnings(async |reporter: &dyn ProgressReporter| {
+            store_build(Arc::clone(&store), seeded_metadata(), files, reporter).await
+        })
+        .await;
+        assert!(stored.is_none());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].starts_with(
+            "this build could not be stored in the artifact cache (failed to copy gone.zip for \
+             the cache: "
+        ));
+        assert!(store.list_builds(None, None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_variant_cleaned_after_the_lookup_is_rebuilt_and_the_others_reused() {
+        // Another process may run `cache clean` between the lookup and the
+        // copy, which are separate steps.
+        let (_base, store) = seed_store(
+            &[(Some("free"), "free.zip"), (Some("pro-en"), "pro-en.zip")],
+            "5.6.0",
+            SHA,
+        );
+        let build = store
+            .find_by_commit("backwpup", "5.6.0", SHA)
+            .unwrap()
+            .unwrap();
+        delete_cached_file(&store, Some("free"));
+        let out = tempfile::tempdir().unwrap();
+        let keys = vec![Some("free".to_string()), Some("pro-en".to_string())];
+
+        assert!(collect_variants(&build, &keys, out.path(), true).is_err());
+        let outcome = reuse_variants(&build, keys, out.path(), true);
+
+        assert_eq!(outcome.to_build, [Some("free".to_string())]);
+        assert_eq!(outcome.reused.len(), 1);
+        assert_eq!(outcome.reused[0].path, out.path().join("pro-en.zip"));
+        assert_eq!(outcome.in_cache.len(), 1);
+        assert!(!out.path().join("free.zip").exists());
+    }
+
+    #[test]
+    fn an_asset_cleaned_after_the_lookup_is_downloaded_and_the_others_reused() {
+        let (_base, store) = seed_release("backwpup", "v5.6.8", &[FREE, PRO_EN]);
+        let release = store.find_release("backwpup", "v5.6.8").unwrap().unwrap();
+        let free = release.assets.iter().find(|a| a.filename == FREE).unwrap();
+        std::fs::remove_file(&free.path).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let requested = vec![FREE.to_string(), PRO_EN.to_string()];
+
+        let outcome = reuse_assets(&release, requested, out.path(), true);
+
+        assert_eq!(outcome.to_download, [FREE.to_string()]);
+        assert_eq!(outcome.cached.len(), 1);
+        assert_eq!(outcome.cached[0].path, out.path().join(PRO_EN));
+        assert!(!out.path().join(FREE).exists());
     }
 }

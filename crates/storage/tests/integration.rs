@@ -393,6 +393,75 @@ fn release_cache_lifecycle_with_awkward_tag() {
     assert!(!first.release.dir.exists());
 }
 
+/// `path`, spelled through its parent's parent.
+fn respelled(path: &Path) -> PathBuf {
+    let dir = path.parent().expect("parent");
+    dir.join("..")
+        .join(dir.file_name().expect("directory name"))
+        .join(path.file_name().expect("file name"))
+}
+
+#[test]
+fn a_damaged_file_is_never_stored_from_itself() {
+    let (_root, store, scratch) = make_store();
+    let source = artifact(&scratch, "free.zip", b"free-bytes", Some("free"));
+    let meta = metadata("backwpup", "5.6.0", COMMIT_A);
+    let stored = store.store(&meta, std::slice::from_ref(&source)).unwrap();
+    let cached = stored.build.artifacts[0].path.clone();
+    let from = |path: &Path| SourceArtifact {
+        path: path.to_path_buf(),
+        ..source.clone()
+    };
+
+    // Healthy: recognized, nothing is copied.
+    let again = store.store(&meta, &[from(&cached)]).unwrap();
+    assert_eq!(again.reused, ["free.zip"]);
+
+    std::fs::write(&cached, b"cut").unwrap();
+    for path in [cached.clone(), respelled(&cached)] {
+        assert!(matches!(
+            store.store(&meta, &[from(&path)]),
+            Err(Error::SourceFileMissing { path: refused }) if refused == path
+        ));
+        let found = store.find_by_commit("backwpup", "5.6.0", COMMIT_A).unwrap();
+        assert!(found.is_none(), "still known as damaged");
+    }
+
+    // A real source still heals it.
+    let healed = store.store(&meta, &[source]).unwrap();
+    assert_eq!(healed.newly_stored, ["free.zip"]);
+}
+
+#[test]
+fn a_damaged_release_asset_is_never_stored_from_itself() {
+    let (_root, store, scratch) = make_store();
+    let source = artifact(&scratch, "plugin.zip", b"release-bytes", None);
+    let meta = ReleaseMetadata::new("backwpup", "v5.6.0");
+    let stored = store
+        .store_release(&meta, std::slice::from_ref(&source))
+        .unwrap();
+    let cached = stored.release.assets[0].path.clone();
+    let from = |path: &Path| SourceArtifact {
+        path: path.to_path_buf(),
+        ..source.clone()
+    };
+
+    let again = store.store_release(&meta, &[from(&cached)]).unwrap();
+    assert_eq!(again.reused, ["plugin.zip"]);
+
+    std::fs::write(&cached, b"cut").unwrap();
+    for path in [cached.clone(), respelled(&cached)] {
+        assert!(matches!(
+            store.store_release(&meta, &[from(&path)]),
+            Err(Error::SourceFileMissing { path: refused }) if refused == path
+        ));
+        assert!(!store.has_release("backwpup", "v5.6.0").unwrap());
+    }
+
+    let healed = store.store_release(&meta, &[source]).unwrap();
+    assert_eq!(healed.newly_stored, ["plugin.zip"]);
+}
+
 // ============================================================================
 // Usage + cleaning
 // ============================================================================

@@ -303,7 +303,8 @@ impl ArtifactStore {
     ///
     /// [`Error::InvalidInput`] for malformed metadata or duplicate/unsafe
     /// filenames, [`Error::SourceFileMissing`] if an input file does not
-    /// exist, [`Error::StaleHandle`] if this handle's database was replaced,
+    /// exist or is the store's own damaged copy, [`Error::StaleHandle`] if
+    /// this handle's database was replaced,
     /// [`Error::Io`]/[`Error::Database`] for I/O and SQLite failures.
     /// A stored filename that differs only in case from a recorded one
     /// replaces that record (one file on a case-insensitive filesystem).
@@ -917,6 +918,27 @@ pub(crate) fn case_variants(known: &[db::ArtifactRow], names: &[&str]) -> Vec<St
         .collect()
 }
 
+/// Copy `source` to `dest`, a file of the store that is missing or damaged.
+///
+/// # Errors
+///
+/// [`Error::SourceFileMissing`] when `source` is `dest` itself, however it is
+/// spelled: copying it would record the damaged content as healthy. Otherwise
+/// any error of [`fsx::copy_file_hashed`].
+pub(crate) fn copy_into_store(source: &Path, dest: &Path) -> Result<FileDigest> {
+    let same_file = source == dest
+        || matches!(
+            (source.canonicalize(), dest.canonicalize()),
+            (Ok(source), Ok(dest)) if source == dest
+        );
+    if same_file {
+        return Err(Error::SourceFileMissing {
+            path: source.to_path_buf(),
+        });
+    }
+    fsx::copy_file_hashed(source, dest)
+}
+
 /// Copy artifacts into `dir_abs`, reusing files that are already present
 /// with their recorded size. Returns `(variant, filename, digest)` records
 /// for the metadata transaction plus the newly-stored / reused filename
@@ -956,7 +978,7 @@ fn copy_artifacts(
                 ));
             }
             None => {
-                let digest = fsx::copy_file_hashed(&artifact.path, &dest)?;
+                let digest = copy_into_store(&artifact.path, &dest)?;
                 newly_stored.push(artifact.target_name.clone());
                 records.push((
                     artifact.variant_id.clone(),
