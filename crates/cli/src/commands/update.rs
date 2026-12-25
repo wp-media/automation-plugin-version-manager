@@ -31,7 +31,7 @@ use apvm_core::error::{Error, Result};
 use apvm_core::github::{GitHubClient, Release, ReleaseAsset};
 
 use crate::paths::Paths;
-use crate::status::{self, dim, info, success, warn};
+use crate::status::{self, dim, info, print_line, success, warn};
 
 use super::skill::{SkillDirStatus, SkillTarget};
 
@@ -322,19 +322,19 @@ pub async fn execute(paths: &Paths) -> Result<()> {
     // failure must never derail the update itself.
     crate::update_check::record_check(paths, &latest);
 
-    eprintln!();
+    print_line("");
     success(&format!("Current version: {current}"));
     success(&format!("Latest version:  {latest}"));
 
     if latest <= current {
-        eprintln!();
+        print_line("");
         success(&format!("apvm {current} is already the latest version."));
         return Ok(());
     }
 
     // ── 3. Detect platform ───────────────────────────────────────────────
     let artifact = artifact_name()?;
-    eprintln!();
+    print_line("");
     info(&format!("Downloading {artifact}..."));
 
     // ── 4. Download checksums + binary ───────────────────────────────────
@@ -391,7 +391,7 @@ pub async fn execute(paths: &Paths) -> Result<()> {
     //   Unix: rename(2) — atomic within the same filesystem.
     //   Windows: rename + FILE_FLAG_DELETE_ON_CLOSE helper process.
     //   https://docs.rs/self-replace/1/self_replace/fn.self_replace.html
-    eprintln!();
+    print_line("");
     info("Updating apvm...");
 
     let mut temp_file = tempfile::NamedTempFile::new()
@@ -452,7 +452,7 @@ pub async fn execute(paths: &Paths) -> Result<()> {
         exe_path.as_deref(),
     );
 
-    eprintln!();
+    print_line("");
     info("Restart your shell or run 'apvm --version' to verify.");
 
     Ok(())
@@ -597,11 +597,11 @@ enum Line {
 fn print_lines(lines: &[Line]) {
     for line in lines {
         match line {
-            Line::Blank => eprintln!(),
+            Line::Blank => print_line(""),
             Line::Info(text) => info(text),
             Line::Success(text) => success(text),
             Line::Warn(text) => warn(text),
-            Line::Dim(text) => eprintln!("     {}", dim(text)),
+            Line::Dim(text) => print_line(&format!("     {}", dim(text))),
         }
     }
 }

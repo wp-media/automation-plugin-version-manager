@@ -28,6 +28,7 @@ use apvm_core::{
 use apvm_sites::printable;
 
 use crate::color::{self, Color};
+use crate::status;
 
 pub use approval::BuildFailure;
 
@@ -368,26 +369,26 @@ impl BuildArgs {
         //    will not be honored.
         let version_ignored = self.version_ignored(builder);
         if version_ignored {
-            eprintln!(
+            status::print_line(&format!(
                 "Warning: --ver ignored for '{}' (version is embedded in source)",
                 self.plugin
-            );
+            ));
         }
         let variants_ignored = self.variants_ignored(builder);
         if variants_ignored {
-            eprintln!(
+            status::print_line(&format!(
                 "Warning: --variants ignored for '{}' (single-variant plugin)",
                 self.plugin
-            );
+            ));
         }
         // Warming delivers nothing, so an explicitly passed output directory
         // is accepted but ignored — flagged with a warning rather than
         // rejected outright.
         if self.warm_cache && self.output_was_explicit() {
-            eprintln!(
+            status::print_line(&format!(
                 "Note: output directory '{}' is ignored with --warm-cache (nothing is delivered)",
                 printable(&self.output.to_string_lossy())
-            );
+            ));
         }
 
         // 4. Show what we're doing. Typed values are shown cut and escaped
@@ -676,7 +677,7 @@ pub(crate) fn reference_suffix(
 ///   ` (local: …)`, else empty)
 pub(crate) fn verbose_event(event: &BuildEvent, suffix: &str) {
     if let Some(line) = verbose_line(event, suffix) {
-        eprintln!("{line}");
+        status::print_line(&line);
     }
 }
 
@@ -762,12 +763,12 @@ pub(crate) fn spinner_event(sp: &ProgressBar, event: &BuildEvent, reference: &dy
         }
         BuildEvent::Warning(msg) => {
             sp.suspend(|| {
-                eprintln!("⚠ {}", msg);
+                status::print_line(&format!("⚠ {}", msg));
             });
         }
         BuildEvent::BuildFailed { reason } => {
             sp.finish_and_clear();
-            eprintln!("Build failed: {}", reason);
+            status::print_line(&format!("Build failed: {}", reason));
         }
         _ => {}
     }

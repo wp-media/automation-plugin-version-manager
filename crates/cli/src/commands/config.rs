@@ -18,6 +18,7 @@ use apvm_core::config_io::{load_config_file_raw, save_config_file};
 use crate::defaults;
 use crate::paths::Paths;
 use crate::sanitize::{SanitizeResult, sanitize_value};
+use crate::status;
 
 /// Arguments for the config command.
 #[derive(Args, Debug)]
@@ -133,7 +134,7 @@ fn set_value(key: &str, value: &str, paths: &Paths) -> apvm_core::Result<()> {
     let clean_value = match sanitize_value(key, value) {
         SanitizeResult::Ok(v) => v,
         SanitizeResult::Warning { value, message } => {
-            eprintln!("Warning: {}", message);
+            status::print_line(&format!("Warning: {}", message));
             value
         }
         SanitizeResult::Error(msg) => {

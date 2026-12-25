@@ -25,7 +25,7 @@ use clap::{Args, Subcommand, ValueEnum};
 
 use apvm_core::error::{Error, Result};
 
-use crate::status::{error, info, success, warn};
+use crate::status::{error, info, print_line, success, warn};
 
 mod embedded;
 mod fs_ops;
@@ -226,7 +226,7 @@ fn install(global: bool, targets: &[SkillTarget], verbose: bool) -> Result<()> {
     });
 
     if results.failed_targets().len() < results.0.len() {
-        eprintln!();
+        print_line("");
         info("Agents reading these directories pick up the skill automatically.");
     }
     results.into_result("install")

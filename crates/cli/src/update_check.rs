@@ -264,6 +264,18 @@ fn resolve_notice(
     render_notice(current, latest, color)
 }
 
+/// Write `notice` to `out`, best effort: it comes after the command's result,
+/// so a failed write (closed stderr) must not change the exit status.
+///
+/// # Arguments
+///
+/// * `notice` - The rendered notice, its final newline included
+/// * `out` - Where to write it (stderr)
+fn write_notice(notice: &str, out: &mut dyn Write) {
+    let _ = out.write_all(notice.as_bytes());
+    let _ = out.flush();
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Public API
 // ─────────────────────────────────────────────────────────────────────────────
@@ -385,8 +397,7 @@ impl Checker {
             self.cached_latest.as_ref(),
             self.color,
         ) {
-            eprint!("{notice}");
-            let _ = std::io::stderr().flush();
+            write_notice(&notice, &mut std::io::stderr());
         }
     }
 }
@@ -463,6 +474,34 @@ mod tests {
         assert!(!should_check(false, true, false)); // ineligible command
         assert!(!should_check(true, false, false)); // not a TTY
         assert!(!should_check(true, true, true)); // opted out
+    }
+
+    // ── write_notice ─────────────────────────────────────────────────────
+
+    /// A writer whose reader is gone: every write fails with `BrokenPipe`.
+    struct ClosedPipe;
+
+    impl Write for ClosedPipe {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+    }
+
+    #[test]
+    fn write_notice_adds_nothing_to_the_text() {
+        let mut out = Vec::new();
+        write_notice("┌─┐\n└─┘\n", &mut out);
+        assert_eq!(out, "┌─┐\n└─┘\n".as_bytes());
+    }
+
+    #[test]
+    fn write_notice_ignores_a_closed_stream() {
+        // Must return normally: a panic here would replace the exit status.
+        write_notice("notice\n", &mut ClosedPipe);
     }
 
     // ── state round-trip ─────────────────────────────────────────────────
