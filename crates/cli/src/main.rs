@@ -22,10 +22,14 @@ mod update_check;
 #[cfg(feature = "vendored-openssl")]
 use openssl as _;
 
+use std::future::Future;
 use std::io::Write;
+use std::panic::{self, AssertUnwindSafe};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
+use tokio::runtime::Runtime;
 
 use apvm_core::Apvm;
 use apvm_core::config_io::load_config_file;
@@ -105,6 +109,14 @@ enum Commands {
 // Main Entry Point
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// How long the exit waits for blocking work still running once the command
+/// ended ([`run_to_end`]).
+///
+/// It never cuts off work that must finish: commands await their own
+/// blocking work (cache writes included). What can be left is work given up
+/// on, such as the update check's DNS lookup or a wait for the cache lock.
+const EXIT_PATIENCE: Duration = Duration::from_secs(2);
+
 /// Main entry point: builds the async runtime and runs the command.
 ///
 /// A `current_thread` Tokio runtime is enough for a CLI (git, GitHub API,
@@ -124,13 +136,37 @@ fn main() -> ExitCode {
             .enable_all()
             .build()
         {
-            Ok(runtime) => runtime.block_on(run()),
+            Ok(runtime) => run_to_end(runtime, run(), EXIT_PATIENCE),
             Err(e) => {
                 status::print_line(&format!("Error: could not start the async runtime: {e}"));
                 ExitCode::FAILURE
             }
         }
     })
+}
+
+/// Run `future` on `runtime`, then shut the runtime down, waiting at most
+/// `patience` for blocking work still running.
+///
+/// Merely dropping a runtime waits for that work without a limit, so a
+/// thread stuck on a file lock would keep apvm from exiting. A panic (a
+/// closed output pipe, see [`broken_pipe`]) is held back until the same
+/// shutdown is done, then goes on unwinding.
+///
+/// # Arguments
+///
+/// * `runtime` - The runtime, used up by this call
+/// * `future` - The work
+/// * `patience` - The longest wait after `future` ended; with nothing
+///   running there is no wait
+///
+/// # Returns
+///
+/// `future`'s value.
+fn run_to_end<F: Future>(runtime: Runtime, future: F, patience: Duration) -> F::Output {
+    let outcome = panic::catch_unwind(AssertUnwindSafe(|| runtime.block_on(future)));
+    runtime.shutdown_timeout(patience);
+    outcome.unwrap_or_else(|payload| panic::resume_unwind(payload))
 }
 
 /// Run one CLI invocation end to end.
@@ -470,9 +506,88 @@ pub(crate) fn tracing_requested() -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::time::Instant;
+
     use clap::CommandFactory;
 
     use super::*;
+
+    /// Far longer than any wait these tests expect.
+    const TOO_LONG: Duration = Duration::from_secs(30);
+
+    /// A runtime like `main`'s.
+    fn runtime() -> Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime")
+    }
+
+    /// What [`run_to_end`] gives for `end`, called while a blocking task
+    /// waits for a file lock held during the whole call. Fails, instead of
+    /// hanging, when the call waits for that task.
+    fn end_with_a_stuck_task(end: fn() -> u8) -> std::thread::Result<u8> {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("lock");
+        let held = File::create(&path).expect("the lock file");
+        held.lock().expect("the lock");
+
+        let (done, outcome) = mpsc::channel();
+        std::thread::spawn(move || {
+            let work = async move {
+                let (started, waiting) = tokio::sync::oneshot::channel();
+                tokio::task::spawn_blocking(move || {
+                    let file = File::open(&path).expect("the lock file");
+                    let _ = started.send(());
+                    let _ = file.lock();
+                });
+                waiting.await.expect("the task started");
+                end()
+            };
+            let run = || run_to_end(runtime(), work, Duration::from_millis(100));
+            let _ = done.send(panic::catch_unwind(AssertUnwindSafe(run)));
+        });
+        // `held` is released only when this function returns.
+        outcome
+            .recv_timeout(TOO_LONG)
+            .expect("the end must not wait for the stuck task")
+    }
+
+    #[test]
+    fn a_stuck_blocking_task_does_not_delay_the_end() {
+        assert_eq!(end_with_a_stuck_task(|| 7).expect("no panic"), 7);
+    }
+
+    #[test]
+    fn a_stuck_blocking_task_does_not_delay_a_panic() {
+        // A closed stdout panics: its exit status must still be reached.
+        let payload = end_with_a_stuck_task(|| panic::panic_any("closed pipe"))
+            .expect_err("the panic goes on");
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"closed pipe"));
+    }
+
+    #[test]
+    fn blocking_work_that_ends_in_time_is_waited_for_and_no_longer() {
+        let finished = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&finished);
+        let work = async move {
+            let (started, running) = tokio::sync::oneshot::channel();
+            tokio::task::spawn_blocking(move || {
+                let _ = started.send(());
+                std::thread::sleep(Duration::from_millis(100));
+                flag.store(true, Ordering::SeqCst);
+            });
+            running.await.expect("the task started");
+        };
+        let start = Instant::now();
+        run_to_end(runtime(), work, TOO_LONG);
+        assert!(finished.load(Ordering::SeqCst), "the work was cut off");
+        assert!(start.elapsed() < TOO_LONG, "the whole patience was spent");
+    }
 
     #[test]
     fn cli_definition_is_consistent() {
