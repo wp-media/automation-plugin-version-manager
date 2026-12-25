@@ -2,6 +2,10 @@
 //!
 //! Command-line interface for building and managing WordPress plugin versions.
 
+// Use `status::print_line` instead: the one place that decides what a failed
+// write to stderr means.
+#![cfg_attr(not(test), deny(clippy::print_stderr))]
+
 mod broken_pipe;
 mod color;
 mod commands;
@@ -122,7 +126,7 @@ fn main() -> ExitCode {
         {
             Ok(runtime) => runtime.block_on(run()),
             Err(e) => {
-                eprintln!("Error: could not start the async runtime: {e}");
+                status::print_line(&format!("Error: could not start the async runtime: {e}"));
                 ExitCode::FAILURE
             }
         }

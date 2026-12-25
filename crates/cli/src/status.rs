@@ -38,9 +38,25 @@ fn line(kind: Kind, msg: &str, styled: bool) -> String {
     }
 }
 
+/// Print `text` and a newline to stderr. The only `eprintln!` of the CLI, so
+/// that what a failed write means is decided here.
+///
+/// # Arguments
+///
+/// * `text` - The line, without its end (empty for a blank line)
+///
+/// # Panics
+///
+/// When the write fails, as `eprintln!` does. A closed stderr is caught by
+/// [`crate::broken_pipe::run`], which ends the command with exit status 141.
+#[expect(clippy::print_stderr, reason = "the one allowed `eprintln!`")]
+pub fn print_line(text: &str) {
+    eprintln!("{text}");
+}
+
 /// Print a status line of `kind` to stderr.
 fn emit(kind: Kind, msg: &str) {
-    eprintln!("{}", line(kind, msg, color::colors_enabled(Stream::Stderr)));
+    print_line(&line(kind, msg, color::colors_enabled(Stream::Stderr)));
 }
 
 /// Print a success line (`  ✓  msg`) to stderr.

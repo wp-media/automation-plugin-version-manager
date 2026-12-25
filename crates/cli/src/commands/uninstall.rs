@@ -45,7 +45,7 @@ use crate::prompt::confirm;
 // The unit tests below check the shared answer rule this command relies on.
 #[cfg(test)]
 use crate::prompt::is_affirmative;
-use crate::status::{bold, dim, info, success, warn, yellow};
+use crate::status::{bold, dim, info, print_line, success, warn, yellow};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Constants
@@ -323,7 +323,7 @@ fn removal_messages(
 /// warns, so the binary is still uninstalled.
 fn remove_global_skills(skills: &[GlobalSkill]) {
     if !skills.is_empty() {
-        eprintln!();
+        print_line("");
     }
     for message in removal_messages(skills, super::skill::remove_installation) {
         match message {
@@ -367,20 +367,20 @@ pub fn execute(skip_confirm: bool) -> Result<()> {
         group_by_identity(super::skill::detect_global_installations(), entry_identity);
 
     // ── 2. Display plan ──────────────────────────────────────────────────
-    eprintln!();
+    print_line("");
     info(&format!(
         "This will uninstall {} {}.",
         bold("apvm"),
         bold(CURRENT_VERSION)
     ));
-    eprintln!();
+    print_line("");
     for line in plan_lines(&exe_path, &global_skills, colors_enabled(Stream::Stderr)) {
-        eprintln!("{line}");
+        print_line(&line);
     }
 
     // ── 3. Confirm ───────────────────────────────────────────────────────
     if !skip_confirm {
-        eprintln!();
+        print_line("");
         let confirmed = confirm(&format!(
             "  {} ",
             yellow("? Are you sure you want to uninstall apvm? [y/N]")
@@ -388,7 +388,7 @@ pub fn execute(skip_confirm: bool) -> Result<()> {
         .map_err(|e| Error::Uninstall(e.to_string()))?;
 
         if !confirmed {
-            eprintln!();
+            print_line("");
             info("Uninstall cancelled.");
             return Ok(());
         }
@@ -410,7 +410,7 @@ pub fn execute(skip_confirm: bool) -> Result<()> {
     // `bin_dir`, allowing us to remove that directory afterwards.
     //
     // Source: https://docs.rs/self-replace/1.5.0/self_replace/fn.self_delete_outside_path.html
-    eprintln!();
+    print_line("");
     self_replace::self_delete_outside_path(&bin_dir).map_err(|e| {
         Error::Uninstall(format!(
             "Failed to remove the apvm binary: {e}\n\
@@ -445,22 +445,22 @@ pub fn execute(skip_confirm: bool) -> Result<()> {
     }
 
     // ── 7. Print success ─────────────────────────────────────────────────
-    eprintln!();
+    print_line("");
     success(&format!("apvm {} has been uninstalled.", CURRENT_VERSION));
-    eprintln!();
-    eprintln!(
+    print_line("");
+    print_line(&format!(
         "  {}",
         dim("To clean up PATH entries from your shell config, remove any line")
-    );
-    eprintln!(
+    ));
+    print_line(&format!(
         "  {}",
         dim("containing \".apvm/bin\" from your shell profile (e.g. ~/.zshrc).")
-    );
-    eprintln!(
+    ));
+    print_line(&format!(
         "  {}",
         dim("This is optional — leftover entries are completely harmless.")
-    );
-    eprintln!();
+    ));
+    print_line("");
 
     Ok(())
 }
