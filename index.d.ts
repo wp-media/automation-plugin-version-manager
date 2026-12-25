@@ -58,7 +58,9 @@ export declare class Apvm {
    * `createWithTokenResolution()` instead.
    *
    * This method is async because the underlying HTTP client (octocrab)
-   * requires a Tokio runtime during initialization.
+   * requires a Tokio runtime during initialization. It waits at most 10 s
+   * for a missing cache that another process has locked; the first build
+   * then creates it.
    *
    * # Arguments
    *
@@ -97,7 +99,8 @@ export declare class Apvm {
    * 5. gh CLI config file (`~/.config/gh/hosts.yml`)
    *
    * This method is async because it may need to execute `gh auth token`
-   * as a subprocess.
+   * as a subprocess, killed and skipped after 10 s. The wait for a locked
+   * cache is limited as in `create()`.
    *
    * # Arguments
    *
