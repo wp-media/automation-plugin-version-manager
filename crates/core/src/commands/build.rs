@@ -8,7 +8,7 @@ use crate::build::progress::{BuildEvent, BuildPhase, BuildStep, ProgressReporter
 use crate::build::{ArtifactOrigin, BuildResult, ProducedArtifact};
 use crate::cache_status::CacheStatus;
 use crate::commands::build_target::BuildTarget;
-use crate::commands::cache::{self, FilesToStore, ReleaseReuseOutcome, ReuseOutcome};
+use crate::commands::cache::{self, FilesToStore, ReleaseReuseOutcome, ReuseOutcome, StoreJob};
 use crate::commands::checked_out::{self, CheckedOut, Delivery, build_checked_out, deliver};
 use crate::commands::checkout::{checkout_resolved_on, unpinned_fork};
 use crate::commands::from_repo;
@@ -831,6 +831,34 @@ fn repoint_to_cache(artifacts: &mut [ProducedArtifact], stored: &[StoredArtifact
     }
 }
 
+/// A finished pipeline: its artifacts are delivered (or, for a warm, cached).
+/// Only the cache write of a delivering build may be left.
+pub(crate) struct Produced {
+    /// The result.
+    output: BuildOutput,
+    /// The cache write still to do, if any.
+    store_job: Option<StoreJob>,
+}
+
+impl Produced {
+    /// An `output` with nothing left to store.
+    fn complete(output: BuildOutput) -> Self {
+        Self {
+            output,
+            store_job: None,
+        }
+    }
+
+    /// Do the cache write, if any ([`StoreJob::finish`]: bounded, a problem
+    /// is only a warning on `reporter`), and hand out the result.
+    pub(crate) async fn finish(self, reporter: &dyn ProgressReporter) -> BuildOutput {
+        if let Some(job) = self.store_job {
+            job.finish(reporter).await;
+        }
+        self.output
+    }
+}
+
 /// Command to build a project from any git reference.
 ///
 /// Supports automatic detection of reference types:
@@ -1062,6 +1090,24 @@ impl<'a> BuildCommand<'a> {
         reporter: &dyn ProgressReporter,
         warm_cache: bool,
     ) -> Result<BuildOutput> {
+        let produced = self.produce(request, reporter, warm_cache).await?;
+        Ok(produced.finish(reporter).await)
+    }
+
+    /// [`execute`](Self::execute) up to delivery: everything but the cache
+    /// write of a delivering build, returned as [`Produced`]'s job. A warm
+    /// still stores in here: the write is its result, and reads files that
+    /// go when this returns.
+    ///
+    /// # Errors
+    ///
+    /// As [`execute`](Self::execute); nothing is left to store then.
+    pub(crate) async fn produce(
+        &self,
+        request: BuildRequest,
+        reporter: &dyn ProgressReporter,
+        warm_cache: bool,
+    ) -> Result<Produced> {
         // 1. Look up project in registry.
         let project_info = self.registry.get(&request.project)?;
 
@@ -1097,7 +1143,8 @@ impl<'a> BuildCommand<'a> {
                 reporter,
                 warm_cache,
             )
-            .await;
+            .await
+            .map(Produced::complete);
         }
 
         // 2. Validate authentication for private repositories (fail-fast),
@@ -1247,7 +1294,7 @@ impl<'a> BuildCommand<'a> {
         resolved: ResolvedRef,
         reporter: &dyn ProgressReporter,
         warm_cache: bool,
-    ) -> Result<BuildOutput> {
+    ) -> Result<Produced> {
         // Surface *what* was resolved (branch/tag/commit/PR) before any clone
         // or cache work, so consumers can display it up front (and show
         // which PR a refused approval is about).
@@ -1285,7 +1332,7 @@ impl<'a> BuildCommand<'a> {
             )
             .await
         {
-            return Ok(output);
+            return Ok(Produced::complete(output));
         }
 
         // 6. Clone → checkout → build → collect (with post-checkout partial
@@ -1554,10 +1601,10 @@ impl<'a> BuildCommand<'a> {
     /// authoritative version + commit are known (post-checkout), it performs
     /// **partial reuse**: requested variants already cached are copied from the
     /// store (origin [`ArtifactOrigin::Cache`]) and only the missing ones are
-    /// built (origin [`ArtifactOrigin::Built`]). The full delivered set is then
-    /// stored best-effort. The workspace is a temporary directory that is
-    /// auto-cleaned when it drops, so artifacts are collected to the output
-    /// directory before it goes out of scope.
+    /// built (origin [`ArtifactOrigin::Built`]). Storing the full delivered set
+    /// is left to the returned [`Produced`]. The workspace is a temporary
+    /// directory that is auto-cleaned when it drops, so artifacts are collected
+    /// to the output directory before it goes out of scope.
     ///
     /// When `warm_cache` is set nothing is collected to an output directory:
     /// reused variants reference the cache in place, freshly built variants stay
@@ -1598,7 +1645,7 @@ impl<'a> BuildCommand<'a> {
         resolved: ResolvedRef,
         reporter: &dyn ProgressReporter,
         warm_cache: bool,
-    ) -> Result<BuildOutput> {
+    ) -> Result<Produced> {
         let output_dir = request.output_dir.as_path();
         let builder = project_info.builder.as_ref();
         let variants = request.variant_refs();
@@ -1800,29 +1847,29 @@ impl<'a> BuildCommand<'a> {
         // opened / disabled config (`store == None`) skips warming. Idempotent:
         // reused files are recognized, not recopied; never fails the build.
         //
-        // In warm mode this store is the whole point (built artifacts are still
-        // in the workspace and copied in here), and the returned build lets us
-        // re-point the delivered artifacts at their stable in-cache paths before
-        // the workspace is dropped.
+        // A delivered build leaves the write to the caller. In warm mode it is
+        // the whole point (built artifacts are still in the workspace and
+        // copied in here), and the returned build lets us re-point the
+        // artifacts at their stable in-cache paths before the workspace is
+        // dropped.
         //
         // An untrusted fork PR's or another repository's build is never
         // stored (cache keys hold no trust, nor the repository).
+        let mut store_job = None;
         if !cacheable {
             tracing::debug!("untrusted fork PR or other-repository build: not stored in the cache");
         } else if let Some(store) = self.store.clone() {
-            let stored = cache::store_build(
-                store,
-                output.to_build_metadata(&request.project),
-                files.reusing(in_cache),
-                reporter,
-            )
-            .await;
-            if warm_cache && let Some(stored) = stored {
+            let metadata = output.to_build_metadata(&request.project);
+            let files = files.reusing(in_cache);
+            if !warm_cache {
+                store_job = Some(StoreJob::build(store, metadata, files));
+            } else if let Some(stored) = cache::store_build(store, metadata, files, reporter).await
+            {
                 repoint_to_cache(&mut output.result.artifacts, &stored.artifacts);
             }
         }
 
-        Ok(output)
+        Ok(Produced { output, store_job })
     }
 
     /// Attempt to resolve GitHub-hosted refs before cloning.
@@ -2186,7 +2233,7 @@ impl<'a> BuildCommand<'a> {
         no_cache: bool,
         warm_cache: bool,
         reporter: &dyn ProgressReporter,
-    ) -> Result<BuildOutput> {
+    ) -> Result<Produced> {
         let owner = &target.owner;
         let repo = &target.repo;
         let builder = project_info.builder.as_ref();
@@ -2480,10 +2527,12 @@ impl<'a> BuildCommand<'a> {
         // Gated on store presence only (like the build path) so `--no-cache`
         // still refreshes the cache; only a disabled/unopened store skips it.
         //
-        // In warm mode this is the whole point (freshly downloaded assets live
-        // in the temp dir and are copied in here), and the returned release lets
-        // us re-point the delivered artifacts at their stable in-cache paths
-        // before the temp dir is dropped.
+        // A delivered download leaves the write to the caller. In warm mode it
+        // is the whole point (freshly downloaded assets live in the temp dir
+        // and are copied in here), and the returned release lets us re-point
+        // the artifacts at their stable in-cache paths before the temp dir is
+        // dropped.
+        let mut store_job = None;
         if let Some(store) = self.store.clone() {
             let mut metadata = ReleaseMetadata::new(&project_info.name, tag);
             // The version is informational on release rows; an exotic tag can
@@ -2498,13 +2547,16 @@ impl<'a> BuildCommand<'a> {
             // delivered `output` artifacts still carry the resolved variant for
             // provenance display.
             let files = files.reusing(in_cache);
-            let stored = cache::store_release(store, metadata, files, reporter).await;
-            if warm_cache && let Some(stored) = stored {
+            if !warm_cache {
+                store_job = Some(StoreJob::release(store, metadata, files));
+            } else if let Some(stored) =
+                cache::store_release(store, metadata, files, reporter).await
+            {
                 repoint_to_cache(&mut output.result.artifacts, &stored.assets);
             }
         }
 
-        Ok(output)
+        Ok(Produced { output, store_job })
     }
 
     /// Resolve the version based on the builder's
@@ -2565,7 +2617,7 @@ mod tests {
 
     impl BuildCommand<'_> {
         /// [`BuildCommand::build_resolved_on`] for `project_info`'s registry
-        /// target.
+        /// target, with its cache write.
         async fn build_resolved(
             &self,
             request: &BuildRequest,
@@ -2575,15 +2627,17 @@ mod tests {
             warm_cache: bool,
         ) -> Result<BuildOutput> {
             let target = BuildTarget::registry(project_info);
-            self.build_resolved_on(
-                request,
-                project_info,
-                &target,
-                resolved,
-                reporter,
-                warm_cache,
-            )
-            .await
+            let produced = self
+                .build_resolved_on(
+                    request,
+                    project_info,
+                    &target,
+                    resolved,
+                    reporter,
+                    warm_cache,
+                )
+                .await?;
+            Ok(produced.finish(reporter).await)
         }
 
         /// [`BuildCommand::try_cache_fast_path_on`] for `project_info`'s
@@ -4677,7 +4731,9 @@ mod tests {
                 false,
             )
             .await
-            .unwrap();
+            .unwrap()
+            .finish(&NullReporter)
+            .await;
 
         let delivered = std::fs::read(out.path().join("plugin.zip")).unwrap();
         (output, delivered)
@@ -4794,7 +4850,9 @@ mod tests {
         let output = cmd
             .build_resolved_on(&request, project_info, &target, resolved, &reporter, false)
             .await
-            .unwrap();
+            .unwrap()
+            .finish(&reporter)
+            .await;
 
         assert_eq!(output.commit, target_head, "built the target's commit");
         let delivered = std::fs::read(out.path().join("plugin.zip")).unwrap();
@@ -4877,13 +4935,24 @@ mod tests {
         }
 
         /// Clone and build `commit` into the shared output directory (or
-        /// warm the cache with it).
+        /// warm the cache with it), its cache write included.
         async fn build(
             &self,
             commit: &str,
             reporter: &dyn ProgressReporter,
             warm_cache: bool,
         ) -> Result<BuildOutput> {
+            let produced = self.produce(commit, reporter, warm_cache).await?;
+            Ok(produced.finish(reporter).await)
+        }
+
+        /// [`Self::build`] without the cache write of a delivering build.
+        async fn produce(
+            &self,
+            commit: &str,
+            reporter: &dyn ProgressReporter,
+            warm_cache: bool,
+        ) -> Result<Produced> {
             let store = Some(Arc::clone(&self.store));
             let cmd = BuildCommand::new(&self.github, &self.registry, &self.config, store);
             let project = self.registry.get("test").unwrap();
@@ -4961,6 +5030,65 @@ mod tests {
         assert_eq!(builds.delivered(), second, "the output is left alone");
         private_copy_removed(&first).await;
         private_copy_removed(&second).await;
+    }
+
+    #[tokio::test]
+    async fn a_build_ends_while_the_cache_stays_locked() {
+        // Delivered first; then the write is given up, its private copy gone
+        // at once (the process may exit now), and never recorded later.
+        use crate::commands::cache::testutil::{
+            detached_work_ended, lock_cache, private_copies_of, unique_content, with_warnings,
+        };
+        let builds = StoppableBuilds::new();
+        let content = unique_content("given-up");
+        let commit = builds.commit(&content);
+
+        let lock = lock_cache(builds.cache.path());
+        let ((), warnings) = with_warnings(async |reporter: &dyn ProgressReporter| {
+            let produced = builds.produce(&commit, reporter, false).await.unwrap();
+            assert_eq!(builds.delivered(), content);
+            assert_eq!(private_copies_of(&content).len(), 1);
+            let wait = std::time::Duration::from_millis(100);
+            let job = produced.store_job.expect("a cache write to do");
+            job.finish_within(wait, reporter).await;
+        })
+        .await;
+        assert_eq!(
+            warnings,
+            [
+                "this build was not written to the artifact cache within 100ms; \
+              it may not be cached"
+            ]
+        );
+        assert!(private_copies_of(&content).is_empty(), "removed at once");
+
+        drop(lock);
+        detached_work_ended(&builds.store, 1).await;
+        assert_eq!(builds.cached(&commit), None);
+        assert!(builds.store.list_builds(None, None).unwrap().is_empty());
+
+        builds.build(&commit, &NullReporter, false).await.unwrap();
+        assert_eq!(builds.cached(&commit), Some(content), "the next one is");
+    }
+
+    #[tokio::test]
+    async fn a_build_is_cached_once_finished_and_a_warm_leaves_no_job() {
+        use crate::commands::cache::testutil::with_warnings;
+        let builds = StoppableBuilds::new();
+        let commit = builds.commit("finished");
+        let ((), warnings) = with_warnings(async |reporter: &dyn ProgressReporter| {
+            let produced = builds.produce(&commit, reporter, false).await.unwrap();
+            assert_eq!(builds.cached(&commit), None, "only delivered so far");
+            produced.finish(reporter).await;
+        })
+        .await;
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(builds.cached(&commit).as_deref(), Some("finished"));
+
+        let warmed = builds.commit("warmed");
+        let produced = builds.produce(&warmed, &NullReporter, true).await.unwrap();
+        assert!(produced.store_job.is_none());
+        assert_eq!(builds.cached(&warmed).as_deref(), Some("warmed"));
     }
 
     #[tokio::test]
@@ -5192,19 +5320,21 @@ mod tests {
         let lock = lock_cache(cache.path());
         let download = async |reporter: &dyn ProgressReporter| {
             let (tag, input, dir) = ("v1.0.0", "release:v1.0.0", out.path());
-            cmd.download_release(
-                project,
-                &target,
-                tag,
-                input,
-                None,
-                &[],
-                dir,
-                false,
-                false,
-                reporter,
-            )
-            .await
+            let produced = cmd
+                .download_release(
+                    project,
+                    &target,
+                    tag,
+                    input,
+                    None,
+                    &[],
+                    dir,
+                    false,
+                    false,
+                    reporter,
+                )
+                .await?;
+            Ok(produced.finish(reporter).await)
         };
         stop_once_built(download, || {
             assert_eq!(std::fs::read(&file).unwrap(), b"asset", "delivered");

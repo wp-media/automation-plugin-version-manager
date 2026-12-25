@@ -14,10 +14,14 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use apvm_storage::ArtifactStore;
 
 use crate::Config;
+
+/// How long a finished build waits for its cache handle to close.
+const CLOSE_WAIT: Duration = Duration::from_secs(10);
 
 /// Whether an [`Apvm`](crate::Apvm) instance reads and writes the artifact
 /// cache right now. See [`Apvm::cache_status`](crate::Apvm::cache_status).
@@ -138,11 +142,24 @@ pub(crate) async fn open_cache_async(config: &Config) -> (Held, CacheStatus) {
 }
 
 /// Let go of `store` on the blocking thread pool: closing the last handle
-/// may checkpoint the database's WAL, which is I/O.
+/// may checkpoint the database's WAL, which is I/O. Waits at most
+/// [`CLOSE_WAIT`]; a slower close ends in the background.
+///
+/// # Panics
+///
+/// With a store, outside a Tokio runtime with time enabled.
 pub(crate) async fn close_async(store: Held) {
+    close_within(store, CLOSE_WAIT).await;
+}
+
+/// [`close_async`] with its limit, `wait`, as a parameter.
+async fn close_within(store: Held, wait: Duration) {
     if let Some(store) = store {
+        let closing = tokio::task::spawn_blocking(move || drop(store));
         // A failed close task only means the handle was dropped there.
-        let _ = tokio::task::spawn_blocking(move || drop(store)).await;
+        if tokio::time::timeout(wait, closing).await.is_err() {
+            tracing::debug!("the artifact cache is still closing after {wait:?}; not waiting");
+        }
     }
 }
 
@@ -313,6 +330,35 @@ mod tests {
         close_async(Some(store)).await;
         assert_eq!(watcher.strong_count(), 0, "the store is closed");
         close_async(None).await;
+    }
+
+    #[test]
+    fn a_close_that_cannot_run_yet_is_not_waited_for() {
+        let (_root, dir) = temp_cache();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        runtime.block_on(async {
+            let (store, _) = open_cache_async(&Config::new(dir)).await;
+            let store = store.unwrap();
+            let watcher = Arc::downgrade(&store);
+            // The pool's only thread is taken, so the close stays queued. Not
+            // forever: a close waited for then fails the test, not hangs it.
+            let limit = Duration::from_secs(10);
+            let blocker = tokio::task::spawn_blocking(move || released.recv_timeout(limit));
+
+            close_within(Some(store), Duration::from_millis(50)).await;
+            assert_eq!(watcher.strong_count(), 1, "not closed yet");
+
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            // Queued behind the close, on the same thread.
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            assert_eq!(watcher.strong_count(), 0, "closed in the background");
+        });
     }
 
     #[test]
