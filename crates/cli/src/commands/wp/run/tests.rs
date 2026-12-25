@@ -871,3 +871,131 @@ fn outcome_of_one_site_without_a_site_is_not_run() {
     assert_eq!((failure.exit_code(), failure.code()), (255, "site_locked"));
     assert!(outcome(&report(vec![ran_ok("a")]), Scope::One, None).is_ok());
 }
+
+#[test]
+fn a_run_without_its_log_says_so_in_the_document() {
+    let fixture = Fixture::new();
+    std::fs::write(&fixture.logs, "a file, not a directory").expect("file");
+    let args = ["-s", "shop", "--json", "--", "plugin", "list"];
+    let result = report(vec![ran("shop", 0, b"", b"")]);
+    let ran = run_with(&fixture, &args, result, None);
+    assert_eq!(ran.exit(), 0);
+    let document: Value = serde_json::from_str(&ran.console.out).expect("one JSON document");
+    assert_eq!(document["log"], Value::Null);
+    assert_eq!(document["notices"][0]["kind"], "run_log_unavailable");
+}
+
+/// An [`Engine`] that cannot run.
+struct RefusingEngine;
+
+impl Engine for RefusingEngine {
+    async fn run(
+        &self,
+        _targets: &Targets,
+        _run: WpRun,
+        _reporter: &dyn SiteReporter,
+    ) -> apvm_sites::Result<RunReport> {
+        Err(apvm_sites::Error::Internal {
+            context: "running",
+            reason: "refused".into(),
+        })
+    }
+}
+
+/// The document of `apvm wp run <args>` on `fixture` and engine, a
+/// failure's as [`WpRunArgs::execute`] prints it, and the stderr.
+fn document_of<E: Engine>(
+    fixture: &Fixture,
+    args: &[&str],
+    engine: E,
+    answer: Option<bool>,
+) -> (Value, String) {
+    let parsed = parse(args).expect("parses");
+    let mut recorder = Recorder::new();
+    recorder.run(answer, |console| {
+        let raw = &mut Raw {
+            out: &mut |_: &[u8]| {},
+            err: &mut |_: &[u8]| {},
+        };
+        let context = fixture.context();
+        let run = parsed.run(&context, console, raw, |_| NullReporter, |_| engine);
+        print_json_failure(&block_on(run), parsed.json, console);
+    });
+    let document = serde_json::from_str(&recorder.out).expect("one JSON document");
+    (document, recorder.err)
+}
+
+/// The messages of `document`'s `list` (`warnings` or `notices`) of kind
+/// `targets`.
+fn target_messages<'a>(document: &'a Value, list: &str) -> Vec<&'a str> {
+    let notes = document[list].as_array().map_or(&[][..], Vec::as_slice);
+    notes
+        .iter()
+        .filter(|note| note["kind"] == "targets")
+        .filter_map(|note| note["message"].as_str())
+        .collect()
+}
+
+#[test]
+fn json_holds_the_selections_warnings_once_whatever_the_end() {
+    let fixture = Fixture::with(|sites| {
+        let twin = Site::new("shop-copy", "srv", "/var/www/shop");
+        sites.add_site(twin).expect("site");
+        let empty = apvm_sites::Group::new("none", Vec::new());
+        sites.add_group(empty).expect("group");
+    });
+    let targets = ["-s", "shop,shop-copy", "-g", "none", "--json"];
+    let long = "a".repeat(140_000);
+    let write = ["--", "cache", "flush"];
+    let too_long = ["--", "option", "get", long.as_str()];
+    let confirmed = ["-y", "--", "cache", "flush"];
+    let engine = || FakeEngine {
+        report: written_twice(),
+        calls: Calls::default(),
+    };
+    let documents = [
+        // No terminal, declined, a refused argument.
+        ("notices", &write[..], None),
+        ("notices", &write, Some(false)),
+        ("notices", &too_long, None),
+        // Run, with and without a question.
+        ("warnings", &write, Some(true)),
+        ("warnings", &confirmed, None),
+    ]
+    .map(|(list, command, answer)| {
+        let args = [&targets, command].concat();
+        (list, document_of(&fixture, &args, engine(), answer))
+    });
+    let args = [&targets, &confirmed[..]].concat();
+    let failed = document_of(&fixture, &args, RefusingEngine, None);
+    for (list, (document, err)) in documents.into_iter().chain([("notices", failed)]) {
+        let other = ["notices", "warnings"].into_iter().find(|key| *key != list);
+        assert_eq!(target_messages(&document, other.unwrap()).len(), 0);
+        let messages = target_messages(&document, list);
+        assert_eq!(messages.len(), 2, "{document}");
+        for message in messages {
+            assert_eq!(err.matches(message).count(), 1, "{document}\n{err}");
+        }
+    }
+}
+
+#[test]
+fn every_document_of_a_newer_inventory_holds_its_notice() {
+    let fixture = Fixture::new();
+    let text = std::fs::read_to_string(&fixture.inventory).expect("inventory");
+    let newer = text.replacen("\"version\": 1", "\"version\": 9", 1);
+    assert_ne!(newer, text);
+    std::fs::write(&fixture.inventory, newer).expect("write");
+    let args = ["-g", "qa", "--json", "--", "cache", "flush"];
+    for answer in [None, Some(false), Some(true)] {
+        let engine = FakeEngine {
+            report: written(),
+            calls: Calls::default(),
+        };
+        let (document, _) = document_of(&fixture, &args, engine, answer);
+        assert_eq!(
+            document["notices"][0]["kind"], "inventory_read_only",
+            "{document}"
+        );
+    }
+}

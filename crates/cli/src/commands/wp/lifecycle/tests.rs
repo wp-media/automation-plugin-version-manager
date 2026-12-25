@@ -1011,3 +1011,272 @@ fn run_notes_open_the_run_log_and_join_the_json_warnings() {
         );
     }
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Notices
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// The notes of an install: a package warning and an ignored `--ver`.
+fn install_notes() -> RunNotes {
+    RunNotes {
+        warnings: vec![
+            RunWarning {
+                kind: "package_symlinks",
+                file: Some("/z/a.zip".into()),
+                message: "entries stored as symbolic links".into(),
+            },
+            RunWarning {
+                kind: "version_ignored",
+                file: None,
+                message: "--ver ignored".into(),
+            },
+        ],
+        log: Vec::new(),
+    }
+}
+
+/// [`install_notes`] as the notices of a document without `warnings`.
+fn install_notices() -> Vec<Value> {
+    vec![
+        serde_json::json!({
+            "kind": "package_symlinks",
+            "message": "/z/a.zip: entries stored as symbolic links"
+        }),
+        serde_json::json!({"kind": "version_ignored", "message": "--ver ignored"}),
+    ]
+}
+
+/// [`run_noted_on`] one site.
+fn run_noted(fixture: &Fixture, site: &str, run: RunArgs, answer: Option<bool>) -> Ran {
+    let (request, _) = switch();
+    let targets = Targets::new().with_sites([site]);
+    run_noted_on(fixture, request, targets, run, answer)
+}
+
+/// Run `request` (planned and reported as a switch) with [`install_notes`]
+/// on `targets` of `fixture`, printing a failure's document as
+/// [`execute_with`] does.
+fn run_noted_on(
+    fixture: &Fixture,
+    request: OperationRequest,
+    targets: Targets,
+    run: RunArgs,
+    answer: Option<bool>,
+) -> Ran {
+    let (switched, report) = switch();
+    let calls = Calls::default();
+    let engine = FakeEngine {
+        plan: plan_of(switched, &shop()),
+        report,
+        calls: Rc::clone(&calls),
+    };
+    let job = Job {
+        request,
+        options: PlanOptions::default(),
+        targets,
+        run,
+        flags: FLAGS,
+    };
+    let mut console = Recorder::new();
+    let context = fixture.context();
+    let notes = install_notes();
+    let result = console.run(answer, |console| {
+        let run_it = super::run_with(job, &notes, &context, console, &NullReporter, |_| engine);
+        let result = block_on(run_it);
+        print_json_failure(&result, run.json, console);
+        result
+    });
+    let calls = calls.borrow().clone();
+    Ran {
+        result,
+        console,
+        calls,
+    }
+}
+
+/// The one document `ran` printed.
+fn document_of(ran: &Ran) -> Value {
+    serde_json::from_str(&ran.console.out).expect("one JSON document")
+}
+
+#[test]
+fn a_run_refused_before_its_report_names_its_log_and_warnings_in_the_document() {
+    let fixture = Fixture::new();
+    let ran = run_noted(&fixture, "shop", run_args(false, false, true), None);
+    assert!(ran.result.is_err(), "nobody to ask");
+    let log = std::fs::read_dir(&fixture.logs)
+        .expect("logs")
+        .next()
+        .expect("a log")
+        .expect("entry")
+        .path();
+    let document = document_of(&ran);
+    assert_eq!(document["error"]["code"], "confirmation_required");
+    let run_log = serde_json::json!({"kind": "run_log", "message": log.display().to_string()});
+    let expected: Vec<Value> = std::iter::once(run_log).chain(install_notices()).collect();
+    assert_eq!(document["notices"], Value::Array(expected));
+    // Stderr names the log once, as in text.
+    let line = failure_log_line(&log);
+    assert_eq!(ran.console.err.matches(&line).count(), 1);
+    assert!(ran.console.err.ends_with(&line), "{}", ran.console.err);
+    let text = run_noted(&Fixture::new(), "shop", run_args(false, false, false), None);
+    assert!(!text.console.err.contains("symbolic links"));
+    assert!(!text.console.out.contains("notices"));
+}
+
+#[test]
+fn a_run_refused_before_its_log_still_holds_its_warnings() {
+    let ran = run_noted(&Fixture::new(), "nope", run_args(false, true, true), None);
+    assert!(ran.calls.is_empty(), "{:?}", ran.calls);
+    let document = document_of(&ran);
+    assert_eq!(document["error"]["code"], "invalid_input");
+    assert_eq!(document["notices"], Value::Array(install_notices()));
+}
+
+#[test]
+fn a_declined_run_holds_its_warnings_as_notices() {
+    let fixture = Fixture::new();
+    let ran = run_noted(&fixture, "shop", run_args(false, false, true), Some(false));
+    let document = document_of(&ran);
+    assert_eq!(document["aborted"], true);
+    assert_eq!(document["notices"], Value::Array(install_notices()));
+}
+
+#[test]
+fn a_reported_run_holds_its_warnings_once_and_no_notices() {
+    for dry_run in [true, false] {
+        let fixture = Fixture::new();
+        let ran = run_noted(&fixture, "shop", run_args(dry_run, true, true), None);
+        let document = document_of(&ran);
+        assert!(document.get("notices").is_none(), "{document}");
+        let warnings = document["warnings"].as_array().expect("warnings");
+        let last = warnings.last().expect("a warning");
+        assert_eq!(
+            *last,
+            serde_json::json!({"kind": "version_ignored", "message": "--ver ignored"})
+        );
+    }
+}
+
+#[test]
+fn a_change_without_its_log_says_so_in_the_document() {
+    for (yes, applied) in [(true, true), (false, false)] {
+        let fixture = Fixture::new();
+        std::fs::write(&fixture.logs, "a file, not a directory").expect("file");
+        let ran = run_noted(&fixture, "shop", run_args(false, yes, true), None);
+        assert_eq!(ran.calls.contains(&"apply"), applied, "the run goes on");
+        let document = document_of(&ran);
+        let notices = document["notices"].as_array().expect("notices");
+        assert_eq!(notices[0]["kind"], "run_log_unavailable", "{document}");
+        assert!(
+            notices.iter().all(|note| note["kind"] != "run_log"),
+            "no log to name: {document}"
+        );
+        let message = notices[0]["message"].as_str().expect("a message");
+        assert_eq!(ran.console.err.matches(message).count(), 1);
+    }
+}
+
+/// What the empty group `none` of [`with_empty_group`] is warned with.
+const EMPTY_GROUP: &str = "group 'none' has no sites";
+
+/// The fixture, plus group `none` without sites.
+fn with_empty_group() -> Fixture {
+    let fixture = Fixture::new();
+    let mut sites = io::load(&fixture.inventory).expect("inventory");
+    sites
+        .add_group(apvm_sites::Group::new("none", Vec::new()))
+        .expect("group");
+    io::save(&fixture.inventory, &sites).expect("save");
+    fixture
+}
+
+/// `-s shop -g none`.
+fn shop_and_empty_group() -> Targets {
+    Targets::new().with_sites(["shop"]).with_groups(["none"])
+}
+
+/// The selection's warning, then [`install_notices`].
+fn selection_and_install_notices() -> Vec<Value> {
+    let selection = serde_json::json!({"kind": "targets", "message": EMPTY_GROUP});
+    std::iter::once(selection)
+        .chain(install_notices())
+        .collect()
+}
+
+#[test]
+fn a_document_without_warnings_holds_the_selections_as_notices() {
+    let (request, _) = switch();
+    let unknown_project = OperationRequest::Deactivate {
+        plugins: apvm_sites::ops::model::PluginSelection::Project("nope".into()),
+        no_load: false,
+    };
+    let json = run_args(false, false, true);
+    for (request, answer, code) in [
+        (request.clone(), None, Some("confirmation_required")),
+        (request, Some(false), None),
+        (unknown_project, None, Some("invalid_input")),
+    ] {
+        let fixture = with_empty_group();
+        let ran = run_noted_on(&fixture, request, shop_and_empty_group(), json, answer);
+        let document = document_of(&ran);
+        assert_eq!(document["error"]["code"].as_str(), code, "{document}");
+        let mut notices = document["notices"].as_array().expect("notices").clone();
+        notices.retain(|note| note["kind"] != "run_log");
+        assert_eq!(notices, selection_and_install_notices(), "{document}");
+        assert_eq!(ran.console.err.matches(EMPTY_GROUP).count(), 1);
+    }
+}
+
+#[test]
+fn a_report_holds_the_selections_warnings_once() {
+    for json in [true, false] {
+        let (request, _) = switch();
+        let run = run_args(false, true, json);
+        let targets = shop_and_empty_group();
+        let ran = run_noted_on(&with_empty_group(), request, targets, run, None);
+        assert!(ran.result.is_ok(), "{:?}", ran.result);
+        assert_eq!(ran.console.err.matches(EMPTY_GROUP).count(), 1);
+        let in_document = usize::from(json);
+        assert_eq!(ran.console.out.matches(EMPTY_GROUP).count(), in_document);
+        assert!(!ran.console.out.contains("notices"), "{}", ran.console.out);
+    }
+}
+
+#[test]
+fn every_document_of_a_newer_inventory_holds_its_notice() {
+    let fixture = Fixture::new();
+    let text = std::fs::read_to_string(&fixture.inventory).expect("inventory");
+    let newer = text.replacen("\"version\": 1", "\"version\": 9", 1);
+    assert_ne!(newer, text);
+    std::fs::write(&fixture.inventory, newer).expect("write");
+    // Planned, applied, aborted, refused.
+    for (dry_run, yes, answer) in [
+        (true, false, None),
+        (false, true, None),
+        (false, false, Some(false)),
+        (false, false, None),
+    ] {
+        let ran = run_noted(&fixture, "shop", run_args(dry_run, yes, true), answer);
+        let document = document_of(&ran);
+        assert_eq!(
+            document["notices"][0]["kind"], "inventory_read_only",
+            "{document}"
+        );
+    }
+}
+
+#[test]
+fn the_run_log_notice_has_the_path_unescaped() {
+    let mut fixture = Fixture::new();
+    // U+202E reorders the text after it: a terminal gets it escaped.
+    fixture.logs = fixture.logs.with_file_name("logs\u{202e}");
+    let ran = run_noted(&fixture, "shop", run_args(false, false, true), None);
+    let document = document_of(&ran);
+    let note = &document["notices"][0];
+    assert_eq!(note["kind"], "run_log", "{document}");
+    let path = note["message"].as_str().expect("a path");
+    assert!(Path::new(path).is_file(), "{path:?} can be opened as is");
+    assert!(ran.console.err.contains(r"logs\u{202e}"));
+    assert!(!ran.console.err.contains('\u{202e}'));
+}

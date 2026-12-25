@@ -11,6 +11,7 @@ use apvm_sites::{Code, EntityKind, PluginHint, ProjectHints, VariantHint};
 use clap::{Parser, ValueEnum};
 
 use super::*;
+use crate::commands::inventory::Recorder;
 
 /// `apvm wp list` alone, for parsing.
 #[derive(Parser, Debug)]
@@ -448,4 +449,56 @@ fn site_warnings_are_named_by_site() {
             ),
         ]
     );
+}
+
+/// The `notices` a `--json` document printed now would hold.
+fn notices_of(console: &mut Console<'_>) -> Vec<(&'static str, String)> {
+    let notices = std::mem::take(&mut console.notices).into_iter();
+    notices.map(|note| (note.kind, note.message)).collect()
+}
+
+#[test]
+fn a_run_log_that_cannot_start_is_a_warning_and_a_notice() {
+    let dir = tempfile::TempDir::new().expect("dir");
+    let blocked = dir.path().join("logs");
+    std::fs::write(&blocked, "a file, not a directory").expect("file");
+    let mut recorder = Recorder::new();
+    let (log, notices) = recorder.run(None, |console| {
+        let log = start_log(&blocked, OPERATION, console);
+        (log.is_some(), notices_of(console))
+    });
+    assert!(!log);
+    let [(kind, message)] = &notices[..] else {
+        panic!("one notice: {notices:?}");
+    };
+    assert_eq!(*kind, "run_log_unavailable");
+    assert!(
+        message.starts_with("cannot start the run log in "),
+        "{message}"
+    );
+    assert!(recorder.err.contains(message.as_str()), "{}", recorder.err);
+    assert_eq!(recorder.out, "");
+}
+
+#[test]
+fn a_run_log_not_written_whole_is_a_warning_and_a_notice() {
+    let path = Path::new("/l/x-list.log");
+    let mut recorder = Recorder::new();
+    let (log, notices) = recorder.run(None, |console| {
+        let ended = Err(std::io::Error::other("disk full"));
+        (finished(path, ended, console), notices_of(console))
+    });
+    assert_eq!(log, None);
+    let message = "the run log /l/x-list.log is incomplete: disk full";
+    assert_eq!(notices, [("run_log_incomplete", message.to_string())]);
+    assert!(recorder.err.contains(message), "{}", recorder.err);
+
+    // Written whole: its path, and nothing to say.
+    let mut recorder = Recorder::new();
+    let (log, notices) = recorder.run(None, |console| {
+        let ended = Ok(path.to_path_buf());
+        (finished(path, ended, console), notices_of(console))
+    });
+    assert_eq!((log.as_deref(), notices.len()), (Some(path), 0));
+    assert_eq!(recorder.err, "");
 }

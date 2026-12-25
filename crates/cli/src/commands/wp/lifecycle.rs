@@ -34,7 +34,7 @@ pub mod words;
 pub use apvm_sites::ops::record;
 
 use std::num::NonZeroUsize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use apvm_sites::ops::model::{OperationRequest, PlanOptions};
@@ -51,7 +51,7 @@ use self::record::PlanRecord;
 use self::text::{PlanParts, Users};
 use self::words::SiteUser;
 use super::args::RunArgs;
-use super::list::{Context, finish_log, start_log};
+use super::list::{Context, finish_log, note_targets, start_log, warn_targets};
 use super::render::ProgressRenderer;
 use crate::commands::inventory::{
     ABORTED, Console, Failure, FlagMap, Terminal, confirm_change, load, name_flags,
@@ -59,9 +59,11 @@ use crate::commands::inventory::{
 };
 
 /// What a command adds to its run besides the [`Job`] (`install --zip`'s
-/// packages): warnings for the `--json` document's top-level `warnings`,
-/// after the selection's and the plan's, and lines written at the start of
-/// the run log. Empty for the other commands.
+/// packages): warnings for the `--json` document, already shown on stderr
+/// (in the report's top-level `warnings`, after the selection's and the
+/// plan's; in the `notices` of a document without that field, see
+/// [`note_warnings`]), and lines written at the start of the run log. Empty
+/// for the other commands.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunNotes {
     /// The warnings.
@@ -70,7 +72,8 @@ pub struct RunNotes {
     pub log: Vec<String>,
 }
 
-/// A warning about the run's input (a package), as `--json` shows it.
+/// A warning about the run's input (a package, an ignored `--ver`), as
+/// `--json` shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunWarning {
     /// Its stable kind (`package_symlinks`, …).
@@ -398,7 +401,7 @@ pub async fn run<E: Engine>(
 
 /// Run `job` with all I/O through `console`; what the command adds to the
 /// run ([`RunNotes`]): its log lines open the run log, its warnings join
-/// the `--json` document's.
+/// the `--json` document, also when the run fails before its report.
 ///
 /// # Arguments
 ///
@@ -422,16 +425,84 @@ pub async fn run_with<E: Engine>(
     progress: &dyn SiteReporter,
     engine: impl FnOnce(Inventory) -> E,
 ) -> Result<(), Failure> {
+    // Filled by `until_report`, so it survives a failure.
+    let mut selection = Vec::new();
+    let ended = until_report(
+        &job,
+        notes,
+        context,
+        console,
+        progress,
+        engine,
+        &mut selection,
+    )
+    .await;
+    let warnings = (&selection[..], &notes.warnings[..]);
+    match ended {
+        Ok((finish, log)) => report(finish, &job, warnings, log.as_deref(), console),
+        Err(failure) => {
+            note_warnings(warnings, console);
+            Err(failure)
+        }
+    }
+}
+
+/// Keep the run's warnings as notices, for a `--json` document that has no
+/// `warnings` field (a failure, an aborted run). Nothing is printed: stderr
+/// has them already, as `<file>: <message>` when they are about a file.
+///
+/// # Arguments
+///
+/// * `(targets, own)` - What to know about the selection of sites, and the
+///   run's own warnings ([`RunNotes::warnings`])
+/// * `console` - Keeps them
+fn note_warnings((targets, own): (&[TargetWarning], &[RunWarning]), console: &mut Console<'_>) {
+    note_targets(targets, console);
+    for RunWarning {
+        kind,
+        file,
+        message,
+    } in own
+    {
+        match file {
+            Some(file) => console.note(kind, &format!("{file}: {message}")),
+            None => console.note(kind, message),
+        }
+    }
+}
+
+/// [`run_with`] up to its report. A run that fails once its log is open
+/// ends the log with the failure and names it: `Log: <path>` on stderr, a
+/// `run_log` notice for `--json`.
+///
+/// # Arguments
+///
+/// [`run_with`]'s, and `selection`, set to what to know about the
+/// selection of sites as soon as they are resolved.
+///
+/// # Returns
+///
+/// How the run ended, and the run log if one was written whole.
+///
+/// # Errors
+///
+/// [`run_with`]'s before the report.
+async fn until_report<E: Engine>(
+    job: &Job<'_>,
+    notes: &RunNotes,
+    context: &Context<'_>,
+    console: &mut Console<'_>,
+    progress: &dyn SiteReporter,
+    engine: impl FnOnce(Inventory) -> E,
+    selection: &mut Vec<TargetWarning>,
+) -> Result<(Finish, Option<PathBuf>), Failure> {
     let inventory = load(context.inventory, console)?;
     let resolved = inventory
         .resolve_targets(&job.targets)
         .map_err(|error| name_target_flags(error, 0))?;
-    if !job.run.json {
-        for warning in &resolved.warnings {
-            console.warn(&warning.to_string());
-        }
-    }
-    check_request(&job, context)?;
+    warn_targets(&resolved.warnings, console);
+    *selection = resolved.warnings;
+    check_request(job, context)?;
     let engine = engine(inventory);
     let log = start_log(context.log_dir, job.request.kind().as_str(), console);
     if let Some(log) = &log {
@@ -443,7 +514,7 @@ pub async fn run_with<E: Engine>(
             reporters.push(log);
         }
         let reporter = Fanout::new(reporters);
-        plan_and_apply(&job, &engine, console, &reporter, log.as_ref()).await
+        plan_and_apply(job, &engine, console, &reporter, log.as_ref()).await
     };
     if let (Err(failure), Some(log)) = (&finish, &log) {
         log.note(&failure_note(failure));
@@ -451,9 +522,9 @@ pub async fn run_with<E: Engine>(
     let log = log.and_then(|log| finish_log(log, console));
     if let (Err(_), Some(path)) = (&finish, &log) {
         (console.err)(&failure_log_line(path));
+        console.note("run_log", &path.display().to_string());
     }
-    let warnings = (&resolved.warnings[..], &notes.warnings[..]);
-    report(finish?, &job, warnings, log.as_deref(), console)
+    Ok((finish?, log))
 }
 
 /// The run log's last line for a run that failed before its report (a
@@ -658,7 +729,7 @@ fn ask(
 fn report(
     finish: Finish,
     job: &Job<'_>,
-    (warnings, own): (&[TargetWarning], &[RunWarning]),
+    warnings: (&[TargetWarning], &[RunWarning]),
     log: Option<&Path>,
     console: &mut Console<'_>,
 ) -> Result<(), Failure> {
@@ -666,7 +737,8 @@ fn report(
     match finish {
         Finish::Aborted if json => {
             (console.err)(ABORTED);
-            console.print(&json::aborted_json(job.request.kind())?);
+            note_warnings(warnings, console);
+            console.show(&json::aborted_json(job.request.kind())?, true);
         }
         Finish::Aborted => console.print(ABORTED),
         Finish::DryRun(plan, users, confirmation) => {
@@ -677,10 +749,10 @@ fn report(
                     parts,
                     &users,
                     confirmation.as_ref(),
-                    (warnings, own),
+                    warnings,
                     log,
                 )?;
-                console.print(&document);
+                console.show(&document, true);
             } else {
                 console.print(&text::dry_run_footer(confirmation.as_ref()));
             }
@@ -693,8 +765,8 @@ fn report(
         }
         Finish::Applied(report, plan) => {
             if json {
-                let document = json::result_json(&report, &plan, (warnings, own), log)?;
-                console.print(&document);
+                let document = json::result_json(&report, &plan, warnings, log)?;
+                console.show(&document, true);
             } else {
                 console.print(&format!("\n{}", text::result_text(&report, &plan, log)));
             }

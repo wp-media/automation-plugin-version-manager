@@ -153,11 +153,7 @@ impl ListArgs {
         let selection = inventory
             .resolve_targets(&self.targets.targets())
             .map_err(|error| name_target_flags(error, 0))?;
-        if !self.json {
-            for warning in &selection.warnings {
-                console.warn(&warning.to_string());
-            }
-        }
+        warn_targets(&selection.warnings, console);
         let log = start_log(context.log_dir, OPERATION, console);
         let mut reporters: Vec<&dyn SiteReporter> = vec![progress];
         if let Some(log) = &log {
@@ -176,7 +172,8 @@ impl ListArgs {
         let log = log.and_then(|log| finish_log(log, console));
         let results: Vec<SiteResult<'_>> = runs.iter().map(SiteResult::of).collect();
         if self.json {
-            console.print(&list_json(&results, &selection.warnings, log.as_deref())?);
+            let document = list_json(&results, &selection.warnings, log.as_deref())?;
+            console.show(&document, true);
         } else {
             for (site, warning) in site_warnings(&results) {
                 console.warn(&format!("{site}: {warning}"));
@@ -223,15 +220,42 @@ pub(super) fn rename_project(error: Error) -> Failure {
     crate::commands::inventory::name_flags(error, &[("project", "--project")])
 }
 
+/// Warn about the selection of sites, with or without `--json` (whose
+/// report has the same warnings in its `warnings`).
+///
+/// # Arguments
+///
+/// * `warnings` - What to know about the selection
+/// * `console` - Where the warnings go
+pub(super) fn warn_targets(warnings: &[TargetWarning], console: &mut Console<'_>) {
+    for warning in warnings {
+        console.warn(&warning.to_string());
+    }
+}
+
+/// Keep the selection's warnings as `targets` notices, for a `--json`
+/// document without a `warnings` field (a failure, a declined question).
+/// Nothing is printed: [`warn_targets`] did.
+///
+/// # Arguments
+///
+/// * `warnings` - What to know about the selection
+/// * `console` - Keeps them
+pub(super) fn note_targets(warnings: &[TargetWarning], console: &mut Console<'_>) {
+    for warning in warnings {
+        console.note("targets", &warning.to_string());
+    }
+}
+
 /// Start the run log of `operation` in `dir`; a log that cannot be
-/// started is a warning (a read changes nothing, so it goes on without
-/// one).
+/// started is a `run_log_unavailable` notice (a read changes nothing, so
+/// it goes on without one).
 ///
 /// # Arguments
 ///
 /// * `dir` - The run-log directory
 /// * `operation` - The run's name in the log's file name (`list`)
-/// * `console` - Where the warning goes
+/// * `console` - Where the notice goes
 pub(super) fn start_log(
     dir: &Path,
     operation: &str,
@@ -240,10 +264,13 @@ pub(super) fn start_log(
     match LogFileReporter::create(dir, operation) {
         Ok(log) => Some(log),
         Err(error) => {
-            console.warn(&format!(
-                "cannot start the run log in {}: {error}",
-                printable(&dir.display().to_string())
-            ));
+            console.notice(
+                "run_log_unavailable",
+                &format!(
+                    "cannot start the run log in {}: {error}",
+                    printable(&dir.display().to_string())
+                ),
+            );
             None
         }
     }
@@ -254,20 +281,39 @@ pub(super) fn start_log(
 /// # Arguments
 ///
 /// * `log` - The run log
-/// * `console` - Where a failure's warning goes
+/// * `console` - Where a failure's notice goes
 ///
 /// # Returns
 ///
-/// Its path, or `None` (and a warning) when it could not be written whole.
+/// Its path, or `None` (and a `run_log_incomplete` notice) when it could not
+/// be written whole.
 pub(super) fn finish_log(log: LogFileReporter, console: &mut Console<'_>) -> Option<PathBuf> {
     let path = log.path().to_path_buf();
-    match log.finish() {
+    finished(&path, log.finish(), console)
+}
+
+/// What [`finish_log`] returns and says for how the log ended.
+///
+/// # Arguments
+///
+/// * `path` - The run log
+/// * `ended` - [`LogFileReporter::finish`]'s result
+/// * `console` - Where a failure's notice goes
+fn finished(
+    path: &Path,
+    ended: std::io::Result<PathBuf>,
+    console: &mut Console<'_>,
+) -> Option<PathBuf> {
+    match ended {
         Ok(path) => Some(path),
         Err(error) => {
-            console.warn(&format!(
-                "the run log {} is incomplete: {error}",
-                printable(&path.display().to_string())
-            ));
+            console.notice(
+                "run_log_incomplete",
+                &format!(
+                    "the run log {} is incomplete: {error}",
+                    printable(&path.display().to_string())
+                ),
+            );
             None
         }
     }
