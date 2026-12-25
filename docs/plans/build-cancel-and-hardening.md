@@ -35,7 +35,7 @@ Status: **decided** (2026-12-24), not started. Target **3.6.0**, together with [
 
 - **Guarantee:** when `build()`/`warmCache()` rejects with `BuildCancelled` or `BuildTimedOut`, the running step's process tree was sent `SIGKILL` (limits: F4) and its temp workspace was removed (on Windows, files still open may stay). Nothing of it writes to the output directory any more. A cache write under way finishes in the background from its own copies: a cached build is complete and right, or absent.
 - **Output directory:** may hold complete zips from before the stop. Callers must ignore them.
-- **Build limit:** starts when core starts the build; ends at delivery, so a delivered build is never reported as timed out. The cache write that follows has its own wait of 60 s; after that the build succeeds with a warning. For a **warm** the cache write is the result: it counts as a step, inside the limit.
+- **Build limit:** starts when core starts the build; ends at delivery, so a delivered build is never reported as timed out. The cache write that follows has its own wait of 60 s; after that the write is given up and the build succeeds with a warning. For a **warm** the cache write is the result: it counts as a step, inside the limit.
 - **Cancel:** an abort before the promise settles gives `BuildCancelled`, even if the zips were just delivered.
 - **Steps** (each one's clock starts anew; the name is what the error shows):
 
@@ -154,10 +154,13 @@ J phases not named share no file with these. J3 waits for P2.3.
 
 ### P1.6 — Deliver, then cache
 
-- **Files:** `core/src/commands/{build,cache}.rs`, `core/src/lib.rs`, `core/src/cache_status.rs`.
-- **Do:** `BuildCommand::produce` (new, `pub(crate)`) does everything up to delivery and returns the output plus `Option<StoreJob>`: P1.5's `FilesToStore`, metadata and store. Only delivering builds have one; a warm still stores inside `produce`, since its workspace must outlive the write. `StoreJob::finish(reporter)` stores, waiting at most `CACHE_WRITE_WAIT` (60 s), then warns: `this build is still being written to the artifact cache; it may not be cached`. `execute` = `produce` + `finish` (public, unchanged for its callers). `Apvm::run` calls the two itself. `close_async` waits at most 10 s.
-- **Edge cases:** an error from `produce` still closes the store off the async thread; a failed store stays a warning. When the 60 s wait gives up, the CLI ends about 2 s later, so the private copy can be left in the temp directory: this phase must remove or sweep `apvm-store-*`.
-- **Tests:** lock held → `Ok`, one warning, and the entry appears once the lock is released (take the wait as a parameter); a normal build is cached when `build()` returns.
+- **Files:** `core/src/commands/{build,cache}.rs`, `core/src/lib.rs`, `core/src/cache_status.rs`; comment in `cli/src/main.rs`, core README.
+- **Built:**
+  - `BuildCommand::produce` (`pub(crate)`) does everything up to delivery and returns `Produced`: the output plus `Option<StoreJob>` (P1.5's `FilesToStore`, metadata, store). Only delivering builds have a job; a warm stores inside `produce`, without a limit of its own, since its workspace must outlive the write.
+  - `Produced::finish(reporter)` stores, waiting at most `CACHE_WRITE_WAIT` (60 s). `execute` = `produce` + `finish`; `Apvm::run` calls the two itself, then `close_async` (at most 10 s; also after an error from `produce`). Longest wait after delivery: 80 s (write 60, removing its copies 10, close 10), all outside P2.1A's limit.
+  - A write that takes longer is **given up**: still queued, it is cancelled; else its private copies are removed under it, so nothing stays in the temp directory when the process exits, and it records nothing once it gets the lock. Warning: `this build was not written to the artifact cache within 60s; it may not be cached`. Chosen over sweeping old `apvm-store-*` directories, which would leave a private plugin's code there for a day or more and do nothing on Windows.
+  - A store killed at any point leaves no record; the next one stores in full (tested by killing one).
+- **Not covered:** a process that ends during those 60 s (Ctrl+C, `SIGKILL`, a Node service that exits after dropping a build) leaves the copy, as it leaves the workspace (§7).
 
 ### P2.1A — Build limit
 
@@ -252,7 +255,7 @@ J phases not named share no file with these. J3 waits for P2.3.
 | Cancel and custom limits for `installBuild()` and `apvm wp install` | Default limits only (§2) | Later: needs a rule for a site that is already changing |
 | Killing background processes whose parent exited, on any system | They survive a stop (F4) | Process groups or cgroups, own plan |
 | Killing the whole tree on Windows | `npm`/`composer` under `cmd` may go on, and keep the workspace directory in place | Job Objects, own plan |
-| CLI Ctrl+C cleanup | Interrupted builds leave a temp directory behind | Small follow-up |
+| CLI Ctrl+C cleanup | Interrupted builds leave a temp directory behind (workspace, or the copies for the cache) | Small follow-up |
 | A limit in the sync `Apvm::new` and `Apvm::new_empty` with no cache yet and its lock held | They wait, as today (documented) | Use `Apvm::new_async` |
 | `signal`/`timeoutMs` on `buildFrom*` and `downloadRelease` | Use `build()` | No plan |
 | #3 duplicate parallel builds | Both still build in full | 3.7.0 |

@@ -554,11 +554,17 @@ impl Apvm {
                 .await;
         }
         let (store, status) = cache_status::open_cache_async(&self.config).await;
-        let outcome =
+        let produced =
             commands::BuildCommand::new(&self.github, &self.registry, &self.config, store.clone())
                 .with_cache_status(status)
-                .execute(request, reporter, warm_cache)
+                .produce(request, reporter, warm_cache)
                 .await;
+        // Delivered: what follows only concerns the cache, each part with
+        // its own limit.
+        let outcome = match produced {
+            Ok(produced) => Ok(produced.finish(reporter).await),
+            Err(error) => Err(error),
+        };
         cache_status::close_async(store).await;
         outcome
     }

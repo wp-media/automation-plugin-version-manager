@@ -484,7 +484,7 @@ Otherwise it:
 2. Checks if the ref is a release keyword and resolves it via the GitHub API
 3. Checks if the ref is a plain release tag and serves/downloads its assets (cache-aware)
 4. Resolves the ref to a commit **before** cloning, applies the [trust gate](#trust-gate-forkapproval), then tries the cache fast path. A hit requires the commit **and** version to match; when the version isn't known statically (a source-versioned plugin built without `--ver`), it is detected pre-clone by fetching just the plugin's version file at the commit (no clone), so a repeat build of the same commit still hits the cache
-5. Falls through to git-based builds (clone → checkout → build → collect), reusing any cached variants and warming the cache afterwards
+5. Falls through to git-based builds (clone → checkout → build → collect), reusing any cached variants and warming the cache afterwards. That write starts once the artifacts are delivered and is waited for at most 60 s (e.g. another process holds the cache lock); then the build succeeds with a `Warning` that it may not be cached
 
 ### Trust gate (`ForkApproval`)
 

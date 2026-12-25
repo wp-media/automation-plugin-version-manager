@@ -7,11 +7,12 @@
 //! - **Pure planners** — [`variant_keys`] and [`predicted_version`] — decide
 //!   *what* to look up, from the builder and request alone.
 //! - **Best-effort store operations** — [`fast_path_lookup_and_copy`],
-//!   [`reuse_and_copy`], [`store_build`] for builds, and
-//!   [`reuse_release_assets`], [`store_release`] for release downloads — run
-//!   the blocking SQLite + file I/O on [`tokio::task::spawn_blocking`] and
-//!   treat **every** failure as a cache miss (or a skipped warm). A cache
-//!   problem must never fail a build whose artifacts are otherwise fine.
+//!   [`reuse_and_copy`], [`store_build`] for builds,
+//!   [`reuse_release_assets`], [`store_release`] for release downloads, and
+//!   [`StoreJob`] for the write that follows a delivery — run the blocking
+//!   SQLite + file I/O on [`tokio::task::spawn_blocking`] and treat **every**
+//!   failure as a cache miss (or a skipped warm). A cache problem must never
+//!   fail a build whose artifacts are otherwise fine.
 //!
 //! # Detached work
 //!
@@ -20,6 +21,10 @@
 //! own future copies them out, and a store reads [`FilesToStore`], which never
 //! come from the output directory. So a stopped or parallel build can neither
 //! overwrite another build's output late nor cache it under its own commit.
+//!
+//! A write [`StoreJob`] gave up on loses its private copies at once: the
+//! process may be about to exit, and nobody would remove them after that.
+//! Should the write go on, it finds those files missing and records nothing.
 //!
 //! # `deliver` (build) vs. warm-only
 //!
@@ -31,7 +36,8 @@
 //! same pipeline as `build` while delivering nothing to an output directory.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::Duration;
 
 use apvm_storage::{
     ArtifactStore, BuildMetadata, LookupKey, LookupRequest, LookupResult, ReleaseMetadata,
@@ -42,6 +48,14 @@ use tempfile::TempDir;
 use crate::build::plugins::Builder;
 use crate::build::progress::{BuildEvent, ProgressReporter};
 use crate::build::{ArtifactOrigin, ProducedArtifact};
+
+/// How long a delivered build waits for its cache write (which may wait for
+/// another process's lock) before it ends without it.
+const CACHE_WRITE_WAIT: Duration = Duration::from_secs(60);
+
+/// How long a write that was given up is held up by the removal of its
+/// private copies.
+const WITHDRAW_WAIT: Duration = Duration::from_secs(10);
 
 /// The concrete variant keys a build request will deliver.
 ///
@@ -289,6 +303,63 @@ fn hand_out(
     Ok(dest)
 }
 
+/// The temporary directory of a write's private copies. The write owns it and
+/// removes it when it ends (on drop); whoever stops waiting for the write
+/// removes it earlier with [`Self::withdraw`].
+struct PrivateCopies {
+    /// The directory's path.
+    path: PathBuf,
+    /// The directory, until it is withdrawn.
+    dir: Mutex<Option<TempDir>>,
+}
+
+impl PrivateCopies {
+    /// Create the directory; on Unix for the owner only, as the zips may
+    /// come from a private repository.
+    ///
+    /// # Errors
+    ///
+    /// When it cannot be created.
+    fn create() -> std::io::Result<Self> {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("apvm-store-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let dir = builder.tempdir()?;
+        Ok(Self {
+            path: dir.path().to_path_buf(),
+            dir: Mutex::new(Some(dir)),
+        })
+    }
+
+    /// The directory's path.
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Remove the directory now, though the write still runs: it then fails
+    /// without a record. What cannot be removed yet (on Windows, a file being
+    /// read) is left to the write's end. Blocking.
+    fn withdraw(&self) {
+        let mut slot = self.dir.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(dir) = slot.take() else {
+            return;
+        };
+        match std::fs::remove_dir_all(dir.path()) {
+            // Disarmed: the write's end must not remove this path again, as
+            // it could be another process's by then.
+            Ok(()) => drop(dir.keep()),
+            Err(e) => {
+                tracing::debug!(error = %e, "cannot remove the private copies yet");
+                *slot = Some(dir);
+            }
+        }
+    }
+}
+
 /// The files a cache write reads. None is ever read from the output directory:
 /// another build may replace a file there at any moment.
 ///
@@ -301,7 +372,7 @@ pub(crate) struct FilesToStore {
     /// Reused from the cache, read there.
     reused: Vec<StoredArtifact>,
     /// Holds the private copies among `made`; removed on drop.
-    copies: Option<TempDir>,
+    copies: Option<Arc<PrivateCopies>>,
     /// Why a private copy failed.
     failure: Option<String>,
 }
@@ -400,27 +471,17 @@ impl FilesToStore {
         }
     }
 
-    /// The directory of the private copies, created on first use; on Unix for
-    /// the owner only, as the zips may come from a private repository.
+    /// The directory of the private copies, created on first use.
     ///
     /// # Errors
     ///
     /// When it cannot be created.
     fn copies_dir(&mut self) -> std::io::Result<&Path> {
-        let dir = match self.copies.take() {
-            Some(dir) => dir,
-            None => {
-                let mut builder = tempfile::Builder::new();
-                builder.prefix("apvm-store-");
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    builder.permissions(std::fs::Permissions::from_mode(0o700));
-                }
-                builder.tempdir()?
-            }
+        let copies = match self.copies.take() {
+            Some(copies) => copies,
+            None => Arc::new(PrivateCopies::create()?),
         };
-        Ok(self.copies.insert(dir).path())
+        Ok(self.copies.insert(copies).path())
     }
 
     /// Whether there is nothing to store (nor a failure to report).
@@ -506,20 +567,48 @@ fn in_cache(artifact: &StoredArtifact) -> SourceArtifact {
 /// write finishes even if the caller is dropped, and only then are the
 /// private copies removed.
 ///
+/// With a `wait`, a write that takes longer is given up, with a warning: it
+/// is cancelled if still queued, else its private copies are removed under
+/// it ([`PrivateCopies::withdraw`]).
+///
 /// # Returns
 ///
-/// `write`'s value, or `None` when there was nothing to store or it failed.
+/// `write`'s value, or `None` when there was nothing to store, it failed or
+/// it was given up.
 async fn store_detached<T: Send + 'static>(
     files: FilesToStore,
     write: impl Fn(&[SourceArtifact]) -> apvm_storage::Result<T> + Send + 'static,
     reporter: &dyn ProgressReporter,
     what: &str,
+    wait: Option<Duration>,
 ) -> Option<T> {
     if files.is_empty() {
         return None;
     }
-    let task = tokio::task::spawn_blocking(move || files.store_with(write));
-    match task.await.unwrap_or_else(|e| Err(e.to_string())) {
+    // Weak: the write alone keeps its copies, so they go on its own thread.
+    let copies = files.copies.as_ref().map(Arc::downgrade);
+    let mut task = tokio::task::spawn_blocking(move || {
+        let ended = files.store_with(write);
+        // Logged here: once the write is given up, nobody reads its result.
+        match &ended {
+            Ok(_) => tracing::debug!("artifact cache write done"),
+            Err(reason) => tracing::debug!(reason, "artifact cache write failed"),
+        }
+        ended
+    });
+    let ended = match wait {
+        None => task.await,
+        Some(limit) => match tokio::time::timeout(limit, &mut task).await {
+            Ok(ended) => ended,
+            Err(_) => {
+                task.abort();
+                withdraw_copies(copies).await;
+                report_given_up(reporter, what, limit);
+                return None;
+            }
+        },
+    };
+    match ended.unwrap_or_else(|e| Err(e.to_string())) {
         Ok((stored, left_out)) => {
             if !left_out.is_empty() {
                 report_partly_cached(reporter, what, &left_out);
@@ -529,6 +618,96 @@ async fn store_detached<T: Send + 'static>(
         Err(reason) => {
             report_not_cached(reporter, what, &reason);
             None
+        }
+    }
+}
+
+/// [`PrivateCopies::withdraw`] on the blocking pool, if the write still has
+/// `copies`. Waits at most [`WITHDRAW_WAIT`], as the pool may be full of
+/// waiting writes; the removal then happens later.
+async fn withdraw_copies(copies: Option<Weak<PrivateCopies>>) {
+    let Some(copies) = copies.and_then(|copies| copies.upgrade()) else {
+        return;
+    };
+    let removal = tokio::task::spawn_blocking(move || copies.withdraw());
+    if tokio::time::timeout(WITHDRAW_WAIT, removal).await.is_err() {
+        tracing::debug!("the private copies of a given up cache write are not removed yet");
+    }
+}
+
+/// The cache write left to do once a build or release download is delivered.
+///
+/// Dropping it caches nothing. Dropping [`Self::finish`] while it waits lets
+/// the write end in the background.
+pub(crate) struct StoreJob {
+    /// The cache.
+    store: Arc<ArtifactStore>,
+    /// What to record.
+    record: Record,
+    /// The files to store.
+    files: FilesToStore,
+}
+
+/// What a [`StoreJob`] records.
+enum Record {
+    /// A build, as [`store_build`] does.
+    Build(BuildMetadata),
+    /// A release's assets, as [`store_release`] does.
+    Release(ReleaseMetadata),
+}
+
+impl StoreJob {
+    /// The write of a delivered build's `files` under `metadata`.
+    pub(crate) fn build(
+        store: Arc<ArtifactStore>,
+        metadata: BuildMetadata,
+        files: FilesToStore,
+    ) -> Self {
+        Self {
+            store,
+            record: Record::Build(metadata),
+            files,
+        }
+    }
+
+    /// The write of a delivered release's assets under `metadata`.
+    pub(crate) fn release(
+        store: Arc<ArtifactStore>,
+        metadata: ReleaseMetadata,
+        files: FilesToStore,
+    ) -> Self {
+        Self {
+            store,
+            record: Record::Release(metadata),
+            files,
+        }
+    }
+
+    /// Do the write, waiting at most [`CACHE_WRITE_WAIT`] for it. Never
+    /// fails: a problem becomes one warning on `reporter`.
+    ///
+    /// # Panics
+    ///
+    /// Outside a Tokio runtime with time enabled.
+    pub(crate) async fn finish(self, reporter: &dyn ProgressReporter) {
+        self.finish_within(CACHE_WRITE_WAIT, reporter).await;
+    }
+
+    /// [`Self::finish`] with its limit, `wait`, as a parameter.
+    pub(crate) async fn finish_within(self, wait: Duration, reporter: &dyn ProgressReporter) {
+        let Self {
+            store,
+            record,
+            files,
+        } = self;
+        let wait = Some(wait);
+        match record {
+            Record::Build(metadata) => {
+                write_build(store, metadata, files, reporter, wait).await;
+            }
+            Record::Release(metadata) => {
+                write_release(store, metadata, files, reporter, wait).await;
+            }
         }
     }
 }
@@ -546,15 +725,27 @@ async fn store_detached<T: Send + 'static>(
 /// Returns the resulting [`StoredBuild`] on success (its artifacts carry their
 /// canonical in-cache paths), or `None` when there was nothing to store or the
 /// warm failed. `warm_cache` uses the returned build to re-point its output
-/// artifacts at the cache; a normal build ignores the return value.
+/// artifacts at the cache. Waits for the write without a limit; a normal
+/// build uses [`StoreJob`].
 pub(crate) async fn store_build(
     store: Arc<ArtifactStore>,
     metadata: BuildMetadata,
     files: FilesToStore,
     reporter: &dyn ProgressReporter,
 ) -> Option<StoredBuild> {
+    write_build(store, metadata, files, reporter, None).await
+}
+
+/// [`store_build`], given up after `wait` if there is one.
+async fn write_build(
+    store: Arc<ArtifactStore>,
+    metadata: BuildMetadata,
+    files: FilesToStore,
+    reporter: &dyn ProgressReporter,
+    wait: Option<Duration>,
+) -> Option<StoredBuild> {
     let write = move |files: &[SourceArtifact]| store.store(&metadata, files);
-    let outcome = store_detached(files, write, reporter, "build").await?;
+    let outcome = store_detached(files, write, reporter, "build", wait).await?;
     tracing::debug!(
         newly_stored = outcome.newly_stored.len(),
         reused = outcome.reused.len(),
@@ -686,15 +877,27 @@ fn reuse_assets(
 /// Returns the resulting [`StoredRelease`] on success (its assets carry their
 /// canonical in-cache paths), or `None` when there was nothing to store or the
 /// warm failed. `warm_cache` uses the returned release to re-point its output
-/// artifacts at the cache; a normal download ignores the return value.
+/// artifacts at the cache. Waits for the write without a limit; a normal
+/// download uses [`StoreJob`].
 pub(crate) async fn store_release(
     store: Arc<ArtifactStore>,
     metadata: ReleaseMetadata,
     files: FilesToStore,
     reporter: &dyn ProgressReporter,
 ) -> Option<StoredRelease> {
+    write_release(store, metadata, files, reporter, None).await
+}
+
+/// [`store_release`], given up after `wait` if there is one.
+async fn write_release(
+    store: Arc<ArtifactStore>,
+    metadata: ReleaseMetadata,
+    files: FilesToStore,
+    reporter: &dyn ProgressReporter,
+    wait: Option<Duration>,
+) -> Option<StoredRelease> {
     let write = move |files: &[SourceArtifact]| store.store_release(&metadata, files);
-    let outcome = store_detached(files, write, reporter, "release download").await?;
+    let outcome = store_detached(files, write, reporter, "release download", wait).await?;
     tracing::debug!(
         newly_stored = outcome.newly_stored.len(),
         reused = outcome.reused.len(),
@@ -708,6 +911,14 @@ fn report_not_cached(reporter: &dyn ProgressReporter, what: &str, reason: &str) 
     tracing::warn!(reason, "failed to store {what} in the artifact cache");
     reporter.report(&BuildEvent::Warning(format!(
         "this {what} could not be stored in the artifact cache ({reason}); it is not cached"
+    )));
+}
+
+/// Log and report that the cache write of a `what` was given up after `wait`.
+fn report_given_up(reporter: &dyn ProgressReporter, what: &str, wait: Duration) {
+    tracing::warn!(?wait, "gave up writing {what} to the artifact cache");
+    reporter.report(&BuildEvent::Warning(format!(
+        "this {what} was not written to the artifact cache within {wait:?}; it may not be cached"
     )));
 }
 
@@ -777,6 +988,8 @@ pub(crate) mod testutil {
 
     use apvm_storage::ArtifactStore;
 
+    use crate::build::progress::{BuildEvent, ProgressReporter};
+
     /// Hold the store lock of the cache at `base` through a handle of its
     /// own, as another apvm process would, until the file is dropped.
     pub(crate) fn lock_cache(base: &Path) -> File {
@@ -805,6 +1018,20 @@ pub(crate) mod testutil {
     /// File content no other test (or concurrent test run) uses.
     pub(crate) fn unique_content(name: &str) -> String {
         format!("{name}-{}", std::process::id())
+    }
+
+    /// The warnings `run` reports, and its value.
+    pub(crate) async fn with_warnings<T>(
+        run: impl AsyncFnOnce(&dyn ProgressReporter) -> T,
+    ) -> (T, Vec<String>) {
+        let warnings = std::sync::Mutex::new(Vec::new());
+        let reporter = crate::ClosureReporter::new(|event| {
+            if let BuildEvent::Warning(message) = event {
+                warnings.lock().unwrap().push(message.clone());
+            }
+        });
+        let value = run(&reporter).await;
+        (value, warnings.lock().unwrap().clone())
     }
 
     /// Wait until no private copy holds `content`: a store's copy goes just
@@ -841,6 +1068,7 @@ pub(crate) mod testutil {
 
 #[cfg(test)]
 mod tests {
+    use super::testutil::with_warnings;
     use super::*;
     use crate::build::BuildContext;
     use crate::build::plugins::{BuildArtifact, BuildVariant, VersionRequirement};
@@ -1772,6 +2000,168 @@ mod tests {
         private_copy_removed(&first).await;
     }
 
+    #[tokio::test]
+    async fn a_given_up_release_write_warns_and_leaves_no_copy() {
+        use super::testutil::{detached_work_ended, lock_cache, private_copies_of, unique_content};
+        let base = tempfile::tempdir().unwrap();
+        let store = Arc::new(ArtifactStore::open(base.path()).unwrap());
+        let out = tempfile::tempdir().unwrap();
+        let content = unique_content("given-up-release");
+        let mut files = FilesToStore::default();
+        files
+            .save_download(FREE, content.as_bytes(), &out.path().join(FREE), false)
+            .unwrap();
+        let metadata = ReleaseMetadata::new("backwpup", "v5.6.8");
+        let job = StoreJob::release(Arc::clone(&store), metadata, files);
+
+        let lock = lock_cache(base.path());
+        let ((), warnings) = with_warnings(async |reporter: &dyn ProgressReporter| {
+            job.finish_within(Duration::from_millis(100), reporter)
+                .await;
+        })
+        .await;
+        assert_eq!(
+            warnings,
+            [
+                "this release download was not written to the artifact cache within 100ms; \
+              it may not be cached"
+            ]
+        );
+        assert!(private_copies_of(&content).is_empty());
+
+        drop(lock);
+        detached_work_ended(&store, 1).await;
+        assert!(store.find_release("backwpup", "v5.6.8").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_write_still_queued_when_given_up_never_runs() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let src = tempfile::tempdir().unwrap();
+        let zip = src.path().join("a.zip");
+        std::fs::write(&zip, "zip").unwrap();
+        // In place: there are no copies whose removal would need the pool.
+        let files = FilesToStore::private_in_place(vec![source(None, zip, "a.zip")]);
+        runtime.block_on(async {
+            // Not forever: a write waited for then fails the test, not hangs it.
+            let limit = Duration::from_secs(10);
+            let blocker = tokio::task::spawn_blocking(move || released.recv_timeout(limit));
+            let flag = Arc::clone(&ran);
+            let write = move |_: &[SourceArtifact]| {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            };
+            let wait = Some(Duration::from_millis(50));
+            let stored = store_detached(files, write, &crate::NullReporter, "build", wait).await;
+            assert!(stored.is_none());
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            // Queued behind the write, on the same thread.
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+        });
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn withdrawn_copies_are_never_removed_twice() {
+        // The write's end must leave the path alone: by then it may be
+        // another process's.
+        let copies = PrivateCopies::create().unwrap();
+        let path = copies.path().to_path_buf();
+        copies.withdraw();
+        assert!(!path.exists());
+        std::fs::create_dir(&path).unwrap();
+        copies.withdraw();
+        drop(copies);
+        assert!(path.exists());
+        std::fs::remove_dir(&path).unwrap();
+    }
+
+    /// Set, to a cache directory, only in the process that
+    /// [`a_store_killed_mid_write_is_harmless`] re-runs itself in.
+    const KILLED_STORE_ENV: &str = "APVM_TEST_KILLED_STORE";
+
+    /// The names of [`big_files`].
+    const BIG: [&str; 2] = ["free.zip", "pro.zip"];
+
+    /// Two new 64 MiB files (sparse) in `dir`: big enough that a write is
+    /// caught in the middle.
+    fn big_files(dir: &Path) -> Vec<SourceArtifact> {
+        BIG.map(|name| {
+            let path = dir.join(name);
+            let file = std::fs::File::create(&path).unwrap();
+            file.set_len(64 * 1024 * 1024).unwrap();
+            source(Some(name.trim_end_matches(".zip")), path, name)
+        })
+        .to_vec()
+    }
+
+    /// Whether a file whose name starts with `prefix` is anywhere in `dir`.
+    fn holds_file(dir: &Path, prefix: &str) -> bool {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        entries.flatten().any(|entry| {
+            entry.file_name().to_string_lossy().starts_with(prefix)
+                || (entry.path().is_dir() && holds_file(&entry.path(), prefix))
+        })
+    }
+
+    /// Store [`big_files`] in the cache at `base` in a process of its own,
+    /// killed once a file starting with `prefix` is there.
+    fn kill_store_at(base: &Path, prefix: &str) {
+        let module = module_path!().split_once("::").unwrap().1;
+        let name = format!("{module}::a_store_killed_mid_write_is_harmless");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--test-threads=1"])
+            .env(KILLED_STORE_ENV, base)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        while !holds_file(&base.join("cache"), prefix) {
+            assert!(child.try_wait().unwrap().is_none(), "ended before the kill");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        child.kill().unwrap();
+        assert!(!child.wait().unwrap().success(), "killed, not finished");
+    }
+
+    #[test]
+    fn a_store_killed_mid_write_is_harmless() {
+        // What the CLI's exit does to a write it no longer waits for.
+        let metadata = seeded_metadata();
+        if let Some(base) = std::env::var_os(KILLED_STORE_ENV) {
+            let src = tempfile::tempdir_in(&base).unwrap();
+            let store = ArtifactStore::open(Path::new(&base).join("cache")).unwrap();
+            store.store(&metadata, &big_files(src.path())).unwrap();
+            return;
+        }
+        // During the first copy, and between the first file and the record.
+        for stage in [".apvm-tmp-", BIG[0]] {
+            let base = tempfile::tempdir().unwrap();
+            let cache = base.path().join("cache");
+            std::fs::create_dir(&cache).unwrap();
+            drop(ArtifactStore::open(&cache).unwrap());
+            kill_store_at(base.path(), stage);
+
+            // Nothing is recorded, no lock is left, and the same build can be
+            // stored in full.
+            let store = ArtifactStore::open(&cache).unwrap();
+            assert!(store.list_builds(None, None).unwrap().is_empty(), "{stage}");
+            let src = tempfile::tempdir().unwrap();
+            let stored = store.store(&metadata, &big_files(src.path())).unwrap();
+            assert_eq!(stored.newly_stored, BIG, "{stage}: nothing taken over");
+            let damage = store.verify(apvm_storage::VerifyMode::Checksum).unwrap();
+            assert!(damage.is_empty(), "{stage}: {damage:?}");
+        }
+    }
+
     /// Hold the database's write lock of the cache at `base`, so that a
     /// lookup waits while it records the use of what it found.
     fn block_lookups(base: &Path) -> rusqlite::Connection {
@@ -1843,20 +2233,6 @@ mod tests {
         super::testutil::detached_work_ended(&store, 1).await;
 
         assert_output_empty(out.path());
-    }
-
-    /// The warnings `run` reports, and its value.
-    async fn with_warnings<T>(
-        run: impl AsyncFnOnce(&dyn ProgressReporter) -> T,
-    ) -> (T, Vec<String>) {
-        let warnings = std::sync::Mutex::new(Vec::new());
-        let reporter = crate::ClosureReporter::new(|event| {
-            if let BuildEvent::Warning(message) = event {
-                warnings.lock().unwrap().push(message.clone());
-            }
-        });
-        let value = run(&reporter).await;
-        (value, warnings.lock().unwrap().clone())
     }
 
     /// Metadata of the build [`seed_store`] stores at `5.6.0` and [`SHA`].
