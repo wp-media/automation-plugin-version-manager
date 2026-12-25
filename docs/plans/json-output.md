@@ -10,7 +10,7 @@ Status: **decided** (2026-12-24). Target **3.6.0**, together with [build-cancel-
 - Warnings and hints also go into one optional key, `notices`, the same for every command. What has no JSON form is one short rule (D16).
 - **Default output does not change by a byte.** One exception: with no home directory, a clean error (exit 1; status queries 2, one-site `wp run` 255) replaces today's panic (exit 101).
 - **Guarantee:** the compiler refuses a new command without a JSON path, and a test runs the real binary: one successful JSON run per command, found by walking the command tree.
-- No new dependency. 25 small phases, up to 3 workers in parallel, no file shared between lanes of a wave.
+- No new dependency. 26 small phases, up to 3 workers in parallel, no file shared between lanes of a wave.
 
 ## 1. Inventory
 
@@ -243,6 +243,7 @@ Limit: a new *line of text* in an existing command cannot be detected automatica
 | J0.1 | One function writes stderr lines | S | easy | none | J0.3, J1.1A, J1.1B, J1.4 |
 | J0.2 | No panic without a home directory | XS | easy | J0.1 | J0.3, J1.1A, J1.1B, J1.4 |
 | J0.3 | Share the fake server of the tests | XS | easy | none | all but J1.5 |
+| J0.4 | A malformed token is an error, not a panic | XS | easy | none | all |
 | J1.1A | Notices: mechanism, `server`/`site`/`group` | S | medium | none | J0.1–J0.3, J1.4 |
 | J1.1B | Notices: `wp` | S | medium | J1.1A | J0.1–J0.3, J1.4 |
 | J1.1C | Notices: hints on how to fix a problem | S | medium | J1.1B | J0.1–J0.3, J1.4 |
@@ -273,7 +274,7 @@ Limit: a new *line of text* in an existing command cannot be detected automatica
 | Wave | Lane 1 | Lane 2 | Lane 3 |
 |---|---|---|---|
 | 1 | J0.1 → J0.2 → BC P1.4 | J1.1A → J1.1B → J1.1C | BC P1.1 → P1.2 → P1.3 → P1.5 → P1.6 |
-| 2 | J1.2A → J1.2B → J1.3 → J1.5 | J0.3 → J1.4 | BC P2.1A → P2.1B → P2.1C → P2.2A |
+| 2 | J1.2A → J1.2B → J1.3 → J1.5 | J0.3 → J0.4 → J1.4 | BC P2.1A → P2.1B → P2.1C → P2.2A |
 | 3 | J4.1 → J4.2 | J2.1 → J2.2 | BC P2.2B → P2.3 → J3 |
 | 4 | J4.3 → J4.4 → J4.5 | J6 → J2.3 | BC P2.4 → P2.5A → P2.5B |
 | 5 | J5.1 | J5.2 | J5.3 |
@@ -297,6 +298,14 @@ J1.5 starts once J0.3 is merged. Rule if the order changes: one lane at a time o
 - **Files:** `tests/cli_remote.rs`; new `tests/common/lab.rs`.
 - **Do:** move `Lab`, its `impl` blocks and their helpers (`fake`, `which`, `id`, `set_mode`, `json`) unchanged, made `pub`. Include it by path, as `common/harness.rs` is.
 - **Done:** the same tests pass; the diff only moves code.
+
+### J0.4 — A malformed token is an error, not a panic
+- **Why:** a token that cannot be an HTTP header value (a newline, `é`) makes octocrab panic: exit 101 and no document; in napi, `Panic in async function`.
+- **Files:** `core/src/github/client.rs`; `core/src/lib.rs` (the `# Panics` notes); the comment in `napi/src/apvm.rs` `create`.
+- **Do:** `GitHubClient::new` checks the token as octocrab will use it, before building the client, and returns `Error::Config`. The message never holds the token, or any part of it. Keep the task around napi's `create`.
+- **Edge cases:** every source of the token (config file, `GITHUB_TOKEN`, `GH_TOKEN`, `gh`) reaches this check; decide from the code whether a source trims a final newline, and do not change that.
+- **Tests:** a newline, a control character, non-ASCII, empty; a normal token still works; the message does not quote it.
+- **Done:** no token makes apvm panic.
 
 ### J1.1A — Notices: mechanism, `server`/`site`/`group`
 - **Files:** `commands/inventory.rs`, `commands/{server,site,group,remote,cache}.rs`; `Console` literals in `cache.rs` and `wp/run/tests.rs` (they need the new field, nothing else).
