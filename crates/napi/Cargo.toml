@@ -40,6 +40,8 @@ openssl = { workspace = true, optional = true }
 napi-build = { workspace = true }
 
 [dev-dependencies]
+# Real child processes for the tests that check an aborted call's stopped
+apvm-process = { workspace = true, features = ["test-support"] }
 # Builds the timestamps the cache-report conversion tests feed in.
 chrono = { workspace = true }
 # Builds the SQLite errors the cache error-code tests classify.

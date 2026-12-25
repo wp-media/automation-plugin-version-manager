@@ -212,9 +212,8 @@ J phases not named share no file with these. J3 waits for P2.3.
 
 ### P2.5A — A call can be aborted (Rust side)
 
-- **Files:** `napi/src/{teardown,sites}.rs`.
-- **Do:** `CallGuard::run_until(abort: Option<watch::Receiver<bool>>, work)`; `run` = `run_until(None, ..)`. The biased `select!` checks teardown, then abort, then work. `Cancelled` becomes an enum (`TornDown`, `Aborted`); `Rejection` maps `Aborted` to code `BuildCancelled`, message `The build was cancelled`. A closed channel is not an abort.
-- **Tests:** abort before and during the work (work dropped); teardown wins over abort; dropped sender → the work finishes; existing tests adapted only where they name `Cancelled`.
+- **Files:** `napi/src/{teardown,sites}.rs`, `napi/Cargo.toml` (dev-dependency `apvm-process`).
+- **Built:** `CallGuard::run_until(abort: Option<watch::Receiver<bool>>, work)`; `run` = `run_until(None, ..)`. Order: teardown, abort, work; an abort during the poll that finishes the work still wins. A sender dropped at `false` never aborts, one dropped at `true` does. `Cancelled::Aborted` becomes a `Rejection` with code `BuildCancelled`. An abort leaves the env's `ProcessScope` open: only the aborted call's processes are killed.
 
 ### P2.5B — napi `signal`
 
@@ -222,9 +221,10 @@ J phases not named share no file with these. J3 waits for P2.3.
 - **Do:**
   - Field `signal` as in F12. `from_napi_value` only keeps the raw value: no property reads, no listener.
   - In `build()`/`warmCache()`, **after** every other option was validated: check for a boolean `aborted` and the functions `addEventListener`/`removeEventListener`, else reject with `InvalidArg`. Then a small script (like `EXIT_HOOK_INSTALLER`) adds a `{ once: true }` listener that flips the channel and returns a `remove` function, kept as a `FunctionRef`.
-  - `spawn` gets a variant taking the receiver and `remove`, and calls `remove` in its completion callback (F14).
-- **Edge cases:** already aborted (the event never fires again) → reject, starting no process; one signal shared by many builds → each stops, none leaves a listener; abort after settling → no effect; a throwing `aborted` getter → rejected through `settle_read`; if the promise cannot be created, remove the listener; never attach handlers to the returned promise (it would hide the caller's unhandled rejection).
-- **Tests:** the edge cases (`events.getEventListeners`); the caller's `onabort` still runs; processes gone after the rejection (`__tests__/processes.ts`, Unix); `AbortSignal.timeout()`; the Node process exits while a signal is still referenced; a type test for `AbortSignal | null`.
+  - `spawn` gets a variant taking the receiver and `remove`, and calls `remove` in its completion callback (F14). That callback must check the receiver again and reject with `Cancelled::Aborted`: the work may have finished while its result was still queued for the JS thread (§2, Cancel). Keep a clone of the receiver for it.
+  - The same variant turns a panic of the work into a `Rejection` (e.g. `catch_unwind` around each poll). Otherwise napi 3.17.0 rejects from its own watcher task and drops the completion callback uncalled (`execute_erased_future`), so the listener would stay.
+- **Edge cases:** already aborted (the event never fires again) → reject, starting no process; one signal shared by many builds → each stops, none leaves a listener; abort after settling → no effect; a throwing `aborted` getter → rejected through `settle_read`; if the promise cannot be created, remove the listener; never attach handlers to the returned promise (it would hide the caller's unhandled rejection); right after the rejection a killed process may still be listed for some milliseconds, so tests must poll.
+- **Tests:** the edge cases (`events.getEventListeners`); work that panics still rejects and runs the callback; the caller's `onabort` still runs; processes gone after the rejection (`__tests__/processes.ts`, Unix); `AbortSignal.timeout()`; the Node process exits while a signal is still referenced; a type test for `AbortSignal | null`.
 
 ### P3 — Release 3.6.0
 
