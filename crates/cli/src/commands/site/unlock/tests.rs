@@ -283,3 +283,22 @@ fn removals_read_as_holders_text() {
         Unlocked::Changed(None)
     );
 }
+
+#[test]
+fn a_lock_left_alone_keeps_what_to_do_as_a_hint() {
+    let fixture = Fixture::new();
+    for (removal, hint) in [
+        (Unlocked::Changed(None), Some(CHANGED_HINT)),
+        (Unlocked::NotOurs("x".into()), Some(NOT_OURS_HINT)),
+        (Unlocked::Removed, None),
+        (Unlocked::Absent, None),
+    ] {
+        let locks = FakeLocks::held(HOLDER, removal);
+        let (result, recorder) = fixture.run("shop", true, None, &locks);
+        let kept: Vec<&str> = recorder.notices.iter().map(|n| &*n.message).collect();
+        assert_eq!(kept, Vec::from_iter(hint));
+        if let Some(hint) = hint {
+            assert!(result.unwrap_err().to_string().ends_with(hint));
+        }
+    }
+}

@@ -24,8 +24,8 @@ use std::path::Path;
 
 use super::inventory::field_table::{self, Change, TableField};
 use super::inventory::{
-    Console, Failure, Removal, count, load, name_flags, not_found, print_json_failure, quoted_ids,
-    remove_confirmed,
+    Console, Failure, HINT, Removal, count, load, name_flags, not_found, print_json_failure,
+    quoted_ids, remove_confirmed,
 };
 use apvm_sites::inventory::io;
 use apvm_sites::{EntityKind, Group, Inventory};
@@ -418,6 +418,9 @@ fn distinct(ids: &[String]) -> Vec<String> {
 /// `apvm group list`.
 fn list(path: &Path, args: &ListArgs, console: &mut Console<'_>) -> Result<(), Failure> {
     let inventory = load(path, console)?;
+    if inventory.groups().is_empty() {
+        console.note_once(HINT, render::NO_GROUPS.trim_end());
+    }
     console.show(
         &render::list_view(inventory.groups(), args.json)?,
         args.json,

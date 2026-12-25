@@ -429,3 +429,49 @@ fn a_clean_or_repaired_ownership_adds_only_its_repairs() {
         "wp_command_failed: boom"
     );
 }
+
+/// The messages of `advice`, each checked to be a line of `text`.
+fn hints_in(advice: Vec<Advice>, text: &str) -> Vec<String> {
+    let messages = advice.into_iter().map(|(kind, message)| {
+        assert_eq!(kind, HINT);
+        let line = |line: &str| line.trim_start() == message;
+        assert!(text.lines().any(line), "{message}\n{text}");
+        message
+    });
+    messages.collect()
+}
+
+#[test]
+fn advice_is_the_recovery_and_diagnosis_lines_of_the_text() {
+    let report = activation_report();
+    let text = result_text(&report, &PlanRecord::default(), Some(&log()));
+    assert_eq!(
+        hints_in(result_advice(&report, Some(&log())), &text),
+        [
+            "recover: apvm wp deactivate backwpup-pro -s blog --no-load (the plugin is not \
+             loaded, so its deactivation hook does not run)",
+            "diagnose: apvm site test ftpsite",
+        ]
+    );
+    let plan = activation();
+    let mut failed = ftpsite_timeout();
+    failed.push(SiteFailure::new(
+        "busy",
+        SiteError::new(Code::SiteLocked, "locked"),
+    ));
+    let parts = PlanParts {
+        failed: &failed,
+        ..PlanParts::of(&plan)
+    };
+    let text = plan_text(parts, &users(), Some(&log()));
+    assert_eq!(
+        hints_in(plan_advice(parts, Some(&log())), &text),
+        [
+            "diagnose: apvm site test ftpsite".to_string(),
+            format!("diagnose: see the run log {}", log().display()),
+        ]
+    );
+    // Without a log, there is nowhere to look for `busy`.
+    assert_eq!(plan_advice(parts, None).len(), 1);
+    assert_eq!(plan_advice(PlanParts::of(&plan), Some(&log())), []);
+}

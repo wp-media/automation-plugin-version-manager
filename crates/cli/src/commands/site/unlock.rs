@@ -25,7 +25,7 @@ use apvm_sites::{Inventory, NullReporter, PluginHints, SessionOptions, SiteManag
 use clap::Args;
 
 use super::current;
-use crate::commands::inventory::{ABORTED, Console, Failure, confirm_change, load};
+use crate::commands::inventory::{ABORTED, Console, Failure, HINT, confirm_change, load};
 use crate::commands::remote::LocalFuture;
 use std::path::Path;
 
@@ -224,6 +224,12 @@ pub(super) async fn unlock(
     report(id, &unlocked, console)
 }
 
+/// What to do about a lock that was replaced since it was shown.
+const CHANGED_HINT: &str = "run the command again to see it";
+
+/// What to do about a lock that is not the site identity's.
+const NOT_OURS_HINT: &str = "its owner or an administrator must remove it";
+
 /// Print how the removal ended and decide the exit.
 ///
 /// # Arguments
@@ -247,16 +253,18 @@ fn report(id: &str, unlocked: &Unlocked, console: &mut Console<'_>) -> Result<()
             "The lock of site '{id}' was already gone: nothing removed.\n"
         )),
         Unlocked::Changed(now) => {
+            console.note_once(HINT, CHANGED_HINT);
             let now = now.as_deref().unwrap_or("held by another run");
             return Err(refused(format!(
                 "the lock of site '{id}' changed since it was shown (now {now}); nothing \
-                 removed: run the command again to see it"
+                 removed: {CHANGED_HINT}"
             )));
         }
         Unlocked::NotOurs(holder) => {
+            console.note_once(HINT, NOT_OURS_HINT);
             return Err(refused(format!(
                 "the entry at the lock of site '{id}' is not the site identity's lock ({holder}); \
-                 nothing removed: its owner or an administrator must remove it"
+                 nothing removed: {NOT_OURS_HINT}"
             )));
         }
     }

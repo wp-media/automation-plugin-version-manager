@@ -32,8 +32,8 @@ use apvm_sites::{Code, printable};
 use super::confirm::Confirmation;
 use super::record::PlanRecord;
 use super::words::{self, SiteUser};
-use crate::commands::inventory::{count, table};
-use crate::commands::wp::list::code_diagnosis;
+use crate::commands::inventory::{HINT, count, table};
+use crate::commands::wp::list::{code_diagnosis, diagnose_line};
 use crate::commands::wp::ownership;
 
 /// The note printed once after a run that changed plugin files (plan
@@ -41,6 +41,10 @@ use crate::commands::wp::ownership;
 /// resets caches.
 pub const OPCACHE_NOTE: &str = "Note: if PHP-FPM on these servers runs OPcache without timestamp \
     checks (opcache.validate_timestamps=0), reload PHP-FPM to serve the new plugin code.\n";
+
+/// A piece of advice as a notice of a `--json` document: its kind and
+/// message.
+pub type Advice = (&'static str, String);
 
 /// Each planned site's WordPress user, by site id.
 pub type Users = BTreeMap<String, SiteUser>;
@@ -277,9 +281,36 @@ fn site_notes(site: &SitePlan) -> String {
 fn site_failure(site: &str, error: &SiteError, log: Option<&Path>) -> String {
     let mut text = format!("✗ {site}: {}: {}\n", error.code, printable(&error.message));
     if let Some(diagnosis) = code_diagnosis(site, error.code, true, log) {
-        text.push_str(&format!("  diagnose: {diagnosis}\n"));
+        text.push_str(&format!("  {}\n", diagnose_line(&diagnosis)));
     }
     text
+}
+
+/// A failed site's `diagnose: …` line as a notice, as [`site_failure`]
+/// shows it.
+///
+/// # Arguments
+///
+/// * `site` - The site id
+/// * `error` - Why it failed
+/// * `log` - The run log, if one was written
+fn diagnose_hint(site: &str, error: &SiteError, log: Option<&Path>) -> Option<Advice> {
+    let diagnosis = code_diagnosis(site, error.code, true, log)?;
+    Some((HINT, diagnose_line(&diagnosis)))
+}
+
+/// The advice in [`plan_text`] that the dry run's `--json` document has no
+/// field for: where to look next for each failed site.
+///
+/// # Arguments
+///
+/// * `plan` - The plan
+/// * `log` - The run log, if one was written
+pub fn plan_advice(plan: PlanParts<'_>, log: Option<&Path>) -> Vec<Advice> {
+    let failed = plan.failed.iter();
+    failed
+        .filter_map(|failure| diagnose_hint(&failure.site, &failure.error, log))
+        .collect()
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -328,6 +359,43 @@ pub fn result_text(report: &Report, steps: &PlanRecord, log: Option<&Path>) -> S
     }
     text.push_str(&result_summary(report, log));
     text
+}
+
+/// The advice in [`result_text`] that the `--json` document has no field
+/// for, in the text's order: how to recover a site that no longer boots,
+/// what an ownership report advises ([`ownership::render::advice`]), then
+/// where to look next for each failed site.
+///
+/// # Arguments
+///
+/// * `report` - What happened
+/// * `log` - The run log, if one was written
+pub fn result_advice(report: &Report, log: Option<&Path>) -> Vec<Advice> {
+    let items = report.sites.iter().flat_map(|site| {
+        let of_item = |item| item_advice(&site.site, item);
+        site.items.iter().flat_map(of_item)
+    });
+    let failed = report
+        .sites
+        .iter()
+        .filter_map(|site| diagnose_hint(&site.site, site.error.as_ref()?, log));
+    items.chain(failed).collect()
+}
+
+/// An item's part of [`result_advice`], as [`item_details`] shows it.
+///
+/// # Arguments
+///
+/// * `site` - The site id
+/// * `item` - The item's result
+fn item_advice(site: &str, item: &ItemReport) -> Vec<Advice> {
+    let recover =
+        needs_recovery(item).then(|| (HINT, format!("{RECOVER}: {}", recovery(site, &item.slug))));
+    let ownership = item
+        .ownership
+        .iter()
+        .flat_map(|report| ownership::render::advice(report, item.message.as_deref()));
+    recover.into_iter().chain(ownership).collect()
 }
 
 /// An item's row: mark, site, plugin, outcome, detail.
@@ -434,6 +502,19 @@ fn done_steps(site: &str, item: &ItemReport, steps: &PlanRecord) -> String {
     parts.join(" · ")
 }
 
+/// The label of a [`recovery`].
+const RECOVER: &str = "recover";
+
+/// Whether `item` left a site that no longer boots, which [`recovery`]
+/// repairs.
+///
+/// # Arguments
+///
+/// * `item` - The item's result
+fn needs_recovery(item: &ItemReport) -> bool {
+    !item.outcome.is_success() && item.code == Some(Code::HealthCheckFailed)
+}
+
 /// How to recover a site an activation broke (plan §6.14): deactivate the
 /// plugin without loading it. Site ids and slugs are allowlisted, so the
 /// command can be pasted as is.
@@ -487,9 +568,9 @@ fn item_details(site: &str, item: &ItemReport, steps: &PlanRecord) -> String {
                 line("site shows", printable(&observed.to_string()));
             }
         }
-        if item.code == Some(Code::HealthCheckFailed) {
-            line("recover", recovery(site, &item.slug));
-        }
+    }
+    if needs_recovery(item) {
+        line(RECOVER, recovery(site, &item.slug));
     }
     for (label, body) in item.ownership.iter().flat_map(ownership::render::lines) {
         line(label, body);

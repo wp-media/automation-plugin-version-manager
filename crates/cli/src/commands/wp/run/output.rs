@@ -32,7 +32,7 @@ use crate::commands::inventory::{Console, Failure, count, json_document};
 use crate::commands::remote::check::WpUserSummary;
 use crate::commands::remote::render::resolved_wp_user_text;
 use crate::commands::wp::lifecycle::words;
-use crate::commands::wp::list::code_diagnosis;
+use crate::commands::wp::list::{code_diagnosis, diagnose_line};
 
 /// The `--json` operation name.
 const OPERATION: &str = "run";
@@ -142,9 +142,23 @@ pub fn batch_warning(warning: &PlanWarning) -> (&'static str, String) {
 pub fn site_failure(site: &str, error: &SiteError, log: Option<&Path>) -> String {
     let mut text = format!("{site}: {}: {}", error.code, printable(&error.message));
     if let Some(diagnosis) = code_diagnosis(site, error.code, true, log) {
-        text.push_str(&format!("\n  diagnose: {diagnosis}"));
+        text.push_str(&format!("\n  {}", diagnose_line(&diagnosis)));
     }
     text
+}
+
+/// Where to look next for each site whose command did not run, as
+/// [`site_failure`] shows it.
+///
+/// # Arguments
+///
+/// * `report` - What happened
+/// * `log` - The run log, if one was written whole
+pub fn diagnoses(report: &RunReport, log: Option<&Path>) -> impl Iterator<Item = Option<String>> {
+    report.sites.iter().filter_map(move |site| {
+        let error = site.result.as_ref().err()?;
+        Some(code_diagnosis(&site.site, error.code, true, log))
+    })
 }
 
 /// `bytes` as escaped lines: decoded (invalid UTF-8 as U+FFFD), one final

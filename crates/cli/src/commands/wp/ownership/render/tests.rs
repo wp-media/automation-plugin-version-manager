@@ -220,3 +220,19 @@ fn a_clean_check_says_what_matches() {
         "ownership matches (uid 1, gid 2, directories as they are, files as they are)"
     );
 }
+
+#[test]
+fn advice_is_what_the_object_only_implies_and_the_message_does_not_say() {
+    // A clean check, and commands with their precaution (fields): nothing.
+    assert_eq!(advice(&report(0), None), []);
+    assert_eq!(advice(&report(2), Some("2 entries")), []);
+    let mut report = report(0);
+    report.findings.owner.unsupported = true;
+    report.mirror_root = true;
+    let busybox = (HINT, format!("advice: {BUSYBOX}"));
+    let mirror = ("mirror_root_deprecated", MIRROR_ROOT_WARNING.to_string());
+    assert!(texts(&report).contains(&busybox.1), "as the text says");
+    assert_eq!(advice(&report, Some("why")), [busybox, mirror.clone()]);
+    let said = format!("cannot check; {BUSYBOX}");
+    assert_eq!(advice(&report, Some(&said)), [mirror]);
+}

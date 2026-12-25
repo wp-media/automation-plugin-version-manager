@@ -10,7 +10,7 @@ use std::rc::Rc;
 use apvm_sites::inventory::io;
 use apvm_sites::ops::model::{OperationKind, SiteInput};
 use apvm_sites::ops::report::{
-    ItemReport, ItemWarning, Outcome, SiteReport, StepDone, StepFailure,
+    ItemReport, ItemWarning, Outcome, SiteError, SiteReport, StepDone, StepFailure,
 };
 use apvm_sites::wp::probe::{ResolvedWpUser, WpUserSource};
 use apvm_sites::{Code, NullReporter, PluginHints, Server, Site};
@@ -1279,4 +1279,75 @@ fn the_run_log_notice_has_the_path_unescaped() {
     assert!(Path::new(path).is_file(), "{path:?} can be opened as is");
     assert!(ran.console.err.contains(r"logs\u{202e}"));
     assert!(!ran.console.err.contains('\u{202e}'));
+}
+
+#[test]
+fn a_json_result_holds_each_distinct_hint_once_and_the_text_none() {
+    let site_with = |id: &str, slugs: &[&str]| {
+        let mut site = SiteReport::new(id);
+        site.items = slugs
+            .iter()
+            .map(|name| {
+                let mut item = ItemReport::new(slug(name), Outcome::Failed);
+                item.code = Some(Code::HealthCheckFailed);
+                item
+            })
+            .collect();
+        site
+    };
+    let locked = |id: &str| {
+        let mut site = SiteReport::new(id);
+        site.error = Some(SiteError::new(Code::SiteLocked, "busy"));
+        site
+    };
+    let report = Report::new(
+        OperationKind::Activate,
+        vec![site_with("shop", &["a", "b"]), locked("x"), locked("y")],
+    );
+    let (request, _) = switch();
+    let ran = ran_json(request.clone(), &shop(), report.clone());
+    let document = document_of(&ran);
+    let messages: Vec<&str> = document["notices"]
+        .as_array()
+        .expect("notices")
+        .iter()
+        .map(|note| {
+            assert_eq!(note["kind"], "hint");
+            note["message"].as_str().expect("a message")
+        })
+        .collect();
+    let log = document["log"].as_str().expect("a log");
+    assert_eq!(messages.len(), 3, "{document}");
+    assert!(messages[0].starts_with("recover: apvm wp deactivate a -s shop --no-load"));
+    assert!(messages[1].starts_with("recover: apvm wp deactivate b -s shop --no-load"));
+    assert_eq!(messages[2], format!("diagnose: see the run log {log}"));
+    assert!(!ran.console.err.contains("recover"), "{}", ran.console.err);
+    let text = run_with(request, &shop(), report, run_args(false, true, false), None);
+    assert_eq!(text.console.out.matches("diagnose: see").count(), 2);
+    assert!(!text.console.out.contains("notices"));
+}
+
+#[test]
+fn a_json_result_holds_the_ownership_advice_its_fields_only_imply() {
+    use crate::commands::wp::ownership::render::{lines, tests::report};
+    let mut checked = report(0);
+    checked.findings.owner.unsupported = true;
+    checked.mirror_root = true;
+    let advice = |wanted: &str| {
+        let shown = lines(&checked)
+            .into_iter()
+            .find(|(label, _)| *label == wanted);
+        shown.expect("a line of the text").1
+    };
+    let expected = serde_json::json!([
+        {"kind": "hint", "message": format!("advice: {}", advice("advice"))},
+        {"kind": "mirror_root_deprecated", "message": advice("note")},
+    ]);
+    let mut item = ItemReport::new(slug("akismet"), Outcome::Done);
+    item.ownership = Some(checked);
+    let mut site = SiteReport::new("shop");
+    site.items = vec![item];
+    let report = Report::new(OperationKind::Activate, vec![site]);
+    let document = document_of(&ran_json(switch().0, &shop(), report));
+    assert_eq!(document["notices"], expected, "{document}");
 }

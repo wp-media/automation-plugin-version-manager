@@ -780,12 +780,13 @@ fn json_documents_hold_the_read_only_notice_that_stderr_shows() {
         );
         assert_eq!(recorder.err, text.err, "{args:?}: stderr as in text mode");
     }
-    // A failure after the inventory was read keeps the notice.
+    // A failure after the inventory was read keeps the notice, before its
+    // remedy.
     let (failure, recorder) = fixture.fails(&["show", "nope", "--json"]);
     assert_eq!(failure.code(), "invalid_input");
     assert_eq!(
         notice_kinds(&recorder.out),
-        Some(vec!["inventory_read_only".to_string()])
+        Some(vec!["inventory_read_only".to_string(), "hint".to_string()])
     );
     // A refused change says so as its error: nothing else to tell.
     let (failure, recorder) = fixture.fails(&["defaults", "--user", "u", "--json"]);
@@ -1562,4 +1563,34 @@ fn test_json_prints_one_document_whatever_the_outcome() {
     let json: serde_json::Value = serde_json::from_str(&recorder.out).expect("JSON error");
     assert_eq!(json["error"]["code"], "invalid_input");
     assert_eq!(asked(&fixture), ["server:eu-1", "server:bare"]);
+}
+
+#[test]
+fn an_empty_list_says_how_to_add_one_in_text_and_json() {
+    let fixture = Fixture::empty();
+    let text = fixture.ok(&["list"]).out;
+    let doc: serde_json::Value =
+        serde_json::from_str(&fixture.ok(&["list", "--json"]).out).expect("JSON");
+    assert_eq!(
+        doc,
+        serde_json::json!({"schema": 1, "servers": [],
+            "notices": [{"kind": "hint", "message": text.trim_end()}]})
+    );
+}
+
+#[test]
+fn test_json_holds_a_refused_certificates_advice_once() {
+    let line = "Certificate invalid: expired";
+    let fixture =
+        Fixture::with(&sample()).reaching(FakeRemote::healthy().refusing_certificate(line));
+    let text = fixture.ok(&["test", "eu-1", "bare"]).out;
+    let recorder = fixture.ok(&["test", "eu-1", "bare", "--json"]);
+    let doc: serde_json::Value = serde_json::from_str(&recorder.out).expect("JSON");
+    let [hint] = &doc["notices"].as_array().expect("notices")[..] else {
+        panic!("one hint: {doc}");
+    };
+    assert_eq!(hint["kind"], "hint");
+    let message = hint["message"].as_str().expect("a message");
+    assert!(message.contains(line) && message.contains("check the certificate"));
+    assert_eq!(text.matches(&format!("  warn  {message}\n")).count(), 2);
 }

@@ -999,3 +999,33 @@ fn every_document_of_a_newer_inventory_holds_its_notice() {
         );
     }
 }
+
+#[test]
+fn json_holds_where_to_look_for_each_site_that_did_not_run() {
+    let fixture = Fixture::new();
+    let args = ["-g", "qa", "--json", "--", "plugin", "list"];
+    let engine = |sites| FakeEngine {
+        report: report(sites),
+        calls: Calls::default(),
+    };
+    let sites = vec![ran_ok("shop"), not_run("blog", Code::SshUnreachable)];
+    let (document, _) = document_of(&fixture, &args, engine(sites), None);
+    assert_eq!(
+        document["notices"],
+        serde_json::json!([{"kind": "hint", "message": "diagnose: apvm site test blog"}])
+    );
+    // One site: `main` prints the failure with the same line.
+    let one = ["-s", "blog", "--json", "--", "plugin", "list"];
+    let sites = vec![not_run("blog", Code::SiteLocked)];
+    let (document, _) = document_of(&fixture, &one, engine(sites), None);
+    let log = document["log"].as_str().expect("a log");
+    assert_eq!(
+        document["notices"],
+        serde_json::json!([
+            {"kind": "hint", "message": format!("diagnose: see the run log {log}")}
+        ])
+    );
+    let sites = vec![ran_ok("shop"), ran("blog", 1, b"", b"")];
+    let (document, _) = document_of(&fixture, &args, engine(sites), None);
+    assert!(document.get("notices").is_none(), "{document}");
+}

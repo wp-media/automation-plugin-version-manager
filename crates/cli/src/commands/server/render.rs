@@ -6,6 +6,10 @@ use serde::Serialize;
 
 use crate::commands::inventory::{Failure, destination, json_document, table};
 
+/// What `list` prints when the inventory has no servers.
+pub(super) const NO_SERVERS: &str =
+    "No servers yet. Add one with: apvm server add <ID> --host <HOST>\n";
+
 /// `server defaults`: the defaults as text, or as a `--json` document.
 ///
 /// # Errors
@@ -118,7 +122,7 @@ impl<'a> ServerJson<'a> {
 /// server exists).
 fn list_text(inventory: &Inventory) -> Result<String, Failure> {
     if inventory.servers().is_empty() {
-        return Ok("No servers yet. Add one with: apvm server add <ID> --host <HOST>\n".into());
+        return Ok(NO_SERVERS.into());
     }
     let mut rows = vec![vec![
         "ID".to_string(),

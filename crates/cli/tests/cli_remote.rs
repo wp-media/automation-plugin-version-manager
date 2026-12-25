@@ -1381,6 +1381,69 @@ fn wp_reads_without_a_run_log_say_so_in_the_document_and_quiet_prints_nothing() 
 }
 
 #[test]
+fn json_reports_hold_where_to_look_for_an_unreachable_site() {
+    let Some(lab) = Lab::new() else { return };
+    lab.variant_sites();
+    let hint = serde_json::json!([{"kind": "hint", "message": "diagnose: apvm site test down"}]);
+    for (command, sites, exit) in [
+        (&["wp", "list"][..], "de,down", 1),
+        (&["wp", "status", "akismet"], "de,down", 3),
+        (&["wp", "activate", "akismet"], "down", 1),
+        (&["wp", "activate", "akismet", "--dry-run"], "down", 1),
+        (&["wp", "run"], "de,down", 1),
+    ] {
+        let tail: &[&str] = match command {
+            ["wp", "run"] => &["--", "plugin", "list"],
+            _ => &[],
+        };
+        let targets = ["-s", sites];
+        let text = lab.run(&[command, &targets, tail].concat());
+        assert_exit(&text, exit);
+        assert!(
+            stdout(&text).contains("  diagnose: apvm site test down\n"),
+            "{command:?}: {}",
+            stdout(&text)
+        );
+        let out = lab.run(&[command, &targets, &["--json"], tail].concat());
+        assert_exit(&out, exit);
+        assert_eq!(json(&out)["notices"], hint, "{command:?}");
+        assert!(!stderr(&out).contains("diagnose"), "{}", stderr(&out));
+    }
+}
+
+#[test]
+fn json_failures_hold_the_remedies_of_a_broken_inventory() {
+    let Some(lab) = Lab::new() else { return };
+    fs::write(lab.sandbox.inventory_file(), "{ broken").expect("written");
+    for (args, exit) in [
+        (&["site", "list", "--json"][..], 1),
+        (&["wp", "list", "-s", "de", "--json"], 1),
+        (&["wp", "status", "-s", "de", "x", "--json"], 2),
+        (&["wp", "activate", "-s", "de", "x", "--json"], 1),
+        (
+            &["wp", "run", "-s", "de", "--json", "--", "plugin", "list"],
+            255,
+        ),
+    ] {
+        let out = lab.run(args);
+        assert_exit(&out, exit);
+        let doc = json(&out);
+        assert_eq!(doc["error"]["code"], "inventory_invalid", "{args:?}");
+        let [hint] = &doc["notices"].as_array().expect("notices")[..] else {
+            panic!("one hint: {doc}");
+        };
+        assert_eq!(hint["kind"], "hint");
+        let message = hint["message"].as_str().expect("a message");
+        assert!(message.contains("APVM_INVENTORY"), "{message}");
+        assert!(
+            stderr(&out).ends_with(&format!("\n  {message}\n")),
+            "{args:?}: {}",
+            stderr(&out)
+        );
+    }
+}
+
+#[test]
 fn wp_reads_warn_about_the_selection_on_stderr_with_and_without_json() {
     let Some(lab) = Lab::new() else { return };
     lab.variant_sites();
@@ -1389,6 +1452,7 @@ fn wp_reads_warn_about_the_selection_on_stderr_with_and_without_json() {
     for args in [
         &["wp", "list", "-s", "de", "-g", "none"][..],
         &["wp", "is-active", "-s", "de", "-g", "none", "backwpup"],
+        &["site", "test", "de", "-g", "none"],
     ] {
         let text = lab.run(args);
         assert_exit(&text, 0);

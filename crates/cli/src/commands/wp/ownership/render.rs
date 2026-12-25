@@ -23,7 +23,8 @@ use apvm_sites::ops::report::ItemWarning;
 use apvm_sites::printable;
 use serde::Serialize;
 
-use crate::commands::site::MIRROR_ROOT_WARNING;
+use crate::commands::inventory::HINT;
+use crate::commands::site::{MIRROR_ROOT_DEPRECATED, MIRROR_ROOT_WARNING};
 
 /// What a report without repairs allowed says.
 const CHECK_ONLY: &str = "check only (no --fix, or the site's ownership policy is check)";
@@ -107,6 +108,27 @@ pub fn lines(report: &OwnershipReport) -> Vec<(&'static str, String)> {
         lines.push(("note", MIRROR_ROOT_WARNING.into()));
     }
     lines
+}
+
+/// The advice of [`lines`] that the item's `--json` object only implies
+/// (`unsupported`, `mirror_root`), as notices: installing GNU findutils,
+/// unless the item's message says so already, and the `mirror-root`
+/// deprecation.
+///
+/// # Arguments
+///
+/// * `report` - The ownership report
+/// * `message` - The item's message, if any
+pub fn advice(report: &OwnershipReport, message: Option<&str>) -> Vec<(&'static str, String)> {
+    let said = message.is_some_and(|message| message.contains(BUSYBOX));
+    let mut advice = Vec::new();
+    if report.findings.unsupported() && !said {
+        advice.push((HINT, format!("advice: {BUSYBOX}")));
+    }
+    if report.mirror_root {
+        advice.push((MIRROR_ROOT_DEPRECATED, MIRROR_ROOT_WARNING.into()));
+    }
+    advice
 }
 
 /// `repaired: <command>`, or `repair failed: <command>: <why>`.

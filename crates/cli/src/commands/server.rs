@@ -33,11 +33,11 @@ use std::path::Path;
 
 use super::inventory::field_table::{self, Change};
 use super::inventory::{
-    Console, Failure, Removal, Terminal, count, load, name_flags, not_found, print_json_failure,
-    quoted_ids, remove_confirmed,
+    Console, Failure, HINT, Removal, Terminal, count, load, name_flags, not_found,
+    print_json_failure, quoted_ids, remove_confirmed,
 };
 use super::remote;
-use super::remote::render::{ServerResult, servers_json, servers_text};
+use super::remote::render::{ServerResult, servers_hints, servers_json, servers_text};
 use super::remote::{
     DEFAULT_JOBS, LocalFuture, Remote, SshRemote, host_keys, save_anyway, writable,
 };
@@ -606,7 +606,11 @@ async fn test(
         })
         .collect();
     if args.json {
-        console.show(&servers_json(&results)?, true);
+        let document = servers_json(&results)?;
+        for hint in servers_hints(&results) {
+            console.note_once(HINT, &hint);
+        }
+        console.show(&document, true);
     } else {
         console.print(&servers_text(&results));
     }
@@ -656,6 +660,9 @@ fn edit(path: &Path, args: &EditArgs, console: &mut Console<'_>) -> Result<(), F
 /// `apvm server list`.
 fn list(path: &Path, args: &ListArgs, console: &mut Console<'_>) -> Result<(), Failure> {
     let inventory = load(path, console)?;
+    if inventory.servers().is_empty() {
+        console.note_once(HINT, render::NO_SERVERS.trim_end());
+    }
     console.show(&render::list_view(&inventory, args.json)?, args.json);
     Ok(())
 }

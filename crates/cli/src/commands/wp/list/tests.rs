@@ -502,3 +502,22 @@ fn a_run_log_not_written_whole_is_a_warning_and_a_notice() {
     assert_eq!((log.as_deref(), notices.len()), (Some(path), 0));
     assert_eq!(recorder.err, "");
 }
+
+#[test]
+fn sites_that_share_a_diagnosis_get_one_hint() {
+    let log = Some("see the run log /l/r.log".to_string());
+    let test = Some("apvm site test blog".to_string());
+    let mut recorder = Recorder::new();
+    let notices = recorder.run(None, |console| {
+        note_diagnoses([log.clone(), None, test, log].into_iter(), console);
+        notices_of(console)
+    });
+    assert_eq!(
+        notices,
+        [
+            (HINT, "diagnose: see the run log /l/r.log".to_string()),
+            (HINT, "diagnose: apvm site test blog".to_string()),
+        ]
+    );
+    assert_eq!((recorder.out.as_str(), recorder.err.as_str()), ("", ""));
+}
