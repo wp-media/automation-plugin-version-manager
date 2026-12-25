@@ -126,6 +126,31 @@ impl WpArgs {
         matches!(&self.action, WpAction::Install(args) if args.builds())
     }
 
+    /// `failure`, which stopped the command before it started, as the
+    /// command reports it (plan §5.5): a status query refused (exit 2, as 1
+    /// means "not met"), `run` as [`run::WpRunArgs::not_started`], the
+    /// others as is (exit 1).
+    ///
+    /// # Arguments
+    ///
+    /// * `failure` - Why the command did not start
+    pub fn not_started(&self, failure: Failure) -> Failure {
+        match &self.action {
+            WpAction::Status(_) | WpAction::IsInstalled(_) | WpAction::IsActive(_) => {
+                failure.refused()
+            }
+            WpAction::Run(args) => args.not_started(failure),
+            WpAction::List(_)
+            | WpAction::Install(_)
+            | WpAction::Activate(_)
+            | WpAction::Deactivate(_)
+            | WpAction::Uninstall(_)
+            | WpAction::Reset(_)
+            | WpAction::Delete(_)
+            | WpAction::Ownership(_) => failure,
+        }
+    }
+
     /// Run the command on the real terminal.
     ///
     /// # Arguments

@@ -1186,7 +1186,7 @@ token never breaks a public build's clone.
 | `group '<id>' does not exist` | No such group (apvm adds `'apvm group list' shows the groups`); also from `site add/edit --group` and `site list --group`. Create it with `apvm group add`. |
 | `Error: invalid group '<id>':` + one `<ID>: …` / `--notes: …` line per problem | The group id or notes break a rule (see [references/sites.md](references/sites.md)); nothing was written. An empty `--notes ""` in `group edit` is followed by `to clear it: --unset notes`. |
 | `group '<id>' changed while you were confirming; nothing was removed` | Another process changed the group's sites or notes during the `group remove` prompt. Run the command again. |
-| `Error: failed to determine home directory`                      | `HOME` unset on Unix / `USERPROFILE` unset on Windows. Rare; set the env var.     |
+| `Error: Configuration error: could not determine the home directory: set HOME` | `HOME` is unset or empty and the user database has no home for the user. Nothing ran. Exit 1; `wp status`/`is-*` 2; `wp run` on one site 255. |
 | `Warning: --ver ignored for '<plugin>' (version is embedded in source)` | The plugin's version is `Embedded` (source-only) and you passed `--ver`. Harmless: the source version is used. No current plugin is `Embedded`. |
 | `Note: output directory '...' is ignored with --warm-cache`      | `--warm-cache` delivers nothing. Drop the `[OUTPUT]` arg, or use a normal build. |
 | Build succeeds but artifact missing `Version: ...` line          | The variant was served from cache with a stale version; `apvm cache clean --project <name> --builds`. |

@@ -190,6 +190,16 @@ impl Scope {
 }
 
 impl WpRunArgs {
+    /// `failure`, which stopped the command before it started, as the typed
+    /// targets report it ([`Scope::fail`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `failure` - Why the command did not start
+    pub fn not_started(&self, failure: Failure) -> Failure {
+        Scope::of_typed(&self.targets).fail(failure)
+    }
+
     /// Run `apvm wp run` on the real terminal, over SSH.
     ///
     /// # Arguments
