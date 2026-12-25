@@ -137,6 +137,7 @@ version = "3.5.0"
 dependencies = [
  "apvm-config",
  "apvm-core",
+ "apvm-process",
  "apvm-sites",
  "apvm-storage",
  "chrono",

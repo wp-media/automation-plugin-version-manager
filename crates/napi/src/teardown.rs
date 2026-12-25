@@ -1,4 +1,5 @@
-//! Cancelling a JS environment's in-flight calls when it is torn down.
+//! Cancelling a JS environment's in-flight calls: all of them when it is
+//! torn down, one when its caller aborts it.
 //!
 //! A Node.js worker thread runs its own environment (env). When the worker
 //! exits, the promises of its pending calls can never settle — yet their
@@ -21,6 +22,11 @@
 //!
 //! Only this env's processes are touched: a worker exiting never stops the
 //! main thread's builds.
+//!
+//! An abort ([`CallGuard::run_until`]) stops one call only: dropping its work
+//! kills the processes it started, and the env's scope stays open for its
+//! other calls. Until they are killed they stay recorded in the scope, so a
+//! `process.exit()` meanwhile kills them too.
 //!
 //! An env lives on exactly one JS thread (the main thread or one worker),
 //! and calls into the addon for it always arrive on that thread, so the
@@ -96,7 +102,7 @@ impl EnvCalls {
     ///
     /// # Returns
     ///
-    /// The guard to run the call's work under ([`CallGuard::run`]).
+    /// The guard to run the call's work under ([`CallGuard::run_until`]).
     pub(crate) fn begin(self: &Arc<Self>) -> CallGuard {
         *self.active.lock().unwrap_or_else(PoisonError::into_inner) += 1;
         CallGuard {
@@ -143,21 +149,33 @@ impl EnvCalls {
     }
 }
 
-/// The env that made a call was torn down before the call finished.
+/// Why a call was stopped before its work finished.
 ///
 /// Kept separate from `napi::Error` so the cancellation logic is testable
 /// outside Node.js; converted at the napi boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Cancelled;
+pub(crate) enum Cancelled {
+    /// The env that made the call was torn down.
+    TornDown,
+    /// The caller aborted the call.
+    Aborted,
+}
+
+impl Cancelled {
+    /// The error message.
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::TornDown => "the JavaScript environment that made this call was torn down",
+            Self::Aborted => "The build was cancelled",
+        }
+    }
+}
 
 impl From<Cancelled> for napi::Error {
-    /// A `Cancelled` napi error. Its promise can no longer settle (the env
-    /// is gone), so no JavaScript ever sees it.
-    fn from(_: Cancelled) -> Self {
-        napi::Error::new(
-            napi::Status::Cancelled,
-            "the JavaScript environment that made this call was torn down",
-        )
+    /// A napi error with status `Cancelled`. After a teardown no JavaScript
+    /// ever sees it: the promise can no longer settle.
+    fn from(cancelled: Cancelled) -> Self {
+        napi::Error::new(napi::Status::Cancelled, cancelled.message())
     }
 }
 
@@ -170,9 +188,7 @@ pub(crate) struct CallGuard {
 }
 
 impl CallGuard {
-    /// Run `work` until it finishes or the env is torn down, whichever comes
-    /// first. On teardown `work` is dropped — stopping the processes it
-    /// started — before this returns.
+    /// [`Self::run_until`] for a call its caller cannot abort.
     ///
     /// # Arguments
     ///
@@ -184,20 +200,71 @@ impl CallGuard {
     ///
     /// # Errors
     ///
-    /// `work`'s error, or [`Cancelled`] (converted into `E`) when the env was
-    /// torn down.
+    /// `work`'s error, or [`Cancelled::TornDown`] (converted into `E`).
     pub(crate) async fn run<T, E: From<Cancelled>>(
+        self,
+        work: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, E> {
+        self.run_until(None, work).await
+    }
+
+    /// Run `work` until it finishes, the env is torn down or the caller
+    /// aborts, whichever comes first. When stopped, `work` is dropped, which
+    /// kills the processes it started, before this returns.
+    ///
+    /// An abort made while `work` was finishing still counts. One made after
+    /// this returned does not: until the promise settles on the JS thread,
+    /// that is for the settling code to check.
+    ///
+    /// # Arguments
+    ///
+    /// * `abort` - Becomes `true` when the caller aborts, for good; `None`, or
+    ///   a sender dropped at `false`: never
+    /// * `work` - The call's future
+    ///
+    /// # Returns
+    ///
+    /// `work`'s result.
+    ///
+    /// # Errors
+    ///
+    /// `work`'s error, or the [`Cancelled`] reason (converted into `E`); a
+    /// teardown wins over an abort.
+    pub(crate) async fn run_until<T, E: From<Cancelled>>(
         mut self,
+        mut abort: Option<watch::Receiver<bool>>,
         work: impl Future<Output = Result<T, E>>,
     ) -> Result<T, E> {
         let processes = self.calls.processes.clone();
         tokio::select! {
-            // Checked first, so a call begun after teardown never starts.
+            // In this order, so a call already torn down or aborted never
+            // starts.
             biased;
-            _ = self.cancelled.wait_for(|cancelled| *cancelled) => Err(Cancelled.into()),
-            result = processes.run(work) => result,
+            _ = self.cancelled.wait_for(|cancelled| *cancelled) => Err(Cancelled::TornDown.into()),
+            () = aborted(abort.as_mut()) => Err(Cancelled::Aborted.into()),
+            result = processes.run(work) => {
+                if abort.is_some_and(|abort| *abort.borrow()) {
+                    return Err(Cancelled::Aborted.into());
+                }
+                result
+            }
         }
     }
+}
+
+/// Wait until the caller aborts: for ever without an `abort`, or once its
+/// sender is gone without having aborted.
+///
+/// # Arguments
+///
+/// * `abort` - Becomes `true` when the caller aborts
+async fn aborted(abort: Option<&mut watch::Receiver<bool>>) {
+    if let Some(abort) = abort
+        && abort.wait_for(|aborted| *aborted).await.is_ok()
+    {
+        return;
+    }
+    std::future::pending().await
 }
 
 impl Drop for CallGuard {
@@ -372,7 +439,9 @@ fn forget(key: usize) {
 
 #[cfg(test)]
 mod tests {
+    use std::pin::Pin;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll, Waker};
 
     use super::*;
 
@@ -414,7 +483,7 @@ mod tests {
 
         assert!(stopped, "the cancelled call ended in time");
         assert!(dropped.load(Ordering::SeqCst), "its work was dropped");
-        assert_eq!(pending.await.unwrap(), Err(Cancelled));
+        assert_eq!(pending.await.unwrap(), Err(Cancelled::TornDown));
     }
 
     #[tokio::test]
@@ -430,7 +499,7 @@ mod tests {
                 Ok::<_, Cancelled>(())
             })
             .await;
-        assert_eq!(result, Err(Cancelled));
+        assert_eq!(result, Err(Cancelled::TornDown));
         assert!(!ran.load(Ordering::SeqCst));
     }
 
@@ -474,12 +543,12 @@ mod tests {
     #[derive(Debug, PartialEq, Eq)]
     enum Outcome {
         Failed,
-        Cancelled,
+        Cancelled(Cancelled),
     }
 
     impl From<Cancelled> for Outcome {
-        fn from(_: Cancelled) -> Self {
-            Outcome::Cancelled
+        fn from(cancelled: Cancelled) -> Self {
+            Outcome::Cancelled(cancelled)
         }
     }
 
@@ -511,7 +580,10 @@ mod tests {
         };
         assert!(stopped, "every call ended in time");
         for call in pending {
-            assert_eq!(call.await.unwrap(), Err(Outcome::Cancelled));
+            assert_eq!(
+                call.await.unwrap(),
+                Err(Outcome::Cancelled(Cancelled::TornDown))
+            );
         }
     }
 
@@ -553,5 +625,217 @@ mod tests {
         assert!(!calls.cancel_and_wait(Duration::from_millis(10)));
         drop(second);
         assert!(calls.cancel_and_wait(Duration::ZERO));
+    }
+
+    /// Poll `call` once, without waiting for it.
+    fn poll_once<F: Future + Unpin>(call: &mut F) -> Poll<F::Output> {
+        Pin::new(call).poll(&mut Context::from_waker(Waker::noop()))
+    }
+
+    /// Wait for `work`, but fail the test instead of hanging when what should
+    /// stop it does not: well under the 60 s a test's processes live.
+    async fn soon<F: Future>(work: F) -> F::Output {
+        tokio::time::timeout(Duration::from_secs(20), work)
+            .await
+            .expect("not stopped within 20 s")
+    }
+
+    /// Work that never finishes and sets `dropped` when it is dropped.
+    async fn endless(dropped: Arc<AtomicBool>) -> Result<(), Cancelled> {
+        let _flag = SetOnDrop(dropped);
+        std::future::pending().await
+    }
+
+    /// Work that sets `ran` once it starts, and finishes at once.
+    async fn immediate(ran: Arc<AtomicBool>) -> Result<(), Cancelled> {
+        ran.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_abort_drops_the_work_of_its_call_only() {
+        let calls = EnvCalls::new();
+        let abort = watch::Sender::new(false);
+        let (dropped, other_dropped) = <(Arc<AtomicBool>, Arc<AtomicBool>)>::default();
+        let mut call = Box::pin(
+            calls
+                .begin()
+                .run_until(Some(abort.subscribe()), endless(Arc::clone(&dropped))),
+        );
+        let mut other = Box::pin(calls.begin().run(endless(Arc::clone(&other_dropped))));
+        assert!(poll_once(&mut call).is_pending());
+        assert!(poll_once(&mut other).is_pending());
+
+        abort.send_replace(true);
+        // The very poll that reports the abort has dropped the work.
+        assert_eq!(poll_once(&mut call), Poll::Ready(Err(Cancelled::Aborted)));
+        assert!(dropped.load(Ordering::SeqCst), "its work was dropped");
+
+        assert!(poll_once(&mut other).is_pending(), "the other call goes on");
+        assert!(!other_dropped.load(Ordering::SeqCst));
+        assert!(!calls.processes.is_closed(), "the env can start processes");
+        assert_eq!(*calls.active.lock().unwrap(), 1, "the aborted call ended");
+    }
+
+    #[tokio::test]
+    async fn a_call_aborted_before_it_starts_never_runs_its_work() {
+        let calls = EnvCalls::new();
+        let abort = watch::Sender::new(true);
+        let receiver = abort.subscribe();
+        // The abort counts even when its sender is gone since.
+        drop(abort);
+        let ran = Arc::new(AtomicBool::new(false));
+        let result = calls
+            .begin()
+            .run_until(Some(receiver), immediate(Arc::clone(&ran)))
+            .await;
+        assert_eq!(result, Err(Cancelled::Aborted));
+        assert!(!ran.load(Ordering::SeqCst));
+        assert!(calls.cancel_and_wait(Duration::ZERO), "nothing is active");
+    }
+
+    #[tokio::test]
+    async fn one_abort_stops_every_call_that_shares_it() {
+        let calls = EnvCalls::new();
+        let abort = watch::Sender::new(false);
+        let pending: Vec<_> = (0..3)
+            .map(|_| {
+                let work = endless(Arc::default());
+                tokio::spawn(calls.begin().run_until(Some(abort.subscribe()), work))
+            })
+            .collect();
+        tokio::task::yield_now().await; // each one starts
+        abort.send_replace(true);
+        abort.send_replace(true); // twice: no difference
+        for call in pending {
+            assert_eq!(soon(call).await.unwrap(), Err(Cancelled::Aborted));
+        }
+        assert!(calls.cancel_and_wait(Duration::ZERO), "nothing is active");
+    }
+
+    #[tokio::test]
+    async fn an_abort_while_the_work_finishes_wins_over_its_result() {
+        let calls = EnvCalls::new();
+        for result in [Ok(()), Err(Outcome::Failed)] {
+            let abort = watch::Sender::new(false);
+            let receiver = abort.subscribe();
+            // Aborts within the poll that finishes the work.
+            let work = async move {
+                abort.send_replace(true);
+                result
+            };
+            assert_eq!(
+                calls.begin().run_until(Some(receiver), work).await,
+                Err(Outcome::Cancelled(Cancelled::Aborted))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_abort_after_the_call_ended_changes_nothing() {
+        let calls = EnvCalls::new();
+        let abort = watch::Sender::new(false);
+        let ran = Arc::new(AtomicBool::new(false));
+        let result = calls
+            .begin()
+            .run_until(Some(abort.subscribe()), immediate(Arc::clone(&ran)))
+            .await;
+        abort.send_replace(true);
+        assert_eq!(result, Ok(()));
+        assert!(ran.load(Ordering::SeqCst));
+        assert_eq!(calls.begin().run(immediate(ran)).await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn a_dropped_abort_sender_is_not_an_abort() {
+        let calls = EnvCalls::new();
+        let abort = watch::Sender::new(false);
+        let (finish, finished) = tokio::sync::oneshot::channel();
+        let work = async move { Ok::<u8, Cancelled>(finished.await.unwrap()) };
+        let mut call = Box::pin(calls.begin().run_until(Some(abort.subscribe()), work));
+        assert!(poll_once(&mut call).is_pending());
+        drop(abort);
+        assert!(poll_once(&mut call).is_pending(), "the work goes on");
+        finish.send(42).unwrap();
+        assert_eq!(soon(call).await, Ok(42));
+    }
+
+    #[tokio::test]
+    async fn teardown_wins_over_an_abort() {
+        let calls = EnvCalls::new();
+        let abort = watch::Sender::new(false);
+        let work = endless(Arc::default());
+        let mut call = Box::pin(calls.begin().run_until(Some(abort.subscribe()), work));
+        assert!(poll_once(&mut call).is_pending());
+        abort.send_replace(true);
+        calls.cancelled.send_replace(true);
+        assert_eq!(soon(call).await, Err(Cancelled::TornDown));
+    }
+
+    /// An abort against real processes (Unix).
+    #[cfg(unix)]
+    mod processes {
+        use std::path::{Path, PathBuf};
+
+        use apvm_process::test_support;
+
+        use super::*;
+
+        /// Work that runs a shell and its child until they are killed.
+        ///
+        /// # Arguments
+        ///
+        /// * `dir` - Where they write: `beats` as long as they run, `pids`
+        async fn beating(dir: PathBuf) -> Result<(), Cancelled> {
+            let code = test_support::heartbeat(&dir.join("beats"), &dir.join("pids"));
+            let mut shell = apvm_process::command("sh");
+            shell.args(["-c", &code]);
+            apvm_process::output(&mut shell).await.unwrap();
+            Ok(())
+        }
+
+        /// Wait, off the async threads, until the processes in `dir` run.
+        async fn running(dir: &Path) {
+            let dir = dir.to_path_buf();
+            tokio::task::spawn_blocking(move || {
+                test_support::wait_for_lines(&dir.join("pids"), 2);
+                test_support::wait_for_lines(&dir.join("beats"), 1);
+            })
+            .await
+            .unwrap();
+        }
+
+        #[tokio::test]
+        async fn an_abort_kills_the_processes_of_its_call_only() {
+            if !test_support::tree_visible() {
+                return;
+            }
+            let calls = EnvCalls::new();
+            let abort = watch::Sender::new(false);
+            let (dir, other_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let call = tokio::spawn(
+                calls
+                    .begin()
+                    .run_until(Some(abort.subscribe()), beating(dir.path().into())),
+            );
+            let other = tokio::spawn(calls.begin().run(beating(other_dir.path().into())));
+            running(dir.path()).await;
+            running(other_dir.path()).await;
+
+            abort.send_replace(true);
+            assert_eq!(soon(call).await.unwrap(), Err(Cancelled::Aborted));
+            let pids = test_support::recorded_pids(&dir.path().join("pids"));
+            let others = test_support::recorded_pids(&other_dir.path().join("pids"));
+            let gone = tokio::task::spawn_blocking(move || {
+                test_support::assert_all_gone(&pids, "a process of the aborted call");
+            });
+            gone.await.unwrap();
+            let still_running = others.iter().all(|&pid| test_support::exists(pid));
+
+            // What `process.exit()` does still reaches the other call.
+            calls.processes.kill_all();
+            soon(other).await.unwrap().unwrap();
+            assert!(still_running, "the other call's processes were killed");
+        }
     }
 }

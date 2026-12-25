@@ -116,6 +116,9 @@ const CREATE_KEYS: &[&str] = &["inventory", "controlDir", "jobs", "logDir"];
 /// The `err.code` of an answer that cannot be given.
 const UNDETERMINED: &str = "Undetermined";
 
+/// The `err.code` of a build its caller aborted.
+const BUILD_CANCELLED: &str = "BuildCancelled";
+
 /// What a lifecycle method resolves with: the plan of a `dryRun`, else
 /// the applied run's result.
 type Lifecycle = Either<JsPlanReport, JsReport>;
@@ -1045,9 +1048,12 @@ pub(crate) enum Rejection {
 }
 
 impl From<Cancelled> for Rejection {
-    /// The env's teardown.
-    fn from(_: Cancelled) -> Self {
-        Self::Cancelled
+    /// The env's teardown, or an abort as the error its caller gets.
+    fn from(cancelled: Cancelled) -> Self {
+        match cancelled {
+            Cancelled::TornDown => Self::Cancelled,
+            Cancelled::Aborted => Self::coded(BUILD_CANCELLED, cancelled.message()),
+        }
     }
 }
 
@@ -1147,7 +1153,7 @@ impl Rejection {
                 props.push(("log", ErrorProp::Text(log)));
                 js_error_with(env, &code, &message, &props)
             }
-            Self::Cancelled => Cancelled.into(),
+            Self::Cancelled => Cancelled::TornDown.into(),
         }
     }
 }
@@ -1731,7 +1737,15 @@ mod tests {
         };
         assert_eq!((code.as_str(), message.as_str()), ("InvalidArg", "nope"));
         assert!(props.is_empty());
-        assert_eq!(Rejection::from(Cancelled), Rejection::Cancelled);
+        assert_eq!(Rejection::from(Cancelled::TornDown), Rejection::Cancelled);
+    }
+
+    #[test]
+    fn an_aborted_build_has_its_own_code() {
+        assert_eq!(
+            Rejection::from(Cancelled::Aborted),
+            Rejection::coded("BuildCancelled", "The build was cancelled")
+        );
     }
 
     #[test]
