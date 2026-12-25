@@ -494,7 +494,7 @@ fn print_defaults(
     json: bool,
     console: &mut Console<'_>,
 ) -> Result<(), Failure> {
-    console.print(&render::defaults_view(defaults, json)?);
+    console.show(&render::defaults_view(defaults, json)?, json);
     Ok(())
 }
 
@@ -606,7 +606,7 @@ async fn test(
         })
         .collect();
     if args.json {
-        console.print(&servers_json(&results)?);
+        console.show(&servers_json(&results)?, true);
     } else {
         console.print(&servers_text(&results));
     }
@@ -656,7 +656,7 @@ fn edit(path: &Path, args: &EditArgs, console: &mut Console<'_>) -> Result<(), F
 /// `apvm server list`.
 fn list(path: &Path, args: &ListArgs, console: &mut Console<'_>) -> Result<(), Failure> {
     let inventory = load(path, console)?;
-    console.print(&render::list_view(&inventory, args.json)?);
+    console.show(&render::list_view(&inventory, args.json)?, args.json);
     Ok(())
 }
 
@@ -667,9 +667,10 @@ fn show(path: &Path, args: &ShowArgs, console: &mut Console<'_>) -> Result<(), F
         .server(&args.id)
         .ok_or_else(|| not_found(EntityKind::Server, &args.id))?;
     let effective = inventory.resolve_server(&args.id)?.ssh;
-    console.print(&render::show_view(
-        server, &inventory, &effective, args.json,
-    )?);
+    console.show(
+        &render::show_view(server, &inventory, &effective, args.json)?,
+        args.json,
+    );
     Ok(())
 }
 
@@ -816,17 +817,20 @@ fn change_line(done: &str, unchanged: &str, changed: &[Field]) -> String {
 ///
 /// * `before` - The record before the change (`None`: a new record)
 /// * `after` - The record as saved
-/// * `console` - Where the warnings go
+/// * `console` - Where the notices go
 fn warn_relative<R: Record<Setting = Setting>>(
     before: Option<&R>,
     after: &R,
     console: &mut Console<'_>,
 ) {
     for (flag, value) in fields::new_relative_paths(before, after) {
-        console.warn(&format!(
-            "{flag} '{value}' is a relative path, resolved from the directory apvm \
-             runs in each time; prefer an absolute path or ~/…"
-        ));
+        console.notice(
+            "relative_path",
+            &format!(
+                "{flag} '{value}' is a relative path, resolved from the directory apvm \
+                 runs in each time; prefer an absolute path or ~/…"
+            ),
+        );
     }
 }
 

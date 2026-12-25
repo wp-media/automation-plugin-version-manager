@@ -1539,6 +1539,63 @@ fn mirror_root_is_saved_with_a_deprecation_warning_on_add_edit_and_show() {
 }
 
 #[test]
+fn show_as_text_warns_about_mirror_root_after_the_site() {
+    let fixture = Fixture::with(&sample());
+    fixture.ok(&["edit", "shop", "--ownership", "mirror-root"]);
+    let command = parse(&["show", "shop"]);
+    // One buffer for both streams, as a terminal (or `2>&1`) shows them.
+    let shown = std::cell::RefCell::new(String::new());
+    let mut out = |text: &str| shown.borrow_mut().push_str(text);
+    let mut err = |text: &str| shown.borrow_mut().push_str(text);
+    let mut ask = |_: &str| Ok(None);
+    let mut console = Console {
+        out: &mut out,
+        err: &mut err,
+        ask: &mut ask,
+        notices: Vec::new(),
+    };
+    let result = block_on(command.run(&fixture.path, &mut console, &fixture.remote));
+    assert!(result.is_ok(), "{result:?}");
+    let recorder = fixture.ok(&["show", "shop"]);
+    assert!(recorder.err.contains(super::MIRROR_ROOT_WARNING));
+    assert_eq!(
+        shown.into_inner(),
+        format!("{}{}", recorder.out, recorder.err)
+    );
+}
+
+#[test]
+fn show_with_json_holds_the_mirror_root_notice() {
+    let fixture = Fixture::with(&sample());
+    let plain = fixture.ok(&["show", "shop", "--json"]);
+    assert!(!plain.out.contains("notices"), "{}", plain.out);
+    fixture.ok(&["edit", "shop", "--ownership", "mirror-root"]);
+    let recorder = fixture.ok(&["show", "shop", "--json"]);
+    let doc: serde_json::Value = serde_json::from_str(&recorder.out).expect("JSON");
+    assert_eq!(
+        doc["notices"],
+        serde_json::json!([
+            {"kind": "mirror_root_deprecated", "message": super::MIRROR_ROOT_WARNING}
+        ])
+    );
+    assert_eq!(recorder.err, fixture.ok(&["show", "shop"]).err);
+}
+
+#[test]
+fn json_reads_of_a_newer_inventory_hold_the_read_only_notice() {
+    let fixture = Fixture::with_text(NEWER);
+    for args in [
+        &["list", "--json"][..],
+        &["show", "s", "--json"],
+        &["test", "s", "--json"],
+    ] {
+        let (_, recorder) = fixture.run(args, None);
+        let doc: serde_json::Value = serde_json::from_str(&recorder.out).expect("JSON");
+        assert_eq!(doc["notices"][0]["kind"], "inventory_read_only", "{args:?}");
+    }
+}
+
+#[test]
 fn every_flag_of_add_saves_its_value() {
     let flags = setting_flags("add");
     assert!(flags.len() >= 13, "{flags:?}");

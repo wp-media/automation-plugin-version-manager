@@ -753,6 +753,7 @@ fn the_warning_is_printed_before_the_question_is_asked() {
         out: &mut out,
         err: &mut err,
         ask: &mut ask,
+        notices: Vec::new(),
     };
     let consent = parsed.confirmed(
         &request,
