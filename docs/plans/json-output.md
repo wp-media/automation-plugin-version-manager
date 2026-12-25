@@ -268,7 +268,7 @@ J1.5 starts once J0.3 is merged. Rule if the order changes: one lane at a time o
 
 ### J0.1 — One function writes stderr lines
 - **Files:** `status.rs`, `main.rs`, `update_check.rs`, `commands/{build,config,update,uninstall}.rs`, `commands/skill/mod.rs`.
-- **Do:** add `status::line(text: &str)`, which does `eprintln!("{text}")`, and use it for the 31 `eprintln!`/`eprint!` of non-test code (mechanical; `clippy::print_stderr` lists them). The update notice (`eprint!`, no added newline) becomes a best-effort `write_all` instead, as it comes after the result. Then `#![cfg_attr(not(test), deny(clippy::print_stderr))]` in `main.rs`, with an `#[expect]` on `line`, so no new one slips in.
+- **Do:** add `status::print_line(text: &str)`, which does `eprintln!("{text}")`, and use it for the 31 `eprintln!`/`eprint!` of non-test code (mechanical; `clippy::print_stderr` lists them). The update notice (`eprint!`, no added newline) becomes a best-effort `write_all` instead, as it comes after the result. Then `#![cfg_attr(not(test), deny(clippy::print_stderr))]` in `main.rs`, with an `#[expect]` on `print_line`, so no new one slips in.
 - **Tests:** existing ones unedited, the closed-stderr one included.
 - **Done:** no behavior change; J1.2A can switch all of them in one place.
 
@@ -300,7 +300,7 @@ J1.5 starts once J0.3 is merged. Rule if the order changes: one lane at a time o
 - **Files:** `main.rs`, `status.rs`, `commands/{mod,inventory,list}.rs`, new `commands/json.rs`; `pub` on `json()` in `commands/{server,site,group}.rs`; test edits below.
 - **Do:**
   - Add `json` to `Cli` ("Print one JSON document on stdout instead of text (progress, questions and errors stay on stderr)").
-  - `status::set_best_effort()`, called when `cli.json`: `line` then ignores write errors (D11). One process-wide flag, so that these calls need no parameter.
+  - `status::set_best_effort()`, called when `cli.json`: `print_line` then ignores every write error (D11; a full disk too, not only a closed pipe). The other stderr writes already do, except questions (`prompt.rs`): a question that cannot be shown stays an error, exit 1. The "could not start the async runtime" line prints before the arguments are parsed: write it best effort. `println!` still panics on a closed stdout, also inside the build spinner's callback (`Reference:` line): no JSON path may use it. One process-wide flag, so that these calls need no parameter.
   - `Failure::Command` (D4). `Failure::Config` becomes `Redacted { error, message }`: `Display` = the core error, the document says `message` (D12). For the config file: `apvm's config file cannot be read or is not valid: see the error on stderr, or 'apvm config path'`.
   - `json.rs`: `Reply` (D15); `not_yet(command) -> Failure` (temporary, a `Usage`).
   - `main`: the `match` of D15. `list` is done for real, as in §4. `server`, `site` and `group` commands whose `json()` is still false, and all other commands, give `not_yet`: until its phase lands, a command refuses `--json` instead of printing text. Text dispatch stays as it is.
