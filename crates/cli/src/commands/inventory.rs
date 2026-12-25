@@ -8,7 +8,9 @@
 //!   into the flags the user typed (`--port`); [`name_target_flags`] does
 //!   the same for a target selection (`sites[1]` → `--site`).
 //! - [`Console`]: where a command's output, warnings and confirmation
-//!   prompts go; injected so whole commands run in unit tests.
+//!   prompts go; injected so whole commands run in unit tests. A warning
+//!   that belongs in the `--json` document too is a [`Note`]
+//!   ([`Console::notice`]), added by [`Console::show`].
 //! - [`load`], [`confirm_change`], [`json_document`] and [`table`]: reading the
 //!   inventory, asking before a removal, `--json` documents
 //!   (`"schema": 1`) and aligned columns.
@@ -22,12 +24,14 @@
 //! load → change → save, all under the inventory's lock), never a `load`
 //! followed by a `save`, which could lose another process's edit.
 
+use std::borrow::Cow;
 use std::io::{self, Write};
 use std::path::Path;
 
 use apvm_sites::inventory::io as inventory_io;
 use apvm_sites::{Code, EntityKind, Error, INVENTORY_VERSION, Inventory, Problem, ResolvedSsh};
 use serde::Serialize;
+use serde_json::Value;
 
 use crate::prompt;
 use crate::status::{warn_line, yellow};
@@ -589,6 +593,54 @@ pub struct Console<'a> {
     /// Asks a yes/no question: `None` when nobody can be asked (stdin is
     /// not a terminal), else whether the answer is yes.
     pub ask: &'a mut dyn FnMut(&str) -> io::Result<Option<bool>>,
+    /// What the `--json` document will hold as `notices`, in order (see
+    /// [`Console::notice`] and [`Console::note`]).
+    pub notices: Vec<Note>,
+}
+
+/// A warning as the `notices` of a `--json` document hold it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Note {
+    /// Stable kind (`relative_path`), for scripts.
+    pub kind: &'static str,
+    /// The sentence shown on stderr, without its `warn` prefix.
+    pub message: String,
+}
+
+impl Note {
+    /// `{"kind", "message"}`.
+    fn to_value(&self) -> Value {
+        let fields = [("kind", self.kind), ("message", &self.message)];
+        Value::Object(
+            fields
+                .into_iter()
+                .map(|(key, text)| (key.to_string(), Value::from(text)))
+                .collect(),
+        )
+    }
+}
+
+/// `document` with `notices` as its last key; its other bytes stay the
+/// same, and without notices it is returned as is.
+///
+/// # Arguments
+///
+/// * `document` - What [`json_document`] returned: its layout is relied on.
+///   Any other text is a bug: a debug build panics, a release build
+///   returns it as is, without the notices.
+/// * `notices` - What to add
+fn with_notices<'a>(document: &'a str, notices: &[Note]) -> Cow<'a, str> {
+    /// How every [`json_document`] ends: its last field's line, then this.
+    const END: &str = "\n}\n";
+    debug_assert!(document.ends_with(END), "not a json_document: {document}");
+    let Some(fields) = document.strip_suffix(END).filter(|_| !notices.is_empty()) else {
+        return Cow::Borrowed(document);
+    };
+    let list = Value::Array(notices.iter().map(Note::to_value).collect());
+    // One level deeper. Newlines inside strings are escaped, so only the
+    // layout's are indented.
+    let list = format!("{list:#}").replace('\n', "\n  ");
+    Cow::Owned(format!("{fields},\n  \"notices\": {list}{END}"))
 }
 
 impl Console<'_> {
@@ -612,6 +664,50 @@ impl Console<'_> {
     /// Write a `warn` line to the diagnostics.
     pub fn warn(&mut self, message: &str) {
         (self.err)(&format!("{}\n", warn_line(message)));
+    }
+
+    /// [`Console::warn`], and keep the warning for the `--json` document
+    /// that [`Console::show`] prints later: call it before `show`.
+    ///
+    /// # Arguments
+    ///
+    /// * `kind` - Its stable kind, in `snake_case`
+    /// * `message` - The warning
+    pub fn notice(&mut self, kind: &'static str, message: &str) {
+        self.warn(message);
+        self.note(kind, message);
+    }
+
+    /// Keep a notice for the `--json` document without printing anything,
+    /// when stderr already says it in another form; otherwise
+    /// [`Console::notice`]. Call it before [`Console::show`].
+    ///
+    /// # Arguments
+    ///
+    /// * `kind` - Its stable kind, in `snake_case`
+    /// * `message` - What the document says
+    pub fn note(&mut self, kind: &'static str, message: &str) {
+        self.notices.push(Note {
+            kind,
+            message: message.to_string(),
+        });
+    }
+
+    /// Write a command's result to the output; a `--json` document ends
+    /// with the notices told so far, when there are any.
+    ///
+    /// # Arguments
+    ///
+    /// * `text` - The text; with `json`, what [`json_document`] returned
+    ///   and nothing else (see [`with_notices`])
+    /// * `json` - Whether it is a `--json` document
+    pub fn show(&mut self, text: &str, json: bool) {
+        if json {
+            let document = with_notices(text, &self.notices);
+            (self.out)(&document);
+        } else {
+            self.print(text);
+        }
     }
 }
 
@@ -651,6 +747,7 @@ impl Terminal {
             out: &mut self.out,
             err: &mut self.err,
             ask: &mut self.ask,
+            notices: Vec::new(),
         }
     }
 }
@@ -691,9 +788,10 @@ pub fn confirm_change(
 // Reading and output helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// With `--json`, print a failed command's `--json` document on the
-/// output (stderr still gets the `Error:` line from `main`). A document
-/// that cannot be built prints nothing: the failure itself is reported.
+/// With `--json`, print a failed command's `--json` document, with the
+/// notices told before it failed, on the output (stderr still gets the
+/// `Error:` line from `main`). A document that cannot be built prints
+/// nothing: the failure itself is reported.
 ///
 /// # Arguments
 ///
@@ -706,17 +804,17 @@ pub fn print_json_failure(result: &Result<(), Failure>, json: bool, console: &mu
         && !failure.reported()
         && let Ok(document) = failure.to_json()
     {
-        console.print(&document);
+        console.show(&document, true);
     }
 }
 
-/// Load the inventory for reading, warning when it is read-only (written by
-/// a newer apvm: it can be shown but not changed).
+/// Load the inventory for reading, with a notice when it is read-only
+/// (written by a newer apvm: it can be shown but not changed).
 ///
 /// # Arguments
 ///
 /// * `path` - The inventory file
-/// * `console` - Where the warning goes
+/// * `console` - Where the notice goes
 ///
 /// # Errors
 ///
@@ -724,12 +822,15 @@ pub fn print_json_failure(result: &Result<(), Failure>, json: bool, console: &mu
 pub fn load(path: &Path, console: &mut Console<'_>) -> Result<Inventory, Failure> {
     let inventory = inventory_io::load(path)?;
     if inventory.is_read_only() {
-        console.warn(&format!(
-            "the inventory has format version {}, newer than this apvm writes ({}); \
-             it is read-only: upgrade apvm to change it",
-            inventory.version(),
-            INVENTORY_VERSION
-        ));
+        console.notice(
+            "inventory_read_only",
+            &format!(
+                "the inventory has format version {}, newer than this apvm writes ({}); \
+                 it is read-only: upgrade apvm to change it",
+                inventory.version(),
+                INVENTORY_VERSION
+            ),
+        );
     }
     Ok(inventory)
 }
@@ -852,6 +953,8 @@ pub(crate) struct Recorder {
     pub err: String,
     /// Every question asked, in order.
     pub asked: Vec<String>,
+    /// Every notice told, in order.
+    pub notices: Vec<Note>,
 }
 
 #[cfg(test)]
@@ -862,6 +965,7 @@ impl Recorder {
             out: String::new(),
             err: String::new(),
             asked: Vec::new(),
+            notices: Vec::new(),
         }
     }
 
@@ -884,11 +988,15 @@ impl Recorder {
             asked.push(question.to_string());
             ask(question)
         };
-        f(&mut Console {
+        let mut console = Console {
             out: &mut out,
             err: &mut err,
             ask: &mut ask,
-        })
+            notices: Vec::new(),
+        };
+        let result = f(&mut console);
+        self.notices.append(&mut console.notices);
+        result
     }
 }
 
@@ -1437,5 +1545,110 @@ mod tests {
         assert!(recorder.err.ends_with("  careful\n"), "{:?}", recorder.err);
         assert!(recorder.err.contains("warn"), "{:?}", recorder.err);
         assert_eq!(recorder.out, "data\n");
+        assert_eq!(recorder.notices, [], "a plain warning is no notice");
+    }
+
+    /// A note of `kind` saying `message`.
+    fn note(kind: &'static str, message: &str) -> Note {
+        Note {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    /// A document with a nested last field.
+    fn document() -> String {
+        #[derive(Serialize)]
+        struct Body {
+            servers: Vec<u8>,
+        }
+        json_document(&Body { servers: vec![1] }).expect("serializes")
+    }
+
+    #[test]
+    fn with_notices_keeps_a_document_without_notices_as_is() {
+        assert_eq!(with_notices(&document(), &[]), document());
+    }
+
+    #[test]
+    fn with_notices_appends_them_after_the_unchanged_fields() {
+        let text = with_notices(&document(), &[note("a", "one")]).into_owned();
+        assert_eq!(
+            text,
+            r#"{
+  "schema": 1,
+  "servers": [
+    1
+  ],
+  "notices": [
+    {
+      "kind": "a",
+      "message": "one"
+    }
+  ]
+}
+"#
+        );
+    }
+
+    #[test]
+    fn with_notices_keeps_the_order_and_any_character() {
+        let odd = "line\n}\n \"quoted\" \\ ñ \u{1b}[31m";
+        let text = with_notices(&document(), &[note("b", odd), note("a", "two")]).into_owned();
+        assert!(!text.contains('\u{1b}'), "{text}");
+        let json: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+        assert_eq!(
+            json,
+            serde_json::json!({"schema": 1, "servers": [1], "notices": [
+                {"kind": "b", "message": odd},
+                {"kind": "a", "message": "two"},
+            ]})
+        );
+    }
+
+    #[test]
+    fn a_notice_is_a_warn_line_and_only_json_repeats_it() {
+        let mut warned = Recorder::new();
+        warned.run(None, |console| console.warn("careful"));
+        let mut recorder = Recorder::new();
+        recorder.run(None, |console| {
+            console.notice("a", "careful");
+            console.show("text\n", false);
+            console.show(&document(), true);
+        });
+        assert_eq!(recorder.err, warned.err, "the same stderr line");
+        assert_eq!(recorder.notices, [note("a", "careful")]);
+        let expected = with_notices(&document(), &recorder.notices).into_owned();
+        assert_eq!(recorder.out, format!("text\n{expected}"));
+    }
+
+    #[test]
+    fn a_note_is_kept_without_printing_anything() {
+        let mut recorder = Recorder::new();
+        recorder.run(None, |console| console.note("a", "told elsewhere"));
+        assert_eq!(recorder.notices, [note("a", "told elsewhere")]);
+        assert_eq!((recorder.err.as_str(), recorder.out.as_str()), ("", ""));
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "not a json_document")]
+    fn with_notices_refuses_a_text_in_another_layout() {
+        with_notices(r#"{"schema": 1}"#, &[note("a", "lost")]);
+    }
+
+    #[test]
+    fn a_failure_document_holds_the_notices_told_before_it() {
+        let mut recorder = Recorder::new();
+        recorder.run(None, |console| {
+            console.notice("a", "careful");
+            print_json_failure(&Err(Failure::Usage("no".into())), true, console);
+        });
+        let json: serde_json::Value = serde_json::from_str(&recorder.out).expect("JSON");
+        assert_eq!(json["error"]["code"], "invalid_input");
+        assert_eq!(
+            json["notices"],
+            serde_json::json!([{"kind": "a", "message": "careful"}])
+        );
     }
 }

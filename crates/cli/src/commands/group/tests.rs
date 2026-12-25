@@ -736,6 +736,16 @@ fn an_invalid_file_fails_every_command_and_is_never_rewritten() {
 }
 
 #[test]
+fn json_reads_of_a_newer_inventory_hold_the_read_only_notice() {
+    let fixture = Fixture::with_text(NEWER);
+    for args in [["list", "--json"].as_slice(), &["show", "g", "--json"]] {
+        let recorder = fixture.ok(args);
+        let doc: serde_json::Value = serde_json::from_str(&recorder.out).expect("JSON");
+        assert_eq!(doc["notices"][0]["kind"], "inventory_read_only", "{args:?}");
+    }
+}
+
+#[test]
 fn a_newer_inventory_is_shown_with_a_warning_but_never_changed() {
     let fixture = Fixture::with_text(NEWER);
     let recorder = fixture.ok(&["list"]);

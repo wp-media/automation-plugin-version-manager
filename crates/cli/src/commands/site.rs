@@ -481,10 +481,10 @@ pub(super) const MIRROR_ROOT_WARNING: &str = "ownership 'mirror-root' is depreca
 /// # Arguments
 ///
 /// * `site` - The site as saved or shown
-/// * `console` - Where the warning goes (stderr)
+/// * `console` - Where the notice goes
 fn warn_deprecated(site: &Site, console: &mut Console<'_>) {
     if site.ownership == Some(OwnershipPolicy::MirrorRoot) {
-        console.warn(MIRROR_ROOT_WARNING);
+        console.notice("mirror_root_deprecated", MIRROR_ROOT_WARNING);
     }
 }
 
@@ -577,7 +577,7 @@ async fn test(
         })
         .collect();
     if args.json {
-        console.print(&sites_json(&results, &selection.warnings)?);
+        console.show(&sites_json(&results, &selection.warnings)?, true);
     } else {
         console.print(&sites_text(&results));
     }
@@ -830,7 +830,10 @@ fn list(path: &Path, args: &ListArgs, console: &mut Console<'_>) -> Result<(), F
     let inventory = load(path, console)?;
     let sites = filter_sites(&inventory, &args.servers, &args.groups)?;
     let filtered = !args.servers.is_empty() || !args.groups.is_empty();
-    console.print(&render::list_view(&inventory, &sites, filtered, args.json)?);
+    console.show(
+        &render::list_view(&inventory, &sites, filtered, args.json)?,
+        args.json,
+    );
     Ok(())
 }
 
@@ -887,8 +890,15 @@ fn show(path: &Path, args: &ShowArgs, console: &mut Console<'_>) -> Result<(), F
         .site(&args.id)
         .ok_or_else(|| not_found(EntityKind::Site, &args.id))?;
     let effective = inventory.resolve_site(&args.id)?;
-    console.print(&render::show_view(site, &inventory, &effective, args.json)?);
-    warn_deprecated(site, console);
+    let view = render::show_view(site, &inventory, &effective, args.json)?;
+    // The document must hold the notice; the text is followed by it.
+    if args.json {
+        warn_deprecated(site, console);
+        console.show(&view, true);
+    } else {
+        console.show(&view, false);
+        warn_deprecated(site, console);
+    }
     Ok(())
 }
 

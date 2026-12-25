@@ -754,6 +754,63 @@ fn a_newer_inventory_is_shown_with_a_warning_but_never_changed() {
     assert_eq!(fixture.bytes(), NEWER.as_bytes());
 }
 
+/// The `notices` kinds of a `--json` output (`None`: no such key).
+fn notice_kinds(out: &str) -> Option<Vec<String>> {
+    let doc: serde_json::Value = serde_json::from_str(out).expect("one JSON document");
+    let notices = doc.get("notices")?.as_array().expect("a list");
+    let kind = |note: &serde_json::Value| note["kind"].as_str().expect("a kind").to_string();
+    Some(notices.iter().map(kind).collect())
+}
+
+#[test]
+fn json_documents_hold_the_read_only_notice_that_stderr_shows() {
+    let fixture = Fixture::with_text(NEWER);
+    let text = fixture.ok(&["list"]);
+    for args in [
+        &["list", "--json"][..],
+        &["show", "a", "--json"],
+        &["defaults", "--json"],
+        &["test", "a", "--json"],
+    ] {
+        let (_, recorder) = fixture.run(args, None);
+        assert_eq!(
+            notice_kinds(&recorder.out),
+            Some(vec!["inventory_read_only".to_string()]),
+            "{args:?}"
+        );
+        assert_eq!(recorder.err, text.err, "{args:?}: stderr as in text mode");
+    }
+    // A failure after the inventory was read keeps the notice.
+    let (failure, recorder) = fixture.fails(&["show", "nope", "--json"]);
+    assert_eq!(failure.code(), "invalid_input");
+    assert_eq!(
+        notice_kinds(&recorder.out),
+        Some(vec!["inventory_read_only".to_string()])
+    );
+    // A refused change says so as its error: nothing else to tell.
+    let (failure, recorder) = fixture.fails(&["defaults", "--user", "u", "--json"]);
+    assert_eq!(failure.code(), "inventory_read_only");
+    assert_eq!(notice_kinds(&recorder.out), None);
+    assert_eq!(recorder.err, "");
+}
+
+#[test]
+fn defaults_with_json_hold_a_notice_per_relative_path() {
+    let fixture = Fixture::empty();
+    let args = ["defaults", "--key", "keys/id", "--known-hosts", "hosts"];
+    let text = fixture.ok(&args);
+    let fixture = Fixture::empty();
+    let recorder = fixture.ok(&[&args[..], &["--json"]].concat());
+    assert_eq!(
+        notice_kinds(&recorder.out),
+        Some(vec!["relative_path".to_string(); 2])
+    );
+    assert_eq!(recorder.err, text.err);
+    // Already stored: not told again.
+    let recorder = fixture.ok(&["defaults", "--user", "u", "--json"]);
+    assert_eq!(notice_kinds(&recorder.out), None);
+}
+
 // ── remove ───────────────────────────────────────────────────────────────
 
 #[test]

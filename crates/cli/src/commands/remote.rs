@@ -275,9 +275,10 @@ pub fn save_anyway(
     let question = format!("The test failed ({code}). Save {kind} '{id}' anyway? [y/N]");
     let why = match (console.ask)(&question).map_err(Failure::Prompt)? {
         Some(true) => {
-            console.warn(&format!(
-                "saving {kind} '{id}' although its test failed ({code})"
-            ));
+            console.notice(
+                "saved_untested",
+                &format!("saving {kind} '{id}' although its test failed ({code})"),
+            );
             return Ok(());
         }
         Some(false) => "",

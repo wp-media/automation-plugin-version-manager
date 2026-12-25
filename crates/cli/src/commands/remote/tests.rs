@@ -359,6 +359,18 @@ fn a_failed_test_asks_and_yes_saves_with_a_warning() {
 }
 
 #[test]
+fn saving_an_untested_record_is_a_notice() {
+    let error = unreachable();
+    let mut recorder = Recorder::new();
+    let result = recorder.run(Some(true), |console| {
+        save_anyway(console, Some(&error), EntityKind::Server, "eu-1")
+    });
+    assert!(result.is_ok());
+    let kinds: Vec<_> = recorder.notices.iter().map(|note| note.kind).collect();
+    assert_eq!(kinds, ["saved_untested"]);
+}
+
+#[test]
 fn a_failed_test_answered_no_saves_nothing() {
     let error = unknown_key();
     let mut recorder = Recorder::new();

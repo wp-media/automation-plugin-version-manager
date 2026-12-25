@@ -418,7 +418,10 @@ fn distinct(ids: &[String]) -> Vec<String> {
 /// `apvm group list`.
 fn list(path: &Path, args: &ListArgs, console: &mut Console<'_>) -> Result<(), Failure> {
     let inventory = load(path, console)?;
-    console.print(&render::list_view(inventory.groups(), args.json)?);
+    console.show(
+        &render::list_view(inventory.groups(), args.json)?,
+        args.json,
+    );
     Ok(())
 }
 
@@ -426,7 +429,7 @@ fn list(path: &Path, args: &ListArgs, console: &mut Console<'_>) -> Result<(), F
 fn show(path: &Path, args: &ShowArgs, console: &mut Console<'_>) -> Result<(), Failure> {
     let inventory = load(path, console)?;
     let group = current(&inventory, &args.id)?;
-    console.print(&render::show_view(&group, args.json)?);
+    console.show(&render::show_view(&group, args.json)?, args.json);
     Ok(())
 }
 
