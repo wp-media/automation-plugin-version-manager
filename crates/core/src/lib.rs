@@ -99,9 +99,15 @@ pub use apvm_sites::{
 };
 
 use std::path::Path;
+use std::time::Duration;
 
 use github::GitHubClient;
 use projects::ProjectRegistry;
+
+/// How long the async constructors wait for the cache to be initialized:
+/// creating a missing cache waits for the store's lock, which
+/// another process may hold for as long as it likes.
+const CACHE_INIT_LIMIT: Duration = Duration::from_secs(10);
 
 /// Initialize the artifact cache of a new instance, best-effort: opening it
 /// once creates the cache directory at construction, as consumers expect,
@@ -113,6 +119,43 @@ use projects::ProjectRegistry;
 /// Blocking: a SQLite open, which waits for a repair running meanwhile.
 fn init_cache(config: &Config) {
     drop(cache_status::open_cache(config));
+}
+
+/// [`init_cache`] on the blocking thread pool, waiting at most `limit` for
+/// it, so an async constructor neither blocks its runtime nor hangs.
+///
+/// Giving up is harmless: nobody uses the open's result, every build opens
+/// the cache itself. An open still queued is cancelled; one already waiting
+/// for the lock cannot be, so it finishes in the background on its own thread
+/// (create or open the cache, then close it). If the directory was removed
+/// and recreated meanwhile, that late open can create its database there.
+///
+/// Does nothing, and needs no runtime, when caching is off.
+///
+/// # Arguments
+///
+/// * `config` - The instance's configuration, its cache directory pinned
+/// * `limit` - How long to wait
+///
+/// # Panics
+///
+/// With caching on, outside a Tokio runtime with time enabled.
+async fn init_cache_within(config: &Config, limit: Duration) {
+    if !config.cache_enabled {
+        return;
+    }
+    let config = config.clone();
+    let mut opening = tokio::task::spawn_blocking(move || init_cache(&config));
+    match tokio::time::timeout(limit, &mut opening).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => tracing::debug!("initializing the artifact cache failed: {err}"),
+        Err(_) => {
+            opening.abort();
+            tracing::debug!(
+                "the artifact cache was not initialized within {limit:?}; going on without waiting"
+            );
+        }
+    }
 }
 
 /// Selects which GitHub Release to download.
@@ -200,7 +243,52 @@ impl Apvm {
     ///
     /// This is the synchronous constructor that uses only the config token.
     /// For automatic token resolution from gh CLI, use [`Apvm::new_with_token_resolution`].
+    ///
+    /// Blocking, without a limit: creating a missing cache waits for its
+    /// lock. From async code, use [`Apvm::new_async`].
     pub fn new(config: Config) -> Result<Self> {
+        let apvm = Self::assemble(config, ProjectRegistry::with_known_projects())?;
+        init_cache(&apvm.config);
+        Ok(apvm)
+    }
+
+    /// Like [`Apvm::new`] (it uses only the config token), for async code: it
+    /// neither blocks the runtime on the cache nor waits for it longer than
+    /// 10 s. Past that, the cache is left to the first build, which opens it
+    /// anyway.
+    ///
+    /// # Errors
+    ///
+    /// As [`Apvm::new`]: the GitHub client cannot be created.
+    ///
+    /// # Panics
+    ///
+    /// Outside a Tokio runtime with I/O and time enabled (`enable_all`), or,
+    /// as [`Apvm::new`], with a token that cannot be an HTTP header value.
+    pub async fn new_async(config: Config) -> Result<Self> {
+        Self::new_within(config, CACHE_INIT_LIMIT).await
+    }
+
+    /// [`Apvm::new_async`], waiting at most `cache_limit` for the cache to be
+    /// initialized ([`init_cache_within`]).
+    async fn new_within(config: Config, cache_limit: Duration) -> Result<Self> {
+        let apvm = Self::assemble(config, ProjectRegistry::with_known_projects())?;
+        init_cache_within(&apvm.config, cache_limit).await;
+        Ok(apvm)
+    }
+
+    /// An instance that uses only the config token, its cache directory
+    /// pinned and its cache not initialized yet.
+    ///
+    /// # Arguments
+    ///
+    /// * `config` - The configuration as given to the constructor
+    /// * `registry` - The projects it knows
+    ///
+    /// # Errors
+    ///
+    /// The GitHub client cannot be created.
+    fn assemble(config: Config, registry: ProjectRegistry) -> Result<Self> {
         let config = config_io::pin_cache_dir(config);
         let github = match &config.github_token {
             Some(token) => GitHubClient::new(token)?,
@@ -211,8 +299,6 @@ impl Apvm {
             .github_token
             .as_ref()
             .map(|_| git::TokenSource::Config);
-        let registry = ProjectRegistry::with_known_projects();
-        init_cache(&config);
 
         Ok(Self {
             config,
@@ -232,6 +318,14 @@ impl Apvm {
     /// 4. `gh auth token` command (gh CLI >= 2.17.0)
     /// 5. gh CLI config file (`~/.config/gh/hosts.yml`)
     ///
+    /// It always ends: `gh` and the initialization of the cache get 10 s
+    /// each. Past that, `gh` is killed and skipped, and the cache is left to
+    /// the first build, which opens it anyway.
+    ///
+    /// # Panics
+    ///
+    /// Outside a Tokio runtime with I/O and time enabled (`enable_all`).
+    ///
     /// # Example
     ///
     /// ```rust,ignore
@@ -242,6 +336,12 @@ impl Apvm {
     /// }
     /// ```
     pub async fn new_with_token_resolution(config: Config) -> Result<Self> {
+        Self::with_cache_limit(config, CACHE_INIT_LIMIT).await
+    }
+
+    /// [`Apvm::new_with_token_resolution`], waiting at most `cache_limit` for
+    /// the cache to be initialized ([`init_cache_within`]).
+    async fn with_cache_limit(config: Config, cache_limit: Duration) -> Result<Self> {
         let mut config = config_io::pin_cache_dir(config);
         // Resolve token from multiple sources
         let resolved = git::resolve_github_token(config.github_token.as_deref()).await;
@@ -263,9 +363,7 @@ impl Apvm {
         }
 
         let registry = ProjectRegistry::with_known_projects();
-        // Off the async runtime: the open may wait for a running repair.
-        let opened = cache_status::open_cache_async(&config).await;
-        cache_status::close_async(opened.0).await;
+        init_cache_within(&config, cache_limit).await;
 
         Ok(Self {
             config,
@@ -278,6 +376,7 @@ impl Apvm {
     /// Create an APVM instance with an empty registry.
     ///
     /// Use this when you want to inject projects manually via [`Apvm::register_project`].
+    /// Blocking, without a limit, like [`Apvm::new`].
     ///
     /// # Example
     ///
@@ -286,25 +385,9 @@ impl Apvm {
     /// apvm.register_project("my-plugin", my_project_info);
     /// ```
     pub fn new_empty(config: Config) -> Result<Self> {
-        let config = config_io::pin_cache_dir(config);
-        let github = match &config.github_token {
-            Some(token) => GitHubClient::new(token)?,
-            None => GitHubClient::anonymous()?,
-        };
-
-        let token_source = config
-            .github_token
-            .as_ref()
-            .map(|_| git::TokenSource::Config);
-        let registry = ProjectRegistry::new(); // Empty registry
-        init_cache(&config);
-
-        Ok(Self {
-            config,
-            github,
-            registry,
-            token_source,
-        })
+        let apvm = Self::assemble(config, ProjectRegistry::new())?;
+        init_cache(&apvm.config);
+        Ok(apvm)
     }
 
     /// Register a project with the registry.
@@ -761,6 +844,9 @@ mod tests {
             Apvm::new_with_token_resolution(Config::new(relative.clone()))
                 .await
                 .unwrap(),
+            Apvm::new_async(Config::new(relative.clone()))
+                .await
+                .unwrap(),
             Apvm::new_empty(Config::new(relative)).unwrap(),
         ];
         for apvm in instances {
@@ -775,6 +861,116 @@ mod tests {
                 std::fs::canonicalize(&dir).unwrap()
             );
             assert!(apvm.cache_status().is_active());
+        }
+    }
+
+    /// Run `constructor` (given its configuration and a short limit) while
+    /// the lock of its missing cache is held, and check that it returns, and
+    /// that the cache is active once the lock is free.
+    ///
+    /// It runs on a thread of its own, on a single-threaded runtime: a
+    /// constructor that hangs, also by blocking the runtime, fails the test
+    /// instead of hanging it.
+    fn check_with_a_locked_missing_cache<F>(constructor: fn(Config, Duration) -> F)
+    where
+        F: Future<Output = Result<Apvm>> + 'static,
+    {
+        let dir = tempfile::tempdir().unwrap();
+        // The store's lock, as another process creating or repairing it holds it.
+        let lock = std::fs::File::create(dir.path().join(".apvm.lock")).unwrap();
+        lock.lock().unwrap();
+        // A token of its own, so no `gh` runs.
+        let config = Config::with_token("ghp_test", dir.path().to_path_buf());
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let creating = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let created = runtime.block_on(constructor(config, Duration::from_millis(300)));
+            let _ = sender.send(created);
+            // Dropping the runtime waits for the abandoned open.
+        });
+        let apvm = receiver
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the constructor waits for the lock")
+            .unwrap();
+        let database = dir.path().join("apvm.db");
+        assert!(!database.exists(), "the open got past a held lock");
+
+        // Once the lock is free, the abandoned open and the one every build
+        // does get along, in either order: the cache is reported as active.
+        lock.unlock().unwrap();
+        assert_eq!(apvm.cache_status(), CacheStatus::Active);
+        assert!(database.exists());
+        // The abandoned open is over before the directory is removed.
+        creating.join().unwrap();
+    }
+
+    #[test]
+    fn a_locked_missing_cache_does_not_hold_up_token_resolution() {
+        check_with_a_locked_missing_cache(Apvm::with_cache_limit);
+    }
+
+    #[test]
+    fn a_locked_missing_cache_does_not_hold_up_new_async() {
+        check_with_a_locked_missing_cache(Apvm::new_within);
+    }
+
+    #[test]
+    fn an_abandoned_open_still_queued_never_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let config = Config::new(cache.clone());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            // Occupies the only blocking thread until `free` is dropped.
+            let (free, occupied) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = occupied.recv();
+            });
+            init_cache_within(&config, Duration::from_millis(50)).await;
+            drop(free);
+            blocker.await.unwrap();
+            // Queued after the open, so it would have run by now.
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+        });
+        assert!(!cache.exists(), "the abandoned open ran");
+    }
+
+    #[test]
+    fn a_disabled_cache_needs_no_timer() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::new(dir.path().join("cache")).set_cache_enabled(false);
+        // Neither I/O nor time enabled.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(init_cache_within(&config, CACHE_INIT_LIMIT));
+        assert!(!dir.path().join("cache").exists(), "nothing is created");
+    }
+
+    #[tokio::test]
+    async fn new_async_makes_the_same_instance_as_new() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let with_token = Config::with_token("ghp_test", cache.clone());
+        for config in [Config::new(cache), with_token] {
+            let blocking = Apvm::new(config.clone()).unwrap();
+            let made = Apvm::new_async(config).await.unwrap();
+            assert_eq!(made.token_source(), blocking.token_source());
+            assert_eq!(made.github.token(), blocking.github.token());
+            assert_eq!(made.cache_dir(), blocking.cache_dir());
+            assert_eq!(made.cache_status(), CacheStatus::Active);
+            assert_eq!(
+                made.plugin_hints().unwrap(),
+                blocking.plugin_hints().unwrap()
+            );
         }
     }
 

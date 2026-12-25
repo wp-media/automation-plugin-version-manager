@@ -131,9 +131,9 @@ J phases not named share no file with these. J3 waits for P2.3.
 
 ### P1.3 — Creating the instance ends
 
-- **Files:** `core/src/git/token.rs`, `core/src/lib.rs` (`new_with_token_resolution`).
-- **Do:** `tokio::time::timeout` of 10 s around `gh auth token`; expiry is handled like any other failure there (next source: gh's config file). Take the command and the limit as parameters of a private function, for the test. Also wait at most 10 s for the cache opened there (creating a missing cache waits for `.apvm.lock`): it is only opened early to create it, each build opens it again.
-- **Tests:** a command that sleeps gives `None` in time and is killed; a normal one still gives its token; with the lock held and no cache, the constructor returns.
+- **Files:** `core/src/git/token.rs`, `core/src/lib.rs` (`new_with_token_resolution`, `new_async`), `napi/src/apvm.rs` (`create`), core and napi READMEs.
+- **Do:** `tokio::time::timeout` of 10 s around `gh auth token`; expiry is handled like any other failure there (next source: gh's config file). Take the command and the limit as parameters of a private function, for the test. Also wait at most 10 s for the cache opened there (creating a missing cache waits for `.apvm.lock`): it is only opened early to create it, each build opens it again. napi's `create()` gets the same limit through `Apvm::new_async` (as `Apvm::new`: config token only), run in its own task so that octocrab's panic on an unusable token still rejects. The sync `Apvm::new` keeps waiting, documented.
+- **Tests:** a command that sleeps gives `None` in time and is killed; a normal one still gives its token; with the lock held and no cache, both async constructors return, checked from another thread so that a hang fails; an open still queued at the limit never runs; a disabled cache needs no timer.
 
 ### P1.4 — The CLI exits after an error
 
@@ -251,7 +251,7 @@ J phases not named share no file with these. J3 waits for P2.3.
 | Killing background processes whose parent exited, on any system | They survive a stop (F4) | Process groups or cgroups, own plan |
 | Killing the whole tree on Windows | `npm`/`composer` under `cmd` may go on, and keep the workspace directory in place | Job Objects, own plan |
 | CLI Ctrl+C cleanup | Interrupted builds leave a temp directory behind | Small follow-up |
-| `Apvm.create()` (napi) and `Apvm::new` with no cache yet and its lock held | They wait, as today | Small follow-up |
+| A limit in the sync `Apvm::new` and `Apvm::new_empty` with no cache yet and its lock held | They wait, as today (documented) | Use `Apvm::new_async` |
 | `signal`/`timeoutMs` on `buildFrom*` and `downloadRelease` | Use `build()` | No plan |
 | #3 duplicate parallel builds | Both still build in full | 3.7.0 |
 | #1 WP Rocket license in the zip | None | Needs decisions on key storage |

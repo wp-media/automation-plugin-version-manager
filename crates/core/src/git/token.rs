@@ -20,9 +20,15 @@
 //! ```
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use directories::BaseDirs;
+use tokio::process::Command;
 use tracing::{debug, trace, warn};
+
+/// How long `gh auth token` may take before it is killed and skipped: it
+/// only reads a stored value, but a stalled one would hang every caller.
+const GH_AUTH_TOKEN_LIMIT: Duration = Duration::from_secs(10);
 
 /// Source of a resolved GitHub token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,7 +91,8 @@ impl ResolvedToken {
 /// 1. Explicit config token (if provided and non-empty)
 /// 2. `GITHUB_TOKEN` environment variable
 /// 3. `GH_TOKEN` environment variable  
-/// 4. `gh auth token` command (gh CLI >= 2.17.0)
+/// 4. `gh auth token` command (gh CLI >= 2.17.0), skipped if it takes more
+///    than 10 s
 /// 5. gh CLI config file (`~/.config/gh/hosts.yml`)
 ///
 /// # Arguments
@@ -116,7 +123,8 @@ pub async fn resolve_github_token(config_token: Option<&str>) -> Option<Resolved
     }
 
     // 4. Try `gh auth token` command (gh >= 2.17.0)
-    if let Some(token) = try_gh_auth_token().await {
+    let mut gh = gh_auth_token_command();
+    if let Some(token) = try_gh_auth_token(&mut gh, GH_AUTH_TOKEN_LIMIT).await {
         debug!("Using GitHub token from 'gh auth token' command");
         return Some(ResolvedToken::new(token, TokenSource::GhAuthToken));
     }
@@ -175,15 +183,37 @@ fn token_from_explicit_sources(
     None
 }
 
-/// Try to get token using `gh auth token` command.
+/// The `gh auth token` command, available in gh CLI >= 2.17.0 (December 2022).
+fn gh_auth_token_command() -> Command {
+    let mut gh = crate::process::command("gh");
+    gh.args(["auth", "token"]);
+    gh
+}
+
+/// Try to get a token by running `gh auth token`.
 ///
-/// This command is available in gh CLI >= 2.17.0 (December 2022).
-async fn try_gh_auth_token() -> Option<String> {
+/// Every failure only means "no token here", so the next source is tried. At
+/// the limit the command is killed with every process it started (see
+/// `apvm_process`), and what it printed so far is ignored.
+///
+/// # Arguments
+///
+/// * `gh` - The command to run ([`gh_auth_token_command`])
+/// * `limit` - How long it may take
+///
+/// # Returns
+///
+/// The token it printed, or `None` when it cannot run, fails, prints
+/// anything else or exceeds `limit`.
+async fn try_gh_auth_token(gh: &mut Command, limit: Duration) -> Option<String> {
     trace!("Trying 'gh auth token' command");
 
-    let output = crate::process::output(crate::process::command("gh").args(["auth", "token"]))
-        .await
-        .ok()?;
+    // On expiry the dropped future kills the process tree.
+    let Ok(finished) = tokio::time::timeout(limit, crate::process::output(gh)).await else {
+        debug!("'gh auth token' did not finish within {limit:?}; skipping it");
+        return None;
+    };
+    let output = finished.ok()?;
 
     if output.status.success()
         && let Some(token) = parse_gh_auth_token_stdout(&output.stdout)
@@ -755,6 +785,80 @@ enterprise.example.com:
             parse_gh_auth_token_stdout(b"unknown command \"token\""),
             None
         );
+    }
+
+    // =========================================================================
+    // Running `gh auth token`
+    // =========================================================================
+
+    #[test]
+    fn gh_is_asked_for_its_token() {
+        let gh = gh_auth_token_command();
+        assert_eq!(gh.as_std().get_program(), "gh");
+        assert!(gh.as_std().get_args().eq(["auth", "token"]));
+    }
+
+    #[tokio::test]
+    async fn a_missing_gh_gives_no_token() {
+        let mut gh = crate::process::command("apvm-test-no-such-program");
+        assert_eq!(try_gh_auth_token(&mut gh, GH_AUTH_TOKEN_LIMIT).await, None);
+    }
+
+    /// Stand-ins for `gh` written in shell.
+    #[cfg(unix)]
+    mod fake_gh {
+        use super::*;
+        use crate::process::test_support;
+
+        /// A command running `script` in place of `gh auth token`.
+        fn fake_gh(script: &str) -> Command {
+            let mut gh = crate::process::command("sh");
+            gh.args(["-c", script]);
+            gh
+        }
+
+        #[tokio::test]
+        async fn a_gh_that_answers_gives_its_token() {
+            // Far above what `echo` needs, also on a loaded machine.
+            let limit = Duration::from_secs(60);
+            let answer = try_gh_auth_token(&mut fake_gh("echo gho_abc"), limit).await;
+            assert_eq!(answer.as_deref(), Some("gho_abc"));
+
+            let failed = try_gh_auth_token(&mut fake_gh("echo gho_abc; exit 1"), limit).await;
+            assert_eq!(failed, None, "the output of a failed gh is not used");
+        }
+
+        #[tokio::test]
+        async fn a_stalled_gh_gives_no_token_and_is_killed() {
+            if !test_support::tree_visible() {
+                return;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            // A slow machine may reach a short limit before the script has
+            // recorded its two processes: then try again with a longer one.
+            // The script itself runs for 60 s, longer than any of them, and
+            // would then give its token.
+            for (attempt, millis) in [300, 2_000, 20_000].into_iter().enumerate() {
+                let beats = dir.path().join(format!("beats-{attempt}"));
+                let pids = dir.path().join(format!("pids-{attempt}"));
+                let stall = test_support::heartbeat(&beats, &pids);
+                let mut gh = fake_gh(&format!("echo gho_abc; {stall}"));
+
+                let answer = try_gh_auth_token(&mut gh, Duration::from_millis(millis)).await;
+
+                assert_eq!(answer, None);
+                let pids = test_support::lines(&pids);
+                if pids.len() == 2 {
+                    // Not `assert_all_gone`: a killed child may stay a zombie
+                    // until tokio, shared by all tests here, reaps it.
+                    for pid in &pids {
+                        assert!(test_support::stops_soon(pid), "{pid} survived the limit");
+                    }
+                    return;
+                }
+            }
+            panic!("the stand-in for gh never started its processes");
+        }
     }
 
     // =========================================================================
