@@ -184,8 +184,8 @@ fn normalize_components(path: &Path) -> PathBuf {
 ///
 /// # Panics
 ///
-/// Panics if the home directory cannot be determined. This is expected to
-/// always succeed on supported platforms (macOS, Linux).
+/// Panics if the home directory cannot be determined, which cannot happen in
+/// a command: `main` calls [`crate::defaults::require_home`] first.
 fn home_dir() -> PathBuf {
     directories::BaseDirs::new()
         .expect("Failed to determine home directory")

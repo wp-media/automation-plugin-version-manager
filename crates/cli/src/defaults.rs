@@ -11,12 +11,13 @@
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
+use apvm_core::{Error, Result};
 use directories::BaseDirs;
 
 /// User's home directory.
 ///
-/// Lazily initialized on first access. Panics if the home directory
-/// cannot be determined (extremely rare on supported platforms).
+/// Lazily initialized on first access. The `expect` cannot fail in a
+/// command: `main` calls [`require_home`] before anything uses this.
 static HOME_DIR: LazyLock<PathBuf> = LazyLock::new(|| {
     BaseDirs::new()
         .expect("Failed to determine home directory")
@@ -35,6 +36,35 @@ static DEFAULT_APVM_DIR: LazyLock<PathBuf> = LazyLock::new(|| HOME_DIR.join(".ap
 /// inside the APVM directory alongside the config file.
 static DEFAULT_CACHE_DIR: LazyLock<PathBuf> = LazyLock::new(|| DEFAULT_APVM_DIR.join("cache"));
 
+/// Check that the user's home directory is known. `main` calls it once,
+/// before running a command, so the code behind it can rely on a home.
+///
+/// # Errors
+///
+/// [`Error::Config`] when there is none: `HOME` is unset or empty and the
+/// user has no home in the system's user database.
+pub fn require_home() -> Result<()> {
+    check_home(BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf()))
+}
+
+/// The decision of [`require_home`], without reading the environment.
+///
+/// # Arguments
+///
+/// * `home` - The home directory, if one was found
+///
+/// # Errors
+///
+/// [`Error::Config`] when `home` is `None`.
+fn check_home(home: Option<PathBuf>) -> Result<()> {
+    match home {
+        Some(_) => Ok(()),
+        None => Err(Error::Config(
+            "could not determine the home directory: set HOME".to_string(),
+        )),
+    }
+}
+
 /// Get the default APVM directory (`~/.apvm`).
 pub fn default_apvm_dir() -> &'static PathBuf {
     &DEFAULT_APVM_DIR
@@ -48,6 +78,21 @@ pub fn default_cache_dir() -> &'static PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_home_is_an_error_that_says_what_to_set() {
+        let error = check_home(None).expect_err("no home is refused");
+        assert!(matches!(error, Error::Config(_)), "{error:?}");
+        assert_eq!(
+            error.to_string(),
+            "Configuration error: could not determine the home directory: set HOME"
+        );
+    }
+
+    #[test]
+    fn a_known_home_is_accepted() {
+        assert!(check_home(Some(PathBuf::from("/home/user"))).is_ok());
+    }
 
     #[test]
     fn apvm_dir_is_absolute() {

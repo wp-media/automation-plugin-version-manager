@@ -8,7 +8,7 @@ Status: **decided** (2026-12-24). Target **3.6.0**, together with [build-cancel-
 - `--json` becomes a **global flag**, like `--verbose`. Tried on a copy of the repo: it works before and after the subcommand, and `wp run -- <args>` is unaffected.
 - **Contract:** with `--json`, stdout holds exactly one JSON document, on success and on failure, in the existing schema-1 format. Progress, questions, warnings and `Error:` stay on stderr. Exit codes stay the same, except D6 and D11.
 - Warnings and hints also go into one optional key, `notices`, the same for every command. What has no JSON form is one short rule (D16).
-- **Default output does not change by a byte.** One exception: with no home directory, a clean error (exit 1) replaces today's panic (exit 101).
+- **Default output does not change by a byte.** One exception: with no home directory, a clean error (exit 1; status queries 2, one-site `wp run` 255) replaces today's panic (exit 101).
 - **Guarantee:** the compiler refuses a new command without a JSON path, and a test runs the real binary: one successful JSON run per command, found by walking the command tree.
 - No new dependency. 24 small phases, up to 3 workers in parallel, no file shared between lanes of a wave.
 
@@ -274,7 +274,7 @@ J1.5 starts once J0.3 is merged. Rule if the order changes: one lane at a time o
 
 ### J0.2 — No panic without a home directory
 - **Files:** `defaults.rs`, `main.rs`.
-- **Do:** `defaults::require_home() -> Result<(), Error>`, over a pure function taking `Option<PathBuf>`; error: `could not determine the home directory: set HOME`. `run()` calls it before anything uses `Paths` and reports it like any command error, exit 1. The `expect`s of `defaults.rs` and `sanitize.rs` can then no longer fail: say so in their comments. Their functions and tests stay as they are.
+- **Do:** `defaults::require_home() -> Result<(), Error>`, over a pure function taking `Option<PathBuf>`; error: `could not determine the home directory: set HOME`. `run()` calls it before anything uses `Paths` and reports it like any command error, exit 1 (`WpArgs::not_started`: status queries 2, `wp run` on one site 255). The `expect`s of `defaults.rs` and `sanitize.rs` can then no longer fail: say so in their comments. Their functions and tests stay as they are.
 - **Tests:** the pure function with `None` and `Some`. By hand on Linux: `unshare -U --map-user=54321 env -i PATH=/usr/bin:/bin APVM_CACHE_DIR=… APVM_INVENTORY=… apvm list`.
 - **Done:** that command prints one `Error:` line and exits 1; `apvm --version` still works.
 
@@ -417,7 +417,7 @@ J1.5 starts once J0.3 is merged. Rule if the order changes: one lane at a time o
 ### J7 — Close the gate, final docs
 - **Files:** `main.rs`, `commands/json.rs`, `tests/cli_json/*`, `references/json.md`, README, `SKILL.md`, `CLAUDE.md`, this plan.
 - **Do:** delete `not_yet`, the `json()` guards in `main` and `Pending`. Compare each document of `references/json.md` with real output, and each command's text with D16. Trim this plan to decisions and limits.
-- **Notes for BC P3:** `--json` everywhere; argument errors of commands that already had `--json` now print a document too (stdout was empty); new codes; `notices`; new fields in `server defaults` and `wp install`; `cache clear --json` and `uninstall --json` need `-y` without a terminal; the token stays masked; no home directory is now an error, exit 1.
+- **Notes for BC P3:** `--json` everywhere; argument errors of commands that already had `--json` now print a document too (stdout was empty); new codes; `notices`; new fields in `server defaults` and `wp install`; `cache clear --json` and `uninstall --json` need `-y` without a terminal; the token stays masked; no home directory is now an error, exit 1 (status queries 2, one-site `wp run` 255).
 - **Done:** walk test green, `update` its only exemption; BC P3 may start.
 
 ## 7. Risks

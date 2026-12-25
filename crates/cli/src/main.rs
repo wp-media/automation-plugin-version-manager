@@ -135,24 +135,22 @@ fn main() -> ExitCode {
 
 /// Run one CLI invocation end to end.
 ///
-/// Kicks off the non-blocking background update check up front (so it overlaps
-/// the command's own work), dispatches the requested command, reports its
-/// error if any, and — as the very last output — surfaces an available-update
-/// notice via [`update_check`]. Owns the final [`ExitCode`] so ordering between
-/// the command's error and the update notice is guaranteed.
+/// Parses the arguments (`--version`, `--help` and argument errors end here,
+/// so they need no home directory), runs the command ([`execute`]), reports
+/// its error if any, and — as the very last output — surfaces an
+/// available-update notice via [`update_check`]. Owns the final [`ExitCode`]
+/// so ordering between the command's error and the update notice is
+/// guaranteed.
 async fn run() -> ExitCode {
     // Parse CLI arguments
     let cli = Cli::parse();
 
-    // Load paths (config + notifier state live under the APVM home)
-    let paths = Paths::new(defaults::default_apvm_dir().clone());
-
-    // Start the background update check before running the command so the two
-    // overlap.
-    let checker = update_check::maybe_start(&paths, update_check_eligible(&cli.command));
-
-    // Run the requested command.
-    let result = dispatch(cli, &paths).await;
+    // Every path of apvm derives from the home directory: without one, no
+    // command runs, and that is reported as any command's error.
+    let (result, checker) = match defaults::require_home() {
+        Ok(()) => execute(cli).await,
+        Err(e) => (Err(not_started(&cli.command, e).into()), None),
+    };
 
     // Report the command's own error first... Written without panicking:
     // the command already failed, and that exit status must survive a
@@ -172,6 +170,46 @@ async fn run() -> ExitCode {
     }
 
     ExitCode::from(exit)
+}
+
+/// The failure of a `command` that could not start because of `error`, with
+/// the exit code that command documents for it ([`WpArgs::not_started`];
+/// any other command: 1).
+///
+/// # Arguments
+///
+/// * `command` - The parsed command
+/// * `error` - What stopped it
+fn not_started(command: &Commands, error: apvm_core::Error) -> Failure {
+    let failure = Failure::Core(error);
+    match command {
+        Commands::Wp(args) => args.not_started(failure),
+        _ => failure,
+    }
+}
+
+/// Run the parsed command, with the non-blocking background update check
+/// started first so the two overlap. Needs a home directory
+/// ([`defaults::require_home`]).
+///
+/// # Arguments
+///
+/// * `cli` - The parsed arguments
+///
+/// # Returns
+///
+/// The command's result, and the update check to finish once that result is
+/// reported (`None` when none was started).
+async fn execute(
+    cli: Cli,
+) -> (
+    std::result::Result<(), CommandError>,
+    Option<update_check::Checker>,
+) {
+    // Config + notifier state live under the APVM home.
+    let paths = Paths::new(defaults::default_apvm_dir().clone());
+    let checker = update_check::maybe_start(&paths, update_check_eligible(&cli.command));
+    (dispatch(cli, &paths).await, checker)
 }
 
 /// Whether `command` may show the update notice: not `update` (does its
@@ -508,6 +546,42 @@ mod tests {
         let refused: std::result::Result<(), CommandError> =
             Err(Box::new(Failure::Usage("bad".into()).refused()));
         assert_eq!(exit_status(&refused), (2, false));
+    }
+
+    #[test]
+    fn a_command_that_cannot_start_exits_with_its_documented_code() {
+        let exit = |line: &str| {
+            let cli = Cli::try_parse_from(line.split(' ')).expect(line);
+            let error = apvm_core::Error::Config("no home".into());
+            let failure = not_started(&cli.command, error);
+            assert_eq!(failure.to_string(), "Configuration error: no home");
+            exit_status(&Err(failure.into()))
+        };
+        for (line, code) in [
+            // Status queries: 1 would mean "not met".
+            ("apvm wp status -s a x", 2),
+            ("apvm wp is-installed -s a x", 2),
+            ("apvm wp is-installed -s a x --quiet", 2),
+            ("apvm wp is-active -s a x", 2),
+            ("apvm wp is-active -s a x --quiet", 2),
+            // One site: any other status would be WP-CLI's own.
+            ("apvm wp run -s a -- cache flush", 255),
+            ("apvm wp run -s a -s b -- cache flush", 1),
+            ("apvm wp run -g qa -- cache flush", 1),
+            ("apvm wp list -s a", 1),
+            ("apvm wp install -s a --zip x.zip", 1),
+            ("apvm wp activate -s a x", 1),
+            ("apvm wp deactivate -s a x", 1),
+            ("apvm wp uninstall -s a x", 1),
+            ("apvm wp reset -s a x", 1),
+            ("apvm wp delete -s a x", 1),
+            ("apvm wp ownership -s a x", 1),
+            ("apvm list", 1),
+            ("apvm server list", 1),
+        ] {
+            // Never silent: `--quiet` hides answers, not errors.
+            assert_eq!(exit(line), (code, false), "{line}");
+        }
     }
 
     #[test]
