@@ -28,13 +28,14 @@
 //! save_config(&config, &config_path)?;
 //! ```
 
-use std::fs;
-use std::io::{self, ErrorKind};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use apvm_config::{Config, ConfigFile};
 use serde::de::DeserializeOwned;
 use serde_json::error::Category;
+use tempfile::NamedTempFile;
 
 use crate::error::{Error, Result};
 
@@ -385,6 +386,13 @@ fn load_config_from_path_with_default(path: &Path, default_config: Config) -> Re
 /// Creates the parent directory if it doesn't exist.
 /// Writes with pretty-printed JSON for human readability.
 ///
+/// The file can hold a token, so on Unix it becomes `0600`, whatever its mode
+/// was, wherever the system allows it (not for another user's file, or on a
+/// file system without modes; the save then still succeeds). It is replaced
+/// atomically where possible, else written in place. A symlink is kept and its
+/// target written; the other names of a hard-linked file keep the old content.
+/// A file the user cannot write is refused.
+///
 /// # Arguments
 ///
 /// * `config` - Configuration to save
@@ -414,36 +422,15 @@ pub fn save_config<P: AsRef<Path>>(config: &Config, path: P) -> Result<PathBuf> 
 
 /// Save a serializable value to a specific path.
 ///
-/// Internal implementation shared by [`save_config`] and [`save_config_file`].
-/// Handles directory creation and pretty-printing.
+/// Internal implementation shared by [`save_config`] and [`save_config_file`]:
+/// parent directory, pretty-printing, private write.
 fn save_to_path_impl<T: serde::Serialize>(value: &T, path: &Path) -> Result<()> {
-    // Ensure parent directory exists
-    if let Some(parent) = path.parent()
-        && !parent.exists()
-    {
-        fs::create_dir_all(parent).map_err(|e| {
-            Error::Io(io::Error::new(
-                e.kind(),
-                format!(
-                    "Failed to create config directory '{}': {}",
-                    parent.display(),
-                    e
-                ),
-            ))
-        })?;
-        tracing::debug!("Created config directory: {}", parent.display());
-    }
+    ensure_parent(path)?;
 
-    // Serialize with pretty printing
     let content = serde_json::to_string_pretty(value)
         .map_err(|e| Error::Config(format!("Failed to serialize config: {}", e)))?;
 
-    // Write atomically (write to temp, then rename) for safety
-    // For simplicity, we do a direct write here. Atomic write would be:
-    // 1. Write to {path}.tmp
-    // 2. Rename {path}.tmp to {path}
-    // This is acceptable for config files.
-    fs::write(path, &content).map_err(|e| {
+    write_private(path, content.as_bytes(), &SystemSteps).map_err(|e| {
         Error::Io(io::Error::new(
             e.kind(),
             format!("Failed to write config file '{}': {}", path.display(), e),
@@ -451,6 +438,229 @@ fn save_to_path_impl<T: serde::Serialize>(value: &T, path: &Path) -> Result<()> 
     })?;
 
     tracing::debug!("Saved config to: {}", path.display());
+    Ok(())
+}
+
+/// Create the parent directory of `path` if it doesn't exist.
+///
+/// # Errors
+///
+/// [`Error::Io`] naming the directory that could not be created.
+fn ensure_parent(path: &Path) -> Result<()> {
+    let Some(parent) = path.parent().filter(|parent| !parent.exists()) else {
+        return Ok(());
+    };
+    fs::create_dir_all(parent).map_err(|e| {
+        Error::Io(io::Error::new(
+            e.kind(),
+            format!(
+                "Failed to create config directory '{}': {}",
+                parent.display(),
+                e
+            ),
+        ))
+    })?;
+    tracing::debug!("Created config directory: {}", parent.display());
+    Ok(())
+}
+
+/// The steps of a save whose failures need root or a special file system to
+/// happen for real. The defaults are the real ones; tests override them.
+trait SaveSteps {
+    /// See [`ensure_same_owner`].
+    fn ensure_same_owner(&self, target: &Path, replacement: &File) -> io::Result<()> {
+        ensure_same_owner(target, replacement)
+    }
+
+    /// Flush the temp file to disk; its error goes through [`tolerate_no_sync`].
+    fn sync(&self, file: &File) -> io::Result<()> {
+        file.sync_all()
+    }
+
+    /// Move the finished temp file over `target`; it is deleted if that fails.
+    fn persist(&self, temp: NamedTempFile, target: &Path) -> io::Result<()> {
+        temp.persist(target).map(drop).map_err(|e| e.error)
+    }
+
+    /// See [`make_private`].
+    fn make_private(&self, file: &File) -> io::Result<()> {
+        make_private(file)
+    }
+}
+
+/// The real steps, used by every save.
+struct SystemSteps;
+
+impl SaveSteps for SystemSteps {}
+
+/// Start of the name of the temp file a save writes next to the config file.
+const TEMP_PREFIX: &str = ".apvm-config-";
+
+/// How [`write_private`] must write a path.
+enum WriteTarget {
+    /// A device or pipe, already open: only written to, never replaced and its
+    /// mode never changed (think of root and `/dev/null`).
+    Special(File),
+    /// A regular or missing file, replaceable at this symlink-free path.
+    Replace(PathBuf),
+    /// Only reachable through the path itself, e.g. a dangling symlink.
+    InPlace,
+}
+
+/// Write `content` to `path` so that only its owner can read it (on Unix),
+/// wherever the system allows it.
+///
+/// # Errors
+///
+/// The I/O error of the step that failed. A failed replacement leaves the old
+/// file intact and no temp file behind.
+fn write_private(path: &Path, content: &[u8], steps: &impl SaveSteps) -> io::Result<()> {
+    match locate_target(path)? {
+        WriteTarget::Special(mut file) => file.write_all(content),
+        WriteTarget::InPlace => write_in_place(path, content, steps),
+        WriteTarget::Replace(target) => match replace_file(&target, content, steps) {
+            Err(e) if needs_in_place_write(e.kind()) => {
+                tracing::debug!("Cannot replace the config file ({e}), writing in place");
+                write_in_place(&target, content, steps)
+            }
+            result => result,
+        },
+    }
+}
+
+/// Decide how `path` must be written, without changing anything.
+///
+/// # Errors
+///
+/// Why an existing `path` cannot be written (read-only, a directory, …). A
+/// rename would not notice: it only needs write access to the directory.
+fn locate_target(path: &Path) -> io::Result<WriteTarget> {
+    match OpenOptions::new().write(true).open(path) {
+        Ok(file) if !file.metadata()?.is_file() => Ok(WriteTarget::Special(file)),
+        Ok(_) => Ok(fs::canonicalize(path).map_or(WriteTarget::InPlace, WriteTarget::Replace)),
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+        Err(_) if path.is_symlink() => Ok(WriteTarget::InPlace),
+        Err(_) => Ok(WriteTarget::Replace(path.to_path_buf())),
+    }
+}
+
+/// Whether a failed replacement can still succeed as an in-place write: the
+/// directory is not writable, or the file is a mount point (`EBUSY`).
+///
+/// Anything else (such as a full disk) must not truncate the old file.
+fn needs_in_place_write(kind: ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem | ErrorKind::ResourceBusy
+    )
+}
+
+/// Atomically replace `target` with a new private file holding `content`.
+///
+/// # Errors
+///
+/// The I/O error of the failed step; `PermissionDenied` when the replacement
+/// would change the file's owner.
+fn replace_file(target: &Path, content: &[u8], steps: &impl SaveSteps) -> io::Result<()> {
+    let dir = match target.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    // Created `0600` on Unix, and deleted on drop if a later step fails. Only a
+    // kill can leave it behind, hence the recognizable name.
+    let mut temp = tempfile::Builder::new()
+        .prefix(TEMP_PREFIX)
+        .tempfile_in(dir)?;
+    steps.ensure_same_owner(target, temp.as_file())?;
+    temp.write_all(content)?;
+    tolerate_no_sync(steps.sync(temp.as_file()))?;
+    steps.persist(temp, target)
+}
+
+/// Accept a sync that the file system does not offer (some network shares):
+/// the save is then only less safe against a power cut. Any other failure may
+/// mean lost data and stays an error.
+fn tolerate_no_sync(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(e) if e.kind() == ErrorKind::Unsupported => {
+            tracing::debug!("The file system cannot sync the config file ({e})");
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+/// Refuse a replacement that would give `target` another owner: after
+/// `sudo apvm config set …` a user could no longer read their own config.
+///
+/// # Errors
+///
+/// `PermissionDenied` when the owners differ, or the error of reading them.
+#[cfg(unix)]
+fn ensure_same_owner(target: &Path, replacement: &File) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let current = match fs::metadata(target) {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if current.uid() == replacement.metadata()?.uid() {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        ErrorKind::PermissionDenied,
+        "the file belongs to another user",
+    ))
+}
+
+/// Windows and others: ownership does not decide who can read the file.
+#[cfg(not(unix))]
+fn ensure_same_owner(_target: &Path, _replacement: &File) -> io::Result<()> {
+    Ok(())
+}
+
+/// Write `content` through `path` itself, creating the file if needed.
+///
+/// A new file is created `0600`; an existing one is emptied and made `0600`
+/// before `content` goes in, so others cannot open it from then on. A process
+/// that already had the file open can still read the new content.
+///
+/// # Errors
+///
+/// Opening or writing failed. A mode that cannot be changed (the file belongs
+/// to another user) is only logged as a warning.
+fn write_in_place(path: &Path, content: &[u8], steps: &impl SaveSteps) -> io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+
+    let mut file = options.open(path)?;
+    if let Err(e) = steps.make_private(&file) {
+        tracing::warn!(
+            "Could not make config file '{}' private, other users may be able to read it: {e}",
+            path.display()
+        );
+    }
+    file.write_all(content)
+}
+
+/// Let only the owner read and write an open file.
+///
+/// # Errors
+///
+/// The mode could not be changed, e.g. the file belongs to another user.
+#[cfg(unix)]
+fn make_private(file: &File) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+}
+
+/// Windows and others: access is inherited from the directory.
+#[cfg(not(unix))]
+fn make_private(_file: &File) -> io::Result<()> {
     Ok(())
 }
 
@@ -1108,5 +1318,382 @@ mod tests {
             message.starts_with(&format!("Failed to create directory '{}'", bad.display())),
             "{message}"
         );
+    }
+
+    /// Names of the entries of `dir`, sorted, to spot leftover temp files.
+    fn entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Real steps, except that moving the temp file fails with this kind.
+    struct PersistFails(ErrorKind);
+
+    impl SaveSteps for PersistFails {
+        fn persist(&self, _temp: NamedTempFile, _target: &Path) -> io::Result<()> {
+            Err(self.0.into())
+        }
+    }
+
+    /// Real steps, except that syncing the temp file fails with this kind.
+    struct SyncFails(ErrorKind);
+
+    impl SaveSteps for SyncFails {
+        fn sync(&self, _file: &File) -> io::Result<()> {
+            Err(self.0.into())
+        }
+    }
+
+    /// Hands the finished temp file's path to a check instead of moving it.
+    struct InspectTemp<F: Fn(&Path)>(F);
+
+    impl<F: Fn(&Path)> SaveSteps for InspectTemp<F> {
+        fn persist(&self, temp: NamedTempFile, _target: &Path) -> io::Result<()> {
+            (self.0)(temp.path());
+            Ok(())
+        }
+    }
+
+    /// A directory with a `config.json` holding `old and longer`: longer than
+    /// what the tests write, so a missing truncation shows.
+    fn dir_with_old_file() -> (TempDir, PathBuf) {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("config.json");
+        fs::write(&path, "old and longer").unwrap();
+        (temp, path)
+    }
+
+    #[test]
+    fn a_failed_replacement_keeps_the_old_file_and_leaves_no_temp_file() {
+        let (temp, path) = dir_with_old_file();
+
+        let error =
+            write_private(&path, b"new", &PersistFails(ErrorKind::StorageFull)).unwrap_err();
+
+        assert_eq!(error.kind(), ErrorKind::StorageFull);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "old and longer");
+        assert_eq!(entries(temp.path()), ["config.json"]);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_replaced_is_written_in_place() {
+        for kind in [
+            ErrorKind::ResourceBusy,
+            ErrorKind::PermissionDenied,
+            ErrorKind::ReadOnlyFilesystem,
+        ] {
+            let (temp, path) = dir_with_old_file();
+
+            write_private(&path, b"new", &PersistFails(kind)).unwrap();
+
+            assert_eq!(fs::read_to_string(&path).unwrap(), "new", "{kind}");
+            assert_eq!(entries(temp.path()), ["config.json"], "{kind}");
+        }
+    }
+
+    #[test]
+    fn a_save_replaces_the_file_and_leaves_no_temp_file() {
+        let (temp, path) = dir_with_old_file();
+
+        write_private(&path, b"new", &SystemSteps).unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+        assert_eq!(entries(temp.path()), ["config.json"]);
+    }
+
+    #[test]
+    fn a_file_system_without_sync_still_saves() {
+        let (temp, path) = dir_with_old_file();
+
+        write_private(&path, b"new", &SyncFails(ErrorKind::Unsupported)).unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+        assert_eq!(entries(temp.path()), ["config.json"]);
+    }
+
+    #[test]
+    fn any_other_sync_failure_keeps_the_old_file() {
+        for kind in [ErrorKind::StorageFull, ErrorKind::Other] {
+            let (temp, path) = dir_with_old_file();
+
+            let error = write_private(&path, b"new", &SyncFails(kind)).unwrap_err();
+
+            assert_eq!(error.kind(), kind);
+            assert_eq!(fs::read_to_string(&path).unwrap(), "old and longer");
+            assert_eq!(entries(temp.path()), ["config.json"], "{kind}");
+        }
+    }
+
+    #[test]
+    fn a_bare_file_name_gets_a_recognizable_temp_file_in_the_current_directory() {
+        // Never moved, so nothing is left in the crate's directory.
+        let check = InspectTemp(|temp| {
+            let name = temp.file_name().unwrap().to_str().unwrap();
+            assert!(name.starts_with(".apvm-config-"), "{name}");
+            assert_eq!(
+                fs::canonicalize(temp.parent().unwrap()).unwrap(),
+                fs::canonicalize(".").unwrap()
+            );
+        });
+        write_private(Path::new("apvm-no-such-config.json"), b"new", &check).unwrap();
+    }
+
+    /// Modes, symlinks and ownership, as Unix has them.
+    #[cfg(unix)]
+    mod unix {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+        use super::*;
+
+        /// Permission bits of `path` (symlinks followed).
+        fn mode(path: &Path) -> u32 {
+            fs::metadata(path).unwrap().permissions().mode() & 0o777
+        }
+
+        /// Set the permission bits of `path`.
+        fn set_mode(path: &Path, mode: u32) {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        }
+
+        /// Create `path` holding `old`, with `mode`.
+        fn old_file(path: &Path, mode: u32) {
+            fs::write(path, "old").unwrap();
+            set_mode(path, mode);
+        }
+
+        /// Save a token to `path` through the public API.
+        fn save_token(path: &Path) -> Result<PathBuf> {
+            save_config(&test_config(PathBuf::new()).set_token("ghp_secret"), path)
+        }
+
+        /// Assert that `path` holds the token of [`save_token`] and is private.
+        fn assert_saved_private(path: &Path) {
+            let saved = load_config(path).unwrap();
+            assert_eq!(saved.github_token.as_deref(), Some("ghp_secret"));
+            assert_eq!(mode(path), 0o600);
+        }
+
+        #[test]
+        fn a_new_file_is_private() {
+            let temp = TempDir::new().unwrap();
+            let path = temp.path().join("config.json");
+
+            save_token(&path).unwrap();
+
+            assert_saved_private(&path);
+        }
+
+        #[test]
+        fn a_shared_file_becomes_private_in_a_new_file() {
+            for old_mode in [0o644, 0o640] {
+                let temp = TempDir::new().unwrap();
+                let path = temp.path().join("config.json");
+                old_file(&path, old_mode);
+                let old_inode = fs::metadata(&path).unwrap().ino();
+
+                save_token(&path).unwrap();
+
+                assert_saved_private(&path);
+                assert_ne!(fs::metadata(&path).unwrap().ino(), old_inode);
+            }
+        }
+
+        #[test]
+        fn the_temp_file_is_complete_and_private_before_it_is_moved() {
+            let temp = TempDir::new().unwrap();
+            let path = temp.path().join("config.json");
+            let seen = std::cell::RefCell::new(None);
+
+            let record = InspectTemp(|temp| {
+                *seen.borrow_mut() = Some((mode(temp), fs::read_to_string(temp).unwrap()));
+            });
+            write_private(&path, b"new", &record).unwrap();
+
+            assert_eq!(seen.into_inner(), Some((0o600, "new".to_string())));
+        }
+
+        #[test]
+        fn an_in_place_write_makes_a_shared_file_private() {
+            let temp = TempDir::new().unwrap();
+            let path = temp.path().join("config.json");
+            old_file(&path, 0o644);
+
+            /// Real steps, checking that the token is not in the file yet.
+            struct EmptyWhenMadePrivate;
+            impl SaveSteps for EmptyWhenMadePrivate {
+                fn make_private(&self, file: &File) -> io::Result<()> {
+                    assert_eq!(file.metadata()?.len(), 0, "written before it was private");
+                    make_private(file)
+                }
+            }
+            write_in_place(&path, b"new", &EmptyWhenMadePrivate).unwrap();
+
+            assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+            assert_eq!(mode(&path), 0o600);
+        }
+
+        #[test]
+        fn a_mode_that_cannot_be_changed_does_not_fail_the_save() {
+            /// Changing the mode fails, as for a file of another user.
+            struct ChmodFails;
+            impl SaveSteps for ChmodFails {
+                fn make_private(&self, _file: &File) -> io::Result<()> {
+                    Err(ErrorKind::PermissionDenied.into())
+                }
+            }
+            let temp = TempDir::new().unwrap();
+            let shared = temp.path().join("shared.json");
+            old_file(&shared, 0o644);
+            let new = temp.path().join("new.json");
+
+            write_in_place(&shared, b"new", &ChmodFails).unwrap();
+            write_in_place(&new, b"new", &ChmodFails).unwrap();
+
+            assert_eq!(fs::read_to_string(&shared).unwrap(), "new");
+            assert_eq!(mode(&shared), 0o644);
+            // Private from its creation on, not only after the chmod.
+            assert_eq!(mode(&new), 0o600);
+        }
+
+        #[test]
+        fn a_file_of_another_user_is_written_in_place_and_keeps_its_owner() {
+            /// The file belongs to another user; it must never be replaced.
+            struct OtherOwner;
+            impl SaveSteps for OtherOwner {
+                fn ensure_same_owner(&self, _: &Path, _: &File) -> io::Result<()> {
+                    Err(ErrorKind::PermissionDenied.into())
+                }
+                fn persist(&self, _temp: NamedTempFile, _target: &Path) -> io::Result<()> {
+                    Err(io::Error::other("must not be replaced"))
+                }
+            }
+            let (temp, path) = dir_with_old_file();
+            let inode = fs::metadata(&path).unwrap().ino();
+
+            write_private(&path, b"new", &OtherOwner).unwrap();
+
+            assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+            assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+            assert_eq!(entries(temp.path()), ["config.json"]);
+        }
+
+        #[test]
+        fn a_read_only_file_is_refused_and_unchanged() {
+            // Root can write a read-only file.
+            if rustix::process::geteuid().is_root() {
+                return;
+            }
+            let temp = TempDir::new().unwrap();
+            let path = temp.path().join("config.json");
+            old_file(&path, 0o444);
+
+            let message = io_message(save_token(&path));
+
+            assert!(
+                message.starts_with("Failed to write config file"),
+                "{message}"
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), "old");
+            assert_eq!(mode(&path), 0o444);
+            assert_eq!(entries(temp.path()), ["config.json"]);
+        }
+
+        #[test]
+        fn a_symlink_is_kept_and_its_target_replaced() {
+            let temp = TempDir::new().unwrap();
+            let link = temp.path().join("config.json");
+            let dotfiles = temp.path().join("dotfiles");
+            fs::create_dir(&dotfiles).unwrap();
+            let target = dotfiles.join("apvm.json");
+            old_file(&target, 0o644);
+            let old_inode = fs::metadata(&target).unwrap().ino();
+            symlink("dotfiles/apvm.json", &link).unwrap();
+
+            save_token(&link).unwrap();
+
+            assert!(link.is_symlink());
+            assert!(!target.is_symlink());
+            assert_saved_private(&target);
+            assert_ne!(fs::metadata(&target).unwrap().ino(), old_inode);
+            assert_eq!(entries(&dotfiles), ["apvm.json"]);
+        }
+
+        #[test]
+        fn a_two_hop_dangling_symlink_creates_its_final_target() {
+            let temp = TempDir::new().unwrap();
+            let link = temp.path().join("config.json");
+            let hop = temp.path().join("hop.json");
+            let target = temp.path().join("target.json");
+            symlink(&hop, &link).unwrap();
+            symlink(&target, &hop).unwrap();
+
+            save_token(&link).unwrap();
+
+            assert!(link.is_symlink());
+            assert!(hop.is_symlink());
+            assert_saved_private(&target);
+        }
+
+        #[test]
+        fn a_file_in_an_unwritable_directory_is_still_saved() {
+            // Root can write any directory.
+            if rustix::process::geteuid().is_root() {
+                return;
+            }
+            let temp = TempDir::new().unwrap();
+            let path = temp.path().join("config.json");
+            old_file(&path, 0o644);
+            set_mode(temp.path(), 0o500);
+
+            let result = save_token(&path);
+            // Before any assertion, so the directory can always be removed.
+            set_mode(temp.path(), 0o700);
+
+            result.unwrap();
+            assert_saved_private(&path);
+        }
+
+        #[test]
+        fn a_replacement_must_not_change_the_owner() {
+            let temp = NamedTempFile::new().unwrap();
+            let missing = temp.path().with_extension("missing");
+
+            ensure_same_owner(temp.path(), temp.as_file()).unwrap();
+            ensure_same_owner(&missing, temp.as_file()).unwrap();
+
+            // `/` belongs to root, so only another user's file differs.
+            if !rustix::process::geteuid().is_root() {
+                let error = ensure_same_owner(Path::new("/"), temp.as_file()).unwrap_err();
+                assert!(needs_in_place_write(error.kind()), "{error}");
+            }
+        }
+
+        #[test]
+        fn a_pipe_is_written_to_and_never_replaced_or_made_private() {
+            use std::os::unix::fs::FileTypeExt;
+
+            let temp = TempDir::new().unwrap();
+            let path = temp.path().join("config.json");
+            let made = std::process::Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .expect("mkfifo must be runnable");
+            assert!(made.success());
+            set_mode(&path, 0o644);
+            let reader = std::thread::spawn({
+                let path = path.clone();
+                move || fs::read_to_string(path).unwrap()
+            });
+
+            write_private(&path, b"new", &SystemSteps).unwrap();
+
+            assert!(fs::metadata(&path).unwrap().file_type().is_fifo());
+            assert_eq!(mode(&path), 0o644);
+            assert_eq!(reader.join().unwrap(), "new");
+        }
     }
 }
