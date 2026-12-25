@@ -240,16 +240,14 @@ fn only_reads_take_json() {
     assert!(parse(&["list", "--json"]).json());
     assert!(parse(&["show", "a", "--json"]).json());
     assert!(!parse(&["list"]).json());
+    // The others have no document of their own: `--json` must not reach them.
     for args in [
         &["add", "a", "--server", "s", "--path", "/p", "--json"][..],
         &["edit", "a", "--name", "n", "--json"],
         &["remove", "a", "--json"],
+        &["unlock", "a", "--json"],
     ] {
-        assert_eq!(
-            parse_error(args),
-            Some(clap::error::ErrorKind::UnknownArgument),
-            "{args:?}"
-        );
+        assert!(!parse(args).json(), "{args:?}");
     }
 }
 
@@ -2264,10 +2262,6 @@ fn unlock_parses_and_reaches_the_sites_lock() {
     assert_eq!(
         parse_error(&["unlock"]),
         Some(clap::error::ErrorKind::MissingRequiredArgument)
-    );
-    assert_eq!(
-        parse_error(&["unlock", "shop", "--json"]),
-        Some(clap::error::ErrorKind::UnknownArgument)
     );
 }
 

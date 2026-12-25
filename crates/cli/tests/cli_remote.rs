@@ -2863,6 +2863,52 @@ fn wp_install_of_a_build_makes_no_apvm_instance_until_it_builds() {
 }
 
 #[test]
+fn wp_install_json_survives_a_closed_stderr_while_the_build_reports() {
+    let Some(lab) = Lab::new() else { return };
+    lab.lifecycle_site("imagify active\n");
+    let clone = lab.path("clone");
+    fs::create_dir(&clone).expect("clone dir");
+    let origin = "https://github.com/wp-media/imagify-plugin.git";
+    let identity = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+    for args in [
+        &["init", "-q", "-b", "develop"][..],
+        &["remote", "add", "origin", origin],
+        &["commit", "-q", "--allow-empty", "-m", "empty"],
+    ] {
+        let git = std::process::Command::new("git")
+            .args(identity)
+            .args(args)
+            .current_dir(&clone)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .expect("run git");
+        assert!(git.success(), "git {args:?}");
+    }
+    // `--verbose` prints every build event on stderr, whose reader is gone.
+    // The clone has no plugin, so the build fails, offline.
+    let (reader, writer) = std::io::pipe().expect("create pipe");
+    drop(reader);
+    let out = lab
+        .sandbox
+        .command_for(Path::new(common::APVM))
+        .args(["wp", "install", "-s", "lab", "imagify", "develop"])
+        .args(["--force", "-y", "--json", "--trust-fork", "--verbose"])
+        .arg("--repo")
+        .arg(&clone)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(writer)
+        .output()
+        .expect("run apvm");
+    assert_exit(&out, 1);
+    let error = &json(&out)["error"];
+    let message = error["message"].as_str().expect("a message");
+    assert!(message.contains("imagify.php"), "{message}");
+    assert_eq!(lab.wp_changes(), Vec::<String>::new());
+}
+
+#[test]
 fn wp_ownership_reports_missing_bits_and_fix_adds_them_as_the_identity() {
     let Some(lab) = Lab::new() else { return };
     lab.lifecycle_site("akismet active\n");

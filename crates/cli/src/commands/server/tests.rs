@@ -238,16 +238,13 @@ fn only_reads_and_defaults_take_json() {
     assert!(parse(&["show", "a", "--json"]).json());
     assert!(parse(&["defaults", "--json"]).json());
     assert!(!parse(&["list"]).json());
+    // The others have no document of their own: `--json` must not reach them.
     for args in [
         &["add", "a", "--host", "h", "--json"][..],
         &["edit", "a", "--name", "n", "--json"],
         &["remove", "a", "--json"],
     ] {
-        assert_eq!(
-            parse_error(args),
-            Some(clap::error::ErrorKind::UnknownArgument),
-            "{args:?}"
-        );
+        assert!(!parse(args).json(), "{args:?}");
     }
 }
 

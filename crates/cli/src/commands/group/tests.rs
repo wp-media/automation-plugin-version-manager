@@ -233,16 +233,13 @@ fn only_reads_take_json() {
     assert!(parse(&["show", "qa", "--json"]).json());
     assert!(!parse(&["list"]).json());
     assert!(!parse(&["show", "qa"]).json());
+    // The others have no document of their own: `--json` must not reach them.
     for args in [
         &["add", "qa", "--json"][..],
         &["edit", "qa", "--notes", "n", "--json"],
         &["remove", "qa", "--json"],
     ] {
-        assert_eq!(
-            parse_error(args),
-            Some(clap::error::ErrorKind::UnknownArgument),
-            "{args:?}"
-        );
+        assert!(!parse(args).json(), "{args:?}");
     }
 }
 

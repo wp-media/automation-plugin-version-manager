@@ -1100,9 +1100,6 @@ fn site_contradicting_and_malformed_arguments() {
         &["site", "add", "x", "--path", "/x"],
         &["site", "edit", "shop", "--ownership", "always"],
         &["site", "edit", "shop", "--timeout", "soon"],
-        &[
-            "site", "add", "x", "--server", "eu-1", "--path", "/x", "--json",
-        ],
     ] {
         assert_exit(&sandbox.run(args), 2);
     }
@@ -1411,7 +1408,6 @@ fn group_contradicting_and_malformed_arguments() {
         &["group", "add"][..],
         &["group", "edit", "qa"],
         &["group", "edit", "qa", "--unset", "sites"],
-        &["group", "add", "web", "--json"],
         &["group", "remove", "qa", "--cascade"],
     ] {
         assert_exit(&sandbox.run(args), 2);

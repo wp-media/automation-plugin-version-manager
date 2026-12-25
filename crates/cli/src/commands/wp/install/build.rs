@@ -55,7 +55,7 @@ pub type Connect = Box<dyn Fn() -> Pin<Box<dyn Future<Output = Result<Apvm, Fail
 /// What `apvm wp install <PLUGIN> <GIT_REF>` needs besides the sites.
 pub struct BuildContext {
     /// Makes the apvm instance (its failure is the command's, `--json`
-    /// included: [`Failure::Config`] for the config file).
+    /// included: [`Failure::unusable_config`] for the config file).
     pub connect: Connect,
     /// `--verbose`: the build's commands and output instead of a spinner.
     pub verbose: bool,
