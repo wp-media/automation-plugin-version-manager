@@ -58,6 +58,13 @@ pub const SKILL_FILES: &[EmbeddedFile] = &[
         )),
     },
     EmbeddedFile {
+        rel_path: "references/json.md",
+        contents: include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../.claude/skills/apvm-cli/references/json.md"
+        )),
+    },
+    EmbeddedFile {
         rel_path: "references/sites.md",
         contents: include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
