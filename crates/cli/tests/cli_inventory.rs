@@ -371,7 +371,8 @@ fn json_failures_print_a_document_and_exit_1() {
                 "code": "invalid_input",
                 "message": "server 'nope' does not exist",
                 "problems": []
-            }
+            },
+            "notices": [{"kind": "hint", "message": "'apvm server list' shows the servers"}]
         })
     );
     assert_eq!(
@@ -971,7 +972,8 @@ fn site_list_filters_and_json() {
         json_stdout(&out),
         serde_json::json!({
             "schema": 1,
-            "error": {"code": "invalid_input", "message": "group 'nope' does not exist", "problems": []}
+            "error": {"code": "invalid_input", "message": "group 'nope' does not exist", "problems": []},
+            "notices": [{"kind": "hint", "message": "'apvm group list' shows the groups"}]
         })
     );
     assert_eq!(
@@ -1311,7 +1313,14 @@ fn group_reads_of_a_missing_inventory_create_nothing() {
     assert_exit(&out, 0);
     assert_eq!(
         json_stdout(&out),
-        serde_json::json!({"schema": 1, "groups": []})
+        serde_json::json!({
+            "schema": 1,
+            "groups": [],
+            "notices": [{
+                "kind": "hint",
+                "message": "No groups yet. Add one with: apvm group add <ID> [<SITE>…]"
+            }]
+        })
     );
     assert_exit(&sandbox.run(&["group", "show", "qa"]), 1);
     assert_exit(&sandbox.run(&["group", "add", "qa", "shop"]), 1);
@@ -1373,7 +1382,8 @@ fn group_unknown_sites_and_ids_exit_1_with_a_remedy() {
         json_stdout(&out),
         serde_json::json!({
             "schema": 1,
-            "error": {"code": "invalid_input", "message": "group 'nope' does not exist", "problems": []}
+            "error": {"code": "invalid_input", "message": "group 'nope' does not exist", "problems": []},
+            "notices": [{"kind": "hint", "message": "'apvm group list' shows the groups"}]
         })
     );
     assert_eq!(inventory_text(&sandbox), SAMPLE);

@@ -1902,8 +1902,9 @@ fn test_warns_about_parts_of_the_selection_without_sites() {
         "{}",
         recorder.err
     );
+    let text = recorder.err;
     let recorder = fixture.ok(&["test", "shop", "-g", "empty", "--json"]);
-    assert_eq!(recorder.err, "", "JSON keeps warnings in the document");
+    assert_eq!(recorder.err, text, "warnings stay on stderr with --json");
     let json: serde_json::Value = serde_json::from_str(&recorder.out).expect("JSON");
     assert_eq!(json["warnings"][0], "group 'empty' has no sites");
     assert_eq!(json["ok"], true);
@@ -2268,4 +2269,73 @@ fn unlock_parses_and_reaches_the_sites_lock() {
         parse_error(&["unlock", "shop", "--json"]),
         Some(clap::error::ErrorKind::UnknownArgument)
     );
+}
+
+#[test]
+fn an_empty_list_says_how_to_add_one_but_a_filter_without_a_match_does_not() {
+    let fixture = Fixture::with(&Inventory::new());
+    let text = fixture.ok(&["list"]).out;
+    let doc: serde_json::Value =
+        serde_json::from_str(&fixture.ok(&["list", "--json"]).out).expect("JSON");
+    assert_eq!(
+        doc["notices"],
+        serde_json::json!([{"kind": "hint", "message": text.trim_end()}])
+    );
+    let fixture = Fixture::with(&sample());
+    let out = fixture.ok(&["list", "--group", "empty", "--json"]).out;
+    assert_eq!(out, "{\n  \"schema\": 1,\n  \"sites\": []\n}\n");
+}
+
+#[test]
+fn test_json_holds_the_remedies_of_warnings_and_keeps_those_of_errors_in_their_field() {
+    let mut found = crate::commands::remote::tests::summary();
+    found.wp_user = None;
+    found.warnings.push(crate::commands::remote::check::warning(
+        &apvm_sites::wp::ProbeWarning::WpUserMissing,
+    ));
+    let fixture = Fixture::with(&sample()).reaching(
+        FakeRemote::healthy()
+            .finding("shop", found)
+            .failing_site("blog", unreachable()),
+    );
+    let (_, text) = fixture.run(&["test", "shop", "blog"], None);
+    let (_, recorder) = fixture.run(&["test", "shop", "blog", "--json"], None);
+    let doc: serde_json::Value = serde_json::from_str(&recorder.out).expect("JSON");
+    let hints = doc["notices"].as_array().expect("notices");
+    assert_eq!(hints.len(), 2, "{doc}");
+    for (hint, flag) in hints.iter().zip(["--wp-user <", "--no-wp-user"]) {
+        assert_eq!(hint["kind"], "hint");
+        let message = hint["message"].as_str().expect("a message");
+        assert!(message.contains(flag), "{message}");
+        assert!(text.out.contains(&format!("    {message}\n")), "{message}");
+    }
+    let remedies = doc["sites"][1]["error"]["remedies"].as_array();
+    assert!(
+        remedies.is_some_and(|remedies| !remedies.is_empty()),
+        "{doc}"
+    );
+}
+
+#[test]
+fn test_json_says_what_a_site_without_file_mods_needs() {
+    let mut found = crate::commands::remote::tests::summary();
+    found.wordpress.disallow_file_mods = true;
+    let fixture = Fixture::with(&sample()).reaching(FakeRemote::healthy().finding("shop", found));
+    let advice = "disallowed (DISALLOW_FILE_MODS): installs and removals need --allow-file-mods";
+    let text = fixture.ok(&["test", "shop"]).out;
+    assert!(
+        text.lines()
+            .any(|line| line.starts_with("  file mods ") && line.ends_with(advice)),
+        "{text}"
+    );
+    let out = fixture.ok(&["test", "shop", "--json"]).out;
+    let doc: serde_json::Value = serde_json::from_str(&out).expect("JSON");
+    assert_eq!(
+        doc["notices"],
+        serde_json::json!([{"kind": "hint", "message": format!("file mods {advice}")}])
+    );
+    // A site that allows them: nothing to say.
+    let out = fixture.ok(&["test", "blog", "--json"]).out;
+    let doc: serde_json::Value = serde_json::from_str(&out).expect("JSON");
+    assert!(doc.get("notices").is_none(), "{doc}");
 }

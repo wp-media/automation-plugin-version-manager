@@ -13,7 +13,10 @@ use super::check::{
     CapabilitySummary, DirSummary, IdentitySummary, Login, Named, SiteSummary, WarningSummary,
     WordPressSummary, WpCliSummary, WpUserSummary,
 };
-use super::render::{ServerResult, SiteResult, servers_json, servers_text, sites_json, sites_text};
+use super::render::{
+    ServerResult, SiteResult, servers_hints, servers_json, servers_text, sites_hints, sites_json,
+    sites_text,
+};
 use super::*;
 use crate::commands::inventory::Recorder;
 use crate::commands::site::unlock::tests::FakeLocks;
@@ -31,6 +34,8 @@ pub(crate) struct FakeRemote {
     site_summaries: HashMap<String, SiteSummary>,
     /// Host keys every test reports as recorded.
     recorded: Vec<String>,
+    /// The host certificate every test reports as refused, if any.
+    refused_certificate: Option<String>,
     /// What was asked, in order.
     pub asked: RefCell<Vec<String>>,
     /// The site locks `apvm site unlock` reads and removes (none by
@@ -74,10 +79,19 @@ impl FakeRemote {
         self
     }
 
+    /// This remote, reporting `line` as ssh's refusal of a host certificate.
+    pub(crate) fn refusing_certificate(mut self, line: &str) -> Self {
+        self.refused_certificate = Some(line.into());
+        self
+    }
+
     /// The host key notices every test reports.
     fn notices(&self) -> HostKeyNotices {
         let mut notices = HostKeyNotices::default();
         notices.recorded.clone_from(&self.recorded);
+        notices
+            .refused_certificate
+            .clone_from(&self.refused_certificate);
         notices
     }
 
@@ -796,4 +810,57 @@ fn sizes_read_in_mib_or_gib() {
     assert_eq!(render::size_text(Some(1536)), "1.5 MiB");
     assert_eq!(render::size_text(Some(1024 * 1024)), "1.0 GiB");
     assert_eq!(render::size_text(Some(74_983_604)), "71.5 GiB");
+}
+
+#[test]
+fn a_refused_certificate_is_a_hint_as_the_text_warns() {
+    let mut host_keys = HostKeyNotices::default();
+    host_keys.not_saved = true;
+    host_keys.refused_certificate = Some("Certificate invalid: expired".into());
+    let site = shop();
+    let check = SiteCheck {
+        host_keys: host_keys.clone(),
+        outcome: Err(unreachable()),
+    };
+    let sites = [SiteResult {
+        id: "shop",
+        server: &site.server,
+        check: &check,
+        adding: false,
+    }];
+    let check = ServerCheck {
+        host_keys,
+        outcome: Ok(login()),
+    };
+    let servers = [ServerResult {
+        server: &site.server,
+        check: &check,
+        adding: false,
+    }];
+    // Only the advice: `not_saved` and the error's remedies have fields.
+    for (hints, text) in [
+        (sites_hints(&sites), sites_text(&sites)),
+        (servers_hints(&servers), servers_text(&servers)),
+    ] {
+        let [hint] = &hints[..] else {
+            panic!("one hint: {hints:?}");
+        };
+        assert!(hint.contains("check the certificate"), "{hint}");
+        assert!(text.contains(&format!("  warn  {hint}\n")), "{text}");
+    }
+}
+
+#[test]
+fn a_record_not_added_keeps_what_to_do_as_a_hint() {
+    let error = unreachable();
+    let mut recorder = Recorder::new();
+    let result = recorder.run(None, |console| {
+        save_anyway(console, Some(&error), EntityKind::Site, "shop")
+    });
+    let text = result.expect_err("not saved").to_string();
+    let [hint] = &recorder.notices[..] else {
+        panic!("one hint: {:?}", recorder.notices);
+    };
+    assert_eq!(hint.kind, HINT);
+    assert!(text.ends_with(&format!("\n  {}", hint.message)), "{text}");
 }

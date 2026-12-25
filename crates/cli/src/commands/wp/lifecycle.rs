@@ -471,6 +471,19 @@ fn note_warnings((targets, own): (&[TargetWarning], &[RunWarning]), console: &mu
     }
 }
 
+/// Keep the text output's advice as notices for a `--json` document, each
+/// once.
+///
+/// # Arguments
+///
+/// * `advice` - From [`text::plan_advice`] or [`text::result_advice`]
+/// * `console` - Keeps it
+fn note_advice(advice: &[text::Advice], console: &mut Console<'_>) {
+    for (kind, message) in advice {
+        console.note_once(kind, message);
+    }
+}
+
 /// [`run_with`] up to its report. A run that fails once its log is open
 /// ends the log with the failure and names it: `Log: <path>` on stderr, a
 /// `run_log` notice for `--json`.
@@ -752,6 +765,7 @@ fn report(
                     warnings,
                     log,
                 )?;
+                note_advice(&text::plan_advice(parts, log), console);
                 console.show(&document, true);
             } else {
                 console.print(&text::dry_run_footer(confirmation.as_ref()));
@@ -766,6 +780,7 @@ fn report(
         Finish::Applied(report, plan) => {
             if json {
                 let document = json::result_json(&report, &plan, warnings, log)?;
+                note_advice(&text::result_advice(&report, log), console);
                 console.show(&document, true);
             } else {
                 console.print(&format!("\n{}", text::result_text(&report, &plan, log)));

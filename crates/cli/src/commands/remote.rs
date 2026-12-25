@@ -40,7 +40,7 @@ use apvm_sites::remote::{HostKeyPolicy, ServerLimits, SshOptions, SshTransport};
 use apvm_sites::wp::probe::probe_server;
 use apvm_sites::{EntityKind, INVENTORY_VERSION, Inventory, ResolvedServer, ResolvedSite, Session};
 
-use super::inventory::{Console, Failure, count};
+use super::inventory::{Console, Failure, HINT, count};
 use super::site::unlock::{ManagerLocks, SiteLocks};
 
 pub use check::{ServerCheck, SiteCheck};
@@ -247,6 +247,10 @@ pub fn writable(inventory: Inventory) -> Result<Inventory, Failure> {
     }))
 }
 
+/// What to do about a record `add` did not save.
+const NOT_ADDED_HINT: &str =
+    "fix the problem and add it again, or pass --no-test to save it without testing";
+
 /// After `add` tested a new record: go on when the test passed; when it
 /// failed (`failed`), ask whether to save the record anyway.
 ///
@@ -284,10 +288,10 @@ pub fn save_anyway(
         Some(false) => "",
         None => ", and stdin is not a terminal to ask whether to save it anyway",
     };
+    console.note_once(HINT, NOT_ADDED_HINT);
     Err(Failure::TestFailed {
         message: format!(
-            "{kind} '{id}' was not added: its test failed ({code}){why}\n  fix the problem and \
-             add it again, or pass --no-test to save it without testing"
+            "{kind} '{id}' was not added: its test failed ({code}){why}\n  {NOT_ADDED_HINT}"
         ),
         code,
     })

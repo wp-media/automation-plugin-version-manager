@@ -41,7 +41,7 @@ use clap::Args;
 
 use super::args::{TargetArgs, default_jobs, jobs_parser, lock_wait_parser};
 use super::lifecycle::site_manager;
-use super::list::{Context, finish_log, note_targets, start_log, warn_targets};
+use super::list::{Context, finish_log, note_diagnoses, note_targets, start_log, warn_targets};
 use super::render::ProgressRenderer;
 use crate::commands::inventory::{
     ABORTED, Console, Failure, FlagMap, Terminal, confirm_change, count, load, name_flags,
@@ -410,7 +410,9 @@ impl WpRunArgs {
         raw: &mut Raw<'_>,
     ) -> Result<(), Failure> {
         if self.json {
-            console.show(&output::run_json(report, &self.args, warnings, log)?, true);
+            let document = output::run_json(report, &self.args, warnings, log)?;
+            note_diagnoses(output::diagnoses(report, log), console);
+            console.show(&document, true);
             return Ok(());
         }
         match scope {

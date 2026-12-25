@@ -31,7 +31,7 @@ use serde::Serialize;
 use super::args::{self, TargetArgs, default_jobs, jobs_parser};
 use super::render::ProgressRenderer;
 use crate::commands::inventory::{
-    Console, Failure, Terminal, count, json_document, load, name_target_flags, table,
+    Console, Failure, HINT, Terminal, count, json_document, load, name_target_flags, table,
 };
 use crate::commands::remote::SshRemote;
 
@@ -173,6 +173,13 @@ impl ListArgs {
         let results: Vec<SiteResult<'_>> = runs.iter().map(SiteResult::of).collect();
         if self.json {
             let document = list_json(&results, &selection.warnings, log.as_deref())?;
+            let failed = results
+                .iter()
+                .filter_map(|r| Some((r.id, r.outcome.err()?)));
+            note_diagnoses(
+                failed.map(|(id, error)| diagnosis(id, error, log.as_deref())),
+                console,
+            );
             console.show(&document, true);
         } else {
             for (site, warning) in site_warnings(&results) {
@@ -406,7 +413,7 @@ pub fn list_text(results: &[SiteResult<'_>], filtered: bool, log: Option<&Path>)
                 printable(&error.to_string()),
             ));
             if let Some(diagnosis) = diagnosis(result.id, error, log) {
-                text.push_str(&format!("  diagnose: {diagnosis}\n"));
+                text.push_str(&format!("  {}\n", diagnose_line(&diagnosis)));
             }
         }
     }
@@ -451,6 +458,31 @@ pub(super) fn code_diagnosis(
         return Some(format!("apvm site test {id}"));
     }
     log.map(|log| format!("see the run log {}", printable(&log.display().to_string())))
+}
+
+/// A [`diagnosis`] as every report shows it: `diagnose: <diagnosis>`.
+///
+/// # Arguments
+///
+/// * `diagnosis` - Where to look next
+pub(super) fn diagnose_line(diagnosis: &str) -> String {
+    format!("diagnose: {diagnosis}")
+}
+
+/// Keep the failed sites' [`diagnose_line`]s as [`HINT`]s for a `--json`
+/// document, each once.
+///
+/// # Arguments
+///
+/// * `diagnoses` - Each failed site's [`diagnosis`], if any
+/// * `console` - Keeps them
+pub(super) fn note_diagnoses(
+    diagnoses: impl Iterator<Item = Option<String>>,
+    console: &mut Console<'_>,
+) {
+    for diagnosis in diagnoses.flatten() {
+        console.note_once(HINT, &diagnose_line(&diagnosis));
+    }
 }
 
 /// Whether `apvm site test` reports failures of `code`: SSH (`ssh_*`),

@@ -41,7 +41,9 @@ use clap::{Args, ValueEnum};
 use serde::Serialize;
 
 use super::args::{PluginArgs, TargetArgs, default_jobs, jobs_parser, slugs};
-use super::list::{Context, diagnosis, finish_log, start_log, warn_targets};
+use super::list::{
+    Context, diagnose_line, diagnosis, finish_log, note_diagnoses, start_log, warn_targets,
+};
 use super::ownership::{self, render::OwnershipJson};
 use super::render::ProgressRenderer;
 use crate::commands::inventory::{
@@ -436,7 +438,9 @@ impl Request {
         let log = log.and_then(|log| finish_log(log, console));
         let report = Report::new(&runs, &self.plugins, self.expectations.is_assertion());
         if self.json {
-            console.show(&report.json(&selection.warnings, log.as_deref())?, true);
+            let document = report.json(&selection.warnings, log.as_deref())?;
+            note_diagnoses(report.diagnoses(log.as_deref()), console);
+            console.show(&document, true);
         } else {
             for (site, warning) in report.site_warnings() {
                 console.warn(&format!("{site}: {warning}"));
@@ -566,6 +570,17 @@ impl<'a> Report<'a> {
             .collect()
     }
 
+    /// Each failed site's [`diagnosis`], as [`Self::text`] shows it.
+    ///
+    /// # Arguments
+    ///
+    /// * `log` - The run log, if one was written
+    fn diagnoses(&self, log: Option<&Path>) -> impl Iterator<Item = Option<String>> {
+        self.sites
+            .iter()
+            .filter_map(move |site| Some(diagnosis(site.id, site.outcome.err()?, log)))
+    }
+
     /// The text report: one table (`SITE  PLUGIN  STATE  VERSION  VARIANT`,
     /// plus `CHECK` when something was asserted or a row could not be
     /// checked), then the `o+w` warnings and the administrator commands of
@@ -606,7 +621,7 @@ impl<'a> Report<'a> {
                     printable(&error.to_string())
                 ));
                 if let Some(diagnosis) = diagnosis(site.id, error, log) {
-                    text.push_str(&format!("  diagnose: {diagnosis}\n"));
+                    text.push_str(&format!("  {}\n", diagnose_line(&diagnosis)));
                 }
             }
         }

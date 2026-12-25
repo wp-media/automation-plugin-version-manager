@@ -10,7 +10,8 @@
 //! - [`Console`]: where a command's output, warnings and confirmation
 //!   prompts go; injected so whole commands run in unit tests. A warning
 //!   that belongs in the `--json` document too is a [`Note`]
-//!   ([`Console::notice`]), added by [`Console::show`].
+//!   ([`Console::notice`]), added by [`Console::show`]; advice printed for
+//!   people is one of kind [`HINT`] ([`Console::note_once`]).
 //! - [`load`], [`confirm_change`], [`json_document`] and [`table`]: reading the
 //!   inventory, asking before a removal, `--json` documents
 //!   (`"schema": 1`) and aligned columns.
@@ -52,6 +53,10 @@ const INTERNAL_ERROR: &str = "internal_error";
 /// (plan §4.5).
 const CONFIRMATION_REQUIRED: &str = "confirmation_required";
 
+/// Kind of a notice that says what the user can do next, as the text
+/// output does (a remedy, `diagnose: …`, `recover: …`).
+pub const HINT: &str = "hint";
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Failure
 // ─────────────────────────────────────────────────────────────────────────────
@@ -70,9 +75,9 @@ pub enum Failure {
     Remedied {
         /// What the library returned.
         error: Error,
-        /// What the user can do, shown after the library's message (one
-        /// line per remedy).
-        remedy: String,
+        /// What the user can do, one line each, shown after the library's
+        /// message and its general remedy.
+        remedies: Vec<String>,
     },
     /// Arguments that contradict each other (`--user` with `--unset user`).
     Usage(String),
@@ -229,7 +234,8 @@ impl Failure {
 
     /// The `--json` document of this failure:
     /// `{"schema": 1, "error": {"code", "message", "problems": [{"location", "message"}]}}`.
-    /// `message` is one line, without the remedy.
+    /// `message` is one line, without the remedies ([`Failure::remedies`]:
+    /// [`print_json_failure`] adds them as notices).
     ///
     /// # Errors
     ///
@@ -269,7 +275,9 @@ impl std::fmt::Display for Failure {
             Self::Passthrough(exit) => write!(f, "the WP-CLI command exited with status {exit}"),
             Self::Core(error) | Self::Config(error) => write!(f, "{error}"),
             Self::Sites(error) => f.write_str(&render(error)),
-            Self::Remedied { error, remedy } => write!(f, "{}\n  {remedy}", render(error)),
+            Self::Remedied { error, remedies } => {
+                write!(f, "{}\n  {}", render(error), remedies.join("\n  "))
+            }
             Self::Usage(message)
             | Self::NotApproved(message)
             | Self::SourceConflict(message)
@@ -297,15 +305,32 @@ impl Failure {
     /// * `remedy` - What the user can do (one line)
     pub fn with_remedy(self, remedy: String) -> Self {
         match self {
-            Self::Sites(error) => Self::Remedied { error, remedy },
+            Self::Sites(error) => Self::Remedied {
+                error,
+                remedies: vec![remedy],
+            },
             Self::Remedied {
                 error,
-                remedy: first,
-            } => Self::Remedied {
-                error,
-                remedy: format!("{first}\n  {remedy}"),
-            },
+                mut remedies,
+            } => {
+                remedies.push(remedy);
+                Self::Remedied { error, remedies }
+            }
             other => other,
+        }
+    }
+
+    /// What the user can do about it, one line each, as shown after the
+    /// message: apvm's remedy for the library's error, then the command's
+    /// own. Empty for any other failure (its message says it all).
+    fn remedies(&self) -> Vec<String> {
+        match self {
+            Self::Refused(inner) | Self::NotRun(inner) => inner.remedies(),
+            Self::Sites(error) => remedy(error).into_iter().collect(),
+            Self::Remedied { error, remedies } => {
+                remedy(error).iter().chain(remedies).cloned().collect()
+            }
+            _ => Vec::new(),
         }
     }
 }
@@ -693,6 +718,20 @@ impl Console<'_> {
         });
     }
 
+    /// [`Console::note`], unless the same notice is kept already (advice
+    /// that several sites or items share is said once).
+    ///
+    /// # Arguments
+    ///
+    /// * `kind` - Its stable kind, in `snake_case`
+    /// * `message` - What the document says
+    pub fn note_once(&mut self, kind: &'static str, message: &str) {
+        let known = |note: &Note| note.kind == kind && note.message == message;
+        if !self.notices.iter().any(known) {
+            self.note(kind, message);
+        }
+    }
+
     /// Write a command's result to the output; a `--json` document ends
     /// with the notices told so far, when there are any.
     ///
@@ -789,9 +828,9 @@ pub fn confirm_change(
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// With `--json`, print a failed command's `--json` document, with the
-/// notices told before it failed, on the output (stderr still gets the
-/// `Error:` line from `main`). A document that cannot be built prints
-/// nothing: the failure itself is reported.
+/// notices told before it failed and its remedies as [`HINT`]s, on the
+/// output (stderr still gets the `Error:` line from `main`). A document
+/// that cannot be built prints nothing: the failure itself is reported.
 ///
 /// # Arguments
 ///
@@ -804,6 +843,9 @@ pub fn print_json_failure(result: &Result<(), Failure>, json: bool, console: &mu
         && !failure.reported()
         && let Ok(document) = failure.to_json()
     {
+        for remedy in failure.remedies() {
+            console.note_once(HINT, &remedy);
+        }
         console.show(&document, true);
     }
 }
@@ -1650,5 +1692,75 @@ mod tests {
             json["notices"],
             serde_json::json!([{"kind": "a", "message": "careful"}])
         );
+    }
+
+    /// The `notices` of a failed command's `--json` document.
+    fn failure_notices(failure: Failure) -> serde_json::Value {
+        let mut recorder = Recorder::new();
+        recorder.run(None, |console| {
+            print_json_failure(&Err(failure), true, console);
+        });
+        assert_eq!(recorder.err, "", "stderr is main's");
+        let json: serde_json::Value = serde_json::from_str(&recorder.out).expect("JSON");
+        json["notices"].clone()
+    }
+
+    #[test]
+    fn a_failure_document_holds_every_remedy_the_text_shows() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let path = dir.path().join("inventory.json");
+        std::fs::write(&path, "{ broken").expect("written");
+        let broken = || Recorder::new().run(None, |console| load(&path, console).unwrap_err());
+        let remedied = || {
+            not_found(EntityKind::Site, "x")
+                .with_remedy("first".into())
+                .with_remedy("second".into())
+        };
+        let list = "'apvm site list' shows the sites";
+        let fix = "fix the file by hand (apvm never rewrites an inventory it cannot read), \
+                   or point APVM_INVENTORY at another inventory";
+        let cases = [
+            (broken(), vec![fix]),
+            (broken().refused(), vec![fix]),
+            (broken().not_run(), vec![fix]),
+            (remedied(), vec![list, "first", "second"]),
+        ];
+        for (failure, remedies) in cases {
+            let text = failure.to_string();
+            let shown = format!("\n  {}", remedies.join("\n  "));
+            assert!(text.ends_with(&shown), "{text}");
+            let hints: Vec<_> = remedies
+                .iter()
+                .map(|remedy| serde_json::json!({"kind": "hint", "message": remedy}))
+                .collect();
+            assert_eq!(failure_notices(failure), serde_json::Value::Array(hints));
+        }
+    }
+
+    #[test]
+    fn a_failure_whose_message_says_it_all_has_no_hint() {
+        for failure in [
+            Failure::Usage("pass one".into()),
+            Failure::ConfirmationRequired("pass -y".into()),
+            Failure::Changed("run the command again".into()),
+            name_flags(refused_server(), &[]),
+        ] {
+            assert_eq!(failure_notices(failure), serde_json::Value::Null);
+        }
+    }
+
+    #[test]
+    fn note_once_keeps_one_of_each_notice() {
+        let mut recorder = Recorder::new();
+        recorder.run(None, |console| {
+            for (kind, message) in [("a", "x"), ("a", "x"), ("b", "x"), ("a", "y"), ("b", "x")] {
+                console.note_once(kind, message);
+            }
+        });
+        assert_eq!(
+            recorder.notices,
+            [note("a", "x"), note("b", "x"), note("a", "y")]
+        );
+        assert_eq!((recorder.err.as_str(), recorder.out.as_str()), ("", ""));
     }
 }

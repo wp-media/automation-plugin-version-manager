@@ -7,7 +7,7 @@ use serde::Serialize;
 use crate::commands::inventory::{Failure, json_document, table};
 
 /// What `list` prints when the inventory has no groups.
-const NO_GROUPS: &str = "No groups yet. Add one with: apvm group add <ID> [<SITE>…]\n";
+pub(super) const NO_GROUPS: &str = "No groups yet. Add one with: apvm group add <ID> [<SITE>…]\n";
 
 /// How a group without sites shows its sites in `show` (as `server show`
 /// does for a server without sites).

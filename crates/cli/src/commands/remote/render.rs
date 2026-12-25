@@ -221,13 +221,67 @@ fn host_key_warnings(notices: &HostKeyNotices) -> Vec<String> {
         );
     }
     if let Some(certificate) = &notices.refused_certificate {
-        warnings.push(format!(
-            "ssh refused the server's host certificate ({certificate}) and trusted its plain \
-             key as a new one, which bypassed your certificate authority: check the \
-             certificate, and remove the recorded key if it is not genuine"
-        ));
+        warnings.push(refused_certificate_text(certificate));
     }
     warnings
+}
+
+/// What happened, and what to do, when ssh refused a host certificate and
+/// trusted the plain key.
+///
+/// # Arguments
+///
+/// * `certificate` - The line ssh printed
+fn refused_certificate_text(certificate: &str) -> String {
+    format!(
+        "ssh refused the server's host certificate ({certificate}) and trusted its plain \
+         key as a new one, which bypassed your certificate authority: check the \
+         certificate, and remove the recorded key if it is not genuine"
+    )
+}
+
+/// The advice in [`servers_text`] that [`servers_json`] has no field for: a
+/// refused host certificate's (a failure's is in its `remedies`).
+///
+/// # Arguments
+///
+/// * `results` - The tests, in the order asked
+pub fn servers_hints(results: &[ServerResult<'_>]) -> Vec<String> {
+    let refused = results
+        .iter()
+        .filter_map(|result| result.check.host_keys.refused_certificate.as_deref());
+    refused.map(refused_certificate_text).collect()
+}
+
+/// The advice in [`sites_text`] that [`sites_json`] has no field for: a
+/// refused host certificate's, what `DISALLOW_FILE_MODS` calls for, and the
+/// remedies of the probe's warnings (a failure's are in its `remedies`).
+///
+/// # Arguments
+///
+/// * `results` - The tests, in the order asked
+pub fn sites_hints(results: &[SiteResult<'_>]) -> Vec<String> {
+    results.iter().flat_map(site_hints).collect()
+}
+
+/// One site's part of [`sites_hints`].
+///
+/// # Arguments
+///
+/// * `result` - The test
+fn site_hints(result: &SiteResult<'_>) -> Vec<String> {
+    let certificate = result.check.host_keys.refused_certificate.as_deref();
+    let found = result.check.outcome.as_ref().ok();
+    let file_mods = found
+        .filter(|site| site.wordpress.disallow_file_mods)
+        .map(|_| format!("{FILE_MODS} {FILE_MODS_DISALLOWED}"));
+    let warnings = found.into_iter().flat_map(|site| &site.warnings);
+    certificate
+        .map(refused_certificate_text)
+        .into_iter()
+        .chain(file_mods)
+        .chain(warnings.flat_map(|warning| warning_remedies(warning.code, &result.context())))
+        .collect()
 }
 
 /// The login user and tools as label/value rows.
@@ -257,6 +311,13 @@ fn login_rows(login: &Login, tools: bool) -> Vec<Vec<String>> {
     }
     rows
 }
+
+/// The label of [`FILE_MODS_DISALLOWED`].
+const FILE_MODS: &str = "file mods";
+
+/// What a site with `DISALLOW_FILE_MODS` needs.
+const FILE_MODS_DISALLOWED: &str =
+    "disallowed (DISALLOW_FILE_MODS): installs and removals need --allow-file-mods";
 
 /// A probe's findings as label/value rows.
 ///
@@ -302,10 +363,7 @@ fn summary_rows(summary: &SiteSummary) -> Vec<Vec<String>> {
         row("free space", space_text(summary)),
     ]);
     if summary.wordpress.disallow_file_mods {
-        rows.push(row(
-            "file mods",
-            "disallowed (DISALLOW_FILE_MODS): installs and removals need --allow-file-mods".into(),
-        ));
+        rows.push(row(FILE_MODS, FILE_MODS_DISALLOWED.into()));
     }
     rows
 }

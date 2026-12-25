@@ -7,7 +7,7 @@ use serde::Serialize;
 use crate::commands::inventory::{Failure, destination, json_document, table};
 
 /// What `list` prints when the inventory has no sites.
-const NO_SITES: &str =
+pub(super) const NO_SITES: &str =
     "No sites yet. Add one with: apvm site add <ID> --server <SERVER> --path <WP_ROOT>\n";
 
 /// What `list` prints when the filters match no site.

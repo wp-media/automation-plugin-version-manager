@@ -39,11 +39,11 @@ use std::path::Path;
 
 use super::inventory::field_table::{self, Change, TableField};
 use super::inventory::{
-    Console, Failure, Removal, Terminal, count, load, name_flags, name_target_flags, not_found,
-    print_json_failure, quoted_ids, remove_confirmed,
+    Console, Failure, HINT, Removal, Terminal, count, load, name_flags, name_target_flags,
+    not_found, print_json_failure, quoted_ids, remove_confirmed,
 };
 use super::remote;
-use super::remote::render::{SiteResult, sites_json, sites_text};
+use super::remote::render::{SiteResult, sites_hints, sites_json, sites_text};
 use super::remote::{LocalFuture, Remote, SshRemote, host_keys, save_anyway, writable};
 use super::wp::args::{default_jobs, jobs_parser};
 use apvm_sites::inventory::io;
@@ -476,6 +476,9 @@ async fn add(
 pub(super) const MIRROR_ROOT_WARNING: &str = "ownership 'mirror-root' is deprecated and acts as \
      'mirror': apvm never runs chown as root (set --ownership mirror)";
 
+/// The notice kind of [`MIRROR_ROOT_WARNING`].
+pub(super) const MIRROR_ROOT_DEPRECATED: &str = "mirror_root_deprecated";
+
 /// Warn when `site` asks for the deprecated `mirror-root`.
 ///
 /// # Arguments
@@ -484,7 +487,7 @@ pub(super) const MIRROR_ROOT_WARNING: &str = "ownership 'mirror-root' is depreca
 /// * `console` - Where the notice goes
 fn warn_deprecated(site: &Site, console: &mut Console<'_>) {
     if site.ownership == Some(OwnershipPolicy::MirrorRoot) {
-        console.notice("mirror_root_deprecated", MIRROR_ROOT_WARNING);
+        console.notice(MIRROR_ROOT_DEPRECATED, MIRROR_ROOT_WARNING);
     }
 }
 
@@ -553,10 +556,9 @@ async fn test(
     let selection = inventory
         .resolve_targets(&args.targets())
         .map_err(|error| name_target_flags(error, args.ids.len()))?;
-    if !args.json {
-        for warning in &selection.warnings {
-            console.warn(&warning.to_string());
-        }
+    // With `--json` too: the document's `warnings` repeat them.
+    for warning in &selection.warnings {
+        console.warn(&warning.to_string());
     }
     let keys = host_keys(args.trust_new_host_key);
     let tasks: Vec<LocalFuture<'_, _>> = selection
@@ -577,7 +579,11 @@ async fn test(
         })
         .collect();
     if args.json {
-        console.show(&sites_json(&results, &selection.warnings)?, true);
+        let document = sites_json(&results, &selection.warnings)?;
+        for hint in sites_hints(&results) {
+            console.note_once(HINT, &hint);
+        }
+        console.show(&document, true);
     } else {
         console.print(&sites_text(&results));
     }
@@ -830,6 +836,9 @@ fn list(path: &Path, args: &ListArgs, console: &mut Console<'_>) -> Result<(), F
     let inventory = load(path, console)?;
     let sites = filter_sites(&inventory, &args.servers, &args.groups)?;
     let filtered = !args.servers.is_empty() || !args.groups.is_empty();
+    if sites.is_empty() && !filtered {
+        console.note_once(HINT, render::NO_SITES.trim_end());
+    }
     console.show(
         &render::list_view(&inventory, &sites, filtered, args.json)?,
         args.json,
