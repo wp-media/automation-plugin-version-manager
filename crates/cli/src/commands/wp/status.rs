@@ -41,7 +41,7 @@ use clap::{Args, ValueEnum};
 use serde::Serialize;
 
 use super::args::{PluginArgs, TargetArgs, default_jobs, jobs_parser, slugs};
-use super::list::{Context, diagnosis, finish_log, start_log};
+use super::list::{Context, diagnosis, finish_log, start_log, warn_targets};
 use super::ownership::{self, render::OwnershipJson};
 use super::render::ProgressRenderer;
 use crate::commands::inventory::{
@@ -417,11 +417,7 @@ impl Request {
         let selection = self
             .resolve(context, console, query)
             .map_err(Failure::refused)?;
-        if !self.json {
-            for warning in &selection.warnings {
-                console.warn(&warning.to_string());
-            }
-        }
+        warn_targets(&selection.warnings, console);
         let log = start_log(context.log_dir, self.operation, console);
         let mut reporters: Vec<&dyn SiteReporter> = vec![progress];
         if let Some(log) = &log {
@@ -440,7 +436,7 @@ impl Request {
         let log = log.and_then(|log| finish_log(log, console));
         let report = Report::new(&runs, &self.plugins, self.expectations.is_assertion());
         if self.json {
-            console.print(&report.json(&selection.warnings, log.as_deref())?);
+            console.show(&report.json(&selection.warnings, log.as_deref())?, true);
         } else {
             for (site, warning) in report.site_warnings() {
                 console.warn(&format!("{site}: {warning}"));

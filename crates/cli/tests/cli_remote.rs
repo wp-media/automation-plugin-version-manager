@@ -1357,6 +1357,52 @@ fn wp_is_active_and_is_installed_answer_by_exit_code_and_quiet_prints_nothing() 
 }
 
 #[test]
+fn wp_reads_without_a_run_log_say_so_in_the_document_and_quiet_prints_nothing() {
+    let Some(lab) = Lab::new() else { return };
+    lab.variant_sites();
+    let logs = lab.sandbox.home().join(".apvm/logs");
+    fs::create_dir_all(logs.parent().expect("parent")).expect(".apvm");
+    fs::write(&logs, "a file, not a directory").expect("blocked");
+    for args in [
+        &["wp", "list", "-s", "de", "--json"][..],
+        &["wp", "is-active", "-s", "de", "backwpup", "--json"],
+    ] {
+        let out = lab.run(args);
+        assert_exit(&out, 0);
+        let doc = json(&out);
+        assert_eq!(doc["log"], serde_json::Value::Null, "{args:?}");
+        assert_eq!(doc["notices"][0]["kind"], "run_log_unavailable", "{doc}");
+        let message = doc["notices"][0]["message"].as_str().expect("a message");
+        assert_eq!(stderr(&out).matches(message).count(), 1, "{args:?}");
+    }
+    let out = lab.run(&["wp", "is-active", "-s", "de", "backwpup", "--quiet"]);
+    assert_exit(&out, 0);
+    assert_eq!((stdout(&out), stderr(&out)), (String::new(), String::new()));
+}
+
+#[test]
+fn wp_reads_warn_about_the_selection_on_stderr_with_and_without_json() {
+    let Some(lab) = Lab::new() else { return };
+    lab.variant_sites();
+    assert_exit(&lab.run(&["group", "add", "none"]), 0);
+    let warning = "group 'none' has no sites";
+    for args in [
+        &["wp", "list", "-s", "de", "-g", "none"][..],
+        &["wp", "is-active", "-s", "de", "-g", "none", "backwpup"],
+    ] {
+        let text = lab.run(args);
+        assert_exit(&text, 0);
+        assert_eq!(stderr(&text).matches(warning).count(), 1, "{args:?}");
+        let out = lab.run(&[args, &["--json"]].concat());
+        assert_exit(&out, 0);
+        assert_eq!(stderr(&out).matches(warning).count(), 1, "{args:?}");
+        let doc = json(&out);
+        assert_eq!(doc["warnings"], serde_json::json!([warning]), "{doc}");
+        assert!(doc.get("notices").is_none(), "{doc}");
+    }
+}
+
+#[test]
 fn wp_status_refuses_bad_input_before_connecting() {
     let Some(lab) = Lab::new() else { return };
     lab.variant_sites();

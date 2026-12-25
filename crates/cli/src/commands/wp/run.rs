@@ -41,7 +41,7 @@ use clap::Args;
 
 use super::args::{TargetArgs, default_jobs, jobs_parser, lock_wait_parser};
 use super::lifecycle::site_manager;
-use super::list::{Context, finish_log, start_log};
+use super::list::{Context, finish_log, note_targets, start_log, warn_targets};
 use super::render::ProgressRenderer;
 use crate::commands::inventory::{
     ABORTED, Console, Failure, FlagMap, Terminal, confirm_change, count, load, name_flags,
@@ -270,18 +270,26 @@ impl WpRunArgs {
             .resolve_targets(&targets)
             .map_err(|error| typed.fail(name_target_flags(error, 0)))?;
         let scope = Scope::of_count(resolved.sites.len());
-        if !self.json {
+        if self.json {
+            warn_targets(&resolved.warnings, console);
+        } else {
             // Same-install warnings wait for the probes (output::notes).
             for warning in resolved.warnings.iter().filter(|w| !output::deferred(w)) {
                 console.warn(&warning.to_string());
             }
         }
-        let request = self.request().map_err(|f| scope.fail(f))?;
+        // A failure's document has no `warnings`: its notices hold them.
+        let fail = |failure, console: &mut Console<'_>| {
+            note_targets(&resolved.warnings, console);
+            scope.fail(failure)
+        };
+        let request = self.request().map_err(|f| fail(f, console))?;
         let ids: Vec<&str> = resolved.sites.iter().map(|site| site.id.as_str()).collect();
         let consent = self
             .confirmed(&request, &ids, &resolved.warnings, console)
-            .map_err(|f| scope.fail(f))?;
+            .map_err(|f| fail(f, console))?;
         if consent == Consent::Declined {
+            note_targets(&resolved.warnings, console);
             return self.aborted(console);
         }
         let warnings = end_warnings(&resolved.warnings, consent, self.json);
@@ -298,7 +306,7 @@ impl WpRunArgs {
             engine.run(&targets, request, &reporter).await
         };
         let log = log.and_then(|log| finish_log(log, console));
-        let report = report.map_err(|error| scope.fail(name_target_flags(error, 0)))?;
+        let report = report.map_err(|error| fail(name_target_flags(error, 0), console))?;
         self.show(&report, &warnings, scope, log.as_deref(), console, raw)?;
         outcome(&report, scope, log.as_deref())
     }
@@ -324,7 +332,8 @@ impl WpRunArgs {
     /// question names the targets and goes to stderr, so stdout stays the
     /// command's). Before the question (or the refusal without a
     /// terminal), sites that are one WordPress install are warned about:
-    /// the command runs once per site there, which the answer must weigh.
+    /// the command runs once per site there, which the answer must weigh
+    /// (with `--json`, [`Self::run`] warned already).
     ///
     /// # Arguments
     ///
@@ -347,8 +356,10 @@ impl WpRunArgs {
         if !request.classification().needs_confirmation() || self.yes {
             return Ok(Consent::NotAsked);
         }
-        for warning in warnings.iter().filter(|w| output::deferred(w)) {
-            console.warn(&warning.to_string());
+        if !self.json {
+            for warning in warnings.iter().filter(|w| output::deferred(w)) {
+                console.warn(&warning.to_string());
+            }
         }
         let question = question(request, sites);
         let given = confirm_change(console, false, &question, || refusal(request))?;
@@ -368,7 +379,7 @@ impl WpRunArgs {
     fn aborted(&self, console: &mut Console<'_>) -> Result<(), Failure> {
         if self.json {
             (console.err)(ABORTED);
-            console.print(&output::aborted_json()?);
+            console.show(&output::aborted_json()?, true);
         } else {
             console.print(ABORTED);
         }
@@ -399,7 +410,7 @@ impl WpRunArgs {
         raw: &mut Raw<'_>,
     ) -> Result<(), Failure> {
         if self.json {
-            console.print(&output::run_json(report, &self.args, warnings, log)?);
+            console.show(&output::run_json(report, &self.args, warnings, log)?, true);
             return Ok(());
         }
         match scope {

@@ -289,7 +289,9 @@ impl InstallArgs {
         let local = self.local_source().await?;
         let build = self.packager(build, local)?;
         let shown = (build.as_ref()).map(|(source, packager)| (*source, packager.request()));
-        let (job, notes) = self.prepare(context, registry, shown).await?;
+        let mut terminal = Terminal::new();
+        let console = &mut terminal.console();
+        let (job, notes) = self.prepare(context, registry, shown, console).await?;
         Ok((job, notes, build.map(|(_, packager)| packager)))
     }
 
@@ -339,8 +341,9 @@ impl InstallArgs {
 
     /// Inspect the zips and declare the build (both refused before any
     /// site is reached, as is a zip of a slug the build installs), show
-    /// them (text only; `--ver` that the builder ignores warns), and make
-    /// the job and its run notes.
+    /// them (text only), and make the job and its run notes. `--ver` that
+    /// the builder ignores is warned about here and joins the notes (the run
+    /// has a console of its own, so a notice told on this one is lost).
     ///
     /// # Arguments
     ///
@@ -348,6 +351,7 @@ impl InstallArgs {
     /// * `registry` - apvm's projects (the build's declaration)
     /// * `build` - The build's arguments and the packager's request (shown
     ///   as `Source` and logged), when the command has a build
+    /// * `console` - Where the packages, the source and warnings go
     ///
     /// # Errors
     ///
@@ -359,6 +363,7 @@ impl InstallArgs {
         context: &Context<'_>,
         registry: &ProjectRegistry,
         build: Option<(&SourceArgs, &BuildPackageRequest)>,
+        console: &mut Console<'_>,
     ) -> Result<(Job<'static>, RunNotes), Failure> {
         let packages = staging::inspect_all(&self.zips, context.hints).await?;
         let build = match build {
@@ -371,15 +376,16 @@ impl InstallArgs {
         if let Some((source, _, declared)) = &build {
             refuse_zip_of_built_slug(&packages, source, declared)?;
         }
-        let mut terminal = Terminal::new();
-        let console = &mut terminal.console();
         if !packages.is_empty() {
             show_packages(&packages, self.run.json, console);
         }
         let mut notes = run_notes(&packages);
         let mut builds = Vec::new();
         if let Some((source, request, declared)) = build {
-            warn_ignored_version(registry, source, console);
+            if let Some(warning) = ignored_version(registry, source) {
+                console.warn(&warning.message);
+                notes.warnings.push(warning);
+            }
             if !self.run.json {
                 console.print(&build::source_text(request));
             }
@@ -467,28 +473,26 @@ fn refuse_zip_of_built_slug(
     )))
 }
 
-/// Warn, as `apvm build` does, when `--ver` is given for a plugin whose
-/// builder takes its version from the source only.
+/// The `version_ignored` warning, worded as `apvm build`'s, when `--ver`
+/// is given for a plugin whose builder takes its version from the source
+/// only.
 ///
 /// # Arguments
 ///
 /// * `registry` - apvm's projects
 /// * `source` - The build arguments
-/// * `console` - Where the warning goes
-fn warn_ignored_version(
-    registry: &ProjectRegistry,
-    source: &SourceArgs,
-    console: &mut Console<'_>,
-) {
-    let Ok(project) = registry.get(&source.plugin) else {
-        return;
-    };
-    if source.version_ignored(project.builder.as_ref()) {
-        console.warn(&format!(
-            "--ver ignored for '{}' (version is embedded in source)",
-            printable(&source.plugin)
-        ));
-    }
+fn ignored_version(registry: &ProjectRegistry, source: &SourceArgs) -> Option<RunWarning> {
+    let project = registry.get(&source.plugin).ok()?;
+    source
+        .version_ignored(project.builder.as_ref())
+        .then(|| RunWarning {
+            kind: "version_ignored",
+            file: None,
+            message: format!(
+                "--ver ignored for '{}' (version is embedded in source)",
+                printable(&source.plugin)
+            ),
+        })
 }
 
 /// Show the inspected packages: as text ([`packages_text`]) on the output,

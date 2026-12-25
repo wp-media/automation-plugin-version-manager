@@ -673,3 +673,95 @@ fn trust_forks_help_in_install_names_plugin_and_that_yes_never_approves() {
 
 mod from_repo;
 mod local;
+
+/// A builder of plugin `embedded`, whose version comes only from its
+/// source (no known project has one).
+struct EmbeddedBuilder;
+
+impl apvm_core::build::plugins::Builder for EmbeddedBuilder {
+    fn version_requirement(&self) -> apvm_core::build::plugins::VersionRequirement {
+        apvm_core::build::plugins::VersionRequirement::Embedded
+    }
+    fn plugin_slug(&self, _: Option<&str>) -> Option<&'static str> {
+        Some("embedded")
+    }
+    fn setup_commands(&self) -> Vec<apvm_core::build::progress::BuildStep> {
+        Vec::new()
+    }
+    fn build_commands(
+        &self,
+        _: &apvm_core::build::BuildContext,
+        _: &str,
+        _: &[&str],
+    ) -> Vec<apvm_core::build::progress::BuildStep> {
+        Vec::new()
+    }
+    fn artifacts(
+        &self,
+        _: &apvm_core::build::BuildContext,
+        _: &str,
+        _: &[&str],
+    ) -> apvm_core::Result<Vec<apvm_core::build::plugins::BuildArtifact>> {
+        Ok(Vec::new())
+    }
+}
+
+/// The run notes of `install -s shop <args>` and what preparing it printed,
+/// with the known projects and `embedded` ([`EmbeddedBuilder`]).
+fn notes_of(args: &[&str]) -> (RunNotes, Recorder) {
+    let mut registry = ProjectRegistry::with_known_projects();
+    registry.register(apvm_core::projects::Project {
+        name: "embedded".into(),
+        repo_url: "https://example.test/o/embedded.git".into(),
+        owner: "o".into(),
+        repo: "embedded".into(),
+        default_branch: "develop".into(),
+        is_private: false,
+        has_releases: false,
+        builder: Box::new(EmbeddedBuilder),
+    });
+    let args = parse(&[&["-s", "shop"], args].concat()).expect("parses");
+    let source = args.build.as_ref().expect("a build");
+    let request = build::build_request(source);
+    let hints = hints();
+    let context = Context {
+        inventory: Path::new("unused"),
+        log_dir: Path::new("unused"),
+        hints: &hints,
+    };
+    let mut recorder = Recorder::new();
+    let prepared = recorder.run(None, |console| {
+        block_on(args.prepare(&context, &registry, Some((source, &request)), console))
+    });
+    (prepared.expect("prepared").1, recorder)
+}
+
+#[test]
+fn an_ignored_version_joins_the_run_warnings() {
+    let message = "--ver ignored for 'embedded' (version is embedded in source)";
+    for json in [&[][..], &["--json"]] {
+        let args = [&["embedded", "develop", "--ver", "1.2.3"], json].concat();
+        let (notes, recorder) = notes_of(&args);
+        assert_eq!(
+            notes.warnings,
+            [RunWarning {
+                kind: "version_ignored",
+                file: None,
+                message: message.into(),
+            }]
+        );
+        // Said on stderr too, once.
+        assert_eq!(recorder.err.lines().count(), 1, "{}", recorder.err);
+        assert!(recorder.err.contains(message), "{}", recorder.err);
+        assert_eq!(recorder.out.is_empty(), !json.is_empty(), "{json:?}");
+    }
+    // Not given, or used by the builder: nothing to say.
+    for args in [
+        &["embedded", "develop"][..],
+        &["imagify", "develop", "--ver", "2.2.7"],
+    ] {
+        let (notes, recorder) = notes_of(args);
+        assert_eq!(notes.warnings, [], "{args:?}");
+        assert_eq!(recorder.err, "", "{args:?}");
+    }
+}
