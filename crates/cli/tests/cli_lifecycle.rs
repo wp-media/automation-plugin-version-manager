@@ -15,7 +15,12 @@ use std::path::{Path, PathBuf};
 use common::{Sandbox, assert_exit, repo_skill_file, stderr};
 
 /// Files the binary embeds and installs, relative to the skill directory.
-const SKILL_FILES: [&str; 3] = ["SKILL.md", "references/git-refs.md", "references/sites.md"];
+const SKILL_FILES: [&str; 4] = [
+    "SKILL.md",
+    "references/git-refs.md",
+    "references/json.md",
+    "references/sites.md",
+];
 
 /// Assert `dir` holds a byte-exact copy of every embedded skill file.
 #[track_caller]
@@ -210,7 +215,8 @@ fn skill_default_install_writes_both_targets_in_each_scope() {
             assert_skill_installed(&dir);
             assert!(
                 err.contains(&format!(
-                    "{label}: installed 3 file(s) to {}",
+                    "{label}: installed {} file(s) to {}",
+                    SKILL_FILES.len(),
                     dir.display()
                 )),
                 "global={global}: {err}"

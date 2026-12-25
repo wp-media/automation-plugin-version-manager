@@ -106,7 +106,7 @@ What they print as text or on stderr that their document **lacks**:
 | D1 | Flag | `json: bool` with `#[arg(long, global = true)]` on `Cli`. The existing per-command `json` fields **stay**, and `server`/`site`/`group` get the same field on their other commands. | Verified with clap 4.6.10: same id, so the value reaches the inner field from any position, and `debug_assert` passes. A global flag cannot satisfy the "at least one change" group of `server edit`. Removing the old fields would touch about 20 files for nothing. |
 | D2 | `wp run` | Nothing to do. | Verified: `wp run -s x -- plugin list --json` → apvm's flag is off; `--json` before `--` → on. |
 | D3 | Conflict with `--quiet` | Refused after parsing, with clap's own error, a document and exit 2. | Verified trap: `apvm --json wp is-active … --quiet` **bypasses** `conflicts_with`. |
-| D4 | Codes | New `Failure` variant `Command { error: apvm_core::Error, fallback }`. `Display` = the core error unchanged. Code = `core_code`, except that `build_failed` becomes `fallback`, and a storage `InvalidInput` becomes `invalid_input`. Fallbacks: `build_failed`, `cache_failed`, `config_failed`, `skill_failed`, `update_failed`, `uninstall_failed`. Also new: `cache_damaged` (verify found issues). BC adds `build_timed_out`, which passes through. | `deploy::error_code` is shared with napi and installs: changing it would change their codes. |
+| D4 | Codes | New `Failure` variant `Command { error: apvm_core::Error, fallback }`. `Display` = the core error unchanged. Code = `core_code`, except that `build_failed` becomes `fallback`, and a storage `InvalidInput` becomes `invalid_input`. Fallbacks: `build_failed`, `cache_failed`, `config_failed`, `skill_failed`, `update_failed`, `uninstall_failed`. Also new: `cache_damaged` (verify found issues) and `skill_failed` for a failed target: internal only, as those runs print their own document, without `error`. BC adds `build_timed_out`, which passes through. | `deploy::error_code` is shared with napi and installs: changing it would change their codes. |
 | D5 | Argument errors | `Cli::try_parse()`. If `--json` occurs in the raw arguments before the first `--`: print an `invalid_input` document on stdout, clap's text on stderr as now, exit 2. | clap fails before giving us the flag. |
 | D6 | Questions | With `--json`: ask on stderr as today; declined → `aborted` document, exit 0; no terminal and no `-y` → `confirmation_required`, exit 1. This applies to `cache clear --json` and `uninstall --json` too, where text mode keeps reading a piped answer. | One rule for all JSON users; destructive commands fail closed. |
 | D7 | Trust question of `build` | Same as `wp install --json` today: asked only if stdin **and** stderr are terminals, else `not_approved`. | Existing rule. |
@@ -119,22 +119,25 @@ What they print as text or on stderr that their document **lacks**:
 | D14 | Text mode | JSON has its own entry point (`reply`, D15); existing `execute` functions keep their signature and output. | Existing unit tests call them; easy to review. |
 | D15 | Who prints | `main` has one `match` over `Commands`, without `_`, for JSON. Each arm gives `Result<Reply, Failure>`: `Reply::Document { text, outcome }` (new commands) or `Reply::Printed(outcome)` (`server`, `site`, `group`, `wp`, which print their own). `main` prints the document, or the failure's, in one place. | A command added later does not compile without a JSON path. Exactly one document. |
 | D16 | What has no field | Only: colors, blank lines, headings; progress (spinner, `Downloading…`, `--verbose` commands and their output); a question and the plan shown before it; sentences that repeat a field (such as the OPcache note = `files_changed`); D10. Everything else is a field or a notice. | One rule to review against. |
-| D17 | Partial results | A command that fails after telling or changing something prints its normal document with `ok: false` and `error` (`update`, `uninstall`, `skill`), or an error document with notices (`build`, `site unlock`). | Reproducible today only by reading stderr: skills already removed, versions and hashes, the resolved reference. |
+| D17 | Partial results | A command that fails after telling or changing something prints its normal document with `ok: false` and the cause: in `error` (`update`, `uninstall`), in each target's `error` (`skill`), or an error document with notices (`build`, `site unlock`; `wp install` adds the finished `build`). | Reproducible today only by reading stderr: skills already removed, versions and hashes, the resolved reference. |
+| D18 | Raw text | Names, versions, paths and `wp run` output are raw. Escaped, and possibly cut, as the libraries give them: sentences (`message`, `reference.description`, `holder`, a step's `text`) and excerpts of a site's output (`failure.stderr`, `php_notices`, ownership `entries`, the paths in `login`). The `file` of a package warning, escaped until now, becomes raw (J6). | JSON escapes already; the exceptions are existing text. |
 
 **`--help`/`--version`:** `--help --json` and `--json help <cmd>` → help document; `--version --json` → version document. `help <cmd> --json` is refused by clap ("unrecognized subcommand '--json'"): it gives an error document. Documented.
 
-**Limits, documented:** a panic (a bug, exit 101) or a signal gives no document. `apvm <secret>` with no command repeats the secret, as `config` is not involved. `config set cache-dir <secret>` shows it, as it is a valid path. A `wp` change that ends before its report (`confirmation_required`, aborted, `build_failed`, `not_approved`) does not hold the plan: `--dry-run --json` gives it.
+**Limits, documented:** a panic (a bug, exit 101) or a signal gives no document. `apvm <secret>` with no command repeats the secret, as `config` is not involved. `config set cache-dir <secret>` shows it, as it is a valid path. A `wp` change that ends before its report (`confirmation_required`, aborted, `build_failed`, `not_approved`) does not hold the plan: `--dry-run --json` gives it. It does hold a build that finished (`build`).
 
 ## 4. Documents (the contract)
 
-Every document starts with `"schema": 1`. `null` = not applicable; keys are always present unless marked `?`. `Note` = `{"kind","message"}`; `Error` = `{"code","message","problems"}`.
+Every document starts with `"schema": 1`. `null` = not applicable; new documents always have every key, unless said below; the existing `wp` documents omit some and inventory records their unset fields, so readers treat a missing key as `null`. `Note` = `{"kind","message"}`; `Error` = `{"code","message","problems"}`.
 
-**Any** document, success, failure or aborted, may end with `notices: [Note]`, present only when there is something to say, so today's documents do not change otherwise. Kinds: `version_ignored`, `variants_ignored`, `output_ignored`, `build` (a builder's warning), `reference` (what a failed build had resolved), `unknown_token_prefix`, `relative_path`, `mirror_root_deprecated`, `saved_untested`, `inventory_read_only`, `lock_holder`, `run_log` (path of a run that failed before its report), `run_log_unavailable`, `run_log_incomplete`, `outside_git`, `hint` (what to do next).
+**Any** document, success, failure or aborted, may end with `notices: [Note]`, present only when there is something to say, so today's documents do not change otherwise. Kinds: `version_ignored`, `variants_ignored`, `output_ignored`, `build` (a builder's warning), `reference` (resolved, but no build finished; the text is the exact `Reference:` line without its label, with its `(local: …)`/`(repo: …)` suffix), `unknown_token_prefix`, `relative_path`, `mirror_root_deprecated`, `saved_untested`, `inventory_read_only`, `lock_holder`, `run_log` (path of a run that failed before its report), `run_log_unavailable`, `run_log_incomplete`, `outside_git`, `config_exposed` (other users may read the stored token), `targets`, `package_symlinks`, `package_several_plugin_files`, `package_ambiguous_variant`, `hint` (what to do next). A `wp` report holds its warnings in `warnings`; `version_ignored`, `targets` and `package_*` are notices only without a report.
 
 ```text
 error        {error: {code, message, problems: [{location, message}]}}
 aborted      {operation, aborted: true, ok: true}      operation: "cache clear" | "server remove" | "site unlock" | "uninstall" | …
---version    {name: "apvm", version, authors}
+             wp commands, as today: the bare name ("install", "run"), and dry_run: false except for run
+             error and aborted of wp install: + build, only when the build finished
+--version    {name: "apvm", version, authors: str}
 --help       {help: {command: "apvm cache", requires_subcommand, subcommands: [name], text}}
 
 list         {plugins: [{name, owner, repo, private}]}
@@ -145,7 +148,7 @@ info         {plugin: {name, repo_url, owner, repo, default_branch, private, slu
               tools: [{name, required, install_commands: []}]}
 
 config       {config_file, exists, settings: [Setting]}
-  Setting    {key, value: str|null, source: "file"|"default", masked: bool}     value = text as `config get`; null: token not set
+  Setting    {key, value: str|null, source: "file"|"default", masked: bool}     value = text as `config get`; null: token not set; masked: true only when value is a masked token
 config get   Setting's fields
 config set   Setting's fields
 config unset Setting's fields (the default) + {was_set, config_file_removed}
@@ -161,16 +164,19 @@ cache gc     {cache_dir, report: {stale_build_rows, stale_release_rows, orphan_d
 cache verify {ok, cache_dir, check: "size"|"checksum", issues: [{project, filename, path,
                 problem: {kind: "missing"|"size_mismatch"|"checksum_mismatch"|"unreadable"|"invalid_record",
                           expected, actual, details}}]|null, remedies: [str]}
+             expected, actual: numbers (size), SHA-256 text (checksum), else null; details: text for the last two, else null
 cache repair {cache_dir, report: {outcome: "healthy"|"rebuilt"|"recovered", quarantined_database, builds_adopted,
                 artifacts_adopted, entries_skipped, orphan_release_dirs}|null}
 
 build        {operation: "build"|"warm_cache", plugin,
-              reference: {input, kind: "pull_request"|"branch"|"tag"|"commit"|"release", value, description,
+              reference: {input, kind: "pull_request"|"branch"|"tag"|"commit"|"release", value: str (also a PR number), description,
                           fork: {head_repo, head_label, trusted_owner}|null},
-              commit, commit_short, branch, version, version_override: {file, from, to, sites: []}|null,
-              variants: [id], output_dir (null when warming),
+              commit, commit_short (null for a release: core has `release-<tag>`, `<tag>`), branch, version,
+              version_override: {file, from, to, sites: []}|null (null too when served from the cache),
+              variants: [id] (those delivered: `variants_built`), output_dir (null when warming),
               artifacts: [{variant, filename, path, size, origin: "built"|"cache"|"downloaded"}],
               local: {repo_dir, uncommitted}|null, from_repo}
+             input: `ResolvedRef::input`, i.e. after `normalize_ref`; description: `detailed_description()`
 
 server add   {ok, added, server: <record as in `server show`>, test: <item of `server test`>|null}
 server edit  {changed: [field], server}
@@ -182,7 +188,10 @@ site remove  {removed: {site: id, groups: [id]}}
 site unlock  {ok, site: id, outcome: "no_lock"|"removed"|"already_gone"|"changed"|"not_ours", holder: str|null}
 group add    {group}
 group edit   {changed: [field], added: [id], removed: [id], group}
-group remove {removed: {group: id}}
+group remove {removed: {group: id, sites: [id]}}                 sites: those it listed (they stay)
+             changed: names as `--unset` (`TableField::name`), then `groups` (site), `sites` first (group)
+             add not saved: the record asked for; joined, and its groups or sites: []
+             unlock: holder is the lock shown (no_lock: null; changed: the current one, null if unread)
 
 skill install   {ok, scope: "project"|"global", version, files: [{path, bytes}],
                  targets: [{target: "claude"|"agents", path, outcome: "installed"|"failed", error: str|null}]}
@@ -190,10 +199,15 @@ skill uninstall {ok, scope, targets: [… outcome: "removed"|"not_installed"|"fa
 update       {ok, current, latest, updated, artifact, bytes, sha256: {expected, actual}|null,
               skill: {refreshed: [{target, path}], skipped: [{target, path, reason}], error}|null, error: Error|null}
                                                   null when not reached; before the versions are known: error document
-uninstall    {ok, version, binary, bin_dir_removed, config_dir_kept,
+             skill after an update: an object, empty lists when none is installed; refresh failed: refreshed [], error = the reason, the command in a hint
+uninstall    {ok, version, binary, bin_dir_removed: bool, config_dir_kept: path,
               skills: [{targets: [..], path, outcome: "removed"|"not_installed"|"failed", error}], error: Error|null}
-wp install   (existing) + {packages: [{plugin, variant, version, file, source: "zip"|"build"}],
-              build: <fields of `build` above, without operation and output_dir>|null}
+wp install   (existing) + {packages: [{plugin, variant, variant_known, version, file, source: "zip"|"build"}],
+              source: {plugin, variants: [id], input, version, cache: "when_possible"|"bypassed"|"never",
+                       local: {repo_dir, uncommitted}|null, from_repo}|null,
+              build: <fields of `build` above, without operation and output_dir; each artifact's path is null: the zips are temporary>|null}
+             packages' file: the --zip path; a built zip's file name, null when not built; variant_known: false for an unknown variant (text: `?`), null without variants (variant: null in both)
+             source: the arguments, as the text's `Source` line; null with --zip only; version: --ver; cache: bypassed = --no-cache, never = --repo, --from-repo
 ```
 
 ## 5. How "every single output" is guaranteed
@@ -352,12 +366,12 @@ J1.5 starts once J0.3 is merged. Rule if the order changes: one lane at a time o
 ### J2.1 — `config`
 - **Files:** `commands/config.rs`; new `commands/config/json.rs`; `tests/cli_json/config.rs`.
 - **Do:** `reply` for the five forms. Extract the pure change logic of `set`/`unset` so both modes share it; text output identical. Put masking in one place: build `Setting` only through a constructor that masks sensitive keys. Unknown key and refused value → `Failure::Redacted` with a fixed message naming the valid keys or values, never what was typed.
-- **Edge cases:** unset token → `null`, not `"(not set)"`; an odd token prefix → notice `unknown_token_prefix`; `unset` of an unset key → `was_set: false`, exit 0; last key removed → `config_file_removed: true`; as in text, values are the file's, not `APVM_CACHE_DIR`.
+- **Edge cases:** unset token → `null`, not `"(not set)"`; an odd token prefix → notice `unknown_token_prefix`; a file other users can read (`warn_if_exposed`) → notice `config_exposed`; `unset` of an unset key → `was_set: false`, exit 0; last key removed → `config_file_removed: true`; as in text, values are the file's, not `APVM_CACHE_DIR`.
 - **Tests:** on success, the full token is in neither stream for any of the five, short tokens included. On failure (`config set X token`, `get X`, `unset X`, `set cache X`), it is not in **stdout**, ignoring case, and stderr is today's text. Unknown key → `invalid_input`; corrupt file.
 
 ### J2.2 — `cache`
 - **Files:** `commands/cache.rs`; new `commands/cache/json.rs`; `tests/cli_json/cache.rs`.
-- **Do:** serializable views in the CLI; do not derive `Serialize` in `apvm-storage`. Keep the hints (`with_hint`). `verify` with issues: the report as document, outcome `Failure::NotDone` with `cache_damaged` and the current text (`Cache error: verification found N issue(s)`). `clear`: D6, checking that the cache opens before asking.
+- **Do:** serializable views in the CLI; do not derive `Serialize` in `apvm-storage`. Keep the hints (`with_hint`: they stay in `message`). Notices: `hint` for `` `apvm cache gc` retries failed removals `` when `clean`/`clear` have failures, and for the advice on releases `repair` could not re-index. `verify` with issues: the report as document, outcome `Failure::NotDone` with `cache_damaged` and the current text (`Cache error: verification found N issue(s)`). `clear`: D6, checking that the cache opens before asking.
 - **Edge cases:** no cache → `report: null` (verify: `ok: true, issues: null`), nothing created on disk; `clean` with failures exits 0 as today; `clear` with a piped `y` and no `-y` → `confirmation_required`, nothing removed.
 - **Tests:** each command with a cache, without, and with a corrupt database; exact `problem` for all five kinds.
 
@@ -368,7 +382,7 @@ J1.5 starts once J0.3 is merged. Rule if the order changes: one lane at a time o
 
 ### J3 — `build`
 - **Files:** `commands/build.rs`; new `commands/build/json.rs`; `tests/cli_json/build.rs`.
-- **Do:** one `say(json, line)` for the header, `Reference:` line and blank line: stdout in text, stderr with `--json` (as `write_shown` in `wp/install/build.rs:306`). Notices: the three ignored-parameter ones, and every `BuildEvent::Warning` through an `Arc<Mutex<Vec<Note>>>` (reporters must be `Send + Sync`), handed to the console when the build ends, **also when it fails**. Clear the `build` ones at the start of each attempt, or an approved retry lists them twice. On failure after the reference was resolved, add a `reference` notice. Convert `BuildFailure`: `NotApproved` → `Failure::NotApproved`, `Core` → `Failure::Command` with `build_failed`.
+- **Do:** one `say(json, line)` for the header, `Reference:` line and blank line: stdout in text, stderr with `--json` (as `write_shown` in `wp/install/build.rs:306`). Notices: the three ignored-parameter ones, and every `BuildEvent::Warning` through an `Arc<Mutex<Vec<Note>>>` (reporters must be `Send + Sync`), handed to the console when the build ends, **also when it fails**. Clear the `build` ones at the start of each attempt, or an approved retry lists them twice. On failure after the reference was resolved, add a `reference` notice. `commit` and `commit_short` are null for `RefSource::Release`. Convert `BuildFailure`: `NotApproved` → `Failure::NotApproved`, `Core` → `Failure::Command` with `build_failed`.
 - **With BC:** a timeout arrives as `build_timed_out` through `deploy::error_code` (BC P2.1B); the message naming the flag comes from BC P2.3. The spinner must be cleared before anything is printed.
 - **Edge cases:** `--verbose --json`: command output on stderr; warming: `output_dir: null`, artifact paths inside the cache; release downloads; `variant: null` for single-output plugins.
 - **Sample (tried: exit 0, offline):** a git repository with `imagify.php` (header `Version: 1.2.3`) and a `bin/build-zip.sh` that writes `generatedpackages/$1`; fake `composer`, `npm`, `curl`, `rsync`, `zip` first on `PATH`; `build imagify HEAD <out> --repo <repo> --trust-fork`.
@@ -391,12 +405,12 @@ J1.5 starts once J0.3 is merged. Rule if the order changes: one lane at a time o
 
 ### J4.4 — `site unlock`
 - **Files:** `site/unlock.rs`, `site/unlock/tests.rs`, `commands/site.rs` (`json()`), `tests/cli_json/site.rs`.
-- **Do:** with `--json`, the holder goes to stderr before the question, and into a `lock_holder` notice when the command ends without a `holder` field (`confirmation_required`, `aborted`, a failed removal). `changed` and `not_ours` print `ok: false` and return the existing `NotDone` (`site_locked`, exit 1).
+- **Do:** with `--json`, the holder goes to stderr before the question, and into a `lock_holder` notice when the command ends without a `holder` field (`confirmation_required`, `aborted`, a failed removal) or with another holder in it (`changed`). `changed` and `not_ours` print `ok: false` and return the existing `NotDone` (`site_locked`, exit 1).
 - **Tests:** all five outcomes, declined, no terminal.
 
 ### J4.5 — `group add|edit|remove`
 - **Files:** `commands/group.rs`, `group/render.rs`, `group/tests.rs`, `tests/cli_json/group.rs`.
-- **Do:** as J4.2 without connections. `changed` uses the names the text shows (`sites` first).
+- **Do:** as J4.2 without connections. `changed` uses the names the text shows (`sites` first). `remove` lists the sites the group had, as the text does.
 
 ### J5.1 — `skill`
 - **Files:** `commands/skill/mod.rs`; new `commands/skill/json.rs`; `tests/cli_json/skill.rs`.
@@ -406,7 +420,7 @@ J1.5 starts once J0.3 is merged. Rule if the order changes: one lane at a time o
 
 ### J5.2 — `update`
 - **Files:** `commands/update.rs`; new `commands/update/json.rs`; `tests/cli_json/update.rs`.
-- **Do:** split `execute` into a `run` that fills an `UpdateReport` as it goes, so a failure after the versions are known keeps them (D17); both modes call it, stderr identical. `refresh_global_skill` returns its plan and outcome besides printing. Notices: `hint` for the missing-target hint and "Restart your shell…".
+- **Do:** split `execute` into a `run` that fills an `UpdateReport` as it goes, so a failure after the versions are known keeps them (D17); both modes call it, stderr identical. `refresh_global_skill` returns its plan and outcome besides printing. Notices: `hint` for the missing-target hint, "Restart your shell…" and, after a failed refresh, the command to run.
 - **Edge cases:** already latest → `ok: true, updated: false`, `artifact`/`bytes`/`sha256`/`skill` null; checksum mismatch → `ok: false`, both hashes, `error.code: update_failed`, binary untouched; refresh failure → `updated: true`, `skill.error` set, exit 0.
 - **Tests:** documents from constructed reports, one per edge case and one failed download; these are what `Exempt` names. Manual check with an installed copy in a throwaway `HOME`: the already-latest path before release.
 
@@ -419,8 +433,10 @@ J1.5 starts once J0.3 is merged. Rule if the order changes: one lane at a time o
 ### J6 — `wp install` packages and build
 - **Files:** `wp/install.rs`, `wp/install/build.rs`, `wp/lifecycle.rs`, `wp/lifecycle/json.rs`, `wp/install/tests.rs`, `tests/cli_json/wp.rs`.
 - **Do:** carry the inspected zips in `RunNotes` and print `packages` in plan and result, for `install` only (`skip_serializing_if` elsewhere, so other lifecycle documents do not change). For a build, list the declared plugin and variant with `source: "build"`; `version` and `file` are null when not built (dry run, or nothing to do). `build`: `BuildEngine::bind` has the finished `BuiltPackages` (`output()`, `packages()`), but `apply` drops them, so copy what the document needs in `bind` and hand it over through a new `Engine` method with an empty default, like `take_log_notes`. Reuse J3's body. Collect the build's warnings as J3 does.
-- **Tests:** zip, build, both, dry run; a build with J3's fixture on `Lab`; a failed build keeps its notices; exact documents of `activate` unchanged.
-- **Also:** a failed build holds the `reference` notice of J3; a build that finished and was then declined at the second question still reports the build.
+- **Tests:** zip, build, both, dry run; `source` for each `cache` value, `--repo`, `--from-repo`, and null for `--zip`; a finished build then declined, and refused without a terminal; a zip name with an ESC is raw in `file`; a build with J3's fixture on `Lab`; a failed build keeps its notices; exact documents of `activate` unchanged.
+- **`source`:** in plan and result, from the `BuildPackageRequest` that `source_text` shows; one function decides `cache` for both.
+- **Package warnings:** `file` raw in JSON; `file_text` (escaped) only in text and stderr. A notice's message, which starts with the file, stays escaped.
+- **Also:** a build that failed holds the `reference` notice of J3. A build that finished before the run was declined, refused or failed (second question, `bind`) is in the `aborted` or `error` document as the same `build`: `BuildEngine::bind` must keep it before `P::bind`, which can fail.
 
 ### J7 — Close the gate, final docs
 - **Files:** `main.rs`, `commands/json.rs`, `tests/cli_json/*`, `references/json.md`, README, `SKILL.md`, `CLAUDE.md`, this plan.

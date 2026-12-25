@@ -21,6 +21,17 @@ This crate produces the `apvm` binary. All heavy logic is delegated to [`apvm-co
 | `update`    | Download and install the latest APVM release                                |
 | `uninstall` | Remove the APVM binary from this system                                     |
 
+## JSON Output
+
+`--json` works on every command, before or after the subcommand: stdout holds one JSON document (`"schema": 1`), on success and on failure; progress, questions, warnings and `Error:` stay on stderr. Exit statuses do not change, except that a closed pipe never gives `141`. Without a terminal, a question is refused: pass `-y`.
+
+```sh
+apvm list --json | jq -r '.plugins[].name'
+apvm --json cache verify | jq -e '.error == null and .ok != false'
+```
+
+Rules, documents, `notices`, codes: [`references/json.md`](../../.claude/skills/apvm-cli/references/json.md).
+
 ## Build Command
 
 The `build` command is the primary command. It accepts a plugin name, a git reference, and optional flags.
@@ -489,9 +500,7 @@ Behavior:
   fails instead of asking (pass `-y` in scripts). It is refused while sites
   use the server unless `--cascade`, and refused (`inventory_changed`) when
   the server, its sites or their groups change while you answer.
-- `--json` (`list`, `show`, `defaults`) prints `{"schema": 1, …}` on stdout;
-  failures then print `{"schema": 1, "error": {"code", "message",
-  "problems"}}` too, with the stable codes of `apvm-sites`
+- [`--json`](#json-output) failures carry the stable codes of `apvm-sites`
   (`invalid_input`, `inventory_invalid`, `inventory_read_only`, …).
 - `test` (and `add`, unless `--no-test`) logs in through the system OpenSSH
   client (`BatchMode`, strict host keys, connections shared per server in

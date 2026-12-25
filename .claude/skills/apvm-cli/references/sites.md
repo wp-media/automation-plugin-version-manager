@@ -286,16 +286,17 @@ user and port (an IPv6 host is bracketed before a port). With no servers,
 - An unknown server, a server in use without `--cascade`, or a read-only
   inventory fails before asking.
 
-### `--json`
+### JSON of `server`
 
-`list`, `show` and `defaults` accept `--json` (stdout, `"schema": 1`); records
-appear as the inventory stores them (unset fields omitted).
+Every command takes `--json`: [json.md](json.md) has the rules, `notices` and the
+documents of the changes. Records appear as the inventory stores them (unset
+fields omitted).
 
 ```text
 apvm server list --json      → {"schema": 1, "servers": [{"id", "host", …, "sites": ["shop", …]}]}
 apvm server show <ID> --json → {"schema": 1, "server": {…, "sites": […]},
                                 "effective": {"user": {"value": "ubuntu", "source": "server"} | null, …}}
-apvm server defaults --json  → {"schema": 1, "defaults": {"ssh": {…}}}   (after a change: the new defaults)
+apvm server defaults --json  → {"schema": 1, "defaults": {"ssh": {…}}}   (after a change: the new defaults, and "changed": [field…])
 ```
 
 `effective` fields: `user`, `port`, `identity_file`, `known_hosts_file`,
@@ -498,10 +499,10 @@ Removed the lock of site 'shop'.
 - An unknown site fails before connecting (exit 1); probe and SSH
   failures exit 1 with their code.
 
-### `--json`
+### JSON of `site`
 
-`list` and `show` accept `--json` (stdout, `"schema": 1`); records appear as
-the inventory stores them (unset fields omitted; `wp_cli` as its token list,
+The documents of the reads ([the others](json.md#server-site-and-group)); records
+appear as the inventory stores them (unset fields omitted; `wp_cli` as its token list,
 `run_as`/`owner`/`ownership` as written; `wp_user` as `false` (no WordPress
 user) or the login, email or ID string).
 
@@ -738,7 +739,7 @@ nothing is removed: `group '<id>' changed while you were confirming; nothing
 was removed: run the command again` (`inventory_changed`). An unknown group
 or a read-only inventory fails before asking.
 
-### `--json`
+### JSON of `group`
 
 ```text
 apvm group list --json      → {"schema": 1, "groups": [{"id": "qa", "sites": ["shop", "api"], "notes": "…"}, …]}
@@ -859,7 +860,7 @@ variants of '<slug>' match: pro-de, pro-en`, `cannot read the variant
 markers of '<slug>' (exit <N>: <first stderr line>); its variant is
 unknown`).
 
-### `--json`
+### JSON of `wp list`
 
 ```json
 {
@@ -996,7 +997,7 @@ shop hello: run as root: l=$(find '/var/www/shop/wp-content/plugins/hello' ! -ty
 precaution: apvm never runs this as root; review it, then run it as root only while no process of another account can write there: stop PHP-FPM or the web server, cron/WP-Cron, and FTP/SFTP sessions of the site's users
 ```
 
-### `--json`
+### JSON of `wp status`
 
 ```json
 {
@@ -1028,7 +1029,7 @@ precaution: apvm never runs this as root; review it, then run it as root only wh
 is `null` for a failed site of a `--project`/`--all` query and for a
 plugin `--all` cannot select (its `file` shown when WP-CLI printed one).
 With `--ownership`, a row whose check ran also has `ownership` (the
-[ownership object](#--json-6)); why a check did not run is in `message`.
+[ownership object](#json-of-wp-ownership)); why a check did not run is in `message`.
 
 ### Exit codes
 
@@ -1157,7 +1158,7 @@ what they already changed, the command they stopped at (exit, stderr
 excerpt), what the site shows. Site lock warnings follow as `warn:
 <site>: …` lines.
 
-### `--json`
+### JSON of a change
 
 stdout holds one document (`"schema": 1`); a confirmation's plan and
 question go to stderr.
@@ -1175,7 +1176,7 @@ question go to stderr.
   plugin, command}], failure: {step, action, plugin, command, exit_code,
   stderr, observed} | null, switched_off, notes, warnings, ownership?}],
   warnings}], warnings, log}` (`ownership` only on an item with an
-  ownership check: [the object](#--json-6));
+  ownership check: [the object](#json-of-wp-ownership));
 - declined: `{schema, operation, dry_run: false, aborted: true, ok:
   true}`.
 
@@ -1436,7 +1437,8 @@ PLUGINS group): the zips', then the build's.
   variant). With `--json` those warnings go to stderr and into the
   document's top-level `warnings` (kinds `package_symlinks`,
   `package_several_plugin_files`, `package_ambiguous_variant`, with a
-  `file` field). The run log lists each package (`package <n>: --zip
+  `file` field; in [`notices`](json.md#notices) when the run fails before its
+  report). The run log lists each package (`package <n>: --zip
   '<file>' slug … variant … version … size … sha256 …`).
 - **Per site** (under its lock): every package is uploaded once to a
   private staging directory (`<remote_tmp_dir>/apvm.XXXXXXXXXX`, `0700`,
@@ -1583,7 +1585,7 @@ administrator command, then `precaution:`; `note:` for `mirror-root`.
 Other commands' ownership checks (before a removal, after an install)
 show the same lines.
 
-### `--json`
+### JSON of `wp ownership`
 
 The lifecycle result document; each checked item has:
 
@@ -1702,7 +1704,7 @@ Error: 1 of 3 sites exited non-zero; 1 of 3 sites not run
 `  | ` = stdout, `  ! ` = stderr, `  … stdout was cut at the transport's
 limit` (8 MiB stdout, 1 MiB stderr), `  warn:` = the site's warnings.
 
-### `--json`
+### JSON of `wp run`
 
 `{schema: 1, operation: "run", command: [arg], classification:
 "read-only"|"may-write", ok, exit, sites: [{site, exit, ok, stdout,
@@ -1759,7 +1761,8 @@ line; the run goes on. `HOME` decides where `~/.apvm` is.
 | 3 | — | — | nothing not met, but something could not be checked | — | — |
 | 1–254, 255 | — | — | — | — | one site: WP-CLI's own status (its 255 arrives as 254); 255 = apvm could not run it, or did not see it end (it may have run in part) |
 
-`141`: the reader of apvm's output went away (`apvm wp list … | head -1`).
+A reader of stdout that goes away (`apvm wp list … | head -1`) does not change
+these statuses.
 
 ## All error codes
 

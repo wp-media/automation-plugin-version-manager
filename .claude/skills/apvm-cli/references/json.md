@@ -1,0 +1,345 @@
+# apvm `--json` — documents, codes and exit statuses
+
+With `--json`, every apvm command prints **one JSON document on stdout**, on
+success and on failure. This file holds the rules and the documents of every
+command that does not reach sites; [sites.md](sites.md) holds those of `wp` and
+of the inventory's reads.
+
+| Looking for | Go to |
+|---|---|
+| Rules, checking success | [Rules](#rules), [Examples](#examples) |
+| `error`, `aborted`, codes, exit statuses | [Failures and refusals](#failures-and-refusals) |
+| Warnings and advice | [`notices`](#notices) |
+| `build` | [build](#build) |
+| `list`, `info` | [list and info](#list-and-info) |
+| `cache …` | [cache](#cache) |
+| `config …` | [config](#config) |
+| `server …`, `site …`, `group …` | [server, site and group](#server-site-and-group) |
+| `wp …` | [wp](#wp) |
+| `skill …`, `update`, `uninstall` | [skill, update and uninstall](#skill-update-and-uninstall) |
+| `--help`, `--version` | [Help and version](#help-and-version) |
+
+## Rules
+
+- `--json` is global: it works before or after the subcommand. For `apvm wp
+  run` it goes before `--`; after it, it is WP-CLI's.
+- Every document starts with `"schema": 1`. Schema 1 only gains fields: ignore
+  the ones you do not know.
+- stderr keeps the progress, questions, warnings and `Error: …` lines. Do not
+  parse it: the document has everything but progress, the questions with the
+  plan shown before them, and the "update available" notice.
+- Exit statuses are those of the text output, except that a reader that closes
+  stdout or stderr never changes them (no `141`).
+- `null` means unknown or not applicable. The documents below always have
+  every key unless said otherwise; inventory records omit unset fields, and the
+  older `wp` documents some keys ([sites.md](sites.md)): treat a missing key as
+  `null`.
+- `ok` exists only where part of the work can fail; `false` goes with a
+  non-zero exit status.
+- Sizes are bytes unless the name says otherwise (`tmp_free_kib`), times RFC
+  3339. Bytes that are not UTF-8 become `U+FFFD`.
+- Escape text before showing it on a terminal: names, versions, paths and `wp
+  run` output are raw. Not exact, as control characters may be escaped already
+  and long values cut: sentences (`message`,
+  `reference.description`, `holder`, a step's `text`) and excerpts of a site's
+  output (`failure.stderr`, `php_notices`, ownership `entries`, the paths in
+  `login`). A `message` may have several lines.
+- Questions are asked on stderr, and only on a terminal. Without one, pass
+  `-y`, or `--trust-fork` for the code of a build; else the command is refused
+  (`confirmation_required`, `not_approved`). This includes `cache clear` and
+  `uninstall`, which in text mode read a piped answer.
+- A stored token is always masked, and the documents of a failed `config`
+  command never repeat what was typed.
+
+Limits:
+
+- A crash (a bug, exit 101) or a signal gives no document. An empty or cut
+  stdout (such as a full disk) is not valid JSON, even with exit 0.
+- `apvm help <cmd> --json` is an argument error: use `apvm <cmd> --help --json`.
+- `wp is-installed` and `is-active` refuse `--json` with `--quiet`.
+- A `wp` change that ends before its report (refused, declined, failed build)
+  does not hold the plan: get it with `--dry-run --json`.
+- A secret typed outside `config` (`apvm <secret>`), or as the value of
+  `config set cache-dir`, is shown like any other text.
+
+## Examples
+
+```sh
+# Did it work? Keep the exit status; the document says what happened.
+status=0; doc=$(apvm wp list -g qa --json) || status=$?
+# The same from the document alone (fails on an empty one too):
+jq -e '.error == null and .ok != false' <<<"$doc" >/dev/null
+# A declined question also passes: test .aborted when that matters.
+
+jq -r '.error | select(. != null) | "\(.code): \(.message)"' <<<"$doc"
+jq -r '.notices[]? | "\(.kind): \(.message)"' <<<"$doc"
+```
+
+## Failures and refusals
+
+```text
+error    {error: {code, message, problems: [{location, message}]}}
+aborted  {operation, aborted: true, ok: true}
+```
+
+- `error`: the command failed or was refused before it had a result to report.
+  `location` names the flag or argument, or the place in a file; `problems` may
+  be empty. What to do is in `message` or a [`hint`](#notices); for connection
+  tests in `error.remedies`.
+- `aborted`: you declined a question; nothing changed, exit 0. `operation` is
+  `cache clear`, `server remove`, `site remove`, `site unlock`, `group remove`
+  or `uninstall`; for `wp` commands the bare name (`install`, `run`), with
+  `dry_run: false` too, except `run`.
+- Both also have [`build`](#wp) when a `wp install` ended after its build finished.
+- A command that has results to report prints its own document with
+  `"ok": false` instead, the causes in the fields named in its section.
+
+| Exit | With `--json` |
+|---|---|
+| 0 | done; `aborted`; help, version |
+| 1 | `error`, or `ok: false` |
+| 2 | argument errors (`invalid_input`), a missing subcommand included; for `wp status`, `is-installed` and `is-active`, any refusal before connecting |
+| 3 | `wp status`, `is-installed`, `is-active`: something could not be checked |
+| 1–254, 255 | `wp run` on one site: WP-CLI's status; 255: apvm could not run it or see it end |
+
+Per `wp` command: [all exit codes](sites.md#all-exit-codes).
+
+| Code | When |
+|---|---|
+| `invalid_input` | arguments, unknown plugin or git reference, an unusable `--repo` or `--from-repo`, a private repository without a token, config file not readable or not valid, no home directory |
+| `confirmation_required` | a question, no terminal and no `-y` |
+| `not_approved` | the code to build was not approved |
+| `build_failed`, `build_timed_out` | the build failed, or passed its time limit |
+| `cache_failed`, `config_failed`, `skill_failed`, `update_failed`, `uninstall_failed` | any other failure of that command |
+| `internal_error` | should not happen |
+
+Codes of the inventory, SSH and sites: [all error codes](sites.md#all-error-codes).
+
+## `notices`
+
+Any document may end with `notices: [{kind, message}]`: warnings and advice it
+has no other field for. They come with success too and do not mean a problem.
+The key is absent when there are none.
+
+| Kind | From | Says |
+|---|---|---|
+| `hint` | any | what to do next: a remedy, `diagnose: …`, `recover: …` |
+| `version_ignored` | `build`, `wp install` | `--ver` has no effect for this plugin |
+| `variants_ignored`, `output_ignored` | `build` | `--variants` or the output directory has no effect |
+| `build` | `build`, `wp install` | a warning of the build or of its cache |
+| `reference` | `build`, `wp install` | the text's `Reference:` line without its label (`PR #12 (branch: x) @ a1b2c3d`), when the reference was resolved but no build finished |
+| `unknown_token_prefix` | `config set` | the token does not look like a GitHub token (it is saved) |
+| `config_exposed` | `config set`, `unset` | other users may read the file that holds the token |
+| `relative_path` | `server add`, `edit`, `defaults` | a path that depends on the current directory was saved |
+| `mirror_root_deprecated` | `site add`, `edit`, `show`, `wp ownership` | `mirror-root` acts as `mirror` |
+| `saved_untested` | `server add`, `site add` | saved although its test failed |
+| `inventory_read_only` | `server`, `site`, `group`, `wp` | the inventory is from a newer apvm |
+| `lock_holder` | `site unlock` | who held the lock shown, when `holder` does not say it |
+| `run_log` | `wp` commands with a dry run | path of the log of a run that failed before its report |
+| `run_log_unavailable`, `run_log_incomplete` | `wp` | the log could not be started, or written whole |
+| `targets` | `wp` | about the selected sites (a group without sites, one install twice) |
+| `package_symlinks`, `package_several_plugin_files`, `package_ambiguous_variant` | `wp install` | about a `--zip`; the message starts with its file |
+| `outside_git` | `skill install` | the project directory is not in a git repository |
+
+`wp` reports hold their warnings in their own `warnings`, never twice.
+`version_ignored`, `targets` and `package_*` are therefore notices only when
+there is no report (`error`, `aborted`).
+
+## build
+
+`apvm build …` and `--warm-cache`:
+
+```text
+{operation: "build"|"warm_cache", plugin,
+ reference: {input, kind: "pull_request"|"branch"|"tag"|"commit"|"release",
+             value: str, description,
+             fork: {head_repo: str|null, head_label: str|null, trusted_owner: bool}|null},
+ commit: str|null, commit_short: str|null, branch, version,
+ version_override: {file, from, to, sites: [str]}|null,
+ variants: [id], output_dir: str|null,
+ artifacts: [{variant: id|null, filename, path, size, origin: "built"|"cache"|"downloaded"}],
+ local: {repo_dir, uncommitted: bool}|null, from_repo: "owner/repo"|null}
+```
+
+- `input` is the reference as typed, trimmed and without the `#` of `#123`.
+  `description` is that of the text output, without the commit
+  (`PR #12 (branch: x)`, `tag 'v1.0'`).
+- `value` is always text: `"123"` for a pull request, else the name, tag or SHA.
+- `branch` is a label: `tag/<tag>`, `commit/<sha7>` or `release/<tag>` when no
+  branch was built, `owner:branch` for a fork.
+- `commit` and `commit_short` are `null` for a release.
+- `version_override` is `null` when nothing was rewritten: no `--ver`, the same
+  version, or artifacts from the cache.
+- `variants` are those delivered; `[]`, and `variant: null`, for a plugin
+  without variants.
+- With `--warm-cache`, `output_dir` is `null` and the paths are in the cache.
+- `local` is set with `--repo`, `from_repo` with `--from-repo`.
+
+## list and info
+
+```text
+list  {plugins: [{name, owner, repo, private: bool}]}
+info  {plugin: {name, repo_url, owner, repo, default_branch, private: bool, slugs: [str]},
+       version: {requirement: "required"|"embedded"|"optional", default: str|null},
+       variants: [{id, name, description, default: bool, slug: str|null,
+                   marker: {path, needle}|null}],
+       family: {conflicts_when_active: bool, shared_data: bool}|null,
+       tools: [{name, required: bool, install_commands: [str]}]}
+```
+
+## cache
+
+`report` (`issues` for `verify`) is `null` when there is no cache yet.
+
+```text
+info    {cache_dir, report: {total_bytes, builds_bytes, releases_bytes, build_count, release_count,
+                             file_count, database_bytes, oldest_build: time|null, newest_build: time|null,
+                             projects: [{project, builds_bytes, releases_bytes,
+                                         build_count, release_count}]}|null}
+clean, clear
+        {cache_dir, report: {dry_run: bool, builds_deleted, releases_deleted, bytes_freed,
+                             failures: [str]}|null}
+gc      {cache_dir, report: {stale_build_rows, stale_release_rows, orphan_dirs_removed,
+                             orphan_bytes_removed, stale_temp_files_removed, damaged_artifacts,
+                             damaged_bytes_removed, failures: [str]}|null}
+verify  {ok, cache_dir, check: "size"|"checksum",
+         issues: [{project, filename, path,
+                   problem: {kind: "missing"|"size_mismatch"|"checksum_mismatch"|
+                                   "unreadable"|"invalid_record",
+                             expected, actual, details}}]|null,
+         remedies: [str]}
+repair  {cache_dir, report: {outcome: "healthy"|"rebuilt"|"recovered",
+                             quarantined_database: path|null, builds_adopted, artifacts_adopted,
+                             entries_skipped, orphan_release_dirs}|null}
+```
+
+- `failures` lists what could not be removed; the exit status is still 0. What
+  to do about them, and about `orphan_release_dirs`, is a `hint`.
+- `verify` with issues: `ok: false`, exit 1. `expected` and `actual` are
+  numbers for `size_mismatch`, SHA-256 text for `checksum_mismatch`, else
+  `null`; `details` is text for the last two kinds, else `null`.
+
+## config
+
+```text
+config        {config_file, exists: bool, settings: [Setting]}
+config get    Setting's fields
+config set    Setting's fields
+config unset  Setting's fields (now the default) + {was_set: bool, config_file_removed: bool}
+config path   {config_file, exists: bool}
+
+Setting = {key, value: str|null, source: "file"|"default", masked: bool}
+```
+
+`value` is text (`"true"` for `cache`), `null` for a token that is not set;
+`masked` is `true` only when `value` is a masked token. As
+in text, `APVM_CACHE_DIR` and `GITHUB_TOKEN` are not taken into account.
+
+## server, site and group
+
+Reads and tests: [server](sites.md#json-of-server), [site](sites.md#json-of-site),
+[group](sites.md#json-of-group),
+[`server test`, `site test`](sites.md#connection-tests--server-test-site-test-and-add).
+The records below are the ones `show` prints (`server`, `site`, `group`).
+
+```text
+server add       {ok, added: bool, server, test: <item of `server test`>|null}
+server edit      {changed: [field], server}
+server remove    {removed: {server: id, sites: [id], groups: [id]}}
+server defaults  {defaults, changed: [field] (only after a change)}
+site add         {ok, added: bool, site, joined: [group id], test: <item of `site test`>|null}
+site edit        {changed: [field], site, joined: [group id]}
+site remove      {removed: {site: id, groups: [id]}}
+site unlock      {ok, site: id, outcome: "no_lock"|"removed"|"already_gone"|"changed"|"not_ours",
+                  holder: str|null}
+group add        {group}
+group edit       {changed: [field], added: [site id], removed: [site id], group}
+group remove     {removed: {group: id, sites: [id]}}
+```
+
+- `add`: a failed test that is not saved anyway gives `ok: false, added: false`
+  and exit 1, the reason in `test.error`; the record is the one asked for, and
+  `joined` and its `groups` or `sites` are `[]`. `test` is `null` with `--no-test`.
+- `changed` has the names of the flags, as `--unset` takes them (`wp-cli`), plus
+  `groups` for a site that joined some and `sites` for a group; `[]` when nothing
+  changed.
+- `group remove`: `sites` are those it listed; they stay in the inventory.
+- `server remove`: `groups` are those the removed sites were in.
+- `site unlock`: `holder` is who held the lock shown, `null` for `no_lock`.
+  `changed` (another run took the lock) and `not_ours` give `ok: false` and exit
+  1, nothing removed; for `changed`, `holder` is the current one (`null` if it
+  could not be read) and the one shown first is the `lock_holder` notice.
+
+## wp
+
+| Command | Document |
+|---|---|
+| `list` | [sites.md](sites.md#json-of-wp-list) |
+| `status`, `is-installed`, `is-active` | [sites.md](sites.md#json-of-wp-status) |
+| `install`, `activate`, `deactivate`, `uninstall`, `reset`, `delete`, `ownership`: dry run, result, declined | [sites.md](sites.md#json-of-a-change) |
+| `ownership` of an item or row | [sites.md](sites.md#json-of-wp-ownership) |
+| `run` | [sites.md](sites.md#json-of-wp-run) |
+
+Dry run and result of `install` also have:
+
+```text
+packages: [{plugin: slug, variant: str|null, variant_known: bool|null, version: str|null,
+            file: str|null, source: "zip"|"build"}]
+source:   {plugin, variants: [id], input, version: str|null,
+           cache: "when_possible"|"bypassed"|"never",
+           local: {repo_dir, uncommitted: bool}|null, from_repo: "owner/repo"|null}|null
+build:    {…the fields of `build` above, without operation and output_dir}|null
+```
+
+- `source` is the build asked for, `null` with `--zip` only: `variants` and
+  `version` as given (`[]` and `null` when not), `input` as in `reference`,
+  `cache` `bypassed` with `--no-cache` and `never` with `--repo` or `--from-repo`.
+- `build` is `null` until it finished (dry run, no site needs it). An `aborted` or
+  `error` document has the key only after it finished. The `path` of its
+  artifacts is `null`: the zips are temporary.
+- `file` is the `--zip` path, or a built zip's file name. `file` and `version` are
+  `null` until built; `version` also for a zip without a `Version` header.
+- `variant_known` is `false` when a zip's variant cannot be told, `null` for a
+  plugin without variants; `variant` is then `null`.
+
+## skill, update and uninstall
+
+```text
+skill install    {ok, scope: "project"|"global", version, files: [{path, bytes}],
+                  targets: [{target: "claude"|"agents", path, outcome: "installed"|"failed",
+                             error: str|null}]}
+skill uninstall  {ok, scope: "project"|"global",
+                  targets: [{target, path, outcome: "removed"|"not_installed"|"failed",
+                             error: str|null}]}
+update           {ok, current, latest, updated: bool, artifact, bytes,
+                  sha256: {expected, actual}|null,
+                  skill: {refreshed: [{target, path}], skipped: [{target, path, reason}],
+                          error: str|null}|null,
+                  error: {code, message, problems}|null}
+uninstall        {ok, version, binary, bin_dir_removed: bool, config_dir_kept: path,
+                  skills: [{targets: [target], path, outcome: "removed"|"not_installed"|"failed",
+                            error: str|null}],
+                  error: {code, message, problems}|null}
+```
+
+- `skill`: one failed target gives `ok: false` and exit 1; the others are done.
+- `update`: fields of steps not reached are `null`, so already up to date is
+  `ok: true, updated: false`. A failure after the versions are known keeps them
+  (`ok: false`, `error`); before that it is an `error` document. After an update
+  `skill` is an object, with empty lists when no global skill is installed. A
+  failed refresh does not fail the update: `refreshed: []`, the reason in
+  `skill.error`, the command to run in a `hint`.
+- `uninstall`: a skill that could not be removed does not fail it; a binary that
+  could not be removed does (`ok: false`, `error`), with the skills already
+  removed listed.
+
+## Help and version
+
+```text
+--version  {name: "apvm", version, authors: str}
+--help     {help: {command: "apvm cache", requires_subcommand: bool, subcommands: [name], text}}
+```
+
+`requires_subcommand: false` with `subcommands` is a command that also runs
+alone (`apvm config`). To list every command, follow `subcommands` from
+`apvm --help --json`.

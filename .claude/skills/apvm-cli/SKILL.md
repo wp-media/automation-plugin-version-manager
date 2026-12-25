@@ -23,6 +23,10 @@ Binary path (after install): `~/.apvm/bin/apvm`. Version in this repo: **3.5.0**
 
 - **`--verbose`** (also `--verbose` after the subcommand) — show full command
   output instead of the spinner. Applies to every subcommand.
+- **`--json`** — one JSON document on stdout instead of text, on success and on
+  failure, for every command; progress, questions, warnings and `Error:` stay
+  on stderr. Check the exit status, then `.error`, `.ok` and `.notices`.
+  Documents, codes, `jq` examples: [references/json.md](references/json.md).
 - **`--version` / `-V`** — print version, supported on every subcommand.
 - **`NO_COLOR=<non-empty>`** — disable ANSI colors (`https://no-color.org`;
   an empty `NO_COLOR=` does not count). Colors are also auto-disabled per
@@ -33,7 +37,8 @@ Binary path (after install): `~/.apvm/bin/apvm`. Version in this repo: **3.5.0**
   the reader of apvm's output went away (`apvm list | head -1`): apvm stops
   quietly — like a process killed by SIGPIPE — after cleaning up. A command
   that had already failed keeps `1`; `apvm cache` subcommands write their
-  output best-effort and finish regardless. `apvm wp status|is-*` differ:
+  output best-effort and finish regardless, as do `server`, `site`, `group`,
+  `wp` and every command with `--json`. `apvm wp status|is-*` differ:
   `1` only "not met", `2` any refusal, `3` undetermined.
 - Typed values shown back in output or errors (project, git ref, version,
   variants, slug, target ids) are escaped (control and invisible characters
@@ -761,7 +766,7 @@ identity (see the probe under `apvm site`). Full reference:
   plain query; `plugin` `null` for a failed site's single row and a plugin
   `--all` cannot select; `code` `expectation_not_met`, `undetermined` or
   the site's failure code; `ownership` only on rows whose check ran:
-  the [ownership object](references/sites.md#--json-6)).
+  the [ownership object](references/sites.md#json-of-wp-ownership)).
 
 - **Activate / deactivate** (plan → confirm → apply → verify → report;
   each site under its site lock, `--lock-wait` seconds, default 60, then
@@ -882,7 +887,7 @@ identity (see the probe under `apvm site`). Full reference:
   declined: `Aborted. Nothing changed.` (exit 0). **Exit:** 0 every item
   done/no-op/skipped; 1 anything blocked/failed/unknown, a failed site,
   refused input; 2 clap errors. `--json`: schema 1 (dry run, result or
-  `aborted`; [reference](references/sites.md#--json-5)); an item with an
+  `aborted`; [reference](references/sites.md#json-of-a-change)); an item with an
   ownership check also has `ownership` (the ownership object).
 - **Ownership** (`apvm wp ownership`, plan §6.8; each site under its
   lock; nothing asks): every entry must be the plugins directory's
@@ -1135,6 +1140,7 @@ token never breaks a public build's clone.
 | `… the store database in <dir> is missing, empty or half-repaired (N re-indexable build(s) on disk)` | The DB was deleted or truncated while cached files remain, or a repair was interrupted. `apvm cache repair` rebuilds it from the builds on disk; `gc`, `clean` and builds refuse to write until then. |
 | `⚠ the artifact cache at <dir> needs repair: … This run neither reads nor writes the cache …` (during `build`) | The cache DB is corrupt (or lost while builds remain); the build still succeeds, uncached. Run `apvm cache repair` (the warning also names the Node equivalent, `apvm.cache().repair()`); builds cache again from then on. |
 | `⚠ this build could not be stored in the artifact cache (…); it is not cached` (also `this release download …`) | Writing to the cache failed (disk full, permissions, a replaced database). The output is still delivered; only caching was skipped. Check the reason, then `apvm cache verify` / `apvm cache gc` — or `apvm cache repair` when the reason says the database is corrupt or malformed. |
+| `⚠ this build is only partly in the artifact cache; removed from it meanwhile: …` (also `this release download …`) | The named files left the cache, or were changed there, during the run (e.g. a cache clean in another process). The output is complete; the next build that needs them makes them again. If builds of a single variant keep rebuilding, run `apvm cache gc`. |
 | `⚠ the artifact cache at <dir> is unavailable: …` (during `build`) | The cache dir cannot be used (permissions, a file in the path, someone else's data, a newer apvm's DB). The build still succeeds, uncached. Fix or re-point the cache dir (see the next rows). |
 | `… refusing to use <dir> as an artifact store: it is not an apvm cache, yet already contains '<entry>' …` | The cache dir holds other data: anything at all when a cache would be created there, or store-shaped dirs without apvm's `.apvm.lock` file (whatever `apvm.db` holds). Nothing was changed. Point the cache at a new or empty directory (source: `APVM_CACHE_DIR` if set, else config `cache-dir`, else `~/.apvm/cache`). |
 | `Error: IO error: cannot access cache directory '<path>': …` / `… is a symbolic link to a missing target` | `<path>` is the effective cache dir (as above). One of its components is a regular file, a parent can't be traversed, or the dir is a dangling symlink. Fix or re-point it — note `apvm config get cache-dir` shows the config/default only, not `APVM_CACHE_DIR`. On Windows such a path may just print "Cache is empty". |
@@ -1210,6 +1216,8 @@ apvm cache verify           # integrity check (exits 1 on issues)
 
 - [references/git-refs.md](references/git-refs.md) — full git reference format
   guide (auto-detection, explicit prefixes, `tag:` / `release:` keyword refs).
+- [references/json.md](references/json.md) — `--json`: rules, every command's
+  document, `notices`, codes and exit statuses.
 - [references/sites.md](references/sites.md) — setup (requirements,
   sudoers recipes, the WordPress user, multisite, OPcache), the site
   inventory, `apvm server`, `apvm site` (incl. `unlock`), `apvm group`,
