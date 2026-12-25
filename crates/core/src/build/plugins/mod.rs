@@ -912,7 +912,10 @@ pub trait Builder: Send + Sync {
 ///  */
 /// ```
 ///
-/// This function parses the header and extracts the version.
+/// The first `Version:` line (any case) that starts in the first 8KB and holds
+/// a valid version wins, as located by the same parser that
+/// [`rewrite_wordpress_plugin_version`] uses. Bytes that are not UTF-8 are
+/// tolerated.
 ///
 /// # Arguments
 ///
@@ -921,8 +924,8 @@ pub trait Builder: Send + Sync {
 /// # Returns
 ///
 /// * `Ok(Some(version))` - Version found in header
-/// * `Ok(None)` - No version header found
-/// * `Err(_)` - File not found or I/O error
+/// * `Ok(None)` - No version header found, or the file does not exist
+/// * `Err(_)` - The file exists but could not be read
 ///
 /// # Example
 ///
@@ -941,9 +944,8 @@ pub fn detect_wordpress_plugin_version(php_file: &Path) -> Result<Option<String>
     use std::fs;
     use std::io::ErrorKind;
 
-    // Read the file (WordPress checks first 8KB)
-    let content = match fs::read_to_string(php_file) {
-        Ok(c) => c,
+    let bytes = match fs::read(php_file) {
+        Ok(bytes) => bytes,
         Err(e) if e.kind() == ErrorKind::NotFound => {
             tracing::debug!("Plugin file not found: {}", php_file.display());
             return Ok(None);
@@ -956,42 +958,14 @@ pub fn detect_wordpress_plugin_version(php_file: &Path) -> Result<Option<String>
         }
     };
 
-    // WordPress only checks first 8KB for headers
-    let header_section = if content.len() > 8192 {
-        &content[..8192]
-    } else {
-        &content
-    };
-
-    // Look for "Version:" line (case-insensitive, allows various spacing)
-    // Matches: "Version: 1.2.3", "Version:1.2.3", " * Version: 1.2.3"
-    for line in header_section.lines() {
-        let line = line.trim();
-
-        // Skip if line doesn't contain "version" (case-insensitive quick check)
-        if !line.to_lowercase().contains("version") {
-            continue;
-        }
-
-        // Try to extract version after "Version:"
-        // Handle both "Version: X.Y.Z" and "* Version: X.Y.Z" formats
-        if let Some(rest) = line
-            .strip_prefix("*")
-            .map(|s| s.trim())
-            .unwrap_or(line)
-            .strip_prefix("Version:")
-            .or_else(|| line.strip_prefix("version:"))
-        {
-            let version = rest.trim();
-            if !version.is_empty() && is_valid_version(version) {
-                tracing::debug!("Detected version '{}' from {}", version, php_file.display());
-                return Ok(Some(version.to_string()));
-            }
-        }
+    // Lossy is fine here: the text is only searched, never written back.
+    let content = String::from_utf8_lossy(&bytes);
+    let version = find_header_version_span(&content).map(|(_, version)| version);
+    match &version {
+        Some(v) => tracing::debug!("Detected version '{}' from {}", v, php_file.display()),
+        None => tracing::debug!("No version found in {}", php_file.display()),
     }
-
-    tracing::debug!("No version found in {}", php_file.display());
-    Ok(None)
+    Ok(version)
 }
 
 /// Check if a string looks like a valid semantic version.
@@ -1487,6 +1461,100 @@ mod tests {
 
         let version = detect_wordpress_plugin_version(&file).unwrap();
         assert_eq!(version, None);
+    }
+
+    /// Bytes WordPress reads when it looks for plugin headers.
+    const HEADER_LIMIT: usize = 8192;
+
+    /// Run [`detect_wordpress_plugin_version`] on a file holding `content`.
+    fn detect_in(content: impl AsRef<[u8]>) -> Option<String> {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("plugin.php");
+        std::fs::write(&file, content).unwrap();
+        detect_wordpress_plugin_version(&file).unwrap()
+    }
+
+    /// `head` followed by one comment line without its newline, exactly `len`
+    /// bytes in total.
+    fn padded_to(head: &str, len: usize) -> String {
+        let mut content = format!("{head}// ");
+        content.push_str(&"x".repeat(len - content.len()));
+        content
+    }
+
+    #[test]
+    fn detect_survives_a_multibyte_char_across_the_header_limit() {
+        // `é` takes bytes 8191 and 8192, so 8192 is not a char boundary.
+        let with_version = padded_to("<?php\n * Version: 1.2.3\n", HEADER_LIMIT - 1) + "é\n";
+        assert!(!with_version.is_char_boundary(HEADER_LIMIT));
+        assert_eq!(detect_in(with_version).as_deref(), Some("1.2.3"));
+
+        let without_version = padded_to("<?php\n", HEADER_LIMIT - 1) + "é\n";
+        assert_eq!(detect_in(without_version), None);
+    }
+
+    #[test]
+    fn detect_reads_a_version_line_that_crosses_the_header_limit_whole() {
+        // The limit falls inside the value, right after `1.2`.
+        let line = " * Version: 1.2.3\n";
+        let before_limit = " * Version: 1.2".len();
+        let content = padded_to("<?php\n", HEADER_LIMIT - before_limit - 1) + "\n" + line;
+        assert!(content[..HEADER_LIMIT].ends_with("Version: 1.2"));
+        assert_eq!(detect_in(content).as_deref(), Some("1.2.3"));
+    }
+
+    #[test]
+    fn detect_finds_a_version_line_that_starts_at_the_last_byte_before_the_header_limit() {
+        let content = padded_to("<?php\n", HEADER_LIMIT - 2) + "\nVersion: 1.2.3\n";
+        assert_eq!(content.find("Version:"), Some(HEADER_LIMIT - 1));
+        assert_eq!(detect_in(content).as_deref(), Some("1.2.3"));
+    }
+
+    #[test]
+    fn detect_ignores_a_version_line_that_starts_at_the_header_limit() {
+        let content = padded_to("<?php\n", HEADER_LIMIT - 1) + "\n * Version: 9.9.9\n";
+        assert_eq!(detect_in(content), None);
+    }
+
+    #[test]
+    fn detect_accepts_non_utf8_bytes() {
+        // 0xE9 is `é` in Latin-1 and invalid on its own in UTF-8.
+        let content = b"<?php\n * Author: Andr\xE9\n * Version: 1.2.3\n// caf\xE9\n";
+        assert_eq!(detect_in(content).as_deref(), Some("1.2.3"));
+    }
+
+    #[test]
+    fn detect_matches_the_version_key_in_any_case() {
+        assert_eq!(
+            detect_in("<?php\n * VERSION: 1.2.3\n").as_deref(),
+            Some("1.2.3")
+        );
+    }
+
+    #[test]
+    fn detect_handles_crlf_line_endings() {
+        let content = "<?php\r\n/**\r\n * Version: 1.2.3\r\n */\r\n";
+        assert_eq!(detect_in(content).as_deref(), Some("1.2.3"));
+    }
+
+    #[test]
+    fn detect_takes_the_first_version_line() {
+        let content = "<?php\n * Version: 1.0 beta\n * Version: 2.0\n";
+        assert_eq!(detect_in(content).as_deref(), Some("1.0"));
+    }
+
+    #[test]
+    fn detect_reports_a_read_error_with_the_file_path() {
+        // A directory exists but cannot be read as a file.
+        let dir = TempDir::new().unwrap();
+        let message = detect_wordpress_plugin_version(dir.path())
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("Failed to read plugin file"), "{message}");
+        assert!(
+            message.contains(&dir.path().display().to_string()),
+            "{message}"
+        );
     }
 
     // =========================================================================
