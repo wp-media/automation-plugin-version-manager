@@ -112,11 +112,11 @@ pub(crate) fn inspect(base_dir: &Path) -> Result<StoreState> {
 }
 
 /// The first entry of `base_dir` that makes it occupied: anything but the
-/// store's own files (`.apvm.lock`, `apvm.db` and its sidecars, kept copies
-/// and repair marker) and operating-system metadata files. `None` for a
-/// vacant or missing directory. A store is only ever created in a vacant
-/// one: in a shared directory, `gc` could later delete store-shaped data
-/// someone else puts there.
+/// store's own files (`.apvm.lock`, `.apvm-locks`, `apvm.db` and its
+/// sidecars, kept copies and repair marker) and operating-system metadata
+/// files. `None` for a vacant or missing directory. A store is only ever
+/// created in a vacant one: in a shared directory, `gc` could later delete
+/// store-shaped data someone else puts there.
 ///
 /// # Errors
 ///
@@ -142,8 +142,9 @@ pub(crate) fn first_occupant(base_dir: &Path) -> Result<Option<String>> {
 /// Whether `name`, at a store's root, leaves the directory vacant: one of
 /// the store's own files, or an operating-system metadata file.
 fn is_incidental(name: &str) -> bool {
-    const OWN: [&str; 6] = [
+    const OWN: [&str; 7] = [
         paths::LOCK_FILE_NAME,
+        paths::BUILD_LOCKS_DIR,
         paths::DB_FILE_NAME,
         "apvm.db-wal",
         "apvm.db-shm",

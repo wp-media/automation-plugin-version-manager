@@ -4,6 +4,7 @@
 //!
 //! ```text
 //! {base_dir}/apvm.db                                  ← all metadata (SQLite)
+//! {base_dir}/.apvm-locks/                             ← build locks (empty files)
 //! {base_dir}/{project}/commits/{version}/{commit}/    ← build artifact files
 //! {base_dir}/{project}/releases/{tag_dir}/            ← release asset files
 //! ```
@@ -40,6 +41,10 @@ pub(crate) const REPAIR_MARKER_NAME: &str = "apvm.db.repairing";
 
 /// Filename of the advisory lock taken by mutating operations.
 pub(crate) const LOCK_FILE_NAME: &str = ".apvm.lock";
+
+/// Directory (at the store's root) holding the build locks. The leading dot
+/// keeps it from ever being a project, so no walk enters it.
+pub(crate) const BUILD_LOCKS_DIR: &str = ".apvm-locks";
 
 /// Directory (under a project) holding builds, bucketed by version.
 pub(crate) const COMMITS_DIR: &str = "commits";
