@@ -1,14 +1,23 @@
 //! Time limits of a build: what a request asks for ([`BuildLimits`]) and how
-//! work is stopped at its limit ([`within`]).
+//! work is stopped at its limit: a step by [`within`], the whole build by
+//! [`within_unless_paused`], whose clock ([`WaitClock`]) can stand still.
 //!
 //! Dropping work is what stops it: that kills the processes it started and
 //! removes its temporary workspace. Work already handed to a blocking thread
 //! (cache lookups and writes) ends on its own, without touching the output
 //! directory.
 
+use std::pin::pin;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::task::Poll;
 use std::time::Duration;
 
+use tokio::time::Instant;
+
 use crate::error::{Error, Result};
+
+#[cfg(test)]
+mod pause_tests;
 
 /// How long a build or warm may take
 /// ([`BuildRequest::limits`](crate::BuildRequest::limits),
@@ -108,7 +117,8 @@ impl BuildLimits {
 /// # Arguments
 ///
 /// * `limit` - The longest time `work` may take
-/// * `step` - The step's name for the error; `None` for the whole build
+/// * `step` - The step's name for the error; a whole build has none, and is
+///   limited by [`within_unless_paused`]
 /// * `work` - What to run
 ///
 /// # Errors
@@ -138,6 +148,148 @@ pub(crate) fn within<T>(
                 step: step.map(str::to_string),
             }),
         }
+    }
+}
+
+/// The clock of one call's build limit ([`within_unless_paused`]): it can
+/// stand still ([`Self::pause`]) while the build only waits for others.
+///
+/// One per call, handed down as a parameter: calls sharing one would pause
+/// each other. Only the limited work itself may pause it: the limit learns of
+/// a change when it polls the work, so a guard held outside of it would be
+/// noticed at the next wake-up only. That both are borrowed keeps them out of
+/// spawned tasks; the rest is up to the caller.
+#[derive(Debug, Default)]
+pub(crate) struct WaitClock(Mutex<Pauses>);
+
+/// What a [`WaitClock`] knows. It stands still while `guards` is above zero.
+#[derive(Debug, Default)]
+struct Pauses {
+    /// The [`PauseGuard`]s alive.
+    guards: usize,
+    /// When the pause under way began: with the first of `guards`.
+    since: Option<Instant>,
+    /// The length of all pauses that ended.
+    ended: Duration,
+}
+
+impl WaitClock {
+    /// Stop the clock until the guard is dropped; with several guards, until
+    /// the last one is. Time under several guards counts once.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "called from 3.7.0's P1.5A on, for its wait")
+    )]
+    pub(crate) fn pause(&self) -> PauseGuard<'_> {
+        let mut pauses = self.pauses();
+        pauses.guards += 1;
+        pauses.since.get_or_insert_with(Instant::now);
+        PauseGuard(self)
+    }
+
+    /// Whether the clock stands still now.
+    pub(crate) fn is_paused(&self) -> bool {
+        self.pauses().guards > 0
+    }
+
+    /// How long the clock has stood still in all, a pause under way included.
+    pub(crate) fn paused(&self) -> Duration {
+        let pauses = self.pauses();
+        pauses.ended.saturating_add(under_way(pauses.since))
+    }
+
+    /// End the pause of one guard.
+    fn resume(&self) {
+        let mut pauses = self.pauses();
+        pauses.guards = pauses.guards.saturating_sub(1);
+        if pauses.guards == 0 {
+            let last = under_way(pauses.since.take());
+            pauses.ended = pauses.ended.saturating_add(last);
+        }
+    }
+
+    /// The state, locked: never across an `await`. A panic elsewhere cannot
+    /// leave it half changed, so a poisoned lock is no reason to fail.
+    fn pauses(&self) -> MutexGuard<'_, Pauses> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The time since `since`; zero for `None`, or if the clock went backwards.
+fn under_way(since: Option<Instant>) -> Duration {
+    since.map_or(Duration::ZERO, |since| {
+        Instant::now().saturating_duration_since(since)
+    })
+}
+
+/// Keeps a [`WaitClock`] still until dropped, however that happens (also by a
+/// cancel or a panic).
+#[must_use = "the clock goes on once this is dropped"]
+#[derive(Debug)]
+pub(crate) struct PauseGuard<'a>(&'a WaitClock);
+
+impl Drop for PauseGuard<'_> {
+    fn drop(&mut self) {
+        self.0.resume();
+    }
+}
+
+/// [`within`] for a whole build, not counting the time `clock` stands still:
+/// `work` is stopped once it has run for `limit` besides its pauses, and
+/// never during one.
+///
+/// Only `work` may pause `clock` ([`WaitClock`]): both are polled together, so
+/// the timer is set right after the poll that let the clock go on, even if `work`
+/// is never woken again. As with [`within`], work that is done wins, and
+/// `work` is boxed and dropped before the error is returned.
+///
+/// # Arguments
+///
+/// * `limit` - The longest time `work` may take, its pauses not counted
+/// * `clock` - The clock of this call, not paused before
+/// * `work` - What to run
+///
+/// # Errors
+///
+/// `work`'s own error, or [`Error::BuildTimedOut`] with `limit` as given.
+///
+/// # Panics
+///
+/// As [`within`].
+pub(crate) fn within_unless_paused<T>(
+    limit: Option<Duration>,
+    clock: &WaitClock,
+    work: impl Future<Output = Result<T>>,
+) -> impl Future<Output = Result<T>> {
+    let mut work = Box::pin(work);
+    async move {
+        let Some(limit) = limit else {
+            return work.await;
+        };
+        // For a limit too far away for the clock, tokio picks a far future.
+        let mut timer = pin!(tokio::time::sleep(limit));
+        let end = timer.deadline();
+        let in_time = std::future::poll_fn(|context| {
+            if let Poll::Ready(outcome) = work.as_mut().poll(context) {
+                return Poll::Ready(Some(outcome));
+            }
+            if clock.is_paused() {
+                return Poll::Pending;
+            }
+            // Beyond what the clock can show: never.
+            let Some(end) = end.checked_add(clock.paused()) else {
+                return Poll::Pending;
+            };
+            if timer.deadline() != end {
+                timer.as_mut().reset(end);
+            }
+            // Unconstrained: work that used up tokio's budget for this poll
+            // must not keep the timer from being looked at.
+            let timer = pin!(tokio::task::unconstrained(timer.as_mut()));
+            timer.poll(context).map(|()| None)
+        })
+        .await;
+        in_time.unwrap_or(Err(Error::BuildTimedOut { limit, step: None }))
     }
 }
 
