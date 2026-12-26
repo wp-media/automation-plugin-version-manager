@@ -363,9 +363,7 @@ async fn a_dropped_call_kills_ssh_and_deletes_the_generated_file() {
     assert!(call.await.unwrap_err().is_cancelled());
     let pids = recorded_pids(&pids);
     assert_eq!(pids.len(), 2, "the remote shell and its heartbeat");
-    tokio::task::spawn_blocking(move || assert_all_gone(&pids, "a remote process"))
-        .await
-        .unwrap();
+    assert_all_gone(pids, "a remote process").await;
     assert!(sandbox.generated_files().is_empty());
 }
 

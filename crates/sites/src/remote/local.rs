@@ -1324,8 +1324,7 @@ mod tests {
             assert!(stdout.starts_with("\napvm-"), "{stdout:?}");
             assert!(stdout.ends_with("\nstarted\n"), "{stdout:?}");
             if tree_visible() {
-                let check = move || assert_all_gone(&pids, "a descendant");
-                tokio::task::spawn_blocking(check).await.unwrap();
+                assert_all_gone(pids, "a descendant").await;
             }
         }
 
@@ -1362,8 +1361,7 @@ mod tests {
                 .unwrap();
 
             let pids = recorded_pids(&pids);
-            let check = move || assert_all_gone(&pids, "a descendant");
-            tokio::task::spawn_blocking(check).await.unwrap();
+            assert_all_gone(pids, "a descendant").await;
             let done = call.await.unwrap().unwrap();
             // Killed, not timed out or exited. Usually by `kill_tree`'s
             // SIGKILL; once on a CI macOS runner by SIGHUP (not reproduced
@@ -1412,8 +1410,7 @@ mod tests {
 
             let pids = recorded_pids(&pids);
             assert_eq!(pids.len(), 2, "the shell and its heartbeat");
-            let check = move || assert_all_gone(&pids, "a descendant");
-            tokio::task::spawn_blocking(check).await.unwrap();
+            assert_all_gone(pids, "a descendant").await;
             assert!(!lines(&beats).is_empty());
         }
     }

@@ -1,0 +1,195 @@
+//! Delivery is the last thing [`BuildCommand::produce`] does: nothing is
+//! awaited after it. The build limit is applied around `produce`, so an
+//! `await` added there would let a delivered build be reported as timed out.
+//! Checked for every way to deliver but a real asset download (its URL is
+//! GitHub's own). Hermetic: the repository is a `file://` one, GitHub a fake.
+
+use std::path::Path;
+use std::pin::pin;
+use std::sync::Arc;
+
+use apvm_config::Config;
+use apvm_storage::{ArtifactStore, ReleaseMetadata, SourceArtifact};
+use tempfile::TempDir;
+
+use super::{BuildCommand, BuildOutput, BuildRequest};
+use crate::build::plugins::{BuildArtifact, Builder, VersionRequirement};
+use crate::build::progress::{BuildStep, NullReporter};
+use crate::build::{ArtifactOrigin, BuildContext};
+use crate::commands::{ForkApproval, LocalSource};
+use crate::error::Result;
+use crate::git::testutil::{file_url, make_remote_repo};
+use crate::projects::{Project, ProjectRegistry};
+
+/// The JSON of release `v1.0.0` of `test/repo`, with the asset `plugin.zip`.
+const RELEASE: &str = r#"{
+    "url": "https://api.github.com/repos/test/repo/releases/1",
+    "html_url": "https://github.com/test/repo/releases/tag/v1.0.0",
+    "assets_url": "https://api.github.com/repos/test/repo/releases/1/assets",
+    "upload_url": "https://api.github.com/repos/test/repo/releases/1/assets",
+    "id": 1, "node_id": "R1", "tag_name": "v1.0.0", "target_commitish": "main",
+    "draft": false, "prerelease": false,
+    "assets": [{
+        "url": "https://api.github.com/repos/test/repo/releases/assets/77",
+        "browser_download_url": "https://github.com/test/repo/plugin.zip",
+        "id": 77, "node_id": "A77", "name": "plugin.zip", "state": "uploaded",
+        "content_type": "application/zip", "size": 5, "download_count": 0,
+        "created_at": "2025-01-01T00:00:00Z", "updated_at": "2025-01-01T00:00:00Z"
+    }]
+}"#;
+
+/// Packages the checked-out `f` file. Its version is only known after a
+/// checkout (always `1.0.0`), unless the caller pins one.
+struct SourceBuilder;
+
+impl Builder for SourceBuilder {
+    fn version_requirement(&self) -> VersionRequirement {
+        VersionRequirement::Optional
+    }
+    fn detect_version(&self, _: &Path) -> Result<Option<String>> {
+        Ok(Some("1.0.0".to_string()))
+    }
+    fn identity_files(&self) -> Vec<&'static str> {
+        vec!["f"]
+    }
+    fn setup_commands(&self) -> Vec<BuildStep> {
+        vec![]
+    }
+    fn build_commands(&self, _: &BuildContext, _: &str, _: &[&str]) -> Vec<BuildStep> {
+        vec![BuildStep::new("package", "cp f plugin.zip")]
+    }
+    fn artifacts(&self, _: &BuildContext, _: &str, _: &[&str]) -> Result<Vec<BuildArtifact>> {
+        Ok(vec![BuildArtifact {
+            variant_id: None,
+            source_path: "plugin.zip".to_string(),
+            target_name: "plugin.zip".to_string(),
+        }])
+    }
+    fn matches_release_asset(&self, asset_name: &str) -> bool {
+        asset_name == "plugin.zip"
+    }
+}
+
+/// The `test` project over a scratch repository, and an open cache.
+struct Fixture {
+    origin: TempDir,
+    cache: TempDir,
+    store: Arc<ArtifactStore>,
+    registry: ProjectRegistry,
+}
+
+impl Fixture {
+    /// The repository and an empty cache.
+    fn new() -> Self {
+        let origin = make_remote_repo();
+        let cache = TempDir::new().unwrap();
+        let mut registry = ProjectRegistry::new();
+        registry.register(Project {
+            name: "test".to_string(),
+            repo_url: file_url(&origin),
+            owner: "test".to_string(),
+            repo: "repo".to_string(),
+            default_branch: "main".to_string(),
+            is_private: false,
+            has_releases: true,
+            builder: Box::new(SourceBuilder),
+        });
+        Self {
+            store: Arc::new(ArtifactStore::open(cache.path()).unwrap()),
+            origin,
+            cache,
+            registry,
+        }
+    }
+
+    /// Build `git_ref` (`refine`: the request's other options) into an empty
+    /// directory and write it to the cache. Fails if [`BuildCommand::produce`]
+    /// waits for anything once a file is delivered.
+    ///
+    /// # Returns
+    ///
+    /// Where the delivered file came from.
+    async fn deliver(
+        &self,
+        git_ref: &str,
+        refine: impl FnOnce(BuildRequest) -> BuildRequest,
+    ) -> ArtifactOrigin {
+        let out = TempDir::new().unwrap();
+        let route = "/repos/test/repo/releases/tags/v1.0.0";
+        let github = crate::github::fake::client_routes(&[(route, 200, RELEASE)]);
+        let config = Config::new(self.cache.path().to_path_buf());
+        let store = Some(Arc::clone(&self.store));
+        let command = BuildCommand::new(&github, &self.registry, &config, store);
+        let request = refine(BuildRequest::new("test", git_ref, out.path()));
+
+        let work = command.produce(request, &NullReporter, false);
+        let produced = never_waits_after_delivery(out.path(), work).await.unwrap();
+        let output: BuildOutput = produced.finish(&NullReporter).await;
+
+        let [artifact] = &output.result.artifacts[..] else {
+            panic!("one artifact expected: {:?}", output.result);
+        };
+        assert_eq!(artifact.path, out.path().join("plugin.zip"));
+        assert!(artifact.path.is_file(), "delivered");
+        artifact.origin
+    }
+}
+
+/// Run `work`, checking at each of its pauses that `out` is still empty.
+async fn never_waits_after_delivery<T>(out: &Path, work: impl Future<Output = T>) -> T {
+    let mut work = pin!(work);
+    std::future::poll_fn(|context| {
+        let polled = work.as_mut().poll(context);
+        if polled.is_pending() {
+            let delivered = std::fs::read_dir(out).unwrap().count();
+            assert_eq!(delivered, 0, "something is awaited after delivery");
+        }
+        polled
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_build_ends_with_its_delivery_fresh_or_reused() {
+    let fixture = Fixture::new();
+    let unpinned = |request: BuildRequest| request;
+    let pinned = |request: BuildRequest| request.version(Some("1.0.0".to_string()));
+
+    let built = fixture.deliver("branch:main", unpinned).await;
+    assert_eq!(built, ArtifactOrigin::Built);
+    // Its version is only known after the checkout: reused there.
+    let reused = fixture.deliver("branch:main", unpinned).await;
+    assert_eq!(reused, ArtifactOrigin::Cache);
+    // With the version known up front: served before cloning.
+    let served = fixture.deliver("branch:main", pinned).await;
+    assert_eq!(served, ArtifactOrigin::Cache);
+}
+
+#[tokio::test]
+async fn a_local_build_ends_with_its_delivery() {
+    let fixture = Fixture::new();
+    let source = LocalSource::new(fixture.origin.path());
+    let local =
+        |request: BuildRequest| request.local(Some(source)).fork_approval(ForkApproval::Any);
+    assert_eq!(fixture.deliver("HEAD", local).await, ArtifactOrigin::Built);
+}
+
+#[tokio::test]
+async fn a_cached_release_ends_with_its_delivery() {
+    let fixture = Fixture::new();
+    let asset = fixture.origin.path().join("plugin.zip");
+    std::fs::write(&asset, "asset").unwrap();
+    let source = SourceArtifact {
+        variant_id: None,
+        path: asset,
+        target_name: "plugin.zip".to_string(),
+    };
+    fixture
+        .store
+        .store_release(&ReleaseMetadata::new("test", "v1.0.0"), &[source])
+        .unwrap();
+
+    let origin = fixture.deliver("release:v1.0.0", |request| request).await;
+
+    assert_eq!(origin, ArtifactOrigin::Cache);
+}

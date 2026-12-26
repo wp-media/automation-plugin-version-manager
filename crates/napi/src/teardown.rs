@@ -826,10 +826,7 @@ mod tests {
             assert_eq!(soon(call).await.unwrap(), Err(Cancelled::Aborted));
             let pids = test_support::recorded_pids(&dir.path().join("pids"));
             let others = test_support::recorded_pids(&other_dir.path().join("pids"));
-            let gone = tokio::task::spawn_blocking(move || {
-                test_support::assert_all_gone(&pids, "a process of the aborted call");
-            });
-            gone.await.unwrap();
+            test_support::assert_all_gone(pids, "a process of the aborted call").await;
             let still_running = others.iter().all(|&pid| test_support::exists(pid));
 
             // What `process.exit()` does still reaches the other call.

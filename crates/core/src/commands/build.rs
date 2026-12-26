@@ -11,6 +11,7 @@ use crate::commands::build_target::BuildTarget;
 use crate::commands::cache::{self, FilesToStore, ReleaseReuseOutcome, ReuseOutcome, StoreJob};
 use crate::commands::checked_out::{self, CheckedOut, Delivery, build_checked_out, deliver};
 use crate::commands::checkout::{checkout_resolved_on, unpinned_fork};
+use crate::commands::deadline::{BuildLimits, within};
 use crate::commands::from_repo;
 use crate::commands::local_build::{self, LocalOrigin, LocalSource};
 use crate::commands::trust::{self, ForkApproval, ensure_fork_approved};
@@ -72,6 +73,8 @@ pub struct BuildRequest {
     /// any other needs [`Self::fork_approval`]. Not with [`Self::local`].
     /// Default `None`.
     pub from_repo: Option<GitHubRepo>,
+    /// How long the build may take (see [`BuildLimits`]). Default: no limit.
+    pub limits: BuildLimits,
 }
 
 impl BuildRequest {
@@ -92,6 +95,7 @@ impl BuildRequest {
             fork_approval: ForkApproval::Deny,
             local: None,
             from_repo: None,
+            limits: BuildLimits::default(),
         }
     }
 
@@ -137,6 +141,13 @@ impl BuildRequest {
     #[must_use]
     pub fn from_repo(mut self, repo: Option<GitHubRepo>) -> Self {
         self.from_repo = repo;
+        self
+    }
+
+    /// Limit how long the build may take (see [`BuildLimits`]).
+    #[must_use]
+    pub fn limits(mut self, limits: BuildLimits) -> Self {
+        self.limits = limits;
         self
     }
 
@@ -189,6 +200,9 @@ pub struct WarmRequest {
     /// [`Error::Cache`] (such builds are never cached), and one of the
     /// owner needs no approval. Default [`ForkApproval::Deny`].
     pub fork_approval: ForkApproval,
+    /// How long the warm may take, its cache write included (see
+    /// [`BuildLimits`]). Default: no limit.
+    pub limits: BuildLimits,
 }
 
 impl WarmRequest {
@@ -201,6 +215,7 @@ impl WarmRequest {
             git_ref: git_ref.into(),
             variants: Vec::new(),
             fork_approval: ForkApproval::Deny,
+            limits: BuildLimits::default(),
         }
     }
 
@@ -228,6 +243,13 @@ impl WarmRequest {
         self
     }
 
+    /// Limit how long the warm may take (see [`BuildLimits`]).
+    #[must_use]
+    pub fn limits(mut self, limits: BuildLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
     /// Lower a [`WarmRequest`] onto the [`BuildRequest`] the pipeline runs.
     ///
     /// The fields `WarmRequest` deliberately omits are filled with the only
@@ -240,7 +262,8 @@ impl WarmRequest {
     /// - `no_cache = false` — warming must consult and populate the cache.
     ///
     /// `fork_approval` carries over unchanged, though an untrusted fork PR
-    /// warm is refused before the gate (such builds are never cached).
+    /// warm is refused before the gate (such builds are never cached);
+    /// `limits` carries over too.
     pub(crate) fn into_build_request(self) -> BuildRequest {
         BuildRequest {
             project: self.project,
@@ -252,6 +275,7 @@ impl WarmRequest {
             fork_approval: self.fork_approval,
             local: None,
             from_repo: None,
+            limits: self.limits,
         }
     }
 }
@@ -1083,14 +1107,18 @@ impl<'a> BuildCommand<'a> {
     /// [`Error::InvalidSourceRepo`], [`Error::SourceRepoNotFound`],
     /// [`Error::SourceRepoNotTrusted`], [`Error::SourceRepoApprovalStale`],
     /// [`Error::Cache`] (warming), [`Error::GitHub`] (a metadata lookup
-    /// GitHub refused other than with 404).
+    /// GitHub refused other than with 404). Limits ([`BuildRequest::limits`]):
+    /// [`Error::BuildTimedOut`], and [`Error::Config`] for one of zero.
     pub async fn execute(
         &self,
         request: BuildRequest,
         reporter: &dyn ProgressReporter,
         warm_cache: bool,
     ) -> Result<BuildOutput> {
-        let produced = self.produce(request, reporter, warm_cache).await?;
+        let limits = request.limits;
+        limits.check()?;
+        let work = self.produce(request, reporter, warm_cache);
+        let produced = within(limits.build, None, work).await?;
         Ok(produced.finish(reporter).await)
     }
 
@@ -1098,6 +1126,10 @@ impl<'a> BuildCommand<'a> {
     /// write of a delivering build, returned as [`Produced`]'s job. A warm
     /// still stores in here: the write is its result, and reads files that
     /// go when this returns.
+    ///
+    /// The caller applies the build limit around this, so nothing may be
+    /// awaited once everything is delivered: a delivered build would be
+    /// reported as timed out (`delivery_tests` checks it).
     ///
     /// # Errors
     ///
@@ -2584,6 +2616,9 @@ mod owner_trust_tests;
 #[cfg(all(test, unix))]
 mod from_repo_tests;
 
+#[cfg(all(test, unix))]
+mod delivery_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3352,6 +3387,21 @@ mod tests {
             "warming must consult + populate the cache"
         );
         assert_eq!(request.fork_approval, ForkApproval::Deny, "deny by default");
+    }
+
+    #[test]
+    fn requests_have_no_limits_by_default_and_carry_the_given_ones() {
+        let limits = BuildLimits {
+            build: Some(std::time::Duration::from_secs(60)),
+            step: Some(std::time::Duration::from_secs(30)),
+        };
+        let build = BuildRequest::new("p", "develop", "/o");
+        assert_eq!(build.limits, BuildLimits::default());
+        assert_eq!(build.limits(limits).limits, limits);
+        let warm = WarmRequest::new("p", "develop");
+        assert_eq!(warm.limits, BuildLimits::default());
+        let lowered = warm.limits(limits).into_build_request();
+        assert_eq!(lowered.limits, limits, "a warm carries them over");
     }
 
     #[test]

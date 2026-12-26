@@ -1,0 +1,488 @@
+//! End-to-end tests of the build limit ([`BuildLimits::build`]) through the
+//! public `Apvm::build` and `Apvm::warm_cache`: real git and builder
+//! commands on a local repository, no network.
+//!
+//! The limit is an hour and the test moves tokio's clock past it at the
+//! moment under test ([`jump`]), so how fast the machine is does not matter.
+//! A limit that does not work must fail a test, not hang it: every wait ends
+//! with the build it waits for ([`during`]), and a wall-clock guard ends the
+//! rest ([`with_fixture`]), as tokio's own timeouts follow the moved clock.
+//!
+//! Requires `git` and `sh` in `PATH`, so the file is Unix-gated.
+#![cfg(unix)]
+
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::pin::pin;
+use std::sync::{Mutex, mpsc};
+use std::task::{Context, Waker};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use apvm_core::build::plugins::{BuildArtifact, Builder, VersionRequirement};
+use apvm_core::build::progress::BuildStep;
+use apvm_core::commands::BuildCommand;
+use apvm_core::projects::Project;
+use apvm_core::{
+    Apvm, BuildContext, BuildEvent, BuildLimits, BuildOutput, BuildRequest, CacheMaintenance,
+    ClosureReporter, Config, Error, ForkApproval, LocalSource, NullReporter, ProgressReporter,
+    Result, WarmRequest,
+};
+use apvm_process::test_support;
+use tempfile::TempDir;
+use tokio::sync::Notify;
+
+const HOUR: Duration = Duration::from_secs(3600);
+
+/// An hour for the build, nothing for its steps.
+const ONE_HOUR: BuildLimits = BuildLimits {
+    build: Some(HOUR),
+    step: None,
+};
+
+/// The shell script of a fixture's only step, given the fixture's directory.
+type Script = fn(&Path) -> String;
+
+/// Runs `script` as its only step, which packages `plugin.zip`.
+struct ScriptBuilder {
+    script: String,
+    /// How long its hook after the last step takes, in tokio's time.
+    hook: Duration,
+}
+
+impl Builder for ScriptBuilder {
+    fn version_requirement(&self) -> VersionRequirement {
+        VersionRequirement::Required
+    }
+    fn identity_files(&self) -> Vec<&'static str> {
+        vec!["f"]
+    }
+    fn setup_commands(&self) -> Vec<BuildStep> {
+        vec![]
+    }
+    fn build_commands(&self, _: &BuildContext, _: &str, _: &[&str]) -> Vec<BuildStep> {
+        vec![BuildStep::new("package", self.script.clone())]
+    }
+    fn post_build_hook(
+        &self,
+        _: &BuildContext,
+        _: &str,
+        _: &[&str],
+        _: &dyn ProgressReporter,
+    ) -> Result<()> {
+        jump(self.hook);
+        Ok(())
+    }
+    fn artifacts(&self, _: &BuildContext, _: &str, _: &[&str]) -> Result<Vec<BuildArtifact>> {
+        Ok(vec![BuildArtifact {
+            variant_id: None,
+            source_path: "plugin.zip".to_string(),
+            target_name: "plugin.zip".to_string(),
+        }])
+    }
+}
+
+/// The script that packages the checked-out `f`.
+fn package_f(_: &Path) -> String {
+    "cp f plugin.zip".to_string()
+}
+
+/// Move tokio's clock (single-threaded runtime only) `duration` ahead.
+/// `advance` moves it when first polled, so this needs no `await` and works
+/// inside a hook or a reporter.
+fn jump(duration: Duration) {
+    tokio::time::pause();
+    let mut advance = pin!(tokio::time::advance(duration));
+    let _ = advance
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()));
+    tokio::time::resume();
+}
+
+/// Run git in `dir`.
+fn git(dir: &Path, args: &[&str]) {
+    let identity = ["-c", "user.email=test@apvm.dev", "-c", "user.name=test"];
+    let out = apvm_core::git::command()
+        .args(identity)
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("failed to spawn git");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "git {args:?} failed: {stderr}");
+}
+
+/// A project `src` over a scratch repository, its cache and output directory.
+struct Fixture {
+    root: PathBuf,
+    apvm: Apvm,
+}
+
+impl Fixture {
+    /// The project in the empty directory `root`, built with `script`, its
+    /// hook taking `hook`.
+    fn new(root: &Path, script: Script, hook: Duration) -> Self {
+        let repo = root.join("repo");
+        for dir in [&repo, &root.join("out")] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        git(&repo, &["init", "--quiet", "--initial-branch=main"]);
+        std::fs::write(repo.join("f"), "content").unwrap();
+        git(&repo, &["add", "f"]);
+        git(&repo, &["commit", "-qm", "one"]);
+        let mut apvm = Apvm::new_empty(Config::new(root.join("cache"))).unwrap();
+        apvm.register_project(Project {
+            name: "src".to_string(),
+            repo_url: repo.to_string_lossy().to_string(),
+            owner: "test".to_string(),
+            repo: "fixture".to_string(),
+            default_branch: "main".to_string(),
+            is_private: false,
+            has_releases: false,
+            builder: Box::new(ScriptBuilder {
+                script: script(root),
+                hook,
+            }),
+        });
+        Self {
+            root: root.to_path_buf(),
+            apvm,
+        }
+    }
+
+    /// A path inside the fixture.
+    fn path(&self, name: &str) -> PathBuf {
+        self.root.join(name)
+    }
+
+    /// A build of `main` into `out`, limited to an hour.
+    fn build(&self) -> BuildRequest {
+        BuildRequest::new("src", "branch:main", self.path("out"))
+            .version(Some("1.0.0".to_string()))
+            .limits(ONE_HOUR)
+    }
+
+    /// The same from the repository as a local one.
+    fn local_build(&self) -> BuildRequest {
+        let source = LocalSource::new(self.path("repo"));
+        BuildRequest::new("src", "main", self.path("out"))
+            .version(Some("1.0.0".to_string()))
+            .local(Some(source))
+            .fork_approval(ForkApproval::Any)
+            .limits(ONE_HOUR)
+    }
+
+    /// A warm of `main`, limited to an hour.
+    fn warm(&self) -> WarmRequest {
+        WarmRequest::new("src", "branch:main")
+            .version(Some("1.0.0".to_string()))
+            .limits(ONE_HOUR)
+    }
+
+    /// The number of files in the output directory.
+    fn delivered(&self) -> usize {
+        std::fs::read_dir(self.path("out")).unwrap().count()
+    }
+
+    /// The number of builds in the cache.
+    fn cached(&self) -> u64 {
+        let usage = CacheMaintenance::new(self.path("cache")).usage().unwrap();
+        usage.map_or(0, |usage| usage.build_count)
+    }
+
+    /// Hold the cache's lock, as another process does, until dropped.
+    fn lock_cache(&self) -> File {
+        let lock = File::create(self.path("cache/.apvm.lock")).unwrap();
+        lock.lock().unwrap();
+        lock
+    }
+}
+
+/// Run `test` with a [`Fixture`] of `script` and `hook`, on a single-threaded
+/// runtime ([`jump`] needs one).
+///
+/// It runs on a thread of its own, so a test that hangs fails after a minute
+/// of real time. The directory is removed last: a stopped build's cache work
+/// goes on in blocking threads, which dropping the runtime waits for.
+fn with_fixture(script: Script, hook: Duration, test: impl AsyncFnOnce(Fixture) + Send + 'static) {
+    let (sender, ended) = mpsc::channel::<()>();
+    let testing = std::thread::spawn(move || {
+        let _ends = sender;
+        let root = TempDir::new().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async { test(Fixture::new(root.path(), script, hook)).await });
+    });
+    // Nothing is ever sent: the thread's end, also by a panic, disconnects.
+    let waited = ended.recv_timeout(Duration::from_secs(60));
+    assert_eq!(
+        waited,
+        Err(mpsc::RecvTimeoutError::Disconnected),
+        "it hangs"
+    );
+    if let Err(panic) = testing.join() {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// Run `build` to its end, and `meanwhile` with it for as long as it runs: a
+/// build that ends early shows its result instead of leaving `meanwhile`
+/// waiting for something that never comes.
+async fn during<T>(build: impl Future<Output = T>, meanwhile: impl Future<Output = ()>) -> T {
+    let mut build = pin!(build);
+    tokio::select! {
+        biased;
+        result = &mut build => return result,
+        () = meanwhile => {}
+    }
+    build.await
+}
+
+/// Check that `result` is the build limit of an hour, reached.
+fn assert_timed_out(result: Result<BuildOutput>) {
+    match result {
+        Err(Error::BuildTimedOut { limit, step }) => {
+            assert_eq!((limit, step), (HOUR, None));
+        }
+        other => panic!("not timed out: {:?}", other.map(|output| output.commit)),
+    }
+}
+
+/// A script that records its directory in `place`, then runs for a minute
+/// with a process of its own (their PIDs in `pids`).
+fn endless(root: &Path) -> String {
+    let heartbeat = test_support::heartbeat(&root.join("beats"), &root.join("pids"));
+    format!("pwd > '{}'; {heartbeat}", root.join("place").display())
+}
+
+/// Run `build` ([`endless`]) until its step runs, let the hour pass, and
+/// check what is left when the error arrives.
+async fn check_stopped_in_its_step(
+    fixture: &Fixture,
+    build: impl Future<Output = Result<BuildOutput>>,
+) {
+    let pids = fixture.path("pids");
+    let stopped = async {
+        let result = build.await;
+        let place = std::fs::read_to_string(fixture.path("place")).unwrap_or_default();
+        let checkout = Path::new(place.trim_end());
+        // Looked at in the same poll that returned the error.
+        (result, checkout.parent().is_some_and(Path::exists))
+    };
+    let hour_passes = async {
+        // The step and the heartbeat it started.
+        while test_support::lines(&pids).len() < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        jump(HOUR);
+    };
+
+    let (result, workspace_left) = during(stopped, hour_passes).await;
+
+    assert_timed_out(result);
+    assert!(!workspace_left, "the workspace is still there");
+    if test_support::tree_visible() {
+        let pids = test_support::recorded_pids(&pids);
+        assert_eq!(pids.len(), 2, "the step and its heartbeat");
+        test_support::assert_all_gone(pids, "a process of the build").await;
+    }
+    assert_eq!(fixture.delivered(), 0);
+    assert_eq!(fixture.cached(), 0);
+}
+
+#[test]
+fn a_build_is_stopped_at_its_limit() {
+    with_fixture(endless, Duration::ZERO, async |fixture: Fixture| {
+        let build = fixture.apvm.build(fixture.build(), &NullReporter);
+        check_stopped_in_its_step(&fixture, build).await;
+    });
+}
+
+#[test]
+fn a_local_build_is_stopped_at_its_limit() {
+    with_fixture(endless, Duration::ZERO, async |fixture: Fixture| {
+        let build = fixture.apvm.build(fixture.local_build(), &NullReporter);
+        check_stopped_in_its_step(&fixture, build).await;
+    });
+}
+
+#[test]
+fn a_warm_is_stopped_at_its_limit() {
+    with_fixture(endless, Duration::ZERO, async |fixture: Fixture| {
+        let warm = fixture.apvm.warm_cache(fixture.warm(), &NullReporter);
+        check_stopped_in_its_step(&fixture, warm).await;
+    });
+}
+
+#[test]
+fn a_build_command_run_directly_keeps_the_build_limit() {
+    // Long enough to be stopped, short enough to fail soon if it is not.
+    let slow = |_: &Path| "sleep 5; cp f plugin.zip".to_string();
+    with_fixture(slow, Duration::ZERO, async |fixture: Fixture| {
+        let Apvm {
+            github,
+            registry,
+            config,
+            ..
+        } = &fixture.apvm;
+        let command = BuildCommand::new(github, registry, config, None);
+        let hour_passes = ClosureReporter::new(|event: &BuildEvent| {
+            if matches!(event, BuildEvent::StepStarted { .. }) {
+                jump(HOUR);
+            }
+        });
+        let stopped = command.execute(fixture.build(), &hour_passes, false).await;
+        assert_timed_out(stopped);
+
+        let zero = BuildLimits {
+            build: Some(Duration::ZERO),
+            step: None,
+        };
+        let request = fixture.build().limits(zero);
+        let refused = command.execute(request, &NullReporter, false).await;
+        let err = refused.map(|output| output.commit).unwrap_err();
+        assert!(matches!(err, Error::Config(_)), "{err:?}");
+        assert_eq!(fixture.delivered(), 0);
+    });
+}
+
+#[test]
+fn a_build_delivered_after_its_limit_succeeds() {
+    // The limit passes while the last hook runs, which nothing can interrupt.
+    with_fixture(package_f, HOUR * 2, async |fixture: Fixture| {
+        for request in [fixture.build(), fixture.local_build()] {
+            let start = tokio::time::Instant::now();
+            let output = fixture.apvm.build(request, &NullReporter).await.unwrap();
+            assert!(start.elapsed() >= HOUR * 2, "control: the limit passed");
+            assert!(output.result.artifacts[0].path.is_file());
+        }
+        assert_eq!(fixture.cached(), 1, "the registry build is cached as usual");
+    });
+}
+
+/// Run `build`, letting two hours pass once its artifacts are built and it
+/// waits for something (the cache write: nothing else comes after).
+///
+/// # Returns
+///
+/// Its result and warnings.
+async fn hours_pass_once_built(
+    build: impl AsyncFnOnce(&dyn ProgressReporter) -> Result<BuildOutput>,
+) -> (Result<BuildOutput>, Vec<String>) {
+    let (built, warnings) = (Notify::new(), Mutex::new(Vec::new()));
+    let reporter = ClosureReporter::new(|event: &BuildEvent| match event {
+        BuildEvent::BuildSucceeded { .. } => built.notify_one(),
+        BuildEvent::Warning(text) => warnings.lock().unwrap().push(text.clone()),
+        _ => {}
+    });
+    let hours_pass = async {
+        built.notified().await;
+        jump(HOUR * 2);
+    };
+    let result = during(build(&reporter), hours_pass).await;
+    (result, warnings.into_inner().unwrap())
+}
+
+#[test]
+fn the_cache_write_of_a_delivered_build_does_not_count_but_a_warms_does() {
+    with_fixture(package_f, Duration::ZERO, async |fixture: Fixture| {
+        let apvm = &fixture.apvm;
+
+        // Both writes wait for the lock while the two hours pass.
+        let lock = fixture.lock_cache();
+        let build =
+            async |reporter: &dyn ProgressReporter| apvm.build(fixture.build(), reporter).await;
+        let (built, warnings) = hours_pass_once_built(build).await;
+        let warm =
+            async |reporter: &dyn ProgressReporter| apvm.warm_cache(fixture.warm(), reporter).await;
+        let (warmed, _) = hours_pass_once_built(warm).await;
+        drop(lock);
+
+        let output = built.expect("delivered, so not timed out");
+        assert!(output.result.artifacts[0].path.is_file());
+        assert!(
+            warnings.iter().any(|w| w.contains("may not be cached")),
+            "control: the write was still waiting: {warnings:?}"
+        );
+        assert_timed_out(warmed);
+    });
+}
+
+/// Hold `lock` on a thread until the returned sender is dropped, but at most
+/// ten seconds of real time. The thread returns whether it was in time.
+fn hold_for_a_while(lock: File) -> (mpsc::Sender<()>, JoinHandle<bool>) {
+    let (release, released) = mpsc::channel();
+    let holding = std::thread::spawn(move || {
+        let waited = released.recv_timeout(Duration::from_secs(10));
+        drop(lock);
+        waited == Err(mpsc::RecvTimeoutError::Disconnected)
+    });
+    (release, holding)
+}
+
+#[test]
+fn opening_the_cache_counts_for_the_limit() {
+    // Creating a missing cache waits for its lock. Nothing can end this
+    // build before the lock is free, so a short real limit is safe here.
+    with_fixture(package_f, Duration::ZERO, async |mut fixture: Fixture| {
+        fixture.apvm.config.cache_dir = fixture.path("other");
+        std::fs::create_dir(fixture.path("other")).unwrap();
+        let lock = File::create(fixture.path("other/.apvm.lock")).unwrap();
+        lock.lock().unwrap();
+        let (release, holding) = hold_for_a_while(lock);
+        let limits = BuildLimits {
+            build: Some(Duration::from_millis(100)),
+            step: None,
+        };
+
+        let request = fixture.build().limits(limits);
+        let result = fixture.apvm.build(request, &NullReporter).await;
+        drop(release);
+
+        assert!(holding.join().unwrap(), "the build waited for the lock");
+        let err = result.map(|output| output.commit).unwrap_err();
+        assert!(matches!(err, Error::BuildTimedOut { .. }), "{err:?}");
+        assert_eq!(fixture.delivered(), 0);
+    });
+}
+
+#[test]
+fn a_limit_of_zero_is_refused_before_any_work() {
+    with_fixture(package_f, Duration::ZERO, async |mut fixture: Fixture| {
+        fixture.apvm.config.cache_dir = fixture.path("unopened");
+        let events = Mutex::new(0);
+        let reporter = ClosureReporter::new(|_: &BuildEvent| *events.lock().unwrap() += 1);
+        let zero = Some(Duration::ZERO);
+        let build = BuildLimits {
+            build: zero,
+            step: None,
+        };
+        let step = BuildLimits {
+            build: None,
+            step: zero,
+        };
+
+        for limits in [build, step] {
+            let apvm = &fixture.apvm;
+            let results = [
+                apvm.build(fixture.build().limits(limits), &reporter).await,
+                apvm.build(fixture.local_build().limits(limits), &reporter)
+                    .await,
+                apvm.warm_cache(fixture.warm().limits(limits), &reporter)
+                    .await,
+            ];
+            for result in results {
+                let err = result.map(|output| output.commit).unwrap_err();
+                assert!(matches!(err, Error::Config(_)), "{err:?}");
+            }
+        }
+        assert_eq!(*events.lock().unwrap(), 0, "nothing was started");
+        assert!(
+            !fixture.path("unopened").exists(),
+            "the cache was not opened"
+        );
+    });
+}

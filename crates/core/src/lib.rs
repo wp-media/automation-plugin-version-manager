@@ -81,9 +81,9 @@ pub use build::progress::{
 pub use build::{ArtifactOrigin, ProducedArtifact, VersionOverride};
 pub use cache_status::CacheStatus;
 pub use commands::{
-    BuildOutput, BuildRequest, DROP_FROM_REPO_ADVICE, ForkApproval, LocalOrigin, LocalSource,
-    SAFE_VERSION_CHARS, WarmRequest, ensure_fork_approved, ensure_local_approved, is_release_ref,
-    is_safe_version, release_refusal_text,
+    BuildLimits, BuildOutput, BuildRequest, DROP_FROM_REPO_ADVICE, ForkApproval, LocalOrigin,
+    LocalSource, SAFE_VERSION_CHARS, WarmRequest, ensure_fork_approved, ensure_local_approved,
+    is_release_ref, is_safe_version, release_refusal_text,
 };
 // Build → package → install (plan §8.1).
 pub use deploy::{
@@ -471,13 +471,22 @@ impl Apvm {
     ///
     /// This is the primary entry point; the `build_from_*` helpers are thin
     /// wrappers over it. See [`BuildRequest`] for the available options
-    /// (version pin, variants, cache control, fork approval, and
-    /// [`BuildRequest::local`] to build from a local repository, never
+    /// (version pin, variants, cache control, fork approval, time limits,
+    /// and [`BuildRequest::local`] to build from a local repository, never
     /// cached).
+    ///
+    /// Dropping the returned future cancels the build: its processes are
+    /// killed and its temporary workspace is removed.
     ///
     /// # Returns
     ///
     /// A [`BuildOutput`] containing the build result and git metadata.
+    ///
+    /// # Errors
+    ///
+    /// Any error of the build; [`Error::BuildTimedOut`] when it was stopped
+    /// at one of its limits ([`BuildLimits`] says what they cover), and
+    /// [`Error::Config`], before any work, for a limit of zero.
     pub async fn build(
         &self,
         request: BuildRequest,
@@ -523,6 +532,11 @@ impl Apvm {
     /// returned artifact paths are not durable (they reference a temporary
     /// workspace that is cleaned up). Inspect [`Apvm::cache_status`] up front
     /// if you need warming to be meaningful.
+    ///
+    /// # Errors
+    ///
+    /// As [`Apvm::build`]. The cache write counts for the limit of a warm:
+    /// one stopped there is either cached completely or not at all.
     pub async fn warm_cache(
         &self,
         request: WarmRequest,
@@ -534,39 +548,58 @@ impl Apvm {
         self.run(request.into_build_request(), reporter, true).await
     }
 
-    /// Run a build command (`warm_cache` = deliver nothing) over the cache
-    /// as it is now: opened afresh (see [`Apvm::cache_status`]), with its
-    /// status, so an unusable cache is reported as a warning by the build —
-    /// then let go of it, so the instance holds no handle between builds.
-    /// A local-repository build ([`BuildRequest::local`]) and a build from
-    /// another GitHub repository ([`BuildRequest::from_repo`]) never open
-    /// the cache: they neither read nor write it, so the cache directory is
-    /// not even created.
+    /// Run a build command (`warm_cache` = deliver nothing): check the
+    /// request's limits, produce the artifacts within the build limit, then
+    /// write them to the cache and let go of it, so the instance holds no
+    /// handle between builds.
     async fn run(
         &self,
         request: BuildRequest,
         reporter: &dyn build::progress::ProgressReporter,
         warm_cache: bool,
     ) -> Result<commands::BuildOutput> {
-        if request.local.is_some() || request.from_repo.is_some() {
-            return commands::BuildCommand::new(&self.github, &self.registry, &self.config, None)
-                .execute(request, reporter, warm_cache)
-                .await;
-        }
-        let (store, status) = cache_status::open_cache_async(&self.config).await;
-        let produced =
-            commands::BuildCommand::new(&self.github, &self.registry, &self.config, store.clone())
-                .with_cache_status(status)
-                .produce(request, reporter, warm_cache)
-                .await;
+        let limits = request.limits;
+        limits.check()?;
+        let mut cache = None;
+        let work = self.produce(request, reporter, warm_cache, &mut cache);
+        let produced = commands::deadline::within(limits.build, None, work).await;
         // Delivered: what follows only concerns the cache, each part with
         // its own limit.
         let outcome = match produced {
             Ok(produced) => Ok(produced.finish(reporter).await),
             Err(error) => Err(error),
         };
-        cache_status::close_async(store).await;
+        cache_status::close_async(cache).await;
         outcome
+    }
+
+    /// [`Apvm::run`] up to delivery, over the cache as it is now: opened
+    /// afresh (see [`Apvm::cache_status`]), with its status, so an unusable
+    /// cache is reported as a warning by the build. The open cache is also
+    /// put in `cache`, for the caller to close however this ends.
+    ///
+    /// A local-repository build ([`BuildRequest::local`]) and a build from
+    /// another GitHub repository ([`BuildRequest::from_repo`]) never open
+    /// the cache: they neither read nor write it, so the cache directory is
+    /// not even created.
+    async fn produce(
+        &self,
+        request: BuildRequest,
+        reporter: &dyn build::progress::ProgressReporter,
+        warm_cache: bool,
+        cache: &mut cache_status::Held,
+    ) -> Result<commands::Produced> {
+        let command =
+            |store| commands::BuildCommand::new(&self.github, &self.registry, &self.config, store);
+        if request.local.is_some() || request.from_repo.is_some() {
+            return command(None).produce(request, reporter, warm_cache).await;
+        }
+        let (store, status) = cache_status::open_cache_async(&self.config).await;
+        cache.clone_from(&store);
+        command(store)
+            .with_cache_status(status)
+            .produce(request, reporter, warm_cache)
+            .await
     }
 
     /// Shared helper for the `build_from_*` conveniences: assemble a
