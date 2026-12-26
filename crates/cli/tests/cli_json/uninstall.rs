@@ -2,11 +2,12 @@
 //! that of a copy of the binary in the scene's home.
 
 use std::fs;
-use std::io::{Read, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::process::{Child, Output, Stdio};
+use std::process::{Command, Output};
+use std::time::Duration;
 
-use crate::common::{assert_exit, spawn_retrying_busy, stderr, stdout, terminal_with};
+use crate::common::terminal::Terminal;
+use crate::common::{assert_exit, stderr, stdout};
 use crate::lab::json;
 use crate::proof::{Row, Sample, runs, sample};
 use crate::scene::{Scene, Stderr};
@@ -151,25 +152,21 @@ fn a_binary_that_cannot_be_removed_keeps_the_skills_removed_in_the_document() {
     assert_eq!(text_scene.named(&stderr(&text)), scene.named(&told));
 }
 
+/// `uninstall --json` of a copy of the binary in the home of `scene`.
+fn uninstall_json(scene: &Scene) -> Command {
+    let sandbox = scene.sandbox();
+    let mut command = sandbox.command_for(&sandbox.installed_copy());
+    command.args(["uninstall", "--json"]);
+    command
+}
+
 #[test]
 fn a_no_on_a_terminal_is_told_there_and_removes_nothing() {
-    let Some(mut terminal) = terminal_with(b"n\n") else {
-        return;
-    };
-
+    let terminal = Terminal::with(b"n\n");
     let scene = with_skills().expect("scene");
-    let binary = scene.sandbox().installed_copy();
+    let command = uninstall_json(&scene);
     let before = scene.files();
-    let out = spawn_retrying_busy(|| {
-        let mut run = scene.sandbox().command_for(&binary);
-        run.args(["uninstall", "--json"])
-            .stdin(terminal.try_clone()?)
-            .stdout(Stdio::piped())
-            .stderr(terminal.try_clone()?)
-            .spawn()
-    })
-    .and_then(Child::wait_with_output)
-    .expect("apvm runs");
+    let out = terminal.run(command, true);
     assert_exit(&out, 0);
     let document = json(&out);
     assert_eq!(document["operation"], "uninstall");
@@ -178,17 +175,24 @@ fn a_no_on_a_terminal_is_told_there_and_removes_nothing() {
         scene.files() == before,
         "a declined uninstall changed files"
     );
-
-    // A line after all apvm said, so that reading ends whatever that was.
-    let end = "that was all\r\n";
-    terminal.write_all(b"that was all\n").expect("typed");
-    let mut told = String::new();
-    while !told.ends_with(end) {
-        let mut some = [0; 1024];
-        let length = terminal.read(&mut some).expect("what apvm said");
-        told.push_str(&String::from_utf8_lossy(&some[..length]));
-    }
+    let told = terminal.told();
     assert!(told.contains("Uninstall cancelled."), "{told}");
+}
+
+#[test]
+#[should_panic(expected = "it did not end, so it was killed")]
+fn an_apvm_that_waits_forever_for_an_answer_fails_the_test() {
+    let terminal = Terminal::with(b"").waiting_at_most(Duration::from_secs(2));
+    let scene = with_skills().expect("scene");
+    terminal.run(uninstall_json(&scene), true);
+}
+
+#[test]
+#[should_panic(expected = "for the terminal to show what was written to it")]
+fn a_terminal_that_shows_nothing_fails_the_test() {
+    // Ctrl-S stops the output of a terminal.
+    let terminal = Terminal::with(b"\x13").waiting_at_most(Duration::from_secs(1));
+    terminal.told();
 }
 
 #[test]

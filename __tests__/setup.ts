@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -20,6 +21,14 @@ process.env.APVM_CACHE_DIR = cacheDir;
 // the developer's real ~/.apvm/inventory.json.
 const inventoryDir = mkdtempSync(join(tmpdir(), 'apvm-test-inventory-'));
 process.env.APVM_INVENTORY = join(inventoryDir, 'inventory.json');
+
+// Keep the git of the tests out of the caller's repository.
+//
+// Git exports GIT_DIR, GIT_INDEX_FILE, … to what it starts: under a hook of a
+// linked worktree, a commit meant for a test's own repository would land in
+// that worktree. Git names the variables that bind a process to a repository.
+const bound = execFileSync('git', ['rev-parse', '--local-env-vars'], { encoding: 'utf8' });
+for (const name of bound.trim().split(/\s+/)) delete process.env[name];
 
 afterAll(async () => {
   // Best-effort removal of the throwaway cache dir.
