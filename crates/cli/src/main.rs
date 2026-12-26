@@ -15,6 +15,7 @@ mod prompt;
 mod sanitize;
 mod status;
 mod update_check;
+mod usage;
 
 // `openssl` is a dependency only to turn on its `vendored` feature (OpenSSL
 // built from source and linked statically, for the Linux cross builds);
@@ -22,12 +23,14 @@ mod update_check;
 #[cfg(feature = "vendored-openssl")]
 use openssl as _;
 
+use std::ffi::OsString;
 use std::future::Future;
+use std::io;
 use std::panic::{self, AssertUnwindSafe};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use tokio::runtime::Runtime;
 
 use apvm_core::Apvm;
@@ -39,7 +42,7 @@ use apvm_sites::inventory::io as inventory_io;
 use crate::commands::json::{self, Reply, not_yet};
 use crate::commands::{
     BuildArgs, CacheArgs, ConfigArgs, Console, Failure, GroupArgs, INTERNAL_ERROR, InfoArgs,
-    ServerArgs, SiteArgs, SkillArgs, Terminal, WpArgs, show_failure,
+    ServerArgs, SiteArgs, SkillArgs, Terminal, WpArgs, error_document, show_failure,
 };
 use crate::paths::Paths;
 
@@ -139,19 +142,39 @@ fn main() -> ExitCode {
     // Initialize tracing (only if RUST_LOG is set)
     init_tracing();
 
+    let args: Vec<OsString> = std::env::args_os().collect();
     broken_pipe::run(|| {
         match tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
         {
-            Ok(runtime) => run_to_end(runtime, run(), EXIT_PATIENCE),
+            Ok(runtime) => run_to_end(runtime, run(&args), EXIT_PATIENCE),
             Err(e) => {
-                // The arguments are not parsed yet, `--json` included.
-                status::try_print_line(&format!("Error: could not start the async runtime: {e}"));
+                let message = no_runtime(&e, &args, &mut Terminal::new().console());
+                status::try_print_line(&format!("Error: {message}"));
                 ExitCode::FAILURE
             }
         }
     })
+}
+
+/// What to say when the async runtime could not start; its document is
+/// printed here when `--json` was asked for (the arguments are not parsed
+/// yet).
+///
+/// # Arguments
+///
+/// * `error` - Why it could not start
+/// * `args` - The raw arguments
+/// * `console` - The run's console
+fn no_runtime(error: &io::Error, args: &[OsString], console: &mut Console<'_>) -> String {
+    let message = format!("could not start the async runtime: {error}");
+    if usage::json_requested(args)
+        && let Ok(document) = error_document(INTERNAL_ERROR, &message, Vec::new())
+    {
+        console.show(&document, true);
+    }
+    message
 }
 
 /// Run `future` on `runtime`, then shut the runtime down, waiting at most
@@ -181,21 +204,31 @@ fn run_to_end<F: Future>(runtime: Runtime, future: F, patience: Duration) -> F::
 /// Run one CLI invocation end to end.
 ///
 /// Parses the arguments (`--version`, `--help` and argument errors end here,
-/// so they need no home directory), runs the command ([`execute`], which
-/// with `--json` also prints its document), reports its error if any, and —
-/// as the very last output — surfaces an available-update notice via
-/// [`update_check`]. Owns the final [`ExitCode`] so ordering between the
-/// command's error and the update notice is guaranteed.
-async fn run() -> ExitCode {
-    // Parse CLI arguments
-    let cli = Cli::parse();
+/// in [`usage::end`], so they need no home directory), runs the command
+/// ([`execute`], which with `--json` also prints its document), reports its
+/// error if any, and — as the very last output — surfaces an
+/// available-update notice via [`update_check`]. Owns the final [`ExitCode`]
+/// so ordering between the command's error and the update notice is
+/// guaranteed.
+///
+/// # Arguments
+///
+/// * `args` - The raw arguments, the program's name first
+async fn run(args: &[OsString]) -> ExitCode {
+    // The run's one console: it keeps the notices of the `--json` document.
+    let mut terminal = Terminal::new();
+    let mut console = terminal.console();
+
+    let cli = match parse(args) {
+        Ok(cli) => cli,
+        Err(error) => {
+            return ExitCode::from(usage::end(&error, &Cli::command(), args, &mut console));
+        }
+    };
     if cli.json {
         status::set_best_effort();
     }
-
-    // The run's one console: it keeps the notices of the `--json` document.
-    let mut terminal = Terminal::new();
-    let (result, checker) = execute(cli, &mut terminal.console()).await;
+    let (result, checker) = execute(cli, &mut console).await;
 
     // Report the command's own error first... Written without panicking:
     // the command already failed, and that exit status must survive a
@@ -215,6 +248,34 @@ async fn run() -> ExitCode {
     }
 
     ExitCode::from(exit)
+}
+
+/// The command `args` ask for.
+///
+/// # Arguments
+///
+/// * `args` - The raw arguments, the program's name first
+///
+/// # Errors
+///
+/// What clap refuses, `--help` and `--version` (errors to clap too), and
+/// `--json` with a command that prints nothing
+/// ([`usage::json_with_quiet`]).
+fn parse(args: &[OsString]) -> std::result::Result<Cli, clap::Error> {
+    let cli = Cli::try_parse_from(args)?;
+    if cli.json && is_quiet(&cli.command) {
+        return Err(usage::json_with_quiet(Cli::command(), args));
+    }
+    Ok(cli)
+}
+
+/// Whether `command` prints nothing at all (`apvm wp is-active --quiet`).
+///
+/// # Arguments
+///
+/// * `command` - The command parsed
+fn is_quiet(command: &Commands) -> bool {
+    matches!(command, Commands::Wp(args) if args.is_quiet())
 }
 
 /// The failure of a `command` that could not start because of `error`, with
@@ -294,11 +355,7 @@ async fn execute(
 ///
 /// * `command` - The command parsed
 fn update_check_eligible(command: &Commands) -> bool {
-    match command {
-        Commands::Update | Commands::Uninstall { .. } => false,
-        Commands::Wp(args) => !args.is_quiet(),
-        _ => true,
-    }
+    !is_quiet(command) && !matches!(command, Commands::Update | Commands::Uninstall { .. })
 }
 
 /// The exit code of a command's `result` (plan §5.5: 0 on success; a
@@ -369,11 +426,6 @@ async fn reply(
             args.execute(&inventory(), control_dir).await,
         )),
         Commands::Group(args) if args.json() => Ok(Reply::Printed(args.execute(&inventory()))),
-        // `apvm --json wp is-active … --quiet` gets past clap's own check
-        // of the two flags; it would print no document at all.
-        Commands::Wp(args) if args.is_quiet() => Err(args.not_started(Failure::Usage(
-            "--json and --quiet contradict each other: pass only one".into(),
-        ))),
         Commands::Wp(args) => {
             let hints = plugin_hints().map_err(|e| not_started(command, e))?;
             let outcome = wp(args, paths, &hints, &inventory(), control_dir, cli.verbose).await;
@@ -642,8 +694,6 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Instant;
 
-    use clap::CommandFactory;
-
     use super::*;
     use crate::commands::Recorder;
 
@@ -727,6 +777,28 @@ mod tests {
         // `conflicts_with` targets and similar wiring mistakes that would
         // otherwise only panic at runtime when the affected command is parsed.
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn a_runtime_that_cannot_start_has_a_document_only_with_json() {
+        let shown = |args: &[&str]| {
+            let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+            let error = io::Error::other("no descriptors");
+            let mut recorder = Recorder::new();
+            let message = recorder.run(None, |console| no_runtime(&error, &args, console));
+            assert_eq!(message, "could not start the async runtime: no descriptors");
+            (recorder.out, message)
+        };
+        for text in [
+            &["apvm", "list"][..],
+            &["apvm", "wp", "run", "--", "--json"],
+        ] {
+            assert_eq!(shown(text).0, "", "{text:?}");
+        }
+        let (out, message) = shown(&["apvm", "list", "--json"]);
+        let document: serde_json::Value = serde_json::from_str(&out).expect("one document");
+        assert_eq!(document["error"]["code"], "internal_error");
+        assert_eq!(document["error"]["message"], message);
     }
 
     #[test]

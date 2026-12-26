@@ -1255,7 +1255,11 @@ fn wp_status_refuses_bad_input_before_connecting() {
         let out = lab.run(args);
         assert_exit(&out, code);
         assert!(stderr(&out).contains(message), "{args:?}: {}", stderr(&out));
-        assert_eq!(stdout(&out), "", "{args:?}");
+        if args.contains(&"--json") {
+            assert_eq!(json(&out)["error"]["code"], "invalid_input", "{args:?}");
+        } else {
+            assert_eq!(stdout(&out), "", "{args:?}");
+        }
     }
     let out = lab.run(&[
         "wp",

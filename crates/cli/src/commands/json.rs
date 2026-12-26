@@ -10,6 +10,10 @@
 //! | `Ok(`[`Reply::Printed`]`)` | nothing more: the command printed its own |
 //! | `Err(failure)` | the failure's document |
 //!
+//! A run that ends before there is a command (refused arguments, `--help`,
+//! `--version`, no async runtime) prints its one document in `main` or
+//! [`crate::usage`].
+//!
 //! Rules for a JSON path:
 //!
 //! - No `println!`: it panics on a closed stdout.
