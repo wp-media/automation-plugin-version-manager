@@ -50,18 +50,12 @@ The user-facing ones are in json.md ("Limits"). Also:
 - Every command answers `--help --json` and a bad flag with one document.
 - `CI` set: a sample that cannot run fails instead of being skipped. As root, or as an id without a name, some samples fail.
 
-## 4. Open, for later
-
-| Point, for the user to decide | Proposal |
-|---|---|
-| An unusable output directory gives `IO error: Permission denied (os error 13)` without the path. The text's header names the directory, the document does not. | Add the path where core creates and writes the output directory; needs a change of text. |
-
-## 5. Not verified
+## 4. Not verified
 
 - `update --json` end to end on macOS. Checked by hand on Linux arm64: already latest, updated (a copy built as 0.0.1), binary not replaceable.
 - Windows: `uninstall --json` and `update --json` were read, not run (self-replace 1.5.1). An error after the exe has left `bin/` (its helper process does not start) is reported as "not removed", in text too.
 
-## 6. Phases
+## 5. Phases
 
 All done: J0.1–J0.4 (stderr in one function, no home directory, shared fake server, unusable token), J1.1A–J1.5 (notices, global flag, argument errors, documentation, coverage test), J2.1–J2.3 (`config`, `cache`, `info`), J3 (`build`), J4.1–J4.7 (`server`, `site`, `group`, questions nobody can see, damaged locks), J5.1–J5.3 (`skill`, `update`, `uninstall`), J6 (`wp install`), J7 (gate closed, every line of text compared with D16).
 

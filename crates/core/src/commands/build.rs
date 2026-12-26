@@ -3,6 +3,7 @@
 //! This module provides the main build command that handles building a project
 //! from any git reference (PR, branch, tag, or commit) with automatic detection.
 
+use crate::build::fs::{create_output_dir, naming};
 use crate::build::plugins::VersionOverride;
 use crate::build::progress::{BuildEvent, BuildPhase, BuildStep, ProgressReporter};
 use crate::build::{ArtifactOrigin, BuildResult, ProducedArtifact};
@@ -2490,12 +2491,7 @@ impl<'a> BuildCommand<'a> {
                     .map_err(Error::Io)?,
             )
         } else {
-            std::fs::create_dir_all(output_dir).map_err(|e| {
-                Error::Build(format!(
-                    "Failed to create output directory '{}': {e}",
-                    output_dir.display()
-                ))
-            })?;
+            create_output_dir(output_dir).map_err(|e| Error::Build(e.to_string()))?;
             None
         };
         let download_dir: &Path = match &warm_tmp {
@@ -2573,7 +2569,7 @@ impl<'a> BuildCommand<'a> {
                     std::fs::write(&dest, &bytes)
                 };
                 saved.map_err(|e| {
-                    Error::Build(format!("Failed to write asset '{}': {e}", dest.display()))
+                    Error::Build(naming("Failed to write asset", &dest, &e).to_string())
                 })?;
 
                 reporter.report(&BuildEvent::StepCompleted {

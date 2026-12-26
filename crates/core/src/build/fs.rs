@@ -24,6 +24,7 @@
 //! - [`matches_exclusion_at_depth`] — same check, including the
 //!   depth-sensitive [`ExclusionPattern::RootPrefix`]
 
+use std::io;
 use std::path::Path;
 
 use walkdir::WalkDir;
@@ -484,6 +485,33 @@ pub fn create_zip_archive(
 // =============================================================================
 // Tests
 // =============================================================================
+
+// =============================================================================
+// Output Directory
+// =============================================================================
+
+/// Create the output directory `dir`, with its parents, unless it exists.
+///
+/// # Errors
+///
+/// The system's error, naming `dir` ([`naming`]).
+pub(crate) fn create_output_dir(dir: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(dir)
+        .map_err(|error| naming("Failed to create output directory", dir, &error))
+}
+
+/// `error` with what failed and where: `<what> '<path>': <error>`. The kind
+/// is kept; the path is shown with control characters escaped.
+///
+/// # Arguments
+///
+/// * `what` - What failed, e.g. `Failed to write artifact`
+/// * `path` - The file or directory it failed on
+/// * `error` - The system's error; it must not name the path itself
+pub(crate) fn naming(what: &str, path: &Path, error: &io::Error) -> io::Error {
+    let path = apvm_sites::printable(&path.to_string_lossy());
+    io::Error::new(error.kind(), format!("{what} '{path}': {error}"))
+}
 
 #[cfg(test)]
 mod tests {
@@ -955,6 +983,52 @@ mod tests {
         assert!(
             err.to_string().contains("Failed to create archive file"),
             "{err}"
+        );
+    }
+
+    // =========================================================================
+    // create_output_dir / naming
+    // =========================================================================
+
+    #[test]
+    fn create_output_dir_creates_parents_and_accepts_an_existing_one() {
+        let base = TempDir::new().unwrap();
+        let dir = base.path().join("a/b");
+        create_output_dir(&dir).unwrap();
+        assert!(dir.is_dir());
+        create_output_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn create_output_dir_errors_name_the_directory_once_with_the_reason() {
+        // A file in its place, then one in the place of its parent.
+        let file = tempfile::NamedTempFile::new().unwrap();
+        for dir in [file.path().to_path_buf(), file.path().join("out")] {
+            let system = std::fs::create_dir_all(&dir).unwrap_err();
+            let error = create_output_dir(&dir).unwrap_err();
+            assert_eq!(error.kind(), system.kind());
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "Failed to create output directory '{}': {system}",
+                    dir.display()
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn naming_escapes_the_path_and_keeps_the_kind() {
+        let error = io::Error::from(io::ErrorKind::StorageFull);
+        let named = naming(
+            "Failed to write artifact",
+            Path::new("a\n\u{1b}[31m"),
+            &error,
+        );
+        assert_eq!(named.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(
+            named.to_string(),
+            format!("Failed to write artifact 'a\\u{{a}}\\u{{1b}}[31m': {error}")
         );
     }
 }

@@ -79,6 +79,20 @@ pub const ROWS: &[Row] = &[runs(
             )
         },
         Sample {
+            case: "unusable-output",
+            exit: 1,
+            ..sample(
+                repository,
+                &[
+                    "imagify",
+                    "branch:develop",
+                    "<SCRATCH>/repo/imagify.php",
+                    "--ver",
+                    "1.2.3",
+                ],
+            )
+        },
+        Sample {
             case: "not-approved",
             exit: 1,
             ..sample(
@@ -298,6 +312,62 @@ fn a_warm_says_cached_only_when_the_cache_has_the_files() {
         let path = &document["artifacts"][0]["path"];
         assert_eq!(path.is_string(), is_cached, "{document}");
         assert_eq!(told(&document, "build").is_empty(), is_cached, "{document}");
+    }
+}
+
+#[test]
+fn an_unusable_output_directory_is_named_once_with_the_reason() {
+    let zip = "imagify-1.2.3.zip";
+    // A new scene, whose cache has the build when `is_cached`, with a file,
+    // and a directory where the zip goes: failures that root has too.
+    let new_scene = |is_cached: bool| {
+        let scene = if is_cached { warmed() } else { repository() };
+        let scene = scene.expect("scene");
+        let scratch = scene.sandbox().scratch().to_path_buf();
+        fs::write(scratch.join("file"), "").expect("file");
+        fs::create_dir_all(scratch.join("out").join(zip).join("x")).expect("directory");
+        scene
+    };
+    let created = "Failed to create output directory";
+    for (output, message) in [
+        (
+            "file",
+            format!("{created} '<SCRATCH>/file': File exists (os error 17)"),
+        ),
+        (
+            "file/a\n\u{1b}[31m",
+            format!(
+                "{created} '<SCRATCH>/file/a\\u{{a}}\\u{{1b}}[31m': Not a directory (os error 20)"
+            ),
+        ),
+        (
+            "out",
+            format!("Failed to write artifact '<SCRATCH>/out/{zip}': Is a directory (os error 21)"),
+        ),
+    ] {
+        let message = format!("IO error: {message}");
+        let output = format!("<SCRATCH>/{output}");
+        let github = ["build", FROM_CACHE[0], FROM_CACHE[1], &output];
+        let github = [&github[..], &["--ver", "1.2.3"]].concat();
+        let repo = ["--repo", "<SCRATCH>/repo", "--trust-fork"];
+        let local = [&["build", "imagify", "HEAD", &output][..], &repo[..]].concat();
+        for (args, is_cached) in [(&github, false), (&github, true), (&local, false)] {
+            let scene = new_scene(is_cached);
+            let out = scene.run("build", args, Stderr::Open);
+            assert_exit(&out, 1);
+            let errors = scene.named(&stderr(&out));
+            let last = errors.lines().last();
+            assert_eq!(last, Some(&*format!("Error: {message}")), "{errors}");
+
+            let scene = new_scene(is_cached);
+            let args = [&args[..], &["--json"]].concat();
+            let out = scene.run("build", &args, Stderr::Open);
+            assert_exit(&out, 1);
+            let document = json(&out);
+            assert_eq!(document["error"]["code"], "build_failed");
+            let told = document["error"]["message"].as_str().expect("a message");
+            assert_eq!(scene.named(told), message);
+        }
     }
 }
 

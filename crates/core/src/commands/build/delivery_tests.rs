@@ -12,13 +12,14 @@ use apvm_config::Config;
 use apvm_storage::{ArtifactStore, ReleaseMetadata, SourceArtifact};
 use tempfile::TempDir;
 
-use super::{BuildCommand, BuildOutput, BuildRequest};
+use super::{AssetDownloading, BuildCommand, BuildOutput, BuildRequest};
 use crate::build::plugins::{BuildArtifact, Builder, VersionRequirement};
 use crate::build::progress::{BuildStep, NullReporter};
 use crate::build::{ArtifactOrigin, BuildContext};
 use crate::commands::{ForkApproval, LocalSource};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::git::testutil::{file_url, make_remote_repo};
+use crate::github::ReleaseAsset;
 use crate::projects::{Project, ProjectRegistry};
 
 /// The JSON of release `v1.0.0` of `test/repo`, with the asset `plugin.zip`.
@@ -226,4 +227,49 @@ async fn a_cached_release_ends_with_its_delivery() {
     let origin = fixture.deliver("release:v1.0.0", |request| request).await;
 
     assert_eq!(origin, ArtifactOrigin::Cache);
+}
+
+/// Stands for the download of `asset`.
+fn download(asset: &ReleaseAsset) -> AssetDownloading {
+    let name = asset.name.clone();
+    Box::pin(async { Ok((name, b"asset".to_vec())) })
+}
+
+/// The error of downloading release `v1.0.0` ([`RELEASE`]) into `out`.
+async fn refused_download(fixture: &Fixture, out: &Path) -> Error {
+    let route = "/repos/test/repo/releases/tags/v1.0.0";
+    let github = crate::github::fake::client_routes(&[(route, 200, RELEASE)]);
+    let config = Config::new(fixture.cache.path().to_path_buf());
+    let command =
+        BuildCommand::new(&github, &fixture.registry, &config, None).with_asset_download(download);
+    let request = BuildRequest::new("test", "release:v1.0.0", out);
+    let result = command.execute(request, &NullReporter, false).await;
+    result.expect_err("an unusable output directory")
+}
+
+#[tokio::test]
+async fn a_download_names_the_path_it_cannot_use_escaped() {
+    let fixture = Fixture::new();
+    let base = TempDir::new().unwrap();
+    let shown = |name: &str| format!("{}/{name}", base.path().display());
+
+    let file = base.path().join("a\nfile");
+    std::fs::write(&file, "").unwrap();
+    let system = std::fs::create_dir_all(&file).unwrap_err();
+    let error = refused_download(&fixture, &file).await;
+    let dir = shown("a\\u{a}file");
+    assert_eq!(
+        error.to_string(),
+        format!("Build error: Failed to create output directory '{dir}': {system}")
+    );
+
+    let out = base.path().join("an\nout");
+    std::fs::create_dir_all(out.join("plugin.zip")).unwrap();
+    let system = std::fs::write(out.join("plugin.zip"), "").unwrap_err();
+    let error = refused_download(&fixture, &out).await;
+    let asset = shown("an\\u{a}out/plugin.zip");
+    assert_eq!(
+        error.to_string(),
+        format!("Build error: Failed to write asset '{asset}': {system}")
+    );
 }
