@@ -43,11 +43,11 @@ Status: **released** in **3.6.0** (2026-12-26), with [json-output](json-output.m
 | Cancel and custom limits for `installBuild()` and `apvm wp install` | Default limits only; workarounds in the READMEs | Later: needs a rule for a site that is already changing |
 | Killing background processes whose parent exited, on any system | They survive a stop; one that holds a step's output pipe also keeps the step waiting, up to its limit | Process groups or cgroups, own plan |
 | Killing the whole tree on Windows | `npm`/`composer` under `cmd` may go on, and keep the workspace directory in place | Job Objects, own plan |
-| CLI Ctrl+C cleanup | A process that ends during a build, or in the up to 60 s of its cache write (Ctrl+C, `SIGKILL`, a Node service that exits), leaves a temp directory behind (workspace, or the copies for the cache) | Optional in [3.7.0](3.7.0-build-dedup.md) (P2.2: swept later) |
+| CLI Ctrl+C cleanup | A process that ends during a build, or in the up to 60 s of its cache write (Ctrl+C, `SIGKILL`, a Node service that exits), leaves a temp directory behind (workspace, or the copies for the cache) | Later; design in [3.7.0, §6](3.7.0-build-dedup.md#6-not-in-370) |
 | Interrupting synchronous work (delivery, zip creation, builder hooks) | A stop is noticed only once it returns | No plan |
 | A limit in the sync `Apvm::new` and `Apvm::new_empty` with no cache yet and its lock held | They wait (documented) | Use `Apvm::new_async` |
 | `signal`/`timeoutMs` on `buildFrom*` and `downloadRelease` | Use `build()` | No plan |
-| A limit for opening the `--repo` clone (`build`, `wp install`) | A `git` that hangs there (e.g. a dead network mount) hangs apvm | Optional in [3.7.0](3.7.0-build-dedup.md) (P2.1) |
+| A limit for opening the `--repo` clone (`build`, `wp install`) | A `git` that hangs there (e.g. a dead network mount) hangs apvm | [3.7.0](3.7.0-build-dedup.md) (P2.1) |
 | #3 duplicate parallel builds | Both still build in full | [3.7.0](3.7.0-build-dedup.md) |
 | #1 WP Rocket license in the zip | None | Needs decisions on key storage |
 | Protecting an old `config.json` nobody saves again | Keeps its mode | Release note |
