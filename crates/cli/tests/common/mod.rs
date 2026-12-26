@@ -223,10 +223,22 @@ impl Sandbox {
     /// Copy the test's `apvm` binary to `<home>/.apvm/bin/apvm` and return
     /// that path — the installer's layout. Self-destructive commands
     /// (`uninstall`) run against this throwaway copy, never the build output.
+    ///
+    /// Each call makes a new file, never writes into an earlier copy: macOS
+    /// keeps what it knows of a file's code signature when the file is
+    /// overwritten, and may kill (`SIGKILL`) what runs from it next
+    /// (<https://developer.apple.com/documentation/security/updating-mac-software>);
+    /// Linux refuses to overwrite a copy that still runs.
     pub fn installed_copy(&self) -> PathBuf {
         let bin_dir = self.home().join(".apvm").join("bin");
         std::fs::create_dir_all(&bin_dir).expect("create bin dir");
         let copy = bin_dir.join("apvm");
+        match std::fs::remove_file(&copy) {
+            Err(error) if error.kind() != ErrorKind::NotFound => {
+                panic!("remove the earlier copy: {error}")
+            }
+            _ => {}
+        }
         std::fs::copy(APVM, &copy).expect("copy apvm binary");
         copy
     }
