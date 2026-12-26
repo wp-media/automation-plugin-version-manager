@@ -578,7 +578,7 @@ Site flags (shared by `add` and `edit`): `[--url <URL>] [--wp-cli "<CMD>"]
 | `show <ID>` | `[--json]` — the record, its groups, and the **effective** settings with where each comes from |
 | `remove <ID>` | `[-y\|--yes]` — also leaves its groups; asks first, and **needs `-y` when stdin is not a terminal** |
 | `test` | `[<ID>…] [-s\|--site <ID>]… [-g\|--group <ID>]… [--server <ID>]… [--all-sites] [--trust-new-host-key] [--json] [-j\|--jobs <N>]` — at least one target (a union, inventory order); probes each site read-only, `-j` at a time (default 4, max 32; at most 4 per server); exit 1 if any failed |
-| `unlock <ID>` | `[-y\|--yes]` — shows the site lock's holder (`Site 'shop' is locked: held by 'qa@laptop' (uid 33, pid 42, 'activate') since …`), asks (`-y` needed without a terminal), then removes **only that lock** (by token, as the identity); no lock → exit 0; an entry that is not the identity's lock directory → refused before asking; it and a lock replaced meanwhile → left alone, exit 1 (`site_locked`) |
+| `unlock <ID>` | `[-y\|--yes]` — shows the site lock's holder (`Site 'shop' is locked: held by 'qa@laptop' (uid 33, pid 42, 'activate') since …`), asks (`-y` needed without a terminal), then removes **only that lock** (by token, or a damaged one by its inodes, size and an age over a minute; as the identity); no lock → exit 0; an entry that is not the identity's lock directory → refused before asking; it and a lock replaced meanwhile → left alone, exit 1 (`site_locked`) |
 
 - **The probe** (`test`, and `add` unless `--no-test`) logs in, reads the
   login user, walks to the plugins directory (owner, group, mode), picks

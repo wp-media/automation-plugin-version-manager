@@ -2937,6 +2937,91 @@ fn site_unlock_with_json_needs_yes_without_a_terminal_and_tells_how_it_ended() {
     assert!(!lock.exists());
 }
 
+#[test]
+fn site_unlock_removes_a_lock_whose_holder_was_cut_short() {
+    let Some(lab) = Lab::new() else { return };
+    lab.lifecycle_site("akismet active\n");
+    let lock = lab.lock_dir();
+    let minute = std::time::Duration::from_secs(60);
+    let held = format!("held by ? (uid {})", id("-u"));
+    let unlock = ["site", "unlock", "lab", "-y", "--json"];
+    for holder in [Some("token=0123456789abc"), Some(""), None] {
+        fs::create_dir(&lock).expect("lock");
+        if let Some(text) = holder {
+            fs::write(lock.join("holder"), text).expect("holder");
+        }
+        let modified = |when: std::time::SystemTime| {
+            let paths = [lock.join("holder"), lock.clone()];
+            for path in paths.iter().filter(|path| path.exists()) {
+                let file = fs::File::open(path).expect("open");
+                file.set_modified(when).expect("date");
+            }
+        };
+        // Just made: another run may be about to write its token.
+        let out = lab.run(&unlock);
+        assert_exit(&out, 1);
+        let doc = json(&out);
+        assert_eq!(doc["error"]["code"], "site_locked", "{holder:?}");
+        let message = doc["error"]["message"].as_str().expect("a message");
+        assert!(
+            message.ends_with(
+                ": it has no valid token, and is very recent or cannot be checked: another run \
+                 may be taking it; try again later; if it stays like this, remove it by hand"
+            ),
+            "{message}"
+        );
+        assert_eq!(
+            doc["notices"],
+            serde_json::json!([{"kind": "lock_holder", "message": held}])
+        );
+        assert!(lock.exists(), "{holder:?}");
+
+        modified(std::time::SystemTime::now() - 3 * minute);
+        let out = lab.run(&unlock);
+        assert_exit(&out, 0);
+        assert_eq!(
+            json(&out),
+            serde_json::json!({"schema": 1, "ok": true, "site": "lab", "outcome": "removed",
+                "holder": held})
+        );
+        assert!(lab.tmp_entries().is_empty(), "{:?}", lab.tmp_entries());
+    }
+}
+
+#[test]
+fn site_unlock_refuses_a_lock_whose_token_it_cannot_read_before_asking() {
+    let Some(lab) = Lab::new() else { return };
+    lab.lifecycle_site("akismet active\n");
+    let lock = lab.lock_dir();
+    let holder = lock.join("holder");
+    let token = format!("token={}\n", "a".repeat(32));
+    fs::create_dir(&lock).expect("lock");
+    // Below the lines that are shown, or in a file nobody can read.
+    fs::write(&holder, format!("{}{token}", "x=y\n".repeat(8))).expect("holder");
+    let refused = || {
+        // No terminal and no `-y`, but that is not why.
+        let out = lab.run(&["site", "unlock", "lab", "--json"]);
+        assert_exit(&out, 1);
+        let doc = json(&out);
+        assert_eq!(doc["error"]["code"], "site_locked", "{doc}");
+        let expected = format!(
+            "cannot remove the site lock '{}': no token could be read from its holder, so it may \
+             be a live run's; the next run removes it once it is 30 minutes old, or remove it by \
+             hand",
+            lock.display()
+        );
+        assert_eq!(doc["error"]["message"], expected);
+        assert_eq!(doc["notices"][0]["kind"], "lock_holder", "{doc}");
+        assert!(holder.exists());
+    };
+    refused();
+    if id("-u") != "0" {
+        fs::write(&holder, token).expect("holder");
+        set_mode(&holder, 0o000);
+        refused();
+    }
+}
+
 // ── questions nobody can see ─────────────────────────────────────────────
 
 /// Every command that asks, each of which has something to ask about in an

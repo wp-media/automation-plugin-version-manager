@@ -279,11 +279,14 @@ group remove     {removed: {group: id, sites: [id]}}
 - `group remove`: `sites` are those it listed; they stay in the inventory.
 - `server remove`: `groups` are those the removed sites were in.
 - `site unlock`: `holder` is the lock shown, `null` for `no_lock`. `changed`
-  (another run took the lock) and `not_ours` give `ok: false` and exit 1, nothing
-  removed. For `changed`, and `not_ours` after a replacement, `holder` is the
-  entry there now (`null` if it could not be read), and the one shown is the
-  `lock_holder` notice. After an `error` that follows the question or `-y`, the
-  lock may already be removed: run it again.
+  (another run took the lock, or something wrote to it) and `not_ours` give
+  `ok: false` and exit 1, nothing removed. For `changed`, and `not_ours` after a
+  replacement, `holder` is the entry there now (`null` if it could not be read),
+  and the one shown is the `lock_holder` notice. After an `error` that follows
+  the question or `-y`, the lock may already be removed: run it again. A damaged
+  lock (no valid token: a disk that filled up, a killed run) is removed only once
+  it is over a minute old (two on some servers); before, `error` (`site_locked`),
+  as for a lock whose token cannot be read.
 
 ## wp
 

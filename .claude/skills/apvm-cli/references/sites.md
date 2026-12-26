@@ -474,8 +474,10 @@ or a read-only inventory fails before asking.
 `apvm site unlock <ID> [-y|--yes]` removes a **stuck site lock** (plan
 §6.13): the directory each `apvm wp` change holds in the site's temporary
 directory (`--tmp-dir`, default `/tmp`) while it works; a lock nobody
-refreshed for 30 minutes is broken by the next run anyway. It probes the
-site, reads the lock as the identity, and shows it:
+refreshed for 30 minutes is broken by the next run anyway (not where moving a
+directory changes its time, as on f2fs and FreeBSD's UFS: there unlock it, or
+remove a damaged one by hand). It probes the site, reads the lock as the
+identity, and shows it:
 
 ```
 Site 'shop' is locked: held by 'qa@laptop' (uid 33, pid 42, 'activate') since 2026-11-30T10:00:00Z.
@@ -485,18 +487,22 @@ Removed the lock of site 'shop'.
 
 - No lock: `Site 'shop' has no lock: nothing to remove.` (exit 0, nothing
   asked).
-- Asked unless `-y`; without a terminal it fails (exit 1,
-  `confirmation_required`, `… pass -y (--yes) to remove it without
-  asking`); declined: `Aborted. Nothing changed.` (exit 0).
-- **Only the lock shown is removed** (by its token, as the identity): a
-  lock another run took while you answered is left alone (`the lock of
-  site 'shop' changed since it was shown (now held by …); nothing removed:
-  run the command again to see it`, exit 1, `site_locked`); so is another
-  account's entry (sticky `/tmp`) or anything but a lock directory at its
-  name, refused as soon as it is shown, before any question (`… is not
-  the site identity's lock (…); nothing removed: its owner or an
-  administrator must remove it`). Gone meanwhile: `The lock of site
-  'shop' was already gone: nothing removed.` (exit 0).
+- Asked unless `-y`; without a terminal (with `--json`, stderr must be one too)
+  it fails (exit 1, `confirmation_required`, `… pass -y (--yes) to remove it
+  without asking`); declined: `Aborted. Nothing changed.` (exit 0).
+- **Only the lock shown is removed** (by its token, as the identity; a damaged
+  one, without a valid token, by its inodes and size, and only once it is over a
+  minute old, two on some servers: before, `… another run may be taking it; try
+  again later`, exit 1, `site_locked`): a lock another run took while you
+  answered is left alone (`the lock of site 'shop' changed since it was shown
+  (now held by …); nothing removed: run the command again to see it`, exit 1,
+  `site_locked`); so is another account's entry (sticky `/tmp`) or anything but
+  a lock directory at its name, refused as soon as it is shown, before any
+  question (`… is not the site identity's lock (…); nothing removed: its owner
+  or an administrator must remove it`), and so is a lock whose holder's token
+  cannot be read (`cannot remove the site lock '…': …, so it may be a live
+  run's; …`). Gone meanwhile: `The lock of site 'shop' was already gone: nothing
+  removed.` (exit 0).
 - An unknown site fails before connecting (exit 1); probe and SSH
   failures exit 1 with their code.
 

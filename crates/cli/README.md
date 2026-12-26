@@ -577,7 +577,7 @@ apvm site unlock shop [-y]       # show the lock's holder, ask, remove that lock
 | `show <ID>` | `--json` |
 | `remove <ID>` | `-y`/`--yes` (it also leaves its groups) |
 | `test` | `[<ID>…]`, `-s`/`--site`, `-g`/`--group`, `--server`, `--all-sites` (at least one; a union in inventory order), `--trust-new-host-key`, `--json`, `-j`/`--jobs <N>` (1–32, default 4; at most 4 per server) |
-| `unlock <ID>` | `-y`/`--yes`: shows the holder (`held by 'qa@laptop' (uid 33, pid 42, 'activate') since …`), asks (without a terminal `-y` is required), then removes only that lock, by token, as the identity; no lock: exit 0; an entry that is not the identity's lock directory: refused before asking; it and a lock replaced meanwhile are left alone, exit 1 (`site_locked`) |
+| `unlock <ID>` | `-y`/`--yes`: shows the holder (`held by 'qa@laptop' (uid 33, pid 42, 'activate') since …`), asks (without a terminal `-y` is required), then removes only that lock, as the identity: by its token, or a damaged one by its inodes, size and an age over a minute; no lock: exit 0; an entry that is not the identity's lock directory: refused before asking; it and a lock replaced meanwhile are left alone, exit 1 (`site_locked`) |
 
 The site flags are `--url`, `--wp-cli "<CMD>"` (split at whitespace: one
 program, or a PHP interpreter with `-n`/`-q` and the WP-CLI script),

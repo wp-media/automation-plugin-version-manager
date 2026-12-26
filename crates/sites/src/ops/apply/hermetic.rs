@@ -378,6 +378,64 @@ async fn site_unlock_removes_only_the_lock_it_showed_through_the_real_script() {
     assert_eq!(std::fs::read_dir(tmp(&lab)).unwrap().count(), 0);
 }
 
+#[tokio::test]
+async fn site_unlock_removes_a_damaged_lock_only_as_it_showed_it() {
+    use crate::ops::lock::Removal;
+    let Some(lab) = lab("akismet active\n") else {
+        return;
+    };
+    let dir = tmp(&lab).to_str().unwrap().to_string();
+    let manager = SiteManager::new(
+        lab.inventory(|site| site.remote_tmp_dir = Some(dir)),
+        hints(),
+        SessionOptions::new(lab.ssh_options()),
+    );
+    let lock = lock_dir(&lab);
+    // A holder cut short by a full disk, some minutes ago.
+    let write = |holder: &str| {
+        std::fs::write(lock.join("holder"), holder).unwrap();
+        for path in [lock.join("holder"), lock.clone()] {
+            let when = SystemTime::now() - Duration::from_secs(180);
+            std::fs::File::open(path)
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+        }
+    };
+    std::fs::create_dir(&lock).unwrap();
+    write("token=0123456789abc");
+    let show = || async { manager.lock_holder("lab", &NullReporter).await.unwrap() };
+    let shown = show().await.unwrap();
+    assert!(shown.mine && shown.token().is_none(), "{shown:?}");
+    // While the question was open: another damaged one, then a valid one.
+    for (holder, by) in [
+        ("token=fedcba98765\n", None),
+        (
+            "token=fedcba9876543210fedcba9876543210\nby=z@w\n",
+            Some("z@w"),
+        ),
+    ] {
+        write(holder);
+        let removal = manager.unlock("lab", &shown, &NullReporter).await.unwrap();
+        assert!(
+            matches!(&removal, Removal::Changed(Some(now)) if now.by.as_deref() == by),
+            "{removal:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(lock.join("holder")).unwrap(),
+            holder
+        );
+    }
+    // Shown again, and unchanged: removed.
+    write("token=0123456789abc");
+    let shown = show().await.unwrap();
+    assert_eq!(
+        manager.unlock("lab", &shown, &NullReporter).await.unwrap(),
+        Removal::Removed
+    );
+    assert_eq!(std::fs::read_dir(tmp(&lab)).unwrap().count(), 0);
+}
+
 /// `apvm wp ownership` of `slug` (`fix`: `--fix`).
 ///
 /// # Arguments

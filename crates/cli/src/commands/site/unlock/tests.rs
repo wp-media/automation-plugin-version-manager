@@ -20,6 +20,8 @@ struct Script {
     holder: Option<String>,
     /// Whether that lock is the identity's own directory.
     mine: bool,
+    /// Why its removal would be refused, if it would.
+    refusal: Option<LockFailure>,
     /// What `unlock` ends with.
     removal: Unlocked,
     /// Fail `holder` with this (unreachable) instead.
@@ -40,6 +42,7 @@ impl Default for FakeLocks {
         Self(Rc::new(RefCell::new(Script {
             holder: None,
             mine: true,
+            refusal: None,
             removal: Unlocked::Absent,
             unreachable: false,
             lost: false,
@@ -81,11 +84,12 @@ impl SiteLocks for FakeLocks {
         let answer = if script.unreachable {
             Err(timeout())
         } else {
-            let mine = script.mine;
-            Ok(script
-                .holder
-                .clone()
-                .map(|text| ShownLock { text, mine, key: 7 }))
+            Ok(script.holder.clone().map(|text| ShownLock {
+                text,
+                mine: script.mine,
+                refusal: script.refusal.clone(),
+                key: 7,
+            }))
         };
         Box::pin(async move { answer })
     }
@@ -297,6 +301,32 @@ fn an_entry_not_the_identity_s_is_refused_before_asking_even_without_a_terminal(
     }
     // Never sent to the removal.
     assert_eq!(locks.calls(), ["holder:shop", "holder:shop"]);
+}
+
+#[test]
+fn a_lock_whose_token_cannot_be_read_is_refused_before_asking() {
+    let fixture = Fixture::new();
+    let locks = FakeLocks::held(HOLDER, Unlocked::Removed);
+    let failure = LockFailure::Unidentified {
+        path: "/tmp/apvm-lock-x".into(),
+    };
+    locks.0.borrow_mut().refusal = Some(failure.clone());
+    for yes in [false, true] {
+        let (result, recorder) = fixture.run("shop", yes, Some(true), &locks);
+        let refused = result.unwrap_err();
+        assert_eq!((refused.exit_code(), refused.code()), (1, "site_locked"));
+        assert_eq!(refused.to_string(), failure.to_string());
+        assert_eq!(recorder.out, shown_line());
+        assert!(recorder.asked.is_empty(), "nothing is asked");
+    }
+    let (_, recorder) = fixture.json(&["shop"], |_| Ok(Some(true)), &locks);
+    let document = recorder.document();
+    assert_eq!(document["error"]["code"], "site_locked");
+    assert_eq!(document["error"]["message"], failure.to_string());
+    assert_eq!(document["notices"], serde_json::json!([holder_notice()]));
+    assert!(recorder.asked.is_empty());
+    // Never sent to the removal.
+    assert_eq!(locks.calls(), ["holder:shop"; 3]);
 }
 
 #[test]
