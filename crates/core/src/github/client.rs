@@ -525,27 +525,7 @@ impl GitHubClient {
             request = request.header("Authorization", format!("Bearer {token}"));
         }
 
-        let response = request.send().await.map_err(|e| {
-            crate::error::Error::Build(format!("Failed to request asset '{}': {e}", asset.name))
-        })?;
-
-        if !response.status().is_success() {
-            return Err(crate::error::Error::Build(format!(
-                "Failed to download asset '{}': HTTP {}",
-                asset.name,
-                response.status()
-            )));
-        }
-
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|e| {
-                crate::error::Error::Build(format!("Failed to read asset '{}': {e}", asset.name))
-            })?
-            .to_vec();
-
-        Ok(bytes)
+        asset_bytes(request, &asset.name).await
     }
 }
 
@@ -583,27 +563,46 @@ pub async fn download_asset_owned(
         request = request.header("Authorization", format!("Bearer {token}"));
     }
 
-    let response = request.send().await.map_err(|e| {
-        crate::error::Error::Build(format!("Failed to request asset '{}': {e}", asset.name))
-    })?;
+    let bytes = asset_bytes(request, &asset.name).await?;
+    Ok((asset.name, bytes))
+}
+
+/// Send `request`, for the release asset `name`, and read the whole answer.
+///
+/// # Errors
+///
+/// [`Error::Build`], naming the asset: no answer, an HTTP error, or an answer
+/// cut half way.
+async fn asset_bytes(request: reqwest::RequestBuilder, name: &str) -> Result<Vec<u8>> {
+    let response = request
+        .send()
+        .await
+        .map_err(|e| Error::Build(format!("Failed to request asset '{name}': {e}")))?;
 
     if !response.status().is_success() {
-        return Err(crate::error::Error::Build(format!(
-            "Failed to download asset '{}': HTTP {}",
-            asset.name,
+        return Err(Error::Build(format!(
+            "Failed to download asset '{name}': HTTP {}",
             response.status()
         )));
     }
 
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|e| {
-            crate::error::Error::Build(format!("Failed to read asset '{}': {e}", asset.name))
-        })?
-        .to_vec();
+    let bytes = response.bytes().await.map_err(|e| {
+        let e = without_query(e);
+        Error::Build(format!("Failed to read asset '{name}': {e}"))
+    })?;
+    Ok(bytes.to_vec())
+}
 
-    Ok((asset.name, bytes))
+/// `error` without the query of its URL: GitHub redirects a download to a long
+/// signed URL, and the rest still tells which host failed.
+///
+/// Only needed once there is an answer: until then reqwest names the URL that
+/// was asked for, not the one it was redirected to.
+fn without_query(mut error: reqwest::Error) -> reqwest::Error {
+    if let Some(url) = error.url_mut() {
+        url.set_query(None);
+    }
+    error
 }
 
 /// Whether `sha` (as the commits API returned it) is the commit `reference`
@@ -750,6 +749,59 @@ pub(crate) fn pr_fetch_error(pr_number: u64, error: &Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A local server that sends its first client to a signed URL of its own,
+    /// and gives the second one `answer`, then closes. Returns its address.
+    fn redirecting_server(answer: &'static str) -> String {
+        use std::io::{BufRead, BufReader, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a local port");
+        let address = listener.local_addr().expect("its address").to_string();
+        let redirect = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://{address}/file?sig=SIGNED\r\n\
+             Content-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        std::thread::spawn(move || {
+            for answer in [redirect.as_str(), answer] {
+                let (mut stream, _) = listener.accept().expect("a client");
+                let request = BufReader::new(&stream).lines();
+                let headers = request.map_while(std::result::Result::ok);
+                headers.take_while(|line| !line.is_empty()).for_each(drop);
+                stream.write_all(answer.as_bytes()).expect("answer");
+            }
+        });
+        address
+    }
+
+    /// [`asset_bytes`] of the asset `a.zip` from a [`redirecting_server`],
+    /// and its address.
+    async fn downloaded(answer: &'static str) -> (Result<Vec<u8>>, String) {
+        let address = redirecting_server(answer);
+        let client = reqwest::Client::builder().no_proxy().build();
+        let request = client.expect("a client").get(format!("http://{address}/"));
+        (asset_bytes(request, "a.zip").await, address)
+    }
+
+    #[tokio::test]
+    async fn an_asset_is_downloaded_whole_or_refused_without_its_signed_url() {
+        let (whole, _) = downloaded("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nzip").await;
+        assert_eq!(whole.expect("downloaded"), b"zip");
+
+        let (refused, _) = downloaded("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n").await;
+        let expected = "Failed to download asset 'a.zip': HTTP 403 Forbidden";
+        let error = refused.expect_err("refused").to_string();
+        assert!(error.ends_with(expected), "{error}");
+
+        // Cut half way: what failed is told, without the signature.
+        let (cut, address) = downloaded("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nzip").await;
+        let error = cut.expect_err("cut").to_string();
+        assert!(
+            error.contains("Failed to read asset 'a.zip': error "),
+            "{error}"
+        );
+        let url = format!(" for url (http://{address}/file)");
+        assert!(error.ends_with(&url), "{error}");
+    }
 
     /// An octocrab PR payload with only the fields GitHub always sends plus
     /// the head/base repos under test (`None` = repo omitted).
