@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "key": "cache",
+  "value": "true",
+  "source": "default",
+  "masked": false,
+  "was_set": false,
+  "config_file_removed": false
+}

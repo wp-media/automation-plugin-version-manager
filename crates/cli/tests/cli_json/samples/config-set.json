@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "key": "token",
+  "value": "ghp_***...1234",
+  "source": "file",
+  "masked": true
+}
