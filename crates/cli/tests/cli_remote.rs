@@ -1921,7 +1921,7 @@ fn wp_install_stages_installs_and_activates_zips_in_dependency_order() {
     assert_eq!(
         lab.tmp_entries(),
         Vec::<String>::new(),
-        "staging and lock removed"
+        "staging and lock removed: {text}"
     );
     assert!(
         lab.run_logs()
