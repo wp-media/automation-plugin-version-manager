@@ -450,7 +450,7 @@ impl ServerArgs {
     }
 
     /// Whether the user asked for JSON output.
-    fn json(&self) -> bool {
+    pub fn json(&self) -> bool {
         match &self.action {
             ServerAction::Defaults(args) => args.json,
             ServerAction::List(args) => args.json,

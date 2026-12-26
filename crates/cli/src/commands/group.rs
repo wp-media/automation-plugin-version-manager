@@ -198,7 +198,7 @@ impl GroupArgs {
     }
 
     /// Whether the user asked for JSON output.
-    fn json(&self) -> bool {
+    pub fn json(&self) -> bool {
         match &self.action {
             GroupAction::List(args) => args.json,
             GroupAction::Show(args) => args.json,

@@ -23,7 +23,6 @@ mod update_check;
 use openssl as _;
 
 use std::future::Future;
-use std::io::Write;
 use std::panic::{self, AssertUnwindSafe};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -33,11 +32,14 @@ use tokio::runtime::Runtime;
 
 use apvm_core::Apvm;
 use apvm_core::config_io::load_config_file;
+use apvm_core::projects::ProjectRegistry;
+use apvm_sites::PluginHints;
 use apvm_sites::inventory::io as inventory_io;
 
+use crate::commands::json::{self, Reply, not_yet};
 use crate::commands::{
-    BuildArgs, CacheArgs, ConfigArgs, Failure, GroupArgs, InfoArgs, ServerArgs, SiteArgs,
-    SkillArgs, WpArgs,
+    BuildArgs, CacheArgs, ConfigArgs, Console, Failure, GroupArgs, INTERNAL_ERROR, InfoArgs,
+    ServerArgs, SiteArgs, SkillArgs, Terminal, WpArgs, show_failure,
 };
 use crate::paths::Paths;
 
@@ -67,6 +69,11 @@ struct Cli {
     /// Enable verbose output (shows commands and full output)
     #[arg(long, global = true)]
     verbose: bool,
+
+    /// Print one JSON document on stdout instead of text (progress,
+    /// questions and errors stay on stderr)
+    #[arg(long, global = true)]
+    json: bool,
 
     #[command(subcommand)]
     command: Commands,
@@ -139,7 +146,8 @@ fn main() -> ExitCode {
         {
             Ok(runtime) => run_to_end(runtime, run(), EXIT_PATIENCE),
             Err(e) => {
-                status::print_line(&format!("Error: could not start the async runtime: {e}"));
+                // The arguments are not parsed yet, `--json` included.
+                status::try_print_line(&format!("Error: could not start the async runtime: {e}"));
                 ExitCode::FAILURE
             }
         }
@@ -173,21 +181,21 @@ fn run_to_end<F: Future>(runtime: Runtime, future: F, patience: Duration) -> F::
 /// Run one CLI invocation end to end.
 ///
 /// Parses the arguments (`--version`, `--help` and argument errors end here,
-/// so they need no home directory), runs the command ([`execute`]), reports
-/// its error if any, and — as the very last output — surfaces an
-/// available-update notice via [`update_check`]. Owns the final [`ExitCode`]
-/// so ordering between the command's error and the update notice is
-/// guaranteed.
+/// so they need no home directory), runs the command ([`execute`], which
+/// with `--json` also prints its document), reports its error if any, and —
+/// as the very last output — surfaces an available-update notice via
+/// [`update_check`]. Owns the final [`ExitCode`] so ordering between the
+/// command's error and the update notice is guaranteed.
 async fn run() -> ExitCode {
     // Parse CLI arguments
     let cli = Cli::parse();
+    if cli.json {
+        status::set_best_effort();
+    }
 
-    // Every path of apvm derives from the home directory: without one, no
-    // command runs, and that is reported as any command's error.
-    let (result, checker) = match defaults::require_home() {
-        Ok(()) => execute(cli).await,
-        Err(e) => (Err(not_started(&cli.command, e).into()), None),
-    };
+    // The run's one console: it keeps the notices of the `--json` document.
+    let mut terminal = Terminal::new();
+    let (result, checker) = execute(cli, &mut terminal.console()).await;
 
     // Report the command's own error first... Written without panicking:
     // the command already failed, and that exit status must survive a
@@ -197,7 +205,7 @@ async fn run() -> ExitCode {
     if let Err(e) = &result
         && !silent
     {
-        let _ = writeln!(std::io::stderr(), "Error: {e}");
+        status::try_print_line(&format!("Error: {e}"));
     }
 
     // ...then the update notice, as the last thing printed. Skipped entirely
@@ -211,27 +219,47 @@ async fn run() -> ExitCode {
 
 /// The failure of a `command` that could not start because of `error`, with
 /// the exit code that command documents for it ([`WpArgs::not_started`];
-/// any other command: 1).
+/// any other command: 1). The config file's errors are
+/// [`Failure::unusable_config`]'s instead.
 ///
 /// # Arguments
 ///
 /// * `command` - The parsed command
 /// * `error` - What stopped it
 fn not_started(command: &Commands, error: apvm_core::Error) -> Failure {
-    let failure = Failure::Core(error);
+    let failure = Failure::command(error, INTERNAL_ERROR);
     match command {
         Commands::Wp(args) => args.not_started(failure),
         _ => failure,
     }
 }
 
-/// Run the parsed command, with the non-blocking background update check
-/// started first so the two overlap. Needs a home directory
-/// ([`defaults::require_home`]).
+/// [`not_started`], its document printed with `--json`.
 ///
 /// # Arguments
 ///
 /// * `cli` - The parsed arguments
+/// * `error` - What stopped the command
+/// * `console` - The run's console
+fn refuse_start(cli: &Cli, error: apvm_core::Error, console: &mut Console<'_>) -> Failure {
+    let failure = not_started(&cli.command, error);
+    if cli.json {
+        show_failure(&failure, console);
+    }
+    failure
+}
+
+/// Run the parsed command, with the non-blocking background update check
+/// started first so the two overlap. With `--json`, its document is printed
+/// here, whatever stopped it.
+///
+/// Every path of apvm derives from the home directory: without one, no
+/// command runs, and that is reported as any command's error.
+///
+/// # Arguments
+///
+/// * `cli` - The parsed arguments
+/// * `console` - The run's console, for the `--json` document
 ///
 /// # Returns
 ///
@@ -239,14 +267,23 @@ fn not_started(command: &Commands, error: apvm_core::Error) -> Failure {
 /// reported (`None` when none was started).
 async fn execute(
     cli: Cli,
+    console: &mut Console<'_>,
 ) -> (
     std::result::Result<(), CommandError>,
     Option<update_check::Checker>,
 ) {
+    if let Err(e) = defaults::require_home() {
+        return (Err(refuse_start(&cli, e, console).into()), None);
+    }
     // Config + notifier state live under the APVM home.
     let paths = Paths::new(defaults::default_apvm_dir().clone());
     let checker = update_check::maybe_start(&paths, update_check_eligible(&cli.command));
-    (dispatch(cli, &paths).await, checker)
+    let result = if cli.json {
+        json::finish(reply(&cli, &paths).await, console).map_err(Into::into)
+    } else {
+        dispatch(cli, &paths).await
+    };
+    (result, checker)
 }
 
 /// Whether `command` may show the update notice: not `update` (does its
@@ -287,7 +324,63 @@ fn exit_status(result: &std::result::Result<(), CommandError>) -> (u8, bool) {
 /// after `Error: ` and exits with [`exit_status`]'s code.
 type CommandError = Box<dyn std::error::Error>;
 
-/// Dispatch to the appropriate command handler.
+/// Run the command with `--json`, for [`json::finish`] to print its
+/// document. The counterpart of [`dispatch`].
+///
+/// The `match` has no `_`: a new command does not compile without a JSON
+/// path. A command whose document is not made yet is refused ([`not_yet`]),
+/// so that `--json` never prints text.
+///
+/// # Arguments
+///
+/// * `cli` - The parsed arguments
+/// * `paths` - The APVM home's paths
+///
+/// # Errors
+///
+/// What stopped the command before it had a document.
+async fn reply(cli: &Cli, paths: &Paths) -> std::result::Result<Reply, Failure> {
+    let command = &cli.command;
+    let inventory = || paths.inventory_file(inventory_io::env_override());
+    let control_dir = paths.ssh_control_dir();
+    match command {
+        Commands::List => {
+            let config = load_config(paths).map_err(Failure::unusable_config)?;
+            let apvm = connect(config).await.map_err(|e| not_started(command, e))?;
+            commands::list::reply(&apvm.registry)
+        }
+        Commands::Server(args) if args.json() => Ok(Reply::Printed(
+            args.execute(&inventory(), control_dir).await,
+        )),
+        Commands::Site(args) if args.json() => Ok(Reply::Printed(
+            args.execute(&inventory(), control_dir).await,
+        )),
+        Commands::Group(args) if args.json() => Ok(Reply::Printed(args.execute(&inventory()))),
+        // `apvm --json wp is-active … --quiet` gets past clap's own check
+        // of the two flags; it would print no document at all.
+        Commands::Wp(args) if args.is_quiet() => Err(args.not_started(Failure::Usage(
+            "--json and --quiet contradict each other: pass only one".into(),
+        ))),
+        Commands::Wp(args) => {
+            let hints = plugin_hints().map_err(|e| not_started(command, e))?;
+            let outcome = wp(args, paths, &hints, &inventory(), control_dir, cli.verbose).await;
+            Ok(Reply::Printed(outcome))
+        }
+        Commands::Build(_) => Err(not_yet("build")),
+        Commands::Info(_) => Err(not_yet("info")),
+        Commands::Cache(_) => Err(not_yet("cache")),
+        Commands::Config(_) => Err(not_yet("config")),
+        Commands::Server(_) => Err(not_yet("server")),
+        Commands::Site(_) => Err(not_yet("site")),
+        Commands::Group(_) => Err(not_yet("group")),
+        Commands::Skill(_) => Err(not_yet("skill")),
+        Commands::Update => Err(not_yet("update")),
+        Commands::Uninstall { .. } => Err(not_yet("uninstall")),
+    }
+}
+
+/// Dispatch to the appropriate command handler, for text output
+/// ([`reply`]: `--json`).
 ///
 /// Separated from [`run`] so the update-notifier orchestration stays free of
 /// per-command branching. Each handler owns its user-facing success output;
@@ -325,7 +418,8 @@ async fn dispatch(cli: Cli, paths: &Paths) -> std::result::Result<(), CommandErr
         Commands::Site(args) => return Ok(args.execute(&inventory(), control_dir).await?),
         Commands::Group(args) => return Ok(args.execute(&inventory())?),
         Commands::Wp(args) => {
-            return wp(args, paths, &inventory(), control_dir, cli.verbose).await;
+            let hints = plugin_hints().map_err(|e| not_started(&cli.command, e))?;
+            return Ok(wp(args, paths, &hints, &inventory(), control_dir, cli.verbose).await?);
         }
         _ => {}
     }
@@ -404,53 +498,63 @@ async fn connect(config: apvm_core::Config) -> apvm_core::Result<Apvm> {
     Ok(apvm)
 }
 
-/// Run an `apvm wp` command: the plugin hints come from apvm's own
-/// builders (no config file or GitHub client needed), the run logs go to
-/// `~/.apvm/logs/sites`. Only `wp install <PLUGIN> <GIT_REF>` builds, so
-/// only it loads the config and makes an apvm instance, and only once its
-/// build runs (its failure is the command's, `--json` included).
+/// What apvm's own builders declare about their WordPress plugins (no config
+/// file or GitHub client needed).
+///
+/// # Errors
+///
+/// Invalid declarations (not expected).
+fn plugin_hints() -> apvm_core::Result<PluginHints> {
+    ProjectRegistry::with_known_projects().plugin_hints()
+}
+
+/// Run an `apvm wp` command; the run logs go to `~/.apvm/logs/sites`. Only
+/// `wp install <PLUGIN> <GIT_REF>` builds, so only it loads the config and
+/// makes an apvm instance, and only once its build runs (its failure is the
+/// command's, `--json` included).
 ///
 /// # Arguments
 ///
 /// * `args` - The command
 /// * `paths` - The APVM home's paths
+/// * `hints` - The plugins apvm knows ([`plugin_hints`])
 /// * `inventory` - The inventory file
 /// * `control_dir` - Where shared SSH connections' sockets go
 /// * `verbose` - `--verbose` (a build's commands and output)
 ///
 /// # Errors
 ///
-/// Invalid builder hints (not expected), or the command's failure.
+/// The command's failure; with `--json` its document is printed already.
 async fn wp(
     args: &WpArgs,
     paths: &Paths,
+    hints: &PluginHints,
     inventory: &std::path::Path,
     control_dir: &std::path::Path,
     verbose: bool,
-) -> std::result::Result<(), CommandError> {
-    let hints = apvm_core::projects::ProjectRegistry::with_known_projects().plugin_hints()?;
+) -> std::result::Result<(), Failure> {
     let context = commands::wp::Context {
         inventory,
         log_dir: paths.sites_logs_dir(),
-        hints: &hints,
+        hints,
     };
     let build = args.builds().then(|| commands::wp::BuildContext {
         connect: build_connect(paths.clone()),
         verbose,
     });
-    Ok(args.execute(&context, control_dir, build).await?)
+    args.execute(&context, control_dir, build).await
 }
 
 /// What makes `wp install`'s apvm instance once its build runs: the
-/// effective config ([`load_config`]; a failure is [`Failure::Config`],
-/// `invalid_input`), then [`connect`].
+/// effective config ([`load_config`]; a failure is
+/// [`Failure::unusable_config`]), then [`connect`].
 ///
 /// # Arguments
 ///
 /// * `paths` - The APVM home's paths
 fn build_connect(paths: Paths) -> commands::wp::Connect {
     Box::new(move || {
-        let config = load_config(&paths).map_err(Failure::Config);
+        let config = load_config(&paths).map_err(Failure::unusable_config);
         Box::pin(async move { Ok(connect(config?).await?) })
     })
 }
@@ -516,6 +620,7 @@ mod tests {
     use clap::CommandFactory;
 
     use super::*;
+    use crate::commands::Recorder;
 
     /// Far longer than any wait these tests expect.
     const TOO_LONG: Duration = Duration::from_secs(30);
@@ -698,6 +803,95 @@ mod tests {
             // Never silent: `--quiet` hides answers, not errors.
             assert_eq!(exit(line), (code, false), "{line}");
         }
+    }
+
+    #[test]
+    fn json_is_global_and_reaches_the_commands_own_flag() {
+        let parse = |line: &str| Cli::try_parse_from(line.split(' ')).expect(line);
+        // Before, between and after the subcommands; `list` has no flag of
+        // its own, `server list` has.
+        for line in ["apvm --json list", "apvm list --json"] {
+            assert!(parse(line).json, "{line}");
+        }
+        for line in [
+            "apvm --json server list",
+            "apvm server --json list",
+            "apvm server list --json",
+        ] {
+            let cli = parse(line);
+            assert!(cli.json, "{line}");
+            assert!(
+                matches!(&cli.command, Commands::Server(args) if args.json()),
+                "{line}"
+            );
+        }
+        for line in ["apvm list", "apvm server list"] {
+            assert!(!parse(line).json, "{line}");
+        }
+    }
+
+    #[test]
+    fn json_after_two_dashes_is_not_apvms() {
+        let json = |line: &str| Cli::try_parse_from(line.split(' ')).expect(line).json;
+        assert!(!json("apvm wp run -s x -- plugin list --json"));
+        assert!(json("apvm wp run -s x --json -- plugin list"));
+        assert!(json("apvm --json wp run -s x -- plugin list"));
+        assert!(!json("apvm config set token -- --json"));
+    }
+
+    #[test]
+    fn what_stops_a_command_before_it_starts_has_a_code_of_its_own() {
+        let code = |line: &str, error| {
+            let cli = Cli::try_parse_from(line.split(' ')).expect(line);
+            not_started(&cli.command, error).code()
+        };
+        // Not `build_failed`: nothing was built.
+        for line in ["apvm list", "apvm wp status -s a x"] {
+            let broken = apvm_core::Error::Project("no slug".into());
+            assert_eq!(code(line, broken), "internal_error", "{line}");
+            let no_home = apvm_core::Error::Config("no home".into());
+            assert_eq!(code(line, no_home), "invalid_input", "{line}");
+        }
+    }
+
+    #[test]
+    fn without_a_home_directory_json_gives_one_document_and_text_none() {
+        let refused = |line: &str| {
+            let cli = Cli::try_parse_from(line.split(' ')).expect(line);
+            let error = apvm_core::Error::Config("no home".into());
+            let mut recorder = Recorder::new();
+            let failure = recorder.run(None, |console| refuse_start(&cli, error, console));
+            // stderr is left to `run`.
+            assert_eq!(recorder.err, "", "{line}");
+            (recorder.out, failure.exit_code())
+        };
+        for (line, exit) in [
+            ("apvm list", 1),
+            ("apvm wp is-active -s a x", 2),
+            ("apvm wp run -s a -- x", 255),
+        ] {
+            assert_eq!(refused(line), (String::new(), exit), "{line}");
+            let (out, code) = refused(&line.replacen("apvm", "apvm --json", 1));
+            assert_eq!(code, exit, "{line}");
+            let document: serde_json::Value = serde_json::from_str(&out).expect("one document");
+            let error = &document["error"];
+            assert_eq!(error["code"], "invalid_input", "{line}");
+            assert_eq!(error["message"], "Configuration error: no home", "{line}");
+        }
+    }
+
+    #[test]
+    fn an_installs_build_never_quotes_the_config_file_in_its_document() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let paths = Paths::new(dir.path().to_path_buf());
+        std::fs::write(paths.config_file(), r#"{"cache_enabled": "ghp_x"}"#).expect("config");
+        let Err(failure) = runtime().block_on(build_connect(paths)()) else {
+            panic!("the config file is not valid");
+        };
+        assert!(failure.to_string().contains("ghp_x"), "{failure}");
+        let document = failure.to_json().expect("serializes");
+        assert!(document.contains("invalid_input"), "{document}");
+        assert!(!document.contains("ghp_x"), "{document}");
     }
 
     #[test]

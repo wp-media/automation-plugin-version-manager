@@ -341,7 +341,8 @@ J1.5 starts once J0.3 is merged. Rule if the order changes: one lane at a time o
 
 ### J1.2B — Entry point in each module
 - **Files:** `main.rs`; `commands/{build,info,cache,config,update,uninstall}.rs`, `commands/skill/mod.rs`.
-- **Do:** give each module its final `reply(…, console: &mut Console<'_>) -> Result<Reply, Failure>` returning `not_yet`, and call it from `main`.
+- **Do:** give each module its final `reply(…, console: &mut Console<'_>) -> Result<Reply, Failure>` returning `not_yet`, and call it from `main`, with the console `execute` has (never a new one).
+- **Rule:** the result of an `execute()` that prints its own document is always wrapped, `Ok(Reply::Printed(result))`, never propagated with `?`: that would print a second document.
 - **Done:** no phase before J7 except J1.3 needs to edit `main.rs`.
 
 ### J1.3 — Argument errors, help, version
@@ -354,7 +355,7 @@ J1.5 starts once J0.3 is merged. Rule if the order changes: one lane at a time o
     - anything else → error `invalid_input`, exit 2, clap's text on stderr (best effort). `message` = rendered text up to the first blank line, without `error: `. `problems` = one per `ContextKind::InvalidArg` value (`String` or `Strings`), with `location` = that value and `message` = `kind().to_string()`.
     - any argument equal to `config` (D12; this covers `help config X` and `config help X`): `message` = `kind().to_string()`, `problems` = `[]`.
     - `DisplayHelpOnMissingArgumentOrSubcommand` carries no message: use `a command is required`. In practice `--json` alone gives `MissingSubcommand` (verified), which has one.
-  - D3: after parsing, `--json` with a quiet command → `Cli::command().error(ErrorKind::ArgumentConflict, …)`, through the same `document`.
+  - D3: after parsing, `--json` with a quiet command → `Cli::command().error(ErrorKind::ArgumentConflict, …)`, through the same `document`. It replaces the `is_quiet()` arm of `reply` in `main.rs`.
   - A failed runtime start prints a document if `json_requested`.
 - **Edge cases:** `--json=true` is an argument error in text (not equal to `--json`); `--json --json` is refused by clap → document; `build --help` holds raw escape codes in its source; clap strips them when printing to a pipe (checked), the document must hold none either.
 - **Tests:** each kind above; `--json` + `--quiet` in both orders → one document, exit 2; a secret in each place of `config` that clap refuses (`config X`, `config get|unset|path token X`, `config set token a X`, `config --X`, `config help X`, `help config X`) is not in stdout, ignoring case; existing `usage_errors_exit_with_code_2` unedited.
@@ -391,7 +392,7 @@ J1.5 starts once J0.3 is merged. Rule if the order changes: one lane at a time o
 
 ### J3 — `build`
 - **Files:** `commands/build.rs`; new `commands/build/json.rs`; `tests/cli_json/build.rs`.
-- **Do:** one `say(json, line)` for the header, `Reference:` line and blank line: stdout in text, stderr with `--json` (as `write_shown` in `wp/install/build.rs:306`). Notices: the three ignored-parameter ones, and every `BuildEvent::Warning` through an `Arc<Mutex<Vec<Note>>>` (reporters must be `Send + Sync`), handed to the console when the build ends, **also when it fails**. Clear the `build` ones at the start of each attempt, or an approved retry lists them twice. On failure after the reference was resolved, add a `reference` notice. `commit` and `commit_short` are null for `RefSource::Release`. Convert `BuildFailure`: `NotApproved` → `Failure::NotApproved`, `Core` → `Failure::Command` with `build_failed`.
+- **Do:** one `say(json, line)` for the header, `Reference:` line and blank line: stdout in text, stderr with `--json` (as `write_shown` in `wp/install/build.rs:306`). Notices: the three ignored-parameter ones, and every `BuildEvent::Warning` through an `Arc<Mutex<Vec<Note>>>` (reporters must be `Send + Sync`), handed to the console when the build ends, **also when it fails**. Clear the `build` ones at the start of each attempt, or an approved retry lists them twice. On failure after the reference was resolved, add a `reference` notice. `commit` and `commit_short` are null for `RefSource::Release`. Convert `BuildFailure`: `NotApproved` → `Failure::NotApproved`, `Core` → `Failure::command` with `build_failed`. The text output of `build` must stay the core error's own (`Failure::Sites` words it differently).
 - **With BC:** a timeout arrives as `build_timed_out` through `deploy::error_code` (BC P2.1B); the message naming the flag comes from BC P2.3. The spinner must be cleared before anything is printed.
 - **Edge cases:** `--verbose --json`: command output on stderr; warming: `output_dir: null`, artifact paths inside the cache; release downloads; `variant: null` for single-output plugins.
 - **Sample (tried: exit 0, offline):** a git repository with `imagify.php` (header `Version: 1.2.3`) and a `bin/build-zip.sh` that writes `generatedpackages/$1`; fake `composer`, `npm`, `curl`, `rsync`, `zip` first on `PATH`; `build imagify HEAD <out> --repo <repo> --trust-fork`.

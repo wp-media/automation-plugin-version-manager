@@ -90,6 +90,144 @@ fn verbose_flag_is_global() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// --json
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Stdout as exactly one JSON document.
+#[track_caller]
+fn json(out: &std::process::Output) -> serde_json::Value {
+    serde_json::from_str(&stdout(out))
+        .unwrap_or_else(|e| panic!("not one JSON document ({e}): {}", stdout(out)))
+}
+
+#[test]
+fn json_is_accepted_before_and_after_the_command() {
+    let sandbox = Sandbox::new();
+    let out = sandbox.run(&["list", "--json"]);
+    assert_exit(&out, 0);
+    assert_eq!(stderr(&out), "");
+    let document = json(&out);
+    assert_eq!(document["schema"], 1);
+    assert_eq!(
+        document["plugins"][0],
+        serde_json::json!({
+            "name": "backwpup", "owner": "wp-media", "repo": "backwpup-pro", "private": true
+        })
+    );
+    assert_eq!(sandbox.run(&["--json", "list"]).stdout, out.stdout);
+
+    // A command that prints its document itself: once.
+    let out = sandbox.run(&["server", "list", "--json"]);
+    assert_exit(&out, 0);
+    assert_eq!(json(&out)["servers"], serde_json::json!([]));
+    for args in [
+        &["--json", "server", "list"][..],
+        &["server", "--json", "list"],
+    ] {
+        assert_eq!(sandbox.run(args).stdout, out.stdout, "{args:?}");
+    }
+    let out = sandbox.run(&["--json", "server", "show", "nope"]);
+    assert_exit(&out, 1);
+    assert_eq!(json(&out)["error"]["code"], "invalid_input");
+}
+
+#[test]
+fn commands_without_a_document_refuse_json_and_do_nothing() {
+    let sandbox = Sandbox::new();
+    let binary = sandbox.installed_copy();
+    for args in [
+        &["build", "imagify", "develop"][..],
+        &["info", "imagify"],
+        &["cache", "clear", "-y"],
+        &["config", "set", "token", "ghp_SECRET"],
+        &["server", "add", "a", "--host", "h", "--no-test"],
+        &["site", "remove", "a", "-y"],
+        &["group", "add", "a"],
+        &["skill", "install"],
+        &["update"],
+        &["uninstall", "-y"],
+    ] {
+        let args: Vec<&str> = std::iter::once("--json")
+            .chain(args.iter().copied())
+            .collect();
+        let out = sandbox.run_binary(&binary, &args, "");
+        assert_exit(&out, 1);
+        let document = json(&out);
+        assert_eq!(document["error"]["code"], "invalid_input", "{args:?}");
+        let message = document["error"]["message"].as_str().expect("a message");
+        assert!(
+            message.contains(&format!("'apvm {}'", args[1])),
+            "{message}"
+        );
+        assert_eq!(stderr(&out), format!("Error: {message}\n"), "{args:?}");
+    }
+    assert!(binary.exists() && !sandbox.config_file().exists());
+    assert!(!sandbox.inventory_file().exists());
+    assert!(!sandbox.local_skill_dir().exists());
+}
+
+#[test]
+fn a_quiet_status_query_with_json_is_refused_with_a_document() {
+    // clap refuses the two only when `--json` comes after the command.
+    let out = Sandbox::new().run(&["--json", "wp", "is-active", "-s", "a", "x", "--quiet"]);
+    assert_exit(&out, 2);
+    assert_eq!(json(&out)["error"]["code"], "invalid_input");
+}
+
+#[test]
+fn a_config_file_apvm_cannot_use_is_one_document_without_its_values() {
+    let sandbox = Sandbox::new();
+    let file = sandbox.config_file();
+    std::fs::create_dir_all(file.parent().expect("a parent")).expect("~/.apvm");
+    std::fs::write(&file, r#"{"cache_enabled": "ghp_SECRET"}"#).expect("config.json");
+    let text = sandbox.run(&["list"]);
+    assert_exit(&text, 1);
+    // stderr quotes the value: the test would prove nothing otherwise.
+    assert!(stderr(&text).contains("ghp_SECRET"), "{}", stderr(&text));
+
+    let out = sandbox.run(&["list", "--json"]);
+    assert_exit(&out, 1);
+    assert_eq!(stderr(&out), stderr(&text));
+    assert_eq!(json(&out)["error"]["code"], "invalid_input");
+    let shown = stdout(&out).to_lowercase();
+    assert!(!shown.contains("ghp_secret"), "{shown}");
+}
+
+#[test]
+fn json_as_a_value_after_two_dashes_is_stored_as_text() {
+    let sandbox = Sandbox::new();
+    let out = sandbox.run(&["config", "set", "token", "--", "--json"]);
+    assert_exit(&out, 0);
+    let stored = std::fs::read_to_string(sandbox.config_file()).expect("config.json");
+    let stored: serde_json::Value = serde_json::from_str(&stored).expect("JSON");
+    assert_eq!(stored["github_token"], "--json");
+}
+
+#[test]
+fn a_closed_stream_does_not_change_the_exit_status_with_json() {
+    // Text mode ends with 141 there (see the closed stdout test below).
+    let sandbox = Sandbox::new();
+    for (args, exit) in [
+        (&["list", "--json"][..], 0),
+        (&["info", "imagify", "--json"], 1),
+    ] {
+        let (reader, writer) = std::io::pipe().expect("create pipe");
+        drop(reader);
+        let out = sandbox
+            .command_for(Path::new(common::APVM))
+            .args(args)
+            .stdout(writer)
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .expect("run apvm");
+        assert_exit(&out, exit);
+        let out = run_with_closed_stderr(&sandbox, args, &[]);
+        assert_exit(&out, exit);
+        assert_eq!(json(&out)["schema"], 1, "{args:?}");
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // list / info
 // ─────────────────────────────────────────────────────────────────────────────
 

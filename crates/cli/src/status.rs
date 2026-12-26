@@ -4,7 +4,20 @@
 //! for data). Styling follows [`crate::color`] for stderr: plain when
 //! `NO_COLOR` is set or stderr is not a terminal (pipes, CI logs).
 
+use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::color::{self, Color, Stream};
+
+/// Whether a failed write to stderr is ignored ([`set_best_effort`]).
+static BEST_EFFORT: AtomicBool = AtomicBool::new(false);
+
+/// From now on, and for the whole process, [`print_line`] ignores a write
+/// that fails: with `--json` the exit status is the command's outcome,
+/// whatever became of stderr.
+pub fn set_best_effort() {
+    BEST_EFFORT.store(true, Ordering::Relaxed);
+}
 
 /// Kind of status line; decides its prefix and color.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,11 +60,26 @@ fn line(kind: Kind, msg: &str, styled: bool) -> String {
 ///
 /// # Panics
 ///
-/// When the write fails, as `eprintln!` does. A closed stderr is caught by
-/// [`crate::broken_pipe::run`], which ends the command with exit status 141.
+/// When the write fails, as `eprintln!` does, unless [`set_best_effort`] was
+/// called. A closed stderr is caught by [`crate::broken_pipe::run`], which
+/// ends the command with exit status 141.
 #[expect(clippy::print_stderr, reason = "the one allowed `eprintln!`")]
 pub fn print_line(text: &str) {
-    eprintln!("{text}");
+    if BEST_EFFORT.load(Ordering::Relaxed) {
+        try_print_line(text);
+    } else {
+        eprintln!("{text}");
+    }
+}
+
+/// Print `text` and a newline to stderr, ignoring a write that fails: for a
+/// line that must not change how the command ends.
+///
+/// # Arguments
+///
+/// * `text` - The line, without its end
+pub fn try_print_line(text: &str) {
+    let _ = writeln!(io::stderr(), "{text}");
 }
 
 /// Print a status line of `kind` to stderr.
@@ -144,6 +172,35 @@ mod tests {
         let rendered = warn_line("careful");
         assert!(rendered.contains("warn"), "{rendered:?}");
         assert!(rendered.ends_with("  careful"), "{rendered:?}");
+    }
+
+    /// Set in the child process of the test below.
+    const CHILD: &str = "APVM_TEST_PRINT_LINE_CHILD";
+
+    #[test]
+    fn a_line_to_a_closed_stderr_is_ignored_only_when_best_effort() {
+        // In a child process of its own: stderr and the switch are the
+        // whole process's.
+        if std::env::var_os(CHILD).is_some() {
+            let print = || std::panic::catch_unwind(|| print_line("lost")).is_ok();
+            assert!(!print(), "text mode notices the closed stream");
+            set_best_effort();
+            assert!(print(), "--json goes on");
+            return;
+        }
+        let (reader, writer) = io::pipe().expect("a pipe");
+        drop(reader);
+        let name = "status::tests::a_line_to_a_closed_stderr_is_ignored_only_when_best_effort";
+        let child = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+            // `--nocapture`: else the harness, not stderr, takes the line.
+            .args(["--exact", name, "--nocapture"])
+            .env(CHILD, "1")
+            .stderr(writer)
+            .output()
+            .expect("run the child");
+        let out = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success(), "{out}");
+        assert!(out.contains("1 passed"), "the child ran no test: {out}");
     }
 
     #[test]

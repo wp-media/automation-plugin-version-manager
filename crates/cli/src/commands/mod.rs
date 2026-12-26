@@ -8,6 +8,7 @@ mod config;
 mod group;
 mod info;
 mod inventory;
+pub mod json;
 pub mod list;
 mod remote;
 mod server;
@@ -22,7 +23,9 @@ pub use cache::CacheArgs;
 pub use config::ConfigArgs;
 pub use group::GroupArgs;
 pub use info::InfoArgs;
-pub use inventory::Failure;
+#[cfg(test)]
+pub(crate) use inventory::Recorder;
+pub use inventory::{Console, Failure, INTERNAL_ERROR, Terminal, show_failure};
 pub use server::ServerArgs;
 pub use site::SiteArgs;
 pub use skill::SkillArgs;

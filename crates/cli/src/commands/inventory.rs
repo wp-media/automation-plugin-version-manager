@@ -46,12 +46,18 @@ pub use removal::{ABORTED, Removal, remove_confirmed};
 pub const JSON_SCHEMA: u32 = 1;
 
 /// Code of a failure apvm cannot explain by the user's input or files: a
-/// `--json` document that could not be serialized (not expected).
-const INTERNAL_ERROR: &str = "internal_error";
+/// `--json` document that could not be serialized, or apvm itself that could
+/// not start a command (neither expected).
+pub const INTERNAL_ERROR: &str = "internal_error";
 
 /// Code of a change that needs a confirmation the user could not give
 /// (plan §4.5).
 const CONFIRMATION_REQUIRED: &str = "confirmation_required";
+
+/// What the `--json` document says of a config file apvm cannot use
+/// ([`Failure::unusable_config`]).
+const UNUSABLE_CONFIG: &str = "apvm's config file cannot be read or is not valid: \
+     see the error on stderr, or 'apvm config path'";
 
 /// Kind of a notice that says what the user can do next, as the text
 /// output does (a remedy, `diagnose: …`, `recover: …`).
@@ -91,10 +97,26 @@ pub enum Failure {
     /// approved (`wp install <PLUGIN> <GIT_REF>`, plan S4). The message
     /// says what to do (`--trust-fork`, run again). Code `not_approved`.
     NotApproved(String),
-    /// apvm's config file cannot be read or parsed (`wp install <PLUGIN>
-    /// <GIT_REF>`, when the build is about to run): `invalid_input`, the
-    /// user's to fix; shown as `apvm build` shows it.
-    Config(apvm_core::Error),
+    /// apvm failed in a command that has its own code for it: shown as the
+    /// error itself. Its code: [`command_code`]. Made by
+    /// [`Failure::command`].
+    Command {
+        /// What failed.
+        error: apvm_core::Error,
+        /// The command's code for an error without a more precise one
+        /// (`cache_failed`).
+        fallback: &'static str,
+    },
+    /// Refused input whose error may repeat a secret (a token in the config
+    /// file, or typed to `apvm config`): stderr shows the error, the
+    /// `--json` document only `message`, as stdout is what gets logged.
+    /// Code `invalid_input`.
+    Redacted {
+        /// What was refused.
+        error: apvm_core::Error,
+        /// What the document says: fixed text, so it cannot quote the input.
+        message: &'static str,
+    },
     /// Two sources install one slug (`wp install --zip` of a plugin the
     /// build installs too): `variant_conflict`, before any site.
     SourceConflict(String),
@@ -177,7 +199,8 @@ impl Failure {
             Self::Usage(_) => Code::InvalidInput.as_str(),
             Self::Core(error) => core_code(error),
             Self::NotApproved(_) => apvm_core::deploy::NOT_APPROVED,
-            Self::Config(_) => Code::InvalidInput.as_str(),
+            Self::Command { error, fallback } => command_code(error, fallback),
+            Self::Redacted { .. } => Code::InvalidInput.as_str(),
             Self::SourceConflict(_) => Code::VariantConflict.as_str(),
             Self::ConfirmationRequired(_) | Self::Prompt(_) => CONFIRMATION_REQUIRED,
             Self::Changed(_) => Code::InventoryChanged.as_str(),
@@ -234,8 +257,9 @@ impl Failure {
 
     /// The `--json` document of this failure:
     /// `{"schema": 1, "error": {"code", "message", "problems": [{"location", "message"}]}}`.
-    /// `message` is one line, without the remedies ([`Failure::remedies`]:
-    /// [`print_json_failure`] adds them as notices).
+    /// `message` is without the remedies ([`Failure::remedies`]:
+    /// [`show_failure`] adds them as notices), and a [`Failure::Redacted`]'s
+    /// fixed one.
     ///
     /// # Errors
     ///
@@ -246,6 +270,7 @@ impl Failure {
         }
         let message = match self {
             Self::Sites(error) | Self::Remedied { error, .. } => error.to_string(),
+            Self::Redacted { message, .. } => (*message).to_string(),
             other => other.to_string(),
         };
         let problems = self
@@ -273,7 +298,9 @@ impl std::fmt::Display for Failure {
         match self {
             Self::Refused(inner) | Self::NotRun(inner) => write!(f, "{inner}"),
             Self::Passthrough(exit) => write!(f, "the WP-CLI command exited with status {exit}"),
-            Self::Core(error) | Self::Config(error) => write!(f, "{error}"),
+            Self::Core(error) | Self::Command { error, .. } | Self::Redacted { error, .. } => {
+                write!(f, "{error}")
+            }
             Self::Sites(error) => f.write_str(&render(error)),
             Self::Remedied { error, remedies } => {
                 write!(f, "{}\n  {}", render(error), remedies.join("\n  "))
@@ -296,6 +323,35 @@ impl std::fmt::Display for Failure {
 impl std::error::Error for Failure {}
 
 impl Failure {
+    /// An apvm error in a command with its own `fallback` code: the sites
+    /// refusal it carries as [`Failure::Sites`] (its problems and remedies
+    /// kept, as [`From<apvm_core::Error>`] does), anything else as
+    /// [`Failure::Command`].
+    ///
+    /// # Arguments
+    ///
+    /// * `error` - What failed
+    /// * `fallback` - The command's own code (`cache_failed`)
+    pub fn command(error: apvm_core::Error, fallback: &'static str) -> Self {
+        match error {
+            apvm_core::Error::Sites(error) => Self::Sites(error),
+            error => Self::Command { error, fallback },
+        }
+    }
+
+    /// The failure to read or parse apvm's config file: the parser quotes
+    /// the bad value, which may be the token.
+    ///
+    /// # Arguments
+    ///
+    /// * `error` - Why it is unusable
+    pub fn unusable_config(error: apvm_core::Error) -> Self {
+        Self::Redacted {
+            error,
+            message: UNUSABLE_CONFIG,
+        }
+    }
+
     /// This failure with `remedy` shown after it, when it is a library
     /// refusal (after any remedy it already has, on its own line); any
     /// other failure is returned as is.
@@ -390,13 +446,30 @@ impl From<crate::commands::build::BuildFailure> for Failure {
 /// [`apvm_core::deploy::error_code`], shared with napi (the deploy
 /// refusal's own, `invalid_input` for what the user can fix,
 /// `not_approved` for code not approved, `build_failed` for the rest). A
-/// config file that cannot be read is [`Failure::Config`]'s.
+/// config file that cannot be read is [`Failure::unusable_config`]'s.
 ///
 /// # Arguments
 ///
 /// * `error` - The error
 pub fn core_code(error: &apvm_core::Error) -> &'static str {
     apvm_core::deploy::error_code(error)
+}
+
+/// The code of an apvm error in a command that is not an install:
+/// [`core_code`], except that its catch-all `build_failed` becomes the
+/// command's `fallback`, and input the cache refused is `invalid_input`.
+///
+/// # Arguments
+///
+/// * `error` - The error
+/// * `fallback` - The command's own code (`cache_failed`)
+fn command_code(error: &apvm_core::Error, fallback: &'static str) -> &'static str {
+    use apvm_storage::Error as Storage;
+    match (error, core_code(error)) {
+        (apvm_core::Error::Storage(Storage::InvalidInput { .. }), _) => Code::InvalidInput.as_str(),
+        (_, apvm_core::deploy::BUILD_FAILED) => fallback,
+        (_, code) => code,
+    }
 }
 
 /// `--json` body of a failure.
@@ -827,10 +900,8 @@ pub fn confirm_change(
 // Reading and output helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// With `--json`, print a failed command's `--json` document, with the
-/// notices told before it failed and its remedies as [`HINT`]s, on the
-/// output (stderr still gets the `Error:` line from `main`). A document
-/// that cannot be built prints nothing: the failure itself is reported.
+/// With `--json`, print a failed command's `--json` document
+/// ([`show_failure`]), unless the command already printed its own report.
 ///
 /// # Arguments
 ///
@@ -841,13 +912,28 @@ pub fn print_json_failure(result: &Result<(), Failure>, json: bool, console: &mu
     if let Err(failure) = result
         && json
         && !failure.reported()
-        && let Ok(document) = failure.to_json()
     {
-        for remedy in failure.remedies() {
-            console.note_once(HINT, &remedy);
-        }
-        console.show(&document, true);
+        show_failure(failure, console);
     }
+}
+
+/// Print the `--json` document of `failure`, with the notices told before it
+/// failed and its remedies as [`HINT`]s, on the output (stderr still gets
+/// the `Error:` line from `main`). A document that cannot be built (not
+/// expected) prints nothing: the failure itself is reported.
+///
+/// # Arguments
+///
+/// * `failure` - Why the command failed
+/// * `console` - Where the document goes
+pub fn show_failure(failure: &Failure, console: &mut Console<'_>) {
+    let Ok(document) = failure.to_json() else {
+        return;
+    };
+    for remedy in failure.remedies() {
+        console.note_once(HINT, &remedy);
+    }
+    console.show(&document, true);
 }
 
 /// Load the inventory for reading, with a notice when it is read-only
@@ -1133,7 +1219,7 @@ mod tests {
 
     #[test]
     fn an_unreadable_config_is_invalid_input() {
-        let unreadable = Failure::Config(apvm_core::Error::Io(io::Error::from(
+        let unreadable = Failure::unusable_config(apvm_core::Error::Io(io::Error::from(
             io::ErrorKind::PermissionDenied,
         )));
         assert_eq!(unreadable.code(), "invalid_input");
@@ -1142,6 +1228,79 @@ mod tests {
             unreadable.to_string().starts_with("IO error: "),
             "{unreadable}"
         );
+    }
+
+    #[test]
+    fn a_redacted_failure_shows_its_error_but_its_document_only_the_message() {
+        let error = || apvm_core::Error::Config("invalid type: string \"ghp_secret\"".into());
+        let failure = Failure::unusable_config(error());
+        assert_eq!(failure.to_string(), error().to_string());
+        // Wrapped as a status query's refusal too.
+        for failure in [failure, Failure::unusable_config(error()).refused()] {
+            let document = failure.to_json().expect("serializes");
+            assert!(!document.contains("ghp_secret"), "{document}");
+            let json: Value = serde_json::from_str(&document).expect("JSON");
+            assert_eq!(json["error"]["message"], UNUSABLE_CONFIG);
+            assert_eq!(json["error"]["code"], "invalid_input");
+        }
+    }
+
+    #[test]
+    fn a_commands_own_code_replaces_only_the_catch_all_one() {
+        use apvm_core::Error as E;
+        let failure = Failure::command;
+        for fallback in [
+            "build_failed",
+            "cache_failed",
+            "config_failed",
+            "skill_failed",
+            "update_failed",
+            "uninstall_failed",
+            INTERNAL_ERROR,
+        ] {
+            let disk = || E::Io(io::Error::other("disk"));
+            assert_eq!(failure(disk(), fallback).code(), fallback);
+            // The text is the error's own, and so is the document's.
+            assert_eq!(
+                failure(disk(), fallback).to_string(),
+                disk().to_string(),
+                "{fallback}"
+            );
+            assert_eq!(failure(disk(), fallback).exit_code(), 1);
+        }
+        let not_approved = E::ForkNotApproved {
+            pr: 7,
+            head_repo: None,
+            head_label: None,
+            commit: None,
+        };
+        let refused_by_the_cache = E::Storage(apvm_storage::Error::InvalidInput {
+            what: "project",
+            value: String::new(),
+            reason: "empty".into(),
+        });
+        for (error, code) in [
+            (E::ProjectNotFound("x".into()), "invalid_input"),
+            (E::Config("no home".into()), "invalid_input"),
+            (not_approved, "not_approved"),
+            (refused_by_the_cache, "invalid_input"),
+        ] {
+            assert_eq!(failure(error, "cache_failed").code(), code);
+        }
+    }
+
+    #[test]
+    fn a_commands_sites_refusal_keeps_its_problems_and_remedies() {
+        let refused = Failure::command(refused_server().into(), "cache_failed");
+        assert_eq!(refused.code(), "invalid_input");
+        assert_eq!(refused.problems(), refused_server().problems());
+        assert!(!refused.problems().is_empty());
+        let unknown = Error::NotFound {
+            kind: EntityKind::Site,
+            id: "x".into(),
+        };
+        let unknown = Failure::command(unknown.into(), "cache_failed");
+        assert_eq!(unknown.remedies(), ["'apvm site list' shows the sites"]);
     }
 
     #[test]

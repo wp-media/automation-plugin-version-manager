@@ -434,7 +434,7 @@ impl SiteArgs {
     }
 
     /// Whether the user asked for JSON output.
-    fn json(&self) -> bool {
+    pub fn json(&self) -> bool {
         match &self.action {
             SiteAction::List(args) => args.json,
             SiteAction::Show(args) => args.json,
