@@ -124,8 +124,9 @@ enum Commands {
 ///
 /// It never cuts off work that must finish: commands await their own
 /// blocking work. What can be left is work given up on: the update check's
-/// DNS lookup, or a build's cache write that did not end in time (reported
-/// as a warning; ending it half-way leaves no record in the cache).
+/// DNS lookup, the read of a `--repo` directory that did not answer in time,
+/// or a build's cache write that did not end in time (reported as a warning;
+/// ending it half-way leaves no record in the cache).
 const EXIT_PATIENCE: Duration = Duration::from_secs(2);
 
 /// Main entry point: builds the async runtime and runs the command.

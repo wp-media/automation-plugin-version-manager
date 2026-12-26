@@ -361,7 +361,8 @@ pub async fn execute_or_refuse_with<E: Engine, W: FnOnce(ManagerEngine) -> E>(
 }
 
 /// Report a run that ends before its job is made: refused arguments, or a
-/// `--repo` clone not opened in time, with what to do about it ([`advise`]).
+/// `--repo` clone not opened in time, with what to do about it
+/// ([`text::unopened_advice`]).
 /// With `--json` also as a JSON document.
 ///
 /// # Arguments
@@ -374,7 +375,7 @@ pub async fn execute_or_refuse_with<E: Engine, W: FnOnce(ManagerEngine) -> E>(
 ///
 /// Always `failure`.
 fn refuse(failure: Failure, json: bool, console: &mut Console<'_>) -> Result<(), Failure> {
-    advise(&text::failure_advice(&failure), console);
+    advise(&text::unopened_advice(&failure), console);
     let result = Err(failure);
     print_json_failure(&result, json, console);
     result
@@ -568,7 +569,7 @@ async fn until_report<E: Engine>(
 ///
 /// # Arguments
 ///
-/// * `advice` - From [`text::failure_advice`]
+/// * `advice` - From [`text::failure_advice`] or [`text::unopened_advice`]
 /// * `console` - Shows and keeps it
 fn advise(advice: &[text::Advice], console: &mut Console<'_>) {
     for (_, message) in advice {

@@ -1445,7 +1445,7 @@ fn a_json_result_holds_the_ownership_advice_its_fields_only_imply() {
 }
 
 #[test]
-fn a_clone_not_opened_in_time_is_told_like_a_build_not_made_in_time() {
+fn a_clone_not_opened_in_time_is_told_with_what_to_check() {
     let refused = |failure: Failure, json: bool| {
         let mut recorder = Recorder::new();
         let result = recorder.run(None, |console| refuse(failure, json, console));
@@ -1457,34 +1457,21 @@ fn a_clone_not_opened_in_time_is_told_like_a_build_not_made_in_time() {
             step: Some("resolve the reference".into()),
         })
     };
+    // Not a build's advice: its cache and its limits cannot help here.
+    let advice = "advice: the --repo directory did not answer in time; check its disk or \
+                  network mount";
 
     let (failure, text) = refused(late(), false);
     assert_eq!(failure.exit_code(), 1);
-    assert!(text.out.is_empty(), "{}", text.out);
-    let advice: Vec<&str> = text.err.lines().collect();
-    assert_eq!(advice.len(), 2, "{advice:?}");
-    assert!(
-        advice[1].contains("--step-timeout <SECS>, then apvm wp install --zip <FILE>"),
-        "{advice:?}"
-    );
+    assert_eq!(text.out, "");
+    assert_eq!(text.err, format!("{advice}\n"));
 
     let (_, json) = refused(late(), true);
     assert_eq!(json.err, text.err);
     let document = json.document();
     assert_eq!(document["error"]["code"], "build_timed_out");
-    let hints = document["notices"].as_array().expect("notices");
-    let hints: Vec<_> = hints
-        .iter()
-        .map(|note| (&note["kind"], &note["message"]))
-        .collect();
-    let expected = advice
-        .iter()
-        .map(|line| ("hint".into(), Value::from(*line)));
-    let expected: Vec<(Value, Value)> = expected.collect();
-    assert_eq!(
-        hints,
-        expected.iter().map(|(k, m)| (k, m)).collect::<Vec<_>>()
-    );
+    let hint = serde_json::json!([{ "kind": "hint", "message": advice }]);
+    assert_eq!(document["notices"], hint);
 
     // Any other refusal says what to do itself.
     let (_, other) = refused(Failure::Usage("no such plugin".into()), false);

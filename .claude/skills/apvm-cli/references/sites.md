@@ -1412,8 +1412,7 @@ PLUGINS group): the zips', then the build's.
   into a private temp dir removed after the apply. Each built zip is
   inspected and must install to its declared slug and variant. A build
   that fails changes nothing (`build_failed`, exit 1; `build_timed_out`
-  when a step (opening the `--repo` clone is one, before any site) took
-  longer than 30 min or the whole build longer than 1 h:
+  when a step took longer than 30 min or the whole build longer than 1 h:
   it was stopped, its processes killed. An install has no option for these
   limits; two `advice: …` lines on stderr (`hint` notices with `--json`)
   say how to give a build longer: put it in the cache first with the same
@@ -1465,9 +1464,12 @@ PLUGINS group): the zips', then the build's.
   or any site (relative to the CWD; any directory inside it: its root is
   used): one that is no usable repository is `invalid_input`, exit 1,
   nothing reached, `--dry-run` included (which opens it and builds
-  nothing). The output starts with `Source   wp-rocket · HEAD (local:
-  /src/wp-rocket[, + uncommitted changes]; built after confirmation; not
-  cached)` (the root escaped); `Reference:` and `Build complete:` end
+  nothing); one not opened within 30 min is `build_timed_out`, nothing
+  reached either, with one line of its own: `advice: the --repo directory
+  did not answer in time; check its disk or network mount`. The output
+  starts with `Source   wp-rocket · HEAD (local: /src/wp-rocket[, +
+  uncommitted changes]; built after confirmation; not cached)` (the root
+  escaped); `Reference:` and `Build complete:` end
   ` (local: …)`, `Source: not cached (local build)`; the run log's
   `build:` line ends ` local '<root>'[ +uncommitted]`. An untrusted clone
   asks as a fork PR does (`⚠  <root> is not a repository of <owner> on
