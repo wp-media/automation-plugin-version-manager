@@ -235,6 +235,8 @@ export declare class Apvm {
    * connection, both fork approvals included; `VariantConflict` for two
    * variants installing to one slug; `ConfirmationRequired` as above;
    * the build's errors (`GenericFailure` for git/build failures,
+   * `BuildTimedOut` at `build()`'s default time limits, which no option
+   * of this call changes: the message says what to do,
    * `InvalidArg` for a missing token or release, `ForkNotApproved` for
    * an unapproved fork PR not owned by the project repository's owner
    * and `ForkApprovalStale` for an `approvedForkCommit` that is not its
@@ -343,7 +345,9 @@ export declare class Apvm {
    *   `includeUncommitted: true` comes without `repoPath`, or
    *   `fromRepo` is invalid, beside `repoPath`, beside a `release:`
    *   `gitRef`, missing or hidden from the token, the project's own
-   *   repository or not the project's code
+   *   repository or not the project's code, `timeoutMs` or
+   *   `stepTimeoutMs` is not a whole number from 1 to 86400000, or
+   *   `signal` is not an `AbortSignal`
    * - `ForkNotApproved` for an unapproved fork PR (nothing cloned or
    *   run), with `err.prNumber`, `err.headRepo`, `err.headLabel` and
    *   `err.commit` (each `null` when unknown): retry with
@@ -365,8 +369,12 @@ export declare class Apvm {
    *   `SourceRepoApprovalStale` when `approvedForkCommit` is not the
    *   commit `gitRef` resolves to there now, with `err.repo`,
    *   `err.approved` and `err.current`
-   * - `BuildTimedOut` for a build stopped at a time limit: 1 hour in all,
-   *   30 minutes for each step
+   * - `BuildTimedOut` for a build stopped at a time limit (`timeoutMs`,
+   *   default 1 hour; `stepTimeoutMs`, default 30 minutes), with
+   *   `err.timeoutMs` (the limit) and `err.step` (the step's name; `null`
+   *   for the limit of the whole build)
+   * - `BuildCancelled` for a build whose `signal` aborted before the
+   *   promise settled
    * - `GenericFailure` for git, build, or I/O errors
    *
    * # TypeScript
@@ -419,8 +427,10 @@ export declare class Apvm {
    * # Throws
    *
    * (Rejects) as `build()`: `InvalidArg` (unknown project, private repo
-   * without a token, both fork approvals, a `fromRepo`: builds from
-   * another repository are never cached), `GenericFailure` for git,
+   * without a token, both fork approvals, a time limit out of range, a
+   * `signal` that is not an `AbortSignal`, a `fromRepo`: builds from
+   * another repository are never cached), `BuildTimedOut` at a time limit,
+   * `BuildCancelled` when its `signal` aborted, `GenericFailure` for git,
    * build, or I/O errors, and for a fork PR not owned by the project
    * repository's owner, whatever its approval options (such builds are
    * never cached, so there is nothing to warm).
@@ -1428,6 +1438,36 @@ export interface BuildOptions {
    * token can't see) rejects with `InvalidArg`. `null` is absent.
    */
   fromRepo?: string | null
+  /**
+   * The longest time for the whole build, in **milliseconds**: a whole
+   * number from 1 to 86400000 (24 h); anything else rejects with
+   * `InvalidArg`. Defaults to 3600000 (1 h). It ends when the zips are
+   * delivered; a build that reaches it rejects with `BuildTimedOut`
+   * (`err.timeoutMs`, `err.step`: `null`). `null` is the default.
+   */
+  timeoutMs?: number | null
+  /**
+   * The longest time for each step (each lookup, the clone, the checkout,
+   * each tool install or build command, the downloads of a release), in
+   * **milliseconds**, with the range of `timeoutMs`. Defaults to 1800000
+   * (30 min). A step that reaches it rejects with `BuildTimedOut`
+   * (`err.timeoutMs`, `err.step`: its name). `timeoutMs` still ends the
+   * whole build: raise both for a step that needs longer. `null` is the
+   * default.
+   */
+  stepTimeoutMs?: number | null
+  /**
+   * Any `AbortSignal`: cancels the build when it aborts. The build's
+   * processes are killed, its temporary workspace is removed, and the promise rejects with
+   * `BuildCancelled`. An abort before the promise settles always does,
+   * even once the zips were delivered: ignore those in `outputDir`. One
+   * that already aborted rejects at once, starting nothing; a later abort
+   * changes nothing. `signal.reason` is not used (`AbortSignal.timeout()`
+   * is a `BuildCancelled` too: the build's own limit is `timeoutMs`). One
+   * signal can cancel many builds. Another object rejects with
+   * `InvalidArg`. `null` is absent.
+   */
+  signal?: { readonly aborted: boolean, addEventListener(type: 'abort', listener: () => void, options?: { once?: boolean }): void, removeEventListener(type: 'abort', listener: () => void): void } | null
 }
 
 /**
@@ -3863,4 +3903,22 @@ export interface WarmOptions {
    * accepted at runtime only (as absent).
    */
   fromRepo?: never
+  /**
+   * The longest time for the whole warm, in **milliseconds**, as
+   * `BuildOptions`' (default 3600000, 1 h), but writing to the cache
+   * counts too. `null` is the default.
+   */
+  timeoutMs?: number | null
+  /**
+   * The longest time for each step, in **milliseconds**, as
+   * `BuildOptions`' (default 1800000, 30 min); writing to the cache is
+   * one more step. `null` is the default.
+   */
+  stepTimeoutMs?: number | null
+  /**
+   * Any `AbortSignal`: cancels the warm when it aborts, as `BuildOptions`'. A cache write
+   * under way ends on its own: what it stored is complete, or absent.
+   * `null` is absent.
+   */
+  signal?: { readonly aborted: boolean, addEventListener(type: 'abort', listener: () => void, options?: { once?: boolean }): void, removeEventListener(type: 'abort', listener: () => void): void } | null
 }
