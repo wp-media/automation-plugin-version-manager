@@ -71,7 +71,10 @@ export declare class Apvm {
    *
    * # Throws
    *
-   * - If the GitHub client cannot be initialized (e.g., invalid token format)
+   * - If `githubToken` cannot be sent: only spaces, or with a line break,
+   *   another control or a non-ASCII character (`code` `'InvalidArg'`; the
+   *   message never quotes it). An empty string means no token.
+   * - If the GitHub client cannot be initialized
    *
    * # TypeScript
    *
@@ -111,6 +114,8 @@ export declare class Apvm {
    *
    * # Throws
    *
+   * - If the token found cannot be sent, as in `create()`: the message
+   *   names its source; the next one is not tried
    * - If the GitHub client cannot be initialized
    *
    * # TypeScript
@@ -1252,7 +1257,8 @@ export interface ApvmConfig {
    * Optional for public repositories (e.g., WP Rocket), but recommended
    * for higher API rate limits (5000 vs 60 requests/hour).
    *
-   * The token needs the `repo` scope for private repositories.
+   * The token needs the `repo` scope for private repositories. An empty
+   * string means no token.
    */
   githubToken?: string
 }
