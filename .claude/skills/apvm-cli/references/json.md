@@ -44,10 +44,13 @@ of the inventory's reads.
   `reference.description`, `holder`, a step's `text`) and excerpts of a site's
   output (`failure.stderr`, `php_notices`, ownership `entries`, the paths in
   `login`). A `message` may have several lines.
-- Questions are asked on stderr, and only on a terminal. Without one, pass
-  `-y`, or `--trust-fork` for the code of a build; else the command is refused
-  (`confirmation_required`, `not_approved`). This includes `cache clear` and
-  `uninstall`, which in text mode read a piped answer.
+- Questions are asked on stderr, and only when stdin and stderr are both
+  terminals: with `2>/dev/null` nobody would see them. Else pass `-y`, or
+  `--trust-fork` for the code of a build; without it the command is refused
+  (`confirmation_required`, `not_approved`), never reported as declined, and
+  what it asks about is not done. In text mode a terminal on stdin is enough,
+  except for the code of a build, and `cache clear` and `uninstall` read a piped
+  answer.
 - A stored token is always masked, and the documents of a failed `config`
   command never repeat what was typed.
 
@@ -107,7 +110,7 @@ Per `wp` command: [all exit codes](sites.md#all-exit-codes).
 | Code | When |
 |---|---|
 | `invalid_input` | arguments, unknown plugin or git reference, an unusable `--repo` or `--from-repo`, a private repository without a token, an unusable GitHub token, config file not readable or not valid, no home directory |
-| `confirmation_required` | a question, no terminal and no `-y` |
+| `confirmation_required` | a question, no `-y`, and stdin or stderr is not a terminal (`message` says which) |
 | `not_approved` | the code to build was not approved |
 | `build_failed`, `build_timed_out` | the build failed, or passed its time limit |
 | `cache_failed`, `config_failed`, `skill_failed`, `update_failed`, `uninstall_failed` | any other failure of that command |
@@ -267,7 +270,9 @@ group remove     {removed: {group: id, sites: [id]}}
 
 - `add`: a failed test that is not saved anyway gives `ok: false, added: false`
   and exit 1, the reason in `test.error`; the record is the one asked for, and
-  `joined` and its `groups` or `sites` are `[]`. `test` is `null` with `--no-test`.
+  `joined` and its `groups` or `sites` are `[]`; answered no or not asked, the
+  document is the same, and why is in the message on stderr. `test` is `null`
+  with `--no-test`.
 - `changed` has the names of the flags, as `--unset` takes them (`wp-cli`), plus
   `groups` for a site that joined some and `sites` for a group; `[]` when nothing
   changed.

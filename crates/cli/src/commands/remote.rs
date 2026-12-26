@@ -42,6 +42,7 @@ use apvm_sites::{EntityKind, INVENTORY_VERSION, Inventory, ResolvedServer, Resol
 
 use super::inventory::{Console, Failure, HINT, count};
 use super::site::unlock::{ManagerLocks, SiteLocks};
+use crate::prompt;
 
 pub use check::{ServerCheck, SiteCheck};
 use notices::Noticing;
@@ -270,8 +271,8 @@ const NOT_ADDED_HINT: &str =
 /// # Errors
 ///
 /// [`Failure::TestFailed`] (with the test's code) when the answer is no,
-/// or when stdin is not a terminal to ask on; [`Failure::Prompt`] when
-/// the prompt fails.
+/// or when there is no terminal to ask on (stdin or, with `--json`,
+/// stderr); [`Failure::Prompt`] when the prompt fails.
 fn save_anyway(
     console: &mut Console<'_>,
     failed: Option<&apvm_sites::Error>,
@@ -283,14 +284,18 @@ fn save_anyway(
     };
     let code = error.code().as_str();
     let question = format!("The test failed ({code}). Save {kind} '{id}' anyway? [y/N]");
-    let why = match (console.ask)(&question).map_err(Failure::Prompt)? {
-        Some(true) => {
+    let why = match (console.ask)(&question) {
+        Ok(Some(true)) => {
             let warning = format!("saving {kind} '{id}' although its test failed ({code})");
             console.warn(&warning);
             return Ok(Some(warning));
         }
-        Some(false) => "",
-        None => ", and stdin is not a terminal to ask whether to save it anyway",
+        Ok(Some(false)) => "",
+        Ok(None) => ", and stdin is not a terminal to ask whether to save it anyway",
+        Err(error) if prompt::is_unseen(&error) => {
+            ", and stderr is not a terminal to ask whether to save it anyway"
+        }
+        Err(error) => return Err(Failure::Prompt(error)),
     };
     console.note_once(HINT, NOT_ADDED_HINT);
     Err(Failure::TestFailed {

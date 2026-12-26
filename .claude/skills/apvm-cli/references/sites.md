@@ -276,7 +276,8 @@ user and port (an IPv6 host is bracketed before a port). With no servers,
   confirms). Declining prints `Aborted. Nothing changed.` (exit 0).
 - **Stdin must be a terminal to ask.** In scripts, pipes and CI pass `-y`;
   otherwise it fails with exit 1 (`… stdin is not a terminal; pass -y (--yes)
-  to remove it without asking`) — a piped `y` is not accepted.
+  to remove it without asking`) — a piped `y` is not accepted. With `--json`
+  every question also needs stderr, where it is asked, to be a terminal.
 - End of input (Ctrl-D) declines, like an empty answer.
 - If what the question showed changes while you are answering (another
   process changes the server record — its host or settings —, its sites, or
@@ -605,9 +606,10 @@ record in the inventory, and the flags to pass for one `add` is adding.
 so refused input or a read-only inventory fails without connecting. After the
 report, a failed test asks `The test failed (<code>). Save <server|site>
 '<id>' anyway? [y/N]` on a terminal: `y` saves it (with a `warn` line) and
-exits 0. On `n`, or when stdin is not a terminal, nothing is written and it
-exits 1: `<kind> '<id>' was not added: its test failed (<code>)[, and stdin
-is not a terminal to ask whether to save it anyway]` + `fix the problem and
+exits 0. On `n`, or when stdin (with `--json`, or stderr) is not a terminal,
+nothing is written and it exits 1: `<kind> '<id>' was not added: its test
+failed (<code>)[, and stdin is not a terminal to ask whether to save it
+anyway]` (or `stderr`) + `fix the problem and
 add it again, or pass --no-test to save it without testing`. `--no-test`
 saves without connecting (it conflicts with `--trust-new-host-key`).
 

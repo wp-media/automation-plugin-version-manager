@@ -227,6 +227,7 @@ async fn run(args: &[OsString]) -> ExitCode {
     };
     if cli.json {
         status::set_best_effort();
+        prompt::require_visible();
     }
     let (result, checker) = execute(cli, &mut console).await;
 

@@ -1,12 +1,12 @@
 //! Samples of `uninstall`, and what must keep apvm installed. Every run is
 //! that of a copy of the binary in the scene's home.
 
-use std::fs::{self, File};
-use std::io::{IsTerminal, Read, Write};
+use std::fs;
+use std::io::{Read, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::process::{Child, Output, Stdio};
 
-use crate::common::{assert_exit, spawn_retrying_busy, stderr, stdout};
+use crate::common::{assert_exit, spawn_retrying_busy, stderr, stdout, terminal_with};
 use crate::lab::json;
 use crate::proof::{Row, Sample, runs, sample};
 use crate::scene::{Scene, Stderr};
@@ -153,21 +153,9 @@ fn a_binary_that_cannot_be_removed_keeps_the_skills_removed_in_the_document() {
 
 #[test]
 fn a_no_on_a_terminal_is_told_there_and_removes_nothing() {
-    // Its other end is never opened: what is written into it comes back, so
-    // apvm reads the answer, and the test what apvm said.
-    let mut terminal = File::options()
-        .read(true)
-        .write(true)
-        .open("/dev/ptmx")
-        .expect("a pseudo-terminal");
-    let usable = terminal.is_terminal();
-    // On Linux it is one; a skip there would hide that nothing was tested.
-    assert!(usable || !cfg!(target_os = "linux"), "not a terminal");
-    if !usable {
-        eprintln!("skipped: /dev/ptmx is not a terminal here");
+    let Some(mut terminal) = terminal_with(b"n\n") else {
         return;
-    }
-    terminal.write_all(b"n\n").expect("typed");
+    };
 
     let scene = with_skills().expect("scene");
     let binary = scene.sandbox().installed_copy();

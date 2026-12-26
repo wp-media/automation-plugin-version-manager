@@ -122,7 +122,8 @@ pub enum Failure {
     /// Two sources install one slug (`wp install --zip` of a plugin the
     /// build installs too): `variant_conflict`, before any site.
     SourceConflict(String),
-    /// A change needs confirmation, but stdin is not a terminal.
+    /// A change needs confirmation, but stdin (with `--json`, or stderr) is
+    /// not a terminal.
     ConfirmationRequired(String),
     /// The confirmation prompt could not be shown or answered.
     Prompt(io::Error),
@@ -776,7 +777,8 @@ pub struct Console<'a> {
     /// Receives warnings and other diagnostics.
     pub err: &'a mut dyn FnMut(&str),
     /// Asks a yes/no question: `None` when nobody can be asked (stdin is
-    /// not a terminal), else whether the answer is yes.
+    /// not a terminal), else whether the answer is yes. An error that
+    /// [`prompt::is_unseen`] recognizes: with `--json`, nobody would see it.
     pub ask: &'a mut dyn FnMut(&str) -> io::Result<Option<bool>>,
     /// What the `--json` document will hold as `notices`, in order (see
     /// [`Console::notice`] and [`Console::note`]).
@@ -831,8 +833,8 @@ fn with_notices<'a>(document: &'a str, notices: &[Note]) -> Cow<'a, str> {
 impl Console<'_> {
     /// Run `command` with a console on the real terminal: output to
     /// stdout, diagnostics to stderr (both best effort, so a closed pipe
-    /// cannot crash a change that already happened), and prompts only when
-    /// stdin is a terminal.
+    /// cannot crash a change that already happened), and prompts only where
+    /// [`prompt::confirm_on_terminal`] allows.
     ///
     /// # Arguments
     ///
@@ -925,7 +927,8 @@ pub struct Terminal {
 impl Terminal {
     /// The terminal: output to stdout, diagnostics to stderr (both best
     /// effort, so a closed pipe cannot crash a change that already
-    /// happened), and prompts only when stdin is a terminal.
+    /// happened), and prompts only where [`prompt::confirm_on_terminal`]
+    /// allows.
     pub fn new() -> Self {
         Self {
             out: |text| {
@@ -967,7 +970,8 @@ impl Terminal {
 /// # Errors
 ///
 /// [`Failure::ConfirmationRequired`] when stdin is not a terminal (with
-/// `refusal`); [`Failure::Prompt`] when the prompt fails.
+/// `refusal`), or with `--json` when stderr is not ([`unseen_refusal`]);
+/// [`Failure::Prompt`] when the prompt fails.
 pub fn confirm_change(
     console: &mut Console<'_>,
     yes: bool,
@@ -977,10 +981,26 @@ pub fn confirm_change(
     if yes {
         return Ok(true);
     }
-    match (console.ask)(&format!("{question} [y/N]")).map_err(Failure::Prompt)? {
-        Some(answer) => Ok(answer),
-        None => Err(Failure::ConfirmationRequired(refusal())),
+    match (console.ask)(&format!("{question} [y/N]")) {
+        Ok(Some(answer)) => Ok(answer),
+        Ok(None) => Err(Failure::ConfirmationRequired(refusal())),
+        Err(error) if prompt::is_unseen(&error) => {
+            Err(Failure::ConfirmationRequired(unseen_refusal(question)))
+        }
+        Err(error) => Err(Failure::Prompt(error)),
     }
+}
+
+/// Why a change is refused when its question would not be seen.
+///
+/// # Arguments
+///
+/// * `question` - The question, without the `[y/N]` hint
+fn unseen_refusal(question: &str) -> String {
+    format!(
+        "this needs a confirmation ({question}), and stderr, where it is asked, is not a \
+         terminal; pass -y (--yes) to go ahead without asking"
+    )
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1771,6 +1791,23 @@ mod tests {
             Err(Failure::ConfirmationRequired(message)) => assert_eq!(message, "pass -y"),
             other => panic!("expected a refusal, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn confirm_change_refuses_when_nobody_would_see_the_question() {
+        let mut recorder = Recorder::new();
+        let result = recorder.run_asking(
+            |_| Err(prompt::unseen()),
+            |console| confirm_change(console, false, "Remove x?", || unreachable!("stdin's")),
+        );
+        let failure = result.expect_err("neither a yes nor a no");
+        assert!(matches!(failure, Failure::ConfirmationRequired(_)));
+        assert_eq!(
+            failure.to_string(),
+            "this needs a confirmation (Remove x?), and stderr, where it is asked, is not a \
+             terminal; pass -y (--yes) to go ahead without asking"
+        );
+        assert_eq!((&*recorder.out, &*recorder.err), ("", ""));
     }
 
     #[test]

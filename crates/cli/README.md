@@ -23,7 +23,7 @@ This crate produces the `apvm` binary. All heavy logic is delegated to [`apvm-co
 
 ## JSON Output
 
-`--json` works on every command, before or after the subcommand: stdout holds one JSON document (`"schema": 1`), on success and on failure; progress, questions, warnings and `Error:` stay on stderr. Exit statuses do not change, except that a closed pipe never gives `141`. Without a terminal, a question is refused: pass `-y`.
+`--json` works on every command, before or after the subcommand: stdout holds one JSON document (`"schema": 1`), on success and on failure; progress, questions, warnings and `Error:` stay on stderr. Exit statuses do not change, except that a closed pipe never gives `141`. A question needs stdin and stderr to be terminals, else it is refused: pass `-y`.
 
 ```sh
 apvm list --json | jq -r '.plugins[].name'
