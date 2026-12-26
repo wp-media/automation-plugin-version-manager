@@ -57,6 +57,17 @@ const CACHE_WRITE_WAIT: Duration = Duration::from_secs(60);
 /// private copies.
 const WITHDRAW_WAIT: Duration = Duration::from_secs(10);
 
+/// What identifies a build in the cache, next to its project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CacheKey {
+    /// The full commit SHA.
+    pub commit: String,
+    /// The version built.
+    pub version: String,
+    /// The variants asked for ([`variant_keys`]).
+    pub variants: Vec<Option<String>>,
+}
+
 /// The concrete variant keys a build request will deliver.
 ///
 /// - Explicit `requested` variants map 1:1 to `Some(id)`.
