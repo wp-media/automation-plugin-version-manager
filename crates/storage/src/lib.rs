@@ -9,6 +9,7 @@
 //!
 //! ```text
 //! {base_dir}/apvm.db                                  ← all metadata
+//! {base_dir}/.apvm-locks/                             ← build locks (empty files)
 //! {base_dir}/{project}/commits/{version}/{commit}/    ← build artifact files
 //! {base_dir}/{project}/releases/{tag}/                ← release asset files
 //! ```
@@ -48,6 +49,10 @@
 //!   resets it, included) and an advisory file lock
 //!   serializes mutations so a clean cannot race a store. (Keep the store on
 //!   a local disk — advisory locks on network filesystems are unreliable.)
+//! - **One build at a time.** [`ArtifactStore::claim_build`] tells a caller
+//!   whether a build is cached, its own to make (a lock per variant, freed
+//!   on drop and when the process dies), or being made by someone else. It
+//!   saves work and guards nothing: storing needs no claim.
 //!
 //! # Async usage
 //!
@@ -95,6 +100,7 @@
 //! # }
 //! ```
 
+mod build_lock;
 mod db;
 mod error;
 mod fsx;
@@ -107,6 +113,7 @@ mod release;
 mod store;
 mod types;
 
+pub use build_lock::{BuildClaim, BuildKey, BuildLocks, BusyBuilds};
 pub use error::{Error, Result};
 pub use layout::StoreState;
 pub use lookup::{LookupHit, LookupKey, LookupRequest, LookupResult, MissReason};

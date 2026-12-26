@@ -9,6 +9,7 @@ no manifests and no symlinks.
 
 ```text
 {base_dir}/apvm.db                                  ← all metadata
+{base_dir}/.apvm-locks/<32 hex>.lock                ← build locks (empty files)
 {base_dir}/{project}/commits/{version}/{commit}/    ← build artifact files
 {base_dir}/{project}/releases/{tag}/                ← release asset files
 ```
@@ -99,6 +100,22 @@ All tables are `STRICT`; deletes cascade; timestamps are epoch milliseconds
   included — so a clean can't race a store and a create can't race a
   repair. Keep the store on a local disk (advisory locks over NFS/SMB are
   unreliable).
+- **One build at a time.** `claim_build(key, variants)` answers `Cached`,
+  `Mine` (build; the `BuildLocks` free themselves on drop and when the process
+  dies), `Busy` (every missing variant is being built by others: ask again) or
+  `Unusable` (the record is unreadable, or a damaged file not recorded as one
+  of these variants keeps `lookup_build` from serving it: build without a
+  lock). One lock per project, version, full commit and variant. Every error
+  means "build without a lock": the locks save work and guard nothing, storing
+  needs none. **Order:** build lock, then `.apvm.lock`; nothing that holds
+  `.apvm.lock` waits for a build lock. `clean`, `verify`, `repair` and `gc`
+  ignore them. Every claim that finds something missing first takes a short
+  lock of its commit (the gate), so that two identical claims at once do not
+  get some variants each and both build. That can still happen, rarely, while
+  a holder that stored nothing is freeing its locks one after another: one
+  duplicate build. The directory is `0700` on Unix, as whoever can open a lock
+  file can hold it: a cache that several users share is not deduplicated
+  between them. Symlinks there are never followed.
 - **Async.** Everything is intentionally blocking; call through
   `tokio::task::spawn_blocking` from async code.
 
