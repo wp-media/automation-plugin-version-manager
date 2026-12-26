@@ -1068,40 +1068,39 @@ pub mod test_support {
         test_kill_process(pid).is_ok()
     }
 
-    /// Assert that every process in `pids` disappears within 20 s
-    /// ([`assert_gone_within`]).
+    /// Assert that every process in `pids` disappears within 20 s. Any that
+    /// is left (a stopped process never disappears) is killed before the
+    /// assertion fails, so a failing test leaves nothing behind.
+    ///
+    /// Async on purpose: a killed child is a zombie, which still exists,
+    /// until tokio reaps it, and tokio does so only when its driver wakes up.
+    /// A check that blocks the runtime's only thread, or that sleeps through
+    /// in one `spawn_blocking`, may wait for a zombie forever.
     ///
     /// # Arguments
     ///
     /// * `pids` - The processes that must be gone
     /// * `what` - What they are, for the message
-    pub fn assert_all_gone(pids: &[Pid], what: &str) {
-        assert_gone_within(pids, what, PATIENCE);
+    pub async fn assert_all_gone(pids: Vec<Pid>, what: &str) {
+        assert_gone_within(pids, what, PATIENCE).await;
     }
 
-    /// Assert that every process in `pids` disappears within `patience`.
-    /// Any that is left (a stopped process never disappears) is killed
-    /// before the assertion fails, so a failing test leaves nothing behind.
-    ///
-    /// # Arguments
-    ///
-    /// * `pids` - The processes that must be gone
-    /// * `what` - What they are, for the message
-    /// * `patience` - How long to wait
-    pub fn assert_gone_within(pids: &[Pid], what: &str, patience: Duration) {
+    /// [`assert_all_gone`] within `patience`. Real time, also under a paused
+    /// tokio clock; each pause ends by waking the runtime.
+    async fn assert_gone_within(mut pids: Vec<Pid>, what: &str, patience: Duration) {
         let deadline = Instant::now() + patience;
-        let mut left: Vec<Pid> = pids.to_vec();
         loop {
-            left.retain(|&pid| exists(pid));
-            if left.is_empty() || Instant::now() >= deadline {
+            pids.retain(|&pid| exists(pid));
+            if pids.is_empty() || Instant::now() >= deadline {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(20));
+            let pause = || std::thread::sleep(Duration::from_millis(20));
+            let _ = tokio::task::spawn_blocking(pause).await;
         }
-        for &pid in &left {
+        for &pid in &pids {
             let _ = kill_process(pid, Signal::KILL);
         }
-        assert!(left.is_empty(), "{what} survived the kill: {left:?}");
+        assert!(pids.is_empty(), "{what} survived the kill: {pids:?}");
     }
 
     /// Whether `pid` is still running: listed in `/proc` and neither a
@@ -1199,28 +1198,27 @@ pub mod test_support {
             assert_eq!(recorded_pids(&file), [Pid::from_raw(12).unwrap()]);
         }
 
-        #[test]
-        fn a_stopped_process_fails_the_check_and_is_killed() {
+        #[tokio::test]
+        async fn a_stopped_process_fails_the_check_and_is_killed() {
             let mut child = std::process::Command::new("sleep")
                 .arg("30")
                 .spawn()
                 .unwrap();
             let pid = Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap();
             kill_process(pid, Signal::STOP).unwrap();
-            let checked = std::panic::catch_unwind(|| {
-                assert_gone_within(&[pid], "the sleeper", Duration::from_millis(300));
-            });
-            assert!(checked.is_err(), "a stopped process passed the check");
+            let patience = Duration::from_millis(300);
+            let checked = tokio::spawn(assert_gone_within(vec![pid], "the sleeper", patience));
+            assert!(checked.await.is_err(), "a stopped process passed the check");
             let status = child.wait().unwrap();
             assert_eq!(status.code(), None, "the check killed it");
         }
 
-        #[test]
-        fn a_reaped_process_is_gone() {
+        #[tokio::test]
+        async fn a_reaped_process_is_gone() {
             let mut child = std::process::Command::new("true").spawn().unwrap();
             let pid = Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap();
             child.wait().unwrap();
-            assert_all_gone(&[pid], "a finished child");
+            assert_all_gone(vec![pid], "a finished child").await;
         }
     }
 }
@@ -1723,11 +1721,7 @@ mod tests {
         async fn all_gone(pids: &std::path::Path) {
             let pids = test_support::recorded_pids(pids);
             assert_eq!(pids.len(), 2, "the shell and its heartbeat");
-            tokio::task::spawn_blocking(move || {
-                test_support::assert_all_gone(&pids, "a descendant")
-            })
-            .await
-            .unwrap();
+            test_support::assert_all_gone(pids, "a descendant").await;
         }
 
         #[tokio::test]

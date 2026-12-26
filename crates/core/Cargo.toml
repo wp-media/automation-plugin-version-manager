@@ -64,3 +64,5 @@ apvm-sites = { workspace = true, features = ["test-support"] }
 apvm-process = { workspace = true, features = ["test-support"] }
 # Lets cache tests checkpoint and damage a live cache database in place.
 rusqlite = { workspace = true }
+# A clock tests can stop and move, for the time limits of a build
+tokio = { workspace = true, features = ["test-util"] }

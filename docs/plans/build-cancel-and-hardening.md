@@ -164,14 +164,15 @@ J phases not named share no file with these. J3 waits for P2.3.
 
 ### P2.1A — Build limit
 
-- **Files:** a new `core/src/commands/deadline.rs`, `core/src/commands/{mod,build}.rs`, `core/src/{lib,error}.rs`, `core/Cargo.toml` (dev `test-util`), `napi/src/error.rs` (`core_error_status` is exhaustive; add the code to `core_error_code`).
-- **Do:**
-  - `BuildLimits` (D5) and `within(limit: Option<Duration>, step: Option<&str>, work) -> Result<T>`: no limit → await; else `tokio::time::timeout`, expiry → `Error::BuildTimedOut { limit, step: Option<String> }`. Message: `The build was stopped: it did not finish within 1 h`, or `…: step '<name>' did not finish within 30 min`. Names are shown with `printable_clipped`.
-  - `limits` field and `.limits(..)` setter on both requests (literals: both `new`, `into_build_request`). `Default` is `None`/`None` until P2.2B.
-  - In `Apvm::run`, `within(limits.build, None, open the cache + produce)`; then `finish` and `close`, outside the limit. The path without a cache (`--repo`, `--from-repo`) too.
-- **Edge cases:** a zero limit → `Error::Config` before any work. `timeout` polls the work first, so work that is ready wins.
-- **Tests:** paused clock for `within` (finishes, expires, no limit); real clock: a build with a sleeping step expires and its process stops; a last hook that outlasts the limit still returns `Ok`; zero refused.
-- **Done:** no behavior change while the limits are `None`.
+- **Files:** `core/src/commands/{deadline,mod,build}.rs`, `core/src/{lib,error}.rs`, `core/Cargo.toml` (dev `test-util`), `napi/src/error.rs`; tests: `core/src/commands/build/delivery_tests.rs`, `core/tests/build_limit_e2e.rs`, `process/src/lib.rs` (`test_support`).
+- **Built:**
+  - `commands::deadline`: `BuildLimits` (D5; `None`/`None` until P2.2B; `check()` refuses zero with `Error::Config`) and `within(limit, step: Option<&str>, work: impl Future<Output = Result<T>>) -> Result<T>`. At the limit it drops `work`, then returns `Error::BuildTimedOut { limit, step: Option<String> }`; work that is done wins, however late.
+  - Field `limits` and setter `.limits(..)` on `BuildRequest` and `WarmRequest`.
+  - `Apvm::run` = `check()`, `within(limits.build, None, Apvm::produce)` (opens the cache, then `BuildCommand::produce`), then `finish` and `close_async`, outside the limit. The public `BuildCommand::execute` applies the limit too.
+  - napi: `err.code` is `BuildTimedOut` (its properties: P2.4).
+- **Rule:** `BuildCommand::produce` awaits nothing after delivery; `delivery_tests` checks it at every pause.
+- **For later tests:** `jump(duration)` in `build_limit_e2e.rs` moves tokio's clock past a limit while a real process runs, so no test depends on the machine's speed (instead of F15's short real limits). Copy its rules too: every wait ends when the build ends (`during`); hang guards use wall-clock time on another thread, since tokio's timeouts follow the moved clock (`with_fixture`); the runtime ends before the temp directory is removed; `test_support::assert_all_gone` is async: tokio reaps a killed child only when its driver wakes up.
+- **P2.1C:** drop "no step is stopped by it yet" from the doc of `BuildLimits::step`.
 
 ### P2.1B — Limit on builder commands
 

@@ -2,6 +2,7 @@
 
 use std::io;
 use std::path::PathBuf;
+use std::time::Duration;
 
 /// Main error type for APVM operations.
 #[derive(Debug, thiserror::Error)]
@@ -266,6 +267,21 @@ pub enum Error {
     #[error("Build error: {0}")]
     Build(String),
 
+    /// A build or warm that reached one of its time limits
+    /// ([`BuildLimits`](crate::BuildLimits)) and was stopped: the processes
+    /// it ran were killed (on Windows only the running command itself) and
+    /// its temporary workspace was removed. Files it had already put in the
+    /// output directory stay there, complete, but may not be all of them.
+    /// The step's name is shown cut and escaped.
+    #[error("The build was stopped: {}", timed_out_text(*limit, step.as_deref()))]
+    BuildTimedOut {
+        /// The limit it reached.
+        limit: Duration,
+        /// The step that did not finish in time; `None` when it was the
+        /// limit of the whole build.
+        step: Option<String>,
+    },
+
     /// No release found for a given tag (shown as typed: cut and escaped,
     /// [`crate::git::shown_ref`]).
     #[error(
@@ -465,6 +481,41 @@ impl From<crate::git::InvalidGitHubRepo> for Error {
     fn from(error: crate::git::InvalidGitHubRepo) -> Self {
         Self::InvalidSourceRepo(error.to_string())
     }
+}
+
+/// What did not finish in time, the end of [`Error::BuildTimedOut`]'s
+/// message.
+///
+/// # Arguments
+///
+/// * `limit` - The limit reached
+/// * `step` - The step's name (cut and escaped here); `None`: the build
+fn timed_out_text(limit: Duration, step: Option<&str>) -> String {
+    let limit = limit_text(limit);
+    match step {
+        Some(step) => format!(
+            "step '{}' did not finish within {limit}",
+            apvm_sites::printable_clipped(step)
+        ),
+        None => format!("it did not finish within {limit}"),
+    }
+}
+
+/// A time limit for messages, exact, in the largest unit that needs no
+/// fraction: `1 h`, `90 min`, `45 s`, `1500 ms`. Below a millisecond as Rust
+/// shows it (`1.5µs`).
+fn limit_text(limit: Duration) -> String {
+    let millis = limit.as_millis();
+    if limit.is_zero() || !limit.subsec_nanos().is_multiple_of(1_000_000) {
+        return format!("{limit:?}");
+    }
+    [(3_600_000, "h"), (60_000, "min"), (1_000, "s")]
+        .into_iter()
+        .find(|(unit, _)| millis.is_multiple_of(*unit))
+        .map_or_else(
+            || format!("{millis} ms"),
+            |(unit, name)| format!("{} {name}", millis / unit),
+        )
 }
 
 /// The most characters of GitHub's error message [`github_error_text`]
@@ -745,6 +796,42 @@ mod tests {
         );
         assert_eq!(err.to_string(), shown, "already escaped: shown unchanged");
         assert!(!shown.contains('\u{1b}'), "{shown}");
+    }
+
+    #[test]
+    fn a_timed_out_build_names_its_limit_and_step() {
+        let timed_out = |secs, step: Option<&str>| {
+            Error::BuildTimedOut {
+                limit: Duration::from_secs(secs),
+                step: step.map(str::to_string),
+            }
+            .to_string()
+        };
+        assert_eq!(
+            timed_out(3_600, None),
+            "The build was stopped: it did not finish within 1 h"
+        );
+        assert_eq!(
+            timed_out(1_800, Some("npm ci")),
+            "The build was stopped: step 'npm ci' did not finish within 30 min"
+        );
+        assert!(timed_out(1, Some("a\n\u{1b}")).contains("'a\\u{a}\\u{1b}'"));
+        assert!(timed_out(1, Some(&"x".repeat(5_000))).len() < 200);
+    }
+
+    #[test]
+    fn limits_are_shown_exactly_in_the_largest_whole_unit() {
+        for (limit, shown) in [
+            (Duration::from_secs(86_400), "24 h"),
+            (Duration::from_secs(5_400), "90 min"),
+            (Duration::from_secs(61), "61 s"),
+            (Duration::from_millis(1_500), "1500 ms"),
+            (Duration::from_nanos(1_500), "1.5µs"),
+            (Duration::ZERO, "0ns"),
+            (Duration::MAX, "18446744073709551615.999999999s"),
+        ] {
+            assert_eq!(limit_text(limit), shown);
+        }
     }
 
     #[test]

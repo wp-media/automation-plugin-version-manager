@@ -299,6 +299,8 @@ pub(crate) fn pascal_case(snake: &str) -> String {
 /// - `Config`, `ReleaseNotFound`, `NoMatchingReleaseAssets`,
 ///   `ReleasesNotAvailable` → `InvalidArg`
 /// - `GitHub`, `Git`, `RefNotFound`, `Build`, `Project` → `GenericFailure`
+/// - `BuildTimedOut` → `GenericFailure`; its `err.code` is its own name where
+///   [`core_error_code`] applies
 /// - `PlatformUnsupported` → `GenericFailure`
 /// - `Io`, `Json`, `Cache`, `Update`, `Uninstall`, `Skill` → `GenericFailure`
 /// - `Storage` → `InvalidArg` for `InvalidInput`/`SourceFileMissing`,
@@ -349,6 +351,7 @@ pub fn core_error_status(err: &apvm_core::Error) -> Status {
         // Kept as `Git` was before the variant existed (napi codes unchanged).
         | apvm_core::Error::RefNotFound(_)
         | apvm_core::Error::Build(_)
+        | apvm_core::Error::BuildTimedOut { .. }
         | apvm_core::Error::Project(_)
         // Not an argument the caller can fix — it's a host-environment limit —
         // so a generic failure, not InvalidArg.
@@ -404,8 +407,8 @@ fn deploy_status(err: &apvm_core::DeployError) -> Status {
 /// included), the variant's name for the errors a caller retries with an
 /// approval (`ForkNotApproved`, `ForkApprovalStale`, `LocalRepoNotTrusted`,
 /// `LocalApprovalStale`, `SourceRepoNotTrusted`, `SourceRepoApprovalStale`:
-/// their details are [`core_error_props`]), else the
-/// [`core_error_status`] name.
+/// their details are [`core_error_props`]) and for a build stopped at its
+/// time limit (`BuildTimedOut`), else the [`core_error_status`] name.
 ///
 /// # Arguments
 ///
@@ -429,9 +432,13 @@ pub(crate) fn core_error_code(err: &apvm_core::Error) -> String {
         apvm_core::Error::LocalApprovalStale { .. } => LOCAL_APPROVAL_STALE.to_string(),
         apvm_core::Error::SourceRepoNotTrusted { .. } => SOURCE_REPO_NOT_TRUSTED.to_string(),
         apvm_core::Error::SourceRepoApprovalStale { .. } => SOURCE_REPO_APPROVAL_STALE.to_string(),
+        apvm_core::Error::BuildTimedOut { .. } => BUILD_TIMED_OUT.to_string(),
         _ => status.as_ref().to_string(),
     }
 }
+
+/// `err.code` of a build or warm stopped at one of its time limits.
+pub(crate) const BUILD_TIMED_OUT: &str = "BuildTimedOut";
 
 /// `err.code` of a fork PR the caller did not approve.
 pub(crate) const FORK_NOT_APPROVED: &str = "ForkNotApproved";
@@ -1290,6 +1297,18 @@ mod tests {
         }
         for err in environment_errors() {
             assert_eq!(core_error_code(&err), "GenericFailure", "{err}");
+        }
+    }
+
+    #[test]
+    fn a_timed_out_build_is_a_generic_failure_with_its_own_code() {
+        for step in [None, Some("clone".to_string())] {
+            let err = apvm_core::Error::BuildTimedOut {
+                limit: std::time::Duration::from_secs(1),
+                step,
+            };
+            assert_eq!(core_error_status(&err), Status::GenericFailure);
+            assert_eq!(core_error_code(&err), "BuildTimedOut");
         }
     }
 
