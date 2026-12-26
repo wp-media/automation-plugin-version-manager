@@ -196,6 +196,8 @@ J phases not named share no file with these. J3 waits for P2.3.
 
 - **Files:** a new test file beside `core/src/commands/build/owner_trust_tests.rs`; fixes only if a test finds a leak.
 - **Tests** (local `file://` repo, scripted builder, explicit limits), stopping during: clone, setup step, build step, and a blocked cache write in build and warm mode. After each: process tree gone (`apvm_process::test_support`), workspace directory gone, every cache row has its files, a retry into the same directory succeeds with the right content. And: an install whose build times out changes no site (`core/src/deploy/tests.rs`).
+- **Known leak, fix it here:** a local build with uncommitted changes, stopped while they are applied, can leave its workspace directory (2 of 142 and 5 of 145 stopped builds). `prepare_destination` in `core/src/git/local/overlay.rs` awaits `tokio::fs::create_dir_all`, whose blocking thread outlives the dropped build and recreates the path after it was removed (without its private mode). Use plain `std::fs` there and in `copy_untracked`, and look for the same pattern elsewhere in the pipeline. Add this moment to the stopping points of the tests.
+- **Test gap of P2.1C, close it here:** `receive_assets(None, …)` in `download_release` passes every test: check through `download_release` that a release download gets the step limit.
 - **Watch for:** `SIGKILL` is asynchronous, so a dying process could still write while the workspace is removed. 30 tries with 8 writers left none; if CI shows one, wait for the child to be reaped, bounded, before removing.
 - **Done:** §2's guarantee is tested on Linux and macOS.
 
