@@ -241,8 +241,11 @@ impl<'r> BuildRunner<'r> {
     /// Source (Unix):   <https://pubs.opengroup.org/onlinepubs/9699919799/utilities/sh.html>
     /// Source (Windows): <https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/cmd>
     ///
-    /// Variables named with [`without_env`](Self::without_env) are removed
-    /// from its environment.
+    /// Its environment is apvm's without the variables named with
+    /// [`without_env`](Self::without_env) and those that point git at the
+    /// repository apvm runs for ([`crate::git::isolate`]): from a hook of a
+    /// linked worktree, the command's git would otherwise work there instead
+    /// of in the clone.
     ///
     /// # Errors
     ///
@@ -267,6 +270,7 @@ impl<'r> BuildRunner<'r> {
         };
 
         shell.current_dir(self.context.repo_dir());
+        crate::git::isolate(shell.as_std_mut());
         for name in &self.removed_env {
             shell.env_remove(name);
         }
@@ -1497,25 +1501,36 @@ mod env_tests {
         format!("apvm-test-{name}")
     }
 
-    /// Run `check` with every [`CREDENTIAL_ENV_VARS`] set. Setting env vars
-    /// in this (multi-threaded) test process is unsound, so the test `name`
-    /// of this module re-runs itself as a child of the test binary, and the
-    /// child does the checks.
+    /// Run `check` with every [`CREDENTIAL_ENV_VARS`] set, see
+    /// [`rerun_with_env`].
     async fn in_child_with_credentials(name: &str, check: impl AsyncFnOnce()) {
         if std::env::var_os(CHILD_ENV).is_some() {
             check().await;
             return;
         }
+        rerun_with_env(name, CREDENTIAL_ENV_VARS.map(|var| (var, fake_value(var))));
+    }
+
+    /// Setting env vars in this (multi-threaded) test process is unsound, so
+    /// a test of this module re-runs itself as a child of the test binary,
+    /// and the child, which finds [`CHILD_ENV`] set, does the checks.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The test
+    /// * `env` - The variables the child gets
+    fn rerun_with_env<V: AsRef<std::ffi::OsStr>>(
+        name: &str,
+        env: impl IntoIterator<Item = (&'static str, V)>,
+    ) {
         let module = module_path!();
         let module = module.split_once("::").map_or(module, |(_, rest)| rest);
         let name = format!("{module}::{name}");
         let mut child = std::process::Command::new(std::env::current_exe().unwrap());
         child
             .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+            .envs(env)
             .env(CHILD_ENV, "1");
-        for var in CREDENTIAL_ENV_VARS {
-            child.env(var, fake_value(var));
-        }
         let output = child.output().unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1534,6 +1549,93 @@ mod env_tests {
     async fn a_failed_command_shows_no_credential_it_printed() {
         let name = "a_failed_command_shows_no_credential_it_printed";
         in_child_with_credentials(name, check_redaction).await;
+    }
+
+    /// Composer is given its credentials as JSON, and prints one alone. A
+    /// token of digits is JSON too, but no less a secret.
+    #[tokio::test]
+    async fn a_failed_command_shows_no_secret_of_composer_auth() {
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let auth = r#"{
+                "http-basic": {
+                    "repo.test": {"username": "wp-media", "password": "fake-password"},
+                    "acf.test": {"username": "FAKEFAKEFAKEFAKEFAKE", "password": "https://me.test"}
+                },
+                "custom-headers": {"other.test": ["API-TOKEN: fake-header-key"]}
+            }"#;
+            let name = "a_failed_command_shows_no_secret_of_composer_auth";
+            rerun_with_env(name, [("COMPOSER_AUTH", auth), ("NPM_TOKEN", "1234567890")]);
+            return;
+        }
+        let dir = TempDir::new().unwrap();
+        let said = "wp-media:fake-password at repo.test, FAKEFAKEFAKEFAKEFAKE, \
+                    api-token: fake-header-key, 1234567890";
+        std::fs::write(dir.path().join("said"), said).unwrap();
+        let context = BuildContext::new(dir.path().to_path_buf(), dir.path().to_path_buf());
+        let error = BuildRunner::new(context).run(SAYS).await.unwrap_err();
+        let shown = "wp-media:[REDACTED] at repo.test, [REDACTED], api-token: [REDACTED], \
+                     [REDACTED]";
+        assert!(error.to_string().ends_with(shown), "{error}");
+    }
+
+    /// A repository whose config and index hold `name`: which one a git
+    /// command works on shows in what it reads.
+    fn repository(name: &str) -> TempDir {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join(name), "").unwrap();
+        for args in [
+            &["init", "--quiet"][..],
+            &["config", "apvm.test", name],
+            &["add", name],
+        ] {
+            let mut git = crate::git::command();
+            let status = git.args(args).current_dir(dir.path()).status().unwrap();
+            assert!(status.success(), "git {args:?}");
+        }
+        dir
+    }
+
+    /// Git exports the variables that locate a repository to its hooks, so a
+    /// build started there must not hand them to its commands: their `git
+    /// commit` would land in the caller's repository.
+    #[tokio::test]
+    async fn commands_work_on_the_clone_not_on_the_repository_apvm_runs_for() {
+        if std::env::var_os(CHILD_ENV).is_some() {
+            check_repository().await;
+            return;
+        }
+        let caller = repository("caller");
+        let git_dir = caller.path().join(".git");
+        let env = crate::git::REPOSITORY_ENV_VARS.iter().map(|var| {
+            let value = match *var {
+                "GIT_WORK_TREE" => caller.path().to_path_buf(),
+                "GIT_INDEX_FILE" => git_dir.join("index"),
+                _ => git_dir.clone(),
+            };
+            (*var, value)
+        });
+        rerun_with_env(
+            "commands_work_on_the_clone_not_on_the_repository_apvm_runs_for",
+            // Configuration, not a location: a caller's own, so it is kept.
+            env.chain([("GIT_CONFIG_COUNT", "0".into())]),
+        );
+    }
+
+    /// The child's checks: no command gets a variable that locates a
+    /// repository, so git reads the clone's config and index.
+    async fn check_repository() {
+        let clone = repository("clone");
+        let context = BuildContext::new(clone.path().to_path_buf(), clone.path().to_path_buf());
+        let runner = BuildRunner::new(context);
+        for var in crate::git::REPOSITORY_ENV_VARS {
+            assert!(std::env::var_os(var).is_some(), "{var} is not tested");
+            let unset = runner.run(&is_unset(var)).await;
+            unset.unwrap_or_else(|e| panic!("{var} is passed on: {e}"));
+        }
+        let read = "git config --get apvm.test && git ls-files";
+        assert_eq!(runner.run(read).await.unwrap().stdout, "clone\nclone\n");
+        let kept = runner.run(&is_set_to("GIT_CONFIG_COUNT", "0")).await;
+        kept.expect("other variables still pass");
     }
 
     /// A shell command that succeeds only when `name` is set to `value`.

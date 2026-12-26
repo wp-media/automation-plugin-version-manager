@@ -54,7 +54,9 @@ of the inventory's reads.
 - A stored token is always masked, and the documents of a failed `config`
   command never repeat what was typed. In what a build's command printed,
   `[REDACTED]` replaces apvm's GitHub token and the values of the credential
-  variables (`GITHUB_TOKEN`, `NPM_TOKEN`, …), in the text output too.
+  variables (`GITHUB_TOKEN`, `NPM_TOKEN`, …), each secret in `COMPOSER_AUTH`
+  too, in the text output as well. Not hidden: values under 8 characters, and
+  a `username` in `COMPOSER_AUTH` under 16.
 
 Limits:
 

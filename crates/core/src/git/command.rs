@@ -8,7 +8,8 @@
 //! repository lands in the caller's repository.
 //!
 //! Every `git` apvm runs is therefore built here, with the repository-location
-//! variables removed. The list is the location subset of
+//! variables removed; the commands of a build, which may run git, lose them too
+//! ([`isolate`]). The list is the location subset of
 //! `git rev-parse --local-env-vars`: the variables Git itself drops when it
 //! switches to another repository. `GIT_CONFIG_PARAMETERS` and
 //! `GIT_CONFIG_COUNT` are kept on purpose: they carry configuration a caller
@@ -131,6 +132,30 @@ mod tests {
             assert!(removed.contains(&OsStr::new(var)), "{var} is not removed");
         }
         assert_eq!(cmd.get_program(), "git");
+    }
+
+    /// A git that names one we do not know has a new way to its caller's
+    /// repository: add it to [`REPOSITORY_ENV_VARS`], or here with the reason.
+    /// An older git, which names fewer, is fine.
+    #[test]
+    fn every_variable_git_calls_local_is_removed_or_kept_on_purpose() {
+        let kept = [
+            // Configuration, see the module docs.
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_COUNT",
+            // Before git 2.40, for its own submodule commands: text shown
+            // before paths, not a place.
+            "GIT_INTERNAL_SUPER_PREFIX",
+        ];
+        let out = command()
+            .args(["rev-parse", "--local-env-vars"])
+            .output()
+            .expect("git must be runnable in tests");
+        let names = String::from_utf8_lossy(&out.stdout);
+        assert!(names.contains("GIT_DIR"), "no list: {out:?}");
+        for name in names.lines().filter(|name| !kept.contains(name)) {
+            assert!(REPOSITORY_ENV_VARS.contains(&name), "{name} is unknown");
+        }
     }
 
     #[test]

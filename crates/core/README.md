@@ -226,7 +226,7 @@ Shared state for a build operation, carrying the plugin name, version, variants,
 
 ### `BuildRunner`
 
-Executes shell commands (npm, composer, gulp, etc.) through the [child-process layer](#child-processes), and build hooks, streams stdout/stderr to the progress reporter, and collects results. Commands inherit apvm's environment except the variables named with `without_env(names)` (credential variables for code not from the registry repository, see [Trust gate](#trust-gate-forkapproval)). `step_limit(Some(limit))` stops each setup, build or tool-install command that takes longer (`Error::BuildTimedOut`; for an optional tool only a warning).
+Executes shell commands (npm, composer, gulp, etc.) through the [child-process layer](#child-processes), and build hooks, streams stdout/stderr to the progress reporter, and collects results. Commands inherit apvm's environment except the variables that point git at another repository (`git::REPOSITORY_ENV_VARS`: git exports `GIT_DIR` and others to hooks, so a build started from one would work on the caller's repository instead of the clone) and those named with `without_env(names)` (credential variables for code not from the registry repository, see [Trust gate](#trust-gate-forkapproval)). `step_limit(Some(limit))` stops each setup, build or tool-install command that takes longer (`Error::BuildTimedOut`; for an optional tool only a warning).
 
 ### `BuildResult` and `ProducedArtifact`
 
