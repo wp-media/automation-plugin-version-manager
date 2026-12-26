@@ -76,6 +76,7 @@ version = "3.6.0"
 dependencies = [
  "apvm-config",
  "apvm-core",
+ "apvm-process",
  "apvm-sites",
  "apvm-storage",
  "chrono",

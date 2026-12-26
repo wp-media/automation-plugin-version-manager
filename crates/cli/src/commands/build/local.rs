@@ -8,7 +8,7 @@
 use std::path::Path;
 
 use apvm_core::git::LocalRepo;
-use apvm_core::{LocalOrigin, LocalSource, Result};
+use apvm_core::{BuildLimits, LocalOrigin, LocalSource, Result};
 use apvm_sites::printable;
 
 use super::OriginArgs;
@@ -19,13 +19,14 @@ use super::OriginArgs;
 /// # Arguments
 ///
 /// * `origin` - `--repo`, `--uncommitted`
+/// * `limits` - The build's time limits, for opening it too
 ///
 /// # Errors
 ///
 /// [`open`]'s.
-pub async fn open_origin(origin: &OriginArgs) -> Result<Option<LocalOrigin>> {
+pub async fn open_origin(origin: &OriginArgs, limits: BuildLimits) -> Result<Option<LocalOrigin>> {
     match &origin.repo {
-        Some(dir) => Ok(Some(open(dir, origin.uncommitted).await?)),
+        Some(dir) => Ok(Some(open(dir, origin.uncommitted, limits).await?)),
         None => Ok(None),
     }
 }
@@ -38,14 +39,17 @@ pub async fn open_origin(origin: &OriginArgs) -> Result<Option<LocalOrigin>> {
 ///
 /// * `dir` - `--repo`: a directory inside the repository
 /// * `uncommitted` - Whether `--uncommitted` was passed
+/// * `limits` - The build's time limits: opening is a step of its own
+///   clock, before the build's starts
 ///
 /// # Errors
 ///
 /// [`apvm_core::Error::LocalRepo`] when `dir` is not a directory inside a
 /// git work tree (or is unusable: bare, non-UTF-8, …);
-/// [`apvm_core::Error::Git`] when `git` can't be run.
-pub async fn open(dir: &Path, uncommitted: bool) -> Result<LocalOrigin> {
-    let repo = LocalRepo::open(dir).await?;
+/// [`apvm_core::Error::Git`] when `git` can't be run;
+/// [`apvm_core::Error::BuildTimedOut`] at one of `limits`.
+pub async fn open(dir: &Path, uncommitted: bool, limits: BuildLimits) -> Result<LocalOrigin> {
+    let repo = LocalRepo::open_within(dir, limits).await?;
     Ok(LocalOrigin {
         repo_dir: repo.root().to_path_buf(),
         uncommitted,
@@ -137,7 +141,12 @@ mod tests {
             uncommitted: true,
             ..OriginArgs::default()
         };
-        assert_eq!(open_origin(&origin).await.expect("no repository"), None);
+        assert_eq!(
+            open_origin(&origin, BuildLimits::default())
+                .await
+                .expect("no repository"),
+            None
+        );
     }
 
     #[test]
@@ -160,7 +169,9 @@ mod tests {
         // Relative to the current directory: `..` segments from the CWD.
         let cwd = std::env::current_dir().expect("cwd");
         let relative = pathdiff(&sub, &cwd);
-        let opened = open(&relative, true).await.expect("a repository");
+        let opened = open(&relative, true, BuildLimits::default())
+            .await
+            .expect("a repository");
         let root = dir.path().canonicalize().expect("root");
         assert_eq!(opened.repo_dir.canonicalize().expect("opened root"), root);
         assert!(opened.repo_dir.is_absolute());
@@ -203,7 +214,7 @@ mod tests {
             );
             return;
         }
-        let Err(error) = open(dir.path(), false).await else {
+        let Err(error) = open(dir.path(), false, BuildLimits::default()).await else {
             panic!("a plain directory is not a repository");
         };
         assert!(

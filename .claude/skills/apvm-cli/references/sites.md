@@ -1464,9 +1464,12 @@ PLUGINS group): the zips', then the build's.
   or any site (relative to the CWD; any directory inside it: its root is
   used): one that is no usable repository is `invalid_input`, exit 1,
   nothing reached, `--dry-run` included (which opens it and builds
-  nothing). The output starts with `Source   wp-rocket · HEAD (local:
-  /src/wp-rocket[, + uncommitted changes]; built after confirmation; not
-  cached)` (the root escaped); `Reference:` and `Build complete:` end
+  nothing); one not opened within 30 min is `build_timed_out`, nothing
+  reached either, with one line of its own: `advice: the --repo directory
+  did not answer in time; check its disk or network mount`. The output
+  starts with `Source   wp-rocket · HEAD (local: /src/wp-rocket[, +
+  uncommitted changes]; built after confirmation; not cached)` (the root
+  escaped); `Reference:` and `Build complete:` end
   ` (local: …)`, `Source: not cached (local build)`; the run log's
   `build:` line ends ` local '<root>'[ +uncommitted]`. An untrusted clone
   asks as a fork PR does (`⚠  <root> is not a repository of <owner> on

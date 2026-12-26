@@ -84,26 +84,29 @@ could see.
 ### Time limits
 
 A build (or a warm) that takes longer than 1 hour in all, or 30 minutes in one
-step (a lookup on GitHub, the clone, the checkout, a tool install, each build
-command, the downloads of a release), is stopped: `Error: The build was
-stopped: step 'npm ci' did not finish within 30 min (raise it with
---step-timeout <SECS>)`, or `… it did not finish within 1 h (raise it with
---timeout <SECS>)`, exit 1. Both take whole seconds, at most 86400 (24 h); there is no
-"off". The build's limit also ends a step that has time left, so raise both for
-a step that needs more than an hour. The
-build's processes are killed and its temp workspace is removed;
-ignore zips it had already put in `[OUTPUT]`. An optional tool that is not
-installed in time only warns. A build that was delivered is never reported as
-stopped: writing it to the cache afterwards has its own wait (60 s).
+step (a lookup on GitHub, opening the `--repo` clone, the clone, the checkout, a
+tool install, each build command, the downloads of a release), is stopped:
+`Error: The build was stopped: step 'npm ci' did not finish within 30 min (raise
+it with --step-timeout <SECS>)`, or `… it did not finish within 1 h (raise it
+with --timeout <SECS>)`, exit 1. Both take whole seconds, at most 86400 (24 h);
+there is no "off". The build's limit also ends a step that has time left, so
+raise both for a step that needs more than an hour. The build's processes are
+killed and its temp workspace is removed; ignore zips it had already put in
+`[OUTPUT]`. An optional tool that is not installed in time only warns. A build
+that was delivered is never reported as stopped: writing it to the cache
+afterwards has its own wait (60 s).
 
 Outside the limits: your answer to `[y/N]` (the build then starts with new
-limits), and what comes before the build starts: opening the `--repo` clone,
-asking `gh` for a token (at most 10 s) and, while no cache exists yet, waiting
-for its lock (at most 10 s). Time in which apvm is suspended
-(Ctrl+Z) counts.
+limits), and what comes before the build starts: asking `gh` for a token (at
+most 10 s) and, while no cache exists yet, waiting for its lock (at most 10 s).
+Opening the `--repo` clone comes before it too, so it does not use up the
+build's `--timeout`, but it is stopped at both limits (e.g. on a dead network
+mount: `step 'resolve the reference' did not finish within 30 min`). Time in
+which apvm is suspended (Ctrl+Z) counts.
 
-The build of `apvm wp install <PLUGIN> <GIT_REF>` has the default limits and no
-option for them. For one that needs longer, either
+The build of `apvm wp install <PLUGIN> <GIT_REF>`, and opening its `--repo`
+clone, have the default limits and no option for them. For a build that needs
+longer, either
 
 - put it in the cache first, with the same `--variants` and `--ver`, then
   install: `apvm build <PLUGIN> <GIT_REF> --warm-cache --step-timeout <SECS>`;
@@ -111,8 +114,10 @@ option for them. For one that needs longer, either
   another owner's fork, cache turned off), build it and install the zip:
   `apvm build … --step-timeout <SECS>`, then `apvm wp install --zip <FILE>`.
 
-A stopped install prints both as `advice: …` lines (with `--json` also as `hint`
-notices).
+An install whose build is stopped prints both as `advice: …` lines (with `--json`
+also as `hint` notices). One whose `--repo` clone was not opened in time prints
+`advice: the --repo directory did not answer in time; check its disk or network
+mount` instead.
 
 ### Git Reference Formats
 

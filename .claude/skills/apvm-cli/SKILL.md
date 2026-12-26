@@ -150,15 +150,17 @@ Build a plugin from a git reference. This is the primary command.
 > meanwhile): the others are marked `(not cached)`.
 
 **Time limits:** 1 h for the whole build, 30 min for each step (GitHub lookup,
-clone, checkout, tool install, build command, release download). At a limit the
-build is stopped, its processes killed: `Error: The build was stopped: step
-'npm ci' did not finish within 30 min (raise it with --step-timeout <SECS>)`
-(or `… it did not finish within 1 h (raise it with --timeout <SECS>)`), exit 1;
-ignore zips already in `[OUTPUT]`. Not covered: the `[y/N]` question (the build
-after it has new limits) and what comes before the build starts (opening the
-`--repo` clone, `gh`, the lock of a cache that does not exist yet). The build
-of `apvm wp install` always has the default limits (`build_timed_out`, no site
-changed); for one that needs longer, warm the cache first (`apvm build …
+opening the `--repo` clone, clone, checkout, tool install, build command,
+release download). At a limit the build is stopped, its processes killed:
+`Error: The build was stopped: step 'npm ci' did not finish within 30 min (raise
+it with --step-timeout <SECS>)` (or `… it did not finish within 1 h (raise it
+with --timeout <SECS>)`), exit 1; ignore zips already in `[OUTPUT]`. Not
+covered: the `[y/N]` question (the build after it has new limits) and what comes
+before the build starts (`gh`, the lock of a cache that does not exist yet).
+Opening the `--repo` clone comes before it too: stopped at the same limits, on a
+clock of its own (`step 'resolve the reference'`; e.g. a dead network mount).
+The build of `apvm wp install` always has the default limits (`build_timed_out`,
+no site changed); for one that needs longer, warm the cache first (`apvm build …
 --warm-cache --step-timeout <SECS>`, same `--variants`/`--ver`), or build it and
 install the zip (`--zip`) when the cache cannot serve it (`--no-cache`,
 `--repo`, `--from-repo`, another owner's fork).
@@ -888,7 +890,8 @@ identity (see the probe under `apvm site`). Full reference:
   `--repo <DIR> [--uncommitted]` (needs `<PLUGIN>`) builds from a local
   clone as `apvm build --repo` does: opened first (relative to the CWD,
   its root used), so a path that is no repository is `invalid_input`
-  before any site (`--dry-run` included; it builds nothing); shown as
+  before any site (`--dry-run` included; it builds nothing), and one not
+  opened within 30 min `build_timed_out` (check its disk or mount); shown as
   `Source   wp-rocket · HEAD (local: /src/wp-rocket[, + uncommitted
   changes]; built after confirmation; not cached)`; never cached
   (`--no-cache` accepted, redundant); an untrusted clone asks as a fork PR

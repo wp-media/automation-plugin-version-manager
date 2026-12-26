@@ -164,3 +164,38 @@ fn the_root_found_once_goes_to_the_build_and_the_run_log() {
     assert_eq!(notes.log, [request.log_line()]);
     assert!(notes.log[0].ends_with(" +uncommitted"), "{}", notes.log[0]);
 }
+
+/// The clock moves instead of the test waiting, so the real `git` (or the
+/// read of the directory before it) is what is too late, on every system.
+#[tokio::test(start_paused = true)]
+async fn a_clone_not_opened_in_time_ends_the_install_before_anything_is_reached() {
+    let repo = TempDir::new().expect("repo");
+    let dir = TempDir::new().expect("dir");
+    let (inventory, logs, hints) = (dir.path().join("i.json"), dir.path().join("l"), hints());
+    let context = Context {
+        inventory: &inventory,
+        log_dir: &logs,
+        hints: &hints,
+    };
+    let path = repo.path().to_str().expect("UTF-8 temp path");
+    let args = parse(&["-s", "shop", "imagify", "HEAD", "--repo", path]).expect("parses");
+    let made = Rc::new(Cell::new(false));
+    let control = dir.path().join("control");
+    let mut install =
+        std::pin::pin!(args.execute(&context, &control, Some(context_recording(&made))));
+
+    let first = std::future::poll_fn(|cx| std::task::Poll::Ready(install.as_mut().poll(cx)));
+    assert!(first.await.is_pending(), "it is opening the clone");
+    tokio::time::advance(BuildLimits::DEFAULT_STEP).await;
+    let failure = install.await.expect_err("too late");
+
+    assert_eq!(failure.code(), "build_timed_out");
+    assert_eq!(failure.exit_code(), 1);
+    assert_eq!(
+        failure.to_string(),
+        "The build was stopped: step 'resolve the reference' did not finish within 30 min"
+    );
+    assert!(!made.get(), "apvm's instance was made");
+    assert!(!logs.exists(), "a run log was started");
+    assert!(!control.exists(), "a connection was prepared");
+}

@@ -330,7 +330,7 @@ pub async fn execute_or_refuse(
 ) -> Result<(), Failure> {
     match job {
         Ok(job) => execute(job, context, control_dir).await,
-        Err(failure) => refuse(failure, json),
+        Err(failure) => refuse(failure, json, &mut Terminal::new().console()),
     }
 }
 
@@ -340,7 +340,7 @@ pub async fn execute_or_refuse(
 /// # Arguments
 ///
 /// * `job` - The job, its notes and what makes its engine of the real
-///   one, or the arguments' refusal
+///   one, or why there is none
 /// * `json` - `--json`
 /// * `context` - The inventory, log directory and hints
 /// * `control_dir` - Where shared connections' sockets go
@@ -356,23 +356,28 @@ pub async fn execute_or_refuse_with<E: Engine, W: FnOnce(ManagerEngine) -> E>(
 ) -> Result<(), Failure> {
     match job {
         Ok((job, notes, wrap)) => execute_with(job, &notes, context, control_dir, wrap).await,
-        Err(failure) => refuse(failure, json),
+        Err(failure) => refuse(failure, json, &mut Terminal::new().console()),
     }
 }
 
-/// Report the arguments' refusal (with `--json` also as a JSON document).
+/// Report a run that ends before its job is made: refused arguments, or a
+/// `--repo` clone not opened in time, with what to do about it
+/// ([`text::unopened_advice`]).
+/// With `--json` also as a JSON document.
 ///
 /// # Arguments
 ///
 /// * `failure` - Why the arguments make no job
 /// * `json` - `--json`
+/// * `console` - Where the advice and the document go
 ///
 /// # Errors
 ///
 /// Always `failure`.
-fn refuse(failure: Failure, json: bool) -> Result<(), Failure> {
+fn refuse(failure: Failure, json: bool, console: &mut Console<'_>) -> Result<(), Failure> {
+    advise(&text::unopened_advice(&failure), console);
     let result = Err(failure);
-    print_json_failure(&result, json, &mut Terminal::new().console());
+    print_json_failure(&result, json, console);
     result
 }
 
@@ -564,7 +569,7 @@ async fn until_report<E: Engine>(
 ///
 /// # Arguments
 ///
-/// * `advice` - From [`text::failure_advice`]
+/// * `advice` - From [`text::failure_advice`] or [`text::unopened_advice`]
 /// * `console` - Shows and keeps it
 fn advise(advice: &[text::Advice], console: &mut Console<'_>) {
     for (_, message) in advice {

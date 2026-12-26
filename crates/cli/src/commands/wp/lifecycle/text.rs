@@ -419,6 +419,24 @@ pub fn failure_advice(failure: &Failure) -> Vec<Advice> {
     ]
 }
 
+/// What to do about a run that ended before its job was made, for stderr and
+/// as a notice of the `--json` document. Only opening an install's `--repo`
+/// clone can reach a time limit there, and more time does not help a disk or
+/// mount that does not answer. Empty for any other failure (its message says
+/// it).
+///
+/// # Arguments
+///
+/// * `failure` - Why there is no job
+pub fn unopened_advice(failure: &Failure) -> Vec<Advice> {
+    let Failure::Core(apvm_core::Error::BuildTimedOut { .. }) = failure else {
+        return Vec::new();
+    };
+    let advice = "advice: the --repo directory did not answer in time; check its disk or \
+                  network mount";
+    vec![(HINT, advice.into())]
+}
+
 /// An item's part of [`result_advice`], as [`item_details`] shows it.
 ///
 /// # Arguments
