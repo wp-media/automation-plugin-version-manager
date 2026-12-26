@@ -52,8 +52,8 @@ Binary path (after install): `~/.apvm/bin/apvm`. Version in this repo: **3.5.0**
   **Prefer the user's real cache — do not set this by default.** The user's
   configured cache (or `~/.apvm/cache`) is the intended target for normal use,
   so builds are reused across invocations. Only override `APVM_CACHE_DIR` when
-  the user, a system prompt, or a `CLAUDE.md` explicitly says to use an isolated
-  cache (e.g. developing/testing *apvm itself*, where a throwaway dir avoids
+  the user, a system prompt, or a `CLAUDE.md` or `AGENTS.md` explicitly says to
+  use an isolated cache (e.g. developing/testing *apvm itself*, where a throwaway dir avoids
   warming the developer's real cache: `APVM_CACHE_DIR="$(mktemp -d)" apvm ...`).
 - **Automatic update check** — every command except `update`/`uninstall`
   and a `--quiet` `wp is-installed`/`is-active`

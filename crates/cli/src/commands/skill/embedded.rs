@@ -234,7 +234,7 @@ mod tests {
 
     #[test]
     fn manifest_mentions_current_version() {
-        // The skill documents the binary version it ships with; CLAUDE.md
+        // The skill documents the binary version it ships with; AGENTS.md
         // requires the skill to be reconciled on every version bump. This
         // test turns that contract into a hard failure.
         let version = env!("CARGO_PKG_VERSION");
@@ -247,7 +247,7 @@ mod tests {
 
     // ── CLI surface ↔ skill parity ───────────────────────────────────────
     //
-    // CLAUDE.md requires the skill to mirror the CLI surface. These tests walk
+    // AGENTS.md requires the skill to mirror the CLI surface. These tests walk
     // the real clap definition, so adding/renaming a subcommand or flag
     // without documenting it fails here instead of shipping a stale skill.
 

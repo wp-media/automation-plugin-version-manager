@@ -214,7 +214,7 @@ const usage  = await ApvmCache.open({ cacheDir }).info();   // maintenance-only 
 
 ## 4. Phases
 
-Every phase ends green on the full CLAUDE.md validation suite, run with `APVM_CACHE_DIR="$(mktemp -d)"`. From Phase 3 on, also run `npm run build:debug && npm run typecheck && npm test`. The locally generated `index.js`, `index.d.ts` and `*.node` are never committed; CI owns them.
+Every phase ends green on the full AGENTS.md validation suite, run with `APVM_CACHE_DIR="$(mktemp -d)"`. From Phase 3 on, also run `npm run build:debug && npm run typecheck && npm test`. The locally generated `index.js`, `index.d.ts` and `*.node` are never committed; CI owns them.
 
 ### Phase 1 — Core facade; CLI on top (+ F4 and the audit fixes) — **implemented**
 
@@ -295,7 +295,7 @@ As built (the plan below was followed except where noted):
   - An unreadable file is kept and reported on stderr, exit 0.
   - Against a corrupt cache, `apvm build imagify tag:v2.3.4` prints exactly one `⚠ … needs repair …` line and builds. After `apvm cache repair`, the next build is built and cached with no warning, and the one after is served from the cache.
 
-- **New:** §3.3 and §3.4, including `apvm cache gc --checksum`. SKILL.md (per CLAUDE.md): the gc row, flag and output, the verify → gc remedy, and a troubleshooting row for the build warning. CLI README: gc and verify sections.
+- **New:** §3.3 and §3.4, including `apvm cache gc --checksum`. SKILL.md (per AGENTS.md): the gc row, flag and output, the verify → gc remedy, and a troubleshooting row for the build warning. CLI README: gc and verify sections.
 - **Tests:**
   - **Storage:** one test per damage kind (missing / size / same-size) — the command the hint names → `verify(Checksum)` is clean → a re-store re-caches it (the F12 probe, turned into tests). Unreadable files are kept and reported (Unix-gated, `chmod 000`); a record with an invalid size is dropped; `gc()` ≡ `gc_with(Size)`.
   - **Core,** on the existing offline `cache_e2e.rs` fixture (local repo + `SingleBuilder`): corrupt DB → `cache_status()` is `Corrupted`, and a build succeeds uncached and emits the warning; after `repair`, the **same instance's** next build is cached; the disabled-case warm warning is unchanged.

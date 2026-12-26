@@ -38,7 +38,7 @@ Status: **implemented** (2026-12-26), for **3.6.0** with [build-cancel-and-harde
 The user-facing ones are in json.md ("Limits"). Also:
 
 - `add` with a failed test: the same document whether the answer was no or nobody could be asked; the reason is on stderr. On purpose, so both unanswerable cases read alike.
-- A sample proves a document's shape, not that a new *line of text* reached it: the rule in `CLAUDE.md` covers that in review.
+- A sample proves a document's shape, not that a new *line of text* reached it: the rule in `AGENTS.md` covers that in review.
 - A full disk can cut the document with exit 0 (every write is best effort).
 
 ## 3. How it is guaranteed
