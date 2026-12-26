@@ -40,8 +40,9 @@ const fn secs(count: u64) -> Duration {
 
 /// A cache, and other builds of one commit that use it.
 struct Cache {
-    dir: TempDir,
+    /// Before its directory: Windows removes no open file.
     store: Arc<ArtifactStore>,
+    dir: TempDir,
 }
 
 impl Cache {
@@ -429,9 +430,9 @@ async fn without_a_usable_answer_a_build_starts_and_says_nothing() {
     }
 }
 
-/// Run a turn whose question number `hangs` has no answer until the turn is
-/// over; then it locks what is free. The clock moves on by `limit`, when the
-/// turn must end.
+/// Run a turn whose question number `hangs` has no answer in time. The clock
+/// moves on by `limit`, when the turn must end; the answer, which locks what is
+/// free, comes just after that.
 ///
 /// # Returns
 ///
@@ -461,13 +462,18 @@ fn turn_without_an_answer(
     };
     let (told, clock) = (Told::default(), WaitClock::default());
     runtime.block_on(async {
-        let over = over;
         let time_passes = async {
+            let over = over;
             hanging.notified().await;
             let nearly = limit - Duration::from_millis(1);
             tokio::time::advance(nearly).await;
             let asked_at = Instant::now();
             tokio::time::advance(limit - nearly).await;
+            // Lets the turn end first, if it does.
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            drop(over);
             asked_at
         };
         let turn = async {
@@ -478,7 +484,6 @@ fn turn_without_an_answer(
         assert!(has_none(&turn), "{turn:?}");
         assert!(ended > nearly, "it waited for the answer");
         assert!(!clock.is_paused(), "no pause that lasts for ever");
-        drop(over);
     });
     // Ends once the late answer was given.
     drop(runtime);
@@ -488,7 +493,7 @@ fn turn_without_an_answer(
 #[test]
 fn a_question_without_an_answer_is_given_up_and_a_late_lock_is_freed() {
     let cache = Cache::new();
-    let told = turn_without_an_answer(&cache, 1, limits(), ANSWER_WAIT);
+    let told = turn_without_an_answer(&cache, 1, limits(), secs(10));
     assert_eq!(told, [""; 0]);
     assert!(cache.is_free("free"), "nobody holds the late lock");
 
@@ -504,7 +509,7 @@ fn a_question_without_an_answer_is_given_up_and_a_late_lock_is_freed() {
 fn a_wait_ends_when_the_cache_stops_answering() {
     let cache = Cache::new();
     let other = cache.hold(&["free"]);
-    let told = turn_without_an_answer(&cache, 3, limits(), ANSWER_WAIT);
+    let told = turn_without_an_answer(&cache, 3, limits(), secs(10));
     // Without a warning: the other build is none of the user's problems.
     assert_eq!(told, WAITED);
     drop(other);

@@ -2910,8 +2910,9 @@ mod tests {
 
         /// The pre-clone fast path: [`BuildCommand::cache_key`], then
         /// [`BuildCommand::serve_from_cache`]. It repeats the lines of
-        /// `build_resolved_on` that join the two and so does not test them:
-        /// the whole builds of `cache_key_tests` do.
+        /// `build_resolved_on` that join the two, without the turn that
+        /// follows a miss, and so tests neither: the whole builds of
+        /// `cache_key_tests` and `turn_tests` do.
         pub(super) async fn try_cache_fast_path_on(
             &self,
             request: &BuildRequest,
