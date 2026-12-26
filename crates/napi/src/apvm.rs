@@ -499,6 +499,8 @@ impl Apvm {
     ///   `SourceRepoApprovalStale` when `approvedForkCommit` is not the
     ///   commit `gitRef` resolves to there now, with `err.repo`,
     ///   `err.approved` and `err.current`
+    /// - `BuildTimedOut` for a build stopped at a time limit: 1 hour in all,
+    ///   30 minutes for each step
     /// - `GenericFailure` for git, build, or I/O errors
     ///
     /// # TypeScript
@@ -1204,6 +1206,16 @@ mod tests {
         assert_eq!(plain.fork_approval, apvm_core::ForkApproval::Deny);
         let both = build_request(build_options(Some("c"), Some(true)));
         assert!(both.unwrap_err().contains("cannot be combined"));
+    }
+
+    #[test]
+    fn builds_and_warms_get_the_default_limits() {
+        let defaults = apvm_core::BuildLimits::default();
+        assert!(defaults.build.is_some() && defaults.step.is_some());
+        let build = build_request(build_options(None, None)).unwrap();
+        assert_eq!(build.limits, defaults);
+        let warm = warm_request(warm_options(None, None)).unwrap();
+        assert_eq!(warm.limits, defaults);
     }
 
     #[test]

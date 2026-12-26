@@ -490,7 +490,9 @@ Otherwise it:
 
 ### Time limits and cancelling
 
-`.limits(BuildLimits { build, step })` on `BuildRequest` and `WarmRequest`: each an `Option<Duration>`, `None` (the default) for no limit. Zero is `Error::Config` before any work. What reaches a limit is stopped and ends with `Error::BuildTimedOut { limit, step }`; whichever limit comes first gives the error. A limit needs a Tokio runtime with time enabled.
+Every build and warm has two limits: 1 h in all, 30 min per step (`BuildLimits::default()`). `.limits(BuildLimits { build, step })` on `BuildRequest` and `WarmRequest` changes them: each an `Option<Duration>`, `None` for no limit. Zero is `Error::Config` before any work. The build of an install (`Apvm::build_package`, `Apvm::install_build`) always has the default ones. What reaches a limit is stopped and ends with `Error::BuildTimedOut { limit, step }`; whichever limit comes first gives the error. An install stopped this way has changed no site.
+
+Builds, warms and installs need a Tokio runtime with time enabled (`enable_all`): on one without, they panic. With both limits `None` that is still so whenever the cache is on: closing it has a wait of its own.
 
 - **`build`** covers the call from its start to the delivery of the artifacts, opening the cache included. What follows delivery is outside it, so a delivered build is never reported as timed out: the cache write and closing the cache (at most 80 s in all). For a warm the cache write is the result, so it is inside.
 - **`step`** is what each step may take; every one starts anew. `BuildTimedOut::step` names it (`None`: the build limit):
@@ -504,7 +506,13 @@ Otherwise it:
 | `download the release` | all assets together |
 | `write the cache` | warms only |
 
-Two steps do not end the build at their limit: an optional tool that is not installed in time is a `Warning`, and a version not found in time before the clone is read after it. Looking a build up in the cache counts for `build` only. Rust code without an `await` (a builder's hooks, zipping, copying to the output directory) is not interrupted: a limit is noticed when it returns.
+Two steps do not end the build at their limit: an optional tool that is not installed in time is a `Warning`, and a version not found in time before the clone is read after it. Looking a build up in the cache counts for `build` only.
+
+So everything a build waits for is limited: GitHub, git, downloads, build commands, the cache. Not limited:
+
+- Rust code without an `await` (a builder's hooks, zipping, copying to the output directory): it is not interrupted, a limit is noticed when it returns;
+- what an install does around its build: preparing the temporary directory, inspecting the zips;
+- what a caller does before the call. The CLI opens a `--repo` clone first (it asks `git` for its root) and asks its questions outside every limit.
 
 To cancel a build, drop its future (e.g. `tokio::select!`, `JoinHandle::abort`). Stopped either way:
 

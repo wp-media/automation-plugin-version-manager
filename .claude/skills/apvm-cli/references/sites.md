@@ -1353,7 +1353,9 @@ PLUGINS group): the zips', then the build's.
   built | all downloaded | …`; on stderr with `--json`), cache-aware,
   into a private temp dir removed after the apply. Each built zip is
   inspected and must install to its declared slug and variant. A build
-  that fails changes nothing (`build_failed`, exit 1; `invalid_input` for
+  that fails changes nothing (`build_failed`, exit 1; `build_timed_out`
+  when a step took longer than 30 min or the whole build longer than 1 h:
+  it was stopped, its processes killed; `invalid_input` for
   a missing branch, tag or commit, an unknown release, a missing token, an
   unreadable config file, …; `not_approved` for code not approved: a fork
   PR, a clone or a repository, below). Ctrl-C ends apvm at once, as for any
@@ -1779,7 +1781,7 @@ which it returns and the remedy apvm prints.
 | Plan (item `blocked`) | `not_installed`, `already_installed` (`--if-installed fail`), `unmanaged_plugin` (a must-use plugin or drop-in), `undetermined` (the site cannot tell which plugin or which status), `variant_conflict` (two variants of one slug; siblings activated together without `--keep-siblings`), `dependency_cycle`, `requirements_unmet` (`Requires PHP` / `Requires at least` above the site's), `file_mods_disallowed` (`DISALLOW_FILE_MODS`; `--allow-file-mods`) |
 | Apply | `verification_failed` (a step ran, the re-read does not show its result), `state_drifted` (the site changed since the plan: nothing done for that step), `outcome_unknown` (the connection was lost during a change and the state could not be read back), `health_check_failed` (WordPress does not boot after an activation: run the printed `recover:` command), `wp_command_failed`, `timeout`, `site_locked`, `ownership_unfixable` |
 | Upload | `package_invalid` (a zip breaks an inspection rule, or changed since it was inspected), `insufficient_space`, `upload_corrupted`, `staging_failed` |
-| Build (`wp install <PLUGIN> <GIT_REF>`) | `build_failed` (git, GitHub, the build's commands, the cache); `not_approved` (code not approved: a fork PR, an untrusted `--repo` clone, another owner's `--from-repo` repository); a missing git reference, unreadable config, or a `--from-repo` repository not found is `invalid_input` |
+| Build (`wp install <PLUGIN> <GIT_REF>`) | `build_failed` (git, GitHub, the build's commands, the cache); `build_timed_out` (stopped at a time limit: 30 min per step, 1 h in all; no site changed); `not_approved` (code not approved: a fork PR, an untrusted `--repo` clone, another owner's `--from-repo` repository); a missing git reference, unreadable config, or a `--from-repo` repository not found is `invalid_input` |
 | Status queries | `expectation_not_met`, `undetermined` |
 | Input, inventory | `invalid_input`, `confirmation_required` (no terminal and no `-y`), `inventory_invalid`, `inventory_unsupported` (written by a newer apvm, unreadable), `inventory_read_only` (newer, readable), `inventory_io`, `inventory_locked`, `inventory_changed` |
 | Other | `process_failed` (a local program, such as `ssh`, could not be started or read), `internal_error` (should not happen; replaces a crash) |

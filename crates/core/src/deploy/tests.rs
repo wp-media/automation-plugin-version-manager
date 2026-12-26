@@ -1670,6 +1670,17 @@ fn requests_default_to_the_safe_choices() {
 }
 
 #[test]
+fn an_installs_build_has_the_default_limits_also_once_approved() {
+    let asked = BuildPackageRequest::new("wp-rocket", "pr:7");
+    let approved = asked.clone().fork_approval(ForkApproval::Any);
+    let selection = select_in(&known_hints(), "wp-rocket", &[]).expect("selection");
+    for request in [asked, approved] {
+        let built = build_request(&request, &selection, Path::new("/out"));
+        assert_eq!(built.limits, crate::BuildLimits::default());
+    }
+}
+
+#[test]
 fn the_log_line_records_every_build_input_quoted_and_escaped() {
     let plain = BuildPackageRequest::new("imagify", "develop");
     assert_eq!(

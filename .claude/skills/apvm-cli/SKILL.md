@@ -118,6 +118,14 @@ Build a plugin from a git reference. This is the primary command.
 > delivered to an output directory (e.g. pre-warming CI, or seeding the cache
 > for a later build). If you want the artifacts on disk, run a normal build.
 
+**Time limits:** 1 h for the whole build, 30 min for each step (GitHub lookup,
+clone, checkout, tool install, build command, release download). At a limit the
+build is stopped, its processes killed: `Error: The build was stopped: step
+'npm ci' did not finish within 30 min` (or `… it did not finish within 1 h`),
+exit 1; ignore zips already in `[OUTPUT]`. Not covered: the `[y/N]` question
+(the build after it has new limits) and opening the `--repo` clone. The build
+of `apvm wp install` has the same limits (`build_timed_out`, no site changed).
+
 The header's `Reference:` line shows what the ref resolved to, e.g.
 `PR #123 (branch: feature/x) @ abc1234`; a PR from a fork shows the fork's
 `owner:branch`: `PR #1177 (fork: mauroTabsSpaces:develop) @ a219de9`.
@@ -845,7 +853,8 @@ identity (see the probe under `apvm site`). Full reference:
   confirmation; …)`; built (cache-aware, `apvm build`'s summary, stderr
   with `--json`) only after the confirmation and only if a site runs a
   step — never with `--dry-run`; only then are the config, token and
-  cache touched. Failed build: `build_failed`, nothing changed (missing
+  cache touched. Failed build: `build_failed` (`build_timed_out` at a time
+  limit: 30 min per step, 1 h in all), nothing changed (missing
   branch/tag/commit, unknown release, unreadable config:
   `invalid_input`). An untrusted fork PR asks `[y/N]` when the build
   starts (stdin and stderr terminals; stderr with `--json`), before any

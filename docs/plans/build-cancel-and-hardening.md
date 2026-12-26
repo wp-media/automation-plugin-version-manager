@@ -50,6 +50,7 @@ Status: **decided** (2026-12-24), not started. Target **3.6.0**, together with [
 
 - The version lookup before cloning is best-effort: at its limit it counts as "not found" and the build goes on to clone. Opening the cache and synchronous work count for the build limit only.
 - **CLI:** the `[y/N]` question does not count; each attempt has its own clock.
+- **What the limits cover:** everything core awaits from the call to delivery (GitHub, git, downloads, build commands, opening the cache). Not covered: synchronous work, which a limit cannot interrupt (F8); an install's own preparation (temp directory, inspecting the zips); and what a caller does before the call: with `--repo` the CLI runs `git` to open the clone before core starts (`commands/build/local.rs`), so a hang there has no limit (§7). Creating the instance also comes first, with its own waits (P1.3).
 - **Installs:** `installBuild()` and `apvm wp install` build through the same code before any site changes, so they get the default limits, and only those. Someone who needs longer warms the cache first (`apvm build … --warm-cache --step-timeout …`), or, for builds that are never cached (`--repo`, `--from-repo`, untrusted forks), builds and installs with `--zip`.
 
 ## 3. Decisions
@@ -200,14 +201,14 @@ J phases not named share no file with these. J3 waits for P2.3.
   - A killed process still ends its system call: a file it creates while the workspace is removed makes the removal fail (9 of 2100 stops with four busy writers; none of 7000 after the fix). `ScratchDir` tries again for up to 1 s, only on "directory not empty".
 - **Rule:** no `tokio::fs`, `spawn_blocking` or spawned task of the build pipeline writes to the workspace or a path the caller knows, nor creates anything in a temp directory. Those left only read, write to the cache (P1.5) or remove its private copies (`withdraw_copies`). Outside the pipeline, an install makes its private directory on a blocking thread (`private_dir_off_thread`); one that comes too late is dropped, which removes it.
 - **Tests** (`stop_tests`): stopped in the clone, a setup step, a build step, a release download and a blocked cache write (build and warm); and at every pause of a local build with uncommitted changes, a registry build and a warm, blocking work still queued then running only after the stop. Each test runs in a process of its own with a private temp directory, so any leftover is found, under any name.
-- **Not tested end to end:** an install that really times out; its build has no limits until P2.2B, so the test hands the install the error.
 
 ### P2.2B — Defaults on
 
 - **Files:** `core/src/commands/deadline.rs`, `core/README.md`, CLI README, `SKILL.md`, `references/sites.md`.
-- **Do:** `BuildLimits::default()` = 30 min per step, 1 h per build. Docs: the defaults; in `sites.md` also `build_timed_out` and §2's workaround for installs.
-- **Tests:** `BuildRequest::new`, `WarmRequest::new` and an install's request carry the defaults.
-- **Done:** no build can hang forever, installs included.
+- **Also:** napi README; tests in `core/tests/build_limit_e2e.rs`, `core/src/deploy/tests.rs`, `napi/src/apvm.rs`.
+- **Built:** `BuildLimits::default()` = `DEFAULT_STEP` (30 min), `DEFAULT_BUILD` (1 h). Every way to start a build makes its request with `BuildRequest::new` or `WarmRequest::new` (an install: `deploy::build_request`, anew for each attempt), so each has them. §2's workaround needs P2.3's options, so its docs are there.
+- **Tests:** with the clock moved: `build` (registry and local), `warm_cache`, `build_from_branch`, `build_package` (registry and local) are stopped in their step after 30 min, a build of three slow steps after 1 h; `install_build` too, with `build_timed_out` and the site as it was.
+- **Done:** no build waits forever for anything §2 lists as covered, installs included.
 
 ### P2.3 — CLI `apvm build --timeout` and `--step-timeout`
 
@@ -241,7 +242,7 @@ J phases not named share no file with these. J3 waits for P2.3.
 ### P3 — Release 3.6.0
 
 - Version bump and release steps as for 3.5.0 ([build-sources P4](build-sources.md#p4--release-350--xs--easy--depends-p11p37)). Mark E10 and E11 done in site-deployment §15. Trim this plan. Close #2 once released.
-- **Notes must say** (plus those of J7): the new options, codes and §2's guarantee; builds now have default limits, how to raise them, and the workaround for installs; the install code `build_timed_out`; new `Error::BuildTimedOut` and `limits` fields (exhaustive matches and struct literals); `config.json` is always saved `0600`; an existing one becomes private at the next `apvm config set`/`unset`, or now with `chmod 600 ~/.apvm/config.json`; on Windows only the direct child is killed.
+- **Notes must say** (plus those of J7): the new options, codes and §2's guarantee; builds now have default limits, how to raise them, and the workaround for installs; the install code `build_timed_out`; new `Error::BuildTimedOut` and `limits` fields (exhaustive matches and struct literals); Rust callers need a Tokio runtime with time enabled (`enable_all`), else a build panics; `config.json` is always saved `0600`; an existing one becomes private at the next `apvm config set`/`unset`, or now with `chmod 600 ~/.apvm/config.json`; on Windows only the direct child is killed.
 
 ## 6. Risks
 
@@ -267,6 +268,7 @@ J phases not named share no file with these. J3 waits for P2.3.
 | CLI Ctrl+C cleanup | Interrupted builds leave a temp directory behind (workspace, or the copies for the cache) | Small follow-up |
 | A limit in the sync `Apvm::new` and `Apvm::new_empty` with no cache yet and its lock held | They wait, as today (documented) | Use `Apvm::new_async` |
 | `signal`/`timeoutMs` on `buildFrom*` and `downloadRelease` | Use `build()` | No plan |
+| A limit for opening the `--repo` clone (`build`, `wp install`) | A `git` that hangs there (e.g. a dead network mount) hangs apvm, as today | Small follow-up |
 | #3 duplicate parallel builds | Both still build in full | 3.7.0 |
 | #1 WP Rocket license in the zip | None | Needs decisions on key storage |
 | Protecting an old `config.json` nobody saves again | Keeps its mode | Release note |

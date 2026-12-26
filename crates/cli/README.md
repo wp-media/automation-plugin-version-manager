@@ -79,6 +79,23 @@ output is captured and their stdin is closed, so a tool that would ask a
 question takes its default or fails instead of waiting for an answer nobody
 could see.
 
+### Time limits
+
+A build (or a warm) that takes longer than 1 hour in all, or 30 minutes in one
+step (a lookup on GitHub, the clone, the checkout, a tool install, each build
+command, the downloads of a release), is stopped: `Error: The build was
+stopped: step 'npm ci' did not finish within 30 min`, or `… it did not finish
+within 1 h`, exit 1. The build's processes are killed and its temp workspace is removed;
+ignore zips it had already put in `[OUTPUT]`. An optional tool that is not
+installed in time only warns. A build that was delivered is never reported as
+stopped: writing it to the cache afterwards has its own wait (60 s).
+
+Outside the limits: your answer to `[y/N]` (the build then starts with new
+limits), and what comes before the build starts: opening the `--repo` clone,
+asking `gh` for a token (at most 10 s) and waiting for another apvm that has a
+cache not created yet locked (at most 10 s). Time in which apvm is suspended
+(Ctrl+Z) counts.
+
 ### Git Reference Formats
 
 The `<GIT_REF>` argument supports automatic detection or explicit prefixes:
@@ -791,7 +808,8 @@ with `Source:`; on stderr with `--json`) runs only after the
 confirmation and only when a site runs a step, never with `--dry-run`;
 only then are the config, token and cache touched; its zips live in a
 private temp dir until the apply ends. A failed build changes nothing
-(`build_failed`; `invalid_input` for a missing git reference or an
+(`build_failed`; `build_timed_out` when it reached one of [`apvm build`'s time
+limits](#time-limits); `invalid_input` for a missing git reference or an
 unreadable config); a fork PR not owned by the registry owner asks `[y/N]` when
 the build starts (stdin and stderr terminals; on stderr with `--json`), before
 any site is locked, or builds unasked with `--trust-fork` (needs `<PLUGIN>`;

@@ -12,14 +12,15 @@ use crate::error::{Error, Result};
 
 /// How long a build or warm may take
 /// ([`BuildRequest::limits`](crate::BuildRequest::limits),
-/// [`WarmRequest::limits`](crate::WarmRequest::limits)). `None` is no limit.
+/// [`WarmRequest::limits`](crate::WarmRequest::limits)). `None` is no limit;
+/// the default is [`Self::DEFAULT_BUILD`] and [`Self::DEFAULT_STEP`].
 ///
 /// What runs out of time ends with [`Error::BuildTimedOut`]; a limit of zero
-/// is refused with [`Error::Config`] before anything else happens. Limits need
-/// a Tokio runtime with time enabled (`enable_all`).
+/// is refused with [`Error::Config`] before anything else happens. A limit
+/// panics on a Tokio runtime without time enabled (`enable_all` enables it).
 ///
 /// To cancel a build at any moment, drop its future: it stops the same way.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BuildLimits {
     /// The longest time from the start of the call to the delivery of the
     /// artifacts: opening the cache, resolving, cloning, building, copying.
@@ -62,7 +63,24 @@ pub(crate) mod step {
     pub(crate) const WRITE_CACHE: &str = "write the cache";
 }
 
+impl Default for BuildLimits {
+    /// [`Self::DEFAULT_BUILD`] for the build, [`Self::DEFAULT_STEP`] for each
+    /// step.
+    fn default() -> Self {
+        Self {
+            build: Some(Self::DEFAULT_BUILD),
+            step: Some(Self::DEFAULT_STEP),
+        }
+    }
+}
+
 impl BuildLimits {
+    /// The longest time a build or warm takes unless told otherwise: 1 hour.
+    pub const DEFAULT_BUILD: Duration = Duration::from_secs(60 * 60);
+
+    /// The longest time each step takes unless told otherwise: 30 minutes.
+    pub const DEFAULT_STEP: Duration = Duration::from_secs(30 * 60);
+
     /// Check that every limit is above zero.
     ///
     /// # Errors
@@ -303,8 +321,8 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_limited_by_default() {
+    fn by_default_a_build_has_an_hour_and_a_step_half_an_hour() {
         let limits = BuildLimits::default();
-        assert_eq!((limits.build, limits.step), (None, None));
+        assert_eq!((limits.build, limits.step), (Some(HOUR), Some(HOUR / 2)));
     }
 }
