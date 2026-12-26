@@ -18,7 +18,7 @@ use super::render::{
     sites_hints, sites_json, sites_text,
 };
 use super::*;
-use crate::commands::inventory::Recorder;
+use crate::commands::inventory::{Recorder, json_document};
 use crate::commands::site::unlock::tests::FakeLocks;
 
 /// A [`Remote`] that answers from canned results, and records what was
@@ -34,6 +34,8 @@ pub(crate) struct FakeRemote {
     site_summaries: HashMap<String, SiteSummary>,
     /// Host keys every test reports as recorded.
     recorded: Vec<String>,
+    /// Whether every test reports a new host key ssh could not record.
+    not_saved: bool,
     /// The host certificate every test reports as refused, if any.
     refused_certificate: Option<String>,
     /// What was asked, in order.
@@ -79,6 +81,12 @@ impl FakeRemote {
         self
     }
 
+    /// This remote, reporting a new host key that ssh could not record.
+    pub(crate) fn not_saving_keys(mut self) -> Self {
+        self.not_saved = true;
+        self
+    }
+
     /// This remote, reporting `line` as ssh's refusal of a host certificate.
     pub(crate) fn refusing_certificate(mut self, line: &str) -> Self {
         self.refused_certificate = Some(line.into());
@@ -89,6 +97,7 @@ impl FakeRemote {
     fn notices(&self) -> HostKeyNotices {
         let mut notices = HostKeyNotices::default();
         notices.recorded.clone_from(&self.recorded);
+        notices.not_saved = self.not_saved;
         notices
             .refused_certificate
             .clone_from(&self.refused_certificate);
@@ -372,16 +381,101 @@ fn a_failed_test_asks_and_yes_saves_with_a_warning() {
     );
 }
 
+/// The report of a test that `failed`, with one of each thing to tell.
+fn report(failed: Option<&Error>) -> TestReport<'_> {
+    TestReport {
+        kind: EntityKind::Site,
+        id: "shop",
+        failed,
+        text: "the report\n".into(),
+        hints: vec!["the advice".into()],
+        trusted: vec!["trusted a key".into()],
+    }
+}
+
+/// The `kind`s of what `recorder` was told.
+fn kinds(recorder: &Recorder) -> Vec<&'static str> {
+    recorder.notices.iter().map(|note| note.kind).collect()
+}
+
+/// `save`'s refusal.
+fn refused() -> Result<(), Failure> {
+    Err(Failure::Changed("taken".into()))
+}
+
 #[test]
-fn saving_an_untested_record_is_a_notice() {
+fn an_untested_record_is_a_notice_only_once_it_is_saved() {
     let error = unreachable();
+    for (save, expected) in [
+        (
+            (|| Ok(())) as fn() -> Result<(), Failure>,
+            &["hint", "saved_untested"][..],
+        ),
+        (refused, &["hint", "host_key_trusted"]),
+    ] {
+        let mut recorder = Recorder::new();
+        let result = recorder.run(Some(true), |console| {
+            let not_added = || panic!("it was to be saved");
+            save_tested(&report(Some(&error)), true, console, not_added, save)
+        });
+        assert_eq!(result.is_ok(), save().is_ok());
+        assert_eq!(kinds(&recorder), expected);
+        // The answer is warned about at once, whatever the save does; the
+        // report showed the key.
+        let (report, warning) = recorder.err.split_once('\n').expect("two lines");
+        assert_eq!(report, "the report");
+        assert!(warning.contains("although its test failed"), "{warning}");
+        assert_eq!(warning.lines().count(), 1, "{warning}");
+    }
+}
+
+#[test]
+fn a_trusted_host_key_is_told_when_no_document_has_the_test() {
+    let error = unreachable();
+    // A passed test showed its report nowhere: stderr gets the key too.
     let mut recorder = Recorder::new();
-    let result = recorder.run(Some(true), |console| {
-        save_anyway(console, Some(&error), EntityKind::Server, "eu-1")
+    let result = recorder.run(None, |console| {
+        let not_added = || panic!("its test passed");
+        save_tested(&report(None), true, console, not_added, refused)
     });
-    assert!(result.is_ok());
-    let kinds: Vec<_> = recorder.notices.iter().map(|note| note.kind).collect();
-    assert_eq!(kinds, ["saved_untested"]);
+    assert!(matches!(result, Err(Failure::Changed(_))));
+    assert_eq!(kinds(&recorder), ["hint", "host_key_trusted"]);
+    assert_eq!(recorder.err.matches("trusted a key").count(), 1);
+    assert_eq!(recorder.out, "");
+    // The question fails.
+    let mut recorder = Recorder::new();
+    let result = recorder.run_asking(
+        |_| Err(std::io::Error::other("closed")),
+        |console| {
+            let not_added = || panic!("nobody said no");
+            save_tested(&report(Some(&error)), true, console, not_added, refused)
+        },
+    );
+    assert!(matches!(result, Err(Failure::Prompt(_))));
+    assert_eq!(kinds(&recorder), ["hint", "host_key_trusted"]);
+    assert_eq!(recorder.err, "the report\n");
+    // Saved, or not added: the document has the test.
+    for failed in [None, Some(&error)] {
+        let mut recorder = Recorder::new();
+        let result = recorder.run(None, |console| {
+            let not_added = || json_document(&serde_json::json!({"added": false}));
+            save_tested(&report(failed), true, console, not_added, || Ok(()))
+        });
+        assert_eq!(result.is_ok(), failed.is_none());
+        assert_eq!(recorder.out.contains("added"), failed.is_some());
+        assert!(!kinds(&recorder).contains(&"host_key_trusted"));
+    }
+}
+
+#[test]
+fn in_text_the_report_is_all_that_is_told() {
+    let mut recorder = Recorder::new();
+    let result = recorder.run(None, |console| {
+        let not_added = || panic!("no document in text");
+        save_tested(&report(None), false, console, not_added, refused)
+    });
+    assert!(result.is_err());
+    assert_eq!((&*recorder.out, &*recorder.err), ("the report\n", ""));
 }
 
 #[test]

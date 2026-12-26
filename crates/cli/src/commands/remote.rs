@@ -252,7 +252,9 @@ const NOT_ADDED_HINT: &str =
     "fix the problem and add it again, or pass --no-test to save it without testing";
 
 /// After `add` tested a new record: go on when the test passed; when it
-/// failed (`failed`), ask whether to save the record anyway.
+/// failed (`failed`), ask whether to save the record anyway. A yes is warned
+/// about at once, but it is a notice of the `--json` document only when the
+/// record is really saved, which [`save_tested`] knows.
 ///
 /// # Arguments
 ///
@@ -260,6 +262,10 @@ const NOT_ADDED_HINT: &str =
 /// * `failed` - Why the test failed, if it did
 /// * `kind` - What is being added
 /// * `id` - Its id
+///
+/// # Returns
+///
+/// The warning, when the record is to be saved although its test failed.
 ///
 /// # Errors
 ///
@@ -271,19 +277,17 @@ pub fn save_anyway(
     failed: Option<&apvm_sites::Error>,
     kind: EntityKind,
     id: &str,
-) -> Result<(), Failure> {
+) -> Result<Option<String>, Failure> {
     let Some(error) = failed else {
-        return Ok(());
+        return Ok(None);
     };
     let code = error.code().as_str();
     let question = format!("The test failed ({code}). Save {kind} '{id}' anyway? [y/N]");
     let why = match (console.ask)(&question).map_err(Failure::Prompt)? {
         Some(true) => {
-            console.notice(
-                "saved_untested",
-                &format!("saving {kind} '{id}' although its test failed ({code})"),
-            );
-            return Ok(());
+            let warning = format!("saving {kind} '{id}' although its test failed ({code})");
+            console.warn(&warning);
+            return Ok(Some(warning));
         }
         Some(false) => "",
         None => ", and stdin is not a terminal to ask whether to save it anyway",
@@ -295,6 +299,120 @@ pub fn save_anyway(
         ),
         code,
     })
+}
+
+/// The test `add` ran on a record it has not saved yet, as it is told.
+pub struct TestReport<'a> {
+    /// What is being added.
+    pub kind: EntityKind,
+    /// Its id.
+    pub id: &'a str,
+    /// Why the test failed, if it did.
+    pub failed: Option<&'a apvm_sites::Error>,
+    /// The report for people.
+    pub text: String,
+    /// The advice in `text` that a `--json` test has no field for.
+    pub hints: Vec<String>,
+    /// The new host keys ssh trusted, a sentence each. A `--json` test has
+    /// them, an `error` document has no test.
+    pub trusted: Vec<String>,
+}
+
+/// Tell what the test of a new record found, ask whether to save it when it
+/// failed, and save it: what `server add` and `site add` do after a test.
+///
+/// With `json`, each way it ends leaves its one document right:
+///
+/// - `Ok`: the caller prints it. A record saved although its test failed is
+///   a `saved_untested` notice.
+/// - [`Failure::TestFailed`] (not saved): `not_added` is printed.
+/// - Any other `Err` (the question or the save failed): none is printed. The
+///   host keys ssh trusted, which stay on this machine, are `host_key_trusted`
+///   notices of the `error` document that follows.
+///
+/// # Arguments
+///
+/// * `report` - The test
+/// * `json` - `--json`
+/// * `console` - Where the report, the question and the document go
+/// * `not_added` - Makes the document of a record that is not saved
+/// * `save` - Saves the record
+///
+/// # Returns
+///
+/// What `save` returned.
+///
+/// # Errors
+///
+/// Those of [`save_anyway`], `save` and `not_added`.
+pub fn save_tested<T>(
+    report: &TestReport<'_>,
+    json: bool,
+    console: &mut Console<'_>,
+    not_added: impl FnOnce() -> Result<String, Failure>,
+    save: impl FnOnce() -> Result<T, Failure>,
+) -> Result<T, Failure> {
+    let result = accept(report, json, console).and_then(|untested| {
+        let saved = save()?;
+        if let Some(warning) = untested {
+            console.note("saved_untested", &warning);
+        }
+        Ok(saved)
+    });
+    match &result {
+        Err(Failure::TestFailed { .. }) if json => console.show(&not_added()?, true),
+        Err(_) if json => tell_trusted(report, console),
+        _ => {}
+    }
+    result
+}
+
+/// Tell the test and ask whether to save the record ([`save_anyway`]). With
+/// `json` the document holds the report, and stderr shows it right before
+/// the question only (without a terminal, before the refusal), as `apvm wp`
+/// does with its plan.
+///
+/// # Arguments
+///
+/// * `report` - The test
+/// * `json` - `--json`
+/// * `console` - Where the report and the question go
+///
+/// # Errors
+///
+/// Those of [`save_anyway`].
+fn accept(
+    report: &TestReport<'_>,
+    json: bool,
+    console: &mut Console<'_>,
+) -> Result<Option<String>, Failure> {
+    if json {
+        for hint in &report.hints {
+            console.note_once(HINT, hint);
+        }
+        if report.failed.is_some() {
+            (console.err)(&report.text);
+        }
+    } else {
+        console.print(&report.text);
+    }
+    save_anyway(console, report.failed, report.kind, report.id)
+}
+
+/// Add the host keys ssh trusted to the notices, on stderr too unless the
+/// report of a failed test showed them there ([`accept`]).
+///
+/// # Arguments
+///
+/// * `report` - The test
+/// * `console` - Where the notices go
+fn tell_trusted(report: &TestReport<'_>, console: &mut Console<'_>) {
+    for sentence in &report.trusted {
+        if report.failed.is_none() {
+            console.warn(sentence);
+        }
+        console.note("host_key_trusted", sentence);
+    }
 }
 
 /// [`Failure::TestFailed`] when any test failed: `<kind> '<id>' failed its

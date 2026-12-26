@@ -1,0 +1,38 @@
+{
+  "schema": 1,
+  "ok": false,
+  "added": false,
+  "server": {
+    "id": "new",
+    "host": "lab.test",
+    "ssh": {
+      "ssh_config_file": "<LAB>/refused"
+    },
+    "sites": []
+  },
+  "test": {
+    "server": "new",
+    "destination": "deploy@lab.test",
+    "ok": false,
+    "host_keys": {
+      "recorded": [],
+      "not_saved": false,
+      "refused_certificate": null
+    },
+    "login": null,
+    "error": {
+      "code": "ssh_unreachable",
+      "message": "the server cannot be reached over SSH: ssh: connect to host lab.test port 22: Connection refused",
+      "problems": [],
+      "remedies": [
+        "check the host name, the port and the network (and the jump hosts): pass --host, --port or --jump"
+      ]
+    }
+  },
+  "notices": [
+    {
+      "kind": "hint",
+      "message": "fix the problem and add it again, or pass --no-test to save it without testing"
+    }
+  ]
+}

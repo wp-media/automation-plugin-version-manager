@@ -6,9 +6,10 @@
 
 use apvm_sites::remote::HostKeyNotices;
 use apvm_sites::wp::WpUserSource;
-use apvm_sites::{Error, ResolvedServer, TargetWarning};
+use apvm_sites::{EntityKind, Error, ResolvedServer, TargetWarning};
 use serde::Serialize;
 
+use super::TestReport;
 use super::check::{Login, ServerCheck, SiteCheck, SiteSummary, WpUserSummary};
 use super::remedy::{Context, Subject, remedies, warning_remedies};
 use crate::commands::inventory::{Failure, count, destination, json_document, table};
@@ -27,6 +28,19 @@ impl ServerResult<'_> {
     /// Whether the test passed.
     pub fn ok(&self) -> bool {
         self.check.outcome.is_ok()
+    }
+
+    /// What `server add` tells about this test.
+    pub fn report(&self) -> TestReport<'_> {
+        let results = std::slice::from_ref(self);
+        TestReport {
+            kind: EntityKind::Server,
+            id: &self.server.id,
+            failed: self.check.outcome.as_ref().err(),
+            text: servers_text(results),
+            hints: servers_hints(results),
+            trusted: trusted_keys(&self.check.host_keys, self.server),
+        }
     }
 
     /// The remedies' context.
@@ -189,21 +203,51 @@ fn failure_text(error: &Error, context: &Context<'_>) -> String {
 /// * `notices` - The notices
 /// * `server` - The server (for the known_hosts file)
 fn host_keys_text(notices: &HostKeyNotices, server: &ResolvedServer) -> String {
-    let file = server
-        .ssh
-        .known_hosts_file
-        .as_ref()
-        .map_or("~/.ssh/known_hosts", |setting| setting.value.as_str());
     let mut text = String::new();
     for host in &notices.recorded {
         text.push_str(&format!(
-            "  host key  trusted the new key of {host} and recorded it in {file}\n"
+            "  host key  {}\n",
+            recorded_key_text(host, server)
         ));
     }
     for warning in host_key_warnings(notices) {
         text.push_str(&format!("  warn  {warning}\n"));
     }
     text
+}
+
+/// What ssh did with a new host key it was told to trust.
+///
+/// # Arguments
+///
+/// * `host` - The host, as ssh printed it
+/// * `server` - The server (for the known_hosts file)
+fn recorded_key_text(host: &str, server: &ResolvedServer) -> String {
+    let file = server
+        .ssh
+        .known_hosts_file
+        .as_ref()
+        .map_or("~/.ssh/known_hosts", |setting| setting.value.as_str());
+    format!("trusted the new key of {host} and recorded it in {file}")
+}
+
+/// What ssh did when it could not record a new host key.
+const KEY_NOT_SAVED: &str = "a new host key was trusted for this run only: ssh could not save it \
+     in the known_hosts file, so it will be unknown again next time";
+
+/// The new host keys ssh trusted, recorded or not, in the words of
+/// [`host_keys_text`]: for a document without a test's `host_keys`.
+///
+/// # Arguments
+///
+/// * `notices` - The notices
+/// * `server` - The server (for the known_hosts file)
+fn trusted_keys(notices: &HostKeyNotices, server: &ResolvedServer) -> Vec<String> {
+    let recorded = notices.recorded.iter();
+    recorded
+        .map(|host| recorded_key_text(host, server))
+        .chain(notices.not_saved.then(|| KEY_NOT_SAVED.to_string()))
+        .collect()
 }
 
 /// The host key notices that are warnings, as sentences.
@@ -214,11 +258,7 @@ fn host_keys_text(notices: &HostKeyNotices, server: &ResolvedServer) -> String {
 fn host_key_warnings(notices: &HostKeyNotices) -> Vec<String> {
     let mut warnings = Vec::new();
     if notices.not_saved {
-        warnings.push(
-            "a new host key was trusted for this run only: ssh could not save it in the \
-             known_hosts file, so it will be unknown again next time"
-                .to_string(),
-        );
+        warnings.push(KEY_NOT_SAVED.to_string());
     }
     if let Some(certificate) = &notices.refused_certificate {
         warnings.push(refused_certificate_text(certificate));
@@ -542,12 +582,12 @@ struct ServersJson<'a> {
     /// Whether every test passed.
     ok: bool,
     /// The servers, in the order asked.
-    servers: Vec<ServerJson<'a>>,
+    servers: Vec<ServerTestJson<'a>>,
 }
 
 /// One tested server in `--json` output, made by [`server_json`].
 #[derive(Serialize)]
-pub struct ServerJson<'a> {
+pub struct ServerTestJson<'a> {
     /// Its id.
     server: &'a str,
     /// Where ssh connects (`[user@]host[:port]`).
@@ -571,12 +611,12 @@ struct SitesJson<'a> {
     /// are the same WordPress install).
     warnings: Vec<String>,
     /// The sites, in inventory order.
-    sites: Vec<SiteJson<'a>>,
+    sites: Vec<SiteTestJson<'a>>,
 }
 
 /// One tested site in `--json` output, made by [`site_json`].
 #[derive(Serialize)]
-pub struct SiteJson<'a> {
+pub struct SiteTestJson<'a> {
     /// Its id.
     site: &'a str,
     /// Its server's id.
@@ -687,9 +727,9 @@ pub fn servers_json(results: &[ServerResult<'_>]) -> Result<String, Failure> {
 /// # Arguments
 ///
 /// * `result` - The test
-pub fn server_json<'a>(result: &ServerResult<'a>) -> ServerJson<'a> {
+pub fn server_json<'a>(result: &ServerResult<'a>) -> ServerTestJson<'a> {
     let (server, outcome) = (result.server, result.check.outcome.as_ref());
-    ServerJson {
+    ServerTestJson {
         server: &server.id,
         destination: destination(&server.host, &server.ssh),
         ok: result.ok(),
@@ -728,9 +768,9 @@ pub fn sites_json(
 /// # Arguments
 ///
 /// * `result` - The test
-pub fn site_json<'a>(result: &SiteResult<'a>) -> SiteJson<'a> {
+pub fn site_json<'a>(result: &SiteResult<'a>) -> SiteTestJson<'a> {
     let (server, outcome) = (result.server, result.check.outcome.as_ref());
-    SiteJson {
+    SiteTestJson {
         site: result.id,
         server: &server.id,
         destination: destination(&server.host, &server.ssh),

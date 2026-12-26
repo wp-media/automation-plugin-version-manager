@@ -21,7 +21,7 @@
 //! - [`remove_confirmed`], [`removal::remove_or_decline`]: removals that ask
 //!   first and re-check what was confirmed under the lock.
 //! - [`error_document`], [`aborted_document`]: the `--json` documents of a
-//!   failure and of a declined question.
+//!   failure and of a declined question ([`show_aborted`] prints it).
 //!
 //! Every change goes through `apvm_sites::inventory::io::update` (lock →
 //! load → change → save, all under the inventory's lock), never a `load`
@@ -526,8 +526,9 @@ pub fn error_document(
 ///
 /// # Arguments
 ///
-/// * `operation` - What was not done: the command (`server remove`), for a
-///   `wp` command its bare name (`run`)
+/// * `operation` - What was not done: the command (`server remove`), or the
+///   bare name of `wp run` (`run`), the only `wp` command that uses this one:
+///   the others' documents have `dry_run` too
 ///
 /// # Errors
 ///
@@ -548,6 +549,29 @@ pub fn aborted_document(operation: &str) -> Result<String, Failure> {
         aborted: true,
         ok: true,
     })
+}
+
+/// Report a declined question, which changed nothing: [`ABORTED`], or with
+/// `json` the [`aborted_document`], and [`ABORTED`] on stderr.
+///
+/// # Arguments
+///
+/// * `operation` - As in [`aborted_document`]
+/// * `json` - Whether the user asked for JSON output
+/// * `console` - Where the report goes
+///
+/// # Errors
+///
+/// Those of [`json_document`].
+pub fn show_aborted(operation: &str, json: bool, console: &mut Console<'_>) -> Result<(), Failure> {
+    if !json {
+        console.print(ABORTED);
+        return Ok(());
+    }
+    let document = aborted_document(operation)?;
+    (console.err)(ABORTED);
+    console.show(&document, true);
+    Ok(())
 }
 
 /// A library error as shown to a person: problems one per line, then the
@@ -1771,6 +1795,22 @@ mod tests {
             "{\n  \"schema\": 1,\n  \"operation\": \"server remove\",\n  \
              \"aborted\": true,\n  \"ok\": true\n}\n"
         );
+    }
+
+    #[test]
+    fn a_declined_question_is_reported_on_the_output_in_both_modes() {
+        for json in [false, true] {
+            let mut recorder = Recorder::new();
+            recorder
+                .run(None, |console| show_aborted("group remove", json, console))
+                .expect("serializes");
+            if json {
+                let document = aborted_document("group remove").expect("serializes");
+                assert_eq!((recorder.out, &*recorder.err), (document, ABORTED));
+            } else {
+                assert_eq!((&*recorder.out, &*recorder.err), (ABORTED, ""));
+            }
+        }
     }
 
     #[test]
