@@ -1071,8 +1071,9 @@ pub struct WarmOptions<'a> {
     pub from_repo: Option<Either<String, Null>>,
 
     /// The longest time for the whole warm, in **milliseconds**, as
-    /// `BuildOptions`' (default 3600000, 1 h; waiting for another build counts),
-    /// but writing to the cache counts too. `null` is the default.
+    /// `BuildOptions`' (default 3600000, 1 h; waiting for another build
+    /// counts). Unlike there, writing to the cache counts too. `null` is the
+    /// default.
     pub timeout_ms: Option<Either<f64, Null>>,
 
     /// The longest time for each step, in **milliseconds**, as

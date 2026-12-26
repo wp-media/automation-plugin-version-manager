@@ -1,8 +1,9 @@
 //! The step limit ([`BuildLimits::step`]) over the whole pipeline. With only
 //! that limit set, every pause of [`BuildCommand::produce`] must be inside a
 //! limited step, but for the cache lookups and the wait for another build,
-//! which only count for the build limit ([`limited_steps`]). Steps that really stall are stopped by moving
-//! tokio's clock. Hermetic: GitHub and the git server are local fakes.
+//! which only count for the build limit ([`limited_steps`]). Steps that
+//! really stall are stopped by moving tokio's clock. Hermetic: GitHub and the
+//! git server are local fakes.
 
 use std::io::Read;
 use std::net::{TcpListener, TcpStream};

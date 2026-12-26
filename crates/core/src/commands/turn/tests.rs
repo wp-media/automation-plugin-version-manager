@@ -426,6 +426,31 @@ fn a_wait_that_takes_too_long_ends_with_one_warning() {
 }
 
 #[test]
+fn a_new_holder_does_not_start_the_wait_anew() {
+    on_a_paused_clock(|| async {
+        let cache = Cache::new();
+        let first = cache.hold(&["free"]);
+        let taken_over = async {
+            // Between two questions: none can take the lock meanwhile.
+            sleep(secs(600) + POLL / 2).await;
+            drop(first);
+            cache.hold(&["free"])
+        };
+        let (told, start) = (Told::default(), Instant::now());
+        let turn = async {
+            let turn = take_turn(cache.ask(&["free"]), BUILD, limits(), &told).await;
+            (turn, start.elapsed())
+        };
+        // The second one holds the lock until the end of the test.
+        let ((turn, waited), _second) = tokio::join!(turn, taken_over);
+
+        assert!(has_none(&turn), "{turn:?}");
+        assert_eq!(waited, secs(900), "15 min in all");
+        assert_eq!(told.all().len(), 3, "one wait and one warning");
+    });
+}
+
+#[test]
 fn a_limit_too_small_to_wait_builds_at_once_and_says_nothing() {
     on_a_paused_clock(|| async {
         let cache = Cache::new();
