@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "servers": [
+    {
+      "id": "qa",
+      "host": "qa.example.test",
+      "ssh": {
+        "user": "deploy"
+      },
+      "sites": [
+        "shop",
+        "blog"
+      ]
+    }
+  ]
+}

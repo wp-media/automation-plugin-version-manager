@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "plugins": [
+    {
+      "name": "backwpup",
+      "owner": "wp-media",
+      "repo": "backwpup-pro",
+      "private": true
+    },
+    {
+      "name": "imagify",
+      "owner": "wp-media",
+      "repo": "imagify-plugin",
+      "private": false
+    },
+    {
+      "name": "wp-rocket",
+      "owner": "wp-media",
+      "repo": "wp-rocket",
+      "private": false
+    }
+  ]
+}

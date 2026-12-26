@@ -1,0 +1,76 @@
+{
+  "schema": 1,
+  "site": {
+    "id": "shop",
+    "server": "qa",
+    "path": "/srv/shop",
+    "url": "https://shop.example.test",
+    "groups": [
+      "all"
+    ]
+  },
+  "effective": {
+    "id": "shop",
+    "server": {
+      "id": "qa",
+      "host": "qa.example.test",
+      "ssh": {
+        "user": {
+          "value": "deploy",
+          "source": "server"
+        },
+        "port": null,
+        "identity_file": null,
+        "connect_timeout_secs": {
+          "value": 15,
+          "source": "built-in"
+        },
+        "known_hosts_file": null,
+        "ssh_config_file": null,
+        "proxy_jump": null,
+        "multiplex": {
+          "value": true,
+          "source": "built-in"
+        },
+        "binary": {
+          "value": "ssh",
+          "source": "built-in"
+        }
+      }
+    },
+    "path": "/srv/shop",
+    "url": "https://shop.example.test",
+    "wp_cli": {
+      "value": [
+        "wp"
+      ],
+      "source": "built-in"
+    },
+    "run_as": {
+      "value": "auto",
+      "source": "built-in"
+    },
+    "owner": {
+      "value": "auto",
+      "source": "built-in"
+    },
+    "ownership": {
+      "value": "mirror",
+      "source": "built-in"
+    },
+    "plugins_dir": {
+      "value": "/srv/shop/wp-content/plugins",
+      "source": "built-in"
+    },
+    "allow_root": {
+      "value": false,
+      "source": "built-in"
+    },
+    "remote_tmp_dir": {
+      "value": "/tmp",
+      "source": "built-in"
+    },
+    "command_timeout_secs": null,
+    "wp_user": null
+  }
+}

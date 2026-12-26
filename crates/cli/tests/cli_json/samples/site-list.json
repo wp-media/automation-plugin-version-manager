@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "sites": [
+    {
+      "id": "shop",
+      "server": "qa",
+      "path": "/srv/shop",
+      "url": "https://shop.example.test",
+      "groups": [
+        "all"
+      ]
+    },
+    {
+      "id": "blog",
+      "server": "qa",
+      "path": "/srv/blog",
+      "groups": [
+        "all"
+      ]
+    }
+  ]
+}

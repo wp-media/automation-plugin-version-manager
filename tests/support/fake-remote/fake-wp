@@ -71,6 +71,9 @@
 # flag), and only `deactivate` acts on a subsite's `--url` (any other command, or an
 # unknown site's URL, acts on the main site; WordPress would route an unknown path there
 # too).
+
+# What it writes has a server's usual modes, whatever the umask of who runs the tests.
+umask 022
 set -u
 
 PATH=/usr/bin:/bin

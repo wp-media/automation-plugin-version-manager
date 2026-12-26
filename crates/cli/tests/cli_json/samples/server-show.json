@@ -1,0 +1,37 @@
+{
+  "schema": 1,
+  "server": {
+    "id": "qa",
+    "host": "qa.example.test",
+    "ssh": {
+      "user": "deploy"
+    },
+    "sites": [
+      "shop",
+      "blog"
+    ]
+  },
+  "effective": {
+    "user": {
+      "value": "deploy",
+      "source": "server"
+    },
+    "port": null,
+    "identity_file": null,
+    "connect_timeout_secs": {
+      "value": 15,
+      "source": "built-in"
+    },
+    "known_hosts_file": null,
+    "ssh_config_file": null,
+    "proxy_jump": null,
+    "multiplex": {
+      "value": true,
+      "source": "built-in"
+    },
+    "binary": {
+      "value": "ssh",
+      "source": "built-in"
+    }
+  }
+}

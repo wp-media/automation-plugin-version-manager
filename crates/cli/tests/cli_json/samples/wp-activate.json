@@ -1,0 +1,49 @@
+{
+  "schema": 1,
+  "operation": "activate",
+  "dry_run": false,
+  "ok": true,
+  "files_changed": false,
+  "sites": [
+    {
+      "site": "lab",
+      "ok": true,
+      "files_changed": false,
+      "wp_user": {
+        "id": 1,
+        "login": "admin",
+        "source": "picked"
+      },
+      "error": null,
+      "items": [
+        {
+          "plugin": "hello",
+          "outcome": "done",
+          "code": null,
+          "message": null,
+          "steps_done": [
+            {
+              "step": 0,
+              "action": "activate",
+              "plugin": "hello",
+              "command": "wp plugin activate hello"
+            },
+            {
+              "step": 1,
+              "action": "boot_check",
+              "plugin": "hello",
+              "command": "wp option get siteurl"
+            }
+          ],
+          "failure": null,
+          "switched_off": [],
+          "notes": [],
+          "warnings": []
+        }
+      ],
+      "warnings": []
+    }
+  ],
+  "warnings": [],
+  "log": "<HOME>/.apvm/logs/sites/<LOG-TIME>-activate.log"
+}

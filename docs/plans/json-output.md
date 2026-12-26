@@ -218,11 +218,12 @@ Two layers:
 - **Test time:** the integration test binary `crates/cli/tests/cli_json/` runs the real `apvm`:
 
 1. **Walk:** start at `apvm --help --json`, follow `subcommands` (skip `help`). No list to maintain by hand.
-2. **Coverage:** each command that can run has a `Proof`, or the test fails, naming it:
-   - `Runs(Sample { setup, args, exit, keys })`: a run that **succeeds**. A document with a top-level `error` key that is not null fails the sample, so the error printed for any failure cannot pass for coverage.
-   - `Exempt { test, why }`: names the unit test that covers its document. Only `update` (needs GitHub).
-   - `Pending`: temporary; J7 deletes it, so 3.6.0 cannot ship with one left.
-3. **Every sample runs twice,** each time from a fresh `setup`: normally, and with stderr closed. Both times: the declared exit code; stdout is **exactly one** document (`serde_json::Deserializer::into_iter` gives one value, then the end); `schema` is 1; the expected keys exist; no **decoded** string holds an ESC character (the raw text never does: JSON writes it as `\u001b`).
+2. **Coverage:** each command that can run has one `Row` in its group's file, or the test fails, naming it. Its `Proof`:
+   - `Runs(&[Sample { case, setup, args, exit }])`: real runs, at least one of them with exit 0. Each prints `samples/<command>[--<case>].json`, compared as text, so a renamed, moved or lost field fails. What changes from run to run or by machine is a name in the file (`<HOME>`, `<TIME>`, `<UID>`; `scene.rs`, `volatile.rs`). A document with a GitHub token (the masked form is fine), the repository's path or the real home is refused, never compared or written (`private.rs`). The files are written only by `APVM_WRITE_JSON_SAMPLES=1 cargo test -p apvm --test cli_json`, which then fails.
+   - `Exempt { test, why }`: names the unit test that covers its document (it must exist). Only `update` (needs GitHub).
+   - `Pending { args }`: temporary, and checked: the command must still refuse `--json` with `not_yet`. From version 3.6.0 on, any one left fails `a_release_has_nothing_pending`; J7 deletes the variant.
+   - `MISSING_FIELDS` (`proof.rs`), temporary too: the fields of `json.md` that a document shown by `Runs` still lacks (`wp install`, `server defaults`). The same gate checks it, and a sample fails when a listed field appears.
+3. **Every sample runs twice,** each time from a fresh `setup`: `--json` after the command, then before it and with stderr closed. Both times: the declared exit code, which agrees with `error` and `ok`; stdout is **exactly one** document, laid out as `json_document` does; `schema` is 1 and first; `notices` last, and only when there are any; no **decoded** string holds an ESC character (the raw text never does: JSON writes it as `\u001b`).
 4. **Every command, automatically:** `<cmd> --json --no-such-flag` → one `invalid_input` document, exit 2. `<cmd> --help --json` → one help document, exit 0.
 5. **Text unchanged:** all existing text tests pass unedited, except the six listed in J1.2A.
 
@@ -368,11 +369,11 @@ J1.5 starts once J0.3 is merged. Rule if the order changes: one lane at a time o
 - **Done:** embedded-files and skill-parity tests pass.
 
 ### J1.5 — Coverage test
-- **Files:** new `tests/cli_json/main.rs` (walk, checks, `Proof`), and one file per group: `build.rs`, `plugins.rs` (list, info), `config.rs`, `cache.rs`, `server.rs`, `site.rs`, `group.rs`, `wp.rs`, `skill.rs`, `update.rs`, `uninstall.rs`.
-- **Do:** §5, using `#[path = "../common/mod.rs"] mod common;` and `lab.rs` the same way. `main.rs` declares every group file: Cargo silently ignores a `tests/<dir>/` without `main.rs`, and a file it does not declare. Real samples now for the 21 commands that have JSON and for `list`; `Pending` for the rest. `uninstall` samples must use `installed_copy()` + `run_binary`, never the build output.
-- **Edge cases:** a command that has subcommands but also runs alone (`config`) is recognized by `requires_subcommand: false`. A command with two proofs, or a proof for a command that no longer exists, fails too. A sample that cannot run because `Lab` misses a tool fails when `CI` is set, instead of being skipped.
-- **Verify first:** `wp run` on `Lab`: no hermetic test runs it today. If `fake-wp` lacks the command, use one it answers (`plugin list`).
-- **Done:** removing any sample fails with that command's name.
+Done: §5, in `tests/cli_json/`. What later phases need:
+- **A new document:** replace the command's `pending(…)` by `runs("<command>", &[sample(<setup>, &[<arguments>])])`, write its file (§5), review it against `references/json.md`. The main sample shows the **full** document, never the empty case (a cache with builds, not `report: null`); that one is a second sample, with a `case` (`Sample { case: "dry-run", ..sample(…) }`).
+- **Scenes** (`scene.rs`): `Scene::bare`, `Scene::inventory` (server `qa`, sites `shop` and `blog`, group `all`), `Scene::site(plugins)` (fake server). `<SCRATCH>/bin` is first on `PATH`, for J3's fake tools. `update` and `uninstall` always run from a copy in the throwaway home.
+- A sample that cannot run because `Lab` misses a tool fails when `CI` is set, instead of being skipped.
+- Run the tests as a normal account that has a name: as root, or as an id without a name, some samples fail.
 
 ### J2.1 — `config`
 - **Files:** `commands/config.rs`; new `commands/config/json.rs`; `tests/cli_json/config.rs`.
@@ -407,7 +408,7 @@ J1.5 starts once J0.3 is merged. Rule if the order changes: one lane at a time o
 
 ### J4.2 — `server add|edit|remove|defaults`
 - **Files:** `commands/server.rs`, `server/render.rs`, `server/tests.rs`, `tests/cli_json/server.rs`.
-- **Do:** `json: bool` on `AddArgs`, `EditArgs`, `RemoveArgs`; extend `ServerArgs::json()`, which turns the command on in `main`. `add`: with `--json` do not print the test report as text, except on stderr right before the question. A failed test that is not saved prints `{ok: false, added: false, …}` and returns `TestFailed` (already "reported"). Saved anyway: `ok: true, added: true`. G3: add `changed` to `defaults` after a change only.
+- **Do:** `json: bool` on `AddArgs`, `EditArgs`, `RemoveArgs`; extend `ServerArgs::json()`, which turns the command on in `main`. `add`: with `--json` do not print the test report as text, except on stderr right before the question. A failed test that is not saved prints `{ok: false, added: false, …}` and returns `TestFailed` (already "reported"). Saved anyway: `ok: true, added: true`. G3: add `changed` to `defaults` after a change only, and remove its line from `MISSING_FIELDS` (`tests/cli_json/proof.rs`).
 - **One document per run:**
   - A test that fails and is not saved is `Failure::TestFailed`, already reported: only then print `added: false`. `save_anyway` can also return `Failure::Prompt`, and the save can be refused: those are `Err`s that get an error document from the caller. A document on every `Err` prints two.
   - After the test and before `save_anyway`, pass each of `servers_hints(std::slice::from_ref(&result))` to `console.note_once(HINT, …)`: a refused `add` loses them otherwise.
@@ -442,7 +443,7 @@ J1.5 starts once J0.3 is merged. Rule if the order changes: one lane at a time o
 - **Files:** `commands/update.rs`; new `commands/update/json.rs`; `tests/cli_json/update.rs`.
 - **Do:** split `execute` into a `run` that fills an `UpdateReport` as it goes, so a failure after the versions are known keeps them (D17); both modes call it, stderr identical. `refresh_global_skill` returns its plan and outcome besides printing. Notices: `hint` for the missing-target hint, "Restart your shell…" and, after a failed refresh, the command to run.
 - **Edge cases:** already latest → `ok: true, updated: false`, `artifact`/`bytes`/`sha256`/`skill` null; checksum mismatch → `ok: false`, both hashes, `error.code: update_failed`, binary untouched; refresh failure → `updated: true`, `skill.error` set, exit 0.
-- **Tests:** documents from constructed reports, one per edge case and one failed download; these are what `Exempt` names. Manual check with an installed copy in a throwaway `HOME`: the already-latest path before release.
+- **Tests:** documents from constructed reports, one per edge case and one failed download; these are what `Exempt` names. Switch the row of `update` to `Exempt` in the change that makes it answer: no test may run it, as octocrab would call api.github.com (the suite reads `not_yet("update")` in `commands/update.rs` instead, and fails once it is gone). Manual check with an installed copy in a throwaway `HOME`: the already-latest path before release.
 
 ### J5.3 — `uninstall`
 - **Files:** `commands/uninstall.rs`; new `commands/uninstall/json.rs`; `tests/cli_json/uninstall.rs`.
@@ -453,7 +454,7 @@ J1.5 starts once J0.3 is merged. Rule if the order changes: one lane at a time o
 
 ### J6 — `wp install` packages and build
 - **Files:** `wp/install.rs`, `wp/install/build.rs`, `wp/lifecycle.rs`, `wp/lifecycle/json.rs`, `wp/install/tests.rs`, `tests/cli_json/wp.rs`.
-- **Do:** carry the inspected zips in `RunNotes` and print `packages` in plan and result, for `install` only (`skip_serializing_if` elsewhere, so other lifecycle documents do not change). For a build, list the declared plugin and variant with `source: "build"`; `version` and `file` are null when not built (dry run, or nothing to do). `build`: `BuildEngine::bind` has the finished `BuiltPackages` (`output()`, `packages()`), but `apply` drops them, so copy what the document needs in `bind` and hand it over through a new `Engine` method with an empty default, like `take_log_notes`. Reuse J3's body. Collect the build's warnings as J3 does.
+- **Do:** carry the inspected zips in `RunNotes` and print `packages` in plan and result, for `install` only (`skip_serializing_if` elsewhere, so other lifecycle documents do not change). For a build, list the declared plugin and variant with `source: "build"`; `version` and `file` are null when not built (dry run, or nothing to do). `build`: `BuildEngine::bind` has the finished `BuiltPackages` (`output()`, `packages()`), but `apply` drops them, so copy what the document needs in `bind` and hand it over through a new `Engine` method with an empty default, like `take_log_notes`. Reuse J3's body. Collect the build's warnings as J3 does. Remove the three `wp install` lines from `MISSING_FIELDS` (`tests/cli_json/proof.rs`), and add a sample with a `build`.
 - **Tests:** zip, build, both, dry run; `source` for each `cache` value, `--repo`, `--from-repo`, and null for `--zip`; a finished build then declined, and refused without a terminal; a zip name with an ESC is raw in `file`; a build with J3's fixture on `Lab`; a failed build keeps its notices; exact documents of `activate` unchanged.
 - **`source`:** in plan and result, from the `BuildPackageRequest` that `source_text` shows; one function decides `cache` for both.
 - **Package warnings:** `file` raw in JSON; `file_text` (escaped) only in text and stderr. A notice's message, which starts with the file, stays escaped.
@@ -461,7 +462,7 @@ J1.5 starts once J0.3 is merged. Rule if the order changes: one lane at a time o
 
 ### J7 — Close the gate, final docs
 - **Files:** `main.rs`, `commands/json.rs`, `tests/cli_json/*`, `references/json.md`, README, `SKILL.md`, `CLAUDE.md`, this plan.
-- **Do:** delete `not_yet`, the `json()` guards in `main` and `Pending`. Compare each document of `references/json.md` with real output, and each command's text with D16. Trim this plan to decisions and limits.
+- **Do:** delete `not_yet`, the `json()` guards in `main`, `Pending` and `MISSING_FIELDS` (empty by then). Compare each document of `references/json.md` with real output, and each command's text with D16. Trim this plan to decisions and limits.
 - **Notes for BC P3:** `--json` everywhere; argument errors of commands that already had `--json` now print a document too (stdout was empty); new codes; `notices`; new fields in `server defaults` and `wp install`; `cache clear --json` and `uninstall --json` need `-y` without a terminal; the token stays masked; no home directory is now an error, exit 1 (status queries 2, one-site `wp run` 255).
 - **Done:** walk test green, `update` its only exemption; BC P3 may start.
 
@@ -493,4 +494,4 @@ Defaults chosen by the supervisor and told to the user; still open to objection.
 
 - `update --json` end to end (needs a newer published release).
 - Windows behavior of `uninstall --json` and `update --json` (read from code comments only).
-- `wp run` on `Lab` (J1.5 starts with it), and J3's build fixture inside `wp install` (J6).
+- J3's build fixture inside `wp install` (J6).
