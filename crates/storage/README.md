@@ -108,14 +108,15 @@ All tables are `STRICT`; deletes cascade; timestamps are epoch milliseconds
   lock). One lock per project, version, full commit and variant. Every error
   means "build without a lock": the locks save work and guard nothing, storing
   needs none. **Order:** build lock, then `.apvm.lock`; nothing that holds
-  `.apvm.lock` waits for a build lock. `clean`, `verify`, `repair` and `gc`
-  ignore them. Every claim that finds something missing first takes a short
-  lock of its commit (the gate), so that two identical claims at once do not
-  get some variants each and both build. That can still happen, rarely, while
-  a holder that stored nothing is freeing its locks one after another: one
-  duplicate build. The directory is `0700` on Unix, as whoever can open a lock
-  file can hold it: a cache that several users share is not deduplicated
-  between them. Symlinks there are never followed.
+  `.apvm.lock` waits for a build lock. `clean`, `verify` and `repair`
+  ignore them; `gc` deletes, unreported, the files that nobody locked for a
+  week, and never waits for one. Every claim that finds something missing
+  first takes a short lock of its commit (the gate), so that two identical
+  claims at once do not get some variants each and both build. That can still
+  happen, rarely, while a holder that stored nothing is freeing its locks one
+  after another: one duplicate build. The directory is `0700` on Unix, as
+  whoever can open a lock file can hold it: a cache that several users share is
+  not deduplicated between them. Symlinks there are never followed.
 - **Async.** Everything is intentionally blocking; call through
   `tokio::task::spawn_blocking` from async code.
 
@@ -173,7 +174,7 @@ fn main() -> apvm_storage::Result<()> {
     CleanOptions::default().project("backwpup").validate()?;
 
     // Maintenance.
-    store.gc()?;                            // reconcile db ↔ disk, sweep temp files
+    store.gc()?;                            // reconcile db ↔ disk, sweep temp and old lock files
     store.verify(VerifyMode::Checksum)?;    // deep integrity audit
     store.gc_with(VerifyMode::Checksum)?;   // …and remove what it reports
     store.integrity_check()?;               // SQLite-level check

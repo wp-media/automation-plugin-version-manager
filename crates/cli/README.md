@@ -386,8 +386,9 @@ apvm cache verify
 apvm cache verify --checksum
 
 # Remove what verify reports at the same depth — missing or resized files
-# (--checksum: also same-size corruption) — plus orphan directories and
-# leftover temp files. The next build caches removed entries again.
+# (--checksum: also same-size corruption) — plus orphan directories,
+# leftover temp files and build lock files unused for a week. The next
+# build caches removed entries again.
 # (Removes only what apvm created; never follows symlinks.)
 apvm cache gc
 apvm cache gc --checksum

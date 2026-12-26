@@ -15,10 +15,7 @@ use super::*;
 const LIMIT: Duration = secs(480);
 
 /// Longer than any test here takes: work still running then is never stopped.
-const NEVER: Duration = secs(10 * YEAR);
-
-/// The seconds of a year.
-const YEAR: u64 = 365 * 24 * 3600;
+const NEVER: Duration = secs(480 * 100);
 
 /// `count` seconds.
 const fn secs(count: u64) -> Duration {
@@ -45,7 +42,8 @@ async fn wait(clock: &WaitClock, duration: Duration) {
 /// # Returns
 ///
 /// Whether it was finished in time (else it was stopped with the error of
-/// this limit), and how long that took. Fails, not hangs, if neither happens.
+/// this limit), and how long that took. Fails if neither happened
+/// by [`NEVER`].
 async fn run(clock: &WaitClock, work: impl Future<Output = ()>) -> (bool, Duration) {
     let start = Instant::now();
     let work = async {
@@ -111,21 +109,22 @@ async fn several_pauses_add_up() {
 #[tokio::test(start_paused = true)]
 async fn a_paused_clock_never_ends_the_work() {
     let clock = WaitClock::default();
-    let year = secs(YEAR);
-    // The pause begins with the limit almost used up, and outlasts it.
-    let almost = LIMIT - secs(1);
+    let pause = LIMIT * 10;
+    // The pause begins with the limit just used up: a timer looked at now
+    // would end the work.
     let work = async {
-        sleep(almost).await;
-        wait(&clock, year).await;
+        sleep(LIMIT - secs(1)).await;
+        work_without_a_pause(secs(1));
+        wait(&clock, pause).await;
         sleep(LIMIT).await;
     };
-    assert_eq!(run(&clock, work).await, (false, LIMIT + year));
+    assert_eq!(run(&clock, work).await, (false, LIMIT + pause));
 
     let ends_paused = async {
         let _pause = clock.pause();
-        sleep(year).await;
+        sleep(pause).await;
     };
-    assert_eq!(run(&clock, ends_paused).await, (true, year));
+    assert_eq!(run(&clock, ends_paused).await, (true, pause));
 }
 
 #[tokio::test(start_paused = true)]
@@ -237,7 +236,8 @@ async fn stopped_work_is_dropped_before_the_error_is_returned() {
         std::future::pending::<Result<()>>().await
     };
     let mut limited = pin!(within_unless_paused(Some(LIMIT), &clock, work));
-    let err = limited.as_mut().await.unwrap_err();
+    let ended = tokio::time::timeout(NEVER, limited.as_mut()).await;
+    let err = ended.expect("it is stopped").unwrap_err();
     assert!(matches!(err, Error::BuildTimedOut { .. }), "{err:?}");
     assert_eq!(
         Arc::strong_count(&alive),

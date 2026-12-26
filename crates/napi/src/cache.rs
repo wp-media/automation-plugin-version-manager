@@ -160,8 +160,9 @@ impl ApvmCache {
 
     /// Reconcile the database with disk (`apvm cache gc [--checksum]`):
     /// remove records whose files are missing or damaged (as `verify()` at
-    /// the same depth finds them) with those files, plus orphan directories
-    /// and stale temp files. Files it cannot read are kept and listed in
+    /// the same depth finds them) with those files, plus orphan directories,
+    /// stale temp files and (not reported) build lock files unused for a
+    /// week. Files it cannot read are kept and listed in
     /// `failures`. The next build caches a removed entry again.
     ///
     /// # Throws
