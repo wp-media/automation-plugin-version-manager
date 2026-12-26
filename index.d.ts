@@ -1750,6 +1750,11 @@ export declare enum JsBuildPhase {
   Preflight = 'Preflight',
   /** Consulting the artifact cache for a prior build of the resolved commit. */
   Cache = 'Cache',
+  /**
+   * Waiting for another build that is already making the same artifacts.
+   * No build reports this phase yet.
+   */
+  WaitForBuild = 'WaitForBuild',
   /** Downloading pre-built assets from a GitHub Release. */
   ReleaseDownload = 'ReleaseDownload',
   /** Cloning the git repository. */
