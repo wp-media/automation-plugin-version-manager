@@ -22,6 +22,7 @@ use crate::commands::inventory::{HINT, Recorder};
 use crate::commands::remote::tests::block_on;
 use crate::commands::wp::args::{RunArgs, default_jobs};
 use crate::commands::wp::install::INSTALL_FLAGS;
+use crate::commands::wp::install::json::tests::build_of;
 use crate::commands::wp::install::tests::{main_php, zip_file};
 use crate::commands::wp::lifecycle::fixtures::{hints, plan_of, site, uninstall};
 use crate::commands::wp::lifecycle::{Job, RunNotes, run_with};
@@ -251,6 +252,8 @@ enum Build {
     /// The build is stopped at the default limit of this step, or of the
     /// whole build (`None`).
     TimesOut(Option<&'static str>),
+    /// Built, but the plan refuses these packages.
+    Refused(Vec<PluginPackage>),
 }
 
 /// The error of a build stopped at the default limit of `step`, or of the
@@ -272,6 +275,8 @@ struct FakePackager {
     calls: Calls,
     /// Set once the built packages are dropped.
     dropped: Rc<Cell<bool>>,
+    /// What the build told.
+    told: BuildNotes,
 }
 
 impl Packager for FakePackager {
@@ -279,6 +284,8 @@ impl Packager for FakePackager {
 
     async fn make(&self) -> Result<Self::Built, Failure> {
         self.calls.borrow_mut().push("build");
+        self.told.keep(&resolved(), "");
+        self.told.keep(&BuildEvent::Warning("careful".into()), "");
         let holder = Holder(Rc::clone(&self.dropped));
         match self.build {
             Build::Fails => Err(apvm_core::Error::Build("npm install failed".into()).into()),
@@ -291,9 +298,26 @@ impl Packager for FakePackager {
         match &built.0 {
             Build::Packages(packages) => Ok(plan.bind(packages.clone())?),
             Build::Rebound(bound) => Ok((**bound).clone()),
+            Build::Refused(_) => Err(Failure::Usage("another plugin".into())),
             Build::Fails | Build::TimesOut(_) => Err(Failure::Usage(
                 "an unfinished build has nothing to bind".into(),
             )),
+        }
+    }
+
+    fn record(&self, built: Option<&Self::Built>) -> BuildRecord {
+        let finished = built.map(|(build, _)| {
+            let packages = match build {
+                Build::Packages(packages) | Build::Refused(packages) => &packages[..],
+                _ => &[],
+            };
+            let zip = packages.first().map_or(Path::new("x.zip"), |it| it.path());
+            Finished::new("imagify", &build_of(zip), packages)
+        });
+        BuildRecord {
+            source: Some((&build_request(&source("imagify", "develop", None))).into()),
+            notices: self.told.take(built.is_some()),
+            finished,
         }
     }
 }
@@ -474,6 +498,7 @@ fn run_install_answering(
         build,
         calls: Rc::clone(&calls),
         dropped: Rc::clone(&dropped),
+        told: BuildNotes::default(),
     });
     let job = Job {
         request,
@@ -1355,9 +1380,9 @@ fn the_logged_request_starts_with_any_only_under_trust_fork() {
     );
 }
 
-#[test]
-fn a_retry_shows_every_event_but_the_reference_again() {
-    let reference = BuildEvent::ReferenceResolved {
+/// The event of the resolved reference of PR #9172.
+fn resolved() -> BuildEvent {
+    BuildEvent::ReferenceResolved {
         resolved: apvm_core::ResolvedRef {
             input: "pr:9172".into(),
             source: apvm_core::RefSource::PullRequest(9172),
@@ -1365,7 +1390,12 @@ fn a_retry_shows_every_event_but_the_reference_again() {
             commit_sha: Some(SHA.into()),
             fork: None,
         },
-    };
+    }
+}
+
+#[test]
+fn a_retry_shows_every_event_but_the_reference_again() {
+    let reference = resolved();
     let warning = BuildEvent::Warning("w".into());
     assert!(shows_event(true, &reference), "the first attempt prints it");
     assert!(!shows_event(false, &reference), "a retry does not");
@@ -1425,5 +1455,6 @@ fn the_packager_trusts_only_what_its_request_starts_with() {
     assert!(asking.take_log_notes().is_empty());
 }
 
+mod document;
 mod from_repo;
 mod local;

@@ -21,6 +21,10 @@
 //! aborted: {schema, operation, dry_run: false, aborted: true, ok: true}
 //! ```
 //!
+//! An install's plan and result end with its own fields, and its aborted
+//! document with the `build` that finished
+//! ([`install::json`](crate::commands::wp::install::json)).
+//!
 //! `step` indexes the site's plan; `action`/`plugin` say what it is
 //! (`null` when the plan does not describe it).
 
@@ -39,8 +43,10 @@ use super::confirm::Confirmation;
 use super::record::PlanRecord;
 use super::text::{PlanParts, Users, not_plannable};
 use super::words;
+use crate::commands::build::json::Built;
 use crate::commands::inventory::{Failure, json_document};
 use crate::commands::remote::check::WpUserSummary;
+use crate::commands::wp::install::json::InstallFields;
 use crate::commands::wp::ownership::{self, render::OwnershipJson};
 
 /// A dry run's plan.
@@ -54,17 +60,19 @@ use crate::commands::wp::ownership::{self, render::OwnershipJson};
 /// * `warnings` - What to know about the selection of sites, then the
 ///   run's own (`install --zip`'s packages)
 /// * `log` - The run log, if one was written
+/// * `install` - An install's own fields
 ///
 /// # Errors
 ///
 /// [`Failure::Json`] when serialization fails (not expected).
-pub fn plan_json(
+pub fn plan_document(
     kind: OperationKind,
     plan: PlanParts<'_>,
     users: &Users,
     confirmation: Option<&Confirmation>,
     warnings: (&[TargetWarning], &[RunWarning]),
     log: Option<&Path>,
+    install: Option<InstallFields<'_>>,
 ) -> Result<String, Failure> {
     json_document(&PlanJson {
         operation: kind.as_str(),
@@ -88,7 +96,21 @@ pub fn plan_json(
             .collect(),
         warnings: batch_warnings(warnings, plan.warnings),
         log: log.map(|path| path.display().to_string()),
+        install,
     })
+}
+
+/// [`plan_document`] without an install's fields.
+#[cfg(test)]
+pub fn plan_json(
+    kind: OperationKind,
+    plan: PlanParts<'_>,
+    users: &Users,
+    confirmation: Option<&Confirmation>,
+    warnings: (&[TargetWarning], &[RunWarning]),
+    log: Option<&Path>,
+) -> Result<String, Failure> {
+    plan_document(kind, plan, users, confirmation, warnings, log, None)
 }
 
 /// An applied run's result.
@@ -100,15 +122,17 @@ pub fn plan_json(
 /// * `warnings` - What to know about the selection of sites, then the
 ///   run's own (`install --zip`'s packages)
 /// * `log` - The run log, if one was written
+/// * `install` - An install's own fields
 ///
 /// # Errors
 ///
 /// [`Failure::Json`] when serialization fails (not expected).
-pub fn result_json(
+pub fn result_document(
     report: &Report,
     plan: &PlanRecord,
     warnings: (&[TargetWarning], &[RunWarning]),
     log: Option<&Path>,
+    install: Option<InstallFields<'_>>,
 ) -> Result<String, Failure> {
     json_document(&ResultJson {
         operation: report.kind.as_str(),
@@ -122,7 +146,19 @@ pub fn result_json(
             .collect(),
         warnings: batch_warnings(warnings, plan.warnings()),
         log: log.map(|path| path.display().to_string()),
+        install,
     })
+}
+
+/// [`result_document`] without an install's fields.
+#[cfg(test)]
+pub fn result_json(
+    report: &Report,
+    plan: &PlanRecord,
+    warnings: (&[TargetWarning], &[RunWarning]),
+    log: Option<&Path>,
+) -> Result<String, Failure> {
+    result_document(report, plan, warnings, log, None)
 }
 
 /// A declined confirmation's document: nothing changed (exit 0).
@@ -130,22 +166,24 @@ pub fn result_json(
 /// # Arguments
 ///
 /// * `kind` - The operation
+/// * `build` - The build that had finished, if any
 ///
 /// # Errors
 ///
 /// [`Failure::Json`] when serialization fails (not expected).
-pub fn aborted_json(kind: OperationKind) -> Result<String, Failure> {
+pub fn aborted_json(kind: OperationKind, build: Option<&Built>) -> Result<String, Failure> {
     json_document(&AbortedJson {
         operation: kind.as_str(),
         dry_run: false,
         aborted: true,
         ok: true,
+        build,
     })
 }
 
 /// A declined run's document.
 #[derive(Serialize)]
-struct AbortedJson {
+struct AbortedJson<'a> {
     /// `activate`, `uninstall`, …
     operation: &'static str,
     /// Always `false`: it was not a dry run.
@@ -154,6 +192,9 @@ struct AbortedJson {
     aborted: bool,
     /// Always `true` (exit 0).
     ok: bool,
+    /// The build that had finished; left out without one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    build: Option<&'a Built>,
 }
 
 /// A dry run's document.
@@ -175,6 +216,9 @@ struct PlanJson<'a> {
     warnings: Vec<NoteJson>,
     /// The run log, if one was written.
     log: Option<String>,
+    /// An install's own fields; none for any other operation.
+    #[serde(flatten)]
+    install: Option<InstallFields<'a>>,
 }
 
 /// A planned site.
@@ -291,6 +335,9 @@ struct ResultJson<'a> {
     warnings: Vec<NoteJson>,
     /// The run log, if one was written.
     log: Option<String>,
+    /// An install's own fields; none for any other operation.
+    #[serde(flatten)]
+    install: Option<InstallFields<'a>>,
 }
 
 /// A site's result.

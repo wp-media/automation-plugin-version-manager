@@ -1125,6 +1125,23 @@ fn a_run_refused_before_its_report_names_its_log_and_warnings_in_the_document() 
 }
 
 #[test]
+fn a_warning_has_the_raw_file_and_a_notice_the_escaped_one() {
+    let odd = RunWarning {
+        kind: "package_symlinks",
+        file: Some("/z/a\u{1b}[2J.zip".into()),
+        message: "links".into(),
+    };
+    let warnings = (&[][..], std::slice::from_ref(&odd));
+    let report = Report::new(OperationKind::Install, Vec::new());
+    let text = json::result_json(&report, &PlanRecord::default(), warnings, None).expect("JSON");
+    let document: Value = serde_json::from_str(&text).expect("JSON");
+    assert_eq!(document["warnings"][0]["file"], "/z/a\u{1b}[2J.zip");
+    let mut console = Recorder::new();
+    console.run(None, |console| note_warnings(warnings, console));
+    assert_eq!(console.notices[0].message, "/z/a\\u{1b}[2J.zip: links");
+}
+
+#[test]
 fn a_run_refused_before_its_log_still_holds_its_warnings() {
     let ran = run_noted(&Fixture::new(), "nope", run_args(false, true, true), None);
     assert!(ran.calls.is_empty(), "{:?}", ran.calls);

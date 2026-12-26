@@ -221,7 +221,7 @@ enum Origin {
 
 /// A local repository.
 #[derive(Debug, Serialize)]
-struct Local {
+pub struct Local {
     /// Its root.
     repo_dir: String,
     /// Whether changes that were not committed were built too.

@@ -39,10 +39,12 @@ use apvm_sites::ops::plan::{BatchPlan, Bound, Unbound};
 use apvm_sites::ops::report::Report;
 use apvm_sites::{SiteReporter, Targets, printable};
 
+use super::json::{BuildRecord, CacheUse, Finished, without_directory};
 use crate::commands::build::approval::{self, Ask};
+use crate::commands::build::json::BuildNotes;
 use crate::commands::build::{
-    OriginArgs, SourceArgs, build_spinner, build_summary, from_repo, local, spinner_event,
-    spinner_reference, verbose_event,
+    OriginArgs, SourceArgs, build_spinner, build_summary, from_repo, local, shows_event,
+    spinner_event, spinner_reference, verbose_event,
 };
 use crate::commands::inventory::Failure;
 use crate::commands::wp::lifecycle::Engine;
@@ -90,6 +92,17 @@ pub trait Packager {
     fn take_log_notes(&self) -> Vec<String> {
         Vec::new()
     }
+
+    /// What the run's `--json` document tells of the build; nothing by
+    /// default.
+    ///
+    /// # Arguments
+    ///
+    /// * `built` - What [`Self::make`] made; `None` when it failed, or was
+    ///   not called
+    fn record(&self, _built: Option<&Self::Built>) -> BuildRecord {
+        BuildRecord::default()
+    }
 }
 
 /// The lifecycle [`Engine`] of `wp install`: `sites` plans and applies;
@@ -104,6 +117,9 @@ pub struct BuildEngine<E, P: Packager> {
     /// The built packages, kept from the binding to the end of the apply
     /// (dropping them removes their temporary directory).
     built: RefCell<Option<P::Built>>,
+    /// What the run's document tells of the build ([`Packager::record`]):
+    /// what was asked for, then how it ended.
+    record: RefCell<BuildRecord>,
 }
 
 impl<E: Engine, P: Packager> BuildEngine<E, P> {
@@ -114,10 +130,12 @@ impl<E: Engine, P: Packager> BuildEngine<E, P> {
     /// * `sites` - The sites' engine
     /// * `packager` - The build, if the command has a build source
     pub fn new(sites: E, packager: Option<P>) -> Self {
+        let record = packager.as_ref().map(|packager| packager.record(None));
         Self {
             sites,
             packager,
             built: RefCell::new(None),
+            record: RefCell::new(record.unwrap_or_default()),
         }
     }
 }
@@ -144,7 +162,10 @@ impl<E: Engine, P: Packager> Engine for BuildEngine<E, P> {
                 reason: "it waits for a build, but none was asked for".into(),
             }));
         };
-        let built = packager.make().await?;
+        let made = packager.make().await;
+        // Before `P::bind`, which can fail: a build that finished is told.
+        self.record.replace(packager.record(made.as_ref().ok()));
+        let built = made?;
         let bound = P::bind(&built, plan)?;
         self.built.replace(Some(built));
         Ok(bound)
@@ -160,6 +181,10 @@ impl<E: Engine, P: Packager> Engine for BuildEngine<E, P> {
     fn take_log_notes(&self) -> Vec<String> {
         let notes = self.packager.as_ref().map(P::take_log_notes);
         notes.unwrap_or_default()
+    }
+
+    fn take_build(&self) -> BuildRecord {
+        self.record.take()
     }
 }
 
@@ -181,6 +206,8 @@ pub struct ApvmPackager {
     json: bool,
     /// Run log lines of the build ([`Packager::take_log_notes`]).
     notes: RefCell<Vec<String>>,
+    /// What the build tells that no field of the document holds.
+    told: BuildNotes,
 }
 
 impl ApvmPackager {
@@ -206,6 +233,7 @@ impl ApvmPackager {
             verbose: context.verbose,
             json,
             notes: RefCell::new(Vec::new()),
+            told: BuildNotes::default(),
         }
     }
 
@@ -251,9 +279,11 @@ impl ApvmPackager {
         let request = self.request.clone().fork_approval(approval);
         let shown = move |event: &BuildEvent| shows_event(show_reference, event);
         let suffix = reference_suffix(&self.request);
+        let told = self.told.clone();
         if self.verbose {
             let reporter = ClosureReporter::new(move |event: &BuildEvent| {
                 if shown(event) {
+                    told.keep(event, &suffix);
                     verbose_event(event, &suffix);
                 }
             });
@@ -266,6 +296,7 @@ impl ApvmPackager {
             move |event: &BuildEvent| {
                 let reference = |line: &str| show(json, &spinner_reference(line, &suffix));
                 if shown(event) {
+                    told.keep(event, &suffix);
                     spinner_event(&sp, event, &reference);
                 }
             }
@@ -320,23 +351,21 @@ fn write_shown(json: bool, text: &str, out: &mut dyn Write, err: &mut dyn Write)
 ///
 /// * `request` - The build
 fn reference_suffix(request: &BuildPackageRequest) -> String {
-    let local = request.local.as_ref().map(|source| LocalOrigin {
-        repo_dir: source.repo_dir.clone(),
-        uncommitted: source.uncommitted,
-    });
+    let local = local_origin(request);
     crate::commands::build::reference_suffix(local.as_ref(), request.from_repo.as_ref())
 }
 
-/// Whether an attempt shows `event`: all of them, but the resolved
-/// reference only when `show_reference` (the first attempt), so a retry
-/// after the approval does not print `Reference:` twice.
+/// The local clone `request` builds from, as the outputs show it; `None`
+/// without one.
 ///
 /// # Arguments
 ///
-/// * `show_reference` - Whether this attempt prints the reference
-/// * `event` - The build's event
-fn shows_event(show_reference: bool, event: &BuildEvent) -> bool {
-    show_reference || !matches!(event, BuildEvent::ReferenceResolved { .. })
+/// * `request` - The build
+pub fn local_origin(request: &BuildPackageRequest) -> Option<LocalOrigin> {
+    request.local.as_ref().map(|source| LocalOrigin {
+        repo_dir: source.repo_dir.clone(),
+        uncommitted: source.uncommitted,
+    })
 }
 
 /// Clears the spinner when dropped: at the build's end, whether it built
@@ -365,7 +394,12 @@ impl Packager for ApvmPackager {
             &note,
             |approval, first| self.attempt(&apvm, approval, first),
         )
-        .await?;
+        .await
+        // The text output keeps the library's own words.
+        .map_err(|failure| match self.json {
+            true => without_directory(failure),
+            false => failure,
+        })?;
         self.show(&format!("\n{}", build_summary(built.output()).trim_end()));
         Ok(built)
     }
@@ -376,6 +410,15 @@ impl Packager for ApvmPackager {
 
     fn take_log_notes(&self) -> Vec<String> {
         self.notes.take()
+    }
+
+    fn record(&self, built: Option<&BuiltPackages>) -> BuildRecord {
+        let plugin = &self.request.project;
+        BuildRecord {
+            source: Some((&self.request).into()),
+            notices: self.told.take(built.is_some()),
+            finished: built.map(|built| Finished::new(plugin, built.output(), built.packages())),
+        }
     }
 }
 
@@ -551,19 +594,14 @@ fn check_version(version: Option<&str>) -> Result<(), Failure> {
 ///
 /// * `request` - The build
 pub fn source_text(request: &BuildPackageRequest) -> String {
-    let details = match (&request.local, &request.from_repo) {
-        (Some(local), _) => format!(
-            "{}; built after confirmation; not cached",
-            local::description(&local.repo_dir, local.uncommitted)
-        ),
-        (None, Some(repo)) => format!(
-            "{}; built after confirmation; not cached",
-            from_repo::description(&repo.full_name())
-        ),
-        (None, None) if request.no_cache => "built after confirmation; cache bypassed".into(),
-        (None, None) => "built after confirmation; cache used when possible".into(),
+    let origin = match (&request.local, &request.from_repo) {
+        (Some(local), _) => local::description(&local.repo_dir, local.uncommitted) + "; ",
+        (None, Some(repo)) => from_repo::description(&repo.full_name()) + "; ",
+        (None, None) => String::new(),
     };
-    format!("Source   {} ({details})\n\n", build_subject(request))
+    let subject = build_subject(request);
+    let cache = CacheUse::of(request).text();
+    format!("Source   {subject} ({origin}built after confirmation; {cache})\n\n")
 }
 
 /// `Building <plugin> [<variants>] · <ref>[ · version <v>]`, the line that

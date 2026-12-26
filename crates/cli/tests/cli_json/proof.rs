@@ -81,11 +81,7 @@ const NEEDS_NETWORK: [&str; 1] = ["update"];
 /// does not have yet, by command. Temporary, as [`Proof::Pending`]: remove a
 /// line when its field appears (the sample fails until then); none may be
 /// left in a release.
-pub const MISSING_FIELDS: &[(&str, &str)] = &[
-    ("wp install", "packages"),
-    ("wp install", "source"),
-    ("wp install", "build"),
-];
+pub const MISSING_FIELDS: &[(&str, &str)] = &[];
 
 /// The first release in which every command has a document.
 const FIRST_COMPLETE_RELEASE: (u32, u32) = (3, 6);

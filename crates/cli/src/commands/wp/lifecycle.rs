@@ -51,6 +51,7 @@ use self::record::PlanRecord;
 use self::text::{PlanParts, Users};
 use self::words::SiteUser;
 use super::args::RunArgs;
+use super::install::json::{BuildRecord, InstallFields};
 use super::list::{Context, finish_log, note_targets, start_log, warn_targets};
 use super::render::ProgressRenderer;
 use crate::commands::inventory::{
@@ -78,10 +79,21 @@ pub struct RunNotes {
 pub struct RunWarning {
     /// Its stable kind (`package_symlinks`, …).
     pub kind: &'static str,
-    /// The local file it is about, as given (escaped), if any.
+    /// The local file it is about, as given (raw), if any.
     pub file: Option<String>,
     /// In words (escaped).
     pub message: String,
+}
+
+impl RunWarning {
+    /// One line for a terminal, as a notice has it too: the message, after
+    /// the escaped file when it is about one.
+    pub fn line(&self) -> String {
+        match &self.file {
+            Some(file) => format!("{}: {}", printable(file), self.message),
+            None => self.message.clone(),
+        }
+    }
 }
 
 /// What a lifecycle command asks for.
@@ -135,6 +147,13 @@ pub trait Engine {
     /// none by default.
     fn take_log_notes(&self) -> Vec<String> {
         Vec::new()
+    }
+
+    /// Take what the run's `--json` document tells of its build (`wp
+    /// install <PLUGIN> <GIT_REF>`), however far the run went; nothing by
+    /// default.
+    fn take_build(&self) -> BuildRecord {
+        BuildRecord::default()
     }
 }
 
@@ -357,6 +376,15 @@ fn refuse(failure: Failure, json: bool) -> Result<(), Failure> {
     result
 }
 
+/// What a run finds out that its document tells, also when it fails.
+#[derive(Default)]
+struct Found {
+    /// What to know about the selection of sites.
+    selection: Vec<TargetWarning>,
+    /// The build.
+    build: BuildRecord,
+}
+
 /// How a run ended before its output.
 enum Finish {
     /// `--dry-run`: the plan, its users and why applying it would ask.
@@ -426,30 +454,25 @@ pub async fn run_with<E: Engine>(
     engine: impl FnOnce(Inventory) -> E,
 ) -> Result<(), Failure> {
     // Filled by `until_report`, so it survives a failure.
-    let mut selection = Vec::new();
-    let ended = until_report(
-        &job,
-        notes,
-        context,
-        console,
-        progress,
-        engine,
-        &mut selection,
-    )
-    .await;
+    let mut found = Found::default();
+    let ended = until_report(&job, notes, context, console, progress, engine, &mut found).await;
+    let Found { selection, build } = found;
     let warnings = (&selection[..], &notes.warnings[..]);
     match ended {
-        Ok((finish, log)) => report(finish, &job, warnings, log.as_deref(), console),
+        Ok((finish, log)) => report(finish, &job, warnings, &build, log.as_deref(), console),
         Err(failure) => {
             note_warnings(warnings, console);
-            Err(failure)
+            Err(match build.finished {
+                Some(finished) => failure.after_build(finished.build),
+                None => failure,
+            })
         }
     }
 }
 
 /// Keep the run's warnings as notices, for a `--json` document that has no
 /// `warnings` field (a failure, an aborted run). Nothing is printed: stderr
-/// has them already, as `<file>: <message>` when they are about a file.
+/// has them already, in the same words ([`RunWarning::line`]).
 ///
 /// # Arguments
 ///
@@ -458,16 +481,8 @@ pub async fn run_with<E: Engine>(
 /// * `console` - Keeps them
 fn note_warnings((targets, own): (&[TargetWarning], &[RunWarning]), console: &mut Console<'_>) {
     note_targets(targets, console);
-    for RunWarning {
-        kind,
-        file,
-        message,
-    } in own
-    {
-        match file {
-            Some(file) => console.note(kind, &format!("{file}: {message}")),
-            None => console.note(kind, message),
-        }
+    for warning in own {
+        console.note(warning.kind, &warning.line());
     }
 }
 
@@ -490,8 +505,8 @@ fn note_advice(advice: &[text::Advice], console: &mut Console<'_>) {
 ///
 /// # Arguments
 ///
-/// [`run_with`]'s, and `selection`, set to what to know about the
-/// selection of sites as soon as they are resolved.
+/// [`run_with`]'s, and `found`, filled as soon as each part is known; the
+/// build's notices go to `console`.
 ///
 /// # Returns
 ///
@@ -507,14 +522,14 @@ async fn until_report<E: Engine>(
     console: &mut Console<'_>,
     progress: &dyn SiteReporter,
     engine: impl FnOnce(Inventory) -> E,
-    selection: &mut Vec<TargetWarning>,
+    found: &mut Found,
 ) -> Result<(Finish, Option<PathBuf>), Failure> {
     let inventory = load(context.inventory, console)?;
     let resolved = inventory
         .resolve_targets(&job.targets)
         .map_err(|error| name_target_flags(error, 0))?;
     warn_targets(&resolved.warnings, console);
-    *selection = resolved.warnings;
+    found.selection = resolved.warnings;
     check_request(job, context)?;
     let engine = engine(inventory);
     let log = start_log(context.log_dir, job.request.kind().as_str(), console);
@@ -529,6 +544,8 @@ async fn until_report<E: Engine>(
         let reporter = Fanout::new(reporters);
         plan_and_apply(job, &engine, console, &reporter, log.as_ref()).await
     };
+    found.build = engine.take_build();
+    console.notices.append(&mut found.build.notices);
     if let Err(failure) = &finish {
         if let Some(log) = &log {
             log.note(&failure_note(failure));
@@ -748,6 +765,7 @@ fn ask(
 /// * `job` - What was asked
 /// * `warnings` - What to know about the selection of sites, then the
 ///   run's own ([`RunNotes::warnings`])
+/// * `build` - An install's build
 /// * `log` - The run log, if one was written whole
 /// * `console` - Where it goes
 ///
@@ -759,27 +777,31 @@ fn report(
     finish: Finish,
     job: &Job<'_>,
     warnings: (&[TargetWarning], &[RunWarning]),
+    build: &BuildRecord,
     log: Option<&Path>,
     console: &mut Console<'_>,
 ) -> Result<(), Failure> {
     let json = job.run.json;
+    let install = || InstallFields::of(&job.request, build);
     match finish {
         Finish::Aborted if json => {
             (console.err)(ABORTED);
             note_warnings(warnings, console);
-            console.show(&json::aborted_json(job.request.kind())?, true);
+            let built = build.finished.as_ref().map(|finished| &finished.build);
+            console.show(&json::aborted_json(job.request.kind(), built)?, true);
         }
         Finish::Aborted => console.print(ABORTED),
         Finish::DryRun(plan, users, confirmation) => {
             if json {
                 let parts = PlanParts::of(&plan);
-                let document = json::plan_json(
+                let document = json::plan_document(
                     plan.kind(),
                     parts,
                     &users,
                     confirmation.as_ref(),
                     warnings,
                     log,
+                    install(),
                 )?;
                 note_advice(&text::plan_advice(parts, log), console);
                 console.show(&document, true);
@@ -795,7 +817,7 @@ fn report(
         }
         Finish::Applied(report, plan) => {
             if json {
-                let document = json::result_json(&report, &plan, warnings, log)?;
+                let document = json::result_document(&report, &plan, warnings, log, install())?;
                 note_advice(&text::result_advice(&report, log), console);
                 console.show(&document, true);
             } else {
