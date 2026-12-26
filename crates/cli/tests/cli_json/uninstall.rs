@@ -190,9 +190,8 @@ fn an_apvm_that_waits_forever_for_an_answer_fails_the_test() {
 #[test]
 #[should_panic(expected = "for the terminal to show what was written to it")]
 fn a_terminal_that_shows_nothing_fails_the_test() {
-    // Ctrl-S stops the output of a terminal.
-    let terminal = Terminal::with(b"\x13").waiting_at_most(Duration::from_secs(1));
-    terminal.told();
+    let terminal = Terminal::with(b"").stopped();
+    terminal.waiting_at_most(Duration::from_secs(1)).told();
 }
 
 #[test]

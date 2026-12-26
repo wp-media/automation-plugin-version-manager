@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use rustix::fs::{Mode, OFlags};
 use rustix::io::{FdFlags, fcntl_setfd};
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+use rustix::termios::{Action, tcflow};
 
 use super::spawn_retrying_busy;
 
@@ -68,6 +69,16 @@ impl Terminal {
     /// This terminal, but nothing waits longer than `limit`.
     pub fn waiting_at_most(self, limit: Duration) -> Self {
         Self { limit, ..self }
+    }
+
+    /// This terminal, but its output is stopped and stays so, as by Ctrl-S.
+    ///
+    /// Asked of the slave, which stops at once: a Ctrl-S typed on the master
+    /// can take effect after what is written next (macOS: `tcflow` is the
+    /// `TIOCSTOP` of XNU's `bsd/kern/tty.c`, and `ptcread` then gives nothing).
+    pub fn stopped(self) -> Self {
+        tcflow(&self.slave, Action::OOff).expect("a stopped output");
+        self
     }
 
     /// Run `command` (apvm, its arguments set) with this terminal as stdin.
