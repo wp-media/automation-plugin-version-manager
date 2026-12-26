@@ -383,6 +383,7 @@ J1.5 starts once J0.3 is merged. Rule if the order changes: one lane at a time o
 ### J2.2 — `cache`
 - **Files:** `commands/cache.rs`; new `commands/cache/json.rs`; `tests/cli_json/cache.rs`.
 - **Do:** serializable views in the CLI; do not derive `Serialize` in `apvm-storage`. Keep the hints (`with_hint`: they stay in `message`). Notices: `hint` for `` `apvm cache gc` retries failed removals `` when `clean`/`clear` have failures, and for the advice on releases `repair` could not re-index. `verify` with issues: the report as document, outcome `Failure::NotDone` with `cache_damaged` and the current text (`Cache error: verification found N issue(s)`). `clear`: D6, checking that the cache opens before asking.
+- **Declined `clear`:** `aborted_document("cache clear")` as the reply's document.
 - **Edge cases:** no cache → `report: null` (verify: `ok: true, issues: null`), nothing created on disk; `clean` with failures exits 0 as today; `clear` with a piped `y` and no `-y` → `confirmation_required`, nothing removed.
 - **Tests:** each command with a cache, without, and with a corrupt database; exact `problem` for all five kinds.
 
@@ -407,21 +408,29 @@ J1.5 starts once J0.3 is merged. Rule if the order changes: one lane at a time o
 ### J4.2 — `server add|edit|remove|defaults`
 - **Files:** `commands/server.rs`, `server/render.rs`, `server/tests.rs`, `tests/cli_json/server.rs`.
 - **Do:** `json: bool` on `AddArgs`, `EditArgs`, `RemoveArgs`; extend `ServerArgs::json()`, which turns the command on in `main`. `add`: with `--json` do not print the test report as text, except on stderr right before the question. A failed test that is not saved prints `{ok: false, added: false, …}` and returns `TestFailed` (already "reported"). Saved anyway: `ok: true, added: true`. G3: add `changed` to `defaults` after a change only.
+- **One document per run:**
+  - A test that fails and is not saved is `Failure::TestFailed`, already reported: only then print `added: false`. `save_anyway` can also return `Failure::Prompt`, and the save can be refused: those are `Err`s that get an error document from the caller. A document on every `Err` prints two.
+  - After the test and before `save_anyway`, pass each of `servers_hints(std::slice::from_ref(&result))` to `console.note_once(HINT, …)`: a refused `add` loses them otherwise.
+  - Removals: `inventory::removal::remove_or_decline`, never `remove_confirmed` (it prints text on stdout). Declined: `ABORTED` to `console.err`, then `aborted_document("server remove")`.
+- **First:** rename `remote::render`'s `ServerJson`/`SiteJson` to `ServerTestJson`/`SiteTestJson` (`server/render.rs` has a `ServerJson`, the record, and `add` needs both), and say in `aborted_document`'s doc that of the `wp` commands only `run` uses it (the others add `dry_run`).
 - **Edge cases:** unchanged edit → `changed: []`; declined removal → `aborted` on stdout, `Aborted. Nothing changed.` on stderr; `--no-test` → `test: null`; the record is read back after saving, so `sites` is right.
 - **Tests:** through `Fixture`/`Recorder`: each outcome gives one document in `out`; `defaults --json` without a change stays exactly as today.
 
 ### J4.3 — `site add|edit|remove`
 - **Files:** `commands/site.rs`, `site/render.rs`, `site/tests.rs`, `tests/cli_json/site.rs`.
 - **Do:** as J4.2, plus `joined`; include `groups` in `changed` when a group was joined, as the text does.
+- **One document per run:** as J4.2, with `sites_hints`.
 
 ### J4.4 — `site unlock`
 - **Files:** `site/unlock.rs`, `site/unlock/tests.rs`, `commands/site.rs` (`json()`), `tests/cli_json/site.rs`.
 - **Do:** with `--json`, the holder goes to stderr before the question, and into a `lock_holder` notice when the command ends without a `holder` field (`confirmation_required`, `aborted`, a failed removal) or with another holder in it (`changed`). `changed` and `not_ours` print `ok: false` and return the existing `NotDone` (`site_locked`, exit 1).
+- **One document per run:** only `changed` and `not_ours` (`NotDone`) are already reported. A failed SSH or lock command, or no terminal, gets the caller's error document, which needs the `lock_holder` notice.
 - **Tests:** all five outcomes, declined, no terminal.
 
 ### J4.5 — `group add|edit|remove`
 - **Files:** `commands/group.rs`, `group/render.rs`, `group/tests.rs`, `tests/cli_json/group.rs`.
 - **Do:** as J4.2 without connections. `changed` uses the names the text shows (`sites` first). `remove` lists the sites the group had, as the text does.
+- **One document per run:** as J4.2's removals.
 
 ### J5.1 — `skill`
 - **Files:** `commands/skill/mod.rs`; new `commands/skill/json.rs`; `tests/cli_json/skill.rs`.
@@ -438,6 +447,7 @@ J1.5 starts once J0.3 is merged. Rule if the order changes: one lane at a time o
 ### J5.3 — `uninstall`
 - **Files:** `commands/uninstall.rs`; new `commands/uninstall/json.rs`; `tests/cli_json/uninstall.rs`.
 - **Do:** the same split. With `--json`, ask with `confirm_on_terminal` (D6), after showing the plan on stderr. If the binary cannot be removed, the document lists the skills already removed, with `ok: false` and `error` (D17). Notice: `hint` for the PATH entries left behind.
+- **Declined:** `aborted_document("uninstall")` as the reply's document.
 - **Edge cases:** a non-empty `bin/` → `bin_dir_removed: false`; on Windows it is always false (the file goes after exit); both targets sharing one directory → one entry with two `targets`; a refused skill does not stop the uninstall (`ok: true`).
 - **Tests:** only on `installed_copy()`; piped `y` without `-y` → `confirmation_required`, binary still there; a read-only `bin/` with an installed skill → the skill is `removed`, `ok: false` (skip as root).
 
