@@ -24,7 +24,7 @@ Status: **released** in **3.6.0** (2026-12-26), with [json-output](json-output.m
 | D7 | Codes `BuildCancelled` and `BuildTimedOut` (with `err.timeoutMs`, and `err.step`: the step's name, or `null` for the build limit). `AbortSignal.timeout()` gives `BuildCancelled`. Install code: `build_timed_out`. | #2 asks to tell them apart from a failed build. |
 | D8 | CLI: whole seconds, 1 to 86400. napi: whole milliseconds, 1 to 86400000. No "off" value. A step limit above the build limit is allowed. | JS convention; same as `wp run --timeout`. 24 h is as good as off. |
 | D9 | A timed-out *optional* tool install only warns, like any other failure of it. | Existing rule in `ensure_tool_dependencies`. |
-| D10 | By the user: 30 min per step and 1 h per build; installs get only the defaults in 3.6.0; #3 waits for 3.7.0. | The slowest build we have a number for is BackWPup pro-en, about 5 min in total (#3). |
+| D10 | By the user: 30 min per step and 1 h per build; installs get only the defaults in 3.6.0; #3 waits for [3.7.0](3.7.0-build-dedup.md). | The slowest build we have a number for is BackWPup pro-en, about 5 min in total (#3). |
 | D11 | A delivered build waits at most 60 s for its cache write. Then the write is **given up**: cancelled if still queued, else its private copies are removed under it, so it records nothing. | A held cache lock made such a build hang forever. Sweeping old `apvm-store-*` directories instead would leave a private plugin's code there for a day or more, and do nothing on Windows. |
 
 ## 2. Rules for later changes
@@ -43,12 +43,12 @@ Status: **released** in **3.6.0** (2026-12-26), with [json-output](json-output.m
 | Cancel and custom limits for `installBuild()` and `apvm wp install` | Default limits only; workarounds in the READMEs | Later: needs a rule for a site that is already changing |
 | Killing background processes whose parent exited, on any system | They survive a stop; one that holds a step's output pipe also keeps the step waiting, up to its limit | Process groups or cgroups, own plan |
 | Killing the whole tree on Windows | `npm`/`composer` under `cmd` may go on, and keep the workspace directory in place | Job Objects, own plan |
-| CLI Ctrl+C cleanup | A process that ends during a build, or in the up to 60 s of its cache write (Ctrl+C, `SIGKILL`, a Node service that exits), leaves a temp directory behind (workspace, or the copies for the cache) | Small follow-up |
+| CLI Ctrl+C cleanup | A process that ends during a build, or in the up to 60 s of its cache write (Ctrl+C, `SIGKILL`, a Node service that exits), leaves a temp directory behind (workspace, or the copies for the cache) | Optional in [3.7.0](3.7.0-build-dedup.md) (P2.2: swept later) |
 | Interrupting synchronous work (delivery, zip creation, builder hooks) | A stop is noticed only once it returns | No plan |
 | A limit in the sync `Apvm::new` and `Apvm::new_empty` with no cache yet and its lock held | They wait (documented) | Use `Apvm::new_async` |
 | `signal`/`timeoutMs` on `buildFrom*` and `downloadRelease` | Use `build()` | No plan |
-| A limit for opening the `--repo` clone (`build`, `wp install`) | A `git` that hangs there (e.g. a dead network mount) hangs apvm | Small follow-up |
-| #3 duplicate parallel builds | Both still build in full | 3.7.0 |
+| A limit for opening the `--repo` clone (`build`, `wp install`) | A `git` that hangs there (e.g. a dead network mount) hangs apvm | Optional in [3.7.0](3.7.0-build-dedup.md) (P2.1) |
+| #3 duplicate parallel builds | Both still build in full | [3.7.0](3.7.0-build-dedup.md) |
 | #1 WP Rocket license in the zip | None | Needs decisions on key storage |
 | Protecting an old `config.json` nobody saves again | Keeps its mode | Release note |
 
