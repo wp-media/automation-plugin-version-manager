@@ -444,7 +444,7 @@ their source (`(default)` / `(from config file)`).
 |-------------------|----------------------------------------------------------|
 | `get <KEY>`       | Print one value (or `<default> (default)` when unset)    |
 | `set <KEY> <VAL>` | Set a value (sanitized before storage)                   |
-| `unset <KEY>`     | Remove the override, revert to default                   |
+| `unset <KEY>`     | Remove the override, revert to default. The last one also deletes the file, unless it is a symlink: then its target is left as `{}` |
 | `path`            | Print the config file path (and whether it exists)        |
 
 #### Config keys

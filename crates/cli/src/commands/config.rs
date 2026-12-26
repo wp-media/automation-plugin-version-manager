@@ -149,7 +149,8 @@ fn store(
 enum Removal {
     /// Nothing: the file does not set the key.
     NotSet,
-    /// The file no longer sets the key.
+    /// The file no longer sets the key; it holds `{}` when that was the last
+    /// one and its path is a symlink.
     Saved,
     /// It was the last key: the file is deleted instead of left as `{}`.
     FileDeleted,
@@ -157,6 +158,9 @@ enum Removal {
 
 /// Remove `key` from `file` and save it, or delete the file when that was its
 /// last key.
+///
+/// A symlink is never deleted: that would leave the file it leads to, token
+/// included. The empty config is saved through it instead, as any other.
 ///
 /// # Arguments
 ///
@@ -172,7 +176,7 @@ fn remove(key: ConfigKey, file: &mut ConfigFile, path: &Path) -> apvm_core::Resu
         return Ok(Removal::NotSet);
     }
     file.unset(key);
-    if !file.is_empty() {
+    if !file.is_empty() || path.is_symlink() {
         return save_config_file(file, path).map(|_| Removal::Saved);
     }
     // Deleted by someone else since it was read: nothing left to do.
