@@ -213,6 +213,16 @@ async fn a_build_ends_with_its_delivery_fresh_or_reused() {
 }
 
 #[tokio::test]
+async fn a_build_that_holds_build_locks_ends_with_its_delivery() {
+    let fixture = Fixture::new();
+    // Its version is known before the clone, so it takes its turn.
+    let pinned = |request: BuildRequest| request.version(Some("1.0.0".to_string()));
+    let built = fixture.deliver("branch:main", pinned).await;
+    assert_eq!(built, ArtifactOrigin::Built);
+    assert!(fixture.cache.path().join(".apvm-locks").is_dir(), "control");
+}
+
+#[tokio::test]
 async fn a_local_build_ends_with_its_delivery() {
     let fixture = Fixture::new();
     let source = LocalSource::new(fixture.origin.path());

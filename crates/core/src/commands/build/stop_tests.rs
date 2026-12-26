@@ -1,7 +1,7 @@
 //! A stopped build leaves nothing behind, wherever it is stopped: its
 //! processes are gone, its temporary directories are removed, nothing writes
-//! to the output directory any more, the cache holds whole builds only, and a
-//! retry into the same directory succeeds.
+//! to the output directory any more, the cache holds whole builds only, no
+//! build lock is held, and a retry into the same directory succeeds.
 //!
 //! Every test runs in a process of its own whose temp directory is private
 //! ([`in_own_temp`]): whatever a build leaves there is found, under any name,
@@ -19,17 +19,19 @@ use std::task::Poll;
 use std::time::Duration;
 
 use apvm_config::Config;
-use apvm_storage::VerifyMode;
+use apvm_storage::{BuildClaim, BuildKey, BuildLocks, VerifyMode};
 use tempfile::TempDir;
 use tokio::sync::Notify;
 
 use super::delivery_tests::{Fixture, RELEASE, SourceBuilder};
 use super::{BuildCommand, BuildOutput, BuildRequest};
 use crate::BuildLimits;
-use crate::build::progress::{BuildEvent, ClosureReporter, NullReporter};
+use crate::build::progress::{
+    BuildEvent, BuildPhase, ClosureReporter, NullReporter, ProgressReporter,
+};
 use crate::commands::{ForkApproval, LocalSource};
 use crate::error::{Error, Result};
-use crate::git::testutil::commit_change;
+use crate::git::testutil::{commit_change, git_stdout};
 use crate::github::ReleaseAsset;
 use crate::github::fake::client_routes;
 use crate::process::test_support::{self, during, jump, must_end, runtime};
@@ -209,6 +211,7 @@ impl Stage {
         assert_eq!(self.left_in_temp(), NOTHING);
         assert_eq!(self.delivered(), []);
         assert_eq!(self.cached_contents(), NOTHING);
+        self.assert_no_build_lock("stopped");
     }
 
     /// Check that `request` now builds, delivers `content` alone and, if it
@@ -254,6 +257,34 @@ impl Stage {
             .collect();
         contents.sort();
         contents
+    }
+
+    /// Ask for the right to build `main` at version 1.0.0.
+    fn claim(&self) -> BuildClaim {
+        let commit = git_stdout(self.fixture.origin.path(), &["rev-parse", "main"]);
+        let key = BuildKey::new("test", "1.0.0", &commit).unwrap();
+        self.fixture.store.claim_build(&key, &[None]).unwrap()
+    }
+
+    /// Cache version 1.0.0 of `main`, which is at `commit`.
+    fn cache_main(&self, commit: &str) {
+        let source = apvm_storage::BuildSource::Branch("main".to_string());
+        let metadata = apvm_storage::BuildMetadata::new("test", "1.0.0", source, commit, None);
+        let file = apvm_storage::SourceArtifact {
+            variant_id: None,
+            path: self.fixture.origin.path().join("f"),
+            target_name: "plugin.zip".to_string(),
+        };
+        self.fixture.store.store(&metadata, &[file]).unwrap();
+    }
+
+    /// Check that nobody holds a build lock, of any build.
+    fn assert_no_build_lock(&self, when: &str) {
+        let locks = self.fixture.cache.path().join(".apvm-locks");
+        for entry in std::fs::read_dir(locks).into_iter().flatten() {
+            let file = File::open(entry.unwrap().path()).unwrap();
+            assert!(file.try_lock().is_ok(), "{when}: a build lock is held");
+        }
     }
 
     /// Hold the cache's lock, as another process does, until dropped.
@@ -498,11 +529,41 @@ async fn starts_or_wakes(gate: &Gate) -> bool {
 ///
 /// How often it waited for a blocking thread.
 fn stop_everywhere(stage: &Stage, request: &BuildRequest, warm: bool, content: &str) -> usize {
+    let others = Others {
+        before: &|| (),
+        reporter: &NullReporter,
+        after: &|_| (),
+    };
+    stop_everywhere_among(&others, stage, request, warm, content)
+}
+
+/// What goes on around each run of [`stop_everywhere_among`].
+struct Others<'a> {
+    /// Done before each run.
+    before: &'a dyn Fn(),
+    /// Told what a run reports.
+    reporter: &'a dyn ProgressReporter,
+    /// Done after each run, told where it was stopped.
+    after: &'a dyn Fn(&str),
+}
+
+/// [`stop_everywhere`], with `others` around each run.
+fn stop_everywhere_among(
+    others: &Others<'_>,
+    stage: &Stage,
+    request: &BuildRequest,
+    warm: bool,
+    content: &str,
+) -> usize {
     let stopped_at = |stop: &dyn Fn(&Reached) -> bool, place: &str| {
+        (others.before)();
         let run = stage.with_command(async |command| {
-            command.execute(request.clone(), &NullReporter, warm).await
+            let request = request.clone();
+            command.execute(request, others.reporter, warm).await
         });
         let ended = stop_when(stop, run);
+        (others.after)(place);
+        stage.assert_no_build_lock(place);
         assert_eq!(stage.left_in_temp(), NOTHING, "stopped at {place}");
         // The whole file or none, whatever was reached.
         let delivered = stage.delivered().into_iter().map(|(_, content)| content);
@@ -566,6 +627,76 @@ fn stopped_at_any_pause_of_a_warm() {
         assert_eq!(blocking, 1, "control: the cache write");
         assert_eq!(stage.delivered(), []);
         assert_eq!(stage.cached_contents(), [MAIN]);
+    });
+}
+
+#[test]
+fn stopped_at_any_pause_of_a_build_that_holds_build_locks() {
+    let name = "stopped_at_any_pause_of_a_build_that_holds_build_locks";
+    in_own_temp(name, || {
+        let stage = Stage::new(StallsIn::Nothing);
+        let locks = stage.fixture.cache.path().join(".apvm-locks");
+        // Known before the clone, so it takes its turn.
+        let request = stage.request("branch:main").version(Some("1.0.0".into()));
+        let others = Others {
+            // A cache write goes on after a stop: the next run must build too.
+            before: &|| {
+                stage.fixture.store.clear_all().unwrap();
+            },
+            reporter: &NullReporter,
+            after: &|_| (),
+        };
+        let blocking = stop_everywhere_among(&others, &stage, &request, false, MAIN);
+        // Two lookups, the question, the cache write, freeing the locks.
+        assert_eq!(blocking, 5, "control");
+        assert!(locks.is_dir(), "control: there are locks");
+        assert_eq!(stage.delivered(), [("plugin.zip".into(), MAIN.into())]);
+        assert_eq!(stage.cached_contents(), [MAIN]);
+    });
+}
+
+#[test]
+fn stopped_at_any_pause_of_a_build_that_waits_for_another() {
+    let name = "stopped_at_any_pause_of_a_build_that_waits_for_another";
+    in_own_temp(name, || {
+        let stage = Stage::new(StallsIn::Nothing);
+        let request = stage.request("branch:main").version(Some("1.0.0".into()));
+        let commit = git_stdout(stage.fixture.origin.path(), &["rev-parse", "main"]);
+        // Another build, which stores its result once somebody waits for it.
+        let other: Mutex<Option<BuildLocks>> = Mutex::new(None);
+        let stores = ClosureReporter::new(|event: &BuildEvent| {
+            if let BuildEvent::PhaseStarted {
+                phase: BuildPhase::WaitForBuild,
+                ..
+            } = event
+            {
+                assert!(matches!(stage.claim(), BuildClaim::Busy(_)));
+                stage.cache_main(&commit);
+                other.lock().unwrap().take();
+            }
+        });
+        let others = Others {
+            before: &|| {
+                stage.fixture.store.clear_all().unwrap();
+                let BuildClaim::Mine(locks) = stage.claim() else {
+                    panic!("its locks are free");
+                };
+                *other.lock().unwrap() = Some(locks);
+            },
+            reporter: &stores,
+            after: &|place| {
+                // Stopped before it waited: the other build still has them.
+                if let Some(locks) = other.lock().unwrap().take() {
+                    let claim = stage.claim();
+                    assert!(matches!(claim, BuildClaim::Busy(_)), "{place}: {claim:?}");
+                    drop(locks);
+                }
+            },
+        };
+        let blocking = stop_everywhere_among(&others, &stage, &request, false, MAIN);
+        // Each lookup and each question, before and after the only pause.
+        assert_eq!(blocking, 4, "control");
+        assert_eq!(stage.delivered(), [("plugin.zip".into(), MAIN.into())]);
     });
 }
 

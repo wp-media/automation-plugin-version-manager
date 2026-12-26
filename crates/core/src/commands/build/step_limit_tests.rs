@@ -1,7 +1,8 @@
 //! The step limit ([`BuildLimits::step`]) over the whole pipeline. With only
 //! that limit set, every pause of [`BuildCommand::produce`] must be inside a
 //! limited step, but for the cache lookups, which only count for the build
-//! limit ([`limited_steps`]). Steps that really stall are stopped by moving
+//! limit, and the wait for another build, which has its own bound
+//! ([`limited_steps`]). Steps that really stall are stopped by moving
 //! tokio's clock. Hermetic: GitHub and the git server are local fakes.
 
 use std::io::Read;
@@ -11,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use apvm_config::Config;
+use apvm_storage::{BuildClaim, BuildKey};
 use tempfile::TempDir;
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
@@ -24,7 +26,7 @@ use crate::commands::deadline::{WaitClock, armed};
 use crate::commands::{ForkApproval, LocalSource};
 use crate::error::{Error, Result};
 use crate::git::GitHubRepo;
-use crate::git::testutil::file_url;
+use crate::git::testutil::{file_url, git_stdout};
 use crate::github::GitHubClient;
 use crate::github::fake::client_routes;
 use crate::process::test_support::{during, jump, must_end, runtime};
@@ -61,7 +63,8 @@ fn assert_stopped_in(step: &str, error: &Error) {
 // ---- every pause ------------------------------------------------------------
 
 /// Run a build of `fixture` with a step limit, checking that each of its
-/// pauses is in a limited step or looks something up in the cache.
+/// pauses is in a limited step, looks something up in the cache or waits for
+/// another build.
 ///
 /// # Returns
 ///
@@ -79,6 +82,10 @@ async fn limited_steps(
                 phase: BuildPhase::Cache,
                 ..
             } => "cache".to_string(),
+            BuildEvent::PhaseStarted {
+                phase: BuildPhase::WaitForBuild,
+                ..
+            } => "another build".to_string(),
             event => format!("{event:?}"),
         };
         *phase.lock().unwrap() = now;
@@ -94,7 +101,8 @@ async fn limited_steps(
         let polled = work.as_mut().poll(context);
         if polled.is_pending() && !armed::is_armed() {
             let phase = phase.lock().unwrap();
-            assert_eq!(*phase, "cache", "a pause without a step limit");
+            let unlimited = ["cache", "another build"].contains(&phase.as_str());
+            assert!(unlimited, "a pause without a step limit: {phase}");
         }
         polled
     });
@@ -128,6 +136,34 @@ fn every_pause_of_a_registry_build_and_a_warm_is_in_a_limited_step() {
         let build = request("branch:main", &out);
         let steps = limited_steps(&fixture, &github, build, false).await;
         assert_eq!(steps, of_a_build[..3]);
+    });
+}
+
+#[test]
+fn every_pause_of_a_build_that_takes_its_turn_is_in_a_limited_step() {
+    on_a_clock(async || {
+        let (fixture, out) = (Fixture::new(), TempDir::new().unwrap());
+        let github = client_routes(&[]);
+        let commit = git_stdout(fixture.origin.path(), &["rev-parse", "main"]);
+        let key = BuildKey::new("test", "1.0.0", &commit).unwrap();
+        let BuildClaim::Mine(other) = fixture.store.claim_build(&key, &[None]).unwrap() else {
+            panic!("free");
+        };
+        let build = request("branch:main", &out).version(Some("1.0.0".to_string()));
+        // It waits for the other build, which ends without a result.
+        let steps = limited_steps(&fixture, &github, build, false);
+        let ends = async {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            drop(other);
+        };
+        let expected = [
+            "resolve the reference",
+            "look for another build",
+            "clone",
+            "check out",
+            "package",
+        ];
+        assert_eq!(during(steps, ends).await, expected);
     });
 }
 
