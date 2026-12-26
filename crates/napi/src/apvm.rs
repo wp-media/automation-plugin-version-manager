@@ -561,9 +561,10 @@ impl Apvm {
     ///
     /// Runs the **same pipeline** as [`Apvm::build`] — resolve the reference,
     /// reuse whatever is already cached, and build or download only what is
-    /// missing — then stores everything into the cache. The one difference is
-    /// that **nothing is delivered to an output directory**: this primes the
-    /// cache so a later `build()` of the same reference is an instant hit.
+    /// missing — then stores everything into the cache (when it is on and
+    /// usable). The one difference is that **nothing is delivered to an output
+    /// directory**: this primes the cache so a later `build()` of the same
+    /// reference is an instant hit.
     ///
     /// The options type is [`WarmOptions`], deliberately smaller than
     /// [`BuildOptions`]: there is no `outputDir` (nothing is delivered) and no
@@ -587,11 +588,17 @@ impl Apvm {
     ///
     /// # Returns
     ///
-    /// A [`JsBuildOutput`] describing what was cached. Each artifact's `origin`
+    /// A [`JsBuildOutput`] describing what was warmed. Each artifact's `origin`
     /// distinguishes what was already cached (`"cache"`) from what had to be
-    /// `"built"` or `"downloaded"` to warm it — all of which are cached once
-    /// this resolves. Artifact paths point at their canonical locations inside
-    /// the cache, not an output directory.
+    /// `"built"` or `"downloaded"` to warm it. Each `path` is the file inside
+    /// the cache, not in an output directory.
+    ///
+    /// It also resolves when the cache is off, unusable or refuses the write
+    /// (e.g. a full disk). A `warning` event then says why, and the `path` of
+    /// an artifact that was not stored names a temporary file that is already
+    /// removed: an artifact is cached only if its `path` exists. To know
+    /// beforehand whether the cache is usable, see [`Apvm::cache_status`]
+    /// (`cacheStatus()`).
     ///
     /// # TypeScript
     ///

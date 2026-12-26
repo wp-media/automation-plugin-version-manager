@@ -953,10 +953,10 @@ pub struct BuildOptions<'a> {
 ///
 /// Pass this object to `Apvm.warmCache()`. Warming runs the **same pipeline**
 /// as a build — resolve the ref, reuse whatever is already cached, and build or
-/// download only what is missing — then stores everything into the cache. The
-/// one difference is that it delivers **nothing** to an output directory; its
-/// purpose is to prime the cache so a later `build()` of the same reference is
-/// an instant hit.
+/// download only what is missing — then stores everything into the cache (when
+/// it is on and usable). The one difference is that it delivers **nothing** to
+/// an output directory; its purpose is to prime the cache so a later `build()`
+/// of the same reference is an instant hit.
 ///
 /// It is therefore a deliberately smaller surface than [`BuildOptions`]:
 ///
