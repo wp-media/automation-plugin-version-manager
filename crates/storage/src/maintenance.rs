@@ -1080,7 +1080,8 @@ impl ArtifactStore {
     }
 
     /// Remove unrecorded directories at managed depths, stale temp files and
-    /// unused build lock files, touching only what the store itself could have created:
+    /// unused build lock files, touching only what the store itself could
+    /// have created:
     ///
     /// - every path component must be a store-produced name (project and
     ///   version identifiers, build and release directory names);

@@ -75,9 +75,9 @@ pub(crate) struct StoreLock {
 impl StoreLock {
     /// Block until the store-wide exclusive lock is acquired.
     ///
-    /// The lock file (`.apvm.lock`) is created on first use and left in
-    /// place afterwards — on Windows a locked file cannot be deleted, so a
-    /// persistent lock file is the portable choice.
+    /// The lock file (`.apvm.lock`) is created on first use and never
+    /// deleted: a process that still has the deleted file open could lock it
+    /// while another locks the new one, and both would hold "the" lock.
     ///
     /// # Errors
     ///

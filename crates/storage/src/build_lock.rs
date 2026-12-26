@@ -532,6 +532,12 @@ fn create_private_dir(path: &Path) -> io::Result<()> {
 /// [`UNUSED_AGE`]. Never waits for a lock, follows no symlink, and leaves
 /// everything else, the directory too, in place. Best effort: a file that
 /// cannot be examined or deleted stays, and only the debug log says so.
+///
+/// The caller must hold [`StoreLock`](crate::lock::StoreLock), so that no two
+/// sweeps overlap. A file is judged through its handle but deleted by its
+/// path: a second sweep that opened the file before the first deleted it
+/// would find it free and old, and delete the new file that a claim has
+/// created there and holds.
 pub(crate) fn remove_unused_lock_files(base_dir: &Path) {
     let Some(dir) = layout::managed_dir(&base_dir.join(paths::BUILD_LOCKS_DIR)) else {
         return;
@@ -545,17 +551,21 @@ pub(crate) fn remove_unused_lock_files(base_dir: &Path) {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        // Looked at first without opening it, so that files in use are not
-        // locked for nothing, and a symlink is not followed.
-        let is_candidate = is_lock_file_name(&entry.file_name())
-            && fs::symlink_metadata(&path).is_ok_and(|meta| is_unused(&meta));
-        if !is_candidate {
+        if !looks_unused(&path) {
             continue;
         }
         if let Err(err) = remove_if_unused(&path) {
             tracing::debug!(path = %path.display(), error = %err, "gc: build lock file stays");
         }
     }
+}
+
+/// Whether `path` is a lock file that seems unused. Judged without opening it,
+/// so that files in use are not locked for nothing, and a symlink is not
+/// followed.
+fn looks_unused(path: &Path) -> bool {
+    path.file_name().is_some_and(is_lock_file_name)
+        && fs::symlink_metadata(path).is_ok_and(|meta| is_unused(&meta))
 }
 
 /// Delete the lock file `path` if its lock is free and, judged while holding

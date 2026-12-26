@@ -344,3 +344,14 @@ fn gc_never_creates_a_lock_file() {
     assert_eq!(gone.kind(), io::ErrorKind::NotFound);
     assert!(!path.exists());
 }
+
+#[test]
+fn gc_does_not_open_a_young_lock_file() {
+    // Opening it means locking it, and a claim would find it busy.
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join(key().lock_name(None));
+    let file = fs::File::create(&path).unwrap();
+    assert!(!looks_unused(&path));
+    file.set_modified(SystemTime::now() - UNUSED_AGE).unwrap();
+    assert!(looks_unused(&path));
+}
