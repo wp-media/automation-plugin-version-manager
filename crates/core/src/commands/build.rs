@@ -166,9 +166,9 @@ impl BuildRequest {
 /// Warming runs the **exact same pipeline** as a [`BuildRequest`] — resolve the
 /// ref, then either serve/partially-reuse from the cache, clone + build the
 /// missing variants, or download release assets — and stores everything into
-/// the cache. The one difference is that it delivers **nothing** to an output
-/// directory: its purpose is to populate the cache, not to produce files for a
-/// caller.
+/// the cache (when it is on and usable). The one difference is that it delivers
+/// **nothing** to an output directory: its purpose is to populate the cache, not
+/// to produce files for a caller.
 ///
 /// That intent is encoded in the type: `WarmRequest` is deliberately a smaller
 /// surface than [`BuildRequest`], omitting the two fields that would either

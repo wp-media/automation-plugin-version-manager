@@ -58,7 +58,7 @@ apvm build <PLUGIN> <GIT_REF> [OUTPUT] [OPTIONS]
 |---------------------|-------|----------------------------------------------------------------------------|
 | `--ver <VERSION>`   | `-v`  | Package version (BackWPup default: `9.99.99`; others: from source)         |
 | `--variants <LIST>` |       | Comma-separated variants (e.g., `free,pro-en`)                             |
-| `--no-cache`        |       | Bypass the artifact cache for this build (still warms it; no effect with `--repo`/`--from-repo`, never cached) |
+| `--no-cache`        |       | Bypass the artifact cache for this build (still warms it unless `cache` is off in config; no effect with `--repo`/`--from-repo`, never cached) |
 | `--warm-cache`      |       | Prime the cache without writing to `[OUTPUT]` (conflicts with `--no-cache`) |
 | `--trust-fork`      |       | Build code that doesn't come from the registry repository's owner (other owners' fork PRs; `--repo` clones of another origin; `--from-repo` repositories of another owner) without asking |
 | `--repo <DIR>`      |       | Build `<GIT_REF>` from a local clone instead of GitHub (never cached; conflicts with `--warm-cache`). See [Local repository builds](#local-repository-builds) |

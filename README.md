@@ -260,7 +260,7 @@ Tags are sorted by creation date (most recent first). Releases are fetched from 
 
 ### Warm the Cache
 
-`--warm-cache` runs the **same pipeline** as a build — resolve the ref, reuse whatever is already cached, and build or download only what is missing — then stores everything into the cache. The one difference is that it produces **no output**: nothing is written to an output directory. Use it to prime the cache so a later build of the same reference is an instant hit.
+`--warm-cache` runs the **same pipeline** as a build — resolve the ref, reuse whatever is already cached, and build or download only what is missing — then stores everything into the cache (when it is on and usable). The one difference is that it produces **no output**: nothing is written to an output directory. Use it to prime the cache so a later build of the same reference is an instant hit.
 
 ```sh
 # Prime the cache for a branch (no output directory is written)
