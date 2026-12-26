@@ -248,10 +248,14 @@ pub(crate) struct BuildDir {
 
 /// Every `{project}/commits/{version}/{commit}` directory under `base_dir`,
 /// never following symlinks. Directories whose names the store could not
-/// have produced are counted in `skipped`, not returned.
+/// have produced are counted in `skipped`, not returned; the build locks'
+/// directory is the store's own and neither.
 pub(crate) fn build_dirs(base_dir: &Path, skipped: &mut u64) -> Vec<BuildDir> {
     let mut found = Vec::new();
     for project in subdirectories(base_dir) {
+        if project == paths::BUILD_LOCKS_DIR {
+            continue;
+        }
         if paths::validate_project(&project).is_err() {
             *skipped += 1;
             continue;
