@@ -397,7 +397,8 @@ impl Lab {
 
     /// `zips/<name>` in the lab: `<slug>/<slug>.php` at `version` with
     /// `headers` lines added, and the `files` (`(path in the folder,
-    /// content)`); its path.
+    /// content)`); its path. Stored, not compressed: a sample has the hash
+    /// of these bytes, which must not change with a compressor's version.
     pub fn zip_of(
         &self,
         name: &str,
@@ -418,7 +419,8 @@ impl Lab {
             writer
                 .start_file(
                     format!("{slug}/{entry}"),
-                    zip::write::SimpleFileOptions::default(),
+                    zip::write::SimpleFileOptions::default()
+                        .compression_method(zip::CompressionMethod::Stored),
                 )
                 .expect("entry");
             writer.write_all(content.as_bytes()).expect("content");

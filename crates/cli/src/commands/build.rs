@@ -718,9 +718,7 @@ impl BuildArgs {
         view: &View,
         show_reference: bool,
     ) -> Result<apvm_core::BuildOutput> {
-        let shown = move |event: &BuildEvent| {
-            show_reference || !matches!(event, BuildEvent::ReferenceResolved { .. })
-        };
+        let shown = move |event: &BuildEvent| shows_event(show_reference, event);
         let suffix = reference_suffix(job.local.as_ref(), job.from_repo.as_ref());
         let view = view.clone();
         if view.verbose {
@@ -886,6 +884,18 @@ pub(crate) fn reference_suffix(
         (None, Some(repo)) => from_repo::suffix(&repo.full_name()),
         (None, None) => String::new(),
     }
+}
+
+/// Whether an attempt at a build shows `event`: all of them, but the
+/// resolved reference only when `show_reference` (the first attempt), so a
+/// retry after the approval does not print `Reference:` twice.
+///
+/// # Arguments
+///
+/// * `show_reference` - Whether this attempt prints the reference
+/// * `event` - The build's event
+pub(crate) fn shows_event(show_reference: bool, event: &BuildEvent) -> bool {
+    show_reference || !matches!(event, BuildEvent::ReferenceResolved { .. })
 }
 
 /// Print a build event in verbose mode (`--verbose`) on stderr

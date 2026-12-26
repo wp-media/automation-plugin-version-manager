@@ -398,6 +398,29 @@ fn packages_add_json_warnings_with_their_file_and_a_run_log_line_each() {
 }
 
 #[test]
+fn a_warned_file_is_raw_for_json_and_escaped_in_its_line() {
+    let dir = TempDir::new().expect("dir");
+    let odd = zip_file(
+        dir.path(),
+        HOSTILE_ZIP,
+        &[
+            ("gamma/gamma.php", &main_php("Gamma", "1")),
+            ("gamma/more.php", "<?php\n/* Plugin Name: More */\n"),
+        ],
+    );
+    let raw = odd.display().to_string();
+    let packages = inspected(&[odd]);
+    let warning = &run_notes(&packages).warnings[0];
+    assert_eq!(warning.file.as_deref(), Some(raw.as_str()));
+    let line = format!("{}: {}", printable(&raw), warning.message);
+    assert_ne!(printable(&raw), raw);
+    assert_eq!(warning.line(), line);
+    let mut console = Recorder::new();
+    console.run(None, |console| show_packages(&packages, true, console));
+    assert!(console.err.contains(&line), "{}", console.err);
+}
+
+#[test]
 fn json_runs_list_no_packages_on_stdout_and_warn_on_stderr() {
     let dir = TempDir::new().expect("dir");
     let several = zip_file(

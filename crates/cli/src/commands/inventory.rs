@@ -36,6 +36,7 @@ use apvm_sites::{Code, EntityKind, Error, INVENTORY_VERSION, Inventory, Problem,
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::commands::build::json::Built;
 use crate::prompt;
 use crate::status::{warn_line, yellow};
 
@@ -190,13 +191,25 @@ pub enum Failure {
     /// 255, so a script tells it from WP-CLI's own status (plan §5.5).
     /// Otherwise the inner failure, as is.
     NotRun(Box<Failure>),
+    /// `apvm wp install` ended after its build finished, before its report
+    /// (its packages do not fit the plan, nobody to ask the second
+    /// question): the inner failure, as is, whose `--json` document has the
+    /// build too.
+    AfterBuild {
+        /// Why it ended.
+        failure: Box<Failure>,
+        /// The build.
+        build: Box<Built>,
+    },
 }
 
 impl Failure {
     /// The stable code (plan §4.5): the library's for [`Failure::Sites`].
     pub fn code(&self) -> &'static str {
         match self {
-            Self::Refused(inner) | Self::NotRun(inner) => inner.code(),
+            Self::Refused(inner)
+            | Self::NotRun(inner)
+            | Self::AfterBuild { failure: inner, .. } => inner.code(),
             Self::Passthrough(_) => Code::WpCommandFailed.as_str(),
             Self::Sites(error) | Self::Remedied { error, .. } => error.code().as_str(),
             Self::Usage(_) => Code::InvalidInput.as_str(),
@@ -217,12 +230,14 @@ impl Failure {
 
     /// The process exit code: [`Failure::Unmet`]'s own (1 or 3), 2 for
     /// [`Failure::Refused`], WP-CLI's for [`Failure::Passthrough`], 255 for
-    /// [`Failure::NotRun`], else 1.
+    /// [`Failure::NotRun`], the inner one's for [`Failure::AfterBuild`],
+    /// else 1.
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::Unmet { exit, .. } | Self::Passthrough(exit) => *exit,
             Self::Refused(_) => 2,
             Self::NotRun(_) => 255,
+            Self::AfterBuild { failure, .. } => failure.exit_code(),
             _ => 1,
         }
     }
@@ -237,7 +252,9 @@ impl Failure {
     /// (so no `--json` error document follows it).
     fn reported(&self) -> bool {
         match self {
-            Self::Refused(inner) | Self::NotRun(inner) => inner.reported(),
+            Self::Refused(inner)
+            | Self::NotRun(inner)
+            | Self::AfterBuild { failure: inner, .. } => inner.reported(),
             other => matches!(
                 other,
                 Self::TestFailed { .. }
@@ -252,17 +269,19 @@ impl Failure {
     /// The located problems: the library's, else none.
     fn problems(&self) -> &[Problem] {
         match self {
-            Self::Refused(inner) | Self::NotRun(inner) => inner.problems(),
+            Self::Refused(inner)
+            | Self::NotRun(inner)
+            | Self::AfterBuild { failure: inner, .. } => inner.problems(),
             Self::Sites(error) | Self::Remedied { error, .. } => error.problems(),
             _ => &[],
         }
     }
 
     /// The `--json` document of this failure:
-    /// `{"schema": 1, "error": {"code", "message", "problems": [{"location", "message"}]}}`.
-    /// `message` is without the remedies ([`Failure::remedies`]:
-    /// [`show_failure`] adds them as notices), and a [`Failure::Redacted`]'s
-    /// fixed one.
+    /// `{"schema": 1, "error": {"code", "message", "problems": [{"location", "message"}]}}`,
+    /// and `build` for a [`Failure::AfterBuild`]. `message` is without the
+    /// remedies ([`Failure::remedies`]: [`show_failure`] adds them as
+    /// notices), and a [`Failure::Redacted`]'s fixed one.
     ///
     /// # Errors
     ///
@@ -270,13 +289,20 @@ impl Failure {
     pub fn to_json(&self) -> Result<String, Failure> {
         json_document(&JsonFailure {
             error: self.json_error(),
+            build: match self {
+                Self::AfterBuild { build, .. } => Some(build),
+                _ => None,
+            },
         })
     }
 
     /// The `error` of [`Failure::to_json`]; also that of a document which
     /// tells what was done before the failure (`uninstall`).
     pub fn json_error(&self) -> JsonError<'_> {
-        if let Self::Refused(inner) | Self::NotRun(inner) = self {
+        if let Self::Refused(inner)
+        | Self::NotRun(inner)
+        | Self::AfterBuild { failure: inner, .. } = self
+        {
             return inner.json_error();
         }
         let message = match self {
@@ -305,7 +331,9 @@ impl std::fmt::Display for Failure {
     /// and a remedy when there is one; otherwise the message itself.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Refused(inner) | Self::NotRun(inner) => write!(f, "{inner}"),
+            Self::Refused(inner)
+            | Self::NotRun(inner)
+            | Self::AfterBuild { failure: inner, .. } => write!(f, "{inner}"),
             Self::Passthrough(exit) => write!(f, "the WP-CLI command exited with status {exit}"),
             Self::Core(error) | Self::Command { error, .. } | Self::Redacted { error, .. } => {
                 write!(f, "{error}")
@@ -390,7 +418,9 @@ impl Failure {
     /// own. Empty for any other failure (its message says it all).
     fn remedies(&self) -> Vec<String> {
         match self {
-            Self::Refused(inner) | Self::NotRun(inner) => inner.remedies(),
+            Self::Refused(inner)
+            | Self::NotRun(inner)
+            | Self::AfterBuild { failure: inner, .. } => inner.remedies(),
             Self::Sites(error) => remedy(error).into_iter().collect(),
             Self::Remedied { error, remedies } => {
                 remedy(error).iter().chain(remedies).cloned().collect()
@@ -416,6 +446,20 @@ impl Failure {
         match self {
             Self::NotRun(_) => self,
             other => Self::NotRun(Box::new(other)),
+        }
+    }
+
+    /// This failure, of an install whose `build` had finished. Wrap last:
+    /// what looks at the failure itself ([`Failure::with_remedy`], an
+    /// install's advice) does nothing to a wrapped one.
+    ///
+    /// # Arguments
+    ///
+    /// * `build` - The build
+    pub fn after_build(self, build: Built) -> Self {
+        Self::AfterBuild {
+            failure: Box::new(self),
+            build: Box::new(build),
         }
     }
 }
@@ -486,6 +530,9 @@ fn command_code(error: &apvm_core::Error, fallback: &'static str) -> &'static st
 struct JsonFailure<'a> {
     /// The failure.
     error: JsonError<'a>,
+    /// The build that had finished; left out without one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    build: Option<&'a Built>,
 }
 
 /// A failure in `--json` output.
@@ -531,6 +578,7 @@ pub fn error_document(
             message: message.into(),
             problems,
         },
+        build: None,
     })
 }
 
@@ -2059,6 +2107,52 @@ mod tests {
                 .map(|remedy| serde_json::json!({"kind": "hint", "message": remedy}))
                 .collect();
             assert_eq!(failure_notices(failure), serde_json::Value::Array(hints));
+        }
+    }
+
+    /// A build that finished.
+    fn a_build() -> Built {
+        let output = apvm_core::BuildOutput {
+            result: apvm_core::build::BuildResult::new(vec![], "/w".into(), "1".into(), vec![]),
+            resolved_ref: apvm_core::ResolvedRef {
+                input: "x".into(),
+                source: apvm_core::RefSource::Branch("x".into()),
+                git_ref: "x".into(),
+                commit_sha: None,
+                fork: None,
+            },
+            commit: "abc".into(),
+            commit_short: "abc".into(),
+            branch: "x".into(),
+            version_override: None,
+            local: None,
+            from_repo: None,
+        };
+        Built::new("imagify", &output, |_| false)
+    }
+
+    #[test]
+    fn a_failure_after_a_build_only_adds_the_build_to_its_document() {
+        let failures: [fn() -> Failure; 4] = [
+            || not_found(EntityKind::Site, "x"),
+            || name_flags(refused_server(), &[]),
+            || Failure::ConfirmationRequired("pass -y".into()),
+            || Failure::Usage("no".into()).refused(),
+        ];
+        for failure in failures {
+            let (plain, after) = (failure(), failure().after_build(a_build()));
+            assert_eq!(after.to_string(), plain.to_string());
+            assert_eq!(after.code(), plain.code());
+            assert_eq!(after.exit_code(), plain.exit_code());
+            assert!(!after.is_silent() && !after.reported());
+            let document = |failure: &Failure| -> Value {
+                serde_json::from_str(&failure.to_json().expect("JSON")).expect("JSON")
+            };
+            let (plain_document, mut document) = (document(&plain), document(&after));
+            assert_eq!(document["build"]["plugin"], "imagify");
+            document.as_object_mut().expect("fields").remove("build");
+            assert_eq!(document, plain_document);
+            assert_eq!(failure_notices(after), failure_notices(plain));
         }
     }
 

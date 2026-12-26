@@ -48,5 +48,17 @@
   ],
   "failed": [],
   "warnings": [],
-  "log": "<HOME>/.apvm/logs/sites/<LOG-TIME>-install.log"
+  "log": "<HOME>/.apvm/logs/sites/<LOG-TIME>-install.log",
+  "packages": [
+    {
+      "plugin": "alpha",
+      "variant": null,
+      "variant_known": null,
+      "version": "1.0",
+      "file": "<LAB>/zips/alpha.zip",
+      "source": "zip"
+    }
+  ],
+  "source": null,
+  "build": null
 }

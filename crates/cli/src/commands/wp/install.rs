@@ -28,7 +28,9 @@
 //! Each zip is inspected locally first (plan §6.10: one plugin folder, its
 //! headers, its variant; a refused zip stops the command, nothing
 //! reached) and listed with its slug, variant and version (text; with
-//! `--json` its warnings join the document's `warnings`); the run log
+//! `--json` its warnings join the document's `warnings`, and the plan and
+//! result end with the packages, the build's source and the build:
+//! [`json`]); the run log
 //! records each package (file, slug, variant, version, size, SHA-256). Per site, under
 //! its lock, every package is uploaded to a private staging directory and
 //! verified (SHA-256, or size with a warning) before the site's first
@@ -60,6 +62,7 @@ use crate::commands::build::{OriginArgs, SourceArgs, local};
 use crate::commands::inventory::{Console, Failure, FlagMap, Terminal, table};
 
 pub mod build;
+pub mod json;
 
 /// Where the library places refused package sources (`sources[i]`), as
 /// `wp install`'s flags ([`name_flags`](crate::commands::inventory::name_flags)).
@@ -511,7 +514,7 @@ fn show_packages(packages: &[PluginPackage], json: bool, console: &mut Console<'
         return;
     }
     for warning in package_warnings(packages) {
-        console.warn(&format!("{}: {}", warning.file, warning.message));
+        console.warn(&warning.line());
     }
 }
 
@@ -535,14 +538,7 @@ fn run_notes(packages: &[PluginPackage]) -> RunNotes {
             )
         })
         .collect();
-    let warnings = package_warnings(packages)
-        .into_iter()
-        .map(|warning| RunWarning {
-            kind: warning.kind,
-            file: Some(warning.file),
-            message: warning.message,
-        })
-        .collect();
+    let warnings = package_warnings(packages);
     RunNotes { warnings, log }
 }
 
@@ -567,13 +563,13 @@ fn packages_text(packages: &[PluginPackage]) -> String {
         .collect();
     let mut text = format!("Packages\n{}", table("  ", &rows));
     for warning in package_warnings(packages) {
-        text.push_str(&format!("  warn: {}: {}\n", warning.file, warning.message));
+        text.push_str(&format!("  warn: {}\n", warning.line()));
     }
     text.push('\n');
     text
 }
 
-/// The zip's path as given, escaped.
+/// The zip's path as given, escaped: for a terminal.
 ///
 /// # Arguments
 ///
@@ -582,30 +578,20 @@ fn file_text(package: &PluginPackage) -> String {
     printable(&package.path().display().to_string())
 }
 
-/// A package warning, as shown (escaped).
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ShownWarning {
-    /// Its stable kind ([`words::package_warning_kind`]).
-    kind: &'static str,
-    /// The zip's path, as given.
-    file: String,
-    /// In words (the library quotes and escapes entry names).
-    message: String,
-}
-
-/// Every package warning, in package order.
+/// Every package warning, in package order. The library quotes and escapes
+/// the entry names in its words.
 ///
 /// # Arguments
 ///
 /// * `packages` - The inspected zips
-fn package_warnings(packages: &[PluginPackage]) -> Vec<ShownWarning> {
+fn package_warnings(packages: &[PluginPackage]) -> Vec<RunWarning> {
     packages
         .iter()
         .flat_map(|package| {
-            let file = file_text(package);
-            package.warnings().iter().map(move |warning| ShownWarning {
+            let file = package.path().display().to_string();
+            package.warnings().iter().map(move |warning| RunWarning {
                 kind: words::package_warning_kind(warning),
-                file: file.clone(),
+                file: Some(file.clone()),
                 message: printable(&warning.to_string()),
             })
         })

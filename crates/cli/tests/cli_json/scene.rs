@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Output, Stdio};
+use std::process::{Command, Output, Stdio};
 
 use crate::common::{APVM, Sandbox, assert_exit};
 use crate::lab::{Lab, fake, id};
@@ -109,19 +109,18 @@ impl Scene {
         found
     }
 
-    /// Run `apvm <args>`, a [`Self::named`] path in an argument (`<LAB>/x`)
-    /// replaced by the real one.
+    /// `apvm <args>`, ready to run, a [`Self::named`] path in an argument
+    /// (`<LAB>/x`) replaced by the real one.
     ///
     /// # Arguments
     ///
     /// * `command` - The command `args` run (`cache info`), which decides
     ///   the binary, see [`SELF_CHANGING`]
     /// * `args` - All the arguments, `command` included
-    /// * `stderr` - Whether stderr has a reader
     ///
     /// `<SCRATCH>/bin` comes first on its `PATH`: a scene puts stand-ins for
     /// the tools of a build there.
-    pub fn run(&self, command: &str, args: &[&str], stderr: Stderr) -> Output {
+    pub fn command(&self, command: &str, args: &[&str]) -> Command {
         let sandbox = self.sandbox();
         let mut run = sandbox.command_for(&self.binary(command));
         let tools = sandbox.scratch().join("bin");
@@ -130,8 +129,19 @@ impl Scene {
             // Nothing listens there, so a download by reqwest fails. Not a
             // guard for all: octocrab (GitHub's API) ignores it, hence
             // `NEEDS_NETWORK` in `proof.rs`.
-            .env("HTTPS_PROXY", "http://127.0.0.1:9")
-            .stdin(Stdio::null())
+            .env("HTTPS_PROXY", "http://127.0.0.1:9");
+        run
+    }
+
+    /// Run [`Self::command`] with nobody to ask.
+    ///
+    /// # Arguments
+    ///
+    /// * `command`, `args` - As there
+    /// * `stderr` - Whether stderr has a reader
+    pub fn run(&self, command: &str, args: &[&str], stderr: Stderr) -> Output {
+        let mut run = self.command(command, args);
+        run.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(match stderr {
                 Stderr::Open => Stdio::piped(),

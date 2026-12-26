@@ -143,9 +143,16 @@ fn packaged_by(script: &str) -> Option<Scene> {
     Some(scene)
 }
 
+/// A packaging script that writes the file `zip`. The bytes are in the
+/// script, as a test machine may have no tool to make a zip.
+pub fn script_of(zip: &[u8]) -> String {
+    let bytes: String = zip.iter().map(|byte| format!("\\{byte:03o}")).collect();
+    format!("mkdir -p generatedpackages && printf '{bytes}' > \"generatedpackages/$1\"\n")
+}
+
 /// Make [`repository`] and the tools of its build in `scene`, with `script`
 /// to package it.
-fn add_repository(scene: &Scene, script: &str) {
+pub fn add_repository(scene: &Scene, script: &str) {
     scene.without_gh();
     let tools = scene.sandbox().scratch().join("bin");
     for tool in ["composer", "npm", "curl", "rsync", "zip"] {
@@ -205,7 +212,7 @@ fn trusted<'a>(more: &[&'a str]) -> Vec<&'a str> {
 }
 
 /// The messages of the notices of `kind` in `document`.
-fn told(document: &Value, kind: &str) -> Vec<String> {
+pub fn told(document: &Value, kind: &str) -> Vec<String> {
     let notices = document["notices"].as_array().cloned().unwrap_or_default();
     let of_kind = notices.iter().filter(|notice| notice["kind"] == kind);
     of_kind

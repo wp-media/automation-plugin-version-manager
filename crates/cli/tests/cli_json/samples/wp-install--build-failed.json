@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "error": {
+    "code": "build_failed",
+    "message": "Build error: Command 'bash bin/build-zip.sh \"imagify-1.0.zip\"' failed with exit code Some(3): cannot pack\n",
+    "problems": []
+  },
+  "notices": [
+    {
+      "kind": "reference",
+      "message": "branch 'develop' @ 153aed3 (local: <SCRATCH>/repo)"
+    },
+    {
+      "kind": "build",
+      "message": "Overrode imagify.php version 1.2.3 → 1.0 (Version: header, IMAGIFY_VERSION) to match the requested --ver"
+    },
+    {
+      "kind": "run_log",
+      "message": "<HOME>/.apvm/logs/sites/<LOG-TIME>-install.log"
+    }
+  ]
+}
