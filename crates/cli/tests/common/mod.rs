@@ -230,6 +230,19 @@ impl Sandbox {
     }
 }
 
+/// A `git` for a test's own repository in `dir`: neither the repository this
+/// process may be running for (a hook in a linked worktree gets its `GIT_DIR`)
+/// nor this machine's settings (signing, …) reach it.
+pub fn git_in(dir: &Path) -> Command {
+    let mut git = apvm_core::git::command();
+    git.current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CONFIG_PARAMETERS");
+    git
+}
+
 /// Write `input` to a child's stdin, treating a closed pipe as "not read".
 ///
 /// A child may legitimately exit without reading its input (e.g. `apvm`

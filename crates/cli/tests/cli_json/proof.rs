@@ -343,7 +343,7 @@ mod tests {
         assert!(!runs_when_pending(&row(Proof::Pending { args: &[] })));
         assert!(runs_when_pending(&pending("x", &[])));
         // Pending is told from the source: `list` never refuses `--json`.
-        assert!(refuses_in_source("build"));
+        assert!(refuses_in_source("update"));
         assert!(!refuses_in_source("list"));
     }
 

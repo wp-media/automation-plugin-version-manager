@@ -49,7 +49,9 @@ of the inventory's reads.
   (`confirmation_required`, `not_approved`). This includes `cache clear` and
   `uninstall`, which in text mode read a piped answer.
 - A stored token is always masked, and the documents of a failed `config`
-  command never repeat what was typed.
+  command never repeat what was typed. In what a build's command printed,
+  `[REDACTED]` replaces apvm's GitHub token and the values of the credential
+  variables (`GITHUB_TOKEN`, `NPM_TOKEN`, …), in the text output too.
 
 Limits:
 
@@ -109,7 +111,7 @@ Per `wp` command: [all exit codes](sites.md#all-exit-codes).
 | `invalid_input` | arguments, unknown plugin or git reference, an unusable `--repo` or `--from-repo`, a private repository without a token, an unusable GitHub token, config file not readable or not valid, no home directory |
 | `confirmation_required` | a question, no terminal and no `-y` |
 | `not_approved` | the code to build was not approved |
-| `build_failed`, `build_timed_out` | the build failed, or passed its time limit |
+| `build_failed`, `build_timed_out` | the build failed (an unusable output directory included), or passed its time limit |
 | `cache_failed`, `config_failed`, `skill_failed`, `update_failed`, `uninstall_failed` | any other failure of that command |
 | `internal_error` | should not happen |
 
@@ -157,9 +159,11 @@ there is no report (`error`, `aborted`).
              fork: {head_repo: str|null, head_label: str|null, trusted_owner: bool}|null},
  commit: str|null, commit_short: str|null, branch, version,
  version_override: {file, from, to, sites: [str]}|null,
- variants: [id], output_dir: str|null,
- artifacts: [{variant: id|null, filename, path, size, origin: "built"|"cache"|"downloaded"}],
- local: {repo_dir, uncommitted: bool}|null, from_repo: "owner/repo"|null}
+ variants: [id],
+ artifacts: [{variant: id|null, filename, path: str|null, size,
+              origin: "built"|"cache"|"downloaded"}],
+ local: {repo_dir, uncommitted: bool}|null, from_repo: "owner/repo"|null,
+ output_dir: str|null}
 ```
 
 - `input` is the reference as typed, trimmed and without the `#` of `#123`.
@@ -173,7 +177,8 @@ there is no report (`error`, `aborted`).
   version, or artifacts from the cache.
 - `variants` are those delivered; `[]`, and `variant: null`, for a plugin
   without variants.
-- With `--warm-cache`, `output_dir` is `null` and the paths are in the cache.
+- With `--warm-cache`, `output_dir` is `null` and each `path` is in the cache,
+  or `null` when the file could not be cached (exit 0; a `build` notice says why).
 - `local` is set with `--repo`, `from_repo` with `--from-repo`.
 
 ## list and info

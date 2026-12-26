@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "operation": "warm_cache",
+  "plugin": "imagify",
+  "reference": {
+    "input": "branch:develop",
+    "kind": "branch",
+    "value": "develop",
+    "description": "branch 'develop'",
+    "fork": null
+  },
+  "commit": "4cb2e9d8cf6d54b806a0e6688679cebae826b265",
+  "commit_short": "4cb2e9d",
+  "branch": "develop",
+  "version": "1.2.3",
+  "version_override": null,
+  "variants": [],
+  "artifacts": [
+    {
+      "variant": null,
+      "filename": "imagify-1.2.3.zip",
+      "path": "<CACHE>/imagify/commits/1.2.3/4cb2e9d/imagify-1.2.3.zip",
+      "size": 9,
+      "origin": "built"
+    }
+  ],
+  "local": null,
+  "from_repo": null,
+  "output_dir": null,
+  "notices": [
+    {
+      "kind": "output_ignored",
+      "message": "output directory '<SCRATCH>/out' is ignored with --warm-cache (nothing is delivered)"
+    }
+  ]
+}

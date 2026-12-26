@@ -8,9 +8,12 @@
 //! or passes `--trust-fork`. `--repo` builds from a local clone ([`local`]),
 //! `--from-repo` from another GitHub repository ([`from_repo`]). `--timeout`
 //! and `--step-timeout` limit how long it may take ([`BuildArgs::limits`]).
+//! Text and `--json` ([`json`]) share the whole run ([`BuildArgs::run`]);
+//! only where it is shown ([`View`]) and what follows it differ.
 
 pub(crate) mod approval;
 pub(crate) mod from_repo;
+pub(crate) mod json;
 pub(crate) mod local;
 
 use std::path::PathBuf;
@@ -29,11 +32,12 @@ use apvm_core::{
 use apvm_sites::printable;
 
 use super::inventory::{Console, Failure};
-use super::json::{Reply, not_yet};
+use super::json::Reply;
 use crate::color::{self, Color};
 use crate::status;
 
 pub use approval::BuildFailure;
+use json::BuildNotes;
 
 /// The longest time limit `--timeout` and `--step-timeout` take, in seconds:
 /// 24 h, as good as none.
@@ -292,6 +296,64 @@ struct Job {
     limits: BuildLimits,
 }
 
+/// How a run of `apvm build` is shown.
+#[derive(Clone)]
+struct View {
+    /// `--verbose`: every event on stderr instead of a spinner.
+    verbose: bool,
+    /// With `--json`, keeps what the document's notices will hold; `None`
+    /// for text.
+    notes: Option<BuildNotes>,
+}
+
+impl View {
+    /// Print a line of the run's text: on stdout, or on stderr with `--json`
+    /// (stdout holds only the document).
+    ///
+    /// # Arguments
+    ///
+    /// * `line` - The line, without its end (empty for a blank line)
+    ///
+    /// # Panics
+    ///
+    /// When stdout is closed, as `println!` does ([`crate::broken_pipe::run`]
+    /// ends the command then); with `--json`, as [`status::print_line`].
+    fn say(&self, line: &str) {
+        if self.notes.is_some() {
+            status::print_line(line);
+        } else {
+            println!("{line}");
+        }
+    }
+
+    /// Tell on stderr that an argument has no effect, and keep it for the
+    /// document.
+    ///
+    /// # Arguments
+    ///
+    /// * `label` - What the line starts with (`Warning`)
+    /// * `kind` - The notice's stable kind (`variants_ignored`)
+    /// * `message` - What is ignored and why
+    fn ignored(&self, label: &str, kind: &'static str, message: &str) {
+        status::print_line(&format!("{label}: {message}"));
+        if let Some(notes) = &self.notes {
+            notes.add(kind, message);
+        }
+    }
+
+    /// Keep what the document needs of a build event that is shown.
+    ///
+    /// # Arguments
+    ///
+    /// * `event` - The build's event
+    /// * `suffix` - What follows the resolved reference ([`reference_suffix`])
+    fn keep(&self, event: &BuildEvent, suffix: &str) {
+        if let Some(notes) = &self.notes {
+            notes.keep(event, suffix);
+        }
+    }
+}
+
 /// What to build: the source arguments `apvm build` and `apvm wp install
 /// <PLUGIN> <GIT_REF>` share (plan §5.4).
 #[derive(Args, Debug, Clone, PartialEq, Eq)]
@@ -397,93 +459,164 @@ impl BuildArgs {
         self.output != std::path::Path::new(".")
     }
 
-    /// The command's `--json` answer. Not made yet: refused ([`not_yet`]).
+    /// The command's `--json` answer ([`json::reply`]).
     ///
     /// # Arguments
     ///
-    /// * `_apvm` - The apvm instance
-    /// * `_verbose` - `--verbose`: the build's commands and output on stderr
-    /// * `_console` - The run's console (`main`'s): notices for the document
+    /// * `apvm` - The apvm instance
+    /// * `verbose` - `--verbose`: the build's commands and output on stderr
+    /// * `console` - The run's console (`main`'s): notices for the document
     ///
     /// # Errors
     ///
-    /// The refusal.
+    /// Those of [`json::reply`].
     pub async fn reply(
         &self,
-        _apvm: &Apvm,
-        _verbose: bool,
-        _console: &mut Console<'_>,
+        apvm: &Apvm,
+        verbose: bool,
+        console: &mut Console<'_>,
     ) -> std::result::Result<Reply, Failure> {
-        Err(not_yet("build"))
+        json::reply(self, apvm, verbose, &mut approval::ask_on_terminal, console).await
     }
 
-    /// Execute the build command.
-    ///
-    /// In normal mode, displays a spinner with step descriptions.
-    /// In verbose mode (`-v`), prints full command details and output.
-    /// A fork PR or an untrusted `--repo` clone is asked about first
-    /// ([`approval::run_approved`]).
+    /// Execute the build command, for text output: [`run`](Self::run), then
+    /// the results summary, which differs for a build and a cache warm.
     ///
     /// # Errors
     ///
-    /// [`BuildFailure::NotApproved`] when untrusted code was not approved;
-    /// [`BuildFailure::Core`] for any core error (an unusable `--repo`
-    /// among them, before anything is printed).
+    /// Those of [`run`](Self::run).
     pub async fn execute(
         &self,
         apvm: &Apvm,
         verbose: bool,
     ) -> std::result::Result<(), BuildFailure> {
-        // 1. Look up the project to access builder defaults
+        let view = View {
+            verbose,
+            notes: None,
+        };
+        let (_, result) = self
+            .run(apvm, &view, &mut approval::ask_on_terminal)
+            .await?;
+        if self.warm_cache {
+            Self::print_warm_summary(&result);
+        } else {
+            Self::print_build_summary(&result);
+        }
+        Ok(())
+    }
+
+    /// Build, or warm the cache, with everything shown before the results:
+    /// ignored arguments, the header, the progress and the resolved
+    /// reference ([`attempt`](Self::attempt)), then a blank line.
+    ///
+    /// A fork PR or an untrusted `--repo` clone is asked about first
+    /// ([`approval::run_approved`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `apvm` - The apvm instance
+    /// * `view` - How it is shown
+    /// * `ask` - Asks whether untrusted code may be built
+    ///
+    /// # Returns
+    ///
+    /// What was asked for, and what the build delivered.
+    ///
+    /// # Errors
+    ///
+    /// [`BuildFailure::NotApproved`] when untrusted code was not approved;
+    /// [`BuildFailure::Core`] for any core error (an unknown plugin and an
+    /// unusable `--repo` before anything is printed).
+    async fn run(
+        &self,
+        apvm: &Apvm,
+        view: &View,
+        ask: approval::Ask<'_>,
+    ) -> std::result::Result<(Job, apvm_core::BuildOutput), BuildFailure> {
         let project = apvm.registry.get(&self.plugin)?;
         let builder = project.builder.as_ref();
-
-        // 1b. `--repo`: its work-tree root, shown in the Reference line and
-        //     built as is (a parent repository found from a subdirectory is
-        //     therefore visible).
+        // `--repo`: its work-tree root, shown in the Reference line and
+        // built as is (a parent repository found from a subdirectory is
+        // therefore visible).
         let local = local::open_origin(&self.origin).await?;
-
-        // 2. What to build: version, variants, output and ref (`job`).
         let job = self.job(builder, local);
+        self.announce(builder, &job, view);
 
-        // 3. Flag parameters the plugin ignores. Captured as bools (not just
-        //    warnings) so the header below can skip echoing a value that
-        //    will not be honored.
+        let registry = approval::registry_name(project);
+        let result = approval::run_approved(
+            self.origin.trust_fork,
+            &registry,
+            ask,
+            |approval, show_reference| self.attempt(apvm, &job, approval, view, show_reference),
+        )
+        .await?;
+        // Separates the live/header area from what follows.
+        view.say("");
+        Ok((job, result))
+    }
+
+    /// Show what is about to be done: first the arguments the plugin or
+    /// `--warm-cache` ignores, then the header, without them.
+    ///
+    /// The resolved reference (branch/tag/commit/PR/release) is not known
+    /// yet: the build prints it once it is, below this header and above the
+    /// spinner ([`BuildEvent::ReferenceResolved`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `builder` - The plugin's builder
+    /// * `job` - What is built
+    /// * `view` - Where it is shown
+    fn announce(&self, builder: &dyn apvm_core::build::plugins::Builder, job: &Job, view: &View) {
+        // Captured as bools (not just warnings) so the header can skip
+        // echoing a value that will not be honored.
         let version_ignored = self.version_ignored(builder);
         if version_ignored {
-            status::print_line(&format!(
-                "Warning: --ver ignored for '{}' (version is embedded in source)",
-                self.plugin
-            ));
+            view.ignored(
+                "Warning",
+                "version_ignored",
+                &format!(
+                    "--ver ignored for '{}' (version is embedded in source)",
+                    self.plugin
+                ),
+            );
         }
         let variants_ignored = self.variants_ignored(builder);
         if variants_ignored {
-            status::print_line(&format!(
-                "Warning: --variants ignored for '{}' (single-variant plugin)",
-                self.plugin
-            ));
+            view.ignored(
+                "Warning",
+                "variants_ignored",
+                &format!(
+                    "--variants ignored for '{}' (single-variant plugin)",
+                    self.plugin
+                ),
+            );
         }
         // Warming delivers nothing, so an explicitly passed output directory
         // is accepted but ignored — flagged with a warning rather than
         // rejected outright.
         if self.warm_cache && self.output_was_explicit() {
-            status::print_line(&format!(
-                "Note: output directory '{}' is ignored with --warm-cache (nothing is delivered)",
-                printable(&self.output.to_string_lossy())
-            ));
+            view.ignored(
+                "Note",
+                "output_ignored",
+                &format!(
+                    "output directory '{}' is ignored with --warm-cache (nothing is delivered)",
+                    printable(&self.output.to_string_lossy())
+                ),
+            );
         }
 
-        // 4. Show what we're doing. Typed values are shown cut and escaped
-        //    (the reference is not resolved yet, the variants not checked).
+        // Typed values are shown cut and escaped (the reference is not
+        // resolved yet, the variants not checked).
         let shown_ref = apvm_core::git::shown_ref(&job.git_ref);
         if self.warm_cache {
-            println!("Warming cache for {} from {shown_ref}", self.plugin);
+            view.say(&format!(
+                "Warming cache for {} from {shown_ref}",
+                self.plugin
+            ));
         } else {
-            println!("Building {} from {shown_ref}", self.plugin);
+            view.say(&format!("Building {} from {shown_ref}", self.plugin));
         }
-        // Only echo parameters that will actually be honored — one that was
-        // just flagged as ignored above must not then appear here as if it
-        // were in effect.
         if let Some(ref v) = job.version
             && !version_ignored
         {
@@ -491,7 +624,7 @@ impl BuildArgs {
             // or terminal escape in `--ver` must not forge output lines or drive
             // the TTY, nor a huge value flood it. Identity for every accepted
             // version (at most 64 safe characters).
-            println!("  Version: {}", apvm_sites::printable_clipped(v));
+            view.say(&format!("  Version: {}", apvm_sites::printable_clipped(v)));
         }
         if !job.variants.is_empty() && !variants_ignored {
             let shown: Vec<String> = job
@@ -499,36 +632,15 @@ impl BuildArgs {
                 .iter()
                 .map(|variant| apvm_sites::printable_clipped(variant))
                 .collect();
-            println!("  Variants: {}", shown.join(", "));
+            view.say(&format!("  Variants: {}", shown.join(", ")));
         }
         // Warming has no output directory to report.
         if !self.warm_cache {
-            println!("  Output: {}", printable(&job.output_dir.to_string_lossy()));
+            view.say(&format!(
+                "  Output: {}",
+                printable(&job.output_dir.to_string_lossy())
+            ));
         }
-        // The resolved reference (branch/tag/commit/PR/release) is printed once
-        // it is known — inside the build, via the ReferenceResolved event — so
-        // it joins this header block above the spinner (with the `--repo`
-        // root). A blank line is emitted before the results summary instead.
-
-        let registry = approval::registry_name(project);
-        let result = approval::run_approved(
-            self.origin.trust_fork,
-            &registry,
-            &mut approval::ask_on_terminal,
-            |approval, show_reference| self.attempt(apvm, &job, approval, verbose, show_reference),
-        )
-        .await?;
-
-        // 5. Show results. A blank line separates the live/header area from
-        //     the summary, which differs for a build vs. a cache warm.
-        println!();
-        if self.warm_cache {
-            Self::print_warm_summary(&result);
-        } else {
-            Self::print_build_summary(&result);
-        }
-
-        Ok(())
     }
 
     /// What this run builds, the same way for registry, `--repo` and
@@ -591,7 +703,7 @@ impl BuildArgs {
     /// * `apvm` - The APVM instance
     /// * `job` - What to build
     /// * `approval` - The approval of untrusted code
-    /// * `verbose` - Whether `--verbose` was passed
+    /// * `view` - How it is shown
     /// * `show_reference` - Whether to print the resolved reference (`false`
     ///   on a retry: the first attempt already printed it)
     ///
@@ -603,17 +715,19 @@ impl BuildArgs {
         apvm: &Apvm,
         job: &Job,
         approval: ForkApproval,
-        verbose: bool,
+        view: &View,
         show_reference: bool,
     ) -> Result<apvm_core::BuildOutput> {
         let shown = move |event: &BuildEvent| {
             show_reference || !matches!(event, BuildEvent::ReferenceResolved { .. })
         };
         let suffix = reference_suffix(job.local.as_ref(), job.from_repo.as_ref());
-        if verbose {
+        let view = view.clone();
+        if view.verbose {
             // Verbose mode: print everything, no spinner
             let reporter = ClosureReporter::new(move |event: &BuildEvent| {
                 if shown(event) {
+                    view.keep(event, &suffix);
                     verbose_event(event, &suffix);
                 }
             });
@@ -627,8 +741,9 @@ impl BuildArgs {
             let sp = spinner.clone();
             move |event: &BuildEvent| {
                 if shown(event) {
+                    view.keep(event, &suffix);
                     spinner_event(&sp, event, &|line| {
-                        println!("{}", spinner_reference(line, &suffix))
+                        view.say(&spinner_reference(line, &suffix))
                     });
                 }
             }
