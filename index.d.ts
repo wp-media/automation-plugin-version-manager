@@ -154,8 +154,9 @@ export declare class Apvm {
    *
    * Returns `null` if no token is available.
    *
-   * Possible values: `"config file"`, `"GITHUB_TOKEN"`, `"GH_TOKEN"`,
-   * `"gh auth token"`, `"gh config"`.
+   * Possible values: `"config file"` (the `githubToken` option; apvm's own
+   * config file is never read here), `"GITHUB_TOKEN env"`,
+   * `"GH_TOKEN env"`, `"gh auth token"`, `"gh config file"`.
    *
    * # TypeScript
    *
