@@ -7,6 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::commands::deadline::{BuildLimits, step, within};
 use crate::{Error, Result};
 
 mod clone;
@@ -98,6 +99,29 @@ impl LocalRepo {
         Ok(Self {
             root: top_level(&abs).await?,
         })
+    }
+
+    /// [`Self::open`], stopped at `limits`: a directory on a dead network
+    /// mount answers neither `git` nor a plain read.
+    ///
+    /// A `git` that is stopped is killed. A read of the directory cannot be
+    /// interrupted: it goes on in a blocking thread, which dropping the
+    /// runtime waits for (`Runtime::shutdown_timeout` does not).
+    ///
+    /// # Arguments
+    /// * `path` - As for [`Self::open`].
+    /// * `limits` - The limits of the build to come. Opening is one step of
+    ///   it (`resolve the reference`), and may take no longer than the whole
+    ///   build either.
+    ///
+    /// # Errors
+    /// * [`Error::BuildTimedOut`] - a limit was reached.
+    /// * [`Error::Config`] - a limit is zero.
+    /// * Those of [`Self::open`].
+    pub async fn open_within(path: &Path, limits: BuildLimits) -> Result<Self> {
+        limits.check()?;
+        let open = within(limits.step, Some(step::RESOLVE), Self::open(path));
+        within(limits.build, None, open).await
     }
 
     /// The absolute work-tree root (valid UTF-8).
@@ -431,6 +455,59 @@ mod tests {
         match LocalRepo::open(path).await {
             Err(Error::LocalRepo { reason, .. }) => reason,
             other => panic!("expected Error::LocalRepo, got {other:?}"),
+        }
+    }
+
+    const HOUR: std::time::Duration = std::time::Duration::from_secs(3600);
+
+    /// The limits of a build and of its steps, in hours.
+    fn limits(build: u32, step: u32) -> BuildLimits {
+        BuildLimits {
+            build: Some(HOUR * build),
+            step: Some(HOUR * step),
+        }
+    }
+
+    /// The clock moves instead of the test waiting, so the real `git` (or the
+    /// read of the directory before it) is what is too late, on every system.
+    #[tokio::test(start_paused = true)]
+    async fn opening_is_stopped_at_whichever_limit_comes_first() {
+        let dir = repo();
+        for (limits, stopped) in [
+            (limits(2, 1), Some("resolve the reference")),
+            (limits(1, 2), None),
+        ] {
+            let mut opening = std::pin::pin!(LocalRepo::open_within(dir.path(), limits));
+            let first =
+                std::future::poll_fn(|cx| std::task::Poll::Ready(opening.as_mut().poll(cx)));
+            assert!(first.await.is_pending());
+            tokio::time::advance(HOUR).await;
+            let Err(Error::BuildTimedOut { limit, step }) = opening.await else {
+                panic!("not stopped");
+            };
+            assert_eq!((limit, step.as_deref()), (HOUR, stopped));
+        }
+    }
+
+    #[tokio::test]
+    async fn within_its_limits_opening_ends_as_without_them() {
+        let dir = repo();
+        let opened = LocalRepo::open_within(dir.path(), limits(1, 1)).await;
+        assert_eq!(
+            opened.expect("open"),
+            LocalRepo::open(dir.path()).await.expect("open")
+        );
+
+        let missing = dir.path().join("missing");
+        let err = LocalRepo::open_within(&missing, limits(1, 1)).await;
+        assert!(matches!(err, Err(Error::LocalRepo { .. })), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_limit_of_zero_is_refused_before_anything_is_opened() {
+        for zero in [limits(0, 1), limits(1, 0)] {
+            let err = LocalRepo::open_within(Path::new("missing"), zero).await;
+            assert!(matches!(err, Err(Error::Config(_))), "{err:?}");
         }
     }
 

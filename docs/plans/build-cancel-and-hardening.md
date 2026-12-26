@@ -47,7 +47,7 @@ Status: **released** in **3.6.0** (2026-12-26), with [json-output](json-output.m
 | Interrupting synchronous work (delivery, zip creation, builder hooks) | A stop is noticed only once it returns | No plan |
 | A limit in the sync `Apvm::new` and `Apvm::new_empty` with no cache yet and its lock held | They wait (documented) | Use `Apvm::new_async` |
 | `signal`/`timeoutMs` on `buildFrom*` and `downloadRelease` | Use `build()` | No plan |
-| A limit for opening the `--repo` clone (`build`, `wp install`) | A `git` that hangs there (e.g. a dead network mount) hangs apvm | [3.7.0](3.7.0-build-dedup.md) (P2.1) |
+| A limit for opening the `--repo` clone (`build`, `wp install`) | A `git` that hangs there (e.g. a dead network mount) hangs apvm | Done in [3.7.0](3.7.0-build-dedup.md) (P2.1): `LocalRepo::open_within` |
 | #3 duplicate parallel builds | Both still build in full | [3.7.0](3.7.0-build-dedup.md) |
 | #1 WP Rocket license in the zip | None | Needs decisions on key storage |
 | Protecting an old `config.json` nobody saves again | Keeps its mode | Release note |

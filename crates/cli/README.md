@@ -84,8 +84,8 @@ could see.
 ### Time limits
 
 A build (or a warm) that takes longer than 1 hour in all, or 30 minutes in one
-step (a lookup on GitHub, the clone, the checkout, a tool install, each build
-command, the downloads of a release), is stopped: `Error: The build was
+step (a lookup on GitHub, opening the `--repo` clone, the clone, the checkout, a
+tool install, each build command, the downloads of a release), is stopped: `Error: The build was
 stopped: step 'npm ci' did not finish within 30 min (raise it with
 --step-timeout <SECS>)`, or `… it did not finish within 1 h (raise it with
 --timeout <SECS>)`, exit 1. Both take whole seconds, at most 86400 (24 h); there is no
@@ -97,13 +97,15 @@ installed in time only warns. A build that was delivered is never reported as
 stopped: writing it to the cache afterwards has its own wait (60 s).
 
 Outside the limits: your answer to `[y/N]` (the build then starts with new
-limits), and what comes before the build starts: opening the `--repo` clone,
-asking `gh` for a token (at most 10 s) and, while no cache exists yet, waiting
-for its lock (at most 10 s). Time in which apvm is suspended
-(Ctrl+Z) counts.
+limits), and what comes before the build starts: asking `gh` for a token (at
+most 10 s) and, while no cache exists yet, waiting for its lock (at most 10 s).
+Opening the `--repo` clone comes before it too, so it does not use up the
+build's `--timeout`, but it is stopped at both limits (e.g. on a dead network
+mount: `step 'resolve the reference' did not finish within 30 min`). Time in
+which apvm is suspended (Ctrl+Z) counts.
 
-The build of `apvm wp install <PLUGIN> <GIT_REF>` has the default limits and no
-option for them. For one that needs longer, either
+The build of `apvm wp install <PLUGIN> <GIT_REF>`, opening its `--repo` clone
+included, has the default limits and no option for them. For one that needs longer, either
 
 - put it in the cache first, with the same `--variants` and `--ver`, then
   install: `apvm build <PLUGIN> <GIT_REF> --warm-cache --step-timeout <SECS>`;

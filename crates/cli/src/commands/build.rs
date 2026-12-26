@@ -169,9 +169,10 @@ pub struct BuildArgs {
     /// Counts until the artifacts are delivered (with `--warm-cache`: until
     /// they are cached), and starts anew once you approve untrusted code. Does
     /// not count: the time your answer takes, and what comes before the build
-    /// starts (opening the `--repo` clone; at most 10 s each for `gh` and for
-    /// the lock of a cache that does not exist yet). Counts: time in which apvm
-    /// is suspended (Ctrl+Z).
+    /// starts: opening the `--repo` clone (stopped when it alone takes this
+    /// long, or `--step-timeout`), and at most 10 s each for `gh` and for the
+    /// lock of a cache that does not exist yet. Counts: time in which apvm is
+    /// suspended (Ctrl+Z).
     // On `BuildArgs`, not on the arguments `apvm wp install` shares: an
     // install's build always has the default limits.
     #[arg(
@@ -185,10 +186,10 @@ pub struct BuildArgs {
     /// Stop the build when one of its steps takes longer than this, in seconds
     /// (at most 86400: 24 h)
     ///
-    /// A step is a lookup on GitHub, the clone, the checkout, each tool
-    /// install or build command, or the downloads of a release. `--timeout`
-    /// still ends the whole build: raise both for a step that needs longer
-    /// than that.
+    /// A step is a lookup on GitHub, opening the `--repo` clone, the clone,
+    /// the checkout, each tool install or build command, or the downloads of a
+    /// release. `--timeout` still ends the whole build: raise both for a step
+    /// that needs longer than that.
     #[arg(
         long,
         value_name = "SECS",
@@ -541,7 +542,7 @@ impl BuildArgs {
         // `--repo`: its work-tree root, shown in the Reference line and
         // built as is (a parent repository found from a subdirectory is
         // therefore visible).
-        let local = local::open_origin(&self.origin).await?;
+        let local = local::open_origin(&self.origin, self.limits()).await?;
         let job = self.job(builder, local);
         self.announce(builder, &job, view);
 

@@ -5,6 +5,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
+use apvm_process::test_support::stops_soon;
 use serde_json::Value;
 
 use crate::common::{assert_exit, git_in, stderr, stdout};
@@ -388,6 +389,64 @@ fn a_build_stopped_at_a_limit_says_how_to_raise_it() {
         "{errors}"
     );
     assert_eq!(last[1], advice, "{errors}");
+}
+
+/// [`repository`], with a `git` that never answers (it gives up after half a
+/// minute, so that a test without a limit fails). It records its process and
+/// the one it starts in `<SCRATCH>/pids`.
+fn unanswered() -> Option<Scene> {
+    let scene = repository()?;
+    let scratch = scene.sandbox().scratch();
+    let pids = scratch.join("pids");
+    let pids = pids.display();
+    let script =
+        format!("#!/bin/sh\necho $$ >> '{pids}'\nsleep 30 &\necho $! >> '{pids}'\nwait\nexit 1\n");
+    let git = scratch.join("bin/git");
+    fs::write(&git, script).expect("git");
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).expect("executable");
+    Some(scene)
+}
+
+/// Run a build of [`unanswered`] with a limit of 3 s set by `option`, and
+/// check that it ends as `stopped` says, with nothing of `git` left.
+fn check_unanswered(option: &str, stopped: &str, is_json: bool) {
+    let scene = unanswered().expect("scene");
+    let error = format!("Error: The build was stopped: {stopped}");
+    let raise = format!("{option} <SECS>");
+    let json_flag: &[&str] = if is_json { &["--json"] } else { &[] };
+    let args = trusted(&[&[option, "3"], json_flag].concat());
+
+    let out = scene.run("build", &args, Stderr::Open);
+
+    assert_exit(&out, 1);
+    if is_json {
+        let document = json(&out);
+        let advice = format!("advice: raise the limit with {raise}");
+        assert_eq!(document["error"]["code"], "build_timed_out");
+        assert_eq!(told(&document, "hint"), [&*advice]);
+        assert_eq!(stderr(&out), format!("{advice}\n{error}\n"));
+    } else {
+        assert_eq!(stdout(&out), "", "nothing was started");
+        assert_eq!(stderr(&out), format!("{error} (raise it with {raise})\n"));
+    }
+    let pids = fs::read_to_string(scene.sandbox().scratch().join("pids")).expect("pids");
+    let pids: Vec<&str> = pids.lines().collect();
+    assert_eq!(pids.len(), 2, "one git, and the process it started");
+    assert!(pids.iter().all(|pid| stops_soon(pid)), "{pids:?} go on");
+}
+
+#[test]
+fn a_clone_that_cannot_be_opened_in_time_ends_the_build_and_its_processes() {
+    let step = "step 'resolve the reference' did not finish within 3 s";
+    let build = "it did not finish within 3 s";
+    // Each waits for its limit: at the same time.
+    std::thread::scope(|scope| {
+        for (option, stopped) in [("--step-timeout", step), ("--timeout", build)] {
+            for is_json in [false, true] {
+                scope.spawn(move || check_unanswered(option, stopped, is_json));
+            }
+        }
+    });
 }
 
 /// Prints every token it can find on stderr and fails: those of the

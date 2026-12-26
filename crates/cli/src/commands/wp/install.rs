@@ -48,7 +48,7 @@
 use std::path::{Path, PathBuf};
 
 use apvm_core::projects::ProjectRegistry;
-use apvm_core::{BuildPackageRequest, LocalSource};
+use apvm_core::{BuildLimits, BuildPackageRequest, LocalSource};
 use apvm_sites::ops::model::{Activation, IfInstalled, OperationRequest, PackageSource};
 use apvm_sites::ops::{staging, words};
 use apvm_sites::{PluginPackage, printable};
@@ -306,9 +306,11 @@ impl InstallArgs {
     ///
     /// [`Failure::Core`]: [`apvm_core::Error::LocalRepo`]
     /// (`invalid_input`) for a path that is no usable repository;
-    /// [`apvm_core::Error::Git`] when `git` can't be run.
+    /// [`apvm_core::Error::Git`] when `git` can't be run;
+    /// [`apvm_core::Error::BuildTimedOut`] (`build_timed_out`) at a build's
+    /// default limits, the only ones an install has.
     async fn local_source(&self) -> Result<Option<LocalSource>, Failure> {
-        let origin = local::open_origin(&self.origin).await?;
+        let origin = local::open_origin(&self.origin, BuildLimits::default()).await?;
         Ok(origin.as_ref().map(local::source))
     }
 

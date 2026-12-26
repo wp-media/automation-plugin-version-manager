@@ -1443,3 +1443,50 @@ fn a_json_result_holds_the_ownership_advice_its_fields_only_imply() {
     let document = document_of(&ran_json(switch().0, &shop(), report));
     assert_eq!(document["notices"], expected, "{document}");
 }
+
+#[test]
+fn a_clone_not_opened_in_time_is_told_like_a_build_not_made_in_time() {
+    let refused = |failure: Failure, json: bool| {
+        let mut recorder = Recorder::new();
+        let result = recorder.run(None, |console| refuse(failure, json, console));
+        (result.expect_err("always"), recorder)
+    };
+    let late = || {
+        Failure::Core(apvm_core::Error::BuildTimedOut {
+            limit: apvm_core::BuildLimits::DEFAULT_STEP,
+            step: Some("resolve the reference".into()),
+        })
+    };
+
+    let (failure, text) = refused(late(), false);
+    assert_eq!(failure.exit_code(), 1);
+    assert!(text.out.is_empty(), "{}", text.out);
+    let advice: Vec<&str> = text.err.lines().collect();
+    assert_eq!(advice.len(), 2, "{advice:?}");
+    assert!(
+        advice[1].contains("--step-timeout <SECS>, then apvm wp install --zip <FILE>"),
+        "{advice:?}"
+    );
+
+    let (_, json) = refused(late(), true);
+    assert_eq!(json.err, text.err);
+    let document = json.document();
+    assert_eq!(document["error"]["code"], "build_timed_out");
+    let hints = document["notices"].as_array().expect("notices");
+    let hints: Vec<_> = hints
+        .iter()
+        .map(|note| (&note["kind"], &note["message"]))
+        .collect();
+    let expected = advice
+        .iter()
+        .map(|line| ("hint".into(), Value::from(*line)));
+    let expected: Vec<(Value, Value)> = expected.collect();
+    assert_eq!(
+        hints,
+        expected.iter().map(|(k, m)| (k, m)).collect::<Vec<_>>()
+    );
+
+    // Any other refusal says what to do itself.
+    let (_, other) = refused(Failure::Usage("no such plugin".into()), false);
+    assert_eq!(other.err, "");
+}

@@ -1412,7 +1412,8 @@ PLUGINS group): the zips', then the build's.
   into a private temp dir removed after the apply. Each built zip is
   inspected and must install to its declared slug and variant. A build
   that fails changes nothing (`build_failed`, exit 1; `build_timed_out`
-  when a step took longer than 30 min or the whole build longer than 1 h:
+  when a step (opening the `--repo` clone is one, before any site) took
+  longer than 30 min or the whole build longer than 1 h:
   it was stopped, its processes killed. An install has no option for these
   limits; two `advice: …` lines on stderr (`hint` notices with `--json`)
   say how to give a build longer: put it in the cache first with the same
