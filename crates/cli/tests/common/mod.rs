@@ -21,9 +21,10 @@
 // Each integration-test binary uses a different subset of these helpers.
 #![allow(dead_code)]
 
+pub mod terminal;
+
 use std::ffi::OsStr;
-use std::fs::File;
-use std::io::{ErrorKind, IsTerminal, Write};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 
@@ -294,26 +295,6 @@ pub fn spawn_retrying_busy(
             result => return result,
         }
     }
-}
-
-/// A terminal on which `typed` was typed already, or `None` where this
-/// machine's `/dev/ptmx` is not one. Its other end is never opened: what is
-/// typed into it is echoed back, for apvm to read.
-pub fn terminal_with(typed: &[u8]) -> Option<File> {
-    let mut terminal = File::options()
-        .read(true)
-        .write(true)
-        .open("/dev/ptmx")
-        .expect("a pseudo-terminal");
-    let usable = terminal.is_terminal();
-    // On Linux it is one; a skip there would hide that nothing was tested.
-    assert!(usable || !cfg!(target_os = "linux"), "not a terminal");
-    if !usable {
-        eprintln!("skipped: /dev/ptmx is not a terminal here");
-        return None;
-    }
-    terminal.write_all(typed).expect("typed");
-    Some(terminal)
 }
 
 /// Captured stdout as UTF-8 (lossy).

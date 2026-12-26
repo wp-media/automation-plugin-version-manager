@@ -25,7 +25,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use apvm_storage::{ArtifactStore, ReleaseMetadata, SourceArtifact};
-use common::{Sandbox, assert_exit, stderr, stdout, terminal_with};
+use common::terminal::Terminal;
+use common::{Sandbox, assert_exit, stderr, stdout};
 use lab::{Lab, id, json, set_mode};
 
 // ── server test ──────────────────────────────────────────────────────────
@@ -264,9 +265,7 @@ fn a_recorded_host_key_is_told_when_the_question_after_a_failed_test_fails() {
     for args in adds_trusting_a_key(&lab) {
         fs::remove_file(lab.path("known_hosts")).ok();
         // The question is shown, but the answer cannot be read: not text.
-        let Some(terminal) = terminal_with(b"\xff\n") else {
-            return;
-        };
+        let terminal = Terminal::with(b"\xff\n");
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let out = run_on(&lab, &terminal, &args, true);
         let kinds = assert_key_told(&lab, &out, "confirmation_required");
@@ -3087,34 +3086,19 @@ fn world(lab: &Lab) -> (bool, String, String, bool, u64) {
     )
 }
 
-/// Run the [`installed`] apvm with `args` on `terminal`, its stderr sent there
-/// too, or to a pipe (as good as a file, or `/dev/null`).
-fn run_on(lab: &Lab, terminal: &fs::File, args: &[&str], shown: bool) -> std::process::Output {
-    common::spawn_retrying_busy(|| {
-        let stderr = if shown {
-            terminal.try_clone()?.into()
-        } else {
-            std::process::Stdio::piped()
-        };
-        lab.sandbox
-            .command_for(&installed(lab))
-            .args(args)
-            .stdin(terminal.try_clone()?)
-            .stdout(std::process::Stdio::piped())
-            .stderr(stderr)
-            .spawn()
-    })
-    .and_then(std::process::Child::wait_with_output)
-    .expect("apvm runs")
+/// Run the [`installed`] apvm with `args` on `terminal`, its stderr there too
+/// when `shown` ([`Terminal::run`]).
+fn run_on(lab: &Lab, terminal: &Terminal, args: &[&str], shown: bool) -> std::process::Output {
+    let mut command = lab.sandbox.command_for(&installed(lab));
+    command.args(args);
+    terminal.run(command, shown)
 }
 
 #[test]
 fn with_json_a_question_nobody_can_see_is_refused_and_nothing_done() {
     for command in ASKING {
         let Some(lab) = asking_lab() else { return };
-        let Some(terminal) = terminal_with(b"y\n") else {
-            return;
-        };
+        let terminal = Terminal::with(b"y\n");
         let command = command.replace("<LAB>", &lab.base.display().to_string());
         let args: Vec<&str> = command.split(' ').collect();
         let before = world(&lab);
@@ -3172,10 +3156,7 @@ fn with_json_a_question_is_asked_when_it_can_be_seen() {
     for command in ["group remove g", "cache clear", "uninstall"] {
         for accepted in [true, false] {
             let Some(lab) = asking_lab() else { return };
-            let answer: &[u8] = if accepted { b"y\n" } else { b"n\n" };
-            let Some(terminal) = terminal_with(answer) else {
-                return;
-            };
+            let terminal = Terminal::with(if accepted { b"y\n" } else { b"n\n" });
             let before = world(&lab);
             let args: Vec<&str> = command.split(' ').chain(["--json"]).collect();
             let out = run_on(&lab, &terminal, &args, true);
@@ -3185,6 +3166,8 @@ fn with_json_a_question_is_asked_when_it_can_be_seen() {
             assert!(doc["error"].is_null(), "{case}");
             assert_eq!(doc["aborted"] == true, !accepted, "{case}");
             assert_eq!(world(&lab) != before, accepted, "{case}");
+            let told = terminal.told();
+            assert!(told.contains("[y/N]"), "{case}: {told}");
         }
     }
 }
