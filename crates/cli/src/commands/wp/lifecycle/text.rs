@@ -32,7 +32,8 @@ use apvm_sites::{Code, printable};
 use super::confirm::Confirmation;
 use super::record::PlanRecord;
 use super::words::{self, SiteUser};
-use crate::commands::inventory::{HINT, count, table};
+use crate::commands::build::approval::limit_option;
+use crate::commands::inventory::{Failure, HINT, count, table};
 use crate::commands::wp::list::{code_diagnosis, diagnose_line};
 use crate::commands::wp::ownership;
 
@@ -380,6 +381,42 @@ pub fn result_advice(report: &Report, log: Option<&Path>) -> Vec<Advice> {
         .iter()
         .filter_map(|site| diagnose_hint(&site.site, site.error.as_ref()?, log));
     items.chain(failed).collect()
+}
+
+/// What to do about a run that failed before its report, for stderr and as
+/// notices of the `--json` document: when an install's build reached a time
+/// limit, how to give it longer, as an install has no option for it. Empty
+/// for any other failure (its message says it).
+///
+/// # Arguments
+///
+/// * `failure` - Why the run failed
+pub fn failure_advice(failure: &Failure) -> Vec<Advice> {
+    let Failure::Core(error) = failure else {
+        return Vec::new();
+    };
+    let Some(option) = limit_option(error) else {
+        return Vec::new();
+    };
+    let build = "apvm build <PLUGIN> <GIT_REF>";
+    vec![
+        (
+            HINT,
+            format!(
+                "advice: an install cannot raise a build's time limits; put the build in the \
+                 cache first, with the same --variants and --ver, then install again: \
+                 {build} --warm-cache {option} <SECS>"
+            ),
+        ),
+        (
+            HINT,
+            format!(
+                "advice: if the cache cannot serve it (--no-cache, --repo, --from-repo, another \
+                 owner's fork, cache turned off), build it and install the zip: \
+                 {build} {option} <SECS>, then apvm wp install --zip <FILE>"
+            ),
+        ),
+    ]
 }
 
 /// An item's part of [`result_advice`], as [`item_details`] shows it.

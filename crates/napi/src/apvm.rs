@@ -27,7 +27,7 @@ use napi_derive::napi;
 use crate::cache::ApvmCache;
 use crate::cache_types::JsCacheStatus;
 use crate::config::{ApvmConfig, resolve_config};
-use crate::error::{approval_hint, core_error_to_napi, core_js_error};
+use crate::error::{approval_hint, core_error_to_napi, core_js_error, longer_build};
 use crate::progress::JsProgressReporter;
 use crate::single_copy::ensure_single_copy;
 use crate::sites::{Rejection, SiteManager, spawn};
@@ -1114,7 +1114,8 @@ async fn run_warm(
 
 /// A failed build or warm as its rejection ([`Rejection::core`]: the JS
 /// code and details), the message of a fork PR or a local repository that
-/// needs an approval ending with how to approve it ([`retry_hint`]).
+/// needs an approval, or of a time limit, ending with what to do
+/// ([`retry_hint`]).
 ///
 /// # Arguments
 ///
@@ -1129,7 +1130,8 @@ fn rejection(err: &apvm_core::Error) -> Rejection {
 
 /// How to approve, through `build()`'s options, the code of an approval
 /// rejection ([`approval_hint`]; `warmCache()` shares `build()`'s options
-/// and texts).
+/// and texts), and how to give a build stopped at a time limit longer
+/// ([`longer_build`]).
 ///
 /// # Arguments
 ///
@@ -1139,7 +1141,9 @@ fn rejection(err: &apvm_core::Error) -> Rejection {
 ///
 /// The text the message ends with; `None` for any other error.
 fn retry_hint(err: &apvm_core::Error) -> Option<String> {
-    approval_hint(err, "build()")
+    approval_hint(err, "build()").or_else(|| {
+        longer_build(err).map(|command| format!(". The apvm CLI can give it longer: {command}"))
+    })
 }
 
 /// The `release:` keyword the core resolves for `selector` (see the core's
@@ -1558,6 +1562,26 @@ mod tests {
             message.contains("its commit is unknown: only an approval of any commit builds it"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn a_build_stopped_at_a_limit_says_how_to_give_it_longer() {
+        for (step, option) in [
+            (Some("npm ci".to_string()), "--step-timeout"),
+            (None, "--timeout"),
+        ] {
+            let limit = std::time::Duration::from_secs(1800);
+            let err = apvm_core::Error::BuildTimedOut { limit, step };
+            let Rejection::Coded { code, message, .. } = rejection(&err) else {
+                panic!("a coded rejection");
+            };
+            assert_eq!(code, "BuildTimedOut");
+            let advice = format!(
+                "{err}. The apvm CLI can give it longer: \
+                 `apvm build <project> <gitRef> {option} <SECS>`"
+            );
+            assert_eq!(message, advice);
+        }
     }
 
     #[test]

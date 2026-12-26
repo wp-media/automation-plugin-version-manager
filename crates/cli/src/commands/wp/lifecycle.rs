@@ -486,7 +486,7 @@ fn note_advice(advice: &[text::Advice], console: &mut Console<'_>) {
 
 /// [`run_with`] up to its report. A run that fails once its log is open
 /// ends the log with the failure and names it: `Log: <path>` on stderr, a
-/// `run_log` notice for `--json`.
+/// `run_log` notice for `--json`; what to do about it comes first ([`advise`]).
 ///
 /// # Arguments
 ///
@@ -529,8 +529,11 @@ async fn until_report<E: Engine>(
         let reporter = Fanout::new(reporters);
         plan_and_apply(job, &engine, console, &reporter, log.as_ref()).await
     };
-    if let (Err(failure), Some(log)) = (&finish, &log) {
-        log.note(&failure_note(failure));
+    if let Err(failure) = &finish {
+        if let Some(log) = &log {
+            log.note(&failure_note(failure));
+        }
+        advise(&text::failure_advice(failure), console);
     }
     let log = log.and_then(|log| finish_log(log, console));
     if let (Err(_), Some(path)) = (&finish, &log) {
@@ -538,6 +541,19 @@ async fn until_report<E: Engine>(
         console.note("run_log", &path.display().to_string());
     }
     Ok((finish?, log))
+}
+
+/// Show `advice` on stderr, and keep it for the `--json` document.
+///
+/// # Arguments
+///
+/// * `advice` - From [`text::failure_advice`]
+/// * `console` - Shows and keeps it
+fn advise(advice: &[text::Advice], console: &mut Console<'_>) {
+    for (_, message) in advice {
+        (console.err)(&format!("{message}\n"));
+    }
+    note_advice(advice, console);
 }
 
 /// The run log's last line for a run that failed before its report (a

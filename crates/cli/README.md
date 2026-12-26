@@ -42,7 +42,7 @@ apvm build <PLUGIN> <GIT_REF> [OUTPUT] [OPTIONS]
 
 `<PLUGIN> <GIT_REF>`, `--ver`, `--variants`, `--no-cache`, `--trust-fork`, `--repo`,
 `--uncommitted` and `--from-repo` are the source arguments `apvm wp install` shares to install a build on sites
-(there `--variants` has no default).
+(there `--variants` has no default). It does not share `--timeout` and `--step-timeout`.
 
 ### Arguments
 
@@ -64,6 +64,8 @@ apvm build <PLUGIN> <GIT_REF> [OUTPUT] [OPTIONS]
 | `--repo <DIR>`      |       | Build `<GIT_REF>` from a local clone instead of GitHub (never cached; conflicts with `--warm-cache`). See [Local repository builds](#local-repository-builds) |
 | `--uncommitted`     |       | With `--repo`: add staged, unstaged and untracked (not ignored) changes on top of `HEAD` (requires `--repo`) |
 | `--from-repo <OWNER/REPO>` | | Build `<GIT_REF>` from another github.com repository (never cached; not `release:`; conflicts with `--repo` and `--warm-cache`). See [Other GitHub repositories](#other-github-repositories) |
+| `--timeout <SECS>`  |       | Stop the build when it takes longer in all (default 3600; 1 to 86400). See [Time limits](#time-limits) |
+| `--step-timeout <SECS>` |   | Stop the build when one step takes longer (default 1800; 1 to 86400)       |
 | `--verbose`         |       | Show full command output instead of spinner                                |
 
 Each artifact's provenance is shown after a build (`built`, `cache`, or
@@ -84,17 +86,33 @@ could see.
 A build (or a warm) that takes longer than 1 hour in all, or 30 minutes in one
 step (a lookup on GitHub, the clone, the checkout, a tool install, each build
 command, the downloads of a release), is stopped: `Error: The build was
-stopped: step 'npm ci' did not finish within 30 min`, or `… it did not finish
-within 1 h`, exit 1. The build's processes are killed and its temp workspace is removed;
+stopped: step 'npm ci' did not finish within 30 min (raise it with
+--step-timeout <SECS>)`, or `… it did not finish within 1 h (raise it with
+--timeout <SECS>)`, exit 1. Both take whole seconds, at most 86400 (24 h); there is no
+"off". The build's limit also ends a step that has time left, so raise both for
+a step that needs more than an hour. The
+build's processes are killed and its temp workspace is removed;
 ignore zips it had already put in `[OUTPUT]`. An optional tool that is not
 installed in time only warns. A build that was delivered is never reported as
 stopped: writing it to the cache afterwards has its own wait (60 s).
 
 Outside the limits: your answer to `[y/N]` (the build then starts with new
 limits), and what comes before the build starts: opening the `--repo` clone,
-asking `gh` for a token (at most 10 s) and waiting for another apvm that has a
-cache not created yet locked (at most 10 s). Time in which apvm is suspended
+asking `gh` for a token (at most 10 s) and, while no cache exists yet, waiting
+for its lock (at most 10 s). Time in which apvm is suspended
 (Ctrl+Z) counts.
+
+The build of `apvm wp install <PLUGIN> <GIT_REF>` has the default limits and no
+option for them. For one that needs longer, either
+
+- put it in the cache first, with the same `--variants` and `--ver`, then
+  install: `apvm build <PLUGIN> <GIT_REF> --warm-cache --step-timeout <SECS>`;
+- or, when the cache cannot serve it (`--no-cache`, `--repo`, `--from-repo`,
+  another owner's fork, cache turned off), build it and install the zip:
+  `apvm build … --step-timeout <SECS>`, then `apvm wp install --zip <FILE>`.
+
+A stopped install prints both as `advice: …` lines (with `--json` also as `hint`
+notices).
 
 ### Git Reference Formats
 
@@ -808,8 +826,8 @@ with `Source:`; on stderr with `--json`) runs only after the
 confirmation and only when a site runs a step, never with `--dry-run`;
 only then are the config, token and cache touched; its zips live in a
 private temp dir until the apply ends. A failed build changes nothing
-(`build_failed`; `build_timed_out` when it reached one of [`apvm build`'s time
-limits](#time-limits); `invalid_input` for a missing git reference or an
+(`build_failed`; `build_timed_out` when it reached a [time
+limit](#time-limits), which an install cannot change; `invalid_input` for a missing git reference or an
 unreadable config); a fork PR not owned by the registry owner asks `[y/N]` when
 the build starts (stdin and stderr terminals; on stderr with `--json`), before
 any site is locked, or builds unasked with `--trust-fork` (needs `<PLUGIN>`;

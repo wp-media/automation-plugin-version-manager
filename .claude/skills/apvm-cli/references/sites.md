@@ -1355,7 +1355,18 @@ PLUGINS group): the zips', then the build's.
   inspected and must install to its declared slug and variant. A build
   that fails changes nothing (`build_failed`, exit 1; `build_timed_out`
   when a step took longer than 30 min or the whole build longer than 1 h:
-  it was stopped, its processes killed; `invalid_input` for
+  it was stopped, its processes killed. An install has no option for these
+  limits; two `advice: …` lines on stderr (`hint` notices with `--json`)
+  say how to give a build longer: put it in the cache first with the same
+  `--variants` and `--ver` (`apvm build <PLUGIN> <GIT_REF> --warm-cache
+  --step-timeout <SECS>`, or `--timeout` for the 1 h), then install again.
+  The cache is found by commit: if the branch or PR moves in between, the
+  install builds the new commit, with the default limits. Give both commands
+  `commit:<sha>` to avoid that (the commit must be on a branch or tag of the
+  plugin's repository);
+  or, when the cache cannot serve it (`--no-cache`, `--repo`,
+  `--from-repo`, another owner's fork, cache turned off), build it with
+  that option and `apvm wp install --zip <FILE>`; `invalid_input` for
   a missing branch, tag or commit, an unknown release, a missing token, an
   unreadable config file, …; `not_approved` for code not approved: a fork
   PR, a clone or a repository, below). Ctrl-C ends apvm at once, as for any

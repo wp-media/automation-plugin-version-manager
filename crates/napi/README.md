@@ -199,7 +199,7 @@ const output = await apvm.build(
 
 #### Time limits
 
-Every build (`build()`, `warmCache()`, `buildFrom*()`, the release downloads, `installBuild()`) is stopped after 1 hour in all, or after 30 minutes in one step (a GitHub lookup, the clone, the checkout, each tool install or build command, the downloads of a release). It rejects with `err.code` `BuildTimedOut`, and the message names the limit and the step. By then its processes were killed (on Windows only the running command itself) and its temporary workspace removed; `installBuild()` has changed no site. Ignore zips already in `outputDir`. Not limited: synchronous work (zipping, copying), and the cache write after delivery, which has its own wait (60 s).
+Every build (`build()`, `warmCache()`, `buildFrom*()`, the release downloads, `installBuild()`) is stopped after 1 hour in all, or after 30 minutes in one step (a GitHub lookup, the clone, the checkout, each tool install or build command, the downloads of a release). It rejects with `err.code` `BuildTimedOut`, and the message names the limit and the step. By then its processes were killed (on Windows only the running command itself) and its temporary workspace removed; `installBuild()` has changed no site. Ignore zips already in `outputDir`. These bindings cannot change the limits; for a build that needs longer the message names the apvm CLI's command (`apvm build <project> <gitRef> --step-timeout <SECS>`, or `--timeout`), whose zips `install()` takes. Not limited: synchronous work (zipping, copying), and the cache write after delivery, which has its own wait (60 s).
 
 #### Other GitHub repositories
 

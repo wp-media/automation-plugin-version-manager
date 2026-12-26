@@ -213,13 +213,18 @@ J phases not named share no file with these. J3 waits for P2.3.
 ### P2.3 — CLI `apvm build --timeout` and `--step-timeout`
 
 - **Files:** `cli/src/commands/build.rs`, `cli/src/commands/build/approval.rs`, a test in `cli/tests/cli_commands.rs`, CLI README, `SKILL.md`, `CLAUDE.md` flag list.
-- **Do:** both fields on `BuildArgs` (literal: `build.rs:977`), **not** on `SourceArgs`/`OriginArgs`, which `wp install` shares. Help shows the defaults. Pass them in `dispatch` to both request types. `BuildFailure`'s `Display` adds ` (raise it with --step-timeout)` or `--timeout` to a `BuildTimedOut`; installs do not go through it, so they never name a flag they lack. Exit code 1.
-- **Tests:** parser bounds (0, 1, 86400, 86401, text); refused by `wp install`; reach both request types; each attempt after an approval gets the full limits. Process test, offline: `.apvm.lock` held in an otherwise empty cache directory, `build imagify branch:x --timeout 1` → the error names `--timeout` and the process exits (allow 30 s).
+- **Also:** what to do in an install and in napi: `cli/src/commands/wp/lifecycle.rs`, `lifecycle/text.rs`, `napi/src/{error,apvm,sites_install_build}.rs`, napi README, `references/{sites,json}.md`.
+- **Built:**
+  - Both options on `BuildArgs`, **not** on `SourceArgs`/`OriginArgs`, which `wp install` shares; `BuildArgs::limits` gives them to the `Job`, and `build_request` and `warm_request` take them from there. Help shows the defaults.
+  - `BuildFailure`'s `Display` adds ` (raise it with --step-timeout <SECS>)` or `--timeout <SECS>` to a `BuildTimedOut`, but not at the maximum. `approval::limit_option` gives the option alone; J3 needs it, as `Failure` shows the core error without it.
+  - A stopped install prints §2's two workarounds as `advice: …` lines (`text::failure_advice`), with `--json` also as `hint` notices.
+  - napi has no option until P2.4, so its messages name the CLI's command (`error::longer_build`).
+- **Tests:** the values; refused by `wp install`; both request types; full limits after an approval; the texts. The process test puts a `git` that hangs on `clone` first in `PATH` (about 1 s; with `.apvm.lock` held instead, creating the instance first waits 10 s for the same lock, P1.3).
 
 ### P2.4 — napi `timeoutMs` and `stepTimeoutMs`
 
 - **Files:** `napi/src/{types,apvm,error}.rs`, napi README, `__tests__/apvm.test.ts`.
-- **Do:** `timeoutMs?` and `stepTimeoutMs?: number | null` (`null`: the default) on `BuildOptions` and `WarmOptions`, read as `f64` and checked in `build_request`/`warm_request` (finite, whole, in range), since an integer type would silently wrap. Out of range → rejects with `InvalidArg`; a wrong type throws synchronously, as for every option (F13). `err.timeoutMs` and `err.step` through `core_error_props`; the message names the option to raise, for `build()`/`warmCache()` only.
+- **Do:** `timeoutMs?` and `stepTimeoutMs?: number | null` (`null`: the default) on `BuildOptions` and `WarmOptions`, read as `f64` and checked in `build_request`/`warm_request` (finite, whole, in range), since an integer type would silently wrap. Out of range → rejects with `InvalidArg`; a wrong type throws synchronously, as for every option (F13). `err.timeoutMs` and `err.step` through `core_error_props`; the message names the option to raise, for `build()`/`warmCache()` only: replace P2.3's advice to use the CLI (`error::longer_build`) there; for `installBuild()`, whose limits stay fixed, `warmCache()` with a longer limit becomes the first advice.
 - **Must change:** the six `BuildOptions` literals of `buildFrom*` (`apvm.rs:647`–`958`; they use the defaults) and the test helpers `build_options`, `warm_options` (`apvm.rs:1153`, `1170`).
 - **Tests:** `NaN`, `0`, `-1`, `1.5`, too large, `null`; expiry gives `BuildTimedOut`, `err.timeoutMs` and `err.step`.
 

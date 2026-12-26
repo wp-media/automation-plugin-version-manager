@@ -821,6 +821,69 @@ fn build_repo_with_trust_fork_builds_without_asking() {
     assert_no_cached_builds(&sandbox);
 }
 
+/// A directory with a `git` that hangs on `clone`, for half a minute at most,
+/// and is the real one for everything else.
+fn git_hanging_on_clone(sandbox: &Sandbox) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = sandbox.scratch().join("bin");
+    std::fs::create_dir(&bin).expect("bin");
+    let script = "#!/bin/sh\n\
+        case \" $* \" in *' clone '*) sleep 30; exit 1 ;; esac\n\
+        PATH=/usr/bin:/bin exec git \"$@\"\n";
+    let git = bin.join("git");
+    std::fs::write(&git, script).expect("fake git");
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    bin
+}
+
+#[test]
+fn a_build_that_hangs_in_a_step_ends_and_names_the_option() {
+    let sandbox = Sandbox::new();
+    let repo = sandbox.scratch().join("repo");
+    scratch_repo(&repo, None);
+    let path = format!("{}:/usr/bin:/bin", git_hanging_on_clone(&sandbox).display());
+    let args = [
+        "build",
+        "wp-rocket",
+        "HEAD",
+        "--repo",
+        repo.to_str().expect("UTF-8"),
+        "--trust-fork",
+        "--step-timeout",
+        "1",
+    ];
+
+    let out = sandbox.run_with_env(&args, &[("PATH", OsStr::new(&path))]);
+
+    assert_exit(&out, 1);
+    let text = stderr(&out);
+    let last = text.lines().last().unwrap_or_default();
+    // On a very slow machine an earlier step may be the one that is stopped.
+    assert!(
+        last.starts_with("Error: The build was stopped: step '"),
+        "{text}"
+    );
+    assert!(
+        last.ends_with("did not finish within 1 s (raise it with --step-timeout <SECS>)"),
+        "{text}"
+    );
+}
+
+#[test]
+fn installs_help_says_what_limits_its_build_and_how_to_get_around_it() {
+    let out = Sandbox::new().run(&["wp", "install", "--help"]);
+    assert_exit(&out, 0);
+    let help = stdout(&out);
+    let words: Vec<&str> = help.split_whitespace().collect();
+    let help = words.join(" ");
+    for part in [
+        "stopped after 1 h in all, or 30 min in one step",
+        "run `apvm build` with --timeout or --step-timeout first",
+    ] {
+        assert!(help.contains(part), "{help}");
+    }
+}
+
 #[test]
 fn build_repo_relative_subdirectory_uses_and_shows_the_repository_root() {
     let sandbox = Sandbox::new();

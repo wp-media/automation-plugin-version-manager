@@ -18,7 +18,7 @@ use serde_json::Value;
 use tempfile::TempDir;
 
 use super::*;
-use crate::commands::inventory::Recorder;
+use crate::commands::inventory::{HINT, Recorder};
 use crate::commands::remote::tests::block_on;
 use crate::commands::wp::args::{RunArgs, default_jobs};
 use crate::commands::wp::install::INSTALL_FLAGS;
@@ -248,6 +248,20 @@ enum Build {
     Rebound(Box<BatchPlan<Bound>>),
     /// The build fails.
     Fails,
+    /// The build is stopped at the default limit of this step, or of the
+    /// whole build (`None`).
+    TimesOut(Option<&'static str>),
+}
+
+/// The error of a build stopped at the default limit of `step`, or of the
+/// whole build (`None`).
+fn stopped(step: Option<&str>) -> apvm_core::Error {
+    let limit = match step {
+        Some(_) => apvm_core::BuildLimits::DEFAULT_STEP,
+        None => apvm_core::BuildLimits::DEFAULT_BUILD,
+    };
+    let step = step.map(str::to_string);
+    apvm_core::Error::BuildTimedOut { limit, step }
 }
 
 /// A [`Packager`] that makes [`Build`] and records it.
@@ -268,6 +282,7 @@ impl Packager for FakePackager {
         let holder = Holder(Rc::clone(&self.dropped));
         match self.build {
             Build::Fails => Err(apvm_core::Error::Build("npm install failed".into()).into()),
+            Build::TimesOut(step) => Err(stopped(step).into()),
             _ => Ok((self.build.clone(), holder)),
         }
     }
@@ -276,7 +291,7 @@ impl Packager for FakePackager {
         match &built.0 {
             Build::Packages(packages) => Ok(plan.bind(packages.clone())?),
             Build::Rebound(bound) => Ok((**bound).clone()),
-            Build::Fails => Err(Failure::Usage(
+            Build::Fails | Build::TimesOut(_) => Err(Failure::Usage(
                 "an unfinished build has nothing to bind".into(),
             )),
         }
@@ -600,6 +615,60 @@ fn a_failed_build_changes_nothing_and_says_so() {
         "{log}"
     );
     assert!(ran.console.err.contains("Log: "), "{}", ran.console.err);
+}
+
+#[test]
+fn a_build_stopped_at_a_limit_changes_nothing_and_says_how_to_give_it_longer() {
+    for (step, option, reason) in [
+        (
+            Some("npm ci"),
+            "--step-timeout <SECS>",
+            "step 'npm ci' did not finish within 30 min",
+        ),
+        (None, " --timeout <SECS>", "it did not finish within 1 h"),
+    ] {
+        let ran = run_install(
+            install(vec![imagify()], IfInstalled::Fail),
+            &[site("shop", &[])],
+            Some(Build::TimesOut(step)),
+            run_args(false, true, true),
+            None,
+        );
+        let failure = ran.result.expect_err("stopped");
+        assert_eq!(failure.code(), "build_timed_out");
+        // The error names no option: an install has none.
+        assert_eq!(
+            failure.to_string(),
+            format!("The build was stopped: {reason}")
+        );
+        assert_eq!(ran.calls, ["plan", "build"], "nothing applied");
+        let log = ran.log.expect("a run log");
+        let last = log.lines().last().expect("a line");
+        assert!(last.contains("failed: build_timed_out: "), "{log}");
+
+        let advice: Vec<&str> = ran
+            .console
+            .err
+            .lines()
+            .filter(|line| line.starts_with("advice: "))
+            .collect();
+        assert_eq!(advice.len(), 2, "{}", ran.console.err);
+        assert!(
+            advice.iter().all(|line| line.contains(option)),
+            "{advice:?}"
+        );
+        assert!(
+            advice[0].starts_with("advice: an install cannot raise a build's time limits; "),
+            "{advice:?}"
+        );
+        assert!(advice[0].contains("--warm-cache"), "{advice:?}");
+        assert!(advice[1].contains("--zip <FILE>"), "{advice:?}");
+        // The `--json` document has the same as hints.
+        let notices = ran.console.notices.iter();
+        let hints = notices.filter(|note| note.kind == HINT);
+        let hints: Vec<&str> = hints.map(|note| note.message.as_str()).collect();
+        assert_eq!(hints, advice);
+    }
 }
 
 #[test]
