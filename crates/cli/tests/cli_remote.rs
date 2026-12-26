@@ -2566,15 +2566,8 @@ fn wp_install_json_survives_a_closed_stderr_while_the_build_reports() {
         &["remote", "add", "origin", origin],
         &["commit", "-q", "--allow-empty", "-m", "empty"],
     ] {
-        let git = std::process::Command::new("git")
-            .args(identity)
-            .args(args)
-            .current_dir(&clone)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .status()
-            .expect("run git");
-        assert!(git.success(), "git {args:?}");
+        let git = common::git_in(&clone).args(identity).args(args).status();
+        assert!(git.expect("run git").success(), "git {args:?}");
     }
     // `--verbose` prints every build event on stderr, whose reader is gone.
     // The clone has no plugin, so the build fails, offline.
