@@ -1,0 +1,52 @@
+{
+  "schema": 1,
+  "plugin": {
+    "name": "imagify",
+    "repo_url": "https://github.com/wp-media/imagify-plugin.git",
+    "owner": "wp-media",
+    "repo": "imagify-plugin",
+    "default_branch": "develop",
+    "private": false,
+    "slugs": [
+      "imagify"
+    ]
+  },
+  "version": {
+    "requirement": "optional",
+    "default": null
+  },
+  "variants": [],
+  "family": null,
+  "tools": [
+    {
+      "name": "bash",
+      "required": true,
+      "install_commands": []
+    },
+    {
+      "name": "composer",
+      "required": true,
+      "install_commands": []
+    },
+    {
+      "name": "npm",
+      "required": true,
+      "install_commands": []
+    },
+    {
+      "name": "curl",
+      "required": true,
+      "install_commands": []
+    },
+    {
+      "name": "rsync",
+      "required": true,
+      "install_commands": []
+    },
+    {
+      "name": "zip",
+      "required": true,
+      "install_commands": []
+    }
+  ]
+}

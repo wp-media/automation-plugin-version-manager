@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "error": {
+    "code": "invalid_input",
+    "message": "Project not found: no-such-plugin",
+    "problems": []
+  }
+}

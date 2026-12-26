@@ -389,7 +389,7 @@ fn a_closed_stream_does_not_change_the_exit_status_with_json() {
     let sandbox = Sandbox::new();
     for (args, exit) in [
         (&["list", "--json"][..], 0),
-        (&["info", "imagify", "--json"], 1),
+        (&["info", "no-such-plugin", "--json"], 1),
     ] {
         let (reader, writer) = std::io::pipe().expect("create pipe");
         drop(reader);

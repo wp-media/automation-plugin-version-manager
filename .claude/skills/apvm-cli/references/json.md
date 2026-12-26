@@ -187,6 +187,10 @@ info  {plugin: {name, repo_url, owner, repo, default_branch, private: bool, slug
        tools: [{name, required: bool, install_commands: [str]}]}
 ```
 
+- With `requirement: "required"`, a `version.default` that is not `null` is used
+  when `--ver` is missing.
+- `variants[].default`: the variant is built when `--variants` is missing.
+
 ## cache
 
 `report` (`issues` for `verify`) is `null` when there is no cache yet.
