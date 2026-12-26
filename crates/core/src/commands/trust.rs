@@ -47,8 +47,27 @@ pub(crate) const CREDENTIAL_ENV_VARS: [&str; 8] = [
     "COMPOSER_AUTH",
     "NPM_TOKEN",
     "NODE_AUTH_TOKEN",
-    "SSH_AUTH_SOCK",
+    SSH_AGENT_VAR,
 ];
+
+/// The one of [`CREDENTIAL_ENV_VARS`] whose value is no secret: a path.
+const SSH_AGENT_VAR: &str = "SSH_AUTH_SOCK";
+
+/// The secrets in [`CREDENTIAL_ENV_VARS`], read from apvm's own environment:
+/// what a build command may print and no output may show.
+///
+/// # Returns
+///
+/// The values set, with bytes that are not UTF-8 replaced as in captured
+/// output.
+pub(crate) fn credential_env_values() -> Vec<String> {
+    CREDENTIAL_ENV_VARS
+        .iter()
+        .filter(|name| **name != SSH_AGENT_VAR)
+        .filter_map(std::env::var_os)
+        .map(|value| value.to_string_lossy().into_owned())
+        .collect()
+}
 
 /// Whether, and for which commit, the caller approves building code that
 /// does not come from the registry repository's owner: a fork PR whose

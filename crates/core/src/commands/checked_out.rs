@@ -32,6 +32,9 @@ pub(crate) struct CheckedOut<'a> {
     /// The longest time for each build command
     /// ([`BuildLimits::step`](crate::BuildLimits::step)).
     pub(crate) step_limit: Option<Duration>,
+    /// apvm's GitHub token, if any: only to keep it out of errors
+    /// ([`BuildRunner::hide_token`]).
+    pub(crate) token: Option<&'a str>,
 }
 
 /// Where freshly built artifacts go.
@@ -80,7 +83,8 @@ pub(crate) async fn build_checked_out(
 ) -> Result<Built> {
     let version_override = override_pinned_version(spec, reporter)?;
     let mut runner = BuildRunner::with_reporter(spec.workspace.to_build_context(), reporter)
-        .step_limit(spec.step_limit);
+        .step_limit(spec.step_limit)
+        .hide_token(spec.token);
     if spec.strip_credentials {
         // Untrusted code: keep well-known credentials out of its scripts.
         runner = runner.without_env(trust::CREDENTIAL_ENV_VARS);
@@ -467,6 +471,7 @@ mod tests {
             pinned,
             strip_credentials: false,
             step_limit: None,
+            token: None,
         }
     }
 

@@ -103,9 +103,10 @@ impl From<Error> for BuildFailure {
 
 /// Ask `question` only if the user can see it: the question goes to stderr,
 /// so with stderr redirected (a log file, CI) nothing is asked and the build
-/// is refused like without a terminal on stdin (`None`). Other commands'
-/// prompts keep their stdin-only check (`prompt::confirm_on_terminal`):
-/// this one guards running untrusted code, so it never asks blind.
+/// is refused like without a terminal on stdin (`None`). In text mode the
+/// other commands' prompts check stdin only (`prompt::confirm_on_terminal`);
+/// this one guards running untrusted code, so it never asks blind, whatever
+/// the output.
 ///
 /// # Arguments
 ///

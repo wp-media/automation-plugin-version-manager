@@ -111,9 +111,9 @@ fn a_path_that_is_no_repository_is_refused_before_anything_is_reached() {
     }
 }
 
-/// Run `git` with `args` in `dir`.
+/// Run `git` with `args` in `dir`, whatever repository this process was given.
 fn git(dir: &Path, args: &[&str]) {
-    let status = std::process::Command::new("git")
+    let status = apvm_core::git::command()
         .args(args)
         .current_dir(dir)
         .status()

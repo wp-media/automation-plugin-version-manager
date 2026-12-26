@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "error": {
+    "code": "build_failed",
+    "message": "Build error: Command 'bash bin/build-zip.sh \"imagify-2.0.0.zip\"' failed with exit code Some(3): cannot pack:\n  no space\n",
+    "problems": []
+  },
+  "notices": [
+    {
+      "kind": "reference",
+      "message": "commit ec34d5b (local: <SCRATCH>/repo)"
+    },
+    {
+      "kind": "build",
+      "message": "Overrode imagify.php version 1.2.3 → 2.0.0 (Version: header, IMAGIFY_VERSION) to match the requested --ver"
+    }
+  ]
+}

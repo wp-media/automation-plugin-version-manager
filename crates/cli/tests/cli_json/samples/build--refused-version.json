@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "error": {
+    "code": "invalid_input",
+    "message": "Build error: Version '2 0' for project 'imagify' contains unsupported characters. Use letters, digits, '.', '_', '+' or '-' (max 64 characters).",
+    "problems": []
+  }
+}

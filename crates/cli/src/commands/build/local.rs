@@ -149,7 +149,7 @@ mod tests {
     #[tokio::test]
     async fn open_resolves_a_relative_subdirectory_to_the_root() {
         let dir = tempfile::TempDir::new().expect("temp dir");
-        let status = std::process::Command::new("git")
+        let status = apvm_core::git::command()
             .args(["init", "-q"])
             .arg(dir.path())
             .status()
@@ -186,7 +186,7 @@ mod tests {
     /// Whether git sees `dir` inside a work tree (a temp dir under a
     /// repository would make "outside any repository" tests meaningless).
     fn inside_a_work_tree(dir: &Path) -> bool {
-        std::process::Command::new("git")
+        apvm_core::git::command()
             .args(["rev-parse", "--is-inside-work-tree"])
             .current_dir(dir)
             .output()

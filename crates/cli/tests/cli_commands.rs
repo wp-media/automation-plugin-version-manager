@@ -10,9 +10,8 @@ mod common;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
-use std::process::Command;
 
-use common::{Sandbox, assert_exit, stderr, stdout};
+use common::{Sandbox, assert_exit, git_in, stderr, stdout};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Global flags and parsing
@@ -661,10 +660,10 @@ fn build_rejects_warm_cache_combined_with_no_cache() {
 // build --repo — local repositories, up to the point a real build would start
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Run `git` with `args` in `dir`, isolated from the developer's git
-/// configuration, and require success.
+/// Run `git` with `args` in `dir`, isolated from the developer's repository
+/// and git configuration ([`git_in`]), and require success.
 fn git(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
+    let out = git_in(dir)
         .args([
             "-c",
             "user.name=t",
@@ -674,9 +673,6 @@ fn git(dir: &Path, args: &[&str]) {
             "init.defaultBranch=main",
         ])
         .args(args)
-        .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
         .output()
         .expect("git runs");
     assert!(out.status.success(), "git {args:?}: {}", stderr(&out));
@@ -730,9 +726,8 @@ fn build_repo_outside_a_repository_fails_before_anything_runs() {
     let sandbox = Sandbox::new();
     let plain = sandbox.scratch().join("plain");
     std::fs::create_dir(&plain).expect("plain dir");
-    let inside = Command::new("git")
+    let inside = git_in(&plain)
         .args(["rev-parse", "--is-inside-work-tree"])
-        .current_dir(&plain)
         .output()
         .is_ok_and(|out| out.status.success());
     if inside {

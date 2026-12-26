@@ -105,7 +105,12 @@ test_builder!(
 struct EolBuilder;
 test_builder!(
     CommittingBuilder,
-    "cat f > plugin.zip && git -c user.email=b@b -c user.name=b commit -q --allow-empty -m moved",
+    // The tests may run for another repository (in a git hook).
+    format!(
+        "unset {}; cat f > plugin.zip && \
+         git -c user.email=b@b -c user.name=b commit -q --allow-empty -m moved",
+        apvm_core::git::REPOSITORY_ENV_VARS.join(" ")
+    ),
     vec!["f"]
 );
 

@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "error": {
+    "code": "not_approved",
+    "message": "Local repository '<SCRATCH>/repo' has no 'origin' remote; re-run with --trust-fork to build it",
+    "problems": []
+  },
+  "notices": [
+    {
+      "kind": "reference",
+      "message": "branch 'develop' @ 4cb2e9d (local: <SCRATCH>/repo)"
+    }
+  ]
+}
