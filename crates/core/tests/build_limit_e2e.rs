@@ -16,7 +16,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use apvm_core::build::plugins::{BuildArtifact, Builder, VersionRequirement};
-use apvm_core::build::progress::BuildStep;
+use apvm_core::build::progress::{BuildPhase, BuildStep};
 use apvm_core::commands::BuildCommand;
 use apvm_core::projects::Project;
 use apvm_core::{
@@ -412,6 +412,63 @@ fn the_cache_write_of_a_delivered_build_does_not_count_but_a_warms_does() {
             "control: the write was still waiting: {warnings:?}"
         );
         assert_timed_out(warmed);
+    });
+}
+
+#[test]
+fn a_warm_whose_cache_write_waits_too_long_is_stopped() {
+    let limits = BuildLimits {
+        build: None,
+        step: Some(HOUR),
+    };
+    with_fixture(package_f, Duration::ZERO, async move |fixture: Fixture| {
+        let lock = fixture.lock_cache();
+        let warm = async |reporter: &dyn ProgressReporter| {
+            let request = fixture.warm().limits(limits);
+            fixture.apvm.warm_cache(request, reporter).await
+        };
+        let (warmed, _) = hours_pass_once_built(warm).await;
+        drop(lock);
+        assert_timed_out_in(Some("write the cache"), warmed);
+    });
+}
+
+/// Build `main` with `limits`, the clone and the checkout taking 40 minutes
+/// each.
+async fn build_in_80_minutes(fixture: &Fixture, limits: BuildLimits) -> Result<BuildOutput> {
+    let (cloning, checking_out) = (Notify::new(), Notify::new());
+    let reporter = ClosureReporter::new(|event: &BuildEvent| match event {
+        BuildEvent::PhaseStarted { phase, .. } if *phase == BuildPhase::Clone => {
+            cloning.notify_one();
+        }
+        BuildEvent::PhaseStarted { phase, .. } if *phase == BuildPhase::Checkout => {
+            checking_out.notify_one();
+        }
+        _ => {}
+    });
+    let time_passes = async {
+        for started in [&cloning, &checking_out] {
+            started.notified().await;
+            jump(HOUR * 2 / 3);
+        }
+    };
+    let request = fixture.build().limits(limits);
+    during(fixture.apvm.build(request, &reporter), time_passes).await
+}
+
+#[test]
+fn the_build_limit_ends_a_build_whose_steps_are_all_in_time() {
+    with_fixture(package_f, Duration::ZERO, async |fixture: Fixture| {
+        let mut limits = BuildLimits {
+            build: Some(HOUR),
+            step: Some(HOUR),
+        };
+        assert_timed_out(build_in_80_minutes(&fixture, limits).await);
+        assert_eq!(fixture.delivered(), 0);
+
+        limits.build = None;
+        let built = build_in_80_minutes(&fixture, limits).await;
+        assert!(built.is_ok(), "control: every step is in time");
     });
 }
 

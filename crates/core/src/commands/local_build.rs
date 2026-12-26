@@ -28,6 +28,7 @@ use crate::build::progress::{BuildEvent, BuildPhase, ProgressReporter};
 use crate::commands::build::{BuildOutput, BuildRequest, branch_label, short_sha, variants_built};
 use crate::commands::cache;
 use crate::commands::checked_out::{self, Built, CheckedOut, Delivery, build_checked_out};
+use crate::commands::deadline::{step, within};
 use crate::commands::trust::{ForkApproval, approves, ensure_local_approved};
 use crate::error::{Error, Result};
 use crate::git::{BuildWorkspace, LocalRef, LocalRepo, LocalTrust, Overlay, ResolvedRef};
@@ -97,6 +98,7 @@ pub struct LocalOrigin {
 ///   does not approve (nothing cloned or run).
 /// * [`Error::RefNotFound`] / [`Error::Git`] - the ref is missing or refused,
 ///   or a git command fails.
+/// * [`Error::BuildTimedOut`] - a step reached the request's step limit.
 /// * Any version, build or collect error.
 pub(crate) async fn run_local_build(
     request: &BuildRequest,
@@ -106,20 +108,26 @@ pub(crate) async fn run_local_build(
     warm_cache: bool,
 ) -> Result<BuildOutput> {
     refuse_warm(warm_cache)?;
-    let repo = LocalRepo::open(&source.repo_dir).await?;
-    let local_ref = repo.resolve(&request.git_ref).await?;
+    let limit = request.limits.step;
+    let resolve = Some(step::RESOLVE);
+    let repo = within(limit, resolve, LocalRepo::open(&source.repo_dir)).await?;
+    let local_ref = within(limit, resolve, repo.resolve(&request.git_ref)).await?;
     let resolved = resolved_ref(&request.git_ref, &local_ref);
     reporter.report(&BuildEvent::ReferenceResolved {
         resolved: resolved.clone(),
     });
     if source.uncommitted {
-        ensure_head(&repo, &local_ref.sha).await?;
+        within(limit, resolve, ensure_head(&repo, &local_ref.sha)).await?;
     }
     ensure_approved_commit(repo.root(), &local_ref.sha, &request.fork_approval)?;
-    let untrusted = approve(&repo, project, &local_ref.sha, request).await?;
-    let overlay = snapshot(&repo, source.uncommitted, &local_ref.sha, reporter).await?;
-    let workspace = clone(&repo, project, reporter).await?;
-    check_out(&repo, &workspace, &resolved, overlay.as_ref(), reporter).await?;
+    let trust = approve(&repo, project, &local_ref.sha, request);
+    let untrusted = within(limit, resolve, trust).await?;
+    let changes = snapshot(&repo, source.uncommitted, &local_ref.sha, reporter);
+    let overlay = within(limit, resolve, changes).await?;
+    let clone = clone(&repo, project, reporter);
+    let workspace = within(limit, Some(step::CLONE), clone).await?;
+    let check_out = check_out(&repo, &workspace, &resolved, overlay.as_ref(), reporter);
+    within(limit, Some(step::CHECK_OUT), check_out).await?;
     ensure_identity(&repo, project, &workspace.repo_path())?;
     let ctx = LocalCheckout {
         request,
@@ -409,11 +417,9 @@ impl LocalCheckout<'_> {
 async fn build(ctx: LocalCheckout<'_>, reporter: &dyn ProgressReporter) -> Result<BuildOutput> {
     // Read before building, as registry builds do: the record of what was
     // built must not depend on what the build scripts do to `.git`.
-    let head = ctx
-        .workspace
-        .cloned_repository("local build()")?
-        .get_head_commit_pair()
-        .await?;
+    let clone = ctx.workspace.cloned_repository("local build()")?;
+    let read_head = clone.get_head_commit_pair();
+    let head = within(ctx.request.limits.step, Some(step::CHECK_OUT), read_head).await?;
     let version = local_version(&ctx)?;
     tracing::info!(
         "Building {} v{} from {} (local: {})",

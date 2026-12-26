@@ -120,7 +120,7 @@ impl Recorder {
 }
 
 /// GitHub's metadata answer for `full_name`.
-fn repo_json(full_name: &str, private: bool, default_branch: &str) -> String {
+pub(super) fn repo_json(full_name: &str, private: bool, default_branch: &str) -> String {
     serde_json::json!({
         "id": 30,
         "name": full_name.rsplit('/').next(),
@@ -134,7 +134,7 @@ fn repo_json(full_name: &str, private: bool, default_branch: &str) -> String {
 
 /// GitHub's answer for PR 7 of `base` at `head`, whose head lives in
 /// `head_repo` (a fork when it differs from `base`).
-fn pr_json(base: &str, head_repo: &str, head: &str) -> String {
+pub(super) fn pr_json(base: &str, head_repo: &str, head: &str) -> String {
     let repo = |full_name: &str| {
         serde_json::json!({
             "id": if full_name == base { 30 } else { 40 },

@@ -172,7 +172,6 @@ J phases not named share no file with these. J3 waits for P2.3.
   - napi: `err.code` is `BuildTimedOut` (its properties: P2.4).
 - **Rule:** `BuildCommand::produce` awaits nothing after delivery; `delivery_tests` checks it at every pause.
 - **For later tests:** `test_support::jump(duration)` moves tokio's clock past a limit while a real process runs, so no test depends on the machine's speed (instead of F15's short real limits). Copy its rules too: every wait ends when the build ends (`during`); hang guards use wall-clock time on another thread, since tokio's timeouts follow the moved clock (`must_end`); the runtime ends before the temp directory is removed; `test_support::assert_all_gone` is async: tokio reaps a killed child only when its driver wakes up.
-- **P2.1C:** drop "no step is stopped by it yet" from the doc of `BuildLimits::step`.
 
 ### P2.1B — Limit on builder commands
 
@@ -186,10 +185,12 @@ J phases not named share no file with these. J3 waits for P2.3.
 
 ### P2.1C — Limit on the pipeline's steps
 
-- **Files:** `core/src/commands/{build,local_build}.rs`, `core/README.md`.
-- **Do:** wrap the call sites of §2's table in `within(limits.step, Some(name), ..)`, in the pipeline, not in the git layer. The lookup before cloning maps expiry to `None`. In the README: the limits, the guarantee, and cancelling by dropping the future.
-- **Tests:** a clone from a stalled server (a local `TcpListener` that accepts and never answers, `http://127.0.0.1:<port>/…`) ends with step `resolve the reference` or `clone`; a warm with `.apvm.lock` held ends with `write the cache`; the build limit ends a build whose steps are all in time.
-- **Done:** with both limits set, no `await` of a build is without one.
+- **Files:** `core/src/commands/{build,local_build,deadline}.rs`, `core/README.md`; tests: `core/src/commands/build/{step_limit,delivery,from_repo}_tests.rs`, `core/tests/build_limit_e2e.rs`.
+- **Built:**
+  - Every call of §2's table is in `within(limits.step, Some(step::…), ..)`; the names are the constants of `commands::deadline::step`. The lookup before the clone maps its expiry to "not found".
+  - `receive_assets` takes the running downloads of a release, so it is what the limit drops. `download_release` reads its options from the `BuildRequest`.
+- **Rule:** a new `await` of the pipeline goes into a limited step. `step_limit_tests` checks every pause of each kind of build (`deadline::armed`); only the cache lookups may be outside, which count for the build limit.
+- **Not tested end to end:** a stalled download or version lookup. Both URLs are GitHub's own (`github/client.rs`), so a test seam stands in for them.
 
 ### P2.2A — A stopped build leaves nothing behind
 

@@ -11,7 +11,7 @@ use crate::commands::build_target::BuildTarget;
 use crate::commands::cache::{self, FilesToStore, ReleaseReuseOutcome, ReuseOutcome, StoreJob};
 use crate::commands::checked_out::{self, CheckedOut, Delivery, build_checked_out, deliver};
 use crate::commands::checkout::{checkout_resolved_on, unpinned_fork};
-use crate::commands::deadline::{BuildLimits, within};
+use crate::commands::deadline::{BuildLimits, step, within};
 use crate::commands::from_repo;
 use crate::commands::local_build::{self, LocalOrigin, LocalSource};
 use crate::commands::trust::{self, ForkApproval, ensure_fork_approved};
@@ -26,6 +26,7 @@ use apvm_config::Config;
 use apvm_storage::{ArtifactStore, ReleaseMetadata, StoredArtifact};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::task::JoinSet;
 
 // Re-export storage types for convenience (consumers don't need to add apvm-storage)
@@ -855,6 +856,38 @@ fn repoint_to_cache(artifacts: &mut [ProducedArtifact], stored: &[StoredArtifact
     }
 }
 
+/// Receive every asset of `downloads` as it arrives, within `limit` for all of
+/// them ([`step::DOWNLOAD`]). The first failure ends it, and so does dropping
+/// it; the downloads still running are then aborted.
+///
+/// # Arguments
+///
+/// * `limit` - The step limit
+/// * `downloads` - The running downloads, each ending with an asset's name
+///   and content
+/// * `deliver` - Takes each asset
+///
+/// # Errors
+///
+/// The error of a download or of `deliver`; [`Error::Build`] when a download
+/// panicked; [`Error::BuildTimedOut`] at the limit.
+async fn receive_assets(
+    limit: Option<Duration>,
+    mut downloads: JoinSet<Result<(String, Vec<u8>)>>,
+    mut deliver: impl FnMut(String, Vec<u8>) -> Result<()>,
+) -> Result<()> {
+    let receive = async move {
+        while let Some(joined) = downloads.join_next().await {
+            let downloaded =
+                joined.map_err(|e| Error::Build(format!("Download task failed: {e}")))?;
+            let (name, bytes) = downloaded?;
+            deliver(name, bytes)?;
+        }
+        Ok(())
+    };
+    within(limit, Some(step::DOWNLOAD), receive).await
+}
+
 /// A finished pipeline: its artifacts are delivered (or, for a warm, cached).
 /// Only the cache write of a delivering build may be left.
 pub(crate) struct Produced {
@@ -925,6 +958,10 @@ pub struct BuildCommand<'a> {
     /// `file://` fixture), so the pipeline runs without the network.
     #[cfg(test)]
     target_url: Option<String>,
+    /// Test seam: the version lookup before the clone never ends (its URL is
+    /// GitHub's own, so no fake server can stall it).
+    #[cfg(test)]
+    version_lookup_stalls: bool,
     /// Test seam: what git was handed (see [`GitSeen`]).
     #[cfg(test)]
     git_seen: std::sync::Mutex<GitSeen>,
@@ -965,6 +1002,8 @@ impl<'a> BuildCommand<'a> {
             #[cfg(test)]
             target_url: None,
             #[cfg(test)]
+            version_lookup_stalls: false,
+            #[cfg(test)]
             git_seen: std::sync::Mutex::default(),
         }
     }
@@ -1004,6 +1043,14 @@ impl<'a> BuildCommand<'a> {
     #[cfg(test)]
     pub(crate) fn with_target_url(mut self, url: impl Into<String>) -> Self {
         self.target_url = Some(url.into());
+        self
+    }
+
+    /// Test seam: let the version lookup before the clone never end (see
+    /// `version_lookup_stalls`).
+    #[cfg(test)]
+    pub(crate) fn with_stalled_version_lookup(mut self) -> Self {
+        self.version_lookup_stalls = true;
         self
     }
 
@@ -1184,22 +1231,23 @@ impl<'a> BuildCommand<'a> {
         // instead of a cryptic "Authentication failed" from git. For
         // another repository, the target's visibility decides (not the
         // registry project's).
-        let target = self.build_target(&request, project_info, reporter).await?;
+        let limit = request.limits.step;
+        let look_up = self.build_target(&request, project_info, reporter);
+        let target = within(limit, Some(step::RESOLVE), look_up).await?;
         target.ensure_token(self.config.github_token.as_deref())?;
 
         self.warn_if_uncached(reporter, warm_cache);
 
         // 3. Early-resolve GitHub refs that don't need a local repo (PRs,
         // releases, version-as-release). See `try_early_resolve_github_ref`.
-        let early_resolved = self
-            .try_early_resolve_github_ref(
-                &request.git_ref,
-                &target.owner,
-                &target.repo,
-                target.has_releases,
-                reporter,
-            )
-            .await?;
+        let look_up = self.try_early_resolve_github_ref(
+            &request.git_ref,
+            &target.owner,
+            &target.repo,
+            target.has_releases,
+            reporter,
+        );
+        let early_resolved = within(limit, Some(step::RESOLVE), look_up).await?;
 
         // 3b. Release refs download pre-built assets, skipping clone/build.
         // Never another repository's (refused before; kept total).
@@ -1212,28 +1260,15 @@ impl<'a> BuildCommand<'a> {
                     &other.full_name,
                 ));
             }
-            let variants = request.variant_refs();
             return self
-                .download_release(
-                    project_info,
-                    &target,
-                    tag,
-                    &request.git_ref,
-                    request.version.as_deref(),
-                    &variants,
-                    request.output_dir.as_path(),
-                    request.no_cache,
-                    warm_cache,
-                    reporter,
-                )
+                .download_release(&request, project_info, &target, tag, reporter, warm_cache)
                 .await;
         }
 
         // 4. Resolve the reference to a concrete commit before cloning, and
         // trust a fork PR of the registry owner (S16) before any gate.
-        let mut resolved = self
-            .resolve_reference(early_resolved, &target, &request.git_ref, reporter)
-            .await?;
+        let resolve = self.resolve_reference(early_resolved, &target, &request.git_ref, reporter);
+        let mut resolved = within(limit, Some(step::RESOLVE), resolve).await?;
         trust::mark_trusted_owner(&mut resolved, project_info);
         refuse_unpinned_fork(&resolved)?;
         from_repo::refuse_unpinned_target(&resolved, &target)?;
@@ -1430,7 +1465,8 @@ impl<'a> BuildCommand<'a> {
         let predicted = match cache::predicted_version(builder, request.version.as_deref()) {
             Some(version) => version,
             None => {
-                self.detect_version_pre_clone_on(project_info, target, &commit, reporter)
+                let limit = request.limits.step;
+                self.detect_version_pre_clone_on(project_info, target, &commit, limit, reporter)
                     .await?
             }
         };
@@ -1496,9 +1532,9 @@ impl<'a> BuildCommand<'a> {
     /// source override is needed later (source already carries this version).
     ///
     /// Best-effort: returns `None` when the builder declares no version files,
-    /// or on any fetch/parse failure (missing file, network/auth error), and the
-    /// caller falls back to cloning. It never errors — a detection miss must
-    /// never break a build.
+    /// on any fetch/parse failure (missing file, network/auth error), or once
+    /// `limit` has passed, and the caller falls back to cloning. It never
+    /// errors — a detection miss must never break a build.
     ///
     /// `target` is the repository the version file(s) are fetched from.
     async fn detect_version_pre_clone_on(
@@ -1506,6 +1542,7 @@ impl<'a> BuildCommand<'a> {
         project_info: &Project,
         target: &BuildTarget,
         commit: &str,
+        limit: Option<Duration>,
         reporter: &dyn ProgressReporter,
     ) -> Option<String> {
         let files = project_info.builder.version_source_files();
@@ -1520,9 +1557,14 @@ impl<'a> BuildCommand<'a> {
                 commit.chars().take(7).collect::<String>()
             ),
         });
-        let detected = self
-            .fetch_and_detect_version(project_info, target, commit, &files)
-            .await;
+        let look_up = self.fetch_and_detect_version(project_info, target, commit, &files);
+        let look_up = async { Ok(look_up.await) };
+        let detected = within(limit, Some(step::RESOLVE), look_up)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::debug!(%error, "pre-clone version lookup stopped; will clone");
+                None
+            });
         reporter.report(&BuildEvent::PhaseCompleted {
             phase: BuildPhase::Preflight,
         });
@@ -1545,6 +1587,10 @@ impl<'a> BuildCommand<'a> {
         commit: &str,
         files: &[&str],
     ) -> Option<String> {
+        #[cfg(test)]
+        if self.version_lookup_stalls {
+            return std::future::pending().await;
+        }
         let mut fetched: Vec<(&str, Vec<u8>)> = Vec::with_capacity(files.len());
         for path in files {
             match self
@@ -1692,7 +1738,9 @@ impl<'a> BuildCommand<'a> {
             phase: BuildPhase::Clone,
             message: format!("Cloning {}", target.repo_url),
         });
-        clone_target(&workspace, target).await?;
+        let limit = request.limits.step;
+        let clone = clone_target(&workspace, target);
+        within(limit, Some(step::CLONE), clone).await?;
         reporter.report(&BuildEvent::PhaseCompleted {
             phase: BuildPhase::Clone,
         });
@@ -1709,16 +1757,18 @@ impl<'a> BuildCommand<'a> {
                 apvm_sites::printable(&resolved.detailed_description())
             ),
         });
-        if target.other_repo.is_none() {
-            reset_to_default_branch(&workspace, target).await?;
-        }
-
-        // Checkout the resolved ref (by its exact kind, never a lookalike;
-        // commits and PRs verified), before any cache reuse or build step.
-        checkout_resolved_on(&workspace, &resolved, target.other_repo.as_ref(), reporter).await?;
-
-        // Commit SHA after checkout — authoritative record of what was built.
-        let (commit, commit_short) = repo.get_head_commit_pair().await?;
+        let check_out = async {
+            if target.other_repo.is_none() {
+                reset_to_default_branch(&workspace, target).await?;
+            }
+            // Checkout the resolved ref (by its exact kind, never a lookalike;
+            // commits and PRs verified), before any cache reuse or build step.
+            let other = target.other_repo.as_ref();
+            checkout_resolved_on(&workspace, &resolved, other, reporter).await?;
+            // Commit SHA after checkout — authoritative record of what was built.
+            repo.get_head_commit_pair().await
+        };
+        let (commit, commit_short) = within(limit, Some(step::CHECK_OUT), check_out).await?;
 
         // Another repository's code must be this project's, checked before
         // anything reads or runs it (as local builds do).
@@ -1896,9 +1946,12 @@ impl<'a> BuildCommand<'a> {
             let files = files.reusing(in_cache);
             if !warm_cache {
                 store_job = Some(StoreJob::build(store, metadata, files));
-            } else if let Some(stored) = cache::store_build(store, metadata, files, reporter).await
-            {
-                repoint_to_cache(&mut output.result.artifacts, &stored.artifacts);
+            } else {
+                let write =
+                    async { Ok(cache::store_build(store, metadata, files, reporter).await) };
+                if let Some(stored) = within(limit, Some(step::WRITE_CACHE), write).await? {
+                    repoint_to_cache(&mut output.result.artifacts, &stored.artifacts);
+                }
             }
         }
 
@@ -2240,33 +2293,31 @@ impl<'a> BuildCommand<'a> {
     ///
     /// # Arguments
     ///
+    /// * `request` - The build request: its variants (none: all matching
+    ///   assets), output directory (ignored by a warm), `no_cache` (skips
+    ///   *reading* the cache only) and step limit; its version is ignored with
+    ///   a warning
     /// * `project_info` - Project information from registry (name, builder)
     /// * `target` - The repository the release is fetched from
-    /// * `tag` - Release tag name (e.g., `"v5.6.8"`)
-    /// * `user_input` - The user's original input string (e.g., `"5.6.8"`, `"release:v5.6.8"`)
-    /// * `version` - User-provided version override (will be ignored with a warning)
-    /// * `variants` - Requested variants (empty = all matching assets)
-    /// * `output_dir` - Directory where downloaded assets will be placed
-    ///   (ignored when `warm_cache` is set — nothing is delivered)
-    /// * `no_cache` - Skip *reading* the cache (the download still warms it)
+    /// * `tag` - Release tag name (e.g., `"v5.6.8"`) the request's reference
+    ///   (e.g., `"5.6.8"`, `"release:v5.6.8"`) resolved to
+    /// * `reporter` - Progress reporter for receiving build events
     /// * `warm_cache` - Warm-only: deliver nothing; cached assets are referenced
     ///   in place and freshly downloaded ones go to a temp dir just long enough
     ///   to be copied into the cache
-    /// * `reporter` - Progress reporter for receiving build events
-    #[allow(clippy::too_many_arguments)]
     async fn download_release(
         &self,
-        project_info: &crate::projects::Project,
+        request: &BuildRequest,
+        project_info: &Project,
         target: &BuildTarget,
         tag: &str,
-        user_input: &str,
-        version: Option<&str>,
-        variants: &[&str],
-        output_dir: &Path,
-        no_cache: bool,
-        warm_cache: bool,
         reporter: &dyn ProgressReporter,
+        warm_cache: bool,
     ) -> Result<Produced> {
+        let user_input = &request.git_ref;
+        let variants = request.variant_refs();
+        let output_dir = request.output_dir.as_path();
+        let limit = request.limits.step;
         let owner = &target.owner;
         let repo = &target.repo;
         let builder = project_info.builder.as_ref();
@@ -2301,9 +2352,8 @@ impl<'a> BuildCommand<'a> {
             ),
         });
 
-        let release = self
-            .github
-            .get_release_by_tag(owner, repo, tag)
+        let look_up = self.github.get_release_by_tag(owner, repo, tag);
+        let release = within(limit, Some(step::RESOLVE), look_up)
             .await?
             .ok_or_else(|| Error::ReleaseNotFound {
                 tag: tag.to_string(),
@@ -2362,7 +2412,7 @@ impl<'a> BuildCommand<'a> {
         // Consult the release cache: copy any already-cached assets and learn
         // which still need downloading (full hit, partial, or full miss —
         // mirroring the build cache).
-        let caching = self.store.is_some() && !no_cache;
+        let caching = self.caching_enabled(request);
         let reuse = if let (true, Some(store)) = (caching, self.store.clone()) {
             reporter.report(&BuildEvent::PhaseStarted {
                 phase: BuildPhase::Cache,
@@ -2455,7 +2505,8 @@ impl<'a> BuildCommand<'a> {
 
             // JoinSet::spawn requires `Future + Send + 'static`, so we use the
             // standalone `download_asset_owned` (takes all data by ownership).
-            // On first error, remaining tasks are aborted (JoinSet is dropped).
+            // `receive_assets` owns the set: at the first error, the limit or a
+            // dropped build, the remaining tasks are aborted.
             let token = self.github.token();
             let mut download_tasks: JoinSet<Result<(String, Vec<u8>)>> = JoinSet::new();
             for asset in &to_download {
@@ -2473,13 +2524,7 @@ impl<'a> BuildCommand<'a> {
                 ));
             }
 
-            while let Some(join_result) = download_tasks.join_next().await {
-                // JoinError (task panic/cancellation).
-                let download_result =
-                    join_result.map_err(|e| Error::Build(format!("Download task failed: {e}")))?;
-                // Download errors from the HTTP request.
-                let (asset_name, bytes) = download_result?;
-
+            receive_assets(limit, download_tasks, |asset_name, bytes| {
                 // Warming writes to the temp dir; a normal download to the
                 // output dir (both are `download_dir`), where another build
                 // may replace it: the cache write gets its own copy.
@@ -2505,7 +2550,9 @@ impl<'a> BuildCommand<'a> {
                     ProducedArtifact::new(variant_id, dest, asset_name, bytes.len() as u64)
                         .with_origin(ArtifactOrigin::Downloaded),
                 );
-            }
+                Ok(())
+            })
+            .await?;
 
             reporter.report(&BuildEvent::PhaseCompleted {
                 phase: BuildPhase::ReleaseDownload,
@@ -2515,7 +2562,7 @@ impl<'a> BuildCommand<'a> {
         // The version is always derived from the release tag, not the CLI --ver
         // arg. Release assets are pre-built at a fixed version in the tag name.
         let resolved_version = version_from_tag(tag);
-        if let Some(provided) = version {
+        if let Some(provided) = request.version.as_deref() {
             reporter.report(&BuildEvent::Warning(format!(
                 "Ignoring provided version '{provided}': \
                  release '{tag}' already defines version '{resolved_version}'"
@@ -2582,10 +2629,12 @@ impl<'a> BuildCommand<'a> {
             let files = files.reusing(in_cache);
             if !warm_cache {
                 store_job = Some(StoreJob::release(store, metadata, files));
-            } else if let Some(stored) =
-                cache::store_release(store, metadata, files, reporter).await
-            {
-                repoint_to_cache(&mut output.result.artifacts, &stored.assets);
+            } else {
+                let write =
+                    async { Ok(cache::store_release(store, metadata, files, reporter).await) };
+                if let Some(stored) = within(limit, Some(step::WRITE_CACHE), write).await? {
+                    repoint_to_cache(&mut output.result.artifacts, &stored.assets);
+                }
             }
         }
 
@@ -2619,6 +2668,9 @@ mod from_repo_tests;
 
 #[cfg(all(test, unix))]
 mod delivery_tests;
+
+#[cfg(all(test, unix))]
+mod step_limit_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2707,7 +2759,7 @@ mod tests {
             reporter: &dyn ProgressReporter,
         ) -> Option<String> {
             let target = BuildTarget::registry(project_info);
-            self.detect_version_pre_clone_on(project_info, &target, commit, reporter)
+            self.detect_version_pre_clone_on(project_info, &target, commit, None, reporter)
                 .await
         }
     }
@@ -5370,20 +5422,9 @@ mod tests {
 
         let lock = lock_cache(cache.path());
         let download = async |reporter: &dyn ProgressReporter| {
-            let (tag, input, dir) = ("v1.0.0", "release:v1.0.0", out.path());
+            let request = BuildRequest::new("test", "release:v1.0.0", out.path());
             let produced = cmd
-                .download_release(
-                    project,
-                    &target,
-                    tag,
-                    input,
-                    None,
-                    &[],
-                    dir,
-                    false,
-                    false,
-                    reporter,
-                )
+                .download_release(&request, project, &target, "v1.0.0", reporter, false)
                 .await?;
             Ok(produced.finish(reporter).await)
         };

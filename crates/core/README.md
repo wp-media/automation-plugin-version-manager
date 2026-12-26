@@ -65,6 +65,7 @@ apvm-core/src/
 │   ├── build.rs        BuildCommand + BuildRequest (full build orchestration)
 │   ├── cache.rs        Artifact-cache decisions (lookups, reuse, warming)
 │   ├── build_target.rs The repository a build clones (registry, or another GitHub repository)
+│   ├── deadline.rs     BuildLimits and how work is stopped at a limit
 │   ├── checked_out.rs  Steps shared by builds with a checked-out tree (identity, version, builder, artifacts)
 │   ├── checkout.rs     Checking out a resolved ref by its exact kind, verified (pinned for another repository)
 │   ├── from_repo.rs    Guards of builds from another GitHub repository (`from_repo`)
@@ -474,8 +475,8 @@ The shared `get_nth_release(owner, repo, index, stable_only)` method underpins t
 
 The high-level build orchestrator, driven by a `BuildRequest` (project, git
 ref, output directory, optional version/variants, the per-call cache
-override `no_cache`, `fork_approval`, `local: Option<LocalSource>` and
-`from_repo: Option<GitHubRepo>`). A
+override `no_cache`, `fork_approval`, `local: Option<LocalSource>`,
+`from_repo: Option<GitHubRepo>` and the [`limits`](#time-limits-and-cancelling)). A
 request with `local` takes the [local pipeline](#local-repository-builds)
 right after the project/platform/version checks; one with `from_repo`
 [builds from that repository](#builds-from-another-github-repository).
@@ -486,6 +487,30 @@ Otherwise it:
 3. Checks if the ref is a plain release tag and serves/downloads its assets (cache-aware)
 4. Resolves the ref to a commit **before** cloning, applies the [trust gate](#trust-gate-forkapproval), then tries the cache fast path. A hit requires the commit **and** version to match; when the version isn't known statically (a source-versioned plugin built without `--ver`), it is detected pre-clone by fetching just the plugin's version file at the commit (no clone), so a repeat build of the same commit still hits the cache
 5. Falls through to git-based builds (clone → checkout → build → collect), reusing any cached variants and warming the cache afterwards. That write starts once the artifacts are delivered and is waited for at most 60 s (e.g. another process holds the cache lock); then the build succeeds with a `Warning` that it may not be cached
+
+### Time limits and cancelling
+
+`.limits(BuildLimits { build, step })` on `BuildRequest` and `WarmRequest`: each an `Option<Duration>`, `None` (the default) for no limit. Zero is `Error::Config` before any work. What reaches a limit is stopped and ends with `Error::BuildTimedOut { limit, step }`; whichever limit comes first gives the error. A limit needs a Tokio runtime with time enabled.
+
+- **`build`** covers the call from its start to the delivery of the artifacts, opening the cache included. What follows delivery is outside it, so a delivered build is never reported as timed out: the cache write and closing the cache (at most 80 s in all). For a warm the cache write is the result, so it is inside.
+- **`step`** is what each step may take; every one starts anew. `BuildTimedOut::step` names it (`None`: the build limit):
+
+| Step | Covers |
+|---|---|
+| `resolve the reference` | each GitHub or git lookup before the clone; local builds: opening the repository, the ref, the trust check, the snapshot of uncommitted changes |
+| `clone` | clone and fetch |
+| `check out` | everything from there to the verified commit, uncommitted changes included |
+| the builder's label | each tool install, setup or build command |
+| `download the release` | all assets together |
+| `write the cache` | warms only |
+
+Two steps do not end the build at their limit: an optional tool that is not installed in time is a `Warning`, and a version not found in time before the clone is read after it. Looking a build up in the cache counts for `build` only. Rust code without an `await` (a builder's hooks, zipping, copying to the output directory) is not interrupted: a limit is noticed when it returns.
+
+To cancel a build, drop its future (e.g. `tokio::select!`, `JoinHandle::abort`). Stopped either way:
+
+- the running step's [process tree](#child-processes) is killed, except a process whose parent had already exited and, on Windows, everything but the command itself;
+- the temporary workspace is removed, and nothing of the build writes to the output directory any more. Zips put there before the stop stay, complete, but may not be all of them: ignore them;
+- a cache write under way goes on in the background from its own copies (a warm's fails once its workspace is gone): the build is cached completely or not at all.
 
 ### Trust gate (`ForkApproval`)
 
@@ -677,7 +702,8 @@ All errors use the `Error` enum derived with [thiserror](https://docs.rs/thiserr
 | `GitHub(octocrab::Error)`  | GitHub API errors (rate limit, auth, network); an HTTP error shows its status and GitHub's message |
 | `Git(String)`              | Git command failures                           |
 | `Build(String)`            | Build process failures                         |
-| `Config(String)`           | Invalid configuration                          |
+| `BuildTimedOut { limit, step }` | A build or warm stopped at a [time limit](#time-limits-and-cancelling): of `step`, or of the whole build (`None`) |
+| `Config(String)`           | Invalid configuration, or a time limit of zero |
 | `Project(String)`          | Project-level errors                           |
 | `ProjectNotFound(String)`  | Unknown project name                           |
 | `LocalRepo { path, reason }` | Unusable local repository (missing, not a work tree, bare, non-UTF-8 root), uncommitted changes on a ref that is not `HEAD`, a partial clone missing objects, an unsafe overlay symlink, or not the project's repository (identity files) |
