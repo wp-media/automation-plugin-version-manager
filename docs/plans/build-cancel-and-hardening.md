@@ -1,6 +1,6 @@
 # Build cancel, build timeout, and two hardening fixes
 
-Status: **decided** (2026-12-24), not started. Target **3.6.0**, together with [json-output](json-output.md) (phases "J…" below). Covers [#2](https://github.com/wp-media/automation-plugin-version-manager/issues/2) and E10, E11 of [site-deployment §15](site-deployment.md#15-enhancements-after-340). Line numbers: `develop` at `d842e0b`; paths are under `crates/`. Audited 2026-12-24; every finding was reproduced or read in the code before it was applied.
+Status: **implemented** (2026-12-26), all but P3, the release of **3.6.0**, which also has [json-output](json-output.md) (phases "J…" below). Decided 2026-12-24. Covers [#2](https://github.com/wp-media/automation-plugin-version-manager/issues/2) and E10, E11 of [site-deployment §15](site-deployment.md#15-enhancements-after-340). Line numbers: `develop` at `d842e0b`; paths are under `crates/`. Audited 2026-12-24; every finding was reproduced or read in the code before it was applied.
 
 ## TL;DR
 
@@ -96,19 +96,6 @@ Rust ≥ 1.97, edition 2024; locked: tokio 1.54.1, napi 3.17.0, napi-derive 3.8.
 | P2.5A | napi: a call can be aborted (Rust side) | S | medium | none | all but P2.4, P2.5B |
 | P2.5B | napi `signal` | M | hard | P2.4, P2.5A | P2.3 |
 | P3 | Release 3.6.0 | XS | easy | all, J7 | none |
-
-J phases not named share no file with these. J3 waits for P2.3.
-
-**Waves** (3 workers; the lanes match json-output §6; phases of a lane run one after the other):
-
-| Wave | Lane 1 | Lane 2 | Lane 3 |
-|---|---|---|---|
-| 1 | J0.1 → J0.2 → **P1.4** | J1.1A → J1.1B | **P1.1 → P1.2 → P1.3 → P1.5 → P1.6** |
-| 2 | J1.2A → J1.2B → J1.3 → J1.5 | J0.3 → J1.4 | **P2.1A → P2.1B → P2.1C → P2.2A** |
-| 3 | J4.1 → J4.2 | J2.1 → J2.2 | **P2.2B → P2.3** → J3 |
-| 4 | J4.3 → J4.4 → J4.5 | J6 → J2.3 | **P2.4 → P2.5A → P2.5B** |
-| 5 | J5.1 | J5.2 | J5.3 |
-| 6 | J7 → **P3** | | |
 
 ### P1.1 — Version detection never panics
 

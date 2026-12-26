@@ -11,7 +11,9 @@
 //!
 //! To add or change a document: edit the group's `ROWS`, then
 //! [`HOW_TO_WRITE`]. What changes from run to run gets a name instead
-//! ([`Scene::named`]).
+//! ([`Scene::named`]). A command's main sample shows the full document, never
+//! the empty case (a cache with builds, not `report: null`): that one is a
+//! second sample, with a `case`.
 //!
 //! Nothing here needs a network or touches the real home: every run has a
 //! throwaway one ([`common::Sandbox`]).
