@@ -219,7 +219,10 @@ repair  {cache_dir, report: {outcome: "healthy"|"rebuilt"|"recovered",
 ```
 
 - `failures` lists what could not be removed; the exit status is still 0. What
-  to do about them, and about `orphan_release_dirs`, is a `hint`.
+  to do about those of `clean` and `clear`, and about `orphan_release_dirs`, is
+  a `hint`.
+- `clean`, `clear`, `gc` and `repair` wait, without a limit, while another apvm
+  is changing the cache (`clean --dry-run` does not).
 - `verify` with issues: `ok: false`, exit 1. `expected` and `actual` are
   numbers for `size_mismatch`, SHA-256 text for `checksum_mismatch`, else
   `null`; `details` is text for the last two kinds, else `null`.

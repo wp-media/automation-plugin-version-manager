@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "error": {
+    "code": "cache_failed",
+    "message": "Cache error: storage database corrupted at <CACHE>/apvm.db: file is not a database\n  The cache database is corrupt — run `apvm cache repair` to recover it.",
+    "problems": []
+  }
+}

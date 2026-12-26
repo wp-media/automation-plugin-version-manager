@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "cache_dir": "<CACHE>",
+  "report": {
+    "stale_build_rows": 1,
+    "stale_release_rows": 1,
+    "orphan_dirs_removed": 1,
+    "orphan_bytes_removed": 6,
+    "stale_temp_files_removed": 1,
+    "damaged_artifacts": 4,
+    "damaged_bytes_removed": 47,
+    "failures": [
+      "failed to open <CACHE>/wp-rocket/commits/3.21.0/ccccccc/unreadable.zip: Permission denied (os error 13)"
+    ]
+  }
+}

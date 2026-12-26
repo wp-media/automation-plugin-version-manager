@@ -9,7 +9,8 @@
 //!
 //! All I/O goes through a [`Console`] (report → stdout, diagnostics and
 //! prompts → stderr, confirmation), and every report is rendered by a pure
-//! function, so each path is unit-testable.
+//! function, so each path is unit-testable. The `--json` answers are
+//! [`json`]'s, built from the same core reports, errors and advice.
 //!
 //! These operate directly on the configured cache directory and are
 //! **independent of the `cache` on/off setting** — you can inspect or clean a
@@ -29,8 +30,10 @@ use apvm_core::maintenance::{
 };
 
 use super::inventory::{self, Failure};
-use super::json::{Reply, not_yet};
+use super::json::Reply;
 use crate::prompt;
+
+mod json;
 
 /// Arguments for the `cache` command.
 #[derive(Args, Debug)]
@@ -119,22 +122,23 @@ impl CleanArgs {
 }
 
 impl CacheArgs {
-    /// The command's `--json` answer. Not made yet: refused ([`not_yet`]).
+    /// The command's `--json` answer, see [`json::reply`].
     ///
     /// # Arguments
     ///
-    /// * `_cache_dir` - The resolved cache directory
-    /// * `_console` - The run's console (`main`'s): notices for the document
+    /// * `cache_dir` - The resolved cache directory
+    /// * `console` - The run's console (`main`'s): diagnostics, the question
+    ///   of `clear`, and the notices of the document
     ///
     /// # Errors
     ///
-    /// The refusal.
+    /// Those of [`json::reply`].
     pub fn reply(
         &self,
-        _cache_dir: &Path,
-        _console: &mut inventory::Console<'_>,
+        cache_dir: &Path,
+        console: &mut inventory::Console<'_>,
     ) -> Result<Reply, Failure> {
-        Err(not_yet("cache"))
+        json::reply(&self.action, &CacheMaintenance::new(cache_dir), console)
     }
 
     /// Execute the cache command against `cache_dir` (the resolved cache
@@ -246,17 +250,24 @@ fn verify(
         return report_empty(cache, console);
     };
     if issues.is_empty() {
-        let depth = if checksum { "checksum" } else { "size" };
         (console.out)(&format!(
-            "Cache verified ({depth} check): no issues found.\n"
+            "Cache verified ({} check): no issues found.\n",
+            depth_name(checksum)
         ));
         return Ok(());
     }
     (console.err)(&issues_text(&issues));
-    Err(Error::Cache(format!(
-        "verification found {} issue(s)",
-        issues.len()
-    )))
+    Err(issues_found(&issues))
+}
+
+/// What `verify` checked, in a word: `checksum` or `size`.
+fn depth_name(checksum: bool) -> &'static str {
+    if checksum { "checksum" } else { "size" }
+}
+
+/// The error `verify` ends with when it found `issues`.
+fn issues_found(issues: &[VerifyIssue]) -> Error {
+    Error::Cache(format!("verification found {} issue(s)", issues.len()))
 }
 
 /// `apvm cache repair` — recover the cache. Never offers itself as the
@@ -277,12 +288,9 @@ fn clear(cache: &CacheMaintenance, yes: bool, console: &mut Console<'_>) -> apvm
     if !cache.opens().map_err(hint_with_repair)? {
         return report_empty(cache, console);
     }
-    let prompt = format!(
-        "Remove ALL cached artifacts in {}? [y/N] ",
-        cache.dir().display()
-    );
+    let prompt = format!("{} [y/N] ", clear_question(cache.dir()));
     if !yes && !(console.ask)(&prompt)? {
-        (console.out)("Aborted. Nothing was removed.\n");
+        (console.out)(CLEAR_ABORTED);
         return Ok(());
     }
     let Some(report) = cache.clear().map_err(hint_with_repair)? else {
@@ -291,6 +299,14 @@ fn clear(cache: &CacheMaintenance, yes: bool, console: &mut Console<'_>) -> apvm
     (console.out)(&cleared_text(&report));
     (console.err)(&failures_text(&report.failures, GC_RETRIES));
     Ok(())
+}
+
+/// What a declined `clear` prints.
+const CLEAR_ABORTED: &str = "Aborted. Nothing was removed.\n";
+
+/// The question of `clear`, without its `[y/N]` hint.
+fn clear_question(dir: &Path) -> String {
+    format!("Remove ALL cached artifacts in {}?", dir.display())
 }
 
 /// Print the no-cache note.
@@ -532,13 +548,20 @@ fn repair_text(report: &RepairReport) -> String {
             report.entries_skipped
         ));
     }
-    if report.orphan_release_dirs > 0 {
-        lines.push(format!(
-            "  {} cached release(s) could not be re-indexed (re-download or `apvm cache gc`).",
-            report.orphan_release_dirs
-        ));
+    if let Some(advice) = orphan_releases_text(report.orphan_release_dirs) {
+        lines.push(format!("  {advice}."));
     }
     lines_text(&lines)
+}
+
+/// What to do about the `count` releases a repair could not re-index;
+/// `None` when there are none.
+fn orphan_releases_text(count: u64) -> Option<String> {
+    (count > 0).then(|| {
+        format!(
+            "{count} cached release(s) could not be re-indexed (re-download or `apvm cache gc`)"
+        )
+    })
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -632,7 +655,7 @@ mod tests {
     use apvm_storage::{ArtifactStore, BuildMetadata, BuildSource, SourceArtifact};
 
     /// `apvm cache clean` with no flags.
-    fn clean_args() -> CleanArgs {
+    pub(super) fn clean_args() -> CleanArgs {
         CleanArgs {
             older_than: None,
             project: None,
@@ -643,7 +666,7 @@ mod tests {
     }
 
     /// Seed a build with one artifact into a fresh cache directory.
-    fn seed(cache: &Path) {
+    pub(super) fn seed(cache: &Path) {
         let store = ArtifactStore::open(cache).unwrap();
         let src = tempfile::tempdir().unwrap();
         let zip = src.path().join("wp-rocket-3.17.4.zip");
@@ -867,7 +890,7 @@ mod tests {
     }
 
     /// Every action, with the flags that matter for the no-cache paths.
-    fn all_actions() -> Vec<CacheAction> {
+    pub(super) fn all_actions() -> Vec<CacheAction> {
         vec![
             CacheAction::Info,
             CacheAction::Clean(clean_args()),
@@ -883,7 +906,7 @@ mod tests {
 
     /// Store an extra build (`project`) and a release so scoped cleans have
     /// something to discriminate.
-    fn seed_more(cache: &Path, project: &str) {
+    pub(super) fn seed_more(cache: &Path, project: &str) {
         let store = ArtifactStore::open(cache).unwrap();
         let src = tempfile::tempdir().unwrap();
         let zip = src.path().join(format!("{project}.zip"));

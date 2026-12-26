@@ -25,6 +25,10 @@ const LOG_TIME: &[u8] = b"0000-00-00T00-00-00Z";
 /// How a staging directory's name starts; `mktemp` ends it.
 const STAGING: &str = "/apvm.";
 
+/// How the name of a damaged database's copy starts; the time in
+/// milliseconds ends it.
+const DAMAGED_COPY: &str = "/apvm.db.corrupt-";
+
 /// The account running the tests, which owns the sites of the fake server.
 pub struct Account {
     /// The user.
@@ -72,7 +76,7 @@ pub fn named(text: &str, account: &Account) -> String {
         };
         named.push(match value {
             Some(name) => with_value(line, name),
-            None => random_named(&times_named(line)),
+            None => random_named(&copies_named(&times_named(line))),
         });
         at += 1;
     }
@@ -218,14 +222,29 @@ fn starts_like(text: &str, shape: &[u8]) -> bool {
             })
 }
 
+/// `line` with the time in a [`DAMAGED_COPY`]'s name as `<MS>`.
+fn copies_named(line: &str) -> String {
+    let mut parts = line.split(DAMAGED_COPY);
+    let first = parts.next().unwrap_or_default().to_string();
+    parts.fold(first, |named, part| {
+        let rest = part.trim_start_matches(|c: char| c.is_ascii_digit());
+        let time = if rest.len() < part.len() { "<MS>" } else { "" };
+        format!("{named}{DAMAGED_COPY}{time}{rest}")
+    })
+}
+
 /// `line` with the random part of a [`STAGING`] directory's name as
-/// `<RANDOM>`.
+/// `<RANDOM>`. `/apvm.db` is the cache's database, not one.
 fn random_named(line: &str) -> String {
     let mut parts = line.split(STAGING);
     let first = parts.next().unwrap_or_default().to_string();
     parts.fold(first, |named, part| {
         let rest = part.trim_start_matches(|c: char| c.is_ascii_alphanumeric());
-        format!("{named}{STAGING}<RANDOM>{rest}")
+        let name = match part.strip_suffix(rest) {
+            Some("db") => "db",
+            _ => "<RANDOM>",
+        };
+        format!("{named}{STAGING}{name}{rest}")
     })
 }
 
@@ -278,6 +297,14 @@ mod tests {
                 "wp x /tmp/apvm.aB3/package-1.zip /tmp/apvm.Zz9",
                 "wp x /tmp/apvm.<RANDOM>/package-1.zip /tmp/apvm.<RANDOM>",
             ),
+            (
+                "/tmp/apvm.dbX9z/package-1.zip",
+                "/tmp/apvm.<RANDOM>/package-1.zip",
+            ),
+            (
+                "\"/c/apvm.db.corrupt-1766700000000\"",
+                "\"/c/apvm.db.corrupt-<MS>\"",
+            ),
         ] {
             assert_eq!(seen(text), expected);
         }
@@ -307,6 +334,8 @@ mod tests {
             "2026-12-26T04:51:37.123 +00:00",
             "2026-12-26T04-51-37",
             "2026-12-26T04:51-37Z",
+            // The cache's database, and no copy of it.
+            "/c/apvm.db: bad, /c/apvm.db.corrupt-x",
             // The end of the text.
             "}\n\n",
             "}\r\n",

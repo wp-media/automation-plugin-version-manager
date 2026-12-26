@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "cache_dir": "<CACHE>",
+  "report": {
+    "dry_run": false,
+    "builds_deleted": 2,
+    "releases_deleted": 2,
+    "bytes_freed": 125,
+    "failures": [
+      "wp-rocket/commits/3.20.0/bbbbbbb: outside the store layout or behind a symlink; left on disk (remove it by hand)"
+    ]
+  },
+  "notices": [
+    {
+      "kind": "hint",
+      "message": "`apvm cache gc` retries failed removals"
+    }
+  ]
+}
