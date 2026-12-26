@@ -8,11 +8,12 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::Barrier;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use apvm_storage::{
-    ArtifactStore, BuildClaim, BuildKey, BuildLocks, BuildMetadata, BuildSource, BusyBuilds, Error,
-    LookupKey, LookupRequest, SourceArtifact, StoreState, VerifyMode,
+    ArtifactStore, BuildClaim, BuildKey, BuildLocks, BuildMetadata, BuildSource, BusyBuilds,
+    CleanOptions, Error, GcReport, LookupKey, LookupRequest, SourceArtifact, StoreState,
+    VerifyMode,
 };
 
 const PROJECT: &str = "backwpup";
@@ -596,4 +597,201 @@ fn the_lock_directory_does_not_make_a_cache_someone_elses() {
         ArtifactStore::inspect(&foreign).unwrap(),
         StoreState::Foreign { entry } if entry == "my-plugin"
     ));
+}
+
+// ---- gc ---------------------------------------------------------------------
+
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Set the modification time of the file `path`.
+fn set_time(path: &Path, time: SystemTime) {
+    let file = std::fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(time).unwrap();
+}
+
+/// Make the file `path` as old as `age`.
+fn set_age(path: &Path, age: Duration) {
+    set_time(path, SystemTime::now() - age);
+}
+
+/// Run `gc` at every depth; the lock files must not show in its report.
+#[track_caller]
+fn gc_unreported(cache: &Cache) {
+    for mode in [VerifyMode::Presence, VerifyMode::Size, VerifyMode::Checksum] {
+        let report = cache.store.gc_with(mode).unwrap();
+        assert_eq!(format!("{report:?}"), format!("{:?}", GcReport::default()));
+    }
+}
+
+#[test]
+fn gc_deletes_old_lock_files_and_the_next_claim_works() {
+    let cache = Cache::new();
+    drop(mine(claim(&cache.store, &["free", "pro"])));
+    let files = lock_files(&cache);
+    assert_eq!(files.len(), 3, "the gate, one a variant");
+    files.iter().for_each(|file| set_age(file, 8 * DAY));
+    gc_unreported(&cache);
+    assert_eq!(lock_files(&cache), BTreeSet::new());
+
+    let locks = mine(claim(&cache.store, &["free", "pro"]));
+    assert_eq!(lock_files(&cache), files);
+    busy(claim(&cache.another_handle(), &["free", "pro"]));
+    drop(locks);
+}
+
+#[test]
+fn gc_keeps_lock_files_that_are_young_or_from_the_future() {
+    let cache = Cache::new();
+    let file = lock_file(&cache);
+    let files = lock_files(&cache);
+    gc_unreported(&cache);
+    set_age(&file, 7 * DAY - Duration::from_secs(60 * 60));
+    gc_unreported(&cache);
+    set_time(&file, SystemTime::now() + 30 * DAY);
+    gc_unreported(&cache);
+    assert_eq!(lock_files(&cache), files);
+}
+
+#[test]
+fn gc_keeps_a_held_lock_file_however_old_and_does_not_wait() {
+    let cache = Cache::new();
+    let file = lock_file(&cache);
+    let locks = mine(claim(&cache.store, &["free"]));
+    set_age(&file, 30 * DAY);
+    // On a thread of its own: waiting for the lock would never end.
+    let store = cache.another_handle();
+    let (answer, answered) = std::sync::mpsc::channel();
+    std::thread::spawn(move || answer.send(store.gc().map(|_| ())));
+    answered
+        .recv_timeout(Duration::from_secs(60))
+        .expect("gc waits for a build lock")
+        .unwrap();
+    assert!(file.exists());
+    busy(claim(&cache.store, &["free"]));
+
+    drop(locks);
+    gc_unreported(&cache);
+    assert!(!file.exists());
+}
+
+#[test]
+fn gc_keeps_what_is_not_a_lock_file() {
+    let cache = Cache::new();
+    let hash = "0123456789abcdef0123456789abcdef";
+    drop(mine(claim(&cache.store, &["free"])));
+    std::fs::remove_dir_all(cache.locks_dir()).unwrap();
+    std::fs::create_dir(cache.locks_dir()).unwrap();
+    let foreign = [
+        "notes.txt".to_string(),
+        hash.to_string(),
+        format!("{hash}.lock.bak"),
+        format!("{hash}0.lock"),
+        format!("{}.lock", &hash[1..]),
+        format!("{}g.lock", &hash[1..]),
+        format!("{}A.lock", &hash[1..]),
+    ];
+    for name in &foreign {
+        let path = cache.locks_dir().join(name);
+        std::fs::write(&path, "").unwrap();
+        set_age(&path, 30 * DAY);
+    }
+    // Shaped like a lock file, but a directory.
+    std::fs::create_dir(cache.locks_dir().join(format!("{hash}.lock"))).unwrap();
+    let before = lock_files(&cache);
+    assert_eq!(before.len(), foreign.len() + 1);
+    gc_unreported(&cache);
+    assert_eq!(lock_files(&cache), before);
+}
+
+#[test]
+fn gc_creates_no_lock_directory_and_keeps_an_empty_one() {
+    let cache = Cache::new();
+    gc_unreported(&cache);
+    assert!(!cache.locks_dir().exists());
+    std::fs::create_dir(cache.locks_dir()).unwrap();
+    gc_unreported(&cache);
+    assert!(cache.locks_dir().is_dir());
+}
+
+#[test]
+fn clean_ignores_lock_files_dry_run_or_not() {
+    let cache = Cache::new();
+    let file = lock_file(&cache);
+    set_age(&file, 30 * DAY);
+    for dry_run in [true, false] {
+        let options = CleanOptions::default().dry_run(dry_run);
+        cache.store.clean(&options).unwrap();
+        assert!(file.exists(), "dry run: {dry_run}");
+    }
+}
+
+// Unix only: creating a symlink needs a privilege on Windows.
+#[cfg(unix)]
+#[test]
+fn gc_follows_no_symlink_to_a_lock_file() {
+    use std::os::unix::fs::symlink;
+    let cache = Cache::new();
+    let file = lock_file(&cache);
+    let name = file.file_name().unwrap();
+    let outside = cache.root.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    let target = outside.join(name);
+    std::fs::write(&target, "").unwrap();
+    set_age(&target, 30 * DAY);
+
+    // As a lock file.
+    std::fs::remove_file(&file).unwrap();
+    symlink(&target, &file).unwrap();
+    gc_unreported(&cache);
+    assert!(std::fs::symlink_metadata(&file).unwrap().is_symlink());
+    assert!(target.exists());
+
+    // As the directory.
+    std::fs::remove_dir_all(cache.locks_dir()).unwrap();
+    symlink(&outside, cache.locks_dir()).unwrap();
+    gc_unreported(&cache);
+    assert!(target.exists());
+}
+
+// Unix only: Windows has no FIFOs in directories.
+#[cfg(unix)]
+#[test]
+fn gc_keeps_an_old_special_file_named_like_a_lock_file() {
+    let cache = Cache::new();
+    let file = lock_file(&cache);
+    std::fs::remove_file(&file).unwrap();
+    let made = Command::new("mkfifo").arg(&file).status().unwrap();
+    assert!(made.success());
+    // `touch` sets the time by path: opening a FIFO can block.
+    let aged = Command::new("touch")
+        .args(["-t", "202001010000"])
+        .arg(&file)
+        .status()
+        .unwrap();
+    assert!(aged.success());
+    gc_unreported(&cache);
+    assert!(std::fs::symlink_metadata(&file).is_ok());
+}
+
+// Unix only: there, a file can be opened but not deleted.
+#[cfg(unix)]
+#[test]
+fn a_lock_file_gc_cannot_delete_changes_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let cache = Cache::new();
+    let file = lock_file(&cache);
+    set_age(&file, 30 * DAY);
+    let set_mode = |mode| {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(cache.locks_dir(), mode).unwrap();
+    };
+    // 0500: files open, but cannot be deleted. 0000: not even listed.
+    for mode in [0o500, 0o000] {
+        set_mode(mode);
+        gc_unreported(&cache);
+    }
+    set_mode(0o700);
+    // Now it can (as root, whom the mode does not stop, it already did).
+    gc_unreported(&cache);
+    assert!(!file.exists());
 }

@@ -10,6 +10,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use rusqlite::TransactionBehavior;
 
+use crate::build_lock;
 use crate::db;
 use crate::error::{Error, IoContext, Result};
 use crate::fsx;
@@ -510,7 +511,9 @@ impl ArtifactStore {
     ///    its record too;
     /// 3. directories in managed locations with no record are removed
     ///    (reclaiming their bytes), including those of step 2;
-    /// 4. stale `.apvm-tmp-*` crash leftovers are swept.
+    /// 4. stale `.apvm-tmp-*` crash leftovers are swept;
+    /// 5. build lock files that nobody locked for a week are deleted. Neither
+    ///    they nor a failure to delete them are reported.
     ///
     /// The next store of a dropped entry caches it again. A damaged file's
     /// record goes only once the file is gone, so one gc fails to delete
@@ -1076,8 +1079,9 @@ impl ArtifactStore {
         Ok((builds, releases))
     }
 
-    /// Remove unrecorded directories at managed depths and sweep stale temp
-    /// files, touching only what the store itself could have created:
+    /// Remove unrecorded directories at managed depths, stale temp files and
+    /// unused build lock files, touching only what the store itself could
+    /// have created:
     ///
     /// - every path component must be a store-produced name (project and
     ///   version identifiers, build and release directory names);
@@ -1090,6 +1094,7 @@ impl ArtifactStore {
     fn gc_sweep_disk(&self, live: &HashSet<String>, report: &mut GcReport) {
         report.stale_temp_files_removed +=
             fsx::remove_stale_temp_files(&self.base_dir, TEMP_MAX_AGE);
+        build_lock::remove_unused_lock_files(&self.base_dir);
         for project in layout::project_dirs(&self.base_dir) {
             let project_path = self.base_dir.join(&project);
             let commits = layout::managed_dir(&project_path.join(paths::COMMITS_DIR));
