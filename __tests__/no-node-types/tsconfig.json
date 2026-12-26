@@ -1,0 +1,12 @@
+{
+  // A caller with neither `@types/node` nor the DOM library, who checks the
+  // declarations of its dependencies. Part of `npm run typecheck`.
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "lib": ["ES2023"],
+    "types": [],
+    "skipLibCheck": false
+  },
+  "include": [],
+  "files": ["consumer.ts"]
+}

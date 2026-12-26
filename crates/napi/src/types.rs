@@ -18,8 +18,12 @@
 //! | `ResolvedRef`      | Plain object            | Simple data transfer               |
 //! | `BuildEvent`       | Tagged union (object)   | Discriminated union pattern in TS  |
 
-use napi::bindgen_prelude::{Either, Null};
+use std::time::Duration;
+
+use napi::bindgen_prelude::{Either, Null, Object};
 use napi_derive::napi;
+
+use crate::sites_input::{js_number, whole_number};
 
 // =============================================================================
 // Build Phase (String Enum)
@@ -787,8 +791,9 @@ impl From<&apvm_core::BuildEvent> for JsBuildEvent {
 ///   (err, event) => console.log(err ?? event),
 /// );
 /// ```
-#[napi(object)]
-pub struct BuildOptions {
+// Never sent to JavaScript, and a `signal` cannot be.
+#[napi(object, object_to_js = false)]
+pub struct BuildOptions<'a> {
     /// The project to build.
     ///
     /// Must be a registered project name: `"backwpup"`, `"wp-rocket"`, or
@@ -906,6 +911,38 @@ pub struct BuildOptions {
     /// to git only for a private repository; a missing one (or one the
     /// token can't see) rejects with `InvalidArg`. `null` is absent.
     pub from_repo: Option<Either<String, Null>>,
+
+    /// The longest time for the whole build, in **milliseconds**: a whole
+    /// number from 1 to 86400000 (24 h); anything else rejects with
+    /// `InvalidArg`. Defaults to 3600000 (1 h). It ends when the zips are
+    /// delivered; a build that reaches it rejects with `BuildTimedOut`
+    /// (`err.timeoutMs`, `err.step`: `null`). `null` is the default.
+    pub timeout_ms: Option<Either<f64, Null>>,
+
+    /// The longest time for each step (each lookup, the clone, the checkout,
+    /// each tool install or build command, the downloads of a release), in
+    /// **milliseconds**, with the range of `timeoutMs`. Defaults to 1800000
+    /// (30 min). A step that reaches it rejects with `BuildTimedOut`
+    /// (`err.timeoutMs`, `err.step`: its name). `timeoutMs` still ends the
+    /// whole build: raise both for a step that needs longer. `null` is the
+    /// default.
+    pub step_timeout_ms: Option<Either<f64, Null>>,
+
+    /// Any `AbortSignal`: cancels the build when it aborts. The build's
+    /// processes are killed, its temporary workspace is removed, and the promise rejects with
+    /// `BuildCancelled`. An abort before the promise settles always does,
+    /// even once the zips were delivered: ignore those in `outputDir`. One
+    /// that already aborted rejects at once, starting nothing; a later abort
+    /// changes nothing. `signal.reason` is not used (`AbortSignal.timeout()`
+    /// is a `BuildCancelled` too: the build's own limit is `timeoutMs`). One
+    /// signal can cancel many builds. Another object rejects with
+    /// `InvalidArg`. `null` is absent.
+    // Spelled out: the name `AbortSignal` does not compile for a TypeScript
+    // caller with neither `@types/node` nor the DOM library.
+    #[napi(
+        ts_type = "{ readonly aborted: boolean, addEventListener(type: 'abort', listener: () => void, options?: { once?: boolean }): void, removeEventListener(type: 'abort', listener: () => void): void } | null"
+    )]
+    pub signal: Option<Either<Object<'a>, Null>>,
 }
 
 // =============================================================================
@@ -952,8 +989,9 @@ pub struct BuildOptions {
 ///   },
 /// );
 /// ```
-#[napi(object)]
-pub struct WarmOptions {
+// Never sent to JavaScript, and a `signal` cannot be.
+#[napi(object, object_to_js = false)]
+pub struct WarmOptions<'a> {
     /// The project to warm.
     ///
     /// Must be a registered project name: `"backwpup"`, `"wp-rocket"`, or
@@ -1013,6 +1051,26 @@ pub struct WarmOptions {
     /// accepted at runtime only (as absent).
     #[napi(ts_type = "never")]
     pub from_repo: Option<Either<String, Null>>,
+
+    /// The longest time for the whole warm, in **milliseconds**, as
+    /// `BuildOptions`' (default 3600000, 1 h), but writing to the cache
+    /// counts too. `null` is the default.
+    pub timeout_ms: Option<Either<f64, Null>>,
+
+    /// The longest time for each step, in **milliseconds**, as
+    /// `BuildOptions`' (default 1800000, 30 min); writing to the cache is
+    /// one more step. `null` is the default.
+    pub step_timeout_ms: Option<Either<f64, Null>>,
+
+    /// Any `AbortSignal`: cancels the warm when it aborts, as `BuildOptions`'. A cache write
+    /// under way ends on its own: what it stored is complete, or absent.
+    /// `null` is absent.
+    // Spelled out: the name `AbortSignal` does not compile for a TypeScript
+    // caller with neither `@types/node` nor the DOM library.
+    #[napi(
+        ts_type = "{ readonly aborted: boolean, addEventListener(type: 'abort', listener: () => void, options?: { once?: boolean }): void, removeEventListener(type: 'abort', listener: () => void): void } | null"
+    )]
+    pub signal: Option<Either<Object<'a>, Null>>,
 }
 
 /// The value of an option that may be `null`: `null` and absent are both
@@ -1026,6 +1084,63 @@ pub(crate) fn given<T>(value: Option<Either<T, Null>>) -> Option<T> {
         Some(Either::A(value)) => Some(value),
         Some(Either::B(Null)) | None => None,
     }
+}
+
+/// The longest time limit `timeoutMs` and `stepTimeoutMs` take, in
+/// milliseconds: 24 h, as good as none (the CLI's `--timeout`, which counts
+/// seconds, takes the same).
+pub(crate) const MAX_LIMIT_MS: u32 = 24 * 60 * 60 * 1000;
+
+/// The time limits a call's `timeoutMs` and `stepTimeoutMs` ask for, each the
+/// default when absent or `null`.
+///
+/// They are read as `f64`, not as an integer type, whose conversion from a JS
+/// number silently wraps or cuts what it cannot hold.
+///
+/// # Arguments
+///
+/// * `timeout_ms` - `timeoutMs`
+/// * `step_timeout_ms` - `stepTimeoutMs`
+///
+/// # Errors
+///
+/// A message (an `InvalidArg` rejection) naming the first option that is not
+/// a whole number from 1 to [`MAX_LIMIT_MS`].
+pub(crate) fn build_limits(
+    timeout_ms: Option<Either<f64, Null>>,
+    step_timeout_ms: Option<Either<f64, Null>>,
+) -> Result<apvm_core::BuildLimits, String> {
+    let defaults = apvm_core::BuildLimits::default();
+    Ok(apvm_core::BuildLimits {
+        build: limit(timeout_ms, "timeoutMs")?.or(defaults.build),
+        step: limit(step_timeout_ms, "stepTimeoutMs")?.or(defaults.step),
+    })
+}
+
+/// One time limit option; `None` when absent or `null`.
+///
+/// # Arguments
+///
+/// * `value` - The option as napi read it
+/// * `name` - Its name, for the message
+///
+/// # Errors
+///
+/// A message when it is not a whole number from 1 to [`MAX_LIMIT_MS`].
+fn limit(value: Option<Either<f64, Null>>, name: &str) -> Result<Option<Duration>, String> {
+    let Some(number) = given(value) else {
+        return Ok(None);
+    };
+    whole_number(number, MAX_LIMIT_MS)
+        .filter(|millis| *millis > 0)
+        .map(|millis| Some(Duration::from_millis(millis.into())))
+        .ok_or_else(|| {
+            format!(
+                "`{name}` must be a whole number of milliseconds from 1 to {MAX_LIMIT_MS} \
+                 (24 h), got {}",
+                js_number(number)
+            )
+        })
 }
 
 /// The core approval a call's `approvedForkCommit` and `trustFork` ask for
@@ -1225,6 +1340,68 @@ mod tests {
     };
 
     use super::*;
+
+    /// The limits of these two options.
+    fn limits(timeout: f64, step: f64) -> Result<apvm_core::BuildLimits, String> {
+        build_limits(Some(Either::A(timeout)), Some(Either::A(step)))
+    }
+
+    #[test]
+    fn limits_are_whole_milliseconds_up_to_a_day() {
+        for (millis, limit) in [
+            (1.0, Duration::from_millis(1)),
+            (1_500.0, Duration::from_millis(1_500)),
+            (86_400_000.0, Duration::from_secs(24 * 60 * 60)),
+        ] {
+            // A step limit above the build's is fine.
+            let given = limits(1.0, millis).unwrap();
+            assert_eq!(given.build, Some(Duration::from_millis(1)));
+            assert_eq!(given.step, Some(limit));
+            assert_eq!(limits(millis, 1.0).unwrap().build, Some(limit));
+        }
+    }
+
+    #[test]
+    fn an_absent_or_null_limit_is_its_default() {
+        let defaults = apvm_core::BuildLimits::default();
+        let null = || Some(Either::B(Null));
+        assert_eq!(build_limits(None, None), Ok(defaults));
+        assert_eq!(build_limits(null(), null()), Ok(defaults));
+        // Each on its own.
+        let build = build_limits(Some(Either::A(7.0)), null()).unwrap();
+        assert_eq!(build.build, Some(Duration::from_millis(7)));
+        assert_eq!(build.step, defaults.step);
+        let step = build_limits(None, Some(Either::A(7.0))).unwrap();
+        assert_eq!(step.build, defaults.build);
+        assert_eq!(step.step, Some(Duration::from_millis(7)));
+    }
+
+    #[test]
+    fn a_limit_out_of_range_is_refused_never_wrapped() {
+        for (value, shown) in [
+            (f64::NAN, "NaN"),
+            (f64::INFINITY, "Infinity"),
+            (f64::NEG_INFINITY, "-Infinity"),
+            (0.0, "0"),
+            (-0.0, "-0"),
+            (-1.0, "-1"),
+            (0.5, "0.5"),
+            (1.5, "1.5"),
+            (86_400_001.0, "86400001"),
+            // As an integer type these would wrap to 1.
+            (4_294_967_297.0, "4294967297"),
+            (18_446_744_073_709_551_616.0, "18446744073709552000"),
+        ] {
+            let refused = |name: &str| {
+                Err(format!(
+                    "`{name}` must be a whole number of milliseconds from 1 to 86400000 \
+                     (24 h), got {shown}"
+                ))
+            };
+            assert_eq!(limits(value, 1.0), refused("timeoutMs"));
+            assert_eq!(limits(1.0, value), refused("stepTimeoutMs"));
+        }
+    }
 
     #[test]
     fn fork_approval_maps_each_option_alone() {

@@ -26,7 +26,7 @@ Status: **decided** (2026-12-24), not started. Target **3.6.0**, together with [
 | F9 | After delivery the build still awaits the cache write and the cache's close, so a limit that passes in the last hook reports a delivered build as timed out. | ran |
 | F10 | Dropping a tokio runtime waits for its blocking tasks: after a timeout, the CLI would hang as long as the cache lock is held. `Runtime::shutdown_timeout` ends in time. | ran both |
 | F11 | napi-rs 3.17.0's own `AbortSignal` type sets `signal.onabort`, which replaces the caller's handler. `addEventListener` keeps it. | read; ran on Node 26 |
-| F12 | An `#[napi(object)]` field can hold our own type: `Option<Either<Sig, Null>>` with `ts_type = "AbortSignal \| null"` gives `signal?: AbortSignal \| null`; a number or string there throws `InvalidArg`. | compiled, ran |
+| F12 | An `#[napi(object)]` field can hold our own type: `Option<Either<Sig, Null>>` with `ts_type = "AbortSignal \| null"` gives `signal?: AbortSignal \| null`; a number or string there throws `InvalidArg`. But the name `AbortSignal` is an error (TS2304) for a caller with neither `@types/node` nor the DOM library, unless `skipLibCheck` is on, so P2.5B spells the type out. | compiled, ran |
 | F13 | In `build()`, a throwing getter or a wrong type throws synchronously (napi-rs reads the options before our code); every check of ours rejects. | ran |
 | F14 | `sites::spawn` ends in `spawn_future_with_callback`, whose callback runs on the JS thread for both outcomes: the place to remove the listener. | read |
 | F15 | With `start_paused`, tokio's clock jumps ahead while only a child process is pending: a 30 min limit "expired" after 4 ms on a 0.3 s command. `apvm-core` does not enable `test-util`. | ran |
@@ -224,9 +224,11 @@ J phases not named share no file with these. J3 waits for P2.3.
 ### P2.4 — napi `timeoutMs` and `stepTimeoutMs`
 
 - **Files:** `napi/src/{types,apvm,error}.rs`, napi README, `__tests__/apvm.test.ts`.
-- **Do:** `timeoutMs?` and `stepTimeoutMs?: number | null` (`null`: the default) on `BuildOptions` and `WarmOptions`, read as `f64` and checked in `build_request`/`warm_request` (finite, whole, in range), since an integer type would silently wrap. Out of range → rejects with `InvalidArg`; a wrong type throws synchronously, as for every option (F13). `err.timeoutMs` and `err.step` through `core_error_props`; the message names the option to raise, for `build()`/`warmCache()` only: replace P2.3's advice to use the CLI (`error::longer_build`) there; for `installBuild()`, whose limits stay fixed, `warmCache()` with a longer limit becomes the first advice.
-- **Must change:** the six `BuildOptions` literals of `buildFrom*` (`apvm.rs:647`–`958`; they use the defaults) and the test helpers `build_options`, `warm_options` (`apvm.rs:1153`, `1170`).
-- **Tests:** `NaN`, `0`, `-1`, `1.5`, too large, `null`; expiry gives `BuildTimedOut`, `err.timeoutMs` and `err.step`.
+- **Also:** `napi/src/sites_install_build.rs` (its advice); `HANGING_GIT` moved from `contracts.test.ts` to `__tests__/processes.ts`.
+- **Built:**
+  - `types::build_limits` reads both options as `f64` (an integer type would silently wrap); out of range rejects with `InvalidArg`, a wrong type throws synchronously, as for every option (F13).
+  - `err.timeoutMs` and `err.step` through `core_error_props`, for `installBuild()` too.
+  - `error::limit_option` names the option to raise, but not at the maximum. `installBuild()`, whose limits stay fixed, advises `warmCache()` with a longer limit first, then `build()` and `install()` where the cache cannot serve it.
 
 ### P2.5A — A call can be aborted (Rust side)
 
@@ -235,14 +237,15 @@ J phases not named share no file with these. J3 waits for P2.3.
 
 ### P2.5B — napi `signal`
 
-- **Files:** a new `napi/src/abort.rs`, `napi/src/{lib,types,apvm,sites}.rs`, napi README, a new `__tests__/abort.test.ts`.
-- **Do:**
-  - Field `signal` as in F12. `from_napi_value` only keeps the raw value: no property reads, no listener.
-  - In `build()`/`warmCache()`, **after** every other option was validated: check for a boolean `aborted` and the functions `addEventListener`/`removeEventListener`, else reject with `InvalidArg`. Then a small script (like `EXIT_HOOK_INSTALLER`) adds a `{ once: true }` listener that flips the channel and returns a `remove` function, kept as a `FunctionRef`.
-  - `spawn` gets a variant taking the receiver and `remove`, and calls `remove` in its completion callback (F14). That callback must check the receiver again and reject with `Cancelled::Aborted`: the work may have finished while its result was still queued for the JS thread (§2, Cancel). Keep a clone of the receiver for it.
-  - The same variant turns a panic of the work into a `Rejection` (e.g. `catch_unwind` around each poll). Otherwise napi 3.17.0 rejects from its own watcher task and drops the completion callback uncalled (`execute_erased_future`), so the listener would stay.
-- **Edge cases:** already aborted (the event never fires again) → reject, starting no process; one signal shared by many builds → each stops, none leaves a listener; abort after settling → no effect; a throwing `aborted` getter → rejected through `settle_read`; if the promise cannot be created, remove the listener; never attach handlers to the returned promise (it would hide the caller's unhandled rejection); right after the rejection a killed process may still be listed for some milliseconds, so tests must poll.
-- **Tests:** the edge cases (`events.getEventListeners`); work that panics still rejects and runs the callback; the caller's `onabort` still runs; processes gone after the rejection (`__tests__/processes.ts`, Unix); `AbortSignal.timeout()`; the Node process exits while a signal is still referenced; a type test for `AbortSignal | null`.
+- **Files:** `napi/src/{abort,lib,types,apvm,sites}.rs`, napi README, `__tests__/abort.test.ts`, `__tests__/no-node-types/`, `package.json` (`typecheck`).
+- **Built:**
+  - Field `signal: Option<Either<Object<'a>, Null>>` (napi's own `Object` reads nothing either, so no raw value of ours is needed). Its TypeScript type is structural, unlike F12's: it takes any `AbortSignal` and compiles without Node's types. `npm run typecheck` checks that too (`__tests__/no-node-types`). `BuildOptions` and `WarmOptions` got a lifetime and `object_to_js = false`.
+  - `abort::AbortWatch`: `start` checks the signal by its members and adds the `{ once: true }` listener, which flips the channel, then reads `aborted` again (it may have aborted while it was read); `end` removes it and says whether the signal aborted.
+  - `sites::spawn_until` reads the signal after every other option, runs the work with `run_until`, and calls `end` in its completion callback, or itself when the promise cannot be created. `spawn` is `spawn_until` without a signal.
+  - `sites::settled`: an abort up to the completion callback wins over any outcome (§2, Cancel).
+  - `sites::outcome` turns a panic of the work into a `Rejection`: napi 3.17.0 would drop the callback uncalled, and the listener would stay (seen in the addon with a panic put in by hand).
+- **Rule:** never attach handlers to the returned promise: it would hide the caller's unhandled rejection.
+- **Not tested in the suite:** a panic inside Node (no build can be made to panic from JS); a unit test covers `outcome`.
 
 ### P3 — Release 3.6.0
 

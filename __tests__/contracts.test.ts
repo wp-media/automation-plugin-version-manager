@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { Apvm, type JsBuildEvent, JsReleaseSelector } from '../index.js';
-import { CLEAN_EXIT, exitOf, PROCESS_PRELUDE, runStrictNode, stopAll } from './processes.js';
+import { CLEAN_EXIT, exitOf, HANGING_GIT, runStrictNode, stopAll } from './processes.js';
 
 // Error and event contracts of `Apvm`, fully offline.
 //
@@ -415,64 +415,8 @@ describe('a worker thread that exits while calls are in flight', () => {
 });
 
 describe('an environment that goes away mid-build', () => {
-  // The build's `git ls-remote` is redirected (through git's own GIT_CONFIG_*
-  // environment) to an `ext::` command that appends the PIDs of the top git
-  // process and of itself to two files, then sleeps — a git that hangs, fully
-  // offline. Line N of each file belongs to the Nth hanging git.
-  // git runs it through its `git remote-ext` helper, so this is a three-level
-  // process tree; all of it must stop when the environment that started it
-  // goes away. Needs `sh` and `ps`, so Unix only.
-
-  /**
-   * Child-script prelude: redirects git and defines, besides
-   * `PROCESS_PRELUDE`'s, `path`, `dir`, `buildOptions`, `gitPidFile`,
-   * `helperPidFile`, `workerBuild`, `workerData`, `readPids`, `removeDir`
-   * and `fail`.
-   */
-  const HANGING_GIT = `
-    ${PROCESS_PRELUDE}
-    const os = require('node:os');
-    const path = require('node:path');
-
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'apvm-git-tree-'));
-    const removeDir = () => fs.rmSync(dir, { recursive: true, force: true });
-    const gitPidFile = path.join(dir, 'git.pid');
-    const helperPidFile = path.join(dir, 'helper.pid');
-    // ext:: splits on spaces; '% ' is a literal space. The helper then
-    // \`exec\`s into sleep, so its recorded PID is the sleeping process.
-    const ext = ['ext::sh -c ps', '-o', 'ppid=', '-p', '$PPID', '>>', gitPidFile + ';',
-      'echo', '$$', '>>', helperPidFile + ';', 'exec', 'sleep', '30'].join('% ');
-    Object.assign(process.env, {
-      GIT_CONFIG_COUNT: '2',
-      GIT_CONFIG_KEY_0: 'protocol.ext.allow',
-      GIT_CONFIG_VALUE_0: 'always',
-      GIT_CONFIG_KEY_1: 'url.' + ext + '.insteadOf',
-      GIT_CONFIG_VALUE_1: 'https://github.com/wp-media/wp-rocket.git',
-    });
-    const buildOptions = { project: 'wp-rocket', gitRef: 'branch:develop', outputDir: path.join(dir, 'out') };
-    // A worker (eval source) that starts the build; given \`end\`, it runs that
-    // code when the main thread posts it a message — only after checking its
-    // processes, so it can never end before that check. Its workerData is
-    // \`workerData\` below.
-    const workerBuild = (end) => [
-      "const { parentPort, workerData } = require('node:worker_threads');",
-      "const { Apvm } = require(workerData.addon);",
-      "Apvm.create({ cacheEnabled: false }).then((apvm) => apvm.build(workerData.options).catch(() => {}));",
-      end ? "parentPort.once('message', () => { " + end + " });" : '',
-    ].join('\\n');
-    const workerData = { addon: ADDON, options: buildOptions };
-    // The PIDs of the Nth hanging git and of its helper.
-    const readPids = async (index = 0) => ({
-      git: await readPid(gitPidFile, index),
-      helper: await readPid(helperPidFile, index),
-    });
-    // An unexpected error: report it, and still remove the temp dir.
-    const fail = (err) => {
-      console.error(err);
-      removeDir();
-      process.exitCode = 2;
-    };
-  `;
+  // Each build hangs in `HANGING_GIT`'s process tree; all of it must stop when
+  // the environment that started it goes away. Unix only.
 
   // Every way a worker can end while its build runs. The call is cancelled
   // even while the main thread keeps the addon and its runtime alive, and its

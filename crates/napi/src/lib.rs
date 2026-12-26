@@ -9,6 +9,7 @@
 //!   enabling concurrent builds without blocking the Node.js event loop.
 //! - **Progress callbacks**: Build progress events are delivered via a
 //!   thread-safe callback function, allowing real-time build monitoring.
+//! - **Cancellable**: `build()` and `warmCache()` take an `AbortSignal`.
 //! - **Type-safe**: Full TypeScript type definitions are generated automatically.
 //! - **Error-safe**: All Rust errors are converted to JavaScript exceptions
 //!   without crashing the Node.js process.
@@ -71,6 +72,7 @@
 //! });
 //! ```
 
+mod abort;
 mod apvm;
 mod cache;
 mod cache_input;
