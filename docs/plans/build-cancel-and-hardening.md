@@ -194,12 +194,13 @@ J phases not named share no file with these. J3 waits for P2.3.
 
 ### P2.2A — A stopped build leaves nothing behind
 
-- **Files:** a new test file beside `core/src/commands/build/owner_trust_tests.rs`; fixes only if a test finds a leak.
-- **Tests** (local `file://` repo, scripted builder, explicit limits), stopping during: clone, setup step, build step, and a blocked cache write in build and warm mode. After each: process tree gone (`apvm_process::test_support`), workspace directory gone, every cache row has its files, a retry into the same directory succeeds with the right content. And: an install whose build times out changes no site (`core/src/deploy/tests.rs`).
-- **Known leak, fix it here:** a local build with uncommitted changes, stopped while they are applied, can leave its workspace directory (2 of 142 and 5 of 145 stopped builds). `prepare_destination` in `core/src/git/local/overlay.rs` awaits `tokio::fs::create_dir_all`, whose blocking thread outlives the dropped build and recreates the path after it was removed (without its private mode). Use plain `std::fs` there and in `copy_untracked`, and look for the same pattern elsewhere in the pipeline. Add this moment to the stopping points of the tests.
-- **Test gap of P2.1C, close it here:** `receive_assets(None, …)` in `download_release` passes every test: check through `download_release` that a release download gets the step limit.
-- **Watch for:** `SIGKILL` is asynchronous, so a dying process could still write while the workspace is removed. 30 tries with 8 writers left none; if CI shows one, wait for the child to be reaped, bounded, before removing.
-- **Done:** §2's guarantee is tested on Linux and macOS.
+- **Files:** `core/src/git/{scratch,workspace,remote}.rs`, `core/src/git/local/overlay.rs`, `core/src/git/local/overlay/tracked.rs`; a test seam in `core/src/commands/build.rs`; tests: `core/src/commands/build/{stop,delivery}_tests.rs`, `core/src/deploy/tests.rs`.
+- **Leaks found and fixed:**
+  - Uncommitted changes: `tokio::fs::create_dir_all` runs on a thread that outlives the build and recreated the removed workspace. What writes to the workspace or to a temp directory is now synchronous.
+  - A killed process still ends its system call: a file it creates while the workspace is removed makes the removal fail (9 of 2100 stops with four busy writers; none of 7000 after the fix). `ScratchDir` tries again for up to 1 s, only on "directory not empty".
+- **Rule:** no `tokio::fs`, `spawn_blocking` or spawned task of the build pipeline writes to the workspace or a path the caller knows, nor creates anything in a temp directory. Those left only read, write to the cache (P1.5) or remove its private copies (`withdraw_copies`). Outside the pipeline, an install makes its private directory on a blocking thread (`private_dir_off_thread`); one that comes too late is dropped, which removes it.
+- **Tests** (`stop_tests`): stopped in the clone, a setup step, a build step, a release download and a blocked cache write (build and warm); and at every pause of a local build with uncommitted changes, a registry build and a warm, blocking work still queued then running only after the stop. Each test runs in a process of its own with a private temp directory, so any leftover is found, under any name.
+- **Not tested end to end:** an install that really times out; its build has no limits until P2.2B, so the test hands the install the error.
 
 ### P2.2B — Defaults on
 

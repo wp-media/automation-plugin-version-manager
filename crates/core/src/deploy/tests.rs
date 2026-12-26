@@ -1480,6 +1480,34 @@ async fn a_reinstall_runs_through_the_real_manager_after_its_owner_check() {
 }
 
 #[tokio::test]
+async fn an_install_whose_build_times_out_changes_no_site() {
+    // A reinstall: applied, it would remove the active plugin first.
+    let request = rocket_request().policy(IfInstalled::Reinstall);
+    let installed = [("wp-rocket", "active")];
+    let (manager, planned) = real_manager(&installed);
+    let operation = request.operation(rocket_sources());
+    let reporter = &apvm_sites::NullReporter;
+    let plan = manager.plan(operation, request.options, &request.targets, reporter);
+    assert!(runs_steps(&plan.await.expect("plan")), "control");
+
+    for step in [None, Some("npm ci".to_string())] {
+        let (manager, site) = real_manager(&installed);
+        let calls = Calls::default();
+        let limit = std::time::Duration::from_secs(60);
+        let stopped = Err(Error::BuildTimedOut { limit, step });
+        let packager = FakePackager::returning(stopped, &calls);
+
+        let result = install_rocket(&manager, &packager, &request).await;
+
+        let error = result.map(|outcome| outcome.report).expect_err("stopped");
+        assert_eq!(error_code(&error), "build_timed_out");
+        assert_eq!(asked(&calls), ["make"]);
+        assert_eq!(site.status("wp-rocket"), "active");
+        assert_eq!(site.ops(), planned.ops(), "nothing ran after the plan");
+    }
+}
+
+#[tokio::test]
 async fn a_network_only_build_bound_on_a_multisite_is_refused_unless_allowed() {
     // WP Rocket is active on the main site alone; the reinstall restores
     // the activation, and only the built package says it is network-only:

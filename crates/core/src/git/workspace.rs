@@ -6,12 +6,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use tempfile::{Builder, TempDir};
+use tempfile::Builder;
 use tokio::sync::OnceCell;
 
 use crate::error::{Error, Result};
 
 use super::repository::Repository;
+use super::scratch::ScratchDir;
 
 /// Clone directory name for a repository URL with no usable last segment
 /// (see `BuildWorkspace::repo_name_from_url`).
@@ -47,7 +48,7 @@ const FALLBACK_REPO_NAME: &str = "repo";
 /// ```
 pub struct BuildWorkspace {
     /// The temporary directory (auto-cleaned on drop).
-    temp_dir: TempDir,
+    temp_dir: ScratchDir,
     /// Repository URL to clone.
     repo_url: String,
     /// Repository name (derived from URL).
@@ -158,7 +159,7 @@ impl BuildWorkspace {
         tracing::debug!("Created build workspace: {}", temp_dir.path().display());
 
         Ok(Self {
-            temp_dir,
+            temp_dir: temp_dir.into(),
             repo_url: source.to_string(),
             repo_name,
             github_token: github_token.map(String::from),
@@ -494,7 +495,7 @@ impl BuildWorkspace {
 
 impl Drop for BuildWorkspace {
     fn drop(&mut self) {
-        // TempDir already handles cleanup, but we log it for debugging
+        // The directory removes itself, but we log it for debugging
         tracing::debug!(
             "Cleaning up build workspace: {}",
             self.temp_dir.path().display()

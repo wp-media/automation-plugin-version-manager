@@ -46,8 +46,6 @@
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
-use tokio::io::AsyncWriteExt;
-
 use super::{LocalRepo, git_at, git_in, local_error, source_git};
 use crate::{Error, Result};
 
@@ -278,7 +276,9 @@ impl Overlay {
         }
         let mut untracked_bytes = 0;
         for path in &self.untracked {
-            untracked_bytes += copy_untracked(&self.root, clone_root, path).await?;
+            untracked_bytes += copy_untracked(&self.root, clone_root, path)?;
+            // A stopped build stops here, not only after the last file.
+            tokio::task::yield_now().await;
         }
         clone_links::check(clone_root, &self.root).await?;
         Ok(OverlayStats {
@@ -534,6 +534,10 @@ async fn apply_patch(clone_root: &Path, patch: &Path) -> Result<()> {
 /// Copies the untracked file `relative` from `source_root` to the same
 /// place under `clone_root`.
 ///
+/// Synchronous on purpose, as everything that writes to the clone must be:
+/// `tokio::fs` works on a thread that outlives a stopped build, so it could
+/// create the clone's directory again after the build removed it.
+///
 /// # Returns
 /// The bytes copied.
 ///
@@ -541,7 +545,7 @@ async fn apply_patch(clone_root: &Path, patch: &Path) -> Result<()> {
 /// [`Error::LocalRepo`] when the source is no longer a regular file;
 /// [`Error::Build`] when the destination resolves outside the clone or is
 /// not a file; [`Error::Io`] on I/O failure.
-async fn copy_untracked(source_root: &Path, clone_root: &Path, relative: &Path) -> Result<u64> {
+fn copy_untracked(source_root: &Path, clone_root: &Path, relative: &Path) -> Result<u64> {
     let changed = || {
         local_error(
             source_root,
@@ -554,7 +558,7 @@ async fn copy_untracked(source_root: &Path, clone_root: &Path, relative: &Path) 
     // Opened without following any symlink on the way (see
     // `open_no_follow`) and checked on the handle, so a file or parent
     // directory swapped for a link after the snapshot is never read.
-    let Ok(source) = open_no_follow(source_root, relative) else {
+    let Ok(mut source) = open_no_follow(source_root, relative) else {
         return Err(changed());
     };
     let meta = source.metadata()?;
@@ -562,12 +566,9 @@ async fn copy_untracked(source_root: &Path, clone_root: &Path, relative: &Path) 
         return Err(changed());
     }
     let dest = clone_root.join(relative);
-    prepare_destination(clone_root, &dest).await?;
-    let mut reader = tokio::fs::File::from_std(source);
-    let mut writer = tokio::fs::File::create(&dest).await?;
-    let copied = tokio::io::copy(&mut reader, &mut writer).await?;
-    writer.flush().await?;
-    tokio::fs::set_permissions(&dest, meta.permissions()).await?;
+    prepare_destination(clone_root, &dest)?;
+    let copied = std::io::copy(&mut source, &mut std::fs::File::create(&dest)?)?;
+    std::fs::set_permissions(&dest, meta.permissions())?;
     Ok(copied)
 }
 
@@ -638,11 +639,11 @@ fn open_no_follow(root: &Path, relative: &Path) -> std::io::Result<std::fs::File
 ///
 /// # Errors
 /// [`Error::Io`] when an ancestor cannot be read or canonicalized.
-async fn would_be_canonical(path: &Path) -> Result<PathBuf> {
+fn would_be_canonical(path: &Path) -> Result<PathBuf> {
     let mut missing = Vec::new();
     let mut existing = path;
     loop {
-        match tokio::fs::symlink_metadata(existing).await {
+        match std::fs::symlink_metadata(existing) {
             Ok(_) => break,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else {
@@ -654,7 +655,7 @@ async fn would_be_canonical(path: &Path) -> Result<PathBuf> {
             Err(e) => return Err(e.into()),
         }
     }
-    let mut resolved = tokio::fs::canonicalize(existing).await?;
+    let mut resolved = std::fs::canonicalize(existing)?;
     resolved.extend(missing.into_iter().rev());
     Ok(resolved)
 }
@@ -663,12 +664,13 @@ async fn would_be_canonical(path: &Path) -> Result<PathBuf> {
 /// `clone_root` and outside its `.git` (no symlinked directory leads out)
 /// and that `dest` is
 /// absent or a regular file (copying onto a symlink would follow it).
+/// Synchronous: see [`copy_untracked`].
 ///
 /// # Errors
 /// [`Error::Build`] when either check fails; [`Error::Io`] on I/O failure.
-async fn prepare_destination(clone_root: &Path, dest: &Path) -> Result<()> {
+fn prepare_destination(clone_root: &Path, dest: &Path) -> Result<()> {
     let parent = dest.parent().unwrap_or(clone_root);
-    let root = tokio::fs::canonicalize(clone_root).await?;
+    let root = std::fs::canonicalize(clone_root)?;
     let outside = || {
         Error::Build(format!(
             "cannot copy an untracked file into the build clone: {} leads outside it or \
@@ -677,14 +679,14 @@ async fn prepare_destination(clone_root: &Path, dest: &Path) -> Result<()> {
         ))
     };
     // Checked before creating anything, then again once it exists.
-    if !tracked::inside_root(&root, &would_be_canonical(parent).await?) {
+    if !tracked::inside_root(&root, &would_be_canonical(parent)?) {
         return Err(outside());
     }
-    tokio::fs::create_dir_all(parent).await?;
-    if !tracked::inside_root(&root, &tokio::fs::canonicalize(parent).await?) {
+    std::fs::create_dir_all(parent)?;
+    if !tracked::inside_root(&root, &std::fs::canonicalize(parent)?) {
         return Err(outside());
     }
-    match tokio::fs::symlink_metadata(dest).await {
+    match std::fs::symlink_metadata(dest) {
         Ok(meta) if !meta.file_type().is_file() => Err(Error::Build(format!(
             "cannot copy an untracked file into the build clone: {} is not a file",
             shown(dest)

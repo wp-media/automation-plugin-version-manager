@@ -210,6 +210,30 @@ async fn copies_untracked_files_into_new_nested_directories() {
     assert!(r.overlay.warnings().is_empty());
 }
 
+#[tokio::test]
+async fn a_stop_takes_effect_between_two_copied_files() {
+    let src = source();
+    let files = ["u1", "u2", "u3", "u4"];
+    for file in files {
+        write(src.path(), file, b"untracked");
+    }
+    let repo = LocalRepo::open(src.path()).await.expect("open");
+    let overlay = repo.snapshot_head().await.expect("snapshot");
+    let (_holder, clone) = clone_of(src.path());
+    let copied = || files.iter().filter(|f| clone.join(f).exists()).count();
+
+    // No tracked change, so the first pause comes with the first file.
+    let mut applying = Box::pin(overlay.apply(&clone));
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    for expected in [1, 2] {
+        assert!(applying.as_mut().poll(&mut context).is_pending());
+        assert_eq!(copied(), expected, "one file, then a pause");
+    }
+    drop(applying);
+
+    assert_eq!(copied(), 2, "nothing is copied after the stop");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn untracked_files_keep_their_permissions() {
@@ -1222,9 +1246,8 @@ async fn destination_through_a_symlinked_directory_is_refused() {
     let clone = TempDir::new().expect("temp dir");
     let outside = TempDir::new().expect("temp dir");
     std::os::unix::fs::symlink(outside.path(), clone.path().join("out")).expect("symlink");
-    let err = prepare_destination(clone.path(), &clone.path().join("out/f"))
-        .await
-        .expect_err("leads outside");
+    let err =
+        prepare_destination(clone.path(), &clone.path().join("out/f")).expect_err("leads outside");
     assert!(
         matches!(&err, Error::Build(msg) if msg.contains("leads outside")),
         "{err:?}"
@@ -1236,7 +1259,6 @@ async fn destination_inside_the_clone_git_directory_is_refused() {
     let clone = TempDir::new().expect("temp dir");
     std::fs::create_dir_all(clone.path().join(".git/hooks")).expect("mkdir");
     let err = prepare_destination(clone.path(), &clone.path().join(".git/hooks/pre-commit"))
-        .await
         .expect_err("inside .git");
     assert!(
         matches!(&err, Error::Build(msg) if msg.contains("leads outside it or into .git")),
@@ -1249,7 +1271,6 @@ async fn a_missing_destination_under_git_is_refused_before_creating_it() {
     let clone = TempDir::new().expect("temp dir");
     std::fs::create_dir(clone.path().join(".git")).expect("mkdir");
     let err = prepare_destination(clone.path(), &clone.path().join(".git/new/dir/x"))
-        .await
         .expect_err("inside .git");
     assert!(matches!(&err, Error::Build(_)), "{err:?}");
     assert!(!clone.path().join(".git/new").exists(), "nothing created");
@@ -1259,9 +1280,7 @@ async fn a_missing_destination_under_git_is_refused_before_creating_it() {
 async fn destination_that_is_a_directory_is_refused() {
     let clone = TempDir::new().expect("temp dir");
     std::fs::create_dir(clone.path().join("d")).expect("mkdir");
-    let err = prepare_destination(clone.path(), &clone.path().join("d"))
-        .await
-        .expect_err("a directory");
+    let err = prepare_destination(clone.path(), &clone.path().join("d")).expect_err("a directory");
     assert!(
         matches!(&err, Error::Build(msg) if msg.contains("is not a file")),
         "{err:?}"
@@ -1272,12 +1291,8 @@ async fn destination_that_is_a_directory_is_refused() {
 async fn destination_that_is_a_file_or_absent_is_accepted() {
     let clone = TempDir::new().expect("temp dir");
     write(clone.path(), "f", b"x");
-    prepare_destination(clone.path(), &clone.path().join("f"))
-        .await
-        .expect("existing file");
-    prepare_destination(clone.path(), &clone.path().join("a/b/new"))
-        .await
-        .expect("new file");
+    prepare_destination(clone.path(), &clone.path().join("f")).expect("existing file");
+    prepare_destination(clone.path(), &clone.path().join("a/b/new")).expect("new file");
     assert!(clone.path().join("a/b").is_dir());
 }
 

@@ -7,6 +7,7 @@ mod local;
 mod remote;
 mod repository;
 mod resolver;
+mod scratch;
 #[cfg(test)]
 pub(crate) mod testutil;
 pub mod token;
