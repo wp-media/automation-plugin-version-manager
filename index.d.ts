@@ -3868,7 +3868,8 @@ export interface WarmOptions {
    * - **WP Rocket / Imagify**: Optional, auto-detected from source if omitted
    *
    * Warming always pins this version exactly (there is no lenient fallback):
-   * warming `"5.1.0"` guarantees `5.1.0` ends up cached.
+   * warming `"5.1.0"` never caches another version instead. Only a release
+   * download ignores it: the release's own version is used.
    */
   version?: string
   /**
