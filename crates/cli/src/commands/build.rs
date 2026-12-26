@@ -16,7 +16,7 @@ pub(crate) mod from_repo;
 pub(crate) mod json;
 pub(crate) mod local;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::Args;
@@ -498,7 +498,7 @@ impl BuildArgs {
             .run(apvm, &view, &mut approval::ask_on_terminal)
             .await?;
         if self.warm_cache {
-            Self::print_warm_summary(&result);
+            print!("{}", warm_report(&result, &apvm.config.cache_dir));
         } else {
             Self::print_build_summary(&result);
         }
@@ -815,41 +815,9 @@ impl BuildArgs {
         .limits(job.limits)
     }
 
-    /// Print a one-line notice when the build rewrote the plugin's source
-    /// version to the requested `--ver` (WP Rocket / Imagify). Nothing is
-    /// printed when no override happened.
-    fn print_version_override(result: &apvm_core::BuildOutput) {
-        if let Some(line) = version_override_line(result) {
-            println!("{line}");
-        }
-    }
-
     /// Print the results summary for a normal build ([`build_summary`]).
     fn print_build_summary(result: &apvm_core::BuildOutput) {
         print!("{}", build_summary(result));
-    }
-
-    /// Print the results summary for a cache warm.
-    ///
-    /// Nothing was delivered to an output directory — every listed artifact is
-    /// now in the cache. The per-artifact label distinguishes what was already
-    /// cached (`reused`) from what had to be `built` or `downloaded` to warm it.
-    fn print_warm_summary(result: &apvm_core::BuildOutput) {
-        println!("Cache warmed: {}", summary_description(result));
-        println!("  Commit:  {}", result.commit_short);
-        println!("  Version: {}", result.result.version);
-        Self::print_version_override(result);
-        println!("  Artifacts (now cached):");
-        for artifact in &result.result.artifacts {
-            // Pad the plain label first so ANSI codes never affect alignment.
-            let label = format!("{:<10}", warm_origin_label(artifact.origin));
-            println!(
-                "    {} {}",
-                color::paint(&label, origin_color(artifact.origin)),
-                artifact.filename
-            );
-        }
-        println!("  Summary: {}", warm_summary(&result.result.artifacts));
     }
 
     /// Resolve variants to use.
@@ -1042,6 +1010,112 @@ pub(crate) fn build_summary(result: &apvm_core::BuildOutput) -> String {
     text
 }
 
+/// The results summary of a cache warm: nothing was delivered, so it lists
+/// what the cache now has. The label of an artifact is how it was obtained
+/// ([`warm_origin_label`]). A warm succeeds even when it stores nothing (the
+/// cache is off, damaged or not writable): what is not in the cache is then
+/// told apart, and never called cached.
+///
+/// # Arguments
+///
+/// * `result` - The warm's output
+/// * `cache_dir` - The cache's directory
+fn warm_report(result: &apvm_core::BuildOutput, cache_dir: &Path) -> String {
+    let artifacts = &result.result.artifacts;
+    let is_missing = |artifact: &ProducedArtifact| !is_cached(&artifact.path, cache_dir);
+    let missing = artifacts.iter().filter(|it| is_missing(it)).count();
+    let outcome = WarmOutcome::of(artifacts.len(), missing);
+
+    let mut text = format!("{}: {}\n", outcome.title(), summary_description(result));
+    text.push_str(&format!("  Commit:  {}\n", result.commit_short));
+    text.push_str(&format!("  Version: {}\n", result.result.version));
+    if let Some(line) = version_override_line(result) {
+        text.push_str(&format!("{line}\n"));
+    }
+    text.push_str(&format!("  Artifacts ({}):\n", outcome.state()));
+    for artifact in artifacts {
+        // Pad the plain label first so ANSI codes never affect alignment.
+        let label = format!("{:<10}", warm_origin_label(artifact.origin));
+        let is_exception = matches!(outcome, WarmOutcome::Partly { .. }) && is_missing(artifact);
+        text.push_str(&format!(
+            "    {} {}{}\n",
+            color::paint(&label, origin_color(artifact.origin)),
+            artifact.filename,
+            if is_exception { " (not cached)" } else { "" }
+        ));
+    }
+    let summary = match outcome {
+        WarmOutcome::Cached => warm_summary(artifacts),
+        _ => format!("{} ({})", warm_counts(artifacts), outcome.state()),
+    };
+    text.push_str(&format!("  Summary: {summary}\n"));
+    text
+}
+
+/// Whether a warm left the file `path` in the cache. One it could not cache
+/// (the cache is off, cannot be written, or refused it) names the build's
+/// workspace, already removed; that may have been below the cache, so being
+/// there is not enough.
+///
+/// # Arguments
+///
+/// * `path` - Where the warm says the file is
+/// * `cache_dir` - The cache's directory
+fn is_cached(path: &Path, cache_dir: &Path) -> bool {
+    path.starts_with(cache_dir) && path.exists()
+}
+
+/// How much of a warm's artifacts the cache has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WarmOutcome {
+    /// All of them.
+    Cached,
+    /// Some of them.
+    Partly {
+        /// How many the cache has.
+        cached: usize,
+        /// How many there are.
+        total: usize,
+    },
+    /// None of them.
+    NotCached,
+}
+
+impl WarmOutcome {
+    /// The outcome of a warm of `total` artifacts, `missing` of which are not
+    /// in the cache.
+    fn of(total: usize, missing: usize) -> Self {
+        if missing == 0 {
+            Self::Cached
+        } else if missing == total {
+            Self::NotCached
+        } else {
+            Self::Partly {
+                cached: total - missing,
+                total,
+            }
+        }
+    }
+
+    /// What the summary starts with.
+    fn title(self) -> &'static str {
+        match self {
+            Self::Cached => "Cache warmed",
+            Self::Partly { .. } => "Cache partly warmed",
+            Self::NotCached => "Cache not warmed",
+        }
+    }
+
+    /// Where the artifacts are, as the summary has it in parentheses.
+    fn state(self) -> String {
+        match self {
+            Self::Cached => "now cached".to_string(),
+            Self::Partly { cached, total } => format!("{cached} of {total} cached"),
+            Self::NotCached => "not cached".to_string(),
+        }
+    }
+}
+
 /// The one-line notice that the build rewrote the plugin's source version
 /// to the requested `--ver` (WP Rocket / Imagify), colored; `None` when no
 /// override happened.
@@ -1154,9 +1228,9 @@ fn source_summary(artifacts: &[ProducedArtifact]) -> String {
 
 /// The label shown for an artifact's provenance in a cache-warm summary.
 ///
-/// A warm always ends with the artifact cached, so the label describes how it
-/// got there: `reused` (already cached), `built` (built to warm the cache), or
-/// `downloaded` (fetched from a release to warm the cache).
+/// It describes how the warm got the artifact: `reused` (already cached),
+/// `built` (built to warm the cache), or `downloaded` (fetched from a release
+/// to warm the cache).
 fn warm_origin_label(origin: ArtifactOrigin) -> &'static str {
     match origin {
         ArtifactOrigin::Cache => "reused",
@@ -1165,40 +1239,40 @@ fn warm_origin_label(origin: ArtifactOrigin) -> &'static str {
     }
 }
 
-/// One-line summary for a cache warm, e.g. `already fully cached`,
-/// `2 built (now cached)`, or `1 reused, 1 built (now cached)`.
+/// One-line summary for a warm whose artifacts are all in the cache, e.g.
+/// `already fully cached`, `2 built (now cached)`, or
+/// `1 reused, 1 built (now cached)`.
 ///
 /// When every artifact was `reused` the cache was already complete and the
 /// warm was a no-op; otherwise the freshly built/downloaded artifacts are the
-/// ones that were added, and the whole set is now cached.
+/// ones that were added.
 fn warm_summary(artifacts: &[ProducedArtifact]) -> String {
-    let (mut built, mut reused, mut downloaded) = (0usize, 0usize, 0usize);
-    for artifact in artifacts {
-        match artifact.origin {
-            ArtifactOrigin::Built => built += 1,
-            ArtifactOrigin::Cache => reused += 1,
-            ArtifactOrigin::Downloaded => downloaded += 1,
-        }
-    }
-    let total = artifacts.len();
-    if total == 0 {
+    if artifacts.is_empty() {
         return "nothing to warm".to_string();
     }
-    if reused == total {
+    let reused = |artifact: &ProducedArtifact| artifact.origin == ArtifactOrigin::Cache;
+    if artifacts.iter().all(reused) {
         // Everything was already present — the warm changed nothing.
         return "already fully cached".to_string();
     }
-    let mut parts = Vec::new();
-    if reused > 0 {
-        parts.push(format!("{reused} reused"));
-    }
-    if built > 0 {
-        parts.push(format!("{built} built"));
-    }
-    if downloaded > 0 {
-        parts.push(format!("{downloaded} downloaded"));
-    }
-    format!("{} (now cached)", parts.join(", "))
+    format!("{} (now cached)", warm_counts(artifacts))
+}
+
+/// How many artifacts of a warm have each origin, e.g. `1 reused, 2 built`.
+fn warm_counts(artifacts: &[ProducedArtifact]) -> String {
+    let of = |origin| artifacts.iter().filter(|it| it.origin == origin).count();
+    let counts = [
+        ArtifactOrigin::Cache,
+        ArtifactOrigin::Built,
+        ArtifactOrigin::Downloaded,
+    ]
+    .map(|origin| (of(origin), warm_origin_label(origin)));
+    let parts: Vec<String> = counts
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, label)| format!("{count} {label}"))
+        .collect();
+    parts.join(", ")
 }
 
 #[cfg(test)]
@@ -1308,6 +1382,124 @@ mod tests {
     #[test]
     fn warm_summary_empty() {
         assert_eq!(warm_summary(&[]), "nothing to warm");
+    }
+
+    /// The report of a warm of `branch 'develop' @ 3fb4102`, whose cache is a
+    /// new directory.
+    ///
+    /// # Arguments
+    ///
+    /// * `artifacts` - The origin of each artifact, and whether its file is
+    ///   in the cache
+    fn report_of(artifacts: &[(ArtifactOrigin, bool)]) -> String {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cache = dir.path().join("cache");
+        std::fs::create_dir(&cache).expect("cache");
+        let mut output = output(None);
+        output.result.artifacts = artifacts
+            .iter()
+            .enumerate()
+            .map(|(i, &(origin, cached))| {
+                let name = format!("{i}.zip");
+                let path = cache.join(&name);
+                if cached {
+                    std::fs::write(&path, "x").expect("cached file");
+                }
+                ProducedArtifact::new(None, path, name, 1).with_origin(origin)
+            })
+            .collect();
+        warm_report(&output, &cache)
+    }
+
+    #[test]
+    fn warm_report_of_a_cached_build() {
+        assert_eq!(
+            report_of(&[
+                (ArtifactOrigin::Cache, true),
+                (ArtifactOrigin::Built, true),
+                (ArtifactOrigin::Downloaded, true),
+            ]),
+            "Cache warmed: branch 'develop' @ 3fb4102\n\
+             \x20 Commit:  3fb4102\n\
+             \x20 Version: 3.20.0\n\
+             \x20 Artifacts (now cached):\n\
+             \x20   reused     0.zip\n\
+             \x20   built      1.zip\n\
+             \x20   downloaded 2.zip\n\
+             \x20 Summary: 1 reused, 1 built, 1 downloaded (now cached)\n"
+        );
+        let reused = report_of(&[(ArtifactOrigin::Cache, true)]);
+        assert!(reused.contains("  Artifacts (now cached):\n"), "{reused}");
+        assert!(
+            reused.ends_with("  Summary: already fully cached\n"),
+            "{reused}"
+        );
+    }
+
+    #[test]
+    fn warm_report_of_a_build_that_is_not_in_the_cache() {
+        assert_eq!(
+            report_of(&[
+                (ArtifactOrigin::Built, false),
+                (ArtifactOrigin::Built, false),
+                (ArtifactOrigin::Downloaded, false),
+            ]),
+            "Cache not warmed: branch 'develop' @ 3fb4102\n\
+             \x20 Commit:  3fb4102\n\
+             \x20 Version: 3.20.0\n\
+             \x20 Artifacts (not cached):\n\
+             \x20   built      0.zip\n\
+             \x20   built      1.zip\n\
+             \x20   downloaded 2.zip\n\
+             \x20 Summary: 2 built, 1 downloaded (not cached)\n"
+        );
+    }
+
+    #[test]
+    fn warm_report_names_the_files_that_left_the_cache() {
+        // A cache clean in another process, during the warm.
+        assert_eq!(
+            report_of(&[
+                (ArtifactOrigin::Cache, false),
+                (ArtifactOrigin::Built, true)
+            ]),
+            "Cache partly warmed: branch 'develop' @ 3fb4102\n\
+             \x20 Commit:  3fb4102\n\
+             \x20 Version: 3.20.0\n\
+             \x20 Artifacts (1 of 2 cached):\n\
+             \x20   reused     0.zip (not cached)\n\
+             \x20   built      1.zip\n\
+             \x20 Summary: 1 reused, 1 built (1 of 2 cached)\n"
+        );
+        // Not "already fully cached", although all of it was reused.
+        let gone = report_of(&[(ArtifactOrigin::Cache, false)]);
+        assert!(
+            gone.ends_with("  Summary: 1 reused (not cached)\n"),
+            "{gone}"
+        );
+    }
+
+    #[test]
+    fn warm_report_without_artifacts_misses_none() {
+        let report = report_of(&[]);
+        assert!(report.starts_with("Cache warmed: "), "{report}");
+        assert!(report.ends_with("  Summary: nothing to warm\n"), "{report}");
+    }
+
+    #[test]
+    fn warm_report_tells_a_version_override() {
+        let mut output = output(None);
+        output.version_override = Some(apvm_core::build::plugins::VersionOverride {
+            file: "wp-rocket.php".to_string(),
+            from: "3.19.0".to_string(),
+            to: "3.20.0".to_string(),
+            sites: vec!["header".to_string()],
+        });
+        let report = warm_report(&output, Path::new("/cache"));
+        assert!(
+            report.contains("Overrode source version 3.19.0 → 3.20.0 in wp-rocket.php (header)"),
+            "{report}"
+        );
     }
 
     // =========================================================================

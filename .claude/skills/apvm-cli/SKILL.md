@@ -143,6 +143,9 @@ Build a plugin from a git reference. This is the primary command.
 > case where you want to populate the cache but do **not** want the built files
 > delivered to an output directory (e.g. pre-warming CI, or seeding the cache
 > for a later build). If you want the artifacts on disk, run a normal build.
+> With the cache off or unusable, `--warm-cache` still builds and exits 0 but
+> stores nothing: a `⚠` line says why, and the summary starts with `Cache not
+> warmed` (`--json`: each `path` is `null`).
 
 **Time limits:** 1 h for the whole build, 30 min for each step (GitHub lookup,
 clone, checkout, tool install, build command, release download). At a limit the

@@ -54,7 +54,6 @@ The user-facing ones are in json.md ("Limits"). Also:
 
 | Point, for the user to decide | Proposal |
 |---|---|
-| `build --warm-cache` ends with `Artifacts (now cached)` and `(now cached)` also when caching is off or failed. JSON is right (`path: null`, a `build` notice). | Say it only when the files are there, as `is_kept` in `commands/build/json.rs` decides; needs a change of text. |
 | An unusable output directory gives `IO error: Permission denied (os error 13)` without the path. The text's header names the directory, the document does not. | Add the path where core creates and writes the output directory; needs a change of text. |
 
 ## 5. Not verified
