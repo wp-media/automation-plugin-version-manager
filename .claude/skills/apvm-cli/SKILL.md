@@ -134,7 +134,7 @@ Build a plugin from a git reference. This is the primary command.
 | `--repo <DIR>`      | Build `<GIT_REF>` from a **local clone** instead of GitHub (relative to the CWD; any dir inside it: its root is used and shown). **Never cached.** **Conflicts with `--warm-cache`.** |
 | `--uncommitted`     | With `--repo` (**required**): add staged, unstaged and untracked (not ignored) changes on top of `HEAD`; `<GIT_REF>` must resolve to `HEAD`'s commit. |
 | `--from-repo <OWNER/REPO>` | Build `<GIT_REF>` (PR, branch, tag, commit; **not** `release:`) from **another github.com repository** (e.g. a GitHub Security Advisory temporary private fork). **Never cached.** **Conflicts with `--repo` and `--warm-cache`.** See below. |
-| `--timeout <SECS>`  | Stop the build when it takes longer **in all**. Default `3600`; whole seconds, 1 to 86400 (24 h, no "off"). Not an option of `apvm wp install`. |
+| `--timeout <SECS>`  | Stop the build when it takes longer **in all**, not counting a wait for an identical build. Default `3600`; whole seconds, 1 to 86400 (24 h, no "off"). Not an option of `apvm wp install`. |
 | `--step-timeout <SECS>` | Stop the build when **one step** takes longer. Default `1800`; same values. `--timeout` still ends the whole build: raise both for a step over 1 h. |
 
 > **A normal build already caches.** You do **not** need `--warm-cache` to
@@ -164,6 +164,19 @@ no site changed); for one that needs longer, warm the cache first (`apvm build �
 --warm-cache --step-timeout <SECS>`, same `--variants`/`--ver`), or build it and
 install the zip (`--zip`) when the cache cannot serve it (`--no-cache`,
 `--repo`, `--from-repo`, another owner's fork).
+
+**Identical builds** (same plugin, version, commit and variants) at the same
+time run once, across processes: the others wait (`Waiting for another build of
+…`; a line only with `--verbose`) and take the result from the cache (`Source:
+all from cache`; `--json`: `origin` is `cache`). So starting the same build
+twice is safe and cheap. The wait does not count for `--timeout`: the whole
+command can take that limit plus the wait, 1 h 30 min by default; for a hard
+ceiling use a timeout of your own (`timeout 3600 apvm …`). If the other build
+fails, a waiting one takes over; after the shorter of the two limits (30 min) it
+prints `⚠ another build of … is still running after 30 min; building it here
+too` (`--json`: a `build` notice) and builds. Also for `--warm-cache` and
+`apvm wp install`; not for `--no-cache`, builds that are never cached, nor
+between several users sharing one cache.
 
 The header's `Reference:` line shows what the ref resolved to, e.g.
 `PR #123 (branch: feature/x) @ abc1234`; a PR from a fork shows the fork's

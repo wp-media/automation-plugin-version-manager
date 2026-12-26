@@ -173,6 +173,11 @@ pub struct BuildArgs {
     /// long, or `--step-timeout`), and at most 10 s each for `gh` and for the
     /// lock of a cache that does not exist yet. Counts: time in which apvm is
     /// suspended (Ctrl+Z).
+    ///
+    /// Nor does the time count in which it waits for another build of the same
+    /// artifacts (at most this long, or `--step-timeout` if shorter; then it
+    /// builds itself). So the command can take up to 1 h 30 min by default: for
+    /// a hard ceiling, use a timeout of your own.
     // On `BuildArgs`, not on the arguments `apvm wp install` shares: an
     // install's build always has the default limits.
     #[arg(

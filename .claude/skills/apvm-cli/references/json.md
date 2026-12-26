@@ -136,7 +136,7 @@ The key is absent when there are none.
 | `hint` | any | what to do next: a remedy, `advice: …`, `diagnose: …`, `recover: …`, the [OPcache](sites.md#opcache) `Note: …` once plugin files changed |
 | `version_ignored` | `build`, `wp install` | `--ver` has no effect for this plugin |
 | `variants_ignored`, `output_ignored` | `build` | `--variants` or the output directory has no effect |
-| `build` | `build`, `wp install` | a warning of the build or of its cache |
+| `build` | `build`, `wp install` | a warning of the build or of its cache, e.g. that it did not wait longer for an identical build |
 | `reference` | `build`, `wp install` | the text's `Reference:` line without its label (`PR #12 (branch: x) @ a1b2c3d`), when the reference was resolved but no build finished |
 | `unknown_token_prefix` | `config set` | the token does not look like a GitHub token (it is saved) |
 | `config_exposed` | `config set`, `unset` | other users may read the file that holds the token |

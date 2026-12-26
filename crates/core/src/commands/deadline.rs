@@ -59,7 +59,8 @@ pub struct BuildLimits {
     /// Two of them do not end the build: an optional tool that is not
     /// installed in time is a warning, and a version not found in time before
     /// the clone is read after it. Opening the cache and looking a build up in
-    /// it only count for [`Self::build`].
+    /// it only count for [`Self::build`]; waiting for another build counts for
+    /// neither.
     pub step: Option<Duration>,
 }
 

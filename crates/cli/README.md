@@ -96,6 +96,10 @@ killed and its temp workspace is removed; ignore zips it had already put in
 that was delivered is never reported as stopped: writing it to the cache
 afterwards has its own wait (60 s).
 
+Time spent [waiting for another build](#identical-builds) does not count, so a
+command can take `--timeout` plus that wait: 1 h 30 min by default. For a hard
+ceiling use a timeout of your own (`timeout 3600 apvm build …`).
+
 Outside the limits: your answer to `[y/N]` (the build then starts with new
 limits), and what comes before the build starts: asking `gh` for a token (at
 most 10 s) and, while no cache exists yet, waiting for its lock (at most 10 s).
@@ -118,6 +122,24 @@ An install whose build is stopped prints both as `advice: …` lines (with `--js
 also as `hint` notices). One whose `--repo` clone was not opened in time prints
 `advice: the --repo directory did not answer in time; check its disk or network
 mount` instead.
+
+### Identical builds
+
+Builds of the same artifacts at the same time (plugin, version, commit and
+variants; other terminals and processes too) run once: the others wait, then
+take the files from the cache (`cache`, `Source: all from cache`). The spinner
+says `Waiting for another build of …`; `--verbose` prints `[Waiting for another
+build] …`. If that build fails or is stopped, one that waits takes over. A build
+waits at most as long as the shorter of `--timeout` and `--step-timeout` (30 min
+by default); then it says so (`⚠ another build of … is still running after 30
+min; building it here too`) and builds. It does not wait when there is a variant
+left that nobody builds.
+
+This also holds for `--warm-cache` and `apvm wp install` (which waits before any
+site is locked), but not for builds that are never cached (`--repo`,
+`--from-repo`, another owner's fork, cache off) nor with `--no-cache`. A cache
+shared by several users is not deduplicated between them, and on a network drive
+it may not be: such builds run side by side.
 
 ### Git Reference Formats
 
