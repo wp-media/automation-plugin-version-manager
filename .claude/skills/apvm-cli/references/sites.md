@@ -28,6 +28,10 @@ Also here: [setup](#setup--requirements-sudo-wordpress-user) (requirements,
 sudoers, the WordPress user, multisite, OPcache), [run logs](#run-logs),
 [all exit codes](#all-exit-codes) and [all error codes](#all-error-codes).
 
+Every command also takes `--json`, which the synopses do not repeat. Rules,
+`notices`, the documents of a failure and of the inventory's changes:
+[json.md](json.md). The other documents are here, in the sections "JSON of …".
+
 ## Setup — requirements, sudo, WordPress user
 
 ### Requirements
@@ -171,13 +175,13 @@ reload PHP-FPM yourself. `--json` omits the note.
 
 | Command | Arguments | Notes |
 |---------|-----------|-------|
-| `apvm server defaults` | `[SSH flags] [--ssh-binary <PATH>] [--unset <FIELD>]… [--json]` | No change flags = show. `--key` is the **one main key** every server uses unless it sets its own |
+| `apvm server defaults` | `[SSH flags] [--ssh-binary <PATH>] [--unset <FIELD>]…` | No change flags = show. `--key` is the **one main key** every server uses unless it sets its own |
 | `apvm server add <ID>` | `--host <HOST> [SSH flags] [--name <TEXT>] [--notes <TEXT>] [--no-test \| --trust-new-host-key]` | `<HOST>` may be an `~/.ssh/config` alias; `--key` overrides the default key for this server. Tests SSH before saving unless `--no-test` |
 | `apvm server edit <ID>` | `[--host <HOST>] [SSH flags] [--name] [--notes]` + `[--unset <FIELD>]…` | At least one change (else exit 2). The id cannot change. Never connects (`apvm server test` does) |
-| `apvm server list` | `[--json]` | Inventory order |
-| `apvm server show <ID>` | `[--json]` | The record plus the **effective** (merged) SSH settings and where each comes from |
+| `apvm server list` | | Inventory order |
+| `apvm server show <ID>` | | The record plus the **effective** (merged) SSH settings and where each comes from |
 | `apvm server remove <ID>` | `[--cascade] [-y\|--yes]` | Refused while sites use it, unless `--cascade` (its sites are removed too and leave their groups). Asks first unless `-y` |
-| `apvm server test <ID>…` | `[--trust-new-host-key] [--json]` | Logs in to each server named (a repeat counts once; up to 4 at a time) and reports the login user, its groups and tools. Exit 1 if any failed |
+| `apvm server test <ID>…` | `[--trust-new-host-key]` | Logs in to each server named (a repeat counts once; up to 4 at a time) and reports the login user, its groups and tools. Exit 1 if any failed |
 
 SSH flags (the same for `defaults`, `add` and `edit`): `[--user <USER>]
 [--port <N>] [--key <PATH>] [--connect-timeout <SECS>]
@@ -289,9 +293,8 @@ user and port (an IPv6 host is bracketed before a port). With no servers,
 
 ### JSON of `server`
 
-Every command takes `--json`: [json.md](json.md) has the rules, `notices` and the
-documents of the changes. Records appear as the inventory stores them (unset
-fields omitted).
+The documents of the reads ([the others](json.md#server-site-and-group)). Records
+appear as the inventory stores them (unset fields omitted).
 
 ```text
 apvm server list --json      → {"schema": 1, "servers": [{"id", "host", …, "sites": ["shop", …]}]}
@@ -303,12 +306,9 @@ apvm server defaults --json  → {"schema": 1, "defaults": {"ssh": {…}}}   (af
 `effective` fields: `user`, `port`, `identity_file`, `known_hosts_file`,
 `ssh_config_file`, `proxy_jump` (each `{value, source}` or `null` = left to
 ssh_config), and `connect_timeout_secs`, `multiplex`, `binary` (always set).
-`source` is `server`, `defaults` or `built-in`.
-
-On failure with `--json`, stdout holds
-`{"schema": 1, "error": {"code", "message", "problems": [{"location", "message"}]}}`
-(and stderr the usual `Error: …`), exit 1. `location` names the flag for
-refused input (`--port`), or the place in the file (`servers[1].host`).
+`source` is `server`, `defaults` or `built-in`. Only `effective` has the
+built-in values, and the user and port of `list`'s DESTINATION (`server test`
+has it whole, as `destination`).
 
 ### Errors and exit codes
 
@@ -356,10 +356,10 @@ APVM_INVENTORY=/tmp/test-inventory.json apvm server list
 |---------|-----------|-------|
 | `apvm site add <ID>` | `--server <ID> --path <WP_ROOT> [site flags] [--group <ID>]… [--no-test \| --trust-new-host-key]` | The server must exist. `--group` (repeatable or comma-separated) adds the site to **existing** groups, in the same change (create them with `apvm group add`). Probes the site before saving unless `--no-test` |
 | `apvm site edit <ID>` | `[--server <ID>] [--path <WP_ROOT>] [site flags] [--group <ID>]… [--unset <FIELD>]…` | At least one change (else exit 2). The id cannot change. `--server` moves the site to another server. `--group` only joins groups: it never leaves one (`apvm group edit <GROUP> --remove <SITE>` does). Never connects (`apvm site test` checks the edited site) |
-| `apvm site list` | `[--server <ID>]… [--group <ID>]… [--json]` | Inventory order. Filters (repeatable or comma-separated): a site is listed when it is on any listed server **and** in any listed group. An unknown server or group id is an error (exit 1), never an empty list |
-| `apvm site show <ID>` | `[--json]` | The record, its groups, where ssh connects, and the **effective** settings with where each comes from |
+| `apvm site list` | `[--server <ID>]… [--group <ID>]…` | Inventory order. Filters (repeatable or comma-separated): a site is listed when it is on any listed server **and** in any listed group. An unknown server or group id is an error (exit 1), never an empty list |
+| `apvm site show <ID>` | | The record, its groups, where ssh connects, and the **effective** settings with where each comes from |
 | `apvm site remove <ID>` | `[-y\|--yes]` | Removes it from the inventory (and from its groups); nothing on the server changes. Asks first unless `-y` |
-| `apvm site test` | `[<ID>…] [-s\|--site <ID>]… [-g\|--group <ID>]… [--server <ID>]… [--all-sites] [--trust-new-host-key] [--json] [-j\|--jobs <N>]` | Probes the selected sites, read-only. At least one target; ids and the flags (repeatable, comma-separated) form a union in inventory order. `-j` sites at once (1–32, default 4), at most 4 per server. Exit 1 if any failed |
+| `apvm site test` | `[<ID>…] [-s\|--site <ID>]… [-g\|--group <ID>]… [--server <ID>]… [--all-sites] [--trust-new-host-key] [-j\|--jobs <N>]` | Probes the selected sites, read-only. At least one target; ids and the flags (repeatable, comma-separated) form a union in inventory order. `-j` sites at once (1–32, default 4), at most 4 per server. Exit 1 if any failed |
 | `apvm site unlock <ID>` | `[-y\|--yes]` | Shows the site lock's holder, asks, removes only that lock ([below](#site-unlock)) |
 
 Site flags (the same for `add` and `edit`): `[--url <URL>] [--wp-cli "<CMD>"]
@@ -526,9 +526,7 @@ apvm site show <ID> --json → {"schema": 1, "site": {…, "groups": […]},
 ```
 
 `source` is `site` or `built-in` for the site's settings (`server`,
-`defaults` or `built-in` for SSH). Failures print the same
-`{"schema": 1, "error": {…}}` document as `apvm server`; `location` names the
-flag for refused input (`--run-as`, `--wp-cli[1]`).
+`defaults` or `built-in` for SSH).
 
 ### Errors
 
@@ -635,8 +633,8 @@ so a plugin removed through one is gone for all.
 Unknown targets are refused before any connection, naming what you typed
 (`<ID>: unknown site 'x'`, `--site: …`, `--group: …`, `--server: …`).
 
-**`--json`** (stdout, one document even when tests fail; an argument error
-prints the usual `{"schema": 1, "error": …}` instead):
+**`--json`** (the same document when tests fail; `wp_user` is `null` both for
+`wp_user: false` and, with the warning `wp_user_missing`, when none is eligible):
 
 ```text
 apvm server test <ID>… --json →
@@ -684,8 +682,8 @@ apvm site add later --server eu-1 --path /var/www/later --no-test
 |---------|-----------|-------|
 | `apvm group add <ID>` | `[<SITE>…] [--notes <TEXT>]` | The sites must exist; none is fine (an empty group). The group is added last |
 | `apvm group edit <ID>` | `[--add <SITE>]… [--remove <SITE>]… [--notes <TEXT>] [--unset notes]` | At least one change (else exit 2). The id cannot change. `--remove` takes a site out of the group only: the site stays in the inventory |
-| `apvm group list` | `[--json]` | Inventory order, with each group's site count and members |
-| `apvm group show <ID>` | `[--json]` | Its sites, in the group's order, and its notes |
+| `apvm group list` | | Inventory order, with each group's site count and members |
+| `apvm group show <ID>` | | Its sites, in the group's order, and its notes |
 | `apvm group remove <ID>` | `[-y\|--yes]` | Removes the group only: its sites stay. Asks first unless `-y` |
 
 | Flag | Meaning | Rule (checked by apvm; exit 1 otherwise) |
@@ -755,8 +753,6 @@ apvm group show <ID> --json → {"schema": 1, "group": {"id": "qa", "sites": ["s
 ```
 
 Records appear as the inventory stores them (`notes` omitted when unset).
-Failures print the same `{"schema": 1, "error": {…}}` document as
-`apvm server`.
 
 ### Errors
 
@@ -786,7 +782,7 @@ apvm site list --group qa                     # the sites of a group, with their
 ## `apvm wp list` — plugins on sites
 
 ```
-apvm wp list TARGETS [<SLUG>… | --project <NAME>] [--status <STATUS>] [--json] [-j <N>]
+apvm wp list TARGETS [<SLUG>… | --project <NAME>] [--status <STATUS>] [-j <N>]
 TARGETS: -s|--site <ID>  -g|--group <ID>  --server <ID>  --all-sites   (at least one)
 ```
 
@@ -892,8 +888,6 @@ Site text is unescaped here (JSON escapes it); `version`, `title` and
 `variant` may be `null`; `variant_known` is `false` for an undetermined
 variant (`pro-?`) and `null` when `variant` is; `log` is `null` when no
 log could be written.
-Refused input prints `{"schema": 1, "error": {"code", "message",
-"problems"}}` instead.
 
 ### Errors and exit codes
 
@@ -917,9 +911,9 @@ apvm wp list --server eu-1 --status inactive -j 8
 ## `apvm wp status | is-installed | is-active` — assertions
 
 ```
-apvm wp status TARGETS PLUGINS [--expect <STATE>] [--version <VERSION>] [--variant <VARIANT>] [--ownership] [--json] [-j <N>]
-apvm wp is-installed TARGETS <SLUG>… [--quiet] [--json]          # = status --expect installed
-apvm wp is-active TARGETS <SLUG>… [--network] [--quiet] [--json]  # = status --expect active (active-network)
+apvm wp status TARGETS PLUGINS [--expect <STATE>] [--version <VERSION>] [--variant <VARIANT>] [--ownership] [-j <N>]
+apvm wp is-installed TARGETS <SLUG>… [--quiet]          # = status --expect installed
+apvm wp is-active TARGETS <SLUG>… [--network] [--quiet]  # = status --expect active (active-network)
 PLUGINS: <SLUG>… | --project <NAME> | --all [--exclude <SLUG>[,<SLUG>…]]   (exactly one)
 ```
 
@@ -1065,7 +1059,7 @@ apvm wp status -g qa backwpup-pro --ownership         # owner, group, group bits
 apvm wp activate TARGETS PLUGINS [--network] [--keep-siblings] [--no-health-check] RUN
 apvm wp deactivate TARGETS PLUGINS [--no-load] RUN
 PLUGINS: <SLUG>… | --project <NAME> | --all [--exclude <SLUG>[,<SLUG>…]]   (exactly one)
-RUN:     [--dry-run] [-y|--yes] [--json] [-j|--jobs <N>] [--lock-wait <SECS>]
+RUN:     [--dry-run] [-y|--yes] [-j|--jobs <N>] [--lock-wait <SECS>]
 ```
 
 **Plan → confirm (when needed) → apply → verify → report.** Per site
@@ -1168,9 +1162,6 @@ excerpt), what the site shows. Site lock warnings follow as `warn:
 
 ### JSON of a change
 
-stdout holds one document (`"schema": 1`); a confirmation's plan and
-question go to stderr.
-
 - dry run: `{schema, operation, dry_run: true, ok, confirmation: [reason]
   | null, sites: [{site, wp_user: {id, login, source} | null, items:
   [{plugin, now: {status, version, variant, variant_known}, disposition,
@@ -1180,11 +1171,13 @@ question go to stderr.
   message}], warnings, log}`;
 - result: `{schema, operation, dry_run: false, ok, files_changed, sites:
   [{site, ok, files_changed, wp_user, error: {code, message} | null,
-  items: [{plugin, outcome, code, message, steps_done: [{step, action,
+  items: [{plugin, before: {status, version, variant, variant_known},
+  outcome, code, message, steps_done: [{step, action,
   plugin, command}], failure: {step, action, plugin, command, exit_code,
   stderr, observed} | null, switched_off, notes, warnings, ownership?}],
-  warnings}], warnings, log}` (`ownership` only on an item with an
-  ownership check: [the object](#json-of-wp-ownership));
+  warnings}], warnings, log}` (`before`: what the plugin was, as `now` in the
+  dry run; `ownership` only on an item with an ownership check:
+  [the object](#json-of-wp-ownership));
 - declined: `{schema, operation, dry_run: false, aborted: true, ok:
   true}`.
 
@@ -1456,10 +1449,9 @@ PLUGINS group): the zips', then the build's.
   cannot be told; version `?` without a `Version` header) and `warn:
   <file>: …` lines (symlink entries, several headered files, ambiguous
   variant). With `--json` those warnings go to stderr and into the
-  document's top-level `warnings` (kinds `package_symlinks`,
-  `package_several_plugin_files`, `package_ambiguous_variant`, with a
-  `file` field; in [`notices`](json.md#notices) when the run fails before its
-  report). The run log lists each package (`package <n>: --zip
+  document's top-level `warnings` (kinds `package_*`, with a `file` field;
+  in [`notices`](json.md#notices) when the run fails before its report).
+  The run log lists each package (`package <n>: --zip
   '<file>' slug … variant … version … size … sha256 …`).
 - **Per site** (under its lock): every package is uploaded once to a
   private staging directory (`<remote_tmp_dir>/apvm.XXXXXXXXXX`, `0700`,
@@ -1548,7 +1540,7 @@ apvm wp install -s shop --zip my-plugin.zip --if-installed reinstall --activate 
 ```
 apvm wp ownership TARGETS PLUGINS [--fix] RUN
 PLUGINS: <SLUG>… | --project <NAME> | --all [--exclude <SLUG>[,<SLUG>…]]   (exactly one)
-RUN:     [--dry-run] [-y|--yes] [--json] [-j|--jobs <N>] [--lock-wait <SECS>]
+RUN:     [--dry-run] [-y|--yes] [-j|--jobs <N>] [--lock-wait <SECS>]
 ```
 
 The flow of `activate | deactivate` (plan, site lock, report, run log
@@ -1646,7 +1638,7 @@ apvm wp ownership --all-sites --all --fix --dry-run --json
 ## `apvm wp run` — any WP-CLI command
 
 ```
-apvm wp run TARGETS [--timeout <SECS>] [-y|--yes] [--json] [-j|--jobs <N>] [--lock-wait <SECS>] -- <WP-CLI ARGS>…
+apvm wp run TARGETS [--timeout <SECS>] [-y|--yes] [-j|--jobs <N>] [--lock-wait <SECS>] -- <WP-CLI ARGS>…
 ```
 
 Runs **one** WP-CLI command on each site. Everything after `--` is
@@ -1727,12 +1719,13 @@ limit` (8 MiB stdout, 1 MiB stderr), `  warn:` = the site's warnings.
 
 ### JSON of `wp run`
 
-`{schema: 1, operation: "run", command: [arg], classification:
+`{schema, operation: "run", command: [arg], classification:
 "read-only"|"may-write", ok, exit, sites: [{site, exit, ok, stdout,
 stderr, truncated, elapsed_ms, wp_user: {id, login, source} | null, error:
 {code, message} | null, warnings: [{kind, message}]}], warnings: [{kind,
 message}], log}` (any number of sites; `stdout`/`stderr` raw text, `null`
-when it did not run; invalid UTF-8 as U+FFFD). Warning kinds:
+when it did not run; invalid UTF-8 as U+FFFD). `truncated`: a stream was
+cut, and the warning `output_cut` says which. Other warning kinds:
 `wp_user_missing`, `timeout_clamped`, `stale_lock_removed`,
 `lock_left_in_flight`, …; batch: `targets`, `same_install`. Declined:
 `{schema, operation: "run", aborted: true, ok: true}`.

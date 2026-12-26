@@ -27,7 +27,8 @@ of the inventory's reads.
   the ones you do not know.
 - stderr keeps the progress, questions, warnings and `Error: …` lines. Do not
   parse it: the document has everything but progress, the questions with the
-  plan shown before them, and the "update available" notice.
+  plan shown before them, and the "update available" notice. Logs asked for
+  with `RUST_LOG` also go to stderr and are no part of the document.
 - Exit statuses are those of the text output, except that a reader that closes
   stdout or stderr never changes them (no `141`).
 - `null` means unknown or not applicable. The documents below always have
@@ -66,6 +67,8 @@ Limits:
 - `wp is-installed` and `is-active` refuse `--json` with `--quiet`.
 - A `wp` change that ends before its report (refused, declined, failed build)
   does not hold the plan: get it with `--dry-run --json`.
+- `server list` has no effective destination and `server defaults` no built-in
+  values: `server show` has both, in `effective`.
 - A secret typed outside `config` (`apvm <secret>`), or as the value of
   `config set cache-dir`, is shown like any other text.
 
@@ -91,8 +94,9 @@ aborted  {operation, aborted: true, ok: true}
 
 - `error`: the command failed or was refused before it had a result to report.
   `location` names the flag or argument, or the place in a file; `problems` may
-  be empty. What to do is in `message` or a [`hint`](#notices); for connection
-  tests in `error.remedies`.
+  be empty. What to do is in `message` or a [`hint`](#notices) (for refused
+  arguments the tips and the usage, except with `config`); for connection tests
+  in `error.remedies`.
 - `aborted`: you declined a question; nothing changed, exit 0. `operation` is
   `cache clear`, `server remove`, `site remove`, `site unlock`, `group remove`
   or `uninstall`; for `wp` commands the bare name (`install`, `run`), with
