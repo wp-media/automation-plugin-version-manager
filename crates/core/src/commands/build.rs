@@ -9,7 +9,9 @@ use crate::build::progress::{BuildEvent, BuildPhase, BuildStep, ProgressReporter
 use crate::build::{ArtifactOrigin, BuildResult, ProducedArtifact};
 use crate::cache_status::CacheStatus;
 use crate::commands::build_target::BuildTarget;
-use crate::commands::cache::{self, FilesToStore, ReleaseReuseOutcome, ReuseOutcome, StoreJob};
+use crate::commands::cache::{
+    self, CacheKey, FastPathHit, FilesToStore, ReleaseReuseOutcome, ReuseOutcome, StoreJob,
+};
 use crate::commands::checked_out::{self, CheckedOut, Delivery, build_checked_out, deliver};
 use crate::commands::checkout::{checkout_resolved_on, unpinned_fork};
 use crate::commands::deadline::{BuildLimits, step, within};
@@ -804,6 +806,30 @@ pub(super) fn branch_label(resolved: &ResolvedRef) -> String {
     }
 }
 
+/// The result of a build served from the cache: `hit`, found for `request` at
+/// `resolved`.
+fn output_of_hit(hit: FastPathHit, request: &BuildRequest, resolved: &ResolvedRef) -> BuildOutput {
+    let variants_built = variants_built(&hit.artifacts);
+    let result = BuildResult::new(
+        hit.artifacts,
+        request.output_dir.clone(),
+        hit.version,
+        variants_built,
+    );
+    BuildOutput {
+        result,
+        resolved_ref: resolved.clone(),
+        commit_short: hit.commit.chars().take(7).collect(),
+        commit: hit.commit,
+        branch: branch_label(resolved),
+        // A cache hit never builds, so no source rewrite happens.
+        version_override: None,
+        local: None,
+        // Another repository has no key (`BuildCommand::readable_commit`).
+        from_repo: None,
+    }
+}
+
 /// Distinct variant ids present among `artifacts`, in first-seen order.
 /// Variant-less (single-output) artifacts contribute nothing.
 pub(super) fn variants_built(artifacts: &[ProducedArtifact]) -> Vec<String> {
@@ -961,10 +987,10 @@ pub struct BuildCommand<'a> {
     /// `file://` fixture), so the pipeline runs without the network.
     #[cfg(test)]
     target_url: Option<String>,
-    /// Test seam: the version lookup before the clone never ends (its URL is
-    /// GitHub's own, so no fake server can stall it).
+    /// Test seam: how the version lookup before the clone goes, instead of
+    /// asking GitHub (its URL is GitHub's own, so no fake server can answer).
     #[cfg(test)]
-    version_lookup_stalls: bool,
+    version_lookup: Option<VersionLookup>,
     /// Test seam: downloads a release's assets instead of
     /// [`download_asset_owned`], whose URL is GitHub's own.
     #[cfg(test)]
@@ -972,6 +998,16 @@ pub struct BuildCommand<'a> {
     /// Test seam: what git was handed (see [`GitSeen`]).
     #[cfg(test)]
     git_seen: std::sync::Mutex<GitSeen>,
+}
+
+/// Test seam: how a version lookup before the clone goes.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum VersionLookup {
+    /// It never ends.
+    Stalls,
+    /// It ends with this version (`None`: it failed).
+    Ends(Option<&'static str>),
 }
 
 /// Test seam: a download of one asset, ending with its name and content.
@@ -1018,7 +1054,7 @@ impl<'a> BuildCommand<'a> {
             #[cfg(test)]
             target_url: None,
             #[cfg(test)]
-            version_lookup_stalls: false,
+            version_lookup: None,
             #[cfg(test)]
             asset_download: None,
             #[cfg(test)]
@@ -1065,10 +1101,17 @@ impl<'a> BuildCommand<'a> {
     }
 
     /// Test seam: let the version lookup before the clone never end (see
-    /// `version_lookup_stalls`).
+    /// `version_lookup`).
     #[cfg(test)]
-    pub(crate) fn with_stalled_version_lookup(mut self) -> Self {
-        self.version_lookup_stalls = true;
+    pub(crate) fn with_stalled_version_lookup(self) -> Self {
+        self.with_version_lookup(VersionLookup::Stalls)
+    }
+
+    /// Test seam: let the version lookup before the clone go as `lookup` says
+    /// (see `version_lookup`).
+    #[cfg(test)]
+    pub(crate) fn with_version_lookup(mut self, lookup: VersionLookup) -> Self {
+        self.version_lookup = Some(lookup);
         self
     }
 
@@ -1138,7 +1181,8 @@ impl<'a> BuildCommand<'a> {
     ///    cached), then the trust gate ([`ensure_fork_approved`] with the
     ///    request's [`ForkApproval`]): an unapproved untrusted fork PR stops
     ///    here, before the cache.
-    /// 5. Pre-clone cache fast path (`try_cache_fast_path_on`) — a full hit
+    /// 5. Pre-clone cache fast path: the cache key is found once
+    ///    (`cache_key`) and looked up (`serve_from_cache`); a full hit
     ///    returns here without cloning.
     /// 6. Clone → checkout → build → collect (`run_clone_build`), which also
     ///    does post-checkout partial reuse and best-effort cache warming (both
@@ -1421,16 +1465,13 @@ impl<'a> BuildCommand<'a> {
         // 5. Pre-clone cache fast path (cases A/B/C). On a full hit the
         // artifacts are already delivered (or, when warming, already fully
         // cached) — no clone, no build.
-        if let Some(output) = self
-            .try_cache_fast_path_on(
-                request,
-                project_info,
-                target,
-                &resolved,
-                reporter,
-                warm_cache,
-            )
-            .await
+        let key = self
+            .cache_key(request, project_info, target, &resolved, reporter)
+            .await;
+        if let Some(key) = &key
+            && let Some(output) = self
+                .serve_from_cache(key, request, &resolved, reporter, warm_cache)
+                .await
         {
             return Ok(Produced::complete(output));
         }
@@ -1448,75 +1489,101 @@ impl<'a> BuildCommand<'a> {
         .await
     }
 
-    /// Pre-clone cache fast path (behavior-matrix cases A/B).
+    /// The commit whose cached build may be read before cloning.
     ///
-    /// Returns `Some(output)` only on a **full** hit — every requested variant
-    /// present for the resolved commit **at the requested version**. In a normal
-    /// build the artifacts are copied into the output directory; when warming
-    /// (`warm_cache`) nothing is copied — a full hit means the commit is already
-    /// fully cached, so the returned artifacts simply reference the cache.
+    /// `None` when caching is off or `--no-cache` is set, for another
+    /// repository's `target` (it never reads the cache, plan S9), and when
+    /// `resolved` has no commit yet: the post-checkout reuse still applies
+    /// once HEAD is known.
+    fn readable_commit<'r>(
+        &self,
+        request: &BuildRequest,
+        target: &BuildTarget,
+        resolved: &'r ResolvedRef,
+    ) -> Option<&'r str> {
+        if target.other_repo.is_some() || !self.caching_enabled(request) {
+            return None;
+        }
+        resolved.commit_sha.as_deref()
+    }
+
+    /// Find, before cloning, the key under which the cache holds this build.
+    /// Looks nothing up in the cache: [`serve_from_cache`](Self::serve_from_cache)
+    /// does, as often as needed for one key.
     ///
-    /// Returns `None` (build normally) when caching is off/`--no-cache`, the
-    /// commit SHA isn't known pre-clone, the lookup misses / errors, or **the
-    /// version to build cannot be determined before checkout**. A hit requires
-    /// an exact `(commit, version)` match, so the version must be known here.
-    /// When it isn't predictable statically (a source-versioned builder with no
-    /// `--ver`), [`detect_version_pre_clone_on`](Self::detect_version_pre_clone_on)
-    /// fetches the source version file(s) at the commit and reads it without
-    /// cloning; only if that also fails is the fast path skipped so the build
-    /// clones and the post-checkout reuse path decides the hit instead.
+    /// A hit requires an exact `(commit, version)` match, so the version must
+    /// be known here. When it isn't predictable statically (a source-versioned
+    /// builder with no `--ver`),
+    /// [`detect_version_pre_clone_on`](Self::detect_version_pre_clone_on)
+    /// fetches the source version file(s) at the commit from `target`'s
+    /// repository and reads it without cloning. That asks GitHub and reports
+    /// "Detecting version", so call this **once per build** and keep the key.
     ///
-    /// `target` is the repository the version file(s) are fetched from.
-    /// Another repository's target never reads the cache (plan S9): `None`.
-    async fn try_cache_fast_path_on(
+    /// Returns `None` (clone, and let the post-checkout reuse decide against
+    /// the authoritative version) when the cache is not to be read or the
+    /// commit is unknown ([`readable_commit`](Self::readable_commit)), or when
+    /// the version cannot be determined before checkout.
+    async fn cache_key(
         &self,
         request: &BuildRequest,
         project_info: &Project,
         target: &BuildTarget,
         resolved: &ResolvedRef,
         reporter: &dyn ProgressReporter,
-        warm_cache: bool,
-    ) -> Option<BuildOutput> {
-        if target.other_repo.is_some() {
-            return None;
-        }
-        let store = match &self.store {
-            Some(store) if !request.no_cache => Arc::clone(store),
-            _ => return None,
-        };
-        // The cache key needs the commit before cloning; without it the
-        // post-checkout reuse path still applies once HEAD is known.
-        let commit = resolved.commit_sha.clone()?;
+    ) -> Option<CacheKey> {
+        let commit = self.readable_commit(request, target, resolved)?;
         let builder = project_info.builder.as_ref();
-        let keys = cache::variant_keys(builder, &request.variant_refs());
-        // A hit requires an exact version match. When the version can't be
-        // predicted statically (a source-versioned builder with no `--ver`),
-        // learn it cheaply by fetching the source version file(s) at this
-        // commit — no clone. If even that can't determine it, skip the fast
-        // path and let the post-checkout reuse decide against the authoritative
-        // source version.
-        let predicted = match cache::predicted_version(builder, request.version.as_deref()) {
+        let version = match cache::predicted_version(builder, request.version.as_deref()) {
             Some(version) => version,
             None => {
                 let limit = request.limits.step;
-                self.detect_version_pre_clone_on(project_info, target, &commit, limit, reporter)
+                self.detect_version_pre_clone_on(project_info, target, commit, limit, reporter)
                     .await?
             }
         };
+        Some(CacheKey {
+            commit: commit.to_string(),
+            version,
+            variants: cache::variant_keys(builder, &request.variant_refs()),
+        })
+    }
 
+    /// Look `key` up and, on a **full** hit (every variant of the key cached
+    /// at its commit and version), serve the build from the cache
+    /// (behavior-matrix cases A/B).
+    ///
+    /// In a normal build the artifacts are copied into the output directory;
+    /// when warming (`warm_cache`) nothing is copied — a full hit means the
+    /// commit is already fully cached, so the returned artifacts simply
+    /// reference the cache.
+    ///
+    /// `key` comes from [`cache_key`](Self::cache_key) for the same `request`
+    /// and `resolved`. Each call is one look at the cache with its own `Cache`
+    /// phase, so a caller may ask again after a miss.
+    ///
+    /// Returns `None` when the lookup misses or errors, or there is no store.
+    async fn serve_from_cache(
+        &self,
+        key: &CacheKey,
+        request: &BuildRequest,
+        resolved: &ResolvedRef,
+        reporter: &dyn ProgressReporter,
+        warm_cache: bool,
+    ) -> Option<BuildOutput> {
+        let store = self.store.clone()?;
         reporter.report(&BuildEvent::PhaseStarted {
             phase: BuildPhase::Cache,
             message: format!(
                 "Checking cache for commit {}",
-                commit.chars().take(7).collect::<String>()
+                key.commit.chars().take(7).collect::<String>()
             ),
         });
         let hit = cache::fast_path_lookup_and_copy(
             store,
             request.project.clone(),
-            commit,
-            Some(predicted),
-            keys,
+            key.commit.clone(),
+            Some(key.version.clone()),
+            key.variants.clone(),
             request.output_dir.clone(),
             !warm_cache,
         )
@@ -1526,31 +1593,10 @@ impl<'a> BuildCommand<'a> {
         });
 
         let hit = hit?;
-
-        let artifact_paths = hit.artifacts.iter().map(|a| a.path.clone()).collect();
         reporter.report(&BuildEvent::BuildSucceeded {
-            artifacts: artifact_paths,
+            artifacts: hit.artifacts.iter().map(|a| a.path.clone()).collect(),
         });
-
-        let variants_built = variants_built(&hit.artifacts);
-        let result = BuildResult::new(
-            hit.artifacts,
-            request.output_dir.clone(),
-            hit.version,
-            variants_built,
-        );
-        Some(BuildOutput {
-            result,
-            resolved_ref: resolved.clone(),
-            commit_short: hit.commit.chars().take(7).collect(),
-            commit: hit.commit,
-            branch: branch_label(resolved),
-            // A cache hit never builds, so no source rewrite happens.
-            version_override: None,
-            local: None,
-            // Another repository never gets here (returned `None` above).
-            from_repo: None,
-        })
+        Some(output_of_hit(hit, request, resolved))
     }
 
     /// Detect the version **before cloning** by fetching the builder's version
@@ -1621,8 +1667,10 @@ impl<'a> BuildCommand<'a> {
         files: &[&str],
     ) -> Option<String> {
         #[cfg(test)]
-        if self.version_lookup_stalls {
-            return std::future::pending().await;
+        match self.version_lookup {
+            Some(VersionLookup::Stalls) => return std::future::pending().await,
+            Some(VersionLookup::Ends(version)) => return version.map(str::to_string),
+            None => {}
         }
         let mut fetched: Vec<(&str, Vec<u8>)> = Vec::with_capacity(files.len());
         for path in files {
@@ -2701,6 +2749,9 @@ mod owner_trust_tests;
 mod from_repo_tests;
 
 #[cfg(all(test, unix))]
+mod cache_key_tests;
+
+#[cfg(all(test, unix))]
 mod delivery_tests;
 
 #[cfg(all(test, unix))]
@@ -2763,6 +2814,26 @@ mod tests {
                 )
                 .await?;
             Ok(produced.finish(reporter).await)
+        }
+
+        /// The pre-clone fast path: [`BuildCommand::cache_key`], then
+        /// [`BuildCommand::serve_from_cache`]. It repeats the lines of
+        /// `build_resolved_on` that join the two and so does not test them:
+        /// the whole builds of `cache_key_tests` do.
+        pub(super) async fn try_cache_fast_path_on(
+            &self,
+            request: &BuildRequest,
+            project_info: &Project,
+            target: &BuildTarget,
+            resolved: &ResolvedRef,
+            reporter: &dyn ProgressReporter,
+            warm_cache: bool,
+        ) -> Option<BuildOutput> {
+            let key = self
+                .cache_key(request, project_info, target, resolved, reporter)
+                .await?;
+            self.serve_from_cache(&key, request, resolved, reporter, warm_cache)
+                .await
         }
 
         /// [`BuildCommand::try_cache_fast_path_on`] for `project_info`'s

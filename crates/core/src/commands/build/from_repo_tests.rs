@@ -803,8 +803,9 @@ fn prs_are_pinned_for_forks_and_other_repositories() {
 
 #[tokio::test]
 async fn a_target_without_a_store_or_with_one_reads_no_cache_before_cloning() {
-    // `try_cache_fast_path_on` returns nothing for another repository,
-    // even with a full hit at the resolved commit.
+    // `BuildCommand::cache_key` gives none for another repository, even with
+    // a full hit at the resolved commit (asked through the test adapter
+    // `try_cache_fast_path_on`).
     let cache = TempDir::new().unwrap();
     let store = Arc::new(ArtifactStore::open(cache.path()).unwrap());
     let commit = "a".repeat(40);
