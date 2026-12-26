@@ -273,7 +273,7 @@ apvm build backwpup 123 -v 5.1.0 --variants free,pro-en --warm-cache
 apvm build backwpup release:5.6.8 --warm-cache
 ```
 
-The summary distinguishes what was already cached (`reused`) from what had to be `built` or `downloaded` to warm it — all of which are cached afterwards. With the cache off or unusable the warm still runs and succeeds, but stores nothing: a warning says why, and the summary reads `Cache not warmed` and `not cached`. `--warm-cache` cannot be combined with `--no-cache` (warming _is_ a cache operation — this is a hard error). An output directory is a no-op with `--warm-cache` rather than an error: passing one is accepted and simply ignored, with a note printed to explain why. `--warm-cache` is refused with `--repo`, `--from-repo` and for a fork PR of another owner: none is ever cached.
+The summary distinguishes what was already cached (`reused`) from what had to be `built` or `downloaded` to warm it — all of which are cached afterwards. With the cache off or unusable the warm still runs and succeeds, but stores nothing: a warning says why, and the summary reads `Cache not warmed` and `not cached`. It reads `Cache partly warmed` when only some files are in the cache (e.g. another process removed the rest meanwhile); the others are marked `(not cached)`. `--warm-cache` cannot be combined with `--no-cache` (warming _is_ a cache operation — this is a hard error). An output directory is a no-op with `--warm-cache` rather than an error: passing one is accepted and simply ignored, with a note printed to explain why. `--warm-cache` is refused with `--repo`, `--from-repo` and for a fork PR of another owner: none is ever cached.
 
 ### List Plugins
 

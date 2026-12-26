@@ -272,7 +272,7 @@ All return `Promise<JsBuildOutput>`.
 
 #### `apvm.warmCache(options, onProgress?): Promise<JsBuildOutput>`
 
-Runs the **same pipeline** as `build()` — resolve the ref, reuse whatever is already cached, and build or download only what is missing — then stores everything into the cache. The one difference is that it delivers **nothing** to an output directory; its purpose is to prime the cache so a later `build()` of the same reference is an instant hit.
+Runs the **same pipeline** as `build()` — resolve the ref, reuse whatever is already cached, and build or download only what is missing — then stores everything into the cache (when it is on and usable). The one difference is that it delivers **nothing** to an output directory; its purpose is to prime the cache so a later `build()` of the same reference is an instant hit.
 
 `WarmOptions` is deliberately smaller than `BuildOptions`: there is **no `outputDir`** (nothing is delivered) and **no `noCache`** (warming _is_ a cache operation).
 
@@ -289,7 +289,9 @@ const output = await apvm.build({
 console.log(output.fromCache); // true
 ```
 
-The returned `JsBuildOutput` describes what was cached. Each artifact's `origin` distinguishes what was already cached (`"cache"`) from what had to be `"built"` or `"downloaded"` to warm it; artifact `path`s point at their canonical locations inside the cache, not an output directory.
+The returned `JsBuildOutput` describes what was warmed. Each artifact's `origin` distinguishes what was already cached (`"cache"`) from what had to be `"built"` or `"downloaded"` to warm it; each `path` is the file inside the cache, not in an output directory.
+
+`warmCache()` also resolves when the cache is off, unusable or refuses the write (e.g. a full disk). A `warning` event then says why, and the `path` of an artifact that was not stored names a temporary file that is already removed. So an artifact is cached only if its `path` exists: `output.result.artifacts.every((a) => existsSync(a.path))`. To know beforehand whether the cache is usable, call `apvm.cacheStatus()` (`state` is `'active'`).
 
 ### Cache Maintenance
 

@@ -857,6 +857,30 @@ mod tests {
         assert_eq!(fs::read_dir(out.path()).unwrap().count(), 1);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn create_private_takes_no_existing_name_and_lets_only_the_owner_read() -> io::Result<()> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = tempfile::tempdir()?;
+        let [planted, link, dangling, target, new] =
+            ["planted", "link", "dangling", "target", "new"].map(|name| dir.path().join(name));
+        fs::write(&planted, b"theirs")?;
+        symlink(&planted, &link)?;
+        symlink(&target, &dangling)?;
+
+        for taken in [&planted, &link, &dangling] {
+            let refused = create_private(taken).map(drop).map_err(|e| e.kind());
+            assert_eq!(refused, Err(io::ErrorKind::AlreadyExists), "{taken:?}");
+        }
+        assert_eq!(fs::read(&planted)?, b"theirs");
+        assert!(!target.exists(), "created through the dangling link");
+
+        let mode = create_private(&new)?.metadata()?.permissions().mode();
+        assert_eq!(mode & 0o077, 0, "others have access: {mode:o}");
+        Ok(())
+    }
+
     // =========================================================================
     // Clone / fetch / pull against a local origin (file:// — no network)
     // =========================================================================

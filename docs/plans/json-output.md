@@ -6,7 +6,7 @@ Status: **implemented** (2026-12-26), for **3.6.0** with [build-cancel-and-harde
 
 - `--json` is a global flag. With it, stdout holds exactly one document in the schema-1 format, on success and on failure; progress, questions, warnings and `Error:` stay on stderr.
 - Warnings and advice without a field of their own are in `notices`. What has no JSON form is one rule (D16).
-- Text output did not change by a byte, except that no home directory and an unusable token are errors instead of a panic (exit 101).
+- This work did not change text output by a byte, except that no home directory and an unusable token are errors instead of a panic (exit 101). Other changes of 3.6.0 did, e.g. to the summary of a `--warm-cache` that did not cache everything and to the errors of an output directory that cannot be used.
 - **Guarantee:** a command without a JSON path does not compile, and one without a sample run by the real binary fails the tests (§3).
 
 ## 1. Decisions
