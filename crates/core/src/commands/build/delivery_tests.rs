@@ -16,6 +16,7 @@ use super::{AssetDownloading, BuildCommand, BuildOutput, BuildRequest};
 use crate::build::plugins::{BuildArtifact, Builder, VersionRequirement};
 use crate::build::progress::{BuildStep, NullReporter};
 use crate::build::{ArtifactOrigin, BuildContext};
+use crate::commands::deadline::WaitClock;
 use crate::commands::{ForkApproval, LocalSource};
 use crate::error::{Error, Result};
 use crate::git::testutil::{file_url, make_remote_repo};
@@ -154,7 +155,8 @@ impl Fixture {
         let command = BuildCommand::new(&github, &self.registry, &config, store);
         let request = refine(BuildRequest::new("test", git_ref, out.path()));
 
-        let work = command.produce(request, &NullReporter, false);
+        let clock = WaitClock::default();
+        let work = command.produce(request, &NullReporter, false, &clock);
         let produced = never_waits_after_delivery(out.path(), work).await.unwrap();
         let output: BuildOutput = produced.finish(&NullReporter).await;
 

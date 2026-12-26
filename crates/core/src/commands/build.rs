@@ -14,7 +14,7 @@ use crate::commands::cache::{
 };
 use crate::commands::checked_out::{self, CheckedOut, Delivery, build_checked_out, deliver};
 use crate::commands::checkout::{checkout_resolved_on, unpinned_fork};
-use crate::commands::deadline::{BuildLimits, step, within};
+use crate::commands::deadline::{BuildLimits, WaitClock, step, within, within_unless_paused};
 use crate::commands::from_repo;
 use crate::commands::local_build::{self, LocalOrigin, LocalSource};
 use crate::commands::trust::{self, ForkApproval, ensure_fork_approved};
@@ -1240,8 +1240,9 @@ impl<'a> BuildCommand<'a> {
     ) -> Result<BuildOutput> {
         let limits = request.limits;
         limits.check()?;
-        let work = self.produce(request, reporter, warm_cache);
-        let produced = within(limits.build, None, work).await?;
+        let clock = WaitClock::default();
+        let work = self.produce(request, reporter, warm_cache, &clock);
+        let produced = within_unless_paused(limits.build, &clock, work).await?;
         Ok(produced.finish(reporter).await)
     }
 
@@ -1252,7 +1253,8 @@ impl<'a> BuildCommand<'a> {
     ///
     /// The caller applies the build limit around this, so nothing may be
     /// awaited once everything is delivered: a delivered build would be
-    /// reported as timed out (`delivery_tests` checks it).
+    /// reported as timed out (`delivery_tests` checks it). `clock` is that
+    /// limit's, made for this call; nothing pauses it yet.
     ///
     /// # Errors
     ///
@@ -1262,6 +1264,7 @@ impl<'a> BuildCommand<'a> {
         request: BuildRequest,
         reporter: &dyn ProgressReporter,
         warm_cache: bool,
+        #[expect(unused_variables, reason = "3.7.0's P1.5A pauses it")] clock: &WaitClock,
     ) -> Result<Produced> {
         // 1. Look up project in registry.
         let project_info = self.registry.get(&request.project)?;
