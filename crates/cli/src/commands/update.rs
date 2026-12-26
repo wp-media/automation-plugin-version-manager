@@ -33,6 +33,8 @@ use apvm_core::github::{GitHubClient, Release, ReleaseAsset};
 use crate::paths::Paths;
 use crate::status::{self, dim, info, print_line, success, warn};
 
+use super::inventory::{Console, Failure};
+use super::json::{Reply, not_yet};
 use super::skill::{SkillDirStatus, SkillTarget};
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -278,6 +280,23 @@ pub(crate) async fn fetch_latest_version() -> Result<semver::Version> {
 // ─────────────────────────────────────────────────────────────────────────────
 // Public API
 // ─────────────────────────────────────────────────────────────────────────────
+
+/// The command's `--json` answer. Not made yet: refused ([`not_yet`]).
+///
+/// # Arguments
+///
+/// * `_paths` - The APVM home's paths
+/// * `_console` - The run's console (`main`'s): notices for the document
+///
+/// # Errors
+///
+/// The refusal.
+pub async fn reply(
+    _paths: &Paths,
+    _console: &mut Console<'_>,
+) -> std::result::Result<Reply, Failure> {
+    Err(not_yet("update"))
+}
 
 /// Execute the update command.
 ///

@@ -194,6 +194,26 @@ fn a_config_file_apvm_cannot_use_is_one_document_without_its_values() {
 }
 
 #[test]
+fn every_command_that_loads_the_config_file_refuses_a_bad_one_without_its_values() {
+    let sandbox = Sandbox::new();
+    let file = sandbox.config_file();
+    std::fs::create_dir_all(file.parent().expect("a parent")).expect("~/.apvm");
+    std::fs::write(&file, r#"{"cache_enabled": "ghp_SECRET"}"#).expect("config.json");
+    for args in [
+        &["build", "imagify", "develop", "--json"][..],
+        &["info", "imagify", "--json"],
+        &["cache", "info", "--json"],
+    ] {
+        let out = sandbox.run(args);
+        assert_exit(&out, 1);
+        let message = json(&out)["error"]["message"].to_string();
+        assert!(message.contains("config file"), "{args:?}: {message}");
+        let shown = stdout(&out).to_lowercase();
+        assert!(!shown.contains("ghp_secret"), "{args:?}: {shown}");
+    }
+}
+
+#[test]
 fn json_as_a_value_after_two_dashes_is_stored_as_text() {
     let sandbox = Sandbox::new();
     let out = sandbox.run(&["config", "set", "token", "--", "--json"]);

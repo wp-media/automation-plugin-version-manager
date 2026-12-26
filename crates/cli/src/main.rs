@@ -279,7 +279,7 @@ async fn execute(
     let paths = Paths::new(defaults::default_apvm_dir().clone());
     let checker = update_check::maybe_start(&paths, update_check_eligible(&cli.command));
     let result = if cli.json {
-        json::finish(reply(&cli, &paths).await, console).map_err(Into::into)
+        json::finish(reply(&cli, &paths, console).await, console).map_err(Into::into)
     } else {
         dispatch(cli, &paths).await
     };
@@ -329,26 +329,39 @@ type CommandError = Box<dyn std::error::Error>;
 ///
 /// The `match` has no `_`: a new command does not compile without a JSON
 /// path. A command whose document is not made yet is refused ([`not_yet`]),
-/// so that `--json` never prints text.
+/// so that `--json` never prints text. What a command that prints its own
+/// document returns is wrapped, never propagated with `?`: that would print
+/// a second one.
 ///
 /// # Arguments
 ///
 /// * `cli` - The parsed arguments
 /// * `paths` - The APVM home's paths
+/// * `console` - The run's console, for the notices of the document
 ///
 /// # Errors
 ///
 /// What stopped the command before it had a document.
-async fn reply(cli: &Cli, paths: &Paths) -> std::result::Result<Reply, Failure> {
+async fn reply(
+    cli: &Cli,
+    paths: &Paths,
+    console: &mut Console<'_>,
+) -> std::result::Result<Reply, Failure> {
     let command = &cli.command;
     let inventory = || paths.inventory_file(inventory_io::env_override());
     let control_dir = paths.ssh_control_dir();
     match command {
-        Commands::List => {
-            let config = load_config(paths).map_err(Failure::unusable_config)?;
-            let apvm = connect(config).await.map_err(|e| not_started(command, e))?;
-            commands::list::reply(&apvm.registry)
+        Commands::Build(args) => {
+            let apvm = instance(command, paths).await?;
+            args.reply(&apvm, cli.verbose, console).await
         }
+        Commands::List => commands::list::reply(&instance(command, paths).await?.registry),
+        Commands::Info(args) => args.reply(&instance(command, paths).await?.registry, console),
+        Commands::Cache(args) => {
+            let config = load_config(paths).map_err(Failure::unusable_config)?;
+            args.reply(&config.cache_dir, console)
+        }
+        Commands::Config(args) => args.reply(paths, console),
         Commands::Server(args) if args.json() => Ok(Reply::Printed(
             args.execute(&inventory(), control_dir).await,
         )),
@@ -366,17 +379,29 @@ async fn reply(cli: &Cli, paths: &Paths) -> std::result::Result<Reply, Failure> 
             let outcome = wp(args, paths, &hints, &inventory(), control_dir, cli.verbose).await;
             Ok(Reply::Printed(outcome))
         }
-        Commands::Build(_) => Err(not_yet("build")),
-        Commands::Info(_) => Err(not_yet("info")),
-        Commands::Cache(_) => Err(not_yet("cache")),
-        Commands::Config(_) => Err(not_yet("config")),
         Commands::Server(_) => Err(not_yet("server")),
         Commands::Site(_) => Err(not_yet("site")),
         Commands::Group(_) => Err(not_yet("group")),
-        Commands::Skill(_) => Err(not_yet("skill")),
-        Commands::Update => Err(not_yet("update")),
-        Commands::Uninstall { .. } => Err(not_yet("uninstall")),
+        Commands::Skill(args) => args.reply(cli.verbose, console),
+        Commands::Update => commands::update::reply(paths, console).await,
+        Commands::Uninstall { yes } => commands::uninstall::reply(*yes, console),
     }
+}
+
+/// The apvm instance a `command` run with `--json` needs: the effective
+/// configuration ([`load_config`]), then [`connect`].
+///
+/// # Arguments
+///
+/// * `command` - The parsed command
+/// * `paths` - The APVM home's paths
+///
+/// # Errors
+///
+/// [`Failure::unusable_config`] for the config file; else [`not_started`]'s.
+async fn instance(command: &Commands, paths: &Paths) -> std::result::Result<Apvm, Failure> {
+    let config = load_config(paths).map_err(Failure::unusable_config)?;
+    connect(config).await.map_err(|e| not_started(command, e))
 }
 
 /// Dispatch to the appropriate command handler, for text output

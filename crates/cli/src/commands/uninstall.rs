@@ -38,6 +38,8 @@ use std::path::{Path, PathBuf};
 
 use apvm_core::error::{Error, Result};
 
+use super::inventory::{Console, Failure};
+use super::json::{Reply, not_yet};
 use super::skill::{SkillTarget, UninstallOutcome};
 use crate::color::{Color, Stream, colors_enabled, paint_if};
 
@@ -336,6 +338,23 @@ fn remove_global_skills(skills: &[GlobalSkill]) {
 // ─────────────────────────────────────────────────────────────────────────────
 // Public API
 // ─────────────────────────────────────────────────────────────────────────────
+
+/// The command's `--json` answer. Not made yet: refused ([`not_yet`]).
+///
+/// # Arguments
+///
+/// * `_skip_confirm` - `--yes`: do not ask
+/// * `_console` - The run's console (`main`'s): notices for the document
+///
+/// # Errors
+///
+/// The refusal.
+pub fn reply(
+    _skip_confirm: bool,
+    _console: &mut Console<'_>,
+) -> std::result::Result<Reply, Failure> {
+    Err(not_yet("uninstall"))
+}
 
 /// Execute the uninstall command.
 ///

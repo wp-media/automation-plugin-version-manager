@@ -27,6 +27,8 @@ use apvm_core::{
 };
 use apvm_sites::printable;
 
+use super::inventory::{Console, Failure};
+use super::json::{Reply, not_yet};
 use crate::color::{self, Color};
 use crate::status;
 
@@ -333,6 +335,26 @@ impl BuildArgs {
     /// resulting behavior is identical either way.
     fn output_was_explicit(&self) -> bool {
         self.output != std::path::Path::new(".")
+    }
+
+    /// The command's `--json` answer. Not made yet: refused ([`not_yet`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `_apvm` - The apvm instance
+    /// * `_verbose` - `--verbose`: the build's commands and output on stderr
+    /// * `_console` - The run's console (`main`'s): notices for the document
+    ///
+    /// # Errors
+    ///
+    /// The refusal.
+    pub async fn reply(
+        &self,
+        _apvm: &Apvm,
+        _verbose: bool,
+        _console: &mut Console<'_>,
+    ) -> std::result::Result<Reply, Failure> {
+        Err(not_yet("build"))
     }
 
     /// Execute the build command.
