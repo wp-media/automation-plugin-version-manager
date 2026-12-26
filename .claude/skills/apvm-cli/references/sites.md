@@ -888,8 +888,10 @@ unknown`).
 
 Site text is unescaped here (JSON escapes it); `version`, `title` and
 `variant` may be `null`; `variant_known` is `false` for an undetermined
-variant (`pro-?`) and `null` when `variant` is; `log` is `null` when no
-log could be written.
+variant (`pro-?`) and `null` when `variant` is; `unnamed` counts the plugins
+with a file name that is not valid UTF-8: they are on the site, but not in
+`plugins`, and apvm cannot manage them; `log` is `null` when no log could be
+written.
 
 ### Errors and exit codes
 
@@ -1183,16 +1185,70 @@ excerpt), what the site shows. Site lock warnings follow as `warn:
 - declined: `{schema, operation, dry_run: false, aborted: true, ok:
   true}`.
 
-`outcome`: `done`, `no-op`, `skipped`, `blocked`, `failed`, `unknown`
-(the state after a lost connection or a boot check that did not finish is
-not known; the site's later steps stop). Step `action`: `activate`,
-`deactivate`, `switch_off`, `boot_check`, `deactivate_subsite` (with its
-`subsite`; a sibling's switch there reads `switch off <sibling> on site
-N (<url>)`), …; `confirmation` reasons `switch`, `network_switch`,
-`uninstall`, `reset`, `delete`, `replace`, `network_restore`; note kinds `switch`, `sibling_stays_active`,
-`subsite_activations_not_restored`, …; warning kinds
-`no_load_skips_others`, `missing_dependency`, `network_only_restore`,
-`stale_lock_removed`, `lock_left_in_flight`, ….
+- `disposition` (dry run): `act` (its `steps` would run), `no-op` (it is
+  already so), `skipped` (`message` says why: not installed, already installed,
+  `ownership` is `off`), `blocked` (refused: `code`, `message`; `ok: false`).
+- `outcome` (result): `done`, `no-op`, `skipped`, `blocked`, `failed`,
+  `unknown` (the state after a lost connection or a boot check that did not
+  finish is not known; the site's later steps stop).
+- Step `action`: `activate`, `reactivate`, `deactivate`, `switch_off`,
+  `deactivate_subsite` (with its `subsite`; a sibling's switch there reads
+  `switch off <sibling> on site N (<url>)`), `boot_check`, `install`,
+  `replace`, `uninstall`, `reset`, `delete`, `check_ownership`,
+  `repair_ownership`.
+- `confirmation` reasons: `switch`, `network_switch`, `uninstall`, `reset`,
+  `delete`, `replace`, `network_restore`.
+
+Every kind of an item's `notes`:
+
+| Kind | Says |
+|---|---|
+| `switch` | the active sibling is switched off first, and stays off if the activation fails |
+| `sibling_stays_active` | both editions stay active; which one runs |
+| `shared_data_kept` | the sibling stays active, so the data both use is kept |
+| `shared_data_removed` | the sibling is not active, so the data both use is removed |
+| `shared_data_unknown` | which of the two cannot be told, and why |
+| `variant_replaced` | another variant is installed over this one: from, to |
+| `subsite_activations_not_restored` | it is deactivated on sites of the network that had activated it on their own, and not activated there again |
+
+Every kind of `warnings`, by the list it is in:
+
+| In | Kind | Says |
+|---|---|---|
+| top level | `targets` | about the selected sites: a group without sites, one install twice |
+| | `same_install` | sites that are one WordPress install: changed one after the other, once per site |
+| | `duplicate_source` | the same package was given more than once: installed once |
+| | `version_ignored` | `install`: `--ver` has no effect for this plugin |
+| | `package_symlinks` | `install --zip`, with `file`: entries that are symbolic links |
+| | `package_several_plugin_files` | the same: several files have a plugin header; which one is used |
+| | `package_ambiguous_variant` | the same: several variants match, so its variant is unknown |
+| site, planned | `unmanageable` | `--all` leaves out a plugin that no WP-CLI command can name |
+| | `unreadable_rows` | `--all` leaves out plugins whose name WP-CLI could not print |
+| | `unknown_status` | `--all` leaves out a plugin whose status this apvm does not know |
+| | `nothing_selected` | `--project` or `--all` selects no plugin here |
+| | `excluded_not_selected` | an `--exclude` slug that `--all` does not select here |
+| | `missing_dependency` | a required plugin is neither active nor activated by this run |
+| | `deactivation_cycle` | plugins that require each other: deactivated in the order given |
+| | `no_load_skips_others` | `--no-load` also skips other plugins of that name |
+| | `network_only_restore` | it was active on this site alone, and is re-activated network-wide |
+| site, result only | `stale_lock_removed` | an old site lock was removed before this run took it |
+| | `lock_left_in_flight` | the lock stays, as a command may still be running there; it expires after 30 minutes |
+| | `lock_may_remain` | taking the lock failed, but it may be there; it expires as above |
+| | `lock_release_failed` | the lock could not be released; it expires as above |
+| | `lock_vanished` | the lock was gone before its release |
+| | `lock_replaced` | the lock is another run's now, and was left alone |
+| | `no_checksum_tool` | uploads are checked by size only |
+| | `space_unknown` | the free space could not be read, so it was not checked |
+| | `sweep_failed`, `sweep_skipped` | old staging directories could not be removed, or were left because others may write there |
+| | `staging_cleanup_failed`, `staging_left_in_flight` | this run's staging directory stays: its removal failed, or a command may still be running; a later run removes it |
+| item | `command_complained` | the state is as expected, but the command failed or printed errors |
+| | `connection_lost` | the connection was lost during a command, and the state is as expected |
+| | `boot_notices` | WordPress boots, with PHP notices |
+| | `site_url_changed` | WordPress boots, and printed another site URL |
+| | `replace_unconfirmed` | same file and version as before, so the replacement cannot be confirmed |
+| | `ownership_not_checked` | the site's `ownership` is `off` |
+| | `ownership_unsupported` | the server's `find` cannot check it (busybox); the removal went on |
+| | `open_to_others` | entries that others may write (`o+w`); never changed |
 
 ### Exit codes
 
@@ -1298,8 +1354,7 @@ uninstall routine runs even behind a guard like BackWPup's (WP-CLI's own
 - Results: `✓ single  backwpup  done  deactivated · uninstalled` (`data
   reset`, `files deleted`, `re-activated · boots`); `--json` step actions
   `uninstall`, `reset`, `delete`, `check_ownership`, `repair_ownership`,
-  `reactivate`; note kinds `shared_data_kept`, `shared_data_removed`,
-  `shared_data_unknown`.
+  `reactivate`; [note kinds](#json-of-a-change) `shared_data_*`.
 
 ```sh
 apvm wp uninstall -g qa backwpup-pro --dry-run      # the plan, data note included
@@ -1523,10 +1578,8 @@ PLUGINS group): the zips', then the build's.
   kept it active); a replace that
   leaves the same file and version is `done` with `warn: the installed
   file and version are unchanged, so the replacement cannot be
-  confirmed`. `--json` step actions `install`, `replace`; item warning
-  kind `replace_unconfirmed`; site warning kinds `no_checksum_tool`,
-  `space_unknown`, `sweep_skipped`, `sweep_failed`,
-  `staging_cleanup_failed`, `staging_left_in_flight`.
+  confirmed`. `--json`: step actions `install`, `replace`;
+  [every warning kind](#json-of-a-change).
 
 ```sh
 apvm wp install -g qa backwpup 123 --variants pro-en --activate --force   # build PR 123, then install
@@ -1727,10 +1780,13 @@ stderr, truncated, elapsed_ms, wp_user: {id, login, source} | null, error:
 {code, message} | null, warnings: [{kind, message}]}], warnings: [{kind,
 message}], log}` (any number of sites; `stdout`/`stderr` raw text, `null`
 when it did not run; invalid UTF-8 as U+FFFD). `truncated`: a stream was
-cut, and the warning `output_cut` says which. Other warning kinds:
-`wp_user_missing`, `timeout_clamped`, `stale_lock_removed`,
-`lock_left_in_flight`, …; batch: `targets`, `same_install`. Declined:
-`{schema, operation: "run", aborted: true, ok: true}`.
+cut. Declined: `{schema, operation: "run", aborted: true, ok: true}`.
+
+Every kind of a site's `warnings`: `output_cut` (which stream was cut),
+`wp_user_missing` (it ran without a WordPress user), `timeout_clamped` (the
+site's timeout is longer than a `wp run` may take: the time used),
+`stale_lock_removed` and the `lock_*` of [a change](#json-of-a-change). At the
+top level: `targets`, `same_install`, as there.
 
 ### Exit codes
 

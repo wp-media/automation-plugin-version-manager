@@ -91,7 +91,8 @@ aborted  {operation, aborted: true, ok: true}
 ```
 
 - `error`: the command failed or was refused before it had a result to report.
-  `location` names the flag or argument, or the place in a file; `problems` may
+  `location` names the flag or argument, or the place in a file, and is `""` for
+  a problem of the whole (nothing selected, a file too large); `problems` may
   be empty. What to do is in `message` or a [`hint`](#notices) (for refused
   arguments the tips and the usage, except with `config`); for connection tests
   in `error.remedies`.
