@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "ok": true,
+  "scope": "project",
+  "targets": [
+    {
+      "target": "claude",
+      "path": "<CWD>/.claude/skills/apvm-cli",
+      "outcome": "not_installed",
+      "error": null
+    },
+    {
+      "target": "agents",
+      "path": "<CWD>/.agents/skills/apvm-cli",
+      "outcome": "not_installed",
+      "error": null
+    }
+  ]
+}

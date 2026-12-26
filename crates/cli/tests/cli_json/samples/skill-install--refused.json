@@ -1,0 +1,44 @@
+{
+  "schema": 1,
+  "ok": false,
+  "scope": "project",
+  "version": "<APVM-VERSION>",
+  "files": [
+    {
+      "path": "SKILL.md",
+      "bytes": "<BYTES>"
+    },
+    {
+      "path": "references/git-refs.md",
+      "bytes": "<BYTES>"
+    },
+    {
+      "path": "references/json.md",
+      "bytes": "<BYTES>"
+    },
+    {
+      "path": "references/sites.md",
+      "bytes": "<BYTES>"
+    }
+  ],
+  "targets": [
+    {
+      "target": "claude",
+      "path": "<CWD>/.claude/skills/apvm-cli",
+      "outcome": "failed",
+      "error": "Skill error: <CWD>/.claude/skills/apvm-cli does not look like an installed skill (no SKILL.md) — refusing to replace it. Move or delete it manually, then install again."
+    },
+    {
+      "target": "agents",
+      "path": "<CWD>/.agents/skills/apvm-cli",
+      "outcome": "installed",
+      "error": null
+    }
+  ],
+  "notices": [
+    {
+      "kind": "hint",
+      "message": "Agents reading these directories pick up the skill automatically."
+    }
+  ]
+}

@@ -1,0 +1,38 @@
+{
+  "schema": 1,
+  "ok": true,
+  "scope": "project",
+  "version": "<APVM-VERSION>",
+  "files": [
+    {
+      "path": "SKILL.md",
+      "bytes": "<BYTES>"
+    },
+    {
+      "path": "references/git-refs.md",
+      "bytes": "<BYTES>"
+    },
+    {
+      "path": "references/json.md",
+      "bytes": "<BYTES>"
+    },
+    {
+      "path": "references/sites.md",
+      "bytes": "<BYTES>"
+    }
+  ],
+  "targets": [
+    {
+      "target": "agents",
+      "path": "<CWD>/.agents/skills/apvm-cli",
+      "outcome": "installed",
+      "error": null
+    }
+  ],
+  "notices": [
+    {
+      "kind": "hint",
+      "message": "Agents reading these directories pick up the skill automatically."
+    }
+  ]
+}

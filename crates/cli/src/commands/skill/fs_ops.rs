@@ -59,6 +59,15 @@ impl SkillTarget {
         }
     }
 
+    /// Its name for scripts: the `--target` value that selects it alone, and
+    /// what `--json` calls it.
+    pub const fn value(self) -> &'static str {
+        match self {
+            SkillTarget::Claude => "claude",
+            SkillTarget::Agents => "agents",
+        }
+    }
+
     /// Human-readable name of the agents reading this target, for output.
     pub const fn label(self) -> &'static str {
         match self {
@@ -422,6 +431,16 @@ pub enum UninstallOutcome {
     Removed,
     /// Nothing exists at the destination — already uninstalled.
     NotInstalled,
+}
+
+impl UninstallOutcome {
+    /// Its name for scripts, in `--json`.
+    pub const fn name(self) -> &'static str {
+        match self {
+            UninstallOutcome::Removed => "removed",
+            UninstallOutcome::NotInstalled => "not_installed",
+        }
+    }
 }
 
 /// Remove the skill installation at `dest` (the `.../skills/apvm-cli`

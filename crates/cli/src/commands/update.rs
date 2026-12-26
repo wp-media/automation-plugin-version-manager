@@ -710,14 +710,6 @@ impl Installed {
     }
 }
 
-/// The `--target` value naming exactly `target`.
-const fn target_value(target: SkillTarget) -> &'static str {
-    match target {
-        SkillTarget::Claude => "claude",
-        SkillTarget::Agents => "agents",
-    }
-}
-
 /// Arguments passed to the new binary to refresh exactly the `installed`
 /// global targets: `skill install --global --target <all|claude|agents>`
 /// (a permanent contract, D9: an old binary always spawns the newest one).
@@ -726,7 +718,7 @@ const fn target_value(target: SkillTarget) -> &'static str {
 fn skill_refresh_args(installed: &[SkillTarget]) -> Option<[&'static str; 5]> {
     let target = match Installed::of(installed) {
         Installed::None => return None,
-        Installed::One(target) => target_value(target),
+        Installed::One(target) => target.value(),
         Installed::Both => "all",
     };
     Some(["skill", "install", "--global", "--target", target])
@@ -755,7 +747,7 @@ fn missing_target_hint(installed: &[SkillTarget], present: &[SkillTarget]) -> Op
     }
     Some(format!(
         "Other agents can use it too: apvm skill install -g --target {}",
-        target_value(missing)
+        missing.value()
     ))
 }
 

@@ -18,6 +18,9 @@
 //!
 //! Every requested target is tried even when an earlier one fails; the
 //! command then fails naming each failed target.
+//!
+//! Both outputs run the same [`install`] and [`uninstall`], which tell their
+//! progress on stderr; the `--json` documents are [`json`]'s.
 
 use std::path::{Path, PathBuf};
 
@@ -26,11 +29,12 @@ use clap::{Args, Subcommand, ValueEnum};
 use apvm_core::error::{Error, Result};
 
 use super::inventory::{Console, Failure};
-use super::json::{Reply, not_yet};
+use super::json::Reply;
 use crate::status::{error, info, print_line, success, warn};
 
 mod embedded;
 mod fs_ops;
+mod json;
 
 use fs_ops::SKILL_NAME;
 
@@ -108,22 +112,22 @@ impl SkillTargetArg {
 }
 
 impl SkillArgs {
-    /// The command's `--json` answer. Not made yet: refused ([`not_yet`]).
+    /// The command's `--json` answer, see [`json::reply`].
     ///
     /// # Arguments
     ///
-    /// * `_verbose` - `--verbose`: list the embedded files on stderr
-    /// * `_console` - The run's console (`main`'s): notices for the document
+    /// * `verbose` - `--verbose`: list the embedded files on stderr
+    /// * `console` - The run's console (`main`'s): notices for the document
     ///
     /// # Errors
     ///
-    /// The refusal.
+    /// Those of [`json::reply`].
     pub fn reply(
         &self,
-        _verbose: bool,
-        _console: &mut Console<'_>,
+        verbose: bool,
+        console: &mut Console<'_>,
     ) -> std::result::Result<Reply, Failure> {
-        Err(not_yet("skill"))
+        json::reply(&self.action, verbose, console)
     }
 
     /// Execute the skill command.
@@ -138,8 +142,12 @@ impl SkillArgs {
     /// resolved, or when any requested target failed (after trying all).
     pub fn execute(&self, verbose: bool) -> Result<()> {
         match self.action {
-            SkillAction::Install { global, target } => install(global, target.targets(), verbose),
-            SkillAction::Uninstall { global, target } => uninstall(global, target.targets()),
+            SkillAction::Install { global, target } => install(global, target.targets(), verbose)?
+                .results
+                .into_result(INSTALL),
+            SkillAction::Uninstall { global, target } => {
+                uninstall(global, target.targets())?.into_result(REMOVE)
+            }
         }
     }
 }
@@ -148,9 +156,26 @@ impl SkillArgs {
 // Per-target results
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// What `apvm skill install` attempts, as its failure says it.
+const INSTALL: &str = "install";
+
+/// What `apvm skill uninstall` attempts, as its failure says it.
+const REMOVE: &str = "remove";
+
+/// What one action did to one target.
+#[derive(Debug)]
+struct TargetResult<T> {
+    /// The target.
+    target: SkillTarget,
+    /// Its skill directory.
+    dest: PathBuf,
+    /// What the action returned.
+    result: Result<T>,
+}
+
 /// What one action did to each target it was run for, in the order run.
 #[derive(Debug)]
-struct TargetResults<T>(Vec<(SkillTarget, Result<T>)>);
+struct TargetResults<T>(Vec<TargetResult<T>>);
 
 impl<T> TargetResults<T> {
     /// Run `action` for **every** `(target, dest)` pair — a failure never
@@ -162,7 +187,11 @@ impl<T> TargetResults<T> {
         Self(
             dests
                 .iter()
-                .map(|(target, dest)| (*target, action(*target, dest)))
+                .map(|(target, dest)| TargetResult {
+                    target: *target,
+                    dest: dest.clone(),
+                    result: action(*target, dest),
+                })
                 .collect(),
         )
     }
@@ -171,9 +200,14 @@ impl<T> TargetResults<T> {
     fn failed_targets(&self) -> Vec<SkillTarget> {
         self.0
             .iter()
-            .filter(|(_, result)| result.is_err())
-            .map(|(target, _)| *target)
+            .filter(|done| done.result.is_err())
+            .map(|done| done.target)
             .collect()
+    }
+
+    /// Whether the action succeeded for at least one target.
+    fn any_succeeded(&self) -> bool {
+        self.0.iter().any(|done| done.result.is_ok())
     }
 
     /// `Ok` when every target succeeded, else an [`Error::Skill`] naming
@@ -181,14 +215,24 @@ impl<T> TargetResults<T> {
     ///
     /// # Arguments
     ///
-    /// * `verb` - What was attempted, e.g. `install` or `remove`
+    /// * `verb` - What was attempted: [`INSTALL`] or [`REMOVE`]
     fn into_result(self, verb: &str) -> Result<()> {
+        self.failure(verb).map_or(Ok(()), Err)
+    }
+
+    /// The [`Error::Skill`] of [`Self::into_result`], `None` when every
+    /// target succeeded.
+    ///
+    /// # Arguments
+    ///
+    /// * `verb` - As in [`Self::into_result`]
+    fn failure(&self, verb: &str) -> Option<Error> {
         let failed = self.failed_targets();
         if failed.is_empty() {
-            return Ok(());
+            return None;
         }
         let labels: Vec<&str> = failed.iter().map(|t| t.label()).collect();
-        Err(Error::Skill(format!(
+        Some(Error::Skill(format!(
             "Could not {verb} the skill for {} of {} target(s): {}",
             failed.len(),
             self.0.len(),
@@ -206,6 +250,18 @@ fn failure_line(target: SkillTarget, dest: &Path, err: &Error) -> String {
 // install
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// What an install says besides the result of each target.
+const PICKED_UP: &str = "Agents reading these directories pick up the skill automatically.";
+
+/// What `apvm skill install` did.
+#[derive(Debug)]
+struct Installed {
+    /// The result of each target.
+    results: TargetResults<()>,
+    /// The warning told about a project outside a git repository, if so.
+    outside_git: Option<String>,
+}
+
 /// Execute `apvm skill install`.
 ///
 /// # Steps
@@ -218,11 +274,14 @@ fn failure_line(target: SkillTarget, dest: &Path, err: &Error) -> String {
 ///    installation or symlink; a directory without `SKILL.md` there is
 ///    refused (untouched). Every target is tried; the outcome is printed.
 ///
+/// # Returns
+///
+/// What was done; a target that failed is in its results.
+///
 /// # Errors
 ///
-/// Returns [`Error::Skill`] when the destinations cannot be resolved, or
-/// naming every target that failed.
-fn install(global: bool, targets: &[SkillTarget], verbose: bool) -> Result<()> {
+/// Returns [`Error::Skill`] when the destinations cannot be resolved.
+fn install(global: bool, targets: &[SkillTarget], verbose: bool) -> Result<Installed> {
     let resolved = resolve_dests(targets, global)?;
 
     info(&format!(
@@ -232,8 +291,9 @@ fn install(global: bool, targets: &[SkillTarget], verbose: bool) -> Result<()> {
     if verbose {
         print_embedded_files();
     }
-    if let Some(cwd) = &resolved.local_cwd {
-        warn_outside_git(cwd);
+    let outside_git = resolved.local_cwd.as_deref().and_then(outside_git_warning);
+    if let Some(warning) = &outside_git {
+        warn(warning);
     }
 
     let results = TargetResults::run(&resolved.dests, |target, dest| {
@@ -245,11 +305,14 @@ fn install(global: bool, targets: &[SkillTarget], verbose: bool) -> Result<()> {
         outcome
     });
 
-    if results.failed_targets().len() < results.0.len() {
+    if results.any_succeeded() {
         print_line("");
-        info("Agents reading these directories pick up the skill automatically.");
+        info(PICKED_UP);
     }
-    results.into_result("install")
+    Ok(Installed {
+        results,
+        outside_git,
+    })
 }
 
 /// The success line printed for a target the skill was installed to.
@@ -272,16 +335,16 @@ fn print_embedded_files() {
     }
 }
 
-/// Warn — informational only, never cancelling the install — when `cwd` is
-/// not inside a git repository.
-fn warn_outside_git(cwd: &Path) {
-    if fs_ops::find_git_root(cwd).is_none() {
-        warn(&format!(
+/// The warning — informational only, never cancelling the install — when
+/// `cwd` is not inside a git repository.
+fn outside_git_warning(cwd: &Path) -> Option<String> {
+    fs_ops::find_git_root(cwd).is_none().then(|| {
+        format!(
             "{} does not appear to be inside a git repository — \
              installing the project-local skill anyway.",
             cwd.display()
-        ));
-    }
+        )
+    })
 }
 
 /// `globally` or `for this project`, for the progress line.
@@ -304,11 +367,14 @@ fn scope_text(global: bool) -> &'static str {
 /// where the skill is not installed is a no-op that still succeeds (the
 /// desired state is already reached). Every target is tried.
 ///
+/// # Returns
+///
+/// The result of each target; a removal refused or failed is one.
+///
 /// # Errors
 ///
-/// Returns [`Error::Skill`] when the destinations cannot be resolved, or
-/// naming every target whose removal was refused or failed.
-fn uninstall(global: bool, targets: &[SkillTarget]) -> Result<()> {
+/// Returns [`Error::Skill`] when the destinations cannot be resolved.
+fn uninstall(global: bool, targets: &[SkillTarget]) -> Result<TargetResults<UninstallOutcome>> {
     let resolved = resolve_dests(targets, global)?;
 
     info(&format!(
@@ -316,7 +382,7 @@ fn uninstall(global: bool, targets: &[SkillTarget]) -> Result<()> {
         scope_text(global)
     ));
 
-    TargetResults::run(&resolved.dests, |target, dest| {
+    Ok(TargetResults::run(&resolved.dests, |target, dest| {
         let outcome = fs_ops::uninstall_skill_dir(dest);
         match &outcome {
             Ok(done @ UninstallOutcome::Removed) => success(&uninstalled_line(target, dest, *done)),
@@ -326,8 +392,7 @@ fn uninstall(global: bool, targets: &[SkillTarget]) -> Result<()> {
             Err(e) => error(&failure_line(target, dest, e)),
         }
         outcome
-    })
-    .into_result("remove")
+    }))
 }
 
 /// The line printed for a target after a successful uninstall `outcome`.
@@ -467,9 +532,9 @@ fn resolve_dest_with(
 ///
 /// # Errors
 ///
-/// Returns [`Error::Skill`] when no home directory can be determined —
-/// unlike [`crate::defaults`], this must not panic, because the failure is
-/// reachable from a user-facing command.
+/// Returns [`Error::Skill`] when no home directory can be determined. No
+/// command gets here then: `main` refuses to run one without a home first
+/// ([`crate::defaults::require_home`]).
 fn resolve_home_dir() -> Result<PathBuf> {
     directories::BaseDirs::new()
         .map(|dirs| dirs.home_dir().to_path_buf())
@@ -685,6 +750,33 @@ mod tests {
     fn target_results_of_no_targets_succeed() {
         let results: TargetResults<()> = TargetResults::run(&[], |_, _| unreachable!());
         assert!(results.into_result("install").is_ok());
+    }
+
+    #[test]
+    fn any_target_that_succeeded_counts() {
+        let run = |fails: &[SkillTarget]| {
+            TargetResults::run(&both_dests(), |target, _| {
+                if fails.contains(&target) {
+                    return Err(Error::Skill("boom".to_string()));
+                }
+                Ok(())
+            })
+        };
+        assert!(run(&[]).any_succeeded());
+        assert!(run(&[SkillTarget::Claude]).any_succeeded());
+        assert!(run(&[SkillTarget::Agents]).any_succeeded());
+        assert!(!run(&SkillTarget::ALL).any_succeeded());
+    }
+
+    #[test]
+    fn a_target_is_named_as_its_flag_value() {
+        for (arg, target) in [
+            (SkillTargetArg::Claude, SkillTarget::Claude),
+            (SkillTargetArg::Agents, SkillTarget::Agents),
+        ] {
+            let value = arg.to_possible_value().expect("a value");
+            assert_eq!(value.get_name(), target.value());
+        }
     }
 
     // ── output lines ─────────────────────────────────────────────────────
