@@ -1,23 +1,14 @@
 //! Time limits of a build: what a request asks for ([`BuildLimits`]) and how
-//! work is stopped at its limit: a step by [`within`], the whole build by
-//! [`within_unless_paused`], whose clock ([`WaitClock`]) can stand still.
+//! work, a step or the whole build, is stopped at its limit ([`within`]).
 //!
 //! Dropping work is what stops it: that kills the processes it started and
 //! removes its temporary workspace. Work already handed to a blocking thread
 //! (cache lookups and writes) ends on its own, without touching the output
 //! directory.
 
-use std::pin::pin;
-use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::task::Poll;
 use std::time::Duration;
 
-use tokio::time::Instant;
-
 use crate::error::{Error, Result};
-
-#[cfg(test)]
-mod pause_tests;
 
 /// How long a build or warm may take
 /// ([`BuildRequest::limits`](crate::BuildRequest::limits),
@@ -34,16 +25,17 @@ pub struct BuildLimits {
     /// The longest time from the start of the call to the delivery of the
     /// artifacts: opening the cache, resolving, cloning, building, copying.
     ///
-    /// Not covered is time spent waiting for another build of the same
-    /// artifacts ([`BuildPhase::WaitForBuild`](crate::BuildPhase)): at most
-    /// the shorter of the two limits, a missing one counting as its default.
-    /// So a call can take this limit plus that wait, 1 h 30 min by default;
-    /// for a hard ceiling, put a timeout of your own around it.
+    /// Waiting for another build of the same artifacts
+    /// ([`BuildPhase::WaitForBuild`](crate::BuildPhase)) counts too. It takes
+    /// at most a quarter of this limit, or [`Self::step`] if that is shorter
+    /// (a missing limit counts as its default): 15 min by default. So a build
+    /// that needs more than three quarters of its limit can time out after a
+    /// full wait; one with `no_cache` never waits.
     ///
-    /// Nor is what follows delivery, so a delivered build is never reported
-    /// as timed out: writing it to the cache and closing the cache (at most
-    /// 90 s in all). For a warm the cache write is the result, so it is
-    /// covered. Work that can't be interrupted (e.g. a builder's own Rust
+    /// Not covered is what follows delivery, so a delivered build is never
+    /// reported as timed out: writing it to the cache and closing the cache
+    /// (at most 90 s in all). For a warm the cache write is the result, so it
+    /// is covered. Work that can't be interrupted (e.g. a builder's own Rust
     /// hook) is stopped only once it returns.
     pub build: Option<Duration>,
     /// The longest time for one step; each has all of it, and the error names
@@ -58,9 +50,8 @@ pub struct BuildLimits {
     ///
     /// Two of them do not end the build: an optional tool that is not
     /// installed in time is a warning, and a version not found in time before
-    /// the clone is read after it. Opening the cache and looking a build up in
-    /// it only count for [`Self::build`]; waiting for another build counts for
-    /// neither.
+    /// the clone is read after it. Opening the cache, looking a build up in it
+    /// and waiting for another build only count for [`Self::build`].
     pub step: Option<Duration>,
 }
 
@@ -117,11 +108,18 @@ impl BuildLimits {
     }
 
     /// The longest time a build waits, in all, for others that make the same
-    /// artifacts: the shorter limit, as neither one step nor the wait should
-    /// outlast it. A missing limit counts as its default, so every wait ends.
+    /// artifacts: a quarter of the build limit, which keeps running, so that
+    /// most of it is left for an own build; or the step limit if shorter. A
+    /// missing limit counts as its default, so every wait ends. Near zero for
+    /// a tiny limit: the build then hardly waits, or not at all.
     pub(crate) fn longest_wait(&self) -> Duration {
-        let step = self.step.unwrap_or(Self::DEFAULT_STEP);
-        step.min(self.build.unwrap_or(Self::DEFAULT_BUILD))
+        let quarter = self.build.unwrap_or(Self::DEFAULT_BUILD) / 4;
+        // Rounded down for the warning that names it: `900 s`, not `900250 ms`.
+        let quarter = match quarter.as_secs() {
+            0 => quarter,
+            seconds => Duration::from_secs(seconds),
+        };
+        quarter.min(self.step.unwrap_or(Self::DEFAULT_STEP))
     }
 }
 
@@ -135,8 +133,7 @@ impl BuildLimits {
 /// # Arguments
 ///
 /// * `limit` - The longest time `work` may take
-/// * `step` - The step's name for the error; a whole build has none, and is
-///   limited by [`within_unless_paused`]
+/// * `step` - The step's name for the error; `None` for the whole build
 /// * `work` - What to run
 ///
 /// # Errors
@@ -166,144 +163,6 @@ pub(crate) fn within<T>(
                 step: step.map(str::to_string),
             }),
         }
-    }
-}
-
-/// The clock of one call's build limit ([`within_unless_paused`]): it can
-/// stand still ([`Self::pause`]) while the build only waits for others.
-///
-/// One per call, handed down as a parameter: calls sharing one would pause
-/// each other. Only the limited work itself may pause it: the limit learns of
-/// a change when it polls the work, so a guard held outside of it would be
-/// noticed at the next wake-up only. That both are borrowed keeps them out of
-/// spawned tasks; the rest is up to the caller.
-#[derive(Debug, Default)]
-pub(crate) struct WaitClock(Mutex<Pauses>);
-
-/// What a [`WaitClock`] knows. It stands still while `guards` is above zero.
-#[derive(Debug, Default)]
-struct Pauses {
-    /// The [`PauseGuard`]s alive.
-    guards: usize,
-    /// When the pause under way began: with the first of `guards`.
-    since: Option<Instant>,
-    /// The length of all pauses that ended.
-    ended: Duration,
-}
-
-impl WaitClock {
-    /// Stop the clock until the guard is dropped; with several guards, until
-    /// the last one is. Time under several guards counts once.
-    pub(crate) fn pause(&self) -> PauseGuard<'_> {
-        let mut pauses = self.pauses();
-        pauses.guards += 1;
-        pauses.since.get_or_insert_with(Instant::now);
-        PauseGuard(self)
-    }
-
-    /// Whether the clock stands still now.
-    pub(crate) fn is_paused(&self) -> bool {
-        self.pauses().guards > 0
-    }
-
-    /// How long the clock has stood still in all, a pause under way included.
-    pub(crate) fn paused(&self) -> Duration {
-        let pauses = self.pauses();
-        pauses.ended.saturating_add(under_way(pauses.since))
-    }
-
-    /// End the pause of one guard.
-    fn resume(&self) {
-        let mut pauses = self.pauses();
-        pauses.guards = pauses.guards.saturating_sub(1);
-        if pauses.guards == 0 {
-            let last = under_way(pauses.since.take());
-            pauses.ended = pauses.ended.saturating_add(last);
-        }
-    }
-
-    /// The state, locked: never across an `await`. A panic elsewhere cannot
-    /// leave it half changed, so a poisoned lock is no reason to fail.
-    fn pauses(&self) -> MutexGuard<'_, Pauses> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-/// The time since `since`; zero for `None`, or if the clock went backwards.
-fn under_way(since: Option<Instant>) -> Duration {
-    since.map_or(Duration::ZERO, |since| {
-        Instant::now().saturating_duration_since(since)
-    })
-}
-
-/// Keeps a [`WaitClock`] still until dropped, however that happens (also by a
-/// cancel or a panic).
-#[must_use = "the clock goes on once this is dropped"]
-#[derive(Debug)]
-pub(crate) struct PauseGuard<'a>(&'a WaitClock);
-
-impl Drop for PauseGuard<'_> {
-    fn drop(&mut self) {
-        self.0.resume();
-    }
-}
-
-/// [`within`] for a whole build, not counting the time `clock` stands still:
-/// `work` is stopped once it has run for `limit` besides its pauses, and
-/// never during one.
-///
-/// Only `work` may pause `clock` ([`WaitClock`]): both are polled together, so
-/// the timer is set right after the poll that let the clock go on, even if `work`
-/// is never woken again. As with [`within`], work that is done wins, and
-/// `work` is boxed and dropped before the error is returned.
-///
-/// # Arguments
-///
-/// * `limit` - The longest time `work` may take, its pauses not counted
-/// * `clock` - The clock of this call, not paused before
-/// * `work` - What to run
-///
-/// # Errors
-///
-/// `work`'s own error, or [`Error::BuildTimedOut`] with `limit` as given.
-///
-/// # Panics
-///
-/// As [`within`].
-pub(crate) fn within_unless_paused<T>(
-    limit: Option<Duration>,
-    clock: &WaitClock,
-    work: impl Future<Output = Result<T>>,
-) -> impl Future<Output = Result<T>> {
-    let mut work = Box::pin(work);
-    async move {
-        let Some(limit) = limit else {
-            return work.await;
-        };
-        // For a limit too far away for the clock, tokio picks a far future.
-        let mut timer = pin!(tokio::time::sleep(limit));
-        let end = timer.deadline();
-        let in_time = std::future::poll_fn(|context| {
-            if let Poll::Ready(outcome) = work.as_mut().poll(context) {
-                return Poll::Ready(Some(outcome));
-            }
-            if clock.is_paused() {
-                return Poll::Pending;
-            }
-            // Beyond what the clock can show: never.
-            let Some(end) = end.checked_add(clock.paused()) else {
-                return Poll::Pending;
-            };
-            if timer.deadline() != end {
-                timer.as_mut().reset(end);
-            }
-            // Unconstrained: work that used up tokio's budget for this poll
-            // must not keep the timer from being looked at.
-            let timer = pin!(tokio::task::unconstrained(timer.as_mut()));
-            timer.poll(context).map(|()| None)
-        })
-        .await;
-        in_time.unwrap_or(Err(Error::BuildTimedOut { limit, step: None }))
     }
 }
 
@@ -363,6 +222,14 @@ mod tests {
         Ok(7)
     }
 
+    /// Move tokio's paused clock on by `duration` without a pause, as
+    /// synchronous work does.
+    fn advance_without_a_pause(duration: Duration) {
+        let mut advance = std::pin::pin!(tokio::time::advance(duration));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let _ = advance.as_mut().poll(&mut context);
+    }
+
     /// Sets its flag when dropped, as a workspace or a child is cleaned up.
     struct Cleanup<'a>(&'a Cell<bool>);
 
@@ -391,8 +258,10 @@ mod tests {
                 seven_after(HOUR * 2).await
             };
 
-            let err = within(Some(HOUR), step, work).await.unwrap_err();
+            let mut limited = std::pin::pin!(within(Some(HOUR), step, work));
+            let err = limited.as_mut().await.unwrap_err();
 
+            // `limited` still exists.
             assert!(cleaned.get(), "dropped before the error is returned");
             assert_eq!(start.elapsed(), HOUR);
             let Error::BuildTimedOut { limit, step: named } = err else {
@@ -419,11 +288,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn work_that_is_done_wins_over_a_limit_already_passed() {
-        // Synchronous work: the clock moves on without a pause in between.
         let late = async {
-            let mut advance = std::pin::pin!(tokio::time::advance(HOUR * 2));
-            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-            let _ = advance.as_mut().poll(&mut context);
+            advance_without_a_pause(HOUR * 2);
             Ok(7)
         };
         let start = Instant::now();
@@ -440,8 +306,32 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn work_due_at_the_same_moment_as_its_limit_wins() {
+        assert_eq!(
+            within(Some(HOUR), None, seven_after(HOUR)).await.unwrap(),
+            7
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn work_that_never_yields_by_itself_is_stopped_too() {
+        // It uses up tokio's budget in every poll, which must not hide the timer.
+        let work = async {
+            for _ in 0..1_000_000 {
+                advance_without_a_pause(Duration::from_secs(1));
+                tokio::task::consume_budget().await;
+            }
+            Ok(())
+        };
+        let err = within(Some(HOUR), None, work).await.unwrap_err();
+        assert!(matches!(err, Error::BuildTimedOut { .. }), "{err:?}");
+    }
+
     #[tokio::test]
-    async fn a_limit_does_not_grow_the_future_it_is_awaited_in() {
+    async fn a_limited_future_is_small_and_can_be_spawned() {
+        /// Compiles only for what a multi-thread runtime can run.
+        fn is_send(_: &impl Send) {}
         let big = async {
             let held = [7_u8; 10_000];
             sleep(HOUR).await;
@@ -449,6 +339,7 @@ mod tests {
         };
         assert!(size_of_val(&big) >= 10_000, "control");
         let limited = within(Some(HOUR), None, within(Some(HOUR), None, big));
+        is_send(&limited);
         assert!(size_of_val(&limited) < 1_000, "{}", size_of_val(&limited));
     }
 
@@ -487,23 +378,29 @@ mod tests {
     }
 
     #[test]
-    fn a_wait_ends_at_the_shorter_limit_or_its_default() {
-        let minutes = |count: u64| Duration::from_secs(count * 60);
-        for (build, step, longest) in [
-            (Some(60), Some(30), 30),
-            (Some(8), Some(30), 8),
-            (Some(60), Some(90), 60),
-            (None, Some(120), 60),
-            (Some(120), None, 30),
-            (Some(5), None, 5),
-            (None, None, 30),
-        ] {
-            let limits = BuildLimits {
-                build: build.map(minutes),
-                step: step.map(minutes),
-            };
-            assert_eq!(limits.longest_wait(), minutes(longest), "{limits:?}");
-        }
+    fn a_wait_ends_at_a_quarter_of_the_build_limit_or_at_the_step_limit() {
+        let (secs, nanos) = (Duration::from_secs, Duration::from_nanos);
+        let of = |build, step| BuildLimits { build, step }.longest_wait();
+
+        assert_eq!(BuildLimits::default().longest_wait(), secs(900));
+        // The step limit is shorter, or not; as long as the quarter.
+        assert_eq!(of(Some(HOUR), Some(secs(60))), secs(60));
+        assert_eq!(of(Some(secs(480)), Some(HOUR)), secs(120));
+        assert_eq!(of(Some(HOUR), Some(secs(900))), secs(900));
+        // A missing limit counts as its default.
+        assert_eq!(of(None, Some(HOUR * 2)), secs(900));
+        assert_eq!(of(None, Some(secs(60))), secs(60));
+        assert_eq!(of(Some(HOUR * 24), None), HOUR / 2);
+        assert_eq!(of(Some(secs(480)), None), secs(120));
+        assert_eq!(of(None, None), secs(900));
+        // Whole seconds, from one on.
+        assert_eq!(of(Some(secs(3_603)), None), secs(900));
+        assert_eq!(of(Some(secs(7)), None), secs(1));
+        assert_eq!(of(Some(secs(3)), None), Duration::from_millis(750));
+        // Neither the least nor the greatest limit is a problem.
+        assert_eq!(of(Some(nanos(3)), None), Duration::ZERO);
+        assert_eq!(of(Some(HOUR), Some(nanos(1))), nanos(1));
+        assert_eq!(of(Some(Duration::MAX), Some(HOUR)), HOUR);
     }
 
     #[test]

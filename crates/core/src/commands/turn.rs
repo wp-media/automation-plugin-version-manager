@@ -13,9 +13,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use apvm_storage::{BuildClaim, BuildLocks, BusyBuilds};
+use tokio::time::Instant;
 
 use crate::build::progress::{BuildEvent, BuildPhase, ProgressReporter};
-use crate::commands::deadline::{BuildLimits, PauseGuard, WaitClock, step, within};
+use crate::commands::deadline::{BuildLimits, step, within};
 use crate::error::limit_text;
 
 /// Pause between two questions of a waiting build.
@@ -111,30 +112,28 @@ impl Waiting {
     }
 }
 
-/// A wait under way: the build clock stands still and the phase is reported.
-/// Dropped without [`end`](Self::end) (the build was cancelled), the clock goes
-/// on and nothing more is reported, as in every other phase.
+/// A wait under way, reported as a phase. Dropped without [`end`](Self::end)
+/// (the build was cancelled or timed out), nothing more is reported, as in
+/// every other phase.
 struct Wait<'a> {
-    /// Never read: held for its drop.
-    _pause: PauseGuard<'a>,
+    since: Instant,
     reporter: &'a dyn ProgressReporter,
 }
 
 impl<'a> Wait<'a> {
-    /// Stop `clock` and report that `build` is being waited for.
-    fn begin(clock: &'a WaitClock, reporter: &'a dyn ProgressReporter, build: &str) -> Self {
-        let pause = clock.pause();
+    /// Report that `build` is being waited for from now on.
+    fn begin(reporter: &'a dyn ProgressReporter, build: &str) -> Self {
         reporter.report(&BuildEvent::PhaseStarted {
             phase: BuildPhase::WaitForBuild,
             message: format!("Waiting for another build of {build}"),
         });
         Self {
-            _pause: pause,
+            since: Instant::now(),
             reporter,
         }
     }
 
-    /// Report the end of the wait and let the clock go on.
+    /// Report the end of the wait.
     fn end(self) {
         self.reporter.report(&BuildEvent::PhaseCompleted {
             phase: BuildPhase::WaitForBuild,
@@ -149,37 +148,35 @@ impl<'a> Wait<'a> {
 /// under way ends on its own and frees what it locked.
 ///
 /// The first time others are busy, [`BuildPhase::WaitForBuild`] is reported
-/// (and its end) and `clock` stands still until this returns. A build that
-/// need not wait reports nothing and is told to build. A wait that took
-/// [`BuildLimits::longest_wait`] ends with one warning. Only a cache that does
-/// not answer can prolong it, by one question ([`ANSWER_WAIT`] at most).
+/// (and its end). A build that need not wait reports nothing and is told to
+/// build. A wait that took [`BuildLimits::longest_wait`] ends with one
+/// warning. Only a cache that does not answer can prolong it, by one question
+/// ([`ANSWER_WAIT`] at most).
 ///
 /// # Arguments
 ///
 /// * `ask` - One question to the cache: it claims the build, blocking briefly
 /// * `build` - What is built, for the user: `<project> v<version> @ <commit>`
 /// * `limits` - The limits of this build
-/// * `clock` - The clock of its build limit; how long it stood still is how
-///   long this build has waited
 /// * `reporter` - Told of the wait
 pub(crate) async fn take_turn(
     ask: impl Fn() -> apvm_storage::Result<BuildClaim> + Send + Sync + 'static,
     build: &str,
     limits: BuildLimits,
-    clock: &WaitClock,
     reporter: &dyn ProgressReporter,
 ) -> Turn {
     let ask = Arc::new(ask);
     let longest = limits.longest_wait();
     let mut waiting = Waiting::new(longest);
-    let mut wait = None;
+    let mut wait: Option<Wait> = None;
     let (turn, given_up) = loop {
         let claim = answer(&ask, limits.step).await;
-        match waiting.next(claim, clock.paused()) {
+        let waited = wait.as_ref().map(|wait| wait.since.elapsed());
+        match waiting.next(claim, waited.unwrap_or_default()) {
             Next::Take(turn) => break (turn, None),
             Next::GiveUp(reason) => break (Turn::Build(None), Some(reason)),
             Next::Wait(pause) => {
-                wait.get_or_insert_with(|| Wait::begin(clock, reporter, build));
+                wait.get_or_insert_with(|| Wait::begin(reporter, build));
                 tokio::time::sleep(pause).await;
             }
         }

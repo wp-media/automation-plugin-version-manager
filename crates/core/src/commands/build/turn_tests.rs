@@ -30,7 +30,6 @@ use crate::build::progress::{
 use crate::build::{ArtifactOrigin, BuildContext};
 use crate::commands::build_target::BuildTarget;
 use crate::commands::cache::testutil::lock_cache;
-use crate::commands::deadline::WaitClock;
 use crate::commands::{ForkApproval, LocalSource, WarmRequest};
 use crate::error::{Error, Result};
 use crate::git::testutil::{file_url, git_stdout, make_remote_repo, set_pull_head};
@@ -42,8 +41,8 @@ use crate::{Apvm, BuildLimits};
 
 const HOUR: Duration = Duration::from_secs(3600);
 
-/// No limit reached by a test that moves the clock by some hours. A wait may
-/// then take a day too.
+/// No limit reached by a test that moves the clock by some hours; a wait may
+/// take six.
 const DAY: BuildLimits = BuildLimits {
     build: Some(Duration::from_secs(24 * 3600)),
     step: Some(Duration::from_secs(24 * 3600)),
@@ -838,37 +837,40 @@ fn a_cached_build_that_cannot_be_delivered_is_looked_up_no_more_than_before() {
 
 // ---- time -----------------------------------------------------------------------------
 
-/// An hour for the build, so also for a wait.
-const ONE_HOUR: BuildLimits = BuildLimits {
-    build: Some(HOUR),
-    step: Some(Duration::from_secs(2 * 3600)),
-};
-
 #[test]
-fn a_build_that_waited_its_longest_time_has_its_whole_limit_left() {
+fn a_wait_counts_for_the_build_limit() {
     let minutes = |count: u64| Duration::from_secs(count * 60);
+    // An hour, of which 15 min may be waited.
+    let limits = BuildLimits::default();
+    let limits = BuildLimits {
+        step: Some(HOUR * 2),
+        ..limits
+    };
     for through in [Through::Apvm, Through::Command] {
-        for (work, in_time) in [(minutes(59), true), (HOUR, false)] {
+        for (work, in_time) in [(minutes(44), true), (minutes(45), false)] {
             on_stage(async move |stage| {
                 let _hangs = stage.hold();
                 let caller = Caller::through(stage, through);
                 stage.set(STALL, true);
                 let start = tokio::time::Instant::now();
-                let hours_pass = async {
+                let time_passes = async {
                     caller.waits.notified().await;
-                    jump(HOUR);
+                    jump(minutes(15));
                     stage.ran(1).await;
                     jump(work);
-                    stage.set(STALL, false);
+                    if in_time {
+                        stage.set(STALL, false);
+                    }
                 };
-                let request = caller.request().limits(ONE_HOUR);
-                let built = during(caller.run(request), hours_pass).await;
+                let request = caller.request().limits(limits);
+                let built = during(caller.run(request), time_passes).await;
 
-                assert!(start.elapsed() >= HOUR + work, "control");
+                let took = start.elapsed();
+                assert!(took >= minutes(15) + work, "control: {took:?}");
                 match built {
                     Ok(output) => assert!(in_time && origins(&output) == BUILT),
                     Err(Error::BuildTimedOut { limit, step: None }) => {
-                        assert!(!in_time, "{through:?}: the wait counted");
+                        assert!(!in_time, "{through:?}: too little time left");
                         assert_eq!(limit, HOUR);
                     }
                     Err(other) => panic!("{other:?}"),
@@ -878,46 +880,11 @@ fn a_build_that_waited_its_longest_time_has_its_whole_limit_left() {
                 let short = &stage.commit()[..7];
                 let warning = format!(
                     "warning: another build of test v1.0.0 @ {short} is still running after \
-                     1 h; building it here too"
+                     15 min; building it here too"
                 );
                 assert_eq!((warnings, began, ended), (vec![warning], 1, 1));
             });
         }
-    }
-}
-
-#[test]
-fn a_waiting_build_pauses_only_its_own_clock() {
-    for through in [Through::Apvm, Through::Command] {
-        on_stage(async move |stage| {
-            let held = stage.hold();
-            let (waiter, other) = (
-                Caller::through(stage, through),
-                Caller::through(stage, through),
-            );
-            stage.set(STALL, true);
-            // Another build at the same time, which does not wait.
-            let version = Some("2.0.0".to_string());
-            let request = other.request().version(version).limits(ONE_HOUR);
-            let times_out = async {
-                let result = other.run(request).await;
-                assert!(matches!(
-                    result,
-                    Err(Error::BuildTimedOut { step: None, .. })
-                ));
-                stage.set(STALL, false);
-                drop(held);
-            };
-            let hour_passes = async {
-                waiter.waits.notified().await;
-                stage.ran(1).await;
-                jump(HOUR);
-            };
-            let request = waiter.request().limits(DAY);
-            let (built, (), ()) = tokio::join!(waiter.run(request), times_out, hour_passes);
-            assert_eq!(origins(&built.unwrap()), BUILT);
-            waiter.assert_waited();
-        });
     }
 }
 
@@ -980,7 +947,6 @@ fn a_build_without_a_use_for_the_cache_neither_waits_nor_locks() {
                     resolved,
                     &caller,
                     false,
-                    &WaitClock::default(),
                 )
                 .await
                 .unwrap();

@@ -31,7 +31,7 @@ Status: **released** in **3.6.0** (2026-12-26), with [json-output](json-output.m
 
 - **Cache:** a record is only made from bytes no other build can change, never from the output directory. No `spawn_blocking` closure in `core/src/commands/` receives that directory.
 - **Workspace:** no `tokio::fs`, `spawn_blocking` or spawned task of the build pipeline writes to the workspace or a path the caller knows, nor creates anything in a temp directory: it would go on after a stop and recreate what was removed. What writes there is synchronous. `stop_tests` stops a build at every pause.
-- **Steps:** a new `await` of the pipeline goes into a limited step (`deadline::within`, names in `deadline::step`). Only two may be outside: cache lookups, and the wait for another build (`turn::take_turn`), which has a bound of its own (`BuildLimits::longest_wait`) and during which the clock of the build limit stands still. `step_limit_tests` checks every pause.
+- **Steps:** a new `await` of the pipeline goes into a limited step (`deadline::within`, names in `deadline::step`). Only two may be outside: cache lookups, and the wait for another build (`turn::take_turn`), which has a bound of its own (`BuildLimits::longest_wait`); both count for the build limit. `step_limit_tests` checks every pause.
 - **Delivery:** `BuildCommand::produce` awaits nothing after it, or a delivered build could be reported as timed out. `delivery_tests` checks it.
 - **napi:** never attach handlers to the returned promise: it would hide the caller's unhandled rejection. An abort up to the completion callback wins over any outcome (`sites::settled`).
 - **Tests with time:** `start_paused` only where everything pending is a tokio timer: with a child process pending, the paused clock jumps ahead and a 30 min limit "expires" at once. Else use `apvm_process::test_support` (`jump`, `during`, `must_end`; rules in its docs). The runtime must end before the temp directory is removed.
@@ -43,14 +43,14 @@ Status: **released** in **3.6.0** (2026-12-26), with [json-output](json-output.m
 | Cancel and custom limits for `installBuild()` and `apvm wp install` | Default limits only; workarounds in the READMEs | Later: needs a rule for a site that is already changing |
 | Killing background processes whose parent exited, on any system | They survive a stop; one that holds a step's output pipe also keeps the step waiting, up to its limit | Process groups or cgroups, own plan |
 | Killing the whole tree on Windows | `npm`/`composer` under `cmd` may go on, and keep the workspace directory in place | Job Objects, own plan |
-| CLI Ctrl+C cleanup | A process that ends during a build, or in the up to 60 s of its cache write (Ctrl+C, `SIGKILL`, a Node service that exits), leaves a temp directory behind (workspace, or the copies for the cache) | Later; design in [3.7.0, §6](3.7.0-build-dedup.md#6-not-in-370) |
+| CLI Ctrl+C cleanup | A process that ends during a build, or in the up to 60 s of its cache write (Ctrl+C, `SIGKILL`, a Node service that exits), leaves a temp directory behind (workspace, or the copies for the cache) | Later; design in [3.7.0, §4](3.7.0-build-dedup.md#4-not-in-370) |
 | Interrupting synchronous work (delivery, zip creation, builder hooks) | A stop is noticed only once it returns | No plan |
 | A limit in the sync `Apvm::new` and `Apvm::new_empty` with no cache yet and its lock held | They wait (documented) | Use `Apvm::new_async` |
 | `signal`/`timeoutMs` on `buildFrom*` and `downloadRelease` | Use `build()` | No plan |
-| A limit for opening the `--repo` clone (`build`, `wp install`) | A `git` that hangs there (e.g. a dead network mount) hangs apvm | Done in [3.7.0](3.7.0-build-dedup.md) (P2.1): `LocalRepo::open_within` |
-| #3 duplicate parallel builds | Both still build in full | Done in [3.7.0](3.7.0-build-dedup.md) (P1.5A) |
 | #1 WP Rocket license in the zip | None | Needs decisions on key storage |
 | Protecting an old `config.json` nobody saves again | Keeps its mode | Release note |
+
+Settled by [3.7.0](3.7.0-build-dedup.md): #3, two identical builds at the same time both built in full (P1.5A there), and the missing limit for opening the `--repo` clone of `build` and `wp install`, where a hanging `git` hung apvm (P2.1 there).
 
 ## 4. Remaining risks
 
