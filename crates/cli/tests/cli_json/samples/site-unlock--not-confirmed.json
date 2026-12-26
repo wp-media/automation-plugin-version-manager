@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "error": {
+    "code": "confirmation_required",
+    "message": "not removing the lock of site 'lab': it needs a confirmation, and stdin is not a terminal; pass -y (--yes) to remove it without asking",
+    "problems": []
+  },
+  "notices": [
+    {
+      "kind": "lock_holder",
+      "message": "held by 'qa@laptop' (uid <UID>, pid 42, 'activate') since '<TIME>'"
+    }
+  ]
+}

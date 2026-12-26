@@ -236,7 +236,7 @@ fn malformed_values_are_argument_errors() {
 }
 
 #[test]
-fn every_command_but_unlock_takes_json() {
+fn every_command_takes_json() {
     for args in [
         &["add", "a", "--server", "s", "--path", "/p"][..],
         &["edit", "a", "--name", "n"],
@@ -244,12 +244,11 @@ fn every_command_but_unlock_takes_json() {
         &["show", "a"],
         &["remove", "a"],
         &["test", "a"],
+        &["unlock", "a"],
     ] {
         assert!(!parse(args).json(), "{args:?}");
         assert!(parse(&[args, &["--json"]].concat()).json(), "{args:?}");
     }
-    // It has no document of its own yet: `--json` must not reach it.
-    assert!(!parse(&["unlock", "a", "--json"]).json());
     // It is not one of the changes `edit` needs.
     assert_eq!(
         parse_error(&["edit", "a", "--json"]),

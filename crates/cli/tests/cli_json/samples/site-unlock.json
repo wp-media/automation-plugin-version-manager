@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "ok": true,
+  "site": "lab",
+  "outcome": "removed",
+  "holder": "held by 'qa@laptop' (uid <UID>, pid 42, 'activate') since '<TIME>'"
+}

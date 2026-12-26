@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "ok": false,
+  "site": "lab",
+  "outcome": "not_ours",
+  "holder": "not a directory (owned by uid <UID>)",
+  "notices": [
+    {
+      "kind": "hint",
+      "message": "its owner or an administrator must remove it"
+    }
+  ]
+}

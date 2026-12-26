@@ -2911,3 +2911,47 @@ fn site_unlock_shows_the_holder_and_removes_only_that_lock() {
     assert_exit(&out, 1);
     assert!(stderr(&out).contains("'ghost'"), "{}", stderr(&out));
 }
+
+#[test]
+fn site_unlock_with_json_needs_yes_without_a_terminal_and_tells_how_it_ended() {
+    let Some(lab) = Lab::new() else { return };
+    lab.lifecycle_site("akismet active\n");
+    let lock = lab.lock_dir();
+    fs::create_dir(&lock).expect("lock");
+    let holder = "token=0123456789abcdef0123456789abcdef\nby=qa@laptop\npid=42\n";
+    fs::write(lock.join("holder"), holder).expect("holder");
+    let unlock = ["site", "unlock", "lab", "--json"];
+    // Nobody to ask: refused, and the lock is still there.
+    let out = lab.run(&unlock);
+    assert_exit(&out, 1);
+    let doc = json(&out);
+    assert_eq!(doc["error"]["code"], "confirmation_required");
+    let held = format!("held by 'qa@laptop' (uid {}, pid 42)", id("-u"));
+    assert_eq!(
+        doc["notices"],
+        serde_json::json!([{"kind": "lock_holder", "message": held}])
+    );
+    assert_eq!(
+        fs::read_to_string(lock.join("holder")).expect("kept"),
+        holder
+    );
+    // The server cannot be reached: no lock was read, so none is told.
+    lab.ssh_config("ssh_config", "#fake-ssh: fail refused\n");
+    let out = lab.run(&[&unlock[..], &["-y"]].concat());
+    assert_exit(&out, 1);
+    let doc = json(&out);
+    assert_eq!(doc["error"]["code"], "ssh_unreachable");
+    assert_eq!(doc.get("notices"), None, "{doc}");
+    assert!(lock.join("holder").exists());
+    // Confirmed: removed, with stderr showing whose it was.
+    lab.ssh_config("ssh_config", "");
+    let out = lab.run(&[&unlock[..], &["-y"]].concat());
+    assert_exit(&out, 0);
+    assert_eq!(
+        json(&out),
+        serde_json::json!({"schema": 1, "ok": true, "site": "lab", "outcome": "removed",
+            "holder": held})
+    );
+    assert_eq!(stderr(&out), format!("Site 'lab' is locked: {held}.\n"));
+    assert!(!lock.exists());
+}

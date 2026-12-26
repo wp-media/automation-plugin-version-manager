@@ -11,7 +11,7 @@
 //! apvm site list [--server <ID>]… [--group <ID>]… [--json]
 //! apvm site show <ID> [--json]
 //! apvm site remove <ID> [-y] [--json]
-//! apvm site unlock <ID> [-y]
+//! apvm site unlock <ID> [-y] [--json]
 //! apvm site test [<ID>…] [-s <ID>]… [-g <ID>]… [--server <ID>]… [--all-sites]
 //!                [--trust-new-host-key] [--json] [-j <N>]
 //!
@@ -37,8 +37,9 @@
 //!
 //! With `--json` each run prints one document ([`render`]): the command its
 //! own, also when `add` does not save a site whose probe failed
-//! ([`Failure::TestFailed`]), and [`SiteArgs::run`] that of any other
-//! failure. Notices are told before the document that ends with them.
+//! ([`Failure::TestFailed`]) or `unlock` leaves the lock alone
+//! ([`Failure::NotDone`]), and [`SiteArgs::run`] that of any other failure.
+//! Notices are told before the document that ends with them.
 
 use std::num::NonZeroUsize;
 use std::path::Path;
@@ -462,7 +463,7 @@ impl SiteArgs {
             SiteAction::Show(args) => args.json,
             SiteAction::Remove(args) => args.json,
             SiteAction::Test(args) => args.json,
-            SiteAction::Unlock(_) => false,
+            SiteAction::Unlock(args) => args.json,
         }
     }
 }
