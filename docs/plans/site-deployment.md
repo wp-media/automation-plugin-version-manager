@@ -2088,8 +2088,8 @@ P0 ─ P13.1 ┐
 | E7 | HTTP health check | Front-end request after activation |
 | E8 | Rollback | Needs a backup of the previous plugin dir |
 | E9 | Themes | Same engine |
-| E10 | `config.json` hardening | `0600` + atomic write (it holds the GitHub token; today's save is a plain `fs::write`) |
-| E11 | Core header parser reuse | `detect_wordpress_plugin_version` slices `&content[..8192]`, which panics if byte 8192 falls inside a multibyte character; delegate it to the P1.5 parser |
+| E10 | `config.json` hardening | **Done in 3.6.0** ([build-cancel-and-hardening](build-cancel-and-hardening.md#1-decisions) D2, D3): saved `0600`, replaced atomically where possible |
+| E11 | Core header parser reuse | **Done in 3.6.0** (same plan, D1): `detect_wordpress_plugin_version` no longer panics on a multibyte character at byte 8192. It reuses core's own `find_header_version_span`, not the P1.5 parser |
 | E12 | `--slug` / `--with-dependencies` | Once stable WP-CLI bundles extension-command ≥ 2.3.0 |
 | E13 | User-declared families | Inventory-level `PluginHints` for non-apvm free/pro pairs |
 | E14 | `wp run --file` | Several WP-CLI commands under one lock and one confirmation |
