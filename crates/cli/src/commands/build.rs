@@ -149,9 +149,12 @@ pub struct BuildArgs {
     ///
     /// Runs the exact same pipeline as a normal build — resolve the reference,
     /// reuse whatever is already cached, and build or download only what is
-    /// missing — then stores everything into the cache. The one difference is
-    /// that it delivers nothing to an output directory; its purpose is to prime
-    /// the cache so a later build of the same reference is an instant hit.
+    /// missing — then stores everything into the cache (when it is on and
+    /// usable). The one difference is that it delivers nothing to an output
+    /// directory; its purpose is to prime the cache so a later build of the
+    /// same reference is an instant hit. When the cache is off, unusable or
+    /// refuses the write, the run still succeeds; its summary says `Cache not
+    /// warmed` or `Cache partly warmed` if files are missing from the cache.
     ///
     /// Cannot be combined with `--no-cache` (warming *is* a cache operation). An
     /// output directory is accepted but ignored (with a warning).

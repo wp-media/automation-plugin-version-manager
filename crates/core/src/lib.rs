@@ -520,9 +520,9 @@ impl Apvm {
     /// Runs the **same pipeline** as [`Apvm::build`] — resolve the ref, then
     /// serve/partially-reuse from the cache, clone + build the missing
     /// variants, or download release assets — and stores everything into the
-    /// cache. The only difference is that **nothing is delivered to an output
-    /// directory**: this primes the cache so that a later [`Apvm::build`] of the
-    /// same reference is a fast cache hit.
+    /// cache (when it is on and usable). The only difference is that **nothing
+    /// is delivered to an output directory**: this primes the cache so that a
+    /// later [`Apvm::build`] of the same reference is a fast cache hit.
     ///
     /// The request type is [`WarmRequest`], deliberately smaller than
     /// [`BuildRequest`]: there is no output directory (nothing is delivered), no
