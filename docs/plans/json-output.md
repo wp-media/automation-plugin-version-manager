@@ -1,6 +1,6 @@
 # `--json` for every command
 
-Status: **implemented** (2026-12-26), for **3.6.0** with [build-cancel-and-hardening](build-cancel-and-hardening.md) ("BC"), whose P3 releases both. This file keeps the decisions, the limits, what is open and what was not verified. The contract is documented once, for users: [json.md](../../.claude/skills/apvm-cli/references/json.md) (rules, documents, `notices`, codes, exit statuses) and [sites.md](../../.claude/skills/apvm-cli/references/sites.md) (the `wp` documents and the inventory's reads).
+Status: **released** in **3.6.0** (2026-12-26), with [build-cancel-and-hardening](build-cancel-and-hardening.md) ("BC"). This file keeps the decisions, the limits, what is open and what was not verified. The contract is documented once, for users: [json.md](../../.claude/skills/apvm-cli/references/json.md) (rules, documents, `notices`, codes, exit statuses) and [sites.md](../../.claude/skills/apvm-cli/references/sites.md) (the `wp` documents and the inventory's reads).
 
 ## TL;DR
 
@@ -58,5 +58,3 @@ The user-facing ones are in json.md ("Limits"). Also:
 ## 5. Phases
 
 All done: J0.1–J0.4 (stderr in one function, no home directory, shared fake server, unusable token), J1.1A–J1.5 (notices, global flag, argument errors, documentation, coverage test), J2.1–J2.3 (`config`, `cache`, `info`), J3 (`build`), J4.1–J4.7 (`server`, `site`, `group`, questions nobody can see, damaged locks), J5.1–J5.3 (`skill`, `update`, `uninstall`), J6 (`wp install`), J7 (gate closed, every line of text compared with D16).
-
-**Notes for the release (BC P3):** `--json` everywhere; argument errors of commands that already had `--json` print a document too (stdout was empty); new codes; `notices`; new fields in `server list` (`destination`), `server defaults` (`built_in`), `wp install` and every wp change's result (`before`); `wp run` warning `output_cut`; `cache clear --json` and `uninstall --json` need `-y` without a terminal; with `--json` a question needs stderr to be a terminal too; the token stays masked; no home directory is an error, exit 1 (status queries 2, one-site `wp run` 255); a token that cannot be sent is an error; `site unlock` frees a damaged lock.

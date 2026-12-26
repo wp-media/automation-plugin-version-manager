@@ -1,6 +1,6 @@
 # Build cancel, build timeout, and two hardening fixes
 
-Status: **implemented** (2026-12-26) for **3.6.0**, with [json-output](json-output.md) (phases "J…"); only P3, the release of both, is open. Covers [#2](https://github.com/wp-media/automation-plugin-version-manager/issues/2) and E10, E11 of [site-deployment §15](site-deployment.md#15-enhancements-after-340). This file keeps the decisions, the rules for later changes, the limits, what is missing and what was not tested. The behavior is documented once, for users: [CLI](../../crates/cli/README.md#time-limits), [napi](../../crates/napi/README.md#time-limits) and [core](../../crates/core/README.md#time-limits-and-cancelling) (what each limit covers, the steps, the guarantee of a stop). Paths are under `crates/`.
+Status: **released** in **3.6.0** (2026-12-26), with [json-output](json-output.md) (phases "J…"). Covers [#2](https://github.com/wp-media/automation-plugin-version-manager/issues/2) and E10, E11 of [site-deployment §15](site-deployment.md#15-enhancements-after-340). This file keeps the decisions, the rules for later changes, the limits, what is missing and what was not tested. The behavior is documented once, for users: [CLI](../../crates/cli/README.md#time-limits), [napi](../../crates/napi/README.md#time-limits) and [core](../../crates/core/README.md#time-limits-and-cancelling) (what each limit covers, the steps, the guarantee of a stop). Paths are under `crates/`.
 
 ## TL;DR
 
@@ -75,6 +75,4 @@ Done: P1.1 (E11), P1.2 (E10), P1.3–P1.4 (creating the instance and leaving the
 
 ### P3 — Release 3.6.0
 
-- **Done:** version bump, E10 and E11 marked in site-deployment §15, this plan trimmed.
-- **Open:** the [release steps](../../README.md#releasing), the GitHub release notes, closing #2 once released.
-- **Notes must say** (plus those of [J7](json-output.md#5-phases)): the new options, codes and the guarantee of a stop; builds now have default limits, how to raise them, and the workaround for installs; the install code `build_timed_out`; new `Error::BuildTimedOut` and `limits` fields (exhaustive matches and struct literals); Rust callers need a Tokio runtime with time enabled (`enable_all`), else a build panics; `config.json` is saved `0600`; an existing one becomes private at the next `apvm config set`/`unset`, or now with `chmod 600 ~/.apvm/config.json`; on Windows only the direct child is killed.
+**Released 2026-12-26 (UTC):** assets match `checksums.txt`, `apvm update` from 3.5.0 tried on Linux arm64, notes published in the [GitHub release](https://github.com/wp-media/automation-plugin-version-manager/releases/tag/v3.6.0).
