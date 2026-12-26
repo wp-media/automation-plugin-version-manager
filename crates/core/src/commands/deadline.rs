@@ -117,7 +117,8 @@ impl BuildLimits {
 /// # Arguments
 ///
 /// * `limit` - The longest time `work` may take
-/// * `step` - The step's name for the error; `None` for the whole build
+/// * `step` - The step's name for the error; a whole build has none, and is
+///   limited by [`within_unless_paused`]
 /// * `work` - What to run
 ///
 /// # Errors
@@ -154,9 +155,10 @@ pub(crate) fn within<T>(
 /// stand still ([`Self::pause`]) while the build only waits for others.
 ///
 /// One per call, handed down as a parameter: calls sharing one would pause
-/// each other. Neither it nor its guards can be moved to another task, as
-/// both are borrowed from the call: so only the limited work itself pauses
-/// it, which [`within_unless_paused`] relies on.
+/// each other. Only the limited work itself may pause it: the limit learns of
+/// a change when it polls the work, so a guard held outside of it would be
+/// noticed at the next wake-up only. That both are borrowed keeps them out of
+/// spawned tasks; the rest is up to the caller.
 #[derive(Debug, Default)]
 pub(crate) struct WaitClock(Mutex<Pauses>);
 
@@ -236,8 +238,8 @@ impl Drop for PauseGuard<'_> {
 /// `work` is stopped once it has run for `limit` besides its pauses, and
 /// never during one.
 ///
-/// Work and timer are polled together, and only `work` pauses `clock`. So the
-/// timer is set right after the poll that let the clock go on, even if `work`
+/// Only `work` may pause `clock` ([`WaitClock`]): both are polled together, so
+/// the timer is set right after the poll that let the clock go on, even if `work`
 /// is never woken again. As with [`within`], work that is done wins, and
 /// `work` is boxed and dropped before the error is returned.
 ///
