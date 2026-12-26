@@ -182,8 +182,12 @@ pub fn proof_problem(row: &Row) -> Option<String> {
 /// Whether the source of `command` still refuses `--json` for having no
 /// document. Read, not run: once it answers, running it would reach GitHub.
 fn refuses_in_source(command: &str) -> bool {
-    source(&format!("src/commands/{command}.rs"))
-        .is_some_and(|text| text.contains(&format!("not_yet(\"{command}\")")))
+    source(&format!("src/commands/{command}.rs")).is_some_and(|text| refuses(&text, command))
+}
+
+/// Whether `text`, the source of `command`, calls `not_yet` for it.
+fn refuses(text: &str, command: &str) -> bool {
+    text.contains(&format!("not_yet(\"{command}\")"))
 }
 
 /// Whether `test` (`src/x.rs::name`, from the crate's directory) exists.
@@ -342,9 +346,11 @@ mod tests {
         assert!(runs.contains("use `Exempt`"), "{runs}");
         assert!(!runs_when_pending(&row(Proof::Pending { args: &[] })));
         assert!(runs_when_pending(&pending("x", &[])));
-        // Pending is told from the source: `list` never refuses `--json`.
-        assert!(refuses_in_source("update"));
-        assert!(!refuses_in_source("list"));
+        // Pending is told from the source, and no longer true of `update`.
+        assert!(refuses("Err(not_yet(\"x\"))", "x"));
+        assert!(!refuses("Err(not_yet(\"y\"))", "x"));
+        let pending = proof_problem(&pending("update", &[])).expect("refused");
+        assert!(pending.contains("no longer refuses"), "{pending}");
     }
 
     #[test]

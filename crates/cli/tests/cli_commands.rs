@@ -10,8 +10,9 @@ mod common;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::process::Stdio;
 
-use common::{Sandbox, assert_exit, git_in, stderr, stdout};
+use common::{Sandbox, assert_exit, git_in, spawn_retrying_busy, stderr, stdout};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Global flags and parsing
@@ -278,10 +279,33 @@ fn assert_token_refused(out: &std::process::Output, source: &str, with_json: boo
     }
 }
 
+/// Run `binary`, a copy of apvm in `sandbox`, with `args` and `env` added:
+/// for `update`, which replaces the binary it runs from.
+fn run_copy(
+    sandbox: &Sandbox,
+    binary: &Path,
+    args: &[&str],
+    env: &[(&str, &OsStr)],
+) -> std::process::Output {
+    let child = spawn_retrying_busy(|| {
+        sandbox
+            .command_for(binary)
+            .args(args)
+            .envs(env.iter().copied())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+    });
+    let child = child.expect("apvm must be spawnable");
+    child.wait_with_output().expect("apvm must finish")
+}
+
 #[test]
 fn a_token_that_cannot_be_sent_is_an_error_naming_its_source() {
     let token = OsStr::new("ghp_SECRET\r");
     let sandbox = Sandbox::new();
+    let copy = sandbox.installed_copy();
     for (variable, source) in [
         ("GITHUB_TOKEN", "GITHUB_TOKEN env"),
         ("GH_TOKEN", "GH_TOKEN env"),
@@ -295,7 +319,10 @@ fn a_token_that_cannot_be_sent_is_an_error_naming_its_source() {
             source,
             false,
         );
-        assert_token_refused(&sandbox.run_with_env(&["update"], &env), source, false);
+        // Refused before any request, and never run from the build output.
+        for (args, with_json) in [(&["update"][..], false), (&["update", "--json"], true)] {
+            assert_token_refused(&run_copy(&sandbox, &copy, args, &env), source, with_json);
+        }
         assert_token_refused(
             &sandbox.run_with_env(&["list", "--json"], &env),
             source,
