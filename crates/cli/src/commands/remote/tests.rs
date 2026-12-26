@@ -38,6 +38,8 @@ pub(crate) struct FakeRemote {
     not_saved: bool,
     /// The host certificate every test reports as refused, if any.
     refused_certificate: Option<String>,
+    /// What another process does while a test runs, if anything.
+    meanwhile: Option<Box<dyn Fn()>>,
     /// What was asked, in order.
     pub asked: RefCell<Vec<String>>,
     /// The site locks `apvm site unlock` reads and removes (none by
@@ -93,6 +95,12 @@ impl FakeRemote {
         self
     }
 
+    /// This remote, `edit` happening while each test runs.
+    pub(crate) fn meanwhile(mut self, edit: impl Fn() + 'static) -> Self {
+        self.meanwhile = Some(Box::new(edit));
+        self
+    }
+
     /// The host key notices every test reports.
     fn notices(&self) -> HostKeyNotices {
         let mut notices = HostKeyNotices::default();
@@ -104,8 +112,11 @@ impl FakeRemote {
         notices
     }
 
-    /// Record a question.
+    /// Record a question, and let the other process work.
     fn ask(&self, what: &str, id: &str, keys: HostKeyPolicy) {
+        if let Some(edit) = &self.meanwhile {
+            edit();
+        }
         let trust = if keys == HostKeyPolicy::AcceptNew {
             "+trust"
         } else {

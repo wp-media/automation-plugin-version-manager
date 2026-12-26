@@ -1,10 +1,11 @@
 //! How `apvm site` shows the inventory: tables and settings for people,
 //! documents for `--json` (records as the inventory stores them).
 
-use apvm_sites::{Inventory, ResolvedSite, Setting, Site, WpUser};
+use apvm_sites::{Inventory, ResolvedSite, Setting, Site, SiteRemoval, WpUser};
 use serde::Serialize;
 
 use crate::commands::inventory::{Failure, destination, json_document, table};
+use crate::commands::remote::render::{SiteResult, SiteTestJson, site_json};
 
 /// What `list` prints when the inventory has no sites.
 pub(super) const NO_SITES: &str =
@@ -12,6 +13,79 @@ pub(super) const NO_SITES: &str =
 
 /// What `list` prints when the filters match no site.
 const NO_MATCH: &str = "No site matches the filters.\n";
+
+/// The `--json` document of `site add`.
+///
+/// # Arguments
+///
+/// * `site` - The site record
+/// * `saved` - The inventory that holds it now (`None`: it was not saved,
+///   as its test failed)
+/// * `joined` - The groups it joined, in the order named
+/// * `test` - The probe (`None`: `--no-test`)
+///
+/// # Errors
+///
+/// [`Failure::Json`] when serialization fails (not expected).
+pub(super) fn added_json(
+    site: &Site,
+    saved: Option<&Inventory>,
+    joined: &[String],
+    test: Option<&SiteResult<'_>>,
+) -> Result<String, Failure> {
+    let added = saved.is_some();
+    let nowhere = Inventory::new();
+    json_document(&AddedJson {
+        ok: added,
+        added,
+        site: SiteJson::new(site, saved.unwrap_or(&nowhere)),
+        joined,
+        test: test.map(site_json),
+    })
+}
+
+/// The `--json` document of `site edit`.
+///
+/// # Arguments
+///
+/// * `site` - The site record as saved
+/// * `inventory` - The inventory that holds it (for its groups)
+/// * `changed` - What the command changed, by name
+/// * `joined` - The groups it joined, in the order named
+///
+/// # Errors
+///
+/// [`Failure::Json`] when serialization fails (not expected).
+pub(super) fn edited_json(
+    site: &Site,
+    inventory: &Inventory,
+    changed: &[&'static str],
+    joined: &[String],
+) -> Result<String, Failure> {
+    json_document(&EditedJson {
+        changed,
+        site: SiteJson::new(site, inventory),
+        joined,
+    })
+}
+
+/// The `--json` document of `site remove`.
+///
+/// # Arguments
+///
+/// * `removal` - What was removed
+///
+/// # Errors
+///
+/// [`Failure::Json`] when serialization fails (not expected).
+pub(super) fn removed_json(removal: &SiteRemoval) -> Result<String, Failure> {
+    json_document(&RemovedJson {
+        removed: RemovedIds {
+            site: &removal.site.id,
+            groups: &removal.groups,
+        },
+    })
+}
 
 /// `site list`: the sites as a table, or as a `--json` document.
 ///
@@ -65,6 +139,48 @@ pub(super) fn show_view(
         return json_document(&ShowJson { site, effective });
     }
     Ok(show_text(&site, effective))
+}
+
+/// `--json` body of `site add`.
+#[derive(Serialize)]
+struct AddedJson<'a> {
+    /// Whether the site was saved.
+    ok: bool,
+    /// The same, for readers that ask what was done.
+    added: bool,
+    /// The site record: the one asked for when it was not saved.
+    site: SiteJson<'a>,
+    /// The groups it joined, in the order named.
+    joined: &'a [String],
+    /// Its probe, as an item of `site test` (`None`: no test).
+    test: Option<SiteTestJson<'a>>,
+}
+
+/// `--json` body of `site edit`.
+#[derive(Serialize)]
+struct EditedJson<'a> {
+    /// The changed settings, then `groups` when it joined any.
+    changed: &'a [&'static str],
+    /// The site record as saved, and all its groups.
+    site: SiteJson<'a>,
+    /// The groups it joined, in the order named.
+    joined: &'a [String],
+}
+
+/// `--json` body of `site remove`.
+#[derive(Serialize)]
+struct RemovedJson<'a> {
+    /// What was removed.
+    removed: RemovedIds<'a>,
+}
+
+/// What `site remove` took away, by id.
+#[derive(Serialize)]
+struct RemovedIds<'a> {
+    /// The site.
+    site: &'a str,
+    /// The groups it was in.
+    groups: &'a [String],
 }
 
 /// `--json` body of `site list`.

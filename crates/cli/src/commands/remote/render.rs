@@ -72,6 +72,19 @@ impl SiteResult<'_> {
         self.check.outcome.is_ok()
     }
 
+    /// What `site add` tells about this test.
+    pub fn report(&self) -> TestReport<'_> {
+        let results = std::slice::from_ref(self);
+        TestReport {
+            kind: EntityKind::Site,
+            id: self.id,
+            failed: self.check.outcome.as_ref().err(),
+            text: sites_text(results),
+            hints: sites_hints(results),
+            trusted: trusted_keys(&self.check.host_keys, self.server),
+        }
+    }
+
     /// The remedies' context.
     fn context(&self) -> Context<'_> {
         Context {

@@ -5,11 +5,12 @@
 //!
 //! ```text
 //! apvm site add <ID> --server <ID> --path <WP_ROOT> [site flags] [--group <ID>]…
-//!               [--no-test | --trust-new-host-key]
+//!               [--no-test | --trust-new-host-key] [--json]
 //! apvm site edit <ID> [--server …] [--path …] [site flags] [--group <ID>]… [--unset <FIELD>]…
+//!                [--json]
 //! apvm site list [--server <ID>]… [--group <ID>]… [--json]
 //! apvm site show <ID> [--json]
-//! apvm site remove <ID> [-y]
+//! apvm site remove <ID> [-y] [--json]
 //! apvm site unlock <ID> [-y]
 //! apvm site test [<ID>…] [-s <ID>]… [-g <ID>]… [--server <ID>]… [--all-sites]
 //!                [--trust-new-host-key] [--json] [-j <N>]
@@ -33,22 +34,30 @@
 //! servers, like every command that takes targets), at most `-j` at a time
 //! and 4 per server, and exits 1 when any probe failed. `unlock` removes a
 //! stuck site lock after showing its holder ([`unlock`]).
+//!
+//! With `--json` each run prints one document ([`render`]): the command its
+//! own, also when `add` does not save a site whose probe failed
+//! ([`Failure::TestFailed`]), and [`SiteArgs::run`] that of any other
+//! failure. Notices are told before the document that ends with them.
 
 use std::num::NonZeroUsize;
 use std::path::Path;
 
 use super::inventory::field_table::{self, Change, TableField};
+use super::inventory::removal::remove_or_decline;
 use super::inventory::{
     Console, Failure, HINT, Removal, Terminal, count, load, name_flags, name_target_flags,
-    not_found, print_json_failure, quoted_ids, remove_confirmed,
+    not_found, print_json_failure, quoted_ids, show_aborted,
 };
 use super::remote;
 use super::remote::render::{SiteResult, sites_hints, sites_json, sites_text};
-use super::remote::{LocalFuture, Remote, SshRemote, host_keys, save_anyway, writable};
+use super::remote::{LocalFuture, Remote, SiteCheck, SshRemote, host_keys, save_tested, writable};
 use super::wp::args::{default_jobs, jobs_parser};
 use apvm_sites::inventory::io;
 use apvm_sites::ops::runner::fan_out;
-use apvm_sites::{EntityKind, Inventory, OwnershipPolicy, Site, SiteRemoval, Targets, WpUser};
+use apvm_sites::{
+    EntityKind, Inventory, OwnershipPolicy, ResolvedSite, Site, SiteRemoval, Targets, WpUser,
+};
 use clap::{ArgGroup, Args, Subcommand};
 use fields::{Field, Scope, Setting};
 
@@ -214,6 +223,9 @@ struct AddArgs {
     /// (check its fingerprint first)
     #[arg(long)]
     trust_new_host_key: bool,
+    /// Print the site and its test as JSON
+    #[arg(long)]
+    json: bool,
 }
 
 /// Arguments for `apvm site test`: at least one target.
@@ -308,6 +320,9 @@ struct EditArgs {
         value_parser = fields::unset_parser()
     )]
     unset: Vec<Field>,
+    /// Print the site and what changed as JSON
+    #[arg(long)]
+    json: bool,
 }
 
 /// Arguments for `apvm site list`.
@@ -342,6 +357,9 @@ struct RemoveArgs {
     /// Skip the confirmation prompt (required when stdin is not a terminal)
     #[arg(short = 'y', long = "yes")]
     yes: bool,
+    /// Print what was removed as JSON
+    #[arg(long)]
+    json: bool,
 }
 
 impl AddArgs {
@@ -357,6 +375,7 @@ impl AddArgs {
             groups: _,
             no_test: _,
             trust_new_host_key: _,
+            json: _,
         } = self;
         let site = Site::new(id.clone(), server.clone(), path.clone());
         field_table::apply(&site, &flags.settings(), &[])
@@ -375,6 +394,7 @@ impl EditArgs {
             flags,
             groups: _,
             unset: _,
+            json: _,
         } = self;
         let required = [
             server.clone().map(Setting::Server),
@@ -436,19 +456,19 @@ impl SiteArgs {
     /// Whether the user asked for JSON output.
     pub fn json(&self) -> bool {
         match &self.action {
+            SiteAction::Add(args) => args.json,
+            SiteAction::Edit(args) => args.json,
             SiteAction::List(args) => args.json,
             SiteAction::Show(args) => args.json,
+            SiteAction::Remove(args) => args.json,
             SiteAction::Test(args) => args.json,
-            SiteAction::Add(_)
-            | SiteAction::Edit(_)
-            | SiteAction::Remove(_)
-            | SiteAction::Unlock(_) => false,
+            SiteAction::Unlock(_) => false,
         }
     }
 }
 
 /// `apvm site add`: probe the site (unless `--no-test`), then save it and
-/// its groups in one `io::update`.
+/// its groups in one change.
 async fn add(
     path: &Path,
     args: &AddArgs,
@@ -456,19 +476,61 @@ async fn add(
     remote: &dyn Remote,
 ) -> Result<(), Failure> {
     let site = args.to_site();
-    if !args.no_test {
-        test_new_site(path, args, &site, console, remote).await?;
-    }
-    let joined = io::update(path, |inventory| {
-        if let Err(error) = inventory.add_site(site.clone()) {
-            return Err(refused_new_site(inventory, error, &site));
+    let test = if args.no_test {
+        None
+    } else {
+        Some(test_new_site(path, args, &site, console, remote).await?)
+    };
+    let result = test.as_ref().map(NewSiteTest::result);
+    // The inventory as saved, so the document cannot show another
+    // process's later edit.
+    let save = || io::update_tracked(path, |inventory| insert(inventory, &site, &args.groups));
+    let saved = match &result {
+        None => save()?,
+        Some(result) => {
+            let not_added = || render::added_json(&site, None, &[], Some(result));
+            save_tested(&result.report(), args.json, console, not_added, save)?
         }
-        join_groups(inventory, &site.id, &args.groups)
-    })?;
-    console.print(&format!("Added site '{}'.\n", args.id));
-    console.print(&joined_text(&joined));
-    warn_deprecated(&site, console);
+    };
+    let (inventory, joined) = (&saved.inventory, &saved.value);
+    // The document must hold the notice; the text is followed by it.
+    if args.json {
+        warn_deprecated(&site, console);
+        let document = render::added_json(&site, Some(inventory), joined, result.as_ref())?;
+        console.show(&document, true);
+    } else {
+        console.print(&format!("Added site '{}'.\n", args.id));
+        console.print(&joined_text(joined));
+        warn_deprecated(&site, console);
+    }
     Ok(())
+}
+
+/// Add the new `site` to `inventory` and to the `groups` named; a refusal
+/// names the flags typed.
+///
+/// # Arguments
+///
+/// * `inventory` - The (locked, or scratch) inventory
+/// * `site` - The new record
+/// * `groups` - The group ids, as the user named them
+///
+/// # Returns
+///
+/// The groups it joined, in the order named.
+///
+/// # Errors
+///
+/// Those of [`refused_new_site`] and [`join_groups`].
+fn insert(
+    inventory: &mut Inventory,
+    site: &Site,
+    groups: &[String],
+) -> Result<Vec<String>, Failure> {
+    if let Err(error) = inventory.add_site(site.clone()) {
+        return Err(refused_new_site(inventory, error, site));
+    }
+    join_groups(inventory, &site.id, groups)
 }
 
 /// The warning for a site whose `ownership` is the deprecated
@@ -491,52 +553,56 @@ fn warn_deprecated(site: &Site, console: &mut Console<'_>) {
     }
 }
 
+/// The probe of a site that `add` has not saved yet.
+struct NewSiteTest {
+    /// The site as the inventory would hold it.
+    site: ResolvedSite,
+    /// What the probe found.
+    check: SiteCheck,
+}
+
+impl NewSiteTest {
+    /// The probe, for its report.
+    fn result(&self) -> SiteResult<'_> {
+        SiteResult {
+            id: &self.site.id,
+            server: &self.site.server,
+            check: &self.check,
+            adding: true,
+        }
+    }
+}
+
 /// Probe the site `add` is about to save, as the inventory would hold it
 /// (the record and its groups are checked first, so a refusal costs no
-/// connection), print the report, and decide whether to save.
+/// connection).
 ///
 /// # Arguments
 ///
 /// * `path` - The inventory file
 /// * `args` - The `add` flags
 /// * `site` - The new record
-/// * `console` - Where the report and the question go
+/// * `console` - Where the inventory's notices go
 /// * `remote` - How the server is reached
 ///
 /// # Errors
 ///
-/// The record's or the inventory's refusal; [`Failure::TestFailed`] when
-/// the probe failed and the site is not to be saved.
+/// The record's, its groups' or the inventory's refusal. A failed probe is
+/// not one: it is in the result.
 async fn test_new_site(
     path: &Path,
     args: &AddArgs,
     site: &Site,
     console: &mut Console<'_>,
     remote: &dyn Remote,
-) -> Result<(), Failure> {
+) -> Result<NewSiteTest, Failure> {
     let mut inventory = writable(load(path, console)?)?;
-    if let Err(error) = inventory.add_site(site.clone()) {
-        return Err(refused_new_site(&inventory, error, site));
-    }
-    join_groups(&mut inventory, &site.id, &args.groups)?;
-    let resolved = inventory.resolve_site(&site.id)?;
+    insert(&mut inventory, site, &args.groups)?;
+    let site = inventory.resolve_site(&site.id)?;
     let check = remote
-        .test_site(&resolved, host_keys(args.trust_new_host_key))
+        .test_site(&site, host_keys(args.trust_new_host_key))
         .await;
-    let result = SiteResult {
-        id: &site.id,
-        server: &resolved.server,
-        check: &check,
-        adding: true,
-    };
-    console.print(&sites_text(&[result]));
-    save_anyway(
-        console,
-        check.outcome.as_ref().err(),
-        EntityKind::Site,
-        &site.id,
-    )
-    .map(drop)
+    Ok(NewSiteTest { site, check })
 }
 
 /// `apvm site test`: probe the selected sites, at most `-j` at a time,
@@ -605,11 +671,11 @@ fn failed_tests(results: &[SiteResult<'_>]) -> Result<(), Failure> {
     remote::failed_tests(EntityKind::Site, &failures, results.len())
 }
 
-/// `apvm site edit`: the settings, then the groups, in one `io::update`.
+/// `apvm site edit`: the settings, then the groups, in one change.
 fn edit(path: &Path, args: &EditArgs, console: &mut Console<'_>) -> Result<(), Failure> {
     let settings = args.settings();
     let change = Change::new(Scope::Site, &settings, &args.unset)?;
-    let (before, after, joined) = io::update(path, |inventory| {
+    let saved = io::update_tracked(path, |inventory| {
         let (before, after) = change.apply_with(
             inventory,
             |inventory| current(inventory, &args.id),
@@ -622,13 +688,38 @@ fn edit(path: &Path, args: &EditArgs, console: &mut Console<'_>) -> Result<(), F
         let joined = join_groups(inventory, &args.id, &args.groups)?;
         Ok::<_, Failure>((before, after, joined))
     })?;
-    console.print(&edit_report(&args.id, &before, &after, &joined));
-    warn_deprecated(&after, console);
+    let (before, after, joined) = &saved.value;
+    // The document must hold the notice; the text is followed by it.
+    if args.json {
+        warn_deprecated(after, console);
+        let changed = changed_names(before, after, joined);
+        let document = render::edited_json(after, &saved.inventory, &changed, joined)?;
+        console.show(&document, true);
+    } else {
+        console.print(&edit_report(&args.id, before, after, joined));
+        warn_deprecated(after, console);
+    }
     Ok(())
 }
 
-/// What an edit reports: the changed settings in field order, then
-/// `groups` when it joined any, and which groups those are.
+/// What an edit changed: the settings, as `--unset` names them and in field
+/// order, then [`GROUPS_CHANGE`] when the site joined any group.
+///
+/// # Arguments
+///
+/// * `before` - The site before the edit
+/// * `after` - The site as saved
+/// * `joined` - The groups it joined
+fn changed_names(before: &Site, after: &Site, joined: &[String]) -> Vec<&'static str> {
+    field_table::changed(before, after)
+        .into_iter()
+        .map(TableField::name)
+        .chain((!joined.is_empty()).then_some(GROUPS_CHANGE))
+        .collect()
+}
+
+/// What an edit reports: what changed ([`changed_names`]), and which groups
+/// the site joined.
 ///
 /// # Arguments
 ///
@@ -637,17 +728,10 @@ fn edit(path: &Path, args: &EditArgs, console: &mut Console<'_>) -> Result<(), F
 /// * `after` - The site as saved
 /// * `joined` - The groups it joined
 fn edit_report(id: &str, before: &Site, after: &Site, joined: &[String]) -> String {
-    let mut names: Vec<&str> = field_table::changed(before, after)
-        .into_iter()
-        .map(TableField::name)
-        .collect();
-    if !joined.is_empty() {
-        names.push(GROUPS_CHANGE);
-    }
     let line = field_table::names_line(
         &format!("Updated site '{id}'"),
         &format!("Site '{id}' is unchanged."),
-        &names,
+        &changed_names(before, after, joined),
     );
     line + &joined_text(joined)
 }
@@ -919,8 +1003,10 @@ fn show(path: &Path, args: &ShowArgs, console: &mut Console<'_>) -> Result<(), F
 /// `apvm site remove`: confirm what will go (unless `-y`), then remove it,
 /// refusing when it changed in between.
 fn remove(path: &Path, args: &RemoveArgs, console: &mut Console<'_>) -> Result<(), Failure> {
-    if let Some(removal) = remove_confirmed(path, args, args.yes, console)? {
-        console.print(&removed_text(&removal));
+    match remove_or_decline(path, args, args.yes, console)? {
+        None => show_aborted("site remove", args.json, console)?,
+        Some(removal) if args.json => console.show(&render::removed_json(&removal)?, true),
+        Some(removal) => console.print(&removed_text(&removal)),
     }
     Ok(())
 }

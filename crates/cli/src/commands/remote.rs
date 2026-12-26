@@ -272,7 +272,7 @@ const NOT_ADDED_HINT: &str =
 /// [`Failure::TestFailed`] (with the test's code) when the answer is no,
 /// or when stdin is not a terminal to ask on; [`Failure::Prompt`] when
 /// the prompt fails.
-pub fn save_anyway(
+fn save_anyway(
     console: &mut Console<'_>,
     failed: Option<&apvm_sites::Error>,
     kind: EntityKind,

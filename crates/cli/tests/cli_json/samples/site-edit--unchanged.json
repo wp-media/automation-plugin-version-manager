@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "changed": [],
+  "site": {
+    "id": "shop",
+    "server": "qa",
+    "path": "/srv/shop",
+    "url": "https://shop.example.test",
+    "groups": [
+      "all"
+    ]
+  },
+  "joined": []
+}

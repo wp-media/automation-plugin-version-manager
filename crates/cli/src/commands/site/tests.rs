@@ -236,19 +236,25 @@ fn malformed_values_are_argument_errors() {
 }
 
 #[test]
-fn only_reads_take_json() {
-    assert!(parse(&["list", "--json"]).json());
-    assert!(parse(&["show", "a", "--json"]).json());
-    assert!(!parse(&["list"]).json());
-    // The others have no document of their own: `--json` must not reach them.
+fn every_command_but_unlock_takes_json() {
     for args in [
-        &["add", "a", "--server", "s", "--path", "/p", "--json"][..],
-        &["edit", "a", "--name", "n", "--json"],
-        &["remove", "a", "--json"],
-        &["unlock", "a", "--json"],
+        &["add", "a", "--server", "s", "--path", "/p"][..],
+        &["edit", "a", "--name", "n"],
+        &["list"],
+        &["show", "a"],
+        &["remove", "a"],
+        &["test", "a"],
     ] {
         assert!(!parse(args).json(), "{args:?}");
+        assert!(parse(&[args, &["--json"]].concat()).json(), "{args:?}");
     }
+    // It has no document of its own yet: `--json` must not reach it.
+    assert!(!parse(&["unlock", "a", "--json"]).json());
+    // It is not one of the changes `edit` needs.
+    assert_eq!(
+        parse_error(&["edit", "a", "--json"]),
+        Some(clap::error::ErrorKind::MissingRequiredArgument)
+    );
 }
 
 #[test]
@@ -2332,4 +2338,492 @@ fn test_json_says_what_a_site_without_file_mods_needs() {
     let out = fixture.ok(&["test", "blog", "--json"]).out;
     let doc: serde_json::Value = serde_json::from_str(&out).expect("JSON");
     assert!(doc.get("notices").is_none(), "{doc}");
+}
+
+// ── the order of the two streams ─────────────────────────────────────────
+
+/// All that `apvm site <args>` tells, in order, as a terminal (or `2>&1`)
+/// shows it; its question is an `ASKED` line, answered with a no.
+fn told(fixture: &Fixture, args: &[&str]) -> String {
+    let command = parse(args);
+    let told = std::cell::RefCell::new(String::new());
+    let mut out = |text: &str| told.borrow_mut().push_str(text);
+    let mut err = |text: &str| told.borrow_mut().push_str(text);
+    let mut ask = |_: &str| {
+        told.borrow_mut().push_str("ASKED\n");
+        Ok(Some(false))
+    };
+    let mut console = Console {
+        out: &mut out,
+        err: &mut err,
+        ask: &mut ask,
+        notices: Vec::new(),
+    };
+    // Whether it fails is not what is looked at.
+    let _ = block_on(command.run(&fixture.path, &mut console, &fixture.remote));
+    told.into_inner()
+}
+
+/// `site add news`, not tested, in two groups named in another order than
+/// the inventory's, with the deprecated ownership policy.
+const ADD_NEWS: [&str; 11] = [
+    "add",
+    "news",
+    "--server",
+    "us-1",
+    "--path",
+    "/srv/news",
+    "--group",
+    "empty,qa",
+    "--ownership",
+    "mirror-root",
+    "--no-test",
+];
+
+/// The line that warns about the deprecated policy.
+fn mirror_root_line() -> String {
+    format!("{}\n", crate::status::warn_line(MIRROR_ROOT_WARNING))
+}
+
+#[test]
+fn as_text_the_deprecation_follows_the_result_and_with_json_precedes_it() {
+    let warning = mirror_root_line();
+    for (args, result) in [
+        (
+            &ADD_NEWS[..],
+            "Added site 'news'.\nIt joined 2 groups: 'empty', 'qa'.\n",
+        ),
+        (
+            &[
+                "edit",
+                "blog",
+                "--ownership",
+                "mirror-root",
+                "--group",
+                "qa",
+            ],
+            "Updated site 'blog': ownership, groups.\nIt joined 1 group: 'qa'.\n",
+        ),
+    ] {
+        let shown = told(&Fixture::with(&sample()), args);
+        assert_eq!(shown, format!("{result}{warning}"));
+        let fixture = Fixture::with(&sample());
+        let shown = told(&fixture, &[args, &["--json"]].concat());
+        assert!(
+            shown.starts_with(&format!("{warning}{{\n")),
+            "{args:?}: {shown}"
+        );
+    }
+}
+
+// ── the `--json` documents of the changes ────────────────────────────────
+
+/// The record of `id` as `site show --json` prints it.
+fn shown(fixture: &Fixture, id: &str) -> serde_json::Value {
+    fixture.ok(&["show", id, "--json"]).document()["site"].take()
+}
+
+/// [`ADD_NEWS`], tested first, with `--json`.
+fn add_news_json() -> Vec<&'static str> {
+    [&ADD_NEWS[..10], &["--json"]].concat()
+}
+
+/// A fixture whose site `news` fails its probe, ssh having refused the
+/// server's host certificate and recorded its key: a report, advice and a
+/// key to tell.
+fn failing() -> Fixture {
+    let remote = FakeRemote::healthy()
+        .failing_site("news", unreachable())
+        .recording("h")
+        .refusing_certificate("Certificate invalid: expired");
+    Fixture::with(&sample()).reaching(remote)
+}
+
+/// The report of the failed probe of [`failing`], as text mode prints it.
+fn failing_report() -> String {
+    let (_, recorder) = failing().run(&ADD_NEWS[..10], None);
+    assert!(recorder.out.contains("✗ ssh_unreachable"));
+    recorder.out
+}
+
+/// Another process adds a site `news` to the inventory `path`.
+fn take_news(path: &Path) {
+    io::update(path, |inventory| {
+        inventory.add_site(Site::new("news", "eu-1", "/theirs"))
+    })
+    .expect("concurrent edit");
+}
+
+/// Another process removes the group `empty` from the inventory `path`.
+fn drop_empty_group(path: &Path) {
+    io::update(path, |inventory| inventory.remove_group("empty").map(drop))
+        .expect("concurrent edit");
+}
+
+#[test]
+fn add_json_holds_the_saved_site_its_groups_and_its_test() {
+    let fixture = Fixture::with(&sample());
+    let recorder = fixture.ok(&add_news_json());
+    let doc = recorder.document();
+    assert_eq!((&doc["ok"], &doc["added"]), (&true.into(), &true.into()));
+    assert_eq!(doc["site"], shown(&fixture, "news"));
+    // Joined in the order named, listed in the inventory's.
+    assert_eq!(doc["joined"], serde_json::json!(["empty", "qa"]));
+    assert_eq!(doc["site"]["groups"], serde_json::json!(["qa", "empty"]));
+    // The test is the item `site test` prints for it.
+    let test = fixture.ok(&["test", "news", "--json"]).document()["sites"][0].take();
+    assert_eq!(doc["test"], test);
+    assert_eq!(recorder.notice_kinds(), [MIRROR_ROOT_DEPRECATED]);
+    // Nothing was asked, so stderr has the warning only, not the report.
+    assert_eq!(recorder.err, mirror_root_line());
+}
+
+#[test]
+fn add_json_without_a_test_has_a_null_one() {
+    let fixture = Fixture::with(&sample());
+    let args = [
+        "add",
+        "news",
+        "--server",
+        "us-1",
+        "--path",
+        "/p",
+        "--no-wp-user",
+    ];
+    let recorder = fixture.ok(&[&args[..], &["--no-test", "--json"]].concat());
+    assert_eq!(
+        recorder.document(),
+        serde_json::json!({"schema": 1, "ok": true, "added": true,
+            "site": {"id": "news", "server": "us-1", "path": "/p", "wp_user": false,
+                "groups": []},
+            "joined": [], "test": null})
+    );
+    assert_eq!(recorder.err, "");
+    assert!(asked(&fixture).is_empty());
+}
+
+#[test]
+fn add_json_keeps_the_advice_of_a_passed_probe() {
+    let mut found = crate::commands::remote::tests::summary();
+    found.wordpress.disallow_file_mods = true;
+    let fixture = Fixture::with(&sample()).reaching(FakeRemote::healthy().finding("news", found));
+    let recorder = fixture.ok(&add_news_json());
+    assert_eq!(recorder.notice_kinds(), [HINT, MIRROR_ROOT_DEPRECATED]);
+    let doc = recorder.document();
+    let advice = doc["notices"][0]["message"].as_str().expect("a message");
+    assert!(advice.contains("--allow-file-mods"), "{advice}");
+}
+
+#[test]
+fn add_json_of_a_failed_probe_that_is_not_saved_says_so_once() {
+    // Declined, or nobody to ask.
+    for answer in [Some(false), None] {
+        let fixture = failing();
+        let before = fixture.bytes();
+        let (result, recorder) = fixture.run(&add_news_json(), answer);
+        assert_eq!(result.map_err(|f| f.code()), Err("ssh_unreachable"));
+        let doc = recorder.document();
+        assert_eq!((&doc["ok"], &doc["added"]), (&false.into(), &false.into()));
+        // The site asked for, in no group: it joined none.
+        assert_eq!(
+            doc["site"],
+            serde_json::json!({"id": "news", "server": "us-1", "path": "/srv/news",
+                "ownership": "mirror-root", "groups": []})
+        );
+        assert_eq!(doc["joined"], serde_json::json!([]));
+        assert_eq!(doc["test"]["error"]["code"], "ssh_unreachable");
+        assert_eq!(doc.get("error"), None, "its reason is in `test`");
+        // The certificate's advice, then what to do; no policy was saved.
+        assert_eq!(recorder.notice_kinds(), [HINT, HINT]);
+        let message = |at: usize| doc["notices"][at]["message"].to_string();
+        assert!(message(0).contains("Certificate invalid"), "{doc}");
+        assert!(message(1).contains("--no-test"), "{doc}");
+        assert_eq!(recorder.err, failing_report(), "{answer:?}");
+        assert_eq!(fixture.bytes(), before, "nothing written for {answer:?}");
+    }
+}
+
+#[test]
+fn add_json_of_a_failed_probe_saved_anyway_warns_in_the_order_told() {
+    let fixture = failing();
+    let (result, recorder) = fixture.run(&add_news_json(), Some(true));
+    assert!(result.is_ok(), "{result:?}");
+    let doc = recorder.document();
+    assert_eq!((&doc["ok"], &doc["added"]), (&true.into(), &true.into()));
+    assert_eq!(doc["test"]["ok"], false);
+    assert_eq!(doc["site"], shown(&fixture, "news"));
+    assert_eq!(doc["joined"], serde_json::json!(["empty", "qa"]));
+    assert_eq!(
+        recorder.notice_kinds(),
+        [HINT, "saved_untested", MIRROR_ROOT_DEPRECATED]
+    );
+    let warnings = recorder.err.strip_prefix(&failing_report());
+    assert_eq!(warnings.map(|text| text.lines().count()), Some(2));
+}
+
+#[test]
+fn add_json_shows_the_report_before_it_asks() {
+    let told = told(&failing(), &add_news_json());
+    let expected = format!("{}ASKED\n{{\n", failing_report());
+    assert!(told.starts_with(&expected), "{told}");
+}
+
+#[test]
+fn add_json_refused_before_connecting_is_one_error_document() {
+    let fixture = Fixture::with(&sample());
+    let base = ["add", "news", "--server", "us-1", "--path", "/p", "--json"];
+    for (extra, location, hint) in [
+        (&["--timeout", "0"][..], Some("--timeout"), None),
+        // An unknown group refuses the site.
+        (&["--group", "qa,nope"], None, Some("apvm group list")),
+        (
+            &["--run-as", "root"],
+            Some("--run-as"),
+            Some("--allow-root"),
+        ),
+        (&["--wp-user", " ops"], Some("--wp-user"), None),
+    ] {
+        let (_, recorder) = fixture.fails(&[&base[..], extra].concat());
+        let doc = recorder.document();
+        assert_eq!(doc["error"]["code"], "invalid_input", "{extra:?}");
+        let problems = &doc["error"]["problems"];
+        assert_eq!(problems[0]["location"].as_str(), location, "{doc}");
+        let kinds = if hint.is_some() { vec![HINT] } else { vec![] };
+        assert_eq!(recorder.notice_kinds(), kinds, "{doc}");
+        let told = doc["notices"][0]["message"].as_str().unwrap_or_default();
+        assert!(told.contains(hint.unwrap_or_default()), "{doc}");
+        assert_eq!(recorder.err, "", "{extra:?}");
+    }
+    assert!(asked(&fixture).is_empty());
+}
+
+#[test]
+fn add_json_failures_after_the_question_are_one_error_document() {
+    /// What ends the run while its question is open.
+    #[derive(Clone, Copy, Debug)]
+    enum End {
+        /// The question cannot be asked.
+        NoQuestion,
+        /// Another process changes the inventory.
+        Edit(fn(&Path)),
+    }
+    // The advice and the key that ssh recorded are kept, in the report's
+    // words; nothing was saved, so nothing says it was.
+    for (end, code) in [
+        (End::NoQuestion, "confirmation_required"),
+        (End::Edit(take_news), "invalid_input"),
+        (End::Edit(drop_empty_group), "invalid_input"),
+    ] {
+        let fixture = failing();
+        let command = parse(&add_news_json());
+        let mut recorder = Recorder::new();
+        let result = recorder.run_asking(
+            |_| match end {
+                End::NoQuestion => Err(std::io::Error::other("no tty")),
+                End::Edit(edit) => {
+                    edit(&fixture.path);
+                    Ok(Some(true))
+                }
+            },
+            |console| block_on(command.run(&fixture.path, console, &fixture.remote)),
+        );
+        assert_eq!(result.map_err(|f| f.code()), Err(code), "{end:?}");
+        let doc = recorder.document();
+        assert_eq!(doc["error"]["code"], code);
+        assert_eq!(doc.get("added"), None);
+        // An edit's refusal has its own remedy, told last.
+        let edited = matches!(end, End::Edit(_));
+        let kinds = [
+            &[HINT, "host_key_trusted"][..],
+            &[HINT][..usize::from(edited)],
+        ]
+        .concat();
+        assert_eq!(recorder.notice_kinds(), kinds, "{end:?}: {doc}");
+        let key = doc["notices"][1]["message"].as_str().expect("the key");
+        let report = failing_report();
+        assert!(report.contains(&format!("  host key  {key}\n")), "{key}");
+        // The report is on stderr, so the key is not told there again.
+        let after = recorder.err.strip_prefix(&report).expect("the report");
+        assert_eq!(after.lines().count(), usize::from(edited), "{after}");
+        let ours = fixture.load().site("news").map(|site| site.path.clone());
+        assert_ne!(ours.as_deref(), Some("/srv/news"), "{end:?}");
+    }
+}
+
+#[test]
+fn add_json_tells_a_trusted_key_when_the_save_after_a_passed_probe_is_refused() {
+    let recording = || FakeRemote::healthy().recording("h");
+    let not_saving = || FakeRemote::healthy().not_saving_keys();
+    let args = [&add_news_json()[..], &["--trust-new-host-key"]].concat();
+    for (remote, edit, said) in [
+        (
+            recording(),
+            take_news as fn(&Path),
+            "trusted the new key of h and recorded it in ~/.ssh/known_hosts",
+        ),
+        (
+            not_saving(),
+            drop_empty_group,
+            "a new host key was trusted for this run only",
+        ),
+    ] {
+        let fixture = Fixture::with(&sample());
+        let path = fixture.path.clone();
+        let fixture = fixture.reaching(remote.meanwhile(move || edit(&path)));
+        let (result, recorder) = fixture.run(&args, None);
+        assert_eq!(result.map_err(|f| f.code()), Err("invalid_input"));
+        let doc = recorder.document();
+        assert_eq!(recorder.notice_kinds(), ["host_key_trusted", HINT]);
+        let message = doc["notices"][0]["message"].as_str().expect("a message");
+        assert!(message.starts_with(said), "{message}");
+        // The report was shown nowhere, so stderr tells it too.
+        assert!(recorder.err.ends_with(&format!("{message}\n")));
+        assert_eq!(recorder.err.lines().count(), 1, "{}", recorder.err);
+    }
+    // Saved: the document has it in `test`, and no notice.
+    let recorder = Fixture::with(&sample()).reaching(recording()).ok(&args);
+    let doc = recorder.document();
+    assert_eq!(
+        doc["test"]["host_keys"]["recorded"],
+        serde_json::json!(["h"])
+    );
+    assert_eq!(recorder.notice_kinds(), [MIRROR_ROOT_DEPRECATED]);
+}
+
+#[test]
+fn edit_json_holds_the_saved_site_and_what_changed() {
+    let mut inventory = everything_set();
+    inventory
+        .add_group(Group::new("late", Vec::new()))
+        .expect("valid group");
+    let fixture = Fixture::with(&inventory);
+    let args = [
+        "edit",
+        "shop",
+        "--server",
+        "us-1",
+        "--no-wp-user",
+        "--allow-root",
+        "--unset",
+        "url",
+        // It is in `qa` already.
+        "--group",
+        "late,qa,empty",
+        "--json",
+    ];
+    let recorder = fixture.ok(&args);
+    let doc = recorder.document();
+    // As `--unset` names them, in the order of the text; root was allowed
+    // already.
+    assert_eq!(
+        doc["changed"],
+        serde_json::json!(["server", "url", "wp-user", "groups"])
+    );
+    assert_eq!(doc["joined"], serde_json::json!(["late", "empty"]));
+    assert_eq!(
+        doc["site"]["groups"],
+        serde_json::json!(["qa", "empty", "late"])
+    );
+    assert_eq!(doc["site"]["wp_user"], false);
+    assert_eq!(doc["site"], shown(&fixture, "shop"));
+    assert_eq!(recorder.notice_kinds(), [""; 0]);
+    // Again: nothing changes.
+    let before = fixture.bytes();
+    let recorder = fixture.ok(&args);
+    let site = shown(&fixture, "shop");
+    assert_eq!(
+        recorder.document(),
+        serde_json::json!({"schema": 1, "changed": [], "site": site, "joined": []})
+    );
+    assert_eq!(recorder.err, "");
+    assert_eq!(fixture.bytes(), before);
+}
+
+#[test]
+fn every_unset_value_is_the_name_in_changed() {
+    for field in unset_values() {
+        let fixture = Fixture::with(&everything_set());
+        let recorder = fixture.ok(&["edit", "shop", "--unset", &field, "--json"]);
+        assert_eq!(recorder.document()["changed"], serde_json::json!([field]));
+    }
+}
+
+#[test]
+fn edit_json_that_is_refused_is_one_error_document() {
+    let fixture = Fixture::with(&sample());
+    for (args, says, hint) in [
+        (
+            &["edit", "nope", "--name", "n"][..],
+            "site 'nope' does not exist",
+            Some("'apvm site list' shows the sites"),
+        ),
+        (
+            &["edit", "blog", "--name", "n", "--group", "nope"],
+            "group 'nope' does not exist",
+            Some("'apvm group list' shows the groups"),
+        ),
+        (
+            &["edit", "blog", "--wp-user", ""],
+            "--wp-user",
+            Some("to clear it: --unset wp-user"),
+        ),
+        (
+            &["edit", "blog", "--no-wp-user", "--unset", "wp-user"],
+            "contradict each other",
+            None,
+        ),
+    ] {
+        let (_, recorder) = fixture.fails(&[args, &["--json"]].concat());
+        let doc = recorder.document();
+        assert_eq!(doc["error"]["code"], "invalid_input");
+        let message = doc["error"]["message"].as_str().expect("a message");
+        assert!(message.contains(says), "{message}");
+        assert_eq!(doc["notices"][0]["message"].as_str(), hint, "{args:?}");
+    }
+}
+
+#[test]
+fn remove_json_names_what_went() {
+    let mut inventory = sample();
+    inventory
+        .add_group(Group::new("prod", owned(&["shop"])))
+        .expect("valid group");
+    let fixture = Fixture::with(&inventory);
+    assert_eq!(
+        fixture.ok(&["remove", "shop", "-y", "--json"]).document(),
+        serde_json::json!({"schema": 1, "removed": {"site": "shop", "groups": ["qa", "prod"]}})
+    );
+    // Confirmed on a terminal: the same document, and the list is empty.
+    let (result, recorder) = fixture.run(&["remove", "blog", "--json"], Some(true));
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(recorder.asked.len(), 1);
+    assert_eq!(
+        recorder.document(),
+        serde_json::json!({"schema": 1, "removed": {"site": "blog", "groups": []}})
+    );
+    assert_eq!(recorder.err, "");
+    assert_eq!(fixture.load().sites().len(), 1);
+}
+
+#[test]
+fn a_removal_that_does_not_happen_is_one_document_too() {
+    let fixture = Fixture::with(&sample());
+    let before = fixture.bytes();
+    let (result, recorder) = fixture.run(&["remove", "shop", "--json"], Some(false));
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        recorder.document(),
+        serde_json::json!({"schema": 1, "operation": "site remove", "aborted": true, "ok": true})
+    );
+    assert_eq!(recorder.err, "Aborted. Nothing changed.\n");
+    assert_eq!(fixture.bytes(), before);
+    // Refused: nobody to ask, and an unknown site (its remedy is a hint).
+    for (id, code, kinds) in [
+        ("shop", "confirmation_required", &[][..]),
+        ("nope", "invalid_input", &[HINT]),
+    ] {
+        let (_, recorder) = fixture.fails(&["remove", id, "--json"]);
+        assert_eq!(recorder.document()["error"]["code"], code);
+        assert_eq!(recorder.notice_kinds(), kinds);
+    }
 }
