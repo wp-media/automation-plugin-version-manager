@@ -466,7 +466,7 @@ Done: §5, in `tests/cli_json/`. What later phases need:
 - **Files:** `commands/uninstall.rs`; new `commands/uninstall/json.rs`; `tests/cli_json/uninstall.rs`.
 - **Do:** the same split. With `--json`, ask with `confirm_on_terminal` (D6), after showing the plan on stderr. If the binary cannot be removed, the document lists the skills already removed, with `ok: false` and `error` (D17). Notice: `hint` for the PATH entries left behind.
 - **Declined:** `aborted_document("uninstall")` as the reply's document.
-- **Edge cases:** a non-empty `bin/` → `bin_dir_removed: false`; on Windows it is always false (the file goes after exit); both targets sharing one directory → one entry with two `targets`; a refused skill does not stop the uninstall (`ok: true`).
+- **Edge cases:** a non-empty `bin/` → `bin_dir_removed: false`; on Windows it can be true, as self-replace 1.5.1 moves the exe out of `bin/` at once and only deletes it after the exit; both targets sharing one directory → one entry with two `targets`; a refused skill does not stop the uninstall (`ok: true`).
 - **Tests:** only on `installed_copy()`; piped `y` without `-y` → `confirmation_required`, binary still there; a read-only `bin/` with an installed skill → the skill is `removed`, `ok: false` (skip as root).
 
 ### J6 — `wp install` packages and build
@@ -510,5 +510,5 @@ Defaults chosen by the supervisor and told to the user; still open to objection.
 ## 9. Not verified
 
 - `update --json` end to end (needs a newer published release).
-- Windows behavior of `uninstall --json` and `update --json` (read from code comments only).
+- Windows behavior of `uninstall --json` and `update --json` (read from the code, self-replace 1.5.1 included, never run). An error after the exe has left `bin/` (its helper process does not start) is reported as "not removed", in text mode too; older than `--json`.
 - J3's build fixture inside `wp install` (J6).

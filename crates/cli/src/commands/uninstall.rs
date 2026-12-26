@@ -13,8 +13,12 @@
 //! `~/.claude/skills`), the plan lists both paths (the second marked "same
 //! directory as above") and the directory is removed once.
 //!
-//! On Unix the binary file is unlinked immediately; on Windows a helper
-//! process deletes it after the current process exits.
+//! On Unix the binary file is unlinked immediately; on Windows it is moved out
+//! of `bin/`, and a helper process deletes it after the current process exits.
+//!
+//! Both outputs share the plan ([`plan`], [`show_plan`]) and the removal
+//! ([`remove`]), which tell their progress on stderr; the `--json` documents
+//! are [`json`]'s. Only the question differs: `--json` takes no piped answer.
 //!
 //! # Cross-platform binary deletion
 //!
@@ -34,12 +38,13 @@
 //! inside the `bin/` directory, which lets us remove that directory too.
 //! Source: <https://docs.rs/self-replace/1.5.0/self_replace/fn.self_delete_outside_path.html>
 
+use std::io;
 use std::path::{Path, PathBuf};
 
 use apvm_core::error::{Error, Result};
 
 use super::inventory::{Console, Failure};
-use super::json::{Reply, not_yet};
+use super::json::Reply;
 use super::skill::{SkillTarget, UninstallOutcome};
 use crate::color::{Color, Stream, colors_enabled, paint_if};
 
@@ -49,6 +54,8 @@ use crate::prompt::confirm;
 use crate::prompt::is_affirmative;
 use crate::status::{bold, dim, info, print_line, success, warn, yellow};
 
+mod json;
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Constants
 // ─────────────────────────────────────────────────────────────────────────────
@@ -57,6 +64,17 @@ use crate::status::{bold, dim, info, print_line, success, warn, yellow};
 ///
 /// Source: <https://doc.rust-lang.org/cargo/reference/environment-variables.html#environment-variables-cargo-sets-for-crates>
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// What is asked before anything is removed.
+const QUESTION: &str = "Are you sure you want to uninstall apvm?";
+
+/// What the user can do about the `PATH` entries, which stay: one sentence
+/// over the first two lines, one on the last.
+const PATH_ADVICE: [&str; 3] = [
+    "To clean up PATH entries from your shell config, remove any line",
+    "containing \".apvm/bin\" from your shell profile (e.g. ~/.zshrc).",
+    "This is optional — leftover entries are completely harmless.",
+];
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Binary location
@@ -182,6 +200,48 @@ fn entry_identity(path: &Path) -> Option<PathBuf> {
 // ─────────────────────────────────────────────────────────────────────────────
 // Plan
 // ─────────────────────────────────────────────────────────────────────────────
+
+/// What an uninstall removes.
+#[derive(Debug)]
+struct Plan {
+    /// The binary: the running one.
+    exe_path: PathBuf,
+    /// Its directory, removed too when nothing else is in it.
+    bin_dir: PathBuf,
+    /// The global skill copies found.
+    skills: Vec<GlobalSkill>,
+}
+
+/// What there is to remove. Changes nothing.
+///
+/// # Errors
+///
+/// [`Error::Uninstall`] when the running binary or its directory cannot be
+/// told.
+fn plan() -> Result<Plan> {
+    let exe_path = resolve_exe_path()?;
+    let bin_dir = resolve_bin_dir(&exe_path)?;
+    let skills = group_by_identity(super::skill::detect_global_installations(), entry_identity);
+    Ok(Plan {
+        exe_path,
+        bin_dir,
+        skills,
+    })
+}
+
+/// Print `plan`: what will be removed and what will be kept.
+fn show_plan(plan: &Plan) {
+    print_line("");
+    info(&format!(
+        "This will uninstall {} {}.",
+        bold("apvm"),
+        bold(CURRENT_VERSION)
+    ));
+    print_line("");
+    for line in plan_lines(&plan.exe_path, &plan.skills, colors_enabled(Stream::Stderr)) {
+        print_line(&line);
+    }
+}
 
 /// The "removed" / "kept" part of the uninstall plan, one string per line.
 ///
@@ -323,114 +383,105 @@ fn removal_messages(
 /// Never fails: the guarded removal refuses symlinks, stray files, and
 /// directories without a `SKILL.md`; such a refusal (or an I/O error) only
 /// warns, so the binary is still uninstalled.
-fn remove_global_skills(skills: &[GlobalSkill]) {
+///
+/// # Returns
+///
+/// What became of each of `skills`, in order: the outcome, or why it is still
+/// there.
+fn remove_global_skills(skills: &[GlobalSkill]) -> Vec<SkillRemoval> {
     if !skills.is_empty() {
         print_line("");
     }
-    for message in removal_messages(skills, super::skill::remove_installation) {
+    let mut removals = Vec::with_capacity(skills.len());
+    let messages = removal_messages(skills, |dir| {
+        let result = super::skill::remove_installation(dir);
+        removals.push(result.as_ref().copied().map_err(ToString::to_string));
+        result
+    });
+    for message in messages {
         match message {
             RemovalMessage::Removed(msg) => success(&msg),
             RemovalMessage::Failed(msg) => warn(&msg),
         }
     }
+    removals
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Public API
-// ─────────────────────────────────────────────────────────────────────────────
+/// What became of one global skill directory: the outcome, or why it could
+/// not be removed.
+type SkillRemoval = std::result::Result<UninstallOutcome, String>;
 
-/// The command's `--json` answer. Not made yet: refused ([`not_yet`]).
+/// What an uninstall did.
+#[derive(Debug)]
+struct Uninstalled {
+    /// What became of each of [`Plan::skills`], in order.
+    skills: Vec<SkillRemoval>,
+    /// Whether the binary's directory went with it; or why the binary could
+    /// not be removed.
+    binary: Result<bool>,
+}
+
+/// Remove what `plan` says, telling each step, and at the end what is left
+/// to the user.
+///
+/// The skills go *before* the binary, so that one that failed can still be
+/// retried with `apvm skill uninstall -g` if the binary fails too.
 ///
 /// # Arguments
 ///
-/// * `_skip_confirm` - `--yes`: do not ask
-/// * `_console` - The run's console (`main`'s): notices for the document
-///
-/// # Errors
-///
-/// The refusal.
-pub fn reply(
-    _skip_confirm: bool,
-    _console: &mut Console<'_>,
-) -> std::result::Result<Reply, Failure> {
-    Err(not_yet("uninstall"))
+/// * `plan` - What to remove
+/// * `delete_binary` - Deletes the running binary, given its directory:
+///   [`delete_running_binary`], but in unit tests, which run from a binary
+///   that must stay
+fn remove(plan: &Plan, delete_binary: impl FnOnce(&Path) -> io::Result<()>) -> Uninstalled {
+    let skills = remove_global_skills(&plan.skills);
+    let binary = remove_binary(&plan.bin_dir, delete_binary);
+    if binary.is_ok() {
+        show_done();
+    }
+    Uninstalled { skills, binary }
 }
 
-/// Execute the uninstall command.
+/// Delete the running binary.
+///
+/// - Unix: `unlink(2)`; the process goes on, thanks to the inode.
+/// - Windows: moves the file to the temporary directory or, when that fails
+///   (another drive), next to `bin_dir`; a helper process deletes it there
+///   once this one has ended.
+///
+/// The `outside_path` variant leaves no temporary file in `bin_dir`, so that
+/// it can be removed afterwards.
+///
+/// Source: <https://docs.rs/self-replace/1.5.0/self_replace/fn.self_delete_outside_path.html>
 ///
 /// # Arguments
 ///
-/// * `skip_confirm` - If `true`, skip the interactive confirmation prompt
-///   (equivalent to the `-y` / `--yes` flag).
-///
-/// # Steps
-///
-/// 1. Resolve the path of the running binary and detect the global skill
-///    installations, grouped by physical directory
-/// 2. Show what will be removed and what will be kept
-/// 3. Ask the user for confirmation (unless `--yes`)
-/// 4. Remove each global skill directory once (non-fatal: a refusal —
-///    symlink, stray file, no `SKILL.md` — only warns, the uninstall continues)
-/// 5. Delete the binary via `self_replace::self_delete_outside_path`
-/// 6. Attempt to remove the now-empty `bin/` directory
-/// 7. Print success message
+/// * `bin_dir` - The binary's directory
 ///
 /// # Errors
 ///
-/// Returns `Error::Uninstall` for all uninstall-specific failures.
-pub fn execute(skip_confirm: bool) -> Result<()> {
-    // ── 1. Resolve paths ─────────────────────────────────────────────────
-    let exe_path = resolve_exe_path()?;
-    let bin_dir = resolve_bin_dir(&exe_path)?;
-    let global_skills =
-        group_by_identity(super::skill::detect_global_installations(), entry_identity);
+/// The I/O error that kept the binary where it is.
+fn delete_running_binary(bin_dir: &Path) -> io::Result<()> {
+    self_replace::self_delete_outside_path(bin_dir)
+}
 
-    // ── 2. Display plan ──────────────────────────────────────────────────
+/// Remove the binary with `delete_binary`, then its directory `bin_dir` if
+/// that is empty.
+///
+/// # Returns
+///
+/// Whether the directory was removed.
+///
+/// # Errors
+///
+/// [`Error::Uninstall`], saying what to do, when the binary could not be
+/// removed.
+fn remove_binary(
+    bin_dir: &Path,
+    delete_binary: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<bool> {
     print_line("");
-    info(&format!(
-        "This will uninstall {} {}.",
-        bold("apvm"),
-        bold(CURRENT_VERSION)
-    ));
-    print_line("");
-    for line in plan_lines(&exe_path, &global_skills, colors_enabled(Stream::Stderr)) {
-        print_line(&line);
-    }
-
-    // ── 3. Confirm ───────────────────────────────────────────────────────
-    if !skip_confirm {
-        print_line("");
-        let confirmed = confirm(&format!(
-            "  {} ",
-            yellow("? Are you sure you want to uninstall apvm? [y/N]")
-        ))
-        .map_err(|e| Error::Uninstall(e.to_string()))?;
-
-        if !confirmed {
-            print_line("");
-            info("Uninstall cancelled.");
-            return Ok(());
-        }
-    }
-
-    // ── 4. Remove the global skill copies ────────────────────────────────
-    //
-    // Done *before* the binary goes away so a failure can still be retried
-    // with `apvm skill uninstall -g`. Non-fatal: see `remove_global_skills`.
-    remove_global_skills(&global_skills);
-
-    // ── 5. Delete the binary ─────────────────────────────────────────────
-    //
-    // self_replace::self_delete_outside_path(bin_dir):
-    //   Unix:    calls unlink(2) — immediate deletion; process continues via inode.
-    //   Windows: renames exe aside, spawns helper with FILE_FLAG_DELETE_ON_CLOSE.
-    //
-    // The `outside_path` variant ensures no temp files are created inside
-    // `bin_dir`, allowing us to remove that directory afterwards.
-    //
-    // Source: https://docs.rs/self-replace/1.5.0/self_replace/fn.self_delete_outside_path.html
-    print_line("");
-    self_replace::self_delete_outside_path(&bin_dir).map_err(|e| {
+    delete_binary(bin_dir).map_err(|e| {
         Error::Uninstall(format!(
             "Failed to remove the apvm binary: {e}\n\
              \n\
@@ -442,46 +493,106 @@ pub fn execute(skip_confirm: bool) -> Result<()> {
             bin_dir.display()
         ))
     })?;
-
     success("Binary removed successfully.");
+    Ok(remove_empty_dir(bin_dir))
+}
 
-    // ── 6. Clean up empty bin/ directory ─────────────────────────────────
-    //
-    // std::fs::remove_dir removes an *empty* directory only.
-    // If the user placed other files inside bin/, this silently fails.
-    //
-    // Source: https://doc.rust-lang.org/std/fs/fn.remove_dir.html
-    //
-    // On Windows the binary is not yet physically deleted (happens after
-    // process exit), so remove_dir will fail — that is expected and fine.
-    match std::fs::remove_dir(&bin_dir) {
+/// Remove the binary's directory unless something else is in it, and return
+/// whether it is gone. One that stays is no failure, and is told only in the
+/// debug log.
+///
+/// [`std::fs::remove_dir`] removes an *empty* directory only
+/// (<https://doc.rust-lang.org/std/fs/fn.remove_dir.html>).
+fn remove_empty_dir(bin_dir: &Path) -> bool {
+    match std::fs::remove_dir(bin_dir) {
         Ok(()) => {
             success(&format!("Removed empty directory: {}", bin_dir.display()));
+            true
         }
         Err(e) => {
             tracing::debug!("Could not remove bin directory {}: {e}", bin_dir.display());
+            false
         }
     }
+}
 
-    // ── 7. Print success ─────────────────────────────────────────────────
+/// Say that apvm is gone, and what the user can do about what stays.
+fn show_done() {
     print_line("");
     success(&format!("apvm {} has been uninstalled.", CURRENT_VERSION));
     print_line("");
-    print_line(&format!(
-        "  {}",
-        dim("To clean up PATH entries from your shell config, remove any line")
-    ));
-    print_line(&format!(
-        "  {}",
-        dim("containing \".apvm/bin\" from your shell profile (e.g. ~/.zshrc).")
-    ));
-    print_line(&format!(
-        "  {}",
-        dim("This is optional — leftover entries are completely harmless.")
-    ));
+    for line in PATH_ADVICE {
+        print_line(&format!("  {}", dim(line)));
+    }
     print_line("");
+}
 
-    Ok(())
+/// Say that the user declined, so nothing was removed.
+fn show_cancelled() {
+    print_line("");
+    info("Uninstall cancelled.");
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Public API
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// The command's `--json` answer, see [`json::reply`].
+///
+/// # Arguments
+///
+/// * `skip_confirm` - `--yes`: do not ask
+/// * `console` - The run's console (`main`'s): the question, and notices for
+///   the document
+///
+/// # Errors
+///
+/// Those of [`json::reply`].
+pub fn reply(skip_confirm: bool, console: &mut Console<'_>) -> std::result::Result<Reply, Failure> {
+    json::reply(skip_confirm, console)
+}
+
+/// Execute the uninstall command.
+///
+/// # Arguments
+///
+/// * `skip_confirm` - If `true`, skip the interactive confirmation prompt
+///   (equivalent to the `-y` / `--yes` flag).
+///
+/// # Steps
+///
+/// 1. Find the running binary and the global skill installations, grouped by
+///    physical directory ([`plan`])
+/// 2. Show what will be removed and what will be kept
+/// 3. Ask the user for confirmation (unless `--yes`), on a terminal or a pipe
+/// 4. Remove each global skill directory once (non-fatal: a refusal —
+///    symlink, stray file, no `SKILL.md` — only warns, the uninstall
+///    continues), the binary, and its directory when empty ([`remove`])
+///
+/// # Errors
+///
+/// Returns `Error::Uninstall` for all uninstall-specific failures.
+pub fn execute(skip_confirm: bool) -> Result<()> {
+    let plan = plan()?;
+    show_plan(&plan);
+    if !skip_confirm && !confirmed()? {
+        show_cancelled();
+        return Ok(());
+    }
+    remove(&plan, delete_running_binary).binary.map(drop)
+}
+
+/// Ask [`QUESTION`] on stderr and read the answer from stdin, a terminal or
+/// not.
+///
+/// # Errors
+///
+/// [`Error::Uninstall`] when the question cannot be written or the answer
+/// read.
+fn confirmed() -> Result<bool> {
+    print_line("");
+    confirm(&format!("  {} ", yellow(&format!("? {QUESTION} [y/N]"))))
+        .map_err(|e| Error::Uninstall(e.to_string()))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

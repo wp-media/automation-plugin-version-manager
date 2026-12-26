@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "ok": true,
+  "version": "<APVM-VERSION>",
+  "binary": "<HOME>/.apvm/bin/apvm",
+  "bin_dir_removed": true,
+  "config_dir_kept": "<HOME>/.apvm",
+  "skills": [
+    {
+      "targets": [
+        "claude"
+      ],
+      "path": "<HOME>/.claude/skills/apvm-cli",
+      "outcome": "removed",
+      "error": null
+    },
+    {
+      "targets": [
+        "agents"
+      ],
+      "path": "<HOME>/.agents/skills/apvm-cli",
+      "outcome": "removed",
+      "error": null
+    }
+  ],
+  "error": null,
+  "notices": [
+    {
+      "kind": "hint",
+      "message": "To clean up PATH entries from your shell config, remove any line containing \".apvm/bin\" from your shell profile (e.g. ~/.zshrc). This is optional — leftover entries are completely harmless."
+    }
+  ]
+}
