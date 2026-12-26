@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "group": {
+    "id": "new",
+    "sites": [
+      "blog",
+      "shop"
+    ],
+    "notes": "both"
+  }
+}

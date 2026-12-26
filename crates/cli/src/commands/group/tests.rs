@@ -228,19 +228,22 @@ fn unset_accepts_notes_only() {
 }
 
 #[test]
-fn only_reads_take_json() {
-    assert!(parse(&["list", "--json"]).json());
-    assert!(parse(&["show", "qa", "--json"]).json());
-    assert!(!parse(&["list"]).json());
-    assert!(!parse(&["show", "qa"]).json());
-    // The others have no document of their own: `--json` must not reach them.
+fn every_command_takes_json() {
     for args in [
-        &["add", "qa", "--json"][..],
-        &["edit", "qa", "--notes", "n", "--json"],
-        &["remove", "qa", "--json"],
+        &["add", "qa"][..],
+        &["edit", "qa", "--notes", "n"],
+        &["list"],
+        &["show", "qa"],
+        &["remove", "qa"],
     ] {
         assert!(!parse(args).json(), "{args:?}");
+        assert!(parse(&[args, &["--json"]].concat()).json(), "{args:?}");
     }
+    // It is not one of the changes `edit` needs.
+    assert_eq!(
+        parse_error(&["edit", "qa", "--json"]),
+        Some(clap::error::ErrorKind::MissingRequiredArgument)
+    );
 }
 
 /// The long flags of `apvm group <command>`, as clap defines them.
@@ -257,11 +260,14 @@ fn long_flags(command: &str) -> Vec<String> {
 #[test]
 fn the_flags_are_exactly_those_the_commands_handle() {
     // A new flag fails here until it is handled (and documented).
-    assert_eq!(long_flags("add"), ["notes"]);
-    assert_eq!(long_flags("edit"), ["add", "remove", "notes", "unset"]);
+    assert_eq!(long_flags("add"), ["notes", "json"]);
+    assert_eq!(
+        long_flags("edit"),
+        ["add", "remove", "notes", "unset", "json"]
+    );
     assert_eq!(long_flags("list"), ["json"]);
     assert_eq!(long_flags("show"), ["json"]);
-    assert_eq!(long_flags("remove"), ["yes"]);
+    assert_eq!(long_flags("remove"), ["yes", "json"]);
 }
 
 // ── pure helpers ─────────────────────────────────────────────────────────
@@ -886,6 +892,122 @@ fn remove_ignores_changes_elsewhere_while_confirming() {
     assert!(result.is_ok(), "{result:?}");
     assert!(inventory.group("qa").is_none());
     assert!(inventory.group("late").is_some(), "the other edit is kept");
+}
+
+// ── the `--json` documents of the changes ────────────────────────────────
+
+/// The record of `id` as `group show --json` prints it.
+fn shown(fixture: &Fixture, id: &str) -> serde_json::Value {
+    fixture.ok(&["show", id, "--json"]).document()["group"].clone()
+}
+
+#[test]
+fn add_json_holds_the_saved_group() {
+    let fixture = Fixture::with(&sample());
+    let args = [
+        "add",
+        "web",
+        "blog,shop",
+        "blog",
+        "--notes",
+        "front",
+        "--json",
+    ];
+    let recorder = fixture.ok(&args);
+    assert_eq!(
+        recorder.document(),
+        serde_json::json!({"schema": 1,
+            "group": {"id": "web", "sites": ["blog", "shop"], "notes": "front"}})
+    );
+    assert_eq!(recorder.document()["group"], shown(&fixture, "web"));
+    assert_eq!(recorder.err, "");
+}
+
+#[test]
+fn edit_json_holds_the_saved_group_and_what_changed() {
+    let fixture = Fixture::with(&sample());
+    let args = [
+        "edit", "qa", "--add", "blog", "--remove", "shop", "--notes", "n", "--json",
+    ];
+    let recorder = fixture.ok(&args);
+    // As the text names them, the members first.
+    assert_eq!(
+        recorder.document(),
+        serde_json::json!({"schema": 1, "changed": ["sites", "notes"], "added": ["blog"],
+            "removed": ["shop"],
+            "group": {"id": "qa", "sites": ["api", "blog"], "notes": "n"}})
+    );
+    assert_eq!(recorder.document()["group"], shown(&fixture, "qa"));
+    assert_eq!(recorder.err, "");
+}
+
+#[test]
+fn edit_json_without_a_real_change_names_none() {
+    let fixture = Fixture::with(&sample());
+    let before = fixture.bytes();
+    let args = ["edit", "qa", "--add", "shop", "--remove", "blog", "--json"];
+    assert_eq!(
+        fixture.ok(&args).document(),
+        serde_json::json!({"schema": 1, "changed": [], "added": [], "removed": [],
+            "group": {"id": "qa", "sites": ["shop", "api"]}})
+    );
+    assert_eq!(fixture.bytes(), before);
+}
+
+#[test]
+fn remove_json_says_what_went_and_what_it_listed() {
+    // -y, or a yes: the question is asked, and not in the document.
+    for (args, answer) in [
+        (&["remove", "qa", "-y", "--json"][..], None),
+        (&["remove", "qa", "--json"], Some(true)),
+    ] {
+        let fixture = Fixture::with(&sample());
+        let (result, recorder) = fixture.run(args, answer);
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            recorder.document(),
+            serde_json::json!({"schema": 1,
+                "removed": {"group": "qa", "sites": ["shop", "api"]}})
+        );
+        assert_eq!(recorder.err, "");
+        assert_eq!(recorder.asked.len(), usize::from(answer.is_some()));
+        assert!(fixture.load().group("qa").is_none());
+    }
+}
+
+#[test]
+fn remove_json_declined_is_aborted() {
+    let fixture = Fixture::with(&sample());
+    let before = fixture.bytes();
+    let (result, recorder) = fixture.run(&["remove", "qa", "--json"], Some(false));
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        recorder.document(),
+        serde_json::json!({"schema": 1, "operation": "group remove", "aborted": true, "ok": true})
+    );
+    assert_eq!(recorder.err, "Aborted. Nothing changed.\n");
+    assert_eq!(fixture.bytes(), before);
+}
+
+#[test]
+fn json_failures_of_the_changes_are_one_error_document() {
+    let fixture = Fixture::with(&sample());
+    for (args, code) in [
+        (&["add", "qa", "--json"][..], "invalid_input"),
+        (&["add", "web", "nope", "--json"], "invalid_input"),
+        (&["edit", "nope", "--notes", "n", "--json"], "invalid_input"),
+        (
+            &["edit", "qa", "--add", "api", "--remove", "api", "--json"],
+            "invalid_input",
+        ),
+        (&["remove", "nope", "-y", "--json"], "invalid_input"),
+        // Nobody to ask.
+        (&["remove", "qa", "--json"], "confirmation_required"),
+    ] {
+        let (failure, recorder) = fixture.fails(args);
+        assert_eq!(failure.code(), code, "{args:?}");
+        assert_eq!(recorder.document()["error"]["code"], code, "{args:?}");
+    }
 }
 
 // ── site removal ─────────────────────────────────────────────────────────

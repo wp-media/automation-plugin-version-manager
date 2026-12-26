@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "changed": [
+    "sites",
+    "notes"
+  ],
+  "added": [
+    "docs"
+  ],
+  "removed": [
+    "shop"
+  ],
+  "group": {
+    "id": "all",
+    "sites": [
+      "blog",
+      "docs"
+    ],
+    "notes": "two"
+  }
+}

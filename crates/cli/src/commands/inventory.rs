@@ -18,8 +18,8 @@
 //! - [`field_table`]: the one-table field pattern (each command declares its
 //!   settings once; applying, clearing, conflicts, reports and the locked
 //!   change derive from it).
-//! - [`remove_confirmed`], [`removal::remove_or_decline`]: removals that ask
-//!   first and re-check what was confirmed under the lock.
+//! - [`removal::remove_or_decline`]: a removal that asks first and re-checks
+//!   what was confirmed under the lock.
 //! - [`error_document`], [`aborted_document`]: the `--json` documents of a
 //!   failure and of a declined question ([`show_aborted`] prints it).
 //!
@@ -42,7 +42,7 @@ use crate::status::{warn_line, yellow};
 pub mod field_table;
 pub mod removal;
 
-pub use removal::{ABORTED, Removal, remove_confirmed};
+pub use removal::{ABORTED, Removal};
 
 /// Version of every `--json` document (`"schema": 1`, plan §5.1).
 pub const JSON_SCHEMA: u32 = 1;

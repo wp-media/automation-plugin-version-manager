@@ -4,11 +4,12 @@
 //! keeps the sites themselves.
 //!
 //! ```text
-//! apvm group add <ID> [<SITE>…] [--notes <TEXT>]
+//! apvm group add <ID> [<SITE>…] [--notes <TEXT>] [--json]
 //! apvm group edit <ID> [--add <SITE>]… [--remove <SITE>]… [--notes <TEXT>] [--unset notes]
+//!                 [--json]
 //! apvm group list [--json]
 //! apvm group show <ID> [--json]
-//! apvm group remove <ID> [-y]
+//! apvm group remove <ID> [-y] [--json]
 //! ```
 //!
 //! Sites are named by id, repeatable and comma-separated, and must exist:
@@ -19,13 +20,17 @@
 //! save), so concurrent edits all land; a refused change writes nothing.
 //! Removing a site (`apvm site remove`, `apvm server remove --cascade`)
 //! takes it out of every group in the same change.
+//!
+//! With `--json` each run prints one document: the command its own
+//! ([`render`]), and [`GroupArgs::run`] that of a failure.
 
 use std::path::Path;
 
 use super::inventory::field_table::{self, Change, TableField};
+use super::inventory::removal::remove_or_decline;
 use super::inventory::{
     Console, Failure, HINT, Removal, count, load, name_flags, not_found, print_json_failure,
-    quoted_ids, remove_confirmed,
+    quoted_ids, show_aborted,
 };
 use apvm_sites::inventory::io;
 use apvm_sites::{EntityKind, Group, Inventory};
@@ -94,6 +99,9 @@ struct AddArgs {
     /// Optional settings.
     #[command(flatten)]
     flags: GroupFlags,
+    /// Print the group as JSON
+    #[arg(long)]
+    json: bool,
 }
 
 /// Arguments for `apvm group edit`: at least one change.
@@ -127,6 +135,9 @@ struct EditArgs {
         value_parser = fields::unset_parser()
     )]
     unset: Vec<Field>,
+    /// Print the group and what changed as JSON
+    #[arg(long)]
+    json: bool,
 }
 
 /// Arguments for `apvm group list`.
@@ -155,6 +166,9 @@ struct RemoveArgs {
     /// Skip the confirmation prompt (required when stdin is not a terminal)
     #[arg(short = 'y', long = "yes")]
     yes: bool,
+    /// Print what was removed as JSON
+    #[arg(long)]
+    json: bool,
 }
 
 impl AddArgs {
@@ -162,7 +176,12 @@ impl AddArgs {
     /// the sites in the order named, each once.
     #[deny(unused_variables)]
     fn to_group(&self) -> Group {
-        let Self { id, sites, flags } = self;
+        let Self {
+            id,
+            sites,
+            flags,
+            json: _,
+        } = self;
         let group = Group::new(id.clone(), distinct(sites));
         field_table::apply(&group, &flags.settings(), &[])
     }
@@ -200,9 +219,11 @@ impl GroupArgs {
     /// Whether the user asked for JSON output.
     pub fn json(&self) -> bool {
         match &self.action {
+            GroupAction::Add(args) => args.json,
+            GroupAction::Edit(args) => args.json,
             GroupAction::List(args) => args.json,
             GroupAction::Show(args) => args.json,
-            GroupAction::Add(_) | GroupAction::Edit(_) | GroupAction::Remove(_) => false,
+            GroupAction::Remove(args) => args.json,
         }
     }
 }
@@ -224,7 +245,11 @@ fn add(path: &Path, args: &AddArgs, console: &mut Console<'_>) -> Result<(), Fai
         ensure_sites(inventory, &group.sites)?;
         inventory.update_group(group.clone()).map_err(refused)
     })?;
-    console.print(&added_text(&group));
+    if args.json {
+        console.show(&render::show_view(&group, true)?, true);
+    } else {
+        console.print(&added_text(&group));
+    }
     Ok(())
 }
 
@@ -262,7 +287,14 @@ fn edit(path: &Path, args: &EditArgs, console: &mut Console<'_>) -> Result<(), F
         }
         Ok::<_, Failure>((before, after, members))
     })?;
-    console.print(&edit_report(&args.id, &before, &after, &members));
+    if args.json {
+        let changed = changed_names(&before, &after, &members);
+        let (added, removed) = (&members.added, &members.removed);
+        let document = render::edited_json(&after, &changed, added, removed)?;
+        console.show(&document, true);
+    } else {
+        console.print(&edit_report(&args.id, &before, &after, &members));
+    }
     Ok(())
 }
 
@@ -325,8 +357,28 @@ impl Membership {
 /// settings.
 const SITES_CHANGE: &str = "sites";
 
-/// What an edit reports: `sites` when the members changed, then the
-/// changed settings in field order, then which sites joined and left.
+/// What an edit changed: [`SITES_CHANGE`] when the members did, then the
+/// settings, as `--unset` names them and in field order.
+///
+/// # Arguments
+///
+/// * `before` - The group before the edit
+/// * `after` - The group as saved
+/// * `members` - How the members changed
+fn changed_names(before: &Group, after: &Group, members: &Membership) -> Vec<&'static str> {
+    let settings = field_table::changed(before, after)
+        .into_iter()
+        .map(TableField::name);
+    members
+        .changed()
+        .then_some(SITES_CHANGE)
+        .into_iter()
+        .chain(settings)
+        .collect()
+}
+
+/// What an edit reports: what changed ([`changed_names`]), then which sites
+/// joined and left.
 ///
 /// # Arguments
 ///
@@ -335,19 +387,10 @@ const SITES_CHANGE: &str = "sites";
 /// * `after` - The group as saved
 /// * `members` - How the members changed
 fn edit_report(id: &str, before: &Group, after: &Group, members: &Membership) -> String {
-    let settings = field_table::changed(before, after)
-        .into_iter()
-        .map(TableField::name);
-    let names: Vec<&str> = members
-        .changed()
-        .then_some(SITES_CHANGE)
-        .into_iter()
-        .chain(settings)
-        .collect();
     let mut text = field_table::names_line(
         &format!("Updated group '{id}'"),
         &format!("Group '{id}' is unchanged."),
-        &names,
+        &changed_names(before, after, members),
     );
     text.push_str(&sites_line("Added", "to", &members.added));
     text.push_str(&sites_line("Removed", "from", &members.removed));
@@ -443,8 +486,10 @@ fn show(path: &Path, args: &ShowArgs, console: &mut Console<'_>) -> Result<(), F
 /// `apvm group remove`: confirm (unless `-y`), then remove the group,
 /// refusing when it changed in between. Its sites stay.
 fn remove(path: &Path, args: &RemoveArgs, console: &mut Console<'_>) -> Result<(), Failure> {
-    if let Some(group) = remove_confirmed(path, args, args.yes, console)? {
-        console.print(&removed_text(&group));
+    match remove_or_decline(path, args, args.yes, console)? {
+        None => show_aborted("group remove", args.json, console)?,
+        Some(group) if args.json => console.show(&render::removed_json(&group)?, true),
+        Some(group) => console.print(&removed_text(&group)),
     }
     Ok(())
 }
