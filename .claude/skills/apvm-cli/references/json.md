@@ -133,6 +133,7 @@ The key is absent when there are none.
 | `relative_path` | `server add`, `edit`, `defaults` | a path that depends on the current directory was saved |
 | `mirror_root_deprecated` | `site add`, `edit`, `show`, `wp ownership` | `mirror-root` acts as `mirror` |
 | `saved_untested` | `server add`, `site add` | saved although its test failed |
+| `host_key_trusted` | `server add`, `site add` | ssh trusted a new host key, and recorded it unless it says otherwise; only in an `error` document, as others have it in `test` |
 | `inventory_read_only` | `server`, `site`, `group`, `wp` | the inventory is from a newer apvm |
 | `lock_holder` | `site unlock` | who held the lock shown, when `holder` does not say it |
 | `run_log` | `wp` commands with a dry run | path of the log of a run that failed before its report |

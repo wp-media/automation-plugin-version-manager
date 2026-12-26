@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "ok": true,
+  "added": true,
+  "server": {
+    "id": "new",
+    "host": "new.example.test",
+    "sites": []
+  },
+  "test": null
+}

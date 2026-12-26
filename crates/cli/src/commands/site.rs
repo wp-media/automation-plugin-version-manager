@@ -536,6 +536,7 @@ async fn test_new_site(
         EntityKind::Site,
         &site.id,
     )
+    .map(drop)
 }
 
 /// `apvm site test`: probe the selected sites, at most `-j` at a time,

@@ -82,7 +82,6 @@ const NEEDS_NETWORK: [&str; 1] = ["update"];
 /// line when its field appears (the sample fails until then); none may be
 /// left in a release.
 pub const MISSING_FIELDS: &[(&str, &str)] = &[
-    ("server defaults", "changed"),
     ("wp install", "packages"),
     ("wp install", "source"),
     ("wp install", "build"),

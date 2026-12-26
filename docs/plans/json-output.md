@@ -130,7 +130,7 @@ What they print as text or on stderr that their document **lacks**:
 
 Every document starts with `"schema": 1`. `null` = not applicable; new documents always have every key, unless said below; the existing `wp` documents omit some and inventory records their unset fields, so readers treat a missing key as `null`. `Note` = `{"kind","message"}`; `Error` = `{"code","message","problems"}`.
 
-**Any** document, success, failure or aborted, may end with `notices: [Note]`, present only when there is something to say, so today's documents do not change otherwise. Kinds: `version_ignored`, `variants_ignored`, `output_ignored`, `build` (a builder's warning), `reference` (resolved, but no build finished; the text is the exact `Reference:` line without its label, with its `(local: …)`/`(repo: …)` suffix), `unknown_token_prefix`, `relative_path`, `mirror_root_deprecated`, `saved_untested`, `inventory_read_only`, `lock_holder`, `run_log` (path of a run that failed before its report), `run_log_unavailable`, `run_log_incomplete`, `outside_git`, `config_exposed` (other users may read the stored token), `targets`, `package_symlinks`, `package_several_plugin_files`, `package_ambiguous_variant`, `hint` (what to do next). A `wp` report holds its warnings in `warnings`; `version_ignored`, `targets` and `package_*` are notices only without a report.
+**Any** document, success, failure or aborted, may end with `notices: [Note]`, present only when there is something to say, so today's documents do not change otherwise. Kinds: `version_ignored`, `variants_ignored`, `output_ignored`, `build` (a builder's warning), `reference` (resolved, but no build finished; the text is the exact `Reference:` line without its label, with its `(local: …)`/`(repo: …)` suffix), `unknown_token_prefix`, `relative_path`, `mirror_root_deprecated`, `saved_untested`, `host_key_trusted` (`add` ended in an `error` document, which has no `test`), `inventory_read_only`, `lock_holder`, `run_log` (path of a run that failed before its report), `run_log_unavailable`, `run_log_incomplete`, `outside_git`, `config_exposed` (other users may read the stored token), `targets`, `package_symlinks`, `package_several_plugin_files`, `package_ambiguous_variant`, `hint` (what to do next). A `wp` report holds its warnings in `warnings`; `version_ignored`, `targets` and `package_*` are notices only without a report.
 
 ```text
 error        {error: {code, message, problems: [{location, message}]}}
@@ -420,7 +420,9 @@ Done: §5, in `tests/cli_json/`. What later phases need:
 ### J4.3 — `site add|edit|remove`
 - **Files:** `commands/site.rs`, `site/render.rs`, `site/tests.rs`, `tests/cli_json/site.rs`.
 - **Do:** as J4.2, plus `joined`; include `groups` in `changed` when a group was joined, as the text does.
-- **One document per run:** as J4.2, with `sites_hints`.
+- **One document per run:** `add` calls `remote::save_tested` as `server add` does, with a `SiteResult::report` (`sites_text`, `sites_hints`): it asks, saves and tells each notice. `save_anyway` is then private.
+- **Order:** `add` and `edit` print their result before `warn_deprecated`: keep that `2>&1` order in text, but with `--json` tell the notice before the document.
+- **`groups`** of the record come from the saved inventory (`update_tracked`), in its order, never from `joined`, which is in the order named.
 
 ### J4.4 — `site unlock`
 - **Files:** `site/unlock.rs`, `site/unlock/tests.rs`, `commands/site.rs` (`json()`), `tests/cli_json/site.rs`.

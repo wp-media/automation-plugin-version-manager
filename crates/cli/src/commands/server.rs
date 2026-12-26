@@ -6,11 +6,12 @@
 //! apvm server defaults [SSH flags] [--ssh-binary …] [--unset <FIELD>]… [--json]
 //!                                                   # no change flags: show
 //! apvm server add <ID> --host <HOST> [SSH flags] [--name …] [--notes …]
-//!                 [--no-test | --trust-new-host-key]
+//!                 [--no-test | --trust-new-host-key] [--json]
 //! apvm server edit <ID> [--host …] [SSH flags] [--name …] [--notes …] [--unset <FIELD>]…
+//!                  [--json]
 //! apvm server list [--json]
 //! apvm server show <ID> [--json]
-//! apvm server remove <ID> [--cascade] [-y]
+//! apvm server remove <ID> [--cascade] [-y] [--json]
 //! apvm server test <ID>… [--trust-new-host-key] [--json]
 //!
 //! SSH flags: --user --port --key --connect-timeout --jump --known-hosts
@@ -27,23 +28,29 @@
 //! `add` runs it before saving (unless `--no-test`) and, when it fails,
 //! asks whether to save anyway; without a terminal to ask on it saves
 //! nothing. `test` exits 1 when any server failed.
+//!
+//! With `--json` each run prints one document ([`render`]): the command its
+//! own, also when `add` does not save a server whose test failed
+//! ([`Failure::TestFailed`]), and [`ServerArgs::run`] that of any other
+//! failure. Notices are told before the document that ends with them.
 
 use std::num::NonZeroUsize;
 use std::path::Path;
 
 use super::inventory::field_table::{self, Change};
+use super::inventory::removal::remove_or_decline;
 use super::inventory::{
     Console, Failure, HINT, Removal, Terminal, count, load, name_flags, not_found,
-    print_json_failure, quoted_ids, remove_confirmed,
+    print_json_failure, quoted_ids, show_aborted,
 };
 use super::remote;
 use super::remote::render::{ServerResult, servers_hints, servers_json, servers_text};
 use super::remote::{
-    DEFAULT_JOBS, LocalFuture, Remote, SshRemote, host_keys, save_anyway, writable,
+    DEFAULT_JOBS, LocalFuture, Remote, ServerCheck, SshRemote, host_keys, save_tested, writable,
 };
 use apvm_sites::inventory::io;
 use apvm_sites::ops::runner::fan_out;
-use apvm_sites::{Defaults, EntityKind, Inventory, Server, ServerRemoval};
+use apvm_sites::{EntityKind, Inventory, ResolvedServer, Server, ServerRemoval};
 use clap::{ArgGroup, Args, Subcommand};
 use fields::{Field, Record, Scope, Setting};
 
@@ -210,6 +217,9 @@ struct AddArgs {
     /// (check its fingerprint first)
     #[arg(long)]
     trust_new_host_key: bool,
+    /// Print the server and its test as JSON
+    #[arg(long)]
+    json: bool,
 }
 
 /// Arguments for `apvm server test`.
@@ -261,6 +271,9 @@ struct EditArgs {
         value_parser = fields::unset_parser(Scope::Server)
     )]
     unset: Vec<Field>,
+    /// Print the server and what changed as JSON
+    #[arg(long)]
+    json: bool,
 }
 
 /// Arguments for `apvm server defaults`.
@@ -335,6 +348,9 @@ struct RemoveArgs {
     /// Skip the confirmation prompt (required when stdin is not a terminal)
     #[arg(short = 'y', long = "yes")]
     yes: bool,
+    /// Print what was removed as JSON
+    #[arg(long)]
+    json: bool,
 }
 
 impl AddArgs {
@@ -349,6 +365,7 @@ impl AddArgs {
             text,
             no_test: _,
             trust_new_host_key: _,
+            json: _,
         } = self;
         let settings = [ssh.settings(), text.settings()].concat();
         fields::apply(&Server::new(id.clone(), host.clone()), &settings, &[])
@@ -366,6 +383,7 @@ impl EditArgs {
             ssh,
             text,
             unset: _,
+            json: _,
         } = self;
         let host = host.clone().map(Setting::Host);
         host.into_iter()
@@ -453,10 +471,12 @@ impl ServerArgs {
     pub fn json(&self) -> bool {
         match &self.action {
             ServerAction::Defaults(args) => args.json,
+            ServerAction::Add(args) => args.json,
+            ServerAction::Edit(args) => args.json,
             ServerAction::List(args) => args.json,
             ServerAction::Show(args) => args.json,
+            ServerAction::Remove(args) => args.json,
             ServerAction::Test(args) => args.json,
-            ServerAction::Add(_) | ServerAction::Edit(_) | ServerAction::Remove(_) => false,
         }
     }
 }
@@ -466,7 +486,9 @@ fn defaults(path: &Path, args: &DefaultsArgs, console: &mut Console<'_>) -> Resu
     let settings = args.settings();
     if settings.is_empty() && args.unset.is_empty() {
         let inventory = load(path, console)?;
-        return print_defaults(inventory.defaults(), args.json, console);
+        let view = render::defaults_view(inventory.defaults(), args.json)?;
+        console.show(&view, args.json);
+        return Ok(());
     }
     let (before, after) = Change::new(Scope::Defaults, &settings, &args.unset)?.save(
         path,
@@ -474,11 +496,12 @@ fn defaults(path: &Path, args: &DefaultsArgs, console: &mut Console<'_>) -> Resu
         |inventory, defaults| inventory.set_defaults(defaults),
     )?;
     warn_relative(Some(&before), &after, console);
-    if args.json {
-        return print_defaults(&after, true, console);
-    }
     let changed = fields::changed(&before, &after);
-    console.print(&change_line(DEFAULTS_UPDATED, DEFAULTS_UNCHANGED, &changed));
+    if args.json {
+        console.show(&render::changed_defaults_json(&after, &changed)?, true);
+    } else {
+        console.print(&change_line(DEFAULTS_UPDATED, DEFAULTS_UNCHANGED, &changed));
+    }
     Ok(())
 }
 
@@ -487,16 +510,6 @@ const DEFAULTS_UPDATED: &str = "Updated the SSH defaults";
 
 /// What `server defaults` reports when a change changed nothing.
 const DEFAULTS_UNCHANGED: &str = "The SSH defaults are unchanged.";
-
-/// Print the defaults as text or JSON.
-fn print_defaults(
-    defaults: &Defaults,
-    json: bool,
-    console: &mut Console<'_>,
-) -> Result<(), Failure> {
-    console.show(&render::defaults_view(defaults, json)?, json);
-    Ok(())
-}
 
 /// `apvm server add`: test SSH (unless `--no-test`), then save the
 /// server.
@@ -507,62 +520,87 @@ async fn add(
     remote: &dyn Remote,
 ) -> Result<(), Failure> {
     let server = args.to_server();
-    if !args.no_test {
-        test_new_server(path, args, &server, console, remote).await?;
-    }
-    io::update(path, |inventory| {
-        inventory
-            .add_server(server.clone())
-            .map_err(|error| name_flags(error, &fields::flag_map(Scope::Server)))
-    })?;
+    let test = if args.no_test {
+        None
+    } else {
+        Some(test_new_server(path, args, &server, console, remote).await?)
+    };
+    let result = test.as_ref().map(NewServerTest::result);
+    // The inventory as saved, so the document cannot show another
+    // process's later edit.
+    let save = || io::update_tracked(path, |inventory| insert(inventory, &server));
+    let saved = match &result {
+        None => save()?,
+        Some(result) => {
+            let not_added = || render::added_json(&server, None, Some(result));
+            save_tested(&result.report(), args.json, console, not_added, save)?
+        }
+    };
     warn_relative(None, &server, console);
-    console.print(&format!("Added server '{}'.\n", args.id));
+    if args.json {
+        let document = render::added_json(&server, Some(&saved.inventory), result.as_ref())?;
+        console.show(&document, true);
+    } else {
+        console.print(&format!("Added server '{}'.\n", args.id));
+    }
     Ok(())
 }
 
+/// Add the new `server` to `inventory`; a refusal names the flags typed.
+fn insert(inventory: &mut Inventory, server: &Server) -> Result<(), Failure> {
+    inventory
+        .add_server(server.clone())
+        .map_err(|error| name_flags(error, &fields::flag_map(Scope::Server)))
+}
+
+/// The connection test of a server that `add` has not saved yet.
+struct NewServerTest {
+    /// The server as the inventory would hold it.
+    server: ResolvedServer,
+    /// What the test found.
+    check: ServerCheck,
+}
+
+impl NewServerTest {
+    /// The test, for its report.
+    fn result(&self) -> ServerResult<'_> {
+        ServerResult {
+            server: &self.server,
+            check: &self.check,
+            adding: true,
+        }
+    }
+}
+
 /// Test the server `add` is about to save, as the inventory would hold it
-/// (the record is checked first, so a refusal costs no connection), print
-/// the report, and decide whether to save.
+/// (the record is checked first, so a refusal costs no connection).
 ///
 /// # Arguments
 ///
 /// * `path` - The inventory file
 /// * `args` - The `add` flags
 /// * `server` - The new record
-/// * `console` - Where the report and the question go
+/// * `console` - Where the inventory's notices go
 /// * `remote` - How the server is reached
 ///
 /// # Errors
 ///
-/// The record's or the inventory's refusal; [`Failure::TestFailed`] when
-/// the test failed and the server is not to be saved.
+/// The record's or the inventory's refusal. A failed test is not one: it
+/// is in the result.
 async fn test_new_server(
     path: &Path,
     args: &AddArgs,
     server: &Server,
     console: &mut Console<'_>,
     remote: &dyn Remote,
-) -> Result<(), Failure> {
+) -> Result<NewServerTest, Failure> {
     let mut inventory = writable(load(path, console)?)?;
-    inventory
-        .add_server(server.clone())
-        .map_err(|error| name_flags(error, &fields::flag_map(Scope::Server)))?;
-    let resolved = inventory.resolve_server(&server.id)?;
+    insert(&mut inventory, server)?;
+    let server = inventory.resolve_server(&server.id)?;
     let check = remote
-        .test_server(&resolved, host_keys(args.trust_new_host_key))
+        .test_server(&server, host_keys(args.trust_new_host_key))
         .await;
-    let result = ServerResult {
-        server: &resolved,
-        check: &check,
-        adding: true,
-    };
-    console.print(&servers_text(&[result]));
-    save_anyway(
-        console,
-        check.outcome.as_ref().err(),
-        EntityKind::Server,
-        &server.id,
-    )
+    Ok(NewServerTest { server, check })
 }
 
 /// `apvm server test`: test each server named (repeats once), in the
@@ -640,20 +678,29 @@ fn failed_tests(results: &[ServerResult<'_>]) -> Result<(), Failure> {
 fn edit(path: &Path, args: &EditArgs, console: &mut Console<'_>) -> Result<(), Failure> {
     let settings = args.settings();
     let change = Change::new(Scope::Server, &settings, &args.unset)?;
-    let (before, after) = change.save(
-        path,
-        |inventory| {
-            let server = inventory.server(&args.id).cloned();
-            server.ok_or_else(|| not_found(EntityKind::Server, &args.id))
-        },
-        |inventory, server| inventory.update_server(server),
-    )?;
-    warn_relative(Some(&before), &after, console);
-    console.print(&change_line(
-        &format!("Updated server '{}'", args.id),
-        &format!("Server '{}' is unchanged.", args.id),
-        &fields::changed(&before, &after),
-    ));
+    let saved = io::update_tracked(path, |inventory| {
+        change.apply_to(
+            inventory,
+            |inventory| {
+                let server = inventory.server(&args.id).cloned();
+                server.ok_or_else(|| not_found(EntityKind::Server, &args.id))
+            },
+            |inventory, server| inventory.update_server(server),
+        )
+    })?;
+    let (before, after) = &saved.value;
+    warn_relative(Some(before), after, console);
+    let changed = fields::changed(before, after);
+    if args.json {
+        let document = render::edited_json(after, &saved.inventory, &changed)?;
+        console.show(&document, true);
+    } else {
+        console.print(&change_line(
+            &format!("Updated server '{}'", args.id),
+            &format!("Server '{}' is unchanged.", args.id),
+            &changed,
+        ));
+    }
     Ok(())
 }
 
@@ -688,8 +735,10 @@ fn show(path: &Path, args: &ShowArgs, console: &mut Console<'_>) -> Result<(), F
 /// `apvm server remove`: confirm what will go (unless `-y`), then remove
 /// it, refusing when it changed in between.
 fn remove(path: &Path, args: &RemoveArgs, console: &mut Console<'_>) -> Result<(), Failure> {
-    if let Some(removal) = remove_confirmed(path, args, args.yes, console)? {
-        console.print(&removed_text(&removal));
+    match remove_or_decline(path, args, args.yes, console)? {
+        None => show_aborted("server remove", args.json, console)?,
+        Some(removal) if args.json => console.show(&render::removed_json(&removal)?, true),
+        Some(removal) => console.print(&removed_text(&removal)),
     }
     Ok(())
 }

@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "removed": {
+    "server": "qa",
+    "sites": [
+      "shop",
+      "blog"
+    ],
+    "groups": [
+      "all"
+    ]
+  }
+}

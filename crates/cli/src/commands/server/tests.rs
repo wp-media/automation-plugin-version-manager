@@ -4,13 +4,16 @@
 
 use std::path::PathBuf;
 
-use apvm_sites::{Group, Inventory, Site, SshSettings};
+use apvm_sites::remote::HostKeyPolicy;
+use apvm_sites::{Defaults, Group, Inventory, ResolvedSite, Site, SshSettings};
 use clap::{ArgAction, CommandFactory, Parser};
 use tempfile::TempDir;
 
 use super::*;
 use crate::commands::inventory::Recorder;
+use crate::commands::remote::SiteCheck;
 use crate::commands::remote::tests::{FakeRemote, block_on};
+use crate::commands::site::unlock::SiteLocks;
 
 /// A temporary directory holding the inventory under test, and the fake
 /// servers commands connect to.
@@ -233,19 +236,24 @@ fn numbers_out_of_their_type_are_argument_errors() {
 }
 
 #[test]
-fn only_reads_and_defaults_take_json() {
-    assert!(parse(&["list", "--json"]).json());
-    assert!(parse(&["show", "a", "--json"]).json());
-    assert!(parse(&["defaults", "--json"]).json());
-    assert!(!parse(&["list"]).json());
-    // The others have no document of their own: `--json` must not reach them.
+fn every_command_takes_json() {
     for args in [
-        &["add", "a", "--host", "h", "--json"][..],
-        &["edit", "a", "--name", "n", "--json"],
-        &["remove", "a", "--json"],
+        &["defaults"][..],
+        &["add", "a", "--host", "h"],
+        &["edit", "a", "--name", "n"],
+        &["list"],
+        &["show", "a"],
+        &["remove", "a"],
+        &["test", "a"],
     ] {
         assert!(!parse(args).json(), "{args:?}");
+        assert!(parse(&[args, &["--json"]].concat()).json(), "{args:?}");
     }
+    // It is not one of the changes `edit` needs.
+    assert_eq!(
+        parse_error(&["edit", "a", "--json"]),
+        Some(clap::error::ErrorKind::MissingRequiredArgument)
+    );
 }
 
 // ── pure helpers ─────────────────────────────────────────────────────────
@@ -661,8 +669,13 @@ fn defaults_with_json_print_the_result() {
     let doc: serde_json::Value = serde_json::from_str(&recorder.out).expect("JSON");
     assert_eq!(
         doc,
-        serde_json::json!({"schema": 1, "defaults": {"ssh": {"port": 2200}}})
+        serde_json::json!({"schema": 1, "defaults": {"ssh": {"port": 2200}}, "changed": ["port"]})
     );
+    // Asked for a change that changes nothing, unlike a plain `defaults`.
+    let recorder = fixture.ok(&["defaults", "--port", "2200", "--json"]);
+    assert_eq!(document(&recorder)["changed"], serde_json::json!([]));
+    let recorder = fixture.ok(&["defaults", "--json"]);
+    assert_eq!(document(&recorder).get("changed"), None);
 }
 
 #[test]
@@ -1590,4 +1603,370 @@ fn test_json_holds_a_refused_certificates_advice_once() {
     let message = hint["message"].as_str().expect("a message");
     assert!(message.contains(line) && message.contains("check the certificate"));
     assert_eq!(text.matches(&format!("  warn  {message}\n")).count(), 2);
+}
+
+// ── the `--json` documents of the changes ────────────────────────────────
+
+/// The one `--json` document on the output: a second one does not parse.
+#[track_caller]
+fn document(recorder: &Recorder) -> serde_json::Value {
+    serde_json::from_str(&recorder.out)
+        .unwrap_or_else(|error| panic!("not one document ({error}):\n{}", recorder.out))
+}
+
+/// The record of `id` as `server show --json` prints it.
+fn shown(fixture: &Fixture, id: &str) -> serde_json::Value {
+    document(&fixture.ok(&["show", id, "--json"]))["server"].clone()
+}
+
+/// `server add new … --json`, with a relative key path.
+const ADD_JSON: [&str; 7] = ["add", "new", "--host", "h", "--key", "keys/id", "--json"];
+
+/// A fixture whose server `new` fails its test, ssh having refused its host
+/// certificate and recorded its key: a report, advice and a key to tell.
+fn failing() -> Fixture {
+    let remote = FakeRemote::healthy()
+        .failing_server("new", unreachable())
+        .recording("h")
+        .refusing_certificate("Certificate invalid: expired");
+    Fixture::with(&sample()).reaching(remote)
+}
+
+/// The report of the failed test of [`failing`], as text mode prints it.
+fn failing_report() -> String {
+    let (_, recorder) = failing().run(&ADD_JSON[..6], None);
+    recorder.out
+}
+
+#[test]
+fn add_json_holds_the_saved_server_and_its_test() {
+    let fixture = Fixture::with(&sample());
+    let recorder = fixture.ok(&ADD_JSON);
+    let doc = document(&recorder);
+    assert_eq!((&doc["ok"], &doc["added"]), (&true.into(), &true.into()));
+    assert_eq!(doc["server"], shown(&fixture, "new"));
+    assert_eq!(doc["server"]["ssh"]["identity_file"], "keys/id");
+    // The test is the item `server test` prints for it.
+    let test = document(&fixture.ok(&["test", "new", "--json"]))["servers"][0].clone();
+    assert_eq!(doc["test"], test);
+    assert_eq!(
+        notice_kinds(&recorder.out),
+        Some(vec!["relative_path".to_string()])
+    );
+    // Nothing was asked, so stderr has the warning only, not the report.
+    assert_eq!(recorder.err.lines().count(), 1, "{}", recorder.err);
+    assert!(recorder.err.contains("is a relative path"));
+}
+
+#[test]
+fn add_json_without_a_test_has_a_null_one() {
+    let fixture = Fixture::empty();
+    let recorder = fixture.ok(&["add", "eu-1", "--host", "h", "--no-test", "--json"]);
+    assert_eq!(
+        document(&recorder),
+        serde_json::json!({"schema": 1, "ok": true, "added": true,
+            "server": {"id": "eu-1", "host": "h", "sites": []}, "test": null})
+    );
+    assert_eq!(recorder.err, "");
+    assert!(asked(&fixture).is_empty());
+}
+
+#[test]
+fn add_json_of_a_failed_test_that_is_not_saved_says_so_once() {
+    // Declined, or nobody to ask.
+    for answer in [Some(false), None] {
+        let fixture = failing();
+        let before = fixture.bytes();
+        let (result, recorder) = fixture.run(&ADD_JSON, answer);
+        assert_eq!(result.map_err(|f| f.code()), Err("ssh_unreachable"));
+        let doc = document(&recorder);
+        assert_eq!((&doc["ok"], &doc["added"]), (&false.into(), &false.into()));
+        assert_eq!(
+            doc["server"],
+            serde_json::json!({"id": "new", "host": "h", "ssh": {"identity_file": "keys/id"},
+                "sites": []})
+        );
+        assert_eq!(doc["test"]["error"]["code"], "ssh_unreachable");
+        assert_eq!(doc.get("error"), None, "its reason is in `test`");
+        // The certificate's advice, then what to do; no path was saved.
+        let messages: Vec<&str> = doc["notices"]
+            .as_array()
+            .expect("notices")
+            .iter()
+            .map(|note| note["message"].as_str().expect("a message"))
+            .collect();
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert!(messages[0].contains("Certificate invalid"), "{messages:?}");
+        assert!(messages[1].contains("--no-test"), "{messages:?}");
+        assert_eq!(recorder.err, failing_report(), "{answer:?}");
+        assert_eq!(fixture.bytes(), before, "nothing written for {answer:?}");
+    }
+}
+
+#[test]
+fn add_json_of_a_failed_test_saved_anyway_warns_in_the_order_told() {
+    let fixture = failing();
+    let command = parse(&ADD_JSON);
+    let mut recorder = Recorder::new();
+    let result = recorder.run(Some(true), |console| {
+        block_on(command.run(&fixture.path, console, &fixture.remote))
+    });
+    assert!(result.is_ok(), "{result:?}");
+    let doc = document(&recorder);
+    assert_eq!((&doc["ok"], &doc["added"]), (&true.into(), &true.into()));
+    assert_eq!(doc["test"]["ok"], false);
+    assert_eq!(doc["server"], shown(&fixture, "new"));
+    assert_eq!(
+        notice_kinds(&recorder.out),
+        Some(
+            ["hint", "saved_untested", "relative_path"]
+                .map(String::from)
+                .to_vec()
+        )
+    );
+    let warnings = recorder.err.strip_prefix(&failing_report());
+    assert_eq!(warnings.map(|text| text.lines().count()), Some(2));
+}
+
+#[test]
+fn add_json_shows_the_report_before_it_asks() {
+    let fixture = failing();
+    let command = parse(&ADD_JSON);
+    let told = std::cell::RefCell::new(String::new());
+    let mut out = |text: &str| told.borrow_mut().push_str(&format!("OUT {text}"));
+    let mut err = |text: &str| told.borrow_mut().push_str(text);
+    let mut ask = |_: &str| {
+        told.borrow_mut().push_str("ASKED\n");
+        Ok(Some(false))
+    };
+    let mut console = Console {
+        out: &mut out,
+        err: &mut err,
+        ask: &mut ask,
+        notices: Vec::new(),
+    };
+    let result = block_on(command.run(&fixture.path, &mut console, &fixture.remote));
+    assert!(result.is_err());
+    let expected = format!("{}ASKED\nOUT {{\n", failing_report());
+    let told = told.into_inner();
+    assert!(told.starts_with(&expected), "{told}");
+}
+
+#[test]
+fn add_json_failures_without_a_result_are_one_error_document() {
+    // Refused input, before any connection.
+    let fixture = Fixture::with(&sample());
+    let (_, recorder) = fixture.fails(&["add", "x", "--host", "h", "--port", "0", "--json"]);
+    let doc = document(&recorder);
+    assert_eq!(doc["error"]["problems"][0]["location"], "--port");
+    assert!(asked(&fixture).is_empty());
+
+    // The question fails, or another process takes the id during it. The
+    // advice and the key that ssh recorded are kept, in the report's words;
+    // nothing was saved, so nothing says it was.
+    for (fails, code) in [(true, "confirmation_required"), (false, "invalid_input")] {
+        let fixture = failing();
+        let command = parse(&ADD_JSON);
+        let mut recorder = Recorder::new();
+        let result = recorder.run_asking(
+            |_| {
+                if fails {
+                    return Err(std::io::Error::other("no tty"));
+                }
+                take_new(&fixture);
+                Ok(Some(true))
+            },
+            |console| block_on(command.run(&fixture.path, console, &fixture.remote)),
+        );
+        assert_eq!(result.map_err(|f| f.code()), Err(code));
+        let doc = document(&recorder);
+        assert_eq!(doc["error"]["code"], code);
+        assert_eq!(doc.get("added"), None);
+        let kinds = notice_kinds(&recorder.out).expect("notices");
+        assert_eq!(kinds[..2], ["hint", "host_key_trusted"], "{doc}");
+        assert!(!kinds.contains(&"saved_untested".to_string()), "{doc}");
+        let key = doc["notices"][1]["message"].as_str().expect("the key");
+        let report = failing_report();
+        assert!(report.contains(&format!("  host key  {key}\n")), "{key}");
+        // The report is on stderr, so the key is not told there again.
+        let after = recorder.err.strip_prefix(&report).expect("the report");
+        assert_eq!(after.lines().count(), usize::from(!fails), "{after}");
+        let host = fixture.load().server("new").map(|new| new.host.clone());
+        assert_eq!(host.as_deref(), (!fails).then_some("theirs"));
+    }
+}
+
+/// Another process adds a server `new` to the fixture's inventory.
+fn take_new(fixture: &Fixture) {
+    io::update(&fixture.path, |inventory| {
+        inventory.add_server(Server::new("new", "theirs"))
+    })
+    .expect("concurrent edit");
+}
+
+/// A healthy remote, while whose server is tested another process takes the
+/// id `new`: the save is refused after a passed test.
+struct Overtaken<'a>(&'a Fixture);
+
+impl Remote for Overtaken<'_> {
+    fn test_server<'a>(
+        &'a self,
+        server: &'a ResolvedServer,
+        keys: HostKeyPolicy,
+    ) -> LocalFuture<'a, ServerCheck> {
+        take_new(self.0);
+        self.0.remote.test_server(server, keys)
+    }
+
+    fn test_site<'a>(
+        &'a self,
+        site: &'a ResolvedSite,
+        keys: HostKeyPolicy,
+    ) -> LocalFuture<'a, SiteCheck> {
+        self.0.remote.test_site(site, keys)
+    }
+
+    fn site_locks(&self, inventory: Inventory) -> Result<Box<dyn SiteLocks>, Failure> {
+        self.0.remote.site_locks(inventory)
+    }
+}
+
+#[test]
+fn add_json_tells_a_trusted_key_when_the_save_after_a_passed_test_is_refused() {
+    for (remote, said) in [
+        (
+            FakeRemote::healthy().recording("h"),
+            "trusted the new key of h and recorded it in ~/.ssh/known_hosts",
+        ),
+        (
+            FakeRemote::healthy().not_saving_keys(),
+            "a new host key was trusted for this run only",
+        ),
+    ] {
+        let fixture = Fixture::with(&sample()).reaching(remote);
+        let args = [
+            "add",
+            "new",
+            "--host",
+            "h",
+            "--trust-new-host-key",
+            "--json",
+        ];
+        let command = parse(&args);
+        let mut recorder = Recorder::new();
+        let result = recorder.run(None, |console| {
+            block_on(command.run(&fixture.path, console, &Overtaken(&fixture)))
+        });
+        assert_eq!(result.map_err(|f| f.code()), Err("invalid_input"));
+        let doc = document(&recorder);
+        assert_eq!(doc["notices"][0]["kind"], "host_key_trusted");
+        let message = doc["notices"][0]["message"].as_str().expect("a message");
+        assert!(message.starts_with(said), "{message}");
+        // The report was shown nowhere, so stderr tells it too.
+        assert!(recorder.err.ends_with(&format!("{message}\n")));
+        assert_eq!(recorder.err.lines().count(), 1, "{}", recorder.err);
+        // Saved: the document has it in `test`, and no notice.
+        let fixture = Fixture::with(&sample()).reaching(fixture.remote);
+        let doc = document(&fixture.ok(&args));
+        assert_ne!(
+            doc["test"]["host_keys"],
+            serde_json::json!({"recorded": [], "not_saved": false, "refused_certificate": null})
+        );
+        assert_eq!(doc.get("notices"), None);
+    }
+}
+
+#[test]
+fn edit_json_holds_the_saved_server_and_what_changed() {
+    let fixture = Fixture::with(&everything_set());
+    let args = [
+        "edit",
+        "eu-1",
+        "--unset",
+        "name",
+        "--key",
+        "keys/id",
+        "--no-multiplex",
+        "--json",
+    ];
+    let recorder = fixture.ok(&args);
+    let doc = document(&recorder);
+    // As `--unset` names them, in the order of the text; the multiplexing
+    // was off already.
+    assert_eq!(doc["changed"], serde_json::json!(["key", "name"]));
+    assert_eq!(doc["server"], shown(&fixture, "eu-1"));
+    assert_eq!(doc["server"]["sites"], serde_json::json!(["shop", "blog"]));
+    assert_eq!(
+        notice_kinds(&recorder.out),
+        Some(vec!["relative_path".to_string()])
+    );
+    // Again: nothing changes, and there is nothing to warn about.
+    let before = fixture.bytes();
+    let recorder = fixture.ok(&args);
+    let server = shown(&fixture, "eu-1");
+    assert_eq!(
+        document(&recorder),
+        serde_json::json!({"schema": 1, "changed": [], "server": server})
+    );
+    assert_eq!(recorder.err, "");
+    assert_eq!(fixture.bytes(), before);
+}
+
+#[test]
+fn every_unset_value_is_the_name_in_changed() {
+    for (command, target) in [("edit", Some("eu-1")), ("defaults", None)] {
+        for field in unset_values(command) {
+            let fixture = Fixture::with(&everything_set());
+            let args: Vec<&str> = [command]
+                .into_iter()
+                .chain(target)
+                .chain(["--unset", &field, "--json"])
+                .collect();
+            let doc = document(&fixture.ok(&args));
+            assert_eq!(doc["changed"], serde_json::json!([field]), "{args:?}");
+        }
+    }
+}
+
+#[test]
+fn remove_json_names_what_went() {
+    let fixture = Fixture::with(&sample());
+    let doc = document(&fixture.ok(&["remove", "eu-1", "--cascade", "-y", "--json"]));
+    assert_eq!(
+        doc,
+        serde_json::json!({"schema": 1,
+            "removed": {"server": "eu-1", "sites": ["shop", "blog"], "groups": ["qa"]}})
+    );
+    // Confirmed on a terminal: the same document, and the lists are empty.
+    let (result, recorder) = fixture.run(&["remove", "bare", "--json"], Some(true));
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(recorder.asked, ["Remove server 'bare'? [y/N]"]);
+    assert_eq!(
+        document(&recorder),
+        serde_json::json!({"schema": 1, "removed": {"server": "bare", "sites": [], "groups": []}})
+    );
+    assert!(fixture.load().servers().is_empty());
+}
+
+#[test]
+fn a_removal_that_does_not_happen_is_one_document_too() {
+    let fixture = Fixture::with(&sample());
+    let before = fixture.bytes();
+    let (result, recorder) = fixture.run(&["remove", "bare", "--json"], Some(false));
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        document(&recorder),
+        serde_json::json!({"schema": 1, "operation": "server remove", "aborted": true, "ok": true})
+    );
+    assert_eq!(recorder.err, "Aborted. Nothing changed.\n");
+    assert_eq!(fixture.bytes(), before);
+    // Refused: nobody to ask, and a server in use (its remedy is a hint).
+    for (id, code, hints) in [
+        ("bare", "confirmation_required", None),
+        ("eu-1", "invalid_input", Some(vec!["hint".to_string()])),
+    ] {
+        let (_, recorder) = fixture.fails(&["remove", id, "--json"]);
+        assert_eq!(document(&recorder)["error"]["code"], code);
+        assert_eq!(notice_kinds(&recorder.out), hints);
+    }
 }

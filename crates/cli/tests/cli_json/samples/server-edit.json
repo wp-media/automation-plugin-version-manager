@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "changed": [
+    "user",
+    "port"
+  ],
+  "server": {
+    "id": "qa",
+    "host": "qa.example.test",
+    "ssh": {
+      "port": 2222
+    },
+    "sites": [
+      "shop",
+      "blog"
+    ]
+  }
+}

@@ -1,10 +1,12 @@
 //! How `apvm server` shows the inventory: tables and settings for people,
 //! documents for `--json` (records as the inventory stores them).
 
-use apvm_sites::{Defaults, Inventory, ResolvedSsh, Server, Setting, SshSettings};
+use apvm_sites::{Defaults, Inventory, ResolvedSsh, Server, ServerRemoval, Setting, SshSettings};
 use serde::Serialize;
 
+use super::fields::Field;
 use crate::commands::inventory::{Failure, destination, json_document, table};
+use crate::commands::remote::render::{ServerResult, ServerTestJson, server_json};
 
 /// What `list` prints when the inventory has no servers.
 pub(super) const NO_SERVERS: &str =
@@ -17,9 +19,105 @@ pub(super) const NO_SERVERS: &str =
 /// [`Failure::Json`] when serialization fails (not expected).
 pub(super) fn defaults_view(defaults: &Defaults, json: bool) -> Result<String, Failure> {
     if json {
-        return json_document(&DefaultsJson { defaults });
+        return json_document(&DefaultsJson {
+            defaults,
+            changed: None,
+        });
     }
     Ok(defaults_text(&defaults.ssh))
+}
+
+/// The `--json` document of `server defaults` with change flags.
+///
+/// # Arguments
+///
+/// * `defaults` - The defaults as saved
+/// * `changed` - The fields the command changed
+///
+/// # Errors
+///
+/// [`Failure::Json`] when serialization fails (not expected).
+pub(super) fn changed_defaults_json(
+    defaults: &Defaults,
+    changed: &[Field],
+) -> Result<String, Failure> {
+    json_document(&DefaultsJson {
+        defaults,
+        changed: Some(names(changed)),
+    })
+}
+
+/// The `--json` document of `server add`.
+///
+/// # Arguments
+///
+/// * `server` - The server record
+/// * `saved` - The inventory that holds it now (`None`: it was not saved,
+///   as its test failed)
+/// * `test` - The connection test (`None`: `--no-test`)
+///
+/// # Errors
+///
+/// [`Failure::Json`] when serialization fails (not expected).
+pub(super) fn added_json(
+    server: &Server,
+    saved: Option<&Inventory>,
+    test: Option<&ServerResult<'_>>,
+) -> Result<String, Failure> {
+    let added = saved.is_some();
+    let nowhere = Inventory::new();
+    json_document(&AddedJson {
+        ok: added,
+        added,
+        server: ServerJson::new(server, saved.unwrap_or(&nowhere)),
+        test: test.map(server_json),
+    })
+}
+
+/// The `--json` document of `server edit`.
+///
+/// # Arguments
+///
+/// * `server` - The server record as saved
+/// * `inventory` - The inventory that holds it (for its sites)
+/// * `changed` - The fields the command changed
+///
+/// # Errors
+///
+/// [`Failure::Json`] when serialization fails (not expected).
+pub(super) fn edited_json(
+    server: &Server,
+    inventory: &Inventory,
+    changed: &[Field],
+) -> Result<String, Failure> {
+    json_document(&EditedJson {
+        changed: names(changed),
+        server: ServerJson::new(server, inventory),
+    })
+}
+
+/// The `--json` document of `server remove`.
+///
+/// # Arguments
+///
+/// * `removal` - What was removed
+///
+/// # Errors
+///
+/// [`Failure::Json`] when serialization fails (not expected).
+pub(super) fn removed_json(removal: &ServerRemoval) -> Result<String, Failure> {
+    json_document(&RemovedJson {
+        removed: RemovedIds {
+            server: &removal.server.id,
+            sites: removal.sites.iter().map(|site| site.id.as_str()).collect(),
+            groups: &removal.groups,
+        },
+    })
+}
+
+/// `fields` as `changed` names them: their `--unset` values.
+fn names(fields: &[Field]) -> Vec<&'static str> {
+    fields.iter().map(|field| field.name()).collect()
 }
 
 /// `server list`: every server as a table, or as a `--json` document.
@@ -71,6 +169,50 @@ struct DefaultsJson<'a> {
     /// The defaults record, as the inventory stores it (unset fields
     /// omitted).
     defaults: &'a Defaults,
+    /// The changed fields, `[]` when they all had their value already.
+    /// `None` (no key) when the command was not asked to change any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    changed: Option<Vec<&'static str>>,
+}
+
+/// `--json` body of `server add`.
+#[derive(Serialize)]
+struct AddedJson<'a> {
+    /// Whether the server was saved.
+    ok: bool,
+    /// The same, for readers that ask what was done.
+    added: bool,
+    /// The server record: the one asked for when it was not saved.
+    server: ServerJson<'a>,
+    /// Its connection test, as an item of `server test` (`None`: no test).
+    test: Option<ServerTestJson<'a>>,
+}
+
+/// `--json` body of `server edit`.
+#[derive(Serialize)]
+struct EditedJson<'a> {
+    /// The changed fields.
+    changed: Vec<&'static str>,
+    /// The server record as saved, and its sites.
+    server: ServerJson<'a>,
+}
+
+/// `--json` body of `server remove`.
+#[derive(Serialize)]
+struct RemovedJson<'a> {
+    /// What was removed.
+    removed: RemovedIds<'a>,
+}
+
+/// What `server remove` took away, by id.
+#[derive(Serialize)]
+struct RemovedIds<'a> {
+    /// The server.
+    server: &'a str,
+    /// Its sites, removed with it (`--cascade`).
+    sites: Vec<&'a str>,
+    /// The groups those sites were in.
+    groups: &'a [String],
 }
 
 /// `--json` body of `server list`.

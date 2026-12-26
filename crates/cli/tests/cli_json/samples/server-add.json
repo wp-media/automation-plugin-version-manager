@@ -1,0 +1,49 @@
+{
+  "schema": 1,
+  "ok": true,
+  "added": true,
+  "server": {
+    "id": "new",
+    "name": "New",
+    "host": "lab.test",
+    "ssh": {
+      "known_hosts_file": "hosts"
+    },
+    "sites": []
+  },
+  "test": {
+    "server": "new",
+    "destination": "deploy@lab.test",
+    "ok": true,
+    "host_keys": {
+      "recorded": [],
+      "not_saved": false,
+      "refused_certificate": null
+    },
+    "login": {
+      "user": {
+        "id": "<UID>",
+        "name": "<USER>"
+      },
+      "group": {
+        "id": "<GID>",
+        "name": "<GROUP>"
+      },
+      "groups": [
+        "<GIDS>"
+      ],
+      "shell": null,
+      "sudo": "<LAB>/bin/sudo",
+      "runuser": null,
+      "checksum": null,
+      "wp_cli": "<LAB>/bin/wp"
+    },
+    "error": null
+  },
+  "notices": [
+    {
+      "kind": "relative_path",
+      "message": "--known-hosts 'hosts' is a relative path, resolved from the directory apvm runs in each time; prefer an absolute path or ~/…"
+    }
+  ]
+}

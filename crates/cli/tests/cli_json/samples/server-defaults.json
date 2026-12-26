@@ -5,5 +5,9 @@
       "user": "deploy",
       "port": 2222
     }
-  }
+  },
+  "changed": [
+    "user",
+    "port"
+  ]
 }
