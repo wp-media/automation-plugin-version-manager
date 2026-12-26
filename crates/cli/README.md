@@ -422,7 +422,7 @@ apvm config path
 
 Input values are sanitized before storage:
 
-- **Token**: trimmed, validated against known GitHub token prefixes (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`). Unrecognized prefixes produce a warning but are still saved.
+- **Token**: trimmed, validated against known GitHub token prefixes (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`). Unrecognized prefixes produce a warning but are still saved; a token that cannot be sent to GitHub (a line break inside, another control or a non-ASCII character) is refused.
 - **Cache**: accepts `true`/`false` (also `1`/`0`, `yes`/`no`, `on`/`off`, case-insensitive), normalized to `true`/`false`. Any other value is rejected.
 - **Path**: expanded (`~` resolved), validated as absolute.
 

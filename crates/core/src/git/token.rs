@@ -19,6 +19,7 @@
 //! }
 //! ```
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -101,7 +102,10 @@ impl ResolvedToken {
 ///
 /// # Returns
 ///
-/// Returns `Some(ResolvedToken)` if a token was found, `None` otherwise.
+/// Returns `Some(ResolvedToken)` if a token was found, `None` otherwise. It
+/// may be one that cannot be sent: [`GitHubClient::from_source`] checks it.
+///
+/// [`GitHubClient::from_source`]: crate::github::GitHubClient::from_source
 ///
 /// # Example
 ///
@@ -116,8 +120,8 @@ pub async fn resolve_github_token(config_token: Option<&str>) -> Option<Resolved
     // 1-3. Config, then GITHUB_TOKEN, then GH_TOKEN (cheap, no I/O)
     if let Some(resolved) = token_from_explicit_sources(
         config_token,
-        std::env::var("GITHUB_TOKEN").ok(),
-        std::env::var("GH_TOKEN").ok(),
+        std::env::var_os("GITHUB_TOKEN").map(token_text),
+        std::env::var_os("GH_TOKEN").map(token_text),
     ) {
         return Some(resolved);
     }
@@ -139,6 +143,17 @@ pub async fn resolve_github_token(config_token: Option<&str>) -> Option<Resolved
     None
 }
 
+/// The text of a token variable. Invalid Unicode becomes `U+FFFD`, which no
+/// token can hold: the GitHub client then refuses it as non-ASCII, where
+/// skipping it would silently use another source or anonymous access.
+///
+/// # Arguments
+///
+/// * `value` - The variable's value
+fn token_text(value: OsString) -> String {
+    value.to_string_lossy().into_owned()
+}
+
 /// Pick a token from the explicit sources, in priority order: config file,
 /// then `GITHUB_TOKEN`, then `GH_TOKEN`. Empty values are skipped.
 ///
@@ -148,8 +163,8 @@ pub async fn resolve_github_token(config_token: Option<&str>) -> Option<Resolved
 /// # Arguments
 ///
 /// * `config_token` - Token from the APVM config file, if any
-/// * `github_token_env` - Value of `GITHUB_TOKEN`, if set and valid UTF-8
-/// * `gh_token_env` - Value of `GH_TOKEN`, if set and valid UTF-8
+/// * `github_token_env` - Value of `GITHUB_TOKEN`, if set ([`token_text`])
+/// * `gh_token_env` - Value of `GH_TOKEN`, if set ([`token_text`])
 ///
 /// # Returns
 ///
@@ -441,13 +456,10 @@ fn extract_oauth_token(line: &str) -> Option<String> {
     let value = line[prefix.len()..].trim();
 
     // Remove quotes if present
-    let token = if (value.starts_with('"') && value.ends_with('"'))
-        || (value.starts_with('\'') && value.ends_with('\''))
-    {
-        &value[1..value.len() - 1]
-    } else {
-        value
-    };
+    let token = ['"', '\'']
+        .iter()
+        .find_map(|quote| value.strip_prefix(*quote)?.strip_suffix(*quote))
+        .unwrap_or(value);
 
     if token.is_empty() {
         return None;
@@ -651,6 +663,24 @@ enterprise.example.com:
             Some(("env".into(), TokenSource::EnvGithubToken))
         );
         assert_eq!(explicit(Some(""), Some(""), Some("")), None);
+    }
+
+    #[test]
+    fn a_token_variable_that_is_not_unicode_is_kept_and_refused() {
+        #[cfg(unix)]
+        let value: OsString = {
+            use std::os::unix::ffi::OsStringExt;
+            OsString::from_vec(b"ghp_x\xe9".to_vec())
+        };
+        #[cfg(windows)]
+        let value: OsString = {
+            use std::os::windows::ffi::OsStringExt;
+            OsString::from_wide(&[0x67, 0x68, 0xd800])
+        };
+        assert!(value.to_str().is_none(), "the value must be invalid");
+        let problem = crate::github::token_problem(&token_text(value));
+        assert_eq!(problem, Some("it contains a non-ASCII character"));
+        assert_eq!(token_text("ghp_x".into()), "ghp_x");
     }
 
     #[tokio::test]
@@ -944,6 +974,17 @@ other.example.com:
     fn parse_gh_hosts_yaml_skips_comments_and_tab_indentation() {
         let yaml = "# managed by gh\ngithub.com:\n# comment\n\toauth_token: ghp_tabbed\n";
         assert_eq!(parse_gh_hosts_yaml(yaml), Some("ghp_tabbed".into()));
+    }
+
+    #[test]
+    fn a_lone_quote_in_the_gh_hosts_file_is_not_a_token() {
+        // One character is not an opening and a closing quote.
+        for quote in ['"', '\''] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("hosts.yml");
+            std::fs::write(&path, format!("github.com:\n    oauth_token: {quote}\n")).unwrap();
+            assert_eq!(read_gh_hosts_file(&path), None);
+        }
     }
 
     #[test]

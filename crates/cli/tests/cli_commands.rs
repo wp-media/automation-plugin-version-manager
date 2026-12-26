@@ -7,6 +7,8 @@
 
 mod common;
 
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::Command;
 
@@ -191,6 +193,106 @@ fn a_config_file_apvm_cannot_use_is_one_document_without_its_values() {
     assert_eq!(json(&out)["error"]["code"], "invalid_input");
     let shown = stdout(&out).to_lowercase();
     assert!(!shown.contains("ghp_secret"), "{shown}");
+}
+
+/// Assert that `out` is the refusal of a token holding `SECRET`, found in
+/// `source`: exit 1, one line on stderr and, with `--json`, one document, none
+/// of which shows the token.
+#[track_caller]
+fn assert_token_refused(out: &std::process::Output, source: &str, with_json: bool) {
+    assert_exit(out, 1);
+    let message = format!(
+        "Configuration error: the GitHub token (source: {source}) cannot be used: it contains \
+         a line break (does it come from a file with Windows line endings?)"
+    );
+    let shown = stderr(out);
+    // `update` first says what it does.
+    let error = shown
+        .strip_prefix("info  Checking for updates...\n")
+        .unwrap_or(&shown);
+    assert_eq!(error, format!("Error: {message}\n"));
+    assert!(!stdout(out).contains("SECRET"), "{}", stdout(out));
+    if with_json {
+        let document = json(out);
+        assert_eq!(document["error"]["code"], "invalid_input");
+        assert_eq!(document["error"]["message"], message);
+    } else {
+        assert_eq!(stdout(out), "");
+    }
+}
+
+#[test]
+fn a_token_that_cannot_be_sent_is_an_error_naming_its_source() {
+    let token = OsStr::new("ghp_SECRET\r");
+    let sandbox = Sandbox::new();
+    for (variable, source) in [
+        ("GITHUB_TOKEN", "GITHUB_TOKEN env"),
+        ("GH_TOKEN", "GH_TOKEN env"),
+    ] {
+        let env = [(variable, token)];
+        // Not read by a command that needs no GitHub client.
+        assert_exit(&sandbox.run_with_env(&["cache", "info"], &env), 0);
+        assert_token_refused(&sandbox.run_with_env(&["list"], &env), source, false);
+        assert_token_refused(
+            &sandbox.run_with_env(&["info", "imagify"], &env),
+            source,
+            false,
+        );
+        assert_token_refused(&sandbox.run_with_env(&["update"], &env), source, false);
+        assert_token_refused(
+            &sandbox.run_with_env(&["list", "--json"], &env),
+            source,
+            true,
+        );
+    }
+
+    // A value that is not UTF-8 is not skipped either.
+    let latin1 = OsStr::from_bytes(b"ghp_SECRET\xe9");
+    let out = sandbox.run_with_env(&["list"], &[("GITHUB_TOKEN", latin1)]);
+    assert_exit(&out, 1);
+    assert_eq!(
+        stderr(&out),
+        "Error: Configuration error: the GitHub token (source: GITHUB_TOKEN env) cannot be used: \
+         it contains a non-ASCII character\n"
+    );
+    assert_eq!(stdout(&out), "");
+
+    // From the config file (edited by hand: `config set` refuses it), which
+    // wins over a good variable.
+    let file = sandbox.config_file();
+    std::fs::create_dir_all(file.parent().expect("a parent")).expect("~/.apvm");
+    std::fs::write(&file, r#"{"github_token": "ghp_SECRET\r\n"}"#).expect("config.json");
+    let good = [("GITHUB_TOKEN", OsStr::new("ghp_good"))];
+    let source = "config file";
+    assert_token_refused(&sandbox.run_with_env(&["list"], &good), source, false);
+    assert_token_refused(
+        &sandbox.run_with_env(&["list", "--json"], &good),
+        source,
+        true,
+    );
+
+    // `config` still works, to look at it and to repair it.
+    let shown = sandbox.run(&["config", "get", "token"]);
+    assert_exit(&shown, 0);
+    assert_eq!(stdout(&shown), "ghp_***\n");
+    assert_exit(&sandbox.run(&["config", "unset", "token"]), 0);
+    assert_exit(&sandbox.run(&["list"]), 0);
+}
+
+#[test]
+fn an_empty_token_in_the_config_file_does_not_count_for_a_private_build() {
+    let sandbox = Sandbox::new();
+    let file = sandbox.config_file();
+    std::fs::create_dir_all(file.parent().expect("a parent")).expect("~/.apvm");
+    std::fs::write(&file, r#"{"github_token": ""}"#).expect("config.json");
+    // Refused before any network or git work.
+    let out = sandbox.run(&["build", "backwpup", "branch:develop", "out"]);
+    assert_exit(&out, 1);
+    assert!(
+        stderr(&out).contains("is private and requires a GitHub token"),
+        "{}",
+        stderr(&out)
+    );
 }
 
 #[test]
