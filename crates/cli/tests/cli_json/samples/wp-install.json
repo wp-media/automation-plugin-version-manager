@@ -1,0 +1,94 @@
+{
+  "schema": 1,
+  "operation": "install",
+  "dry_run": false,
+  "ok": true,
+  "files_changed": true,
+  "sites": [
+    {
+      "site": "lab",
+      "ok": true,
+      "files_changed": true,
+      "wp_user": {
+        "id": 1,
+        "login": "admin",
+        "source": "picked"
+      },
+      "error": null,
+      "items": [
+        {
+          "plugin": "alpha",
+          "outcome": "done",
+          "code": null,
+          "message": null,
+          "steps_done": [
+            {
+              "step": 0,
+              "action": "install",
+              "plugin": "alpha",
+              "command": "wp plugin install <LAB>/tmp/apvm.<RANDOM>/package-1.zip"
+            }
+          ],
+          "failure": null,
+          "switched_off": [],
+          "notes": [],
+          "warnings": [],
+          "ownership": {
+            "entry": "<LAB>/site/wp-content/plugins/alpha",
+            "expected": {
+              "uid": "<UID>",
+              "gid": "<GID>",
+              "dir_bits": "0050",
+              "file_bits": "0040"
+            },
+            "findings": {
+              "owner": {
+                "count": 0,
+                "entries": [],
+                "error": null,
+                "unsupported": false
+              },
+              "group": {
+                "count": 0,
+                "entries": [],
+                "error": null,
+                "unsupported": false
+              },
+              "dirs": {
+                "count": 0,
+                "entries": [],
+                "error": null,
+                "unsupported": false
+              },
+              "files": {
+                "count": 0,
+                "entries": [],
+                "error": null,
+                "unsupported": false
+              },
+              "open": {
+                "count": 0,
+                "entries": [],
+                "error": null,
+                "unsupported": false
+              }
+            },
+            "repairs": [],
+            "repair_allowed": true,
+            "mirror_root": false,
+            "commands": [],
+            "precaution": null
+          }
+        }
+      ],
+      "warnings": [
+        {
+          "kind": "no_checksum_tool",
+          "message": "the server has no sha256sum, shasum or openssl: uploads are checked by size only"
+        }
+      ]
+    }
+  ],
+  "warnings": [],
+  "log": "<HOME>/.apvm/logs/sites/<LOG-TIME>-install.log"
+}

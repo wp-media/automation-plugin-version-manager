@@ -1,0 +1,29 @@
+{
+  "schema": 1,
+  "verdict": "met",
+  "ok": true,
+  "rows": [
+    {
+      "site": "lab",
+      "plugin": "akismet",
+      "status": "active",
+      "version": "1.0",
+      "variant": null,
+      "variant_known": null,
+      "file": "akismet/akismet.php",
+      "check": null,
+      "code": null,
+      "message": null
+    }
+  ],
+  "sites": [
+    {
+      "site": "lab",
+      "ok": true,
+      "attempts": 1,
+      "warnings": []
+    }
+  ],
+  "warnings": [],
+  "log": "<HOME>/.apvm/logs/sites/<LOG-TIME>-status.log"
+}

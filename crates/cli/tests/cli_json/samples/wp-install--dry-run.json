@@ -1,0 +1,52 @@
+{
+  "schema": 1,
+  "operation": "install",
+  "dry_run": true,
+  "ok": true,
+  "confirmation": null,
+  "sites": [
+    {
+      "site": "lab",
+      "wp_user": {
+        "id": 1,
+        "login": "admin",
+        "source": "picked"
+      },
+      "items": [
+        {
+          "plugin": "alpha",
+          "now": {
+            "status": "absent",
+            "version": null,
+            "variant": null,
+            "variant_known": null
+          },
+          "disposition": "act",
+          "code": null,
+          "message": null,
+          "steps": [
+            {
+              "action": "install",
+              "plugin": "alpha",
+              "network": false,
+              "subsite": null,
+              "text": "install"
+            },
+            {
+              "action": "repair_ownership",
+              "plugin": "alpha",
+              "network": false,
+              "subsite": null,
+              "text": "check/repair ownership"
+            }
+          ],
+          "notes": []
+        }
+      ],
+      "warnings": []
+    }
+  ],
+  "failed": [],
+  "warnings": [],
+  "log": "<HOME>/.apvm/logs/sites/<LOG-TIME>-install.log"
+}

@@ -1,0 +1,35 @@
+{
+  "schema": 1,
+  "ok": true,
+  "servers": [
+    {
+      "server": "lab",
+      "destination": "deploy@lab.test",
+      "ok": true,
+      "host_keys": {
+        "recorded": [],
+        "not_saved": false,
+        "refused_certificate": null
+      },
+      "login": {
+        "user": {
+          "id": "<UID>",
+          "name": "<USER>"
+        },
+        "group": {
+          "id": "<GID>",
+          "name": "<GROUP>"
+        },
+        "groups": [
+          "<GIDS>"
+        ],
+        "shell": null,
+        "sudo": "<LAB>/bin/sudo",
+        "runuser": null,
+        "checksum": null,
+        "wp_cli": "<LAB>/bin/wp"
+      },
+      "error": null
+    }
+  ]
+}

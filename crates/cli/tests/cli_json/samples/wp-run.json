@@ -1,0 +1,31 @@
+{
+  "schema": 1,
+  "operation": "run",
+  "command": [
+    "plugin",
+    "list"
+  ],
+  "classification": "read-only",
+  "ok": true,
+  "exit": 0,
+  "sites": [
+    {
+      "site": "lab",
+      "exit": 0,
+      "ok": true,
+      "stdout": "[{\"name\":\"akismet\",\"status\":\"active\",\"version\":\"1.0\",\"file\":\"akismet/akismet.php\",\"title\":\"akismet\"},{\"name\":\"hello\",\"status\":\"inactive\",\"version\":\"1.0\",\"file\":\"hello/hello.php\",\"title\":\"hello\"}]\n",
+      "stderr": "",
+      "truncated": false,
+      "elapsed_ms": "<MS>",
+      "wp_user": {
+        "id": 1,
+        "login": "admin",
+        "source": "picked"
+      },
+      "error": null,
+      "warnings": []
+    }
+  ],
+  "warnings": [],
+  "log": "<HOME>/.apvm/logs/sites/<LOG-TIME>-run.log"
+}

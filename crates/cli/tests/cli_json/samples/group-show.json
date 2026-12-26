@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "group": {
+    "id": "all",
+    "sites": [
+      "shop",
+      "blog"
+    ]
+  }
+}

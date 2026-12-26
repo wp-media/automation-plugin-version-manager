@@ -1,0 +1,35 @@
+{
+  "schema": 1,
+  "ok": true,
+  "sites": [
+    {
+      "site": "lab",
+      "ok": true,
+      "attempts": 1,
+      "plugins": [
+        {
+          "name": "akismet",
+          "status": "active",
+          "version": "1.0",
+          "file": "akismet/akismet.php",
+          "title": "akismet",
+          "variant": null,
+          "variant_known": null
+        },
+        {
+          "name": "hello",
+          "status": "inactive",
+          "version": "1.0",
+          "file": "hello/hello.php",
+          "title": "hello",
+          "variant": null,
+          "variant_known": null
+        }
+      ],
+      "unnamed": 0,
+      "warnings": []
+    }
+  ],
+  "warnings": [],
+  "log": "<HOME>/.apvm/logs/sites/<LOG-TIME>-list.log"
+}

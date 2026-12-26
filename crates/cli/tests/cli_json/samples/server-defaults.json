@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "defaults": {
+    "ssh": {
+      "user": "deploy",
+      "port": 2222
+    }
+  }
+}

@@ -1,0 +1,74 @@
+{
+  "schema": 1,
+  "operation": "delete",
+  "dry_run": false,
+  "ok": true,
+  "files_changed": true,
+  "sites": [
+    {
+      "site": "lab",
+      "ok": true,
+      "files_changed": true,
+      "wp_user": {
+        "id": 1,
+        "login": "admin",
+        "source": "picked"
+      },
+      "error": null,
+      "items": [
+        {
+          "plugin": "hello",
+          "outcome": "done",
+          "code": null,
+          "message": null,
+          "steps_done": [
+            {
+              "step": 1,
+              "action": "delete",
+              "plugin": "hello",
+              "command": "wp plugin delete hello"
+            }
+          ],
+          "failure": null,
+          "switched_off": [],
+          "notes": [],
+          "warnings": [],
+          "ownership": {
+            "entry": "<LAB>/site/wp-content/plugins/hello",
+            "expected": {
+              "uid": "<UID>",
+              "gid": "<GID>",
+              "dir_bits": "0050",
+              "file_bits": "0040"
+            },
+            "findings": {
+              "owner": {
+                "count": 0,
+                "entries": [],
+                "error": null,
+                "unsupported": false
+              },
+              "group": {
+                "count": 0,
+                "entries": [],
+                "error": null,
+                "unsupported": false
+              },
+              "dirs": null,
+              "files": null,
+              "open": null
+            },
+            "repairs": [],
+            "repair_allowed": true,
+            "mirror_root": false,
+            "commands": [],
+            "precaution": null
+          }
+        }
+      ],
+      "warnings": []
+    }
+  ],
+  "warnings": [],
+  "log": "<HOME>/.apvm/logs/sites/<LOG-TIME>-delete.log"
+}

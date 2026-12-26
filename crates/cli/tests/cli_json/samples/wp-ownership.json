@@ -1,0 +1,82 @@
+{
+  "schema": 1,
+  "operation": "ownership",
+  "dry_run": false,
+  "ok": true,
+  "files_changed": false,
+  "sites": [
+    {
+      "site": "lab",
+      "ok": true,
+      "files_changed": false,
+      "wp_user": {
+        "id": 1,
+        "login": "admin",
+        "source": "picked"
+      },
+      "error": null,
+      "items": [
+        {
+          "plugin": "akismet",
+          "outcome": "done",
+          "code": null,
+          "message": null,
+          "steps_done": [],
+          "failure": null,
+          "switched_off": [],
+          "notes": [],
+          "warnings": [],
+          "ownership": {
+            "entry": "<LAB>/site/wp-content/plugins/akismet",
+            "expected": {
+              "uid": "<UID>",
+              "gid": "<GID>",
+              "dir_bits": "0050",
+              "file_bits": "0040"
+            },
+            "findings": {
+              "owner": {
+                "count": 0,
+                "entries": [],
+                "error": null,
+                "unsupported": false
+              },
+              "group": {
+                "count": 0,
+                "entries": [],
+                "error": null,
+                "unsupported": false
+              },
+              "dirs": {
+                "count": 0,
+                "entries": [],
+                "error": null,
+                "unsupported": false
+              },
+              "files": {
+                "count": 0,
+                "entries": [],
+                "error": null,
+                "unsupported": false
+              },
+              "open": {
+                "count": 0,
+                "entries": [],
+                "error": null,
+                "unsupported": false
+              }
+            },
+            "repairs": [],
+            "repair_allowed": false,
+            "mirror_root": false,
+            "commands": [],
+            "precaution": null
+          }
+        }
+      ],
+      "warnings": []
+    }
+  ],
+  "warnings": [],
+  "log": "<HOME>/.apvm/logs/sites/<LOG-TIME>-ownership.log"
+}
