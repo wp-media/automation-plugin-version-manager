@@ -67,8 +67,6 @@ Limits:
 - `wp is-installed` and `is-active` refuse `--json` with `--quiet`.
 - A `wp` change that ends before its report (refused, declined, failed build)
   does not hold the plan: get it with `--dry-run --json`.
-- `server list` has no effective destination and `server defaults` no built-in
-  values: `server show` has both, in `effective`.
 - A secret typed outside `config` (`apvm <secret>`), or as the value of
   `config set cache-dir`, is shown like any other text.
 
@@ -268,7 +266,7 @@ The records below are the ones `show` prints (`server`, `site`, `group`).
 server add       {ok, added: bool, server, test: <item of `server test`>|null}
 server edit      {changed: [field], server}
 server remove    {removed: {server: id, sites: [id], groups: [id]}}
-server defaults  {defaults, changed: [field] (only after a change)}
+server defaults  {defaults, changed: [field]} after a change, {defaults, built_in} else
 site add         {ok, added: bool, site, joined: [group id], test: <item of `site test`>|null}
 site edit        {changed: [field], site, joined: [group id]}
 site remove      {removed: {site: id, groups: [id]}}

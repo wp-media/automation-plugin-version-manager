@@ -21,10 +21,13 @@ fn unreachable() -> Option<Scene> {
 pub const ROWS: &[Row] = &[
     runs(
         "server defaults",
-        &[sample(
-            Scene::inventory,
-            &["--user", "deploy", "--port", "2222"],
-        )],
+        &[
+            sample(Scene::inventory, &["--user", "deploy", "--port", "2222"]),
+            Sample {
+                case: "no-change",
+                ..sample(Scene::inventory, &[])
+            },
+        ],
     ),
     runs(
         "server add",

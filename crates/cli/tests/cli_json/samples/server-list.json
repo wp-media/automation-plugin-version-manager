@@ -10,7 +10,8 @@
       "sites": [
         "shop",
         "blog"
-      ]
+      ],
+      "destination": "deploy@qa.example.test"
     }
   ]
 }

@@ -297,18 +297,20 @@ The documents of the reads ([the others](json.md#server-site-and-group)). Record
 appear as the inventory stores them (unset fields omitted).
 
 ```text
-apvm server list --json      → {"schema": 1, "servers": [{"id", "host", …, "sites": ["shop", …]}]}
+apvm server list --json      → {"schema": 1, "servers": [{"id", "host", …, "sites": ["shop", …], "destination"}]}
 apvm server show <ID> --json → {"schema": 1, "server": {…, "sites": […]},
                                 "effective": {"user": {"value": "ubuntu", "source": "server"} | null, …}}
-apvm server defaults --json  → {"schema": 1, "defaults": {"ssh": {…}}}   (after a change: the new defaults, and "changed": [field…])
+apvm server defaults --json  → {"schema": 1, "defaults": {"ssh": {…}},
+                                "built_in": {"connect_timeout_secs": 15, "multiplex": true, "binary": "ssh"}}
+                                (after a change: the new defaults, and "changed": [field…] instead of "built_in")
 ```
 
 `effective` fields: `user`, `port`, `identity_file`, `known_hosts_file`,
 `ssh_config_file`, `proxy_jump` (each `{value, source}` or `null` = left to
 ssh_config), and `connect_timeout_secs`, `multiplex`, `binary` (always set).
-`source` is `server`, `defaults` or `built-in`. Only `effective` has the
-built-in values, and the user and port of `list`'s DESTINATION (`server test`
-has it whole, as `destination`).
+`source` is `server`, `defaults` or `built-in`. `destination` is
+`[user@]host[:port]` with the defaults applied, as in the text and in `server
+test`; `built_in` is what applies to a default that is not set.
 
 ### Errors and exit codes
 

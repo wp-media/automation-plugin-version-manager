@@ -37,7 +37,6 @@ Status: **implemented** (2026-12-26), for **3.6.0** with [build-cancel-and-harde
 
 The user-facing ones are in json.md ("Limits"). Also:
 
-- `server list` lacks the effective destination and `server defaults` the built-in values its text shows; `server show` has both. Adding them (`destination` on each item, `built_in`) changes documents that existing tests pin whole.
 - `add` with a failed test: the same document whether the answer was no or nobody could be asked; the reason is on stderr. On purpose, so both unanswerable cases read alike.
 - A sample proves a document's shape, not that a new *line of text* reached it: the rule in `CLAUDE.md` covers that in review.
 - A full disk can cut the document with exit 0 (every write is best effort).
@@ -53,12 +52,11 @@ The user-facing ones are in json.md ("Limits"). Also:
 
 ## 4. Open, for later
 
-| Point (the first three: for the user to decide) | Proposal |
+| Point, for the user to decide | Proposal |
 |---|---|
 | `build --warm-cache` ends with `Artifacts (now cached)` and `(now cached)` also when caching is off or failed. JSON is right (`path: null`, a `build` notice). | Say it only when the files are there, as `is_kept` in `commands/build/json.rs` decides; needs a change of text. |
 | An unusable output directory gives `IO error: Permission denied (os error 13)` without the path. The text's header names the directory, the document does not. | Add the path where core creates and writes the output directory; needs a change of text. |
 | `RUST_LOG` logs have no JSON form, and the rule in `CLAUDE.md` does not name them. | Name them there as an exception. |
-| `server list` and `server defaults` (§2). | Add the two fields, with the tests that pin the documents. |
 
 ## 5. Not verified
 
@@ -69,4 +67,4 @@ The user-facing ones are in json.md ("Limits"). Also:
 
 All done: J0.1–J0.4 (stderr in one function, no home directory, shared fake server, unusable token), J1.1A–J1.5 (notices, global flag, argument errors, documentation, coverage test), J2.1–J2.3 (`config`, `cache`, `info`), J3 (`build`), J4.1–J4.7 (`server`, `site`, `group`, questions nobody can see, damaged locks), J5.1–J5.3 (`skill`, `update`, `uninstall`), J6 (`wp install`), J7 (gate closed, every line of text compared with D16).
 
-**Notes for the release (BC P3):** `--json` everywhere; argument errors of commands that already had `--json` print a document too (stdout was empty); new codes; `notices`; new fields in `server defaults`, `wp install` and every wp change's result (`before`); `wp run` warning `output_cut`; `cache clear --json` and `uninstall --json` need `-y` without a terminal; with `--json` a question needs stderr to be a terminal too; the token stays masked; no home directory is an error, exit 1 (status queries 2, one-site `wp run` 255); a token that cannot be sent is an error; `site unlock` frees a damaged lock.
+**Notes for the release (BC P3):** `--json` everywhere; argument errors of commands that already had `--json` print a document too (stdout was empty); new codes; `notices`; new fields in `server list` (`destination`), `server defaults` (`built_in`), `wp install` and every wp change's result (`before`); `wp run` warning `output_cut`; `cache clear --json` and `uninstall --json` need `-y` without a terminal; with `--json` a question needs stderr to be a terminal too; the token stays masked; no home directory is an error, exit 1 (status queries 2, one-site `wp run` 255); a token that cannot be sent is an error; `site unlock` frees a damaged lock.

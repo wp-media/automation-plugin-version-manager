@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "defaults": {},
+  "built_in": {
+    "connect_timeout_secs": 15,
+    "multiplex": true,
+    "binary": "ssh"
+  }
+}
