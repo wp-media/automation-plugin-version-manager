@@ -39,7 +39,7 @@ use apvm_core::projects::ProjectRegistry;
 use apvm_sites::PluginHints;
 use apvm_sites::inventory::io as inventory_io;
 
-use crate::commands::json::{self, Reply, not_yet};
+use crate::commands::json::{self, Reply};
 use crate::commands::{
     BuildArgs, CacheArgs, ConfigArgs, Console, Failure, GroupArgs, INTERNAL_ERROR, InfoArgs,
     ServerArgs, SiteArgs, SkillArgs, Terminal, WpArgs, error_document, show_failure,
@@ -386,10 +386,8 @@ type CommandError = Box<dyn std::error::Error>;
 /// document. The counterpart of [`dispatch`].
 ///
 /// The `match` has no `_`: a new command does not compile without a JSON
-/// path. A command whose document is not made yet is refused ([`not_yet`]),
-/// so that `--json` never prints text. What a command that prints its own
-/// document returns is wrapped, never propagated with `?`: that would print
-/// a second one.
+/// path. What a command that prints its own document returns is wrapped,
+/// never propagated with `?`: that would print a second one.
 ///
 /// # Arguments
 ///
@@ -420,21 +418,18 @@ async fn reply(
             args.reply(&config.cache_dir, console)
         }
         Commands::Config(args) => args.reply(paths, console),
-        Commands::Server(args) if args.json() => Ok(Reply::Printed(
+        Commands::Server(args) => Ok(Reply::Printed(
             args.execute(&inventory(), control_dir).await,
         )),
-        Commands::Site(args) if args.json() => Ok(Reply::Printed(
+        Commands::Site(args) => Ok(Reply::Printed(
             args.execute(&inventory(), control_dir).await,
         )),
-        Commands::Group(args) if args.json() => Ok(Reply::Printed(args.execute(&inventory()))),
+        Commands::Group(args) => Ok(Reply::Printed(args.execute(&inventory()))),
         Commands::Wp(args) => {
             let hints = plugin_hints().map_err(|e| not_started(command, e))?;
             let outcome = wp(args, paths, &hints, &inventory(), control_dir, cli.verbose).await;
             Ok(Reply::Printed(outcome))
         }
-        Commands::Server(_) => Err(not_yet("server")),
-        Commands::Site(_) => Err(not_yet("site")),
-        Commands::Group(_) => Err(not_yet("group")),
         Commands::Skill(args) => args.reply(cli.verbose, console),
         Commands::Update => commands::update::reply(paths, console).await,
         Commands::Uninstall { yes } => commands::uninstall::reply(*yes, console),

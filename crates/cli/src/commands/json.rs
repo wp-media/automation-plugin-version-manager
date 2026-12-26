@@ -92,18 +92,6 @@ pub fn finish(reply: Result<Reply, Failure>, console: &mut Console<'_>) -> Resul
     }
 }
 
-/// The refusal of `--json` by a command that has no document yet.
-/// Temporary: it goes away with its last caller.
-///
-/// # Arguments
-///
-/// * `command` - The command, without `apvm` (`cache`)
-pub fn not_yet(command: &str) -> Failure {
-    Failure::Usage(format!(
-        "this 'apvm {command}' command has no --json output yet: run it without --json"
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
@@ -130,6 +118,11 @@ mod tests {
         }
     }
 
+    /// A failure without a report of its own.
+    fn refused() -> Failure {
+        Failure::Usage("no such thing".into())
+    }
+
     #[test]
     fn a_document_is_printed_once_with_the_notices_whatever_its_outcome() {
         for failed in [false, true] {
@@ -148,7 +141,7 @@ mod tests {
     #[test]
     fn nothing_follows_what_the_command_printed() {
         // Not even for a failure that has no report of its own.
-        for outcome in [Ok(()), Err(not_done()), Err(not_yet("x"))] {
+        for outcome in [Ok(()), Err(not_done()), Err(refused())] {
             let failed = outcome.is_err();
             let (out, result) = finished(Ok(Reply::Printed(outcome)));
             assert_eq!(out, "");
@@ -159,10 +152,7 @@ mod tests {
     #[test]
     fn a_failure_always_has_its_document() {
         // `NotDone` too: only `Printed` says that a report was printed.
-        for (failure, code) in [
-            (not_yet("cache"), "invalid_input"),
-            (not_done(), "skill_failed"),
-        ] {
+        for (failure, code) in [(refused(), "invalid_input"), (not_done(), "skill_failed")] {
             let message = failure.to_string();
             let (out, result) = finished(Err(failure));
             let document: Value = serde_json::from_str(&out).expect("one document");
