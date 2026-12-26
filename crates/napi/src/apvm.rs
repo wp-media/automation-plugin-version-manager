@@ -27,7 +27,7 @@ use napi_derive::napi;
 use crate::cache::ApvmCache;
 use crate::cache_types::JsCacheStatus;
 use crate::config::{ApvmConfig, resolve_config};
-use crate::error::{approval_hint, core_error_to_napi, core_js_error, longer_build};
+use crate::error::{approval_hint, core_error_to_napi, core_js_error, limit_option};
 use crate::progress::JsProgressReporter;
 use crate::single_copy::ensure_single_copy;
 use crate::sites::{Rejection, SiteManager, spawn};
@@ -35,7 +35,7 @@ use crate::sites_install_build::{InstallBuild, install_build};
 use crate::teardown;
 use crate::types::{
     BuildOptions, FROM_REPO_WARM, JsBuildEvent, JsBuildOutput, JsReleaseSelector, WarmOptions,
-    build_sources, fork_approval, given,
+    build_limits, build_sources, fork_approval, given,
 };
 
 /// Main APVM instance for building WordPress plugins.
@@ -331,6 +331,8 @@ impl Apvm {
     /// connection, both fork approvals included; `VariantConflict` for two
     /// variants installing to one slug; `ConfirmationRequired` as above;
     /// the build's errors (`GenericFailure` for git/build failures,
+    /// `BuildTimedOut` at `build()`'s default time limits, which no option
+    /// of this call changes: the message says what to do,
     /// `InvalidArg` for a missing token or release, `ForkNotApproved` for
     /// an unapproved fork PR not owned by the project repository's owner
     /// and `ForkApprovalStale` for an `approvedForkCommit` that is not its
@@ -477,7 +479,8 @@ impl Apvm {
     ///   `includeUncommitted: true` comes without `repoPath`, or
     ///   `fromRepo` is invalid, beside `repoPath`, beside a `release:`
     ///   `gitRef`, missing or hidden from the token, the project's own
-    ///   repository or not the project's code
+    ///   repository or not the project's code, or `timeoutMs` or
+    ///   `stepTimeoutMs` is not a whole number from 1 to 86400000
     /// - `ForkNotApproved` for an unapproved fork PR (nothing cloned or
     ///   run), with `err.prNumber`, `err.headRepo`, `err.headLabel` and
     ///   `err.commit` (each `null` when unknown): retry with
@@ -499,8 +502,10 @@ impl Apvm {
     ///   `SourceRepoApprovalStale` when `approvedForkCommit` is not the
     ///   commit `gitRef` resolves to there now, with `err.repo`,
     ///   `err.approved` and `err.current`
-    /// - `BuildTimedOut` for a build stopped at a time limit: 1 hour in all,
-    ///   30 minutes for each step
+    /// - `BuildTimedOut` for a build stopped at a time limit (`timeoutMs`,
+    ///   default 1 hour; `stepTimeoutMs`, default 30 minutes), with
+    ///   `err.timeoutMs` (the limit) and `err.step` (the step's name; `null`
+    ///   for the limit of the whole build)
     /// - `GenericFailure` for git, build, or I/O errors
     ///
     /// # TypeScript
@@ -565,8 +570,9 @@ impl Apvm {
     /// # Throws
     ///
     /// (Rejects) as `build()`: `InvalidArg` (unknown project, private repo
-    /// without a token, both fork approvals, a `fromRepo`: builds from
-    /// another repository are never cached), `GenericFailure` for git,
+    /// without a token, both fork approvals, a time limit out of range, a
+    /// `fromRepo`: builds from another repository are never cached),
+    /// `BuildTimedOut` at a time limit, `GenericFailure` for git,
     /// build, or I/O errors, and for a fork PR not owned by the project
     /// repository's owner, whatever its approval options (such builds are
     /// never cached, so there is nothing to warm).
@@ -666,6 +672,8 @@ impl Apvm {
                 repo_path: None,
                 include_uncommitted: None,
                 from_repo: None,
+                timeout_ms: None,
+                step_timeout_ms: None,
             },
             on_progress,
         )
@@ -721,6 +729,8 @@ impl Apvm {
                 repo_path: None,
                 include_uncommitted: None,
                 from_repo: None,
+                timeout_ms: None,
+                step_timeout_ms: None,
             },
             on_progress,
         )
@@ -776,6 +786,8 @@ impl Apvm {
                 repo_path: None,
                 include_uncommitted: None,
                 from_repo: None,
+                timeout_ms: None,
+                step_timeout_ms: None,
             },
             on_progress,
         )
@@ -831,6 +843,8 @@ impl Apvm {
                 repo_path: None,
                 include_uncommitted: None,
                 from_repo: None,
+                timeout_ms: None,
+                step_timeout_ms: None,
             },
             on_progress,
         )
@@ -900,6 +914,8 @@ impl Apvm {
                 repo_path: None,
                 include_uncommitted: None,
                 from_repo: None,
+                timeout_ms: None,
+                step_timeout_ms: None,
             },
             on_progress,
         )
@@ -977,6 +993,8 @@ impl Apvm {
                 repo_path: None,
                 include_uncommitted: None,
                 from_repo: None,
+                timeout_ms: None,
+                step_timeout_ms: None,
             },
             on_progress,
         )
@@ -986,7 +1004,8 @@ impl Apvm {
 /// The core build request of `options`, including per-call cache
 /// overrides, the fork approval ([`fork_approval`]), then the local
 /// repository and the other GitHub repository ([`build_sources`], which
-/// `installBuild()` shares, so both refuse in the same order).
+/// `installBuild()` shares, so both refuse in the same order), last the time
+/// limits ([`build_limits`]).
 ///
 /// # Arguments
 ///
@@ -996,8 +1015,8 @@ impl Apvm {
 ///
 /// The message of an `InvalidArg` rejection: both fork approvals, a
 /// relative `repoPath`, `includeUncommitted: true` without `repoPath`, an
-/// invalid `fromRepo`, `fromRepo` with `repoPath`, or `fromRepo` with a
-/// `release:` `gitRef`.
+/// invalid `fromRepo`, `fromRepo` with `repoPath`, `fromRepo` with a
+/// `release:` `gitRef`, or a time limit out of range.
 fn build_request(options: BuildOptions) -> Result<apvm_core::BuildRequest, String> {
     let approval = fork_approval(
         given(options.approved_fork_commit),
@@ -1009,6 +1028,7 @@ fn build_request(options: BuildOptions) -> Result<apvm_core::BuildRequest, Strin
         given(options.from_repo),
         &options.git_ref,
     )?;
+    let limits = build_limits(options.timeout_ms, options.step_timeout_ms)?;
     Ok(
         apvm_core::BuildRequest::new(options.project, options.git_ref, options.output_dir)
             .version(options.version)
@@ -1016,7 +1036,8 @@ fn build_request(options: BuildOptions) -> Result<apvm_core::BuildRequest, Strin
             .no_cache(options.no_cache.unwrap_or(false))
             .fork_approval(approval)
             .local(local)
-            .from_repo(from_repo),
+            .from_repo(from_repo)
+            .limits(limits),
     )
 }
 
@@ -1030,8 +1051,9 @@ fn build_request(options: BuildOptions) -> Result<apvm_core::BuildRequest, Strin
 ///
 /// # Errors
 ///
-/// The message of an `InvalidArg` rejection: both fork approvals, or a
-/// `fromRepo` (not `null`): such builds are never cached.
+/// The message of an `InvalidArg` rejection: both fork approvals, a
+/// `fromRepo` (not `null`): such builds are never cached, or a time limit out
+/// of range.
 fn warm_request(options: WarmOptions) -> Result<apvm_core::WarmRequest, String> {
     if given(options.from_repo).is_some() {
         return Err(FROM_REPO_WARM.to_string());
@@ -1040,11 +1062,13 @@ fn warm_request(options: WarmOptions) -> Result<apvm_core::WarmRequest, String> 
         given(options.approved_fork_commit),
         given(options.trust_fork),
     )?;
+    let limits = build_limits(options.timeout_ms, options.step_timeout_ms)?;
     Ok(
         apvm_core::WarmRequest::new(options.project, options.git_ref)
             .version(options.version)
             .variants(options.variants.unwrap_or_default())
-            .fork_approval(approval),
+            .fork_approval(approval)
+            .limits(limits),
     )
 }
 
@@ -1130,8 +1154,9 @@ fn rejection(err: &apvm_core::Error) -> Rejection {
 
 /// How to approve, through `build()`'s options, the code of an approval
 /// rejection ([`approval_hint`]; `warmCache()` shares `build()`'s options
-/// and texts), and how to give a build stopped at a time limit longer
-/// ([`longer_build`]).
+/// and texts), and the option that gives a build stopped at a time limit
+/// longer ([`limit_option`]). It names the methods that have it, as the
+/// others (`buildFromPr()`, …) build through them.
 ///
 /// # Arguments
 ///
@@ -1142,7 +1167,12 @@ fn rejection(err: &apvm_core::Error) -> Rejection {
 /// The text the message ends with; `None` for any other error.
 fn retry_hint(err: &apvm_core::Error) -> Option<String> {
     approval_hint(err, "build()").or_else(|| {
-        longer_build(err).map(|command| format!(". The apvm CLI can give it longer: {command}"))
+        limit_option(err).map(|option| {
+            format!(
+                ". To give it longer, raise the option `{option}` (milliseconds) of `build()` or \
+                 `warmCache()`"
+            )
+        })
     })
 }
 
@@ -1177,6 +1207,8 @@ mod tests {
             repo_path: None,
             include_uncommitted: None,
             from_repo: None,
+            timeout_ms: None,
+            step_timeout_ms: None,
         }
     }
 
@@ -1190,6 +1222,8 @@ mod tests {
             approved_fork_commit: commit.map(|commit| Either::A(commit.to_string())),
             trust_fork: trust.map(Either::A),
             from_repo: None,
+            timeout_ms: None,
+            step_timeout_ms: None,
         }
     }
 
@@ -1220,6 +1254,34 @@ mod tests {
         assert_eq!(build.limits, defaults);
         let warm = warm_request(warm_options(None, None)).unwrap();
         assert_eq!(warm.limits, defaults);
+    }
+
+    #[test]
+    fn builds_and_warms_take_their_own_limits() {
+        let limits = apvm_core::BuildLimits {
+            build: Some(std::time::Duration::from_millis(90_000)),
+            step: Some(std::time::Duration::from_millis(1_500)),
+        };
+        let mut options = build_options(None, None);
+        options.timeout_ms = Some(Either::A(90_000.0));
+        options.step_timeout_ms = Some(Either::A(1_500.0));
+        assert_eq!(build_request(options).unwrap().limits, limits);
+        let mut options = warm_options(None, None);
+        options.timeout_ms = Some(Either::A(90_000.0));
+        options.step_timeout_ms = Some(Either::A(1_500.0));
+        assert_eq!(warm_request(options).unwrap().limits, limits);
+    }
+
+    #[test]
+    fn builds_and_warms_refuse_a_limit_out_of_range() {
+        let mut options = build_options(None, None);
+        options.timeout_ms = Some(Either::A(0.0));
+        let err = build_request(options).unwrap_err();
+        assert!(err.starts_with("`timeoutMs` must be"), "{err}");
+        let mut options = warm_options(None, None);
+        options.step_timeout_ms = Some(Either::A(f64::NAN));
+        let err = warm_request(options).unwrap_err();
+        assert!(err.starts_with("`stepTimeoutMs` must be"), "{err}");
     }
 
     #[test]
@@ -1567,8 +1629,8 @@ mod tests {
     #[test]
     fn a_build_stopped_at_a_limit_says_how_to_give_it_longer() {
         for (step, option) in [
-            (Some("npm ci".to_string()), "--step-timeout"),
-            (None, "--timeout"),
+            (Some("npm ci".to_string()), "stepTimeoutMs"),
+            (None, "timeoutMs"),
         ] {
             let limit = std::time::Duration::from_secs(1800);
             let err = apvm_core::Error::BuildTimedOut { limit, step };
@@ -1577,11 +1639,17 @@ mod tests {
             };
             assert_eq!(code, "BuildTimedOut");
             let advice = format!(
-                "{err}. The apvm CLI can give it longer: \
-                 `apvm build <project> <gitRef> {option} <SECS>`"
+                "{err}. To give it longer, raise the option `{option}` (milliseconds) of \
+                 `build()` or `warmCache()`"
             );
             assert_eq!(message, advice);
         }
+        // The longest limit there is: no advice that cannot be followed.
+        let err = apvm_core::Error::BuildTimedOut {
+            limit: std::time::Duration::from_secs(24 * 60 * 60),
+            step: None,
+        };
+        assert_eq!(rejection(&err), Rejection::core(&err));
     }
 
     #[test]

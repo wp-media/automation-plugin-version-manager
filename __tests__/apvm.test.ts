@@ -6,6 +6,7 @@ import { mkdtemp, readdir, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { removeBestEffort } from './cleanup.js';
+import { CLEAN_EXIT, exitOf, HANGING_GIT, runStrictNode } from './processes.js';
 
 // =============================================================================
 // Apvm.create() — Async factory
@@ -857,4 +858,129 @@ describe('build() from another GitHub repository', () => {
       '`fromRepo` is not a `warmCache()` option: builds from another GitHub repository are never cached, so there is nothing to warm',
     );
   });
+});
+
+// =============================================================================
+// Time limits (timeoutMs / stepTimeoutMs)
+// =============================================================================
+
+describe('time limits of build() and warmCache()', () => {
+  const options = { project: 'nope', gitRef: 'pr:1' };
+  const outputDir = join(tmpdir(), 'apvm-unused');
+  /** Both calls with these limits; `nope` is refused only once they are valid. */
+  const calls = (apvm: Apvm, limits: object): Array<() => Promise<unknown>> => [
+    () => apvm.build({ ...options, outputDir, ...limits }),
+    () => apvm.warmCache({ ...options, ...limits }),
+  ];
+
+  it.each([
+    [Number.NaN, 'NaN'],
+    [Number.POSITIVE_INFINITY, 'Infinity'],
+    [0, '0'],
+    [-1, '-1'],
+    [1.5, '1.5'],
+    [86_400_001, '86400001'],
+    // An integer type would wrap it to 1.
+    [2 ** 32 + 1, '4294967297'],
+  ])('rejects %d with InvalidArg', async (value, shown) => {
+    const apvm = await Apvm.create({ cacheEnabled: false });
+    for (const name of ['timeoutMs', 'stepTimeoutMs']) {
+      for (const call of calls(apvm, { [name]: value })) {
+        await expect(call()).rejects.toMatchObject({
+          code: 'InvalidArg',
+          message: `\`${name}\` must be a whole number of milliseconds from 1 to 86400000 (24 h), got ${shown}`,
+        });
+      }
+    }
+  });
+
+  it('accepts the range, null and undefined', async () => {
+    const apvm = await Apvm.create({ cacheEnabled: false });
+    for (const limits of [
+      { timeoutMs: 86_400_000, stepTimeoutMs: 86_400_000 },
+      // A step limit above the build's.
+      { timeoutMs: 60_000, stepTimeoutMs: 120_000 },
+      { timeoutMs: null, stepTimeoutMs: null },
+      { timeoutMs: undefined, stepTimeoutMs: undefined },
+    ]) {
+      for (const call of calls(apvm, limits)) {
+        await expect(call()).rejects.toThrow('Project not found: nope');
+      }
+    }
+  });
+
+  it('throws synchronously on a wrong type, naming the option', async () => {
+    const apvm = await Apvm.create({ cacheEnabled: false });
+    for (const name of ['timeoutMs', 'stepTimeoutMs']) {
+      for (const value of ['1000', 1000n, true, {}]) {
+        for (const call of calls(apvm, { [name]: value })) {
+          expect(call, `${name}: ${typeof value}`).toThrow(name);
+        }
+      }
+    }
+  });
+
+  it('types them as numbers or null', async () => {
+    const apvm = await Apvm.create({ cacheEnabled: false });
+    // Checked by `npm run typecheck`; at runtime both throw, as above.
+    // @ts-expect-error — a string is not a number of milliseconds.
+    expect(() => apvm.build({ ...options, outputDir, timeoutMs: '1000' })).toThrow();
+    // @ts-expect-error — nor for a warm.
+    expect(() => apvm.warmCache({ ...options, stepTimeoutMs: '1000' })).toThrow();
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'a build or warm that reaches a limit is stopped with BuildTimedOut',
+    () => {
+      const child = runStrictNode(`
+        ${HANGING_GIT}
+        const { Apvm } = require(ADDON);
+        (async () => {
+          const apvm = await Apvm.create({ cacheDir: path.join(dir, 'cache') });
+          const { outputDir, ...warmOptions } = buildOptions;
+          const caught = (promise) => promise.then(
+            () => 'resolved',
+            ({ code, message, timeoutMs, step }) => ({ code, message, timeoutMs, step }),
+          );
+          const errors = [
+            await caught(apvm.build({ ...buildOptions, stepTimeoutMs: 700 })),
+            await caught(apvm.build({ ...buildOptions, timeoutMs: 700, stepTimeoutMs: null })),
+            await caught(apvm.warmCache({ ...warmOptions, stepTimeoutMs: 700 })),
+            await caught(apvm.warmCache({ ...warmOptions, timeoutMs: 700 })),
+          ];
+          // On a loaded machine a git may be stopped before it wrote its PID.
+          const pids = {};
+          for (const file of [gitPidFile, helperPidFile]) {
+            const lines = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\\n').slice(0, -1) : [];
+            lines.forEach((line, index) => { pids[path.basename(file) + index] = Number(line.trim()); });
+          }
+          const stopped = {};
+          for (const name of Object.keys(pids)) stopped[name] = await stopsSoon(pids[name]);
+          killSurvivors(pids, stopped);
+          removeDir();
+          console.log(JSON.stringify({ errors, survivors: Object.keys(pids).filter((name) => !stopped[name]) }));
+        })().catch(fail);
+      `);
+      expect(exitOf(child)).toStrictEqual(CLEAN_EXIT);
+      const longer = (option: string): string =>
+        `. To give it longer, raise the option \`${option}\` (milliseconds) of \`build()\` or \`warmCache()\``;
+      const step = {
+        code: 'BuildTimedOut',
+        message:
+          "The build was stopped: step 'resolve the reference' did not finish within 700 ms" + longer('stepTimeoutMs'),
+        timeoutMs: 700,
+        step: 'resolve the reference',
+      };
+      const whole = {
+        code: 'BuildTimedOut',
+        message: 'The build was stopped: it did not finish within 700 ms' + longer('timeoutMs'),
+        timeoutMs: 700,
+        step: null,
+      };
+      expect(JSON.parse(String(child.stdout))).toStrictEqual({
+        errors: [step, whole, step, whole],
+        survivors: [],
+      });
+    },
+  );
 });

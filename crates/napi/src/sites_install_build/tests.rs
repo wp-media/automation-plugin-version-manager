@@ -503,8 +503,8 @@ fn an_approval_rejection_says_how_to_approve_it_with_this_call() {
 #[test]
 fn a_build_stopped_at_a_limit_says_how_to_install_one_that_needs_longer() {
     for (step, option) in [
-        (Some("npm ci".to_string()), " --step-timeout <SECS>"),
-        (None, " --timeout <SECS>"),
+        (Some("npm ci".to_string()), "`stepTimeoutMs`"),
+        (None, "`timeoutMs`"),
     ] {
         let limit = std::time::Duration::from_secs(1800);
         let err = apvm_core::Error::BuildTimedOut { limit, step };
@@ -520,7 +520,11 @@ fn a_build_stopped_at_a_limit_says_how_to_install_one_that_needs_longer() {
             message.contains("did not finish within 30 min"),
             "{message}"
         );
-        assert!(message.contains(option), "{message}");
+        // The cache comes first: it needs no zips to handle.
+        let warm = format!("first with `warmCache()` and a higher {option} (milliseconds; same");
+        assert!(message.contains(&warm), "{message}");
+        assert!(message.contains("`build()` and that option"), "{message}");
+        assert!(!message.contains("apvm build"), "{message}");
         assert!(
             message.ends_with("then pass the zips to `install()`"),
             "{message}"

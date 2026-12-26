@@ -11,6 +11,8 @@
 use napi::bindgen_prelude::{JsObjectValue, JsValue, Null, Unknown};
 use napi::{Env, Property, Status, ValueType};
 
+use crate::types::MAX_LIMIT_MS;
+
 /// Whether a JS exception is pending in `env`.
 ///
 /// # Arguments
@@ -149,7 +151,7 @@ impl ErrorProp {
         match self {
             Self::Text(text) => property.with_napi_value(env, text.as_str()),
             // Never a JS `BigInt` (napi's `u64`): a plain number, exact for
-            // every value a property here holds (PR numbers).
+            // every value a property here holds (PR numbers, time limits).
             Self::Number(number) => property.with_napi_value(env, *number as f64),
             Self::Null => property.with_napi_value(env, Null),
         }
@@ -512,6 +514,8 @@ pub(crate) fn untrusted_reason_code(reason: &apvm_core::git::UntrustedReason) ->
 /// - `SourceRepoApprovalStale`: `repo` (`owner/repo`), `approved` (as the
 ///   caller gave it), `current` (the full SHA the reference resolves to
 ///   now).
+/// - `BuildTimedOut`: `timeoutMs` (the limit it reached), `step` (the name of
+///   the step that reached it; `null` for the limit of the whole build).
 ///
 /// # Arguments
 ///
@@ -581,6 +585,14 @@ pub(crate) fn core_error_props(err: &apvm_core::Error) -> ErrorProps {
             ("repo", ErrorProp::Text(repo.clone())),
             ("approved", ErrorProp::Text(approved.clone())),
             ("current", ErrorProp::text_or_null(current.as_deref())),
+        ],
+        apvm_core::Error::BuildTimedOut { limit, step } => vec![
+            (
+                "timeoutMs",
+                // No limit a caller can set comes near the end of `u64`.
+                ErrorProp::Number(u64::try_from(limit.as_millis()).unwrap_or(u64::MAX)),
+            ),
+            ("step", ErrorProp::text_or_null(step.as_deref())),
         ],
         _ => Vec::new(),
     }
@@ -688,8 +700,8 @@ pub(crate) fn approval_hint(err: &apvm_core::Error, call: &str) -> Option<String
     }
 }
 
-/// The apvm CLI's command that builds with a longer time limit than the one
-/// `err` reached (pure): no call of these bindings can set a limit.
+/// The option of `build()` and `warmCache()` that raises the time limit `err`
+/// reached (pure).
 ///
 /// # Arguments
 ///
@@ -697,17 +709,19 @@ pub(crate) fn approval_hint(err: &apvm_core::Error, call: &str) -> Option<String
 ///
 /// # Returns
 ///
-/// The command, in backticks; `None` for any other error.
-pub(crate) fn longer_build(err: &apvm_core::Error) -> Option<&'static str> {
-    match err {
-        apvm_core::Error::BuildTimedOut { step: Some(_), .. } => {
-            Some("`apvm build <project> <gitRef> --step-timeout <SECS>`")
-        }
-        apvm_core::Error::BuildTimedOut { step: None, .. } => {
-            Some("`apvm build <project> <gitRef> --timeout <SECS>`")
-        }
-        _ => None,
+/// `stepTimeoutMs` for a step's limit, `timeoutMs` for the whole build's;
+/// `None` for any other error, and for a limit that cannot be raised.
+pub(crate) fn limit_option(err: &apvm_core::Error) -> Option<&'static str> {
+    let apvm_core::Error::BuildTimedOut { limit, step } = err else {
+        return None;
+    };
+    if limit.as_millis() >= MAX_LIMIT_MS.into() {
+        return None;
     }
+    Some(match step {
+        Some(_) => "stepTimeoutMs",
+        None => "timeoutMs",
+    })
 }
 
 /// Classify an [`apvm_storage::Error`] into an N-API [`Status`].
@@ -728,6 +742,7 @@ fn storage_error_status(err: &apvm_storage::Error) -> Status {
 mod tests {
     use std::io;
     use std::path::PathBuf;
+    use std::time::Duration;
 
     use super::*;
 
@@ -1332,6 +1347,48 @@ mod tests {
             assert_eq!(core_error_status(&err), Status::GenericFailure);
             assert_eq!(core_error_code(&err), "BuildTimedOut");
         }
+    }
+
+    /// A build stopped at `limit`, in `step` or as a whole.
+    fn timed_out(limit: Duration, step: Option<&str>) -> apvm_core::Error {
+        apvm_core::Error::BuildTimedOut {
+            limit,
+            step: step.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn a_timed_out_build_carries_its_limit_and_step() {
+        assert_eq!(
+            core_error_props(&timed_out(
+                Duration::from_millis(1_500),
+                Some("npm ci\u{1b}")
+            )),
+            vec![
+                ("timeoutMs", ErrorProp::Number(1_500)),
+                // Data, not text to print: never escaped.
+                ("step", ErrorProp::Text("npm ci\u{1b}".to_string())),
+            ]
+        );
+        assert_eq!(
+            core_error_props(&timed_out(Duration::from_secs(3_600), None)),
+            vec![
+                ("timeoutMs", ErrorProp::Number(3_600_000)),
+                ("step", ErrorProp::Null),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_limit_is_raised_by_its_own_option_up_to_the_maximum() {
+        let maximum = Duration::from_millis(MAX_LIMIT_MS.into());
+        let below = maximum - Duration::from_millis(1);
+        assert_eq!(limit_option(&timed_out(below, None)), Some("timeoutMs"));
+        let step = Some("clone");
+        assert_eq!(limit_option(&timed_out(below, step)), Some("stepTimeoutMs"));
+        assert_eq!(limit_option(&timed_out(maximum, None)), None);
+        assert_eq!(limit_option(&timed_out(maximum, step)), None);
+        assert_eq!(limit_option(&apvm_core::Error::Build("x".into())), None);
     }
 
     #[test]

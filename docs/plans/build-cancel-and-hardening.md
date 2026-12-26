@@ -224,9 +224,11 @@ J phases not named share no file with these. J3 waits for P2.3.
 ### P2.4 — napi `timeoutMs` and `stepTimeoutMs`
 
 - **Files:** `napi/src/{types,apvm,error}.rs`, napi README, `__tests__/apvm.test.ts`.
-- **Do:** `timeoutMs?` and `stepTimeoutMs?: number | null` (`null`: the default) on `BuildOptions` and `WarmOptions`, read as `f64` and checked in `build_request`/`warm_request` (finite, whole, in range), since an integer type would silently wrap. Out of range → rejects with `InvalidArg`; a wrong type throws synchronously, as for every option (F13). `err.timeoutMs` and `err.step` through `core_error_props`; the message names the option to raise, for `build()`/`warmCache()` only: replace P2.3's advice to use the CLI (`error::longer_build`) there; for `installBuild()`, whose limits stay fixed, `warmCache()` with a longer limit becomes the first advice.
-- **Must change:** the six `BuildOptions` literals of `buildFrom*` (`apvm.rs:647`–`958`; they use the defaults) and the test helpers `build_options`, `warm_options` (`apvm.rs:1153`, `1170`).
-- **Tests:** `NaN`, `0`, `-1`, `1.5`, too large, `null`; expiry gives `BuildTimedOut`, `err.timeoutMs` and `err.step`.
+- **Also:** `napi/src/sites_install_build.rs` (its advice); `HANGING_GIT` moved from `contracts.test.ts` to `__tests__/processes.ts`.
+- **Built:**
+  - `types::build_limits` reads both options as `f64` (an integer type would silently wrap); out of range rejects with `InvalidArg`, a wrong type throws synchronously, as for every option (F13).
+  - `err.timeoutMs` and `err.step` through `core_error_props`, for `installBuild()` too.
+  - `error::limit_option` names the option to raise, but not at the maximum. `installBuild()`, whose limits stay fixed, advises `warmCache()` with a longer limit first, then `build()` and `install()` where the cache cannot serve it.
 
 ### P2.5A — A call can be aborted (Rust side)
 

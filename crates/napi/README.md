@@ -199,7 +199,25 @@ const output = await apvm.build(
 
 #### Time limits
 
-Every build (`build()`, `warmCache()`, `buildFrom*()`, the release downloads, `installBuild()`) is stopped after 1 hour in all, or after 30 minutes in one step (a GitHub lookup, the clone, the checkout, each tool install or build command, the downloads of a release). It rejects with `err.code` `BuildTimedOut`, and the message names the limit and the step. By then its processes were killed (on Windows only the running command itself) and its temporary workspace removed; `installBuild()` has changed no site. Ignore zips already in `outputDir`. These bindings cannot change the limits; for a build that needs longer the message names the apvm CLI's command (`apvm build <project> <gitRef> --step-timeout <SECS>`, or `--timeout`), whose zips `install()` takes. Not limited: synchronous work (zipping, copying), and the cache write after delivery, which has its own wait (60 s).
+Every build (`build()`, `warmCache()`, `buildFrom*()`, the release downloads, `installBuild()`) has two limits. `build()` and `warmCache()` change them:
+
+| Option | Limits | Default |
+|---|---|---|
+| `timeoutMs` | the whole build | 3600000 (1 h) |
+| `stepTimeoutMs` | each step: a GitHub lookup, the clone, the checkout, each tool install or build command, the downloads of a release; for a warm, also the cache write | 1800000 (30 min) |
+
+Both take whole **milliseconds** from 1 to 86400000 (24 h; there is no "off"), `null` is the default, and anything else rejects with `InvalidArg`. The CLI's `--timeout` and `--step-timeout` take **seconds**. `timeoutMs` also ends a step that still has time: raise both for a step that needs longer than an hour.
+
+A build that reaches a limit rejects with `err.code` `BuildTimedOut`, `err.timeoutMs` (the limit) and `err.step` (the step's name, or `null` for the limit of the whole build); the message names the option to raise. By then its processes were killed (on Windows only the running command itself) and its temporary workspace removed. Ignore zips already in `outputDir`. An optional tool that is not installed in time is only a `warning` event.
+
+`installBuild()` always has the defaults, and has changed no site when it rejects. For a build that needs longer, call `warmCache()` with a longer limit first (same `project`, `gitRef`, `variants` and `version`), then `installBuild()`. If the cache cannot serve it (`noCache`, `repoPath`, `fromRepo`, another owner's fork, caching off), use `build()` with a longer limit and pass the zips to `install()`.
+
+Not limited: synchronous work (zipping, copying), and the cache write after a `build()` delivered, which has its own wait (60 s).
+
+```ts
+// 3 h in all, 2 h for one step.
+await apvm.build({ project: 'backwpup', gitRef: 'pr:123', outputDir: '/tmp/output', timeoutMs: 3 * 3_600_000, stepTimeoutMs: 2 * 3_600_000 });
+```
 
 #### Other GitHub repositories
 
@@ -453,7 +471,7 @@ if (plan.dryRun && plan.ok) {
 | `ConfirmationRequired` | `runWp()`: a `may-write` command without `allowWrites: true`; nothing was reached and no log written. `installBuild()`: binding the built packages added a confirmation reason (named in the message) without `allowBindConfirmations: true`; no site changed, and the run log (`err.log`, when written) ends `failed: confirmation_required: …` |
 | `VariantConflict` | `installBuild()`: two `variants` install to one slug (a site holds only one); nothing was reached |
 | `ForkNotApproved`, `ForkApprovalStale`, `LocalRepoNotTrusted`, `LocalApprovalStale`, `SourceRepoNotTrusted`, `SourceRepoApprovalStale` | `installBuild()`: `gitRef` is an untrusted fork PR, or `repoPath` / `fromRepo` an untrusted repository, the options don't approve (retry with `approvedForkCommit: err.commit` or `trustFork: true`; stale: `approvedForkCommit: err.current`); `build()`'s [properties](#build-methods); no site changed, and the run log ends `failed: not_approved: …` |
-| `BuildTimedOut` | `installBuild()`: the build reached a [time limit](#time-limits); no site changed, and the run log ends `failed: build_timed_out: …` |
+| `BuildTimedOut` | `installBuild()`: the build reached a [time limit](#time-limits) (`err.timeoutMs`, `err.step`); no site changed, and the run log ends `failed: build_timed_out: …` |
 | `Undetermined` | `isInstalled()` / `isActive()`: the site could not be checked, or the plugin cannot be told; never answered `false`. The message names the cause and `probe()` to diagnose it |
 | `InventoryInvalid`, `InventoryUnsupported`, `InventoryIo` | `create()` / `sites()` loading the inventory file |
 
@@ -582,6 +600,8 @@ interface BuildOptions {
   repoPath?: string | null;      // Build from this local git repository (absolute path; never cached; see Build Methods); null = absent
   includeUncommitted?: boolean | null; // With repoPath: add its uncommitted changes (default false); true without repoPath = InvalidArg
   fromRepo?: string | null;      // Build from this other github.com repository, OWNER/REPO (never cached; not with repoPath or a release: gitRef; see Other GitHub repositories); null = absent
+  timeoutMs?: number | null;     // Limit of the whole build, whole milliseconds, 1 to 86400000 (default 3600000 = 1 h; see Time limits); null = default
+  stepTimeoutMs?: number | null; // Limit of each step, same unit and range (default 1800000 = 30 min); null = default
 }
 ```
 
@@ -598,6 +618,8 @@ interface WarmOptions {
   approvedForkCommit?: string | null; // As BuildOptions, but an untrusted fork PR warm rejects whatever they say (never cached)
   trustFork?: boolean | null;    // As BuildOptions (see approvedForkCommit)
   fromRepo?: never;              // Not a warm option: any value but null rejects with InvalidArg (never cached, nothing to warm); null is accepted at runtime only
+  timeoutMs?: number | null;     // As BuildOptions, the cache write included
+  stepTimeoutMs?: number | null; // As BuildOptions; the cache write is a step too
 }
 ```
 
@@ -752,7 +774,7 @@ All errors from the Rust core are converted to JavaScript `Error` objects via N-
 | `Storage`                        | `InvalidArg` for invalid input or a missing source file; `GenericFailure` otherwise | Artifact store errors |
 | `Sites`                          | `InvalidArg` for `invalid_input` (but invalid builder plugin hints); `GenericFailure` otherwise | Site errors; `err.code` is the library's code in PascalCase (`SshUnreachable`, …), `InvalidArg` for bad input |
 | `Deploy`                         | `InvalidArg` for the variant rules (`NotInstallable`, `VariantsRequired`, `UnknownVariant`, `DuplicateVariant`); `GenericFailure` otherwise | Build → install refusals; `err.code` is `InvalidArg`, or the library's code in PascalCase (`VariantConflict`, `PackageInvalid`, `ConfirmationRequired`) |
-| `BuildTimedOut`                  | `GenericFailure`  | The build reached a [time limit](#time-limits); `err.code` is the variant's name |
+| `BuildTimedOut`                  | `GenericFailure`  | The build reached a [time limit](#time-limits); `err.code` is the variant's name, with `timeoutMs` and `step` (`null`: the whole build) |
 | `GitHub`, `Git`, `RefNotFound`, `Build`, `Project`, `Io`, `Json` | `GenericFailure` | API, git (an unknown ref included), build, project, I/O or JSON errors |
 | `PlatformUnsupported`            | `GenericFailure`  | Host platform not supported       |
 | `Cache`                          | `GenericFailure`  | `warmCache()` of an untrusted fork PR (such builds are never cached) |

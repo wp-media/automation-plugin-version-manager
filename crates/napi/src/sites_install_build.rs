@@ -67,7 +67,7 @@ use napi::bindgen_prelude::{Either, Null, PromiseRaw, Unknown};
 use napi::threadsafe_function::ThreadsafeFunction;
 use napi_derive::napi;
 
-use crate::error::{approval_hint, longer_build};
+use crate::error::{approval_hint, limit_option};
 use crate::progress::JsProgressReporter;
 use crate::sites::{
     Context, Rejection, Run, SiteManager, precheck, read_on_event, read_threadsafe, sites, spawn,
@@ -425,7 +425,8 @@ fn core(error: &apvm_core::Error) -> Rejection {
 /// `ConfirmationRequired`, the option that applies it; for an approval
 /// rejection, how to approve through this call's options
 /// ([`approval_hint`]); for a build stopped at a time limit, how to install
-/// one that needs longer ([`longer_build`]).
+/// one that needs longer, as this call has no option for it: from the cache,
+/// or from its zips where the cache cannot serve it.
 ///
 /// # Arguments
 ///
@@ -440,10 +441,14 @@ fn retry_hint(error: &apvm_core::Error) -> Option<String> {
             Some(". Pass `allowBindConfirmations: true` to apply it".to_string())
         }
         _ => approval_hint(error, "installBuild()").or_else(|| {
-            longer_build(error).map(|command| {
+            limit_option(error).map(|option| {
                 format!(
-                    ". `installBuild()` cannot give it longer: build it with the apvm CLI \
-                     ({command}), then pass the zips to `install()`"
+                    ". `installBuild()` cannot give it longer: put the build in the cache first \
+                     with `warmCache()` and a higher `{option}` (milliseconds; same `project`, \
+                     `gitRef`, `variants` and `version`), then call `installBuild()` again. If \
+                     the cache cannot serve it (`noCache`, `repoPath`, `fromRepo`, another \
+                     owner's fork, caching off), build it with `build()` and that option, then \
+                     pass the zips to `install()`"
                 )
             })
         }),
