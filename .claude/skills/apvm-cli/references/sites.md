@@ -155,7 +155,7 @@ WP-CLI runs in its own PHP process, so it cannot clear PHP-FPM's OPcache,
 and apvm never resets it: that would need a web-reachable PHP file or a
 root reload of PHP-FPM. With the PHP default (`validate_timestamps=1`) new
 code is served after at most `opcache.revalidate_freq` seconds. Otherwise
-reload PHP-FPM yourself. `--json` omits the note.
+reload PHP-FPM yourself. With `--json` the note is a `hint` in `notices`.
 
 ## The inventory file
 

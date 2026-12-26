@@ -311,18 +311,11 @@ fn changed(changed: &[bool]) -> Report {
 }
 
 #[test]
-fn the_opcache_note_is_once_only_after_file_changes_and_never_in_json() {
-    assert_eq!(
-        opcache_note(&changed(&[true, true]), false),
-        Some(OPCACHE_NOTE)
-    );
-    assert_eq!(
-        opcache_note(&changed(&[false, true]), false),
-        Some(OPCACHE_NOTE)
-    );
-    assert_eq!(opcache_note(&changed(&[false, false]), false), None);
-    assert_eq!(opcache_note(&changed(&[]), false), None);
-    assert_eq!(opcache_note(&changed(&[true]), true), None, "--json");
+fn the_opcache_note_is_once_and_only_after_file_changes() {
+    assert_eq!(opcache_note(&changed(&[true, true])), Some(OPCACHE_NOTE));
+    assert_eq!(opcache_note(&changed(&[false, true])), Some(OPCACHE_NOTE));
+    assert_eq!(opcache_note(&changed(&[false, false])), None);
+    assert_eq!(opcache_note(&changed(&[])), None);
     assert_eq!(
         OPCACHE_NOTE,
         "Note: if PHP-FPM on these servers runs OPcache without timestamp checks \

@@ -907,10 +907,10 @@ identity (see the probe under `apvm site`). Full reference:
   then `Results` (`✓ shop  backwpup-pro  done  backwpup switched off ·
   activated · boots`; failures with `stopped at:` command, exit, stderr),
   then `N done, N failed. Log: <path>` (`<time>-<verb>.log`), then, after
-  any file change (install, replace, uninstall, reset, delete; text only),
+  any file change (install, replace, uninstall, reset, delete),
   `Note: if PHP-FPM on these servers runs OPcache without timestamp checks
   (opcache.validate_timestamps=0), reload PHP-FPM to serve the new plugin
-  code.` (apvm never resets OPcache; WP-CLI cannot).
+  code.` (a `hint` with `--json`; apvm never resets OPcache, WP-CLI cannot).
   `--dry-run` ends `Dry run: nothing changed (applying asks: …).`;
   declined: `Aborted. Nothing changed.` (exit 0). **Exit:** 0 every item
   done/no-op/skipped; 1 anything blocked/failed/unknown, a failed site,

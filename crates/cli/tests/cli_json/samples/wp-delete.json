@@ -76,5 +76,11 @@
     }
   ],
   "warnings": [],
-  "log": "<HOME>/.apvm/logs/sites/<LOG-TIME>-delete.log"
+  "log": "<HOME>/.apvm/logs/sites/<LOG-TIME>-delete.log",
+  "notices": [
+    {
+      "kind": "hint",
+      "message": "Note: if PHP-FPM on these servers runs OPcache without timestamp checks (opcache.validate_timestamps=0), reload PHP-FPM to serve the new plugin code."
+    }
+  ]
 }

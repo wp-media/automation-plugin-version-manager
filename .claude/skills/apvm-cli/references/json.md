@@ -132,7 +132,7 @@ The key is absent when there are none.
 
 | Kind | From | Says |
 |---|---|---|
-| `hint` | any | what to do next: a remedy, `advice: …`, `diagnose: …`, `recover: …` |
+| `hint` | any | what to do next: a remedy, `advice: …`, `diagnose: …`, `recover: …`, the [OPcache](sites.md#opcache) `Note: …` once plugin files changed |
 | `version_ignored` | `build`, `wp install` | `--ver` has no effect for this plugin |
 | `variants_ignored`, `output_ignored` | `build` | `--variants` or the output directory has no effect |
 | `build` | `build`, `wp install` | a warning of the build or of its cache |

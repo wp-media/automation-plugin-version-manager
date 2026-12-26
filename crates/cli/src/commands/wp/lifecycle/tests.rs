@@ -386,12 +386,54 @@ fn the_opcache_note_follows_a_run_that_changed_files_once() {
     assert!(ran.result.is_ok(), "{:?}", ran.result);
     assert_eq!(ran.console.out.matches(OPCACHE_NOTE).count(), 1);
     assert!(ran.console.out.ends_with(OPCACHE_NOTE), "last");
-    // --json: the note is never printed; `files_changed` says it.
+    // --json: a hint in the document, and like its other hints not on stderr.
     let json = ran_json(delete(&["akismet"]), &[site("shop", &rows)], report);
-    assert!(!json.console.out.contains("OPcache"));
     assert!(!json.console.err.contains("OPcache"));
-    let document: Value = serde_json::from_str(&json.console.out).expect("one JSON document");
+    let document = document_of(&json);
     assert_eq!(document["files_changed"], true);
+    assert_eq!(
+        document["notices"],
+        serde_json::json!([{"kind": "hint", "message": OPCACHE_NOTE.trim_end()}])
+    );
+}
+
+#[test]
+fn json_has_the_opcache_note_exactly_when_the_text_does() {
+    let two_sites = || {
+        let mut report = report_of(OperationKind::Delete, "akismet", Outcome::Done, true);
+        let mut blog = report.sites[0].clone();
+        blog.site = "blog".into();
+        report.sites.push(blog);
+        report
+    };
+    let of_one = |outcome, files| report_of(OperationKind::Delete, "akismet", outcome, files);
+    let rows = [("akismet/akismet.php", "inactive", "5.3")];
+    let hint = serde_json::json!({"kind": "hint", "message": OPCACHE_NOTE.trim_end()});
+    for (dry_run, report, notes) in [
+        (false, of_one(Outcome::Done, true), 1),
+        (false, of_one(Outcome::Failed, true), 1),
+        (false, of_one(Outcome::Failed, false), 0),
+        (false, of_one(Outcome::Done, false), 0),
+        (false, two_sites(), 1),
+        (true, of_one(Outcome::Done, true), 0),
+    ] {
+        let run = |json| {
+            run_with(
+                delete(&["akismet"]),
+                &[site("shop", &rows)],
+                report.clone(),
+                run_args(dry_run, true, json),
+                None,
+            )
+        };
+        let case = format!("dry run {dry_run}: {report:?}");
+        let text = run(false).console.out;
+        assert_eq!(text.matches(OPCACHE_NOTE).count(), notes, "{case}");
+        let document = document_of(&run(true));
+        let notices = document["notices"].as_array().cloned().unwrap_or_default();
+        let hints = notices.iter().filter(|note| **note == hint);
+        assert_eq!(hints.count(), notes, "{case}");
+    }
 }
 
 /// Run `request` with `-y --json`.
