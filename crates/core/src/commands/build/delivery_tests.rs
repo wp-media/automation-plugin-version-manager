@@ -22,7 +22,7 @@ use crate::git::testutil::{file_url, make_remote_repo};
 use crate::projects::{Project, ProjectRegistry};
 
 /// The JSON of release `v1.0.0` of `test/repo`, with the asset `plugin.zip`.
-const RELEASE: &str = r#"{
+pub(super) const RELEASE: &str = r#"{
     "url": "https://api.github.com/repos/test/repo/releases/1",
     "html_url": "https://github.com/test/repo/releases/tag/v1.0.0",
     "assets_url": "https://api.github.com/repos/test/repo/releases/1/assets",
@@ -40,7 +40,10 @@ const RELEASE: &str = r#"{
 
 /// Packages the checked-out `f` file. Its version is only known after a
 /// checkout (always `1.0.0`), unless the caller pins one.
-struct SourceBuilder;
+struct SourceBuilder {
+    /// The files its version could be looked up in before a clone.
+    version_files: Vec<&'static str>,
+}
 
 impl Builder for SourceBuilder {
     fn version_requirement(&self) -> VersionRequirement {
@@ -48,6 +51,9 @@ impl Builder for SourceBuilder {
     }
     fn detect_version(&self, _: &Path) -> Result<Option<String>> {
         Ok(Some("1.0.0".to_string()))
+    }
+    fn version_source_files(&self) -> Vec<&'static str> {
+        self.version_files.clone()
     }
     fn identity_files(&self) -> Vec<&'static str> {
         vec!["f"]
@@ -71,28 +77,34 @@ impl Builder for SourceBuilder {
 }
 
 /// The `test` project over a scratch repository, and an open cache.
-struct Fixture {
-    origin: TempDir,
-    cache: TempDir,
-    store: Arc<ArtifactStore>,
-    registry: ProjectRegistry,
+pub(super) struct Fixture {
+    pub(super) origin: TempDir,
+    pub(super) cache: TempDir,
+    pub(super) store: Arc<ArtifactStore>,
+    pub(super) registry: ProjectRegistry,
 }
 
 impl Fixture {
     /// The repository and an empty cache.
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
+        Self::cloning(None, vec![])
+    }
+
+    /// The same, the project cloned from `url` instead (`None`: from the
+    /// repository) and its version looked up in `version_files` first.
+    pub(super) fn cloning(url: Option<String>, version_files: Vec<&'static str>) -> Self {
         let origin = make_remote_repo();
         let cache = TempDir::new().unwrap();
         let mut registry = ProjectRegistry::new();
         registry.register(Project {
             name: "test".to_string(),
-            repo_url: file_url(&origin),
+            repo_url: url.unwrap_or_else(|| file_url(&origin)),
             owner: "test".to_string(),
             repo: "repo".to_string(),
             default_branch: "main".to_string(),
             is_private: false,
             has_releases: true,
-            builder: Box::new(SourceBuilder),
+            builder: Box::new(SourceBuilder { version_files }),
         });
         Self {
             store: Arc::new(ArtifactStore::open(cache.path()).unwrap()),
@@ -132,6 +144,19 @@ impl Fixture {
         assert_eq!(artifact.path, out.path().join("plugin.zip"));
         assert!(artifact.path.is_file(), "delivered");
         artifact.origin
+    }
+
+    /// Put release `v1.0.0` ([`RELEASE`]) in the cache.
+    pub(super) fn cache_release(&self) {
+        let asset = self.origin.path().join("plugin.zip");
+        std::fs::write(&asset, "asset").unwrap();
+        let source = SourceArtifact {
+            variant_id: None,
+            path: asset,
+            target_name: "plugin.zip".to_string(),
+        };
+        let metadata = ReleaseMetadata::new("test", "v1.0.0");
+        self.store.store_release(&metadata, &[source]).unwrap();
     }
 }
 
@@ -177,17 +202,7 @@ async fn a_local_build_ends_with_its_delivery() {
 #[tokio::test]
 async fn a_cached_release_ends_with_its_delivery() {
     let fixture = Fixture::new();
-    let asset = fixture.origin.path().join("plugin.zip");
-    std::fs::write(&asset, "asset").unwrap();
-    let source = SourceArtifact {
-        variant_id: None,
-        path: asset,
-        target_name: "plugin.zip".to_string(),
-    };
-    fixture
-        .store
-        .store_release(&ReleaseMetadata::new("test", "v1.0.0"), &[source])
-        .unwrap();
+    fixture.cache_release();
 
     let origin = fixture.deliver("release:v1.0.0", |request| request).await;
 

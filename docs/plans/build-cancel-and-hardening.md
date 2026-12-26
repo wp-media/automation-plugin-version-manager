@@ -171,21 +171,26 @@ J phases not named share no file with these. J3 waits for P2.3.
   - `Apvm::run` = `check()`, `within(limits.build, None, Apvm::produce)` (opens the cache, then `BuildCommand::produce`), then `finish` and `close_async`, outside the limit. The public `BuildCommand::execute` applies the limit too.
   - napi: `err.code` is `BuildTimedOut` (its properties: P2.4).
 - **Rule:** `BuildCommand::produce` awaits nothing after delivery; `delivery_tests` checks it at every pause.
-- **For later tests:** `jump(duration)` in `build_limit_e2e.rs` moves tokio's clock past a limit while a real process runs, so no test depends on the machine's speed (instead of F15's short real limits). Copy its rules too: every wait ends when the build ends (`during`); hang guards use wall-clock time on another thread, since tokio's timeouts follow the moved clock (`with_fixture`); the runtime ends before the temp directory is removed; `test_support::assert_all_gone` is async: tokio reaps a killed child only when its driver wakes up.
-- **P2.1C:** drop "no step is stopped by it yet" from the doc of `BuildLimits::step`.
+- **For later tests:** `test_support::jump(duration)` moves tokio's clock past a limit while a real process runs, so no test depends on the machine's speed (instead of F15's short real limits). Copy its rules too: every wait ends when the build ends (`during`); hang guards use wall-clock time on another thread, since tokio's timeouts follow the moved clock (`must_end`); the runtime ends before the temp directory is removed; `test_support::assert_all_gone` is async: tokio reaps a killed child only when its driver wakes up.
 
 ### P2.1B — Limit on builder commands
 
-- **Files:** `core/src/build/runner.rs`, `core/src/commands/{checked_out,build,local_build}.rs`, `core/src/deploy.rs` (`error_code`) and its tests.
-- **Do:** `BuildRunner::step_limit(Option<Duration>)` and a private `run_step(name, command)` = `within(step_limit, Some(name), self.run(command))`, used for setup, build and tool-install commands (name: the step's label). Public `run` stays as it is. New field `step_limit` on `CheckedOut` (literals: `build.rs:1746`, `local_build.rs:458`, `checked_out.rs:457`). `error_code`: `BuildTimedOut` → new constant `BUILD_TIMED_OUT = "build_timed_out"`.
-- **Tests:** a slow step expires with its label; two steps just under the limit pass; an optional tool install only warns (D9); a step that leaves `sleep 30 &` holding the pipe ends at its limit (the test kills that `sleep` itself: F4); `error_code`.
+- **Files:** `core/src/build/runner.rs`, `core/src/commands/{checked_out,build,local_build,deadline}.rs`, `core/src/{deploy,error}.rs`, core README; tests: also `core/src/deploy/tests.rs`, `core/tests/build_limit_e2e.rs`, `process/{Cargo.toml,src/lib.rs}`.
+- **Built:**
+  - `BuildRunner::step_limit(Option<Duration>)`: each setup, build and tool-install command has all of it, and the error names the step's label. Public `run` has no limit. `CheckedOut::step_limit` carries `limits.step` to it.
+  - An optional tool stopped at the limit warns `Failed to install optional tool '<name>': it did not finish within 30 min` (D9), not "The build was stopped".
+  - `deploy::error_code`: `BUILD_TIMED_OUT = "build_timed_out"`.
+  - `within` boxes its work, so nested limits do not grow the build's future (`Apvm::build`: 10.8 KB before, 3.5 KB now).
+- **For later tests:** the clock tools are in `apvm_process::test_support`: `jump`, `during`, `lines_written`, `must_end`, `runtime`.
 
 ### P2.1C — Limit on the pipeline's steps
 
-- **Files:** `core/src/commands/{build,local_build}.rs`, `core/README.md`.
-- **Do:** wrap the call sites of §2's table in `within(limits.step, Some(name), ..)`, in the pipeline, not in the git layer. The lookup before cloning maps expiry to `None`. In the README: the limits, the guarantee, and cancelling by dropping the future.
-- **Tests:** a clone from a stalled server (a local `TcpListener` that accepts and never answers, `http://127.0.0.1:<port>/…`) ends with step `resolve the reference` or `clone`; a warm with `.apvm.lock` held ends with `write the cache`; the build limit ends a build whose steps are all in time.
-- **Done:** with both limits set, no `await` of a build is without one.
+- **Files:** `core/src/commands/{build,local_build,deadline}.rs`, `core/README.md`; tests: `core/src/commands/build/{step_limit,delivery,from_repo}_tests.rs`, `core/tests/build_limit_e2e.rs`.
+- **Built:**
+  - Every call of §2's table is in `within(limits.step, Some(step::…), ..)`; the names are the constants of `commands::deadline::step`. The lookup before the clone maps its expiry to "not found".
+  - `receive_assets` takes the running downloads of a release, so it is what the limit drops. `download_release` reads its options from the `BuildRequest`.
+- **Rule:** a new `await` of the pipeline goes into a limited step. `step_limit_tests` checks every pause of each kind of build (`deadline::armed`); only the cache lookups may be outside, which count for the build limit.
+- **Not tested end to end:** a stalled download or version lookup. Both URLs are GitHub's own (`github/client.rs`), so a test seam stands in for them.
 
 ### P2.2A — A stopped build leaves nothing behind
 

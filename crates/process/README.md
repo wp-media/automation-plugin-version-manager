@@ -66,4 +66,5 @@ must disappear (`kill(pid, 0)`), so a tree that was only stopped fails.
 Other crates use the same helpers through the `test-support` feature, as a
 dev-dependency only (`apvm_process::test_support`: `heartbeat`,
 `assert_all_gone`, `tree_visible`, …). Descendant checks are skipped where
-the process table cannot be read.
+the process table cannot be read. Tests of time limits move tokio's clock
+while a real process runs (`jump`, `during`, `must_end`).

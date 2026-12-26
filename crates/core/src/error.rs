@@ -490,7 +490,7 @@ impl From<crate::git::InvalidGitHubRepo> for Error {
 ///
 /// * `limit` - The limit reached
 /// * `step` - The step's name (cut and escaped here); `None`: the build
-fn timed_out_text(limit: Duration, step: Option<&str>) -> String {
+pub(crate) fn timed_out_text(limit: Duration, step: Option<&str>) -> String {
     let limit = limit_text(limit);
     match step {
         Some(step) => format!(

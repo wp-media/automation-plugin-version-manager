@@ -878,6 +878,13 @@ fn errors_have_the_stable_code_of_their_cause() {
         assert_eq!(error_code(error), BUILD_FAILED, "{error:?}");
     }
     assert_eq!(BUILD_FAILED, "build_failed");
+    // Stopped at a limit, of the build or of one step.
+    for step in [None, Some("npm ci".to_string())] {
+        let limit = std::time::Duration::from_secs(60);
+        let stopped = Error::BuildTimedOut { limit, step };
+        assert_eq!(error_code(&stopped), BUILD_TIMED_OUT, "{stopped:?}");
+    }
+    assert_eq!(BUILD_TIMED_OUT, "build_timed_out");
     // A fork PR the caller did not approve (S4).
     let refused = [
         Error::ForkNotApproved {

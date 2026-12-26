@@ -30,9 +30,36 @@ pub struct BuildLimits {
     /// is covered. Work that can't be interrupted (e.g. a builder's own Rust
     /// hook) is stopped only once it returns.
     pub build: Option<Duration>,
-    /// The longest time for one step of the build. Only checked to be above
-    /// zero so far: no step is stopped by it yet.
+    /// The longest time for one step; each has all of it, and the error names
+    /// the one that was stopped:
+    ///
+    /// - `resolve the reference`: each GitHub or git lookup before the clone;
+    /// - `clone`, `check out`;
+    /// - the builder's own name of a step: each tool install, setup or build
+    ///   command;
+    /// - `download the release`: all assets together;
+    /// - `write the cache`: of a warm only.
+    ///
+    /// Two of them do not end the build: an optional tool that is not
+    /// installed in time is a warning, and a version not found in time before
+    /// the clone is read after it. Opening the cache and looking a build up in
+    /// it only count for [`Self::build`].
     pub step: Option<Duration>,
+}
+
+/// The names of the pipeline's own steps, as [`Error::BuildTimedOut`] shows
+/// them. A builder's command goes by its label.
+pub(crate) mod step {
+    /// Each lookup before the clone.
+    pub(crate) const RESOLVE: &str = "resolve the reference";
+    /// Clone and fetch.
+    pub(crate) const CLONE: &str = "clone";
+    /// From the clone to the verified commit, uncommitted changes included.
+    pub(crate) const CHECK_OUT: &str = "check out";
+    /// All assets of a release.
+    pub(crate) const DOWNLOAD: &str = "download the release";
+    /// The cache write of a warm.
+    pub(crate) const WRITE_CACHE: &str = "write the cache";
 }
 
 impl BuildLimits {
@@ -57,7 +84,8 @@ impl BuildLimits {
 ///
 /// `work` is dropped before the error is returned, so its processes were
 /// killed and its workspace removed by then. It is polled before the clock is
-/// looked at: work that is done wins, however late.
+/// looked at: work that is done wins, however late. It is boxed, so limits
+/// can be nested without the futures around them doubling in size each time.
 ///
 /// # Arguments
 ///
@@ -72,21 +100,68 @@ impl BuildLimits {
 /// # Panics
 ///
 /// With a limit, outside a Tokio runtime with time enabled.
-pub(crate) async fn within<T>(
+pub(crate) fn within<T>(
     limit: Option<Duration>,
     step: Option<&str>,
     work: impl Future<Output = Result<T>>,
-) -> Result<T> {
-    let Some(limit) = limit else {
-        return work.await;
-    };
-    // A limit too far away for the clock never expires (tokio's `timeout`).
-    match tokio::time::timeout(limit, work).await {
-        Ok(outcome) => outcome,
-        Err(_) => Err(Error::BuildTimedOut {
-            limit,
-            step: step.map(str::to_string),
-        }),
+) -> impl Future<Output = Result<T>> {
+    let work = Box::pin(work);
+    async move {
+        let Some(limit) = limit else {
+            return work.await;
+        };
+        #[cfg(test)]
+        let _armed = step.map(armed::enter);
+        // A limit too far away for the clock never expires (tokio's `timeout`).
+        match tokio::time::timeout(limit, work).await {
+            Ok(outcome) => outcome,
+            Err(_) => Err(Error::BuildTimedOut {
+                limit,
+                step: step.map(str::to_string),
+            }),
+        }
+    }
+}
+
+/// Test seam: the limited steps of the current thread, so a test can check
+/// every pause of the pipeline (`build::step_limit_tests`).
+#[cfg(test)]
+pub(crate) mod armed {
+    use std::cell::RefCell;
+
+    thread_local! {
+        /// The steps under way, the innermost last.
+        static UNDER_WAY: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        /// Every step started, in order.
+        static STARTED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Ends its step when dropped.
+    pub(super) struct Armed;
+
+    impl Drop for Armed {
+        fn drop(&mut self) {
+            UNDER_WAY.with_borrow_mut(|steps| steps.pop());
+        }
+    }
+
+    /// Start `step`.
+    pub(super) fn enter(step: &str) -> Armed {
+        UNDER_WAY.with_borrow_mut(|steps| steps.push(step.to_string()));
+        STARTED.with_borrow_mut(|steps| steps.push(step.to_string()));
+        Armed
+    }
+
+    /// Whether a limited step is under way.
+    pub(crate) fn is_armed() -> bool {
+        UNDER_WAY.with_borrow(|steps| !steps.is_empty())
+    }
+
+    /// The steps started since the last call, repetitions in a row left out.
+    pub(crate) fn take_started() -> Vec<String> {
+        let mut steps = STARTED.take();
+        steps.dedup();
+        steps
     }
 }
 
@@ -179,6 +254,18 @@ mod tests {
             let work = seven_after(HOUR * 24);
             assert_eq!(within(Some(limit), None, work).await.unwrap(), 7);
         }
+    }
+
+    #[tokio::test]
+    async fn a_limit_does_not_grow_the_future_it_is_awaited_in() {
+        let big = async {
+            let held = [7_u8; 10_000];
+            sleep(HOUR).await;
+            Ok(held[0])
+        };
+        assert!(size_of_val(&big) >= 10_000, "control");
+        let limited = within(Some(HOUR), None, within(Some(HOUR), None, big));
+        assert!(size_of_val(&limited) < 1_000, "{}", size_of_val(&limited));
     }
 
     #[test]

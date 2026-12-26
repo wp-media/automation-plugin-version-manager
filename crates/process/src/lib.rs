@@ -981,15 +981,102 @@ fn descendants(root: u32, table: &[(u32, u32)]) -> Vec<u32> {
 /// [`assert_all_gone`](test_support::assert_all_gone): test scripts record
 /// their PIDs, and each must disappear (`kill(pid, 0)`; no `ps`). A stopped
 /// (`SIGSTOP`) process still exists, so a tree that was only frozen fails.
+///
+/// Time limits around a real process are tested by moving tokio's clock while
+/// it runs ([`jump`](test_support::jump)), so the machine's speed does not
+/// matter. A limit that does not work must fail such a test, not hang it:
+/// every wait ends with the work it waits for ([`during`](test_support::during)),
+/// and [`must_end`](test_support::must_end) guards the rest.
 #[cfg(all(unix, any(test, feature = "test-support")))]
 pub mod test_support {
     use std::path::Path;
+    use std::pin::pin;
+    use std::sync::mpsc;
+    use std::task::{Context, Waker};
     use std::time::{Duration, Instant};
 
     use rustix::process::{Pid, Signal, kill_process, test_kill_process};
 
     /// How long a check waits for a process to start or to disappear.
     const PATIENCE: Duration = Duration::from_secs(20);
+
+    /// How long [`must_end`] lets a test run.
+    const TEST_LIMIT: Duration = Duration::from_secs(60);
+
+    /// Move tokio's clock `duration` ahead, on a single-threaded runtime
+    /// ([`runtime`]) whose clock runs. `advance` moves it when first polled,
+    /// so this needs no `await` and works inside a callback too.
+    ///
+    /// # Arguments
+    ///
+    /// * `duration` - How much time passes
+    pub fn jump(duration: Duration) {
+        tokio::time::pause();
+        let mut advance = pin!(tokio::time::advance(duration));
+        let _ = advance
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()));
+        tokio::time::resume();
+    }
+
+    /// Run `work` to its end, and `meanwhile` with it for as long as it
+    /// runs: work that ends early shows its result instead of leaving
+    /// `meanwhile` waiting for something that never comes.
+    ///
+    /// # Arguments
+    ///
+    /// * `work` - The work under test; polled first
+    /// * `meanwhile` - What happens while it runs
+    pub async fn during<T>(
+        work: impl Future<Output = T>,
+        meanwhile: impl Future<Output = ()>,
+    ) -> T {
+        let mut work = pin!(work);
+        tokio::select! {
+            biased;
+            result = &mut work => return result,
+            () = meanwhile => {}
+        }
+        work.await
+    }
+
+    /// Run `test` on a thread of its own, so that one that hangs fails after
+    /// a minute. Real time: tokio's own timeouts follow a moved clock.
+    ///
+    /// # Arguments
+    ///
+    /// * `test` - The test; it also removes its files, after its [`runtime`]
+    ///   ended (dropping one waits for its blocking tasks)
+    pub fn must_end(test: impl FnOnce() + Send + 'static) {
+        must_end_within(TEST_LIMIT, test);
+    }
+
+    /// [`must_end`] with its limit.
+    fn must_end_within(limit: Duration, test: impl FnOnce() + Send + 'static) {
+        let (sender, ended) = mpsc::channel::<()>();
+        let testing = std::thread::spawn(move || {
+            let _ends = sender;
+            test();
+        });
+        // Nothing is ever sent: the thread's end, also by a panic, disconnects.
+        let waited = ended.recv_timeout(limit);
+        assert_eq!(
+            waited,
+            Err(mpsc::RecvTimeoutError::Disconnected),
+            "it hangs"
+        );
+        if let Err(panic) = testing.join() {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    /// A single-threaded runtime, as [`jump`] needs.
+    pub fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime")
+    }
 
     /// Whether this machine's process table can be read here: not under a
     /// sandbox that forbids `/bin/ps` (macOS `sandbox-exec`), where only a
@@ -1043,6 +1130,20 @@ pub mod test_support {
         while lines(file).len() < count {
             assert!(Instant::now() < deadline, "{} never grew", file.display());
             std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Wait until `file` has at least `count` complete lines, without
+    /// blocking the runtime. Never gives up: race it with the work that
+    /// writes them ([`during`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `file` - A file test processes append to
+    /// * `count` - Lines to wait for
+    pub async fn lines_written(file: &Path, count: usize) {
+        while lines(file).len() < count {
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
 
@@ -1185,6 +1286,47 @@ pub mod test_support {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn a_jump_ends_a_timeout_while_a_process_runs() {
+            must_end(|| {
+                runtime().block_on(async {
+                    let limit = Duration::from_secs(3600);
+                    let mut sleeper = crate::command("sleep");
+                    let running = crate::output(sleeper.arg("30"));
+                    let limited = tokio::time::timeout(limit, running);
+                    let ended = during(limited, async { jump(limit) }).await;
+                    assert!(ended.is_err(), "{ended:?}");
+                });
+            });
+        }
+
+        #[test]
+        fn work_that_ends_first_does_not_wait_for_what_runs_with_it() {
+            let ended = runtime().block_on(during(async { 7 }, std::future::pending()));
+            assert_eq!(ended, 7);
+        }
+
+        #[test]
+        fn a_test_that_hangs_fails() {
+            let (release, released) = mpsc::channel::<()>();
+            let hanging = move || {
+                let _ = released.recv();
+            };
+            let limit = Duration::from_millis(100);
+            let failed = std::panic::catch_unwind(|| must_end_within(limit, hanging));
+            drop(release);
+            let message = failed.expect_err("it passed");
+            let message = message.downcast_ref::<String>().unwrap();
+            assert!(message.contains("it hangs"), "{message}");
+        }
+
+        #[test]
+        fn a_test_that_fails_keeps_its_own_message() {
+            let failed = std::panic::catch_unwind(|| must_end(|| panic!("its own")));
+            let message = failed.expect_err("it passed");
+            assert_eq!(message.downcast_ref::<&str>(), Some(&"its own"));
+        }
 
         #[test]
         fn complete_lines_and_pids_only() {
