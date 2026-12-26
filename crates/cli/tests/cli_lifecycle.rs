@@ -10,6 +10,7 @@
 
 mod common;
 
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use common::{Sandbox, assert_exit, repo_skill_file, stderr};
@@ -399,6 +400,16 @@ fn skill_global_install_through_a_symlinked_agents_skills_parent() {
 // ─────────────────────────────────────────────────────────────────────────────
 // uninstall (against a throwaway copy of the binary)
 // ─────────────────────────────────────────────────────────────────────────────
+
+/// See [`Sandbox::installed_copy`] for why this matters on macOS.
+#[test]
+fn an_installed_copy_made_again_is_a_new_file() {
+    let sandbox = Sandbox::new();
+    // Kept open, so the file system cannot give its inode to the new file.
+    let first = std::fs::File::open(sandbox.installed_copy()).expect("first copy");
+    let second = std::fs::metadata(sandbox.installed_copy()).expect("second copy");
+    assert_ne!(first.metadata().expect("still open").ino(), second.ino());
+}
 
 #[test]
 fn uninstall_without_a_yes_answer_changes_nothing() {
