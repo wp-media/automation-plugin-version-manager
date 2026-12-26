@@ -318,3 +318,29 @@ fn the_lock_directory_is_private_and_an_existing_one_keeps_its_mode() {
     LockDir::open(root.path()).unwrap();
     assert_eq!(mode(), 0o750);
 }
+
+#[test]
+fn the_age_of_a_lock_file_is_judged_under_its_lock() {
+    // What gc meets when a build used the file after gc first looked at it.
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("file");
+    let file = fs::File::create(&path).unwrap();
+    remove_if_unused(&path).unwrap();
+    assert!(path.exists());
+    file.try_lock().expect("gc freed the lock");
+    file.unlock().unwrap();
+
+    file.set_modified(SystemTime::now() - UNUSED_AGE).unwrap();
+    remove_if_unused(&path).unwrap();
+    drop(file);
+    assert!(!path.exists());
+}
+
+#[test]
+fn gc_never_creates_a_lock_file() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("file");
+    let gone = remove_if_unused(&path).unwrap_err();
+    assert_eq!(gone.kind(), io::ErrorKind::NotFound);
+    assert!(!path.exists());
+}

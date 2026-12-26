@@ -178,8 +178,9 @@ impl CacheMaintenance {
     /// Reconcile the database with disk (`apvm cache gc [--checksum]`):
     /// remove what [`verify`](CacheMaintenance::verify) at the same `mode`
     /// reports — records whose files are missing or damaged, with the bad
-    /// files — plus orphan directories and stale temp files. The next build
-    /// caches a removed entry again. Removes only what the store could have
+    /// files — plus orphan directories, stale temp files and (not reported)
+    /// build lock files unused for a week. The next build caches a removed
+    /// entry again. Removes only what the store could have
     /// created, never follows symlinks, and keeps files it cannot read
     /// (listed in [`GcReport::failures`]).
     ///

@@ -5,14 +5,16 @@
 //! operating system frees the lock when its process dies, so there is nothing
 //! stale to clean up. The files are never read or written: Windows forbids
 //! reading a locked one. What others can see is its modification time, which
-//! every holder renews right after locking.
+//! every holder renews right after locking; `gc` deletes files that nobody
+//! locked for a week.
 //!
 //! These locks save work; they guard nothing. The cache stays correct without
 //! them (that is [`StoreLock`](crate::lock::StoreLock)'s job), so a caller
 //! that cannot lock simply builds. **Order:** build lock first, then
 //! `StoreLock`; nothing that holds `StoreLock` may wait for a build lock.
 
-use std::fs::{self, DirBuilder, TryLockError};
+use std::ffi::OsStr;
+use std::fs::{self, DirBuilder, Metadata, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -35,6 +37,14 @@ const GATE_PATIENCE: Duration = Duration::from_secs(1);
 
 /// Pause between two tries to enter the gate.
 const GATE_PAUSE: Duration = Duration::from_millis(1);
+
+/// What follows the hash in the name of a lock file.
+const LOCK_SUFFIX: &str = ".lock";
+
+/// `gc` deletes a lock file that nobody locked for this long. Deleting one
+/// that another process is just opening lets two builds run at once, so it
+/// must be far longer than a file in use goes without being locked.
+const UNUSED_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// The build a claim is about; its variants are given separately. The same
 /// identity as in the cache, so whoever waits for it can use the result.
@@ -97,7 +107,16 @@ fn lock_file_name<'p>(parts: impl IntoIterator<Item = &'p str>) -> String {
         hasher.update((part.len() as u64).to_le_bytes());
         hasher.update(part.as_bytes());
     }
-    format!("{}.lock", fsx::to_hex(&hasher.finalize()[..16]))
+    format!("{}{LOCK_SUFFIX}", fsx::to_hex(&hasher.finalize()[..16]))
+}
+
+/// Whether `name` is one that [`lock_file_name`] can produce.
+fn is_lock_file_name(name: &OsStr) -> bool {
+    name.to_str()
+        .and_then(|name| name.strip_suffix(LOCK_SUFFIX))
+        .is_some_and(|hash| {
+            hash.len() == 32 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
 }
 
 /// The answer of [`ArtifactStore::claim_build`].
@@ -507,6 +526,70 @@ fn create_private_dir(path: &Path) -> io::Result<()> {
         }
         created => created,
     }
+}
+
+/// Delete the lock files of the store at `base_dir` that nobody locked for
+/// [`UNUSED_AGE`]. Never waits for a lock, follows no symlink, and leaves
+/// everything else, the directory too, in place. Best effort: a file that
+/// cannot be examined or deleted stays, and only the debug log says so.
+pub(crate) fn remove_unused_lock_files(base_dir: &Path) {
+    let Some(dir) = layout::managed_dir(&base_dir.join(paths::BUILD_LOCKS_DIR)) else {
+        return;
+    };
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(err) => {
+            tracing::debug!(dir = %dir.display(), error = %err, "gc: cannot list build locks");
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        // Looked at first without opening it, so that files in use are not
+        // locked for nothing, and a symlink is not followed.
+        let is_candidate = is_lock_file_name(&entry.file_name())
+            && fs::symlink_metadata(&path).is_ok_and(|meta| is_unused(&meta));
+        if !is_candidate {
+            continue;
+        }
+        if let Err(err) = remove_if_unused(&path) {
+            tracing::debug!(path = %path.display(), error = %err, "gc: build lock file stays");
+        }
+    }
+}
+
+/// Delete the lock file `path` if its lock is free and, judged while holding
+/// it, it is unused: whoever had the lock just before renewed its time.
+///
+/// # Errors
+///
+/// The I/O error when the file cannot be opened (it is never created),
+/// locked, inspected or deleted.
+fn remove_if_unused(path: &Path) -> io::Result<()> {
+    let file = OpenOptions::new().read(true).write(true).open(path)?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => return Ok(()),
+        Err(TryLockError::Error(err)) => return Err(err),
+    }
+    let meta = file.metadata();
+    // Held until after the deletion, which Windows allows too: std opens
+    // files with `FILE_SHARE_DELETE`.
+    let _locked = LockedFile::new(file);
+    if is_unused(&meta?) {
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+/// Whether `meta` is of a regular file not modified for [`UNUSED_AGE`]. Not
+/// so if its time cannot be read or lies in the future.
+fn is_unused(meta: &Metadata) -> bool {
+    let age = meta
+        .modified()
+        .ok()
+        .and_then(|modified| SystemTime::now().duration_since(modified).ok());
+    meta.is_file() && age.is_some_and(|age| age >= UNUSED_AGE)
 }
 
 #[cfg(test)]
