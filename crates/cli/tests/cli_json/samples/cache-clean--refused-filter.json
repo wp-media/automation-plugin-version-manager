@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "error": {
+    "code": "invalid_input",
+    "message": "Configuration error: unknown time unit 'y' in '30y' — use m, h, d, or w",
+    "problems": []
+  }
+}

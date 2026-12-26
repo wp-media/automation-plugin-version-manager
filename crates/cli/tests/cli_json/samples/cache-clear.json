@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "cache_dir": "<CACHE>",
+  "report": {
+    "dry_run": false,
+    "builds_deleted": 2,
+    "releases_deleted": 2,
+    "bytes_freed": 156,
+    "failures": []
+  }
+}

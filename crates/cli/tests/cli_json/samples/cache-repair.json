@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "cache_dir": "<CACHE>",
+  "report": {
+    "outcome": "recovered",
+    "quarantined_database": "<CACHE>/apvm.db.corrupt-<MS>",
+    "builds_adopted": 2,
+    "artifacts_adopted": 3,
+    "entries_skipped": 1,
+    "orphan_release_dirs": 2
+  },
+  "notices": [
+    {
+      "kind": "hint",
+      "message": "2 cached release(s) could not be re-indexed (re-download or `apvm cache gc`)"
+    }
+  ]
+}

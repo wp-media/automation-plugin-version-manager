@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "cache_dir": "<CACHE>",
+  "report": {
+    "outcome": "healthy",
+    "quarantined_database": null,
+    "builds_adopted": 0,
+    "artifacts_adopted": 0,
+    "entries_skipped": 0,
+    "orphan_release_dirs": 0
+  }
+}

@@ -1,0 +1,31 @@
+{
+  "schema": 1,
+  "cache_dir": "<CACHE>",
+  "report": {
+    "total_bytes": 156,
+    "builds_bytes": 96,
+    "releases_bytes": 60,
+    "build_count": 2,
+    "release_count": 2,
+    "file_count": 5,
+    "database_bytes": "<BYTES>",
+    "oldest_build": "<TIME>",
+    "newest_build": "<TIME>",
+    "projects": [
+      {
+        "project": "backwpup",
+        "builds_bytes": 65,
+        "releases_bytes": 29,
+        "build_count": 1,
+        "release_count": 1
+      },
+      {
+        "project": "wp-rocket",
+        "builds_bytes": 31,
+        "releases_bytes": 31,
+        "build_count": 1,
+        "release_count": 1
+      }
+    ]
+  }
+}

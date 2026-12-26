@@ -1,0 +1,89 @@
+{
+  "schema": 1,
+  "ok": false,
+  "cache_dir": "<CACHE>",
+  "check": "checksum",
+  "issues": [
+    {
+      "project": "imagify",
+      "filename": "imagify.zip",
+      "path": "<CACHE>/imagify/commits/2.3/ddddddd/imagify.zip",
+      "problem": {
+        "kind": "missing",
+        "expected": null,
+        "actual": null,
+        "details": null
+      }
+    },
+    {
+      "project": "wp-rocket",
+      "filename": "checksum.zip",
+      "path": "<CACHE>/wp-rocket/commits/3.21.0/ccccccc/checksum.zip",
+      "problem": {
+        "kind": "checksum_mismatch",
+        "expected": "b237e9d0b10817b87016c74ef5f3bfdd3ca82815eb86898c0800b7369a490d0b",
+        "actual": "8110abce3151ea9e33b2a78be99049c29cf5923022e6da85739ddb6dc074b447",
+        "details": null
+      }
+    },
+    {
+      "project": "wp-rocket",
+      "filename": "missing.zip",
+      "path": "<CACHE>/wp-rocket/commits/3.21.0/ccccccc/missing.zip",
+      "problem": {
+        "kind": "missing",
+        "expected": null,
+        "actual": null,
+        "details": null
+      }
+    },
+    {
+      "project": "wp-rocket",
+      "filename": "record.zip",
+      "path": "<CACHE>/wp-rocket/commits/3.21.0/ccccccc/record.zip",
+      "problem": {
+        "kind": "invalid_record",
+        "expected": null,
+        "actual": null,
+        "details": "corrupt stored metadata: stored file size -1 is negative"
+      }
+    },
+    {
+      "project": "wp-rocket",
+      "filename": "size.zip",
+      "path": "<CACHE>/wp-rocket/commits/3.21.0/ccccccc/size.zip",
+      "problem": {
+        "kind": "size_mismatch",
+        "expected": 19,
+        "actual": 3,
+        "details": null
+      }
+    },
+    {
+      "project": "wp-rocket",
+      "filename": "unreadable.zip",
+      "path": "<CACHE>/wp-rocket/commits/3.21.0/ccccccc/unreadable.zip",
+      "problem": {
+        "kind": "unreadable",
+        "expected": null,
+        "actual": null,
+        "details": "failed to open <CACHE>/wp-rocket/commits/3.21.0/ccccccc/unreadable.zip: Permission denied (os error 13)"
+      }
+    },
+    {
+      "project": "imagify",
+      "filename": "imagify.zip",
+      "path": "<CACHE>/imagify/releases/2.2/imagify.zip",
+      "problem": {
+        "kind": "missing",
+        "expected": null,
+        "actual": null,
+        "details": null
+      }
+    }
+  ],
+  "remedies": [
+    "Run `apvm cache gc --checksum` to remove the damaged entries; the next build caches them again.",
+    "Files that cannot be read are kept by gc: fix their permissions, then verify again."
+  ]
+}
