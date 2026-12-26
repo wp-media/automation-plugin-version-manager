@@ -365,6 +365,8 @@ export declare class Apvm {
    *   `SourceRepoApprovalStale` when `approvedForkCommit` is not the
    *   commit `gitRef` resolves to there now, with `err.repo`,
    *   `err.approved` and `err.current`
+   * - `BuildTimedOut` for a build stopped at a time limit: 1 hour in all,
+   *   30 minutes for each step
    * - `GenericFailure` for git, build, or I/O errors
    *
    * # TypeScript
