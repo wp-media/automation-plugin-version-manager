@@ -496,7 +496,7 @@ Otherwise it:
 
 A build that misses the cache takes a build lock per variant (project, version, full commit, variant), kept in the cache directory, and holds it until its cache write ended or was given up. If others hold the lock of **every** variant it still misses, it waits for them, whether they run in this process or another one:
 
-- It reports `WaitForBuild` once (`Waiting for another build of backwpup v9.99.99 @ 1dceea8`), looks in the cache every 500 ms and holds nothing meanwhile. When everything is there it delivers it (origin `Cache`): the same files for both callers.
+- It reports `WaitForBuild` once (`Waiting for another build of backwpup v9.99.99 @ 1dceea8`), looks in the cache every 500 ms and holds no lock meanwhile. When everything is there it delivers it (origin `Cache`): the same files for both callers.
 - When the other build ends without a result (failed, stopped, killed, not stored), one of the waiting builds takes over. After two such builds the rest stop waiting and all build.
 - It waits at most as long as the shorter of its two [limits](#time-limits-and-cancelling), 30 min by default. Then it reports one `Warning` and builds.
 

@@ -961,30 +961,32 @@ fn a_build_without_a_use_for_the_cache_neither_waits_nor_locks() {
         // It did look in the cache, as it may.
         assert_eq!(caller.told("start Cache").len(), 1, "the approved fork");
 
-        // Nor does a commit that GitHub could not complete.
+        // Nor does a commit that GitHub could not complete, however short.
         let project = apvm.registry.get("test").unwrap();
-        let short = stage.commit()[..10].to_string();
-        let resolved = ResolvedRef {
-            input: format!("commit:{short}"),
-            source: RefSource::Commit(short.clone()),
-            git_ref: short.clone(),
-            commit_sha: Some(short),
-            fork: None,
-        };
-        let produced: Produced = command
-            .build_resolved_on(
-                &of("commit"),
-                project,
-                &BuildTarget::registry(project),
-                resolved,
-                &caller,
-                false,
-                &WaitClock::default(),
-            )
-            .await
-            .unwrap();
-        produced.finish(&caller).await;
-        assert!(!stage.has_lock_files(), "an abbreviated commit");
+        for length in [10, 5] {
+            let short = stage.commit()[..length].to_string();
+            let resolved = ResolvedRef {
+                input: format!("commit:{short}"),
+                source: RefSource::Commit(short.clone()),
+                git_ref: short.clone(),
+                commit_sha: Some(short),
+                fork: None,
+            };
+            let produced: Produced = command
+                .build_resolved_on(
+                    &of("commit"),
+                    project,
+                    &BuildTarget::registry(project),
+                    resolved,
+                    &caller,
+                    false,
+                    &WaitClock::default(),
+                )
+                .await
+                .unwrap();
+            produced.finish(&caller).await;
+            assert!(!stage.has_lock_files(), "a commit of {length} characters");
+        }
         caller.assert_did_not_wait();
 
         stage.store.clear_all().unwrap();

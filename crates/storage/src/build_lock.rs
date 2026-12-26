@@ -245,7 +245,7 @@ impl ArtifactStore {
     /// Ask for the right to build `variants` of `key` (`None`: the
     /// variant-less artifact; duplicates count once). Never waits for a
     /// build, so a caller that is told [`BuildClaim::Busy`] asks again later;
-    /// it holds nothing meanwhile. Does not count as a use of the build.
+    /// it holds no lock meanwhile. Does not count as a use of the build.
     ///
     /// A variant is missing when it is not cached or one of its files is
     /// damaged. As long as one missing variant is free, the answer is

@@ -143,14 +143,16 @@ impl<'a> Wait<'a> {
 }
 
 /// Find out, after a miss in the cache, whether to build now, waiting as long
-/// as others make all that is missing. Never fails, and holds nothing while it waits: neither a lock, nor
-/// the database connection, nor a thread. Dropping it ends the wait at once;
-/// a question under way ends on its own and frees what it locked.
+/// as others make all that is missing. Never fails, and between two questions
+/// holds neither a lock nor a thread; the cache stays open, though (`ask` has
+/// it), as during any build. Dropping it ends the wait at once; a question
+/// under way ends on its own and frees what it locked.
 ///
 /// The first time others are busy, [`BuildPhase::WaitForBuild`] is reported
 /// (and its end) and `clock` stands still until this returns. A build that
 /// need not wait reports nothing and is told to build. A wait that took
-/// [`BuildLimits::longest_wait`] ends with one warning.
+/// [`BuildLimits::longest_wait`] ends with one warning. Only a cache that does
+/// not answer can prolong it, by one question ([`ANSWER_WAIT`] at most).
 ///
 /// # Arguments
 ///
@@ -244,18 +246,24 @@ where
 
 /// Free `locks`, on a blocking thread and waiting at most [`FREE_WAIT`]: on a
 /// dead network mount even that can hang, and must not hold up a delivered
-/// build. Others see them free once this returns.
+/// build. Others see them free once this returns, unless that time ran out.
 ///
 /// # Panics
 ///
 /// With locks, outside a Tokio runtime with time enabled.
 pub(crate) async fn free(locks: Option<BuildLocks>) {
+    free_within(locks, FREE_WAIT).await;
+}
+
+/// [`free`], waiting at most `wait`; the locks are freed even if that ends
+/// first.
+async fn free_within(locks: Option<BuildLocks>, wait: Duration) {
     let Some(locks) = locks else {
         return;
     };
     let freeing = tokio::task::spawn_blocking(move || drop(locks));
-    if tokio::time::timeout(FREE_WAIT, freeing).await.is_err() {
-        tracing::debug!("the build locks are still held after {FREE_WAIT:?}; not waiting");
+    if tokio::time::timeout(wait, freeing).await.is_err() {
+        tracing::debug!("the build locks are still held after {wait:?}; not waiting");
     }
 }
 
