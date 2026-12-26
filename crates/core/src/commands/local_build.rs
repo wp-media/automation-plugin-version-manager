@@ -81,6 +81,8 @@ pub struct LocalOrigin {
 ///   `no_cache` is irrelevant: nothing is cached)
 /// * `source` - The local repository
 /// * `project` - The registry project being built
+/// * `token` - apvm's GitHub token, if any: never used, only kept out of
+///   errors
 /// * `reporter` - Receives the build events
 /// * `warm_cache` - Must be `false`: a local build can't warm the cache
 ///
@@ -104,6 +106,7 @@ pub(crate) async fn run_local_build(
     request: &BuildRequest,
     source: &LocalSource,
     project: &Project,
+    token: Option<&str>,
     reporter: &dyn ProgressReporter,
     warm_cache: bool,
 ) -> Result<BuildOutput> {
@@ -135,6 +138,7 @@ pub(crate) async fn run_local_build(
         workspace: &workspace,
         resolved,
         untrusted,
+        token,
         origin: LocalOrigin {
             repo_dir: repo.root().to_path_buf(),
             uncommitted: source.uncommitted,
@@ -396,6 +400,8 @@ struct LocalCheckout<'a> {
     /// Whether the repository is untrusted (approved): build without
     /// credentials.
     untrusted: bool,
+    /// apvm's GitHub token, if any, to keep out of errors.
+    token: Option<&'a str>,
     /// What the build is built from, for [`BuildOutput::local`].
     origin: LocalOrigin,
 }
@@ -468,6 +474,7 @@ async fn build_variants(
         pinned: ctx.request.version.is_some(),
         strip_credentials: ctx.untrusted,
         step_limit: ctx.request.limits.step,
+        token: ctx.token,
     };
     let delivery = Delivery::Output(ctx.request.output_dir.as_path());
     build_checked_out(&spec, &variants, delivery, reporter).await

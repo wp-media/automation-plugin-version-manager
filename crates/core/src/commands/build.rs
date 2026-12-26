@@ -1244,12 +1244,13 @@ impl<'a> BuildCommand<'a> {
         from_repo::refuse_release_ref(&request)?;
 
         // A local-repository build takes its own pipeline from here: no
-        // token, no GitHub resolution, never the cache.
+        // token (but to hide it), no GitHub resolution, never the cache.
         if let Some(source) = &request.local {
             return local_build::run_local_build(
                 &request,
                 source,
                 project_info,
+                self.config.github_token.as_deref(),
                 reporter,
                 warm_cache,
             )
@@ -1921,6 +1922,7 @@ impl<'a> BuildCommand<'a> {
                 pinned: request.version.is_some(),
                 strip_credentials: target.strips_credentials(&resolved),
                 step_limit: request.limits.step,
+                token: self.config.github_token.as_deref(),
             };
             let keep = Delivery::KeepInWorkspace;
             let built = build_checked_out(&spec, &build_variant_strs, keep, reporter).await?;

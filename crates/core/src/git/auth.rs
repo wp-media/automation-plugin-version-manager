@@ -43,6 +43,10 @@ const TOKEN_USER: &str = "x-access-token";
 /// What a secret is replaced with in messages.
 const REDACTED: &str = "[REDACTED]";
 
+/// The fewest characters of a value that [`redact_credentials`] hides: no
+/// real credential is shorter, and hiding `1` or `test` would ruin the text.
+const MIN_CREDENTIAL_CHARS: usize = 8;
+
 /// Environment variable holding the number of `GIT_CONFIG_KEY_<n>` pairs.
 const CONFIG_COUNT: &str = "GIT_CONFIG_COUNT";
 
@@ -181,6 +185,31 @@ pub(crate) fn with_rejection_hint(text: String) -> String {
 pub(crate) fn redact_token(text: &str, token: &str) -> String {
     // The credential is always longer than the token: replace it first.
     redact_secrets(text, &[credential(token), token.to_string()])
+}
+
+/// [`redact_token`] for several credentials: what a program that had them
+/// printed, made fit for messages and logs. Cut a text only after this: a
+/// credential cut short is not found.
+///
+/// # Arguments
+///
+/// * `text` - What was printed
+/// * `credentials` - The credentials, in any order; spaces around one do not
+///   count, and one shorter than [`MIN_CREDENTIAL_CHARS`] is left alone
+pub(crate) fn redact_credentials(text: &str, credentials: &[String]) -> String {
+    let mut credentials: Vec<&str> = credentials
+        .iter()
+        .map(|credential| credential.trim())
+        .filter(|credential| credential.chars().count() >= MIN_CREDENTIAL_CHARS)
+        .collect();
+    // Longest first: one that holds another (`COMPOSER_AUTH` often has the
+    // GitHub token) would no longer be found once the other is replaced.
+    credentials.sort_by_key(|credential| std::cmp::Reverse(credential.len()));
+    credentials
+        .iter()
+        .fold(text.to_string(), |text, credential| {
+            redact_token(&text, credential)
+        })
 }
 
 /// Replaces each non-empty secret of `secrets` in `text` with `[REDACTED]`.
@@ -605,6 +634,40 @@ mod tests {
         // An empty token must not splice `[REDACTED]` between every char.
         let auth = TokenAuth::new("https://h/", "", None).unwrap();
         assert_eq!(auth.redact("abc"), "abc");
+    }
+
+    #[test]
+    fn redact_credentials_hides_each_in_both_forms() {
+        let other = "npm_FAKEFAKE";
+        let credentials = [format!(" {TOKEN}\n"), other.to_string()];
+        let text = format!("{other} {TOKEN}, {} {}", credential(TOKEN), &TOKEN[1..]);
+        assert_eq!(
+            redact_credentials(&text, &credentials),
+            format!("[REDACTED] [REDACTED], [REDACTED] {}", &TOKEN[1..])
+        );
+    }
+
+    #[test]
+    fn redact_credentials_hides_one_that_holds_another_whole() {
+        let auth = format!(r#"{{"github-oauth":{{"h":"{TOKEN}"}},"bearer":{{"p":"FAKEFAKE"}}}}"#);
+        for credentials in [
+            [TOKEN.to_string(), auth.clone()],
+            [auth.clone(), TOKEN.into()],
+        ] {
+            let clean = redact_credentials(&format!("{auth} {TOKEN}"), &credentials);
+            assert_eq!(clean, "[REDACTED] [REDACTED]");
+        }
+    }
+
+    #[test]
+    fn redact_credentials_leaves_ordinary_text_alone() {
+        let text = "npm ERR! 1 test failed: a.b.c.d";
+        let short = ["", " ", "1", "test", "a.b.c.d"].map(String::from);
+        assert_eq!(redact_credentials(text, &short), text);
+        assert_eq!(redact_credentials(text, &[]), text);
+        // The shortest that counts.
+        let clean = redact_credentials("a.b.c.d. x", &["a.b.c.d.".into()]);
+        assert_eq!(clean, "[REDACTED] x");
     }
 
     #[test]

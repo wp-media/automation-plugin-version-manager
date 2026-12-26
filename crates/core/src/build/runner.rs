@@ -7,7 +7,9 @@ use std::time::Duration;
 use which::which;
 
 use crate::commands::deadline::within;
+use crate::commands::trust::credential_env_values;
 use crate::error::{Error, Result, timed_out_text};
+use crate::git::redact_credentials;
 
 use super::BuildContext;
 use super::plugins::{BuildArtifact, Builder, ToolDependency};
@@ -48,6 +50,9 @@ pub struct BuildRunner<'r> {
     /// The longest time for each command of a build
     /// ([`step_limit`](Self::step_limit)); no limit by default.
     step_limit: Option<Duration>,
+    /// apvm's GitHub token, which no error shows
+    /// ([`hide_token`](Self::hide_token)); `None` by default.
+    token: Option<String>,
 }
 
 impl<'r> BuildRunner<'r> {
@@ -61,6 +66,7 @@ impl<'r> BuildRunner<'r> {
             reporter: &NullReporter,
             removed_env: Vec::new(),
             step_limit: None,
+            token: None,
         }
     }
 
@@ -74,6 +80,7 @@ impl<'r> BuildRunner<'r> {
             reporter,
             removed_env: Vec::new(),
             step_limit: None,
+            token: None,
         }
     }
 
@@ -110,6 +117,19 @@ impl<'r> BuildRunner<'r> {
     #[must_use]
     pub fn step_limit(mut self, limit: Option<Duration>) -> Self {
         self.step_limit = limit;
+        self
+    }
+
+    /// Keep apvm's GitHub `token` out of errors too, wherever a command got
+    /// it (`~/.apvm/config.json`, `gh auth token`). The credentials of the
+    /// environment always are ([`run`](Self::run)).
+    ///
+    /// # Arguments
+    ///
+    /// * `token` - The token; `None` without one
+    #[must_use]
+    pub fn hide_token(mut self, token: Option<&str>) -> Self {
+        self.token = token.map(String::from);
         self
     }
 
@@ -223,6 +243,14 @@ impl<'r> BuildRunner<'r> {
     ///
     /// Variables named with [`without_env`](Self::without_env) are removed
     /// from its environment.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`] when the shell cannot be run. [`Error::Build`] when the
+    /// command fails, with its stderr, where `[REDACTED]` replaces the
+    /// credentials it could print ([`hide_token`](Self::hide_token)): the
+    /// message is shown, logged and passed on. A successful command's output
+    /// is returned as it is.
     pub async fn run(&self, command: &str) -> Result<BuildOutput> {
         #[cfg(unix)]
         let mut shell = {
@@ -249,11 +277,23 @@ impl<'r> BuildRunner<'r> {
         if !build_output.success {
             return Err(Error::Build(format!(
                 "Command '{}' failed with exit code {:?}: {}",
-                command, build_output.exit_code, build_output.stderr
+                command,
+                build_output.exit_code,
+                self.redact(&build_output.stderr)
             )));
         }
 
         Ok(build_output)
+    }
+
+    /// `text`, printed by a command, without the credentials of apvm's
+    /// environment and without its token. Those kept from the command
+    /// ([`without_env`](Self::without_env)) count too: it runs as the same
+    /// user, who can read them elsewhere.
+    fn redact(&self, text: &str) -> String {
+        let mut credentials = credential_env_values();
+        credentials.extend(self.token.clone());
+        redact_credentials(text, &credentials)
     }
 
     /// [`run`](Self::run) `command` as a step of a build, within the
@@ -1448,8 +1488,8 @@ mod env_tests {
     use super::*;
     use crate::commands::trust::CREDENTIAL_ENV_VARS;
 
-    /// Set (to `1`) only in the child process that
-    /// `without_env_hides_credentials_from_commands` re-runs itself in.
+    /// Set (to `1`) only in the child process that a test re-runs itself in
+    /// ([`in_child_with_credentials`]).
     const CHILD_ENV: &str = "APVM_TEST_RUNNER_ENV_CHILD";
 
     /// The value the child gets for credential variable `name`.
@@ -1457,18 +1497,18 @@ mod env_tests {
         format!("apvm-test-{name}")
     }
 
-    /// Setting env vars in this (multi-threaded) test process is unsound,
-    /// so the test re-runs itself as a child of the test binary with every
-    /// [`CREDENTIAL_ENV_VARS`] set, and the child does the checks.
-    #[tokio::test]
-    async fn without_env_hides_credentials_from_commands() {
+    /// Run `check` with every [`CREDENTIAL_ENV_VARS`] set. Setting env vars
+    /// in this (multi-threaded) test process is unsound, so the test `name`
+    /// of this module re-runs itself as a child of the test binary, and the
+    /// child does the checks.
+    async fn in_child_with_credentials(name: &str, check: impl AsyncFnOnce()) {
         if std::env::var_os(CHILD_ENV).is_some() {
-            check_visibility().await;
+            check().await;
             return;
         }
         let module = module_path!();
         let module = module.split_once("::").map_or(module, |(_, rest)| rest);
-        let name = format!("{module}::without_env_hides_credentials_from_commands");
+        let name = format!("{module}::{name}");
         let mut child = std::process::Command::new(std::env::current_exe().unwrap());
         child
             .args(["--exact", &name, "--nocapture", "--test-threads=1"])
@@ -1482,6 +1522,18 @@ mod env_tests {
         assert!(output.status.success(), "{stdout}\n{stderr}");
         // Guards against a filter that matched nothing (0 tests also passes).
         assert!(stdout.contains("1 passed"), "{stdout}\n{stderr}");
+    }
+
+    #[tokio::test]
+    async fn without_env_hides_credentials_from_commands() {
+        let name = "without_env_hides_credentials_from_commands";
+        in_child_with_credentials(name, check_visibility).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_command_shows_no_credential_it_printed() {
+        let name = "a_failed_command_shows_no_credential_it_printed";
+        in_child_with_credentials(name, check_redaction).await;
     }
 
     /// A shell command that succeeds only when `name` is set to `value`.
@@ -1510,6 +1562,50 @@ mod env_tests {
     #[cfg(windows)]
     fn is_unset(name: &str) -> String {
         format!("if defined {name} exit 1")
+    }
+
+    /// A shell command that prints the file `said` on stderr and fails.
+    #[cfg(unix)]
+    const SAYS: &str = "cat said >&2; exit 1";
+
+    /// A shell command that prints the file `said` on stderr and fails.
+    #[cfg(windows)]
+    const SAYS: &str = "type said 1>&2 & exit 1";
+
+    /// The child's checks: each credential of the environment, even one kept
+    /// from the command, and apvm's token are replaced in a failed command's
+    /// error, alone and as git sends it; the rest of its stderr is whole.
+    async fn check_redaction() {
+        let own = "apvm-test-own-token";
+        let agent = fake_value("SSH_AUTH_SOCK");
+        let said = |hidden: &dyn Fn(&str) -> String| -> String {
+            let secret = CREDENTIAL_ENV_VARS
+                .iter()
+                .filter(|v| **v != "SSH_AUTH_SOCK");
+            let mut values: Vec<String> = secret.map(|v| fake_value(v)).collect();
+            values.push(own.into());
+            let line = |value: &String| {
+                let sent = crate::git::credential(value);
+                format!("T={} Basic {}.\n", hidden(value), hidden(&sent))
+            };
+            let lines: String = values.iter().map(line).collect();
+            format!("npm ERR! 1 failed, agent {agent}\n{lines}")
+        };
+        let workspace = TempDir::new().unwrap();
+        let context = BuildContext::new(
+            workspace.path().to_path_buf(),
+            workspace.path().to_path_buf(),
+        );
+        std::fs::write(workspace.path().join("said"), said(&str::to_string)).unwrap();
+        let plain = BuildRunner::new(context.clone()).hide_token(Some(own));
+        let stripped = BuildRunner::new(context)
+            .hide_token(Some(own))
+            .without_env(CREDENTIAL_ENV_VARS);
+        for runner in [plain, stripped] {
+            let error = runner.run(SAYS).await.unwrap_err().to_string();
+            let (_, stderr) = error.split_once("Some(1): ").unwrap();
+            assert_eq!(stderr, said(&|_| "[REDACTED]".into()));
+        }
     }
 
     /// The child's checks: each credential reaches a plain runner's
