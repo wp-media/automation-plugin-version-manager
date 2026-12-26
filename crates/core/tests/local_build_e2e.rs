@@ -105,12 +105,10 @@ test_builder!(
 struct EolBuilder;
 test_builder!(
     CommittingBuilder,
-    // The tests may run for another repository (in a git hook).
-    format!(
-        "unset {}; cat f > plugin.zip && \
-         git -c user.email=b@b -c user.name=b commit -q --allow-empty -m moved",
-        apvm_core::git::REPOSITORY_ENV_VARS.join(" ")
-    ),
+    // The tests may run for another repository (in a git hook): git must see
+    // the clone, and `--git-dir` keeps the commit out of the other all the same.
+    "cat f > plugin.zip && test \"$(git rev-parse --git-dir)\" = .git && \
+     git --git-dir=.git -c user.email=b@b -c user.name=b commit -q --allow-empty -m moved",
     vec!["f"]
 );
 
