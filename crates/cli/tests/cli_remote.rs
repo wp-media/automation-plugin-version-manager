@@ -1989,6 +1989,37 @@ fn wp_install_stages_installs_and_activates_zips_in_dependency_order() {
 }
 
 #[test]
+fn wp_install_removes_staging_and_lock_when_the_upload_command_dies() {
+    let Some(lab) = Lab::new() else { return };
+    lab.lifecycle_site("");
+    let zip = lab.plugin_zip("demo", "");
+    // Unlinked first: a write through the link would reach the real `tee`.
+    let tee = lab.path("bin/tee");
+    fs::remove_file(&tee).expect("unlink tee");
+    fs::write(&tee, "#!/bin/sh\nkill -ABRT $$\n").expect("tee");
+    set_mode(&tee, 0o755);
+    let out = lab.run(&["wp", "install", "-s", "lab", "--zip", &zip, "--json"]);
+    assert_exit(&out, 1);
+    let doc = json(&out);
+    let item = &doc["sites"][0]["items"][0];
+    assert_eq!(item["code"], "staging_failed", "{doc}");
+    // The upload itself failed, so the staging directory existed. Not its
+    // status: a script just written can also fail to start (ETXTBSY).
+    let message = item["message"].as_str().expect("message");
+    assert!(
+        message.contains(&format!("cannot write '{}/apvm.", lab.text("tmp")))
+            && message.contains("/package-1.zip'"),
+        "{message}"
+    );
+    assert_eq!(lab.wp_changes(), Vec::<String>::new());
+    assert_eq!(
+        lab.tmp_entries(),
+        Vec::<String>::new(),
+        "staging and lock removed: {doc}"
+    );
+}
+
+#[test]
 fn wp_install_reads_the_installed_variant_and_notes_its_replacement() {
     let Some(lab) = Lab::new() else { return };
     // backwpup-pro 1.0 installed as pro-en (its License.php marker).
