@@ -163,6 +163,24 @@ fn a_cut_stream_is_said_in_its_block() {
 }
 
 #[test]
+fn json_warns_of_each_cut_stream_before_the_sites_own_warnings() {
+    let mut site = ran("shop", 0, b"x", b"y");
+    if let Ok(output) = &mut site.result {
+        output.stderr_truncated = true;
+    }
+    site.warnings.push(RunWarning::NoWpUser);
+    let text = run_json(&report(vec![site]), &[], &[], None).expect("JSON");
+    let document: Value = serde_json::from_str(&text).expect("parses");
+    let site = &document["sites"][0];
+    assert_eq!(site["truncated"], true);
+    let cut = serde_json::json!({
+        "kind": "output_cut", "message": "stderr was cut at the transport's limit"
+    });
+    assert_eq!(site["warnings"][0], cut);
+    assert_eq!(site["warnings"][1]["kind"], "wp_user_missing");
+}
+
+#[test]
 fn not_ok_summary_counts_what_failed() {
     let all = report(vec![
         ran("a", 0, b"", b""),

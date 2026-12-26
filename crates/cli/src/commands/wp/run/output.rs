@@ -204,11 +204,8 @@ pub fn pass_through(report: &RunReport, console: &mut Console<'_>, raw: &mut Raw
         if let Ok(output) = &site.result {
             (raw.out)(&output.stdout);
             (raw.err)(&output.stderr);
-            for stream in cut_streams(output) {
-                console.warn(&format!(
-                    "{}: {stream} was cut at the transport's limit",
-                    site.site
-                ));
+            for cut in cut_streams(output) {
+                console.warn(&format!("{}: {cut}", site.site));
             }
         }
         for warning in &site.warnings {
@@ -220,18 +217,19 @@ pub fn pass_through(report: &RunReport, console: &mut Console<'_>, raw: &mut Raw
     }
 }
 
-/// The streams of `output` cut at the transport's limit.
+/// One sentence per stream of `output` cut at the transport's limit.
 ///
 /// # Arguments
 ///
 /// * `output` - What the command printed
-fn cut_streams(output: &RunOutput) -> impl Iterator<Item = &'static str> {
+fn cut_streams(output: &RunOutput) -> impl Iterator<Item = String> {
     [
         ("stdout", output.stdout_truncated),
         ("stderr", output.stderr_truncated),
     ]
     .into_iter()
-    .filter_map(|(name, cut)| cut.then_some(name))
+    .filter(|(_, cut)| *cut)
+    .map(|(name, _)| format!("{name} was cut at the transport's limit"))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -281,8 +279,8 @@ fn site_block(site: &SiteRunReport, log: Option<&Path>) -> String {
             for line in escaped_lines(&output.stderr) {
                 text.push_str(&format!("  ! {line}\n"));
             }
-            for stream in cut_streams(output) {
-                text.push_str(&format!("  … {stream} was cut at the transport's limit\n"));
+            for cut in cut_streams(output) {
+                text.push_str(&format!("  … {cut}\n"));
             }
         }
         Err(error) => {
@@ -450,6 +448,8 @@ pub fn aborted_json() -> Result<String, Failure> {
 /// * `site` - The site's run
 fn site_json(site: &SiteRunReport) -> SiteJson<'_> {
     let output = site.result.as_ref().ok();
+    let cut = output.into_iter().flat_map(cut_streams);
+    let own = site.warnings.iter().map(run_warning);
     SiteJson {
         site: &site.site,
         exit: site.exit_code(),
@@ -464,7 +464,11 @@ fn site_json(site: &SiteRunReport) -> SiteJson<'_> {
             code: error.code.as_str(),
             message: &error.message,
         }),
-        warnings: site.warnings.iter().map(|w| note(run_warning(w))).collect(),
+        warnings: cut
+            .map(|sentence| ("output_cut", sentence))
+            .chain(own)
+            .map(note)
+            .collect(),
     }
 }
 

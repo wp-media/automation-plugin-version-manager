@@ -18,6 +18,12 @@
       "items": [
         {
           "plugin": "akismet",
+          "before": {
+            "status": "active",
+            "version": "1.0",
+            "variant": null,
+            "variant_known": null
+          },
           "outcome": "done",
           "code": null,
           "message": null,

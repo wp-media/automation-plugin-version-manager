@@ -924,6 +924,39 @@ fn a_reason_binding_adds_is_asked_again_and_without_a_terminal_refused() {
 }
 
 #[test]
+fn a_json_result_says_what_each_plugin_was_before() {
+    let [free, pro] = backwpup("active");
+    let shop = site_with_pro("shop", &[free, pro], "pro-de");
+    let plan = plan_of(deactivate(&["backwpup", "akismet"]), &[shop]);
+    let mut site = SiteReport::new("shop");
+    // `hello` is no item of the plan (not expected).
+    site.items = ["backwpup", "akismet", "hello"]
+        .map(|name| ItemReport::new(slug(name), Outcome::NoOp))
+        .into();
+    let report = Report::new(OperationKind::Deactivate, vec![site]);
+    let text = json::result_json(&report, &PlanRecord::of(&plan), (&[], &[]), None).expect("JSON");
+    let document: Value = serde_json::from_str(&text).expect("JSON");
+    let items = &document["sites"][0]["items"];
+    let planned = json::plan_json(
+        OperationKind::Deactivate,
+        PlanParts::of(&plan),
+        &users_of(&plan),
+        None,
+        (&[], &[]),
+        None,
+    )
+    .expect("JSON");
+    let planned: Value = serde_json::from_str(&planned).expect("JSON");
+    assert_eq!(items[0]["before"]["status"], "active");
+    assert_eq!(items[1]["before"]["status"], "absent");
+    for index in [0, 1] {
+        let now = &planned["sites"][0]["items"][index]["now"];
+        assert_eq!(&items[index]["before"], now);
+    }
+    assert_eq!(items[2]["before"], Value::Null);
+}
+
+#[test]
 fn json_items_carry_their_ownership_report_only_when_they_have_one() {
     use crate::commands::wp::ownership::render::{self, tests::report};
     let owned = report(1);

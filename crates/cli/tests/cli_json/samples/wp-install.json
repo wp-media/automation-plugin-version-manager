@@ -18,6 +18,12 @@
       "items": [
         {
           "plugin": "alpha",
+          "before": {
+            "status": "absent",
+            "version": null,
+            "variant": null,
+            "variant_known": null
+          },
           "outcome": "done",
           "code": null,
           "message": null,
