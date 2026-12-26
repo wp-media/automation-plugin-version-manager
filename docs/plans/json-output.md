@@ -28,7 +28,7 @@ Status: **implemented** (2026-12-26), for **3.6.0** with [build-cancel-and-harde
 | D13 | Paths not in UTF-8 | `path.display().to_string()`, never a `Path` for serde. | Serializing one is an error, after the work is done. |
 | D14 | Text mode | JSON has its own entry point; the text functions keep their signature and output. | |
 | D15 | Who prints | One `match` without `_` in `main` (`reply`), and one in each group. `Reply::Document`: `main` prints it. `Reply::Printed`: `server`, `site`, `group` and `wp` printed their own. Rules for a new one: `commands/json.rs`. | Exactly one document; a new command does not compile without a path. |
-| D16 | What has no field | Only colors, blank lines, headings; progress (spinner, `Downloading…`, `--verbose`); a question and the plan shown before it; sentences that repeat a field; D10. The rest is a field or a notice. Logs asked for with `RUST_LOG` go to stderr and are not counted as output of a command (to be confirmed by the user, §4). | One rule to review against. |
+| D16 | What has no field | Only colors, blank lines, headings; progress (spinner, `Downloading…`, `--verbose`); a question and the plan shown before it; sentences that repeat a field; D10. The rest is a field or a notice. Logs asked for with `RUST_LOG` go to stderr and are not counted as output of a command. | One rule to review against. |
 | D17 | Partial results | A command that fails after telling or changing something prints its document with `ok: false` and the cause, or an error document with notices (`build`, `site unlock`; `wp install` adds the finished `build`). | It was reproducible only from stderr. |
 | D18 | Raw text | Names, versions, paths and `wp run` output are raw. Sentences and excerpts of a site's output come as the libraries give them: escaped, possibly cut. | JSON escapes already. |
 | D19 | Existing documents | Schema 1 only gains fields. So `warnings` holds strings in `site test`, `wp list`, `wp status` and `{kind, message}` in the other `wp` documents; new documents use `notices`. `message` may have several lines. | |
@@ -56,7 +56,6 @@ The user-facing ones are in json.md ("Limits"). Also:
 |---|---|
 | `build --warm-cache` ends with `Artifacts (now cached)` and `(now cached)` also when caching is off or failed. JSON is right (`path: null`, a `build` notice). | Say it only when the files are there, as `is_kept` in `commands/build/json.rs` decides; needs a change of text. |
 | An unusable output directory gives `IO error: Permission denied (os error 13)` without the path. The text's header names the directory, the document does not. | Add the path where core creates and writes the output directory; needs a change of text. |
-| `RUST_LOG` logs have no JSON form, and the rule in `CLAUDE.md` does not name them. | Name them there as an exception. |
 
 ## 5. Not verified
 

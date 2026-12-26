@@ -114,7 +114,7 @@ The napi crate's `.node` binaries, `index.js`, and `.d.ts` files are build outpu
 - A new `ConfigKey` is added in `crates/config` (currently `token`, `cache-dir`, `cache`).
 - Project versioning changes (e.g., `3.0.0` → `3.1.0`) or a new release is cut.
 
-**Every output of every command has a JSON form:** new text goes into the command's `--json` document or a notice in the same change, with a sample in `crates/cli/tests/cli_json/`. Only colors, progress, questions with the plan shown before them, sentences that repeat a field, and the update notice have none.
+**Every output of every command has a JSON form:** new text goes into the command's `--json` document or a notice in the same change, with a sample in `crates/cli/tests/cli_json/`. Only colors, progress, questions with the plan shown before them, sentences that repeat a field, the debug logs `RUST_LOG` turns on (stderr), and the update notice have none.
 
 Source of truth is always the binary itself: re-run `apvm <command> --help` (or read `crates/cli/src/commands/*.rs` + `crates/cli/README.md`) and reconcile the skill against it. Note the skill's `name` is `apvm-cli` (project-scoped, lives under `.claude/skills/`).
 
