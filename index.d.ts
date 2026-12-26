@@ -19,6 +19,9 @@ export declare const __napiBindingTarget: 'native' | 'wasm32-wasi' | 'wasm32-was
  *
  * The instance is safe to use concurrently — you can fire multiple `build()`
  * calls in parallel and they will run independently on the tokio runtime.
+ * Calls for the same artifacts (project, version, commit, variants) share one
+ * build: the others wait for it (`WaitForBuild` events) and take its result
+ * from the cache.
  *
  * # TypeScript
  *
@@ -373,7 +376,8 @@ export declare class Apvm {
    * - `BuildTimedOut` for a build stopped at a time limit (`timeoutMs`,
    *   default 1 hour; `stepTimeoutMs`, default 30 minutes), with
    *   `err.timeoutMs` (the limit) and `err.step` (the step's name; `null`
-   *   for the limit of the whole build)
+   *   for the limit of the whole build). Waiting for another call that
+   *   makes the same artifacts does not count
    * - `BuildCancelled` for a build whose `signal` aborted before the
    *   promise settled
    * - `GenericFailure` for git, build, or I/O errors
@@ -1453,6 +1457,11 @@ export interface BuildOptions {
    * `InvalidArg`. Defaults to 3600000 (1 h). It ends when the zips are
    * delivered; a build that reaches it rejects with `BuildTimedOut`
    * (`err.timeoutMs`, `err.step`: `null`). `null` is the default.
+   *
+   * Time spent waiting for another build of the same artifacts (phase
+   * `WaitForBuild`) does not count: at most the shorter of `timeoutMs` and
+   * `stepTimeoutMs`. So a call can take 1 h 30 min by default; `signal` is
+   * the hard ceiling (`AbortSignal.timeout()`).
    */
   timeoutMs?: number | null
   /**
@@ -1752,8 +1761,8 @@ export declare enum JsBuildPhase {
   /** Consulting the artifact cache for a prior build of the resolved commit. */
   Cache = 'Cache',
   /**
-   * Waiting for another build that is already making the same artifacts.
-   * No build reports this phase yet.
+   * Waiting for another build that is already making the same artifacts, in
+   * this process or another one. At most once per build.
    */
   WaitForBuild = 'WaitForBuild',
   /** Downloading pre-built assets from a GitHub Release. */
@@ -3920,8 +3929,8 @@ export interface WarmOptions {
   fromRepo?: never
   /**
    * The longest time for the whole warm, in **milliseconds**, as
-   * `BuildOptions`' (default 3600000, 1 h), but writing to the cache
-   * counts too. `null` is the default.
+   * `BuildOptions`' (default 3600000, 1 h; waiting for another build does
+   * not count), but writing to the cache counts too. `null` is the default.
    */
   timeoutMs?: number | null
   /**
