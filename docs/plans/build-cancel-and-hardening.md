@@ -31,7 +31,7 @@ Status: **released** in **3.6.0** (2026-12-26), with [json-output](json-output.m
 
 - **Cache:** a record is only made from bytes no other build can change, never from the output directory. No `spawn_blocking` closure in `core/src/commands/` receives that directory.
 - **Workspace:** no `tokio::fs`, `spawn_blocking` or spawned task of the build pipeline writes to the workspace or a path the caller knows, nor creates anything in a temp directory: it would go on after a stop and recreate what was removed. What writes there is synchronous. `stop_tests` stops a build at every pause.
-- **Steps:** a new `await` of the pipeline goes into a limited step (`deadline::within`, names in `deadline::step`); only cache lookups may be outside. `step_limit_tests` checks every pause.
+- **Steps:** a new `await` of the pipeline goes into a limited step (`deadline::within`, names in `deadline::step`). Only two may be outside: cache lookups, and the wait for another build (`turn::take_turn`), which has a bound of its own (`BuildLimits::longest_wait`) and during which the clock of the build limit stands still. `step_limit_tests` checks every pause.
 - **Delivery:** `BuildCommand::produce` awaits nothing after it, or a delivered build could be reported as timed out. `delivery_tests` checks it.
 - **napi:** never attach handlers to the returned promise: it would hide the caller's unhandled rejection. An abort up to the completion callback wins over any outcome (`sites::settled`).
 - **Tests with time:** `start_paused` only where everything pending is a tokio timer: with a child process pending, the paused clock jumps ahead and a 30 min limit "expires" at once. Else use `apvm_process::test_support` (`jump`, `during`, `must_end`; rules in its docs). The runtime must end before the temp directory is removed.
@@ -48,7 +48,7 @@ Status: **released** in **3.6.0** (2026-12-26), with [json-output](json-output.m
 | A limit in the sync `Apvm::new` and `Apvm::new_empty` with no cache yet and its lock held | They wait (documented) | Use `Apvm::new_async` |
 | `signal`/`timeoutMs` on `buildFrom*` and `downloadRelease` | Use `build()` | No plan |
 | A limit for opening the `--repo` clone (`build`, `wp install`) | A `git` that hangs there (e.g. a dead network mount) hangs apvm | Done in [3.7.0](3.7.0-build-dedup.md) (P2.1): `LocalRepo::open_within` |
-| #3 duplicate parallel builds | Both still build in full | [3.7.0](3.7.0-build-dedup.md) |
+| #3 duplicate parallel builds | Both still build in full | Done in [3.7.0](3.7.0-build-dedup.md) (P1.5A) |
 | #1 WP Rocket license in the zip | None | Needs decisions on key storage |
 | Protecting an old `config.json` nobody saves again | Keeps its mode | Release note |
 

@@ -143,7 +143,7 @@ fn main_at(commit: Option<&str>) -> ResolvedRef {
 }
 
 /// `event` in a few words; `None` for what the steps print.
-fn in_words(event: &BuildEvent) -> Option<String> {
+pub(super) fn in_words(event: &BuildEvent) -> Option<String> {
     Some(match event {
         BuildEvent::PhaseStarted { phase, message } => format!("start {phase:?}: {message}"),
         BuildEvent::PhaseCompleted { phase } => format!("end {phase:?}"),

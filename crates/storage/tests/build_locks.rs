@@ -575,6 +575,44 @@ fn maintenance_ignores_held_locks() {
     busy(claim(&cache.store, &["free"]));
 }
 
+/// Repair the closed store at `base` after its database was replaced by
+/// `database` (`None`: deleted), and return how many entries it skipped. The
+/// one stored build must have been adopted.
+#[track_caller]
+fn skipped_by_repair(base: &Path, database: Option<&str>) -> u64 {
+    for name in ["apvm.db", "apvm.db-wal", "apvm.db-shm"] {
+        let _ = std::fs::remove_file(base.join(name));
+    }
+    if let Some(content) = database {
+        std::fs::write(base.join("apvm.db"), content).unwrap();
+    }
+    let (_store, report) = ArtifactStore::repair(base).unwrap();
+    assert_eq!(report.builds_adopted, 1, "{report:?}");
+    report.entries_skipped
+}
+
+#[test]
+fn repair_does_not_count_the_lock_directory_as_skipped() {
+    let cache = Cache::new();
+    cache.put(&["pro"]);
+    let build_dir = cache.store.list_builds(None, None).unwrap()[0].dir.clone();
+    drop(mine(claim(&cache.store, &["free"])));
+    assert!(cache.locks_dir().is_dir(), "control");
+    let Cache { root: _root, store } = cache;
+    let base = store.base_dir().to_path_buf();
+    drop(store);
+
+    for database in [Some("not a database"), None] {
+        assert_eq!(skipped_by_repair(&base, database), 0, "{database:?}");
+    }
+
+    // Only that directory: a similar name, or the same one elsewhere, is still
+    // something repair cannot adopt.
+    std::fs::create_dir(base.join(".apvm-locks-old")).unwrap();
+    std::fs::create_dir(build_dir.with_file_name(LOCKS_DIR)).unwrap();
+    assert_eq!(skipped_by_repair(&base, None), 2);
+}
+
 #[test]
 fn the_lock_directory_does_not_make_a_cache_someone_elses() {
     let Cache { root, store } = Cache::new();

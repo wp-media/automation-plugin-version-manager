@@ -212,12 +212,20 @@ A build that reaches a limit rejects with `err.code` `BuildTimedOut`, `err.timeo
 
 `installBuild()` always has the defaults, and has changed no site when it rejects. For a build that needs longer, call `warmCache()` with a longer limit first (same `project`, `gitRef`, `variants` and `version`), then `installBuild()`. If the cache cannot serve it (`noCache`, `repoPath`, `fromRepo`, another owner's fork, caching off), use `build()` with a longer limit and pass the zips to `install()`.
 
+Time spent [waiting for another build](#identical-builds) does not count, so a call can take `timeoutMs` plus that wait: 1 h 30 min by default. For a hard ceiling pass a [`signal`](#cancelling), e.g. `AbortSignal.timeout(3_600_000)`; `installBuild()` has none, so there use a timeout of your own around the process.
+
 Not limited: synchronous work (zipping, copying), and the cache write after a `build()` delivered, which has its own wait (60 s).
 
 ```ts
 // 3 h in all, 2 h for one step.
 await apvm.build({ project: 'backwpup', gitRef: 'pr:123', outputDir: '/tmp/output', timeoutMs: 3 * 3_600_000, stepTimeoutMs: 2 * 3_600_000 });
 ```
+
+#### Identical builds
+
+Calls for the same artifacts at the same time (project, version, commit and variants), on one instance, on several or in other processes, share one build: the others wait, then deliver the same files from the cache (`origin: 'cache'`). A call that waits gets `phase_started` with `phase: 'WaitForBuild'` and the message `Waiting for another build of …`, and `phase_completed` when the wait ends. If that build fails or is cancelled, a call that waits takes over: it never fails because of another call. It waits at most as long as the shorter of `timeoutMs` and `stepTimeoutMs` (30 min by default); then it gets a `warning` event and builds. It does not wait when there is a variant left that nobody builds.
+
+This holds for `build()`, `warmCache()`, `buildFrom*()` and `installBuild()` (which waits before any site is locked), but not with `noCache`, nor for builds that are never cached (`repoPath`, `fromRepo`, another owner's fork, caching off) and release downloads. A cache shared by several users is not deduplicated between them, and on a network drive it may not be: such builds run side by side.
 
 #### Cancelling
 
@@ -625,7 +633,7 @@ interface BuildOptions {
   repoPath?: string | null;      // Build from this local git repository (absolute path; never cached; see Build Methods); null = absent
   includeUncommitted?: boolean | null; // With repoPath: add its uncommitted changes (default false); true without repoPath = InvalidArg
   fromRepo?: string | null;      // Build from this other github.com repository, OWNER/REPO (never cached; not with repoPath or a release: gitRef; see Other GitHub repositories); null = absent
-  timeoutMs?: number | null;     // Limit of the whole build, whole milliseconds, 1 to 86400000 (default 3600000 = 1 h; see Time limits); null = default
+  timeoutMs?: number | null;     // Limit of the whole build without a wait for an identical one, whole milliseconds, 1 to 86400000 (default 3600000 = 1 h; see Time limits); null = default
   stepTimeoutMs?: number | null; // Limit of each step, same unit and range (default 1800000 = 30 min); null = default
   signal?: AbortSignal | null;   // Cancels the build when it aborts (BuildCancelled; see Cancelling); null = absent
 }
@@ -776,7 +784,7 @@ the name escaped and cut at 256 characters (`…`), `source.value` and
 
 **Build phases** (`JsBuildPhase`):
 
-`Preflight` → `Cache` → `WaitForBuild` (not reported yet) → `ReleaseDownload` (if release) → `Clone` → `Checkout` → `DependencyCheck` → `PreBuild` → `Setup` → `Build` → `BuildHook` → `PostBuild` → `CollectArtifacts`
+`Preflight` → `Cache` → `WaitForBuild` (only while [another call makes the same artifacts](#identical-builds); then `Cache` again, or on to `Clone`) → `ReleaseDownload` (if release) → `Clone` → `Checkout` → `DependencyCheck` → `PreBuild` → `Setup` → `Build` → `BuildHook` → `PostBuild` → `CollectArtifacts`
 
 ### Error Handling
 

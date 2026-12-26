@@ -4,6 +4,8 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::process::Output;
+use std::time::{Duration, Instant, SystemTime};
 
 use apvm_process::test_support::stops_soon;
 use serde_json::Value;
@@ -389,6 +391,99 @@ fn a_build_stopped_at_a_limit_says_how_to_raise_it() {
         "{errors}"
     );
     assert_eq!(last[1], advice, "{errors}");
+}
+
+/// [`repository`], whose packaging script waits for `<SCRATCH>/go` once it
+/// has made `<SCRATCH>/packing` (for half a minute at most).
+fn held_up() -> Option<Scene> {
+    let scene = repository()?;
+    let scratch = scene.sandbox().scratch().display().to_string();
+    let script = format!(
+        ": > '{scratch}/packing'\n\
+         i=0; while [ ! -e '{scratch}/go' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i + 1)); done\n\
+         {SCRIPT}"
+    );
+    let repo = scene.sandbox().scratch().join("repo");
+    fs::write(repo.join("bin/build-zip.sh"), script).expect("script");
+    git(&repo, &["commit", "-q", "-a", "-m", "Hold up"]);
+    Some(scene)
+}
+
+/// Wait until `happened`, or fail after 20 s.
+fn until(what: &str, happened: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !happened() {
+        assert!(start.elapsed() < Duration::from_secs(20), "{what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// When somebody last took a build lock of `scene`'s cache.
+fn last_locked(scene: &Scene) -> Option<SystemTime> {
+    let locks = fs::read_dir(scene.sandbox().cache_env_dir().join(".apvm-locks")).ok()?;
+    let times = locks.flatten().filter_map(|lock| lock.metadata().ok());
+    times.filter_map(|lock| lock.modified().ok()).max()
+}
+
+/// Run [`FROM_CACHE`] with `more` while another process makes that build, and
+/// once again when both are done.
+///
+/// # Returns
+///
+/// The run that waited, and the one that found everything cached.
+fn beside_another_build(scene: &Scene, more: &[&str]) -> (Output, Output) {
+    let args = [&["build"][..], FROM_CACHE, more].concat();
+    let run = || scene.run("build", &args, Stderr::Open);
+    let scratch = scene.sandbox().scratch();
+    let waited = std::thread::scope(|scope| {
+        let other = scope.spawn(|| scene.run("build", &warm(&[]), Stderr::Open));
+        until("the other build packs", || scratch.join("packing").exists());
+        let waits = scope.spawn(run);
+        // Each question whether to wait takes a lock for a moment. Whoever
+        // asks twice was told to wait.
+        for question in ["the first question", "the second question"] {
+            let before = last_locked(scene);
+            until(question, || last_locked(scene) > before);
+        }
+        fs::write(scratch.join("go"), "").expect("go");
+        assert_exit(&other.join().expect("the other build"), 0);
+        waits.join().expect("the build that waits")
+    });
+    (waited, run())
+}
+
+#[test]
+fn a_build_that_waits_for_another_shows_it_only_with_verbose() {
+    for more in [
+        &[][..],
+        &["--json"],
+        &["--verbose"],
+        &["--verbose", "--json"],
+    ] {
+        let scene = held_up().expect("scene");
+        let (waited, cached) = beside_another_build(&scene, more);
+        assert_exit(&waited, 0);
+        assert_eq!(stdout(&waited), stdout(&cached), "{more:?}");
+        if more.contains(&"--json") {
+            let document = json(&waited);
+            assert_eq!(document["artifacts"][0]["origin"], "cache", "{document}");
+            assert!(document.get("notices").is_none(), "{document}");
+        }
+        let (waited, cached) = (stderr(&waited), stderr(&cached));
+        if !more.contains(&"--verbose") {
+            assert_eq!(waited, cached, "{more:?}");
+            continue;
+        }
+        // One line for the wait, and one for the second look in the cache.
+        let mut lines: Vec<_> = waited.lines().collect();
+        let wait = "[Waiting for another build] Waiting for another build of imagify v1.2.3 @ ";
+        let at = lines.iter().position(|line| line.starts_with(wait));
+        let at = at.unwrap_or_else(|| panic!("no wait: {waited}"));
+        assert!(lines[at - 1].starts_with("[Checking cache] "), "{waited}");
+        assert_eq!(lines[at + 1], lines[at - 1], "{waited}");
+        lines.drain(at..=at + 1);
+        assert_eq!(lines, cached.lines().collect::<Vec<_>>());
+    }
 }
 
 /// [`repository`], with a `git` that never answers (it gives up after half a

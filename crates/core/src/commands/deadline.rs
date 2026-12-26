@@ -34,10 +34,16 @@ pub struct BuildLimits {
     /// The longest time from the start of the call to the delivery of the
     /// artifacts: opening the cache, resolving, cloning, building, copying.
     ///
-    /// Not covered is what follows delivery, so a delivered build is never
-    /// reported as timed out: writing it to the cache and closing the cache
-    /// (at most 80 s in all). For a warm the cache write is the result, so it
-    /// is covered. Work that can't be interrupted (e.g. a builder's own Rust
+    /// Not covered is time spent waiting for another build of the same
+    /// artifacts ([`BuildPhase::WaitForBuild`](crate::BuildPhase)): at most
+    /// the shorter of the two limits, a missing one counting as its default.
+    /// So a call can take this limit plus that wait, 1 h 30 min by default;
+    /// for a hard ceiling, put a timeout of your own around it.
+    ///
+    /// Nor is what follows delivery, so a delivered build is never reported
+    /// as timed out: writing it to the cache and closing the cache (at most
+    /// 90 s in all). For a warm the cache write is the result, so it is
+    /// covered. Work that can't be interrupted (e.g. a builder's own Rust
     /// hook) is stopped only once it returns.
     pub build: Option<Duration>,
     /// The longest time for one step; each has all of it, and the error names
@@ -53,7 +59,8 @@ pub struct BuildLimits {
     /// Two of them do not end the build: an optional tool that is not
     /// installed in time is a warning, and a version not found in time before
     /// the clone is read after it. Opening the cache and looking a build up in
-    /// it only count for [`Self::build`].
+    /// it only count for [`Self::build`]; waiting for another build counts for
+    /// neither.
     pub step: Option<Duration>,
 }
 
@@ -66,6 +73,9 @@ pub(crate) mod step {
     pub(crate) const CLONE: &str = "clone";
     /// From the clone to the verified commit, uncommitted changes included.
     pub(crate) const CHECK_OUT: &str = "check out";
+    /// One question whether another build makes the same artifacts. Never in
+    /// an error: without an answer the build goes on.
+    pub(crate) const CLAIM: &str = "look for another build";
     /// All assets of a release.
     pub(crate) const DOWNLOAD: &str = "download the release";
     /// The cache write of a warm.
@@ -104,6 +114,14 @@ impl BuildLimits {
             }
         }
         Ok(())
+    }
+
+    /// The longest time a build waits, in all, for others that make the same
+    /// artifacts: the shorter limit, as neither one step nor the wait should
+    /// outlast it. A missing limit counts as its default, so every wait ends.
+    pub(crate) fn longest_wait(&self) -> Duration {
+        let step = self.step.unwrap_or(Self::DEFAULT_STEP);
+        step.min(self.build.unwrap_or(Self::DEFAULT_BUILD))
     }
 }
 
@@ -176,10 +194,6 @@ struct Pauses {
 impl WaitClock {
     /// Stop the clock until the guard is dropped; with several guards, until
     /// the last one is. Time under several guards counts once.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "called from 3.7.0's P1.5A on, for its wait")
-    )]
     pub(crate) fn pause(&self) -> PauseGuard<'_> {
         let mut pauses = self.pauses();
         pauses.guards += 1;
@@ -469,6 +483,26 @@ mod tests {
             let err = limits.check().unwrap_err();
             assert!(matches!(err, Error::Config(_)), "{err:?}");
             assert!(err.to_string().contains(&format!("of a {named} ")), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_wait_ends_at_the_shorter_limit_or_its_default() {
+        let minutes = |count: u64| Duration::from_secs(count * 60);
+        for (build, step, longest) in [
+            (Some(60), Some(30), 30),
+            (Some(8), Some(30), 8),
+            (Some(60), Some(90), 60),
+            (None, Some(120), 60),
+            (Some(120), None, 30),
+            (Some(5), None, 5),
+            (None, None, 30),
+        ] {
+            let limits = BuildLimits {
+                build: build.map(minutes),
+                step: step.map(minutes),
+            };
+            assert_eq!(limits.longest_wait(), minutes(longest), "{limits:?}");
         }
     }
 

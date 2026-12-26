@@ -18,6 +18,7 @@ use crate::commands::deadline::{BuildLimits, WaitClock, step, within, within_unl
 use crate::commands::from_repo;
 use crate::commands::local_build::{self, LocalOrigin, LocalSource};
 use crate::commands::trust::{self, ForkApproval, ensure_fork_approved};
+use crate::commands::turn::{self, Turn, take_turn};
 use crate::error::{Error, Result};
 use crate::git::{
     BuildWorkspace, GitHubRepo, RefResolver, RefSource, RemoteGit, ResolvedRef, is_full_sha,
@@ -26,7 +27,7 @@ use crate::github::client::{download_asset_owned, pr_fetch_error};
 use crate::github::{GitHubClient, ReleaseAsset};
 use crate::projects::{Project, ProjectRegistry};
 use apvm_config::Config;
-use apvm_storage::{ArtifactStore, ReleaseMetadata, StoredArtifact};
+use apvm_storage::{ArtifactStore, BuildKey, BuildLocks, ReleaseMetadata, StoredArtifact};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -924,6 +925,9 @@ pub(crate) struct Produced {
     output: BuildOutput,
     /// The cache write still to do, if any.
     store_job: Option<StoreJob>,
+    /// The build locks taken before the clone, if any: identical builds wait
+    /// for this one as long as they are held.
+    locks: Option<BuildLocks>,
 }
 
 impl Produced {
@@ -932,16 +936,31 @@ impl Produced {
         Self {
             output,
             store_job: None,
+            locks: None,
         }
     }
 
+    /// The same, holding `locks` until [`Self::finish`] is done.
+    fn holding(mut self, locks: Option<BuildLocks>) -> Self {
+        self.locks = locks;
+        self
+    }
+
     /// Do the cache write, if any ([`StoreJob::finish`]: bounded, a problem
-    /// is only a warning on `reporter`), and hand out the result.
+    /// is only a warning on `reporter`), then free the build locks and hand
+    /// out the result. In this order: a build that waits for this one looks
+    /// for the result once the locks are free.
     pub(crate) async fn finish(self, reporter: &dyn ProgressReporter) -> BuildOutput {
-        if let Some(job) = self.store_job {
+        let Self {
+            output,
+            store_job,
+            locks,
+        } = self;
+        if let Some(job) = store_job {
             job.finish(reporter).await;
         }
-        self.output
+        turn::free(locks).await;
+        output
     }
 }
 
@@ -1183,7 +1202,9 @@ impl<'a> BuildCommand<'a> {
     ///    here, before the cache.
     /// 5. Pre-clone cache fast path: the cache key is found once
     ///    (`cache_key`) and looked up (`serve_from_cache`); a full hit
-    ///    returns here without cloning.
+    ///    returns here without cloning. After a miss, wait while others build
+    ///    all that is missing (`take_turn`), then look again, or build
+    ///    holding the locks that make identical builds wait for this one.
     /// 6. Clone → checkout → build → collect (`run_clone_build`), which also
     ///    does post-checkout partial reuse and best-effort cache warming (both
     ///    skipped for an approved untrusted fork PR, which is never cached).
@@ -1254,7 +1275,8 @@ impl<'a> BuildCommand<'a> {
     /// The caller applies the build limit around this, so nothing may be
     /// awaited once everything is delivered: a delivered build would be
     /// reported as timed out (`delivery_tests` checks it). `clock` is that
-    /// limit's, made for this call; nothing pauses it yet.
+    /// limit's, made for this call: it stands still while the build waits for
+    /// another one.
     ///
     /// # Errors
     ///
@@ -1264,7 +1286,7 @@ impl<'a> BuildCommand<'a> {
         request: BuildRequest,
         reporter: &dyn ProgressReporter,
         warm_cache: bool,
-        #[expect(unused_variables, reason = "3.7.0's P1.5A pauses it")] clock: &WaitClock,
+        clock: &WaitClock,
     ) -> Result<Produced> {
         // 1. Look up project in registry.
         let project_info = self.registry.get(&request.project)?;
@@ -1360,6 +1382,7 @@ impl<'a> BuildCommand<'a> {
             resolved,
             reporter,
             warm_cache,
+            clock,
         )
         .await
     }
@@ -1432,7 +1455,12 @@ impl<'a> BuildCommand<'a> {
     /// error of `run_clone_build`.
     ///
     /// `project_info` supplies the name and builder; `target` the repository
-    /// the code is fetched and cloned from.
+    /// the code is fetched and cloned from; `clock` is the one of the build
+    /// limit ([`produce`](Self::produce)).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one build's whole context; its parts are used one by one"
+    )]
     async fn build_resolved_on(
         &self,
         request: &BuildRequest,
@@ -1441,6 +1469,7 @@ impl<'a> BuildCommand<'a> {
         resolved: ResolvedRef,
         reporter: &dyn ProgressReporter,
         warm_cache: bool,
+        clock: &WaitClock,
     ) -> Result<Produced> {
         // Surface *what* was resolved (branch/tag/commit/PR) before any clone
         // or cache work, so consumers can display it up front (and show
@@ -1468,28 +1497,76 @@ impl<'a> BuildCommand<'a> {
         // 5. Pre-clone cache fast path (cases A/B/C). On a full hit the
         // artifacts are already delivered (or, when warming, already fully
         // cached) — no clone, no build.
-        let key = self
+        let mut locks = None;
+        if let Some(key) = &self
             .cache_key(request, project_info, target, &resolved, reporter)
-            .await;
-        if let Some(key) = &key
-            && let Some(output) = self
-                .serve_from_cache(key, request, &resolved, reporter, warm_cache)
-                .await
+            .await
         {
-            return Ok(Produced::complete(output));
+            let serve = || self.serve_from_cache(key, request, &resolved, reporter, warm_cache);
+            if let Some(output) = serve().await {
+                return Ok(Produced::complete(output));
+            }
+            // Not cached: another build may be at it.
+            match self
+                .turn(key, request, target, &resolved, reporter, clock)
+                .await
+            {
+                Turn::Build(held) => locks = held,
+                Turn::Cached => {
+                    if let Some(output) = serve().await {
+                        return Ok(Produced::complete(output));
+                    }
+                    // Cleaned meanwhile, or not to be copied: build, without
+                    // a second wait.
+                }
+            }
         }
 
         // 6. Clone → checkout → build → collect (with post-checkout partial
-        // reuse and best-effort cache warming inside).
-        self.run_clone_build(
-            request,
-            project_info,
-            target,
-            resolved,
-            reporter,
-            warm_cache,
-        )
-        .await
+        // reuse and best-effort cache warming inside). On an error, or when
+        // this is dropped, the locks go with it: nothing will be stored.
+        let produced = self
+            .run_clone_build(
+                request,
+                project_info,
+                target,
+                resolved,
+                reporter,
+                warm_cache,
+            )
+            .await?;
+        Ok(produced.holding(locks))
+    }
+
+    /// Whether to build `key` now ([`take_turn`]): waits while others build
+    /// all of it that is not cached. To be asked after a miss.
+    ///
+    /// A build that will not be stored, now or by others, never waits nor
+    /// makes others wait: that of an untrusted fork PR has a key, as it may
+    /// be served from the cache once approved, but is never stored
+    /// ([`BuildTarget::caches`]). An abbreviated commit is no key for a lock.
+    async fn turn(
+        &self,
+        key: &CacheKey,
+        request: &BuildRequest,
+        target: &BuildTarget,
+        resolved: &ResolvedRef,
+        reporter: &dyn ProgressReporter,
+        clock: &WaitClock,
+    ) -> Turn {
+        let Some(store) = self.store.clone() else {
+            return Turn::Build(None);
+        };
+        if !target.caches(resolved) || !is_full_sha(&key.commit) {
+            return Turn::Build(None);
+        }
+        let (project, key) = (request.project.clone(), key.clone());
+        let build = format!("{project} v{} @ {}", key.version, &key.commit[..7]);
+        let ask = move || {
+            let build = BuildKey::new(&project, &key.version, &key.commit)?;
+            store.claim_build(&build, &key.variants)
+        };
+        take_turn(ask, &build, request.limits, clock, reporter).await
     }
 
     /// The commit whose cached build may be read before cloning.
@@ -2040,7 +2117,11 @@ impl<'a> BuildCommand<'a> {
             }
         }
 
-        Ok(Produced { output, store_job })
+        Ok(Produced {
+            output,
+            store_job,
+            locks: None,
+        })
     }
 
     /// Attempt to resolve GitHub-hosted refs before cloning.
@@ -2723,7 +2804,11 @@ impl<'a> BuildCommand<'a> {
             }
         }
 
-        Ok(Produced { output, store_job })
+        Ok(Produced {
+            output,
+            store_job,
+            locks: None,
+        })
     }
 
     /// Resolve the version based on the builder's
@@ -2762,6 +2847,9 @@ mod step_limit_tests;
 
 #[cfg(all(test, unix))]
 mod stop_tests;
+
+#[cfg(all(test, unix))]
+mod turn_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2814,6 +2902,7 @@ mod tests {
                     resolved,
                     reporter,
                     warm_cache,
+                    &WaitClock::default(),
                 )
                 .await?;
             Ok(produced.finish(reporter).await)
@@ -2821,8 +2910,9 @@ mod tests {
 
         /// The pre-clone fast path: [`BuildCommand::cache_key`], then
         /// [`BuildCommand::serve_from_cache`]. It repeats the lines of
-        /// `build_resolved_on` that join the two and so does not test them:
-        /// the whole builds of `cache_key_tests` do.
+        /// `build_resolved_on` that join the two, without the turn that
+        /// follows a miss, and so tests neither: the whole builds of
+        /// `cache_key_tests` and `turn_tests` do.
         pub(super) async fn try_cache_fast_path_on(
             &self,
             request: &BuildRequest,
@@ -5064,7 +5154,15 @@ mod tests {
             crate::ClosureReporter::new(|event| events.lock().unwrap().push(event.clone()));
 
         let output = cmd
-            .build_resolved_on(&request, project_info, &target, resolved, &reporter, false)
+            .build_resolved_on(
+                &request,
+                project_info,
+                &target,
+                resolved,
+                &reporter,
+                false,
+                &WaitClock::default(),
+            )
             .await
             .unwrap()
             .finish(&reporter)

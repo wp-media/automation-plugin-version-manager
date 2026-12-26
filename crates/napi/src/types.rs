@@ -53,8 +53,8 @@ pub enum JsBuildPhase {
     Preflight,
     /// Consulting the artifact cache for a prior build of the resolved commit.
     Cache,
-    /// Waiting for another build that is already making the same artifacts.
-    /// No build reports this phase yet.
+    /// Waiting for another build that is already making the same artifacts, in
+    /// this process or another one. At most once per build.
     WaitForBuild,
     /// Downloading pre-built assets from a GitHub Release.
     ReleaseDownload,
@@ -929,6 +929,11 @@ pub struct BuildOptions<'a> {
     /// `InvalidArg`. Defaults to 3600000 (1 h). It ends when the zips are
     /// delivered; a build that reaches it rejects with `BuildTimedOut`
     /// (`err.timeoutMs`, `err.step`: `null`). `null` is the default.
+    ///
+    /// Time spent waiting for another build of the same artifacts (phase
+    /// `WaitForBuild`) does not count: at most the shorter of `timeoutMs` and
+    /// `stepTimeoutMs`. So a call can take 1 h 30 min by default; `signal` is
+    /// the hard ceiling (`AbortSignal.timeout()`).
     pub timeout_ms: Option<Either<f64, Null>>,
 
     /// The longest time for each step (each lookup, the clone, the checkout,
@@ -1066,8 +1071,8 @@ pub struct WarmOptions<'a> {
     pub from_repo: Option<Either<String, Null>>,
 
     /// The longest time for the whole warm, in **milliseconds**, as
-    /// `BuildOptions`' (default 3600000, 1 h), but writing to the cache
-    /// counts too. `null` is the default.
+    /// `BuildOptions`' (default 3600000, 1 h; waiting for another build does
+    /// not count), but writing to the cache counts too. `null` is the default.
     pub timeout_ms: Option<Either<f64, Null>>,
 
     /// The longest time for each step, in **milliseconds**, as

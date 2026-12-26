@@ -135,6 +135,8 @@ where
 /// # Event Flow
 ///
 /// ```text
+/// PhaseStarted(Cache) → PhaseCompleted(Cache)
+/// PhaseStarted(WaitForBuild) → PhaseCompleted(WaitForBuild)   (only if it waits)
 /// PhaseStarted(Clone) → PhaseCompleted(Clone)
 /// PhaseStarted(Checkout) → PhaseCompleted(Checkout)
 /// PhaseStarted(DependencyCheck) → PhaseCompleted(DependencyCheck)
@@ -244,9 +246,12 @@ pub enum BuildPhase {
     ///
     /// Runs before cloning; a cache hit can skip the clone/build entirely.
     Cache,
-    /// Waiting for another build that is already making the same artifacts.
+    /// Waiting for another build that is already making the same artifacts, in
+    /// this process or another one.
     ///
-    /// No build reports this phase yet.
+    /// Follows [`Self::Cache`], at most once per build and only if it has to
+    /// wait. Then the artifacts come from the cache (a second `Cache` phase),
+    /// or this build makes them itself.
     WaitForBuild,
     /// Downloading pre-built assets from a GitHub Release.
     ///

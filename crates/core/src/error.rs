@@ -504,7 +504,7 @@ pub(crate) fn timed_out_text(limit: Duration, step: Option<&str>) -> String {
 /// A time limit for messages, exact, in the largest unit that needs no
 /// fraction: `1 h`, `90 min`, `45 s`, `1500 ms`. Below a millisecond as Rust
 /// shows it (`1.5µs`).
-fn limit_text(limit: Duration) -> String {
+pub(crate) fn limit_text(limit: Duration) -> String {
     let millis = limit.as_millis();
     if limit.is_zero() || !limit.subsec_nanos().is_multiple_of(1_000_000) {
         return format!("{limit:?}");

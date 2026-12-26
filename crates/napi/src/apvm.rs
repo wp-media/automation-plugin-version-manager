@@ -47,6 +47,9 @@ use crate::types::{
 ///
 /// The instance is safe to use concurrently — you can fire multiple `build()`
 /// calls in parallel and they will run independently on the tokio runtime.
+/// Calls for the same artifacts (project, version, commit, variants) share one
+/// build: the others wait for it (`WaitForBuild` events) and take its result
+/// from the cache.
 ///
 /// # TypeScript
 ///
@@ -509,7 +512,8 @@ impl Apvm {
     /// - `BuildTimedOut` for a build stopped at a time limit (`timeoutMs`,
     ///   default 1 hour; `stepTimeoutMs`, default 30 minutes), with
     ///   `err.timeoutMs` (the limit) and `err.step` (the step's name; `null`
-    ///   for the limit of the whole build)
+    ///   for the limit of the whole build). Waiting for another call that
+    ///   makes the same artifacts does not count
     /// - `BuildCancelled` for a build whose `signal` aborted before the
     ///   promise settled
     /// - `GenericFailure` for git, build, or I/O errors

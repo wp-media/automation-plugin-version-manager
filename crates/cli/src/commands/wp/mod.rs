@@ -77,7 +77,8 @@ enum WpAction {
     ///
     /// A build made here is stopped after 1 h in all, or 30 min in one step,
     /// and opening the `--repo` clone before it after 30 min, which no option
-    /// of `wp install` changes. For a slower one, run `apvm build` with
+    /// of `wp install` changes. Waiting for an identical build, at most
+    /// 30 min, does not count. For a slower one, run `apvm build` with
     /// --timeout or --step-timeout first: with --warm-cache, so that it is
     /// installed from the cache, or to get a zip for --zip.
     Install(install::InstallArgs),
