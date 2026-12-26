@@ -1,21 +1,17 @@
-//! End-to-end tests of the build limit ([`BuildLimits::build`]) through the
+//! End-to-end tests of the time limits of a build ([`BuildLimits`]) through the
 //! public `Apvm::build` and `Apvm::warm_cache`: real git and builder
 //! commands on a local repository, no network.
 //!
 //! The limit is an hour and the test moves tokio's clock past it at the
-//! moment under test ([`jump`]), so how fast the machine is does not matter.
-//! A limit that does not work must fail a test, not hang it: every wait ends
-//! with the build it waits for ([`during`]), and a wall-clock guard ends the
-//! rest ([`with_fixture`]), as tokio's own timeouts follow the moved clock.
+//! moment under test ([`jump`]), so how fast the machine is does not matter
+//! (see [`test_support`]).
 //!
 //! Requires `git` and `sh` in `PATH`, so the file is Unix-gated.
 #![cfg(unix)]
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::pin::pin;
 use std::sync::{Mutex, mpsc};
-use std::task::{Context, Waker};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -28,7 +24,7 @@ use apvm_core::{
     ClosureReporter, Config, Error, ForkApproval, LocalSource, NullReporter, ProgressReporter,
     Result, WarmRequest,
 };
-use apvm_process::test_support;
+use apvm_process::test_support::{self, during, jump};
 use tempfile::TempDir;
 use tokio::sync::Notify;
 
@@ -85,18 +81,6 @@ impl Builder for ScriptBuilder {
 /// The script that packages the checked-out `f`.
 fn package_f(_: &Path) -> String {
     "cp f plugin.zip".to_string()
-}
-
-/// Move tokio's clock (single-threaded runtime only) `duration` ahead.
-/// `advance` moves it when first polled, so this needs no `await` and works
-/// inside a hook or a reporter.
-fn jump(duration: Duration) {
-    tokio::time::pause();
-    let mut advance = pin!(tokio::time::advance(duration));
-    let _ = advance
-        .as_mut()
-        .poll(&mut Context::from_waker(Waker::noop()));
-    tokio::time::resume();
 }
 
 /// Run git in `dir`.
@@ -199,53 +183,29 @@ impl Fixture {
     }
 }
 
-/// Run `test` with a [`Fixture`] of `script` and `hook`, on a single-threaded
-/// runtime ([`jump`] needs one).
-///
-/// It runs on a thread of its own, so a test that hangs fails after a minute
-/// of real time. The directory is removed last: a stopped build's cache work
-/// goes on in blocking threads, which dropping the runtime waits for.
+/// Run `test` with a [`Fixture`] of `script` and `hook`
+/// ([`test_support::must_end`]). The directory is removed last: a stopped
+/// build's cache work goes on in blocking threads, which dropping the runtime
+/// waits for.
 fn with_fixture(script: Script, hook: Duration, test: impl AsyncFnOnce(Fixture) + Send + 'static) {
-    let (sender, ended) = mpsc::channel::<()>();
-    let testing = std::thread::spawn(move || {
-        let _ends = sender;
+    test_support::must_end(move || {
         let root = TempDir::new().unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime.block_on(async { test(Fixture::new(root.path(), script, hook)).await });
+        let test = async { test(Fixture::new(root.path(), script, hook)).await };
+        test_support::runtime().block_on(test);
     });
-    // Nothing is ever sent: the thread's end, also by a panic, disconnects.
-    let waited = ended.recv_timeout(Duration::from_secs(60));
-    assert_eq!(
-        waited,
-        Err(mpsc::RecvTimeoutError::Disconnected),
-        "it hangs"
-    );
-    if let Err(panic) = testing.join() {
-        std::panic::resume_unwind(panic);
-    }
-}
-
-/// Run `build` to its end, and `meanwhile` with it for as long as it runs: a
-/// build that ends early shows its result instead of leaving `meanwhile`
-/// waiting for something that never comes.
-async fn during<T>(build: impl Future<Output = T>, meanwhile: impl Future<Output = ()>) -> T {
-    let mut build = pin!(build);
-    tokio::select! {
-        biased;
-        result = &mut build => return result,
-        () = meanwhile => {}
-    }
-    build.await
 }
 
 /// Check that `result` is the build limit of an hour, reached.
 fn assert_timed_out(result: Result<BuildOutput>) {
+    assert_timed_out_in(None, result);
+}
+
+/// Check that `result` is a limit of an hour, reached: the one of `expected`,
+/// a step, or of the build (`None`).
+fn assert_timed_out_in(expected: Option<&str>, result: Result<BuildOutput>) {
     match result {
         Err(Error::BuildTimedOut { limit, step }) => {
-            assert_eq!((limit, step), (HOUR, None));
+            assert_eq!((limit, step.as_deref()), (HOUR, expected));
         }
         other => panic!("not timed out: {:?}", other.map(|output| output.commit)),
     }
@@ -258,9 +218,19 @@ fn endless(root: &Path) -> String {
     format!("pwd > '{}'; {heartbeat}", root.join("place").display())
 }
 
-/// Run `build` ([`endless`]) until its step runs, let the hour pass, and
-/// check what is left when the error arrives.
+/// [`check_stopped_by`] the limit of the build.
 async fn check_stopped_in_its_step(
+    fixture: &Fixture,
+    build: impl Future<Output = Result<BuildOutput>>,
+) {
+    check_stopped_by(None, fixture, build).await;
+}
+
+/// Run `build` ([`endless`]) until its step runs, let the hour pass, and
+/// check the error (`expected`: see [`assert_timed_out_in`]) and what is left
+/// when it arrives.
+async fn check_stopped_by(
+    expected: Option<&str>,
     fixture: &Fixture,
     build: impl Future<Output = Result<BuildOutput>>,
 ) {
@@ -274,15 +244,13 @@ async fn check_stopped_in_its_step(
     };
     let hour_passes = async {
         // The step and the heartbeat it started.
-        while test_support::lines(&pids).len() < 2 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        test_support::lines_written(&pids, 2).await;
         jump(HOUR);
     };
 
     let (result, workspace_left) = during(stopped, hour_passes).await;
 
-    assert_timed_out(result);
+    assert_timed_out_in(expected, result);
     assert!(!workspace_left, "the workspace is still there");
     if test_support::tree_visible() {
         let pids = test_support::recorded_pids(&pids);
@@ -314,6 +282,42 @@ fn a_warm_is_stopped_at_its_limit() {
     with_fixture(endless, Duration::ZERO, async |fixture: Fixture| {
         let warm = fixture.apvm.warm_cache(fixture.warm(), &NullReporter);
         check_stopped_in_its_step(&fixture, warm).await;
+    });
+}
+
+#[test]
+fn a_step_is_stopped_at_its_own_limit_in_every_pipeline() {
+    let limits = BuildLimits {
+        build: Some(HOUR * 2),
+        step: Some(HOUR),
+    };
+    with_fixture(endless, Duration::ZERO, async move |fixture: Fixture| {
+        let request = fixture.build().limits(limits);
+        let build = fixture.apvm.build(request, &NullReporter);
+        check_stopped_by(Some("package"), &fixture, build).await;
+    });
+    with_fixture(endless, Duration::ZERO, async move |fixture: Fixture| {
+        let request = fixture.local_build().limits(limits);
+        let build = fixture.apvm.build(request, &NullReporter);
+        check_stopped_by(Some("package"), &fixture, build).await;
+    });
+    with_fixture(endless, Duration::ZERO, async move |fixture: Fixture| {
+        let request = fixture.warm().limits(limits);
+        let warm = fixture.apvm.warm_cache(request, &NullReporter);
+        check_stopped_by(Some("package"), &fixture, warm).await;
+    });
+}
+
+#[test]
+fn a_build_limit_shorter_than_the_step_limit_comes_first() {
+    let limits = BuildLimits {
+        build: Some(HOUR),
+        step: Some(HOUR * 2),
+    };
+    with_fixture(endless, Duration::ZERO, async move |fixture: Fixture| {
+        let request = fixture.build().limits(limits);
+        let build = fixture.apvm.build(request, &NullReporter);
+        check_stopped_by(None, &fixture, build).await;
     });
 }
 

@@ -225,7 +225,7 @@ Shared state for a build operation, carrying the plugin name, version, variants,
 
 ### `BuildRunner`
 
-Executes shell commands (npm, composer, gulp, etc.) through the [child-process layer](#child-processes), and build hooks, streams stdout/stderr to the progress reporter, and collects results. Commands inherit apvm's environment except the variables named with `without_env(names)` (credential variables for code not from the registry repository, see [Trust gate](#trust-gate-forkapproval)).
+Executes shell commands (npm, composer, gulp, etc.) through the [child-process layer](#child-processes), and build hooks, streams stdout/stderr to the progress reporter, and collects results. Commands inherit apvm's environment except the variables named with `without_env(names)` (credential variables for code not from the registry repository, see [Trust gate](#trust-gate-forkapproval)). `step_limit(Some(limit))` stops each setup, build or tool-install command that takes longer (`Error::BuildTimedOut`; for an optional tool only a warning).
 
 ### `BuildResult` and `ProducedArtifact`
 
@@ -374,7 +374,8 @@ project, repository, release or reference, missing token, `LocalRepo`,
 `SourceRepoNotFound`, `InvalidSourceRepo`), `not_approved`
 (`deploy::NOT_APPROVED`: `ForkNotApproved`, `ForkApprovalStale`,
 `LocalRepoNotTrusted`, `LocalApprovalStale`, `SourceRepoNotTrusted`,
-`SourceRepoApprovalStale`), else
+`SourceRepoApprovalStale`), `build_timed_out` (`deploy::BUILD_TIMED_OUT`:
+`BuildTimedOut`), else
 `build_failed` (`deploy::BUILD_FAILED`). Tests run
 the real `SiteManager` over apvm-sites' fake site (its `test-support`
 feature, a dev-dependency only).

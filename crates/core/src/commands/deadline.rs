@@ -57,7 +57,8 @@ impl BuildLimits {
 ///
 /// `work` is dropped before the error is returned, so its processes were
 /// killed and its workspace removed by then. It is polled before the clock is
-/// looked at: work that is done wins, however late.
+/// looked at: work that is done wins, however late. It is boxed, so limits
+/// can be nested without the futures around them doubling in size each time.
 ///
 /// # Arguments
 ///
@@ -72,21 +73,24 @@ impl BuildLimits {
 /// # Panics
 ///
 /// With a limit, outside a Tokio runtime with time enabled.
-pub(crate) async fn within<T>(
+pub(crate) fn within<T>(
     limit: Option<Duration>,
     step: Option<&str>,
     work: impl Future<Output = Result<T>>,
-) -> Result<T> {
-    let Some(limit) = limit else {
-        return work.await;
-    };
-    // A limit too far away for the clock never expires (tokio's `timeout`).
-    match tokio::time::timeout(limit, work).await {
-        Ok(outcome) => outcome,
-        Err(_) => Err(Error::BuildTimedOut {
-            limit,
-            step: step.map(str::to_string),
-        }),
+) -> impl Future<Output = Result<T>> {
+    let work = Box::pin(work);
+    async move {
+        let Some(limit) = limit else {
+            return work.await;
+        };
+        // A limit too far away for the clock never expires (tokio's `timeout`).
+        match tokio::time::timeout(limit, work).await {
+            Ok(outcome) => outcome,
+            Err(_) => Err(Error::BuildTimedOut {
+                limit,
+                step: step.map(str::to_string),
+            }),
+        }
     }
 }
 
@@ -179,6 +183,18 @@ mod tests {
             let work = seven_after(HOUR * 24);
             assert_eq!(within(Some(limit), None, work).await.unwrap(), 7);
         }
+    }
+
+    #[tokio::test]
+    async fn a_limit_does_not_grow_the_future_it_is_awaited_in() {
+        let big = async {
+            let held = [7_u8; 10_000];
+            sleep(HOUR).await;
+            Ok(held[0])
+        };
+        assert!(size_of_val(&big) >= 10_000, "control");
+        let limited = within(Some(HOUR), None, within(Some(HOUR), None, big));
+        assert!(size_of_val(&limited) < 1_000, "{}", size_of_val(&limited));
     }
 
     #[test]

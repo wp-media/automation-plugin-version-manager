@@ -461,6 +461,7 @@ async fn build_variants(
         version,
         pinned: ctx.request.version.is_some(),
         strip_credentials: ctx.untrusted,
+        step_limit: ctx.request.limits.step,
     };
     let delivery = Delivery::Output(ctx.request.output_dir.as_path());
     build_checked_out(&spec, &variants, delivery, reporter).await

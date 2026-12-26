@@ -1839,6 +1839,7 @@ impl<'a> BuildCommand<'a> {
                 version: &resolved_version,
                 pinned: request.version.is_some(),
                 strip_credentials: target.strips_credentials(&resolved),
+                step_limit: request.limits.step,
             };
             let keep = Delivery::KeepInWorkspace;
             let built = build_checked_out(&spec, &build_variant_strs, keep, reporter).await?;

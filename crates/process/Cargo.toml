@@ -19,8 +19,11 @@ rustix = { workspace = true }
 [features]
 # Helpers for other crates' tests that check child processes stopped
 # (`test_support`); never enabled in release builds.
-test-support = []
+# It also turns on tokio's `test-util`: a clock tests can move.
+test-support = ["tokio/test-util"]
 
 [dev-dependencies]
+# A clock tests can stop and move (`test_support::jump`)
+tokio = { workspace = true, features = ["test-util"] }
 # Temporary directories for PID and heartbeat files
 tempfile = { workspace = true }

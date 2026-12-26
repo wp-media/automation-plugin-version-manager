@@ -166,6 +166,10 @@ impl DeployError {
 /// The code of a build that failed (plan §4.5, P8.6).
 pub const BUILD_FAILED: &str = "build_failed";
 
+/// The code of a build stopped at one of its time limits
+/// ([`crate::BuildLimits`]).
+pub const BUILD_TIMED_OUT: &str = "build_timed_out";
+
 /// The code of a build refused because its code is not approved
 /// (build-sources S4): a fork PR, an untrusted local repository or another
 /// owner's GitHub repository without the caller's approval, or one whose
@@ -181,7 +185,8 @@ pub const NOT_APPROVED: &str = "not_approved";
 /// without the assets, an unusable local repository, a missing or unusable
 /// other GitHub repository); [`NOT_APPROVED`] for
 /// code the caller did not approve ([`BuildPackageRequest::fork_approval`]
-/// approves it); [`BUILD_FAILED`] for every other failure of the build
+/// approves it); [`BUILD_TIMED_OUT`] for a build stopped at a time limit;
+/// [`BUILD_FAILED`] for every other failure of the build
 /// (git, GitHub, the build's own commands, the cache, I/O).
 ///
 /// # Arguments
@@ -209,6 +214,7 @@ pub fn error_code(error: &Error) -> &'static str {
         | Error::LocalApprovalStale { .. }
         | Error::SourceRepoNotTrusted { .. }
         | Error::SourceRepoApprovalStale { .. } => NOT_APPROVED,
+        Error::BuildTimedOut { .. } => BUILD_TIMED_OUT,
         _ => BUILD_FAILED,
     }
 }

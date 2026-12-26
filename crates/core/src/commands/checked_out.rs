@@ -6,6 +6,7 @@
 //! tree is obtained and in cache handling.
 
 use std::path::Path;
+use std::time::Duration;
 
 use crate::build::plugins::{Builder, VersionOverride, VersionRequirement};
 use crate::build::progress::{BuildEvent, ProgressReporter};
@@ -28,6 +29,9 @@ pub(crate) struct CheckedOut<'a> {
     /// Run the build commands without [`trust::CREDENTIAL_ENV_VARS`]
     /// (untrusted code).
     pub(crate) strip_credentials: bool,
+    /// The longest time for each build command
+    /// ([`BuildLimits::step`](crate::BuildLimits::step)).
+    pub(crate) step_limit: Option<Duration>,
 }
 
 /// Where freshly built artifacts go.
@@ -66,7 +70,8 @@ pub(crate) struct Built {
 /// # Errors
 ///
 /// A failed version override (never ship a mislabeled artifact), build or
-/// artifact collection.
+/// artifact collection; [`Error::BuildTimedOut`] when a build command
+/// reached `spec.step_limit`.
 pub(crate) async fn build_checked_out(
     spec: &CheckedOut<'_>,
     variants: &[&str],
@@ -74,7 +79,8 @@ pub(crate) async fn build_checked_out(
     reporter: &dyn ProgressReporter,
 ) -> Result<Built> {
     let version_override = override_pinned_version(spec, reporter)?;
-    let mut runner = BuildRunner::with_reporter(spec.workspace.to_build_context(), reporter);
+    let mut runner = BuildRunner::with_reporter(spec.workspace.to_build_context(), reporter)
+        .step_limit(spec.step_limit);
     if spec.strip_credentials {
         // Untrusted code: keep well-known credentials out of its scripts.
         runner = runner.without_env(trust::CREDENTIAL_ENV_VARS);
@@ -460,6 +466,7 @@ mod tests {
             version: "2.0.0",
             pinned,
             strip_credentials: false,
+            step_limit: None,
         }
     }
 

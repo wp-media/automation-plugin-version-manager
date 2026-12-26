@@ -2,10 +2,12 @@
 
 use std::ffi::OsString;
 use std::process::Output;
+use std::time::Duration;
 
 use which::which;
 
-use crate::error::{Error, Result};
+use crate::commands::deadline::within;
+use crate::error::{Error, Result, timed_out_text};
 
 use super::BuildContext;
 use super::plugins::{BuildArtifact, Builder, ToolDependency};
@@ -43,6 +45,9 @@ pub struct BuildRunner<'r> {
     /// Environment variables removed from every command it runs
     /// ([`without_env`](Self::without_env)); empty by default.
     removed_env: Vec<OsString>,
+    /// The longest time for each command of a build
+    /// ([`step_limit`](Self::step_limit)); no limit by default.
+    step_limit: Option<Duration>,
 }
 
 impl<'r> BuildRunner<'r> {
@@ -55,6 +60,7 @@ impl<'r> BuildRunner<'r> {
             context,
             reporter: &NullReporter,
             removed_env: Vec::new(),
+            step_limit: None,
         }
     }
 
@@ -67,6 +73,7 @@ impl<'r> BuildRunner<'r> {
             context,
             reporter,
             removed_env: Vec::new(),
+            step_limit: None,
         }
     }
 
@@ -91,6 +98,21 @@ impl<'r> BuildRunner<'r> {
         self
     }
 
+    /// Stop every command of a build (setup, build, tool install) that takes
+    /// longer than `limit`; each one has all of it. A required command then
+    /// fails with [`Error::BuildTimedOut`], naming its step; an optional tool
+    /// install only warns. [`run`](Self::run) has no limit.
+    ///
+    /// # Arguments
+    ///
+    /// * `limit` - The longest time for one command, above zero; `None` for
+    ///   no limit. A limit needs a Tokio runtime with time enabled
+    #[must_use]
+    pub fn step_limit(mut self, limit: Option<Duration>) -> Self {
+        self.step_limit = limit;
+        self
+    }
+
     /// Check if a command is available in PATH.
     pub fn command_exists(cmd: &str) -> bool {
         which(cmd).is_ok()
@@ -108,6 +130,8 @@ impl<'r> BuildRunner<'r> {
     /// | `true`     | empty              | Fail immediately                                 |
     /// | `false`    | non-empty          | Run install commands, warn if any command fails  |
     /// | `false`    | empty              | Warn and continue                                |
+    ///
+    /// A command stopped at the [`step_limit`](Self::step_limit) has failed.
     pub async fn ensure_tool_dependencies(&self, deps: &[ToolDependency]) -> Result<()> {
         let mut missing_required: Vec<&str> = Vec::new();
 
@@ -125,21 +149,13 @@ impl<'r> BuildRunner<'r> {
                         "Required tool '{}' is not installed. Attempting to install...",
                         dep.name
                     );
-                    self.reporter.report(&BuildEvent::StepStarted {
-                        step: BuildStep::new(
-                            format!("Installing required tool '{}'", dep.name),
-                            dep.install_commands.join(" && "),
-                        ),
-                    });
+                    let step = install_step(dep);
+                    self.reporter
+                        .report(&BuildEvent::StepStarted { step: step.clone() });
                     for cmd in &dep.install_commands {
-                        self.run(cmd).await?;
+                        self.run_step(&step.label, cmd).await?;
                     }
-                    self.reporter.report(&BuildEvent::StepCompleted {
-                        step: BuildStep::new(
-                            format!("Installing required tool '{}'", dep.name),
-                            dep.install_commands.join(" && "),
-                        ),
-                    });
+                    self.reporter.report(&BuildEvent::StepCompleted { step });
                     tracing::info!("'{}' installed successfully.", dep.name);
                 }
                 // Required without install commands: collect for batch error
@@ -152,15 +168,13 @@ impl<'r> BuildRunner<'r> {
                         "Optional tool '{}' is not installed. Attempting to install...",
                         dep.name
                     );
-                    self.reporter.report(&BuildEvent::StepStarted {
-                        step: BuildStep::new(
-                            format!("Installing optional tool '{}'", dep.name),
-                            dep.install_commands.join(" && "),
-                        ),
-                    });
+                    let step = install_step(dep);
+                    self.reporter
+                        .report(&BuildEvent::StepStarted { step: step.clone() });
                     let mut ok = true;
                     for cmd in &dep.install_commands {
-                        if let Err(e) = self.run(cmd).await {
+                        if let Err(e) = self.run_step(&step.label, cmd).await {
+                            let e = install_problem(&e);
                             self.reporter.report(&BuildEvent::Warning(format!(
                                 "Failed to install optional tool '{}': {}",
                                 dep.name, e
@@ -171,12 +185,7 @@ impl<'r> BuildRunner<'r> {
                         }
                     }
                     if ok {
-                        self.reporter.report(&BuildEvent::StepCompleted {
-                            step: BuildStep::new(
-                                format!("Installing optional tool '{}'", dep.name),
-                                dep.install_commands.join(" && "),
-                            ),
-                        });
+                        self.reporter.report(&BuildEvent::StepCompleted { step });
                         tracing::info!("'{}' installed successfully.", dep.name);
                     }
                 }
@@ -247,6 +256,21 @@ impl<'r> BuildRunner<'r> {
         Ok(build_output)
     }
 
+    /// [`run`](Self::run) `command` as a step of a build, within the
+    /// [`step_limit`](Self::step_limit).
+    ///
+    /// # Arguments
+    ///
+    /// * `label` - The step's name, for the error
+    /// * `command` - The shell command
+    ///
+    /// # Errors
+    ///
+    /// As `run`; [`Error::BuildTimedOut`] when the command was stopped.
+    async fn run_step(&self, label: &str, command: &str) -> Result<BuildOutput> {
+        within(self.step_limit, Some(label), self.run(command)).await
+    }
+
     /// Run a full build using a Builder.
     ///
     /// This method orchestrates the complete build process for a project by executing
@@ -299,6 +323,7 @@ impl<'r> BuildRunner<'r> {
     ///
     /// * `Ok(BuildResult)` - All build steps completed successfully with artifact information
     /// * `Err(Error::Build)` - A build step failed with details about the failure
+    /// * `Err(Error::BuildTimedOut)` - A command reached the [`step_limit`](Self::step_limit)
     /// * `Err(Error::Io)` - File system or process execution error
     ///
     /// # Errors
@@ -380,7 +405,7 @@ impl<'r> BuildRunner<'r> {
                 tracing::debug!("Running setup: {}", step.command);
                 self.reporter
                     .report(&BuildEvent::StepStarted { step: step.clone() });
-                self.run(&step.command).await?;
+                self.run_step(&step.label, &step.command).await?;
                 self.reporter.report(&BuildEvent::StepCompleted { step });
             }
             self.reporter.report(&BuildEvent::PhaseCompleted {
@@ -407,7 +432,7 @@ impl<'r> BuildRunner<'r> {
             tracing::debug!("Running build: {}", step.command);
             self.reporter
                 .report(&BuildEvent::StepStarted { step: step.clone() });
-            self.run(&step.command).await?;
+            self.run_step(&step.label, &step.command).await?;
             self.reporter.report(&BuildEvent::StepCompleted { step });
         }
         self.reporter.report(&BuildEvent::PhaseCompleted {
@@ -549,6 +574,37 @@ impl<'r> BuildRunner<'r> {
     }
 }
 
+/// The step reported while `tool`'s install commands run.
+///
+/// # Arguments
+///
+/// * `tool` - The missing tool
+fn install_step(tool: &ToolDependency) -> BuildStep {
+    let kind = if tool.required {
+        "required"
+    } else {
+        "optional"
+    };
+    BuildStep::new(
+        format!("Installing {kind} tool '{}'", tool.name),
+        tool.install_commands.join(" && "),
+    )
+}
+
+/// Why an optional tool was not installed, for the warning. A command that
+/// was stopped at its limit does not say `The build was stopped`, as
+/// [`Error::BuildTimedOut`] does: the build goes on.
+///
+/// # Arguments
+///
+/// * `error` - What the install command ended with
+fn install_problem(error: &Error) -> String {
+    match error {
+        Error::BuildTimedOut { limit, .. } => timed_out_text(*limit, None),
+        error => error.to_string(),
+    }
+}
+
 // The runner shells out through `sh -c`, so these tests are Unix-gated (the
 // same assumption the git and end-to-end cache tests make).
 #[cfg(all(test, unix))]
@@ -560,6 +616,7 @@ mod tests {
 
     use super::*;
     use crate::build::plugins::BuildVariant;
+    use crate::process::test_support::{self, during, jump, lines_written, must_end};
 
     /// A tool name that is never on `PATH`, to drive the "missing tool" paths.
     const MISSING_TOOL: &str = "apvm-test-tool-that-does-not-exist";
@@ -1182,6 +1239,203 @@ mod tests {
             stops_soon(&pid),
             "the step {pid} outlived its dropped build"
         );
+    }
+
+    // ---- step_limit ---------------------------------------------------------
+
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    /// Runs for a minute with a process of its own (their PIDs in `pids`).
+    const ENDLESS: &str = "echo $$ >> pids; sleep 60 & echo $! >> pids; wait";
+
+    /// Leaves a process behind that holds the output pipe, and ends.
+    const LEAVES_A_CHILD: &str = "echo $$ >> pids; sleep 60 & echo $! >> pids";
+
+    /// Says that it runs (a line in `runs`), then waits for the next file
+    /// `go-<n>`, for 40 s at most.
+    const WAITS: &str = "echo run >> runs; n=$(grep -c run runs); i=0; \
+        while [ ! -e go-$n ]; do i=$((i + 1)); [ $i -lt 2000 ] || exit 9; sleep 0.02; done";
+
+    /// Run `test` in a [`workspace`], on a runtime whose clock [`jump`]
+    /// moves; a hanging test fails.
+    fn on_a_clock(test: impl AsyncFnOnce(BuildContext) + Send + 'static) {
+        must_end(|| {
+            let (_ws, context) = workspace();
+            test_support::runtime().block_on(async { test(context).await });
+        });
+    }
+
+    /// Run `work`, letting an hour pass once its [`ENDLESS`] command runs.
+    async fn stopped_after_an_hour<T>(
+        context: &BuildContext,
+        work: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let pids = context.repo_dir().join("pids");
+        let hour_passes = async {
+            lines_written(&pids, 2).await;
+            jump(HOUR);
+        };
+        during(work, hour_passes).await
+    }
+
+    /// Check that the two processes of [`ENDLESS`] are gone.
+    async fn assert_killed(context: &BuildContext) {
+        if test_support::tree_visible() {
+            let pids = test_support::recorded_pids(&context.repo_dir().join("pids"));
+            assert_eq!(pids.len(), 2, "the command and its own process");
+            test_support::assert_all_gone(pids, "a process of the step").await;
+        }
+    }
+
+    /// The step named by a limit of an hour that was reached.
+    fn timed_out_step<T: std::fmt::Debug>(result: Result<T>) -> String {
+        match result {
+            Err(Error::BuildTimedOut {
+                limit: HOUR,
+                step: Some(step),
+            }) => step,
+            other => panic!("not stopped at the step limit: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn every_kind_of_command_is_stopped_at_the_limit_with_its_label() {
+        let install = ToolDependency::required_with_install(MISSING_TOOL, vec![ENDLESS]);
+        let (setup, build) = (vec![ENDLESS, "touch after"], vec![ENDLESS, "touch after"]);
+        let cases = [
+            (
+                vec![install],
+                vec![],
+                vec!["touch after"],
+                "Installing required tool",
+            ),
+            (vec![], setup, vec!["touch after"], "setup"),
+            (vec![], vec![], build, "build"),
+        ];
+        for (deps, setup, build, label) in cases {
+            on_a_clock(async move |context: BuildContext| {
+                let builder = ScriptBuilder {
+                    deps,
+                    setup,
+                    build,
+                    ..ScriptBuilder::default()
+                };
+                let mut runner = BuildRunner::new(context.clone()).step_limit(Some(HOUR));
+
+                let work = runner.execute_build(&builder, "1.0.0", &[]);
+                let step = timed_out_step(stopped_after_an_hour(&context, work).await);
+
+                assert!(step.starts_with(label), "{step}");
+                assert_killed(&context).await;
+                assert!(!context.repo_dir().join("after").exists(), "it went on");
+            });
+        }
+    }
+
+    /// Run two [`WAITS`] commands with `runner`, each for 50 minutes.
+    async fn run_for_50_minutes_twice(
+        context: &BuildContext,
+        runner: BuildRunner<'_>,
+    ) -> Result<BuildResult> {
+        let mut runner = runner;
+        let builder = ScriptBuilder {
+            setup: vec![WAITS],
+            build: vec![WAITS],
+            ..ScriptBuilder::default()
+        };
+        let time_passes = async {
+            for run in 1..=2 {
+                lines_written(&context.repo_dir().join("runs"), run).await;
+                jump(HOUR * 5 / 6);
+                std::fs::write(context.repo_dir().join(format!("go-{run}")), "").unwrap();
+            }
+        };
+        let start = tokio::time::Instant::now();
+        let work = runner.execute_build(&builder, "1.0.0", &[]);
+        let result = during(work, time_passes).await;
+        assert!(start.elapsed() >= HOUR * 5 / 3, "control: the time passed");
+        result
+    }
+
+    #[test]
+    fn each_command_has_the_whole_limit() {
+        on_a_clock(async |context: BuildContext| {
+            let runner = BuildRunner::new(context.clone()).step_limit(Some(HOUR));
+            run_for_50_minutes_twice(&context, runner).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn without_a_step_limit_and_in_run_nothing_is_stopped() {
+        on_a_clock(async |context: BuildContext| {
+            let runner = BuildRunner::new(context.clone());
+            run_for_50_minutes_twice(&context, runner).await.unwrap();
+        });
+        on_a_clock(async |context: BuildContext| {
+            let runner = BuildRunner::new(context.clone()).step_limit(Some(HOUR));
+            let hours_pass = async {
+                lines_written(&context.repo_dir().join("runs"), 1).await;
+                jump(HOUR * 2);
+                std::fs::write(context.repo_dir().join("go-1"), "").unwrap();
+            };
+            during(runner.run(WAITS), hours_pass).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn an_optional_tool_install_stopped_at_the_limit_only_warns() {
+        on_a_clock(async |context: BuildContext| {
+            let recorder = Recorder::default();
+            let install = vec![ENDLESS, "touch after"];
+            let builder = ScriptBuilder {
+                deps: vec![ToolDependency::optional_with_install(MISSING_TOOL, install)],
+                build: vec!["touch built"],
+                ..ScriptBuilder::default()
+            };
+            let mut runner =
+                BuildRunner::with_reporter(context.clone(), &recorder).step_limit(Some(HOUR));
+
+            let work = runner.execute_build(&builder, "1.0.0", &[]);
+            stopped_after_an_hour(&context, work).await.unwrap();
+
+            assert_eq!(
+                recorder.warnings(),
+                [format!(
+                    "Failed to install optional tool '{MISSING_TOOL}': it did not finish within 1 h"
+                )]
+            );
+            assert_killed(&context).await;
+            assert!(!context.repo_dir().join("after").exists());
+            assert_eq!(recorder.completed_steps(), ["build"], "the build went on");
+        });
+    }
+
+    #[test]
+    fn a_command_whose_child_holds_the_output_is_stopped_at_the_limit() {
+        on_a_clock(async |context: BuildContext| {
+            let pids = context.repo_dir().join("pids");
+            let runner = BuildRunner::new(context.clone()).step_limit(Some(HOUR));
+            let left_behind = std::cell::Cell::new(None);
+            let hour_passes = async {
+                lines_written(&pids, 2).await;
+                let recorded = test_support::lines(&pids);
+                while test_support::running(&recorded[0]) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                // Out of the command's process tree now, so not killed with it.
+                left_behind.set(test_support::recorded_pids(&pids).pop());
+                assert!(test_support::running(&recorded[1]), "control");
+                jump(HOUR);
+            };
+
+            let work = runner.run_step("package", LEAVES_A_CHILD);
+            let ended = during(work, hour_passes).await;
+
+            if let Some(pid) = left_behind.take() {
+                let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+            }
+            assert_eq!(timed_out_step(ended), "package");
+        });
     }
 }
 
