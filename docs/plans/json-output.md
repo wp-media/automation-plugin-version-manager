@@ -509,6 +509,6 @@ Defaults chosen by the supervisor and told to the user; still open to objection.
 
 ## 9. Not verified
 
-- `update --json` end to end (needs a newer published release).
+- `update --json` end to end on macOS. Checked by hand on Linux arm64: already latest, updated (a copy built as 0.0.1), binary not replaceable.
 - Windows behavior of `uninstall --json` and `update --json` (read from the code, self-replace 1.5.1 included, never run). An error after the exe has left `bin/` (its helper process does not start) is reported as "not removed", in text mode too; older than `--json`.
 - J3's build fixture inside `wp install` (J6).

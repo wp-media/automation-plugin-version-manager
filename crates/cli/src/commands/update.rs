@@ -3,6 +3,11 @@
 //! Downloads the latest APVM release from GitHub, verifies the SHA-256
 //! checksum, and atomically replaces the running binary.
 //!
+//! Both outputs run the same steps ([`run`]), which tell their progress on
+//! stderr and fill an [`UpdateReport`] on the way; the `--json` document is
+//! [`json`]'s. What reaches outside this process goes through [`Steps`], so
+//! that tests never ask GitHub nor replace their own binary.
+//!
 //! # Cross-platform binary replacement
 //!
 //! - **Unix (Linux / macOS):** The kernel tracks open files by inode, not path.
@@ -22,10 +27,11 @@
 //! - All downloads are HTTPS-only (enforced by `reqwest` with `native-tls`).
 //! - The repository owner/name is hardcoded — no user-controlled redirect.
 
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
+use tokio::sync::OnceCell;
 
 use apvm_core::error::{Error, Result};
 use apvm_core::github::{GitHubClient, Release, ReleaseAsset};
@@ -34,8 +40,10 @@ use crate::paths::Paths;
 use crate::status::{self, dim, info, print_line, success, warn};
 
 use super::inventory::{Console, Failure};
-use super::json::{Reply, not_yet};
+use super::json::Reply;
 use super::skill::{SkillDirStatus, SkillTarget};
+
+mod json;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Constants
@@ -58,11 +66,23 @@ const CHECKSUMS_FILENAME: &str = "checksums.txt";
 /// Source: <https://doc.rust-lang.org/cargo/reference/environment-variables.html#environment-variables-cargo-sets-for-crates>
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// What to do after an update.
+const VERIFY: &str = "Restart your shell or run 'apvm --version' to verify.";
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Platform detection
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Map the current platform to the release artifact name.
+/// The release artifact of the platform this binary was built for.
+///
+/// # Errors
+///
+/// Those of [`artifact_for`].
+fn artifact_name() -> Result<&'static str> {
+    artifact_for(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// Map a platform to the release artifact name.
 ///
 /// Artifact names must match those published by `.github/workflows/release-cli.yml`.
 ///
@@ -72,8 +92,13 @@ const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 ///   <https://doc.rust-lang.org/std/env/consts/constant.OS.html>
 /// - [`std::env::consts::ARCH`]: compile-time constant for the target architecture.
 ///   <https://doc.rust-lang.org/std/env/consts/constant.ARCH.html>
-fn artifact_name() -> Result<&'static str> {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
+///
+/// # Errors
+///
+/// [`Error::Update`], saying how to update from source, when no release has
+/// a binary for it.
+fn artifact_for(os: &str, arch: &str) -> Result<&'static str> {
+    match (os, arch) {
         ("macos", "aarch64") => Ok("apvm-darwin-arm64"),
         ("macos", "x86_64") => Ok("apvm-darwin-x64"),
         ("linux", "x86_64") => Ok("apvm-linux-x64-gnu"),
@@ -218,7 +243,7 @@ async fn make_github_client() -> Result<GitHubClient> {
 
 /// Parse this binary's compile-time version into a [`semver::Version`].
 ///
-/// Shared by [`execute`] and [`fetch_latest_version`] so both compare against
+/// Shared by [`run`] and [`fetch_latest_version`] so both compare against
 /// exactly the same current version. Infallible in practice (a release build
 /// always has a valid `CARGO_PKG_VERSION`), but surfaced as a `Result` rather
 /// than panicking, per the project's no-`unwrap` policy.
@@ -283,167 +308,159 @@ pub(crate) async fn fetch_latest_version() -> Result<semver::Version> {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Public API
+// Steps
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// The command's `--json` answer. Not made yet: refused ([`not_yet`]).
+/// Where the new binary is after a replacement, or why that is unknown.
+type NewBinary = io::Result<PathBuf>;
+
+/// What an update does outside this process: [`Live`], but in unit tests,
+/// which must neither ask GitHub nor replace the binary they run from.
+trait Steps {
+    /// Show `line` on stderr.
+    fn show(&self, line: &Line);
+
+    /// The latest stable release.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`make_github_client`] and [`latest_release_with`].
+    async fn latest_release(&self) -> Result<Release>;
+
+    /// Tell the background notifier that `latest` was seen. Best effort: a
+    /// failure must never derail the update.
+    fn record_check(&self, latest: &semver::Version);
+
+    /// The name of this platform's binary in a release.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`artifact_for`].
+    fn artifact(&self) -> Result<&'static str>;
+
+    /// The content of `asset`.
+    ///
+    /// # Errors
+    ///
+    /// The download failed, or was cut.
+    async fn download(&self, asset: &ReleaseAsset) -> Result<Vec<u8>>;
+
+    /// Put `binary` in the place of the running one.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`replace_binary`].
+    fn replace(&self, binary: &[u8]) -> Result<NewBinary>;
+
+    /// What to do with the global skill copies there are.
+    fn plan_refresh(&self) -> RefreshPlan;
+
+    /// Refresh the skill, see [`run_skill_refresh`].
+    ///
+    /// # Errors
+    ///
+    /// Those of [`run_skill_refresh`].
+    fn refresh_skill(&self, new_binary: &Path, args: &[&str]) -> std::result::Result<(), String>;
+}
+
+/// The real [`Steps`].
+struct Live<'a> {
+    /// The APVM home's paths.
+    paths: &'a Paths,
+    /// The client of the lookup and the downloads, made by the first.
+    github: OnceCell<GitHubClient>,
+}
+
+impl<'a> Live<'a> {
+    /// The steps for the APVM home of `paths`. Does nothing yet.
+    fn new(paths: &'a Paths) -> Self {
+        Self {
+            paths,
+            github: OnceCell::new(),
+        }
+    }
+
+    /// The one GitHub client of the run.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`make_github_client`].
+    async fn github(&self) -> Result<&GitHubClient> {
+        self.github.get_or_try_init(make_github_client).await
+    }
+}
+
+impl Steps for Live<'_> {
+    fn show(&self, line: &Line) {
+        line.print();
+    }
+
+    async fn latest_release(&self) -> Result<Release> {
+        latest_release_with(self.github().await?).await
+    }
+
+    fn record_check(&self, latest: &semver::Version) {
+        crate::update_check::record_check(self.paths, latest);
+    }
+
+    fn artifact(&self) -> Result<&'static str> {
+        artifact_name()
+    }
+
+    async fn download(&self, asset: &ReleaseAsset) -> Result<Vec<u8>> {
+        self.github()
+            .await?
+            .download_release_asset(REPO_OWNER, REPO_NAME, asset)
+            .await
+    }
+
+    fn replace(&self, binary: &[u8]) -> Result<NewBinary> {
+        replace_binary(binary, |staged| self_replace::self_replace(staged))
+    }
+
+    fn plan_refresh(&self) -> RefreshPlan {
+        plan_refresh(
+            &super::skill::detect_global_installations(),
+            super::skill::skill_dir_status,
+        )
+    }
+
+    fn refresh_skill(&self, new_binary: &Path, args: &[&str]) -> std::result::Result<(), String> {
+        run_skill_refresh(new_binary, args)
+    }
+}
+
+/// Replace the running binary by `binary`, through a temporary file.
 ///
 /// # Arguments
 ///
-/// * `_paths` - The APVM home's paths
-/// * `_console` - The run's console (`main`'s): notices for the document
+/// * `binary` - The content of the new one, verified
+/// * `replace` - Puts the given file in the place of the running binary:
+///   [`self_replace::self_replace`], but in unit tests
+///
+/// # Returns
+///
+/// The path of the new binary. Not knowing it only prevents the refresh of
+/// the skill, so it does not fail the replacement.
 ///
 /// # Errors
 ///
-/// The refusal.
-pub async fn reply(
-    _paths: &Paths,
-    _console: &mut Console<'_>,
-) -> std::result::Result<Reply, Failure> {
-    Err(not_yet("update"))
-}
-
-/// Execute the update command.
-///
-/// # Steps
-///
-/// 1. Fetch the latest release from GitHub
-/// 2. Parse and compare versions with `semver`
-/// 3. Detect the correct artifact for this platform
-/// 4. Download the binary and checksums
-/// 5. Verify SHA-256 integrity
-/// 6. Atomically replace the running binary via `self-replace`
-/// 7. Refresh exactly the **installed global** skill targets (never create
-///    a missing one) with the **new** binary — this process still executes
-///    the old code and embeds the old skill files. Non-fatal: a failure
-///    warns and suggests the manual command. See [`refresh_global_skill`].
-///
-/// # Errors
-///
-/// Returns `Error::Update` for all update-specific failures (network, checksum
-/// mismatch, platform not supported, etc.). Other errors (`Error::GitHub`,
-/// `Error::Io`) propagate from underlying operations.
-pub async fn execute(paths: &Paths) -> Result<()> {
-    info("Checking for updates...");
-
-    // ── 1. Fetch latest release ──────────────────────────────────────────
-    // One client is reused for the release lookup and the asset downloads below.
-    let github = make_github_client().await?;
-    let release = latest_release_with(&github).await?;
-
-    // ── 2. Parse and compare versions ────────────────────────────────────
-    //
-    // semver::Version::parse():
-    //   https://docs.rs/semver/1/semver/struct.Version.html#method.parse
-    // semver::Version implements Ord for correct SemVer comparison:
-    //   https://docs.rs/semver/1/semver/struct.Version.html#total-ordering
-    let current = current_version()?;
-    let latest = release_version(&release)?;
-
-    // Record this check so the background update notifier stays in sync: it
-    // reads the same state file, and stamping it here prevents an immediate
-    // re-notification on the next invocation. Best-effort — a persistence
-    // failure must never derail the update itself.
-    crate::update_check::record_check(paths, &latest);
-
-    print_line("");
-    success(&format!("Current version: {current}"));
-    success(&format!("Latest version:  {latest}"));
-
-    if latest <= current {
-        print_line("");
-        success(&format!("apvm {current} is already the latest version."));
-        return Ok(());
-    }
-
-    // ── 3. Detect platform ───────────────────────────────────────────────
-    let artifact = artifact_name()?;
-    print_line("");
-    info(&format!("Downloading {artifact}..."));
-
-    // ── 4. Download checksums + binary ───────────────────────────────────
-    let checksums_asset = find_asset(&release, CHECKSUMS_FILENAME)?;
-    let checksums_bytes = github
-        .download_release_asset(REPO_OWNER, REPO_NAME, checksums_asset)
-        .await
-        .map_err(|e| Error::Update(format!("Failed to download checksums.txt: {e}")))?;
-    let checksums_text = String::from_utf8(checksums_bytes)
-        .map_err(|e| Error::Update(format!("checksums.txt contains invalid UTF-8: {e}")))?;
-
-    let expected_hash = parse_checksum(&checksums_text, artifact)?;
-
-    let binary_asset = find_asset(&release, artifact)?;
-    let binary_bytes = github
-        .download_release_asset(REPO_OWNER, REPO_NAME, binary_asset)
-        .await
-        .map_err(|e| Error::Update(format!("Failed to download {artifact}: {e}")))?;
-
-    success(&format!(
-        "Downloaded ({})",
-        format_size(binary_bytes.len() as u64)
-    ));
-
-    // ── 5. Verify SHA-256 ────────────────────────────────────────────────
-    //
-    // sha2::Sha256 implements the Digest trait.
-    // sha2 0.11 returns an Array newtype; format each byte as two hex digits.
-    //   https://docs.rs/sha2/0.11/sha2/type.Sha256.html
-    //   https://doc.rust-lang.org/std/fmt/trait.LowerHex.html (u8 impl)
-    let hash_bytes = Sha256::digest(&binary_bytes);
-    let actual_hash: String = hash_bytes.iter().map(|b| format!("{b:02x}")).collect();
-
-    if actual_hash != expected_hash {
-        status::error("Checksum verification failed!");
-        status::error(&format!("  Expected: {expected_hash}"));
-        status::error(&format!("  Actual:   {actual_hash}"));
-        return Err(Error::Update(
-            "SHA-256 checksum mismatch — the download may be corrupted.\n\
-             Please try again. If the problem persists, report it at:\n\
-             https://github.com/wp-media/automation-plugin-version-manager/issues"
-                .to_string(),
-        ));
-    }
-    success("Checksum verified (SHA-256)");
-
-    // ── 6. Write to temp file and replace ────────────────────────────────
-    //
-    // tempfile::NamedTempFile: creates a temporary file that is
-    // automatically cleaned up on drop.
-    //   https://docs.rs/tempfile/3/tempfile/struct.NamedTempFile.html
-    //
-    // self_replace::self_replace(): atomically replaces the running binary.
-    //   Unix: rename(2) — atomic within the same filesystem.
-    //   Windows: rename + FILE_FLAG_DELETE_ON_CLOSE helper process.
-    //   https://docs.rs/self-replace/1/self_replace/fn.self_replace.html
-    print_line("");
-    info("Updating apvm...");
-
-    let mut temp_file = tempfile::NamedTempFile::new()
-        .map_err(|e| Error::Update(format!("Failed to create temporary file: {e}")))?;
-
-    temp_file.write_all(&binary_bytes).map_err(|e| {
-        Error::Update(format!(
-            "Failed to write downloaded binary to temp file: {e}"
-        ))
-    })?;
-
-    // Set executable permission on Unix before replacement.
-    // std::os::unix::fs::PermissionsExt:
-    //   https://doc.rust-lang.org/std/os/unix/fs/trait.PermissionsExt.html
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = std::fs::Permissions::from_mode(0o755);
-        std::fs::set_permissions(temp_file.path(), perms)
-            .map_err(|e| Error::Update(format!("Failed to set executable permission: {e}")))?;
-    }
+/// [`Error::Update`] when the temporary file cannot be made, or the binary
+/// not replaced: it is then untouched on Unix, but maybe moved aside on
+/// Windows.
+fn replace_binary(
+    binary: &[u8],
+    replace: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<NewBinary> {
+    let staged = stage(binary)?;
 
     // Capture the executable path BEFORE the replacement. `self_replace`
     // renames the new binary over this path, unlinking the old inode — and
     // on Linux `current_exe()` reads `/proc/self/exe`, which after the
     // unlink resolves to "<path> (deleted)": a pathname that no longer
-    // exists, so it could not be spawned in step 7. Captured now, the path
-    // is clean, and the old and new binaries share it by construction.
+    // exists, so it could not be spawned to refresh the skill. Captured now,
+    // the path is clean, and the old and new binaries share it by
+    // construction.
     //
     // Sources:
     // - proc_pid_exe(5): "If the pathname has been unlinked, the symbolic
@@ -451,11 +468,13 @@ pub async fn execute(paths: &Paths) -> Result<()> {
     //   pathname." <https://man7.org/linux/man-pages/man5/proc_pid_exe.5.html>
     // - self-replace (Unix): `fs::rename(tmp, env::current_exe()?)`.
     //   <https://docs.rs/self-replace/1/src/self_replace/unix.rs.html>
-    // Kept as a `Result`: a failure here only degrades the optional skill
-    // refresh (step 7 warns), it must not abort the binary update itself.
     let exe_path = std::env::current_exe();
 
-    self_replace::self_replace(temp_file.path()).map_err(|e| {
+    // self_replace::self_replace(): atomically replaces the running binary.
+    //   Unix: rename(2) — atomic within the same filesystem.
+    //   Windows: rename + FILE_FLAG_DELETE_ON_CLOSE helper process.
+    //   https://docs.rs/self-replace/1/self_replace/fn.self_replace.html
+    replace(staged.path()).map_err(|e| {
         Error::Update(format!(
             "Failed to replace the binary: {e}\n\
              \n\
@@ -467,54 +486,312 @@ pub async fn execute(paths: &Paths) -> Result<()> {
              https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/latest"
         ))
     })?;
+    Ok(exe_path)
+}
 
-    success(&format!("Updated successfully: {current} → {latest}"));
+/// Write `binary` to a temporary file, executable on Unix, which is deleted
+/// when dropped.
+///
+/// Source: <https://docs.rs/tempfile/3/tempfile/struct.NamedTempFile.html>
+///
+/// # Errors
+///
+/// [`Error::Update`], naming what failed.
+fn stage(binary: &[u8]) -> Result<tempfile::NamedTempFile> {
+    let mut staged = tempfile::NamedTempFile::new()
+        .map_err(|e| Error::Update(format!("Failed to create temporary file: {e}")))?;
+    staged.write_all(binary).map_err(|e| {
+        Error::Update(format!(
+            "Failed to write downloaded binary to temp file: {e}"
+        ))
+    })?;
 
-    // ── 7. Refresh the installed global agent skill ─────────────────────
-    refresh_global_skill(
-        &super::skill::detect_global_installations(),
-        exe_path.as_deref(),
-    );
+    // std::os::unix::fs::PermissionsExt:
+    //   https://doc.rust-lang.org/std/os/unix/fs/trait.PermissionsExt.html
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(staged.path(), perms)
+            .map_err(|e| Error::Update(format!("Failed to set executable permission: {e}")))?;
+    }
+    Ok(staged)
+}
 
-    print_line("");
-    info("Restart your shell or run 'apvm --version' to verify.");
+// ─────────────────────────────────────────────────────────────────────────────
+// The update
+// ─────────────────────────────────────────────────────────────────────────────
 
+/// What an update learned and did, up to where it got: `None` for a step not
+/// reached.
+#[derive(Debug)]
+struct UpdateReport {
+    /// The version of this binary.
+    current: semver::Version,
+    /// That of the latest release.
+    latest: semver::Version,
+    /// The release's binary for this platform.
+    artifact: Option<&'static str>,
+    /// The size of the downloaded binary.
+    bytes: Option<u64>,
+    /// The hashes compared.
+    sha256: Option<Hashes>,
+    /// Whether the binary was replaced.
+    updated: bool,
+    /// What became of the global skill copies.
+    skill: Option<SkillRefresh>,
+}
+
+/// The SHA-256 of the downloaded binary, in lowercase hexadecimal.
+#[derive(Debug)]
+struct Hashes {
+    /// What `checksums.txt` says.
+    expected: String,
+    /// What was downloaded.
+    actual: String,
+}
+
+/// How an update ended, once the versions were known.
+struct Update {
+    /// What it learned and did.
+    report: UpdateReport,
+    /// Why it stopped half way, if it did.
+    result: Result<()>,
+}
+
+/// Update apvm if there is a newer release, telling each step.
+///
+/// 1. Fetch the latest release, compare the versions
+/// 2. Unless up to date: download and verify the binary, replace the running
+///    one, refresh the skill ([`install_release`])
+///
+/// # Errors
+///
+/// What stopped it before the versions were known. A later failure is in
+/// [`Update::result`], next to what was done before it.
+async fn run(steps: &impl Steps) -> Result<Update> {
+    steps.show(&Line::Info("Checking for updates...".into()));
+    let release = steps.latest_release().await?;
+    let mut report = UpdateReport {
+        current: current_version()?,
+        latest: release_version(&release)?,
+        artifact: None,
+        bytes: None,
+        sha256: None,
+        updated: false,
+        skill: None,
+    };
+    let UpdateReport {
+        current, latest, ..
+    } = &report;
+
+    // The notifier reads the same state: stamping it here prevents an
+    // immediate re-notification on the next invocation.
+    steps.record_check(latest);
+
+    steps.show(&Line::Blank);
+    steps.show(&Line::Success(format!("Current version: {current}")));
+    steps.show(&Line::Success(format!("Latest version:  {latest}")));
+    // `semver` orders versions, prereleases included:
+    // https://docs.rs/semver/1/semver/struct.Version.html#total-ordering
+    let result = if latest <= current {
+        steps.show(&Line::Blank);
+        steps.show(&Line::Success(format!(
+            "apvm {current} is already the latest version."
+        )));
+        Ok(())
+    } else {
+        install_release(steps, &release, &mut report).await
+    };
+    Ok(Update { report, result })
+}
+
+/// Replace this binary by the one of `release`, then refresh the installed
+/// skill.
+///
+/// # Arguments
+///
+/// * `steps` - The I/O
+/// * `release` - The newer release
+/// * `report` - Gets what is learned and done, step by step, so it is right
+///   whatever fails
+///
+/// # Errors
+///
+/// [`Error::Update`]: no binary for this platform or in the release, a
+/// download that failed or does not match its checksum, a binary that cannot
+/// be replaced. A skill that cannot be refreshed is none: the update is done.
+async fn install_release(
+    steps: &impl Steps,
+    release: &Release,
+    report: &mut UpdateReport,
+) -> Result<()> {
+    let artifact = steps.artifact()?;
+    report.artifact = Some(artifact);
+    steps.show(&Line::Blank);
+    steps.show(&Line::Info(format!("Downloading {artifact}...")));
+
+    let checksums = String::from_utf8(download(steps, release, CHECKSUMS_FILENAME).await?)
+        .map_err(|e| Error::Update(format!("checksums.txt contains invalid UTF-8: {e}")))?;
+    let expected = parse_checksum(&checksums, artifact)?;
+    let binary = download(steps, release, artifact).await?;
+    let size = binary.len() as u64;
+    report.bytes = Some(size);
+    steps.show(&Line::Success(format!(
+        "Downloaded ({})",
+        format_size(size)
+    )));
+
+    let hashes = report.sha256.insert(Hashes {
+        expected,
+        actual: sha256_hex(&binary),
+    });
+    verify(steps, hashes)?;
+
+    steps.show(&Line::Blank);
+    steps.show(&Line::Info("Updating apvm...".into()));
+    let new_binary = steps.replace(&binary)?;
+    report.updated = true;
+    steps.show(&Line::Success(format!(
+        "Updated successfully: {} → {}",
+        report.current, report.latest
+    )));
+
+    report.skill = Some(refresh_global_skill(steps, new_binary.as_deref()));
+    steps.show(&Line::Blank);
+    steps.show(&Line::Info(VERIFY.into()));
     Ok(())
+}
+
+/// The content of the asset `name` of `release`.
+///
+/// # Errors
+///
+/// [`Error::Update`] when the release has none or it cannot be downloaded.
+async fn download(steps: &impl Steps, release: &Release, name: &str) -> Result<Vec<u8>> {
+    let asset = find_asset(release, name)?;
+    steps
+        .download(asset)
+        .await
+        .map_err(|e| Error::Update(format!("Failed to download {name}: {e}")))
+}
+
+/// The SHA-256 of `bytes`, in lowercase hexadecimal.
+///
+/// sha2 0.11 returns an `Array` newtype, so each byte is formatted:
+/// <https://docs.rs/sha2/0.11/sha2/type.Sha256.html>
+fn sha256_hex(bytes: &[u8]) -> String {
+    let hash = Sha256::digest(bytes);
+    hash.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Check that the download is what the release says, and tell the result.
+///
+/// # Errors
+///
+/// [`Error::Update`] when the `hashes` differ.
+fn verify(steps: &impl Steps, hashes: &Hashes) -> Result<()> {
+    let Hashes { expected, actual } = hashes;
+    if actual == expected {
+        steps.show(&Line::Success("Checksum verified (SHA-256)".into()));
+        return Ok(());
+    }
+    steps.show(&Line::Error("Checksum verification failed!".into()));
+    steps.show(&Line::Error(format!("  Expected: {expected}")));
+    steps.show(&Line::Error(format!("  Actual:   {actual}")));
+    Err(Error::Update(
+        "SHA-256 checksum mismatch — the download may be corrupted.\n\
+         Please try again. If the problem persists, report it at:\n\
+         https://github.com/wp-media/automation-plugin-version-manager/issues"
+            .to_string(),
+    ))
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Public API
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// The command's `--json` answer, see [`json::reply`].
+///
+/// # Arguments
+///
+/// * `paths` - The APVM home's paths
+/// * `console` - The run's console (`main`'s): notices for the document
+///
+/// # Errors
+///
+/// Those of [`json::reply`].
+pub async fn reply(
+    paths: &Paths,
+    console: &mut Console<'_>,
+) -> std::result::Result<Reply, Failure> {
+    json::reply(&Live::new(paths), console).await
+}
+
+/// Execute the update command, see [`run`].
+///
+/// # Errors
+///
+/// Returns `Error::Update` for all update-specific failures (network, checksum
+/// mismatch, platform not supported, etc.). Other errors (`Error::GitHub`,
+/// `Error::Config` for an unusable token) come from the release lookup.
+pub async fn execute(paths: &Paths) -> Result<()> {
+    text(&Live::new(paths)).await
+}
+
+/// The text output of the update by `steps`: only how it ended is left to
+/// tell.
+///
+/// # Errors
+///
+/// What stopped it, before or after the versions were known.
+async fn text(steps: &impl Steps) -> Result<()> {
+    run(steps).await?.result
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Skill refresh
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Step 7 of [`execute`]: refresh exactly the installed global skill
-/// targets (D6) by spawning the new binary, then report each refreshed and
-/// skipped target and the missing-target hint, if any.
+/// The last step of [`install_release`]: refresh exactly the installed global
+/// skill targets (D6) by spawning the new binary, then report each refreshed
+/// and skipped target and the missing-target hint, if any.
 ///
 /// Delegated to the NEW binary (spawned via the pre-replacement path, which
 /// now holds it) because this process still runs the old code and embeds
 /// the old skill files. Never installs the skill on its own. Non-fatal: the
 /// binary update already succeeded, so a failure only warns. All text comes
-/// from [`refresh_intro_lines`] and [`refresh_report_lines`]; this only runs
-/// the child and prints.
+/// from [`refresh_intro_lines`] and [`refresh_report_lines`].
 ///
 /// # Arguments
 ///
-/// * `detected` - The global targets with any entry at their path
-///   ([`super::skill::detect_global_installations`])
+/// * `steps` - The I/O
 /// * `new_binary` - The path of the freshly installed binary, or why it is
 ///   unknown
 fn refresh_global_skill(
-    detected: &[(SkillTarget, PathBuf)],
-    new_binary: std::result::Result<&Path, &std::io::Error>,
-) {
-    let plan = plan_refresh(detected, super::skill::skill_dir_status);
-    print_lines(&refresh_intro_lines(&plan));
+    steps: &impl Steps,
+    new_binary: std::result::Result<&Path, &io::Error>,
+) -> SkillRefresh {
+    let show = |lines: &[Line]| lines.iter().for_each(|line| steps.show(line));
+    let plan = steps.plan_refresh();
+    show(&refresh_intro_lines(&plan));
     let outcome = plan.args.map(|args| {
         new_binary
             .map_err(|e| format!("could not locate the binary path: {e}"))
-            .and_then(|binary| run_skill_refresh(binary, &args))
+            .and_then(|binary| steps.refresh_skill(binary, &args))
     });
-    print_lines(&refresh_report_lines(&plan, outcome.as_ref()));
+    show(&refresh_report_lines(&plan, outcome.as_ref()));
+    SkillRefresh { plan, outcome }
+}
+
+/// What became of the global skill copies.
+#[derive(Debug)]
+struct SkillRefresh {
+    /// What there was to do.
+    plan: RefreshPlan,
+    /// Whether the refresh worked, or why not; `None` when there was none to
+    /// run.
+    outcome: Option<std::result::Result<(), String>>,
 }
 
 /// A detected target that is not refreshed, and why.
@@ -528,7 +805,7 @@ struct SkippedTarget {
     reason: &'static str,
 }
 
-/// What step 7 does, decided from the detected global targets.
+/// What the refresh does, decided from the detected global targets.
 #[derive(Debug, PartialEq, Eq)]
 struct RefreshPlan {
     /// The installed targets to refresh with their directories, at most one
@@ -543,7 +820,7 @@ struct RefreshPlan {
     hint: Option<String>,
 }
 
-/// Decide step 7 from the detected global targets.
+/// Decide the refresh from the detected global targets.
 ///
 /// A detected entry is refreshed only when `classify` reports it as an
 /// installed skill (a real directory holding `SKILL.md`). Detection counts
@@ -602,7 +879,7 @@ const fn skip_reason(status: SkillDirStatus) -> Option<&'static str> {
     }
 }
 
-/// One line of step 7's output, styled when printed ([`print_lines`]).
+/// One line of the output, styled when printed ([`Line::print`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Line {
     /// An empty separator line.
@@ -613,24 +890,27 @@ enum Line {
     Success(String),
     /// `warn  …`
     Warn(String),
+    /// `error …`
+    Error(String),
     /// A dim, indented note under the previous lines.
     Dim(String),
 }
 
-/// Print `lines` to stderr with their status styles.
-fn print_lines(lines: &[Line]) {
-    for line in lines {
-        match line {
-            Line::Blank => print_line(""),
-            Line::Info(text) => info(text),
-            Line::Success(text) => success(text),
-            Line::Warn(text) => warn(text),
-            Line::Dim(text) => print_line(&format!("     {}", dim(text))),
+impl Line {
+    /// Print it to stderr with its status style.
+    fn print(&self) {
+        match self {
+            Self::Blank => print_line(""),
+            Self::Info(text) => info(text),
+            Self::Success(text) => success(text),
+            Self::Warn(text) => warn(text),
+            Self::Error(text) => status::error(text),
+            Self::Dim(text) => print_line(&format!("     {}", dim(text))),
         }
     }
 }
 
-/// The lines printed before the refresh runs: a separator when step 7 has
+/// The lines printed before the refresh runs: a separator when it has
 /// anything to say, and the progress line when a refresh will run.
 fn refresh_intro_lines(plan: &RefreshPlan) -> Vec<Line> {
     let mut lines = Vec::new();
@@ -651,7 +931,7 @@ fn refresh_intro_lines(plan: &RefreshPlan) -> Vec<Line> {
 ///
 /// # Arguments
 ///
-/// * `plan` - The step 7 plan
+/// * `plan` - What there was to do
 /// * `outcome` - The refresh result; `None` when no refresh ran
 fn refresh_report_lines(
     plan: &RefreshPlan,
@@ -757,14 +1037,18 @@ fn refreshed_line(target: SkillTarget, dir: &Path) -> String {
 }
 
 /// The warning for a failed refresh: the reason, then the manual command
-/// built from the same `args` (so it never suggests creating a missing
-/// target).
+/// ([`manual_refresh`]).
 fn refresh_failure_message(err: &str, args: &[&str]) -> String {
     format!(
-        "Could not refresh the installed agent skill: {err}\n      \
-         Run 'apvm {}' to refresh it manually.",
-        args.join(" ")
+        "Could not refresh the installed agent skill: {err}\n      {}",
+        manual_refresh(args)
     )
+}
+
+/// How to run a refresh that failed by hand: built from its own `args`, so it
+/// never suggests creating a missing target.
+fn manual_refresh(args: &[&str]) -> String {
+    format!("Run 'apvm {}' to refresh it manually.", args.join(" "))
 }
 
 /// Run `<new_binary> <args>` and report the result.
@@ -1615,6 +1899,498 @@ exit 0"#,
     }
 
     // ── test helpers ─────────────────────────────────────────────────────
+
+    /// The release binary of the [`Fake`]'s platform.
+    pub(super) const ARTIFACT: &str = "apvm-linux-x64-gnu";
+
+    /// What the [`Fake`] downloads as [`ARTIFACT`].
+    const BINARY: &[u8] = b"new binary";
+
+    /// The SHA-256 of [`BINARY`], by `sha256sum`.
+    pub(super) const BINARY_SHA256: &str =
+        "2f17c9ffb972a6c5da72c2b3df01f7e2ccf52dad2c0059dac631232a15126d2e";
+
+    /// A tag newer than any version of this crate.
+    pub(super) const NEWER: &str = "v9999.0.0";
+
+    /// The path of the running binary, for the [`Fake`].
+    const EXE: &str = "/bin/apvm";
+
+    /// A step that fails (an asset's name, `lookup` or `replace`), and how.
+    type FailingStep = (&'static str, fn() -> Error);
+
+    /// Steps that touch nothing: a release in memory, and a log.
+    pub(super) struct Fake {
+        /// The latest release's tag.
+        pub tag: String,
+        /// Its assets.
+        pub assets: Vec<(&'static str, Vec<u8>)>,
+        /// The operating system, on `x86_64`.
+        pub os: &'static str,
+        /// The step that fails, if any.
+        pub fail: Option<FailingStep>,
+        /// The global skill copies.
+        pub skills: Vec<(SkillTarget, SkillDirStatus)>,
+        /// Whether the path of the new binary is known.
+        pub located: bool,
+        /// Why the new binary cannot refresh the skill, if so.
+        pub refresh_error: Option<&'static str>,
+        /// The lines shown, with their prefixes, and each other step in
+        /// brackets, in order.
+        pub events: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl Fake {
+        /// An update to `tag` that goes well, without a skill to refresh.
+        pub fn new(tag: &str) -> Self {
+            let checksums = format!(
+                "{}  apvm-other\n{BINARY_SHA256}  {ARTIFACT}\n",
+                "0".repeat(64)
+            );
+            Self {
+                tag: tag.into(),
+                assets: vec![
+                    (CHECKSUMS_FILENAME, checksums.into_bytes()),
+                    (ARTIFACT, BINARY.into()),
+                ],
+                os: "linux",
+                fail: None,
+                skills: vec![],
+                located: true,
+                refresh_error: None,
+                events: std::cell::RefCell::default(),
+            }
+        }
+
+        /// The same, with `skills` there.
+        pub fn with_skills(skills: &[(SkillTarget, SkillDirStatus)]) -> Self {
+            Self {
+                skills: skills.into(),
+                ..Self::new(NEWER)
+            }
+        }
+
+        /// An update to [`NEWER`] in which `step` fails with `error`.
+        pub fn failing(step: &'static str, error: fn() -> Error) -> Self {
+            Self {
+                fail: Some((step, error)),
+                ..Self::new(NEWER)
+            }
+        }
+
+        /// The same with `content` as the asset `name`; `None`: without it.
+        pub fn with_asset(mut self, name: &'static str, content: Option<&[u8]>) -> Self {
+            self.assets.retain(|(asset, _)| *asset != name);
+            self.assets
+                .extend(content.map(|content| (name, content.into())));
+            self
+        }
+
+        /// Everything shown and done, one line each.
+        pub fn log(&self) -> String {
+            self.events
+                .borrow()
+                .iter()
+                .map(|l| format!("{l}\n"))
+                .collect()
+        }
+
+        /// Whether the binary was replaced, or that was tried.
+        pub fn replaced(&self) -> bool {
+            self.log().contains("[replace")
+        }
+
+        /// Log `what`, the step `name`, and fail if it is the one that does.
+        fn step(&self, name: &str, what: String) -> Result<()> {
+            self.events.borrow_mut().push(what);
+            match self.fail {
+                Some((failing, error)) if failing == name => Err(error()),
+                _ => Ok(()),
+            }
+        }
+    }
+
+    impl Steps for Fake {
+        fn show(&self, line: &Line) {
+            let text = match line {
+                Line::Blank => String::new(),
+                Line::Info(text) => format!("info  {text}"),
+                Line::Success(text) => format!("  ✓  {text}"),
+                Line::Warn(text) => format!("warn  {text}"),
+                Line::Error(text) => format!("error {text}"),
+                Line::Dim(text) => format!("     {text}"),
+            };
+            self.events.borrow_mut().push(text);
+        }
+
+        async fn latest_release(&self) -> Result<Release> {
+            self.step("lookup", "[lookup]".into())?;
+            let assets = self.assets.iter().map(|(name, content)| ReleaseAsset {
+                id: 1,
+                name: (*name).into(),
+                size: content.len() as u64,
+                download_url: String::new(),
+                content_type: String::new(),
+            });
+            Ok(Release {
+                tag_name: self.tag.clone(),
+                assets: assets.collect(),
+                ..make_test_release()
+            })
+        }
+
+        fn record_check(&self, latest: &semver::Version) {
+            self.events.borrow_mut().push(format!("[record {latest}]"));
+        }
+
+        fn artifact(&self) -> Result<&'static str> {
+            artifact_for(self.os, "x86_64")
+        }
+
+        async fn download(&self, asset: &ReleaseAsset) -> Result<Vec<u8>> {
+            self.step(&asset.name, format!("[download {}]", asset.name))?;
+            let found = self.assets.iter().find(|(name, _)| *name == asset.name);
+            Ok(found.expect("an asset of the release").1.clone())
+        }
+
+        fn replace(&self, binary: &[u8]) -> Result<NewBinary> {
+            let content = String::from_utf8_lossy(binary);
+            self.step("replace", format!("[replace: {content}]"))?;
+            Ok(if self.located {
+                Ok(EXE.into())
+            } else {
+                Err(io::Error::other("gone"))
+            })
+        }
+
+        fn plan_refresh(&self) -> RefreshPlan {
+            let detected: Vec<_> = self
+                .skills
+                .iter()
+                .map(|(target, _)| (*target, fake_skill_dir(*target)))
+                .collect();
+            plan_refresh(&detected, |dir| {
+                let mut skills = self.skills.iter();
+                skills
+                    .find(|(target, _)| fake_skill_dir(*target) == dir)
+                    .map_or(SkillDirStatus::Absent, |(_, status)| *status)
+            })
+        }
+
+        fn refresh_skill(&self, binary: &Path, args: &[&str]) -> std::result::Result<(), String> {
+            let command = format!("[{} {}]", binary.display(), args.join(" "));
+            self.events.borrow_mut().push(command);
+            self.refresh_error.map_or(Ok(()), |error| Err(error.into()))
+        }
+    }
+
+    /// The [`Fake`]'s global skill directory of `target`.
+    pub(super) fn fake_skill_dir(target: SkillTarget) -> PathBuf {
+        let (claude, agents) = global_dirs(Path::new("/h"));
+        match target {
+            Claude => claude,
+            Agents => agents,
+        }
+    }
+
+    /// The result of `future`, which a [`Fake`] never keeps waiting.
+    pub(super) fn wait<T>(future: impl Future<Output = T>) -> T {
+        let runtime = tokio::runtime::Builder::new_current_thread().build();
+        runtime.expect("a runtime").block_on(future)
+    }
+
+    /// Run the update with `fake`: how the command ends, in text mode.
+    fn update(fake: &Fake) -> Result<()> {
+        wait(text(fake))
+    }
+
+    /// What every run with a release shows and does first.
+    fn start(latest: &str) -> String {
+        format!(
+            "info  Checking for updates...\n[lookup]\n[record {latest}]\n\n  \
+             ✓  Current version: {CURRENT_VERSION}\n  ✓  Latest version:  {latest}\n\n"
+        )
+    }
+
+    /// What a run with [`NEWER`] shows and does up to a verified download.
+    fn verified() -> String {
+        start("9999.0.0")
+            + "info  Downloading apvm-linux-x64-gnu...\n\
+               [download checksums.txt]\n\
+               [download apvm-linux-x64-gnu]\n  \
+               ✓  Downloaded (0 KB)\n  \
+               ✓  Checksum verified (SHA-256)\n\n\
+               info  Updating apvm...\n\
+               [replace: new binary]\n"
+    }
+
+    /// What a run with [`NEWER`] shows and does up to the new binary.
+    fn updated() -> String {
+        verified() + &format!("  ✓  Updated successfully: {CURRENT_VERSION} → 9999.0.0\n")
+    }
+
+    /// The end of every update.
+    const RESTART: &str = "\ninfo  Restart your shell or run 'apvm --version' to verify.\n";
+
+    // ── the text output, step by step ────────────────────────────────────
+    //
+    // Whole transcripts: what is shown, and between which steps. stdout stays
+    // empty; the error goes after it, as `Error: …`.
+
+    #[test]
+    fn an_up_to_date_binary_is_left_alone() {
+        for latest in [CURRENT_VERSION, "0.0.1"] {
+            let fake = Fake::new(&format!("v{latest}"));
+            assert!(update(&fake).is_ok());
+            let end = format!("  ✓  apvm {CURRENT_VERSION} is already the latest version.\n");
+            assert_eq!(fake.log(), start(latest) + &end);
+        }
+    }
+
+    #[test]
+    fn an_update_without_a_skill_says_nothing_of_it() {
+        let fake = Fake::new(NEWER);
+        assert!(update(&fake).is_ok());
+        assert_eq!(fake.log(), updated() + RESTART);
+    }
+
+    #[test]
+    fn an_update_refreshes_the_skill_with_the_new_binary() {
+        let fake = Fake::with_skills(&[
+            (Claude, SkillDirStatus::Installed),
+            (Agents, SkillDirStatus::Symlink),
+        ]);
+        assert!(update(&fake).is_ok());
+        let refresh = format!(
+            "\ninfo  Refreshing the installed agent skill...\n\
+             [/bin/apvm skill install --global --target claude]\n  \
+             ✓  Claude Code: refreshed {}\n     \
+             other agents (.agents): {} is not an apvm-installed skill (symlink) — not refreshed\n",
+            fake_skill_dir(Claude).display(),
+            fake_skill_dir(Agents).display()
+        );
+        assert_eq!(fake.log(), updated() + &refresh + RESTART);
+    }
+
+    #[test]
+    fn a_skill_that_cannot_be_refreshed_does_not_fail_the_update() {
+        for (located, ran, reason) in [
+            (
+                true,
+                "[/bin/apvm skill install --global --target agents]\n",
+                "exit status: 1: boom",
+            ),
+            (false, "", "could not locate the binary path: gone"),
+        ] {
+            let fake = Fake {
+                located,
+                refresh_error: Some("exit status: 1: boom"),
+                ..Fake::with_skills(&[(Agents, SkillDirStatus::Installed)])
+            };
+            assert!(update(&fake).is_ok());
+            let refresh = format!(
+                "\ninfo  Refreshing the installed agent skill...\n{ran}\
+                 warn  Could not refresh the installed agent skill: {reason}\n      \
+                 Run 'apvm skill install --global --target agents' to refresh it manually.\n     \
+                 Other agents can use it too: apvm skill install -g --target claude\n"
+            );
+            assert_eq!(fake.log(), updated() + &refresh + RESTART);
+        }
+    }
+
+    #[test]
+    fn a_failed_lookup_ends_before_anything_else() {
+        let fake = Fake::failing("lookup", || Error::Build("rate limited".into()));
+        let error = update(&fake).expect_err("no release");
+        // As the client gives it.
+        assert_eq!(
+            error.to_string(),
+            Error::Build("rate limited".into()).to_string()
+        );
+        assert_eq!(fake.log(), "info  Checking for updates...\n[lookup]\n");
+
+        let fake = Fake::new("vnonsense");
+        let error = update(&fake).expect_err("no version").to_string();
+        assert!(error.contains("(from tag 'vnonsense')"), "{error}");
+        assert_eq!(fake.log(), "info  Checking for updates...\n[lookup]\n");
+    }
+
+    #[test]
+    fn a_platform_without_a_binary_downloads_nothing() {
+        let fake = Fake {
+            os: "freebsd",
+            ..Fake::new(NEWER)
+        };
+        let error = update(&fake).expect_err("no binary").to_string();
+        let expected = "Update error: No pre-built binary available for freebsd/x86_64.\n";
+        assert!(error.starts_with(expected), "{error}");
+        let log = start("9999.0.0");
+        // The blank line of `start` comes with the download.
+        assert_eq!(fake.log(), log.strip_suffix('\n').expect("a blank line"));
+    }
+
+    #[test]
+    fn a_failed_download_names_the_asset_and_replaces_nothing() {
+        let cut = || Error::Build("cut".into());
+        let downloading = start("9999.0.0") + "info  Downloading apvm-linux-x64-gnu...\n";
+        let checksums = "[download checksums.txt]\n";
+        let binary = "[download apvm-linux-x64-gnu]\n";
+        for (fake, steps, message) in [
+            (
+                Fake::failing(CHECKSUMS_FILENAME, cut),
+                checksums.to_string(),
+                format!("Failed to download checksums.txt: {}", cut()),
+            ),
+            (
+                Fake::failing(ARTIFACT, cut),
+                format!("{checksums}{binary}"),
+                format!("Failed to download apvm-linux-x64-gnu: {}", cut()),
+            ),
+            (
+                Fake::new(NEWER).with_asset(CHECKSUMS_FILENAME, None),
+                String::new(),
+                "Asset 'checksums.txt' not found in release 'v9999.0.0'.\n\
+                 Available assets: apvm-linux-x64-gnu"
+                    .into(),
+            ),
+            (
+                Fake::new(NEWER).with_asset(ARTIFACT, None),
+                checksums.into(),
+                "Asset 'apvm-linux-x64-gnu' not found in release 'v9999.0.0'.\n\
+                 Available assets: checksums.txt"
+                    .into(),
+            ),
+            (
+                Fake::new(NEWER).with_asset(CHECKSUMS_FILENAME, Some(b"")),
+                checksums.into(),
+                "No checksum found for 'apvm-linux-x64-gnu' in checksums.txt.\n\
+                 This may indicate the release assets are incomplete."
+                    .into(),
+            ),
+            (
+                Fake::new(NEWER).with_asset(CHECKSUMS_FILENAME, Some(b"\xff")),
+                checksums.into(),
+                "checksums.txt contains invalid UTF-8: \
+                 invalid utf-8 sequence of 1 bytes from index 0"
+                    .into(),
+            ),
+        ] {
+            let error = update(&fake).expect_err("not downloaded").to_string();
+            assert_eq!(error, format!("Update error: {message}"));
+            assert_eq!(fake.log(), format!("{downloading}{steps}"), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_binary_that_is_not_the_released_one_is_not_installed() {
+        let fake = Fake::new(NEWER).with_asset(ARTIFACT, Some(b"hello"));
+        let error = update(&fake).expect_err("another binary").to_string();
+        assert_eq!(
+            error,
+            "Update error: SHA-256 checksum mismatch — the download may be corrupted.\n\
+             Please try again. If the problem persists, report it at:\n\
+             https://github.com/wp-media/automation-plugin-version-manager/issues"
+        );
+        let shown = format!(
+            "info  Downloading apvm-linux-x64-gnu...\n\
+             [download checksums.txt]\n\
+             [download apvm-linux-x64-gnu]\n  \
+             ✓  Downloaded (0 KB)\n\
+             error Checksum verification failed!\n\
+             error   Expected: {BINARY_SHA256}\n\
+             error   Actual:   {HELLO_SHA256}\n"
+        );
+        assert_eq!(fake.log(), start("9999.0.0") + &shown);
+    }
+
+    #[test]
+    fn a_binary_that_cannot_be_replaced_ends_the_update() {
+        let fake = Fake::failing("replace", || Error::Update("read-only".into()));
+        let error = update(&fake).expect_err("not replaced").to_string();
+        assert_eq!(error, "Update error: read-only");
+        assert_eq!(fake.log(), verified());
+    }
+
+    /// Set in the child process of the test below.
+    const CHILD: &str = "APVM_TEST_UPDATE_LINES_CHILD";
+
+    #[test]
+    fn lines_reach_stderr_as_the_transcripts_say() {
+        // The other tests read the `Fake`'s rendering; this one, in a child
+        // process of its own, the real one.
+        let lines = [
+            Line::Blank,
+            Line::Info("a".into()),
+            Line::Success("b".into()),
+            Line::Warn("c".into()),
+            Line::Error("d".into()),
+            Line::Dim("e".into()),
+        ];
+        if std::env::var_os(CHILD).is_some() {
+            let paths = Paths::new(PathBuf::from("/nowhere"));
+            lines.iter().for_each(|line| Live::new(&paths).show(line));
+            return;
+        }
+        let child = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+            // `--nocapture`: else the harness, not stderr, takes the lines.
+            .args([
+                "--exact",
+                "commands::update::tests::lines_reach_stderr_as_the_transcripts_say",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .expect("run the child");
+        assert!(child.status.success());
+        let shown = String::from_utf8(child.stderr).expect("text");
+        assert_eq!(shown, "\ninfo  a\n  ✓  b\nwarn  c\nerror d\n     e\n");
+        let fake = Fake::new(NEWER);
+        lines.iter().for_each(|line| fake.show(line));
+        assert_eq!(shown, fake.log());
+    }
+
+    // ── replacing the binary ─────────────────────────────────────────────
+    //
+    // Never with `self_replace`: it would replace the test binary.
+
+    #[test]
+    fn the_new_binary_is_handed_over_whole_and_executable() {
+        let mut handed = PathBuf::new();
+        let located = replace_binary(BINARY, |staged| {
+            assert_eq!(std::fs::read(staged)?, BINARY);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(staged)?.permissions().mode();
+                assert_eq!(mode & 0o777, 0o755);
+            }
+            handed = staged.into();
+            Ok(())
+        });
+        let located = located.expect("replaced").expect("located");
+        assert_eq!(located, std::env::current_exe().expect("the test binary"));
+        assert!(!handed.exists(), "the temporary file is still there");
+    }
+
+    #[test]
+    fn a_failed_replacement_says_what_to_do() {
+        let error = replace_binary(BINARY, |_| Err(io::Error::other("denied")));
+        assert_eq!(
+            error.expect_err("not replaced").to_string(),
+            "Update error: Failed to replace the binary: denied\n\
+             \n\
+             This can happen if:\n\
+             - The binary is in a read-only location\n\
+             - You don't have write permission to the install directory\n\
+             \n\
+             Try running with elevated permissions, or download manually from:\n\
+             https://github.com/wp-media/automation-plugin-version-manager/releases/latest"
+        );
+    }
+
+    /// The SHA-256 of `hello`.
+    pub(super) const HELLO_SHA256: &str =
+        "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
 
     /// Create a test release with typical assets.
     fn make_test_release() -> Release {
