@@ -22,9 +22,10 @@ mod lab;
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use common::{Sandbox, assert_exit, stderr, stdout};
+use apvm_storage::{ArtifactStore, ReleaseMetadata, SourceArtifact};
+use common::{Sandbox, assert_exit, stderr, stdout, terminal_with};
 use lab::{Lab, id, json, set_mode};
 
 // ── server test ──────────────────────────────────────────────────────────
@@ -258,36 +259,16 @@ fn a_recorded_host_key_is_told_when_the_question_after_a_failed_test_fails() {
         "ssh_config",
         "#fake-ssh: host-key new\n#fake-ssh: fail refused\n",
     );
-    // A terminal to answer on, but a stderr where no question can be shown.
-    let terminal = fs::File::options()
-        .read(true)
-        .write(true)
-        .open("/dev/ptmx")
-        .expect("a pseudo-terminal");
-    // On Linux it is one; a skip there would hide that nothing was tested.
-    let usable = std::io::IsTerminal::is_terminal(&terminal);
-    assert!(
-        usable || !cfg!(target_os = "linux"),
-        "/dev/ptmx is not a terminal"
-    );
-    if !usable {
-        eprintln!("skipped: /dev/ptmx is not a terminal here");
-        return;
-    }
+    lab.sandbox.installed_copy();
     let before = lab.inventory_text();
     for args in adds_trusting_a_key(&lab) {
         fs::remove_file(lab.path("known_hosts")).ok();
-        let (_, unread) = std::io::pipe().expect("pipe");
-        let out = common::spawn_retrying_busy(|| {
-            let mut run = lab.sandbox.command_for(Path::new(common::APVM));
-            run.args(&args)
-                .stdin(terminal.try_clone()?)
-                .stdout(std::process::Stdio::piped())
-                .stderr(unread.try_clone()?)
-                .spawn()
-        })
-        .and_then(std::process::Child::wait_with_output)
-        .expect("apvm runs");
+        // The question is shown, but the answer cannot be read: not text.
+        let Some(terminal) = terminal_with(b"\xff\n") else {
+            return;
+        };
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = run_on(&lab, &terminal, &args, true);
         let kinds = assert_key_told(&lab, &out, "confirmation_required");
         assert_eq!(kinds, ["host_key_trusted"], "{args:?}");
         assert_eq!(lab.inventory_text(), before, "nothing written");
@@ -2954,4 +2935,256 @@ fn site_unlock_with_json_needs_yes_without_a_terminal_and_tells_how_it_ended() {
     );
     assert_eq!(stderr(&out), format!("Site 'lab' is locked: {held}.\n"));
     assert!(!lock.exists());
+}
+
+#[test]
+fn site_unlock_removes_a_lock_whose_holder_was_cut_short() {
+    let Some(lab) = Lab::new() else { return };
+    lab.lifecycle_site("akismet active\n");
+    let lock = lab.lock_dir();
+    let minute = std::time::Duration::from_secs(60);
+    let held = format!("held by ? (uid {})", id("-u"));
+    let unlock = ["site", "unlock", "lab", "-y", "--json"];
+    for holder in [Some("token=0123456789abc"), Some(""), None] {
+        fs::create_dir(&lock).expect("lock");
+        if let Some(text) = holder {
+            fs::write(lock.join("holder"), text).expect("holder");
+        }
+        let modified = |when: std::time::SystemTime| {
+            let paths = [lock.join("holder"), lock.clone()];
+            for path in paths.iter().filter(|path| path.exists()) {
+                let file = fs::File::open(path).expect("open");
+                file.set_modified(when).expect("date");
+            }
+        };
+        // Just made: another run may be about to write its token.
+        let out = lab.run(&unlock);
+        assert_exit(&out, 1);
+        let doc = json(&out);
+        assert_eq!(doc["error"]["code"], "site_locked", "{holder:?}");
+        let message = doc["error"]["message"].as_str().expect("a message");
+        assert!(
+            message.ends_with(
+                ": it has no valid token, and is very recent or cannot be checked: another run \
+                 may be taking it; try again later; if it stays like this, remove it by hand"
+            ),
+            "{message}"
+        );
+        assert_eq!(
+            doc["notices"],
+            serde_json::json!([{"kind": "lock_holder", "message": held}])
+        );
+        assert!(lock.exists(), "{holder:?}");
+
+        modified(std::time::SystemTime::now() - 3 * minute);
+        let out = lab.run(&unlock);
+        assert_exit(&out, 0);
+        assert_eq!(
+            json(&out),
+            serde_json::json!({"schema": 1, "ok": true, "site": "lab", "outcome": "removed",
+                "holder": held})
+        );
+        assert!(lab.tmp_entries().is_empty(), "{:?}", lab.tmp_entries());
+    }
+}
+
+#[test]
+fn site_unlock_refuses_a_lock_whose_token_it_cannot_read_before_asking() {
+    let Some(lab) = Lab::new() else { return };
+    lab.lifecycle_site("akismet active\n");
+    let lock = lab.lock_dir();
+    let holder = lock.join("holder");
+    let token = format!("token={}\n", "a".repeat(32));
+    fs::create_dir(&lock).expect("lock");
+    // Below the lines that are shown, or in a file nobody can read.
+    fs::write(&holder, format!("{}{token}", "x=y\n".repeat(8))).expect("holder");
+    let refused = || {
+        // No terminal and no `-y`, but that is not why.
+        let out = lab.run(&["site", "unlock", "lab", "--json"]);
+        assert_exit(&out, 1);
+        let doc = json(&out);
+        assert_eq!(doc["error"]["code"], "site_locked", "{doc}");
+        let expected = format!(
+            "cannot remove the site lock '{}': no token could be read from its holder, so it may \
+             be a live run's; the next run removes it once it is 30 minutes old, or remove it by \
+             hand",
+            lock.display()
+        );
+        assert_eq!(doc["error"]["message"], expected);
+        assert_eq!(doc["notices"][0]["kind"], "lock_holder", "{doc}");
+        assert!(holder.exists());
+    };
+    refused();
+    if id("-u") != "0" {
+        fs::write(&holder, token).expect("holder");
+        set_mode(&holder, 0o000);
+        refused();
+    }
+}
+
+// ── questions nobody can see ─────────────────────────────────────────────
+
+/// Every command that asks, each of which has something to ask about in an
+/// [`asking_lab`], whose directory is `<LAB>`; the last two ask after a failed
+/// test.
+const ASKING: [&str; 10] = [
+    "uninstall",
+    "group remove g",
+    "site remove lab",
+    "server remove lab --cascade",
+    "cache clear",
+    "site unlock lab",
+    "wp uninstall -s lab akismet --lock-wait 0",
+    "wp run -s lab --lock-wait 0 -- option update a b",
+    "server add new --host lab.test --ssh-config <LAB>/refused",
+    "site add new --server lab --path /nope",
+];
+
+/// A lab with an installed apvm, a group, a cached release, an active plugin,
+/// a site lock, and an ssh_config `refused`, with which every connection is.
+fn asking_lab() -> Option<Lab> {
+    let lab = Lab::new()?;
+    lab.sandbox.installed_copy();
+    lab.ssh_config("refused", "#fake-ssh: fail refused\n");
+    lab.lifecycle_site("akismet active\n");
+    assert_exit(&lab.run(&["group", "add", "g", "lab"]), 0);
+    fs::create_dir(lab.lock_dir()).expect("lock");
+    let holder = format!("token={}\n", "a".repeat(32));
+    fs::write(lab.lock_dir().join("holder"), holder).expect("holder");
+    let zip = lab.path("imagify.zip");
+    fs::write(&zip, "zip").expect("zip");
+    let file = SourceArtifact {
+        variant_id: None,
+        path: zip,
+        target_name: "imagify.zip".into(),
+    };
+    let stored = cache(&lab).store_release(&ReleaseMetadata::new("imagify", "2.2"), &[file]);
+    stored.expect("cached release");
+    Some(lab)
+}
+
+/// The cache of `lab`, made if needed.
+fn cache(lab: &Lab) -> ArtifactStore {
+    ArtifactStore::open(lab.sandbox.cache_env_dir()).expect("cache")
+}
+
+/// The apvm installed in `lab`, a copy: `uninstall` deletes the binary it runs
+/// from, so that is never the one of the build.
+fn installed(lab: &Lab) -> PathBuf {
+    lab.sandbox.home().join(".apvm/bin/apvm")
+}
+
+/// What the commands of [`ASKING`] could change: whether apvm is installed,
+/// the inventory, the site's plugins, whether its lock is there, and how many
+/// releases are cached.
+fn world(lab: &Lab) -> (bool, String, String, bool, u64) {
+    (
+        installed(lab).exists(),
+        lab.inventory_text(),
+        lab.wp_plugins(),
+        lab.lock_dir().join("holder").exists(),
+        cache(lab).usage().expect("usage").release_count,
+    )
+}
+
+/// Run the [`installed`] apvm with `args` on `terminal`, its stderr sent there
+/// too, or to a pipe (as good as a file, or `/dev/null`).
+fn run_on(lab: &Lab, terminal: &fs::File, args: &[&str], shown: bool) -> std::process::Output {
+    common::spawn_retrying_busy(|| {
+        let stderr = if shown {
+            terminal.try_clone()?.into()
+        } else {
+            std::process::Stdio::piped()
+        };
+        lab.sandbox
+            .command_for(&installed(lab))
+            .args(args)
+            .stdin(terminal.try_clone()?)
+            .stdout(std::process::Stdio::piped())
+            .stderr(stderr)
+            .spawn()
+    })
+    .and_then(std::process::Child::wait_with_output)
+    .expect("apvm runs")
+}
+
+#[test]
+fn with_json_a_question_nobody_can_see_is_refused_and_nothing_done() {
+    for command in ASKING {
+        let Some(lab) = asking_lab() else { return };
+        let Some(terminal) = terminal_with(b"y\n") else {
+            return;
+        };
+        let command = command.replace("<LAB>", &lab.base.display().to_string());
+        let args: Vec<&str> = command.split(' ').collect();
+        let before = world(&lab);
+        let out = run_on(&lab, &terminal, &[&["--json"], &args[..]].concat(), false);
+        // One site's `wp run` never exits with a status WP-CLI could have.
+        assert_exit(
+            &out,
+            if command.starts_with("wp run") {
+                255
+            } else {
+                1
+            },
+        );
+        let doc = json(&out);
+        assert_eq!(doc.get("aborted"), None, "{command}: nobody declined");
+        let err = stderr(&out);
+        let (message, reason, remedy) = if args.get(1) == Some(&"add") {
+            // The test is told as it is without a terminal on stdin.
+            assert_eq!(doc["added"], false, "{command}");
+            assert!(doc["test"]["error"]["code"].is_string(), "{command}");
+            let unanswerable = lab.run(&[&["--json"], &args[..]].concat());
+            assert_exit(&unanswerable, 1);
+            assert_eq!(doc, json(&unanswerable), "{command}");
+            (&*err, "stderr is not a terminal", "--no-test")
+        } else {
+            assert_eq!(doc["error"]["code"], "confirmation_required", "{command}");
+            let message = doc["error"]["message"].as_str().expect("a message");
+            (message, "stderr, where it is asked, is not a", "-y (--yes)")
+        };
+        assert!(message.contains(reason), "{command}: {message}");
+        assert!(message.contains(remedy), "{command}: {message}");
+        assert!(!err.contains("[y/N]"), "{command} asked: {err}");
+        for declined in ["Aborted", "cancelled"] {
+            assert!(!err.contains(declined), "{command}: {err}");
+        }
+        assert_eq!(world(&lab), before, "{command} changed something");
+
+        // Text asks as ever, and takes the answer typed.
+        let out = run_on(&lab, &terminal, &args, false);
+        assert!(
+            stderr(&out).contains("[y/N]"),
+            "{command}: {}",
+            stderr(&out)
+        );
+        // (The lock is busy for these two.)
+        if !command.contains("--lock-wait") {
+            assert_exit(&out, 0);
+            assert_ne!(world(&lab), before, "{command} took no answer");
+        }
+    }
+}
+
+#[test]
+fn with_json_a_question_is_asked_when_it_can_be_seen() {
+    for command in ["group remove g", "cache clear", "uninstall"] {
+        for accepted in [true, false] {
+            let Some(lab) = asking_lab() else { return };
+            let answer: &[u8] = if accepted { b"y\n" } else { b"n\n" };
+            let Some(terminal) = terminal_with(answer) else {
+                return;
+            };
+            let before = world(&lab);
+            let args: Vec<&str> = command.split(' ').chain(["--json"]).collect();
+            let out = run_on(&lab, &terminal, &args, true);
+            assert_exit(&out, 0);
+            let doc = json(&out);
+            let case = format!("{command}, {accepted}: {doc}");
+            assert!(doc["error"].is_null(), "{case}");
+            assert_eq!(doc["aborted"] == true, !accepted, "{case}");
+            assert_eq!(world(&lab) != before, accepted, "{case}");
+        }
+    }
 }

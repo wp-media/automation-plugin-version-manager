@@ -2,7 +2,8 @@
 //! [`LOCK`] through a real `sh` on this machine ([`LocalShell`], as the
 //! user running the tests): take, busy, release by token, stale breaking,
 //! a lock retaken while it was broken, a link or a file at the name, an
-//! unsafe directory.
+//! unsafe directory; and, under every shell installed here as `sh`, the
+//! removal of a damaged lock and what keeps it from removing another.
 //!
 //! [`LocalShell`]: crate::remote::local::LocalShell
 
@@ -90,17 +91,20 @@ fn command_goldens() {
             ),
         ),
         (
-            LockCommand::Remove {
-                token: Some(&token),
-            },
+            LockCommand::Remove { token: &token },
             format!(
                 "{} 'apvm-lock-3b45ea6d50e5c651' '{TOKEN}'",
                 prefix("remove")
             ),
         ),
         (
-            LockCommand::Remove { token: None },
-            format!("{} 'apvm-lock-3b45ea6d50e5c651' ''", prefix("remove")),
+            LockCommand::RemoveDamaged {
+                seen: &Sighting::parse("12 34 5").unwrap(),
+            },
+            format!(
+                "{} 'apvm-lock-3b45ea6d50e5c651' '' '12 34 5'",
+                prefix("remove")
+            ),
         ),
         (
             LockCommand::Refresh { token: &token },
@@ -136,6 +140,8 @@ fn the_script_is_one_constant_word_with_the_30_minute_rule() {
     // place (`old`), used by the description, the break and its recheck.
     assert_eq!(LOCK.matches("-prune -mmin +30").count(), 1);
     assert!(LOCK.contains("{ [ -z \"$2\" ] || old \"$w/l\"; }"));
+    // A damaged lock is removed once over a minute old, in one place too.
+    assert_eq!(LOCK.matches("-prune -mmin +1)").count(), 1);
     // A put-back never clobbers: `-n`, checked by where the lock is.
     assert!(LOCK.contains("mv -n -T -- \"$w/l\" \"$L\""));
     assert!(!LOCK.contains("mv -T"));
@@ -262,6 +268,46 @@ fn remote_text_is_escaped_and_bad_values_dropped() {
     }
 }
 
+#[test]
+fn a_sighting_is_numbers_only() {
+    for good in ["12 34 5", "12 - -", &format!("{0} {0} {0}", "9".repeat(20))] {
+        assert_eq!(Sighting::parse(good).unwrap().0, good);
+    }
+    let long = format!("{} - -", "1".repeat(21));
+    for bad in [
+        "",
+        "12 34",
+        "12 34 5 6",
+        "12  34 5",
+        "12 34 -",
+        "12 - 5",
+        "- - -",
+        "+12 34 5",
+        "12 34 5;",
+        "12 34 $(x)",
+        "12 34 5 ",
+        &long,
+    ] {
+        assert_eq!(Sighting::parse(bad), None, "{bad:?}");
+    }
+}
+
+#[test]
+fn a_damaged_holder_is_read_whatever_its_bytes() {
+    let text = b"lock 33\n| token=\xff\xfe\n| by=a\xc3\n| \0\0\0\nseen 1 2 3\n";
+    let holder = parse(text).unwrap().current.unwrap();
+    assert_eq!(holder.token(), None);
+    assert_eq!(holder.by.as_deref(), Some("a\u{fffd}"));
+    assert_eq!(holder.seen, Sighting::parse("1 2 3"));
+    // A sighting that cannot be read proves nothing, but shows the lock.
+    let holder = parse(b"lock 33\nseen 1 2 $(x)\n").unwrap();
+    assert_eq!(holder.current.unwrap().seen, None);
+    // Like every line, it belongs to a lock; a holder's own cannot pass for it.
+    assert_eq!(parse(b"seen 1 2 3\n"), None);
+    let forged = parse(b"lock 33\n| seen 1 2 3\n").unwrap();
+    assert_eq!(forged.current.unwrap().seen, None);
+}
+
 /// [`LOCK`] through a real `sh`, as the user running the tests.
 #[cfg(unix)]
 mod script {
@@ -345,7 +391,16 @@ mod script {
     /// * `path` - A directory
     /// * `minutes` - Its age
     fn age(path: &Path, minutes: u64) {
-        let when = SystemTime::now() - Duration::from_secs(minutes * 60);
+        date(path, SystemTime::now() - Duration::from_secs(minutes * 60));
+    }
+
+    /// Set when `path` was last modified.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - A directory or a file
+    /// * `when` - The time
+    fn date(path: &Path, when: SystemTime) {
         std::fs::File::open(path)
             .unwrap()
             .set_modified(when)
@@ -404,22 +459,16 @@ mod script {
         // Read shows the same; removing with another token changes nothing.
         let read = run(tmp, LockCommand::Read).await;
         assert_eq!((read.status, current(&read)), (0, holder.clone()));
-        let wrong = run(
-            tmp,
-            LockCommand::Remove {
-                token: Some(&other),
-            },
-        )
-        .await;
+        let wrong = run(tmp, LockCommand::Remove { token: &other }).await;
         assert_eq!(wrong.status, LOCK_CHANGED, "{wrong:?}");
         assert_eq!(current(&wrong).token(), Some(&mine));
         assert!(lock.join("holder").exists());
         assert_eq!(names(tmp), [name().as_str()]);
         // Its own token removes it, and nothing else is left.
-        let removed = run(tmp, LockCommand::Remove { token: Some(&mine) }).await;
+        let removed = run(tmp, LockCommand::Remove { token: &mine }).await;
         assert!(removed.success(), "{removed:?}");
         assert!(names(tmp).is_empty());
-        let absent = run(tmp, LockCommand::Remove { token: Some(&mine) }).await;
+        let absent = run(tmp, LockCommand::Remove { token: &mine }).await;
         assert_eq!(absent.status, LOCK_ABSENT);
         assert_eq!(run(tmp, LockCommand::Read).await.status, LOCK_ABSENT);
     }
@@ -805,7 +854,7 @@ mod script {
         let busy = take(&tmp, &mine).await;
         assert_eq!(busy.status, LOCK_BUSY, "{busy:?}");
         assert!(!current(&busy).directory);
-        let kept = run(&tmp, LockCommand::Remove { token: None }).await;
+        let kept = run(&tmp, LockCommand::Remove { token: &mine }).await;
         assert_eq!(kept.status, LOCK_BUSY, "{kept:?}");
         assert!(std::fs::symlink_metadata(&lock).unwrap().is_symlink());
         assert!(
@@ -816,7 +865,7 @@ mod script {
         std::fs::write(&lock, "").unwrap();
         assert_eq!(take(&tmp, &mine).await.status, LOCK_BUSY);
         assert_eq!(
-            run(&tmp, LockCommand::Remove { token: None }).await.status,
+            run(&tmp, LockCommand::Remove { token: &mine }).await.status,
             LOCK_BUSY
         );
         assert!(lock.is_file());
@@ -853,5 +902,534 @@ mod script {
         assert_eq!(failed.status, 1, "{failed:?}");
         assert!(failed.stderr_has("apvm: "), "{failed:?}");
         assert!(names(&tmp).is_empty());
+    }
+
+    // ── a damaged lock ───────────────────────────────────────────────────
+
+    /// A server's `sh`: one of the shells installed here under that name,
+    /// with the tools it runs.
+    struct Server {
+        /// A label for messages.
+        label: String,
+        /// The directory of its `sh`.
+        bin: tempfile::TempDir,
+        /// The `PATH` of its commands, [`Self::bin`] first.
+        path: String,
+    }
+
+    impl Server {
+        /// Every shell installed here as a server's `sh`, with this machine's
+        /// tools; and busybox with its own, where it is installed.
+        fn all() -> Vec<Self> {
+            let path = std::env::var("PATH").unwrap();
+            let mut servers = Vec::new();
+            for shell in crate::remote::tests::posix_shells() {
+                let program = Path::new(&shell.argv[0]);
+                servers.push(Self::new(shell.label, program, &["sh"], &path));
+                if shell.label.starts_with("busybox") {
+                    servers.push(Self::new("busybox alone", program, &BUSYBOX, ""));
+                }
+            }
+            servers
+        }
+
+        /// A server whose `names` are all `program`.
+        ///
+        /// # Arguments
+        ///
+        /// * `label` - A label for messages
+        /// * `program` - The shell (busybox: also the tools)
+        /// * `names` - The names it is run by
+        /// * `path` - Where the other tools are
+        fn new(label: &str, program: &Path, names: &[&str], path: &str) -> Self {
+            let bin = tempfile::TempDir::new().unwrap();
+            for name in names {
+                symlink(program, bin.path().join(name)).unwrap();
+            }
+            Self {
+                label: label.to_string(),
+                path: format!("{}:{path}", bin.path().display()),
+                bin,
+            }
+        }
+
+        /// Run `command` in `tmp`, as this user.
+        ///
+        /// # Arguments
+        ///
+        /// * `tmp` - The temporary directory
+        /// * `command` - The lock command
+        fn run(&self, tmp: &Path, command: LockCommand<'_>) -> std::process::Output {
+            let statement = command
+                .statement(&Identity::Login, my_uid(), text(tmp), &name())
+                .unwrap();
+            Command::new(self.bin.path().join("sh"))
+                .args(["-c", &statement.render()])
+                .env("PATH", &self.path)
+                // As every remote script sets it.
+                .env("LC_ALL", "C")
+                .output()
+                .unwrap()
+        }
+
+        /// The lock in `tmp`, as `read` shows it.
+        ///
+        /// # Arguments
+        ///
+        /// * `tmp` - The temporary directory
+        fn read(&self, tmp: &Path) -> LockHolder {
+            let out = self.run(tmp, LockCommand::Read);
+            assert!(out.status.success(), "{}: {out:?}", self.label);
+            parse(&out.stdout).unwrap().current.unwrap()
+        }
+    }
+
+    /// The tools of the lock script, all busybox applets.
+    const BUSYBOX: [&str; 15] = [
+        "sh", "env", "id", "ls", "readlink", "mkdir", "rmdir", "mktemp", "mv", "rm", "sed", "head",
+        "date", "touch", "find",
+    ];
+
+    /// Holder files without a valid token (`None`: no file at all). The first
+    /// `token=` line is the one that counts.
+    const DAMAGED: [Option<&[u8]>; 11] = [
+        None,
+        Some(b""),
+        Some(b"by=x@y\npid=1\n"),
+        Some(b"token=0123456789abc"),
+        Some(b"token=0123456789abcdef0123456789abcdef0\nby=x@y\n"),
+        Some(b"token=0123456789ABCDEF0123456789ABCDEF\n"),
+        Some(b"token=\ntoken=0123456789abcdef0123456789abcdef\n"),
+        Some(b"token=$(touch pwned)'; touch pwned; `touch pwned`\n"),
+        Some(b"token=\xff\xfe\nby=\xc3\n"),
+        Some(b"token=0123456789abcdef0123456789abcdef\r\nby=x@y\r\n"),
+        Some(&[0; 64]),
+    ];
+
+    /// Make the lock `lock` with `holder`, settled ([`settle`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `lock` - The lock's directory
+    /// * `holder` - Its holder file's content, if it has one
+    fn damage(lock: &Path, holder: Option<&[u8]>) {
+        make(lock, holder);
+        settle(lock);
+    }
+
+    /// Make the lock `lock` with `holder`, now.
+    ///
+    /// # Arguments
+    ///
+    /// * `lock` - The lock's directory
+    /// * `holder` - Its holder file's content, if it has one
+    fn make(lock: &Path, holder: Option<&[u8]>) {
+        std::fs::create_dir(lock).unwrap();
+        if let Some(bytes) = holder {
+            std::fs::write(lock.join("holder"), bytes).unwrap();
+        }
+    }
+
+    /// Date `lock` and its holder back, over the minute after which no run
+    /// can be taking it (two for busybox, whose `-mmin` counts whole ones).
+    ///
+    /// # Arguments
+    ///
+    /// * `lock` - The lock's directory
+    fn settle(lock: &Path) {
+        if lock.join("holder").exists() {
+            age(&lock.join("holder"), 3);
+        }
+        age(lock, 3);
+    }
+
+    /// Require that `out` left the lock alone because it is in doubt, and
+    /// says so rather than that it changed.
+    ///
+    /// # Arguments
+    ///
+    /// * `out` - What a removal printed
+    /// * `case` - A label for messages
+    #[track_caller]
+    fn assert_in_doubt(out: &std::process::Output, case: &str) {
+        assert_eq!(out.status.code(), Some(1), "{case}: {out:?}");
+        assert!(out.stdout.is_empty(), "{case}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            stderr.lines().last(),
+            Some(
+                "apvm: it has no valid token, and is very recent or cannot be checked: \
+                 another run may be taking it; try again later; if it stays like this, remove \
+                 it by hand"
+            ),
+            "{case}"
+        );
+    }
+
+    #[test]
+    fn a_damaged_lock_is_removed_as_it_was_seen() {
+        for server in Server::all() {
+            for holder in DAMAGED {
+                let root = safe_tempdir();
+                let lock = root.path().join(name().as_str());
+                damage(&lock, holder);
+                let case = format!("{}: {holder:?}", server.label);
+                let shown = server.read(root.path());
+                let seen = shown.seen.as_ref().unwrap_or_else(|| panic!("{case}"));
+                let out = server.run(root.path(), LockCommand::RemoveDamaged { seen });
+                assert!(out.status.success(), "{case}: {out:?}");
+                assert!(names(root.path()).is_empty(), "{case}: nothing is left");
+                let out = server.run(root.path(), LockCommand::RemoveDamaged { seen });
+                assert_eq!(out.status.code(), Some(LOCK_ABSENT), "{case}: {out:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_damaged_lock_is_left_alone_until_no_run_can_be_taking_it() {
+        for server in Server::all() {
+            for holder in DAMAGED {
+                let root = safe_tempdir();
+                let lock = root.path().join(name().as_str());
+                // As it is between a run's `mkdir` and its token.
+                make(&lock, holder);
+                let before = identity(&lock);
+                let case = format!("{}: {holder:?}", server.label);
+                let seen = server.read(root.path()).seen.unwrap();
+                let remove = || server.run(root.path(), LockCommand::RemoveDamaged { seen: &seen });
+                assert_in_doubt(&remove(), &case);
+                assert_eq!(identity(&lock), before, "{case}");
+                assert_eq!(names(root.path()), [name().as_str()], "{case}");
+                // Nothing changed but its age: the one shown can go now.
+                settle(&lock);
+                let out = remove();
+                assert!(out.status.success(), "{case}: {out:?}");
+                assert!(names(root.path()).is_empty(), "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_holder_that_is_a_dangling_link_is_seen_and_only_the_link_removed() {
+        for server in Server::all() {
+            let (root, away) = (safe_tempdir(), safe_tempdir());
+            let lock = root.path().join(name().as_str());
+            let holder = lock.join("holder");
+            let target = away.path().join("target");
+            let case = &server.label;
+            damage(&lock, None);
+            let bare = server.read(root.path()).seen.unwrap();
+            symlink(&target, &holder).unwrap();
+            age(&lock, 3);
+            let linked = server.read(root.path()).seen.unwrap();
+            // A lock without a holder was shown: it has something there now.
+            let out = server.run(root.path(), LockCommand::RemoveDamaged { seen: &bare });
+            assert_eq!(out.status.code(), Some(LOCK_CHANGED), "{case}: {out:?}");
+            // The age that counts is the link's own, whatever it points to.
+            std::fs::write(&target, "x").unwrap();
+            age(&target, 3);
+            let remove = || server.run(root.path(), LockCommand::RemoveDamaged { seen: &linked });
+            assert_in_doubt(&remove(), case);
+            std::fs::remove_file(&target).unwrap();
+            assert_in_doubt(&remove(), case);
+            let dated = Command::new("touch")
+                .args(["-h", "-t", "202001010000", text(&holder)])
+                .status();
+            assert!(dated.unwrap().success());
+            std::fs::write(&target, "x").unwrap();
+            let out = remove();
+            assert!(out.status.success(), "{case}: {out:?}");
+            assert!(names(root.path()).is_empty(), "{case}");
+            assert!(target.exists(), "{case}: never through the link");
+        }
+    }
+
+    /// What may happen to a damaged lock after it was seen: a label, how its
+    /// removal ends then, and the change, given the lock and a directory to
+    /// keep files (and their inodes) in.
+    type Change = (&'static str, i32, fn(&Path, &Path));
+
+    /// The holder of the lock the [`CHANGES`] start from: as long as a valid
+    /// one, but no token.
+    const CUT: &[u8] = b"token=0123456789abcdef0123456789abcde?\n";
+
+    /// Each change alone, all else as it was seen, so that each check of the
+    /// script is needed for one of them.
+    const CHANGES: [Change; 11] = [
+        ("a valid lock took its place", LOCK_CHANGED, |lock, away| {
+            std::fs::rename(lock, away.join("l")).unwrap();
+            make(lock, Some(format!("token={TOKEN}\nby=z@w\n").as_bytes()));
+        }),
+        (
+            "a damaged one took its place, dated back",
+            LOCK_CHANGED,
+            |lock, away| {
+                std::fs::rename(lock, away.join("l")).unwrap();
+                damage(lock, Some(CUT));
+            },
+        ),
+        (
+            "its token was completed, dated back",
+            LOCK_CHANGED,
+            |lock, _| {
+                std::fs::write(lock.join("holder"), format!("token={TOKEN}\n")).unwrap();
+                settle(lock);
+            },
+        ),
+        (
+            "its holder got longer, dated back",
+            LOCK_CHANGED,
+            |lock, _| {
+                std::fs::write(lock.join("holder"), [CUT, b"by=x@y\n"].concat()).unwrap();
+                settle(lock);
+            },
+        ),
+        (
+            "its holder is another file, dated back",
+            LOCK_CHANGED,
+            |lock, away| {
+                std::fs::rename(lock.join("holder"), away.join("h")).unwrap();
+                std::fs::write(lock.join("holder"), CUT).unwrap();
+                settle(lock);
+            },
+        ),
+        (
+            "its holder is in another directory, dated back",
+            LOCK_CHANGED,
+            |lock, away| {
+                std::fs::rename(lock, away.join("l")).unwrap();
+                std::fs::create_dir(lock).unwrap();
+                std::fs::rename(away.join("l/holder"), lock.join("holder")).unwrap();
+                settle(lock);
+            },
+        ),
+        (
+            "its holder is gone, dated back",
+            LOCK_CHANGED,
+            |lock, away| {
+                std::fs::rename(lock.join("holder"), away.join("h")).unwrap();
+                settle(lock);
+            },
+        ),
+        // In doubt: as a new lock that got the inodes of the one seen.
+        ("its holder was written again, dated now", 1, |lock, _| {
+            std::fs::write(lock.join("holder"), CUT).unwrap();
+        }),
+        ("its directory was modified now", 1, |lock, _| age(lock, 0)),
+        ("its directory is dated in the future", 1, |lock, _| {
+            date(lock, SystemTime::now() + Duration::from_secs(3600));
+        }),
+        ("its holder is dated in the future", 1, |lock, _| {
+            let later = SystemTime::now() + Duration::from_secs(3600);
+            date(&lock.join("holder"), later);
+        }),
+    ];
+
+    /// The inode of `path`, and its holder's content.
+    ///
+    /// # Arguments
+    ///
+    /// * `lock` - The lock's directory
+    fn identity(lock: &Path) -> (u64, Option<Vec<u8>>) {
+        use std::os::unix::fs::MetadataExt;
+        let inode = std::fs::symlink_metadata(lock).unwrap().ino();
+        (inode, std::fs::read(lock.join("holder")).ok())
+    }
+
+    #[test]
+    fn a_damaged_lock_that_changed_since_it_was_seen_is_left_alone() {
+        for server in Server::all() {
+            for (change, status, apply) in CHANGES {
+                let (root, away) = (safe_tempdir(), safe_tempdir());
+                let lock = root.path().join(name().as_str());
+                damage(&lock, Some(CUT));
+                let case = format!("{}: {change}", server.label);
+                let seen = server.read(root.path()).seen.unwrap();
+                apply(&lock, away.path());
+                let before = identity(&lock);
+                let out = server.run(root.path(), LockCommand::RemoveDamaged { seen: &seen });
+                if status == LOCK_CHANGED {
+                    assert_eq!(out.status.code(), Some(LOCK_CHANGED), "{case}: {out:?}");
+                    assert!(parse(&out.stdout).unwrap().current.is_some(), "{case}");
+                } else {
+                    assert_in_doubt(&out, &case);
+                }
+                assert_eq!(identity(&lock), before, "{case}");
+                assert_eq!(names(root.path()), [name().as_str()], "{case}");
+            }
+        }
+    }
+
+    /// Run `remove` for `seen` in `tmp`, with `shim` ([`shimmed`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `tmp` - The temporary directory
+    /// * `shim` - Shell function definitions
+    /// * `seen` - The damaged lock seen
+    fn remove_shimmed(tmp: &Path, shim: &str, seen: &Sighting) -> std::process::Output {
+        shimmed(tmp, shim, &["remove", "", &seen.0])
+    }
+
+    #[test]
+    fn a_damaged_lock_replaced_right_before_the_move_is_put_back() {
+        let (root, away) = (safe_tempdir(), safe_tempdir());
+        let lock = root.path().join(name().as_str());
+        damage(&lock, Some(CUT));
+        let seen = Server::all()[0].read(root.path()).seen.unwrap();
+        // After the check in place, another run's lock with the same broken
+        // holder takes the name: only the check of the moved lock is left.
+        let shim = format!(
+            "mv() {{ if ! [ -e '{0}/l' ]; then command mv \"$L\" '{0}/l'; command mkdir \"$L\"; \
+             command cp '{0}/l/holder' \"$L/holder\"; fi; command mv \"$@\"; }}",
+            text(away.path())
+        );
+        let out = remove_shimmed(root.path(), &shim, &seen);
+        assert_eq!(out.status.code(), Some(LOCK_CHANGED), "{out:?}");
+        assert_eq!(names(root.path()), [name().as_str()], "put back, alone");
+        assert_eq!(std::fs::read(lock.join("holder")).unwrap(), CUT);
+    }
+
+    #[test]
+    fn a_damaged_lock_written_to_right_before_the_move_is_put_back() {
+        for (written, status) in [
+            (std::str::from_utf8(CUT).unwrap(), 1),
+            // The run that was taking it wrote its token.
+            (&format!("token={TOKEN}\n"), LOCK_CHANGED),
+        ] {
+            let root = safe_tempdir();
+            let lock = root.path().join(name().as_str());
+            damage(&lock, Some(CUT));
+            let seen = Server::all()[0].read(root.path()).seen.unwrap();
+            let shim = format!(
+                "mv() {{ [ -e \"$w/l\" ] || printf '{}\\n' >\"$L/holder\"; command mv \"$@\"; }}",
+                written.trim_end()
+            );
+            let out = remove_shimmed(root.path(), &shim, &seen);
+            if status == 1 {
+                assert_in_doubt(&out, written);
+            } else {
+                assert_eq!(out.status.code(), Some(status), "{out:?}");
+            }
+            assert_eq!(names(root.path()), [name().as_str()], "put back, alone");
+            let holder = std::fs::read_to_string(lock.join("holder")).unwrap();
+            assert_eq!(holder, written);
+        }
+    }
+
+    #[test]
+    fn a_lock_that_changed_is_not_even_moved() {
+        // It may be another run's, and its name must never be free.
+        let (root, away) = (safe_tempdir(), safe_tempdir());
+        let lock = root.path().join(name().as_str());
+        damage(&lock, Some(CUT));
+        let seen = Server::all()[0].read(root.path()).seen.unwrap();
+        std::fs::write(lock.join("holder"), format!("token={TOKEN}\n")).unwrap();
+        let shim = format!(
+            "mv() {{ : >'{}/moved'; command mv \"$@\"; }}",
+            text(away.path())
+        );
+        let out = remove_shimmed(root.path(), &shim, &seen);
+        assert_eq!(out.status.code(), Some(LOCK_CHANGED), "{out:?}");
+        assert!(names(away.path()).is_empty(), "moved");
+        assert_eq!(names(root.path()), [name().as_str()]);
+    }
+
+    #[test]
+    fn a_damaged_lock_that_cannot_be_compared_is_left_alone() {
+        let root = safe_tempdir();
+        let lock = root.path().join(name().as_str());
+        damage(&lock, Some(CUT));
+        let before = identity(&lock);
+        let seen = Server::all()[0].read(root.path()).seen.unwrap();
+        for shim in [
+            "find() { return 1; }",
+            "find() { :; }",
+            "ls() { case $1 in *i*) return 1 ;; esac; command ls \"$@\"; }",
+        ] {
+            assert_in_doubt(&remove_shimmed(root.path(), shim, &seen), shim);
+        }
+        assert_eq!(identity(&lock), before);
+        assert_eq!(names(root.path()), [name().as_str()]);
+    }
+
+    #[test]
+    fn a_holder_that_cannot_be_read_may_have_a_token_and_is_left_alone() {
+        if my_uid() == 0 {
+            // Root reads every file: nothing to check.
+            return;
+        }
+        for server in Server::all() {
+            let root = safe_tempdir();
+            let lock = root.path().join(name().as_str());
+            let holder = lock.join("holder");
+            damage(&lock, Some(CUT));
+            let seen = server.read(root.path()).seen.unwrap();
+            // Completed (as long as the broken one), all else as it was seen.
+            std::fs::write(&holder, format!("token={TOKEN}\n")).unwrap();
+            settle(&lock);
+            std::fs::set_permissions(&holder, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let out = server.run(root.path(), LockCommand::RemoveDamaged { seen: &seen });
+            assert_in_doubt(&out, &server.label);
+            assert!(holder.exists(), "{}", server.label);
+            assert_eq!(server.read(root.path()).seen, None, "{}", server.label);
+            // As its refusal says: the next run removes it when it is stale.
+            age(&lock, 31);
+            let take = LockCommand::Acquire {
+                token: &token(TOKEN),
+                holder: &HolderInfo::new("me@host", 1, "activate"),
+            };
+            let out = server.run(root.path(), take);
+            assert!(out.status.success(), "{}: {out:?}", server.label);
+            assert!(parse(&out.stdout).unwrap().broken.is_some());
+        }
+    }
+
+    #[test]
+    fn where_a_move_changes_the_time_a_lock_is_put_back() {
+        // As f2fs and FreeBSD's UFS do.
+        let shim = "mv() { command mv \"$@\" && { ! [ -d \"$w/l\" ] || touch \"$w/l\"; }; }";
+        let root = safe_tempdir();
+        let lock = root.path().join(name().as_str());
+        damage(&lock, Some(CUT));
+        let seen = Server::all()[0].read(root.path()).seen.unwrap();
+        assert_in_doubt(&remove_shimmed(root.path(), shim, &seen), "damaged");
+        assert_eq!(names(root.path()), [name().as_str()]);
+        age(&lock, 31);
+        let out = shimmed(root.path(), shim, &TAKE);
+        assert_eq!(out.status.code(), Some(LOCK_BUSY), "{out:?}");
+        assert_eq!(names(root.path()), [name().as_str()]);
+        assert_eq!(std::fs::read(lock.join("holder")).unwrap(), CUT);
+    }
+
+    #[test]
+    fn the_script_removes_nothing_without_a_token_or_a_sighting() {
+        // apvm never asks for it: the script alone must not either.
+        for holder in [None, Some(CUT)] {
+            let root = safe_tempdir();
+            damage(&root.path().join(name().as_str()), holder);
+            let out = shimmed(root.path(), "", &["remove", "", ""]);
+            assert_eq!(out.status.code(), Some(LOCK_CHANGED), "{out:?}");
+            assert_eq!(names(root.path()), [name().as_str()]);
+        }
+    }
+
+    #[test]
+    fn only_a_damaged_lock_directory_is_seen() {
+        let server = &Server::all()[0];
+        let root = safe_tempdir();
+        let lock = root.path().join(name().as_str());
+        damage(&lock, Some(format!("token={TOKEN}\n").as_bytes()));
+        assert_eq!(server.read(root.path()).seen, None, "it has a token");
+        std::fs::write(lock.join("holder"), CUT).unwrap();
+        settle(&lock);
+        let seen = server.read(root.path()).seen.unwrap();
+        // A file at the name, whatever was seen before: not a lock.
+        std::fs::remove_dir_all(&lock).unwrap();
+        std::fs::write(&lock, "").unwrap();
+        assert_eq!(server.read(root.path()).seen, None);
+        let out = server.run(root.path(), LockCommand::RemoveDamaged { seen: &seen });
+        assert_eq!(out.status.code(), Some(LOCK_BUSY), "{out:?}");
+        assert!(lock.is_file());
     }
 }

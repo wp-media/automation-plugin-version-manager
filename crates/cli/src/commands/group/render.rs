@@ -30,7 +30,8 @@ pub(super) fn list_view(groups: &[Group], json: bool) -> Result<String, Failure>
     Ok(list_text(groups))
 }
 
-/// `group show`: one group, as text or as a `--json` document.
+/// `group show`: one group, as text or as a `--json` document (also that of
+/// `group add`).
 ///
 /// # Arguments
 ///
@@ -47,6 +48,50 @@ pub(super) fn show_view(group: &Group, json: bool) -> Result<String, Failure> {
     Ok(show_text(group))
 }
 
+/// The `--json` document of `group edit`.
+///
+/// # Arguments
+///
+/// * `group` - The group record as saved
+/// * `changed` - What the command changed, by name
+/// * `added` - The sites that joined, in the order named
+/// * `removed` - The sites that left, in the group's order
+///
+/// # Errors
+///
+/// [`Failure::Json`] when serialization fails (not expected).
+pub(super) fn edited_json(
+    group: &Group,
+    changed: &[&'static str],
+    added: &[String],
+    removed: &[String],
+) -> Result<String, Failure> {
+    json_document(&EditedJson {
+        changed,
+        added,
+        removed,
+        group,
+    })
+}
+
+/// The `--json` document of `group remove`.
+///
+/// # Arguments
+///
+/// * `group` - The group that was removed
+///
+/// # Errors
+///
+/// [`Failure::Json`] when serialization fails (not expected).
+pub(super) fn removed_json(group: &Group) -> Result<String, Failure> {
+    json_document(&RemovedJson {
+        removed: RemovedIds {
+            group: &group.id,
+            sites: &group.sites,
+        },
+    })
+}
+
 /// `--json` body of `group list`.
 #[derive(Serialize)]
 struct ListJson<'a> {
@@ -55,11 +100,40 @@ struct ListJson<'a> {
     groups: &'a [Group],
 }
 
-/// `--json` body of `group show`.
+/// `--json` body of `group show` and `group add`.
 #[derive(Serialize)]
 struct ShowJson<'a> {
     /// The group record, as the inventory stores it.
     group: &'a Group,
+}
+
+/// `--json` body of `group edit`.
+#[derive(Serialize)]
+struct EditedJson<'a> {
+    /// `sites` when the members changed, then the changed fields.
+    changed: &'a [&'static str],
+    /// Ids of the sites that joined.
+    added: &'a [String],
+    /// Ids of the sites that left; they stay in the inventory.
+    removed: &'a [String],
+    /// The group record as saved.
+    group: &'a Group,
+}
+
+/// `--json` body of `group remove`.
+#[derive(Serialize)]
+struct RemovedJson<'a> {
+    /// What was removed.
+    removed: RemovedIds<'a>,
+}
+
+/// What `group remove` took away, by id.
+#[derive(Serialize)]
+struct RemovedIds<'a> {
+    /// The group.
+    group: &'a str,
+    /// The sites it listed; they stay in the inventory.
+    sites: &'a [String],
 }
 
 /// `group list` as a table: id, how many sites, and which (in the

@@ -5,8 +5,52 @@
 //! Only `y` or `yes` (any case, surrounding whitespace ignored) confirms:
 //! an empty line, end of input or anything else is a refusal, so a stray
 //! Enter never confirms.
+//!
+//! With `--json` ([`require_visible`]) a question is asked only where it can
+//! be seen: `2>/dev/null` hides it and what it is about, and the answer
+//! would confirm something nobody read.
 
 use std::io::{self, BufRead, IsTerminal, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Whether stderr must be a terminal to ask ([`require_visible`]).
+static MUST_BE_SEEN: AtomicBool = AtomicBool::new(false);
+
+/// From now on, and for the whole process, [`confirm_on_terminal`] asks only
+/// when stderr is a terminal too: `main` calls it for `--json`, so the rule
+/// holds for every command.
+pub fn require_visible() {
+    MUST_BE_SEEN.store(true, Ordering::Relaxed);
+}
+
+/// Why nothing was asked although there is a terminal to answer on: the
+/// question would go to a stderr that is not one. An error, never a
+/// refusal by the user.
+#[derive(Debug)]
+struct Unseen;
+
+impl std::fmt::Display for Unseen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("stderr is not a terminal, so nobody would see the question")
+    }
+}
+
+impl std::error::Error for Unseen {}
+
+/// Whether `error` says that nothing was asked because the question would
+/// not be seen ([`confirm_on_terminal`]), not that a prompt failed.
+///
+/// # Arguments
+///
+/// * `error` - What asking returned
+pub fn is_unseen(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|cause| cause.is::<Unseen>())
+}
+
+/// The error of [`is_unseen`].
+pub(crate) fn unseen() -> io::Error {
+    io::Error::other(Unseen)
+}
 
 /// How a prompt words its I/O failures: what failed, in front of the cause.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,7 +104,8 @@ pub fn confirm_worded(prompt: &str, wording: Wording) -> io::Result<bool> {
 }
 
 /// [`confirm`], but only when stdin is a terminal: a script or a pipe
-/// cannot be asked, so it must confirm up front (`-y`).
+/// cannot be asked, so it must confirm up front (`-y`). After
+/// [`require_visible`], only when stderr is one too.
 ///
 /// When the answer ends without a newline (Ctrl-D), a newline is written
 /// after it, so what follows starts on its own line rather than after the
@@ -77,13 +122,38 @@ pub fn confirm_worded(prompt: &str, wording: Wording) -> io::Result<bool> {
 ///
 /// # Errors
 ///
-/// Those of [`confirm`].
+/// Those of [`confirm`]; one that [`is_unseen`] recognizes when only stderr
+/// is missing (nothing was asked).
 pub fn confirm_on_terminal(prompt: &str) -> io::Result<Option<bool>> {
-    if !io::stdin().is_terminal() {
+    let must_be_seen = MUST_BE_SEEN.load(Ordering::Relaxed);
+    let (stdin, stderr) = (io::stdin().is_terminal(), io::stderr().is_terminal());
+    if !can_ask(stdin, stderr, must_be_seen)? {
         return Ok(None);
     }
     let answer = ask_ending_line(prompt, &mut io::stdin().lock(), &mut io::stderr())?;
     Ok(Some(answer))
+}
+
+/// Whether a question can be asked and answered.
+///
+/// # Arguments
+///
+/// * `stdin` - Whether stdin is a terminal
+/// * `stderr` - Whether stderr is one
+/// * `must_be_seen` - Whether stderr must be one ([`require_visible`])
+///
+/// # Returns
+///
+/// `false` without a terminal to answer on, whatever stderr is.
+///
+/// # Errors
+///
+/// [`unseen`] when only the terminal to show it on is missing.
+fn can_ask(stdin: bool, stderr: bool, must_be_seen: bool) -> io::Result<bool> {
+    if stdin && must_be_seen && !stderr {
+        return Err(unseen());
+    }
+    Ok(stdin)
 }
 
 /// [`ask`] with [`WORDING`], then end the line when the answer did not
@@ -299,6 +369,39 @@ mod tests {
         }
         for no in ["", "\n", "n", "no", "ye", "yess", "y es", "maybe", "1"] {
             assert!(!is_affirmative(no), "{no:?} must not confirm");
+        }
+    }
+
+    #[test]
+    fn a_question_needs_a_stderr_terminal_only_when_it_must_be_seen() {
+        for (stdin, stderr, must_be_seen, asks) in [
+            (true, true, false, Some(true)),
+            (true, false, false, Some(true)),
+            (true, true, true, Some(true)),
+            (true, false, true, None),
+            // Without an answer to read, that is what is missing.
+            (false, true, true, Some(false)),
+            (false, false, true, Some(false)),
+            (false, false, false, Some(false)),
+        ] {
+            let result = can_ask(stdin, stderr, must_be_seen);
+            let case = format!("{stdin} {stderr} {must_be_seen}: {result:?}");
+            match asks {
+                Some(asks) => assert_eq!(result.ok(), Some(asks), "{case}"),
+                None => assert!(result.is_err_and(|error| is_unseen(&error)), "{case}"),
+            }
+        }
+    }
+
+    #[test]
+    fn an_unseen_question_is_told_from_a_failed_prompt() {
+        assert!(is_unseen(&unseen()));
+        assert!(unseen().to_string().starts_with("stderr is not a terminal"));
+        for failed in [
+            io::Error::other("closed"),
+            with_context("Failed to flush stderr", io::ErrorKind::BrokenPipe.into()),
+        ] {
+            assert!(!is_unseen(&failed), "{failed}");
         }
     }
 

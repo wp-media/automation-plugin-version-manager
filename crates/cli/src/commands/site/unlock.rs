@@ -5,14 +5,17 @@
 //! Reading  ─ probe + read the lock (as the identity) ─► none: "Site 'x' has no lock." (exit 0)
 //! Shown    ─ "Site 'x' is locked: held by 'u@h' (uid 33, pid 42, activate) since …"
 //!          ─ not the identity's lock directory ─► left alone, site_locked (exit 1), nothing asked
+//!          ─ its token cannot be read: maybe a live run's ─► the same
 //! Gate     ─ -y, or a terminal's yes ─ declined: "Aborted. Nothing changed." (exit 0)
 //!                                    ─ no terminal: confirmation_required (exit 1)
-//! Removing ─ only the lock shown (its token) ─► removed / already gone (exit 0)
-//!                                            ─► replaced or not the identity's: left alone, site_locked (exit 1)
+//! Removing ─ only the lock shown ─► removed / already gone (exit 0)
+//!                                ─► replaced or not the identity's: left alone, site_locked (exit 1)
+//!                                ─► damaged and maybe being taken: left alone, site_locked (exit 1)
 //! ```
 //!
-//! The lock is removed as the identity, by token, so a lock taken by
-//! another run while the question was open is never removed. A lock of
+//! The lock is removed as the identity, by its token (a damaged one, which
+//! has none, by what `apvm-sites` saw of it and its age), so a lock taken by another run
+//! while the question was open is never removed. A lock of
 //! another account (sticky `/tmp`), or anything but a lock directory at
 //! its name, is left to its owner or an administrator: refused as soon as
 //! it is read, before any question (the removal script refuses it too).
@@ -24,7 +27,7 @@
 
 use std::cell::RefCell;
 
-use apvm_sites::ops::lock::Removal;
+use apvm_sites::ops::lock::{LockFailure, Removal, refusal};
 use apvm_sites::remote::{LockHolder, SshOptions};
 use apvm_sites::{Inventory, NullReporter, PluginHints, SessionOptions, SiteManager};
 use clap::Args;
@@ -59,6 +62,9 @@ pub struct ShownLock {
     /// Whether it is the identity's own lock directory
     /// ([`LockHolder::mine`]): anything else is never removed.
     pub mine: bool,
+    /// Why removing it would be refused whatever is there by then
+    /// ([`refusal`]), so nothing is asked.
+    pub refusal: Option<LockFailure>,
     /// The reader's handle for it.
     pub key: usize,
 }
@@ -107,7 +113,7 @@ pub trait SiteLocks {
         site: &'a str,
     ) -> LocalFuture<'a, apvm_sites::Result<Option<ShownLock>>>;
 
-    /// Remove `site`'s lock if it is still `shown` (by token).
+    /// Remove `site`'s lock if it is still `shown`.
     ///
     /// # Arguments
     ///
@@ -163,6 +169,7 @@ impl SiteLocks for ManagerLocks {
             Ok(Some(ShownLock {
                 text: holder.to_string(),
                 mine: holder.mine,
+                refusal: refusal(&holder),
                 key: read.len() - 1,
             }))
         })
@@ -199,8 +206,9 @@ impl SiteLocks for ManagerLocks {
 ///
 /// An unreadable inventory or unknown site (before connecting); the
 /// probe's or the lock command's failure; [`Failure::ConfirmationRequired`]
-/// without a terminal; [`Failure::NotDone`] (`site_locked`) when the lock
-/// is not the identity's (before asking) or was replaced.
+/// without a terminal; [`ShownLock::refusal`] (before asking);
+/// [`Failure::NotDone`] (`site_locked`) when the lock is not the identity's
+/// (before asking) or was replaced.
 pub(super) async fn unlock(
     path: &Path,
     args: &UnlockArgs,
@@ -220,7 +228,10 @@ pub(super) async fn unlock(
         let not_ours = Unlocked::NotOurs(shown.text.clone());
         return report(args, &shown, &not_ours, console);
     }
-    let ended = remove_shown(locks.as_ref(), args, &shown, console).await;
+    let ended = match &shown.refusal {
+        Some(failure) => Err(apvm_sites::Error::Lock(Box::new(failure.clone())).into()),
+        None => remove_shown(locks.as_ref(), args, &shown, console).await,
+    };
     if args.json && !matches!(ended, Ok(Some(Unlocked::Removed | Unlocked::Absent))) {
         // The document that follows has no `holder`, or another one's.
         console.note(LOCK_HOLDER, &shown.text);
@@ -275,14 +286,14 @@ async fn remove_shown(
     console: &mut Console<'_>,
 ) -> Result<Option<Unlocked>, Failure> {
     let id = args.id.as_str();
-    let refusal = || {
+    let unanswerable = || {
         format!(
             "not removing the lock of site '{id}': it needs a confirmation, and stdin is not a \
              terminal; pass -y (--yes) to remove it without asking"
         )
     };
     let question = format!("Remove this lock of site '{id}'?");
-    if !confirm_change(console, args.yes, &question, refusal)? {
+    if !confirm_change(console, args.yes, &question, unanswerable)? {
         return Ok(None);
     }
     Ok(Some(locks.unlock(id, shown).await?))

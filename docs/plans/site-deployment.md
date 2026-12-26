@@ -1181,7 +1181,7 @@ Family "backwpup"
 - **Stale:** a lock not taken or refreshed for 30 min is removed with a warning (only if, once moved aside, it still has the token read and is still stale: a fresh lock is put back, never over one made meanwhile); a lock owned by a different user (sticky `/tmp`) is reported instead.
 - **Heartbeat:** the holder refreshes the lock (`touch`, then owner and token re-checked) when 2 min passed since it was taken or last refreshed, checked when each step starts, between a read's `plugin list` and `REGULAR_PLUGINS`, before its command and before its verifying re-read (so the age stays under 2 min + one remote call: a command, or one site read with its retries; a loss during a read is caught before any command); a lock gone, another holder's, or not refreshable stops the site's remaining items (`site_locked`).
 - **Release** on every exit path but one: after an in-flight command it is left to expire as stale (§6.4 Always-run; for `wp run`, after any lost or timed-out call, read-only included); the path is validated before `rm -rf`.
-- **Manual:** `apvm site unlock <ID>` shows the holder and removes a stuck lock (as the identity) after confirmation.
+- **Manual:** `apvm site unlock <ID>` shows the holder and removes a stuck lock (as the identity) after confirmation: only the one shown, by its token. A damaged lock (no holder file, or no valid token in it: a full disk, a killed run) is told from another by its directory's and holder's inodes and the holder's size, still without a valid token, and both must have been last modified over a minute ago (`-mmin +1`; two where `find` counts whole minutes, as busybox's), as a run writes its token right after `mkdir`; any doubt leaves it alone.
 
 ### 6.14 Recovery
 

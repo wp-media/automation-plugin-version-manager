@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "changed": [],
+  "added": [],
+  "removed": [],
+  "group": {
+    "id": "all",
+    "sites": [
+      "shop",
+      "blog"
+    ]
+  }
+}

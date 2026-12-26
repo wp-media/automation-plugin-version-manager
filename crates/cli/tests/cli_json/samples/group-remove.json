@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "removed": {
+    "group": "all",
+    "sites": [
+      "shop",
+      "blog"
+    ]
+  }
+}

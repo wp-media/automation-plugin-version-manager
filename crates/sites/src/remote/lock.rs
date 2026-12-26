@@ -10,9 +10,11 @@
 //!   ([`LOCK`], behind the temporary directory's check,
 //!   [`tmp_guard_walk!`]) run as the site's identity: take the lock, remove
 //!   it or refresh its age when its holder's token is the given one, read
-//!   it.
+//!   it; and remove a damaged lock, one without a valid token, when it is
+//!   the one [`Sighting`] identifies.
 //! - [`LockHolder`]: what a lock says about its holder, read from the
 //!   script's output ([`parse`]).
+//! - [`Sighting`]: what tells one damaged lock from another.
 //!
 //! Everything the scripts do happens relative to the checked temporary
 //! directory (`./<name>`), never through a path built from data.
@@ -72,11 +74,13 @@ pub(crate) const LOCK_CHANGED: i32 = 68;
 ///   `broken` line and `mkdir` is tried once more. A lock that is still
 ///   held: its description (none when it vanished meanwhile), exit
 ///   [`LOCK_BUSY`].
-/// - `remove` (`$5` token, empty for a holder without one): no entry →
+/// - `remove` (`$5` token; or empty, then `$6` a [`Sighting`]): no entry →
 ///   [`LOCK_ABSENT`]; not this identity's directory → its description,
 ///   [`LOCK_BUSY`]; else moved aside and removed as above when the token
 ///   matches, whatever its age (exit 0), else put back and described
-///   ([`LOCK_CHANGED`]).
+///   ([`LOCK_CHANGED`]). With a sighting the lock must be the `same`, both
+///   before it is moved and once it is: another one is described
+///   ([`LOCK_CHANGED`]), one in doubt left with a message (exit 1).
 /// - `refresh` (`$5` token): the holder's heartbeat. This identity's
 ///   directory with that token gets a new mtime (`touch -c`), then is
 ///   checked again (owner and token: the lock may have been broken or
@@ -84,7 +88,26 @@ pub(crate) const LOCK_CHANGED: i32 = 68;
 ///   name succeeds), exit 0 only then; else [`LOCK_ABSENT`],
 ///   [`LOCK_BUSY`] (not this identity's directory) or [`LOCK_CHANGED`]
 ///   (another token), described as for `remove`.
-/// - `read`: the description, or [`LOCK_ABSENT`].
+/// - `read`: the description, or [`LOCK_ABSENT`]; after that of a damaged
+///   lock (this identity's directory, `bad`: no token of 32 hexadecimal
+///   digits), `seen` and its [`Sighting`] (on a line of its own: a holder cut
+///   short ends without one). Not when `look` fails: a holder that cannot be
+///   read may have a valid token.
+///
+/// `same` tells the damaged lock that was seen: still without a valid token,
+/// with the inodes and the holder's size that were seen (else status 2: it
+/// changed), and `settled`: its directory and its holder both last modified
+/// over a minute ago (`-mmin +1`; two where `find` counts whole minutes, as
+/// busybox's and bfs do). A run writes its token right after its `mkdir`, so a
+/// lock older than that is not one being taken. One that is newer, dated in
+/// the future or not readable is in doubt: status 1, with a message. Not told
+/// apart is a damaged lock that took the place of the one seen over a minute
+/// ago with its inodes and size: no run can keep that one either, as
+/// `refresh` needs the token.
+///
+/// Limit: where moving a directory changes its mtime (f2fs, FreeBSD's UFS), a
+/// moved lock is never old enough, so it is put back: there a stale lock is
+/// only removed by its token, and a damaged one only by hand.
 ///
 /// A put-back never replaces what took the name meanwhile: `mv -n -T`,
 /// kept only when the moved lock is gone from the private directory
@@ -115,6 +138,39 @@ tok() {
 }
 old() {
   [ -n "$(find "$1" -prune -mmin +30)" ]
+}
+bad() {
+  k=$(tok "$1")
+  [ "${#k}" -eq 32 ] || return 0
+  case $k in
+    *[!0123456789abcdef]*) return 0 ;;
+  esac
+  return 1
+}
+node() {
+  [ -e "$1" ] || [ -h "$1" ] || { printf "%s" "- -"; return 0; }
+  m=$(ls -ldin -- "$1") || return 1
+  set -- $m
+  printf "%s %s" "$1" "$6"
+}
+look() {
+  ! [ -f "$1/holder" ] || head -n 1 "$1/holder" >/dev/null || return 1
+  d=$(node "$1") && h=$(node "$1/holder") && printf "%s %s" "${d%% *}" "$h"
+}
+settled() {
+  for f in "$1" "$1/holder"; do
+    [ -e "$f" ] || [ -h "$f" ] || continue
+    [ -n "$(find "$f" -prune -mmin +1)" ] || return 1
+  done
+}
+same() {
+  bad "$1" || return 2
+  if n=$(look "$1"); then
+    [ "$n" = "$N" ] || return 2
+    settled "$1" && return 0
+  fi
+  printf "apvm: it has no valid token, and is very recent or cannot be checked: another run may be taking it; try again later; if it stays like this, remove it by hand\n" >&2
+  return 1
 }
 show() {
   m=$(ls -ldn -- "$L") || return 1
@@ -153,14 +209,19 @@ take() {
     rmdir -- "$w"
     return 2
   fi
+  r=2
   if mine "$w/l" && [ "$(tok "$w/l")" = "$1" ] && { [ -z "$2" ] || old "$w/l"; }; then
+    r=0
+    [ -z "$3" ] || same "$w/l" || r=$?
+  fi
+  if [ "$r" -eq 0 ]; then
     rm -rf -- "$w" && return 0
     printf "apvm: cannot remove %s/%s\n" "$p" "${w#./}" >&2
     return 1
   fi
   back || return 1
   rmdir -- "$w"
-  return 2
+  return "$r"
 }
 back() {
   mv -n -T -- "$w/l" "$L" 2>/dev/null || { ! there && mv -n -- "$w/l" "$L" 2>/dev/null; }
@@ -196,7 +257,12 @@ case $a in
       show || exit 74
       exit 66
     fi
-    take "$T"
+    if [ -n "$T" ]; then
+      take "$T"
+    else
+      N=$B
+      same "$L" && take "$(tok "$L")" "" seen
+    fi
     case $? in
       0) exit 0 ;;
       1) exit 1 ;;
@@ -229,6 +295,9 @@ case $a in
   read)
     there || exit 67
     show || exit 74
+    if mine "$L" && bad "$L" && N=$(look "$L"); then
+      printf "\nseen %s\n" "$N"
+    fi
     exit 0 ;;
 esac
 exit 64"#,
@@ -294,6 +363,36 @@ impl LockToken {
     /// The token's text.
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+/// The most digits of a number in a [`Sighting`] (a 64-bit one has 20).
+const NUMBER_DIGITS: usize = 20;
+
+/// What tells one damaged lock, whose holder has no valid token, from
+/// another: numbers only, none of the text of its holder, so nothing the
+/// server's files say reaches a script. The directory's inode, then the
+/// holder's inode and size (`- -` without one), separated by spaces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Sighting(String);
+
+impl Sighting {
+    /// The sighting `text` names (`<inode> <inode> <size>`), when it has
+    /// exactly that shape.
+    ///
+    /// # Arguments
+    ///
+    /// * `text` - What the script printed after `seen `
+    fn parse(text: &str) -> Option<Self> {
+        let number = |text: &str| {
+            (1..=NUMBER_DIGITS).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit())
+        };
+        let [directory, holder, size] = text.split(' ').collect::<Vec<_>>()[..] else {
+            return None;
+        };
+        let shaped =
+            number(directory) && ((holder, size) == ("-", "-") || (number(holder) && number(size)));
+        shaped.then(|| Self(text.to_string()))
     }
 }
 
@@ -384,6 +483,8 @@ fn clean(text: &str) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct LockHolder {
+    /// The lock's path on the server.
+    pub path: String,
     /// The numeric owner of the entry at the lock's name.
     pub owner: u32,
     /// Whether that entry is a directory (else something else, such as a
@@ -407,6 +508,9 @@ pub struct LockHolder {
     pub started: Option<String>,
     /// The holder's token, when its file has a valid one.
     pub(crate) token: Option<LockToken>,
+    /// What tells this lock from another when it was read and is damaged:
+    /// the script found no valid token in it.
+    pub(crate) seen: Option<Sighting>,
 }
 
 impl LockHolder {
@@ -417,6 +521,7 @@ impl LockHolder {
     /// * `owner` - Its numeric owner
     fn owned_by(owner: u32) -> Self {
         Self {
+            path: String::new(),
             owner,
             directory: true,
             mine: false,
@@ -426,6 +531,7 @@ impl LockHolder {
             operation: None,
             started: None,
             token: None,
+            seen: None,
         }
     }
 
@@ -509,6 +615,18 @@ impl LockOutput {
         }
         self
     }
+
+    /// The descriptions, each of the lock at `path`.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - [`LockHolder::path`]
+    pub(crate) fn at(mut self, path: &str) -> Self {
+        for holder in [&mut self.broken, &mut self.current].into_iter().flatten() {
+            holder.path = path.to_string();
+        }
+        self
+    }
 }
 
 /// Read a lock script's stdout (the [`LOCK`] description grammar).
@@ -519,11 +637,13 @@ impl LockOutput {
 ///
 /// # Returns
 ///
-/// The descriptions, or `None` when a line breaks the grammar (not UTF-8,
-/// an unknown line, a holder line outside a description, a bad uid, two
+/// The descriptions, or `None` when a line breaks the grammar (an unknown
+/// line, a holder line outside a description, a bad uid, two
 /// `broken` markers).
 pub(crate) fn parse(stdout: &[u8]) -> Option<LockOutput> {
-    let text = std::str::from_utf8(stdout).ok()?;
+    // A damaged holder can hold any bytes; its lines are marked, so what is
+    // not UTF-8 elsewhere still breaks the grammar.
+    let text = String::from_utf8_lossy(stdout);
     let mut output = LockOutput::default();
     let mut broken_next = false;
     let mut current: Option<(LockHolder, bool)> = None;
@@ -549,7 +669,10 @@ pub(crate) fn parse(stdout: &[u8]) -> Option<LockOutput> {
         match line {
             "other" => holder.directory = false,
             "stale" => holder.stale = true,
-            _ => holder.read_line(line.strip_prefix("| ")?),
+            _ => match line.strip_prefix("seen ") {
+                Some(sighting) => holder.seen = Sighting::parse(sighting),
+                None => holder.read_line(line.strip_prefix("| ")?),
+            },
         }
     }
     if broken_next {
@@ -584,11 +707,15 @@ pub(crate) enum LockCommand<'a> {
         /// Who takes it.
         holder: &'a HolderInfo,
     },
-    /// Remove the lock when its token is `token` (`None`: a holder file
-    /// without one).
+    /// Remove the lock when its token is `token`.
     Remove {
         /// The expected token.
-        token: Option<&'a LockToken>,
+        token: &'a LockToken,
+    },
+    /// Remove the damaged lock that was seen, when it is still that one.
+    RemoveDamaged {
+        /// Which one.
+        seen: &'a Sighting,
     },
     /// Refresh the lock's age when its token is still `token` (the
     /// holder's heartbeat).
@@ -635,7 +762,11 @@ impl LockCommand<'_> {
                 "lock"
             }
             Self::Remove { token } => {
-                more.push(Word::checked(token.map_or("", LockToken::as_str)));
+                more.push(Word::checked(token.as_str()));
+                "remove"
+            }
+            Self::RemoveDamaged { seen } => {
+                more.extend(["", &seen.0].map(Word::checked));
                 "remove"
             }
             Self::Refresh { token } => {

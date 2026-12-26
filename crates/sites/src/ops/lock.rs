@@ -38,8 +38,11 @@
 //!   left alone, with a warning); [`SiteLock::leave`] sends nothing, for a
 //!   site with a command in flight (plan §6.4 Always-run: it expires as
 //!   stale after 30 minutes).
-//! - **Manual:** [`read`] and [`remove`] (`apvm site unlock`, P7.4)
-//!   remove only the lock that was shown (its token).
+//! - **Manual:** [`read`] and [`remove_shown`] (`apvm site unlock`, P7.4)
+//!   remove only the lock that was shown: by its token, or, for a damaged
+//!   one (a holder cut short by a full disk, or none), by its inodes and
+//!   size, and only once it is over a minute old: until then another run may
+//!   be taking it.
 //!
 //! Every call is one script run as the identity; a lock call is never
 //! retried (taking a lock changes the site).
@@ -240,6 +243,17 @@ pub enum LockFailure {
         /// Who holds it now (`None`: nobody, it is gone).
         holder: Option<LockHolder>,
     },
+    /// The lock to remove has a holder of which no token could be read, but
+    /// that is not known to have none (`site_locked`).
+    #[error(
+        "cannot remove the site lock {}: no token could be read from its holder, so it may be a \
+         live run's; the next run removes it once it is 30 minutes old, or remove it by hand",
+        quoted(path)
+    )]
+    Unidentified {
+        /// The lock's path.
+        path: String,
+    },
     /// A lock command printed what apvm cannot read with certainty
     /// (`site_locked`).
     #[error(
@@ -373,7 +387,7 @@ pub enum LockWarning {
     },
 }
 
-/// How a [`remove`] ended.
+/// How a [`remove`] or [`remove_shown`] ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Removal {
@@ -381,7 +395,8 @@ pub enum Removal {
     Removed,
     /// There was no lock.
     Absent,
-    /// Another holder's lock is there now; it was left alone.
+    /// Another holder's lock is there now, or the one shown changed; it was
+    /// left alone.
     Changed(Option<LockHolder>),
     /// The entry at the lock's name is not this identity's directory
     /// (another account's, a link, a file); it was left alone.
@@ -537,7 +552,7 @@ impl<'t> SiteLock<'t> {
     pub async fn release(self) -> Vec<LockWarning> {
         let mut warnings = self.warnings;
         let path = self.site.path.clone();
-        let warning = match remove(self.transport, &self.site, Some(&self.token)).await {
+        let warning = match remove(self.transport, &self.site, &self.token).await {
             Ok(Removal::Removed) => None,
             Ok(Removal::Absent) => Some(LockWarning::Vanished { path }),
             Ok(Removal::Changed(holder)) => Some(LockWarning::Replaced { path, holder }),
@@ -666,9 +681,61 @@ async fn refresh(transport: &dyn Transport, site: &LockSite, token: &LockToken) 
     }))
 }
 
-/// Remove `site`'s lock when its holder's token is `token` (`None`: a
-/// holder without one, as [`LockHolder::token`] says): the lock
-/// [`read`] showed, or this run's own.
+/// Why [`remove_shown`] would refuse `shown` whatever is there now, for a
+/// caller that asks before it removes: nothing tells it from another lock.
+///
+/// # Arguments
+///
+/// * `shown` - The lock [`read`] returned
+///
+/// # Returns
+///
+/// `None` for one that can be told, and for an entry that is not the
+/// identity's directory ([`LockHolder::mine`], [`Removal::NotOurs`]).
+pub fn refusal(shown: &LockHolder) -> Option<LockFailure> {
+    let told = shown.seen.is_some() || shown.token().is_some();
+    (shown.mine && !told).then(|| unidentified(shown))
+}
+
+/// [`LockFailure::Unidentified`] for the lock `shown`.
+///
+/// # Arguments
+///
+/// * `shown` - The lock
+fn unidentified(shown: &LockHolder) -> LockFailure {
+    LockFailure::Unidentified {
+        path: shown.path.clone(),
+    }
+}
+
+/// Remove `site`'s lock if it is still the one `shown`.
+///
+/// # Arguments
+///
+/// * `transport` - Where the site's server is
+/// * `site` - The site
+/// * `shown` - The lock [`read`] returned
+///
+/// # Errors
+///
+/// Those of [`remove`]; a damaged lock that may be another run's, being taken
+/// ([`LockFailure::Failed`]); that of [`refusal`] (nothing sent).
+pub async fn remove_shown(
+    transport: &dyn Transport,
+    site: &LockSite,
+    shown: &LockHolder,
+) -> Result<Removal> {
+    let command = match (&shown.seen, shown.token()) {
+        (Some(seen), _) => LockCommand::RemoveDamaged { seen },
+        (None, Some(token)) => LockCommand::Remove { token },
+        (None, None) if !shown.mine => return Ok(Removal::NotOurs(shown.clone())),
+        (None, None) => return Err(fail(unidentified(shown))),
+    };
+    remove_with(transport, site, command).await
+}
+
+/// Remove `site`'s lock when its holder's token is `token` (one without a
+/// valid token needs [`remove_shown`]).
 ///
 /// # Arguments
 ///
@@ -683,10 +750,29 @@ async fn refresh(transport: &dyn Transport, site: &LockSite, token: &LockToken) 
 pub async fn remove(
     transport: &dyn Transport,
     site: &LockSite,
-    token: Option<&LockToken>,
+    token: &LockToken,
+) -> Result<Removal> {
+    remove_with(transport, site, LockCommand::Remove { token }).await
+}
+
+/// Run a removal `command` and read how it ended.
+///
+/// # Arguments
+///
+/// * `transport` - Where the site's server is
+/// * `site` - The site
+/// * `command` - [`LockCommand::Remove`] or [`LockCommand::RemoveDamaged`]
+///
+/// # Errors
+///
+/// Those of [`remove`].
+async fn remove_with(
+    transport: &dyn Transport,
+    site: &LockSite,
+    command: LockCommand<'_>,
 ) -> Result<Removal> {
     let step = "release";
-    let (status, output) = run(transport, site, LockCommand::Remove { token }, step).await?;
+    let (status, output) = run(transport, site, command, step).await?;
     match status {
         0 => Ok(Removal::Removed),
         LOCK_ABSENT => Ok(Removal::Absent),
@@ -781,7 +867,8 @@ fn checked(site: &LockSite, step: &'static str, output: &StepOutput) -> Result<(
         0 | LOCK_BUSY | LOCK_ABSENT | LOCK_CHANGED => {
             let parsed = parse(&output.stdout)
                 .ok_or_else(|| unreadable(site, step, &excerpt(&output.stdout)))?
-                .identified(site.uid);
+                .identified(site.uid)
+                .at(&site.path);
             Ok((output.status, parsed))
         }
         status => Err(fail(LockFailure::Failed {

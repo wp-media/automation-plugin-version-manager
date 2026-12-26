@@ -452,30 +452,21 @@ async fn a_lock_left_after_an_in_flight_command_sends_nothing() {
 
 #[tokio::test]
 async fn a_lock_is_read_and_removed_only_as_shown() {
-    let fake = FakeTransport::new([
-        answer(LOCK_ABSENT, ""),
-        answer(0, OTHER),
-        answer(0, ""),
-        answer(0, ""),
-    ]);
+    let fake = FakeTransport::new([answer(LOCK_ABSENT, ""), answer(0, OTHER), answer(0, "")]);
     let site = lock_site();
     assert_eq!(read(&fake, &site).await.unwrap(), None);
     let shown = read(&fake, &site).await.unwrap().unwrap();
     assert_eq!(shown.by.as_deref(), Some("other@host"));
     assert!(shown.mine, "uid 33 is the identity's");
-    // Removed by the shown holder's token; a holder without one sends ''.
-    assert_eq!(
-        remove(&fake, &site, shown.token()).await.unwrap(),
-        Removal::Removed
-    );
-    assert_eq!(remove(&fake, &site, None).await.unwrap(), Removal::Removed);
+    // Removed by the shown holder's token.
+    let token = shown.token().unwrap();
+    assert_eq!(remove(&fake, &site, token).await.unwrap(), Removal::Removed);
     let scripts: Vec<String> = fake.calls().iter().map(script_text).collect();
     assert!(scripts[0].contains(" read 'apvm-lock-3b45ea6d50e5c651' </dev/null"));
     assert!(
         scripts[2]
             .contains(" remove 'apvm-lock-3b45ea6d50e5c651' '0123456789abcdef0123456789abcdef'")
     );
-    assert!(scripts[3].contains(" remove 'apvm-lock-3b45ea6d50e5c651' '' </dev/null"));
     // Other answers.
     let fake = FakeTransport::new([
         answer(LOCK_ABSENT, ""),
@@ -485,16 +476,16 @@ async fn a_lock_is_read_and_removed_only_as_shown() {
         answer(0, ""),
         answer(LOCK_BUSY, ""),
     ]);
-    assert_eq!(remove(&fake, &site, None).await.unwrap(), Removal::Absent);
+    assert_eq!(remove(&fake, &site, token).await.unwrap(), Removal::Absent);
     assert!(matches!(
-        remove(&fake, &site, None).await.unwrap(),
+        remove(&fake, &site, token).await.unwrap(),
         Removal::Changed(Some(_))
     ));
     assert!(matches!(
-        remove(&fake, &site, None).await.unwrap(),
+        remove(&fake, &site, token).await.unwrap(),
         Removal::NotOurs(holder) if holder.owner == 1001 && !holder.mine
     ));
-    let error = remove(&fake, &site, None).await.unwrap_err();
+    let error = remove(&fake, &site, token).await.unwrap_err();
     assert_eq!(error.code(), Code::SiteLocked);
     let error = read(&fake, &site).await.unwrap_err();
     assert!(
@@ -506,6 +497,60 @@ async fn a_lock_is_read_and_removed_only_as_shown() {
         read(&fake, &site).await.unwrap_err().code(),
         Code::SiteLocked
     );
+}
+
+#[tokio::test]
+async fn a_lock_is_removed_by_what_tells_it_from_another() {
+    let site = lock_site();
+    let damaged = "lock 33\n| token=01234\nseen 12 34 5\n";
+    for (described, sent) in [
+        (OTHER, "'0123456789abcdef0123456789abcdef'"),
+        (damaged, "'' '12 34 5'"),
+        // apvm reads a token before CRLF, the script does not: what the
+        // script saw counts, as it is what compares.
+        (
+            "lock 33\n| token=0123456789abcdef0123456789abcdef\r\nseen 12 34 5\n",
+            "'' '12 34 5'",
+        ),
+    ] {
+        let fake = FakeTransport::new([answer(0, described), answer(LOCK_CHANGED, described)]);
+        let shown = read(&fake, &site).await.unwrap().unwrap();
+        assert_eq!(refusal(&shown), None, "{described}");
+        let removal = remove_shown(&fake, &site, &shown).await.unwrap();
+        assert!(matches!(removal, Removal::Changed(Some(_))), "{removal:?}");
+        let script = script_text(&fake.calls()[1]);
+        let words = format!(" remove 'apvm-lock-3b45ea6d50e5c651' {sent} </dev/null");
+        assert!(script.contains(&words), "{sent}: {script}");
+    }
+}
+
+#[tokio::test]
+async fn a_lock_that_nothing_tells_from_another_is_left_alone_and_nothing_sent() {
+    let site = lock_site();
+    // Without a token, but the server could not tell that it has none.
+    let fake = FakeTransport::new([answer(0, "lock 33\n| token=01234\n")]);
+    let shown = read(&fake, &site).await.unwrap().unwrap();
+    let error = remove_shown(&fake, &site, &shown).await.unwrap_err();
+    assert_eq!(error.code(), Code::SiteLocked);
+    assert_eq!(
+        error.to_string(),
+        "cannot remove the site lock '/tmp/apvm-lock-3b45ea6d50e5c651': no token could be read \
+         from its holder, so it may be a live run's; the next run removes it once it is 30 \
+         minutes old, or remove it by hand"
+    );
+    // It can be told before anything is asked.
+    let refused = refusal(&shown).expect("refused");
+    assert_eq!(refused.to_string(), error.to_string());
+    assert_eq!(fake.calls().len(), 1);
+    // Another account's entry, or a link, has neither.
+    for entry in ["lock 1001\n", "lock 33\nother\n"] {
+        let fake = FakeTransport::new([answer(0, entry)]);
+        let shown = read(&fake, &site).await.unwrap().unwrap();
+        let removal = remove_shown(&fake, &site, &shown).await.unwrap();
+        assert_eq!(refusal(&shown), None, "{entry}: refused as not ours");
+        assert_eq!(removal, Removal::NotOurs(shown), "{entry}");
+        assert_eq!(fake.calls().len(), 1);
+    }
 }
 
 #[test]

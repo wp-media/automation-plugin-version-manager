@@ -530,6 +530,26 @@ fn a_failed_test_without_a_terminal_saves_nothing() {
     assert!(matches!(failed_prompt, Err(Failure::Prompt(_))));
 }
 
+#[test]
+fn a_failed_test_whose_question_nobody_would_see_saves_nothing() {
+    let error = unreachable();
+    let mut recorder = Recorder::new();
+    let result = recorder.run_asking(
+        |_| Err(crate::prompt::unseen()),
+        |console| save_anyway(console, Some(&error), EntityKind::Site, "shop"),
+    );
+    let failure = result.expect_err("not a yes");
+    assert!(matches!(failure, Failure::TestFailed { .. }), "{failure:?}");
+    assert_eq!(failure.code(), "ssh_unreachable");
+    assert_eq!(
+        failure.to_string(),
+        "site 'shop' was not added: its test failed (ssh_unreachable), and stderr is not a \
+         terminal to ask whether to save it anyway\n  fix the problem and add it again, or pass \
+         --no-test to save it without testing"
+    );
+    assert_eq!(recorder.err, "", "no warning that it is saved");
+}
+
 // ── reports ──────────────────────────────────────────────────────────────
 
 #[test]

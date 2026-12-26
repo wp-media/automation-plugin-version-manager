@@ -58,33 +58,6 @@ enum Confirmation<S> {
     Declined,
 }
 
-/// [`remove_or_decline`], printing [`ABORTED`] when declined: for text
-/// output.
-///
-/// # Arguments
-///
-/// Those of [`remove_or_decline`].
-///
-/// # Returns
-///
-/// What was removed, or `None` when the user declined.
-///
-/// # Errors
-///
-/// Those of [`remove_or_decline`].
-pub fn remove_confirmed<R: Removal>(
-    path: &Path,
-    removal: &R,
-    yes: bool,
-    console: &mut Console<'_>,
-) -> Result<Option<R::Removed>, Failure> {
-    let removed = remove_or_decline(path, removal, yes, console)?;
-    if removed.is_none() {
-        console.print(ABORTED);
-    }
-    Ok(removed)
-}
-
 /// Run `removal`: ask unless `yes`, then remove in one `io::update`, unless
 /// what would go differs from what was confirmed. It only asks: how it
 /// ended, declined included, is the caller's to print.
@@ -200,7 +173,7 @@ mod tests {
         let (_dir, path) = seeded();
         let mut recorder = Recorder::new();
         let removed = recorder.run(None, |console| {
-            remove_confirmed(&path, &ByHost("a"), true, console)
+            remove_or_decline(&path, &ByHost("a"), true, console)
         });
         assert_eq!(
             removed.expect("removed").map(|r| r.server.id),
@@ -208,20 +181,6 @@ mod tests {
         );
         assert!(recorder.asked.is_empty());
         assert!(io::load(&path).expect("load").servers().is_empty());
-    }
-
-    #[test]
-    fn a_declined_question_prints_aborted_and_writes_nothing() {
-        let (_dir, path) = seeded();
-        let before = std::fs::read(&path).expect("read");
-        let mut recorder = Recorder::new();
-        let removed = recorder.run(Some(false), |console| {
-            remove_confirmed(&path, &ByHost("a"), false, console)
-        });
-        assert!(removed.expect("declined").is_none());
-        assert_eq!(recorder.asked, ["Remove a? [y/N]"]);
-        assert_eq!(recorder.out, ABORTED);
-        assert_eq!(std::fs::read(&path).expect("read"), before);
     }
 
     #[test]
@@ -247,7 +206,7 @@ mod tests {
         let (_dir, path) = seeded();
         let mut recorder = Recorder::new();
         let result = recorder.run(Some(true), |console| {
-            remove_confirmed(&path, &ByHost("nope"), false, console)
+            remove_or_decline(&path, &ByHost("nope"), false, console)
         });
         assert_eq!(
             result.map(|_| ()).map_err(|f| f.code()),
@@ -261,7 +220,7 @@ mod tests {
         let (_dir, path) = seeded();
         let mut recorder = Recorder::new();
         let result = recorder.run(None, |console| {
-            remove_confirmed(&path, &ByHost("a"), false, console)
+            remove_or_decline(&path, &ByHost("a"), false, console)
         });
         let failure = result.map(|_| ()).expect_err("refused");
         assert_eq!(failure.code(), "confirmation_required");
@@ -280,7 +239,7 @@ mod tests {
                 .expect("concurrent edit");
                 Ok(Some(true))
             },
-            |console| remove_confirmed(&path, &ByHost("a"), false, console),
+            |console| remove_or_decline(&path, &ByHost("a"), false, console),
         );
         assert_eq!(
             result.map(|_| ()).map_err(|f| f.code()),

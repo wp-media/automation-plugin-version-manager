@@ -586,7 +586,7 @@ SiteReporter` for its events. Bad targets fail before any site is reached.
 | `plan(request, options, targets)` | Preflight (probe + reads) and the [planner](#lifecycle-planner-ops), planned again until complete | `BatchPlan<Unbound>` (failed sites in `failed`) |
 | `apply(bound_plan)` | Per site: re-probe, take the [site lock](#site-lock-opslock-remotelock), stage packages, run each step and verify it by re-reading the site | `Report` |
 | `run_wp(targets, WpRun)` | One WP-CLI command per site under its lock, as the identity and WordPress user; a may-write command needs `WpRun::allow_writes` | `RunReport` (`exit_code`) |
-| `lock_holder(site)`, `unlock(site, &shown)` | Read a site's lock holder; remove that lock only (by its token) | `Option<LockHolder>`, `Removal` |
+| `lock_holder(site)`, `unlock(site, &shown)` | Read a site's lock holder; remove that lock only (by its token; a damaged one by its inodes, size and age) | `Option<LockHolder>`, `Removal` |
 
 - **Plan → bind → apply:** `BatchPlan::bind(built)` matches built
   packages (none for zip-only or lifecycle plans) by slug and variant; only
@@ -820,8 +820,9 @@ before the first step (`SessionOptions::with_lock_wait`, default 60 s).
   is sent: the lock is left to expire (`LeftInFlight`); a take whose call
   failed after it was sent may leave it (`MayRemain`). Warnings land in
   `SiteReport::warnings` and as `SiteWarning` events; never fatal.
-- **Manual** (P7.4's `site unlock`): `lock::read`, then `lock::remove` by
-  the shown holder's token.
+- **Manual** (P7.4's `site unlock`): `lock::read`, then `lock::remove_shown`:
+  by the shown holder's token, or, for a damaged lock (no valid token), by
+  its inodes and the holder's size, once over a minute old (`-mmin +1`).
 
 ## Errors
 

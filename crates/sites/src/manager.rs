@@ -563,8 +563,9 @@ impl SiteManager {
         crate::ops::lock::read(&recorder, &lock_site).await
     }
 
-    /// Remove `site`'s lock if it is still the one `shown` (its token):
-    /// `apvm site unlock` after the confirmation (plan §6.13, P7.4).
+    /// Remove `site`'s lock if it is still the one `shown`
+    /// ([`remove_shown`](crate::ops::lock::remove_shown)): `apvm site unlock`
+    /// after the confirmation (plan §6.13, P7.4).
     ///
     /// # Arguments
     ///
@@ -586,7 +587,7 @@ impl SiteManager {
         let session = commands.open(transport.as_ref(), &resolved).await?;
         let lock_site = LockSite::new(session.probe(), &resolved)?;
         let recorder = commands.recording(transport.as_ref(), SITE_LOCK);
-        crate::ops::lock::remove(&recorder, &lock_site, shown.token()).await
+        crate::ops::lock::remove_shown(&recorder, &lock_site, shown).await
     }
 
     /// `site` resolved, and its server's transport.

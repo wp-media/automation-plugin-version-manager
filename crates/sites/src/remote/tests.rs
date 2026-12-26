@@ -69,11 +69,11 @@ const fn shell(label: &'static str, argv: &'static [&'static str]) -> PosixShell
 }
 
 /// An installed [`PosixShell`].
-struct Installed {
+pub(super) struct Installed {
     /// A label for messages.
-    label: &'static str,
+    pub(super) label: &'static str,
     /// The argv that starts it, its program resolved in `PATH`.
-    argv: Vec<String>,
+    pub(super) argv: Vec<String>,
     /// Whether it reads non-ASCII scripts (see [`PosixShell::unicode`]).
     unicode: bool,
 }
@@ -118,7 +118,7 @@ fn find(name: &str) -> Option<PathBuf> {
 }
 
 /// The installed [`POSIX_SHELLS`].
-fn posix_shells() -> Vec<Installed> {
+pub(super) fn posix_shells() -> Vec<Installed> {
     let shells: Vec<_> = POSIX_SHELLS
         .iter()
         .filter_map(|shell| {

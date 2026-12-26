@@ -1317,7 +1317,7 @@ async fn a_lock_is_read_then_removed_only_as_shown() {
         state.lock.held = Some("0123456789abcdef0123456789abcdef".into());
         state.probes.extend(probes(1));
     });
-    let mut shown = crate::remote::lock::parse(crate::ops::apply::tests::OTHER_HOLDER.as_bytes())
+    let shown = crate::remote::lock::parse(crate::ops::apply::tests::OTHER_HOLDER.as_bytes())
         .unwrap()
         .current
         .unwrap();
@@ -1326,7 +1326,6 @@ async fn a_lock_is_read_then_removed_only_as_shown() {
         crate::ops::lock::Removal::Removed
     );
     assert_eq!(one.state.lock().unwrap().lock.held, None);
-    shown.token = None;
     one.with(|state| state.probes.extend(probes(1)));
     assert_eq!(
         sites.unlock("one", &shown, &NullReporter).await.unwrap(),
