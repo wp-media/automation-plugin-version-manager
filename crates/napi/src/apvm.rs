@@ -513,7 +513,7 @@ impl Apvm {
     ///   default 1 hour; `stepTimeoutMs`, default 30 minutes), with
     ///   `err.timeoutMs` (the limit) and `err.step` (the step's name; `null`
     ///   for the limit of the whole build). Waiting for another call that
-    ///   makes the same artifacts does not count
+    ///   makes the same artifacts counts for that one
     /// - `BuildCancelled` for a build whose `signal` aborted before the
     ///   promise settled
     /// - `GenericFailure` for git, build, or I/O errors

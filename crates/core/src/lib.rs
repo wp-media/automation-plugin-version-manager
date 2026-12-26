@@ -101,7 +101,7 @@ pub use apvm_sites::{
 use std::path::Path;
 use std::time::Duration;
 
-use commands::deadline::{WaitClock, within_unless_paused};
+use commands::deadline::within;
 use github::GitHubClient;
 use projects::ProjectRegistry;
 
@@ -585,9 +585,8 @@ impl Apvm {
         let limits = request.limits;
         limits.check()?;
         let mut cache = None;
-        let clock = WaitClock::default();
-        let work = self.produce(request, reporter, warm_cache, &clock, &mut cache);
-        let produced = within_unless_paused(limits.build, &clock, work).await;
+        let work = self.produce(request, reporter, warm_cache, &mut cache);
+        let produced = within(limits.build, None, work).await;
         // Delivered: what follows only concerns the cache, each part with
         // its own limit.
         let outcome = match produced {
@@ -601,8 +600,7 @@ impl Apvm {
     /// [`Apvm::run`] up to delivery, over the cache as it is now: opened
     /// afresh (see [`Apvm::cache_status`]), with its status, so an unusable
     /// cache is reported as a warning by the build. The open cache is also
-    /// put in `cache`, for the caller to close however this ends. `clock` is
-    /// the one of the build limit around this.
+    /// put in `cache`, for the caller to close however this ends.
     ///
     /// A local-repository build ([`BuildRequest::local`]) and a build from
     /// another GitHub repository ([`BuildRequest::from_repo`]) never open
@@ -613,21 +611,18 @@ impl Apvm {
         request: BuildRequest,
         reporter: &dyn build::progress::ProgressReporter,
         warm_cache: bool,
-        clock: &WaitClock,
         cache: &mut cache_status::Held,
     ) -> Result<commands::Produced> {
         let command =
             |store| commands::BuildCommand::new(&self.github, &self.registry, &self.config, store);
         if request.local.is_some() || request.from_repo.is_some() {
-            return command(None)
-                .produce(request, reporter, warm_cache, clock)
-                .await;
+            return command(None).produce(request, reporter, warm_cache).await;
         }
         let (store, status) = cache_status::open_cache_async(&self.config).await;
         cache.clone_from(&store);
         command(store)
             .with_cache_status(status)
-            .produce(request, reporter, warm_cache, clock)
+            .produce(request, reporter, warm_cache)
             .await
     }
 

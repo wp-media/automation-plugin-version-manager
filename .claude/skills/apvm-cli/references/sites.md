@@ -1414,7 +1414,7 @@ PLUGINS group): the zips', then the build's.
   that fails changes nothing (`build_failed`, exit 1; `build_timed_out`
   when a step took longer than 30 min or the whole build longer than 1 h:
   it was stopped, its processes killed; waiting for an identical build, at
-  most 30 min, does not count. An install has no option for these
+  most 15 min, counts for the 1 h. An install has no option for these
   limits; two `advice: …` lines on stderr (`hint` notices with `--json`)
   say how to give a build longer: put it in the cache first with the same
   `--variants` and `--ver` (`apvm build <PLUGIN> <GIT_REF> --warm-cache

@@ -14,7 +14,7 @@ use crate::commands::cache::{
 };
 use crate::commands::checked_out::{self, CheckedOut, Delivery, build_checked_out, deliver};
 use crate::commands::checkout::{checkout_resolved_on, unpinned_fork};
-use crate::commands::deadline::{BuildLimits, WaitClock, step, within, within_unless_paused};
+use crate::commands::deadline::{BuildLimits, step, within};
 use crate::commands::from_repo;
 use crate::commands::local_build::{self, LocalOrigin, LocalSource};
 use crate::commands::trust::{self, ForkApproval, ensure_fork_approved};
@@ -1261,9 +1261,8 @@ impl<'a> BuildCommand<'a> {
     ) -> Result<BuildOutput> {
         let limits = request.limits;
         limits.check()?;
-        let clock = WaitClock::default();
-        let work = self.produce(request, reporter, warm_cache, &clock);
-        let produced = within_unless_paused(limits.build, &clock, work).await?;
+        let work = self.produce(request, reporter, warm_cache);
+        let produced = within(limits.build, None, work).await?;
         Ok(produced.finish(reporter).await)
     }
 
@@ -1274,9 +1273,7 @@ impl<'a> BuildCommand<'a> {
     ///
     /// The caller applies the build limit around this, so nothing may be
     /// awaited once everything is delivered: a delivered build would be
-    /// reported as timed out (`delivery_tests` checks it). `clock` is that
-    /// limit's, made for this call: it stands still while the build waits for
-    /// another one.
+    /// reported as timed out (`delivery_tests` checks it).
     ///
     /// # Errors
     ///
@@ -1286,7 +1283,6 @@ impl<'a> BuildCommand<'a> {
         request: BuildRequest,
         reporter: &dyn ProgressReporter,
         warm_cache: bool,
-        clock: &WaitClock,
     ) -> Result<Produced> {
         // 1. Look up project in registry.
         let project_info = self.registry.get(&request.project)?;
@@ -1382,7 +1378,6 @@ impl<'a> BuildCommand<'a> {
             resolved,
             reporter,
             warm_cache,
-            clock,
         )
         .await
     }
@@ -1455,12 +1450,7 @@ impl<'a> BuildCommand<'a> {
     /// error of `run_clone_build`.
     ///
     /// `project_info` supplies the name and builder; `target` the repository
-    /// the code is fetched and cloned from; `clock` is the one of the build
-    /// limit ([`produce`](Self::produce)).
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one build's whole context; its parts are used one by one"
-    )]
+    /// the code is fetched and cloned from.
     async fn build_resolved_on(
         &self,
         request: &BuildRequest,
@@ -1469,7 +1459,6 @@ impl<'a> BuildCommand<'a> {
         resolved: ResolvedRef,
         reporter: &dyn ProgressReporter,
         warm_cache: bool,
-        clock: &WaitClock,
     ) -> Result<Produced> {
         // Surface *what* was resolved (branch/tag/commit/PR) before any clone
         // or cache work, so consumers can display it up front (and show
@@ -1507,10 +1496,7 @@ impl<'a> BuildCommand<'a> {
                 return Ok(Produced::complete(output));
             }
             // Not cached: another build may be at it.
-            match self
-                .turn(key, request, target, &resolved, reporter, clock)
-                .await
-            {
+            match self.turn(key, request, target, &resolved, reporter).await {
                 Turn::Build(held) => locks = held,
                 Turn::Cached => {
                     if let Some(output) = serve().await {
@@ -1552,7 +1538,6 @@ impl<'a> BuildCommand<'a> {
         target: &BuildTarget,
         resolved: &ResolvedRef,
         reporter: &dyn ProgressReporter,
-        clock: &WaitClock,
     ) -> Turn {
         let Some(store) = self.store.clone() else {
             return Turn::Build(None);
@@ -1566,7 +1551,7 @@ impl<'a> BuildCommand<'a> {
             let build = BuildKey::new(&project, &key.version, &key.commit)?;
             store.claim_build(&build, &key.variants)
         };
-        take_turn(ask, &build, request.limits, clock, reporter).await
+        take_turn(ask, &build, request.limits, reporter).await
     }
 
     /// The commit whose cached build may be read before cloning.
@@ -2902,7 +2887,6 @@ mod tests {
                     resolved,
                     reporter,
                     warm_cache,
-                    &WaitClock::default(),
                 )
                 .await?;
             Ok(produced.finish(reporter).await)
@@ -5154,15 +5138,7 @@ mod tests {
             crate::ClosureReporter::new(|event| events.lock().unwrap().push(event.clone()));
 
         let output = cmd
-            .build_resolved_on(
-                &request,
-                project_info,
-                &target,
-                resolved,
-                &reporter,
-                false,
-                &WaitClock::default(),
-            )
+            .build_resolved_on(&request, project_info, &target, resolved, &reporter, false)
             .await
             .unwrap()
             .finish(&reporter)

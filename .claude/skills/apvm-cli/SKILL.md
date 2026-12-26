@@ -134,7 +134,7 @@ Build a plugin from a git reference. This is the primary command.
 | `--repo <DIR>`      | Build `<GIT_REF>` from a **local clone** instead of GitHub (relative to the CWD; any dir inside it: its root is used and shown). **Never cached.** **Conflicts with `--warm-cache`.** |
 | `--uncommitted`     | With `--repo` (**required**): add staged, unstaged and untracked (not ignored) changes on top of `HEAD`; `<GIT_REF>` must resolve to `HEAD`'s commit. |
 | `--from-repo <OWNER/REPO>` | Build `<GIT_REF>` (PR, branch, tag, commit; **not** `release:`) from **another github.com repository** (e.g. a GitHub Security Advisory temporary private fork). **Never cached.** **Conflicts with `--repo` and `--warm-cache`.** See below. |
-| `--timeout <SECS>`  | Stop the build when it takes longer **in all**, not counting a wait for an identical build. Default `3600`; whole seconds, 1 to 86400 (24 h, no "off"). Not an option of `apvm wp install`. |
+| `--timeout <SECS>`  | Stop the build when it takes longer **in all**, a wait for an identical build included. Default `3600`; whole seconds, 1 to 86400 (24 h, no "off"). Not an option of `apvm wp install`. |
 | `--step-timeout <SECS>` | Stop the build when **one step** takes longer. Default `1800`; same values. `--timeout` still ends the whole build: raise both for a step over 1 h. |
 
 > **A normal build already caches.** You do **not** need `--warm-cache` to
@@ -169,13 +169,13 @@ install the zip (`--zip`) when the cache cannot serve it (`--no-cache`,
 time run once, across processes: the others wait (`Waiting for another build of
 …`; a line only with `--verbose`) and take the result from the cache (`Source:
 all from cache`; `--json`: `origin` is `cache`). So starting the same build
-twice is safe and cheap. The wait does not count for `--timeout`: the whole
-command can take that limit plus the wait, 1 h 30 min by default; for a hard
-ceiling use a timeout of your own (e.g. `timeout 3600 apvm build …` where that
-command exists; its temp workspace may stay behind). If the other build
-fails, a waiting one takes over; after the shorter of the two limits (30 min) it
-prints `⚠ another build of … is still running after 30 min; building it here
-too` (`--json`: a `build` notice) and builds. Also for `--warm-cache` and
+twice is safe and cheap. If the other build fails, a waiting one takes over.
+The wait counts for `--timeout` and takes at most a quarter of it, or
+`--step-timeout` if shorter (15 min by default); then it prints `⚠ another build
+of … is still running after 15 min; building it here too` (`--json`: a `build`
+notice) and builds. So a build that needs more than three quarters of its limit
+can time out after a full wait: raise `--timeout`, or use `--no-cache`, which
+never waits. Also for `--warm-cache` and
 `apvm wp install`; not for `--no-cache`, builds that are never cached, nor
 between several users sharing one cache.
 

@@ -1,8 +1,7 @@
 //! The step limit ([`BuildLimits::step`]) over the whole pipeline. With only
 //! that limit set, every pause of [`BuildCommand::produce`] must be inside a
-//! limited step, but for the cache lookups, which only count for the build
-//! limit, and the wait for another build, which has its own bound
-//! ([`limited_steps`]). Steps that really stall are stopped by moving
+//! limited step, but for the cache lookups and the wait for another build,
+//! which only count for the build limit ([`limited_steps`]). Steps that really stall are stopped by moving
 //! tokio's clock. Hermetic: GitHub and the git server are local fakes.
 
 use std::io::Read;
@@ -22,7 +21,7 @@ use super::from_repo_tests::{pr_json, repo_json};
 use super::{BuildCommand, BuildOutput, BuildRequest, receive_assets};
 use crate::BuildLimits;
 use crate::build::progress::{BuildEvent, BuildPhase, ClosureReporter, NullReporter};
-use crate::commands::deadline::{WaitClock, armed};
+use crate::commands::deadline::armed;
 use crate::commands::{ForkApproval, LocalSource};
 use crate::error::{Error, Result};
 use crate::git::GitHubRepo;
@@ -94,8 +93,7 @@ async fn limited_steps(
     let store = Some(Arc::clone(&fixture.store));
     let command = BuildCommand::new(github, &fixture.registry, &config, store)
         .with_target_url(file_url(&fixture.origin));
-    let clock = WaitClock::default();
-    let mut work = pin!(command.produce(request.limits(STEP_HOUR), &reporter, warm, &clock));
+    let mut work = pin!(command.produce(request.limits(STEP_HOUR), &reporter, warm));
     armed::take_started();
     let produced = std::future::poll_fn(|context| {
         let polled = work.as_mut().poll(context);

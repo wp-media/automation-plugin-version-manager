@@ -498,9 +498,9 @@ A build that misses the cache takes a build lock per variant (project, version, 
 
 - It reports `WaitForBuild` once (`Waiting for another build of backwpup v9.99.99 @ 1dceea8`), looks in the cache every 500 ms and holds no lock meanwhile. When everything is there it delivers it (origin `Cache`): the same files for both callers.
 - When the other build ends without a result (failed, stopped, killed, not stored), one of the waiting builds takes over. After two such builds the rest stop waiting and all build.
-- It waits at most as long as the shorter of its two [limits](#time-limits-and-cancelling), 30 min by default. Then it reports one `Warning` and builds.
+- The wait counts for the [build limit](#time-limits-and-cancelling) and takes at most a quarter of it, or the step limit if shorter: 15 min by default (a missing limit counts as its default). Then it reports one `Warning` and builds in the time left. So a build that needs more than three quarters of its limit can time out after a full wait: raise the limit, or set `no_cache`.
 
-With a variant left that nobody builds, it does not wait but builds all it misses. Waiting never fails a build, and a lock that cannot be used (read-only directory, a file system without locks, no answer within 10 s) means building without one.
+With a variant left that nobody builds, it does not wait but builds all it misses. Whatever goes wrong with the locks fails no build: one that cannot be used (read-only directory, a file system without locks, no answer within 10 s) means building without one.
 
 Neither waiting nor making others wait: `no_cache`, builds that are never stored (`local`, `from_repo`, an untrusted fork PR, cache off), release downloads, and a build whose version is only known after the checkout (GitHub did not give the version file). On network drives locks may not work, and the lock directory is private to its owner, so a cache shared by several users is not deduplicated between them: such builds run side by side, as do those next to an apvm before 3.7.0.
 
@@ -510,7 +510,7 @@ Every build and warm has two limits: 1 h in all, 30 min per step (`BuildLimits::
 
 Builds, warms and installs need a Tokio runtime with time enabled (`enable_all`): on one without, they panic. With both limits `None` that is still so whenever the cache is on: closing it has a wait of its own.
 
-- **`build`** covers the call from its start to the delivery of the artifacts, opening the cache included. What follows delivery is outside it, so a delivered build is never reported as timed out: the cache write and closing the cache (at most 90 s in all). For a warm the cache write is the result, so it is inside. Nor does the time spent [waiting for another build](#identical-builds-run-once) count, so a call can take this limit plus that wait: 1 h 30 min by default. For a hard ceiling, put a timeout of your own around the call.
+- **`build`** covers the call from its start to the delivery of the artifacts, opening the cache included. What follows delivery is outside it, so a delivered build is never reported as timed out: the cache write and closing the cache (at most 90 s in all). For a warm the cache write is the result, so it is inside. Time spent [waiting for another build](#identical-builds-run-once) counts.
 - **`step`** is what each step may take; every one starts anew. `BuildTimedOut::step` names it (`None`: the build limit):
 
 | Step | Covers |
@@ -522,7 +522,7 @@ Builds, warms and installs need a Tokio runtime with time enabled (`enable_all`)
 | `download the release` | all assets together |
 | `write the cache` | warms only |
 
-Two steps do not end the build at their limit: an optional tool that is not installed in time is a `Warning`, and a version not found in time before the clone is read after it. Looking a build up in the cache counts for `build` only, waiting for another build for neither.
+Two steps do not end the build at their limit: an optional tool that is not installed in time is a `Warning`, and a version not found in time before the clone is read after it. Looking a build up in the cache and waiting for another build count for `build` only.
 
 So everything a build waits for is limited: GitHub, git, downloads, build commands, the cache, other builds. Not limited:
 

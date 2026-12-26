@@ -17,7 +17,6 @@ use tokio::time::{Instant, sleep};
 
 use super::*;
 use crate::build::progress::NullReporter;
-use crate::commands::deadline::within_unless_paused;
 
 /// A full commit SHA.
 const COMMIT: &str = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
@@ -168,7 +167,7 @@ impl Told {
     }
 }
 
-/// The limits of the tests: an hour, so a wait may take half of one.
+/// The limits of the tests: an hour, so a wait may take 15 min.
 fn limits() -> BuildLimits {
     BuildLimits::default()
 }
@@ -183,11 +182,13 @@ async fn turn_while(
     variants: &[&str],
     meanwhile: impl Future<Output = ()>,
 ) -> (Turn, Vec<String>, Duration) {
-    let (told, clock) = (Told::default(), WaitClock::default());
-    let turn = take_turn(cache.ask(variants), BUILD, limits(), &clock, &told);
-    let (turn, ()) = tokio::join!(turn, meanwhile);
-    assert!(!clock.is_paused(), "the clock goes on");
-    (turn, told.all(), clock.paused())
+    let (told, start) = (Told::default(), Instant::now());
+    let turn = async {
+        let turn = take_turn(cache.ask(variants), BUILD, limits(), &told).await;
+        (turn, start.elapsed())
+    };
+    let ((turn, waited), ()) = tokio::join!(turn, meanwhile);
+    (turn, told.all(), waited)
 }
 
 /// Whether `turn` is to build with locks.
@@ -364,8 +365,7 @@ fn after_a_failure_one_waiter_builds_and_after_two_all_do() {
         for _ in 0..WAITERS {
             let (cache, told) = (Arc::clone(&cache), Arc::clone(&told));
             waiters.spawn(async move {
-                let clock = WaitClock::default();
-                let turn = take_turn(cache.ask(&["free"]), BUILD, limits(), &clock, &*told).await;
+                let turn = take_turn(cache.ask(&["free"]), BUILD, limits(), &*told).await;
                 let began = start.elapsed();
                 // Builds for a minute, then fails too.
                 sleep(secs(60)).await;
@@ -399,40 +399,115 @@ fn a_wait_that_takes_too_long_ends_with_one_warning() {
     on_a_paused_clock(|| async {
         let cache = Cache::new();
         let _hangs = cache.hold(&["free"]);
+        let limits = |build, step| BuildLimits {
+            build: Some(build),
+            step,
+        };
+        for (limits, longest, named) in [
+            (BuildLimits::default(), secs(900), "15 min"),
+            (limits(secs(480), None), secs(120), "2 min"),
+            (limits(secs(3_601), None), secs(900), "15 min"),
+            (limits(secs(1), None), Duration::from_millis(250), "250 ms"),
+            (limits(secs(3_600), Some(secs(45))), secs(45), "45 s"),
+        ] {
+            let (told, start) = (Told::default(), Instant::now());
+            let turn = take_turn(cache.ask(&["free"]), BUILD, limits, &told).await;
 
-        let (turn, told, waited) = turn_while(&cache, &["free"], async {}).await;
-
-        assert!(has_none(&turn), "{turn:?}");
-        assert_eq!(waited, limits().longest_wait());
-        let [start, end] = WAITED;
-        let warning = "warning: another build of backwpup v5.6.0 @ a1b2c3d is still running after \
-                       30 min; building it here too";
-        assert_eq!(told, [start, end, warning]);
+            assert!(has_none(&turn), "{turn:?}");
+            assert_eq!(start.elapsed(), longest, "{limits:?}");
+            let [start, end] = WAITED;
+            let warning = format!(
+                "warning: another build of backwpup v5.6.0 @ a1b2c3d is still running after \
+                 {named}; building it here too"
+            );
+            assert_eq!(told.all(), [start, end, &warning]);
+        }
     });
 }
 
 #[test]
-fn waiting_does_not_count_for_the_build_limit() {
+fn a_limit_too_small_to_wait_builds_at_once_and_says_nothing() {
     on_a_paused_clock(|| async {
         let cache = Cache::new();
+        let _hangs = cache.hold(&["free"]);
+        let limits = BuildLimits {
+            build: Some(Duration::from_nanos(3)),
+            step: None,
+        };
+        let (told, start) = (Told::default(), Instant::now());
+        let turn = take_turn(cache.ask(&["free"]), BUILD, limits, &told).await;
+        assert!(has_none(&turn), "{turn:?}");
+        assert_eq!(told.all(), [""; 0]);
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    });
+}
+
+#[test]
+fn a_wait_counts_for_the_build_limit_and_leaves_three_quarters_of_it() {
+    on_a_paused_clock(|| async {
+        let cache = Cache::new();
+        let _hangs = cache.hold(&["free"]);
         let limits = BuildLimits {
             build: Some(secs(480)),
             step: None,
         };
-        for (work, in_time) in [(secs(470), true), (secs(481), false)] {
-            let _hangs = cache.hold(&["free"]);
-            let (clock, start) = (WaitClock::default(), Instant::now());
+        // A build of 278 s beside an identical one was the case against
+        // counting the wait while that could take half the limit.
+        for (work, ended) in [(278, Ok(398)), (359, Ok(479)), (361, Err(480))] {
+            let start = Instant::now();
             let build = async {
-                let turn = take_turn(cache.ask(&["free"]), BUILD, limits, &clock, &NullReporter);
+                let turn = take_turn(cache.ask(&["free"]), BUILD, limits, &NullReporter);
                 assert!(has_none(&turn.await));
-                sleep(work).await;
+                sleep(secs(work)).await;
                 Ok(())
             };
-            let built = within_unless_paused(limits.build, &clock, build).await;
-            assert_eq!(built.is_ok(), in_time, "{built:?}");
-            // The wait took all it may, and the build had its whole limit too.
-            assert_eq!(start.elapsed(), secs(480) + work.min(secs(480)));
+            let built = within(limits.build, None, build).await;
+            let took = start.elapsed().as_secs();
+            assert_eq!(built.map(|()| took).map_err(|_| took), ended, "{work} s");
         }
+    });
+}
+
+#[test]
+fn a_wait_ends_with_the_build_limit_if_that_comes_first() {
+    on_a_paused_clock(|| async {
+        let cache = Cache::new();
+        let _hangs = cache.hold(&["free"]);
+        let (told, start) = (Told::default(), Instant::now());
+        let build = async {
+            // What came before the wait left less than a quarter.
+            sleep(secs(3_000)).await;
+            Ok(take_turn(cache.ask(&["free"]), BUILD, limits(), &told).await)
+        };
+        let ended = within(limits().build, None, build).await;
+        assert!(ended.is_err(), "{ended:?}");
+        assert_eq!(start.elapsed(), secs(3_600));
+        assert_eq!(told.all(), WAITED[..1], "as any phase that is stopped");
+    });
+}
+
+#[test]
+fn a_wait_is_measured_from_its_begin() {
+    on_a_paused_clock(|| async {
+        let cache = Cache::new();
+        let _hangs = cache.hold(&["free"]);
+        // The first question is answered after 5 s.
+        let (answer, answered) = mpsc::channel::<()>();
+        let (answered, claim) = (Mutex::new(answered), cache.ask(&["free"]));
+        let ask = move || {
+            // Ends when the sender is dropped; later questions go on at once.
+            let _ = answered.lock().unwrap().recv();
+            claim()
+        };
+        let start = Instant::now();
+        let slowly = async {
+            tokio::time::advance(secs(5)).await;
+            drop(answer);
+        };
+        let turn = take_turn(ask, BUILD, limits(), &NullReporter);
+        let (turn, ()) = tokio::join!(turn, slowly);
+        assert!(has_none(&turn), "{turn:?}");
+        assert_eq!(start.elapsed(), secs(5 + 900));
     });
 }
 
@@ -441,13 +516,12 @@ fn a_cancelled_waiter_leaves_the_other_build_alone() {
     on_a_paused_clock(|| async {
         let cache = Cache::new();
         let other = cache.hold(&["free"]);
-        let (told, clock) = (Told::default(), WaitClock::default());
-        let turn = take_turn(cache.ask(&["free"]), BUILD, limits(), &clock, &told);
+        let told = Told::default();
+        let turn = take_turn(cache.ask(&["free"]), BUILD, limits(), &told);
 
         let cancelled = tokio::time::timeout(secs(60), turn).await;
 
         assert!(cancelled.is_err(), "it waits: {cancelled:?}");
-        assert!(!clock.is_paused());
         assert_eq!(told.all(), WAITED[..1], "as any phase that is cancelled");
         assert!(!cache.is_free("free"), "still the other build's");
         drop(other);
@@ -477,8 +551,8 @@ fn without_a_usable_answer_a_build_starts_and_says_nothing() {
         };
         let panics: Ask = || panic!("a bug");
         for ask in [fails, panics] {
-            let (told, clock) = (Told::default(), WaitClock::default());
-            let turn = take_turn(ask, BUILD, limits(), &clock, &told).await;
+            let told = Told::default();
+            let turn = take_turn(ask, BUILD, limits(), &told).await;
             assert!(has_none(&turn), "{turn:?}");
             assert_eq!(told.all(), [""; 0]);
         }
@@ -511,7 +585,7 @@ fn turn_without_an_answer(
         }
         claim()
     };
-    let (told, clock) = (Told::default(), WaitClock::default());
+    let told = Told::default();
     runtime.block_on(async {
         let time_passes = async {
             let over = over;
@@ -528,13 +602,12 @@ fn turn_without_an_answer(
             asked_at
         };
         let turn = async {
-            let turn = take_turn(ask, BUILD, limits, &clock, &told).await;
+            let turn = take_turn(ask, BUILD, limits, &told).await;
             (turn, Instant::now())
         };
         let ((turn, ended), nearly) = tokio::join!(turn, time_passes);
         assert!(has_none(&turn), "{turn:?}");
         assert!(ended > nearly, "it waited for the answer");
-        assert!(!clock.is_paused(), "no pause that lasts for ever");
     });
     // Ends once the late answer was given.
     drop(runtime);
