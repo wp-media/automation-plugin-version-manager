@@ -267,13 +267,21 @@ impl Failure {
     ///
     /// [`Failure::Json`] when serialization fails (not expected).
     pub fn to_json(&self) -> Result<String, Failure> {
+        json_document(&JsonFailure {
+            error: self.json_error(),
+        })
+    }
+
+    /// The `error` of [`Failure::to_json`]; also that of a document which
+    /// tells what was done before the failure (`uninstall`).
+    pub fn json_error(&self) -> JsonError<'_> {
         if let Self::Refused(inner) | Self::NotRun(inner) = self {
-            return inner.to_json();
+            return inner.json_error();
         }
         let message = match self {
-            Self::Sites(error) | Self::Remedied { error, .. } => error.to_string(),
-            Self::Redacted { message, .. } => (*message).to_string(),
-            other => other.to_string(),
+            Self::Sites(error) | Self::Remedied { error, .. } => error.to_string().into(),
+            Self::Redacted { message, .. } => Cow::Borrowed(*message),
+            other => other.to_string().into(),
         };
         let problems = self
             .problems()
@@ -283,7 +291,11 @@ impl Failure {
                 message: &problem.message,
             })
             .collect();
-        error_document(self.code(), &message, problems)
+        JsonError {
+            code: self.code(),
+            message,
+            problems,
+        }
     }
 }
 
@@ -477,11 +489,11 @@ struct JsonFailure<'a> {
 
 /// A failure in `--json` output.
 #[derive(Serialize)]
-struct JsonError<'a> {
+pub struct JsonError<'a> {
     /// Stable code (plan §4.5).
     code: &'static str,
     /// One-line message.
-    message: &'a str,
+    message: Cow<'a, str>,
     /// Located problems (locations name flags for refused input).
     problems: Vec<JsonProblem<'a>>,
 }
@@ -515,7 +527,7 @@ pub fn error_document(
     json_document(&JsonFailure {
         error: JsonError {
             code,
-            message,
+            message: message.into(),
             problems,
         },
     })

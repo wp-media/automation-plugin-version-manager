@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "ok": false,
+  "scope": "project",
+  "targets": [
+    {
+      "target": "claude",
+      "path": "<CWD>/.claude/skills/apvm-cli",
+      "outcome": "failed",
+      "error": "Skill error: <CWD>/.claude/skills/apvm-cli does not look like an installed skill (no SKILL.md) — refusing to remove it. Delete it manually if it should go away."
+    },
+    {
+      "target": "agents",
+      "path": "<CWD>/.agents/skills/apvm-cli",
+      "outcome": "removed",
+      "error": null
+    }
+  ]
+}

@@ -1,0 +1,44 @@
+{
+  "schema": 1,
+  "ok": false,
+  "scope": "project",
+  "version": "<APVM-VERSION>",
+  "files": [
+    {
+      "path": "SKILL.md",
+      "bytes": "<BYTES>"
+    },
+    {
+      "path": "references/git-refs.md",
+      "bytes": "<BYTES>"
+    },
+    {
+      "path": "references/json.md",
+      "bytes": "<BYTES>"
+    },
+    {
+      "path": "references/sites.md",
+      "bytes": "<BYTES>"
+    }
+  ],
+  "targets": [
+    {
+      "target": "claude",
+      "path": "<CWD>/.claude/skills/apvm-cli",
+      "outcome": "failed",
+      "error": "Skill error: Failed to inspect <CWD>/.claude/skills/apvm-cli: Not a directory (os error 20)"
+    },
+    {
+      "target": "agents",
+      "path": "<CWD>/.agents/skills/apvm-cli",
+      "outcome": "failed",
+      "error": "Skill error: Failed to inspect <CWD>/.agents/skills/apvm-cli: Not a directory (os error 20)"
+    }
+  ],
+  "notices": [
+    {
+      "kind": "outside_git",
+      "message": "<CWD> does not appear to be inside a git repository — installing the project-local skill anyway."
+    }
+  ]
+}

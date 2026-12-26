@@ -341,7 +341,10 @@ uninstall        {ok, version, binary, bin_dir_removed: bool, config_dir_kept: p
   `skill.error`, the command to run in a `hint`.
 - `uninstall`: a skill that could not be removed does not fail it; a binary that
   could not be removed does (`ok: false`, `error`), with the skills already
-  removed listed.
+  removed listed. `skills` has the global copies found, `[]` when there are none
+  (one in a directory that cannot be accessed is not found); `not_installed` is
+  one that went away meanwhile. `config_dir_kept` is always `~/.apvm`, whether or
+  not it exists.
 
 ## Help and version
 

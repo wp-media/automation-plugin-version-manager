@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "ok": true,
+  "scope": "global",
+  "targets": [
+    {
+      "target": "claude",
+      "path": "<HOME>/.claude/skills/apvm-cli",
+      "outcome": "removed",
+      "error": null
+    }
+  ]
+}

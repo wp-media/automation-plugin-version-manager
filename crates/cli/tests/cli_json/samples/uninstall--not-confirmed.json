@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "error": {
+    "code": "confirmation_required",
+    "message": "not uninstalling apvm: it needs a confirmation, and stdin is not a terminal; pass -y (--yes) to uninstall it without asking",
+    "problems": []
+  }
+}
