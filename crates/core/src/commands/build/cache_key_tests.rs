@@ -5,6 +5,7 @@
 //! repository is a `file://` one, GitHub a fake.
 
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 use apvm_config::Config;
 use apvm_storage::{ArtifactStore, BuildMetadata, BuildSource, SourceArtifact};
@@ -13,7 +14,7 @@ use tempfile::TempDir;
 use super::delivery_tests::Fixture;
 use super::{BuildCommand, BuildRequest, VersionLookup};
 use crate::build::ArtifactOrigin;
-use crate::build::progress::{BuildEvent, ClosureReporter};
+use crate::build::progress::{BuildEvent, ClosureReporter, NullReporter};
 use crate::commands::build_target::{BuildTarget, OtherRepo};
 use crate::commands::cache::CacheKey;
 use crate::git::testutil::{file_url, git_stdout};
@@ -106,6 +107,15 @@ impl Setup {
         std::mem::take(&mut self.events.lock().unwrap())
     }
 
+    /// When the cache's only build was last used.
+    fn last_used(&self) -> SystemTime {
+        let builds = self.fixture.store.list_builds(None, None).unwrap();
+        let [build] = &builds[..] else {
+            panic!("one build expected: {builds:?}");
+        };
+        build.last_used_at.into()
+    }
+
     /// Put a build of [`COMMIT`] at version 1.0.0 in the cache.
     fn cache_the_build(&self) {
         let file = self.fixture.origin.path().join("plugin.zip");
@@ -168,7 +178,7 @@ async fn a_pinned_version_gives_the_key_without_asking_or_reporting() {
 }
 
 #[tokio::test]
-async fn a_version_from_github_is_looked_up_once_and_not_the_cache() {
+async fn a_version_from_github_is_looked_up_once() {
     let detecting = [
         "start Preflight: Detecting version at a1b2c3d",
         "end Preflight",
@@ -192,6 +202,26 @@ async fn a_version_from_github_is_looked_up_once_and_not_the_cache() {
         .await;
     assert_eq!(key, None, "the version is unknown");
     assert_eq!(setup.take_events(), detecting);
+}
+
+#[tokio::test]
+async fn finding_the_key_does_not_look_in_the_cache() {
+    let setup = Setup::new();
+    let (request, main) = (setup.request(), main_at(Some(COMMIT)));
+    let command = setup.cached(FOUND);
+    setup.cache_the_build();
+    let stored = setup.last_used();
+    // Kept in milliseconds: a later use must get a later time.
+    std::thread::sleep(Duration::from_millis(5));
+
+    let key = setup.key(&command, &request, &setup.target(), &main).await;
+    assert_eq!(setup.last_used(), stored, "a lookup would count as a use");
+
+    let served = command
+        .serve_from_cache(&key.unwrap(), &request, &main, &NullReporter, false)
+        .await;
+    assert!(served.is_some());
+    assert!(setup.last_used() > stored, "control: a lookup does count");
 }
 
 #[tokio::test]
@@ -261,6 +291,8 @@ async fn one_key_can_be_looked_up_again_after_a_miss() {
         (served.commit.as_str(), served.commit_short.as_str()),
         (COMMIT, "a1b2c3d")
     );
+    assert_eq!(served.branch, "main");
+    assert_eq!(served.result.build_dir, setup.out.path());
     let delivered = std::fs::read(setup.out.path().join("plugin.zip")).unwrap();
     assert_eq!(delivered, b"cached");
 }
@@ -347,4 +379,35 @@ async fn a_build_whose_version_lookup_fails_looks_in_the_cache_after_the_checkou
     let expected = Expected::of(&setup);
     let events = events_until_it_builds(&setup, FAILED).await;
     assert_eq!(events, [expected.detected, expected.cloned].concat());
+}
+
+#[tokio::test]
+async fn a_warm_of_a_cached_build_is_served_before_the_clone_and_delivers_nothing() {
+    let setup = Setup::new();
+    let expected = Expected::of(&setup);
+    let command = setup.cached(FOUND);
+    let reporter = ClosureReporter::new(|event: &BuildEvent| setup.keep(event));
+
+    let built = command.execute(setup.request(), &NullReporter, true).await;
+    assert!(!built.unwrap().from_cache(), "control: not cached yet");
+
+    let warmed = command.execute(setup.request(), &reporter, true).await;
+    let warmed = warmed.unwrap();
+    let served = ["1 delivered".to_string()];
+    assert_eq!(
+        setup.take_events(),
+        [&expected.detected[..], &expected.looked_up, &served].concat()
+    );
+    let [artifact] = &warmed.result.artifacts[..] else {
+        panic!("one artifact expected: {:?}", warmed.result);
+    };
+    assert_eq!(artifact.origin, ArtifactOrigin::Cache);
+    assert!(artifact.path.is_file());
+    assert!(
+        artifact.path.starts_with(setup.fixture.cache.path()),
+        "outside the cache: {:?}",
+        artifact.path
+    );
+    let delivered = std::fs::read_dir(setup.out.path()).unwrap().count();
+    assert_eq!(delivered, 0, "a warm delivers nothing");
 }

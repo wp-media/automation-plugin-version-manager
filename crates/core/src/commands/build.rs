@@ -2816,9 +2816,10 @@ mod tests {
             Ok(produced.finish(reporter).await)
         }
 
-        /// The pre-clone fast path as `build_resolved_on` runs it:
-        /// [`BuildCommand::cache_key`], then
-        /// [`BuildCommand::serve_from_cache`].
+        /// The pre-clone fast path: [`BuildCommand::cache_key`], then
+        /// [`BuildCommand::serve_from_cache`]. It repeats the lines of
+        /// `build_resolved_on` that join the two and so does not test them:
+        /// the whole builds of `cache_key_tests` do.
         pub(super) async fn try_cache_fast_path_on(
             &self,
             request: &BuildRequest,

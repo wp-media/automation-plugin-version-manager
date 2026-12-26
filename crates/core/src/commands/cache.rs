@@ -60,7 +60,9 @@ const WITHDRAW_WAIT: Duration = Duration::from_secs(10);
 /// What identifies a build in the cache, next to its project.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CacheKey {
-    /// The full commit SHA.
+    /// The commit as resolved: the full SHA, except for a `commit:` reference
+    /// GitHub could not be asked about, which stays as typed (maybe
+    /// abbreviated). Check it with `is_full_sha` where only a full one will do.
     pub commit: String,
     /// The version built.
     pub version: String,
