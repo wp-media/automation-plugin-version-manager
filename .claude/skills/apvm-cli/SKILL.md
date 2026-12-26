@@ -145,7 +145,9 @@ Build a plugin from a git reference. This is the primary command.
 > for a later build). If you want the artifacts on disk, run a normal build.
 > With the cache off or unusable, `--warm-cache` still builds and exits 0 but
 > stores nothing: a `⚠` line says why, and the summary starts with `Cache not
-> warmed` (`--json`: each `path` is `null`).
+> warmed` (`--json`: each `path` is `null`). It starts with `Cache partly warmed`
+> when only some files are in the cache (e.g. another process removed the rest
+> meanwhile): the others are marked `(not cached)`.
 
 **Time limits:** 1 h for the whole build, 30 min for each step (GitHub lookup,
 clone, checkout, tool install, build command, release download). At a limit the
