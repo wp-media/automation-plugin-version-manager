@@ -900,6 +900,7 @@ fn installs_help_says_what_limits_its_build_and_how_to_get_around_it() {
     let help = words.join(" ");
     for part in [
         "stopped after 1 h in all, or 30 min in one step",
+        "Waiting for an identical build, at most 30 min, does not count.",
         "run `apvm build` with --timeout or --step-timeout first",
     ] {
         assert!(help.contains(part), "{help}");

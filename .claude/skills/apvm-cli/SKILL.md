@@ -171,7 +171,8 @@ time run once, across processes: the others wait (`Waiting for another build of
 all from cache`; `--json`: `origin` is `cache`). So starting the same build
 twice is safe and cheap. The wait does not count for `--timeout`: the whole
 command can take that limit plus the wait, 1 h 30 min by default; for a hard
-ceiling use a timeout of your own (`timeout 3600 apvm …`). If the other build
+ceiling use a timeout of your own (e.g. `timeout 3600 apvm build …` where that
+command exists; its temp workspace may stay behind). If the other build
 fails, a waiting one takes over; after the shorter of the two limits (30 min) it
 prints `⚠ another build of … is still running after 30 min; building it here
 too` (`--json`: a `build` notice) and builds. Also for `--warm-cache` and

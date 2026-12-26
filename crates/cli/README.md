@@ -98,7 +98,9 @@ afterwards has its own wait (60 s).
 
 Time spent [waiting for another build](#identical-builds) does not count, so a
 command can take `--timeout` plus that wait: 1 h 30 min by default. For a hard
-ceiling use a timeout of your own (`timeout 3600 apvm build …`).
+ceiling use a timeout of your own, e.g. `timeout 3600 apvm build …` where that
+command exists (macOS has none by default); a build it ends leaves its temp
+workspace behind, as Ctrl+C does.
 
 Outside the limits: your answer to `[y/N]` (the build then starts with new
 limits), and what comes before the build starts: asking `gh` for a token (at
