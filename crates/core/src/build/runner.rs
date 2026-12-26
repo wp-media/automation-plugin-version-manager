@@ -1551,6 +1551,33 @@ mod env_tests {
         in_child_with_credentials(name, check_redaction).await;
     }
 
+    /// Composer is given its credentials as JSON, and prints one alone. A
+    /// token of digits is JSON too, but no less a secret.
+    #[tokio::test]
+    async fn a_failed_command_shows_no_secret_of_composer_auth() {
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let auth = r#"{
+                "http-basic": {
+                    "repo.test": {"username": "wp-media", "password": "fake-password"},
+                    "acf.test": {"username": "FAKEFAKEFAKEFAKEFAKE", "password": "https://me.test"}
+                },
+                "custom-headers": {"other.test": ["API-TOKEN: fake-header-key"]}
+            }"#;
+            let name = "a_failed_command_shows_no_secret_of_composer_auth";
+            rerun_with_env(name, [("COMPOSER_AUTH", auth), ("NPM_TOKEN", "1234567890")]);
+            return;
+        }
+        let dir = TempDir::new().unwrap();
+        let said = "wp-media:fake-password at repo.test, FAKEFAKEFAKEFAKEFAKE, \
+                    api-token: fake-header-key, 1234567890";
+        std::fs::write(dir.path().join("said"), said).unwrap();
+        let context = BuildContext::new(dir.path().to_path_buf(), dir.path().to_path_buf());
+        let error = BuildRunner::new(context).run(SAYS).await.unwrap_err();
+        let shown = "wp-media:[REDACTED] at repo.test, [REDACTED], api-token: [REDACTED], \
+                     [REDACTED]";
+        assert!(error.to_string().ends_with(shown), "{error}");
+    }
+
     /// A repository whose config and index hold `name`: which one a git
     /// command works on shows in what it reads.
     fn repository(name: &str) -> TempDir {

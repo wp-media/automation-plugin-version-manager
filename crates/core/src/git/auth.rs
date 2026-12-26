@@ -187,9 +187,10 @@ pub(crate) fn redact_token(text: &str, token: &str) -> String {
     redact_secrets(text, &[credential(token), token.to_string()])
 }
 
-/// [`redact_token`] for several credentials: what a program that had them
-/// printed, made fit for messages and logs. Cut a text only after this: a
-/// credential cut short is not found.
+/// [`redact_token`] for several credentials, also inside other base64
+/// ([`inside_base64`]): what a program that had them printed, made fit for
+/// messages and logs. Cut a text only after this: a credential cut short is
+/// not found.
 ///
 /// # Arguments
 ///
@@ -208,8 +209,23 @@ pub(crate) fn redact_credentials(text: &str, credentials: &[String]) -> String {
     credentials
         .iter()
         .fold(text.to_string(), |text, credential| {
-            redact_token(&text, credential)
+            // The base64 of the credential alone first: it is longer.
+            redact_secrets(&redact_token(&text, credential), &inside_base64(credential))
         })
+}
+
+/// What the base64 of any text with `secret` in it contains, such as the
+/// `Authorization: Basic …` of `curl -v -u me:<secret>`.
+///
+/// Base64 turns each 3 bytes into 4 symbols, so the symbols of `secret` depend
+/// only on where in such a group it starts: one result per case, of the groups
+/// that `secret` fills alone. At most 2 of its bytes on either side share a
+/// group with other text, and stay as they are.
+fn inside_base64(secret: &str) -> [String; 3] {
+    [0, 1, 2].map(|shared| {
+        let rest = secret.as_bytes().get(shared..).unwrap_or_default();
+        base64(&rest[..rest.len() - rest.len() % 3])
+    })
 }
 
 /// Replaces each non-empty secret of `secrets` in `text` with `[REDACTED]`.
@@ -657,6 +673,28 @@ mod tests {
             let clean = redact_credentials(&format!("{auth} {TOKEN}"), &credentials);
             assert_eq!(clean, "[REDACTED] [REDACTED]");
         }
+    }
+
+    #[test]
+    fn redact_credentials_hides_one_encoded_together_with_other_text() {
+        for user in ["", "m", "me", "wp-media"] {
+            for after in ["", "\n", ":x", "::x"] {
+                let sent = base64(format!("{user}:{TOKEN}{after}").as_bytes());
+                let clean = redact_credentials(&format!("Basic {sent}."), &[TOKEN.into()]);
+                let (before, rest) = clean.split_once("[REDACTED]").expect("hidden");
+                // What is left encodes the text around, and 2 bytes of the token
+                // at most on each side.
+                assert!(sent.starts_with(&before["Basic ".len()..]), "{clean}");
+                assert!(before.len() - "Basic ".len() <= (user.len() + 3).div_ceil(3) * 4);
+                assert!(
+                    rest.len() - 1 <= (after.len() + 2).div_ceil(3) * 4,
+                    "{clean}"
+                );
+            }
+        }
+        // The user alone is no secret.
+        let user = base64(b"wp-media:");
+        assert_eq!(redact_credentials(&user, &[TOKEN.into()]), user);
     }
 
     #[test]

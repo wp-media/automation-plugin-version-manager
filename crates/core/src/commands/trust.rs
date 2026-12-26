@@ -22,6 +22,8 @@
 //!
 //! Approvals are never stored: each request carries its own.
 
+use serde_json::Value;
+
 use crate::commands::build_target::OtherRepo;
 use crate::error::{Error, Result};
 use crate::git::{ForkInfo, LocalTrust, RefSource, ResolvedRef, is_full_sha};
@@ -59,14 +61,69 @@ const SSH_AGENT_VAR: &str = "SSH_AUTH_SOCK";
 /// # Returns
 ///
 /// The values set, with bytes that are not UTF-8 replaced as in captured
-/// output.
+/// output, and the secrets inside each ([`secrets_in_json`]).
 pub(crate) fn credential_env_values() -> Vec<String> {
     CREDENTIAL_ENV_VARS
         .iter()
         .filter(|name| **name != SSH_AGENT_VAR)
         .filter_map(std::env::var_os)
         .map(|value| value.to_string_lossy().into_owned())
+        .flat_map(|value| {
+            let inside = secrets_in_json(&value);
+            std::iter::once(value).chain(inside)
+        })
         .collect()
+}
+
+/// The fewest characters of a `username` that counts as a secret. Some
+/// services take a licence key or a token there; a login (`wp-media`) is
+/// shorter, and all over the output of a build.
+const MIN_SECRET_USERNAME_CHARS: usize = 16;
+
+/// The secrets inside a credential that is JSON, as `COMPOSER_AUTH` is
+/// (`{"github-oauth": {"github.com": "<token>"}}`): a command may print one
+/// of them on its own.
+///
+/// # Arguments
+///
+/// * `value` - The credential
+///
+/// # Returns
+///
+/// Every string in its arrays and objects, but a `username` shorter than
+/// [`MIN_SECRET_USERNAME_CHARS`]. Also the last word of one with several: the
+/// secret of a header (`Authorization: Bearer <token>`), which tools print
+/// with another case or alone. None for a value that is not JSON, such as a
+/// plain token.
+fn secrets_in_json(value: &str) -> Vec<String> {
+    /// Add the secrets of `value` to `found`.
+    fn collect(value: Value, found: &mut Vec<String>) {
+        match value {
+            Value::String(text) => {
+                let last = text.split_whitespace().next_back();
+                found.extend(last.filter(|last| *last != text).map(String::from));
+                found.push(text);
+            }
+            Value::Array(items) => items.into_iter().for_each(|item| collect(item, found)),
+            Value::Object(fields) => fields
+                .into_iter()
+                .filter(|(key, field)| !is_login(key, field))
+                .for_each(|(_, field)| collect(field, found)),
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        }
+    }
+    let mut found = Vec::new();
+    if let Ok(value) = serde_json::from_str(value) {
+        collect(value, &mut found);
+    }
+    found
+}
+
+/// Whether the field `key` holds a user name that is no secret, see
+/// [`MIN_SECRET_USERNAME_CHARS`].
+fn is_login(key: &str, field: &Value) -> bool {
+    let short = |name: &str| name.chars().count() < MIN_SECRET_USERNAME_CHARS;
+    key == "username" && field.as_str().is_some_and(short)
 }
 
 /// Whether, and for which commit, the caller approves building code that
@@ -997,6 +1054,63 @@ mod tests {
         assert_eq!(repo, "jay23606/wp-rocket");
         assert_eq!(approved, OTHER);
         assert_eq!(current.as_deref(), Some(SHA));
+    }
+
+    #[test]
+    fn secrets_in_json_are_its_strings_but_the_logins() {
+        let auth = r#"{
+            "github-oauth": {"github.com": "ghp_FAKE\u0031"},
+            "http-basic": {"repo.test": {"username": "wp-media", "password": "fake-password"}},
+            "custom-headers": {"repo.test": ["API-TOKEN: fake-key", ["nested"]]},
+            "empty": "", "number": 12345678, "no": null, "yes": true
+        }"#;
+        let mut found = secrets_in_json(auth);
+        found.sort_unstable();
+        let secrets = [
+            "",
+            "API-TOKEN: fake-key",
+            "fake-key",
+            "fake-password",
+            "ghp_FAKE1",
+            "nested",
+        ];
+        assert_eq!(found, secrets);
+    }
+
+    #[test]
+    fn a_username_is_a_secret_only_when_it_is_as_long_as_a_key() {
+        let found = |name: &str| {
+            let user = serde_json::json!({"username": name, "password": "x-oauth-basic"});
+            let auth = serde_json::json!({"http-basic": {"repo.test": user}});
+            secrets_in_json(&auth.to_string()).contains(&name.to_string())
+        };
+        for login in ["wp-media", "gitlab-user", "forgejo-user", "gitlab-ci-token"] {
+            assert!(!found(login), "{login}");
+        }
+        // The shortest that counts, SatisPress' and ACF PRO's kind of key,
+        // and a GitHub token.
+        for key in [
+            "0123456789abcdef",
+            "FAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKE",
+            "ghp_FAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKE",
+        ] {
+            assert!(found(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn a_credential_without_json_strings_has_no_secrets_inside() {
+        for value in [
+            "",
+            "{}",
+            "[]",
+            "null",
+            "12345678",
+            "ghp_FAKEFAKE",
+            r#"{"github-oauth": {"github.com": "ghp_FAKEFAKE"}"#,
+        ] {
+            assert_eq!(secrets_in_json(value), Vec::<String>::new(), "{value}");
+        }
     }
 
     #[test]
