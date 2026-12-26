@@ -47,13 +47,41 @@ pub enum BuildFailure {
 }
 
 impl fmt::Display for BuildFailure {
-    /// The core error's message, or the refusal's.
+    /// The core error's message, or the refusal's. A build stopped at a time
+    /// limit also says how to raise it ([`limit_option`]); installs, which
+    /// have no such option, show the core error itself.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Core(error) => error.fmt(f),
+            Self::Core(error) => match limit_option(error) {
+                Some(option) => write!(f, "{error} (raise it with {option} <SECS>)"),
+                None => error.fmt(f),
+            },
             Self::NotApproved(message) => f.write_str(message),
         }
     }
+}
+
+/// The option of `apvm build` that raises the time limit `error` reached.
+///
+/// # Arguments
+///
+/// * `error` - Why the build failed
+///
+/// # Returns
+///
+/// `--step-timeout` for a step's limit, `--timeout` for the whole build's;
+/// `None` for any other error, and for a limit that cannot be raised.
+pub fn limit_option(error: &Error) -> Option<&'static str> {
+    let Error::BuildTimedOut { limit, step } = error else {
+        return None;
+    };
+    if limit.as_secs() >= super::MAX_LIMIT_SECS {
+        return None;
+    }
+    Some(match step {
+        Some(_) => "--step-timeout",
+        None => "--timeout",
+    })
 }
 
 impl std::error::Error for BuildFailure {
@@ -1282,6 +1310,31 @@ mod tests {
         assert_eq!(result.expect("approved once"), "built");
         assert_eq!(questions.len(), 1, "{questions:?}");
         assert!(questions[0].contains("code from jay23606/wp-rocket"));
+    }
+
+    #[test]
+    fn a_build_stopped_at_a_limit_names_the_option_that_raises_it() {
+        let stopped = |secs, step: Option<&str>| {
+            BuildFailure::from(Error::BuildTimedOut {
+                limit: std::time::Duration::from_secs(secs),
+                step: step.map(str::to_string),
+            })
+            .to_string()
+        };
+        assert_eq!(
+            stopped(1800, Some("npm ci")),
+            "The build was stopped: step 'npm ci' did not finish within 30 min \
+             (raise it with --step-timeout <SECS>)"
+        );
+        assert_eq!(
+            stopped(3600, None),
+            "The build was stopped: it did not finish within 1 h (raise it with --timeout <SECS>)"
+        );
+        // Nothing longer is accepted.
+        assert_eq!(
+            stopped(86_400, None),
+            "The build was stopped: it did not finish within 24 h"
+        );
     }
 
     #[test]

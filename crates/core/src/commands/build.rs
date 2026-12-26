@@ -74,13 +74,15 @@ pub struct BuildRequest {
     /// any other needs [`Self::fork_approval`]. Not with [`Self::local`].
     /// Default `None`.
     pub from_repo: Option<GitHubRepo>,
-    /// How long the build may take (see [`BuildLimits`]). Default: no limit.
+    /// How long the build may take (see [`BuildLimits`]). Default: 1 h, and
+    /// 30 min for each step.
     pub limits: BuildLimits,
 }
 
 impl BuildRequest {
     /// Create a request with the required fields; all options default off,
-    /// no version pin, and the builder's default variant set.
+    /// no version pin, the builder's default variant set, and the default
+    /// time limits.
     pub fn new(
         project: impl Into<String>,
         git_ref: impl Into<String>,
@@ -202,13 +204,13 @@ pub struct WarmRequest {
     /// owner needs no approval. Default [`ForkApproval::Deny`].
     pub fork_approval: ForkApproval,
     /// How long the warm may take, its cache write included (see
-    /// [`BuildLimits`]). Default: no limit.
+    /// [`BuildLimits`]). Default: 1 h, and 30 min for each step.
     pub limits: BuildLimits,
 }
 
 impl WarmRequest {
-    /// Create a warm request with the required fields; no version pin and the
-    /// builder's default variant set.
+    /// Create a warm request with the required fields; no version pin, the
+    /// builder's default variant set, and the default time limits.
     pub fn new(project: impl Into<String>, git_ref: impl Into<String>) -> Self {
         Self {
             project: project.into(),
@@ -1179,6 +1181,12 @@ impl<'a> BuildCommand<'a> {
     /// [`Error::Cache`] (warming), [`Error::GitHub`] (a metadata lookup
     /// GitHub refused other than with 404). Limits ([`BuildRequest::limits`]):
     /// [`Error::BuildTimedOut`], and [`Error::Config`] for one of zero.
+    ///
+    /// # Panics
+    ///
+    /// On a Tokio runtime without time enabled (`enable_all` enables it):
+    /// always with a time limit, the default, and with a store also
+    /// without one.
     pub async fn execute(
         &self,
         request: BuildRequest,
@@ -3474,7 +3482,7 @@ mod tests {
     }
 
     #[test]
-    fn requests_have_no_limits_by_default_and_carry_the_given_ones() {
+    fn requests_have_the_default_limits_and_carry_the_given_ones() {
         let limits = BuildLimits {
             build: Some(std::time::Duration::from_secs(60)),
             step: Some(std::time::Duration::from_secs(30)),
@@ -3484,6 +3492,8 @@ mod tests {
         assert_eq!(build.limits(limits).limits, limits);
         let warm = WarmRequest::new("p", "develop");
         assert_eq!(warm.limits, BuildLimits::default());
+        let lowered = warm.clone().into_build_request();
+        assert_eq!(lowered.limits, BuildLimits::default());
         let lowered = warm.limits(limits).into_build_request();
         assert_eq!(lowered.limits, limits, "a warm carries them over");
     }

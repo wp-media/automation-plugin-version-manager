@@ -110,6 +110,8 @@ Build a plugin from a git reference. This is the primary command.
 | `--repo <DIR>`      | Build `<GIT_REF>` from a **local clone** instead of GitHub (relative to the CWD; any dir inside it: its root is used and shown). **Never cached.** **Conflicts with `--warm-cache`.** |
 | `--uncommitted`     | With `--repo` (**required**): add staged, unstaged and untracked (not ignored) changes on top of `HEAD`; `<GIT_REF>` must resolve to `HEAD`'s commit. |
 | `--from-repo <OWNER/REPO>` | Build `<GIT_REF>` (PR, branch, tag, commit; **not** `release:`) from **another github.com repository** (e.g. a GitHub Security Advisory temporary private fork). **Never cached.** **Conflicts with `--repo` and `--warm-cache`.** See below. |
+| `--timeout <SECS>`  | Stop the build when it takes longer **in all**. Default `3600`; whole seconds, 1 to 86400 (24 h, no "off"). Not an option of `apvm wp install`. |
+| `--step-timeout <SECS>` | Stop the build when **one step** takes longer. Default `1800`; same values. `--timeout` still ends the whole build: raise both for a step over 1 h. |
 
 > **A normal build already caches.** You do **not** need `--warm-cache` to
 > persist what you built — every successful `apvm build` writes its artifacts to
@@ -117,6 +119,20 @@ Build a plugin from a git reference. This is the primary command.
 > case where you want to populate the cache but do **not** want the built files
 > delivered to an output directory (e.g. pre-warming CI, or seeding the cache
 > for a later build). If you want the artifacts on disk, run a normal build.
+
+**Time limits:** 1 h for the whole build, 30 min for each step (GitHub lookup,
+clone, checkout, tool install, build command, release download). At a limit the
+build is stopped, its processes killed: `Error: The build was stopped: step
+'npm ci' did not finish within 30 min (raise it with --step-timeout <SECS>)`
+(or `… it did not finish within 1 h (raise it with --timeout <SECS>)`), exit 1;
+ignore zips already in `[OUTPUT]`. Not covered: the `[y/N]` question (the build
+after it has new limits) and what comes before the build starts (opening the
+`--repo` clone, `gh`, the lock of a cache that does not exist yet). The build
+of `apvm wp install` always has the default limits (`build_timed_out`, no site
+changed); for one that needs longer, warm the cache first (`apvm build …
+--warm-cache --step-timeout <SECS>`, same `--variants`/`--ver`), or build it and
+install the zip (`--zip`) when the cache cannot serve it (`--no-cache`,
+`--repo`, `--from-repo`, another owner's fork).
 
 The header's `Reference:` line shows what the ref resolved to, e.g.
 `PR #123 (branch: feature/x) @ abc1234`; a PR from a fork shows the fork's
@@ -272,6 +288,9 @@ apvm build backwpup 123 --warm-cache -v 5.1.0
 # Local clone (never cached); with uncommitted changes (ref must be HEAD)
 apvm build wp-rocket HEAD ./out --repo ~/src/wp-rocket
 apvm build backwpup HEAD --repo . --uncommitted
+
+# A slow build: 2 h for a step, 3 h in all (seconds)
+apvm build backwpup 123 --step-timeout 7200 --timeout 10800
 
 # Another GitHub repository (never cached; another owner's asks first)
 apvm build wp-rocket pr:3 ./out --from-repo <owner>/<repo>
@@ -845,7 +864,9 @@ identity (see the probe under `apvm site`). Full reference:
   confirmation; …)`; built (cache-aware, `apvm build`'s summary, stderr
   with `--json`) only after the confirmation and only if a site runs a
   step — never with `--dry-run`; only then are the config, token and
-  cache touched. Failed build: `build_failed`, nothing changed (missing
+  cache touched. Failed build: `build_failed` (`build_timed_out` at a time
+  limit, 30 min per step and 1 h in all, which `wp install` cannot change:
+  its `advice:` lines say how to give it longer), nothing changed (missing
   branch/tag/commit, unknown release, unreadable config:
   `invalid_input`). An untrusted fork PR asks `[y/N]` when the build
   starts (stdin and stderr terminals; stderr with `--json`), before any
@@ -1145,6 +1166,7 @@ token never breaks a public build's clone.
 | `⚠ the artifact cache at <dir> is unavailable: …` (during `build`) | The cache dir cannot be used (permissions, a file in the path, someone else's data, a newer apvm's DB). The build still succeeds, uncached. Fix or re-point the cache dir (see the next rows). |
 | `… refusing to use <dir> as an artifact store: it is not an apvm cache, yet already contains '<entry>' …` | The cache dir holds other data: anything at all when a cache would be created there, or store-shaped dirs without apvm's `.apvm.lock` file (whatever `apvm.db` holds). Nothing was changed. Point the cache at a new or empty directory (source: `APVM_CACHE_DIR` if set, else config `cache-dir`, else `~/.apvm/cache`). |
 | `Error: IO error: cannot access cache directory '<path>': …` / `… is a symbolic link to a missing target` | `<path>` is the effective cache dir (as above). One of its components is a regular file, a parent can't be traversed, or the dir is a dangling symlink. Fix or re-point it — note `apvm config get cache-dir` shows the config/default only, not `APVM_CACHE_DIR`. On Windows such a path may just print "Cache is empty". |
+| `Error: The build was stopped: step '…' did not finish within 30 min (raise it with --step-timeout <SECS>)` / `… it did not finish within 1 h (raise it with --timeout <SECS>)` (`wp install`: `build_timed_out`, with `advice:` lines instead of the option) | A step or the whole build reached its time limit; its processes were killed. See `--verbose` for what it hangs on (network, a tool waiting); if it is only slow, raise the limit. |
 | `Error: PR #N is from a fork; re-run with --trust-fork to build it` (`build`, `wp install`: `not_approved`) | The PR's code lives in another owner's repository and stdin or stderr is not a terminal, so nobody could approve it (`-y` never does). Nothing was served, cloned or run. Pass `--trust-fork` only if you trust that code (it runs its npm/composer scripts as you). |
 | `Error: Local repository '<root>' <reason>; re-run with --trust-fork to build it` (`build --repo`, `wp install --repo`: `not_approved`) | The clone may not hold the registry repository's code (no `origin`, a foreign `origin`, a branch tracking a PR ref or a foreign remote) and nobody could approve it (no terminal). Nothing was cloned or run. Pass `--trust-fork` only if you trust that code. |
 | `Error: Local repository '<root>' was not approved; nothing was built` / `… changed since you approved it (abc1234 → def5678); run the command again` | You answered anything but `y`/`yes`; or the ref (e.g. `HEAD`) moved between the question and the build: the approved commit only is ever built, even if the new one would be trusted. Nothing was cloned or run; run the command again. |

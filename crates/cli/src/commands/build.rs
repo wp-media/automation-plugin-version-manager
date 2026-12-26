@@ -6,7 +6,8 @@
 //! from the plugin's registry repository (a fork PR, a `--repo` clone of
 //! another origin) is built only once the user approves it ([`approval`])
 //! or passes `--trust-fork`. `--repo` builds from a local clone ([`local`]),
-//! `--from-repo` from another GitHub repository ([`from_repo`]).
+//! `--from-repo` from another GitHub repository ([`from_repo`]). `--timeout`
+//! and `--step-timeout` limit how long it may take ([`BuildArgs::limits`]).
 
 pub(crate) mod approval;
 pub(crate) mod from_repo;
@@ -22,8 +23,8 @@ use apvm_core::build::plugins::VersionRequirement;
 use apvm_core::build::progress::{BuildEvent, ClosureReporter};
 use apvm_core::git::GitHubRepo;
 use apvm_core::{
-    Apvm, ArtifactOrigin, ForkApproval, LocalOrigin, ProducedArtifact, RefSource, ResolvedRef,
-    Result,
+    Apvm, ArtifactOrigin, BuildLimits, ForkApproval, LocalOrigin, ProducedArtifact, RefSource,
+    ResolvedRef, Result,
 };
 use apvm_sites::printable;
 
@@ -33,6 +34,10 @@ use crate::color::{self, Color};
 use crate::status;
 
 pub use approval::BuildFailure;
+
+/// The longest time limit `--timeout` and `--step-timeout` take, in seconds:
+/// 24 h, as good as none.
+const MAX_LIMIT_SECS: u64 = 24 * 60 * 60;
 
 /// Arguments for the build command.
 #[derive(Args, Debug)]
@@ -151,11 +156,64 @@ pub struct BuildArgs {
     #[arg(long = "warm-cache", conflicts_with_all = ["no_cache", "repo", "from_repo"])]
     pub warm_cache: bool,
 
+    /// Stop the build when it takes longer than this in all, in seconds (at
+    /// most 86400: 24 h)
+    ///
+    /// Counts until the artifacts are delivered (with `--warm-cache`: until
+    /// they are cached), and starts anew once you approve untrusted code. Does
+    /// not count: the time your answer takes, and what comes before the build
+    /// starts (opening the `--repo` clone; at most 10 s each for `gh` and for
+    /// the lock of a cache that does not exist yet). Counts: time in which apvm
+    /// is suspended (Ctrl+Z).
+    // On `BuildArgs`, not on the arguments `apvm wp install` shares: an
+    // install's build always has the default limits.
+    #[arg(
+        long,
+        value_name = "SECS",
+        value_parser = limit_parser,
+        default_value_t = BuildLimits::DEFAULT_BUILD.as_secs()
+    )]
+    pub timeout: u64,
+
+    /// Stop the build when one of its steps takes longer than this, in seconds
+    /// (at most 86400: 24 h)
+    ///
+    /// A step is a lookup on GitHub, the clone, the checkout, each tool
+    /// install or build command, or the downloads of a release. `--timeout`
+    /// still ends the whole build: raise both for a step that needs longer
+    /// than that.
+    #[arg(
+        long,
+        value_name = "SECS",
+        value_parser = limit_parser,
+        default_value_t = BuildLimits::DEFAULT_STEP.as_secs()
+    )]
+    pub step_timeout: u64,
+
     /// Where the code may come from and whether it is trusted
     /// (`--trust-fork`, `--repo`, `--uncommitted`, `--from-repo`; shared
     /// with `apvm wp install`)
     #[command(flatten)]
     pub origin: OriginArgs,
+}
+
+/// Read `--timeout` or `--step-timeout`: whole seconds from 1 to
+/// [`MAX_LIMIT_SECS`].
+///
+/// # Arguments
+///
+/// * `text` - The value typed
+///
+/// # Errors
+///
+/// What it must be, for clap's message.
+fn limit_parser(text: &str) -> std::result::Result<u64, String> {
+    text.parse()
+        .ok()
+        .filter(|secs| (1..=MAX_LIMIT_SECS).contains(secs))
+        .ok_or_else(|| {
+            format!("must be a whole number of seconds from 1 to {MAX_LIMIT_SECS} (24 h)")
+        })
 }
 
 /// Where a build's code may come from and whether it is trusted: the
@@ -230,6 +288,8 @@ struct Job {
     local: Option<LocalOrigin>,
     /// `--from-repo`: the other GitHub repository, as typed, else `None`.
     from_repo: Option<GitHubRepo>,
+    /// How long each attempt may take.
+    limits: BuildLimits,
 }
 
 /// What to build: the source arguments `apvm build` and `apvm wp install
@@ -476,8 +536,8 @@ impl BuildArgs {
     /// builder's default, so a release download can tell "user provided"
     /// from "none"), the variants
     /// ([`resolve_variants`](Self::resolve_variants)), the normalized ref,
-    /// the absolute output directory (empty when warming) and where the
-    /// code comes from.
+    /// the absolute output directory (empty when warming), where the code
+    /// comes from and the time limits.
     ///
     /// # Arguments
     ///
@@ -495,6 +555,16 @@ impl BuildArgs {
             output_dir: self.absolute_output(),
             local,
             from_repo: self.origin.from_repo.clone(),
+            limits: self.limits(),
+        }
+    }
+
+    /// How long the build may take: `--timeout` in all, `--step-timeout` for
+    /// each step.
+    fn limits(&self) -> BuildLimits {
+        BuildLimits {
+            build: Some(Duration::from_secs(self.timeout)),
+            step: Some(Duration::from_secs(self.step_timeout)),
         }
     }
 
@@ -571,11 +641,11 @@ impl BuildArgs {
     /// Run the requested operation — a normal build, or a cache warm when
     /// `--warm-cache` was passed — sharing the caller's progress reporter.
     ///
-    /// Warming builds a [`apvm_core::WarmRequest`] (no output directory, no
-    /// `--no-cache`, version always pinned) and delivers nothing to
-    /// `output_dir`; a build builds a [`apvm_core::BuildRequest`]
-    /// ([`build_request`](Self::build_request)). Both return a
-    /// [`apvm_core::BuildOutput`].
+    /// Warming makes a [`warm_request`](Self::warm_request) and delivers
+    /// nothing to `output_dir`; a build makes a
+    /// [`build_request`](Self::build_request). Both return a
+    /// [`apvm_core::BuildOutput`]. The request is made anew for each attempt,
+    /// so each has the full time limits.
     async fn dispatch(
         &self,
         apvm: &Apvm,
@@ -584,19 +654,32 @@ impl BuildArgs {
         reporter: &dyn apvm_core::build::progress::ProgressReporter,
     ) -> Result<apvm_core::BuildOutput> {
         if self.warm_cache {
-            let request = apvm_core::WarmRequest::new(self.plugin.clone(), job.git_ref.clone())
-                .version(job.version.clone())
-                .variants(job.variants.clone())
-                .fork_approval(approval);
-            apvm.warm_cache(request, reporter).await
+            apvm.warm_cache(self.warm_request(job, approval), reporter)
+                .await
         } else {
             apvm.build(self.build_request(job, approval), reporter)
                 .await
         }
     }
 
+    /// The core request of a cache warm: the job's version, variants and time
+    /// limits, and `approval`. It has no output directory and no
+    /// `--no-cache`.
+    ///
+    /// # Arguments
+    ///
+    /// * `job` - What to warm
+    /// * `approval` - The approval of untrusted code
+    fn warm_request(&self, job: &Job, approval: ForkApproval) -> apvm_core::WarmRequest {
+        apvm_core::WarmRequest::new(self.plugin.clone(), job.git_ref.clone())
+            .version(job.version.clone())
+            .variants(job.variants.clone())
+            .fork_approval(approval)
+            .limits(job.limits)
+    }
+
     /// The core request of a build: the job's version, variants (the same
-    /// resolved set for registry and `--repo` builds) and output, the
+    /// resolved set for registry and `--repo` builds), output and time limits, the
     /// per-invocation cache override, `approval`, the local repository for
     /// `--repo` and the other repository for `--from-repo`.
     ///
@@ -616,6 +699,7 @@ impl BuildArgs {
         .fork_approval(approval)
         .local(job.local.as_ref().map(local::source))
         .from_repo(job.from_repo.clone())
+        .limits(job.limits)
     }
 
     /// Print a one-line notice when the build rewrote the plugin's source
@@ -1007,6 +1091,8 @@ mod tests {
             },
             output: PathBuf::from("."),
             warm_cache: false,
+            timeout: 3600,
+            step_timeout: 1800,
             origin: OriginArgs {
                 trust_fork: false,
                 repo: None,
@@ -1315,6 +1401,91 @@ mod tests {
             args.build_request(&job, ForkApproval::Deny).variants,
             ["pro-de"]
         );
+    }
+
+    /// The limits of `build` and `step` seconds.
+    fn limits(build: u64, step: u64) -> BuildLimits {
+        BuildLimits {
+            build: Some(Duration::from_secs(build)),
+            step: Some(Duration::from_secs(step)),
+        }
+    }
+
+    /// Both requests of `args`, a build's and a warm's, under `approval`:
+    /// their time limits.
+    fn requested_limits(args: &BuildArgs, approval: ForkApproval) -> [BuildLimits; 2] {
+        let job = args.job(&apvm_core::build::plugins::WpRocketBuilder, None);
+        [
+            args.build_request(&job, approval.clone()).limits,
+            args.warm_request(&job, approval).limits,
+        ]
+    }
+
+    /// `apvm build wp-rocket develop <options>`.
+    fn parse_build(options: &[&str]) -> std::result::Result<BuildArgs, clap::Error> {
+        let args = ["apvm", "wp-rocket", "develop"].iter().chain(options);
+        WarmTestCli::try_parse_from(args).map(|cli| cli.args)
+    }
+
+    #[test]
+    fn the_time_limits_reach_builds_and_warms() {
+        for (options, expected) in [
+            (&[][..], BuildLimits::default()),
+            (&["--timeout", "7200"], limits(7200, 1800)),
+            (&["--step-timeout", "60"], limits(3600, 60)),
+            // The bounds; a step limit above the build limit is allowed.
+            (
+                &["--timeout", "1", "--step-timeout", "86400"],
+                limits(1, 86_400),
+            ),
+        ] {
+            let args = parse_build(options).expect("valid limits");
+            assert_eq!(
+                requested_limits(&args, ForkApproval::Deny),
+                [expected; 2],
+                "{options:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_time_limit_is_a_whole_number_of_seconds_up_to_a_day() {
+        let huge = "9".repeat(40);
+        for option in ["--timeout", "--step-timeout"] {
+            for value in ["0", "86401", &huge, "1.5", "30m", "-1", "", "none"] {
+                let typed = format!("{option}={value}");
+                let error = parse_build(&[&typed]).expect_err(&typed);
+                assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+                let text = error.to_string();
+                assert!(text.contains(option), "{typed}: {text}");
+                assert!(text.contains("seconds from 1 to 86400 (24 h)"), "{text}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_attempt_after_an_approval_has_the_full_time_limits() {
+        let args = parse_build(&["--timeout", "120", "--step-timeout", "60"]).expect("valid");
+        let seen = std::cell::RefCell::new(Vec::new());
+        let mut yes = |_: &str| Ok(Some(true));
+        let result =
+            approval::run_approved(false, "wp-media/wp-rocket", &mut yes, |approval, _| {
+                let refused = approval == ForkApproval::Deny;
+                seen.borrow_mut().push(requested_limits(&args, approval));
+                async move {
+                    if refused {
+                        return Err(apvm_core::Error::ForkNotApproved {
+                            pr: 7,
+                            head_repo: None,
+                            head_label: None,
+                            commit: Some("c".repeat(40)),
+                        });
+                    }
+                    Ok(())
+                }
+            });
+        result.await.expect("built once approved");
+        assert_eq!(seen.into_inner(), [[limits(120, 60); 2]; 2]);
     }
 
     #[test]

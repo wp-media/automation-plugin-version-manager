@@ -526,6 +526,12 @@ fn clap_refuses_a_partial_build_source_and_build_options_without_one() {
             ErrorKind::UnknownArgument,
         );
     }
+    for option in ["--timeout", "--step-timeout"] {
+        refused(
+            &["-s", "shop", "backwpup", "1", option, "7200"],
+            ErrorKind::UnknownArgument,
+        );
+    }
 }
 
 #[test]

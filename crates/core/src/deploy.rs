@@ -1498,6 +1498,10 @@ impl Apvm {
     /// [`DeployError::SlugMismatch`]; [`Error::Sites`] for a zip that is not
     /// a valid plugin package; [`Error::Io`] when the directory cannot be
     /// created.
+    ///
+    /// # Panics
+    ///
+    /// On a Tokio runtime without time enabled (`enable_all` enables it).
     pub async fn build_package(
         &self,
         request: BuildPackageRequest,
@@ -1564,6 +1568,10 @@ impl Apvm {
     /// The variant rules before any site is contacted; the planner's
     /// refusal; the build's errors; `bind`'s refusal;
     /// [`DeployError::ConfirmationRequired`]. No site changed in any case.
+    ///
+    /// # Panics
+    ///
+    /// On a Tokio runtime without time enabled (`enable_all` enables it).
     pub async fn install_build(
         &self,
         sites: &SiteManager,

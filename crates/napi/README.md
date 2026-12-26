@@ -197,6 +197,10 @@ const output = await apvm.build(
 );
 ```
 
+#### Time limits
+
+Every build (`build()`, `warmCache()`, `buildFrom*()`, the release downloads, `installBuild()`) is stopped after 1 hour in all, or after 30 minutes in one step (a GitHub lookup, the clone, the checkout, each tool install or build command, the downloads of a release). It rejects with `err.code` `BuildTimedOut`, and the message names the limit and the step. By then its processes were killed (on Windows only the running command itself) and its temporary workspace removed; `installBuild()` has changed no site. Ignore zips already in `outputDir`. These bindings cannot change the limits; for a build that needs longer the message names the apvm CLI's command (`apvm build <project> <gitRef> --step-timeout <SECS>`, or `--timeout`), whose zips `install()` takes. Not limited: synchronous work (zipping, copying), and the cache write after delivery, which has its own wait (60 s).
+
 #### Other GitHub repositories
 
 `fromRepo: 'OWNER/REPO'` builds the project from another github.com repository instead of its own: mainly a GitHub Security Advisory temporary private fork, whose PRs the project's repository can't reach. Only the name is accepted (`OWNER` 1–39 letters, digits or `-`, not starting with `-`; `REPO` 1–100 letters, digits, `.`, `_` or `-`, one trailing `.git` dropped; no URL or host); `null` is absent. `gitRef` (`pr:`, branch, tag, commit, tag keywords; a bare number is a PR first) is resolved **in that repository**, and the build is pinned to the resolved commit (a ref that moves before the checkout is not built in its place). Such a build is **never cached** (not read, not stored; `warmCache()` rejects a `fromRepo` with `InvalidArg`; `null` there is accepted at runtime only, as absent), and `output.fromRepo` is the repository's canonical `owner/repo` as GitHub names it (`null` for every other build).
@@ -449,6 +453,7 @@ if (plan.dryRun && plan.ok) {
 | `ConfirmationRequired` | `runWp()`: a `may-write` command without `allowWrites: true`; nothing was reached and no log written. `installBuild()`: binding the built packages added a confirmation reason (named in the message) without `allowBindConfirmations: true`; no site changed, and the run log (`err.log`, when written) ends `failed: confirmation_required: …` |
 | `VariantConflict` | `installBuild()`: two `variants` install to one slug (a site holds only one); nothing was reached |
 | `ForkNotApproved`, `ForkApprovalStale`, `LocalRepoNotTrusted`, `LocalApprovalStale`, `SourceRepoNotTrusted`, `SourceRepoApprovalStale` | `installBuild()`: `gitRef` is an untrusted fork PR, or `repoPath` / `fromRepo` an untrusted repository, the options don't approve (retry with `approvedForkCommit: err.commit` or `trustFork: true`; stale: `approvedForkCommit: err.current`); `build()`'s [properties](#build-methods); no site changed, and the run log ends `failed: not_approved: …` |
+| `BuildTimedOut` | `installBuild()`: the build reached a [time limit](#time-limits); no site changed, and the run log ends `failed: build_timed_out: …` |
 | `Undetermined` | `isInstalled()` / `isActive()`: the site could not be checked, or the plugin cannot be told; never answered `false`. The message names the cause and `probe()` to diagnose it |
 | `InventoryInvalid`, `InventoryUnsupported`, `InventoryIo` | `create()` / `sites()` loading the inventory file |
 
@@ -747,6 +752,7 @@ All errors from the Rust core are converted to JavaScript `Error` objects via N-
 | `Storage`                        | `InvalidArg` for invalid input or a missing source file; `GenericFailure` otherwise | Artifact store errors |
 | `Sites`                          | `InvalidArg` for `invalid_input` (but invalid builder plugin hints); `GenericFailure` otherwise | Site errors; `err.code` is the library's code in PascalCase (`SshUnreachable`, …), `InvalidArg` for bad input |
 | `Deploy`                         | `InvalidArg` for the variant rules (`NotInstallable`, `VariantsRequired`, `UnknownVariant`, `DuplicateVariant`); `GenericFailure` otherwise | Build → install refusals; `err.code` is `InvalidArg`, or the library's code in PascalCase (`VariantConflict`, `PackageInvalid`, `ConfirmationRequired`) |
+| `BuildTimedOut`                  | `GenericFailure`  | The build reached a [time limit](#time-limits); `err.code` is the variant's name |
 | `GitHub`, `Git`, `RefNotFound`, `Build`, `Project`, `Io`, `Json` | `GenericFailure` | API, git (an unknown ref included), build, project, I/O or JSON errors |
 | `PlatformUnsupported`            | `GenericFailure`  | Host platform not supported       |
 | `Cache`                          | `GenericFailure`  | `warmCache()` of an untrusted fork PR (such builds are never cached) |

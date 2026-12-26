@@ -501,6 +501,38 @@ fn an_approval_rejection_says_how_to_approve_it_with_this_call() {
 }
 
 #[test]
+fn a_build_stopped_at_a_limit_says_how_to_install_one_that_needs_longer() {
+    for (step, option) in [
+        (Some("npm ci".to_string()), " --step-timeout <SECS>"),
+        (None, " --timeout <SECS>"),
+    ] {
+        let limit = std::time::Duration::from_secs(1800);
+        let err = apvm_core::Error::BuildTimedOut { limit, step };
+        let lines = std::cell::RefCell::new(Vec::new());
+        let noted = noted(Failure::Core(err), |line| {
+            lines.borrow_mut().push(line.to_string());
+        });
+        let Rejection::Coded { code, message, .. } = noted else {
+            panic!("a coded rejection");
+        };
+        assert_eq!(code, "BuildTimedOut");
+        assert!(
+            message.contains("did not finish within 30 min"),
+            "{message}"
+        );
+        assert!(message.contains(option), "{message}");
+        assert!(
+            message.ends_with("then pass the zips to `install()`"),
+            "{message}"
+        );
+        assert_eq!(
+            lines.into_inner(),
+            [format!("failed: build_timed_out: {message}")]
+        );
+    }
+}
+
+#[test]
 fn a_source_repo_rejection_says_how_to_approve_it_with_this_call() {
     let not_trusted = |commit: Option<String>| apvm_core::Error::SourceRepoNotTrusted {
         repo: "someone/wp-rocket".into(),

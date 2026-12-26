@@ -67,7 +67,7 @@ use napi::bindgen_prelude::{Either, Null, PromiseRaw, Unknown};
 use napi::threadsafe_function::ThreadsafeFunction;
 use napi_derive::napi;
 
-use crate::error::approval_hint;
+use crate::error::{approval_hint, longer_build};
 use crate::progress::JsProgressReporter;
 use crate::sites::{
     Context, Rejection, Run, SiteManager, precheck, read_on_event, read_threadsafe, sites, spawn,
@@ -424,7 +424,8 @@ fn core(error: &apvm_core::Error) -> Rejection {
 /// What ends the message of `error`'s rejection (pure): for
 /// `ConfirmationRequired`, the option that applies it; for an approval
 /// rejection, how to approve through this call's options
-/// ([`approval_hint`]).
+/// ([`approval_hint`]); for a build stopped at a time limit, how to install
+/// one that needs longer ([`longer_build`]).
 ///
 /// # Arguments
 ///
@@ -438,7 +439,14 @@ fn retry_hint(error: &apvm_core::Error) -> Option<String> {
         apvm_core::Error::Deploy(DeployError::ConfirmationRequired { .. }) => {
             Some(". Pass `allowBindConfirmations: true` to apply it".to_string())
         }
-        _ => approval_hint(error, "installBuild()"),
+        _ => approval_hint(error, "installBuild()").or_else(|| {
+            longer_build(error).map(|command| {
+                format!(
+                    ". `installBuild()` cannot give it longer: build it with the apvm CLI \
+                     ({command}), then pass the zips to `install()`"
+                )
+            })
+        }),
     }
 }
 

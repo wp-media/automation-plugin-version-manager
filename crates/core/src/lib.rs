@@ -500,6 +500,12 @@ impl Apvm {
     /// Any error of the build; [`Error::BuildTimedOut`] when it was stopped
     /// at one of its limits ([`BuildLimits`] says what they cover), and
     /// [`Error::Config`], before any work, for a limit of zero.
+    ///
+    /// # Panics
+    ///
+    /// On a Tokio runtime without time enabled (`enable_all` enables it):
+    /// always with a time limit, the default, and with the cache on also
+    /// without one.
     pub async fn build(
         &self,
         request: BuildRequest,
@@ -550,6 +556,10 @@ impl Apvm {
     ///
     /// As [`Apvm::build`]. The cache write counts for the limit of a warm:
     /// one stopped there is either cached completely or not at all.
+    ///
+    /// # Panics
+    ///
+    /// As [`Apvm::build`].
     pub async fn warm_cache(
         &self,
         request: WarmRequest,

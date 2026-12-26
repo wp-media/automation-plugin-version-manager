@@ -688,6 +688,28 @@ pub(crate) fn approval_hint(err: &apvm_core::Error, call: &str) -> Option<String
     }
 }
 
+/// The apvm CLI's command that builds with a longer time limit than the one
+/// `err` reached (pure): no call of these bindings can set a limit.
+///
+/// # Arguments
+///
+/// * `err` - The core error
+///
+/// # Returns
+///
+/// The command, in backticks; `None` for any other error.
+pub(crate) fn longer_build(err: &apvm_core::Error) -> Option<&'static str> {
+    match err {
+        apvm_core::Error::BuildTimedOut { step: Some(_), .. } => {
+            Some("`apvm build <project> <gitRef> --step-timeout <SECS>`")
+        }
+        apvm_core::Error::BuildTimedOut { step: None, .. } => {
+            Some("`apvm build <project> <gitRef> --timeout <SECS>`")
+        }
+        _ => None,
+    }
+}
+
 /// Classify an [`apvm_storage::Error`] into an N-API [`Status`].
 ///
 /// Validation failures (`InvalidInput`, `SourceFileMissing`) map to

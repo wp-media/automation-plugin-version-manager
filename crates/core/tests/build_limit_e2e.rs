@@ -20,11 +20,14 @@ use apvm_core::build::progress::{BuildPhase, BuildStep};
 use apvm_core::commands::BuildCommand;
 use apvm_core::projects::Project;
 use apvm_core::{
-    Apvm, BuildContext, BuildEvent, BuildLimits, BuildOutput, BuildRequest, CacheMaintenance,
-    ClosureReporter, Config, Error, ForkApproval, LocalSource, NullReporter, ProgressReporter,
-    Result, WarmRequest,
+    Apvm, BuildContext, BuildEvent, BuildLimits, BuildOutput, BuildPackageRequest, BuildRequest,
+    CacheMaintenance, ClosureReporter, Config, Error, ForkApproval, InstallBuildRequest,
+    LocalSource, NullReporter, ProgressReporter, Result, WarmRequest,
 };
 use apvm_process::test_support::{self, during, jump};
+use apvm_sites::Targets;
+use apvm_sites::ops::model::IfInstalled;
+use apvm_sites::test_support::FakeSite;
 use tempfile::TempDir;
 use tokio::sync::Notify;
 
@@ -52,6 +55,9 @@ impl Builder for ScriptBuilder {
     }
     fn identity_files(&self) -> Vec<&'static str> {
         vec!["f"]
+    }
+    fn plugin_slug(&self, _: Option<&str>) -> Option<&'static str> {
+        Some("src")
     }
     fn setup_commands(&self) -> Vec<BuildStep> {
         vec![]
@@ -164,6 +170,16 @@ impl Fixture {
             .limits(ONE_HOUR)
     }
 
+    /// What an install builds: `main`, of a local clone if `local`. Its
+    /// limits are not the caller's to set.
+    fn package(&self, local: bool) -> BuildPackageRequest {
+        let source = local.then(|| LocalSource::new(self.path("repo")));
+        BuildPackageRequest::new("src", "main")
+            .version(Some("1.0.0".to_string()))
+            .local(source)
+            .fork_approval(ForkApproval::Any)
+    }
+
     /// The number of files in the output directory.
     fn delivered(&self) -> usize {
         std::fs::read_dir(self.path("out")).unwrap().count()
@@ -203,11 +219,17 @@ fn assert_timed_out(result: Result<BuildOutput>) {
 /// Check that `result` is a limit of an hour, reached: the one of `expected`,
 /// a step, or of the build (`None`).
 fn assert_timed_out_in(expected: Option<&str>, result: Result<BuildOutput>) {
+    assert_reached(HOUR, expected, result);
+}
+
+/// Check that `result` is the limit `reached`, of the step `expected` or of
+/// the build (`None`).
+fn assert_reached<T>(reached: Duration, expected: Option<&str>, result: Result<T>) {
     match result {
         Err(Error::BuildTimedOut { limit, step }) => {
-            assert_eq!((limit, step.as_deref()), (HOUR, expected));
+            assert_eq!((limit, step.as_deref()), (reached, expected));
         }
-        other => panic!("not timed out: {:?}", other.map(|output| output.commit)),
+        other => panic!("not timed out: {:?}", other.map(drop)),
     }
 }
 
@@ -226,13 +248,23 @@ async fn check_stopped_in_its_step(
     check_stopped_by(None, fixture, build).await;
 }
 
-/// Run `build` ([`endless`]) until its step runs, let the hour pass, and
-/// check the error (`expected`: see [`assert_timed_out_in`]) and what is left
-/// when it arrives.
+/// [`check_stopped_at`] an hour.
 async fn check_stopped_by(
     expected: Option<&str>,
     fixture: &Fixture,
     build: impl Future<Output = Result<BuildOutput>>,
+) {
+    check_stopped_at(HOUR, expected, fixture, build).await;
+}
+
+/// Run `build` ([`endless`]) until its step runs, let the time to its `limit`
+/// pass, and check the error (`expected`: see [`assert_reached`]) and what is
+/// left when it arrives.
+async fn check_stopped_at<T>(
+    limit: Duration,
+    expected: Option<&str>,
+    fixture: &Fixture,
+    build: impl Future<Output = Result<T>>,
 ) {
     let pids = fixture.path("pids");
     let stopped = async {
@@ -242,15 +274,15 @@ async fn check_stopped_by(
         // Looked at in the same poll that returned the error.
         (result, checkout.parent().is_some_and(Path::exists))
     };
-    let hour_passes = async {
+    let time_passes = async {
         // The step and the heartbeat it started.
         test_support::lines_written(&pids, 2).await;
-        jump(HOUR);
+        jump(limit);
     };
 
-    let (result, workspace_left) = during(stopped, hour_passes).await;
+    let (result, workspace_left) = during(stopped, time_passes).await;
 
-    assert_timed_out_in(expected, result);
+    assert_reached(limit, expected, result);
     assert!(!workspace_left, "the workspace is still there");
     if test_support::tree_visible() {
         let pids = test_support::recorded_pids(&pids);
@@ -545,5 +577,119 @@ fn a_limit_of_zero_is_refused_before_any_work() {
             !fixture.path("unopened").exists(),
             "the cache was not opened"
         );
+    });
+}
+
+// ---- the default limits -----------------------------------------------------
+
+/// Check that what `start` starts, without limits of its own, is stopped once
+/// its step has run for half an hour.
+fn stopped_by_default(start: impl AsyncFnOnce(&Fixture) -> Result<()> + Send + 'static) {
+    with_fixture(endless, Duration::ZERO, async move |fixture: Fixture| {
+        check_stopped_at(HOUR / 2, Some("package"), &fixture, start(&fixture)).await;
+    });
+}
+
+#[test]
+fn a_build_or_warm_without_limits_gets_the_default_ones() {
+    let version = || Some("1.0.0".to_string());
+    stopped_by_default(async move |fixture| {
+        let request = BuildRequest::new("src", "branch:main", fixture.path("out"));
+        let build = fixture
+            .apvm
+            .build(request.version(version()), &NullReporter);
+        build.await.map(drop)
+    });
+    stopped_by_default(async move |fixture| {
+        let request = BuildRequest::new("src", "main", fixture.path("out"))
+            .version(version())
+            .local(Some(LocalSource::new(fixture.path("repo"))))
+            .fork_approval(ForkApproval::Any);
+        fixture.apvm.build(request, &NullReporter).await.map(drop)
+    });
+    stopped_by_default(async move |fixture| {
+        let request = WarmRequest::new("src", "branch:main").version(version());
+        let warm = fixture.apvm.warm_cache(request, &NullReporter);
+        warm.await.map(drop)
+    });
+    stopped_by_default(async |fixture| {
+        let out = fixture.path("out");
+        let apvm = &fixture.apvm;
+        let build = apvm.build_from_branch("src", Some("1.0.0"), "main", None, out, &NullReporter);
+        build.await.map(drop)
+    });
+}
+
+#[test]
+fn an_installs_build_gets_the_default_limits() {
+    for local in [false, true] {
+        stopped_by_default(async move |fixture| {
+            let request = fixture.package(local);
+            let build = fixture.apvm.build_package(request, &NullReporter);
+            build.await.map(drop)
+        });
+    }
+}
+
+#[test]
+fn an_install_whose_build_reaches_its_limit_changes_no_site() {
+    stopped_by_default(async |fixture| {
+        // A reinstall: applied, it would remove the active plugin first.
+        let site = FakeSite::new(&[("src", "active")]);
+        let hints = fixture.apvm.plugin_hints()?;
+        let manager = apvm_sites::test_support::manager(&[("shop", &site)], hints)?;
+        let targets = Targets::new().with_sites(["shop"]);
+        let request = InstallBuildRequest::new(fixture.package(false), targets)
+            .policy(IfInstalled::Reinstall);
+        site.queue_probes(1);
+
+        let quiet = &apvm_sites::NullReporter;
+        let install = fixture
+            .apvm
+            .install_build(&manager, request, &NullReporter, quiet);
+        let result = install.await.map(drop);
+
+        let error = result.as_ref().expect_err("stopped");
+        assert_eq!(apvm_core::deploy::error_code(error), "build_timed_out");
+        assert_eq!(site.status("src"), "active");
+        // Everything an install does to a site starts with its staging.
+        let changes = ["stage", "uninstall", "install", "activate"];
+        let ops = site.ops();
+        assert!(!ops.is_empty(), "control: the site was planned");
+        let changed = |op: &String| changes.iter().any(|change| op.starts_with(change));
+        assert!(!ops.iter().any(changed), "{ops:?}");
+        result
+    });
+}
+
+/// Build `main` with the default limits, its clone, checkout and only step
+/// taking `each`.
+async fn build_in_three(fixture: &Fixture, each: Duration) -> Result<BuildOutput> {
+    let reporter = ClosureReporter::new(|event: &BuildEvent| {
+        let slow = match event {
+            BuildEvent::PhaseStarted { phase, .. } => {
+                matches!(phase, BuildPhase::Clone | BuildPhase::Checkout)
+            }
+            event => matches!(event, BuildEvent::StepStarted { .. }),
+        };
+        if slow {
+            jump(each);
+        }
+    });
+    let request = BuildRequest::new("src", "branch:main", fixture.path("out"))
+        .version(Some("1.0.0".to_string()));
+    fixture.apvm.build(request, &reporter).await
+}
+
+#[test]
+fn a_build_whose_steps_are_all_in_time_ends_after_an_hour_by_default() {
+    let minutes = |count: u64| Duration::from_secs(count * 60);
+    with_fixture(package_f, Duration::ZERO, async move |fixture: Fixture| {
+        let stopped = build_in_three(&fixture, minutes(25)).await;
+        assert_reached(HOUR, None, stopped);
+        assert_eq!(fixture.delivered(), 0);
+
+        let built = build_in_three(&fixture, minutes(15)).await;
+        assert!(built.is_ok(), "control: 45 minutes are in time");
     });
 }
