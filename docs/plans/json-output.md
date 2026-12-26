@@ -108,7 +108,7 @@ What they print as text or on stderr that their document **lacks**:
 | D3 | Conflict with `--quiet` | Refused after parsing, with clap's own error, a document and exit 2. | Verified trap: `apvm --json wp is-active … --quiet` **bypasses** `conflicts_with`. |
 | D4 | Codes | New `Failure` variant `Command { error: apvm_core::Error, fallback }`. `Display` = the core error unchanged. Code = `core_code`, except that `build_failed` becomes `fallback`, and a storage `InvalidInput` becomes `invalid_input`. Fallbacks: `build_failed`, `cache_failed`, `config_failed`, `skill_failed`, `update_failed`, `uninstall_failed`. Also new: `cache_damaged` (verify found issues) and `skill_failed` for a failed target: internal only, as those runs print their own document, without `error`. BC adds `build_timed_out`, which passes through. | `deploy::error_code` is shared with napi and installs: changing it would change their codes. |
 | D5 | Argument errors | `Cli::try_parse()`. If `--json` occurs in the raw arguments before the first `--`: print an `invalid_input` document on stdout, clap's text on stderr as now, exit 2. | clap fails before giving us the flag. |
-| D6 | Questions | With `--json`: ask on stderr as today; declined → `aborted` document, exit 0; no terminal and no `-y` → `confirmation_required`, exit 1. This applies to `cache clear --json` and `uninstall --json` too, where text mode keeps reading a piped answer. | One rule for all JSON users; destructive commands fail closed. |
+| D6 | Questions | With `--json`: ask on stderr as today, only when stdin and stderr are terminals (J4.6); declined → `aborted` document, exit 0; no terminal and no `-y` → `confirmation_required`, exit 1. This applies to `cache clear --json` and `uninstall --json` too, where text mode keeps reading a piped answer. | One rule for all JSON users; destructive commands fail closed. |
 | D7 | Trust question of `build` | Same as `wp install --json` today: asked only if stdin **and** stderr are terminals, else `not_approved`. | Existing rule. |
 | D8 | Build progress | One final document; progress stays on stderr. No event stream. | What `wp install --json` does. An event stream (NDJSON) would be a second contract; it can come later behind its own flag. |
 | D9 | `update`, `uninstall` | Print the document last. The running process survives the replacement or deletion of its file, and everything it needs is in memory. A failed skill refresh is reported in the document, exit 0 as today. | Existing behavior. The new binary is still called as `skill install --global --target …` (frozen contract), without `--json`. |
@@ -434,6 +434,20 @@ Done: §5, in `tests/cli_json/`. What later phases need:
 - **Files:** `commands/group.rs`, `group/render.rs`, `group/tests.rs`, `tests/cli_json/group.rs`.
 - **Do:** as J4.2 without connections. `changed` uses the names the text shows (`sites` first). `remove` lists the sites the group had, as the text does.
 - **One document per run:** as J4.2's removals.
+
+### J4.6 — A question nobody can see is refused
+- **Why:** with `--json` the question and what it is about go to stderr, but only stdin is checked (`prompt::confirm_on_terminal`). With `2>/dev/null` on a terminal apvm waits silently and a typed `y` removes a lock, a cache or a site (found by the audit of J4.4).
+- **Files:** `crates/cli/src/commands/inventory.rs`, `prompt.rs`, `main.rs` if the console needs to know, their tests, `tests/cli_remote.rs`, `references/json.md`.
+- **Do:** with `--json`, ask only when stdin **and** stderr are terminals (as D7 for builds), else `confirmation_required`, nothing done. One place for every command that asks. The refusal's message says which one is missing. Text mode does not change.
+- **Tests:** each command that asks, on a pseudo-terminal with stderr sent to a file; text mode in the same setup asks as today.
+- **Depends on:** J4.4. **Effort:** s. **Difficulty:** low.
+
+### J4.7 — Unlock a site whose lock file is damaged
+- **Why:** a holder file with a malformed token (cut short by a full disk) can never be unlocked: `LockToken::parse` drops the token, the removal sends an empty one, the script reads the real text, and every run ends as `changed` ("run the command again to see it"). Older than `--json`; fails closed.
+- **Files:** `crates/sites` (lock parsing and the removal script), its tests.
+- **Do:** compare what was shown with what is there now also for a holder without a valid token, and remove it only if it is the same and the identity's own directory. Never remove a lock that changed since it was shown. No remote text unescaped or unquoted in the script.
+- **Tests:** token missing, malformed, empty file, no file; the same lock replaced by a valid one or by another damaged one during the question.
+- **Depends on:** J4.4. **Effort:** s. **Difficulty:** medium.
 
 ### J5.1 — `skill`
 - **Files:** `commands/skill/mod.rs`; new `commands/skill/json.rs`; `tests/cli_json/skill.rs`.
