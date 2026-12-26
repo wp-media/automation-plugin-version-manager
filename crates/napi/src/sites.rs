@@ -57,9 +57,13 @@
 //! ([`crate::teardown`]): every `ssh` it starts is killed when the worker
 //! exits or the process calls `process.exit()`.
 
+use std::any::Any;
 use std::future::Future;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use apvm_sites::ops::model::PluginSelection;
@@ -78,13 +82,15 @@ use apvm_sites::{
     Targets, layout, printable,
 };
 use napi::bindgen_prelude::{
-    ClassInstance, Either, FromNapiValue, JavaScriptClassExt, JsValuesTupleIntoVec, PromiseRaw,
-    ToNapiValue, Unknown,
+    ClassInstance, Either, FromNapiValue, JavaScriptClassExt, JsValuesTupleIntoVec, Object,
+    PromiseRaw, ToNapiValue, Unknown,
 };
 use napi::threadsafe_function::ThreadsafeFunction;
 use napi::{Env, Status, ValueType};
 use napi_derive::napi;
+use tokio::sync::watch;
 
+use crate::abort::AbortWatch;
 use crate::cache_input::type_name;
 use crate::error::{
     ErrorProp, ErrorProps, OrInvalidArg, core_error_code, core_error_props, core_error_to_napi,
@@ -108,7 +114,7 @@ use crate::sites_run::{
     read_run_options, request, unconfirmed,
 };
 use crate::sites_run_report::JsRunReport;
-use crate::teardown::{self, Cancelled};
+use crate::teardown::{self, CallGuard, Cancelled};
 
 /// Keys of `SiteManager.create()`'s options.
 const CREATE_KEYS: &[&str] = &["inventory", "controlDir", "jobs", "logDir"];
@@ -1167,9 +1173,7 @@ pub(crate) fn sites(error: apvm_sites::Error) -> Rejection {
     Rejection::coded(sites_error_code(error.code()), error.to_string())
 }
 
-/// Run `work` (or reject with its refusal) under the env's call guard,
-/// and return a promise for it: a rejection becomes a JS `Error` with its
-/// `code` on the JS thread.
+/// [`spawn_until`] for a call its caller cannot abort.
 ///
 /// # Arguments
 ///
@@ -1178,7 +1182,7 @@ pub(crate) fn sites(error: apvm_sites::Error) -> Rejection {
 ///
 /// # Errors
 ///
-/// When the call cannot be registered or the promise created.
+/// As [`spawn_until`]'s.
 pub(crate) fn spawn<'env, V, F>(
     env: &'env Env,
     work: Result<F, String>,
@@ -1187,17 +1191,115 @@ where
     V: ToNapiValue + Send + 'static,
     F: Future<Output = Result<V, Rejection>> + Send + 'static,
 {
+    spawn_until(env, None, work)
+}
+
+/// Run `work` (or reject with its refusal) under the env's call guard until
+/// `signal` aborts, and return a promise for it: a rejection becomes a JS
+/// `Error` with its `code` on the JS thread.
+///
+/// The signal is read last, so a call refused for another argument never
+/// touches it. Its listener is removed on every way out: by the completion
+/// callback, which always runs ([`outcome`] turns a panic into a rejection;
+/// napi-rs would drop the callback uncalled) unless the env goes away with
+/// the signal; or here, when there is no promise.
+///
+/// # Arguments
+///
+/// * `env` - The calling env
+/// * `signal` - The caller's `AbortSignal` (not checked yet), if given
+/// * `work` - The call's work, or why its arguments were refused
+///
+/// # Errors
+///
+/// When the call cannot be registered or the promise created.
+pub(crate) fn spawn_until<'env, V, F>(
+    env: &'env Env,
+    signal: Option<Object<'_>>,
+    work: Result<F, String>,
+) -> napi::Result<PromiseRaw<'env, V>>
+where
+    V: ToNapiValue + Send + 'static,
+    F: Future<Output = Result<V, Rejection>> + Send + 'static,
+{
     let work = settle_read(env, work);
     let call = teardown::begin_call(env)?;
-    let task = async move {
-        Ok(match work {
-            Ok(work) => call.run(work).await,
-            Err(message) => Err(Rejection::invalid(message)),
-        })
+    let read = work.and_then(|work| {
+        let watch = signal.map(|signal| settle_read(env, AbortWatch::start(env, &signal)));
+        Ok((work, watch.transpose()?.map(Arc::new)))
+    });
+    let (work, watch) = match read {
+        Ok((work, watch)) => (Ok(work), watch),
+        Err(refusal) => (Err(refusal), None),
     };
-    env.spawn_future_with_callback(task, |env, outcome| {
-        outcome.map_err(|rejection| rejection.into_napi(env))
+    let abort = watch.as_ref().map(|watch| watch.receiver());
+    let settling = watch.clone();
+    let task = async move { Ok(outcome(call, abort, work).await) };
+    let promise = env.spawn_future_with_callback(task, move |env, outcome| {
+        let aborted = settling.is_some_and(|watch| watch.end(env));
+        settled(outcome, aborted).map_err(|rejection| rejection.into_napi(env))
+    });
+    if let (Err(_), Some(watch)) = (&promise, watch) {
+        watch.end(env);
+    }
+    promise
+}
+
+/// What a call's work comes to, off the JS thread. A panic is a
+/// `GenericFailure` rejection with its message, as napi-rs reports one.
+///
+/// # Arguments
+///
+/// * `call` - The call's guard
+/// * `abort` - Becomes `true` when the caller aborts
+/// * `work` - The call's work, or why its arguments were refused
+///
+/// # Errors
+///
+/// The rejection: the refusal (`InvalidArg`), the work's own, its panic, or
+/// why it was stopped ([`Cancelled`]).
+async fn outcome<V>(
+    call: CallGuard,
+    abort: Option<watch::Receiver<bool>>,
+    work: Result<impl Future<Output = Result<V, Rejection>>, String>,
+) -> Result<V, Rejection> {
+    let work = work.map_err(Rejection::invalid)?;
+    let mut running = pin!(call.run_until(abort, work));
+    // Never polled again after a panic: that ends it.
+    std::future::poll_fn(|cx| {
+        catch_unwind(AssertUnwindSafe(|| running.as_mut().poll(cx)))
+            .unwrap_or_else(|panic| Poll::Ready(Err(panicked(panic.as_ref()))))
     })
+    .await
+}
+
+/// A panic as a rejection.
+///
+/// # Arguments
+///
+/// * `panic` - What it carries: a message, but for `panic_any`
+fn panicked(panic: &(dyn Any + Send)) -> Rejection {
+    let message = panic
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("Panic in async function");
+    Rejection::coded(Status::GenericFailure.as_ref(), message)
+}
+
+/// What a call's promise settles with, decided on the JS thread. An abort up
+/// to this moment cancels the call, even one whose work had already ended and
+/// whose outcome was only waiting for this thread.
+///
+/// # Arguments
+///
+/// * `outcome` - What the work came to
+/// * `aborted` - Whether the caller aborted
+fn settled<V>(outcome: Result<V, Rejection>, aborted: bool) -> Result<V, Rejection> {
+    if aborted {
+        return Err(Cancelled::Aborted.into());
+    }
+    outcome
 }
 
 /// A read of JS arguments, with what an argument threw (a getter, a
@@ -1746,6 +1848,73 @@ mod tests {
             Rejection::from(Cancelled::Aborted),
             Rejection::coded("BuildCancelled", "The build was cancelled")
         );
+    }
+
+    /// A call's guard, of an env that stays.
+    fn call() -> CallGuard {
+        teardown::EnvCalls::new().begin()
+    }
+
+    /// Work that panics with `panic` once polled a second time.
+    async fn panicking(panic: impl FnOnce()) -> Result<(), Rejection> {
+        tokio::task::yield_now().await;
+        panic();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn work_that_panics_is_a_rejection() {
+        // Not an unwinding task: napi-rs would never run the completion
+        // callback, which removes the caller's abort listener.
+        let cases: [(fn(), &str); 3] = [
+            (|| panic!("static"), "static"),
+            (|| panic!("number {}", 7), "number 7"),
+            (|| std::panic::panic_any(7), "Panic in async function"),
+        ];
+        for (panic, message) in cases {
+            assert_eq!(
+                outcome(call(), None, Ok(panicking(panic))).await,
+                Err(Rejection::coded("GenericFailure", message))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_outcome_is_the_works_own_or_its_refusal() {
+        let done = async { Ok::<u8, Rejection>(7) };
+        assert_eq!(outcome(call(), None, Ok(done)).await, Ok(7));
+        let failed = async { Err::<u8, _>(Rejection::coded("X", "x")) };
+        assert_eq!(
+            outcome(call(), None, Ok(failed)).await,
+            Err(Rejection::coded("X", "x"))
+        );
+        let refused: Result<std::future::Ready<Result<u8, Rejection>>, _> = Err("bad".to_string());
+        assert_eq!(
+            outcome(call(), None, refused).await,
+            Err(Rejection::invalid("bad".to_string()))
+        );
+    }
+
+    #[tokio::test]
+    async fn an_aborted_call_never_starts_its_work() {
+        let abort = watch::Sender::new(true);
+        let work = panicking(|| panic!("it ran"));
+        assert_eq!(
+            outcome(call(), Some(abort.subscribe()), Ok(work)).await,
+            Err(Cancelled::Aborted.into())
+        );
+    }
+
+    #[test]
+    fn an_abort_before_the_promise_settles_replaces_any_outcome() {
+        let failed = || Rejection::coded("BuildTimedOut", "too late");
+        assert_eq!(settled(Ok(7), true), Err(Cancelled::Aborted.into()));
+        assert_eq!(
+            settled::<u8>(Err(failed()), true),
+            Err(Cancelled::Aborted.into())
+        );
+        assert_eq!(settled(Ok(7), false), Ok(7));
+        assert_eq!(settled::<u8>(Err(failed()), false), Err(failed()));
     }
 
     #[test]

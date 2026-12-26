@@ -206,7 +206,7 @@ Every build (`build()`, `warmCache()`, `buildFrom*()`, the release downloads, `i
 | `timeoutMs` | the whole build | 3600000 (1 h) |
 | `stepTimeoutMs` | each step: a GitHub lookup, the clone, the checkout, each tool install or build command, the downloads of a release; for a warm, also the cache write | 1800000 (30 min) |
 
-Both take whole **milliseconds** from 1 to 86400000 (24 h; there is no "off"), `null` is the default, and anything else rejects with `InvalidArg`. The CLI's `--timeout` and `--step-timeout` take **seconds**. `timeoutMs` also ends a step that still has time: raise both for a step that needs longer than an hour.
+Both take whole **milliseconds** from 1 to 86400000 (24 h; there is no "off"), `null` is the default; any other number rejects with `InvalidArg`, another type throws synchronously. The CLI's `--timeout` and `--step-timeout` take **seconds**. `timeoutMs` also ends a step that still has time: raise both for a step that needs longer than an hour.
 
 A build that reaches a limit rejects with `err.code` `BuildTimedOut`, `err.timeoutMs` (the limit) and `err.step` (the step's name, or `null` for the limit of the whole build); the message names the option to raise. By then its processes were killed (on Windows only the running command itself) and its temporary workspace removed. Ignore zips already in `outputDir`. An optional tool that is not installed in time is only a `warning` event.
 
@@ -217,6 +217,29 @@ Not limited: synchronous work (zipping, copying), and the cache write after a `b
 ```ts
 // 3 h in all, 2 h for one step.
 await apvm.build({ project: 'backwpup', gitRef: 'pr:123', outputDir: '/tmp/output', timeoutMs: 3 * 3_600_000, stepTimeoutMs: 2 * 3_600_000 });
+```
+
+#### Cancelling
+
+`build()` and `warmCache()` take `signal`, an [`AbortSignal`](https://nodejs.org/api/globals.html#class-abortsignal) (`null` is absent). When it aborts, the promise rejects with `err.code` `BuildCancelled`. By then the build's processes were killed and its temporary workspace removed, as at a time limit; a killed process may still be listed for some milliseconds.
+
+- Any abort before the promise settles cancels, even once the zips were delivered: ignore those in `outputDir`. A later abort changes nothing.
+- A signal that already aborted rejects without starting anything. An invalid other option is reported first.
+- One signal can cancel many calls. Each adds a listener and removes it when it settles; `signal.onabort` stays yours. A listener of yours that calls `stopImmediatePropagation()` hides the abort from the calls made after it.
+- `signal.reason` is not used. `AbortSignal.timeout()` also gives `BuildCancelled`; only `timeoutMs` and `stepTimeoutMs` give `BuildTimedOut`.
+- An object that is not an `AbortSignal` rejects with `InvalidArg`; another type throws synchronously.
+- A cache write under way ends on its own: a cached build is complete, or absent.
+
+`installBuild()`, `buildFrom*()` and the release downloads cannot be cancelled (for the last two, use `build()`).
+
+```ts
+const controller = new AbortController();
+process.once('SIGINT', () => controller.abort());
+try {
+  await apvm.build({ project: 'wp-rocket', gitRef: 'pr:456', outputDir: '/tmp/output', signal: controller.signal });
+} catch (err) {
+  if (err.code !== 'BuildCancelled') throw err;
+}
 ```
 
 #### Other GitHub repositories
@@ -602,6 +625,7 @@ interface BuildOptions {
   fromRepo?: string | null;      // Build from this other github.com repository, OWNER/REPO (never cached; not with repoPath or a release: gitRef; see Other GitHub repositories); null = absent
   timeoutMs?: number | null;     // Limit of the whole build, whole milliseconds, 1 to 86400000 (default 3600000 = 1 h; see Time limits); null = default
   stepTimeoutMs?: number | null; // Limit of each step, same unit and range (default 1800000 = 30 min); null = default
+  signal?: AbortSignal | null;   // Cancels the build when it aborts (BuildCancelled; see Cancelling); null = absent
 }
 ```
 
@@ -620,6 +644,7 @@ interface WarmOptions {
   fromRepo?: never;              // Not a warm option: any value but null rejects with InvalidArg (never cached, nothing to warm); null is accepted at runtime only
   timeoutMs?: number | null;     // As BuildOptions, the cache write included
   stepTimeoutMs?: number | null; // As BuildOptions; the cache write is a step too
+  signal?: AbortSignal | null;   // As BuildOptions
 }
 ```
 
@@ -780,6 +805,8 @@ All errors from the Rust core are converted to JavaScript `Error` objects via N-
 | `Cache`                          | `GenericFailure`  | `warmCache()` of an untrusted fork PR (such builds are never cached) |
 | `Update`, `Uninstall`, `Skill`   | `GenericFailure`  | CLI-only, mapped for completeness |
 
+A call aborted through its [`signal`](#cancelling) rejects with `err.code` `BuildCancelled`; no Rust error stands for it.
+
 Errors are thrown as Promise rejections — they never crash the Node.js process. For the build methods, napi's own argument conversion is the exception: an argument of the wrong type, or an unknown enum value, throws synchronously. The cache maintenance methods read their arguments themselves and always reject, with their own codes (see [Cache Maintenance](#cache-maintenance)). `SiteInventory` is synchronous: it reads its arguments itself and throws, with its own codes (see [Site Inventory](#site-inventory)). `SiteManager`'s methods read their arguments themselves and always reject, also when reading an argument throws (a getter, a `Proxy` trap: `InvalidArg`, `an argument threw while it was read: …`); `classifyWp` throws the same (see [Site Manager](#site-manager)).
 
 ```ts
@@ -870,6 +897,7 @@ main().catch(console.error);
 - **`config.rs`** — `ApvmConfig` JS object mapped to `apvm_config::Config`.
 - **`types.rs`** — All JS-compatible types: `JsBuildOutput`, `JsBuildEvent`, `JsBuildPhase`, etc.
 - **`progress.rs`** — Bridges `ProgressReporter` trait to a JS callback via `ThreadsafeFunction`.
+- **`abort.rs`** — Cancels a call when its `AbortSignal` aborts: adds the listener, and removes it before the promise settles.
 - **`error.rs`** — Converts `apvm_core::Error` to `napi::Error` with appropriate status codes.
 - **`sites_inventory.rs`** — `SiteInventory`, over `apvm_sites::inventory::io` (tracked loads, guarded saves, locked updates).
 - **`sites_types.rs`** / **`sites_input.rs`** — The inventory's JS records, and the strict reading of JS arguments into them.
@@ -904,6 +932,6 @@ npm run build:debug
 npm test
 ```
 
-Tests use [Vitest](https://vitest.dev/) and cover instance creation, token methods, project listing, build error handling, a full end-to-end build of WP Rocket, the cache, and the sites surface (`sites*.test.ts`: inventory, probe/list/status, lifecycle, install, `installBuild`, multisite, `runWp`) against hermetic fake sites ([`__tests__/sites-lab.ts`](../../__tests__/sites-lab.ts), at the repository root). [`__tests__/setup.ts`](../../__tests__/setup.ts) points `APVM_CACHE_DIR` and `APVM_INVENTORY` at temp paths for every file. Rust unit tests: `cargo test -p apvm-napi`.
+Tests use [Vitest](https://vitest.dev/) and cover instance creation, token methods, project listing, build error handling, a full end-to-end build of WP Rocket, time limits, cancelling (`abort.test.ts`), the cache, and the sites surface (`sites*.test.ts`: inventory, probe/list/status, lifecycle, install, `installBuild`, multisite, `runWp`) against hermetic fake sites ([`__tests__/sites-lab.ts`](../../__tests__/sites-lab.ts), at the repository root). [`__tests__/setup.ts`](../../__tests__/setup.ts) points `APVM_CACHE_DIR` and `APVM_INVENTORY` at temp paths for every file. Rust unit tests: `cargo test -p apvm-napi`.
 
 For full TypeScript type definitions, see [`index.d.ts`](../../index.d.ts) in the repository root.

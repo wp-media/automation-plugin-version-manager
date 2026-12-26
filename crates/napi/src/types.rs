@@ -20,7 +20,7 @@
 
 use std::time::Duration;
 
-use napi::bindgen_prelude::{Either, Null};
+use napi::bindgen_prelude::{Either, Null, Object};
 use napi_derive::napi;
 
 use crate::sites_input::{js_number, whole_number};
@@ -791,8 +791,9 @@ impl From<&apvm_core::BuildEvent> for JsBuildEvent {
 ///   (err, event) => console.log(err ?? event),
 /// );
 /// ```
-#[napi(object)]
-pub struct BuildOptions {
+// Never sent to JavaScript, and a `signal` cannot be.
+#[napi(object, object_to_js = false)]
+pub struct BuildOptions<'a> {
     /// The project to build.
     ///
     /// Must be a registered project name: `"backwpup"`, `"wp-rocket"`, or
@@ -926,6 +927,22 @@ pub struct BuildOptions {
     /// whole build: raise both for a step that needs longer. `null` is the
     /// default.
     pub step_timeout_ms: Option<Either<f64, Null>>,
+
+    /// Any `AbortSignal`: cancels the build when it aborts. The build's
+    /// processes are killed, its temporary workspace is removed, and the promise rejects with
+    /// `BuildCancelled`. An abort before the promise settles always does,
+    /// even once the zips were delivered: ignore those in `outputDir`. One
+    /// that already aborted rejects at once, starting nothing; a later abort
+    /// changes nothing. `signal.reason` is not used (`AbortSignal.timeout()`
+    /// is a `BuildCancelled` too: the build's own limit is `timeoutMs`). One
+    /// signal can cancel many builds. Another object rejects with
+    /// `InvalidArg`. `null` is absent.
+    // Spelled out: the name `AbortSignal` does not compile for a TypeScript
+    // caller with neither `@types/node` nor the DOM library.
+    #[napi(
+        ts_type = "{ readonly aborted: boolean, addEventListener(type: 'abort', listener: () => void, options?: { once?: boolean }): void, removeEventListener(type: 'abort', listener: () => void): void } | null"
+    )]
+    pub signal: Option<Either<Object<'a>, Null>>,
 }
 
 // =============================================================================
@@ -972,8 +989,9 @@ pub struct BuildOptions {
 ///   },
 /// );
 /// ```
-#[napi(object)]
-pub struct WarmOptions {
+// Never sent to JavaScript, and a `signal` cannot be.
+#[napi(object, object_to_js = false)]
+pub struct WarmOptions<'a> {
     /// The project to warm.
     ///
     /// Must be a registered project name: `"backwpup"`, `"wp-rocket"`, or
@@ -1043,6 +1061,16 @@ pub struct WarmOptions {
     /// `BuildOptions`' (default 1800000, 30 min); writing to the cache is
     /// one more step. `null` is the default.
     pub step_timeout_ms: Option<Either<f64, Null>>,
+
+    /// Any `AbortSignal`: cancels the warm when it aborts, as `BuildOptions`'. A cache write
+    /// under way ends on its own: what it stored is complete, or absent.
+    /// `null` is absent.
+    // Spelled out: the name `AbortSignal` does not compile for a TypeScript
+    // caller with neither `@types/node` nor the DOM library.
+    #[napi(
+        ts_type = "{ readonly aborted: boolean, addEventListener(type: 'abort', listener: () => void, options?: { once?: boolean }): void, removeEventListener(type: 'abort', listener: () => void): void } | null"
+    )]
+    pub signal: Option<Either<Object<'a>, Null>>,
 }
 
 /// The value of an option that may be `null`: `null` and absent are both

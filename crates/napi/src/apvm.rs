@@ -30,7 +30,7 @@ use crate::config::{ApvmConfig, resolve_config};
 use crate::error::{approval_hint, core_error_to_napi, core_js_error, limit_option};
 use crate::progress::JsProgressReporter;
 use crate::single_copy::ensure_single_copy;
-use crate::sites::{Rejection, SiteManager, spawn};
+use crate::sites::{Rejection, SiteManager, spawn_until};
 use crate::sites_install_build::{InstallBuild, install_build};
 use crate::teardown;
 use crate::types::{
@@ -479,8 +479,9 @@ impl Apvm {
     ///   `includeUncommitted: true` comes without `repoPath`, or
     ///   `fromRepo` is invalid, beside `repoPath`, beside a `release:`
     ///   `gitRef`, missing or hidden from the token, the project's own
-    ///   repository or not the project's code, or `timeoutMs` or
-    ///   `stepTimeoutMs` is not a whole number from 1 to 86400000
+    ///   repository or not the project's code, `timeoutMs` or
+    ///   `stepTimeoutMs` is not a whole number from 1 to 86400000, or
+    ///   `signal` is not an `AbortSignal`
     /// - `ForkNotApproved` for an unapproved fork PR (nothing cloned or
     ///   run), with `err.prNumber`, `err.headRepo`, `err.headLabel` and
     ///   `err.commit` (each `null` when unknown): retry with
@@ -506,6 +507,8 @@ impl Apvm {
     ///   default 1 hour; `stepTimeoutMs`, default 30 minutes), with
     ///   `err.timeoutMs` (the limit) and `err.step` (the step's name; `null`
     ///   for the limit of the whole build)
+    /// - `BuildCancelled` for a build whose `signal` aborted before the
+    ///   promise settled
     /// - `GenericFailure` for git, build, or I/O errors
     ///
     /// # TypeScript
@@ -542,12 +545,13 @@ impl Apvm {
     pub fn build<'env>(
         &self,
         env: &'env Env,
-        options: BuildOptions,
+        options: BuildOptions<'_>,
         on_progress: Option<ThreadsafeFunction<JsBuildEvent>>,
     ) -> napi::Result<PromiseRaw<'env, JsBuildOutput>> {
         let apvm = Arc::clone(&self.inner);
+        let signal = given(options.signal);
         let work = build_request(options).map(|request| run_build(apvm, request, on_progress));
-        spawn(env, work)
+        spawn_until(env, signal, work)
     }
 
     /// Warm the artifact cache for a project without producing any output.
@@ -571,8 +575,9 @@ impl Apvm {
     ///
     /// (Rejects) as `build()`: `InvalidArg` (unknown project, private repo
     /// without a token, both fork approvals, a time limit out of range, a
-    /// `fromRepo`: builds from another repository are never cached),
-    /// `BuildTimedOut` at a time limit, `GenericFailure` for git,
+    /// `signal` that is not an `AbortSignal`, a `fromRepo`: builds from
+    /// another repository are never cached), `BuildTimedOut` at a time limit,
+    /// `BuildCancelled` when its `signal` aborted, `GenericFailure` for git,
     /// build, or I/O errors, and for a fork PR not owned by the project
     /// repository's owner, whatever its approval options (such builds are
     /// never cached, so there is nothing to warm).
@@ -606,12 +611,13 @@ impl Apvm {
     pub fn warm_cache<'env>(
         &self,
         env: &'env Env,
-        options: WarmOptions,
+        options: WarmOptions<'_>,
         on_progress: Option<ThreadsafeFunction<JsBuildEvent>>,
     ) -> napi::Result<PromiseRaw<'env, JsBuildOutput>> {
         let apvm = Arc::clone(&self.inner);
+        let signal = given(options.signal);
         let work = warm_request(options).map(|request| run_warm(apvm, request, on_progress));
-        spawn(env, work)
+        spawn_until(env, signal, work)
     }
 
     /// Build a project from a pull request number.
@@ -674,6 +680,7 @@ impl Apvm {
                 from_repo: None,
                 timeout_ms: None,
                 step_timeout_ms: None,
+                signal: None,
             },
             on_progress,
         )
@@ -731,6 +738,7 @@ impl Apvm {
                 from_repo: None,
                 timeout_ms: None,
                 step_timeout_ms: None,
+                signal: None,
             },
             on_progress,
         )
@@ -788,6 +796,7 @@ impl Apvm {
                 from_repo: None,
                 timeout_ms: None,
                 step_timeout_ms: None,
+                signal: None,
             },
             on_progress,
         )
@@ -845,6 +854,7 @@ impl Apvm {
                 from_repo: None,
                 timeout_ms: None,
                 step_timeout_ms: None,
+                signal: None,
             },
             on_progress,
         )
@@ -916,6 +926,7 @@ impl Apvm {
                 from_repo: None,
                 timeout_ms: None,
                 step_timeout_ms: None,
+                signal: None,
             },
             on_progress,
         )
@@ -995,6 +1006,7 @@ impl Apvm {
                 from_repo: None,
                 timeout_ms: None,
                 step_timeout_ms: None,
+                signal: None,
             },
             on_progress,
         )
@@ -1005,7 +1017,8 @@ impl Apvm {
 /// overrides, the fork approval ([`fork_approval`]), then the local
 /// repository and the other GitHub repository ([`build_sources`], which
 /// `installBuild()` shares, so both refuse in the same order), last the time
-/// limits ([`build_limits`]).
+/// limits ([`build_limits`]). Its `signal` is for the caller
+/// ([`spawn_until`]).
 ///
 /// # Arguments
 ///
@@ -1017,7 +1030,7 @@ impl Apvm {
 /// relative `repoPath`, `includeUncommitted: true` without `repoPath`, an
 /// invalid `fromRepo`, `fromRepo` with `repoPath`, `fromRepo` with a
 /// `release:` `gitRef`, or a time limit out of range.
-fn build_request(options: BuildOptions) -> Result<apvm_core::BuildRequest, String> {
+fn build_request(options: BuildOptions<'_>) -> Result<apvm_core::BuildRequest, String> {
     let approval = fork_approval(
         given(options.approved_fork_commit),
         given(options.trust_fork),
@@ -1043,7 +1056,8 @@ fn build_request(options: BuildOptions) -> Result<apvm_core::BuildRequest, Strin
 
 /// The core warm request of `options`. There is intentionally no output
 /// directory and no cache-bypass knob — warming always delivers nothing
-/// and consults + populates the cache.
+/// and consults + populates the cache. Its `signal` is for the caller
+/// ([`spawn_until`]).
 ///
 /// # Arguments
 ///
@@ -1054,7 +1068,7 @@ fn build_request(options: BuildOptions) -> Result<apvm_core::BuildRequest, Strin
 /// The message of an `InvalidArg` rejection: both fork approvals, a
 /// `fromRepo` (not `null`): such builds are never cached, or a time limit out
 /// of range.
-fn warm_request(options: WarmOptions) -> Result<apvm_core::WarmRequest, String> {
+fn warm_request(options: WarmOptions<'_>) -> Result<apvm_core::WarmRequest, String> {
     if given(options.from_repo).is_some() {
         return Err(FROM_REPO_WARM.to_string());
     }
@@ -1194,7 +1208,7 @@ mod tests {
     use super::*;
 
     /// Build options for `pr:7` with these fork approvals.
-    fn build_options(commit: Option<&str>, trust: Option<bool>) -> BuildOptions {
+    fn build_options(commit: Option<&str>, trust: Option<bool>) -> BuildOptions<'static> {
         BuildOptions {
             project: "wp-rocket".to_string(),
             git_ref: "pr:7".to_string(),
@@ -1209,11 +1223,12 @@ mod tests {
             from_repo: None,
             timeout_ms: None,
             step_timeout_ms: None,
+            signal: None,
         }
     }
 
     /// Warm options for `pr:7` with these fork approvals.
-    fn warm_options(commit: Option<&str>, trust: Option<bool>) -> WarmOptions {
+    fn warm_options(commit: Option<&str>, trust: Option<bool>) -> WarmOptions<'static> {
         WarmOptions {
             project: "wp-rocket".to_string(),
             git_ref: "pr:7".to_string(),
@@ -1224,6 +1239,7 @@ mod tests {
             from_repo: None,
             timeout_ms: None,
             step_timeout_ms: None,
+            signal: None,
         }
     }
 
