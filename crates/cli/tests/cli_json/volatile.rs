@@ -76,7 +76,7 @@ pub fn named(text: &str, account: &Account) -> String {
         };
         named.push(match value {
             Some(name) => with_value(line, name),
-            None => random_named(&copies_named(&times_named(line))),
+            None => uid_named(&random_named(&copies_named(&times_named(line))), account),
         });
         at += 1;
     }
@@ -248,6 +248,15 @@ fn random_named(line: &str) -> String {
     })
 }
 
+/// `line` with the account's own number as `<UID>` in the description of a
+/// lock (`held by 'a@b' (uid 501, …)`).
+fn uid_named(line: &str, account: &Account) -> String {
+    [",", ")"].iter().fold(line.to_string(), |line, end| {
+        let uid = format!("uid {}{end}", account.user.id);
+        line.replace(&uid, &format!("uid <UID>{end}"))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -305,6 +314,10 @@ mod tests {
                 "\"/c/apvm.db.corrupt-1766700000000\"",
                 "\"/c/apvm.db.corrupt-<MS>\"",
             ),
+            (
+                "held by 'a@b' (uid 501, pid 501), a file (owned by uid 501)",
+                "held by 'a@b' (uid <UID>, pid 501), a file (owned by uid <UID>)",
+            ),
         ] {
             assert_eq!(seen(text), expected);
         }
@@ -329,6 +342,7 @@ mod tests {
             "  \"name\": \"me\",",
             "  \"groups\": []",
             "  \"groups\": [\n    \"all\"\n  ]",
+            "held by ? (uid 0), held by ? (uid 5011), (gid 501)",
             // No offset, or the wrong separators.
             "2026-12-26T04:51:37",
             "2026-12-26T04:51:37.123 +00:00",

@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "changed": [
+    "url",
+    "timeout",
+    "groups"
+  ],
+  "site": {
+    "id": "shop",
+    "server": "qa",
+    "path": "/srv/shop",
+    "command_timeout_secs": 90,
+    "groups": [
+      "all",
+      "first",
+      "second"
+    ]
+  },
+  "joined": [
+    "second",
+    "first"
+  ]
+}

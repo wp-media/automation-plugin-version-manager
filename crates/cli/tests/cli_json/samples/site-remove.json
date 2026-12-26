@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "removed": {
+    "site": "shop",
+    "groups": [
+      "all"
+    ]
+  }
+}

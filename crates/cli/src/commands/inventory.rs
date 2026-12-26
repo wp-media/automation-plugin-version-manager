@@ -1201,6 +1201,23 @@ impl Recorder {
         self.notices.append(&mut console.notices);
         result
     }
+
+    /// The one `--json` document on the output: a second one, or text next
+    /// to it, does not parse.
+    #[track_caller]
+    pub fn document(&self) -> Value {
+        serde_json::from_str(&self.out)
+            .unwrap_or_else(|error| panic!("not one document ({error}):\n{}", self.out))
+    }
+
+    /// The kinds of the [`Recorder::document`]'s `notices`, in order.
+    #[track_caller]
+    pub fn notice_kinds(&self) -> Vec<String> {
+        let notices = self.document()["notices"].take();
+        let notices = notices.as_array().cloned().unwrap_or_default();
+        let kind = |note: &Value| note["kind"].as_str().expect("a kind").to_string();
+        notices.iter().map(kind).collect()
+    }
 }
 
 #[cfg(test)]

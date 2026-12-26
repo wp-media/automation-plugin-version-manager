@@ -191,7 +191,8 @@ group edit   {changed: [field], added: [id], removed: [id], group}
 group remove {removed: {group: id, sites: [id]}}                 sites: those it listed (they stay)
              changed: names as `--unset` (`TableField::name`), then `groups` (site), `sites` first (group)
              add not saved: the record asked for; joined, and its groups or sites: []
-             unlock: holder is the lock shown (no_lock: null; changed: the current one, null if unread)
+             unlock: holder is the lock shown (no_lock: null; changed, and not_ours after a replacement: the entry there now,
+                     null if unread, the one shown in lock_holder)
 
 skill install   {ok, scope: "project"|"global", version, files: [{path, bytes}],
                  targets: [{target: "claude"|"agents", path, outcome: "installed"|"failed", error: str|null}]}
@@ -426,8 +427,8 @@ Done: §5, in `tests/cli_json/`. What later phases need:
 
 ### J4.4 — `site unlock`
 - **Files:** `site/unlock.rs`, `site/unlock/tests.rs`, `commands/site.rs` (`json()`), `tests/cli_json/site.rs`.
-- **Do:** with `--json`, the holder goes to stderr before the question, and into a `lock_holder` notice when the command ends without a `holder` field (`confirmation_required`, `aborted`, a failed removal) or with another holder in it (`changed`). `changed` and `not_ours` print `ok: false` and return the existing `NotDone` (`site_locked`, exit 1).
-- **One document per run:** only `changed` and `not_ours` (`NotDone`) are already reported. A failed SSH or lock command, or no terminal, gets the caller's error document, which needs the `lock_holder` notice.
+- **Do:** with `--json`, the holder goes to stderr before the question, and into a `lock_holder` notice when the command ends without a `holder` field (`confirmation_required`, `aborted`, a failed removal) or with another holder in it (`changed`, and `not_ours` when the lock was replaced since it was shown). `changed` and `not_ours` print `ok: false` and return the existing `NotDone` (`site_locked`, exit 1).
+- **One document per run:** only `changed` and `not_ours` (`NotDone`) are already reported. A failed SSH or lock command, or no terminal, gets the caller's error document, which needs the `lock_holder` notice. The lock may be gone then: the connection can drop right after the removal.
 - **Tests:** all five outcomes, declined, no terminal.
 
 ### J4.5 — `group add|edit|remove`

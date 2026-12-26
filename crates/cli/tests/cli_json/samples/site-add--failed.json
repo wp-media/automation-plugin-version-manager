@@ -1,0 +1,38 @@
+{
+  "schema": 1,
+  "ok": false,
+  "added": false,
+  "site": {
+    "id": "new",
+    "server": "lab",
+    "path": "<LAB>/bin",
+    "groups": []
+  },
+  "joined": [],
+  "test": {
+    "site": "new",
+    "server": "lab",
+    "destination": "deploy@lab.test",
+    "ok": false,
+    "host_keys": {
+      "recorded": [],
+      "not_saved": false,
+      "refused_certificate": null
+    },
+    "probe": null,
+    "error": {
+      "code": "not_wordpress",
+      "message": "the plugins directory '<LAB>/bin/wp-content/plugins' does not exist (if this WordPress keeps its plugins elsewhere, WP_PLUGIN_DIR, pin the site's plugins_dir to that directory)",
+      "problems": [],
+      "remedies": [
+        "check the site's WordPress root: pass --path <WP_ROOT>"
+      ]
+    }
+  },
+  "notices": [
+    {
+      "kind": "hint",
+      "message": "fix the problem and add it again, or pass --no-test to save it without testing"
+    }
+  ]
+}

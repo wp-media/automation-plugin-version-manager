@@ -168,6 +168,132 @@ fn a_new_host_key_is_trusted_only_with_the_flag_and_then_recorded() {
     );
 }
 
+/// The `add` commands of a server and of a site `new` that record a new host
+/// key, with `--json`.
+fn adds_trusting_a_key(lab: &Lab) -> [Vec<String>; 2] {
+    let root = lab.text("site");
+    [
+        &["server", "add", "new", "--host", "lab.test"][..],
+        &["site", "add", "new", "--server", "lab", "--path", &root],
+    ]
+    .map(|command| {
+        let flags = ["--trust-new-host-key", "--json"];
+        let args = command.iter().chain(&flags);
+        args.map(ToString::to_string).collect()
+    })
+}
+
+/// Require that `out` failed with `code` in one `error` document that says
+/// that ssh recorded the lab's key, which it did; its notice kinds.
+#[track_caller]
+fn assert_key_told(lab: &Lab, out: &std::process::Output, code: &str) -> Vec<String> {
+    assert_exit(out, 1);
+    let doc = json(out);
+    assert_eq!(doc["error"]["code"], code, "{doc}");
+    assert_eq!(doc.get("added"), None, "{doc}");
+    let known = lab.text("known_hosts");
+    assert!(fs::read_to_string(&known).is_ok_and(|text| text.starts_with("lab.test ")));
+    let notices = doc["notices"].as_array().expect("notices");
+    let told: Vec<&serde_json::Value> = notices
+        .iter()
+        .filter(|note| note["kind"] == "host_key_trusted")
+        .collect();
+    let message = format!("trusted the new key of lab.test and recorded it in {known}");
+    assert_eq!(
+        told,
+        [&serde_json::json!({"kind": "host_key_trusted", "message": message})]
+    );
+    let kinds = notices.iter().filter_map(|note| note["kind"].as_str());
+    kinds.map(ToString::to_string).collect()
+}
+
+#[test]
+fn a_recorded_host_key_is_told_when_the_save_after_a_passed_test_is_refused() {
+    let Some(lab) = Lab::new() else { return };
+    lab.ssh_config("ssh_config", "#fake-ssh: host-key new\n");
+    // An ssh during which another process adds a server and a site `new`.
+    let taken = r#", {"id": "new", "host": "theirs.test"}"#;
+    let sites = [lab.site_json("lab", "site"), lab.site_json("new", "theirs")].join(", ");
+    lab.write_inventory(taken, &sites);
+    fs::write(lab.path("taken.json"), lab.inventory_text()).expect("their inventory");
+    let ssh = lab.path("overtaken-ssh");
+    let script = format!(
+        "#!/bin/sh\ncp '{}' '{}'\nexec '{}' \"$@\"\n",
+        lab.text("taken.json"),
+        lab.sandbox.inventory_file().display(),
+        lab::fake("fake-ssh").display()
+    );
+    fs::write(&ssh, script).expect("script");
+    set_mode(&ssh, 0o700);
+
+    for args in adds_trusting_a_key(&lab) {
+        lab.inventory("");
+        let fake = lab::fake("fake-ssh").display().to_string();
+        let ours = lab
+            .inventory_text()
+            .replace(&fake, &lab.text("overtaken-ssh"));
+        fs::write(lab.sandbox.inventory_file(), ours).expect("our inventory");
+        fs::remove_file(lab.path("known_hosts")).ok();
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = lab.run(&args);
+        let kinds = assert_key_told(&lab, &out, "invalid_input");
+        assert_eq!(kinds, ["host_key_trusted", "hint"], "{args:?}");
+        // The document has no report, so stderr tells the key too.
+        assert!(
+            stderr(&out).contains("trusted the new key of lab.test"),
+            "{}",
+            stderr(&out)
+        );
+        assert!(
+            lab.inventory_text().contains("theirs"),
+            "their edit is kept"
+        );
+    }
+}
+
+#[test]
+fn a_recorded_host_key_is_told_when_the_question_after_a_failed_test_fails() {
+    let Some(lab) = Lab::new() else { return };
+    lab.ssh_config(
+        "ssh_config",
+        "#fake-ssh: host-key new\n#fake-ssh: fail refused\n",
+    );
+    // A terminal to answer on, but a stderr where no question can be shown.
+    let terminal = fs::File::options()
+        .read(true)
+        .write(true)
+        .open("/dev/ptmx")
+        .expect("a pseudo-terminal");
+    // On Linux it is one; a skip there would hide that nothing was tested.
+    let usable = std::io::IsTerminal::is_terminal(&terminal);
+    assert!(
+        usable || !cfg!(target_os = "linux"),
+        "/dev/ptmx is not a terminal"
+    );
+    if !usable {
+        eprintln!("skipped: /dev/ptmx is not a terminal here");
+        return;
+    }
+    let before = lab.inventory_text();
+    for args in adds_trusting_a_key(&lab) {
+        fs::remove_file(lab.path("known_hosts")).ok();
+        let (_, unread) = std::io::pipe().expect("pipe");
+        let out = common::spawn_retrying_busy(|| {
+            let mut run = lab.sandbox.command_for(Path::new(common::APVM));
+            run.args(&args)
+                .stdin(terminal.try_clone()?)
+                .stdout(std::process::Stdio::piped())
+                .stderr(unread.try_clone()?)
+                .spawn()
+        })
+        .and_then(std::process::Child::wait_with_output)
+        .expect("apvm runs");
+        let kinds = assert_key_told(&lab, &out, "confirmation_required");
+        assert_eq!(kinds, ["host_key_trusted"], "{args:?}");
+        assert_eq!(lab.inventory_text(), before, "nothing written");
+    }
+}
+
 // ── server add ───────────────────────────────────────────────────────────
 
 #[test]
@@ -2784,4 +2910,48 @@ fn site_unlock_shows_the_holder_and_removes_only_that_lock() {
     let out = lab.run(&["site", "unlock", "ghost", "-y"]);
     assert_exit(&out, 1);
     assert!(stderr(&out).contains("'ghost'"), "{}", stderr(&out));
+}
+
+#[test]
+fn site_unlock_with_json_needs_yes_without_a_terminal_and_tells_how_it_ended() {
+    let Some(lab) = Lab::new() else { return };
+    lab.lifecycle_site("akismet active\n");
+    let lock = lab.lock_dir();
+    fs::create_dir(&lock).expect("lock");
+    let holder = "token=0123456789abcdef0123456789abcdef\nby=qa@laptop\npid=42\n";
+    fs::write(lock.join("holder"), holder).expect("holder");
+    let unlock = ["site", "unlock", "lab", "--json"];
+    // Nobody to ask: refused, and the lock is still there.
+    let out = lab.run(&unlock);
+    assert_exit(&out, 1);
+    let doc = json(&out);
+    assert_eq!(doc["error"]["code"], "confirmation_required");
+    let held = format!("held by 'qa@laptop' (uid {}, pid 42)", id("-u"));
+    assert_eq!(
+        doc["notices"],
+        serde_json::json!([{"kind": "lock_holder", "message": held}])
+    );
+    assert_eq!(
+        fs::read_to_string(lock.join("holder")).expect("kept"),
+        holder
+    );
+    // The server cannot be reached: no lock was read, so none is told.
+    lab.ssh_config("ssh_config", "#fake-ssh: fail refused\n");
+    let out = lab.run(&[&unlock[..], &["-y"]].concat());
+    assert_exit(&out, 1);
+    let doc = json(&out);
+    assert_eq!(doc["error"]["code"], "ssh_unreachable");
+    assert_eq!(doc.get("notices"), None, "{doc}");
+    assert!(lock.join("holder").exists());
+    // Confirmed: removed, with stderr showing whose it was.
+    lab.ssh_config("ssh_config", "");
+    let out = lab.run(&[&unlock[..], &["-y"]].concat());
+    assert_exit(&out, 0);
+    assert_eq!(
+        json(&out),
+        serde_json::json!({"schema": 1, "ok": true, "site": "lab", "outcome": "removed",
+            "holder": held})
+    );
+    assert_eq!(stderr(&out), format!("Site 'lab' is locked: {held}.\n"));
+    assert!(!lock.exists());
 }

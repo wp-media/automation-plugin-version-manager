@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "ok": true,
+  "added": true,
+  "site": {
+    "id": "new",
+    "server": "qa",
+    "path": "/srv/new",
+    "groups": []
+  },
+  "joined": [],
+  "test": null
+}
