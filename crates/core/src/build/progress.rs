@@ -228,7 +228,12 @@ pub enum BuildEvent {
 ///
 /// Phases represent major stages in the build lifecycle. Each phase
 /// contains zero or more steps (individual commands or operations).
+///
+/// `#[non_exhaustive]`: a new phase is no breaking change, so a `match` in
+/// another crate needs a `_` arm. [`BuildPhase::ALL`] lists the phases for code
+/// that must handle each one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum BuildPhase {
     /// Pre-clone verification of GitHub references (PR existence, etc.).
     ///
@@ -239,6 +244,10 @@ pub enum BuildPhase {
     ///
     /// Runs before cloning; a cache hit can skip the clone/build entirely.
     Cache,
+    /// Waiting for another build that is already making the same artifacts.
+    ///
+    /// No build reports this phase yet.
+    WaitForBuild,
     /// Downloading pre-built assets from a GitHub Release.
     ///
     /// This phase replaces the entire clone → build pipeline when a release
@@ -264,11 +273,35 @@ pub enum BuildPhase {
     CollectArtifacts,
 }
 
+impl BuildPhase {
+    /// Every phase, in declaration order.
+    ///
+    /// For code outside this crate, where the compiler does not point out a
+    /// phase that a `match` leaves to its `_` arm. A slice, so that its type
+    /// stays the same when a phase is added.
+    pub const ALL: &[Self] = &[
+        Self::Preflight,
+        Self::Cache,
+        Self::WaitForBuild,
+        Self::ReleaseDownload,
+        Self::Clone,
+        Self::Checkout,
+        Self::DependencyCheck,
+        Self::PreBuild,
+        Self::Setup,
+        Self::Build,
+        Self::BuildHook,
+        Self::PostBuild,
+        Self::CollectArtifacts,
+    ];
+}
+
 impl std::fmt::Display for BuildPhase {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Preflight => write!(f, "Verifying reference"),
             Self::Cache => write!(f, "Checking cache"),
+            Self::WaitForBuild => write!(f, "Waiting for another build"),
             Self::ReleaseDownload => write!(f, "Downloading release assets"),
             Self::Clone => write!(f, "Cloning repository"),
             Self::Checkout => write!(f, "Checking out ref"),
@@ -417,12 +450,50 @@ mod tests {
     fn test_build_phase_display() {
         assert_eq!(BuildPhase::Preflight.to_string(), "Verifying reference");
         assert_eq!(BuildPhase::Cache.to_string(), "Checking cache");
+        assert_eq!(
+            BuildPhase::WaitForBuild.to_string(),
+            "Waiting for another build"
+        );
         assert_eq!(BuildPhase::Clone.to_string(), "Cloning repository");
         assert_eq!(BuildPhase::Build.to_string(), "Building");
         assert_eq!(
             BuildPhase::CollectArtifacts.to_string(),
             "Collecting artifacts"
         );
+    }
+
+    #[test]
+    fn all_lists_every_build_phase_in_declaration_order() {
+        // The list and a `match` without `_` come from the same names: a new
+        // phase does not compile until it is named here, and once named it
+        // must be in `ALL` too.
+        macro_rules! every_phase {
+            ($($phase:ident),+ $(,)?) => {{
+                let _exhaustive = |phase: BuildPhase| match phase {
+                    $(BuildPhase::$phase => (),)+
+                };
+                [$(BuildPhase::$phase),+]
+            }};
+        }
+        let every = every_phase!(
+            Preflight,
+            Cache,
+            WaitForBuild,
+            ReleaseDownload,
+            Clone,
+            Checkout,
+            DependencyCheck,
+            PreBuild,
+            Setup,
+            Build,
+            BuildHook,
+            PostBuild,
+            CollectArtifacts,
+        );
+        assert_eq!(BuildPhase::ALL, every);
+        for (position, phase) in BuildPhase::ALL.iter().enumerate() {
+            assert_eq!(*phase as usize, position, "{phase:?} is out of order");
+        }
     }
 
     #[test]

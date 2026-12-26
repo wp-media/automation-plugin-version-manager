@@ -47,11 +47,15 @@ use crate::sites_input::{js_number, whole_number};
 /// }
 /// ```
 #[napi(string_enum)]
+#[derive(Debug)]
 pub enum JsBuildPhase {
     /// Pre-clone verification of GitHub references (PR existence, etc.).
     Preflight,
     /// Consulting the artifact cache for a prior build of the resolved commit.
     Cache,
+    /// Waiting for another build that is already making the same artifacts.
+    /// No build reports this phase yet.
+    WaitForBuild,
     /// Downloading pre-built assets from a GitHub Release.
     ReleaseDownload,
     /// Cloning the git repository.
@@ -75,10 +79,17 @@ pub enum JsBuildPhase {
 }
 
 impl From<apvm_core::BuildPhase> for JsBuildPhase {
+    /// The member with the phase's name.
+    ///
+    /// `BuildPhase` is `#[non_exhaustive]`, so the compiler demands the `_`
+    /// arm and does not notice a phase without an arm of its own. The test
+    /// `every_build_phase_maps_to_its_namesake` does, so `_` is never reached;
+    /// it gives `Build`, the least wrong answer for a phase of a build.
     fn from(phase: apvm_core::BuildPhase) -> Self {
         match phase {
             apvm_core::BuildPhase::Preflight => Self::Preflight,
             apvm_core::BuildPhase::Cache => Self::Cache,
+            apvm_core::BuildPhase::WaitForBuild => Self::WaitForBuild,
             apvm_core::BuildPhase::ReleaseDownload => Self::ReleaseDownload,
             apvm_core::BuildPhase::Clone => Self::Clone,
             apvm_core::BuildPhase::Checkout => Self::Checkout,
@@ -89,6 +100,7 @@ impl From<apvm_core::BuildPhase> for JsBuildPhase {
             apvm_core::BuildPhase::BuildHook => Self::BuildHook,
             apvm_core::BuildPhase::PostBuild => Self::PostBuild,
             apvm_core::BuildPhase::CollectArtifacts => Self::CollectArtifacts,
+            _ => Self::Build,
         }
     }
 }
@@ -1764,29 +1776,12 @@ mod tests {
 
     #[test]
     fn every_build_phase_maps_to_its_namesake() {
-        // A swapped arm would hand JS consumers the wrong phase.
-        macro_rules! same {
-            ($($phase:ident),+) => {$(
-                assert!(
-                    matches!(JsBuildPhase::from(BuildPhase::$phase), JsBuildPhase::$phase),
-                    stringify!($phase)
-                );
-            )+};
+        // A swapped arm, or a phase left to the `_` arm, would hand JS
+        // consumers the wrong phase. The compiler reports neither.
+        for phase in BuildPhase::ALL {
+            let js = JsBuildPhase::from(*phase);
+            assert_eq!(format!("{js:?}"), format!("{phase:?}"));
         }
-        same!(
-            Preflight,
-            Cache,
-            ReleaseDownload,
-            Clone,
-            Checkout,
-            DependencyCheck,
-            PreBuild,
-            Setup,
-            Build,
-            BuildHook,
-            PostBuild,
-            CollectArtifacts
-        );
     }
 
     #[test]
