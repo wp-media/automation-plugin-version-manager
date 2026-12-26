@@ -864,7 +864,7 @@ impl Note {
 ///   Any other text is a bug: a debug build panics, a release build
 ///   returns it as is, without the notices.
 /// * `notices` - What to add
-fn with_notices<'a>(document: &'a str, notices: &[Note]) -> Cow<'a, str> {
+pub fn with_notices<'a>(document: &'a str, notices: &[Note]) -> Cow<'a, str> {
     /// How every [`json_document`] ends: its last field's line, then this.
     const END: &str = "\n}\n";
     debug_assert!(document.ends_with(END), "not a json_document: {document}");

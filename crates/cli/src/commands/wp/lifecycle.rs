@@ -16,7 +16,7 @@
 //!           ─ Engine::bind (builds `install <PLUGIN> <GIT_REF>`'s packages)
 //!           ─ a reason the confirmed plan lacked (unless -y) ─ ask again (same rules)
 //!           ─ Engine::apply
-//! Reported  ─ result (text or --json) + the OPcache note after file changes (text only)
+//! Reported  ─ result (text or --json) + the OPcache note after file changes
 //!           ─ exit 0 when every item is done / no-op / skipped, else 1
 //! ```
 //!
@@ -55,7 +55,7 @@ use super::install::json::{BuildRecord, InstallFields};
 use super::list::{Context, finish_log, note_targets, start_log, warn_targets};
 use super::render::ProgressRenderer;
 use crate::commands::inventory::{
-    ABORTED, Console, Failure, FlagMap, Terminal, confirm_change, load, name_flags,
+    ABORTED, Console, Failure, FlagMap, HINT, Terminal, confirm_change, load, name_flags,
     name_target_flags, print_json_failure,
 };
 
@@ -816,15 +816,19 @@ fn report(
             }
         }
         Finish::Applied(report, plan) => {
+            let opcache = text::opcache_note(&report);
             if json {
                 let document = json::result_document(&report, &plan, warnings, log, install())?;
                 note_advice(&text::result_advice(&report, log), console);
+                if let Some(note) = opcache {
+                    console.note_once(HINT, note.trim_end());
+                }
                 console.show(&document, true);
             } else {
                 console.print(&format!("\n{}", text::result_text(&report, &plan, log)));
-            }
-            if let Some(note) = text::opcache_note(&report, json) {
-                console.print(note);
+                if let Some(note) = opcache {
+                    console.print(note);
+                }
             }
             if let Some((message, code)) = text::not_done(&report) {
                 return Err(Failure::NotDone {

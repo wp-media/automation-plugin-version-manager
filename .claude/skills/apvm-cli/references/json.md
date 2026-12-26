@@ -27,7 +27,8 @@ of the inventory's reads.
   the ones you do not know.
 - stderr keeps the progress, questions, warnings and `Error: …` lines. Do not
   parse it: the document has everything but progress, the questions with the
-  plan shown before them, and the "update available" notice.
+  plan shown before them, and the "update available" notice. Logs asked for
+  with `RUST_LOG` also go to stderr and are no part of the document.
 - Exit statuses are those of the text output, except that a reader that closes
   stdout or stderr never changes them (no `141`).
 - `null` means unknown or not applicable. The documents below always have
@@ -90,9 +91,11 @@ aborted  {operation, aborted: true, ok: true}
 ```
 
 - `error`: the command failed or was refused before it had a result to report.
-  `location` names the flag or argument, or the place in a file; `problems` may
-  be empty. What to do is in `message` or a [`hint`](#notices); for connection
-  tests in `error.remedies`.
+  `location` names the flag or argument, or the place in a file, and is `""` for
+  a problem of the whole (nothing selected, a file too large); `problems` may
+  be empty. What to do is in `message` or a [`hint`](#notices) (for refused
+  arguments the tips and the usage, except with `config`); for connection tests
+  in `error.remedies`.
 - `aborted`: you declined a question; nothing changed, exit 0. `operation` is
   `cache clear`, `server remove`, `site remove`, `site unlock`, `group remove`
   or `uninstall`; for `wp` commands the bare name (`install`, `run`), with
@@ -130,7 +133,7 @@ The key is absent when there are none.
 
 | Kind | From | Says |
 |---|---|---|
-| `hint` | any | what to do next: a remedy, `advice: …`, `diagnose: …`, `recover: …` |
+| `hint` | any | what to do next: a remedy, `advice: …`, `diagnose: …`, `recover: …`, the [OPcache](sites.md#opcache) `Note: …` once plugin files changed |
 | `version_ignored` | `build`, `wp install` | `--ver` has no effect for this plugin |
 | `variants_ignored`, `output_ignored` | `build` | `--variants` or the output directory has no effect |
 | `build` | `build`, `wp install` | a warning of the build or of its cache |
@@ -264,7 +267,7 @@ The records below are the ones `show` prints (`server`, `site`, `group`).
 server add       {ok, added: bool, server, test: <item of `server test`>|null}
 server edit      {changed: [field], server}
 server remove    {removed: {server: id, sites: [id], groups: [id]}}
-server defaults  {defaults, changed: [field] (only after a change)}
+server defaults  {defaults, changed: [field]} after a change, {defaults, built_in} else
 site add         {ok, added: bool, site, joined: [group id], test: <item of `site test`>|null}
 site edit        {changed: [field], site, joined: [group id]}
 site remove      {removed: {site: id, groups: [id]}}

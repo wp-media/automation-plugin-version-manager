@@ -18,6 +18,12 @@
       "items": [
         {
           "plugin": "alpha",
+          "before": {
+            "status": "absent",
+            "version": null,
+            "variant": null,
+            "variant_known": null
+          },
           "outcome": "done",
           "code": null,
           "message": null,
@@ -82,6 +88,12 @@
         },
         {
           "plugin": "imagify",
+          "before": {
+            "status": "absent",
+            "version": null,
+            "variant": null,
+            "variant_known": null
+          },
           "outcome": "done",
           "code": null,
           "message": null,
@@ -227,6 +239,10 @@
     {
       "kind": "build",
       "message": "Overrode imagify.php version 1.2.3 → 1.0 (Version: header, IMAGIFY_VERSION) to match the requested --ver"
+    },
+    {
+      "kind": "hint",
+      "message": "Note: if PHP-FPM on these servers runs OPcache without timestamp checks (opcache.validate_timestamps=0), reload PHP-FPM to serve the new plugin code."
     }
   ]
 }

@@ -692,14 +692,13 @@ pub fn dry_run_footer(confirmation: Option<&Confirmation>) -> String {
 }
 
 /// The OPcache note (plan §6.4, D24): once per run, only after a run that
-/// changed plugin files, never with `--json` (its `files_changed` says it).
+/// changed plugin files. With `--json` it is a [`HINT`].
 ///
 /// # Arguments
 ///
 /// * `report` - What happened
-/// * `json` - `--json`
-pub fn opcache_note(report: &Report, json: bool) -> Option<&'static str> {
-    (!json && report.files_changed()).then_some(OPCACHE_NOTE)
+pub fn opcache_note(report: &Report) -> Option<&'static str> {
+    report.files_changed().then_some(OPCACHE_NOTE)
 }
 
 /// What is not done: `None` when every item succeeded and no site failed,

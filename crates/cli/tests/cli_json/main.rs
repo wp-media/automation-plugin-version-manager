@@ -11,7 +11,9 @@
 //!
 //! To add or change a document: edit the group's `ROWS`, then
 //! [`HOW_TO_WRITE`]. What changes from run to run gets a name instead
-//! ([`Scene::named`]).
+//! ([`Scene::named`]). A command's main sample shows the full document, never
+//! the empty case (a cache with builds, not `report: null`): that one is a
+//! second sample, with a `case`.
 //!
 //! Nothing here needs a network or touches the real home: every run has a
 //! throwaway one ([`common::Sandbox`]).
@@ -178,7 +180,7 @@ fn orphans() -> Vec<String> {
     let expected: BTreeSet<String> = rows
         .filter_map(|row| match row.proof {
             Proof::Runs(samples) => Some((row.command, samples)),
-            _ => None,
+            Proof::Exempt { .. } => None,
         })
         .flat_map(|(command, samples)| {
             samples
@@ -193,16 +195,6 @@ fn orphans() -> Vec<String> {
         .filter(|name| !expected.contains(name))
         .map(|name| format!("tests/cli_json/samples/{name} belongs to no sample: delete it"))
         .collect()
-}
-
-#[test]
-fn a_release_has_nothing_pending() {
-    let overdue = proof::overdue(env!("CARGO_PKG_VERSION"), GROUPS, proof::MISSING_FIELDS);
-    assert!(
-        overdue.is_empty(),
-        "3.6.0 promises the whole of references/json.md. Still `pending`, or in \
-         `MISSING_FIELDS`, in tests/cli_json/: {overdue:#?}"
-    );
 }
 
 #[test]
@@ -227,8 +219,7 @@ fn every_command_answers_help_and_bad_flags_with_one_document() {
 // The samples
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Run every sample of `rows`, and check that the pending ones still refuse
-/// `--json`; fail with all that is wrong.
+/// Run every sample of `rows`; fail with all that is wrong.
 #[track_caller]
 fn check_rows(rows: &[Row]) {
     let mut problems = Vec::new();
@@ -244,59 +235,11 @@ fn check_rows(rows: &[Row]) {
                     .filter_map(|s| sample_problem(row.command, s));
                 problems.extend(found);
             }
-            Proof::Pending { args } if proof::runs_when_pending(row) => {
-                problems.extend(pending_problem(row.command, args));
-            }
             // Checked by `proof_problem`.
-            Proof::Pending { .. } | Proof::Exempt { .. } => {}
+            Proof::Exempt { .. } => {}
         }
     }
     report(&problems);
-}
-
-/// Why `command` is not pending, if so: with `args`, it must refuse
-/// `--json` because it has no document yet, and do nothing.
-fn pending_problem(command: &str, args: &[&str]) -> Option<String> {
-    let scene = Scene::bare().expect("no tool needed");
-    scene.without_gh();
-    // Made first: the copy some commands run from is in the scene.
-    scene.binary(command);
-    let before = scene.files();
-    let args = command_line(command, args);
-    let out = scene.run(command, &args, Stderr::Open);
-    if scene.files() != before {
-        return Some(format!(
-            "`apvm {}` has no document yet, so it must do nothing, but it changed the files of \
-             its home or working directory",
-            args.join(" ")
-        ));
-    }
-    let refused = run_problem(&args, &out, 1).is_none() && refuses_for_now(command, &out);
-    (!refused).then(|| {
-        format!(
-            "`apvm {command}` is `pending`, but `apvm {}` is not refused for having no document \
-             yet, in the words of `not_yet`. If it has one now, replace `pending` by `runs` in its \
-             row, then {HOW_TO_WRITE}. If not, fix the row's arguments.\n--- {} ---\n{}\
-             --- stderr ---\n{}",
-            args.join(" "),
-            out.status,
-            stdout(&out),
-            stderr(&out)
-        )
-    })
-}
-
-/// Whether `out` refuses `--json` as a command without a document does: its
-/// message names the command (`'apvm cache'`, for all of `cache`), and is
-/// all there is on stderr.
-fn refuses_for_now(command: &str, out: &Output) -> bool {
-    let error = lab::json(out)["error"].take();
-    let message = error["message"].as_str().unwrap_or_default();
-    let group = command.split(' ').next().unwrap_or_default();
-    error["code"] == "invalid_input"
-        && message.contains(&format!("'apvm {group}'"))
-        && message.contains("has no --json output yet")
-        && stderr(out) == format!("Error: {message}\n")
 }
 
 /// What is wrong with `sample` of `command`, if anything, in the first of
@@ -317,10 +260,6 @@ fn sample_problem(command: &str, sample: &Sample) -> Option<String> {
             let text = scene.named(&stdout(&out));
             private::problem(&text)
                 .or_else(|| volatile::time_problem(&text))
-                .or_else(|| {
-                    let document = lab::json(&out);
-                    proof::outdated_missing(command, &document, proof::MISSING_FIELDS)
-                })
                 .or_else(|| file_problem(&proof::file_name(command, sample.case), &text))
                 .map(|problem| format!("`apvm {}`: {problem}", args.join(" ")))
         });

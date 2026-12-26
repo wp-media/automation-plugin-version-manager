@@ -375,6 +375,9 @@ struct ErrorJson<'a> {
 struct ItemResultJson<'a> {
     /// The slug.
     plugin: &'a str,
+    /// What it was before the run, as the plan's `now`; `null` for an item
+    /// not planned.
+    before: Option<NowJson<'a>>,
     /// `done`, `no-op`, `skipped`, `blocked`, `failed`, `unknown`.
     outcome: &'static str,
     /// Why it is not a success.
@@ -656,6 +659,9 @@ fn item_result_json<'a>(
     let step = |index| step_ref(plan.action(site, index));
     ItemResultJson {
         plugin: item.slug.as_str(),
+        before: plan
+            .item(site, &item.slug)
+            .map(|(_, _, planned)| now_json(&planned.now)),
         outcome: item.outcome.as_str(),
         code: item.code.map(|code| code.as_str()),
         message: item.message.as_deref(),

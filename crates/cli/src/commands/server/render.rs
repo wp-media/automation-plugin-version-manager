@@ -1,6 +1,7 @@
 //! How `apvm server` shows the inventory: tables and settings for people,
 //! documents for `--json` (records as the inventory stores them).
 
+use apvm_sites::inventory::{BUILTIN_CONNECT_TIMEOUT_SECS, BUILTIN_MULTIPLEX, BUILTIN_SSH_BINARY};
 use apvm_sites::{Defaults, Inventory, ResolvedSsh, Server, ServerRemoval, Setting, SshSettings};
 use serde::Serialize;
 
@@ -21,6 +22,7 @@ pub(super) fn defaults_view(defaults: &Defaults, json: bool) -> Result<String, F
     if json {
         return json_document(&DefaultsJson {
             defaults,
+            built_in: Some(BuiltIn::VALUES),
             changed: None,
         });
     }
@@ -43,6 +45,7 @@ pub(super) fn changed_defaults_json(
 ) -> Result<String, Failure> {
     json_document(&DefaultsJson {
         defaults,
+        built_in: None,
         changed: Some(names(changed)),
     })
 }
@@ -130,8 +133,8 @@ pub(super) fn list_view(inventory: &Inventory, json: bool) -> Result<String, Fai
         let servers = inventory
             .servers()
             .iter()
-            .map(|server| ServerJson::new(server, inventory))
-            .collect();
+            .map(|server| ListedServer::new(server, inventory))
+            .collect::<Result<_, _>>()?;
         return json_document(&ListJson { servers });
     }
     list_text(inventory)
@@ -169,10 +172,34 @@ struct DefaultsJson<'a> {
     /// The defaults record, as the inventory stores it (unset fields
     /// omitted).
     defaults: &'a Defaults,
+    /// What applies to the unset ones that are not left to ssh_config.
+    /// `None` (no key) after a change, as in text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    built_in: Option<BuiltIn>,
     /// The changed fields, `[]` when they all had their value already.
     /// `None` (no key) when the command was not asked to change any.
     #[serde(skip_serializing_if = "Option::is_none")]
     changed: Option<Vec<&'static str>>,
+}
+
+/// The built-in SSH settings, under the names of the defaults record.
+#[derive(Serialize)]
+struct BuiltIn {
+    /// Seconds to establish a connection.
+    connect_timeout_secs: u32,
+    /// Whether one connection is shared.
+    multiplex: bool,
+    /// The ssh program.
+    binary: &'static str,
+}
+
+impl BuiltIn {
+    /// Their values.
+    const VALUES: Self = Self {
+        connect_timeout_secs: BUILTIN_CONNECT_TIMEOUT_SECS,
+        multiplex: BUILTIN_MULTIPLEX,
+        binary: BUILTIN_SSH_BINARY,
+    };
 }
 
 /// `--json` body of `server add`.
@@ -219,7 +246,33 @@ struct RemovedIds<'a> {
 #[derive(Serialize)]
 struct ListJson<'a> {
     /// Every server, in inventory order.
-    servers: Vec<ServerJson<'a>>,
+    servers: Vec<ListedServer<'a>>,
+}
+
+/// A server of `server list`.
+#[derive(Serialize)]
+struct ListedServer<'a> {
+    /// The server record and its sites.
+    #[serde(flatten)]
+    server: ServerJson<'a>,
+    /// `[user@]host[:port]` with the defaults applied, as `server test`
+    /// names it.
+    destination: String,
+}
+
+impl<'a> ListedServer<'a> {
+    /// `server`, one of `inventory`'s.
+    ///
+    /// # Errors
+    ///
+    /// A server that is not in `inventory` (not expected).
+    fn new(server: &'a Server, inventory: &'a Inventory) -> Result<Self, Failure> {
+        let ssh = inventory.resolve_server(&server.id)?.ssh;
+        Ok(Self {
+            server: ServerJson::new(server, inventory),
+            destination: destination(&server.host, &ssh),
+        })
+    }
 }
 
 /// `--json` body of `server show`.
@@ -391,13 +444,15 @@ fn defaults_text(ssh: &SshSettings) -> String {
 /// What applies when no default is set: `built-in: …` for the connect
 /// timeout, multiplexing and the ssh program.
 fn built_ins() -> [String; 3] {
-    use apvm_sites::inventory::{
-        BUILTIN_CONNECT_TIMEOUT_SECS, BUILTIN_MULTIPLEX, BUILTIN_SSH_BINARY,
-    };
+    let BuiltIn {
+        connect_timeout_secs,
+        multiplex,
+        binary,
+    } = BuiltIn::VALUES;
     [
-        built_in(seconds(BUILTIN_CONNECT_TIMEOUT_SECS)),
-        built_in(on_off(BUILTIN_MULTIPLEX)),
-        built_in(BUILTIN_SSH_BINARY.to_string()),
+        built_in(seconds(connect_timeout_secs)),
+        built_in(on_off(multiplex)),
+        built_in(binary.to_string()),
     ]
 }
 
@@ -518,12 +573,44 @@ mod tests {
         // Records are sparse, as the inventory stores them.
         assert_eq!(
             servers[1],
-            serde_json::json!({"id": "staging-box", "host": "staging", "sites": []})
+            serde_json::json!({"id": "staging-box", "host": "staging", "sites": [],
+                "destination": "deploy@staging"})
         );
         assert_eq!(
             json(&list_view(&Inventory::new(), true).expect("renders")),
             serde_json::json!({"schema": 1, "servers": []})
         );
+    }
+
+    #[test]
+    fn list_json_names_each_destination_as_the_table_does() {
+        let mut inventory = sample();
+        let mut ipv6 = Server::new("ipv6", "2001:db8::1");
+        ipv6.ssh.port = Some(2222);
+        inventory.add_server(ipv6).expect("valid server");
+
+        let text = list_view(&inventory, false).expect("renders");
+        let column: Vec<_> = text
+            .lines()
+            .skip(1)
+            .map(|line| line.split_whitespace().nth(1).expect("a destination"))
+            .collect();
+        let doc = json(&list_view(&inventory, true).expect("renders"));
+        let fields: Vec<_> = doc["servers"]
+            .as_array()
+            .expect("an array")
+            .iter()
+            .map(|server| server["destination"].as_str().expect("a string"))
+            .collect();
+        assert_eq!(
+            fields,
+            [
+                "ubuntu@203.0.113.10:2222",
+                "deploy@staging",
+                "deploy@[2001:db8::1]:2222"
+            ]
+        );
+        assert_eq!(fields, column);
     }
 
     #[test]
@@ -643,7 +730,8 @@ mod tests {
     fn defaults_json_is_the_sparse_record() {
         assert_eq!(
             json(&defaults_view(&Defaults::default(), true).expect("renders")),
-            serde_json::json!({"schema": 1, "defaults": {}})
+            serde_json::json!({"schema": 1, "defaults": {},
+                "built_in": {"connect_timeout_secs": 15, "multiplex": true, "binary": "ssh"}})
         );
         let doc = json(&defaults_view(sample().defaults(), true).expect("renders"));
         assert_eq!(

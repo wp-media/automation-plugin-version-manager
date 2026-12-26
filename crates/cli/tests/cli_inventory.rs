@@ -209,7 +209,8 @@ fn defaults_set_show_and_unset() {
         json_stdout(&out),
         serde_json::json!({
             "schema": 1,
-            "defaults": {"ssh": {"connect_timeout_secs": 20, "binary": "/usr/bin/ssh"}}
+            "defaults": {"ssh": {"connect_timeout_secs": 20, "binary": "/usr/bin/ssh"}},
+            "built_in": {"connect_timeout_secs": 15, "multiplex": true, "binary": "ssh"}
         })
     );
 }
@@ -341,8 +342,10 @@ fn json_output_of_list_and_show() {
     assert_eq!(
         doc["servers"],
         serde_json::json!([
-            {"id": "eu-1", "host": "203.0.113.10", "sites": ["shop", "blog"]},
-            {"id": "bare", "host": "bare.example.com", "sites": []}
+            {"id": "eu-1", "host": "203.0.113.10", "sites": ["shop", "blog"],
+             "destination": "203.0.113.10"},
+            {"id": "bare", "host": "bare.example.com", "sites": [],
+             "destination": "bare.example.com"}
         ])
     );
 

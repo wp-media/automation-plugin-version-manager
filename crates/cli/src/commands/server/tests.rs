@@ -629,7 +629,12 @@ fn defaults_without_change_flags_show_and_create_nothing() {
     let recorder = fixture.ok(&["defaults"]);
     assert!(recorder.out.starts_with("SSH defaults"), "{}", recorder.out);
     let recorder = fixture.ok(&["defaults", "--json"]);
-    assert_eq!(recorder.out, "{\n  \"schema\": 1,\n  \"defaults\": {}\n}\n");
+    assert_eq!(
+        recorder.out,
+        "{\n  \"schema\": 1,\n  \"defaults\": {},\n  \"built_in\": {\n    \
+         \"connect_timeout_secs\": 15,\n    \"multiplex\": true,\n    \
+         \"binary\": \"ssh\"\n  }\n}\n"
+    );
     assert!(!fixture.path.exists());
 }
 

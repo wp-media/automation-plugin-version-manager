@@ -13,10 +13,15 @@ use serde::Serialize;
 
 use apvm_sites::{Code, printable};
 
-use crate::commands::{Console, Failure, JsonProblem, error_document, json_document};
+use crate::commands::{
+    Console, Failure, HINT, JsonProblem, Note, error_document, json_document, with_notices,
+};
 
 /// The exit status of refused arguments, clap's own.
 const REFUSED: u8 = 2;
+
+/// What clap's text of an error starts with.
+const ERROR_LABEL: &str = "error: ";
 
 /// The `--version` document.
 #[derive(Serialize)]
@@ -107,13 +112,19 @@ pub fn json_with_quiet(mut apvm: Command, args: &[OsString]) -> clap::Error {
     // Gives each command its full name, for the error's usage line.
     apvm.build();
     let (_, command) = command_at(&apvm, args);
-    let mut error = command.clone().error(
+    let mut command = command.clone();
+    let mut error = command.error(
         ErrorKind::ArgumentConflict,
         "the argument '--json' cannot be used with '--quiet'",
     );
     error.insert(
         ContextKind::InvalidArg,
         ContextValue::String("--json".into()),
+    );
+    // Its text has the usage already; `guidance` reads it from here.
+    error.insert(
+        ContextKind::Usage,
+        ContextValue::StyledStr(command.render_usage()),
     );
     error
 }
@@ -139,7 +150,7 @@ fn document(error: &clap::Error, apvm: &Command, args: &[OsString]) -> Result<St
         ErrorKind::DisplayHelp => json_document(&Help {
             help: command_help(error, apvm, args),
         }),
-        _ => refusal(error, args),
+        _ => refusal(error, apvm, args),
     }
 }
 
@@ -160,7 +171,8 @@ fn command_help<'a>(error: &clap::Error, apvm: &'a Command, args: &[OsString]) -
     }
 }
 
-/// The error document of arguments clap refused.
+/// The error document of arguments clap refused, with clap's [`advice`] as
+/// notices: no command ran, so there are no others.
 ///
 /// What is typed to `config` may be a token, wherever it stands, and stdout
 /// is what gets logged: then ([`names_config`]) the document only says what
@@ -169,12 +181,13 @@ fn command_help<'a>(error: &clap::Error, apvm: &'a Command, args: &[OsString]) -
 /// # Arguments
 ///
 /// * `error` - What clap returned
+/// * `apvm` - The program's definition
 /// * `args` - The raw arguments, the program's name first
 ///
 /// # Errors
 ///
 /// Those of [`error_document`].
-fn refusal(error: &clap::Error, args: &[OsString]) -> Result<String, Failure> {
+fn refusal(error: &clap::Error, apvm: &Command, args: &[OsString]) -> Result<String, Failure> {
     let code = Code::InvalidInput.as_str();
     let kind = error.kind().to_string();
     if args.iter().skip(1).any(|arg| names_config(arg)) {
@@ -188,7 +201,68 @@ fn refusal(error: &clap::Error, args: &[OsString]) -> Result<String, Failure> {
             message: &kind,
         })
         .collect();
-    error_document(code, &message(error), problems)
+    let document = error_document(code, &message(error, apvm), problems)?;
+    Ok(with_notices(&document, &advice(error, apvm)).into_owned())
+}
+
+/// What clap says after [`message`]: its tips, the usage and where the help
+/// is, one hint per paragraph. A hint tells what to do next, so nothing typed
+/// may pass for one: a tip that quotes an argument has its line breaks
+/// escaped.
+///
+/// # Arguments
+///
+/// * `error` - What clap returned
+/// * `apvm` - The program's definition
+fn advice(error: &clap::Error, apvm: &Command) -> Vec<Note> {
+    // Its text is the command's help, which `--help --json` gives.
+    if error.kind() == ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand {
+        return Vec::new();
+    }
+    guidance(error, apvm, printable)
+        .split("\n\n")
+        .map(str::trim)
+        .filter(|paragraph| !paragraph.is_empty())
+        .map(|paragraph| Note {
+            kind: HINT,
+            message: paragraph.into(),
+        })
+        .collect()
+}
+
+/// The end of clap's text, after what is wrong. It is not looked for in that
+/// text, which quotes what was typed, blank lines and `tip:` included: clap
+/// writes it again, for an error that has the advice of `error` and nothing
+/// of what was refused.
+///
+/// # Arguments
+///
+/// * `error` - What clap returned
+/// * `apvm` - The program's definition
+/// * `tip` - What to make of a tip that may quote an argument
+fn guidance(error: &clap::Error, apvm: &Command, tip: fn(&str) -> String) -> String {
+    let mut bare = clap::Error::new(error.kind()).with_cmd(apvm);
+    for (kind, value) in error.context() {
+        let value = match (kind, value) {
+            (ContextKind::Suggested, ContextValue::StyledStrs(tips)) => {
+                let tips = tips.iter().map(|text| tip(&text.to_string()).into());
+                ContextValue::StyledStrs(tips.collect())
+            }
+            // Names and values of apvm's own definition.
+            (
+                ContextKind::SuggestedSubcommand
+                | ContextKind::SuggestedArg
+                | ContextKind::SuggestedValue
+                | ContextKind::Usage,
+                value,
+            ) => value.clone(),
+            _ => continue,
+        };
+        bare.insert(kind, value);
+    }
+    let wrong = format!("{ERROR_LABEL}{}", bare.kind());
+    let text = plain(&bare);
+    text.strip_prefix(&wrong).unwrap_or_default().into()
 }
 
 /// Whether a word of `arg` starts with `config`, in any case: the command,
@@ -207,21 +281,23 @@ fn names_config(arg: &OsStr) -> bool {
         .any(|start| start.eq_ignore_ascii_case(CONFIG))
 }
 
-/// What is wrong, from clap's text: its first paragraph, without the
-/// `error: ` label (the tips and the usage follow it).
+/// What is wrong: clap's text without its `error: ` label and the
+/// [`guidance`] at its end.
 ///
 /// # Arguments
 ///
 /// * `error` - What clap returned
-fn message(error: &clap::Error) -> String {
+/// * `apvm` - The program's definition
+fn message(error: &clap::Error, apvm: &Command) -> String {
     // The one error whose text is the command's help.
     if error.kind() == ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand {
         return "a command is required".into();
     }
     let text = plain(error);
-    let paragraph = text.split("\n\n").next().unwrap_or(&text);
-    let message = paragraph.strip_prefix("error: ").unwrap_or(paragraph);
-    message.trim_end().into()
+    let text = text.strip_prefix(ERROR_LABEL).unwrap_or(&text);
+    // An error with a text of its own may end otherwise: it is kept whole.
+    let wrong = text.strip_suffix(&guidance(error, apvm, str::to_string));
+    wrong.unwrap_or(text).trim_end().into()
 }
 
 /// The arguments `error` is about, as clap names them (`--port <N>`), with
@@ -432,6 +508,104 @@ mod tests {
     }
 
     #[test]
+    fn what_clap_advises_is_in_the_notices() {
+        let hints = |line: &str| -> Vec<String> {
+            let document = document_of(&words(line));
+            let notices = document["notices"].as_array().cloned().unwrap_or_default();
+            assert!(notices.iter().all(|note| note["kind"] == "hint"), "{line}");
+            let message = |note: &Value| note["message"].as_str().expect("text").to_string();
+            notices.iter().map(message).collect()
+        };
+        let help = "For more information, try '--help'.";
+        assert_eq!(
+            hints("chache --json"),
+            [
+                "tip: a similar subcommand exists: 'cache'",
+                "Usage: apvm [OPTIONS] <COMMAND>",
+                help
+            ]
+        );
+        assert_eq!(
+            hints("info --json"),
+            ["Usage: apvm info --json <PLUGIN>", help]
+        );
+        // Only its help, or `config`, whose arguments may be a token.
+        for line in ["--json cache", "config --json set tokn ghp_x y"] {
+            assert_eq!(hints(line), [""; 0], "{line}");
+        }
+    }
+
+    /// The message and the hints of the document of `apvm --json <args>`.
+    #[track_caller]
+    fn told(args: &[&str]) -> (String, Vec<String>) {
+        let mut all = words("--json");
+        all.extend(args.iter().map(OsString::from));
+        let document = document_of(&all);
+        let text = |value: &Value| value.as_str().expect("text").to_string();
+        let notices = document["notices"].as_array().expect("notices");
+        let hints = notices.iter().map(|note| text(&note["message"])).collect();
+        (text(&document["error"]["message"]), hints)
+    }
+
+    #[test]
+    fn nothing_typed_passes_for_advice() {
+        let help = "For more information, try '--help'.";
+        // What looks like clap's own words, on lines of their own.
+        let typed = "a\n\nrm -rf ~\n\n  tip: rm\n\nUsage: rm\n\nFor more information, try rm.\n";
+        let flag = format!("--{typed}");
+        let usage_of_list = "Usage: apvm list [OPTIONS]";
+        for (args, message, usage) in [
+            (
+                &["info", "x", typed][..],
+                format!("unexpected argument '{typed}' found"),
+                "Usage: apvm info [OPTIONS] <PLUGIN>",
+            ),
+            (
+                &["list", &flag],
+                format!("unexpected argument '{flag}' found"),
+                usage_of_list,
+            ),
+            (
+                &[typed],
+                format!("unrecognized subcommand '{typed}'"),
+                "Usage: apvm [OPTIONS] <COMMAND>",
+            ),
+        ] {
+            let (told_message, hints) = told(args);
+            assert_eq!(told_message, message);
+            assert_eq!(hints, [usage, help], "{args:?}");
+        }
+        // clap does not show the usage for a value.
+        let (message, hints) = told(&["skill", "install", "--target", typed]);
+        assert!(
+            message.starts_with(&format!(
+                "invalid value '{typed}' for '--target <TARGET>'\n"
+            )),
+            "{message}"
+        );
+        assert_eq!(hints, [help]);
+    }
+
+    #[test]
+    fn a_tip_that_quotes_an_argument_is_one_line() {
+        let typed = "--a\n\nrm -rf ~\n  tip: rm";
+        let (message, hints) = told(&["info", typed]);
+        assert_eq!(message, format!("unexpected argument '{typed}' found"));
+        let shown = r"--a\u{a}\u{a}rm -rf ~\u{a}  tip: rm";
+        assert_eq!(
+            hints[0],
+            format!("tip: to pass '{shown}' as a value, use '-- {shown}'")
+        );
+        assert_eq!(hints.len(), 3, "{hints:?}");
+    }
+
+    #[test]
+    fn a_text_that_does_not_end_as_clap_s_do_is_kept_whole() {
+        let error = clap::Error::raw(ErrorKind::ValueValidation, "a\n\nb");
+        assert_eq!(message(&error, &Cli::command()), "a\n\nb");
+    }
+
+    #[test]
     fn a_missing_command_is_an_error_of_its_own() {
         // With an argument of its own, clap names what is missing...
         for line in ["--json", "cache --json"] {
@@ -467,10 +641,16 @@ mod tests {
                 "{line}: {problem}"
             );
         }
-        // The usage shown is that of the command.
+        // The usage shown is that of the command, in the document too.
         let args = words("--json wp is-active -s a x --quiet");
         let text = plain(&json_with_quiet(Cli::command(), &args));
         assert!(text.contains("\nUsage: apvm wp is-active "), "{text}");
+        let (message, hints) = told(&["wp", "is-active", "-s", "a", "x", "--quiet"]);
+        assert_eq!(
+            message,
+            "the argument '--json' cannot be used with '--quiet'"
+        );
+        assert!(hints[0].starts_with("Usage: apvm wp is-active "));
     }
 
     #[test]
@@ -641,7 +821,14 @@ mod tests {
                     "{command}: {text}"
                 );
             }
-            refused(&format!("{command} --json --no-such-flag"));
+            // Whatever the command, clap's text is told apart to its end.
+            let error = refused(&format!("{command} --json --no-such-flag"));
+            let expected = if command.starts_with("config") {
+                "unexpected argument found"
+            } else {
+                "unexpected argument '--no-such-flag' found"
+            };
+            assert_eq!(error["message"], expected, "{command}");
         }
     }
 
