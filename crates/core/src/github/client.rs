@@ -574,10 +574,10 @@ pub async fn download_asset_owned(
 /// [`Error::Build`], naming the asset: no answer, an HTTP error, or an answer
 /// cut half way.
 async fn asset_bytes(request: reqwest::RequestBuilder, name: &str) -> Result<Vec<u8>> {
-    let response = request
-        .send()
-        .await
-        .map_err(|e| Error::Build(format!("Failed to request asset '{name}': {e}")))?;
+    let response = request.send().await.map_err(|e| {
+        let e = without_query(e);
+        Error::Build(format!("Failed to request asset '{name}': {e}"))
+    })?;
 
     if !response.status().is_success() {
         return Err(Error::Build(format!(
@@ -596,8 +596,8 @@ async fn asset_bytes(request: reqwest::RequestBuilder, name: &str) -> Result<Vec
 /// `error` without the query of its URL: GitHub redirects a download to a long
 /// signed URL, and the rest still tells which host failed.
 ///
-/// Only needed once there is an answer: until then reqwest names the URL that
-/// was asked for, not the one it was redirected to.
+/// Needed before there is an answer too: a failed redirect (a loop, a scheme
+/// that is not allowed) names the URL it led to.
 fn without_query(mut error: reqwest::Error) -> reqwest::Error {
     if let Some(url) = error.url_mut() {
         url.set_query(None);
@@ -750,19 +750,23 @@ pub(crate) fn pr_fetch_error(pr_number: u64, error: &Error) -> Error {
 mod tests {
     use super::*;
 
-    /// A local server that sends its first client to a signed URL of its own,
-    /// and gives the second one `answer`, then closes. Returns its address.
-    fn redirecting_server(answer: &'static str) -> String {
+    /// The answer that sends a client to `location`.
+    fn redirect_to(location: &str) -> String {
+        format!(
+            "HTTP/1.1 302 Found\r\nLocation: {location}\r\n\
+             Content-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+    }
+
+    /// A local server that gives each client the next of `answers`, then
+    /// closes. Returns its address.
+    fn answering_server(answers: Vec<String>) -> String {
         use std::io::{BufRead, BufReader, Write};
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a local port");
         let address = listener.local_addr().expect("its address").to_string();
-        let redirect = format!(
-            "HTTP/1.1 302 Found\r\nLocation: http://{address}/file?sig=SIGNED\r\n\
-             Content-Length: 0\r\nConnection: close\r\n\r\n"
-        );
         std::thread::spawn(move || {
-            for answer in [redirect.as_str(), answer] {
+            for answer in answers {
                 let (mut stream, _) = listener.accept().expect("a client");
                 let request = BufReader::new(&stream).lines();
                 let headers = request.map_while(std::result::Result::ok);
@@ -773,13 +777,37 @@ mod tests {
         address
     }
 
-    /// [`asset_bytes`] of the asset `a.zip` from a [`redirecting_server`],
+    /// [`asset_bytes`] of the asset `a.zip` from an [`answering_server`],
     /// and its address.
-    async fn downloaded(answer: &'static str) -> (Result<Vec<u8>>, String) {
-        let address = redirecting_server(answer);
+    async fn requested(answers: Vec<String>) -> (Result<Vec<u8>>, String) {
+        let address = answering_server(answers);
         let client = reqwest::Client::builder().no_proxy().build();
         let request = client.expect("a client").get(format!("http://{address}/"));
         (asset_bytes(request, "a.zip").await, address)
+    }
+
+    /// [`requested`], sent to a signed URL of the same server that gives
+    /// `answer`.
+    async fn downloaded(answer: &str) -> (Result<Vec<u8>>, String) {
+        requested(vec![redirect_to("/file?sig=SIGNED"), answer.to_string()]).await
+    }
+
+    #[tokio::test]
+    async fn a_failed_redirect_of_an_asset_does_not_show_its_signed_url() {
+        // More redirects than reqwest follows, then a scheme it refuses.
+        let looping = vec![redirect_to("/file?sig=SIGNED"); 20];
+        let (looped, address) = requested(looping).await;
+        let elsewhere = vec![redirect_to("ftp://127.0.0.1/file?sig=SIGNED")];
+        let (refused, _) = requested(elsewhere).await;
+        let looped_url = format!("http://{address}/file");
+        for (failed, kind, url) in [
+            (looped, "error following redirect", looped_url.as_str()),
+            (refused, "builder error", "ftp://127.0.0.1/file"),
+        ] {
+            let error = failed.expect_err("a failed redirect").to_string();
+            let expected = format!("Failed to request asset 'a.zip': {kind} for url ({url})");
+            assert!(error.ends_with(&expected), "{error}");
+        }
     }
 
     #[tokio::test]
