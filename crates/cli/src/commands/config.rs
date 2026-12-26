@@ -323,6 +323,9 @@ fn default_for_key(key: ConfigKey) -> String {
 /// 3. Known prefix + secret < 8 chars → `"ghp_***"` (suffix omitted)
 /// 4. No known prefix + secret ≥ 8 chars → `"***...last4"`
 /// 5. No known prefix + secret < 8 chars → `"***"`
+///
+/// The suffix is also omitted for a token that is not plain visible ASCII (a
+/// hand-edited file): it cannot be cut anywhere, nor printed as it is.
 fn mask_token(token: &str) -> String {
     const MIN_SECRET_FOR_SUFFIX: usize = 8;
     const SUFFIX_LEN: usize = 4;
@@ -341,8 +344,9 @@ fn mask_token(token: &str) -> String {
 
     let secret_len = token.len() - prefix.len();
 
-    // Not enough secret chars to safely show a suffix
-    if secret_len < MIN_SECRET_FOR_SUFFIX {
+    // Not enough secret chars to safely show a suffix, or none can be shown
+    let visible = token.bytes().all(|b| b.is_ascii_graphic());
+    if secret_len < MIN_SECRET_FOR_SUFFIX || !visible {
         if prefix.is_empty() {
             return "***".to_string();
         }
@@ -403,6 +407,14 @@ mod tests {
     fn mask_token_prefix_with_enough_secret() {
         // "ghp_" (4) + 8 secret chars = 12 → suffix shown
         assert_eq!(mask_token("ghp_12345678"), "ghp_***...5678");
+    }
+
+    #[test]
+    fn mask_token_omits_a_suffix_that_is_not_visible_ascii() {
+        // Four bytes from the end is inside a character.
+        assert_eq!(mask_token("ghp_abcdefghé€"), "ghp_***");
+        assert_eq!(mask_token("abcdefghijkl\u{1b}[2J"), "***");
+        assert_eq!(mask_token("ghp_abcdefghijkl\r"), "ghp_***");
     }
 
     #[test]

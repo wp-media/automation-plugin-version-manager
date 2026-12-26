@@ -451,7 +451,7 @@ their source (`(default)` / `(from config file)`).
 
 | Key         | Type    | Default          | Notes                                                                                       |
 |-------------|---------|------------------|---------------------------------------------------------------------------------------------|
-| `token`     | string  | _(not set)_      | GitHub PAT. Sanitized; known prefixes accepted (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`). Unrecognized prefixes warn but are saved. |
+| `token`     | string  | _(not set)_      | GitHub PAT. Sanitized; known prefixes accepted (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`). Unrecognized prefixes warn but are saved; a token that cannot be sent (inner line break, control or non-ASCII character) is refused. |
 | `cache-dir` | path    | `~/.apvm/cache`  | Absolute path, `~` expanded. Overridden by `APVM_CACHE_DIR`.                                |
 | `cache`     | bool    | `true`           | Master switch. `true`/`false` (also `1`/`0`, `yes`/`no`, `on`/`off`, case-insensitive). Anything else rejected. |
 
@@ -1166,6 +1166,7 @@ token never breaks a public build's clone.
 | `Error: Git error: checked out <sha> but expected <sha>` (`build`, PR or commit ref) | After checkout HEAD was not the commit resolved (or approved), so nothing was built. Re-run; if it repeats, check the git setup (hooks, `core.hooksPath`). |
 | `Error: Git error: Failed to fetch PR #N: …` / `… Failed to check commit '<ref>': …` (`build`, `wp install`, a bare reference) | GitHub failed without confirming the PR or commit is absent (network, token, rate limit, outage); a GitHub answer shows as `GitHub API error: <HTTP status>: <GitHub's message>` (e.g. `401 Unauthorized`, `403 Forbidden`); retry or fix the token. A confirmed miss reads `Could not resolve '<ref>' …` (`invalid_input` in `wp install`). |
 | `… terminal prompts disabled` followed by `hint: the GitHub token was rejected (invalid or expired)` (`build` of a private plugin) | GitHub refused the token. Fix or refresh it (`apvm config set token …`, `GITHUB_TOKEN`, `gh auth login`). |
+| `Error: Configuration error: the GitHub token (source: <source>) cannot be used: …` (`list`, `info`, `build`, `update`, `wp install` of a build; `invalid_input`) | It is blank or holds a line break (e.g. a `.env` file with Windows line endings), another control or a non-ASCII character. Fix it at that source; no other source is tried. |
 | `Error: Git error: Private repositories need git >= 2.31: …` | The system git is too old to receive the token. Upgrade git. |
 | `Error: Cache error: cannot list store directory <dir>: …`      | The cache dir exists but can't be read (permissions). apvm refuses rather than mistake it for an empty cache. Fix its permissions. |
 | `✗ ssh_host_key_unknown: the server's host key is not known: …` (`server test`/`site test`/`add`) | ssh does not know the server's host key. Check its fingerprint with the server's administrator, then rerun with `--trust-new-host-key`. A ProxyCommand's own ssh is not reached by that flag. |

@@ -1,11 +1,55 @@
 //! GitHub API client wrapper.
 
 use octocrab::Octocrab;
+use reqwest::header::HeaderValue;
 
 use crate::error::{Error, Result};
-use crate::git::{GitHubRepo, is_ref_name};
+use crate::git::{GitHubRepo, TokenSource, is_ref_name};
 
 use super::models::{PullRequest, Release, ReleaseAsset, RepoMeta, cross_repository};
+
+/// Why `token` cannot authenticate to GitHub, or `None` when it can be sent
+/// (which says nothing about GitHub accepting it).
+///
+/// A token is sent as the header `Authorization: Bearer <token>`: octocrab
+/// panics when that is not a valid header value, so the same parser (its
+/// `http` crate, through reqwest) decides here. A blank token is refused too:
+/// GitHub answers 401 to it, even for public data.
+///
+/// # Arguments
+///
+/// * `token` - The token exactly as it would be sent (nothing is trimmed)
+///
+/// # Returns
+///
+/// The reason, worded to follow the token (`it is blank`). It never tells
+/// the token's text, its length, or where the character is.
+pub fn token_problem(token: &str) -> Option<&'static str> {
+    if HeaderValue::from_str(&format!("Bearer {token}")).is_ok() {
+        return token.trim().is_empty().then_some("it is blank");
+    }
+    // Only the wording: the parser above has already refused the token.
+    Some(if !token.is_ascii() {
+        "it contains a non-ASCII character"
+    } else if token.contains(['\r', '\n']) {
+        "it contains a line break (does it come from a file with Windows line endings?)"
+    } else {
+        "it contains a control character"
+    })
+}
+
+/// The error for a token that cannot be sent; it never holds the token.
+///
+/// # Arguments
+///
+/// * `problem` - What is wrong with it ([`token_problem`])
+/// * `source` - Where it was found, when known
+fn unusable_token(problem: &str, source: Option<TokenSource>) -> Error {
+    let origin = source.map_or_else(String::new, |source| format!(" (source: {source})"));
+    Error::Config(format!(
+        "the GitHub token{origin} cannot be used: {problem}"
+    ))
+}
 
 /// GitHub API client.
 pub struct GitHubClient {
@@ -15,8 +59,43 @@ pub struct GitHubClient {
 }
 
 impl GitHubClient {
-    /// Create a new GitHub client with the given token.
+    /// Create a new GitHub client with the given token. When the token's
+    /// source is known, use [`GitHubClient::from_source`], whose error names
+    /// it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Config`] for a token that cannot be sent ([`token_problem`]),
+    /// without quoting it; [`Error::GitHub`] when the client cannot be built.
     pub fn new(token: &str) -> Result<Self> {
+        Self::authenticated(token, None)
+    }
+
+    /// [`GitHubClient::new`], for a token found in `source`.
+    ///
+    /// # Errors
+    ///
+    /// As [`GitHubClient::new`]; the error of an unusable token names
+    /// `source`.
+    pub fn from_source(token: &str, source: TokenSource) -> Result<Self> {
+        Self::authenticated(token, Some(source))
+    }
+
+    /// A client that sends `token`, checked before octocrab gets it: octocrab
+    /// panics on a token that is not a valid header value.
+    ///
+    /// # Arguments
+    ///
+    /// * `token` - The token, used as is
+    /// * `source` - Where it was found, when known (only for the error)
+    ///
+    /// # Errors
+    ///
+    /// As [`GitHubClient::from_source`].
+    fn authenticated(token: &str, source: Option<TokenSource>) -> Result<Self> {
+        if let Some(problem) = token_problem(token) {
+            return Err(unusable_token(problem, source));
+        }
         let inner = Octocrab::builder()
             .personal_token(token.to_string())
             .build()?;
@@ -1135,5 +1214,76 @@ mod tests {
 
         assert_eq!(authed.token().as_deref(), Some("ghp_secret"));
         assert_eq!(anonymous.token(), None);
+    }
+
+    /// The message of the error `created` must be; checks that it is
+    /// [`Error::Config`] and holds no part of `SECRET`.
+    fn refusal(created: Result<GitHubClient>) -> String {
+        let error = created.err().expect("an unusable token");
+        assert!(matches!(error, Error::Config(_)), "{error:?}");
+        for shown in [error.to_string(), format!("{error:?}")] {
+            assert!(!shown.contains("SECRET"), "{shown}");
+        }
+        error.to_string()
+    }
+
+    #[test]
+    fn a_token_that_cannot_be_sent_is_an_error_that_says_why() {
+        // No runtime: these are refused before octocrab, which needs one.
+        let line_break = "it contains a line break (does it come from a file with Windows \
+                          line endings?)";
+        let control = "it contains a control character";
+        let non_ascii = "it contains a non-ASCII character";
+        for (token, reason) in [
+            ("ghp_SECRET\r", line_break),
+            ("ghp_SECRET\n", line_break),
+            ("ghp_SECRET\r\nX-Injected: 1", line_break),
+            ("ghp_\0SECRET", control),
+            ("ghp_\u{1b}[31mSECRET", control),
+            ("ghp_SECRET\u{7f}", control),
+            // A tab may be sent, so it is never the reason.
+            ("ghp_\tSECRET\u{7f}", control),
+            ("ghp_\tSECRETé", non_ascii),
+            ("ghp_SECRET\u{85}", non_ascii),
+            ("\u{feff}ghp_SECRET", non_ascii),
+            ("", "it is blank"),
+            (" \t ", "it is blank"),
+        ] {
+            assert_eq!(
+                refusal(GitHubClient::new(token)),
+                format!("Configuration error: the GitHub token cannot be used: {reason}"),
+                "{token:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unusable_token_names_its_source_when_known() {
+        for source in [
+            TokenSource::Config,
+            TokenSource::EnvGithubToken,
+            TokenSource::EnvGhToken,
+            TokenSource::GhAuthToken,
+            TokenSource::GhConfigFile,
+        ] {
+            let shown = refusal(GitHubClient::from_source("ghp_SECRET\u{7f}", source));
+            assert!(
+                shown.contains(&format!("the GitHub token (source: {source}) cannot")),
+                "{shown}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn every_ascii_character_is_refused_or_accepted_by_octocrab() {
+        // Would panic if octocrab refused a character `token_problem` lets by.
+        let (sendable, refused): (Vec<char>, Vec<char>) =
+            ('\0'..='\u{7f}').partition(|c| token_problem(&format!("x{c}x")).is_none());
+        let token: String = sendable.iter().collect();
+        let client = GitHubClient::from_source(&token, TokenSource::Config).expect("a client");
+        assert_eq!(client.token(), Some(token));
+        // Tab aside, exactly the control characters.
+        assert!(refused.iter().all(char::is_ascii_control), "{refused:?}");
+        assert_eq!(refused.len(), 32);
     }
 }

@@ -106,7 +106,7 @@ Per `wp` command: [all exit codes](sites.md#all-exit-codes).
 
 | Code | When |
 |---|---|
-| `invalid_input` | arguments, unknown plugin or git reference, an unusable `--repo` or `--from-repo`, a private repository without a token, config file not readable or not valid, no home directory |
+| `invalid_input` | arguments, unknown plugin or git reference, an unusable `--repo` or `--from-repo`, a private repository without a token, an unusable GitHub token, config file not readable or not valid, no home directory |
 | `confirmation_required` | a question, no terminal and no `-y` |
 | `not_approved` | the code to build was not approved |
 | `build_failed`, `build_timed_out` | the build failed, or passed its time limit |

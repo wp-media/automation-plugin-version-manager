@@ -193,12 +193,17 @@ fn format_size(bytes: u64) -> String {
 ///   GitHub CLI and most CI systems.
 ///   <https://docs.github.com/en/actions/security-for-github-actions/security-guides/automatic-token-authentication>
 /// - [`apvm_core::git::resolve_github_token`]: existing token resolution logic.
+///
+/// # Errors
+///
+/// A token found but unusable (`Error::Config`, which names its source and
+/// never quotes it), or the client cannot be built.
 async fn make_github_client() -> Result<GitHubClient> {
     let resolved = apvm_core::git::resolve_github_token(None).await;
     match resolved {
         Some(rt) => {
             tracing::debug!("Update: using GitHub token from {}", rt.source);
-            GitHubClient::new(&rt.token)
+            GitHubClient::from_source(&rt.token, rt.source)
         }
         None => {
             tracing::debug!("Update: no GitHub token found, using anonymous client");

@@ -116,6 +116,19 @@ fn token_with_unknown_prefix_warns_but_is_stored() {
 }
 
 #[test]
+fn token_that_cannot_be_sent_is_refused_and_not_stored() {
+    let sandbox = Sandbox::new();
+    let out = sandbox.run(&["config", "set", "token", "ghp_SECRETé"]);
+    assert_exit(&out, 1);
+    assert_eq!(
+        stderr(&out),
+        "Error: Configuration error: Token cannot be used: it contains a non-ASCII character.\n"
+    );
+    assert_eq!(stdout(&out), "");
+    assert!(!sandbox.config_file().exists());
+}
+
+#[test]
 fn invalid_input_fails_with_exit_1_and_writes_nothing() {
     let sandbox = Sandbox::new();
     for (args, message) in [

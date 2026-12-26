@@ -104,7 +104,10 @@ impl Apvm {
     ///
     /// # Throws
     ///
-    /// - If the GitHub client cannot be initialized (e.g., invalid token format)
+    /// - If `githubToken` cannot be sent: only spaces, or with a line break,
+    ///   another control or a non-ASCII character (`code` `'InvalidArg'`; the
+    ///   message never quotes it). An empty string means no token.
+    /// - If the GitHub client cannot be initialized
     ///
     /// # TypeScript
     ///
@@ -133,9 +136,9 @@ impl Apvm {
         let rust_config = resolve_config(env, config);
         let call = teardown::begin_call(env)?;
         // Octocrab (HTTP client) requires a Tokio runtime during
-        // initialization, which is why creation is async. It runs in a task
-        // of its own because octocrab panics on a token that cannot be an
-        // HTTP header: the task turns that into a rejection.
+        // initialization, which is why creation is async. The core refuses a
+        // token octocrab would panic on; the task of its own turns any other
+        // panic of the HTTP client into a rejection.
         env.spawn_future(call.run(async move {
             let inner = tokio::spawn(apvm_core::Apvm::new_async(rust_config))
                 .await
@@ -175,6 +178,8 @@ impl Apvm {
     ///
     /// # Throws
     ///
+    /// - If the token found cannot be sent, as in `create()`: the message
+    ///   names its source; the next one is not tried
     /// - If the GitHub client cannot be initialized
     ///
     /// # TypeScript

@@ -243,9 +243,16 @@ impl Apvm {
     ///
     /// This is the synchronous constructor that uses only the config token.
     /// For automatic token resolution from gh CLI, use [`Apvm::new_with_token_resolution`].
+    /// An empty token (`""`) means none: public repositories only.
     ///
     /// Blocking, without a limit: creating a missing cache waits for its
     /// lock. From async code, use [`Apvm::new_async`].
+    ///
+    /// # Errors
+    ///
+    /// The GitHub client cannot be created; [`Error::Config`] when the token
+    /// cannot be sent (blank but not empty, or holding a line break, another
+    /// control or a non-ASCII character).
     pub fn new(config: Config) -> Result<Self> {
         let apvm = Self::assemble(config, ProjectRegistry::with_known_projects())?;
         init_cache(&apvm.config);
@@ -263,8 +270,7 @@ impl Apvm {
     ///
     /// # Panics
     ///
-    /// Outside a Tokio runtime with I/O and time enabled (`enable_all`), or,
-    /// as [`Apvm::new`], with a token that cannot be an HTTP header value.
+    /// Outside a Tokio runtime with I/O and time enabled (`enable_all`).
     pub async fn new_async(config: Config) -> Result<Self> {
         Self::new_within(config, CACHE_INIT_LIMIT).await
     }
@@ -277,8 +283,9 @@ impl Apvm {
         Ok(apvm)
     }
 
-    /// An instance that uses only the config token, its cache directory
-    /// pinned and its cache not initialized yet.
+    /// An instance that uses only the config token (an empty one means none,
+    /// as in [`git::resolve_github_token`]), its cache directory pinned and
+    /// its cache not initialized yet.
     ///
     /// # Arguments
     ///
@@ -289,9 +296,10 @@ impl Apvm {
     ///
     /// The GitHub client cannot be created.
     fn assemble(config: Config, registry: ProjectRegistry) -> Result<Self> {
-        let config = config_io::pin_cache_dir(config);
+        let mut config = config_io::pin_cache_dir(config);
+        config.github_token = config.github_token.filter(|token| !token.is_empty());
         let github = match &config.github_token {
-            Some(token) => GitHubClient::new(token)?,
+            Some(token) => GitHubClient::from_source(token, git::TokenSource::Config)?,
             None => GitHubClient::anonymous()?,
         };
 
@@ -322,6 +330,11 @@ impl Apvm {
     /// each. Past that, `gh` is killed and skipped, and the cache is left to
     /// the first build, which opens it anyway.
     ///
+    /// # Errors
+    ///
+    /// As [`Apvm::new`]: a token found but unusable is an error; it is not
+    /// skipped for the next source or for anonymous access.
+    ///
     /// # Panics
     ///
     /// Outside a Tokio runtime with I/O and time enabled (`enable_all`).
@@ -349,7 +362,8 @@ impl Apvm {
         let (github, token_source) = match &resolved {
             Some(rt) => {
                 tracing::info!("Using GitHub token from {}", rt.source);
-                (GitHubClient::new(&rt.token)?, Some(rt.source))
+                let github = GitHubClient::from_source(&rt.token, rt.source)?;
+                (github, Some(rt.source))
             }
             None => {
                 tracing::debug!("No GitHub token found, using anonymous client");
@@ -357,10 +371,9 @@ impl Apvm {
             }
         };
 
-        // Update config with resolved token (for cache usage)
-        if let Some(rt) = &resolved {
-            config.github_token = Some(rt.token.clone());
-        }
+        // Builds read the token from the config. Without one it is `None`,
+        // never the empty token the caller may have passed.
+        config.github_token = resolved.map(|rt| rt.token);
 
         let registry = ProjectRegistry::with_known_projects();
         init_cache_within(&config, cache_limit).await;
@@ -992,6 +1005,48 @@ mod tests {
             .unwrap();
         runtime.block_on(init_cache_within(&config, CACHE_INIT_LIMIT));
         assert!(!dir.path().join("cache").exists(), "nothing is created");
+    }
+
+    #[tokio::test]
+    async fn every_constructor_refuses_a_token_that_cannot_be_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let config = || Config::with_token("ghp_SECRET\r", cache.clone());
+        for created in [
+            Apvm::new(config()),
+            Apvm::new_empty(config()),
+            Apvm::new_async(config()).await,
+            Apvm::new_with_token_resolution(config()).await,
+        ] {
+            let error = created.err().expect("an unusable token");
+            assert!(matches!(error, Error::Config(_)), "{error:?}");
+            let shown = error.to_string();
+            assert!(shown.contains("(source: config file)"), "{shown}");
+            assert!(!shown.contains("SECRET"), "{shown}");
+        }
+        assert!(!cache.exists(), "nothing is created for a refused token");
+    }
+
+    #[tokio::test]
+    async fn an_empty_token_means_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = || Config::with_token("", dir.path().join("cache"));
+        for made in [
+            Apvm::new(config()),
+            Apvm::new_empty(config()),
+            Apvm::new_async(config()).await,
+        ] {
+            let apvm = made.expect("an anonymous instance");
+            assert!(!apvm.has_token());
+            assert_eq!(apvm.token_source(), None);
+            assert_eq!(apvm.github.token(), None);
+            // What a private build checks: it must not see a token.
+            assert_eq!(apvm.config.github_token, None);
+        }
+        // This one may find another token here; never the empty one.
+        let resolved = Apvm::new_with_token_resolution(config()).await.unwrap();
+        // Not `assert_eq`: a failure must not print a real token.
+        assert!(resolved.config.github_token == resolved.github.token());
     }
 
     #[tokio::test]

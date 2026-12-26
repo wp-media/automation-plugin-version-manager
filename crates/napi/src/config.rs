@@ -73,7 +73,8 @@ pub struct ApvmConfig {
     /// Optional for public repositories (e.g., WP Rocket), but recommended
     /// for higher API rate limits (5000 vs 60 requests/hour).
     ///
-    /// The token needs the `repo` scope for private repositories.
+    /// The token needs the `repo` scope for private repositories. An empty
+    /// string means no token.
     pub github_token: Option<String>,
 }
 

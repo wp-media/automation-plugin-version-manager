@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use apvm_config::ConfigKey;
 use apvm_core::git::{KNOWN_TOKEN_PREFIXES, is_valid_token_format};
+use apvm_core::github::token_problem;
 
 /// Result of sanitizing a config value.
 #[derive(Debug)]
@@ -58,6 +59,8 @@ fn sanitize_bool(value: &str) -> SanitizeResult {
 /// Rules:
 /// - Trim leading/trailing whitespace
 /// - Reject empty strings
+/// - Reject what cannot be sent to GitHub ([`token_problem`]): every command
+///   that uses the token would fail
 /// - Warn on unrecognized prefixes (formats change over time)
 ///
 /// The known prefixes are core's [`KNOWN_TOKEN_PREFIXES`] — the same list
@@ -69,6 +72,10 @@ fn sanitize_token(value: &str) -> SanitizeResult {
         return SanitizeResult::Error(
             "Token cannot be empty. Use 'apvm config unset token' to remove it.".to_string(),
         );
+    }
+
+    if let Some(problem) = token_problem(trimmed) {
+        return SanitizeResult::Error(format!("Token cannot be used: {problem}."));
     }
 
     if is_valid_token_format(trimmed) {
@@ -229,6 +236,20 @@ mod tests {
     fn token_whitespace_only_is_error() {
         let result = sanitize_token("   ");
         assert!(matches!(result, SanitizeResult::Error(_)));
+    }
+
+    #[test]
+    fn token_that_cannot_be_sent_is_an_error_that_does_not_quote_it() {
+        // Line breaks at the ends are trimmed; these are inside.
+        for token in ["ghp_SECRET\nx", "ghp_SECRET\u{1b}", "ghp_SECRETé"] {
+            let SanitizeResult::Error(message) = sanitize_token(token) else {
+                panic!("{token:?} must be refused");
+            };
+            assert!(message.starts_with("Token cannot be used: "), "{message}");
+            assert!(!message.contains("SECRET"), "{message}");
+        }
+        let trimmed = sanitize_token("ghp_abc123\r\n");
+        assert!(matches!(trimmed, SanitizeResult::Ok(v) if v == "ghp_abc123"));
     }
 
     #[test]

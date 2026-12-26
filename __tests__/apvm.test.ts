@@ -42,6 +42,29 @@ describe('Apvm.create()', () => {
     const apvm = await Apvm.create({ githubToken: 'ghp_test_fake_token_value' });
     expect(apvm).toBeInstanceOf(Apvm);
   });
+
+  it('takes an empty githubToken as no token', async () => {
+    const apvm = await Apvm.create({ githubToken: '' });
+    expect(apvm.hasToken()).toBe(false);
+    expect(apvm.tokenSource()).toBeNull();
+  });
+
+  it('rejects a token that cannot be sent, without quoting it', async () => {
+    for (const [githubToken, reason] of [
+      ['ghp_SECRET\r', 'line break'],
+      ['ghp_SECRET\u001b', 'control character'],
+      ['ghp_SECRETé', 'non-ASCII character'],
+      [' ', 'blank'],
+    ]) {
+      const error = await Apvm.create({ githubToken }).catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(Error);
+      const { code, message } = error as Error & { code: string };
+      expect(code).toBe('InvalidArg');
+      expect(message).toContain('the GitHub token (source: config file) cannot be used');
+      expect(message).toContain(reason);
+      expect(message).not.toContain('SECRET');
+    }
+  });
 });
 
 // =============================================================================
@@ -397,6 +420,25 @@ describe('listProjects() structure', () => {
 // =============================================================================
 
 describe('createWithTokenResolution() token sources', () => {
+  it('rejects a GITHUB_TOKEN that cannot be sent, naming it', async () => {
+    const original = process.env.GITHUB_TOKEN;
+    try {
+      process.env.GITHUB_TOKEN = 'ghp_SECRET\r';
+      const error = await Apvm.createWithTokenResolution({}).catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(Error);
+      const { code, message } = error as Error & { code: string };
+      expect(code).toBe('InvalidArg');
+      expect(message).toContain('the GitHub token (source: GITHUB_TOKEN env) cannot be used');
+      expect(message).not.toContain('SECRET');
+    } finally {
+      if (original !== undefined) {
+        process.env.GITHUB_TOKEN = original;
+      } else {
+        delete process.env.GITHUB_TOKEN;
+      }
+    }
+  });
+
   it('picks up GITHUB_TOKEN env var', async () => {
     const original = process.env.GITHUB_TOKEN;
     try {
