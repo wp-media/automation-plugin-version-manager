@@ -9,6 +9,10 @@ use clap::Args;
 
 use apvm_core::Apvm;
 use apvm_core::build::plugins::{Builder, FamilyTraits, VersionRequirement};
+use apvm_core::projects::ProjectRegistry;
+
+use super::inventory::{Console, Failure};
+use super::json::{Reply, not_yet};
 
 /// Indent of the lines under a variant: the column of the variant's name.
 const VARIANT_DETAIL_INDENT: &str = "               ";
@@ -21,6 +25,24 @@ pub struct InfoArgs {
 }
 
 impl InfoArgs {
+    /// The command's `--json` answer. Not made yet: refused ([`not_yet`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `_registry` - The registered plugins
+    /// * `_console` - The run's console (`main`'s): notices for the document
+    ///
+    /// # Errors
+    ///
+    /// The refusal.
+    pub fn reply(
+        &self,
+        _registry: &ProjectRegistry,
+        _console: &mut Console<'_>,
+    ) -> Result<Reply, Failure> {
+        Err(not_yet("info"))
+    }
+
     /// Execute the info command.
     pub fn execute(&self, apvm: &Apvm) -> apvm_core::Result<()> {
         let project = apvm.registry.get(&self.plugin)?;

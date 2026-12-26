@@ -25,7 +25,10 @@ pub use group::GroupArgs;
 pub use info::InfoArgs;
 #[cfg(test)]
 pub(crate) use inventory::Recorder;
-pub use inventory::{Console, Failure, INTERNAL_ERROR, Terminal, show_failure};
+pub use inventory::{
+    Console, Failure, INTERNAL_ERROR, JsonProblem, Terminal, error_document, json_document,
+    show_failure,
+};
 pub use server::ServerArgs;
 pub use site::SiteArgs;
 pub use skill::SkillArgs;

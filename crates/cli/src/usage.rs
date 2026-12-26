@@ -1,0 +1,666 @@
+//! With `--json`, the document of a run that ends while its arguments are
+//! read: refused arguments, `--help` and `--version`.
+//!
+//! clap ends these runs with an error of its own, before there is a parsed
+//! `--json`: whether it was asked for is read from the raw arguments
+//! ([`json_requested`]). Without it, clap prints and exits as it always does.
+
+use std::ffi::{OsStr, OsString};
+
+use clap::Command;
+use clap::error::{ContextKind, ContextValue, ErrorKind};
+use serde::Serialize;
+
+use apvm_sites::{Code, printable};
+
+use crate::commands::{Console, Failure, JsonProblem, error_document, json_document};
+
+/// The exit status of refused arguments, clap's own.
+const REFUSED: u8 = 2;
+
+/// The `--version` document.
+#[derive(Serialize)]
+struct Version {
+    /// Always `apvm`, whatever command `--version` was given to.
+    name: &'static str,
+    /// The version alone.
+    version: &'static str,
+    /// The authors, as the text shows them.
+    authors: &'static str,
+}
+
+/// The `--help` document.
+#[derive(Serialize)]
+struct Help<'a> {
+    /// The help asked for.
+    help: CommandHelp<'a>,
+}
+
+/// The help of one command.
+#[derive(Serialize)]
+struct CommandHelp<'a> {
+    /// The command, from the program on (`apvm cache clear`).
+    command: String,
+    /// Whether it does nothing without a subcommand.
+    requires_subcommand: bool,
+    /// Its subcommands' names (clap adds its own `help` only while parsing).
+    subcommands: Vec<&'a str>,
+    /// What `--help` prints in text, without colors.
+    text: String,
+}
+
+/// Whether `--json` was asked for, in arguments clap may have refused: it is
+/// one of them, before any `--` (what follows is a value, or WP-CLI's).
+///
+/// # Arguments
+///
+/// * `args` - The raw arguments, the program's name first
+pub fn json_requested(args: &[OsString]) -> bool {
+    options(args).any(|arg| arg == "--json")
+}
+
+/// End a run whose arguments clap did not turn into a command. Without
+/// `--json`, exactly as clap's `parse` does, which exits the process. With
+/// it, the document goes to the output, and clap's text to stderr when it is
+/// an error.
+///
+/// # Arguments
+///
+/// * `error` - What clap returned
+/// * `apvm` - The program's definition
+/// * `args` - The raw arguments, the program's name first
+/// * `console` - Where the document goes
+///
+/// # Returns
+///
+/// The exit status: 0 for help and version, else 2.
+pub fn end(
+    error: &clap::Error,
+    apvm: &Command,
+    args: &[OsString],
+    console: &mut Console<'_>,
+) -> u8 {
+    if !json_requested(args) {
+        error.exit();
+    }
+    // A document that cannot be built (not expected) prints nothing.
+    if let Ok(document) = document(error, apvm, args) {
+        console.show(&document, true);
+    }
+    if !error.use_stderr() {
+        return 0;
+    }
+    // Best effort: a closed stderr does not change the exit status.
+    let _ = error.print();
+    REFUSED
+}
+
+/// clap's error for `--json` with `--quiet`, for the case clap lets through:
+/// a global `--json` before the subcommand is not seen by the
+/// `conflicts_with` of the subcommand's `--quiet`.
+///
+/// # Arguments
+///
+/// * `apvm` - The program's definition
+/// * `args` - The raw arguments, the program's name first
+pub fn json_with_quiet(mut apvm: Command, args: &[OsString]) -> clap::Error {
+    // Gives each command its full name, for the error's usage line.
+    apvm.build();
+    let (_, command) = command_at(&apvm, args);
+    let mut error = command.clone().error(
+        ErrorKind::ArgumentConflict,
+        "the argument '--json' cannot be used with '--quiet'",
+    );
+    error.insert(
+        ContextKind::InvalidArg,
+        ContextValue::String("--json".into()),
+    );
+    error
+}
+
+/// The document of `error`.
+///
+/// # Arguments
+///
+/// * `error` - What clap returned
+/// * `apvm` - The program's definition
+/// * `args` - The raw arguments, the program's name first
+///
+/// # Errors
+///
+/// Those of [`json_document`].
+fn document(error: &clap::Error, apvm: &Command, args: &[OsString]) -> Result<String, Failure> {
+    match error.kind() {
+        ErrorKind::DisplayVersion => json_document(&Version {
+            name: "apvm",
+            version: env!("CARGO_PKG_VERSION"),
+            authors: env!("CARGO_PKG_AUTHORS"),
+        }),
+        ErrorKind::DisplayHelp => json_document(&Help {
+            help: command_help(error, apvm, args),
+        }),
+        _ => refusal(error, args),
+    }
+}
+
+/// The help clap was asked for.
+///
+/// # Arguments
+///
+/// * `error` - clap's [`ErrorKind::DisplayHelp`], which holds the text
+/// * `apvm` - The program's definition
+/// * `args` - The raw arguments, the program's name first
+fn command_help<'a>(error: &clap::Error, apvm: &'a Command, args: &[OsString]) -> CommandHelp<'a> {
+    let (name, command) = command_at(apvm, args);
+    CommandHelp {
+        command: name,
+        requires_subcommand: command.is_subcommand_required_set(),
+        subcommands: command.get_subcommands().map(Command::get_name).collect(),
+        text: plain(error),
+    }
+}
+
+/// The error document of arguments clap refused.
+///
+/// What is typed to `config` may be a token, wherever it stands, and stdout
+/// is what gets logged: then ([`names_config`]) the document only says what
+/// kind of error it is. stderr keeps clap's text.
+///
+/// # Arguments
+///
+/// * `error` - What clap returned
+/// * `args` - The raw arguments, the program's name first
+///
+/// # Errors
+///
+/// Those of [`error_document`].
+fn refusal(error: &clap::Error, args: &[OsString]) -> Result<String, Failure> {
+    let code = Code::InvalidInput.as_str();
+    let kind = error.kind().to_string();
+    if args.iter().skip(1).any(|arg| names_config(arg)) {
+        return error_document(code, &kind, Vec::new());
+    }
+    let arguments = refused_arguments(error);
+    let problems = arguments
+        .iter()
+        .map(|argument| JsonProblem {
+            location: argument,
+            message: &kind,
+        })
+        .collect();
+    error_document(code, &message(error), problems)
+}
+
+/// Whether a word of `arg` starts with `config`, in any case: the command,
+/// or a mistyped one that may hold a token too, such as `config=…` or a whole
+/// command line quoted as one argument (`"config set token …"`). A word like
+/// `configs` only costs the document some detail.
+///
+/// # Arguments
+///
+/// * `arg` - One raw argument, compared as bytes: it may not be text
+fn names_config(arg: &OsStr) -> bool {
+    const CONFIG: &[u8] = b"config";
+    arg.as_encoded_bytes()
+        .split(u8::is_ascii_whitespace)
+        .filter_map(|word| word.get(..CONFIG.len()))
+        .any(|start| start.eq_ignore_ascii_case(CONFIG))
+}
+
+/// What is wrong, from clap's text: its first paragraph, without the
+/// `error: ` label (the tips and the usage follow it).
+///
+/// # Arguments
+///
+/// * `error` - What clap returned
+fn message(error: &clap::Error) -> String {
+    // The one error whose text is the command's help.
+    if error.kind() == ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand {
+        return "a command is required".into();
+    }
+    let text = plain(error);
+    let paragraph = text.split("\n\n").next().unwrap_or(&text);
+    let message = paragraph.strip_prefix("error: ").unwrap_or(paragraph);
+    message.trim_end().into()
+}
+
+/// The arguments `error` is about, as clap names them (`--port <N>`), with
+/// control characters escaped: no document holds a color, not even a typed
+/// one.
+///
+/// # Arguments
+///
+/// * `error` - What clap returned
+fn refused_arguments(error: &clap::Error) -> Vec<String> {
+    let arguments = match error.get(ContextKind::InvalidArg) {
+        Some(ContextValue::String(argument)) => std::slice::from_ref(argument),
+        Some(ContextValue::Strings(arguments)) => arguments,
+        _ => &[],
+    };
+    arguments.iter().map(|text| printable(text)).collect()
+}
+
+/// clap's text without colors, whatever the terminal: `Display` drops them.
+///
+/// # Arguments
+///
+/// * `error` - What clap returned
+fn plain(error: &clap::Error) -> String {
+    error.render().to_string()
+}
+
+/// The command `args` name, and its full name: each argument that is a
+/// subcommand of the one reached so far leads to it. The others are passed
+/// by, clap's own `help` included (`help cache clear`), up to `--help`,
+/// where clap stops reading.
+///
+/// # Arguments
+///
+/// * `apvm` - The program's definition
+/// * `args` - The raw arguments, the program's name first
+fn command_at<'a>(apvm: &'a Command, args: &[OsString]) -> (String, &'a Command) {
+    let mut name = apvm.get_name().to_string();
+    let mut command = apvm;
+    for arg in options(args).take_while(|arg| !asks_for_help(arg)) {
+        if let Some(subcommand) = command.find_subcommand(arg) {
+            name = format!("{name} {}", subcommand.get_name());
+            command = subcommand;
+        }
+    }
+    (name, command)
+}
+
+/// Whether `arg` is `--help`, or `-h` alone or first of several flags (`-hV`).
+///
+/// # Arguments
+///
+/// * `arg` - One raw argument
+fn asks_for_help(arg: &OsStr) -> bool {
+    arg == "--help" || arg.as_encoded_bytes().starts_with(b"-h")
+}
+
+/// The arguments clap may read as options or commands: those before the
+/// first `--`, without the program's name.
+///
+/// # Arguments
+///
+/// * `args` - The raw arguments, the program's name first
+fn options(args: &[OsString]) -> impl Iterator<Item = &OsStr> {
+    args.iter()
+        .skip(1)
+        .map(OsString::as_os_str)
+        .take_while(|arg| *arg != "--")
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::{Cli, parse};
+
+    /// `apvm` and the words of `line`, as the process gets them.
+    fn words(line: &str) -> Vec<OsString> {
+        std::iter::once("apvm")
+            .chain(line.split_whitespace())
+            .map(OsString::from)
+            .collect()
+    }
+
+    /// The document of `args`, which must not give a command to run.
+    #[track_caller]
+    fn document_of(args: &[OsString]) -> Value {
+        let Err(error) = parse(args) else {
+            panic!("a command to run: {args:?}");
+        };
+        let text = document(&error, &Cli::command(), args).expect("serializes");
+        serde_json::from_str(&text).expect("one document")
+    }
+
+    /// The `error` of [`document_of`] for the words of `line`.
+    #[track_caller]
+    fn refused(line: &str) -> Value {
+        let document = document_of(&words(line));
+        assert_eq!(document["schema"], 1, "{line}");
+        assert_eq!(document["error"]["code"], "invalid_input", "{line}");
+        document["error"].clone()
+    }
+
+    /// Every command and subcommand, as the words after `apvm`.
+    fn every_command() -> Vec<String> {
+        fn walk(command: &Command, path: &str, found: &mut Vec<String>) {
+            found.push(path.trim_start().to_string());
+            for subcommand in command.get_subcommands() {
+                walk(
+                    subcommand,
+                    &format!("{path} {}", subcommand.get_name()),
+                    found,
+                );
+            }
+        }
+        let mut found = Vec::new();
+        walk(&Cli::command(), "", &mut found);
+        assert!(found.len() > 49, "{found:?}");
+        found
+    }
+
+    #[test]
+    fn json_is_asked_for_before_two_dashes_only() {
+        for line in [
+            "--json",
+            "--json nope",
+            "wp run -s x --json -- plugin list",
+            "config set token --json",
+            "server add a --notes --json",
+        ] {
+            assert!(json_requested(&words(line)), "{line}");
+        }
+        for line in [
+            "",
+            "list",
+            "wp run -s x plugin -- plugin list --json",
+            "config set token a b -- --json",
+            "list --json=true",
+            "server add a --notes=--json",
+        ] {
+            assert!(!json_requested(&words(line)), "{line}");
+        }
+        // The program's own name is not an argument.
+        assert!(!json_requested(&["--json".into()]));
+        assert!(!json_requested(&[]));
+    }
+
+    #[test]
+    fn an_error_says_what_clap_says_and_where() {
+        let problem =
+            |location: &str, message: &str| json!([{"location": location, "message": message}]);
+        for (line, message, problems) in [
+            (
+                "--json list --nope",
+                "unexpected argument '--nope' found",
+                problem("--nope", "unexpected argument found"),
+            ),
+            (
+                "--json server add a --host h --port z",
+                "invalid value 'z' for '--port <N>': invalid digit found in string",
+                problem("--port <N>", "invalid value for one of the arguments"),
+            ),
+            (
+                "--json skill install --target x",
+                "invalid value 'x' for '--target <TARGET>'\n  [possible values: all, claude, agents]",
+                problem(
+                    "--target <TARGET>",
+                    "one of the values isn't valid for an argument",
+                ),
+            ),
+            (
+                "--json --json",
+                "the argument '--json' cannot be used multiple times",
+                problem(
+                    "--json",
+                    "an argument cannot be used with one or more of the other specified arguments",
+                ),
+            ),
+            ("nope --json", "unrecognized subcommand 'nope'", json!([])),
+            (
+                "help cache --json",
+                "unrecognized subcommand '--json'",
+                json!([]),
+            ),
+        ] {
+            let error = refused(line);
+            assert_eq!(error["message"], message, "{line}");
+            assert_eq!(error["problems"], problems, "{line}");
+        }
+    }
+
+    #[test]
+    fn each_missing_argument_is_a_problem() {
+        let error = refused("build --json");
+        let message = "one or more required arguments were not provided";
+        assert_eq!(
+            error["problems"],
+            json!([
+                {"location": "<PLUGIN>", "message": message},
+                {"location": "<GIT_REF>", "message": message},
+            ])
+        );
+        let expected =
+            "the following required arguments were not provided:\n  <PLUGIN>\n  <GIT_REF>";
+        assert_eq!(error["message"], expected);
+    }
+
+    #[test]
+    fn a_missing_command_is_an_error_of_its_own() {
+        // With an argument of its own, clap names what is missing...
+        for line in ["--json", "cache --json"] {
+            let message = refused(line)["message"].to_string();
+            assert!(
+                message.contains("requires a subcommand but one was not provided"),
+                "{line}: {message}"
+            );
+        }
+        // ...without one, it only shows the help.
+        let error = refused("--json cache");
+        assert_eq!(error["message"], "a command is required");
+        assert_eq!(error["problems"], json!([]));
+    }
+
+    #[test]
+    fn json_and_quiet_are_refused_in_any_order() {
+        for line in [
+            "--json wp is-active -s a x --quiet",
+            "wp --json is-installed --quiet -s a x",
+            "wp is-active -s a x --quiet --json",
+            "wp is-active -s a x --json --quiet",
+        ] {
+            let error = refused(line);
+            let message = error["message"].as_str().expect("a message");
+            assert!(message.contains("cannot be used with"), "{line}: {message}");
+            for flag in ["'--json'", "'--quiet'"] {
+                assert!(message.contains(flag), "{line}: {message}");
+            }
+            let problem = &error["problems"][0];
+            assert!(
+                problem["location"] == "--json" || problem["location"] == "--quiet",
+                "{line}: {problem}"
+            );
+        }
+        // The usage shown is that of the command.
+        let args = words("--json wp is-active -s a x --quiet");
+        let text = plain(&json_with_quiet(Cli::command(), &args));
+        assert!(text.contains("\nUsage: apvm wp is-active "), "{text}");
+    }
+
+    #[test]
+    fn what_is_typed_to_config_is_never_repeated() {
+        for line in [
+            "config SECRETx",
+            "config get token SECRETx",
+            "config unset token SECRETx",
+            "config path SECRETx",
+            "config set token a SECRETx",
+            "config set token a -SECRETx",
+            "config --SECRETx",
+            "config --SECRETx=1",
+            "config set token a --SECRETx",
+            "config help SECRETx",
+            "config get help SECRETx",
+            "help config SECRETx",
+            "--SECRETx config",
+            "SECRETx config",
+            "-- SECRETx config",
+        ] {
+            let args = words(&format!("--json {line}"));
+            let Err(error) = parse(&args) else {
+                panic!("accepted: {line}");
+            };
+            // stderr repeats it: the test would prove nothing otherwise.
+            // (clap names only the first letter of an unknown short flag.)
+            let text = plain(&error);
+            assert!(
+                text.contains("SECRETx") || text.contains("'-S'"),
+                "{line}: {text}"
+            );
+            let document = document_of(&args);
+            let shown = document.to_string().to_lowercase();
+            assert!(!shown.contains("secretx"), "{line}: {shown}");
+            assert_eq!(document["error"]["message"], error.kind().to_string());
+            assert_eq!(document["error"]["problems"], json!([]), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_mistyped_config_command_is_never_repeated_either() {
+        for typed in [
+            &["config set token SECRETx"][..],
+            &[" config set token SECRETx"],
+            &["\n\tconfig set token SECRETx"],
+            &["--verbose config set token SECRETx"],
+            &["CONFIG set token SECRETx"],
+            &["config=SECRETx"],
+            &["configs=SECRETx"],
+            &["CONFIG", "set", "token", "SECRETx"],
+            &["Config=x", "--SECRETx"],
+            &["list", "config=SECRETx"],
+        ] {
+            let mut args = words("--json");
+            args.extend(typed.iter().map(OsString::from));
+            let error = document_of(&args)["error"].clone();
+            let shown = error.to_string().to_lowercase();
+            assert!(!shown.contains("secretx"), "{typed:?}: {shown}");
+            assert!(!shown.contains("config"), "{typed:?}: {shown}");
+            assert_eq!(error["problems"], json!([]), "{typed:?}");
+        }
+    }
+
+    #[test]
+    fn only_words_that_start_with_config_hide_what_was_typed() {
+        for arg in ["config", "Config=x", " config", "é config set", "configs"] {
+            assert!(names_config(OsStr::new(arg)), "{arg}");
+        }
+        for arg in ["", " ", "conf", "--ssh-config", "~/.ssh/config"] {
+            assert!(!names_config(OsStr::new(arg)), "{arg}");
+        }
+        // An argument that is not text is compared too.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            assert!(names_config(OsStr::from_bytes(b"config=\xff")));
+            assert!(!names_config(OsStr::from_bytes(b"\xffconfig")));
+        }
+    }
+
+    #[test]
+    fn arguments_that_are_not_text_are_refused_with_a_document() {
+        #[cfg(unix)]
+        let odd = std::os::unix::ffi::OsStringExt::from_vec(b"\xff".to_vec());
+        #[cfg(windows)]
+        let odd: OsString = std::os::windows::ffi::OsStringExt::from_wide(&[0xD800]);
+        let mut args = words("info --json");
+        args.push(odd);
+        let error = document_of(&args)["error"].clone();
+        assert_eq!(error["code"], "invalid_input");
+        let message = error["message"].as_str().expect("a message");
+        assert!(message.contains("invalid UTF-8"), "{message}");
+    }
+
+    #[test]
+    fn a_typed_color_is_not_in_the_document() {
+        let mut args = words("--json list");
+        args.push("--\u{1b}[31mred".into());
+        let error = document_of(&args)["error"].clone();
+        assert_eq!(error["message"], "unexpected argument '--red' found");
+        assert_eq!(error["problems"][0]["location"], r"--\u{1b}[31mred");
+    }
+
+    #[test]
+    fn version_is_the_same_document_for_every_command() {
+        for line in ["--version --json", "--json -V", "cache clear -V --json"] {
+            assert_eq!(
+                document_of(&words(line)),
+                json!({
+                    "schema": 1,
+                    "name": "apvm",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "authors": env!("CARGO_PKG_AUTHORS"),
+                }),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn help_names_the_command_whose_text_it_holds() {
+        for (line, command) in [
+            ("--help --json", "apvm"),
+            ("--json help", "apvm"),
+            ("--json help cache", "apvm cache"),
+            ("--json cache help clear", "apvm cache clear"),
+            ("cache -h --json", "apvm cache"),
+            // clap stops at the flag: the rest is not read.
+            ("--json --help cache", "apvm"),
+            ("--json cache -hV clear", "apvm cache"),
+            // `list` is the plugin's name here.
+            ("info list --help --json", "apvm info"),
+        ] {
+            let help = document_of(&words(line))["help"].clone();
+            assert_eq!(help["command"], command, "{line}");
+            let text = help["text"].as_str().expect("the text");
+            assert!(
+                text.contains(&format!("Usage: {command} ")),
+                "{line}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_command_has_its_help_and_its_refusals_document() {
+        let root = document_of(&words("--help --json"))["help"].clone();
+        assert_eq!(root["requires_subcommand"], true);
+        assert!(!root["subcommands"].to_string().contains("help"), "{root}");
+        // Runs alone too, unlike the other commands with subcommands.
+        let config = document_of(&words("config --help --json"))["help"].clone();
+        assert_eq!(config["requires_subcommand"], false);
+        assert_eq!(
+            config["subcommands"],
+            json!(["get", "set", "unset", "path"])
+        );
+
+        for command in every_command() {
+            let help = document_of(&words(&format!("{command} --help --json")))["help"].clone();
+            let name = format!("apvm {command}");
+            assert_eq!(help["command"], name.trim_end(), "{command}");
+            let text = help["text"].as_str().expect("the text");
+            assert!(!text.contains('\u{1b}'), "{command}: {text:?}");
+            for subcommand in help["subcommands"].as_array().expect("a list") {
+                let subcommand = subcommand.as_str().expect("a name");
+                assert!(
+                    text.contains(&format!("\n  {subcommand} ")),
+                    "{command}: {text}"
+                );
+            }
+            refused(&format!("{command} --json --no-such-flag"));
+        }
+    }
+
+    #[test]
+    fn a_document_and_the_exit_status_are_given_for_every_end() {
+        for (line, exit) in [
+            ("--help --json", 0),
+            ("--json --version", 0),
+            ("--json --no-such-flag", REFUSED),
+        ] {
+            let args = words(line);
+            let Err(error) = parse(&args) else {
+                panic!("a command to run: {line}");
+            };
+            let mut recorder = crate::commands::Recorder::new();
+            let status = recorder.run(None, |console| end(&error, &Cli::command(), &args, console));
+            assert_eq!(status, exit, "{line}");
+            let document: Value = serde_json::from_str(&recorder.out).expect("one document");
+            assert_eq!(document, document_of(&args), "{line}");
+        }
+    }
+}

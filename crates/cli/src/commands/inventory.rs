@@ -281,13 +281,7 @@ impl Failure {
                 message: &problem.message,
             })
             .collect();
-        json_document(&JsonFailure {
-            error: JsonError {
-                code: self.code(),
-                message,
-                problems,
-            },
-        })
+        error_document(self.code(), &message, problems)
     }
 }
 
@@ -485,18 +479,44 @@ struct JsonError<'a> {
     /// Stable code (plan §4.5).
     code: &'static str,
     /// One-line message.
-    message: String,
+    message: &'a str,
     /// Located problems (locations name flags for refused input).
     problems: Vec<JsonProblem<'a>>,
 }
 
 /// A located problem in `--json` output.
 #[derive(Serialize)]
-struct JsonProblem<'a> {
+pub struct JsonProblem<'a> {
     /// Where (`--port`, `servers[1].host`).
-    location: &'a str,
+    pub location: &'a str,
     /// What is wrong.
-    message: &'a str,
+    pub message: &'a str,
+}
+
+/// The `--json` document of an error:
+/// `{"schema": 1, "error": {"code", "message", "problems": [{"location", "message"}]}}`.
+///
+/// # Arguments
+///
+/// * `code` - Its stable code
+/// * `message` - What went wrong
+/// * `problems` - Where, when it can be told
+///
+/// # Errors
+///
+/// Those of [`json_document`].
+pub fn error_document(
+    code: &'static str,
+    message: &str,
+    problems: Vec<JsonProblem<'_>>,
+) -> Result<String, Failure> {
+    json_document(&JsonFailure {
+        error: JsonError {
+            code,
+            message,
+            problems,
+        },
+    })
 }
 
 /// A library error as shown to a person: problems one per line, then the

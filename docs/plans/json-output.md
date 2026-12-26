@@ -353,12 +353,13 @@ J1.5 starts once J0.3 is merged. Rule if the order changes: one lane at a time o
   - `document(&clap::Error, args)`, by `kind()`:
     - `DisplayVersion` → version, exit 0. `DisplayHelp` → help, exit 0. Both on stdout only.
     - anything else → error `invalid_input`, exit 2, clap's text on stderr (best effort). `message` = rendered text up to the first blank line, without `error: `. `problems` = one per `ContextKind::InvalidArg` value (`String` or `Strings`), with `location` = that value and `message` = `kind().to_string()`.
-    - any argument equal to `config` (D12; this covers `help config X` and `config help X`): `message` = `kind().to_string()`, `problems` = `[]`.
+    - any argument with a word that starts with `config`, ignoring ASCII case, compared as bytes (D12; this covers `help config X`, `config help X`, `config=X` and a command line quoted as one argument, `"config set token X"`; `configs` only loses detail): `message` = `kind().to_string()`, `problems` = `[]`.
     - `DisplayHelpOnMissingArgumentOrSubcommand` carries no message: use `a command is required`. In practice `--json` alone gives `MissingSubcommand` (verified), which has one.
   - D3: after parsing, `--json` with a quiet command → `Cli::command().error(ErrorKind::ArgumentConflict, …)`, through the same `document`. It replaces the `is_quiet()` arm of `reply` in `main.rs`.
   - A failed runtime start prints a document if `json_requested`.
 - **Edge cases:** `--json=true` is an argument error in text (not equal to `--json`); `--json --json` is refused by clap → document; `build --help` holds raw escape codes in its source; clap strips them when printing to a pipe (checked), the document must hold none either.
 - **Tests:** each kind above; `--json` + `--quiet` in both orders → one document, exit 2; a secret in each place of `config` that clap refuses (`config X`, `config get|unset|path token X`, `config set token a X`, `config --X`, `config help X`, `help config X`) is not in stdout, ignoring case; existing `usage_errors_exit_with_code_2` unedited.
+- **Test that must change:** `tests/cli_remote.rs` `wp_status_refuses_bad_input_before_connecting`, only its row with `--quiet --json`: it asserted an empty stdout, and D3 requires a document there. Exit 2, the stderr check and the other eight rows stay.
 - **Done:** G1 closed.
 
 ### J1.4 — Documented contract

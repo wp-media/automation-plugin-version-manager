@@ -25,6 +25,8 @@ use clap::{Args, Subcommand, ValueEnum};
 
 use apvm_core::error::{Error, Result};
 
+use super::inventory::{Console, Failure};
+use super::json::{Reply, not_yet};
 use crate::status::{error, info, print_line, success, warn};
 
 mod embedded;
@@ -106,6 +108,24 @@ impl SkillTargetArg {
 }
 
 impl SkillArgs {
+    /// The command's `--json` answer. Not made yet: refused ([`not_yet`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `_verbose` - `--verbose`: list the embedded files on stderr
+    /// * `_console` - The run's console (`main`'s): notices for the document
+    ///
+    /// # Errors
+    ///
+    /// The refusal.
+    pub fn reply(
+        &self,
+        _verbose: bool,
+        _console: &mut Console<'_>,
+    ) -> std::result::Result<Reply, Failure> {
+        Err(not_yet("skill"))
+    }
+
     /// Execute the skill command.
     ///
     /// # Arguments

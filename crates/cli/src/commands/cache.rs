@@ -28,6 +28,8 @@ use apvm_core::maintenance::{
     UsageReport, VerifyIssue, VerifyMode, VerifyProblem,
 };
 
+use super::inventory::{self, Failure};
+use super::json::{Reply, not_yet};
 use crate::prompt;
 
 /// Arguments for the `cache` command.
@@ -117,6 +119,24 @@ impl CleanArgs {
 }
 
 impl CacheArgs {
+    /// The command's `--json` answer. Not made yet: refused ([`not_yet`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `_cache_dir` - The resolved cache directory
+    /// * `_console` - The run's console (`main`'s): notices for the document
+    ///
+    /// # Errors
+    ///
+    /// The refusal.
+    pub fn reply(
+        &self,
+        _cache_dir: &Path,
+        _console: &mut inventory::Console<'_>,
+    ) -> Result<Reply, Failure> {
+        Err(not_yet("cache"))
+    }
+
     /// Execute the cache command against `cache_dir` (the resolved cache
     /// directory — config override or default) on the real terminal.
     pub fn execute(&self, cache_dir: &Path) -> apvm_core::Result<()> {

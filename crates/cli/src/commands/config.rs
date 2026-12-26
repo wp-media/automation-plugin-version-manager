@@ -17,6 +17,8 @@ use clap::{Args, Subcommand};
 use apvm_config::{ConfigFile, ConfigKey};
 use apvm_core::config_io::{load_config_file_raw, save_config_file};
 
+use super::inventory::{Console, Failure};
+use super::json::{Reply, not_yet};
 use crate::defaults;
 use crate::paths::Paths;
 use crate::sanitize::{SanitizeResult, sanitize_value};
@@ -55,6 +57,20 @@ pub enum ConfigAction {
 }
 
 impl ConfigArgs {
+    /// The command's `--json` answer. Not made yet: refused ([`not_yet`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `_paths` - The APVM home's paths
+    /// * `_console` - The run's console (`main`'s): notices for the document
+    ///
+    /// # Errors
+    ///
+    /// The refusal.
+    pub fn reply(&self, _paths: &Paths, _console: &mut Console<'_>) -> Result<Reply, Failure> {
+        Err(not_yet("config"))
+    }
+
     /// Execute the config command.
     pub fn execute(&self, paths: &Paths) -> apvm_core::Result<()> {
         match &self.action {

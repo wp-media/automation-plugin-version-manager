@@ -175,6 +175,99 @@ fn a_quiet_status_query_with_json_is_refused_with_a_document() {
 }
 
 #[test]
+fn refused_arguments_are_one_document_and_claps_text_on_stderr() {
+    let sandbox = Sandbox::new();
+    for args in [
+        &[][..],
+        &["cache"],
+        &["no-such-command"],
+        &["build"],
+        &["list", "--no-such-flag"],
+        &["config", "set", "token"],
+        &["wp", "run", "-s", "a", "plugin", "--", "list"],
+    ] {
+        let json_first: Vec<&str> = std::iter::once("--json")
+            .chain(args.iter().copied())
+            .collect();
+        let out = sandbox.run(&json_first);
+        assert_exit(&out, 2);
+        assert_eq!(json(&out)["error"]["code"], "invalid_input", "{args:?}");
+        assert!(stderr(&out).contains("Usage: apvm"), "{args:?}");
+    }
+    // Not apvm's `--json`: text, as without it.
+    for args in [
+        &["wp", "run", "-s", "a", "plugin", "--", "list", "--json"][..],
+        &["list", "--json=true"],
+    ] {
+        let out = sandbox.run(args);
+        assert_exit(&out, 2);
+        assert_eq!(stdout(&out), "", "{args:?}");
+    }
+}
+
+#[test]
+fn a_token_in_refused_config_arguments_is_only_on_stderr() {
+    let out = Sandbox::new().run(&["config", "set", "token", "a", "ghp_SECRET", "--json"]);
+    assert_exit(&out, 2);
+    assert!(stderr(&out).contains("ghp_SECRET"), "{}", stderr(&out));
+    assert_eq!(
+        json(&out)["error"],
+        serde_json::json!({
+            "code": "invalid_input", "message": "unexpected argument found", "problems": [],
+        })
+    );
+}
+
+#[test]
+fn help_and_version_are_documents_with_the_same_content_as_the_text() {
+    let sandbox = Sandbox::new();
+    for args in [
+        &["--help"][..],
+        &["-h"],
+        &["build", "--help"],
+        &["help", "cache"],
+    ] {
+        let text = sandbox.run(args);
+        let args: Vec<&str> = std::iter::once("--json")
+            .chain(args.iter().copied())
+            .collect();
+        let out = sandbox.run(&args);
+        assert_exit(&out, 0);
+        assert_eq!(stderr(&out), "", "{args:?}");
+        let document = json(&out);
+        assert_eq!(document["help"]["text"], stdout(&text), "{args:?}");
+    }
+    let out = sandbox.run(&["--version", "--json"]);
+    assert_exit(&out, 0);
+    assert_eq!(stderr(&out), "");
+    assert_eq!(json(&out)["version"], env!("CARGO_PKG_VERSION"));
+}
+
+#[test]
+fn a_closed_stream_does_not_change_how_refused_arguments_and_help_end() {
+    let sandbox = Sandbox::new();
+    for (args, exit) in [
+        (&["--json", "no-such-command"][..], 2),
+        (&["--json", "cache"], 2),
+        (&["--json", "--help"], 0),
+        (&["--json", "--version"], 0),
+    ] {
+        let (reader, writer) = std::io::pipe().expect("create pipe");
+        drop(reader);
+        let out = sandbox
+            .command_for(Path::new(common::APVM))
+            .args(args)
+            .stdout(writer)
+            .output()
+            .expect("run apvm");
+        assert_exit(&out, exit);
+        let out = run_with_closed_stderr(&sandbox, args, &[]);
+        assert_exit(&out, exit);
+        assert_eq!(json(&out)["schema"], 1, "{args:?}");
+    }
+}
+
+#[test]
 fn a_config_file_apvm_cannot_use_is_one_document_without_its_values() {
     let sandbox = Sandbox::new();
     let file = sandbox.config_file();
@@ -191,6 +284,26 @@ fn a_config_file_apvm_cannot_use_is_one_document_without_its_values() {
     assert_eq!(json(&out)["error"]["code"], "invalid_input");
     let shown = stdout(&out).to_lowercase();
     assert!(!shown.contains("ghp_secret"), "{shown}");
+}
+
+#[test]
+fn every_command_that_loads_the_config_file_refuses_a_bad_one_without_its_values() {
+    let sandbox = Sandbox::new();
+    let file = sandbox.config_file();
+    std::fs::create_dir_all(file.parent().expect("a parent")).expect("~/.apvm");
+    std::fs::write(&file, r#"{"cache_enabled": "ghp_SECRET"}"#).expect("config.json");
+    for args in [
+        &["build", "imagify", "develop", "--json"][..],
+        &["info", "imagify", "--json"],
+        &["cache", "info", "--json"],
+    ] {
+        let out = sandbox.run(args);
+        assert_exit(&out, 1);
+        let message = json(&out)["error"]["message"].to_string();
+        assert!(message.contains("config file"), "{args:?}: {message}");
+        let shown = stdout(&out).to_lowercase();
+        assert!(!shown.contains("ghp_secret"), "{args:?}: {shown}");
+    }
 }
 
 #[test]
