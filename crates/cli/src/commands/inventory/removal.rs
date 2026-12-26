@@ -58,16 +58,43 @@ enum Confirmation<S> {
     Declined,
 }
 
-/// Run `removal`: ask unless `yes` (printing [`ABORTED`] when declined),
-/// then remove in one `io::update`, unless what would go differs from what
-/// was confirmed.
+/// [`remove_or_decline`], printing [`ABORTED`] when declined: for text
+/// output.
+///
+/// # Arguments
+///
+/// Those of [`remove_or_decline`].
+///
+/// # Returns
+///
+/// What was removed, or `None` when the user declined.
+///
+/// # Errors
+///
+/// Those of [`remove_or_decline`].
+pub fn remove_confirmed<R: Removal>(
+    path: &Path,
+    removal: &R,
+    yes: bool,
+    console: &mut Console<'_>,
+) -> Result<Option<R::Removed>, Failure> {
+    let removed = remove_or_decline(path, removal, yes, console)?;
+    if removed.is_none() {
+        console.print(ABORTED);
+    }
+    Ok(removed)
+}
+
+/// Run `removal`: ask unless `yes`, then remove in one `io::update`, unless
+/// what would go differs from what was confirmed. It only asks: how it
+/// ended, declined included, is the caller's to print.
 ///
 /// # Arguments
 ///
 /// * `path` - The inventory file
 /// * `removal` - What to remove
 /// * `yes` - Whether `-y`/`--yes` was passed
-/// * `console` - Where to ask and print
+/// * `console` - Where to ask
 ///
 /// # Returns
 ///
@@ -78,17 +105,14 @@ enum Confirmation<S> {
 /// The library's refusal (before any question when it refuses the
 /// preview); those of [`confirm_change`]; the [`Removal::changed`]
 /// failure when the scope differs (nothing is written then).
-pub fn remove_confirmed<R: Removal>(
+pub fn remove_or_decline<R: Removal>(
     path: &Path,
     removal: &R,
     yes: bool,
     console: &mut Console<'_>,
 ) -> Result<Option<R::Removed>, Failure> {
     let confirmed = match confirm(path, removal, yes, console)? {
-        Confirmation::Declined => {
-            console.print(ABORTED);
-            return Ok(None);
-        }
+        Confirmation::Declined => return Ok(None),
         Confirmation::Skipped => None,
         Confirmation::Confirmed(scope) => Some(scope),
     };
@@ -198,6 +222,24 @@ mod tests {
         assert_eq!(recorder.asked, ["Remove a? [y/N]"]);
         assert_eq!(recorder.out, ABORTED);
         assert_eq!(std::fs::read(&path).expect("read"), before);
+    }
+
+    #[test]
+    fn remove_or_decline_prints_nothing_whatever_the_answer() {
+        for (answer, removed) in [(false, None), (true, Some("a"))] {
+            let (_dir, path) = seeded();
+            let mut recorder = Recorder::new();
+            let result = recorder.run(Some(answer), |console| {
+                remove_or_decline(&path, &ByHost("a"), false, console)
+            });
+            let gone = result.expect("asked").map(|removal| removal.server.id);
+            assert_eq!(gone.as_deref(), removed);
+            assert_eq!(recorder.asked, ["Remove a? [y/N]"]);
+            assert_eq!((&*recorder.out, &*recorder.err), ("", ""));
+            assert!(recorder.notices.is_empty());
+            let kept = io::load(&path).expect("load").server("a").is_some();
+            assert_eq!(kept, !answer);
+        }
     }
 
     #[test]

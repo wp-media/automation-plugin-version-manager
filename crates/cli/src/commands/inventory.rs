@@ -18,8 +18,10 @@
 //! - [`field_table`]: the one-table field pattern (each command declares its
 //!   settings once; applying, clearing, conflicts, reports and the locked
 //!   change derive from it).
-//! - [`remove_confirmed`]: removals that ask first and re-check what was
-//!   confirmed under the lock.
+//! - [`remove_confirmed`], [`removal::remove_or_decline`]: removals that ask
+//!   first and re-check what was confirmed under the lock.
+//! - [`error_document`], [`aborted_document`]: the `--json` documents of a
+//!   failure and of a declined question.
 //!
 //! Every change goes through `apvm_sites::inventory::io::update` (lock →
 //! load → change → save, all under the inventory's lock), never a `load`
@@ -38,7 +40,7 @@ use crate::prompt;
 use crate::status::{warn_line, yellow};
 
 pub mod field_table;
-mod removal;
+pub mod removal;
 
 pub use removal::{ABORTED, Removal, remove_confirmed};
 
@@ -516,6 +518,35 @@ pub fn error_document(
             message,
             problems,
         },
+    })
+}
+
+/// The `--json` document of a declined question (nothing changed, exit 0):
+/// `{"schema": 1, "operation", "aborted": true, "ok": true}`.
+///
+/// # Arguments
+///
+/// * `operation` - What was not done: the command (`server remove`), for a
+///   `wp` command its bare name (`run`)
+///
+/// # Errors
+///
+/// Those of [`json_document`].
+pub fn aborted_document(operation: &str) -> Result<String, Failure> {
+    /// The document's fields.
+    #[derive(Serialize)]
+    struct Aborted<'a> {
+        /// What was not done.
+        operation: &'a str,
+        /// Always true.
+        aborted: bool,
+        /// Always true: nothing failed.
+        ok: bool,
+    }
+    json_document(&Aborted {
+        operation,
+        aborted: true,
+        ok: true,
     })
 }
 
@@ -1731,6 +1762,15 @@ mod tests {
         let json: serde_json::Value = serde_json::from_str(&text).expect("JSON");
         assert_eq!(json, serde_json::json!({"schema": 1, "servers": [1]}));
         assert!(text.find("schema") < text.find("servers"), "{text}");
+    }
+
+    #[test]
+    fn an_aborted_document_names_what_was_not_done() {
+        assert_eq!(
+            aborted_document("server remove").expect("serializes"),
+            "{\n  \"schema\": 1,\n  \"operation\": \"server remove\",\n  \
+             \"aborted\": true,\n  \"ok\": true\n}\n"
+        );
     }
 
     #[test]
