@@ -40,9 +40,14 @@ pub(super) const RELEASE: &str = r#"{
 
 /// Packages the checked-out `f` file. Its version is only known after a
 /// checkout (always `1.0.0`), unless the caller pins one.
-struct SourceBuilder {
+#[derive(Default)]
+pub(super) struct SourceBuilder {
     /// The files its version could be looked up in before a clone.
-    version_files: Vec<&'static str>,
+    pub(super) version_files: Vec<&'static str>,
+    /// Shell code run first by its setup step (`None`: it has no such step).
+    pub(super) setup: Option<String>,
+    /// Shell code run first by its build step.
+    pub(super) before_package: String,
 }
 
 impl Builder for SourceBuilder {
@@ -59,10 +64,15 @@ impl Builder for SourceBuilder {
         vec!["f"]
     }
     fn setup_commands(&self) -> Vec<BuildStep> {
-        vec![]
+        let setup = self.setup.as_ref();
+        setup
+            .map(|script| BuildStep::new("set up", script.as_str()))
+            .into_iter()
+            .collect()
     }
     fn build_commands(&self, _: &BuildContext, _: &str, _: &[&str]) -> Vec<BuildStep> {
-        vec![BuildStep::new("package", "cp f plugin.zip")]
+        let script = format!("{}\ncp f plugin.zip", self.before_package);
+        vec![BuildStep::new("package", script)]
     }
     fn artifacts(&self, _: &BuildContext, _: &str, _: &[&str]) -> Result<Vec<BuildArtifact>> {
         Ok(vec![BuildArtifact {
@@ -72,7 +82,7 @@ impl Builder for SourceBuilder {
         }])
     }
     fn matches_release_asset(&self, asset_name: &str) -> bool {
-        asset_name == "plugin.zip"
+        asset_name.starts_with("plugin")
     }
 }
 
@@ -93,6 +103,15 @@ impl Fixture {
     /// The same, the project cloned from `url` instead (`None`: from the
     /// repository) and its version looked up in `version_files` first.
     pub(super) fn cloning(url: Option<String>, version_files: Vec<&'static str>) -> Self {
+        let builder = SourceBuilder {
+            version_files,
+            ..SourceBuilder::default()
+        };
+        Self::building(url, builder)
+    }
+
+    /// The same, built by `builder`.
+    pub(super) fn building(url: Option<String>, builder: SourceBuilder) -> Self {
         let origin = make_remote_repo();
         let cache = TempDir::new().unwrap();
         let mut registry = ProjectRegistry::new();
@@ -104,7 +123,7 @@ impl Fixture {
             default_branch: "main".to_string(),
             is_private: false,
             has_releases: true,
-            builder: Box::new(SourceBuilder { version_files }),
+            builder: Box::new(builder),
         });
         Self {
             store: Arc::new(ArtifactStore::open(cache.path()).unwrap()),

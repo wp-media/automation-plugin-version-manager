@@ -32,6 +32,7 @@ use std::path::Path;
 use tokio::process::Command;
 
 use super::auth::TokenAuth;
+use super::scratch::ScratchDir;
 use crate::error::{Error, Result};
 
 /// Snapshot of the refs advertised by a remote repository.
@@ -215,10 +216,11 @@ impl RemoteGit {
         }
 
         // Throwaway bare repo; auto-removed on drop (even on error).
-        let probe = tempfile::Builder::new()
+        let probe: ScratchDir = tempfile::Builder::new()
             .prefix("apvm-ref-probe-")
             .tempdir()
-            .map_err(Error::Io)?;
+            .map_err(Error::Io)?
+            .into();
 
         self.run_git_in(
             probe.path(),

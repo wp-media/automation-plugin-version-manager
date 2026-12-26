@@ -432,7 +432,7 @@ pub struct ResolvedRef {
 
 ### `BuildWorkspace`
 
-Manages a temporary directory for build operations using [`tempfile::TempDir`](https://docs.rs/tempfile/3/tempfile/struct.TempDir.html). The directory is automatically cleaned up when dropped. `new(namespace, url, token)` names the clone directory after the URL's last segment; `with_repo_name(namespace, source, repo_name, token)` takes the name explicitly (one normal path component, else `Error::Build`): local builds pass the registry repository's name, never the user's directory name, which builders splice into shell commands. `restrict_to_owner()` makes the temp directory `0700` (Unix; `tempfile` creates it with the umask's default, e.g. `0755`); `clone_local(&LocalRepo)` clones through `LocalRepo::clone_into`.
+Manages a temporary directory for build operations, removed when the workspace is dropped. A killed build tool may still create a file at that moment, so a removal that fails with "directory not empty" is tried again for up to 1 s, blocking. `new(namespace, url, token)` names the clone directory after the URL's last segment; `with_repo_name(namespace, source, repo_name, token)` takes the name explicitly (one normal path component, else `Error::Build`): local builds pass the registry repository's name, never the user's directory name, which builders splice into shell commands. `restrict_to_owner()` makes the temp directory `0700` (Unix; `tempfile` creates it with the umask's default, e.g. `0755`); `clone_local(&LocalRepo)` clones through `LocalRepo::clone_into`.
 
 ### `GitHubRepo`
 
@@ -509,7 +509,7 @@ Two steps do not end the build at their limit: an optional tool that is not inst
 To cancel a build, drop its future (e.g. `tokio::select!`, `JoinHandle::abort`). Stopped either way:
 
 - the running step's [process tree](#child-processes) is killed, except a process whose parent had already exited and, on Windows, everything but the command itself;
-- the temporary workspace is removed, and nothing of the build writes to the output directory any more. Zips put there before the stop stay, complete, but may not be all of them: ignore them;
+- the temporary workspace is removed (on Windows, files still open may stay), and nothing of the build writes to the output directory any more. Zips put there before the stop stay, complete, but may not be all of them: ignore them;
 - a cache write under way goes on in the background from its own copies (a warm's fails once its workspace is gone): the build is cached completely or not at all.
 
 ### Trust gate (`ForkApproval`)

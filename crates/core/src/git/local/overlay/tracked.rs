@@ -370,7 +370,7 @@ pub(super) fn content_git(dir: &Path) -> tokio::process::Command {
 async fn write_patch(root: &Path, base: &str, excludes: &[OsString]) -> Result<PatchFile> {
     let dir = private_tempdir()?;
     let path = dir.path().join("uncommitted.patch");
-    let file = create_private(&path).await?;
+    let file = create_private(&path)?;
     let mut cmd = content_git(root);
     cmd.args(diff_index_args(base)).args(excludes);
     run_to_file(cmd, file).await?;
@@ -399,16 +399,20 @@ fn private_tempdir() -> std::io::Result<tempfile::TempDir> {
 }
 
 /// Creates the new file `path`, readable and writable by its owner only on
-/// Unix (0600).
+/// Unix (0600). Synchronous, so a stopped build removes the directory only
+/// after the file is there, never while it is being made.
 ///
 /// # Errors
 /// When it exists or cannot be created.
-async fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
-    let mut options = tokio::fs::OpenOptions::new();
+fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
-    options.mode(0o600);
-    Ok(options.open(path).await?.into_std().await)
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
 }
 
 /// Runs `cmd` with its stdout written to `file` and stdin closed.

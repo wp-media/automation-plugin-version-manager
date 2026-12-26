@@ -962,10 +962,23 @@ pub struct BuildCommand<'a> {
     /// GitHub's own, so no fake server can stall it).
     #[cfg(test)]
     version_lookup_stalls: bool,
+    /// Test seam: downloads a release's assets instead of
+    /// [`download_asset_owned`], whose URL is GitHub's own.
+    #[cfg(test)]
+    asset_download: Option<AssetDownload>,
     /// Test seam: what git was handed (see [`GitSeen`]).
     #[cfg(test)]
     git_seen: std::sync::Mutex<GitSeen>,
 }
+
+/// Test seam: a download of one asset, ending with its name and content.
+#[cfg(test)]
+pub(crate) type AssetDownloading =
+    std::pin::Pin<Box<dyn Future<Output = Result<(String, Vec<u8>)>> + Send>>;
+
+/// Test seam: starts the download of an asset.
+#[cfg(test)]
+pub(crate) type AssetDownload = fn(&ReleaseAsset) -> AssetDownloading;
 
 /// Test seam: what a build handed git, recorded where it is handed over,
 /// so tests check the call sites (not only the helpers they call).
@@ -1003,6 +1016,8 @@ impl<'a> BuildCommand<'a> {
             target_url: None,
             #[cfg(test)]
             version_lookup_stalls: false,
+            #[cfg(test)]
+            asset_download: None,
             #[cfg(test)]
             git_seen: std::sync::Mutex::default(),
         }
@@ -1051,6 +1066,14 @@ impl<'a> BuildCommand<'a> {
     #[cfg(test)]
     pub(crate) fn with_stalled_version_lookup(mut self) -> Self {
         self.version_lookup_stalls = true;
+        self
+    }
+
+    /// Test seam: download a release's assets with `download` (see
+    /// `asset_download`).
+    #[cfg(test)]
+    pub(crate) fn with_asset_download(mut self, download: AssetDownload) -> Self {
+        self.asset_download = Some(download);
         self
     }
 
@@ -2516,6 +2539,11 @@ impl<'a> BuildCommand<'a> {
                         format!("GET {}", asset.download_url),
                     ),
                 });
+                #[cfg(test)]
+                if let Some(download) = self.asset_download {
+                    download_tasks.spawn(download(asset));
+                    continue;
+                }
                 download_tasks.spawn(download_asset_owned(
                     token.clone(),
                     owner.to_string(),
@@ -2671,6 +2699,9 @@ mod delivery_tests;
 
 #[cfg(all(test, unix))]
 mod step_limit_tests;
+
+#[cfg(all(test, unix))]
+mod stop_tests;
 
 #[cfg(test)]
 mod tests {
