@@ -119,7 +119,7 @@ Per `wp` command: [all exit codes](sites.md#all-exit-codes).
 | `invalid_input` | arguments, unknown plugin or git reference, an unusable `--repo` or `--from-repo`, a private repository without a token, an unusable GitHub token, config file not readable or not valid, no home directory |
 | `confirmation_required` | a question, no `-y`, and stdin or stderr is not a terminal (`message` says which) |
 | `not_approved` | the code to build was not approved |
-| `build_failed`, `build_timed_out` | the build failed (an unusable output directory included), or passed its time limit |
+| `build_failed`, `build_timed_out` | the build failed (an unusable output directory included: `message` names it), or passed its time limit |
 | `cache_failed`, `config_failed`, `skill_failed`, `update_failed`, `uninstall_failed` | any other failure of that command |
 | `internal_error` | should not happen |
 

@@ -387,10 +387,7 @@ fn document(
     cache_dir: &Path,
     output: &BuildOutput,
 ) -> Document {
-    // A warm that could not cache a file (the cache is off, cannot be
-    // written, or refused it) names the build's workspace, already removed.
-    // It may have been below the cache, so being there is not enough.
-    let is_kept = |path: &Path| !args.warm_cache || path.starts_with(cache_dir) && path.exists();
+    let is_kept = |path: &Path| !args.warm_cache || super::is_cached(path, cache_dir);
     Document {
         operation: if args.warm_cache {
             "warm_cache"

@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "error": {
+    "code": "build_failed",
+    "message": "IO error: Failed to create output directory '<SCRATCH>/repo/imagify.php': File exists (os error 17)",
+    "problems": []
+  },
+  "notices": [
+    {
+      "kind": "reference",
+      "message": "branch 'develop' @ 4cb2e9d"
+    }
+  ]
+}

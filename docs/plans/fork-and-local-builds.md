@@ -170,7 +170,7 @@ Run after `resolve`, before `snapshot`/clone. All reads are plumbing with `GIT_O
 
 ## 5. Phases
 
-Effort: XS < 1 h · S ≈ half day · M ≈ 1 day · L ≈ 2–3 days. Every phase ends with the full validation suite from `CLAUDE.md` (fmt, clippy `-D warnings`, test, doc), run with `APVM_CACHE_DIR` and `HOME` pointed at temp dirs for any CLI exercise.
+Effort: XS < 1 h · S ≈ half day · M ≈ 1 day · L ≈ 2–3 days. Every phase ends with the full validation suite from `AGENTS.md` (fmt, clippy `-D warnings`, test, doc), run with `APVM_CACHE_DIR` and `HOME` pointed at temp dirs for any CLI exercise.
 
 ### Track A — fork / deleted-branch PRs
 
@@ -187,7 +187,7 @@ Effort: XS < 1 h · S ≈ half day · M ≈ 1 day · L ≈ 2–3 days. Every pha
 - **Goal:** `PullRequest { head_label, head_repo_full_name, is_cross_repository }` (V5) filled in `GitHubClient::get_pull_request`; `ResolvedRef` gains `fork: Option<ForkInfo { head_repo: Option<String>, head_label: Option<String> }>` (set by `from_pull_request` for cross-repo PRs; the trust gate in P1.3 reads it); `detailed_description` per §3. `ResolvedRef` has ~41 struct literals (mostly tests): add `fork: None` mechanically (no assertion changes).
 - **Edge cases:** deleted fork (`head.repo == None`) → cross-repo, label may still be present; missing label → fall back to `head_branch`.
 - **Tests:** pure unit tests on a `cross_repository(head_repo_id: Option<u64>, base_repo_id: Option<u64>) -> bool` helper (extract it so it's testable without octocrab structs); `from_pull_request` for same-repo/fork/deleted-fork; description strings. Update existing `from_pull_request_*` tests' fixture builder for the new fields (fixture change only, not assertions).
-- **Docs (same change, `CLAUDE.md` rule — the `Reference:` line changes):** `SKILL.md`, `crates/cli/README.md` (fork label), NAPI `JsResolvedRef.git_ref` doc (`owner:branch` for forks).
+- **Docs (same change, `AGENTS.md` rule — the `Reference:` line changes):** `SKILL.md`, `crates/cli/README.md` (fork label), NAPI `JsResolvedRef.git_ref` doc (`owner:branch` for forks).
 - **Done:** tests green; CLI shows the fork label in `Reference:` with no other change.
 
 #### P1.3 — Fork trust gate (core) · M · medium · Depends: P1.2 · Parallel: P1.1 · ✅
@@ -307,7 +307,7 @@ Follow-ups (fork approval and `--repo` for installs, other GitHub repos, non-Git
 
 ## 8. Audit log (2026-11-10)
 
-Adversarial audit; every finding re-verified before fixing. Fixed in this revision: porcelain `git diff` rewrites the user's index → `diff-index` (V7, D7); user dir name used as clone dir → shell injection in WP Rocket commands and Windows path breakage → `with_repo_name` (V11); `diff.noprefix` broke the patch → `diff-index`; untracked symlinks followed by `zip` → skipped (V12); `refs/remotes/origin/pull/N` collides with a branch named `pull` → `refs/apvm/pull/N`; `Error::LocalRepo` breaks napi's exhaustive match → mapped in P2.1; skill/README updates moved into the phases that change output (`CLAUDE.md` rule); bare-repo detection needs two `rev-parse` calls (V13); cross-repo by repo id, both repos optional; P2.4 sequenced after P1.3; token redaction in the shared fetch helper; empty identity list is an error; nested repos and partial clones handled; napi version 3.14.2; release-note items. Checked correct by the audit: V1–V10, fork contents readable pre-clone, clap ids, error variants, test locations, 3.3.1 can be cut from `develop` without site-deployment code.
+Adversarial audit; every finding re-verified before fixing. Fixed in this revision: porcelain `git diff` rewrites the user's index → `diff-index` (V7, D7); user dir name used as clone dir → shell injection in WP Rocket commands and Windows path breakage → `with_repo_name` (V11); `diff.noprefix` broke the patch → `diff-index`; untracked symlinks followed by `zip` → skipped (V12); `refs/remotes/origin/pull/N` collides with a branch named `pull` → `refs/apvm/pull/N`; `Error::LocalRepo` breaks napi's exhaustive match → mapped in P2.1; skill/README updates moved into the phases that change output (`AGENTS.md` rule); bare-repo detection needs two `rev-parse` calls (V13); cross-repo by repo id, both repos optional; P2.4 sequenced after P1.3; token redaction in the shared fetch helper; empty identity list is an error; nested repos and partial clones handled; napi version 3.14.2; release-note items. Checked correct by the audit: V1–V10, fork contents readable pre-clone, clap ids, error variants, test locations, 3.3.1 can be cut from `develop` without site-deployment code.
 
 Revision 2026-11-23 (your review): added the fork trust gate (D9, §3.1, P1.3–P1.5); old P1.3/P1.4 renumbered to P1.6/P1.7; fork PRs whose approved SHA is gone now error instead of falling back to the current head.
 

@@ -80,7 +80,7 @@ No frontmatter rejection found → no D4 follow-up needed for the checked agents
 | Phase | What shipped |
 |---|---|
 | P1.1 | `SkillTarget { Claude, Agents }`, per-target `resolve_dest_dir` (global ignores the cwd), `detect_global_installations`, fail-closed install (D7). |
-| P1.2 | `apvm skill install\|uninstall --target all\|claude\|agents` (D2, D5), D8 wording; SKILL.md, READMEs, `install.sh`, `CLAUDE.md` flag list. |
+| P1.2 | `apvm skill install\|uninstall --target all\|claude\|agents` (D2, D5), D8 wording; SKILL.md, READMEs, `install.sh`, `AGENTS.md` flag list. |
 | P2 | `apvm update` step 7 refreshes exactly the installed global targets (D6), frozen D9 arg-list tests. |
 | P3 | `apvm uninstall` removes every global target once per physical dir; per-target failures only warn; "kept" line names both project paths. |
 | P4 | Cross-agent check (§4); duplicate notes corrected to observed behavior; plan trimmed. |

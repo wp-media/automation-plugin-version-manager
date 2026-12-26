@@ -91,8 +91,8 @@ No advisory ids, private repo names or tokens are recorded here.
 | Advisory details leaking into this public repo | No identifiers in docs/tests/commits; tests use fakes and `file://` remotes; P3.7's results are recorded as facts only. |
 | GitHub advisory-fork behavior changes / unverified token types | Fail closed on any unexpected API answer; docs list what was verified (A7). |
 | Regressions in registry builds (P3.2 refactor touches every build) | P3.2 is behavior-neutral and lands alone, with the existing suite green and new unit tests of the target mapping. |
-| Intended test changes (`CLAUDE.md`: never edit a test to pass) | Listed per phase with the reason: P1.0 `origin_matches_only_the_registry_repository_on_github` (`git/local/trust.rs` ~811): the `wp-media/imagify-plugin` row flips to trusted and the test is renamed (behavior change S16), and `ForkInfo` literals gain `trusted_owner` (shape only); P1.1 `deploy/tests.rs` (~799–813) fork errors `build_failed` → `not_approved` (behavior change S4); P1.2 the `BuildArgs` literal in `cli/…/commands/build.rs` tests (~899) when fields move to a shared struct (shape only). Log-line asserts stay untouched (S15). |
-| CLI/skill/README drift | Every phase that changes a surface updates `SKILL.md`, `references/git-refs.md`, `references/sites.md`, `crates/cli/README.md`, crate READMEs in the same change (`CLAUDE.md`). |
+| Intended test changes (`AGENTS.md`: never edit a test to pass) | Listed per phase with the reason: P1.0 `origin_matches_only_the_registry_repository_on_github` (`git/local/trust.rs` ~811): the `wp-media/imagify-plugin` row flips to trusted and the test is renamed (behavior change S16), and `ForkInfo` literals gain `trusted_owner` (shape only); P1.1 `deploy/tests.rs` (~799–813) fork errors `build_failed` → `not_approved` (behavior change S4); P1.2 the `BuildArgs` literal in `cli/…/commands/build.rs` tests (~899) when fields move to a shared struct (shape only). Log-line asserts stay untouched (S15). |
+| CLI/skill/README drift | Every phase that changes a surface updates `SKILL.md`, `references/git-refs.md`, `references/sites.md`, `crates/cli/README.md`, crate READMEs in the same change (`AGENTS.md`). |
 
 ## 5. Stack
 
@@ -100,7 +100,7 @@ Rust 1.97+ / edition 2024 (workspace `3.4.0` → `3.5.0` in P4), tokio 1, clap 4
 
 ## 6. Phases
 
-Effort: XS < 1 h · S ≈ half day · M ≈ 1 day · L ≈ 2–3 days. Every phase: run the validation suite from `CLAUDE.md` (+ `npm test` for napi phases) with throwaway `APVM_CACHE_DIR`/`APVM_INVENTORY`; update the docs it lists; edit an existing test only where the phase lists it, with the reason in the commit.
+Effort: XS < 1 h · S ≈ half day · M ≈ 1 day · L ≈ 2–3 days. Every phase: run the validation suite from `AGENTS.md` (+ `npm test` for napi phases) with throwaway `APVM_CACHE_DIR`/`APVM_INVENTORY`; update the docs it lists; edit an existing test only where the phase lists it, with the reason in the commit.
 
 Order and dependencies (each phase header repeats its own):
 

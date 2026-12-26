@@ -52,8 +52,8 @@ Binary path (after install): `~/.apvm/bin/apvm`. Version in this repo: **3.5.0**
   **Prefer the user's real cache — do not set this by default.** The user's
   configured cache (or `~/.apvm/cache`) is the intended target for normal use,
   so builds are reused across invocations. Only override `APVM_CACHE_DIR` when
-  the user, a system prompt, or a `CLAUDE.md` explicitly says to use an isolated
-  cache (e.g. developing/testing *apvm itself*, where a throwaway dir avoids
+  the user, a system prompt, or a `CLAUDE.md` or `AGENTS.md` explicitly says to
+  use an isolated cache (e.g. developing/testing *apvm itself*, where a throwaway dir avoids
   warming the developer's real cache: `APVM_CACHE_DIR="$(mktemp -d)" apvm ...`).
 - **Automatic update check** — every command except `update`/`uninstall`
   and a `--quiet` `wp is-installed`/`is-active`
@@ -143,6 +143,9 @@ Build a plugin from a git reference. This is the primary command.
 > case where you want to populate the cache but do **not** want the built files
 > delivered to an output directory (e.g. pre-warming CI, or seeding the cache
 > for a later build). If you want the artifacts on disk, run a normal build.
+> With the cache off or unusable, `--warm-cache` still builds and exits 0 but
+> stores nothing: a `⚠` line says why, and the summary starts with `Cache not
+> warmed` (`--json`: each `path` is `null`).
 
 **Time limits:** 1 h for the whole build, 30 min for each step (GitHub lookup,
 clone, checkout, tool install, build command, release download). At a limit the
@@ -1170,6 +1173,7 @@ token never breaks a public build's clone.
 | `… refusing to use <dir> as an artifact store: it is not an apvm cache, yet already contains '<entry>' …` | The cache dir holds other data: anything at all when a cache would be created there, or store-shaped dirs without apvm's `.apvm.lock` file (whatever `apvm.db` holds). Nothing was changed. Point the cache at a new or empty directory (source: `APVM_CACHE_DIR` if set, else config `cache-dir`, else `~/.apvm/cache`). |
 | `Error: IO error: cannot access cache directory '<path>': …` / `… is a symbolic link to a missing target` | `<path>` is the effective cache dir (as above). One of its components is a regular file, a parent can't be traversed, or the dir is a dangling symlink. Fix or re-point it — note `apvm config get cache-dir` shows the config/default only, not `APVM_CACHE_DIR`. On Windows such a path may just print "Cache is empty". |
 | `Error: The build was stopped: step '…' did not finish within 30 min (raise it with --step-timeout <SECS>)` / `… it did not finish within 1 h (raise it with --timeout <SECS>)` (`wp install`: `build_timed_out`, with `advice:` lines instead of the option) | A step or the whole build reached its time limit; its processes were killed. See `--verbose` for what it hangs on (network, a tool waiting); if it is only slow, raise the limit. |
+| `Error: IO error: Failed to create output directory '<dir>': …` / `… Failed to write artifact '<file>': …` (a release download: `Build error: …`, `Failed to write asset`) | `[OUTPUT]` cannot be used: no permission, a file in its place (or a directory in the zip's), a full disk. Nothing is wrong with the build. Fix the path or pass another one. |
 | `Error: PR #N is from a fork; re-run with --trust-fork to build it` (`build`, `wp install`: `not_approved`) | The PR's code lives in another owner's repository and stdin or stderr is not a terminal, so nobody could approve it (`-y` never does). Nothing was served, cloned or run. Pass `--trust-fork` only if you trust that code (it runs its npm/composer scripts as you). |
 | `Error: Local repository '<root>' <reason>; re-run with --trust-fork to build it` (`build --repo`, `wp install --repo`: `not_approved`) | The clone may not hold the registry repository's code (no `origin`, a foreign `origin`, a branch tracking a PR ref or a foreign remote) and nobody could approve it (no terminal). Nothing was cloned or run. Pass `--trust-fork` only if you trust that code. |
 | `Error: Local repository '<root>' was not approved; nothing was built` / `… changed since you approved it (abc1234 → def5678); run the command again` | You answered anything but `y`/`yes`; or the ref (e.g. `HEAD`) moved between the question and the build: the approved commit only is ever built, even if the new one would be trusted. Nothing was cloned or run; run the command again. |

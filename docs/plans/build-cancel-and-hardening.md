@@ -74,7 +74,7 @@ Rust ≥ 1.97, edition 2024; locked: tokio 1.54.1, napi 3.17.0, napi-derive 3.8.
 
 ## 5. Phases
 
-**Every phase:** own worktree; tests in the same change; full validation suite of `CLAUDE.md`; `APVM_CACHE_DIR=… APVM_INVENTORY=…` directly on every `apvm` command. Merged to `develop` after an adversarial audit and green CI. Only edit the files listed. Never commit the generated napi files.
+**Every phase:** own worktree; tests in the same change; full validation suite of `AGENTS.md`; `APVM_CACHE_DIR=… APVM_INVENTORY=…` directly on every `apvm` command. Merged to `develop` after an adversarial audit and green CI. Only edit the files listed. Never commit the generated napi files.
 
 **Tests with time:** `start_paused` only where everything pending is a tokio timer. With a real child process or `spawn_blocking`: real clock, a limit of about 300 ms against `sleep 30` (F15).
 
@@ -199,7 +199,7 @@ Rust ≥ 1.97, edition 2024; locked: tokio 1.54.1, napi 3.17.0, napi-derive 3.8.
 
 ### P2.3 — CLI `apvm build --timeout` and `--step-timeout`
 
-- **Files:** `cli/src/commands/build.rs`, `cli/src/commands/build/approval.rs`, a test in `cli/tests/cli_commands.rs`, CLI README, `SKILL.md`, `CLAUDE.md` flag list.
+- **Files:** `cli/src/commands/build.rs`, `cli/src/commands/build/approval.rs`, a test in `cli/tests/cli_commands.rs`, CLI README, `SKILL.md`, `AGENTS.md` flag list.
 - **Also:** what to do in an install and in napi: `cli/src/commands/wp/lifecycle.rs`, `lifecycle/text.rs`, `napi/src/{error,apvm,sites_install_build}.rs`, napi README, `references/{sites,json}.md`.
 - **Built:**
   - Both options on `BuildArgs`, **not** on `SourceArgs`/`OriginArgs`, which `wp install` shares; `BuildArgs::limits` gives them to the `Job`, and `build_request` and `warm_request` take them from there. Help shows the defaults.

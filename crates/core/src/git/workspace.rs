@@ -4,11 +4,13 @@
 //! automatically cleaned up when the workspace is dropped.
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use tempfile::Builder;
 use tokio::sync::OnceCell;
 
+use crate::build::fs::{create_output_dir, naming};
 use crate::error::{Error, Result};
 
 use super::repository::Repository;
@@ -395,6 +397,12 @@ impl BuildWorkspace {
     ///
     /// Vector of paths to the collected artifacts in the output directory.
     ///
+    /// # Errors
+    ///
+    /// [`Error::Io`], naming the path, when `output_dir` cannot be created or
+    /// an artifact cannot be written there; [`Error::Build`] for an artifact
+    /// path without a file name.
+    ///
     /// # Example
     ///
     /// ```ignore
@@ -415,7 +423,7 @@ impl BuildWorkspace {
         output_dir: P,
     ) -> Result<Vec<PathBuf>> {
         let output_dir = output_dir.as_ref();
-        fs::create_dir_all(output_dir)?;
+        create_output_dir(output_dir)?;
 
         let mut collected = Vec::with_capacity(artifact_paths.len());
 
@@ -431,28 +439,11 @@ impl BuildWorkspace {
 
             let dest = output_dir.join(filename);
 
-            // Try rename first (fast, same filesystem).
-            // If it fails (e.g., cross-device), fall back to:
-            // 1) copy to a temp file in destination dir
-            // 2) atomically rename temp -> final destination
-            // 3) remove source
+            // Try rename first (fast, same filesystem); if it fails (e.g.,
+            // cross-device), copy instead.
             if fs::rename(src, &dest).is_err() {
-                let parent = dest.parent().ok_or_else(|| {
-                    Error::Build(format!("Invalid destination path: {}", dest.display()))
-                })?;
-
-                let tmp = tempfile::Builder::new()
-                    .prefix(".apvm-artifact-")
-                    .suffix(".tmp")
-                    .tempfile_in(parent)
-                    .map_err(Error::Io)?;
-
-                let tmp_path = tmp.path().to_path_buf();
-
-                fs::copy(src, &tmp_path)?;
-                tmp.as_file().sync_all()?;
-
-                fs::rename(&tmp_path, &dest)?;
+                copy_into(src, output_dir, &dest)
+                    .map_err(|error| naming("Failed to write artifact", &dest, &error))?;
                 let _ = fs::remove_file(src);
             }
 
@@ -491,6 +482,40 @@ impl BuildWorkspace {
             name => name.to_string(),
         }
     }
+}
+
+/// Copy `src` to `dest`, a file of the directory `dir`: to a temporary file
+/// in `dir` first, then renamed, so `dest` is never seen half-written.
+///
+/// # Errors
+///
+/// The system's error, without a path; the temporary file is removed.
+fn copy_into(src: &Path, dir: &Path, dest: &Path) -> io::Result<()> {
+    // Not `tempfile_in`: its errors name the temporary file.
+    let tmp = Builder::new()
+        .prefix(".apvm-artifact-")
+        .suffix(".tmp")
+        .make_in(dir, create_private)?;
+    fs::copy(src, tmp.path())?;
+    tmp.as_file().sync_all()?;
+    fs::rename(tmp.path(), dest)
+}
+
+/// Create the file `path`, which must not exist, readable on Unix by its
+/// owner only.
+///
+/// # Errors
+///
+/// The system's error; `AlreadyExists` when there is something at `path`.
+fn create_private(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
 }
 
 impl Drop for BuildWorkspace {
@@ -751,6 +776,85 @@ mod tests {
             .filter(|n| n.starts_with(".apvm-artifact-"))
             .collect();
         assert!(leftovers.is_empty(), "temp files left: {leftovers:?}");
+    }
+
+    #[test]
+    fn collect_artifacts_names_the_output_directory_it_cannot_create() {
+        let workspace =
+            BuildWorkspace::new("test", "https://github.com/org/repo.git", None).unwrap();
+        let src = workspace.path().join("a.zip");
+        fs::write(&src, b"artifact").unwrap();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let system = fs::create_dir_all(file.path()).unwrap_err();
+
+        let error = workspace
+            .collect_artifacts(std::slice::from_ref(&src), file.path())
+            .unwrap_err();
+
+        let dir = file.path().display();
+        assert_eq!(
+            error.to_string(),
+            format!("IO error: Failed to create output directory '{dir}': {system}")
+        );
+        assert!(matches!(error, Error::Io(error) if error.kind() == system.kind()));
+        assert_eq!(fs::read(&src).unwrap(), b"artifact");
+    }
+
+    #[test]
+    fn collect_artifacts_names_the_file_it_cannot_write() {
+        let workspace =
+            BuildWorkspace::new("test", "https://github.com/org/repo.git", None).unwrap();
+        let src = workspace.path().join("a.zip");
+        fs::write(&src, b"artifact").unwrap();
+        // A directory in its place: a failure that root has too.
+        let out = tempfile::tempdir().unwrap();
+        let dest = out.path().join("a.zip");
+        fs::create_dir(&dest).unwrap();
+        fs::write(dest.join("occupant"), b"x").unwrap();
+        let system = fs::rename(&src, &dest).unwrap_err();
+
+        let error = workspace
+            .collect_artifacts(std::slice::from_ref(&src), out.path())
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "IO error: Failed to write artifact '{}': {system}",
+                dest.display()
+            )
+        );
+        assert!(matches!(error, Error::Io(error) if error.kind() == system.kind()));
+    }
+
+    #[test]
+    fn copy_into_a_directory_that_refuses_files_does_not_name_the_temporary_one() {
+        let base = tempfile::tempdir().unwrap();
+        let src = base.path().join("a.zip");
+        fs::write(&src, b"artifact").unwrap();
+        // Missing, so a file cannot be created there, whoever runs this.
+        let dir = base.path().join("out");
+        let system = fs::File::create(dir.join("a.zip")).unwrap_err();
+
+        let error = copy_into(&src, &dir, &dir.join("a.zip")).unwrap_err();
+
+        assert_eq!(error.kind(), system.kind());
+        assert_eq!(error.to_string(), system.to_string());
+    }
+
+    #[test]
+    fn copy_into_replaces_the_file_and_leaves_no_temporary_one() {
+        let base = tempfile::tempdir().unwrap();
+        let src = base.path().join("a.zip");
+        fs::write(&src, b"fresh").unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let dest = out.path().join("a.zip");
+        fs::write(&dest, b"stale").unwrap();
+
+        copy_into(&src, out.path(), &dest).unwrap();
+
+        assert_eq!(fs::read(&dest).unwrap(), b"fresh");
+        assert_eq!(fs::read_dir(out.path()).unwrap().count(), 1);
     }
 
     // =========================================================================
