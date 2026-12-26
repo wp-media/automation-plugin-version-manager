@@ -134,41 +134,6 @@ fn json_is_accepted_before_and_after_the_command() {
 }
 
 #[test]
-fn commands_without_a_document_refuse_json_and_do_nothing() {
-    let sandbox = Sandbox::new();
-    let binary = sandbox.installed_copy();
-    for args in [
-        &["build", "imagify", "develop"][..],
-        &["info", "imagify"],
-        &["cache", "clear", "-y"],
-        &["config", "set", "token", "ghp_SECRET"],
-        &["server", "add", "a", "--host", "h", "--no-test"],
-        &["site", "remove", "a", "-y"],
-        &["group", "add", "a"],
-        &["skill", "install"],
-        &["update"],
-        &["uninstall", "-y"],
-    ] {
-        let args: Vec<&str> = std::iter::once("--json")
-            .chain(args.iter().copied())
-            .collect();
-        let out = sandbox.run_binary(&binary, &args, "");
-        assert_exit(&out, 1);
-        let document = json(&out);
-        assert_eq!(document["error"]["code"], "invalid_input", "{args:?}");
-        let message = document["error"]["message"].as_str().expect("a message");
-        assert!(
-            message.contains(&format!("'apvm {}'", args[1])),
-            "{message}"
-        );
-        assert_eq!(stderr(&out), format!("Error: {message}\n"), "{args:?}");
-    }
-    assert!(binary.exists() && !sandbox.config_file().exists());
-    assert!(!sandbox.inventory_file().exists());
-    assert!(!sandbox.local_skill_dir().exists());
-}
-
-#[test]
 fn a_quiet_status_query_with_json_is_refused_with_a_document() {
     // clap refuses the two only when `--json` comes after the command.
     let out = Sandbox::new().run(&["--json", "wp", "is-active", "-s", "a", "x", "--quiet"]);

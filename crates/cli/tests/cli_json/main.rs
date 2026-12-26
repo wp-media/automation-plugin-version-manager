@@ -255,25 +255,48 @@ fn check_rows(rows: &[Row]) {
 }
 
 /// Why `command` is not pending, if so: with `args`, it must refuse
-/// `--json` because it has no document yet.
+/// `--json` because it has no document yet, and do nothing.
 fn pending_problem(command: &str, args: &[&str]) -> Option<String> {
     let scene = Scene::bare().expect("no tool needed");
+    scene.without_gh();
+    // Made first: the copy some commands run from is in the scene.
+    scene.binary(command);
+    let before = scene.files();
     let args = command_line(command, args);
     let out = scene.run(command, &args, Stderr::Open);
-    let refused = run_problem(&args, &out, 1).is_none()
-        && lab::json(&out)["error"]["message"]
-            .as_str()
-            .is_some_and(|message| message.contains("has no --json output yet"));
+    if scene.files() != before {
+        return Some(format!(
+            "`apvm {}` has no document yet, so it must do nothing, but it changed the files of \
+             its home or working directory",
+            args.join(" ")
+        ));
+    }
+    let refused = run_problem(&args, &out, 1).is_none() && refuses_for_now(command, &out);
     (!refused).then(|| {
         format!(
             "`apvm {command}` is `pending`, but `apvm {}` is not refused for having no document \
-             yet. If it has one now, replace `pending` by `runs` in its row, then {HOW_TO_WRITE}. \
-             If not, fix the row's arguments.\n--- {} ---\n{}",
+             yet, in the words of `not_yet`. If it has one now, replace `pending` by `runs` in its \
+             row, then {HOW_TO_WRITE}. If not, fix the row's arguments.\n--- {} ---\n{}\
+             --- stderr ---\n{}",
             args.join(" "),
             out.status,
-            stdout(&out)
+            stdout(&out),
+            stderr(&out)
         )
     })
+}
+
+/// Whether `out` refuses `--json` as a command without a document does: its
+/// message names the command (`'apvm cache'`, for all of `cache`), and is
+/// all there is on stderr.
+fn refuses_for_now(command: &str, out: &Output) -> bool {
+    let error = lab::json(out)["error"].take();
+    let message = error["message"].as_str().unwrap_or_default();
+    let group = command.split(' ').next().unwrap_or_default();
+    error["code"] == "invalid_input"
+        && message.contains(&format!("'apvm {group}'"))
+        && message.contains("has no --json output yet")
+        && stderr(out) == format!("Error: {message}\n")
 }
 
 /// What is wrong with `sample` of `command`, if anything, in the first of

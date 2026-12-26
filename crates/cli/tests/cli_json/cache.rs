@@ -9,5 +9,5 @@ pub const ROWS: &[Row] = &[
     pending("cache gc", &[]),
     pending("cache verify", &[]),
     pending("cache repair", &[]),
-    pending("cache clear", &[]),
+    pending("cache clear", &["-y"]),
 ];

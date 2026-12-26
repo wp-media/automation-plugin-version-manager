@@ -1,7 +1,9 @@
 //! Where a sample runs: a throwaway home, its server when it needs one, and
 //! the names its paths have in the sample files.
 
+use std::collections::BTreeMap;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 
@@ -69,6 +71,44 @@ impl Scene {
         }
     }
 
+    /// The binary `command` runs from; a copy in the home, made anew, for
+    /// [`SELF_CHANGING`] ones.
+    pub fn binary(&self, command: &str) -> PathBuf {
+        if SELF_CHANGING.contains(&command) {
+            self.sandbox().installed_copy()
+        } else {
+            APVM.into()
+        }
+    }
+
+    /// Put a `gh` that fails first on the `PATH`: the real one, asked for a
+    /// token, leaves files of its own in the home.
+    pub fn without_gh(&self) {
+        let tools = self.sandbox().scratch().join("bin");
+        fs::create_dir_all(&tools).expect("tools directory");
+        let gh = tools.join("gh");
+        fs::write(&gh, "#!/bin/sh\nexit 1\n").expect("gh");
+        fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).expect("executable");
+    }
+
+    /// Everything in the home (config, inventory, installed binary) and the
+    /// working directory: each path with its content, `None` for what is not
+    /// a file. Not the cache: some commands open it before they start.
+    pub fn files(&self) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+        let sandbox = self.sandbox();
+        let mut left = vec![sandbox.home().to_path_buf(), sandbox.cwd().to_path_buf()];
+        let mut found = BTreeMap::new();
+        while let Some(path) = left.pop() {
+            if path.is_dir() && !path.is_symlink() {
+                let entries = fs::read_dir(&path).expect("a readable directory");
+                left.extend(entries.map(|entry| entry.expect("entry").path()));
+            }
+            let content = fs::read(&path).ok();
+            found.insert(path, content);
+        }
+        found
+    }
+
     /// Run `apvm <args>`, a [`Self::named`] path in an argument (`<LAB>/x`)
     /// replaced by the real one.
     ///
@@ -83,10 +123,7 @@ impl Scene {
     /// the tools of a build there.
     pub fn run(&self, command: &str, args: &[&str], stderr: Stderr) -> Output {
         let sandbox = self.sandbox();
-        let copy = SELF_CHANGING
-            .contains(&command)
-            .then(|| sandbox.installed_copy());
-        let mut run = sandbox.command_for(copy.as_deref().unwrap_or(Path::new(APVM)));
+        let mut run = sandbox.command_for(&self.binary(command));
         let tools = sandbox.scratch().join("bin");
         run.env("PATH", format!("{}:/usr/bin:/bin", tools.display()))
             .args(args.iter().map(|arg| self.real(arg)))
