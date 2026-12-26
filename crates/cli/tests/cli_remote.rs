@@ -2544,11 +2544,27 @@ fn wp_install_of_a_build_makes_no_apvm_instance_until_it_builds() {
     assert_eq!(json(&out)["error"]["code"], "invalid_input");
     let log = fs::read_to_string(lab.new_log(&before)).expect("log");
     let last = log.lines().last().unwrap_or_default();
-    assert!(last.contains("failed: invalid_input: IO error: "), "{log}");
+    let logged = "failed: invalid_input: apvm's config file cannot be read or is not valid";
+    assert!(last.contains(logged), "{log}");
     // The planning pass's end names the pass, not the run, so its `1 done`
     // does not read as the install's result before that `failed:` line.
     assert!(log.contains(" pass: 1 done, 0 failed\n"), "{log}");
     assert!(!log.contains(" run: "), "{log}");
+    // A file with a bad value, which may be a token: stderr quotes it, the
+    // log and the document do not.
+    fs::remove_dir(lab.sandbox.config_file()).expect("config dir");
+    let bad = r#"{"cache_enabled": "ghp_SECRET"}"#;
+    fs::write(lab.sandbox.config_file(), bad).expect("config.json");
+    for args in [&args[..], &json_args] {
+        let before = lab.run_logs();
+        let out = lab.sandbox.run_with_env(args, &env);
+        assert_exit(&out, 1);
+        assert!(stderr(&out).contains("ghp_SECRET"), "{}", stderr(&out));
+        assert!(!stdout(&out).contains("SECRET"), "{}", stdout(&out));
+        let log = fs::read_to_string(lab.new_log(&before)).expect("log");
+        assert!(log.contains(logged), "{log}");
+        assert!(!log.contains("SECRET"), "{log}");
+    }
     assert_eq!(lab.wp_changes(), Vec::<String>::new());
     assert_eq!(lab.wp_plugins(), "imagify active\n");
 }

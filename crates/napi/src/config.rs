@@ -108,6 +108,30 @@ impl From<ApvmConfig> for apvm_config::Config {
     }
 }
 
+/// Refuse a `githubToken` option that cannot be sent, naming the option: the
+/// core knows this token only as the config's, and would name a config file
+/// these bindings never read. An empty one means no token.
+///
+/// # Arguments
+///
+/// * `config` - From [`resolve_config`]
+///
+/// # Errors
+///
+/// [`apvm_core::Error::Config`], worded as the core's and without the token.
+pub fn check_token_option(config: &apvm_config::Config) -> apvm_core::Result<()> {
+    let token = config.github_token.as_deref();
+    let problem = token
+        .filter(|token| !token.is_empty())
+        .and_then(apvm_core::github::token_problem);
+    match problem {
+        Some(problem) => Err(apvm_core::Error::Config(format!(
+            "the GitHub token (source: githubToken option) cannot be used: {problem}"
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// Resolve a JS config into the core [`apvm_config::Config`] every factory
 /// uses (`Apvm.create`, `Apvm.createWithTokenResolution`, `ApvmCache.open`):
 /// absent config → defaults, then `APVM_CACHE_DIR` (when set and non-empty)
@@ -207,6 +231,33 @@ mod tests {
         assert_eq!(config.cache_dir, PathBuf::from("/custom/cache"));
         assert!(!config.cache_enabled);
         assert_eq!(config.github_token.as_deref(), Some("ghp_test"));
+    }
+
+    #[test]
+    fn a_token_option_that_cannot_be_sent_is_refused_by_its_name() {
+        let check = |token: Option<&str>| {
+            let config = ApvmConfig {
+                github_token: token.map(str::to_string),
+                ..ApvmConfig::default()
+            };
+            check_token_option(&config.into())
+        };
+        for (token, reason) in [
+            ("  ", "it is blank"),
+            ("ghp_SECRET\u{1b}", "it contains a control character"),
+        ] {
+            let error = check(Some(token)).expect_err("refused").to_string();
+            assert_eq!(
+                error,
+                format!(
+                    "Configuration error: the GitHub token (source: githubToken option) \
+                     cannot be used: {reason}"
+                )
+            );
+        }
+        for usable in [None, Some(""), Some("ghp_test")] {
+            assert!(check(usable).is_ok(), "{usable:?}");
+        }
     }
 
     /// A JS config setting every field, with `dir` as `cacheDir`.

@@ -57,13 +57,18 @@ describe('Apvm.create()', () => {
       ['ghp_SECRETé', 'non-ASCII character'],
       [' ', 'blank'],
     ]) {
-      const error = await Apvm.create({ githubToken }).catch((e: unknown) => e);
-      expect(error).toBeInstanceOf(Error);
-      const { code, message } = error as Error & { code: string };
-      expect(code).toBe('InvalidArg');
-      expect(message).toContain('the GitHub token (source: config file) cannot be used');
-      expect(message).toContain(reason);
-      expect(message).not.toContain('SECRET');
+      for (const make of [
+        () => Apvm.create({ githubToken }),
+        () => Apvm.createWithTokenResolution({ githubToken }),
+      ]) {
+        const error = await make().catch((e: unknown) => e);
+        expect(error).toBeInstanceOf(Error);
+        const { code, message } = error as Error & { code: string };
+        expect(code).toBe('InvalidArg');
+        expect(message).toContain('the GitHub token (source: githubToken option) cannot be used');
+        expect(message).toContain(reason);
+        expect(message).not.toContain('SECRET');
+      }
     }
   });
 });

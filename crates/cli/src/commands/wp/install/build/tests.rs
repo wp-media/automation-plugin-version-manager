@@ -249,6 +249,8 @@ enum Build {
     Rebound(Box<BatchPlan<Bound>>),
     /// The build fails.
     Fails,
+    /// The config file is refused, quoting `ghp_SECRET`.
+    BadConfig,
     /// The build is stopped at the default limit of this step, or of the
     /// whole build (`None`).
     TimesOut(Option<&'static str>),
@@ -289,6 +291,9 @@ impl Packager for FakePackager {
         let holder = Holder(Rc::clone(&self.dropped));
         match self.build {
             Build::Fails => Err(apvm_core::Error::Build("npm install failed".into()).into()),
+            Build::BadConfig => Err(Failure::unusable_config(apvm_core::Error::Config(
+                "invalid type: string \"ghp_SECRET\"".into(),
+            ))),
             Build::TimesOut(step) => Err(stopped(step).into()),
             _ => Ok((self.build.clone(), holder)),
         }
@@ -299,7 +304,7 @@ impl Packager for FakePackager {
             Build::Packages(packages) => Ok(plan.bind(packages.clone())?),
             Build::Rebound(bound) => Ok((**bound).clone()),
             Build::Refused(_) => Err(Failure::Usage("another plugin".into())),
-            Build::Fails | Build::TimesOut(_) => Err(Failure::Usage(
+            Build::Fails | Build::BadConfig | Build::TimesOut(_) => Err(Failure::Usage(
                 "an unfinished build has nothing to bind".into(),
             )),
         }
@@ -640,6 +645,27 @@ fn a_failed_build_changes_nothing_and_says_so() {
         "{log}"
     );
     assert!(ran.console.err.contains("Log: "), "{}", ran.console.err);
+}
+
+#[test]
+fn the_run_log_does_not_quote_a_bad_config_file() {
+    let ran = run_install(
+        install(vec![imagify()], IfInstalled::Fail),
+        &[site("shop", &[])],
+        Some(Build::BadConfig),
+        run_args(false, true, false),
+        None,
+    );
+    let failure = ran.result.expect_err("refused");
+    // What stderr shows: the test would prove nothing otherwise.
+    assert!(failure.to_string().contains("ghp_SECRET"), "{failure}");
+    let log = ran.log.expect("a run log");
+    assert!(!log.contains("SECRET"), "{log}");
+    let last = log.lines().last().expect("a line");
+    assert!(
+        last.contains("failed: invalid_input: apvm's config file cannot be read or is not valid"),
+        "{log}"
+    );
 }
 
 #[test]
