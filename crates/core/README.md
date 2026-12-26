@@ -590,7 +590,7 @@ pub struct BuildOutput {
 }
 ```
 
-`BuildRequest` and `BuildOutput` are not `#[non_exhaustive]`: struct literals outside the crate must list every field (`local` since 3.4.0, `from_repo` since 3.5.0), so prefer `BuildRequest::new` and the setters.
+`BuildRequest`, `WarmRequest` and `BuildOutput` are not `#[non_exhaustive]`: struct literals outside the crate must list every field (`local` since 3.4.0, `from_repo` since 3.5.0, `limits` of both requests since 3.6.0), so prefer the requests' `new` and setters.
 
 Helper methods: `description()` renders a human-readable summary (e.g.
 `PR #123 (branch: feature/x) @ a1b2c3d`; `… (repo: owner/repo)` for another
