@@ -26,7 +26,7 @@ use napi_derive::napi;
 
 use crate::cache::ApvmCache;
 use crate::cache_types::JsCacheStatus;
-use crate::config::{ApvmConfig, resolve_config};
+use crate::config::{ApvmConfig, check_token_option, resolve_config};
 use crate::error::{approval_hint, core_error_to_napi, core_js_error, limit_option};
 use crate::progress::JsProgressReporter;
 use crate::single_copy::ensure_single_copy;
@@ -140,6 +140,7 @@ impl Apvm {
         // token octocrab would panic on; the task of its own turns any other
         // panic of the HTTP client into a rejection.
         env.spawn_future(call.run(async move {
+            check_token_option(&rust_config).map_err(core_error_to_napi)?;
             let inner = tokio::spawn(apvm_core::Apvm::new_async(rust_config))
                 .await
                 .map_err(|join| {
@@ -209,6 +210,7 @@ impl Apvm {
         let rust_config = resolve_config(env, config);
         let call = teardown::begin_call(env)?;
         env.spawn_future(call.run(async move {
+            check_token_option(&rust_config).map_err(core_error_to_napi)?;
             let inner = apvm_core::Apvm::new_with_token_resolution(rust_config)
                 .await
                 .map_err(core_error_to_napi)?;
@@ -240,8 +242,9 @@ impl Apvm {
     ///
     /// Returns `null` if no token is available.
     ///
-    /// Possible values: `"config file"`, `"GITHUB_TOKEN"`, `"GH_TOKEN"`,
-    /// `"gh auth token"`, `"gh config"`.
+    /// Possible values: `"config file"` (the `githubToken` option; apvm's own
+    /// config file is never read here), `"GITHUB_TOKEN env"`,
+    /// `"GH_TOKEN env"`, `"gh auth token"`, `"gh config file"`.
     ///
     /// # TypeScript
     ///

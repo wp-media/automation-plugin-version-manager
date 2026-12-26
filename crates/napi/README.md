@@ -107,7 +107,7 @@ Creates an instance with automatic GitHub token resolution. Tries these sources 
 ```ts
 const apvm = await Apvm.createWithTokenResolution();
 console.log('Has token:', apvm.hasToken());       // true/false
-console.log('Source:', apvm.tokenSource());        // e.g., "GITHUB_TOKEN"
+console.log('Source:', apvm.tokenSource());        // e.g., "GITHUB_TOKEN env"
 ```
 
 ### Instance Methods
@@ -118,7 +118,7 @@ Returns `true` if a GitHub token is available. Required for private repos (e.g.,
 
 #### `apvm.tokenSource(): string | null`
 
-Returns where the token came from: `"config file"`, `"GITHUB_TOKEN"`, `"GH_TOKEN"`, `"gh auth token"`, or `"gh config"`. Returns `null` if no token.
+Returns where the token came from: `"config file"` (the `githubToken` option; apvm's own config file is never read here), `"GITHUB_TOKEN env"`, `"GH_TOKEN env"`, `"gh auth token"`, or `"gh config file"`. Returns `null` if no token.
 
 #### `apvm.listProjects(): string[]`
 
