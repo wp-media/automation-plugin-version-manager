@@ -6,13 +6,16 @@
 //! project with several slugs.
 
 use clap::Args;
+use serde::Serialize;
 
 use apvm_core::Apvm;
-use apvm_core::build::plugins::{Builder, FamilyTraits, VersionRequirement};
-use apvm_core::projects::ProjectRegistry;
+use apvm_core::build::plugins::{
+    BuildVariant, Builder, FamilyTraits, ToolDependency, VariantMarker, VersionRequirement,
+};
+use apvm_core::projects::{Project, ProjectRegistry};
 
 use super::inventory::{Console, Failure};
-use super::json::{Reply, not_yet};
+use super::json::Reply;
 
 /// Indent of the lines under a variant: the column of the variant's name.
 const VARIANT_DETAIL_INDENT: &str = "               ";
@@ -25,22 +28,23 @@ pub struct InfoArgs {
 }
 
 impl InfoArgs {
-    /// The command's `--json` answer. Not made yet: refused ([`not_yet`]).
+    /// The command's `--json` answer: an [`Info`].
     ///
     /// # Arguments
     ///
-    /// * `_registry` - The registered plugins
-    /// * `_console` - The run's console (`main`'s): notices for the document
+    /// * `registry` - The registered plugins
+    /// * `_console` - The run's console (`main`'s); there is nothing to tell
     ///
     /// # Errors
     ///
-    /// The refusal.
+    /// The plugin is not registered (`invalid_input`), or those of
+    /// [`Reply::document`].
     pub fn reply(
         &self,
-        _registry: &ProjectRegistry,
+        registry: &ProjectRegistry,
         _console: &mut Console<'_>,
     ) -> Result<Reply, Failure> {
-        Err(not_yet("info"))
+        Reply::document(&Info::of(registry.get(&self.plugin)?), Ok(()))
     }
 
     /// Execute the info command.
@@ -207,13 +211,359 @@ fn family_lines(traits: FamilyTraits) -> Vec<String> {
     ]
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// The `--json` document
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// The `--json` document.
+#[derive(Serialize)]
+struct Info<'a> {
+    /// The project.
+    plugin: Plugin<'a>,
+    /// Where the version of a build comes from.
+    version: Version,
+    /// What it can build; empty for a single output.
+    variants: Vec<Variant>,
+    /// How its sibling plugins behave on one site; `None` without siblings.
+    family: Option<Family>,
+    /// The tools a build needs.
+    tools: Vec<Tool>,
+}
+
+/// The project of the `--json` document.
+#[derive(Serialize)]
+struct Plugin<'a> {
+    /// The name `apvm build` takes.
+    name: &'a str,
+    /// URL of its git repository.
+    repo_url: &'a str,
+    /// Owner of its GitHub repository.
+    owner: &'a str,
+    /// Name of its GitHub repository.
+    repo: &'a str,
+    /// The branch it is developed on.
+    default_branch: &'a str,
+    /// Whether the repository is private (needs a token).
+    private: bool,
+    /// The WordPress plugin slugs its builds install to, each once.
+    slugs: Vec<&'static str>,
+}
+
+/// The version of a build in the `--json` document.
+#[derive(Serialize)]
+struct Version {
+    /// `required`, `embedded` or `optional`.
+    requirement: &'static str,
+    /// The version used without `--ver`, when the builder has one.
+    default: Option<&'static str>,
+}
+
+/// A variant of the `--json` document.
+#[derive(Serialize)]
+struct Variant {
+    /// What `--variants` takes.
+    id: &'static str,
+    /// Its name.
+    name: &'static str,
+    /// What it is.
+    description: &'static str,
+    /// Whether it is built without `--variants`.
+    default: bool,
+    /// The WordPress plugin slug it installs to, when declared.
+    slug: Option<&'static str>,
+    /// What tells it from a variant with the same slug, when declared.
+    marker: Option<Marker>,
+}
+
+/// The marker of a [`Variant`]: a file of the plugin and a text in it.
+#[derive(Serialize)]
+struct Marker {
+    /// The file, from the plugin's directory.
+    path: String,
+    /// The text, raw.
+    needle: String,
+}
+
+/// The family traits of the `--json` document.
+#[derive(Serialize)]
+struct Family {
+    /// Whether only one of the active siblings runs.
+    conflicts_when_active: bool,
+    /// Whether uninstalling one removes data the others use.
+    shared_data: bool,
+}
+
+/// A tool of the `--json` document.
+#[derive(Serialize)]
+struct Tool {
+    /// The command looked for.
+    name: &'static str,
+    /// Whether a build fails without it.
+    required: bool,
+    /// What installs it when it is missing, in order; may be empty.
+    install_commands: Vec<&'static str>,
+}
+
+impl<'a> Info<'a> {
+    /// What the document says of `project`.
+    fn of(project: &'a Project) -> Self {
+        let builder = project.builder.as_ref();
+        Self {
+            plugin: Plugin::from(project),
+            version: Version::of(builder),
+            variants: variants(builder),
+            family: builder.family_traits().map(Family::from),
+            tools: builder
+                .tool_dependencies()
+                .into_iter()
+                .map(Tool::from)
+                .collect(),
+        }
+    }
+}
+
+impl<'a> From<&'a Project> for Plugin<'a> {
+    /// The project's own fields.
+    fn from(project: &'a Project) -> Self {
+        Self {
+            name: &project.name,
+            repo_url: &project.repo_url,
+            owner: &project.owner,
+            repo: &project.repo,
+            default_branch: &project.default_branch,
+            private: project.is_private,
+            slugs: project.plugin_slugs(),
+        }
+    }
+}
+
+impl Version {
+    /// Where `builder` takes the version from.
+    fn of(builder: &dyn Builder) -> Self {
+        Self {
+            requirement: requirement_name(&builder.version_requirement()),
+            default: builder.default_version(),
+        }
+    }
+}
+
+/// The stable name of `requirement` in the document.
+fn requirement_name(requirement: &VersionRequirement) -> &'static str {
+    match requirement {
+        VersionRequirement::Required => "required",
+        VersionRequirement::Embedded => "embedded",
+        VersionRequirement::Optional => "optional",
+    }
+}
+
+/// The variants of `builder`, in its order. A builder with variants and no
+/// default ones builds them all ([`Builder::default_variants`]), so then each
+/// is a default.
+fn variants(builder: &dyn Builder) -> Vec<Variant> {
+    let defaults = builder.default_variants();
+    let describe = |BuildVariant {
+                        id,
+                        name,
+                        description,
+                    }| Variant {
+        id,
+        name,
+        description,
+        default: defaults.is_empty() || defaults.contains(&id),
+        slug: builder.plugin_slug(Some(id)),
+        marker: builder.variant_marker(id).map(Marker::from),
+    };
+    builder.variants().into_iter().map(describe).collect()
+}
+
+impl From<VariantMarker> for Marker {
+    /// The same fields.
+    fn from(VariantMarker { path, needle }: VariantMarker) -> Self {
+        Self { path, needle }
+    }
+}
+
+impl From<FamilyTraits> for Family {
+    /// The same fields.
+    fn from(traits: FamilyTraits) -> Self {
+        Self {
+            conflicts_when_active: traits.conflicts_when_active,
+            shared_data: traits.shared_data,
+        }
+    }
+}
+
+impl From<ToolDependency> for Tool {
+    /// The same fields.
+    fn from(tool: ToolDependency) -> Self {
+        Self {
+            name: tool.name,
+            required: tool.required,
+            install_commands: tool.install_commands,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use serde_json::{Value, json};
+
     use super::*;
+    use crate::commands::inventory::Recorder;
     use apvm_core::build::plugins::{
-        BackWPupBuilder, BuildArtifact, ImagifyBuilder, VariantMarker, WpRocketBuilder,
+        BackWPupBuilder, BuildArtifact, ImagifyBuilder, WpRocketBuilder,
     };
     use apvm_core::{BuildContext, BuildStep};
+
+    /// The answer of `info <plugin> --json` for the plugins of `registry`.
+    fn reply(registry: &ProjectRegistry, plugin: &str) -> Result<Value, Failure> {
+        let args = InfoArgs {
+            plugin: plugin.to_string(),
+        };
+        match Recorder::new().run(None, |console| args.reply(registry, console))? {
+            Reply::Document {
+                text,
+                outcome: Ok(()),
+            } => Ok(serde_json::from_str(&text).expect("JSON")),
+            other => panic!("a document: {other:?}"),
+        }
+    }
+
+    /// The document of a project built by `builder`.
+    fn document(builder: Box<dyn Builder>) -> Value {
+        let mut registry = ProjectRegistry::new();
+        registry.register(Project {
+            name: "x".into(),
+            repo_url: "https://example.test/x.git".into(),
+            owner: "o".into(),
+            repo: "r".into(),
+            default_branch: "main".into(),
+            is_private: true,
+            has_releases: false,
+            builder,
+        });
+        reply(&registry, "x").expect("a document")
+    }
+
+    #[test]
+    fn a_builder_that_declares_nothing_has_every_key_without_a_value() {
+        assert_eq!(
+            document(Box::new(OddNeedle { variants: &[] })),
+            json!({
+                "schema": 1,
+                "plugin": {"name": "x", "repo_url": "https://example.test/x.git", "owner": "o",
+                           "repo": "r", "default_branch": "main", "private": true, "slugs": []},
+                "version": {"requirement": "optional", "default": null},
+                "variants": [],
+                "family": null,
+                "tools": [],
+            })
+        );
+    }
+
+    #[test]
+    fn a_needle_is_raw_and_without_default_variants_all_are_built() {
+        let builder = OddNeedle {
+            variants: &["a", "b"],
+        };
+        let variant = |id: &str| {
+            json!({"id": id, "name": "N", "description": "D", "default": true, "slug": null,
+                   "marker": {"path": "a.php", "needle": "say \"hi\"\nnow"}})
+        };
+        assert_eq!(
+            document(Box::new(builder))["variants"],
+            json!([variant("a"), variant("b")])
+        );
+    }
+
+    #[test]
+    fn only_the_default_variants_are_marked() {
+        let document = document(Box::new(BackWPupBuilder));
+        let defaults: Vec<_> = document["variants"]
+            .as_array()
+            .expect("variants")
+            .iter()
+            .filter(|variant| variant["default"] == true)
+            .map(|variant| variant["id"].clone())
+            .collect();
+        assert_eq!(defaults, ["free", "pro-en"]);
+    }
+
+    /// A builder whose family traits differ from each other, as do the
+    /// `required` of its tools.
+    struct Mixed;
+
+    impl Builder for Mixed {
+        fn setup_commands(&self) -> Vec<BuildStep> {
+            Vec::new()
+        }
+
+        fn build_commands(&self, _: &BuildContext, _: &str, _: &[&str]) -> Vec<BuildStep> {
+            Vec::new()
+        }
+
+        fn artifacts(
+            &self,
+            _: &BuildContext,
+            _: &str,
+            _: &[&str],
+        ) -> apvm_core::Result<Vec<BuildArtifact>> {
+            Ok(Vec::new())
+        }
+
+        fn family_traits(&self) -> Option<FamilyTraits> {
+            Some(FamilyTraits {
+                conflicts_when_active: true,
+                shared_data: false,
+            })
+        }
+
+        fn tool_dependencies(&self) -> Vec<ToolDependency> {
+            let tool = |name, required, install_commands| ToolDependency {
+                name,
+                required,
+                install_commands,
+            };
+            vec![
+                tool("must", true, Vec::new()),
+                tool("may", false, vec!["get may", "check may"]),
+            ]
+        }
+    }
+
+    #[test]
+    fn each_trait_and_tool_field_has_its_own_value() {
+        let document = document(Box::new(Mixed));
+        assert_eq!(
+            document["family"],
+            json!({"conflicts_when_active": true, "shared_data": false})
+        );
+        assert_eq!(
+            document["tools"],
+            json!([
+                {"name": "must", "required": true, "install_commands": []},
+                {"name": "may", "required": false, "install_commands": ["get may", "check may"]},
+            ])
+        );
+    }
+
+    #[test]
+    fn each_version_requirement_has_its_name() {
+        for (requirement, name) in [
+            (VersionRequirement::Required, "required"),
+            (VersionRequirement::Embedded, "embedded"),
+            (VersionRequirement::Optional, "optional"),
+        ] {
+            assert_eq!(requirement_name(&requirement), name);
+        }
+    }
+
+    #[test]
+    fn an_unknown_plugin_is_invalid_input() {
+        let failure = reply(&ProjectRegistry::with_known_projects(), "nope").expect_err("unknown");
+        assert_eq!(failure.code(), "invalid_input");
+        assert_eq!(failure.exit_code(), 1);
+    }
 
     #[test]
     fn slugs_line_names_one_or_several_slugs() {
@@ -251,10 +601,23 @@ mod tests {
         assert!(lines("unknown").is_empty());
     }
 
-    /// A builder whose only marker needle holds a quote and a newline.
-    struct OddNeedle;
+    /// A builder that declares `variants`, and for each a marker whose needle
+    /// holds a quote and a newline.
+    struct OddNeedle {
+        /// Their ids.
+        variants: &'static [&'static str],
+    }
 
     impl Builder for OddNeedle {
+        fn variants(&self) -> Vec<BuildVariant> {
+            let variant = |id: &&'static str| BuildVariant {
+                id,
+                name: "N",
+                description: "D",
+            };
+            self.variants.iter().map(variant).collect()
+        }
+
         fn setup_commands(&self) -> Vec<BuildStep> {
             Vec::new()
         }
@@ -283,7 +646,7 @@ mod tests {
     #[test]
     fn marker_needles_are_escaped_and_missing_slugs_omitted() {
         assert_eq!(
-            variant_identity_lines(&OddNeedle, "x"),
+            variant_identity_lines(&OddNeedle { variants: &[] }, "x"),
             ["               Marker:  a.php contains \"say \\\"hi\\\"\\nnow\""]
         );
     }

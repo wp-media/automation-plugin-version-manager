@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "config_file": "<HOME>/.apvm/config.json",
+  "exists": false,
+  "settings": [
+    {
+      "key": "token",
+      "value": null,
+      "source": "default",
+      "masked": false
+    },
+    {
+      "key": "cache-dir",
+      "value": "<HOME>/.apvm/cache",
+      "source": "default",
+      "masked": false
+    },
+    {
+      "key": "cache",
+      "value": "true",
+      "source": "default",
+      "masked": false
+    }
+  ]
+}

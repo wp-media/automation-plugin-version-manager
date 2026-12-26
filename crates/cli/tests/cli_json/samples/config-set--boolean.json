@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "key": "cache",
+  "value": "false",
+  "source": "file",
+  "masked": false
+}

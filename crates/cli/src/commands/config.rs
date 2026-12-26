@@ -10,6 +10,9 @@
 //! apvm config path                # Show config file path
 //! ```
 
+mod json;
+mod setting;
+
 use std::path::Path;
 
 use clap::{Args, Subcommand};
@@ -18,11 +21,15 @@ use apvm_config::{ConfigFile, ConfigKey};
 use apvm_core::config_io::{load_config_file_raw, save_config_file};
 
 use super::inventory::{Console, Failure};
-use super::json::{Reply, not_yet};
+use super::json::Reply;
 use crate::defaults;
 use crate::paths::Paths;
 use crate::sanitize::{SanitizeResult, sanitize_value};
 use crate::status;
+use setting::Setting;
+
+/// What the text output shows for a setting without a value.
+const NOT_SET: &str = "(not set)";
 
 /// Arguments for the config command.
 #[derive(Args, Debug)]
@@ -57,36 +64,132 @@ pub enum ConfigAction {
 }
 
 impl ConfigArgs {
-    /// The command's `--json` answer. Not made yet: refused ([`not_yet`]).
+    /// The command's `--json` answer ([`json::reply`]).
     ///
     /// # Arguments
     ///
-    /// * `_paths` - The APVM home's paths
-    /// * `_console` - The run's console (`main`'s): notices for the document
+    /// * `paths` - The APVM home's paths
+    /// * `console` - The run's console (`main`'s): notices for the document
     ///
     /// # Errors
     ///
-    /// The refusal.
-    pub fn reply(&self, _paths: &Paths, _console: &mut Console<'_>) -> Result<Reply, Failure> {
-        Err(not_yet("config"))
+    /// Those of [`json::reply`].
+    pub fn reply(&self, paths: &Paths, console: &mut Console<'_>) -> Result<Reply, Failure> {
+        json::reply(self.action.as_ref(), paths, console, exposure_warning)
     }
 
     /// Execute the config command.
     pub fn execute(&self, paths: &Paths) -> apvm_core::Result<()> {
+        if let Some(message) = self.run(paths, exposure_warning)? {
+            status::warn(&message);
+        }
+        Ok(())
+    }
+
+    /// Run the command, its text printed on stdout.
+    ///
+    /// # Arguments
+    ///
+    /// * `paths` - The APVM home's paths
+    /// * `check` - The check due after a save
+    ///
+    /// # Returns
+    ///
+    /// The warning of `check`, to be printed after the text.
+    ///
+    /// # Errors
+    ///
+    /// An unknown key, a refused value, or a config file that cannot be read
+    /// or changed.
+    fn run(&self, paths: &Paths, check: ExposureCheck) -> apvm_core::Result<Option<String>> {
         match &self.action {
-            None => show_all(paths),
-            Some(ConfigAction::Get { key }) => get_value(key, paths),
-            Some(ConfigAction::Set { key, value }) => set_value(key, value, paths),
-            Some(ConfigAction::Unset { key }) => unset_value(key, paths),
-            Some(ConfigAction::Path) => show_path(paths),
+            None => show_all(paths).map(|()| None),
+            Some(ConfigAction::Get { key }) => get_value(key, paths).map(|()| None),
+            Some(ConfigAction::Set { key, value }) => set_value(key, value, paths, check),
+            Some(ConfigAction::Unset { key }) => unset_value(key, paths, check),
+            Some(ConfigAction::Path) => show_path(paths).map(|()| None),
         }
     }
 }
+
+/// [`exposure_warning`], or a stand-in for it: a file that apvm cannot make
+/// private needs another user or a special file system to happen for real.
+type ExposureCheck = fn(&ConfigFile, &Path) -> Option<String>;
 
 /// Parse a user-supplied key string into a [`ConfigKey`].
 fn parse_key(key: &str) -> apvm_core::Result<ConfigKey> {
     key.parse::<ConfigKey>()
         .map_err(apvm_core::error::Error::Config)
+}
+
+/// Set `key` to `value` in `file` and save it, creating what is missing.
+///
+/// # Arguments
+///
+/// * `key` - The setting
+/// * `value` - Its value, as [`sanitize_value`] returned it
+/// * `file` - What the config file holds; updated
+/// * `path` - Where the config file is
+///
+/// # Errors
+///
+/// The file or its directory cannot be written.
+fn store(
+    key: ConfigKey,
+    value: String,
+    file: &mut ConfigFile,
+    path: &Path,
+) -> apvm_core::Result<()> {
+    file.set(key, value);
+    save_config_file(file, path).map(drop)
+}
+
+/// What [`remove`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Removal {
+    /// Nothing: the file does not set the key.
+    NotSet,
+    /// The file no longer sets the key; it holds `{}` when that was the last
+    /// one and its path is a symlink.
+    Saved,
+    /// It was the last key: the file is deleted instead of left as `{}`.
+    FileDeleted,
+}
+
+/// Remove `key` from `file` and save it, or delete the file when that was its
+/// last key.
+///
+/// A symlink is never deleted: that would leave the file it leads to, token
+/// included. The empty config is saved through it instead, as any other.
+///
+/// # Arguments
+///
+/// * `key` - The setting
+/// * `file` - What the config file holds; updated
+/// * `path` - Where the config file is
+///
+/// # Errors
+///
+/// The file cannot be written or deleted.
+fn remove(key: ConfigKey, file: &mut ConfigFile, path: &Path) -> apvm_core::Result<Removal> {
+    if file.get(key).is_none() {
+        return Ok(Removal::NotSet);
+    }
+    file.unset(key);
+    if !file.is_empty() || path.is_symlink() {
+        return save_config_file(file, path).map(|_| Removal::Saved);
+    }
+    // Deleted by someone else since it was read: nothing left to do.
+    if !path.exists() {
+        return Ok(Removal::Saved);
+    }
+    std::fs::remove_file(path).map_err(|e| {
+        apvm_core::error::Error::Io(std::io::Error::new(
+            e.kind(),
+            format!("Failed to remove empty config file: {}", e),
+        ))
+    })?;
+    Ok(Removal::FileDeleted)
 }
 
 /// Show all current configuration values with their source.
@@ -97,22 +200,13 @@ fn show_all(paths: &Paths) -> apvm_core::Result<()> {
     println!();
 
     for key in ConfigKey::all() {
-        let file_value = config_file.get(*key);
-
-        match file_value {
-            Some(value) => {
-                let display = if key.is_sensitive() {
-                    mask_token(&value)
-                } else {
-                    value
-                };
-                println!("  {:<14} {} (from config file)", key, display);
-            }
-            None => {
-                let default = default_for_key(*key);
-                println!("  {:<14} {} (default)", key, default);
-            }
-        }
+        let setting = Setting::of(*key, &config_file);
+        let source = if setting.is_default() {
+            "default"
+        } else {
+            "from config file"
+        };
+        println!("  {:<14} {} ({})", key, setting, source);
     }
 
     println!();
@@ -124,28 +218,24 @@ fn show_all(paths: &Paths) -> apvm_core::Result<()> {
 /// Get a specific configuration value.
 fn get_value(key: &str, paths: &Paths) -> apvm_core::Result<()> {
     let key = parse_key(key)?;
+    let setting = Setting::of(key, &load_config_file_raw(paths.config_file())?);
 
-    let config_file = load_config_file_raw(paths.config_file())?;
-
-    match config_file.get(key) {
-        Some(value) => {
-            if key.is_sensitive() {
-                println!("{}", mask_token(&value));
-            } else {
-                println!("{}", value);
-            }
-        }
-        None => {
-            let default = default_for_key(key);
-            println!("{} (default)", default);
-        }
+    if setting.is_default() {
+        println!("{} (default)", setting);
+    } else {
+        println!("{}", setting);
     }
 
     Ok(())
 }
 
-/// Set a configuration value (sanitized).
-fn set_value(key: &str, value: &str, paths: &Paths) -> apvm_core::Result<()> {
+/// Set a configuration value (sanitized). Returns the warning of `check`.
+fn set_value(
+    key: &str,
+    value: &str,
+    paths: &Paths,
+    check: ExposureCheck,
+) -> apvm_core::Result<Option<String>> {
     let key = parse_key(key)?;
 
     // Sanitize the value
@@ -160,79 +250,43 @@ fn set_value(key: &str, value: &str, paths: &Paths) -> apvm_core::Result<()> {
         }
     };
 
-    // Load current file config (or empty if no file)
     let mut config_file = load_config_file_raw(paths.config_file())?;
+    store(key, clean_value, &mut config_file, paths.config_file())?;
+    println!("Set '{}' = {}", key, Setting::of(key, &config_file));
 
-    // Set the value
-    config_file.set(key, clean_value.clone());
-
-    // Save (creates file and parent dirs if needed)
-    save_config_file(&config_file, paths.config_file())?;
-
-    let display = if key.is_sensitive() {
-        mask_token(&clean_value)
-    } else {
-        clean_value
-    };
-    println!("Set '{}' = {}", key, display);
-    warn_if_exposed(&config_file, paths.config_file());
-
-    Ok(())
+    Ok(check(&config_file, paths.config_file()))
 }
 
-/// Unset a configuration value (revert to default).
-fn unset_value(key: &str, paths: &Paths) -> apvm_core::Result<()> {
+/// Unset a configuration value (revert to default). Returns the warning of
+/// `check`, `None` when nothing was saved.
+fn unset_value(
+    key: &str,
+    paths: &Paths,
+    check: ExposureCheck,
+) -> apvm_core::Result<Option<String>> {
     let key = parse_key(key)?;
-
     let mut config_file = load_config_file_raw(paths.config_file())?;
 
-    if config_file.get(key).is_none() {
-        println!(
+    match remove(key, &mut config_file, paths.config_file())? {
+        Removal::NotSet => println!(
             "'{}' is already unset (using default: {})",
             key,
             default_for_key(key)
-        );
-        return Ok(());
-    }
-
-    config_file.unset(key);
-
-    // If the file would be empty, delete it instead of writing `{}`
-    if config_file.is_empty() {
-        let path = paths.config_file();
-        if path.exists() {
-            std::fs::remove_file(path).map_err(|e| {
-                apvm_core::error::Error::Io(std::io::Error::new(
-                    e.kind(),
-                    format!("Failed to remove empty config file: {}", e),
-                ))
-            })?;
+        ),
+        Removal::FileDeleted => {
             println!("Unset '{}' (config file removed, using defaults)", key);
-        } else {
+        }
+        Removal::Saved => {
             println!(
                 "Unset '{}' (reverted to default: {})",
                 key,
                 default_for_key(key)
             );
+            return Ok(check(&config_file, paths.config_file()));
         }
-    } else {
-        save_config_file(&config_file, paths.config_file())?;
-        println!(
-            "Unset '{}' (reverted to default: {})",
-            key,
-            default_for_key(key)
-        );
-        warn_if_exposed(&config_file, paths.config_file());
     }
 
-    Ok(())
-}
-
-/// Print a warning on stderr when [`exposure_warning`] has one.
-fn warn_if_exposed(saved: &ConfigFile, path: &Path) {
-    if let Some(message) = exposure_warning(saved, path) {
-        status::warn(&message);
-    }
+    Ok(None)
 }
 
 /// The warning due after a save that could not make the file private: it
@@ -302,13 +356,19 @@ fn validate_key(key: &str) -> apvm_core::Result<()> {
     parse_key(key).map(|_| ())
 }
 
+/// The value a key has when the config file does not set it; `None` for the
+/// token, which has none.
+fn default_value(key: ConfigKey) -> Option<String> {
+    match key {
+        ConfigKey::Token => None,
+        ConfigKey::CacheDir => Some(defaults::default_cache_dir().display().to_string()),
+        ConfigKey::Cache => Some("true".to_string()),
+    }
+}
+
 /// Get the default display value for a key.
 fn default_for_key(key: ConfigKey) -> String {
-    match key {
-        ConfigKey::Token => "(not set)".to_string(),
-        ConfigKey::CacheDir => defaults::default_cache_dir().display().to_string(),
-        ConfigKey::Cache => "true".to_string(),
-    }
+    default_value(key).unwrap_or_else(|| NOT_SET.to_string())
 }
 
 /// Mask a token for display, showing only the prefix and last 4 characters.
@@ -447,12 +507,76 @@ mod tests {
     }
 
     #[test]
+    fn remove_deletes_the_file_only_with_its_last_key() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.json");
+        let mut file = ConfigFile::default();
+        store(ConfigKey::Cache, "false".into(), &mut file, &path).unwrap();
+        store(ConfigKey::CacheDir, "/x".into(), &mut file, &path).unwrap();
+
+        let token = remove(ConfigKey::Token, &mut file, &path);
+        assert_eq!(token.unwrap(), Removal::NotSet);
+        let cache = remove(ConfigKey::Cache, &mut file, &path);
+        assert_eq!(cache.unwrap(), Removal::Saved);
+        assert!(load_config_file_raw(&path).unwrap().cache_enabled.is_none());
+
+        // Someone else deleted the file since it was read.
+        std::fs::remove_file(&path).unwrap();
+        let gone = remove(ConfigKey::CacheDir, &mut file.clone(), &path);
+        assert_eq!(gone.unwrap(), Removal::Saved);
+        save_config_file(&file, &path).unwrap();
+        let last = remove(ConfigKey::CacheDir, &mut file, &path);
+        assert_eq!(last.unwrap(), Removal::FileDeleted);
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn a_mode_is_shared_when_the_group_or_others_have_any_access() {
         for private in [0o600, 0o400, 0o700] {
             assert!(!is_shared(private), "{private:o}");
         }
         for shared in [0o640, 0o604, 0o644, 0o620, 0o777] {
             assert!(is_shared(shared), "{shared:o}");
+        }
+    }
+
+    #[test]
+    fn a_change_returns_the_warning_of_what_it_saved_and_nothing_else_does() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let paths = Paths::new(dir.path().to_path_buf());
+        let run = |action| {
+            // Tells what it was asked about.
+            let check: ExposureCheck =
+                |saved, path| Some(format!("{saved:?} in {}", path.display()));
+            let args = ConfigArgs { action };
+            args.run(&paths, check).unwrap()
+        };
+        let set = |key: &str, value: &str| {
+            let (key, value) = (key.to_string(), value.to_string());
+            Some(ConfigAction::Set { key, value })
+        };
+        let unset = |key: &str| Some(ConfigAction::Unset { key: key.into() });
+        let saved = |file: &ConfigFile| {
+            let path = paths.config_file().display();
+            Some(format!("{file:?} in {path}"))
+        };
+
+        let mut file = ConfigFile::default();
+        file.set(ConfigKey::Cache, "false".into());
+        assert_eq!(run(set("cache", "off")), saved(&file));
+        file.set(ConfigKey::Token, "ghp_ABCDEFGHIJKLMNOP".into());
+        assert_eq!(run(set("token", "ghp_ABCDEFGHIJKLMNOP")), saved(&file));
+        file.unset(ConfigKey::Cache);
+        assert_eq!(run(unset("cache")), saved(&file));
+
+        // Nothing saved: already unset, and the file deleted.
+        for action in [
+            None,
+            Some(ConfigAction::Path),
+            unset("cache"),
+            unset("token"),
+        ] {
+            assert_eq!(run(action), None);
         }
     }
 

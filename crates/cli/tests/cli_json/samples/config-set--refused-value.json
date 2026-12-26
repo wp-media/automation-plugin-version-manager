@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "error": {
+    "code": "invalid_input",
+    "message": "refused value for cache: use true or false",
+    "problems": []
+  }
+}

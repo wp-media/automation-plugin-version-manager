@@ -1,0 +1,74 @@
+{
+  "schema": 1,
+  "plugin": {
+    "name": "backwpup",
+    "repo_url": "https://github.com/wp-media/backwpup-pro.git",
+    "owner": "wp-media",
+    "repo": "backwpup-pro",
+    "default_branch": "develop",
+    "private": true,
+    "slugs": [
+      "backwpup",
+      "backwpup-pro"
+    ]
+  },
+  "version": {
+    "requirement": "required",
+    "default": "9.99.99"
+  },
+  "variants": [
+    {
+      "id": "free",
+      "name": "Free",
+      "description": "BackWPup Free version",
+      "default": true,
+      "slug": "backwpup",
+      "marker": null
+    },
+    {
+      "id": "pro-de",
+      "name": "Pro (German)",
+      "description": "BackWPup Pro German version",
+      "default": false,
+      "slug": "backwpup-pro",
+      "marker": {
+        "path": "inc/Pro/License/License.php",
+        "needle": "https://backwpup.de/"
+      }
+    },
+    {
+      "id": "pro-en",
+      "name": "Pro (English)",
+      "description": "BackWPup Pro English version",
+      "default": true,
+      "slug": "backwpup-pro",
+      "marker": {
+        "path": "inc/Pro/License/License.php",
+        "needle": "https://backwpup.com/"
+      }
+    }
+  ],
+  "family": {
+    "conflicts_when_active": true,
+    "shared_data": true
+  },
+  "tools": [
+    {
+      "name": "npm",
+      "required": true,
+      "install_commands": []
+    },
+    {
+      "name": "composer",
+      "required": true,
+      "install_commands": []
+    },
+    {
+      "name": "gulp",
+      "required": true,
+      "install_commands": [
+        "npm install --global gulp-cli"
+      ]
+    }
+  ]
+}

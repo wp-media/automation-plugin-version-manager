@@ -7,6 +7,10 @@
 
 mod common;
 
+use std::fs::{self, OpenOptions, Permissions};
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+
 use common::{Sandbox, assert_exit, stderr, stdout};
 
 /// A syntactically valid classic PAT used to check masking. Its last four
@@ -227,6 +231,81 @@ fn unset_reverts_and_removes_the_file_with_the_last_key() {
         stdout(&out),
         "'token' is already unset (using default: (not set))\n"
     );
+}
+
+/// Make the sandbox's config file a symlink to `<home>/dotfiles/apvm.json`,
+/// which holds only [`TOKEN`]. Returns that target.
+fn link_config(sandbox: &Sandbox) -> PathBuf {
+    let target = sandbox.home().join("dotfiles").join("apvm.json");
+    for file in [&target, &sandbox.config_file()] {
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+    }
+    fs::write(&target, format!(r#"{{"github_token": "{TOKEN}"}}"#)).unwrap();
+    symlink(&target, sandbox.config_file()).unwrap();
+    target
+}
+
+/// Set the permission bits of `path`.
+fn chmod(path: &Path, mode: u32) {
+    fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
+}
+
+/// `config unset token` in text and in JSON, and the end of the output when
+/// the file is kept.
+const UNSET_TOKEN: [(&[&str], &str); 2] = [
+    (
+        &["config", "unset", "token"],
+        "Unset 'token' (reverted to default: (not set))\n",
+    ),
+    (
+        &["config", "unset", "token", "--json"],
+        "  \"was_set\": true,\n  \"config_file_removed\": false\n}\n",
+    ),
+];
+
+#[test]
+fn unset_of_the_last_key_empties_the_target_of_a_symlinked_config() {
+    // Its directory being read-only changes how the file is written.
+    for directory_mode in [0o755, 0o555] {
+        for (args, end) in UNSET_TOKEN {
+            let sandbox = Sandbox::new();
+            let target = link_config(&sandbox);
+            chmod(target.parent().unwrap(), directory_mode);
+            let out = sandbox.run(args);
+            chmod(target.parent().unwrap(), 0o755);
+
+            assert_exit(&out, 0);
+            assert!(stdout(&out).ends_with(end), "{}", stdout(&out));
+            assert_eq!(stderr(&out), "");
+            assert_eq!(fs::read_to_string(&target).unwrap(), "{}");
+            assert_eq!(fs::read_link(sandbox.config_file()).unwrap(), target);
+        }
+    }
+}
+
+#[test]
+fn unset_fails_when_the_target_of_a_symlinked_config_keeps_the_token() {
+    for (args, _) in UNSET_TOKEN {
+        let sandbox = Sandbox::new();
+        let target = link_config(&sandbox);
+        chmod(&target, 0o444);
+        chmod(target.parent().unwrap(), 0o555);
+        // Root may write it all the same.
+        let writable = OpenOptions::new().write(true).open(&target).is_ok();
+        let out = sandbox.run(args);
+        chmod(target.parent().unwrap(), 0o755);
+
+        let kept = fs::read_to_string(&target).unwrap().contains(TOKEN);
+        assert_eq!(kept, !writable);
+        assert_exit(&out, i32::from(kept));
+        if kept {
+            let error = stderr(&out);
+            assert!(error.contains("Failed to write config file"), "{error}");
+            let json = args.contains(&"--json");
+            assert_eq!(stdout(&out).contains(r#""config_failed""#), json);
+        }
+        assert!(sandbox.config_file().is_symlink());
+    }
 }
 
 #[test]

@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "key": "token",
+  "value": "***...1234",
+  "source": "file",
+  "masked": true,
+  "notices": [
+    {
+      "kind": "unknown_token_prefix",
+      "message": "Token doesn't start with a known GitHub prefix (ghp_, gho_, ghu_, ghs_, ghr_, github_pat_). It will be stored as-is, but verify it's correct."
+    }
+  ]
+}
