@@ -776,7 +776,7 @@ the name escaped and cut at 256 characters (`…`), `source.value` and
 
 **Build phases** (`JsBuildPhase`):
 
-`Preflight` → `ReleaseDownload` (if release) → `Clone` → `Checkout` → `DependencyCheck` → `PreBuild` → `Setup` → `Build` → `BuildHook` → `PostBuild` → `CollectArtifacts`
+`Preflight` → `Cache` → `WaitForBuild` (not reported yet) → `ReleaseDownload` (if release) → `Clone` → `Checkout` → `DependencyCheck` → `PreBuild` → `Setup` → `Build` → `BuildHook` → `PostBuild` → `CollectArtifacts`
 
 ### Error Handling
 

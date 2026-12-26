@@ -14,6 +14,7 @@ const ENUMS: Array<[name: string, runtime: object, expected: Record<string, stri
     {
       Preflight: 'Preflight',
       Cache: 'Cache',
+      WaitForBuild: 'WaitForBuild',
       ReleaseDownload: 'ReleaseDownload',
       Clone: 'Clone',
       Checkout: 'Checkout',

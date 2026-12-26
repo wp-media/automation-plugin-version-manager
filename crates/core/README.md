@@ -268,6 +268,8 @@ Built-in implementations:
 
 `BuildEvent` is an enum with variants for each phase/step lifecycle event, command output, warnings, and success/failure.
 
+`BuildPhase` names the phases of the [pipeline](#build-pipeline). It is `#[non_exhaustive]`: a `match` in another crate needs a `_` arm, and `BuildPhase::ALL` lists every phase, to test that none is forgotten. `WaitForBuild`, after `Cache`, is for waiting on another build of the same artifacts; no build reports it yet.
+
 ### Version Handling
 
 The `VersionRequirement` enum controls how each plugin handles versions:
