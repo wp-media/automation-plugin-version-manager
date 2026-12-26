@@ -377,7 +377,7 @@ export declare class Apvm {
    *   default 1 hour; `stepTimeoutMs`, default 30 minutes), with
    *   `err.timeoutMs` (the limit) and `err.step` (the step's name; `null`
    *   for the limit of the whole build). Waiting for another call that
-   *   makes the same artifacts does not count
+   *   makes the same artifacts counts for that one
    * - `BuildCancelled` for a build whose `signal` aborted before the
    *   promise settled
    * - `GenericFailure` for git, build, or I/O errors
@@ -1459,9 +1459,9 @@ export interface BuildOptions {
    * (`err.timeoutMs`, `err.step`: `null`). `null` is the default.
    *
    * Time spent waiting for another build of the same artifacts (phase
-   * `WaitForBuild`) does not count: at most the shorter of `timeoutMs` and
-   * `stepTimeoutMs`. So a call can take 1 h 30 min by default; `signal` is
-   * the hard ceiling (`AbortSignal.timeout()`).
+   * `WaitForBuild`) counts. It takes at most a quarter of `timeoutMs`, or
+   * `stepTimeoutMs` if shorter (15 min by default); then the call builds in
+   * the time left. `noCache` never waits.
    */
   timeoutMs?: number | null
   /**
@@ -3929,8 +3929,9 @@ export interface WarmOptions {
   fromRepo?: never
   /**
    * The longest time for the whole warm, in **milliseconds**, as
-   * `BuildOptions`' (default 3600000, 1 h; waiting for another build does
-   * not count), but writing to the cache counts too. `null` is the default.
+   * `BuildOptions`' (default 3600000, 1 h; waiting for another build
+   * counts). Unlike there, writing to the cache counts too. `null` is the
+   * default.
    */
   timeoutMs?: number | null
   /**
