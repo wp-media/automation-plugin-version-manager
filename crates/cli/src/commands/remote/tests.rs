@@ -14,8 +14,8 @@ use super::check::{
     WordPressSummary, WpCliSummary, WpUserSummary,
 };
 use super::render::{
-    ServerResult, SiteResult, servers_hints, servers_json, servers_text, sites_hints, sites_json,
-    sites_text,
+    ServerResult, SiteResult, server_json, servers_hints, servers_json, servers_text, site_json,
+    sites_hints, sites_json, sites_text,
 };
 use super::*;
 use crate::commands::inventory::Recorder;
@@ -676,6 +676,63 @@ fn server_json_holds_the_login_or_the_error() {
     assert_eq!(server["login"]["runuser"], serde_json::Value::Null);
     assert_eq!(server["host_keys"]["recorded"][0], "[127.0.0.1]:2722");
     assert_eq!(server["error"], serde_json::Value::Null);
+}
+
+/// `body` as its `--json` document reads.
+fn parsed(body: &impl serde::Serialize) -> serde_json::Value {
+    let text = crate::commands::inventory::json_document(body).expect("serializes");
+    serde_json::from_str(&text).expect("JSON")
+}
+
+#[test]
+fn one_test_fits_another_document_as_the_item_of_the_test_command() {
+    /// A document that embeds a test, as `add`'s does.
+    #[derive(serde::Serialize)]
+    struct Added<T> {
+        test: Option<T>,
+    }
+    let shop = shop();
+    let server = &shop.server;
+    for (login, found) in [
+        (Ok(login()), Ok(summary())),
+        (Err(unreachable()), Err(unknown_key())),
+    ] {
+        let host_keys = HostKeyNotices::default;
+        let check = ServerCheck {
+            host_keys: host_keys(),
+            outcome: login,
+        };
+        let result = ServerResult {
+            server,
+            check: &check,
+            adding: true,
+        };
+        let added = parsed(&Added {
+            test: Some(server_json(&result)),
+        });
+        let document = servers_json(&[result]).expect("serializes");
+        let document: serde_json::Value = serde_json::from_str(&document).expect("JSON");
+        assert_eq!(added["test"], document["servers"][0]);
+        assert_eq!(added["test"]["ok"], check.outcome.is_ok());
+
+        let check = SiteCheck {
+            host_keys: host_keys(),
+            outcome: found,
+        };
+        let result = SiteResult {
+            id: "shop",
+            server,
+            check: &check,
+            adding: true,
+        };
+        let added = parsed(&Added {
+            test: Some(site_json(&result)),
+        });
+        let document = sites_json(&[result], &[]).expect("serializes");
+        let document: serde_json::Value = serde_json::from_str(&document).expect("JSON");
+        assert_eq!(added["test"], document["sites"][0]);
+        assert_eq!(added["test"]["ok"], check.outcome.is_ok());
+    }
 }
 
 /// `summary()` with `wp_user` and `wp_user_off` replaced.

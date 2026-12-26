@@ -545,9 +545,9 @@ struct ServersJson<'a> {
     servers: Vec<ServerJson<'a>>,
 }
 
-/// One server in `--json` output.
+/// One tested server in `--json` output, made by [`server_json`].
 #[derive(Serialize)]
-struct ServerJson<'a> {
+pub struct ServerJson<'a> {
     /// Its id.
     server: &'a str,
     /// Where ssh connects (`[user@]host[:port]`).
@@ -574,9 +574,9 @@ struct SitesJson<'a> {
     sites: Vec<SiteJson<'a>>,
 }
 
-/// One site in `--json` output.
+/// One tested site in `--json` output, made by [`site_json`].
 #[derive(Serialize)]
-struct SiteJson<'a> {
+pub struct SiteJson<'a> {
     /// Its id.
     site: &'a str,
     /// Its server's id.
@@ -675,26 +675,30 @@ impl ErrorJson {
 ///
 /// [`Failure::Json`] when serialization fails (not expected).
 pub fn servers_json(results: &[ServerResult<'_>]) -> Result<String, Failure> {
-    let servers = results
-        .iter()
-        .map(|result| ServerJson {
-            server: &result.server.id,
-            destination: destination(&result.server.host, &result.server.ssh),
-            ok: result.ok(),
-            host_keys: HostKeysJson::of(&result.check.host_keys),
-            login: result.check.outcome.as_ref().ok(),
-            error: result
-                .check
-                .outcome
-                .as_ref()
-                .err()
-                .map(|error| ErrorJson::of(error, &result.context())),
-        })
-        .collect();
     json_document(&ServersJson {
         ok: results.iter().all(ServerResult::ok),
-        servers,
+        servers: results.iter().map(server_json).collect(),
     })
+}
+
+/// One server's item of [`servers_json`], for a document that embeds a
+/// test. It has no field for the advice of [`servers_hints`].
+///
+/// # Arguments
+///
+/// * `result` - The test
+pub fn server_json<'a>(result: &ServerResult<'a>) -> ServerJson<'a> {
+    let (server, outcome) = (result.server, result.check.outcome.as_ref());
+    ServerJson {
+        server: &server.id,
+        destination: destination(&server.host, &server.ssh),
+        ok: result.ok(),
+        host_keys: HostKeysJson::of(&result.check.host_keys),
+        login: outcome.ok(),
+        error: outcome
+            .err()
+            .map(|error| ErrorJson::of(error, &result.context())),
+    }
 }
 
 /// The `--json` document of site tests.
@@ -711,26 +715,30 @@ pub fn sites_json(
     results: &[SiteResult<'_>],
     warnings: &[TargetWarning],
 ) -> Result<String, Failure> {
-    let sites = results
-        .iter()
-        .map(|result| SiteJson {
-            site: result.id,
-            server: &result.server.id,
-            destination: destination(&result.server.host, &result.server.ssh),
-            ok: result.ok(),
-            host_keys: HostKeysJson::of(&result.check.host_keys),
-            probe: result.check.outcome.as_ref().ok(),
-            error: result
-                .check
-                .outcome
-                .as_ref()
-                .err()
-                .map(|error| ErrorJson::of(error, &result.context())),
-        })
-        .collect();
     json_document(&SitesJson {
         ok: results.iter().all(SiteResult::ok),
         warnings: warnings.iter().map(ToString::to_string).collect(),
-        sites,
+        sites: results.iter().map(site_json).collect(),
     })
+}
+
+/// One site's item of [`sites_json`], for a document that embeds a test.
+/// It has no field for the advice of [`sites_hints`].
+///
+/// # Arguments
+///
+/// * `result` - The test
+pub fn site_json<'a>(result: &SiteResult<'a>) -> SiteJson<'a> {
+    let (server, outcome) = (result.server, result.check.outcome.as_ref());
+    SiteJson {
+        site: result.id,
+        server: &server.id,
+        destination: destination(&server.host, &server.ssh),
+        ok: result.ok(),
+        host_keys: HostKeysJson::of(&result.check.host_keys),
+        probe: outcome.ok(),
+        error: outcome
+            .err()
+            .map(|error| ErrorJson::of(error, &result.context())),
+    }
 }

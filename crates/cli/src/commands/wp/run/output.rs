@@ -28,7 +28,7 @@ use apvm_sites::{TargetWarning, printable};
 use serde::Serialize;
 
 use super::Raw;
-use crate::commands::inventory::{Console, Failure, count, json_document};
+use crate::commands::inventory::{Console, Failure, aborted_document, count, json_document};
 use crate::commands::remote::check::WpUserSummary;
 use crate::commands::remote::render::resolved_wp_user_text;
 use crate::commands::wp::lifecycle::words;
@@ -440,11 +440,7 @@ pub fn run_json(
 ///
 /// [`Failure::Json`] when serialization fails (not expected).
 pub fn aborted_json() -> Result<String, Failure> {
-    json_document(&AbortedJson {
-        operation: OPERATION,
-        aborted: true,
-        ok: true,
-    })
+    aborted_document(OPERATION)
 }
 
 /// A site's object.
@@ -543,17 +539,6 @@ struct NoteJson {
     kind: &'static str,
     /// In words.
     message: String,
-}
-
-/// A declined confirmation's body.
-#[derive(Serialize)]
-struct AbortedJson {
-    /// Always `run`.
-    operation: &'static str,
-    /// Always true.
-    aborted: bool,
-    /// Always true: nothing failed.
-    ok: bool,
 }
 
 #[cfg(test)]
