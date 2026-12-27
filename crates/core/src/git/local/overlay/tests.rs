@@ -1742,6 +1742,52 @@ async fn a_committed_licensed_zip_removed_is_removed_from_the_build() {
     }
 }
 
+/// A licensed zip written after the changed paths were listed, whatever was
+/// listed for it, refuses the snapshot.
+#[tokio::test]
+async fn a_licensed_zip_written_while_the_changes_are_read_is_refused() {
+    let zip = "c-licensed-b.zip";
+    let remove = |path: &Path| std::fs::remove_file(path).expect("rm");
+    let keep = |_: &Path| {};
+    let mut cases: Vec<(&str, TempDir, fn(&Path))> = vec![
+        ("unchanged", source_with_committed_zip(), keep),
+        ("deleted", source_with_committed_zip(), remove),
+    ];
+    #[cfg(unix)]
+    {
+        let link = |path: &Path| {
+            let _ = std::fs::remove_file(path);
+            std::os::unix::fs::symlink("m", path).expect("symlink");
+            let root = path.parent().expect("a parent");
+            git(root, &["add", "c-licensed-b.zip"], DATE);
+        };
+        cases.push(("made a link", source_with_committed_zip(), link));
+        cases.push(("a new link", source(), link));
+    }
+    for (name, src, before) in cases {
+        let path = src.path().join(zip);
+        before(&path);
+        let repo = LocalRepo::open(src.path()).await.expect("open");
+        let base = repo.head_sha().await.expect("head");
+        let listed = tracked::list(&repo.root, &base).await.expect("list");
+        let unchanged = tracked::capture_listed(&repo.root, &base, &listed).await;
+        unchanged.expect(name);
+
+        let _ = std::fs::remove_file(&path);
+        write(src.path(), zip, LICENSED);
+
+        match tracked::capture_listed(&repo.root, &base, &listed).await {
+            Err(Error::LocalRepo { reason, .. }) => assert_eq!(
+                reason,
+                "changed while it was being read: 'c-licensed-b.zip' appeared; run the build \
+                 again",
+                "{name}"
+            ),
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_rename_is_judged_by_its_new_name() {
     let src = source();

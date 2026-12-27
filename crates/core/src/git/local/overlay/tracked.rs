@@ -20,7 +20,7 @@
 //!    are the `modified` count (a stat-only change, which the raw pass
 //!    lists, has no section), and every symlink it creates must be one
 //!    step 1 checked (a link made between the passes refuses the snapshot,
-//!    and so does a licensed zip added between them).
+//!    and so does a licensed zip written between them).
 //!    [`super::Overlay::apply`] scans the patch again and re-checks, in the
 //!    clone, every touched path that is a link there, which also catches a
 //!    link retargeted between the passes.
@@ -165,19 +165,51 @@ pub(super) struct PatchFile {
 /// fails or prints what isn't expected; [`Error::Io`] when the patch file
 /// cannot be written or read.
 pub(super) async fn capture(root: &Path, base: &str) -> Result<Tracked> {
+    let listed = list(root, base).await?;
+    capture_listed(root, base, &listed).await
+}
+
+/// What step 1 found: the changed paths, and the symlinks it accepted.
+#[derive(Debug)]
+pub(super) struct Listed {
+    /// The changed paths.
+    entries: Vec<RawEntry>,
+    /// The new or changed symlinks, all of which resolve safely.
+    checked_links: HashSet<PathBuf>,
+}
+
+/// Step 1 of [`capture`] (same arguments): lists the changed paths and
+/// refuses unsafe symlinks.
+///
+/// # Errors
+/// As [`capture`], but for what the patch adds.
+pub(super) async fn list(root: &Path, base: &str) -> Result<Listed> {
     let raw = git_stdout(root, &raw_args(base)).await?;
     let entries = parse_raw(&raw)
         .ok_or_else(|| Error::Git("unexpected git diff-index --raw output".into()))?;
     let checked_links = refuse_escaping_links(root, &entries).await?;
-    let left_out = left_out(&entries);
+    Ok(Listed {
+        entries,
+        checked_links,
+    })
+}
+
+/// Steps 2 and 3 of [`capture`]: writes the patch without what must be left
+/// out and refuses it when it holds what `listed` could not know of, as the
+/// work tree may change in between.
+///
+/// # Errors
+/// As [`capture`].
+pub(super) async fn capture_listed(root: &Path, base: &str, listed: &Listed) -> Result<Tracked> {
+    let left_out = left_out(&listed.entries);
     let excludes = left_out
         .iter()
         .map(|(path, _)| exclude_pathspec(path))
         .collect::<Vec<_>>();
     let patch = write_patch(root, base, &excludes).await?;
     let scan = patch_scan::scan_file(&patch.path).await?;
-    refuse_unchecked_links(root, &scan.symlinks, &checked_links)?;
-    refuse_unlisted_licensed_zips(root, &scan.paths, &entries)?;
+    refuse_unchecked_links(root, &scan.symlinks, &listed.checked_links)?;
+    refuse_licensed_zips(root, &scan.files)?;
     Ok(Tracked {
         patch,
         modified: scan.paths.len(),
@@ -305,23 +337,19 @@ fn refuse_unchecked_links(
     refuse_late(root, unchecked, "became symlinks")
 }
 
-/// Fails when the patch changes a file whose name says that it holds a
-/// license key and that step 1 did not list, so did not leave out (added
-/// between the two passes).
+/// Fails when the patch leaves a regular file whose name says that it holds
+/// a license key. Step 1 left out every one it saw, so this one was written
+/// between the two passes; what it listed for the path (a deletion, a link)
+/// says nothing about that.
+///
+/// # Arguments
+/// * `files` - The regular files the patch leaves ([`patch_scan::PatchScan`])
 ///
 /// # Errors
 /// [`Error::LocalRepo`] naming those files.
-fn refuse_unlisted_licensed_zips(
-    root: &Path,
-    changed: &HashSet<PathBuf>,
-    listed: &[RawEntry],
-) -> Result<()> {
-    let unlisted = changed
-        .iter()
-        .filter(|path| may_hold_license(path) && listed.iter().all(|e| e.path != **path))
-        .cloned()
-        .collect();
-    refuse_late(root, unlisted, "appeared")
+fn refuse_licensed_zips(root: &Path, files: &HashSet<PathBuf>) -> Result<()> {
+    let licensed = files.iter().filter(|path| may_hold_license(path));
+    refuse_late(root, licensed.cloned().collect(), "appeared")
 }
 
 /// Fails when `paths`, changed between the two passes, is not empty.
@@ -584,13 +612,12 @@ mod tests {
     }
 
     #[test]
-    fn a_licensed_zip_added_between_the_passes_is_refused() {
+    fn a_patch_that_leaves_a_licensed_zip_is_refused() {
         let root = Path::new("/r");
-        let zip = "a-licensed-b.zip";
-        let changed = HashSet::from([PathBuf::from(zip), PathBuf::from("m")]);
-        let listed = parse_raw(b":100644 000000 a 0 D\0a-licensed-b.zip\0").expect("parse");
-        refuse_unlisted_licensed_zips(root, &changed, &listed).expect("a listed deletion");
-        let err = refuse_unlisted_licensed_zips(root, &changed, &[]).expect_err("unlisted");
+        let mut files = HashSet::from([PathBuf::from("m")]);
+        refuse_licensed_zips(root, &files).expect("no such name");
+        files.insert(PathBuf::from("a-licensed-b.zip"));
+        let err = refuse_licensed_zips(root, &files).expect_err("a licensed zip");
         assert_eq!(
             err.to_string(),
             "Local repository '/r' changed while it was being read: 'a-licensed-b.zip' \
