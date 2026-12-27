@@ -459,6 +459,59 @@ jobs:
         if: always()
         run: tests/e2e/sites/harness.sh down
 
+  # apvm's build containers in real engines, as the runner image has them: Docker
+  # and a rootless Podman (docs/plans/container-builds.md, P6.1a). On x64 above
+  # all: the filter of crates/container/src/image/recipe/base.sh has numbers of
+  # its own for it.
+  # Estimate (measured only in a lab: tests 5-6 min): 7-9 min in all.
+  container:
+    name: Container (${{ matrix.engine }})
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [docker, podman]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      # Without it the tests pass and test nothing; ci.sh refuses to run then.
+      APVM_E2E_CONTAINER: ${{ matrix.engine }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Lint the script
+        run: shellcheck tests/e2e/container/ci.sh
+      - uses: dtolnay/rust-toolchain@stable
+      # Built before the engine is touched, so a compile error fails fast.
+      - name: Build the engine, image and container tests
+        run: cargo test -p apvm-container --locked --test engine_e2e --test image_e2e --test run_e2e --no-run
+      # A session of the user's systemd for Podman (else it has no limits), and
+      # a mirror on the runner that gets each image from Docker Hub once. A
+      # limit of Docker Hub ends the job here, under that name.
+      - name: Prepare the engine
+        id: prepare
+        run: tests/e2e/container/ci.sh prepare
+      # The rest runs even if one of them fails: they do not build on each other.
+      # Finding the engine; a container is gone however apvm ends.
+      - name: Engine E2E
+        run: tests/e2e/container/ci.sh test engine_e2e
+      # Making the images: once, twice at the same time, killed at many moments;
+      # nothing else stays, and no password of a proxy gets into them.
+      - name: Image E2E
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: tests/e2e/container/ci.sh test image_e2e
+      # The container of a build with steps that mean harm: no rights, no user
+      # namespace, limits, what is left; Podman with settings that weaken it,
+      # Docker started anew in the middle.
+      - name: Container E2E
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: tests/e2e/container/ci.sh test run_e2e
+      - name: Engine logs
+        if: failure()
+        run: tests/e2e/container/ci.sh logs
+
   commit-artifacts:
     name: Commit Artifacts
     if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
@@ -490,7 +543,7 @@ jobs:
   ci:
     name: CI
     if: always()
-    needs: [check, build-napi, test, e2e-sites, e2e-qa-mirror, commit-artifacts]
+    needs: [check, build-napi, test, e2e-sites, e2e-qa-mirror, container, commit-artifacts]
     runs-on: ubuntu-22.04
     timeout-minutes: 5
     steps:
@@ -501,6 +554,7 @@ jobs:
           needs.test.result != 'success' ||
           needs.e2e-sites.result != 'success' ||
           needs.e2e-qa-mirror.result != 'success' ||
+          needs.container.result != 'success' ||
           (needs.commit-artifacts.result != 'success' &&
            needs.commit-artifacts.result != 'skipped')
         run: exit 1
