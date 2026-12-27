@@ -1,6 +1,6 @@
 # Replace chrono
 
-Status: **in progress** for **3.9.0**; P1 done.
+Status: **in progress** for **3.9.0**; P1 and P2A done.
 
 ## TL;DR
 
@@ -134,7 +134,7 @@ Rust ≥ 1.97, edition 2024. **jiff 1.1.1**, **octocrab 0.55.6**. Everything els
 | Phase | Depends on | Parallel with | Effort | Difficulty |
 |---|---|---|---|---|
 | P1 golden tests: **done** | – | – | S | easy |
-| P2A octocrab | P1 | P2C | XS | easy |
+| P2A octocrab: **done** | P1 | P2C | XS | easy |
 | P2B update check | P2A (`Cargo.toml`, lock) | P2C | XS | easy |
 | P2C ages | P1 | P2A, P2B | S | medium |
 | P3 the cache | P2A–P2C | – | M | medium |
@@ -169,14 +169,11 @@ The table (`GOLDEN_TIMES` in both files):
 | `253402207200999` | `9999-12-30T22:00:00.999` |
 | `-62167219200000` | `0000-01-01T00:00:00` |
 
-### P2A. octocrab 0.55
+### P2A. octocrab 0.55 (done)
 
-**Goal:** octocrab no longer brings chrono. **Files:** `Cargo.toml` (`octocrab = "0.55"`, comment `0.55.x`), `Cargo.lock` (`cargo update -p octocrab`; expect 0.55.6 or a newer patch, plus the four jiff packages), the `docs.rs/octocrab/0.54` links in `core/src/github/client.rs`, `core/README.md` (2), `napi/README.md` (1), `README.md` (2, and the version column). Old plans keep theirs.
+octocrab is 0.55.6, and with it `jiff`, `jiff-core`, `jiff-static` 1.1.1 and `portable-atomic-util` 0.2.8 came into the lockfile. No code changed. chrono now comes from our own crates only.
 
-- No other code change is needed (§1).
-- `cargo tree -d`: no second `reqwest`, `hyper` or `rustls`.
-
-**Done:** suite green; `cargo tree -i chrono` lists only our crates. By hand against the real GitHub with throwaway paths (not done by the audit): a public PR, a commit and a release resolve; a PR that does not exist gives the same text as 3.8.0 (compare both binaries).
+Checked against the real GitHub, without a token, next to the released 3.8.0: a public PR and a commit resolve with the same output, and a PR that does not exist gives the same text. A release, its asset list and the download of an asset were checked through `GitHubClient`: only BackWPup supports `release:`, and its repository is private.
 
 ### P2B. The update check
 
@@ -229,7 +226,7 @@ The version bump and the release are one common step with the license plan, afte
 
 ## 7. Not verified
 
-- A successful answer of the real GitHub (PR, commit, release) through octocrab 0.55.6: P2A.
+- octocrab 0.55.6 with a token against the real GitHub (private repositories, `release:` of BackWPup). That it sends the token, once, was seen on a local server.
 - macOS and Windows, and `npm test` with the built addon: CI, in P3.
 - Effect on binary size and build time.
 - That nobody uses our Rust crates from git.
