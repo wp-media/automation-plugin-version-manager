@@ -99,6 +99,125 @@ describe('a license that cannot be used', () => {
     }
   });
 
+  /** The refusal of a stored key in `argument`, which it names and does not quote. */
+  const keyIn = (argument: string): string =>
+    `${argument} contains a stored license key, which is not repeated here: a license is given by its name, and its key only to 'apvm license add'. If the value is meant as it is, pass it another way: a commit or pull request instead of a branch, another directory`;
+
+  /** Options of either call that hold a key, and the option the refusal names. */
+  const typedKeys: [string, Partial<BuildOptions>][] = [
+    ['project', { project: 'fakekey1' }],
+    ['gitRef', { gitRef: 'branch:fakekey1' }],
+    ['gitRef', { gitRef: 'release:FakeKey1', fromRepo: 'o/r' }],
+    // Another license's key is as secret.
+    ['version', { version: '1.0-fakekey2' }],
+    ['version', { version: '1; fakekey1' }],
+    ['variants', { variants: ['free', 'fakekey1'] }],
+    ['approvedForkCommit', { approvedForkCommit: 'fakekey1', trustFork: true }],
+    ['repoPath', { repoPath: join(tmpdir(), 'fakekey1') }],
+    ['repoPath', { repoPath: 'fakekey1' }],
+    ['fromRepo', { fromRepo: 'fakekey1' }],
+    ['fromRepo', { fromRepo: 'fakekey1/wp-rocket' }],
+  ];
+
+  it('refuses a stored key in another option of build() by the option, before the option is used', async () => {
+    store(LICENSES);
+    const apvm = await Apvm.create({ cacheEnabled: false });
+    const told: unknown[] = [];
+    const cases: typeof typedKeys = [...typedKeys, ['outputDir', { outputDir: join(outputDir, 'fakekey1') }]];
+    for (const [option, given] of cases) {
+      const typed = await refusal(() =>
+        apvm.build({ ...options, license: 'reseller', ...given }, (error, event) => void told.push(error ?? event)),
+      );
+      expect(typed.code, option).toBe('InvalidArg');
+      expect(typed.message).toBe(keyIn(`\`${option}\``));
+    }
+    expect(told).toStrictEqual([]);
+    expect(existsSync(outputDir)).toBe(false);
+  });
+
+  it('refuses a stored key in another option of installBuild(), a target or a field name, before a run log starts', async () => {
+    store(LICENSES);
+    const apvm = await Apvm.create({ cacheEnabled: false });
+    const logDir = `${outputDir}-logs`;
+    const manager = apvm.sites({ logDir });
+    const install = (given: object, targets: object): Promise<Error & { code?: string }> => {
+      const call = { project: 'wp-rocket', gitRef: 'pr:1', license: 'reseller' };
+      // Not a spread, which would call the getter below here.
+      Object.defineProperties(call, Object.getOwnPropertyDescriptors(given));
+      return refusal(() => apvm.installBuild(manager, targets, call as never));
+    };
+    const shop = { sites: ['shop'] };
+    const cases: [string, object, object][] = [
+      ...typedKeys.map(([option, given]): [string, object, object] => [`\`options.${option}\``, given, shop]),
+      ['`options.ifInstalled`', { ifInstalled: 'fakekey1' }, shop],
+      ['`targets.sites`', {}, { sites: ['shop', 'fakekey1'] }],
+      ['`targets.groups`', { dryRun: true }, { groups: ['fakekey1'] }],
+      ['`targets.servers`', {}, { servers: ['fakekey1'] }],
+      // Refusals that would quote what no option is named after.
+      ['an argument', { fakekey1: true }, shop],
+      ['an argument', {}, { fakekey1: ['shop'] }],
+      ['an argument', { variants: Object.assign(['a'], { fakekey1: 1 }) }, shop],
+      ['an argument', { get version() { throw new Error('fakekey1'); } }, shop],
+    ];
+    for (const [argument, given, targets] of cases) {
+      const typed = await install(given, targets);
+      expect(typed.code, argument).toBe('InvalidArg');
+      expect(typed.message).toBe(keyIn(argument));
+    }
+    expect(existsSync(logDir)).toBe(false);
+  });
+
+  it('gives any other refusal as without a license, once the license is read', async () => {
+    store(LICENSES);
+    const apvm = await Apvm.create({ cacheEnabled: false });
+    const manager = apvm.sites();
+    for (const given of [{ fromRepo: 'nope' }, { repoPath: 'nope' }, { timeoutMs: 0 }]) {
+      const plain = await refusal(() => apvm.build({ ...options, ...given }));
+      const licensed = await refusal(() => apvm.build({ ...options, ...given, license: 'reseller' }));
+      expect([licensed.code, licensed.message]).toStrictEqual([plain.code, plain.message]);
+      const unknown = await refusal(() => apvm.build({ ...options, ...given, license: 'other' }));
+      expect(unknown.message).toBe('no license has that name (stored: agency, reseller)');
+    }
+    for (const given of [{ fromRepo: 'nope' }, { version: 'a b' }, { zips: [] }, { ifInstalled: 'nope' }, { project: '' }]) {
+      const install = (license: string | null): Promise<Error & { code?: string }> =>
+        refusal(() =>
+          apvm.installBuild(manager, { sites: ['shop'] }, { project: 'wp-rocket', gitRef: 'pr:1', ...given, license } as never),
+        );
+      const plain = await install(null);
+      const licensed = await install('reseller');
+      expect([licensed.code, licensed.message]).toStrictEqual([plain.code, plain.message]);
+      expect((await install('other')).message).toBe('no license has that name (stored: agency, reseller)');
+    }
+    // Without a license, the file is not read and a value is shown as ever.
+    expect(await apvm.build({ ...options, fromRepo: 'fakekey1' }).catch((error: Error) => error.message)).toContain("'fakekey1'");
+  });
+
+  it('throws for a key in an option of another type without quoting it', async () => {
+    store(LICENSES);
+    const apvm = await Apvm.create({ cacheEnabled: false });
+    for (const option of ['noCache', 'trustFork', 'includeUncommitted', 'timeoutMs', 'stepTimeoutMs', 'signal', 'variants']) {
+      const call = (): unknown => apvm.build({ ...options, license: 'reseller', [option]: 'fakekey1' } as never);
+      expect(call, option).toThrow();
+      await refusal(async () => call());
+    }
+    // napi itself quotes an object or a list given for a string: only without a license.
+    for (const option of ['project', 'gitRef', 'version', 'outputDir']) {
+      for (const value of [{ key: 'fakekey1' }, ['fakekey1']]) {
+        const given = { ...options, [option]: value };
+        for (const call of [
+          async () => apvm.build({ ...given, license: 'reseller' } as never),
+          async () => apvm.warmCache({ ...given, license: 'reseller' } as never),
+        ]) {
+          // warmCache() has no `outputDir`: it rejects the license instead.
+          expect((await refusal(call)).message).toMatch(
+            new RegExp(`^(Failed to convert JavaScript value into rust type \`String\` on \\w+Options\\.${option}|\`license\` is not a .*)$`),
+          );
+        }
+        expect(() => apvm.build(given as never)).toThrow('fakekey1');
+      }
+    }
+  });
+
   it('rejects any license in warmCache() with InvalidArg', async () => {
     const apvm = await Apvm.create({ cacheEnabled: false });
     for (const license of ['reseller', 'fakekey1']) {

@@ -19,8 +19,9 @@
 
 use std::sync::Arc;
 
+use apvm_core::projects::ProjectRegistry;
 use napi::Env;
-use napi::bindgen_prelude::{PromiseRaw, Unknown};
+use napi::bindgen_prelude::{Either, Null, PromiseRaw, Unknown};
 use napi::threadsafe_function::ThreadsafeFunction;
 use napi_derive::napi;
 
@@ -28,7 +29,7 @@ use crate::cache::ApvmCache;
 use crate::cache_types::JsCacheStatus;
 use crate::config::{ApvmConfig, check_token_option, resolve_config};
 use crate::error::{approval_hint, core_error_to_napi, core_js_error, limit_option, longer_hint};
-use crate::license::{self, StoredLicense};
+use crate::license::{self, Given, StoredLicense, Unquoted};
 use crate::progress::JsProgressReporter;
 use crate::single_copy::ensure_single_copy;
 use crate::sites::{Rejection, SiteManager, spawn_until};
@@ -483,7 +484,8 @@ impl Apvm {
     /// With `license` (the name of a license stored with `apvm license
     /// add`), the delivered zip holds that license, key included, and
     /// `output.license` is its name. Only `wp-rocket` takes one; the cache
-    /// never gets it.
+    /// never gets it. It is read before anything else is used: another option
+    /// that holds a stored key is refused by its name, never quoted.
     ///
     /// # Throws
     ///
@@ -496,8 +498,9 @@ impl Apvm {
     ///   `fromRepo` is invalid, beside `repoPath`, beside a `release:`
     ///   `gitRef`, missing or hidden from the token, the project's own
     ///   repository or not the project's code, `license` is not stored
-    ///   (the message never repeats the name: it may be a key), the project
-    ///   takes none or the license file is refused, `timeoutMs` or
+    ///   (the message never repeats the name: it may be a key), another
+    ///   option beside it holds a stored key, the project takes none or the
+    ///   license file is refused, `timeoutMs` or
     ///   `stepTimeoutMs` is not a whole number from 1 to 86400000, or
     ///   `signal` is not an `AbortSignal`
     /// - `ForkNotApproved` for an unapproved fork PR (nothing cloned or
@@ -566,15 +569,10 @@ impl Apvm {
     pub fn build<'env>(
         &self,
         env: &'env Env,
-        mut options: BuildOptions<'_>,
+        options: Unquoted<BuildOptions<'_>>,
         on_progress: Option<ThreadsafeFunction<JsBuildEvent>>,
     ) -> napi::Result<PromiseRaw<'env, JsBuildOutput>> {
-        let apvm = Arc::clone(&self.inner);
-        let signal = given(options.signal);
-        let license = given(options.license.take()).map(|name| StoredLicense::named(env, name));
-        let work =
-            build_request(options).map(|request| run_build(apvm, request, license, on_progress));
-        spawn_until(env, signal, work)
+        self.start_build(env, options.0, on_progress)
     }
 
     /// Warm the artifact cache for a project without producing any output.
@@ -642,9 +640,10 @@ impl Apvm {
     pub fn warm_cache<'env>(
         &self,
         env: &'env Env,
-        options: WarmOptions<'_>,
+        options: Unquoted<WarmOptions<'_>>,
         on_progress: Option<ThreadsafeFunction<JsBuildEvent>>,
     ) -> napi::Result<PromiseRaw<'env, JsBuildOutput>> {
+        let options = options.0;
         let apvm = Arc::clone(&self.inner);
         let signal = given(options.signal);
         let work = warm_request(options).map(|request| run_warm(apvm, request, on_progress));
@@ -695,7 +694,7 @@ impl Apvm {
         variants: Option<Vec<String>>,
         on_progress: Option<ThreadsafeFunction<JsBuildEvent>>,
     ) -> napi::Result<PromiseRaw<'env, JsBuildOutput>> {
-        self.build(
+        self.start_build(
             env,
             BuildOptions {
                 project,
@@ -754,7 +753,7 @@ impl Apvm {
         variants: Option<Vec<String>>,
         on_progress: Option<ThreadsafeFunction<JsBuildEvent>>,
     ) -> napi::Result<PromiseRaw<'env, JsBuildOutput>> {
-        self.build(
+        self.start_build(
             env,
             BuildOptions {
                 project,
@@ -813,7 +812,7 @@ impl Apvm {
         variants: Option<Vec<String>>,
         on_progress: Option<ThreadsafeFunction<JsBuildEvent>>,
     ) -> napi::Result<PromiseRaw<'env, JsBuildOutput>> {
-        self.build(
+        self.start_build(
             env,
             BuildOptions {
                 project,
@@ -872,7 +871,7 @@ impl Apvm {
         variants: Option<Vec<String>>,
         on_progress: Option<ThreadsafeFunction<JsBuildEvent>>,
     ) -> napi::Result<PromiseRaw<'env, JsBuildOutput>> {
-        self.build(
+        self.start_build(
             env,
             BuildOptions {
                 project,
@@ -945,7 +944,7 @@ impl Apvm {
         variants: Option<Vec<String>>,
         on_progress: Option<ThreadsafeFunction<JsBuildEvent>>,
     ) -> napi::Result<PromiseRaw<'env, JsBuildOutput>> {
-        self.build(
+        self.start_build(
             env,
             BuildOptions {
                 project,
@@ -1026,7 +1025,7 @@ impl Apvm {
         on_progress: Option<ThreadsafeFunction<JsBuildEvent>>,
     ) -> napi::Result<PromiseRaw<'env, JsBuildOutput>> {
         let keyword = release_keyword(&selector);
-        self.build(
+        self.start_build(
             env,
             BuildOptions {
                 project,
@@ -1047,6 +1046,41 @@ impl Apvm {
             },
             on_progress,
         )
+    }
+}
+
+impl Apvm {
+    /// Start a build: [`build`](Self::build), once its options are read, and
+    /// the positional methods, which build through it.
+    ///
+    /// # Arguments
+    ///
+    /// * `env` - The calling env
+    /// * `options` - What to build
+    /// * `on_progress` - Optional JS progress callback
+    ///
+    /// # Errors
+    ///
+    /// When the call cannot be registered or the promise created; everything
+    /// else rejects.
+    fn start_build<'env>(
+        &self,
+        env: &'env Env,
+        mut options: BuildOptions<'_>,
+        on_progress: Option<ThreadsafeFunction<JsBuildEvent>>,
+    ) -> napi::Result<PromiseRaw<'env, JsBuildOutput>> {
+        let apvm = Arc::clone(&self.inner);
+        let signal = given(options.signal);
+        let license = given(options.license.take()).map(|name| {
+            StoredLicense::named(env, name, texts_beside_license(&options, &apvm.registry))
+        });
+        let work = match (build_request(options), &license) {
+            (Err(refusal), None) => Err(refusal),
+            // With a license, a refusal may quote its key: `run_build` rejects
+            // with it once that is ruled out.
+            (request, _) => Ok(run_build(apvm, request, license, on_progress)),
+        };
+        spawn_until(env, signal, work)
     }
 }
 
@@ -1090,6 +1124,58 @@ fn build_request(options: BuildOptions<'_>) -> Result<apvm_core::BuildRequest, S
             .from_repo(from_repo)
             .limits(limits),
     )
+}
+
+/// Every text in `options` that a build may show, store or repeat in an error,
+/// as given, under its option's name: none may hold a stored license key
+/// ([`license::read`]). A project apvm knows is left out: it is no key, and is
+/// shown in any case.
+///
+/// # Arguments
+///
+/// * `options` - The JS build options, their `license` taken
+/// * `registry` - The projects apvm knows
+fn texts_beside_license(options: &BuildOptions<'_>, registry: &ProjectRegistry) -> Vec<Given> {
+    // Every field is named, so that a new one is not forgotten.
+    let BuildOptions {
+        project,
+        git_ref,
+        version,
+        variants,
+        output_dir,
+        no_cache: _,
+        approved_fork_commit,
+        trust_fork: _,
+        repo_path,
+        include_uncommitted: _,
+        from_repo,
+        license: _,
+        timeout_ms: _,
+        step_timeout_ms: _,
+        signal: _,
+    } = options;
+    let nullable = |option: &'static str, value: &Option<Either<String, Null>>| {
+        given(value.clone()).map(|text| Given::option(option, text))
+    };
+    let unknown_project = registry.get(project).is_err();
+    unknown_project
+        .then(|| Given::option("project", project))
+        .into_iter()
+        .chain([
+            Given::option("gitRef", git_ref),
+            Given::option("outputDir", output_dir),
+        ])
+        .chain(version.iter().map(|text| Given::option("version", text)))
+        .chain(
+            variants
+                .iter()
+                .flatten()
+                .map(|text| Given::option("variants", text)),
+        )
+        .chain(nullable("approvedForkCommit", approved_fork_commit))
+        .chain(nullable("repoPath", repo_path))
+        .chain(nullable("fromRepo", from_repo))
+        .collect()
 }
 
 /// The core warm request of `options`. There is intentionally no output
@@ -1140,24 +1226,24 @@ fn warm_request(options: WarmOptions<'_>) -> Result<apvm_core::WarmRequest, Stri
 /// # Arguments
 ///
 /// * `apvm` - The core instance
-/// * `request` - What to build
+/// * `request` - What to build, or why the options were refused
 /// * `license` - The license to put into the zip
 /// * `on_progress` - Optional JS progress callback
 ///
 /// # Errors
 ///
-/// The core error, as a rejection ([`rejection`]), also of the license
-/// ([`license::read`]).
+/// The core error, as a rejection ([`rejection`]), first of the license
+/// ([`license::read`]); then `request`'s refusal (`InvalidArg`).
 async fn run_build(
     apvm: Arc<apvm_core::Apvm>,
-    request: apvm_core::BuildRequest,
+    request: Result<apvm_core::BuildRequest, String>,
     license: Option<StoredLicense>,
     on_progress: Option<ThreadsafeFunction<JsBuildEvent>>,
 ) -> Result<JsBuildOutput, Rejection> {
     let license = license::read(license)
         .await
         .map_err(|err| rejection(&err))?;
-    let request = request.license(license);
+    let request = request.map_err(Rejection::invalid)?.license(license);
     let output = match on_progress {
         Some(callback) => {
             apvm.build(request, &JsProgressReporter::new(callback))
@@ -1247,8 +1333,6 @@ fn release_keyword(selector: &JsReleaseSelector) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use napi::bindgen_prelude::{Either, Null};
-
     use super::*;
 
     /// Build options for `pr:7` with these fork approvals.
@@ -1493,6 +1577,49 @@ mod tests {
         let mut options = warm_options(None, None);
         options.license = Some(Either::B(Null));
         assert!(warm_request(options).is_ok());
+    }
+
+    #[test]
+    fn every_text_beside_a_license_is_checked_under_its_option() {
+        let registry = ProjectRegistry::with_known_projects();
+        let text = |value: &str| Some(Either::A(value.to_string()));
+        let options = |project: &str| BuildOptions {
+            project: project.to_string(),
+            repo_path: text("/repo"),
+            from_repo: text("o/r"),
+            ..build_options(Some("c0ffee"), None)
+        };
+        let known = vec![
+            Given::option("gitRef", "pr:7"),
+            Given::option("outputDir", "/out"),
+            Given::option("version", "1.2.3"),
+            Given::option("variants", "x"),
+            Given::option("approvedForkCommit", "c0ffee"),
+            Given::option("repoPath", "/repo"),
+            Given::option("fromRepo", "o/r"),
+        ];
+        assert_eq!(
+            texts_beside_license(&options("wp-rocket"), &registry),
+            known
+        );
+        // Only a project apvm does not know could be a key.
+        let mut unknown = vec![Given::option("project", "nope")];
+        unknown.extend(known);
+        assert_eq!(texts_beside_license(&options("nope"), &registry), unknown);
+        // `null` and absent options hold nothing.
+        let mut bare = build_options(None, None);
+        bare.version = None;
+        bare.variants = None;
+        bare.repo_path = Some(Either::B(Null));
+        assert_eq!(texts_beside_license(&bare, &registry), known_refs());
+    }
+
+    /// What the options that are always there hold in [`build_options`].
+    fn known_refs() -> Vec<Given> {
+        vec![
+            Given::option("gitRef", "pr:7"),
+            Given::option("outputDir", "/out"),
+        ]
     }
 
     #[test]

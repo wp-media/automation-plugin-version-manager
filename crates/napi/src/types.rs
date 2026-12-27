@@ -938,9 +938,10 @@ pub struct BuildOptions<'a> {
     ///
     /// The zip is named `wp-rocket-<version>-licensed-<name>.zip` and holds
     /// the license's key: do not share it. The build is cached without the
-    /// license. An unknown name, another project or an unusable license file
-    /// rejects with `InvalidArg` before anything is built; the message never
-    /// repeats an unknown name, which may be a key. `null` is absent.
+    /// license. An unknown name, a stored key in another option, another
+    /// project or an unusable license file rejects with `InvalidArg` before
+    /// anything is built; the message never repeats an unknown name or that
+    /// option's value. `null` is absent.
     pub license: Option<Either<String, Null>>,
 
     /// The longest time for the whole build, in **milliseconds**: a whole
