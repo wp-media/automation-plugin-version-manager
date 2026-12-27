@@ -222,3 +222,59 @@ fn errors_have_their_text_and_never_repeat_a_value() {
         assert!(!debug.contains(KEY), "{debug}");
     }
 }
+
+/// A key typed as the name too would be shown wherever the name is (file
+/// name, lists, `--json`, logs). The refusal repeats neither.
+#[test]
+fn a_name_holding_the_key_is_refused_whatever_the_case() {
+    for (name, key) in [
+        ("fakekey1", "fakekey1"),
+        ("fakekey1", "FakeKEY1"),
+        ("my-fakekey1.old", "FAKEKEY1"),
+        (" fakekey1 ", " fakekey1\n"),
+    ] {
+        let error = License::new(name, EMAIL, key).unwrap_err();
+        assert!(matches!(error, LicenseError::NameHoldsKey), "{error:?}");
+        assert_eq!(
+            error.to_string(),
+            "invalid license name: it must not contain the license key"
+        );
+        assert!(!format!("{error:?}").to_lowercase().contains(KEY));
+    }
+    // Only the whole key counts, and only a valid one is compared.
+    assert!(License::new("fakekey", EMAIL, KEY).is_ok());
+    assert!(matches!(
+        License::new("fakekey", EMAIL, "fakekey"),
+        Err(LicenseError::InvalidKey)
+    ));
+}
+
+/// A key typed as the email is no address, so it is refused before anything
+/// shows it; an address chosen to contain the key is the user's own doing.
+#[test]
+fn a_key_alone_is_never_an_email() {
+    assert!(!accepts_email(KEY));
+    assert!(accepts_email(&format!("{KEY}@example.test")));
+}
+
+/// What a front end asks before it asks for the key: the rules of `new`,
+/// white space around the value removed as there.
+#[test]
+fn name_and_email_can_be_checked_before_the_key_is_known() {
+    for name in [" reseller\n", "0", "", "A", "a b", &"a".repeat(65)] {
+        assert_eq!(License::check_name(name).is_ok(), accepts_name(name));
+    }
+    for email in ["\tqa@example.test ", "", "qa", "o'brien@example.test"] {
+        assert_eq!(License::check_email(email).is_ok(), accepts_email(email));
+    }
+    assert!(License::check_name(" reseller\n").is_ok());
+    assert!(License::check_email("\tqa@example.test ").is_ok());
+    assert!(matches!(
+        License::check_name("FAKEkey1"),
+        Err(LicenseError::InvalidName)
+    ));
+    assert!(matches!(
+        License::check_email("fakekey1"),
+        Err(LicenseError::InvalidEmail)
+    ));
+}

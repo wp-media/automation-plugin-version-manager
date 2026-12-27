@@ -124,7 +124,9 @@ After every phase develop is complete: P1 to P3 add nothing a user of the CLI or
 pub struct License { name: String, email: String, key: String }
 
 impl License {
-    pub fn new(name: &str, email: &str, key: &str) -> Result<Self, LicenseError>; // trims, then D2, D3
+    pub fn new(name: &str, email: &str, key: &str) -> Result<Self, LicenseError>; // trims, then D2, D3; then the name must not contain the key
+    pub fn check_name(name: &str) -> Result<(), LicenseError>;   // trims, D2; for P4A, which has no key yet
+    pub fn check_email(email: &str) -> Result<(), LicenseError>; // trims, D3
     pub fn name(&self) -> &str;
     pub fn email(&self) -> &str;
     /// The secret itself: only for what must hold it. Never log or print it.
@@ -135,13 +137,14 @@ impl License {
 pub struct LicenseFile { pub name: &'static str, pub content: String }
 ```
 
-`LicenseError` (`thiserror`, `#[non_exhaustive]`), with these messages. The first three **never repeat the value**: it may be a key typed in the wrong place.
+`LicenseError` (`thiserror`, `#[non_exhaustive]`), with these messages. The first four **never repeat the value**: it may be a key typed in the wrong place.
 
 | Variant | Message |
 |---|---|
 | `InvalidName` | `invalid license name: use 1 to 64 lowercase letters, digits, '.', '_' or '-', starting with a letter or digit` |
 | `InvalidEmail` | `invalid license email: use a plain address such as name@example.com` |
 | `InvalidKey` | `invalid license key: a WP Rocket key has exactly 8 characters (letters, digits, '_' or '-')` |
+| `NameHoldsKey` (ASCII case ignored; names are shown everywhere) | `invalid license name: it must not contain the license key` |
 | `NotSupported { project }` | `'{project}' takes no license: only wp-rocket does` |
 
 No `Display` and no `Serialize` on `License`.
@@ -157,7 +160,7 @@ pub(crate) fn licensed_name(filename: &str, license: &str) -> String;
 pub(crate) fn may_hold_license(file_name: &OsStr) -> bool;
 ```
 
-They have no caller but the tests yet: `#[cfg_attr(not(test), expect(dead_code, reason = "used from P2B on"))]` keeps clippy quiet. Each later phase removes it where it adds the caller (P2B: the same for `embed`, until P3).
+They have no caller but the tests yet: one `#[cfg_attr(not(test), expect(dead_code, reason = "…"))]` on `mod names` in `license.rs` keeps clippy quiet. P2B and P2C leave it; P3 removes it when it adds the last caller (P2B: the same attribute for `embed`, until P3).
 
 **`core/src/build/plugins/mod.rs`:** new `Builder` method, default `None`:
 
@@ -384,7 +387,7 @@ pub(crate) async fn produce(&self, mut request: BuildRequest, reporter: &dyn Pro
 
 **Help of `<NAME>`** (`add`): `A name of your own choice for this license, such as 'reseller': --license takes it later. It only tells your licenses apart; it is not a type of license`. Of `license` itself: what is stored, where, and that the key is never shown. No value parser on any `<NAME>`: clap would quote the value; `License::new` and the store check it.
 
-**Asking** (`prompt.rs`): `hidden_line(prompt) -> io::Result<Option<String>>`: `None` unless stdin **and** stderr are terminals; else write the prompt to stderr and read. Unix: `Term::stderr().read_secure_line()`. **Windows:** `read_secure_line` of 0.16.8 (locked) ignores Backspace (it waits for `Key::Char('\x08')`, but the key arrives as `Key::Backspace`), so read `Term::read_key()`, which shows nothing there, in a loop of our own: `fn edit_hidden(next: impl FnMut() -> io::Result<Key>) -> io::Result<String>` (`Enter` ends, `Backspace` removes the last character, `Char` adds, the rest is ignored), then end the line. Compiled for `any(windows, test)`, so its tests run everywhere. Check both terminals first: without one, `console` returns an empty string or `Key::Unknown` forever. Order: check the name and that it may be written (exists without `--replace`), then email, then key; the store checks again under its lock.
+**Asking** (`prompt.rs`): `hidden_line(prompt) -> io::Result<Option<String>>`: `None` unless stdin **and** stderr are terminals; else write the prompt to stderr and read. Unix: `Term::stderr().read_secure_line()`. **Windows:** `read_secure_line` of 0.16.8 (locked) ignores Backspace (it waits for `Key::Char('\x08')`, but the key arrives as `Key::Backspace`), so read `Term::read_key()`, which shows nothing there, in a loop of our own: `fn edit_hidden(next: impl FnMut() -> io::Result<Key>) -> io::Result<String>` (`Enter` ends, `Backspace` removes the last character, `Char` adds, the rest is ignored), then end the line. Compiled for `any(windows, test)`, so its tests run everywhere. Check both terminals first: without one, `console` returns an empty string or `Key::Unknown` forever. Order: check the name (`License::check_name`) and that it may be written (exists without `--replace`), then email (`License::check_email`), then key; the store checks again under its lock.
 
 - **Email:** `--email`, else asked (`License email: `, shown); no terminal: refused, naming `--email`.
 - **Key:** terminal: `License key (not shown): `, whether or not `--key-stdin` is given. Pipe with `--key-stdin`: read at most 1 KiB; one line, its line end and surrounding spaces dropped; empty, a second non-empty line, or not UTF-8 → refused without quoting. Pipe without the flag: `the license key can't be asked for: stdin and stderr are not terminals; pass --key-stdin and pipe the key`. An empty answer at the prompt: `InvalidKey`.

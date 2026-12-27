@@ -48,7 +48,8 @@ impl License {
     /// # Arguments
     ///
     /// * `name` - The user's own label: 1 to 64 of `a-z 0-9 . _ -`, starting
-    ///   with a letter or digit
+    ///   with a letter or digit, and not containing the key (ASCII case
+    ///   ignored), since names are shown everywhere
     /// * `email` - The purchase's address: at most 254 characters, one `@`,
     ///   before it 1 to 64 of `A-Za-z0-9._%+-`, after it two or more
     ///   dot-separated labels of `A-Za-z0-9-`, none empty or with a `-` at
@@ -57,24 +58,54 @@ impl License {
     ///
     /// # Errors
     ///
-    /// [`LicenseError::InvalidName`], [`LicenseError::InvalidEmail`] or
-    /// [`LicenseError::InvalidKey`], checked in this order.
+    /// [`LicenseError::InvalidName`], [`LicenseError::InvalidEmail`],
+    /// [`LicenseError::InvalidKey`] or [`LicenseError::NameHoldsKey`],
+    /// checked in this order.
     pub fn new(name: &str, email: &str, key: &str) -> Result<Self, LicenseError> {
         let (name, email, key) = (name.trim(), email.trim(), key.trim());
-        if !is_name(name) {
-            return Err(LicenseError::InvalidName);
-        }
-        if !is_email(email) {
-            return Err(LicenseError::InvalidEmail);
-        }
+        Self::check_name(name)?;
+        Self::check_email(email)?;
         if !is_key(key) {
             return Err(LicenseError::InvalidKey);
+        }
+        // Not asked of the email: a key typed there by mistake has no `@`.
+        if name.contains(&key.to_ascii_lowercase()) {
+            return Err(LicenseError::NameHoldsKey);
         }
         Ok(Self {
             name: name.to_string(),
             email: email.to_string(),
             key: key.to_string(),
         })
+    }
+
+    /// Checks a name as [`License::new`] does (white space around it is
+    /// ignored), for a front end that has no key yet. That the name does not
+    /// contain the key is left to `new`.
+    ///
+    /// # Errors
+    ///
+    /// [`LicenseError::InvalidName`].
+    pub fn check_name(name: &str) -> Result<(), LicenseError> {
+        if is_name(name.trim()) {
+            Ok(())
+        } else {
+            Err(LicenseError::InvalidName)
+        }
+    }
+
+    /// Checks an email as [`License::new`] does (white space around it is
+    /// ignored), for a front end that has no key yet.
+    ///
+    /// # Errors
+    ///
+    /// [`LicenseError::InvalidEmail`].
+    pub fn check_email(email: &str) -> Result<(), LicenseError> {
+        if is_email(email.trim()) {
+            Ok(())
+        } else {
+            Err(LicenseError::InvalidEmail)
+        }
     }
 
     /// The user's label for this license.
@@ -144,6 +175,11 @@ pub enum LicenseError {
          (letters, digits, '_' or '-')"
     )]
     InvalidKey,
+
+    /// The name contains the key, probably typed in the wrong place: names
+    /// are shown, the key never is.
+    #[error("invalid license name: it must not contain the license key")]
+    NameHoldsKey,
 
     /// The project's plugin takes no license.
     #[error("'{project}' takes no license: only wp-rocket does")]
