@@ -267,9 +267,9 @@ fn an_engine_that_hangs_holds_up_no_uninstall() {
     let started = Instant::now();
     let text = stderr(&uninstall(&sandbox));
     assert!(!text.contains("Build images"), "{text}");
-    // 5 s, with room for a busy machine
+    // 5 s, with room for a busy machine; to give up both engines takes 20 s
     assert!(
-        started.elapsed() < Duration::from_secs(30),
+        started.elapsed() < Duration::from_secs(15),
         "{:?}",
         started.elapsed()
     );
