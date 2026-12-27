@@ -27,7 +27,7 @@
 //! - [`env_override`]: the `APVM_INVENTORY` override, for front ends.
 //!
 //! How the file is opened (symbolic links are refused), locked and replaced
-//! is [`crate::private_file`]'s, shared with apvm's other private files;
+//! is [`crate::private_file`]'s, which knows nothing of the inventory;
 //! this module adds the content and the inventory's own errors. A writer
 //! waits at most [`LOCK_WAIT`] for a busy lock, then fails with
 //! [`Error::InventoryLocked`]. Readers take no lock.
@@ -124,22 +124,22 @@ const CONTEXTS: Contexts = Contexts {
     lock: LOCK_CONTEXT,
 };
 
-impl From<FileError> for Error {
-    /// The inventory's error for a failure of its file, field by field.
-    fn from(error: FileError) -> Self {
-        match error {
-            FileError::NotAFile { path, found } => Self::InventoryNotAFile { path, found },
-            FileError::Busy { path, waited } => Self::InventoryLocked { path, waited },
-            FileError::Io {
-                context,
-                path,
-                source,
-            } => Self::InventoryIo {
-                context,
-                path,
-                source,
-            },
-        }
+/// The inventory's error for a failure of its file, field by field. Not a
+/// public `From`: with one, a plain `?` would turn the error of any other
+/// private file into an inventory error.
+fn inventory_error(error: FileError) -> Error {
+    match error {
+        FileError::NotAFile { path, found } => Error::InventoryNotAFile { path, found },
+        FileError::Busy { path, waited } => Error::InventoryLocked { path, waited },
+        FileError::Io {
+            context,
+            path,
+            source,
+        } => Error::InventoryIo {
+            context,
+            path,
+            source,
+        },
     }
 }
 
@@ -279,7 +279,8 @@ pub fn load_tracked(path: &Path) -> Result<(Inventory, Fingerprint)> {
 /// path names no file), or [`Error::InventoryFile`] for a file over
 /// [`MAX_INVENTORY_BYTES`].
 fn read_file(path: &Path) -> Result<Option<Vec<u8>>> {
-    private_file::open(path, &CONTEXTS)?
+    private_file::open(path, &CONTEXTS)
+        .map_err(inventory_error)?
         .map(|file| read_capped(file, path))
         .transpose()
 }
@@ -756,6 +757,7 @@ fn content_error(message: String) -> Error {
 
 /// The inventory's exclusive lock, released on drop.
 #[derive(Debug)]
+#[must_use = "the lock is released when this is dropped"]
 struct InventoryLock {
     /// The lock on the inventory's lock file, held until dropped.
     _lock: FileLock,
@@ -769,7 +771,7 @@ impl InventoryLock {
     /// [`Error::InventoryNotAFile`] (the lock file),
     /// [`Error::InventoryLocked`] or [`Error::InventoryIo`].
     fn acquire(path: &Path, wait: Duration) -> Result<Self> {
-        let lock = FileLock::acquire(path, wait, &CONTEXTS)?;
+        let lock = FileLock::acquire(path, wait, &CONTEXTS).map_err(inventory_error)?;
         Ok(Self { _lock: lock })
     }
 }
@@ -782,7 +784,7 @@ impl InventoryLock {
 /// [`Error::InventoryNotAFile`] or [`Error::InventoryIo`].
 #[cfg(all(test, unix))]
 fn open_existing(path: &Path, context: &'static str, open: Opener<'_>) -> Result<Option<File>> {
-    Ok(private_file::open_existing(path, context, open)?)
+    private_file::open_existing(path, context, open).map_err(inventory_error)
 }
 
 /// Write `text` to `path` atomically (see [`replace_file`]).
@@ -806,7 +808,7 @@ fn write_atomic(path: &Path, text: &str) -> Result<Fingerprint> {
 /// [`Error::InventoryNotAFile`] or [`Error::InventoryIo`]; `path` is left
 /// as it was.
 fn replace_file(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> Result<()> {
-    Ok(private_file::replace(path, &CONTEXTS, write)?)
+    private_file::replace(path, &CONTEXTS, write).map_err(inventory_error)
 }
 
 /// [`private_file::check_target`] for the inventory: refuses, before the
@@ -817,7 +819,7 @@ fn replace_file(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) ->
 /// [`Error::InventoryIo`] (the path names no file);
 /// [`Error::InventoryNotAFile`].
 fn check_target(path: &Path) -> Result<()> {
-    Ok(private_file::check_target(path, &CONTEXTS)?)
+    private_file::check_target(path, &CONTEXTS).map_err(inventory_error)
 }
 
 /// Refuse a path that names no file, as [`load`], [`save`] and [`update`]
@@ -850,7 +852,7 @@ fn check_target(path: &Path) -> Result<()> {
 /// assert!(io::check_path(Path::new("dir/..")).is_err());
 /// ```
 pub fn check_path(path: &Path) -> Result<()> {
-    Ok(private_file::check_path(path, &CONTEXTS)?)
+    private_file::check_path(path, &CONTEXTS).map_err(inventory_error)
 }
 
 /// [`Error::InventoryIo`] with its context and path.

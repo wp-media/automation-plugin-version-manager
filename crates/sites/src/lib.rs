@@ -15,8 +15,8 @@
 //! - [`inventory::io`]: loads, saves and updates the inventory file safely
 //!   (an exclusive lock, atomic `0600` writes, symbolic links refused), and
 //!   reads the `APVM_INVENTORY` override for front ends.
-//! - [`private_file`]: that file handling (open, lock, replace) for any
-//!   small private file, which apvm-core shares.
+//! - [`private_file`]: that file handling (open, lock, replace) on its
+//!   own, usable for any small private file.
 //! - [`Targets`] and [`ResolvedSite`]: which sites a command works on (a
 //!   union of sites, groups and servers, in inventory order, never empty),
 //!   with each site's effective settings and where each came from.

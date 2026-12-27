@@ -610,7 +610,7 @@ fn file_errors_become_the_inventorys_field_by_field_in_its_words() {
         (CONTEXTS.open_lock, "cannot open the inventory lock file"),
         (CONTEXTS.lock, "cannot lock the inventory with"),
     ] {
-        let err = Error::from(FileError::Io {
+        let err = inventory_error(FileError::Io {
             context,
             path: path.clone(),
             source: io::Error::other("boom"),
@@ -618,7 +618,7 @@ fn file_errors_become_the_inventorys_field_by_field_in_its_words() {
         assert_eq!(err.code(), Code::InventoryIo);
         assert_eq!(err.to_string(), format!("{words} /x/inventory.json: boom"));
     }
-    let err = Error::from(FileError::NotAFile {
+    let err = inventory_error(FileError::NotAFile {
         path: path.clone(),
         found: FileKind::Special,
     });
@@ -627,7 +627,7 @@ fn file_errors_become_the_inventorys_field_by_field_in_its_words() {
         err.to_string(),
         "refusing /x/inventory.json: it is a special file, not a regular file"
     );
-    let err = Error::from(FileError::Busy {
+    let err = inventory_error(FileError::Busy {
         path,
         waited: LOCK_WAIT,
     });

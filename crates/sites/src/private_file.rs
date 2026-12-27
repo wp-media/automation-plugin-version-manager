@@ -185,7 +185,12 @@ impl std::fmt::Display for FileKind {
 
 /// An exclusive lock on a file's lock file (`<file>.lock`), released on
 /// drop.
+///
+/// Bind it to a named variable (`let _lock = …`) that lives as long as the
+/// work it protects. An unbound one is released at once, which the compiler
+/// warns about; so is `let _ = …`, without a warning.
 #[derive(Debug)]
+#[must_use = "the lock is released when this is dropped"]
 pub struct FileLock {
     /// The open lock file holding the lock.
     file: File,
@@ -333,6 +338,9 @@ fn open_lock_file(lock_path: &Path, context: &'static str) -> Result<File, FileE
 /// Open the file at `path` for reading, without following a symbolic link
 /// at it and without a lock. The caller reads, and may inspect, the open
 /// file: what it sees is one file, even when the path is replaced meanwhile.
+///
+/// The file's mode and owner are not checked: a file others can read opens
+/// too. A caller that keeps secrets in it checks the open file.
 ///
 /// # Arguments
 ///

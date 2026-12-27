@@ -372,9 +372,9 @@ fn a_held_lock_is_busy_until_dropped() {
         "{err:?}"
     );
     // Another file's lock is free.
-    try_acquire(&dir.0.join("other")).unwrap();
+    drop(try_acquire(&dir.0.join("other")).unwrap());
     drop(held);
-    try_acquire(&path).unwrap();
+    drop(try_acquire(&path).unwrap());
     // The file itself is never created by its lock.
     assert_eq!(dir.names(), ["inventory.json.lock", "other.lock"]);
 }
@@ -405,6 +405,17 @@ fn a_failed_write_keeps_the_old_file_and_leaves_no_temp_file() {
     assert_eq!(context_of(&err), (CONTEXTS.write, path.as_path()));
     assert!(err.to_string().ends_with(": disk full"), "{err}");
     assert_eq!(fs::read_to_string(&path).unwrap(), "old");
+    assert_eq!(dir.names(), ["inventory.json"]);
+}
+
+#[test]
+fn a_failed_rename_is_a_write_error_and_leaves_no_temp_file() {
+    let dir = TempDir::new();
+    let path = dir.inventory();
+    // A directory appears at the path after it was checked.
+    let err = replace(&path, &CONTEXTS, |_| fs::create_dir(&path)).unwrap_err();
+    assert_eq!(context_of(&err), (CONTEXTS.write, path.as_path()));
+    assert!(path.is_dir());
     assert_eq!(dir.names(), ["inventory.json"]);
 }
 
