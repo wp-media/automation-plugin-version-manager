@@ -45,6 +45,7 @@ use apvm_storage::{
 };
 use tempfile::TempDir;
 
+use crate::build::fs::private_temp_dir;
 use crate::build::plugins::Builder;
 use crate::build::progress::{BuildEvent, ProgressReporter};
 use crate::build::{ArtifactOrigin, ProducedArtifact};
@@ -334,14 +335,7 @@ impl PrivateCopies {
     ///
     /// When it cannot be created.
     fn create() -> std::io::Result<Self> {
-        let mut builder = tempfile::Builder::new();
-        builder.prefix("apvm-store-");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            builder.permissions(std::fs::Permissions::from_mode(0o700));
-        }
-        let dir = builder.tempdir()?;
+        let dir = private_temp_dir("apvm-store-")?;
         Ok(Self {
             path: dir.path().to_path_buf(),
             dir: Mutex::new(Some(dir)),

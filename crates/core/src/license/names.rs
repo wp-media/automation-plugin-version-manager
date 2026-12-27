@@ -37,6 +37,13 @@ pub(crate) fn licensed_name(filename: &str, license: &str) -> String {
 /// # Arguments
 ///
 /// * `file_name` - The last component of a path; it need not be UTF-8
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "called once `--uncommitted` leaves licensed zips out"
+    )
+)]
 pub(crate) fn may_hold_license(file_name: &OsStr) -> bool {
     // ASCII stands for itself in this encoding, on every platform.
     let name = file_name.as_encoded_bytes().to_ascii_lowercase();

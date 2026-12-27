@@ -530,6 +530,27 @@ pub(crate) fn create_private(path: &Path) -> io::Result<std::fs::File> {
     options.open(path)
 }
 
+/// Create a folder in the system's temporary directory, on Unix for its owner
+/// only (tempfile's default is what the umask leaves), removed when dropped.
+///
+/// # Arguments
+///
+/// * `prefix` - How its name starts
+///
+/// # Errors
+///
+/// The system's error.
+pub(crate) fn private_temp_dir(prefix: &str) -> io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir()
+}
+
 // =============================================================================
 // Tests
 // =============================================================================

@@ -1807,6 +1807,7 @@ mod tests {
             version_override: None,
             local: None,
             from_repo: None,
+            license: None,
         }
     }
 

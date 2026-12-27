@@ -72,6 +72,7 @@ fn output() -> BuildOutput {
         version_override: None,
         local: None,
         from_repo: None,
+        license: None,
     }
 }
 
@@ -102,8 +103,16 @@ fn a_plain_build_has_every_field() {
                            "size": 7, "origin": "built"}],
             "local": null,
             "from_repo": null,
+            "license": null,
         })
     );
+}
+
+#[test]
+fn a_licensed_build_names_its_license() {
+    let mut output = output();
+    output.license = Some("reseller".into());
+    assert_eq!(document_of(&args(), &output)["license"], "reseller");
 }
 
 #[test]
