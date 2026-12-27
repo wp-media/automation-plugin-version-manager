@@ -712,6 +712,51 @@ async fn a_warm_never_takes_a_license() {
     assert_eq!(lab.runs(), 0);
 }
 
+/// Every way to say "in the cache", before any work, also with the cache off.
+/// A zip in a build's own folder would be stored by `ArtifactStore::repair`
+/// after the database is lost, and then served, key included.
+#[tokio::test]
+async fn a_licensed_build_into_the_cache_is_refused_before_any_work() {
+    let lab = Lab::new();
+    lab.build(lab.request(), &NullReporter).await.unwrap();
+    let cache = lab.fixture.cache.path();
+    let builds = lab.fixture.store.list_builds(None, None).unwrap();
+    let stored = builds[0].artifacts[0].path.parent().unwrap();
+    let base = TempDir::new().unwrap();
+    let link = base.path().join("link");
+    std::os::unix::fs::symlink(cache, &link).unwrap();
+    let up = base.path().join("missing/../..");
+    let cache_name = cache.file_name().unwrap();
+    for out in [
+        cache.to_path_buf(),
+        stored.to_path_buf(),
+        cache.join("a/new/folder"),
+        link.clone(),
+        link.join("new"),
+        up.join(cache_name),
+    ] {
+        for no_cache in [false, true] {
+            let mut request = lab.licensed().no_cache(no_cache);
+            request.output_dir = out.clone();
+            let recorder = Recorder::default();
+            let error = failure(lab.build(request, &recorder).await);
+            assert!(matches!(error, Error::Cache(_)), "{error:?}");
+            let error = error.to_string();
+            assert!(error.contains(&format!("'{}'", out.display())), "{error}");
+            assert_eq!(recorder.text(), "[]");
+        }
+    }
+    assert_eq!(lab.runs(), 1, "only the build that filled the cache");
+    assert!(files_holding(cache, KEY).is_empty());
+    assert_eq!(names_in(stored), [PLAIN]);
+    assert!(!cache.join("a").exists() && !base.path().join("missing").exists());
+
+    // Without a license it goes there as ever.
+    let mut request = lab.request();
+    request.output_dir = cache.join("out");
+    lab.build(request, &NullReporter).await.unwrap();
+}
+
 #[tokio::test]
 async fn a_zip_that_can_not_take_the_license_is_not_delivered() {
     let folder = [

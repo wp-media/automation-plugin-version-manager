@@ -609,12 +609,14 @@ The user's repository is only read. Never cached: no lookup, reuse or store; `Ap
 
 `BuildRequest::new("wp-rocket", git_ref, out).license(Some(License::new(name, email, key)?))` delivers one zip with that license in it, `wp-rocket-<version>-licensed-<name>.zip`, on Unix `0600`. Every source works, `no_cache` too (`commands::licensed`):
 
-1. `BuildCommand::produce` takes the license out of the request. A project that takes none is `LicenseError::NotSupported`, a warm `Error::Cache`, before any work.
+1. `BuildCommand::produce` takes the license out of the request. Refused before any work: a project that takes none (`LicenseError::NotSupported`), a warm, and an output directory in the cache directory (`Error::Cache`; real paths are compared, with the cache off too): there `ArtifactStore::repair` could take the zip for a cached build.
 2. The pipeline above runs as without a license, only into a private temporary folder. It never sees the license: cache keys, locks and stored files are the same, a cached zip is reused for any license, and identical builds share one run whatever their licenses.
 3. That zip is inspected (`PluginPackage::inspect`; `Error::Sites` when it is no plugin zip). Then its copy with the plugin's license file replaced, or added, is written to the output directory under its final name, complete or not at all. The zip without the license never gets there.
 4. `StepCompleted` (`Added license '<name>'`) and `BuildSucceeded` with the delivered path follow. `BuildOutput::license` is the license's name; an artifact's `origin` still says whether the plugin was built or cached.
 
 **Never store a licensed zip:** `to_source_artifacts()` and `to_source_artifacts_filtered()` return nothing for it, and storing nothing is an error, so check `output.license` first. A kill can leave an `apvm-license-*` folder without a key in the temporary directory, or, within milliseconds, an `.apvm-licensed-*.tmp` with the key in the output directory; both are private to you.
+
+**Keep the output directory outside a clone built with `uncommitted`:** zips built before are packed as any untracked file, and in a very small plugin one of them can make the inspection refuse the new zip as ambiguous.
 
 ### `BuildOutput`
 

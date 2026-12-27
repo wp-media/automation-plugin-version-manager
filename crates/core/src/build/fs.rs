@@ -25,7 +25,7 @@
 //!   depth-sensitive [`ExclusionPattern::RootPrefix`]
 
 use std::io;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use walkdir::WalkDir;
 use zip::CompressionMethod;
@@ -507,6 +507,33 @@ pub(crate) fn create_output_dir(dir: &Path) -> io::Result<()> {
 pub(crate) fn naming(what: &str, path: &Path, error: &io::Error) -> io::Error {
     let path = apvm_sites::printable(&path.to_string_lossy());
     io::Error::new(error.kind(), format!("{what} '{path}': {error}"))
+}
+
+/// Where `path` really is: absolute, with `..` and links resolved and, where
+/// the system tells it, names in the case they have on the disk. What does not
+/// exist or can't be resolved is kept as it is written.
+///
+/// # Arguments
+///
+/// * `path` - Any path; a relative one starts at the current directory
+pub(crate) fn real_path(path: &Path) -> PathBuf {
+    let mut real = PathBuf::new();
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    // One by one, so that `..` leaves the folder a link leads to, and also one
+    // that does not exist yet.
+    for component in absolute.components() {
+        match component {
+            Component::ParentDir => {
+                real.pop();
+            }
+            Component::Normal(name) => {
+                real.push(name);
+                real = std::fs::canonicalize(&real).unwrap_or(real);
+            }
+            Component::Prefix(_) | Component::RootDir | Component::CurDir => real.push(component),
+        }
+    }
+    real
 }
 
 // =============================================================================
@@ -1072,6 +1099,51 @@ mod tests {
             named.to_string(),
             format!("Failed to write artifact 'a\\u{{a}}\\u{{1b}}[31m': {error}")
         );
+    }
+
+    // =========================================================================
+    // real_path
+    // =========================================================================
+
+    #[test]
+    fn real_path_keeps_what_is_missing_and_resolves_parents() {
+        let base = TempDir::new().unwrap();
+        let real = std::fs::canonicalize(base.path()).unwrap();
+        std::fs::create_dir(real.join("dir")).unwrap();
+        for (path, expected) in [
+            ("dir", "dir"),
+            ("dir/a/b", "dir/a/b"),
+            ("dir/../dir/./x", "dir/x"),
+            ("missing/../dir", "dir"),
+            ("missing/deep/../../dir/x", "dir/x"),
+        ] {
+            assert_eq!(real_path(&base.path().join(path)), real.join(expected));
+        }
+        let here = std::fs::canonicalize(".").unwrap();
+        assert_eq!(real_path(Path::new("missing-x")), here.join("missing-x"));
+        // Only on a disk that ignores case.
+        if real.join("DIR").exists() {
+            assert_eq!(real_path(&base.path().join("DIR/x")), real.join("dir/x"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_path_follows_links_before_their_parent() {
+        use std::os::unix::fs::symlink;
+
+        let base = TempDir::new().unwrap();
+        let real = std::fs::canonicalize(base.path()).unwrap();
+        std::fs::create_dir_all(real.join("far/deep")).unwrap();
+        symlink(real.join("far/deep"), real.join("link")).unwrap();
+        symlink("loop", real.join("loop")).unwrap();
+        for (path, expected) in [
+            ("link/new", "far/deep/new"),
+            ("link/../new", "far/new"),
+            ("loop/x", "loop/x"),
+        ] {
+            assert_eq!(real_path(&real.join(path)), real.join(expected));
+        }
     }
 
     // =========================================================================

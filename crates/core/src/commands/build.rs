@@ -87,8 +87,10 @@ pub struct BuildRequest {
     /// `<name>-licensed-<license's name>.zip` and, on Unix, readable by its
     /// owner only. Only for a project whose plugin takes one (`wp-rocket`;
     /// else [`LicenseError::NotSupported`](crate::LicenseError::NotSupported)
-    /// before any work). The build and the cache never see the license, so it
-    /// changes neither what is built nor what is reused. Default `None`.
+    /// before any work), and not with an [`Self::output_dir`] in the cache
+    /// directory ([`Error::Cache`]). The build and the cache never see the
+    /// license, so it changes neither what is built nor what is reused.
+    /// Default `None`.
     pub license: Option<License>,
 }
 
@@ -1333,7 +1335,7 @@ impl<'a> BuildCommand<'a> {
         let file = self.registry.license_file(&request.project, &license)?;
         let hints = self.registry.plugin_hints()?;
         let limit = request.limits.step;
-        let stage = Stage::replacing_output_of(&mut request)?;
+        let stage = Stage::replacing_output_of(&mut request, &self.config.cache_dir)?;
         let mut produced = self
             .produce_plain(request, &HoldSuccess(reporter), warm_cache)
             .await?;
@@ -1356,6 +1358,8 @@ impl<'a> BuildCommand<'a> {
         reporter: &dyn ProgressReporter,
         warm_cache: bool,
     ) -> Result<Produced> {
+        debug_assert!(request.license.is_none(), "the key must stay in `produce`");
+
         // 1. Look up project in registry.
         let project_info = self.registry.get(&request.project)?;
 

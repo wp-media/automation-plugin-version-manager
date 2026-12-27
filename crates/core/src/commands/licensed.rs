@@ -7,7 +7,7 @@
 //! the output directory: it gets a complete licensed one, or nothing.
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use apvm_sites::ops::staging;
 use apvm_sites::{PluginHints, PluginPackage};
@@ -15,7 +15,7 @@ use tempfile::TempDir;
 
 use super::build::{BuildOutput, BuildRequest};
 use crate::build::ProducedArtifact;
-use crate::build::fs::{create_output_dir, private_temp_dir};
+use crate::build::fs::{create_output_dir, private_temp_dir, real_path};
 use crate::build::progress::{BuildEvent, BuildStep, ProgressReporter};
 use crate::error::{Error, Result};
 use crate::license::embed::embed;
@@ -43,6 +43,34 @@ pub(super) fn refuse_warm(warm_cache: bool) -> Result<()> {
     Ok(())
 }
 
+/// Refuse to deliver a licensed zip into the cache. There it could lie in the
+/// folder of a cached build, where `ArtifactStore::repair` would take it for
+/// the build and later builds would get it, key included.
+///
+/// Compared are the real paths ([`real_path`]), whether the folders exist or
+/// not, and whether the cache is on or not: it can be turned on later.
+///
+/// # Arguments
+///
+/// * `output_dir` - Where the zip is to go
+/// * `cache_dir` - The cache directory of the configuration
+///
+/// # Errors
+///
+/// [`Error::Cache`], naming both, when `output_dir` is `cache_dir` or in it.
+fn refuse_in_cache(output_dir: &Path, cache_dir: &Path) -> Result<()> {
+    if !real_path(output_dir).starts_with(real_path(cache_dir)) {
+        return Ok(());
+    }
+    let shown = |path: &Path| apvm_sites::printable(&path.to_string_lossy()).to_string();
+    Err(Error::Cache(format!(
+        "a zip with a license must not get into the cache: the output directory '{}' is in the \
+         cache directory '{}'; choose another output directory",
+        shown(output_dir),
+        shown(cache_dir)
+    )))
+}
+
 /// Where a licensed build puts its zip before the license is in it: a folder
 /// only its owner can enter (Unix), removed when this is dropped. It never
 /// holds a key.
@@ -51,22 +79,34 @@ pub(super) struct Stage {
     _dir: TempDir,
     /// The output directory the caller asked for.
     output_dir: PathBuf,
+    /// The cache directory, where no licensed zip may go.
+    cache_dir: PathBuf,
 }
 
 impl Stage {
     /// Create the folder and make it `request`'s output directory, keeping
     /// the caller's for [`Self::deliver`].
     ///
+    /// # Arguments
+    ///
+    /// * `request` - The build to come; unchanged on an error
+    /// * `cache_dir` - The cache directory of the configuration
+    ///
     /// # Errors
     ///
-    /// [`Error::Io`] when the folder cannot be created; `request` is
-    /// unchanged then.
-    pub(super) fn replacing_output_of(request: &mut BuildRequest) -> Result<Self> {
+    /// [`Error::Cache`] when the caller's directory is in the cache;
+    /// [`Error::Io`] when the folder cannot be created.
+    pub(super) fn replacing_output_of(
+        request: &mut BuildRequest,
+        cache_dir: &Path,
+    ) -> Result<Self> {
+        refuse_in_cache(&request.output_dir, cache_dir)?;
         let dir = private_temp_dir(PREFIX)?;
         let output_dir = std::mem::replace(&mut request.output_dir, dir.path().to_path_buf());
         Ok(Self {
             _dir: dir,
             output_dir,
+            cache_dir: cache_dir.to_path_buf(),
         })
     }
 
@@ -107,7 +147,8 @@ impl Stage {
     ///
     /// # Errors
     ///
-    /// [`Error::Build`], naming the output directory or the zip in it; no
+    /// [`Error::Build`], naming the output directory or the zip in it, or
+    /// [`Error::Cache`] when that directory has become one of the cache; no
     /// new file is left there.
     pub(super) fn deliver(
         self,
@@ -122,6 +163,8 @@ impl Stage {
         let path = self.output_dir.join(&filename);
         create_output_dir(&self.output_dir)
             .map_err(|error: io::Error| Error::Build(error.to_string()))?;
+        // Again: a build takes minutes, and now the directory exists.
+        refuse_in_cache(&self.output_dir, &self.cache_dir)?;
         let size = embed(package.path(), package.slug(), file, &path)?;
 
         let licensed =

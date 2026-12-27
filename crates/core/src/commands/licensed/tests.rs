@@ -45,7 +45,7 @@ fn output(dir: &Path, names: &[&str]) -> BuildOutput {
 /// A stage for builds into `out`, and the request that now builds into it.
 fn stage(out: &Path) -> (Stage, BuildRequest) {
     let mut request = BuildRequest::new("wp-rocket", "main", out);
-    let stage = Stage::replacing_output_of(&mut request).unwrap();
+    let stage = Stage::replacing_output_of(&mut request, Path::new("no-cache")).unwrap();
     (stage, request)
 }
 
@@ -89,6 +89,70 @@ async fn anything_but_one_zip_is_refused_and_nothing_delivered() {
         );
         assert!(!out.exists());
     }
+}
+
+#[test]
+fn an_output_directory_in_the_cache_is_refused_and_the_request_unchanged() {
+    let base = TempDir::new().unwrap();
+    // Neither exists: a cache that is off, or was never used.
+    let cache = base.path().join("cache");
+    for out in [
+        cache.clone(),
+        cache.join("a\nb"),
+        base.path().join("x/../cache/y"),
+    ] {
+        let mut request = BuildRequest::new("wp-rocket", "main", &out);
+        let refused = Stage::replacing_output_of(&mut request, &cache);
+        let error = refused.err().expect("refused").to_string();
+        let shown = out.display().to_string().replace('\n', "\\u{a}");
+        assert!(
+            error.contains(&format!("directory '{shown}' is")),
+            "{error}"
+        );
+        assert!(error.contains(&format!("directory '{}';", cache.display())));
+        assert_eq!(request.output_dir, out);
+    }
+    // Beside it, or around it.
+    for out in [base.path().join("cache-2"), base.path().to_path_buf()] {
+        assert!(refuse_in_cache(&out, &cache).is_ok(), "{out:?}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_output_directory_that_becomes_one_of_the_cache_gets_nothing() {
+    use std::io::Write;
+
+    let base = TempDir::new().unwrap();
+    let [out, cache] = ["out", "cache"].map(|name| base.path().join(name));
+    std::fs::create_dir(&cache).unwrap();
+    let mut request = BuildRequest::new("wp-rocket", "main", &out);
+    let stage = Stage::replacing_output_of(&mut request, &cache).unwrap();
+    let mut output = output(&request.output_dir, &["plugin.zip"]);
+    let mut zip =
+        zip::ZipWriter::new(std::fs::File::create(stage._dir.path().join("plugin.zip")).unwrap());
+    zip.start_file(
+        "wp-rocket/wp-rocket.php",
+        zip::write::SimpleFileOptions::default(),
+    )
+    .unwrap();
+    zip.write_all(b"<?php\n/* Plugin Name: WP Rocket */\n")
+        .unwrap();
+    zip.finish().unwrap();
+    let registry = ProjectRegistry::with_known_projects();
+    let hints = registry.plugin_hints().unwrap();
+    let package = stage.inspect(&output, hints).await.unwrap();
+    let license = License::new("reseller", "qa@example.test", "fakekey1").unwrap();
+    let file = registry.license_file("wp-rocket", &license).unwrap();
+
+    std::os::unix::fs::symlink(&cache, &out).unwrap();
+    let reporter = ClosureReporter::new(|event: &BuildEvent| panic!("{event:?}"));
+    let error = stage
+        .deliver(&mut output, &package, &license, &file, &reporter)
+        .unwrap_err();
+    assert!(matches!(error, Error::Cache(_)), "{error:?}");
+    assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0);
+    assert!(output.license.is_none());
 }
 
 #[tokio::test]
