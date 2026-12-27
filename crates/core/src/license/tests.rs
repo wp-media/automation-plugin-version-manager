@@ -175,13 +175,14 @@ fn hostile_values_are_refused_in_every_field() {
 }
 
 #[test]
-fn debug_shows_no_key() {
+fn debug_shows_no_key_and_no_email() {
     let license = License::new(NAME, EMAIL, KEY).unwrap();
     assert_eq!(
         format!("{license:?}"),
-        r#"License { name: "reseller", email: "qa@example.test", key: "***" }"#
+        r#"License { name: "reseller", email: "***", key: "***" }"#
     );
-    assert!(!format!("{license:#?}").contains(KEY));
+    let pretty = format!("{license:#?}");
+    assert!(!pretty.contains(KEY) && !pretty.contains(EMAIL), "{pretty}");
 
     let file = LicenseFile {
         name: "licence-data.php",

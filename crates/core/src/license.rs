@@ -4,8 +4,9 @@
 //! [`LicenseStore`] keeps licenses in a file.
 //!
 //! The key is a secret. [`License`] has no `Display` and no `Serialize`, its
-//! `Debug` (and [`LicenseFile`]'s) hides the key, and no [`LicenseError`]
-//! repeats a refused value: it may be a key typed in the wrong place.
+//! `Debug` shows only the name and [`LicenseFile`]'s hides the content, and no
+//! [`LicenseError`] repeats a refused value: it may be a key typed in the wrong
+//! place.
 //!
 //! Which plugin takes a license, and in which file, is up to its builder
 //! ([`Builder::license_file`](crate::build::plugins::Builder::license_file));
@@ -130,11 +131,12 @@ impl License {
 }
 
 impl fmt::Debug for License {
-    /// Everything but the key.
+    /// The name alone: requests that carry a license end up in debug
+    /// output, where neither the key nor the buyer's address belongs.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("License")
             .field("name", &self.name)
-            .field("email", &self.email)
+            .field("email", &HIDDEN)
             .field("key", &HIDDEN)
             .finish()
     }
