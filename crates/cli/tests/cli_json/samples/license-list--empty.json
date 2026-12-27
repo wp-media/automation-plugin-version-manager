@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "file": "<SCRATCH>/licenses.json",
+  "licenses": [],
+  "notices": [
+    {
+      "kind": "hint",
+      "message": "No licenses stored. Add one: apvm license add <NAME>"
+    }
+  ]
+}

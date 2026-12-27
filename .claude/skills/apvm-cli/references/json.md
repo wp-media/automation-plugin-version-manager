@@ -14,6 +14,7 @@ of the inventory's reads.
 | `list`, `info` | [list and info](#list-and-info) |
 | `cache …` | [cache](#cache) |
 | `config …` | [config](#config) |
+| `license …` | [license](#license) |
 | `server …`, `site …`, `group …` | [server, site and group](#server-site-and-group) |
 | `wp …` | [wp](#wp) |
 | `skill …`, `update`, `uninstall` | [skill, update and uninstall](#skill-update-and-uninstall) |
@@ -52,6 +53,8 @@ of the inventory's reads.
   what it asks about is not done. In text mode a terminal on stdin is enough,
   except for the code of a build, and `cache clear` and `uninstall` read a piped
   answer.
+- A license key is in no document and on no stderr, not even masked, and what is
+  typed to `license` is not repeated when it is refused.
 - A stored token is always masked, and the documents of a failed `config`
   command never repeat what was typed. In what a build's command printed,
   `[REDACTED]` replaces apvm's GitHub token and the values of the credential
@@ -67,7 +70,7 @@ Limits:
 - `wp is-installed` and `is-active` refuse `--json` with `--quiet`.
 - A `wp` change that ends before its report (refused, declined, failed build)
   does not hold the plan: get it with `--dry-run --json`.
-- A secret typed outside `config` (`apvm <secret>`), or as the value of
+- A secret typed outside `config` and `license` (`apvm <secret>`), or as the value of
   `config set cache-dir`, is shown like any other text.
 
 ## Examples
@@ -94,10 +97,11 @@ aborted  {operation, aborted: true, ok: true}
   `location` names the flag or argument, or the place in a file, and is `""` for
   a problem of the whole (nothing selected, a file too large); `problems` may
   be empty. What to do is in `message` or a [`hint`](#notices) (for refused
-  arguments the tips and the usage, except with `config`); for connection tests
+  arguments the tips and the usage, except with `config`; with `license` no tip
+  that quotes an argument, but one that says so); for connection tests
   in `error.remedies`.
 - `aborted`: you declined a question; nothing changed, exit 0. `operation` is
-  `cache clear`, `server remove`, `site remove`, `site unlock`, `group remove`
+  `cache clear`, `license remove`, `server remove`, `site remove`, `site unlock`, `group remove`
   or `uninstall`; for `wp` commands the bare name (`install`, `run`), with
   `dry_run: false` too, except `run`.
 - Both also have [`build`](#wp) when a `wp install` ended after its build finished.
@@ -116,11 +120,11 @@ Per `wp` command: [all exit codes](sites.md#all-exit-codes).
 
 | Code | When |
 |---|---|
-| `invalid_input` | arguments, unknown plugin or git reference, an unusable `--repo` or `--from-repo`, a private repository without a token, an unusable GitHub token, config file not readable or not valid, no home directory |
+| `invalid_input` | arguments, unknown plugin or git reference, an unusable `--repo` or `--from-repo`, a private repository without a token, an unusable GitHub token, config file not readable or not valid, a refused license name, email, key or file, no home directory |
 | `confirmation_required` | a question, no `-y`, and stdin or stderr is not a terminal (`message` says which) |
 | `not_approved` | the code to build was not approved |
 | `build_failed`, `build_timed_out` | the build failed (an unusable output directory included: `message` names it), or passed its time limit |
-| `cache_failed`, `config_failed`, `skill_failed`, `update_failed`, `uninstall_failed` | any other failure of that command |
+| `cache_failed`, `config_failed`, `license_failed`, `skill_failed`, `update_failed`, `uninstall_failed` | any other failure of that command |
 | `internal_error` | should not happen |
 
 Codes of the inventory, SSH and sites: [all error codes](sites.md#all-error-codes).
@@ -257,6 +261,19 @@ Setting = {key, value: str|null, source: "file"|"default", masked: bool}
 `value` is text (`"true"` for `cache`), `null` for a token that is not set;
 `masked` is `true` only when `value` is a masked token. As
 in text, `APVM_CACHE_DIR` and `GITHUB_TOKEN` are not taken into account.
+
+## license
+
+```text
+license add     {license: {name, email}, replaced: bool}
+license list    {file, licenses: [{name, email}]}
+license remove  {removed: {name, email}}
+```
+
+`replaced`: it took the place of one of the same name. `licenses` is sorted by name;
+when it is empty, `file` need not exist. No field tells the key.
+`license remove` fails with `inventory_changed` when the license was replaced or
+removed during the question: run it again.
 
 ## server, site and group
 

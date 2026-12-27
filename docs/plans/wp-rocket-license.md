@@ -109,7 +109,7 @@ Status: **planned** for **3.8.0** ([issue #1](https://github.com/wp-media/automa
 
 After every phase develop is complete: P1 to P3 add nothing a user of the CLI or Node.js can reach, except the protection of P2C, which comes first; P4A documents storing only; P4B, P5B and P6 each document the option they add.
 
-**Stack:** as it is (Rust edition 2024, `zip` 9.9.0, `clap` 4.6, `serde_json`, `tempfile`, napi 3, vitest 5) plus `console` 0.16 as a direct dependency (P4A).
+**Stack:** as it is (Rust edition 2024, `zip` 9.9.0, `clap` 4.6, `serde_json`, `tempfile`, napi 3, vitest 5) plus `console` 0.16 as a direct dependency (P4A; on Windows only).
 
 **Every phase:** the validation of `AGENTS.md`, with `RUSTDOCFLAGS="-D warnings"` for `cargo doc`, as CI does; docs in the same change, as listed; `APVM_CACHE_DIR`, `APVM_INVENTORY` and, from P4A on, `APVM_LICENSES` set to throwaway paths; only fake keys (`fakekey1`) and `example.test` addresses. Every function documented and tested. "Done when" always includes: the validation passes.
 
@@ -252,6 +252,7 @@ impl LicenseStore {
     pub fn check_writable(&self) -> Result<(), _>;  // creates nothing; for P4A, before it asks
     pub fn add(&self, license: License, replace: bool) -> Result<bool, _>; // true: replaced one
     pub fn remove(&self, name: &str) -> Result<License, _>;
+    pub fn remove_unchanged(&self, license: &License) -> Result<bool, _>;  // after a question; compares under the lock
 }
 ```
 
@@ -395,7 +396,7 @@ pub(crate) async fn produce(&self, mut request: BuildRequest, reporter: &dyn Pro
 
 **Help of `<NAME>`** (`add`): `A name of your own choice for this license, such as 'reseller': --license takes it later. It only tells your licenses apart; it is not a type of license`. Of `license` itself: what is stored, where, and that the key is never shown. No value parser on any `<NAME>`: clap would quote the value; `License::new` and the store check it.
 
-**Asking** (`prompt.rs`): `hidden_line(prompt) -> io::Result<Option<String>>`: `None` unless stdin **and** stderr are terminals; else write the prompt to stderr and read. Unix: `Term::stderr().read_secure_line()`. **Windows:** `read_secure_line` of 0.16.8 (locked) ignores Backspace (it waits for `Key::Char('\x08')`, but the key arrives as `Key::Backspace`), so read `Term::read_key()`, which shows nothing there, in a loop of our own: `fn edit_hidden(next: impl FnMut() -> io::Result<Key>) -> io::Result<String>` (`Enter` ends, `Backspace` removes the last character, `Char` adds, the rest is ignored), then end the line. Compiled for `any(windows, test)`, so its tests run everywhere. Check both terminals first: without one, `console` returns an empty string or `Key::Unknown` forever. Order: check the name (`License::check_name`), that a change is possible (`LicenseStore::check_writable`) and that the name is free (or `--replace`), then email (`License::check_email`), then key; the store checks again under its lock.
+**Asking** (`prompt.rs`): `hidden_line(prompt) -> io::Result<Option<String>>`: `None` unless stdin **and** stderr are terminals; else write the prompt to stderr and read. Unix (`prompt/hidden.rs`): `rustix::termios` on stdin, not `read_secure_line`, which leaves echo and signals to the shell (after Ctrl-Z and `fg` bash showed the key, after Ctrl-C dash kept the echo off): `ECHO` and `ISIG` off and Ctrl-C as end of line (`VEOL`) before the prompt, the mode restored on every way out, then the signal raised. **Windows:** `read_secure_line` of 0.16.8 (locked) ignores Backspace (it waits for `Key::Char('\x08')`, but the key arrives as `Key::Backspace`), so read `Term::read_key()`, which shows nothing there, in a loop of our own: `fn edit_hidden(next: impl FnMut() -> io::Result<Key>) -> io::Result<String>` (`Enter` ends, `Backspace` removes the last character, `Char` adds, the rest is ignored), then end the line. Compiled for `any(windows, test)`, so its tests run everywhere. Check both terminals first: without one, `console` returns an empty string or `Key::Unknown` forever. Order: check the name (`License::check_name`), that a change is possible (`LicenseStore::check_writable`) and that the name is free (or `--replace`), then email (`License::check_email`), then key; the store checks again under its lock.
 
 - **Email:** `--email`, else asked (`License email: `, shown); no terminal: refused, naming `--email`.
 - **Key:** terminal: `License key (not shown): `, whether or not `--key-stdin` is given. Pipe with `--key-stdin`: read at most 1 KiB; one line, its line end and surrounding spaces dropped; empty, a second non-empty line, or not UTF-8 → refused without quoting. Pipe without the flag: `the license key can't be asked for: stdin and stderr are not terminals; pass --key-stdin and pipe the key`. An empty answer at the prompt: `InvalidKey`.
@@ -418,11 +419,11 @@ Remove license 'reseller' (qa@example.test)? [y/N] y
 Removed license 'reseller'.
 ```
 
-Refusal hint for `Exists`: `pass --replace to replace it`. Declined: as `group remove` (exit 0, `aborted`, `operation: "license remove"`). Not a terminal without `-y`: `confirmation_required`.
+Refusal hint for `Exists`: `pass --replace to replace it`. Declined, or changed during the question: as `group remove` (exit 0, `aborted`, `operation: "license remove"`; `inventory_changed`). Not a terminal without `-y`: `confirmation_required`.
 
 **JSON:** add `{license: {name, email}, replaced: bool}` · list `{file, licenses: [{name, email}]}` · remove `{removed: {name, email}}`. No field for the key, not even masked: the documents then need no rule about it. New fallback code `license_failed` (I/O). A symlinked or broken file is `invalid_input`; its messages are safe (P2A), so no `Redacted` is needed.
 
-**`usage.rs`:** `apvm license add reseller fakekey1` makes clap quote the key, on stderr too. When a word of the arguments starts with `license` or `licence` (found as `names_config` finds `config`), `end` replaces clap's error at its start by one of the same kind that carries only `ContextKind::Usage` (as `guidance` builds one); text and document then come from it. Not for `--help`, `--version` and the help shown when a subcommand is missing: they quote nothing. **Tried** with clap 4.6.10 (locked): `error: unexpected argument found`, then usage and `try '--help'` as before, exit code 2; also for `--key fakekey1`, `--key=fakekey1`, `--key-stdin=fakekey1`, `--fakekey1` (clap's tip would quote it), `license fakekey1`. `config` stays as it is: its text is a contract. `--license` starts with `-` and is not affected; clap does not quote its value.
+**`usage.rs`:** `apvm license add reseller fakekey1` makes clap quote the key, on stderr too. When a word of the arguments starts with `license` or `licence` (found as `names_config` finds `config`) and no other command comes first (only apvm's own flags before it, else unsure: redacted), `end` replaces clap's error at its start by one of the same kind that carries only `ContextKind::Usage` (as `guidance` builds one) and a tip that says so and how the key is given; text and document then come from it. Not for `--help`, `--version` and the help shown when a subcommand is missing: they quote nothing. **Tried** with clap 4.6.10 (locked): `error: unexpected argument found`, then usage and `try '--help'` as before, exit code 2; also for `--key fakekey1`, `--key=fakekey1`, `--key-stdin=fakekey1`, `--fakekey1` (clap's tip would quote it), `license fakekey1`. `config` stays as it is: its text is a contract. `--license` starts with `-` and is not affected; clap does not quote its value.
 
 **Tests:** unit: each text and document, stdin rules, order of the questions, declined; `edit_hidden` (Backspace also on an empty line, other keys, an error). `cli/tests/cli_license.rs` with the real binary: pseudo-terminal (`common::terminal`): the typed key does not appear on it, also with `--json`; `--key-stdin`; file mode; `APVM_LICENSES`; broken, readable and linked file; `RUST_LOG=trace` and `--verbose`: no key in any output. `cli_json/license.rs` with samples for each command (main, `replaced`, `empty`, `refused`, `aborted` where a terminal allows) and `private.rs`: no sample may hold the tests' fake key. `usage.rs`: every form above, in text and document, without the key; other commands' errors unchanged. `license remove fakekey1`: no output holds it. `cli_lifecycle.rs`: after `apvm uninstall` the file is still there.
 
@@ -536,7 +537,7 @@ Refusal hint for `Exists`: `pass --replace to replace it`. Declined: as `group r
 - WP Rocket's behavior is read from its source, not run; no real key was used. Certain are the key's **length** and that only `a-z 0-9 _ -` survive on the way to its server; that no real key has another character is concluded from that.
 - Whether reseller or RocketCDN accounts need anything beyond key and email. The source reads only these two from the file.
 - The zip rewrite was tried on a made-up zip on Linux, not on a real WP Rocket build, nor on Windows or macOS.
-- The hidden prompt on Windows and macOS; that `read_secure_line` ignores Backspace on Windows is read from the source of `console` 0.16.8. On Unix, after Ctrl-C at the prompt the terminal may keep hiding input until the shell resets it (`console` restores it only when the prompt ends normally); `stty sane` repairs it.
+- The hidden prompt on Windows and macOS; that `read_secure_line` ignores Backspace on Windows is read from the source of `console` 0.16.8. On Unix, a signal from elsewhere (SIGTERM, SIGHUP) at the prompt can leave the echo off; `stty sane` repairs it.
 
 ## 8. Later, if wanted
 

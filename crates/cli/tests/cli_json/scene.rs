@@ -133,6 +133,16 @@ impl Scene {
         run
     }
 
+    /// What every run in this scene gets on stdin, `text` (else nothing).
+    pub fn pipes(&self, text: &str) {
+        fs::write(self.stdin_file(), text).expect("stdin file");
+    }
+
+    /// Where [`Self::pipes`] keeps it.
+    fn stdin_file(&self) -> PathBuf {
+        self.sandbox().scratch().join("stdin")
+    }
+
     /// Run [`Self::command`] with nobody to ask.
     ///
     /// # Arguments
@@ -141,7 +151,8 @@ impl Scene {
     /// * `stderr` - Whether stderr has a reader
     pub fn run(&self, command: &str, args: &[&str], stderr: Stderr) -> Output {
         let mut run = self.command(command, args);
-        run.stdin(Stdio::null())
+        let piped = fs::File::open(self.stdin_file());
+        run.stdin(piped.map_or_else(|_| Stdio::null(), Stdio::from))
             .stdout(Stdio::piped())
             .stderr(match stderr {
                 Stderr::Open => Stdio::piped(),

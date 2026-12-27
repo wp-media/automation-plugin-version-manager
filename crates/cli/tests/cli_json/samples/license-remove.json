@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "removed": {
+    "name": "reseller",
+    "email": "qa@example.test"
+  }
+}

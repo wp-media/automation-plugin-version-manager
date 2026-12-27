@@ -10,6 +10,7 @@
 //! ├── config.json             (config_file)
 //! ├── update-check.json       (update_state_file — background notifier state)
 //! ├── inventory.json          (inventory_file — servers, sites and groups)
+//! ├── licenses.json           (licenses_file — WP Rocket licenses, private)
 //! ├── ssh-mux/                (ssh_control_dir — OpenSSH multiplexing sockets)
 //! ├── logs/sites/             (sites_logs_dir — site operation run logs)
 //! └── cache/                  (cache_dir — the artifact cache store)
@@ -25,6 +26,7 @@
 use std::path::{Path, PathBuf};
 
 use apvm_config::Config;
+use apvm_core::license::LICENSES_FILE_NAME;
 use apvm_sites::layout;
 
 /// CLI application paths.
@@ -52,6 +54,8 @@ pub struct Paths {
     cache_dir: PathBuf,
     /// Site inventory file (servers, sites, groups).
     inventory_file: PathBuf,
+    /// License file.
+    licenses_file: PathBuf,
     /// Directory of OpenSSH multiplexing sockets.
     ssh_control_dir: PathBuf,
     /// Directory of site operation run logs.
@@ -66,6 +70,7 @@ impl Paths {
     /// - `update_state_file` = `{apvm_dir}/update-check.json`
     /// - `cache_dir` = `{apvm_dir}/cache`
     /// - `inventory_file` = `{apvm_dir}/inventory.json`
+    /// - `licenses_file` = `{apvm_dir}/licenses.json`
     /// - `ssh_control_dir` = `{apvm_dir}/ssh-mux`
     /// - `sites_logs_dir` = `{apvm_dir}/logs/sites`
     ///
@@ -78,6 +83,7 @@ impl Paths {
             update_state_file: apvm_dir.join("update-check.json"),
             cache_dir: apvm_dir.join("cache"),
             inventory_file: apvm_dir.join(layout::INVENTORY_FILE_NAME),
+            licenses_file: apvm_dir.join(LICENSES_FILE_NAME),
             ssh_control_dir: apvm_dir.join(layout::SSH_CONTROL_DIR_NAME),
             sites_logs_dir: layout::SITES_LOG_DIR
                 .iter()
@@ -108,6 +114,17 @@ impl Paths {
     /// * `env_override` - The override path, if any
     pub fn inventory_file(&self, env_override: Option<PathBuf>) -> PathBuf {
         env_override.unwrap_or_else(|| self.inventory_file.clone())
+    }
+
+    /// The license file to use: `env_override` (the `APVM_LICENSES` value,
+    /// from [`apvm_core::license::env_override`]) when set, else the default
+    /// `~/.apvm/licenses.json`.
+    ///
+    /// # Arguments
+    ///
+    /// * `env_override` - The override path, if any
+    pub fn licenses_file(&self, env_override: Option<PathBuf>) -> PathBuf {
+        env_override.unwrap_or_else(|| self.licenses_file.clone())
     }
 
     /// Get the directory of OpenSSH multiplexing sockets (`~/.apvm/ssh-mux`).
@@ -187,6 +204,20 @@ mod tests {
         assert_eq!(
             paths.inventory_file(Some(PathBuf::from("/tmp/inv.json"))),
             PathBuf::from("/tmp/inv.json")
+        );
+    }
+
+    #[test]
+    fn licenses_file_prefers_the_override() {
+        let paths = Paths::new(PathBuf::from("/base"));
+
+        assert_eq!(
+            paths.licenses_file(None),
+            PathBuf::from("/base/licenses.json")
+        );
+        assert_eq!(
+            paths.licenses_file(Some(PathBuf::from("/tmp/l.json"))),
+            PathBuf::from("/tmp/l.json")
         );
     }
 

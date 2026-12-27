@@ -146,6 +146,46 @@ fn removing_the_last_license_deletes_the_file_but_not_the_lock() {
 }
 
 #[test]
+fn a_license_is_removed_as_it_was_seen_or_not_at_all() {
+    let (dir, store) = store();
+    // Not stored: nothing is created either.
+    assert!(!store.remove_unchanged(&license("a")).unwrap());
+    assert_eq!(entries(&dir), Vec::<String>::new());
+
+    for now in [
+        License::new("a", "new@example.test", KEY).unwrap(),
+        License::new("a", "qa@example.test", "fakekey2").unwrap(),
+    ] {
+        store.add(now.clone(), true).unwrap();
+        assert!(!store.remove_unchanged(&license("a")).unwrap());
+        assert_eq!(store.list().unwrap(), [now]);
+    }
+    store.add(license("a"), true).unwrap();
+    store.add(license("b"), false).unwrap();
+    assert!(store.remove_unchanged(&license("a")).unwrap());
+    assert_eq!(stored(&store), ["b"]);
+}
+
+#[test]
+fn a_license_replaced_while_the_lock_is_awaited_stays() {
+    let (_dir, store) = store();
+    store.add(license("a"), false).unwrap();
+    let replaced = License::new("a", "new@example.test", KEY).unwrap();
+
+    let calls = std::cell::Cell::new(0);
+    let removed = store.remove_at(|licenses| {
+        // Another apvm replaces it after the first look, before the lock.
+        if calls.replace(calls.get() + 1) == 0 {
+            store.add(replaced.clone(), true).unwrap();
+        }
+        index_of(licenses, |stored| *stored == license("a"))
+    });
+    assert!(matches!(removed, Err(LicenseError::NotFound { .. })));
+    assert_eq!(calls.get(), 2);
+    assert_eq!(store.list().unwrap(), [replaced]);
+}
+
+#[test]
 fn an_unknown_name_is_never_repeated_and_creates_nothing() {
     let (dir, store) = store();
     for error in [store.get(KEY).unwrap_err(), store.remove(KEY).unwrap_err()] {

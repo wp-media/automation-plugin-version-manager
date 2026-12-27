@@ -9,6 +9,7 @@ mod group;
 mod info;
 mod inventory;
 pub mod json;
+mod license;
 pub mod list;
 mod remote;
 mod server;
@@ -29,6 +30,7 @@ pub use inventory::{
     Console, Failure, HINT, INTERNAL_ERROR, JsonProblem, Note, Terminal, error_document,
     json_document, show_failure, with_notices,
 };
+pub use license::LicenseArgs;
 pub use server::ServerArgs;
 pub use site::SiteArgs;
 pub use skill::SkillArgs;
