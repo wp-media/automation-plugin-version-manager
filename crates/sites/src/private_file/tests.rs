@@ -419,6 +419,74 @@ fn a_failed_rename_is_a_write_error_and_leaves_no_temp_file() {
     assert_eq!(dir.names(), ["inventory.json"]);
 }
 
+// ---- remove ----
+
+#[test]
+fn remove_deletes_the_file_only_and_accepts_a_missing_one() {
+    let dir = TempDir::new();
+    let path = dir.inventory();
+    let _lock = try_acquire(&path).unwrap();
+    write_text(&path, "x").unwrap();
+    for _ in 0..2 {
+        remove(&path, &CONTEXTS).unwrap();
+        assert_eq!(dir.names(), ["inventory.json.lock"]);
+    }
+    remove(&dir.0.join("a/b"), &CONTEXTS).unwrap();
+}
+
+#[test]
+fn remove_refuses_what_is_no_regular_file() {
+    let dir = TempDir::new();
+    let path = dir.inventory();
+    fs::create_dir(&path).unwrap();
+    let err = remove(&path, &CONTEXTS).unwrap_err();
+    assert!(
+        matches!(&err, FileError::NotAFile { path: at, found: FileKind::Directory } if *at == path),
+        "{err:?}"
+    );
+    assert!(path.is_dir());
+}
+
+#[cfg(unix)]
+#[test]
+fn remove_refuses_a_link_and_keeps_its_target() {
+    let dir = TempDir::new();
+    let (path, target) = (dir.inventory(), dir.0.join("target"));
+    fs::write(&target, "theirs").unwrap();
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+    let err = remove(&path, &CONTEXTS).unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            FileError::NotAFile {
+                found: FileKind::Symlink,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert_eq!(dir.names(), ["inventory.json", "target"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_that_cannot_be_removed_is_a_write_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new();
+    let path = dir.inventory();
+    write_text(&path, "x").unwrap();
+    let set = |mode| fs::set_permissions(&dir.0, fs::Permissions::from_mode(mode)).unwrap();
+    set(0o500);
+    let result = remove(&path, &CONTEXTS);
+    set(0o700);
+    if rustix::process::geteuid().is_root() {
+        return; // root may remove it all the same
+    }
+    let err = result.unwrap_err();
+    assert_eq!(context_of(&err), (CONTEXTS.write, path.as_path()));
+    assert_eq!(dir.names(), ["inventory.json"]);
+}
+
 #[cfg(unix)]
 #[test]
 fn files_and_created_directories_are_private_from_their_creation() {

@@ -12,11 +12,13 @@
 //!   file (`0600` on Unix from its creation), syncs it to disk, renames it
 //!   over the file and syncs the directory. A crash or a failed write
 //!   leaves the previous file whole: never a partial one.
+//! - [`remove`]: deletes the file and syncs the directory.
 //! - [`check_path`], [`check_target`]: refuse a path no write can use before
 //!   the lock is taken, so the refusal creates nothing.
 //!
 //! A read-modify-write edit is [`check_target`], [`FileLock::acquire`],
-//! [`open`] and read, change, [`replace`], all but the first under the lock.
+//! [`open`] and read, change, [`replace`] or [`remove`], all but the first
+//! under the lock.
 //!
 //! **Symbolic links are refused**: the file and its lock file must be
 //! regular files (or missing), so apvm never reads, locks or replaces a
@@ -550,6 +552,33 @@ pub fn replace(
     Ok(())
 }
 
+/// Delete the file at `path`, then sync the directory. The caller holds the
+/// lock ([`FileLock`]), whose file stays. A missing file is no error.
+///
+/// # Arguments
+///
+/// * `path` - The file to delete
+/// * `contexts` - What errors say was being done (`write`)
+///
+/// # Errors
+///
+/// [`FileError::NotAFile`] when `path` is not a regular file (nothing is
+/// deleted); [`FileError::Io`] when it cannot be deleted.
+pub fn remove(path: &Path, contexts: &Contexts) -> Result<(), FileError> {
+    if regular_file_metadata(path, contexts.write)?.is_none() {
+        return Ok(());
+    }
+    match fs::remove_file(path) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => {
+            Err(io_error(contexts.write, path, err))
+        }
+        _ => {
+            sync_dir(parent_dir(path));
+            Ok(())
+        }
+    }
+}
+
 /// A temp file next to the file it will replace, removed on drop unless it was renamed
 /// into place.
 #[derive(Debug)]
@@ -699,10 +728,9 @@ fn private_dirs(builder: &mut DirBuilder) {
 #[cfg(not(unix))]
 fn private_dirs(_builder: &mut DirBuilder) {}
 
-/// Unix: flush the directory so a rename survives a power loss.
-/// Best effort: the new file is already in place, and some filesystems
-/// cannot sync a directory, so a failure here must not report the write as
-/// failed.
+/// Unix: flush the directory so a rename or a removal survives a power loss.
+/// Best effort: the change is already in place, and some filesystems
+/// cannot sync a directory, so a failure here must not report it as failed.
 #[cfg(unix)]
 fn sync_dir(dir: &Path) {
     let _ = File::open(dir).and_then(|handle| handle.sync_all());
