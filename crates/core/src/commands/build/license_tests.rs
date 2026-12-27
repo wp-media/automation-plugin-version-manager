@@ -464,6 +464,87 @@ fn the_key_is_never_anywhere_but_in_the_delivered_zip() {
     });
 }
 
+/// Shell code that packs the whole checkout into the plugin zip `target`, as
+/// WP Rocket's build does. With git alone, so that it runs everywhere.
+fn pack_checkout_into(target: &Path) -> String {
+    format!(
+        "git add --all --force && git archive --format=zip --prefix=wp-rocket/ \
+         --output='{}' \"$(git write-tree)\"",
+        target.display()
+    )
+}
+
+#[test]
+fn a_licensed_zip_in_the_clone_stays_out_of_its_next_uncommitted_build() {
+    let name = "a_licensed_zip_in_the_clone_stays_out_of_its_next_uncommitted_build";
+    in_own_temp_of(module_path!(), name, || {
+        let runtime = runtime();
+        for folder in ["", "out"] {
+            let context = runtime.enter();
+            let marks = TempDir::new().unwrap();
+            let packed = marks.path().join("packed.zip");
+            let builder = SourceBuilder {
+                before_package: pack_checkout_into(&packed),
+                plugin_zip: Some(packed),
+                license_file: true,
+                ..SourceBuilder::default()
+            };
+            let lab = Lab {
+                fixture: Fixture::building(None, builder),
+                out: TempDir::new().unwrap(),
+                marks,
+            };
+            drop(context);
+            let clone = lab.fixture.origin.path();
+            std::fs::write(clone.join("wp-rocket.php"), FILES[0].1).unwrap();
+            let source = LocalSource::new(clone).uncommitted(true);
+            let build_into = |out: &Path| {
+                BuildRequest::new("test", "HEAD", out)
+                    .fork_approval(ForkApproval::Any)
+                    .local(Some(source.clone()))
+            };
+
+            let out = clone.join(folder);
+            let licensed = build_into(&out).license(Some(reseller()));
+            runtime
+                .block_on(lab.build(licensed, &NullReporter))
+                .unwrap();
+            let trap = out.join(LICENSED);
+            assert!(holds(&std::fs::read(&trap).unwrap(), KEY), "control");
+            // A zip without a key beside it is packed, as any file.
+            std::fs::write(out.join("nested.zip"), zip_of(&FILES)).unwrap();
+
+            // The clone made for the build, the copied changes and the zip are
+            // all in this process's temp directory.
+            let temp = std::env::temp_dir();
+            let warnings = Mutex::new(Vec::new());
+            let reporter = ClosureReporter::new(|event: &BuildEvent| {
+                let holding = files_holding(&temp, KEY);
+                assert_eq!(holding, std::slice::from_ref(&trap), "{event:?}");
+                if let BuildEvent::Warning(warning) = event {
+                    warnings.lock().unwrap().push(warning.clone());
+                }
+            });
+            runtime
+                .block_on(lab.build(build_into(lab.out.path()), &reporter))
+                .unwrap();
+
+            let plain = std::fs::read(lab.out.path().join(PLAIN)).unwrap();
+            assert!(!holds(&plain, KEY));
+            let entries = unzipped(&plain).unwrap();
+            let zips = entries.iter().filter(|(name, _)| name.ends_with(".zip"));
+            let zips: Vec<_> = zips.map(|(name, _)| Path::new(name)).collect();
+            let nested = Path::new("wp-rocket").join(folder).join("nested.zip");
+            assert_eq!(zips, [nested], "control: the checkout was packed");
+            let skipped = Path::new(folder).join(LICENSED);
+            let told = format!("Skipped '{}' (its name says", skipped.display());
+            let warnings = warnings.lock().unwrap();
+            let telling = warnings.iter().filter(|text| text.contains(&told));
+            assert_eq!(telling.count(), 1, "{warnings:?}");
+        }
+    });
+}
+
 #[test]
 fn neither_requests_nor_outputs_show_the_key() {
     let request = BuildRequest::new("wp-rocket", "main", "out");

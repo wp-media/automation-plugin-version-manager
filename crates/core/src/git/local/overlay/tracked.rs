@@ -40,6 +40,7 @@ use super::{
     OverlayWarning, entry_path, git_failure, git_stdout, may_hold_license, nul_separated,
     patch_scan, safe_relative, shown, source_git,
 };
+use crate::build::fs::{create_private, private_temp_dir};
 use crate::git::local::local_error;
 use crate::{Error, Result};
 
@@ -454,8 +455,10 @@ pub(super) fn content_git(dir: &Path) -> tokio::process::Command {
 /// [`Error::Git`] when git cannot run or fails; [`Error::Io`] when the file
 /// cannot be created.
 async fn write_patch(root: &Path, base: &str, excludes: &[OsString]) -> Result<PatchFile> {
-    let dir = private_tempdir()?;
+    let dir = private_temp_dir("apvm-overlay-")?;
     let path = dir.path().join("uncommitted.patch");
+    // Synchronous, so a stopped build removes the directory only after the
+    // file is there, never while it is being made.
     let file = create_private(&path)?;
     let mut cmd = content_git(root);
     cmd.args(diff_index_args(base)).args(excludes);
@@ -466,39 +469,6 @@ async fn write_patch(root: &Path, base: &str, excludes: &[OsString]) -> Result<P
         path,
         bytes,
     })
-}
-
-/// A new temporary directory only its owner can enter (0700 on Unix; on
-/// Windows the user's temp directory is already private).
-///
-/// # Errors
-/// When it cannot be created.
-fn private_tempdir() -> std::io::Result<tempfile::TempDir> {
-    let mut builder = tempfile::Builder::new();
-    builder.prefix("apvm-overlay-");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        builder.permissions(std::fs::Permissions::from_mode(0o700));
-    }
-    builder.tempdir()
-}
-
-/// Creates the new file `path`, readable and writable by its owner only on
-/// Unix (0600). Synchronous, so a stopped build removes the directory only
-/// after the file is there, never while it is being made.
-///
-/// # Errors
-/// When it exists or cannot be created.
-fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options.open(path)
 }
 
 /// Runs `cmd` with its stdout written to `file` and stdin closed.
