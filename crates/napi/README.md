@@ -90,7 +90,7 @@ const apvm = await Apvm.create({
 });
 ```
 
-> **Why is `create()` async?** The underlying HTTP client ([octocrab](https://docs.rs/octocrab/0.54)) requires a [Tokio](https://docs.rs/tokio/1) runtime during initialization.
+> **Why is `create()` async?** The underlying HTTP client ([octocrab](https://docs.rs/octocrab/0.55)) requires a [Tokio](https://docs.rs/tokio/1) runtime during initialization.
 
 Both factory methods wait at most 10 s for a missing cache that another process has locked; the first build then creates it.
 
@@ -280,6 +280,7 @@ console.log(output.license, output.result.artifacts[0].filename); // 'reseller' 
 
 - **The zip holds the key: do not share it.** Its name says so, and on Unix only you can read it (`0600`). Building and caching never see the license: `output.fromCache` works as without one, whichever license was used before.
 - **Where licenses are read:** `APVM_LICENSES` (from the calling thread's `process.env` at each call; set and non-empty), else `~/.apvm/licenses.json`.
+- **The CLI's default license is never used here:** without `license`, `build()` and `installBuild()` add none, also on a terminal. Managing licenses stays the CLI's.
 - **Refused with `InvalidArg`** before anything is built or any site is reached: a name that is not stored, a project that takes no license, a license file that is broken, a link or open to other users, and a call that holds the key of any stored license in another place (any text option but a known `project`, for `installBuild()` also a target's id or a field's name; any case): it would show in events, logs, file names and the cache. If a branch or a folder contains a key by chance, use the commit or pull request, or another folder. With a `license`, the file is read before any other option is refused (but for a wrong type in `build()`, which throws). An error never repeats the name you gave (it may be a key) or a value that holds a key, nor holds an email. A file that cannot be read, and an `outputDir` in the cache directory, are `GenericFailure`. `warmCache()` rejects a `license` (`null` is accepted at runtime only, as absent); `buildFrom*()` have no such option.
 - **`installBuild()`** takes it too, also with `dryRun` (then only checked). The temporary directory, where it builds, must not be in the cache directory (`InvalidArg`). Its events and its run log have the license's name, but not the package's SHA-256, from which someone with the license's email and the same build can guess the key. **`report.packages[].sha256` has it**, and so does the message of an `upload_corrupted` item: keep both to yourself. `install()` of a licensed zip logs the hash as for any zip.
 - **Leftovers:** the zip `installBuild()` builds is removed once the run ended. A `process.exit()` or a kill during the run leaves it, key included, in a private folder `apvm-deploy-*` of the temporary directory: a later `installBuild()` or `apvm wp install` of a build removes it after 24 hours; on Windows, delete it by hand. During an upload or install, the zip can stay on the server too (`apvm.*` in the site's temporary directory, readable only by the plugin files' owner), until an install on that site a day later.

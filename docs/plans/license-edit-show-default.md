@@ -186,7 +186,7 @@ Rust 1.97 (edition 2024), clap 4.6.10 (derive), serde/serde_json 1, thiserror 2,
 | P3 `license edit`, `show` (done) | P1 | P2, P4, P6 | S | easy |
 | P4 `apvm build` uses the default, `--no-license`, `wp install` tells (done) | P2 | P3, P6 | M | medium |
 | P5 `license default`, and the default in the other `license` commands | P2–P4 | P6 | S | easy |
-| P6 Node.js: proof and docs | P2 | P3–P5 | XS | easy |
+| P6 Node.js: proof and docs (done) | P2 | P3–P5 | XS | easy |
 | P7 release 3.9.0 | all, and replace-chrono | – | S | medium |
 
 P1–P6 can run beside all of replace-chrono. P5 comes after P4, so that no merged state tells users of a default that nothing uses.
@@ -251,13 +251,9 @@ The table of §2, in `cli/src/commands/build/default_license.rs` (`use_of`: the 
 
 **Done:** suite green; README, skill, help and paragraph E say the same about when the default counts.
 
-### P6. Node.js: proof and docs
+### P6. Node.js: proof and docs (done)
 
-**Goal:** pin that a default never licenses a Node.js build. **Files:** `napi/src/license.rs` (test, module comment), `__tests__/license.test.ts`, `napi/README.md` (Licenses). No API, so no `.d.ts` change.
-
-**Tests:** a default file beside the licenses (written by the test, format of D6): `build()` without `license`, and with `null`, gives a plain zip and `license: null`, also in a process whose three streams are a terminal if the suite can make one, else say so; `license: 'reseller'` works with a default set, and with a broken default file.
-
-**Docs:** one bullet: a default license of the CLI is never used here, pass `license`; managing licenses stays the CLI's. Without the command's name, as this phase may be merged before P5.
+No code of apvm changed. Tests: `a default license of the CLI` and the last `installBuild` one in `__tests__/license.test.ts` (the terminal one on Linux only), `the_default_license_never_stands_in_for_the_name` in `napi/src/license.rs`. The bullet in `napi/README.md` (Licenses) does not name `apvm license default`: P5 may add it.
 
 ### P7. Release 3.9.0
 

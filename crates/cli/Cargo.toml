@@ -45,7 +45,10 @@ indicatif = { workspace = true }
 # Platform directories (home, config, etc.)
 directories = { workspace = true }
 
-# Date/time (update-notifier timestamps in `update_check.rs`)
+# Timestamps (the update notifier's, in `update_check.rs`)
+jiff = { workspace = true }
+
+# Date/time (`cache info --json`)
 chrono = { workspace = true }
 
 # Semantic versioning (for update version comparison)
