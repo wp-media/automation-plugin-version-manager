@@ -57,13 +57,31 @@ impl Build {
         );
     }
 
-    /// Pack the checkout, with `extra`.
-    async fn try_pack(&self, extra: Option<&Path>) -> Result<File> {
+    /// What is in the workspace, which is made if it is missing.
+    fn in_workspace(&self) -> Vec<PathBuf> {
         let workspace = self.holder.path().join("workspace");
         fs::create_dir_all(&workspace).unwrap();
+        let entries = fs::read_dir(workspace).unwrap();
+        entries.map(|entry| entry.unwrap().path()).collect()
+    }
+
+    /// Pack the checkout, with `extra`, and check that nothing is left in the
+    /// workspace. Windows has no files without a name: there the tar itself,
+    /// while it is open, is all that may be seen, and nobody can open it.
+    async fn try_pack(&self, extra: Option<&Path>) -> Result<File> {
+        /// Win32 `ERROR_SHARING_VIOLATION` (winerror.h).
+        const IN_USE: i32 = 32;
+        let before = self.in_workspace();
+        let workspace = self.holder.path().join("workspace");
         let packed = pack(&self.checkout(), extra, &workspace).await;
-        let left: Vec<_> = fs::read_dir(&workspace).unwrap().collect();
-        assert!(left.is_empty(), "left in the workspace: {left:?}");
+        let mut left = self.in_workspace();
+        left.retain(|path| !before.contains(path));
+        let tars = usize::from(cfg!(windows) && packed.is_ok());
+        assert_eq!(left.len(), tars, "left in the workspace: {left:?}");
+        for tar in left {
+            let refused = File::open(&tar).unwrap_err();
+            assert_eq!(refused.raw_os_error(), Some(IN_USE), "{tar:?}: {refused}");
+        }
         packed
     }
 
@@ -209,6 +227,14 @@ async fn uncommitted_changes_are_packed_and_git_still_sees_them() {
 }
 
 #[tokio::test]
+async fn nothing_is_left_in_the_workspace_once_the_tar_is_closed() {
+    let build = Build::with(&[("a", "")]);
+    let tar = build.pack().await;
+    drop(tar);
+    assert_eq!(build.in_workspace(), Vec::<PathBuf>::new());
+}
+
+#[tokio::test]
 async fn entries_are_sorted_and_a_folder_comes_before_its_content() {
     let build = Build::with(&[
         ("b/2", ""),
@@ -325,6 +351,22 @@ async fn a_folder_without_a_repository_or_a_commit_is_refused() {
 
     let error = pack(Path::new("/"), None, holder.path()).await.unwrap_err();
     assert!(error.to_string().contains("no folder name"), "{error}");
+}
+
+/// Git would answer for the repository around the folder, and here fail: it
+/// has no commit, and is asked for modes as on Windows.
+#[tokio::test]
+async fn a_folder_within_a_repository_is_none_itself() {
+    let holder = TempDir::new().unwrap();
+    git(holder.path(), &["init", "-q"], DATE);
+    git(holder.path(), &["config", "core.symlinks", "false"], DATE);
+    let folder = holder.path().join("plugin");
+    fs::create_dir(&folder).unwrap();
+
+    let error = pack(&folder, None, holder.path()).await.unwrap_err();
+
+    let refused = matches!(&error, Error::RepositoryNotFound(path) if *path == folder);
+    assert!(refused, "{error}");
 }
 
 /// Add one file of `size` bytes, as told, from `content`.
