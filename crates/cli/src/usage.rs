@@ -654,16 +654,35 @@ fn separator_length(bytes: &[u8]) -> Option<usize> {
 /// Whether `it` separates words: white space, or a character that can't be
 /// seen, as text copied from a web page or a chat can have.
 fn separates(it: char) -> bool {
-    it.is_whitespace()
-        || matches!(
-            it,
-            '\u{ad}'
-                | '\u{180e}'
-                | '\u{200b}'..='\u{200f}'
-                | '\u{202a}'..='\u{202e}'
-                | '\u{2060}'..='\u{206f}'
-                | '\u{feff}'
-        )
+    it.is_whitespace() || is_default_ignorable(it)
+}
+
+/// Whether `it` has Unicode's property `Default_Ignorable_Code_Point`: it is
+/// shown as nothing, or only changes how its neighbors look.
+///
+/// All its ranges in `DerivedCoreProperties.txt` of Unicode 18.0, with the
+/// unassigned code points reserved for such characters; std has no lookup.
+fn is_default_ignorable(it: char) -> bool {
+    matches!(
+        it,
+        '\u{ad}'
+            | '\u{34f}'
+            | '\u{61c}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fff8}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e0fff}'
+    )
 }
 
 /// What follows `start`, in any case, if `word` starts so.
@@ -1621,10 +1640,54 @@ mod tests {
     }
 
     /// A no-break space, an ideographic one, a zero-width one, a byte order
-    /// mark, a soft hyphen and a left-to-right mark.
-    const UNSEEN: [&str; 6] = [
-        "\u{a0}", "\u{3000}", "\u{200b}", "\u{feff}", "\u{ad}", "\u{200e}",
+    /// mark, a soft hyphen and a left-to-right mark; then what else Unicode
+    /// lets be ignored: a joiner, an Arabic mark, fillers of Hangul, vowels of
+    /// Khmer, selectors of Mongolian and of variations, format characters of
+    /// shorthand and music, a tag, and reserved code points.
+    const UNSEEN: [&str; 26] = [
+        "\u{a0}",
+        "\u{3000}",
+        "\u{200b}",
+        "\u{feff}",
+        "\u{ad}",
+        "\u{200e}",
+        "\u{34f}",
+        "\u{61c}",
+        "\u{115f}",
+        "\u{1160}",
+        "\u{3164}",
+        "\u{ffa0}",
+        "\u{17b4}",
+        "\u{17b5}",
+        "\u{180b}",
+        "\u{180f}",
+        "\u{fe00}",
+        "\u{fe0f}",
+        "\u{e0100}",
+        "\u{e01ef}",
+        "\u{1bca0}",
+        "\u{1d173}",
+        "\u{e0020}",
+        "\u{fff0}",
+        "\u{e0000}",
+        "\u{e0fff}",
     ];
+
+    /// The number Unicode 18.0 gives for the property; a mistyped range
+    /// changes it.
+    #[test]
+    fn every_default_ignorable_code_point_is_known() {
+        let count = (char::MIN..=char::MAX)
+            .filter(|it| is_default_ignorable(*it))
+            .count();
+        assert_eq!(count, 4174);
+        // The neighbors of its ranges are seen.
+        for it in
+            "\u{ac}\u{ae}\u{1161}\u{180a}\u{1810}\u{3163}\u{3165}\u{fe10}\u{ff9f}\u{fff9}".chars()
+        {
+            assert!(!separates(it), "{it:?}");
+        }
+    }
 
     #[test]
     fn an_option_pasted_with_characters_not_seen_is_refused_as_a_value() {
@@ -1688,6 +1751,15 @@ mod tests {
             "./a\u{a0}no-license",
             "./a--no-license",
             "./é–no-license",
+            // A variation selector, as after many emojis, and joined ones.
+            "./out ❤\u{fe0f}",
+            "❤\u{fe0f}",
+            "./❤\u{fe0f}/license",
+            "./❤\u{fe0f}license",
+            "./❤\u{fe0f}-license files",
+            "./❤\u{fe0f} -no-license",
+            "./❤\u{fe0f}--license-files",
+            "./👩\u{200d}❤\u{fe0f}\u{200d}👩 - license",
             "",
             " ",
             "\u{a0}",
