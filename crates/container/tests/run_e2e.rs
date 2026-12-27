@@ -553,3 +553,33 @@ async fn only_apvms_ended_containers_are_removed_at_the_next_build() {
     assert_eq!(volumes.lines().count(), 1, "{volumes}");
     nothing_is_left(&engine, "leftovers").await;
 }
+
+/// Not `tokio::test`: it ends the runtime itself, as the CLI does.
+#[test]
+#[ignore = "needs a real engine"]
+fn a_start_given_up_at_any_moment_leaves_nothing_and_delays_no_exit() {
+    let new = || {
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        runtime.enable_all().build().expect("a runtime")
+    };
+    let runtime = new();
+    let _turn = runtime.block_on(TURN.lock());
+    let Some(engine) = runtime.block_on(engine()) else {
+        return;
+    };
+    let mut longest = Duration::ZERO;
+    for delay in (0..600).step_by(25) {
+        let runtime = new();
+        let limit = Duration::from_millis(delay);
+        runtime.block_on(async {
+            let start = engine.start(MADE_IMAGE, Limits::of(None));
+            let _ = tokio::time::timeout(limit, start).await;
+        });
+        let ending = Instant::now();
+        runtime.shutdown_timeout(Duration::from_secs(2));
+        longest = longest.max(ending.elapsed());
+    }
+    println!("apvm's end was delayed by at most {longest:?}");
+    assert!(longest < Duration::from_millis(2500));
+    runtime.block_on(nothing_is_left(&engine, "given up"));
+}

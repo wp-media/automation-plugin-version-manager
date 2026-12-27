@@ -619,3 +619,35 @@ fn finished_or_dropped_it_lets_go_of_stdin() {
         assert_all_gone(recorded_pids(&pids), "the engine's run").await;
     });
 }
+
+/// apvm ends its runtime with a limit (the CLI 2 s, Node.js 0.1 s): only that
+/// is waited for, however long the engine takes to undo a start.
+#[test]
+fn a_start_that_is_given_up_does_not_keep_apvm_from_ending() {
+    const PATIENCE: Duration = Duration::from_millis(200);
+    must_end(|| {
+        let setup = Setup::docker("");
+        let (pids, go) = (setup.path("pids"), setup.path("go"));
+        let slow = format!(
+            "echo $$ >>'{}'; until [ -e '{}' ]; do sleep 0.02; done",
+            pids.display(),
+            go.display()
+        );
+        setup.fake.answer("run", &slow);
+        let runtime = runtime();
+        runtime.block_on(async {
+            tokio::select! {
+                _ = setup.container() => panic!("it is never ready"),
+                () = lines_written(&pids, 1) => {}
+            }
+        });
+        let ending = Instant::now();
+        runtime.shutdown_timeout(PATIENCE);
+        assert!(ending.elapsed() < PATIENCE + Duration::from_secs(5));
+        // Not killed: it is to undo what it began, also without apvm
+        let pid = recorded_pids(&pids)[0].as_raw_nonzero().to_string();
+        assert!(apvm_process::test_support::running(&pid));
+        std::fs::write(&go, "").expect("the file");
+        assert!(apvm_process::test_support::stops_soon(&pid));
+    });
+}
