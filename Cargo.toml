@@ -24,8 +24,8 @@ authors = ["Sandy Figueroa <sandy@wp-media.me>"]
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "process", "sync", "time", "io-util", "fs"] }
 
 # GitHub API client
-# https://crates.io/crates/octocrab — pre-1.0, 0.54.x is compatible range
-octocrab = "0.54"
+# https://crates.io/crates/octocrab — pre-1.0, 0.55.x is compatible range
+octocrab = "0.55"
 
 # Serialization
 # https://docs.rs/serde/1 — SemVer stable since 1.0
@@ -52,6 +52,11 @@ clap = { version = "4", features = ["derive", "color"] }
 # Date/time
 # https://docs.rs/chrono/0.4 — pre-1.0, 0.4.x is compatible range
 chrono = { version = "0.4", features = ["serde"] }
+
+# Timestamps
+# https://docs.rs/jiff/1 — SemVer stable since 1.0
+# UTC only, so no time zone features. The same crate as octocrab's.
+jiff = { version = "1.1.1", default-features = false, features = ["std", "serde"] }
 
 # Hashing
 # https://docs.rs/sha2/0.11 — pre-1.0, 0.11.x is compatible range

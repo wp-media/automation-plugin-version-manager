@@ -491,7 +491,7 @@ crates/
 ### Architecture
 
 - **Config** — pure `serde` types for configuration. No file I/O, no hardcoded paths.
-- **Core** — orchestrates builds (resolve ref → cache fast path → clone → checkout → detect version → build → collect artifacts), downloads from GitHub Releases, integrates the artifact cache (serve on hit, reuse partial variants, warm after builds), implements the cache-maintenance actions behind `apvm cache` (one implementation, built to be shared by every front end), git operations, and GitHub API via [octocrab](https://docs.rs/octocrab/0.54). For extended documentation, see the [Core crate README](crates/core/README.md).
+- **Core** — orchestrates builds (resolve ref → cache fast path → clone → checkout → detect version → build → collect artifacts), downloads from GitHub Releases, integrates the artifact cache (serve on hit, reuse partial variants, warm after builds), implements the cache-maintenance actions behind `apvm cache` (one implementation, built to be shared by every front end), git operations, and GitHub API via [octocrab](https://docs.rs/octocrab/0.55). For extended documentation, see the [Core crate README](crates/core/README.md).
 - **Storage** — the SQLite-backed artifact cache: one embedded database indexes builds (keyed by project/version/commit, per-variant artifacts) and release assets (keyed by tag/filename), with health-checked lookups, LRU-style aging, and maintenance operations (clean, gc, verify, repair) that never touch files the store did not create. For extended documentation, see the [Storage crate README](crates/storage/README.md).
 - **Process** — the one way apvm starts child processes (git, build steps, `ssh`): a cancelled call kills the child and every process it started, and a `ProcessScope` lets the Node bindings kill a whole environment's processes at exit. For extended documentation, see the [Process crate README](crates/process/README.md).
 - **Sites** — the site inventory (servers, sites, groups) and everything that runs on WordPress sites over the system OpenSSH client: the read-only probe that picks who WP-CLI runs as, typed WP-CLI commands and strict parsers, the planner and verified executor, uploads, ownership checks, the site lock, `wp run`, and run logs. Core uses it to install its builds. For extended documentation, see the [Sites crate README](crates/sites/README.md).
@@ -535,7 +535,7 @@ Tests that build live from GitHub (napi [`__tests__/apvm.test.ts`](__tests__/apv
 |----------------------|---------|--------------------------------|
 | [clap](https://docs.rs/clap/4)             | 4       | CLI argument parsing           |
 | [tokio](https://docs.rs/tokio/1)           | 1       | Async runtime                  |
-| [octocrab](https://docs.rs/octocrab/0.54)  | 0.54    | GitHub API client              |
+| [octocrab](https://docs.rs/octocrab/0.55)  | 0.55    | GitHub API client              |
 | [reqwest](https://docs.rs/reqwest/0.13)    | 0.13    | HTTP client (release asset downloads) |
 | [serde](https://docs.rs/serde/1)           | 1       | Serialization/deserialization  |
 | [napi](https://docs.rs/napi/3)             | 3       | Node.js N-API bindings         |
