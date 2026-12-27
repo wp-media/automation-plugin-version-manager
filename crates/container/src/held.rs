@@ -26,9 +26,7 @@
 //!   missed the end of stdin. So a container's command needs a time limit of
 //!   its own.
 
-use std::fs::File;
 use std::hash::{BuildHasher, Hasher, RandomState};
-use std::io::Read;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
@@ -477,10 +475,10 @@ impl Printed {
         let mut lines = Self::new(None, None, &self.word);
         lines.ready = self.ready;
         lines.partial = std::mem::take(&mut self.partial);
-        if let Some(mut stdout) = self.stdout.take().and_then(blocking) {
+        if let Some(mut next) = self.stdout.take().and_then(blocking) {
             let read = move || {
                 let mut piece = [0; PIECE];
-                while let Ok(read @ 1..) = stdout.read(&mut piece) {
+                while let read @ 1.. = next(&mut piece) {
                     lines.take(&piece[..read]);
                     if lines.ready {
                         // Nobody may be listening any more
@@ -527,7 +525,7 @@ impl Printed {
     }
 }
 
-/// A child's stdout as a file that any thread can read, without a runtime.
+/// A way to read a child's stdout in a thread that is no part of a runtime.
 ///
 /// # Arguments
 ///
@@ -535,12 +533,43 @@ impl Printed {
 ///
 /// # Returns
 ///
-/// `None` if the system refuses.
-fn blocking(stdout: ChildStdout) -> Option<File> {
-    #[cfg(unix)]
-    return stdout.into_owned_fd().ok().map(File::from);
-    #[cfg(windows)]
-    return stdout.into_owned_handle().ok().map(File::from);
+/// Reads the next piece and tells its size: 0 at the end. `None` if the system
+/// refuses.
+#[cfg(unix)]
+fn blocking(stdout: ChildStdout) -> Option<impl FnMut(&mut [u8]) -> usize + Send + 'static> {
+    use std::io::Read;
+
+    let mut stdout = std::fs::File::from(stdout.into_owned_fd().ok()?);
+    Some(move |piece: &mut [u8]| stdout.read(piece).unwrap_or(0))
+}
+
+/// See the variant for Unix. Here tokio reads a pipe in a thread of its own,
+/// and one such read may be under way: what it gets would be lost with the
+/// [`ChildStdout`], even the word that says the container is ready.
+#[cfg(windows)]
+fn blocking(stdout: ChildStdout) -> Option<impl FnMut(&mut [u8]) -> usize + Send + 'static> {
+    let runtime = tokio::runtime::Handle::try_current().ok()?;
+    Some(through_runtime(runtime, stdout))
+}
+
+/// Reads a stream that tokio reads in threads of its own, from any thread. It
+/// needs no part of the runtime that drives time or sockets, and tells the end
+/// when the runtime is gone.
+///
+/// # Arguments
+///
+/// * `runtime` - The runtime
+/// * `stream` - The stream
+///
+/// # Returns
+///
+/// As `blocking`.
+#[cfg(any(windows, test))]
+fn through_runtime(
+    runtime: tokio::runtime::Handle,
+    mut stream: impl AsyncRead + Unpin + Send + 'static,
+) -> impl FnMut(&mut [u8]) -> usize + Send + 'static {
+    move |piece: &mut [u8]| runtime.block_on(stream.read(piece)).unwrap_or(0)
 }
 
 /// Reads the next piece of a stream, and lets go of one that ended or cannot

@@ -470,3 +470,37 @@ fn a_scope_does_not_kill_it_but_starts_none_once_it_is_closed() {
         assert_eq!(setup.fake.calls().len(), 1);
     });
 }
+
+/// How tokio reads a child's stdout on Windows: in a thread of its own, which
+/// goes on when nobody waits for it any more. Here a named pipe is read that
+/// way.
+#[test]
+fn what_a_read_under_way_gets_is_not_lost() {
+    must_end(|| {
+        let folder = tempfile::tempdir().expect("a temporary directory");
+        let pipe = folder.path().join("pipe");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.expect("mkfifo").success());
+        let runtime = runtime();
+        let mut both = std::fs::File::options();
+        let both = both.read(true).write(true).open(&pipe);
+        let mut stream = tokio::fs::File::from_std(both.expect("the pipe"));
+        runtime.block_on(async {
+            let mut piece = [0; PIECE];
+            let read = timeout(Duration::from_millis(50), stream.read(&mut piece));
+            assert!(read.await.is_err(), "nothing was written yet");
+        });
+        let mut next = through_runtime(runtime.handle().clone(), stream);
+        // Nobody runs the runtime now, as when it is being shut down
+        let reader = std::thread::spawn(move || {
+            let mut piece = [0; PIECE];
+            let read = next(&mut piece);
+            (piece[..read].to_vec(), next)
+        });
+        std::fs::write(&pipe, "ready\n").expect("the word");
+        let (word, mut next) = reader.join().expect("the reader");
+        assert_eq!(word, b"ready\n");
+        runtime.shutdown_background();
+        assert_eq!(next(&mut [0; PIECE]), 0, "the runtime is gone");
+    });
+}
