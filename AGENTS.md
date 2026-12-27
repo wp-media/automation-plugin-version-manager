@@ -98,13 +98,13 @@ Automation Plugin Version Manager (APVM) is a Rust-based CLI tool and library fo
 ## Core Architecture
 
 ### Key Architectural Components
-- **Core**: The main library which provides most important functionalities like plugin building, version switching and helpers to use other crates in this project
-- **Builder**: Per plugin module responsible for building plugins from various sources (GitHub PRs, branches, tags, etc)
+- **Core**: The main library which provides most important functionalities like plugin building, version switching and helpers to use other crates in this project. Re-exports `apvm-container` as `apvm_core::container`
+- **Builder**: Per plugin module responsible for building plugins from various sources (GitHub PRs, branches, tags, etc). It also says whether and how the plugin is built in a container (`supports_container`, `container_commands`, `container_artifacts`; no build uses them yet)
 - **CLI**: Command-line interface built using Clap for user interaction
 - **Config**: Configuration management using Serde for serialization/deserialization of settings
 - **Storage**: Handles local storage of plugin versions and metadata with a specific directory structure
 - **Process** (`crates/process`, `apvm-process`): the one way any crate starts a child process (`command`/`spawn`/`output`, and `output_tail`/`feed`/`save` for bounded output and files); a cancelled or timed-out call kills the whole process tree, and `ProcessScope` (re-exported as `apvm_core::ProcessScope`) lets napi kill an env's processes at `process.exit()`. A leaf crate: no `apvm-*` dependencies. `clippy.toml` bans raw tokio spawns everywhere else
-- **Container** (`crates/container`, `apvm-container`): what builds in a container need, without knowing plugins — the PHP versions with their pinned images (`Php`), and whether apvm itself runs in a container (`inside_container()`). Its only apvm dependency may be the leaf `apvm-process` (a test guards this). No other crate uses it yet
+- **Container** (`crates/container`, `apvm-container`): what builds in a container need, without knowing plugins — the PHP versions with their pinned images (`Php`), and whether apvm itself runs in a container (`inside_container()`). Its only apvm dependency may be the leaf `apvm-process` (a test guards this). `apvm-core` re-exports it; no build uses it yet
 - **Sites** (`crates/sites`, `apvm-sites`): remote WordPress plugin management over SSH — the site inventory (`inventory.json`), value allowlists, local zip inspection, typed remote scripts, the transport layer (bounded capture, nonce framing), typed WP-CLI commands and parsers, and the site probe (identity by owner ids) and `Session`. Its only apvm dependency is the leaf `apvm-process` (a test guards this); the CLI (`apvm server`, `apvm site`, `apvm group`), napi (`SiteInventory`) and core use it. Design and phase plan: `docs/plans/site-deployment.md`
 
 ### NAPI Generated Artifacts

@@ -301,6 +301,20 @@ pub struct BuildArtifact {
     pub target_name: String,
 }
 
+/// Where a build in a container leaves one zip
+/// ([`Builder::container_artifacts`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerArtifact {
+    /// Variant ID the zip belongs to (`None` if single-variant project).
+    pub variant_id: Option<String>,
+    /// The folder in the container that holds it: an absolute path with `/`,
+    /// whatever system apvm runs on.
+    pub dir: String,
+    /// Shell pattern for its file name, matched by exactly one file there.
+    /// The file keeps its name.
+    pub glob: String,
+}
+
 // =============================================================================
 // Builder Trait
 // =============================================================================
@@ -875,6 +889,71 @@ pub trait Builder: Send + Sync {
     /// of the repository root.
     fn build_subdirectory(&self) -> Option<&'static str> {
         None
+    }
+
+    // =========================================================================
+    // Builds in a Container
+    // =========================================================================
+    //
+    // The commands run in a Linux container, whatever system apvm runs on: in
+    // its image's POSIX shell, in the repository's folder. The `context` holds
+    // paths of the container (`/work/<repo>` and `/work`): put them together
+    // with `/`, as `Path::join` takes `\` on Windows. Neither the hooks nor
+    // `ensure_platform_supported` and `tool_dependencies` play a part there.
+
+    /// Whether this project can be built in a container.
+    ///
+    /// # Default
+    ///
+    /// Returns `false`: a builder says so only once its commands are known to
+    /// work there, with the lowest PHP the plugin supports.
+    fn supports_container(&self) -> bool {
+        false
+    }
+
+    /// Get the commands of a build in a container, in their order.
+    ///
+    /// # Arguments
+    ///
+    /// * `context` - The paths in the container
+    /// * `version` - The version being built
+    /// * `variants` - The variants to build (empty = all)
+    ///
+    /// # Default
+    ///
+    /// [`setup_commands`](Self::setup_commands), then
+    /// [`build_commands`](Self::build_commands). Override it if those depend
+    /// on the system apvm runs on, or if the container needs others.
+    fn container_commands(
+        &self,
+        context: &BuildContext,
+        version: &str,
+        variants: &[&str],
+    ) -> Vec<BuildStep> {
+        let mut steps = self.setup_commands();
+        steps.extend(self.build_commands(context, version, variants));
+        steps
+    }
+
+    /// Tell where a build in a container leaves its zips, one entry for each.
+    ///
+    /// # Arguments
+    ///
+    /// * `context` - The paths in the container
+    /// * `version` - The version being built
+    /// * `variants` - The variants being built (empty = all)
+    ///
+    /// # Default
+    ///
+    /// Returns an empty list. A builder that
+    /// [`supports_container`](Self::supports_container) must override it.
+    fn container_artifacts(
+        &self,
+        _context: &BuildContext,
+        _version: &str,
+        _variants: &[&str],
+    ) -> Vec<ContainerArtifact> {
+        Vec::new()
     }
 
     /// Validate requested variants.
@@ -1699,6 +1778,60 @@ mod tests {
         assert_eq!(BareBuilder.plugin_slug(Some("free")), None);
         assert_eq!(BareBuilder.variant_marker("free"), None);
         assert_eq!(BareBuilder.family_traits(), None);
+    }
+
+    #[test]
+    fn a_builder_that_says_nothing_has_no_container_build() {
+        /// Implements the required methods only, with one step in each list.
+        struct Plain;
+
+        impl Builder for Plain {
+            fn setup_commands(&self) -> Vec<BuildStep> {
+                vec![BuildStep::new("Setup", "make deps")]
+            }
+
+            fn build_commands(&self, _: &BuildContext, v: &str, only: &[&str]) -> Vec<BuildStep> {
+                vec![BuildStep::new("Build", format!("make {v} {only:?}"))]
+            }
+
+            fn artifacts(
+                &self,
+                _: &BuildContext,
+                _: &str,
+                _: &[&str],
+            ) -> Result<Vec<BuildArtifact>> {
+                Ok(Vec::new())
+            }
+        }
+
+        let context = BuildContext::new("/work/plain".into(), "/work".into());
+        assert!(!Plain.supports_container());
+        assert_eq!(
+            Plain.container_commands(&context, "1.2", &["free"]),
+            [
+                BuildStep::new("Setup", "make deps"),
+                BuildStep::new("Build", r#"make 1.2 ["free"]"#),
+            ]
+        );
+        assert_eq!(Plain.container_artifacts(&context, "1.2", &["free"]), []);
+    }
+
+    #[test]
+    fn every_plugin_says_whether_it_has_a_container_build() {
+        let context = BuildContext::new("/work/repo".into(), "/work".into());
+        for (builder, supported) in [
+            (&WpRocketBuilder as &dyn Builder, true),
+            (&ImagifyBuilder, true),
+            (&BackWPupBuilder, false), // its private libraries are missing there
+        ] {
+            assert_eq!(builder.supports_container(), supported);
+            let zips = builder.container_artifacts(&context, "1.2.3", &[]);
+            assert_eq!(
+                !zips.is_empty(),
+                supported,
+                "one that has it tells its zips"
+            );
+        }
     }
 
     #[test]

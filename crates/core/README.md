@@ -317,9 +317,19 @@ pub trait Builder: Send + Sync {
     fn main_file(&self) -> Option<&'static str>;
     // The file that carries a license (default: None, takes no license).
     fn license_file(&self, license: &License) -> Option<LicenseFile>;
+    // A build in a Linux container, on any host (default: false, not possible).
+    fn supports_container(&self) -> bool;
+    // Its commands (default: setup_commands, then build_commands) and where they
+    // leave each zip (default: none). `context` holds the container's paths.
+    fn container_commands(&self, context: &BuildContext, version: &str, variants: &[&str]) -> Vec<BuildStep>;
+    fn container_artifacts(&self, context: &BuildContext, version: &str, variants: &[&str]) -> Vec<ContainerArtifact>;
     // ... build hooks, dependency checks, etc.
 }
 ```
+
+No build uses the three container methods yet. WP Rocket and Imagify support a container, BackWPup does not yet.
+In a container WP Rocket runs its Unix commands on every host, and Imagify first removes the zips its sources
+came with and drops the development package `roave/security-advisories` from `composer.json`: with it Composer finds no solution for the plugin's lowest PHP.
 
 Current implementations:
 

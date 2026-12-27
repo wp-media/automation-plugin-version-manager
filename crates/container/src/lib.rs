@@ -8,7 +8,7 @@
 //! - [`inside_container`]: whether apvm itself runs in a container, where it
 //!   must not start another one.
 //!
-//! No other crate uses it yet.
+//! apvm-core re-exports it as `apvm_core::container`; no build uses it yet.
 
 mod inside;
 mod php;
