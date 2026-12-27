@@ -241,7 +241,8 @@ impl Container {
     ///
     /// # Arguments
     ///
-    /// * `tar` - The tar, from its current position
+    /// * `tar` - The tar, from its current position. It is closed when this
+    ///   ends, so on Windows its folder can then be removed
     ///
     /// # Errors
     ///
