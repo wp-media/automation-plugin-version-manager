@@ -10,8 +10,8 @@
 
 use std::ffi::{OsStr, OsString};
 
-use clap::Command;
 use clap::error::{ContextKind, ContextValue, ErrorKind};
+use clap::{Arg, Command};
 use serde::Serialize;
 
 use apvm_sites::{Code, printable};
@@ -25,6 +25,10 @@ const REFUSED: u8 = 2;
 
 /// What clap's text of an error starts with.
 const ERROR_LABEL: &str = "error: ";
+
+/// The tip shown when what was typed to `license` is left out of an error.
+const NOT_REPEATED: &str = "What you typed is not repeated: it may be the key. apvm asks for the \
+     key; scripts pipe it with --key-stdin.";
 
 /// The `--version` document.
 #[derive(Serialize)]
@@ -105,8 +109,8 @@ pub fn end(
     REFUSED
 }
 
-/// `error` without what was typed ([`without_values`]) when that may be a
-/// license key: a word of `args` names the `license` command, or almost does.
+/// `error` without what was typed ([`without_values`]), and with a tip that
+/// says so ([`NOT_REPEATED`]), when it [may be a license key](may_hold_a_key).
 ///
 /// # Arguments
 ///
@@ -121,8 +125,47 @@ fn redacted(error: &clap::Error, apvm: &Command, args: &[OsString]) -> Option<cl
     // Help and version quote nothing.
     let quotes =
         error.use_stderr() && error.kind() != ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand;
-    let secret = quotes && args.iter().skip(1).any(|arg| names_license(arg));
-    secret.then(|| without_values(error, apvm))
+    if !quotes || !may_hold_a_key(apvm, args) {
+        return None;
+    }
+    let mut bare = without_values(error, apvm);
+    let tips = ContextValue::StyledStrs(vec![NOT_REPEATED.into()]);
+    bare.insert(ContextKind::Suggested, tips);
+    Some(bare)
+}
+
+/// Whether `args` may be for the `license` command, whose arguments may be the
+/// key: one of them [names it](names_license), and the command is not surely
+/// another one. It surely is when only flags of apvm's own stand before it;
+/// after anything else (`apvm --oops list …`), what is meant is unknown.
+///
+/// # Arguments
+///
+/// * `apvm` - The program's definition
+/// * `args` - The raw arguments, the program's name first
+fn may_hold_a_key(apvm: &Command, args: &[OsString]) -> bool {
+    let mut typed = args.iter().skip(1);
+    if !typed.clone().any(|arg| names_license(arg)) {
+        return false;
+    }
+    let first = typed.find(|arg| !is_flag_of(apvm, arg));
+    let command = first.and_then(|word| apvm.find_subcommand(word));
+    command.is_none_or(|command| command.get_name() == "license")
+}
+
+/// Whether `arg` is a flag of `command` itself that takes no value, in full
+/// (`--json`).
+///
+/// # Arguments
+///
+/// * `command` - The command's definition
+/// * `arg` - One raw argument
+fn is_flag_of(command: &Command, arg: &OsStr) -> bool {
+    command
+        .get_arguments()
+        .filter(|known| !known.get_action().takes_values())
+        .filter_map(Arg::get_long)
+        .any(|long| *arg == *format!("--{long}"))
 }
 
 /// An error of the same kind as `error` that says what kind it is, the usage
@@ -833,7 +876,10 @@ mod tests {
             "licence add reseller --key SECRETx",
             "licenses=SECRETx",
             "LICENSE SECRETx",
-            "list license=SECRETx",
+            "--SECRETx list license=x",
+            "--json=x list license=SECRETx",
+            "--verbose --json license SECRETx",
+            "help wp license=SECRETx",
         ] {
             let (text, document) = everything_told(&words(line));
             for told in [&text, &document] {
@@ -857,6 +903,9 @@ mod tests {
         let (text, _) = everything_told(&words("license add reseller --key SECRETx"));
         let (what, rest) = text.split_once("\n\n").expect("two paragraphs");
         assert_eq!(what, "error: unexpected argument found");
+        let tip = "  tip: What you typed is not repeated: it may be the key. apvm asks for the \
+             key; scripts pipe it with --key-stdin.\n";
+        assert!(rest.contains(tip), "{text}");
         let usage = "Usage: apvm license add ";
         assert!(rest.contains(usage), "{text}");
         // Names of apvm's own are still suggested.
@@ -864,6 +913,12 @@ mod tests {
         assert!(text.contains("'license'"), "{text}");
         let (text, _) = everything_told(&words("license add reseller --emial SECRETx"));
         assert!(text.contains("'--email"), "{text}");
+        assert!(text.contains(tip), "{text}");
+        // The document has it as a hint.
+        let (message, hints) = told(&["license", "list", "SECRETx"]);
+        assert_eq!(message, "unexpected argument found");
+        assert_eq!(hints[0], tip.trim());
+        assert!(hints[1].starts_with("Usage: apvm license list"));
         // What is no refusal stays as it is.
         let (text, _) = everything_told(&words("license"));
         assert!(text.contains("Store WP Rocket licenses"), "{text}");
@@ -876,6 +931,10 @@ mod tests {
             "build a b --license x",
             "nope",
             "config set a b c",
+            // A word like the command, but not the command.
+            "wp status license-manager -s qa --bogus",
+            "--json --verbose wp status license-manager -s qa --bogus",
+            "list license=x",
         ] {
             let args = words(line);
             let error = parse(&args).expect_err(line);

@@ -98,7 +98,7 @@ aborted  {operation, aborted: true, ok: true}
   a problem of the whole (nothing selected, a file too large); `problems` may
   be empty. What to do is in `message` or a [`hint`](#notices) (for refused
   arguments the tips and the usage, except with `config`; with `license` no tip
-  that quotes an argument); for connection tests
+  that quotes an argument, but one that says so); for connection tests
   in `error.remedies`.
 - `aborted`: you declined a question; nothing changed, exit 0. `operation` is
   `cache clear`, `license remove`, `server remove`, `site remove`, `site unlock`, `group remove`

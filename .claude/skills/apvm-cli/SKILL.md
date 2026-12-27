@@ -572,7 +572,8 @@ there is no option that takes it.
   others can read, or a broken one is refused, never repaired. **Containers, WSL:**
   a mounted folder may have no file modes (`/mnt/c`) or belong to another user; set
   `APVM_LICENSES` to a file elsewhere, e.g. in a folder of the container's own user.
-- What is typed to `apvm license` is not quoted in errors: it may be the key.
+- What is typed to `apvm license` is not quoted in errors: it may be the key. A tip
+  says so, and how the key is given.
 - At the key's prompt Ctrl-C ends apvm as usual; Ctrl-Z does not suspend it, but makes
   the key an invalid one. If apvm is killed there from elsewhere (SIGTERM, SIGHUP), the
   terminal may not show what is typed: `stty sane`.
