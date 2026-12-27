@@ -1,0 +1,37 @@
+{
+  "schema": 1,
+  "operation": "build",
+  "plugin": "imagify",
+  "reference": {
+    "input": "branch:develop",
+    "kind": "branch",
+    "value": "develop",
+    "description": "branch 'develop'",
+    "fork": null
+  },
+  "commit": "d644828ab05278cf90c3c155fae7756c3e1d1aa1",
+  "commit_short": "d644828",
+  "branch": "develop",
+  "version": "1.2.3",
+  "version_override": null,
+  "variants": [],
+  "artifacts": [
+    {
+      "variant": null,
+      "filename": "imagify-1.2.3.zip",
+      "path": "<SCRATCH>/out/imagify-1.2.3.zip",
+      "size": 9,
+      "origin": "built"
+    }
+  ],
+  "local": null,
+  "from_repo": null,
+  "license": null,
+  "output_dir": "<SCRATCH>/out",
+  "notices": [
+    {
+      "kind": "php_differs",
+      "message": "This system builds with PHP 8.3, and imagify supports PHP 7.4 or later: Composer may pick libraries that need the newer PHP, and then the plugin fails on sites with an older one."
+    }
+  ]
+}

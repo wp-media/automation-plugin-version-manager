@@ -9,8 +9,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::build::plugins::{Builder, VersionOverride, VersionRequirement};
-use crate::build::progress::{BuildEvent, ProgressReporter};
-use crate::build::{BuildRunner, ProducedArtifact};
+use crate::build::progress::{BuildEvent, ProgressReporter, SystemBuild};
+use crate::build::{BuildRunner, PhpDiffers, ProducedArtifact, lowest_php};
 use crate::commands::trust;
 use crate::error::{Error, Result};
 use crate::git::BuildWorkspace;
@@ -35,6 +35,9 @@ pub(crate) struct CheckedOut<'a> {
     /// apvm's GitHub token, if any: only to keep it out of errors
     /// ([`BuildRunner::hide_token`]).
     pub(crate) token: Option<&'a str>,
+    /// Tell when the system's PHP is not the plugin's lowest one
+    /// ([`BuildRequest::check_php`](crate::BuildRequest::check_php)).
+    pub(crate) check_php: bool,
 }
 
 /// Where freshly built artifacts go.
@@ -60,7 +63,8 @@ pub(crate) struct Built {
 /// no-op for builders without an override or when it already matches;
 /// reported as a [`BuildEvent::Warning`]). The runner then builds (without
 /// the credential variables for untrusted code), and the artifacts are
-/// delivered per `delivery`.
+/// delivered per `delivery`. With `spec.check_php`, what is to know about this
+/// system is told right before the runner ([`tell_system`]).
 ///
 /// # Arguments
 ///
@@ -68,7 +72,8 @@ pub(crate) struct Built {
 /// * `variants` - Variant ids to build (empty: a single-output builder's
 ///   one output)
 /// * `delivery` - Where the artifacts go
-/// * `reporter` - Receives the override warning and the runner's events
+/// * `reporter` - Receives the override warning, what is to know about the
+///   system and the runner's events
 ///
 /// # Errors
 ///
@@ -89,6 +94,9 @@ pub(crate) async fn build_checked_out(
         // Untrusted code: keep well-known credentials out of its scripts.
         runner = runner.without_env(trust::CREDENTIAL_ENV_VARS);
     }
+    if spec.check_php {
+        tell_system(spec, &runner, reporter).await;
+    }
     let built = runner
         .execute_build(spec.builder, spec.version, variants)
         .await?;
@@ -97,6 +105,29 @@ pub(crate) async fn build_checked_out(
         artifacts,
         version_override,
     })
+}
+
+/// Report a [`BuildEvent::SystemBuild`] when the PHP of this system is not the
+/// lowest one the plugin supports at the commit checked out. Nothing is asked
+/// when the plugin names none, and nothing here fails the build.
+///
+/// # Arguments
+///
+/// * `spec` - The checked-out workspace
+/// * `runner` - Runs the build's commands, so it knows their PHP
+/// * `reporter` - Receives the event
+async fn tell_system(
+    spec: &CheckedOut<'_>,
+    runner: &BuildRunner<'_>,
+    reporter: &dyn ProgressReporter,
+) {
+    let Some(lowest) = lowest_php(spec.builder, &spec.workspace.repo_path()) else {
+        return;
+    };
+    let used = runner.used_php().await;
+    if let Some(differs) = used.and_then(|used| PhpDiffers::between(used, lowest)) {
+        reporter.report(&BuildEvent::SystemBuild(SystemBuild { php: Some(differs) }));
+    }
 }
 
 /// When the caller pinned the version, rewrite it into the checked-out
@@ -339,7 +370,7 @@ fn detect_or_error(project: &str, builder: &dyn Builder, working_dir: &Path) -> 
 mod tests {
     use super::*;
     use crate::build::BuildContext;
-    use crate::build::plugins::BuildArtifact;
+    use crate::build::plugins::{BuildArtifact, BuildVariant};
     use crate::build::progress::BuildStep;
     use std::sync::Mutex;
 
@@ -350,6 +381,7 @@ mod tests {
         default: Option<&'static str>,
         detected: Option<&'static str>,
         overrides: bool,
+        variants: Vec<BuildVariant>,
     }
 
     impl FakeBuilder {
@@ -359,6 +391,7 @@ mod tests {
                 default: None,
                 detected: None,
                 overrides: false,
+                variants: vec![],
             }
         }
     }
@@ -384,6 +417,12 @@ mod tests {
                 to: version.into(),
                 sites: vec!["Version: header".into()],
             }))
+        }
+        fn main_file(&self) -> Option<&'static str> {
+            Some("f")
+        }
+        fn variants(&self) -> Vec<BuildVariant> {
+            self.variants.clone()
         }
         fn setup_commands(&self) -> Vec<BuildStep> {
             vec![]
@@ -472,6 +511,7 @@ mod tests {
             strip_credentials: false,
             step_limit: None,
             token: None,
+            check_php: false,
         }
     }
 
@@ -517,6 +557,54 @@ mod tests {
 
         assert!(built.artifacts[0].path.starts_with(workspace.path()));
         assert!(built.artifacts[0].path.exists());
+    }
+
+    /// The variants of a build are made with one PHP: it is told once.
+    #[cfg(unix)]
+    #[test]
+    fn another_php_is_told_once_whatever_the_number_of_variants() {
+        use crate::build::PhpVersion;
+        use crate::build::progress::ClosureReporter;
+        use crate::build::stand_ins::in_child;
+
+        let name = "another_php_is_told_once_whatever_the_number_of_variants";
+        in_child(module_path!(), name, |tools| {
+            tools.composer_with_php("8.3.38");
+            let workspace = workspace_with_source();
+            let main_file = "<?php\n/*\nPlugin Name: P\nRequires PHP: 8.0\n*/\n";
+            std::fs::write(workspace.repo_path().join("f"), main_file).unwrap();
+            let mut builder = FakeBuilder::new(VersionRequirement::Required);
+            builder.variants = ["free", "pro"]
+                .map(|id| BuildVariant {
+                    id,
+                    name: id,
+                    description: id,
+                })
+                .to_vec();
+            let mut spec = spec(&workspace, &builder, false);
+            spec.check_php = true;
+            let told = Mutex::new(Vec::new());
+            let reporter = ClosureReporter::new(|event: &BuildEvent| {
+                if let BuildEvent::SystemBuild(system) = event {
+                    told.lock().unwrap().push(system.php);
+                }
+            });
+
+            let work = build_checked_out(
+                &spec,
+                &["free", "pro"],
+                Delivery::KeepInWorkspace,
+                &reporter,
+            );
+            let built = crate::process::test_support::runtime().block_on(work);
+
+            built.unwrap();
+            let php = |major, minor| PhpVersion { major, minor };
+            let differs = PhpDiffers::between(php(8, 3), php(8, 0));
+            assert!(differs.is_some());
+            assert_eq!(*told.lock().unwrap(), [differs]);
+            assert_eq!(tools.runs("composer").len(), 1);
+        });
     }
 
     /// Declares `identity` as its identity files.

@@ -236,7 +236,7 @@ Shared state for a build operation, carrying the plugin name, version, variants,
 
 ### `BuildRunner`
 
-Executes shell commands (npm, composer, gulp, etc.) through the [child-process layer](#child-processes), and build hooks, streams stdout/stderr to the progress reporter, and collects results. Commands inherit apvm's environment except the variables that point git at another repository (`git::REPOSITORY_ENV_VARS`: git exports `GIT_DIR` and others to hooks, so a build started from one would work on the caller's repository instead of the clone) and those named with `without_env(names)` (credential variables for code not from the registry repository, see [Trust gate](#trust-gate-forkapproval)). `step_limit(Some(limit))` stops each setup, build or tool-install command that takes longer (`Error::BuildTimedOut`; for an optional tool only a warning).
+Executes shell commands (npm, composer, gulp, etc.) through the [child-process layer](#child-processes), and build hooks, streams stdout/stderr to the progress reporter, and collects results. Commands inherit apvm's environment except the variables that point git at another repository (`git::REPOSITORY_ENV_VARS`: git exports `GIT_DIR` and others to hooks, so a build started from one would work on the caller's repository instead of the clone) and those named with `without_env(names)` (credential variables for code not from the registry repository, see [Trust gate](#trust-gate-forkapproval)). `step_limit(Some(limit))` stops each setup, build or tool-install command that takes longer (`Error::BuildTimedOut`; for an optional tool only a warning). `used_php()` is the PHP those commands run with: `composer --version`'s, else `php --version`'s, asked in the workspace above the clone for 10 s at most; `None` without an answer, never an error.
 
 ### `BuildResult` and `ProducedArtifact`
 
@@ -276,7 +276,7 @@ Built-in implementations:
 - **`ClosureReporter`** — wraps an `Fn(&BuildEvent)` closure (used by CLI)
 - **`NullReporter`** — discards all events (used in tests)
 
-`BuildEvent` is an enum with variants for each phase/step lifecycle event, command output, warnings, and success/failure.
+`BuildEvent` is an enum with variants for each phase/step lifecycle event, command output, warnings, and success/failure. `SystemBuild` holds facts about a build on this system, for the consumer to word: `php: Some(PhpDiffers { used, lowest })` when it runs with another PHP than the plugin's lowest one (`Requires PHP` of `Builder::main_file` in the checkout). It comes at most once, right before the first command, and only for a request with `check_php(true)` (default `false`: no process is started for it).
 
 `BuildPhase` names the phases of the [pipeline](#build-pipeline). It is `#[non_exhaustive]`: a `match` in another crate needs a `_` arm, and `BuildPhase::ALL` lists every phase, to test that none is forgotten.
 
@@ -313,6 +313,8 @@ pub trait Builder: Send + Sync {
     // Files a local-repository build requires in its checkout (default: the
     // version source files; BackWPup: backwpup.php). Empty = local builds refused.
     fn identity_files(&self) -> Vec<&'static str>;
+    // The file WordPress reads the plugin's headers from (default: None).
+    fn main_file(&self) -> Option<&'static str>;
     // The file that carries a license (default: None, takes no license).
     fn license_file(&self, license: &License) -> Option<LicenseFile>;
     // ... build hooks, dependency checks, etc.
@@ -510,8 +512,8 @@ The shared `get_nth_release(owner, repo, index, stable_only)` method underpins t
 The high-level build orchestrator, driven by a `BuildRequest` (project, git
 ref, output directory, optional version/variants, the per-call cache
 override `no_cache`, `fork_approval`, `local: Option<LocalSource>`,
-`from_repo: Option<GitHubRepo>`, the [`limits`](#time-limits-and-cancelling) and a
-[`license`](#licensed-builds)). A request with `local` takes the [local pipeline](#local-repository-builds)
+`from_repo: Option<GitHubRepo>`, the [`limits`](#time-limits-and-cancelling), a
+[`license`](#licensed-builds) and [`check_php`](#progress-reporting)). A request with `local` takes the [local pipeline](#local-repository-builds)
 right after the project/platform/version checks; one with `from_repo`
 [builds from that repository](#builds-from-another-github-repository).
 Otherwise it:
