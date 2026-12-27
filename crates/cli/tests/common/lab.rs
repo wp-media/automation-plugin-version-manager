@@ -387,6 +387,22 @@ impl Lab {
     }
 }
 
+/// A zip of the folder `slug` with `files` (`(path in it, content)`). Stored,
+/// not compressed: a sample may have the hash or size of these bytes, which
+/// must not change with a compressor's version.
+pub fn zip_of(slug: &str, files: &[(&str, &str)]) -> Vec<u8> {
+    use std::io::Write;
+    let stored =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (file, content) in files {
+        let entry = format!("{slug}/{file}");
+        writer.start_file(entry, stored).expect("entry");
+        writer.write_all(content.as_bytes()).expect("content");
+    }
+    writer.finish().expect("zip").into_inner()
+}
+
 impl Lab {
     /// `zips/<slug>.zip` in the lab: `<slug>/<slug>.php` at version 1.0
     /// (what fake-wp lists after installing it) with `headers` lines
@@ -397,8 +413,7 @@ impl Lab {
 
     /// `zips/<name>` in the lab: `<slug>/<slug>.php` at `version` with
     /// `headers` lines added, and the `files` (`(path in the folder,
-    /// content)`); its path. Stored, not compressed: a sample has the hash
-    /// of these bytes, which must not change with a compressor's version.
+    /// content)`), made by [`zip_of`]; its path.
     pub fn zip_of(
         &self,
         name: &str,
@@ -407,26 +422,14 @@ impl Lab {
         headers: &str,
         files: &[(&str, &str)],
     ) -> String {
-        use std::io::Write;
         let dir = self.path("zips");
         fs::create_dir_all(&dir).expect("zips");
-        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         let main =
             format!("<?php\n/**\n * Plugin Name: {slug}\n * Version: {version}\n{headers} */\n");
-        let entries = std::iter::once((format!("{slug}.php"), main))
-            .chain(files.iter().map(|(p, c)| (p.to_string(), c.to_string())));
-        for (entry, content) in entries {
-            writer
-                .start_file(
-                    format!("{slug}/{entry}"),
-                    zip::write::SimpleFileOptions::default()
-                        .compression_method(zip::CompressionMethod::Stored),
-                )
-                .expect("entry");
-            writer.write_all(content.as_bytes()).expect("content");
-        }
+        let main_file = format!("{slug}.php");
+        let files = [&[(main_file.as_str(), main.as_str())], files].concat();
         let path = dir.join(name);
-        fs::write(&path, writer.finish().expect("zip").into_inner()).expect("write");
+        fs::write(&path, zip_of(slug, &files)).expect("write");
         path.to_str().expect("UTF-8 path").to_string()
     }
 

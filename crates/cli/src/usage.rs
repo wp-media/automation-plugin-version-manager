@@ -5,8 +5,9 @@
 //! `--json`: whether it was asked for is read from the raw arguments
 //! ([`json_requested`]). Without it, clap prints and exits as it always does.
 //!
-//! clap quotes what it refuses. Of what is typed to `license`, which may be
-//! the key, nothing is quoted, in text or document ([`without_values`]).
+//! clap quotes what it refuses. Of what is typed to `license`, or next to the
+//! option `--license`, which may be the key, nothing is quoted, in text or
+//! document ([`without_values`]).
 
 use std::ffi::{OsStr, OsString};
 
@@ -106,7 +107,9 @@ pub fn end(
 }
 
 /// `error` without what was typed ([`without_values`]) when that may be a
-/// license key: a word of `args` names the `license` command, or almost does.
+/// license key: a word of `args` names the `license` command, or almost does,
+/// or is the option `--license` and `error` quotes a value
+/// ([`quotes_no_value`]).
 ///
 /// # Arguments
 ///
@@ -121,8 +124,28 @@ fn redacted(error: &clap::Error, apvm: &Command, args: &[OsString]) -> Option<cl
     // Help and version quote nothing.
     let quotes =
         error.use_stderr() && error.kind() != ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand;
-    let secret = quotes && args.iter().skip(1).any(|arg| names_license(arg));
-    secret.then(|| without_values(error, apvm))
+    let typed = || args.iter().skip(1);
+    let secret = typed().any(|arg| names_license(arg))
+        || typed().any(|arg| names_license_option(arg)) && !quotes_no_value(error);
+    (quotes && secret).then(|| without_values(error, apvm))
+}
+
+/// Whether `error` surely names nothing typed but options that apvm defines,
+/// or `--license` itself, for a command without it.
+///
+/// # Arguments
+///
+/// * `error` - What clap returned
+fn quotes_no_value(error: &clap::Error) -> bool {
+    let is =
+        |kind, text: &str| matches!(error.get(kind), Some(ContextValue::String(it)) if it == text);
+    match error.kind() {
+        ErrorKind::MissingRequiredArgument | ErrorKind::ArgumentConflict => true,
+        ErrorKind::UnknownArgument => is(ContextKind::InvalidArg, "--license"),
+        // An option without its value.
+        ErrorKind::InvalidValue => is(ContextKind::InvalidValue, ""),
+        _ => false,
+    }
 }
 
 /// An error of the same kind as `error` that says what kind it is, the usage
@@ -320,13 +343,23 @@ fn names_config(arg: &OsStr) -> bool {
 }
 
 /// [`names_config`] for the command `license`, also in British spelling.
-/// The option `--license` does not count: it starts with dashes.
+/// The option `--license` does not count ([`names_license_option`]).
 ///
 /// # Arguments
 ///
 /// * `arg` - One raw argument, compared as bytes: it may not be text
 fn names_license(arg: &OsStr) -> bool {
     has_word_starting_with(arg, b"license") || has_word_starting_with(arg, b"licence")
+}
+
+/// [`names_license`] for the option `--license`, whose value may be a key, and
+/// whatever starts like it (`--license=…`, `--license-key`).
+///
+/// # Arguments
+///
+/// * `arg` - One raw argument, compared as bytes: it may not be text
+fn names_license_option(arg: &OsStr) -> bool {
+    has_word_starting_with(arg, b"--license") || has_word_starting_with(arg, b"--licence")
 }
 
 /// Whether a word of `arg` starts with `start`, in any case.
@@ -873,7 +906,7 @@ mod tests {
     fn other_commands_errors_are_clap_s_own() {
         for line in [
             "list --nope",
-            "build a b --license x",
+            "wp install a b --license x",
             "nope",
             "config set a b c",
         ] {
@@ -881,6 +914,78 @@ mod tests {
             let error = parse(&args).expect_err(line);
             let redacted = redacted(&error, &Cli::command(), &args);
             assert!(redacted.is_none(), "{line}");
+        }
+    }
+
+    #[test]
+    fn what_is_typed_next_to_the_license_option_is_repeated_nowhere() {
+        for line in [
+            "build a b c --license reseller SECRETx",
+            "build a b c SECRETx --license reseller",
+            "build a b --license SECRETx --nope",
+            "build a b --license --SECRETx",
+            "build a b --license -SECRETx",
+            "build a b --license SECRETx --timeout SECRETx",
+            "build a b --license reseller --from-repo SECRETx",
+            "build a b --license x --license SECRETx",
+            "build a b --license SECRETx --warm-cache",
+            "build a --license SECRETx",
+            "build a b --licence=SECRETx",
+            "build a b --license-SECRETx",
+            "build a b --licenseSECRETx",
+            "build a b --LICENSE=SECRETx",
+            "build a b c -- --license=SECRETx",
+            "wp install a b --license=SECRETx",
+            "wp install a b --license SECRETx",
+        ] {
+            let (text, document) = everything_told(&words(line));
+            for told in [&text, &document] {
+                let told = told.to_lowercase();
+                assert!(!told.contains("secretx"), "{line}: {told}");
+                assert!(!told.contains("'-s'"), "{line}: {told}");
+            }
+            assert!(text.starts_with("error: "), "{line}: {text}");
+        }
+        // Quoted as one argument.
+        let mut args = words("");
+        args.push("build a b --license SECRETx".into());
+        let (text, document) = everything_told(&args);
+        assert!(!format!("{text}{document}").contains("SECRETx"));
+    }
+
+    #[test]
+    fn a_refusal_next_to_the_license_option_names_apvm_s_own_options() {
+        for (line, expected) in [
+            (
+                "build a b --license x --warm-cache",
+                "'--license <NAME>' cannot be used with '--warm-cache'",
+            ),
+            (
+                "build a --license x",
+                "required arguments were not provided:\n  <GIT_REF>",
+            ),
+            (
+                "build a b --license",
+                "a value is required for '--license <NAME>'",
+            ),
+            (
+                "wp install a b --license x",
+                "unexpected argument '--license' found",
+            ),
+            ("build a b --licence x", "'--license'"),
+        ] {
+            let (text, _) = everything_told(&words(line));
+            assert!(text.contains(expected), "{line}: {text}");
+        }
+    }
+
+    #[test]
+    fn only_the_license_option_and_what_starts_like_it_is_one() {
+        for arg in ["--license", "--LICENCE=x", "--license-key", "a --license x"] {
+            assert!(names_license_option(OsStr::new(arg)), "{arg}");
+        }
+        for arg in ["", "--", "--licens", "license", "-license", "x--license"] {
+            assert!(!names_license_option(OsStr::new(arg)), "{arg}");
         }
     }
 

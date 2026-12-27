@@ -156,6 +156,22 @@ impl LicenseArgs {
     }
 }
 
+/// The stored license called `name`, for a command that uses one
+/// (`apvm build --license`).
+///
+/// # Arguments
+///
+/// * `name` - As typed; it may be a key in the wrong place
+/// * `file` - The license file
+///
+/// # Errors
+///
+/// Those of [`LicenseStore::get`]: an unknown name (not repeated), a file
+/// that is refused or cannot be read.
+pub fn stored(name: &str, file: &Path) -> apvm_core::Result<License> {
+    Ok(LicenseStore::new(file).get(name)?)
+}
+
 /// The command's failure for the store's `error`.
 fn failure(error: LicenseError) -> Failure {
     Failure::command(error.into(), LICENSE_FAILED)

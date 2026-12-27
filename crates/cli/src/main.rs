@@ -101,7 +101,8 @@ enum Commands {
     /// A license is a name you choose, the email it was bought with, and its
     /// key. They are kept in ~/.apvm/licenses.json, or in the file APVM_LICENSES
     /// names, which only you can read. The key is asked for without showing it,
-    /// and apvm never prints it.
+    /// and apvm never prints it. `apvm build wp-rocket <GIT_REF> --license
+    /// <NAME>` puts one into the zip it delivers.
     License(LicenseArgs),
     /// Manage the SSH servers of the site inventory, and test SSH to them
     Server(ServerArgs),
@@ -414,11 +415,12 @@ async fn reply(
 ) -> std::result::Result<Reply, Failure> {
     let command = &cli.command;
     let inventory = || paths.inventory_file(inventory_io::env_override());
+    let licenses = || paths.licenses_file(license::env_override());
     let control_dir = paths.ssh_control_dir();
     match command {
         Commands::Build(args) => {
             let apvm = instance(command, paths).await?;
-            args.reply(&apvm, cli.verbose, console).await
+            args.reply(&apvm, &licenses(), cli.verbose, console).await
         }
         Commands::List => commands::list::reply(&instance(command, paths).await?.registry),
         Commands::Info(args) => args.reply(&instance(command, paths).await?.registry, console),
@@ -427,9 +429,7 @@ async fn reply(
             args.reply(&config.cache_dir, console)
         }
         Commands::Config(args) => args.reply(paths, console),
-        Commands::License(args) => {
-            args.reply(&paths.licenses_file(license::env_override()), console)
-        }
+        Commands::License(args) => args.reply(&licenses(), console),
         Commands::Server(args) => Ok(Reply::Printed(
             args.execute(&inventory(), control_dir).await,
         )),
@@ -478,9 +478,9 @@ async fn dispatch(cli: Cli, paths: &Paths) -> std::result::Result<(), CommandErr
 
     // License command only uses its file (APVM_LICENSES when set and not
     // empty, else ~/.apvm/licenses.json) — handle it early
+    let licenses = || paths.licenses_file(license::env_override());
     if let Commands::License(args) = &cli.command {
-        let file = paths.licenses_file(license::env_override());
-        return Ok(args.execute(&file)?);
+        return Ok(args.execute(&licenses())?);
     }
 
     // Update command has its own GitHub client — handle it early
@@ -530,7 +530,7 @@ async fn dispatch(cli: Cli, paths: &Paths) -> std::result::Result<(), CommandErr
     // Dispatch to the appropriate command
     match cli.command {
         Commands::Build(args) => {
-            args.execute(&apvm, cli.verbose).await?;
+            args.execute(&apvm, &licenses(), cli.verbose).await?;
         }
         Commands::List => {
             commands::list::execute(&apvm);

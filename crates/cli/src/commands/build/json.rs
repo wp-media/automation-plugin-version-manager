@@ -411,6 +411,7 @@ fn document(
 ///
 /// * `args` - The command
 /// * `apvm` - The apvm instance
+/// * `licenses` - The license file, read only for `--license`
 /// * `verbose` - `--verbose`
 /// * `ask` - Asks whether untrusted code may be built
 /// * `console` - The run's console
@@ -421,6 +422,7 @@ fn document(
 pub(super) async fn reply(
     args: &BuildArgs,
     apvm: &Apvm,
+    licenses: &Path,
     verbose: bool,
     ask: Ask<'_>,
     console: &mut Console<'_>,
@@ -430,7 +432,10 @@ pub(super) async fn reply(
         verbose,
         notes: Some(notes.clone()),
     };
-    let result = args.run(apvm, &view, ask).await;
+    let result = args.run(apvm, licenses, &view, ask).await;
+    if let Ok((_, output)) = &result {
+        view.warn_of_key(output);
+    }
     console.notices.extend(notes.take(result.is_ok()));
     match result {
         Ok((job, output)) => {

@@ -23,6 +23,7 @@
 // Each integration-test binary uses a different subset of these helpers.
 #![allow(dead_code)]
 
+pub mod rocket;
 pub mod terminal;
 
 use std::ffi::OsStr;
@@ -264,6 +265,24 @@ pub fn git_in(dir: &Path) -> Command {
         .env_remove("GIT_CONFIG_COUNT")
         .env_remove("GIT_CONFIG_PARAMETERS");
     git
+}
+
+/// Run `git <args>` in `repo`, at a fixed time and without this machine's
+/// settings, so that a commit is always the same.
+pub fn git(repo: &Path, args: &[&str]) {
+    let time = "2026-01-02T03:04:05Z";
+    let out = git_in(repo)
+        .args(args)
+        .env("GIT_DEFAULT_HASH", "sha1")
+        .env("GIT_AUTHOR_NAME", "T")
+        .env("GIT_AUTHOR_EMAIL", "t@example.test")
+        .env("GIT_AUTHOR_DATE", time)
+        .env("GIT_COMMITTER_NAME", "T")
+        .env("GIT_COMMITTER_EMAIL", "t@example.test")
+        .env("GIT_COMMITTER_DATE", time)
+        .output()
+        .expect("git runs");
+    assert_exit(&out, 0);
 }
 
 /// Write `input` to a child's stdin, treating a closed pipe as "not read".
