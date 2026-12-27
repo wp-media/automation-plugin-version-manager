@@ -53,8 +53,9 @@
 //! use WSL (Windows Subsystem for Linux). This mirrors the Rust
 //! `imagify_build_e2e` integration test, which is itself `#![cfg(unix)]`.
 //!
-//! A build in a container has that toolchain on every host. It takes one step
-//! more, before the script: without `roave/security-advisories` the plugin can be built
+//! A build in a container has that toolchain on every host. Before the script it
+//! removes old zips, as the hook does on the system, and edits `composer.json`:
+//! without `roave/security-advisories` the plugin can be built
 //! with its own lowest PHP.
 //!
 //! (WP Rocket, by contrast, reimplements its packaging natively in Rust and so
@@ -110,9 +111,19 @@ const ARTIFACT_SUBDIR: &str = "generatedpackages";
 /// Glob pattern for matching any versioned Imagify artifact inside
 /// [`ARTIFACT_SUBDIR`].
 ///
-/// Used by `pre_build_hook` to clean up artifacts from previous builds
-/// regardless of which version produced them.
+/// Used by `pre_build_hook` and, in a container, [`clean_artifacts`] to clean
+/// up artifacts from previous builds regardless of which version produced them.
 const ARTIFACT_GLOB: &str = "imagify-*.zip";
+
+/// The step that does in a container what `pre_build_hook` does on the system:
+/// it removes the zips the sources came with. The packaging script of v2.2.9 to
+/// v2.3.3 would add to such a zip instead of making a new one.
+fn clean_artifacts() -> BuildStep {
+    BuildStep::new(
+        "Cleaning previous artifacts",
+        format!("rm -f {ARTIFACT_SUBDIR}/{ARTIFACT_GLOB}"),
+    )
+}
 
 /// Development package that a build in a container leaves out: it conflicts
 /// with every PHP that is not its newest patch release, so Composer finds no
@@ -361,15 +372,16 @@ impl Builder for ImagifyBuilder {
         true
     }
 
-    /// The official script as on the system, after a step that makes it work
-    /// with the plugin's lowest PHP: `roave/security-advisories` prevents that.
+    /// The official script as on the system, after a step for the hook that is
+    /// not called in a container ([`pre_build_hook`](Self::pre_build_hook)) and
+    /// one that makes the script work with the plugin's lowest PHP: `roave/security-advisories` prevents that.
     fn container_commands(
         &self,
         context: &BuildContext,
         version: &str,
         variants: &[&str],
     ) -> Vec<BuildStep> {
-        let mut steps = vec![drop_blocked_package()];
+        let mut steps = vec![clean_artifacts(), drop_blocked_package()];
         steps.extend(self.build_commands(context, version, variants));
         steps
     }
@@ -707,7 +719,7 @@ mod tests {
     // =========================================================================
 
     #[test]
-    fn a_container_gets_one_step_before_the_same_script() {
+    fn a_container_gets_two_steps_before_the_same_script() {
         let context = BuildContext::new("/work/imagify".into(), "/work".into());
         let script = BuildStep::new(
             "Building Imagify plugin",
@@ -716,6 +728,10 @@ mod tests {
         assert_eq!(
             builder().container_commands(&context, "2.3.6", &["ignored"]),
             [
+                BuildStep::new(
+                    "Cleaning previous artifacts",
+                    "rm -f generatedpackages/imagify-*.zip",
+                ),
                 BuildStep::new(
                     "Preparing Composer",
                     r#"if grep -qsiE '"roave\\?/security-advisories"' composer.json; then "#
@@ -726,7 +742,7 @@ mod tests {
                 script.clone(),
             ]
         );
-        // On the system there is no such step.
+        // On the system there are no such steps.
         assert_eq!(builder().build_commands(&context, "2.3.6", &[]), [script]);
         assert_eq!(
             builder().container_artifacts(&context, "2.3.6", &["ignored"]),
@@ -736,6 +752,33 @@ mod tests {
                 glob: "imagify-2.3.6.zip".to_string(),
             }]
         );
+    }
+
+    /// Runs the real step in a shell: a zip of the sources must not be there
+    /// when the script makes its own.
+    #[test]
+    #[cfg(unix)]
+    fn a_container_build_starts_without_the_zips_of_the_sources() {
+        let (_ws, context) = test_context();
+        let clean = || {
+            let mut shell = std::process::Command::new("sh");
+            let step = &builder().container_commands(&context, "2.3.0", &[])[0];
+            shell.arg("-c").arg(&step.command);
+            shell.current_dir(context.repo_dir()).output().unwrap()
+        };
+        let out = clean();
+        assert!(out.status.success(), "no folder, no error: {out:?}");
+        assert!(out.stderr.is_empty(), "{out:?}");
+
+        let zips = ["2.3.0", "1.0"].map(|version| artifact_path(&context, version));
+        let other = context.repo_dir().join(ARTIFACT_SUBDIR).join("notes.txt");
+        for file in zips.iter().chain([&other]) {
+            std::fs::write(file, "old").unwrap();
+        }
+        assert!(clean().status.success());
+        assert!(zips.iter().all(|zip| !zip.exists()));
+        assert!(other.exists());
+        assert!(clean().status.success(), "nothing left, no error");
     }
 
     /// Runs the real step in a shell, with a stand-in for Composer.

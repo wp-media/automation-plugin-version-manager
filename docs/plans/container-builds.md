@@ -319,7 +319,7 @@ fn private_libraries(&self) -> &'static [PrivateLibrary] { &[] }                
 `context` must hold `/work/<repo>` and `/work`; the commands run in `/work/<repo>` and take their paths from it.
 
 - **WP Rocket:** the Unix commands on every host. Zip: `/work`, `wp-rocket-<version>.zip`.
-- **Imagify:** first a step that takes `roave/security-advisories` out of `require-dev` when `composer.json` names it (`Preparing Composer`; F4, F5), then the official script. Zip: `/work/<repo>/generatedpackages`, `imagify-<version>.zip`. A `composer.json` that Composer refuses fails in that step, with Composer's message. Imagify can thus be built from Windows too: `ensure_platform_supported` is asked only for system builds.
+- **Imagify:** first a step that removes `generatedpackages/imagify-*.zip` (the scripts of v2.2.9 to v2.3.3 would add to such a zip), then one that takes `roave/security-advisories` out of `require-dev` when `composer.json` names it (`Preparing Composer`; F4, F5), then the official script. Zip: `/work/<repo>/generatedpackages`, `imagify-<version>.zip`. A `composer.json` that Composer refuses fails in that step, with Composer's message. Imagify can thus be built from Windows too: `ensure_platform_supported` is asked only for system builds.
 - **BackWPup:** `false` until P7.2.
 - Hooks (`pre_build_hook`, `build_hook`, `post_build_hook`) are not called: they clean the host's tree or replace shell tools on Windows. CI compares container and host results (P6.1).
 

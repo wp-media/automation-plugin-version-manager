@@ -328,8 +328,8 @@ pub trait Builder: Send + Sync {
 ```
 
 No build uses the three container methods yet. WP Rocket and Imagify support a container, BackWPup does not yet.
-In a container WP Rocket runs its Unix commands on every host, and Imagify first drops the development package
-`roave/security-advisories` from `composer.json`: with it Composer finds no solution for the plugin's lowest PHP.
+In a container WP Rocket runs its Unix commands on every host, and Imagify first removes the zips its sources
+came with and drops the development package `roave/security-advisories` from `composer.json`: with it Composer finds no solution for the plugin's lowest PHP.
 
 Current implementations:
 

@@ -29,7 +29,8 @@
 //! 5. Clean up the temporary directory
 //!
 //! In a container the same steps run on every host, Windows included: 2 to 4 as
-//! the shell commands of a Unix build. 1 and 5 have nothing to do there.
+//! the shell commands of a Unix build. 1 and 5 have nothing to do there: the
+//! workspace is new and holds only the repository.
 //!
 //! # Variants
 //!
