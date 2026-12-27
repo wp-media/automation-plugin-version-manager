@@ -460,6 +460,7 @@ fn edit_without_a_change_is_refused_by_its_arguments() {
     let told = stderr(&out);
     let usage = "Usage: apvm license edit <NAME> <OPTION>…";
     assert!(told.contains(usage), "{told}");
+    assert!(told.contains("--email <EMAIL>|--name <NEW_NAME>"), "{told}");
 }
 
 #[test]
