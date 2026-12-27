@@ -103,7 +103,8 @@ enum Commands {
     /// key. They are kept in ~/.apvm/licenses.json, or in the file APVM_LICENSES
     /// names, which only you can read. The key is asked for without showing it,
     /// and apvm never prints it. `apvm build wp-rocket <GIT_REF> --license
-    /// <NAME>` puts one into the zip it delivers.
+    /// <NAME>` puts one into the zip it delivers, `apvm wp install … wp-rocket
+    /// <GIT_REF> --license <NAME>` into the plugin it installs on sites.
     License(LicenseArgs),
     /// Manage the SSH servers of the site inventory, and test SSH to them
     Server(ServerArgs),

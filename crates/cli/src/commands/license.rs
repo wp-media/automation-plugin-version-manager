@@ -161,8 +161,8 @@ impl LicenseArgs {
 pub type Typed = (&'static str, OsString);
 
 /// The stored license called `name`, for a command that uses one
-/// (`apvm build --license`). To be called before anything typed is used or
-/// shown.
+/// (`--license` of `apvm build` and `apvm wp install`). To be called before
+/// anything typed is used or shown.
 ///
 /// # Arguments
 ///
