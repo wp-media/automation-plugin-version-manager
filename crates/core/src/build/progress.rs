@@ -49,6 +49,8 @@ use std::path::PathBuf;
 
 use crate::git::ResolvedRef;
 
+use super::php::PhpDiffers;
+
 // =============================================================================
 // Progress Reporter Trait
 // =============================================================================
@@ -139,6 +141,7 @@ where
 /// PhaseStarted(WaitForBuild) → PhaseCompleted(WaitForBuild)   (only if it waits)
 /// PhaseStarted(Clone) → PhaseCompleted(Clone)
 /// PhaseStarted(Checkout) → PhaseCompleted(Checkout)
+/// SystemBuild                             (only if asked for, and only if it tells something)
 /// PhaseStarted(DependencyCheck) → PhaseCompleted(DependencyCheck)
 /// PhaseStarted(PreBuild) → PhaseCompleted(PreBuild)
 /// PhaseStarted(Build) →
@@ -209,6 +212,14 @@ pub enum BuildEvent {
     /// A non-fatal warning occurred during the build.
     Warning(String),
 
+    /// The build commands are about to run on this system, and there is
+    /// something to know about it.
+    ///
+    /// At most once per build, right before its first command: never when
+    /// everything comes from the cache or a release. Only for a request that
+    /// asks for it ([`BuildRequest::check_php`](crate::BuildRequest::check_php)).
+    SystemBuild(SystemBuild),
+
     /// The build completed successfully.
     BuildSucceeded {
         /// Paths to the produced artifacts.
@@ -220,6 +231,17 @@ pub enum BuildEvent {
         /// Human-readable reason for the failure.
         reason: String,
     },
+}
+
+/// What is to know about a build that runs on this system
+/// ([`BuildEvent::SystemBuild`]). It has facts only: the words are the
+/// consumer's.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SystemBuild {
+    /// The system's PHP is not the lowest one the plugin supports; `None`
+    /// when it is, or when one of them is not known.
+    pub php: Option<PhpDiffers>,
 }
 
 // =============================================================================

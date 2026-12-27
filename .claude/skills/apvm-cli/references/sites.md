@@ -1438,7 +1438,9 @@ PLUGINS group): the zips', then the build's.
   <yes|no>[ approval any][ local '<root>'[ +uncommitted]][ repo '<o/r>'][ build-timeout
   <T>][ build-step-timeout <T>][ license '<name>']` (a limit only when it is not the default,
   `<T>` as in `2 h`, `90 min`, `3 s`; typed text
-  quoted, a `'` inside written `'\''`, as for the zip's file), and a run that fails before its report (a refused plan, a
+  quoted, a `'` inside written `'\''`, as for the zip's file), `advice: This
+  system builds with PHP …` (or `advice: <plugin> supports PHP …`) when `apvm build`
+  would warn of the system's PHP (it is on stderr too; `--json`: notice `php_differs`), and a run that fails before its report (a refused plan, a
   failed build, no confirmation) ends its log with
   `failed: <code>: <message>` and prints `Log: <path>` on stderr. A
   private repository (BackWPup) needs a GitHub token (`GITHUB_TOKEN`,

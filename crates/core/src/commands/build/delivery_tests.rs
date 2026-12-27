@@ -54,6 +54,8 @@ pub(super) struct SourceBuilder {
     pub(super) plugin_zip: Option<PathBuf>,
     /// Whether it takes a license, as WP Rocket does.
     pub(super) license_file: bool,
+    /// The file with the plugin's headers.
+    pub(super) main_file: Option<&'static str>,
     /// The slug its plugin installs to, for installs.
     pub(super) slug: Option<&'static str>,
 }
@@ -70,6 +72,9 @@ impl Builder for SourceBuilder {
     }
     fn identity_files(&self) -> Vec<&'static str> {
         vec!["f"]
+    }
+    fn main_file(&self) -> Option<&'static str> {
+        self.main_file
     }
     fn setup_commands(&self) -> Vec<BuildStep> {
         let setup = self.setup.as_ref();

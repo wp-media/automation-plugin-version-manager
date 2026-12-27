@@ -92,6 +92,12 @@ pub struct BuildRequest {
     /// license, so it changes neither what is built nor what is reused.
     /// Default `None`.
     pub license: Option<License>,
+    /// Tell with a [`BuildEvent::SystemBuild`] when the build commands run with
+    /// another PHP than the lowest one the plugin supports. It never fails a
+    /// build. Asks `composer` for its PHP right before the first build command
+    /// (10 s at most), never for artifacts of the cache or a release. Default
+    /// `false`: nothing is asked or told.
+    pub check_php: bool,
 }
 
 impl BuildRequest {
@@ -115,6 +121,7 @@ impl BuildRequest {
             from_repo: None,
             limits: BuildLimits::default(),
             license: None,
+            check_php: false,
         }
     }
 
@@ -178,6 +185,14 @@ impl BuildRequest {
         self
     }
 
+    /// Tell when the system's PHP is not the plugin's lowest one. See
+    /// [`check_php`](Self::check_php).
+    #[must_use]
+    pub fn check_php(mut self, check_php: bool) -> Self {
+        self.check_php = check_php;
+        self
+    }
+
     /// Borrow the variants as `&str` slices for the builder API.
     pub(super) fn variant_refs(&self) -> Vec<&str> {
         self.variants.iter().map(String::as_str).collect()
@@ -230,6 +245,9 @@ pub struct WarmRequest {
     /// How long the warm may take, its cache write included (see
     /// [`BuildLimits`]). Default: 1 h, and 30 min for each step.
     pub limits: BuildLimits,
+    /// Tell when the system's PHP is not the lowest one the plugin supports
+    /// (as [`BuildRequest::check_php`]). Default `false`.
+    pub check_php: bool,
 }
 
 impl WarmRequest {
@@ -243,6 +261,7 @@ impl WarmRequest {
             variants: Vec::new(),
             fork_approval: ForkApproval::Deny,
             limits: BuildLimits::default(),
+            check_php: false,
         }
     }
 
@@ -277,6 +296,14 @@ impl WarmRequest {
         self
     }
 
+    /// Tell when the system's PHP is not the plugin's lowest one. See
+    /// [`check_php`](Self::check_php).
+    #[must_use]
+    pub fn check_php(mut self, check_php: bool) -> Self {
+        self.check_php = check_php;
+        self
+    }
+
     /// Lower a [`WarmRequest`] onto the [`BuildRequest`] the pipeline runs.
     ///
     /// The fields `WarmRequest` deliberately omits are filled with the only
@@ -290,7 +317,7 @@ impl WarmRequest {
     ///
     /// `fork_approval` carries over unchanged, though an untrusted fork PR
     /// warm is refused before the gate (such builds are never cached);
-    /// `limits` carries over too.
+    /// `limits` and `check_php` carry over too.
     pub(crate) fn into_build_request(self) -> BuildRequest {
         BuildRequest {
             project: self.project,
@@ -305,6 +332,7 @@ impl WarmRequest {
             limits: self.limits,
             // Nothing is delivered that could carry one.
             license: None,
+            check_php: self.check_php,
         }
     }
 }
@@ -2113,6 +2141,7 @@ impl<'a> BuildCommand<'a> {
                 strip_credentials: target.strips_credentials(&resolved),
                 step_limit: request.limits.step,
                 token: self.config.github_token.as_deref(),
+                check_php: request.check_php,
             };
             let keep = Delivery::KeepInWorkspace;
             let built = build_checked_out(&spec, &build_variant_strs, keep, reporter).await?;
@@ -2895,6 +2924,9 @@ impl<'a> BuildCommand<'a> {
 // Unix: the hermetic builds run `sh` commands against `file://` remotes.
 #[cfg(all(test, unix))]
 mod owner_trust_tests;
+
+#[cfg(all(test, unix))]
+mod php_tests;
 
 #[cfg(all(test, unix))]
 mod from_repo_tests;
@@ -3726,6 +3758,19 @@ mod tests {
         assert_eq!(lowered.limits, BuildLimits::default());
         let lowered = warm.limits(limits).into_build_request();
         assert_eq!(lowered.limits, limits, "a warm carries them over");
+    }
+
+    #[test]
+    fn requests_ask_about_the_php_only_when_told_to() {
+        let build = BuildRequest::new("p", "main", "/out");
+        assert!(!build.check_php);
+        assert!(build.check_php(true).check_php);
+        for asked in [false, true] {
+            let warm = WarmRequest::new("p", "main");
+            assert!(!warm.check_php);
+            let lowered = warm.check_php(asked).into_build_request();
+            assert_eq!(lowered.check_php, asked, "a warm carries it over");
+        }
     }
 
     #[test]

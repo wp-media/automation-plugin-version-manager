@@ -12,9 +12,22 @@ use crate::error::{Error, Result, timed_out_text};
 use crate::git::{redact_credentials, redact_credentials_in_tail};
 
 use super::BuildContext;
+use super::php::{PhpVersion, parse_printed};
 use super::plugins::{BuildArtifact, Builder, ToolDependency};
 use super::progress::{BuildEvent, BuildPhase, BuildStep, NullReporter, ProgressReporter};
 use super::result::{BuildResult, ProducedArtifact};
+
+/// Prints the PHP that Composer itself runs with, since Composer 2.7, whatever
+/// `php` on `PATH` is. Runs no plugin.
+const COMPOSER_VERSION: &str = "composer --version --no-ansi --no-plugins";
+
+/// Prints the version of the `php` on `PATH`. No quotes, which `cmd` would not
+/// pass on as they are.
+const PHP_VERSION: &str = "php --version";
+
+/// The longest time the two commands above take together: what they tell is not
+/// worth a longer wait.
+const PHP_ANSWER: Duration = Duration::from_secs(10);
 
 /// The most bytes kept of each stream of a command ([`BuildRunner::run`]): a
 /// script that prints without end must not fill apvm's memory.
@@ -293,6 +306,49 @@ impl<'r> BuildRunner<'r> {
         }
 
         Ok(build_output)
+    }
+
+    /// The PHP the build commands run with: Composer's own, else (Composer
+    /// older than 2.7 does not tell) the one of `php`.
+    ///
+    /// Asked the way a command [`run`](Self::run)s, but in the workspace above
+    /// the clone, so nothing of the code to build has a part in it. Takes 10 s
+    /// at most, or the [`step_limit`](Self::step_limit) if that is shorter.
+    ///
+    /// # Returns
+    ///
+    /// `None` without an answer: no Composer, one that fails or takes too
+    /// long, or neither tells. That is no error, as the build itself shows
+    /// what is wrong with its tools.
+    ///
+    /// # Panics
+    ///
+    /// Outside a Tokio runtime with time enabled.
+    pub async fn used_php(&self) -> Option<PhpVersion> {
+        let limit = self.step_limit.unwrap_or(PHP_ANSWER).min(PHP_ANSWER);
+        let answer = tokio::time::timeout(limit, Box::pin(self.ask_for_php())).await;
+        let php = answer.ok().flatten();
+        if php.is_none() {
+            tracing::debug!("The PHP of the build is not known: neither composer nor php told");
+        }
+        php
+    }
+
+    /// [`Self::used_php`], for as long as it takes.
+    async fn ask_for_php(&self) -> Option<PhpVersion> {
+        let workspace = self.context.workspace_dir();
+        let above = BuildRunner {
+            context: BuildContext::new(workspace.to_path_buf(), workspace.to_path_buf()),
+            reporter: &NullReporter,
+            removed_env: self.removed_env.clone(),
+            step_limit: None,
+            token: None,
+        };
+        let composer = above.run(COMPOSER_VERSION).await.ok()?;
+        if let Some(php) = printed_php(&composer) {
+            return Some(php);
+        }
+        printed_php(&above.run(PHP_VERSION).await.ok()?)
     }
 
     /// `text`, printed by a command, without the credentials of apvm's
@@ -632,6 +688,12 @@ impl<'r> BuildRunner<'r> {
     }
 }
 
+/// The PHP version `output` names, on stdout or, where Composer prints it, on
+/// stderr.
+fn printed_php(output: &BuildOutput) -> Option<PhpVersion> {
+    parse_printed(&output.stdout).or_else(|| parse_printed(&output.stderr))
+}
+
 /// The step reported while `tool`'s install commands run.
 ///
 /// # Arguments
@@ -662,6 +724,9 @@ fn install_problem(error: &Error) -> String {
         error => error.to_string(),
     }
 }
+
+#[cfg(all(test, unix))]
+mod php_tests;
 
 // The runner shells out through `sh -c`, so these tests are Unix-gated (the
 // same assumption the git and end-to-end cache tests make).
@@ -1500,7 +1565,7 @@ mod tests {
 /// `without_env` against variables the process really inherits, on every
 /// platform (the module above is Unix-only).
 #[cfg(test)]
-mod env_tests {
+pub(crate) mod env_tests {
     use tempfile::TempDir;
 
     use super::*;
@@ -1508,7 +1573,7 @@ mod env_tests {
 
     /// Set (to `1`) only in the child process that a test re-runs itself in
     /// ([`in_child_with_credentials`]).
-    const CHILD_ENV: &str = "APVM_TEST_RUNNER_ENV_CHILD";
+    pub(crate) const CHILD_ENV: &str = "APVM_TEST_RUNNER_ENV_CHILD";
 
     /// The value the child gets for credential variable `name`.
     fn fake_value(name: &str) -> String {
@@ -1525,19 +1590,28 @@ mod env_tests {
         rerun_with_env(name, CREDENTIAL_ENV_VARS.map(|var| (var, fake_value(var))));
     }
 
-    /// Setting env vars in this (multi-threaded) test process is unsound, so
-    /// a test of this module re-runs itself as a child of the test binary,
-    /// and the child, which finds [`CHILD_ENV`] set, does the checks.
-    ///
-    /// # Arguments
-    ///
-    /// * `name` - The test
-    /// * `env` - The variables the child gets
+    /// [`rerun`] the test `name` of this module.
     fn rerun_with_env<V: AsRef<std::ffi::OsStr>>(
         name: &str,
         env: impl IntoIterator<Item = (&'static str, V)>,
     ) {
-        let module = module_path!();
+        rerun(module_path!(), name, env);
+    }
+
+    /// Setting env vars in this (multi-threaded) test process is unsound, so
+    /// a test re-runs itself as a child of the test binary, and the child,
+    /// which finds [`CHILD_ENV`] set, does the checks.
+    ///
+    /// # Arguments
+    ///
+    /// * `module` - The test's `module_path!()`
+    /// * `name` - The test
+    /// * `env` - The variables the child gets
+    pub(crate) fn rerun<V: AsRef<std::ffi::OsStr>>(
+        module: &str,
+        name: &str,
+        env: impl IntoIterator<Item = (&'static str, V)>,
+    ) {
         let module = module.split_once("::").map_or(module, |(_, rest)| rest);
         let name = format!("{module}::{name}");
         let mut child = std::process::Command::new(std::env::current_exe().unwrap());

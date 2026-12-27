@@ -193,6 +193,10 @@ impl Builder for WpRocketBuilder {
         vec![PLUGIN_FILE]
     }
 
+    fn main_file(&self) -> Option<&'static str> {
+        Some(PLUGIN_FILE)
+    }
+
     /// Rewrite the requested version into `wp-rocket.php` before packaging.
     ///
     /// Overrides both the `Version:` header and the `WP_ROCKET_VERSION` runtime

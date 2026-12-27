@@ -44,6 +44,7 @@ use apvm_sites::ops::report::Report;
 use apvm_sites::{SiteReporter, Targets, printable};
 
 use super::json::{BuildRecord, CacheUse, Finished, without_directory};
+use crate::commands::build::advice;
 use crate::commands::build::approval::{self, Ask};
 use crate::commands::build::json::BuildNotes;
 use crate::commands::build::{
@@ -101,7 +102,8 @@ pub trait Packager {
     fn bind(built: &Self::Built, plan: BatchPlan<Unbound>) -> Result<BatchPlan<Bound>, Failure>;
 
     /// Take the run log lines [`Self::make`] produced (an approval given
-    /// at the prompt), whether it built or failed; none by default.
+    /// at the prompt, what was told about this system), whether it built or
+    /// failed; none by default.
     fn take_log_notes(&self) -> Vec<String> {
         Vec::new()
     }
@@ -315,15 +317,18 @@ impl ApvmPackager {
         approval: ForkApproval,
         show_reference: bool,
     ) -> apvm_core::Result<BuiltPackages> {
-        let request = self.request.clone().fork_approval(approval);
+        let request = self.request.clone().fork_approval(approval).check_php(true);
         let shown = move |event: &BuildEvent| shows_event(show_reference, event);
         let suffix = reference_suffix(&self.request);
         let told = self.told.clone();
+        let plugin = self.request.project.clone();
         if self.verbose {
             let reporter = ClosureReporter::new(move |event: &BuildEvent| {
                 if shown(event) {
                     told.keep(event, &suffix);
                     verbose_event(event, &suffix);
+                    let show = |warning: &BuildEvent| verbose_event(warning, "");
+                    advice::tell(&plugin, event, Some(&told), &show);
                 }
             });
             return apvm.build_package(request, &reporter).await;
@@ -337,6 +342,8 @@ impl ApvmPackager {
                 if shown(event) {
                     told.keep(event, &suffix);
                     spinner_event(&sp, event, &reference);
+                    let show = |warning: &BuildEvent| spinner_event(&sp, warning, &|_| {});
+                    advice::tell(&plugin, event, Some(&told), &show);
                 }
             }
         });
@@ -433,9 +440,13 @@ impl Packager for ApvmPackager {
             &note,
             |approval, first| self.attempt(&apvm, approval, first),
         )
-        .await
+        .await;
+        // Logged whether it built or failed.
+        self.notes
+            .borrow_mut()
+            .extend(advice::log_lines(&self.told));
         // The text output keeps the library's own words.
-        .map_err(|failure| match self.json {
+        let built = built.map_err(|failure| match self.json {
             true => without_directory(failure),
             false => failure,
         })?;
