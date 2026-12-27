@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use clap::CommandFactory;
 
+use super::edit::Meanwhile;
 use super::*;
 use crate::status::warn_line;
 
@@ -285,6 +286,62 @@ fn a_license_made_the_default_during_the_question_is_told_as_such() {
     });
     let was_default = Some(true);
     assert!(matches!(outcome, Ok(Outcome::Removed { was_default: it, .. }) if it == was_default));
+}
+
+/// What `line` did and what it told on stderr, when another apvm does `change`
+/// while the key is asked for.
+fn told_while(home: &Home, line: &str, change: Change<'_>) -> (Outcome, String) {
+    let store = store(home);
+    let mut input = Meanwhile { store, change };
+    let mut recorder = Recorder::new();
+    let outcome = recorder.run(None, |console| {
+        parsed(line).run(&home.file(), &mut input, console)
+    });
+    (outcome.expect(line), recorder.err)
+}
+
+/// The commands that ask for a key.
+const ASKING: [&str; 2] = [
+    "edit reseller --new-key",
+    "add reseller --replace --email qa@example.test",
+];
+
+#[test]
+fn edit_tells_the_default_as_it_is_after_the_question() {
+    let set = |store: &LicenseStore| assert!(store.set_default("reseller").expect("set"));
+    let clear = |store: &LicenseStore| assert!(store.clear_default().expect("cleared"));
+    let changes: [(Home, Change<'_>, bool); 2] = [
+        (Home::with_one(), &set, true),
+        (with_default(), &clear, false),
+    ];
+    for (home, change, expected) in changes {
+        let (outcome, err) = told_while(&home, ASKING[0], change);
+        let Outcome::Edited { is_default, .. } = outcome else {
+            panic!("not edited: {outcome:?}");
+        };
+        assert_eq!(is_default, Some(expected));
+        assert_eq!(err, "");
+    }
+}
+
+#[test]
+fn a_default_spoiled_or_repaired_during_the_question_is_told_as_it_is_after_it() {
+    let spoil = |store: &LicenseStore| {
+        let file = store.path().with_file_name("licenses.json.default");
+        fs::write(file, "broken").expect("written");
+    };
+    let repair = |store: &LicenseStore| assert!(store.set_default("reseller").expect("set"));
+    for line in ASKING {
+        let home = with_default();
+        let (_, err) = told_while(&home, line, &spoil);
+        let start = "the default license cannot be used: ";
+        assert!(err.contains(start), "{line}: {err}");
+        for home in [with_broken(), with_leftover()] {
+            let (_, err) = told_while(&home, line, &repair);
+            assert_eq!(err, "", "{line}");
+            assert_eq!(default_of(&home).as_deref(), Some("reseller"));
+        }
+    }
 }
 
 /// Commands that look at or change the licenses of [`with_default`], with the

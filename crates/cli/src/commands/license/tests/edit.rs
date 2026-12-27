@@ -6,16 +6,16 @@ use super::*;
 
 /// What [`Input`] answers while another apvm changes the licenses: the key is
 /// typed after `change`.
-struct Meanwhile<'a> {
+pub(super) struct Meanwhile<'a> {
     /// The license file.
-    store: LicenseStore,
+    pub(super) store: LicenseStore,
     /// What the other apvm does.
-    change: Change<'a>,
+    pub(super) change: Change<'a>,
 }
 
 impl Input for Meanwhile<'_> {
     fn ask_email(&mut self) -> io::Result<Option<String>> {
-        panic!("`edit` never asks for the email");
+        panic!("the email is given, or not needed");
     }
 
     fn ask_key(&mut self) -> io::Result<Option<String>> {
