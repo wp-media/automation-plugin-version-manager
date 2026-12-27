@@ -1,18 +1,34 @@
 //! # apvm-container
 //!
 //! What apvm needs to run a plugin's build commands in a container. It knows
-//! containers, not plugins. So far:
+//! containers, not plugins:
 //!
 //! - [`Php`]: the PHP versions a build container can have, each with the
 //!   pinned official image its PHP comes from.
 //! - [`inside_container`]: whether apvm itself runs in a container, where it
 //!   must not start another one.
+//! - [`Engine`]: Docker or Podman, found and asked whether it can be used;
+//!   the one way to run its program. [`presence()`] is the quick question for
+//!   advice.
+//! - [`held::Held`]: a container that is gone when apvm is.
+//! - [`Error`]: every reason why there is no container build, with its text.
+//!   What others say in it is a [`shown::Shown`], safe to print.
 //!
-//! No other crate uses it yet.
+//! No other crate uses it yet, and [`image`] and [`run`] are still empty.
 
+pub mod engine;
+pub mod error;
+pub mod held;
+pub mod image;
 mod inside;
 mod php;
+pub mod run;
+pub mod shown;
+#[cfg(all(unix, any(test, feature = "test-support")))]
+pub mod test_support;
 
+pub use engine::{Engine, Kind, Presence, presence};
+pub use error::{Error, Result};
 pub use inside::inside_container;
 pub use php::Php;
 

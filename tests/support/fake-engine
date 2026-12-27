@@ -1,0 +1,89 @@
+#!/bin/sh
+#
+# fake-engine — a stand-in for `docker` and `podman` in apvm's tests
+# (docs/plans/container-builds.md §6): it starts no container. Link it under
+# one of these names into a folder of PATH.
+#
+# Everything lives in a folder beside the link, `docker.d` for `docker`:
+#
+#   calls/<n>/args   the arguments of the n-th call, each ended by a NUL
+#   calls/<n>/env    its environment, as `env` prints it
+#   calls/<n>/ended  there once a `hold` read its stdin to the end
+#   answers/<call>   how it answers: a piece of shell script, which has the
+#                    call's arguments ("$@") and its folder ($CALL). <call> is
+#                    the first argument, with the second for the groups
+#                    `context`, `container`, `image` and `system`: `ps`,
+#                    `--version`, `image-inspect`
+#   answers/<call>.<k>  the same, for the k-th such call only
+#   forbidden        if there, or with FORBIDDEN=1 in the environment, every
+#                    call fails (status 97). It is still recorded: a test
+#                    that wants no call checks that `calls` is empty.
+#
+# Without an answer: `--version`, `context inspect` and `ps` answer as a
+# healthy engine, `run` holds, everything else fails with status 125.
+#
+# For answers: `hold WORD` prints WORD and reads stdin to its end, as the first
+# process of apvm's containers does.
+
+set -eu
+
+fail() {
+	echo "fake-engine: $1" >&2
+	exit "$2"
+}
+
+# Make the first of DIR/1, DIR/2, … that is not there, and print its number:
+# calls at the same time each get their own.
+numbered() {
+	mkdir -p "$1"
+	number=1
+	until mkdir "$1/$number" 2>/dev/null; do
+		[ -d "$1/$number" ] || fail "cannot write to $1" 96
+		number=$((number + 1))
+	done
+	echo "$number"
+}
+
+hold() {
+	echo "$1"
+	cat >/dev/null
+	: >"$CALL/ended"
+}
+
+state=$0.d
+CALL=$state/calls/$(numbered "$state/calls")
+env >"$CALL/env"
+# Last, and at once: a test that sees it sees all of the call
+for arg; do printf '%s\000' "$arg"; done >"$CALL/args.part"
+mv "$CALL/args.part" "$CALL/args"
+
+if [ "${FORBIDDEN:-}" = 1 ] || [ -e "$state/forbidden" ]; then
+	fail "this test forbids calls of an engine: $*" 97
+fi
+
+name=${1:-}
+case $name in
+context | container | image | system) name=$name-${2:-} ;;
+esac
+number=$(numbered "$state/count/$name")
+
+for answer in "$state/answers/$name.$number" "$state/answers/$name"; do
+	if [ -e "$answer" ]; then
+		# shellcheck source=/dev/null
+		. "$answer"
+		exit 0
+	fi
+done
+
+case $name in
+--version)
+	case ${0##*/} in
+	podman) echo 'podman version 5.4.2' ;;
+	*) echo 'Docker version 29.10.2, build 57d3ebd' ;;
+	esac
+	;;
+context-inspect) echo 'default unix:///var/run/docker.sock' ;;
+ps) ;;
+run) hold ready ;;
+*) fail "no answer for: $*" 125 ;;
+esac

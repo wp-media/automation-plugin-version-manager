@@ -1,0 +1,445 @@
+//! A container that lives as long as apvm holds its stdin.
+//!
+//! Its first process reads stdin and ends with it. The pipe closes when apvm
+//! lets go of it, is stopped or is killed, so no clean-up has to run for the
+//! container to be gone: the engine removes it (`--rm`), with its volumes.
+//!
+//! ```text
+//! start ── the process printed its word ──▶ held ── finish, drop ──▶ gone
+//!   └─ it ended, or took too long ─▶ Error::Start   └─ ended by itself ─┘
+//! ```
+//!
+//! `run` creates the container, then starts it. Its program stopped in
+//! between leaves a container that nobody starts or removes, or one that runs
+//! on for good (both seen in tests). So a start that is given up is not killed
+//! at once ([`Held::start`]), and a Ctrl-C does not reach the program: apvm's
+//! end closes the pipe, which is enough. What is killed all the same at that
+//! moment, as by `process.exit()` in Node.js, may leave such a container.
+
+use std::hash::{BuildHasher, Hasher, RandomState};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use apvm_process::Running;
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::{ChildStderr, ChildStdin, ChildStdout, Command};
+use tokio::time::timeout;
+
+use crate::engine::Engine;
+use crate::error::{Error, Result};
+use crate::shown::Shown;
+
+/// The label of every container apvm starts.
+pub const LABEL: &str = "dev.apvm.container=1";
+
+/// How long [`Held::finish`] waits for the container's end, and how long a
+/// start that was given up may take to undo itself.
+const FINISH_LIMIT: Duration = Duration::from_secs(10);
+
+/// How long output is still read after the engine's program ended: something
+/// it left behind may hold the pipe open.
+const SETTLE: Duration = Duration::from_secs(2);
+
+/// How much is read at once.
+const PIECE: usize = 4 * 1024;
+
+/// How much is kept of a line, and of the engine's messages.
+const KEPT: usize = 16 * 1024;
+
+/// How a container's first process ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Exit {
+    /// Its exit status; `None` if it is not known.
+    pub code: Option<i32>,
+    /// The last line it printed that is not blank.
+    pub last_line: Shown,
+}
+
+/// A running container. Dropped, it ends: the engine's program is killed and
+/// the container's stdin closes.
+#[derive(Debug)]
+pub struct Held {
+    /// The engine's `run`. First, so that it is killed before its pipes close
+    /// (see [`apvm_process::spawn`]).
+    running: Running,
+    /// What keeps the container alive.
+    stdin: Option<ChildStdin>,
+    /// What `run` prints.
+    printed: Printed,
+    /// How it ended, once it did; within, its exit status if known.
+    ended: Option<Option<i32>>,
+    /// The engine it runs in.
+    engine: Engine,
+    /// Its name.
+    name: String,
+}
+
+impl Held {
+    /// Starts a container and waits until its first process is ready.
+    ///
+    /// It gets a name of its own, [`LABEL`], no more rights than others even
+    /// if the engine's settings say so (`--privileged=false`), and is removed
+    /// with its volumes when it ends. Its image must be there: nothing is
+    /// downloaded.
+    ///
+    /// # Arguments
+    ///
+    /// * `engine` - The engine
+    /// * `purpose` - What it is for, a part of its name: `build` gives
+    ///   `apvm-build-<process id>-<random>`
+    /// * `args` - The other options of `run`, the image, and the command,
+    ///   which must end when its stdin does
+    /// * `ready` - The line the command prints when it is ready
+    /// * `wait` - How long that may take
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Start`] when the engine refuses, or the command ends or stays
+    /// silent instead.
+    ///
+    /// Then, and when the future is dropped, stdin closes at once, and the
+    /// engine's program has 10 s in the background to start and remove the
+    /// container before it is killed. It is killed sooner with the runtime or
+    /// the caller's [`ProcessScope`](apvm_process::ProcessScope).
+    pub async fn start(
+        engine: &Engine,
+        purpose: &str,
+        args: &[String],
+        ready: &str,
+        wait: Duration,
+    ) -> Result<Self> {
+        let failed = |detail| Error::Start {
+            engine: engine.kind(),
+            detail,
+        };
+        let name = unique_name(purpose);
+        let mut command = engine.command();
+        command
+            .args(["run", "-i", "--rm", "--pull=never", "--privileged=false"])
+            .args(["--name", &name, "--label", LABEL])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        shield_from_interrupt(&mut command);
+        let (pipes, running) =
+            apvm_process::spawn(&mut command).map_err(|e| failed(Shown::text(&e.to_string())))?;
+        let mut starting = Starting(Some(Self {
+            running,
+            stdin: pipes.stdin,
+            printed: Printed::new(pipes.stdout, pipes.stderr, ready),
+            ended: None,
+            engine: engine.clone(),
+            name,
+        }));
+        if let Some(held) = &mut starting.0 {
+            held.ready_within(wait).await.map_err(failed)?;
+        }
+        // Always there: nothing else but its drop takes it
+        starting
+            .0
+            .take()
+            .ok_or_else(|| failed(Shown::text("given up")))
+    }
+
+    /// Its name, for the engine's other commands.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// A command that runs `command` in the container, to be run with a
+    /// function of `apvm-process`. Killing it does not stop what it runs in
+    /// there: only the container's end does.
+    ///
+    /// # Arguments
+    ///
+    /// * `options` - Options of the engine's `exec`: `-i` to feed it, the
+    ///   user, the folder
+    /// * `command` - The program and its arguments
+    #[must_use]
+    pub fn exec(&self, options: &[&str], command: &[&str]) -> Command {
+        let mut exec = self.engine.command();
+        exec.arg("exec").args(options).arg(&self.name).args(command);
+        exec
+    }
+
+    /// Waits for the container to end by itself. Asked again, it gives the
+    /// same answer; given up, it loses nothing.
+    ///
+    /// # Arguments
+    ///
+    /// * `wait` - How long
+    ///
+    /// # Returns
+    ///
+    /// How it ended; `None` if it still runs.
+    pub async fn ended(&mut self, wait: Duration) -> Option<Exit> {
+        // Too late or not: what matters is whether it ended
+        let _ = timeout(wait, self.end()).await;
+        let code = self.ended?;
+        self.settle().await;
+        Some(Exit {
+            code,
+            last_line: self.printed.last_line(),
+        })
+    }
+
+    /// Ends the container and waits until it is gone, at most 10 s.
+    pub async fn finish(mut self) {
+        self.stdin = None;
+        let _ = timeout(FINISH_LIMIT, self.end()).await;
+    }
+
+    /// Waits until it is ready.
+    ///
+    /// # Arguments
+    ///
+    /// * `wait` - How long that may take
+    ///
+    /// # Errors
+    ///
+    /// Why it is not.
+    async fn ready_within(&mut self, wait: Duration) -> std::result::Result<(), Shown> {
+        match timeout(wait, self.is_ready()).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(self.why_it_ended()),
+            Err(_) => {
+                let late = format!("it was not ready within {} s", wait.as_secs());
+                let said = [late.as_bytes(), &self.printed.messages].join(&b'\n');
+                Err(Shown::text(&String::from_utf8_lossy(&said)))
+            }
+        }
+    }
+
+    /// Waits until the first process printed its word.
+    ///
+    /// # Returns
+    ///
+    /// `false` if it ended without it.
+    async fn is_ready(&mut self) -> bool {
+        while !self.printed.ready && self.ended.is_none() {
+            self.next().await;
+        }
+        if !self.printed.ready {
+            self.settle().await;
+        }
+        self.printed.ready
+    }
+
+    /// Waits until the engine's program ended.
+    async fn end(&mut self) {
+        while self.ended.is_none() {
+            self.next().await;
+        }
+    }
+
+    /// Reads what is left of the output of a program that ended.
+    async fn settle(&mut self) {
+        let rest = async {
+            while self.printed.is_open() {
+                self.printed.read().await;
+            }
+        };
+        let _ = timeout(SETTLE, rest).await;
+    }
+
+    /// Waits for the next thing to happen: output, which must be read or the
+    /// container would block one day, or the end. Loses nothing when dropped.
+    async fn next(&mut self) {
+        tokio::select! {
+            () = self.printed.read(), if self.printed.is_open() => {}
+            ended = self.running.wait() => {
+                self.ended = Some(ended.ok().and_then(|status| status.code()));
+            }
+        }
+    }
+
+    /// Why it ended before it was ready: the engine's messages, else the last
+    /// line of its first process, else its exit status.
+    fn why_it_ended(&self) -> Shown {
+        let messages = Shown::text(&String::from_utf8_lossy(&self.printed.messages));
+        [messages, self.printed.last_line()]
+            .into_iter()
+            .find(|said| !said.as_str().is_empty())
+            .unwrap_or_else(|| {
+                let code = self.ended.flatten();
+                let code = code.map_or("unknown".to_string(), |code| code.to_string());
+                Shown::text(&format!("it ended at once (exit status {code})"))
+            })
+    }
+}
+
+/// A container that is not ready yet. Dropped, it is let go of but not killed:
+/// it goes on in the background until it is gone, 10 s at most.
+struct Starting(Option<Held>);
+
+impl Drop for Starting {
+    /// Without a runtime there is no background: then it is killed.
+    fn drop(&mut self) {
+        if let Some(held) = self.0.take()
+            && held.ended.is_none()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(held.finish());
+        }
+    }
+}
+
+/// What the engine's `run` prints: the container's stdout as lines, of which
+/// only the last one is kept, and the end of the messages.
+#[derive(Debug)]
+struct Printed {
+    /// The container's stdout, until it ends.
+    stdout: Option<ChildStdout>,
+    /// The engine's and the container's messages, until they end.
+    stderr: Option<ChildStderr>,
+    /// The line that says it is ready.
+    word: String,
+    /// Whether that line was printed.
+    ready: bool,
+    /// The last whole line that is not blank.
+    line: Vec<u8>,
+    /// What came after it.
+    partial: Vec<u8>,
+    /// The end of stderr.
+    messages: Vec<u8>,
+}
+
+impl Printed {
+    /// Nothing read yet.
+    ///
+    /// # Arguments
+    ///
+    /// * `stdout`, `stderr` - The program's pipes
+    /// * `word` - The line that says it is ready
+    fn new(stdout: Option<ChildStdout>, stderr: Option<ChildStderr>, word: &str) -> Self {
+        Self {
+            stdout,
+            stderr,
+            word: word.to_string(),
+            ready: false,
+            line: Vec::new(),
+            partial: Vec::new(),
+            messages: Vec::new(),
+        }
+    }
+
+    /// Whether more may come.
+    fn is_open(&self) -> bool {
+        self.stdout.is_some() || self.stderr.is_some()
+    }
+
+    /// Waits for the next piece of either stream; forever if both ended.
+    /// Loses nothing when dropped.
+    async fn read(&mut self) {
+        let (mut out, mut err) = ([0; PIECE], [0; PIECE]);
+        tokio::select! {
+            read = next_piece(&mut self.stdout, &mut out) => self.take(&out[..read]),
+            read = next_piece(&mut self.stderr, &mut err) => {
+                self.messages.extend(&err[..read]);
+                let excess = self.messages.len().saturating_sub(KEPT);
+                self.messages.drain(..excess);
+            }
+        }
+    }
+
+    /// Takes a piece of stdout.
+    fn take(&mut self, piece: &[u8]) {
+        for &byte in piece {
+            if byte == b'\n' {
+                self.end_line();
+            } else if self.partial.len() < KEPT {
+                self.partial.push(byte);
+            }
+        }
+    }
+
+    /// Ends the current line.
+    fn end_line(&mut self) {
+        let line = std::mem::take(&mut self.partial);
+        let text = line.trim_ascii();
+        self.ready |= text == self.word.as_bytes();
+        if !text.is_empty() {
+            self.line = line;
+        }
+    }
+
+    /// The last line that is not blank, whole or not.
+    fn last_line(&self) -> Shown {
+        let partial = Shown::line(&String::from_utf8_lossy(&self.partial));
+        if partial.as_str().is_empty() {
+            Shown::line(&String::from_utf8_lossy(&self.line))
+        } else {
+            partial
+        }
+    }
+}
+
+/// Reads the next piece of a stream, and lets go of one that ended or cannot
+/// be read. Loses nothing when dropped.
+///
+/// # Arguments
+///
+/// * `stream` - The stream; `None` once it ended: then this waits forever
+/// * `piece` - Where the bytes go
+///
+/// # Returns
+///
+/// How many bytes came: 0 at the end.
+async fn next_piece(stream: &mut Option<impl AsyncRead + Unpin>, piece: &mut [u8]) -> usize {
+    let Some(open) = stream else {
+        return std::future::pending().await;
+    };
+    let read = open.read(piece).await.unwrap_or(0);
+    if read == 0 {
+        *stream = None;
+    }
+    read
+}
+
+/// Keeps a terminal's Ctrl-C from a command: it ends apvm, and the closed pipe
+/// then ends the container. A process group of its own is still part of the
+/// tree that apvm kills.
+///
+/// # Arguments
+///
+/// * `command` - The engine's `run`
+fn shield_from_interrupt(command: &mut Command) {
+    #[cfg(unix)]
+    command.process_group(0);
+    #[cfg(windows)]
+    {
+        /// `CREATE_NEW_PROCESS_GROUP`: also turns Ctrl-C off for it.
+        const NEW_GROUP: u32 = 0x0000_0200;
+        command.creation_flags(NEW_GROUP);
+    }
+}
+
+/// A name no other container has: `apvm-<purpose>-<process id>-<8 random
+/// hexadecimal digits>`.
+///
+/// # Arguments
+///
+/// * `purpose` - What the container is for
+fn unique_name(purpose: &str) -> String {
+    format!("apvm-{purpose}-{}-{:08x}", std::process::id(), random_u32())
+}
+
+/// 32 random bits: a fresh [`RandomState`], keyed from the system's random
+/// source, over a counter, the clock and the process id. As `apvm-sites`
+/// makes its nonces.
+fn random_u32() -> u32 {
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(CALLS.fetch_add(1, Ordering::Relaxed));
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    hasher.write_u128(since.map_or(0, |since| since.as_nanos()));
+    hasher.write_u32(std::process::id());
+    // The upper half: which one does not matter
+    (hasher.finish() >> 32) as u32
+}
+
+#[cfg(all(test, unix))]
+mod tests;
