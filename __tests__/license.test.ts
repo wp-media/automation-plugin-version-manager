@@ -101,7 +101,7 @@ describe('a license that cannot be used', () => {
 
   /** The refusal of a stored key in `argument`, which it names and does not quote. */
   const keyIn = (argument: string): string =>
-    `${argument} contains a stored license key, which is not repeated here: a license is given by its name, and its key only to 'apvm license add'. If the value is meant as it is, pass it another way: a commit or pull request instead of a branch, another directory`;
+    `${argument} contains a stored license key, which is not repeated here: a license is given by its name, and its key only to 'apvm license add'. If the value is meant as it is, pass it another way (a commit instead of a branch, a group instead of a site) or rename it`;
 
   /** Options of either call that hold a key, and the option the refusal names. */
   const typedKeys: [string, Partial<BuildOptions>][] = [

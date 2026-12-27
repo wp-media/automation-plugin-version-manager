@@ -352,6 +352,6 @@ fn a_key_typed_in_the_wrong_place_is_refused_with_what_to_do() {
         error.to_string(),
         "--ver contains a stored license key, which is not repeated here: a license is given \
          by its name, and its key only to 'apvm license add'. If the value is meant as it is, \
-         pass it another way: a commit or pull request instead of a branch, another directory"
+         pass it another way (a commit instead of a branch, a group instead of a site) or rename it"
     );
 }
