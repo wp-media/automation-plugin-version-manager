@@ -19,6 +19,7 @@ pub use apvm_sites::{FamilyTraits, VariantMarker};
 
 use crate::Result;
 use crate::error::Error;
+use crate::license::{License, LicenseFile};
 
 use super::BuildContext;
 use super::progress::{BuildStep, ProgressReporter};
@@ -750,6 +751,27 @@ pub trait Builder: Send + Sync {
     ///
     /// Returns `None`: not a family.
     fn family_traits(&self) -> Option<FamilyTraits> {
+        None
+    }
+
+    // =========================================================================
+    // License
+    // =========================================================================
+
+    /// The file that carries `license`, for the plugin's root folder in the
+    /// zip. It is only for the delivered copy: the build and the cache never
+    /// get it. Callers ask
+    /// [`ProjectRegistry::license_file`](crate::projects::ProjectRegistry::license_file),
+    /// which turns `None` into an error.
+    ///
+    /// # Arguments
+    ///
+    /// * `license` - The license to write; the file holds its key
+    ///
+    /// # Default
+    ///
+    /// Returns `None`: the plugin takes no license.
+    fn license_file(&self, _license: &License) -> Option<LicenseFile> {
         None
     }
 

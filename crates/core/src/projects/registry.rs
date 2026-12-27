@@ -7,6 +7,7 @@ use apvm_sites::PluginHints;
 use super::hints;
 use crate::build::plugins::{BackWPupBuilder, Builder, ImagifyBuilder, WpRocketBuilder};
 use crate::error::{Error, Result};
+use crate::license::{License, LicenseError, LicenseFile};
 
 pub const DEFAULT_BRANCH_NAME: &str = "develop";
 
@@ -179,6 +180,28 @@ impl ProjectRegistry {
             .find(|project| project.plugin_slugs().contains(&slug))
     }
 
+    /// The file that puts `license` into `project`'s plugin: the one check of
+    /// whether a project takes a license, for every front end. No I/O.
+    ///
+    /// # Arguments
+    ///
+    /// * `project` - The project's name
+    /// * `license` - The license; the returned file holds its key
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::ProjectNotFound`] for an unknown project;
+    /// - [`Error::License`] ([`LicenseError::NotSupported`]) for one whose
+    ///   plugin takes no license.
+    pub fn license_file(&self, project: &str, license: &License) -> Result<LicenseFile> {
+        let project = self.get(project)?;
+        let file = project.builder.license_file(license);
+        file.ok_or_else(|| {
+            let project = project.name.clone();
+            LicenseError::NotSupported { project }.into()
+        })
+    }
+
     /// Every registered project, in name order (the map's own order is
     /// unspecified).
     fn by_name(&self) -> Vec<&Project> {
@@ -299,6 +322,36 @@ mod tests {
 
         let err_string = result.err().unwrap().to_string();
         assert!(err_string.contains("nonexistent"));
+    }
+
+    #[test]
+    fn only_wp_rocket_takes_a_license() {
+        let registry = ProjectRegistry::with_known_projects();
+        let license = License::new("reseller", "qa@example.test", "fakekey1").unwrap();
+        for project in registry.list() {
+            match (
+                project.name.as_str(),
+                registry.license_file(&project.name, &license),
+            ) {
+                ("wp-rocket", Ok(file)) => assert!(file.content.contains("fakekey1")),
+                (name, Err(err)) if name != "wp-rocket" => {
+                    assert!(matches!(
+                        err,
+                        Error::License(LicenseError::NotSupported { .. })
+                    ));
+                    assert_eq!(
+                        err.to_string(),
+                        format!("'{name}' takes no license: only wp-rocket does")
+                    );
+                    assert!(!format!("{err:?}").contains("fakekey1"));
+                }
+                (name, result) => panic!("{name}: {result:?}"),
+            }
+        }
+        assert!(matches!(
+            registry.license_file("nope", &license),
+            Err(Error::ProjectNotFound(name)) if name == "nope"
+        ));
     }
 
     #[test]

@@ -61,6 +61,7 @@ pub mod deploy;
 pub mod error;
 pub mod git;
 pub mod github;
+pub mod license;
 pub mod maintenance;
 pub mod projects;
 
@@ -91,6 +92,7 @@ pub use deploy::{
     InstallBuildOutcome, InstallBuildRequest,
 };
 pub use git::{BuildWorkspace, ForkInfo, RefResolver, RefSource, ResolvedRef};
+pub use license::{License, LicenseError};
 pub use maintenance::{CacheMaintenance, CleanRequest};
 // What builders declare about their WordPress plugins (`Apvm::plugin_hints`),
 // so consumers read the hints without a direct apvm-sites dependency.

@@ -43,6 +43,9 @@ apvm-core/src/
 ├── lib.rs          Main Apvm struct (entry point)
 ├── error.rs        Error types (thiserror-based)
 ├── config_io.rs    Configuration file load/save helpers
+├── license.rs      License (validated; the key never shows in Debug or errors), LicenseFile, LicenseError
+├── license/
+│   └── names.rs        The names of zips that hold a key
 ├── maintenance.rs  CacheMaintenance — the `apvm cache` actions, shared by every front end
 ├── cache_status.rs CacheStatus — whether the cache is usable, and how a build opens it
 ├── build/          Build system
@@ -305,6 +308,8 @@ pub trait Builder: Send + Sync {
     // Files a local-repository build requires in its checkout (default: the
     // version source files; BackWPup: backwpup.php). Empty = local builds refused.
     fn identity_files(&self) -> Vec<&'static str>;
+    // The file that carries a license (default: None, takes no license).
+    fn license_file(&self, license: &License) -> Option<LicenseFile>;
     // ... build hooks, dependency checks, etc.
 }
 ```
@@ -312,8 +317,11 @@ pub trait Builder: Send + Sync {
 Current implementations:
 
 - **`BackWPupBuilder`** (`bwu.rs`) — multi-variant (free, pro-de, pro-en), version required by its build (defaults to `9.99.99`), supports GitHub Releases
-- **`WpRocketBuilder`** (`wpr.rs`) — single output, version optional (detected from or rewritten into `wp-rocket.php`)
+- **`WpRocketBuilder`** (`wpr.rs`) — single output, version optional (detected from or rewritten into `wp-rocket.php`), the only one that takes a `License` (`licence-data.php`, upstream's file with the key and email filled in)
 - **`ImagifyBuilder`** (`imagify.rs`) — single output, version optional (detected from or rewritten into `imagify.php`)
+
+`ProjectRegistry::license_file(project, &license)` returns that file, or `LicenseError::NotSupported`. Its
+`content` holds the key: never log it. Nothing puts it into a build yet.
 
 ### Plugin hints (site deployment)
 
@@ -751,6 +759,7 @@ All errors use the `Error` enum derived with [thiserror](https://docs.rs/thiserr
 | `Json(serde_json::Error)`  | JSON parse errors                              |
 | `Sites(apvm_sites::Error)` | Site-management errors (invalid plugin hints, refused plans/binds, invalid packages) |
 | `Deploy(DeployError)`      | Build-install rules: variants, a build not matching its declaration, a confirmation bind added |
+| `License(LicenseError)`    | Invalid license name, email or key (the value is never repeated: it may be a key), or a project that takes no license |
 | `Update(String)`           | Self-update errors                             |
 | `Uninstall(String)`        | Self-uninstall errors                          |
 

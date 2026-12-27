@@ -865,6 +865,8 @@ fn errors_have_the_stable_code_of_their_cause() {
             tag: "v9".into(),
             repo: "o/r".into(),
         },
+        crate::LicenseError::InvalidKey.into(),
+        crate::LicenseError::NameHoldsKey.into(),
     ];
     for error in &fixable {
         assert_eq!(error_code(error), "invalid_input", "{error:?}");
