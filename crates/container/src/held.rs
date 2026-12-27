@@ -11,14 +11,27 @@
 //!
 //! `run` creates the container, then starts it. Its program stopped in
 //! between leaves a container that nobody starts or removes, or one that runs
-//! on for good (both seen in tests). So a start that is given up is not killed
-//! at once ([`Held::start`]), and a Ctrl-C does not reach the program: apvm's
-//! end closes the pipe, which is enough. What is killed all the same at that
-//! moment, as by `process.exit()` in Node.js, may leave such a container.
+//! on for good (both seen in tests). So nothing stops it while it starts:
+//!
+//! - A start that is given up goes on in the background until the container
+//!   runs, and only then its stdin closes ([`undo`]): Docker under load can
+//!   miss an end of stdin that comes before the start, and the container then
+//!   never sees it.
+//! - A Ctrl-C does not reach it ([`shield_from_interrupt`]), and Node.js's
+//!   `process.exit()` does not kill it (it is in no
+//!   [`ProcessScope`](apvm_process::ProcessScope)).
+//! - It outlives an apvm that ends meanwhile, and ends by itself. Two things
+//!   can remain then, as nobody is left to act: the program, if the engine
+//!   hangs, until that answers or stops; and on a busy Docker a container that
+//!   missed the end of stdin. So a container's command needs a time limit of
+//!   its own.
 
+use std::fs::File;
 use std::hash::{BuildHasher, Hasher, RandomState};
+use std::io::Read;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use apvm_process::Running;
@@ -33,9 +46,15 @@ use crate::shown::Shown;
 /// The label of every container apvm starts.
 pub const LABEL: &str = "dev.apvm.container=1";
 
-/// How long [`Held::finish`] waits for the container's end, and how long a
-/// start that was given up may take to undo itself.
+/// How long [`Held::finish`] waits for the container's end.
 const FINISH_LIMIT: Duration = Duration::from_secs(10);
+
+/// How long a start that was given up may take to undo itself while apvm goes
+/// on. A busy engine needs more than [`FINISH_LIMIT`]; nobody waits for it.
+const UNDO_LIMIT: Duration = Duration::from_secs(60);
+
+/// How often [`undo`] looks.
+const UNDO_PAUSE: Duration = Duration::from_millis(20);
 
 /// How long output is still read after the engine's program ended: something
 /// it left behind may hold the pipe open.
@@ -89,7 +108,8 @@ impl Held {
     /// * `purpose` - What it is for, a part of its name: `build` gives
     ///   `apvm-build-<process id>-<random>`
     /// * `args` - The other options of `run`, the image, and the command,
-    ///   which must end when its stdin does
+    ///   which must end when its stdin does, and after some time even if not
+    ///   (see the module's documentation)
     /// * `ready` - The line the command prints when it is ready
     /// * `wait` - How long that may take
     ///
@@ -98,10 +118,11 @@ impl Held {
     /// [`Error::Start`] when the engine refuses, or the command ends or stays
     /// silent instead.
     ///
-    /// Then, and when the future is dropped, stdin closes at once, and the
-    /// engine's program has 10 s in the background to start and remove the
-    /// container before it is killed. It is killed sooner with the runtime or
-    /// the caller's [`ProcessScope`](apvm_process::ProcessScope).
+    /// One that took too long gets 10 s more to be ready and end; then the
+    /// engine's program is killed, as its engine hangs.
+    ///
+    /// When the future is dropped, that happens in the background, within
+    /// 60 s. A runtime that shuts down waits for it as for any blocking task.
     pub async fn start(
         engine: &Engine,
         purpose: &str,
@@ -123,8 +144,9 @@ impl Held {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         shield_from_interrupt(&mut command);
-        let (pipes, running) =
+        let (pipes, mut running) =
             apvm_process::spawn(&mut command).map_err(|e| failed(Shown::text(&e.to_string())))?;
+        running.leave_scope();
         let mut starting = Starting(Some(Self {
             running,
             stdin: pipes.stdin,
@@ -192,6 +214,22 @@ impl Held {
         let _ = timeout(FINISH_LIMIT, self.end()).await;
     }
 
+    /// Gives a container that is not ready in time a little more, as its stdin
+    /// is best closed when it runs ([`undo`]), and ends it. What takes longer
+    /// is killed, and nobody waits for that.
+    async fn end_a_late_one(&mut self) {
+        let end = async {
+            self.is_ready().await;
+            self.stdin = None;
+            self.end().await;
+        };
+        if timeout(FINISH_LIMIT, end).await.is_err() {
+            self.running.kill();
+            self.stdin = None;
+            self.ended = Some(None);
+        }
+    }
+
     /// Waits until it is ready.
     ///
     /// # Arguments
@@ -206,6 +244,7 @@ impl Held {
             Ok(true) => Ok(()),
             Ok(false) => Err(self.why_it_ended()),
             Err(_) => {
+                self.end_a_late_one().await;
                 let late = format!("it was not ready within {} s", wait.as_secs());
                 let said = [late.as_bytes(), &self.printed.messages].join(&b'\n');
                 Err(Shown::text(&String::from_utf8_lossy(&said)))
@@ -271,19 +310,42 @@ impl Held {
     }
 }
 
-/// A container that is not ready yet. Dropped, it is let go of but not killed:
-/// it goes on in the background until it is gone, 10 s at most.
+/// A container that is not ready yet. Dropped, it is let go of but not
+/// killed ([`undo`]).
 struct Starting(Option<Held>);
 
 impl Drop for Starting {
-    /// Without a runtime there is no background: then it is killed.
+    /// A blocking task, as only that outlives the end of the caller's work in
+    /// a runtime: a task of its own would be dropped, and the program killed.
+    /// Without a runtime it is killed at once.
     fn drop(&mut self) {
         if let Some(held) = self.0.take()
             && held.ended.is_none()
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
-            runtime.spawn(held.finish());
+            runtime.spawn_blocking(move || undo(held, UNDO_LIMIT));
         }
+    }
+}
+
+/// Ends a container that nobody waits for any more: waits until it runs, lets
+/// go of its stdin, and waits until the engine's program has removed it.
+///
+/// Blocks, and needs no runtime. An apvm that ends meanwhile ends only this
+/// waiting: the program goes on by itself.
+///
+/// # Arguments
+///
+/// * `held` - The container
+/// * `limit` - When the program is killed
+fn undo(mut held: Held, limit: Duration) {
+    let given_up = std::time::Instant::now() + limit;
+    let started = held.printed.read_on();
+    // Also when it ended instead, or its output cannot be read
+    let _ = started.recv_timeout(limit);
+    held.stdin = None;
+    while matches!(held.running.try_wait(), Ok(None)) && std::time::Instant::now() < given_up {
+        std::thread::sleep(UNDO_PAUSE);
     }
 }
 
@@ -345,6 +407,35 @@ impl Printed {
         }
     }
 
+    /// Reads on in a thread, without a runtime, until stdout ends: that is
+    /// when the container does, or the engine's program is killed.
+    ///
+    /// # Returns
+    ///
+    /// Gets a message, or loses its sender, when the first process printed its
+    /// word or stdout ended.
+    fn read_on(&mut self) -> mpsc::Receiver<()> {
+        let (tell, told) = mpsc::channel();
+        let mut lines = Self::new(None, None, &self.word);
+        lines.ready = self.ready;
+        lines.partial = std::mem::take(&mut self.partial);
+        if let Some(mut stdout) = self.stdout.take().and_then(blocking) {
+            let read = move || {
+                let mut piece = [0; PIECE];
+                while let Ok(read @ 1..) = stdout.read(&mut piece) {
+                    lines.take(&piece[..read]);
+                    if lines.ready {
+                        // Nobody may be listening any more
+                        let _ = tell.send(());
+                    }
+                }
+            };
+            // Without the thread its sender is gone: nothing is waited for
+            let _ = std::thread::Builder::new().spawn(read);
+        }
+        told
+    }
+
     /// Takes a piece of stdout.
     fn take(&mut self, piece: &[u8]) {
         for &byte in piece {
@@ -375,6 +466,22 @@ impl Printed {
             partial
         }
     }
+}
+
+/// A child's stdout as a file that any thread can read, without a runtime.
+///
+/// # Arguments
+///
+/// * `stdout` - The child's stdout
+///
+/// # Returns
+///
+/// `None` if the system refuses.
+fn blocking(stdout: ChildStdout) -> Option<File> {
+    #[cfg(unix)]
+    return stdout.into_owned_fd().ok().map(File::from);
+    #[cfg(windows)]
+    return stdout.into_owned_handle().ok().map(File::from);
 }
 
 /// Reads the next piece of a stream, and lets go of one that ended or cannot

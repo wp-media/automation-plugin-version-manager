@@ -7,7 +7,9 @@ use std::fmt;
 const MOST: usize = 2_000;
 
 /// Text that cannot drive a terminal: control and invisible formatting
-/// characters in it are written as `\u{…}`.
+/// characters in it are written as `\u{…}`. What stands before the `@` of an
+/// address, a user and maybe a password, is `[REDACTED]`: engines repeat
+/// `DOCKER_HOST` and `CONTAINER_HOST` in their messages.
 ///
 /// The errors of this crate hold every text that is not apvm's own as this
 /// type, so none can reach a terminal as it came.
@@ -24,7 +26,7 @@ impl Shown {
     /// * `raw` - The text as it came
     #[must_use]
     pub fn text(raw: &str) -> Self {
-        let raw = raw.trim().replace("\r\n", "\n");
+        let raw = without_users(raw.trim()).replace("\r\n", "\n");
         Self(escape(end_of(&raw, stays_in_text), stays_in_text))
     }
 
@@ -36,7 +38,8 @@ impl Shown {
     /// * `raw` - The text as it came
     #[must_use]
     pub fn line(raw: &str) -> Self {
-        Self(escape(end_of(raw.trim(), is_visible), is_visible))
+        let raw = without_users(raw.trim());
+        Self(escape(end_of(&raw, is_visible), is_visible))
     }
 
     /// The text.
@@ -60,7 +63,65 @@ impl fmt::Display for Shown {
 /// * `raw` - The text as it came
 #[must_use]
 pub fn escaped(raw: &str) -> String {
-    escape(&raw.replace("\r\n", "\n"), stays_in_text)
+    escape(&without_users(raw).replace("\r\n", "\n"), stays_in_text)
+}
+
+/// `raw` with the user and the password of every address hidden.
+///
+/// Rather too much than too little, as an address in an error is often a
+/// malformed one: all up to the last `@` of the word, or of the quoted text,
+/// as a password can hold a space.
+///
+/// # Arguments
+///
+/// * `raw` - The text
+fn without_users(raw: &str) -> String {
+    let mut clean = String::with_capacity(raw.len());
+    // Every second piece is quoted, if the quotes are in order
+    for (n, piece) in raw.split_inclusive(['"', '`']).enumerate() {
+        if n % 2 == 1 && piece.contains("://") && !piece.contains('\n') {
+            hide_user(piece, &mut clean);
+        } else {
+            let ends = |c: char| c.is_whitespace() || matches!(c, '\'' | '<' | '>');
+            for word in piece.split_inclusive(ends) {
+                hide_user(word, &mut clean);
+            }
+        }
+    }
+    clean
+}
+
+/// Adds a word to `clean`, without its user.
+///
+/// # Arguments
+///
+/// * `word` - The word
+/// * `clean` - The text so far
+fn hide_user(word: &str, clean: &mut String) {
+    match user_in(word) {
+        Some(user) => {
+            clean.push_str(&word[..user.start]);
+            clean.push_str("[REDACTED]");
+            clean.push_str(&word[user.end..]);
+        }
+        None => clean.push_str(word),
+    }
+}
+
+/// Where a word has a user, with or without a password: from `://`, or if it
+/// has none from its start, to the last `@` that starts no image's digest.
+/// `git@github.com:o/r` has no password and stays.
+///
+/// # Arguments
+///
+/// * `word` - The word
+fn user_in(word: &str) -> Option<std::ops::Range<usize>> {
+    const SCHEME: &str = "://";
+    let is_user = |&(at, _): &(usize, &str)| !word[at..].starts_with("@sha256:");
+    let (end, _) = word.rmatch_indices('@').find(is_user)?;
+    let scheme = word[..end].find(SCHEME).map(|at| at + SCHEME.len());
+    let start = scheme.or_else(|| word[..end].contains(':').then_some(0))?;
+    Some(start..end)
 }
 
 /// `raw` with every character that does not stay as `\u{…}`.
@@ -163,6 +224,47 @@ mod tests {
         assert_eq!(Shown::text("\n a \r\n\n").to_string(), "a");
         // For output that is shown whole, nothing is taken away
         assert_eq!(escaped("\n a \r\n"), "\n a \n");
+    }
+
+    #[test]
+    fn an_address_loses_its_user_and_password() {
+        for (raw, shown) in [
+            // Podman 5.4 and Docker 29
+            (
+                "Error: failed to connect: dial tcp: refused: ssh://qa:s3cret@example.test:22/run/p.sock",
+                "Error: failed to connect: dial tcp: refused: ssh://[REDACTED]@example.test:22/run/p.sock",
+            ),
+            (
+                "unable to parse docker host `qa:s3cret@example.test`",
+                "unable to parse docker host `[REDACTED]@example.test`",
+            ),
+            // Malformed: a password with what ends one, twice in one message
+            (
+                "a \"tcp://qa:s3/c@r?et@h\", 'https://t0ken@h/x' b",
+                "a \"tcp://[REDACTED]@h\", 'https://[REDACTED]@h/x' b",
+            ),
+            (
+                "Failed: parse \"ssh://user:s3 cret@h\": net/url: invalid userinfo",
+                "Failed: parse \"ssh://[REDACTED]@h\": net/url: invalid userinfo",
+            ),
+            // No user
+            (
+                "https://h/v2/library/alpine@sha256:4b7c alpine:3.23@sha256:4b7c",
+                "https://h/v2/library/alpine@sha256:4b7c alpine:3.23@sha256:4b7c",
+            ),
+            (
+                "git@github.com:o/r qa@example.test: @ http://h/",
+                "git@github.com:o/r qa@example.test: @ http://h/",
+            ),
+        ] {
+            assert_eq!(Shown::text(raw).as_str(), shown);
+            assert_eq!(Shown::line(raw).as_str(), shown);
+            assert_eq!(escaped(raw), shown);
+        }
+        // Not even a part of it when the text is cut there
+        let long = format!("ssh://qa:{}@h{}", "s".repeat(3_000), "a".repeat(1_990));
+        let shown = Shown::text(&long);
+        assert!(shown.as_str().starts_with("EDACTED]@haa"), "{shown}");
     }
 
     #[test]

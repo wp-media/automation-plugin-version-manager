@@ -13,6 +13,8 @@ share it.
 | `command(program)` | The only `tokio::process::Command` constructor (the workspace `clippy.toml` bans tokio's own) |
 | `spawn(&mut command)` | Starts it (stdio as the caller set it): returns its `Pipes` and a `Running` guard, and records the tree in the current `ProcessScope` |
 | `Running::wait()` | Waits for and reaps the child (cancel-safe); the tree leaves its scope |
+| `Running::try_wait()` | The same without waiting or a runtime, for a thread that outlives the runtime's work |
+| `Running::leave_scope()` | Takes the tree out of its scope: for a program that ends by itself once its stdin closes, and that `kill_all()` would keep from cleaning up |
 | `Running::kill()` | Kills the child and everything it started now (a timeout) |
 | `output(&mut command)` | Runs to completion with stdin closed and stdout/stderr captured, whatever their size |
 | `output_tail(&mut command, most)` | The same for a program that may print any amount: reads all, keeps the last `most` bytes per stream and tells whether a start is missing (a secret may be cut in two there) |

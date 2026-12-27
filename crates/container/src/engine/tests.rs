@@ -17,6 +17,17 @@ fn an_engine_is_what_its_version_says_whatever_its_name() {
         (podman, "", podman),
         (docker, "nerdctl version 2.0.0 for podman", docker),
         (podman, "pod", podman),
+        // A wrapper's own words first
+        (
+            docker,
+            "Podman stands in for Docker here.\npodman version 5.4.2\n",
+            podman,
+        ),
+        (
+            podman,
+            "dockerish\nDocker version 29.10.2, build 57d3ebd\n",
+            docker,
+        ),
     ] {
         assert_eq!(Kind::of(name, version.as_bytes()), kind, "{version}");
     }
@@ -27,32 +38,43 @@ fn a_context_is_told_unless_it_is_the_default_one() {
     let shown = |text| Some(Shown::line(text));
     let local = "unix:///var/run/docker.sock";
     for (answer, context, address) in [
-        (format!("default {local}\n"), None, shown(local)),
         (
-            format!("orbstack {local}\n"),
+            "apvm-context default unix:///var/run/docker.sock\n",
+            None,
+            shown(local),
+        ),
+        (
+            "apvm-context orbstack unix:///var/run/docker.sock\n",
             shown("orbstack"),
             shown(local),
         ),
         (
-            "prod ssh://qa@example.test\r\n".to_string(),
+            "apvm-context prod ssh://qa@example.test\r\n",
             shown("prod"),
             shown("ssh://qa@example.test"),
         ),
         // `DOCKER_HOST`
         (
-            "default tcp://127.0.0.1:1\n".to_string(),
+            "apvm-context default tcp://127.0.0.1:1\n",
             None,
             shown("tcp://127.0.0.1:1"),
         ),
-        ("prod \n".to_string(), shown("prod"), None),
-        ("\n".to_string(), None, None),
+        // A wrapper's own words are no context
         (
-            "a\u{1b}[2J x\ny".to_string(),
+            "Using Docker today\napvm-context prod \nbye\n",
+            shown("prod"),
+            None,
+        ),
+        ("Using Docker today\n", None, None),
+        ("apvm-context \n", None, None),
+        ("", None, None),
+        (
+            "apvm-context a\u{1b}[2J x\u{7}y",
             shown("a\u{1b}[2J"),
-            shown("x\ny"),
+            shown("x\u{7}y"),
         ),
     ] {
-        assert_eq!(parse_context(&answer), (context, address), "{answer}");
+        assert_eq!(parse_context(answer), (context, address), "{answer}");
     }
 }
 
@@ -78,6 +100,12 @@ fn only_dockers_closed_socket_is_a_missing_permission() {
         (
             docker,
             "Cannot connect to the Docker daemon at tcp://127.0.0.1:1. Is the docker daemon running?",
+            "notRunning",
+        ),
+        // About another file, with a socket that is not there
+        (
+            docker,
+            "WARNING: Error loading config file: open /home/qa/.docker/config.json: permission denied\nfailed to connect to the docker API at unix:///nope.sock; check if the path is correct and if the daemon is running: dial unix /nope.sock: connect: no such file or directory",
             "notRunning",
         ),
         // SSH refused the user, not the socket
