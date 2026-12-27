@@ -209,7 +209,8 @@ export declare class Apvm {
    * when some site runs a step, bind, apply, and remove the directory.
    * `options` are `install()`'s but `zips`, plus `project`, `gitRef`,
    * `variants`, `version`, `noCache`, `allowBindConfirmations`,
-   * `approvedForkCommit` and `trustFork`.
+   * `approvedForkCommit`, `trustFork`, `repoPath`, `includeUncommitted`,
+   * `fromRepo`, `buildTimeoutMs` and `buildStepTimeoutMs`.
    *
    * A fork PR not owned by the project repository's owner builds only
    * when approved (its scripts run on this machine), as in `build()`:
@@ -239,8 +240,10 @@ export declare class Apvm {
    * connection, both fork approvals included; `VariantConflict` for two
    * variants installing to one slug; `ConfirmationRequired` as above;
    * the build's errors (`GenericFailure` for git/build failures,
-   * `BuildTimedOut` at `build()`'s default time limits, which no option
-   * of this call changes: the message says what to do,
+   * `BuildTimedOut` for a build stopped at a time limit
+   * (`buildTimeoutMs`, default 1 hour; `buildStepTimeoutMs`, default 30
+   * minutes; they limit the build only, not the work on the sites), with
+   * `build()`'s properties and a message naming the option to raise,
    * `InvalidArg` for a missing token or release, `ForkNotApproved` for
    * an unapproved fork PR not owned by the project repository's owner
    * and `ForkApprovalStale` for an `approvedForkCommit` that is not its
@@ -2219,6 +2222,29 @@ export interface JsInstallBuildOptions {
    * `approvedForkCommit` / `trustFork` approves it. `null` is absent.
    */
   fromRepo?: string | null
+  /**
+   * The longest time for the whole build, in **milliseconds**, as
+   * `build()`'s `timeoutMs`: a whole number from 1 to 86400000 (24 h);
+   * anything else rejects with `InvalidArg` before anything is reached.
+   * Defaults to 3600000 (1 h). It limits the build only, not the plan or
+   * the work on the sites. A build that reaches it rejects with
+   * `BuildTimedOut` (`err.timeoutMs`, `err.step`: `null`), no site
+   * changed. `null` is the default.
+   *
+   * Time spent waiting for another build of the same artifacts counts: at
+   * most a quarter of `buildTimeoutMs`, or `buildStepTimeoutMs` if shorter
+   * (15 min by default).
+   */
+  buildTimeoutMs?: number | null
+  /**
+   * The longest time for each step of the build, in **milliseconds**, as
+   * `build()`'s `stepTimeoutMs`, with the range of `buildTimeoutMs`.
+   * Defaults to 1800000 (30 min). A step that reaches it rejects with
+   * `BuildTimedOut` (`err.timeoutMs`, `err.step`: its name), no site
+   * changed. `buildTimeoutMs` still ends the whole build: raise both for a
+   * step that needs longer. `null` is the default.
+   */
+  buildStepTimeoutMs?: number | null
   /** Where the plugin is already installed. Default `fail`. */
   ifInstalled?: JsIfInstalled
   /**
