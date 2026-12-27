@@ -45,6 +45,7 @@ use self::private_dir::PrivateDir;
 use crate::Apvm;
 use crate::build::ProducedArtifact;
 use crate::build::progress::ProgressReporter;
+use crate::commands::licensed::refuse_install_in_cache;
 use crate::commands::{BuildLimits, BuildOutput, BuildRequest, ForkApproval, LocalSource};
 use crate::error::{Error, Result, limit_text};
 use crate::git::GitHubRepo;
@@ -587,6 +588,31 @@ impl BuildPackageRequest {
     pub fn license(mut self, license: Option<License>) -> Self {
         self.license = license;
         self
+    }
+
+    /// Check what an install with a [`license`](Self::license) needs. A
+    /// front end that runs the steps itself calls this before it contacts
+    /// any site; the build refuses the same, but only after the plan. Does
+    /// nothing without a license.
+    ///
+    /// # Arguments
+    ///
+    /// * `registry` - The registered projects
+    /// * `cache_dir` - The cache directory of the configuration
+    ///   ([`Apvm::cache_dir`])
+    ///
+    /// # Errors
+    ///
+    /// All `invalid_input` ([`error_code`]): [`Error::ProjectNotFound`];
+    /// [`Error::License`] for a project that takes no license;
+    /// [`Error::Config`] when the system's temporary directory, where the
+    /// packages are built, is in the cache directory.
+    pub fn check_license(&self, registry: &ProjectRegistry, cache_dir: &Path) -> Result<()> {
+        let Some(license) = &self.license else {
+            return Ok(());
+        };
+        registry.license_file(&self.project, license)?;
+        refuse_install_in_cache(&std::env::temp_dir(), cache_dir)
     }
 
     /// The run log's line for this build: `build: project <p> ref '<ref>'
@@ -1558,6 +1584,7 @@ impl Apvm {
     ///
     /// # Errors
     ///
+    /// [`BuildPackageRequest::check_license`]'s;
     /// [`Self::declared_packages`]'s; [`Apvm::build`]'s;
     /// [`DeployError::MissingPackage`], [`DeployError::AmbiguousPackage`],
     /// [`DeployError::SlugMismatch`]; [`Error::Sites`] for a zip that is not
@@ -1572,6 +1599,7 @@ impl Apvm {
         request: BuildPackageRequest,
         reporter: &dyn ProgressReporter,
     ) -> Result<BuiltPackages> {
+        request.check_license(&self.registry, self.cache_dir())?;
         let hints = self.plugin_hints()?;
         let selection = self.selection(&request.project, &request.variants, &hints)?;
         self.build_selected(&request, &selection, &hints, reporter)
@@ -1631,10 +1659,9 @@ impl Apvm {
     /// # Errors
     ///
     /// [`Error::Config`] for a time limit of zero
-    /// ([`BuildPackageRequest::limits`]), [`Error::License`] for a license
-    /// the project does not take ([`BuildPackageRequest::license`]) and
-    /// the variant rules, all before any site is contacted; the planner's
-    /// refusal; the build's errors; `bind`'s refusal;
+    /// ([`BuildPackageRequest::limits`]),
+    /// [`BuildPackageRequest::check_license`]'s and the variant rules, all
+    /// before any site is contacted; the planner's refusal; the build's errors; `bind`'s refusal;
     /// [`DeployError::ConfirmationRequired`]. No site changed in any case.
     ///
     /// # Panics
@@ -1650,9 +1677,7 @@ impl Apvm {
         // The build checks both too, but only after every site was planned.
         let build = &request.build;
         build.limits.check()?;
-        if let Some(license) = &build.license {
-            self.registry.license_file(&build.project, license)?;
-        }
+        build.check_license(&self.registry, self.cache_dir())?;
         let hints = self.plugin_hints()?;
         let selection = self.selection(&build.project, &build.variants, &hints)?;
         let packager = ApvmPackager {

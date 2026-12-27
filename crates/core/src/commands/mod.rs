@@ -7,7 +7,7 @@ mod checked_out;
 mod checkout;
 pub(crate) mod deadline;
 mod from_repo;
-mod licensed;
+pub(crate) mod licensed;
 mod local_build;
 pub(crate) mod trust;
 mod turn;

@@ -118,6 +118,44 @@ fn an_output_directory_in_the_cache_is_refused_and_the_request_unchanged() {
     }
 }
 
+#[test]
+fn an_install_with_its_temporary_directory_in_the_cache_is_refused() {
+    let base = TempDir::new().unwrap();
+    let cache = base.path().join("cache");
+    for temp in [
+        cache.clone(),
+        cache.join("a\nb"),
+        base.path().join("x/../cache/y"),
+    ] {
+        let error = refuse_install_in_cache(&temp, &cache).unwrap_err();
+        assert!(matches!(error, Error::Config(_)), "{error:?}");
+        let error = error.to_string();
+        let shown = temp.display().to_string().replace('\n', "\\u{a}");
+        // Both directories, and what to change: an install has no output
+        // directory.
+        let variable = if cfg!(windows) { "TMP" } else { "TMPDIR" };
+        for part in [
+            format!("temporary directory '{shown}',"),
+            format!("cache directory '{}';", cache.display()),
+            format!("set APVM_CACHE_DIR or {variable} to"),
+        ] {
+            assert!(error.contains(&part), "{part}: {error}");
+        }
+        assert!(!error.contains("output directory"), "{error}");
+    }
+    // Beside it, or around it, as the cache of a test run is.
+    for temp in [base.path().join("cache-2"), base.path().to_path_buf()] {
+        assert!(refuse_install_in_cache(&temp, &cache).is_ok(), "{temp:?}");
+    }
+    #[cfg(unix)]
+    {
+        std::fs::create_dir(&cache).unwrap();
+        let link = base.path().join("link");
+        std::os::unix::fs::symlink(&cache, &link).unwrap();
+        assert!(refuse_install_in_cache(&link, &cache).is_err());
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn an_output_directory_that_becomes_one_of_the_cache_gets_nothing() {

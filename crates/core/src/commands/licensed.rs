@@ -43,12 +43,28 @@ pub(super) fn refuse_warm(warm_cache: bool) -> Result<()> {
     Ok(())
 }
 
-/// Refuse to deliver a licensed zip into the cache. There it could lie in the
-/// folder of a cached build, where `ArtifactStore::repair` would take it for
-/// the build and later builds would get it, key included.
+/// Whether `dir` is the cache directory or in it, where no licensed zip may
+/// go: it could lie in the folder of a cached build, where
+/// `ArtifactStore::repair` would take it for the build and later builds would
+/// get it, key included.
 ///
 /// Compared are the real paths ([`real_path`]), whether the folders exist or
 /// not, and whether the cache is on or not: it can be turned on later.
+///
+/// # Arguments
+///
+/// * `dir` - Where a licensed zip is to go
+/// * `cache_dir` - The cache directory of the configuration
+fn is_in_cache(dir: &Path, cache_dir: &Path) -> bool {
+    real_path(dir).starts_with(real_path(cache_dir))
+}
+
+/// `path` as shown in a message: control characters escaped.
+fn shown(path: &Path) -> String {
+    apvm_sites::printable(&path.to_string_lossy())
+}
+
+/// Refuse to deliver a licensed zip into the cache ([`is_in_cache`]).
 ///
 /// # Arguments
 ///
@@ -59,14 +75,43 @@ pub(super) fn refuse_warm(warm_cache: bool) -> Result<()> {
 ///
 /// [`Error::Cache`], naming both, when `output_dir` is `cache_dir` or in it.
 fn refuse_in_cache(output_dir: &Path, cache_dir: &Path) -> Result<()> {
-    if !real_path(output_dir).starts_with(real_path(cache_dir)) {
+    if !is_in_cache(output_dir, cache_dir) {
         return Ok(());
     }
-    let shown = |path: &Path| apvm_sites::printable(&path.to_string_lossy()).to_string();
     Err(Error::Cache(format!(
         "a zip with a license must not get into the cache: the output directory '{}' is in the \
          cache directory '{}'; choose another output directory",
         shown(output_dir),
+        shown(cache_dir)
+    )))
+}
+
+/// The variable that says where the system's temporary directory is.
+/// Windows asks `TMP` before `TEMP`.
+const TEMP_DIR_VAR: &str = if cfg!(windows) { "TMP" } else { "TMPDIR" };
+
+/// Refuse a licensed install whose private package folder, in the system's
+/// temporary directory, would lie in the cache ([`is_in_cache`]). The build
+/// refuses it too, but only once the sites were planned, and an install has
+/// no output directory to change.
+///
+/// # Arguments
+///
+/// * `temp_dir` - The system's temporary directory
+/// * `cache_dir` - The cache directory of the configuration
+///
+/// # Errors
+///
+/// [`Error::Config`], naming both and the variables that move them.
+pub(crate) fn refuse_install_in_cache(temp_dir: &Path, cache_dir: &Path) -> Result<()> {
+    if !is_in_cache(temp_dir, cache_dir) {
+        return Ok(());
+    }
+    Err(Error::Config(format!(
+        "a zip with a license must not get into the cache: an install keeps it in the temporary \
+         directory '{}', which is in the cache directory '{}'; set APVM_CACHE_DIR or \
+         {TEMP_DIR_VAR} to a directory elsewhere",
+        shown(temp_dir),
         shown(cache_dir)
     )))
 }

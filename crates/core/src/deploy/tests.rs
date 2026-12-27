@@ -1787,6 +1787,61 @@ async fn install_build_refuses_a_license_the_project_does_not_take_before_any_si
     assert!(matches!(error, Error::Sites(_)), "control: {error:?}");
 }
 
+#[test]
+fn a_license_is_checked_and_without_one_nothing_is() {
+    let registry = ProjectRegistry::with_known_projects();
+    let temp = std::env::temp_dir();
+    let elsewhere = temp.join("apvm-cache-that-does-not-exist");
+    let request = |project: &str| BuildPackageRequest::new(project, "develop");
+    let licensed = |project: &str| request(project).license(Some(reseller()));
+
+    // Each would be refused with a license.
+    for project in ["wp-rocket", "imagify", "nope"] {
+        let checked = request(project).check_license(&registry, &temp);
+        assert!(checked.is_ok(), "{project}: {checked:?}");
+    }
+    let fine = licensed("wp-rocket").check_license(&registry, &elsewhere);
+    assert!(fine.is_ok(), "{fine:?}");
+    let refused = |project: &str, cache: &Path| {
+        let error = licensed(project).check_license(&registry, cache);
+        let error = error.expect_err(project);
+        assert_eq!(error_code(&error), "invalid_input", "{error:?}");
+        assert_no_secret(&format!("{error} {error:?}"));
+        error
+    };
+    let error = refused("imagify", &elsewhere);
+    assert!(matches!(error, Error::License(_)), "{error:?}");
+    let error = refused("nope", &elsewhere);
+    assert!(matches!(error, Error::ProjectNotFound(_)), "{error:?}");
+    let error = refused("wp-rocket", &temp);
+    assert!(matches!(error, Error::Config(_)), "{error:?}");
+}
+
+#[tokio::test]
+async fn a_licensed_package_in_the_cache_is_refused_before_any_site_or_build() {
+    let dir = tempfile::tempdir().expect("dir");
+    let mut apvm = apvm(dir.path());
+    // Set afterwards: a cache in the shared directory must not be made.
+    apvm.config.cache_dir = std::env::temp_dir();
+    let manager = SiteManager::new(
+        Inventory::new(),
+        apvm.plugin_hints().expect("hints"),
+        SessionOptions::new(SshOptions::new()),
+    );
+    let build = rocket_request().build.license(Some(reseller()));
+    let request = InstallBuildRequest::new(build.clone(), Targets::new().with_sites(["shop"]));
+    // Its site is unknown: `Error::Sites` would mean that the planner ran.
+    let installed = apvm
+        .install_build(&manager, request, &NullReporter, &apvm_sites::NullReporter)
+        .await
+        .expect_err("in the cache");
+    let built = apvm.build_package(build, &NullReporter).await;
+    for error in [installed, built.expect_err("in the cache")] {
+        assert!(matches!(error, Error::Config(_)), "{error:?}");
+        assert!(error.to_string().contains("APVM_CACHE_DIR"), "{error}");
+    }
+}
+
 /// Compile-time check: napi runs `install_build` on its runtime.
 fn assert_send<T: Send>(_: &T) {}
 

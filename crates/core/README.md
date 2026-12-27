@@ -380,9 +380,13 @@ when `deploy::runs_steps(&plan)` is false and reporting
 starts), a `from_repo` one a [build from another repository](#builds-from-another-github-repository).
 Its `limits` are the build's [time limits](#time-limits-and-cancelling); the
 plan and the apply are not covered.
-Its `license` makes the package a [licensed](#licensed-builds) one; for a
-project that takes none, `install_build` refuses it before any site is
-contacted. On this machine the licensed zip is only in the private directory,
+Its `license` makes the package a [licensed](#licensed-builds) one.
+`request.check_license(&registry, cache_dir)` checks all it needs: the project
+takes a license (`Error::License`), and the system's temporary directory, where
+packages are built, is not in the cache directory (`Error::Config`, naming
+`APVM_CACHE_DIR` and `TMPDIR`; `TMP` on Windows). Without a license it does
+nothing. `install_build` and `build_package` call it first; a front end that
+runs the steps itself calls it before it contacts any site. On this machine the licensed zip is only in the private directory,
 and is removed with it.
 Its `log_line()` is the run log's `build: …` line. It has
 ` approval any` / ` approval commit <sha7>` only when approved, then
