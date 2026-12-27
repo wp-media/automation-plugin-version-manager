@@ -28,6 +28,8 @@ pub mod plugins;
 pub mod progress;
 mod result;
 mod runner;
+#[cfg_attr(not(test), expect(dead_code, reason = "used by container builds"))]
+mod sources;
 #[cfg(all(test, unix))]
 pub(crate) mod stand_ins;
 
