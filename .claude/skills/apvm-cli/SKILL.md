@@ -321,7 +321,7 @@ apvm build wp-rocket pr:12 ./out --license reseller  # ./out/wp-rocket-<version>
   version keeps it until then). A site that **already has a license** may not take over
   the new one: a new version with the same email keeps the old key; the same version
   with another email is unlicensed until WP Rocket's settings are saved.
-- `apvm wp install` and the Node.js bindings cannot add a license yet: build the zip,
+- `apvm wp install` cannot add a license yet: build the zip,
   then `apvm wp install --zip <FILE>` (its run log records the zip's SHA-256, from which
   someone with the same build and the email could guess the key).
 
