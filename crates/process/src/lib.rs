@@ -11,13 +11,13 @@
 //! workspace, a `composer install` or an `ssh` nobody waits for.
 //!
 //! Every child starts through [`command`] and [`spawn`] (or [`output`],
-//! which runs one to completion): if the future awaiting it is dropped
-//! before the child exits, the child **and every process it started** are
-//! killed — git's transport helpers, the tools a shell step runs. The
-//! workspace's `clippy.toml` forbids `tokio::process::Command`'s own
-//! constructor and runners everywhere else, so no async spawn bypasses this
-//! (std's blocking `Command` is left to tests and to this crate's own
-//! helpers).
+//! [`output_tail`], [`feed`] and [`save`], which run one to completion): if
+//! the future awaiting it is dropped before the child exits, the child **and
+//! every process it started** are killed — git's transport helpers, the
+//! tools a shell step runs. The workspace's `clippy.toml` forbids
+//! `tokio::process::Command`'s own constructor and runners everywhere else,
+//! so no async spawn bypasses this (std's blocking `Command` is left to tests
+//! and to this crate's own helpers).
 //!
 //! The tree is found by process ancestry rather than by putting children in
 //! their own process group: a separate group would stop a terminal's Ctrl+C
@@ -74,6 +74,10 @@ use rustix::process::{Pid, Signal, kill_process};
 use rustix::process::{PidfdFlags, pidfd_open, pidfd_send_signal};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
+
+mod captured;
+
+pub use captured::{Saved, Tail, feed, output_tail, save};
 
 tokio::task_local! {
     /// The scope the current task's work runs in, if any ([`ProcessScope::run`]).
@@ -395,7 +399,8 @@ fn start(command: &mut Command) -> io::Result<Child> {
 /// child inherit stdin — stdin is closed, as with std's `output`. A program
 /// that asks a question (whose prompt nobody would see, its output being
 /// captured) reads end-of-file and goes on or fails, instead of waiting
-/// forever.
+/// forever. All it prints is held in memory: [`output_tail`] is for a
+/// program that may print any amount.
 ///
 /// If the returned future is dropped before the child exits, the child and
 /// every process it started are killed (see the crate docs). Run inside a
