@@ -190,7 +190,7 @@ pub(crate) fn redact_token(text: &str, token: &str) -> String {
 /// [`redact_token`] for several credentials, also inside other base64
 /// ([`inside_base64`]): what a program that had them printed, made fit for
 /// messages and logs. Cut a text only after this: a credential cut short is
-/// not found.
+/// not found (but see [`redact_credentials_in_tail`]).
 ///
 /// # Arguments
 ///
@@ -198,11 +198,7 @@ pub(crate) fn redact_token(text: &str, token: &str) -> String {
 /// * `credentials` - The credentials, in any order; spaces around one do not
 ///   count, and one shorter than [`MIN_CREDENTIAL_CHARS`] is left alone
 pub(crate) fn redact_credentials(text: &str, credentials: &[String]) -> String {
-    let mut credentials: Vec<&str> = credentials
-        .iter()
-        .map(|credential| credential.trim())
-        .filter(|credential| credential.chars().count() >= MIN_CREDENTIAL_CHARS)
-        .collect();
+    let mut credentials: Vec<&str> = worth_hiding(credentials).collect();
     // Longest first: one that holds another (`COMPOSER_AUTH` often has the
     // GitHub token) would no longer be found once the other is replaced.
     credentials.sort_by_key(|credential| std::cmp::Reverse(credential.len()));
@@ -212,6 +208,46 @@ pub(crate) fn redact_credentials(text: &str, credentials: &[String]) -> String {
             // The base64 of the credential alone first: it is longer.
             redact_secrets(&redact_token(&text, credential), &inside_base64(credential))
         })
+}
+
+/// [`redact_credentials`] for a text whose start was cut off: also removes
+/// the rest of a credential that was cut in two there.
+///
+/// # Arguments
+///
+/// * `text` - The end of what was printed
+/// * `credentials` - As for `redact_credentials`
+pub(crate) fn redact_credentials_in_tail(text: &str, credentials: &[String]) -> String {
+    // What decoding leaves of a character that was cut in two.
+    let text = text.trim_start_matches(char::REPLACEMENT_CHARACTER);
+    let rest = worth_hiding(credentials)
+        .flat_map(|secret| {
+            let [a, b, c] = inside_base64(secret);
+            [secret.to_string(), credential(secret), a, b, c]
+        })
+        .map(|secret| leading_rest(text, &secret))
+        .max()
+        .unwrap_or_default();
+    redact_credentials(&text[rest..], credentials)
+}
+
+/// The length of the longest end of `secret` (all of it included) that
+/// `text` starts with; 0 for none.
+fn leading_rest(text: &str, secret: &str) -> usize {
+    secret
+        .char_indices()
+        .map(|(start, _)| &secret[start..])
+        .find(|rest| text.starts_with(rest))
+        .map_or(0, str::len)
+}
+
+/// Those of `credentials` that [`redact_credentials`] hides, without the
+/// spaces around them.
+fn worth_hiding(credentials: &[String]) -> impl Iterator<Item = &str> {
+    credentials
+        .iter()
+        .map(|credential| credential.trim())
+        .filter(|credential| credential.chars().count() >= MIN_CREDENTIAL_CHARS)
 }
 
 /// What the base64 of any text with `secret` in it contains, such as the
@@ -695,6 +731,32 @@ mod tests {
         // The user alone is no secret.
         let user = base64(b"wp-media:");
         assert_eq!(redact_credentials(&user, &[TOKEN.into()]), user);
+    }
+
+    /// Wherever the start of a text was cut off, nothing of a credential is
+    /// left of it, in any form it is found in when whole.
+    #[test]
+    fn redact_credentials_in_tail_hides_one_cut_in_two() {
+        let holds_it = format!(r#"{{"h": "{TOKEN}", "p": "pässwörd-é"}}"#);
+        let credentials = [TOKEN.to_string(), holds_it.clone(), "pässwörd-é".into()];
+        let [inside, ..] = inside_base64(TOKEN);
+        for secret in [TOKEN, &holds_it, &credential(TOKEN), &inside, "pässwörd-é"] {
+            let printed = format!("{secret} failed {TOKEN}");
+            for cut in 0..=secret.len() {
+                let tail = String::from_utf8_lossy(&printed.as_bytes()[cut..]);
+                let clean = redact_credentials_in_tail(&tail, &credentials);
+                assert_eq!(clean, " failed [REDACTED]", "{secret} cut at {cut}");
+            }
+        }
+    }
+
+    #[test]
+    fn redact_credentials_in_tail_leaves_ordinary_text_alone() {
+        let text = "npm ERR! 1 test failed: a.b.c.d";
+        for credentials in [vec![], vec!["test".into()], vec![TOKEN.to_string()]] {
+            assert_eq!(redact_credentials_in_tail(text, &credentials), text);
+        }
+        assert_eq!(redact_credentials_in_tail("", &[TOKEN.into()]), "");
     }
 
     #[test]
