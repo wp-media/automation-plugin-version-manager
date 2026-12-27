@@ -12,8 +12,10 @@ use crate::error::{Error, Result};
 
 /// How long a build or warm may take
 /// ([`BuildRequest::limits`](crate::BuildRequest::limits),
-/// [`WarmRequest::limits`](crate::WarmRequest::limits)). `None` is no limit;
-/// the default is [`Self::DEFAULT_BUILD`] and [`Self::DEFAULT_STEP`].
+/// [`WarmRequest::limits`](crate::WarmRequest::limits), and for the build of an
+/// install
+/// [`BuildPackageRequest::limits`](crate::deploy::BuildPackageRequest::limits)).
+/// `None` is no limit; the default is [`Self::DEFAULT_BUILD`] and [`Self::DEFAULT_STEP`].
 ///
 /// What runs out of time ends with [`Error::BuildTimedOut`]; a limit of zero
 /// is refused with [`Error::Config`] before anything else happens. A limit

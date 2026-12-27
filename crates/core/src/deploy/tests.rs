@@ -10,6 +10,7 @@ use std::cell::Cell;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use apvm_sites::ops::model::{Action, OperationKind, PlanFacts, SiteInput};
 use apvm_sites::ops::plan::plan;
@@ -1638,6 +1639,38 @@ async fn install_build_checks_variants_and_targets_before_any_build() {
     }
 }
 
+#[tokio::test]
+async fn install_build_refuses_a_zero_limit_before_any_site() {
+    let dir = tempfile::tempdir().expect("dir");
+    let apvm = apvm(dir.path());
+    let manager = SiteManager::new(
+        Inventory::new(),
+        apvm.plugin_hints().expect("hints"),
+        SessionOptions::new(SshOptions::new()),
+    );
+    let zero = Some(Duration::ZERO);
+    let default = BuildLimits::default();
+    let cases = [
+        ("build", limits(zero, default.step)),
+        ("step", limits(default.build, zero)),
+    ];
+    for (what, limits) in cases {
+        // Its site is unknown: `Error::Sites` would mean the planner ran.
+        let mut request = rocket_request();
+        request.build = request.build.limits(limits);
+        let error = apvm
+            .install_build(&manager, request, &NullReporter, &apvm_sites::NullReporter)
+            .await
+            .expect_err("a zero limit is refused");
+        assert!(matches!(error, Error::Config(_)), "{error:?}");
+        assert!(
+            error.to_string().contains(&format!("limit of a {what}")),
+            "{error}"
+        );
+        assert_eq!(error_code(&error), "invalid_input");
+    }
+}
+
 /// Compile-time check: napi runs `install_build` on its runtime.
 fn assert_send<T: Send>(_: &T) {}
 
@@ -1678,6 +1711,79 @@ fn an_installs_build_has_the_default_limits_also_once_approved() {
         let built = build_request(&request, &selection, Path::new("/out"));
         assert_eq!(built.limits, crate::BuildLimits::default());
     }
+}
+
+/// Both time limits, as given.
+fn limits(build: Option<Duration>, step: Option<Duration>) -> BuildLimits {
+    BuildLimits { build, step }
+}
+
+/// `minutes` as a limit.
+fn minutes(minutes: u64) -> Option<Duration> {
+    Some(Duration::from_secs(minutes * 60))
+}
+
+#[test]
+fn the_build_carries_the_request_limits_also_once_approved() {
+    let given = limits(minutes(120), minutes(90));
+    let asked = BuildPackageRequest::new("wp-rocket", "pr:7").limits(given);
+    let approved = asked.clone().fork_approval(ForkApproval::Any);
+    let selection = select_in(&known_hints(), "wp-rocket", &[]).expect("selection");
+    for request in [asked, approved] {
+        let built = build_request(&request, &selection, Path::new("/out"));
+        assert_eq!(built.limits, given);
+    }
+}
+
+#[test]
+fn the_log_line_names_only_limits_other_than_the_default() {
+    let base = "build: project imagify ref 'pr:7' variants - version - no-cache no";
+    let request = BuildPackageRequest::new("imagify", "pr:7");
+    let default = BuildLimits::default();
+    let millis = Some(Duration::from_millis(1500));
+    let cases = [
+        (default, ""),
+        // The defaults, typed out.
+        (limits(minutes(60), minutes(30)), ""),
+        (limits(minutes(120), default.step), " build-timeout 2 h"),
+        (
+            limits(default.build, minutes(90)),
+            " build-step-timeout 90 min",
+        ),
+        (
+            limits(minutes(120), millis),
+            " build-timeout 2 h build-step-timeout 1500 ms",
+        ),
+        // The other limit's default is not its own.
+        (
+            limits(minutes(30), minutes(60)),
+            " build-timeout 30 min build-step-timeout 1 h",
+        ),
+        (
+            limits(None, None),
+            " build-timeout none build-step-timeout none",
+        ),
+    ];
+    assert_eq!(request.log_line(), base);
+    for (limits, suffix) in cases {
+        assert_eq!(
+            request.clone().limits(limits).log_line(),
+            format!("{base}{suffix}")
+        );
+    }
+    // After every other suffix.
+    let full = request
+        .fork_approval(ForkApproval::Any)
+        .local(Some(LocalSource::new("/r").uncommitted(true)))
+        .from_repo(Some(GitHubRepo::parse("o/r").unwrap()))
+        .limits(limits(minutes(120), None));
+    assert_eq!(
+        full.log_line(),
+        format!(
+            "{base} approval any local '/r' +uncommitted repo 'o/r' build-timeout 2 h \
+             build-step-timeout none"
+        )
+    );
 }
 
 #[test]
