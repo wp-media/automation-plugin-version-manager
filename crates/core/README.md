@@ -756,6 +756,7 @@ let license = store.get_unless_typed("reseller", &[("--ver", ver)])?; // refused
 let all = store.list()?;               // sorted by name; empty without a file
 let removed = store.remove("reseller")?; // the last one deletes the file
 let done = store.remove_unchanged(&license)?; // only while stored exactly so: after asking a user; false: it is not
+let done = store.update_unchanged(&license, new)?; // likewise, puts `new` there, also under another name that is free
 store.check_writable()?;               // before asking a user for a license; `add` checks again
 ```
 
