@@ -123,6 +123,14 @@ hex_files() {
 	done
 }
 
+# first_entry ZIP — the name of ZIP's first entry, read by its place in the first local header
+# (its length at byte 26, itself at byte 30; the header's date and sizes, before it, may hold
+# any byte, `/` too); nothing when ZIP is too short.
+first_entry() {
+	length=$(od -An -tu1 -j 26 -N 2 "$1" 2>/dev/null | awk 'NF == 2 { print $1 + 256 * $2; exit }')
+	[ -z "$length" ] || dd if="$1" bs=1 skip=30 count="$length" 2>/dev/null
+}
+
 state="$root/.fake-wp"
 if [ -d "$state" ]; then
 	{
@@ -274,8 +282,11 @@ plugin\ get | plugin\ activate | plugin\ deactivate | plugin\ uninstall | plugin
 	for arg in "$@"; do
 		case $arg in --force) force=1 ;; esac
 	done
-	slug=$(LC_ALL=C grep -ao '[A-Za-z0-9_.-]*/' "$zip" 2>/dev/null | head -n 1)
-	slug=${slug%/}
+	entry=$(first_entry "$zip")
+	case $entry in
+	*/*) slug=${entry%%/*} ;;
+	*) slug='' ;;
+	esac
 	if [ -z "$slug" ]; then
 		echo "Error: The package could not be installed. PCLZIP_ERR_BAD_FORMAT (-10)" >&2
 		exit 1

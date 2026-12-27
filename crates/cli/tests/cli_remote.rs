@@ -23,6 +23,7 @@ mod lab;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use apvm_storage::{ArtifactStore, ReleaseMetadata, SourceArtifact};
 use common::terminal::Terminal;
@@ -2096,6 +2097,51 @@ fn wp_install_stages_installs_and_activates_zips_in_dependency_order() {
             .all(|call| call.starts_with("plugin install ") && call.ends_with(" --force")),
         "{forced:?}"
     );
+}
+
+/// `fake-wp` takes the slug from the first entry's name, whenever the zip was
+/// made: its date, just before, may hold a `/` byte (05:56 to 05:59 does).
+#[test]
+fn fake_wp_installs_a_zip_made_at_any_time() {
+    let Some(lab) = Lab::new() else { return };
+    lab.lifecycle_site("");
+    let zip = lab.path("made.zip");
+    let install = || {
+        Command::new(lab::fake("fake-wp"))
+            .arg(format!("--path={}", lab.text("site")))
+            .args(["plugin", "install"])
+            .arg(&zip)
+            .output()
+            .expect("fake-wp runs")
+    };
+    // (month, day, hour, minute, second), and what the date's bytes hold.
+    for (time, holds) in [
+        ((12, 27, 5, 57, 10), "%/"),
+        ((12, 27, 5, 57, 34), "1/"),
+        ((12, 27, 1, 1, 30), "/"),
+        ((1, 15, 12, 0, 0), "/"),
+        ((12, 27, 12, 0, 0), "`"),
+    ] {
+        let (month, day, hour, minute, second) = time;
+        let made = zip::DateTime::from_date_and_time(2026, month, day, hour, minute, second);
+        let options =
+            zip::write::SimpleFileOptions::default().last_modified_time(made.expect("a date"));
+        let mut writer = zip::ZipWriter::new(fs::File::create(&zip).expect("zip"));
+        writer.add_directory("demo", options).expect("entry");
+        writer.finish().expect("zip");
+        let bytes = fs::read(&zip).expect("zip");
+        let date = String::from_utf8_lossy(&bytes[10..14]);
+        assert!(date.contains(holds), "{time:?}: {date:?}");
+
+        fs::write(lab.path("site/.fake-wp/plugins"), "").expect("no plugins");
+        assert_exit(&install(), 0);
+        assert_eq!(lab.wp_plugins(), "demo inactive\n", "{time:?}");
+    }
+
+    fs::write(&zip, "not a zip/").expect("broken");
+    let out = install();
+    assert_exit(&out, 1);
+    assert!(stderr(&out).contains("BAD_FORMAT"), "{}", stderr(&out));
 }
 
 #[test]
