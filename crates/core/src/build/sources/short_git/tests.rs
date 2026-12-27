@@ -92,10 +92,10 @@ async fn it_has_the_built_commit_and_nothing_else_of_the_repository() {
     assert_eq!(made.git(&["rev-parse", "HEAD"]), head);
     assert_eq!(
         made.git(&["for-each-ref"]),
-        format!("{head} commit\trefs/heads/main")
+        format!("{head} commit\trefs/heads/main\n{head} commit\trefs/tags/v2.0.0")
     );
     assert_eq!(made.git(&["rev-list", "--all", "--count"]), "1");
-    for args in [&["remote"][..], &["stash", "list"], &["reflog"], &["tag"]] {
+    for args in [&["remote"][..], &["stash", "list"], &["reflog"]] {
         assert_eq!(made.git(args), "", "{args:?}");
     }
     made.git(&["fsck", "--strict"]);
@@ -119,11 +119,91 @@ async fn it_is_on_the_same_branch_or_detached() {
     git_ok(repo.path(), &["checkout", "-q", "v1.0.0"], DATE);
     let made = Made::from(repo.path()).await;
     assert_eq!(made.git(&["rev-parse", "--abbrev-ref", "HEAD"]), "HEAD");
-    assert_eq!(made.git(&["for-each-ref"]), "");
+    assert_eq!(made.git(&["for-each-ref", "refs/heads"]), "");
     assert_eq!(
         made.git(&["rev-parse", "HEAD"]),
         git_stdout(repo.path(), &["rev-parse", "v1.0.0"])
     );
+}
+
+#[tokio::test]
+async fn it_has_the_one_tag_that_describes_the_commit() {
+    let repo = make_remote_repo();
+    let describe = ["describe", "--tags", "--exact-match"];
+    // `v2.0.0` is there, an annotated tag; the names before and after it are not
+    // newer or not annotated.
+    git_ok(repo.path(), &["tag", "a-light"], DATE);
+    git_ok(
+        repo.path(),
+        &["tag", "-a", "v1.9", "-m", "old"],
+        "2020-01-01T10:00:00",
+    );
+    let made = Made::from(repo.path()).await;
+    assert_eq!(made.git(&["tag"]), "v2.0.0");
+
+    git_ok(
+        repo.path(),
+        &["tag", "-a", "z/new", "-m", "tagsecret"],
+        DATE,
+    );
+    let made = Made::from(repo.path()).await;
+    assert_eq!(made.git(&["tag"]), "z/new");
+    assert_eq!(made.git(&describe), git_stdout(repo.path(), &describe));
+    // Its name only: no object with its text.
+    assert_eq!(made.objects(), objects_of_head(repo.path()));
+
+    // Lightweight ones: the first by name.
+    git_ok(repo.path(), &["checkout", "-q", "v1.0.0"], DATE);
+    git_ok(repo.path(), &["tag", "b"], DATE);
+    let made = Made::from(repo.path()).await;
+    assert_eq!(made.git(&["tag"]), "b");
+    assert_eq!(made.git(&describe), git_stdout(repo.path(), &describe));
+
+    git_ok(repo.path(), &["checkout", "-q", "--detach", "main"], DATE);
+    git_ok(
+        repo.path(),
+        &["commit", "-q", "--allow-empty", "-m", "untagged"],
+        DATE,
+    );
+    assert_eq!(Made::from(repo.path()).await.git(&["tag"]), "");
+}
+
+/// Files with which git finds objects faster name those of the parents too.
+#[tokio::test]
+async fn a_bitmap_and_a_commit_graph_bring_no_parent() {
+    let repo = make_remote_repo();
+    git_ok(repo.path(), &["repack", "-a", "-d", "-b", "-q"], DATE);
+    git_ok(repo.path(), &["commit-graph", "write", "--reachable"], DATE);
+    let made = Made::from(repo.path()).await;
+    assert_eq!(made.objects(), objects_of_head(repo.path()));
+}
+
+/// Whatever format the user's configuration asks for.
+#[tokio::test]
+async fn the_index_does_not_depend_on_the_configuration() {
+    let repo = make_remote_repo();
+    let home = TempDir::new().unwrap();
+    fs::write(home.path().join(".gitconfig"), "[index]\n\tversion = 4\n").unwrap();
+    let index = repo.path().join(".git/index");
+    let version = || fs::read(&index).unwrap()[7];
+
+    // Without this module's settings it does.
+    fs::remove_file(&index).unwrap();
+    let mut plain = tokio_command();
+    plain
+        .env("HOME", home.path())
+        .env_remove("GIT_CONFIG_GLOBAL")
+        .current_dir(repo.path())
+        .args(["read-tree", "HEAD"]);
+    succeeded("read-tree", run(&mut plain).await.unwrap()).unwrap();
+    assert_eq!(version(), 4);
+
+    fs::remove_file(&index).unwrap();
+    let mut command = read_tree(&repo.path().join(".git"), "HEAD");
+    command.env("HOME", home.path());
+    succeeded("read-tree", run(&mut command).await.unwrap()).unwrap();
+
+    assert_eq!(version(), 2);
 }
 
 #[tokio::test]

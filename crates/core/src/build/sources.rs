@@ -54,7 +54,9 @@ const FAILED: &str = "Failed to pack";
 ///   folder name becomes the tar's top folder
 /// * `extra` - A folder whose content is added beside that top folder. It is
 ///   packed whole, `.git` too
-/// * `workspace` - The build's private folder, for temporary files
+/// * `workspace` - The build's private folder, for temporary files; on the same
+///   file system as the checkout's git folder, or git cannot move the packed
+///   objects there (`Invalid cross-device link`). A build has both in one place
 ///
 /// # Returns
 ///
@@ -66,7 +68,8 @@ const FAILED: &str = "Failed to pack";
 /// [`Error::RepositoryNotFound`] / [`Error::Git`] when `checkout` is no work
 /// tree with a commit, or lacks objects of it; [`Error::Io`], naming the path,
 /// for what cannot be read, changes meanwhile, or is neither file, folder nor
-/// link.
+/// link. Also for folders nested deeper than this process may open files
+/// (`ulimit -n`, often 1024), as each one on the way is held open.
 pub(crate) async fn pack(checkout: &Path, extra: Option<&Path>, workspace: &Path) -> Result<File> {
     let top = PathBuf::from(checkout.file_name().ok_or_else(|| {
         let checkout = apvm_sites::printable(&checkout.to_string_lossy());

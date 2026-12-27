@@ -83,6 +83,26 @@ fn an_entry_exchanged_for_a_link_is_not_opened() {
     assert!(folder.folder(OsStr::new("folder")).is_err());
 }
 
+/// Opening a pipe waits for a writer, unless it is asked not to.
+#[cfg(unix)]
+#[test]
+fn a_file_exchanged_for_a_pipe_does_not_block() {
+    let holder = sample();
+    let path = holder.path().join("pipe");
+    let made = std::process::Command::new("mkfifo").arg(&path).status();
+    assert!(made.unwrap().success());
+    let folder = by_handle::Folder::open(holder.path()).unwrap();
+    let (tell, told) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || tell.send(folder.file(OsStr::new("pipe")).is_err()));
+
+    let refused = told.recv_timeout(std::time::Duration::from_secs(10));
+
+    // Frees a reader that waits, so that the test ends.
+    let _writer = File::options().read(true).write(true).open(&path).unwrap();
+    reader.join().unwrap().unwrap();
+    assert_eq!(refused, Ok(true));
+}
+
 #[cfg(unix)]
 #[test]
 fn a_folder_exchanged_for_a_link_is_still_read_itself() {

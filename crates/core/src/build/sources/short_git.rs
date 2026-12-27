@@ -3,7 +3,7 @@
 //!
 //! The new one is put together from single objects and four small files, not
 //! fetched or cloned and cleaned up afterwards: what is not written here
-//! (remotes, other branches, tags, reflogs, stashes, hooks, the user's
+//! (remotes, other branches and tags, reflogs, stashes, hooks, the user's
 //! configuration and templates, paths of this machine) cannot be in it.
 //!
 //! Every git here runs without hooks, `core.fsmonitor` and transports, whatever
@@ -12,7 +12,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::{self, Seek};
+use std::io::{self, Seek, Write};
 use std::path::Path;
 use std::process::Output;
 
@@ -27,10 +27,6 @@ const MODE_EXECUTABLE: &[u8] = b"100755";
 
 /// The mode of a symbolic link in a git tree.
 const MODE_LINK: &[u8] = b"120000";
-
-/// The most bytes that the names of a commit's objects may take: millions of
-/// files.
-const MOST_OBJECT_NAMES: u64 = 1 << 30;
 
 /// What the commit says about files whose mode the disk does not hold.
 ///
@@ -115,7 +111,8 @@ fn paths_with_mode(tree: &[u8], mode: &[u8]) -> Option<HashSet<Vec<u8>>> {
 }
 
 /// Make the `.git` of the commit checked out at `checkout`: its objects, `HEAD`
-/// on the same branch or detached, and an index that equals the commit.
+/// on the same branch or detached, the commit's [`tag`], and an index that
+/// equals the commit.
 ///
 /// The commit is marked as cut off from its parents (`shallow`), which are
 /// named in it but absent.
@@ -146,15 +143,18 @@ pub(super) async fn create(checkout: &Path, workspace: &Path) -> Result<TempDir>
     }
     fs::write(root.join("config"), config(&commit))?;
     fs::write(root.join("shallow"), format!("{commit}\n"))?;
-    match branch {
-        // Not a file in `refs/heads`: this machine may not allow its name.
-        Some(branch) => {
-            let packed = [commit.as_bytes(), b" ", &branch, b"\n"].concat();
-            fs::write(root.join("packed-refs"), packed)?;
-            fs::write(root.join("HEAD"), [b"ref: ", &branch[..], b"\n"].concat())?;
-        }
-        None => fs::write(root.join("HEAD"), format!("{commit}\n"))?,
-    }
+    let head = match &branch {
+        Some(branch) => [b"ref: ", &branch[..], b"\n"].concat(),
+        None => format!("{commit}\n").into_bytes(),
+    };
+    fs::write(root.join("HEAD"), head)?;
+    // Not as files in `refs`: this machine may not allow their names.
+    let refs = [branch, tag(checkout, &commit).await?];
+    let refs = refs.iter().flatten();
+    let packed: Vec<u8> = refs
+        .flat_map(|name| [commit.as_bytes(), b" ", name, b"\n"].concat())
+        .collect();
+    fs::write(root.join("packed-refs"), packed)?;
     copy_objects(checkout, &commit, root).await?;
     write_index(root, &commit).await?;
     Ok(made)
@@ -188,6 +188,28 @@ async fn branch(checkout: &Path) -> Result<Option<Vec<u8>>> {
     Ok(name.starts_with(b"refs/heads/").then(|| name.to_vec()))
 }
 
+/// The full name (`refs/tags/…`) of the tag that `git describe --tags` gives
+/// for `commit`: the newest annotated one, else the first by name. `None`
+/// without a tag at exactly this commit.
+///
+/// Composer names the plugin's version in the zip after it. Only this one, and
+/// only its name: Composer would choose another one among several without their
+/// dates, and an annotated tag's text and author are nobody's business.
+///
+/// # Errors
+///
+/// [`Error::Git`] when git fails.
+async fn tag(checkout: &Path, commit: &str) -> Result<Option<Vec<u8>>> {
+    let mut list = git(checkout);
+    list.args(["for-each-ref", "--count=1", "--format=%(refname)"])
+        // The last one counts first. Lightweight tags have no date.
+        .args(["--sort=refname", "--sort=-taggerdate"])
+        .args(["--points-at", commit, "refs/tags"]);
+    let name = succeeded("for-each-ref", run(&mut list).await?)?;
+    let name = name.trim_ascii_end();
+    Ok(name.starts_with(b"refs/tags/").then(|| name.to_vec()))
+}
+
 /// Pack exactly the objects of `commit` (itself, its folders and files; not
 /// its parents) from `checkout` into the repository at `into`.
 ///
@@ -195,20 +217,15 @@ async fn branch(checkout: &Path) -> Result<Option<Vec<u8>>> {
 ///
 /// [`Error::Git`] when one is missing or git fails.
 async fn copy_objects(checkout: &Path, commit: &str, into: &Path) -> Result<()> {
-    let mut names = tempfile::tempfile_in(into)?;
-    let mut list = git(checkout);
-    list.args(["rev-list", "--objects", "--no-walk", commit]);
-    let listed = crate::process::save(&mut list, names.try_clone()?, MOST_OBJECT_NAMES)
-        .await
-        .map_err(|error| not_run(&error))?;
-    if !listed.status.success() {
-        return Err(failed("rev-list", &listed.stderr));
-    }
-    names.rewind()?;
+    // As git serves a clone with `--depth=1`: the commit counts as one without
+    // parents.
+    let mut wanted = tempfile::tempfile_in(into)?;
+    write!(wanted, "--shallow {commit}\n{commit}\n")?;
+    wanted.rewind()?;
     let mut pack = git(checkout);
-    pack.args(["pack-objects", "-q", "--delta-base-offset"])
+    pack.args(["pack-objects", "-q", "--revs", "--delta-base-offset"])
         .arg(into.join("objects").join("pack").join("pack"));
-    let packed = crate::process::feed(&mut pack, names)
+    let packed = crate::process::feed(&mut pack, wanted)
         .await
         .map_err(|error| not_run(&error))?;
     succeeded("pack-objects", packed).map(drop)
@@ -221,14 +238,18 @@ async fn copy_objects(checkout: &Path, commit: &str, into: &Path) -> Result<()> 
 ///
 /// [`Error::Git`] when git fails.
 async fn write_index(root: &Path, commit: &str) -> Result<()> {
+    succeeded("read-tree", run(&mut read_tree(root, commit)).await?).map(drop)
+}
+
+/// The command of [`write_index`].
+fn read_tree(root: &Path, commit: &str) -> Command {
     let mut read_tree = git(root);
     read_tree
-        // The user's configuration may split the index or change its format.
+        // The user's configuration may ask for another format.
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .args(["-c", "core.splitIndex=false", "--git-dir=."])
-        .args(["read-tree", commit]);
-    succeeded("read-tree", run(&mut read_tree).await?).map(drop)
+        .args(["--git-dir=.", "read-tree", commit]);
+    read_tree
 }
 
 /// A `git` in `dir` that starts no other program: see the module docs.

@@ -345,6 +345,23 @@ fn a_file_that_grows_or_shrinks_meanwhile_is_an_error() {
 }
 
 #[test]
+fn a_long_target_ends_with_a_nul_as_gnu_tar_writes_it() {
+    let holder = TempDir::new().unwrap();
+    let mut tar = SourceTar::create_in(holder.path()).unwrap();
+    let target = "t".repeat(101);
+    tar.add_link(Path::new("l"), target.as_bytes(), 0).unwrap();
+
+    let mut archive = tar::Archive::new(tar.finish().unwrap());
+    let mut raw = archive.entries().unwrap().raw(true);
+    let mut long = raw.next().unwrap().unwrap();
+    let mut content = String::new();
+    long.read_to_string(&mut content).unwrap();
+
+    assert_eq!(long.header().entry_type(), EntryType::GNULongLink);
+    assert_eq!(content, target + "\0");
+}
+
+#[test]
 fn a_size_beyond_eight_gigabytes_fits_into_the_header() {
     let mut header = header(EntryType::Regular, PLAIN, 0);
     header.set_size(20 << 30);
