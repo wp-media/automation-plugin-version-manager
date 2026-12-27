@@ -75,12 +75,11 @@ enum WpAction {
     /// directory (--activate to activate them; asks before replacing,
     /// reinstalling or switching)
     ///
-    /// A build made here is stopped after 1 h in all, or 30 min in one step,
-    /// and opening the `--repo` clone before it after 30 min, which no option
-    /// of `wp install` changes. Waiting for an identical build, at most
-    /// 15 min, counts for the 1 h. For a slower one, run `apvm build` with
-    /// --timeout or --step-timeout first: with --warm-cache, so that it is
-    /// installed from the cache, or to get a zip for --zip.
+    /// A build made here is stopped after 1 h in all (--build-timeout), or
+    /// 30 min in one step (--build-step-timeout), and so is opening the
+    /// `--repo` clone before it. Waiting for an identical build counts: at
+    /// most a quarter of --build-timeout, or --build-step-timeout if shorter
+    /// (15 min by default).
     Install(install::InstallArgs),
     /// Activate plugins, each verified, then check that WordPress boots (an
     /// active sibling is switched off first unless --keep-siblings)

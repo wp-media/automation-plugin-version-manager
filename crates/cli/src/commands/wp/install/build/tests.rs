@@ -8,6 +8,7 @@
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::Duration;
 
 use apvm_sites::inventory::io;
 use apvm_sites::ops::model::{IfInstalled, SiteInput};
@@ -251,22 +252,11 @@ enum Build {
     Fails,
     /// The config file is refused, quoting `ghp_SECRET`.
     BadConfig,
-    /// The build is stopped at the default limit of this step, or of the
-    /// whole build (`None`).
-    TimesOut(Option<&'static str>),
+    /// The build is stopped at this limit, of this step or of the whole
+    /// build (`None`).
+    TimesOut(Duration, Option<&'static str>),
     /// Built, but the plan refuses these packages.
     Refused(Vec<PluginPackage>),
-}
-
-/// The error of a build stopped at the default limit of `step`, or of the
-/// whole build (`None`).
-fn stopped(step: Option<&str>) -> apvm_core::Error {
-    let limit = match step {
-        Some(_) => apvm_core::BuildLimits::DEFAULT_STEP,
-        None => apvm_core::BuildLimits::DEFAULT_BUILD,
-    };
-    let step = step.map(str::to_string);
-    apvm_core::Error::BuildTimedOut { limit, step }
 }
 
 /// A [`Packager`] that makes [`Build`] and records it.
@@ -294,7 +284,10 @@ impl Packager for FakePackager {
             Build::BadConfig => Err(Failure::unusable_config(apvm_core::Error::Config(
                 "invalid type: string \"ghp_SECRET\"".into(),
             ))),
-            Build::TimesOut(step) => Err(stopped(step).into()),
+            Build::TimesOut(limit, step) => {
+                let step = step.map(str::to_string);
+                Err(apvm_core::Error::BuildTimedOut { limit, step }.into())
+            }
             _ => Ok((self.build.clone(), holder)),
         }
     }
@@ -304,7 +297,7 @@ impl Packager for FakePackager {
             Build::Packages(packages) => Ok(plan.bind(packages.clone())?),
             Build::Rebound(bound) => Ok((**bound).clone()),
             Build::Refused(_) => Err(Failure::Usage("another plugin".into())),
-            Build::Fails | Build::BadConfig | Build::TimesOut(_) => Err(Failure::Usage(
+            Build::Fails | Build::BadConfig | Build::TimesOut(..) => Err(Failure::Usage(
                 "an unfinished build has nothing to bind".into(),
             )),
         }
@@ -670,24 +663,33 @@ fn the_run_log_does_not_quote_a_bad_config_file() {
 
 #[test]
 fn a_build_stopped_at_a_limit_changes_nothing_and_says_how_to_give_it_longer() {
-    for (step, option, reason) in [
+    let day = Duration::from_secs(86_400);
+    for (limit, step, option, reason) in [
         (
+            BuildLimits::DEFAULT_STEP,
             Some("npm ci"),
-            "--step-timeout <SECS>",
+            Some("--build-step-timeout"),
             "step 'npm ci' did not finish within 30 min",
         ),
-        (None, " --timeout <SECS>", "it did not finish within 1 h"),
+        (
+            BuildLimits::DEFAULT_BUILD,
+            None,
+            Some("--build-timeout"),
+            "it did not finish within 1 h",
+        ),
+        // Nothing longer is accepted, so nothing is advised.
+        (day, None, None, "it did not finish within 24 h"),
     ] {
         let ran = run_install(
             install(vec![imagify()], IfInstalled::Fail),
             &[site("shop", &[])],
-            Some(Build::TimesOut(step)),
+            Some(Build::TimesOut(limit, step)),
             run_args(false, true, true),
             None,
         );
         let failure = ran.result.expect_err("stopped");
         assert_eq!(failure.code(), "build_timed_out");
-        // The error names no option: an install has none.
+        // The error names no option: the advice does.
         assert_eq!(
             failure.to_string(),
             format!("The build was stopped: {reason}")
@@ -697,23 +699,10 @@ fn a_build_stopped_at_a_limit_changes_nothing_and_says_how_to_give_it_longer() {
         let last = log.lines().last().expect("a line");
         assert!(last.contains("failed: build_timed_out: "), "{log}");
 
-        let advice: Vec<&str> = ran
-            .console
-            .err
-            .lines()
-            .filter(|line| line.starts_with("advice: "))
-            .collect();
-        assert_eq!(advice.len(), 2, "{}", ran.console.err);
-        assert!(
-            advice.iter().all(|line| line.contains(option)),
-            "{advice:?}"
-        );
-        assert!(
-            advice[0].starts_with("advice: an install cannot raise a build's time limits; "),
-            "{advice:?}"
-        );
-        assert!(advice[0].contains("--warm-cache"), "{advice:?}");
-        assert!(advice[1].contains("--zip <FILE>"), "{advice:?}");
+        let errors = ran.console.err.lines();
+        let advice: Vec<&str> = errors.filter(|line| line.starts_with("advice: ")).collect();
+        let expected = option.map(|it| format!("advice: raise the limit with {it} <SECS>"));
+        assert_eq!(advice, Vec::from_iter(expected), "{}", ran.console.err);
         // The `--json` document has the same as hints.
         let notices = ran.console.notices.iter();
         let hints = notices.filter(|note| note.kind == HINT);

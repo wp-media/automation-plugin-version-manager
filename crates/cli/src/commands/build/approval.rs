@@ -48,11 +48,11 @@ pub enum BuildFailure {
 
 impl fmt::Display for BuildFailure {
     /// The core error's message, or the refusal's. A build stopped at a time
-    /// limit also says how to raise it ([`limit_option`]); installs, which
-    /// have no such option, show the core error itself.
+    /// limit also says how to raise it ([`limit_option`]); installs show the
+    /// core error itself and [`raise_advice`] beside it.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Core(error) => match limit_option(error) {
+            Self::Core(error) => match limit_option(error, &BUILD_LIMITS) {
                 Some(option) => write!(f, "{error} (raise it with {option} <SECS>)"),
                 None => error.fmt(f),
             },
@@ -61,17 +61,39 @@ impl fmt::Display for BuildFailure {
     }
 }
 
-/// The option of `apvm build` that raises the time limit `error` reached.
+/// The options that set a command's build time limits.
+#[derive(Debug)]
+pub struct LimitOptions {
+    /// The whole build's.
+    build: &'static str,
+    /// Each step's.
+    step: &'static str,
+}
+
+/// The options of `apvm build`.
+pub const BUILD_LIMITS: LimitOptions = LimitOptions {
+    build: "--timeout",
+    step: "--step-timeout",
+};
+
+/// The options of `apvm wp install`.
+pub const INSTALL_LIMITS: LimitOptions = LimitOptions {
+    build: "--build-timeout",
+    step: "--build-step-timeout",
+};
+
+/// The option that raises the time limit `error` reached.
 ///
 /// # Arguments
 ///
 /// * `error` - Why the build failed
+/// * `options` - The options of the command that ran it
 ///
 /// # Returns
 ///
-/// `--step-timeout` for a step's limit, `--timeout` for the whole build's;
-/// `None` for any other error, and for a limit that cannot be raised.
-pub fn limit_option(error: &Error) -> Option<&'static str> {
+/// The step's option for a step's limit, else the whole build's; `None` for
+/// any other error, and for a limit that cannot be raised.
+fn limit_option(error: &Error, options: &LimitOptions) -> Option<&'static str> {
     let Error::BuildTimedOut { limit, step } = error else {
         return None;
     };
@@ -79,9 +101,25 @@ pub fn limit_option(error: &Error) -> Option<&'static str> {
         return None;
     }
     Some(match step {
-        Some(_) => "--step-timeout",
-        None => "--timeout",
+        Some(_) => options.step,
+        None => options.build,
     })
+}
+
+/// How to raise the time limit `error` reached, as a line of advice.
+///
+/// # Arguments
+///
+/// * `error` - Why the build failed
+/// * `options` - The options of the command that ran it
+///
+/// # Returns
+///
+/// The line, without its line end; `None` where no option helps
+/// ([`limit_option`]).
+pub fn raise_advice(error: &Error, options: &LimitOptions) -> Option<String> {
+    let option = limit_option(error, options)?;
+    Some(format!("advice: raise the limit with {option} <SECS>"))
 }
 
 impl std::error::Error for BuildFailure {
@@ -1336,6 +1374,32 @@ mod tests {
             stopped(86_400, None),
             "The build was stopped: it did not finish within 24 h"
         );
+    }
+
+    #[test]
+    fn a_reached_limit_names_the_option_of_the_command_that_ran_the_build() {
+        let stopped = |secs, step: Option<&str>| Error::BuildTimedOut {
+            limit: std::time::Duration::from_secs(secs),
+            step: step.map(str::to_string),
+        };
+        for (options, build, step) in [
+            (&BUILD_LIMITS, "--timeout", "--step-timeout"),
+            (&INSTALL_LIMITS, "--build-timeout", "--build-step-timeout"),
+        ] {
+            for (error, expected) in [
+                (stopped(3600, None), Some(build)),
+                (stopped(1800, Some("npm ci")), Some(step)),
+                (stopped(86_399, None), Some(build)),
+                // Nothing longer is accepted.
+                (stopped(86_400, None), None),
+                (stopped(86_400, Some("npm ci")), None),
+                (Error::Build("npm ci failed".to_string()), None),
+            ] {
+                assert_eq!(limit_option(&error, options), expected, "{error}");
+                let advice = expected.map(|it| format!("advice: raise the limit with {it} <SECS>"));
+                assert_eq!(raise_advice(&error, options), advice, "{error}");
+            }
+        }
     }
 
     #[test]

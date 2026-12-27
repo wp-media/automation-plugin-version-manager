@@ -23,7 +23,7 @@ use apvm_core::{
     Apvm, ArtifactOrigin, BuildOutput, Error, ForkInfo, LocalOrigin, ProducedArtifact, ResolvedRef,
 };
 
-use super::approval::{Ask, limit_option};
+use super::approval::{Ask, BUILD_LIMITS, raise_advice};
 use super::{BuildArgs, BuildFailure, SourceArgs, View, reference_line};
 use crate::commands::inventory::{Console, Failure, HINT, Note};
 use crate::commands::json::Reply;
@@ -468,8 +468,7 @@ fn failed(
         BuildFailure::NotApproved(message) => return Failure::NotApproved(message),
         BuildFailure::Core(error) => error,
     };
-    if let Some(option) = limit_option(&error) {
-        let advice = format!("advice: raise the limit with {option} <SECS>");
+    if let Some(advice) = raise_advice(&error, &BUILD_LIMITS) {
         (console.err)(&format!("{advice}\n"));
         console.note(HINT, &advice);
     }

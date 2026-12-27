@@ -1457,21 +1457,23 @@ fn a_clone_not_opened_in_time_is_told_with_what_to_check() {
             step: Some("resolve the reference".into()),
         })
     };
-    // Not a build's advice: its cache and its limits cannot help here.
-    let advice = "advice: the --repo directory did not answer in time; check its disk or \
-                  network mount";
+    // The disk first: at the default limit it is the likely cause.
+    let advice = [
+        "advice: the --repo directory did not answer in time; check its disk or network mount",
+        "advice: raise the limit with --build-step-timeout <SECS>",
+    ];
 
     let (failure, text) = refused(late(), false);
     assert_eq!(failure.exit_code(), 1);
     assert_eq!(text.out, "");
-    assert_eq!(text.err, format!("{advice}\n"));
+    assert_eq!(text.err, format!("{}\n{}\n", advice[0], advice[1]));
 
     let (_, json) = refused(late(), true);
     assert_eq!(json.err, text.err);
     let document = json.document();
     assert_eq!(document["error"]["code"], "build_timed_out");
-    let hint = serde_json::json!([{ "kind": "hint", "message": advice }]);
-    assert_eq!(document["notices"], hint);
+    let hints = advice.map(|line| serde_json::json!({ "kind": "hint", "message": line }));
+    assert_eq!(document["notices"], serde_json::json!(hints));
 
     // Any other refusal says what to do itself.
     let (_, other) = refused(Failure::Usage("no such plugin".into()), false);

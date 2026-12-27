@@ -892,16 +892,22 @@ fn a_build_that_hangs_in_a_step_ends_and_names_the_option() {
 }
 
 #[test]
-fn installs_help_says_what_limits_its_build_and_how_to_get_around_it() {
+fn installs_help_says_what_limits_its_build_and_how_to_change_it() {
     let out = Sandbox::new().run(&["wp", "install", "--help"]);
     assert_exit(&out, 0);
     let help = stdout(&out);
     let words: Vec<&str> = help.split_whitespace().collect();
     let help = words.join(" ");
     for part in [
-        "stopped after 1 h in all, or 30 min in one step",
-        "Waiting for an identical build, at most 15 min, counts for the 1 h.",
-        "run `apvm build` with --timeout or --step-timeout first",
+        "stopped after 1 h in all (--build-timeout), or 30 min in one step (--build-step-timeout), \
+         and so is opening the `--repo` clone before it.",
+        "Waiting for an identical build counts: at most a quarter of --build-timeout, or \
+         --build-step-timeout if shorter (15 min by default).",
+        "--build-timeout <SECS> With <PLUGIN>: stop the build",
+        "Limits the build only, not the work on the sites",
+        "[default: 3600]",
+        "--build-step-timeout <SECS> With <PLUGIN>: stop the build",
+        "[default: 1800]",
     ] {
         assert!(help.contains(part), "{help}");
     }

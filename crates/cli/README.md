@@ -42,7 +42,8 @@ apvm build <PLUGIN> <GIT_REF> [OUTPUT] [OPTIONS]
 
 `<PLUGIN> <GIT_REF>`, `--ver`, `--variants`, `--no-cache`, `--trust-fork`, `--repo`,
 `--uncommitted` and `--from-repo` are the source arguments `apvm wp install` shares to install a build on sites
-(there `--variants` has no default). It does not share `--timeout` and `--step-timeout`.
+(there `--variants` has no default). `--timeout` and `--step-timeout` are
+`--build-timeout` and `--build-step-timeout` there.
 
 ### Arguments
 
@@ -107,20 +108,15 @@ build's `--timeout`, but it is stopped at both limits (e.g. on a dead network
 mount: `step 'resolve the reference' did not finish within 30 min`). Time in
 which apvm is suspended (Ctrl+Z) counts.
 
-The build of `apvm wp install <PLUGIN> <GIT_REF>`, and opening its `--repo`
-clone, have the default limits and no option for them. For a build that needs
-longer, either
-
-- put it in the cache first, with the same `--variants` and `--ver`, then
-  install: `apvm build <PLUGIN> <GIT_REF> --warm-cache --step-timeout <SECS>`;
-- or, when the cache cannot serve it (`--no-cache`, `--repo`, `--from-repo`,
-  another owner's fork, cache turned off), build it and install the zip:
-  `apvm build … --step-timeout <SECS>`, then `apvm wp install --zip <FILE>`.
-
-An install whose build is stopped prints both as `advice: …` lines (with `--json`
-also as `hint` notices). One whose `--repo` clone was not opened in time prints
-`advice: the --repo directory did not answer in time; check its disk or network
-mount` instead.
+`apvm wp install <PLUGIN> <GIT_REF>` has options of its own for the same limits,
+with the same values and defaults: `--build-timeout <SECS>` and
+`--build-step-timeout <SECS>` (both need `<PLUGIN>`: refused with `--zip` alone).
+They limit the build, and opening the `--repo` clone before it, never the work
+on the sites. An install whose build is stopped changes no site and prints
+`advice: raise the limit with --build-step-timeout <SECS>` (or
+`--build-timeout`; with `--json` also as a `hint` notice). One whose `--repo`
+clone was not opened in time prints `advice: the --repo directory did not answer
+in time; check its disk or network mount` before that line.
 
 ### Identical builds
 
@@ -130,7 +126,8 @@ take the files from the cache (`cache`, `Source: all from cache`). The spinner
 says `Waiting for another build of …`; `--verbose` prints `[Waiting for another
 build] …`. If that build fails or is stopped, one that waits takes over. A build
 waits at most a quarter of `--timeout`, or `--step-timeout` if that is shorter
-(15 min by default); then it says so (`⚠ another build of … is still running
+(15 min by default; for an install, of `--build-timeout`, or
+`--build-step-timeout`); then it says so (`⚠ another build of … is still running
 after 15 min; building it here too`) and builds in the time left. So a build
 that needs more than three quarters of its `--timeout` can be stopped after a
 full wait: raise it, or use `--no-cache`, which never waits. It does not wait
@@ -709,7 +706,7 @@ apvm wp run -g qa -y -- cache flush               # may write: asks, or -y
 | `status` | targets; exactly one of `<SLUG>…`, `--project <NAME>`, `--all [--exclude <SLUG>,…]`; `--expect installed\|absent\|active\|active-network\|inactive`, `--version <VERSION>`, `--variant <VARIANT>`, `--ownership`, `-j`/`--jobs <N>` |
 | `is-installed <SLUG>…` | targets; `--quiet` (prints nothing; not with `--json`) |
 | `is-active <SLUG>…` | targets; `--network` (network-active only), `--quiet` |
-| `install` | targets; SOURCES, at least one: `<PLUGIN> <GIT_REF>` (as `build`) with `--variants <V>,…` (required for a plugin with several), `-v`/`--ver <VERSION>`, `--no-cache`, `--repo <DIR> [--uncommitted]` or `--from-repo <OWNER/REPO>`, `--trust-fork`, and/or `--zip <FILE>` (repeatable); `--if-installed fail\|skip\|replace\|reinstall` or `--force` (= `replace`); `--activate [--network] [--keep-siblings]`, `--no-health-check`, `--allow-file-mods`; RUN |
+| `install` | targets; SOURCES, at least one: `<PLUGIN> <GIT_REF>` (as `build`) with `--variants <V>,…` (required for a plugin with several), `-v`/`--ver <VERSION>`, `--no-cache`, `--repo <DIR> [--uncommitted]` or `--from-repo <OWNER/REPO>`, `--trust-fork`, `--build-timeout <SECS>`, `--build-step-timeout <SECS>`, and/or `--zip <FILE>` (repeatable); `--if-installed fail\|skip\|replace\|reinstall` or `--force` (= `replace`); `--activate [--network] [--keep-siblings]`, `--no-health-check`, `--allow-file-mods`; RUN |
 | `activate` | targets; PLUGINS (as `status`); `--network`, `--keep-siblings`, `--no-health-check`; RUN: `--dry-run`, `-y`/`--yes`, `-j`/`--jobs <N>`, `--lock-wait <SECS>` (default 60, 0–86400) |
 | `deactivate` | targets; PLUGINS; `--no-load`; RUN |
 | `uninstall` | targets; PLUGINS; `--allow-file-mods`; RUN |
@@ -843,7 +840,9 @@ confirmation and only when a site runs a step, never with `--dry-run`;
 only then are the config, token and cache touched; its zips live in a
 private temp dir until the apply ends. A failed build changes nothing
 (`build_failed`; `build_timed_out` when it reached a [time
-limit](#time-limits), which an install cannot change; `invalid_input` for a missing git reference or an
+limit](#time-limits): 1 h in all or 30 min per step, unless `--build-timeout` or
+`--build-step-timeout` says otherwise, each of which the run log's
+`build:` line then has, e.g. ` build-timeout 2 h build-step-timeout 90 min`; `invalid_input` for a missing git reference or an
 unreadable config); a fork PR not owned by the registry owner asks `[y/N]` when
 the build starts (stdin and stderr terminals; on stderr with `--json`), before
 any site is locked, or builds unasked with `--trust-fork` (needs `<PLUGIN>`;
@@ -857,14 +856,14 @@ included); shown as `Source   wp-rocket · HEAD (local: /src/wp-rocket[, +
 uncommitted changes]; built after confirmation; not cached)`; an untrusted
 clone asks as a fork PR does (`not_approved` when refused); `--uncommitted`
 on a ref that is not `HEAD` is `invalid_input`; the run log's `build:` line
-ends ` local '<root>'[ +uncommitted]`;
+has ` local '<root>'[ +uncommitted]`;
 `--from-repo <OWNER/REPO>` (needs `<PLUGIN>`, conflicts with `--repo`) builds
 from another GitHub repository as `apvm build --from-repo` does, never cached:
 a `release:` ref is `invalid_input` before any site (`--dry-run` included);
 shown as `Source   wp-rocket · pr:3 (repo: <owner/repo>; built after
 confirmation; not cached)`; another owner's repository asks as a fork PR does
 (`not_approved` when refused); not found is `invalid_input`; the run log's
-`build:` line ends ` repo '<owner/repo>'`;
+`build:` line has ` repo '<owner/repo>'`;
 a `--ver`
 the build would refuse (other than letters, digits, `.`, `_`, `+`, `-`;
 max 64) is `invalid_input` before any site;

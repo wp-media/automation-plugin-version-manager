@@ -105,7 +105,11 @@ fn zips_alone_have_no_source_and_no_build() {
 fn a_build_that_failed_keeps_what_it_told() {
     for (build, code, hints) in [
         (Build::Fails, "build_failed", 0),
-        (Build::TimesOut(Some("npm ci")), "build_timed_out", 2),
+        (
+            Build::TimesOut(BuildLimits::DEFAULT_STEP, Some("npm ci")),
+            "build_timed_out",
+            1,
+        ),
     ] {
         let mut ran = run_json(build, run_args(false, true, true), None);
         let document = document(&mut ran);

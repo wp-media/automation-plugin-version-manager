@@ -6,7 +6,8 @@
 //!                 [--activate [--network] [--keep-siblings]] [--no-health-check]
 //!                 [--allow-file-mods] RUN
 //! SOURCES (at least one): [<PLUGIN> <GIT_REF> [--variants <V>[,<V>]] [-v|--ver <VERSION>] [--no-cache]
-//!                          [--repo <DIR> [--uncommitted] | --from-repo <OWNER/REPO>] [--trust-fork]]
+//!                          [--repo <DIR> [--uncommitted] | --from-repo <OWNER/REPO>] [--trust-fork]
+//!                          [--build-timeout <SECS>] [--build-step-timeout <SECS>]]
 //!                         [--zip <FILE>]…
 //! ```
 //!
@@ -58,7 +59,7 @@ use self::build::{ApvmPackager, BuildContext, BuildEngine};
 use super::args::{FileModArgs, RunArgs, TargetArgs};
 use super::lifecycle::{self, Job, RunNotes, RunWarning};
 use super::list::Context;
-use crate::commands::build::{OriginArgs, SourceArgs, local};
+use crate::commands::build::{OriginArgs, SourceArgs, build_limits, limit_parser, local};
 use crate::commands::inventory::{Console, Failure, FlagMap, Terminal, table};
 
 pub mod build;
@@ -125,6 +126,30 @@ pub struct InstallArgs {
     /// `--from-repo` (need `<PLUGIN>`)
     #[command(flatten)]
     origin: OriginArgs,
+    /// `--build-timeout`: the longest the build may take in all, in seconds
+    /// (needs `<PLUGIN>`)
+    #[arg(
+        long,
+        help = BUILD_TIMEOUT_HELP,
+        long_help = BUILD_TIMEOUT_LONG_HELP,
+        value_name = "SECS",
+        requires = "plugin",
+        value_parser = limit_parser,
+        default_value_t = BuildLimits::DEFAULT_BUILD.as_secs()
+    )]
+    build_timeout: u64,
+    /// `--build-step-timeout`: the longest one step of the build may take, in
+    /// seconds (needs `<PLUGIN>`)
+    #[arg(
+        long,
+        help = BUILD_STEP_TIMEOUT_HELP,
+        long_help = BUILD_STEP_TIMEOUT_LONG_HELP,
+        value_name = "SECS",
+        requires = "plugin",
+        value_parser = limit_parser,
+        default_value_t = BuildLimits::DEFAULT_STEP.as_secs()
+    )]
+    build_step_timeout: u64,
     /// A plugin zip to install (repeatable); inspected locally before any
     /// site is reached
     #[arg(long = "zip", value_name = "FILE", required_unless_present = "plugin")]
@@ -225,6 +250,30 @@ const FROM_REPO_LONG_HELP: &str = "With <PLUGIN>: build from another GitHub repo
      owner's asks first once the plan is confirmed (see --trust-fork). A private one needs a \
      token that can read it. Conflicts with --repo.";
 
+/// `--build-timeout`'s help (a constant, as rustdoc takes a bare `<PLUGIN>`
+/// in a doc comment for an HTML tag).
+const BUILD_TIMEOUT_HELP: &str = "With <PLUGIN>: stop the build when it takes longer than this \
+     in all, in seconds (at most 86400: 24 h)";
+
+/// `--build-timeout`'s long help.
+const BUILD_TIMEOUT_LONG_HELP: &str = "With <PLUGIN>: stop the build when it takes longer than \
+     this in all, in seconds (at most 86400: 24 h)\n\n\
+     Limits the build only, not the work on the sites; starts anew once you approve untrusted \
+     code. Waiting for another build of the same artifacts counts: at most a quarter of this \
+     time, or --build-step-timeout if shorter (15 min by default). Opening the --repo clone \
+     comes before the build and is stopped when it alone takes this long.";
+
+/// `--build-step-timeout`'s help.
+const BUILD_STEP_TIMEOUT_HELP: &str = "With <PLUGIN>: stop the build when one of its steps takes \
+     longer than this, in seconds (at most 86400: 24 h)";
+
+/// `--build-step-timeout`'s long help.
+const BUILD_STEP_TIMEOUT_LONG_HELP: &str = "With <PLUGIN>: stop the build when one of its steps \
+     takes longer than this, in seconds (at most 86400: 24 h)\n\n\
+     The steps of `apvm build --step-timeout`, opening the --repo clone included. \
+     --build-timeout still ends the whole build: raise both for a step that needs longer than \
+     that.";
+
 /// `--variants`' help in `wp install` (`apvm build`'s defaults to the
 /// builder's variants; an install never chooses silently, plan §6.9).
 const VARIANTS_HELP: &str = "With <PLUGIN>: comma-separated variants to install, required for a \
@@ -307,11 +356,17 @@ impl InstallArgs {
     /// [`Failure::Core`]: [`apvm_core::Error::LocalRepo`]
     /// (`invalid_input`) for a path that is no usable repository;
     /// [`apvm_core::Error::Git`] when `git` can't be run;
-    /// [`apvm_core::Error::BuildTimedOut`] (`build_timed_out`) at a build's
-    /// default limits, the only ones an install has.
+    /// [`apvm_core::Error::BuildTimedOut`] (`build_timed_out`) when it takes
+    /// longer than either of [`Self::limits`].
     async fn local_source(&self) -> Result<Option<LocalSource>, Failure> {
-        let origin = local::open_origin(&self.origin, BuildLimits::default()).await?;
+        let origin = local::open_origin(&self.origin, self.limits()).await?;
         Ok(origin.as_ref().map(local::source))
+    }
+
+    /// How long the build may take, and opening its `--repo` clone before
+    /// it: `--build-timeout` in all, `--build-step-timeout` for each step.
+    fn limits(&self) -> BuildLimits {
+        build_limits(self.build_timeout, self.build_step_timeout)
     }
 
     /// The build's arguments and its packager (`None` without a build),
@@ -341,7 +396,7 @@ impl InstallArgs {
             }));
         };
         let packager = ApvmPackager::new(build, source, &self.origin, self.run.json);
-        Ok(Some((source, packager.local(local))))
+        Ok(Some((source, packager.local(local).limits(self.limits()))))
     }
 
     /// Inspect the zips and declare the build (both refused before any

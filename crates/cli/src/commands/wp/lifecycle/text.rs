@@ -32,7 +32,7 @@ use apvm_sites::{Code, printable};
 use super::confirm::Confirmation;
 use super::record::PlanRecord;
 use super::words::{self, SiteUser};
-use crate::commands::build::approval::limit_option;
+use crate::commands::build::approval::{INSTALL_LIMITS, raise_advice};
 use crate::commands::inventory::{Failure, HINT, count, table};
 use crate::commands::wp::list::{code_diagnosis, diagnose_line};
 use crate::commands::wp::ownership;
@@ -384,9 +384,9 @@ pub fn result_advice(report: &Report, log: Option<&Path>) -> Vec<Advice> {
 }
 
 /// What to do about a run that failed before its report, for stderr and as
-/// notices of the `--json` document: when an install's build reached a time
-/// limit, how to give it longer, as an install has no option for it. Empty
-/// for any other failure (its message says it).
+/// a notice of the `--json` document: when an install's build reached a time
+/// limit, the option that raises it. Empty for any other failure (its message
+/// says it), and at the longest limit.
 ///
 /// # Arguments
 ///
@@ -395,34 +395,15 @@ pub fn failure_advice(failure: &Failure) -> Vec<Advice> {
     let Failure::Core(error) = failure else {
         return Vec::new();
     };
-    let Some(option) = limit_option(error) else {
-        return Vec::new();
-    };
-    let build = "apvm build <PLUGIN> <GIT_REF>";
-    vec![
-        (
-            HINT,
-            format!(
-                "advice: an install cannot raise a build's time limits; put the build in the \
-                 cache first, with the same --variants and --ver, then install again: \
-                 {build} --warm-cache {option} <SECS>"
-            ),
-        ),
-        (
-            HINT,
-            format!(
-                "advice: if the cache cannot serve it (--no-cache, --repo, --from-repo, another \
-                 owner's fork, cache turned off), build it and install the zip: \
-                 {build} {option} <SECS>, then apvm wp install --zip <FILE>"
-            ),
-        ),
-    ]
+    let advice = raise_advice(error, &INSTALL_LIMITS);
+    advice.map(|line| (HINT, line)).into_iter().collect()
 }
 
 /// What to do about a run that ended before its job was made, for stderr and
-/// as a notice of the `--json` document. Only opening an install's `--repo`
-/// clone can reach a time limit there, and more time does not help a disk or
-/// mount that does not answer. Empty for any other failure (its message says
+/// as notices of the `--json` document. Only opening an install's `--repo`
+/// clone can reach a time limit there: its disk or mount may not answer (the
+/// likely cause at the default limit, so it comes first), or the limit is too
+/// short ([`failure_advice`]). Empty for any other failure (its message says
 /// it).
 ///
 /// # Arguments
@@ -432,9 +413,11 @@ pub fn unopened_advice(failure: &Failure) -> Vec<Advice> {
     let Failure::Core(apvm_core::Error::BuildTimedOut { .. }) = failure else {
         return Vec::new();
     };
-    let advice = "advice: the --repo directory did not answer in time; check its disk or \
-                  network mount";
-    vec![(HINT, advice.into())]
+    let check = "advice: the --repo directory did not answer in time; check its disk or \
+                 network mount";
+    let mut advice = vec![(HINT, check.to_string())];
+    advice.extend(failure_advice(failure));
+    advice
 }
 
 /// An item's part of [`result_advice`], as [`item_details`] shows it.

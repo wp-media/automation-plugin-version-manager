@@ -33,7 +33,9 @@ use std::pin::Pin;
 
 use apvm_core::build::progress::{BuildEvent, ClosureReporter};
 use apvm_core::projects::ProjectRegistry;
-use apvm_core::{Apvm, BuildPackageRequest, BuiltPackages, ForkApproval, LocalOrigin, LocalSource};
+use apvm_core::{
+    Apvm, BuildLimits, BuildPackageRequest, BuiltPackages, ForkApproval, LocalOrigin, LocalSource,
+};
 use apvm_sites::ops::model::{OperationRequest, PackageSource, PlanOptions};
 use apvm_sites::ops::plan::{BatchPlan, Bound, Unbound};
 use apvm_sites::ops::report::Report;
@@ -246,6 +248,19 @@ impl ApvmPackager {
     #[must_use]
     pub fn local(mut self, local: Option<LocalSource>) -> Self {
         self.request = self.request.local(local);
+        self
+    }
+
+    /// This packager with other time limits for its build than the default
+    /// ones.
+    ///
+    /// # Arguments
+    ///
+    /// * `limits` - `--build-timeout` and `--build-step-timeout`; each
+    ///   attempt has them in full
+    #[must_use]
+    pub fn limits(mut self, limits: BuildLimits) -> Self {
+        self.request = self.request.limits(limits);
         self
     }
 
@@ -497,8 +512,8 @@ pub fn build_request(source: &SourceArgs) -> BuildPackageRequest {
 /// [`build_request`] with the approval a run starts with
 /// ([`approval::initial_approval`]: [`ForkApproval::Any`] under
 /// `--trust-fork`, else [`ForkApproval::Deny`]), so the run log's `build:`
-/// line ends ` approval any` with `--trust-fork` (plan S15), and the
-/// `--from-repo` repository (the line then ends ` repo '<owner/repo>'`).
+/// line has ` approval any` with `--trust-fork` (plan S15), and the
+/// `--from-repo` repository (the line then has ` repo '<owner/repo>'`).
 ///
 /// # Arguments
 ///
