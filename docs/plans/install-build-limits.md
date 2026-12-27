@@ -52,9 +52,9 @@ Status: **planned** for **3.8.0**. Settles Q1 of [3.7.0-build-dedup](3.7.0-build
 | P1 core | – | – | XS | low |
 | P2A CLI | P1 | P2B | S | low to medium |
 | P2B napi | P1 | P2A | S | low to medium |
-| P3 release | P1–P2B, and the WP Rocket license plan if it ships in 3.8.0 too | – | XS | low |
+| P3 release | P1–P2B, and P1–P6 of the [license plan](wp-rocket-license.md) if it ships in 3.8.0 too | – | XS | low |
 
-Stack: as it is (Rust edition 2024, clap 4.6, napi 3, vitest 5). **No new dependency.** Every phase ends with the validation of `AGENTS.md`; run apvm and the tests with `APVM_CACHE_DIR` and `APVM_INVENTORY` set to throwaway paths.
+Stack: as it is (Rust edition 2024, clap 4.6, napi 3, vitest 5). **No new dependency.** Every phase ends with the validation of `AGENTS.md`, with `RUSTDOCFLAGS="-D warnings"` for `cargo doc`, as CI does; run apvm and the tests with `APVM_CACHE_DIR` and `APVM_INVENTORY` set to throwaway paths.
 
 ### P1 — Core: an install's build has limits
 
@@ -101,7 +101,7 @@ fn limits_log(limits: &BuildLimits) -> String {
 **Code:**
 
 1. `cli/src/commands/build.rs`
-   - `limit_parser` becomes `pub(crate)`; its doc names all four options.
+   - `limit_parser` becomes `pub(crate)`; its doc and that of `MAX_LIMIT_SECS` name all four options.
    - New `pub(crate) fn build_limits(build_secs: u64, step_secs: u64) -> BuildLimits`; `BuildArgs::limits` calls it.
    - Correct the comment "an install's build always has the default limits" (on `timeout`): an install has options of its own, because `--timeout` means something else in the `wp` commands.
 2. `cli/src/commands/build/approval.rs`
@@ -110,11 +110,11 @@ fn limits_log(limits: &BuildLimits) -> String {
    - New `pub fn raise_advice(error: &Error, options: &LimitOptions) -> Option<String>`: `advice: raise the limit with {option} <SECS>`.
 3. `cli/src/commands/build/json.rs`, `failed`: use `raise_advice(&error, &BUILD_LIMITS)`. The output does not change.
 4. `cli/src/commands/wp/install.rs`
-   - `InstallArgs`: two fields after `origin`:
+   - `InstallArgs`: two fields after `origin` (backticks around `<PLUGIN>`: rustdoc reads it as an HTML tag otherwise):
 
      ```rust
-     /// With <PLUGIN>: stop the build when it takes longer than this in all,
-     /// in seconds (at most 86400: 24 h)
+     /// With `<PLUGIN>`: stop the build when it takes longer than this in
+     /// all, in seconds (at most 86400: 24 h)
      ///
      /// Limits the build only, not the work on the sites; starts anew once you
      /// approve untrusted code. Waiting for another build of the same artifacts
@@ -124,8 +124,8 @@ fn limits_log(limits: &BuildLimits) -> String {
      #[arg(long, value_name = "SECS", requires = "plugin", value_parser = limit_parser,
            default_value_t = BuildLimits::DEFAULT_BUILD.as_secs())]
      build_timeout: u64,
-     /// With <PLUGIN>: stop the build when one of its steps takes longer than
-     /// this, in seconds (at most 86400: 24 h)
+     /// With `<PLUGIN>`: stop the build when one of its steps takes longer
+     /// than this, in seconds (at most 86400: 24 h)
      ///
      /// The steps of `apvm build --step-timeout`, opening the --repo clone
      /// included. --build-timeout still ends the whole build: raise both for a
@@ -153,6 +153,7 @@ fn limits_log(limits: &BuildLimits) -> String {
 | Test | Change |
 |---|---|
 | `wp/install/build/tests.rs`: `a_build_stopped_at_a_limit_changes_nothing_and_says_how_to_give_it_longer` | exactly one advice line, with the install's option; the hints equal it. The rest stays (error text, nothing applied, log) |
+| `wp/install/build/tests/document.rs`: `a_build_that_failed_keeps_what_it_told` | `TimesOut` gives 1 hint instead of 2 |
 | `wp/lifecycle/tests.rs`: `a_clone_not_opened_in_time_is_told_with_what_to_check` | two lines and two hints, in this order |
 | `cli/tests/cli_commands.rs`: `installs_help_says_what_limits_its_build_and_how_to_get_around_it` | the new help text; rename to `installs_help_says_what_limits_its_build_and_how_to_change_it` |
 
@@ -162,7 +163,7 @@ fn limits_log(limits: &BuildLimits) -> String {
 
 - `wp/install/tests.rs`
   - Limits: none given, one, both, a step limit above the build limit, the bounds 1 and 86400.
-  - Refused for both options (`0`, `86401`, 40 digits, `1.5`, `30m`, `-1`, empty): `ValueValidation`, naming the option and `seconds from 1 to 86400 (24 h)`.
+  - Refused for both options (`0`, `86401`, 40 digits, `1.5`, `30m`, `-1`, empty), typed as `--option=value` like in `a_time_limit_is_a_whole_number_of_seconds_up_to_a_day` (`--build-timeout -1` is an `UnknownArgument`): `ValueValidation`, naming the option and `seconds from 1 to 86400 (24 h)`.
   - With `--zip` alone each is `MissingRequiredArgument` naming `<PLUGIN>`, also with its default value (`3600`, `1800`). With a build beside `--zip` it parses, and `--zip` alone without them too (D3).
 - `wp/install/tests/local.rs`
   - Like `a_clone_not_opened_in_time_ends_the_install_before_anything_is_reached`, with `--build-step-timeout 60` and with `--build-timeout 60`, once with `--dry-run`: advancing the clock by 60 s ends it (`… did not finish within 1 min`), nothing reached. The existing test stays: it covers the default.
@@ -179,14 +180,14 @@ fn limits_log(limits: &BuildLimits) -> String {
 
 | File | What |
 |---|---|
-| `cli/README.md` | Build Command: "It does not share `--timeout` …" → names the install's own two. "Time limits": the paragraph and list "The build of `apvm wp install` … have the default limits and no option", and the one on `advice:` lines, become: the options, that they limit the build and opening the clone, never the sites, need `<PLUGIN>`, and D9/D10. "Identical builds": for an install the same quarter, of `--build-timeout`. `wp install` section: "which an install cannot change" → the options; the ` build-timeout …` suffixes of the `build:` line |
-| `.claude/skills/apvm-cli/SKILL.md` | option table of `build` ("Not an option of `apvm wp install`" → `--build-timeout` there), "Time limits", the `wp install` paragraph ("cannot change"; "within 30 min"), the row of the error table, an example with the options |
+| `cli/README.md` | Build Command: "It does not share `--timeout` …" → names the install's own two. "Time limits": the paragraph and list "The build of `apvm wp install` … have the default limits and no option", and the one on `advice:` lines, become: the options, that they limit the build and opening the clone, never the sites, need `<PLUGIN>`, and D9/D10. "Identical builds": for an install `--build-timeout` / `--build-step-timeout`. The `install` row of the `wp` command table. `wp install` section: "which an install cannot change" → the options; the ` build-timeout …` suffixes of the `build:` line |
+| `.claude/skills/apvm-cli/SKILL.md` | option table of `build` ("Not an option of `apvm wp install`" → `--build-timeout` there), "Time limits", "Identical builds" (as in the README), the synopsis of `install` in the `wp` table, the `wp install` paragraph ("cannot change"; "opened within 30 min"), the row of the error table, an example with the options |
 | `.claude/skills/apvm-cli/references/sites.md` | `SOURCES` synopsis of `wp install`; the `build_timed_out` passage (the way over the cache and `commit:<sha>` goes); format of the `build:` line; "not opened within 30 min" and its advice; the row in the table of codes |
 | `AGENTS.md` | the two options in the list of `install`'s SOURCES; the suffixes in the list of run log texts |
 
 `references/json.md` needs no change: `build_timed_out` and `hint` are described in general.
 
-**Done when:** the validation passes, no text says any more that an install cannot change its limits (`grep -rnE "cannot (raise|change)|no option|default limits" crates/cli .claude/skills` shows only other subjects), and the output of `apvm build` is unchanged (its tests pass unmodified).
+**Done when:** the validation passes; every row of the docs table is done; no text says any more that an install cannot change its limits (`grep -rnE "cannot (raise|change)|no (such )?option|[Nn]ot an option|not share|default limits|only ones an install|(opened|not opened) within 30" crates/cli .claude/skills` shows only other subjects); and the output of `apvm build` is unchanged (its tests pass unmodified).
 
 ### P2B — napi: `buildTimeoutMs`, `buildStepTimeoutMs`
 
@@ -228,30 +229,28 @@ fn limits_log(limits: &BuildLimits) -> String {
   - A stopped build, offline: a `repoPath` repository made as in the `repoPath` test, `trustFork: true`, `buildTimeoutMs: 1`. It rejects with `BuildTimedOut`, `timeoutMs: 1`, `step: null`, the hint; `err.log` ends `failed: build_timed_out: <message>`; no site changed. The same with `buildStepTimeoutMs: 1`: `step` is a string (do not check which).
   - `// @ts-expect-error` for a string as `buildTimeoutMs`; the call rejects.
 
-**Docs:** `napi/README.md`: "Time limits" (both options; the paragraph "`installBuild()` always has the defaults" becomes: its own two options, the build only, no site changed when it rejects), the `installBuild` entry (options; the `build:` line), the `BuildTimedOut` row.
+**Docs:** `napi/README.md`: "Time limits" (both options; the paragraph "`installBuild()` always has the defaults" becomes: its own two options, the build only, no site changed when it rejects; a wrong type throws synchronously for `build()` and `warmCache()`, but rejects for `installBuild()`), "Identical builds" (`buildTimeoutMs` / `buildStepTimeoutMs` for `installBuild()`), the `installBuild` entry (options; the `build:` line), the `BuildTimedOut` row, the `InvalidArg` row (a limit out of range).
 
 `index.js`, `index.d.ts` and `*.node` are made by CI: build them to run the tests, restore them before the commit.
 
-**Done when:** the validation passes, `npm run typecheck` and `npm test` too, and `build()`'s and `warmCache()`'s messages are unchanged (their tests pass unmodified).
+**Done when:** the validation passes, `npm run typecheck` and `npm test` too; `grep -rnE "cannot give it longer|no option|always has the defaults" crates/napi/src crates/napi/README.md` shows only other subjects; and `build()`'s and `warmCache()`'s messages are unchanged (their tests pass unmodified).
 
 ### P3 — Release 3.8.0
 
-One release phase for all plans that ship in 3.8.0.
+The one release phase for this plan and the license plan (its P7).
 
 1. Version, as in `7fb3863`: `Cargo.toml`, `Cargo.lock`, `package.json`, `package-lock.json`, the two version lines of `SKILL.md` (a test checks it).
-2. Plans: mark this one released and trim it to what outlives the release. BC §3: the row "Cancel and custom limits …" keeps only the cancel. 3.7.0 plan: remove the row "Custom limits for installs" (§4) and Q1 (§7).
-3. Release notes: the options; the changed advice lines and `hint`s (scripts that match them); the suffixes of the `build:` log line.
-4. CI green, then the release as for 3.7.0 (assets against `checksums.txt`, `apvm update` from 3.7.0).
+2. **Gate before the tag: the `apvm-cli` skill matches exactly the version being released.** With the release build, walk the `--help` of `apvm` and of every subcommand, at every level. Compare commands and options with `SKILL.md` and `references/` in both directions: nothing missing, nothing that no longer exists. Then check that every behavior, default and text changed since the last tag (`git log`, `git diff`) is described. Fix the skill first; any later code change repeats the gate.
+3. Plans: mark this one released and trim it to what outlives the release. BC §3: the row "Cancel and custom limits …" keeps only the cancel. 3.7.0 plan: remove the row "Custom limits for installs" (§4) and Q1 (§7).
+4. Release notes: the options; the changed advice lines and `hint`s (scripts that match them); the suffixes of the `build:` log line.
+5. CI green and gate 2 passed, then the tag and the release as for 3.7.0 (assets against `checksums.txt`, `apvm update` from 3.7.0).
 
 ## 4. Shared with the WP Rocket license plan
 
-[wp-rocket-license.md](wp-rocket-license.md) is written in parallel and also adds an option to `wp install` and `installBuild()`. It did not exist yet when this was written, so the list says where such an option has to go, not what that plan says:
+[wp-rocket-license.md](wp-rocket-license.md) also adds an option to `wp install` and `installBuild()`; its §5 lists the shared files.
 
-- **Core:** `core/src/deploy.rs` (`BuildPackageRequest`, `build_request`, maybe `log_line`), `deploy/tests.rs`, `core/README.md`.
-- **CLI:** `cli/src/commands/build.rs`, `wp/install.rs`, `wp/install/build.rs`, their tests, `cli/tests/cli_json/wp.rs`, `cli/README.md`, `SKILL.md`, `references/sites.md`, `AGENTS.md`.
-- **napi:** `types.rs`, `sites_install_build.rs` (`BUILD_KEYS`, `JsInstallBuildOptions`, `read_install_build`), its tests, `apvm.rs`, `__tests__/sites-install-build.test.ts` (the message that lists all keys), `napi/README.md`.
-
-Every conflict is two additions at the same place. **Rule:** merge this plan's phase of a layer first (it is the smaller one), then the other one rebases; keep both additions, this plan's first. Do not work on the same layer of both at the same time.
+- **Parallel with this plan:** its P1, P2A, P2B and P4A. Of our code files, only its P1 touches any, with one line each: `error_code` in `core/src/deploy.rs`, `core_error_status` in `napi/src/error.rs`. Its P3 meets P2A only in `build/json.rs`.
+- **Order:** P1–P2B here merge before its P4B and P5A, which add to the same places. Keep both additions, this plan's first: in the `build:` log line the limits come before ` license …`.
 
 ## 5. Risks
 
@@ -266,9 +265,8 @@ Every conflict is two additions at the same place. **Rule:** merge this plan's p
 
 ## 6. Not verified
 
-- The new vitest case with a limit of 1 ms: that a build can never end, nor every step, within 1 ms is reasoned (it starts several `git` processes), not tried. If the step case is unstable, keep only the build case.
+- The new vitest case with a limit of 1 ms on macOS and Windows. On Linux every try ended in `BuildTimedOut`: 100 of 100 per limit in core, 50 of 50 per limit through napi's `build()` with `repoPath` (3.7.0). If the step case is unstable elsewhere, keep only the build case.
 - A build that waits for another one under an install's own limits, with real processes: covered by core's tests of `BuildLimits::longest_wait` and by P1 (the limits reach the same `BuildRequest`); no extra test planned.
-- What the WP Rocket license plan will change (§4).
 
 ## 7. Open questions
 
