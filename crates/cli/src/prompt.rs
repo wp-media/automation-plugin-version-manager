@@ -17,7 +17,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(any(windows, test))]
 use console::Key;
+#[cfg(windows)]
 use console::Term;
+
+#[cfg(unix)]
+mod hidden;
+#[cfg(unix)]
+use hidden::read_hidden;
 
 /// Whether stderr must be a terminal to ask ([`require_visible`]).
 static MUST_BE_SEEN: AtomicBool = AtomicBool::new(false);
@@ -153,16 +159,17 @@ pub fn confirm_on_terminal(prompt: &str) -> io::Result<Option<bool>> {
 ///
 /// # Errors
 ///
-/// Those of [`confirm`].
+/// Those of [`confirm`]; `InvalidData` for an answer that is not UTF-8.
 pub fn shown_line(prompt: &str) -> io::Result<Option<String>> {
-    if terminal().is_none() {
+    if !on_terminal() {
         return Ok(None);
     }
     line_ending_it(prompt, &mut io::stdin().lock(), &mut io::stderr()).map(Some)
 }
 
 /// Ask for a secret: nothing of what is typed is shown, nor how long it is.
-/// What was typed before the question is dropped (Unix).
+/// What was typed before the question is dropped (Unix). Ctrl-C ends apvm as
+/// anywhere else.
 ///
 /// # Arguments
 ///
@@ -175,44 +182,34 @@ pub fn shown_line(prompt: &str) -> io::Result<Option<String>> {
 ///
 /// # Errors
 ///
-/// The prompt cannot be written or the answer read. Never quotes the answer.
+/// The prompt cannot be written or the answer read; `InvalidData` for an
+/// answer that is not UTF-8. Never quotes the answer.
 pub fn hidden_line(prompt: &str) -> io::Result<Option<String>> {
-    let Some(term) = terminal() else {
+    if !on_terminal() {
         return Ok(None);
-    };
-    term.write_str(prompt)
-        .map_err(|e| with_context(WORDING.write, e))?;
-    read_hidden(&term)
-        .map(Some)
-        .map_err(|e| with_context(WORDING.read, e))
+    }
+    read_hidden(prompt).map(Some)
 }
 
-/// The terminal on stderr, when stdin is one too. Checked before anything is
+/// Whether stdin and stderr are both terminals. Checked before anything is
 /// read: without a terminal, `console` answers with nothing, at once.
-fn terminal() -> Option<Term> {
-    let term = Term::stderr();
-    (io::stdin().is_terminal() && term.is_term()).then_some(term)
+fn on_terminal() -> bool {
+    io::stdin().is_terminal() && io::stderr().is_terminal()
 }
 
-/// A line typed on `term` without showing it, the line then ended.
-#[cfg(not(windows))]
-fn read_hidden(term: &Term) -> io::Result<String> {
-    term.read_secure_line().inspect_err(|_| {
-        // Only a line that was read is ended by `console`. Best effort: the
-        // error is what counts.
-        let _ = term.write_line("");
-    })
-}
-
-/// A line typed on `term` without showing it, the line then ended.
+/// Write `prompt` to stderr and read a line without showing it, then end the
+/// line.
 ///
-/// Not `read_secure_line`: on Windows that of console 0.16.8 ignores
+/// Not `console`'s `read_secure_line`: on Windows that of 0.16.8 ignores
 /// Backspace. `read_key` shows nothing there.
 #[cfg(windows)]
-fn read_hidden(term: &Term) -> io::Result<String> {
+fn read_hidden(prompt: &str) -> io::Result<String> {
+    let term = Term::stderr();
+    term.write_str(prompt)
+        .map_err(|e| with_context(WORDING.write, e))?;
     let line = edit_hidden(|| term.read_key());
     let _ = term.write_line("");
-    line
+    line.map_err(|e| with_context(WORDING.read, e))
 }
 
 /// The line that `next`'s keys type: Enter ends it, Backspace takes back the

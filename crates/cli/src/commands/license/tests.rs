@@ -25,6 +25,8 @@ struct Script {
     piped: Option<&'static [u8]>,
     /// Every question and read fails.
     broken: bool,
+    /// The answer to every question is not UTF-8.
+    not_text: bool,
     /// What was asked or read, in order.
     asked: Vec<&'static str>,
 }
@@ -35,6 +37,9 @@ impl Script {
         self.asked.push(what);
         if self.broken {
             return Err(io::Error::other("gone"));
+        }
+        if self.not_text {
+            return Err(io::ErrorKind::InvalidData.into());
         }
         Ok(value)
     }
@@ -340,6 +345,25 @@ fn a_terminal_or_pipe_that_fails_has_the_commands_own_code() {
         let (code, message) = Home::new().run(line, &mut input, None).refusal();
         assert_eq!(code, "license_failed", "{line}");
         assert!(message.contains("gone"), "{line}: {message}");
+    }
+}
+
+#[test]
+fn an_answer_that_is_not_text_is_an_invalid_one() {
+    for (line, expected) in [
+        ("add reseller", LicenseError::InvalidEmail),
+        (
+            "add reseller --email qa@example.test",
+            LicenseError::InvalidKey,
+        ),
+    ] {
+        let mut input = Script {
+            not_text: true,
+            ..Script::default()
+        };
+        let (code, message) = Home::new().run(line, &mut input, None).refusal();
+        assert_eq!(code, "invalid_input", "{line}");
+        assert_eq!(message, expected.to_string(), "{line}");
     }
 }
 

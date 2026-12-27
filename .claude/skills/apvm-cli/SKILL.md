@@ -573,8 +573,9 @@ there is no option that takes it.
   a mounted folder may have no file modes (`/mnt/c`) or belong to another user; set
   `APVM_LICENSES` to a file elsewhere, e.g. in a folder of the container's own user.
 - What is typed to `apvm license` is not quoted in errors: it may be the key.
-- Ctrl-C at the key's prompt can leave the terminal not showing what is typed (most
-  shells repair it): `stty sane`.
+- At the key's prompt Ctrl-C ends apvm as usual; Ctrl-Z does not suspend it, but makes
+  the key an invalid one. If apvm is killed there from elsewhere (SIGTERM, SIGHUP), the
+  terminal may not show what is typed: `stty sane`.
 
 ```sh
 apvm license add reseller --email qa@example.test             # asks for the key
