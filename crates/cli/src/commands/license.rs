@@ -71,8 +71,8 @@ enum LicenseAction {
     /// On a terminal, apvm build wp-rocket puts it into the zip unless you pass
     /// --license or --no-license. That zip holds the key: do not share it. A
     /// script you start by hand in a terminal may use it too: put --no-license
-    /// in it. Without a terminal, with --json, in apvm wp install and in
-    /// Node.js it is never used.
+    /// in it. Without a terminal, with the output in a pipe or file (| tee, >
+    /// file), with --json, in apvm wp install and in Node.js it is never used.
     Default(DefaultArgs),
 }
 

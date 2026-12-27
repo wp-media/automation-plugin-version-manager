@@ -22,7 +22,8 @@ const DROPPED: &str = "the default license was not stored any more, so there is 
 pub const WHERE_IT_COUNTS: &str = "On a terminal, apvm build wp-rocket now puts it into the zip \
      unless you pass --license or --no-license. That zip holds the key: do not share it. A \
      script you start by hand in a terminal may use it too: put --no-license in it. Without a \
-     terminal, with --json, in apvm wp install and in Node.js it is never used.";
+     terminal, with the output in a pipe or file (| tee, > file), with --json, in apvm wp \
+     install and in Node.js it is never used.";
 
 /// Arguments for `apvm license default`: none to show it. No value parser on
 /// the name: clap would quote a refused value.
