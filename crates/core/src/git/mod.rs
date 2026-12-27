@@ -15,7 +15,7 @@ mod workspace;
 
 #[cfg(test)]
 pub(crate) use auth::credential;
-pub(crate) use auth::redact_credentials;
+pub(crate) use auth::{redact_credentials, redact_credentials_in_tail};
 pub(crate) use command::tokio_command;
 pub use command::{REPOSITORY_ENV_VARS, command, isolate};
 pub use github_repo::{GitHubRepo, InvalidGitHubRepo};

@@ -9,7 +9,7 @@ use which::which;
 use crate::commands::deadline::within;
 use crate::commands::trust::credential_env_values;
 use crate::error::{Error, Result, timed_out_text};
-use crate::git::redact_credentials;
+use crate::git::{redact_credentials, redact_credentials_in_tail};
 
 use super::BuildContext;
 use super::php::{PhpVersion, parse_printed};
@@ -29,14 +29,18 @@ const PHP_VERSION: &str = "php --version";
 /// worth a longer wait.
 const PHP_ANSWER: Duration = Duration::from_secs(10);
 
+/// The most bytes kept of each stream of a command ([`BuildRunner::run`]): a
+/// script that prints without end must not fill apvm's memory.
+const OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
+
 /// Output from a build run.
 #[derive(Debug)]
 pub struct BuildOutput {
     /// Whether the build succeeded.
     pub success: bool,
-    /// Standard output.
+    /// Standard output: from [`BuildRunner::run`], its last 4 MiB.
     pub stdout: String,
-    /// Standard error.
+    /// Standard error: from [`BuildRunner::run`], its last 4 MiB.
     pub stderr: String,
     /// Exit code if available.
     pub exit_code: Option<i32>,
@@ -266,7 +270,8 @@ impl<'r> BuildRunner<'r> {
     /// command fails, with its stderr, where `[REDACTED]` replaces the
     /// credentials it could print ([`hide_token`](Self::hide_token)): the
     /// message is shown, logged and passed on. A successful command's output
-    /// is returned as it is.
+    /// is returned as it is. Of a stream over 4 MiB only the last 4 MiB are
+    /// kept, in both cases.
     pub async fn run(&self, command: &str) -> Result<BuildOutput> {
         #[cfg(unix)]
         let mut shell = {
@@ -287,16 +292,16 @@ impl<'r> BuildRunner<'r> {
         for name in &self.removed_env {
             shell.env_remove(name);
         }
-        let output = crate::process::output(&mut shell).await?;
+        let tail = crate::process::output_tail(&mut shell, OUTPUT_LIMIT).await?;
 
-        let build_output = BuildOutput::from(output);
+        let build_output = BuildOutput::from(tail.output);
 
         if !build_output.success {
             return Err(Error::Build(format!(
                 "Command '{}' failed with exit code {:?}: {}",
                 command,
                 build_output.exit_code,
-                self.redact(&build_output.stderr)
+                self.redact(&build_output.stderr, tail.stderr_cut)
             )));
         }
 
@@ -350,10 +355,19 @@ impl<'r> BuildRunner<'r> {
     /// environment and without its token. Those kept from the command
     /// ([`without_env`](Self::without_env)) count too: it runs as the same
     /// user, who can read them elsewhere.
-    fn redact(&self, text: &str) -> String {
+    ///
+    /// # Arguments
+    ///
+    /// * `text` - What it printed
+    /// * `cut` - Whether the start is missing, maybe with half a credential
+    fn redact(&self, text: &str, cut: bool) -> String {
         let mut credentials = credential_env_values();
         credentials.extend(self.token.clone());
-        redact_credentials(text, &credentials)
+        if cut {
+            redact_credentials_in_tail(text, &credentials)
+        } else {
+            redact_credentials(text, &credentials)
+        }
     }
 
     /// [`run`](Self::run) `command` as a step of a build, within the
@@ -1650,6 +1664,51 @@ pub(crate) mod env_tests {
         let shown = "wp-media:[REDACTED] at repo.test, [REDACTED], api-token: [REDACTED], \
                      [REDACTED]";
         assert!(error.to_string().ends_with(shown), "{error}");
+    }
+
+    /// A shell command that prints the file `said` on stdout.
+    #[cfg(unix)]
+    const TELLS: &str = "cat said";
+
+    /// A shell command that prints the file `said` on stdout.
+    #[cfg(windows)]
+    const TELLS: &str = "type said";
+
+    /// A runner in a directory whose file `said` holds `text`.
+    fn runner_with_said(text: &str) -> (TempDir, BuildRunner<'static>) {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("said"), text).unwrap();
+        let context = BuildContext::new(dir.path().to_path_buf(), dir.path().to_path_buf());
+        (dir, BuildRunner::new(context))
+    }
+
+    #[tokio::test]
+    async fn output_is_whole_up_to_the_limit_and_then_its_end() {
+        let most = "x".repeat(OUTPUT_LIMIT - 3) + "end";
+        for text in [most.clone(), format!("start{most}")] {
+            let (_dir, runner) = runner_with_said(&text);
+            let stdout = runner.run(TELLS).await.unwrap().stdout;
+            assert!(stdout == most, "{} bytes", stdout.len());
+            let error = runner.run(SAYS).await.unwrap_err().to_string();
+            let (_, stderr) = error.split_once("Some(1): ").unwrap();
+            assert!(stderr == most, "{} bytes", stderr.len());
+        }
+    }
+
+    /// The limit may cut a credential in two, whose rest is still a secret.
+    #[tokio::test]
+    async fn a_credential_cut_in_two_by_the_limit_is_not_shown() {
+        let token = "apvm-test-own-token";
+        let after = format!("{} {token}", "x".repeat(OUTPUT_LIMIT));
+        for shown in [1, 10, token.len()] {
+            let after = &after[after.len() - (OUTPUT_LIMIT - shown)..];
+            let (_dir, runner) = runner_with_said(&format!("start {token}{after}"));
+            let runner = runner.hide_token(Some(token));
+            let error = runner.run(SAYS).await.unwrap_err().to_string();
+            let (_, stderr) = error.split_once("Some(1): ").unwrap();
+            let clean = after.replace(token, "[REDACTED]");
+            assert!(stderr == clean, "{shown} shown: {}", &stderr[..30]);
+        }
     }
 
     /// A repository whose config and index hold `name`: which one a git

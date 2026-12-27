@@ -14,7 +14,10 @@ share it.
 | `spawn(&mut command)` | Starts it (stdio as the caller set it): returns its `Pipes` and a `Running` guard, and records the tree in the current `ProcessScope` |
 | `Running::wait()` | Waits for and reaps the child (cancel-safe); the tree leaves its scope |
 | `Running::kill()` | Kills the child and everything it started now (a timeout) |
-| `output(&mut command)` | Runs to completion with stdin closed and stdout/stderr captured |
+| `output(&mut command)` | Runs to completion with stdin closed and stdout/stderr captured, whatever their size |
+| `output_tail(&mut command, most)` | The same for a program that may print any amount: reads all, keeps the last `most` bytes per stream and tells whether a start is missing (a secret may be cut in two there) |
+| `feed(&mut command, input)` | The same with a file as stdin. A program that stops reading is no error (see its status); an unreadable file kills it before stdin closes, so it never takes a part for the whole |
+| `save(&mut command, to, most)` | The same with stdout written to a file; over `most` bytes it kills the tree and returns `FileTooLarge` |
 | `ProcessScope` | Records every tree started by work run in it (`scope.run(work)`); `kill_all()` kills them synchronously and refuses new ones; `ProcessScope::current()` lets work carry the scope into a spawned task |
 
 ## Guarantees
@@ -52,6 +55,9 @@ Limits:
   through its pidfd on Linux (5.3+), so a reused PID is never hit. Elsewhere
   it is signalled by PID: that can only reach another process if the PID is
   reused in between.
+- `feed` and `save` read and write their file in the calling task, 64 KiB at a
+  time: nothing uses it after a dropped future, as `tokio::fs` would. Give
+  them regular files; a pipe or a slow network drive blocks the thread.
 - On Windows a killed process exits with status 1 (`TerminateProcess`): a
   caller sees an exit status, not a signal.
 
