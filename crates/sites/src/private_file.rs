@@ -13,6 +13,8 @@
 //!   over the file and syncs the directory. A crash or a failed write
 //!   leaves the previous file whole: never a partial one.
 //! - [`remove`]: deletes the file and syncs the directory.
+//! - [`remove_leftovers`]: deletes the temp files killed writers left, for
+//!   a file with secrets.
 //! - [`check_path`], [`check_target`]: refuse a path no write can use before
 //!   the lock is taken, so the refusal creates nothing.
 //!
@@ -579,8 +581,32 @@ pub fn remove(path: &Path, contexts: &Contexts) -> Result<(), FileError> {
     }
 }
 
-/// A temp file next to the file it will replace, removed on drop unless it was renamed
-/// into place.
+/// Delete the temp files that killed writers of `path` left next to it: a
+/// kill during [`replace`] leaves one, which may hold the whole content.
+/// The caller holds the lock ([`FileLock`]), and every writer of the file
+/// must take it: a temp file in use would be deleted too.
+///
+/// Best effort: what cannot be listed or deleted stays. Only regular files
+/// named exactly as [`replace`] names them are deleted, never a link.
+///
+/// # Arguments
+///
+/// * `path` - The file whose leftovers are deleted, itself untouched
+pub fn remove_leftovers(path: &Path) {
+    let (Ok(name), Ok(entries)) = (file_name(path), fs::read_dir(parent_dir(path))) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        // The entry's own type: a link is not followed.
+        let is_file = entry.file_type().is_ok_and(|kind| kind.is_file());
+        if is_file && is_temp_name(&entry.file_name(), name) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// A temp file next to the file it will replace, removed on drop unless it
+/// was renamed into place.
 #[derive(Debug)]
 struct TempPath {
     /// The temp file.
@@ -674,6 +700,20 @@ fn temp_name(name: &OsStr) -> OsString {
     temp.push(name);
     temp.push(format!(".{}.{n}.tmp", std::process::id()));
     temp
+}
+
+/// Whether `temp` is a name [`temp_name`] makes for `name`, in any process.
+fn is_temp_name(temp: &OsStr, name: &OsStr) -> bool {
+    // As `u32` (a process id) or `u64` prints: no sign, no leading zero.
+    let is_number = |text: &str| text.parse::<u64>().is_ok_and(|n| n.to_string() == text);
+    temp.as_encoded_bytes()
+        .strip_prefix(b".")
+        .and_then(|rest| rest.strip_prefix(name.as_encoded_bytes()))
+        .and_then(|rest| rest.strip_prefix(b"."))
+        .and_then(|rest| rest.strip_suffix(b".tmp"))
+        .and_then(|rest| std::str::from_utf8(rest).ok())
+        .and_then(|rest| rest.split_once('.'))
+        .is_some_and(|(pid, n)| is_number(pid) && is_number(n))
 }
 
 /// Create a new file, failing if anything (a symbolic link included) is

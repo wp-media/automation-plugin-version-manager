@@ -83,6 +83,41 @@ fn temp_names_are_hidden_and_unique() {
 }
 
 #[test]
+fn only_names_made_for_the_very_file_are_its_temp_names() {
+    let name = OsStr::new("inventory.json");
+    assert!(is_temp_name(&temp_name(name), name));
+    let max = format!(".inventory.json.{}.{}.tmp", u32::MAX, u64::MAX);
+    for temp in [".inventory.json.1.0.tmp", &max] {
+        assert!(is_temp_name(OsStr::new(temp), name), "{temp}");
+    }
+    for other in LOOK_ALIKES {
+        assert!(!is_temp_name(OsStr::new(other), name), "{other}");
+    }
+    // A file whose name goes on with a number has temp files of its own.
+    let numbered = OsStr::new("inventory.json.7");
+    assert!(is_temp_name(&temp_name(numbered), numbered));
+    assert!(!is_temp_name(&temp_name(numbered), name));
+    assert!(!is_temp_name(&temp_name(name), numbered));
+}
+
+/// Names close to a temp file's of `inventory.json`, but not one.
+const LOOK_ALIKES: &[&str] = &[
+    "inventory.json.1.2.tmp",
+    ".inventory.json.tmp",
+    ".inventory.json.1.tmp",
+    ".inventory.json.1.2",
+    ".inventory.json.1.2.tmp.bak",
+    ".inventory.json.1.2.3.tmp",
+    ".inventory.json..2.tmp",
+    ".inventory.json.1..tmp",
+    ".inventory.json.01.2.tmp",
+    ".inventory.json.+1.2.tmp",
+    ".inventory.json.1a.2.tmp",
+    ".inventory.json.old.1.2.tmp",
+    ".other.json.1.2.tmp",
+];
+
+#[test]
 fn a_leftover_temp_file_is_skipped_never_overwritten() {
     let dir = TempDir::new();
     let path = dir.inventory();
@@ -432,6 +467,55 @@ fn remove_deletes_the_file_only_and_accepts_a_missing_one() {
         assert_eq!(dir.names(), ["inventory.json.lock"]);
     }
     remove(&dir.0.join("a/b"), &CONTEXTS).unwrap();
+}
+
+// ---- leftovers ----
+
+#[test]
+fn leftovers_are_deleted_and_look_alikes_stay() {
+    let dir = TempDir::new();
+    let path = dir.inventory();
+    write_text(&path, "x").unwrap();
+    for name in LOOK_ALIKES {
+        fs::write(dir.0.join(name), "theirs").unwrap();
+    }
+    let folder = ".inventory.json.9.9.tmp";
+    fs::create_dir(dir.0.join(folder)).unwrap();
+    let mut kept = dir.names();
+    for name in [".inventory.json.1.2.tmp", ".inventory.json.34567.0.tmp"] {
+        fs::write(dir.0.join(name), "secret").unwrap();
+    }
+    remove_leftovers(&path);
+    kept.sort();
+    assert_eq!(dir.names(), kept);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "x");
+
+    // Nothing to list, or no file named: no panic, nothing done.
+    remove_leftovers(&dir.0.join("missing/inventory.json"));
+    remove_leftovers(Path::new(""));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_named_as_a_leftover_stays_with_its_target() {
+    let dir = TempDir::new();
+    let target = dir.0.join("target");
+    fs::write(&target, "theirs").unwrap();
+    std::os::unix::fs::symlink(&target, dir.0.join(".inventory.json.1.2.tmp")).unwrap();
+    remove_leftovers(&dir.inventory());
+    assert_eq!(dir.names(), [".inventory.json.1.2.tmp", "target"]);
+}
+
+/// The site inventory's writes keep doing only what they did.
+#[test]
+fn replace_and_remove_leave_leftovers_alone() {
+    let dir = TempDir::new();
+    let path = dir.inventory();
+    let leftover = ".inventory.json.1.2.tmp";
+    fs::write(dir.0.join(leftover), "").unwrap();
+    write_text(&path, "x").unwrap();
+    remove(&path, &CONTEXTS).unwrap();
+    assert_eq!(dir.names(), [leftover]);
 }
 
 #[test]
