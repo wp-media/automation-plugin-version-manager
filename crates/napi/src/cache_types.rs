@@ -14,6 +14,7 @@ use apvm_core::maintenance::{
     CleanReport, GcReport, IssueContext, ProjectUsage, RepairReport, UsageReport, VerifyIssue,
     VerifyProblem,
 };
+use apvm_storage::rfc3339_with_offset;
 use napi_derive::napi;
 
 // =============================================================================
@@ -181,8 +182,8 @@ impl JsCacheUsage {
             release_count: report.release_count as f64,
             file_count: report.file_count as f64,
             database_bytes: report.database_bytes as f64,
-            oldest_build: report.oldest_build.map(|t| t.to_rfc3339()),
-            newest_build: report.newest_build.map(|t| t.to_rfc3339()),
+            oldest_build: report.oldest_build.map(rfc3339_with_offset),
+            newest_build: report.newest_build.map(rfc3339_with_offset),
             projects: report.projects.iter().map(JsProjectUsage::from).collect(),
         }
     }
@@ -472,8 +473,7 @@ impl From<&CacheStatus> for JsCacheStatus {
 mod tests {
     use std::path::PathBuf;
 
-    use apvm_storage::{ArtifactStore, BuildMetadata, BuildSource, SourceArtifact};
-    use chrono::{DateTime, Utc};
+    use apvm_storage::{ArtifactStore, BuildMetadata, BuildSource, SourceArtifact, Timestamp};
 
     use super::*;
 
@@ -497,10 +497,8 @@ mod tests {
     }
 
     /// `rfc3339` as a UTC instant; a malformed literal fails the test.
-    fn timestamp(rfc3339: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(rfc3339)
-            .expect("a valid RFC 3339 test timestamp")
-            .with_timezone(&Utc)
+    fn timestamp(rfc3339: &str) -> Timestamp {
+        rfc3339.parse().expect("a valid RFC 3339 test timestamp")
     }
 
     /// Stored times (`built_at_ms`) and the text of each in a usage report,

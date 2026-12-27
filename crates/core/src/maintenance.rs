@@ -52,7 +52,6 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use apvm_storage::{ArtifactStore, CleanOptions};
-use chrono::{DateTime, Utc};
 
 use crate::error::{Error, Result};
 
@@ -60,7 +59,7 @@ use crate::error::{Error, Result};
 /// `apvm-storage` dependency.
 pub use apvm_storage::{
     CleanReport, CleanTarget, GcReport, IssueContext, ProjectUsage, RepairReport, StoreState,
-    UsageReport, VerifyIssue, VerifyMode, VerifyProblem,
+    Timestamp, UsageReport, VerifyIssue, VerifyMode, VerifyProblem,
 };
 
 // ============================================================================
@@ -160,7 +159,7 @@ impl CacheMaintenance {
     /// Those of [`CleanRequest::to_options`], then as for
     /// [`CacheMaintenance::usage`].
     pub fn clean(&self, request: &CleanRequest) -> Result<Option<CleanReport>> {
-        let options = request.to_options(Utc::now())?;
+        let options = request.to_options(Timestamp::now())?;
         self.with_store(|store| store.clean(&options))
     }
 
@@ -383,7 +382,7 @@ impl CleanRequest {
     /// [`Error::Config`] for a malformed or out-of-range `older_than`
     /// (checked first); [`Error::Storage`] wrapping
     /// [`apvm_storage::Error::InvalidInput`] for an invalid `project`.
-    pub fn to_options(&self, now: DateTime<Utc>) -> Result<CleanOptions> {
+    pub fn to_options(&self, now: Timestamp) -> Result<CleanOptions> {
         let mut options = CleanOptions::default()
             .target(self.target)
             .dry_run(self.dry_run);
@@ -405,6 +404,11 @@ impl CleanRequest {
 /// The longest age [`parse_duration`] accepts, in seconds: as many as fit
 /// into an `i64` of milliseconds, the unit of the times in the cache.
 const MAX_AGE_SECS: u64 = i64::MAX.unsigned_abs() / 1000;
+
+/// The earliest instant an age may reach back to, in Unix milliseconds:
+/// -262143-01-01T00:00:00Z. Far before [`Timestamp::MIN`]; it only decides
+/// which ages are "out of range", as in every released version.
+const EARLIEST_MS: i64 = -8_334_601_228_800_000;
 
 /// Parse a human duration like `30d`, `12h`, `2w`, `45m`. Units: `m`
 /// minutes, `h` hours, `d` days, `w` weeks (`min`/`hr`/`day`/`wk` and their
@@ -445,19 +449,24 @@ pub fn parse_duration(spec: &str) -> std::result::Result<Duration, String> {
 }
 
 /// `now − parse_duration(spec)`: entries last used before this instant are
-/// "older than" the spec.
+/// "older than" the spec. [`Timestamp::MIN`], which nothing in the cache is
+/// older than, when the duration reaches back further than that.
 ///
 /// # Errors
 ///
 /// [`Error::Config`] with [`parse_duration`]'s message, or the same "out of
-/// range" message when the duration reaches past the earliest instant
-/// chrono can represent — one message for any duration that is too large.
-fn cutoff(spec: &str, now: DateTime<Utc>) -> Result<DateTime<Utc>> {
+/// range" message when the duration reaches past [`EARLIEST_MS`] — one
+/// message for any duration that is too large.
+fn cutoff(spec: &str, now: Timestamp) -> Result<Timestamp> {
     let age = parse_duration(spec).map_err(Error::Config)?;
-    chrono::Duration::from_std(age)
+    let within_reach = i64::try_from(age.as_millis())
         .ok()
-        .and_then(|age| now.checked_sub_signed(age))
-        .ok_or_else(|| Error::Config(format!("'{}' is out of range", spec.trim())))
+        .and_then(|age_ms| now.as_millisecond().checked_sub(age_ms))
+        .is_some_and(|reached_ms| reached_ms >= EARLIEST_MS);
+    if !within_reach {
+        return Err(Error::Config(format!("'{}' is out of range", spec.trim())));
+    }
+    Ok(now.checked_sub(age).unwrap_or(Timestamp::MIN))
 }
 
 #[cfg(test)]
@@ -513,8 +522,8 @@ mod tests {
 
     /// Store a single-artifact build last used `age` ago; returns the path
     /// of the stored artifact.
-    fn seed_build(dir: &Path, project: &str, commit: &str, age: chrono::Duration) -> PathBuf {
-        let metadata = build_metadata(project, commit).with_built_at(Utc::now() - age);
+    fn seed_build(dir: &Path, project: &str, commit: &str, age: Duration) -> PathBuf {
+        let metadata = build_metadata(project, commit).with_built_at(Timestamp::now() - age);
         store_build(dir, &metadata)
     }
 
@@ -712,7 +721,7 @@ mod tests {
 
     #[test]
     fn to_options_maps_every_field() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let options = CleanRequest::default()
             .older_than(Some("30d".to_string()))
             .project(Some("backwpup".to_string()))
@@ -720,7 +729,10 @@ mod tests {
             .dry_run(true)
             .to_options(now)
             .unwrap();
-        assert_eq!(options.older_than, Some(now - chrono::Duration::days(30)));
+        assert_eq!(
+            options.older_than,
+            Some(now - Duration::from_hours(24 * 30))
+        );
         assert_eq!(options.project.as_deref(), Some("backwpup"));
         assert_eq!(options.target, CleanTarget::Releases);
         assert!(options.dry_run);
@@ -728,7 +740,9 @@ mod tests {
 
     #[test]
     fn default_request_is_an_unfiltered_clean() {
-        let options = CleanRequest::default().to_options(Utc::now()).unwrap();
+        let options = CleanRequest::default()
+            .to_options(Timestamp::now())
+            .unwrap();
         assert_eq!(options.older_than, None);
         assert_eq!(options.project, None);
         assert_eq!(options.target, CleanTarget::All);
@@ -740,7 +754,7 @@ mod tests {
         let err = CleanRequest::default()
             .older_than(Some("30y".to_string()))
             .project(Some("Bad/Name".to_string()))
-            .to_options(Utc::now())
+            .to_options(Timestamp::now())
             .unwrap_err();
         assert!(
             matches!(&err, Error::Config(message) if message.contains("unknown time unit")),
@@ -750,14 +764,45 @@ mod tests {
 
     #[test]
     fn to_options_rejects_an_age_reaching_past_the_earliest_instant() {
-        // Parses (fits a chrono Duration) but lands before chrono's minimum
-        // date — reported like any other too-large duration.
+        // Parses, but lands before the earliest instant — reported like any
+        // other too-large duration.
         let err = CleanRequest::default()
             .older_than(Some(" 100000000w ".to_string()))
-            .to_options(Utc::now())
+            .to_options(Timestamp::now())
             .unwrap_err();
         assert!(
             matches!(&err, Error::Config(message) if message == "'100000000w' is out of range"),
+            "{err}"
+        );
+    }
+
+    // ---- cutoff (pure) -------------------------------------------------------
+
+    #[test]
+    fn cutoff_goes_back_from_now_by_the_exact_age() {
+        let now = "2026-12-27T10:22:31.123456789Z".parse().unwrap();
+        for (spec, expected) in [
+            ("0m", "2026-12-27T10:22:31.123456789Z"),
+            ("30d", "2026-11-27T10:22:31.123456789Z"),
+            (" 2w ", "2026-12-13T10:22:31.123456789Z"),
+            // Before 1970.
+            ("20820d", "1969-12-26T10:22:31.123456789Z"),
+        ] {
+            let expected: Timestamp = expected.parse().unwrap();
+            assert_eq!(cutoff(spec, now).unwrap(), expected, "{spec}");
+        }
+    }
+
+    #[test]
+    fn cutoff_reaches_back_to_the_earliest_instant_and_no_further() {
+        // 2,316,000,000 hours before this instant is -262143-01-01T00:00:00Z.
+        let spec = "2316000000h";
+        let now: Timestamp = "2065-01-10T00:00:00Z".parse().unwrap();
+        assert_eq!(cutoff(spec, now).unwrap(), Timestamp::MIN);
+
+        let err = cutoff(spec, now - Duration::from_millis(1)).unwrap_err();
+        assert!(
+            matches!(&err, Error::Config(message) if message == "'2316000000h' is out of range"),
             "{err}"
         );
     }
@@ -896,7 +941,7 @@ mod tests {
     #[test]
     fn a_lost_database_is_reported_and_repair_rebuilds_it() {
         let (_root, dir) = temp_cache();
-        seed_build(&dir, "wp-rocket", COMMIT_A, chrono::Duration::zero());
+        seed_build(&dir, "wp-rocket", COMMIT_A, Duration::ZERO);
         for name in ["apvm.db", "apvm.db-wal", "apvm.db-shm"] {
             let _ = std::fs::remove_file(dir.join(name));
         }
@@ -929,7 +974,7 @@ mod tests {
     #[test]
     fn usage_counts_builds_and_releases_per_project() {
         let (_root, dir) = temp_cache();
-        seed_build(&dir, "backwpup", COMMIT_A, chrono::Duration::zero());
+        seed_build(&dir, "backwpup", COMMIT_A, Duration::ZERO);
         seed_release(&dir, "wp-rocket", "v3.17.4");
 
         let usage = CacheMaintenance::new(&dir).usage().unwrap().unwrap();
@@ -941,8 +986,8 @@ mod tests {
     #[test]
     fn clean_honors_dry_run_age_project_and_target() {
         let (_root, dir) = temp_cache();
-        seed_build(&dir, "backwpup", COMMIT_A, chrono::Duration::days(30));
-        seed_build(&dir, "wp-rocket", COMMIT_B, chrono::Duration::zero());
+        seed_build(&dir, "backwpup", COMMIT_A, Duration::from_hours(24 * 30));
+        seed_build(&dir, "wp-rocket", COMMIT_B, Duration::ZERO);
         seed_release(&dir, "wp-rocket", "v3.17.4");
         seed_release(&dir, "backwpup", "v5.7.6");
         let cache = CacheMaintenance::new(&dir);
@@ -1031,7 +1076,7 @@ mod tests {
     #[test]
     fn clear_removes_everything() {
         let (_root, dir) = temp_cache();
-        seed_build(&dir, "backwpup", COMMIT_A, chrono::Duration::zero());
+        seed_build(&dir, "backwpup", COMMIT_A, Duration::ZERO);
         seed_release(&dir, "backwpup", "v5.7.6");
         let cache = CacheMaintenance::new(&dir);
 
@@ -1043,7 +1088,7 @@ mod tests {
     #[test]
     fn gc_drops_records_whose_directory_vanished() {
         let (_root, dir) = temp_cache();
-        let artifact = seed_build(&dir, "wp-rocket", COMMIT_A, chrono::Duration::zero());
+        let artifact = seed_build(&dir, "wp-rocket", COMMIT_A, Duration::ZERO);
         std::fs::remove_dir_all(artifact.parent().unwrap()).unwrap();
         let cache = CacheMaintenance::new(&dir);
 
@@ -1055,7 +1100,7 @@ mod tests {
     #[test]
     fn gc_removes_what_verify_reports_at_the_same_depth() {
         let (_root, dir) = temp_cache();
-        let artifact = seed_build(&dir, "wp-rocket", COMMIT_A, chrono::Duration::zero());
+        let artifact = seed_build(&dir, "wp-rocket", COMMIT_A, Duration::ZERO);
         let mut bytes = std::fs::read(&artifact).unwrap();
         bytes[0] ^= 0xFF; // same size: only a checksum pass sees it
         std::fs::write(&artifact, &bytes).unwrap();
@@ -1084,7 +1129,7 @@ mod tests {
     #[test]
     fn verify_depth_follows_the_mode() {
         let (_root, dir) = temp_cache();
-        let artifact = seed_build(&dir, "wp-rocket", COMMIT_A, chrono::Duration::zero());
+        let artifact = seed_build(&dir, "wp-rocket", COMMIT_A, Duration::ZERO);
         // Same-size corruption: invisible to a size check, caught by checksums.
         let mut bytes = std::fs::read(&artifact).unwrap();
         bytes[0] ^= 0xFF;
@@ -1174,7 +1219,7 @@ mod tests {
     #[test]
     fn repair_leaves_a_healthy_cache_alone() {
         let (_root, dir) = temp_cache();
-        seed_build(&dir, "wp-rocket", COMMIT_A, chrono::Duration::zero());
+        seed_build(&dir, "wp-rocket", COMMIT_A, Duration::ZERO);
         let cache = CacheMaintenance::new(&dir);
 
         let report = cache.repair().unwrap().unwrap();
@@ -1264,7 +1309,7 @@ mod tests {
         assert!(!cache.opens().unwrap(), "no cache");
         assert!(!dir.exists(), "nothing is created");
 
-        seed_build(&dir, "wp-rocket", COMMIT_A, chrono::Duration::zero());
+        seed_build(&dir, "wp-rocket", COMMIT_A, Duration::ZERO);
         assert!(cache.opens().unwrap());
         // Rows that cannot be read back (`usage` fails) still open.
         rusqlite::Connection::open(dir.join("apvm.db"))

@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use apvm_core::maintenance::IssueContext;
-use apvm_storage::ArtifactStore;
+use apvm_storage::{ArtifactStore, Timestamp};
 
 use super::super::tests::{all_actions, clean_args, seed, seed_more};
 use super::super::{CacheArgs, repair_text};
@@ -173,7 +173,7 @@ fn info_has_the_totals_the_times_and_every_project() {
     for time in ["oldest_build", "newest_build"] {
         let time = report[time].take();
         let time = time.as_str().expect("a time");
-        DateTime::parse_from_rfc3339(time).expect("RFC 3339 with an offset");
+        time.parse::<Timestamp>().expect("RFC 3339 with an offset");
     }
     assert!(report["database_bytes"].take().as_u64() > Some(0));
     let project = |name: &str, bytes: u64, releases: u64| {
@@ -193,7 +193,7 @@ fn info_has_the_totals_the_times_and_every_project() {
 
 #[test]
 fn the_view_of_info_has_every_value_in_its_place() {
-    let time = |text: &str| Some(text.parse::<DateTime<Utc>>().expect("a time"));
+    let time = |text: &str| Some(text.parse::<Timestamp>().expect("a time"));
     let report = UsageReport {
         total_bytes: 1,
         builds_bytes: 2,

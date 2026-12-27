@@ -28,7 +28,9 @@ moved and reopened.
 | `release_assets`  | `(release, filename)` unique        | size, SHA-256                                    |
 
 All tables are `STRICT`; deletes cascade; timestamps are epoch milliseconds
-(exposed as `chrono::DateTime<Utc>`).
+(exposed as `Timestamp`, re-exported from [jiff](https://docs.rs/jiff/1)).
+Write a time for users or scripts with `rfc3339` or `rfc3339_with_offset`, never
+with the `Display` or serde of `Timestamp`: those cut trailing zeros.
 
 ## Guarantees
 
@@ -160,7 +162,7 @@ fn main() -> apvm_storage::Result<()> {
     let usage = store.usage()?;
     println!("cache holds {} bytes across {} builds", usage.total_bytes, usage.build_count);
 
-    let cutoff = chrono::Utc::now() - chrono::Duration::days(30);
+    let cutoff = apvm_storage::Timestamp::now() - std::time::Duration::from_hours(30 * 24);
     let preview = store.clean(&CleanOptions::default().older_than(cutoff).dry_run(true))?;
     println!("cleaning would free {} bytes", preview.bytes_freed);
     store.clear_older_than(cutoff)?;                       // by age (last-used)

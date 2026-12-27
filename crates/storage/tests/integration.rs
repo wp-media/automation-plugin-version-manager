@@ -3,13 +3,13 @@
 //! be used".
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use apvm_storage::{
     ArtifactStore, BuildMetadata, BuildSource, CleanOptions, CleanTarget, Error, LookupKey,
     LookupRequest, LookupResult, MissReason, ReleaseMetadata, SourceArtifact, StoreState,
-    VerifyMode, VerifyProblem,
+    Timestamp, VerifyMode, VerifyProblem,
 };
-use chrono::{Duration, Utc};
 
 // ============================================================================
 // Helpers
@@ -378,7 +378,7 @@ fn release_cache_lifecycle_with_awkward_tag() {
 
     // Re-store refreshes GitHub-reported flags and reuses the asset files.
     meta.draft = false;
-    meta.published_at = Some(Utc::now());
+    meta.published_at = Some(Timestamp::now());
     let second = store.store_release(&meta, &assets).unwrap();
     assert!(second.newly_stored.is_empty());
     assert_eq!(second.reused.len(), 1);
@@ -509,14 +509,14 @@ fn clean_by_age_respects_last_use_and_dry_run() {
     let old_commit = format!("0000000{}", "a".repeat(33));
     let new_commit = format!("1111111{}", "b".repeat(33));
 
-    let old_meta =
-        metadata("backwpup", "5.5.0", &old_commit).with_built_at(Utc::now() - Duration::days(30));
+    let old_meta = metadata("backwpup", "5.5.0", &old_commit)
+        .with_built_at(Timestamp::now() - Duration::from_hours(24 * 30));
     store.store(&old_meta, &artifacts).unwrap();
     store
         .store(&metadata("backwpup", "5.6.0", &new_commit), &artifacts)
         .unwrap();
 
-    let cutoff = Utc::now() - Duration::days(7);
+    let cutoff = Timestamp::now() - Duration::from_hours(24 * 7);
 
     // Dry run: reports the old build, deletes nothing.
     let preview = store
@@ -538,8 +538,8 @@ fn clean_by_age_respects_last_use_and_dry_run() {
     // Backdate again via re-store? No — verify the aged path with a fresh
     // store entry instead: a second old build that nobody touches.
     let stale_commit = format!("2222222{}", "c".repeat(33));
-    let stale_meta =
-        metadata("backwpup", "5.4.0", &stale_commit).with_built_at(Utc::now() - Duration::days(30));
+    let stale_meta = metadata("backwpup", "5.4.0", &stale_commit)
+        .with_built_at(Timestamp::now() - Duration::from_hours(24 * 30));
     store.store(&stale_meta, &artifacts).unwrap();
     let report = store.clear_older_than(cutoff).unwrap();
     assert_eq!(report.builds_deleted, 1);
@@ -1195,7 +1195,8 @@ fn find_commit_in_versions_prefers_newest_build() {
 
     store
         .store(
-            &metadata("backwpup", "5.5.0", COMMIT_A).with_built_at(Utc::now() - Duration::days(10)),
+            &metadata("backwpup", "5.5.0", COMMIT_A)
+                .with_built_at(Timestamp::now() - Duration::from_hours(24 * 10)),
             &artifacts,
         )
         .unwrap();
@@ -2512,7 +2513,7 @@ fn shared_directory_store(store: &ArtifactStore, scratch: &Path) -> Option<PathB
         return None;
     }
     let old = metadata("wp-rocket", "3.17.4-beta", COMMIT_A)
-        .with_built_at(Utc::now() - Duration::days(10));
+        .with_built_at(Timestamp::now() - Duration::from_hours(24 * 10));
     let a = store
         .store(&old, &[artifact(scratch, "a.zip", b"artifact-a", None)])
         .unwrap()
@@ -2556,7 +2557,7 @@ fn clean_and_delete_keep_a_directory_another_record_still_uses() {
         return;
     };
     let report = store
-        .clean(&CleanOptions::default().older_than(Utc::now() - Duration::days(1)))
+        .clean(&CleanOptions::default().older_than(Timestamp::now() - Duration::from_hours(24)))
         .unwrap();
     assert_eq!(report.builds_deleted, 1, "only the old build");
     assert_eq!(

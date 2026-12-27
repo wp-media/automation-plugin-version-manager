@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 // ============================================================================
 // Build sources
@@ -112,7 +112,7 @@ pub struct BuildMetadata {
     /// branch of a PR build remains known).
     pub branch: Option<String>,
     /// When the build was produced. `None` means "now" at store time.
-    pub built_at: Option<DateTime<Utc>>,
+    pub built_at: Option<Timestamp>,
 }
 
 impl BuildMetadata {
@@ -139,7 +139,7 @@ impl BuildMetadata {
 
     /// Set an explicit build timestamp (useful for tests and backfills).
     #[must_use]
-    pub fn with_built_at(mut self, built_at: DateTime<Utc>) -> Self {
+    pub fn with_built_at(mut self, built_at: Timestamp) -> Self {
         self.built_at = Some(built_at);
         self
     }
@@ -176,7 +176,7 @@ pub struct ReleaseMetadata {
     /// Whether GitHub marks the release as a draft.
     pub draft: bool,
     /// Publish timestamp reported by GitHub.
-    pub published_at: Option<DateTime<Utc>>,
+    pub published_at: Option<Timestamp>,
     /// The commitish the release targets, as reported by GitHub.
     pub target_commitish: Option<String>,
 }
@@ -223,7 +223,7 @@ pub struct SourceLink {
     /// Branch that backed the source at link time, if known.
     pub branch: Option<String>,
     /// When this source was last linked to the build.
-    pub linked_at: DateTime<Utc>,
+    pub linked_at: Timestamp,
 }
 
 /// A build held by the store.
@@ -239,9 +239,9 @@ pub struct StoredBuild {
     /// Commit SHA as stored (lowercase hex; full length when known).
     pub commit: String,
     /// When the build was produced.
-    pub built_at: DateTime<Utc>,
+    pub built_at: Timestamp,
     /// Last time a lookup returned this build (drives age-based cleaning).
-    pub last_used_at: DateTime<Utc>,
+    pub last_used_at: Timestamp,
     /// Absolute directory holding the artifact files.
     pub dir: PathBuf,
     /// The artifacts recorded for this build.
@@ -283,13 +283,13 @@ pub struct StoredRelease {
     /// Whether the release was marked draft at the last store.
     pub draft: bool,
     /// Publish timestamp reported by GitHub, if any.
-    pub published_at: Option<DateTime<Utc>>,
+    pub published_at: Option<Timestamp>,
     /// The commitish the release targets, if reported.
     pub target_commitish: Option<String>,
     /// When the assets were (last) cached.
-    pub cached_at: DateTime<Utc>,
+    pub cached_at: Timestamp,
     /// Last time a lookup returned this release.
-    pub last_used_at: DateTime<Utc>,
+    pub last_used_at: Timestamp,
     /// Absolute directory holding the asset files.
     pub dir: PathBuf,
     /// The assets recorded for this release (`variant_id` is always `None`).

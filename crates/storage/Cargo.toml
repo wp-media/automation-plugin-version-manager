@@ -7,8 +7,8 @@ description = "SQLite-backed artifact cache for APVM builds and release assets"
 license = "MIT"
 
 [dependencies]
-# Date/time (timestamps are stored as epoch milliseconds, exposed as DateTime<Utc>)
-chrono = { workspace = true }
+# Times: stored as epoch milliseconds, exposed as `Timestamp` (re-exported)
+jiff = { workspace = true }
 
 # Embedded SQLite — the single source of truth for all cache metadata.
 rusqlite = { workspace = true }
@@ -30,6 +30,5 @@ tempfile = { workspace = true }
 [dev-dependencies]
 # Integration tests exercise the store through real temp directories and
 # poke the raw database to simulate corruption / future schemas.
-chrono = { workspace = true }
 rusqlite = { workspace = true }
 tempfile = { workspace = true }

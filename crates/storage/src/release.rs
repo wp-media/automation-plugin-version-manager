@@ -10,7 +10,7 @@
 //! resolved against the GitHub API *before* consulting this cache — they
 //! are deliberately never cached here.
 
-use chrono::Utc;
+use jiff::Timestamp;
 use rusqlite::Connection;
 
 use crate::db;
@@ -58,7 +58,7 @@ impl ArtifactStore {
 
         let _lock = StoreLock::acquire(&self.base_dir)?;
         self.ensure_current()?;
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         // Reuse the existing directory when the release is already cached;
         // otherwise derive one from the tag (short borrow).
@@ -163,7 +163,7 @@ impl ArtifactStore {
             );
             return Ok(None);
         }
-        if let Err(err) = db::releases::touch(&conn, row.id, db::to_ms(Utc::now())) {
+        if let Err(err) = db::releases::touch(&conn, row.id, db::to_ms(Timestamp::now())) {
             tracing::warn!(release_id = row.id, error = %err, "failed to update last-used timestamp");
         }
         Ok(Some(release))

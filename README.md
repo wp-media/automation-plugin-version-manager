@@ -543,7 +543,7 @@ Tests that build live from GitHub (napi [`__tests__/apvm.test.ts`](__tests__/apv
 | [console](https://docs.rs/console/0.16)    | 0.16    | Hidden input (license key)     |
 | [thiserror](https://docs.rs/thiserror/2)   | 2       | Error type derivation          |
 | [tracing](https://docs.rs/tracing/0.1)     | 0.1     | Structured logging             |
-| [chrono](https://docs.rs/chrono/0.4)       | 0.4     | Date/time for manifests        |
+| [jiff](https://docs.rs/jiff/1)             | 1       | Timestamps                     |
 | [sha2](https://docs.rs/sha2/0.11)          | 0.11    | Artifact hashing               |
 | [zip](https://docs.rs/zip/9)               | 9       | ZIP archive creation           |
 | [which](https://docs.rs/which/8)           | 8       | Tool dependency checking       |
