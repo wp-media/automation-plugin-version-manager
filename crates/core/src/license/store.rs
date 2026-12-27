@@ -364,7 +364,8 @@ impl LicenseStore {
     ///
     /// A default that names no stored license counts as none, so its file goes
     /// with the change: a license added later must not become the default by
-    /// its name. A default's file that cannot be used is left alone.
+    /// its name. A default's file that cannot be used is left alone
+    /// ([`default_to_change`](Self::default_to_change)).
     ///
     /// # Arguments
     ///
@@ -389,7 +390,7 @@ impl LicenseStore {
         // A killed apvm may have left a file with keys.
         self.remove_leftovers()?;
         // An unusable one reads as none, before and after: it is not touched.
-        let before = self.default_name(access, Purpose::Change).ok().flatten();
+        let before = self.default_to_change(access)?;
         let default = before.clone().filter(|name| is_stored(&licenses, name));
         let mut stored = Stored { licenses, default };
         let value = change(&mut stored)?;

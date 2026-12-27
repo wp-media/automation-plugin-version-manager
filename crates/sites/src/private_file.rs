@@ -226,6 +226,14 @@ impl FileLock {
         wait_for_lock(&file, &lock_path, wait, contexts.lock)?;
         Ok(Self { file })
     }
+
+    /// Whether the lock file of the file at `path` exists, held or not, so that
+    /// [`acquire`](Self::acquire) would not create one. Also `true` for
+    /// anything else in its place, which `acquire` refuses; `false` when it
+    /// cannot be told.
+    pub fn file_exists(path: &Path) -> bool {
+        sibling(path, LOCK_SUFFIX).is_ok_and(|lock_path| lock_path.symlink_metadata().is_ok())
+    }
 }
 
 impl Drop for FileLock {

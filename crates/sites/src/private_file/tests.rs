@@ -414,6 +414,24 @@ fn a_held_lock_is_busy_until_dropped() {
     assert_eq!(dir.names(), ["inventory.json.lock", "other.lock"]);
 }
 
+#[test]
+fn whether_a_lock_file_exists_is_told_without_making_one() {
+    let dir = TempDir::new();
+    let path = dir.inventory();
+    write_text(&path, "text").unwrap();
+    assert!(!FileLock::file_exists(&path));
+    assert!(!FileLock::file_exists(Path::new("")));
+    assert_eq!(dir.names(), ["inventory.json"]);
+
+    let held = try_acquire(&path).unwrap();
+    assert!(FileLock::file_exists(&path));
+    drop(held);
+    assert!(FileLock::file_exists(&path));
+    // What `acquire` refuses is there too, and makes it create nothing.
+    fs::create_dir(dir.0.join("other.lock")).unwrap();
+    assert!(FileLock::file_exists(&dir.0.join("other")));
+}
+
 // ---- replace ----
 
 #[test]

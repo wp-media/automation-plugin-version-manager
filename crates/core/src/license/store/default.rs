@@ -9,9 +9,10 @@
 
 use std::ffi::OsString;
 use std::fs::File;
+use std::io::ErrorKind;
 use std::path::PathBuf;
 
-use apvm_sites::private_file;
+use apvm_sites::private_file::{self, FileLock};
 use serde::{Deserialize, Serialize};
 
 use super::access::{Access, Purpose, SystemAccess};
@@ -73,7 +74,10 @@ impl LicenseStore {
     ///
     /// The default is a name, not a copy: it follows the license when
     /// [`update_unchanged`](Self::update_unchanged) renames it, and ends when
-    /// it is removed.
+    /// it is removed. Not so while its file cannot be used (open to others,
+    /// say): changes of the licenses leave that alone, so the name in it counts
+    /// again once the file is repaired and a license has that name. A front end
+    /// should tell when [`default_license`](Self::default_license) fails.
     ///
     /// # Returns
     ///
@@ -189,7 +193,10 @@ impl LicenseStore {
         if !is_there()? {
             return Ok(false);
         }
-        self.refuse_foreign_folder(&path, "deleted", access)?;
+        // Only a new lock file would lock the folder's owner out.
+        if !FileLock::file_exists(self.path()) {
+            self.refuse_foreign_folder(&path, "deleted", access)?;
+        }
         let _lock = self.lock(access)?;
         private_file::remove_leftovers(&path);
         if !is_there()? {
@@ -220,6 +227,35 @@ impl LicenseStore {
         };
         let name = parse(&bytes).map_err(|reason| refused_file(&path, reason))?;
         Ok(Some(name))
+    }
+
+    /// [`default_name`](Self::default_name) for a change of the licenses, which
+    /// leaves a default's file that cannot be used alone. The caller holds the
+    /// lock.
+    ///
+    /// # Returns
+    ///
+    /// `None` also for a file that is refused or that apvm may not open: that
+    /// can be another user's, which the user may be unable to repair, and must
+    /// not stop the removal of a license.
+    ///
+    /// # Errors
+    ///
+    /// [`LicenseError::Io`] when reading failed otherwise. The file may be
+    /// good, and the change would leave a wrong default in it.
+    pub(super) fn default_to_change(
+        &self,
+        access: &impl Access,
+    ) -> Result<Option<String>, LicenseError> {
+        match self.default_name(access, Purpose::Change) {
+            Err(LicenseError::File { .. }) => Ok(None),
+            Err(LicenseError::Io { source, .. })
+                if source.kind() == ErrorKind::PermissionDenied =>
+            {
+                Ok(None)
+            }
+            name => name,
+        }
     }
 
     /// Makes `name` the default, or deletes the default's file. The caller

@@ -413,6 +413,60 @@ fn a_default_open_to_others_is_refused() {
     assert_eq!(mode_of(&default_file(&store)), 0o644);
 }
 
+/// It may be another user's, so it must not stop the removal of a license.
+#[cfg(unix)]
+#[test]
+fn a_default_that_may_not_be_read_stops_no_change() {
+    if rustix::process::geteuid().is_root() {
+        return; // root reads it all the same
+    }
+    let (_dir, store) = store_of_two();
+    write_default(&store, naming("a"));
+    set_mode(&default_file(&store), 0o000);
+    change_all(&store);
+    store.remove("a").unwrap();
+    let error = store.default_license().unwrap_err();
+    assert!(matches!(error, LicenseError::Io { .. }), "{error:?}");
+    set_mode(&default_file(&store), 0o600);
+    let text = fs::read_to_string(default_file(&store)).unwrap();
+    assert_eq!(text, naming("a"));
+}
+
+/// Fails one look at a file, counted from 1, as a disk would.
+struct FailsLook {
+    look: usize,
+    looks: std::cell::Cell<usize>,
+}
+impl Access for FailsLook {
+    fn refusal(&self, _file: &fs::File, _purpose: Purpose) -> io::Result<Option<String>> {
+        self.looks.set(self.looks.get() + 1);
+        if self.looks.get() == self.look {
+            return Err(io::Error::other("disk trouble"));
+        }
+        Ok(None)
+    }
+}
+
+/// Otherwise the good file would still name the license that is gone.
+#[test]
+fn a_default_that_fails_to_be_read_stops_a_change() {
+    let (_dir, store) = store_of_two();
+    store.set_default("a").unwrap();
+    // The license file twice, then the default's.
+    let access = FailsLook {
+        look: 3,
+        looks: Default::default(),
+    };
+    let error = rename_a(&store, &access).unwrap_err();
+    let path = default_file(&store).display().to_string();
+    assert_eq!(
+        error.to_string(),
+        format!("cannot read the license file '{path}': disk trouble")
+    );
+    assert_eq!(stored(&store), ["a", "b"]);
+    assert_eq!(default_of(&store).as_deref(), Some("a"));
+}
+
 #[cfg(unix)]
 #[test]
 fn a_folder_without_access_is_an_error_and_not_no_default() {
@@ -434,24 +488,23 @@ fn a_folder_without_access_is_an_error_and_not_no_default() {
 #[test]
 fn an_unusable_license_file_stops_the_default_but_not_clearing_it() {
     // What can be wrong with it.
-    let mut breaks: Vec<fn(&LicenseStore)> = vec![
+    let breaks: &[fn(&LicenseStore)] = &[
         |store| write_file(store, KEY),
         |store| fs::remove_file(store.path()).unwrap(),
         |store| {
             fs::remove_file(store.path()).unwrap();
             fs::create_dir(store.path()).unwrap();
         },
-    ];
-    #[cfg(unix)]
-    breaks.extend([
-        (|store| set_mode(store.path(), 0o644)) as fn(&LicenseStore),
+        #[cfg(unix)]
+        |store| set_mode(store.path(), 0o644),
+        #[cfg(unix)]
         |store| {
             let target = store.path().with_file_name("target");
             fs::rename(store.path(), &target).unwrap();
             std::os::unix::fs::symlink(target, store.path()).unwrap();
         },
-    ]);
-    for (index, break_it) in breaks.into_iter().enumerate() {
+    ];
+    for (index, break_it) in breaks.iter().enumerate() {
         let (dir, store) = store_of_two();
         write_default(&store, naming("a"));
         break_it(&store);
@@ -539,6 +592,15 @@ fn a_file_or_folder_of_another_user_stops_clearing() {
         )
     );
     assert_eq!(entries(&dir), ["licenses.json", "licenses.json.default"]);
+}
+
+/// Root's own license file in a user's folder: no new lock file is made.
+#[test]
+fn in_a_folder_of_another_user_what_was_set_can_be_cleared() {
+    let (dir, store) = store_of_two();
+    assert!(store.set_default_with("a", &FolderOfAnother).unwrap());
+    assert!(store.clear_default_with(&FolderOfAnother).unwrap());
+    assert_eq!(entries(&dir), ["licenses.json", "licenses.json.lock"]);
 }
 
 #[test]
