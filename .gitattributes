@@ -6,3 +6,7 @@ crates/sites/tests/fixtures/** -text
 # Stores written by an older apvm (rusqlite 0.40 / SQLite 3.53.2) are binary
 # test inputs: the on-disk compatibility tests need them byte-exact.
 crates/storage/tests/fixtures/** -text
+
+# Shell scripts that are compiled into apvm and run in a container: CRLF from
+# a Windows checkout would break every line of them.
+crates/container/src/**/*.sh text eol=lf
