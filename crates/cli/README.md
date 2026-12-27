@@ -521,6 +521,7 @@ apvm license remove reseller
 
 - **Name** (`reseller`): your own label, to tell your licenses apart; not a type of license. 1 to 64 lowercase letters, digits, `.`, `_` and `-`, starting with a letter or digit.
 - **Key:** exactly 8 letters, digits, `_` or `-`. It is never printed, not even masked, and no option takes it: arguments end up in the shell history and in `ps`. For the same reason a refused argument, or an unknown name, is not repeated in the error: it may be the key.
+- **Removing** is refused (`inventory_changed`) when the license changed while you answered.
 - **File:** `0600` on Linux and macOS (on Windows as private as your profile folder). A symbolic link, a file others can read, another user's (root may read it), or a broken one is refused, never repaired. Any program that runs as you can read it.
 - **Containers and WSL:** on a mounted folder without file modes (WSL's `/mnt/c`), or one of another user, the file is refused. Point `APVM_LICENSES` at a file elsewhere, e.g. `APVM_LICENSES=/home/app/licenses.json` in a container that runs as `app`.
 - **At the key's prompt** Ctrl-C ends apvm as usual; Ctrl-Z does not suspend it, but makes the key an invalid one. Should another process kill apvm there (SIGTERM, a closed session), the terminal may not show what you type: `stty sane` repairs it.

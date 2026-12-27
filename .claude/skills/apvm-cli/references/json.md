@@ -270,6 +270,8 @@ license remove  {removed: {name, email}}
 
 `replaced`: it took the place of one of the same name. `licenses` is sorted by name;
 when it is empty, `file` need not exist. No field tells the key.
+`license remove` fails with `inventory_changed` when the license was replaced or
+removed during the question: run it again.
 
 ## server, site and group
 

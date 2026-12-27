@@ -419,6 +419,72 @@ fn remove_asks_and_removes_on_yes_only() {
     assert!(!home.file().exists(), "the last one takes the file with it");
 }
 
+/// How `remove reseller` ends when the license file is changed by `change`
+/// before the question is answered with yes, and its document.
+fn removed_while(home: &Home, change: impl Fn(&LicenseStore)) -> (Result<Outcome, Failure>, Value) {
+    let args = parsed("remove reseller");
+    let store = LicenseStore::new(home.file());
+    let mut recorder = Recorder::new();
+    let answer = |_: &str| {
+        change(&store);
+        Ok(Some(true))
+    };
+    let mut none = Script::default();
+    let outcome = recorder.run_asking(answer, |console| {
+        let outcome = args.run(&home.file(), &mut none, console);
+        if let Err(failure) = &outcome {
+            console.show(&failure.to_json().expect("a document"), true);
+        }
+        outcome
+    });
+    let document = outcome.is_err().then(|| recorder.document());
+    (outcome, document.unwrap_or_default())
+}
+
+/// What another apvm does to the stored licenses.
+type Change<'a> = &'a dyn Fn(&LicenseStore);
+
+#[test]
+fn remove_refuses_a_license_that_changed_during_the_question() {
+    let replaced = |email: &'static str, key: &'static str| {
+        move |store: &LicenseStore| {
+            let license = License::new("reseller", email, key).expect("valid");
+            store.add(license, true).expect("replaced");
+        }
+    };
+    let gone = |store: &LicenseStore| drop(store.remove("reseller").expect("removed"));
+    let changes: [(Change<'_>, usize); 3] = [
+        (&replaced("new@example.test", KEY), 1),
+        (&replaced(EMAIL, "fakekey2"), 1),
+        (&gone, 0),
+    ];
+    for (change, left) in changes {
+        let home = Home::with_one();
+        let (outcome, document) = removed_while(&home, change);
+        let failure = outcome.expect_err("refused");
+        let message = "license 'reseller' changed while you were confirming; nothing was \
+                       removed: run the command again";
+        assert_eq!(failure.to_string(), message);
+        assert_eq!(document["error"]["code"], "inventory_changed");
+        assert_eq!(document["error"]["message"], message);
+        let stored = LicenseStore::new(home.file()).list().expect("readable");
+        assert_eq!(stored.len(), left);
+    }
+}
+
+#[test]
+fn remove_ignores_what_happens_to_other_licenses_during_the_question() {
+    let home = Home::with_one();
+    let (outcome, _) = removed_while(&home, |store| {
+        let other = License::new("agency", EMAIL, "fakekey2").expect("valid");
+        store.add(other, false).expect("added");
+    });
+    assert!(matches!(outcome, Ok(Outcome::Removed(_))));
+    let stored = LicenseStore::new(home.file()).list().expect("readable");
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].name(), "agency");
+}
+
 #[test]
 fn remove_with_yes_asks_nothing() {
     let run = Home::with_one().run("remove reseller -y", &mut Script::default(), None);

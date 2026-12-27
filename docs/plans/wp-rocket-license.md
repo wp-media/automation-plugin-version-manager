@@ -252,6 +252,7 @@ impl LicenseStore {
     pub fn check_writable(&self) -> Result<(), _>;  // creates nothing; for P4A, before it asks
     pub fn add(&self, license: License, replace: bool) -> Result<bool, _>; // true: replaced one
     pub fn remove(&self, name: &str) -> Result<License, _>;
+    pub fn remove_unchanged(&self, license: &License) -> Result<bool, _>;  // after a question; compares under the lock
 }
 ```
 
@@ -413,7 +414,7 @@ Remove license 'reseller' (qa@example.test)? [y/N] y
 Removed license 'reseller'.
 ```
 
-Refusal hint for `Exists`: `pass --replace to replace it`. Declined: as `group remove` (exit 0, `aborted`, `operation: "license remove"`). Not a terminal without `-y`: `confirmation_required`.
+Refusal hint for `Exists`: `pass --replace to replace it`. Declined, or changed during the question: as `group remove` (exit 0, `aborted`, `operation: "license remove"`; `inventory_changed`). Not a terminal without `-y`: `confirmation_required`.
 
 **JSON:** add `{license: {name, email}, replaced: bool}` · list `{file, licenses: [{name, email}]}` · remove `{removed: {name, email}}`. No field for the key, not even masked: the documents then need no rule about it. New fallback code `license_failed` (I/O). A symlinked or broken file is `invalid_input`; its messages are safe (P2A), so no `Redacted` is needed.
 
