@@ -4,7 +4,7 @@ import { rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { inspect } from 'node:util';
-import { Apvm } from '../index.js';
+import { Apvm, JsReleaseSelector } from '../index.js';
 import type { BuildOptions } from '../index.js';
 import { removeBestEffort } from './cleanup.js';
 import { CLEAN_EXIT, exitOf, runStrictNode } from './processes.js';
@@ -28,12 +28,12 @@ const LICENSES = JSON.stringify({
   licenses: Object.entries(KEYS).map(([name, key]) => ({ name, email: EMAIL, key })),
 });
 
-/**
- * Child-script code that makes `name` the CLI's default license: its file, as
- * apvm writes it, beside `STAGE`'s `licenses.json`.
- */
+/** The file, in apvm's format, that makes `name` the CLI's default license: the license file's path plus `.default`. */
+const defaultOf = (name: keyof typeof KEYS): string => JSON.stringify({ version: 1, name });
+
+/** Child-script code that makes `name` the default of `STAGE`'s `licenses.json`. */
 const setDefault = (name: keyof typeof KEYS): string => `
-  fs.writeFileSync(at('licenses.json.default'), ${JSON.stringify(JSON.stringify({ version: 1, name }))}, { mode: 0o600 });
+  fs.writeFileSync(at('licenses.json.default'), ${JSON.stringify(defaultOf(name))}, { mode: 0o600 });
 `;
 
 /** What `text` holds of the keys and the email. */
@@ -262,6 +262,40 @@ describe('a license that cannot be used', () => {
   });
 });
 
+describe('a default license of the CLI, without a build', () => {
+  /** The file setup.ts points APVM_LICENSES at. */
+  const file = process.env.APVM_LICENSES!;
+
+  afterAll(() => Promise.all([file, `${file}.default`].map((path) => rm(path, { force: true }))));
+
+  // Pull requests and releases need GitHub's API, so they cannot be built
+  // here. But a call with any license reads the file first, and then refuses
+  // a stored key as its project without repeating it: one that quotes it had
+  // no license.
+  it('is taken by no method', async () => {
+    writeFileSync(file, LICENSES, { mode: 0o600 });
+    writeFileSync(`${file}.default`, defaultOf('reseller'), { mode: 0o600 });
+    const apvm = await Apvm.create({ cacheEnabled: false });
+    const project = KEYS.reseller;
+    const outputDir = join(tmpdir(), `apvm-default-license-unused-${process.pid}`);
+    const licensed = await refusal(() => apvm.build({ project, gitRef: 'pr:1', outputDir, license: 'reseller' }));
+    expect(licensed.message).toContain('`project` contains a stored license key');
+    const calls: Record<string, () => Promise<unknown>> = {
+      build: () => apvm.build({ project, gitRef: 'pr:1', outputDir }),
+      buildFromPr: () => apvm.buildFromPr(project, 1, outputDir),
+      buildFromBranch: () => apvm.buildFromBranch(project, 'develop', outputDir),
+      buildFromTag: () => apvm.buildFromTag(project, 'v1.0', outputDir),
+      buildFromCommit: () => apvm.buildFromCommit(project, 'abc1234', outputDir),
+      downloadRelease: () => apvm.downloadRelease(project, 'v1.0', outputDir),
+      downloadReleaseBySelector: () => apvm.downloadReleaseBySelector(project, JsReleaseSelector.LatestStable, outputDir),
+      warmCache: () => apvm.warmCache({ project, gitRef: 'pr:1' }),
+    };
+    for (const [method, call] of Object.entries(calls)) {
+      await expect(call(), method).rejects.toThrow(`Project not found: ${project}`);
+    }
+  });
+});
+
 /**
  * Child-script prelude, offline: git takes a scratch repository for WP
  * Rocket's, and `composer` does nothing; `rsync` and `zip` are the real ones.
@@ -487,17 +521,21 @@ describe.skipIf(process.platform === 'win32' || missing.length > 0)('a default l
       ${setDefault('reseller')}
       ${SEEN}
       const outputDir = at('out');
+      git('tag', 'v1.0');
+      const commit = git('rev-parse', 'HEAD').toString().trim();
       const builds = [
         seen(await apvm.build({ ...rocket, outputDir }, onEvent)),
         seen(await apvm.build({ ...rocket, outputDir, license: null }, onEvent)),
         seen(await apvm.build({ ...rocket, outputDir, license: undefined }, onEvent)),
         seen(await apvm.buildFromBranch('wp-rocket', 'develop', outputDir, '1.0', undefined, onEvent)),
+        seen(await apvm.buildFromTag('wp-rocket', 'v1.0', outputDir, '1.0', undefined, onEvent)),
+        seen(await apvm.buildFromCommit('wp-rocket', commit, outputDir, '1.0', undefined, onEvent)),
       ];
       const warm = (await apvm.warmCache(rocket, onEvent)).license;
       console.log(JSON.stringify({ builds, warm, holding: holding(), told }));
     `,
     );
-    expect(rest).toStrictEqual({ builds: [PLAIN, PLAIN, PLAIN, PLAIN], warm: null, holding: ['licenses.json'] });
+    expect(rest).toStrictEqual({ builds: Array(6).fill(PLAIN), warm: null, holding: ['licenses.json'] });
     expect((told as object[]).length).toBeGreaterThan(0);
   }, TEST_TIMEOUT_MS);
 
@@ -521,6 +559,8 @@ describe.skipIf(process.platform === 'win32' || missing.length > 0)('a default l
         const answer = at('answer.json');
         execFileSync('script', ['-qec', '"$NODE" "$SCRIPT"', '/dev/null'], {
           stdio: ['ignore', 'pipe', 'pipe'],
+          // Before this child is killed itself, which would leave \`script\` running.
+          timeout: ${CHILD_TIMEOUT_MS / 2},
           env: {
             ...process.env, SHELL: '/bin/sh', NODE: process.execPath, SCRIPT: at('build.js'),
             BUILD: JSON.stringify([ADDON, { ...rocket, outputDir: at('out') }, answer]),
