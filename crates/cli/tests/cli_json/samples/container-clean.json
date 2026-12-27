@@ -49,6 +49,7 @@
       }
     ],
     "containers_removed": 2,
+    "volumes_removed": 1,
     "bytes_removed": 520000000,
     "kept": []
   }

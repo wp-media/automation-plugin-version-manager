@@ -74,9 +74,21 @@ impl FakeEngine {
         };
         write("images", images);
         write("containers", containers);
+        write("volumes", &[]);
         for (call, script) in STORE {
             self.answer(call, script);
         }
+    }
+
+    /// Adds a volume of apvm's to a store that lost its container long ago.
+    pub fn lose_volume(&self, name: &str) {
+        fs::write(self.state.join("volumes"), format!("{name} 5\n")).expect("its store");
+    }
+
+    /// Whether the store has a volume left.
+    pub fn has_volume(&self) -> bool {
+        let rows = fs::read_to_string(self.state.join("volumes")).expect("its store");
+        !rows.is_empty()
     }
 
     /// The names of the images of [`Self::store`] that are left; the id of one
@@ -131,7 +143,7 @@ impl FakeEngine {
 }
 
 /// The answers of an engine with a store: [`FakeEngine::store`].
-const STORE: [(&str, &str); 5] = [
+const STORE: [(&str, &str); 6] = [
     (
         "image-ls",
         r#"nameless='' least=0
@@ -190,6 +202,13 @@ const STORE: [(&str, &str); 5] = [
                 "$of") echo "$id" ;;
             esac
         done <"$state/containers""#,
+    ),
+    (
+        "volume",
+        r#"case $2 in
+            ls) cat "$state/volumes" ;;
+            rm) : >"$state/volumes" ;;
+        esac"#,
     ),
     (
         "rm",

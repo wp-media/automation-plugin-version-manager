@@ -192,9 +192,19 @@ async fn only_what_is_apvms_and_free_goes() {
     )
     .await;
 
+    // What a Docker that was stopped leaves; one that is just being made; Podman
+    // has none
+    let now = std::time::UNIX_EPOCH.elapsed().expect("a clock").as_secs();
+    let new = format!("dev.apvm.volume={now}");
+    for (label, name) in [("dev.apvm.volume=5", "0a1b"), (new.as_str(), "0c1d")] {
+        run(&engine, &["volume", "create", "--label", label, name]).await;
+    }
+    let lost = usize::from(kind == Some(Kind::Docker));
+
     let found = status(kind, &[]).await;
     println!("{found:#?}");
     assert_eq!(found.images.len(), 9);
+    assert_eq!(found.leftover_volumes, lost);
     assert_eq!(found.leftover_containers, 1);
     // Without the ground they stand on: a file and what the engine adds
     let on_top = found
@@ -212,6 +222,11 @@ async fn only_what_is_apvms_and_free_goes() {
     println!("{done:#?}");
     assert_eq!((went(&done), kept(&done)), (went(&dry), kept(&dry)));
     assert_eq!((done.containers, dry.containers), (1, 1));
+    assert_eq!((done.volumes, dry.volumes), (lost, lost));
+    if lost == 0 {
+        run(&engine, &["volume", "rm", "0a1b"]).await;
+    }
+    run(&engine, &["volume", "rm", "0c1d"]).await;
     let expected = ["aaaaaaaaaaaa", "dddddddddddd"]
         .into_iter()
         .flat_map(|hash| ["base", "php7.4"].map(|end| name(&format!("{hash}-{end}"))));

@@ -28,7 +28,9 @@ impl Setup {
     fn new(kind: Kind, script: &str) -> Self {
         let folder = tempfile::tempdir().expect("a temporary directory");
         let fake = FakeEngine::install(folder.path(), kind.name());
-        fake.answer("exec", script);
+        let mounts = report("");
+        let script = format!("case $* in *mountinfo*)\n{mounts}\n;; *) {script}\n;; esac");
+        fake.answer("exec", &script);
         let program = folder.path().join(kind.name());
         Self {
             engine: Engine::new(program, kind, Vec::new()),
@@ -75,6 +77,17 @@ impl Setup {
     }
 }
 
+/// An `exec` that answers as a Podman without settings when it is asked for a
+/// container's mounts.
+///
+/// # Arguments
+///
+/// * `more` - More lines of the answer
+fn report(more: &str) -> String {
+    let plain = include_str!("fixtures/podman-5.4-rootless.txt");
+    format!("cat <<'E'\n{plain}{more}\nE")
+}
+
 /// Runs a test that must not hang.
 fn test<F: Future<Output = ()>>(run: impl FnOnce() -> F + Send + 'static) {
     must_end(|| runtime().block_on(run()));
@@ -107,30 +120,45 @@ fn the_time_is_the_builds_and_a_minute_else_a_day() {
     }
 }
 
-/// The arguments of `run`, as `docs/plans/container-builds.md` §3.4 has them.
+/// The arguments of `run`.
 #[test]
 fn a_container_starts_with_exactly_these_options() {
-    let docker = "--network bridge --ipc private";
+    let docker = "--network bridge --ipc private --cgroupns=private";
     let podman = "--network private --ipc private --pid private --uts private \
-                  --cgroupns private --cgroups enabled --env-host=false --unsetenv-all \
+                  --cgroupns=private --cgroups enabled --env-host=false --unsetenv-all \
                   -e PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
                   --no-hosts --tmpfs /run/secrets:ro,size=4k";
-    for (kind, own) in [(Kind::Docker, docker), (Kind::Podman, podman)] {
+    for (kind, own, call) in [(Kind::Docker, docker, 2), (Kind::Podman, podman, 1)] {
         test(move || async move {
             let setup = Setup::new(kind, "");
+            let before = volumes::now();
             let limits = Limits::of(Some(Duration::from_secs(60)));
             let container = setup.within(limits).await;
             let run = format!(
                 "run -i --rm --pull=never --privileged=false --name {} \
                  --label dev.apvm.container=1 {own} --user 0:0 --cap-drop ALL \
                  --security-opt no-new-privileges --read-only \
-                 --tmpfs /tmp:size=64m,mode=1777 -v /work \
-                 --pids-limit 2048 --memory 4g --memory-swap 4g img bash -c",
+                 --tmpfs /tmp:size=64m,mode=1777 \
+                 --pids-limit 2048 --memory 4g --memory-swap 4g VOLUME img bash -c",
                 container.held.name()
             );
+            let mut calls = setup.fake.calls();
+            let run_call = calls.swap_remove(call);
+            // The time in the volume's label is now
+            let label = "type=volume,dst=/work,volume-label=dev.apvm.volume=";
+            let made = run_call.iter().find_map(|arg| arg.strip_prefix(label));
+            if let Some(made) = made {
+                let made: u64 = made.parse().expect("a time");
+                assert!((before..=volumes::now()).contains(&made));
+            }
+            let volume = match kind {
+                Kind::Docker => format!("--mount {label}{}", made.expect("a label")),
+                Kind::Podman => "-v /work".to_string(),
+            };
+            let run = run.replace("VOLUME", &volume);
             let mut wanted: Vec<&str> = run.split(' ').filter(|word| !word.is_empty()).collect();
-            wanted.extend([KEEPER, "keeper", "120", "1048576", "600"]);
-            assert_eq!(setup.fake.calls()[1], wanted);
+            wanted.extend([KEEPER, "keeper", "120", "1048576", "600", "/work"]);
+            assert_eq!(run_call, wanted);
             assert!(container.held.name().starts_with("apvm-build-"));
             let other = setup.container().await;
             assert_ne!(container.held.name(), other.held.name());
@@ -153,8 +181,104 @@ fn what_is_left_over_is_removed_first() {
                   --format {{.ID}} {{.State}} {{.RunningFor}}";
         assert_eq!(calls[0], ps);
         assert_eq!(calls[1], "rm -f -v 0a1b2c3d4e5f ff00ff00ff00");
-        assert!(calls[2].starts_with("run "), "{calls:?}");
+        assert!(calls[2].starts_with("volume "), "{calls:?}");
+        assert!(calls[3].starts_with("run "), "{calls:?}");
     });
+}
+
+#[test]
+fn volumes_that_lost_their_container_are_removed_first() {
+    test(|| async {
+        let setup = Setup::docker("");
+        let volumes = format!("echo 0a1b 5; echo ff00 {}; echo cc33 77", volumes::now());
+        setup.fake.answer("volume.1", &volumes);
+        let _container = setup.container().await;
+        let calls: Vec<String> = setup.fake.calls().iter().map(|c| c.join(" ")).collect();
+        let ls = "volume ls --filter dangling=true --filter label=dev.apvm.volume \
+                  --format {{.Name}} {{.Label \"dev.apvm.volume\"}}";
+        assert_eq!(calls[1], ls);
+        assert_eq!(calls[2], "volume rm 0a1b cc33");
+        assert!(calls[3].starts_with("run "), "{calls:?}");
+    });
+    test(|| async {
+        let setup = Setup::docker("");
+        setup.fake.answer("volume", "echo 0a1b 5; exit 1");
+        let _container = setup.container().await;
+        assert_eq!(setup.fake.calls().len(), 3, "ps, volume ls, run");
+    });
+}
+
+#[test]
+fn an_engine_too_old_for_groups_of_its_own_still_builds() {
+    test(|| async {
+        let setup = Setup::docker("");
+        // Docker's words
+        let refusal = "echo '\"--cgroupns\" requires API version 1.41, but the Docker daemon \
+                       API version is 1.40' >&2; exit 1";
+        setup.fake.answer("run.1", refusal);
+        let _container = setup.container().await;
+        let calls = setup.fake.calls();
+        let has = |call: &Vec<String>| call.iter().any(|arg| arg == CGROUPNS);
+        assert!(has(&calls[2]) && !has(&calls[3]), "{calls:?}");
+        assert_eq!(calls[2].len(), calls[3].len() + 1);
+    });
+    test(|| async {
+        // Any other refusal is final
+        let setup = Setup::docker("");
+        setup
+            .fake
+            .answer("run", "echo 'no: --cgroupns' >&2; exit 1");
+        let refused = setup.engine.start("img", Limits::of(None)).await;
+        assert!(refused.is_err());
+        assert_eq!(setup.fake.calls().len(), 3);
+    });
+}
+
+#[test]
+fn what_podmans_settings_added_is_known_from_the_start() {
+    test(|| async {
+        let setup = Setup::new(Kind::Podman, "");
+        let more = "9 8 0:1 /home /leak rw - ext4 /dev/sda1 rw\n/dev/fuse";
+        setup.fake.answer("exec.1", &report(more));
+        let container = setup.container().await;
+        let added: Vec<&str> = container.added_mounts().iter().map(Shown::as_str).collect();
+        assert_eq!(added, ["/leak", "/dev/fuse"]);
+        let exec = "exec --privileged=false --user 1000:1000 setpriv --seccomp-filter \
+                    /usr/local/lib/apvm/no-userns.bpf sh -c";
+        let call = setup.last_call();
+        assert_eq!(call[..call.len() - 1].join(" "), exec);
+    });
+    for kind in Kind::ALL {
+        test(move || async move {
+            let setup = Setup::new(kind, "");
+            assert_eq!(setup.container().await.added_mounts(), []);
+            let execs = setup.fake.calls().iter().filter(|c| c[0] == "exec").count();
+            assert_eq!(execs, usize::from(kind == Kind::Podman));
+        });
+    }
+}
+
+#[test]
+fn a_podman_that_does_not_tell_its_mounts_starts_no_build() {
+    let whole = report("");
+    for (exec, said) in [
+        (
+            "echo 'no such container' >&2; exit 125",
+            "no such container",
+        ),
+        ("echo 9 8", "9 8"),
+        (&format!("{whole}\necho half >&2; exit 1"), "half"),
+    ] {
+        let exec = exec.to_string();
+        test(move || async move {
+            let setup = Setup::new(Kind::Podman, "");
+            setup.fake.answer("exec.1", &exec);
+            let error = setup.engine.start("img", Limits::of(None)).await;
+            let error = error.expect_err("not known").to_string();
+            let start = "the container could not be started: its mounts are not known: ";
+            assert_eq!(error, format!("{start}{said}"));
+        });
+    }
 }
 
 #[test]
@@ -190,7 +314,7 @@ fn nothing_is_removed_when_the_engine_does_not_know() {
             let setup = Setup::docker("");
             setup.fake.answer("ps", ps);
             let _container = setup.container().await;
-            assert_eq!(setup.fake.calls().len(), 2, "ps and run");
+            assert_eq!(setup.fake.calls().len(), 3, "ps, volume ls, run");
         });
     }
 }
@@ -250,6 +374,9 @@ fn a_step_runs_as_the_build_user_with_its_own_environment() {
                 "TMPDIR=/work/tmp",
                 "-e",
                 "CI=1",
+                "setpriv",
+                "--seccomp-filter",
+                "/usr/local/lib/apvm/no-userns.bpf",
                 "sh",
                 "-c",
                 &script,
@@ -258,7 +385,8 @@ fn a_step_runs_as_the_build_user_with_its_own_environment() {
             ];
             assert_eq!(setup.last_call(), exec);
             let name = container.held.name();
-            assert_eq!(setup.fake.calls()[2][10], name);
+            let step = setup.fake.calls().pop().expect("a call");
+            assert_eq!(step[10], name);
         });
     }
 }
@@ -303,10 +431,13 @@ fn the_sources_go_in_through_stdin_after_the_folders_of_the_steps_are_made() {
         let unpack = "umask 022; mkdir -p /work/home /work/tmp && exec tar -xf - -C /work";
         let exec = [
             "exec",
-            "-i",
             "--privileged=false",
             "--user",
             "1000:1000",
+            "-i",
+            "setpriv",
+            "--seccomp-filter",
+            "/usr/local/lib/apvm/no-userns.bpf",
             "sh",
             "-c",
             unpack,
@@ -353,6 +484,9 @@ fn the_one_file_that_matches_is_found() {
                 "--privileged=false",
                 "--user",
                 "1000:1000",
+                "setpriv",
+                "--seccomp-filter",
+                "/usr/local/lib/apvm/no-userns.bpf",
                 "find",
                 dir,
                 "-maxdepth",
@@ -464,6 +598,9 @@ fn a_file_comes_out_byte_by_byte_up_to_the_limit() {
             "--privileged=false",
             "--user",
             "1000:1000",
+            "setpriv",
+            "--seccomp-filter",
+            "/usr/local/lib/apvm/no-userns.bpf",
             "cat",
             "/work/a.zip",
         ];
@@ -589,17 +726,18 @@ fn a_deadline_and_any_other_end_name_the_step() {
         idle: Duration::ZERO,
         ..Limits::of(None)
     };
-    for (disk, limits, wanted) in [
-        ("99999999 4096 0 0", now, End::Deadline),
-        ("", Limits::of(None), End::Other(Some(5))),
-        ("99999999 4096 0 0", unused, End::Other(Some(5))),
+    for (disk, limits, is_deadline) in [
+        ("99999999 4096 0 0", now, true),
+        ("", Limits::of(None), false),
+        ("99999999 4096 0 0", unused, false),
     ] {
         test(move || async move {
             if !keeper_tests::bash_is_recent() {
                 return;
             }
             let (end, error) = ends(disk, limits).await;
-            assert_eq!(end, Some(wanted));
+            let other = matches!(end, Some(End::Other(_)));
+            assert!(end == Some(End::Deadline) && is_deadline || other && !is_deadline);
             let text = "the container ended during 'copying the zip out'";
             assert_eq!(error.expect("a reason").to_string(), text);
         });
@@ -607,23 +745,68 @@ fn a_deadline_and_any_other_end_name_the_step() {
 }
 
 #[test]
-fn only_process_1s_own_words_and_status_are_a_reason() {
+fn only_process_1s_own_words_are_a_reason() {
     let exit = |code, line| Exit {
         code,
         last_line: Shown::line(line),
     };
     for (code, line, end) in [
         (Some(3), "deadline", End::Deadline),
+        // The engine did not tell yet, or was killed meanwhile
+        (None, "deadline", End::Deadline),
+        (Some(137), "deadline", End::Deadline),
         (Some(4), "disk 12 KiB", End::DiskFull),
-        (Some(4), "disk 12 inodes", End::DiskFull),
+        (None, "disk 12 inodes", End::DiskFull),
         (Some(3), "ready", End::Other(Some(3))),
-        (Some(4), "deadline", End::Other(Some(4))),
-        (Some(3), "disk 12 KiB", End::Other(Some(3))),
-        (Some(137), "ready", End::Other(Some(137))),
-        (None, "deadline", End::Other(None)),
+        (Some(125), "ready", End::Other(Some(125))),
+        (Some(5), "unwatched", End::Other(Some(5))),
+        (None, "ready", End::Other(None)),
     ] {
         assert_eq!(End::of(&exit(code, line)), end, "{code:?} {line}");
     }
+}
+
+#[test]
+fn the_reason_counts_before_the_engine_has_removed_the_container() {
+    test(|| async {
+        // Removing many files takes the engine longer than anybody waits
+        let setup = Setup::docker("exit 137");
+        setup
+            .fake
+            .answer("run", "echo ready; echo 'disk 5 KiB'; exec sleep 60");
+        let mut container = setup.container().await;
+        let started = Instant::now();
+        let reason = container.failure("npm ci", Some(137)).await;
+        assert_eq!(reason.expect("a reason").reason(), "diskFull");
+        assert!(started.elapsed() < END_LIMIT);
+    });
+}
+
+#[test]
+fn a_container_the_engine_let_go_of_is_removed_by_force() {
+    test(|| async {
+        // Docker is started anew: `run` ends at once, the container goes on
+        let setup = Setup::docker("");
+        setup.fake.answer("run", "echo ready; exit 125");
+        let away = "echo 'failed to connect to the docker API at unix:///x' >&2; exit 1";
+        setup.fake.answer("rm.1", away);
+        setup.fake.answer("rm", "");
+        let mut container = setup.container().await;
+        assert_eq!(container.ended().await, Some(End::Other(Some(125))));
+        let calls = setup.fake.calls();
+        let rm = ["rm", "-f", "-v", container.held.name()];
+        assert_eq!(calls[calls.len() - 2..], [rm, rm]);
+    });
+    test(|| async {
+        // One that ended for a reason of its own is on its way out
+        let setup = Setup::docker("");
+        setup
+            .fake
+            .answer("run", "echo ready; echo deadline; exit 3");
+        let mut container = setup.container().await;
+        assert_eq!(container.ended().await, Some(End::Deadline));
+        assert_eq!(setup.last_call()[0], "run");
+    });
 }
 
 #[test]

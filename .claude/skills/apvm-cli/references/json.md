@@ -277,10 +277,10 @@ container, container status
   {container: {inside: bool, engine: "docker"|"podman"|null, context: str|null,
                address: str|null, other_engine: "docker"|"podman"|null,
                problem: {reason, message}|null,
-               images: [Image], leftover_containers, bytes}}
+               images: [Image], leftover_containers, leftover_volumes, bytes}}
 container clean
   {container: {dry_run: bool, engine, context, address, other_engine,
-               images_removed: [Image], containers_removed, bytes_removed,
+               images_removed: [Image], containers_removed, volumes_removed, bytes_removed,
                kept: [{kind: "image"|"container", name, reason, message}]}}
 Image
   {tag, kind: "base"|"php"|"nameless"|"download", php: "7.4"|null, bytes,

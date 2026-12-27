@@ -69,6 +69,7 @@ fn status_shows_the_engine_and_every_image() {
             ),
             "  Total: 495.9 MiB".into(),
             "  Leftover containers: 2".into(),
+            "  Leftover volumes: 1".into(),
             String::new(),
         ]
         .join("\n")
@@ -86,7 +87,7 @@ fn clean_removes_all_that_is_apvms_and_nothing_else() {
     let before = (fake.images(), fake.containers());
 
     let dry = told(&sandbox, &["container", "clean", "--dry-run"]);
-    let first = "Would remove 5 image(s) (495.9 MiB) and 2 leftover container(s) from docker.\n";
+    let first = "Would remove 5 image(s) (495.9 MiB), 2 leftover container(s) and 1 leftover volume(s) from docker.\n";
     assert!(dry.starts_with(first), "{dry}");
     assert!(
         dry.contains("\n  (dry run — nothing was deleted)\n"),
@@ -95,7 +96,7 @@ fn clean_removes_all_that_is_apvms_and_nothing_else() {
     assert_eq!((fake.images(), fake.containers()), before);
 
     let done = told(&sandbox, &["container", "clean"]);
-    let first = "Removed 5 image(s) (495.9 MiB) and 2 leftover container(s) from docker.\n";
+    let first = "Removed 5 image(s) (495.9 MiB), 2 leftover container(s) and 1 leftover volume(s) from docker.\n";
     assert!(done.starts_with(first), "{done}");
     assert!(!done.contains("in place"), "{done}");
     assert_eq!(fake.images(), ["nginx:1"]);

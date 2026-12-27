@@ -8,6 +8,7 @@
     "other_engine": "podman",
     "images_removed": [],
     "containers_removed": 0,
+    "volumes_removed": 0,
     "bytes_removed": 0,
     "kept": []
   }

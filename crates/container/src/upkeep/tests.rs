@@ -44,7 +44,10 @@ impl Setup {
 
         let done = clean_with(&self.engine, false).await.expect("a result");
         assert_eq!(done.images, dry.images);
-        assert_eq!(done.containers, dry.containers);
+        assert_eq!(
+            (done.containers, done.volumes),
+            (dry.containers, dry.volumes)
+        );
         let kept = |cleaned: &Cleaned| -> Vec<(String, &'static str)> {
             let kept = cleaned.kept.iter();
             kept.map(|kept| (kept.name.clone(), kept.why.name()))
@@ -200,9 +203,11 @@ fn all_images_and_leftovers_go_and_nothing_of_the_users() {
                 "0d0d0d0d0d0d|apvm-build-2-bb|yes|created|3 hours ago|sha256:ccc7",
             ],
         );
+        setup.fake.lose_volume("0a1b");
         let done = clean_with(&setup.engine, true).await.expect("a plan");
-        assert_eq!(done.containers, 2);
+        assert_eq!((done.containers, done.volumes), (2, 1));
         let (went, kept) = setup.cleaned().await;
+        assert!(!setup.fake.has_volume());
         assert_eq!(went.len(), 8, "{went:?}");
         assert_eq!(kept, []);
         let left: Vec<String> = theirs
@@ -330,9 +335,12 @@ fn what_the_engine_does_not_remove_is_told_with_its_words() {
             .fake
             .answer("image-rm", "echo 'no \u{1b}[2J way' >&2; exit 1");
         setup.fake.answer("rm", "exit 1");
+        setup
+            .fake
+            .answer("volume", "[ \"$2\" = ls ] && echo 0a1b 5");
         let done = clean_with(&setup.engine, false).await.expect("a result");
         assert!(done.images.is_empty());
-        assert_eq!(done.containers, 0);
+        assert_eq!((done.containers, done.volumes), (0, 0));
         let kept: Vec<_> = done
             .kept
             .iter()
@@ -384,7 +392,7 @@ fn an_engine_that_hangs_is_given_up() {
         let setup = Setup::new(&pair("aaa", OLD), &[]);
         setup.fake.answer("image-inspect", "exec sleep 60");
         let asked = during(Contents::of(&setup.engine), async {
-            setup.fake.called(5).await;
+            setup.fake.called(6).await;
             jump(ASK_LIMIT);
         });
         let error = asked.await.expect_err("no answer").to_string();
@@ -403,10 +411,10 @@ fn all_questions_together_have_a_limit() {
         setup.fake.answer("image-ls.3", "sleep 5");
         let go = setup.folder.path().join("docker.d/go");
         let asked = during(Contents::of(&setup.engine), async {
-            setup.fake.called(5).await;
+            setup.fake.called(6).await;
             jump(Duration::from_secs(20));
             std::fs::write(go, "").expect("a mark");
-            setup.fake.called(6).await;
+            setup.fake.called(7).await;
             jump(Duration::from_secs(20));
         });
         let error = asked.await.expect_err("no answer in all").to_string();

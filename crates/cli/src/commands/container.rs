@@ -35,7 +35,7 @@ pub enum ContainerAction {
     /// The engine is Docker or, if that does not answer, Podman. Exits 0 also
     /// when there is none.
     Status,
-    /// Remove apvm's images and leftover containers
+    /// Remove apvm's images, and its leftover containers and volumes
     ///
     /// Also those of other versions of apvm. Nothing else is touched, and what
     /// a running apvm works with or any container uses stays: the output says
@@ -137,6 +137,10 @@ fn status_text(status: &Status) -> String {
     if status.leftover_containers > 0 {
         let count = status.leftover_containers;
         let _ = writeln!(text, "  Leftover containers: {count}");
+    }
+    if status.leftover_volumes > 0 {
+        let count = status.leftover_volumes;
+        let _ = writeln!(text, "  Leftover volumes: {count}");
     }
     text
 }
@@ -246,17 +250,18 @@ fn cleaned_text(cleaned: &Cleaned, dry_run: bool) -> String {
         ("Removed", "Nothing was")
     };
     let (used, images) = (&cleaned.engine, &cleaned.images);
-    let is_nothing = images.is_empty() && cleaned.containers == 0;
+    let is_nothing = images.is_empty() && cleaned.containers + cleaned.volumes == 0;
     let mut text = if is_nothing && cleaned.kept.is_empty() {
         format!("Nothing to remove: apvm has nothing in {}.\n", used.kind)
     } else if is_nothing {
         format!("{nothing} removed from {}.\n", used.kind)
     } else {
         format!(
-            "{verb} {} image(s) ({}) and {} leftover container(s) from {}.\n",
+            "{verb} {} image(s) ({}), {} leftover container(s) and {} leftover volume(s) from {}.\n",
             images.len(),
             human_bytes(size(images)),
             cleaned.containers,
+            cleaned.volumes,
             used.kind,
         )
     };

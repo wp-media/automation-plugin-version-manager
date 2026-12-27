@@ -9,6 +9,7 @@
     "problem": null,
     "images": [],
     "leftover_containers": 0,
+    "leftover_volumes": 0,
     "bytes": "<BYTES>"
   }
 }

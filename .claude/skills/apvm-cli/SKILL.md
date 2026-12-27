@@ -627,8 +627,8 @@ The images apvm makes in Docker or Podman for builds in a container, and leftove
 
 | Subcommand | Does |
 | ---------- | ---- |
-| `status` (default) | Engine (`Container engine: docker (ready)`), its context and address, apvm's images with size and date, leftover containers. Makes nothing. **Exit 0 also without a usable engine**, then with the reason |
-| `clean [--dry-run]` | Removes all of apvm's images (other apvm versions' too) and leftover containers, without asking. No usable engine: exit 1, `container_unavailable` |
+| `status` (default) | Engine (`Container engine: docker (ready)`), its context and address, apvm's images with size and date, leftover containers and volumes. Makes nothing. **Exit 0 also without a usable engine**, then with the reason |
+| `clean [--dry-run]` | Removes all of apvm's images (other apvm versions' too), leftover containers and volumes, without asking. No usable engine: exit 1, `container_unavailable` |
 
 - Engine: Docker; Podman if Docker is missing or does not answer. Only that one is looked at;
   `Note: podman is installed too; …` names the other. Not used when apvm runs in a container.

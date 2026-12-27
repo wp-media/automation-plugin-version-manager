@@ -24,6 +24,7 @@ fn cleaned(kept: Vec<Kept>) -> Cleaned {
         engine: used(Kind::Docker, None),
         images: Vec::new(),
         containers: 0,
+        volumes: 0,
         kept,
     }
 }
@@ -34,6 +35,7 @@ fn without(error: Error) -> Status {
         engine: Err(error),
         images: Vec::new(),
         leftover_containers: 0,
+        leftover_volumes: 0,
     }
 }
 
@@ -65,7 +67,7 @@ fn inside_a_container_status_says_so_and_clean_is_refused() {
             "inside": true, "engine": null, "context": null, "address": null,
             "other_engine": null,
             "problem": {"reason": "insideContainer", "message": Error::InsideContainer.to_string()},
-            "images": [], "leftover_containers": 0, "bytes": 0,
+            "images": [], "leftover_containers": 0, "leftover_volumes": 0, "bytes": 0,
         })
     );
 
@@ -102,6 +104,7 @@ fn an_engine_elsewhere_is_told_without_its_user() {
         engine: Ok(used(Kind::Docker, None)),
         images: Vec::new(),
         leftover_containers: 0,
+        leftover_volumes: 0,
     };
     assert_eq!(
         status_text(&status),

@@ -596,7 +596,7 @@ What apvm keeps in Docker or Podman for builds in a container (no build uses one
 ```sh
 apvm container                    # = apvm container status: the engine, apvm's images, their sizes
 apvm container clean --dry-run    # preview what would be removed
-apvm container clean              # remove apvm's images and leftover containers
+apvm container clean              # remove apvm's images, leftover containers and volumes
 ```
 
 **Engine:** Docker; Podman if Docker is not installed or does not answer. One engine is
@@ -606,7 +606,8 @@ An engine that hangs is given up (10 s to answer at all). Inside a container no 
 
 **`clean` removes** every image of apvm's (label `dev.apvm.image`, name
 `localhost/apvm-build:…`), also those of other apvm versions, their downloads left by an
-interrupted making, and containers of apvm's that ended. An image's size does not count the
+interrupted making, containers of apvm's that ended, and volumes that lost their container
+over an hour ago (Docker, restarted in the middle of a build). An image's size does not count the
 base it stands on. The next build in a container makes its image again.
 
 **It leaves,** and says why: containers of a running apvm, an image that any container uses

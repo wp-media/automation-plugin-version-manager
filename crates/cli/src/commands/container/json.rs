@@ -48,6 +48,8 @@ struct StatusView<'a> {
     images: Vec<ImageView<'a>>,
     /// How many of apvm's containers are left over.
     leftover_containers: usize,
+    /// How many of apvm's volumes lost their container.
+    leftover_volumes: usize,
     /// The size of the images.
     bytes: u64,
 }
@@ -90,6 +92,8 @@ struct CleanedView<'a> {
     images_removed: Vec<ImageView<'a>>,
     /// How many leftover containers went.
     containers_removed: usize,
+    /// How many leftover volumes went.
+    volumes_removed: usize,
     /// The size of the images that went.
     bytes_removed: u64,
     /// What stays of apvm's.
@@ -182,6 +186,7 @@ pub fn status(status: &Status) -> Result<Reply, Failure> {
         engine,
         images,
         leftover_containers,
+        leftover_volumes,
     } = status;
     let problem = engine.as_ref().err();
     let container = StatusView {
@@ -199,6 +204,7 @@ pub fn status(status: &Status) -> Result<Reply, Failure> {
         }),
         images: images.iter().map(ImageView::from).collect(),
         leftover_containers: *leftover_containers,
+        leftover_volumes: *leftover_volumes,
         bytes: size(images),
     };
     Reply::document(&Document { container }, Ok(()))
@@ -219,6 +225,7 @@ pub fn cleaned(cleaned: &Cleaned, dry_run: bool) -> Result<Reply, Failure> {
         engine,
         images,
         containers,
+        volumes,
         kept,
     } = cleaned;
     let container = CleanedView {
@@ -226,6 +233,7 @@ pub fn cleaned(cleaned: &Cleaned, dry_run: bool) -> Result<Reply, Failure> {
         engine: engine.into(),
         images_removed: images.iter().map(ImageView::from).collect(),
         containers_removed: *containers,
+        volumes_removed: *volumes,
         bytes_removed: size(images),
         kept: kept.iter().map(KeptView::from).collect(),
     };

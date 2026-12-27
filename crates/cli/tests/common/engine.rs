@@ -20,11 +20,12 @@ pub fn engine(sandbox: &Sandbox, name: &str) -> FakeEngine {
 }
 
 /// [`engine`] with this apvm's base and PHP 7.4, the same of another version,
-/// a download that was left over, two containers that were, and images and a
+/// a download, two containers and a volume that were left over, and images and a
 /// container of the user's.
 pub fn engine_with_images(sandbox: &Sandbox, name: &str) -> FakeEngine {
     let fake = engine(sandbox, name);
     fake.store(&images(), &[LEFT[0], LEFT[1], USERS]);
+    fake.lose_volume("0a1b2c");
     fake
 }
 

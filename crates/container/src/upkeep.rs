@@ -57,6 +57,8 @@ pub struct Status {
     pub images: Vec<Image>,
     /// How many containers are left over.
     pub leftover_containers: usize,
+    /// How many volumes lost their container.
+    pub leftover_volumes: usize,
 }
 
 /// What an image is for.
@@ -110,6 +112,8 @@ pub struct Cleaned {
     pub images: Vec<Image>,
     /// How many containers went.
     pub containers: usize,
+    /// How many volumes went that had lost their container.
+    pub volumes: usize,
     /// What stays of apvm's, and why.
     pub kept: Vec<Kept>,
 }
@@ -192,11 +196,13 @@ pub async fn status(wanted: Option<Kind>, credentials: &[&str]) -> Status {
             engine: Ok(used),
             images: contents.images.into_iter().map(|it| it.image).collect(),
             leftover_containers: contents.leftovers.len(),
+            leftover_volumes: contents.volumes.len(),
         },
         Err(error) => Status {
             engine: Err(error),
             images: Vec::new(),
             leftover_containers: 0,
+            leftover_volumes: 0,
         },
     }
 }
@@ -316,6 +322,8 @@ struct Contents {
     images: Vec<Found>,
     /// The ids of the containers that are left over.
     leftovers: Vec<String>,
+    /// The names of the volumes that lost their container.
+    volumes: Vec<String>,
     /// The other containers.
     busy: Vec<Busy>,
 }
@@ -352,7 +360,9 @@ impl Contents {
     async fn of(engine: &Engine) -> Result<Self> {
         let asked = async {
             let leftovers = engine.leftovers().await;
+            let volumes = engine.lost_volumes().await;
             Ok(Self {
+                volumes,
                 busy: busy(engine, &leftovers).await?,
                 images: images(engine).await?,
                 leftovers,
@@ -546,6 +556,10 @@ impl Cleaned {
             why: Why::Refused { said: None },
         });
         let containers = gone.len();
+        let mut volumes = std::mem::take(&mut before.volumes);
+        if let Some(after) = &after {
+            volumes.retain(|name| !after.volumes.contains(name));
+        }
         let kept = still
             .chain(after.unwrap_or(before).containers())
             .chain(stay)
@@ -554,6 +568,7 @@ impl Cleaned {
             engine,
             images,
             containers,
+            volumes: volumes.len(),
             kept,
         }
     }
