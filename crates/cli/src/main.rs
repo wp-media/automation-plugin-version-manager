@@ -282,8 +282,8 @@ fn parse(args: &[OsString]) -> std::result::Result<Cli, clap::Error> {
     }
     let values = typed(&cli.command);
     let mut values = values.iter();
-    if let Some(option) = values.find_map(|(_, it)| usage::license_option_in(it)) {
-        return Err(usage::license_as_a_value(Cli::command(), args, option));
+    if let Some(pasted) = values.find_map(|(_, it)| usage::pasted_option(it)) {
+        return Err(usage::license_as_a_value(Cli::command(), args, pasted));
     }
     Ok(cli)
 }

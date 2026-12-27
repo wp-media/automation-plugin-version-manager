@@ -318,8 +318,9 @@ that contains the key of a stored license (plugin, reference, output, `--ver`,
 show in the output, file names and the cache. If a branch or a folder contains it by
 chance, use the commit or pull request, or another folder. A pasted `–license` or
 `–no-license` (one long dash) that was taken for any value is refused unrepeated (exit
-2; a path: `./–license`). Otherwise, without a license, apvm can't know a key and shows
-it like any text.
+2; a path: `./–license`), and so is a value with either option after a space that was
+pasted with it (a no-break or invisible one too). Otherwise, without a license, apvm
+can't know a key and shows it like any text.
 
 **The default license**, if one is set, is used without `--license` only when stdin,
 stdout and stderr are all terminals, and never with `--json`. The build then starts with
