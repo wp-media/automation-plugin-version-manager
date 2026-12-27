@@ -39,6 +39,7 @@ which = { workspace = true }
 
 # File system utilities
 glob = { workspace = true }
+tar = { workspace = true }
 walkdir = { workspace = true }
 zip = { workspace = true }
 

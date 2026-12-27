@@ -76,6 +76,12 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 # default-features = false: only include deflate (no aes, bzip2, lzma, xz, zstd, time)
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 
+# Writing the sources of a container build as a tar; nothing is ever unpacked with it.
+# https://docs.rs/tar/0.4 — pre-1.0, 0.4.x is compatible range
+# >= 0.4.45 required: RUSTSEC-2026-0067/0068. No "xattr": extended attributes
+# of the files would tell about this machine.
+tar = { version = "0.4.47", default-features = false }
+
 # Process utilities
 # https://docs.rs/which/8 — SemVer stable since 8.0
 which = "8"
