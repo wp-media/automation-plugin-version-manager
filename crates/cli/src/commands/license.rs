@@ -3,7 +3,9 @@
 //!
 //! ```text
 //! apvm license add <NAME> [--email <EMAIL>] [--key-stdin] [--replace]
+//! apvm license edit <NAME> [--email <EMAIL>] [--name <NEW_NAME>] [--new-key] [--key-stdin]
 //! apvm license list
+//! apvm license show <NAME>
 //! apvm license remove <NAME> [-y]
 //! ```
 //!
@@ -18,10 +20,14 @@ use std::path::Path;
 use apvm_core::{License, LicenseError, LicenseStore};
 use clap::{Args, Subcommand};
 
-use super::inventory::{ABORTED, Console, Failure, HINT, confirm_change, show_aborted, table};
+use super::inventory::{
+    ABORTED, Console, Failure, HINT, confirm_change, field_table, show_aborted, table,
+};
 use super::json::Reply;
+use edit::EditArgs;
 use input::{Input, TerminalInput};
 
+mod edit;
 mod input;
 mod json;
 #[cfg(test)]
@@ -46,8 +52,12 @@ pub struct LicenseArgs {
 enum LicenseAction {
     /// Store a license; asks for its key without showing it
     Add(AddArgs),
+    /// Change a stored license: its email, its key or its name
+    Edit(EditArgs),
     /// List the stored licenses, without their keys
     List,
+    /// Show a stored license, without its key
+    Show(ShowArgs),
     /// Remove a stored license
     Remove(RemoveArgs),
 }
@@ -67,6 +77,13 @@ struct AddArgs {
     /// Replace the license stored under this name
     #[arg(long)]
     replace: bool,
+}
+
+/// Arguments for `apvm license show`.
+#[derive(Args, Debug)]
+struct ShowArgs {
+    /// The license's name ('apvm license list' shows them)
+    name: String,
 }
 
 /// Arguments for `apvm license remove`.
@@ -89,8 +106,20 @@ enum Outcome {
         /// Whether it took the place of one of the same name.
         replaced: bool,
     },
+    /// `edit` was given these values for a license.
+    Edited {
+        /// The license as it is now.
+        license: License,
+        /// Its name before.
+        old_name: String,
+        /// What changed: of `name`, `email` and `key`, in this order. Empty
+        /// when all was so already, and nothing was written.
+        changed: Vec<&'static str>,
+    },
     /// `list` read these, sorted by name.
     Listed(Vec<License>),
+    /// `show` read this one.
+    Shown(License),
     /// `remove` removed this one.
     Removed(License),
     /// `remove` was declined at its question.
@@ -140,8 +169,8 @@ impl LicenseArgs {
     ///
     /// # Errors
     ///
-    /// Those of [`add`], [`remove`] and [`LicenseStore::list`]. None repeats
-    /// a value that was refused.
+    /// Those of [`add`], [`edit::edit`], [`remove`], [`LicenseStore::list`]
+    /// and [`LicenseStore::get`]. None repeats a value that was refused.
     fn run(
         &self,
         file: &Path,
@@ -151,7 +180,12 @@ impl LicenseArgs {
         let store = LicenseStore::new(file);
         match &self.action {
             LicenseAction::Add(args) => add(&store, args, input),
+            LicenseAction::Edit(args) => edit::edit(&store, args, input),
             LicenseAction::List => store.list().map(Outcome::Listed).map_err(failure),
+            LicenseAction::Show(args) => {
+                let license = store.get(&args.name).map_err(failure)?;
+                Ok(Outcome::Shown(license))
+            }
             LicenseAction::Remove(args) => remove(&store, args, console),
         }
     }
@@ -287,11 +321,43 @@ fn text(outcome: &Outcome, file: &Path) -> String {
             let verb = if *replaced { "Replaced" } else { "Saved" };
             format!("{verb} license {}.\n", shown(license))
         }
+        Outcome::Edited {
+            license,
+            old_name,
+            changed,
+        } => edited_text(license, old_name, changed),
         Outcome::Listed(licenses) if licenses.is_empty() => format!("{NO_LICENSES}\n"),
         Outcome::Listed(licenses) => list_text(licenses, file),
+        Outcome::Shown(license) => show_text(license, file),
         Outcome::Removed(license) => format!("Removed license '{}'.\n", license.name()),
         Outcome::Declined => ABORTED.into(),
     }
+}
+
+/// What `edit` says of `license`, which was called `old_name`.
+fn edited_text(license: &License, old_name: &str, changed: &[&str]) -> String {
+    let name = license.name();
+    let was = match name == old_name {
+        true => String::new(),
+        false => format!(" (was '{old_name}')"),
+    };
+    field_table::names_line(
+        &format!("Updated license '{name}'{was}"),
+        &format!("License '{name}' is unchanged."),
+        changed,
+    )
+}
+
+/// What `show` says of `license`, stored in `file`. Of the key only that there
+/// is one: its length or first characters would help to guess it.
+fn show_text(license: &License, file: &Path) -> String {
+    let rows = [
+        ("email", license.email().to_string()),
+        ("key", "stored, never shown".to_string()),
+        ("file", file.display().to_string()),
+    ]
+    .map(|(what, value)| vec![what.to_string(), value]);
+    format!("License '{}'\n{}", license.name(), table("  ", &rows))
 }
 
 /// The table of `licenses`, then where they are stored.
@@ -320,12 +386,16 @@ fn reply(outcome: &Outcome, file: &Path, console: &mut Console<'_>) -> Result<Re
         Outcome::Saved { license, replaced } => {
             Reply::document(&json::Saved::new(license, *replaced), Ok(()))
         }
+        Outcome::Edited {
+            license, changed, ..
+        } => Reply::document(&json::Edited::new(license, changed), Ok(())),
         Outcome::Listed(licenses) => {
             if licenses.is_empty() {
                 console.note(HINT, NO_LICENSES);
             }
             Reply::document(&json::Listed::new(licenses, file), Ok(()))
         }
+        Outcome::Shown(license) => Reply::document(&json::Shown::new(license, file), Ok(())),
         Outcome::Removed(license) => Reply::document(&json::Removed::new(license), Ok(())),
         Outcome::Declined => {
             show_aborted("license remove", true, console)?;

@@ -598,7 +598,9 @@ no option that takes it.
 | Subcommand | Description |
 |---|---|
 | `add <NAME> [--email <EMAIL>] [--key-stdin] [--replace]` | Store a license. Asks for what is missing; the key is not shown while typed |
+| `edit <NAME> [--email <EMAIL>] [--name <NEW_NAME>] [--new-key] [--key-stdin]` | Change what is given (at least one, else exit 2), keep the rest. `--new-key` asks for a new key without showing it |
 | `list` | Names and emails, then `File: <path>` |
+| `show <NAME>` | Email and file of one, and `key  stored, never shown`; exit 1 when it is not stored |
 | `remove <NAME> [-y\|--yes]` | Remove one (asks first; the last one also deletes the file) |
 
 - `<NAME>` is the user's **own label**, to tell licenses apart (`reseller`); it is
@@ -607,9 +609,13 @@ no option that takes it.
 - **Key:** exactly 8 of `A-Z a-z 0-9 _ -`. Asked for when stdin and stderr are
   terminals; else `--key-stdin` reads it from a pipe, one line, and `--email` is
   required.
-- `--replace` replaces the license of that name; without it a taken name is refused.
+- `add --replace` replaces the license of that name; without it a taken name is refused.
+- `edit` says what changed: `Updated license 'reseller': email, key.`, renamed `Updated
+  license 'agency' (was 'reseller'): name.`, or `License 'reseller' is unchanged.` (exit 0,
+  nothing written). It never replaces another license: a taken `--name` is refused, and so
+  is one that contains a stored key.
 - **Never ask the user for the key, nor put one in a command:** let them run
-  `apvm license add <NAME>` in their own terminal.
+  `apvm license add <NAME>`, or `apvm license edit <NAME> --new-key`, in their own terminal.
 - The file must be a regular file only its owner can use: a symbolic link, one that
   others can read, or a broken one is refused, never repaired. **Containers, WSL:**
   a mounted folder may have no file modes (`/mnt/c`) or belong to another user; set
@@ -619,13 +625,17 @@ no option that takes it.
 - At the key's prompt Ctrl-C ends apvm as usual; Ctrl-Z does not suspend it, but makes
   the key an invalid one. If apvm is killed there from elsewhere (SIGTERM, SIGHUP), the
   terminal may not show what is typed: `stty sane`.
-- `remove` is refused when the license changed during the question; `-y` asks nothing.
+- `edit` and `remove` are refused when the license changed during the question; `remove -y`
+  asks nothing.
 
 ```sh
 apvm license add reseller --email qa@example.test             # asks for the key
 apvm license add reseller --email qa@example.test --key-stdin < key.txt
+apvm license edit reseller --email new@example.test           # the key stays
+apvm license edit reseller --name agency
 apvm license list
-apvm license remove reseller
+apvm license show agency
+apvm license remove agency
 ```
 
 ---
@@ -1341,7 +1351,9 @@ token never breaks a public build's clone.
 | `license file '<path>' is a symbolic link …` / `is not valid (…)` | Not followed, not repaired. Point `APVM_LICENSES` at the real file; fix the place named, or delete the file and add the licenses again. |
 | `a license named '<name>' exists already` / `no license has that name (…)` | Pass `--replace`, or choose another name; `apvm license list` shows the names. From `--license`: `<NAME>` is the license's name, not its key; `apvm license add` stores one. |
 | `license '<name>' changed while you were confirming; nothing was removed` | Another process replaced or removed the license during the `license remove` prompt. Run the command again. |
-| `<argument> contains a stored license key, which is not repeated here: …` (`--license`) | A key was typed in the wrong place: take it out (`--license` takes the name). If the value really contains it by chance, pass it another way (the commit instead of a branch, a group instead of a site) or rename it. Never ask for the key or read the license file. |
+| `license '<name>' changed meanwhile; nothing was changed: run the command again` | The same during `license edit`. |
+| `a license named '<name>' exists already: choose another name, or remove that one first` | `license edit --name` with another license's name. There is no `--replace` here. |
+| `<argument> contains a stored license key, which is not repeated here: …` (`--license`, `license edit --name`) | A key was typed in the wrong place: take it out (`--license` and `license edit --name` take a name). If the value really contains it by chance, pass it another way (the commit instead of a branch, a group instead of a site) or rename it. Never ask for the key or read the license file. |
 | `'<plugin>' takes no license: only wp-rocket does` (`--license`) | Drop `--license`. Nothing was built. |
 | `error: a value starts with a dash and 'license': the option is '--license <NAME>', …` (exit 2) | A pasted `–license` (one long dash), also when it stands as another option's value (`-s –license …`), or a missing `<GIT_REF>`: type `--license` with two hyphens. With nothing missing (`… ./out –license reseller`) the error is `unexpected argument found`. A path that starts so: `./–license`. |
 | `Cache error: a zip with a license must not get into the cache: the output directory '…' is in the cache directory '…'; …` | Pass an `[OUTPUT]` outside the cache directory (`apvm cache info` shows it). |

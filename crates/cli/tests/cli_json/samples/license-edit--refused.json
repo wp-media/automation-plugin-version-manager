@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "error": {
+    "code": "invalid_input",
+    "message": "a license named 'agency' exists already: choose another name, or remove that one first",
+    "problems": []
+  }
+}

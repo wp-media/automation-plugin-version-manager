@@ -44,6 +44,25 @@ impl<'a> Saved<'a> {
     }
 }
 
+/// The document of `license edit`.
+#[derive(Serialize)]
+pub struct Edited<'a> {
+    /// The license as it is now.
+    license: Entry<'a>,
+    /// What changed (`name`, `email`, `key`), empty for nothing.
+    changed: &'a [&'static str],
+}
+
+impl<'a> Edited<'a> {
+    /// The document for `license`, of which `changed` is new.
+    pub fn new(license: &'a License, changed: &'a [&'static str]) -> Self {
+        Self {
+            license: license.into(),
+            changed,
+        }
+    }
+}
+
 /// The document of `license list`.
 #[derive(Serialize)]
 pub struct Listed<'a> {
@@ -59,6 +78,25 @@ impl<'a> Listed<'a> {
         Self {
             file: file.display().to_string(),
             licenses: licenses.iter().map(Entry::from).collect(),
+        }
+    }
+}
+
+/// The document of `license show`.
+#[derive(Serialize)]
+pub struct Shown<'a> {
+    /// The license file.
+    file: String,
+    /// The license.
+    license: Entry<'a>,
+}
+
+impl<'a> Shown<'a> {
+    /// The document for `license`, stored in `file`.
+    pub fn new(license: &'a License, file: &Path) -> Self {
+        Self {
+            file: file.display().to_string(),
+            license: license.into(),
         }
     }
 }

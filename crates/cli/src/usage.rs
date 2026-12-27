@@ -242,9 +242,10 @@ fn without_values(error: &clap::Error, apvm: &Command) -> clap::Error {
     bare
 }
 
-/// [`without_values`], but a refused value's argument is still named, as that
-/// is apvm's own text: `invalid value '…' for '--timeout <SECS>'`. Why it was
-/// refused is left out, as that may quote the value.
+/// [`without_values`], but a refused value's argument is still named, and so
+/// are missing ones, as that is apvm's own text: `invalid value '…' for
+/// '--timeout <SECS>'`. Why a value was refused is left out, as that may quote
+/// it.
 ///
 /// # Arguments
 ///
@@ -252,10 +253,14 @@ fn without_values(error: &clap::Error, apvm: &Command) -> clap::Error {
 /// * `apvm` - The program's definition
 fn without_typed(error: &clap::Error, apvm: &Command) -> clap::Error {
     let mut bare = without_values(error, apvm);
-    // The other kinds name what was typed as the argument.
+    // The other kinds may name what was typed as the argument. The missing
+    // arguments are clap's list from the command's definition.
     let names_own = matches!(
         error.kind(),
-        ErrorKind::InvalidValue | ErrorKind::ValueValidation | ErrorKind::TooManyValues
+        ErrorKind::InvalidValue
+            | ErrorKind::ValueValidation
+            | ErrorKind::TooManyValues
+            | ErrorKind::MissingRequiredArgument
     );
     if !names_own {
         return bare;
@@ -1033,7 +1038,13 @@ mod tests {
             "license add reseller --SECRETx",
             "license add reseller -SECRETx",
             "license add reseller --email a --email SECRETx",
+            "license edit reseller --key SECRETx",
+            "license edit reseller --new-key=SECRETx",
+            "license edit reseller --new-key SECRETx",
+            "license edit reseller --name a --name SECRETx",
+            "license edit SECRETx",
             "license list SECRETx",
+            "license show SECRETx x",
             "license remove reseller SECRETx",
             "license remove reseller -y=SECRETx",
             "license help SECRETx",
@@ -1090,6 +1101,37 @@ mod tests {
         // What is no refusal stays as it is.
         let (text, _) = everything_told(&words("license"));
         assert!(text.contains("Store WP Rocket licenses"), "{text}");
+    }
+
+    #[test]
+    fn a_refusal_of_license_names_the_arguments_that_are_missing() {
+        let change = "<--email <EMAIL>|--name <NEW_NAME>|--new-key|--key-stdin>";
+        for (line, missing) in [
+            ("license add", &["<NAME>"][..]),
+            ("license add --email SECRETx", &["<NAME>"]),
+            ("license edit reseller", &[change]),
+            ("license edit SECRETx", &[change]),
+            ("license edit", &[change, "<NAME>"]),
+            ("license edit --name SECRETx", &["<NAME>"]),
+            ("license show", &["<NAME>"]),
+            // With the option, whose value may be the key.
+            ("build SECRETx --license=SECRETx", &["<GIT_REF>"]),
+            ("build --license SECRETx", &["<PLUGIN>", "<GIT_REF>"]),
+        ] {
+            let (text, document) = everything_told(&words(line));
+            let message = format!(
+                "the following required arguments were not provided:\n  {}",
+                missing.join("\n  ")
+            );
+            assert!(text.starts_with(&format!("error: {message}\n")), "{text}");
+            assert!(!format!("{text}{document}").contains("SECRETx"), "{line}");
+            let document: Value = serde_json::from_str(&document).expect("one document");
+            let error = &document["error"];
+            assert_eq!(error["message"], message, "{line}");
+            let problems = error["problems"].as_array().expect("a list");
+            let named: Vec<_> = problems.iter().map(|it| &it["location"]).collect();
+            assert_eq!(named, missing, "{line}");
+        }
     }
 
     #[test]
