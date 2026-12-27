@@ -726,14 +726,18 @@ let replaced = store.add(License::new("reseller", "qa@example.test", key)?, fals
 let license = store.get("reseller")?;
 let all = store.list()?;               // sorted by name; empty without a file
 let removed = store.remove("reseller")?; // the last one deletes the file
+store.check_writable()?;               // before asking a user for a license; `add` checks again
 ```
 
-- **Private:** the file is `0600` and new folders `0700` (Unix). A file with any access for others or of another owner, a
-  symbolic link, or invalid content is refused, never repaired. On Windows access comes from the folder.
-- **Root in a user's folder** (`sudo apvm`, or a container whose home belongs to another user) may not create the file
-  there: the user could not use it. Point `APVM_LICENSES` at a folder of root's instead.
-- **Safe:** a change happens under a lock (`<file>.lock`, which stays) and replaces the file in one rename. Calls block, up
-  to 10 s for the lock: use `spawn_blocking` in async code.
+- **Private:** the file is `0600` and new folders `0700` (Unix). A file with any access for others, a symbolic link or
+  invalid content is refused, never repaired. On Windows access comes from the folder.
+- **One owner:** only its owner changes the file. Root may read a user's (the host's `~/.apvm` in a container), but not
+  change it, nor create one in a user's folder (`sudo apvm`): the user could not use it afterwards.
+- **File systems without modes** (such as a Windows drive in WSL) cannot hold the file: `chmod` has no effect there.
+- **The way out** of these is a file elsewhere: `APVM_LICENSES`.
+- **Safe:** a change happens under a lock (`<file>.lock`, which stays) and replaces the file in one rename. The
+  temp file of a killed apvm, which may hold keys, is deleted by the next change. Calls block, up to 10 s for the lock:
+  use `spawn_blocking` in async code.
 - **No key in errors:** they name the file and the place (`line 3, column 14`, `licenses[1].key`), never the content, and
   `NotFound` does not repeat the name asked for. `LicenseError::code()` is `invalid_input`, or `None` for a locked file and
   I/O errors, where the caller's own fallback applies.

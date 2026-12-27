@@ -3,13 +3,14 @@
 //! default path.
 //!
 //! The file holds keys, so everything unusual about it is refused, never
-//! repaired silently: a symbolic link, a file that is open to other users
-//! or belongs to one, any content but valid licenses. No error repeats
+//! repaired silently: a symbolic link, a file open to other users, a
+//! change of another user's file, any content but valid licenses. No error repeats
 //! content: serde's messages quote values, so only their position is used.
 //!
 //! Opening, locking and replacing are [`apvm_sites::private_file`]'s: a
 //! change is one rename under a lock, so a reader needs no lock and a failed
-//! write leaves the old file whole.
+//! write leaves the old file whole. The next change deletes the temp file a
+//! killed one left.
 
 mod access;
 #[cfg(test)]
@@ -23,7 +24,7 @@ use apvm_sites::private_file::{self, Contexts, FileError, FileKind, FileLock};
 use serde::{Deserialize, Serialize};
 
 use super::{License, LicenseError};
-use access::{Access, SystemAccess};
+use access::{Access, Purpose, SystemAccess};
 
 /// The environment variable that points front ends at another license file.
 /// See [`env_override`].
@@ -64,13 +65,14 @@ fn non_empty_path(value: Option<OsString>) -> Option<PathBuf> {
     value.filter(|value| !value.is_empty()).map(PathBuf::from)
 }
 
-/// The licenses in one private file, which is refused, never repaired, when
-/// it is a symbolic link, open to other users, another user's, or holds
-/// anything but valid licenses. No error repeats what it holds.
+/// The licenses in one private file. It is refused, never repaired, when it
+/// is a symbolic link, open to other users, or holds anything but valid
+/// licenses. Only its owner may use it, but root may read it. No error
+/// repeats what it holds.
 ///
-/// Holds only the path: every call reads the file again. Calls block: a change waits up to
-/// [`LOCK_WAIT`](apvm_sites::private_file::LOCK_WAIT) for another apvm's, so
-/// from async code use `spawn_blocking`.
+/// Holds only the path: every call reads the file again. Calls block: a
+/// change waits up to [`LOCK_WAIT`](apvm_sites::private_file::LOCK_WAIT) for
+/// another apvm's, so from async code use `spawn_blocking`.
 ///
 /// # Example
 ///
@@ -110,7 +112,16 @@ impl LicenseStore {
     /// [`LicenseError::File`] when the file is refused,
     /// [`LicenseError::Io`] when it cannot be read.
     pub fn list(&self) -> Result<Vec<License>, LicenseError> {
-        self.load(&SystemAccess)
+        self.list_with(&SystemAccess)
+    }
+
+    /// [`list`](Self::list) with replaceable `access`.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`list`](Self::list).
+    fn list_with(&self, access: &impl Access) -> Result<Vec<License>, LicenseError> {
+        self.load(access, Purpose::Read)
     }
 
     /// The license called `name` (white space around it is ignored).
@@ -123,6 +134,23 @@ impl LicenseStore {
         let mut licenses = self.list()?;
         let index = position(&licenses, name)?;
         Ok(licenses.swap_remove(index))
+    }
+
+    /// Whether a change is possible as far as can be told without making
+    /// one, for a front end that asks the user for a license first. Creates
+    /// nothing and takes no lock.
+    ///
+    /// It promises that the file, if there is one, is valid and one's own,
+    /// and that a new one would not be made in a user's folder by root. A
+    /// folder without write permission, a file system without modes, a full
+    /// disk or a held lock are found by the change itself, which also checks
+    /// all of this again.
+    ///
+    /// # Errors
+    ///
+    /// Those [`add`](Self::add) would give, but for `Exists` and `Locked`.
+    pub fn check_writable(&self) -> Result<(), LicenseError> {
+        self.check_writable_with(&SystemAccess)
     }
 
     /// Stores `license`, creating the file (`0600` on Unix) and missing
@@ -142,9 +170,9 @@ impl LicenseStore {
     /// The file is then as it was:
     /// - [`LicenseError::Exists`] without `replace`.
     /// - [`LicenseError::File`] as [`list`](Self::list); also when the new
-    ///   file cannot be made private, would be too large, or when root would
-    ///   create it in a user's folder (`sudo apvm`), where that user could
-    ///   not use it.
+    ///   file cannot be made private or would be too large, and when root
+    ///   would change a user's file or create one in a user's folder
+    ///   (`sudo apvm`), which that user could then not use.
     /// - [`LicenseError::Locked`] when another apvm kept the lock.
     /// - [`LicenseError::Io`].
     pub fn add(&self, license: License, replace: bool) -> Result<bool, LicenseError> {
@@ -220,28 +248,30 @@ impl LicenseStore {
         access: &impl Access,
         change: impl FnOnce(&mut Vec<License>) -> Result<T, LicenseError>,
     ) -> Result<T, LicenseError> {
-        self.check_before_lock(access)?;
+        self.check_writable_with(access)?;
         let _lock = FileLock::acquire(&self.path, access.lock_wait(), &CONTEXTS)
             .map_err(|error| self.file_error(error))?;
-        let mut licenses = self.load(access)?;
+        let mut licenses = self.load(access, Purpose::Change)?;
+        // A killed apvm may have left a file with keys. No other writer has
+        // one now: each holds the lock.
+        private_file::remove_leftovers(&self.path);
         let value = change(&mut licenses)?;
         self.save(licenses, access)?;
         Ok(value)
     }
 
-    /// Refuses what no change can use before the lock creates its file: one
-    /// left behind by `sudo apvm` would belong to root, and lock the user
-    /// out. The file is looked at again under the lock.
+    /// [`check_writable`](Self::check_writable) with replaceable `access`.
+    /// Also runs before a change takes the lock: a lock file made by `sudo
+    /// apvm` would belong to root, and lock the user out.
     ///
     /// # Errors
     ///
-    /// Those of [`load`](Self::load), and [`LicenseError::File`] when a new
-    /// file would be made in another user's folder.
-    fn check_before_lock(&self, access: &impl Access) -> Result<(), LicenseError> {
+    /// Those of [`check_writable`](Self::check_writable).
+    fn check_writable_with(&self, access: &impl Access) -> Result<(), LicenseError> {
         private_file::check_target(&self.path, &CONTEXTS)
             .map_err(|error| self.file_error(error))?;
-        if self.read(access)?.is_some() {
-            return Ok(());
+        if let Some(bytes) = self.read(access, Purpose::Change)? {
+            return self.parsed(&bytes).map(drop);
         }
         let foreign = access
             .foreign_folder(&self.path)
@@ -249,7 +279,7 @@ impl LicenseStore {
         match foreign {
             Some(folder) => Err(self.refused(format!(
                 "cannot be created: the folder '{}' belongs to another user; \
-                 run apvm as that user, without sudo",
+                 run apvm as that user, or point APVM_LICENSES at a file elsewhere",
                 shown(&folder)
             ))),
             None => Ok(()),
@@ -261,14 +291,24 @@ impl LicenseStore {
     /// # Errors
     ///
     /// Those of [`list`](Self::list).
-    fn load(&self, access: &impl Access) -> Result<Vec<License>, LicenseError> {
-        let Some(bytes) = self.read(access)? else {
-            return Ok(Vec::new());
-        };
-        parse(&bytes).map_err(|reason| self.refused(reason))
+    fn load(&self, access: &impl Access, purpose: Purpose) -> Result<Vec<License>, LicenseError> {
+        match self.read(access, purpose)? {
+            Some(bytes) => self.parsed(&bytes),
+            None => Ok(Vec::new()),
+        }
     }
 
-    /// The file's bytes, read only once the open file is known to be private.
+    /// The licenses in the file's `bytes`, sorted by name.
+    ///
+    /// # Errors
+    ///
+    /// [`LicenseError::File`] with the reason of [`parse`].
+    fn parsed(&self, bytes: &[u8]) -> Result<Vec<License>, LicenseError> {
+        parse(bytes).map_err(|reason| self.refused(reason))
+    }
+
+    /// The file's bytes, read only once the open file is known to be private
+    /// and to be apvm's for `purpose`.
     ///
     /// # Returns
     ///
@@ -278,13 +318,17 @@ impl LicenseStore {
     ///
     /// [`LicenseError::File`] when it is a link, no regular file, not private
     /// or larger than [`MAX_BYTES`]; [`LicenseError::Io`].
-    fn read(&self, access: &impl Access) -> Result<Option<Vec<u8>>, LicenseError> {
+    fn read(
+        &self,
+        access: &impl Access,
+        purpose: Purpose,
+    ) -> Result<Option<Vec<u8>>, LicenseError> {
         let opened = private_file::open(&self.path, &CONTEXTS);
         let Some(file) = opened.map_err(|error| self.file_error(error))? else {
             return Ok(None);
         };
         let failed = |source| self.io_error(CONTEXTS.read, source);
-        if let Some(reason) = access.refusal(&file).map_err(failed)? {
+        if let Some(reason) = access.refusal(&file, purpose).map_err(failed)? {
             return Err(self.refused(reason));
         }
         let mut bytes = Vec::new();
@@ -317,14 +361,17 @@ impl LicenseStore {
         let mut private = true;
         let written = private_file::replace(&self.path, &CONTEXTS, |file| {
             // Before the first byte: not every file system has modes and owners.
-            private = access.refusal(file)?.is_none();
+            private = access.refusal(file, Purpose::Change)?.is_none();
             if !private {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
             file.write_all(text.as_bytes())
         });
         if !private {
-            return Err(self.refused("cannot be made private on this file system"));
+            return Err(self.refused(
+                "cannot be made private on this file system: \
+                 point APVM_LICENSES at a file on another one",
+            ));
         }
         written.map_err(|error| self.file_error(error))
     }
@@ -463,9 +510,12 @@ fn parse(bytes: &[u8]) -> Result<Vec<License>, String> {
     // First, so that a newer file is not refused for its unknown fields.
     let VersionOnly { version } = from_json(text)?;
     if version > VERSION {
-        return Err(format!(
-            "was written by a newer apvm (version {version}): update apvm"
-        ));
+        // Larger numbers are no version, but may be a key in the wrong field.
+        let version = match version {
+            ..1000 => format!(" (version {version})"),
+            _ => String::new(),
+        };
+        return Err(format!("was written by a newer apvm{version}: update apvm"));
     }
     if version < VERSION {
         return Err(invalid("version"));

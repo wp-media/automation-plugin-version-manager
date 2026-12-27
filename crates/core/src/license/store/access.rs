@@ -1,6 +1,8 @@
-//! Who may use the license file: only the user apvm runs as. On Unix that is
-//! the file's mode and owner; elsewhere access comes from the folder, and
-//! nothing is checked.
+//! Who may use the license file. On Unix its mode must keep other users out,
+//! and only its owner changes it: a file root leaves in a user's place would
+//! lock that user out. Root may read a user's private file, as in a container
+//! that mounts the host's `~/.apvm`. Elsewhere access comes from the folder,
+//! and nothing is checked.
 
 use std::fs::File;
 use std::io;
@@ -9,12 +11,21 @@ use std::time::Duration;
 
 use apvm_sites::private_file::LOCK_WAIT;
 
+/// What the license file is opened for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Purpose {
+    /// Only to read it.
+    Read,
+    /// To write it, or to replace or delete it afterwards.
+    Change,
+}
+
 /// What a test cannot make happen for real: other users, a file system
 /// without modes, a wait worth waiting for. The defaults are the real ones.
 pub(super) trait Access {
     /// See [`refusal`].
-    fn refusal(&self, file: &File) -> io::Result<Option<String>> {
-        refusal(file)
+    fn refusal(&self, file: &File, purpose: Purpose) -> io::Result<Option<String>> {
+        refusal(file, purpose)
     }
 
     /// See [`foreign_folder`].
@@ -33,26 +44,26 @@ pub(super) struct SystemAccess;
 
 impl Access for SystemAccess {}
 
-/// Why the open `file` must not hold or give a key.
+/// Why the open `file` must not hold or give a key ([`refusal_of`]).
 ///
 /// # Returns
 ///
-/// `None` when it belongs to the user apvm runs as and nobody else has any
-/// access to it.
+/// `None` when it may.
 ///
 /// # Errors
 ///
 /// The file could not be inspected.
 #[cfg(unix)]
-fn refusal(file: &File) -> io::Result<Option<String>> {
+fn refusal(file: &File, purpose: Purpose) -> io::Result<Option<String>> {
     use std::os::unix::fs::MetadataExt;
     let metadata = file.metadata()?;
-    Ok(refusal_of(metadata.mode(), metadata.uid(), my_uid()))
+    let (mode, owner) = (metadata.mode(), metadata.uid());
+    Ok(refusal_of(mode, owner, my_uid(), purpose))
 }
 
 /// Elsewhere: never refused.
 #[cfg(not(unix))]
-fn refusal(_file: &File) -> io::Result<Option<String>> {
+fn refusal(_file: &File, _purpose: Purpose) -> io::Result<Option<String>> {
     Ok(None)
 }
 
@@ -113,11 +124,17 @@ fn my_uid() -> u32 {
 ///
 /// * `mode` - The file's mode (its type bits are ignored)
 /// * `owner` - The file's owner
-/// * `me` - The user apvm runs as
+/// * `me` - The user apvm runs as; root (0) may read any owner's file
+/// * `purpose` - What the file is opened for
 #[cfg(unix)]
-fn refusal_of(mode: u32, owner: u32, me: u32) -> Option<String> {
-    if owner != me {
-        return Some("belongs to another user: run apvm as that user".to_string());
+fn refusal_of(mode: u32, owner: u32, me: u32, purpose: Purpose) -> Option<String> {
+    let root_reads = me == 0 && purpose == Purpose::Read;
+    if owner != me && !root_reads {
+        return Some(
+            "belongs to another user: run apvm as that user, \
+             or point APVM_LICENSES at another file"
+                .to_string(),
+        );
     }
     if mode & 0o077 == 0 {
         return None;
@@ -125,7 +142,8 @@ fn refusal_of(mode: u32, owner: u32, me: u32) -> Option<String> {
     let access = if mode & 0o044 == 0 { "used" } else { "read" };
     let mode = mode & 0o7777;
     Some(format!(
-        "can be {access} by other users (mode {mode:04o}): run chmod 600 on it"
+        "can be {access} by other users (mode {mode:04o}): run chmod 600 on it, or, \
+         if that has no effect, point APVM_LICENSES at a file on another file system"
     ))
 }
 
@@ -141,11 +159,13 @@ fn is_foreign(owner: u32, me: u32) -> bool {
 mod tests {
     use super::*;
 
+    use Purpose::{Change, Read};
+
+    const FOREIGN: &str = "belongs to another user: run apvm as that user, \
+                           or point APVM_LICENSES at another file";
+
     #[test]
-    fn only_a_private_file_of_ones_own_is_accepted() {
-        for mode in [0o600, 0o400, 0o700, 0o100_600] {
-            assert_eq!(refusal_of(mode, 7, 7), None, "{mode:o}");
-        }
+    fn a_file_open_to_others_is_refused_for_everyone() {
         for (mode, text) in [
             (0o100_644, "can be read by other users (mode 0644)"),
             (0o640, "can be read by other users (mode 0640)"),
@@ -154,15 +174,50 @@ mod tests {
             (0o601, "can be used by other users (mode 0601)"),
             (0o4777, "can be read by other users (mode 4777)"),
         ] {
-            let expected = format!("{text}: run chmod 600 on it");
-            assert_eq!(refusal_of(mode, 7, 7), Some(expected));
-        }
-        // Whatever its mode, and also for root, which could read it.
-        for (mode, me) in [(0o600, 0), (0o600, 8), (0o644, 0)] {
-            assert_eq!(
-                refusal_of(mode, 7, me).as_deref(),
-                Some("belongs to another user: run apvm as that user")
+            let expected = format!(
+                "{text}: run chmod 600 on it, or, if that has no effect, \
+                 point APVM_LICENSES at a file on another file system"
             );
+            for (owner, me, purpose) in [(7, 7, Read), (7, 7, Change), (7, 0, Read)] {
+                let refusal = refusal_of(mode, owner, me, purpose);
+                assert_eq!(refusal.as_deref(), Some(expected.as_str()));
+            }
+        }
+    }
+
+    #[test]
+    fn a_private_file_is_its_owners_to_change_and_roots_to_read() {
+        for mode in [0o600, 0o400, 0o700, 0o100_600] {
+            for (owner, me, purpose, refused) in [
+                (7, 7, Read, false),
+                (7, 7, Change, false),
+                (0, 0, Change, false),
+                (7, 0, Read, false),
+                (7, 0, Change, true),
+                (7, 8, Read, true),
+                (7, 8, Change, true),
+                (0, 8, Read, true),
+            ] {
+                let refusal = refusal_of(mode, owner, me, purpose);
+                let expected = refused.then_some(FOREIGN);
+                assert_eq!(refusal.as_deref(), expected, "{owner} {me} {purpose:?}");
+            }
+        }
+    }
+
+    /// Fails when the file's owner is compared with itself.
+    #[test]
+    fn a_real_file_of_root_is_refused_and_ones_own_is_not() {
+        let own = tempfile::NamedTempFile::new().unwrap();
+        for purpose in [Read, Change] {
+            assert_eq!(refusal(own.as_file(), purpose).unwrap(), None);
+        }
+        if my_uid() == 0 {
+            return; // the file below is one's own then
+        }
+        let theirs = File::open("/etc/passwd").unwrap();
+        for purpose in [Read, Change] {
+            assert_eq!(refusal(&theirs, purpose).unwrap().as_deref(), Some(FOREIGN));
         }
     }
 

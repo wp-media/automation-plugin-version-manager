@@ -302,6 +302,25 @@ fn a_newer_file_is_recognized_before_its_unknown_fields() {
     assert_eq!(fs::read_to_string(store.path()).unwrap(), newer);
 }
 
+/// A key of digits only, typed as the version, is a "newer" one.
+#[test]
+fn a_version_that_may_be_a_key_is_not_repeated() {
+    let (_dir, store) = store();
+    for (version, text) in [
+        ("999", " (version 999)"),
+        ("1000", ""),
+        ("12345678", ""),
+        ("18446744073709551615", ""),
+    ] {
+        write_file(&store, format!(r#"{{"version": {version}}}"#));
+        let error = store.list().unwrap_err();
+        assert_eq!(
+            reason(&store, error),
+            format!("was written by a newer apvm{text}: update apvm")
+        );
+    }
+}
+
 #[test]
 fn a_file_may_have_one_mebibyte_and_no_more() {
     let (_dir, store) = store();
@@ -411,7 +430,10 @@ fn a_file_open_to_others_is_refused_unread() {
         ] {
             assert_eq!(
                 reason(&store, error),
-                format!("can be read by other users (mode 0{mode:o}): run chmod 600 on it")
+                format!(
+                    "can be read by other users (mode 0{mode:o}): run chmod 600 on it, or, \
+                         if that has no effect, point APVM_LICENSES at a file on another file system"
+                )
             );
         }
         assert_eq!(mode_of(store.path()), mode);
@@ -461,7 +483,7 @@ fn control_characters_in_the_path_are_escaped() {
 /// `sudo apvm`: the stored file belongs to the user.
 struct FileOfAnother;
 impl Access for FileOfAnother {
-    fn refusal(&self, _file: &fs::File) -> io::Result<Option<String>> {
+    fn refusal(&self, _file: &fs::File, _purpose: Purpose) -> io::Result<Option<String>> {
         Ok(Some("is not yours".to_string()))
     }
 }
@@ -474,10 +496,58 @@ impl Access for FolderOfAnother {
     }
 }
 
+/// Root, for a user's private file: reads it, but does not change it.
+struct RootReads;
+impl Access for RootReads {
+    fn refusal(&self, _file: &fs::File, purpose: Purpose) -> io::Result<Option<String>> {
+        Ok((purpose == Purpose::Change).then(|| "is not yours".to_string()))
+    }
+}
+
+#[test]
+fn root_reads_a_users_file_but_does_not_change_it() {
+    let (dir, store) = store();
+    write_file(&store, r#"{"version":1,"licenses":[]}"#);
+    assert!(store.list_with(&RootReads).unwrap().is_empty());
+    for error in [
+        store.add_with(license("a"), true, &RootReads).unwrap_err(),
+        store.check_writable_with(&RootReads).unwrap_err(),
+        // Under the lock, too.
+        store.load(&RootReads, Purpose::Change).unwrap_err(),
+    ] {
+        assert_eq!(reason(&store, error), "is not yours");
+    }
+    assert_eq!(entries(&dir), ["licenses.json"]);
+}
+
+#[test]
+fn whether_a_change_is_possible_is_told_without_making_one() {
+    let (dir, store) = store();
+    store.check_writable().unwrap();
+    let error = store.check_writable_with(&FolderOfAnother).unwrap_err();
+    assert!(reason(&store, error).starts_with("cannot be created: the folder"));
+    assert_eq!(entries(&dir), Vec::<String>::new());
+
+    write_file(&store, KEY);
+    let error = store.check_writable().unwrap_err();
+    assert_no_key(&error);
+    assert!(reason(&store, error).starts_with("is not valid (line 1, column 1)"));
+    write_file(&store, r#"{"version":1,"licenses":[]}"#);
+    store.check_writable().unwrap();
+    // The folder does not matter once there is a file.
+    store.check_writable_with(&FolderOfAnother).unwrap();
+    assert_eq!(entries(&dir), ["licenses.json"]);
+
+    fs::remove_file(store.path()).unwrap();
+    fs::create_dir(store.path()).unwrap();
+    let error = store.check_writable().unwrap_err();
+    assert_eq!(reason(&store, error), "is not a regular file");
+}
+
 /// A file system without modes: a new, still empty file is not private.
 struct NoModes;
 impl Access for NoModes {
-    fn refusal(&self, file: &fs::File) -> io::Result<Option<String>> {
+    fn refusal(&self, file: &fs::File, _purpose: Purpose) -> io::Result<Option<String>> {
         let empty = file.metadata()?.len() == 0;
         Ok(empty.then(|| "can be read".to_string()))
     }
@@ -497,7 +567,7 @@ struct SeesLock<'a> {
     held: std::cell::RefCell<Vec<bool>>,
 }
 impl Access for SeesLock<'_> {
-    fn refusal(&self, _file: &fs::File) -> io::Result<Option<String>> {
+    fn refusal(&self, _file: &fs::File, _purpose: Purpose) -> io::Result<Option<String>> {
         let lock = FileLock::acquire(self.store.path(), std::time::Duration::ZERO, &CONTEXTS);
         self.held.borrow_mut().push(lock.is_err());
         Ok(None)
@@ -527,7 +597,7 @@ fn the_owner_is_checked_before_the_lock_file_is_made() {
         reason(&store, error),
         format!(
             "cannot be created: the folder '{}' belongs to another user; \
-             run apvm as that user, without sudo",
+             run apvm as that user, or point APVM_LICENSES at a file elsewhere",
             dir.path().display()
         )
     );
@@ -550,7 +620,8 @@ fn the_owner_is_checked_before_the_lock_file_is_made() {
 #[test]
 fn no_key_is_written_to_a_file_that_is_not_private() {
     let (dir, store) = store();
-    let not_private = "cannot be made private on this file system";
+    let not_private = "cannot be made private on this file system: \
+                       point APVM_LICENSES at a file on another one";
     let error = store.add_with(license("a"), false, &NoModes).unwrap_err();
     assert_eq!(reason(&store, error), not_private);
     assert_eq!(entries(&dir), ["licenses.json.lock"]);
@@ -577,6 +648,50 @@ fn a_held_lock_stops_a_change_but_no_reader() {
     assert_eq!(stored(&store), ["a"]);
     drop(held);
     assert_eq!(SystemAccess.lock_wait().as_secs(), 10);
+}
+
+/// A killed apvm leaves its temp file, key included.
+#[test]
+fn every_change_deletes_what_a_killed_one_left() {
+    let (dir, store) = store();
+    let leftover = dir.path().join(".licenses.json.1.2.tmp");
+    let plant = || fs::write(&leftover, KEY).unwrap();
+    let theirs = dir.path().join(".licenses.json.old.1.2.tmp");
+    fs::write(&theirs, "theirs").unwrap();
+
+    plant();
+    store.add(license("a"), false).unwrap();
+    assert!(!leftover.exists());
+    plant();
+    assert!(store.add(license("a"), false).is_err()); // taken
+    assert!(!leftover.exists());
+    plant();
+    store.list().unwrap();
+    assert!(leftover.exists(), "a read holds no lock");
+    store.remove("a").unwrap();
+    assert_eq!(
+        entries(&dir),
+        [".licenses.json.old.1.2.tmp", "licenses.json.lock"]
+    );
+}
+
+#[test]
+fn a_folder_named_as_a_leftover_does_not_fail_a_change() {
+    let (dir, store) = store();
+    fs::create_dir(dir.path().join(".licenses.json.1.2.tmp")).unwrap();
+    store.add(license("a"), false).unwrap();
+    assert_eq!(stored(&store), ["a"]);
+}
+
+/// Deleted only under the lock: its owner may be writing that very file.
+#[test]
+fn a_writers_temp_file_is_left_alone() {
+    let (dir, store) = store();
+    let _held = FileLock::acquire(store.path(), std::time::Duration::ZERO, &CONTEXTS).unwrap();
+    let temp = dir.path().join(".licenses.json.1.2.tmp");
+    fs::write(&temp, "").unwrap();
+    assert!(store.add_with(license("a"), false, &NoWait).is_err());
+    assert!(temp.exists());
 }
 
 #[cfg(unix)]
