@@ -6,6 +6,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::process::{Command, Output};
 use std::time::Duration;
 
+use crate::common::engine::engine_with_images;
 use crate::common::terminal::Terminal;
 use crate::common::{assert_exit, stderr, stdout};
 use crate::lab::json;
@@ -20,6 +21,10 @@ pub const ROWS: &[Row] = &[runs(
         Sample {
             case: "bin-not-empty",
             ..sample(shared_bin, &["-y"])
+        },
+        Sample {
+            case: "build-images",
+            ..sample(with_images, &["-y"])
         },
         Sample {
             case: "shared-skill",
@@ -49,6 +54,13 @@ fn shared_bin() -> Option<Scene> {
     let scene = Scene::bare()?;
     let binary = scene.sandbox().installed_copy();
     fs::write(binary.with_file_name("other-tool"), "not ours").expect("other tool");
+    Some(scene)
+}
+
+/// A home without a skill, and a Docker with images of apvm's.
+fn with_images() -> Option<Scene> {
+    let scene = Scene::bare()?;
+    engine_with_images(scene.sandbox(), "docker");
     Some(scene)
 }
 
@@ -196,7 +208,13 @@ fn a_terminal_that_shows_nothing_fails_the_test() {
 
 #[test]
 fn stderr_is_that_of_the_text_output() {
-    let setups: [fn() -> Option<Scene>; 4] = [with_skills, shared_bin, shared_skill, refused_skill];
+    let setups: [fn() -> Option<Scene>; 5] = [
+        with_skills,
+        shared_bin,
+        shared_skill,
+        refused_skill,
+        with_images,
+    ];
     for setup in setups {
         let run = |args: &[&str]| {
             let scene = setup().expect("scene");

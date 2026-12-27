@@ -40,7 +40,12 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use tokio::time::timeout;
+
+use apvm_core::container::Kind;
+use apvm_core::engine_with_images;
 use apvm_core::error::{Error, Result};
 
 use super::inventory::{Console, Failure};
@@ -67,6 +72,10 @@ const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// What is asked before anything is removed.
 const QUESTION: &str = "Are you sure you want to uninstall apvm?";
+
+/// How long the plan waits for Docker or Podman to tell its images. Without an
+/// answer the uninstall goes on, and says nothing of them.
+const ENGINE_PATIENCE: Duration = Duration::from_secs(5);
 
 /// What the user can do about the `PATH` entries, which stay: one sentence
 /// over the first two lines, one on the last.
@@ -210,15 +219,17 @@ struct Plan {
     bin_dir: PathBuf,
     /// The global skill copies found.
     skills: Vec<GlobalSkill>,
+    /// The engine that has images of apvm's, which stay ([`images_note`]).
+    images_in: Option<Kind>,
 }
 
-/// What there is to remove. Changes nothing.
+/// What there is to remove, and what stays. Changes nothing.
 ///
 /// # Errors
 ///
 /// [`Error::Uninstall`] when the running binary or its directory cannot be
 /// told.
-fn plan() -> Result<Plan> {
+async fn plan() -> Result<Plan> {
     let exe_path = resolve_exe_path()?;
     let bin_dir = resolve_bin_dir(&exe_path)?;
     let skills = group_by_identity(super::skill::detect_global_installations(), entry_identity);
@@ -226,7 +237,16 @@ fn plan() -> Result<Plan> {
         exe_path,
         bin_dir,
         skills,
+        images_in: timeout(ENGINE_PATIENCE, engine_with_images(None))
+            .await
+            .unwrap_or_default(),
     })
+}
+
+/// What is said of apvm's images in `engine`: only this apvm removes them, and
+/// it is about to go.
+fn images_note(engine: Kind) -> String {
+    format!("Build images stay in {engine}: remove them first with 'apvm container clean'")
 }
 
 /// Print `plan`: what will be removed and what will be kept.
@@ -240,6 +260,10 @@ fn show_plan(plan: &Plan) {
     print_line("");
     for line in plan_lines(&plan.exe_path, &plan.skills, colors_enabled(Stream::Stderr)) {
         print_line(&line);
+    }
+    if let Some(engine) = plan.images_in {
+        print_line("");
+        info(&images_note(engine));
     }
 }
 
@@ -548,8 +572,11 @@ fn show_cancelled() {
 /// # Errors
 ///
 /// Those of [`json::reply`].
-pub fn reply(skip_confirm: bool, console: &mut Console<'_>) -> std::result::Result<Reply, Failure> {
-    json::reply(skip_confirm, console)
+pub async fn reply(
+    skip_confirm: bool,
+    console: &mut Console<'_>,
+) -> std::result::Result<Reply, Failure> {
+    json::reply(skip_confirm, console).await
 }
 
 /// Execute the uninstall command.
@@ -562,7 +589,8 @@ pub fn reply(skip_confirm: bool, console: &mut Console<'_>) -> std::result::Resu
 /// # Steps
 ///
 /// 1. Find the running binary and the global skill installations, grouped by
-///    physical directory ([`plan`])
+///    physical directory, and ask Docker or Podman for apvm's images
+///    ([`plan`])
 /// 2. Show what will be removed and what will be kept
 /// 3. Ask the user for confirmation (unless `--yes`), on a terminal or a pipe
 /// 4. Remove each global skill directory once (non-fatal: a refusal —
@@ -572,8 +600,8 @@ pub fn reply(skip_confirm: bool, console: &mut Console<'_>) -> std::result::Resu
 /// # Errors
 ///
 /// Returns `Error::Uninstall` for all uninstall-specific failures.
-pub fn execute(skip_confirm: bool) -> Result<()> {
-    let plan = plan()?;
+pub async fn execute(skip_confirm: bool) -> Result<()> {
+    let plan = plan().await?;
     show_plan(&plan);
     if !skip_confirm && !confirmed()? {
         show_cancelled();

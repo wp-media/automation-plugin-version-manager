@@ -39,7 +39,7 @@ pub(super) const KEPT: usize = 64 * 1024;
 /// # Errors
 ///
 /// Why it failed, or that it gave no answer in time.
-pub(super) async fn answer(engine: &Engine, args: &[&str]) -> Result<String, Shown> {
+pub(crate) async fn answer(engine: &Engine, args: &[&str]) -> Result<String, Shown> {
     let mut command = engine.command();
     let running = apvm_process::output_tail(command.args(args), KEPT);
     match timeout(ANSWER_LIMIT, running).await {

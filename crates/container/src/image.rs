@@ -15,11 +15,11 @@
 //! Two apvm may make the same image at the same time. Nothing locks: the
 //! later one's name stays, and what the other made is removed.
 
-mod calls;
+pub(crate) mod calls;
 mod cost;
-mod recipe;
+pub(crate) mod recipe;
 mod space;
-mod tidy;
+pub(crate) mod tidy;
 
 use std::fmt;
 use std::fs::File;

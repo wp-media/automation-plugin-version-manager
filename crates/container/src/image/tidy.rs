@@ -18,10 +18,11 @@ use super::NAMES;
 use super::calls::answer;
 use super::recipe::{self, BASE_TAG, LABEL, REPOSITORY};
 use crate::Engine;
+use crate::shown::Shown;
 
 /// How long all of a clean-up may take: an engine that hangs holds up no
 /// build.
-const LIMIT: Duration = Duration::from_secs(60);
+pub(crate) const LIMIT: Duration = Duration::from_secs(60);
 
 /// How old an image of another version of apvm is when it is removed. Both
 /// versions may be in use (the CLI and an npm package): each then makes its
@@ -30,7 +31,7 @@ const OLD: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// How old an image without a name is when it is removed. One that is just
 /// being committed has none for a moment, and would be gone when it gets it.
-const NAMELESS_AGE: Duration = Duration::from_secs(10 * 60);
+pub(crate) const YOUNG: Duration = Duration::from_secs(10 * 60);
 
 /// The tags of an image, one per line.
 const TAGS: &str = "{{range .RepoTags}}{{println .}}{{end}}";
@@ -70,7 +71,7 @@ pub(super) async fn make_room(engine: &Engine) {
 /// * `commits` - The ids of the images this apvm made just now, the first one
 ///   first. One whose name another apvm took is not needed. The last one
 ///   goes first, as it stands on the one before
-pub(super) async fn tidy(engine: &Engine, commits: &[String]) {
+pub(crate) async fn tidy(engine: &Engine, commits: &[String]) {
     let work = async {
         for id in commits.iter().rev().filter(|id| !id.is_empty()) {
             remove_untagged(engine, id).await;
@@ -94,28 +95,74 @@ pub(super) async fn tidy(engine: &Engine, commits: &[String]) {
 ///
 /// * `engine` - The engine
 async fn remove_nameless(engine: &Engine) {
-    let label = format!("label={LABEL}");
-    let until = format!("until={}s", NAMELESS_AGE.as_secs());
-    let list = [
-        "image",
-        "ls",
-        "-q",
-        "--no-trunc",
-        "--filter",
-        &label,
-        "--filter",
-        &until,
-        "--filter",
-        "dangling=true",
-    ];
-    match answer(engine, &list).await {
+    match nameless(engine, Some(YOUNG)).await {
         Ok(ids) => {
-            for id in ids.lines().map(str::trim).filter(|id| !id.is_empty()) {
-                remove(engine, &["image", "rm", id]).await;
+            for id in &ids {
+                let _ = remove(engine, &["image", "rm", id]).await;
             }
         }
         Err(said) => tracing::debug!("images without a name cannot be listed: {said}"),
     }
+}
+
+/// The ids of apvm's images that have no name.
+///
+/// # Arguments
+///
+/// * `engine` - The engine
+/// * `age` - Only those at least that old
+///
+/// # Errors
+///
+/// What the engine said instead.
+pub(crate) async fn nameless(engine: &Engine, age: Option<Duration>) -> Result<Vec<String>, Shown> {
+    let start = ["image", "ls", "-q", "--no-trunc"];
+    list(engine, &start, age, &["--filter", "dangling=true"]).await
+}
+
+/// The names of apvm's images, and of all that somebody built `FROM` one:
+/// [`tag_of`] tells them apart.
+///
+/// # Arguments
+///
+/// * `engine` - The engine
+/// * `age` - Only those at least that old
+///
+/// # Errors
+///
+/// What the engine said instead.
+pub(crate) async fn named(engine: &Engine, age: Option<Duration>) -> Result<Vec<String>, Shown> {
+    list(engine, &["image", "ls"], age, &["--format", NAMES]).await
+}
+
+/// The lines of a list of images with apvm's label.
+///
+/// # Arguments
+///
+/// * `engine` - The engine
+/// * `start` - The command
+/// * `age` - Only those at least that old, by the engine's clock
+/// * `end` - More options
+///
+/// # Errors
+///
+/// What the engine said instead.
+async fn list(
+    engine: &Engine,
+    start: &[&str],
+    age: Option<Duration>,
+    end: &[&str],
+) -> Result<Vec<String>, Shown> {
+    let label = format!("label={LABEL}");
+    let until = age.map(|age| format!("until={}s", age.as_secs()));
+    let mut args = [start, &["--filter", &label]].concat();
+    if let Some(until) = &until {
+        args.extend(["--filter", until]);
+    }
+    args.extend(end);
+    let lines = answer(engine, &args).await?;
+    let lines = lines.lines().map(str::trim).filter(|line| !line.is_empty());
+    Ok(lines.map(str::to_string).collect())
 }
 
 /// Removes an image, unless it has a tag. A pinned one with a tag is the
@@ -126,12 +173,22 @@ async fn remove_nameless(engine: &Engine) {
 /// * `engine` - The engine
 /// * `image` - Its name with its digest, or its id
 pub(super) async fn remove_untagged(engine: &Engine, image: &str) {
-    // It fails for an image that is not there
-    if let Ok(tags) = answer(engine, &["image", "inspect", "--format", TAGS, image]).await
-        && !has_tag(&tags)
-    {
-        remove(engine, &["image", "rm", image]).await;
+    if is_untagged(engine, image).await {
+        let _ = remove(engine, &["image", "rm", image]).await;
     }
+}
+
+/// Whether an image is there and has no tag. A pinned one without a tag is
+/// there for apvm only.
+///
+/// # Arguments
+///
+/// * `engine` - The engine
+/// * `image` - Its name with its digest, or its id
+pub(crate) async fn is_untagged(engine: &Engine, image: &str) -> bool {
+    // It fails for an image that is not there
+    let tags = answer(engine, &["image", "inspect", "--format", TAGS, image]).await;
+    tags.is_ok_and(|tags| !has_tag(&tags))
 }
 
 /// Whether one of an image's names is a tag.
@@ -152,47 +209,84 @@ fn has_tag(names: &str) -> bool {
 /// * `engine` - The engine
 /// * `age` - How old an image must be
 async fn remove_older(engine: &Engine, age: Duration) {
-    let label = format!("label={LABEL}");
-    let until = format!("until={}s", age.as_secs());
-    let list = [
-        "image", "ls", "--filter", &label, "--filter", &until, "--format", NAMES,
-    ];
-    let names = match answer(engine, &list).await {
+    let names = match named(engine, Some(age)).await {
         Ok(names) => names,
         Err(said) => return tracing::debug!("old images cannot be listed: {said}"),
     };
-    let (bases, php) = others(&names, &recipe::hash());
-    let mut used = Vec::new();
-    for name in php {
-        if !remove(engine, &["image", "rm", name]).await {
-            used.push(name);
-        }
-    }
-    for base in bases {
-        let recipe = base.strip_suffix(BASE_TAG).unwrap_or(base);
-        // While one of its images stays, removing the base frees nothing
-        if !used.iter().any(|name| name.starts_with(recipe)) {
-            remove(engine, &["image", "rm", base]).await;
-        }
-    }
+    remove_named(engine, &others(&names, &recipe::hash())).await;
 }
 
-/// The images of other versions of apvm: the bases, and those with PHP.
+/// Removes images of apvm's by their names, those with PHP first. A base
+/// stays with an image on it: removing it would free nothing.
 ///
 /// # Arguments
 ///
-/// * `names` - The names of all of apvm's images, one per line
+/// * `engine` - The engine
+/// * `names` - Their names. When a base is one of them, so are all images on
+///   it
+///
+/// # Returns
+///
+/// Those the engine did not remove, as one that a container uses, and why.
+pub(crate) async fn remove_named(engine: &Engine, names: &[&str]) -> Vec<(String, Shown)> {
+    let (bases, php): (Vec<&str>, Vec<&str>) = names.iter().partition(|name| is_base(name));
+    let mut refused = Vec::new();
+    for name in php {
+        if let Err(said) = remove(engine, &["image", "rm", name]).await {
+            refused.push((name.to_string(), said));
+        }
+    }
+    for base in bases {
+        if !refused.iter().any(|(name, _)| is_on(name, base))
+            && let Err(said) = remove(engine, &["image", "rm", base]).await
+        {
+            refused.push((base.to_string(), said));
+        }
+    }
+    refused
+}
+
+/// The images of other versions of apvm.
+///
+/// # Arguments
+///
+/// * `names` - The names of all of apvm's images
 /// * `hash` - The recipe of this apvm
-fn others<'a>(names: &'a str, hash: &str) -> (Vec<&'a str>, Vec<&'a str>) {
+fn others<'a>(names: &'a [String], hash: &str) -> Vec<&'a str> {
     let ours = format!("{hash}-");
-    let is_other = |name: &&str| {
-        let tag = name
-            .strip_prefix(REPOSITORY)
-            .and_then(|t| t.strip_prefix(':'));
-        tag.is_some_and(|tag| tag != "<none>" && !tag.starts_with(&ours))
-    };
-    let names = names.lines().map(str::trim).filter(is_other);
-    names.partition(|name| name.ends_with(BASE_TAG))
+    let is_other = |name: &&str| tag_of(name).is_some_and(|tag| !tag.starts_with(&ours));
+    names.iter().map(String::as_str).filter(is_other).collect()
+}
+
+/// The tag in a name that apvm gives its images; `None` for another name.
+///
+/// # Arguments
+///
+/// * `name` - The name
+pub(crate) fn tag_of(name: &str) -> Option<&str> {
+    let tag = name.strip_prefix(REPOSITORY)?.strip_prefix(':')?;
+    (tag != "<none>").then_some(tag)
+}
+
+/// Whether a name of apvm's is that of a base.
+///
+/// # Arguments
+///
+/// * `name` - The name
+pub(crate) fn is_base(name: &str) -> bool {
+    name.ends_with(BASE_TAG)
+}
+
+/// Whether an image stands on a base, by their names.
+///
+/// # Arguments
+///
+/// * `name` - The image's name
+/// * `base` - The base's name
+pub(crate) fn is_on(name: &str, base: &str) -> bool {
+    let recipe = base.strip_suffix(BASE_TAG).unwrap_or(base);
+    let rest = name.strip_prefix(recipe);
+    name != base && rest.is_some_and(|rest| rest.starts_with('-'))
 }
 
 /// Runs a command that removes something.
@@ -202,15 +296,15 @@ fn others<'a>(names: &'a str, hash: &str) -> (Vec<&'a str>, Vec<&'a str>) {
 /// * `engine` - The engine
 /// * `args` - The command's arguments
 ///
-/// # Returns
+/// # Errors
 ///
-/// Whether it succeeded.
-async fn remove(engine: &Engine, args: &[&str]) -> bool {
-    let removed = answer(engine, args).await;
+/// What the engine said when it did not.
+async fn remove(engine: &Engine, args: &[&str]) -> Result<(), Shown> {
+    let removed = answer(engine, args).await.map(drop);
     if let Err(said) = &removed {
         tracing::debug!("{} {} failed: {said}", engine.kind(), args.join(" "));
     }
-    removed.is_ok()
+    removed
 }
 
 #[cfg(test)]
@@ -233,23 +327,38 @@ mod tests {
 
     #[test]
     fn only_images_of_other_recipes_are_others() {
-        let names = "localhost/apvm-build:aaa-base\n\
-                     localhost/apvm-build:bbb-base\n\
-                     localhost/apvm-build:aaa-php7.4\n\
-                     localhost/apvm-build:bbb-php8.4\r\n\
-                     localhost/apvm-build:bbb-php7.4\n\
-                     localhost/apvm-build:<none>\n\
-                     localhost/apvm-builder:bbb-base\n\
-                     mine:bbb-base\n\
-                     <none>:<none>\n";
-        let (bases, php) = others(names, "aaa");
-        assert_eq!(bases, ["localhost/apvm-build:bbb-base"]);
+        let names = [
+            "localhost/apvm-build:aaa-base",
+            "localhost/apvm-build:bbb-base",
+            "localhost/apvm-build:aaa-php7.4",
+            "localhost/apvm-build:bbb-php8.4",
+            "localhost/apvm-build:<none>",
+            "localhost/apvm-builder:bbb-base",
+            "mine:bbb-base",
+            "<none>:<none>",
+        ]
+        .map(String::from);
         assert_eq!(
-            php,
+            others(&names, "aaa"),
             [
-                "localhost/apvm-build:bbb-php8.4",
-                "localhost/apvm-build:bbb-php7.4"
+                "localhost/apvm-build:bbb-base",
+                "localhost/apvm-build:bbb-php8.4"
             ]
         );
+    }
+
+    #[test]
+    fn a_base_is_told_from_the_images_on_it() {
+        let name = |tag: &str| format!("{REPOSITORY}:{tag}");
+        let base = name("aaa-base");
+        assert!(is_base(&base) && !is_base(&name("aaa-php7.4")));
+        for (other, on) in [
+            ("aaa-php7.4", true),
+            ("aaa-base", false),
+            ("aaab-php7.4", false),
+            ("bbb-php7.4", false),
+        ] {
+            assert_eq!(is_on(&name(other), &base), on, "{other}");
+        }
     }
 }

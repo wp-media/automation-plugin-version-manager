@@ -1,0 +1,300 @@
+//! `apvm container [status|clean]`: what apvm keeps in Docker or Podman for
+//! builds in a container.
+//!
+//! Presentation only: what is apvm's and what may go is decided in
+//! [`apvm_core::container::upkeep`]. Every text is made by a pure function;
+//! the `--json` answers are [`json`]'s.
+
+use std::fmt::Write as _;
+
+use clap::{Args, Subcommand};
+
+use apvm_core::container::upkeep::{Cleaned, Image, Kept, Purpose, Status, Used};
+use apvm_core::container::{Error, Kind};
+use apvm_core::{clean_containers, container_status};
+
+use super::cache::human_bytes;
+use super::inventory::{Console, Failure, table};
+use super::json::Reply;
+
+mod json;
+
+/// Arguments for the `container` command.
+#[derive(Args, Debug)]
+pub struct ContainerArgs {
+    /// What to do (omit to show the status)
+    #[command(subcommand)]
+    pub action: Option<ContainerAction>,
+}
+
+/// Subcommands of `container`.
+#[derive(Subcommand, Debug, Clone, Copy)]
+pub enum ContainerAction {
+    /// Show the engine apvm uses, and its images there with their sizes
+    ///
+    /// The engine is Docker or, if that does not answer, Podman. Exits 0 also
+    /// when there is none.
+    Status,
+    /// Remove apvm's images and leftover containers
+    ///
+    /// Also those of other versions of apvm. Nothing else is touched, and what
+    /// a running apvm works with or any container uses stays: the output says
+    /// why. The next build in a container makes its image again.
+    Clean {
+        /// Report what would be removed without deleting anything
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+impl ContainerArgs {
+    /// The action: the status when none was typed.
+    fn action(&self) -> ContainerAction {
+        self.action.unwrap_or(ContainerAction::Status)
+    }
+
+    /// The command's `--json` answer ([`json`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`clean`], and of [`Reply::document`].
+    pub async fn reply(&self) -> Result<Reply, Failure> {
+        match self.action() {
+            ContainerAction::Status => json::status(&container_status(None).await),
+            ContainerAction::Clean { dry_run } => json::cleaned(&clean(dry_run).await?, dry_run),
+        }
+    }
+
+    /// Execute the command, its text printed on stdout.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`clean`].
+    pub async fn execute(&self) -> Result<(), Failure> {
+        let text = match self.action() {
+            ContainerAction::Status => status_text(&container_status(None).await),
+            ContainerAction::Clean { dry_run } => cleaned_text(&clean(dry_run).await?, dry_run),
+        };
+        Console::with_terminal(|console| console.print(&text));
+        Ok(())
+    }
+}
+
+/// Clean the engine that builds use.
+///
+/// # Arguments
+///
+/// * `dry_run` - Remove nothing
+///
+/// # Errors
+///
+/// [`refused`].
+async fn clean(dry_run: bool) -> Result<Cleaned, Failure> {
+    clean_containers(None, dry_run).await.map_err(refused)
+}
+
+/// The failure of a clean-up without an engine to clean. The errors of a build
+/// that has none tell how to get one, which is no help here.
+///
+/// # Arguments
+///
+/// * `error` - Why there is none
+fn refused(error: Error) -> Failure {
+    let message = match &error {
+        Error::InsideContainer => "nothing was removed: apvm runs inside a container, where it \
+             uses no engine. Run this on the machine that has one"
+            .to_string(),
+        Error::NoEngine { .. } => "nothing was removed: neither Docker nor Podman is installed \
+             (looked for 'docker' and 'podman' on PATH)"
+            .to_string(),
+        _ => error.to_string(),
+    };
+    Failure::Container {
+        message,
+        code: error.code(),
+    }
+}
+
+/// The text of `status`.
+///
+/// # Arguments
+///
+/// * `status` - What was found
+fn status_text(status: &Status) -> String {
+    let used = match &status.engine {
+        Ok(used) => used,
+        Err(error) => return problem_text(error),
+    };
+    let mut text = format!("Container engine: {} (ready)\n", used.kind);
+    text.push_str(&engine_lines(used));
+    if status.images.is_empty() {
+        text.push_str("  Images: none\n");
+    } else {
+        text.push_str("  Images:\n");
+        text.push_str(&image_rows(&status.images));
+        let _ = writeln!(text, "  Total: {}", human_bytes(size(&status.images)));
+    }
+    if status.leftover_containers > 0 {
+        let count = status.leftover_containers;
+        let _ = writeln!(text, "  Leftover containers: {count}");
+    }
+    text
+}
+
+/// The text of `status` when no engine can be used.
+///
+/// # Arguments
+///
+/// * `error` - Why
+fn problem_text(error: &Error) -> String {
+    let engine = match error {
+        Error::InsideContainer => "not used here".to_string(),
+        Error::NoEngine { .. } => "none".to_string(),
+        _ => error.engine().map_or("not usable".to_string(), |engine| {
+            format!("{engine} (not usable)")
+        }),
+    };
+    let why = error.to_string().replace('\n', "\n  ");
+    format!("Container engine: {engine}\n  {why}\n")
+}
+
+/// Which engine it is, a line each: its context and address, as it may be on
+/// another machine, and the other one that is left alone.
+///
+/// # Arguments
+///
+/// * `used` - The engine
+fn engine_lines(used: &Used) -> String {
+    let mut text = String::new();
+    if let Some(context) = &used.context {
+        let _ = writeln!(text, "  Context: {context}");
+    }
+    if let Some(address) = &used.address {
+        let _ = writeln!(text, "  Address: {address}");
+    }
+    if let Some(other) = used.other {
+        // Docker is asked first: it is the other one only if it failed
+        let silent = if other == Kind::Docker {
+            ", but does not answer"
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            text,
+            "  Note: {other} is installed too{silent}; apvm uses {}, and does not look into {other}",
+            used.kind
+        );
+    }
+    text
+}
+
+/// A row for each image: name, size, day it was made, and what else is to
+/// know.
+///
+/// # Arguments
+///
+/// * `images` - The images
+fn image_rows(images: &[Image]) -> String {
+    let row = |image: &Image| {
+        let day = image.created.as_deref().and_then(|time| time.get(..10));
+        vec![
+            short(&image.name).to_string(),
+            human_bytes(image.bytes),
+            day.unwrap_or("-").to_string(),
+            remark(image).to_string(),
+        ]
+    };
+    table("    ", &images.iter().map(row).collect::<Vec<_>>())
+}
+
+/// A name with no more than the first 12 digits of its digest or id, as the
+/// engines show them.
+///
+/// # Arguments
+///
+/// * `name` - The name
+fn short(name: &str) -> &str {
+    const DIGEST: &str = "sha256:";
+    let end = name.find(DIGEST).map(|at| at + DIGEST.len() + 12);
+    end.and_then(|end| name.get(..end)).unwrap_or(name)
+}
+
+/// What is special about an image; empty for one that this apvm uses.
+///
+/// # Arguments
+///
+/// * `image` - The image
+fn remark(image: &Image) -> &'static str {
+    match image.purpose {
+        Purpose::Base | Purpose::Php(_) if image.current => "",
+        Purpose::Base | Purpose::Php(_) => "of another apvm version",
+        Purpose::Nameless => "left over, without a name",
+        Purpose::Download => "left over, a download",
+    }
+}
+
+/// The text of `clean`.
+///
+/// # Arguments
+///
+/// * `cleaned` - What went, or would go
+/// * `dry_run` - Whether nothing was removed
+fn cleaned_text(cleaned: &Cleaned, dry_run: bool) -> String {
+    let (verb, nothing) = if dry_run {
+        ("Would remove", "Nothing would be")
+    } else {
+        ("Removed", "Nothing was")
+    };
+    let (used, images) = (&cleaned.engine, &cleaned.images);
+    let is_nothing = images.is_empty() && cleaned.containers == 0;
+    let mut text = if is_nothing && cleaned.kept.is_empty() {
+        format!("Nothing to remove: apvm has nothing in {}.\n", used.kind)
+    } else if is_nothing {
+        format!("{nothing} removed from {}.\n", used.kind)
+    } else {
+        format!(
+            "{verb} {} image(s) ({}) and {} leftover container(s) from {}.\n",
+            images.len(),
+            human_bytes(size(images)),
+            cleaned.containers,
+            used.kind,
+        )
+    };
+    text.push_str(&image_rows(images));
+    if dry_run {
+        text.push_str("  (dry run — nothing was deleted)\n");
+    }
+    text.push_str(&engine_lines(used));
+    text.push_str(&kept_text(&cleaned.kept));
+    text
+}
+
+/// What stays of apvm's and why, one line each; empty when nothing does.
+///
+/// # Arguments
+///
+/// * `kept` - What stays
+fn kept_text(kept: &[Kept]) -> String {
+    if kept.is_empty() {
+        return String::new();
+    }
+    let mut text = format!("  Left {} item(s) in place:\n", kept.len());
+    for item in kept {
+        let kind = if item.is_container { "container " } else { "" };
+        let why = item.why.to_string().replace('\n', "\n      ");
+        let _ = writeln!(text, "    - {kind}{}: {why}", short(&item.name));
+    }
+    text
+}
+
+/// The size of images together.
+///
+/// # Arguments
+///
+/// * `images` - The images
+fn size(images: &[Image]) -> u64 {
+    images.iter().map(|image| image.bytes).sum()
+}
+
+#[cfg(test)]
+mod tests;

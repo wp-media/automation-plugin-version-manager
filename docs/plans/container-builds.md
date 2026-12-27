@@ -1,6 +1,6 @@
 # Building in a container (Docker, Podman, OrbStack, …)
 
-Status: **planned** for **3.10.0**; third version, after the second audit; P1, P2.1-P2.3, P3.1 and P3.2 are done. Paths are under `crates/` unless they start with `docs/`, `tests/`, `.github/`, `.claude/` or `__tests__/`. Measured on 2026-12-27 in a lab (§8); develop at `57612a2` (3.9.0 released). Follow-up plans: [container-php-choice](container-php-choice.md), [container-firewall](container-firewall.md), [container-token](container-token.md).
+Status: **planned** for **3.10.0**; third version, after the second audit; P1, P2, P3.1 and P3.2 are done. Paths are under `crates/` unless they start with `docs/`, `tests/`, `.github/`, `.claude/` or `__tests__/`. Measured on 2026-12-27 in a lab (§8); develop at `57612a2` (3.9.0 released). Follow-up plans: [container-php-choice](container-php-choice.md), [container-firewall](container-firewall.md), [container-token](container-token.md).
 
 ## TL;DR
 
@@ -66,6 +66,7 @@ Status: **planned** for **3.10.0**; third version, after the second audit; P1, P
 | F52 | When the container ends, an `exec` client in it ends within 0.1 s: status 137, on Podman also 255. Later ones: 1 (Docker), 125 (Podman). A process that a step leaves behind with stdout open holds Docker's client for 2 s, Podman's not at all | lab |
 | F53 | Without a terminal the engines' "detach" bytes (Ctrl-P Ctrl-Q) in the stdin of `exec -i` are bytes like others | lab |
 | F54 | Podman refuses `--filter status=dead`; `{{.State}}` and `{{.RunningFor}}` of `ps` are worded alike in both | lab |
+| F55 | `image inspect --format`: Podman knows `.ID`, not `.Id`; Docker both. Docker's `ps --filter ancestor=` also gives the containers of images on it, Podman's does not. **Docker with the containerd store keeps an image that was removed, without a name, while another one stands on it** (Alpine below apvm's base; apvm's below a user's image): `dangling=true` does not list it, only `-a` does; it takes no space of its own and goes with the last image on it | lab, `upkeep_e2e.rs` |
 
 ## 2. What the user gets
 
@@ -205,6 +206,9 @@ impl Container {                                             // on top of Held
     pub async fn failure(&mut self, step: &str, code: Option<i32>) -> Option<Error>;   // None: the step's own fault
     pub async fn finish(self);
 }
+// upkeep.rs
+pub async fn status(wanted: Option<Kind>, credentials: &[&str]) -> Status;         // never fails
+pub async fn clean(wanted: Option<Kind>, credentials: &[&str], dry_run: bool) -> Result<Cleaned>;
 ```
 
 `credentials` are the names core passes in (`CREDENTIAL_ENV_VARS`). `Held::start` itself gives `run` the options `-i --rm --pull=never --privileged=false --name … --label dev.apvm.container=1`; `args` is the rest.
@@ -449,7 +453,7 @@ Order, at most three workers:
 - **Every command given to `Held::start` ends by itself after some time** (F48), as the keeper does at its deadline.
 
 ### P2.2 — The image · done · ∥ P2.3
-- `container/src/image.rs` with `image/{recipe,cost,space,tidy,calls}.rs` and `image/recipe/*.sh`. For P3.3: `engine.missing(php)` gives the `Cost` to tell (its `Display` is the middle of T10, from `about` to `kept`), then `engine.image(php)` checks the space (E8) and makes what is missing, and after a build `engine.remove_old_images()`. For P2.4: `tidy::tidy(engine, &[])` is the clean-up of §3.3, `recipe::sources()` the pinned images.
+- `container/src/image.rs` with `image/{recipe,cost,space,tidy,calls}.rs` and `image/recipe/*.sh`. For P3.3: `engine.missing(php)` gives the `Cost` to tell (its `Display` is the middle of T10, from `about` to `kept`), then `engine.image(php)` checks the space (E8) and makes what is missing, and after a build `engine.remove_old_images()`.
 - Causes of a failure (`cause_of`, first match): disk, certificate, network; Docker Hub's limit (`is_limited`) only for a `pull`. `ca-certificates` in a list of packages is no certificate problem, digits of a digest are no `429`.
 - Pins are in `php.rs`, `image/recipe.rs` (Alpine) and `image/recipe/base.sh` (Composer, its checksum); any change of them makes new images.
 - Real engine: `container/tests/image_e2e.rs`; with `APVM_E2E_SECRET` it checks that nothing of the engine's settings gets into an image.
@@ -459,14 +463,15 @@ Order, at most three workers:
 - `start` takes the image's name (`image.name()`). **Pack the sources before it:** `put` must come within `Limits::idle` (10 minutes), and makes `/work/home` and `/work/tmp`.
 - After each step that failed ask `failure(label, code)` first (up to 3 s); `None`: the step's own stderr is the reason. After a step that was stopped (step limit), only `finish` or drop.
 - `put` that fails without the container's end is E6 (`the sources could not be copied in: …`); `find` and `get` give E11.
-- P2.4: `Engine::remove_leftovers` and `leftovers` (crate-private) are the containers' part of `clean`.
 - Real engine: `container/tests/run_e2e.rs`, which makes its own small image; also for P6.1. It needs an engine without other containers.
 
-### P2.4 — `apvm container` · S · easy · Depends: P2.2, P2.3, P3.1 · ∥ P3.3, P4.1
-- `container/src/upkeep.rs` (`status`, `clean`), `container/src/lib.rs`, `cli/src/commands/container.rs`, `cli/src/commands/container/json.rs`, `main.rs`, `uninstall.rs`. JSON of `status`: `{"container": {"inside": bool, "engine": "docker"|null, "context": …, "problem": {"reason", "message"}|null, "images": [{"tag", "php": "7.4"|null, "bytes", "created", "current": bool}], "bytes": n}}`. An image's `bytes`: `image inspect`'s `.Size` for the base, minus the base's for a PHP image (that number includes the base; F31's engines agree with `du`). Never makes an image; exit 0 also without an engine.
-- `clean` removes only what carries apvm's labels and no running container (nor one that is just starting, §3.4), PHP images before the base (F44), containers with `rm -f -v`; then the pinned digests by §3.3's rule. `apvm uninstall` adds a line when `status` finds images: `Build images stay in <engine>: remove them first with 'apvm container clean'`.
-- Before P5.1 nothing else makes such images: the help says `Show or remove the images apvm makes for builds in a container`, and no option of a build is named yet.
-- Tests: images of three hashes, a running container kept, an interrupted making (digest only) removed, dry run, engine down, JSON.
+### P2.4 — `apvm container` · done · ∥ P3.3, P4.1
+- `container/src/upkeep.rs` (`status`, `clean`), reached as `apvm_core::{container_status, clean_containers, engine_with_images}` (the last for `uninstall`: one question, 5 s at most), which keep the credentials out of the engine (P5.5 too). `cli/src/commands/container{.rs,/json.rs}`; `references/json.md` has the documents, README and skill the rest.
+- **What is apvm's is decided in one place:** `clean` uses `Engine::remove_leftovers`, `tidy::tidy` and `tidy::remove_named` (also the old images' clean-up); `upkeep.rs` only decides what must stay: what any container uses, with its base; every base and young image while an `apvm-image-…` container runs; a base alone or an image without a name under 10 minutes old (its PHP is being downloaded, which nothing shows).
+- **Not seen:** a build between finding its image and starting its container, or one that downloads the PHP for an old base. It fails and works when run again.
+- Sizes: each image without the one it stands on, by their layers. `status` lists downloads of an interrupted making and images without a name too.
+- **One engine is looked at,** the one builds would use; the other one is named if it is installed. Until P5.1 images in a Podman beside a working Docker can only be removed by hand. P5.1: pass `container-engine` (`None` now) to them, in `uninstall.rs` too; the note `but does not answer` in `commands/container.rs` is true only without a chosen engine.
+- **Tests:** the CLI's `Sandbox` puts a `docker` and a `podman` that fail before the system's and points `DOCKER_HOST` and `CONTAINER_HOST` nowhere; `cli/tests/common/engine.rs` and `FakeEngine::store` are an engine with images. Real engine: `container/tests/upkeep_e2e.rs`, one download, also for P6.1.
 
 ### P3.1 — Builders · done · ∥ P2.1, P3.2
 - §3.8; `apvm_core::container` is the crate `apvm-container`. For P3.3: `ContainerArtifact { variant_id, dir, glob }`, `dir` absolute in the container; the zip keeps its name. Run with these commands in the lab (Podman, PHP 7.4): both plugins build, platform check 70400. Imagify's script is `export-ignore`: `git archive` would leave it out of the sources.
@@ -493,11 +498,11 @@ Order, at most three workers:
 
 ### P5.1 — `apvm build` and the config keys · M · medium · Depends: P2.4, P4.2 · ∥ P5.4, P7.1
 - `config/src/config.rs`: `ConfigKey::{Container, ContainerEngine}` in `ConfigFile` only (the runtime `Config` and napi are untouched). `cli/src/{sanitize.rs,commands/config.rs,commands/config/{json,setting}.rs}`.
-- `cli/src/commands/build.rs` and new `commands/build/container.rs`: `ContainerArgs { container, no_container (conflicts) }`, `Placement::choose`. Summary, JSON, T9, T10, `--help`; `--no-container` sentence of §2.4; T6 for all three questions (`approval{.rs,/local.rs,/source_repo.rs}`); T13. README and skill: §3.4's "What it protects", D13.
+- `cli/src/commands/build.rs` and new `commands/build/container.rs`: `BuildContainerArgs { container, no_container (conflicts) }`, `Placement::choose`. Summary, JSON, T9, T10, `--help`; `--no-container` sentence of §2.4; T6 for all three questions (`approval{.rs,/local.rs,/source_repo.rs}`); T13. README and skill: §3.4's "What it protects", D13.
 - Tests: flags × config × inside; CLI test with the fake engine on `PATH` (`cli/tests/cli_container.rs`); `config` output with and without the keys; no error of an untrusted build names `--no-container`; the existing question tests stay.
 
 ### P5.2 — `apvm wp install` · S · medium · Depends: P5.1 · ∥ P5.5
-- `cli/src/commands/wp/install.rs`, `install/{build.rs,json.rs}`: same `ContainerArgs`; `Source` line, log line, JSON; refused with `--zip` like the other build options. `container_possible` before any site is reached; the engine is asked where the build runs, after the plan's confirmation, so a cached build needs none. Tests beside those of `--build-timeout`.
+- `cli/src/commands/wp/install.rs`, `install/{build.rs,json.rs}`: same `BuildContainerArgs`; `Source` line, log line, JSON; refused with `--zip` like the other build options. `container_possible` before any site is reached; the engine is asked where the build runs, after the plan's confirmation, so a cached build needs none. Tests beside those of `--build-timeout`.
 
 ### P5.3 — Advice · S · medium · Depends: P1.3, P5.2, P7.1 · ∥ P5.5
 - T3, T4, §3.10. `core`: `Advisor` replaces `check_php`; `SystemBuild` gets `untrusted`, `presence` (`core/src/commands/{checked_out,build,local_build}.rs`, `progress.rs`). `cli/src/commands/build/{advice,approval}.rs` (`run_approved` takes the `Advisor`; after the refusal without a terminal as a line and notice, the error's message unchanged), `wp/install/build.rs`.

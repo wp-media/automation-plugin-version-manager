@@ -115,14 +115,14 @@ impl Part {
 }
 
 /// Every pinned image apvm may download.
-pub(super) fn sources() -> impl Iterator<Item = String> {
+pub(crate) fn sources() -> impl Iterator<Item = String> {
     let php = Php::ALL.into_iter().map(Part::Php);
     std::iter::once(Part::Base).chain(php).map(Part::source)
 }
 
 /// Names the recipe: another apvm with the same one uses the same images, any
 /// change of it makes new ones.
-pub(super) fn hash() -> String {
+pub(crate) fn hash() -> String {
     let sources: Vec<String> = sources().collect();
     let scripts = [BASE, PHP_OUT, PHP_IN];
     let sources = sources.iter().map(String::as_str);

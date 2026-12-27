@@ -190,7 +190,7 @@ impl Engine {
 
     /// The ids of apvm's containers that nobody uses any more
     /// ([`is_left_over`]); none if the engine does not tell.
-    async fn leftovers(&self) -> Vec<String> {
+    pub(crate) async fn leftovers(&self) -> Vec<String> {
         let mut ps = self.command();
         ps.args(["ps", "-a", "--filter"])
             .arg(format!("label={LABEL}"))

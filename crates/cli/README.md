@@ -13,6 +13,7 @@ This crate produces the `apvm` binary. All heavy logic is delegated to [`apvm-co
 | `info`      | Show details about a plugin (repo, slugs, variants, version, tools)         |
 | `cache`     | Inspect and maintain the artifact cache                                     |
 | `config`    | View or change configuration settings                                       |
+| `container` | Show or remove the images apvm makes for builds in a container              |
 | `license`   | Store WP Rocket licenses in a private file on this machine                  |
 | `server`    | Manage the SSH servers of the site inventory, and test SSH to them          |
 | `site`      | Manage the WordPress sites of the site inventory, and probe them over SSH   |
@@ -587,6 +588,35 @@ Input values are sanitized before storage:
 # Build against an ephemeral cache; your real cache is left untouched
 APVM_CACHE_DIR="$(mktemp -d)" apvm build imagify develop ./out
 ```
+
+## Container Command
+
+What apvm keeps in Docker or Podman for builds in a container (no build uses one yet).
+
+```sh
+apvm container                    # = apvm container status: the engine, apvm's images, their sizes
+apvm container clean --dry-run    # preview what would be removed
+apvm container clean              # remove apvm's images and leftover containers
+```
+
+**Engine:** Docker; Podman if Docker is not installed or does not answer. One engine is
+looked at, the output names it, and the other one if that is installed too. `status` makes
+nothing and exits 0 also without an engine, telling why there is none; `clean` fails then (exit 1).
+An engine that hangs is given up (10 s to answer at all). Inside a container no engine is asked.
+
+**`clean` removes** every image of apvm's (label `dev.apvm.image`, name
+`localhost/apvm-build:…`), also those of other apvm versions, their downloads left by an
+interrupted making, and containers of apvm's that ended. An image's size does not count the
+base it stands on. The next build in a container makes its image again.
+
+**It leaves,** and says why: containers of a running apvm, an image that any container uses
+(the user's own too) with its base, and what an apvm may just be making (images without a
+name, or a base alone, younger than 10 minutes). Images, containers, volumes and build cache
+of the user are never touched: a pinned image (`alpine`, `php`) with a tag is the user's,
+and an image built `FROM` one of apvm's stays as long as it has a name. A build that starts in
+the same moment may fail for its missing image: run it again.
+
+`apvm uninstall` tells when such images stay (it asks for 5 s at most).
 
 ## License Command
 

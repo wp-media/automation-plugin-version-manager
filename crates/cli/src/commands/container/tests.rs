@@ -1,0 +1,171 @@
+//! The texts and documents that need no engine. Those of whole runs:
+//! `tests/cli_container.rs` and `tests/cli_json/container.rs`.
+
+use serde_json::{Value, json};
+
+use apvm_core::container::shown::Shown;
+use apvm_core::container::upkeep::Why;
+
+use super::*;
+
+/// The engine `kind` at an address of another machine.
+fn used(kind: Kind, other: Option<Kind>) -> Used {
+    Used {
+        kind,
+        context: Some(Shown::line("prod\nx")),
+        address: Some(Shown::line("ssh://qa:pw@example.test")),
+        other,
+    }
+}
+
+/// The result of a clean-up with nothing but `kept`.
+fn cleaned(kept: Vec<Kept>) -> Cleaned {
+    Cleaned {
+        engine: used(Kind::Docker, None),
+        images: Vec::new(),
+        containers: 0,
+        kept,
+    }
+}
+
+/// A status without an engine.
+fn without(error: Error) -> Status {
+    Status {
+        engine: Err(error),
+        images: Vec::new(),
+        leftover_containers: 0,
+    }
+}
+
+/// The document of a reply.
+fn document(reply: Result<Reply, Failure>) -> Value {
+    match reply.expect("a reply") {
+        Reply::Document { text, outcome } => {
+            assert!(outcome.is_ok());
+            serde_json::from_str(&text).expect("one document")
+        }
+        Reply::Printed(_) => panic!("it prints nothing itself"),
+    }
+}
+
+#[test]
+fn inside_a_container_status_says_so_and_clean_is_refused() {
+    let status = without(Error::InsideContainer);
+    assert_eq!(
+        status_text(&status),
+        format!(
+            "Container engine: not used here\n  {}\n",
+            Error::InsideContainer
+        )
+    );
+    let document = document(json::status(&status));
+    assert_eq!(
+        document["container"],
+        json!({
+            "inside": true, "engine": null, "context": null, "address": null,
+            "other_engine": null,
+            "problem": {"reason": "insideContainer", "message": Error::InsideContainer.to_string()},
+            "images": [], "leftover_containers": 0, "bytes": 0,
+        })
+    );
+
+    let failure = refused(Error::InsideContainer);
+    assert_eq!(failure.code(), "container_unavailable");
+    assert_eq!(failure.exit_code(), 1);
+    let text = failure.to_string();
+    assert!(
+        text.starts_with("nothing was removed: apvm runs inside a container"),
+        "{text}"
+    );
+}
+
+#[test]
+fn an_engine_that_cannot_be_used_is_named_with_all_its_error_says() {
+    let detail = Shown::text("one\ntwo");
+    let error = Error::NoPermission { detail };
+    let text = status_text(&without(error.clone()));
+    assert!(
+        text.starts_with("Container engine: docker (not usable)\n  your user may not use Docker"),
+        "{text}"
+    );
+    // Every line of it belongs to the engine
+    assert!(text.lines().skip(1).all(|line| line.starts_with("  ")));
+    let document = document(json::status(&without(error.clone())));
+    assert_eq!(document["container"]["engine"], "docker");
+    assert_eq!(document["container"]["inside"], false);
+    assert_eq!(refused(error.clone()).to_string(), error.to_string());
+}
+
+#[test]
+fn an_engine_elsewhere_is_told_without_its_user() {
+    let status = Status {
+        engine: Ok(used(Kind::Docker, None)),
+        images: Vec::new(),
+        leftover_containers: 0,
+    };
+    assert_eq!(
+        status_text(&status),
+        "Container engine: docker (ready)\n  Context: prod\\u{a}x\n  \
+         Address: ssh://[REDACTED]@example.test\n  Images: none\n"
+    );
+    let document = document(json::status(&status));
+    let engine = &document["container"];
+    assert_eq!(engine["context"], "prod\\u{a}x");
+    assert_eq!(engine["address"], "ssh://[REDACTED]@example.test");
+}
+
+#[test]
+fn a_reason_of_several_lines_stays_with_its_item() {
+    let kept = Kept {
+        name: "localhost/apvm-build:x-base".into(),
+        is_container: false,
+        why: Why::Refused {
+            said: Some(Shown::text("one\ntwo")),
+        },
+    };
+    let text = cleaned_text(&cleaned(vec![kept.clone()]), true);
+    let end = "  Left 1 item(s) in place:\n    - localhost/apvm-build:x-base: \
+               the engine did not remove it: one\n      two\n";
+    assert!(text.ends_with(end), "{text}");
+    assert!(text.starts_with("Nothing would be removed from docker.\n"));
+    let document = document(json::cleaned(&cleaned(vec![kept]), true));
+    assert_eq!(
+        document["container"]["kept"],
+        json!([{"kind": "image", "name": "localhost/apvm-build:x-base", "reason": "refused",
+                "message": "the engine did not remove it: one\ntwo"}])
+    );
+}
+
+#[test]
+fn only_the_start_of_a_digest_is_shown() {
+    let digest = "0123456789abcdef".repeat(4);
+    for (name, shown) in [
+        (format!("sha256:{digest}"), "sha256:0123456789ab"),
+        (
+            format!("docker.io/library/php@sha256:{digest}"),
+            "docker.io/library/php@sha256:0123456789ab",
+        ),
+        ("sha256:0f".to_string(), "sha256:0f"),
+        (
+            "localhost/apvm-build:x-base".to_string(),
+            "localhost/apvm-build:x-base",
+        ),
+    ] {
+        assert_eq!(short(&name), shown);
+    }
+}
+
+#[test]
+fn an_image_whose_time_is_not_known_has_a_row_too() {
+    let image = Image {
+        name: "sha256:0f".into(),
+        purpose: Purpose::Nameless,
+        bytes: 1024,
+        created: None,
+        current: false,
+    };
+    assert_eq!(
+        image_rows(&[image]),
+        "    sha256:0f  1.0 KiB  -  left over, without a name\n"
+    );
+}

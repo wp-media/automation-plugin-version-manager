@@ -33,6 +33,7 @@ mod volatile;
 mod build;
 mod cache;
 mod config;
+mod container;
 mod group;
 mod license;
 mod plugins;
@@ -80,7 +81,8 @@ macro_rules! groups {
 }
 
 groups!(
-    build, cache, config, group, license, plugins, server, site, skill, uninstall, update, wp
+    build, cache, config, container, group, license, plugins, server, site, skill, uninstall,
+    update, wp
 );
 
 /// Fail with `problems`, one per paragraph, if there are any. No message

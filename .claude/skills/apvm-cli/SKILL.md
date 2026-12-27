@@ -1,7 +1,7 @@
 ---
 name: apvm-cli
-description: Build, inspect and manage versions of the WP-Media WordPress plugins apvm knows (BackWPup `free`/`pro-de`/`pro-en`, WP Rocket, Imagify) with the apvm CLI (Automation Plugin Version Manager), and manage plugins on WordPress sites over SSH. Covers `apvm build` (PR, branch, tag, commit, release), `apvm list`/`info` (plugins), `apvm cache` (info/clean/gc/verify/repair/clear), `apvm config` (token, cache dir), `apvm license` (WP Rocket, a default), `apvm server`/`site`/`group` (the site inventory; `test` checks it, `site unlock` frees a lock), `apvm wp` (list, check, install, activate, remove plugins; check/fix ownership; `run` any WP-CLI command), `apvm skill`/`update`/`uninstall`. Use when the user mentions apvm, asks to build BackWPup / WP Rocket / Imagify, runs any apvm subcommand, or hits an apvm error (token, cache, build, SSH, site).
-when_to_use: Requests like "build backwpup from PR 123", "download imagify's latest release", "which plugins does apvm know", "clean the apvm cache", "set my GitHub token for apvm", "update apvm", "install the apvm skill", "build WP Rocket with my license", "set my default license", "add a server, WP site or group to apvm", "which plugins are on qa", "is backwpup-pro active on shop", "install backwpup-pro.zip on qa", "activate, deactivate or uninstall backwpup-pro on qa", "fix ownership on qa", "run wp cache flush on qa", or any `apvm [subcommand]` call. Also for plugin artifacts under `~/.apvm/` or the WP Media plugin version manager.
+description: Build, inspect and manage versions of the WP-Media WordPress plugins apvm knows (BackWPup `free`/`pro-de`/`pro-en`, WP Rocket, Imagify) with the apvm CLI (Automation Plugin Version Manager), and manage plugins on WordPress sites over SSH. Covers `apvm build` (PR, branch, tag, commit, release), `apvm list`/`info` (plugins), `apvm cache` (info/clean/gc/verify/repair/clear), `apvm config` (token, cache dir), `apvm container` (its Docker images), `apvm license` (WP Rocket, a default), `apvm server`/`site`/`group` (the site inventory; `test` checks it, `site unlock` frees a lock), `apvm wp` (list, check, install, activate, remove plugins; check/fix ownership; `run` any WP-CLI command), `apvm skill`/`update`/`uninstall`. Use when the user mentions apvm, asks to build BackWPup / WP Rocket / Imagify, runs any apvm subcommand, or hits an apvm error (token, cache, build, SSH, site).
+when_to_use: Requests like "build backwpup from PR 123", "download imagify's latest release", "which plugins does apvm know", "clean the apvm cache", "set my GitHub token for apvm", "update apvm", "install the apvm skill", "build WP Rocket with my license", "set my default license", "add a server, WP site or group to apvm", "which plugins are on qa", "is backwpup-pro active on shop", "install backwpup-pro.zip on qa", "activate, deactivate or uninstall backwpup-pro on qa", "fix ownership on qa", "run wp cache flush on qa", or any `apvm [subcommand]` call. Also for plugin artifacts under `~/.apvm/`.
 allowed-tools: Bash(apvm *)
 ---
 
@@ -616,6 +616,32 @@ apvm config set token ghp_xxxxxxxxxxxx
 apvm config set cache-dir /path/to/cache
 apvm config set cache false
 apvm config unset token
+```
+
+---
+
+### `apvm container [status|clean]`
+
+The images apvm makes in Docker or Podman for builds in a container, and leftover containers.
+**No build uses a container yet**, so usually there are none.
+
+| Subcommand | Does |
+| ---------- | ---- |
+| `status` (default) | Engine (`Container engine: docker (ready)`), its context and address, apvm's images with size and date, leftover containers. Makes nothing. **Exit 0 also without a usable engine**, then with the reason |
+| `clean [--dry-run]` | Removes all of apvm's images (other apvm versions' too) and leftover containers, without asking. No usable engine: exit 1, `container_unavailable` |
+
+- Engine: Docker; Podman if Docker is missing or does not answer. Only that one is looked at;
+  `Note: podman is installed too; …` names the other. Not used when apvm runs in a container.
+- `Left N item(s) in place:` lists what stays, with the reason: a running apvm's container, an
+  image in use (by any container) and its base, what may just be being made (under 10 minutes
+  old). Run `clean` again later. This is no failure (exit 0).
+- The user's images, containers, volumes and build cache are never touched. Do not use
+  `docker image prune` or `docker system prune` for apvm's images.
+
+```sh
+apvm container status
+apvm container clean --dry-run
+apvm container clean
 ```
 
 ---
@@ -1301,7 +1327,8 @@ symlink to `~/.claude/skills`, both rows name one directory (the second marked
 `config.json`, `licenses.json` and its `.default`, the cache, or **project-local** skills
 (`./.claude/skills/apvm-cli`, `./.agents/skills/apvm-cli` in individual repos) — remove those per project
 with `apvm skill uninstall` (both targets by default) *before* uninstalling
-the binary.
+the binary. If apvm has images in Docker or Podman (asked for 5 s at most), the plan ends with
+`Build images stay in docker: remove them first with 'apvm container clean'` (`--json`: a `hint`).
 
 - **Unix:** `unlink(2)` — kernel keeps the inode alive until the process exits.
 - **Windows:** renames the `.exe` aside and spawns a helper with

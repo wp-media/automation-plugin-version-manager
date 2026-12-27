@@ -1,0 +1,253 @@
+//! Telling and removing what apvm keeps, with a real engine, beside images,
+//! containers, tags and a volume of the user's. Ignored: it runs in CI and in
+//! the lab, never with the engine of a development machine, as it removes
+//! apvm's images:
+//!
+//! ```text
+//! APVM_E2E_CONTAINER=docker cargo test -p apvm-container --test upkeep_e2e -- --ignored --nocapture
+//! ```
+//!
+//! apvm's images are stand-ins: one download from Docker Hub in all.
+
+use std::collections::BTreeSet;
+
+use apvm_container::upkeep::{Cleaned, Purpose, Status, clean, status};
+use apvm_container::{Engine, Kind, Php};
+
+/// The tag the user gives an image that is also one of apvm's pinned ones.
+const USERS_TAG: &str = "localhost/users-php:1";
+
+/// The user's image built `FROM` one of apvm's.
+const USERS_IMAGE: &str = "localhost/users-tools:1";
+
+/// Runs an engine command that must succeed.
+///
+/// # Returns
+///
+/// Its stdout.
+async fn run(engine: &Engine, args: &[&str]) -> String {
+    let output = apvm_process::output(engine.command().args(args)).await;
+    let output = output.expect("the engine's program");
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{args:?}: {said}");
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+/// The name of an image of apvm's.
+fn name(tag: &str) -> String {
+    format!("localhost/apvm-build:{tag}")
+}
+
+/// Makes an image of a container that changed one file.
+///
+/// # Arguments
+///
+/// * `from` - The image to start from
+/// * `to` - The new image's name
+/// * `label` - Whether it gets apvm's label itself
+async fn image(engine: &Engine, from: &str, to: &str, label: bool) {
+    let container = run(
+        engine,
+        &["run", "-d", from, "sh", "-c", "date >/made; echo $$"],
+    )
+    .await;
+    run(engine, &["wait", &container]).await;
+    let mut commit = vec!["commit"];
+    if label {
+        commit.extend(["--change", "LABEL dev.apvm.image=0123"]);
+    }
+    commit.extend([container.as_str(), to]);
+    run(engine, &commit).await;
+    run(engine, &["rm", "-v", &container]).await;
+}
+
+/// A base and an image with PHP on it, as another version of apvm made them.
+async fn pair(engine: &Engine, from: &str, hash: &str) {
+    let base = name(&format!("{hash}-base"));
+    image(engine, from, &base, true).await;
+    image(engine, &base, &name(&format!("{hash}-php7.4")), true).await;
+}
+
+/// All images, containers and volumes, each with its id.
+async fn all(engine: &Engine) -> BTreeSet<String> {
+    let mut all = BTreeSet::new();
+    let format = "{{.Repository}}:{{.Tag}} {{.ID}}";
+    for list in [
+        &["image", "ls", "-a", "--format", format][..],
+        &["ps", "-a", "--format", "{{.Names}} {{.ID}} {{.State}}"],
+        &["volume", "ls", "-q"],
+    ] {
+        all.extend(run(engine, list).await.lines().map(str::to_string));
+    }
+    all
+}
+
+/// [`all`] without images that have no name. Docker keeps one of apvm's like
+/// that while an image of the user's stands on it: that takes no space of its
+/// own, only `-a` shows it, and it goes with the user's.
+async fn all_named(engine: &Engine) -> BTreeSet<String> {
+    let mut all = all(engine).await;
+    all.retain(|line| !line.starts_with("<none>"));
+    all
+}
+
+/// The names of the images in a status.
+fn names(status: &Status) -> BTreeSet<&str> {
+    status
+        .images
+        .iter()
+        .map(|image| image.name.as_str())
+        .collect()
+}
+
+/// What stayed, as `name reason`.
+fn kept(cleaned: &Cleaned) -> BTreeSet<String> {
+    let kept = cleaned.kept.iter();
+    kept.map(|kept| format!("{} {}", kept.name, kept.why.name()))
+        .collect()
+}
+
+/// What went, or would go.
+fn went(cleaned: &Cleaned) -> BTreeSet<String> {
+    let went = cleaned.images.iter();
+    went.map(|image| image.name.clone()).collect()
+}
+
+#[tokio::test]
+#[ignore = "needs a real engine"]
+async fn only_what_is_apvms_and_free_goes() {
+    let Ok(wanted) = std::env::var("APVM_E2E_CONTAINER") else {
+        return;
+    };
+    let kind = Kind::ALL.into_iter().find(|kind| kind.name() == wanted);
+    let kind = Some(kind.expect("APVM_E2E_CONTAINER is docker or podman"));
+    let engine = Engine::find(kind, &[]).await.expect("an engine");
+    clean(kind, &[], false).await.expect("a clean start");
+    let empty = all(&engine).await;
+
+    // A download that a killed making left: seen until the user gives it a tag
+    let php = format!("docker.io/library/php@{}", Php::V7_4.digest());
+    run(&engine, &["pull", "-q", &php]).await;
+    let found = status(kind, &[]).await;
+    println!("{found:#?}");
+    assert_eq!(names(&found), BTreeSet::from([php.as_str()]));
+    assert_eq!(found.images[0].purpose, Purpose::Download);
+    assert!(found.images[0].created.is_some());
+    let size = found.images[0].bytes;
+    let dry = clean(kind, &[], true).await.expect("a plan");
+    assert_eq!(went(&dry), BTreeSet::from([php.clone()]));
+    run(&engine, &["tag", &php, USERS_TAG]).await;
+    assert_eq!(names(&status(kind, &[]).await), BTreeSet::new());
+
+    // The user's: a container that runs, one that ended, a volume, and an
+    // image on one of apvm's
+    pair(&engine, &php, "aaaaaaaaaaaa").await;
+    image(&engine, &name("aaaaaaaaaaaa-php7.4"), USERS_IMAGE, false).await;
+    run(&engine, &["volume", "create", "users-data"]).await;
+    let web = ["run", "-d", "--name", "users-web", "-v", "users-data:/data"];
+    let sleep = ["sh", "-c", "sleep 600"];
+    run(&engine, &[&web[..], &[USERS_TAG], &sleep].concat()).await;
+    run(&engine, &["run", "--name", "users-old", USERS_TAG, "true"]).await;
+    let apvms: BTreeSet<_> = [name("aaaaaaaaaaaa-base"), name("aaaaaaaaaaaa-php7.4")].into();
+    let is_users = |line: &String| !apvms.iter().any(|name| line.starts_with(name.as_str()));
+    let users: BTreeSet<String> = all_named(&engine)
+        .await
+        .into_iter()
+        .filter(is_users)
+        .collect();
+
+    // In use by an apvm that runs, and by a container of the user's that
+    // ended; one that is left over; a base that may just get its PHP
+    for hash in ["bbbbbbbbbbbb", "cccccccccccc", "dddddddddddd"] {
+        pair(&engine, &php, hash).await;
+    }
+    image(&engine, &php, &name("eeeeeeeeeeee-base"), true).await;
+    let ours = ["--label", "dev.apvm.container=1", "--name"];
+    let build = [&["run", "-d"][..], &ours, &["apvm-build-1-00000001"]].concat();
+    run(
+        &engine,
+        &[&build[..], &[&name("bbbbbbbbbbbb-php7.4")], &sleep].concat(),
+    )
+    .await;
+    let left = [
+        &["run"][..],
+        &ours,
+        &["apvm-build-2-00000002", "-v", "/work"],
+    ]
+    .concat();
+    run(
+        &engine,
+        &[&left[..], &[&name("dddddddddddd-php7.4"), "true"]].concat(),
+    )
+    .await;
+    run(
+        &engine,
+        &[
+            "run",
+            "--name",
+            "users-php",
+            &name("cccccccccccc-php7.4"),
+            "true",
+        ],
+    )
+    .await;
+
+    let found = status(kind, &[]).await;
+    println!("{found:#?}");
+    assert_eq!(found.images.len(), 9);
+    assert_eq!(found.leftover_containers, 1);
+    // Without the ground they stand on: a file and what the engine adds
+    let on_top = found
+        .images
+        .iter()
+        .filter(|it| matches!(it.purpose, Purpose::Php(_)));
+    for image in on_top {
+        assert!(image.bytes < size / 10, "{image:?}");
+    }
+
+    let before = all(&engine).await;
+    let dry = clean(kind, &[], true).await.expect("a plan");
+    assert_eq!(all(&engine).await, before);
+    let done = clean(kind, &[], false).await.expect("a result");
+    println!("{done:#?}");
+    assert_eq!((went(&done), kept(&done)), (went(&dry), kept(&dry)));
+    assert_eq!((done.containers, dry.containers), (1, 1));
+    let expected = ["aaaaaaaaaaaa", "dddddddddddd"]
+        .into_iter()
+        .flat_map(|hash| ["base", "php7.4"].map(|end| name(&format!("{hash}-{end}"))));
+    assert_eq!(went(&done), expected.collect());
+    let expected = [
+        "apvm-build-1-00000001 running".to_string(),
+        name("bbbbbbbbbbbb-base needed"),
+        name("bbbbbbbbbbbb-php7.4 in_use"),
+        name("cccccccccccc-base needed"),
+        name("cccccccccccc-php7.4 in_use"),
+        name("eeeeeeeeeeee-base young"),
+    ];
+    assert_eq!(kept(&done), expected.into());
+    let after = all(&engine).await;
+    let missing: Vec<_> = users.difference(&after).collect();
+    assert!(missing.is_empty(), "{missing:?}");
+    run(&engine, &["run", "--rm", USERS_IMAGE, "cat", "/made"]).await;
+
+    // Once nobody uses them they go too, and the user's are all that is left
+    run(
+        &engine,
+        &["rm", "-f", "-v", "apvm-build-1-00000001", "users-php"],
+    )
+    .await;
+    let done = clean(kind, &[], false).await.expect("a result");
+    assert_eq!(
+        kept(&done),
+        BTreeSet::from([name("eeeeeeeeeeee-base young")])
+    );
+    run(&engine, &["image", "rm", &name("eeeeeeeeeeee-base")]).await;
+    assert_eq!(all_named(&engine).await, users);
+
+    run(&engine, &["rm", "-f", "users-web", "users-old"]).await;
+    run(&engine, &["volume", "rm", "users-data"]).await;
+    run(&engine, &["image", "rm", USERS_IMAGE]).await;
+    run(&engine, &["image", "rm", USERS_TAG]).await;
+    clean(kind, &[], false).await.expect("the download goes");
+    assert_eq!(all(&engine).await, empty);
+}

@@ -1,0 +1,55 @@
+{
+  "schema": 1,
+  "container": {
+    "dry_run": false,
+    "engine": "docker",
+    "context": null,
+    "address": "unix:///var/run/docker.sock",
+    "other_engine": "podman",
+    "images_removed": [
+      {
+        "tag": "localhost/apvm-build:<RECIPE>-base",
+        "kind": "base",
+        "php": null,
+        "bytes": "<BYTES>",
+        "created": "<TIME>",
+        "current": true
+      },
+      {
+        "tag": "localhost/apvm-build:<RECIPE>-php7.4",
+        "kind": "php",
+        "php": "7.4",
+        "bytes": "<BYTES>",
+        "created": "<TIME>",
+        "current": true
+      },
+      {
+        "tag": "localhost/apvm-build:0123456789ab-base",
+        "kind": "base",
+        "php": null,
+        "bytes": "<BYTES>",
+        "created": "<TIME>",
+        "current": false
+      },
+      {
+        "tag": "localhost/apvm-build:0123456789ab-php8.4",
+        "kind": "php",
+        "php": "8.4",
+        "bytes": "<BYTES>",
+        "created": "<TIME>",
+        "current": false
+      },
+      {
+        "tag": "docker.io/library/php@<PHP-7.4>",
+        "kind": "download",
+        "php": null,
+        "bytes": "<BYTES>",
+        "created": "<TIME>",
+        "current": true
+      }
+    ],
+    "containers_removed": 2,
+    "bytes_removed": 520000000,
+    "kept": []
+  }
+}
