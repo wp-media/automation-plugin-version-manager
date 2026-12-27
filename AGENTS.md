@@ -74,7 +74,9 @@ which is undesirable during development and testing.
 **The same applies to the site inventory: set `APVM_INVENTORY` to a throwaway
 file** (default `~/.apvm/inventory.json`) whenever you run `apvm server …` or
 the napi `SiteInventory`. The CLI integration tests pass their own path, and
-`__tests__/setup.ts` points `APVM_INVENTORY` at a temp file for every test file.
+`__tests__/setup.ts` points `APVM_INVENTORY` at a temp file for every test file,
+and `APVM_LICENSES` (the stored licenses, default `~/.apvm/licenses.json`) too:
+only fake keys in tests.
 
 **And to the license file: set `APVM_LICENSES` to a throwaway file** (default
 `~/.apvm/licenses.json`, which holds real keys) on every `apvm` run. The CLI

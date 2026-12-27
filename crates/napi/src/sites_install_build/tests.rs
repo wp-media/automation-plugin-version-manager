@@ -367,6 +367,14 @@ fn built_packages_are_logged_as_the_build_s() {
         "{}",
         inputs.log[0]
     );
+    let hash = format!(" sha256 {}", package.sha256());
+    assert!(inputs.log[0].ends_with(&hash), "{}", inputs.log[0]);
+    // A licensed one: its key could be guessed from the hash. Only the log
+    // leaves it out.
+    let licensed = RunInputs::built(&[package.clone().holding_secret()]);
+    assert_eq!(format!("{}{hash}", licensed.log[0]), inputs.log[0]);
+    assert_eq!(licensed.packages, inputs.packages);
+    assert_eq!(licensed.packages[0].sha256, package.sha256());
     // A zip's line names its index instead.
     let zips = RunInputs::of(std::slice::from_ref(&package));
     assert!(
@@ -930,4 +938,100 @@ fn an_unusable_local_repository_rejects_invalid_arg_noted_invalid_input() {
     // No approval hint: approving does not fix a path.
     assert_eq!(message, unusable().to_string());
     assert_eq!(lines.take(), [format!("failed: invalid_input: {message}")]);
+}
+
+/// A call that builds `project`.
+fn call_of(project: &str) -> InstallBuildCall {
+    InstallBuildCall {
+        build: BuildPackageRequest::new(project, "develop"),
+        install: call_in(INSTALL_BUILD, Vec::new(), Flags::default()).unwrap(),
+        allow_bind_confirmations: false,
+    }
+}
+
+/// An instance whose cache is `cache`, off.
+fn instance(cache: &std::path::Path) -> apvm_core::Apvm {
+    let config = apvm_config::Config::new(cache.to_path_buf()).set_cache_enabled(false);
+    apvm_core::Apvm::new(config).unwrap()
+}
+
+/// The license `reseller`, whose key is `fakekey1`.
+fn reseller() -> License {
+    License::new("reseller", "qa@example.test", "fakekey1").unwrap()
+}
+
+// An instance needs a runtime.
+#[tokio::test]
+async fn a_call_gets_its_license_and_hides_the_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let apvm = instance(&dir.path().join("cache"));
+    let call = licensed(&apvm, call_of("wp-rocket"), Some(reseller())).unwrap();
+    assert_eq!(call.build.license, Some(reseller()));
+    let shown = format!("{call:?}");
+    assert!(!shown.contains("fakekey1"), "{shown}");
+    assert!(!shown.contains("example.test"), "{shown}");
+    // Without a license, the call as given.
+    let plain = call_of("imagify");
+    assert_eq!(licensed(&apvm, plain.clone(), None).unwrap(), plain);
+}
+
+// An instance needs a runtime.
+#[tokio::test]
+async fn a_license_the_call_cannot_use_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let refusal = |cache: &std::path::Path, project: &str| {
+        coded(licensed(&instance(cache), call_of(project), Some(reseller())).unwrap_err())
+    };
+    assert_eq!(
+        refusal(&dir.path().join("cache"), "imagify"),
+        (
+            "InvalidArg".to_string(),
+            "'imagify' takes no license: only wp-rocket does".to_string()
+        )
+    );
+    // The package is built in the temporary directory: not in the cache.
+    let (code, message) = refusal(&std::env::temp_dir(), "wp-rocket");
+    assert_eq!(code, "InvalidArg");
+    assert!(
+        message.contains("a zip with a license must not get into the cache"),
+        "{message}"
+    );
+}
+
+#[test]
+fn every_text_beside_the_license_is_checked_but_a_known_project() {
+    let registry = ProjectRegistry::with_known_projects();
+    let split = |texts: &[(&str, &str)]| {
+        let texts = texts
+            .iter()
+            .map(|(path, text)| (format!("options.{path}"), (*text).to_string()));
+        split_license(texts.collect(), &registry)
+    };
+    assert_eq!(split(&[("project", "wp-rocket"), ("gitRef", "pr:1")]), None);
+    let options = [
+        ("project", "wp-rocket"),
+        ("license", "reseller"),
+        ("variants", "a"),
+        ("variants", "b"),
+    ];
+    let variants = [
+        Given::option("options.variants", "a"),
+        Given::option("options.variants", "b"),
+    ];
+    assert_eq!(
+        split(&options),
+        Some(("reseller".to_string(), variants.to_vec()))
+    );
+    assert_eq!(
+        split(&[("project", "nope"), ("license", "")]),
+        Some((
+            String::new(),
+            vec![Given::option("options.project", "nope")]
+        ))
+    );
+}
+
+#[test]
+fn the_license_option_is_this_call_s_key() {
+    assert!(keys().contains(&"license"));
 }

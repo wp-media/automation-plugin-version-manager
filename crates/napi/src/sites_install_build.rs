@@ -4,6 +4,8 @@
 //!
 //! ```text
 //! read the arguments (strict; install()'s flags, KEYS but `zips`)
+//!   → the license, if any (its file, no key in what else was given)
+//!   → a refusal of the arguments → whether the project takes the license
 //!   → the variant rules (apvm's registry: no network, before any site)
 //!   → targets and request checked → run log → plan
 //!   → dryRun: the plan (nothing built: no cache, no gh, no download)
@@ -42,6 +44,15 @@
 //! `repoPath` and a `release:` `gitRef` are refused when the call is read;
 //! the repository is looked up when the build starts.
 //!
+//! `license` names a stored license to put into the package, as `build()`'s.
+//! It is read before anything given is used or shown, a refusal of the
+//! arguments included: a text beside it that holds a stored key is refused by
+//! its option ([`named_license`], [`license::read`]). It is checked against
+//! the project before the variant rules and any site ([`licensed`]). The run
+//! log and the events have its name, but not
+//! the package's SHA-256, from which the key could be guessed
+//! ([`apvm_sites::PluginPackage::holding_secret`], set by core).
+//!
 //! `buildTimeoutMs` / `buildStepTimeoutMs` limit the build only, never the
 //! work on the sites ([`install_limits`]: `build()`'s range and defaults,
 //! refused when the call is read). A build stopped at one rejects with
@@ -61,7 +72,9 @@ use std::sync::Arc;
 
 use apvm_core::deploy::{error_code, runs_steps, unapplied};
 use apvm_core::projects::ProjectRegistry;
-use apvm_core::{BuildLimits, BuildOutput, BuildPackageRequest, BuiltPackages, DeployError};
+use apvm_core::{
+    BuildLimits, BuildOutput, BuildPackageRequest, BuiltPackages, DeployError, License,
+};
 use apvm_sites::Targets;
 use apvm_sites::ops::model::PackageSource;
 use apvm_sites::ops::plan::{BatchPlan, Unbound};
@@ -73,9 +86,11 @@ use napi::threadsafe_function::ThreadsafeFunction;
 use napi_derive::napi;
 
 use crate::error::{approval_hint, longer_hint, named_limit_option};
+use crate::license::{self, Given, StoredLicense};
 use crate::progress::JsProgressReporter;
 use crate::sites::{
-    Context, Rejection, Run, SiteManager, precheck, read_on_event, read_threadsafe, sites, spawn,
+    Context, Rejection, Run, SiteManager, precheck, read_on_event, read_threadsafe, settle_read,
+    sites, spawn,
 };
 use crate::sites_input::{Fields, present};
 use crate::sites_install::{InstallCall, JsIfInstalled, KEYS, RunInputs, call_in, read_flags};
@@ -104,6 +119,7 @@ const BUILD_KEYS: &[&str] = &[
     "repoPath",
     "includeUncommitted",
     "fromRepo",
+    "license",
     "buildTimeoutMs",
     "buildStepTimeoutMs",
 ];
@@ -185,6 +201,19 @@ pub struct JsInstallBuildOptions {
     /// `build()`'s properties, when the build starts unless
     /// `approvedForkCommit` / `trustFork` approves it. `null` is absent.
     pub from_repo: Option<Either<String, Null>>,
+    /// Install the package with this stored license in it, as `build()`'s
+    /// `license`: the license's name, such as `'reseller'`, never its key.
+    /// Only for `wp-rocket`. An unknown name, a stored key in another option
+    /// or a target's id, another project or an unusable license file rejects
+    /// with `InvalidArg` before any site is reached, also with `dryRun`. A
+    /// site that already has a license may keep it. `null` is absent.
+    ///
+    /// The zip, which holds the key, is removed once the run ended. A
+    /// `process.exit()` or a kill during it leaves the zip in a private
+    /// `apvm-deploy-*` folder of the temporary directory: a later
+    /// `installBuild()` or `apvm wp install` of a build removes it after 24
+    /// hours; on Windows, delete it by hand.
+    pub license: Option<Either<String, Null>>,
     /// The longest time for the whole build, in **milliseconds**, as
     /// `build()`'s `timeoutMs`: a whole number from 1 to 86400000 (24 h);
     /// anything else rejects with `InvalidArg` before anything is reached.
@@ -246,7 +275,7 @@ pub struct JsInstallBuildResult {
 /// An `apvm.installBuild()` call, read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallBuildCall {
-    /// What to build.
+    /// What to build; without its license until [`licensed`] adds it.
     pub build: BuildPackageRequest,
     /// How to install it (no zips).
     pub install: InstallCall,
@@ -374,7 +403,60 @@ fn keys() -> Vec<&'static str> {
         .collect()
 }
 
-/// Read `apvm.installBuild()`'s options.
+/// The license `apvm.installBuild()`'s options name, if any, with every other
+/// text of the call, which may be a key given in the wrong place: the options,
+/// and the targets, whose ids errors and run logs repeat. Refuses nothing: the
+/// strict reads do ([`read_install_build`], [`read_targets`]).
+///
+/// # Arguments
+///
+/// * `env` - The calling env
+/// * `targets` - The targets argument
+/// * `options` - The options argument
+/// * `registry` - The projects apvm knows: such a one is no key
+fn named_license(
+    env: &Env,
+    targets: Option<Unknown<'_>>,
+    options: Option<Unknown<'_>>,
+    registry: &ProjectRegistry,
+) -> Option<StoredLicense> {
+    let options = Fields::texts(env, options, "options.");
+    let (name, beside) = split_license(options, registry)?;
+    let targets = Fields::texts(env, targets, "targets.");
+    let targets = targets
+        .into_iter()
+        .map(|(path, text)| Given::option(&path, text));
+    Some(StoredLicense::named(env, name, beside).beside(targets))
+}
+
+/// The license's name among the texts of the options, and the others (pure).
+///
+/// # Arguments
+///
+/// * `options` - Each text after its path ([`Fields::texts`])
+/// * `registry` - The projects apvm knows: such a one is left out
+///
+/// # Returns
+///
+/// `None` without a `license`.
+fn split_license(
+    options: Vec<(String, String)>,
+    registry: &ProjectRegistry,
+) -> Option<(String, Vec<Given>)> {
+    let (licenses, others): (Vec<_>, Vec<_>) = options
+        .into_iter()
+        .partition(|(path, _)| path == "options.license");
+    let (_, name) = licenses.into_iter().next()?;
+    let beside = others
+        .into_iter()
+        .filter(|(path, text)| path != "options.project" || registry.get(text).is_err())
+        .map(|(path, text)| Given::option(&path, text))
+        .collect();
+    Some((name, beside))
+}
+
+/// Read `apvm.installBuild()`'s options, but for the name of the license
+/// ([`named_license`]), of which only the type is checked here.
 ///
 /// # Arguments
 ///
@@ -400,6 +482,7 @@ pub fn read_install_build(options: Option<Unknown<'_>>) -> Result<InstallBuildCa
         no_cache: fields.bool("noCache")?.unwrap_or(false),
     };
     let origin = OriginFields::read(&fields)?;
+    fields.string("license")?;
     // Any number here: `install_limits` checks the range, in `build()`'s words.
     let build_timeout = fields.number("buildTimeoutMs")?;
     let step_timeout = fields.number("buildStepTimeoutMs")?;
@@ -562,8 +645,33 @@ fn declared(
         .map_err(|error| core(&error))
 }
 
+/// `call` with its license, once the project is known to take one, before any
+/// site is reached. As given without one.
+///
+/// # Arguments
+///
+/// * `apvm` - The instance that builds
+/// * `call` - The call
+/// * `license` - Its license, read
+///
+/// # Errors
+///
+/// [`BuildPackageRequest::check_license`]'s.
+fn licensed(
+    apvm: &apvm_core::Apvm,
+    mut call: InstallBuildCall,
+    license: Option<License>,
+) -> Result<InstallBuildCall, Rejection> {
+    call.build = call.build.license(license);
+    call.build
+        .check_license(&apvm.registry, apvm.cache_dir())
+        .map_err(|error| core(&error))?;
+    Ok(call)
+}
+
 /// Run `apvm.installBuild()`: read its arguments (a refusal rejects
-/// before anything starts), then build and install ([`run`]).
+/// before anything starts, but after the license is read, as it may quote a
+/// key), then build and install ([`run`]).
 ///
 /// # Arguments
 ///
@@ -580,6 +688,7 @@ pub fn install_build<'env>(
     arguments: [Option<Unknown<'_>>; 5],
 ) -> napi::Result<PromiseRaw<'env, InstallBuild>> {
     let [manager, targets, options, on_event, on_build] = arguments;
+    let license = named_license(env, targets, options, &apvm.registry);
     let input = SiteManager::context_of(env, manager, INSTALL_BUILD).and_then(|context| {
         Ok(Input {
             context,
@@ -589,7 +698,15 @@ pub fn install_build<'env>(
             on_build: read_threadsafe(on_build, INSTALL_BUILD, "onBuild")?,
         })
     });
-    spawn(env, input.map(|input| run(apvm, input)))
+    let work = match (settle_read(env, input), license) {
+        (Err(refusal), None) => Err(refusal),
+        (Err(refusal), Some(license)) => {
+            let license = license.beside([Given::refusal(&refusal)]);
+            Ok(run(apvm, Err(refusal), Some(license)))
+        }
+        (Ok(input), license) => Ok(run(apvm, Ok(input), license)),
+    };
+    spawn(env, work)
 }
 
 /// A call's arguments, read.
@@ -627,28 +744,36 @@ struct Applied {
     build: Option<BuildOutput>,
 }
 
-/// The variant rules, the checks and the run log around [`steps`]; a
-/// failure after the log started is noted in it ([`noted`]) and carries
-/// its path ([`Rejection::with_log`]).
+/// The license, the variant rules, the checks and the run log around
+/// [`steps`]; a failure after the log started is noted in it ([`noted`]) and
+/// carries its path ([`Rejection::with_log`]).
 ///
 /// # Arguments
 ///
 /// * `apvm` - The instance that builds
-/// * `input` - The call's arguments
+/// * `input` - The call's arguments, or why they were refused
+/// * `license` - The license to put into the package, not read yet
 ///
 /// # Errors
 ///
-/// The variant rules' and the library's refusals; the build's errors;
-/// `ConfirmationRequired` (with `err.log` once the log started and was
-/// written). No site changed in any case.
-async fn run(apvm: Arc<apvm_core::Apvm>, input: Input) -> Result<InstallBuild, Rejection> {
+/// The license's refusals ([`license::read`]), then `input`'s; the variant
+/// rules' and the library's refusals; the build's errors; `ConfirmationRequired` (with `err.log` once the log
+/// started and was written). No site changed in any case.
+async fn run(
+    apvm: Arc<apvm_core::Apvm>,
+    input: Result<Input, String>,
+    license: Option<StoredLicense>,
+) -> Result<InstallBuild, Rejection> {
+    // First: any refusal or log line after it may repeat what was given.
+    let license = license::read(license).await.map_err(|error| core(&error))?;
     let Input {
         context,
         targets,
         call,
         on_event,
         on_build,
-    } = input;
+    } = input.map_err(Rejection::invalid)?;
+    let call = licensed(&apvm, call, license)?;
     let sources = declared(&apvm.registry, &call.build)?;
     let operation = call.install.operation_of(sources);
     let selection = precheck(&context, &targets, &operation)?;

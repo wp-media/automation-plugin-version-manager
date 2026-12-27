@@ -47,14 +47,15 @@ use apvm_sites::ops::lock::MAX_LOCK_WAIT_SECS;
 use apvm_sites::{
     Defaults, Group, Owner, OwnershipPolicy, RunAs, Server, Site, SshSettings, WpUser,
 };
-use napi::ValueType;
 use napi::bindgen_prelude::{FromNapiValue, Function, JsObjectValue, JsValue, Object, Unknown};
+use napi::{Env, ValueType};
 
 use napi::bindgen_prelude::KeyFilter;
 
 use crate::cache_input::{
     Field, is_plain, own_string_keys, prototype_kinds, raw_field, type_name, wrong_type,
 };
+use crate::error::clear_pending_exception;
 
 /// Keys of an SSH settings record (`JsSshSettings`).
 pub const SSH_KEYS: &[&str] = &[
@@ -147,6 +148,52 @@ impl<'env, 'a> Fields<'env, 'a> {
             what,
             prefix,
         })
+    }
+
+    /// Every string in `value`, alone or in a list, after its field's path
+    /// (`targets.sites`), whatever the fields: for a check of what was given
+    /// that must come before any refusal ([`Fields::read`]) is shown. What
+    /// cannot be read is left out, any exception it threw cleared: the read
+    /// that refuses it does not quote it.
+    ///
+    /// # Arguments
+    ///
+    /// * `env` - The calling env
+    /// * `value` - The JS value; none when it is not a plain object
+    /// * `prefix` - Path of the record inside the argument (`targets.`)
+    pub(crate) fn texts(
+        env: &Env,
+        value: Option<Unknown<'env>>,
+        prefix: &'a str,
+    ) -> Vec<(String, String)> {
+        let record = value.and_then(|value| plain_record(value, "").ok());
+        let keys = record.and_then(|object| {
+            let keys = own_string_keys(&object, KeyFilter::AllProperties).ok()?;
+            Some((object, keys))
+        });
+        let Some((object, keys)) = keys else {
+            clear_pending_exception(env);
+            return Vec::new();
+        };
+        let fields = Self {
+            object,
+            what: "",
+            prefix,
+        };
+        let mut texts = Vec::new();
+        for key in keys {
+            let read = match fields.value(&key) {
+                Ok(Some((_, ValueType::String))) => fields.string(&key).map(Vec::from_iter),
+                Ok(Some(_)) => fields.string_list(&key).map(Option::unwrap_or_default),
+                Ok(None) => continue,
+                Err(message) => Err(message),
+            };
+            match read {
+                Ok(found) => texts.extend(found.into_iter().map(|text| (fields.label(&key), text))),
+                Err(_) => clear_pending_exception(env),
+            }
+        }
+        texts
     }
 
     /// The field's path for messages (`ssh.port`).

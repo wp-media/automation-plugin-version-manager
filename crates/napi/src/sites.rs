@@ -1083,7 +1083,7 @@ impl Rejection {
     /// # Arguments
     ///
     /// * `message` - Why
-    fn invalid(message: String) -> Self {
+    pub(crate) fn invalid(message: String) -> Self {
         Self::coded(Status::InvalidArg.as_ref(), message)
     }
 
@@ -1311,7 +1311,7 @@ fn settled<V>(outcome: Result<V, Rejection>, aborted: bool) -> Result<V, Rejecti
 ///
 /// * `env` - The calling env
 /// * `read` - The read, or why it failed
-fn settle_read<T>(env: &Env, read: Result<T, String>) -> Result<T, String> {
+pub(crate) fn settle_read<T>(env: &Env, read: Result<T, String>) -> Result<T, String> {
     let Err(message) = read else {
         return read;
     };

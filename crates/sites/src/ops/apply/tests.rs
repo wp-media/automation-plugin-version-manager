@@ -1060,6 +1060,11 @@ impl Events {
             .collect()
     }
 
+    /// Every event reported, in order.
+    pub(crate) fn all(&self) -> Vec<SiteEvent> {
+        self.0.lock().unwrap().clone()
+    }
+
     /// The commands reported, in order.
     pub(crate) fn commands(&self) -> Vec<String> {
         self.0

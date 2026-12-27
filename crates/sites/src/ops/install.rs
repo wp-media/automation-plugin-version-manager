@@ -307,7 +307,7 @@ impl<'a> Stage<'a> {
         self.recorder.relabel(UPLOAD);
         staging.send(package, &zip).await.map_err(Halt::Failed)?;
         self.keep().await.map_err(Halt::LockLost)?;
-        self.recorder.relabel(VERIFY);
+        self.recorder.relabel_hashing(VERIFY, package);
         staging.verify(package, zip).await.map_err(Halt::Failed)
     }
 

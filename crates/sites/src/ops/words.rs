@@ -664,20 +664,25 @@ pub fn package_version_text(package: &PluginPackage) -> String {
 /// variant <variant> version <version> size <bytes> sha256 <hex>`, the
 /// path [`log_quoted`] so the fields stay unambiguous when it holds
 /// spaces, quotes or words such as ` slug x`. Each front end puts its
-/// source label before it (`--zip`, `zips[<i>]`).
+/// source label before it (`--zip`, `zips[<i>]`). Without ` sha256 <hex>` for
+/// a package that holds a secret ([`PluginPackage::holds_secret`]).
 ///
 /// # Arguments
 ///
 /// * `package` - The inspected zip
 pub fn package_record(package: &PluginPackage) -> String {
+    let hash = if package.holds_secret() {
+        String::new()
+    } else {
+        format!(" sha256 {}", package.sha256())
+    };
     format!(
-        "{} slug {} variant {} version {} size {} sha256 {}",
+        "{} slug {} variant {} version {} size {}{hash}",
         log_quoted(&package.path().display().to_string()),
         printable(package.slug()),
         package_variant_text(package),
         package_version_text(package),
-        package.size(),
-        package.sha256()
+        package.size()
     )
 }
 

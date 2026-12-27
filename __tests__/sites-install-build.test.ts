@@ -14,12 +14,14 @@ import { FAKES, LAB_CALL_WORST_MS, Lab, missingTool, recorder, rejection, settle
 // the refusals, a dry run and plans no site acts on, none of which may build
 // (the instance's cache directory is removed after create(): a build would
 // make it again), and `repoPath` builds the build rejects offline (unusable,
-// untrusted, or stopped at a time limit). The build itself needs the network: the gated E2Es at the
-// end (APVM_E2E_BUILD=1 with the E2E harness and a GitHub token), including
-// ConfirmationRequired: a reason only binding the built package reveals (a
-// network-only build on a multisite: network_restore). napi has no hook to
-// inject a build; Rust tests cover the rejection and its run-log note
-// (sites_install_build/tests.rs) and core's bind_gated on a fake multisite.
+// untrusted, or stopped at a time limit). The build itself needs the network:
+// the gated E2Es at the end (APVM_E2E_BUILD=1 with the E2E harness and a
+// GitHub token), including ConfirmationRequired: a reason only binding the
+// built package reveals (a network-only build on a multisite:
+// network_restore). napi has no hook to inject a build; Rust tests cover the
+// rejection and its run-log note (sites_install_build/tests.rs) and core's
+// bind_gated on a fake multisite. An offline build that is installed:
+// license.test.ts.
 
 /**
  * One lab-backed installBuild() call that builds nothing: the plan's probe
@@ -132,6 +134,9 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('apvm
     const shop = { sites: ['shop'] };
     const { builds, onBuild } = buildRecorder();
     const ok = { ...BACKWPUP_FREE, variants: [...BACKWPUP_FREE.variants] };
+    // setup.ts points APVM_LICENSES at a file of this test file's own.
+    const stored = { version: 1, licenses: [{ name: 'reseller', email: 'qa@example.test', key: 'fakekey2' }] };
+    await writeFile(process.env.APVM_LICENSES!, JSON.stringify(stored), { mode: 0o600 });
     // Each call starts only when awaited: a rejection never waits unhandled.
     const refused: [string, string, () => Promise<unknown>, RegExp][] = [
       ['no sites', 'InvalidArg', () => apvm.installBuild(undefined as never, shop, ok), /^apvm\.installBuild\(\): `sites` is required$/],
@@ -142,7 +147,7 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('apvm
       ['empty gitRef', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, gitRef: '' }), /`options\.gitRef` must not be empty$/],
       ['empty version', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, version: '' }), /`options\.version` must not be empty$/],
       ['unsafe version', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, version: '1; touch x' }), /^apvm\.installBuild\(\): `options\.version` must use letters, digits, '\.', '_', '\+' or '-' \(max 64 characters\), got '1; touch x'$/],
-      ['zips (install()’s)', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, zips: ['a.zip'] } as never), /^apvm\.installBuild\(\): unknown field `options\.zips` \(expected ifInstalled, activate, network, keepSiblings, healthCheck, allowFileMods, dryRun, lockWaitSecs, project, gitRef, variants, version, noCache, allowBindConfirmations, approvedForkCommit, trustFork, repoPath, includeUncommitted, fromRepo, buildTimeoutMs, buildStepTimeoutMs\)$/],
+      ['zips (install()’s)', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, zips: ['a.zip'] } as never), /^apvm\.installBuild\(\): unknown field `options\.zips` \(expected ifInstalled, activate, network, keepSiblings, healthCheck, allowFileMods, dryRun, lockWaitSecs, project, gitRef, variants, version, noCache, allowBindConfirmations, approvedForkCommit, trustFork, repoPath, includeUncommitted, fromRepo, license, buildTimeoutMs, buildStepTimeoutMs\)$/],
       ['variants not a list', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, variants: 'free' } as never), /`options\.variants` must be an array of strings/],
       ['non-boolean noCache', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, noCache: 1 } as never), /`options\.noCache` must be a boolean/],
       ['non-boolean allowBindConfirmations', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, allowBindConfirmations: 'yes' } as never), /`options\.allowBindConfirmations` must be a boolean/],
@@ -177,6 +182,12 @@ describe.skipIf(process.platform === 'win32' || missingTool !== undefined)('apvm
       ['fromRepo with a release gitRef', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, fromRepo: 'o/r' }), /^apvm\.installBuild\(\): `fromRepo` can't build a `release:` `gitRef`/],
       ['non-string fromRepo', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, fromRepo: 1 } as never), /`options\.fromRepo` must be a string/],
       ['null fromRepo beside a release gitRef', 'VariantConflict', () => apvm.installBuild(manager, shop, { ...ok, variants: ['pro-de', 'pro-en'], fromRepo: null }, undefined, onBuild), /all install to 'backwpup-pro'/],
+      // A license is read, and checked against the project, before any site; what was given is never repeated.
+      ['unknown license', 'InvalidArg', () => apvm.installBuild(manager, shop, { project: 'wp-rocket', gitRef: 'pr:1', license: 'fakekey1' }), /^no license has that name \(stored: reseller\)$/],
+      ['unknown license of a dry run', 'InvalidArg', () => apvm.installBuild(manager, shop, { project: 'wp-rocket', gitRef: 'pr:1', license: 'fakekey1', dryRun: true }), /^no license has that name \(stored: reseller\)$/],
+      ['license of another project', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, license: 'reseller' }), /^'backwpup' takes no license: only wp-rocket does$/],
+      ['non-string license', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, license: { key: 'fakekey1' } } as never), /^apvm\.installBuild\(\): `options\.license` must be a string, got an object$/],
+      ['null license', 'VariantConflict', () => apvm.installBuild(manager, shop, { ...ok, variants: ['pro-de', 'pro-en'], license: null }, undefined, onBuild), /all install to 'backwpup-pro'/],
       // The build's time limits: build()'s range, but a wrong type rejects too. `null` and `undefined` are the default.
       ['buildTimeoutMs 0', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, buildTimeoutMs: 0 }), /^apvm\.installBuild\(\): `buildTimeoutMs` must be a whole number of milliseconds from 1 to 86400000 \(24 h\), got 0$/],
       ['fractional buildStepTimeoutMs', 'InvalidArg', () => apvm.installBuild(manager, shop, { ...ok, buildStepTimeoutMs: 1.5 }), /^apvm\.installBuild\(\): `buildStepTimeoutMs` must be a whole number of milliseconds from 1 to 86400000 \(24 h\), got 1\.5$/],
