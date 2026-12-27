@@ -23,7 +23,7 @@ mod usage;
 #[cfg(feature = "vendored-openssl")]
 use openssl as _;
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::future::Future;
 use std::io;
 use std::panic::{self, AssertUnwindSafe};
@@ -41,6 +41,7 @@ use apvm_sites::PluginHints;
 use apvm_sites::inventory::io as inventory_io;
 
 use crate::commands::json::{self, Reply};
+use crate::commands::license::Typed;
 use crate::commands::{
     BuildArgs, CacheArgs, ConfigArgs, Console, Failure, GroupArgs, INTERNAL_ERROR, InfoArgs,
     LicenseArgs, ServerArgs, SiteArgs, SkillArgs, Terminal, WpArgs, error_document, show_failure,
@@ -278,26 +279,27 @@ fn parse(args: &[OsString]) -> std::result::Result<Cli, clap::Error> {
     if cli.json && is_quiet(&cli.command) {
         return Err(usage::json_with_quiet(Cli::command(), args));
     }
-    if positionals(&cli.command).any(usage::is_license_option) {
+    let values = typed(&cli.command);
+    if values.iter().any(|(_, it)| usage::is_license_option(it)) {
         return Err(usage::license_as_a_value(Cli::command(), args));
     }
     Ok(cli)
 }
 
-/// The values without an option's name of a `command` that has the option
-/// `--license`: `build`'s and `wp install`'s.
+/// All that was typed to a `command` that has the option `--license`
+/// (`build` and `wp install`), whichever argument clap took it for: what
+/// [`BuildArgs::typed`] and [`WpArgs::typed`] search for a key too.
 ///
 /// # Arguments
 ///
 /// * `command` - The command parsed
-fn positionals(command: &Commands) -> impl Iterator<Item = &OsStr> {
-    let (source, output) = match command {
-        Commands::Build(args) => (Some(&args.source), Some(args.output.as_os_str())),
-        Commands::Wp(args) => (args.build_source(), None),
-        _ => (None, None),
-    };
-    let source = source.map(|it| [&it.plugin, &it.git_ref].map(OsStr::new));
-    source.into_iter().flatten().chain(output)
+fn typed(command: &Commands) -> Vec<Typed> {
+    let registry = ProjectRegistry::with_known_projects;
+    match command {
+        Commands::Build(args) => args.typed(&registry()),
+        Commands::Wp(args) => args.typed(&registry()),
+        _ => Vec::new(),
+    }
 }
 
 /// Whether `command` prints nothing at all (`apvm wp is-active --quiet`).

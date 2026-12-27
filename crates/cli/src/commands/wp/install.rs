@@ -306,11 +306,6 @@ impl InstallArgs {
         self.build.is_some()
     }
 
-    /// The build's arguments, when [`Self::builds`].
-    pub fn build_source(&self) -> Option<&SourceArgs> {
-        self.build.as_ref()
-    }
-
     /// Run `apvm wp install` on the real terminal: inspect the zips and
     /// declare the build, list them (text only), then plan, confirm, build
     /// (only when some site runs a step) and apply.
@@ -403,7 +398,7 @@ impl InstallArgs {
         let (Some(source), Some(build)) = (&self.build, build) else {
             return Ok(None);
         };
-        let license = source.stored_license(registry, &build.licenses, &self.typed_beside())?;
+        let license = source.stored_license(&build.licenses, &self.typed(registry))?;
         let Some(license) = license else {
             return Ok(None);
         };
@@ -412,13 +407,17 @@ impl InstallArgs {
         Ok(Some(license))
     }
 
-    /// What was typed besides the build's own arguments and is shown, logged
-    /// or repeated in an error.
-    fn typed_beside(&self) -> Vec<Typed> {
+    /// All that was typed and is shown, logged or repeated in an error, but
+    /// for what [`SourceArgs::typed`] leaves out.
+    ///
+    /// # Arguments
+    ///
+    /// * `registry` - The plugins apvm knows
+    pub fn typed(&self, registry: &ProjectRegistry) -> Vec<Typed> {
         // Every field is named, so that a new one is not forgotten.
         let Self {
             targets,
-            build: _,
+            build,
             origin,
             build_timeout: _,
             build_step_timeout: _,
@@ -432,8 +431,15 @@ impl InstallArgs {
             file_mods: _,
             run: _,
         } = self;
+        let build = build.as_ref().map(|source| source.typed(registry));
         let zips = zips.iter().map(|zip| ("--zip", zip.into())).collect();
-        [targets.typed(), origin.typed(), zips].concat()
+        [
+            build.unwrap_or_default(),
+            targets.typed(),
+            origin.typed(),
+            zips,
+        ]
+        .concat()
     }
 
     /// The build's local clone (`--repo`, its absolute root; a relative

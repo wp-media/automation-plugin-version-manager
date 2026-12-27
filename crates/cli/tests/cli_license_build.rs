@@ -447,12 +447,19 @@ fn a_key_typed_anywhere_beside_the_license_is_refused() {
 #[test]
 fn a_pasted_license_option_is_refused_unrepeated() {
     let Some(lab) = Lab::new() else { return };
-    // The reference is forgotten: clap takes both for values.
-    for more in [&[][..], &["--json"]] {
-        let out = lab.build(&[&["wp-rocket", "–license", KEY], more].concat());
-        assert_exit(&out, 2);
-        let told = stderr(&out);
-        assert!(told.contains("the option is '--license <NAME>'"), "{told}");
+    for args in [
+        // The reference is forgotten: clap takes both for values.
+        &["wp-rocket", "–license", KEY][..],
+        // As the value of the option before it.
+        &["wp-rocket", "develop", "--ver", "–license=fakekey1"],
+        &["wp-rocket", "HEAD", "--repo", "–license", KEY],
+    ] {
+        for more in [&[][..], &["--json"]] {
+            let out = lab.build(&[args, more].concat());
+            assert_exit(&out, 2);
+            let told = stderr(&out);
+            assert!(told.contains("the option is '--license <NAME>'"), "{told}");
+        }
     }
 }
 

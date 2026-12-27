@@ -315,7 +315,10 @@ nor are refused arguments next to `--license`: they may be the key. Any other va
 that contains the key of a stored license (plugin, reference, output, `--ver`,
 `--variants`, `--repo`, `--from-repo`; any case) is refused too, unrepeated: it would
 show in the output, file names and the cache. If a branch or a folder contains it by
-chance, use the commit or pull request, or another folder.
+chance, use the commit or pull request, or another folder. A pasted `–license` (one
+long dash) that was taken for any value is refused unrepeated (exit 2; a path:
+`./–license`). Otherwise, without `--license`, apvm can't know a key and shows it like
+any text.
 
 - **The zip holds the key**, so whoever has it has the license. It is `0600` on
   Linux and macOS.
@@ -939,7 +942,8 @@ confirmation; not cached)`; another owner's repository asks as a fork PR does
 into the zip installed, as [`apvm build --license`](#license-in-the-zip) does
 (read there what WP Rocket does on a site that already has one): looked up
 before any site (`--dry-run` included), refusals are `invalid_input` and never
-repeat a key, also one typed as a site, group or server id or in a `--zip` path;
+repeat a stored key, also one typed as a site, group or server id or in a `--zip`
+path (without `--license`, see the limit there);
 the `Source` line ends `; license <name>)`, the run log's `build:` line has
 ` license '<name>'`;
 a `--ver`

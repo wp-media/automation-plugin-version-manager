@@ -9,7 +9,7 @@ mod group;
 mod info;
 mod inventory;
 pub mod json;
-mod license;
+pub mod license;
 pub mod list;
 mod remote;
 mod server;

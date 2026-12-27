@@ -313,6 +313,7 @@ apvm build wp-rocket pr:12 ./out --license reseller  # ./out/wp-rocket-<version>
   case (plugin, reference, output, `--ver`, `--variants`, `--repo`, `--from-repo`): it
   would end up in output, file names and the cache. When arguments are refused, what
   stands next to `--license` is not repeated either (`invalid value '…' for '--timeout <SECS>'`).
+  Without `--license`, apvm can't know a key and shows it like any text.
 - **In a clone:** the zip is left out of later `--repo … --uncommitted` builds by its
   name only; renamed, unpacked or committed, it is packed. Better deliver elsewhere.
 - **On a site:** constants in `wp-config.php` (`WP_ROCKET_KEY`, `WP_ROCKET_EMAIL`)
@@ -1339,7 +1340,7 @@ token never breaks a public build's clone.
 | `license '<name>' changed while you were confirming; nothing was removed` | Another process replaced or removed the license during the `license remove` prompt. Run the command again. |
 | `<argument> contains a stored license key, which is not repeated here: …` (`--license`) | A key was typed in the wrong place: take it out (`--license` takes the name). If a branch or folder really contains it by chance, use the commit or PR number, or another folder. Never ask for the key or read the license file. |
 | `'<plugin>' takes no license: only wp-rocket does` (`--license`) | Drop `--license`. Nothing was built. |
-| `error: a value starts with a dash and 'license': the option is '--license <NAME>', …` (exit 2) | A pasted `–license` (one long dash) or a missing `<GIT_REF>`: type `--license` with two hyphens. |
+| `error: a value starts with a dash and 'license': the option is '--license <NAME>', …` (exit 2) | A pasted `–license` (one long dash), also when it stands as another option's value (`-s –license …`), or a missing `<GIT_REF>`: type `--license` with two hyphens. A path that starts so: `./–license`. |
 | `Cache error: a zip with a license must not get into the cache: the output directory '…' is in the cache directory '…'; …` | Pass an `[OUTPUT]` outside the cache directory (`apvm cache info` shows it). |
 | `the license key can't be asked for: …` / `the license email can't be asked for: …` | No terminal: pipe the key with `--key-stdin`, pass `--email`. |
 | `… is read-only: upgrade apvm to change it`                      | The inventory was written by a newer apvm. Reads work; run `apvm update` to edit it. |

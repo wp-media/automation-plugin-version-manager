@@ -27,8 +27,9 @@ const REFUSED: u8 = 2;
 /// The option whose value may be a key typed by mistake.
 const LICENSE_OPTION: &str = "--license";
 
-/// What starts an option, and what text editors turn `--` into.
-const DASHES: [&str; 3] = ["-", "–", "—"];
+/// What starts an option, and what text editors turn `--` into
+/// (U+2010 to U+2015, the minus sign U+2212).
+const DASHES: [&str; 8] = ["-", "‐", "‑", "‒", "–", "—", "―", "−"];
 
 /// What stands for a refused value that is not repeated.
 const LEFT_OUT: &str = "…";
@@ -317,9 +318,10 @@ pub fn json_with_quiet(mut apvm: Command, args: &[OsString]) -> clap::Error {
 }
 
 /// The refusal of a value that looks like the option `--license`
-/// ([`is_license_option`]) in a command clap accepted: with one argument
-/// left out, a pasted `–license` and the key after it pass for two others
-/// (`build wp-rocket –license KEY`), which are shown. Quotes nothing typed.
+/// ([`is_license_option`]) in a command clap accepted. With an argument left
+/// out, a pasted `–license` and the key after it pass for two others, which are
+/// shown: `build wp-rocket –license KEY`, `wp install -s –license KEY develop`.
+/// Quotes nothing typed.
 ///
 /// # Arguments
 ///
@@ -550,6 +552,7 @@ fn starts_with(word: &[u8], start: &[u8]) -> bool {
     word.get(..start.len())
         .is_some_and(|word| word.eq_ignore_ascii_case(start))
 }
+
 /// What is wrong: clap's text without its `error: ` label and the
 /// [`guidance`] at its end.
 ///
@@ -1134,6 +1137,7 @@ mod tests {
             "build a b c -licence SECRETx",
             "build a b c SECRETx —LICENSE reseller",
             "build a b license SECRETx",
+            "build a b --from-repo –license/SECRETx",
             "wp install a b --license=SECRETx",
             "wp install a b --license SECRETx",
             "wp install -s a b c SECRETx --license reseller",
@@ -1251,6 +1255,38 @@ mod tests {
                 "wp install -s a –license SECRETx",
                 "Usage: apvm wp install ",
             ),
+            // As another option's value.
+            ("build a b --ver –license=SECRETx", "Usage: apvm build "),
+            ("build a b -v–license SECRETx", "Usage: apvm build "),
+            (
+                "build a b --variants x,–license SECRETx",
+                "Usage: apvm build ",
+            ),
+            ("build a b --repo –license SECRETx", "Usage: apvm build "),
+            (
+                "wp install -s –license SECRETx develop",
+                "Usage: apvm wp install ",
+            ),
+            (
+                "wp install -s a,–license=SECRETx wp-rocket develop",
+                "Usage: apvm wp install ",
+            ),
+            (
+                "wp install -g –license SECRETx develop",
+                "Usage: apvm wp install ",
+            ),
+            (
+                "wp install --server –license SECRETx develop",
+                "Usage: apvm wp install ",
+            ),
+            (
+                "wp install -s a --zip –license=SECRETx",
+                "Usage: apvm wp install ",
+            ),
+            (
+                "wp install -s a wp-rocket b --ver –license=SECRETx",
+                "Usage: apvm wp install ",
+            ),
         ] {
             let (text, document) = everything_told(&words(line));
             assert!(
@@ -1267,6 +1303,8 @@ mod tests {
         for line in [
             "build a license-x ./–license",
             "build a feature–license",
+            "build a branch:–license --repo ./–license --ver 1–license",
+            "wp install -s a --zip ./–license.zip",
             "info –license",
             "wp install -s a b x-license",
         ] {
@@ -1296,6 +1334,11 @@ mod tests {
             "–license",
             "—licence=x",
             "–-—license",
+            "‐license",
+            "‑license",
+            "‒license",
+            "―license",
+            "−−license",
         ] {
             assert!(names_license_option(OsStr::new(arg)), "{arg}");
         }
